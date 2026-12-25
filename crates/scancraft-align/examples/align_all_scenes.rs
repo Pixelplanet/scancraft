@@ -21,6 +21,7 @@
 //!   --sample N                    instead: N further scenes, seeds 1101 up, families in turn
 //!   --references all|first|inside (default all for --seeds, first+inside for --sample)
 //!   --jobs N                      scenes in parallel (default 4)
+//!   --thin N                      keep at most N points per pass (for a quicker sample)
 //! ```
 
 use std::collections::HashMap;
@@ -329,6 +330,8 @@ fn main() {
             let s = scene(families[i as usize % 4], seed);
             let refs: Vec<usize> = match references.as_str() {
                 "all" => (0..s.passes.len()).collect(),
+                "inside" => s.inside.iter().enumerate().filter(|(_, &x)| x).map(|(k, _)| k).collect(),
+                "first" => vec![0],
                 _ => {
                     let mut r = vec![0];
                     if let Some(k) = s.inside.iter().position(|&x| x) {
@@ -355,6 +358,15 @@ fn main() {
                 _ => vec![0],
             };
             work.push((s, refs));
+        }
+    }
+    if let Some(max_points) = opt("--thin").and_then(|v| v.parse::<usize>().ok()) {
+        // The sample may be thinned, as the brief allows. Both sides get the same deterministic
+        // voxel sample, so the comparison still isolates the graph rule.
+        for (s, _) in &mut work {
+            for pass in &mut s.passes {
+                pass.points = scancraft_align::cloud::downsample_to(&pass.points, 1.5, max_points).0;
+            }
         }
     }
     let pool = rayon::ThreadPoolBuilder::new().num_threads(jobs).build().expect("pool");
