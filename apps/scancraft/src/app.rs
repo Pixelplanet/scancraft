@@ -55,7 +55,7 @@ pub use place_ops::{HandPlacing, HandResult, HandStart};
 pub use project_ops::MarkerUse;
 use track_again_ops::TRACK_AGAIN_FIRST;
 pub use track_again_ops::{DETAILS, TrackAgainCard, TrackAgainDone, TrackView};
-pub use tab_ops::{ClosePrompt, ProjectTab};
+pub use tab_ops::{ClosePrompt, ProjectTab, TabRename};
 
 /// Live capture state.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -988,6 +988,9 @@ pub struct ScanCraftApp {
     pub tool: Option<Tool>,
     pub selection: Option<Node>,
     pub pass_rename: Option<(u32, String, bool)>,
+    /// The project tab's name being edited in the tab strip (double-click, Rename…): the buffer,
+    /// whether it takes the keyboard with all selected, and the refusal reason while it stays open.
+    pub(crate) tab_rename: Option<TabRename>,
     pub folds: HashMap<String, bool>,
     pub camera: Camera,
     pub nav_tool: NavTool,
@@ -1378,6 +1381,7 @@ impl ScanCraftApp {
             tool: None,
             selection: None,
             pass_rename: None,
+            tab_rename: None,
             folds: HashMap::new(),
             camera: Camera::default(),
             nav_tool: NavTool::Orbit,
@@ -17002,6 +17006,152 @@ pub(crate) mod tests {
         assert!(scancraft_io::project::is_project(&second));
         release(&mut app);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ------------------------------------------------------------ the project's name in the tab
+
+    #[test]
+    fn the_tab_edit_names_the_project_enter_takes_it_esc_leaves_the_old_one() {
+        let mut app = app();
+        assert!(!app.project.named, "a new project has no given name");
+        assert!(app.begin_tab_rename(), "an unsaved project is named in its tab");
+        app.tab_rename.as_mut().unwrap().name = "Bracket v1.2".to_string();
+        assert!(app.accept_tab_rename(), "Enter takes the name");
+        assert_eq!(app.project.name, "Bracket v1.2");
+        assert!(app.project.named, "a name from the user");
+        assert!(app.tab_rename.is_none());
+        assert_eq!(app.settings.save_name, "Bracket v1.2", "the Save card's Name field follows");
+        // Esc leaves the old name.
+        assert!(app.begin_tab_rename());
+        app.tab_rename.as_mut().unwrap().name = "Other".to_string();
+        app.cancel_tab_rename();
+        assert_eq!(app.project.name, "Bracket v1.2");
+        assert!(app.tab_rename.is_none());
+        // A click elsewhere takes the name (lost focus accepts, as Enter does).
+        assert!(app.begin_tab_rename());
+        app.tab_rename.as_mut().unwrap().name = "Bracket 2".to_string();
+        assert!(app.accept_tab_rename());
+        assert_eq!(app.project.name, "Bracket 2");
+        release(&mut app);
+    }
+
+    #[test]
+    fn a_refused_tab_name_keeps_the_field_open_with_its_reason() {
+        let mut app = app();
+        let bad_names = [
+            "",
+            "   ",
+            "a/b",
+            "a\\b",
+            "a:b",
+            "a*b",
+            "a?b",
+            "a\"b",
+            "a<b",
+            "a>b",
+            "a|b",
+            "a\u{1}b",
+            "CON",
+            "prn.txt",
+            "Aux",
+            "NUL",
+            "COM1",
+            "com9.txt",
+            "LPT1",
+            "LPT9",
+            "Bracket.",
+        ];
+        for bad in bad_names {
+            assert!(app.rename_project(bad).is_err(), "{bad:?} is refused");
+        }
+        assert!(app.rename_project(&"x".repeat(101)).is_err(), "101 characters are refused");
+        for good in ["Bracket", "  Bracket  ", "Bracket v1.2", "COM0", "LPT0", "console", "Bracket.con"] {
+            assert!(app.rename_project(good).is_ok(), "{good:?} is allowed");
+        }
+        assert!(app.rename_project(&"x".repeat(100)).is_ok(), "100 characters are allowed");
+        app.rename_project("Bracket").unwrap();
+        // The edit stays open with the reason, the old name stands.
+        assert!(app.begin_tab_rename());
+        app.tab_rename.as_mut().unwrap().name = "NUL".to_string();
+        assert!(!app.accept_tab_rename(), "refused: the field stays open");
+        assert!(app.tab_rename.as_ref().unwrap().reason.is_some());
+        assert_eq!(app.project.name, "Bracket");
+        app.cancel_tab_rename();
+        release(&mut app);
+    }
+
+    #[test]
+    fn the_tab_edit_works_while_a_scan_runs_but_not_while_a_save_runs() {
+        let mut app = app();
+        app.capture = Capture::Running;
+        assert!(app.begin_tab_rename(), "a running scan does not block the name edit");
+        app.tab_rename.as_mut().unwrap().name = "Bracket".to_string();
+        assert!(app.accept_tab_rename());
+        assert_eq!(app.project.name, "Bracket");
+        app.capture = Capture::Idle;
+        // A save runs: refused, with the reason for the tooltip.
+        app.busy = Some("Saving the project".to_string());
+        assert!(app.save_running());
+        assert!(!app.begin_tab_rename());
+        assert_eq!(app.tab_rename_blocked().as_deref(), Some("Wait for the save to finish"));
+        app.busy = None;
+        assert!(!app.save_running());
+        assert!(app.begin_tab_rename());
+        app.cancel_tab_rename();
+        release(&mut app);
+    }
+
+    #[test]
+    fn a_saved_project_refuses_the_tab_edit_and_save_as_offers_another_name() {
+        let dir = temp_dir("tabeditsaved");
+        let mut app = app();
+        add_fixed_pass(&mut app, 1, table_and_block(), Transform::default());
+        app.save_project(dir.join("Bracket"));
+        finish_job(&mut app);
+        assert!(app.project.named);
+        assert!(!app.begin_tab_rename(), "a saved project is renamed by Save As…");
+        assert_eq!(
+            app.tab_rename_blocked().as_deref(),
+            Some("Saved as Bracket. Save As… saves it under another name")
+        );
+        // Save As… opens the card with the project's place in the fields.
+        app.open_tool(Tool::SaveProject);
+        assert_eq!(app.settings.save_name, "Bracket");
+        assert_eq!(app.settings.save_folder, dir.display().to_string());
+        app.close_tool();
+        release(&mut app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn everything_that_shows_the_name_follows_the_tab_edit() {
+        // A new project has no given name: "Untitled project" is not one.
+        let mut empty = app();
+        assert!(empty.project.name == "Untitled project" && !empty.project.named);
+        release(&mut empty);
+        let mut app = app();
+        app.rename_project("Bracket v1.2").unwrap();
+        assert_eq!(app.export_default_name(ExportFormat::PlyCloud), "Bracket v1.2 points.ply");
+        let labels = app.tab_labels();
+        assert_eq!(labels[0].name, "Bracket v1.2", "the tab shows it");
+        release(&mut app);
+    }
+
+    #[test]
+    fn two_tabs_name_their_projects_independently_and_switching_ends_the_edit() {
+        let mut app = app();
+        app.rename_project("One").unwrap();
+        app.new_tab();
+        assert_eq!(app.project.name, "Untitled project", "no open tab holds that name now");
+        app.rename_project("Two").unwrap();
+        app.switch_tab(0);
+        assert_eq!(app.project.name, "One");
+        assert_eq!(app.settings.save_name, "One", "each tab keeps its own Save card fields");
+        // An edit in progress ends when the tab is left.
+        assert!(app.begin_tab_rename());
+        app.new_tab();
+        assert!(app.tab_rename.is_none(), "switching tabs drops the edit");
+        release(&mut app);
     }
 
     // ------------------------------------------------------------ capture records and replay

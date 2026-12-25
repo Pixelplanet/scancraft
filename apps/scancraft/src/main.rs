@@ -473,7 +473,7 @@ impl ScanCraft {
 
     fn shortcuts(&mut self, ctx: &egui::Context) {
         let app = &mut self.app;
-        if app.pass_rename.is_some() || ctx.egui_wants_keyboard_input() {
+        if app.pass_rename.is_some() || app.tab_rename.is_some() || ctx.egui_wants_keyboard_input() {
             return;
         }
         if !app.setup_open && ctx.input(|i| i.key_pressed(egui::Key::F2)) {

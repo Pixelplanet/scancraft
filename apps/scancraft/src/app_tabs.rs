@@ -117,6 +117,15 @@ pub enum ClosePrompt {
     Quit,
 }
 
+/// The active tab's name being edited in the tab strip (double-click or Rename…): the buffer,
+/// whether it takes the keyboard with all selected on the next frame, and the reason a typed name
+/// is refused (the field stays open then).
+pub struct TabRename {
+    pub name: String,
+    pub focus: bool,
+    pub reason: Option<String>,
+}
+
 /// One tab as the tab strip shows it.
 pub struct TabLabel {
     pub name: String,
@@ -134,6 +143,7 @@ impl ScanCraftApp {
     /// Swaps the active project's state with `tab`'s.
     pub(crate) fn swap_project(&mut self, tab: &mut ProjectTab) {
         self.pass_rename = None;
+        self.tab_rename = None;
         use std::mem::swap;
         swap(&mut self.passes, &mut tab.passes);
         swap(&mut self.next_pass_id, &mut tab.next_pass_id);
@@ -274,6 +284,74 @@ impl ScanCraftApp {
         self.toast = None;
         self.say(Tone::Normal, format!("Switched to {}", self.project.name));
         true
+    }
+
+    /// Starts editing the active tab's name (a double-click on the tab, Rename…, `--auto
+    /// edittab`): only a project that has never been saved, and not while an operation (a save)
+    /// runs. Works while a scan runs. Whether the edit started.
+    pub fn begin_tab_rename(&mut self) -> bool {
+        if self.tab_rename_blocked().is_some() {
+            return false;
+        }
+        self.tab_rename = Some(TabRename { name: self.project.name.clone(), focus: true, reason: None });
+        true
+    }
+
+    /// Whether a save job runs right now (any tab: the app runs one job at a time). A running
+    /// scan does not block the tab's name edit, a save does.
+    pub fn save_running(&self) -> bool {
+        self.project.saving.is_some() || self.busy.as_deref().is_some_and(|what| what.starts_with("Saving"))
+    }
+
+    /// Why the active tab's name cannot be edited now (the tooltip's reason; `None`: it can).
+    pub fn tab_rename_blocked(&self) -> Option<String> {
+        if self.project.path.is_some() {
+            return Some(format!("Saved as {}. Save As… saves it under another name", self.project.name));
+        }
+        if self.save_running() {
+            return Some("Wait for the save to finish".to_string());
+        }
+        None
+    }
+
+    /// Gives the project the name `name` (the tab's edit, `--auto rename:`): validated by
+    /// `crate::storage::name_problem`, the trimmed name kept. The Save card's Name field follows
+    /// while the project has no place.
+    pub fn rename_project(&mut self, name: &str) -> Result<(), String> {
+        let name = name.trim();
+        if let Some(why) = crate::storage::name_problem(name) {
+            return Err(why.to_string());
+        }
+        self.project.name = name.to_string();
+        self.project.named = true;
+        if self.project.path.is_none() {
+            self.settings.save_name = name.to_string();
+        }
+        Ok(())
+    }
+
+    /// Takes the edited tab name (Enter or a click elsewhere). A refused name keeps the field open
+    /// with its reason below the tab. Whether the edit ended.
+    pub fn accept_tab_rename(&mut self) -> bool {
+        let Some(edit) = self.tab_rename.as_mut() else { return false };
+        let name = edit.name.clone();
+        match self.rename_project(&name) {
+            Ok(()) => {
+                self.tab_rename = None;
+                true
+            }
+            Err(why) => {
+                if let Some(edit) = self.tab_rename.as_mut() {
+                    edit.reason = Some(why);
+                }
+                false
+            }
+        }
+    }
+
+    /// Esc: leaves the old name.
+    pub fn cancel_tab_rename(&mut self) {
+        self.tab_rename = None;
     }
 
     /// A name for a new project that no open tab uses: "Untitled project", "Untitled project 2", …

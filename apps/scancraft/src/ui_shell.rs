@@ -203,9 +203,17 @@ fn project_tabs(app: &mut ScanCraftApp, ui: &mut egui::Ui, bar: Rect, left: f32,
     let overflow_w = 28.0;
     let font = fonts::semibold(t.font_label);
     let room = (right - left).max(0.0);
+    let active = labels.iter().position(|l| l.active).unwrap_or(0);
+    // The active tab's name being edited (double-click, Rename…): its text becomes a field.
+    let editing = app.tab_rename.is_some().then_some(active);
     let desired: Vec<f32> = labels
         .iter()
-        .map(|l| tab_natural_width(ui.painter().layout_no_wrap(l.name.clone(), font.clone(), t.app_bar_text).size().x, l.work_dir.is_some()))
+        .enumerate()
+        .map(|(i, l)| {
+            let w = tab_natural_width(ui.painter().layout_no_wrap(l.name.clone(), font.clone(), t.app_bar_text).size().x, l.work_dir.is_some());
+            // The tab being edited is wide enough to type in.
+            if Some(i) == editing { (w + 120.0).max(240.0) } else { w }
+        })
         .collect();
     let (mut widths, fits) = tab_widths(&desired, room, gap);
     if !fits {
@@ -215,7 +223,6 @@ fn project_tabs(app: &mut ScanCraftApp, ui: &mut egui::Ui, bar: Rect, left: f32,
     // When they do not all fit the last `overflow_w` points hold the list button; the tabs must
     // stay inside [left, tabs_right].
     let tabs_right = if fits { right } else { right - overflow_w - gap };
-    let active = labels.iter().position(|l| l.active).unwrap_or(0);
     let (mut first, mut last) = (0usize, labels.len());
     if !fits {
         // The window of consecutive tabs containing the active one, as many whole tabs as fit.
@@ -240,7 +247,16 @@ fn project_tabs(app: &mut ScanCraftApp, ui: &mut egui::Ui, bar: Rect, left: f32,
     let mut switch_to = None;
     let mut close = None;
     let mut add_from = None;
+    let mut rename_from = None;
+    let mut save_as_from = None;
+    let mut rename_after_switch = false;
+    let mut edit_tab_left = None;
     let active_name = labels.iter().find(|l| l.active).map(|l| l.name.clone()).unwrap_or_default();
+    enum EditAction {
+        None,
+        Accept,
+        Cancel,
+    }
     for (i, l) in labels.iter().enumerate().take(last).skip(first) {
         let w = widths[i].min(tabs_right - x);
         if w < 40.0 {
@@ -268,7 +284,46 @@ fn project_tabs(app: &mut ScanCraftApp, ui: &mut egui::Ui, bar: Rect, left: f32,
             text_left += 13.0;
         }
         let text_rect = Rect::from_min_max(pos2(text_left, tab.top()), pos2(tab.right() - dot_w - close_w - 4.0, tab.bottom()));
-        kit::paint_text(ui.painter(), text_rect, &l.name, font.clone(), ink);
+        if Some(i) == editing {
+            // The tab's text becomes an edit field, all selected; Enter or a click elsewhere
+            // takes the name, Esc leaves the old one.
+            edit_tab_left = Some(tab.left());
+            let mut action = EditAction::None;
+            {
+                let edit = app.tab_rename.as_mut().expect("editing");
+                let id = ui.id().with(("project_tab_edit", i));
+                let out = ui
+                    .scope_builder(egui::UiBuilder::new().max_rect(text_rect), |ui| {
+                        egui::TextEdit::singleline(&mut edit.name).id(id).font(font.clone()).desired_width(text_rect.width()).show(ui)
+                    })
+                    .inner;
+                if edit.focus {
+                    out.response.request_focus();
+                    let mut state = out.state;
+                    let n = edit.name.chars().count();
+                    state.cursor.set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(n))));
+                    state.store(ui.ctx(), id);
+                    edit.focus = false;
+                }
+                let (enter, esc) = ui.input(|i| (i.key_pressed(egui::Key::Enter), i.key_pressed(egui::Key::Escape)));
+                if esc && out.response.has_focus() {
+                    action = EditAction::Cancel;
+                } else if enter && out.response.has_focus() {
+                    action = EditAction::Accept;
+                } else if out.response.lost_focus() {
+                    action = EditAction::Accept;
+                }
+            }
+            match action {
+                EditAction::Accept => {
+                    app.accept_tab_rename();
+                }
+                EditAction::Cancel => app.cancel_tab_rename(),
+                EditAction::None => {}
+            }
+        } else {
+            kit::paint_text(ui.painter(), text_rect, &l.name, font.clone(), ink);
+        }
         if l.dirty {
             ui.painter().circle_filled(pos2(tab.right() - close_w - dot_w / 2.0 - 2.0, tab.center().y), 3.0, ink);
         }
@@ -289,21 +344,57 @@ fn project_tabs(app: &mut ScanCraftApp, ui: &mut egui::Ui, bar: Rect, left: f32,
             (None, _) if l.dirty => "Not saved yet · unsaved changes".to_string(),
             (None, _) => "Not saved yet".to_string(),
         };
+        // An unsaved tab's tooltip ends with how to name it (or why that waits).
+        let state = if l.path.is_none() {
+            let hint = if l.active {
+                match app.tab_rename_blocked() {
+                    Some(why) => format!(" · {why}"),
+                    None => " · Double-click to name it".to_string(),
+                }
+            } else {
+                " · Double-click to name it".to_string()
+            };
+            format!("{state}{hint}")
+        } else {
+            state
+        };
         let tip = match blocked {
             Some(why) if !l.active => format!("{}\n{state}\n{why}", l.name),
             _ => format!("{}\n{state}", l.name),
         };
         let resp = resp.on_hover_text(tip);
-        if !l.active {
-            resp.context_menu(|ui| {
+        resp.context_menu(|ui| {
+            let rename_why = if l.path.is_some() {
+                Some(format!("Saved as {}. Save As… saves it under another name", l.name))
+            } else if app.save_running() {
+                Some("Wait for the save to finish".to_string())
+            } else {
+                None
+            };
+            if kit::menu_item(ui, "Rename…", kit::Button::Normal, rename_why.is_none(), rename_why.as_deref().unwrap_or("")) {
+                rename_from = Some(i);
+            }
+            let save_why = app.tool_blocked(Tool::SaveProject);
+            if kit::menu_item(ui, "Save As…", kit::Button::Normal, save_why.is_none(), save_why.unwrap_or("")) {
+                save_as_from = Some(i);
+            }
+            if !l.active {
                 let why = app.import_blocked().unwrap_or("");
                 if kit::menu_item(ui, &format!("Add Passes to {}", active_name), kit::Button::Normal, why.is_empty(), why) {
                     add_from = Some(i);
                 }
-            });
-        }
+            }
+        });
         if close_resp.on_hover_text(if l.dirty { "Close (asks to save first)" } else { "Close" }).clicked() {
             close = Some(i);
+        } else if resp.double_clicked() {
+            // A double-click on another tab switches to it and then edits.
+            if i == active {
+                app.begin_tab_rename();
+            } else {
+                switch_to = Some(i);
+                rename_after_switch = true;
+            }
         } else if resp.clicked() {
             switch_to = Some(i);
         }
@@ -341,8 +432,34 @@ fn project_tabs(app: &mut ScanCraftApp, ui: &mut egui::Ui, bar: Rect, left: f32,
         app.add_tab_passes(i);
     } else if let Some(i) = close {
         app.request_close_tab(i);
+    } else if let Some(i) = rename_from {
+        // Rename… starts the same edit as a double-click (on another tab: switch first).
+        if i != app.active_tab {
+            app.switch_tab(i);
+        }
+        if app.active_tab == i {
+            app.begin_tab_rename();
+        }
+    } else if let Some(i) = save_as_from {
+        if i != app.active_tab {
+            app.switch_tab(i);
+        }
+        if app.active_tab == i {
+            app.open_tool(Tool::SaveProject);
+        }
     } else if let Some(i) = switch_to {
         app.switch_tab(i);
+        if rename_after_switch && app.active_tab == i {
+            app.begin_tab_rename();
+        }
+    }
+    // A refused name: the reason below the tab, while the field stays open.
+    if let Some(edit) = &app.tab_rename {
+        if let (Some(why), Some(x)) = (&edit.reason, edit_tab_left) {
+            egui::Area::new(egui::Id::new("project_tab_rename_reason")).fixed_pos(pos2(x, bar.bottom() + 2.0)).show(ui.ctx(), |ui| {
+                ui.colored_label(t.warning, why);
+            });
+        }
     }
 }
 

@@ -46,7 +46,8 @@
 //!   (steps wait while discovery, a connect or a preview start is running), `wifi` (opens the
 //!   Connect stage's Scanner Wi-Fi section and reads the settings; later steps wait for it);
 //!   `size:<w>,<h>` (window inner size in points),
-//!   `rename:<project name>`, `askquit` (the unsaved-changes quit question),
+//!   `rename:<project name>` (names the project as the tab's edit does), `edittab` (starts the
+//!   tab's name edit), `askquit` (the unsaved-changes quit question),
 //!   Save card: `savename:<name>`, `savein:<folder>`, `saveform:<folder|bundle>` (its three fields),
 //!   `drag:<x>,<y>,<dx>,<dy>` (a left-button drag in points, injected as egui input so it works
 //!   without window focus), `rclick:<x>,<y>` (a right-button click, for context menus),
@@ -430,7 +431,16 @@ impl Script {
                     ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(w, h)));
                 }
             }
-            "rename" => app.project.name = arg.to_string(),
+            "rename" => {
+                if let Err(why) = app.rename_project(arg) {
+                    eprintln!("rename refused: {why}");
+                }
+            }
+            "edittab" => {
+                if !app.begin_tab_rename() {
+                    eprintln!("tab edit refused: {:?}", app.tab_rename_blocked());
+                }
+            }
             // The Save card's three fields (the card must be open for them to be seen).
             "savename" => app.settings.save_name = arg.to_string(),
             "savein" => app.settings.save_folder = arg.to_string(),
