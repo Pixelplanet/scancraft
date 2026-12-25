@@ -746,3 +746,78 @@ fn a_clock_that_goes_back_during_a_loss_forgets_the_places() {
     assert!(pass.see(100, &far, &at_x(0.)).is_none());
     assert!(pass.tracker.returns.located.is_empty());
 }
+
+/// A pass whose stored views are tried in three groups. During a pause the platter was turned by
+/// hand to the side that looks like the last one, or it only stood still. Only the views of one of
+/// the groups lead to that other side.
+#[test]
+fn a_side_that_only_some_frames_look_at_stays_in_question() {
+    for (alike, scene) in [(true, post(|a| twin(a) + 0.02 * (a - 1.).cos())), (false, post(uneven))] {
+        for group in 0..3u64 {
+            let mut pass = Pass::new(true);
+            pass.track(&scene, 0, 2000, turning);
+            for deg in (0..360).step_by(10) {
+                let pose = turned(deg as f32);
+                let (seen, _) = view(&scene, &pose, 500 + deg, 0.1);
+                let seen: Vec<_> = seen.points.iter().map(|p| (Vec3::from(p.position), Vec3::from(p.normal))).collect();
+                pass.tracker.registration_model_add(&pose, &seen, None);
+            }
+            // Views of the two halves of the part, most of them from too far up to lead anywhere.
+            let like = pass.tracker.keyframes().last().unwrap().to_data();
+            let views = (0..192u64).map(|id| {
+                let side = if id / 64 == group { 180. } else { 0. };
+                let mut pose = turned(side + 10. * (id % 8) as f32);
+                pose.translation.z += 35. * (id / 8 % 8 + if id / 64 == (group + 2) % 3 { 8 } else { 0 }) as f32;
+                Keyframe::from_data(KeyframeData { id, pose, ..like.clone() })
+            });
+            pass.tracker.keyframes = views.collect();
+            assert_eq!(Tracker::screening_frames(pass.tracker.view_starts(&[(CENTRE, Vec3::Y)]).len()), 3);
+            pass.tracker.note_pause();
+            let from = if alike { 199.5 } else { 19.5 };
+            let found = pass.found(&scene, 6950, 50, 12, |ms| turned(from + (ms - 6950) as f32 * 0.01));
+            if alike {
+                assert!(found.is_none(), "group {group}: {found:?}");
+                assert_eq!(pass.reason(), "ambiguous", "group {group}");
+            } else {
+                assert!(found.is_some_and(|(i, mm, deg)| i >= 2 && mm < 5. && deg < 1.), "group {group}: {found:?} {}", pass.reason());
+            }
+        }
+    }
+}
+
+/// A part that the pass knows from every side is turned by hand during a pause of three seconds,
+/// further than the platter turns in that time.
+#[test]
+fn a_part_turned_by_hand_in_a_short_pause_comes_back() {
+    let scene = post(uneven);
+    for side in [130f32, 220., 300.] {
+        let mut pass = Pass::new(true);
+        pass.track(&scene, 0, 36_500, turning);
+        pass.tracker.note_pause();
+        let found = pass.found(&scene, 39_500, 50, 12, |ms| turned(side + (ms - 39_500) as f32 * 0.01));
+        assert!(found.is_some_and(|(_, mm, deg)| mm < 5. && deg < 1.), "{side}: {found:?} {}", pass.reason());
+    }
+}
+
+/// The same with a part whose two sides look alike: knowing every side does not tell which one it is.
+/// Only frames that fit one of them clearly better than the other do.
+#[test]
+fn like_sides_stand_against_each_other_after_a_pause() {
+    let scene = post(|a| twin(a) + 0.05 * (a - 1.).cos());
+    for side in [4.5f32, 184.5] {
+        for paused in [5000u64, 12_000] {
+            let mut pass = Pass::new(true);
+            pass.track(&scene, 0, 36_500, turning);
+            pass.tracker.note_pause();
+            for i in 0..12 {
+                let ms = 36_450 + paused + 50 * i;
+                if let Some((_, deg)) = pass.see(ms, &scene, &turned(side + 0.5 * i as f32)) {
+                    assert!(deg < 1., "{side}, {paused} ms, frame {i}: {deg} degrees off");
+                    break;
+                }
+                // After twelve seconds the platter may have come to either side by itself.
+                assert!(paused > 5000 || pass.reason() == "ambiguous", "{side}, frame {i}: {}", pass.reason());
+            }
+        }
+    }
+}

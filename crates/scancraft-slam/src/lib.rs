@@ -1840,6 +1840,7 @@ impl Tracker {
         let confirming = self.unconfirmed.is_some();
         let gap_depth = depth.filter(|_| self.missed_input());
         let gap = gap_depth.is_some();
+        let mut turned_by_hand = false;
         let stale_gap = gap && self.last_accepted.zip(self.frame_time_ms)
             .is_some_and(|((ms,_),now)| now.saturating_sub(ms)>STALE_POSE_MS);
         if !stale_gap { self.returns.clear_pending(); }
@@ -1866,6 +1867,8 @@ impl Tracker {
                     now.saturating_sub(ms) > STALE_POSE_MS || (!self.recovery_only && large_pose_step(&p, &r.pose))));
             accepted = Some((r, c, tentative, "gap"));
             guesses.clear();
+            // Found among all sides after a pause: the platter's rate says nothing about it.
+            turned_by_hand = search.any_turn && self.paused_ms > 0;
         }
         let relock_ratio = self.config.relocalize_min_inlier_ratio.max(self.config.min_inlier_ratio);
         let relock_conflict = self.config.relocalize_max_visibility_conflict.min(self.config.max_visibility_conflict);
@@ -2141,7 +2144,7 @@ impl Tracker {
         if !self.pose_led && depth.is_some() && self.slide_risk(&result.pose, conflict) {
             return self.reject_registration(result.inliers, result.rmse_mm, conflict);
         }
-        if (relocalized || confirming || self.lost_frames != 0) && self.turn_limit_refuses(&result.pose) {
+        if (relocalized || confirming || self.lost_frames != 0) && !turned_by_hand && self.turn_limit_refuses(&result.pose) {
             log::info!("recovery refused time={:?}: turns faster than the turntable", self.frame_time_ms);
             return self.reject_registration(result.inliers, result.rmse_mm, conflict);
         }
