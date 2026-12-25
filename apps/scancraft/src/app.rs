@@ -3699,7 +3699,7 @@ impl ScanCraftApp {
                     }
                 }
             }
-            self.note_depth(u.tracking.is_some(), Instant::now());
+            self.note_depth(u.tracking.is_some() || u.ai_held, Instant::now());
             if let Some(t) = u.tracking {
                 self.show_tracking(t, Instant::now());
                 self.note_marker_map_wait();
@@ -6419,9 +6419,10 @@ impl ScanCraftApp {
             && self.near_hold
     }
 
-    /// A frame of the capture arrived, `placed` or without anything to place it by.
-    fn note_depth(&mut self, placed: bool, now: Instant) {
-        if placed || self.capture != Capture::Running || self.marker_maps.capturing() {
+    /// A frame of the capture arrived, `usable` or without anything to place it by. (One that waits
+    /// for the object mask is usable: the mask's own words say what is missing.)
+    fn note_depth(&mut self, usable: bool, now: Instant) {
+        if usable || self.capture != Capture::Running || self.marker_maps.capturing() {
             self.no_depth_since = None;
         } else {
             self.no_depth_since.get_or_insert(now);
@@ -18726,6 +18727,7 @@ pub(crate) mod tests {
         pump(&mut app, Duration::from_secs(60), "capture running", &|a| a.capture == Capture::Running);
         let id = app.active_pass.unwrap();
         pump(&mut app, Duration::from_secs(60), "pre-click held", &|a| capture_of(a, id).lock().unwrap().record.total_frames().ai_held >= 3);
+        assert!(app.no_depth_since.is_none(), "a frame that waits for the click is not one without depth");
         app.trigger_live_ai(crate::live_ai::LiveAction::Include { nx: 0.5, ny: 0.5 });
         pump(&mut app, Duration::from_secs(60), "masked frames recorded", &|a| logged(a, id) >= 5);
         app.stop_scan();
@@ -21669,6 +21671,7 @@ pub(crate) mod tests {
 
     fn scan_update(points: Vec<Point3D>) -> ScanUpdate {
         ScanUpdate {
+            ai_held: false,
             auto_turntable: false,
             ir_image: None,
             depth_image: None,

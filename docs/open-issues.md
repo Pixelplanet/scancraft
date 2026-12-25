@@ -1760,13 +1760,18 @@ out.
 
 Two testers used the app on the simulator and on synthetic parts before the build. Fixed in it: Continue Pass
 by shape could go on at a wrong side, up to half a turn off (it now takes a place only on the checks of a
-return after a long loss, and none at all when the part looks alike from several sides); frames without any
-depth still read "Tracking". Left open:
+return after a long loss, and none at all when a stored view of the part could be taken for one of another
+side); frames without any depth still read "Tracking". Left open:
 
 - **Continue Pass by shape, what it still cannot do.** A part whose sides are the same shape (box, jar) is
   refused: only markers or the colour picture could tell its sides apart. When just one side of such a part
-  has been scanned, nothing stored shows that the sides are alike, and a wrong side can still be taken. A side
-  far from every scanned one is not found (as intended: turn a known side to the scanner).
+  has been scanned, nothing stored shows that the sides are alike, and a wrong side can still be taken (seen
+  on one of six recordings, half a turn off). A side that no view of the pass shows is not found (as intended:
+  turn a known side to the scanner). A known side is refused as well when the frame fits worse than is usual
+  for the pass, because the pass itself has drifted there.
+- **Continue Pass on a turntable: the platter found at another height.** The new session finds the platter
+  afresh. At 2 of 16 places on the simulator (window 250-500 mm) it took a plane 8 mm lower than the pass did,
+  and no frame was placed. Start from the pass's own platter instead. Turning the part a little further helps.
 - **Turntable stopped during a loss.** When the platter stands still while the pass is lost and turns again
   later, the pass stays lost. Stop, then Continue This Pass, gets it back.
 - **Memory while saving a long session.** All pictures of all passes are built in memory: 7.3 GB on a 15-pass

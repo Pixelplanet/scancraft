@@ -1187,6 +1187,7 @@ pub async fn scan_worker_in(
         carried_points.extend(new_points);
         carried_keyframes.extend(keyframe);
         let update = ScanUpdate {
+            ai_held: hold_for_ai,
             auto_turntable: std::mem::take(&mut carried_switch),
             ir_image,
             depth_image,
@@ -1583,6 +1584,7 @@ pub async fn preview_worker(mut frames: mpsc::Receiver<PreviewFrame>, ui: mpsc::
         let ir_image = frame.ir_image.as_ref().or(frame.rgb_image.as_ref()).and_then(|img| ir_preview(img, 320));
         let color_image = frame.rgb_image.as_ref().and_then(|img| rgb_preview(img, 320));
         let update = ScanUpdate {
+            ai_held: false,
             auto_turntable: false,
             ir_image,
             depth_image: None,

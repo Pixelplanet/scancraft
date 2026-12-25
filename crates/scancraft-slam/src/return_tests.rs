@@ -32,6 +32,43 @@ fn view(scene: &[(Vec3, Vec3)], pose: &Transform, seed: u64, noise: f32) -> (Poi
     (cloud, depth)
 }
 
+/// As a scanner sees it: a depth image without gaps, in which near things hide those behind them, and
+/// the points of what shows. ([`view`]'s image is too coarse for the free space of a keyframe.)
+fn dense_view(scene: &[(Vec3, Vec3)], pose: &Transform, seed: u64, noise: f32) -> (PointCloud, DepthMap) {
+    let (w, h) = (320i32, 256i32);
+    let k = PinholeIntrinsics { fx: 400., fy: 400., cx: 159.5, cy: 127.5 };
+    let inv = pose.inverse();
+    let mut near = vec![f32::MAX; (w * h) as usize];
+    let seen: Vec<_> = scene
+        .iter()
+        .map(|&(p, n)| (inv.transform_point3(p), inv.rotation * n))
+        .filter(|(q, m)| q.y > 1. && m.dot(*q) < 0.)
+        .map(|(q, m)| (q, m, (k.fx * q.x / q.y + k.cx).round() as i32, (k.cy - k.fy * q.z / q.y).round() as i32))
+        .filter(|&(_, _, u, v)| (0..w).contains(&u) && (0..h).contains(&v))
+        .collect();
+    for &(q, _, u, v) in &seen {
+        for (u, v) in (-1..=1).flat_map(|dv| (-1..=1).map(move |du| (u + du, v + dv))) {
+            if (0..w).contains(&u) && (0..h).contains(&v) {
+                let pixel = &mut near[(v * w + u) as usize];
+                *pixel = pixel.min(q.y);
+            }
+        }
+    }
+    let mut s = (seed as u32).wrapping_mul(2654435761).max(1);
+    let mut cloud = PointCloud::new();
+    for (q, m, u, v) in seen {
+        if q.y < near[(v * w + u) as usize] + 3. {
+            s ^= s << 13;
+            s ^= s >> 17;
+            s ^= s << 5;
+            let q = q + Vec3::Y * (s as f32 / u32::MAX as f32 - 0.5) * 2. * noise;
+            cloud.push(Point3D::new(q.to_array()).with_normal(m.to_array()));
+        }
+    }
+    let data = near.iter().map(|d| if *d < f32::MAX { (d / 0.01) as u16 } else { 0 }).collect();
+    (cloud, DepthMap::new(w as u32, h as u32, 0.01, data).with_intrinsics(k))
+}
+
 struct Pass {
     tracker: Tracker,
     /// The pose of the first frame is the origin of the pass.
@@ -41,18 +78,21 @@ struct Pass {
     relocalized: bool,
     /// How far a point is off its surface at most (mm).
     noise: f32,
+    /// Frames as [`dense_view`] makes them, not [`view`].
+    dense: bool,
 }
 
 impl Pass {
     fn new(turntable: bool) -> Self {
         let mut tracker = Tracker::new();
         tracker.set_turntable_turn_limit(turntable);
-        Self { tracker, first: None, frame: 0, relocalized: false, noise: 0.1 }
+        Self { tracker, first: None, frame: 0, relocalized: false, noise: 0.1, dense: false }
     }
 
     /// Shows one frame. The error of its pose (mm, degrees) if it was placed.
     fn see(&mut self, ms: u64, scene: &[(Vec3, Vec3)], pose: &Transform) -> Option<(f32, f32)> {
-        let (cloud, depth) = view(scene, pose, self.frame + 1, self.noise);
+        let shown = if self.dense { dense_view } else { view };
+        let (cloud, depth) = shown(scene, pose, self.frame + 1, self.noise);
         self.frame += 1;
         self.tracker.set_frame_context(self.frame, ms, false);
         let turntable = self.tracker.turn_history.is_some();
@@ -1070,5 +1110,144 @@ fn continue_pass_in_numbers() {
     println!("part, side known: right / wrong / not found");
     for ((name, known), n) in table {
         println!("{name}, {known}: {} / {} / {}", n[0], n[1], n[2]);
+    }
+}
+
+/// A round platter with `parts` standing on it: their section, place (mm off its centre) and height.
+fn platter(parts: &[(&dyn Fn(f32) -> f32, Vec3, f32)]) -> Surface {
+    let floor = CENTRE - Vec3::Z * 33.;
+    let mut points = Vec::new();
+    for i in -90..=90 {
+        for j in -90..=90 {
+            let at = Vec3::new(i as f32, j as f32, 0.);
+            if at.length() <= 90. {
+                points.push((floor + at, Vec3::Z));
+            }
+        }
+    }
+    for &(section, at, height) in parts {
+        points.retain(|(p, _)| {
+            let d = *p - floor - at;
+            d.length() > section(d.y.atan2(d.x))
+        });
+        for i in 0..360 {
+            let a = (i as f32).to_radians();
+            let (r, dr) = (section(a), (section(a + 0.01) - section(a - 0.01)) / 0.02);
+            let out = Vec3::new(a.cos(), a.sin(), 0.);
+            let normal = (out * r - Vec3::new(-a.sin(), a.cos(), 0.) * dr).normalize();
+            points.extend((0..=height as usize).map(|z| (floor + at + Vec3::Z * z as f32 + out * r, normal)));
+            let top = |k: usize| floor + at + Vec3::Z * height + out * r * k as f32 / 20.;
+            points.extend((1..=20).filter(|k| i % (20 / k).max(1) == 0).map(|k| (top(k), Vec3::Z)));
+        }
+    }
+    points
+}
+
+/// The scanner beside the platter, looking down on it, the platter turned by `deg`.
+fn above(deg: f32) -> Transform {
+    compose(&turned(deg), &{
+        let rotation = Quat::from_rotation_x(-35f32.to_radians());
+        Transform { rotation, translation: CENTRE - rotation * CENTRE, scale: Vec3::ONE }
+    })
+}
+
+/// Three things on a platter.
+fn three_things() -> Surface {
+    let round = |r: f32| move |_: f32| r;
+    platter(&[(&round(14.), Vec3::new(-18., 10., 0.), 45.), (&round(11.), Vec3::new(22., 14., 0.), 28.), (&|a| 0.4 * prism(4.)(a), Vec3::new(4., -24., 0.), 20.)])
+}
+
+/// A pass that saw `scene` on the platter over `arc` degrees, stored, and what continues it.
+fn on_a_platter(scene: &Surface, turntable: bool, arc: u64, noise: f32) -> impl Fn() -> Pass + Sync {
+    let new = move || {
+        let mut pass = Pass::new(turntable);
+        (pass.noise, pass.dense) = (noise, true);
+        pass
+    };
+    let mut pass = new();
+    for i in 0..=arc {
+        pass.see(i * 50, scene, &above(i as f32));
+    }
+    let stored: Vec<_> = pass.tracker.keyframes().iter().map(|k| k.to_data()).collect();
+    move || {
+        let mut again = new();
+        again.tracker = Tracker::from_keyframes(TrackerConfig::default(), stored.iter().map(|k| Keyframe::from_data(k.clone())).collect());
+        again.tracker.set_turntable_turn_limit(turntable);
+        (again.first, again.frame) = (Some(above(0.)), 5000);
+        assert!(again.tracker.begin_locating());
+        again
+    }
+}
+
+/// Most of what the scanner sees is the platter, and that fits from every side. The things on it do
+/// not: Continue Pass goes on at every side it knows, and at no other. (The first rule against sides
+/// that look alike refused such a pass everywhere.)
+#[test]
+fn continue_pass_knows_its_sides_on_a_round_platter() {
+    use rayon::prelude::*;
+    let scene = three_things();
+    [(false, 0.8), (true, 0.8), (true, 0.4)].par_iter().for_each(|&(turntable, noise)| {
+        let again = on_a_platter(&scene, turntable, 130, noise);
+        [(5., true), (65., true), (130., true), (200., false), (260., false)].par_iter().for_each(|&(side, known)| {
+            let mut pass = again();
+            let found = pass.found(&scene, 100_000, 50, 8, |ms| above(side - (ms - 100_000) as f32 * 0.004));
+            let right = found.is_some_and(|(_, mm, deg)| mm < 5. && deg < 2.);
+            assert!(if known { right } else { found.is_none() }, "turntable {turntable}, {noise} mm, {side}: {found:?} {}", pass.reason());
+            assert_ne!(pass.tracker.alike, Some(true));
+        });
+    });
+}
+
+/// [`continue_pass_in_numbers`] for parts on a platter.
+#[test]
+#[ignore = "measurement"]
+fn continue_pass_on_a_platter_in_numbers() {
+    use rayon::prelude::*;
+    let round = |r: f32| move |_: f32| r;
+    let scenes: Vec<(&str, Surface)> = vec![
+        ("three things", three_things()),
+        ("uneven", platter(&[(&|a| 0.8 * uneven(a), Vec3::ZERO, 40.)])),
+        ("box", platter(&[(&|a| 0.9 * prism(4.)(a), Vec3::ZERO, 40.)])),
+        ("box, off centre", platter(&[(&|a| 0.7 * prism(4.)(a), Vec3::new(25., 10., 0.), 40.)])),
+        ("jar, small box", platter(&[(&round(24.), Vec3::ZERO, 40.), (&|a| 0.25 * prism(4.)(a), Vec3::new(38., 0., 0.), 12.)])),
+    ];
+    let mut cases = Vec::new();
+    for (name, scene) in &scenes {
+        for turntable in [false, true] {
+            for arc in [40u64, 130, 200] {
+                cases.extend([0.1f32, 0.8].map(|noise| (*name, scene, turntable, arc, noise)));
+            }
+        }
+    }
+    let rows: Vec<_> = cases
+        .par_iter()
+        .flat_map_iter(|&(name, scene, turntable, arc, noise)| {
+            let again = on_a_platter(scene, turntable, arc, noise);
+            let sides = [0., 0.25, 0.5, 0.75, 1.].map(|s| (s * arc as f32, true)).into_iter().chain([(arc as f32 + 70., false), (arc as f32 + 130., false)]);
+            sides
+                .map(|(side, known)| {
+                    let mut again = again();
+                    let found = again.found(scene, 100_000, 50, 12, |ms| above(side - (ms - 100_000) as f32 * 0.004));
+                    // The pass itself is up to 6 mm off by then.
+                    let class = match found {
+                        None => 2,
+                        Some((_, mm, deg)) if mm < 15. && deg < 5. => 0,
+                        _ => 1,
+                    };
+                    if std::env::var_os("EVAL_ROWS").is_some() && (class == 1 || class == 2 && known) {
+                        println!("{name}, turntable {turntable}, seen over {arc}, {noise} mm, at {side}: {found:?} {} {:?}", again.reason(), again.tracker.alike);
+                    }
+                    (name, turntable, known, class)
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    let mut table = std::collections::BTreeMap::new();
+    for (name, turntable, known, class) in rows {
+        table.entry((name, turntable, known)).or_insert([0; 3])[class] += 1;
+    }
+    println!("scene, turntable, side known: right / wrong / not found");
+    for ((name, turntable, known), n) in table {
+        println!("{name}, {turntable}, {known}: {} / {} / {}", n[0], n[1], n[2]);
     }
 }

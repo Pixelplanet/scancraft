@@ -993,17 +993,14 @@ impl Tracker {
     }
 }
 
-/// What Continue Pass asks of a place besides the re-location gates: the same as of a return after
-/// a long loss. Without it a pass that knows one side of a part went on at another one that looks
-/// alike, up to half a turn off (2026-12-25).
+/// What Continue Pass asks of a place besides the re-location gates: what a return far away after a long
+/// loss has to satisfy, also near the last pose and on a turntable, where the scanner or the platter
+/// may have gone on. Without it a pass that knows one side of a part went on at another one that
+/// looks alike, up to half a turn off (2026-12-25).
 pub(super) struct PlaceChecks<'a> {
-    /// The pose the last session ended at.
-    last: Transform,
     sample: Vec<(Vec3, Vec3)>,
-    /// Handheld only, as after a loss.
-    shape: Option<OffPlane>,
+    shape: OffPlane,
     views: Vec<(Transform, &'a FreeSpaceView)>,
-    usual: f32,
     max_rmse: f32,
     gate: f32,
     /// The part looks alike from several sides ([`Tracker::sides_alike`]).
@@ -1016,12 +1013,18 @@ const SIDES_APART_DEG: f32 = 45.;
 /// Stored views compared with each other to find sides that look alike, and the views each is started
 /// from.
 const ALIKE_VIEWS: (usize, usize) = (8, 32);
+/// Two sides count as alike up to this many times the residual that a place may have: few pairs of
+/// views are compared, and the frame that comes may show a flatter part of the side than they do.
+const ALIKE_RESIDUAL: f32 = std::f32::consts::SQRT_2;
 
 impl Tracker {
-    /// Whether some stored view of the pass fits its surface at another side too (a box, a jar): a
+    /// Whether some stored view of the pass could be taken for one from another side (a box, a jar): a
     /// frame that fits somewhere then does not say which side is in view. At the side in view
     /// itself the pass may know nothing yet, so no better fit shows up beside the wrong one.
-    pub(super) fn sides_alike(&self, target: &PlaneTarget, max_rmse: f32) -> bool {
+    ///
+    /// Such a view has to pass there what a frame has to ([`refuses_place`](Self::refuses_place)):
+    /// most points of a table or a platter fit from every side, whatever stands on it.
+    pub(super) fn sides_alike(&self, target: &PlaneTarget, fence: f32) -> bool {
         use rayon::prelude::*;
         let views: Vec<&Keyframe> = self.keyframes.iter().filter(|k| k.keyframe && !k.discarded).collect();
         let spread = |n: usize| {
@@ -1029,42 +1032,68 @@ impl Tracker {
             let views = &views;
             (0..count).map(move |i| views[i * (views.len() - 1) / (count - 1).max(1)])
         };
+        let gate = self.config.gates_mm.last().copied().unwrap_or(1.);
+        let max_rmse = (fence * ALIKE_RESIDUAL).min(self.config.max_rmse_mm);
+        let older = self.older_views();
         let apart = |a: &Transform, b: &Transform| a.rotation.angle_between(b.rotation).to_degrees() > SIDES_APART_DEG;
-        let pairs: Vec<_> = spread(ALIKE_VIEWS.0)
-            .flat_map(|a| spread(ALIKE_VIEWS.1).filter(move |b| apart(&a.pose, &b.pose)).map(move |b| (a, b)))
+        let shown: Vec<_> = spread(ALIKE_VIEWS.0)
+            .map(|a| {
+                let points: Vec<(Vec3, Vec3)> = a.registration.iter().map(PackedPoint::unpack).collect();
+                (a, sampled(&points), off_plane(&points, 2. * gate, 3. * fence))
+            })
             .collect();
-        pairs.par_iter().any(|(a, b)| {
-            let points: Vec<(Vec3, Vec3)> = a.registration.iter().map(PackedPoint::unpack).collect();
-            let points = sampled(&points);
+        let pairs: Vec<_> = shown
+            .iter()
+            .flat_map(|a| spread(ALIKE_VIEWS.1).filter(move |b| apart(&a.0.pose, &b.pose)).map(move |b| (a, b)))
+            .collect();
+        pairs.par_iter().any(|((a, points, shape), b)| {
             let rotation = b.pose.rotation;
             let translation = b.pose.transform_point3(b.centroid) - rotation * a.centroid;
             let start = Transform { rotation, translation, scale: Vec3::ONE };
-            let fit = point_to_plane::settled(&points, target, start, &self.config.gates_mm, self.config.iterations_per_gate);
-            fit.inlier_ratio >= self.config.relocalize_min_inlier_ratio && fit.rmse_mm <= max_rmse && apart(&fit.pose, &a.pose)
+            let fit = point_to_plane::settled(points, target, start, &self.config.gates_mm, self.config.iterations_per_gate);
+            let fits = fit.inlier_ratio >= self.config.relocalize_min_inlier_ratio && fit.rmse_mm <= max_rmse && apart(&fit.pose, &a.pose);
+            let limit = self.return_conflict_limit(2 * STALE_POSE_MS, points.len(), false);
+            fits && shape.explained(target, &fit.pose, gate)
+                && seen_through(points, &fit.pose, &older, 4. * gate) <= limit
+                && a.view.as_ref().is_none_or(|v| self.hides(v, &fit.pose, 4. * gate) <= limit)
         })
     }
 
-    /// The largest residual that is usual for a frame of this pass, read from its stored views (the
-    /// pass may come from a file), and the one that a place may have.
-    pub(super) fn stored_fence(&self, step_mm: f32) -> (f32, f32) {
+    /// The share of the model's surface that `view`, taken from `pose`, looked through, of what it
+    /// would show there.
+    fn hides(&self, view: &FreeSpaceView, pose: &Transform, margin: f32) -> f32 {
+        let inv = pose.inverse();
+        let surfels = self.registration_model.surfels();
+        let step = (surfels.len() / 20_000).max(1);
+        let (mut shown, mut through) = (0, 0);
+        for s in surfels.iter().step_by(step) {
+            let p = inv.transform_point3(s.position);
+            // What lies behind the measured surface is hidden, what looks away is not to be seen.
+            if (inv.rotation * s.normal).dot(p) < 0. && view.sees_through(p, -margin) {
+                shown += 1;
+                through += usize::from(view.sees_through(p, margin));
+            }
+        }
+        through as f32 / shown.max(1) as f32
+    }
+
+    /// The largest residual that a place may have, from what is usual for the stored views of this pass
+    /// (it may come from a file).
+    pub(super) fn stored_fence(&self, step_mm: f32) -> f32 {
         let views = self.keyframes.iter().rev().filter(|k| k.keyframe && !k.discarded);
         let fits = views
             .map(|k| (k.rmse_mm, k.registration.len()))
             .filter(|(rmse, n)| rmse.is_finite() && *rmse > 0. && *n > 0);
         let usual = Usual(fits.take(SUPPORT_HISTORY).collect()).limit();
-        let usual = usual.max(3. * step_mm / 12_f32.sqrt());
-        (usual, usual * RETURN_RESIDUAL)
+        usual.max(3. * step_mm / 12_f32.sqrt()) * RETURN_RESIDUAL
     }
 
-    pub(super) fn place_checks(&self, source: &[(Vec3, Vec3)], (usual, fence): (f32, f32)) -> PlaceChecks<'_> {
+    pub(super) fn place_checks(&self, source: &[(Vec3, Vec3)], fence: f32) -> PlaceChecks<'_> {
         let gate = self.config.gates_mm.last().copied().unwrap_or(1.);
-        let handheld = self.turn_history.is_none();
         PlaceChecks {
-            last: self.continue_from,
             sample: sampled(source),
-            shape: handheld.then(|| off_plane(source, 2. * gate, 3. * fence)),
+            shape: off_plane(source, 2. * gate, 3. * fence),
             views: self.older_views(),
-            usual,
             max_rmse: fence.min(self.config.max_rmse_mm.max(f32::EPSILON)),
             gate,
             alike: self.alike.unwrap_or(false),
@@ -1076,15 +1105,9 @@ impl Tracker {
         if checks.alike {
             return Some("alike");
         }
-        let through = checks.sample.iter().filter(|(p, _)| {
-            let world = fit.pose.transform_point3(*p);
-            let seen = |(inv, view): &(Transform, &FreeSpaceView)| view.sees_through(inv.transform_point3(world), 4. * checks.gate);
-            checks.views.iter().any(seen)
-        });
-        let through = through.count() as f32 / checks.sample.len().max(1) as f32;
-        let there = !large_pose_step(&checks.last, &fit.pose) && (checks.shape.is_none() || fit.rmse_mm <= checks.usual);
-        let limit = self.return_conflict_limit(2 * STALE_POSE_MS, checks.sample.len(), there);
-        if checks.shape.as_ref().is_some_and(|s| !s.explained(target, &fit.pose, checks.gate)) {
+        let through = seen_through(&checks.sample, &fit.pose, &checks.views, 4. * checks.gate);
+        let limit = self.return_conflict_limit(2 * STALE_POSE_MS, checks.sample.len(), false);
+        if !checks.shape.explained(target, &fit.pose, checks.gate) {
             Some("flat")
         } else if fit.rmse_mm > checks.max_rmse {
             Some("residual")
@@ -1094,6 +1117,15 @@ impl Tracker {
             None
         }
     }
+}
+
+/// The share of `points`, seen from `pose`, that stand where one of `views` looked through.
+fn seen_through(points: &[(Vec3, Vec3)], pose: &Transform, views: &[(Transform, &FreeSpaceView)], margin: f32) -> f32 {
+    let through = points.iter().filter(|(p, _)| {
+        let world = pose.transform_point3(*p);
+        views.iter().any(|(inv, view)| view.sees_through(inv.transform_point3(world), margin))
+    });
+    through.count() as f32 / points.len().max(1) as f32
 }
 
 /// Whether another place than the first (the best) is still in question.

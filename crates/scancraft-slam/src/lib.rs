@@ -709,8 +709,6 @@ pub struct Tracker {
     /// Set by [`begin_locating`](Self::begin_locating): the tracker holds a model but does not
     /// know where the scanner is (a continued pass). Cleared on the first confirmed lock.
     locating: bool,
-    /// The pose the last session ended at, while `locating`.
-    continue_from: Transform,
     /// While `locating`: whether the part has sides that look alike, once that was looked at.
     alike: Option<bool>,
     /// While locating (or locating in a seed): a pose that passed the strict gates on the last
@@ -815,7 +813,6 @@ impl Tracker {
             fusion_points: None,
             fusion_depth_mm: None,
             locating: false,
-            continue_from: Transform::default(),
             alike: None,
             locate_candidate: None,
             locate_origin: None,
@@ -937,9 +934,6 @@ impl Tracker {
         // (the pass took it from there when it stopped): it is not this session's.
         self.fused.flush();
         let _ = self.fused.take_new();
-        if !self.locating {
-            self.continue_from = self.current_pose;
-        }
         self.alike = None;
         self.locating = true;
         self.locate_candidate = None;
@@ -2585,8 +2579,8 @@ impl Tracker {
         guesses.extend(known.iter().map(|p| (p.last, false)));
         let step_mm = depth.map_or(0.0, |(d, _)| d.scale_mm);
         let fence = (geometry && self.locating).then(|| self.stored_fence(step_mm));
-        if let (Some((_, max_rmse)), None) = (fence, self.alike) {
-            self.alike = Some(self.sides_alike(target, max_rmse.min(self.config.max_rmse_mm)));
+        if let (Some(fence), None) = (fence, self.alike) {
+            self.alike = Some(self.sides_alike(target, fence));
         }
         let checks = fence.map(|f| self.place_checks(source, f));
         let mut refused = None;
