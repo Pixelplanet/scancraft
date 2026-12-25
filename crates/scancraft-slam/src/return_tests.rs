@@ -1251,3 +1251,48 @@ fn continue_pass_on_a_platter_in_numbers() {
         println!("{name}, {turntable}, {known}: {} / {} / {}", n[0], n[1], n[2]);
     }
 }
+
+/// The platter stops while the pass is lost (not paused) after half a turn, then turns on from
+/// where it was: a part with distinct sides comes back on PlaceChecks, while a part with like
+/// sides, an unseen side, or too little arc scanned to detect symmetry stays lost.
+#[test]
+fn a_platter_stopped_during_a_loss_returns_when_sides_are_distinct() {
+    // Distinct sides, half a turn (180 deg), lost for 10 s with platter stopped, then turns on.
+    let scene = post(uneven);
+    let mut pass = Pass::new(true);
+    pass.track(&scene, 0, 18_000, turning);
+    let last_deg = 179.5;
+    let found = pass.found(&scene, 28_000, 50, 20, |ms| turned(last_deg + (ms - 28_000) as f32 * 0.01));
+    assert!(found.is_some_and(|(_, mm, deg)| mm < 5. && deg < 2.), "uneven stopped: {found:?} {}", pass.reason());
+
+    // Dense platter scene (most points on the round platter), half a turn, stopped for 10 s.
+    let platter_scene = three_things();
+    let mut pass = Pass::new(true);
+    (pass.noise, pass.dense) = (0.4, true);
+    for i in 0..=180u64 {
+        assert!(pass.see(i * 100, &platter_scene, &above(i as f32)).is_some(), "frame {i}");
+    }
+    let found = pass.found(&platter_scene, 28_000, 100, 20, |ms| above(180. + (ms - 28_000) as f32 * 0.01));
+    assert!(found.is_some_and(|(_, mm, deg)| mm < 5. && deg < 2.), "three_things stopped: {found:?} {}", pass.reason());
+
+    // Same half turn, uncovered at an unseen side (260 deg): must stay lost.
+    let mut pass = Pass::new(true);
+    pass.track(&scene, 0, 18_000, turning);
+    let found = pass.found(&scene, 28_000, 50, 20, |ms| turned(260. + (ms - 28_000) as f32 * 0.01));
+    assert!(found.is_none(), "uneven unseen side: {found:?}");
+
+    // Less than half a turn (120 deg) on a 2-fold symmetric part: symmetry is not yet visible
+    // among stored views, so an off-rate return must stay refused.
+    let mut pass = Pass::new(true);
+    pass.track(&post(twin), 0, 12_000, turning);
+    let found = pass.found(&post(twin), 22_000, 50, 20, |ms| turned(119.5 + (ms - 22_000) as f32 * 0.01));
+    assert!(found.is_none(), "twin under half turn must stay lost: {found:?}");
+
+    // Symmetric parts (twin, box), half a turn, lost for 10 s with platter stopped: must stay lost.
+    for (name, sym) in [("twin", post(twin)), ("box", post(prism(4.)))] {
+        let mut pass = Pass::new(true);
+        pass.track(&sym, 0, 18_000, turning);
+        let found = pass.found(&sym, 28_000, 50, 20, |ms| turned(last_deg + (ms - 28_000) as f32 * 0.01));
+        assert!(found.is_none(), "{name} stopped must stay lost: {found:?}");
+    }
+}

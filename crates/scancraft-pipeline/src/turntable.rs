@@ -386,6 +386,10 @@ pub struct TurntableFilter {
     /// dropped: see the staged widening in `widened`), so re-location keeps seeing an object-dominated
     /// frame.
     reckon: DeadReckonedPose,
+    /// Per-frame displacement (mm) of `object_region` in the sensor frame while tracking cleanly:
+    /// pure turntable spin about the platter axis moves the cylinder by ~0 mm, whereas scanner
+    /// motion (sway, elevation, distance change) moves it directly. Used for late-loss widening.
+    volume_drift_mm: f32,
     /// Pre-merge laser floor for the radius (extent x factor + margin, from
     /// [`estimate_region_detailed`]): `line_volume` never goes below it (see there).
     radius_floor_mm: Option<f32>,
@@ -489,6 +493,7 @@ impl TurntableFilter {
             motion: None,
             object_region: None,
             reckon: DeadReckonedPose::new(),
+            volume_drift_mm: 0.0,
             radius_floor_mm: None,
             disc_radius_mm: None,
             measured_disc: None,
@@ -739,7 +744,7 @@ impl TurntableFilter {
             // moving scanner grows with the reckoned step and the loss length —
             // widen by half the drift accumulated past 30 lost frames (capped),
             // so the crop cannot miss the object entirely (review M4, run 2).
-            let drift = self.reckon.step_drift_mm() * (self.reckon.lost - 30) as f32 * 0.15;
+            let drift = self.volume_drift_mm * (self.reckon.lost - 30) as f32 * 0.15;
             30.0 + drift.min(120.0)
         } else if self.reckon.lost > 0 {
             (self.reckon.lost as f32 * 10.0).min(60.0)
@@ -898,6 +903,7 @@ impl DepthSource for TurntableFilter {
             // Locating (or a fresh tracker): a pose anchored in the previous tracker frame
             // must not be applied in another one. Re-anchor after the lock instead.
             self.reckon.clear();
+            self.volume_drift_mm = 0.0;
             self.turn_prev = None;
             self.growth.clear();
             self.stationary_probe.clear();
@@ -929,8 +935,18 @@ impl DepthSource for TurntableFilter {
                 }
             }
         }
+        let prev_pose = self.turn_prev;
         self.turn_prev = Some(pose);
         self.reckon.set_predicted(Some(pose));
+        if let (Some(prev), Some(obj)) = (prev_pose, self.object_region) {
+            if self.reckon.lost == 0 && !self.reckon.unconfirmed && !self.reckon.step_stale {
+                let a = region_in_frame(obj, &prev.inverse());
+                let b = region_in_frame(obj, &pose.inverse());
+                let tilt = a.normal.angle_between(b.normal);
+                let extent = obj.radius_mm.max(obj.height_mm).max(50.0);
+                self.volume_drift_mm = a.center.distance(b.center) + tilt * extent;
+            }
+        }
         if self.reckon.lost == 0 && self.pending_anchor {
             self.anchor_after_locate(pose);
         }

@@ -376,6 +376,8 @@ pub(super) struct Search {
     /// taken, and whether this frame tried one.
     groups: usize,
     screened: bool,
+    /// Result of [`Tracker::sides_alike`] computed during this search, to cache on the tracker.
+    alike: Option<bool>,
     pub reason: &'static str,
     pub inliers: usize,
     pub rmse: f32,
@@ -394,6 +396,7 @@ impl Default for Search {
             frames: 2,
             groups: 0,
             screened: false,
+            alike: None,
             reason: "no_fit",
             inliers: 0,
             rmse: f32::INFINITY,
@@ -927,13 +930,26 @@ impl Tracker {
         }
         // The platter need not have gone on as before: it may have been stopped or turned by hand
         // while nobody looked. A pass that knows every side also knows the one in view, and the
-        // sides that look like it stand against each other.
+        // sides that look like it stand against each other. With at least half a turn known (so
+        // any rotational symmetry appears among the stored views), an off-rate return is still
+        // allowed if it passes everything Continue Pass asks (`PlaceChecks`).
         let best = search.places.iter().map(|p| p.score).reduce(f32::max);
         let paused = turntable && self.paused_ms > 0 && best.is_some();
-        search.any_turn = stale
-            && (paused || best.is_none())
-            && self.returns.off_rate >= WEAK_FRAMES
-            && self.every_side_known();
+        let all_sides = self.every_side_known();
+        let off_rate_ready = stale && (paused || best.is_none()) && self.returns.off_rate >= WEAK_FRAMES;
+        let check_by_shape = off_rate_ready && !all_sides && turntable && best.is_none() && self.half_turn_known();
+        let alike = if check_by_shape {
+            let v = self.alike.unwrap_or_else(|| {
+                let a = self.sides_alike(target, fence);
+                search.alike = Some(a);
+                a
+            });
+            v
+        } else {
+            false
+        };
+        let place_checks = (check_by_shape && !alike).then(|| self.place_checks(source, fence));
+        search.any_turn = off_rate_ready && (all_sides || place_checks.is_some());
         if paused || search.any_turn {
             let views = self.view_starts(source);
             search.groups = Self::screening_frames(views.len());
@@ -954,7 +970,8 @@ impl Tracker {
             let screened =
                 self.screen(source, target, Some(depth), &views, self.returns.screened);
             let mut starts: Vec<Transform> = Vec::new();
-            for start in screened.into_iter().chain(known) {
+            let extra = place_checks.is_some().then_some(last);
+            for start in screened.into_iter().chain(known).chain(extra) {
                 if !done.iter().chain(&starts).any(|p| {
                     p.translation.distance(start.translation) <= mm
                         && p.rotation.angle_between(start.rotation) <= rad
@@ -970,7 +987,16 @@ impl Tracker {
                 let unlike = self.turned_unlike_platter(&place.result.pose, now);
                 if !reason.is_empty() {
                     continue;
-                } else if search.any_turn || (stale && !unlike) {
+                }
+                if let Some(checks) = place_checks.as_ref() {
+                    if let Some(why) = self.refuses_place(checks, target, &place.result, place.conflict) {
+                        if search.places.is_empty() && place.result.inliers >= search.inliers {
+                            search.refuse(&place.result, place.conflict, why);
+                        }
+                        continue;
+                    }
+                }
+                if search.any_turn || (stale && !unlike) {
                     search.places.push(place);
                 } else if unlike {
                     search.rivals.push(place);
@@ -1264,17 +1290,24 @@ impl Tracker {
 
     /// Whether the pass has seen the part from every side.
     fn every_side_known(&self) -> bool {
-        let Some((platter, (_, last))) = self.platter.as_ref().zip(self.last_accepted) else {
-            return false;
-        };
+        self.largest_unseen_arc_deg().is_some_and(|gap| gap <= SIDE_STEP_DEG)
+    }
+
+    /// Whether the pass has turned at least half way round (so any 2-fold or higher rotational
+    /// symmetry has matching views among the stored keyframes for [`Self::sides_alike`]).
+    fn half_turn_known(&self) -> bool {
+        self.largest_unseen_arc_deg().is_some_and(|gap| 360. - gap >= 180. - TURN_SLACK_DEG)
+    }
+
+    /// Largest angular gap (degrees) between consecutive stored views around the platter axis.
+    fn largest_unseen_arc_deg(&self) -> Option<f32> {
+        let (platter, (_, last)) = self.platter.as_ref().zip(self.last_accepted)?;
         let views = self.keyframes.iter().filter(|k| k.keyframe && !k.discarded);
         let mut sides: Vec<f32> = views.map(|k| platter.angle(&k.pose, &last)).collect();
         sides.sort_by(f32::total_cmp);
-        let Some(&first) = sides.first() else {
-            return false;
-        };
+        let &first = sides.first()?;
         sides.push(first + 360.);
-        sides.windows(2).all(|w| w[1] - w[0] <= SIDE_STEP_DEG)
+        sides.windows(2).map(|w| w[1] - w[0]).reduce(f32::max)
     }
 
     /// [`Self::same_fit`] for two frames: per 100 ms, at most twice as far.
@@ -1345,6 +1378,9 @@ impl Tracker {
     /// place: the pose and the model stay as they are until a second frame agrees and no other
     /// place is left in question.
     pub(super) fn choose_return(&mut self, search: &mut Search) -> Option<Fit> {
+        if let Some(alike) = search.alike.take() {
+            self.alike = Some(alike);
+        }
         if !search.near.is_empty() {
             self.returns.near = std::mem::take(&mut search.near);
         }

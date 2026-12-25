@@ -1261,6 +1261,8 @@ impl Tracker {
                 self.support_reference = Some(*sorted.select_nth_unstable(mid).1);
             }
         }
+        // The pass's model may have changed since the last loss; check sides anew next time.
+        self.alike = None;
         self.refused_fixed_jump = None;
         if let Some(ms) = self.frame_time_ms {
             if !self.pose_led && self.config.dense_marker.is_none() {
@@ -1402,6 +1404,7 @@ impl Tracker {
         self.registration_model.clear();
         self.clear_support();
         self.forget_turn();
+        self.alike = None;
         self.last_accepted = None;
         if let Some(seed) = self.seed.take() {
             for &(p, n) in &seed.points {
