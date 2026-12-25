@@ -432,6 +432,63 @@ fn a_click_on_save_takes_the_name_being_typed_in_the_tab() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A question that opens over the tab's name edit without a click elsewhere (the window's close
+/// button, a conflict a job found) must not take the typed name: egui surrenders the field's
+/// focus while the question's modal layer blocks the tab strip, and the lost focus read as a
+/// click elsewhere. The edit waits with its text, Esc closes only the question, once it is closed
+/// the user goes on typing, and a tab that goes away through the question ends the edit without
+/// the name.
+#[test]
+fn a_question_over_the_tab_edit_waits_and_the_typing_goes_on() {
+    let mut app = app();
+    add_fixed_pass(&mut app, 1, table_and_block(), Transform::default());
+    let ctx = egui::Context::default();
+    scancraft_ui::fonts::install(&ctx);
+    // The window's pass draws the questions first and the app bar with the tabs after them.
+    let draw = |app: &mut ScanCraftApp, ui: &mut egui::Ui| {
+        crate::ui_shell::close_prompt(app, ui.ctx());
+        crate::ui_shell::app_bar(app, ui);
+    };
+    assert!(app.begin_tab_rename());
+    key_frame(&ctx, &mut app, vec![], draw);
+    key_frame(&ctx, &mut app, vec![], draw);
+    key_frame(&ctx, &mut app, vec![typed("Bracket")], draw);
+    // The close question opens with no click anywhere.
+    app.request_close_tab(0);
+    assert!(app.close_prompt.is_some());
+    key_frame(&ctx, &mut app, vec![], draw);
+    key_frame(&ctx, &mut app, vec![], draw);
+    key_frame(&ctx, &mut app, vec![], draw);
+    assert_eq!(app.tab_rename.as_ref().map(|e| e.name.as_str()), Some("Bracket"), "the edit keeps its text: {}", app.status);
+    assert_eq!((app.project.name.as_str(), app.project.named), ("Untitled project", false), "the question did not take the name: {}", app.status);
+    // Esc closes the question only; the edit is still there afterwards.
+    key_frame(&ctx, &mut app, vec![press(egui::Key::Escape)], draw);
+    assert!(app.close_prompt.is_none(), "Esc closed the question");
+    assert_eq!(app.tab_rename.as_ref().map(|e| e.name.as_str()), Some("Bracket"), "Esc did not end the edit");
+    assert_eq!(app.project.name, "Untitled project", "Esc took no name either");
+    // Once the question is closed the field takes the keyboard back and the typing goes on.
+    key_frame(&ctx, &mut app, vec![], draw);
+    key_frame(&ctx, &mut app, vec![], draw);
+    key_frame(&ctx, &mut app, vec![typed(" v2")], draw);
+    assert_eq!(app.tab_rename.as_ref().map(|e| e.name.as_str()), Some("Bracket v2"), "typing goes on where it stopped: {}", app.status);
+    key_frame(&ctx, &mut app, vec![press(egui::Key::Enter)], draw);
+    assert_eq!((app.project.name.as_str(), app.project.named), ("Bracket v2", true), "Enter takes the name: {}", app.status);
+    assert!(app.tab_rename.is_none());
+    // A tab that goes away through the question ends the edit without taking the name.
+    assert!(app.begin_tab_rename());
+    key_frame(&ctx, &mut app, vec![], draw);
+    key_frame(&ctx, &mut app, vec![], draw);
+    key_frame(&ctx, &mut app, vec![typed("Gone")], draw);
+    app.request_close_tab(0);
+    key_frame(&ctx, &mut app, vec![], draw);
+    key_frame(&ctx, &mut app, vec![], draw);
+    assert_eq!(app.project.name, "Bracket v2", "the open question did not take the name either: {}", app.status);
+    app.close_active_tab(); // the question's Discard Changes
+    assert!(app.tab_rename.is_none(), "the edit ends with the tab");
+    assert_ne!(app.project.name, "Gone", "the discarded name went nowhere");
+    release(&mut app);
+}
+
 /// The same through the methods: a name that is not allowed saves nothing and keeps its reason;
 /// Save As… opens the card, which asks for the name itself.
 #[test]
