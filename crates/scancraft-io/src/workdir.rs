@@ -154,19 +154,47 @@ fn sha256_of(path: &Path) -> Result<String, IoError> {
 /// The folder a new bundle goes into. Created here, inside the save job, not when the target is
 /// chosen: only when the save really goes ahead (the conflict and lock questions are answered by
 /// then). A folder that cannot be created says so in plain words, naming it.
-fn create_bundle_folder(dest: &Path) -> Result<(), IoError> {
+///
+/// Returns the folders it created, innermost first: when the save fails later they are removed
+/// again ([`remove_created_folders`]). A folder that was there before is not on the list.
+fn create_bundle_folder(dest: &Path) -> Result<Vec<PathBuf>, IoError> {
     let Some(parent) = dest.parent().filter(|p| !p.as_os_str().is_empty()) else {
-        return Ok(());
+        return Ok(Vec::new());
     };
-    fs::create_dir_all(parent).map_err(|e| {
+    let mut created = Vec::new();
+    let mut probe = Some(parent);
+    while let Some(p) = probe {
+        if p.exists() {
+            break;
+        }
+        created.push(p.to_path_buf());
+        probe = p.parent();
+    }
+    if let Err(e) = fs::create_dir_all(parent) {
+        // A creation that stopped part-way is undone as far as it went (only empty folders go).
+        remove_created_folders(&created);
         // Without the "(os error N)" tail: the status line names the folder and the reason.
         let reason = e.to_string();
         let reason = match reason.rfind(" (os error") {
             Some(i) if reason.ends_with(')') => &reason[..i],
             _ => &reason,
         };
-        IoError::CannotCreateFolder(format!("The folder {} could not be created: {reason}", parent.display()))
-    })
+        return Err(IoError::CannotCreateFolder(format!("The folder {} could not be created: {reason}", parent.display())));
+    }
+    Ok(created)
+}
+
+/// Removes the folders [`create_bundle_folder`] created, innermost first, only while they are
+/// empty: a folder that holds anything (a lock file not yet let go, a file someone put there)
+/// stays, and nothing inside a folder is ever removed.
+fn remove_created_folders(created: &[PathBuf]) {
+    for dir in created {
+        if let Err(e) = fs::remove_dir(dir) {
+            if e.kind() != io::ErrorKind::NotFound {
+                log::debug!("could not remove the folder {} a failed save created: {e}", dir.display());
+            }
+        }
+    }
 }
 
 /// A new, empty folder `<root>/<stem>-<id>`.
@@ -264,29 +292,37 @@ impl WorkFolder {
     /// `dest` may exist: the first save replaces it.
     pub fn create(dest: &Path, root: &Path) -> Result<WorkFolder, IoError> {
         let dest = std::path::absolute(dest)?;
-        create_bundle_folder(&dest)?;
-        let lock = LockFile::lock_project(&dest)?;
-        let stem = dest.file_stem().and_then(|s| project::file_stem_for(&s.to_string_lossy())).unwrap_or_else(|| "Project".into());
-        let dir = create_unique(root, &stem)?;
-        let (bundle_size, bundle_mtime_ns) = stamp(&dest).unwrap_or_default();
-        let state = WorkState {
-            format: STATE_FORMAT,
-            bundle: dest,
-            bundle_size,
-            bundle_mtime_ns,
-            owner: lock.owner().clone(),
-            opened: fsutil::unix_now(),
-            saved: None,
-            complete: false,
-            entries: Vec::new(),
-            contents: None,
-            closing: false,
-        };
-        if let Err(e) = write_state(&dir, &state) {
-            let _ = fs::remove_dir_all(&dir);
-            return Err(e);
+        let created = create_bundle_folder(&dest)?;
+        let result = (|| {
+            let lock = LockFile::lock_project(&dest)?;
+            let stem = dest.file_stem().and_then(|s| project::file_stem_for(&s.to_string_lossy())).unwrap_or_else(|| "Project".into());
+            let dir = create_unique(root, &stem)?;
+            let (bundle_size, bundle_mtime_ns) = stamp(&dest).unwrap_or_default();
+            let state = WorkState {
+                format: STATE_FORMAT,
+                bundle: dest,
+                bundle_size,
+                bundle_mtime_ns,
+                owner: lock.owner().clone(),
+                opened: fsutil::unix_now(),
+                saved: None,
+                complete: false,
+                entries: Vec::new(),
+                contents: None,
+                closing: false,
+            };
+            if let Err(e) = write_state(&dir, &state) {
+                let _ = fs::remove_dir_all(&dir);
+                return Err(e);
+            }
+            Ok(WorkFolder { dir, state, lock })
+        })();
+        if result.is_err() {
+            // The save did not happen (the lock is let go with the closure): the folders it
+            // created go again, only while they are empty.
+            remove_created_folders(&created);
         }
-        Ok(WorkFolder { dir, state, lock })
+        result
     }
 
     /// Takes over a leftover working folder (its owner ended without closing it): takes the
@@ -404,11 +440,18 @@ impl WorkFolder {
         if dest == self.state.bundle {
             return self.save(contents);
         }
-        create_bundle_folder(&dest)?;
-        let lock = LockFile::lock_project(&dest)?;
-        let report = self.write_to(&dest, contents)?;
-        self.lock = lock;
-        Ok(report)
+        let created = create_bundle_folder(&dest)?;
+        let result = (|| {
+            let lock = LockFile::lock_project(&dest)?;
+            let report = self.write_to(&dest, contents)?;
+            self.lock = lock;
+            Ok(report)
+        })();
+        if result.is_err() {
+            // The lock is let go with the closure; the folders this save created go again.
+            remove_created_folders(&created);
+        }
+        result
     }
 
     fn write_to(&mut self, dest: &Path, contents: &BundleContents) -> Result<BundleReport, IoError> {
@@ -1114,6 +1157,62 @@ mod tests {
         let message = fsutil::check_free_space(&dir, u64::MAX / 4).unwrap_err().to_string();
         assert!(message.contains("free space"), "{message}");
         assert!(default_root().ends_with(Path::new("ScanCraft").join("work")));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A failed bundle save takes back the folders it created (the save-dialog second check,
+    /// left open as low): `create` and `save_as` make the destination's folders before they can
+    /// fail, and those stayed behind empty.
+    #[test]
+    fn a_failed_bundle_save_takes_back_the_folders_it_created() {
+        let dir = temp("save-folders");
+        // The working root cannot be created (a file stands in its way): `create` has already
+        // made the destination's folders and taken the lock when that fails.
+        let blocker = dir.join("blocker");
+        fs::write(&blocker, b"not a folder").unwrap();
+        let bad_root = blocker.join("root");
+        let dest = dir.join("deep").join("nested").join("New part.scancraftz");
+        assert!(WorkFolder::create(&dest, &bad_root).is_err());
+        assert!(!dir.join("deep").exists(), "the folders the failed save created are gone");
+        assert!(!LockFile::path_for(&dest).exists(), "the lock is released");
+        // A folder that was there before stays.
+        let kept = dir.join("kept");
+        fs::create_dir_all(&kept).unwrap();
+        let dest2 = kept.join("Other.scancraftz");
+        assert!(WorkFolder::create(&dest2, &bad_root).is_err());
+        assert!(kept.is_dir(), "a folder that was there before stays");
+        assert!(!LockFile::path_for(&dest2).exists());
+        // `save_as` fails after making the destination's folders too: the working folder holds
+        // no project file yet, so there is nothing to write.
+        let root = dir.join("root");
+        let mut work = WorkFolder::create(&dir.join("First.scancraftz"), &root).unwrap();
+        let dest3 = dir.join("deep2").join("nested2").join("Second.scancraftz");
+        assert!(work.save_as(&dest3, &BundleContents::default()).is_err());
+        assert!(!dir.join("deep2").exists(), "the folders the failed save_as created are gone");
+        assert!(!LockFile::path_for(&dest3).exists());
+        // The working folder is untouched and still saves.
+        sample_project(work.dir());
+        work.project_written().unwrap();
+        work.save(&BundleContents::default()).unwrap();
+        work.close().unwrap();
+        assert!(leftovers(&root).is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The removal itself: innermost first, only while a folder is empty, never its content.
+    #[test]
+    fn created_folders_are_removed_innermost_first_and_only_while_empty() {
+        let dir = temp("save-folders-empty");
+        let chain = dir.join("chain").join("a").join("b");
+        fs::create_dir_all(&chain).unwrap();
+        remove_created_folders(&[chain, dir.join("chain").join("a"), dir.join("chain")]);
+        assert!(!dir.join("chain").exists(), "innermost first removes a whole chain of empty folders");
+        let full = dir.join("full").join("inner");
+        fs::create_dir_all(&full).unwrap();
+        fs::write(dir.join("full").join("file.txt"), b"keep me").unwrap();
+        remove_created_folders(&[full.clone(), dir.join("full")]);
+        assert!(!full.exists(), "the empty inner folder goes");
+        assert!(dir.join("full").join("file.txt").is_file(), "a non-empty folder and its content stay");
         let _ = fs::remove_dir_all(&dir);
     }
 }
