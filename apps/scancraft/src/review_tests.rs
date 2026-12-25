@@ -262,3 +262,138 @@ fn a_waiting_save_all_ends_when_the_user_switches_or_adds_a_tab() {
     assert!(!app.close_window && !app.quit_confirmed, "no quit: {}", app.status);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// ---------------------------------------------------------------- finding 9: nothing to save
+
+/// Quit's Save All skips a project that has nothing left to save (all scans undone, only the
+/// staged recordings make it dirty), saves the rest, and asks again about that one.
+#[test]
+fn save_all_on_quit_skips_a_project_with_nothing_left_to_save() {
+    let dir = temp_dir("review-f9");
+    let mut app = recording_app(&dir);
+    app.prefs.last_save_folder = Some(dir.join("default"));
+    // Tab 0: a captured pass with its raw recording, then the pass undone.
+    let id = capture_pass(&mut app, ScanConfig::default(), 3);
+    recorded(&app, id);
+    app.undo();
+    wait_for_jobs(&mut app, Duration::from_secs(60));
+    assert!(app.passes.is_empty() && app.dirty() && app.emptied(), "tab 0 is emptied but dirty: {}", app.status);
+    assert_eq!(app.close_question().1, None, "the close question offers no Save for it");
+    // Tab 1: RealWork, an unsaved scan with a name.
+    app.new_tab();
+    add_fixed_pass(&mut app, 1, table_and_block(), Transform::default());
+    app.rename_project("RealWork").unwrap();
+    app.switch_tab(0);
+    // The quit question names what Save All cannot save and offers Save All for the rest.
+    let (message, save_all) = app.quit_question();
+    assert_eq!(save_all, Some("Save All"), "{message}");
+    assert!(message.contains("no scans left"), "names the emptied project: {message}");
+    // Save All saves RealWork, then asks again about the emptied project instead of quitting.
+    app.save_all_then_quit();
+    for _ in 0..6 {
+        finish_job(&mut app);
+        app.poll_jobs();
+    }
+    assert!(scancraft_io::project::is_project(&dir.join("default").join("RealWork")), "RealWork is saved: {}", app.status);
+    assert!(!app.close_window && !app.quit_confirmed, "no quit while the emptied project is unsaved: {}", app.status);
+    assert!(app.save_all_queue.is_none());
+    assert_eq!(app.close_prompt, Some(ClosePrompt::Quit), "asks again about what is left: {}", app.status);
+    let (message, save_all) = app.quit_question();
+    assert_eq!(save_all, None, "nothing left that Save All could save: {message}");
+    assert!(message.contains("no scans left"), "{message}");
+    assert!(app.tab_labels()[0].dirty, "the emptied project keeps its recordings");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------- the whole way
+
+/// Two named projects and one unnamed: Quit, Save All, the name typed, Save — the window closes
+/// with all three on disk.
+#[test]
+fn quit_save_all_with_two_named_and_one_unnamed_project() {
+    let dir = temp_dir("review-whole");
+    let default = dir.join("default");
+    let mut app = app();
+    app.prefs.last_save_folder = Some(default.clone());
+    // Tab 0: saved once at dir/A, changed since. Tab 1: named, never saved. Tab 2: unnamed.
+    add_fixed_pass(&mut app, 1, table_and_block(), Transform::default());
+    app.save_project(dir.join("A"));
+    finish_job(&mut app);
+    add_fixed_pass(&mut app, 2, table_and_block(), Transform::default());
+    app.new_tab();
+    add_fixed_pass(&mut app, 1, table_and_block(), Transform::default());
+    app.rename_project("Beta").unwrap();
+    app.new_tab();
+    add_fixed_pass(&mut app, 1, table_and_block(), Transform::default());
+    app.switch_tab(0);
+    app.save_all_then_quit();
+    for _ in 0..8 {
+        finish_job(&mut app);
+        app.poll_jobs();
+        if app.tool == Some(Tool::SaveProject) {
+            break;
+        }
+    }
+    assert_eq!(app.tool, Some(Tool::SaveProject), "the card asks for the unnamed project: {}", app.status);
+    assert!(scancraft_io::project::is_project(&dir.join("A")), "A saved at its place: {}", app.status);
+    assert!(scancraft_io::project::is_project(&default.join("Beta")), "Beta saved to the default place: {}", app.status);
+    assert!(!app.close_window, "nothing quits before the unnamed project is saved");
+    // The name typed in the card, then Save: the window closes, all three on disk.
+    app.settings.save_folder = default.display().to_string();
+    app.settings.save_name = "Gamma".to_string();
+    app.settings.save_bundle = false;
+    app.run_tool(Tool::SaveProject);
+    for _ in 0..8 {
+        finish_job(&mut app);
+        app.poll_jobs();
+    }
+    assert!(scancraft_io::project::is_project(&default.join("Gamma")), "Gamma saved: {}", app.status);
+    assert!(app.close_window && app.quit_confirmed, "the window closes once all three are saved: {}", app.status);
+    assert!(!app.any_dirty());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The same with Cancel in the card: nothing is lost, and nothing closes later by itself.
+#[test]
+fn quit_save_all_cancelled_in_the_card_loses_nothing_and_quits_nothing_later() {
+    let dir = temp_dir("review-whole-cancel");
+    let default = dir.join("default");
+    let mut app = app();
+    app.prefs.last_save_folder = Some(default.clone());
+    add_fixed_pass(&mut app, 1, table_and_block(), Transform::default());
+    app.save_project(dir.join("A"));
+    finish_job(&mut app);
+    add_fixed_pass(&mut app, 2, table_and_block(), Transform::default());
+    app.new_tab();
+    add_fixed_pass(&mut app, 1, table_and_block(), Transform::default());
+    app.rename_project("Beta").unwrap();
+    app.new_tab();
+    add_fixed_pass(&mut app, 1, table_and_block(), Transform::default());
+    app.switch_tab(0);
+    app.save_all_then_quit();
+    for _ in 0..8 {
+        finish_job(&mut app);
+        app.poll_jobs();
+        if app.tool == Some(Tool::SaveProject) {
+            break;
+        }
+    }
+    assert_eq!(app.tool, Some(Tool::SaveProject), "{}", app.status);
+    // Cancel in the card.
+    app.close_tool();
+    assert!(!app.close_window && !app.quit_confirmed && app.save_all_queue.is_none(), "the quit is stopped: {}", app.status);
+    assert!(app.tab_labels().iter().any(|t| t.dirty && t.path.is_none()), "the unnamed project is still unsaved");
+    // A later save of another tab must not finish the abandoned quit.
+    app.switch_tab(0);
+    add_fixed_pass(&mut app, 3, table_and_block(), Transform::default());
+    let path = app.project.path.clone().unwrap();
+    app.save_project(path);
+    for _ in 0..4 {
+        finish_job(&mut app);
+        app.poll_jobs();
+    }
+    assert!(!app.close_window && !app.quit_confirmed, "nothing closes later by itself: {}", app.status);
+    assert_eq!(app.tabs.len(), 3, "no tab was lost");
+    assert!(app.tab_labels()[2].dirty, "the unnamed project keeps its scan");
+    let _ = std::fs::remove_dir_all(&dir);
+}
