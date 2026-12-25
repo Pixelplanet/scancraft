@@ -1001,6 +1001,24 @@ impl Tracker {
                 search.refuse(&fit, contradicted, reason);
             }
         }
+        // During a pause the user can turn the platter by hand. Its rate then no longer decides
+        // between places that fit alike.
+        let best = search.places.iter().map(|p| p.score).reduce(f32::max);
+        if let (true, true, Some(best)) = (turntable, self.paused_ms > 0, best) {
+            let views = self.view_starts(source);
+            search.frames = Self::screening_frames(views.len()).max(2);
+            for start in self.screen(source, target, Some(depth), &views, self.lost_frames) {
+                let (place, contradicted, reason) = judge(&start, true);
+                if reason.is_empty()
+                    && self.turned_unlike_platter(&place.result.pose, now)
+                    && best - place.score <= search.margin
+                {
+                    search.places.clear();
+                    search.refuse(&place.result, contradicted, "ambiguous");
+                    break;
+                }
+            }
+        }
         // The platter need not have gone on as before: it may have been stopped or turned by hand
         // while nobody looked. A pass that knows every side also knows the one in view, and the
         // sides that look like it stand against each other.
@@ -1620,6 +1638,54 @@ mod tests {
             has(58.) && has(118.),
             "the platter stood still for the pause, or not"
         );
+    }
+
+    #[test]
+    fn on_a_platter_the_search_starts_at_the_side_that_should_be_in_view() {
+        let turned = |deg: f32| Transform {
+            rotation: Quat::from_rotation_z(deg.to_radians()),
+            ..Default::default()
+        };
+        let mut t = Tracker::new();
+        t.set_turntable_turn_limit(true);
+        t.platter = Some(Platter {
+            axis: Vec3::Z,
+            deg_per_ms: 0.01,
+        });
+        t.last_accepted = Some((9000, turned(340.)));
+        t.keyframes = (0..18)
+            .map(|i| {
+                Keyframe::from_data(crate::KeyframeData {
+                    id: i,
+                    pose: turned(20. * i as f32),
+                    rmse_mm: 0.1,
+                    visibility_conflict: 0.,
+                    new_points: 0,
+                    discarded: false,
+                    keyframe: true,
+                    imu: None,
+                    centroid: Vec3::Y,
+                    points: Vec::new(),
+                    view: None,
+                    registration: Vec::new(),
+                    coarse_voxels: None,
+                })
+            })
+            .collect();
+        // 40 degrees later.
+        let starts =
+            |t: &Tracker| t.gap_starts(&[(Vec3::ZERO, Vec3::Y)], turned(340.), 13_000, true);
+        let at = |starts: &[Transform], deg: f32| {
+            let rotation = turned(deg).rotation;
+            starts
+                .iter()
+                .any(|p| p.rotation.angle_between(rotation) < 0.02)
+        };
+        assert!(at(&starts(&t), 20.) && t.every_side_known());
+        for k in &mut t.keyframes[..4] {
+            k.discarded = true;
+        }
+        assert!(!at(&starts(&t), 20.) && !t.every_side_known());
     }
 
     #[test]

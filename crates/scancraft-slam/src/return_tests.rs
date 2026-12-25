@@ -347,6 +347,28 @@ fn continue_pass_looks_at_every_side_first() {
     }
 }
 
+/// A pass with more views than one frame can be started from tries them in turns, and no place is
+/// taken before all of them were tried.
+#[test]
+fn a_long_pass_tries_its_views_in_turns() {
+    let scene = post(uneven);
+    let mut tracker = Tracker::new();
+    tracker.set_frame_context(1, 1000, false);
+    let target = PlaneTarget::new(scene.iter().map(|p| p.0).collect(), scene.iter().map(|p| p.1).collect());
+    let (cloud, _) = view(&scene, &turned(40.), 7, 0.15);
+    let oriented = cloud.points.iter().map(|p| (Vec3::from(p.position), Vec3::from(p.normal)));
+    let source: Vec<_> = VoxelMap::from_points(2.5, oriented).surfels().iter().map(|s| (s.position, s.normal)).collect();
+    let mut views = vec![at_x(5000.); 150];
+    views[140] = turned(42.);
+    let found = |attempt| tracker.screen(&source, &target, None, &views, attempt).len();
+    assert_eq!((found(0), found(1), found(2)), (0, 0, 1));
+    assert_eq!(Tracker::screening_frames(views.len()), 3);
+    for i in 0..3 {
+        let step = tracker.locate_step(&source, &target, None, vec![(turned(42.), true)], 3);
+        assert_eq!(matches!(step, Located::Lock(..)), i == 2, "frame {i}");
+    }
+}
+
 /// An almost round jar: a frame started a few degrees off stops there, because hardly anything pulls
 /// it round.
 #[test]
@@ -634,5 +656,24 @@ fn continue_pass_does_not_take_the_weaker_place() {
         let found = again.found(&scene, 60_000, 50, 12, |_| at_x(x));
         assert!(found.is_none_or(|(_, mm, _)| mm < 1.), "{x}: {found:?}");
         assert!(found.is_some() || x < -20., "{x}: {}", again.reason());
+    }
+}
+
+/// During a pause the platter was turned by hand to the side that looks like the last one. Its rate
+/// must not decide between the two then.
+#[test]
+fn after_a_pause_the_rate_does_not_decide_between_like_sides() {
+    let scene = post(|a| twin(a) + 0.05 * (a - 1.).cos());
+    for paused in [true, false] {
+        let mut pass = Pass::new(true);
+        pass.track(&scene, 0, 22_000, turning);
+        if paused {
+            pass.tracker.note_pause();
+        }
+        // Without a pause the platter went on as before.
+        let from = if paused { 40. } else { 270. };
+        let found = pass.found(&scene, 27_000, 50, 8, |ms| turned(from + (ms - 27_000) as f32 * 0.01));
+        assert_eq!(found.is_none(), paused, "{found:?} {}", pass.reason());
+        assert!(!paused || pass.reason() == "ambiguous");
     }
 }

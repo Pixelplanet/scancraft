@@ -32,6 +32,29 @@ fn a_platter_stopped_for_a_pause_goes_on_where_it_was() {
     assert!((turned - (i - 60) as f32).abs() < 1.5, "{turned} degrees in {} frames", i - 60);
 }
 
+/// The platter was turned back by hand during the pause. The pass has not seen every side, so it may
+/// stay lost, but it must not go on where the part only looks alike.
+#[test]
+fn a_platter_turned_back_during_a_pause_is_not_placed_wrongly() {
+    let config = ScanConfig { light: LightSource::FullFieldHd, tracking: TrackingMode::Feature, turntable_mode: TurntableMode::TurntableContinuous, ..ScanConfig::default() };
+    let motion = MockMotion { turntable_step_rad: 2f32.to_radians(), ..MockMotion::default() };
+    let mut pipeline = pipeline_for(&config, 150.0, 450.0).unwrap();
+    let mut tracker = Tracker::with_config(TrackerConfig { fusion_voxel_mm: 0.8, ..TrackerConfig::default() });
+    let mut known = Vec::new();
+    for i in 0..=70 {
+        known.push(see(&mut pipeline, &mut tracker, &config, &motion, i, 132 * (i + 1)).map(|s| s.current_pose.rotation));
+    }
+    tracker.note_pause();
+    for i in 0..6 {
+        let status = see(&mut pipeline, &mut tracker, &config, &motion, 40 + i, 132 * (72 + i) + 5000);
+        let Some(status) = status.filter(|s| s.state != TrackingState::Lost) else {
+            continue;
+        };
+        let off = known[40 + i as usize].unwrap().angle_between(status.current_pose.rotation).to_degrees();
+        assert!(off < 3., "frame {i}: {off} degrees off");
+    }
+}
+
 /// Without its markers a marker pass waits for them; the geometry must not place it.
 #[test]
 fn the_tracker_knows_what_places_the_frames() {
