@@ -611,16 +611,26 @@ impl Pass<'_> {
             places.push(Place {
                 from,
                 motion,
-                contradicts: evidence.contradicts(self.s, usual),
+                contradicts: evidence.contradicts_for(part.len(), self.s, usual),
                 evidence,
             });
         }
         // Contradicted where it is stored: a place it was carried to must really fit then.
+        // Single- and two-frame groups vary as much as one noisy frame (the 0.80 local-quality
+        // floor), so the tight 0.90 carried-quality bar only applies to groups of three or more.
         if places.iter().any(|p| p.contradicts && p.motion.is_none()) {
+            let (carried_q, min_fit) = if part.len() <= 2 {
+                (
+                    (self.s.carried_quality - 0.10).max(self.s.contradict_quality_alone),
+                    2 * self.s.min_judged,
+                )
+            } else {
+                (self.s.carried_quality, self.s.min_judged)
+            };
             for p in &mut places {
                 let e = &p.evidence;
-                let poor = e.quality() < self.s.carried_quality * usual.quality;
-                p.contradicts |= poor && e.pairs >= 4 && e.fit_judged >= self.s.min_judged;
+                let poor = e.quality() < carried_q * usual.quality;
+                p.contradicts |= poor && e.pairs >= 4 && e.fit_judged >= min_fit;
             }
         }
         // Fits first (of those that can be judged), then as listed.
@@ -686,21 +696,50 @@ impl Evidence {
         self.fits / self.fit_judged.max(1) as f64
     }
 
-    fn contradicts_by_free(&self, s: &Settings, usual: &Usual) -> bool {
-        let has_free = self.judged >= s.min_judged;
-        let has_fit = self.fit_judged >= s.min_judged;
+    fn contradicts_by_free_for(&self, group_len: usize, s: &Settings, usual: &Usual) -> bool {
+        if group_len <= 2 && self.pairs < 4 {
+            return false;
+        }
+        let scale = if group_len <= 2 { 2 } else { 1 };
+        let min_judged = scale * s.min_judged;
+        let through_scale = scale as f64;
+        let has_free = self.judged >= min_judged;
+        let has_fit = self.fit_judged >= min_judged;
         let through = self.conflict() - 2.0 * usual.through;
         has_free
-            && (through > s.contradict_through_alone
+            && (through > through_scale * s.contradict_through_alone
                 || (has_fit
-                    && through > s.contradict_through
+                    && through > through_scale * s.contradict_through
                     && self.quality() < s.contradict_quality * usual.quality))
     }
 
+    fn contradicts_for(&self, group_len: usize, s: &Settings, usual: &Usual) -> bool {
+        if group_len <= 2 && self.pairs < 4 {
+            return false;
+        }
+        let min_fit = if group_len <= 2 {
+            2 * s.min_judged
+        } else {
+            s.min_judged
+        };
+        let q_bar = if group_len <= 2 {
+            (s.contradict_quality_alone - 0.05).max(0.5)
+        } else {
+            s.contradict_quality_alone
+        };
+        let has_fit = self.fit_judged >= min_fit;
+        self.contradicts_by_free_for(group_len, s, usual)
+            || (has_fit && self.quality() < q_bar * usual.quality)
+    }
+
+    #[cfg(test)]
+    fn contradicts_by_free(&self, s: &Settings, usual: &Usual) -> bool {
+        self.contradicts_by_free_for(3, s, usual)
+    }
+
+    #[cfg(test)]
     fn contradicts(&self, s: &Settings, usual: &Usual) -> bool {
-        let has_fit = self.fit_judged >= s.min_judged;
-        self.contradicts_by_free(s, usual)
-            || (has_fit && self.quality() < s.contradict_quality_alone * usual.quality)
+        self.contradicts_for(3, s, usual)
     }
 }
 
@@ -2029,7 +2068,7 @@ fn finish(
         verdicts[g] = if place.contradicts && !excused {
             aside.push(g);
             let fits = 100.0 * (e.quality() / usual.quality).min(1.0);
-            Verdict::SetAside(if e.contradicts_by_free(s, &usual) {
+            Verdict::SetAside(if e.contradicts_by_free_for(part.len(), s, &usual) {
                 format!(
                     "It lies where the rest of the pass saw free space ({:.1} % of the compared points), and {fits:.0} % of the shared surface fits.",
                     100.0 * e.conflict()
@@ -2503,6 +2542,30 @@ mod tests {
         };
         assert!(e.contradicts(&s, &usual));
         assert!(!e.contradicts_by_free(&s, &usual));
+        // A 1- or 2-frame group needs stronger evidence: fewer than 4 pairs or borderline free-space
+        // conflict (0.7 % vs 1.0 %) does not set it aside, while clear conflict (2 %) still does.
+        let borderline = Evidence {
+            pairs: 5,
+            through: 7,
+            judged: 1000,
+            fits: 800.0,
+            fit_judged: 1000,
+        };
+        let clean = Usual {
+            quality: 0.9,
+            through: 0.0,
+        };
+        assert!(borderline.contradicts_for(4, &s, &clean));
+        assert!(!borderline.contradicts_for(1, &s, &clean));
+        assert!(!borderline.contradicts_for(2, &s, &clean));
+        let clear = Evidence {
+            pairs: 5,
+            through: 20,
+            judged: 1000,
+            fits: 400.0,
+            fit_judged: 1000,
+        };
+        assert!(clear.contradicts_for(1, &s, &clean));
     }
 
     #[test]

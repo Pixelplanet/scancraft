@@ -1874,3 +1874,85 @@ fn summary_warns_on_flat_faced_symmetry_and_sparse_changed_passes() {
         "sparse-view warning dropped or false flat-surface warning on bracket: {sparse_summary}"
     );
 }
+
+#[test]
+fn one_or_two_frame_groups_are_not_set_aside_on_borderline_half_res_fit() {
+    // Half-resolution block pass with a 10-degree jump (`block gap 78 half-way 10 half`, seed 101):
+    // frame 25 drops out of `main` as a 1-frame group with 0.0% free-space conflict and ~89.5% of
+    // usual surface fit, and must not be set aside on a borderline single-frame quality dip.
+    let shape = block_with_boss();
+    let ring = |i: usize| {
+        let t = i as f64 / 100.0;
+        orbit(
+            CENTRE,
+            300.0,
+            3.9 * i as f64,
+            32.0 + 8.0 * (t * 17.0).sin(),
+        )
+    };
+    let truth: Vec<Pose> = (0..26).chain(45..59).map(ring).collect();
+    let frames: Vec<KeyframeData> = truth
+        .iter()
+        .enumerate()
+        .map(|(i, p)| {
+            let mut d = depth(&|q| shape.sdf(q), p, PICTURE);
+            noise::noisy_depth(&mut d, noise::seed_for(101, "block"), i as u64);
+            let mut f = store(i as u64, &d, p, 2);
+            if (13..26).contains(&i) {
+                put(&mut f, &turned(10.0).then(p));
+            }
+            f
+        })
+        .collect();
+    let report = check(&frames, &Settings::default());
+    let aside = report.set_aside.iter().filter(|a| **a).count();
+    let after = wrong_share(&report.apply(&frames), &truth);
+    eprintln!(
+        "half-res 1-frame group: aside={aside}, wrong -> {:.1} %, {}",
+        100.0 * after,
+        report.summary()
+    );
+    assert_eq!(aside, 0, "right 1-frame group was set aside: {}", report.summary());
+    assert!(after < 0.02, "{}", report.summary());
+}
+
+#[test]
+fn midpoint_flat_slide_test_marks_smooth_slide_weak_and_keeps_link_sound() {
+    // Two views of the flat-sided brick at 300 mm where the local Hessian looks barely held
+    // (`directions[0].1 <= surely_held_mm`, so `directions()` alone sets `weak == 0`) while a
+    // restart finds a nearby pose along the flat face: the midpoint flat-slide test must catch it,
+    // mark `weak >= 1`, and keep the link sound (`lead >= clear_lead`).
+    let shape = brick();
+    let ps = PairSettings::default();
+    let pose_at = |k: usize| {
+        orbit(
+            CENTRE,
+            300.0,
+            3.7 * k as f64,
+            32.0 + 8.0 * (k as f64 * 0.17).sin(),
+        )
+    };
+    for (i, j) in [(15usize, 19usize), (18, 19)] {
+        let (pa, pb) = (pose_at(i), pose_at(j));
+        let mut da = depth(&|q| shape.sdf(q), &pa, Camera::FULL);
+        let mut db = depth(&|q| shape.sdf(q), &pb, Camera::FULL);
+        noise::noisy_depth(&mut da, noise::seed_for(101, "brick"), i as u64);
+        noise::noisy_depth(&mut db, noise::seed_for(101, "brick"), j as u64);
+        let fa = store(i as u64, &da, &pa, 4);
+        let fb = store(j as u64, &db, &pb, 4);
+        let rel = pb.inverse().then(&pa);
+        let p = register(&Frame::new(&fa), &Frame::new(&fb), &rel, &ps)
+            .expect("brick flat-side pair registers");
+        assert!(
+            p.directions[0].1 <= ps.surely_held_mm
+                && p.weak >= 1
+                && p.weakest_share < 0.05
+                && p.lead >= ps.clear_lead,
+            "pair ({i}, {j}) did not trigger midpoint smooth-slide: weak={} share={:.4} err={:.4} lead={:.2}",
+            p.weak,
+            p.weakest_share,
+            p.directions[0].1,
+            p.lead
+        );
+    }
+}
