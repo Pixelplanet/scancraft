@@ -1769,6 +1769,12 @@ side); frames without any depth still read "Tracking". Left open:
   on one of six recordings, half a turn off). A side that no view of the pass shows is not found (as intended:
   turn a known side to the scanner). A known side is refused as well when the frame fits worse than is usual
   for the pass, because the pass itself has drifted there.
+  A plain cylinder is not refused: it looks the same from everywhere, and in 48 of 48 simulated cases the scan
+  went on 53 to 173 degrees off (so did the version before). Measured on six recordings, stopped every 25 or
+  50 frames and continued with the very next frame: 52 of 52 stops went on in the right place after one
+  confirming frame while the sides of the part could be told apart. One stop just as the scanner came round to
+  a side not scanned yet waited until a known side was back. On two parts with like sides the later stops
+  were refused; with the refusal switched off, the fifth stop on one of them went on 170 degrees off.
 - **Continue Pass on a turntable: the platter found at another height.** The new session finds the platter
   afresh. At 2 of 16 places on the simulator (window 250-500 mm) it took a plane 8 mm lower than the pass did,
   and no frame was placed. Start from the pass's own platter instead. Turning the part a little further helps.
