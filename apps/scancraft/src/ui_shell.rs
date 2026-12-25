@@ -330,6 +330,12 @@ fn project_tabs(app: &mut ScanCraftApp, ui: &mut egui::Ui, bar: Rect, left: f32,
             let mut action = EditAction::None;
             let id = ui.id().with(("project_tab_edit", i));
             {
+                // A question standing over the window holds the keyboard: its modal layer blocks
+                // this one and egui surrenders the field's focus while it does (`asks_first` also
+                // covers the pass the question opens in, before its layer takes effect). The edit
+                // then waits with its text instead of taking the name, and takes the keyboard back
+                // once the question is closed and its layer lets this one interact again.
+                let questioned = app.asks_first() || !ui.ctx().memory(|m| m.allows_interaction(ui.layer_id()));
                 let edit = app.tab_rename.as_mut().expect("editing");
                 let out = ui
                     .scope_builder(
@@ -345,7 +351,7 @@ fn project_tabs(app: &mut ScanCraftApp, ui: &mut egui::Ui, bar: Rect, left: f32,
                         },
                     )
                     .inner;
-                if edit.focus {
+                if edit.focus && !questioned {
                     out.response.request_focus();
                     let mut state = out.state;
                     let n = edit.name.chars().count();
@@ -355,10 +361,15 @@ fn project_tabs(app: &mut ScanCraftApp, ui: &mut egui::Ui, bar: Rect, left: f32,
                 }
                 // egui takes the keyboard from the field on Esc as well as on Enter, before the key
                 // is seen here: Esc has to be asked for first, whoever has the keyboard now.
-                if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                if ui.input(|i| i.key_pressed(egui::Key::Escape)) && !questioned {
                     action = EditAction::Cancel;
-                } else if out.response.lost_focus() {
+                } else if out.response.lost_focus() && !questioned {
                     action = EditAction::Accept;
+                } else if !questioned && !out.response.has_focus() {
+                    // The keyboard went to a question that has closed again: the field takes it
+                    // back, so the user goes on typing where they stopped. Enter and a click
+                    // elsewhere reach the branches above first.
+                    ui.memory_mut(|m| m.request_focus(id));
                 }
             }
             match action {
