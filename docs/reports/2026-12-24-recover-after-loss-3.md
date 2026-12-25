@@ -6,12 +6,15 @@ passes only: Color, Marker, Global Marker and the laser modes keep their old rul
 "Before" is `dev` without any of this work. All numbers of the finished code come from one build (commit `dea2be0c`), except where a
 line says otherwise.
 
+**Reviewed and changed on 25 December.** The finished code and its numbers are in [Review](#review-25-december-2026). The sections before it describe the code
+before the review, and some of their statements are corrected there.
+
 ## Result
 
 - **On the two handheld recordings of the targets no frame is wrong any more, and fewer are lost.** One Feature, one Color, five gap lengths:
   2,926 right / 152 wrong / 1,743 lost frames before, 3,844 / 0 / 779 now. The Feature recording was used for tuning.
-- **On the turntable the first frame after a gap is right 51 times of 60, before 21 times.** No frame is wrong only because of a wrong
-  return. Drift on the round smooth part stays: it alone makes 6,643 of the 7,415 wrong frames (before 9,754 wrong).
+- **On the turntable the first frame after a gap is right 51 times of 60, before 21 times.** No frame is wrong *only* because of a wrong
+  return, but on the round part some returns are wrong (see Review). Drift on the round smooth part stays: it alone makes 6,643 of the 7,415 wrong frames (before 9,754 wrong).
 - **On handheld passes not used for tuning the gain is smaller, and two targets are missed.** The returns are as good as asked (30 right,
   2 wrong, before 10 and 19). But 6,258 frames are lost (target 5,900) and 303 are far off (target 200). Both are better than `dev`
   and worse than the start of this round. 1,387 frames are wrong, nearly as many as before (1,424).
@@ -200,7 +203,200 @@ so it guards the result, not the check.
 - The alert and its wording were tested in code, not looked at in the window.
 - No live scan was made with this code, and no timing on a quiet PC.
 
-## Question for the owner
+## Question for the owner (answered by the review)
 
 The turn check takes the platter's speed from before the loss, only to refuse. If the platter is stopped or reversed during a loss, the
 pass can stay lost for up to about a turn. Without the check a part with two like sides comes back on the wrong one. It is in for now.
+
+After the review a stopped or reversed platter comes back within a few frames in the tests if the pass has seen every side of the part. If not, it can still stay lost. The check stays.
+
+## Review (25 December 2026)
+
+Two independent reviews read the code, repeated the replays, and tried new gap places and made-up scenes. The numbers above were confirmed. The
+reviews also found places where the pass never came back, and returns to a wrong place. This section describes the code after the fixes. All its numbers come from
+one build of commit `5423a863`; "reviewed" is the code of the sections above.
+
+### In short
+
+- **By hand** nothing is wrong on the usual recordings, as before the fixes, and no return is wrong at new gap places.
+- **On the unseen handheld passes 34 long returns are right and 3 wrong** (`dev` 10 and 19). Fewer frames are lost than in the reviewed code (5,690, before 6,258) and
+  more are right (3,170, before 2,655), but 60 more are wrong. Without gaps, one of these passes has 105 wrong frames more than `dev`.
+- **The round part on the platter still comes back in wrong places at times:** 4 of 14 long returns at new gap places, before the fixes 7 of 14, on `dev` 17 of 17.
+- **The cases that kept a pass lost for good are fixed**, except a piece of 30 mm or more put down during a pause.
+
+| Target | Asked | Reviewed | Now | Met |
+|---|---:|---:|---:|---|
+| Handheld, right / wrong / lost frames | ≥ 3,600 / ≤ 10 / ≤ 950 | 3,844 / 0 / 779 | 3,844 / 0 / 779 | yes |
+| Feature turntable, lost frames | ≤ 1,350 | 1,083 | 1,069 | yes |
+| Feature turntable, right steps of 60 | ≥ 50 | 51 | 47 | **no** |
+| Turntable frames wrong only because of a return | 0 | 0 | 1 | **no** |
+| Unseen passes, returns right / wrong / far wrong | ≥ 30 / ≤ 3 / ≤ 1 | 30 / 2 / 1 | 34 / 3 / 1 | yes |
+| The same, lost / far-off frames | ≤ 5,900 / ≤ 200 | 6,258 / 303 | 5,690 / 314 | lost yes, **far off no** |
+| Color with the switch on, by hand: wrong / lost | 0 / ≤ 255 | 0 / 222 | 0 / 222 | yes |
+
+Five right steps are gone and one is new, all on the round part. In four of the five the pass had drifted, and the return moved it towards the
+truth (in the largest from 15.0° to 3.4° off). A step that repairs an older error does not count as right.
+
+### What was found, and what became of it
+
+| Finding | Now |
+|---|---|
+| A flat part (relief up to 4 mm) never comes back after more than a second | Fixed. Relief of 2 to 8 mm is back on the second or third frame, within 0.2 mm: after a pause, a loss while moving on, and 40 mm away |
+| A piece added or taken away during a pause keeps the pass lost | Fixed for pieces taken away (up to 45 mm wide, back on the second or third frame) and for pieces put down up to 20 mm wide (at 20 mm on the tenth frame). **A piece of 30 mm or more put down keeps the pass lost** while the scanner is held there |
+| A platter stopped during a pause: lost for good | Fixed. Back on the second to fifth frame in 24 cases (started again, left standing, turned back, half as fast), none wrong. The app tells the tracker when a capture was paused. In the simulator a platter turned back by 60° in a pause stays lost in 3 of 4 cases; `dev` goes on in the wrong place in all 4 |
+| Continue Pass on a part with two like sides: half a turn wrong | Fixed. All 38 cases stay lost as "ambiguous" |
+| Turntable, lost again right after a return: half a turn wrong | Fixed. All 10 cases stay lost |
+| Fewer than one frame a second: a place is never confirmed | Fixed up to 1.5 s between frames, the slowest tried |
+| 26 of 43 rules that no `scancraft-slam` test notices | Four are left, see "Open" |
+| Time of Continue Pass missing in this report | See "Time" |
+| Round part comes back in wrong places | Fewer, not gone |
+| Unseen pass 2 without gaps goes 17° off in ordinary tracking | **Open.** A rule against it was tried and taken out |
+| This report says too little about wrong returns | See "Corrections" |
+
+### Three rules that did not survive
+
+The first version of the fixes was worse by hand than the reviewed code. The simulator, a gap layout and an unseen pass showed it:
+
+- **Trying places next to a fit** helps on the platter, where a round part hardly resists a turn. By hand it took the best of many fits beside a
+  *wrong* place, and that one passed: one recording came back 58° off. Now it is for the platter only.
+- **More contradiction allowed near the last pose**, for things put down, let a simulated part come back half a turn off in 3 of 5 runs. By hand it now
+  holds only if the frame fits as well as the frames before the loss.
+- **Taking stored surface back after a rough frame** was meant for unseen pass 2. It took unseen pass 3 12° off, which the reviewed code places right, and brought
+  nothing on the turntable recordings. It is gone.
+
+The first two have a test each that fails without the rule.
+
+### Recordings
+
+Right / wrong / lost frames. Returns are the first frames after more than a second without tracking: right / repaired an older error / wrong, in brackets more than
+10° or 40 mm off. The reviewers chose the new gap places after the code was written. Two of these inputs are no independent proof any more, because they decided which rules were cut back: one
+handheld gap layout (the 58° return) and unseen pass 3.
+
+| Recordings | `dev` | Reviewed | Now | Returns `dev` | Reviewed | Now |
+|---|---:|---:|---:|---:|---:|---:|
+| Handheld Feature, usual gaps (used for tuning) | 1,693 / 152 / 1,289 | 2,611 / 0 / 325 | 2,611 / 0 / 325 | 1 / 3 / 0 (0) | 13 / 3 / 0 (0) | 13 / 3 / 0 (0) |
+| The same, new gap places (4 replays) | 658 / 136 / 1,169 | 1,103 / 0 / 747 | 1,103 / 0 / 747 | 1 / 0 / 3 (2) | 13 / 0 / 0 (0) | 13 / 0 / 0 (0) |
+| Handheld Color pass as Feature (6) | 936 / 172 / 458 | 1,101 / 0 / 451 | 1,101 / 0 / 451 | 5 / 2 / 3 (3) | 10 / 0 / 0 (0) | 10 / 0 / 0 (0) |
+| Third handheld pass, one long loss (1) | 2,170 / 0 / 0 | 2,170 / 0 / 0 | 2,170 / 0 / 0 | 1 / 0 / 0 (0) | 1 / 0 / 0 (0) | 1 / 0 / 0 (0) |
+| Unseen handheld passes (13) | 2,386 / 1,424 / 6,502 | 2,655 / 1,387 / 6,258 | 3,170 / 1,447 / 5,690 | 10 / 1 / 19 (12) | 30 / 2 / 2 (1) | 34 / 5 / 3 (1) |
+| Feature turntable, usual gaps (25) | 20,423 / 9,754 / 1,513 | 23,192 / 7,415 / 1,083 | 23,551 / 7,070 / 1,069 | 8 / 0 / 20 (13) | 24 / 0 / 2 (0) | 23 / 0 / 3 (1) |
+| Parts with sides, new gap places (7) | 4,278 / 1,702 / 2,359 | 7,044 / 0 / 1,295 | 7,042 / 0 / 1,297 | 4 / 0 / 12 (6) | 15 / 0 / 0 (0) | 15 / 0 / 0 (0) |
+| Round part, new gap places (6) | 1,333 / 4,199 / 51 | 2,129 / 2,475 / 979 | 2,628 / 2,091 / 864 | 0 / 0 / 17 (15) | 6 / 1 / 7 (4) | 5 / 5 / 4 (1) |
+| Color turntable passes as Feature (5) | 1,322 / 1,882 / 1,368 | 1,668 / 1,455 / 1,449 | 1,811 / 1,337 / 1,424 | 2 / 2 / 7 (4) | 6 / 1 / 0 (0) | 6 / 1 / 0 (0) |
+
+- **Handheld:** in 24 of the 29 replays every pose is that of the reviewed code. The other five (unseen passes 2 and 4) part from it at a view that it refused as "flat" without a search. So the
+  gain and the loss there come from the rule for low relief.
+- **Unseen pass 2 without gaps** has two wrong returns, the reviewed code one. The larger one adds 17° after 1.7 s, on a pass that was already 15° off; it is such a flat view. The other
+  is 6° off after 6.8 s.
+- **Turntable:** the parts with sides have no wrong frame and no wrong return. The wrong frames are on the round part, or drift on the Color passes. The one far return at the usual gaps is the 18° step
+  that repaired most of an older error and ended 3.4° off.
+- **Color, switch off:** 32 of 32 replays give the rows of `dev` except times and one running point count. 30 of them are from the build before the last change, which does
+  not reach Color (read); two were repeated with the final build.
+
+### Simulator
+
+17 cases with missing frames, seeds 16 to 20, and long gaps on seeds 16 and 17. The poses are the same as those of the reviewed code in 84 of 85 runs, frame by frame, and
+the long gaps give the same counts.
+
+| Right within 1° and 5 mm | `dev` | Reviewed | Now |
+|---|---:|---:|---:|
+| By hand, wrong / lost frames of 5,087 | 1,373 / 52 | 0 / 52 | 0 / 52 |
+| Not by hand, wrong / lost frames | 872 / 2,562 | 566 / 2,470 | 586 / 2,450 |
+| Long gaps by hand, right / wrong / lost | 1,218 / 280 / 113 | 1,549 / 0 / 62 | 1,549 / 0 / 62 |
+| Long gaps by hand, returns right / wrong | 4 / 7 | 11 / 0 | 11 / 0 |
+| Long gaps not by hand, right / wrong / lost | 915 / 188 / 355 | 998 / 45 / 415 | 998 / 45 / 415 |
+
+### Every case worse than `dev` or than the reviewed code
+
+More wrong or more lost frames in one of the two. "Layout" means one of the reviewers' gap layouts.
+
+| Pass | Gap | `dev` | Reviewed | Now | Worse than |
+|---|---:|---:|---:|---:|---|
+| Round part, 4°/s | 20 | 317 / 943 / 0 | 594 / 664 / 2 | 596 / 662 / 2 | `dev` |
+| Round part, 4°/s | 60 | 214 / 926 / 0 | 531 / 606 / 3 | 570 / 567 / 3 | `dev` |
+| Round part, 12°/s | 0 | 218 / 819 / 0 | 158 / 879 / 0 | 158 / 879 / 0 | `dev` |
+| Round part, 12°/s | 1 | 218 / 816 / 0 | 157 / 877 / 0 | 157 / 877 / 0 | `dev` |
+| Round part, 12°/s | 5 | 186 / 836 / 0 | 158 / 864 / 0 | 158 / 864 / 0 | `dev` |
+| Round part, 12°/s | 20 | 172 / 805 / 0 | 153 / 821 / 3 | 419 / 555 / 3 | `dev` |
+| Round part, 12°/s | 60 | 166 / 691 / 0 | 306 / 310 / 241 | 350 / 272 / 235 | `dev` |
+| Part with sides, 4°/s | 20 | 984 / 167 / 0 | 1,148 / 0 / 3 | 1,148 / 0 / 3 | `dev` |
+| Part with sides, 4°/s | 60 | 195 / 617 / 219 | 479 / 0 / 552 | 479 / 0 / 552 | `dev` |
+| Second part, 4°/s | 20 | 1,615 / 0 / 0 | 1,612 / 0 / 3 | 1,612 / 0 / 3 | `dev` |
+| Handheld Color pass as Feature | layout S1 | 107 / 99 / 59 | 198 / 0 / 67 | 198 / 0 / 67 | `dev` |
+| Handheld Color pass as Feature | layout S2 | 140 / 54 / 10 | 142 / 0 / 62 | 142 / 0 / 62 | `dev` |
+| Round part, 12°/s | layout L1 | 126 / 716 / 50 | 358 / 388 / 146 | 496 / 282 / 114 | `dev` |
+| Round part, 12°/s | layout L2 | 199 / 608 / 0 | 367 / 436 / 4 | 373 / 422 / 12 | `dev`, reviewed |
+| Round part, 12°/s | layout L3 | 207 / 604 / 1 | 226 / 509 / 77 | 225 / 558 / 29 | `dev`, reviewed |
+| Round part, 12°/s | layout L4 | 210 / 597 / 0 | 391 / 266 / 150 | 534 / 166 / 107 | `dev` |
+| Round part, 4°/s | layout L1 | 334 / 841 / 0 | 359 / 814 / 2 | 510 / 663 / 2 | `dev` |
+| Round part, 4°/s | layout L2 | 257 / 833 / 0 | 428 / 62 / 600 | 490 / 0 / 600 | `dev` |
+| Part with sides, 4°/s | layout L1 | 326 / 583 / 157 | 1,064 / 0 / 2 | 1,054 / 0 / 12 | reviewed |
+| Part with sides, 4°/s | layout L2 | 440 / 463 / 78 | 441 / 0 / 540 | 441 / 0 / 540 | `dev` |
+| Second part, 4°/s | layout L2 | 778 / 3 / 664 | 781 / 0 / 664 | 780 / 0 / 665 | `dev`, reviewed |
+| Color turntable pass 1 as Feature | layout L1 | 208 / 434 / 105 | 226 / 4 / 517 | 226 / 4 / 517 | `dev` |
+| Color turntable pass 1 as Feature | layout L2 | 163 / 486 / 13 | 187 / 110 / 365 | 297 / 0 / 365 | `dev` |
+| Color turntable pass 3 as Feature | layout L1 | 463 / 0 / 690 | 464 / 687 / 2 | 464 / 687 / 2 | `dev` |
+| Unseen 1 | 0 | 207 / 308 / 290 | 71 / 446 / 288 | 71 / 446 / 288 | `dev` |
+| Unseen 1 | 20 | 133 / 339 / 273 | 45 / 418 / 282 | 45 / 418 / 282 | `dev` |
+| Unseen 1 | 60 | 103 / 48 / 474 | 48 / 184 / 393 | 48 / 184 / 393 | `dev` |
+| Unseen 2 | 0 | 275 / 231 / 768 | 212 / 286 / 776 | 458 / 336 / 480 | `dev`, reviewed |
+| Unseen 2 | 20 | 205 / 131 / 878 | 283 / 2 / 929 | 478 / 12 / 724 | reviewed |
+| Unseen 2 | 60 | 199 / 163 / 732 | 208 / 2 / 884 | 287 / 2 / 805 | `dev` |
+| Unseen 3 | 60 | 84 / 0 / 424 | 107 / 1 / 400 | 107 / 1 / 400 | `dev` |
+| Unseen 4 | 20 | 297 / 24 / 502 | 468 / 3 / 345 | 469 / 4 / 344 | reviewed |
+| Unseen 4 | 60 | 285 / 107 / 314 | 452 / 4 / 244 | 446 / 3 / 257 | reviewed |
+| Unseen Color | 0 | 106 / 13 / 208 | 92 / 24 / 211 | 92 / 24 / 211 | `dev` |
+
+In the simulator one run is worse than the reviewed code: a part held in the hand and moved fast (seed 18) is placed 17° off after six missing frames. That gives 27 wrong frames instead
+of 7 (`dev` 40), and for this case over all seeds 451 / 93 / 370. The other cases in the older simulator table above are unchanged.
+
+In the made-up scenes of the review, the first frame after something was put down or taken away is right. If the scanner then moves on across that spot, ordinary tracking puts 2 to 9 of the next 60 frames
+more than 3° or 15 mm off, on `dev` 0 to 8. The reviewed code stayed lost in some of these cases.
+
+Most of the other turntable rows are lost instead of wrong. The round part at 12°/s drifts from the start, also without gaps. Unseen passes 1 and 2 are explained above and below.
+
+### Corrections to the sections above
+
+- "No frame is wrong only because of a wrong return" is true for that count, but it hides wrong returns on a pass that has already drifted. In
+  the 25 usual turntable replays 2 of 42 returns of the reviewed code were more than 3° off, now it is 3 of 42.
+- **Unseen Color pass:** after its loss the *marker truth* is about 20° off, not the return. A reviewer checked it in the colour images. Corrected, `dev` has 96 / 23 / 208 and
+  this code 108 / 8 / 211. The tables use the uncorrected truth.
+- **Unseen pass 1** drifts more mostly because its error lies at the 3° limit in every version. With 5° and 20 mm the wrong frames are 194 on `dev` and 146 in the
+  reviewed code, whose poses are the same as now.
+- **"Lost for up to about a turn"** (question at the end) was wrong: a platter started again at the same speed was lost for good.
+- The log now says "turn" when the turn check refused a place. Before, it said "residual" or "no_fit".
+
+### Time
+
+One made-up scene, one thread, three runs, on a busy PC. The older columns are the reviewer's, on another day, so only the ratio to an ordinary frame counts:
+
+| Median ms (times an ordinary frame) | `dev` | Reviewed | Now |
+|---|---:|---:|---:|
+| Ordinary frame | 36–51 | 38–66 | 28–30 |
+| Lost frame | 160–184 (about 3.5) | 300–389 (about 7.5) | 214–227 (about 7.5) |
+| Continue Pass, looking for its place | 901–1,157 (about 20) | 1,817–2,000 (about 45) | 466–482 (about 16) |
+
+The ratios compare the middle of the three runs. The work per ordinary frame was not counted again.
+
+### Tests
+
+On commit `5423a863`, with `-- --skip discovery`:
+
+| Crate | Result |
+|---|---|
+| `scancraft-slam` | 169 passed, 1 ignored |
+| `scancraft-pipeline` | 161 passed, 23 ignored |
+| `scancraft-color` | 16 passed |
+| `scancraft-core` | 9 passed |
+
+The app's tests were not run with this code yet.
+
+### Open
+
+- **Fast frames by hand.** Three frames that turn 3 to 6° each put unseen pass 2 about 15° off, in ordinary tracking and before any long loss. `dev` stays below 4°. A
+  reviewer's lead: with `dev`'s plain fit in ordinary tracking this pass has 9 wrong frames instead of 286 and pass 1 has 119 instead of 446, but pass 3 has 27 instead of 13. Not proven.
+- **Like sides by hand.** If two sides differ by less than the noise, or only by a small boss of 6 to 8 mm, a return can take the wrong one. Seen in made-up scenes, with every version.
+- **The round part on the platter** drifts and still comes back in wrong places at times. Shape does not tell there; it needs colour.
+- **A piece of 30 mm or more put down during a pause** keeps the pass lost while it is in view.
+- **Rules without a test:** that a flat view is refused before the search, and three about choosing a place in Continue Pass.
+- No live scan, no look at the window, and no timing on a quiet PC.
