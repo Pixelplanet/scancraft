@@ -1110,7 +1110,7 @@ pub async fn scan_worker_in(
             }
             if let Some((c, seg)) = capture.as_ref() {
                 log_frame(c, *seg, &frame, tracking.as_ref(), &tracker.take_frame_fusion(), &tracker.current_pose, host_ms.unwrap_or(0), proc_ms,
-                    if map_capture { None } else { pipeline.color_estimate_ms }, range_stereo_ms, near_hold.0);
+                    if map_capture { None } else { pipeline.color_estimate_ms }, range_stereo_ms, near_hold.0, tracker.last_fit().loss_reason);
             }
             // Marker-placed depth fused one frame late: its keyframe goes on its own frame's row.
             carried_keyframes.extend(log_late_keyframes(&mut pipeline, &tracker, capture.as_ref()));
@@ -1317,6 +1317,7 @@ fn log_frame(
     color_estimate_ms: Option<f32>,
     range_stereo_ms: Option<f32>,
     held: bool,
+    loss_reason: Option<&str>,
 ) {
     #[cfg(test)]
     if let Some(barrier) = capture.lock().ok().and_then(|log| log.test_frame_log_barrier.clone()) {
@@ -1343,6 +1344,7 @@ fn log_frame(
         proc_ms,
         color_estimate_ms,
         range_stereo_ms,
+        loss_reason: loss_reason.filter(|_| !held && status.is_some_and(|s| s.state == scancraft_slam::TrackingState::Lost)).unwrap_or_default().into(),
         color: scancraft_io::capture::ColorPairing::of(frame.color.as_ref().map(|c| c.timestamp_ms)),
     };
     log.rows.push(row);
@@ -1984,6 +1986,7 @@ mod tests {
             laser_progress: None,
             room_light: false,
             too_fast_to_fuse: false,
+            only_flat: false,
             locating: false,
         }
     }

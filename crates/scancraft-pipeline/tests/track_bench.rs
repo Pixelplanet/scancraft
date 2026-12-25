@@ -276,6 +276,7 @@ fn score_poses(
         turntable: true,
         shape: Shape::Desk,
         cells: &[],
+        diagnostics: Vec::new(),
         times_ms: Vec::new(),
         fusion_wait_ms: 0.0,
     };

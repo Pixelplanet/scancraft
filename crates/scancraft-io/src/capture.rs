@@ -24,7 +24,7 @@ use crate::project::pass_dir;
 use crate::{fsutil, IoError};
 
 pub const CAPTURE_FORMAT: u32 = 1;
-const TRACKING_HEADER: &str = "segment,frame,device_ms,host_ms,state,relocalized,inliers,rmse_mm,conflict,keyframe,new_points,total_points,qx,qy,qz,qw,tx,ty,tz,imu_qx,imu_qy,imu_qz,imu_qw,proc_ms,color_ms,color_estimate_ms,range_stereo_ms";
+const TRACKING_HEADER: &str = "segment,frame,device_ms,host_ms,state,relocalized,inliers,rmse_mm,conflict,keyframe,new_points,total_points,qx,qy,qz,qw,tx,ty,tz,imu_qx,imu_qy,imu_qz,imu_qw,proc_ms,color_ms,color_estimate_ms,range_stereo_ms,loss_reason";
 const TRACKING_MAGIC: &str = "# scancraft tracking log v1";
 
 /// A pass's capture record, relative to the project folder.
@@ -485,6 +485,7 @@ pub struct TrackRow {
     pub color_estimate_ms: Option<f32>,
     /// Live range preview stereo, outside proc_ms.
     pub range_stereo_ms: Option<f32>,
+    pub loss_reason: String,
     /// The colour frame the frame was paired with.
     pub color: ColorPairing,
 }
@@ -499,7 +500,7 @@ impl TrackRow {
         let opt = |v: Option<f32>| v.map_or(String::new(), |v| format!("{v:.7}"));
         let imu = self.imu.map_or([None; 4], |q| q.map(Some));
         format!(
-            "{},{},{},{},{},{},{},{:.4},{:.4},{},{},{},{:.7},{:.7},{:.7},{:.7},{:.4},{:.4},{:.4},{},{},{},{},{:.1},{},{},{}",
+            "{},{},{},{},{},{},{},{:.4},{:.4},{},{},{},{:.7},{:.7},{:.7},{:.7},{:.4},{:.4},{:.4},{},{},{},{},{:.1},{},{},{},{}",
             self.segment,
             self.frame,
             self.device_ms,
@@ -526,7 +527,7 @@ impl TrackRow {
             self.proc_ms,
             self.color.csv(),
             opt(self.color_estimate_ms),
-            opt(self.range_stereo_ms)
+            opt(self.range_stereo_ms), self.loss_reason
         )
     }
 
@@ -559,6 +560,7 @@ impl TrackRow {
             imu,
             proc_ms: num(23).unwrap_or(0.0),
             color_estimate_ms: f.get(25).and_then(|v| v.parse().ok()),
+            loss_reason: f.get(27).copied().unwrap_or_default().into(),
             range_stereo_ms: f.get(26).and_then(|v| v.parse().ok()),
             color: ColorPairing::parse(f.get(24).copied()),
         })
@@ -683,6 +685,7 @@ mod tests {
                 proc_ms: 41.5,
                 color_estimate_ms: Some(5.25),
                 range_stereo_ms: Some(12.5),
+                loss_reason: "support".into(),
                 color: ColorPairing::Frame(131),
             },
             TrackRow { segment: 1, frame: 3, device_ms: 198, state: "lost".into(), rmse_mm: f32::INFINITY, rotation: [0.0, 0.0, 0.0, 1.0], color: ColorPairing::None, ..Default::default() },
@@ -709,12 +712,13 @@ mod tests {
         let log = dir.join("tracking.csv");
         write_tracking_log(&log, &[row.clone(), TrackRow { color: ColorPairing::None, ..row.clone() }, TrackRow { color: ColorPairing::Unlogged, ..row.clone() }]).unwrap();
         let text = std::fs::read_to_string(&log).unwrap();
-        assert!(text.contains(",proc_ms,color_ms,color_estimate_ms,range_stereo_ms\n"), "{text}");
+        assert!(text.contains(",proc_ms,color_ms,color_estimate_ms,range_stereo_ms,loss_reason\n"), "{text}");
         // The same file as an older version wrote it: no 25th column.
         let old: String = text.lines().map(|l| if l.starts_with('#') || l.starts_with("segment,") { l.to_string() } else { l.split(',').take(24).collect::<Vec<_>>().join(",") }).collect::<Vec<_>>().join("\n");
         std::fs::write(&log, old).unwrap();
         let back = read_tracking_log(&log).unwrap();
         assert_eq!(back.len(), 3, "an older log still reads");
+        assert!(back.iter().all(|r| r.loss_reason.is_empty()));
         assert!(back.iter().all(|r| r.color == ColorPairing::Unlogged && r.device_ms == 330));
         // And the new log reads back with all three kinds.
         write_tracking_log(&log, &[row.clone(), TrackRow { color: ColorPairing::None, ..row.clone() }, TrackRow { color: ColorPairing::Unlogged, ..row }]).unwrap();

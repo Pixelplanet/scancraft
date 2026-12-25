@@ -1082,6 +1082,10 @@ pub struct ScanCraftApp {
     pub highlight: Option<Highlight>,
     /// When the tracker last reported a re-location.
     pub relocated_at: Option<Instant>,
+    /// Since when tracking has been lost without a break, and when a lost frame last showed only
+    /// flat surface (`TrackingStatus::only_flat`).
+    pub(crate) lost_since: Option<Instant>,
+    flat_at: Option<Instant>,
     /// Since when the capture has been locating (Continue Pass), and whether the
     /// status line has said what to do after it took long.
     locating_since: Option<Instant>,
@@ -1428,6 +1432,8 @@ impl ScanCraftApp {
             marker_use: Default::default(),
             highlight: None,
             relocated_at: None,
+            lost_since: None,
+            flat_at: None,
             locating_since: None,
             map_wait_since: None,
             locating_hint_said: false,
@@ -3144,6 +3150,8 @@ impl ScanCraftApp {
                     // its frame; a new pass has none: it is a fresh scan).
                     let mut marker_seed: Option<scancraft_markers::MarkerMap> = None;
                     self.hidden_for_capture = None;
+                    self.lost_since = None;
+                    self.flat_at = None;
                     self.locating_since = None;
                     self.map_wait_since = None;
                     self.locating_hint_said = false;
@@ -3409,6 +3417,14 @@ impl ScanCraftApp {
                 DeviceEvent::Paused(paused) => {
                     if matches!(self.capture, Capture::Running | Capture::Paused) {
                         self.capture = if paused { Capture::Paused } else { Capture::Running };
+                        if !paused {
+                            // Before the first frame: the user may have stopped the platter with the
+                            // capture. Nothing holds the tracker while the capture is paused.
+                            let pass = self.active_pass.and_then(|id| self.passes.iter().find(|p| p.id == id));
+                            if let Some(mut tracker) = pass.and_then(|p| p.tracker.lock().ok()) {
+                                tracker.note_pause();
+                            }
+                        }
                         self.paused_flag.store(paused, Ordering::Relaxed);
                         self.say(Tone::Normal, if paused { "Capture paused" } else { "Capture resumed" });
                     }
@@ -3430,8 +3446,27 @@ impl ScanCraftApp {
         }
     }
 
-    /// The running capture's marker tracker map (pass frame), merged into the markers its pass had
-    /// when the capture started (see [`project::PassMarker::merged`]).
+    /// Takes a frame's tracking status over for the interface.
+    pub(crate) fn show_tracking(&mut self, mut status: scancraft_slam::TrackingStatus, now: Instant) {
+        if status.relocalized && !status.locating {
+            self.relocated_at = Some(now);
+        }
+        if status.state == scancraft_slam::TrackingState::Lost {
+            self.lost_since.get_or_insert(now);
+        } else {
+            self.lost_since = None;
+            self.flat_at = None;
+        }
+        if status.only_flat {
+            self.flat_at = Some(now);
+        }
+        // Single frames in between are refused for other reasons: the alert's advice stays for a
+        // second instead of changing with every frame.
+        status.only_flat = self.flat_at.is_some_and(|at| now.duration_since(at) < Duration::from_secs(1));
+        self.locating_progress(status.locating, status.state);
+        self.tracking = Some(status);
+    }
+
     /// Continue Pass: says when the capture found its place, and what to do when
     /// it takes long (nothing is fused meanwhile).
     fn locating_progress(&mut self, locating: bool, state: scancraft_slam::TrackingState) {
@@ -3454,6 +3489,8 @@ impl ScanCraftApp {
         }
     }
 
+    /// The running capture's marker tracker map (pass frame), merged into the markers its pass had
+    /// when the capture started (see [`project::PassMarker::merged`]).
     fn apply_capture_marker_map(&mut self, map: &[([f32; 3], bool)]) {
         if map.is_empty() {
             return;
@@ -3654,14 +3691,8 @@ impl ScanCraftApp {
                     }
                 }
             }
-            if let Some(t) = &u.tracking {
-                if t.relocalized && !t.locating {
-                    self.relocated_at = Some(Instant::now());
-                }
-                self.locating_progress(t.locating, t.state);
-            }
-            if u.tracking.is_some() {
-                self.tracking = u.tracking;
+            if let Some(t) = u.tracking {
+                self.show_tracking(t, Instant::now());
                 self.note_marker_map_wait();
             }
             if u.rates.is_some() {
@@ -7981,6 +8012,7 @@ pub(crate) mod tests {
             laser_progress: None,
             room_light: false,
             too_fast_to_fuse: false,
+            only_flat: false,
             locating: false,
         }
     }
@@ -8366,6 +8398,38 @@ pub(crate) mod tests {
         assert!(app.viewport_alert.is_none());
         assert!(matches!(crate::ui_viewport::viewport_notice(&app, &t), Some(crate::ui_viewport::Notice::Pill(_, text)) if text == "Live preview"));
         app.previewing = false;
+    }
+
+    /// A place found but never confirmed reports a re-location with every frame. After two seconds
+    /// the user has to see that tracking is lost, and what to aim at.
+    #[test]
+    fn a_long_loss_shows_the_alert_whatever_the_search_reports() {
+        use crate::ui_viewport::{LOST_ON_FLAT, Notice, viewport_notice};
+        use scancraft_slam::{TrackingState, TrackingStatus};
+        let t = scancraft_ui::Tokens::get();
+        let (mut app, _) = capturing_app();
+        let found = || TrackingStatus { relocalized: true, ..tracking_status(TrackingState::Lost) };
+        let flat = || TrackingStatus { only_flat: true, ..tracking_status(TrackingState::Lost) };
+        let now = Instant::now();
+        let ago = |ms| now.checked_sub(Duration::from_millis(ms)).expect("the clock runs longer than a few seconds");
+        app.show_tracking(found(), ago(500));
+        assert!(matches!(viewport_notice(&app, &t), Some(Notice::Pill(_, text)) if text == "Re-locating…"));
+        // Lost for three seconds, a place found just now.
+        app.show_tracking(tracking_status(TrackingState::Tracking), ago(3500));
+        app.show_tracking(tracking_status(TrackingState::Lost), ago(3000));
+        app.show_tracking(found(), now);
+        assert!(matches!(viewport_notice(&app, &t), Some(Notice::Alert(_, text)) if text.starts_with("Tracking lost")));
+        // Only the table in view: the advice stays while single frames give another reason.
+        app.show_tracking(flat(), ago(400));
+        app.show_tracking(tracking_status(TrackingState::Lost), now);
+        assert!(matches!(viewport_notice(&app, &t), Some(Notice::Alert(_, text)) if text == LOST_ON_FLAT));
+        app.show_tracking(flat(), ago(1500));
+        app.show_tracking(tracking_status(TrackingState::Lost), now);
+        assert!(matches!(viewport_notice(&app, &t), Some(Notice::Alert(_, text)) if text != LOST_ON_FLAT));
+        // Back: the pill says so for a moment.
+        app.show_tracking(found(), ago(200));
+        app.show_tracking(tracking_status(TrackingState::Tracking), now);
+        assert!(matches!(viewport_notice(&app, &t), Some(Notice::Pill(_, text)) if text == "Re-locating…"));
     }
 
     #[test]
@@ -9477,6 +9541,30 @@ pub(crate) mod tests {
         assert_eq!(app.status, format!("Capture stopped · {}", point_count(app.passes[0].layer.len())));
         release(&mut app);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The platter may have stood still for the pause; only the app knows that there was one.
+    #[test]
+    fn resuming_a_capture_tells_its_tracker_how_long_it_was_paused() {
+        let mut app = app();
+        add_pass(&mut app, 1, AlignState::Reference);
+        add_pass(&mut app, 2, AlignState::Unaligned);
+        app.active_pass = Some(2);
+        app.capture = Capture::Running;
+        for p in &app.passes {
+            p.tracker.lock().unwrap().set_frame_context(1, 5000, false);
+        }
+        for paused in [true, false] {
+            app.dev_tx.try_send(DeviceEvent::Paused(paused)).unwrap();
+            app.poll_device_events();
+        }
+        assert_eq!(app.capture, Capture::Running);
+        let paused = |p: &ScanPass| {
+            let mut tracker = p.tracker.lock().unwrap();
+            tracker.set_frame_context(2, 17_000, false);
+            tracker.paused_ms()
+        };
+        assert_eq!(app.passes.iter().map(paused).collect::<Vec<_>>(), [0, 12_000], "only the pass that is captured");
     }
 
     #[test]

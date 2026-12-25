@@ -239,6 +239,12 @@ pub struct PassReplay {
     merged_frames: std::collections::HashSet<(u32, u64)>,
 }
 
+/// Whether the capture was paused between two frames that arrived at `from` and `to`: the live run
+/// told the tracker so when it was resumed (`Tracker::note_pause`).
+fn resumed_between(events: &[scancraft_io::capture::CaptureEvent], from: u64, to: u64) -> bool {
+    events.iter().any(|e| e.what == "resumed" && (from..=to).contains(&e.t_ms))
+}
+
 /// A recording's file, relative to the pass folder or absolute.
 fn raw_file(pass_dir: &std::path::Path, name: &str) -> PathBuf {
     let p = std::path::Path::new(name);
@@ -501,6 +507,26 @@ fn colour_diag_row(
 /// The `colour_diag.csv` header (see [`colour_diag_row`]).
 const COLOUR_DIAG_HEADER: &str = "frame,device_ms,turntable_state,colour_qx,colour_qy,colour_qz,colour_qw,colour_tx,colour_ty,colour_tz,kind,withheld,inliers,depth_inliers,rms_px,accept_kind,dev_deg,dev_mm,fit_start,fixed_inliers,fixed_limit,fixed_ratio,fixed_rmse_mm,fixed_conflict,fixed_passed,colour_diff_deg,colour_diff_mm,final_qx,final_qy,final_qz,final_qw,final_tx,final_ty,final_tz,state";
 
+/// Zero-based logged row ranges as start+count, separated by commas.
+#[cfg(test)]
+fn replay_gaps(spec: &str) -> Result<Vec<std::ops::Range<usize>>, String> {
+    let parse = |s: &str| s.parse::<usize>().map_err(|_| format!("invalid replay gap: {s}"));
+    spec.split(',').filter(|s| !s.is_empty()).map(|range| {
+        let (start, count) = range.split_once('+').ok_or("expected start+count")?;
+        let start = parse(start)?;
+        Ok(start..start.checked_add(parse(count)?).ok_or("replay gap overflow")?)
+    }).collect()
+}
+
+#[test]
+fn replay_gap_ranges_preserve_the_first_returned_frame() {
+    let gaps = replay_gaps("2+1,5+5").unwrap();
+    let kept: Vec<_> = (0..12).filter(|k| !gaps.iter().any(|g| g.contains(k))).collect();
+    assert_eq!(kept, [0, 1, 3, 4, 10, 11]);
+    assert!(replay_gaps("5").is_err());
+    assert!(replay_gaps("").unwrap().is_empty());
+}
+
 /// [`replay_pass`] with changed settings: for measurements of other settings on a recording
 /// (e.g. the Full-field HD + Marker timing and fusion rules), never for the app's own replays.
 pub fn replay_pass_tuned(dir: &std::path::Path, id: u32, which: ReplayFrames, tuning: &ReplayTuning) -> Result<PassReplay, String> {
@@ -520,6 +546,8 @@ pub(crate) fn replay_log(
     which: ReplayFrames,
     tuning: &ReplayTuning,
 ) -> Result<PassReplay, String> {
+    #[cfg(test)]
+    let gaps = replay_gaps(&std::env::var("SCANCRAFT_REPLAY_GAPS").unwrap_or_default())?;
     let record = &log.record;
     let spans = session_spans(record, pass_dir);
     if spans.iter().all(|(m, _)| m.is_none()) {
@@ -544,6 +572,8 @@ pub(crate) fn replay_log(
     }
     let mut tracker = Tracker::with_config(tracker_settings);
     tracker.report_fusion_frames(true);
+    #[cfg(test)]
+    tracker.test_colour_recovery(std::env::var("SCANCRAFT_TEST_COLOR_RECOVERY").as_deref() == Ok("1"));
     #[cfg(test)]
     let mut registration_audit = Vec::new();
     #[cfg(test)]
@@ -748,6 +778,8 @@ pub(crate) fn replay_log(
         let mask_off_from = s.and_then(|s| s.live_mask_off_from).and_then(|live| frame_map.device_of(live));
         // The live frames of this session, in order, by device time stamp.
         let logged: Vec<u64> = log.rows.iter().filter(|r| r.segment as usize == seg).map(|r| r.device_ms).collect();
+        // Their arrival times, to know which of them came right after a pause.
+        let arrived: Vec<u64> = log.rows.iter().filter(|r| r.segment as usize == seg).map(|r| r.host_ms).collect();
         let Some((main, start, end)) = main_span else {
             // Not recorded: its frames cannot be replayed (it stored nothing here).
             if which == ReplayFrames::Logged {
@@ -851,6 +883,8 @@ pub(crate) fn replay_log(
         let has_rgb = rgb_span.is_some();
         let format = s.and_then(|s| s.stream.get("format")).and_then(|f| f.as_str()).unwrap_or(scancraft_driver_revopoint::offline::STREAM_FORMAT).to_string();
         let mut next = 0usize;
+        // The last logged frame that was replayed.
+        let mut replayed: Option<usize> = None;
         let t0 = std::time::Instant::now();
         let mut history = crate::worker::PoseHistory::new();
         let mut depth_history: std::collections::VecDeque<(u64, scancraft_core::DepthMap)> = std::collections::VecDeque::with_capacity(24);
@@ -929,6 +963,15 @@ pub(crate) fn replay_log(
                         return true;
                     }
                     next += 1;
+                    // Per segment, after matching the log. Leave device time and RGB pairing intact.
+                    #[cfg(test)]
+                    if gaps.iter().any(|g| g.contains(&(next - 1))) {
+                        return true;
+                    }
+                    let before = replayed.replace(next - 1);
+                    if before.is_some_and(|b| s.is_some_and(|s| resumed_between(&s.events, arrived[b], arrived[next - 1]))) {
+                        tracker.note_pause();
+                    }
                 }
             }
             // The depth cut to the object, when the tracker registers the whole frame and only
@@ -1095,6 +1138,7 @@ pub(crate) fn replay_log(
                 imu: frame.imu.map(|i| i.orientation.to_array()),
                 color_estimate_ms: pipeline.color_estimate_ms,
                 range_stereo_ms: None,
+                loss_reason: tracker.last_fit().loss_reason.filter(|_| !too_near && status.as_ref().is_some_and(|s| s.state == scancraft_slam::TrackingState::Lost)).unwrap_or_default().into(),
                 proc_ms: started.elapsed().as_secs_f32() * 1000.0,
                 color: ColorPairing::of(frame.color.as_ref().map(|c| c.timestamp_ms)),
             });
@@ -1432,6 +1476,16 @@ pub(crate) fn nearest_distances(points: &[glam::Vec3], to: &[glam::Vec3], reach:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_replay_knows_which_frame_came_after_a_pause() {
+        let event = |t_ms, what: &str| scancraft_io::capture::CaptureEvent { t_ms, what: what.into() };
+        let events = [event(2000, "paused"), event(9000, "resumed"), event(9500, "exposure 3")];
+        assert!(resumed_between(&events, 1980, 9040));
+        for (from, to) in [(1900, 1980), (1980, 8000), (9040, 9600)] {
+            assert!(!resumed_between(&events, from, to), "{from} to {to}");
+        }
+    }
 
     /// The two real continued passes of 2026-12-10 (Cross Lines + Marker over USB; private
     /// recordings, never in the repository): `SCANCRAFT_CONTINUE_DIR` is the folder holding
@@ -2070,6 +2124,7 @@ mod expectation_tests {
 
     fn row(frame: u64, device_ms: u64, state: &str, relocalized: bool, keyframe: Option<u64>) -> TrackRow {
         TrackRow {
+            loss_reason: String::new(),
             segment: 0, frame, device_ms, host_ms: 0, state: state.into(), relocalized, inliers: 0, rmse_mm: 0.0, conflict: 0.0, keyframe,
             new_points: 0, total_points: 0, rotation: [0.0, 0.0, 0.0, 1.0], translation: [0.0; 3], imu: None, proc_ms: 0.0, color_estimate_ms: None, range_stereo_ms: None, color: ColorPairing::default(),
         }

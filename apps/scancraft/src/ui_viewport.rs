@@ -2,6 +2,7 @@
 //! the axis triad, the camera view and the status pill (SolidCraft's floating layout).
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use eframe::egui::{self, Margin, Rect, Sense, pos2, vec2};
 use scancraft_render::{CameraPreset, CutView, FreeView, GridSpec, MeshLayer as GpuMeshLayer, MeshShading, PointLayer, PointShading, SceneFrame};
@@ -579,7 +580,10 @@ pub(crate) fn viewport_notice(app: &ScanCraftApp, t: &Tokens) -> Option<Notice> 
         (None, Capture::Idle) if app.previewing && app.scan_config.light == scancraft_driver::LightSource::HybridHd
             && app.distance_mm.is_none() && app.distance_histogram.as_ref().is_some_and(|h| h.has_samples()) =>
             Some(Notice::Alert(AlertLevel::Warning, "No centre depth · Range may show the background".into())),
-        (None, Capture::Running) if app.relocated_at.is_some_and(|at| at.elapsed() < std::time::Duration::from_millis(1500)) => Some(Notice::Pill(t.agent_busy, "Re-locating…".to_string())),
+        // Places found but not confirmed say this again and again: after two seconds of loss the
+        // user has to know that nothing is recorded.
+        (None, Capture::Running) if app.relocated_at.is_some_and(|at| at.elapsed() < Duration::from_millis(1500))
+            && app.lost_since.is_none_or(|at| at.elapsed() < Duration::from_secs(2)) => Some(Notice::Pill(t.agent_busy, "Re-locating…".to_string())),
         (None, Capture::Running) if ai_pill.is_some() => ai_pill.map(|m| Notice::Alert(AlertLevel::Warning, m)),
         // A real near hold is the cause of what tracking shows meanwhile (its frames without
         // geometry count as lost): the fix is to move back, not to aim at the scanned area.
@@ -2259,6 +2263,8 @@ pub(crate) fn marker_groups_pill(
 /// The pill while a continued pass looks for its place (marker modes / others).
 pub(crate) const LOCATING_MARKERS: &str = "Locating · aim at the markers already scanned";
 pub(crate) const LOCATING_SURFACE: &str = "Locating · aim at the scanned area";
+/// Lost, and only flat surface in view, which looks the same everywhere.
+pub(crate) const LOST_ON_FLAT: &str = "Tracking lost · aim at the object, not only the table";
 
 /// The recording pill's tracking message, `None` for the plain "Recording · Pass N" line.
 /// Laser modes report `Idle` until the first pose (STATUS B2: they used to say nothing, and the
@@ -2291,6 +2297,7 @@ pub(crate) fn tracking_pill_locating(status: Option<&scancraft_slam::TrackingSta
         }
         TrackingState::Idle | TrackingState::Tracking | TrackingState::Slow if pose_led(config) && status.laser_calibrating => Some((Tone::Warning, "Calibrating the laser lines")),
         TrackingState::Lost if pose_led(config) && markers => Some((Tone::Error, "Tracking lost · aim back at the markers")),
+        TrackingState::Lost if status.only_flat => Some((Tone::Error, LOST_ON_FLAT)),
         TrackingState::Lost => Some((Tone::Error, "Tracking lost · aim back at the scanned area")),
         // Speed first: slowing down is what the user can do at once, and above the fusion limit
         // nothing is added at all. The room-light hint shows once the speed is fine.
@@ -2390,6 +2397,7 @@ mod tests {
             laser_progress: None,
             room_light: false,
             too_fast_to_fuse: false,
+            only_flat: false,
             locating: false,
         };
         let overlay = |sets: Option<MarkerSets>, two_groups| ImageOverlay { width: 640, height: 512, points: Vec::new(), map: Vec::new(), stale: false, sets, two_groups };
@@ -2438,6 +2446,7 @@ mod tests {
             laser_progress: None,
             room_light: false,
             too_fast_to_fuse: false,
+            only_flat: false,
             locating: true,
         };
         let cross_marker = ScanConfig { light: LightSource::CrossLines, tracking: TrackingMode::Marker, ..ScanConfig::default() };
@@ -2472,6 +2481,7 @@ mod tests {
             laser_progress: None,
             room_light: false,
             too_fast_to_fuse: false,
+            only_flat: false,
             locating: false,
         };
         let pill = |state, config: &ScanConfig| tracking_pill(Some(&st(state)), config);
@@ -2490,6 +2500,8 @@ mod tests {
         assert_eq!(pill(TrackingState::Idle, &full_marker), None);
         assert_eq!(waiting_for(&full_marker, false, false), None);
         assert_eq!(pill(TrackingState::Lost, &full_marker), Some((Tone::Error, "Tracking lost · aim back at the scanned area")));
+        let flat = TrackingStatus { only_flat: true, ..st(TrackingState::Lost) };
+        assert_eq!(tracking_pill(Some(&flat), &ScanConfig::default()), Some((Tone::Error, LOST_ON_FLAT)));
     }
 
     #[test]
@@ -2513,6 +2525,7 @@ mod tests {
             laser_progress: None,
             room_light: false,
             too_fast_to_fuse: false,
+            only_flat: false,
             locating: false,
         };
         for tracking in [TrackingMode::Marker, TrackingMode::GlobalMarker, TrackingMode::Color] {
@@ -2543,6 +2556,7 @@ mod tests {
             laser_progress: None,
             room_light: false,
             too_fast_to_fuse: false,
+            only_flat: false,
             locating: false,
         };
         let marker = ScanConfig { light: LightSource::CrossLines, tracking: TrackingMode::Marker, ..ScanConfig::default() };
@@ -2591,6 +2605,7 @@ mod tests {
             laser_progress: None,
             room_light,
             too_fast_to_fuse,
+            only_flat: false,
             locating: false,
         };
         for tracking in [TrackingMode::Marker, TrackingMode::Feature] {

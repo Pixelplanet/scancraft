@@ -1718,8 +1718,19 @@ never copy or translate their code. The owner sees the most gain in item 1.
 
 - **Table taken for the turntable** (benchmark noise seed 5, all five `table-normal` marker cases): the plane lies
   8 mm below the disc, a quarter of the cloud is background. Code: `turntable.rs`, `estimate_region_detailed`.
-- **Feature and Color after missing frames:** they often accept a wrong pose or stay lost
-  ([tracking-benchmark](reports/2026-12-22-tracking-benchmark.md)). After colour tracking stage 2.
+- **Feature after missing frames:** finished and reviewed on branch `agent/tracking-recovery-3`, not merged
+  ([part 3](reports/2026-12-24-recover-after-loss-3.md), section Review). By hand no wrong frame is left on two private recordings with marker truth. On 13 unseen
+  handheld replays 34 returns after more than a second are right and 3 wrong (`dev` 10 and 19). Open:
+  - Fast frames by hand (3 to 6° each) put one unseen pass about 15° off in ordinary tracking, which `dev` survives; 314 frames are far off there (200 allowed). Lead: the
+    plain fit of `dev` in ordinary tracking.
+  - A round smooth part on the platter drifts and still comes back in wrong places at times (4 of 14 long returns at new gap places, `dev` 17 of 17). This needs colour.
+  - By hand two sides that differ by less than the noise, or by a small boss, can be mixed up (made-up scenes only).
+  - A piece of 30 mm or more put down during a pause keeps the pass lost while it is in view.
+  - In the simulator a part held in the hand and moved fast still goes wrong after missing frames (93 of 914 frames, `dev` 233), and more than half of the passes that are not by hand end lost.
+  - Milliseconds per frame on a quiet PC. The counted fitting work is 1.45 to 1.59 times that of `dev`, counted before the review.
+  - Not seen in the window or on a scanner: the alert after two seconds and "aim at the object, not only the table".
+- **Color after missing frames:** still accepts wrong poses or stays lost. The new search is off for Color. Switched on in the tests it
+  placed more frames right and lost fewer, by hand and on the turntable; it should come together with a colour check.
 - **A capture stopped within its first frames may lose its pass** when the worker holds the tracker at that moment.
   Read in `finish_capture`, not seen ([live-speed](reports/2026-12-22-live-speed.md), Review).
 - **Live speed on the scanner:** only recordings were used so far.

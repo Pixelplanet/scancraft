@@ -59,6 +59,26 @@ pub struct AlignResult {
 /// `gates_mm` is the coarse-to-fine schedule of correspondence distances; each stage runs
 /// `iterations` Gauss-Newton steps or until the update is negligible.
 pub fn align(source: &[(Vec3, Vec3)], target: &PlaneTarget, guess: Transform, gates_mm: &[f32], iterations: usize) -> AlignResult {
+    align_impl(source, target, guess, gates_mm, iterations, false)
+}
+
+/// The coarse gates of [`settled`] look at every second point, but at no fewer than the first and
+/// no more than the second of these. They only bring the frame near enough for the finest gate,
+/// which decides the pose with all of its points.
+const COARSE_POINTS: (usize, usize) = (400, 2000);
+
+/// Geometry-only registration. Budget extra iterations only at the finest
+/// gate, where a premature stop biases the next velocity estimate.
+pub(crate) fn settled(source: &[(Vec3, Vec3)], target: &PlaneTarget, guess: Transform, gates_mm: &[f32], iterations: usize) -> AlignResult {
+    align_impl(source, target, guess, gates_mm, iterations, true)
+}
+
+/// Also use the final robust scale when comparing two settled fits.
+pub(crate) fn huber_scale(gate: f32) -> f64 {
+    (gate as f64 * 0.25).max(0.5)
+}
+
+fn align_impl(source: &[(Vec3, Vec3)], target: &PlaneTarget, guess: Transform, gates_mm: &[f32], iterations: usize, settle: bool) -> AlignResult {
     let _al = scancraft_core::prof::span("x.align");
     let mut rot = guess.rotation.as_dquat();
     let mut trans = guess.translation.as_dvec3();
@@ -67,15 +87,21 @@ pub fn align(source: &[(Vec3, Vec3)], target: &PlaneTarget, guess: Transform, ga
         return empty;
     }
 
-    for &gate in gates_mm {
+    let (few, many) = COARSE_POINTS;
+    let coarse_step = if settle && source.len() >= 2 * few { source.len().div_ceil(many).max(2) } else { 1 };
+    for (stage, &gate) in gates_mm.iter().enumerate() {
+        let last = stage + 1 == gates_mm.len();
+        let step = if last { 1 } else { coarse_step };
+        let fine = settle && last;
+        let limit = if fine { iterations.saturating_add(20) } else { iterations };
         let gate_sq = gate * gate;
         // Huber threshold: a fraction of the gate, but never below the sensor noise level.
-        let huber = (gate as f64 * 0.25).max(0.5);
-        for _ in 0..iterations {
+        let huber = huber_scale(gate);
+        for _ in 0..limit {
             let mut ata = [[0.0f64; 6]; 6];
             let mut atb = [0.0f64; 6];
             let mut used = 0usize;
-            for &(p, n_src) in source {
+            for &(p, n_src) in source.iter().step_by(step) {
                 let pw = rot * p.as_dvec3() + trans;
                 let (d_sq, i) = target.nearest(pw.as_vec3());
                 if d_sq > gate_sq {
@@ -117,6 +143,9 @@ pub fn align(source: &[(Vec3, Vec3)], target: &PlaneTarget, guess: Transform, ga
             let d_rot = if omega.length() > 1e-12 { DQuat::from_scaled_axis(omega) } else { DQuat::IDENTITY };
             rot = (d_rot * rot).normalize();
             trans = d_rot * trans + dt;
+            // A small normal residual can hide a large tangential slide.
+            // Test the actual pose update. At 0.4 m this stops below
+            // 0.005 mm, one percent of the Huber noise floor.
             if omega.length() < 1e-5 && dt.length() < 1e-3 {
                 break;
             }
@@ -141,6 +170,95 @@ pub fn align(source: &[(Vec3, Vec3)], target: &PlaneTarget, guess: Transform, ga
         rmse_mm: if inliers > 0 { (sq / inliers as f64).sqrt() as f32 } else { f32::INFINITY },
         inlier_ratio: inliers as f32 / source.len() as f32,
     }
+}
+
+/// How far a source point placed by `pose` is off the target surface, along its normal, if one lies
+/// within `gate` and faces the same way.
+pub(crate) fn offset(&(p, n): &(Vec3, Vec3), target: &PlaneTarget, pose: &Transform, gate: f32) -> Option<f32> {
+    let pw = pose.transform_point3(p);
+    let (d_sq, i) = target.nearest(pw);
+    let m = target.normals[i];
+    (d_sq <= gate * gate && (pose.rotation * n).dot(m) >= 0.5).then(|| m.dot(pw - Vec3::from_array(target.points[i])).abs())
+}
+
+/// Of the source points with known surface straight in front of or behind them, the share that
+/// lies on it (within `gate`). Unlike [`AlignResult::inlier_ratio`] it does not count points over
+/// ground the target does not cover, so a place seen only in part is not judged worse for that.
+pub(crate) fn agreement(source: &[(Vec3, Vec3)], target: &PlaneTarget, pose: &Transform, gate: f32) -> f32 {
+    let (mut known, mut on) = (0usize, 0usize);
+    for &(p, n_src) in source {
+        let pw = pose.transform_point3(p);
+        let (d_sq, i) = target.nearest(pw);
+        let along = target.normals[i].dot(pw - Vec3::from_array(target.points[i]));
+        if d_sq > (4.0 * gate).powi(2) || d_sq - along * along > gate * gate {
+            continue;
+        }
+        known += 1;
+        on += (d_sq <= gate * gate && (pose.rotation * n_src).dot(target.normals[i]) >= 0.5) as usize;
+    }
+    on as f32 / known.max(1) as f32
+}
+
+/// A small motion of a frame: a turn about `pivot` and a shift, for each millimetre that its points
+/// move on average.
+pub(crate) struct Motion {
+    pivot: Vec3,
+    turn: Vec3,
+    shift: Vec3,
+}
+
+impl Motion {
+    pub(crate) fn moved(&self, pose: &Transform, mm: f32) -> Transform {
+        let turn = Quat::from_scaled_axis(self.turn * mm);
+        let translation = turn * (pose.translation - self.pivot) + self.pivot + self.shift * mm;
+        Transform { rotation: (turn * pose.rotation).normalize(), translation, scale: Vec3::ONE }
+    }
+}
+
+/// The motion that the matched surface resists least at `pose`: a round part turns about its axis,
+/// a flat one slides along itself.
+pub(crate) fn weakest(source: &[(Vec3, Vec3)], target: &PlaneTarget, pose: &Transform, gate: f32) -> Option<Motion> {
+    let matched: Vec<(DVec3, DVec3)> = source
+        .iter()
+        .filter_map(|&(p, n)| {
+            let pw = pose.transform_point3(p);
+            let (d_sq, i) = target.nearest(pw);
+            let m = target.normals[i];
+            (d_sq <= gate * gate && (pose.rotation * n).dot(m) >= 0.5).then_some((pw.as_dvec3(), m.as_dvec3()))
+        })
+        .collect();
+    if matched.len() < 12 {
+        return None;
+    }
+    let count = matched.len() as f64;
+    let pivot = matched.iter().map(|m| m.0).sum::<DVec3>() / count;
+    // Turns are measured by what they move at the usual distance from the pivot.
+    let radius = (matched.iter().map(|m| (m.0 - pivot).length_squared()).sum::<f64>() / count).sqrt().max(1.0);
+    let mut ata = [[0f64; 6]; 6];
+    for &(p, n) in &matched {
+        let c = (p - pivot).cross(n) / radius;
+        let j = [c.x, c.y, c.z, n.x, n.y, n.z];
+        for a in 0..6 {
+            for b in 0..6 {
+                ata[a][b] += j[a] * j[b] / count;
+            }
+        }
+    }
+    for (a, row) in ata.iter_mut().enumerate() {
+        row[a] += 1e-6;
+    }
+    // Inverse iteration ends in the eigenvector of the smallest eigenvalue. No motion of interest is
+    // at right angles to this uneven start.
+    let mut v = [0.3, 0.5, 0.4, 0.45, 0.35, 0.4];
+    for _ in 0..50 {
+        v = solve6(ata, v)?;
+        let length = v.iter().map(|x| x * x).sum::<f64>().sqrt();
+        v = v.map(|x| x / length);
+    }
+    let turn = DVec3::new(v[0], v[1], v[2]) / radius;
+    let shift = DVec3::new(v[3], v[4], v[5]);
+    let moved = (matched.iter().map(|m| (turn.cross(m.0 - pivot) + shift).length_squared()).sum::<f64>() / count).sqrt();
+    Some(Motion { pivot: pivot.as_vec3(), turn: (turn / moved).as_vec3(), shift: (shift / moved).as_vec3() })
 }
 
 /// Solves the symmetric 6x6 system by Gaussian elimination with partial pivoting.

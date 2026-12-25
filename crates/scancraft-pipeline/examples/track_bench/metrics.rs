@@ -165,6 +165,8 @@ pub struct PassRun<'a> {
     pub shape: Shape,
     /// See [`coverage_cells`].
     pub cells: &'a [DVec3],
+    /// CSV fields for the fit and loss reason at each input.
+    pub diagnostics: Vec<String>,
     /// Time around each `process` call with the place of its frame, ms.
     pub times_ms: Vec<(usize, f64)>,
     pub fusion_wait_ms: f64,
@@ -360,11 +362,19 @@ fn drift_per_turn(
 
 // ------------------------------------------------------------------------------------- shape
 
+pub const BRACKET: [([f32; 3], [f32; 3]); 4] = [
+        ([-73., -39., 0.], [65., 42., 15.]),
+        ([-70., -34., 15.], [-49., 36., 93.]),
+        ([28., 12., 15.], [60., 35., 54.]),
+        ([-49., -30., 15.], [4., -12., 34.]),
+    ];
+
 /// The simulated scene's exact surface, turntable frame, mm.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Shape {
     /// Turntable disc, fluted vase, canister and block.
     Desk,
+    Bracket,
     /// Turntable disc and a vase without flutes.
     SmoothVase,
     /// The same with the vase standing at [`CLOSE_VASE_AT`].
@@ -393,6 +403,12 @@ impl Shape {
                 let at = p - DVec3::new(x, y, 0.0);
                 [disc, f64::INFINITY, f64::INFINITY, vase(at, 0.0)]
             }
+            Shape::Bracket => BRACKET.map(|(lo, hi)| {
+                let lo = DVec3::from_array(lo.map(f64::from));
+                let hi = DVec3::from_array(hi.map(f64::from));
+                let q = (lo - p).max(p - hi);
+                q.max(DVec3::ZERO).length() + q.max_element().min(0.)
+            }),
             Shape::Desk => [
                 disc,
                 cylinder((p.x - 66.0).hypot(p.y - 14.0) - 21.0, p.z, 0.0, 76.0),
@@ -465,7 +481,8 @@ pub fn renderer_floor(shape: Shape, points: &[DVec3]) -> Value {
         by_part[part].push(d);
     }
     let mut out = serde_json::Map::new();
-    for (name, d) in PARTS.iter().zip(by_part) {
+    let names = if shape == Shape::Bracket { ["base", "tall", "short", "rib"] } else { PARTS };
+    for (name, d) in names.iter().zip(by_part) {
         let d = sorted(d.into_iter());
         if !d.is_empty() {
             out.insert((*name).into(), json!({ "median_mm": quantile(&d, 0.5), "p99_mm": quantile(&d, 0.99), "points": d.len() }));
@@ -605,7 +622,7 @@ pub fn trace(run: &PassRun) -> String {
     };
     let stored: HashMap<usize, usize> = run.stored.iter().map(|s| (s.frame, s.points)).collect();
     let times: HashMap<usize, f64> = run.times_ms.iter().copied().collect();
-    let mut out = String::from("frame,turn_deg,state,rot_deg,trans_mm,stored_points,ms\n");
+    let mut out = String::from("frame,turn_deg,state,rot_deg,trans_mm,stored_points,ms,inliers,rmse_mm,conflict,loss_reason\n");
     for (k, o) in run.outcomes.iter().enumerate() {
         let (state, error) = match o {
             Outcome::Tracked(p) => ("tracked", Some(pose_error(&a.then(p), &run.truth[k]))),
@@ -621,10 +638,11 @@ pub fn trace(run: &PassRun) -> String {
         let points = stored.get(&k).map_or(String::new(), |n| n.to_string());
         let _ = writeln!(
             out,
-            "{},{:.2},{state},{error},{points},{}",
+            "{},{:.2},{state},{error},{points},{},{}",
             k + 1,
             turns[k],
-            times.get(&k).map_or(String::new(), |t| format!("{t:.1}"))
+            times.get(&k).map_or(String::new(), |t| format!("{t:.1}")),
+            run.diagnostics.get(k).filter(|s| !s.is_empty()).map_or(",,,", String::as_str)
         );
     }
     out

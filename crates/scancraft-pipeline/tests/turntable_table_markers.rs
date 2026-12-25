@@ -275,6 +275,39 @@ fn off_the_disc(name: &str, r: &Run) -> f32 {
     other.len() as f32 / r.points.len() as f32
 }
 
+/// Replay a prepared stereo view. A prior is not a fixed pose, but its
+/// absence or weakness must not opt a marker pass into Feature recovery.
+#[test]
+fn vcsel_marker_prior_after_a_gap_keeps_the_marker_path() {
+    use scancraft_pipeline::{PreparedFrame, PreparedGeometry};
+    use scancraft_slam::{PoseHint, HintKind};
+    struct Prior;
+    impl scancraft_pipeline::PoseEstimator for Prior {
+        fn name(&self) -> &'static str { "marker prior" }
+        fn estimate(&mut self, _: &SensorFrame, _: &FrameGeometry, _: &Transform) -> Option<PoseHint> {
+            Some(PoseHint { kind: HintKind::Prior, pose: Transform::default() })
+        }
+    }
+    let config = ScanConfig { light: LightSource::VcselRapid, tracking: TrackingMode::Marker,
+        turntable_mode: TurntableMode::HandheldFreeform, ..ScanConfig::default() };
+    let mut p = pipeline_with(&config, MIN_MM, MAX_MM, &PipelineOptions::default()).unwrap();
+    p.pose = Some(Box::new(Prior));
+    let mut frame = scene(Default::default(), 1).frames.remove(0);
+    let depth = frame.depth.take().unwrap();
+    let mut t = Tracker::new();
+    for i in (0..10).chain([40, 41]) {
+        frame.timestamp_ms = i * 50;
+        frame.frame_index = i;
+        let view = FrameGeometry { cloud: depth.to_point_cloud(MIN_MM, MAX_MM),
+            depth: Some(depth.clone()), depth_cropped: false };
+        let work = PreparedFrame { geometry_prepared: true,
+            geometry: Some(PreparedGeometry::Stereo(Some(view))), pose: None };
+        let status = p.process_prepared(&frame, work, &mut t).unwrap();
+        assert_ne!(status.state, TrackingState::Lost, "frame {i}");
+        assert!(!t.has_unconfirmed());
+    }
+}
+
 #[test]
 fn review_non_fixed_lines_cannot_start_the_object_model() {
     use scancraft_slam::{PoseHint, HintKind};

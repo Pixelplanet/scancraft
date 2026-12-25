@@ -959,6 +959,18 @@ scan, save, exact replay); plug/unplug, a moving-scanner scan and the review fin
   - **Stored marker map**: the turntable's working volume waits for the first pose on the map. When the
     scanner stood elsewhere than at the map capture it was set up at a guessed place and cut the part
     (benchmark case `global-true-table-normal`, seed 1: coverage 22 -> 100 %).
+- 2026-12-24 (branch `agent/tracking-recovery-3`, not merged) — **Feature finds its place again
+  after a loss** (`docs/reports/2026-12-24-recover-after-loss-3.md`): a return needs a second
+  agreeing frame, must explain the points off the largest plane (handheld) and may not be more than
+  75° from the platter's turn (turntable). Private handheld passes 152 -> 0 wrong frames, turntable
+  steps after a gap 21 -> 51 of 60 right; on unseen passes two of four targets missed (lost and
+  far-off frames). Color, Marker and laser unchanged. No scanner used.
+- 2026-12-25 (branch `agent/tracking-recovery-3`, not merged) — **Review fixes of Feature's return after a loss** (report
+  `2026-12-24-recover-after-loss-3.md`, section Review). Flat parts with a low relief, small things added or taken away, a stopped platter,
+  Continue Pass on like sides and slow frames no longer lock a pass out or turn it by half. Three rules of the first
+  fix version were worse by hand (one return 58° off, a simulated part half a turn off, one unseen pass 12° off) and are cut back or gone.
+  Unseen handheld passes: long returns 34 right / 3 wrong (`dev` 10 / 19). Lesson: run the simulator *and* new gap places
+  after every fix, a return rule that helps on the platter can harm by hand. No scanner used.
 - 2026-12-23 (agent pool, branch `agent/j-20261222-212552-1ed5`) — **Track Again and Recover**
   (`docs/reports/2026-12-23-track-again.md`, scan-sessions.md §8): a recorded pass is computed again from
   all recorded frames with today's rules and offered beside the old one (Replace, Keep Both, Reject). A
