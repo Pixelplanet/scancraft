@@ -1351,7 +1351,9 @@ fn finish(
     let middles: Vec<DVec3> = pass.frames.iter().map(|f| f.centre.as_dvec3()).collect();
     let largest = moves.iter().copied().fold(0.0, f64::max);
     let mut changed: Vec<usize> = Vec::new();
-    let mut why = "Nothing to improve: the frames already fit each other to within a millimetre.";
+    let mut why = String::from(
+        "Nothing to improve: the frames already fit each other to within a millimetre.",
+    );
     if largest > s.min_move_mm {
         pass.cancelled()?;
         let h =
@@ -1426,13 +1428,13 @@ fn finish(
             changed = main.iter().copied().filter(|&i| i != anchor).collect();
         }
         if !report.moved {
-            why = if h.short.links < HoldOut::LEAST_LINKS {
+            why = String::from(if h.short.links < HoldOut::LEAST_LINKS {
                 "No clear gain: too few frames hang together to prove better places for them."
             } else if h.small_gain(s) {
                 "No clear gain: some frames may stand slightly wrong, but better places for them could not be proven."
             } else {
                 "No clear gain: new places for the frames did not predict hidden frames better."
-            };
+            });
         }
     }
     // The main part as it will be, and every other group against it.
@@ -1516,6 +1518,37 @@ fn finish(
             report.set_aside[pass.kept[i]] = true;
         }
     }
+    // "Nothing to improve" claims the pass is sound. Say it only when the free space was really
+    // judged and nothing was left unchecked; otherwise say what could not be checked.
+    if !report.moved && why.starts_with("Nothing to improve") {
+        let unchecked: usize = parts
+            .iter()
+            .zip(&verdicts)
+            .filter(|(_, v)| matches!(v, Verdict::NotChecked(_)))
+            .map(|(p, _)| p.len())
+            .sum();
+        let sparse = pass.frames.iter().filter(|f| f.sparse_view).count();
+        let mut but: Vec<String> = Vec::new();
+        if sparse * 10 > n {
+            but.push("the free space between them could not be checked everywhere".into());
+        }
+        if unchecked > 0 {
+            but.push(format!(
+                "{} could not be checked against the rest of the scan",
+                if unchecked == 1 {
+                    "1 frame".to_string()
+                } else {
+                    format!("{unchecked} frames")
+                }
+            ));
+        }
+        if !but.is_empty() {
+            why = format!(
+                "The frames already fit each other to within a millimetre, but {}.",
+                but.join(" and ")
+            );
+        }
+    }
     let raw_groups: Vec<Group> = parts
         .iter()
         .zip(verdicts)
@@ -1525,12 +1558,12 @@ fn finish(
     // are reported as runs instead of hundreds of single-frame entries.
     report.groups = fold_not_checked(raw_groups);
     if !report.moved && !aside.is_empty() {
-        report.left_why = why.into();
+        report.left_why = why.clone();
     }
     report.decision = if report.moved || !aside.is_empty() {
         Decision::Changed
     } else {
-        Decision::Unchanged(why.into())
+        Decision::Unchanged(why)
     };
     Ok(report)
 }

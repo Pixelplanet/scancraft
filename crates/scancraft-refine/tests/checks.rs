@@ -1274,3 +1274,64 @@ fn summary_counts_the_frames_that_actually_moved_and_says_why_none_did() {
         "the reason nothing moved is dropped: {summary}"
     );
 }
+
+#[test]
+fn nothing_to_improve_is_said_only_when_free_space_was_judged_and_nothing_is_unchecked() {
+    // Frames from two sides that share no surface: the second side is not checked, so the
+    // "nothing to improve" sentence must say so instead of claiming the pass is sound.
+    let (_, good) = round_trip();
+    let frames: Vec<KeyframeData> = (0..14).chain(28..34).map(|i| good[i].clone()).collect();
+    let s = Settings {
+        min_overlap: 0.4,
+        max_turn_deg: 40.0,
+        ..Settings::default()
+    };
+    let report = check(&frames, &s);
+    assert!(!report.moved && report.set_aside.iter().all(|a| !a), "{report:?}");
+    let text = why(&report);
+    assert!(
+        text.contains("could not be checked"),
+        "unchecked frames are not named: {text}"
+    );
+    assert!(!text.starts_with("Nothing to improve"), "{text}");
+
+    // A good pass whose views are mostly eroded by dropouts: the free space between the frames
+    // could not be checked everywhere, and the sentence must say so.
+    use rayon::prelude::*;
+    use scancraft_core::DepthMap;
+    use scancraft_slam::FreeSpaceView;
+    let shape = bracket();
+    let truth: Vec<Pose> = (0..48)
+        .map(|i| orbit(CENTRE, 300.0, 390.0 * i as f64 / 48.0, 32.0 + 8.0 * (i as f64 * 0.35).sin()))
+        .collect();
+    let frames: Vec<KeyframeData> = truth
+        .par_iter()
+        .enumerate()
+        .map(|(i, p)| {
+            let mut d = depth(&|q| shape.sdf(q), p, PICTURE);
+            let mut seed = (i as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            for raw in &mut d.data {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                if *raw != 0 && (seed % 100) < 3 {
+                    *raw = 0;
+                }
+            }
+            let k = d.intrinsics.expect("intrinsics");
+            let mut kf = store(i as u64, &d, p, 2);
+            kf.view = FreeSpaceView::from_depth(
+                &DepthMap::new(d.width, d.height, d.scale_mm, d.data).with_intrinsics(k),
+                2,
+            );
+            kf
+        })
+        .collect();
+    let report = check(&frames, &Settings::default());
+    let text = why(&report);
+    eprintln!("sparse good pass: {text}");
+    assert!(
+        text.contains("free space") && text.contains("could not be checked"),
+        "the unchecked free space is not named: {text}"
+    );
+}
