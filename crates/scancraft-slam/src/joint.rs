@@ -493,8 +493,12 @@ impl Tracker {
         // with the motion so far may be followed for a while.
         // Where nothing else is backed by matches either, a better surface alone says nothing against it.
         let open = !backed(&pose);
+        // A far pose after a loss stays lost (rule 3 of the colour-s2 frame-time brief): it is
+        // not followed either, however well it continues a tentative path - two frames that
+        // agree with each other are no evidence.
+        let far_after_loss = |p: &Transform| self.joint.lost && self.far_from_led(p, pivot);
         let followed = (!sure && self.joint.followed < cfg.follow_frames)
-            .then(|| found.iter().find(|c| place(&c.fit.geometry.pose) == LED && !refuted(c) && (rivals(c) || open && usable(c))))
+            .then(|| found.iter().find(|c| place(&c.fit.geometry.pose) == LED && !refuted(c) && !far_after_loss(&c.fit.geometry.pose) && (rivals(c) || open && usable(c))))
             .flatten();
         // Too few matches to decide so far from where the motion leads, but clearly more than any other fit
         // that explains the frame has: the next one may prove it.
@@ -513,11 +517,14 @@ impl Tracker {
             _ if sure => {
                 let alone = distinct || self.majority(&pose, &rows, &cfg);
                 // After a loss a far pose is decided only by the surface alone: it must hold all
-                // six directions and fit nowhere else (no rival tried fits it about as well).
-                // Unlike `distinct` this may hold while lost, and needs no challengers.
+                // six directions and fit nowhere else (no rival tried fits it about as well; at
+                // least one rival must have been tried, or "nowhere else" is unproven). Unlike
+                // `distinct` this may hold while lost, and needs no challengers.
+                let mut rivals = found[1..].iter().filter(|r| apart(&r.fit.geometry.pose, &pose, pivot, cfg.same_deg, cfg.same_mm)).peekable();
                 let surface_alone = self.joint.lost
                     && self.surface_holds_all_six(&best.fit, &rows, &cfg)
-                    && found[1..].iter().filter(|r| apart(&r.fit.geometry.pose, &pose, pivot, cfg.same_deg, cfg.same_mm)).all(|r| points * (r.fit.misfit_mm2 - best.fit.misfit_mm2) >= DISTINCT * margin);
+                    && rivals.peek().is_some()
+                    && rivals.all(|r| points * (r.fit.misfit_mm2 - best.fit.misfit_mm2) >= DISTINCT * margin);
                 (self.judge(&pose, expected.as_ref(), &resumed, stopped, alone, surface_alone, best.fit.misfit_mm2, pivot, &cfg), best)
             }
             (Some(c), _) => ((JointVerdict::Tentative, false), c),
@@ -1060,16 +1067,30 @@ impl Tracker {
         (verdict, false)
     }
 
-    /// Whether a pose after a loss lies far from where the motion before it led: more than a
-    /// quarter turn from the led pose, or beyond [`reach`] over the lost time. Without a measured
-    /// motion nothing leads anywhere and every pose is far.
+    /// Whether a pose after a loss lies far from where the motion led: more than a quarter turn
+    /// from the led pose (the measured motion carried on over the whole lost time), or beyond
+    /// [`reach`] over the lost time from the last decided pose. Without a measured motion
+    /// nothing leads anywhere and no pose is far from it, so the rule does not fire (these
+    /// checks need a known pace, as the repeat search does); without a last decided pose
+    /// nothing is known and every pose is far.
     fn far_from_led(&self, pose: &Transform, pivot: Vec3) -> bool {
         let Some(((then, last), now)) = self.joint.last.zip(self.frame_time_ms) else { return true };
-        let Some(step) = self.joint.step else { return true };
-        let Some(led) = self.moved_on_to(now, (then, last), step, u64::MAX, pivot) else { return true };
+        let Some(step) = self.joint.step else { return false };
+        let lost_ms = now.saturating_sub(then);
         let (deg, mm) = self.pace(pivot);
-        let (_, reach_mm) = reach(now.saturating_sub(then), deg, mm);
-        apart(&led.pose, pose, pivot, QUARTER_TURN_DEG, reach_mm)
+        let (reach_deg, reach_mm) = reach(lost_ms, deg, mm);
+        // Beyond what the object can have come over the lost time, from the last decided pose.
+        if apart(&last, pose, pivot, reach_deg, reach_mm) {
+            return true;
+        }
+        // More than a quarter turn from where the measured motion led.
+        if let Some(led) = self.moved_on_to(now, (then, last), step, u64::MAX, pivot) {
+            let (d, _) = pivot_diff(&led.pose, pose, pivot);
+            if d > QUARTER_TURN_DEG {
+                return true;
+            }
+        }
+        false
     }
 
     /// Where the pose lies as seen from the decided frames.
@@ -1567,5 +1588,40 @@ mod tests {
         t.frame_time_ms = Some(300);
         assert_eq!(judged(&t, 18.0), JointVerdict::Decided);
         assert_ne!(judged(&t, 50.0), JointVerdict::Decided);
+    }
+
+    /// Rule 3 of the colour-s2 frame-time brief: after a loss, a pose far from where the motion
+    /// led is not decided by two frames that agree with each other (the `resumed` path); it needs
+    /// the surface alone (six directions, fits nowhere else), and otherwise the frame stays lost.
+    /// Fails when the far check is taken out of `judge` (the resumed branch decides the far pose).
+    #[test]
+    fn a_far_pose_after_a_loss_needs_the_surface_alone() {
+        let mut t = tracker();
+        let cfg = t.config.joint_colour.clone();
+        // Two decided frames 5 deg apart at 100 ms; the pass is then lost for 1 s (10 frames).
+        t.joint.lost = true;
+        t.frame_time_ms = Some(1200);
+        // A tentative path from a wrong pose 100 deg off continues to 105 deg: two wrong frames
+        // agreeing with each other. The led motion (5 deg/100 ms over 1 s) puts the frame at
+        // 5 + 12*5 = 65 deg; 105 deg is more than a quarter turn from there.
+        let wrong = turned(105.0);
+        assert!(t.far_from_led(&wrong, Vec3::ZERO), "105 deg is far from the led 65 deg");
+        // A pose near the led motion is not far.
+        assert!(!t.far_from_led(&turned(65.0), Vec3::ZERO));
+        // The resumed path must not decide the far pose, with or without surface-alone evidence.
+        let resumed = [Expected { pose: turned(100.0), near: (10.0, 10.0), wide: false }];
+        let judged = |alone: bool| t.judge(&wrong, None, &resumed, false, true, alone, 0.01, Vec3::ZERO, &cfg);
+        assert_eq!(judged(false), (JointVerdict::Dropped, false), "no surface alone: stays lost");
+        assert_eq!(judged(true), (JointVerdict::Decided, false), "surface alone decides");
+        // A pose near the led motion may still be decided through the resumed path.
+        let near = turned(65.0);
+        let resumed_near = [Expected { pose: turned(63.0), near: (10.0, 10.0), wide: false }];
+        assert_eq!(t.judge(&near, None, &resumed_near, false, true, false, 0.01, Vec3::ZERO, &cfg), (JointVerdict::Decided, true));
+        // Without a measured motion nothing leads anywhere: the rule does not fire.
+        let mut u = tracker();
+        u.joint.step = None;
+        u.joint.lost = true;
+        u.frame_time_ms = Some(1200);
+        assert!(!u.far_from_led(&turned(170.0), Vec3::ZERO));
     }
 }

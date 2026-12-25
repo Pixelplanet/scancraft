@@ -2147,3 +2147,21 @@ fn step_a_continue_after_pause() {
         step_a_scene("H_6_270_0.4_9_30_0.3_2+run=11+stop=9+shape=1+cont=13-20", 30, period);
     }
 }
+
+/// Step C: the repeating prints of the brief's table with covers of 6 to 10 frames (the table
+/// has 7 and 9). Rule 3 must keep every one of them from fusing wrong; how many frames they
+/// lose is reported, not asserted (a repeating print may end lost, never one repeat off).
+#[test]
+#[ignore = "step C: measured with rule 3 in; numbers in docs/reports/2026-12-24-colour-s2-faults-visible.md"]
+fn step_c_repeating_print_covers() {
+    for period in [100u64, 150, 330] {
+        // Cylinder, repeat=4: covers of 6, 8 and 10 frames over the view.
+        for cover in ["10-15", "10-17", "10-19"] {
+            step_a_scene(&format!("H_7_230_0.56_8_50_0.3_0+shape=1+repeat=4+around=1+covered={cover}"), 30, period);
+        }
+        // Vase, repeat=6: covers of 6, 8 and 10 frames.
+        for cover in ["10-15", "10-17", "10-19"] {
+            step_a_scene(&format!("H_8_240_0.5_9_50_0.3_0+repeat=6+around=1+covered={cover}"), 30, period);
+        }
+    }
+}
