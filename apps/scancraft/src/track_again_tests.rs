@@ -2510,6 +2510,66 @@ fn track_again_bundle_without_keyframes_leaves_the_views_readable() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Review finding 8 (2026-12-25): Track Again kept the old pass's marker map on the new pass even
+/// when the run did not track against it, so a later Global Marker capture could be placed at that
+/// pass's transform. The map stays only on a run that tracked in Global Marker.
+#[test]
+fn track_again_keeps_the_marker_map_only_on_a_global_marker_run() {
+    let dir = temp_dir("again-marker-map");
+    let library = dir.join("marker-maps");
+    let mut app = app();
+    app.prefs.work_root = Some(dir.join("work"));
+    app.record_simulator = true;
+    app.min_free_to_record = (200 << 20, 100 << 20);
+    app.marker_maps = marker_map_ops::MarkerMaps::open(library);
+    simulator_device(&mut app, scancraft_driver::MockDevice::new(DeviceTransport::Virtual { name: "simulated_scanner_0".into() }).with_motion(MockMotion::default()).with_continuing_orbit());
+    let config = ScanConfig { turntable_mode: TurntableMode::HandheldFreeform, tracking: TrackingMode::GlobalMarker, color_texture: false, ..ScanConfig::default() };
+    app.scan_config.turntable_mode = config.turntable_mode;
+    app.scan_config.tracking = config.tracking;
+    app.scan_config.color_texture = false;
+    // Step 1: a marker map.
+    app.marker_maps.next_name = "Desk".into();
+    app.capture_marker_map();
+    pump(&mut app, Duration::from_secs(60), "the marker map capture to start", &|a| a.capture == Capture::Running);
+    pump(&mut app, Duration::from_secs(240), "marker frames", &|a| a.marker_maps.captured_frames() >= 90);
+    let map_pass = app.active_pass.unwrap();
+    app.stop_scan();
+    pump(&mut app, Duration::from_secs(60), "the capture to stop", &|a| a.capture == Capture::Idle);
+    settle_capture(&mut app, map_pass);
+    assert_eq!(app.marker_maps.maps.len(), 1, "{}", app.status);
+    let map_id = app.marker_maps.maps[0].id.clone();
+    app.choose_marker_map(Some(map_id.clone()));
+    // Step 2: a pass tracked against the map.
+    let id = capture_pass(&mut app, config, 25);
+    recorded(&app, id);
+    let old_meta = app.passes.iter().find(|p| p.id == id).unwrap().meta.clone();
+    assert!(old_meta.marker_map.as_ref().is_some_and(|m| m.id == map_id), "the pass is on the map");
+
+    // A run in another tracking mode: its meta keeps no marker map.
+    app.open_track_again(id);
+    assert!(app.track_again.is_some(), "{}", app.status);
+    app.track_again.as_mut().unwrap().options.tracking = TrackingMode::Feature;
+    app.run_track_again();
+    wait_for_jobs(&mut app, JOB);
+    assert!(app.track_again_waits(), "{}", app.status);
+    let result = &app.track_again.as_ref().unwrap().proposal.as_ref().unwrap().result;
+    let meta = result.meta(&old_meta);
+    assert!(meta.marker_map.is_none(), "a Feature run kept the marker map");
+    app.reject_tracked();
+
+    // A run in Global Marker keeps it.
+    app.open_track_again(id);
+    assert!(app.track_again.is_some(), "{}", app.status);
+    app.run_track_again();
+    wait_for_jobs(&mut app, JOB);
+    assert!(app.track_again_waits(), "{}", app.status);
+    let result = &app.track_again.as_ref().unwrap().proposal.as_ref().unwrap().result;
+    let meta = result.meta(&old_meta);
+    assert_eq!(meta.marker_map.as_ref().map(|m| m.id.as_str()), Some(map_id.as_str()), "a Global Marker run lost the map");
+    app.reject_tracked();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// SR-2 (2026-12-24 review): after Keep Both, deleting the old pass left the kept pass's refusal
 /// pointing to a pass that is gone ("use Track Again there"). Now the refusal says the source
 /// pass is deleted and how to get the recording back.
