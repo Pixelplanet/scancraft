@@ -912,11 +912,21 @@ impl ScanCraftApp {
     /// undid any orientation.) Align All and refinement hold the reference at its current pose,
     /// so it does not need to sit at the origin.
     pub(super) fn rebase_project(&mut self, id: u32) {
+        // The new reference's own placement fields have no meaning in the frame it defines, but
+        // the doubt, the direction check and the wall belong to the relation: they move to the old
+        // reference, which is now the pass placed through that relation (the two faces of a wall
+        // swap sides). Nothing moves geometrically.
+        let moved = self.passes.iter().find(|p| p.id == id).and_then(|p| match p.meta.alignment {
+            AlignState::Aligned { doubt, check, wall, .. } if doubt.is_some() || check.is_some() || wall.is_some() => Some((doubt, check, wall)),
+            _ => None,
+        });
         for p in &mut self.passes {
             if p.id == id {
                 p.meta.alignment = AlignState::Reference;
             } else if p.meta.alignment == AlignState::Reference {
-                p.meta.alignment = AlignState::aligned(AlignMethod::Auto, None);
+                let (doubt, check, wall) = moved.unwrap_or((None, None, None));
+                let wall = wall.map(|w| scancraft_align::ThroughWall { fraction: w.reverse_fraction, reverse_fraction: w.fraction, ..w });
+                p.meta.alignment = AlignState::Aligned { method: AlignMethod::Auto, quality: None, doubt, check, wall };
             }
         }
         // Only a label changed: the project counts as edited (saving records the reference).
@@ -930,8 +940,17 @@ impl ScanCraftApp {
         let name = self.pass_name(id);
         self.record(self.snapshot(&format!("Make {name} the Reference")));
         self.clear_previews();
+        // What the new reference's placement carried moves to the old reference (rebase_project).
+        let carried = self.passes.iter().find(|p| p.id == id).is_some_and(|p| {
+            let a = p.meta.alignment;
+            a.doubt().is_some() || a.check().is_some() || a.wall().is_some()
+        });
+        let old = self.reference_pass().filter(|r| *r != id).map(|r| self.pass_name(r));
         self.rebase_project(id);
-        self.say(Tone::Normal, format!("{name} is the reference; nothing moved"));
+        match (carried, old) {
+            (true, Some(old)) => self.say(Tone::Warning, format!("{name} is the reference; nothing moved · the placement warning moves to {old}")),
+            _ => self.say(Tone::Normal, format!("{name} is the reference; nothing moved")),
+        }
     }
 
     /// Back to its own frame (e.g. a wrong alignment).
@@ -1073,6 +1092,12 @@ impl ScanCraftApp {
     /// The same with the thickness of the wall to the other passes given, mm (`None`: found, if the pass
     /// is placed through a wall at all).
     pub(crate) fn align_auto_with(&mut self, id: u32, wall_mm: Option<f32>) {
+        if self.track_again_waits() {
+            // A result waits for a decision: no new proposal behind it (its Accept would apply to
+            // points the result replaces).
+            self.say(Tone::Warning, super::TRACK_AGAIN_FIRST);
+            return;
+        }
         if self.align_blocked(Some(id)).is_some() {
             return;
         }
@@ -1313,7 +1338,10 @@ impl ScanCraftApp {
                         // Refining does not decide between symmetric placements: a doubt stays.
                         let doubt = self.passes.iter().find(|p| p.id == *id).and_then(|p| p.meta.alignment.doubt());
                         let wall = self.passes.iter().find(|p| p.id == *id).and_then(|p| p.meta.alignment.wall());
-                        (*id, *t, AlignState::Aligned { method: AlignMethod::Refined, quality, doubt, check: None, wall })
+                        // The direction check was not measured again: Refine All must not clear a
+                        // contradicted or unconfirmed placement it did not re-check.
+                        let check = self.passes.iter().find(|p| p.id == *id).and_then(|p| p.meta.alignment.check());
+                        (*id, *t, AlignState::Aligned { method: AlignMethod::Refined, quality, doubt, check, wall })
                     })
                     .collect(),
             ),
@@ -1348,9 +1376,20 @@ impl ScanCraftApp {
         }
     }
 
+    /// The status-line words for a placement whose verdict is not Good and that no list of
+    /// [`guesses_status`](ScanCraftApp::guesses_status) names: the overlap itself does not
+    /// confirm it.
+    fn verdict_words(v: Option<scancraft_align::Verdict>) -> String {
+        match v {
+            Some(scancraft_align::Verdict::Poor) => "the overlap contradicts what was measured · check it before Merge".to_string(),
+            _ => "the overlap does not fully confirm the placement · check it before Merge".to_string(),
+        }
+    }
+
     /// The placed passes that are still a guess, for a status line: the ambiguous ones, those at
-    /// an alternative placement and those the overlap holds only weakly (Align All's re-fit moved
-    /// them) named apart, then "check it / them before Merge". `None` when nothing is in doubt.
+    /// an alternative placement, those a direction check contradicts or did not confirm, and
+    /// those the overlap holds only weakly (Align All's re-fit moved them) named apart, then
+    /// "check it / them before Merge". `None` when nothing is in doubt.
     pub(super) fn guesses_status(&self) -> Option<String> {
         let names = |alternative: bool| -> Vec<String> {
             self.passes.iter().filter(|p| p.meta.alignment.doubt().is_some_and(|d| d.alternative == alternative && !d.weak_wall && !d.by_hand && !d.contested && !d.uncertain_pair)).map(|p| p.name.clone()).collect()
@@ -1375,6 +1414,10 @@ impl ScanCraftApp {
             .collect();
         // Placed by hand where the overlap does not show the same surface.
         let faces: Vec<(String, scancraft_align::FaceDoubt)> = self.passes.iter().filter(|p| p.meta.alignment.doubt().is_none()).filter_map(|p| Some((p.name.clone(), p.meta.alignment.quality()?.faces?))).collect();
+        // The direction check contradicts the placement or did not confirm it: the card shows the
+        // same, so the status line must not call the project aligned.
+        let contradicted: Vec<String> = self.passes.iter().filter(|p| p.meta.alignment.doubt().is_none()).filter(|p| p.meta.alignment.check().is_some_and(|c| c.reverse.contradicted())).map(|p| p.name.clone()).collect();
+        let unconfirmed: Vec<String> = self.passes.iter().filter(|p| p.meta.alignment.doubt().is_none()).filter(|p| p.meta.alignment.check().is_some_and(|c| !c.reverse.contradicted() && c.agreement.is_some() && !c.consistent)).map(|p| p.name.clone()).collect();
         let mut parts = Vec::new();
         if !ambiguous.is_empty() {
             parts.push(format!("another placement fits almost as well for {}", ambiguous.join(", ")));
@@ -1403,6 +1446,13 @@ impl ScanCraftApp {
             let is = if by_hand.len() == 1 { "is" } else { "are" };
             parts.push(format!("{} {is} placed by hand", by_hand.join(", ")));
         }
+        if !contradicted.is_empty() {
+            let (placement, contradicts) = if contradicted.len() == 1 { ("placement", "contradicts") } else { ("placements", "contradict") };
+            parts.push(format!("seen from the other pass, the {placement} of {} {contradicts} what was measured", contradicted.join(", ")));
+        }
+        if !unconfirmed.is_empty() {
+            parts.push(format!("aligning the other way round found a different fit for {}", unconfirmed.join(", ")));
+        }
         if !weak.is_empty() {
             let is = if weak.len() == 1 { "is" } else { "are" };
             parts.push(format!("{} {is} held only weakly by the overlap", weak.join(", ")));
@@ -1411,7 +1461,7 @@ impl ScanCraftApp {
         if parts.is_empty() {
             return None;
         }
-        let it = if faces.len() + ambiguous.len() + alternatives.len() + weak.len() + own_walls.iter().map(|w| w.1.len()).sum::<usize>() + below_weak_walls.len() + by_hand.len() == 1 { "it" } else { "them" };
+        let it = if faces.len() + ambiguous.len() + alternatives.len() + weak.len() + own_walls.iter().map(|w| w.1.len()).sum::<usize>() + below_weak_walls.len() + by_hand.len() + contested.len() + uncertain.len() + contradicted.len() + unconfirmed.len() == 1 { "it" } else { "them" };
         Some(format!("{} · check {it} before Merge", parts.join("; ")))
     }
 
@@ -1460,6 +1510,10 @@ impl ScanCraftApp {
         let pairs = self.picked_pairs();
         if pairs.len() < 3 {
             self.say(Tone::Warning, "Pick at least three pairs: a point on the model, then the same point on the pass");
+            return;
+        }
+        if self.track_again_waits() {
+            self.say(Tone::Warning, super::TRACK_AGAIN_FIRST);
             return;
         }
         if self.align_blocked(Some(id)).is_some() {
@@ -1562,8 +1616,18 @@ impl ScanCraftApp {
             return;
         }
         let Some(preview) = self.align_preview.take() else { return };
+        // A pass that became the reference while its preview was open keeps the frame: the
+        // proposal was computed against the old reference and must not overwrite it.
+        if self.passes.iter().any(|p| p.id == preview.pass && p.meta.alignment == AlignState::Reference) {
+            let name = self.pass_name(preview.pass);
+            self.say(Tone::Warning, format!("{name} is the reference now; the open proposal is closed"));
+            return;
+        }
         if !self.can_edit() {
             self.align_preview = Some(preview);
+            if let Some(why) = self.edit_blocked() {
+                self.say(Tone::Warning, why);
+            }
             return;
         }
         let name = self.pass_name(preview.pass);
@@ -1571,7 +1635,10 @@ impl ScanCraftApp {
         // An ambiguous result or an alternative stays a guess; a clear best (or Point Pairs)
         // decides the placement and clears an earlier doubt.
         let doubt = preview_doubt(&preview);
-        self.place_pass(preview.pass, preview.alignment.transform, AlignState::Aligned { method: preview.method, quality: Some(preview.alignment.quality), doubt, check: preview.check, wall: preview.check.and_then(|c| c.through_wall) });
+        let state = AlignState::Aligned { method: preview.method, quality: Some(preview.alignment.quality), doubt, check: preview.check, wall: preview.check.and_then(|c| c.through_wall) };
+        // The verdict the card and the dot will show: the status line must not say more than it.
+        let verdict = state.verdict();
+        self.place_pass(preview.pass, preview.alignment.transform, state);
         self.invalidate_results(&format!("{name} was aligned"), true);
         let next = self.passes.iter().find(|p| p.meta.alignment == AlignState::Unaligned).map(|p| p.name.clone());
         let wall_note = preview.check.and_then(|c| c.through_wall).map(|w| format!(" as the other side of a {}", crate::wall_field::wall_words(&w))).unwrap_or_default();
@@ -1599,11 +1666,16 @@ impl ScanCraftApp {
                 let what = preview.alignment.quality.faces.map(crate::project::face_doubt_words).unwrap_or_default();
                 self.say(Tone::Warning, format!("Aligned {name}{wall_note}; it {what} · check it before Merge. Next: {next}"));
             }
-            (None, Some(n)) => self.say(Tone::Success, format!("Aligned {name}{wall_note}. Next: {n}")),
+            // No success while the verdict or another pass's doubt says otherwise: the status
+            // line says what the card and the dot say (guesses_status names the passes in doubt).
+            (None, Some(n)) => match (verdict, self.guesses_status()) {
+                (Some(scancraft_align::Verdict::Good), None) => self.say(Tone::Success, format!("Aligned {name}{wall_note}. Next: {n}")),
+                (v, guesses) => self.say(Tone::Warning, format!("Aligned {name}{wall_note}; {}. Next: {n}", guesses.unwrap_or_else(|| Self::verdict_words(v)))),
+            },
             // Every pass is placed, but others may still be guesses: check those before Merge.
-            (None, None) => match self.guesses_status() {
-                Some(guesses) => self.say(Tone::Warning, format!("Aligned {name}{wall_note}; {guesses}")),
-                None => self.say(Tone::Success, format!("Aligned {name}{wall_note}. All passes are aligned: Refine All, then Merge")),
+            (None, None) => match (verdict, self.guesses_status()) {
+                (Some(scancraft_align::Verdict::Good), None) => self.say(Tone::Success, format!("Aligned {name}{wall_note}. All passes are aligned: Refine All, then Merge")),
+                (v, guesses) => self.say(Tone::Warning, format!("Aligned {name}{wall_note}; {}", guesses.unwrap_or_else(|| Self::verdict_words(v)))),
             },
         }
     }

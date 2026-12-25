@@ -1103,3 +1103,11 @@ scan, save, exact replay); plug/unplug, a moving-scanner scan and the review fin
   twice the cost (4 of 35 right placements lose Good against 2) and caught nothing extra. Pooled
   wrong-and-Good falls 11 to 8 (the 8 left are symmetric-scene flips whose pairs read Good); the 2 %
   right-placement budget is not met (5.7 %) and the report says so. Measurements: report §3.
+- 2026-12-25 (agent pool, branch `agent/j-20261225-090940-774b`) — **Joint-review fixes: the doubts of placed passes**
+  (`docs/reports/2026-12-25-joint-fixes-doubts.md`). Rule: a shown doubt goes away only when something new measured
+  it away or the user placed the pass anew, never by Accept, Save, Reopen, Make Reference, Refine or a fit that ended
+  where it began; `AlignState::verdict` is the one decision and the views ask it. Fixed: contradicted or unconfirmed
+  placements never flip to Good after Accept/Reopen; deleting a placed pass closes the previews computed against it
+  and Accept never overwrites a Reference; a fit ending where a weakly held pass was keeps the weak hold; Make
+  Reference moves doubt, check and wall to the old reference instead of deleting them; Align Pass refuses while a
+  Track Again result waits, Replace closes stale previews. Six commits, each with a test seen failing first.

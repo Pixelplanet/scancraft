@@ -3439,5 +3439,44 @@ fn track_again_time_and_memory_of_a_marker_turntable_pass() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The low finding of the joint review: Align Pass must refuse while a Track Again result waits,
+/// and Replace must close a preview computed from the old points, so no stale proposal is applied
+/// to the new ones. (The window paths already guard both; the script steps did not.)
+#[test]
+fn align_pass_refuses_while_a_track_again_result_waits_and_replace_closes_a_stale_preview() {
+    let dir = temp_dir("again-align-waits");
+    let mut app = recording_app_motion(&dir, MockMotion::default());
+    let config = plain(TrackingMode::Feature, TurntableMode::HandheldFreeform);
+    let id = capture_pass(&mut app, config, 20);
+    recorded(&app, id);
+    // A placed pass to align to, and the captured pass placed but not the reference.
+    let pts: Vec<scancraft_core::Point3D> = (0..20)
+        .flat_map(|i| (0..20).map(move |j| scancraft_core::Point3D::new([i as f32 * 5.0, j as f32 * 5.0, 0.0]).with_normal([0.0, 0.0, 1.0])))
+        .collect();
+    add_fixed_pass(&mut app, 90, pts, Transform::default());
+    app.passes.iter_mut().find(|p| p.id == id).unwrap().meta.alignment = crate::project::AlignState::aligned(crate::project::AlignMethod::Auto, None);
+    track(&mut app, id);
+    assert!(app.track_again_waits(), "a result waits: {}", app.status);
+
+    // Align Pass refuses; it does not start a job behind the waiting result.
+    app.align_auto(id);
+    assert!(app.busy.is_none(), "Align Pass started behind the waiting result: {:?}", app.busy);
+    assert!(app.status.contains("Replace, keep or reject"), "the refusal says why: {}", app.status);
+    assert!(app.align_preview.is_none());
+
+    // A preview computed from the old points must not survive Replace.
+    let fit = scancraft_align::Alignment {
+        transform: Transform::default(),
+        quality: scancraft_align::Quality { overlap: 0.6, rmse_mm: 0.2, visibility_conflict: 0.01, inliers: 5000, ..scancraft_align::Quality::NONE },
+    };
+    app.show_preview(id, crate::project::AlignMethod::Auto, fit, None, Vec::new(), "found".into());
+    assert!(app.align_preview.is_some(), "premise: a preview is open");
+    app.replace_with_tracked();
+    assert!(!app.track_again_waits(), "the result was decided: {}", app.status);
+    assert!(app.align_preview.is_none(), "the stale preview survived Replace: {}", app.status);
+    release(&mut app);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[path = "combined_tests.rs"]
 mod combined;

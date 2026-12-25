@@ -14,27 +14,46 @@ use crate::scan_modes;
 use crate::file_picker::PickPurpose;
 use crate::model::{AlignCheck, ExportFormat, Node, Quality, Stage, Tool, thousands};
 
-/// Status-dot colour of a pass's alignment: a placement in doubt (ambiguous, an alternative
-/// accepted, or held only weakly by its overlap) is a warning, never the green of a confident one.
+/// Status-dot colour of a pass's alignment: the colour of its [`AlignState::verdict`], so the dot
+/// never shows the green of a confident placement where the verdict is Fair or Poor.
 pub(crate) fn align_colour(state: AlignState, t: &Tokens) -> egui::Color32 {
     match state {
         AlignState::Reference => t.accent,
-        AlignState::Aligned { doubt: Some(_), .. } => t.warning,
-        AlignState::Aligned { quality: Some(q), .. } if q.weak || q.faces.is_some() => t.warning,
-        AlignState::Aligned { .. } => t.agent_ok,
         AlignState::Unaligned => t.warning,
+        AlignState::Aligned { .. } => match state.verdict() {
+            Some(scancraft_align::Verdict::Poor) => t.error,
+            Some(scancraft_align::Verdict::Fair) => t.warning,
+            _ => t.agent_ok,
+        },
     }
 }
 
-/// What a pass's status dot means (hovering the dot).
+/// What a pass's status dot means (hovering the dot): the same verdict as the dot's colour.
 pub(crate) fn align_dot_tip(state: AlignState) -> &'static str {
     match state {
         AlignState::Reference => "This pass defines the project frame: it does not move",
-        AlignState::Aligned { doubt: Some(_), .. } => "Aligned, but the placement is a guess: check it before Merge",
-        AlignState::Aligned { quality: Some(q), .. } if q.faces.is_some() => "Aligned, but the overlap does not show the same surface in both scans: check it before Merge",
-        AlignState::Aligned { quality: Some(q), .. } if q.weak => "Aligned, but the overlap holds the pass weakly: check it before Merge",
-        AlignState::Aligned { .. } => "Aligned: placed relative to the other passes",
         AlignState::Unaligned => "Not aligned yet: Align Pass or Align All places it",
+        AlignState::Aligned { .. } => match state.verdict() {
+            Some(scancraft_align::Verdict::Poor) => {
+                if state.check().is_some_and(|c| c.reverse.contradicted()) {
+                    "Aligned, but seen from the other pass it contradicts what was measured: check it before Merge"
+                } else {
+                    "Aligned, but the overlap contradicts what was measured: check it before Merge"
+                }
+            }
+            Some(scancraft_align::Verdict::Fair) => {
+                if state.doubt().is_some() {
+                    "Aligned, but the placement is a guess: check it before Merge"
+                } else if state.quality().is_some_and(|q| q.faces.is_some()) {
+                    "Aligned, but the overlap does not show the same surface in both scans: check it before Merge"
+                } else if state.quality().is_some_and(|q| q.weak) {
+                    "Aligned, but the overlap holds the pass weakly: check it before Merge"
+                } else {
+                    "Aligned, but aligning the other way round found a different fit: check it before Merge"
+                }
+            }
+            _ => "Aligned: placed relative to the other passes",
+        },
     }
 }
 
@@ -1920,14 +1939,22 @@ pub(crate) fn ambiguity_step_owner(o: &alignment::AlignAllOutcome, a: &alignment
     rival_owner(o, a.pair).map(|q| q.id)
 }
 
-/// The verdict the Refine All preview shows for a refined pass: the new fit's, never Good while
-/// the pass's placement is still a guess or held weakly (Refine All keeps the doubt and the weak
-/// flag of the pass, so this is the verdict the pass has after Accept).
+/// The verdict the Refine All preview shows for a refined pass: the verdict the pass has after
+/// Accept. Refine All keeps the doubt, the weak flag and the direction check of the pass, so the
+/// preview must not show Good where Accept would not.
 pub(crate) fn refined_verdict(app: &ScanCraftApp, id: u32, q: &scancraft_align::Quality) -> scancraft_align::Verdict {
     let pass = app.passes.iter().find(|p| p.id == id);
     let doubt = pass.and_then(|p| p.meta.alignment.doubt());
     let weak = q.weak || pass.and_then(|p| p.meta.alignment.quality()).is_some_and(|q| q.weak);
-    alignment::placed_verdict(&scancraft_align::Quality { weak, ..*q }, doubt.is_some())
+    AlignState::Aligned {
+        method: crate::project::AlignMethod::Refined,
+        quality: Some(scancraft_align::Quality { weak, ..*q }),
+        doubt,
+        check: pass.and_then(|p| p.meta.alignment.check()),
+        wall: pass.and_then(|p| p.meta.alignment.wall()),
+    }
+    .verdict()
+    .unwrap_or(scancraft_align::Verdict::Good)
 }
 
 /// Lines that belong to the line above: indented by the width of a status line's dot.
@@ -2500,8 +2527,8 @@ fn selection_section(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
             }
             // A placement by hand or from point pairs had no search, so no other direction to compare with.
             let by_hand = matches!(p.meta.alignment, AlignState::Aligned { method: crate::project::AlignMethod::ByHand | crate::project::AlignMethod::PointPairs, .. });
-            if let Some(c) = p.meta.alignment.check().filter(|_| by_hand).filter(|c| c.reverse.contradicted()) {
-                debug_assert_eq!(c.runs, 0);
+            // The contradiction the preview showed stays on the card after Accept, for every method.
+            if p.meta.alignment.check().is_some_and(|c| c.reverse.contradicted()) {
                 kit::status_line(ui, "Seen from the other pass this placement contradicts what was measured.", t.error);
             }
             if let Some(c) = p.meta.alignment.check().filter(|_| !by_hand) {

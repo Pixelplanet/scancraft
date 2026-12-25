@@ -80,9 +80,9 @@ impl AlignMethod {
 /// Why an accepted placement is a guess rather than a confident result: the search found
 /// another placement that fits almost as well, or an alternative to the best placement was
 /// accepted (for the pass, or for a pass it was placed through). The pass's verdict is then never
-/// Good, and the pass shows in the warning colour until the user decides: Point Pairs, an Align
-/// Pass result that is not ambiguous, or Make Reference. Refining keeps it (refining does not
-/// decide between symmetric placements).
+/// Good, and the pass shows in the warning colour until the user decides: Point Pairs, or an Align
+/// Pass result that is not ambiguous. Make Reference moves the doubt to the old reference, and
+/// refining keeps it (refining does not decide between symmetric placements).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PlacementDoubt {
     /// With the best placement accepted: the strongest rival's score over the best's (0.7 and up
@@ -104,7 +104,8 @@ pub struct PlacementDoubt {
     /// that hangs on such a one). Never a confident result.
     pub contested: bool,
     /// The pair of scans that placed the pass was itself not sure of the pose (its verdict was
-    /// Uncertain), or the pass hangs on one that was. Never a confident result.
+    /// Uncertain; the library counts the pass's own pair only, not the edges above it). Never a
+    /// confident result.
     pub uncertain_pair: bool,
 }
 
@@ -324,14 +325,28 @@ impl AlignState {
         }
     }
 
-    /// The verdict shown for an aligned pass: its quality's, never Good when its placement is in
-    /// doubt (`alignment::placed_verdict`), and Uncertain for a doubtful placement nothing
-    /// measured (a rival accepted in Align All). `None` when there is nothing to judge.
+    /// The verdict shown for an aligned pass: the direction check's for every method (a
+    /// contradicted placement is Poor, an unconfirmed one at most Fair), then its quality's,
+    /// never Good when its placement is in doubt. `None` when there is nothing to judge.
     pub fn verdict(self) -> Option<scancraft_align::Verdict> {
         match self {
-            // Poor on the proposal's card, and still Poor once it is accepted.
-            AlignState::Aligned { method: AlignMethod::ByHand, quality: Some(_), check: Some(c), .. } if c.reverse.contradicted() => Some(scancraft_align::Verdict::Poor),
-            AlignState::Aligned { quality: Some(q), doubt, .. } => Some(crate::alignment::placed_verdict(&q, doubt.is_some())),
+            AlignState::Aligned { quality: Some(q), check, doubt, .. } => {
+                // The check counts for every method, not only for a hand placement: Accept, Save
+                // and Reopen must not turn a contradicted or unconfirmed placement Good.
+                let checked = crate::alignment::checked_verdict(&q, check.as_ref());
+                Some(if doubt.is_some() && checked == scancraft_align::Verdict::Good { scancraft_align::Verdict::Fair } else { checked })
+            }
+            // A check kept without a quality (Make Reference moves it to the old reference) still
+            // shows what it measured.
+            AlignState::Aligned { quality: None, check: Some(c), doubt, .. } => {
+                if c.reverse.contradicted() {
+                    Some(scancraft_align::Verdict::Poor)
+                } else if doubt.is_some() || (c.agreement.is_some() && !c.consistent) {
+                    Some(scancraft_align::Verdict::Fair)
+                } else {
+                    None
+                }
+            }
             AlignState::Aligned { quality: None, doubt: Some(_), .. } => Some(scancraft_align::Verdict::Fair),
             _ => None,
         }

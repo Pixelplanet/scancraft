@@ -549,6 +549,9 @@ impl ScanCraftApp {
         let Some((id, prop)) = self.take_proposal() else {
             return;
         };
+        // A preview computed from the old points would be applied to the new ones: drop it.
+        self.clear_previews();
+        self.picking = None;
         self.record(self.snapshot("Track Again"));
         let g = self.generation();
         let first = !self.passes.iter().any(|p| p.meta.alignment.is_placed());

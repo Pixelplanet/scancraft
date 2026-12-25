@@ -501,8 +501,18 @@ impl ScanCraftApp {
     }
 
     /// A placement came back from its job: the card closes and it waits for Accept / Reject.
-    pub(super) fn show_hand_result(&mut self, token: u64, mut hand: HandResult, alignment: Alignment, check: AlignCheck, placements: Vec<AlignOption>, mut message: String) {
+    pub(super) fn show_hand_result(&mut self, token: u64, mut hand: HandResult, mut alignment: Alignment, check: AlignCheck, mut placements: Vec<AlignOption>, mut message: String) {
         self.sync_hand();
+        // A fit that ends where the pass was measures nothing new: a weak hold stays weak
+        // (Refine All keeps the flag for the same reason), or the pass would read Good at the
+        // same pose.
+        if self.fit_stayed(&alignment.transform) && self.weak_that_stays() {
+            alignment.quality.weak = true;
+            if let Some(best) = placements.first_mut() {
+                best.alignment.quality.weak = true;
+            }
+            message = format!("{message} · it is where it was, so it stays weakly held");
+        }
         if let HandResult::Fitted { doubt } = &mut hand {
             *doubt = self.doubt_that_stays(&alignment.transform, check.through_wall.as_ref());
             if doubt.is_some() {
@@ -524,6 +534,26 @@ impl ScanCraftApp {
         }
     }
 
+    /// Whether a fit that ended at `fitted` is where the open card started (within SAME_DEG and
+    /// SAME_MM over the pass's box): a fit that ends where it began measures nothing new.
+    fn fit_stayed(&self, fitted: &Transform) -> bool {
+        let Some(h) = self.hand.as_ref() else { return false };
+        let Some(a) = h.axes else { return false };
+        let corners: Vec<Vec3> = (0..8).map(|k| (0..3).fold(a.centre, |p, i| p + a.axes[i] * a.size_mm[i] * if k >> i & 1 == 0 { -0.5 } else { 0.5 })).collect();
+        scancraft_align::Agreement::between(&h.start, fitted, &corners).within(SAME_DEG, SAME_MM)
+    }
+
+    /// The weak-hold flag of the placement the open card started from: the pass's own, or the
+    /// proposal's it was opened on.
+    fn weak_that_stays(&self) -> bool {
+        let Some(h) = self.hand.as_ref() else { return false };
+        match h.from {
+            HandStart::Own => self.passes.iter().find(|p| p.id == h.pass).is_some_and(|p| p.meta.alignment.quality().is_some_and(|q| q.weak)),
+            HandStart::Proposal => h.earlier.as_deref().is_some_and(|p| p.alignment.quality.weak),
+            HandStart::Centred => false,
+        }
+    }
+
     /// The doubt of the placement the open card started from, when a fit that ended at `fitted` says
     /// nothing against it: the pass is where it was, and another fit from there does not decide between
     /// the placements of an ambiguous one (Refine All keeps the doubt for the same reason). A pass
@@ -538,9 +568,7 @@ impl ScanCraftApp {
         };
         let read_again = wall.is_some_and(|w| w.range_mm.is_some()) && before.is_some_and(|w| w.solid());
         let doubt = doubt.filter(|d| !(d.weak_wall && read_again));
-        let a = h.axes?;
-        let corners: Vec<Vec3> = (0..8).map(|k| (0..3).fold(a.centre, |p, i| p + a.axes[i] * a.size_mm[i] * if k >> i & 1 == 0 { -0.5 } else { 0.5 })).collect();
-        doubt.filter(|d| !d.by_hand && scancraft_align::Agreement::between(&h.start, fitted, &corners).within(SAME_DEG, SAME_MM))
+        doubt.filter(|d| !d.by_hand && self.fit_stayed(fitted))
     }
 
     /// One press of an arrow key (or Page Up / Page Down) in Move / Turn: `key` 0 is right, 1 up,
@@ -1284,6 +1312,33 @@ mod tests {
         apply(&mut app);
         app.accept_preview();
         assert_eq!(pass_state(&app, 2).doubt().map(|d| (d.ratio, d.by_hand)), Some((Some(0.9), false)), "{}", app.status);
+    }
+
+    /// Finding 5 of the joint review: a fit that ends where a weakly held pass was must keep the
+    /// weak hold (it measured nothing new), or the pass reads Good at the same pose.
+    #[test]
+    fn a_fit_that_ends_where_it_began_keeps_the_weak_hold() {
+        let t = scancraft_ui::Tokens::get();
+        let (mut app, _) = two_thinned_scans(Transform::default(), 3);
+        let q = Quality { weak: true, ..Quality { overlap: 0.6, rmse_mm: 0.2, visibility_conflict: 0.01, inliers: 5000, ..Quality::NONE } };
+        app.passes[1].meta.alignment = AlignState::Aligned { method: AlignMethod::AllPasses, quality: Some(q), doubt: None, check: None, wall: None };
+        let before = own(&app);
+        assert_eq!(pass_state(&app, 2).verdict(), Some(Verdict::Fair), "premise: weakly held is never Good");
+        assert_eq!(crate::ui_panels::align_colour(pass_state(&app, 2), &t), t.warning, "premise: the dot is amber");
+        open(&mut app, Tool::MoveTurn(2));
+        apply(&mut app);
+        let p = app.align_preview.as_ref().expect("a proposal");
+        assert!(close(&p.alignment.transform, &before, 2.0), "premise: the fit ended where the pass was");
+        assert!(p.alignment.quality.weak, "the fit dropped the weak hold at the same pose: {}", app.status);
+        assert_eq!(p.verdict(), Verdict::Fair, "the card reads Good at the same pose");
+        app.accept_preview();
+        let state = pass_state(&app, 2);
+        assert!(state.quality().is_some_and(|q| q.weak), "Accept dropped the weak hold: {state:?}");
+        assert_eq!(state.verdict(), Some(Verdict::Fair), "{state:?}");
+        assert_eq!(crate::ui_panels::align_colour(state, &t), t.warning, "the dot turned green at the same pose");
+        assert_eq!(app.tone, Tone::Warning, "{}", app.status);
+        assert!(close(&own(&app), &before, 2.0), "the pass moved");
+        release(&mut app);
     }
 
     /// A nearly square block, flipped the right way up but a quarter turn off: nothing contradicts the

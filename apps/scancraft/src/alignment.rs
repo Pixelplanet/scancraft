@@ -401,9 +401,10 @@ pub struct Placement {
     /// a broken cycle contradicts where the tree put it ([`scancraft_align::GraphResult::contested`],
     /// inherited down the tree there). Never Good.
     pub contested: bool,
-    /// The pass was placed through a pair whose own verdict was not Good, or hangs on one that was
-    /// ([`scancraft_align::GraphResult::uncertain`]): the pair did not hold it surely, so the
-    /// placement is a guess however well the union fits it. Never Good.
+    /// The pass was placed through a pair whose own verdict was not Good
+    /// ([`scancraft_align::GraphResult::uncertain`], which counts the pass's own pair only): the
+    /// pair did not hold it surely, so the placement is a guess however well the union fits it.
+    /// Never Good.
     pub through_uncertain: bool,
 }
 
