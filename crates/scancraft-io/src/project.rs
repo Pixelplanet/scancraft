@@ -244,6 +244,42 @@ pub struct KeyframeRecord {
 /// Keyframes of each pass, by pass id.
 pub type PassKeyframes = Vec<(u32, Vec<KeyframeRecord>)>;
 
+/// One keyframe as written to `keyframes.bin`, borrowed so a save can stream it without copying
+/// its points ([`KeyframesWriter`]); [`KeyframeRecord`] converts into it.
+#[derive(Debug, Clone, Copy)]
+pub struct KeyframeRecordRef<'a> {
+    pub id: u64,
+    pub rotation: [f32; 4],
+    pub translation: [f32; 3],
+    pub rmse_mm: f32,
+    pub visibility_conflict: f32,
+    pub new_points: u64,
+    pub discarded: bool,
+    /// Whether the frame is also a keyframe (the same flag bit as [`KeyframeRecord::keyframe`]).
+    pub keyframe: bool,
+    pub imu: Option<[f32; 4]>,
+    pub centroid: [f32; 3],
+    pub points: &'a [([f32; 3], [i8; 3])],
+}
+
+impl<'a> From<&'a KeyframeRecord> for KeyframeRecordRef<'a> {
+    fn from(k: &'a KeyframeRecord) -> Self {
+        Self {
+            id: k.id,
+            rotation: k.rotation,
+            translation: k.translation,
+            rmse_mm: k.rmse_mm,
+            visibility_conflict: k.visibility_conflict,
+            new_points: k.new_points,
+            discarded: k.discarded,
+            keyframe: k.keyframe,
+            imu: k.imu,
+            centroid: k.centroid,
+            points: &k.points,
+        }
+    }
+}
+
 /// A keyframe's quantised free-space view stored in `pass-<id>/views.bin`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FreeSpaceViewRecord {
@@ -265,6 +301,41 @@ pub struct KeyframeViewRecord {
     pub view: Option<FreeSpaceViewRecord>,
     pub registration: Vec<([f32; 3], [i8; 3])>,
     pub coarse_voxels: Option<i32>,
+}
+
+/// A free-space view as written to `views.bin`, borrowed ([`KeyframeViewsWriter`]).
+#[derive(Debug, Clone, Copy)]
+pub struct FreeSpaceViewRecordRef<'a> {
+    pub width: u32,
+    pub height: u32,
+    pub fx: f32,
+    pub fy: f32,
+    pub cx: f32,
+    pub cy: f32,
+    pub scale_mm: f32,
+    pub near_u16: &'a [u16],
+}
+
+impl<'a> From<&'a FreeSpaceViewRecord> for FreeSpaceViewRecordRef<'a> {
+    fn from(v: &'a FreeSpaceViewRecord) -> Self {
+        Self { width: v.width, height: v.height, fx: v.fx, fy: v.fy, cx: v.cx, cy: v.cy, scale_mm: v.scale_mm, near_u16: &v.near_u16 }
+    }
+}
+
+/// One entry of `views.bin`, borrowed so a save can stream it without copying the view and the
+/// registration sample ([`KeyframeViewsWriter`]).
+#[derive(Debug, Clone, Copy)]
+pub struct KeyframeViewRecordRef<'a> {
+    pub keyframe_id: u64,
+    pub view: Option<FreeSpaceViewRecordRef<'a>>,
+    pub registration: &'a [([f32; 3], [i8; 3])],
+    pub coarse_voxels: Option<i32>,
+}
+
+impl<'a> From<&'a KeyframeViewRecord> for KeyframeViewRecordRef<'a> {
+    fn from(v: &'a KeyframeViewRecord) -> Self {
+        Self { keyframe_id: v.keyframe_id, view: v.view.as_ref().map(Into::into), registration: &v.registration, coarse_voxels: v.coarse_voxels }
+    }
 }
 
 pub fn pass_dir(id: u32) -> String {
@@ -398,35 +469,73 @@ pub fn write_keyframes(path: &Path, keyframes: &[KeyframeRecord]) -> Result<(), 
     fsutil::atomic_write_with(path, |w| write_keyframes_to(w, keyframes))
 }
 
+/// The bytes of one keyframe record, as [`write_keyframes_to`] writes them.
+fn write_keyframe_record(w: &mut impl Write, k: &KeyframeRecordRef) -> Result<(), IoError> {
+    w.write_u64::<LittleEndian>(k.id)?;
+    for v in k.rotation.iter().chain(&k.translation) {
+        w.write_f32::<LittleEndian>(*v)?;
+    }
+    w.write_f32::<LittleEndian>(k.rmse_mm)?;
+    w.write_f32::<LittleEndian>(k.visibility_conflict)?;
+    w.write_u64::<LittleEndian>(k.new_points)?;
+    // Bit 2 set: a stored fused frame that is not a keyframe. Zero for old files and dense
+    // depth passes, so readers that do not know the bit keep treating every frame as one.
+    w.write_u8(k.discarded as u8 | (k.imu.is_some() as u8) << 1 | (!k.keyframe as u8) << 2)?;
+    for v in k.imu.unwrap_or([0.0, 0.0, 0.0, 1.0]).iter().chain(&k.centroid) {
+        w.write_f32::<LittleEndian>(*v)?;
+    }
+    w.write_u64::<LittleEndian>(k.points.len() as u64)?;
+    for (p, n) in k.points {
+        for v in p {
+            w.write_f32::<LittleEndian>(*v)?;
+        }
+        for v in n {
+            w.write_i8(*v)?;
+        }
+    }
+    Ok(())
+}
+
 fn write_keyframes_to(w: &mut impl Write, keyframes: &[KeyframeRecord]) -> Result<(), IoError> {
     w.write_all(KEYFRAMES_MAGIC)?;
     w.write_u32::<LittleEndian>(KEYFRAMES_VERSION)?;
     w.write_u64::<LittleEndian>(keyframes.len() as u64)?;
     for k in keyframes {
-        w.write_u64::<LittleEndian>(k.id)?;
-        for v in k.rotation.iter().chain(&k.translation) {
-            w.write_f32::<LittleEndian>(*v)?;
-        }
-        w.write_f32::<LittleEndian>(k.rmse_mm)?;
-        w.write_f32::<LittleEndian>(k.visibility_conflict)?;
-        w.write_u64::<LittleEndian>(k.new_points)?;
-        // Bit 2 set: a stored fused frame that is not a keyframe. Zero for old files and dense
-        // depth passes, so readers that do not know the bit keep treating every frame as one.
-        w.write_u8(k.discarded as u8 | (k.imu.is_some() as u8) << 1 | (!k.keyframe as u8) << 2)?;
-        for v in k.imu.unwrap_or([0.0, 0.0, 0.0, 1.0]).iter().chain(&k.centroid) {
-            w.write_f32::<LittleEndian>(*v)?;
-        }
-        w.write_u64::<LittleEndian>(k.points.len() as u64)?;
-        for (p, n) in &k.points {
-            for v in p {
-                w.write_f32::<LittleEndian>(*v)?;
-            }
-            for v in n {
-                w.write_i8(*v)?;
-            }
-        }
+        write_keyframe_record(w, &k.into())?;
     }
     Ok(())
+}
+
+/// A `keyframes.bin` written one record at a time, straight from the data a save holds (no copy of
+/// the points in between): the same bytes [`write_keyframes`] writes for the same records. The
+/// header carries the record count, so it is given at [`create`](Self::create); the file goes
+/// through its temporary file, as [`write_keyframes`] does.
+pub struct KeyframesWriter {
+    file: fsutil::AtomicFile,
+}
+
+impl KeyframesWriter {
+    /// Starts the file at `path` with the header for `count` records.
+    pub fn create(path: &Path, count: u64) -> Result<Self, IoError> {
+        let mut file = fsutil::AtomicFile::create(path)?;
+        {
+            let w = file.writer();
+            w.write_all(KEYFRAMES_MAGIC)?;
+            w.write_u32::<LittleEndian>(KEYFRAMES_VERSION)?;
+            w.write_u64::<LittleEndian>(count)?;
+        }
+        Ok(Self { file })
+    }
+
+    /// Appends one record.
+    pub fn write_record(&mut self, k: &KeyframeRecordRef) -> Result<(), IoError> {
+        write_keyframe_record(self.file.writer(), k)
+    }
+
+    /// Flushes the file and puts it in place.
+    pub fn finish(self) -> Result<(), IoError> {
+        self.file.finish()
+    }
 }
 
 pub fn read_keyframes(path: &Path) -> Result<Vec<KeyframeRecord>, IoError> {
@@ -488,42 +597,78 @@ pub fn write_keyframe_views(path: &Path, views: &[KeyframeViewRecord]) -> Result
     fsutil::atomic_write_with(path, |w| write_keyframe_views_to(w, views))
 }
 
+/// The bytes of one `views.bin` entry, as [`write_keyframe_views_to`] writes them.
+fn write_keyframe_view_record(w: &mut impl Write, entry: &KeyframeViewRecordRef) -> Result<(), IoError> {
+    w.write_u64::<LittleEndian>(entry.keyframe_id)?;
+    match &entry.view {
+        Some(v) => {
+            let cells = (v.width as usize).checked_mul(v.height as usize).ok_or_else(|| IoError::Parse("view dimensions overflow".into()))?;
+            if v.near_u16.len() != cells {
+                return Err(IoError::Parse(format!("keyframe {}: free-space view length {} != {}x{}", entry.keyframe_id, v.near_u16.len(), v.width, v.height)));
+            }
+            w.write_u8(1)?;
+            w.write_u32::<LittleEndian>(v.width)?;
+            w.write_u32::<LittleEndian>(v.height)?;
+            for f in [v.fx, v.fy, v.cx, v.cy, v.scale_mm] {
+                w.write_f32::<LittleEndian>(f)?;
+            }
+            for &raw in v.near_u16 {
+                w.write_u16::<LittleEndian>(raw)?;
+            }
+        }
+        None => w.write_u8(0)?,
+    }
+    w.write_u64::<LittleEndian>(entry.registration.len() as u64)?;
+    for (p, n) in entry.registration {
+        for f in p {
+            w.write_f32::<LittleEndian>(*f)?;
+        }
+        for b in n {
+            w.write_i8(*b)?;
+        }
+    }
+    w.write_i32::<LittleEndian>(entry.coarse_voxels.unwrap_or(0))?;
+    Ok(())
+}
+
 fn write_keyframe_views_to(w: &mut impl Write, views: &[KeyframeViewRecord]) -> Result<(), IoError> {
     w.write_all(VIEWS_MAGIC)?;
     w.write_u32::<LittleEndian>(VIEWS_VERSION)?;
     w.write_u64::<LittleEndian>(views.len() as u64)?;
     for entry in views {
-        w.write_u64::<LittleEndian>(entry.keyframe_id)?;
-        match &entry.view {
-            Some(v) => {
-                let cells = (v.width as usize).checked_mul(v.height as usize).ok_or_else(|| IoError::Parse("view dimensions overflow".into()))?;
-                if v.near_u16.len() != cells {
-                    return Err(IoError::Parse(format!("keyframe {}: free-space view length {} != {}x{}", entry.keyframe_id, v.near_u16.len(), v.width, v.height)));
-                }
-                w.write_u8(1)?;
-                w.write_u32::<LittleEndian>(v.width)?;
-                w.write_u32::<LittleEndian>(v.height)?;
-                for f in [v.fx, v.fy, v.cx, v.cy, v.scale_mm] {
-                    w.write_f32::<LittleEndian>(f)?;
-                }
-                for &raw in &v.near_u16 {
-                    w.write_u16::<LittleEndian>(raw)?;
-                }
-            }
-            None => w.write_u8(0)?,
-        }
-        w.write_u64::<LittleEndian>(entry.registration.len() as u64)?;
-        for (p, n) in &entry.registration {
-            for f in p {
-                w.write_f32::<LittleEndian>(*f)?;
-            }
-            for b in n {
-                w.write_i8(*b)?;
-            }
-        }
-        w.write_i32::<LittleEndian>(entry.coarse_voxels.unwrap_or(0))?;
+        write_keyframe_view_record(w, &entry.into())?;
     }
     Ok(())
+}
+
+/// A `views.bin` written one entry at a time ([`KeyframesWriter`] for the keyframe file): the same
+/// bytes [`write_keyframe_views`] writes for the same entries.
+pub struct KeyframeViewsWriter {
+    file: fsutil::AtomicFile,
+}
+
+impl KeyframeViewsWriter {
+    /// Starts the file at `path` with the header for `count` entries.
+    pub fn create(path: &Path, count: u64) -> Result<Self, IoError> {
+        let mut file = fsutil::AtomicFile::create(path)?;
+        {
+            let w = file.writer();
+            w.write_all(VIEWS_MAGIC)?;
+            w.write_u32::<LittleEndian>(VIEWS_VERSION)?;
+            w.write_u64::<LittleEndian>(count)?;
+        }
+        Ok(Self { file })
+    }
+
+    /// Appends one entry.
+    pub fn write_record(&mut self, v: &KeyframeViewRecordRef) -> Result<(), IoError> {
+        write_keyframe_view_record(self.file.writer(), v)
+    }
+
+    /// Flushes the file and puts it in place.
+    pub fn finish(self) -> Result<(), IoError> {
+        self.file.finish()
+    }
 }
 
 /// The widest coarse support cell (in fusion voxels) read from a project; the tracker's default is 4
@@ -753,14 +898,7 @@ pub fn save_project(dir: &Path, project: &ProjectFile, keyframes: &[(u32, Vec<Ke
 /// [`save_project`]; when `dir` holds no project file yet (Save As into a new place), the unknown
 /// fields come from `previous` (a project folder or project file) instead.
 pub fn save_project_carrying(dir: &Path, project: &ProjectFile, keyframes: &[(u32, Vec<KeyframeRecord>)], previous: Option<&Path>) -> Result<PathBuf, IoError> {
-    fs::create_dir_all(dir)?;
-    let target = project_file_for_save(dir, &project.name)?;
-    let mut project = std::borrow::Cow::Borrowed(project);
-    let replaced = locate(dir).ok().map(|l| l.file).or_else(|| previous.and_then(|p| locate(p).ok()).map(|l| l.file));
-    if let Some(old) = replaced.and_then(|f| read_project_file(&f).ok()) {
-        carry_unknown_fields(project.to_mut(), &old);
-    }
-    let project = project.as_ref();
+    let (target, project) = prepare_save(dir, project, previous)?;
     for (id, kfs) in keyframes {
         let record = project.passes.iter().find(|p| p.id == *id).ok_or_else(|| IoError::Parse(format!("pass {id} is not in the project")))?;
         if !fsutil::is_safe_relative(&record.keyframes) {
@@ -772,10 +910,38 @@ pub fn save_project_carrying(dir: &Path, project: &ProjectFile, keyframes: &[(u3
         }
         write_keyframes(&path, kfs)?;
     }
+    write_project_file(dir, &target, project.as_ref())
+}
+
+/// The place and the carried fields of a save into `dir`: the folder created, the project file
+/// named ([`project_file_for_save`]) and the fields this version does not know carried over from
+/// the file it replaces (or from `previous` when `dir` has none yet).
+fn prepare_save<'a>(dir: &Path, project: &'a ProjectFile, previous: Option<&Path>) -> Result<(PathBuf, std::borrow::Cow<'a, ProjectFile>), IoError> {
+    fs::create_dir_all(dir)?;
+    let target = project_file_for_save(dir, &project.name)?;
+    let mut project = std::borrow::Cow::Borrowed(project);
+    let replaced = locate(dir).ok().map(|l| l.file).or_else(|| previous.and_then(|p| locate(p).ok()).map(|l| l.file));
+    if let Some(old) = replaced.and_then(|f| read_project_file(&f).ok()) {
+        carry_unknown_fields(project.to_mut(), &old);
+    }
+    Ok((target, project))
+}
+
+/// Writes the project file (last, as always) and retires an older `project.json`.
+fn write_project_file(dir: &Path, target: &Path, project: &ProjectFile) -> Result<PathBuf, IoError> {
     let json = serde_json::to_string_pretty(project).map_err(|e| IoError::Parse(e.to_string()))?;
-    fsutil::atomic_write(&target, json.as_bytes())?;
-    retire_legacy_file(dir, &target, project);
-    Ok(target)
+    fsutil::atomic_write(target, json.as_bytes())?;
+    retire_legacy_file(dir, target, project);
+    Ok(target.to_path_buf())
+}
+
+/// [`save_project_carrying`] for a save whose pass files (the keyframe files included) the caller
+/// has already written — streaming them one pass at a time, so no copy of every pass's keyframes is
+/// held: only the project file is written here (last, as always), with the unknown fields carried
+/// over from the file it replaces.
+pub fn save_project_file_carrying(dir: &Path, project: &ProjectFile, previous: Option<&Path>) -> Result<PathBuf, IoError> {
+    let (target, project) = prepare_save(dir, project, previous)?;
+    write_project_file(dir, &target, project.as_ref())
 }
 
 /// Copies the fields this version does not know from `old` into `project` where `project` does
@@ -1329,6 +1495,91 @@ mod tests {
             }
         }
         assert!(resolve(&project_dir, "pass-1/keyframes.bin").is_ok());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The streamed writers ([`KeyframesWriter`], [`KeyframeViewsWriter`]) write byte for byte what
+    /// the slice writers write for the same records — a save can stream one record at a time
+    /// without changing a single byte of the files.
+    #[test]
+    fn streaming_writers_write_the_same_bytes_as_the_slice_writers() {
+        let dir = temp("streaming");
+        fs::create_dir_all(&dir).unwrap();
+        let mut fused = keyframe(9, 7);
+        fused.keyframe = false;
+        fused.discarded = true;
+        fused.imu = None;
+        let records = vec![keyframe(0, 10), keyframe(1, 0), fused, keyframe(4, 3)];
+        for (name, records) in [("full", records.clone()), ("empty", Vec::new())] {
+            let (slice_path, stream_path) = (dir.join(format!("{name}-slice.bin")), dir.join(format!("{name}-stream.bin")));
+            write_keyframes(&slice_path, &records).unwrap();
+            let mut w = KeyframesWriter::create(&stream_path, records.len() as u64).unwrap();
+            for k in &records {
+                w.write_record(&k.into()).unwrap();
+            }
+            w.finish().unwrap();
+            assert_eq!(fs::read(&slice_path).unwrap(), fs::read(&stream_path).unwrap(), "keyframes {name}");
+            assert_eq!(read_keyframes(&stream_path).unwrap(), records, "keyframes {name} read back");
+        }
+        let views = vec![
+            KeyframeViewRecord {
+                keyframe_id: 4,
+                view: Some(FreeSpaceViewRecord { width: 4, height: 3, fx: 20.0, fy: 21.0, cx: 1.5, cy: 1.0, scale_mm: 0.1, near_u16: (0..12).map(|i| i * 7).collect() }),
+                registration: vec![([1.0, 2.0, 3.0], [0, 0, 127]), ([-1.0, 0.5, 2.0], [3, -3, 100])],
+                coarse_voxels: Some(5),
+            },
+            KeyframeViewRecord { keyframe_id: 7, view: None, registration: Vec::new(), coarse_voxels: None },
+            KeyframeViewRecord { keyframe_id: 8, view: None, registration: vec![([0.0; 3], [1, 2, 3])], coarse_voxels: Some(3) },
+        ];
+        for (name, records) in [("full", views.clone()), ("empty", Vec::new())] {
+            let (slice_path, stream_path) = (dir.join(format!("{name}-views-slice.bin")), dir.join(format!("{name}-views-stream.bin")));
+            write_keyframe_views(&slice_path, &records).unwrap();
+            let mut w = KeyframeViewsWriter::create(&stream_path, records.len() as u64).unwrap();
+            for v in &records {
+                w.write_record(&v.into()).unwrap();
+            }
+            w.finish().unwrap();
+            assert_eq!(fs::read(&slice_path).unwrap(), fs::read(&stream_path).unwrap(), "views {name}");
+            assert_eq!(read_keyframe_views(&stream_path).unwrap(), records, "views {name} read back");
+        }
+        // A view whose length does not match its dimensions is refused by both.
+        let bad = KeyframeViewRecord {
+            keyframe_id: 1,
+            view: Some(FreeSpaceViewRecord { width: 4, height: 4, fx: 0.0, fy: 0.0, cx: 0.0, cy: 0.0, scale_mm: 1.0, near_u16: vec![0; 3] }),
+            registration: Vec::new(),
+            coarse_voxels: None,
+        };
+        assert!(write_keyframe_views(&dir.join("bad-slice.bin"), &[bad.clone()]).is_err());
+        let mut w = KeyframeViewsWriter::create(&dir.join("bad-stream.bin"), 1).unwrap();
+        assert!(w.write_record(&(&bad).into()).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A save that writes its pass files itself streams only the project file here: the same bytes
+    /// [`save_project_carrying`] writes, and no keyframe file it was not given.
+    #[test]
+    fn the_project_file_only_save_writes_the_same_project_file() {
+        let dir = temp("fileonly");
+        let (a, b) = (dir.join("a"), dir.join("b"));
+        let project = small_project("Bracket");
+        let kfs = vec![(1, vec![keyframe(0, 3), keyframe(1, 2)])];
+        let file_a = save_project_carrying(&a, &project, &kfs, None).unwrap();
+        // The caller wrote the pass files (streamed, as the app does), then the project file.
+        fs::create_dir_all(b.join("pass-1")).unwrap();
+        write_keyframes(&b.join(keyframes_path(1)), &kfs[0].1).unwrap();
+        let file_b = save_project_file_carrying(&b, &project, None).unwrap();
+        assert_eq!(file_a.file_name(), file_b.file_name());
+        assert_eq!(fs::read(&file_a).unwrap(), fs::read(&file_b).unwrap(), "the project file is byte for byte the same");
+        assert_eq!(fs::read(a.join(keyframes_path(1))).unwrap(), fs::read(b.join(keyframes_path(1))).unwrap());
+        // Unknown fields of the file being replaced are carried over, as with save_project_carrying.
+        let mut json: serde_json::Value = serde_json::from_slice(&fs::read(&file_b).unwrap()).unwrap();
+        json["thumbnail"] = serde_json::json!({ "file": "thumb.png" });
+        json["passes"][0]["lighting"] = serde_json::json!("dome");
+        fs::write(&file_b, serde_json::to_vec_pretty(&json).unwrap()).unwrap();
+        save_project_file_carrying(&b, &project, None).unwrap();
+        let carried: serde_json::Value = serde_json::from_slice(&fs::read(&file_b).unwrap()).unwrap();
+        assert_eq!(carried["thumbnail"], serde_json::json!({ "file": "thumb.png" }));
+        assert_eq!(carried["passes"][0]["lighting"], serde_json::json!("dome"));
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -17,43 +17,85 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), IoError> {
 
 /// [`atomic_write`] for content produced by a writer function.
 pub fn atomic_write_with(path: &Path, write: impl FnOnce(&mut BufWriter<OutFile>) -> Result<(), IoError>) -> Result<(), IoError> {
-    // (Of its own name in a set: it waits there, and another thread may write the same file, as the
-    // scan worker does with a pass's capture files.)
-    let staged = STAGED.with(|s| s.borrow().is_some());
-    let tmp = if staged {
-        let mut name = path.as_os_str().to_owned();
-        name.push(".save");
-        tmp_path(Path::new(&name))
-    } else {
-        tmp_path(path)
-    };
-    let result = (|| {
-        let mut w = BufWriter::with_capacity(1 << 20, OutFile(File::create(&tmp)?));
-        write(&mut w)?;
-        let f = w.into_inner().map_err(|e| e.into_error())?;
-        f.0.sync_all()?;
-        if FAIL_AFTER.with(|l| l.get()).is_some() {
-            let len = f.0.metadata()?.len();
-            WRITTEN.with(|w| w.borrow_mut().push((path.to_path_buf(), len)));
-        }
-        drop(f);
-        let waits = STAGED.with(|s| match s.borrow_mut().as_mut() {
-            Some(set) => {
-                set.written.retain(|(_, to)| to != path);
-                set.written.push((tmp.clone(), path.to_path_buf()));
-                true
-            }
-            None => false,
-        });
-        if waits {
-            return Ok(());
-        }
-        rename_replace(&tmp, path).map_err(IoError::from)
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&tmp);
+    let mut file = AtomicFile::create(path)?;
+    write(file.writer())?;
+    file.finish()
+}
+
+/// A file written through a temporary file and renamed over `path` when finished: [`atomic_write_with`],
+/// but the writer stays open between writes, so a large file can be streamed in pieces (a save writes
+/// its keyframes one record at a time instead of copying them all first). The temporary file is the one
+/// [`atomic_write_with`] uses; within [`all_or_nothing`] the rename waits until the set completes, as
+/// there. Dropping it unfinished removes the temporary file, as a failed write does.
+pub struct AtomicFile {
+    tmp: PathBuf,
+    path: PathBuf,
+    w: Option<BufWriter<OutFile>>,
+}
+
+impl AtomicFile {
+    /// Creates the temporary file beside `path` (the name [`atomic_write_with`] uses).
+    pub fn create(path: &Path) -> Result<Self, IoError> {
+        // (Of its own name in a set: it waits there, and another thread may write the same file, as the
+        // scan worker does with a pass's capture files.)
+        let staged = STAGED.with(|s| s.borrow().is_some());
+        let tmp = if staged {
+            let mut name = path.as_os_str().to_owned();
+            name.push(".save");
+            tmp_path(Path::new(&name))
+        } else {
+            tmp_path(path)
+        };
+        let w = BufWriter::with_capacity(1 << 20, OutFile(File::create(&tmp)?));
+        Ok(Self { tmp, path: path.to_path_buf(), w: Some(w) })
     }
-    result
+
+    /// The writer to put the file's content into.
+    pub fn writer(&mut self) -> &mut BufWriter<OutFile> {
+        self.w.as_mut().expect("an AtomicFile's writer is taken only by finish")
+    }
+
+    /// Flushes the file to disk and puts it in place (within [`all_or_nothing`]: into the set, renamed
+    /// when the set completes). An error removes the temporary file.
+    pub fn finish(mut self) -> Result<(), IoError> {
+        let result = (|| {
+            let w = self.w.take().expect("finish takes the writer once");
+            let f = w.into_inner().map_err(|e| e.into_error())?;
+            f.0.sync_all()?;
+            if FAIL_AFTER.with(|l| l.get()).is_some() {
+                let len = f.0.metadata()?.len();
+                WRITTEN.with(|w| w.borrow_mut().push((self.path.clone(), len)));
+            }
+            drop(f);
+            let waits = STAGED.with(|s| match s.borrow_mut().as_mut() {
+                Some(set) => {
+                    set.written.retain(|(_, to)| to != &self.path);
+                    set.written.push((self.tmp.clone(), self.path.clone()));
+                    true
+                }
+                None => false,
+            });
+            if waits {
+                return Ok(());
+            }
+            rename_replace(&self.tmp, &self.path).map_err(IoError::from)
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(&self.tmp);
+        }
+        result
+    }
+}
+
+impl Drop for AtomicFile {
+    fn drop(&mut self) {
+        if self.w.is_some() {
+            // Not finished: as a failed write, the temporary file goes. The writer is dropped
+            // first: a file still open cannot be removed on Windows.
+            drop(self.w.take());
+            let _ = fs::remove_file(&self.tmp);
+        }
+    }
 }
 
 /// [`atomic_write`] of a file the save can do without: within [`all_or_nothing`] a failure to put it
@@ -83,6 +125,39 @@ fn remove_any(path: &Path) {
     if let Err(e) = removed.or_else(|e| if e.kind() == io::ErrorKind::NotFound { Ok(()) } else { Err(e) }) {
         log::warn!("{} is no longer used and could not be deleted: {e}", path.display());
     }
+}
+
+/// Removes the temporary files a killed save left below `root`: `<file>.save.tmp` (written while a
+/// set was assembled, [`all_or_nothing`]) and `<file>.old.tmp` (the replaced file kept beside its
+/// place until the set completed). Only these ScanCraft names, only regular files below `root`
+/// (links are neither followed nor removed), and only when this process holds the project's lock or
+/// owns the working folder: a running save's temporary files must never be touched. Other `*.tmp`
+/// files are not ScanCraft's save files and stay. Returns what was removed (for the log).
+pub fn remove_stale_save_tmp(root: &Path) -> Vec<PathBuf> {
+    let mut removed = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else { continue };
+        for entry in entries.flatten() {
+            let Ok(kind) = entry.file_type() else { continue };
+            if kind.is_dir() {
+                stack.push(entry.path());
+                continue;
+            }
+            // (file_type does not follow links: a link is neither walked nor removed.)
+            if !kind.is_file() {
+                continue;
+            }
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name.ends_with(".save.tmp") || name.ends_with(".old.tmp") {
+                if fs::remove_file(entry.path()).is_ok() {
+                    removed.push(entry.path());
+                }
+            }
+        }
+    }
+    removed
 }
 
 #[derive(Default)]
@@ -650,6 +725,140 @@ mod tests {
         .expect("the save works");
         assert_eq!((fs::read(&log).unwrap(), fs::read(&project).unwrap()), (b"of the save".to_vec(), b"new".to_vec()));
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 2, "no temporary file is left");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A file streamed in pieces ([`AtomicFile`]) is put in place exactly as [`atomic_write`] puts
+    /// one: beside its place while a set is assembled, renamed when the set completes.
+    #[test]
+    fn a_streamed_file_is_written_like_a_written_one() {
+        let dir = std::env::temp_dir().join(format!("scancraft-fsutil-stream-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("a"), b"old a").unwrap();
+        // Outside a set: in place when finished, byte for byte what atomic_write writes.
+        let streamed = dir.join("s");
+        let written = dir.join("w");
+        let mut f = AtomicFile::create(&streamed).unwrap();
+        f.writer().write_all(b"new ").unwrap();
+        f.writer().write_all(b"a").unwrap();
+        f.finish().unwrap();
+        atomic_write(&written, b"new a").unwrap();
+        assert_eq!(fs::read(&streamed).unwrap(), fs::read(&written).unwrap());
+        assert!(!tmp_path(&streamed).exists(), "no temporary file is left");
+        // Within a set: the old file stays until the whole set is in place.
+        all_or_nothing(|| {
+            let mut f = AtomicFile::create(&dir.join("a")).map_err(|e| e.to_string())?;
+            f.writer().write_all(b"new ").map_err(|e| e.to_string())?;
+            f.writer().write_all(b"a").map_err(|e| e.to_string())?;
+            f.finish().map_err(|e| e.to_string())?;
+            assert_eq!(fs::read(dir.join("a")).unwrap(), b"old a", "nothing is replaced before all is written");
+            assert!(dir.join("a.save.tmp").exists(), "the streamed file waits under its set name");
+            Ok(())
+        })
+        .expect("the set completes");
+        assert_eq!(fs::read(dir.join("a")).unwrap(), b"new a");
+        assert!(!dir.join("a.save.tmp").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A streamed write that fails or is dropped unfinished leaves the old file and no temporary
+    /// file, as a failed [`atomic_write`] does (also when the failure shows only at the flush).
+    #[test]
+    fn an_unfinished_streamed_file_leaves_no_temporary_file() {
+        let dir = std::env::temp_dir().join(format!("scancraft-fsutil-streamfail-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("a");
+        // Dropped unfinished.
+        fs::write(&path, b"old a").unwrap();
+        {
+            let mut f = AtomicFile::create(&path).unwrap();
+            f.writer().write_all(b"half").unwrap();
+        }
+        assert_eq!(fs::read(&path).unwrap(), b"old a");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1, "no temporary file is left");
+        // A full disk mid-stream (the error surfaces from a write or from the finish's flush).
+        for limit in [0u64, 3, 4] {
+            fs::write(&path, b"old a").unwrap();
+            fail_writes_after(Some(limit));
+            let result = (|| -> Result<(), String> {
+                let mut f = AtomicFile::create(&path).map_err(|e| e.to_string())?;
+                f.writer().write_all(b"new ").map_err(|e| e.to_string())?;
+                f.writer().write_all(b"a").map_err(|e| e.to_string())?;
+                f.finish().map_err(|e| e.to_string())
+            })();
+            fail_writes_after(None);
+            assert!(result.is_err(), "{limit} bytes are not enough");
+            assert_eq!(fs::read(&path).unwrap(), b"old a", "limit {limit}");
+            assert_eq!(fs::read_dir(&dir).unwrap().count(), 1, "no temporary file is left (limit {limit})");
+        }
+        // Exactly enough room: the streamed write completes and puts the new file in place.
+        fs::write(&path, b"old a").unwrap();
+        fail_writes_after(Some(5));
+        let result = (|| -> Result<(), String> {
+            let mut f = AtomicFile::create(&path).map_err(|e| e.to_string())?;
+            f.writer().write_all(b"new ").map_err(|e| e.to_string())?;
+            f.writer().write_all(b"a").map_err(|e| e.to_string())?;
+            f.finish().map_err(|e| e.to_string())
+        })();
+        fail_writes_after(None);
+        assert!(result.is_ok(), "5 bytes fit: {result:?}");
+        assert_eq!(fs::read(&path).unwrap(), b"new a");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1, "no temporary file is left");
+        // A piece larger than the buffer writes straight through and fails mid-write.
+        fs::write(&path, b"old a").unwrap();
+        fail_writes_after(Some(1000));
+        let big = vec![7u8; 2 << 20];
+        let result = (|| -> Result<(), String> {
+            let mut f = AtomicFile::create(&path).map_err(|e| e.to_string())?;
+            f.writer().write_all(&big).map_err(|e| e.to_string())?;
+            f.finish().map_err(|e| e.to_string())
+        })();
+        fail_writes_after(None);
+        assert!(result.is_err(), "1000 bytes are not enough for 2 MB");
+        assert_eq!(fs::read(&path).unwrap(), b"old a");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1, "no temporary file is left");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The temporary files of a killed save are removed below the project folder: only ScanCraft's
+    /// own names, only regular files, never through a link.
+    #[test]
+    fn killed_saves_temporary_files_are_removed_below_the_root_only() {
+        let dir = std::env::temp_dir().join(format!("scancraft-fsutil-stale-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("pass-1")).unwrap();
+        for rel in ["keyframes.bin.save.tmp", "pass-1/views.bin.save.tmp", "pass-1/object.bin.old.tmp", "Part.scancraft.old.tmp"] {
+            fs::write(dir.join(rel), b"half a file").unwrap();
+        }
+        // Not ScanCraft's temporary names: they stay.
+        for rel in ["notes.tmp", "pass-1/keyframes.bin.save.tmp.txt", "pass-1/raw.bin.partial.tmp"] {
+            fs::write(dir.join(rel), b"another program's file").unwrap();
+        }
+        let removed = remove_stale_save_tmp(&dir);
+        assert_eq!(removed.len(), 4, "{removed:?}");
+        for rel in ["keyframes.bin.save.tmp", "pass-1/views.bin.save.tmp", "pass-1/object.bin.old.tmp", "Part.scancraft.old.tmp"] {
+            assert!(!dir.join(rel).exists(), "{rel} is gone");
+        }
+        for rel in ["notes.tmp", "pass-1/keyframes.bin.save.tmp.txt", "pass-1/raw.bin.partial.tmp"] {
+            assert!(dir.join(rel).exists(), "{rel} is not ScanCraft's and stays");
+        }
+        // A link is neither followed nor removed, and nothing outside the root is touched.
+        #[cfg(unix)]
+        {
+            let outside = dir.join("outside");
+            fs::create_dir_all(&outside).unwrap();
+            fs::write(outside.join("victim"), b"keep me").unwrap();
+            std::os::unix::fs::symlink(outside.join("victim"), dir.join("link.save.tmp")).unwrap();
+            std::os::unix::fs::symlink(&outside, dir.join("linked.save.tmp")).unwrap();
+            let removed = remove_stale_save_tmp(&dir);
+            assert!(removed.is_empty(), "{removed:?}");
+            assert_eq!(fs::read(outside.join("victim")).unwrap(), b"keep me");
+            assert!(dir.join("link.save.tmp").exists() && dir.join("linked.save.tmp").exists(), "the links stay");
+        }
+        // A root that is not there: nothing removed, no error.
+        assert!(remove_stale_save_tmp(&dir.join("gone")).is_empty());
         let _ = fs::remove_dir_all(&dir);
     }
 }
