@@ -171,6 +171,12 @@ pub struct Report {
     pub links: LinkCounts,
     /// Motions the shape does not hold, one plain sentence each.
     pub free: Vec<String>,
+    /// True when more than a tenth of the kept frames had sparse views so free space could not be
+    /// checked everywhere.
+    pub sparse_views: bool,
+    /// True when flat surfaces dominate the kept part and 90- or 180-degree turns cannot be ruled
+    /// out without a telling feature.
+    pub flat_symmetry_risk: bool,
 }
 
 impl Report {
@@ -192,7 +198,7 @@ impl Report {
         fn count(n: usize) -> String {
             format!("{n} frame{}", if n == 1 { "" } else { "s" })
         }
-        match &self.decision {
+        let mut out = match &self.decision {
             Decision::Unchanged(why) => format!("Unchanged. {why}"),
             Decision::Changed => {
                 let (main_frames, aside_frames, unchecked_frames) = if self.groups.is_empty() {
@@ -262,7 +268,9 @@ impl Report {
                 } else {
                     format!(", {} not checked", count(unchecked_frames))
                 };
-                if !self.moved {
+                let all_main_moved = moved + 1 >= main_frames
+                    || moved * 20 >= main_frames.saturating_mul(19);
+                let mut text = if !self.moved {
                     let why = if self.left_why.is_empty() {
                         String::new()
                     } else {
@@ -293,10 +301,16 @@ impl Report {
                         count(aside_frames),
                         count(moved)
                     )
-                } else if moved * 20 >= main_frames.saturating_mul(19) {
+                } else if unchecked_frames == 0 && all_main_moved {
                     format!(
-                        "Changed. {} set aside, the places of the others improved{unchecked}.",
+                        "Changed. {} set aside, the places of the others improved.",
                         count(aside_frames)
+                    )
+                } else if all_main_moved {
+                    format!(
+                        "Changed. {} set aside, {} improved{unchecked}.",
+                        count(aside_frames),
+                        count(moved)
                     )
                 } else {
                     format!(
@@ -305,9 +319,21 @@ impl Report {
                         count(moved),
                         unchecked
                     )
+                };
+                if self.sparse_views && !text.contains("free space") {
+                    text.push_str(
+                        " The free space between the frames could not be checked everywhere.",
+                    );
                 }
+                text
             }
+        };
+        if self.flat_symmetry_risk {
+            out.push_str(
+                " Flat surfaces dominate this pass, so 90- or 180-degree turns cannot be ruled out without a telling feature.",
+            );
         }
+        out
     }
 }
 
@@ -660,16 +686,21 @@ impl Evidence {
         self.fits / self.fit_judged.max(1) as f64
     }
 
-    fn contradicts(&self, s: &Settings, usual: &Usual) -> bool {
+    fn contradicts_by_free(&self, s: &Settings, usual: &Usual) -> bool {
         let has_free = self.judged >= s.min_judged;
         let has_fit = self.fit_judged >= s.min_judged;
         let through = self.conflict() - 2.0 * usual.through;
-        (has_free && through > s.contradict_through_alone)
+        has_free
+            && (through > s.contradict_through_alone
+                || (has_fit
+                    && through > s.contradict_through
+                    && self.quality() < s.contradict_quality * usual.quality))
+    }
+
+    fn contradicts(&self, s: &Settings, usual: &Usual) -> bool {
+        let has_fit = self.fit_judged >= s.min_judged;
+        self.contradicts_by_free(s, usual)
             || (has_fit && self.quality() < s.contradict_quality_alone * usual.quality)
-            || (has_free
-                && has_fit
-                && through > s.contradict_through
-                && self.quality() < s.contradict_quality * usual.quality)
     }
 }
 
@@ -877,6 +908,8 @@ fn unchanged(stored: &[StoredFrame], reason: &str) -> Report {
         holdout: None,
         links: LinkCounts::default(),
         free: Vec::new(),
+        sparse_views: false,
+        flat_symmetry_risk: false,
     }
 }
 
@@ -1325,6 +1358,76 @@ fn holds(held: f64, links: usize, max_free_mm: f64) -> (bool, bool) {
 
 /// A pass is good but for a few frames when at most one in this many would move.
 const FEW: usize = 8;
+
+/// True when at least three quarters of the kept surface lies on at most three flat-surface
+/// directions (such as a box or brick) and the pass shows flat-surface shape weakness, so 90- or
+/// 180-degree turns cannot be ruled out without a telling feature.
+fn flat_surfaces_dominate(
+    frames: &[Frame],
+    main: &[usize],
+    poses: &[Pose],
+    few_frames: usize,
+    few_turn: usize,
+    weak_shape_frames: usize,
+) -> bool {
+    let weak_flat = (few_frames * 20 >= main.len() && few_turn * 2 < few_frames)
+        || weak_shape_frames * 4 >= main.len() * 3;
+    if !weak_flat {
+        return false;
+    }
+    let mut normals: Vec<glam::Vec3> = Vec::new();
+    for &i in main {
+        let q = poses[i].q.as_quat();
+        let ns = &frames[i].normals;
+        let step = ns.len().div_ceil(40).max(1);
+        for k in (0..ns.len()).step_by(step) {
+            let n = (q * ns[k]).normalize_or_zero();
+            if n.length_squared() > 0.5 {
+                normals.push(n);
+            }
+        }
+    }
+    if normals.len() < 100 {
+        return false;
+    }
+    const COS_20: f32 = 0.94;
+    let mut remaining: Vec<usize> = (0..normals.len()).collect();
+    let mut covered = 0usize;
+    for _ in 0..3 {
+        if remaining.is_empty() {
+            break;
+        }
+        let sample = spread(&remaining, 64);
+        let best = sample
+            .iter()
+            .copied()
+            .max_by_key(|&idx| {
+                let a = normals[idx];
+                remaining
+                    .iter()
+                    .filter(|&&j| normals[j].dot(a).abs() >= COS_20)
+                    .count()
+            })
+            .expect("remaining non-empty");
+        let seed = normals[best];
+        let mut sum = glam::Vec3::ZERO;
+        for &j in &remaining {
+            let n = normals[j];
+            let d = n.dot(seed);
+            if d.abs() >= COS_20 {
+                sum += if d >= 0.0 { n } else { -n };
+            }
+        }
+        let axis = sum.normalize_or_zero();
+        if axis.length_squared() < 0.5 {
+            break;
+        }
+        let before = remaining.len();
+        remaining.retain(|&j| normals[j].dot(axis).abs() < COS_20);
+        covered += before - remaining.len();
+    }
+    covered * 4 >= normals.len() * 3
+}
 
 /// True when a non-trivial share of overlapping judged pairs inside `main` still see through each
 /// other. Clean passes are at 0 %; contaminated passes show 2.8 to 19 %.
@@ -1926,13 +2029,14 @@ fn finish(
         verdicts[g] = if place.contradicts && !excused {
             aside.push(g);
             let fits = 100.0 * (e.quality() / usual.quality).min(1.0);
-            Verdict::SetAside(
-                if e.judged >= s.min_judged && e.conflict() > s.contradict_through_alone {
-                    format!("It lies where the rest of the scan saw free space ({:.1} % of the compared points), and {fits:.0} % of the shared surface fits.", 100.0 * e.conflict())
-                } else {
-                    format!("Only {fits:.0} % of the surface it shares with the rest of the scan fits.")
-                },
-            )
+            Verdict::SetAside(if e.contradicts_by_free(s, &usual) {
+                format!(
+                    "It lies where the rest of the pass saw free space ({:.1} % of the compared points), and {fits:.0} % of the shared surface fits.",
+                    100.0 * e.conflict()
+                )
+            } else {
+                format!("Only {fits:.0} % of the surface it shares with the rest of the pass fits.")
+            })
         } else if ambiguous_jump {
             trace.say(format!(
                 "part at {} ({}): left where it was (candidates span a jump inside main)",
@@ -1990,37 +2094,22 @@ fn finish(
             report.set_aside[pass.kept[i]] = true;
         }
     }
-    // "Nothing to improve" claims the pass is sound. Say it only when the free space was really
-    // judged and nothing was left unchecked; otherwise say what could not be checked.
-    if !report.moved && why.starts_with("Nothing to improve") {
-        let unchecked: usize = parts
-            .iter()
-            .zip(&verdicts)
-            .filter(|(_, v)| matches!(v, Verdict::NotChecked(_)))
-            .map(|(p, _)| p.len())
-            .sum();
-        let sparse = pass.frames.iter().filter(|f| f.sparse_view).count();
-        let mut but: Vec<String> = Vec::new();
-        if sparse * 10 > n {
-            but.push("the free space between them could not be checked everywhere".into());
-        }
-        if unchecked > 0 {
-            but.push(format!(
-                "{} could not be checked against the rest of the scan",
-                if unchecked == 1 {
-                    "1 frame".to_string()
-                } else {
-                    format!("{unchecked} frames")
-                }
-            ));
-        }
-        if !but.is_empty() {
-            why = format!(
-                "The frames already fit each other to within a millimetre, but {}.",
-                but.join(" and ")
-            );
-        }
-    }
+    let unchecked: usize = parts
+        .iter()
+        .zip(&verdicts)
+        .filter(|(_, v)| matches!(v, Verdict::NotChecked(_)))
+        .map(|(p, _)| p.len())
+        .sum();
+    let sparse_views = pass.frames.iter().filter(|f| f.sparse_view).count() * 10 > n;
+    report.sparse_views = sparse_views;
+    report.flat_symmetry_risk = flat_surfaces_dominate(
+        &pass.frames,
+        &main,
+        &poses,
+        few_frames,
+        few_turn,
+        weak_shape_frames,
+    );
     let raw_groups: Vec<Group> = parts
         .iter()
         .zip(verdicts)
@@ -2030,13 +2119,54 @@ fn finish(
     // are reported as runs instead of hundreds of single-frame entries.
     report.groups = fold_not_checked(raw_groups);
     if !report.moved && !aside.is_empty() {
-        report.left_why = why.clone();
-    }
-    report.decision = if report.moved || !aside.is_empty() {
-        Decision::Changed
+        report.left_why = if why.starts_with("Nothing to improve") {
+            "The kept frames already fit each other to within a millimetre.".into()
+        } else {
+            why
+        };
+        report.decision = Decision::Changed;
+    } else if report.moved {
+        report.decision = Decision::Changed;
     } else {
-        Decision::Unchanged(why)
-    };
+        // "Nothing to improve" claims the pass is sound; "No clear gain" still needs to name any
+        // sparse views or unchecked frames that could not be judged.
+        let mut but: Vec<String> = Vec::new();
+        if sparse_views {
+            but.push("the free space between them could not be checked everywhere".into());
+        }
+        if unchecked > 0 {
+            but.push(format!(
+                "{} could not be checked against the rest of the pass",
+                if unchecked == 1 {
+                    "1 frame".to_string()
+                } else {
+                    format!("{unchecked} frames")
+                }
+            ));
+        }
+        if !but.is_empty() {
+            if why.starts_with("Nothing to improve") {
+                why = format!(
+                    "The frames already fit each other to within a millimetre, but {}.",
+                    but.join(" and ")
+                );
+            } else {
+                let first = &but[0];
+                let cap = format!(
+                    "{}{}",
+                    first[..1].to_uppercase(),
+                    &first[1..]
+                );
+                let tail = if but.len() == 2 {
+                    format!("{cap}, and {}.", but[1])
+                } else {
+                    format!("{cap}.")
+                };
+                why = format!("{why} {tail}");
+            }
+        }
+        report.decision = Decision::Unchanged(why);
+    }
     Ok(report)
 }
 
@@ -2312,6 +2442,67 @@ mod tests {
         assert!(has_jump_between(&main, &jumped, &solved, &middles, &s, 0, 19));
         assert!(!has_jump_between(&main, &jumped, &solved, &middles, &s, 0, 9));
         assert!(!has_jump_between(&main, &jumped, &solved, &middles, &s, 10, 19));
+    }
+
+    #[test]
+    fn summary_is_truthful_for_sparse_unchecked_short_and_flat_symmetry_cases() {
+        // 1. Short pass (14 frames in main, 13 moved, 0 unchecked): must say "places of the others improved".
+        let mut r = unchanged(&[], "");
+        r.decision = Decision::Changed;
+        r.moved = true;
+        r.moved_frames = 13;
+        r.groups = vec![group(&(0..14).collect::<Vec<_>>(), Verdict::Main)];
+        let s = r.summary();
+        assert!(
+            s.contains("the places of the others improved"),
+            "short pass all-moved summary wrong: {s}"
+        );
+
+        // 2. Even 1 unchecked frame must prevent "the places of the others improved".
+        let mut r = unchanged(&[], "");
+        r.decision = Decision::Changed;
+        r.moved = true;
+        r.moved_frames = 49;
+        r.groups = vec![
+            group(&(0..50).collect::<Vec<_>>(), Verdict::Main),
+            not_checked(&[50]),
+        ];
+        let s = r.summary();
+        assert!(
+            !s.contains("the places of the others improved")
+                && s.contains("49 frames improved")
+                && s.contains("1 frame not checked"),
+            "unchecked frame contradicted by 'others improved': {s}"
+        );
+
+        // 3. Sparse views and flat-surface symmetry risk both appear on Changed summaries.
+        r.sparse_views = true;
+        r.flat_symmetry_risk = true;
+        let s = r.summary();
+        assert!(
+            s.contains("free space") && s.contains("Flat surfaces dominate"),
+            "missing sparse or flat-surface warning: {s}"
+        );
+    }
+
+    #[test]
+    fn set_aside_reason_matches_contradicts_by_free_measure() {
+        let s = Settings::default();
+        let usual = Usual {
+            quality: 0.9,
+            through: 0.003,
+        };
+        // Conflict = 0.008 exceeds raw contradict_through_alone (0.005), but after subtracting
+        // 2 * usual.through (0.006) it is 0.002 <= 0.005: only poor fit contradicts here.
+        let e = Evidence {
+            pairs: 6,
+            through: 8,
+            judged: 1000,
+            fits: 500.0,
+            fit_judged: 1000,
+        };
+        assert!(e.contradicts(&s, &usual));
+        assert!(!e.contradicts_by_free(&s, &usual));
     }
 
     #[test]

@@ -1270,7 +1270,11 @@ fn summary_counts_the_frames_that_actually_moved_and_says_why_none_did() {
     let summary = report.summary();
     assert!(summary.contains("18 frames set aside"), "{summary}");
     assert!(
-        summary.contains("Nothing to improve") || summary.contains("No clear gain"),
+        !summary.contains("Nothing to improve"),
+        "changed pass must not say Nothing to improve: {summary}"
+    );
+    assert!(
+        summary.contains("already fit each other") || summary.contains("No clear gain"),
         "the reason nothing moved is dropped: {summary}"
     );
 }
@@ -1789,5 +1793,84 @@ fn a_group_without_evidence_is_not_carried_across_a_jump() {
     assert!(
         summary.contains("could not be determined"),
         "summary must warn that the group's place could not be determined: {summary}"
+    );
+}
+
+#[test]
+fn summary_warns_on_flat_faced_symmetry_and_sparse_changed_passes() {
+    // 1. A symmetric cube (60x60x60 mm) has flat surfaces dominating every view: the check
+    // cannot rule out 90- or 180-degree turns without a telling feature, and must say so.
+    use scancraft_synth::sdf::Shape;
+    let cube = Shape::Box {
+        center: [0.0, 0.0, 30.0],
+        half: [30.0, 30.0, 30.0],
+        round: 1.0,
+    };
+    let n = 48usize;
+    let truth: Vec<Pose> = (0..n)
+        .map(|i| orbit(CENTRE, 300.0, 360.0 * i as f64 / n as f64, 34.0))
+        .collect();
+    let turn90 = motion(CENTRE, 90.0, DVec3::ZERO);
+    let frames: Vec<KeyframeData> = truth
+        .iter()
+        .enumerate()
+        .map(|(i, p)| {
+            let mut f = take(&|q| cube.sdf(q), i as u64, p);
+            let drift = turned(2.5 * i as f64 / n as f64);
+            let posed = if i >= n / 2 {
+                turn90.then(&drift).then(p)
+            } else {
+                drift.then(p)
+            };
+            put(&mut f, &posed);
+            f
+        })
+        .collect();
+    let report = check(&frames, &Settings::default());
+    let summary = report.summary();
+    eprintln!("sym cube summary: {summary}");
+    assert!(
+        summary.to_lowercase().contains("flat surfaces")
+            && (summary.contains("90") || summary.contains("180")),
+        "flat-surface 90/180-degree warning missing: {summary}"
+    );
+
+    // 2. A sparse-view pass that changes (moves) must still name that free space could not be
+    // checked everywhere.
+    use scancraft_core::DepthMap;
+    use scancraft_slam::FreeSpaceView;
+    let shape = bracket();
+    let sparse_frames: Vec<KeyframeData> = (0..40)
+        .map(|i| {
+            let p = orbit(CENTRE, 300.0, 360.0 * i as f64 / 40.0, 32.0);
+            let mut d = depth(&|q| shape.sdf(q), &p, PICTURE);
+            let mut seed = (i as u64 + 7).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            for raw in &mut d.data {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                if *raw != 0 && (seed % 100) < 3 {
+                    *raw = 0;
+                }
+            }
+            let k = d.intrinsics.expect("intrinsics");
+            let mut kf = store(i as u64, &d, &p, 2);
+            kf.view = FreeSpaceView::from_depth(
+                &DepthMap::new(d.width, d.height, d.scale_mm, d.data).with_intrinsics(k),
+                2,
+            );
+            put(&mut kf, &turned(2.5 * i as f64 / 40.0).then(&p));
+            kf
+        })
+        .collect();
+    let sparse_report = check(&sparse_frames, &Settings::default());
+    let sparse_summary = sparse_report.summary();
+    eprintln!("sparse moved summary: {sparse_summary}");
+    assert!(
+        sparse_report.moved
+            && sparse_summary.contains("free space")
+            && sparse_summary.contains("could not be checked")
+            && !sparse_summary.contains("Flat surfaces"),
+        "sparse-view warning dropped or false flat-surface warning on bracket: {sparse_summary}"
     );
 }
