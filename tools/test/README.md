@@ -8,9 +8,11 @@ what the change can break has to run (see `docs/reports/2026-12-25-test-suite.md
 - `time_tests.sh` — times every single test of one compiled libtest program.
 - `test-times-2026-12-25.txt` — raw per-test times of the whole workspace, measured on
   2026-12-24/25 (Linux, 4 CPUs, release build). One line per test:
-  `<test name>\t<seconds>` (3 decimals), or `<test name>\tignored` / `<test name>\tFAILED`.
-  Sorted by test name (`LC_ALL=C sort`). A name can appear once per test program that
-  contains it; the report says which program each name belongs to.
+  `<test name>\t<seconds>` (3 decimals), `<test name>\tignored` (never ran, no duration),
+  or `<test name>\tFAILED:<seconds>` (failed, with its own measured seconds).
+  Sorted by test name (`LC_ALL=C sort`). Test names are unique across all 65 programs
+  (verified), so the name alone identifies a test; the report says which program each
+  name belongs to.
 
 ## How the times were measured
 
@@ -19,27 +21,61 @@ was not used because it runs every test in its own process, which changes how th
 suite behaves (shared temp files, the scanner lock, in-process state). Instead:
 
 1. Build everything once: `cargo test --release --no-run --workspace -j 4`
-   (on an 8 GB machine the heavy `scancraft-splat` targets need `-j 1`, see the report).
-2. For each compiled test program (`target/release/deps/<name>-<hash>`):
+   (on an 8 GB machine a full build can OOM at `-j 4`; `-j 2` worked, see the report).
+2. Enumerate the compiled test programs:
+   `cargo test --release --no-run --workspace --message-format json | jq -r '
+     select(.reason=="compiler-artifact" and .executable != null
+            and .target.test == true and .profile.test == true)
+     | [.target.name, .executable] | @tsv'`
+   (`.profile.test == true` excludes the plain app binary, which is not a test harness.)
+3. For each program, run it the way `cargo test` runs it (working directory = the
+   package root, stdin from /dev/null):
    `tools/test/time_tests.sh TIMES_FILE PROGRAM --skip discovery`
    The script runs the program with `--test-threads=1` and stamps every finished
    `test <name> ... ok` line; the difference between two stamps is that test's
-   wall-clock seconds. Stamping uses a bash `while read` loop with `$EPOCHREALTIME`
-   (fallback: one `date +%s.%N` per line). An awk-based stamper was tried first and
-   rejected: awk buffers pipe input while it also runs `date` via `cmd | getline`,
-   which destroys the timing.
-3. Programs ran one at a time per lane, up to 3 lanes side by side on 4 CPUs, except
+   wall-clock seconds. It writes each line to TIMES_FILE **incrementally, while the
+   program runs** (a killed run keeps the times collected so far), takes stdin from
+   /dev/null itself, and stamps a FAILED test's own seconds as `FAILED:<s>` so a failure
+   is never added to the next test's time. Stamping uses a bash `while read` loop with
+   `$EPOCHREALTIME` (fallback: one `date +%s.%N` per line). An awk-based stamper was
+   tried first and rejected: awk buffers pipe input while it also runs `date` via
+   `cmd | getline`, which destroys the timing. The first test's time includes process
+   start-up (a few ms to ~100 ms). libtest accepts `--exact` only once; pass several
+   test names as positional filters: `PROGRAM --exact name1 name2`.
+4. Programs ran one at a time per lane, up to 3 lanes side by side on 4 CPUs, except
    `scancraft-driver-revopoint`, whose programs always ran alone and sequentially
    (they share the temp-file lock `scancraft-scanner.lock` with each other and with
-   some app tests). The 50 slowest tests were re-measured alone afterwards.
+   some app tests), and the app bin, which ran after them. Two tests affected by a
+   stamping bug (fixed in `time_tests.sh`) were re-measured solo; see the report.
 
 Always pass `--skip discovery` (those tests send network packets) and read the real
-exit code plus the `test result:` line — a pipe hides the exit code, the script
-reports it via `PIPESTATUS`.
+exit code plus the `test result:` line — a pipe hides the exit code; the script
+reports it via `PIPESTATUS` and prints the `test result:` line through.
+
+## Reproducing the report's dependency tables
+
+Crate edges (normal/dev/build) from cargo metadata:
+
+```
+cargo metadata --format-version 1 --no-deps | jq -r '
+  .packages[] as $p | $p.dependencies[]
+  | select(.kind == null or .kind == "dev" or .kind == "build")
+  | [$p.name, .name, (.kind // "normal")] | @tsv' | sort -u
+```
+
+The transitive reverse closure ("change X -> tests of which crates can break") is a
+plain graph reachability over those edges; dev-dependencies are included on purpose.
+App module edges: parse `mod`/`#[path]`/`include!` declarations in
+`apps/scancraft/src/*.rs` for the module tree, then grep `use crate::...` and
+`crate::<module>::` references per file for the edges; count direct reverse fan-in per
+module. The measured per-crate and per-module totals in the report come from grouping
+`test-times-2026-12-25.txt` by program (crate) and by the first `::` segment of the
+test name (app module).
 
 ## Portability
 
 `time_tests.sh` runs in Git Bash on Windows and in Linux: bash + awk + date only,
 no GNU-only tools beyond what Git Bash ships. Keep it LF (`.gitattributes` enforces
 that for `*.sh`); it strips `\r` from the program output, so CRLF-printing Windows
-binaries are handled. Quote paths — they can contain spaces.
+binaries are handled. Quote paths — they can contain spaces. (Written for both;
+only Linux was available to test on, see the report's assumptions.)
