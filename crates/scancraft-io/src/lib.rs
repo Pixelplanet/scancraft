@@ -47,6 +47,10 @@ pub enum IoError {
     /// app's back); saving would lose that change.
     #[error("Conflict: {0}")]
     Conflict(String),
+    /// The folder a save would write into could not be created; the message names the folder and
+    /// the reason in plain words.
+    #[error("{0}")]
+    CannotCreateFolder(String),
 }
 
 fn is_lock_file(path: &std::path::Path) -> bool {

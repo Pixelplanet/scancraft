@@ -1,0 +1,73 @@
+// Tests of the review findings of 2026-12-25 on the save dialog (the "Review fixes" section of
+// docs/reports/2026-12-25-save-dialog.md): saving and quitting. Included into the test module of
+// `app.rs`, whose helpers they use. Every test here failed on the reviewed code.
+
+// ---------------------------------------------------------------- finding 1: the bundle's folder
+
+/// (a) A new project, saved from the card as a bundle into a folder that does not exist yet.
+#[test]
+fn a_new_project_saved_as_a_bundle_into_a_missing_folder() {
+    let dir = temp_dir("review-f1a");
+    let mut app = app();
+    app.prefs.work_root = Some(dir.join("work"));
+    add_fixed_pass(&mut app, 1, table_and_block(), Transform::default());
+    let folder = dir.join("new").join("deeper");
+    let bundle = folder.join("Bracket.scancraftz");
+    app.settings.save_folder = folder.display().to_string();
+    app.settings.save_name = "Bracket".to_string();
+    app.settings.save_bundle = true;
+    app.run_tool(Tool::SaveProject);
+    finish_job(&mut app);
+    assert!(bundle.is_file(), "the bundle is written into the created folder: {}", app.status);
+    assert_eq!(app.project.path.as_deref(), Some(bundle.as_path()), "{}", app.status);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// (b) A bundle tab, Save As… into another folder that does not exist yet.
+#[test]
+fn a_bundle_tab_saved_as_into_a_missing_folder() {
+    let dir = temp_dir("review-f1b");
+    let mut app = app();
+    app.prefs.work_root = Some(dir.join("work"));
+    add_fixed_pass(&mut app, 1, table_and_block(), Transform::default());
+    // First a bundle into a folder that exists, so the tab is a bundle tab.
+    let first = dir.join("first");
+    std::fs::create_dir_all(&first).unwrap();
+    let bundle = first.join("Bracket.scancraftz");
+    app.save_project(bundle.clone());
+    finish_job(&mut app);
+    assert!(bundle.is_file(), "{}", app.status);
+    // Save As… into a folder that does not exist yet.
+    let folder2 = dir.join("other").join("deep");
+    let bundle2 = folder2.join("Bracket.scancraftz");
+    app.settings.save_folder = folder2.display().to_string();
+    app.settings.save_name = "Bracket".to_string();
+    app.settings.save_bundle = true;
+    app.run_tool(Tool::SaveProject);
+    finish_job(&mut app);
+    assert!(bundle2.is_file(), "Save As… writes into the created folder: {}", app.status);
+    assert_eq!(app.project.path.as_deref(), Some(bundle2.as_path()), "{}", app.status);
+    assert!(bundle.is_file(), "the old bundle stays where it was");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A folder that cannot be created says so in plain words, not with an "os error".
+#[test]
+fn a_bundle_folder_that_cannot_be_created_says_so_plainly() {
+    let dir = temp_dir("review-f1c");
+    let mut app = app();
+    app.prefs.work_root = Some(dir.join("work"));
+    add_fixed_pass(&mut app, 1, table_and_block(), Transform::default());
+    // A file where the folder would have to be created.
+    let blocker = dir.join("blocker");
+    std::fs::write(&blocker, b"not a folder").unwrap();
+    app.settings.save_folder = blocker.join("sub").display().to_string();
+    app.settings.save_name = "Bracket".to_string();
+    app.settings.save_bundle = true;
+    app.run_tool(Tool::SaveProject);
+    finish_job(&mut app);
+    assert!(!blocker.join("sub").exists());
+    assert!(app.status.contains("could not be created"), "a plain reason naming the folder: {}", app.status);
+    assert!(!app.status.contains("os error"), "no cryptic os error: {}", app.status);
+    let _ = std::fs::remove_dir_all(&dir);
+}

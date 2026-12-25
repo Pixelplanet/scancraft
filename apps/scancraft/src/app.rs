@@ -22311,4 +22311,10 @@ pub(crate) mod tests {
         use super::*;
         include!("audit_tests.rs");
     }
+
+    /// The review findings of 2026-12-25 on the save dialog (saving and quitting).
+    mod review {
+        use super::*;
+        include!("review_tests.rs");
+    }
 }
