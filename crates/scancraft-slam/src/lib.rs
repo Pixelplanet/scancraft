@@ -23,6 +23,7 @@ pub mod voxel_map;
 use glam::{Quat, Vec3};
 pub use icp::{Icp, IcpConfig, IcpResult};
 use point_to_plane::{align, PlaneTarget};
+use rayon::prelude::*;
 pub use carve::FreeSpaceView;
 use scancraft_core::{BackProjection, DepthMap, EdgeFilter, ImuSample, PinholeIntrinsics, Point3D, PointCloud, Transform};
 pub use surface::{SurfaceFilter, SurfaceModel, SurfaceUpdate, View, VIEW_ROTATION_MM_PER_RAD};
@@ -723,6 +724,13 @@ pub struct Tracker {
     /// rotations of the frames accepted in the last [`TURN_WINDOW_MS`], to refuse a recovery that
     /// turns faster than the platter can. `None` (handheld) leaves recoveries unlimited.
     turn_history: Option<std::collections::VecDeque<(u64, Quat)>>,
+    /// The platter's turn when it was last measured (`recovery.rs`).
+    platter: Option<recovery::Platter>,
+    /// The last frames may be in a wrong place (`recovery.rs`).
+    doubt: Option<recovery::Doubt>,
+    /// How long the capture has been paused since the last accepted frame, and since when it is.
+    paused_ms: u64,
+    pause_from: Option<u64>,
     support_history: std::collections::VecDeque<usize>,
     rebuilding_support: bool,
     /// Median support of the last settled baseline (the history once it held
@@ -805,6 +813,10 @@ impl Tracker {
             locate_attempts: 0,
             fixed_conflict_limit: None,
             turn_history: None,
+            doubt: None,
+            platter: None,
+            paused_ms: 0,
+            pause_from: None,
             support_history: Default::default(),
             rebuilding_support: false,
             support_reference: None,
@@ -924,6 +936,7 @@ impl Tracker {
         // The view the scanner finds itself in now need not look like the ones before: no relative
         // support limit from the earlier session (the absolute floor and the locating gates stay).
         self.clear_support();
+        self.platter = None;
         self.last_accepted = None;
         self.unconfirmed = None;
         self.velocity = Transform::default();
@@ -980,9 +993,23 @@ impl Tracker {
     pub fn set_turntable_turn_limit(&mut self, on: bool) {
         match (on, self.turn_history.is_some()) {
             (true, false) => self.turn_history = Some(Default::default()),
-            (false, true) => self.turn_history = None,
+            (false, true) => {
+                self.turn_history = None;
+                self.platter = None;
+            }
             _ => {}
         }
+    }
+
+    /// The capture was paused between the last frame and the next one: the user may have stopped the
+    /// platter for that time. Only the caller knows, frames that are merely missing look the same.
+    pub fn note_pause(&mut self) {
+        self.pause_from = self.frame_time_ms;
+    }
+
+    /// How long the capture was paused between the last accepted frame and this one, in ms.
+    pub fn paused_ms(&self) -> u64 {
+        self.paused_ms
     }
 
     /// Whether the turntable turn limit refuses `pose` as the recovered pose of this frame.
@@ -1013,6 +1040,12 @@ impl Tracker {
             self.slide_hold_ms = None;
             self.last_accepted = None;
             self.returns = recovery::Returns::default();
+            self.doubt = None;
+            self.platter = None;
+            (self.paused_ms, self.pause_from) = (0, None);
+        }
+        if let Some(from) = self.pause_from.take() {
+            self.paused_ms += device_ms.saturating_sub(from);
         }
         self.frame_time_ms = Some(device_ms);
         self.fusion_frame = self.report_fusion_frames.then_some(frame_index);
@@ -1031,6 +1064,11 @@ impl Tracker {
     /// Set from the pass, even on frames where the estimator has no hint.
     pub fn set_external_tracking(&mut self, external: bool) {
         self.external_tracking = external;
+    }
+
+    /// Whether markers or laser lines place the frames of this pass, not its geometry.
+    pub fn external_tracking(&self) -> bool {
+        self.external_tracking
     }
 
     /// Offline comparison only. Never enabled by live capture.
@@ -1057,6 +1095,7 @@ impl Tracker {
     fn clear_support(&mut self) {
         self.returns = recovery::Returns::default();
         self.recent = recovery::History::default();
+        self.doubt = None;
         self.rebuilding_support = false;
         self.weak_origin = None;
         self.slide_hold_ms = None;
@@ -1170,9 +1209,11 @@ impl Tracker {
                 self.recent.push(self.last_accepted, ms, self.current_pose);
             }
             self.last_accepted = Some((ms, self.current_pose));
+            self.paused_ms = 0;
             if let Some(history) = &mut self.turn_history {
                 history.retain(|&(t, _)| t <= ms && ms - t <= TURN_WINDOW_MS);
                 history.push_back((ms, self.current_pose.rotation));
+                self.platter = recovery::Platter::measured(history, self.config.keyframe_rotation_rad).or(self.platter);
             }
         }
     }
@@ -2024,7 +2065,7 @@ impl Tracker {
             }
         }
 
-        let Some((result, conflict, relocalized, start)) = accepted else {
+        let Some((mut result, mut conflict, relocalized, start)) = accepted else {
             let (inliers, rmse, conflict) = best.map_or((0, f32::INFINITY, 0.0), |(r, c)| (r.inliers, r.rmse_mm, c));
             return self.reject_registration(inliers, rmse, conflict);
         };
@@ -2146,8 +2187,24 @@ impl Tracker {
         if stale_gap {
             self.returns.clear_pending();
         }
-        if settle && !gap && !confirming && !returning && !self.recovery_only {
-            self.returns.record(result.rmse_mm,result.inliers);
+        let ordinary = settle && !gap && !confirming && !returning && !self.recovery_only;
+        if ordinary {
+            if let Some((fit, first)) = self.refuted(&source, &target, &result) {
+                log::info!("frame {:?}: the surface stored since keyframe {first} was in a wrong place", self.frame_time_ms);
+                self.take_back(first);
+                result = fit;
+                conflict = depth.map_or(0.0, |(d, k)| self.visibility_conflict(&result.pose, d, k));
+                self.current_pose = result.pose;
+            } else {
+                let quality = self.quality(&source, &target, &result);
+                if self.returns.out_of_line(&quality) {
+                    self.doubt(target);
+                }
+                self.returns.record(quality);
+            }
+        } else if returning || confirming || stale_gap {
+            // Found again on the whole surface, by stricter rules than these.
+            self.doubt = None;
         }
         let step = compose(&result.pose, &self.current_pose.inverse());
         let confirming = self.unconfirmed.take().is_some() || stale_gap;
@@ -2292,7 +2349,7 @@ impl Tracker {
         guesses.extend(self.hint.map(|h| (h.pose, !(self.colour_pose && h.kind == HintKind::Fixed))));
         guesses.extend(self.locate_origin.map(|p| (p, true)));
         guesses.extend(self.seed_guesses(source, attempts).into_iter().map(|p| (p, true)));
-        match self.locate_step(source, &target, depth, guesses) {
+        match self.locate_step(source, &target, depth, guesses, 1) {
             Located::Lock(r, c) => {
                 self.current_pose = r.pose;
                 self.velocity = Transform::default();
@@ -2409,22 +2466,34 @@ impl Tracker {
             return self.lost_while_locating(0, f32::INFINITY, 0.0);
         }
         // The pose waiting for confirmation and the last pose (stale after a pause: never
-        // evidence on their own), the start the candidate was reached from, a prior hint and a
-        // handful of stored keyframes (another handful on each frame).
-        let mut guesses: Vec<(Transform, bool)> = self.locate_candidate.map(|p| (p, false)).into_iter().collect();
+        // evidence on their own), the start the candidate was reached from, a prior hint and
+        // stored keyframes: by the surface alone all of them, screened with a sample of the frame,
+        // else a handful (another handful on each frame).
+        let mut guesses: Vec<(Transform, bool)> = Vec::new();
+        let mut frames = 1;
+        if self.geometry_motion() {
+            let views = self.view_starts(source);
+            frames = Self::screening_frames(views.len());
+            guesses.extend(self.screen(source, target, depth, &views, self.locate_attempts).into_iter().map(|p| (p, true)));
+            let beside: Vec<Transform> = [self.locate_candidate, Some(self.current_pose)]
+                .into_iter()
+                .flatten()
+                .filter(|p| !guesses.iter().any(|(g, _)| self.same_fit(g, p)))
+                .collect();
+            guesses.extend(beside.into_iter().map(|p| (p, false)));
+        } else {
+            guesses.extend(self.locate_candidate.map(|p| (p, false)));
+        }
         if let Some(PoseHint { pose, kind: HintKind::Prior }) = self.hint {
             guesses.push((pose, true));
         }
-        guesses.extend(self.locate_origin.map(|p| (p, true)));
-        guesses.push((self.current_pose, false));
-        guesses.extend(self.keyframe_guesses(source, self.locate_attempts).into_iter().map(|p| (p, true)));
-        self.locate_attempts += 1;
-        if self.geometry_motion() {
-            // Include the extremes even if several similar keyframes
-            // in the first group occupy all the rotating start slots.
-            guesses.extend(self.relocalization_guesses(source).into_iter().map(|(p,_,_)|(p,true)));
+        if !self.geometry_motion() {
+            guesses.extend(self.locate_origin.map(|p| (p, true)));
+            guesses.push((self.current_pose, false));
+            guesses.extend(self.keyframe_guesses(source, self.locate_attempts).into_iter().map(|p| (p, true)));
         }
-        let (r, c) = match self.locate_step(source, target, depth, guesses) {
+        self.locate_attempts += 1;
+        let (r, c) = match self.locate_step(source, target, depth, guesses, frames) {
             Located::Lock(r, c) => (r, c),
             Located::Candidate(r, c) => {
                 self.current_pose = r.pose;
@@ -2462,7 +2531,7 @@ impl Tracker {
     /// flat face or a turn about a revolved part's axis by itself (2026-12-10 review). Without a
     /// lock the best acceptable fit becomes the candidate. Updates `locate_candidate` /
     /// `locate_origin`.
-    fn locate_step(&mut self, source: &[(Vec3, Vec3)], target: &PlaneTarget, depth: Option<(&DepthMap, PinholeIntrinsics)>, guesses: Vec<(Transform, bool)>) -> Located {
+    fn locate_step(&mut self, source: &[(Vec3, Vec3)], target: &PlaneTarget, depth: Option<(&DepthMap, PinholeIntrinsics)>, guesses: Vec<(Transform, bool)>, frames: usize) -> Located {
         let candidate = self.locate_candidate;
         let better = |r: &point_to_plane::AlignResult, a: &point_to_plane::AlignResult| r.inliers > a.inliers || (r.inliers == a.inliers && r.rmse_mm < a.rmse_mm);
         let mut best: Option<(point_to_plane::AlignResult, f32)> = None;
@@ -2478,8 +2547,11 @@ impl Tracker {
         let first_known = guesses.len();
         guesses.extend(known.iter().map(|p| (p.last, false)));
         let locate_fit = if geometry { point_to_plane::settled } else { align };
-        for (i, (guess, independent)) in guesses.into_iter().enumerate() {
-            let r = locate_fit(source, target, guess, &self.config.gates_mm, self.config.iterations_per_gate);
+        let fits: Vec<_> = guesses
+            .par_iter()
+            .map(|(guess, _)| locate_fit(source, target, *guess, &self.config.gates_mm, self.config.iterations_per_gate))
+            .collect();
+        for (i, ((guess, independent), r)) in guesses.into_iter().zip(fits).enumerate() {
             let c = depth.map_or(0.0, |(d, k)| self.visibility_conflict(&r.pose, d, k));
             if r.inliers >= self.registration_limit
                 && r.inlier_ratio >= self.config.relocalize_min_inlier_ratio.max(self.config.min_inlier_ratio)
@@ -2506,22 +2578,32 @@ impl Tracker {
             }
         }
         if geometry {
-            found.sort_by(|a, b| b.score.total_cmp(&a.score));
-            let mut distinct: Vec<recovery::Fit> = Vec::new();
-            for fit in found {
-                if distinct.len() < 3 && !distinct.iter().any(|f| self.same_fit(&f.result.pose, &fit.result.pose)) {
-                    distinct.push(fit);
+            // Compared, and taken, at the best fit of each place, not where the first one stopped.
+            let gate = self.config.gates_mm.last().copied().unwrap_or(1.0);
+            let mut distinct = self.distinct(found, 3);
+            for fit in &mut distinct {
+                let result = self.beside(source, target, fit.result, point_to_plane::huber_scale(gate) as f32);
+                let conflict = depth.map_or(0.0, |(d, k)| self.visibility_conflict(&result.pose, d, k));
+                if conflict <= self.config.relocalize_max_visibility_conflict.min(self.config.max_visibility_conflict) && self.colour_consistent(&result.pose) {
+                    let inlier_ratio = point_to_plane::agreement(source, target, &result.pose, gate);
+                    let score = recovery::evidence(&point_to_plane::AlignResult { inlier_ratio, ..result }, conflict, self.config.max_rmse_mm);
+                    *fit = recovery::Fit { result, conflict, score };
                 }
             }
+            let distinct = self.distinct(distinct, 3);
             let known = known.into_iter().zip(refuted).collect();
             self.returns.located = self.follow_places(known, &distinct, recovery::clear_margin(source.len()));
             if recovery::contended(&self.returns.located) {
                 self.last_fit.loss_reason = Some("ambiguous");
                 confirming = None;
             }
-            // Only the best place can be confirmed, not a weaker one that is merely watched.
-            let first = self.returns.located.first().map(|p| p.last);
-            confirming = confirming.filter(|(r, _)| first.is_some_and(|p| self.same_fit(&p, &r.pose)));
+            self.returns.searched = self.frame_time_ms;
+            // Only the best place can be confirmed, not a weaker one that is merely watched, and
+            // only once every stored view has been tried.
+            let first = self.returns.located.first().filter(|p| p.frames >= frames).map(|p| p.last);
+            confirming = confirming
+                .filter(|(r, _)| first.is_some_and(|p| self.same_fit(&p, &r.pose)))
+                .map(|(r, c)| distinct.first().map_or((r, c), |f| (f.result, f.conflict)));
         }
         if let Some((r, c)) = confirming {
             self.locate_candidate = None;
@@ -2540,6 +2622,31 @@ impl Tracker {
         self.locate_candidate = None;
         self.locate_origin = None;
         Located::Nothing(best)
+    }
+
+    /// A start at every stored view that the coarsest gate does not reach from another one, each
+    /// placed by matching the frame's centroid to the keyframe's.
+    fn view_starts(&self, source: &[(Vec3, Vec3)]) -> Vec<Transform> {
+        let reach = self.config.gates_mm.first().copied().unwrap_or_default();
+        let mut spread: Vec<&Keyframe> = Vec::new();
+        for kf in self.keyframes.iter().filter(|k| !k.discarded && k.keyframe) {
+            let near = |c: &&Keyframe| {
+                c.pose.translation.distance(kf.pose.translation) < reach
+                    && c.pose.rotation.angle_between(kf.pose.rotation) < 2.0 * self.config.slow_rotation_rad
+            };
+            if !spread.iter().any(near) {
+                spread.push(kf);
+            }
+        }
+        let centroid = source.iter().map(|(p, _)| *p).sum::<Vec3>() / source.len().max(1) as f32;
+        spread
+            .into_iter()
+            .map(|kf| {
+                let rotation = kf.pose.rotation;
+                let translation = kf.pose.transform_point3(kf.centroid) - rotation * centroid;
+                Transform { rotation, translation, scale: Vec3::ONE }
+            })
+            .collect()
     }
 
     /// Starting poses from the stored keyframes for a frame located from nowhere: the first
@@ -2957,6 +3064,9 @@ fn compose(a: &Transform, b: &Transform) -> Transform {
 pub(crate) fn surfel_point(s: &Surfel) -> Point3D {
     Point3D::new(s.position.to_array()).with_normal(s.normal.to_array()).with_color(scancraft_core::ColorRgba::GRAY)
 }
+
+#[cfg(test)]
+mod return_tests;
 
 #[cfg(test)]
 mod tests {
@@ -3464,7 +3574,7 @@ mod tests {
 
 
     /// The depth image a scanner at `pose` takes of `scene`: the nearest point in every pixel.
-    fn depth_of(scene: &[(Vec3, Vec3)], pose: &Transform) -> DepthMap {
+    pub(crate) fn depth_of(scene: &[(Vec3, Vec3)], pose: &Transform) -> DepthMap {
         let mut depth = wall_depth(false);
         depth.data.fill(0);
         let (k, inv) = (depth.intrinsics.unwrap(), pose.inverse());
@@ -5202,7 +5312,7 @@ mod tests {
         pts
     }
 
-    fn at_x(x: f32) -> Transform {
+    pub(crate) fn at_x(x: f32) -> Transform {
         Transform::from_translation(Vec3::X * x)
     }
 

@@ -1,0 +1,638 @@
+//! Passes that lose their place and find it again, on simple shapes: what a user does between two
+//! frames (pauses, stops the platter, takes a thing away) must not cost the pass, and no side of a
+//! part may be taken for another one.
+use super::tests::{at_x, depth_of};
+use super::*;
+
+type Surface = Vec<(Vec3, Vec3)>;
+
+const CENTRE: Vec3 = Vec3::new(0., 250., 0.);
+
+/// What a scanner at `pose` sees of `scene`: the sides towards it in a 90 mm wide window.
+fn view(scene: &[(Vec3, Vec3)], pose: &Transform, seed: u64, noise: f32) -> (PointCloud, DepthMap) {
+    let inv = pose.inverse();
+    let mut s = (seed as u32).wrapping_mul(2654435761).max(1);
+    let mut cloud = PointCloud::new();
+    let mut seen = Vec::new();
+    for &(p, n) in scene {
+        let (q, m) = (inv.transform_point3(p), inv.rotation * n);
+        if m.dot(q) >= 0. {
+            continue;
+        }
+        if q.x.abs() < 45. && q.z.abs() < 45. {
+            seen.push((p, n));
+            s ^= s << 13;
+            s ^= s >> 17;
+            s ^= s << 5;
+            let q = q + Vec3::Y * (s as f32 / u32::MAX as f32 - 0.5) * 2. * noise;
+            cloud.push(Point3D::new(q.to_array()).with_normal(m.to_array()));
+        }
+    }
+    let depth = depth_of(&seen, pose);
+    (cloud, depth)
+}
+
+struct Pass {
+    tracker: Tracker,
+    /// The pose of the first frame is the origin of the pass.
+    first: Option<Transform>,
+    frame: u64,
+    /// Whether the last frame was found again and waits for another one.
+    relocalized: bool,
+}
+
+impl Pass {
+    fn new(turntable: bool) -> Self {
+        let mut tracker = Tracker::new();
+        tracker.set_turntable_turn_limit(turntable);
+        Self { tracker, first: None, frame: 0, relocalized: false }
+    }
+
+    /// Shows one frame. The error of its pose (mm, degrees) if it was placed.
+    fn see(&mut self, ms: u64, scene: &[(Vec3, Vec3)], pose: &Transform) -> Option<(f32, f32)> {
+        let (cloud, depth) = view(scene, pose, self.frame + 1, 0.1);
+        self.frame += 1;
+        self.tracker.set_frame_context(self.frame, ms, false);
+        let turntable = self.tracker.turn_history.is_some();
+        let status = if turntable && self.tracker.lost_frames() > 0 {
+            self.tracker.register_recovery(&cloud, Some(&depth), None)
+        } else {
+            self.tracker.register_with(&cloud, Some(&depth), None)
+        };
+        self.relocalized = status.relocalized;
+        let first = *self.first.get_or_insert(*pose);
+        let truth = compose(&first.inverse(), pose);
+        let found = status.current_pose;
+        (status.state != TrackingState::Lost).then(|| {
+            let turned = found.rotation.angle_between(truth.rotation).to_degrees();
+            (found.translation.distance(truth.translation), turned)
+        })
+    }
+
+    /// Tracks along `path` from `from` to `to`, a frame every 50 ms.
+    fn track(&mut self, scene: &[(Vec3, Vec3)], from: u64, to: u64, path: impl Fn(u64) -> Transform) {
+        for ms in (from..to).step_by(50) {
+            let error = self.see(ms, scene, &path(ms));
+            assert!(error.is_some_and(|(mm, deg)| mm < 5. && deg < 2.), "at {ms} ms: {error:?} {}", self.reason());
+        }
+    }
+
+    /// The first of `frames` frames, `dt` ms apart, that is placed, and its error.
+    fn found(&mut self, scene: &[(Vec3, Vec3)], from: u64, dt: u64, frames: u64, path: impl Fn(u64) -> Transform) -> Option<(u64, f32, f32)> {
+        (0..frames).find_map(|i| {
+            let ms = from + i * dt;
+            self.see(ms, scene, &path(ms)).map(|(mm, deg)| (i, mm, deg))
+        })
+    }
+
+    fn reason(&self) -> &'static str {
+        self.tracker.last_fit().loss_reason.unwrap_or_default()
+    }
+}
+
+/// A surface y = 250 - h(x, z), 360 mm long and 150 mm high, seen from -Y.
+fn plate(h: impl Fn(f32, f32) -> f32) -> Surface {
+    let mut points = Vec::new();
+    for i in -130..230 {
+        for j in -75..75 {
+            let (x, z) = (i as f32, j as f32);
+            let dx = (h(x + 0.1, z) - h(x - 0.1, z)) / 0.2;
+            let dz = (h(x, z + 0.1) - h(x, z - 0.1)) / 0.2;
+            points.push((Vec3::new(x, 250. - h(x, z), z), Vec3::new(-dx, -1., -dz).normalize()));
+        }
+    }
+    points
+}
+
+/// Deterministic value in 0..1.
+fn scattered(i: u32) -> f32 {
+    let mut s = i.wrapping_mul(747796405).wrapping_add(2891336453);
+    s ^= s >> 15;
+    s = s.wrapping_mul(277803737);
+    s ^= s >> 17;
+    (s % 10007) as f32 / 10007.
+}
+
+/// Raised letters: soft-edged boxes of height `mm`, irregularly placed.
+fn relief(mm: f32) -> impl Fn(f32, f32) -> f32 {
+    let boxes: Vec<[f32; 4]> = (0..70)
+        .map(|i| [-120. + 340. * scattered(4 * i), -70. + 140. * scattered(4 * i + 1), 3. + 7. * scattered(4 * i + 2), 3. + 7. * scattered(4 * i + 3)])
+        .collect();
+    move |x, z| {
+        let inside = |b: &[f32; 4]| 0.5 - ((x - b[0]).abs() - b[2]).max((z - b[1]).abs() - b[3]) / 2.;
+        mm * boxes.iter().map(inside).fold(0f32, f32::max).min(1.)
+    }
+}
+
+/// The plate bent about an axis along Z behind it.
+fn bent(plate: &Surface, radius: f32) -> Surface {
+    plate
+        .iter()
+        .map(|&(p, n)| {
+            let turn = Quat::from_rotation_z(p.x / radius);
+            (Vec3::new(0., 250. + radius, p.z) + turn * Vec3::new(0., p.y - 250. - radius, 0.), turn * n)
+        })
+        .collect()
+}
+
+/// A table with blocks: their corner (x, z), size (x, z) and height. The sides are drafted, so that
+/// the scanner sees them.
+fn table(blocks: Vec<[f32; 5]>) -> impl Fn(f32, f32) -> f32 {
+    move |x, z| {
+        let height = |b: &[f32; 5]| {
+            let inside = (x - b[0]).min(b[0] + b[2] - x).min(z - b[1]).min(b[1] + b[3] - z);
+            b[4].min(5. * (inside + 1.)).max(0.)
+        };
+        blocks.iter().map(height).fold(0f32, f32::max)
+    }
+}
+
+/// A table with three blocks and, if `piece` is not 0, one more of that width.
+fn desk(piece: f32) -> Surface {
+    let mut blocks = vec![[40., -20., 32., 45., 28.], [82., -5., 18., 25., 16.], [60., 30., 25., 8., 12.]];
+    if piece > 0. {
+        blocks.push([30., -40., piece, 14., 14.]);
+    }
+    plate(table(blocks))
+}
+
+/// An upright post, 65 mm high, whose section is given by its radius over the angle.
+fn post(radius: impl Fn(f32) -> f32) -> Surface {
+    let mut points = Vec::new();
+    for i in 0..360 {
+        let a = (i as f32).to_radians();
+        let (r, dr) = (radius(a), (radius(a + 0.01) - radius(a - 0.01)) / 0.02);
+        let out = Vec3::new(a.cos(), a.sin(), 0.);
+        let normal = (out * r - Vec3::new(-a.sin(), a.cos(), 0.) * dr).normalize();
+        for j in -40..=40 {
+            let z = 0.8 * j as f32;
+            let swell = 1. + 0.08 * (z * 0.12).sin();
+            let slope = -r * 0.08 * 0.12 * (z * 0.12).cos();
+            points.push((CENTRE + Vec3::Z * z + out * r * swell, (normal + Vec3::Z * slope).normalize()));
+        }
+    }
+    points
+}
+
+/// Turned by half this post looks the same.
+fn twin(a: f32) -> f32 {
+    32. + 7. * (2. * a).cos() + 2.5 * (4. * a + 0.7).sin()
+}
+
+/// No two sides of this one are alike.
+fn uneven(a: f32) -> f32 {
+    twin(a) + 5. * (a - 1.).cos() + 3. * (3. * a).sin()
+}
+
+/// The scanner's pose on a platter turned by `deg`.
+fn turned(deg: f32) -> Transform {
+    let rotation = Quat::from_rotation_z(deg.to_radians());
+    Transform { rotation, translation: CENTRE - rotation * CENTRE, scale: Vec3::ONE }
+}
+
+/// 10 degrees a second.
+fn turning(ms: u64) -> Transform {
+    turned(0.01 * ms as f32)
+}
+
+/// A frame of a plate with raised letters has no 50 points 4 mm off its plane. That alone must not
+/// keep the pass lost, neither where it was nor further along.
+#[test]
+fn a_flat_part_with_a_low_relief_comes_back() {
+    let flat = plate(relief(3.));
+    for (what, scene) in [("plate", flat.clone()), ("panel", bent(&flat, 600.))] {
+        for away in [0f32, -40.] {
+            if what == "panel" && away != 0. {
+                continue;
+            }
+            let mut pass = Pass::new(false);
+            let path = |ms: u64| at_x(ms.min(1950) as f32 * 0.03);
+            pass.track(&scene, 0, 2000, path);
+            let found = pass.found(&scene, 7000, 50, 5, |ms| at_x(path(ms).translation.x + away));
+            assert!(found.is_some_and(|(_, mm, deg)| mm < 1. && deg < 1.), "{what}, {away} mm away: {found:?} {}", pass.reason());
+        }
+    }
+}
+
+/// Letters 3 mm high lie within reach of a bare table too. They are explained where the pass has
+/// them, not there.
+#[test]
+fn a_low_relief_is_not_explained_by_a_bare_surface() {
+    let seen = |scene: &Surface| -> Surface {
+        let (cloud, _) = view(scene, &at_x(20.), 1, 0.1);
+        cloud.points.iter().map(|p| (Vec3::from(p.position), Vec3::from(p.normal))).collect()
+    };
+    let source = seen(&plate(relief(3.)));
+    let bare = plate(|_, _| 0.);
+    let off = recovery::off_plane(&source, 4., 0.4);
+    assert!(off.enough());
+    for (scene, there) in [(plate(relief(3.)), true), (bare.clone(), false)] {
+        // Not one height everywhere: the search tree cannot split that.
+        let rough = |(i, p): (usize, &(Vec3, Vec3))| p.0 + Vec3::ONE * 0.05 * scattered(i as u32);
+        let target = PlaneTarget::new(scene.iter().enumerate().map(rough).collect(), scene.iter().map(|p| p.1).collect());
+        // Also between the table and the letters: near enough to both for the gate.
+        for lift in if there { [0., 0.2] } else { [0., 1.4] } {
+            let pose = Transform::from_translation(Vec3::new(20., lift, 0.));
+            let share = off.share(&target, &pose, 2.);
+            assert_eq!(share >= recovery::OFF_PLANE_SHARE, there, "{lift} mm: {share}");
+        }
+    }
+    assert!(!recovery::off_plane(&seen(&bare), 4., 0.4).enough(), "a bare table says nothing");
+}
+
+/// A piece of 14 mm is taken away or put down during a pause. The rest of the view still says where
+/// the scanner is.
+#[test]
+fn a_small_change_during_a_pause_does_not_keep_the_pass_lost() {
+    for (before, after) in [(desk(20.), desk(0.)), (desk(0.), desk(20.))] {
+        let mut pass = Pass::new(false);
+        let path = |ms: u64| at_x(30. + ms.min(1950) as f32 * 0.02);
+        pass.track(&before, 0, 2000, path);
+        let found = pass.found(&after, 7000, 50, 5, path);
+        assert!(found.is_some_and(|(_, mm, deg)| mm < 1. && deg < 1.), "{found:?} {}", pass.reason());
+    }
+}
+
+/// The platter stops while the pass is lost and starts again later. A pass that has seen every
+/// side comes back wherever the part is now.
+#[test]
+fn a_pass_that_knows_every_side_does_not_need_the_platters_rate() {
+    let scene = post(uneven);
+    for (gap, rate) in [(12_000u64, 0.01f32), (12_000, 0.), (25_000, 0.005)] {
+        let mut pass = Pass::new(true);
+        pass.track(&scene, 0, 36_500, turning);
+        let path = |ms: u64| turned(364.5 + (ms - 36_450 - gap) as f32 * rate);
+        let found = pass.found(&scene, 36_450 + gap, 50, 20, path);
+        assert!(found.is_some_and(|(_, mm, deg)| mm < 5. && deg < 1.), "{gap} ms, {rate}: {found:?} {}", pass.reason());
+        assert!(found.is_some_and(|(i, ..)| i > 3), "{found:?}: the places at the platter's rate come first");
+    }
+}
+
+/// Paused after three seconds, with the platter stopped for that time (or not). The pass knows a
+/// few sides only, but it was told of the pause.
+#[test]
+fn a_platter_stopped_with_the_capture_goes_on_with_it() {
+    let scene = post(twin);
+    for (paused, stopped) in [(12_000u64, 12_000u64), (12_000, 11_000), (12_000, 0), (20_000, 20_000)] {
+        for told in [true, false] {
+            let mut pass = Pass::new(true);
+            pass.track(&scene, 0, 3000, turning);
+            if told {
+                pass.tracker.note_pause();
+            }
+            let path = |ms: u64| turning(ms - stopped);
+            let found = pass.found(&scene, 3000 + paused, 50, 20, path);
+            assert!(found.is_none_or(|(_, mm, deg)| mm < 5. && deg < 1.), "{paused} ms, stopped for {stopped}, told {told}: {found:?}");
+            // 120 degrees on, the pass has not seen the side in view.
+            assert_eq!(found.is_some(), told && stopped > 0, "{paused} ms, stopped for {stopped}, told {told}: {}", pass.reason());
+        }
+    }
+}
+
+/// Lost again a third of a second after a return from a loss of four seconds: the new frames do not
+/// tell the platter's rate yet. The side in view is one the pass does not know, and it looks like
+/// one that it does.
+#[test]
+fn the_platters_rate_outlives_a_loss() {
+    let scene = post(twin);
+    let path = |ms: u64| turned(0.004 * ms as f32);
+    let mut pass = Pass::new(true);
+    pass.track(&scene, 0, 6000, path);
+    let back = pass.found(&scene, 10_000, 50, 4, path);
+    assert!(back.is_some_and(|(_, _, deg)| deg < 2.), "{back:?} {}", pass.reason());
+    pass.track(&scene, 10_200, 10_500, path);
+    let found = pass.found(&scene, 50_000, 50, 40, path);
+    assert!(found.is_none(), "{found:?}");
+    assert_eq!(pass.reason(), "turn", "the log says what kept the pass lost");
+}
+
+/// A slow PC: less than one frame a second.
+#[test]
+fn slow_frames_find_the_place_too() {
+    let scene = desk(0.);
+    for dt in [600u64, 1100, 1500] {
+        let mut pass = Pass::new(false);
+        let path = |ms: u64| at_x(30. + ms as f32 * 0.002);
+        for i in 0..12 {
+            assert!(pass.see(i * dt, &scene, &path(i * dt)).is_some());
+        }
+        let found = pass.found(&scene, 11 * dt + 5000, dt, 4, path);
+        assert!(found.is_some_and(|(_, mm, _)| mm < 1.), "{dt} ms a frame: {found:?} {}", pass.reason());
+    }
+}
+
+/// Continue Pass starts from every stored view before it takes a place: a part with two like sides
+/// stays open however it is held, one without them locks at once.
+#[test]
+fn continue_pass_looks_at_every_side_first() {
+    for (alike, scene) in [(true, post(twin)), (false, post(uneven))] {
+        let mut pass = Pass::new(false);
+        pass.track(&scene, 0, 37_000, turning);
+        let data: Vec<_> = pass.tracker.keyframes().iter().map(|k| k.to_data()).collect();
+        for side in [0f32, 90., 100., 200., 260., 340.] {
+            let keyframes = data.iter().cloned().map(Keyframe::from_data).collect();
+            let mut again = Pass::new(false);
+            again.tracker = Tracker::from_keyframes(TrackerConfig::default(), keyframes);
+            again.first = Some(turned(0.));
+            again.frame = 1000;
+            assert!(again.tracker.begin_locating());
+            let found = again.found(&scene, 60_000, 50, 8, |ms| turned(side - (ms - 60_000) as f32 * 0.002));
+            if alike {
+                assert!(found.is_none(), "{side}: {found:?}");
+                assert_eq!(again.reason(), "ambiguous");
+            } else {
+                assert!(found.is_some_and(|(i, mm, deg)| i < 3 && mm < 5. && deg < 1.), "{side}: {found:?} {}", again.reason());
+            }
+        }
+    }
+}
+
+/// An almost round jar: a frame started a few degrees off stops there, because hardly anything pulls
+/// it round.
+#[test]
+fn a_better_place_beside_the_first_fit_is_found() {
+    let scene = post(|a| 32. + 0.35 * (3. * a).sin() + 0.25 * (7. * a).cos());
+    let target = PlaneTarget::new(scene.iter().map(|p| p.0).collect(), scene.iter().map(|p| p.1).collect());
+    let tracker = Tracker::new();
+    let (mut stopped, mut left) = (0f32, 0f32);
+    for side in [0f32, 50., 130., 210., 300.] {
+        let (cloud, _) = view(&scene, &turned(side), 7, 0.15);
+        let oriented = cloud.points.iter().map(|p| (Vec3::from(p.position), Vec3::from(p.normal)));
+        let source: Vec<_> = VoxelMap::from_points(2.5, oriented).surfels().iter().map(|s| (s.position, s.normal)).collect();
+        for off in [-6f32, 6.] {
+            let config = &tracker.config;
+            let fit = point_to_plane::settled(&source, &target, turned(side + off), &config.gates_mm, config.iterations_per_gate);
+            let error = |pose: &Transform| pose.rotation.angle_between(turned(side).rotation).to_degrees();
+            stopped = stopped.max(error(&fit.pose));
+            left = left.max(error(&tracker.beside(&source, &target, fit, 0.5).pose));
+        }
+    }
+    assert!(stopped > 3., "the plain fit is off by up to {stopped} degrees, so the case tests nothing");
+    assert!(left < 1., "{left} degrees off, {stopped} before");
+}
+
+/// Four fast frames, each smeared over the turn it was taken in, are placed far off, and what they
+/// store pulls the next ones there. The surface from before them takes the pass back.
+#[test]
+fn a_sudden_fast_turn_does_not_leave_its_surface_behind() {
+    let scene = post(|a| 32. + 0.7 * (3. * a).sin() + 0.5 * (7. * a).cos() + 0.5 * (a - 1.).cos());
+    let angle = |i: i32| i as f32 * 0.7 + (i - 29).clamp(0, 4) as f32 * 9.;
+    let mut pass = Pass::new(false);
+    let mut fast = Vec::new();
+    for i in 0..60 {
+        let (from, to) = (angle(i - 1), angle(i));
+        let (mut cloud, depth) = view(&scene, &turned(to), i as u64 + 1, 0.1);
+        if to - from > 2. {
+            // Every column of the image is taken a little later than the one before.
+            cloud = PointCloud::new();
+            for k in 0..9 {
+                let then = turned(from + (to - from) * (8.5 - k as f32) / 9.);
+                let column = |p: &&Point3D| ((p.position[0] + 45.) / 10.).floor() as i32 == k;
+                view(&scene, &then, 9 + k as u64, 0.1).0.points.iter().filter(column).for_each(|p| cloud.push(*p));
+            }
+        }
+        pass.tracker.set_frame_context(i as u64, 50 * i as u64, false);
+        let status = pass.tracker.register_with(&cloud, Some(&depth), None);
+        assert_ne!(status.state, TrackingState::Lost, "frame {i}");
+        let truth = compose(&turned(angle(0)).inverse(), &turned(to));
+        let off = status.current_pose.rotation.angle_between(truth.rotation).to_degrees();
+        if (30..34).contains(&i) {
+            fast.extend(status.keyframe);
+            assert!(off > 5., "frame {i} is only {off} degrees off: the case tests nothing");
+        }
+        assert!(i < 36 || off < 3., "frame {i}: {off} degrees off");
+        assert!(i < 20 || pass.tracker.support_history.len() >= MIN_SUPPORT_HISTORY, "what the pass knew before them stays");
+    }
+    let gone: Vec<u64> = pass.tracker.keyframes().iter().filter(|k| k.discarded).map(|k| k.id).collect();
+    assert_eq!(fast.len(), 4);
+    assert!(fast.iter().all(|id| gone.contains(id)) && gone.len() <= 7, "stored by the fast frames: {fast:?}, discarded: {gone:?}");
+}
+
+/// After five seconds the scanner sees a desk like the one of the pass, but without its big block,
+/// or with one that was not there when the pass looked at that place. It is another desk.
+#[test]
+fn a_place_that_the_depth_contradicts_is_refused() {
+    let block = |there: bool| {
+        let mut blocks = vec![[30., -30., 20., 20., 12.], [52., 10., 10., 24., 18.], [20., 14., 14., 12., 9.]];
+        if there {
+            blocks.push([64., -40., 26., 40., 30.]);
+        }
+        plate(table(blocks))
+    };
+    for (before, after) in [(block(true), block(false)), (block(false), block(true))] {
+        let mut pass = Pass::new(false);
+        let path = |ms: u64| at_x(35. + ms.min(1950) as f32 * 0.01);
+        pass.track(&before, 0, 2000, path);
+        let same = pass.found(&before, 7000, 50, 3, path);
+        assert!(same.is_some_and(|(_, mm, _)| mm < 1.), "the same desk: {same:?} {}", pass.reason());
+        let other = pass.found(&after, 14_000, 50, 8, path);
+        assert!(other.is_none(), "{other:?}");
+    }
+}
+
+/// A return far from the last pose needs about the support that the pass had. A strip of the view can
+/// look like many things.
+#[test]
+fn a_strip_of_the_view_is_no_far_return() {
+    let scene = plate(ground);
+    let mut pass = Pass::new(false);
+    pass.track(&scene, 0, 4000, |ms| at_x(ms as f32 * 0.03));
+    let there = at_x(20.);
+    let (whole, depth) = view(&scene, &there, 5, 0.1);
+    let mut strip = PointCloud::new();
+    whole.points.iter().filter(|p| p.position[2].abs() < 11.).for_each(|p| strip.push(*p));
+    for (cloud, back) in [(&strip, false), (&whole, true)] {
+        let mut state = TrackingState::Lost;
+        for i in 0..4 {
+            let ms = if back { 12_000 } else { 9000 } + 50 * i;
+            pass.tracker.set_frame_context(ms, ms, false);
+            state = pass.tracker.register_with(cloud, Some(&depth), None).state;
+            if state != TrackingState::Lost {
+                break;
+            }
+        }
+        assert_eq!(state != TrackingState::Lost, back, "{}", pass.reason());
+        assert!(back || pass.reason() == "support", "{}", pass.reason());
+    }
+}
+
+/// A platter stopped by hand; the two sides of the part differ by a millimetre or two, or by a tenth.
+/// Compared with what the pass's own frames fit like both are a lot.
+#[test]
+fn nearly_like_sides_are_told_apart_by_the_passs_own_residual() {
+    for mm in [0.8, 0.1] {
+        let scene = post(|a| twin(a) + mm * (a - 1.).cos());
+        let mut pass = Pass::new(true);
+        pass.track(&scene, 0, 36_500, turning);
+        let found = pass.found(&scene, 48_000, 50, 20, |_| turned(30.));
+        assert!(found.is_some_and(|(_, mm, deg)| mm < 5. && deg < 1.), "{mm} mm: {found:?} {}", pass.reason());
+    }
+}
+
+/// Where a second start is needed: the scanner stops from one frame to the next, and the pattern
+/// repeats at less than twice the step.
+#[test]
+fn a_sudden_stop_does_not_carry_the_motion_on() {
+    let wave = std::f32::consts::TAU / 34.;
+    let scene = plate(|x, z| 3. * (wave * x).sin() + 0.6 * (0.05 * x + 0.02 * z).sin() + 2. * (0.09 * z).sin());
+    let mut pass = Pass::new(false);
+    // One millimetre more on every frame, up to 23.
+    let path = |ms: u64| at_x(-85. + (ms / 50 * (ms / 50 + 1) / 2) as f32);
+    pass.track(&scene, 0, 1200, path);
+    for i in 0..5 {
+        let error = pass.see(1200 + 50 * i, &scene, &path(1150));
+        assert!(error.is_some_and(|(mm, _)| mm < 2.), "frame {i}: {error:?} {}", pass.reason());
+    }
+}
+
+/// The table of the pass, and after a loss one with something else on it. The table alone fits, and
+/// that thing would stand just outside of what the pass has seen: nothing contradicts the place.
+#[test]
+fn a_table_does_not_say_where_on_it_the_scanner_is() {
+    let known = plate(table(vec![[-25., -30., 25., 35., 18.], [8., 0., 22., 30., 26.], [15., -35., 23., 17., 12.]]));
+    let other = plate(|x, z| (45. + 4. * (0.2 * x).sin() + 3. * (0.15 * z).cos()).min(50. * (x - 20.)).max(0.));
+    for (away, speed) in [(3000u64, 0.025f32), (700, 0.11)] {
+        // To the right and back, and lost on the way to the right again.
+        let path = |ms: u64| {
+            let there = 60. - (ms as f32 - 1200.).abs() * 0.05;
+            at_x(if ms < 2400 { there } else { (ms - 2400) as f32 * speed })
+        };
+        let until = 2400 + ((15. / speed) as u64).next_multiple_of(50);
+        let mut pass = Pass::new(false);
+        pass.track(&known, 0, until, path);
+        // Nothing in reach.
+        let far = plate(|x, _| x - 150.);
+        assert!(pass.see(until, &far, &at_x(0.)).is_none());
+        let found = pass.found(&other, until + away, 50, 10, |_| at_x(0.));
+        assert!(found.is_none(), "{away} ms: at {:?}, {found:?}", pass.tracker.current_pose.translation);
+        let found = pass.found(&known, until + away + 3000, 50, 4, |_| at_x(20.));
+        assert!(found.is_some_and(|(_, mm, _)| mm < 2.), "{away} ms: {found:?} {}", pass.reason());
+    }
+}
+
+/// Back 80 mm from where the pass was lost, half beyond what it has seen. The table fits much better
+/// in a dozen other places, but only what stands on it tells where the scanner is.
+#[test]
+fn the_table_does_not_hide_the_place_of_what_stands_on_it() {
+    let blocks = table(vec![[-88., -30., 16., 35., 14.], [-68., 0., 11., 30., 10.]]);
+    let scene = plate(|x, z| {
+        let pin = |i: i32| {
+            let at = Vec3::new(-52. + 21. * i as f32, 0., 32. * (2.4 * i as f32).sin());
+            (24. - 4. * Vec3::new(x, 0., z).distance(at)).clamp(0., 12.)
+        };
+        (0..14).map(pin).fold(blocks(x, z), f32::max)
+    });
+    let mut pass = Pass::new(false);
+    let path = |ms: u64| at_x(94. - (ms as f32 - 4800.).abs() * 0.03);
+    pass.track(&scene, 0, 7600, path);
+    let found = pass.found(&scene, 7600 + 3167, 50, 6, path);
+    assert!(found.is_some_and(|(_, mm, _)| mm < 2.), "{found:?} {}", pass.reason());
+}
+
+/// Half a second without frames over a pattern that repeats: two places fit alike, and the frame
+/// does not say which.
+#[test]
+fn like_places_after_a_short_loss_stay_open() {
+    let wave = std::f32::consts::TAU / 30.;
+    let scene = plate(|x, z| 4. * (wave * x).sin() + 3. * (0.09 * z).sin());
+    let mut pass = Pass::new(false);
+    pass.track(&scene, 0, 2000, |ms| at_x(-60. + 0.06 * ms as f32));
+    pass.track(&scene, 2000, 3000, |ms| at_x(60. - 0.06 * (ms - 2000) as f32));
+    for i in 0..4 {
+        let found = pass.see(3600 + 50 * i, &scene, &at_x(-15.));
+        assert!(found.is_none(), "frame {i}: {found:?}");
+        assert_eq!(pass.reason(), "ambiguous");
+        assert!(!pass.relocalized, "nothing is found yet");
+    }
+}
+
+/// Uneven ground.
+fn ground(x: f32, z: f32) -> f32 {
+    8. * (0.05 * x).sin() * (0.07 * z + 0.01 * x).cos() + 6. * (0.0004 * x * x).sin()
+}
+
+/// Far from the last pose. The pass looked through the place where now a block stands.
+#[test]
+fn a_thing_where_the_pass_saw_through_refuses_a_far_place() {
+    let before = plate(ground);
+    let after = plate(|x, z| ground(x, z) + (5. * (16. - (x - 25.).abs().max((z - 5.).abs()))).clamp(0., 25.));
+    for (scene, back) in [(&after, false), (&before, true)] {
+        let mut pass = Pass::new(false);
+        pass.track(&before, 0, 4000, |ms| at_x(30. + 0.025 * ms as f32));
+        let found = pass.found(scene, 9000, 50, 6, |_| at_x(32.));
+        assert_eq!(found.is_some(), back, "{found:?} {}", pass.reason());
+        assert!(back || pass.reason() == "conflict", "{}", pass.reason());
+    }
+}
+
+/// Lost for a third of a second. One frame fits far to the left, the next one far to the right: no
+/// scanner moves like that, and nobody knows which of the two is wrong.
+#[test]
+fn a_place_after_a_short_loss_needs_a_frame_that_follows_it() {
+    let scene = plate(ground);
+    let mut pass = Pass::new(false);
+    pass.track(&scene, 0, 4000, |ms| at_x(-60. + 0.05 * ms as f32));
+    let far = plate(|x, _| x - 150.);
+    pass.track(&scene, 4000, 5000, |ms| at_x(140. - 0.05 * (ms - 4000) as f32));
+    assert!(pass.see(5000, &far, &at_x(0.)).is_none());
+    assert!(pass.see(5300, &scene, &at_x(20.)).is_none(), "one frame far from the last pose is not enough");
+    assert_eq!(pass.reason(), "confirming");
+    let other = pass.see(5350, &scene, &at_x(140.));
+    assert!(other.is_none(), "{other:?}");
+    let found = pass.found(&scene, 5400, 50, 4, |_| at_x(20.));
+    assert!(found.is_some_and(|(_, mm, _)| mm < 1.), "{found:?} {}", pass.reason());
+}
+
+/// An almost round jar comes back 20 degrees on. Its frames stop beside the best place, where they
+/// fit too badly.
+#[test]
+fn a_round_part_comes_back() {
+    let scene = post(|a| 32. + 0.35 * (3. * a).sin() + 0.25 * (7. * a).cos());
+    let mut pass = Pass::new(true);
+    for ms in (0..2000).step_by(50) {
+        assert!(pass.see(ms, &scene, &turning(ms)).is_some());
+    }
+    let found = pass.found(&scene, 4000, 50, 6, turning);
+    assert!(found.is_some_and(|(_, _, deg)| deg < 2.), "{found:?} {}", pass.reason());
+}
+
+/// A return ends every doubt: the place was found by stricter rules, on the whole surface.
+#[test]
+fn a_doubt_does_not_outlive_a_loss() {
+    let scene = desk(0.);
+    let mut pass = Pass::new(false);
+    let path = |ms: u64| at_x(30. + ms.min(1950) as f32 * 0.01);
+    pass.track(&scene, 0, 2000, path);
+    pass.tracker.doubt(PlaneTarget::new(vec![Vec3::ZERO; 3], vec![Vec3::Y; 3]));
+    pass.track(&scene, 2000, 2200, path);
+    assert!(pass.tracker.doubt.is_some());
+    let found = pass.found(&scene, 7000, 50, 4, path);
+    assert!(found.is_some() && pass.tracker.doubt.is_none(), "{found:?}");
+}
+
+/// Continue Pass at the edge of what the pass knows. Elsewhere there is a group of blocks like the
+/// one in view, but for one of them: more of the frame fits there, though worse.
+#[test]
+fn continue_pass_does_not_take_the_weaker_place() {
+    let group = |x: f32| [[x, -30., 14., 26., 16.], [x + 22., 6., 20., 22., 24.], [x + 48., -26., 12., 40., 12.]];
+    let mut blocks = Vec::from(group(-70.));
+    blocks.extend(group(130.));
+    // The one that is missing there.
+    blocks.push([-38., -28., 14., 20., 20.]);
+    blocks.extend((0..9).map(|i| [16. + 12.5 * i as f32, 30. * (2.4 * i as f32).sin(), 7., 7., 11.]));
+    let scene = plate(table(blocks));
+    let mut pass = Pass::new(false);
+    pass.track(&scene, 0, 7200, |ms| at_x(0.022 * ms as f32));
+    let data: Vec<_> = pass.tracker.keyframes().iter().map(|k| k.to_data()).collect();
+    for x in [-35f32, -30., -25., -20.] {
+        let keyframes = data.iter().cloned().map(Keyframe::from_data).collect();
+        let mut again = Pass::new(false);
+        again.tracker = Tracker::from_keyframes(TrackerConfig::default(), keyframes);
+        again.first = Some(at_x(0.));
+        again.frame = 1000;
+        assert!(again.tracker.begin_locating());
+        let found = again.found(&scene, 60_000, 50, 12, |_| at_x(x));
+        assert!(found.is_none_or(|(_, mm, _)| mm < 1.), "{x}: {found:?}");
+        assert!(found.is_some() || x < -20., "{x}: {}", again.reason());
+    }
+}
