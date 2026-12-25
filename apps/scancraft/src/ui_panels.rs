@@ -1251,8 +1251,8 @@ fn save_project_form(app: &mut ScanCraftApp, ui: &mut egui::Ui) -> bool {
     kit::row(ui, "Name", |ui| {
         let id = ui.id().with("save_project_name");
         let mut name = app.settings.save_name.clone();
-        let font = egui::TextStyle::Body.resolve(ui.style());
-        let out = egui::TextEdit::singleline(&mut name).id(id).font(font).desired_width(ui.available_width()).show(ui);
+        // The same kit field as Save in below: same height, same inner margins.
+        let out = kit::text_edit(ui, &mut name).id(id).desired_width(ui.available_width()).show(ui);
         if name != app.settings.save_name {
             // A pasted path that ends in .scancraftz is split into folder, name and Bundle.
             match crate::storage::split_bundle_path(&name).filter(|_| name.contains(['/', '\\'])) {
@@ -1720,8 +1720,9 @@ fn end_field(ui: &mut egui::Ui, id: egui::Id, text: &mut String, width: f32) -> 
     let t = Tokens::get();
     let focused = ui.memory(|m| m.has_focus(id));
     if focused {
-        let font = egui::TextStyle::Body.resolve(ui.style());
-        return egui::TextEdit::singleline(text).id(id).font(font).cursor_at_end(true).desired_width(width).show(ui).response.response;
+        // The same kit field as every other text field of the card: the control height, so
+        // clicking into the field does not change its height.
+        return kit::text_edit(ui, text).id(id).cursor_at_end(true).desired_width(width).show(ui).response.response;
     }
     let (rect, response) = ui.allocate_exact_size(vec2(width, t.control_height), egui::Sense::click());
     let visuals = ui.style().visuals.widgets.inactive;
