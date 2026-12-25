@@ -1209,7 +1209,10 @@ fn capture_rows(app: &ScanCraftApp, ui: &mut egui::Ui, p: &crate::model::ScanPas
     }
     let f = log.record.total_frames();
     if f.processed > 0 {
-        let text = format!("{} tracked · {} lost of {}", thousands((f.tracking + f.slow) as usize), thousands(f.lost as usize), thousands(f.processed as usize));
+        // Counted as in the Pass finished and Track Again cards.
+        let n = crate::track_again::old_counts(&p.meta, &log, 0);
+        let all = n.used + n.lost + n.waited + n.thrown_away + n.held;
+        let text = format!("{} tracked · {} lost of {}", thousands(n.used), thousands(n.lost), thousands(all));
         kit::row(ui, "Tracking", |ui| kit::value_text(ui, &text, true)).on_hover_text(format!(
             "Frames the tracker processed in {} capture{} ({} received; {} skipped for newer ones). Per frame: pass-{}/tracking.csv",
             log.record.captures.len(),
@@ -1563,7 +1566,7 @@ fn proposal_rows(app: &ScanCraftApp, ui: &mut egui::Ui, tool: Tool) {
     let t = Tokens::get();
     let Some(summary) = app.proposal_summary(tool) else { return };
     let counting = summary == "Counting…";
-    kit::row(ui, "Preview", |ui| kit::value_text(ui, &summary, counting));
+    kit::status_row(ui, "Preview", &summary, if counting { t.form_dim } else { t.form_ink });
     if let Some(p) = app.tool_spec(tool).and_then(|s| app.current_proposal(&s)) {
         if p.parts.len() > 1 {
             let per: Vec<String> = p.parts.iter().map(|part| format!("{} {}", part.name, thousands(part.removed))).collect();
@@ -2442,6 +2445,7 @@ fn align_body(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
         let hand = preview.hand;
         let pass = preview.pass;
         let method = preview.method.label();
+        let by_pairs = preview.method == crate::project::AlignMethod::PointPairs;
         kit::section_heading(ui, "Proposed alignment");
         kit::row(ui, "Pass", |ui| kit::value_text(ui, &name, false));
         kit::row(ui, "Method", |ui| kit::value_text(ui, method, false));
@@ -2546,7 +2550,7 @@ fn align_body(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
             scancraft_align::Verdict::Poor => {
                 kit::note_with_tip(
                     ui,
-                    "This looks wrong; try Point Pairs instead.",
+                    if by_pairs { "This looks wrong; check the picked pairs or pick others." } else { "This looks wrong; try Point Pairs instead." },
                     "Little overlap, it puts surface where the scanner saw through, below the table or through the other surface.",
                 );
             }
@@ -2684,8 +2688,7 @@ fn selection_section(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
                 kit::row(ui, "Object", |ui| kit::value_text(ui, "Set by you: Merge takes the pass as it is", false));
             } else if let Some(m) = crate::isolation::cached_matching(&p.mask) {
                 let text = crate::isolation::describe(&m);
-                // The row is one line: the full text is in its tooltip.
-                kit::row(ui, "Object", |ui| kit::value_text(ui, &text, true).on_hover_text(&text));
+                kit::status_row(ui, "Object", &text, Tokens::get().form_dim);
                 // The choice may be wrong: say why, and let the user keep the pass as it is.
                 if let Some(note) = crate::isolation::unsure_note(&m).filter(|_| !m.fallback) {
                     kit::status_line(ui, note, Tokens::get().warning);

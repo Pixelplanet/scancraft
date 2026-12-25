@@ -822,5 +822,9 @@ fn pass_finished_strip_after_replace_shows_one_runs_numbers() {
         !text.contains("7 lost"),
         "the strip must not show the live record's lost count: {text}"
     );
+    // The Selected pass card counts the same way (it left out the frames without depth).
+    app.selection = Some(Node::Pass(id));
+    let text = painted(&mut app, |a, ui| crate::ui_panels::selection_for_test(a, ui)).join(" | ");
+    assert!(text.contains("17 tracked · 3 lost of 20"), "{text}");
     let _ = std::fs::remove_dir_all(&dir);
 }

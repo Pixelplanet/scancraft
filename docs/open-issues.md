@@ -1755,3 +1755,21 @@ Rules for the design: a card may still offer a setting where it is used, but it 
 default set in Settings is not overwritten by a single save elsewhere (the save card's "last choice" then goes away);
 each setting says what it is for and can be set back to its default; switches for tests (`SCANCRAFT_*` variables) stay
 out.
+
+### 4.18 Found by the rehearsals of the 2026-12-26 test build (2026-12-25) — open
+
+Two testers used the app on the simulator and on synthetic parts before the build. Fixed in it: Continue Pass
+by shape could go on at a wrong side, up to half a turn off (it now takes a place only on the checks of a
+return after a long loss, and none at all when the part looks alike from several sides); frames without any
+depth still read "Tracking". Left open:
+
+- **Continue Pass by shape, what it still cannot do.** A part whose sides are the same shape (box, jar) is
+  refused: only markers or the colour picture could tell its sides apart. When just one side of such a part
+  has been scanned, nothing stored shows that the sides are alike, and a wrong side can still be taken. A side
+  far from every scanned one is not found (as intended: turn a known side to the scanner).
+- **Turntable stopped during a loss.** When the platter stands still while the pass is lost and turns again
+  later, the pass stays lost. Stop, then Continue This Pass, gets it back.
+- **Memory while saving a long session.** All pictures of all passes are built in memory: 7.3 GB on a 15-pass
+  session. Too much for an 8 GB computer; write them to disk one after the other.
+- **First look at something else.** The first frame that shows no known surface takes 4 to 8 s on four busy
+  cores (the wide search). Bound the time per frame.

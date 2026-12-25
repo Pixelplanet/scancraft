@@ -274,10 +274,12 @@ fn clean(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
     let t = Tokens::get();
     if let Some(id) = app.auto_isolation_pass() {
         let name = app.pass_name(id);
-        let unsure = app.shown_proposal().and_then(|p| p.part(crate::model::CleanTarget::Pass(id))).is_some_and(|part| part.unsure);
+        let (unsure, removed) = app.shown_proposal().and_then(|p| p.part(crate::model::CleanTarget::Pass(id))).map_or((false, 0), |part| (part.unsure, part.removed));
         line(ui, format!("{name}: Merge uses the automatic object choice"), t.text, true);
         if unsure {
             reason(ui, "Not sure what the object is here, so its points keep the normal colours. Accept the choice, or keep the whole pass.", t.warning);
+        } else if removed == 0 {
+            line(ui, "It keeps every point of the pass. Nothing happens unless you press one of these.", t.text_dim, false);
         } else {
             line(ui, "Red points are left out of Merge. Nothing happens unless you press one of these.", t.text_dim, false);
         }

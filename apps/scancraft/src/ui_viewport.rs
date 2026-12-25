@@ -1362,7 +1362,8 @@ fn pair_panes(app: &mut ScanCraftApp, ui: &mut egui::Ui, area: Rect) {
         }
     }
     let hint = "Drag to turn · right-drag to pan · wheel to zoom · click a point to pick it";
-    ui.painter().text(pos2(area.center().x, area.bottom() - 10.0), egui::Align2::CENTER_BOTTOM, hint, egui::FontId::proportional(t.font_small), t.text_dim);
+    // Clear of the status pill, which reaches into the bottom of the panes.
+    ui.painter().text(pos2(area.center().x, area.bottom() - t.control_height - 10.0), egui::Align2::CENTER_BOTTOM, hint, egui::FontId::proportional(t.font_small), t.text_dim);
 }
 
 fn display_menu(app: &mut ScanCraftApp, ctx: &egui::Context, bar: Rect) {
