@@ -39,6 +39,10 @@ impl PlaneTarget {
     }
 
     fn nearest(&self, p: Vec3) -> (f32, usize) {
+        // The tree panics on a point that is none. It is near nothing.
+        if !p.is_finite() {
+            return (f32::INFINITY, 0);
+        }
         let nn = self.tree.nearest_one::<SquaredEuclidean>(&p.to_array());
         (nn.distance, nn.item as usize)
     }
@@ -258,6 +262,10 @@ pub(crate) fn weakest(source: &[(Vec3, Vec3)], target: &PlaneTarget, pose: &Tran
     let turn = DVec3::new(v[0], v[1], v[2]) / radius;
     let shift = DVec3::new(v[3], v[4], v[5]);
     let moved = (matched.iter().map(|m| (turn.cross(m.0 - pivot) + shift).length_squared()).sum::<f64>() / count).sqrt();
+    // Points in one row do not move when they turn about it.
+    if !moved.is_finite() || moved < 1e-3 {
+        return None;
+    }
     Some(Motion { pivot: pivot.as_vec3(), turn: (turn / moved).as_vec3(), shift: (shift / moved).as_vec3() })
 }
 

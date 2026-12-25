@@ -176,6 +176,11 @@ impl Platter {
         })
     }
 
+    #[cfg(test)]
+    pub fn rate(&self) -> f32 {
+        self.deg_per_ms
+    }
+
     /// The turn from `last` to `pose` in the direction of the platter, 0 to 360 degrees.
     fn angle(&self, pose: &Transform, last: &Transform) -> f32 {
         let step = pose.rotation * last.rotation.inverse();
@@ -354,6 +359,9 @@ pub(super) struct Fit {
 /// best fit that was refused and why.
 pub(super) struct Search {
     pub places: Vec<Fit>,
+    /// Turntable, after a pause: places that the platter's rate excludes, but that fit like the best
+    /// one. The user may have turned the platter by hand, so they stand against it. None is taken.
+    rivals: Vec<Fit>,
     /// A place is clearly weaker than another when its score is lower by more than this.
     margin: f32,
     /// For each place of the frames before ([`Returns::places`]): this frame contradicts it.
@@ -361,9 +369,13 @@ pub(super) struct Search {
     /// Handheld: every full fit with enough support, accepted or not.
     near: Vec<Transform>,
     /// Turntable: the places were searched wherever the platter may have turned to.
-    any_turn: bool,
+    pub any_turn: bool,
     /// Frames that must agree on a place.
     frames: usize,
+    /// Groups of stored views ([`Tracker::screen`]) that must have been tried before a place is
+    /// taken, and whether this frame tried one.
+    groups: usize,
+    screened: bool,
     pub reason: &'static str,
     pub inliers: usize,
     pub rmse: f32,
@@ -374,11 +386,14 @@ impl Default for Search {
     fn default() -> Self {
         Self {
             places: Vec::new(),
+            rivals: Vec::new(),
             margin: 0.,
             refuted: Vec::new(),
             near: Vec::new(),
             any_turn: false,
             frames: 2,
+            groups: 0,
+            screened: false,
             reason: "no_fit",
             inliers: 0,
             rmse: f32::INFINITY,
@@ -656,6 +671,7 @@ impl Tracker {
         target: &PlaneTarget,
         depth: (&DepthMap, PinholeIntrinsics),
     ) -> Search {
+        use rayon::prelude::*;
         let _span = scancraft_core::prof::span("slam.gap");
         let mut search = Search::default();
         let (Some((then, last)), Some(now), Some(&gate)) = (
@@ -775,15 +791,20 @@ impl Tracker {
             } else {
                 break;
             };
+            let before = tried.len();
             for start in starts {
-                if tried.iter().any(|p| {
+                if !tried.iter().any(|p| {
                     p.translation.distance(start.translation) < 0.1 * gate
                         && p.rotation.angle_between(start.rotation) < 1e-4
                 }) {
-                    continue;
+                    tried.push(start);
                 }
-                tried.push(start);
-                let fit = settled(&sample, start);
+            }
+            let settled: Vec<AlignResult> = tried[before..]
+                .par_iter()
+                .map(|start| settled(&sample, *start))
+                .collect();
+            for fit in settled {
                 let explains = fit.inlier_ratio >= self.config.min_inlier_ratio
                     && fit.rmse_mm <= noise
                     && self.reachable(&fit.pose);
@@ -814,7 +835,7 @@ impl Tracker {
         search.refuted = self
             .returns
             .places
-            .iter()
+            .par_iter()
             .map(|place| {
                 let fit = settled(&sample, place.last);
                 self.same_place(place, &fit.pose, now)
@@ -839,11 +860,12 @@ impl Tracker {
             (true, true) => RETURN_PLACES.1,
         };
         // One place with the whole frame: whether it passes every check, else why not.
+        let worth_a_look = |fit: &AlignResult| self.enough_support(fit) && fit.rmse_mm <= noise;
         let judge = |start: &Transform, any_turn: bool| {
             let mut fit = settled(source, *start);
             // Handheld the full fit passes every check by itself, wherever the sparse one stopped.
             let stable = anywhere || self.same_fit(start, &fit.pose);
-            if self.enough_support(&fit) && fit.rmse_mm <= noise {
+            if worth_a_look(&fit) {
                 fit = self.beside(source, target, fit, scale);
             }
             let conflict = conflict_at(&fit.pose);
@@ -884,62 +906,86 @@ impl Tracker {
             (place, contradicted, reason)
         };
         let mut refined: Vec<Transform> = Vec::new();
-        for (_, sparse) in fits {
-            if refined.len() == places {
-                break;
+        for (_, sparse) in &fits {
+            if refined.len() < places && !refined.iter().any(|p| self.same_fit(p, &sparse.pose)) {
+                refined.push(sparse.pose);
             }
-            if refined.iter().any(|p| self.same_fit(p, &sparse.pose)) {
-                continue;
-            }
-            refined.push(sparse.pose);
-            let (place, contradicted, reason) = judge(&sparse.pose, false);
+        }
+        let judged: Vec<_> = refined.par_iter().map(|p| judge(p, false)).collect();
+        for (i, &(place, contradicted, reason)) in judged.iter().enumerate() {
             let fit = place.result;
-            if anywhere && self.enough_support(&fit) && fit.rmse_mm <= noise {
+            if anywhere && worth_a_look(&fit) {
                 search.near.push(fit.pose);
             }
             if reason.is_empty() {
                 search.places.push(place);
-            } else if refined.len() == 1
+            } else if i == 0
                 || (search.places.is_empty() && fit.inliers >= search.inliers)
             {
                 search.refuse(&fit, contradicted, reason);
             }
         }
-        // During a pause the user can turn the platter by hand. Its rate then no longer decides
-        // between places that fit alike.
-        let best = search.places.iter().map(|p| p.score).reduce(f32::max);
-        if let (true, true, Some(best)) = (turntable, self.paused_ms > 0, best) {
-            let views = self.view_starts(source);
-            search.frames = Self::screening_frames(views.len()).max(2);
-            for start in self.screen(source, target, Some(depth), &views, self.lost_frames) {
-                let (place, contradicted, reason) = judge(&start, true);
-                if reason.is_empty()
-                    && self.turned_unlike_platter(&place.result.pose, now)
-                    && best - place.score <= search.margin
-                {
-                    search.places.clear();
-                    search.refuse(&place.result, contradicted, "ambiguous");
-                    break;
-                }
-            }
-        }
         // The platter need not have gone on as before: it may have been stopped or turned by hand
         // while nobody looked. A pass that knows every side also knows the one in view, and the
         // sides that look like it stand against each other.
-        if stale
-            && search.places.is_empty()
+        let best = search.places.iter().map(|p| p.score).reduce(f32::max);
+        let paused = turntable && self.paused_ms > 0 && best.is_some();
+        search.any_turn = stale
+            && (paused || best.is_none())
             && self.returns.off_rate >= WEAK_FRAMES
-            && self.every_side_known()
-        {
+            && self.every_side_known();
+        if paused || search.any_turn {
             let views = self.view_starts(source);
-            search.any_turn = true;
-            search.frames = Self::screening_frames(views.len()).max(2);
-            for start in self.screen(source, target, Some(depth), &views, self.lost_frames) {
-                let (place, _, reason) = judge(&start, true);
-                if reason.is_empty() {
-                    search.places.push(place);
+            search.groups = Self::screening_frames(views.len());
+            search.frames = search.groups.max(2);
+            let known = self.returns.places.iter().map(|p| p.last);
+            // A start that ended where another one was judged already says nothing new.
+            let (mm, rad) = (
+                0.2 * self.config.slow_translation_mm,
+                0.2 * self.config.slow_rotation_rad,
+            );
+            let done: Vec<Transform> = refined
+                .iter()
+                .zip(&judged)
+                .filter(|(_, (.., reason))| *reason != "turn")
+                .map(|(p, _)| *p)
+                .collect();
+            search.screened = true;
+            let screened =
+                self.screen(source, target, Some(depth), &views, self.returns.screened);
+            let mut starts: Vec<Transform> = Vec::new();
+            for start in screened.into_iter().chain(known) {
+                if !done.iter().chain(&starts).any(|p| {
+                    p.translation.distance(start.translation) <= mm
+                        && p.rotation.angle_between(start.rotation) <= rad
+                }) {
+                    starts.push(start);
                 }
             }
+            let judged: Vec<_> = starts.par_iter().map(|p| judge(p, true)).collect();
+            for (place, _, reason) in judged {
+                // During a pause the user can turn the platter by hand. Its rate then no longer
+                // decides between places that fit alike. It still decides which of them can be
+                // taken: the side in view may be one that the pass has not seen.
+                let unlike = self.turned_unlike_platter(&place.result.pose, now);
+                if !reason.is_empty() {
+                    continue;
+                } else if search.any_turn || (stale && !unlike) {
+                    search.places.push(place);
+                } else if unlike {
+                    search.rivals.push(place);
+                }
+            }
+            let best = search.places.iter().map(|p| p.score).reduce(f32::max);
+            let margin = search.margin;
+            search
+                .rivals
+                .retain(|p| best.is_some_and(|b| b - p.score <= margin));
+        }
+        // Without a second frame to wait for, a rival decides at once.
+        if let (false, Some(&rival)) = (stale, search.rivals.first()) {
+            search.places.clear();
+            search.refuse(&rival.result, rival.conflict, "ambiguous");
         }
         // Several sparse fits can end in one place with the whole frame.
         search.places = self.distinct(search.places, usize::MAX);
@@ -974,8 +1020,11 @@ pub(super) struct Returns {
     pub(super) located: Vec<Place>,
     /// Device time of the last frame whose place was searched.
     pub(super) searched: Option<u64>,
-    /// Turntable: frames in a row that fitted nowhere the platter can have turned to.
+    /// Turntable: frames in a row that fitted nowhere the platter can have turned to, or as well
+    /// where it cannot.
     off_rate: usize,
+    /// Turntable: groups of stored views tried since the loss, one a frame.
+    screened: usize,
 }
 
 impl Returns {
@@ -983,6 +1032,7 @@ impl Returns {
         self.places.clear();
         self.near.clear();
         self.off_rate = 0;
+        self.screened = 0;
     }
 
     pub(super) fn pending(&self) -> bool {
@@ -1161,9 +1211,13 @@ impl Tracker {
             .into_iter()
             .zip(refuted)
             .collect();
-        let places = self.follow_places(before, &search.places, search.margin);
+        // A rival is followed like a place, so it stays in question on the frames that do not look at
+        // its side.
+        let found = [&search.places[..], &search.rivals[..]].concat();
+        let places = self.follow_places(before, &found, search.margin);
         self.returns.searched = self.frame_time_ms;
-        if search.places.is_empty() || search.any_turn {
+        self.returns.screened += search.screened as usize;
+        if search.places.is_empty() || search.any_turn || !search.rivals.is_empty() {
             self.returns.off_rate += 1;
         } else {
             self.returns.off_rate = 0;
@@ -1175,7 +1229,8 @@ impl Tracker {
         // The second frame need not come from elsewhere: the scanner may be held still. With
         // little support the weak-origin hold still prevents storage.
         let rival = contended(&places);
-        if rival || places[0].frames < search.frames {
+        let untried = self.returns.screened < search.groups;
+        if rival || untried || places[0].frames < search.frames {
             let reason = if rival { "ambiguous" } else { "confirming" };
             search.refuse(&winner.result, winner.conflict, reason);
             self.returns.places = places;
@@ -1278,6 +1333,11 @@ mod tests {
             "stopped for the pause, or not"
         );
         assert!(refused(270., 36) && refused(-60., 36));
+        // However long the pause, it may have gone on for a while only, not to the next side.
+        t.paused_ms = 66_000;
+        let refused = |deg: f32, s: u64| t.turned_unlike_platter(&at(14.5 + deg), 2900 + s * 1000);
+        assert!(!refused(60., 72) && !refused(0., 72));
+        assert!(refused(120., 72) && refused(200., 72));
         t.set_turntable_turn_limit(false);
         assert!(
             !t.turned_unlike_platter(&at(134.5), 8900),

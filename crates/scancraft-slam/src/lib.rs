@@ -933,7 +933,7 @@ impl Tracker {
         // The view the scanner finds itself in now need not look like the ones before: no relative
         // support limit from the earlier session (the absolute floor and the locating gates stay).
         self.clear_support();
-        self.platter = None;
+        self.forget_turn();
         self.last_accepted = None;
         self.unconfirmed = None;
         self.velocity = Transform::default();
@@ -998,6 +998,16 @@ impl Tracker {
         }
     }
 
+    /// Forgets how the platter turned and any pause: the next frames are not a continuation of the
+    /// ones that was measured on. The limit itself stays on.
+    fn forget_turn(&mut self) {
+        self.platter = None;
+        if let Some(history) = &mut self.turn_history {
+            history.clear();
+        }
+        (self.paused_ms, self.pause_from) = (0, None);
+    }
+
     /// The capture was paused between the last frame and the next one: the user may have stopped the
     /// platter for that time. Only the caller knows, frames that are merely missing look the same.
     pub fn note_pause(&mut self) {
@@ -1031,14 +1041,13 @@ impl Tracker {
     pub fn set_frame_context(&mut self, frame_index: u64, device_ms: u64, colour_pose: bool) {
         self.last_fit = FitDiag::default();
         // A device clock that went back (a new session, a reconnect) makes the last accepted pose
-        // and the lost-since time meaningless.
-        if self.last_accepted.is_some_and(|(ms, _)| device_ms < ms) {
+        // and the lost-since time meaningless, also when it only went back into the time of a loss.
+        if self.frame_time_ms.is_some_and(|ms| device_ms < ms) {
             self.weak_origin = None;
             self.slide_hold_ms = None;
             self.last_accepted = None;
             self.returns = recovery::Returns::default();
-            self.platter = None;
-            (self.paused_ms, self.pause_from) = (0, None);
+            self.forget_turn();
         }
         if let Some(from) = self.pause_from.take() {
             self.paused_ms += device_ms.saturating_sub(from);
@@ -1204,8 +1213,13 @@ impl Tracker {
                 self.recent.push(self.last_accepted, ms, self.current_pose);
             }
             self.last_accepted = Some((ms, self.current_pose));
-            self.paused_ms = 0;
+            let paused = std::mem::take(&mut self.paused_ms) > 0;
             if let Some(history) = &mut self.turn_history {
+                // What happened during a pause is no turn of the platter. Its rate is the one from
+                // before until the new frames tell another.
+                if paused {
+                    history.clear();
+                }
                 history.retain(|&(t, _)| t <= ms && ms - t <= TURN_WINDOW_MS);
                 history.push_back((ms, self.current_pose.rotation));
                 self.platter = recovery::Platter::measured(history, self.config.keyframe_rotation_rad).or(self.platter);
@@ -1333,6 +1347,7 @@ impl Tracker {
     fn rebuild(&mut self) {
         self.registration_model.clear();
         self.clear_support();
+        self.forget_turn();
         self.last_accepted = None;
         if let Some(seed) = self.seed.take() {
             for &(p, n) in &seed.points {
@@ -1830,6 +1845,7 @@ impl Tracker {
         let confirming = self.unconfirmed.is_some();
         let gap_depth = depth.filter(|_| self.missed_input());
         let gap = gap_depth.is_some();
+        let mut turned_by_hand = false;
         let stale_gap = gap && self.last_accepted.zip(self.frame_time_ms)
             .is_some_and(|((ms,_),now)| now.saturating_sub(ms)>STALE_POSE_MS);
         if !stale_gap { self.returns.clear_pending(); }
@@ -1856,6 +1872,8 @@ impl Tracker {
                     now.saturating_sub(ms) > STALE_POSE_MS || (!self.recovery_only && large_pose_step(&p, &r.pose))));
             accepted = Some((r, c, tentative, "gap"));
             guesses.clear();
+            // Found among all sides after a pause: the platter's rate says nothing about it.
+            turned_by_hand = search.any_turn && self.paused_ms > 0;
         }
         let relock_ratio = self.config.relocalize_min_inlier_ratio.max(self.config.min_inlier_ratio);
         let relock_conflict = self.config.relocalize_max_visibility_conflict.min(self.config.max_visibility_conflict);
@@ -2131,7 +2149,7 @@ impl Tracker {
         if !self.pose_led && depth.is_some() && self.slide_risk(&result.pose, conflict) {
             return self.reject_registration(result.inliers, result.rmse_mm, conflict);
         }
-        if (relocalized || confirming || self.lost_frames != 0) && self.turn_limit_refuses(&result.pose) {
+        if (relocalized || confirming || self.lost_frames != 0) && !turned_by_hand && self.turn_limit_refuses(&result.pose) {
             log::info!("recovery refused time={:?}: turns faster than the turntable", self.frame_time_ms);
             return self.reject_registration(result.inliers, result.rmse_mm, conflict);
         }
@@ -2560,7 +2578,7 @@ impl Tracker {
             // Compared, and taken, at the best fit of each place, not where the first one stopped.
             let gate = self.config.gates_mm.last().copied().unwrap_or(1.0);
             let mut distinct = self.distinct(found, 3);
-            for fit in &mut distinct {
+            distinct.par_iter_mut().for_each(|fit| {
                 let result = self.beside(source, target, fit.result, point_to_plane::huber_scale(gate) as f32);
                 let conflict = depth.map_or(0.0, |(d, k)| self.visibility_conflict(&result.pose, d, k));
                 if conflict <= self.config.relocalize_max_visibility_conflict.min(self.config.max_visibility_conflict) && self.colour_consistent(&result.pose) {
@@ -2568,7 +2586,7 @@ impl Tracker {
                     let score = recovery::evidence(&point_to_plane::AlignResult { inlier_ratio, ..result }, conflict, self.config.max_rmse_mm);
                     *fit = recovery::Fit { result, conflict, score };
                 }
-            }
+            });
             let distinct = self.distinct(distinct, 3);
             let known = known.into_iter().zip(refuted).collect();
             self.returns.located = self.follow_places(known, &distinct, recovery::clear_margin(source.len()));

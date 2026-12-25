@@ -661,3 +661,222 @@ fn after_a_pause_the_rate_does_not_decide_between_like_sides() {
         assert!(!paused || pass.reason() == "ambiguous");
     }
 }
+
+/// Points in one row, and nothing else to hold the frame but the turn about that row: no point
+/// moves with it, so there is no motion per millimetre.
+#[test]
+fn a_turn_that_moves_no_point_is_no_motion() {
+    let row = |i: i32| {
+        let a = 0.7 * i as f32;
+        let normal = Vec3::new(a.cos(), a.sin(), if i % 2 == 0 { 0.5 } else { -0.5 }).normalize();
+        (Vec3::new(0., 250., 2. * i as f32), normal)
+    };
+    let source: Surface = (-15..15).map(row).collect();
+    let target = PlaneTarget::new(source.iter().map(|p| p.0).collect(), source.iter().map(|p| p.1).collect());
+    let mut tracker = Tracker::new();
+    tracker.set_turntable_turn_limit(true);
+    let fit = point_to_plane::settled(&source, &target, Transform::default(), &[4., 2.], 10);
+    assert_eq!(fit.inliers, source.len());
+    let pose = tracker.beside(&source, &target, fit, 0.5).pose;
+    assert!(pose.translation.length() < 0.01, "{pose:?}");
+    // Whatever else gives a pose that is none: it fits nowhere, and the search goes on.
+    let nowhere = Transform::from_translation(Vec3::splat(f32::NAN));
+    assert_eq!(point_to_plane::settled(&source, &target, nowhere, &[4., 2.], 10).inliers, 0);
+}
+
+/// Stop and Continue, discarded frames and a device clock that starts again: the platter was
+/// touched, or its last turn belongs to frames that are gone.
+#[test]
+fn the_platters_turn_is_forgotten_with_the_frames_it_was_measured_on() {
+    let scene = post(uneven);
+    type Reset = fn(&mut Tracker);
+    let resets: [(&str, Reset); 3] = [
+        ("Continue Pass", |t| assert!(t.begin_locating())),
+        ("discarded frames", |t| t.discard_from(t.keyframes()[t.keyframes().len() / 2].id)),
+        ("a new clock", |t| t.set_frame_context(0, 10, false)),
+    ];
+    for (what, reset) in resets {
+        let mut pass = Pass::new(true);
+        pass.track(&scene, 100, 4000, turning);
+        pass.tracker.paused_ms = 700;
+        pass.tracker.note_pause();
+        reset(&mut pass.tracker);
+        let t = &pass.tracker;
+        assert!(t.platter.is_none(), "{what}: the rate");
+        assert_eq!(t.turn_history.as_ref().map(|h| h.len()), Some(0), "{what}: the turns it is measured on");
+        assert_eq!((t.paused_ms, t.pause_from), (0, None), "{what}: the pause");
+    }
+}
+
+/// Continue Pass a second and a half after Stop, with the part put down another way round. The step
+/// between the two sessions is no turn of the platter.
+#[test]
+fn the_step_to_the_next_session_is_no_turn_of_the_platter() {
+    let scene = post(uneven);
+    let mut pass = Pass::new(true);
+    pass.track(&scene, 0, 36_000, turning);
+    assert!(pass.tracker.begin_locating());
+    let path = |ms: u64| turned(150. + (ms - 37_450) as f32 * 0.01);
+    let found = pass.found(&scene, 37_450, 50, 8, path);
+    let (i, ..) = found.unwrap_or_else(|| panic!("lost: {}", pass.reason()));
+    for ms in (37_500 + i * 50..41_000).step_by(50) {
+        assert!(pass.see(ms, &scene, &path(ms)).is_some_and(|(_, deg)| deg < 1.), "at {ms} ms");
+        let history = pass.tracker.turn_history.as_ref().unwrap();
+        let turned = history.front().zip(history.back()).map_or(0., |(a, b)| a.1.angle_between(b.1).to_degrees());
+        assert!(turned < 32., "at {ms} ms: {turned} degrees in {} ms", TURN_WINDOW_MS);
+    }
+}
+
+/// The device clock goes back while the pass is lost, but not to before its last pose. A place
+/// found by the old clock is not kept until the new one catches up.
+#[test]
+fn a_clock_that_goes_back_during_a_loss_forgets_the_places() {
+    let scene = plate(ground);
+    let far = plate(|x, _| x - 200.);
+    let mut pass = Pass::new(false);
+    pass.track(&scene, 100, 1100, |ms| at_x(0.03 * ms as f32));
+    assert!(pass.see(5000, &scene, &at_x(20.)).is_none());
+    assert!(pass.tracker.has_pending_return(), "{}", pass.reason());
+    assert!(pass.see(3000, &far, &at_x(0.)).is_none());
+    assert!(!pass.tracker.has_pending_return());
+    // The same while Continue Pass looks for its place.
+    assert!(pass.tracker.begin_locating());
+    assert!(pass.see(50_000, &scene, &at_x(20.)).is_none());
+    assert!(!pass.tracker.returns.located.is_empty(), "{}", pass.reason());
+    assert!(pass.see(100, &far, &at_x(0.)).is_none());
+    assert!(pass.tracker.returns.located.is_empty());
+}
+
+/// A pass whose stored views are tried in three groups. During a pause the platter was turned by
+/// hand to the side that looks like the last one, or it only stood still. Only the views of one of
+/// the groups lead to that other side. After five seconds the platter's rate excludes it, after
+/// twelve it does not.
+#[test]
+fn a_side_that_only_some_frames_look_at_stays_in_question() {
+    for (alike, scene) in [(true, post(|a| twin(a) + 0.02 * (a - 1.).cos())), (false, post(uneven))] {
+        for (group, paused) in [(0u64, 5000u64), (1, 5000), (2, 5000), (0, 12_000), (1, 12_000), (2, 12_000)] {
+            let mut pass = Pass::new(true);
+            pass.track(&scene, 0, 2000, turning);
+            for deg in (0..360).step_by(10) {
+                let pose = turned(deg as f32);
+                let (seen, _) = view(&scene, &pose, 500 + deg, 0.1);
+                let seen: Vec<_> = seen.points.iter().map(|p| (Vec3::from(p.position), Vec3::from(p.normal))).collect();
+                pass.tracker.registration_model_add(&pose, &seen, None);
+            }
+            // Views of the two halves of the part, most of them from too far up to lead anywhere.
+            let like = pass.tracker.keyframes().last().unwrap().to_data();
+            let views = (0..192u64).map(|id| {
+                let side = if id / 64 == group { 180. } else { 0. };
+                let mut pose = turned(side + 10. * (id % 8) as f32);
+                pose.translation.z += 35. * (id / 8 % 8 + if id / 64 == (group + 2) % 3 { 8 } else { 0 }) as f32;
+                Keyframe::from_data(KeyframeData { id, pose, ..like.clone() })
+            });
+            pass.tracker.keyframes = views.collect();
+            assert_eq!(Tracker::screening_frames(pass.tracker.view_starts(&[(CENTRE, Vec3::Y)]).len()), 3);
+            pass.tracker.note_pause();
+            let from = if alike { 199.5 } else { 19.5 };
+            let start = 1950 + paused;
+            let found = pass.found(&scene, start, 50, 12, |ms| turned(from + (ms - start) as f32 * 0.01));
+            let what = format!("group {group}, {paused} ms: {found:?} {}", pass.reason());
+            if alike {
+                assert!(found.is_none() && pass.reason() == "ambiguous", "{what}");
+            } else {
+                assert!(found.is_some_and(|(i, mm, deg)| i >= 2 && mm < 5. && deg < 1.), "{what}");
+            }
+        }
+    }
+}
+
+/// A part that the pass knows from every side is turned by hand during a pause of three seconds,
+/// further than the platter turns in that time.
+#[test]
+fn a_part_turned_by_hand_in_a_short_pause_comes_back() {
+    let scene = post(uneven);
+    for side in [130f32, 220., 300.] {
+        let mut pass = Pass::new(true);
+        pass.track(&scene, 0, 36_500, turning);
+        pass.tracker.note_pause();
+        let found = pass.found(&scene, 39_500, 50, 12, |ms| turned(side + (ms - 39_500) as f32 * 0.01));
+        assert!(found.is_some_and(|(_, mm, deg)| mm < 5. && deg < 1.), "{side}: {found:?} {}", pass.reason());
+    }
+}
+
+/// The same with a part whose two sides look alike: knowing every side does not tell which one it is.
+/// Only frames that fit one of them clearly better than the other do.
+#[test]
+fn like_sides_stand_against_each_other_after_a_pause() {
+    let scene = post(|a| twin(a) + 0.05 * (a - 1.).cos());
+    for side in [4.5f32, 184.5] {
+        for paused in [5000u64, 12_000] {
+            let mut pass = Pass::new(true);
+            pass.track(&scene, 0, 36_500, turning);
+            pass.tracker.note_pause();
+            for i in 0..12 {
+                let ms = 36_450 + paused + 50 * i;
+                if let Some((_, deg)) = pass.see(ms, &scene, &turned(side + 0.5 * i as f32)) {
+                    assert!(deg < 1., "{side}, {paused} ms, frame {i}: {deg} degrees off");
+                    break;
+                }
+                // After twelve seconds the platter may have come to either side by itself.
+                assert!(paused > 5000 || pass.reason() == "ambiguous", "{side}, frame {i}: {}", pass.reason());
+            }
+        }
+    }
+}
+
+/// Continue Pass on a turntable takes an almost round jar where it fits best, not where a frame that
+/// was started a few degrees off stops.
+#[test]
+fn continue_pass_takes_the_better_place_beside_the_first_fit() {
+    let scene = post(|a| 32. + 0.35 * (3. * a).sin() + 0.25 * (7. * a).cos());
+    let target = PlaneTarget::new(scene.iter().map(|p| p.0).collect(), scene.iter().map(|p| p.1).collect());
+    for table in [true, false] {
+        let mut left = 0f32;
+        for (side, off) in [(0f32, 6f32), (50., -6.), (130., 6.), (210., -6.), (300., 6.)] {
+            let (cloud, _) = view(&scene, &turned(side), 7, 0.15);
+            let oriented = cloud.points.iter().map(|p| (Vec3::from(p.position), Vec3::from(p.normal)));
+            let source: Vec<_> = VoxelMap::from_points(2.5, oriented).surfels().iter().map(|s| (s.position, s.normal)).collect();
+            let mut tracker = Tracker::new();
+            tracker.set_turntable_turn_limit(table);
+            let mut step = || tracker.locate_step(&source, &target, None, vec![(turned(side + off), true)], 1);
+            assert!(matches!(step(), Located::Candidate(..)), "{side}");
+            let Located::Lock(fit, _) = step() else { panic!("{side}: not locked") };
+            left = left.max(fit.pose.rotation.angle_between(turned(side).rotation).to_degrees());
+        }
+        assert!(if table { left < 1. } else { left > 3. }, "table {table}: {left} degrees off");
+    }
+}
+
+/// The platter was stopped with the capture. Something small was put beside the part meanwhile, and
+/// the frames are a little noisier than before: on a turntable the likelier cause is still that
+/// thing, not another side of the part.
+#[test]
+fn a_thing_put_on_a_stopped_platter_does_not_keep_the_pass_lost() {
+    let mut pass = Pass::new(true);
+    pass.noise = 1.;
+    let path = |ms: u64| compose(&turned(ms.min(1950) as f32 * 0.005), &at_x(35.));
+    pass.track(&desk(0.), 0, 2000, path);
+    pass.tracker.note_pause();
+    pass.noise = 1.25;
+    let found = pass.found(&desk(20.), 7000, 50, 5, path);
+    assert!(found.is_some_and(|(_, mm, deg)| mm < 1. && deg < 1.), "{found:?} {}", pass.reason());
+}
+
+/// Turned by hand during a pause of two seconds: that turn does not tell how fast the platter goes on,
+/// although the frames before it are not older than those that its rate is measured on.
+#[test]
+fn a_turn_by_hand_in_a_pause_is_no_turn_of_the_platter() {
+    let scene = post(uneven);
+    let mut pass = Pass::new(true);
+    pass.track(&scene, 0, 36_500, turning);
+    pass.tracker.note_pause();
+    let path = |ms: u64| turned(150. + (ms - 38_450) as f32 * 0.01);
+    let found = pass.found(&scene, 38_450, 50, 12, path);
+    let (i, _, deg) = found.unwrap_or_else(|| panic!("lost: {}", pass.reason()));
+    assert!(deg < 1., "{deg} degrees off");
+    for ms in (38_500 + i * 50..41_500).step_by(50) {
+        assert!(pass.see(ms, &scene, &path(ms)).is_some_and(|(_, deg)| deg < 1.), "at {ms} ms");
+        let rate = 1000. * pass.tracker.platter.as_ref().map_or(0., |p| p.rate());
+        assert!((8. ..12.).contains(&rate), "at {ms} ms: {rate} degrees a second");
+    }
+}
