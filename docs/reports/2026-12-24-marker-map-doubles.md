@@ -509,3 +509,136 @@ test first (seen failing on the old code), then the fix, then a push. What becam
 
 The capture got better over the review: 1641 -> 1445 lost frames over 119 new captures, none
 worse (reviewer's measurement), and this branch's own re-measurement above (dev beside branch).
+
+## Second review (2026-12-24, fix job j-20261224-214351-0307)
+
+An independent second review of the branch head (bd27909c, report verdict "not yet fit for a
+user's test build") found 5 findings (2 high, 3 medium). Each was checked with a case first —
+every fix below has a test that was seen failing on the unfixed code — then fixed and pushed on
+agent/j-20261224-214351-0307. What became of each:
+
+| finding | severity | verdict | fix |
+|---|---|---|---|
+| 1 case-2 joins opposite faces of thin plates into one entry | high | holds (rigidly-aligned variant); the bridged variant did not reproduce | 66e78729 |
+| 2 repair re-places entries from rejected wrong poses | high | holds | 325d3fdb |
+| 3 pruning drops stickers that still hold kept inliers | medium | holds | ab4cf12c, test in 46c0116f |
+| 4 case-2 candidate chains (a,b),(b,c) skip joins and overcount | medium | holds | 582d9018 |
+| 5 rename_in overwrites a foreign file, plain-named file listed twice | medium | holds | dc7b9532 (wrong author, see below) |
+
+### Finding 1 (high): case 2 only within one co-visibility component and compatible viewing directions
+
+Reproduced: opposite faces of a plate whose sticker patterns are rigidly aligned (bottom stickers
+at the same x,y as the top ones, offset by the thickness) collapsed 12 -> 6 entries on the old
+code, joined = 6, no warning (test opposite_faces_with_rigidly_aligned_patterns_never_join, seen
+failing before the fix, thicknesses 6/8/11.5 mm). The reviewer's 3D-bridged variant did NOT
+reproduce in this reconstruction — the bridge frames over-constrain the joint trial and it is
+refused even on the old code — so the proposed sub-fix "exclude case-1-decided pairs from rest"
+was not applied: no failing case could be produced for it. The bridged scene is kept as a passing
+guard test (bridged_opposite_faces_decided_apart_never_reach_case_2).
+
+Fix (global.rs): a case-2 candidate must lie in one co-visibility component
+(covisibility_components: ids seen together in one frame, directly or through a chain of other
+ids) and be seen from compatible mean viewing directions (mean_forwards: per id the mean of
+pose.rotation * Vec3::Y over the frames that see it, dot > 0). A loop closure re-sees its
+stickers through the rest of the map from nearly the same direction; the two faces of a plate
+scanned separately share no frame and are seen from opposite sides. The pre-existing join tests
+still pass (drifted_loop_closure_doubles_join, plate_two_faces_never_join,
+many_doubles_join_without_a_stale_index_panic), so legitimate loop closures are not blocked.
+
+### Finding 2 (high): the repair is anchored to the track prediction
+
+Reproduced (tracker.rs, a_stale_flipped_pose_run_does_not_repair_the_map, seen failing before the
+fix): a near-symmetric layout — 80x70 mm rectangle plus two breakers 2 mm off their 180°-flipped
+images — five clean frames at identity, then a stale 180°-flipped caller pose. The flipped guess
+pairs the four corners exactly and contradicts the breakers cross-wise; the old code's subset
+refit lands on the flipped pose and re-places both breakers 2.00 mm onto the flipped positions,
+wiping their recorded observations; every later frame then fits the flipped pose at noise level
+and reports it Fixed (6 wrong Fixed poses measured).
+
+Fix: the repair call moved below the pose checks and is gated on
+self.split.is_none() && !contested && found_nearby; inside repair_contradicted every
+re-placement must stay within ONE frame's matching gate (guess_gate_mm) of the track prediction
+(own), compared as positions. Three deviations from the reviewer's proposal, each measured:
+
+- `far` is NOT in the gate. On a collinear sticker layout the fit's roll about the line is
+  undetermined, so `off` trips on rotation (measured 5-81 deg with residuals at noise level) and
+  `far` stays true until the repair has fired — gating on it deadlocks the repair (measured: the
+  through-the-tracker repair test never fired once with `far` in the gate).
+- The anchor gate is one frame, NOT widened by the frames the track has gone without a pose.
+  Measured: that widening let a persistent 180°-flipped fit walk the gate open — re-placements
+  41-43 mm away were admitted once the gate reached 48 mm.
+- The check compares positions, not transforms: a refit that differs from the prediction only by
+  a roll about the stickers' own line re-places them identically and is harmless, while
+  collinear layouts leave that roll undetermined — a transform check blocked the legitimate
+  direct-call repairs.
+
+Cost, measured with examples/marker_map_capture, seeds 1-4 (lost frames: branch head before this
+fix / with this fix / repair switched off entirely):
+
+| captures | before | with fix | repair off |
+|---|---|---|---|
+| handheld slow+normal+fast (12) | 179 | 207 | 207 |
+| full orbits 0.02/0.035 rad (8) | 43 | 108 | 144 |
+
+The repair no longer fires on frames whose fit came from the global search with a stale track,
+which gives back its whole handheld gain and about two thirds of its orbit gain. Map quality is
+unchanged in all three configurations (worst entry error <= 0.49 mm, 0 entries off by more than
+1 mm, 0-1 missing stickers per capture). The demonstrated attack is blocked at every frame. Per
+the brief this trade-off is documented rather than hidden; if it is judged too high, the
+repair_map switch is the one-line way to take the rest of the repair out.
+
+Note: commit 325d3fdb's message lost four backtick-quoted words (far, off) to shell substitution
+at commit time; the full text is this section. Amending would need a force-push, which is not
+allowed on this branch.
+
+### Finding 3 (medium): pruning judges kept observations only
+
+Reproduced: an entry with ten kept inliers and seventeen rejected grazing sightings was dropped
+because the median residual was taken over all raw observations, including the outliers the
+refinement had already rejected. Fix (ab4cf12c): refine_core_full returns the kept mask and
+prune_weak_entries judges kept observations only; the count criterion and the MIN_MAP_MARKERS
+guard are unchanged. The regression test (a_sticker_with_kept_inliers_and_rejected_grazing_
+sightings_stays) had stayed out of the fix commit and is added in 46c0116f; it fails on the
+pre-fix code (the sticker is left out, weak_left_out = 1).
+
+### Finding 4 (medium): case-2 batches are vertex-disjoint and count actual joins
+
+Reproduced: candidate chains (a,b),(b,c) — after the first pair dropped b, the second silently
+returned 0, side residuals were checked against the wrong survivor and report.joined overcounted
+(measured on the chains scene: 9 -> 4 entries with joined = 5 and worst 41.3 mm on the old code).
+Fix (582d9018): each batch is reduced to vertex-disjoint pairs and the candidates are recomputed
+after every accepted batch (JOIN_CASE2_MAX_BATCHES = 8); acceptance sums the actual join_pair
+returns. Test drifted_chains_join_fully_and_count_the_actual_joins: fixed result 9 -> 3 entries,
+joined = 6 = the number actually removed, worst 0.004 mm.
+
+### Finding 5 (medium): rename keeps save's overwrite guard
+
+Reproduced: rename_in wrote dir.join(file_name()) without save_in's existing-file id check —
+renaming map A onto a path holding map B silently destroyed B's file — and an old plain-named
+file holding the same id stayed on disk, so list returned two entries with the same id and
+delete removed only the first. Fix (dc7b9532): save_in and rename_in share a private store_in
+that refuses to overwrite a file holding a foreign id and removes an old plain-named file
+holding the same id only after the new file is complete. Tests
+rename_in_never_overwrites_another_maps_file and
+saving_or_renaming_a_plain_named_file_leaves_one_file, both seen failing before the fix.
+
+WARNING: commit dc7b9532 was authored by agent-pool <agent-pool@localhost> (a preset git config,
+discovered after the push; force-push is not allowed, so it stays). Every other commit on the
+branch is Pixelplanet <Pixelplanet@users.noreply.github.com>. Flagged for the merger.
+
+### Not taken from the second review
+
+- Finding 1's proposed sub-fix 1a (exclude case-1-decided pairs from rest): no failing case could
+  be produced — the bridged variant is refused even on the old code — so it was not applied; the
+  guard test is kept.
+- The reviewer's minor non-blocking notes (refine_map running refine_core twice when candidates
+  is non-empty and joined == 0; join_pair duplicating MarkerMap::join without migrating held; the
+  unreachable weak_left_out branch in app_marker_maps.rs) were not addressed: outside the allowed
+  files or low value.
+
+### Tests (this job, cargo ... --release -j 4, -- --skip discovery, real exit codes read)
+
+- cargo test --release -j 4 -p scancraft-markers -- --skip discovery: 165 passed + 1 integration
+  passed, 0 failed, 3 ignored (baseline at bd27909c: 158 + 1 passed, 3 ignored).
+- cargo test --release -j 4 -p scancraft-pipeline -- --skip discovery: 184 passed, 0 failed, 24 ignored, exit code 0 (baseline at bd27909c: 184 passed, 24 ignored)
+- cargo test --release -p scancraft --bin scancraft marker -- --skip discovery: 41 passed, 0 failed, 3 ignored, exit code 0 (baseline: 41 passed, 3 ignored)
