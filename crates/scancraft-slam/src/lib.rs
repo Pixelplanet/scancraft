@@ -2573,7 +2573,7 @@ impl Tracker {
             // Compared, and taken, at the best fit of each place, not where the first one stopped.
             let gate = self.config.gates_mm.last().copied().unwrap_or(1.0);
             let mut distinct = self.distinct(found, 3);
-            for fit in &mut distinct {
+            distinct.par_iter_mut().for_each(|fit| {
                 let result = self.beside(source, target, fit.result, point_to_plane::huber_scale(gate) as f32);
                 let conflict = depth.map_or(0.0, |(d, k)| self.visibility_conflict(&result.pose, d, k));
                 if conflict <= self.config.relocalize_max_visibility_conflict.min(self.config.max_visibility_conflict) && self.colour_consistent(&result.pose) {
@@ -2581,7 +2581,7 @@ impl Tracker {
                     let score = recovery::evidence(&point_to_plane::AlignResult { inlier_ratio, ..result }, conflict, self.config.max_rmse_mm);
                     *fit = recovery::Fit { result, conflict, score };
                 }
-            }
+            });
             let distinct = self.distinct(distinct, 3);
             let known = known.into_iter().zip(refuted).collect();
             self.returns.located = self.follow_places(known, &distinct, recovery::clear_margin(source.len()));

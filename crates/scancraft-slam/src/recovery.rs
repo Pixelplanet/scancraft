@@ -786,15 +786,20 @@ impl Tracker {
             } else {
                 break;
             };
+            let before = tried.len();
             for start in starts {
-                if tried.iter().any(|p| {
+                if !tried.iter().any(|p| {
                     p.translation.distance(start.translation) < 0.1 * gate
                         && p.rotation.angle_between(start.rotation) < 1e-4
                 }) {
-                    continue;
+                    tried.push(start);
                 }
-                tried.push(start);
-                let fit = settled(&sample, start);
+            }
+            let settled: Vec<AlignResult> = tried[before..]
+                .par_iter()
+                .map(|start| settled(&sample, *start))
+                .collect();
+            for fit in settled {
                 let explains = fit.inlier_ratio >= self.config.min_inlier_ratio
                     && fit.rmse_mm <= noise
                     && self.reachable(&fit.pose);
@@ -825,7 +830,7 @@ impl Tracker {
         search.refuted = self
             .returns
             .places
-            .iter()
+            .par_iter()
             .map(|place| {
                 let fit = settled(&sample, place.last);
                 self.same_place(place, &fit.pose, now)
