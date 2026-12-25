@@ -496,3 +496,46 @@ followed / fused / fused wrong / tracked wrong). The 115.7 deg wrong return stay
    wrong pose is under the quarter turn and within reach, so rule 3 does not fire either.
 2. Cylinder repeat=4 cover 10-15 at 150 ms: tracked wrong (shown, not fused) 1 -> 5; lost
    20 -> 16. Cover 10-19 at 100 ms: tracked wrong 0 -> 5 (fused wrong stays 0).
+
+## Step D point 5: a pass may start while the object turns
+
+Build point 5 of the brief. In `Tracker::judge` (crates/scancraft-slam/src/joint.rs): on the
+second frame of a pass (a last decided pose, no motion measured yet, not lost) a pose beyond
+reach that a clear majority of the moved matches (`alone`) and the surface (`fits`) support is
+**Tentative**, not Dropped; the third frame confirms it through the existing resumed path (the
+tentative pose moved on by the motion that led to it). Once a motion is measured the rule does
+not fire — the ordinary reach check decides.
+
+### Measured: fast-turn starts, before vs point 5 (anchor,edge,joint, 30 frames)
+
+`H_<deg>_270_0.6_9_50_0.3_0` (constant turn from frame 1), columns lost / fused / fused wrong /
+tracked wrong:
+
+| scene | period | before | point 5 |
+| --- | --- | --- | --- |
+| 14 deg/frame | 100 ms | 26 / 4 / 0 / 0 | **21 / 8** / 0 / 0 |
+| 14 deg/frame | 150 ms | 26 / 4 / 0 / 0 | **21 / 8** / 0 / 0 |
+| 14 deg/frame | 330 ms | 0 / 30 / 0 / 0 | 0 / 30 / 0 / 0 (identical) |
+| 10 deg/frame | 100 ms | 29 / 1 / 0 / 0 | **21 / 8** / 0 / 0 |
+| 10 deg/frame | 150 ms | 21 / 8 / 0 / 0 | 20 / 8 / 0 / 0 |
+| 10 deg/frame | 330 ms | 0 / 30 / 0 / 0 | 0 / 30 / 0 / 0 (identical) |
+| 6 deg/frame | all | 0 / 30 / 0 / 0 | 0 / 30 / 0 / 0 (identical) |
+
+Never worse, 0 fused wrong and 0 tracked wrong everywhere. Per-frame dump of `H_10` at 100 ms:
+before the rule frame 2 was Dropped and all 30 frames after it lost (the pass never started);
+with the rule frame 2 is Tentative, frame 3 Decided, frames 2-9 track (err < 0.5 mm). **What the
+rule does not fix:** the pass still dies at frame 10 — the colour proposal is ~50 deg off there
+(the print's repeat ambiguity at 10 deg a frame), a different fault from the start. Reported
+here, not loosened.
+
+### Tests
+
+- `scancraft-slam::joint::tests::a_pass_may_start_while_the_object_turns`: second frame beyond
+  reach with majority+surface is Tentative; without either it stays Dropped; with a measured
+  motion the rule does not fire; the third frame confirms through the resumed path. Rule-off
+  check: with the clause switched off (`|| false && starting && alone && fits`) the test FAILS;
+  switched back on, it passes.
+- `scancraft-pipeline::colour_geometry::step_d_pass_starts_while_the_object_turns` (new, not
+  ignored): 10 and 14 deg a frame at 100/150/330 ms — asserts 0 fused wrong, 0 tracked wrong,
+  and that the second and third frames are tracked (before the rule the second frame was lost,
+  so this fails on the parent commit). Numbers printed as `STEP_D5` lines.

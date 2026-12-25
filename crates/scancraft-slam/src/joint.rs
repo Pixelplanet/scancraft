@@ -1191,7 +1191,17 @@ impl Tracker {
         if resumed.iter().any(|e| place(pose, e, pivot, cfg) <= far) {
             return (JointVerdict::Decided, true);
         }
-        let verdict = if self.joint.followed < cfg.follow_frames && self.in_reach(pose, pivot) { JointVerdict::Tentative } else { JointVerdict::Dropped };
+        // Build point 5 of the colour-s2 frame-time brief: a pass may start while the object
+        // turns. On the second frame (a last decided pose, no motion measured yet, not lost) a
+        // pose beyond reach that a clear majority of the moved matches (`alone`) and the surface
+        // (`fits`) support is Tentative, not Dropped; the third frame confirms it through the
+        // resumed path above (the tentative pose moved on by the motion that led to it).
+        let starting = self.joint.step.is_none() && self.joint.last.is_some() && !self.joint.lost;
+        let verdict = if self.joint.followed < cfg.follow_frames && (self.in_reach(pose, pivot) || starting && alone && fits) {
+            JointVerdict::Tentative
+        } else {
+            JointVerdict::Dropped
+        };
         (verdict, false)
     }
 
@@ -1942,5 +1952,52 @@ mod tests {
         assert!(alone, "the matches are a majority");
         let judged = t.judge(&turned(0.0), None, &[], false, alone, false, 0.01, Vec3::ZERO, &cfg);
         assert_eq!(judged, (JointVerdict::Dropped, false), "without the locating rule the cleared history decides nothing");
+    }
+
+    /// Build point 5 of the colour-s2 frame-time brief: a pass may start while the object
+    /// turns. On the second frame (a last decided pose, no motion measured yet) a pose beyond
+    /// reach that a clear majority of the moved matches and the surface support is Tentative,
+    /// not Dropped; the third frame confirms it through the resumed path.
+    #[test]
+    fn a_pass_may_start_while_the_object_turns() {
+        let cfg = JointColourConfig::default();
+        // The pass has started: one decided frame (the first), no motion measured yet.
+        let mut t = Tracker::default();
+        t.set_joint_colour(true);
+        t.frame_time_ms = Some(0);
+        assert!(t.conclude((JointVerdict::Decided, false), true, false, turned(0.0), 0.01, None));
+        t.joint_accepted();
+        t.frame_time_ms = Some(100);
+        // The object turned 14 degrees in the 100 ms since: beyond reach (6.5 deg, 12 mm at
+        // 100 ms with no measured pace), and no motion leads anywhere yet.
+        let pose = turned(14.0);
+        assert!(!t.in_reach(&pose, Vec3::ZERO), "14 deg is beyond reach at 100 ms");
+        assert!(t.expected_pose(Vec3::ZERO).is_none(), "no motion measured yet");
+        // A clear majority of the moved matches and a surface that fits: Tentative.
+        let judged = |t: &Tracker, alone: bool, fits: bool| t.judge(&pose, None, &[], false, alone, false, if fits { 0.01 } else { 1e6 }, Vec3::ZERO, &cfg);
+        assert_eq!(judged(&t, true, true), (JointVerdict::Tentative, false), "majority and surface: Tentative");
+        // Without the majority, or without the surface, it stays Dropped.
+        assert_eq!(judged(&t, false, true), (JointVerdict::Dropped, false), "no majority: Dropped");
+        assert_eq!(judged(&t, true, false), (JointVerdict::Dropped, false), "no surface: Dropped");
+        // Once a motion is measured the rule does not fire: the ordinary reach check decides.
+        let mut u = tracker();
+        u.frame_time_ms = Some(200);
+        assert!(u.joint.step.is_some());
+        assert_eq!(u.judge(&turned(40.0), None, &[], false, true, false, 0.01, Vec3::ZERO, &cfg), (JointVerdict::Dropped, false), "with a measured motion: Dropped beyond reach");
+        // The third frame confirms the tentative second through the resumed path: the tentative
+        // pose moved on by the motion that led to it (14 deg in 100 ms) puts the third at 28.
+        let mut t = Tracker::default();
+        t.set_joint_colour(true);
+        t.frame_time_ms = Some(0);
+        assert!(t.conclude((JointVerdict::Decided, false), true, false, turned(0.0), 0.01, None));
+        t.joint_accepted();
+        t.frame_time_ms = Some(100);
+        assert!(t.conclude((JointVerdict::Tentative, false), true, false, turned(14.0), 0.01, None));
+        t.joint_accepted();
+        t.frame_time_ms = Some(200);
+        let resumed = t.tentative_paths(Vec3::ZERO);
+        assert!(!resumed.is_empty(), "the tentative pose leads somewhere");
+        let judged = t.judge(&turned(28.0), None, &resumed, false, true, false, 0.01, Vec3::ZERO, &cfg);
+        assert_eq!(judged, (JointVerdict::Decided, true), "the third frame confirms the second");
     }
 }

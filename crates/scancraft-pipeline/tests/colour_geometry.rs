@@ -2198,3 +2198,31 @@ fn step_d_continue_goes_through_colour() {
         }
     }
 }
+
+/// Step D point 5 (a pass may start while the object turns): on a pass that starts while the
+/// object turns faster than one frame's reach (10 and 14 deg a frame at 100/150 ms), the second
+/// frame is Tentative — not lost — and the third confirms it. Before the rule the second frame
+/// was Dropped and the pass never started (H_10 at 100 ms: 29 of 30 lost, 1 fused; measured on
+/// the parent commit). What the rule does not fix: the pass can still die later on a colour
+/// proposal one repeat off (H_10 at 100 ms loses from frame 10 on) — a different fault, reported
+/// in docs/reports/2026-12-24-colour-s2-faults-visible.md.
+#[test]
+fn step_d_pass_starts_while_the_object_turns() {
+    for deg in [10u64, 14] {
+        for period in [100u64, 150, 330] {
+            let full = format!("H_{deg}_270_0.6_9_50_0.3_0+period={period}");
+            let spec = scene_named(&full, Some(30));
+            let run = run_scene(&spec, &joint());
+            let v = verdicts(&run);
+            println!(
+                "STEP_D5 deg={deg} period={period} frames={} lost={} lost_at_end={} followed={} tentative={} fused={} fused_wrong={} tracked_wrong={}",
+                run.recs.len(), v.lost, v.lost_at_end, v.followed, v.tentative, v.fused, v.fused_wrong, v.tracked_wrong
+            );
+            assert_eq!(v.fused_wrong, 0, "{full}: frames fused wrong");
+            assert_eq!(v.tracked_wrong, 0, "{full}: frames tracked wrong");
+            // The second frame is placed (Tentative) and the third confirms it: both tracked.
+            assert!(!run.recs[1].lost, "{full}: the second frame is lost");
+            assert!(!run.recs[2].lost, "{full}: the third frame does not confirm the second");
+        }
+    }
+}
