@@ -162,6 +162,10 @@ pub struct Report {
     pub set_aside: Vec<bool>,
     /// Whether poses were improved (of all frames, or of single ones), not only frames set aside.
     pub moved: bool,
+    /// Kept frames of the main part whose new pose differs from the stored one.
+    pub moved_frames: usize,
+    /// Why the poses were left where they were, when frames were set aside but none moved.
+    pub left_why: String,
     pub groups: Vec<Group>,
     pub holdout: Option<HoldOut>,
     pub links: LinkCounts,
@@ -185,6 +189,9 @@ impl Report {
 
     /// One honest summary sentence matching the decision, unchecked frames, and shape warnings.
     pub fn summary(&self) -> String {
+        fn count(n: usize) -> String {
+            format!("{n} frame{}", if n == 1 { "" } else { "s" })
+        }
         match &self.decision {
             Decision::Unchanged(why) => format!("Unchanged. {why}"),
             Decision::Changed => {
@@ -203,6 +210,7 @@ impl Report {
                     (m, a, u)
                 };
                 let kept = main_frames + unchecked_frames;
+                let moved = self.moved_frames;
                 let has_weak = self.free.iter().any(|line| {
                     if line.contains("weakly") {
                         return true;
@@ -216,27 +224,53 @@ impl Report {
                         _ => false,
                     }
                 });
+                let unchecked = if unchecked_frames > 0 {
+                    format!(", {} not checked", count(unchecked_frames))
+                } else {
+                    String::new()
+                };
                 if !self.moved {
+                    let why = if self.left_why.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" {}", self.left_why)
+                    };
                     format!(
-                        "Changed. {aside_frames} frames set aside, the others left exactly where they were."
+                        "Changed. {} set aside{}, the others left exactly where they were.{why}",
+                        count(aside_frames),
+                        unchecked
                     )
                 } else if unchecked_frames * 20 > kept {
                     if has_weak {
                         format!(
-                            "Changed. {aside_frames} frames set aside, {main_frames} improved (shape holds one direction only weakly, so small drift may remain), {unchecked_frames} not checked."
+                            "Changed. {} set aside, {} improved (shape holds one direction only weakly, so small drift may remain){unchecked}.",
+                            count(aside_frames),
+                            count(moved)
                         )
                     } else {
                         format!(
-                            "Changed. {aside_frames} frames set aside, {main_frames} improved, {unchecked_frames} not checked."
+                            "Changed. {} set aside, {} improved{unchecked}.",
+                            count(aside_frames),
+                            count(moved)
                         )
                     }
                 } else if has_weak {
                     format!(
-                        "Changed. {aside_frames} frames set aside, {main_frames} improved, though the shape holds one direction only weakly so small drift may remain."
+                        "Changed. {} set aside, {} improved{unchecked}, though the shape holds one direction only weakly so small drift may remain.",
+                        count(aside_frames),
+                        count(moved)
+                    )
+                } else if moved * 20 >= main_frames.saturating_mul(19) {
+                    format!(
+                        "Changed. {} set aside, the places of the others improved{unchecked}.",
+                        count(aside_frames)
                     )
                 } else {
                     format!(
-                        "Changed. {aside_frames} frames set aside, the places of the others improved."
+                        "Changed. {} set aside, {} improved{}, the others left exactly where they were.",
+                        count(aside_frames),
+                        count(moved),
+                        unchecked
                     )
                 }
             }
@@ -750,6 +784,8 @@ fn unchanged(stored: &[StoredFrame], reason: &str) -> Report {
         poses: stored.iter().map(|f| f.data.pose).collect(),
         set_aside: vec![false; stored.len()],
         moved: false,
+        moved_frames: 0,
+        left_why: String::new(),
         groups: Vec::new(),
         holdout: None,
         links: LinkCounts::default(),
@@ -1469,6 +1505,9 @@ fn finish(
         for (i, pose) in poses.iter().enumerate() {
             if *pose != pass.poses[i] {
                 report.poses[pass.kept[i]] = pose.to_transform();
+                if inside(i) {
+                    report.moved_frames += 1;
+                }
             }
         }
     }
@@ -1485,6 +1524,9 @@ fn finish(
     // Fold contiguous identical `NotChecked` groups so unlinked frames between checked neighbours
     // are reported as runs instead of hundreds of single-frame entries.
     report.groups = fold_not_checked(raw_groups);
+    if !report.moved && !aside.is_empty() {
+        report.left_why = why.into();
+    }
     report.decision = if report.moved || !aside.is_empty() {
         Decision::Changed
     } else {

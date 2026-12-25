@@ -1238,3 +1238,39 @@ fn summary_reports_unchecked_and_weakly_held_passes_honestly() {
     assert!(!jar_report.free.is_empty(), "{jar_summary}");
     assert!(jar_summary.contains("weakly"), "{jar_summary}");
 }
+
+#[test]
+fn summary_counts_the_frames_that_actually_moved_and_says_why_none_did() {
+    // One frame 3 degrees off among 48: only it moves. The summary must count the moved frames,
+    // not the size of the main group, and must not claim the others improved.
+    let (_, frames) = pass_of(&block_with_boss(), 0..48, |i| {
+        turned(if i == 20 { 3.0 } else { 0.0 })
+    });
+    let report = check(&frames, &Settings::default());
+    assert!(report.moved, "{report:?}");
+    let summary = report.summary();
+    assert!(summary.contains("1 frame improved"), "{summary}");
+    assert!(
+        !summary.contains("the places of the others improved"),
+        "{summary}"
+    );
+
+    // Set aside only, nothing moved: the summary names the reason the poses were left alone.
+    let (truth, good) = round_trip();
+    let mut frames = good.clone();
+    for i in 30..48 {
+        put(
+            &mut frames[i],
+            &motion(CENTRE, 180.0, DVec3::ZERO).then(&truth[i]),
+        );
+    }
+    let report = check(&frames, &Settings::default());
+    assert_eq!(report.decision, Decision::Changed, "{report:?}");
+    assert!(!report.moved, "{report:?}");
+    let summary = report.summary();
+    assert!(summary.contains("18 frames set aside"), "{summary}");
+    assert!(
+        summary.contains("Nothing to improve") || summary.contains("No clear gain"),
+        "the reason nothing moved is dropped: {summary}"
+    );
+}
