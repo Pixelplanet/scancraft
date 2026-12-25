@@ -224,10 +224,43 @@ impl Report {
                         _ => false,
                     }
                 });
-                let unchecked = if unchecked_frames > 0 {
-                    format!(", {} not checked", count(unchecked_frames))
-                } else {
+                let undetermined_frames: usize = self
+                    .groups
+                    .iter()
+                    .filter(|g| {
+                        matches!(
+                            &g.verdict,
+                            Verdict::NotChecked(reason)
+                                if reason.contains("place could not be determined")
+                        )
+                    })
+                    .map(|g| g.frames.len())
+                    .sum();
+                let unchecked = if unchecked_frames == 0 {
                     String::new()
+                } else if undetermined_frames == unchecked_frames {
+                    let (where_was, whose) = if unchecked_frames == 1 {
+                        ("it was", "its")
+                    } else {
+                        ("they were", "their")
+                    };
+                    format!(
+                        ", {} not checked (left where {where_was}; {whose} place could not be determined)",
+                        count(unchecked_frames)
+                    )
+                } else if undetermined_frames > 0 {
+                    let (where_was, whose) = if undetermined_frames == 1 {
+                        ("it was", "its")
+                    } else {
+                        ("they were", "their")
+                    };
+                    format!(
+                        ", {} not checked ({} left where {where_was}; {whose} place could not be determined)",
+                        count(unchecked_frames),
+                        count(undetermined_frames)
+                    )
+                } else {
+                    format!(", {} not checked", count(unchecked_frames))
                 };
                 if !self.moved {
                     let why = if self.left_why.is_empty() {
@@ -1299,6 +1332,50 @@ fn is_self_contradictory(judged: usize, bad: usize) -> bool {
     judged >= 20 && bad >= 4 && bad * 200 >= judged * 3
 }
 
+/// True if `main` has a step between `a_frame` and `b_frame` where the stored and solved relative
+/// poses jump by more than `s.hold.cut * s.hold.mm` and the step is not a single-frame outlier
+/// that immediately steps back on the next frame.
+fn has_jump_between(
+    main: &[usize],
+    stored: &[Pose],
+    solved: &[Pose],
+    middles: &[DVec3],
+    s: &Settings,
+    a_frame: usize,
+    b_frame: usize,
+) -> bool {
+    let jump_mm = s.hold.cut * s.hold.mm;
+    let rel = |ps: &[Pose], u: usize, v: usize| ps[v].inverse().then(&ps[u]);
+    let step = |u: usize, v: usize| {
+        moved_mm(
+            &rel(stored, u, v),
+            &rel(solved, u, v),
+            middles[u],
+            s.hold.lever,
+        )
+    };
+    let (lo_f, hi_f) = (a_frame.min(b_frame), a_frame.max(b_frame));
+    let lo = main.partition_point(|&m| m < lo_f);
+    let hi = main
+        .partition_point(|&m| m < hi_f)
+        .min(main.len().saturating_sub(1));
+    if hi <= lo {
+        return false;
+    }
+    for k in lo..hi {
+        let (u, v) = (main[k], main[k + 1]);
+        if step(u, v) <= jump_mm {
+            continue;
+        }
+        let persists_after = k + 2 > hi || step(u, main[k + 2]) > jump_mm;
+        let persists_before = k == lo || step(main[k - 1], v) > jump_mm;
+        if persists_after && persists_before {
+            return true;
+        }
+    }
+    false
+}
+
 /// Splits frames into two internally agreeing sides using `agreeing` links (+1) and `conflicts`
 /// (-6), then checks whether the larger side is clearly better supported (>= 1.5x the points of
 /// the other side and at least `min_main` frames). Returns `(winner, new_parts)` when so, or
@@ -1830,6 +1907,20 @@ fn finish(
                 if p.contradicts { ", contradicts" } else { "" }
             ));
         }
+        let ambiguous_jump = !places[0].contradicts
+            && places[0].evidence.fit_judged < s.min_judged
+            && places[1..].iter().any(|other| {
+                !other.contradicts
+                    && has_jump_between(
+                        &main,
+                        &pass.poses,
+                        &poses,
+                        &middles,
+                        s,
+                        places[0].from,
+                        other.from,
+                    )
+            });
         let place = places.swap_remove(0);
         let e = place.evidence;
         verdicts[g] = if place.contradicts && !excused {
@@ -1842,6 +1933,15 @@ fn finish(
                     format!("Only {fits:.0} % of the surface it shares with the rest of the scan fits.")
                 },
             )
+        } else if ambiguous_jump {
+            trace.say(format!(
+                "part at {} ({}): left where it was (candidates span a jump inside main)",
+                part[0],
+                part.len()
+            ));
+            Verdict::NotChecked(
+                "Too little surface is shared with the rest of the pass, and the checked part jumped inside itself, so its place could not be determined.".into(),
+            )
         } else if e.fit_judged < s.min_judged {
             Verdict::NotChecked(
                 "Too little surface is shared with the rest of the scan to tell.".into(),
@@ -1851,7 +1951,7 @@ fn finish(
         } else {
             Verdict::NotChecked("It does not contradict the rest of the scan, but too little shape holds its exact place.".into())
         };
-        if let (false, Some(motion)) = (place.contradicts, place.motion) {
+        if let (false, false, Some(motion)) = (place.contradicts, ambiguous_jump, place.motion) {
             for &i in part {
                 poses[i] = motion.then(&pass.poses[i]);
             }
@@ -2175,6 +2275,43 @@ mod tests {
             ..noise_h
         });
         assert!(strict_retry_proven(&r, &s));
+    }
+
+    #[test]
+    fn has_jump_between_distinguishes_a_jump_from_smooth_drift_and_single_outliers() {
+        let s = Settings::default();
+        let main: Vec<usize> = (0..20).collect();
+        let middles = vec![DVec3::ZERO; 20];
+        let solved: Vec<Pose> = (0..20)
+            .map(|i| Pose {
+                q: glam::DQuat::IDENTITY,
+                t: DVec3::new(i as f64 * 5.0, 0.0, 0.0),
+            })
+            .collect();
+        // Smooth drift: 0.2 mm per step -> 3.8 mm total, no jump.
+        let drifted: Vec<Pose> = solved
+            .iter()
+            .enumerate()
+            .map(|(i, p)| Pose {
+                q: p.q,
+                t: p.t + DVec3::new(0.0, i as f64 * 0.2, 0.0),
+            })
+            .collect();
+        assert!(!has_jump_between(&main, &drifted, &solved, &middles, &s, 0, 19));
+
+        // Single outlier frame at 10 (5 mm off, then back) -> not a jump across the pass.
+        let mut outlier = solved.clone();
+        outlier[10].t.y += 5.0;
+        assert!(!has_jump_between(&main, &outlier, &solved, &middles, &s, 0, 19));
+
+        // Real jump of 5 mm from frame 10 onward -> detected.
+        let mut jumped = solved.clone();
+        for p in &mut jumped[10..] {
+            p.t.y += 5.0;
+        }
+        assert!(has_jump_between(&main, &jumped, &solved, &middles, &s, 0, 19));
+        assert!(!has_jump_between(&main, &jumped, &solved, &middles, &s, 0, 9));
+        assert!(!has_jump_between(&main, &jumped, &solved, &middles, &s, 10, 19));
     }
 
     #[test]

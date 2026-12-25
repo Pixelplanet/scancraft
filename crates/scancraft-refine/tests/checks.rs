@@ -1746,3 +1746,48 @@ fn a_good_open_rim_cup_pass_is_left_bit_for_bit() {
         report.summary()
     );
 }
+
+#[test]
+fn a_group_without_evidence_is_not_carried_across_a_jump() {
+    // Two sides of the block separated by a 78-degree gap (no shared surface). The first side
+    // jumps by 10 degrees half-way through (frames 13..26); the second side (frames 26..40) has
+    // zero evidence against the main part and two candidate places (before or after the jump).
+    // It must be left where it was, and the summary must say its place could not be determined.
+    let shape = block_with_boss();
+    let truth: Vec<Pose> = (0..26).chain(45..59).map(step).collect();
+    let frames: Vec<KeyframeData> = truth
+        .iter()
+        .enumerate()
+        .map(|(i, p)| {
+            let mut f = take(&|q| shape.sdf(q), i as u64, p);
+            if (13..26).contains(&i) {
+                put(&mut f, &turned(10.0).then(p));
+            }
+            f
+        })
+        .collect();
+    let report = check(&frames, &Settings::default());
+    let summary = report.summary();
+    let (before, after) = (
+        wrong_share(&frames, &truth),
+        wrong_share(&report.apply(&frames), &truth),
+    );
+    let carried_unchanged = (26..40).all(|i| report.poses[i] == frames[i].pose);
+    eprintln!(
+        "gap half-way 10: wrong {:.1} -> {:.1} %, kept_unmoved={carried_unchanged}, {summary}",
+        100.0 * before,
+        100.0 * after,
+    );
+    assert!(
+        carried_unchanged,
+        "unchecked group was carried across a jump: {summary}"
+    );
+    assert!(
+        after <= before && after < 0.05,
+        "wrong share rose {before:.3} -> {after:.3}: {summary}"
+    );
+    assert!(
+        summary.contains("could not be determined"),
+        "summary must warn that the group's place could not be determined: {summary}"
+    );
+}
