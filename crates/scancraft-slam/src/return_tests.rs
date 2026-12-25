@@ -683,3 +683,66 @@ fn a_turn_that_moves_no_point_is_no_motion() {
     let nowhere = Transform::from_translation(Vec3::splat(f32::NAN));
     assert_eq!(point_to_plane::settled(&source, &target, nowhere, &[4., 2.], 10).inliers, 0);
 }
+
+/// Stop and Continue, discarded frames and a device clock that starts again: the platter was
+/// touched, or its last turn belongs to frames that are gone.
+#[test]
+fn the_platters_turn_is_forgotten_with_the_frames_it_was_measured_on() {
+    let scene = post(uneven);
+    type Reset = fn(&mut Tracker);
+    let resets: [(&str, Reset); 3] = [
+        ("Continue Pass", |t| assert!(t.begin_locating())),
+        ("discarded frames", |t| t.discard_from(t.keyframes()[t.keyframes().len() / 2].id)),
+        ("a new clock", |t| t.set_frame_context(0, 10, false)),
+    ];
+    for (what, reset) in resets {
+        let mut pass = Pass::new(true);
+        pass.track(&scene, 100, 4000, turning);
+        pass.tracker.paused_ms = 700;
+        pass.tracker.note_pause();
+        reset(&mut pass.tracker);
+        let t = &pass.tracker;
+        assert!(t.platter.is_none(), "{what}: the rate");
+        assert_eq!(t.turn_history.as_ref().map(|h| h.len()), Some(0), "{what}: the turns it is measured on");
+        assert_eq!((t.paused_ms, t.pause_from), (0, None), "{what}: the pause");
+    }
+}
+
+/// Continue Pass a second and a half after Stop, with the part put down another way round. The step
+/// between the two sessions is no turn of the platter.
+#[test]
+fn the_step_to_the_next_session_is_no_turn_of_the_platter() {
+    let scene = post(uneven);
+    let mut pass = Pass::new(true);
+    pass.track(&scene, 0, 36_000, turning);
+    assert!(pass.tracker.begin_locating());
+    let path = |ms: u64| turned(150. + (ms - 37_450) as f32 * 0.01);
+    let found = pass.found(&scene, 37_450, 50, 8, path);
+    let (i, ..) = found.unwrap_or_else(|| panic!("lost: {}", pass.reason()));
+    for ms in (37_500 + i * 50..41_000).step_by(50) {
+        assert!(pass.see(ms, &scene, &path(ms)).is_some_and(|(_, deg)| deg < 1.), "at {ms} ms");
+        let history = pass.tracker.turn_history.as_ref().unwrap();
+        let turned = history.front().zip(history.back()).map_or(0., |(a, b)| a.1.angle_between(b.1).to_degrees());
+        assert!(turned < 32., "at {ms} ms: {turned} degrees in {} ms", TURN_WINDOW_MS);
+    }
+}
+
+/// The device clock goes back while the pass is lost, but not to before its last pose. A place
+/// found by the old clock is not kept until the new one catches up.
+#[test]
+fn a_clock_that_goes_back_during_a_loss_forgets_the_places() {
+    let scene = plate(ground);
+    let far = plate(|x, _| x - 200.);
+    let mut pass = Pass::new(false);
+    pass.track(&scene, 100, 1100, |ms| at_x(0.03 * ms as f32));
+    assert!(pass.see(5000, &scene, &at_x(20.)).is_none());
+    assert!(pass.tracker.has_pending_return(), "{}", pass.reason());
+    assert!(pass.see(3000, &far, &at_x(0.)).is_none());
+    assert!(!pass.tracker.has_pending_return());
+    // The same while Continue Pass looks for its place.
+    assert!(pass.tracker.begin_locating());
+    assert!(pass.see(50_000, &scene, &at_x(20.)).is_none());
+    assert!(!pass.tracker.returns.located.is_empty(), "{}", pass.reason());
+    assert!(pass.see(100, &far, &at_x(0.)).is_none());
+    assert!(pass.tracker.returns.located.is_empty());
+}

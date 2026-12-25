@@ -933,7 +933,7 @@ impl Tracker {
         // The view the scanner finds itself in now need not look like the ones before: no relative
         // support limit from the earlier session (the absolute floor and the locating gates stay).
         self.clear_support();
-        self.platter = None;
+        self.forget_turn();
         self.last_accepted = None;
         self.unconfirmed = None;
         self.velocity = Transform::default();
@@ -998,6 +998,16 @@ impl Tracker {
         }
     }
 
+    /// Forgets how the platter turned and any pause: the next frames are not a continuation of the
+    /// ones that was measured on. The limit itself stays on.
+    fn forget_turn(&mut self) {
+        self.platter = None;
+        if let Some(history) = &mut self.turn_history {
+            history.clear();
+        }
+        (self.paused_ms, self.pause_from) = (0, None);
+    }
+
     /// The capture was paused between the last frame and the next one: the user may have stopped the
     /// platter for that time. Only the caller knows, frames that are merely missing look the same.
     pub fn note_pause(&mut self) {
@@ -1031,14 +1041,13 @@ impl Tracker {
     pub fn set_frame_context(&mut self, frame_index: u64, device_ms: u64, colour_pose: bool) {
         self.last_fit = FitDiag::default();
         // A device clock that went back (a new session, a reconnect) makes the last accepted pose
-        // and the lost-since time meaningless.
-        if self.last_accepted.is_some_and(|(ms, _)| device_ms < ms) {
+        // and the lost-since time meaningless, also when it only went back into the time of a loss.
+        if self.frame_time_ms.is_some_and(|ms| device_ms < ms) {
             self.weak_origin = None;
             self.slide_hold_ms = None;
             self.last_accepted = None;
             self.returns = recovery::Returns::default();
-            self.platter = None;
-            (self.paused_ms, self.pause_from) = (0, None);
+            self.forget_turn();
         }
         if let Some(from) = self.pause_from.take() {
             self.paused_ms += device_ms.saturating_sub(from);
@@ -1333,6 +1342,7 @@ impl Tracker {
     fn rebuild(&mut self) {
         self.registration_model.clear();
         self.clear_support();
+        self.forget_turn();
         self.last_accepted = None;
         if let Some(seed) = self.seed.take() {
             for &(p, n) in &seed.points {
