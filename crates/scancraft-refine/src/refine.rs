@@ -1675,6 +1675,25 @@ mod tests {
         group(frames, Verdict::NotChecked("too little shape".into()))
     }
 
+    /// A fit of the given quality whose frames are `turn` degrees apart.
+    fn fit(turn: f64, quality: f64) -> Option<Pair> {
+        Some(Pair {
+            rel: Pose::small(&[0.0, 0.0, turn.to_radians(), 0.0, 0.0, 0.0], DVec3::ZERO),
+            pivot: DVec3::ZERO,
+            lever: 50.0,
+            info: [[0.0; 6]; 6],
+            loose_info: [[0.0; 6]; 6],
+            directions: [([0.0; 6], 0.0); 6],
+            weak: 0,
+            weakest_share: 0.1,
+            partners: 1000,
+            quality,
+            rms_mm: 0.1,
+            look: Look::default(),
+            lead: f64::INFINITY,
+        })
+    }
+
     #[test]
     fn many_links_of_a_frame_are_capped_in_the_warning_but_not_in_the_refusal() {
         // Held by 24 links: enough together, too little if they count as six.
@@ -1682,6 +1701,52 @@ mod tests {
         assert_eq!(holds(held, 24, 0.35), (false, true));
         assert_eq!(holds(held, 6, 0.35), (false, false));
         assert_eq!(holds(held / 4.0, 24, 0.35), (true, true));
+    }
+
+    #[test]
+    fn a_reference_pair_turns_enough_to_be_independent() {
+        // Neighbouring frames of a dense pass share their speckle: the pair 4 frames on, which
+        // turns 3 degrees, stands for frame 0, not the closer one.
+        let pairs = [(0, 1), (0, 4)];
+        let found = [fit(0.5, 0.99), fit(3.0, 0.8)];
+        let chosen = reference_pairs(&pairs, &found);
+        assert_eq!(chosen.len(), 1);
+        assert_eq!(chosen[0].1.quality, 0.8);
+        // Where none turns that far, the closest one.
+        let found = [fit(0.5, 0.99), fit(1.5, 0.8)];
+        assert_eq!(reference_pairs(&pairs, &found)[0].1.quality, 0.99);
+    }
+
+    #[test]
+    fn where_the_neighbours_fit_worse_the_limit_follows_them_a_little() {
+        let n = 30;
+        let pairs: Vec<(usize, usize)> = (0..n - 1).map(|i| (i, i + 1)).collect();
+        let found: Vec<Option<Pair>> = (0..n - 1)
+            .map(|i| fit(3.0, if i < 15 { 0.9 } else { 0.5 }))
+            .collect();
+        let usual = Usual {
+            quality: 0.9,
+            through: 0.0,
+        };
+        let q = local_quality(n, &pairs, &found, &usual, &PairSettings::default());
+        assert_eq!(q[5], 0.9);
+        assert!((q[25] - 0.72).abs() < 1e-9, "never below four fifths: {}", q[25]);
+    }
+
+    #[test]
+    fn a_poor_fit_counts_against_a_group_where_only_covered_points_show_it() {
+        let usual = Usual {
+            quality: 1.0,
+            through: 0.0,
+        };
+        let e = Evidence {
+            pairs: 10,
+            through: 0,
+            judged: 0,
+            fit_judged: 1000,
+            fits: 500.0,
+        };
+        assert!(e.contradicts(&Settings::default(), &usual));
     }
 
     #[test]

@@ -637,3 +637,20 @@ pub(crate) fn held_projection(info: &M6, lever: f64, y: &V6) -> V6 {
     }
     out
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_handful_of_points_is_no_conflict() {
+        let look = |judged: usize, through: usize| Look {
+            judged: [judged, 0],
+            through: [through, 0],
+            covered: [judged, 0],
+        };
+        assert_eq!(look(29, 10).conflict(), 0.0, "too few points judged");
+        assert_eq!(look(100, 1).conflict(), 0.0, "one point seen through");
+        assert_eq!(look(100, 2).conflict(), 0.02);
+    }
+}
