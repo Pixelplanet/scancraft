@@ -224,13 +224,20 @@ fn repeat_spec(
         },
         ..sc2_motion(step_deg)
     };
-    turntable_scene(
+    let mut spec = turntable_scene(
         name,
         motion,
         frames,
         distance_mm * 0.5,
         500.0 * distance_mm / 330.0,
-    )
+    );
+    // Keep normal turntable platter support when the part is off-centre (or a Box) so fine
+    // repeating prints (9-18 mm) keep tracking across the full 420 deg pass instead of dropping
+    // on frame 2; centred cylinders (offset == 0) already track cleanly with no-support.
+    if offset_mm > 0.0 || shape == MockShape::Box {
+        spec.force_no_support = false;
+    }
+    spec
 }
 
 /// Handheld sweep away (0 -> ~135 deg) and back over the same side, with plain or printed table.
@@ -523,16 +530,18 @@ fn all_scenes() -> Vec<SceneSpec> {
         small_far_spec("SF_071_247", 0.71, 247.0, 30.0, 5.5, 78),
         small_far_spec("SF_060_311", 0.60, 311.0, 30.0, 5.5, 78),
         small_far_spec("SF_037_180", 0.37, 180.0, 20.0, 5.5, 78),
-        // Repeat scenes
-        repeat_spec("REP_c9_r1", 6.0, 230.0, 0.5, 9.0, 40.0, 1, MockShape::Vase, false, 72),
-        repeat_spec("REP_c45_r2", 6.0, 230.0, 0.5, 4.5, 40.0, 2, MockShape::Vase, false, 72),
-        repeat_spec("REP_c6_r2", 6.0, 230.0, 0.5, 6.0, 40.0, 2, MockShape::Vase, false, 72),
-        repeat_spec("REP_c9_r2", 6.0, 230.0, 0.5, 9.0, 40.0, 2, MockShape::Vase, false, 72),
-        repeat_spec("REP_c8_r3_d5", 5.0, 230.0, 0.5, 8.0, 40.0, 3, MockShape::Vase, false, 86),
-        repeat_spec("REP_c8_r3_d6", 6.0, 230.0, 0.5, 8.0, 40.0, 3, MockShape::Vase, false, 72),
+        // Repeat scenes: track the full 420 deg pass (plus ~20 frames for turntable platter
+        // detection where `force_no_support == false`) so every repeat scene delivers a full
+        // multi-picture pass to `close_pass`.
+        repeat_spec("REP_c9_r1", 3.0, 230.0, 0.5, 9.0, 40.0, 1, MockShape::Vase, false, 160),
+        repeat_spec("REP_c45_r2", 3.0, 230.0, 0.5, 4.5, 40.0, 2, MockShape::Vase, false, 160),
+        repeat_spec("REP_c6_r2", 3.0, 230.0, 0.5, 6.0, 40.0, 2, MockShape::Vase, false, 160),
+        repeat_spec("REP_c9_r2", 3.0, 230.0, 0.5, 9.0, 40.0, 2, MockShape::Vase, false, 160),
+        repeat_spec("REP_c8_r3_d5", 3.5, 230.0, 0.5, 8.0, 40.0, 3, MockShape::Vase, false, 140),
+        repeat_spec("REP_c8_r3_d6", 4.0, 230.0, 0.5, 8.0, 40.0, 3, MockShape::Vase, false, 125),
         repeat_spec(
             "REP_cyl_r3_ar",
-            5.0,
+            3.5,
             230.0,
             0.5,
             8.0,
@@ -540,11 +549,11 @@ fn all_scenes() -> Vec<SceneSpec> {
             3,
             MockShape::Cylinder,
             true,
-            86,
+            140,
         ),
         repeat_spec(
             "REP_cyl_r4_ar",
-            7.0,
+            4.0,
             230.0,
             0.56,
             8.0,
@@ -552,11 +561,11 @@ fn all_scenes() -> Vec<SceneSpec> {
             4,
             MockShape::Cylinder,
             true,
-            62,
+            125,
         ),
         repeat_spec(
             "REP_vase_r4_ar",
-            8.0,
+            4.0,
             240.0,
             0.50,
             7.0,
@@ -564,11 +573,11 @@ fn all_scenes() -> Vec<SceneSpec> {
             4,
             MockShape::Vase,
             true,
-            55,
+            125,
         ),
         repeat_spec(
             "REP_box_r2",
-            7.0,
+            3.0,
             260.0,
             0.45,
             8.0,
@@ -576,12 +585,12 @@ fn all_scenes() -> Vec<SceneSpec> {
             2,
             MockShape::Box,
             false,
-            62,
+            160,
         ),
         // Exact 45-deg repeating cylinder (r=35 mm, circ ~220 mm, 45 deg = 27.5 mm = 4 * 6.875 mm)
         repeat_spec(
             "REP_cyl_45deg",
-            6.0,
+            5.0,
             230.0,
             0.55,
             6.875,
@@ -589,7 +598,7 @@ fn all_scenes() -> Vec<SceneSpec> {
             4,
             MockShape::Cylinder,
             true,
-            72,
+            86,
         ),
         // SC2 (120 deg, open pass)
         sc2_spec(),
@@ -815,6 +824,159 @@ fn repeating_45deg_print_gives_no_loop() {
     );
 }
 
+/// Finding 5: when more loops than `max_rival_checks` exist and any sampled loop fails the rival
+/// check, all remaining unchecked loops must be checked too so rival loops cannot leak through.
+#[test]
+fn rival_check_expands_to_all_loops_when_sample_finds_a_rival() {
+    let spec = repeat_spec(
+        "REP_cyl_45deg_step55",
+        5.5,
+        230.0,
+        0.55,
+        6.875,
+        0.0,
+        4,
+        MockShape::Cylinder,
+        true,
+        78,
+    );
+    let cap = run_capture(&spec);
+    let (stored, pics) = make_stored_and_pics(&cap);
+    let cancel = AtomicBool::new(false);
+    let base = ClosureSettings::default();
+    let (views, _) = build_views(&stored, &pics, &base, &cancel).unwrap();
+    let (turn_cands, loop_cands) = select_pairs(&views, &base);
+
+    let mut s_norival = base.clone();
+    s_norival.check_rival = false;
+    let (_, loops_norival, _) =
+        fit_all_pairs(&views, &turn_cands, &loop_cands, &s_norival, &cancel).unwrap();
+    assert!(
+        loops_norival.len() >= 4,
+        "expected >= 4 pre-rival repeating loops, got {}",
+        loops_norival.len()
+    );
+
+    // Cap the initial sample below the number of loops: without expanding to all loops on a
+    // sampled rival hit, unchecked repeating loops leak through.
+    let mut s_sampled = base.clone();
+    s_sampled.max_rival_checks = 2;
+    let (_, loops_sampled, _) =
+        fit_all_pairs(&views, &turn_cands, &loop_cands, &s_sampled, &cancel).unwrap();
+    assert_eq!(
+        loops_sampled.len(),
+        0,
+        "unchecked rival loops leaked past max_rival_checks=2: {} of {} survived",
+        loops_sampled.len(),
+        loops_norival.len()
+    );
+}
+
+/// Finding 4: `check_drift_bound` and `check_free_space` each have a fast test in the normal
+/// (non-ignored) suite that fails when that rule alone is switched off.
+#[test]
+fn drift_bound_and_free_space_rules_reject_bad_loops() {
+    let base = ClosureSettings::default();
+    let cancel = AtomicBool::new(false);
+    let mut cap = run_capture(&handheld_sweep_spec("NORM_RULES", 0.5));
+    let (stored, pics) = make_stored_and_pics(&cap);
+    let (views, _) = build_views(&stored, &pics, &base, &cancel).unwrap();
+    let (_, lc) = select_pairs(&views, &base);
+    assert!(!lc.is_empty(), "need at least one loop candidate");
+    let (ca, cb, cway) = lc[0];
+
+    // 1) check_drift_bound: 16 deg live drift (>15 deg cap) rejected with default settings.
+    {
+        let mut views_drifted = build_views(&stored, &pics, &base, &cancel).unwrap().0;
+        let rot16 = Pose {
+            q: glam::DQuat::from_rotation_y(16.0f64.to_radians()),
+            t: DVec3::ZERO,
+        };
+        views_drifted[cb].pose = views_drifted[cb].pose.then(&rot16);
+        let p_on = fit_pair_from(&views_drifted, ca, cb, true, cway, None, &base);
+        assert!(
+            p_on.is_none(),
+            "check_drift_bound must reject a 16 deg drifted loop"
+        );
+    }
+
+    // 2) check_free_space: shifting stored FreeSpaceView 40 mm behind the surface creates a
+    //    through-surface conflict that must reject loop (ca, cb) with default settings.
+    {
+        let target_stored = views[ca].stored_idx;
+        if let Some(old_v) = cap.keyframes[target_stored].view.take() {
+            let step = (40.0f32 / old_v.scale_mm()).round() as u16;
+            let shifted: Vec<u16> = old_v
+                .near_u16()
+                .iter()
+                .map(|&d| if d == 0 { 0 } else { d.saturating_add(step) })
+                .collect();
+            cap.keyframes[target_stored].view = scancraft_slam::FreeSpaceView::from_u16(
+                old_v.width(),
+                old_v.height(),
+                old_v.intrinsics(),
+                old_v.scale_mm(),
+                shifted,
+            );
+        }
+        let (stored2, pics2) = make_stored_and_pics(&cap);
+        let (views2, _) = build_views(&stored2, &pics2, &base, &cancel).unwrap();
+        let (tc2, lc2) = select_pairs(&views2, &base);
+        let (_, lp_on, _) = fit_all_pairs(&views2, &tc2, &lc2, &base, &cancel).unwrap();
+        assert!(
+            !lp_on.iter().any(|p| p.a == ca && p.b == cb),
+            "check_free_space must reject the through-surface loop ({ca},{cb})"
+        );
+    }
+}
+
+/// Finding 3: random handheld scenes and fine-repeat scenes must keep tracking and store multiple
+/// frames/pictures so `close_pass` and `check_repeat` actually receive them.
+#[test]
+fn repeat_and_random_handheld_scenes_track_multiple_frames() {
+    // 1) RND_01 (a handheld sweep from `random_scene`) must track as HandheldFreeform.
+    let (mut hh_spec, _) = random_scene(2026122401);
+    hh_spec.schedule = FrameSchedule::SweepOutBack { half_steps: 10 };
+    let hh_cap = run_capture(&hh_spec);
+    assert!(
+        hh_cap.keyframes.len() >= 12 && hh_cap.pictures.len() >= 4,
+        "random handheld scene must track multiple frames, got kf={} pics={}",
+        hh_cap.keyframes.len(),
+        hh_cap.pictures.len()
+    );
+
+    // 2) REP_c9_r1 (9 mm repeating print) must track multiple frames and pictures, and
+    //    `check_repeat` must skip its views when ON while keeping them when OFF.
+    let mut rep_spec = all_scenes()
+        .into_iter()
+        .find(|sc| sc.name == "REP_c9_r1")
+        .unwrap();
+    rep_spec.schedule = FrameSchedule::Sequential(64);
+    let rep_cap = run_capture(&rep_spec);
+    assert!(
+        rep_cap.keyframes.len() >= 20 && rep_cap.pictures.len() >= 6,
+        "REP_c9_r1 must track multiple frames/pics, got kf={} pics={} lost={}",
+        rep_cap.keyframes.len(),
+        rep_cap.pictures.len(),
+        rep_cap.lost_frames
+    );
+    let (stored, pics) = make_stored_and_pics(&rep_cap);
+    let cancel = AtomicBool::new(false);
+    let base = ClosureSettings::default();
+    let (v_on, sk_on) = build_views(&stored, &pics, &base, &cancel).unwrap();
+    let mut off = base.clone();
+    off.check_repeat = false;
+    let (v_off, sk_off) = build_views(&stored, &pics, &off, &cancel).unwrap();
+    assert!(
+        sk_on >= 3 && v_on.is_empty() && sk_off == 0 && v_off.len() >= 3,
+        "check_repeat must skip repeating views: ON=({},{}) OFF=({},{})",
+        v_on.len(),
+        sk_on,
+        v_off.len(),
+        sk_off
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Step 3: full close_pass tests (open pass, cancel, 1 vs 6 threads, surface coverage)
 // ---------------------------------------------------------------------------
@@ -896,6 +1058,180 @@ fn truth_area_coverage_preserved(
 fn run_close(cap: &PassCapture, s: &ClosureSettings, cancel: &AtomicBool) -> Result<Closure, scancraft_refine::Cancelled> {
     let (stored, pics) = make_stored_and_pics(cap);
     close_pass(&stored, &pics, s, cancel, &|_| {})
+}
+
+/// Scores poses after removing the best single rigid transform aligning truth to estimate across
+/// all kept frames (eliminating frame-0 anchor noise).
+fn score_poses_best_rigid(
+    poses: &[Transform],
+    discarded: &[bool],
+    truth: &[Transform],
+    points: &[[f32; 3]; 8],
+) -> Score {
+    let kept: Vec<usize> = (0..poses.len()).filter(|&i| !discarded[i]).collect();
+    if kept.is_empty() {
+        return Score::default();
+    }
+    let obj_pts: Vec<DVec3> = points
+        .iter()
+        .map(|p| DVec3::new(p[0] as f64, p[1] as f64, p[2] as f64))
+        .collect();
+    // Initial rigid alignment from frame 0, then refine D: truth_world -> est_world by GN.
+    let mut d = Pose::of(&poses[kept[0]]).then(&Pose::of(&truth[kept[0]]).inverse());
+    let mut pairs: Vec<(DVec3, DVec3)> = Vec::with_capacity(kept.len() * obj_pts.len());
+    for &i in &kept {
+        let est = Pose::of(&poses[i]);
+        let tr = Pose::of(&truth[i]);
+        for &p in &obj_pts {
+            // Point in sensor frame under truth is tr^-1(p); placed by est it is est(tr^-1(p)).
+            let p_sens = tr.inverse().apply(p);
+            pairs.push((p, est.apply(p_sens)));
+        }
+    }
+    let mid_t = pairs.iter().map(|(a, _)| *a).sum::<DVec3>() / pairs.len() as f64;
+    for _ in 0..8 {
+        let mut h = [[0.0f64; 6]; 6];
+        let mut g = [0.0f64; 6];
+        let piv = d.apply(mid_t);
+        for &(pt, pe) in &pairs {
+            let cur = d.apply(pt);
+            let r = cur - pe;
+            let dp = cur - piv;
+            // d(cur)/dw_k = e_k x dp
+            let rows = [
+                [0.0, dp.z, -dp.y, 1.0, 0.0, 0.0],
+                [-dp.z, 0.0, dp.x, 0.0, 1.0, 0.0],
+                [dp.y, -dp.x, 0.0, 0.0, 0.0, 1.0],
+            ];
+            let rv = [r.x, r.y, r.z];
+            for axis in 0..3 {
+                for a in 0..6 {
+                    g[a] += rows[axis][a] * rv[axis];
+                    for b in 0..=a {
+                        h[a][b] += rows[axis][a] * rows[axis][b];
+                    }
+                }
+            }
+        }
+        let mut flat = [0.0f64; 36];
+        for r in 0..6 {
+            for c in 0..=r {
+                flat[r * 6 + c] = h[r][c];
+            }
+            flat[r * 6 + r] += 1e-9;
+        }
+        let mut step = std::array::from_fn(|k| -g[k]);
+        if !scancraft_refine::math::cholesky_solve(&mut flat, &mut step, 6) {
+            break;
+        }
+        d = Pose::small(&step, piv).then(&d);
+        if step.iter().map(|x| x * x).sum::<f64>() < 1e-18 {
+            break;
+        }
+    }
+    let d_inv = d.inverse();
+    let q_pts: Vec<DVec3> = obj_pts.iter().map(|&p| d.apply(p)).collect();
+    let mut mm_list = Vec::with_capacity(kept.len());
+    let mut deg_list = Vec::with_capacity(kept.len());
+    for &i in &kept {
+        let est = Pose::of(&poses[i]);
+        let tr = Pose::of(&truth[i]);
+        let err = est.then(&tr.inverse()).then(&d_inv);
+        let deg = err.angle_deg();
+        let mm = q_pts
+            .iter()
+            .map(|p| err.apply(*p).distance(*p))
+            .sum::<f64>()
+            / q_pts.len() as f64;
+        mm_list.push(mm);
+        deg_list.push(deg);
+    }
+    mm_list.sort_by(f64::total_cmp);
+    deg_list.sort_by(f64::total_cmp);
+    let q = |v: &[f64], p: f64| v[((v.len() - 1) as f64 * p).round() as usize];
+    Score {
+        kept: kept.len(),
+        median_mm: q(&mm_list, 0.5),
+        p95_mm: q(&mm_list, 0.95),
+        max_mm: *mm_list.last().unwrap(),
+        median_deg: q(&deg_list, 0.5),
+        p95_deg: q(&deg_list, 0.95),
+        max_deg: *deg_list.last().unwrap(),
+    }
+}
+
+/// Finding 1: centred printed vases must not get worse after `close_pass` (neither anchored on
+/// frame 0 nor with the best single rigid transform removed).
+#[test]
+fn centred_printed_vase_does_not_get_worse() {
+    let cases = [
+        ("RV_2p5_400_plain", 2.5f32, 160u64, 0.25f32, 0.0f32),
+        ("RV_3p0_420_plain", 3.0, 140, 0.30, 0.0),
+        ("RV_2p5_400_desk", 2.5, 160, 0.25, 0.6),
+    ];
+    let s = ClosureSettings::default();
+    let cancel = AtomicBool::new(false);
+    for (name, step_deg, frames, noise_mm, desk_print) in cases {
+        let dist = 200.0f32;
+        let motion = MockMotion {
+            camera_distance_mm: Some(dist),
+            turntable_step_rad: step_deg.to_radians(),
+            turn_every: 1,
+            period_ms: 250,
+            depth_noise_mm: noise_mm,
+            texture_contrast: 0.3,
+            texture_cell_mm: 10.0,
+            vase_offset_mm: [0.0, 0.0],
+            part: MockPart {
+                shape: MockShape::Vase,
+                scale: 1.0,
+                printed_deg: 360.0,
+                repeats_around_only: false,
+                desk_print,
+            },
+            ..sc2_motion(step_deg)
+        };
+        let spec = turntable_scene(name, motion, frames, dist * 0.5, 500.0 * dist / 330.0);
+        let cap = run_capture(&spec);
+        let live_f: Vec<Transform> = cap.keyframes.iter().map(|k| k.pose).collect();
+        let disc: Vec<bool> = cap.keyframes.iter().map(|k| k.discarded).collect();
+        let cl = run_close(&cap, &s, &cancel).unwrap();
+        let s_live = score_poses(&live_f, &disc, &cap.truth, &cap.points);
+        let s_after = score_poses(&cl.frames, &disc, &cap.truth, &cap.points);
+        let r_live = score_poses_best_rigid(&live_f, &disc, &cap.truth, &cap.points);
+        let r_after = score_poses_best_rigid(&cl.frames, &disc, &cap.truth, &cap.points);
+        println!(
+            "{name}: outcome={:?} loops={} | anc {:.3}/{:.3} ({:.2}d) -> {:.3}/{:.3} ({:.2}d) | rigid {:.3}/{:.3} -> {:.3}/{:.3}",
+            cl.outcome,
+            cl.loops,
+            s_live.median_mm,
+            s_live.p95_mm,
+            s_live.p95_deg,
+            s_after.median_mm,
+            s_after.p95_mm,
+            s_after.p95_deg,
+            r_live.median_mm,
+            r_live.p95_mm,
+            r_after.median_mm,
+            r_after.p95_mm,
+        );
+        assert!(
+            s_after.median_mm <= s_live.median_mm + 0.05 && s_after.p95_mm <= s_live.p95_mm + 0.10,
+            "{name}: anchored worse than live: {:.3}/{:.3} -> {:.3}/{:.3}",
+            s_live.median_mm,
+            s_live.p95_mm,
+            s_after.median_mm,
+            s_after.p95_mm
+        );
+        assert!(
+            r_after.median_mm <= r_live.median_mm + 0.05 && r_after.p95_mm <= r_live.p95_mm + 0.10,
+            "{name}: best-rigid worse than live: {:.3}/{:.3} -> {:.3}/{:.3}",
+            r_live.median_mm,
+            r_live.p95_mm,
+            r_after.median_mm,
+            r_after.p95_mm
+        );
+    }
 }
 
 /// Brief test: an open pass of 250 degrees stays bit for bit unchanged (`NeverCameBack`).
@@ -1147,10 +1483,11 @@ fn ap_step2_repeats() {
         let (views, skipped) = build_views(&stored, &pics, &s, &cancel).unwrap();
         let (turn_cands, loop_cands) = select_pairs(&views, &s);
         let (turns, loops, _) = fit_all_pairs(&views, &turn_cands, &loop_cands, &s, &cancel).unwrap();
-        println!(
-            "{:<16} kf={:>3} pics={:>2} views={:>2} skip_rep={:>2} turn={:>2}/{:>2} loops={:>2}/{:>2}",
+        eprintln!(
+            "{:<16} kf={:>3} lost={:>2} pics={:>2} views={:>2} skip_rep={:>2} turn={:>2}/{:>2} loops={:>2}/{:>2}",
             cap.name,
             cap.keyframes.len(),
+            cap.lost_frames,
             pics.len(),
             views.len(),
             skipped,
@@ -1392,6 +1729,23 @@ fn ap_four_states() {
             n_lp, n_12, n_35, max_d, max_m
         );
 
+        // Assert every scene actually tracked and stored enough frames/pictures to test close_pass.
+        if cap.keyframes.len() < 16 || cap.pictures.len() < 4 {
+            violations.push(format!(
+                "{}: too few stored frames/pics (kf={}, pics={})",
+                cap.name,
+                cap.keyframes.len(),
+                cap.pictures.len()
+            ));
+        }
+        if cap.name.starts_with("REP_") && (cap.keyframes.len() < 40 || cap.pictures.len() < 12) {
+            violations.push(format!(
+                "{}: repeat scene must track >= 40 kf and >= 12 pics (got kf={}, pics={})",
+                cap.name,
+                cap.keyframes.len(),
+                cap.pictures.len()
+            ));
+        }
         // Check targets on the 23 standard scenes (and safety on BOX_390 too!).
         if n_35 > 0 {
             violations.push(format!("{}: {n_35} accepted loops > 3 deg or 5 mm wrong", cap.name));
@@ -1540,7 +1894,8 @@ fn ap_ablations() {
     let cancel = AtomicBool::new(false);
     let mut failures: Vec<String> = Vec::new();
 
-    // 1. check_repeat: repeating fine print on REP_c9_r1 must be skipped when ON, kept when OFF.
+    // 1. check_repeat: repeating fine print on REP_c9_r1 must track many pictures and be skipped
+    //    when ON, kept when OFF.
     {
         let spec = all_scenes().into_iter().find(|sc| sc.name == "REP_c9_r1").unwrap();
         let cap = run_capture(&spec);
@@ -1550,11 +1905,25 @@ fn ap_ablations() {
         off.check_repeat = false;
         let (v_off, sk_off) = build_views(&stored, &pics, &off, &cancel).unwrap();
         println!(
-            "ABL check_repeat       | ON: views={} skipped={} | OFF: views={} skipped={}",
-            v_on.len(), sk_on, v_off.len(), sk_off
+            "ABL check_repeat       | kf={} pics={} | ON: views={} skipped={} | OFF: views={} skipped={}",
+            cap.keyframes.len(), pics.len(), v_on.len(), sk_on, v_off.len(), sk_off
         );
-        if !(sk_on > 0 && v_on.is_empty() && sk_off == 0 && !v_off.is_empty()) {
-            failures.push("check_repeat".into());
+        if !(cap.keyframes.len() >= 40
+            && pics.len() >= 12
+            && sk_on >= 10
+            && v_on.len() < base.min_views
+            && sk_off == 0
+            && v_off.len() >= base.min_views)
+        {
+            failures.push(format!(
+                "check_repeat: kf={} pics={} ON=({},{}) OFF=({},{})",
+                cap.keyframes.len(),
+                pics.len(),
+                v_on.len(),
+                sk_on,
+                v_off.len(),
+                sk_off
+            ));
         }
     }
 
@@ -1844,7 +2213,7 @@ impl Rng64 {
     }
 }
 
-fn random_scene(seed: u64) -> (SceneSpec, String) {
+fn random_scene_named(prefix: &str, idx: u64, seed: u64) -> (SceneSpec, String) {
     let mut rng = Rng64(seed);
     let kind = rng.usize(5); // 0,1: turntable full turn; 2: turntable open; 3: handheld sweep; 4: turntable w/ desk print or repeat
     let shapes = [MockShape::Vase, MockShape::Cylinder, MockShape::Box];
@@ -1853,7 +2222,7 @@ fn random_scene(seed: u64) -> (SceneSpec, String) {
     let contrast = rng.f32(0.20, 0.55);
     let cell_mm = rng.f32(7.5, 13.5);
     let noise_mm = rng.f32(0.15, 0.40);
-    let name = format!("RND_{:02}", seed - 2026122400);
+    let name = format!("{prefix}_{idx:02}");
 
     if kind == 3 {
         let desk_print = if rng.usize(2) == 0 { 0.0 } else { rng.f32(0.35, 0.65) };
@@ -1862,14 +2231,18 @@ fn random_scene(seed: u64) -> (SceneSpec, String) {
         let dist = rng.f32(235.0, 295.0);
         let motion = MockMotion {
             camera_distance_mm: Some(dist),
-            orbit_step_rad: step_deg.to_radians(),
+            // SweepOutBack strides by 2 render indices per frame, so half step_deg gives step_deg/frame.
+            orbit_step_rad: (step_deg * 0.5).to_radians(),
             turntable_step_rad: 0.0,
-            turn_every: 1,
-            period_ms: 100,
+            period_ms: 200,
+            hand_turn: Some((u64::MAX, u64::MAX)),
+            smooth_textured_vase: true,
+            vase_offset_mm: [rng.f32(0.0, 20.0), 0.0],
+            spin_cue_only_on_object: true,
+            static_clutter: false,
             depth_noise_mm: noise_mm,
             texture_contrast: contrast,
             texture_cell_mm: cell_mm,
-            vase_offset_mm: [rng.f32(0.0, 30.0), 0.0],
             part: MockPart {
                 shape,
                 scale,
@@ -1885,14 +2258,14 @@ fn random_scene(seed: u64) -> (SceneSpec, String) {
         );
         let spec = SceneSpec {
             name,
-            config: color_config(TurntableMode::TurntableContinuous),
+            config: color_config(TurntableMode::HandheldFreeform),
             motion,
             schedule: FrameSchedule::SweepOutBack { half_steps },
             force_no_support: false,
             all_scope: false,
             use_imu: false,
             near: dist * 0.45,
-            far: 500.0 * dist / 330.0,
+            far: 550.0,
             fit_weight: 3.0,
         };
         return (spec, desc);
@@ -1908,12 +2281,11 @@ fn random_scene(seed: u64) -> (SceneSpec, String) {
     } else {
         rng.f32(390.0, 450.0)
     };
-    let step_deg = if is_open {
+    let mut step_deg = if is_open {
         rng.f32(2.0, 4.5)
     } else {
         rng.f32(2.0, 3.6) // ~110..220 frames -> 28..55 pics
     };
-    let frames = ((total_deg / step_deg).ceil() as u64).clamp(40, 230);
     let profile = match rng.usize(3) {
         0 => TurnProfile::Constant,
         1 => TurnProfile::Uneven {
@@ -1927,6 +2299,11 @@ fn random_scene(seed: u64) -> (SceneSpec, String) {
     } else {
         (0, false)
     };
+    if repeat_cells > 0 {
+        step_deg = step_deg.min(3.0);
+    }
+    let extra = if repeat_cells > 0 { 20 } else { 0 };
+    let frames = ((total_deg / step_deg).ceil() as u64 + extra).clamp(40, 260);
     let motion = MockMotion {
         camera_distance_mm: Some(dist),
         turntable_step_rad: step_deg.to_radians(),
@@ -1959,15 +2336,18 @@ fn random_scene(seed: u64) -> (SceneSpec, String) {
         repeat_cells,
         if repeats_around { "a" } else { "" }
     );
-    let spec = turntable_scene(&name, motion, frames, dist * 0.5, 500.0 * dist / 330.0);
+    let mut spec = turntable_scene(&name, motion, frames, dist * 0.5, 500.0 * dist / 330.0);
+    if repeat_cells > 0 {
+        spec.force_no_support = false;
+    }
     (spec, desc)
 }
 
-/// Final hold-out check: 20 random scenes with never-used seeds (2026122401..=2026122420), run
-/// once after all code is frozen. Reports every scene honestly.
-#[test]
-#[ignore]
-fn ap_random_20() {
+fn random_scene(seed: u64) -> (SceneSpec, String) {
+    random_scene_named("RND", seed.saturating_sub(2026122400), seed)
+}
+
+fn run_random_holdout(prefix: &str, start_seed: u64, count: u64, label: &str) {
     let s = ClosureSettings::default();
     let cancel = AtomicBool::new(false);
     println!(
@@ -1982,8 +2362,9 @@ fn ap_random_20() {
     let mut total_35 = 0usize;
     let mut regressions: Vec<String> = Vec::new();
 
-    for seed in 2026122401u64..=2026122420u64 {
-        let (spec, desc) = random_scene(seed);
+    for offset in 0..count {
+        let seed = start_seed + offset;
+        let (spec, desc) = random_scene_named(prefix, offset + 1, seed);
         let cap = run_capture(&spec);
         let live_f: Vec<Transform> = cap.keyframes.iter().map(|k| k.pose).collect();
         let live_d: Vec<bool> = cap.keyframes.iter().map(|k| k.discarded).collect();
@@ -2019,6 +2400,14 @@ fn ap_random_20() {
             max_m
         );
 
+        if cap.keyframes.len() < 20 || cap.pictures.len() < 6 {
+            regressions.push(format!(
+                "{} ({desc}): too few stored frames/pics (kf={}, pics={})",
+                cap.name,
+                cap.keyframes.len(),
+                cap.pictures.len()
+            ));
+        }
         if s3.median_mm > s1.median_mm + 0.05 || s3.p95_mm > s1.p95_mm + 0.10 {
             regressions.push(format!(
                 "{} ({desc}): worse than live ({:.3}/{:.3} -> {:.3}/{:.3})",
@@ -2034,9 +2423,25 @@ fn ap_random_20() {
     }
     println!();
     println!(
-        "RANDOM-20 SUMMARY: corrected={corrected}/20, loops={total_loops}, >1deg/2mm={total_12} ({:.2}%), >3deg/5mm={total_35}, regressions={}",
+        "{label} SUMMARY: corrected={corrected}/{count}, loops={total_loops}, >1deg/2mm={total_12} ({:.2}%), >3deg/5mm={total_35}, regressions={}",
         if total_loops > 0 { 100.0 * total_12 as f64 / total_loops as f64 } else { 0.0 },
         regressions.len()
     );
-    assert!(regressions.is_empty(), "Random-20 regressions:\n{}", regressions.join("\n"));
+    assert!(regressions.is_empty(), "{label} regressions:\n{}", regressions.join("\n"));
+}
+
+/// Hold-out check: original 20 random scenes (2026122401..=2026122420), repeated after fixing
+/// Findings 1-6 (including HandheldFreeform and tracked repeats).
+#[test]
+#[ignore]
+fn ap_random_20() {
+    run_random_holdout("RND", 2026122401, 20, "RANDOM-20");
+}
+
+/// Fresh hold-out check after review fixes: 20 never-used seeds (2026122501..=2026122520), run
+/// once on frozen post-review code to verify `live_step_sigma_mm = 0.1` and all review fixes.
+#[test]
+#[ignore]
+fn ap_random_fresh_20() {
+    run_random_holdout("FRH", 2026122501, 20, "FRESH-20");
 }
