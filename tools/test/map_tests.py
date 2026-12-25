@@ -24,16 +24,15 @@ sys.dont_write_bytecode = True
 
 import plan  # noqa: E402
 
-
 def list_tests(exe, cwd, extra):
+    """Run `<exe> --list [extra]` and return the bare test names.
+
+    `--list` lists the non-ignored tests and `--list --ignored` the ignored ones, so the
+    caller unions both.  Parsing is shared with plan.py so every --list consumer agrees.
+    """
     out = subprocess.run([exe, "--list"] + extra, cwd=cwd, stdin=subprocess.DEVNULL,
                          stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    names = []
-    for line in out.stdout.decode("utf-8", "replace").splitlines():
-        line = line.rstrip("\r")
-        if line and not line.endswith(":"):
-            names.append(line)
-    return names, out.returncode
+    return plan.parse_list_lines(out.stdout.decode("utf-8", "replace")), out.returncode
 
 
 def main(argv):
@@ -55,6 +54,7 @@ def main(argv):
         return 2
 
     packages, _ws = plan.run_cargo_metadata(root)
+    src_idx = plan.src_index(packages)
 
     # 1. enumerate the compiled test programs from the build logs
     found = {}   # (package, target) -> (kind, executable)
@@ -62,7 +62,7 @@ def main(argv):
         if not fn.endswith(".json"):
             continue
         with open(os.path.join(logs_dir, fn), "r", encoding="utf-8", errors="replace") as f:
-            for name, target, kind, exe in plan.parse_executables(f):
+            for name, target, kind, exe in plan.parse_executables(f, src_idx):
                 if name not in packages:
                     continue
                 if not os.path.isfile(exe):

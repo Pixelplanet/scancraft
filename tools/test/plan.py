@@ -556,6 +556,24 @@ class Repo(object):
                     stack.append(nxt)
         return seen
 
+    def direct_referencers(self, start_files):
+        """Files that directly reference any of start_files, plus start_files (one hop).
+
+        A transitive closure is not used on purpose: in the app a central module such as
+        app.rs is referenced by almost every file, so a transitive closure from any file it
+        uses would pull in the whole program.  "The modules that use it" means the direct
+        users; a fault that only a transitive user's test catches is a known limit that the
+        fault proof in docs/reports/2026-12-25-test-suite.md measures.
+        """
+        rev = {}
+        for f, targets in self.file_refs.items():
+            for t in targets:
+                rev.setdefault(t, set()).add(f)
+        seen = set(start_files)
+        for cur in start_files:
+            seen |= rev.get(cur, set())
+        return seen
+
     def package_of_file(self, rel):
         d = os.path.dirname(rel)
         while True:
@@ -761,12 +779,12 @@ def select_changed(repo, programs, touched):
             g.add(key[0], key[1], "whole", None, programs)
         reasons.append("%s: touched crate -> all of its test programs" % pkg)
 
-    # 2. reverse file-reference closure from every touched file
+    # 2. files that directly reference every touched file (one hop; see direct_referencers)
     start = set()
     for files in touched_crates.values():
         start |= files
     start |= app_files
-    affected = repo.reverse_closure(start) if start else set()
+    affected = repo.direct_referencers(start) if start else set()
 
     # 3. files that reference the change, in crates that were not touched themselves
     by_pkg = {}
@@ -1028,8 +1046,38 @@ def emit_plan(decision, groups, reasons, warnings, programs, repo, out,
 
 # ---------------------------------------------------------------- cargo json logs
 
-def parse_executables(json_lines):
-    """cargo --message-format json log -> list of (package, target, kind, executable)."""
+def src_index(packages):
+    """absolute target src_path -> package name, from cargo metadata."""
+    idx = {}
+    for name, p in packages.items():
+        for t in p.targets:
+            idx[os.path.normpath(t.src_path)] = name
+    return idx
+
+
+def _name_from_package_id(pkg_id):
+    """Package name from a cargo package_id, old and new (1.99) spec formats.
+
+    Old:  path+file:///r/crates/aaa#aaa@0.1.0   registry+x#dep@1.0.0  -> name@version
+    New:  path+file:///r/apps/scancraft#0.4.0    (fragment is only the version, the
+          name is the last path segment; cargo 1.99 changed the spec for path deps)
+    """
+    if "#" in pkg_id:
+        head, frag = pkg_id.rsplit("#", 1)
+        if "@" in frag:
+            return frag.split("@")[0]
+        path = head.split("file://")[-1]
+        return path.rstrip("/").rsplit("/", 1)[-1]
+    return pkg_id.split()[0] if pkg_id.split() else ""
+
+
+def parse_executables(json_lines, src_idx=None):
+    """cargo --message-format json log -> list of (package, target, kind, executable).
+
+    `src_idx` maps absolute target src_path to package name (see src_index); when
+    given it is authoritative, because the package_id no longer carries the name for
+    path dependencies on cargo 1.99. Without it the name is parsed from package_id.
+    """
     out = []
     for line in json_lines:
         line = line.strip()
@@ -1048,11 +1096,11 @@ def parse_executables(json_lines):
         profile = msg.get("profile", {})
         if not target.get("test") or not profile.get("test"):
             continue
-        pkg_id = msg.get("package_id", "")
-        if "#" in pkg_id:
-            name = pkg_id.split("#")[-1].split("@")[0]
-        else:
-            name = pkg_id.split()[0] if pkg_id.split() else ""
+        name = ""
+        if src_idx:
+            name = src_idx.get(os.path.normpath(target.get("src_path", "")), "")
+        if not name:
+            name = _name_from_package_id(msg.get("package_id", ""))
         kinds = target.get("kind", [])
         kind = "lib" if ("lib" in kinds or "rlib" in kinds) else (
             "bin" if "bin" in kinds else "test")
@@ -1065,6 +1113,33 @@ def parse_executables(json_lines):
 def _read_touched(path):
     with open(path, "r", encoding="utf-8", errors="replace") as f:
         return [l.rstrip("\r\n") for l in f if l.strip()]
+
+
+_LIST_SUMMARY_RE = re.compile(r"^\d+ tests?, \d+ benchmarks?$")
+
+
+def parse_list_lines(text):
+    """Parse `cargo test -- --list` output into bare test names.
+
+    libtest prints one `<qualified::name>: test` line per test (`: benchmark` for
+    benchmarks) and a trailing `<N> tests, <M> benchmarks` summary; blank lines and
+    headers are skipped.  `--list` lists the non-ignored tests, `--list --ignored` the
+    ignored ones.  Every consumer of a --list capture must go through this, otherwise
+    the ': test' suffix and the summary line look like extra tests.
+    """
+    names = []
+    for line in text.splitlines():
+        line = line.rstrip("\r")
+        if not line or _LIST_SUMMARY_RE.match(line):
+            continue
+        for suffix in (": test", ": benchmark"):
+            if line.endswith(suffix):
+                line = line[:-len(suffix)]
+                break
+        # a line without the suffix is already a bare name (a cleaned capture)
+        if line:
+            names.append(line)
+    return names
 
 
 def _find_map(root, map_path):
@@ -1092,8 +1167,13 @@ def main(argv):
     root = os.path.abspath(opt("--root", "."))
 
     if cmd == "executables":
+        try:
+            pkgs, _ws = run_cargo_metadata(root)
+            idx = src_index(pkgs)
+        except Exception:
+            idx = None
         with open(opt("--log"), "r", encoding="utf-8", errors="replace") as f:
-            for name, target, kind, exe in parse_executables(f):
+            for name, target, kind, exe in parse_executables(f, idx):
                 print("%s\t%s\t%s\t%s" % (name, target, kind, exe))
         return 0
 
@@ -1187,10 +1267,17 @@ def main(argv):
                 print("%s\t%s" % (n, prog.tests[n]))
         return 0
 
+    if cmd == "names":
+        # print the bare test names of a raw `cargo test -- --list` capture
+        with open(opt("--list"), "r", encoding="utf-8", errors="replace") as f:
+            for n in parse_list_lines(f.read()):
+                print(n)
+        return 0
+
     if cmd == "drift":
         prog = programs.get((opt("--package"), opt("--target")))
         with open(opt("--list"), "r", encoding="utf-8", errors="replace") as f:
-            fresh = set(l.rstrip("\r\n") for l in f if l.strip())
+            fresh = set(parse_list_lines(f.read()))
         mapped = set(prog.tests) if prog else set()
         for n in sorted(fresh - mapped):
             print("EXTRA\t%s" % n)
@@ -1209,7 +1296,7 @@ def main(argv):
                 continue
             key = tuple(fn[:-5].split("__", 1))
             with open(os.path.join(lists_dir, fn), "r", encoding="utf-8", errors="replace") as f:
-                fresh_programs[key] = set(l.rstrip("\r\n") for l in f if l.strip())
+                fresh_programs[key] = set(parse_list_lines(f.read()))
         problems = []
         all_fresh = set()
         for key, names in fresh_programs.items():
