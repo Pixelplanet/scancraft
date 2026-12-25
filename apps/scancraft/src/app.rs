@@ -4558,6 +4558,7 @@ impl ScanCraftApp {
             let asked = self.pending_close || self.save_all_queue.is_some();
             self.pending_close = false;
             self.save_name_focus = false;
+            self.save_from_card = false;
             if self.save_all_queue.take().is_some() {
                 self.quit_confirmed = false;
             }
@@ -4641,8 +4642,15 @@ impl ScanCraftApp {
         self.busy = Some(label.to_string());
         self.say(Tone::Normal, format!("{label}…"));
         let tx = self.job_tx.clone();
+        let label = label.to_string();
         self.rt.spawn_blocking(move || {
-            let _ = tx.blocking_send(job());
+            // A panicking job must not wedge the app: it ends as a failure like any other, so
+            // what it held (the busy label, a save's `saving`) is let go with its result.
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)).unwrap_or_else(|p| {
+                let what = p.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| p.downcast_ref::<String>().cloned()).unwrap_or_else(|| "unknown error".to_string());
+                JobResult::Failed(format!("{label} failed unexpectedly: {what}"))
+            });
+            let _ = tx.blocking_send(result);
         });
     }
 
@@ -6183,8 +6191,12 @@ impl ScanCraftApp {
                 JobResult::AddedProject { name, passes } => self.install_added(name, passes),
                 JobResult::Exported(message) => self.say(Tone::Success, message),
                 JobResult::Failed(message) => {
-                    // A failed save must not close the tab it was for, nor quit.
+                    // A failed save must not close the tab it was for, nor quit, nor stay
+                    // "saving" (that blocked the tab's name edit forever), nor keep the card's
+                    // mark on the preferences (a later direct save would overwrite them).
                     self.pending_close = false;
+                    self.project.saving = None;
+                    self.save_from_card = false;
                     if self.save_all_queue.take().is_some() {
                         self.quit_confirmed = false;
                     }
@@ -17153,7 +17165,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn save_all_saves_every_tab_even_when_an_open_arrives_meanwhile() {
+    fn an_open_arriving_during_save_all_ends_the_quit_and_leaves_the_rest() {
         let dir = temp_dir("save-all-open");
         let (a, b, c) = (dir.join("A"), dir.join("B"), dir.join("C"));
         let mut maker = app();
@@ -17173,17 +17185,19 @@ pub(crate) mod tests {
         }
         assert_eq!(app.dirty_names().len(), 2);
         app.save_all_then_quit();
-        // A double-click on C while the first save runs.
+        // A double-click on C while the first save runs: the user did something else, so the
+        // waiting Save All ends (silently); C still opens once the save is done.
         app.request_open(crate::storage::OpenRequest::Path(c.clone()));
+        assert!(app.save_all_queue.is_none(), "the open ends the waiting Save All");
         for _ in 0..4 {
             finish_job(&mut app);
             app.poll_jobs();
         }
         finish_job(&mut app);
-        assert!(!app.any_dirty(), "both tabs saved: {}", app.status);
-        assert_eq!(scancraft_io::project::load_project(&b).unwrap().0.passes.len(), 2);
-        assert_eq!(scancraft_io::project::load_project(&a).unwrap().0.passes.len(), 2);
-        assert!(!app.close_window && !app.quit_confirmed, "the quit stops for the project that was opened");
+        assert_eq!(scancraft_io::project::load_project(&a).unwrap().0.passes.len(), 2, "A was being saved: {}", app.status);
+        assert!(app.tab_labels()[1].dirty, "B stays as it was, unsaved");
+        assert_eq!(scancraft_io::project::load_project(&b).unwrap().0.passes.len(), 1, "B keeps its earlier save");
+        assert!(!app.close_window && !app.quit_confirmed, "no quit from the ended Save All");
         assert_eq!(app.tabs.len(), 3, "C opened: {}", app.status);
         app.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
@@ -22464,5 +22478,11 @@ pub(crate) mod tests {
     mod audit {
         use super::*;
         include!("audit_tests.rs");
+    }
+
+    /// The review findings of 2026-12-25 on the save dialog (saving and quitting).
+    mod review {
+        use super::*;
+        include!("review_tests.rs");
     }
 }

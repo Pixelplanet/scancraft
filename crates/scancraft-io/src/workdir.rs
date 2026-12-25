@@ -151,6 +151,24 @@ fn sha256_of(path: &Path) -> Result<String, IoError> {
     Ok(hasher.finalize().iter().map(|b| format!("{b:02x}")).collect())
 }
 
+/// The folder a new bundle goes into. Created here, inside the save job, not when the target is
+/// chosen: only when the save really goes ahead (the conflict and lock questions are answered by
+/// then). A folder that cannot be created says so in plain words, naming it.
+fn create_bundle_folder(dest: &Path) -> Result<(), IoError> {
+    let Some(parent) = dest.parent().filter(|p| !p.as_os_str().is_empty()) else {
+        return Ok(());
+    };
+    fs::create_dir_all(parent).map_err(|e| {
+        // Without the "(os error N)" tail: the status line names the folder and the reason.
+        let reason = e.to_string();
+        let reason = match reason.rfind(" (os error") {
+            Some(i) if reason.ends_with(')') => &reason[..i],
+            _ => &reason,
+        };
+        IoError::CannotCreateFolder(format!("The folder {} could not be created: {reason}", parent.display()))
+    })
+}
+
 /// A new, empty folder `<root>/<stem>-<id>`.
 fn create_unique(root: &Path, stem: &str) -> Result<PathBuf, IoError> {
     fs::create_dir_all(root)?;
@@ -246,6 +264,7 @@ impl WorkFolder {
     /// `dest` may exist: the first save replaces it.
     pub fn create(dest: &Path, root: &Path) -> Result<WorkFolder, IoError> {
         let dest = std::path::absolute(dest)?;
+        create_bundle_folder(&dest)?;
         let lock = LockFile::lock_project(&dest)?;
         let stem = dest.file_stem().and_then(|s| project::file_stem_for(&s.to_string_lossy())).unwrap_or_else(|| "Project".into());
         let dir = create_unique(root, &stem)?;
@@ -385,6 +404,7 @@ impl WorkFolder {
         if dest == self.state.bundle {
             return self.save(contents);
         }
+        create_bundle_folder(&dest)?;
         let lock = LockFile::lock_project(&dest)?;
         let report = self.write_to(&dest, contents)?;
         self.lock = lock;

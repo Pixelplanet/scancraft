@@ -136,6 +136,10 @@ pub struct TabLabel {
     /// "… (read-only)" and "… (recovered)" are not given names.
     pub named: bool,
     pub dirty: bool,
+    /// Whether a save would write anything (the Save card's Save is disabled without it:
+    /// "Nothing to save yet"). An emptied project — all scans undone or deleted — is dirty only
+    /// through its staged recordings and cannot be saved.
+    pub savable: bool,
     /// Its project folder or bundle file.
     pub path: Option<std::path::PathBuf>,
     /// A bundle's working folder (`None`: not a bundle).
@@ -269,10 +273,10 @@ impl ScanCraftApp {
             .map(|(i, t)| {
                 if i == self.active_tab {
                     let copy_of = self.project.store.read_only_source().map(std::path::Path::to_path_buf);
-                    TabLabel { name: self.project.name.clone(), named: self.project.named, dirty: self.dirty(), path: self.project.path.clone(), work_dir: self.project.store.work_dir(), copy_of, active: true }
+                    TabLabel { name: self.project.name.clone(), named: self.project.named, dirty: self.dirty(), savable: self.has_geometry() || !self.passes.is_empty(), path: self.project.path.clone(), work_dir: self.project.store.work_dir(), copy_of, active: true }
                 } else {
                     let copy_of = t.project.store.read_only_source().map(std::path::Path::to_path_buf);
-                    TabLabel { name: t.project.name.clone(), named: t.project.named, dirty: t.dirty, path: t.project.path.clone(), work_dir: t.project.store.work_dir(), copy_of, active: false }
+                    TabLabel { name: t.project.name.clone(), named: t.project.named, dirty: t.dirty, savable: !t.passes.is_empty() || t.merged.is_some() || t.mesh.is_some(), path: t.project.path.clone(), work_dir: t.project.store.work_dir(), copy_of, active: false }
                 }
             })
             .collect()
@@ -281,6 +285,7 @@ impl ScanCraftApp {
     /// Switches to tab `i`.
     pub fn switch_tab(&mut self, i: usize) {
         if self.tabs_blocked().is_none() {
+            self.end_save_all();
             self.show_tab(i);
         }
     }
@@ -424,6 +429,7 @@ impl ScanCraftApp {
     /// project stays as it is in its own tab.
     pub fn new_tab(&mut self) {
         if self.tabs_blocked().is_none() {
+            self.end_save_all();
             self.add_empty_tab();
         }
     }
@@ -452,6 +458,7 @@ impl ScanCraftApp {
         if i >= self.tabs.len() || self.tabs_blocked().is_some() {
             return;
         }
+        self.end_save_all();
         if i != self.active_tab {
             self.switch_tab(i);
         }
@@ -466,6 +473,7 @@ impl ScanCraftApp {
     /// Closing the last tab leaves one empty project. The project's lock is released and a
     /// bundle's working folder removed (unsaved changes in it are lost: the caller asked first).
     pub fn close_active_tab(&mut self) {
+        self.end_save_all();
         self.close_prompt = None;
         self.pending_close = false;
         let closing = self.project.name.clone();
@@ -541,21 +549,29 @@ impl ScanCraftApp {
     /// Waiting Track Again results are named in one sentence; Save All is offered only where
     /// there are unsaved changes to save (saving does not keep a result).
     pub fn quit_question(&self) -> (String, Option<&'static str>) {
+        // What Save All can save, and what it cannot: a project with no scans left has nothing
+        // to save (the close question says the same about it), so it is named instead of queued.
+        let labels = self.tab_labels();
+        let savable: Vec<&TabLabel> = labels.iter().filter(|t| t.dirty && t.savable).collect();
         let unsaved = self.dirty_without_name();
-        let mut message = if self.any_dirty() {
-            if unsaved.is_empty() {
-                format!("Unsaved changes in {}. Save them before quitting?", self.dirty_names().join(", "))
-            } else {
-                format!(
-                    "Unsaved changes in {}. Save All asks where to save {}{}.",
-                    self.dirty_names().join(", "),
-                    unsaved.join(", "),
-                    if unsaved.len() == 1 { ", which was never saved" } else { ", which were never saved" }
-                )
-            }
-        } else {
+        let names = savable.iter().map(|t| t.name.as_str()).collect::<Vec<_>>().join(", ");
+        let mut message = if savable.is_empty() {
             String::new()
+        } else if unsaved.is_empty() {
+            format!("Unsaved changes in {names}. Save them before quitting?")
+        } else {
+            format!(
+                "Unsaved changes in {names}. Save All asks where to save {}{}.",
+                unsaved.join(", "),
+                if unsaved.len() == 1 { ", which was never saved" } else { ", which were never saved" }
+            )
         };
+        for (i, t) in labels.iter().enumerate() {
+            if t.dirty && !t.savable {
+                let sentence = format!("{} has no scans left, so there is nothing to save in it{}.", t.name, self.tab_way_back(i));
+                message = if message.is_empty() { sentence } else { format!("{message} {sentence}") };
+            }
+        }
         let waiting = self.waiting_track_again_count();
         if waiting > 0 {
             let sentence = if waiting == 1 {
@@ -566,7 +582,24 @@ impl ScanCraftApp {
             message = if message.is_empty() { sentence } else { format!("{message} {sentence}") };
         }
         message += self.quit_raw_note().unwrap_or_default();
-        (message, self.any_dirty().then_some("Save All"))
+        (message, (!savable.is_empty()).then_some("Save All"))
+    }
+
+    /// How tab `i`'s emptied project gets its passes back, for the quit question (the close
+    /// question's [`Self::way_back`] for the active tab).
+    fn tab_way_back(&self, i: usize) -> &'static str {
+        let (undo, redo) = if i == self.active_tab {
+            (self.history.can_undo(), self.history.can_redo())
+        } else {
+            (self.tabs[i].history.can_undo(), self.tabs[i].history.can_redo())
+        };
+        if redo {
+            " · Redo brings back what was undone"
+        } else if undo {
+            " · Undo brings back what was deleted"
+        } else {
+            ""
+        }
     }
 
     /// An open project (of any tab) whose folder, bundle or recordings lie inside `folder`.
@@ -655,10 +688,10 @@ impl ScanCraftApp {
         });
     }
 
-    /// Projects with unsaved changes that have no name: Save All opens the Save card for each of
-    /// them in turn (a named one saves to the default place directly).
+    /// Projects with unsaved changes that have no name and something to save: Save All opens the
+    /// Save card for each of them in turn (a named one saves to the default place directly).
     pub fn dirty_without_name(&self) -> Vec<String> {
-        self.tab_labels().into_iter().filter(|t| t.dirty && t.path.is_none() && !t.named).map(|t| t.name).collect()
+        self.tab_labels().into_iter().filter(|t| t.dirty && t.path.is_none() && !t.named && t.savable).map(|t| t.name).collect()
     }
 
     /// Why the quit dialog's Save All cannot start now (it switches between tabs).
@@ -702,7 +735,9 @@ impl ScanCraftApp {
             return;
         }
         self.close_prompt = None;
-        let queue: std::collections::VecDeque<usize> = self.tab_labels().iter().enumerate().filter(|(_, t)| t.dirty).map(|(i, _)| i).collect();
+        // Only what a save would write: an emptied project (no scans left) stays out and is
+        // named in the question instead.
+        let queue: std::collections::VecDeque<usize> = self.tab_labels().iter().enumerate().filter(|(_, t)| t.dirty && t.savable).map(|(i, _)| i).collect();
         self.save_all_queue = Some(queue);
         self.save_next_for_quit();
     }
@@ -758,44 +793,67 @@ impl ScanCraftApp {
         }
     }
 
+    /// Ends a Save All that is waiting (for the Save card or the next tab): the user did
+    /// something else — opened, added, switched or closed a tab — so the quit is off. It says
+    /// nothing and the tabs stay as they are.
+    pub(super) fn end_save_all(&mut self) {
+        if self.save_all_queue.take().is_some() {
+            self.quit_confirmed = false;
+        }
+    }
+
     /// Saves the next project of the Save All queue, or quits when none is left. A project that
     /// was asked to open meanwhile (a double-click, a drop) stops the quit: it opens instead, and
     /// the user quits again when ready.
     pub(super) fn save_next_for_quit(&mut self) {
-        let Some(queue) = self.save_all_queue.as_mut() else { return };
-        let Some(i) = queue.pop_front() else {
-            self.save_all_queue = None;
-            if !self.pending_open.is_empty() {
+        loop {
+            let Some(queue) = self.save_all_queue.as_mut() else { return };
+            let Some(i) = queue.pop_front() else {
+                self.save_all_queue = None;
+                // The window closes by itself only while nothing unsaved is left in any tab,
+                // whatever led here: ask again about what is still unsaved.
+                if self.any_dirty() {
+                    self.close_prompt = Some(ClosePrompt::Quit);
+                    return;
+                }
+                if !self.pending_open.is_empty() {
+                    self.quit_confirmed = false;
+                    self.say(Tone::Warning, "Saved everything; not quitting, since a project was opened meanwhile");
+                    return;
+                }
+                // Saving does not keep a waiting Track Again result: ask again instead of quitting
+                // and dropping it.
+                if self.any_track_again_waits() {
+                    self.close_prompt = Some(ClosePrompt::Quit);
+                    return;
+                }
+                self.confirm_quit();
+                return;
+            };
+            // A tab that is clean now or has nothing left to save is skipped: it may have changed
+            // since it was queued.
+            if self.tab_labels().get(i).map_or(true, |t| !t.dirty || !t.savable) {
+                continue;
+            }
+            // Never save another tab in its place.
+            if !self.show_tab(i) {
+                let why = self.tabs_held().unwrap_or("the tab is gone");
+                self.save_all_queue = None;
                 self.quit_confirmed = false;
-                self.say(Tone::Warning, "Saved everything; not quitting, since a project was opened meanwhile");
+                self.say(Tone::Error, format!("Save All stopped: could not switch to the next project ({why})"));
                 return;
             }
-            // Saving does not keep a waiting Track Again result: ask again instead of quitting
-            // and dropping it.
-            if self.any_track_again_waits() {
-                self.close_prompt = Some(ClosePrompt::Quit);
-                return;
+            match self.project.path.clone() {
+                Some(path) => self.save_project(path),
+                None if self.project.named => {
+                    let target = self.default_save_target();
+                    self.save_project(target);
+                }
+                // Never saved and without a name: the Save card asks (the queue stays as it is; the
+                // save that follows carries on with it).
+                None => self.open_tool(Tool::SaveProject),
             }
-            self.confirm_quit();
             return;
-        };
-        // Never save another tab in its place.
-        if !self.show_tab(i) {
-            let why = self.tabs_held().unwrap_or("the tab is gone");
-            self.save_all_queue = None;
-            self.quit_confirmed = false;
-            self.say(Tone::Error, format!("Save All stopped: could not switch to the next project ({why})"));
-            return;
-        }
-        match self.project.path.clone() {
-            Some(path) => self.save_project(path),
-            None if self.project.named => {
-                let target = self.default_save_target();
-                self.save_project(target);
-            }
-            // Never saved and without a name: the Save card asks (the queue stays as it is; the
-            // save that follows carries on with it).
-            None => self.open_tool(Tool::SaveProject),
         }
     }
 
