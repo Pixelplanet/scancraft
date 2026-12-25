@@ -992,3 +992,17 @@ scan, save, exact replay); plug/unplug, a moving-scanner scan and the review fin
   57-63 of 64; a late first colour picture loses 29 of 30 at every frame time. Existing sets baseline: 0 fused wrong
   in all 118 measured passes of measures 4-7 + seeds 701-724 and the `cg_review_*` scenes. Later steps remove the
   ignores as rules 1-7 fix the scenes.
+- 2026-12-25 (agent pool, branch `agent/j-20261224-153848-73d0`, steps B-point-1 and C of the colour-s2 brief) —
+  **A joint pass starts with its first colour picture; a far pose after a loss needs surface-alone evidence**
+  (`5fdbd1e1`, `4cc90b0c`; report: step-C section of `docs/reports/2026-12-24-colour-s2-faults-visible.md`).
+  Point 1: the late-first-picture rows go from 29 of 30 lost to 1-4 lost, 0 fused wrong. Rule 3: after a loss, a
+  pose more than a quarter turn from where the motion led, or beyond reach over the lost time, is Decided only
+  when the surface alone holds all six directions and fits nowhere else; two frames agreeing with each other no
+  longer decide it (root cause: a Dropped-but-sure frame becomes the tentative pose, and the next wrong frame
+  within NEAR of that path was decided by `resumed`). The repeat=6 vase (115.7 deg off) now fuses 0 wrong at every
+  cover of 6-10 frames and every frame time; the repeat=4 cylinder (70.7 deg off, under the quarter turn and
+  within reach) still fuses wrong — open, needs point 2's repeat mark. Cost on the existing sets (118 passes,
+  6356 frames): 0 fused wrong before and after, lost +51 = 0.80 % (under the 1 % stop condition), concentrated in
+  five weak-texture passes; the Continue-cylinder table scene loses 8 more frames (a cylinder's surface cannot
+  hold the rotation about its own axis, so surface-alone evidence never fires there — point 4 is the intended
+  fix). `joint` stays off by default.

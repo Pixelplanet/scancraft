@@ -180,3 +180,167 @@ cargo test --release -p scancraft-pipeline --test colour_geometry -- --ignored -
 CG_SCENE='H_8_240_0.5_9_30_0.3_0+shape=2+covered=8-14+period=100' CG_SPEC=anchor,edge,joint CG_FRAMES=64 \
   cargo test --release -p scancraft-pipeline --test colour_geometry -- --ignored --nocapture --exact cg_probe
 ```
+
+---
+
+# Step C: a far pose after a loss needs surface-alone evidence (build point 3)
+
+Commit `4cc90b0c` on `agent/j-20261224-153848-73d0`. Rule 3 of the brief: after a loss, a pose far
+from where the motion led is no longer decided by two frames that agree with each other; it needs
+evidence a repeat cannot give — the surface alone holding all six directions and fitting nowhere
+else. Otherwise the frame stays lost.
+
+## Root cause
+
+Found by instrumenting `judge` on the step-A repeating-print scene
+`H_7_230_0.56_8_50_0.3_0+shape=1+repeat=4+around=1+covered=10-16` at 150 ms (12 frames fused
+70.7 degrees off):
+
+- Frames 17-18 (first colour back after the cover) are Dropped but `sure`, so `note_tentative`
+  in `conclude` stores their wrong poses as the tentative path.
+- Frame 19's wrong pose lies within NEAR of that tentative path, so judge's `resumed` branch
+  decides it (Decided, continues=true) and the pass continues one repeat off for 12 frames.
+- Two frames agreeing with each other became the evidence — exactly what rule 3 forbids.
+
+## What changed (all in `crates/scancraft-slam/src/joint.rs`)
+
+- `judge()` takes a new `surface_alone` argument. When the pass is lost and the pose is far from
+  where the motion led (new `far_from_led`), the `resumed` branch no longer decides; the pose is
+  Decided only when the surface fits as usual AND `surface_alone`, otherwise Dropped (the frame
+  stays lost, never Tentative or Followed).
+- `far_from_led`: far = more than a quarter turn (90 deg) from the led pose (the measured step
+  carried on over the whole lost time), or beyond `reach` over the lost time from the last decided
+  pose (both components). Without a measured motion (`joint.step` None) nothing leads anywhere and
+  no pose is far, so the rule does not fire — this keeps the pass bootstrap bit-identical.
+  Without a last decided pose every pose is far.
+- New `Tracker::surface_holds_all_six`: the surface alone (colour weight 0, `trusted_surface`
+  floor, misfit within `most_misfit`) holds the pose in all six directions, weakest eigenvalue
+  against the same margin `pinned()` uses.
+- `joint_frame` passes `surface_alone` = lost && surface_holds_all_six && at least one rival
+  candidate apart from the best was tried && every rival's surface misfit is worse by the DISTINCT
+  margin (like `distinct` but allowed while lost). `joint_vouches` passes lost &&
+  surface_holds_all_six (no rivals are tried there; the re-location already compared independent
+  starts).
+- The Followed path in `joint_frame` skips far poses after a loss too.
+- New unit test `a_far_pose_after_a_loss_needs_the_surface_alone`; the three existing `judge()`
+  call sites in tests pass `surface_alone=false`.
+- New ignored scene test `step_c_repeating_print_covers`: the brief's two repeating prints with
+  covers of 6, 8 and 10 frames at 100/150/330 ms.
+
+## Before / after, the brief's table scenes (anchor,edge,joint)
+
+Columns: lost / fused / fused wrong / tracked wrong (shown at a wrong pose, not fused).
+
+| scene | period | before | after |
+| --- | --- | --- | --- |
+| cylinder repeat=4, covered 10-16 | 100 ms | 29 / 1 / 0 / 0 | 29 / 1 / 0 / 0 (unchanged) |
+| cylinder repeat=4, covered 10-16 | 150 ms | 9 / 21 / **12** / **12** | 9 / 21 / **12** / **12** (unchanged, see open scene below) |
+| cylinder repeat=4, covered 10-16 | 330 ms | 9 / 21 / **12** / **12** | 9 / 21 / **12** / **12** (unchanged) |
+| vase repeat=6, covered 10-18 | 100 ms | 29 / 1 / 0 / 0 | 29 / 1 / 0 / 0 (unchanged) |
+| vase repeat=6, covered 10-18 | 150 ms | 11 / 19 / **10** / **10** | **21 / 9 / 0 / 0** (wrong return refused; pass ends lost) |
+| vase repeat=6, covered 10-18 | 330 ms | 11 / 19 / **10** / **10** | **21 / 9 / 0 / 0** (same) |
+| vase ordinary, covered 8-14 | 100 ms | 41 / 23 / 0 / 0 | 41 / 23 / 0 / 0 (unchanged; a round-1 regression here was fixed) |
+| box ordinary, covered 8-14 | 100/150/330 ms | unchanged | unchanged |
+| all other table scenes | all | unchanged | unchanged |
+
+The repeat=6 wrong return (115.7 deg off, more than a quarter turn from the led pose) is caught by
+the quarter-turn criterion. With the rule switched off the scene returns to 10 fused wrong and 10
+shown wrong — the scene-level rule-off check.
+
+## Open scene (stop condition after two rounds)
+
+**Cylinder repeat=4, covered 10-16, at 150 and 330 ms still fuses 12 frames 70.7 degrees off.**
+The wrong pose is 72.7 deg from the led pose — under the quarter turn — and within reach of the
+last decided pose (0.4 deg, 60 mm against 110 deg, 138 mm over the lost time), so it is not far by
+the brief's definition. This scene needs point 2's repeat mark (`astray` refuses poses far from
+the led motion when `repeat_mm` is set); point 2 was not built (the server moved to step C
+directly). Per the brief's stop condition ("after two rounds a scene of the table still fuses
+wrong"), this scene stays open and is reported here rather than loosened.
+
+Rounds taken: round 1 (WIP commit `2d82a159`, quarter-turn + reach from last decided, early-return
+far when no step — caused a +22 lost regression on the ordinary vase, fixed in round 2 by
+"no measured step → not far"); round 2 (reach from last decided works without a step; rival
+requirement added to surface_alone); round 3 (final: followed path also skips far poses after a
+loss — this removed the last 2 shown-wrong frames of the repeat=6 scene, 19 lost / 2 shown wrong →
+21 lost / 0 shown wrong).
+
+## Cost on the existing sets (stop condition: > 1 % of frames)
+
+118 passes, 6356 frames, same command as the step-A baseline (`cg_probe`, anchor,edge,joint):
+
+| metric | before | after | delta |
+| --- | --- | --- | --- |
+| fused wrong | 0 | 0 | 0 |
+| tracked wrong (shown, not fused) | 3 | 1 | -2 (two fixed) |
+| lost | 1426 | 1477 | **+51 = 0.80 %** (under the 1 % stop condition) |
+
+The +51 lost frames concentrate in five weak-texture passes (all lost-only, fused wrong stays 0):
+
+| scene | lost before | lost after |
+| --- | --- | --- |
+| `H_-10_250_0.45_10_30_0.4_1` | 37 | 47 (+10) |
+| `H_-12_220_0.3_9_40_0.4_1` | 44 | 51 (+7) |
+| `H_8_215_0.16_8_10_0.3_1` | 49 | 56 (+7) |
+| `H_9_230_0.2_11_30_0.4_1` | 39 | 56 (+17) |
+| `H_9_200_0.5_11.2_35_0.34_1+clutter=1+gap=7` | 33 | 43 (+10) |
+
+The other 112 of 118 passes are bit-identical. The 24 review-baseline rows (`cg_review_*` sets)
+are all identical. What got worse: the five scenes above lose more frames (the rule refuses far
+poses after a loss that the old `resumed` path used to decide); what got better: two shown-wrong
+frames in `H_-12_220` and `H_8_215` are now refused, and the repeat=6 wrong return is gone.
+
+## Step A table re-run (after point 1 + rule 3 vs the step-A baseline)
+
+The step-A table was re-run with the final code. The comparison spans both point 1 (commit
+`5fdbd1e1`) and rule 3 (this step), since the step-A baseline predates point 1. 40 rows, of which
+27 are identical and 13 changed — **no row fuses wrong that did not before** (fused wrong stays 0
+on every row except the two repeating-print rows that already fused wrong in the baseline):
+
+| change | rows | detail |
+| --- | --- | --- |
+| nocolour=1/2/3 fixed by point 1 | 9 | 29 lost → 1-4 lost, 0 fused wrong (a joint pass starts with its first colour picture) |
+| repeat=6 vase fixed by rule 3 | 2 | 10 fused wrong → 0 (150 and 330 ms) |
+| Continue cylinder, rule 3 cost | 1 | lost 3 → 11, fused 21 → 13 at 100 ms (see below) |
+| stop-go 6/5, rule 3 cost | 1 | lost 12 → 13 at 150 ms |
+
+**Continue cylinder regression (rule 3 cost on a table scene).** `H_6_270_0.4_9_30_0.3_2+run=11+stop=9+shape=1+cont=13-20` at 100 ms loses 8 more frames (3 → 11 lost, 21 → 13 fused, fused wrong stays 0). Verified by re-running the scene on commit `5fdbd1e1` (point 1 only, no rule 3) in a separate worktree: 3 lost / 21 fused there, so the regression is from rule 3. Cause: a cylinder's surface cannot hold the rotation about its own axis, so `surface_holds_all_six` is false and a far pose after a loss is always refused on a rotationally symmetric object — even when the pose is correct. This is the known limitation of requiring surface-alone evidence: on shapes with a symmetry the surface genuinely cannot provide it. The scene keeps 0 fused wrong; the cost is lost frames. Point 4 (Continue goes through colour) is the intended fix for the Continue path.
+
+## Rule-off checks (every new rule fails without it)
+
+- Unit test `a_far_pose_after_a_loss_needs_the_surface_alone`: fails with the far check disabled
+  in `judge` (the resumed branch decides the far pose) — verified by switching it off once.
+- Scene level: the repeat=6 vase covered=10-18 at 150/330 ms fuses 10 frames wrong again with the
+  rule switched off (measured on the round-1 code without the far gate).
+
+## Tests
+
+- `cargo test --release -p scancraft-slam --lib`: 148 passed, 0 failed (includes the new unit
+  test).
+- `cargo test --release -p scancraft-pipeline --test colour_geometry -- --skip discovery`:
+  14 passed, 0 failed (non-ignored tests unchanged).
+- `step_c_repeating_print_covers` (ignored, prints numbers): see below.
+
+## Step C covers of 6-10 frames (the brief's addition)
+
+`step_c_repeating_print_covers` runs both repeating prints with covers of 6, 8 and 10 frames at
+100/150/330 ms (18 runs). Columns: lost / fused / fused wrong / tracked wrong (shown, not fused).
+
+| scene | cover | 100 ms | 150 ms | 330 ms |
+| --- | --- | --- | --- | --- |
+| cylinder repeat=4 | 6 frames (10-15) | 29 / 1 / 0 / 0 | 20 / 9 / 0 / 1 | 10 / 19 / **10** / 11 |
+| cylinder repeat=4 | 8 frames (10-17) | 29 / 1 / 0 / 0 | 10 / 20 / **11** / 11 | 10 / 20 / **11** / 11 |
+| cylinder repeat=4 | 10 frames (10-19) | 29 / 1 / 0 / 0 | 18 / 9 / 0 / 3 | 19 / 9 / 0 / 2 |
+| vase repeat=6 | 6 frames (10-15) | 29 / 1 / 0 / 0 | 21 / 9 / 0 / 0 | 21 / 9 / 0 / 0 |
+| vase repeat=6 | 8 frames (10-17) | 29 / 1 / 0 / 0 | 21 / 9 / 0 / 0 | 21 / 9 / 0 / 0 |
+| vase repeat=6 | 10 frames (10-19) | 29 / 1 / 0 / 0 | 21 / 9 / 0 / 0 | 21 / 9 / 0 / 0 |
+
+- **Vase repeat=6: 0 fused wrong at every cover and frame time.** At 100 ms the pass is lost from
+  the cover on (29 of 30); at 150/330 ms rule 3 refuses the wrong return (115.7 deg off, more than
+  a quarter turn from the led pose) and the pass ends lost (21 of 30) instead of fusing one repeat
+  off.
+- **Cylinder repeat=4: still fuses wrong at covers 6 and 8 (150/330 ms)** — the open scene
+  described above. The wrong pose (70.7 deg off) is under the quarter turn and within reach of the
+  last decided pose, so rule 3 as worded does not fire; point 2's repeat mark is needed. At cover
+  10 the pass stays lost or refuses the wrong fusion (0 fused wrong, some frames shown wrong).
+- At 100 ms both prints lose the pass from the cover on at every cover (29 of 30 lost, 0 wrong) —
+  the shorter reach per frame loses the pass before it can come back, wrong or right.
