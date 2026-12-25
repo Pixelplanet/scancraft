@@ -239,10 +239,26 @@ pub struct PassReplay {
     merged_frames: std::collections::HashSet<(u32, u64)>,
 }
 
-/// Whether the capture was paused between two frames that arrived at `from` and `to`: the live run
-/// told the tracker so when it was resumed (`Tracker::note_pause`).
-fn resumed_between(events: &[scancraft_io::capture::CaptureEvent], from: u64, to: u64) -> bool {
-    events.iter().any(|e| e.what == "resumed" && (from..=to).contains(&e.t_ms))
+/// When the capture was resumed after a pause, by device time and each once: the live run told the
+/// tracker so before the next frame (`Tracker::note_pause`). The events have the time of the capture,
+/// as the logged frames (`logged`, by device time) have in `arrived`. The first of those after a
+/// resume tells its device time, which lies after the last one before it.
+fn resumes(events: &[scancraft_io::capture::CaptureEvent], logged: &[u64], arrived: &[u64]) -> std::collections::VecDeque<u64> {
+    let mut times: Vec<u64> = events
+        .iter()
+        .filter(|e| e.what == "resumed")
+        .filter_map(|e| {
+            let next = arrived.partition_point(|&t| t < e.t_ms);
+            // Before the first frame there was nothing to pause.
+            let before = next.checked_sub(1)?;
+            Some(match logged.get(next) {
+                Some(&after) => after.saturating_sub(arrived[next] - e.t_ms).max(logged[before] + 1).min(after),
+                None => logged[before] + (e.t_ms - arrived[before]).max(1),
+            })
+        })
+        .collect();
+    times.sort_unstable();
+    times.into()
 }
 
 /// A recording's file, relative to the pass folder or absolute.
@@ -883,8 +899,7 @@ pub(crate) fn replay_log(
         let has_rgb = rgb_span.is_some();
         let format = s.and_then(|s| s.stream.get("format")).and_then(|f| f.as_str()).unwrap_or(scancraft_driver_revopoint::offline::STREAM_FORMAT).to_string();
         let mut next = 0usize;
-        // The last logged frame that was replayed.
-        let mut replayed: Option<usize> = None;
+        let mut resumes = s.map(|s| resumes(&s.events, &logged, &arrived)).unwrap_or_default();
         let t0 = std::time::Instant::now();
         let mut history = crate::worker::PoseHistory::new();
         let mut depth_history: std::collections::VecDeque<(u64, scancraft_core::DepthMap)> = std::collections::VecDeque::with_capacity(24);
@@ -968,10 +983,6 @@ pub(crate) fn replay_log(
                     if gaps.iter().any(|g| g.contains(&(next - 1))) {
                         return true;
                     }
-                    let before = replayed.replace(next - 1);
-                    if before.is_some_and(|b| s.is_some_and(|s| resumed_between(&s.events, arrived[b], arrived[next - 1]))) {
-                        tracker.note_pause();
-                    }
                 }
             }
             // The depth cut to the object, when the tracker registers the whole frame and only
@@ -1046,6 +1057,11 @@ pub(crate) fn replay_log(
             }
             if crate::worker::basis_changed(&mut last_cut_replaces, registers_cut) {
                 tracker.reset_support_history();
+            }
+            // From here on the tracker gets the frame, whatever the live run did with it.
+            while resumes.front().is_some_and(|&t| t <= frame.timestamp_ms) {
+                resumes.pop_front();
+                tracker.note_pause();
             }
             if is_track_only {
                 *skipped.entry("followed without fusing (object mask)").or_default() += 1;
@@ -1477,14 +1493,72 @@ pub(crate) fn nearest_distances(points: &[glam::Vec3], to: &[glam::Vec3], reach:
 mod tests {
     use super::*;
 
+    /// A resume has one device time, after the last logged frame before it and not after the next one.
     #[test]
-    fn a_replay_knows_which_frame_came_after_a_pause() {
+    fn a_replay_knows_when_the_capture_was_resumed() {
         let event = |t_ms, what: &str| scancraft_io::capture::CaptureEvent { t_ms, what: what.into() };
+        let of = |events: &[scancraft_io::capture::CaptureEvent], logged: &[u64], arrived: &[u64]| Vec::from(resumes(events, logged, arrived));
         let events = [event(2000, "paused"), event(9000, "resumed"), event(9500, "exposure 3")];
-        assert!(resumed_between(&events, 1980, 9040));
-        for (from, to) in [(1900, 1980), (1980, 8000), (9040, 9600)] {
-            assert!(!resumed_between(&events, from, to), "{from} to {to}");
+        assert_eq!(of(&events, &[5000, 5060, 12_120], &[1900, 1980, 9040]), [12_080]);
+        // One that comes with a frame belongs before that frame only.
+        assert_eq!(of(&events, &[5000, 12_080, 12_130], &[1980, 9000, 9050]), [12_080]);
+        // Frames that came late: still after the last one before the pause.
+        assert_eq!(of(&events, &[5000, 5060, 5100], &[1900, 1980, 9500]), [5061]);
+        assert_eq!(of(&events, &[5000, 5060], &[1900, 1980]), [12_080], "no frame was logged after it");
+        assert!(of(&events, &[12_120], &[9040]).is_empty(), "nothing came before the pause");
+        assert!(of(&events, &[], &[]).is_empty());
+    }
+
+    /// The simulator's platter was stopped with the capture for twelve seconds. Track Again (every
+    /// recorded frame), the frames that the live run used and those that it only followed under an
+    /// object mask have to be told, as the live run was.
+    #[test]
+    fn every_replay_goes_on_after_a_pause() {
+        use scancraft_driver::mock::{encode_main_record, MockDevice, MockMotion, MOCK_CALIBRATION_FILE, MOCK_STREAM_FORMAT};
+        use scancraft_driver::{LightSource, TrackingMode, TurntableMode};
+        use scancraft_io::capture::{CaptureEvent, CaptureSegment, TrackRow};
+        let config = ScanConfig {
+            light: LightSource::FullFieldHd,
+            tracking: TrackingMode::Feature,
+            turntable_mode: TurntableMode::TurntableContinuous,
+            color_texture: false,
+            ..ScanConfig::default()
+        };
+        let motion = MockMotion { turntable_step_rad: 1f32.to_radians(), ..MockMotion::default() };
+        let dir = std::env::temp_dir().join(format!("scancraft-replay-pause-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // The capture's clock starts 700 ms after the scanner's.
+        const LATE: u64 = 700;
+        let (mut raw, mut rows) = (Vec::new(), Vec::new());
+        for i in 1..=68u64 {
+            let ms = 66 * i + if i > 60 { 12_000 } else { 0 } + LATE;
+            let mut f = MockDevice::scan_frame(&config, &motion, i);
+            (f.frame_index, f.timestamp_ms) = (ms / 66, ms);
+            raw.extend(encode_main_record(&f));
+            rows.push(TrackRow { segment: 0, frame: f.frame_index, device_ms: ms, host_ms: ms - LATE, state: "tracking".into(), ..Default::default() });
         }
+        std::fs::write(dir.join("raw.bin"), &raw).unwrap();
+        let mut log = crate::capture::CaptureLog::default();
+        log.calibration = vec![(MOCK_CALIBRATION_FILE.into(), serde_json::to_vec(&MockDevice::calibration()).unwrap())];
+        log.record.raw_main = Some("raw.bin".into());
+        log.record.scan_config = serde_json::to_value(&config).unwrap();
+        log.record.settings = serde_json::json!({ "min_mm": 150.0, "max_mm": 450.0 });
+        let resumed = 66 * 61 + 11_990;
+        log.record.captures.push(CaptureSegment {
+            recorded: Some(true),
+            scan_config: log.record.scan_config.clone(),
+            stream: serde_json::json!({ "format": MOCK_STREAM_FORMAT }),
+            events: vec![CaptureEvent { t_ms: 66 * 60 + 100, what: "paused".into() }, CaptureEvent { t_ms: resumed, what: "resumed".into() }],
+            ..Default::default()
+        });
+        log.rows = rows;
+        for which in [ReplayFrames::Logged, ReplayFrames::All] {
+            let run = replay_log(&log, &dir, 1, None, which, &ReplayTuning::default()).unwrap();
+            let states: Vec<&str> = run.rows[60..].iter().map(|r| r.state.as_str()).collect();
+            assert!(states.iter().take(4).any(|s| *s != "lost"), "{which:?}: {states:?}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The two real continued passes of 2026-12-10 (Cross Lines + Marker over USB; private
