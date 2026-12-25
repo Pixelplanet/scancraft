@@ -1006,3 +1006,24 @@ scan, save, exact replay); plug/unplug, a moving-scanner scan and the review fin
   five weak-texture passes; the Continue-cylinder table scene loses 8 more frames (a cylinder's surface cannot
   hold the rotation about its own axis, so surface-alone evidence never fires there — point 4 is the intended
   fix). `joint` stays off by default.
+- 2026-12-25 (agent pool, branch `agent/j-20261224-153848-73d0`, step B point 2 and step D points 4-6 of the
+  colour-s2 brief) — **A print repeats only on direct one-frame evidence; Continue goes through colour; a pass may
+  start while the object turns; the turntable volume waits for a Decided frame** (`192eb68d`, `4ad9deb9`,
+  `3915c4ce`, `e2223e16`, `c506b99e`; report: step-B-point-2, step-D and step-D-baseline sections of
+  `docs/reports/2026-12-24-colour-s2-faults-visible.md`). Point 2: the repeat mark is set only when in ONE frame
+  the moved matches support two poses at least 5 mm apart; `learn_repeat` asks for that test instead of setting the
+  mark, and the mark is dropped when two frames running have a clear majority at one pose and the test finds one
+  place only. **Point 2 is a regression, measured on the full 118-pass baseline after the fact: 22 frames fused
+  wrong on the true repeating prints of measure 5 (`H_4`/`H_7_230_0.5_8_40_0.3_0+repeat=3`, one repeat off), the
+  pre-existing test `a_repeating_print_fuses_nothing_wrong` fails (16 passed, 1 failed, exit 101), and one seeds
+  pass loses 44 more frames; attribution on point-2-only code is identical, so points 4/5/6 changed nothing on the
+  baseline. Stop condition violated, reported, no limit loosened — revert or fix round is the owner's call.**
+  Point 4: `begin_locating` clears the joint history, a lock must pass `joint_vouches` (colour majority or a
+  six-direction surface), and the colour keyframes are stashed/restored across a Continue (worker.rs, replay.rs;
+  `ColorTracker::keyframe_from_stored` for a pass opened from disk). Continue scenes: 0 wrong everywhere,
+  cylinder/box at 330 ms lose 2 fewer frames; the 100 ms cylinder frames are NOT won back (no fit candidate at the
+  turn resumption, colour proposal ~30 deg off before the pause). Point 5: a second frame beyond reach with
+  surface-alone evidence is Tentative, the third confirms (fast-turn starts H_10/H_14 at 100/150 ms track frames
+  2-9 instead of losing them; the pass still dies at frame 10 on a ~50 deg off proposal — different fault,
+  reported). Point 6: the turntable volume waits until one frame is Decided (`Tracker::joint_volume_wait`);
+  SXC+nocolour=3/5 loses exactly the colour-less frames, 0 wrong. `joint` stays off by default.

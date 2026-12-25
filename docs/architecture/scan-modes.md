@@ -287,6 +287,13 @@ decides (Auto). Source: [turntable-markers](../reports/2026-12-12-turntable-mark
   On 2026-12-24 the faults the next round of fixes targets were made visible as tests at the
   scanner's real frame times (100/150 ms as well as 330 ms):
   [faults visible, step A](../reports/2026-12-24-colour-s2-faults-visible.md).
+  On 2026-12-25 the fixes landed: a joint pass starts with its first colour picture, a far pose
+  after a loss needs surface-alone evidence, Continue goes through colour, a pass may start while
+  the object turns, and the turntable volume waits for a Decided frame (same report, steps B, C
+  and D). **Open: point 2 (a print repeats only on direct one-frame evidence) is a measured
+  regression — 22 frames fused wrong on true repeating prints and one pre-existing test red —
+  reported in the report's step-D baseline section; revert or fix round pending.** Live validation
+  open.
 - **State:** simulator and replays of the six-pass scan of 2026-12-12 (hand-held and turntable);
   the turntable-markers report used no scanner. A live check with markers on both turntable and
   table is open (report §6).

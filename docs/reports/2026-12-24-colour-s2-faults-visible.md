@@ -654,3 +654,22 @@ scene level point 2 fuses wrong and breaks the existing test. Point 2 as committ
 its own target and violates the brief's stop condition; per the brief ("stop and report, do not
 loosen a limit") it is reported here rather than fixed in this run — the requesting agent decides
 whether to revert `192eb68d`+`4ad9deb9` or assign a fix round. Points 4/5/6 are unaffected.
+
+### The 24 `cg_review_*` rows (named existing sets), final vs after step C
+
+Same command, re-run on the final state and compared row by row with the after-step-C reference.
+Totals over the 24 rows (610 frames): lost 156 -> 111, fused wrong **0 -> 46**, tracked wrong
+2 -> 55. Three rows changed, all in `cg_review_repeating_print_after_a_loss`, all true repeating
+prints that after step C ended lost with nothing wrong and now come back one repeat off:
+
+| scene | after C (lost/fused/fw/tw) | final (lost/fused/fw/tw) | worst fused |
+| --- | --- | --- | --- |
+| `H_5_230_0.5_8_40_0.3_0+repeat=3+covered=8-9` | 19 / 7 / 0 / 0 | 3 / 26 / **19** / 20 | 21.68 mm, 36.09 deg |
+| `H_5_230_0.5_8_40_0.3_0+shape=1+repeat=3+around=1+covered=10-11` | 19 / 9 / 0 / 0 | 5 / 19 / **10** / 16 | 40.84 mm, 71.38 deg |
+| `H_7_230_0.56_8_50_0.3_0+shape=1+repeat=4+around=1+covered=10-13` | 21 / 9 / 0 / 0 | 6 / 26 / **17** / 17 | 28.86 mm, 48.69 deg |
+
+The other 21 rows are bit-identical. Together with the 118-pass baseline the regression is
+**68 frames fused wrong** (22 + 46) that were not wrong after step C, every one of them on a true
+repeating print, every one attributable to point 2. This is the opposite of point 2's target
+("true repeating prints must still be recognised"): the scenes that must never fuse one repeat
+off are exactly the ones that now do.
