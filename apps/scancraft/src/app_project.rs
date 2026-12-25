@@ -912,11 +912,21 @@ impl ScanCraftApp {
     /// undid any orientation.) Align All and refinement hold the reference at its current pose,
     /// so it does not need to sit at the origin.
     pub(super) fn rebase_project(&mut self, id: u32) {
+        // The new reference's own placement fields have no meaning in the frame it defines, but
+        // the doubt, the direction check and the wall belong to the relation: they move to the old
+        // reference, which is now the pass placed through that relation (the two faces of a wall
+        // swap sides). Nothing moves geometrically.
+        let moved = self.passes.iter().find(|p| p.id == id).and_then(|p| match p.meta.alignment {
+            AlignState::Aligned { doubt, check, wall, .. } if doubt.is_some() || check.is_some() || wall.is_some() => Some((doubt, check, wall)),
+            _ => None,
+        });
         for p in &mut self.passes {
             if p.id == id {
                 p.meta.alignment = AlignState::Reference;
             } else if p.meta.alignment == AlignState::Reference {
-                p.meta.alignment = AlignState::aligned(AlignMethod::Auto, None);
+                let (doubt, check, wall) = moved.unwrap_or((None, None, None));
+                let wall = wall.map(|w| scancraft_align::ThroughWall { fraction: w.reverse_fraction, reverse_fraction: w.fraction, ..w });
+                p.meta.alignment = AlignState::Aligned { method: AlignMethod::Auto, quality: None, doubt, check, wall };
             }
         }
         // Only a label changed: the project counts as edited (saving records the reference).
@@ -930,8 +940,17 @@ impl ScanCraftApp {
         let name = self.pass_name(id);
         self.record(self.snapshot(&format!("Make {name} the Reference")));
         self.clear_previews();
+        // What the new reference's placement carried moves to the old reference (rebase_project).
+        let carried = self.passes.iter().find(|p| p.id == id).is_some_and(|p| {
+            let a = p.meta.alignment;
+            a.doubt().is_some() || a.check().is_some() || a.wall().is_some()
+        });
+        let old = self.reference_pass().filter(|r| *r != id).map(|r| self.pass_name(r));
         self.rebase_project(id);
-        self.say(Tone::Normal, format!("{name} is the reference; nothing moved"));
+        match (carried, old) {
+            (true, Some(old)) => self.say(Tone::Warning, format!("{name} is the reference; nothing moved · the placement warning moves to {old}")),
+            _ => self.say(Tone::Normal, format!("{name} is the reference; nothing moved")),
+        }
     }
 
     /// Back to its own frame (e.g. a wrong alignment).

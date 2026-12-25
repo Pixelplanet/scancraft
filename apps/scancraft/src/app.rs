@@ -11986,6 +11986,85 @@ pub(crate) mod tests {
         release(&mut app);
     }
 
+    /// The medium finding of the joint review: Make Reference must not silently delete a pass's
+    /// placement doubt. The reference is the frame, so the doubt belongs to the relation and moves
+    /// to the old reference; passes that hung on either keep theirs, and Undo restores everything.
+    #[test]
+    fn make_reference_moves_the_placement_warning_to_the_old_reference() {
+        let doubt = crate::project::PlacementDoubt { ratio: Some(0.95), alternative: false, weak_wall: false, by_hand: false, contested: false, uncertain_pair: false };
+        let (mut app, _) = app_with_placements();
+        app.align_preview = None;
+        app.passes.iter_mut().find(|p| p.id == 2).unwrap().meta.alignment = AlignState::Aligned { method: AlignMethod::AllPasses, quality: Some(good_fit()), doubt: Some(doubt), check: None, wall: None };
+        // A chain of three: pass 3 hangs on pass 2 with a doubt of its own; pass 4 is not placed.
+        add_fixed_pass(&mut app, 3, table_and_block(), Transform::default());
+        let own = crate::project::PlacementDoubt { ratio: None, alternative: false, weak_wall: false, by_hand: false, contested: true, uncertain_pair: false };
+        app.passes.iter_mut().find(|p| p.id == 3).unwrap().meta.alignment = AlignState::Aligned { method: AlignMethod::AllPasses, quality: Some(good_fit()), doubt: Some(own), check: None, wall: None };
+        add_fixed_pass(&mut app, 4, table_and_block(), Transform::default());
+        app.passes.iter_mut().find(|p| p.id == 4).unwrap().meta.alignment = AlignState::Unaligned;
+        app.set_reference(2);
+        assert_eq!(pass_state(&app, 2), AlignState::Reference);
+        // The doubt moved to the old reference; it did not vanish.
+        let old = pass_state(&app, 1);
+        assert_eq!(old.doubt(), Some(doubt), "the doubt vanished instead of moving: {old:?}");
+        assert_eq!(old.verdict(), Some(Verdict::Fair), "{old:?}");
+        assert!(app.guesses_status().is_some_and(|g| g.contains("Scan 1")), "the status line lost the warning: {:?}", app.guesses_status());
+        assert_eq!(app.tone, Tone::Warning, "{}", app.status);
+        assert!(app.status.contains("Scan 1"), "the status does not name where the warning went: {}", app.status);
+        // Pass 3 keeps its own doubt; the unplaced pass is untouched.
+        assert_eq!(pass_state(&app, 3).doubt(), Some(own), "a pass that hung on it lost its doubt");
+        assert_eq!(pass_state(&app, 4), AlignState::Unaligned);
+        // Undo brings the old state back exactly, Redo moves the warning again.
+        app.undo();
+        assert_eq!(pass_state(&app, 1), AlignState::Reference);
+        assert_eq!(pass_state(&app, 2).doubt(), Some(doubt));
+        app.redo();
+        assert_eq!(pass_state(&app, 1).doubt(), Some(doubt));
+        assert_eq!(pass_state(&app, 2), AlignState::Reference);
+        // Save and reopen: the moved doubt is still there.
+        let dir = temp_dir("make-reference-doubt");
+        let project = dir.join("project");
+        app.save_project(project.clone());
+        wait_for_jobs(&mut app, Duration::from_secs(60));
+        release(&mut app);
+        let mut back = self::app();
+        back.open_project(project.clone());
+        wait_for_jobs(&mut back, Duration::from_secs(60));
+        assert_eq!(pass_state(&back, 2), AlignState::Reference, "the reference did not survive the save");
+        assert_eq!(pass_state(&back, 1).doubt(), Some(doubt), "the moved doubt did not survive the save: {:?}", pass_state(&back, 1));
+        release(&mut back);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Make Reference moves the direction check and the wall record with the doubt: they belong to
+    /// the relation, and the old reference is now the pass placed through it (the two faces swap).
+    #[test]
+    fn make_reference_moves_the_check_and_the_wall_to_the_old_reference() {
+        // A contradicted direction check: the old reference shows Poor, not a cleared warning.
+        let (mut app, _) = app_with_placements();
+        app.align_preview = None;
+        let contradicted = AlignCheck { reverse: Quality { visibility_conflict: 0.9, ..good_fit() }, agreement: None, consistency: scancraft_align::Consistency::BothDirections, reverse_check: None, consistent: true, runs: 6, agreeing: 6, object_only: true, ambiguity: None, through_wall: None, on_guess: false };
+        app.passes.iter_mut().find(|p| p.id == 2).unwrap().meta.alignment = AlignState::Aligned { method: AlignMethod::Auto, quality: Some(good_fit()), doubt: None, check: Some(contradicted), wall: None };
+        app.set_reference(2);
+        let old = pass_state(&app, 1);
+        assert_eq!(old.verdict(), Some(Verdict::Poor), "the contradicted check vanished: {old:?}");
+        assert!(app.guesses_status().is_some_and(|g| g.contains("contradicts")), "{:?}", app.guesses_status());
+        release(&mut app);
+
+        // A wall record moves too, with the two faces swapped.
+        let (mut app, _) = app_with_placements();
+        app.align_preview = None;
+        let w = scancraft_align::ThroughWall { thickness_mm: 3.7, spread_mm: 0.1, fraction: 0.9, reverse_fraction: 0.4, supporting: 2, tried: 3, range_mm: Some((3.4, 4.0)), given_mm: None, between_mm: None, sideways_mm: None };
+        let weak_wall = crate::project::PlacementDoubt { ratio: None, alternative: false, weak_wall: true, by_hand: false, contested: false, uncertain_pair: false };
+        app.passes.iter_mut().find(|p| p.id == 2).unwrap().meta.alignment = AlignState::Aligned { method: AlignMethod::Auto, quality: Some(good_fit()), doubt: Some(weak_wall), check: None, wall: Some(w) };
+        app.set_reference(2);
+        let old = pass_state(&app, 1);
+        let moved = old.wall().expect("the wall record moved to the old reference");
+        assert_eq!((moved.fraction, moved.reverse_fraction), (0.4, 0.9), "the two faces did not swap sides: {moved:?}");
+        assert_eq!(moved.thickness_mm, 3.7);
+        assert_eq!(old.doubt(), Some(weak_wall));
+        release(&mut app);
+    }
+
     fn wall(supporting: usize, fraction: f32) -> scancraft_align::ThroughWall {
         scancraft_align::ThroughWall { thickness_mm: 3.7, spread_mm: 0.1, fraction, reverse_fraction: fraction, supporting, tried: 3, range_mm: Some((3.4, 4.0)), given_mm: None, between_mm: None, sideways_mm: None }
     }
@@ -12267,10 +12346,10 @@ pub(crate) mod tests {
         // ...and the status does not send the user on to Merge in the success colour.
         assert_eq!(app.tone, Tone::Warning, "{}", app.status);
         assert_eq!(app.status, "Refined 1 pass; another placement fits almost as well for Scan 2 · check it before Merge");
-        // Make Reference: the reference is no guess.
+        // Make Reference: the reference is the frame, so its doubt moves to the old reference.
         app.set_reference(2);
         assert_eq!(pass_state(&app, 2), AlignState::Reference);
-        assert_eq!(pass_state(&app, 1).doubt(), None, "the old reference is placed with nothing in doubt");
+        assert_eq!(pass_state(&app, 1).doubt(), state.doubt(), "the doubt moves to the old reference, it does not vanish");
     }
 
     #[test]
