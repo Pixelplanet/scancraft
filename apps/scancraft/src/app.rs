@@ -4258,11 +4258,13 @@ impl ScanCraftApp {
         };
         self.record(self.snapshot(&format!("Delete {name}")));
         let was_reference = self.passes.iter().any(|p| p.id == id && p.meta.alignment == AlignState::Reference);
+        // A preview computed against this pass (its frame or its place in the model) is stale.
+        let was_placed = self.passes.iter().any(|p| p.id == id && p.meta.alignment.is_placed());
         self.passes.retain(|p| p.id != id);
         // SR-2: a Track Again refusal can name the deleted pass as the recording's owner; the
         // cached answer must not outlive it.
         self.track_files.take();
-        if self.align_preview.as_ref().is_some_and(|a| a.pass == id) {
+        if self.align_preview.as_ref().is_some_and(|a| a.pass == id || was_placed) {
             self.align_preview = None;
         }
         // A proposal for several passes is no longer complete.
@@ -11940,6 +11942,48 @@ pub(crate) mod tests {
         assert_eq!(state.verdict(), Some(Verdict::Poor), "{state:?}");
         assert_eq!(dot(&app, 2), t.error, "the dot was green on a Poor hand placement");
         assert!(crate::ui_panels::align_dot_tip(state).contains("contradicts"), "{}", crate::ui_panels::align_dot_tip(state));
+    }
+
+    /// Finding 3 of the joint review: deleting the reference pass while an Align Pass preview is
+    /// open must close the preview (the frame it was computed against is gone), and Accept must
+    /// never overwrite a Reference pass.
+    #[test]
+    fn deleting_the_reference_closes_a_preview_computed_against_it() {
+        // An open preview on pass 2, pass 1 the reference: deleting pass 1 closes the preview.
+        let (mut app, _) = app_with_placements();
+        assert!(app.align_preview.is_some());
+        app.delete_pass(1);
+        assert_eq!(app.reference_pass(), Some(2), "pass 2 takes over the project frame");
+        assert!(app.align_preview.is_none(), "the preview was computed against the deleted reference");
+        app.accept_preview();
+        assert_eq!(app.reference_pass(), Some(2), "Accept overwrote the reference: {}", app.status);
+        assert_eq!(pass_state(&app, 2), AlignState::Reference);
+        release(&mut app);
+
+        // The same with a Move / Turn card that holds the preview: deleting the reference closes both.
+        let (mut app, _) = app_with_placements();
+        app.open_tool(Tool::MoveTurn(2));
+        assert!(app.hand_open(), "the card did not open: {}", app.status);
+        assert!(app.align_preview.is_none(), "the card took the preview into itself");
+        finish_job(&mut app);
+        app.refresh_hand();
+        app.delete_pass(1);
+        assert_eq!(app.reference_pass(), Some(2));
+        assert!(!app.hand_open(), "the card outlived the pass it was fitted against");
+        assert!(app.align_preview.is_none(), "the held preview came back after the delete");
+        app.accept_preview();
+        assert_eq!(app.reference_pass(), Some(2), "Accept overwrote the reference: {}", app.status);
+        release(&mut app);
+
+        // A preview whose pass became the reference in the meantime is refused, not applied.
+        let (mut app, _) = app_with_placements();
+        app.passes.iter_mut().find(|p| p.id == 1).unwrap().meta.alignment = AlignState::aligned(AlignMethod::Auto, None);
+        app.passes.iter_mut().find(|p| p.id == 2).unwrap().meta.alignment = AlignState::Reference;
+        app.accept_preview();
+        assert_eq!(pass_state(&app, 2), AlignState::Reference, "Accept overwrote the reference: {}", app.status);
+        assert_eq!(app.reference_pass(), Some(2));
+        assert!(app.align_preview.is_none(), "the stale preview stayed open");
+        release(&mut app);
     }
 
     fn wall(supporting: usize, fraction: f32) -> scancraft_align::ThroughWall {

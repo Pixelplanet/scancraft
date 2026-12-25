@@ -1587,6 +1587,13 @@ impl ScanCraftApp {
             return;
         }
         let Some(preview) = self.align_preview.take() else { return };
+        // A pass that became the reference while its preview was open keeps the frame: the
+        // proposal was computed against the old reference and must not overwrite it.
+        if self.passes.iter().any(|p| p.id == preview.pass && p.meta.alignment == AlignState::Reference) {
+            let name = self.pass_name(preview.pass);
+            self.say(Tone::Warning, format!("{name} is the reference now; the open proposal is closed"));
+            return;
+        }
         if !self.can_edit() {
             self.align_preview = Some(preview);
             return;
