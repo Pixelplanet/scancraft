@@ -11861,6 +11861,87 @@ pub(crate) mod tests {
         assert!(app.status.contains("alternative placement (80 % of the best), not a confident result · check it before Merge"), "{}", app.status);
     }
 
+    /// Review finding 2 (docs/reports/2026-12-25-joint-fixes-doubts.md): a contradicted or
+    /// unconfirmed Align Pass / Point Pairs placement flipped to Good (green dot, "All passes are
+    /// aligned" in the success colour) on Accept and after Save + Reopen, because
+    /// `AlignState::verdict` read the check kept with the pose only for ByHand, and the dot's
+    /// colour never asked the verdict at all.
+    #[test]
+    fn a_contradicted_or_unconfirmed_placement_never_flips_to_good_on_accept_or_reopen() {
+        let t = scancraft_ui::Tokens::get();
+        let contradicted = || AlignCheck {
+            reverse: Quality { visibility_conflict: 0.9, ..good_fit() },
+            agreement: None,
+            consistency: scancraft_align::Consistency::BothDirections,
+            reverse_check: None,
+            consistent: true,
+            runs: 6,
+            agreeing: 6,
+            object_only: true,
+            ambiguity: None,
+            through_wall: None,
+            on_guess: false,
+        };
+        let unconfirmed = || AlignCheck {
+            reverse: good_fit(),
+            agreement: Some(scancraft_align::Agreement { rotation_deg: 40.0, offset_mm: 12.0 }),
+            consistency: scancraft_align::Consistency::Unconfirmed,
+            reverse_check: None,
+            consistent: false,
+            runs: 6,
+            agreeing: 2,
+            object_only: true,
+            ambiguity: None,
+            through_wall: None,
+            on_guess: false,
+        };
+        let fit = || Alignment { transform: rt(glam::Quat::IDENTITY, Vec3::new(1.0, 0.0, 0.0)), quality: good_fit() };
+        for (method, check, want, word) in [
+            (AlignMethod::Auto, contradicted(), Verdict::Poor, "contradicts"),
+            (AlignMethod::PointPairs, contradicted(), Verdict::Poor, "contradicts"),
+            (AlignMethod::Auto, unconfirmed(), Verdict::Fair, "other way round"),
+        ] {
+            let (mut app, _) = app_with_placements();
+            app.align_preview = None;
+            app.show_preview(2, method, fit(), Some(check), Vec::new(), "found".into());
+            let preview = app.align_preview.as_ref().unwrap();
+            assert_eq!(preview.verdict(), want, "premise: the card shows {want:?} for {method:?}");
+            assert_eq!(crate::app::project_ops::preview_doubt(preview), None, "premise: no doubt of its own for {method:?}");
+            app.accept_preview();
+            let state = pass_state(&app, 2);
+            assert_eq!(state.verdict(), Some(want), "{method:?}: the verdict flips on Accept: {state:?}");
+            let colour = if want == Verdict::Poor { t.error } else { t.warning };
+            assert_eq!(dot(&app, 2), colour, "{method:?}: the dot is green although the verdict is {want:?}");
+            assert_eq!(app.tone, Tone::Warning, "{method:?}: {}", app.status);
+            assert!(app.status.contains(word), "{method:?}: {}", app.status);
+            assert!(!app.status.contains("All passes are aligned"), "{method:?}: {}", app.status);
+            assert!(app.guesses_status().is_some_and(|g| g.contains(word)), "{method:?}: the status line must say the same: {:?}", app.guesses_status());
+            // Save and reopen: the check comes back with the pose, and so does the verdict.
+            let dir = temp_dir("check-verdict");
+            let project = dir.join("project");
+            app.save_project(project.clone());
+            wait_for_jobs(&mut app, Duration::from_secs(60));
+            release(&mut app);
+            let mut back = self::app();
+            back.open_project(project.clone());
+            wait_for_jobs(&mut back, Duration::from_secs(60));
+            let state = pass_state(&back, 2);
+            assert_eq!(state.verdict(), Some(want), "{method:?}: after reopening: {state:?}");
+            assert_eq!(dot(&back, 2), colour, "{method:?}: after reopening the dot is green");
+            release(&mut back);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        // A hand placement the other pass contradicts: the verdict was already Poor, the dot green.
+        let (mut app, _) = app_with_placements();
+        app.align_preview = None;
+        app.show_preview(2, AlignMethod::ByHand, fit(), Some(contradicted()), Vec::new(), "placed".into());
+        app.accept_preview();
+        let state = pass_state(&app, 2);
+        assert_eq!(state.verdict(), Some(Verdict::Poor), "{state:?}");
+        assert_eq!(dot(&app, 2), t.error, "the dot was green on a Poor hand placement");
+        assert!(crate::ui_panels::align_dot_tip(state).contains("contradicts"), "{}", crate::ui_panels::align_dot_tip(state));
+    }
+
     fn wall(supporting: usize, fraction: f32) -> scancraft_align::ThroughWall {
         scancraft_align::ThroughWall { thickness_mm: 3.7, spread_mm: 0.1, fraction, reverse_fraction: fraction, supporting, tried: 3, range_mm: Some((3.4, 4.0)), given_mm: None, between_mm: None, sideways_mm: None }
     }

@@ -324,14 +324,28 @@ impl AlignState {
         }
     }
 
-    /// The verdict shown for an aligned pass: its quality's, never Good when its placement is in
-    /// doubt (`alignment::placed_verdict`), and Uncertain for a doubtful placement nothing
-    /// measured (a rival accepted in Align All). `None` when there is nothing to judge.
+    /// The verdict shown for an aligned pass: the direction check's for every method (a
+    /// contradicted placement is Poor, an unconfirmed one at most Fair), then its quality's,
+    /// never Good when its placement is in doubt. `None` when there is nothing to judge.
     pub fn verdict(self) -> Option<scancraft_align::Verdict> {
         match self {
-            // Poor on the proposal's card, and still Poor once it is accepted.
-            AlignState::Aligned { method: AlignMethod::ByHand, quality: Some(_), check: Some(c), .. } if c.reverse.contradicted() => Some(scancraft_align::Verdict::Poor),
-            AlignState::Aligned { quality: Some(q), doubt, .. } => Some(crate::alignment::placed_verdict(&q, doubt.is_some())),
+            AlignState::Aligned { quality: Some(q), check, doubt, .. } => {
+                // The check counts for every method, not only for a hand placement: Accept, Save
+                // and Reopen must not turn a contradicted or unconfirmed placement Good.
+                let checked = crate::alignment::checked_verdict(&q, check.as_ref());
+                Some(if doubt.is_some() && checked == scancraft_align::Verdict::Good { scancraft_align::Verdict::Fair } else { checked })
+            }
+            // A check kept without a quality (Make Reference moves it to the old reference) still
+            // shows what it measured.
+            AlignState::Aligned { quality: None, check: Some(c), doubt, .. } => {
+                if c.reverse.contradicted() {
+                    Some(scancraft_align::Verdict::Poor)
+                } else if doubt.is_some() || (c.agreement.is_some() && !c.consistent) {
+                    Some(scancraft_align::Verdict::Fair)
+                } else {
+                    None
+                }
+            }
             AlignState::Aligned { quality: None, doubt: Some(_), .. } => Some(scancraft_align::Verdict::Fair),
             _ => None,
         }
