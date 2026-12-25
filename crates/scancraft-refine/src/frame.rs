@@ -28,6 +28,8 @@ pub struct Near {
     start: Vec<u32>,
     /// Deepest `p.y` inside the closed-then-eroded interior of the measured surface (0 if outside).
     interior_y: Vec<f32>,
+    /// Shallowest `p.y` around the same cells.
+    interior_low: Vec<f32>,
     low: [f32; 2],
     cells: [usize; 2],
     size: f32,
@@ -126,6 +128,7 @@ impl Near {
             }
         }
         let mut interior_y = vec![0.0f32; w * h];
+        let mut interior_low = vec![0.0f32; w * h];
         if w >= 3 && h >= 3 {
             for y in 1..h - 1 {
                 for x in 1..w - 1 {
@@ -136,6 +139,7 @@ impl Near {
                         let lo = n.iter().fold(f32::MAX, |acc, &k| acc.min(closed_min[k]));
                         if hi - lo <= SMOOTH_SPAN_MM {
                             interior_y[c] = closed_max[c];
+                            interior_low[c] = lo;
                         }
                     }
                 }
@@ -145,6 +149,7 @@ impl Near {
             points: sorted,
             start,
             interior_y,
+            interior_low,
             low,
             cells,
             size,
@@ -153,18 +158,23 @@ impl Near {
 
     /// True when `p` projects into the closed-then-eroded interior of the measured surface.
     pub fn covers(&self, p: Vec3, behind_mm: f32) -> bool {
+        self.interior(p).is_some_and(|(_, deep)| p.y <= deep + behind_mm)
+    }
+
+    /// Shallowest and deepest depth of the measured surface around the ray to `p`, if it is inside.
+    pub fn interior(&self, p: Vec3) -> Option<(f32, f32)> {
         if p.y <= 1.0 || self.points.is_empty() {
-            return false;
+            return None;
         }
         let r = ray(p);
         let cx_f = (r[0] - self.low[0]) / self.size;
         let cy_f = (r[1] - self.low[1]) / self.size;
         if cx_f < 0.0 || cy_f < 0.0 || cx_f >= self.cells[0] as f32 || cy_f >= self.cells[1] as f32 {
-            return false;
+            return None;
         }
-        let (cx, cy) = (cx_f as usize, cy_f as usize);
-        let my = self.interior_y[cy * self.cells[0] + cx];
-        my > 0.0 && p.y <= my + behind_mm
+        let c = cy_f as usize * self.cells[0] + cx_f as usize;
+        let deep = self.interior_y[c];
+        (deep > 0.0).then(|| (self.interior_low[c], deep))
     }
 
     /// (squared distance, place) of the nearest point no farther than `reach`; of equally near ones
@@ -315,6 +325,13 @@ impl<'a> Frame<'a> {
             }
         }
         self.near.covers(p, margin.behind_mm)
+    }
+
+    /// For a point [`Frame::covers`]: whether it stands clearly before the measured surface.
+    pub fn before_surface(&self, p: Vec3, margin: &Margin) -> bool {
+        self.near
+            .interior(p)
+            .is_some_and(|(near, _)| p.y < near - 2.0 * margin.at(p.y))
     }
 }
 

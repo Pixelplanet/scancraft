@@ -1335,3 +1335,82 @@ fn nothing_to_improve_is_said_only_when_free_space_was_judged_and_nothing_is_unc
         "the unchecked free space is not named: {text}"
     );
 }
+
+/// Two turns round the block with its boss, scanner noise, and free space worn down by 1 % of
+/// depth dropouts; the frames from 140 on are stored turned by a quarter about the upright axis.
+/// The sides look alike, so only free space at the boss tells the turned frames from right ones,
+/// and the dropouts leave little of it to judge.
+fn quarter_turned_with_sparse_views(seed: u64) -> (Vec<Pose>, Vec<KeyframeData>) {
+    use rayon::prelude::*;
+    use scancraft_slam::FreeSpaceView;
+    let shape = block_with_boss();
+    let truth: Vec<Pose> = (0..200)
+        .map(|i| {
+            let t = i as f64 / 100.0;
+            orbit(CENTRE, 300.0, 3.7 * i as f64, 32.0 + 8.0 * (t * 17.0).sin())
+        })
+        .collect();
+    let turn = motion(DVec3::ZERO, 90.0, DVec3::ZERO);
+    let frames = truth
+        .par_iter()
+        .enumerate()
+        .map(|(i, p)| {
+            let mut d = depth(&|q| shape.sdf(q), p, Camera::FULL);
+            noise::noisy_depth(&mut d, noise::seed_for(seed, "block"), i as u64);
+            let mut f = store(i as u64, &d, p, 4);
+            let mut state = (i as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            for raw in &mut d.data {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                if state % 100 == 0 {
+                    *raw = 0;
+                }
+            }
+            f.view = FreeSpaceView::from_depth(&d, 4);
+            if i >= 140 {
+                put(&mut f, &turn.then(p));
+            }
+            f
+        })
+        .collect();
+    (truth, frames)
+}
+
+/// Share of the kept frames more than 1 degree or 5 mm off, tied by the first frame.
+fn wrong_share(frames: &[KeyframeData], truth: &[Pose]) -> f64 {
+    let tie = truth[0].then(&Pose::of(&frames[0].pose).inverse());
+    let (mut wrong, mut all) = (0usize, 0usize);
+    for (f, t) in frames.iter().zip(truth).filter(|(f, _)| !f.discarded) {
+        let off = tie.then(&Pose::of(&f.pose)).then(&t.inverse());
+        let mm = off.apply(CENTRE).distance(CENTRE);
+        wrong += usize::from(off.angle_deg() > 1.0 || mm > 5.0);
+        all += 1;
+    }
+    wrong as f64 / all.max(1) as f64
+}
+
+#[test]
+fn a_sparse_pass_whose_free_space_cannot_be_judged_is_not_made_worse() {
+    let mut failed = Vec::new();
+    for seed in [11, 12, 13] {
+        let (truth, frames) = quarter_turned_with_sparse_views(seed);
+        let report = check(&frames, &Settings::default());
+        let right_aside = report.set_aside[..140].iter().filter(|a| **a).count();
+        let (before, after) = (
+            wrong_share(&frames, &truth),
+            wrong_share(&report.apply(&frames), &truth),
+        );
+        let aside = report.set_aside.iter().filter(|a| **a).count();
+        eprintln!(
+            "seed {seed}: wrong {:.1} -> {:.1} %, {aside} aside ({right_aside} right), {}",
+            100.0 * before,
+            100.0 * after,
+            report.summary()
+        );
+        if right_aside > 0 || after > before + 1e-9 {
+            failed.push((seed, right_aside, after));
+        }
+    }
+    assert!(failed.is_empty(), "{failed:?}");
+}
