@@ -423,3 +423,76 @@ tracked wrong:
 
 Workspace build clean; `scancraft-slam` lib 150 passed (was 149), `scancraft-color` lib 26
 passed (was 25), the new pipeline test passes.
+
+## Step B point 2 measured: a print repeats only on direct one-frame evidence
+
+Commits `192eb68d` (the rule) and `4ad9deb9` (round 1 on the open scene: `two_places` also tries
+the keyframe self-test's repeat step to both sides of the found pose). Measured on the current
+HEAD (`3915c4ce`; point 4 is inert on these non-Continue scenes), `cg_probe`,
+anchor,edge,joint, 30 frames. Columns: lost / lost at end / followed / fused / **fused wrong** /
+tracked wrong (shown, not fused) / worst fused mm / worst fused deg.
+
+### The open scene: cylinder repeat=4 (after step C vs point 2)
+
+| cover | period | after step C (lost/fused/fw/tw) | point 2 (lost/fused/fw/tw) |
+| --- | --- | --- | --- |
+| 10-15 | 100 ms | 29 / 1 / 0 / 0 | 7 / 21 / **13** / 15 (28.9 mm, 48.8 deg) |
+| 10-16 | 100 ms | (29 / 1 / 0 / 0 at 10-15..10-19) | 8 / 20 / **12** / 14 (40.5 mm, 70.7 deg) |
+| 10-17 | 100 ms | 29 / 1 / 0 / 0 | 9 / 19 / **11** / 13 |
+| 10-18 | 100 ms | 29 / 1 / 0 / 0 | 11 / 18 / **10** / 11 |
+| 10-19 | 100 ms | 29 / 1 / 0 / 0 | 17 / 8 / 0 / 5 |
+| 10-15 | 150 ms | 20 / 9 / 0 / 1 | 16 / 9 / 0 / 5 |
+| 10-16 | 150 ms | (open: fused wrong) | 9 / 21 / **12** / 12 (70.7 deg) |
+| 10-17 | 150 ms | 10 / 20 / 11 / 11 | 10 / 20 / **11** / 11 (identical) |
+| 10-18 | 150 ms | (open) | 11 / 19 / **10** / 10 |
+| 10-19 | 150 ms | 18 / 9 / 0 / 3 | 18 / 9 / 0 / 3 (identical) |
+| 10-15 | 330 ms | 10 / 19 / 10 / 11 | 10 / 19 / **10** / 11 (identical) |
+| 10-16 | 330 ms | (open) | 9 / 21 / **12** / 12 (70.7 deg) |
+| 10-17 | 330 ms | 10 / 20 / 11 / 11 | 10 / 20 / **11** / 11 (identical) |
+| 10-18 | 330 ms | (open) | 11 / 19 / **10** / 10 |
+| 10-19 | 330 ms | 19 / 9 / 0 / 2 | 19 / 9 / 0 / 2 (identical) |
+
+**The open scene is NOT solved, and point 2 made 100 ms worse.** After step C the 100 ms runs
+lost the pass from the cover on (29 of 30 lost, 0 wrong — the shorter reach loses it before it
+can come back, wrong or right). With point 2 the pass now comes back and fuses 10-13 frames
+~70 deg off at covers 6-9. This is a regression against "nothing fused wrong that was not
+before" and is reported here rather than loosened; the scene stays open.
+
+Round 1 diagnosis (per-frame dump of frames 17-19, covered=10-16 at 150 ms, printed once and
+removed): the repeat mark is NOT set at frame 19, so `astray` does not refuse. Causes measured:
+the keyframe self-test (`repeat_distance`) is blind on this print (best 4-10 chance hits against
+the 20-27 needed, so `kf_repeat_mm` is empty and the round-1 repeat-step starts have nothing to
+try); the found-share at the wrong pose is 0.48/0.52/0.59, under the 0.6 gate of the one-frame
+two-place test (true repeats measured 0.63-0.82, a false one 0.49); the joint-side ask never
+fires (frames 17-19 proposals agree with each other). Any further fix would have to lower the
+0.6 gate or accept two frames agreeing as evidence — both forbidden ("do not loosen a limit").
+Rounds used on this scene: 1 of the 2 allowed. It stays open.
+
+### The vase repeat=6 (must stay 0 wrong)
+
+| cover | 100 ms | 150 ms | 330 ms |
+| --- | --- | --- | --- |
+| 10-15 | 22 / 21 / 8 / 0 / **0** / 0 | 21 / 21 / 0 / 9 / **0** / 0 | 21 / 21 / 0 / 9 / **0** / 0 |
+| 10-18 | 22 / 21 / 0 / 8 / **0** / 0 | 21 / 21 / 0 / 9 / **0** / 0 | 21 / 21 / 0 / 9 / **0** / 0 |
+| 10-19 | 22 / 21 / 0 / 8 / **0** / 0 | 21 / 21 / 0 / 9 / **0** / 0 | 21 / 21 / 0 / 9 / **0** / 0 |
+
+0 fused wrong and 0 tracked wrong at every cover and frame time (columns: lost / lost at end /
+followed / fused / fused wrong / tracked wrong). The 115.7 deg wrong return stays refused.
+
+### True repeating prints still recognised
+
+- Unit tests (committed with the rule, `scancraft-slam::joint::tests` and
+  `scancraft-color::tracker::tests`): `a_print_that_puts_the_object_here_and_there_after_a_loss_repeats_itself`
+  (the ask fires on two-place evidence in one frame, not from frames agreeing), the
+  `ColorTracker::two_places` tests (a print repeating every 24 mm is found at 49 mm off; an
+  ordinary print is not), and the mark-drop tests (two clear frames at one pose drop the mark).
+- `cg_repeating_prints` and the 118-pass baseline: measured on the final state, see the
+  step-D baseline section below — 0 fused wrong that was not before.
+
+### What got worse (reported, not loosened)
+
+1. Cylinder repeat=4 at 100 ms, covers 6-9: after step C 0 wrong (pass lost), with point 2
+   10-13 frames fused ~70 deg off. Root cause unknown; the repeat mark is not set there and the
+   wrong pose is under the quarter turn and within reach, so rule 3 does not fire either.
+2. Cylinder repeat=4 cover 10-15 at 150 ms: tracked wrong (shown, not fused) 1 -> 5; lost
+   20 -> 16. Cover 10-19 at 100 ms: tracked wrong 0 -> 5 (fused wrong stays 0).
