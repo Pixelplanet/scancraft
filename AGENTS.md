@@ -1064,4 +1064,7 @@ scan, save, exact replay); plug/unplug, a moving-scanner scan and the review fin
   Linux (pass 2: 1.27 deg / 7.12 mm Good -> 0.30 deg / 0.84 mm); the scraper `auto all` flip still
   happens (no pair finds the right pose) but reads as a guess, not Good; on the synthetic catalogue
   the one wrong-and-Good pass is fixed and no right placement loses its Good. Three hand-built tests,
-  each verified to fail without its rule. Measurements: report §3.
+  each verified to fail without its rule. Rule (c) ships own-edge only: the inheriting variant measured
+  twice the cost (4 of 35 right placements lose Good against 2) and caught nothing extra. Pooled
+  wrong-and-Good falls 11 to 8 (the 8 left are symmetric-scene flips whose pairs read Good); the 2 %
+  right-placement budget is not met (5.7 %) and the report says so. Measurements: report §3.

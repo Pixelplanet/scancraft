@@ -922,6 +922,10 @@ thin-dome case passes on Linux too (pass 2 at 0.30 deg / 0.84 mm instead of 1.27
 On the scraper `auto all` rows the 179 deg placement still happens (no pair finds the right pose — the
 turntable disc makes the flip fit well), but it now reads as a guess instead of Good; on the synthetic
 catalogue the one wrong-and-Good pass (a 180 deg flip) is fixed and no right placement loses its Good.
+Pooled over the catalogue, 40 new dome/tray scenes and the scraper rows, wrong-and-Good falls 11 to 8
+(the 8 that remain are symmetric-scene flips whose own pairs read Good) and 2 of 35 right placements
+lose their Good — over the 2 % the request wanted, so rule (c) ships in its own-edge form (an
+inheriting variant measured twice the cost and caught nothing extra); the report §3 states the miss.
 Open: the pair search itself still does not find the right pose on those rows, and
 `reverse_icp_may_confirm` still lets a seeded local ICP confirm a pair the unseeded reverse search
 contradicts (rim-only placements rely on it) — observed, not changed.
