@@ -123,11 +123,11 @@ fn bundle_has_raw(bundle: &std::path::Path) -> bool {
     scancraft_io::bundle::Bundle::open(bundle).unwrap().entries().iter().any(|e| e.name == "pass-1/raw.bin")
 }
 
-/// Answers the Save As… file dialog of a close or quit question.
+/// Answers the Save card a close or quit question opened for a project without a name.
 fn answer_save_as(app: &mut ScanCraftApp, path: &std::path::Path) {
-    assert!(app.awaiting_save_as, "{}", app.status);
-    app.picker = crate::file_picker::FilePicker::answered(crate::file_picker::PickPurpose::SaveProjectAs, vec![path.to_path_buf()]);
-    app.poll_picker();
+    assert_eq!(app.tool, Some(Tool::SaveProject), "the Save card opened: {}", app.status);
+    app.set_save_fields_from(path);
+    app.run_tool(Tool::SaveProject);
 }
 
 #[test]

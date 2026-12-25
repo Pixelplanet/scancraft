@@ -855,9 +855,6 @@ pub struct ScanCraftApp {
     pub close_prompt: Option<ClosePrompt>,
     /// Close the active tab once the save that was started for it succeeds.
     pending_close: bool,
-    /// A never-saved project has to be saved before a close or quit: the Save As… file dialog
-    /// (`PickPurpose::SaveProjectAs`) has to be opened for it (see `try_open_save_as`).
-    awaiting_save_as: bool,
     /// The user chose to quit without saving: the next close request goes through.
     pub quit_confirmed: bool,
     /// "Quit Without Saving" was chosen while a capture ran on a project that already had unsaved
@@ -1314,7 +1311,6 @@ impl ScanCraftApp {
             active_tab: 0,
             close_prompt: None,
             pending_close: false,
-            awaiting_save_as: false,
             quit_confirmed: false,
             quit_after_stop: false,
             preview_auto: false,
@@ -4481,10 +4477,17 @@ impl ScanCraftApp {
 
     /// Closes the open tool's card and whatever it was showing.
     pub fn close_tool(&mut self) {
-        // Cancelling Save Project also cancels the close it was opened for.
+        // Cancelling Save Project also cancels the close or Save All it was opened for.
         if self.tool == Some(Tool::SaveProject) {
+            let asked = self.pending_close || self.save_all_queue.is_some();
             self.pending_close = false;
             self.save_name_focus = false;
+            if self.save_all_queue.take().is_some() {
+                self.quit_confirmed = false;
+            }
+            if asked {
+                self.say(Tone::Normal, "Not saved");
+            }
         }
         self.end_hand();
         self.tool = None;
@@ -5781,13 +5784,6 @@ impl ScanCraftApp {
             P::ImportScans => self.settings.import_path.clone(),
             P::AddProjects | P::AddProjectFolders => self.settings.add_project_path.clone(),
             P::OpenProject | P::OpenProjectFolder | P::SaveFolder => self.settings.save_folder.clone(),
-            // A never-saved project: propose its name as one bundle file.
-            P::SaveProjectAs => {
-                let name = format!("{}.{}", self.project.name, scancraft_io::project::BUNDLE_EXTENSION);
-                let dir = std::path::Path::new(self.settings.save_folder.trim().trim_matches('"'));
-                let dir = if dir.is_dir() { dir } else { dir.parent().unwrap_or(dir) };
-                dir.join(name).display().to_string()
-            }
             P::WorkRoot => self.prefs.work_root().display().to_string(),
             P::AiPackFolder => crate::ai_pack::effective_models_dir().parent().map(|d| d.display().to_string()).unwrap_or_default(),
             // Revo Scan keeps its projects (each with a marker_framework.mkf) under %APPDATA%.
@@ -5803,30 +5799,11 @@ impl ScanCraftApp {
         self.picker.open(ctx, purpose, &hint);
     }
 
-    /// Opens the Save As… dialog a close or quit question asked for, once no other dialog is in
-    /// the way. Called every frame: a save that ends in the job queue (`save_next_for_quit`) only
-    /// sets the wish, since it has no window to ask from.
-    pub fn try_open_save_as(&mut self, ctx: &egui::Context) {
-        if self.awaiting_save_as && !self.picker.is_open() {
-            self.pick(ctx, crate::file_picker::PickPurpose::SaveProjectAs);
-        }
-    }
-
     /// Acts on a dialog that has just closed: imports, opens, or fills in the chosen path.
     pub fn poll_picker(&mut self) {
         use crate::file_picker::PickPurpose as P;
         let Some(picked) = self.picker.poll() else { return };
         let Some(first) = picked.paths.first().cloned() else {
-            // A Save As… for a close or quit was cancelled: nothing is saved, and the close or
-            // quit it was for does not happen.
-            if picked.purpose == P::SaveProjectAs {
-                self.awaiting_save_as = false;
-                self.pending_close = false;
-                if self.save_all_queue.take().is_some() {
-                    self.quit_confirmed = false;
-                }
-                self.say(Tone::Normal, "Not saved");
-            }
             return;
         };
         match picked.purpose {
@@ -5858,28 +5835,6 @@ impl ScanCraftApp {
                 }
             }
             P::SaveFolder => self.settings.save_folder = first.display().to_string(),
-            P::SaveProjectAs => {
-                // An answer to a close or quit question that no longer stands (another tab was
-                // shown, or the close was cancelled meanwhile): it is not a Save As from a card.
-                if !self.awaiting_save_as {
-                    return;
-                }
-                let ext = scancraft_io::project::BUNDLE_EXTENSION;
-                let asked = scancraft_io::project::has_extension(&first, ext);
-                let path = if asked { first } else { std::path::PathBuf::from(format!("{}.{ext}", first.display())) };
-                self.set_save_fields_from(&path);
-                // The answer to a close or quit question: save there now; the save itself
-                // carries on with the close / quit it was asked for.
-                self.awaiting_save_as = false;
-                // The dialog has no parent window: something (Clean, Align, a capture) may
-                // have started meanwhile, and the save cannot run beside it.
-                if let Some(why) = self.tool_blocked(Tool::SaveProject) {
-                    self.save_refused(format!("{why} · not saved"));
-                    return;
-                }
-                // (The file dialog has asked about replacing a file with this very name.)
-                self.save_project_with(path, asked);
-            }
             P::WorkRoot => {
                 // Open bundles keep their working folders under the old root, which crash
                 // recovery goes on checking.
@@ -13075,32 +13030,35 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn save_all_on_quit_asks_where_to_save_a_never_saved_project_then_closes() {
-        use crate::file_picker::{FilePicker, PickPurpose};
+    fn save_all_on_quit_opens_the_card_for_a_project_without_a_name_then_closes() {
         let mut app = app();
         let (d1, d2) = (temp_dir("saveall-1"), temp_dir("saveall-2"));
+        app.prefs.last_save_folder = Some(d2.clone());
         add_fixed_pass(&mut app, 1, table_and_block(), Transform::default());
         app.project.path = Some(d1.clone());
         app.new_tab();
         add_fixed_pass(&mut app, 1, table_and_block(), Transform::default());
-        // Never saved: Save All asks where to put it instead of stopping.
-        assert_eq!(app.dirty_without_folder().len(), 1);
+        // Never saved and without a name: Save All opens the Save card for it.
+        assert_eq!(app.dirty_without_name().len(), 1);
         app.save_all_then_quit();
         for _ in 0..4 {
             finish_job(&mut app);
             app.poll_jobs();
         }
         assert!(scancraft_io::project::is_project(&d1), "the project with a folder is saved first");
-        assert!(app.awaiting_save_as && app.busy.is_none(), "the never-saved project asks where to save");
+        assert_eq!(app.tool, Some(Tool::SaveProject), "the card asks where to save the project without a name");
+        assert!(app.busy.is_none());
         assert!(!app.close_window, "nothing quits before it is saved");
-        // The Save As… file dialog is answered here (a dialog would open from the frame loop).
-        let bundle = d2.join("Untitled project.scancraftz");
-        app.picker = FilePicker::answered(PickPurpose::SaveProjectAs, vec![bundle.clone()]);
-        app.poll_picker();
+        // The card is answered here (a window would show it).
+        app.settings.save_folder = d2.display().to_string();
+        app.settings.save_name = "Untitled project".to_string();
+        app.settings.save_bundle = true;
+        app.run_tool(Tool::SaveProject);
         for _ in 0..4 {
             finish_job(&mut app);
             app.poll_jobs();
         }
+        let bundle = d2.join("Untitled project.scancraftz");
         assert_eq!(app.project.path.as_deref(), Some(bundle.as_path()), "{}", app.status);
         assert!(!app.any_dirty());
         assert!(app.close_window && app.quit_confirmed, "the window closes once all are saved");
@@ -13109,82 +13067,130 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn save_as_for_a_never_saved_project_carries_on_with_the_close() {
-        use crate::file_picker::{FilePicker, PickPurpose};
+    fn save_all_saves_a_named_project_to_the_default_place_without_the_card() {
+        let (d1, d2) = (temp_dir("saveall-named-1"), temp_dir("saveall-named-2"));
+        let mut app = app();
+        app.prefs.last_save_folder = Some(d2.clone());
+        add_fixed_pass(&mut app, 1, table_and_block(), Transform::default());
+        app.project.path = Some(d1.clone());
+        app.new_tab();
+        add_fixed_pass(&mut app, 1, table_and_block(), Transform::default());
+        app.rename_project("Bracket").unwrap();
+        assert!(app.dirty_without_name().is_empty(), "a named project is not asked for");
+        app.save_all_then_quit();
+        for _ in 0..6 {
+            finish_job(&mut app);
+            app.poll_jobs();
+        }
+        assert_eq!(app.tool, None, "no card for a named project");
+        assert!(scancraft_io::project::is_project(&d2.join("Bracket")), "saved to the default place: {}", app.status);
+        assert!(app.close_window && app.quit_confirmed, "the window closes once all are saved: {}", app.status);
+        let _ = std::fs::remove_dir_all(&d1);
+        let _ = std::fs::remove_dir_all(&d2);
+    }
+
+    #[test]
+    fn the_close_question_button_says_save_for_a_named_project() {
+        let mut app = app();
+        add_fixed_pass(&mut app, 1, table_and_block(), Transform::default());
+        assert_eq!(app.close_question().1, Some("Save As…"), "without a name the card asks");
+        app.rename_project("Bracket").unwrap();
+        assert_eq!(app.close_question().1, Some("Save"), "named: saved to the default place directly");
+        app.project.path = Some(temp_dir("closeq").join("Bracket"));
+        assert_eq!(app.close_question().1, Some("Save"), "saved: saved to its place");
+    }
+
+    #[test]
+    fn the_card_for_a_never_saved_project_carries_on_with_the_close() {
         let dir = temp_dir("saveas-close");
         let mut app = app();
         add_fixed_pass(&mut app, 1, table_and_block(), Transform::default());
         assert!(app.project.path.is_none() && app.dirty());
         app.close_prompt = Some(ClosePrompt::Tab);
-        // The close question's Save As…: nothing is saved yet, and the close waits.
+        // The close question's Save As…: the card opens, nothing is saved yet, the close waits.
         app.save_then_close();
-        assert!(app.awaiting_save_as && app.pending_close && app.busy.is_none());
+        assert_eq!(app.tool, Some(Tool::SaveProject));
+        assert!(app.pending_close && app.busy.is_none());
         let bundle = dir.join("Part.scancraftz");
-        app.picker = FilePicker::answered(PickPurpose::SaveProjectAs, vec![bundle.clone()]);
-        app.poll_picker();
+        app.set_save_fields_from(&bundle);
+        app.run_tool(Tool::SaveProject);
         finish_job(&mut app);
         app.poll_jobs();
         // The project was saved there and the tab closed into an empty one.
-        assert!(scancraft_io::project::is_project(&bundle) || bundle.is_file(), "{}", app.status);
+        assert!(bundle.is_file(), "{}", app.status);
         assert!(app.passes.is_empty(), "the saved tab was closed");
         assert!(app.project.path.is_none(), "a fresh project took its place");
-        assert!(!app.awaiting_save_as && !app.pending_close);
+        assert!(!app.pending_close && app.tool.is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn a_cancelled_save_as_on_close_keeps_the_tab() {
-        use crate::file_picker::{FilePicker, PickPurpose};
+    fn cancelling_the_card_on_close_keeps_the_tab() {
         let mut app = app();
         add_fixed_pass(&mut app, 1, table_and_block(), Transform::default());
         app.close_prompt = Some(ClosePrompt::Tab);
         app.save_then_close();
-        assert!(app.awaiting_save_as && app.pending_close);
-        // The dialog is closed without a name: nothing is saved and the tab stays open.
-        app.picker = FilePicker::answered(PickPurpose::SaveProjectAs, Vec::new());
-        app.poll_picker();
+        assert_eq!(app.tool, Some(Tool::SaveProject));
+        assert!(app.pending_close);
+        // Cancel in the card: nothing is saved and the tab stays open.
+        app.close_tool();
         assert!(app.passes.len() == 1 && app.dirty(), "the tab is still there, unsaved");
-        assert!(!app.awaiting_save_as && !app.pending_close);
+        assert!(!app.pending_close && app.tool.is_none());
         assert!(app.status.contains("Not saved"), "{}", app.status);
     }
 
     #[test]
-    fn a_save_as_answer_while_another_job_runs_is_reported() {
-        use crate::file_picker::{FilePicker, PickPurpose};
-        // The file dialog has no parent window: a job (Clean, Align, …) may start while it is
-        // open. The save cannot run beside it; the close does not happen and that is said.
+    fn cancelling_the_card_on_save_all_stops_the_quit() {
+        // Save All opened the card for a project without a name; Cancel stops the quit, and what
+        // was saved stays saved.
+        let (d1, d2) = (temp_dir("saveall-cancel-1"), temp_dir("saveall-cancel-2"));
+        let mut app = app();
+        app.prefs.last_save_folder = Some(d2.clone());
+        add_fixed_pass(&mut app, 1, table_and_block(), Transform::default());
+        app.project.path = Some(d1.clone());
+        app.new_tab();
+        add_fixed_pass(&mut app, 1, table_and_block(), Transform::default());
+        app.save_all_then_quit();
+        for _ in 0..4 {
+            finish_job(&mut app);
+            app.poll_jobs();
+        }
+        assert_eq!(app.tool, Some(Tool::SaveProject), "the card asks for the project without a name");
+        app.close_tool();
+        assert!(!app.close_window && !app.quit_confirmed, "the quit is stopped");
+        assert!(app.save_all_queue.is_none());
+        assert!(app.dirty(), "the project without a name is still unsaved");
+        assert!(scancraft_io::project::is_project(&d1), "the first project stays saved");
+        assert!(app.status.contains("Not saved"), "{}", app.status);
+        let _ = std::fs::remove_dir_all(&d1);
+        let _ = std::fs::remove_dir_all(&d2);
+    }
+
+    #[test]
+    fn the_card_save_waits_for_another_job_to_end() {
+        // The card is in the window, so unlike the old file dialog no answer can arrive beside a
+        // running job: its Save is disabled while one runs (run_tool guards it too), and the
+        // close still waits for a save.
         let dir = temp_dir("saveas-busy");
         let mut app = app();
         add_fixed_pass(&mut app, 1, table_and_block(), Transform::default());
         app.close_prompt = Some(ClosePrompt::Tab);
         app.save_then_close();
-        assert!(app.awaiting_save_as && app.pending_close);
+        assert_eq!(app.tool, Some(Tool::SaveProject));
         app.busy = Some("Cleaning".into());
         let bundle = dir.join("Part.scancraftz");
-        app.picker = FilePicker::answered(PickPurpose::SaveProjectAs, vec![bundle.clone()]);
-        app.poll_picker();
+        app.set_save_fields_from(&bundle);
+        app.run_tool(Tool::SaveProject);
         assert!(!bundle.exists(), "nothing was written beside the running job");
         assert!(app.passes.len() == 1 && app.dirty(), "the tab stays, unsaved");
-        assert!(!app.awaiting_save_as && !app.pending_close);
-        assert!(app.status.contains("Another operation is running") && app.status.contains("not saved"), "{}", app.status);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn a_save_as_answer_to_a_question_that_is_gone_is_ignored() {
-        use crate::file_picker::{FilePicker, PickPurpose};
-        // The close was cancelled (or another tab shown) while the dialog was open: its answer
-        // is not a Save As for the project now shown.
-        let dir = temp_dir("saveas-stale");
-        let mut app = app();
-        add_fixed_pass(&mut app, 1, table_and_block(), Transform::default());
-        let before = app.save_target_field();
-        let bundle = dir.join("Part.scancraftz");
-        app.picker = FilePicker::answered(PickPurpose::SaveProjectAs, vec![bundle.clone()]);
-        app.poll_picker();
-        assert!(!bundle.exists(), "nothing is saved");
-        assert!(app.project.path.is_none());
-        assert_eq!(app.save_target_field(), before, "the stale answer does not even become the proposed place");
+        assert!(app.pending_close, "the close still waits for a save");
+        // Once the job has ended, Save works and the close carries on.
+        app.busy = None;
+        app.run_tool(Tool::SaveProject);
+        finish_job(&mut app);
+        app.poll_jobs();
+        assert!(bundle.is_file(), "{}", app.status);
+        assert!(app.passes.is_empty(), "the saved tab was closed");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -16896,6 +16902,7 @@ pub(crate) mod tests {
         app.close_tool();
         assert!(!app.save_name_focus);
         // A saved project: its place fills the three fields, and the name is not focused again.
+        add_fixed_pass(&mut app, 1, table_and_block(), Transform::default());
         let folder = dir.join("Bracket");
         app.save_project(folder.clone());
         finish_job(&mut app);

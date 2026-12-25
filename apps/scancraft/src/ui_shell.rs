@@ -505,7 +505,7 @@ pub fn close_prompt(app: &mut ScanCraftApp, ctx: &egui::Context) {
             ("save", "Close Project", message, save, "Discard Changes")
         }
         ClosePrompt::Quit => {
-            let unsaved = app.dirty_without_folder();
+            let unsaved = app.dirty_without_name();
             let again = app
                 .any_track_again_waits()
                 .then(|| " A Track Again result is waiting: quitting drops it.")

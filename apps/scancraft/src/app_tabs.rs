@@ -129,6 +129,9 @@ pub struct TabRename {
 /// One tab as the tab strip shows it.
 pub struct TabLabel {
     pub name: String,
+    /// Whether the user gave the project its name (a tab edit or a save); "Untitled project",
+    /// "… (read-only)" and "… (recovered)" are not given names.
+    pub named: bool,
     pub dirty: bool,
     /// Its project folder or bundle file.
     pub path: Option<std::path::PathBuf>,
@@ -251,10 +254,10 @@ impl ScanCraftApp {
             .map(|(i, t)| {
                 if i == self.active_tab {
                     let copy_of = self.project.store.read_only_source().map(std::path::Path::to_path_buf);
-                    TabLabel { name: self.project.name.clone(), dirty: self.dirty(), path: self.project.path.clone(), work_dir: self.project.store.work_dir(), copy_of, active: true }
+                    TabLabel { name: self.project.name.clone(), named: self.project.named, dirty: self.dirty(), path: self.project.path.clone(), work_dir: self.project.store.work_dir(), copy_of, active: true }
                 } else {
                     let copy_of = t.project.store.read_only_source().map(std::path::Path::to_path_buf);
-                    TabLabel { name: t.project.name.clone(), dirty: t.dirty, path: t.project.path.clone(), work_dir: t.project.store.work_dir(), copy_of, active: false }
+                    TabLabel { name: t.project.name.clone(), named: t.project.named, dirty: t.dirty, path: t.project.path.clone(), work_dir: t.project.store.work_dir(), copy_of, active: false }
                 }
             })
             .collect()
@@ -280,7 +283,6 @@ impl ScanCraftApp {
         self.activate(i);
         self.close_prompt = None;
         self.pending_close = false;
-        self.awaiting_save_as = false;
         self.toast = None;
         self.say(Tone::Normal, format!("Switched to {}", self.project.name));
         true
@@ -409,7 +411,6 @@ impl ScanCraftApp {
     pub fn close_active_tab(&mut self) {
         self.close_prompt = None;
         self.pending_close = false;
-        self.awaiting_save_as = false;
         let closing = self.project.name.clone();
         std::mem::take(&mut self.project.store).close();
         crate::app::remove_staging(self.project.staging.take());
@@ -456,7 +457,7 @@ impl ScanCraftApp {
             return (format!("{name} has no scans left, so there is nothing to save{}.{again}{deletes}", self.way_back()), None);
         }
         let raw = raw.map(|n| format!(", among them {n}, which Discard deletes")).unwrap_or_default();
-        (format!("{name} has unsaved changes{raw}.{again} Save them before closing?"), Some(if self.project.path.is_some() { "Save" } else { "Save As…" }))
+        (format!("{name} has unsaved changes{raw}.{again} Save them before closing?"), Some(if self.project.path.is_some() || self.project.named { "Save" } else { "Save As…" }))
     }
 
     /// An open project (of any tab) whose folder, bundle or recordings lie inside `folder`.
@@ -469,14 +470,18 @@ impl ScanCraftApp {
     }
 
     /// The close dialog's Save: saves the active project and closes the tab once saving has
-    /// worked. A project without a place yet asks where with the Save As… file dialog (opened by
-    /// `try_open_save_as`), and the close waits for it.
+    /// worked. A named project without a place saves to the default place; one without a name
+    /// opens the Save card, and the close waits for it.
     pub fn save_then_close(&mut self) {
         self.close_prompt = None;
         self.pending_close = true;
         match self.project.path.clone() {
             Some(path) => self.save_project(path),
-            None => self.awaiting_save_as = true,
+            None if self.project.named => {
+                let target = self.default_save_target();
+                self.save_project(target);
+            }
+            None => self.open_tool(Tool::SaveProject),
         }
     }
 
@@ -526,10 +531,10 @@ impl ScanCraftApp {
         });
     }
 
-    /// Projects with unsaved changes that have never been saved (no folder): Save All asks where
-    /// to save each of them (Save As…).
-    pub fn dirty_without_folder(&self) -> Vec<String> {
-        self.tab_labels().into_iter().filter(|t| t.dirty && t.path.is_none()).map(|t| t.name).collect()
+    /// Projects with unsaved changes that have no name: Save All opens the Save card for each of
+    /// them in turn (a named one saves to the default place directly).
+    pub fn dirty_without_name(&self) -> Vec<String> {
+        self.tab_labels().into_iter().filter(|t| t.dirty && t.path.is_none() && !t.named).map(|t| t.name).collect()
     }
 
     /// Why the quit dialog's Save All cannot start now (it switches between tabs).
@@ -633,9 +638,13 @@ impl ScanCraftApp {
         }
         match self.project.path.clone() {
             Some(path) => self.save_project(path),
-            // Never saved: ask where (the queue stays as it is; the save that follows carries on
-            // with it). `try_open_save_as` opens the dialog once a frame can.
-            None => self.awaiting_save_as = true,
+            None if self.project.named => {
+                let target = self.default_save_target();
+                self.save_project(target);
+            }
+            // Never saved and without a name: the Save card asks (the queue stays as it is; the
+            // save that follows carries on with it).
+            None => self.open_tool(Tool::SaveProject),
         }
     }
 
