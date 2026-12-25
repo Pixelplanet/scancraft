@@ -6190,7 +6190,12 @@ impl ScanCraftApp {
                         }
                         continue;
                     }
-                    self.say(Tone::Success, message);
+                    // A Save without the card (the form is remembered) shows nothing else about it.
+                    if self.project.raw_not_in_bundle {
+                        self.say(Tone::Warning, format!("{message} · closing the project deletes them: to keep them, tick them in Save As…"));
+                    } else {
+                        self.say(Tone::Success, message);
+                    }
                     if std::mem::take(&mut self.pending_close) {
                         // Saving does not keep a waiting Track Again result: ask again instead of
                         // closing the tab and dropping it.

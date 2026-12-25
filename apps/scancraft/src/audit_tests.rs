@@ -168,7 +168,9 @@ fn a_bundle_tab_asks_before_closing_deletes_recordings_the_bundle_left_out() {
     // The Save card with its default contents: the recording stays in the working folder only.
     app.save_project(bundle.clone());
     finish_job(&mut app);
-    assert!(app.status.contains("left out"), "{}", app.status);
+    // A Save without the card shows only this line: it says what closing would delete, in amber.
+    assert!(app.status.contains("left out: Raw stream recordings · closing the project deletes them"), "{}", app.status);
+    assert_eq!(app.tone, Tone::Warning);
     assert!(!bundle_has_raw(&bundle));
     app.request_close_tab(0);
     assert_eq!(app.close_prompt, Some(ClosePrompt::Tab), "the tab closed and deleted the only recording");
