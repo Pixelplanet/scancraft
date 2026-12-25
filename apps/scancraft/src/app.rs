@@ -3370,16 +3370,31 @@ impl ScanCraftApp {
                     // A worker of an earlier session of the same pass (stopped, continued, its
                     // event still in the queue) is not the running one.
                     self.refresh_pending_final(Some(pass));
-                    if self.active_pass == Some(pass) && self.active_segment == Some(segment) && matches!(self.capture, Capture::Running | Capture::Paused) {
+                    // A marker map capture has no session, so no active segment: its worker's
+                    // ended event carries segment 0. It ends the capture like any other (the
+                    // frames seen become a map, and the scanner gets its stop).
+                    let segment_matches = self.active_segment == Some(segment)
+                        || (self.active_segment.is_none() && segment == 0 && self.marker_maps.capturing());
+                    if self.active_pass == Some(pass) && segment_matches && matches!(self.capture, Capture::Running | Capture::Paused) {
                         let map_capture = self.marker_maps.end_capture();
                         let stopped = self.active_pass;
                         let (points, kept_empty) = self.finish_capture();
                         if map_capture.is_none() {
                             self.last_capture = stopped.filter(|id| self.passes.iter().any(|p| p.id == *id)).map(|id| LastCapture { pass: Some(id), map: None });
                         }
+                        let why = match reason {
+                            WorkerEndReason::StreamEnded => "the scanner stopped sending frames",
+                            WorkerEndReason::Failed => "the scan worker stopped",
+                        };
                         if let Some(slot) = map_capture {
-                            // What was seen until the stream ended is still a marker map.
+                            // What was seen until the stream ended is still a marker map. Its own
+                            // message says what was kept; the reason the capture ended goes before it.
                             self.store_captured_marker_map(&slot);
+                            let map_said = self.status.clone();
+                            self.say(Tone::Error, format!("Capture ended: {why} · {map_said}"));
+                        } else {
+                            let kept = if kept_empty { "no points; the pass is kept for its raw recording".to_string() } else { format!("{} kept", point_count(points)) };
+                            self.say(Tone::Error, format!("Capture ended: {why} ({kept})"));
                         }
                         self.param_sender.clear();
                         if let Some(conn) = &self.connection {
@@ -3391,12 +3406,6 @@ impl ScanCraftApp {
                                 stop.done(device.lock().await.stop_scan().await);
                             });
                         }
-                        let kept = if kept_empty { "no points; the pass is kept for its raw recording".to_string() } else { format!("{} kept", point_count(points)) };
-                        let why = match reason {
-                            WorkerEndReason::StreamEnded => "the scanner stopped sending frames",
-                            WorkerEndReason::Failed => "the scan worker stopped",
-                        };
-                        self.say(Tone::Error, format!("Capture ended: {why} ({kept})"));
                     }
                 }
                 DeviceEvent::Paused(paused) => {
@@ -19162,6 +19171,41 @@ pub(crate) mod tests {
         assert_eq!(app.passes.len(), passes_before, "a marker map capture adds no pass: {}", app.status);
         assert_eq!(app.next_pass_id, next_before, "a marker map capture consumes no pass id");
         assert!(!app.dirty(), "a marker map capture marked the saved project dirty: {}", app.status);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Review finding 4 (2026-12-25): a marker map capture whose stream ends by itself hung the app
+    /// in Capture::Running and discarded the map: the worker's ended event carries segment 0, while
+    /// a map capture has no active segment, so the handler skipped it. Now the frames seen become a
+    /// map (or are offered) and the scanner gets its stop.
+    #[test]
+    fn a_marker_map_capture_whose_stream_ends_is_finished_and_the_scanner_stopped() {
+        use scancraft_driver::mock::MockMotion;
+        let dir = temp_dir("map-capture-stream-ends");
+        let library = dir.join("marker-maps");
+        let mut app = app();
+        app.marker_maps = marker_map_ops::MarkerMaps::open(library);
+        app.prefs.work_root = Some(dir.join("work"));
+        let probe = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        simulator_device(&mut app, scancraft_driver::MockDevice::new(DeviceTransport::Virtual { name: "simulated_scanner_0".into() })
+            .with_motion(MockMotion::default())
+            .with_continuing_orbit()
+            .with_frame_limit(120)
+            .with_stream_probe(probe.clone()));
+        app.scan_config.turntable_mode = scancraft_driver::TurntableMode::HandheldFreeform;
+        app.scan_config.tracking = scancraft_driver::TrackingMode::GlobalMarker;
+        app.marker_maps.next_name = "Desk".into();
+        app.capture_marker_map();
+        pump(&mut app, Duration::from_secs(60), "the marker map capture to start", &|a| a.capture == Capture::Running);
+        assert!(app.marker_maps.capturing());
+        assert!(probe.load(std::sync::atomic::Ordering::SeqCst), "the scanner is streaming");
+        // The stream ends by itself after 120 frames, without a Stop: the worker ends and says so.
+        pump(&mut app, Duration::from_secs(90), "the capture to end with its stream", &|a| a.capture == Capture::Idle);
+        assert!(!app.marker_maps.capturing(), "the capture was left running: {}", app.status);
+        assert!(app.passes.is_empty(), "a marker map capture keeps no pass: {}", app.status);
+        assert!(app.marker_maps.maps.len() == 1 || app.status.contains("No marker map"), "the frames seen are kept or offered: {}", app.status);
+        // The scanner got its stop (one client at a time).
+        pump(&mut app, Duration::from_secs(30), "the scanner to be told to stop", &|_a| !probe.load(std::sync::atomic::Ordering::SeqCst));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
