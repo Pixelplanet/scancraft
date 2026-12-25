@@ -1121,4 +1121,7 @@ scan, save, exact replay); plug/unplug, a moving-scanner scan and the review fin
   `awaiting_save_as`, `try_open_save_as` removed); a named project without a place saves to the
   default place directly and the close button says Save. New `--auto` steps `rename:`, `edittab`,
   `savename:`, `savein:`, `saveform:`. Four commits, one per step; the step-4 lines changed in the
-  other worker's close/quit functions are listed in the report.
+  other worker's close/quit functions are listed in the report. Follow-ups: no app shortcut fires
+  while a name field has the keys (testable seam `name_field_has_keys`, `c832eced`), and the window
+  title shows the active project's given name (`ScanCraft <version> — <name>`; untitled, read-only
+  and recovered keep the plain title, `ee500cde`).
