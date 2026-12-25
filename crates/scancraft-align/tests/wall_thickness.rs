@@ -466,10 +466,11 @@ fn a_pass_contradicted_by_a_good_confirmed_pair_is_contested() {
     }
 }
 
-/// A pass placed through a pair that was not Good itself is a guess, never Good, and so is
-/// everything hanging on it. Built by hand: the tree places pass 1 through the Good pair 0->1,
-/// pass 2 through the Fair pair 1->2 (let in by `accept_fair`), and pass 3 through the Good pair
-/// 2->3, so pass 3 hangs on the Fair pair one step up. No cycle exists, so nothing is rejected.
+/// A pass placed through a pair that was not Good itself is a guess, never Good; a pass whose own
+/// pair was Good keeps its verdict even when it hangs on one. Built by hand: the tree places
+/// pass 1 through the Good pair 0->1, pass 2 through the Fair pair 1->2 (let in by `accept_fair`),
+/// and pass 3 through the Good pair 2->3, so pass 3 hangs on the Fair pair one step up but its own
+/// pair was Good. No cycle exists, so nothing is rejected.
 #[test]
 fn a_pass_placed_through_a_pair_that_was_not_good_is_a_guess() {
     let cloud = PassCloud { points: scancraft_align::synthetic::object(4.0), ..Default::default() };
@@ -493,6 +494,6 @@ fn a_pass_placed_through_a_pair_that_was_not_good_is_a_guess() {
     assert_eq!(result.parents[3], Some(2));
     assert!(!result.is_uncertain(1), "pass 1 is placed through a Good pair");
     assert!(result.is_uncertain(2), "pass 2 is placed through a pair that was not Good itself");
-    assert!(result.is_uncertain(3), "pass 3 hangs on the Fair pair one step up and inherits the guess");
+    assert!(!result.is_uncertain(3), "pass 3's own pair 2->3 was Good, so it keeps its verdict although it hangs on the guess");
     assert!(!result.is_contested(2) && !result.is_contested(3), "no pair is rejected, so nothing is contested");
 }

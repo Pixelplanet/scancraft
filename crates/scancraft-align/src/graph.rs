@@ -296,8 +296,8 @@ pub struct GraphResult {
     pub contested: Vec<bool>,
     /// Per pass: placed through a tree edge whose own verdict was not Good (`accept_fair` lets
     /// an Uncertain pair into the tree). The pair did not hold the pass surely, so the placement
-    /// is a guess however well the union of the others fits it; inherited down the tree like an
-    /// ambiguity (see [`GraphResult::is_uncertain`]).
+    /// is a guess however well the union of the others fits it. Only the pass's own tree edge
+    /// counts, not the edges above it (see [`GraphResult::is_uncertain`]).
     pub uncertain: Vec<bool>,
 }
 
@@ -318,8 +318,8 @@ impl GraphResult {
         self.contested.get(pass).copied().unwrap_or(false)
     }
 
-    /// The pass was placed through a pair whose own verdict was not Good, or hangs on one that
-    /// was (see [`GraphResult::uncertain`]). Never Good.
+    /// The pass was placed through a pair whose own verdict was not Good (see
+    /// [`GraphResult::uncertain`]). Never Good.
     pub fn is_uncertain(&self, pass: usize) -> bool {
         self.uncertain.get(pass).copied().unwrap_or(false)
     }
@@ -705,21 +705,12 @@ pub fn solve_graph(passes: &[PassCloud], reference: usize, mut edges: Vec<GraphE
             Tree::ambiguity_of(&edges, ids)
         })
         .collect();
-    // Each pass placed through a pair that was not Good itself inherits the flag, and so does
-    // everything hanging on it.
+    // A pass placed through a pair that was not Good itself is a guess. Only its own tree edge
+    // counts: measured on the real sets, the synthetic catalogue and 40 new scenes, inheriting the
+    // flag down the tree costs right placements their Good and catches no wrong placement that the
+    // own-edge check does not already catch (docs/reports/2026-12-25-align-contested.md, section 3).
     let uncertain = (0..n)
-        .map(|k| {
-            let mut at = k;
-            let mut uncertain = false;
-            while let Some((parent, edge)) = tree.links[at] {
-                if edges[edge].verdict != Verdict::Good {
-                    uncertain = true;
-                    break;
-                }
-                at = parent;
-            }
-            uncertain
-        })
+        .map(|k| tree.links[k].is_some_and(|(_, edge)| edges[edge].verdict != Verdict::Good))
         .collect();
     GraphResult { reference, poses: tree.poses, parents, edges, composed, cycles, unconnected, ambiguous, contested, uncertain }
 }

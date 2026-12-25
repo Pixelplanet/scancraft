@@ -556,17 +556,11 @@ impl AlignAllOutcome {
         p.shown_verdict().map(|v| if v == Verdict::Good && self.rests_on_wall_guess(p) { Verdict::Fair } else { v })
     }
 
-    /// The pass was placed through a pair that was not Good itself, or hangs on one that was.
+    /// The pass was placed through a pair that was not Good itself. Only the pass's own pair
+    /// counts (the library flag is own-edge only): the doubt names the pair that placed this
+    /// pass, and a pass whose own pair was Good keeps its verdict even hanging on a guess.
     pub fn rests_on_through_uncertain(&self, p: &Placement) -> bool {
-        let mut at = Some(p);
-        for _ in 0..=self.placements.len() {
-            let Some(q) = at else { break };
-            if q.through_uncertain {
-                return true;
-            }
-            at = q.parent.and_then(|id| self.placements.iter().find(|x| x.id == id));
-        }
-        false
+        p.through_uncertain
     }
 
     /// The pass is contested by another pair of scans, or hangs on a pass that is (like an
