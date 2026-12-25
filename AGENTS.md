@@ -1153,3 +1153,18 @@ scan, save, exact replay); plug/unplug, a moving-scanner scan and the review fin
   while a name field has the keys (testable seam `name_field_has_keys`, `c832eced`), and the window
   title shows the active project's given name (`ScanCraft <version> — <name>`; untitled, read-only
   and recovered keep the plain title, `ee500cde`).
+- 2026-12-26 (agent pool, branch `agent/j-20261225-215824-67b9`) — **Saving a long session no longer
+  holds a second copy of all its pictures** (`docs/reports/2026-12-26-save-memory.md`, open-issues 4.18):
+  a save built full copies of every pass's keyframes, views, clouds, merged model and mesh before
+  writing (measured +207.8 MB over idle at 10 simulated passes, growing with the passes; the tester's
+  15-pass session reached 7.3 GB and was killed on an 8 GB computer). Now `SaveInput` shares the merged
+  model and mesh as `Arc`, and `write_project` loops the passes once, snapshotting one pass's keyframes
+  under its tracker lock and streaming `keyframes.bin`, `views.bin`, the mask, the cleaned counts and
+  the surface PLY record by record (`AtomicFile`, `KeyframesWriter`, `KeyframeViewsWriter`,
+  `save_surface_ply_binary`, `ObjectMask::write_to`); the project file is written last, inside the same
+  all-or-nothing staging. Measured after: +13.8 MB at 10 passes (9 % of idle, target 15 %), flat
+  against the pass count; files byte for byte identical (folders and `.scancraftz`, A/B compared).
+  Leftover `*.save.tmp` / `*.old.tmp` of a killed save are removed on the next open and before the next
+  save (`remove_stale_save_tmp`: only ScanCraft's own names, only below the project folder, only while
+  this app holds the lock). New tests fail on the old code first. Open: re-measure the tester's real
+  15-pass case in the app; opening still holds every keyframe once (measured, no second copy there).

@@ -1774,7 +1774,17 @@ side); frames without any depth still read "Tracking". Left open:
   and no frame was placed. Start from the pass's own platter instead. Turning the part a little further helps.
 - **Turntable stopped during a loss.** When the platter stands still while the pass is lost and turns again
   later, the pass stays lost. Stop, then Continue This Pass, gets it back.
-- **Memory while saving a long session.** All pictures of all passes are built in memory: 7.3 GB on a 15-pass
-  session. Too much for an 8 GB computer; write them to disk one after the other.
+- ~~**Memory while saving a long session.** All pictures of all passes are built in memory: 7.3 GB on a 15-pass
+  session.~~ — done 2026-12-26 ([report](reports/2026-12-26-save-memory.md), branch
+  `agent/j-20261225-215824-67b9`): a save now streams each pass's files one keyframe at a time from the
+  data the app holds (shared `Arc`, one pass's snapshot under its tracker lock) instead of building a
+  second copy of every pass's keyframes, views, clouds, merged model and mesh. Measured on simulated
+  projects: the save's peak over idle was +207.8 MB at 10 passes before, +13.8 MB now (9 % of idle;
+  target 15 %), and it no longer grows with the number of passes (+579.0 MB → +35.7 MB on a larger
+  10-pass project). The files are byte for byte the same (folders and `.scancraftz` bundles, A/B
+  compared); a failed or killed save still leaves the old project readable; a killed save's
+  `*.save.tmp` / `*.old.tmp` leftovers are removed on the next open and before the next save (only
+  ScanCraft's own names, only below the project folder, only while this app holds the lock). Open:
+  re-measure the tester's real 15-pass session in the app.
 - **First look at something else.** The first frame that shows no known surface takes 4 to 8 s on four busy
   cores (the wide search). Bound the time per frame.
