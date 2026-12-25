@@ -246,6 +246,17 @@ impl ScanCraftApp {
         }
     }
 
+    /// What the window's title bar should say: the version, plus the active project's name when
+    /// it has a given one (`named`). "Untitled project", "… (read-only)" and "… (recovered)" are
+    /// not given names and stay out of the title.
+    pub fn desired_window_title(&self) -> String {
+        if self.project.named {
+            crate::ui_shell::window_title_with_name(&self.project.name)
+        } else {
+            crate::ui_shell::window_title()
+        }
+    }
+
     /// The tab strip's entries, in order.
     pub fn tab_labels(&self) -> Vec<TabLabel> {
         self.tabs

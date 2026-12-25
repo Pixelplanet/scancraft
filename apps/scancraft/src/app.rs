@@ -17043,6 +17043,25 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn the_window_title_follows_the_active_projects_given_name() {
+        let mut app = app();
+        let plain = crate::ui_shell::window_title();
+        assert_eq!(app.desired_window_title(), plain, "an untitled project keeps the plain title");
+        app.rename_project("Bracket").unwrap();
+        assert_eq!(app.desired_window_title(), crate::ui_shell::window_title_with_name("Bracket"), "a given name shows in the title");
+        // The title follows the active tab.
+        app.new_tab();
+        assert_eq!(app.desired_window_title(), plain, "the new tab is untitled");
+        app.switch_tab(0);
+        assert_eq!(app.desired_window_title(), crate::ui_shell::window_title_with_name("Bracket"), "switching back restores the name");
+        // A read-only copy is not a given name ("… (read-only)" stays out of the title).
+        app.project.name = "Bracket (read-only)".to_string();
+        app.project.named = false;
+        assert_eq!(app.desired_window_title(), plain);
+        release(&mut app);
+    }
+
+    #[test]
     fn a_refused_tab_name_keeps_the_field_open_with_its_reason() {
         let mut app = app();
         let bad_names = [

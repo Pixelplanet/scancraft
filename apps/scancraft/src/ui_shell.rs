@@ -1271,6 +1271,13 @@ pub fn window_title() -> String {
     format!("ScanCraft {}", env!("CARGO_PKG_VERSION"))
 }
 
+/// The title bar with a project's name: "ScanCraft 0.3.0 — Bracket". Only a name the user gave
+/// belongs there ([`crate::app::ScanCraftApp::desired_window_title`]); "Untitled project" in the
+/// title bar would be noise.
+pub fn window_title_with_name(name: &str) -> String {
+    format!("{} — {}", window_title(), name)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

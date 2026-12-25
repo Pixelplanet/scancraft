@@ -255,6 +255,8 @@ struct ScanCraft {
     /// close again, so the normal close flow runs with a real close event (window-close review,
     /// scanner-3).
     close_asked_hidden: bool,
+    /// The title last sent to the window; the bar follows the active project's given name.
+    title_sent: String,
 }
 
 /// What quitting is doing in the background ([`app::ScanCraftApp::begin_shutdown`]).
@@ -555,6 +557,13 @@ impl eframe::App for ScanCraft {
     }
 
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // The title bar follows the active project's given name (save-dialog step 2: everything
+        // that shows the project's name follows it). Sent only when it changed.
+        let title = self.app.desired_window_title();
+        if title != self.title_sent {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
+            self.title_sent = title;
+        }
         // Also called for a minimised window, which `ui` is not: the PC may sleep again once the
         // stream is over, not only when the window comes back.
         let hidden = ctx.input(|i| i.viewport().visible()) == Some(false);
@@ -864,7 +873,7 @@ fn main() -> eframe::Result<()> {
             // else goes through the normal close flow first.
             let session = session_close::SessionClose::new();
             session_close::install(&cc, session.clone());
-            Ok(Box::new(ScanCraft { app, script, handovers, closing, session_close: session, close_when_idle: false, close_sent: false, keep_awake: session_close::KeepAwake::system(), scanner_stop_for: 0, quitting: None, shut_down: false, close_asked_hidden: false }))
+            Ok(Box::new(ScanCraft { app, script, handovers, closing, session_close: session, close_when_idle: false, close_sent: false, keep_awake: session_close::KeepAwake::system(), scanner_stop_for: 0, quitting: None, shut_down: false, close_asked_hidden: false, title_sent: ui_shell::window_title() }))
         }),
     );
     // A window that cannot start (no graphics adapter, a driver error) must not end silently:
@@ -986,6 +995,7 @@ impl Window {
             quitting: None,
             shut_down: false,
             close_asked_hidden: false,
+            title_sent: ui_shell::window_title(),
         };
         let lock = dir.join("scanner.lock");
         let ctx = egui::Context::default();
