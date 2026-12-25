@@ -192,5 +192,9 @@ the cleanup itself is pinned by `a_killed_saves_temporary_files_are_cleared_on_t
   still built per mask (one pass at a time).
 - Opening a project still holds every keyframe once (needed to show and to keep scanning);
   that is the idle memory, not the save's extra.
-- The measurements are from Linux; the same code path compiles and runs on Windows (the
-  working set is read with `GetProcessMemoryInfo`), but no Windows run was made here.
+- The measurements are from Linux. The changed crates compile for Windows:
+  `cargo check --target x86_64-pc-windows-msvc -p scancraft-io` and
+  `cargo check --target x86_64-pc-windows-gnu -p scancraft --tests` (and `-p scancraft-io --tests`)
+  all pass — this includes the `cfg(windows)` memory reader and the `AtomicFile` drop order. (The
+  MSVC check of the whole app stops at `ring`/`zstd-sys`, which need a Windows C toolchain this
+  Linux sandbox does not have.) No Windows run was made here.
