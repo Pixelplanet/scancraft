@@ -89,6 +89,9 @@ pub struct TrackingStatus {
     /// The tracker is still finding its place in a model it holds or was seeded with
     /// ([`Tracker::is_locating`]): nothing is fused until it has.
     pub locating: bool,
+    /// `locating`, and the part looks alike from several sides (a box, a jar): by its surface alone
+    /// the tracker will not find out which one is in view, so it takes no place.
+    pub sides_alike: bool,
 }
 
 /// A pose for the next frame from another source (marker or colour tracking).
@@ -706,6 +709,10 @@ pub struct Tracker {
     /// Set by [`begin_locating`](Self::begin_locating): the tracker holds a model but does not
     /// know where the scanner is (a continued pass). Cleared on the first confirmed lock.
     locating: bool,
+    /// The pose the last session ended at, while `locating`.
+    continue_from: Transform,
+    /// While `locating`: whether the part has sides that look alike, once that was looked at.
+    alike: Option<bool>,
     /// While locating (or locating in a seed): a pose that passed the strict gates on the last
     /// frame and waits for the next frame to confirm it. Nothing is fused before.
     locate_candidate: Option<Transform>,
@@ -808,6 +815,8 @@ impl Tracker {
             fusion_points: None,
             fusion_depth_mm: None,
             locating: false,
+            continue_from: Transform::default(),
+            alike: None,
             locate_candidate: None,
             locate_origin: None,
             locate_attempts: 0,
@@ -928,6 +937,10 @@ impl Tracker {
         // (the pass took it from there when it stopped): it is not this session's.
         self.fused.flush();
         let _ = self.fused.take_new();
+        if !self.locating {
+            self.continue_from = self.current_pose;
+        }
+        self.alike = None;
         self.locating = true;
         self.locate_candidate = None;
         self.locate_origin = None;
@@ -2553,6 +2566,8 @@ impl Tracker {
     /// flat face or a turn about a revolved part's axis by itself (2026-12-10 review). Without a
     /// lock the best acceptable fit becomes the candidate. Updates `locate_candidate` /
     /// `locate_origin`.
+    ///
+    /// A continued pass also has to satisfy [`recovery::PlaceChecks`].
     fn locate_step(&mut self, source: &[(Vec3, Vec3)], target: &PlaneTarget, depth: Option<(&DepthMap, PinholeIntrinsics)>, guesses: Vec<(Transform, bool)>, frames: usize) -> Located {
         let candidate = self.locate_candidate;
         let better = |r: &point_to_plane::AlignResult, a: &point_to_plane::AlignResult| r.inliers > a.inliers || (r.inliers == a.inliers && r.rmse_mm < a.rmse_mm);
@@ -2568,6 +2583,13 @@ impl Tracker {
         let mut guesses = guesses;
         let first_known = guesses.len();
         guesses.extend(known.iter().map(|p| (p.last, false)));
+        let step_mm = depth.map_or(0.0, |(d, _)| d.scale_mm);
+        let fence = (geometry && self.locating).then(|| self.stored_fence(step_mm));
+        if let (Some((_, max_rmse)), None) = (fence, self.alike) {
+            self.alike = Some(self.sides_alike(target, max_rmse.min(self.config.max_rmse_mm)));
+        }
+        let checks = fence.map(|f| self.place_checks(source, f));
+        let mut refused = None;
         let locate_fit = if geometry { point_to_plane::settled } else { align };
         let fits: Vec<_> = guesses
             .par_iter()
@@ -2580,6 +2602,11 @@ impl Tracker {
                 && r.rmse_mm <= self.config.max_rmse_mm
                 && c <= self.config.relocalize_max_visibility_conflict.min(self.config.max_visibility_conflict)
                 && self.colour_consistent(&r.pose)
+                && checks.as_ref().is_none_or(|k| {
+                    let why = self.refuses_place(k, target, &r, c);
+                    refused = refused.or(why);
+                    why.is_none()
+                })
             {
                 let gate = self.config.gates_mm.last().copied().unwrap_or(1.0);
                 let share = if geometry { point_to_plane::agreement(source, target, &r.pose, gate) } else { 0.0 };
@@ -2606,7 +2633,9 @@ impl Tracker {
             distinct.par_iter_mut().for_each(|fit| {
                 let result = self.beside(source, target, fit.result, point_to_plane::huber_scale(gate) as f32);
                 let conflict = depth.map_or(0.0, |(d, k)| self.visibility_conflict(&result.pose, d, k));
-                if conflict <= self.config.relocalize_max_visibility_conflict.min(self.config.max_visibility_conflict) && self.colour_consistent(&result.pose) {
+                if conflict <= self.config.relocalize_max_visibility_conflict.min(self.config.max_visibility_conflict) && self.colour_consistent(&result.pose)
+                    && checks.as_ref().is_none_or(|k| self.refuses_place(k, target, &result, conflict).is_none())
+                {
                     let inlier_ratio = point_to_plane::agreement(source, target, &result.pose, gate);
                     let score = recovery::evidence(&point_to_plane::AlignResult { inlier_ratio, ..result }, conflict, self.config.max_rmse_mm);
                     *fit = recovery::Fit { result, conflict, score };
@@ -2615,6 +2644,9 @@ impl Tracker {
             let distinct = self.distinct(distinct, 3);
             let known = known.into_iter().zip(refuted).collect();
             self.returns.located = self.follow_places(known, &distinct, recovery::clear_margin(source.len()));
+            if let (true, Some(why)) = (distinct.is_empty(), refused) {
+                self.last_fit.loss_reason = Some(why);
+            }
             if recovery::contended(&self.returns.located) {
                 self.last_fit.loss_reason = Some("ambiguous");
                 confirming = None;
@@ -3015,6 +3047,7 @@ impl Tracker {
             too_fast_to_fuse: false,
             only_flat: false,
             locating: self.is_locating(),
+            sides_alike: self.locating && self.alike == Some(true),
         }
     }
 

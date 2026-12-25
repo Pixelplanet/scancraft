@@ -588,6 +588,7 @@ pub(crate) fn viewport_notice(app: &ScanCraftApp, t: &Tokens) -> Option<Notice> 
         // A real near hold is the cause of what tracking shows meanwhile (its frames without
         // geometry count as lost): the fix is to move back, not to aim at the scanned area.
         (None, Capture::Running) if app.hybrid_too_near() => Some(Notice::Alert(AlertLevel::Warning, "Move back · Object too close to scan".into())),
+        (None, Capture::Running) if app.no_depth() => Some(Notice::Alert(AlertLevel::Warning, "No depth · Bring the object into range".into())),
         // Judged on the settings of the pass that runs, which the Scan card may not show.
         (None, Capture::Running) => match marker_groups_pill(app.overlay.as_ref(), app.tracking.as_ref(), &app.hint_config(), true)
             .map(|m| (Tone::Warning, m))
@@ -2263,6 +2264,7 @@ pub(crate) fn marker_groups_pill(
 /// The pill while a continued pass looks for its place (marker modes / others).
 pub(crate) const LOCATING_MARKERS: &str = "Locating · aim at the markers already scanned";
 pub(crate) const LOCATING_SURFACE: &str = "Locating · aim at the scanned area";
+pub(crate) const LOCATING_ALIKE: &str = "The part looks alike from several sides · start a new pass";
 /// Lost, and only flat surface in view, which looks the same everywhere.
 pub(crate) const LOST_ON_FLAT: &str = "Tracking lost · aim at the object, not only the table";
 
@@ -2286,6 +2288,7 @@ pub(crate) fn tracking_pill_locating(status: Option<&scancraft_slam::TrackingSta
     match status.state {
         // Continue Pass: nothing is fused until the scanner has found its place.
         TrackingState::Lost | TrackingState::Idle if status.locating && locate_by_markers => Some((Tone::Warning, LOCATING_MARKERS)),
+        TrackingState::Lost | TrackingState::Idle if status.locating && status.sides_alike => Some((Tone::Warning, LOCATING_ALIKE)),
         TrackingState::Lost | TrackingState::Idle if status.locating => Some((Tone::Warning, LOCATING_SURFACE)),
         // Too faint to calibrate: waiting and sweeping does not help, a brighter preset does.
         TrackingState::Idle | TrackingState::Tracking | TrackingState::Slow if pose_led(config) && status.laser_calibrating && status.laser_faint => {
@@ -2399,6 +2402,7 @@ mod tests {
             too_fast_to_fuse: false,
             only_flat: false,
             locating: false,
+            sides_alike: false,
         };
         let overlay = |sets: Option<MarkerSets>, two_groups| ImageOverlay { width: 640, height: 512, points: Vec::new(), map: Vec::new(), stale: false, sets, two_groups };
         let turntable = ScanConfig { tracking: TrackingMode::Marker, turntable_mode: TurntableMode::TurntableContinuous, ..ScanConfig::default() };
@@ -2448,12 +2452,16 @@ mod tests {
             too_fast_to_fuse: false,
             only_flat: false,
             locating: true,
+            sides_alike: false,
         };
         let cross_marker = ScanConfig { light: LightSource::CrossLines, tracking: TrackingMode::Marker, ..ScanConfig::default() };
         let full = ScanConfig::default();
         for state in [TrackingState::Lost, TrackingState::Idle] {
             assert_eq!(tracking_pill(Some(&status(state)), &cross_marker), Some((Tone::Warning, LOCATING_MARKERS)));
             assert_eq!(tracking_pill(Some(&status(state)), &full), Some((Tone::Warning, LOCATING_SURFACE)));
+            let alike = TrackingStatus { sides_alike: true, ..status(state) };
+            assert_eq!(tracking_pill(Some(&alike), &full), Some((Tone::Warning, LOCATING_ALIKE)));
+            assert_eq!(tracking_pill(Some(&alike), &cross_marker), Some((Tone::Warning, LOCATING_MARKERS)), "the markers still tell");
             // A Marker pass without markers to locate against locates by its surface.
             assert_eq!(tracking_pill_locating(Some(&status(state)), &cross_marker, false), Some((Tone::Warning, LOCATING_SURFACE)));
         }
@@ -2483,6 +2491,7 @@ mod tests {
             too_fast_to_fuse: false,
             only_flat: false,
             locating: false,
+            sides_alike: false,
         };
         let pill = |state, config: &ScanConfig| tracking_pill(Some(&st(state)), config);
         let cross_marker = mode(LightSource::CrossLines, TrackingMode::Marker);
@@ -2527,6 +2536,7 @@ mod tests {
             too_fast_to_fuse: false,
             only_flat: false,
             locating: false,
+            sides_alike: false,
         };
         for tracking in [TrackingMode::Marker, TrackingMode::GlobalMarker, TrackingMode::Color] {
             let config = ScanConfig { light: LightSource::CrossLines, tracking, ..ScanConfig::default() };
@@ -2558,6 +2568,7 @@ mod tests {
             too_fast_to_fuse: false,
             only_flat: false,
             locating: false,
+            sides_alike: false,
         };
         let marker = ScanConfig { light: LightSource::CrossLines, tracking: TrackingMode::Marker, ..ScanConfig::default() };
         let color = ScanConfig { light: LightSource::CrossLines, tracking: TrackingMode::Color, ..ScanConfig::default() };
@@ -2607,6 +2618,7 @@ mod tests {
             too_fast_to_fuse,
             only_flat: false,
             locating: false,
+            sides_alike: false,
         };
         for tracking in [TrackingMode::Marker, TrackingMode::Feature] {
             // The General preset's camera, where the room-light test was measured.

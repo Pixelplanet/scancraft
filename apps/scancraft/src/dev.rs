@@ -290,6 +290,7 @@ impl Script {
                         too_fast_to_fuse: false,
                         only_flat: false,
                         locating: false,
+                        sides_alike: false,
                     });
                 }
             }

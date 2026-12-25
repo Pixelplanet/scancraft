@@ -993,6 +993,109 @@ impl Tracker {
     }
 }
 
+/// What Continue Pass asks of a place besides the re-location gates: the same as of a return after
+/// a long loss. Without it a pass that knows one side of a part went on at another one that looks
+/// alike, up to half a turn off (2026-12-25).
+pub(super) struct PlaceChecks<'a> {
+    /// The pose the last session ended at.
+    last: Transform,
+    sample: Vec<(Vec3, Vec3)>,
+    /// Handheld only, as after a loss.
+    shape: Option<OffPlane>,
+    views: Vec<(Transform, &'a FreeSpaceView)>,
+    usual: f32,
+    max_rmse: f32,
+    gate: f32,
+    /// The part looks alike from several sides ([`Tracker::sides_alike`]).
+    alike: bool,
+}
+
+/// Views further apart than this show different sides of a part (those of a box are 90 degrees
+/// apart).
+const SIDES_APART_DEG: f32 = 45.;
+/// Stored views compared with each other to find sides that look alike, and the views each is started
+/// from.
+const ALIKE_VIEWS: (usize, usize) = (8, 32);
+
+impl Tracker {
+    /// Whether some stored view of the pass fits its surface at another side too (a box, a jar): a
+    /// frame that fits somewhere then does not say which side is in view. At the side in view
+    /// itself the pass may know nothing yet, so no better fit shows up beside the wrong one.
+    pub(super) fn sides_alike(&self, target: &PlaneTarget, max_rmse: f32) -> bool {
+        use rayon::prelude::*;
+        let views: Vec<&Keyframe> = self.keyframes.iter().filter(|k| k.keyframe && !k.discarded).collect();
+        let spread = |n: usize| {
+            let count = n.min(views.len());
+            let views = &views;
+            (0..count).map(move |i| views[i * (views.len() - 1) / (count - 1).max(1)])
+        };
+        let apart = |a: &Transform, b: &Transform| a.rotation.angle_between(b.rotation).to_degrees() > SIDES_APART_DEG;
+        let pairs: Vec<_> = spread(ALIKE_VIEWS.0)
+            .flat_map(|a| spread(ALIKE_VIEWS.1).filter(move |b| apart(&a.pose, &b.pose)).map(move |b| (a, b)))
+            .collect();
+        pairs.par_iter().any(|(a, b)| {
+            let points: Vec<(Vec3, Vec3)> = a.registration.iter().map(PackedPoint::unpack).collect();
+            let points = sampled(&points);
+            let rotation = b.pose.rotation;
+            let translation = b.pose.transform_point3(b.centroid) - rotation * a.centroid;
+            let start = Transform { rotation, translation, scale: Vec3::ONE };
+            let fit = point_to_plane::settled(&points, target, start, &self.config.gates_mm, self.config.iterations_per_gate);
+            fit.inlier_ratio >= self.config.relocalize_min_inlier_ratio && fit.rmse_mm <= max_rmse && apart(&fit.pose, &a.pose)
+        })
+    }
+
+    /// The largest residual that is usual for a frame of this pass, read from its stored views (the
+    /// pass may come from a file), and the one that a place may have.
+    pub(super) fn stored_fence(&self, step_mm: f32) -> (f32, f32) {
+        let views = self.keyframes.iter().rev().filter(|k| k.keyframe && !k.discarded);
+        let fits = views
+            .map(|k| (k.rmse_mm, k.registration.len()))
+            .filter(|(rmse, n)| rmse.is_finite() && *rmse > 0. && *n > 0);
+        let usual = Usual(fits.take(SUPPORT_HISTORY).collect()).limit();
+        let usual = usual.max(3. * step_mm / 12_f32.sqrt());
+        (usual, usual * RETURN_RESIDUAL)
+    }
+
+    pub(super) fn place_checks(&self, source: &[(Vec3, Vec3)], (usual, fence): (f32, f32)) -> PlaceChecks<'_> {
+        let gate = self.config.gates_mm.last().copied().unwrap_or(1.);
+        let handheld = self.turn_history.is_none();
+        PlaceChecks {
+            last: self.continue_from,
+            sample: sampled(source),
+            shape: handheld.then(|| off_plane(source, 2. * gate, 3. * fence)),
+            views: self.older_views(),
+            usual,
+            max_rmse: fence.min(self.config.max_rmse_mm.max(f32::EPSILON)),
+            gate,
+            alike: self.alike.unwrap_or(false),
+        }
+    }
+
+    /// Why Continue Pass may not take `fit`, if so.
+    pub(super) fn refuses_place(&self, checks: &PlaceChecks, target: &PlaneTarget, fit: &AlignResult, conflict: f32) -> Option<&'static str> {
+        if checks.alike {
+            return Some("alike");
+        }
+        let through = checks.sample.iter().filter(|(p, _)| {
+            let world = fit.pose.transform_point3(*p);
+            let seen = |(inv, view): &(Transform, &FreeSpaceView)| view.sees_through(inv.transform_point3(world), 4. * checks.gate);
+            checks.views.iter().any(seen)
+        });
+        let through = through.count() as f32 / checks.sample.len().max(1) as f32;
+        let there = !large_pose_step(&checks.last, &fit.pose) && (checks.shape.is_none() || fit.rmse_mm <= checks.usual);
+        let limit = self.return_conflict_limit(2 * STALE_POSE_MS, checks.sample.len(), there);
+        if checks.shape.as_ref().is_some_and(|s| !s.explained(target, &fit.pose, checks.gate)) {
+            Some("flat")
+        } else if fit.rmse_mm > checks.max_rmse {
+            Some("residual")
+        } else if conflict.max(through) > limit {
+            Some("conflict")
+        } else {
+            None
+        }
+    }
+}
+
 /// Whether another place than the first (the best) is still in question.
 pub(super) fn contended(places: &[Place]) -> bool {
     places.iter().skip(1).any(|p| p.weak < WEAK_FRAMES)

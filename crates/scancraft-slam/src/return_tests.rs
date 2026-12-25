@@ -341,7 +341,7 @@ fn continue_pass_looks_at_every_side_first() {
             let found = again.found(&scene, 60_000, 50, 8, |ms| turned(side - (ms - 60_000) as f32 * 0.002));
             if alike {
                 assert!(found.is_none(), "{side}: {found:?}");
-                assert_eq!(again.reason(), "ambiguous");
+                assert_eq!(again.reason(), "alike");
             } else {
                 assert!(found.is_some_and(|(i, mm, deg)| i < 3 && mm < 5. && deg < 1.), "{side}: {found:?} {}", again.reason());
             }
@@ -950,5 +950,125 @@ fn a_turn_by_hand_in_a_pause_is_no_turn_of_the_platter() {
         assert!(pass.see(ms, &scene, &path(ms)).is_some_and(|(_, deg)| deg < 1.), "at {ms} ms");
         let rate = 1000. * pass.tracker.platter.as_ref().map_or(0., |p| p.rate());
         assert!((8. ..12.).contains(&rate), "at {ms} ms: {rate} degrees a second");
+    }
+}
+
+/// A post with `n` flat sides, 28 mm from its axis.
+fn prism(n: f32) -> impl Fn(f32) -> f32 {
+    move |a| {
+        let step = std::f32::consts::TAU / n;
+        (28. / (a.rem_euclid(step) - step / 2.).cos()).min(35.)
+    }
+}
+
+/// A reopened pass that saw `scene` over `arc` degrees, about to be continued.
+fn reopened(scene: &[(Vec3, Vec3)], arc: u64, noise: f32) -> Pass {
+    let mut pass = Pass::new(false);
+    pass.noise = noise;
+    for i in 0..=arc {
+        pass.see(i * 50, scene, &turned(i as f32));
+    }
+    let keyframes = pass.tracker.keyframes().iter().map(|k| Keyframe::from_data(k.to_data())).collect();
+    let mut again = Pass::new(false);
+    again.noise = noise;
+    again.tracker = Tracker::from_keyframes(TrackerConfig::default(), keyframes);
+    again.first = Some(turned(0.));
+    again.frame = 5000;
+    assert!(again.tracker.begin_locating());
+    again
+}
+
+/// Where a continued pass goes on when the scanner is at `side` (degrees) and moves on slowly.
+fn continued(pass: &mut Pass, scene: &[(Vec3, Vec3)], side: f32, frames: u64) -> Option<(u64, f32, f32)> {
+    pass.found(scene, 100_000, 50, frames, |ms| turned(side - (ms - 100_000) as f32 * 0.004))
+}
+
+/// Continue Pass with the scanner at a side that the pass has not seen. No two sides are alike, but
+/// one that it knows fits well enough for the gates alone: 57 to 179 degrees off, until 2026-12-25.
+#[test]
+fn continue_pass_at_an_unknown_side_takes_no_other_one() {
+    let scene = post(uneven);
+    for (arc, noise, side) in [(40, 0.1, 247.), (40, 0.1, 307.), (40, 0.8, 187.), (100, 0.1, 247.), (100, 0.8, 187.)] {
+        let mut pass = reopened(&scene, arc, noise);
+        let found = continued(&mut pass, &scene, side, 8);
+        assert!(found.is_none(), "{arc}, {noise} mm, {side}: {found:?}");
+        assert!(["conflict", "residual", "flat"].contains(&pass.reason()), "{}", pass.reason());
+        // Back at a side that it knows it goes on.
+        let found = continued(&mut pass, &scene, 20., 8);
+        assert!(found.is_some_and(|(_, mm, deg)| mm < 5. && deg < 1.), "{arc}, {noise} mm: {found:?} {}", pass.reason());
+    }
+}
+
+/// A box looks alike from every side, and which one is in view is not known after a stop: the pass
+/// is not continued by its shape, and the status says why.
+#[test]
+fn continue_pass_does_not_choose_between_the_sides_of_a_box() {
+    let scene = post(prism(4.));
+    for side in [187., 247.] {
+        let mut pass = reopened(&scene, 100, 0.8);
+        let found = continued(&mut pass, &scene, side, 8);
+        assert!(found.is_none(), "{side}: {found:?}");
+        assert_eq!(pass.reason(), "alike");
+        let (cloud, depth) = view(&scene, &turned(side), 7, 0.8);
+        let status = pass.tracker.register_with(&cloud, Some(&depth), None);
+        assert!(status.locating && status.sides_alike);
+        // Poses from markers do tell.
+        let hint = PoseHint { pose: turned(20.), kind: HintKind::Fixed };
+        let (cloud, depth) = view(&scene, &turned(20.), 8, 0.8);
+        let status = [0; 2].map(|_| pass.tracker.register_with(&cloud, Some(&depth), Some(hint)));
+        assert!(!status[1].locating && !status[1].sides_alike);
+    }
+}
+
+/// Measures how often a continued pass goes on in the right place, in a wrong one or not at all, by
+/// part, for sides that it knows and others (`EVAL_ROWS=1`: every wrong place).
+#[test]
+#[ignore = "measurement"]
+fn continue_pass_in_numbers() {
+    use rayon::prelude::*;
+    type Section = Box<dyn Fn(f32) -> f32 + Sync>;
+    let shapes: Vec<(&str, Section)> = vec![
+        ("uneven", Box::new(uneven)),
+        ("twin", Box::new(twin)),
+        ("box", Box::new(prism(4.))),
+        ("box, rib", Box::new(|a| prism(4.)(a) + 6. * (-((a - 2.2) / 0.12).powi(2)).exp())),
+        ("jar", Box::new(|a| 32. + 0.7 * (3. * a).sin() + 0.25 * (7. * a).cos())),
+        ("vase", Box::new(|a| 32. + 2.5 * (3. * a).sin() + 0.8 * (7. * a).cos())),
+        ("mug", Box::new(|a| 32. + 12. * (-((a - 1.) / 0.16).powi(2)).exp())),
+    ];
+    let mut cases = Vec::new();
+    for (name, section) in &shapes {
+        for arc in [40, 100, 180] {
+            for noise in [0.1, 0.8] {
+                cases.extend((0..6).map(|side| (*name, section, arc, noise, side as f32 * 60. + 7.)));
+            }
+        }
+    }
+    let rows: Vec<_> = cases
+        .par_iter()
+        .map(|&(name, section, arc, noise, side)| {
+            let scene = post(section);
+            let mut pass = reopened(&scene, arc, noise);
+            let found = continued(&mut pass, &scene, side, 12);
+            let class = match found {
+                None => 2,
+                Some((_, mm, deg)) if mm < 5. && deg < 3. => 0,
+                _ => 1,
+            };
+            if class == 1 && std::env::var_os("EVAL_ROWS").is_some() {
+                println!("wrong: {name}, seen over {arc}, {noise} mm, at {side}: {found:?}");
+            }
+            (name, side <= arc as f32 + 10., class)
+        })
+        .collect();
+    let mut table = std::collections::BTreeMap::new();
+    for (name, known, class) in rows {
+        for name in [name, "all"] {
+            table.entry((name, known)).or_insert([0; 3])[class] += 1;
+        }
+    }
+    println!("part, side known: right / wrong / not found");
+    for ((name, known), n) in table {
+        println!("{name}, {known}: {} / {} / {}", n[0], n[1], n[2]);
     }
 }

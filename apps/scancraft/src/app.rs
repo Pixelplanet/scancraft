@@ -1085,6 +1085,8 @@ pub struct ScanCraftApp {
     /// Since when tracking has been lost without a break, and when a lost frame last showed only
     /// flat surface (`TrackingStatus::only_flat`).
     pub(crate) lost_since: Option<Instant>,
+    /// Since when the frames of the running capture carry no depth ([`Self::no_depth`]).
+    pub(crate) no_depth_since: Option<Instant>,
     flat_at: Option<Instant>,
     /// Since when the capture has been locating (Continue Pass), and whether the
     /// status line has said what to do after it took long.
@@ -1433,6 +1435,7 @@ impl ScanCraftApp {
             highlight: None,
             relocated_at: None,
             lost_since: None,
+            no_depth_since: None,
             flat_at: None,
             locating_since: None,
             map_wait_since: None,
@@ -3151,6 +3154,7 @@ impl ScanCraftApp {
                     let mut marker_seed: Option<scancraft_markers::MarkerMap> = None;
                     self.hidden_for_capture = None;
                     self.lost_since = None;
+                    self.no_depth_since = None;
                     self.flat_at = None;
                     self.locating_since = None;
                     self.map_wait_since = None;
@@ -3463,18 +3467,22 @@ impl ScanCraftApp {
         // Single frames in between are refused for other reasons: the alert's advice stays for a
         // second instead of changing with every frame.
         status.only_flat = self.flat_at.is_some_and(|at| now.duration_since(at) < Duration::from_secs(1));
-        self.locating_progress(status.locating, status.state);
+        self.locating_progress(status.locating, status.sides_alike, status.state);
         self.tracking = Some(status);
     }
 
     /// Continue Pass: says when the capture found its place, and what to do when
     /// it takes long (nothing is fused meanwhile).
-    fn locating_progress(&mut self, locating: bool, state: scancraft_slam::TrackingState) {
+    fn locating_progress(&mut self, locating: bool, sides_alike: bool, state: scancraft_slam::TrackingState) {
         let name = self.active_pass.map(|id| self.pass_name(id)).unwrap_or_default();
         if locating {
             let since = *self.locating_since.get_or_insert_with(Instant::now);
             if !self.locating_hint_said && since.elapsed() >= LOCATING_HINT_AFTER {
                 self.locating_hint_said = true;
+                if sides_alike {
+                    self.say(Tone::Warning, format!("{name} cannot be continued: the part looks alike from several sides, so its place cannot be told by its shape. Nothing is added. Stop and start a new pass."));
+                    return;
+                }
                 let aim = if self.locate_by_markers {
                     "the markers scanned before"
                 } else {
@@ -3691,6 +3699,7 @@ impl ScanCraftApp {
                     }
                 }
             }
+            self.note_depth(u.tracking.is_some(), Instant::now());
             if let Some(t) = u.tracking {
                 self.show_tracking(t, Instant::now());
                 self.note_marker_map_wait();
@@ -6410,6 +6419,25 @@ impl ScanCraftApp {
             && self.near_hold
     }
 
+    /// A frame of the capture arrived, `placed` or without anything to place it by.
+    fn note_depth(&mut self, placed: bool, now: Instant) {
+        if placed || self.capture != Capture::Running || self.marker_maps.capturing() {
+            self.no_depth_since = None;
+        } else {
+            self.no_depth_since.get_or_insert(now);
+        }
+    }
+
+    /// Frames keep coming but have shown no depth for two seconds (the scanner is covered, nothing
+    /// is in its range): the last tracking state, a good one, says nothing about them. Single
+    /// frames without depth are usual in the laser modes.
+    pub(crate) fn no_depth(&self) -> bool {
+        use scancraft_slam::TrackingState::{Slow, Tracking};
+        self.capture == Capture::Running
+            && self.no_depth_since.is_some_and(|at| at.elapsed() >= std::time::Duration::from_secs(2))
+            && self.tracking.as_ref().is_some_and(|s| matches!(s.state, Tracking | Slow))
+    }
+
     pub(crate) fn weak_signal(&self) -> bool {
         self.capture == Capture::Running && self.signal.as_ref().is_some_and(|s| s.snapshot().weak_streak >= 4)
     }
@@ -8050,6 +8078,7 @@ pub(crate) mod tests {
             too_fast_to_fuse: false,
             only_flat: false,
             locating: false,
+            sides_alike: false,
         }
     }
 
@@ -8466,6 +8495,36 @@ pub(crate) mod tests {
         app.show_tracking(found(), ago(200));
         app.show_tracking(tracking_status(TrackingState::Tracking), now);
         assert!(matches!(viewport_notice(&app, &t), Some(Notice::Pill(_, text)) if text == "Re-locating…"));
+    }
+
+    /// The scanner covered in the middle of a capture: its frames carry no depth, and the last good
+    /// status does not stay on as if the capture went on.
+    #[test]
+    fn frames_without_depth_do_not_read_as_tracking() {
+        use crate::ui_viewport::{viewport_notice, Notice};
+        use scancraft_slam::TrackingState;
+        let t = scancraft_ui::Tokens::get();
+        let (mut app, _) = capturing_app();
+        let now = Instant::now();
+        let ago = |ms| now.checked_sub(Duration::from_millis(ms)).expect("the clock runs longer than a few seconds");
+        let line = |app: &ScanCraftApp| crate::ui_shell::status_tracking_text_for_test(app);
+        app.show_tracking(tracking_status(TrackingState::Tracking), ago(5000));
+        // Every other frame, as in the laser modes.
+        app.note_depth(false, ago(5000));
+        app.note_depth(true, ago(4900));
+        app.note_depth(false, ago(1000));
+        assert_eq!((app.no_depth(), line(&app).as_str()), (false, "Tracking"));
+        app.note_depth(true, ago(900));
+        app.note_depth(false, ago(2500));
+        app.note_depth(false, now);
+        assert_eq!((app.no_depth(), line(&app).as_str()), (true, "No depth"));
+        assert!(matches!(viewport_notice(&app, &t), Some(Notice::Alert(_, text)) if text.starts_with("No depth")));
+        // What the user can do about a lost pass comes first.
+        app.show_tracking(tracking_status(TrackingState::Lost), now);
+        assert_eq!(line(&app), "Tracking lost");
+        app.show_tracking(tracking_status(TrackingState::Tracking), now);
+        app.note_depth(true, now);
+        assert_eq!(line(&app), "Tracking");
     }
 
     #[test]
