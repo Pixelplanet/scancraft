@@ -4558,6 +4558,7 @@ impl ScanCraftApp {
             let asked = self.pending_close || self.save_all_queue.is_some();
             self.pending_close = false;
             self.save_name_focus = false;
+            self.save_from_card = false;
             if self.save_all_queue.take().is_some() {
                 self.quit_confirmed = false;
             }
@@ -6191,9 +6192,11 @@ impl ScanCraftApp {
                 JobResult::Exported(message) => self.say(Tone::Success, message),
                 JobResult::Failed(message) => {
                     // A failed save must not close the tab it was for, nor quit, nor stay
-                    // "saving" (that blocked the tab's name edit forever).
+                    // "saving" (that blocked the tab's name edit forever), nor keep the card's
+                    // mark on the preferences (a later direct save would overwrite them).
                     self.pending_close = false;
                     self.project.saving = None;
+                    self.save_from_card = false;
                     if self.save_all_queue.take().is_some() {
                         self.quit_confirmed = false;
                     }

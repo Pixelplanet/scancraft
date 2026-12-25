@@ -2055,6 +2055,7 @@ impl ScanCraftApp {
     pub fn cancel_save_conflict(&mut self) {
         if self.save_conflict.take().is_some() {
             self.pending_close = false;
+            self.save_from_card = false;
             self.say(Tone::Normal, "Not saved");
         }
     }

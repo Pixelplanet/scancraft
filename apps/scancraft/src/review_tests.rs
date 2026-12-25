@@ -131,3 +131,51 @@ fn a_panicking_job_ends_as_a_failure_instead_of_wedging_the_app() {
     assert!(app.busy.is_none(), "a panicking job wedged the app");
     assert!(app.status.contains("panicked"), "the failure says what happened: {}", app.status);
 }
+
+// ---------------------------------------------------------------- finding 8: the card's mark on the prefs
+
+/// A card save that is cancelled at the conflict question (or its card closed) leaves no mark:
+/// a later direct Save must not overwrite the folder and form the card keeps for new projects.
+#[test]
+fn a_cancelled_card_save_leaves_no_mark_on_the_next_direct_save() {
+    let make_app: fn() -> ScanCraftApp = app;
+    let dir = temp_dir("review-f8");
+    let preferred = dir.join("Preferred");
+    let old = dir.join("OldArchive").join("OldPart");
+    let taken = preferred.join("Taken");
+    // Two projects on disk: the one to work on, and one sitting at the card's target.
+    let mut maker = make_app();
+    add_fixed_pass(&mut maker, 1, table_and_block(), Transform::default());
+    maker.save_project(old.clone());
+    finish_job(&mut maker);
+    release(&mut maker);
+    add_fixed_pass(&mut maker, 1, table_and_block(), Transform::default());
+    maker.save_project(taken.clone());
+    finish_job(&mut maker);
+    release(&mut maker);
+
+    let mut app = make_app();
+    app.prefs.last_save_folder = Some(preferred.clone());
+    app.prefs.last_save_bundle = Some(true);
+    app.open_project(old.clone());
+    finish_job(&mut app);
+    assert_eq!(app.project.path.as_deref(), Some(old.as_path()), "{}", app.status);
+    add_fixed_pass(&mut app, 2, table_and_block(), Transform::default());
+    // Save As… (the card) onto the occupied target, then Cancel in the conflict question.
+    app.open_tool(Tool::SaveProject);
+    app.settings.save_folder = preferred.display().to_string();
+    app.settings.save_name = "Taken".to_string();
+    app.settings.save_bundle = false;
+    app.run_tool(Tool::SaveProject);
+    assert!(app.save_conflict.is_some(), "the question about the other project: {}", app.status);
+    app.cancel_save_conflict();
+    app.close_tool();
+    // A later direct Save on the open project.
+    let path = app.project.path.clone().unwrap();
+    app.save_project(path);
+    finish_job(&mut app);
+    assert!(app.status.starts_with("Saved"), "{}", app.status);
+    assert_eq!(app.prefs.last_save_folder.as_deref(), Some(preferred.as_path()), "the direct save must not take over the card's mark: {}", app.status);
+    assert_eq!(app.prefs.last_save_bundle, Some(true), "the form is kept too: {}", app.status);
+    let _ = std::fs::remove_dir_all(&dir);
+}
