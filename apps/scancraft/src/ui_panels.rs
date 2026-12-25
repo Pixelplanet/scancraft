@@ -1255,6 +1255,18 @@ fn notes_and_recording(app: &mut ScanCraftApp, ui: &mut egui::Ui, as_bundle: boo
     ui.add_space(t.space_4);
 }
 
+/// Takes a text typed or pasted into Name or Save in that ends in `.scancraftz` apart: its name,
+/// its folder (only when it has one) and Bundle as the form. Whether it was one.
+fn take_bundle_path(app: &mut ScanCraftApp, text: &str) -> bool {
+    let Some((folder, stem)) = crate::storage::split_bundle_path(text) else { return false };
+    if !folder.as_os_str().is_empty() {
+        app.settings.save_folder = folder.display().to_string();
+    }
+    app.settings.save_name = stem;
+    app.settings.save_bundle = true;
+    true
+}
+
 /// The Save Project card: the name, the folder to save in and the form (a project folder or a
 /// bundle file), then the passes, notes, recording and what a bundle takes. The target is made
 /// from the three fields by `crate::storage::save_target` — the same function the direct save and
@@ -1273,17 +1285,11 @@ fn save_project_form(app: &mut ScanCraftApp, ui: &mut egui::Ui) -> bool {
     kit::row(ui, "Name", |ui| {
         let id = ui.id().with("save_project_name");
         let mut name = app.settings.save_name.clone();
-        let font = egui::TextStyle::Body.resolve(ui.style());
-        let out = egui::TextEdit::singleline(&mut name).id(id).font(font).desired_width(ui.available_width()).show(ui);
+        // The same kit field as Save in below: same height, same inner margins.
+        let out = kit::text_edit(ui, &mut name).id(id).desired_width(ui.available_width()).show(ui);
         if name != app.settings.save_name {
-            // A pasted path that ends in .scancraftz is split into folder, name and Bundle.
-            match crate::storage::split_bundle_path(&name).filter(|_| name.contains(['/', '\\'])) {
-                Some((folder, stem)) => {
-                    app.settings.save_folder = folder.display().to_string();
-                    app.settings.save_name = stem;
-                    app.settings.save_bundle = true;
-                }
-                None => app.settings.save_name = name,
+            if !take_bundle_path(app, &name) {
+                app.settings.save_name = name;
             }
         }
         if app.save_name_focus {
@@ -1295,7 +1301,8 @@ fn save_project_form(app: &mut ScanCraftApp, ui: &mut egui::Ui) -> bool {
             state.store(ui.ctx(), id);
             app.save_name_focus = false;
         }
-        if out.response.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+        // (egui has taken the keyboard from the field when Enter is seen here.)
+        if out.response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
             save_now = true;
         }
     });
@@ -1316,14 +1323,8 @@ fn save_project_form(app: &mut ScanCraftApp, ui: &mut egui::Ui) -> bool {
             let tip = path_tooltip(ui.painter(), &folder, font, w);
             let response = end_field(ui, id, &mut folder, w);
             if folder != app.settings.save_folder {
-                // A pasted path that ends in .scancraftz is split into folder, name and Bundle.
-                match crate::storage::split_bundle_path(&folder) {
-                    Some((dir, stem)) => {
-                        app.settings.save_folder = dir.display().to_string();
-                        app.settings.save_name = stem;
-                        app.settings.save_bundle = true;
-                    }
-                    None => app.settings.save_folder = folder,
+                if !take_bundle_path(app, &folder) {
+                    app.settings.save_folder = folder;
                 }
             }
             let response = match tip {
@@ -1424,8 +1425,11 @@ pub fn save_project_modal(app: &mut ScanCraftApp, ctx: &egui::Context) {
     let t = Tokens::get();
     // Save stays disabled while a field breaks a rule (the reason stands under the field) or the
     // app is busy; the tooltip says why.
-    let field_reason = crate::storage::name_problem(&app.settings.save_name).map(str::to_string).or_else(|| crate::storage::folder_problem(&app.settings.save_folder));
-    let blocked = app.tool_blocked(Tool::SaveProject).map(str::to_string).or(field_reason);
+    let why_not = |app: &ScanCraftApp| {
+        let field = || crate::storage::name_problem(&app.settings.save_name).map(str::to_string).or_else(|| crate::storage::folder_problem(&app.settings.save_folder));
+        app.tool_blocked(Tool::SaveProject).map(str::to_string).or_else(field)
+    };
+    let blocked = why_not(app);
     let actions = kit::Actions { primary: Some(("Save", blocked.is_none())), primary_tip: blocked.as_deref(), cancel: Some("Cancel"), ..Default::default() };
     let mut choice = None;
     let mut save_now = false;
@@ -1452,8 +1456,15 @@ pub fn save_project_modal(app: &mut ScanCraftApp, ctx: &egui::Context) {
     match choice {
         Some(kit::Choice::Primary) => app.run_tool(Tool::SaveProject),
         Some(kit::Choice::Cancel) => app.close_tool(),
-        // Enter in the Name field saves, when Save is allowed.
-        _ if save_now && blocked.is_none() => app.run_tool(Tool::SaveProject),
+        // Enter in the Name field saves, when Save is allowed for what stands there now (this
+        // frame's typing included). A refused name gets the keyboard back.
+        _ if save_now => {
+            if why_not(app).is_none() {
+                app.run_tool(Tool::SaveProject);
+            } else {
+                app.save_name_focus = crate::storage::name_problem(&app.settings.save_name).is_some();
+            }
+        }
         _ => {}
     }
 }
@@ -1742,8 +1753,9 @@ fn end_field(ui: &mut egui::Ui, id: egui::Id, text: &mut String, width: f32) -> 
     let t = Tokens::get();
     let focused = ui.memory(|m| m.has_focus(id));
     if focused {
-        let font = egui::TextStyle::Body.resolve(ui.style());
-        return egui::TextEdit::singleline(text).id(id).font(font).cursor_at_end(true).desired_width(width).show(ui).response.response;
+        // The same kit field as every other text field of the card: the control height, so
+        // clicking into the field does not change its height.
+        return kit::text_edit(ui, text).id(id).cursor_at_end(true).desired_width(width).show(ui).response.response;
     }
     let (rect, response) = ui.allocate_exact_size(vec2(width, t.control_height), egui::Sense::click());
     let visuals = ui.style().visuals.widgets.inactive;
@@ -1757,7 +1769,8 @@ fn end_field(ui: &mut egui::Ui, id: egui::Id, text: &mut String, width: f32) -> 
     let x = inner.left() + (inner.width() - galley.size().x).min(0.0);
     let y = inner.center().y - galley.size().y / 2.0;
     ui.painter_at(inner).galley(pos2(x, y), galley, visuals.fg_stroke.color);
-    if response.clicked() {
+    // The Tab key reaches this stand-in too: it hands the keyboard on to the real edit.
+    if response.clicked() || response.gained_focus() {
         ui.memory_mut(|m| m.request_focus(id));
     }
     response
@@ -3067,5 +3080,29 @@ mod tests {
         assert_eq!(pair_colour(&e(Some(scancraft_align::Verdict::Good), true), &t), t.warning, "a pair with a rival is a guess");
         assert_eq!(pair_colour(&e(Some(scancraft_align::Verdict::Fair), false), &t), t.warning, "a Fair pair is not the green of a clear one");
         assert_eq!(pair_colour(&e(Some(scancraft_align::Verdict::Poor), false), &t), t.warning, "a Poor pair is not green either");
+    }
+
+    /// Save in: the Tab key from the Name line has to reach the folder field like a click does,
+    /// and what is typed then lands in it.
+    #[test]
+    fn the_tab_key_starts_editing_the_folder_field() {
+        let ctx = egui::Context::default();
+        scancraft_ui::fonts::install(&ctx);
+        let id = egui::Id::new("folder");
+        let mut folder = "Scans".to_string();
+        let mut frame = |events: Vec<egui::Event>| {
+            let input = egui::RawInput { events, focused: true, ..Default::default() };
+            let _ = crate::test_frame::run_ui(&ctx, input, |ui| {
+                end_field(ui, id, &mut folder, 200.0);
+            });
+        };
+        let tab = egui::Event::Key { key: egui::Key::Tab, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() };
+        frame(vec![]);
+        frame(vec![tab]);
+        frame(vec![]);
+        frame(vec![]);
+        frame(vec![egui::Event::Text("2".into())]);
+        assert!(ctx.memory(|m| m.has_focus(id)), "the real edit has the keyboard");
+        assert_eq!(folder, "Scans2", "typed at the end");
     }
 }

@@ -90,19 +90,30 @@ pub fn app_bar(app: &mut ScanCraftApp, root: &mut egui::Ui) {
         kit::dropdown_indicator(ui.painter(), Rect::from_center_size(arrow.center(), vec2(16.0, 16.0)), t.app_bar_text);
         let arrow_resp = arrow_resp.on_hover_text("Save As… (another name or place, bundle contents, notes, raw recording)");
         let mut open_save_as = false;
-        egui::Popup::menu(&arrow_resp).close_behavior(egui::PopupCloseBehavior::CloseOnClick).show(|ui| {
-            ui.set_min_width(230.0);
-            if kit::menu_item(ui, "Save As…", kit::Button::Normal, save_why.is_none(), save_why.as_deref().unwrap_or("")) {
-                open_save_as = true;
-            }
-            kit::note(ui, "Another name or place, bundle contents, notes, raw recording");
-        });
-        save_resp.context_menu(|ui| {
-            if kit::menu_item(ui, "Save As…", kit::Button::Normal, save_why.is_none(), save_why.as_deref().unwrap_or("")) {
-                open_save_as = true;
-            }
-            kit::note(ui, "Another name or place, bundle contents, notes, raw recording");
-        });
+        // The arrow and a right-click on Save open the same menu: below the top bar, its left
+        // edge at the Save button (as the History panel does); no room to the right, moved left
+        // (BOTTOM_END) to stay inside the window.
+        let menu_anchor = Rect::from_min_max(pos2(save.left(), save.top()), pos2(save.right(), r.bottom()));
+        egui::Popup::menu(&arrow_resp)
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClick)
+            .anchor(menu_anchor)
+            .align_alternatives(&[egui::RectAlign::BOTTOM_END])
+            .show(|ui| {
+                ui.set_min_width(230.0);
+                if kit::menu_item(ui, "Save As…", kit::Button::Normal, save_why.is_none(), save_why.as_deref().unwrap_or("")) {
+                    open_save_as = true;
+                }
+                kit::note(ui, "Another name or place, bundle contents, notes, raw recording");
+            });
+        egui::Popup::context_menu(&save_resp)
+            .anchor(menu_anchor)
+            .align_alternatives(&[egui::RectAlign::BOTTOM_END])
+            .show(|ui| {
+                if kit::menu_item(ui, "Save As…", kit::Button::Normal, save_why.is_none(), save_why.as_deref().unwrap_or("")) {
+                    open_save_as = true;
+                }
+                kit::note(ui, "Another name or place, bundle contents, notes, raw recording");
+            });
         if open_save_as {
             app.open_tool(Tool::SaveProject);
         }
@@ -317,13 +328,22 @@ fn project_tabs(app: &mut ScanCraftApp, ui: &mut egui::Ui, bar: Rect, left: f32,
             // takes the name, Esc leaves the old one.
             edit_tab_left = Some(tab.left());
             let mut action = EditAction::None;
+            let id = ui.id().with(("project_tab_edit", i));
             {
                 let edit = app.tab_rename.as_mut().expect("editing");
-                let id = ui.id().with(("project_tab_edit", i));
                 let out = ui
-                    .scope_builder(egui::UiBuilder::new().max_rect(text_rect), |ui| {
-                        egui::TextEdit::singleline(&mut edit.name).id(id).font(font.clone()).desired_width(text_rect.width()).show(ui)
-                    })
+                    .scope_builder(
+                        egui::UiBuilder::new().max_rect(text_rect).layout(egui::Layout::from_main_dir_and_cross_align(
+                            // A top-down layout packs from the top; a left-to-right one with a
+                            // centred cross axis centres the field vertically, so its text stays
+                            // on the line the tab's name stood on.
+                            egui::Direction::LeftToRight,
+                            egui::Align::Center,
+                        )),
+                        |ui| {
+                            egui::TextEdit::singleline(&mut edit.name).id(id).font(font.clone()).desired_width(text_rect.width()).show(ui)
+                        },
+                    )
                     .inner;
                 if edit.focus {
                     out.response.request_focus();
@@ -333,18 +353,21 @@ fn project_tabs(app: &mut ScanCraftApp, ui: &mut egui::Ui, bar: Rect, left: f32,
                     state.store(ui.ctx(), id);
                     edit.focus = false;
                 }
-                let (enter, esc) = ui.input(|i| (i.key_pressed(egui::Key::Enter), i.key_pressed(egui::Key::Escape)));
-                if esc && out.response.has_focus() {
+                // egui takes the keyboard from the field on Esc as well as on Enter, before the key
+                // is seen here: Esc has to be asked for first, whoever has the keyboard now.
+                if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
                     action = EditAction::Cancel;
-                } else if enter && out.response.has_focus() {
-                    action = EditAction::Accept;
                 } else if out.response.lost_focus() {
                     action = EditAction::Accept;
                 }
             }
             match action {
                 EditAction::Accept => {
-                    app.accept_tab_rename();
+                    // A refused name gets the keyboard back, the cursor where it was: without it
+                    // the open field would take no key while it holds back every shortcut.
+                    if !app.accept_tab_rename() {
+                        ui.memory_mut(|m| m.request_focus(id));
+                    }
                 }
                 EditAction::Cancel => app.cancel_tab_rename(),
                 EditAction::None => {}
@@ -368,7 +391,7 @@ fn project_tabs(app: &mut ScanCraftApp, ui: &mut egui::Ui, bar: Rect, left: f32,
         let state = match (&l.path, &l.work_dir) {
             (Some(p), Some(work)) => format!("Bundle {}{}\nWorking folder {}", p.display(), if l.dirty { " · unsaved changes" } else { "" }, work.display()),
             (Some(p), None) => format!("{}{}", p.display(), if l.dirty { " · unsaved changes" } else { "" }),
-            (None, _) if l.copy_of.is_some() => format!("Read-only copy of {} · Save asks for a new place{}", l.copy_of.as_deref().map(|p| p.display().to_string()).unwrap_or_default(), if l.dirty { " · unsaved changes" } else { "" }),
+            (None, _) if l.copy_of.is_some() => format!("Read-only copy of {} · {}{}", l.copy_of.as_deref().map(|p| p.display().to_string()).unwrap_or_default(), if l.named { "Save makes a new project" } else { "Save asks for a new place" }, if l.dirty { " · unsaved changes" } else { "" }),
             (None, _) if l.dirty => "Not saved yet · unsaved changes".to_string(),
             (None, _) => "Not saved yet".to_string(),
         };
@@ -392,17 +415,11 @@ fn project_tabs(app: &mut ScanCraftApp, ui: &mut egui::Ui, bar: Rect, left: f32,
         };
         let resp = resp.on_hover_text(tip);
         resp.context_menu(|ui| {
-            let rename_why = if l.path.is_some() {
-                Some(format!("Saved as {}. Save As… saves it under another name", l.name))
-            } else if app.save_running() {
-                Some("Wait for the save to finish".to_string())
-            } else {
-                None
-            };
+            let rename_why = app.tab_rename_blocked_at(i);
             if kit::menu_item(ui, "Rename…", kit::Button::Normal, rename_why.is_none(), rename_why.as_deref().unwrap_or("")) {
                 rename_from = Some(i);
             }
-            let save_why = app.tool_blocked(Tool::SaveProject);
+            let save_why = app.tab_save_blocked_at(i);
             if kit::menu_item(ui, "Save As…", kit::Button::Normal, save_why.is_none(), save_why.unwrap_or("")) {
                 save_as_from = Some(i);
             }

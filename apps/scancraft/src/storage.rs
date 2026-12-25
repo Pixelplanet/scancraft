@@ -278,9 +278,14 @@ pub fn name_problem(name: &str) -> Option<&'static str> {
     if name.ends_with('.') {
         return Some("A name may not end with a dot");
     }
+    // The form of a save follows the file ending: with it in the name, "Project folder" would
+    // write a bundle.
+    if [scancraft_io::project::BUNDLE_EXTENSION, scancraft_io::project::PROJECT_EXTENSION].iter().any(|e| scancraft_io::project::has_extension(Path::new(name), e)) {
+        return Some("Leave out the file ending: ScanCraft adds .scancraft or .scancraftz itself");
+    }
     // Reserved names, also with an extension (`CON.txt` is reserved too): the part before the
-    // first dot, uppercased.
-    let stem = name.split('.').next().unwrap_or(name).to_ascii_uppercase();
+    // first dot, uppercased. Windows ignores spaces before that dot.
+    let stem = name.split('.').next().unwrap_or(name).trim_end().to_ascii_uppercase();
     let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
         || (stem.len() == 4 && (stem.starts_with("COM") || stem.starts_with("LPT")) && matches!(stem.as_bytes()[3], b'1'..=b'9'));
     if reserved {
@@ -322,8 +327,9 @@ pub fn save_target(folder: &str, name: &str, bundle: bool) -> PathBuf {
     }
 }
 
-/// A pasted path that ends in `.scancraftz`, split into its folder and its name (the form is a
-/// bundle). `None` when the text is not such a path.
+/// A typed or pasted text that ends in `.scancraftz`, split into its folder and its name (the
+/// form is a bundle). The folder is empty when only a file name was given. `None` when the text
+/// does not end so.
 pub fn split_bundle_path(text: &str) -> Option<(PathBuf, String)> {
     let text = text.trim().trim_matches('"').trim();
     let path = Path::new(text);
@@ -674,8 +680,11 @@ mod tests {
 
     #[test]
     fn a_missing_drive_falls_back_to_documents() {
+        #[cfg(windows)]
+        let gone = ('D'..='Z').rev().map(|d| PathBuf::from(format!("{d}:\\"))).find(|root| !root.exists()).expect("a free drive letter").join("Scans");
+        #[cfg(not(windows))]
         let gone = PathBuf::from("/nonexistent-scancraft-drive-xyz/Scans");
-        assert!(drive_missing(&gone), "the first component under the root is gone");
+        assert!(drive_missing(&gone), "{} is gone", gone.display());
         assert!(!drive_missing(&std::env::temp_dir()), "an existing drive");
         assert!(!drive_missing(Path::new("relative")), "a relative path is not a gone drive");
         let mut prefs = Prefs::default();

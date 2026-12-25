@@ -476,7 +476,9 @@ impl ScanCraft {
 
     fn shortcuts(&mut self, ctx: &egui::Context) {
         let app = &mut self.app;
-        if app.name_field_has_keys() || ctx.egui_wants_keyboard_input() {
+        // The Save card and the questions take Esc themselves; nothing else happens behind them
+        // (Space started or stopped a capture there, one Esc closed the card and its question).
+        if app.name_field_has_keys() || ctx.egui_wants_keyboard_input() || app.asks_first() {
             return;
         }
         if !app.setup_open && ctx.input(|i| i.key_pressed(egui::Key::F2)) {
@@ -1645,6 +1647,27 @@ impl Window {
         }
         assert!(w.closed, "the minimised app ended once the quit's background part was done");
         w.assert_all_ended();
+    }
+
+    /// Space behind the Save card or a question started or stopped a capture.
+    #[test]
+    fn no_shortcut_acts_behind_the_save_card_or_a_question() {
+        let mut w = Window::idle("behind-the-card");
+        let ctx = egui::Context::default();
+        let space = |w: &mut Window| {
+            w.main.app.status.clear();
+            let key = egui::Event::Key { key: egui::Key::Space, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() };
+            let _ = test_frame::run_ui(&ctx, egui::RawInput { events: vec![key], ..Default::default() }, |ui| w.main.shortcuts(&ui.ctx().clone()));
+            w.main.app.status.clone()
+        };
+        assert_eq!(space(&mut w), "Connect a scanner first", "without a card the key acts");
+        w.main.app.tool = Some(model::Tool::SaveProject);
+        assert_eq!(space(&mut w), "", "behind the Save card it does not");
+        w.main.app.tool = None;
+        w.main.app.close_prompt = Some(app::ClosePrompt::Quit);
+        assert_eq!(space(&mut w), "", "nor behind a question");
+        w.main.app.close_prompt = None;
+        assert_eq!(space(&mut w), "Connect a scanner first");
     }
 
     /// Review finding 1 (2026-12-25): a waiting Track Again result holds the window's close and a

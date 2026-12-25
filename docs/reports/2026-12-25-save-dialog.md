@@ -3,7 +3,9 @@
 The user's request: the Save Project card's one short path line becomes a **Name** line and a
 **Save in** folder line; the name is what the tab shows, and a double-click on the tab of a project
 that has none yet edits it. Branch `agent/j-20261225-093047-d4ba`, four commits (one per step):
-`73e7f65f` (card), `9cb665f1` (tab name), `3c9fa399` (Save button), `c6cf1b84` (close/quit).
+`73e7f65f` (card), `9cb665f1` (tab name), `3c9fa399` (Save button), `c6cf1b84` (close/quit), plus
+the follow-ups `c832eced` (a testable seam for the shortcut guard), `ee500cde` (the window title,
+see below) and `138020b8` (this report and the pictures).
 
 ## What changed
 
@@ -37,7 +39,10 @@ that has none yet edits it. Branch `agent/j-20261225-093047-d4ba`, four commits 
   **Rename…** (disabled for a saved project: "Saved as <name>. Save As… saves it under another
   name") and **Save As…** (opens the card). `ProjectInfo.named` remembers a user-given name;
   "Untitled project", "… (read-only)", "… (recovered)" are not given names. Export file name,
-  close question, tab list and title follow the name.
+  close question, tab list and the window title follow the name: the title bar shows
+  `ScanCraft <version> — <name>` for a project with a given name (`ui_shell::window_title_with_name`,
+  sent from `main.rs::logic` when it changes, `ScanCraftApp::desired_window_title`) and keeps the
+  plain version title otherwise.
 - **The Save button** (`app_project.rs::save_button`): a saved project saves at once to its place,
   a named never-saved one to the default place under its name (the message says where), a project
   without a name opens the card. A direct save that finds another project there asks the existing
@@ -88,6 +93,10 @@ that has none yet edits it. Branch `agent/j-20261225-093047-d4ba`, four commits 
   stays clickable while Save is blocked so the disabled item can show its reason.
 - An empty project (no passes) still cannot be saved ("Nothing to save yet", pre-existing rule);
   a name alone makes it not dirty, so close never asks for it.
+- The window title was static ("ScanCraft <version>") although the brief lists the title among
+  the places that show the project's name. It now shows `ScanCraft <version> — <name>` when the
+  active project has a given name; untitled, read-only and recovered projects keep the plain
+  title ("Untitled project" in the title bar would be noise).
 - Commit author set to `Pixelplanet <Pixelplanet@users.noreply.github.com>` per the repo rule
   (the sandbox's git config says agent-pool; all branch history uses the noreply address).
 
@@ -139,15 +148,24 @@ lines for a project without a place, moved and reformatted nothing. `save_all_th
 ## Verification
 
 - `cargo test --release -p scancraft --bin scancraft -j 4 -- --skip discovery` — the whole app
-  suite, see the result line in `result.md` / the session log. New tests go through the app's own
+  suite: `test result: ok. 919 passed; 0 failed; 36 ignored; 0 measured; 2 filtered out; finished
+  in 707.19s` (the 2 filtered out are the discovery tests the command skips). New tests go through
+  the app's own
   methods: target from folder/name/form for both forms, dots, every refused name, relative path
   and project-inside-project, pasted bundle path, preferences kept and missing drive, two tabs
-  with the same name, rename during a running (simulated) scan, Esc/Enter/click elsewhere,
-  direct save, direct save onto another project, Save As… of a saved project, read-only and
-  recovered copy, close and Save All with named and unnamed projects, Cancel in between, old
-  `settings.json`. The five tests that drove the old Save As… file dialog were rewritten to drive
-  the card, not deleted.
+  with the same name, rename during a running (simulated) scan, Esc/Enter/click elsewhere, the
+  window title following the active project's given name (untitled, read-only and tab switch
+  included), shortcuts silent while a name field has the keys (`name_field_has_keys`, which the
+  main loop's shortcut guard asks), direct save, direct save onto another project, Save As… of a
+  saved
+  project, read-only copy (the proposed `Bracket (2)` in the card's fields), close and Save All
+  with named and unnamed projects, Cancel in between, old `settings.json`. The recovered copy
+  goes through the same `set_proposed_place` the read-only test asserts (app_project.rs's
+  recovered branch), so its card fields are covered by that test. The five tests that drove the
+  old Save As… file dialog were rewritten to drive the card, not deleted.
 - Pictures taken and looked at (above); the disabled Save was verified by pixel measurement.
+- The window title checked live under Xvfb (`xwininfo -root -children`): an untitled project shows
+  `ScanCraft 0.4.0`; after `--auto rename:Bracket` the same window shows `ScanCraft 0.4.0 — Bracket`.
 
 ## Open
 
@@ -155,3 +173,21 @@ lines for a project without a place, moved and reformatted nothing. `save_all_th
   the Browse… dialog and the tab edit's IME behaviour deserve a look on the user's PC.
 - The card's Save tooltip prefers the app-level block reason ("Nothing to save yet") over a
   field's reason when both apply; the field's reason still stands under the field.
+
+## Review fixes: the name fields
+
+An independent review of the joint branch found 11 faults. Findings 3, 4, 6, 7, 10 and 11 (names) are fixed here,
+the saving and quitting logic (1, 2, 5, 8, 9) in a separate change. Each has a test that drives the real field with
+real keys where a key was the point.
+
+- **Esc in the tab took the name (3):** egui takes the keyboard from a field on Esc and Enter before the app sees the
+  key, so "Esc while the field has the keyboard" was never true. Esc is asked for first now. A refused name gets the
+  keyboard back; before, the open field took no key and held back every shortcut.
+- **A file ending in the name (4):** `Bracket.scancraftz` under "Project folder" wrote a bundle. The Name line takes the
+  ending off and chooses Bundle; the tab refuses such a name with the reason.
+- **Enter in the Name line (6)** saves, also when typing and Enter come in one frame.
+- **A name given to a copy (7)** replaces the proposed "Bracket (2)": Save, Save As… and the tooltip mean one place.
+- **The tab menu (10)** asks the clicked tab, not the active one.
+- **Save in with a file name only (11)** keeps the folder; `CON .txt` is refused.
+- Also: no shortcut acts behind the Save card or a question. Space started or stopped a capture there.
+- The test for a missing drive used a Linux path and failed on Windows; the check itself was right.
