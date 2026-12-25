@@ -187,7 +187,7 @@ fn a_hand_placed_cleaned_pass_keeps_its_place_and_doubt_through_track_again_undo
     app.passes[1].meta.alignment = AlignState::Reference;
     let faces = scancraft_align::FaceDoubt::Differ(1.25);
     let quality = scancraft_align::Quality { rmse_mm: 0.21, overlap: 0.4, faces: Some(faces), ..scancraft_align::Quality::NONE };
-    let doubt = project::PlacementDoubt { ratio: None, alternative: false, weak_wall: false, by_hand: true };
+    let doubt = project::PlacementDoubt { ratio: None, alternative: false, weak_wall: false, by_hand: true, contested: false, uncertain_pair: false };
     let own = app.passes[0].tracker.lock().unwrap().fused_points();
     let place = motion(35.0, [12.0, -8.0, 30.0]);
     let plane = scancraft_fusion::SupportPlane { point: Vec3::new(0.0, 0.0, 300.0), normal: Vec3::new(0.1, 0.2, -1.0).normalize() };

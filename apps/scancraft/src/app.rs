@@ -11588,6 +11588,8 @@ pub(crate) mod tests {
             rival: rival.map(|relative| alignment::Rival { relative, ratio: 0.9, chosen: false }),
             weak: None,
             through_wall: None,
+            contested: false,
+            through_uncertain: false,
         };
         alignment::AlignAllOutcome {
             placements: vec![
@@ -11721,7 +11723,7 @@ pub(crate) mod tests {
         propose(&mut app, ambiguous_outcome());
         app.accept_poses();
         let state = pass_state(&app, 2);
-        assert_eq!(state.doubt(), Some(crate::project::PlacementDoubt { ratio: Some(0.98), alternative: false, weak_wall: false, by_hand: false }), "{state:?}");
+        assert_eq!(state.doubt(), Some(crate::project::PlacementDoubt { ratio: Some(0.98), alternative: false, weak_wall: false, by_hand: false, contested: false, uncertain_pair: false }), "{state:?}");
         assert_eq!(state.verdict(), Some(Verdict::Fair), "a Good fit placed through an ambiguous pair is Uncertain");
         assert!(state.label().contains("ambiguous"), "{}", state.label());
         assert_ne!(dot(&app, 2), t.agent_ok, "not the green of a confident placement");
@@ -11740,7 +11742,7 @@ pub(crate) mod tests {
         app.redo();
         assert!(pass_state(&app, 2).doubt().is_some());
         app.move_project_frame(rt(glam::Quat::from_rotation_z(0.3), Vec3::new(5.0, 0.0, 0.0)), "Move");
-        assert_eq!(pass_state(&app, 2).doubt(), Some(crate::project::PlacementDoubt { ratio: Some(0.98), alternative: false, weak_wall: false, by_hand: false }));
+        assert_eq!(pass_state(&app, 2).doubt(), Some(crate::project::PlacementDoubt { ratio: Some(0.98), alternative: false, weak_wall: false, by_hand: false, contested: false, uncertain_pair: false }));
     }
 
     #[test]
@@ -11768,7 +11770,7 @@ pub(crate) mod tests {
         app.accept_poses();
         let state = pass_state(&app, 2);
         assert!(matches!(state, AlignState::Aligned { quality: None, .. }), "nothing measured it there: {state:?}");
-        assert_eq!(state.doubt(), Some(crate::project::PlacementDoubt { ratio: Some(0.98), alternative: true, weak_wall: false, by_hand: false }));
+        assert_eq!(state.doubt(), Some(crate::project::PlacementDoubt { ratio: Some(0.98), alternative: true, weak_wall: false, by_hand: false, contested: false, uncertain_pair: false }));
         assert_eq!(state.verdict(), Some(Verdict::Fair), "an explicit Uncertain, not no verdict");
         assert!(state.label().contains("alternative placement"), "{}", state.label());
         assert!(!state.label_without_doubt().contains("alternative"), "Selected pass says it once, on the doubt's own line: {}", state.label_without_doubt());
@@ -11799,8 +11801,8 @@ pub(crate) mod tests {
         propose(&mut app, o);
         app.switch_align_all_placement(2);
         app.accept_poses();
-        assert_eq!(pass_state(&app, 2).doubt(), Some(crate::project::PlacementDoubt { ratio: Some(0.75), alternative: true, weak_wall: false, by_hand: false }));
-        assert_eq!(pass_state(&app, 3).doubt(), Some(crate::project::PlacementDoubt { ratio: Some(0.75), alternative: true, weak_wall: false, by_hand: false }), "the alternative that moved it, not the 85 % pair");
+        assert_eq!(pass_state(&app, 2).doubt(), Some(crate::project::PlacementDoubt { ratio: Some(0.75), alternative: true, weak_wall: false, by_hand: false, contested: false, uncertain_pair: false }));
+        assert_eq!(pass_state(&app, 3).doubt(), Some(crate::project::PlacementDoubt { ratio: Some(0.75), alternative: true, weak_wall: false, by_hand: false, contested: false, uncertain_pair: false }), "the alternative that moved it, not the 85 % pair");
     }
 
     #[test]
@@ -11841,7 +11843,7 @@ pub(crate) mod tests {
         // The best, with a rival at 90 %.
         app.accept_preview();
         let state = pass_state(&app, 2);
-        assert_eq!(state.doubt(), Some(crate::project::PlacementDoubt { ratio: Some(0.9), alternative: false, weak_wall: false, by_hand: false }), "{state:?}");
+        assert_eq!(state.doubt(), Some(crate::project::PlacementDoubt { ratio: Some(0.9), alternative: false, weak_wall: false, by_hand: false, contested: false, uncertain_pair: false }), "{state:?}");
         assert_eq!(state.verdict(), Some(Verdict::Fair));
         assert_ne!(dot(&app, 2), t.agent_ok);
         assert_eq!(app.tone, Tone::Warning, "{}", app.status);
@@ -12102,7 +12104,7 @@ pub(crate) mod tests {
     #[test]
     fn point_pairs_a_clear_align_pass_result_and_make_reference_decide_a_doubtful_placement_and_refine_keeps_it() {
         let ambiguous = |app: &mut ScanCraftApp| {
-            let doubt = Some(crate::project::PlacementDoubt { ratio: Some(0.95), alternative: false, weak_wall: false, by_hand: false });
+            let doubt = Some(crate::project::PlacementDoubt { ratio: Some(0.95), alternative: false, weak_wall: false, by_hand: false, contested: false, uncertain_pair: false });
             if let Some(p) = app.passes.iter_mut().find(|p| p.id == 2) {
                 p.meta.alignment = AlignState::Aligned { method: AlignMethod::AllPasses, quality: Some(good_fit()), doubt, check: None, wall: None };
             }
