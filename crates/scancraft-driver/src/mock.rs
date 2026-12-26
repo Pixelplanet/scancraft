@@ -110,6 +110,10 @@ pub struct MockDevice {
     /// Tests: the last frame index sent, carried into the next scan stream
     /// (`with_continuing_orbit`).
     orbit_frames: Option<Arc<std::sync::atomic::AtomicU64>>,
+    /// Tests: subtracted from the orbit counter to make the frame number a stream sends
+    /// (`with_frame_number_offset`): the numbers restart while the device clock and the scene
+    /// carry on, as a real driver's do (it numbers frames from the start of each stream).
+    number_offset: Option<Arc<std::sync::atomic::AtomicU64>>,
     /// Where the stages of stream starts go (`set_progress`).
     progress: crate::events::Progress,
     /// Tests: the scanner buttons, when a test asked for them (`with_keys`); the simulator has none.
@@ -1383,6 +1387,7 @@ impl MockDevice {
             fail_after_frames: None,
             stream_probe: None,
             orbit_frames: None,
+            number_offset: None,
             progress: crate::events::Progress::default(),
             keys: None,
         }
@@ -1429,6 +1434,16 @@ impl MockDevice {
     /// somewhere else on its orbit).
     pub fn with_orbit_counter(mut self, counter: Arc<std::sync::atomic::AtomicU64>) -> Self {
         self.orbit_frames = Some(counter);
+        self
+    }
+
+    /// Tests: the frame number a stream sends is the orbit counter minus `offset`, so setting
+    /// `offset` to the counter's value between two captures restarts the numbering in the second
+    /// session while the device clock (`timestamp_ms`) and the scene carry on — as a real
+    /// driver's do, numbering frames from the start of each stream. With the default mock (no
+    /// orbit counter) the whole frame, clock included, starts again instead.
+    pub fn with_frame_number_offset(mut self, offset: Arc<std::sync::atomic::AtomicU64>) -> Self {
+        self.number_offset = Some(offset);
         self
     }
 
@@ -1983,6 +1998,7 @@ impl ScannerDevice for MockDevice {
         self.recording_files = main.iter().chain(rgb.iter()).map(|r| r.path().to_path_buf()).collect();
 
         let orbit = self.orbit_frames.clone();
+        let number_offset = self.number_offset.clone();
         tokio::spawn(async move {
             let mut ticker = interval(Duration::from_millis(motion.period_ms.max(1)));
             let first = orbit.as_ref().map_or(0, |o| o.load(Ordering::SeqCst));
@@ -2022,13 +2038,18 @@ impl ScannerDevice for MockDevice {
                 if paused.load(Ordering::Relaxed) || !streaming.load(Ordering::Relaxed) {
                     continue;
                 }
+                let mut raw_frame = raw_frame;
+                // The number a stream sends may restart while the clock and the scene carry on
+                // (before the recording, so a replay sees the numbers the live scan saw).
+                if let Some(off) = &number_offset {
+                    raw_frame.frame_index = frame_idx.saturating_sub(off.load(Ordering::SeqCst));
+                }
                 if let Some(rec) = &main {
                     rec.push(encode_main_record(&raw_frame));
                 }
                 if let (Some(rec), Some(c)) = (&rgb, &raw_frame.color) {
                     rec.push(encode_rgb_record(c));
                 }
-                let mut raw_frame = raw_frame;
                 if motion.late_color_every.is_some_and(|n| n > 0 && frame_idx % n == 0) {
                     raw_frame.color = None;
                 }
