@@ -4,8 +4,9 @@
 
 use crate::image_ops::{blur3, Gray};
 use glam::Vec2;
+use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Feature {
     /// Pixel position in the image it was detected in.
     pub pos: Vec2,

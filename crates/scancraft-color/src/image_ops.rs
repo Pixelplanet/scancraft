@@ -2,9 +2,10 @@
 
 use glam::Vec2;
 use scancraft_core::RgbImage;
+use serde::{Deserialize, Serialize};
 
 /// 8-bit single-channel image.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Gray {
     pub width: usize,
     pub height: usize,

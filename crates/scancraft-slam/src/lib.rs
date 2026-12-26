@@ -24,7 +24,7 @@ pub mod voxel_map;
 use glam::{Quat, Vec3};
 pub use colour_constraints::{ColourConstraints, ColourObservation, STILL_PX};
 pub use icp::{Icp, IcpConfig, IcpResult};
-pub use joint::{JointColourConfig, JointVerdict};
+pub use joint::{JointColourConfig, JointLocatingData, JointVerdict};
 use point_to_plane::{align, PlaneTarget};
 pub use carve::FreeSpaceView;
 pub use point_to_plane::{align_joint, AlignResult, ColourTerms, JointDiag, JointResult};
@@ -1086,6 +1086,14 @@ impl Tracker {
     /// that writes it and the one that reads it agree on the type.
     pub fn stash_session_payload<T: Send + 'static>(&mut self, payload: T) {
         self.session_payload = Some(Box::new(payload));
+    }
+
+    /// Reads the payload a previous session left without consuming it, for a project save that
+    /// must persist the same typed state the next live Continue would take.
+    pub fn session_payload_ref<T: Send + 'static>(&self) -> Option<&T> {
+        self.session_payload
+            .as_ref()
+            .and_then(|p| p.downcast_ref::<T>())
     }
 
     /// Takes the payload a previous session left ([`Tracker::stash_session_payload`]), if it is

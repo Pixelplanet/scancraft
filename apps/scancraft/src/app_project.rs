@@ -250,7 +250,30 @@ impl SaveInput {
                     kf.repeat_mm = Some(kf.repeat_mm.map_or(mm, |old: f32| old.min(mm)));
                 }
             }
-            stored.push(StoredPass { id, name: pass_name, frames, visible, meta, keyframes: t.keyframes().iter().map(scancraft_slam::Keyframe::to_data).collect(), surface, edit, rgb_keyframes, mask, markers });
+            let mut colour_session = t
+                .session_payload_ref::<scancraft_color::ColourSessionData>()
+                .cloned();
+            if let (Some(session), Some(mm)) = (colour_session.as_mut(), t.joint_repeat_mark()) {
+                session.repeat_seen = Some(session.repeat_seen.map_or(mm, |old| old.min(mm)));
+            }
+            stored.push(StoredPass {
+                id,
+                name: pass_name,
+                frames,
+                visible,
+                meta,
+                keyframes: t
+                    .keyframes()
+                    .iter()
+                    .map(scancraft_slam::Keyframe::to_data)
+                    .collect(),
+                surface,
+                edit,
+                rgb_keyframes,
+                colour_session,
+                mask,
+                markers,
+            });
         }
         Ok(StoredProject { name, reference: self.reference, next_pass_id: self.next_pass_id, passes: stored, merged: self.merged, merged_table_cut: self.merged_table_cut, cleaned: None, mesh: self.mesh, settings: self.settings, notes: self.notes })
     }
@@ -2750,7 +2773,20 @@ mod tests {
     #[test]
     fn save_applies_the_final_repeat_mark_to_already_exported_rgb_keyframes() {
         let tracker = Arc::new(std::sync::Mutex::new(scancraft_slam::Tracker::new()));
-        tracker.lock().unwrap().restore_joint_repeat_mark(Some(20.0));
+        tracker
+            .lock()
+            .unwrap()
+            .restore_joint_repeat_mark(Some(20.0));
+        tracker
+            .lock()
+            .unwrap()
+            .stash_session_payload(scancraft_color::ColourSessionData {
+                keyframes: Vec::new(),
+                repeat_seen: Some(30.0),
+                camera: None,
+                locating: None,
+            });
+        let after_save = tracker.clone();
         let input = SaveInput {
             passes: vec![(
                 1,
@@ -2777,5 +2813,21 @@ mod tests {
         let saved = input.into_project("Repeat test".into()).expect("the save input converts");
         let marks: Vec<_> = saved.passes[0].rgb_keyframes.iter().map(|kf| kf.repeat_mm).collect();
         assert_eq!(marks, vec![Some(20.0), Some(20.0)], "the final session mark reaches pictures exported before it was learned, and never loosens a stronger mark");
+        assert_eq!(
+            saved.passes[0]
+                .colour_session
+                .as_ref()
+                .and_then(|s| s.repeat_seen),
+            Some(20.0),
+            "the sidecar gets the same final mark"
+        );
+        assert!(
+            after_save
+                .lock()
+                .unwrap()
+                .session_payload_ref::<scancraft_color::ColourSessionData>()
+                .is_some(),
+            "saving peeks rather than consumes the live Continue payload"
+        );
     }
 }

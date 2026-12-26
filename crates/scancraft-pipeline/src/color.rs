@@ -133,6 +133,9 @@ pub struct ColorPoseEstimator {
     /// Stored colour keyframes from a pass opened from disk, waiting for the first colour
     /// picture to check their camera and picture size against (review finding 7, brief point 5).
     pending_stored: Vec<scancraft_color::StoredColourKeyframe>,
+    /// Actual tracking references from a live or disk session, restored only after the first new
+    /// calibrated picture proves the same camera, calibration and picture size (review finding 5).
+    pending_session: Option<scancraft_color::ColourSessionData>,
     /// Whether the joint fit's evidence decided the pose of the frame about to be observed;
     /// `None` when the joint fit was not armed for it.
     joint_decided: Option<bool>,
@@ -163,6 +166,7 @@ impl ColorPoseEstimator {
             joint_export: false,
             joint_export_with_volume: false,
             pending_stored: Vec::new(),
+            pending_session: None,
             joint_decided: None,
         }
     }
@@ -209,21 +213,41 @@ impl PoseEstimator for ColorPoseEstimator {
             self.tracker.abort_frame();
             return None;
         };
+        // The tracker scales its camera to the picture below; every handover is judged against
+        // that same camera, never just the manifest's first entry.
+        let camera = color.camera.as_ref().map(|cam| {
+            if (cam.width, cam.height) == (color.image.width, color.image.height) {
+                cam.as_ref().clone()
+            } else {
+                cam.scaled(color.image.width, color.image.height)
+            }
+        });
+        // Review finding 5: actual tracking references cross Continue only when the first new
+        // calibrated picture has the same camera, calibration and picture size. Until then they
+        // stay pending; an absent or uncalibrated picture returns above without consuming them.
+        if let Some(session) = self.pending_session.take() {
+            let camera_matches = session.keyframes.is_empty()
+                || (session.camera.is_some() && session.camera.as_ref() == camera.as_ref());
+            if camera_matches {
+                self.tracker.restore_session(session);
+            } else {
+                log::info!("colour session not taken over: the new picture's camera, calibration or size changed");
+                // Geometry is refused, but the one-frame mark remains a refusal-only safeguard.
+                self.tracker
+                    .restore_session(scancraft_color::ColourSessionData {
+                        keyframes: Vec::new(),
+                        repeat_seen: session.repeat_seen,
+                        camera: None,
+                        locating: None,
+                    });
+            }
+        }
         // Review finding 7 (brief point 5): stored keyframes from a pass opened from disk are
         // built into tracking keyframes at the first colour picture whose camera and picture
         // size still match theirs; a changed camera, calibration or picture size hands over
         // nothing. (A frame without a colour picture returns above and leaves them pending.)
         if !self.pending_stored.is_empty() {
             let pending = std::mem::take(&mut self.pending_stored);
-            // The tracker scales its camera to the picture below; disk entries must be judged
-            // against that same camera, per entry (never just pending[0]).
-            let camera = color.camera.as_ref().map(|cam| {
-                if (cam.width, cam.height) == (color.image.width, color.image.height) {
-                    cam.as_ref().clone()
-                } else {
-                    cam.scaled(color.image.width, color.image.height)
-                }
-            });
             let min = self.tracker.config.min_inliers;
             let built: Vec<_> = pending
                 .iter()
@@ -332,11 +356,15 @@ impl PoseEstimator for ColorPoseEstimator {
     }
 
     fn export_colour_session(&self) -> scancraft_color::ColourSessionData {
-        self.tracker.export_session()
+        // A session that has not seen a calibrated new picture yet is still the newest state;
+        // saving without continuing must not silently discard its references.
+        self.pending_session
+            .clone()
+            .unwrap_or_else(|| self.tracker.export_session())
     }
 
     fn restore_colour_session(&mut self, data: scancraft_color::ColourSessionData) {
-        self.tracker.restore_session(data);
+        self.pending_session = Some(data);
     }
 
     fn set_joint_decided(&mut self, decided: Option<bool>) {
@@ -393,6 +421,7 @@ impl PoseEstimator for ColorPoseEstimator {
 
     fn restart(&mut self) {
         self.tracker.reset();
+        self.pending_session = None;
         self.first_step = true;
         self.last_constraints = None;
     }
@@ -576,6 +605,77 @@ mod tests {
         let rows = est.tracker.last_constraints().expect("fresh no-pose matches still export");
         assert!(rows.proposal.is_none());
         assert!(!rows.obs.is_empty());
+    }
+
+    #[test]
+    fn typed_session_waits_for_the_same_calibrated_camera_and_picture_size() {
+        use scancraft_driver::mock::{MockDevice, MockMotion};
+        use scancraft_driver::{ScanConfig, TrackingMode};
+
+        let config = ScanConfig {
+            tracking: TrackingMode::Color,
+            ..ScanConfig::default()
+        };
+        let frame = MockDevice::scan_frame(&config, &MockMotion::default(), 10);
+        let geometry = FrameGeometry::default();
+        let colour = frame.color.as_ref().unwrap();
+        let camera = colour.camera.as_ref().unwrap().as_ref().clone();
+        let reference = scancraft_color::TrackKeyframeData {
+            pose: Transform::default(),
+            features: Vec::new(),
+            world: Vec::new(),
+            image: None,
+            repeat_mm: None,
+        };
+        let session = |camera| scancraft_color::ColourSessionData {
+            keyframes: vec![reference.clone()],
+            repeat_seen: Some(12.0),
+            camera: Some(camera),
+            locating: None,
+        };
+        let mut changed = camera.clone();
+        changed.intrinsics.fx += 1.0;
+        let resized = camera.scaled(colour.image.width + 2, colour.image.height);
+        for (name, stored_camera, want) in [
+            ("matching", camera.clone(), 1),
+            ("calibration", changed, 0),
+            ("size", resized, 0),
+        ] {
+            let mut est = ColorPoseEstimator::new(150.0, 600.0);
+            est.restore_colour_session(session(stored_camera));
+            for absent in [false, true] {
+                let mut bad = frame.clone();
+                if absent {
+                    bad.color = None;
+                } else {
+                    bad.color.as_mut().unwrap().camera = None;
+                }
+                assert!(est
+                    .estimate(&bad, &geometry, &Transform::default())
+                    .is_none());
+                assert!(
+                    est.pending_session.is_some(),
+                    "{name}: absent/uncalibrated RGB consumed the session"
+                );
+                assert_eq!(est.tracker.keyframe_count(), 0);
+                assert_eq!(
+                    est.export_colour_session().keyframes.len(),
+                    1,
+                    "{name}: an unvalidated session was not preserved for save"
+                );
+            }
+            est.estimate(&frame, &geometry, &Transform::default());
+            assert_eq!(
+                est.tracker.keyframe_count(),
+                want,
+                "{name}: camera validation restored the wrong geometry"
+            );
+            assert_eq!(
+                est.tracker.repeat_mm(),
+                Some(12.0),
+                "{name}: refusal-only evidence was lost"
+            );
+        }
     }
 
     /// Review finding 7 (brief point 5): stored colour keyframes from a pass opened from disk

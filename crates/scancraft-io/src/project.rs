@@ -296,6 +296,11 @@ pub fn rgb_manifest_path(id: u32) -> String {
     format!("{}/keyframes.json", rgb_dir(id))
 }
 
+/// The bounded actual colour-tracking references used by Continue after opening from disk.
+pub fn colour_session_path(id: u32) -> String {
+    format!("{}/colour_session.json", pass_dir(id))
+}
+
 /// The raw recording of a pass when it is kept inside the project folder.
 pub fn raw_path(id: u32) -> String {
     format!("{}/raw.bin", pass_dir(id))

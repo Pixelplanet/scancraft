@@ -655,6 +655,9 @@ pub struct StoredPass {
     pub edit: Option<Arc<PointCloud>>,
     /// Calibrated RGB keyframes recorded during this pass.
     pub rgb_keyframes: Vec<scancraft_color::RgbKeyframe>,
+    /// Actual colour-tracking references for Continue after opening from disk. Rebuild moves
+    /// this into the slam tracker's typed session payload; old projects have none.
+    pub colour_session: Option<scancraft_color::ColourSessionData>,
     /// Which surfels are the object (`crate::isolation`), if it was computed. Saved so an opened
     /// project does not segment every pass again; its fingerprint decides whether it still fits.
     pub mask: Option<Arc<crate::isolation::ObjectMask>>,
@@ -840,6 +843,9 @@ const CLEANED_KEY: &str = "cleaned";
 /// Key in a pass's `scan_config` JSON naming its saved RGB keyframe manifest.
 const RGB_KEYFRAMES_KEY: &str = "rgb_keyframes";
 
+/// Key naming the bounded actual colour-tracking references for a disk Continue.
+const COLOUR_SESSION_KEY: &str = "colour_session";
+
 fn rgb_dir_rel(id: u32) -> String {
     files::rgb_dir(id)
 }
@@ -948,6 +954,47 @@ fn read_rgb_keyframes(dir: &Path, manifest_rel: &str) -> Result<Vec<scancraft_co
     Ok(out)
 }
 
+fn write_colour_session(
+    dir: &Path,
+    id: u32,
+    session: &scancraft_color::ColourSessionData,
+) -> Result<(), String> {
+    let path = dir.join(files::colour_session_path(id));
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let json = serde_json::to_vec(&scancraft_color::ColourSessionFile::new(session.clone()))
+        .map_err(|e| e.to_string())?;
+    scancraft_io::fsutil::atomic_write(&path, &json).map_err(|e| e.to_string())
+}
+
+/// A missing, damaged or newer-version sidecar costs only the richer disk handover: the RGB
+/// fallback below still opens and continues the pass exactly as older projects do.
+fn read_colour_session(
+    dir: &Path,
+    manifest_rel: &str,
+) -> Option<scancraft_color::ColourSessionData> {
+    let path = files::resolve(dir, manifest_rel)
+        .map_err(|e| format!("invalid colour-session path: {e}"))
+        .map_err(|e| log::warn!("{e}"))
+        .ok()?;
+    let bytes = std::fs::read(&path)
+        .map_err(|e| format!("{}: {e}", path.display()))
+        .map_err(|e| log::warn!("{e}"))
+        .ok()?;
+    let file = serde_json::from_slice::<scancraft_color::ColourSessionFile>(&bytes)
+        .map_err(|e| format!("{}: {e}", path.display()))
+        .map_err(|e| log::warn!("{e}"))
+        .ok()?;
+    file.into_session().or_else(|| {
+        log::warn!(
+            "{}: unsupported colour-session version; using the RGB fallback",
+            path.display()
+        );
+        None
+    })
+}
+
 /// Key in a pass's free-form `scan_config` JSON that says where the pass came from. Projects
 /// without it (all older ones) hold captured passes only; older versions of the app ignore it.
 const ORIGIN_KEY: &str = "origin";
@@ -968,6 +1015,12 @@ fn scan_config_json(p: &StoredPass) -> serde_json::Value {
     }
     if let (false, Some(map)) = (p.rgb_keyframes.is_empty(), value.as_object_mut()) {
         map.insert(RGB_KEYFRAMES_KEY.into(), serde_json::json!(rgb_manifest_rel(p.id)));
+    }
+    if let (Some(_), Some(map)) = (&p.colour_session, value.as_object_mut()) {
+        map.insert(
+            COLOUR_SESSION_KEY.into(),
+            serde_json::json!(files::colour_session_path(p.id)),
+        );
     }
     value
 }
@@ -1091,6 +1144,12 @@ pub fn save_carrying(dir: &Path, project: &StoredProject, previous: Option<&Path
             }
         }
         write_rgb_keyframes(dir, p.id, &p.rgb_keyframes)?;
+        match &p.colour_session {
+            Some(session) => write_colour_session(dir, p.id, session)?,
+            None => {
+                let _ = std::fs::remove_file(dir.join(files::colour_session_path(p.id)));
+            }
+        }
         let views_file = dir.join(files::views_path(p.id));
         let views: Vec<files::KeyframeViewRecord> = p.keyframes.iter().filter_map(to_view_record).collect();
         if views.is_empty() {
@@ -1190,8 +1249,18 @@ pub fn load(path: &Path) -> Result<StoredProject, String> {
             Some(file) => read_rgb_keyframes(dir, file).map_err(|e| format!("the colour keyframes of {} cannot be read ({e})", record.name))?,
             None => Vec::new(),
         };
-        let whole_basis_now = whole_pass_basis(record.frames, kfs.iter().filter(|k| !k.discarded).count(), surface.as_ref().map_or(0, |s| s.points.len()));
+        let colour_session = record
+            .scan_config
+            .get(COLOUR_SESSION_KEY)
+            .and_then(|v| v.as_str())
+            .and_then(|file| read_colour_session(dir, file));
+        let whole_basis_now = whole_pass_basis(
+            record.frames,
+            kfs.iter().filter(|k| !k.discarded).count(),
+            surface.as_ref().map_or(0, |s| s.points.len()),
+        );
         passes.push(StoredPass {
+            colour_session,
             id: record.id,
             name: record.name.clone(),
             frames: record.frames,
@@ -1548,9 +1617,21 @@ pub struct LoadedPass {
 /// Rebuilds a stored pass's tracker (the expensive part of opening a project). An imported pass
 /// gets an empty tracker and its fixed surface.
 pub fn rebuild(mut stored: StoredPass) -> LoadedPass {
-    let config = tracker_config(&stored.meta.scan_config, stored.meta.device.as_ref(), stored.meta.dense_marker_fusion);
-    let kfs = std::mem::take(&mut stored.keyframes).into_iter().map(Keyframe::from_data).collect();
-    let tracker = Tracker::from_keyframes(config, kfs);
+    let config = tracker_config(
+        &stored.meta.scan_config,
+        stored.meta.device.as_ref(),
+        stored.meta.dense_marker_fusion,
+    );
+    let kfs = std::mem::take(&mut stored.keyframes)
+        .into_iter()
+        .map(Keyframe::from_data)
+        .collect();
+    let mut tracker = Tracker::from_keyframes(config, kfs);
+    if let Some(session) = stored.colour_session.take() {
+        // The Continue worker takes this typed payload exactly like a live session's. Keeping it
+        // on the tracker also lets a save without Continue preserve the sidecar unchanged.
+        tracker.stash_session_payload(session);
+    }
     let own = match (&stored.edit, &stored.surface) {
         (Some(edit), _) => edit.points.clone(),
         (None, Some(surface)) => surface.points.clone(),
@@ -1653,8 +1734,34 @@ mod tests {
             reference: Some(1),
             next_pass_id: 3,
             passes: vec![
-                StoredPass { id: 1, name: "Pass 1".into(), frames: 10, visible: true, meta: reference, keyframes: keyframes.clone(), surface: None, edit: None, rgb_keyframes: Vec::new(), mask: None, markers: Vec::new() },
-                StoredPass { id: 2, name: "Flipped".into(), frames: 20, visible: false, meta: aligned.clone(), keyframes: keyframes.clone(), surface: None, edit: None, rgb_keyframes: Vec::new(), mask: None, markers: Vec::new() },
+                StoredPass {
+                    colour_session: None,
+                    id: 1,
+                    name: "Pass 1".into(),
+                    frames: 10,
+                    visible: true,
+                    meta: reference,
+                    keyframes: keyframes.clone(),
+                    surface: None,
+                    edit: None,
+                    rgb_keyframes: Vec::new(),
+                    mask: None,
+                    markers: Vec::new(),
+                },
+                StoredPass {
+                    colour_session: None,
+                    id: 2,
+                    name: "Flipped".into(),
+                    frames: 20,
+                    visible: false,
+                    meta: aligned.clone(),
+                    keyframes: keyframes.clone(),
+                    surface: None,
+                    edit: None,
+                    rgb_keyframes: Vec::new(),
+                    mask: None,
+                    markers: Vec::new(),
+                },
             ],
             merged: Some((merged, vec![1])),
             merged_table_cut: None,
@@ -1715,8 +1822,34 @@ mod tests {
             reference: Some(1),
             next_pass_id: 3,
             passes: vec![
-                StoredPass { id: 1, name: "Pass 1".into(), frames: 4, visible: true, meta: reference, keyframes: keyframes.clone(), surface: None, edit: None, rgb_keyframes: Vec::new(), mask: None, markers: Vec::new() },
-                StoredPass { id: 2, name: "shell.ply".into(), frames: 0, visible: true, meta: imported.clone(), keyframes: Vec::new(), surface: Some(Arc::clone(&s)), edit: None, rgb_keyframes: Vec::new(), mask: None, markers: Vec::new() },
+                StoredPass {
+                    colour_session: None,
+                    id: 1,
+                    name: "Pass 1".into(),
+                    frames: 4,
+                    visible: true,
+                    meta: reference,
+                    keyframes: keyframes.clone(),
+                    surface: None,
+                    edit: None,
+                    rgb_keyframes: Vec::new(),
+                    mask: None,
+                    markers: Vec::new(),
+                },
+                StoredPass {
+                    colour_session: None,
+                    id: 2,
+                    name: "shell.ply".into(),
+                    frames: 0,
+                    visible: true,
+                    meta: imported.clone(),
+                    keyframes: Vec::new(),
+                    surface: Some(Arc::clone(&s)),
+                    edit: None,
+                    rgb_keyframes: Vec::new(),
+                    mask: None,
+                    markers: Vec::new(),
+                },
             ],
             merged: None,
             merged_table_cut: None,
@@ -1768,7 +1901,20 @@ mod tests {
             name: "Cleaned".into(),
             reference: Some(1),
             next_pass_id: 2,
-            passes: vec![StoredPass { id: 1, name: "shell.ply".into(), frames: 0, visible: true, meta, keyframes: Vec::new(), surface: Some(Arc::clone(&s)), edit: Some(Arc::clone(&edit)), rgb_keyframes: Vec::new(), mask: None, markers: Vec::new() }],
+            passes: vec![StoredPass {
+                colour_session: None,
+                id: 1,
+                name: "shell.ply".into(),
+                frames: 0,
+                visible: true,
+                meta,
+                keyframes: Vec::new(),
+                surface: Some(Arc::clone(&s)),
+                edit: Some(Arc::clone(&edit)),
+                rgb_keyframes: Vec::new(),
+                mask: None,
+                markers: Vec::new(),
+            }],
             merged: None,
             merged_table_cut: None,
             cleaned: None,
@@ -1806,7 +1952,20 @@ mod tests {
         through.transform = Transform { rotation: Quat::from_rotation_x(3.0), translation: Vec3::new(10.0, 20.0, -5.0), scale: Vec3::ONE };
         through.alignment = AlignState::Aligned { method: AlignMethod::Auto, quality: None, doubt: Some(weak), check: None, wall: Some(wall) };
         let s = surface();
-        let pass = |id: u32, meta: PassMeta| StoredPass { id, name: format!("p{id}"), frames: 0, visible: true, meta, keyframes: Vec::new(), surface: Some(Arc::clone(&s)), edit: None, rgb_keyframes: Vec::new(), mask: None, markers: Vec::new() };
+        let pass = |id: u32, meta: PassMeta| StoredPass {
+            colour_session: None,
+            id,
+            name: format!("p{id}"),
+            frames: 0,
+            visible: true,
+            meta,
+            keyframes: Vec::new(),
+            surface: Some(Arc::clone(&s)),
+            edit: None,
+            rgb_keyframes: Vec::new(),
+            mask: None,
+            markers: Vec::new(),
+        };
         let project = StoredProject {
             name: "Wall".into(),
             reference: Some(1),
@@ -1849,6 +2008,7 @@ mod tests {
         sure.alignment = AlignState::aligned(AlignMethod::Auto, None);
         let s = surface();
         let pass = |id: u32, meta: PassMeta| StoredPass {
+            colour_session: None,
             id,
             name: format!("p{id}"),
             frames: 0,
@@ -1911,7 +2071,20 @@ mod tests {
         let pass = |id: u32, flag: bool| {
             let mut meta = PassMeta::imported(format!("{id}.ply"));
             meta.dense_marker_fusion = flag;
-            StoredPass { id, name: format!("p{id}"), frames: 0, visible: true, meta, keyframes: Vec::new(), surface: Some(Arc::clone(&s)), edit: None, rgb_keyframes: Vec::new(), mask: None, markers: Vec::new() }
+            StoredPass {
+                colour_session: None,
+                id,
+                name: format!("p{id}"),
+                frames: 0,
+                visible: true,
+                meta,
+                keyframes: Vec::new(),
+                surface: Some(Arc::clone(&s)),
+                edit: None,
+                rgb_keyframes: Vec::new(),
+                mask: None,
+                markers: Vec::new(),
+            }
         };
         let project = StoredProject {
             name: "Dense".into(),
@@ -1947,7 +2120,20 @@ mod tests {
         let pass = |id: u32, flag: bool| {
             let mut meta = PassMeta::imported(format!("{id}.ply"));
             meta.marker_line_pieces = flag;
-            StoredPass { id, name: format!("p{id}"), frames: 0, visible: true, meta, keyframes: Vec::new(), surface: Some(Arc::clone(&s)), edit: None, rgb_keyframes: Vec::new(), mask: None, markers: Vec::new() }
+            StoredPass {
+                colour_session: None,
+                id,
+                name: format!("p{id}"),
+                frames: 0,
+                visible: true,
+                meta,
+                keyframes: Vec::new(),
+                surface: Some(Arc::clone(&s)),
+                edit: None,
+                rgb_keyframes: Vec::new(),
+                mask: None,
+                markers: Vec::new(),
+            }
         };
         let project = StoredProject {
             name: "LinePieces".into(),
@@ -1999,7 +2185,20 @@ mod tests {
         let pass = |id: u32, basis: Option<TrackBasis>| {
             let mut meta = PassMeta::imported(format!("{id}.ply"));
             meta.track_basis = basis;
-            StoredPass { id, name: format!("p{id}"), frames: 0, visible: true, meta, keyframes: Vec::new(), surface: Some(Arc::clone(&s)), edit: None, rgb_keyframes: Vec::new(), mask: None, markers: Vec::new() }
+            StoredPass {
+                colour_session: None,
+                id,
+                name: format!("p{id}"),
+                frames: 0,
+                visible: true,
+                meta,
+                keyframes: Vec::new(),
+                surface: Some(Arc::clone(&s)),
+                edit: None,
+                rgb_keyframes: Vec::new(),
+                mask: None,
+                markers: Vec::new(),
+            }
         };
         let project = StoredProject {
             name: "Basis".into(),
@@ -2072,6 +2271,7 @@ mod tests {
         let kept = object.iter().filter(|o| **o).count();
         let mask = crate::isolation::ObjectMask { key: 0xDEAD_BEEF_1234, object, support: Some(scancraft_align::Plane::through(Vec3::new(0.0, 0.0, -1.0), Vec3::Z)), kept, fallback: false, unsure: None, kf_key: None, positions: None };
         let pass = |id: u32, meta: PassMeta, mask: Option<Arc<crate::isolation::ObjectMask>>| StoredPass {
+            colour_session: None,
             id,
             name: format!("p{id}"),
             frames: 0,
@@ -2120,6 +2320,7 @@ mod tests {
         let tracked = PassMarker::tracked([1.0, 2.0, 3.0], true);
         let s = surface();
         let pass = |id: u32, markers: Vec<PassMarker>| StoredPass {
+            colour_session: None,
             id,
             name: format!("p{id}"),
             frames: 0,
@@ -2217,7 +2418,20 @@ mod tests {
             name: "Old".into(),
             reference: Some(1),
             next_pass_id: 2,
-            passes: vec![StoredPass { id: 1, name: "Pass 1".into(), frames: 1, visible: true, meta, keyframes: Vec::new(), surface: None, edit: None, rgb_keyframes: Vec::new(), mask: None, markers: Vec::new() }],
+            passes: vec![StoredPass {
+                colour_session: None,
+                id: 1,
+                name: "Pass 1".into(),
+                frames: 1,
+                visible: true,
+                meta,
+                keyframes: Vec::new(),
+                surface: None,
+                edit: None,
+                rgb_keyframes: Vec::new(),
+                mask: None,
+                markers: Vec::new(),
+            }],
             merged: None,
             merged_table_cut: None,
             cleaned: None,
@@ -2255,14 +2469,44 @@ mod tests {
             timestamp_ms: 120,
             camera: Some(cam.clone()),
         };
-        let mut kf = scancraft_color::RgbKeyframe::new(3, &color_frame, cam, Transform::from_translation(Vec3::new(1.0, 2.0, 3.0)), 42.5, 9).unwrap();
+        let mut kf = scancraft_color::RgbKeyframe::new(
+            3,
+            &color_frame,
+            cam.clone(),
+            Transform::from_translation(Vec3::new(1.0, 2.0, 3.0)),
+            42.5,
+            9,
+        )
+        .unwrap();
         kf.tracking_points = vec![(Vec2::new(4.0, 5.0), Vec3::new(6.0, 7.0, 500.0))];
         kf.repeat_mm = Some(12.5);
+        let session = scancraft_color::ColourSessionData {
+            keyframes: vec![scancraft_color::TrackKeyframeData {
+                pose: Transform::from_translation(Vec3::new(7.0, 8.0, 9.0)),
+                features: vec![scancraft_color::features::Feature {
+                    pos: Vec2::new(3.0, 4.0),
+                    angle: 0.25,
+                    score: 9.0,
+                    descriptor: [1, 2, 3, 4],
+                }],
+                world: vec![Vec3::new(10.0, 11.0, 500.0)],
+                image: Some(Arc::new(scancraft_color::Gray {
+                    width: 2,
+                    height: 2,
+                    data: vec![1, 2, 3, 4],
+                })),
+                repeat_mm: Some(12.5),
+            }],
+            repeat_seen: Some(12.5),
+            camera: Some(cam.as_ref().clone()),
+            locating: None,
+        };
         let project = StoredProject {
             name: "RgbTest".into(),
             reference: Some(1),
             next_pass_id: 2,
             passes: vec![StoredPass {
+                colour_session: Some(session),
                 id: 1,
                 name: "Pass 1".into(),
                 frames: 1,
@@ -2284,6 +2528,17 @@ mod tests {
         };
         save(&dir, &project).unwrap();
         assert!(dir.join(rgb_manifest_rel(1)).is_file());
+        let sidecar = dir.join(files::colour_session_path(1));
+        assert!(
+            sidecar.is_file(),
+            "the actual tracking references are saved beside the RGB manifest"
+        );
+        let sidecar_json: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&sidecar).unwrap()).unwrap();
+        assert_eq!(
+            sidecar_json["version"],
+            scancraft_color::ColourSessionFile::VERSION
+        );
         let rgb = dir.join(rgb_dir_rel(1));
         for file in ["kf-000003.jpg", "view-000002.jpg", "reference.jpg"] {
             std::fs::write(rgb.join(file), b"unused").unwrap();
@@ -2292,13 +2547,58 @@ mod tests {
         assert!(!rgb.join("kf-000003.jpg").exists());
         assert!(!rgb.join("view-000002.jpg").exists());
         assert!(rgb.join("reference.jpg").exists());
-        let loaded = load(&dir).unwrap();
+        let mut loaded = load(&dir).unwrap();
         assert_eq!(loaded.passes[0].rgb_keyframes.len(), 1);
         let back = &loaded.passes[0].rgb_keyframes[0];
         assert_eq!((back.id, back.timestamp_ms, back.width, back.height, back.depth_frame_index), (3, 120, 32, 24, 9));
         assert_eq!(&back.jpeg[..2], &[0xff, 0xd8]);
-        assert_eq!(back.tracking_points, vec![(Vec2::new(4.0, 5.0), Vec3::new(6.0, 7.0, 500.0))], "joint tracking pairs survive the project round trip");
-        assert_eq!(back.repeat_mm, Some(12.5), "the one-frame repeat evidence survives the project round trip");
+        assert_eq!(
+            back.tracking_points,
+            vec![(Vec2::new(4.0, 5.0), Vec3::new(6.0, 7.0, 500.0))],
+            "joint tracking pairs survive the project round trip"
+        );
+        assert_eq!(
+            back.repeat_mm,
+            Some(12.5),
+            "the one-frame repeat evidence survives the project round trip"
+        );
+        let stored_session = loaded.passes[0]
+            .colour_session
+            .as_ref()
+            .expect("the actual tracking session round-trips");
+        let reference = &stored_session.keyframes[0];
+        assert_eq!(reference.pose.translation, Vec3::new(7.0, 8.0, 9.0));
+        assert_eq!(
+            reference.features[0].descriptor,
+            [1, 2, 3, 4],
+            "the actual descriptor survives, not a rebuilt RGB proxy"
+        );
+        assert_eq!(reference.world, vec![Vec3::new(10.0, 11.0, 500.0)]);
+        assert_eq!(reference.image.as_ref().unwrap().data, vec![1, 2, 3, 4]);
+        assert_eq!(stored_session.camera.as_ref(), Some(cam.as_ref()));
+        let rebuilt = rebuild(loaded.passes.remove(0));
+        let handed = rebuilt
+            .tracker
+            .session_payload_ref::<scancraft_color::ColourSessionData>()
+            .expect("rebuild stashes the disk session for the Continue worker");
+        assert_eq!(handed.keyframes[0].features[0].descriptor, [1, 2, 3, 4]);
+        assert!(
+            rebuilt.stored.colour_session.is_none(),
+            "the payload moved into the tracker exactly once"
+        );
+
+        // A sidecar that is missing, damaged or from a future version costs only the richer
+        // handover. The project and its older RGB fallback still open.
+        for bad in [b"{broken".to_vec(), br#"{"version":99}"#.to_vec()] {
+            std::fs::write(&sidecar, bad).unwrap();
+            let fallback = load(&dir).unwrap();
+            assert!(fallback.passes[0].colour_session.is_none());
+            assert_eq!(fallback.passes[0].rgb_keyframes.len(), 1);
+        }
+        std::fs::remove_file(&sidecar).unwrap();
+        let fallback = load(&dir).unwrap();
+        assert!(fallback.passes[0].colour_session.is_none());
+        assert_eq!(fallback.passes[0].rgb_keyframes.len(), 1);
 
         // A manifest written before the optional fields existed still loads, with no pairs or mark.
         let manifest = dir.join(rgb_manifest_rel(1));
@@ -2328,6 +2628,7 @@ mod tests {
             reference: Some(1),
             next_pass_id: 2,
             passes: vec![StoredPass {
+                colour_session: None,
                 id: 1,
                 name: "Pass 1".into(),
                 frames: 5,

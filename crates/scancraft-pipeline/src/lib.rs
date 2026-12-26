@@ -986,8 +986,12 @@ impl PassPipeline {
     /// tracker. Keyframes and the one-frame repeat mark cross; motion history does not.
     pub fn stash_colour_keyframes(&self, tracker: &mut scancraft_slam::Tracker) {
         if let Some(p) = self.pose.as_ref() {
-            let session = p.export_colour_session();
-            if !session.keyframes.is_empty() || session.repeat_seen.is_some() {
+            let mut session = p.export_colour_session();
+            session.locating = tracker.export_joint_locating();
+            if !session.keyframes.is_empty()
+                || session.repeat_seen.is_some()
+                || session.locating.is_some()
+            {
                 // The last frame may have learned the mark while lost, after the last RGB
                 // keyframe was exported. Keep it on the pass tracker for the project save too;
                 // the typed payload still crosses to the next live session unchanged.
@@ -1001,9 +1005,16 @@ impl PassPipeline {
     /// ([`PassPipeline::stash_colour_keyframes`]). Returns whether one existed, so the worker
     /// uses saved RGB keyframes only as a fallback after opening a project from disk.
     pub fn restore_colour_keyframes(&mut self, tracker: &mut scancraft_slam::Tracker) -> bool {
-        let Some(session) = tracker.take_session_payload::<scancraft_color::ColourSessionData>() else { return false };
-        let Some(p) = self.pose.as_mut() else { return false };
+        let Some(mut session) =
+            tracker.take_session_payload::<scancraft_color::ColourSessionData>()
+        else {
+            return false;
+        };
+        let Some(p) = self.pose.as_mut() else {
+            return false;
+        };
         let repeat_mm = session.repeat_seen;
+        tracker.restore_joint_locating(session.locating.take());
         p.restore_colour_session(session);
         // Protect a depth-only first frame too. This mark only refuses an ambiguous pose; no
         // lead, motion, axis or rate history crosses with it.
@@ -2159,7 +2170,12 @@ mod tests {
             fn name(&self) -> &'static str { "final-mark test" }
             fn estimate(&mut self, _frame: &SensorFrame, _geometry: &FrameGeometry, _last_pose: &Transform) -> Option<PoseHint> { None }
             fn export_colour_session(&self) -> scancraft_color::ColourSessionData {
-                scancraft_color::ColourSessionData { keyframes: Vec::new(), repeat_seen: Some(20.0) }
+                scancraft_color::ColourSessionData {
+                    keyframes: Vec::new(),
+                    repeat_seen: Some(20.0),
+                    camera: None,
+                    locating: None,
+                }
             }
         }
         let config = ScanConfig { tracking: TrackingMode::Color, ..ScanConfig::default() };

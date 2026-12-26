@@ -199,7 +199,20 @@ mod tests {
     use scancraft_driver::ScanConfig;
 
     fn loaded(id: u32, name: &str) -> LoadedPass {
-        let stored = project::StoredPass { id, name: name.into(), frames: 1, visible: true, meta: PassMeta::new(ScanConfig::default(), None, project::PassStart::Moved), keyframes: Vec::new(), surface: None, edit: None, rgb_keyframes: Vec::new(), mask: None, markers: Vec::new() };
+        let stored = project::StoredPass {
+            colour_session: None,
+            id,
+            name: name.into(),
+            frames: 1,
+            visible: true,
+            meta: PassMeta::new(ScanConfig::default(), None, project::PassStart::Moved),
+            keyframes: Vec::new(),
+            surface: None,
+            edit: None,
+            rgb_keyframes: Vec::new(),
+            mask: None,
+            markers: Vec::new(),
+        };
         project::rebuild(stored)
     }
 

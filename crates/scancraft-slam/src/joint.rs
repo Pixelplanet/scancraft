@@ -23,6 +23,7 @@ use crate::point_to_plane::{align_joint, jacobi6, moved_about_centre, AlignResul
 use crate::{compose, pivot_diff, Tracker, STALE_POSE_MS};
 use glam::{Quat, Vec3};
 use scancraft_core::{DepthMap, PinholeIntrinsics, Transform};
+use serde::{Deserialize, Serialize};
 use std::collections::{HashSet, VecDeque};
 
 /// What the evidence of one frame said ([`crate::FitDiag::verdict`]).
@@ -206,6 +207,44 @@ impl JointColourConfig {
             surface_floor: self.surface_floor,
             unmoved: None,
         }
+    }
+}
+
+/// The measurement context a Continue preserves while motion history is cleared: quality
+/// statistics and the depth references that tell the turning object from the static desk. This
+/// contains no pose start, motion step, axis, turning rate or tentative path.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct JointLocatingData {
+    support: VecDeque<usize>,
+    background: VecDeque<usize>,
+    misfit: VecDeque<usize>,
+    references: VecDeque<(Transform, DepthMap)>,
+    seen: Option<DepthMap>,
+}
+
+fn keep_newest<T>(q: &mut VecDeque<T>, limit: usize) {
+    while q.len() > limit {
+        q.pop_front();
+    }
+}
+
+impl JointLocatingData {
+    /// Applies the live history's bounds to data loaded from a project as well.
+    pub fn bounded(mut self) -> Self {
+        keep_newest(&mut self.support, HISTORY);
+        keep_newest(&mut self.background, HISTORY);
+        keep_newest(&mut self.misfit, HISTORY);
+        keep_newest(&mut self.references, REFERENCES);
+        self
+    }
+
+    fn is_empty(&self) -> bool {
+        self.support.is_empty()
+            && self.background.is_empty()
+            && self.misfit.is_empty()
+            && self.references.is_empty()
+            && self.seen.is_none()
     }
 }
 
@@ -646,6 +685,57 @@ impl Tracker {
     /// desk biases every fit after the lock), and the one-frame `repeat_mm` evidence. The repeat
     /// mark only refuses an ambiguous pose; unlike the pose, motion, axis and rate history it
     /// must protect even a depth-only first frame of the continued session.
+    /// The bounded measurement context to persist for a disk Continue. Motion, axis, rate and
+    /// tentative state are deliberately not part of it.
+    pub fn export_joint_locating(&self) -> Option<JointLocatingData> {
+        let data = JointLocatingData {
+            support: self.joint.support.clone(),
+            background: self.joint.background.clone(),
+            misfit: self.joint.misfit.clone(),
+            references: self.joint.references.clone(),
+            seen: self.joint.seen.clone(),
+        };
+        (!data.is_empty()).then_some(data.bounded())
+    }
+
+    /// Restores [`Self::export_joint_locating`] after [`Self::begin_locating`], and performs the
+    /// same history reset even on a rebuilt tracker that has not armed a frame yet. This supplies
+    /// no pose or motion; the next frame's own measurements must still lock it.
+    pub fn restore_joint_locating(&mut self, data: Option<JointLocatingData>) {
+        let (support, background, misfit, references, seen) = match data {
+            Some(data) => {
+                let JointLocatingData {
+                    support,
+                    background,
+                    misfit,
+                    references,
+                    seen,
+                } = data.bounded();
+                (support, background, misfit, references, seen)
+            }
+            None => (
+                std::mem::take(&mut self.joint.support),
+                std::mem::take(&mut self.joint.background),
+                std::mem::take(&mut self.joint.misfit),
+                std::mem::take(&mut self.joint.references),
+                self.joint.seen.take(),
+            ),
+        };
+        let repeat_mm = self.joint.repeat_mm;
+        self.joint = JointHistory {
+            lost: true,
+            repeat_mm,
+            support,
+            background,
+            misfit,
+            references,
+            seen,
+            ..JointHistory::default()
+        };
+        self.turn_history = None;
+        self.last_fit.verdict = None;
+    }
+
     pub(crate) fn clear_joint_history(&mut self) {
         if self.joint_colour {
             let (support, background, misfit) = (std::mem::take(&mut self.joint.support), std::mem::take(&mut self.joint.background), std::mem::take(&mut self.joint.misfit));
@@ -2033,6 +2123,69 @@ mod tests {
         assert_eq!(t.joint_repeat_mark(), Some(20.0), "a handover cannot loosen the mark");
         t.restore_joint_repeat_mark(Some(10.0));
         assert_eq!(t.joint_repeat_mark(), Some(10.0), "stronger evidence makes it stricter");
+    }
+
+    #[test]
+    fn disk_locating_restores_measurement_references_but_no_motion() {
+        let mut old = turntable(&[0.0, 5.0, 10.0, 15.0]);
+        old.joint.support = (0..60).collect();
+        old.joint.background = vec![2, 3].into();
+        old.joint.misfit = vec![4, 5].into();
+        old.joint.references = (0..6)
+            .map(|i| {
+                (
+                    Transform::from_translation(Vec3::X * i as f32),
+                    DepthMap::new(2, 2, 0.1, vec![i as u16; 4]),
+                )
+            })
+            .collect();
+        old.joint.seen = Some(DepthMap::new(2, 2, 0.1, vec![9; 4]));
+        let data = old
+            .export_joint_locating()
+            .expect("the old session has locating references")
+            .bounded();
+        assert_eq!(
+            data.support.len(),
+            HISTORY,
+            "loaded quality history is bounded"
+        );
+        assert_eq!(
+            data.references.len(),
+            REFERENCES,
+            "loaded depth references are bounded"
+        );
+        assert_eq!(
+            data.references.front().unwrap().0.translation.x,
+            2.0,
+            "the newest references survive"
+        );
+
+        let mut restored = turntable(&[0.0, 5.0, 10.0, 15.0]);
+        restored.joint_lost();
+        restored.joint.repeat_mm = Some(20.0);
+        assert!(restored.joint.axis.is_some() && restored.turn_history.is_some());
+        restored.restore_joint_locating(Some(data));
+        assert!(restored.joint.lost);
+        assert!(
+            restored.joint.last.is_none()
+                && restored.joint.step.is_none()
+                && restored.joint.tentative.is_none()
+        );
+        assert!(
+            restored.joint.axis.is_none()
+                && restored.joint.decided.is_empty()
+                && restored.turn_history.is_none(),
+            "disk restore invented no motion, axis or rate"
+        );
+        assert_eq!(restored.joint.repeat_mm, Some(20.0));
+        assert_eq!(restored.joint.support.len(), HISTORY);
+        assert_eq!(restored.joint.background, VecDeque::from([2, 3]));
+        assert_eq!(restored.joint.references.len(), REFERENCES);
+        assert_eq!(
+            restored.joint.references.front().unwrap().1.data,
+            vec![2; 4]
+        );
+        assert_eq!(restored.joint.seen.unwrap().data, vec![9; 4]);
     }
 
     /// A mark restored in the colour tracker reaches the slam history on the first frame that

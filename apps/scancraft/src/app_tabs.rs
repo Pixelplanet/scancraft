@@ -355,6 +355,9 @@ impl ScanCraftApp {
                 return;
             };
             stored.push(crate::project::StoredPass {
+                colour_session: t
+                    .session_payload_ref::<scancraft_color::ColourSessionData>()
+                    .cloned(),
                 id: p.id,
                 name: p.name.clone(),
                 frames: p.frames,

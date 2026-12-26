@@ -203,7 +203,7 @@ pub fn classify(rel: &str, raw_recordings: &[String]) -> Option<Item> {
     if let Some((first, rest)) = rel.split_once('/') {
         if pass_id(first).is_some() {
             return Some(match rest {
-                "keyframes.bin" | "views.bin" => Item::Keyframes,
+                "keyframes.bin" | "views.bin" | "colour_session.json" => Item::Keyframes,
                 "markers.json" => Item::MarkerMaps,
                 "live_mask.bin" => Item::Core,
                 r if !r.contains('/') && crate::capture::is_raw_stream_name(r) => Item::RawRecordings,
@@ -911,6 +911,7 @@ pub(crate) mod tests {
         let cases = [
             ("Part.scancraft", Some(Item::Core)),
             ("pass-3/keyframes.bin", Some(Item::Keyframes)),
+            ("pass-3/colour_session.json", Some(Item::Keyframes)),
             ("pass-3/surface.ply", Some(Item::Core)),
             ("pass-3/cleaned.ply", Some(Item::Core)),
             ("pass-3/cleaned_observations.bin", Some(Item::Core)),

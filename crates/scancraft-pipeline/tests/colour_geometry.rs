@@ -108,6 +108,9 @@ struct Tweak {
     /// Stop and Continue at this frame (1-based within the pass) after this many seconds of pause:
     /// the tracker locates itself in the model it holds, as `replay.rs` does for a continued session.
     cont: Option<(u64, u64)>,
+    /// Rebuild the tracker from its saved keyframes at Continue, as opening a project does,
+    /// instead of carrying the live tracker and its typed colour session over directly.
+    disk_continue: bool,
     /// The object jumps at this frame (1-based within the pass) by this many frames' worth of
     /// turn (a push by hand): from `at` on it is rendered `n` frames further along, while the
     /// device clock runs on. With `stall`, the object instead stands still from `at` for `n`
@@ -423,6 +426,9 @@ fn run_scene_from(spec: &SceneSpec, options: &PipelineOptions, at_truth: bool) -
     if spec.tweak.period_ms > 0 {
         spec.motion.period_ms = spec.tweak.period_ms;
     }
+    if std::env::var_os("CG_DISK_CONTINUE").is_some() {
+        spec.tweak.disk_continue = true;
+    }
     // CG_JUMP=<at>-<n> [CG_STALL=1]: the object jumps (or stalls, with CG_STALL=1) at pass frame
     // <at> by <n> frames' worth of turn, for single-scene probe runs (one process per scene).
     if spec.tweak.jump.is_none() {
@@ -441,13 +447,14 @@ fn run_scene_from(spec: &SceneSpec, options: &PipelineOptions, at_truth: bool) -
         pipeline.force_turntable_no_support(None);
     }
     // The simulator's IMU reports the scanner's orientation in the world (identity mounting).
-    let mut tracker = Tracker::with_config(TrackerConfig {
+    let tracker_config = |spec: &SceneSpec| TrackerConfig {
         fusion_voxel_mm: 0.8,
         imu_to_sensor: Some(Quat::IDENTITY),
         joint_colour: spec.joint.clone(),
         max_visibility_conflict: spec.tweak.conflict.unwrap_or(TrackerConfig::default().max_visibility_conflict),
         ..TrackerConfig::default()
-    });
+    };
+    let mut tracker = Tracker::with_config(tracker_config(spec));
     scancraft_core::prof::set_enabled(true);
     let mut recs = Vec::with_capacity(spec.frames as usize);
     let mut states: Vec<Option<TurntableState>> = Vec::new();
@@ -481,11 +488,54 @@ fn run_scene_from(spec: &SceneSpec, options: &PipelineOptions, at_truth: bool) -
                 // Stop the first session as apps/scancraft/src/worker.rs does: its typed colour
                 // session goes to the persistent tracker, then the pipeline is finished and replaced.
                 texture.extend(pipeline.rgb_keyframes().iter().map(|k| k.depth_frame_index));
+                let mut continued_rgb = pipeline.rgb_keyframes().to_vec();
                 if pipeline.joint_acts_on_pass() {
                     pipeline.stash_colour_keyframes(&mut tracker);
                 }
                 pipeline.finish();
-                pipeline = pipeline_with(&spec.config, spec.near, spec.far, options).expect("pipeline builds");
+                if spec.tweak.disk_continue {
+                    // Opening a project rebuilds the slam tracker from its saved keyframes and
+                    // round-trips the bounded typed colour sidecar. CG_DISK_OLD is the A/B control:
+                    // it drops that sidecar and uses only the old RGB-manifest fallback.
+                    let old =
+                        std::mem::replace(&mut tracker, Tracker::with_config(tracker_config(spec)));
+                    let saved_session = old
+                        .session_payload_ref::<scancraft_color::ColourSessionData>()
+                        .cloned();
+                    if let Some(mm) = old.joint_repeat_mark() {
+                        for kf in &mut continued_rgb {
+                            kf.repeat_mm = Some(kf.repeat_mm.map_or(mm, |old| old.min(mm)));
+                        }
+                    }
+                    let data: Vec<_> = old
+                        .keyframes()
+                        .iter()
+                        .map(scancraft_slam::Keyframe::to_data)
+                        .collect();
+                    tracker = Tracker::from_keyframes(
+                        tracker_config(spec),
+                        data.into_iter()
+                            .map(scancraft_slam::Keyframe::from_data)
+                            .collect(),
+                    );
+                    if std::env::var_os("CG_DISK_OLD").is_none() {
+                        if let Some(session) = saved_session {
+                            let bytes = serde_json::to_vec(
+                                &scancraft_color::ColourSessionFile::new(session),
+                            )
+                            .expect("colour sidecar serializes");
+                            let session = serde_json::from_slice::<
+                                scancraft_color::ColourSessionFile,
+                            >(&bytes)
+                            .expect("colour sidecar parses")
+                            .into_session()
+                            .expect("colour sidecar version is supported");
+                            tracker.stash_session_payload(session);
+                        }
+                    }
+                }
+                pipeline = pipeline_with(&spec.config, spec.near, spec.far, options)
+                    .expect("pipeline builds");
                 if spec.config.light == LightSource::CrossLines {
                     pipeline.depth = Box::new(CrossStandIn { near: spec.near, far: spec.far });
                 }
@@ -495,7 +545,11 @@ fn run_scene_from(spec: &SceneSpec, options: &PipelineOptions, at_truth: bool) -
                 tracker.begin_locating();
                 pipeline.start_locating(&tracker);
                 if tracker.is_locating() && pipeline.joint_acts_on_pass() {
-                    pipeline.restore_colour_keyframes(&mut tracker);
+                    let live = pipeline.restore_colour_keyframes(&mut tracker);
+                    if spec.tweak.disk_continue && !live {
+                        pipeline
+                            .restore_stored_colour_keyframes(&mut tracker, continued_rgb.clone());
+                    }
                 }
                 cont_pause_ms = pause_s * 1000;
             }
@@ -2276,6 +2330,74 @@ fn review_uncalibrated_colour_is_absent() {
     println!("REVIEW_P3 frames={} lost={} fused={} fused_wrong={} tracked_wrong={} worst={:.2}mm/{:.2}deg", run.recs.len(), v.lost, v.fused, v.fused_wrong, v.tracked_wrong, v.worst_fused_mm, v.worst_fused_deg);
     assert_eq!(v.fused_wrong, 0, "stale calibrated matches were used for uncalibrated RGB");
     assert_eq!(v.tracked_wrong, 0, "uncalibrated RGB produced a wrong tracked pose");
+}
+
+/// Review finding 5: opening a project and continuing must restore the actual colour tracking
+/// references and joint locating context, not rebuild different ones from the saved RGB pictures.
+/// The disk run rebuilds the slam tracker and round-trips the versioned sidecar at Continue.
+#[test]
+fn review_reopened_pass_restores_the_actual_tracking_references() {
+    let mut spec = scene_named("H_6_270_0.4_9_30_0.3_2+cont=20-5+period=150", Some(30));
+    spec.joint.fit_weight = 3.0;
+    let live = run_scene(&spec, &joint());
+    spec.tweak.disk_continue = true;
+    let disk = run_scene(&spec, &joint());
+    let (lv, dv) = (verdicts(&live), verdicts(&disk));
+    // Error of the first continued colour proposal relative to the first tracked frame, the same
+    // relative-pose measure verdicts() uses for a wrong tracked pose (3 deg in this scene).
+    let proposal_deg = |run: &SceneRun| {
+        let first = run.recs.iter().find(|r| r.tracked())?;
+        let r = &run.recs[19];
+        let proposal = r.proposal?;
+        let off = compose(
+            &colour_metrics::rel_pose(&first.est, &proposal).inverse(),
+            &colour_metrics::rel_pose(&first.truth, &r.truth),
+        );
+        Some(off.rotation.angle_between(Quat::IDENTITY).to_degrees())
+    };
+    let continued_tracked =
+        |run: &SceneRun| run.recs.iter().skip(19).filter(|r| r.tracked()).count();
+    println!(
+        "REVIEW_P5 live: lost={} fused={} wrong={}/{} continued_tracked={} proposal={:.2}deg | disk: lost={} fused={} wrong={}/{} continued_tracked={} proposal={:.2}deg",
+        lv.lost, lv.fused, lv.fused_wrong, lv.tracked_wrong, continued_tracked(&live), proposal_deg(&live).unwrap_or(f32::NAN),
+        dv.lost, dv.fused, dv.fused_wrong, dv.tracked_wrong, continued_tracked(&disk), proposal_deg(&disk).unwrap_or(f32::NAN),
+    );
+    // Positive controls: equality with an all-lost run, or a refined pose hiding a wrong-repeat
+    // colour proposal, is not a successful round trip.
+    assert_eq!(
+        (lv.lost, lv.fused, lv.fused_wrong, lv.tracked_wrong),
+        (1, 19, 0, 0),
+        "the live control changed: {lv:?}"
+    );
+    assert_eq!(
+        continued_tracked(&live),
+        10,
+        "the live control did not track the continued window"
+    );
+    assert_eq!(
+        (dv.lost, dv.fused, dv.fused_wrong, dv.tracked_wrong),
+        (lv.lost, lv.fused, lv.fused_wrong, lv.tracked_wrong),
+        "the reopened pass did not lock like the live one: {dv:?}"
+    );
+    assert_eq!(
+        continued_tracked(&disk),
+        continued_tracked(&live),
+        "the reopened pass lost continued frames"
+    );
+    assert!(
+        proposal_deg(&live).is_some_and(|deg| deg < 3.0),
+        "the live first proposal is wrong: {:.2} deg",
+        proposal_deg(&live).unwrap_or(f32::NAN)
+    );
+    assert!(
+        proposal_deg(&disk).is_some_and(|deg| deg < 3.0),
+        "the reopened first proposal took a wrong repeat: {:.2} deg",
+        proposal_deg(&disk).unwrap_or(f32::NAN)
+    );
+    assert_eq!(
+        disk.cloud_bits, live.cloud_bits,
+        "the reopened pass fused a different cloud"
+    );
 }
 
 // ---------------------------------------------------------------------------

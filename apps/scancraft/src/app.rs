@@ -14481,6 +14481,7 @@ mod tests {
         }
         let fused = scancraft_fusion::VoxelFilter::new(1.5).filter(&PointCloud::from_points(pts));
         let pass = crate::project::StoredPass {
+            colour_session: None,
             id: 1,
             name: "Desk Scene".into(),
             frames: 3,
@@ -14553,6 +14554,7 @@ mod tests {
         }
         let fused = scancraft_fusion::VoxelFilter::new(1.0).filter(&PointCloud::from_points(pts));
         let pass = crate::project::StoredPass {
+            colour_session: None,
             id: 1,
             name: "Desk Scene".into(),
             frames: views as u64,
