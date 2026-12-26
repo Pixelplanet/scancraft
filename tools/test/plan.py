@@ -600,9 +600,8 @@ class Repo(object):
 # ---------------------------------------------------------------- selection
 
 DEFAULT_UNKNOWN_SECONDS = 5.0
-CORE_MAX_SECONDS = 10.0
-CORE_MAX_PER_PACKAGE = 12
-CORE_MAX_APP = 16
+CORE_FAST_SECONDS = 1.0   # every test at or under this runs in a core group
+CORE_MAX_SECONDS = 10.0   # a per-module / per-program representative may be up to this slow
 WHOLE_PROGRAM_FRACTION = 0.8
 
 
@@ -660,36 +659,35 @@ class Group(object):
 
 
 def core_group_tests(repo, package, programs):
-    """The chosen core group of a crate: fast smoke tests, one per program plus one per
-    top-level module of lib/bin programs. Deterministic; only tests with saved times."""
+    """The chosen core group of a crate: every fast test (<= CORE_FAST_SECONDS), plus the
+    fastest remaining test of each top-level module of lib/bin programs and of each other
+    program (<= CORE_MAX_SECONDS). A behaviour fault in a dependent crate is then caught
+    by a named test, not only by one smoke test per module. Deterministic; only tests with
+    saved times; ignored tests and tests that failed when the map was measured stay out."""
     picked = []
-    cap = CORE_MAX_APP if package == "scancraft" else CORE_MAX_PER_PACKAGE
     for key in sorted(repo.programs_of_package(package)):
         prog = programs[key]
         timed = [(status_seconds(st), n) for n, st in prog.tests.items()
-                 if st != "ignored" and status_seconds(st) is not None
-                 and status_seconds(st) <= CORE_MAX_SECONDS]
-        timed.sort(key=lambda x: (x[0], x[1]))
-        if not timed:
-            continue
-        picked.append(timed[0][1])
+                 if st != "ignored" and not st.startswith("FAILED:")
+                 and status_seconds(st) is not None]
+        picked.extend(n for s, n in timed if s <= CORE_FAST_SECONDS)
+        rest = sorted((s, n) for s, n in timed if CORE_FAST_SECONDS < s <= CORE_MAX_SECONDS)
         if prog.kind in ("lib", "bin"):
             by_mod = {}
-            for s, n in timed:
+            for s, n in rest:
                 mod = n.split("::")[0]
                 if mod not in by_mod:
                     by_mod[mod] = (s, n)
-            for mod in sorted(by_mod):
-                picked.append(by_mod[mod][1])
-        if len(picked) >= cap:
-            break
+            picked.extend(by_mod[mod][1] for mod in sorted(by_mod))
+        elif rest:
+            picked.append(rest[0][1])
     seen = set()
     out = []
     for n in picked:
         if n not in seen:
             seen.add(n)
             out.append(n)
-    return out[:cap]
+    return out
 
 
 def _tests_by_program(repo, package, files, programs):
@@ -792,7 +790,9 @@ def select_changed(repo, programs, touched):
         if f in start:
             continue
         p = repo.package_of_file(f)
-        if p is None or p in touched_crates:
+        # the app's referencing tests are added with the app files in step 5; adding
+        # them here as well would run every one of them twice
+        if p is None or p in touched_crates or (p == "scancraft" and app_files):
             continue
         by_pkg.setdefault(p, set()).add(f)
 

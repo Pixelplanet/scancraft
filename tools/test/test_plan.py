@@ -298,8 +298,9 @@ class SelectChanged(unittest.TestCase):
             "scancraft", ["bin"], os.path.join(self.dir, "apps/scancraft/src/main.rs"), True))
         prog = plan.Program("scancraft", "scancraft", "bin", "apps/scancraft/src/main.rs",
                             "apps/scancraft/src")
-        prog.tests = {"app::app_slow": "5.0", "app::app_fast": "0.1",
+        prog.tests = {"app::app_slow": "5.0", "app::app_fast": "0.1", "app::app_slow2": "8.0",
                       "model::model_slow": "5.0", "model::model_fast": "0.1",
+                      "model::model_huge": "30.0",
                       "leaf::leaf_slow": "5.0", "leaf::leaf_fast": "0.1"}
         self.fx.programs[("scancraft", "scancraft")] = prog
         self.repo = self.fx.repo()
@@ -372,9 +373,11 @@ class SelectChanged(unittest.TestCase):
         app_tests = {t for (p, _t, t) in all_tests if p == "scancraft"}
         self.assertIn("leaf::leaf_slow", app_tests)
         self.assertIn("leaf::leaf_fast", app_tests)
-        # the whole app must NOT be selected for a leaf file
-        self.assertLess(len(app_tests), 6)
-        self.assertNotIn("model::model_slow", app_tests)
+        # the whole app must NOT be selected for a leaf file: the core group holds the
+        # fast tests and one representative per module, not every slow test
+        self.assertLess(len(app_tests), 8)
+        self.assertNotIn("model::model_huge", app_tests)
+        self.assertNotIn("app::app_slow2", app_tests)
 
     def test_app_central_file_selects_its_users(self):
         # model.rs is used by app.rs -> app_test must be chosen too
@@ -386,6 +389,18 @@ class SelectChanged(unittest.TestCase):
         app_tests = {t for (p, _t, t) in all_tests if p == "scancraft"}
         self.assertIn("model::model_slow", app_tests)
         self.assertIn("app::app_slow", app_tests)
+
+    def test_app_referencing_tests_are_not_added_twice(self):
+        # an app file touched: the tests of the app files referencing it come from the
+        # app step only, never a second time from the crate-reference step
+        decision, groups, _r, _w = self.select(["apps/scancraft/src/model.rs"])
+        names = [g.name for g in groups]
+        self.assertNotIn("scancraft: tests of files referencing the change", names)
+        gt = self.group_tests(groups)
+        all_tests = set()
+        for s in gt.values():
+            all_tests |= s
+        self.assertIn(("scancraft", "scancraft", "app::app_slow"), all_tests)
 
     def test_script_change_runs_self_tests(self):
         decision, groups, _r, _w = self.select(["tools/test/plan.py"])
@@ -403,18 +418,36 @@ class CoreGroup(unittest.TestCase):
         w(self.dir, "crates/scancraft-aaa/src/m1.rs", "#[test]\nfn t1() {}\n#[test]\nfn t2() {}\n")
         w(self.dir, "crates/scancraft-aaa/src/m2.rs", "#[test]\nfn t3() {}\n")
         self.fx.lib("scancraft-aaa", "scancraft_aaa", "crates/scancraft-aaa/src/lib.rs", {
-            "m1::t1": "0.1", "m1::t2": "5.0", "m2::t3": "0.2", "m1::slow": "60.0",
-            "m1::ign": "ignored",
+            "m1::t1": "0.1", "m1::t1b": "0.5", "m1::t2": "5.0", "m2::t3": "0.2",
+            "m2::mid": "7.0", "m1::slow": "60.0", "m1::ign": "ignored",
+            "m1::bad": "FAILED:0.2",
         })
+        integ = plan.Program("scancraft-aaa", "integ", "test",
+                             "crates/scancraft-aaa/tests/integ.rs", "crates/scancraft-aaa/tests")
+        integ.tests = {"it::fast": "0.3", "it::mid": "4.0", "it::mid2": "6.0", "it::slow": "30.0"}
+        self.fx.programs[("scancraft-aaa", "integ")] = integ
         self.repo = self.fx.repo()
 
-    def test_picks_fast_tests_per_module(self):
+    def test_every_fast_test_runs(self):
         names = plan.core_group_tests(self.repo, "scancraft-aaa", self.fx.programs)
-        self.assertIn("m1::t1", names)      # fastest of m1
-        self.assertIn("m2::t3", names)      # fastest of m2
+        self.assertIn("m1::t1", names)      # 0.1 s: fast
+        self.assertIn("m1::t1b", names)     # 0.5 s: fast, though not the fastest of m1
+        self.assertIn("m2::t3", names)      # 0.2 s: fast
+        self.assertIn("it::fast", names)    # 0.3 s: fast, in the integration program
+
+    def test_module_and_program_representatives(self):
+        names = plan.core_group_tests(self.repo, "scancraft-aaa", self.fx.programs)
+        self.assertIn("m1::t2", names)      # fastest of m1 in (1 s, 10 s]
+        self.assertIn("m2::mid", names)     # fastest of m2 in (1 s, 10 s]
+        self.assertIn("it::mid", names)     # fastest of the integration program in (1 s, 10 s]
+        self.assertNotIn("it::mid2", names)  # slower than the program's representative
+
+    def test_slow_ignored_and_failed_stay_out(self):
+        names = plan.core_group_tests(self.repo, "scancraft-aaa", self.fx.programs)
         self.assertNotIn("m1::slow", names)  # over the 10 s cap
+        self.assertNotIn("it::slow", names)  # over the 10 s cap
         self.assertNotIn("m1::ign", names)   # ignored
-        self.assertNotIn("m1::t2", names)    # not the fastest of its module
+        self.assertNotIn("m1::bad", names)   # failed when the map was measured
 
 
 class Parts(unittest.TestCase):
