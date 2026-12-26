@@ -3662,3 +3662,57 @@ fn align_pass_refuses_while_a_track_again_result_waits_and_replace_closes_a_stal
 
 #[path = "combined_tests.rs"]
 mod combined;
+
+/// After Check Pass moved a pass, Track Again's frame link takes the old side from the poses
+/// the pass holds now — but only from rows whose stored frame the pass holds and did not set
+/// aside (fault 4): an unstored row's log pose is where the pass WAS, and in real passes those
+/// rows are the majority (812 tracked, 186 stored), so they used to outvote the moved frames
+/// and link the new result to the old place. On `0689e5ef` the link follows the unstored
+/// majority instead.
+#[test]
+fn frame_link_after_a_check_rests_only_on_the_rows_whose_stored_frame_the_pass_holds() {
+    // 52 tracked rows, every fourth stored: the unstored rows are the majority.
+    let mut old = made_up(52);
+    let shift = Transform::from_rotation_translation(glam::Quat::IDENTITY, Vec3::new(5.0, 0.0, 0.0));
+    let pose_of_row = |r: &TrackRow| {
+        Transform::from_rotation_translation(glam::Quat::from_array(r.rotation), Vec3::from(r.translation))
+    };
+    let mut current = std::collections::HashMap::new();
+    for (i, r) in old.iter_mut().enumerate() {
+        if i % 4 == 0 {
+            let k = 1000 + i as u64;
+            r.keyframe = Some(k);
+            current.insert(k, compose(&shift, &pose_of_row(r)));
+        }
+    }
+    // The new run reproduces the live log's poses.
+    let new: Vec<TrackRow> = old.iter().map(|r| pose_row(r.device_ms, pose_of_row(r))).collect();
+    // The whole stored part moved 5 mm: the link must follow the poses the pass holds now.
+    let link = again::frame_link(&CaptureRecord::default(), &old, &new, Vec3::ZERO, false, &current);
+    let Link::Held { t, report } = link else {
+        panic!("the link holds on the stored rows: {link:?}")
+    };
+    let (mm, deg) = differ(&t, &shift);
+    assert!(
+        mm < 0.5 && deg < 0.5,
+        "the link follows the poses the pass holds now ({mm} mm {deg} deg from the 5 mm shift), report {report:?}"
+    );
+    // Rows whose stored frame the pass set aside are not used either.
+    let held: std::collections::HashMap<u64, Transform> = current.iter().take(11).map(|(k, v)| (*k, *v)).collect();
+    let link = again::frame_link(&CaptureRecord::default(), &old, &new, Vec3::ZERO, false, &held);
+    let Link::Held { t, .. } = link else {
+        panic!("the link still holds on the rows the pass holds: {link:?}")
+    };
+    let (mm, deg) = differ(&t, &shift);
+    assert!(
+        mm < 0.5 && deg < 0.5,
+        "set-aside rows are not used ({mm} mm {deg} deg from the shift)"
+    );
+    // Too few rows whose stored frame the pass holds: the missing-link rule applies.
+    let few: std::collections::HashMap<u64, Transform> = current.iter().take(5).map(|(k, v)| (*k, *v)).collect();
+    let link = again::frame_link(&CaptureRecord::default(), &old, &new, Vec3::ZERO, false, &few);
+    assert!(
+        matches!(link, Link::None { .. }),
+        "too few stored rows for a safe link: {link:?}"
+    );
+}

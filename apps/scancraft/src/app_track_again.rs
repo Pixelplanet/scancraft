@@ -773,13 +773,20 @@ fn note(r: &TrackResult, kept_markers: bool) -> TrackedAgain {
 pub(super) fn run_input(p: &ScanPass, root: &Path, options: Options) -> Option<RunInput> {
     let log = p.meta.capture.as_ref()?.lock().ok()?.clone();
     // A pass Check Pass moved holds its frames at new poses: the frame link's old side must be
-    // where the pass is now, not where the live log recorded them. Unchecked passes keep the
-    // log's poses exactly as recorded.
+    // where the pass is now, not where the live log recorded them — and only the frames the pass
+    // holds, not the ones the check set aside, whose place is known to be wrong. Unchecked passes
+    // keep the log's poses exactly as recorded.
     let current_poses = if p.meta.pass_checked.is_some() {
         p.tracker
             .lock()
             .ok()
-            .map(|t| t.keyframes().iter().map(|k| (k.id, k.pose)).collect())
+            .map(|t| {
+                t.keyframes()
+                    .iter()
+                    .filter(|k| !k.discarded)
+                    .map(|k| (k.id, k.pose))
+                    .collect()
+            })
             .unwrap_or_default()
     } else {
         HashMap::new()

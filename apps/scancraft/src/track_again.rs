@@ -126,16 +126,19 @@ pub fn frame_link(
         .iter()
         .filter(|r| tracked(r))
         .filter_map(|r| {
-            by_key
-                .get(&(r.segment, r.device_ms))
-                .map(|l| {
-                    let old_pose = l
-                        .keyframe
-                        .and_then(|k| current.get(&k))
-                        .copied()
-                        .unwrap_or_else(|| pose_of(l));
-                    scancraft_align::compose(&old_pose, &pose_of(r).inverse())
-                })
+            by_key.get(&(r.segment, r.device_ms)).and_then(|l| {
+                let old_pose = if current.is_empty() {
+                    pose_of(l)
+                } else {
+                    // The pass was checked and holds its frames at new poses: the old side is
+                    // where the pass is NOW, but only for rows whose stored frame the pass holds
+                    // (and did not set aside) — an unstored row's log pose is where the pass WAS,
+                    // and in real passes those rows are the majority, so they would outvote the
+                    // moved frames and link the new result to the old place.
+                    current.get(&l.keyframe?).copied()?
+                };
+                Some(scancraft_align::compose(&old_pose, &pose_of(r).inverse()))
+            })
         })
         .collect();
     link_of(&motions, centre, on_map)
