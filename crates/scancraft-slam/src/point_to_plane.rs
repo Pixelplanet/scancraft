@@ -262,6 +262,27 @@ pub(crate) fn agreement(source: &[(Vec3, Vec3)], target: &PlaneTarget, pose: &Tr
     on as f32 / known.max(1) as f32
 }
 
+/// How `source` lies on the target at `pose`: the share of its points with known surface straight in
+/// front of or behind them (as in [`agreement`]), and the RMS distance of those that lie on it.
+pub(crate) fn residual(source: &[(Vec3, Vec3)], target: &PlaneTarget, pose: &Transform, gate: f32) -> (f32, f32) {
+    let (mut known, mut on, mut sq) = (0usize, 0usize, 0f32);
+    for &(p, n_src) in source {
+        let pw = pose.transform_point3(p);
+        let (d_sq, i) = target.nearest(pw);
+        let along = target.normals[i].dot(pw - Vec3::from_array(target.points[i]));
+        if d_sq > (4.0 * gate).powi(2) || d_sq - along * along > gate * gate {
+            continue;
+        }
+        known += 1;
+        if d_sq <= gate * gate && (pose.rotation * n_src).dot(target.normals[i]) >= 0.5 {
+            on += 1;
+            sq += along * along;
+        }
+    }
+    let rms = if on == 0 { f32::INFINITY } else { (sq / on as f32).sqrt() };
+    (known as f32 / source.len().max(1) as f32, rms)
+}
+
 /// A small motion of a frame: a turn about `pivot` and a shift, for each millimetre that its points
 /// move on average.
 pub(crate) struct Motion {

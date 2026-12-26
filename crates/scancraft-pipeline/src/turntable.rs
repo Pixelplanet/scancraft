@@ -437,6 +437,8 @@ pub struct TurntableFilter {
     /// the scene or was what placed the frame) and projected into the sensor frame as a second
     /// candidate while locating.
     pass_region: Option<TurntableRegion>,
+    /// `pass_region` was handed over with the pass, not measured from its stored views.
+    pass_region_known: bool,
     /// `pass_region` in the sensor frame (same camera-to-platter geometry as the pass's views),
     /// tried as a second candidate while locating when the session's own detection differs.
     pass_sensor_region: Option<TurntableRegion>,
@@ -511,6 +513,7 @@ impl TurntableFilter {
             pending_probe: VecDeque::new(),
             pending_anchor: false,
             pass_region: None,
+            pass_region_known: false,
             pass_sensor_region: None,
             using_pass_candidate: false,
             candidate_frames: 0,
@@ -521,6 +524,7 @@ impl TurntableFilter {
     /// Continue Pass: supplies the pass's own platter region in the pass's (tracker's) frame.
     pub fn set_pass_region(&mut self, region: TurntableRegion) {
         self.pass_region = Some(region);
+        self.pass_region_known = true;
     }
 
     pub(crate) fn require_visible_support(mut self) -> Self {
@@ -1675,10 +1679,13 @@ impl TurntableFilter {
     /// old platter surface is no longer present).
     fn anchor_after_locate(&mut self, pose: scancraft_core::Transform) {
         let adopt_pass = self.pass_region.is_some_and(|pass_reg| {
-            if self.using_pass_candidate || self.region.is_none() {
+            if self.using_pass_candidate {
                 return true;
             }
-            let own = self.region.unwrap();
+            // No platter in view. A pass that knows its own keeps it; one measured from the stored
+            // views may not exist at all: a pass whose platter was never in view was tracked
+            // without a cut, and cutting it from now on would let the background in.
+            let Some(own) = self.region else { return self.pass_region_known };
             let own_in_pass = region_in_frame(own, &pose);
             if own_in_pass.normal.dot(pass_reg.normal) < 10.0_f32.to_radians().cos()
                 || in_plane_distance(&pass_reg, own_in_pass.center) > 40.0

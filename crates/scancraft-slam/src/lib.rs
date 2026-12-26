@@ -2798,6 +2798,18 @@ impl Tracker {
             if let (true, Some(why)) = (distinct.is_empty(), refused) {
                 self.last_fit.loss_reason = Some(why);
             }
+            if let Some(fence) = fence {
+                let looks: Vec<recovery::Look> = self
+                    .returns
+                    .located
+                    .iter()
+                    .enumerate()
+                    .map(|(i, p)| if i == 0 && !distinct.is_empty() { self.looks_known(&fit_source, target, &p.last, fence) } else { recovery::Look::Worse })
+                    .collect();
+                for (place, look) in self.returns.located.iter_mut().zip(looks) {
+                    place.note_look(look);
+                }
+            }
             if recovery::contended(&self.returns.located) {
                 // A fired pair verdict explains the loss better than the contention does: the
                 // stored views already say the sides look alike (point D, 2026-12-26).
@@ -2851,6 +2863,12 @@ impl Tracker {
                 if confirming.is_some() {
                     self.last_fit.loss_reason = Some("confirming");
                 }
+                confirming = None;
+            }
+            // Last, so that a reason that says more is kept.
+            if fence.is_some() && confirming.is_some() && !self.returns.located.first().is_some_and(recovery::Place::is_sure) {
+                let worse = self.returns.located.first().is_none_or(recovery::Place::worse);
+                self.last_fit.loss_reason = Some(if worse { "residual" } else { "confirming" });
                 confirming = None;
             }
             confirming = confirming
@@ -4762,7 +4780,8 @@ mod tests {
                 assert!(err < 0.8, "frame {k}: {err:.3} mm off the truth after the lock");
             }
         }
-        assert_eq!(locked_at, Some(1), "located on the first frame, confirmed by the second");
+        // No stored view shows quite the same surface: five frames in a row have to fit closely there.
+        assert_eq!(locked_at, Some(4), "located on the first frame, sure on the fifth");
         assert!(tracker.fused_points().len() >= fused);
     }
 

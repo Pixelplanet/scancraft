@@ -1298,6 +1298,31 @@ impl AlikeCheck {
     }
 }
 
+/// A stored view turned by less than this from a place, with the middle of what it shows less than
+/// that many millimetres away, shows the same surface.
+const SAME_VIEW: (f32, f32) = (6., 10.);
+/// At a place where a stored view shows the same surface, a frame may lie this much worse on the
+/// model than that view does, and this share less of it on known surface. On recorded passes the
+/// right place stays within 1.0 to 1.1 of the view, another side that looks alike lies at 1.3 to 1.5
+/// and shows 7 to 10 % more unknown surface, although both pass every other check (2026-12-26).
+const VIEW_RESIDUAL: f32 = 1.2;
+const VIEW_UNKNOWN: f32 = 0.05;
+/// Away from every stored view there is nothing to compare with: there a frame has to stay within
+/// this share of the residual that a place may have, for this many frames in a row.
+const AWAY_RESIDUAL: f32 = 0.75;
+const AWAY_FRAMES: usize = 5;
+
+/// Whether a frame looks at a place as the pass did there ([`Tracker::looks_known`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Look {
+    /// As the stored view beside it.
+    Same,
+    /// No stored view is near, but the frame lies closely on the model.
+    Close,
+    /// Worse than the pass itself: likely another side that looks alike.
+    Worse,
+}
+
 /// Angles a confirming frame is turned by about each model axis to ask whether it would fit just
 /// as well turned (point D, 2026-12-26): a quarter or half turn shows sides that look alike.
 pub(super) const TURN_SIDES_DEG: [f32; 3] = [90., 180., 270.];
@@ -1620,6 +1645,41 @@ fn jacobi_axes(mut a: [[f64; 3]; 3]) -> ([Vec3; 3], [f64; 3]) {
 }
 
 impl Tracker {
+    /// Continue Pass: whether `source` looks at `pose` as the pass did there. A pass that has not
+    /// gone round the part does not know whether a side it never saw looks like one that it knows, so
+    /// passing the gates does not tell the two apart; a side that only looks alike lies visibly
+    /// worse on the model than the view that was stored there.
+    pub(super) fn looks_known(&self, source: &[(Vec3, Vec3)], target: &PlaneTarget, pose: &Transform, fence: f32) -> Look {
+        let gate = self.config.gates_mm.last().copied().unwrap_or(1.);
+        let (known, rms) = point_to_plane::residual(source, target, pose, gate);
+        let middle = pose.transform_point3(source.iter().map(|(p, _)| *p).sum::<Vec3>() / source.len().max(1) as f32);
+        let away = |k: &Keyframe| {
+            let turn = k.pose.rotation.angle_between(pose.rotation).to_degrees() / SAME_VIEW.0;
+            turn.max(k.pose.transform_point3(k.centroid).distance(middle) / SAME_VIEW.1)
+        };
+        let view = self
+            .keyframes
+            .iter()
+            .filter(|k| k.keyframe && !k.discarded && !k.registration.is_empty())
+            .map(|k| (away(k), k))
+            .filter(|(d, _)| *d < 1.)
+            .min_by(|a, b| a.0.total_cmp(&b.0));
+        let Some((_, view)) = view else {
+            return if rms <= AWAY_RESIDUAL * fence { Look::Close } else { Look::Worse };
+        };
+        let points: Vec<(Vec3, Vec3)> = view.registration.iter().map(PackedPoint::unpack).collect();
+        let points = search_points(&points, SEARCH_FIT_POINTS);
+        let (view_known, view_rms) = point_to_plane::residual(&points, target, &view.pose, gate);
+        // The model of a short pass is little more than the view itself: what counts then is how the
+        // view fitted when it came.
+        let usual = if view_rms.is_finite() { view_rms } else { 0. }.max(if view.rmse_mm.is_finite() { view.rmse_mm } else { 0. });
+        if rms <= VIEW_RESIDUAL * usual && known >= view_known - VIEW_UNKNOWN {
+            Look::Same
+        } else {
+            Look::Worse
+        }
+    }
+
     /// Whether `source` fits the model just as well from a start turned about a model axis as at
     /// `pose` itself: the part looks the same from the turned side, or the surface does not
     /// constrain the pose, so the frame cannot be placed by its shape alone (point D, 2026-12-26).
@@ -1788,6 +1848,30 @@ pub(super) struct Place {
     pub frames: usize,
     /// Frames in a row in which it was clearly weaker than the best place, or not found.
     weak: usize,
+    /// Frames in a row in which it was the best place and the frame looked as the pass did there
+    /// ([`Tracker::looks_known`]).
+    sure: usize,
+    look: Look,
+}
+
+impl Place {
+    /// Continue Pass may go on here.
+    pub(super) fn is_sure(&self) -> bool {
+        match self.look {
+            Look::Same => self.sure >= 2,
+            Look::Close => self.sure >= AWAY_FRAMES,
+            Look::Worse => false,
+        }
+    }
+
+    pub(super) fn worse(&self) -> bool {
+        self.look == Look::Worse
+    }
+
+    pub(super) fn note_look(&mut self, look: Look) {
+        self.sure = if look == Look::Worse { 0 } else { self.sure + 1 };
+        self.look = look;
+    }
 }
 
 #[derive(Default)]
@@ -1970,6 +2054,8 @@ impl Tracker {
                     seen: now,
                     frames: 0,
                     weak: WEAK_FRAMES,
+                    sure: 0,
+                    look: Look::Worse,
                 },
             };
             place.last = pose;
@@ -2421,6 +2507,8 @@ mod tests {
             seen: 9000,
             frames: 1,
             weak: 0,
+            sure: 0,
+            look: Look::Worse,
         }];
         t.set_frame_context(1, 9050, false);
         assert!(t.returns.pending() && t.platter.is_some());
