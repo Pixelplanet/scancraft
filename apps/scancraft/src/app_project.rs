@@ -2549,12 +2549,18 @@ impl ScanCraftApp {
                     match saved {
                         Ok((report, note)) => JobResult::Saved { message: format!("{}{}", bundle_message(&passes, &report), note.unwrap_or_default()), path: target, name, store: Some(Store::bundle(work)) },
                         Err(e) => {
-                            // The originals never left staging; only the working folder's copies
-                            // go. If it cannot be removed it stays for the next recovery question.
+                            // Once the project file is written, this folder can hold the only copy
+                            // of a new scan. Keep it for recovery; only an incomplete folder (no
+                            // project file yet) may be removed. Dropping `work` releases its lock
+                            // but deliberately leaves a complete folder on disk.
                             let work_dir = work.dir().to_path_buf();
-                            let kept = match work.close() {
-                                Ok(()) => String::new(),
-                                Err(close) => format!(" · the working folder {} stays ({close})", work_dir.display()),
+                            let kept = if work.state().complete {
+                                format!(" · the project files stay in {}; nothing was deleted", work_dir.display())
+                            } else {
+                                match work.close() {
+                                    Ok(()) => String::new(),
+                                    Err(close) => format!(" · the working folder {} stays ({close})", work_dir.display()),
+                                }
                             };
                             JobResult::Failed(format!("Could not save the bundle: {e}{kept}"))
                         }

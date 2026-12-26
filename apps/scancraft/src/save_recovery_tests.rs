@@ -601,6 +601,37 @@ fn an_enumeration_error_keeps_the_saved_staging_folder() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// A first Save as Bundle writes the project into a fresh working folder before the ZIP is
+/// written. If the ZIP write fails, that folder may hold the only copy of the scan: it must stay
+/// and open, not be closed and removed as an incomplete working folder.
+#[test]
+fn a_failed_first_bundle_save_keeps_its_written_working_folder() {
+    let root = temp_dir("failed-first-bundle-keeps-work");
+    let mut app = app();
+    let work_root = root.join("work");
+    app.prefs.work_root = Some(work_root.clone());
+    add_fixed_pass(&mut app, 1, table_and_block(), Transform::default());
+    let bundle = root.join("A.scancraftz");
+    // The ZIP temporary file cannot be created. The folder save has already completed by then.
+    std::fs::create_dir_all(fsutil::tmp_path(&bundle)).unwrap();
+    app.save_project(bundle.clone());
+    finish_job(&mut app);
+    assert!(app.project.path.is_none(), "the obstructed bundle save succeeded: {}", app.status);
+    assert!(app.status.contains("project files stay"), "the failure does not say where the copy is: {}", app.status);
+    let folders: Vec<PathBuf> = std::fs::read_dir(&work_root)
+        .expect("the working-folder root stays")
+        .map(|entry| entry.expect("a working-folder entry").path())
+        .filter(|path| path.is_dir())
+        .collect();
+    assert_eq!(folders.len(), 1, "the written working folder was removed: {}", app.status);
+    let mut reopened = open_like_app(&folders[0]);
+    assert_eq!(reopened.passes.len(), 1, "the retained copy does not open: {}", reopened.status);
+    assert!(folders[0].join("pass-1/surface.ply").is_file(), "the retained pass has no surface");
+    reopened.shutdown();
+    release(&mut app);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// The stop matrix: every file operation of the save, hard links and without, for every
 /// scenario; after each stop the project is opened like the app does.
 #[test]
