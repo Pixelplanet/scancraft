@@ -692,6 +692,11 @@ Measured, before -> after:
   the 30-run review matrix and the 6 small/far runs are **byte-identical** between before
   (`ebaa9a97`, rebuilt for this comparison) and after — the fix changes nothing there. The
   flagged runs on these seeds are pre-existing and identical on both sides (see Targets).
+  A fresh `hard_passes` run (seed 6111, 247 passes) likewise changes exactly **one** pass —
+  `bracket long 600 drift 3` again: before, worst kept frame 2.00° / 8.9 mm -> 2.74° / 12.01 mm
+  and wrong 33.02 -> 0.19 %; after, -> 0.19° / 0.61 mm and wrong -> 0.0 %. The other 246
+  passes are bit-identical: 0 more wrong, 0 repairs lost, 0 p95 worse, 0 right-frame flags,
+  and the 4 far passes are the same pre-existing free ball / free cylinder refusals, 0 new.
 
 One wording consequence, stated plainly: on two fault-free small/far runs (`small good` seed
 34 and seed 2468, 100 frames at 380 mm, decision Unchanged) the summary drops the clause
@@ -711,6 +716,7 @@ The before/after numbers in one table ("before" = `ebaa9a97`, "after" = `7a2411b
 | small/far cases of finding 1 (seeds 8123, 9077, 31-35, 2468) | 18 | 0 numbers; 2 summary wordings | every frame bit-for-bit as stored, p95 identical (finding 1 untouched); 2 Unchanged summaries drop an untrue clause (above) |
 | fresh seeds 6111/7222/8333, review matrix | 30 | 0 cases | byte-identical before/after; pre-existing flagged runs identical on both sides (Targets below) |
 | fresh seeds 6111/7222/8333, small/far | 6 | 0 | byte-identical before/after; all bit-for-bit as stored |
+| fresh seed 6111, `hard_passes` | 247 passes | 1 pass (same family as the review's case) | `bracket long 600 drift 3`: worst kept frame before 2.00°/8.9 mm -> 2.74°/12.01 mm, after -> 0.19°/0.61 mm; wrong before 33.02 -> 0.19 %, after -> 0.0 %; other 246 passes bit-identical, 0 new far passes |
 
 ### Targets (run 2)
 
