@@ -1791,5 +1791,22 @@ Left open:
   other sides look alike; if the platter was turned by hand meanwhile, the return is 60-180 degrees
   off (box with a rib: 3 of 6 cases, measured 2026-12-26). It was so before the Continue work. The
   decision should come from the colour of the sides (branch `agent/colour-place`), not from the rate.
+- **The turned-frame check on an empty pair list refuses right places on platter scenes** (measured
+  2026-12-26, agent pool job j-20261226-134827-87b6, report section F). Running the check whenever the
+  stored-view pair list is empty (point 1 of that job, `2bd00012`) fixed the off-centre round part
+  (probe_round "platter off 25" arc 180: 26 of 32 wrong -> 0, all refused) and eliminated 94 wrong
+  locks in probe_continue for 11 right ones, but on the platter scenes of
+  `continue_pass_on_a_platter_in_numbers` it refuses right places at known sides where nothing wrong
+  was locked before: three things 28 -> 19 right, uneven 19 -> 11, box 8 -> 0, box off centre 13 -> 4,
+  jar + small box 2 -> 0 (wrong 0 in all those rows, before and after). Cause: on a flat platter a fit
+  turned about the vertical axis keeps its point-to-plane share, because the displaced object points
+  land on the platter, so `fits_turned` calls the frame "alike turned". Tried and measured inert (not
+  committed): requiring the turned fit to pass the visibility-conflict gate too — the platter
+  dominates the agree count, so the conflict fraction stays under the 0.08 limit and not one row of
+  probe_round / probe_continue / both number tables / the slam suite changed. Directions that may
+  separate the cases: judge the turned fit by its rmse against the candidate's own noise (a smooth
+  cylinder turned about its axis keeps the rmse, a prism or a displaced object adds a systematic
+  offset — compare in quadrature, `turned^2 <= cand^2 + tol^2`), or count the visibility conflict over
+  the non-platter surfels only.
 - **Memory while saving a long session.** All pictures of all passes are built in memory: 7.3 GB on a 15-pass
   session. Too much for an 8 GB computer; write them to disk one after the other.

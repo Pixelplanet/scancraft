@@ -265,3 +265,151 @@ session as in the app; right = within 10 mm and 3 degrees of the uninterrupted r
 wrong places; a part with two equal halves: 7) cannot be told apart by shape. Colour or markers can. The
 replays are all turntable passes in Hybrid HD: a handheld pass, or a scanner that stands further away than before and so
 measures with more noise, is not covered by them.
+
+## F. The independent review's seven points, measured (2026-12-26, agent pool job j-20261226-134827-87b6)
+
+Base `2bd8f064` (`agent/continue-fix2`), head `d92a1147`. All numbers are simulator numbers. The measuring
+programs are the review's own, wired in as `#[cfg(test)] mod continue_probes` (point 0, `912a01db`), every one
+`#[ignore]` with a doc line, run as
+`cargo test --release -p scancraft-slam --lib continue_probes::<name> -- --ignored --nocapture`.
+"Before" = the base code with the probes wired in, "after" = the head; the same binary layout and settings on
+both sides. Outputs kept outside the repo; the tables below are the comparison.
+
+### Point 1 (HIGH): a round part off the platter's centre went on at a wrong place — fixed (`2bd00012`), cost written down
+
+Root cause, confirmed on the base: the stored poses of a round part 25 mm off the centre slid over 12.3-14.3
+degrees (probe_round prints the span) — too little for the stored-view pair check (sides more than
+`SIDES_APART_DEG` = 45 apart), too much for the old single-view condition (under 10), so neither look-alike
+check ran and Continue locked wrong. Fix, as the review tried it: the turned-frame check now runs whenever the
+pair list is empty (the `alike_single_view` condition dropped in `needs_turned_check`, `alike_verdict` and the
+lock attempt; `AlikeCheck::single_view`, the atomic and `SINGLE_VIEW_DEG` removed). Committed test
+`continue_pass_refuses_a_round_part_off_the_platters_centre` (off-centre cylinder r 20/32 on a platter disc,
+arc 180, four sides, both turntable settings, two noises): fails on the base (locked wrong on frame 1,
+67.7 mm / 18.8 degrees off), passes now.
+
+`probe_round`, "platter off 25", arc 180 (right/wrong/none over 4 sides each):
+
+| row | before | after |
+| --- | --- | --- |
+| r20 tt=false noise 0.1 / 0.8 | 0/4/0, 0/3/1 | 0/0/4, 0/0/4 |
+| r20 tt=true noise 0.1 / 0.8 | 0/3/1, 0/2/2 | 0/0/4, 0/0/4 |
+| r32 tt=false noise 0.1 / 0.8 | 0/4/0, 0/4/0 | 0/0/4, 0/0/4 |
+| r32 tt=true noise 0.1 / 0.8 | 0/3/1, 0/3/1 | 0/0/4, 0/0/4 |
+
+26 of 32 wrong before, 0 of 32 after (every side refused: a smooth round part cannot be placed by shape
+alone). Over all 80 probe_round rows no row gained a wrong lock; two `ripple` rows went from 1 wrong to 0.
+
+Right places, before vs after, over the whole probe set:
+
+- `probe_fuzz` (seeds 0..60 by hand) and `probe_fuzz` with `PLATTER=1` (seeds 0..17): **identical row by row**
+  — hand: right 246, near 6, wrong 30, none 438; platter: right 7, near 5, wrong 3, none 189, both sides.
+- `probe_continue` (19 shapes x arcs 20,30,40,60,100,200 x 3 noises x 12 sides = 4104 side-cases): wrong
+  700 -> 606 (-94), right 512 -> 501 (-11), near 7 -> 7, none 2885 -> 2990. All 11 lost right places are on
+  known sides of the hex and oct prisms at arcs 20-40 (genuinely symmetric shapes: turned 45/60 degrees the
+  frame fits within the gate); unknown-side rights are unchanged (131 -> 131) and 20 rows reduced wrong locks.
+- `continue_pass_in_numbers`: wrong did not rise in any row (all, known 27/3/68 -> 26/2/70; jar, known
+  0/3/11 -> 0/2/12; vase, known 6/0/8 -> 5/0/9).
+- `continue_pass_on_a_platter_in_numbers`: wrong did not rise in any row either, but the known-side rows lose
+  right places where nothing wrong was locked before — **the cost of the fix, written down in open-issues
+  4.18**: three things 28/0/2 -> 19/0/11, uneven 19/0/11 -> 11/0/19, box 8/0/22 -> 0/0/30, box off centre
+  13/0/17 -> 4/0/26, jar + small box 2/0/28 -> 0/0/30 (each x both turntable settings where listed).
+
+Attribution (a binary built at `2bd00012`, point 1 only, run on the flagged rows): the widening itself causes
+every one of them; point 3 is excluded by code reading (`view_starts` is semantically identical before and
+after, and `locate_sweep_frames` is called only by the pipeline), point 4 by the same rows coming out
+identical on the point-1-only binary. Cause of the platter cost: on a flat platter a fit turned about the
+vertical axis keeps its point-to-plane share, because the displaced object points land on the platter, so
+`fits_turned` calls the frame "alike turned". A follow-up that also required the turned fit to pass the
+visibility-conflict gate was implemented, measured **inert** (not one row of probe_round, probe_continue, both
+number tables or the slam suite changed — the platter dominates the agree count, so the conflict fraction
+stays under the 0.08 limit) and reverted; directions that may separate the cases are listed in open-issues
+4.18. The owner's ranking (a wrong lock is the worst outcome, then a refusal of a right place) is satisfied in
+probe_continue and probe_fuzz, and not in the platter number table; that table is the open issue.
+
+### Point 2 (MEDIUM): right places refused when the frame is noisier than the pass — measured, left as is
+
+`looks_known` is not the blocker. Every row of `probe_noise` (4 scenes x 2 pass noises x 5 frame-noise factors
+x 7 known sides = 40 rows) is identical on the base, on the after code, and on `c5a550b2` — the code before
+the Continue work, where `looks_known` does not exist at all — including the refusal reasons
+(`{"residual": n}`). A diagnostic with the view comparison in `looks_known` disabled gave the same rows again.
+The refusals at frame-noise factor 1.7-3 come from the residual fence that already existed at `c5a550b2`
+(`refuses_place`'s `fit.rmse_mm > checks.max_rmse`, the stored fence x `RETURN_RESIDUAL`), not from the
+comparison with the stored view. Wrong locks: 0 in every row, before and after. Loosening `looks_known` would
+gain no right place here and would risk the wrong locks it removed in section E (79 -> 0 on the recorded
+passes), so the rule stays as it is. Separating a frame's own roughness from the fit residual (the review's
+suggestion) remains an option if a case appears where the fence, not the noise, refuses a right place.
+
+### Point 3 (LOW): `locate_sweep_frames` said half of what the search needs — fixed (`c7a47e5b`)
+
+One shared grouping (`spread_views` + `locate_sweep_frames_for`, `LOCATE_VIEWS_PER_FRAME` = 32 starts a frame)
+feeds the locating sweep and the recovery path, so the pipeline can no longer change the platter cut before all
+views were tried with it. Test `locate_sweep_frames_says_what_the_locating_search_needs` (96 starts; fails on
+the old 64-grouping).
+
+### Point 4 (LOW): a turned-check refusal stayed while the pose was near — fixed (`271a79bd`)
+
+`alike_turned` carries the locating attempt it ran on; the verdict is reused while the pose is near and fewer
+than `TURNED_REASK_FRAMES` = 5 frames have passed, and asked again after that (also for a refusal that came
+from a partly covered frame). Cost bounded: the existing bound test passes (re-ask frames measured 17 search
+fits against 5 on cached frames, limit 150). Test
+`continue_pass_asks_the_turned_check_again_after_five_frames` (fails with the rule off).
+
+### Point 5 (LOW): three rules had no test that fails without them — fixed (`d92a1147`)
+
+Each new test was seen failing with its rule switched off (temporary edits, reverted):
+
+- `continue_pass_locks_only_once_the_look_alike_check_has_finished`: a full-turn pass stores 361 views and the
+  pair check needs three frames; on the second frame a place is already confirming, and with the gate off that
+  frame locks (0.08 mm) before the check could have refused it.
+- `continue_pass_follows_a_place_an_independent_start_reached_once` (`Place::note_reached`): a turntable pass
+  continued while the platter turns on leaves the stored views behind; with the rule off the pass is never
+  placed in eight frames, with it the place reached once locks right on frame 6 (0.04 mm).
+- `continue_pass_residual_floor_admits_a_frame_no_rougher_than_its_own_noise` (`VIEW_RESIDUAL_MM` = 0.15 mm in
+  `looks_known`): a frame ten times noisier than the clean pass lies on the model at 0.089 mm — over
+  `VIEW_RESIDUAL` times the stored view's residual, under the floor — and must still look known; without the
+  floor the verdict is Worse.
+
+### Point 6 (LOW): the late-loss widening of the turntable crop — measured, not changed
+
+The line in question (`crates/scancraft-pipeline/src/turntable.rs`, the `lost >= 30` branch of the crop
+widening) uses `volume_drift_mm` — the per-frame displacement of the object region in the sensor frame,
+measured while tracking cleanly — where the old line used `step_drift_mm()` (commit `2cb3ff57`, on top of
+`5d982214`). Measured old line against new line on the 30 turntable-motion cases of `tools/eval/track.sh`
+(handheld cases excluded — the line lives in `TurntableFilter`; the two `color-nosupport-*` cases cannot run in
+this build, "cannot switch the turntable plane off", in both): **all 30 cases identical in every metric**
+(lost, lost_longest, bad frames, wrong-pose share, tracked share, coverage, worst rotation/translation,
+surface median/p95, points fused), including the ten cases with a loss longer than 30 frames (lost_longest
+77-170: color-held 125, color-table-26 133, color-table-fast 77, color-table-normal 142, color-uneven 170,
+feature-held 124, feature-held-fast 126, feature-table-fast 77, feature-table-normal 142, feature-uneven 170).
+The turntable loss tests of the pipeline suite, old line against new line (worktree at `d92a1147` with the
+one-line revert, everything else identical): every test binary identical in counts except `tests/pause.rs` — on
+the old line `a_platter_stopped_during_an_unpaused_loss_recovers` **fails** (the flat-cover case: after a half
+turn, a 5 s cover with the platter stopped and a flat 3500 mm cover depth, the pass never re-locates within the
+25 frames the test allows — "flat: stayed lost after 5 s stop: no_fit"), reproduced twice (once under load, once
+isolated); on the new line it passes, in the full suite and isolated. All other binaries identical (194 passed,
+24 ignored over 14 binaries on the new line; the old line runs the same counts everywhere else, the four
+binaries after the failing one re-run separately with `--no-fail-fast`: 12, 9, 3, 11 passed, all ok). So the
+change is **not worse anywhere measured; it is better in this one place** — the two drift measures widen the
+late-loss crop differently in this scenario and only the new one lets the flat-cover recovery find a fit. The
+change is left as it is, as the review asked. (The benchmark scenes evidently do not separate the two measures;
+this loss test does. A moving-scanner scan on the real scanner is the case that could separate them further.)
+
+### Point 7 (LOW): written down
+
+Open-issues 4.18, next to the Continue Pass entry: after a loss on the turntable a place that agrees with the
+platter's rate is taken although other sides look the same; if the platter was turned by hand meanwhile the
+return is 60-180 degrees off (box with a rib: 3 of 6). Pre-existing; to be decided by the colour of the sides
+(branch `agent/colour-place`), not by the rate. Documentation only (`9b97d64d`).
+
+### Tests run at the end state (`d92a1147`)
+
+- `cargo test --release -p scancraft-slam --lib -- --skip discovery`: **196 passed, 0 failed, 9 ignored**,
+  rc=0 (the ignored ones are the probes and the private-recording tests).
+- `cargo test --release -p scancraft-pipeline -- --skip discovery`: **194 passed, 0 failed, 24 ignored** over
+  14 test binaries, rc=0.
+- `cargo test --release -p scancraft continue -- --skip discovery` (the app's Continue tests): **26 passed,
+  0 failed, 1 ignored** (needs the private recordings), rc=0.
+- Point 6's old-line comparison runs are described in point 6 above; the before/after probe outputs are kept
+  outside the repo (several MB of tables).
+- All simulator numbers; no scanner and no Windows in this sandbox, so nothing here is a live-scanner or a
+  real-window check.
