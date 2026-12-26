@@ -15,7 +15,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use glam::{Mat4, Quat, Vec3};
 use scancraft_driver::mock::{MockDevice, MockMotion, MockObject, ObjectImage};
@@ -733,9 +733,17 @@ mod tests {
         finished
     }
 
+    /// The orbit scene of the tests below. Built once per test program and shared: six tests
+    /// used to ray-trace these same 40 frames each (`SimScene::new` pre-renders every frame),
+    /// which cost more than the runs themselves. The scene is read-only — its frames, config
+    /// and motion are only read, and its on-demand image cache is a Mutex — so the tests can
+    /// share one.
     fn orbit_scene() -> Arc<SimScene> {
-        let config = ScanConfig { turntable_mode: TurntableMode::HandheldFreeform, ..ScanConfig::default() };
-        SimScene::new("orbit", config, MockMotion { orbit_step_rad: 0.012, period_ms: 66, ..Default::default() }, 40)
+        static SCENE: OnceLock<Arc<SimScene>> = OnceLock::new();
+        Arc::clone(SCENE.get_or_init(|| {
+            let config = ScanConfig { turntable_mode: TurntableMode::HandheldFreeform, ..ScanConfig::default() };
+            SimScene::new("orbit", config, MockMotion { orbit_step_rad: 0.012, period_ms: 66, ..Default::default() }, 40)
+        }))
     }
 
     #[test]
