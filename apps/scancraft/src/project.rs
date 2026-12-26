@@ -2903,6 +2903,59 @@ mod tests {
     }
 
     #[test]
+    fn reopened_pass_locates_from_the_saved_jpeg_and_surface() {
+        use scancraft_color::{features::blob_texture, synthetic::TexturedPlane, RgbKeyframe};
+        let dir = std::env::temp_dir().join(format!("scancraft-print-{}", std::process::id()));
+        let camera = scancraft_core::ColorCamera {
+            width: 640, height: 512,
+            intrinsics: scancraft_core::PinholeIntrinsics { fx: 780., fy: 780., cx: 320., cy: 256. },
+            rotation: glam::Mat3::IDENTITY, translation: Vec3::ZERO, distortion: [0.; 5],
+        };
+        let plane = TexturedPlane { texture: blob_texture(512, 416, 5), distance_mm: 300., texels_per_mm: 2., depth_noise_mm: 0.1 };
+        let (rgb, depth) = plane.render(&Transform::default(), &camera,
+            scancraft_core::PinholeIntrinsics { fx: 390., fy: 390., cx: 160., cy: 128. }, (320, 256), 1);
+        let picture = RgbKeyframe::new(1, &rgb, rgb.camera.clone().unwrap(), Transform::default(), 1., 1).unwrap();
+        let cloud = depth.to_point_cloud(150., 450.);
+        let mut tracker = Tracker::new();
+        tracker.register_with(&cloud, Some(&depth), None);
+        let keyframes = tracker.keyframes().iter().map(Keyframe::to_data).collect();
+        let mut meta = PassMeta::new(ScanConfig::default(), None, PassStart::Moved);
+        meta.alignment = AlignState::Reference;
+        let project = StoredProject {
+            name: "Print".into(),
+            reference: Some(1),
+            next_pass_id: 2,
+            passes: vec![StoredPass {
+                id: 1,
+                name: "Pass 1".into(),
+                frames: 1,
+                visible: true,
+                meta,
+                keyframes,
+                surface: None,
+                edit: None,
+                rgb_keyframes: vec![picture],
+                mask: None,
+                markers: Vec::new(),
+            }],
+            merged: None,
+            merged_table_cut: None,
+            cleaned: None,
+            mesh: None,
+            settings: serde_json::json!({}),
+            notes: String::new(),
+        };
+        save(&dir, &project).unwrap();
+        let pass = rebuild(load(&dir).unwrap().passes.remove(0));
+        std::fs::remove_dir_all(&dir).unwrap();
+        let mut recorder = scancraft_color::ColorRecorder::default();
+        recorder.seed_places(pass.stored.rgb_keyframes);
+        let pose = recorder.find_place(&rgb, &cloud, &pass.tracker).expect("saved view");
+        assert!(pose.translation.length() < 3.);
+        assert!(recorder.keyframes().is_empty(), "old views must not be exported twice");
+    }
+
+    #[test]
     fn an_older_project_without_views_bin_still_loads_and_rebuilds() {
         let dir = std::env::temp_dir().join(format!("scancraft-app-no-views-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);

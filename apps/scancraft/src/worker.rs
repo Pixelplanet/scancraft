@@ -398,6 +398,8 @@ pub struct MarkerPlan {
     /// (`scancraft_slam::Tracker::begin_locating`). (Old Same Position sessions, replayed, arrive
     /// seeded and locate anyway.)
     pub locate: bool,
+    /// Earlier sessions, only for placing a continued pass.
+    pub pictures: Vec<scancraft_color::RgbKeyframe>,
     /// Continue Pass on a turntable: the pass's own platter region in the pass's frame
     /// (`PassMeta::turntable_region`).
     pub turntable_region: Option<scancraft_pipeline::TurntableRegion>,
@@ -704,6 +706,9 @@ pub async fn scan_worker_in(
         let Ok(mut t) = tracker.lock() else { return WorkerEndReason::Failed };
         t.report_fusion_frames(capture.is_some());
         if markers.locate && !map_capture {
+            if let Some(c) = &mut pipeline.color {
+                c.seed_places(markers.pictures);
+            }
             t.begin_locating();
         }
         pipeline.start_locating(&t);

@@ -607,6 +607,7 @@ pub(crate) fn replay_log(
     #[cfg(test)]
     let (mut decoded_with, mut tracked_with) = (Vec::new(), Vec::new());
     let mut pictures: Vec<scancraft_color::RgbKeyframe> = Vec::new();
+    let mut place_views = Vec::new();
     let mut markers: Vec<crate::project::PassMarker> = Vec::new();
     // For the progress: the bytes of every session's recording, read so far.
     let total_bytes: u64 = spans.iter().filter_map(|(m, _)| m.as_ref()).map(|(_, a, b)| b - a).sum();
@@ -880,6 +881,9 @@ pub(crate) fn replay_log(
         // A continued session first finds its place in the pass's model, as live (records from
         // before the fix of 2026-12-10 did not: replayed now, they show what the fix does).
         if s.is_some_and(|s| s.continued) {
+            if let Some(c) = &mut pipeline.color {
+                c.seed_places(place_views.clone());
+            }
             tracker.begin_locating();
         }
         pipeline.start_locating(&tracker);
@@ -1213,6 +1217,7 @@ pub(crate) fn replay_log(
             }
             other => return Err(format!("pass {id}: recorded stream format {other} is not known to this version")),
         }
+        place_views.extend_from_slice(pipeline.rgb_keyframes());
         if stopped {
             return Err(CANCELLED.into());
         }

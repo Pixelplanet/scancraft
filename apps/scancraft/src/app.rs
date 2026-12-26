@@ -3290,6 +3290,11 @@ impl ScanCraftApp {
                     self.locate_by_markers = marker_seed.is_some() && matches!(scan_config.tracking, scancraft_driver::TrackingMode::Marker | scancraft_driver::TrackingMode::GlobalMarker);
                     markers.seed = marker_seed;
                     markers.locate = verb == "Continuing";
+                    if markers.locate {
+                        if let Some(pass) = self.passes.iter().find(|pass| pass.id == id) {
+                            markers.pictures = pass.rgb_keyframes.clone();
+                        }
+                    }
                     markers.turntable_region = turntable_region;
                     let worker = worker::scan_worker_in(rx, tx, config, scan_config, tracker, self.paused_flag.clone(), Arc::clone(&self.live_ai), session.clone(), model_basis, markers);
                     // The worker may still log the frame it had queued after the stop wrote the
