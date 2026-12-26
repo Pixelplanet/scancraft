@@ -188,6 +188,8 @@ pub fn classify(rel: &str, raw_recordings: &[String]) -> Option<Item> {
         || name.ends_with(".lock")
         || name.contains(".lock.stale-")
         || name == crate::workdir::STATE_FILE
+        || name == crate::fsutil::SAVE_JOURNAL_FILE
+        || name == crate::fsutil::SAVE_DONE_FILE
         || name.ends_with(&format!(".{BUNDLE_EXTENSION}"))
         || matches!(name.as_str(), "thumbs.db" | "desktop.ini" | ".ds_store")
         || (top_level && (name == LEGACY_PROJECT_FILE || name == MANIFEST_ENTRY));
