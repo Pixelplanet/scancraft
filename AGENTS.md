@@ -109,6 +109,11 @@ rea xrefs <address> --binary "E:\Revopoint\Revo Scan 6\3DCamera.dll"
   runs `.github/workflows/windows.yml` on GitHub (workspace tests + zip and installer as workflow
   artifacts; free on standard runners for this public repo); a tag `v*` also publishes a GitHub
   release with them. Pushes to `dev` do not build on GitHub: test builds of `dev` run on the agent pool.
+- **Run only what a change can break:** `tools/test/run.sh changed` while working and before
+  pushing a task branch (it prints the choice and the expected minutes first; `--dry-run`
+  prints only the choice). `tools/test/run.sh full` is due before a merge into `dev`,
+  before a build for a user, and after a merge with conflicts; `tools/test/run.sh real`
+  runs the ignored tests on the published scans. Details: `tools/test/README.md`.
 - Analyze only software and hardware we own or are authorized to examine;
   purpose is interoperability and research (see REA's `DISCLAIMER.md`).
 - Record evidence (file offset, function address, capture frame number) for

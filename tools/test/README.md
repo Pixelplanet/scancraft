@@ -1,4 +1,4 @@
-# tools/test — test-suite timing helpers
+# tools/test — test-suite timing helpers and the selective test runner
 
 Helpers and raw data for measuring what the test suite costs, so that after a change only
 what the change can break has to run (see `docs/reports/2026-12-25-test-suite.md`).
@@ -79,3 +79,46 @@ no GNU-only tools beyond what Git Bash ships. Keep it LF (`.gitattributes` enfor
 that for `*.sh`); it strips `\r` from the program output, so CRLF-printing Windows
 binaries are handled. Quote paths — they can contain spaces. (Written for both;
 only Linux was available to test on, see the report's assumptions.)
+
+## run.sh — run only what a change can break
+
+`tools/test/run.sh` is the front end; `plan.py` does the choosing (pure Python, stdlib
+only — the same Python `tools/eval` needs). The map `test-map-2026-12-25.txt` is the
+reference list of tests (regenerate with `map_tests.py` after tests are added or
+removed); `run.sh` re-lists every program it builds and widens the choice when the map
+has drifted.
+
+- `run.sh changed [BASE] [--dry-run]` — the tests the files changed since BASE (default:
+  merge base with `origin/dev`, plus uncommitted and untracked files) can break. It
+  prints the choice and the expected minutes **before** anything runs. A touched library
+  crate runs all of its tests plus a core group of every dependent crate; a touched app
+  file runs the test modules that use it plus the app's core group. Shared files
+  (`Cargo.toml`, `Cargo.lock`, `build.rs`, `scancraft-core`, a file it does not know)
+  mean the full suite; only documents touched means nothing runs, and it says so. The
+  core group is every test with a saved time ≤ 1 s plus the fastest remaining test of
+  each top-level module and of each other program (≤ 10 s), so a behaviour fault in a
+  dependent crate is caught by a named test, not only by one smoke test per module.
+- `run.sh full [--part K/N] [--check]` — everything `.github/workflows/windows.yml`
+  runs. The parts are balanced by the measured times and together hold every test
+  exactly once (a self-check proves it against `cargo test -- --list`), so they can run
+  on different machines.
+- `run.sh real` — the ignored tests on the published scans: fetches the sets with
+  `tools/testdata/fetch.sh` and sets the variables they need (`SCANCRAFT_ALIGN_DATA`,
+  `SCANCRAFT_SCRAPER_DATA`; see `testdata/README.md`). A test that skips itself because
+  its data is missing counts as **NOT RUN**, never as passed.
+
+One line per group at the end (passed, failed, not run, seconds), the names of failed
+tests, and a real exit code; a test program that does not compile, crashes or is killed
+counts as failed. `--dry-run` prints only the choice. Rules honoured: always `--release`
+and `--skip discovery`; scancraft-splat is built alone with `-j 1`, everything else with
+`-j ${SCANCRAFT_TEST_JOBS:-4}`; test programs run one at a time (the
+scancraft-driver-revopoint programs and the app share a lock file in the temp folder).
+
+**When `changed` is enough:** while working, and before pushing a task branch.
+**When `full` is due:** before a merge into `dev`, before a build for a user, and after
+a merge with conflicts. **`real`** is due whenever the change touches alignment,
+tracking or capture code that the published scans exercise.
+
+The proof that `changed` is safe (30 faults injected one at a time, each caught by a
+named test and chosen by `changed`; 10 more after the core group was widened) is in
+`docs/reports/2026-12-25-test-suite.md`.
