@@ -2951,6 +2951,14 @@ impl ScanCraftApp {
                     return JobResult::Failed(e);
                 }
             };
+            // A folder recovered although its project was never marked written (the app ended
+            // between the save's record and that call) is marked now that the save is settled.
+            let mut work = work;
+            if !work.state().complete {
+                if let Err(e) = work.project_written() {
+                    return JobResult::Failed(format!("Could not recover {}: {e}", dir.display()));
+                }
+            }
             let missing = !work.bundle().exists();
             match read_opened(work.dir()) {
                 Ok(mut opened) => {
@@ -3038,8 +3046,8 @@ impl ScanCraftApp {
                     // the bundle file was changed meanwhile (that bundle holds the last save or a
                     // newer one). A bundle that is missing, cannot be reached or is older than
                     // the last save may have lost it: then the folder is the copy, asked about.
-                    S::Orphaned { changed, .. } if changed.is_empty() && now.is_none_or(|n| matches!(n, BundleNow::Same | BundleNow::Changed)) => discard_quietly(&l.dir),
-                    S::Closing => discard_quietly(&l.dir),
+                    S::Orphaned { changed, .. } if changed.is_empty() && now.is_none_or(|n| matches!(n, BundleNow::Same | BundleNow::Changed)) && !workdir::holds_save_data(&l.dir) => discard_quietly(&l.dir),
+                    S::Closing if !workdir::holds_save_data(&l.dir) => discard_quietly(&l.dir),
                     // Not a working folder (no state file): never touched.
                     S::Damaged(_) if !l.dir.join(workdir::STATE_FILE).is_file() => {}
                     _ => {
@@ -3081,11 +3089,22 @@ impl ScanCraftApp {
     /// Deletes the recordings of never-saved projects that a crash left.
     pub fn delete_orphan_captures(&mut self) {
         let list = std::mem::take(&mut self.orphan_captures);
-        let failed: Vec<String> = list.iter().filter_map(|(d, _)| std::fs::remove_dir_all(d).err().map(|e| format!("{} ({e})", d.display()))).collect();
-        if failed.is_empty() {
-            self.say(Tone::Normal, format!("Deleted {} unsaved recording folder{}", list.len(), if list.len() == 1 { "" } else { "s" }));
-        } else {
+        let failed: Vec<String> = list
+            .iter()
+            .filter(|(d, _)| !scancraft_io::workdir::holds_save_data(d))
+            .filter_map(|(d, _)| std::fs::remove_dir_all(d).err().map(|e| format!("{} ({e})", d.display())))
+            .collect();
+        let kept = list.iter().filter(|(d, _)| scancraft_io::workdir::holds_save_data(d)).count();
+        let deleted = list.len() - kept;
+        if !failed.is_empty() {
             self.say(Tone::Error, format!("Could not delete {}", failed.join(", ")));
+        } else if kept > 0 {
+            self.say(
+                Tone::Warning,
+                format!("Deleted {deleted}; {kept} kept: {} a save that was interrupted", if kept == 1 { "it holds" } else { "they hold" }),
+            );
+        } else {
+            self.say(Tone::Normal, format!("Deleted {deleted} unsaved recording folder{}", if deleted == 1 { "" } else { "s" }));
         }
     }
 

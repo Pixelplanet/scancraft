@@ -6455,6 +6455,12 @@ pub(crate) fn write_capture_files_now(capture: &crate::capture::SharedCapture, i
 /// Removes a closed tab's staging folder (raw streams of a project that was never saved).
 pub(crate) fn remove_staging(dir: Option<std::path::PathBuf>) {
     if let Some(dir) = dir {
+        // Never a folder that may hold data of a save that was interrupted (the user can choose
+        // any folder as a save target, this one included).
+        if scancraft_io::workdir::holds_save_data(&dir) {
+            log::warn!("not removing {}: it holds a save that was interrupted", dir.display());
+            return;
+        }
         if let Err(e) = std::fs::remove_dir_all(&dir) {
             log::warn!("could not remove {}: {e}", dir.display());
         }

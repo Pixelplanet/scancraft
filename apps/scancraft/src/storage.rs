@@ -264,7 +264,11 @@ pub fn occupied(target: &Path) -> Option<String> {
     let has_file = files::project_files_in(target).is_ok_and(|f| !f.is_empty()) || target.join(files::LEGACY_PROJECT_FILE).is_file();
     let has_files = |p: PathBuf| std::fs::read_dir(p).is_ok_and(|d| d.flatten().any(|f| f.path().is_file()));
     let has_pass = || std::fs::read_dir(target).is_ok_and(|d| d.flatten().any(|e| e.file_name().to_string_lossy().strip_prefix("pass-").is_some_and(|n| n.parse::<u32>().is_ok()) && has_files(e.path())));
-    (has_file || has_pass()).then(|| format!("{} holds the data of another project.", target.display()))
+    // A folder whose first save was recorded but not swapped in yet has no project file and no
+    // pass folders of its own (they are still inside the save folder): it still holds another
+    // project's data, so a save into it asks first and Save Anyway moves it aside.
+    let has_save = scancraft_io::fsutil::save_record_may_exist(target);
+    (has_file || has_pass() || has_save).then(|| format!("{} holds the data of another project.", target.display()))
 }
 
 /// `Documents/ScanCraft`, where exports and projects go unless a folder is given.
@@ -555,6 +559,30 @@ mod tests {
         std::fs::write(&bundle, b"zip").unwrap();
         assert!(occupied(&bundle).is_some());
         assert_eq!(free_sibling(&bundle), dir.join("Part (2).scancraftz"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Point 6: a folder whose first save was recorded but not swapped in yet has no project file
+    /// and no pass folders of its own — it still counts as another project, so a save into it asks
+    /// first and Save Anyway moves it aside.
+    #[test]
+    fn a_folder_with_a_recorded_but_not_swapped_first_save_counts_as_taken() {
+        let dir = temp("occupied-save");
+        let folder = dir.join("Part");
+        std::fs::create_dir_all(&folder).unwrap();
+        assert_eq!(occupied(&folder), None);
+        // A first save interrupted after its record, before the project file was swapped in.
+        scancraft_io::fsutil::block_replacing(Some(&folder.join("Part.scancraft")));
+        let saved = scancraft_io::fsutil::save_set(&folder, || Ok("Part.scancraft".to_string()), || {
+            scancraft_io::fsutil::atomic_write(&folder.join("Part.scancraft"), b"{}").map_err(|e| e.to_string())
+        });
+        scancraft_io::fsutil::block_replacing(None);
+        assert!(saved.is_err(), "the held project file stops the swap");
+        assert!(!folder.join("Part.scancraft").exists(), "no project file is in place");
+        assert!(!folder.join("pass-1").exists(), "no pass folders outside the save folder");
+        assert!(occupied(&folder).is_some(), "a recorded first save holds another project's data");
+        assert!(occupied(&folder).unwrap().contains("another project"));
+        assert_ne!(free_sibling(&folder), folder, "the free-name proposal skips it");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

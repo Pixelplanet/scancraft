@@ -37,6 +37,15 @@ const STATE_FORMAT: u32 = 1;
 /// Suffix of a working folder being removed.
 const CLOSING_SUFFIX: &str = ".closing";
 
+/// Whether the folder holds data of a save that was interrupted: a save folder whose record is
+/// not confirmed absent (valid, unreadable, damaged or of a newer format). Such a folder is never
+/// removed automatically and is offered for recovery instead, which settles the save first. A
+/// save folder that was already set aside (`unfinished-save-*`) does not block: the settle told
+/// the user what it holds and keeping or deleting it is their decision.
+pub fn holds_save_data(dir: &Path) -> bool {
+    fsutil::save_record_may_exist(dir)
+}
+
 /// `<local app data>/ScanCraft/work`.
 pub fn default_root() -> PathBuf {
     fsutil::local_data_dir().join("ScanCraft").join("work")
@@ -214,7 +223,10 @@ fn create_unique(root: &Path, stem: &str) -> Result<PathBuf, IoError> {
 }
 
 /// An opened bundle's working folder. Dropping it without [`WorkFolder::close`] keeps the folder
-/// (the next start lists it as a leftover) and releases the bundle's lock.
+/// (the next start lists it as a leftover) and releases the bundle's lock. While it exists it
+/// marks its folder in the process registry of held project locks ([`lock::mark_lock_held`]):
+/// a save into it runs under the bundle's lock, and a settle there must know that a save record
+/// of another host is over.
 #[derive(Debug)]
 pub struct WorkFolder {
     dir: PathBuf,
@@ -223,6 +235,11 @@ pub struct WorkFolder {
 }
 
 impl WorkFolder {
+    /// Puts a finished folder together and marks it as a project this process holds the lock for.
+    fn marked(dir: PathBuf, state: WorkState, lock: LockFile) -> WorkFolder {
+        lock::mark_lock_held(&dir);
+        WorkFolder { dir, state, lock }
+    }
     /// Opens `bundle` into a new working folder under `root`: locks the bundle, checks the
     /// project file (a newer or broken one is refused before anything is unpacked), checks the
     /// drive of `root` has room for the unpacked files, and unpacks everything. On failure
@@ -279,7 +296,7 @@ impl WorkFolder {
             let _ = fs::remove_dir_all(&dir);
             return Err(e);
         }
-        Ok(WorkFolder { dir, state, lock })
+        Ok(WorkFolder::marked(dir, state, lock))
     }
 
     /// A new, empty working folder under `root` for a bundle that does not exist yet (*Save as
@@ -315,7 +332,7 @@ impl WorkFolder {
                 let _ = fs::remove_dir_all(&dir);
                 return Err(e);
             }
-            Ok(WorkFolder { dir, state, lock })
+            Ok(WorkFolder::marked(dir, state, lock))
         })();
         if result.is_err() {
             // The save did not happen (the lock is let go with the closure): the folders it
@@ -327,22 +344,28 @@ impl WorkFolder {
 
     /// Takes over a leftover working folder (its owner ended without closing it): takes the
     /// bundle's lock (refused while another running app holds it) and becomes its owner. Refused
-    /// for a folder still in use and for one whose unpacking did not finish.
+    /// for a folder still in use, for one whose unpacking did not finish, and for one being
+    /// removed — unless it holds data of a save that was interrupted ([`holds_save_data`]): that
+    /// folder may hold the only copy of the work and is offered for recovery, which settles the
+    /// save first and then marks the folder as written.
     pub fn recover(dir: &Path) -> Result<WorkFolder, IoError> {
         let mut state = read_state(dir)?;
         if !state.owner.is_this_process() && state.owner.liveness() != Liveness::Dead {
             return Err(IoError::Locked { path: dir.to_path_buf(), owner: Some(Box::new(state.owner.clone())) });
         }
-        if state.closing {
+        let save_data = holds_save_data(dir);
+        if state.closing && !save_data {
             return Err(IoError::Unsupported(format!("{}: it was being removed when ScanCraft ended; discard it", dir.display())));
         }
-        if !state.complete {
+        if !state.complete && !save_data {
             return Err(IoError::Unsupported(format!("{}: unpacking stopped part-way, so it holds no changes; discard it and open the bundle again", dir.display())));
         }
         let lock = LockFile::lock_project(&state.bundle)?;
         state.owner = lock.owner().clone();
+        // A folder recovered although it was being removed is not being removed any more.
+        state.closing = false;
         write_state(dir, &state)?;
-        Ok(WorkFolder { dir: dir.to_path_buf(), state, lock })
+        Ok(WorkFolder::marked(dir.to_path_buf(), state, lock))
     }
 
     /// For a folder made by [`WorkFolder::create`]: the app has written the whole project into
@@ -498,6 +521,12 @@ impl WorkFolder {
     }
 }
 
+impl Drop for WorkFolder {
+    fn drop(&mut self) {
+        lock::unmark_lock_held(&self.dir);
+    }
+}
+
 /// A bundle unpacked only to be read (Add Project of a bundle, Open Read-Only): no lock is taken,
 /// so it also works while the bundle is open elsewhere, and nothing is ever written back. The
 /// folder is removed when this is dropped. Its state file marks it as being removed from the
@@ -632,6 +661,14 @@ pub fn remove_copies(copied: &[PathBuf]) {
 /// stops part-way still has its state, and the next start finishes it
 /// ([`LeftoverStatus::Closing`]).
 fn remove_working_folder(dir: &Path) -> Result<(), IoError> {
+    // A folder that may hold data of a save that was interrupted is never removed here: the save
+    // is finished on recovery (or on the next save) first.
+    if holds_save_data(dir) {
+        return Err(IoError::Unsupported(format!(
+            "{} holds a save that was interrupted; open or save the project so the save is finished, then remove the folder",
+            dir.display()
+        )));
+    }
     let mut closing = dir.as_os_str().to_os_string();
     closing.push(CLOSING_SUFFIX);
     let closing = PathBuf::from(closing);
@@ -709,7 +746,7 @@ pub fn leftovers(root: &Path) -> Vec<Leftover> {
         .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
         .map(|e| {
             let dir = e.path();
-            if dir.to_string_lossy().ends_with(CLOSING_SUFFIX) {
+            if dir.to_string_lossy().ends_with(CLOSING_SUFFIX) && !holds_save_data(&dir) {
                 return Leftover { dir, state: None, status: LeftoverStatus::Closing };
             }
             let state = match read_state(&dir) {
@@ -718,6 +755,13 @@ pub fn leftovers(root: &Path) -> Vec<Leftover> {
             };
             let status = if state.owner.is_this_process() || state.owner.liveness() != Liveness::Dead {
                 LeftoverStatus::InUse(state.owner.clone())
+            } else if holds_save_data(&dir) {
+                // A save was recorded here (or its record cannot be read) and the app ended
+                // before the save was finished: the folder may hold the only copy of the work.
+                // Offered for recovery, which settles the save first — never auto-discarded and
+                // never counted as incomplete.
+                let changed = changed_files(&dir, &state.entries).unwrap_or_else(|e| vec![format!("(cannot be checked: {e})")]);
+                LeftoverStatus::Orphaned { changed, bundle_changed: state.bundle_changed() }
             } else if state.closing {
                 LeftoverStatus::Closing
             } else if !state.complete {
@@ -733,9 +777,16 @@ pub fn leftovers(root: &Path) -> Vec<Leftover> {
     out
 }
 
-/// Removes a leftover working folder. Refused for one in use, and for a folder that is not a
+/// Removes a leftover working folder. Refused for one in use, for one that holds data of a save
+/// that was interrupted ([`holds_save_data`]: recover it first), and for a folder that is not a
 /// working folder (no state file, not a stopped removal).
 pub fn discard(dir: &Path) -> Result<(), IoError> {
+    if holds_save_data(dir) {
+        return Err(IoError::Unsupported(format!(
+            "{} holds a save that was interrupted; recover it first, then discard it",
+            dir.display()
+        )));
+    }
     if dir.to_string_lossy().ends_with(CLOSING_SUFFIX) {
         fs::remove_dir_all(dir)?;
         return Ok(());
@@ -1213,6 +1264,77 @@ mod tests {
         remove_created_folders(&[full.clone(), dir.join("full")]);
         assert!(!full.exists(), "the empty inner folder goes");
         assert!(dir.join("full").join("file.txt").is_file(), "a non-empty folder and its content stay");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Writes a first save into `wd` that is recorded but stopped before the project file is
+    /// swapped in (another program holds it): the folder holds a record and the staged file.
+    fn interrupted_first_save(wd: &Path) {
+        fsutil::block_replacing(Some(&wd.join("Part.scancraft")));
+        let saved = fsutil::save_set(wd, || Ok("Part.scancraft".to_string()), || {
+            fsutil::atomic_write(&wd.join("Part.scancraft"), b"{ \"name\": \"Part\" }").map_err(|e| e.to_string())
+        });
+        fsutil::block_replacing(None);
+        assert!(saved.is_err(), "the held project file stops the swap");
+        assert!(fsutil::save_record_may_exist(wd), "the record stays");
+        assert!(!wd.join("Part.scancraft").exists(), "the project file is not in place");
+    }
+
+    /// Point 7: the app ends between a save's record and `project_written` (a new bundle's first
+    /// save). The folder holds a complete recorded save but its state says incomplete: it must be
+    /// offered for recovery (which settles the save first and then marks it written), never
+    /// counted as incomplete or discarded.
+    #[test]
+    fn a_crash_between_the_save_record_and_project_written_is_recovered() {
+        let dir = temp("record-before-written");
+        let root = dir.join("root");
+        let dest = dir.join("New part.scancraftz");
+        let work = WorkFolder::create(&dest, &root).unwrap();
+        let wd = work.dir().to_path_buf();
+        interrupted_first_save(&wd);
+        assert!(!work.state().complete);
+        // The app ends here, without closing: the folder is a leftover of a dead owner.
+        let wd = orphan(work);
+        let found = leftovers(&root);
+        assert!(matches!(found[0].status, LeftoverStatus::Orphaned { .. }), "offered for recovery, not incomplete: {:?}", found[0].status);
+        // Discarding it is refused: it may hold the only copy of the work.
+        assert!(discard(&wd).is_err(), "never discarded while a save record is inside");
+        assert!(wd.exists());
+        // Recovering takes the folder; closing it now would delete the recorded save: refused.
+        let work = WorkFolder::recover(&wd).unwrap();
+        assert!(work.close().is_err(), "a folder with a recorded save is not removed");
+        assert!(wd.exists(), "the folder stays after the refused close");
+        // Recovering again: the save is settled first, then the folder is marked as written.
+        let mut work = WorkFolder::recover(&wd).unwrap();
+        let settled = fsutil::settle_save_folders(work.dir());
+        assert!(settled.refused.is_none(), "{:?}", settled.refused);
+        assert_eq!(fs::read(wd.join("Part.scancraft")).unwrap(), b"{ \"name\": \"Part\" }", "the settled save put the project file in place");
+        work.project_written().unwrap();
+        assert!(work.state().complete);
+        work.close().unwrap();
+        assert!(!wd.exists() && leftovers(&root).is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Point 7: a stopped removal (the folder is marked closing) that still holds a save record is
+    /// offered for recovery, not removed at the next start; recovering clears the closing mark.
+    #[test]
+    fn a_stopped_removal_with_save_data_is_offered_for_recovery() {
+        let dir = temp("closing-save-data");
+        let root = dir.join("root");
+        let dest = dir.join("New part.scancraftz");
+        let work = WorkFolder::create(&dest, &root).unwrap();
+        let wd = work.dir().to_path_buf();
+        interrupted_first_save(&wd);
+        let wd = orphan(work);
+        let mut state = read_state(&wd).unwrap();
+        state.closing = true;
+        write_state(&wd, &state).unwrap();
+        assert!(matches!(leftovers(&root)[0].status, LeftoverStatus::Orphaned { .. }), "{:?}", leftovers(&root)[0].status);
+        assert!(discard(&wd).is_err(), "not removed while a save record is inside");
+        let work = WorkFolder::recover(&wd).unwrap();
+        assert!(!work.state().closing, "recovered: not being removed any more");
+        drop(work);
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -713,9 +713,10 @@ fn two_interrupted_saves_in_a_row_stay_one_whole_version() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// A save folder whose record names a program that may still be running stops everything: the
-/// open and the save refuse with one plain sentence and touch nothing; the read-only open refuses
-/// too. Once the owner is known dead, the open finishes the swap.
+/// A save folder whose record names a program on another computer that may still be running: a
+/// save that holds no lock and the read-only open (while the lock file still names that owner)
+/// refuse with one plain sentence and touch nothing. The open that holds the project's lock knows
+/// a save of another host is over (a save always runs under the lock) and finishes the swap.
 #[test]
 fn a_record_of_a_maybe_running_program_is_not_touched() {
     if std::env::var("SCANCRAFT_SAVE_RECOVERY_CHILD").is_ok() {
@@ -751,23 +752,35 @@ fn a_record_of_a_maybe_running_program_is_not_touched() {
     })
     .unwrap();
     std::fs::write(&record_path, serde_json::to_vec(&record).unwrap()).unwrap();
-    // The open refuses, touches nothing.
+    // A save without the project's lock (the library path): the remote owner may still be running;
+    // the save refuses and touches nothing.
     let before = snapshot(&target);
-    let mut app = open_like_app(&target);
-    assert!(app.passes.is_empty(), "the open of a maybe-running save must refuse: {}", app.status);
+    let refused = app_style_save(&target, &b_project("overwrite"), None);
+    assert!(refused.is_err(), "a save without the lock beside a maybe-running one must refuse");
+    assert_eq!(snapshot(&target), before, "the refused save touched nothing");
+    // The read-only open (which holds no lock) refuses while the project's lock file still names
+    // that very owner.
+    let owner = scancraft_io::lock::Owner {
+        app: "ScanCraft 0.3.0".into(),
+        pid: 4242,
+        host: "other-pc".into(),
+        process_started_ms: None,
+        since: 0,
+        token: "foreign".into(),
+    };
+    std::fs::write(target.join(".scancraft.lock"), serde_json::to_vec_pretty(&owner).unwrap()).unwrap();
+    let before_ro = snapshot(&target);
+    let mut app = open_read_only_like_app(&target);
+    assert!(app.passes.is_empty(), "the read-only open of a maybe-running save must refuse: {}", app.status);
     assert!(app.status.contains("may still be saving"), "the refusal says why: {}", app.status);
     app.shutdown();
-    assert_eq!(snapshot(&target), before, "the refused open touched nothing");
-    // The save refuses too, touches nothing.
-    let refused = app_style_save(&target, &b_project("overwrite"), None);
-    assert!(refused.is_err(), "a save beside a maybe-running one must refuse");
-    assert_eq!(snapshot(&target), before, "the refused save touched nothing");
-    // Once the owner is known dead (this process's own record again), the open finishes the swap.
-    let mut record: serde_json::Value = serde_json::from_slice(&std::fs::read(&record_path).unwrap()).unwrap();
-    record["owner"] = serde_json::to_value(scancraft_io::lock::Owner::this_process()).unwrap();
-    std::fs::write(&record_path, serde_json::to_vec(&record).unwrap()).unwrap();
+    assert_eq!(snapshot(&target), before_ro, "the refused read-only open touched nothing");
+    // The other computer ends and lets go of its lock. The open takes the project's lock now, and
+    // whoever holds it knows that a save of another host is over (a save always runs under the
+    // lock): the open finishes the swap and shows the new version whole.
+    std::fs::remove_file(target.join(".scancraft.lock")).unwrap();
     let whole = candidates("overwrite", &refs, false);
-    check_open_then_clean_save(&root.join("case"), "overwrite", &ignore, "owner dead again", &whole, &b_project("overwrite"), &refs.b);
+    check_open_then_clean_save(&root.join("case"), "overwrite", &ignore, "lock held: the remote save is over", &whole, &b_project("overwrite"), &refs.b);
     let _ = std::fs::remove_dir_all(&root);
 }
 
