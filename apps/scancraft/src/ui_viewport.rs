@@ -2220,6 +2220,11 @@ pub(crate) fn tracking_pill_locating(status: Option<&scancraft_slam::TrackingSta
     use scancraft_slam::TrackingState;
     let markers = matches!(config.tracking, TrackingMode::Marker | TrackingMode::GlobalMarker);
     let status = status?;
+    // Review finding 8 (brief point 6): a joint pass waiting for its first colour picture says
+    // so — until now nothing read `no_colour_picture` and the user only saw "tracking lost".
+    if status.no_colour_picture {
+        return Some((Tone::Warning, "No colour picture · waiting for the colour stream"));
+    }
     match status.state {
         // Continue Pass: nothing is fused until the scanner has found its place.
         TrackingState::Lost | TrackingState::Idle if status.locating && locate_by_markers => Some((Tone::Warning, LOCATING_MARKERS)),
@@ -2395,6 +2400,12 @@ mod tests {
         }
         let located = TrackingStatus { locating: false, ..status(TrackingState::Tracking) };
         assert_eq!(tracking_pill(Some(&located), &full), None);
+        // Review finding 8: a pass waiting for its first colour picture says so, not "lost".
+        let no_colour = TrackingStatus { locating: false, no_colour_picture: true, ..status(TrackingState::Lost) };
+        assert_eq!(
+            tracking_pill(Some(&no_colour), &full),
+            Some((Tone::Warning, "No colour picture · waiting for the colour stream"))
+        );
     }
 
     #[test]

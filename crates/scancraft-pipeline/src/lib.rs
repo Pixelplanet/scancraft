@@ -420,6 +420,11 @@ pub trait PoseEstimator: Send {
     fn colour_constraints(&self) -> Option<scancraft_slam::ColourConstraints> {
         None
     }
+    /// While the joint fit is armed on a capture-volume pass (the turntable volume wait,
+    /// review finding 9 / brief point 6), the colour matches must keep flowing to it: the
+    /// colour estimator exports them only while no volume exists, so without this the wait
+    /// would run the joint fit on stale or no colour. Default: ignored.
+    fn set_joint_export_with_volume(&mut self, _on: bool) {}
     /// Stored colour keyframes from a pass opened from disk (review finding 7, brief point 5):
     /// the estimator builds tracking keyframes from them at the first colour picture whose
     /// camera and picture size still match theirs. Default: ignored.
@@ -1185,6 +1190,12 @@ impl PassPipeline {
         let hint = self.pose.as_mut().filter(|_| !withheld).and_then(|p| {
             p.set_turntable_region(region.as_ref());
             p.set_turntable_volume(self.depth.turntable_object_volume());
+            // Review finding 9 (brief point 6): while the turntable volume wait keeps the joint
+            // fit armed on a capture-volume pass, the colour matches must keep flowing to it —
+            // the estimator exports them only while no volume exists, so without this the wait
+            // would run the joint fit on stale or no colour. The wait is armed where the volume
+            // appears (above), before this estimate, so even that frame exports fresh matches.
+            p.set_joint_export_with_volume(self.colour_geometry.joint && tracker.joint_volume_wait());
             p.set_foreseen(self.colour_geometry.joint.then(|| tracker.foreseen_after_gap(frame.timestamp_ms)).flatten());
             p.set_led(self.colour_geometry.joint.then(|| tracker.led_after_loss(frame.timestamp_ms)).flatten());
             let pose_prepared = prepared.as_mut().and_then(|pf| pf.pose.take());

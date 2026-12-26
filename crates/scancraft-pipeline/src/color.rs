@@ -126,6 +126,10 @@ pub struct ColorPoseEstimator {
     last_constraints: Option<ColourConstraints>,
     /// Export the matches at all (the pipeline arms this when the joint stage is on).
     joint_export: bool,
+    /// Export the matches on a capture-volume pass too (the pipeline arms this while the
+    /// joint fit is armed there — the turntable volume wait, review finding 9): without the
+    /// matches the wait would run the joint fit on stale or no colour.
+    joint_export_with_volume: bool,
     /// Stored colour keyframes from a pass opened from disk, waiting for the first colour
     /// picture to check their camera and picture size against (review finding 7, brief point 5).
     pending_stored: Vec<scancraft_color::StoredColourKeyframe>,
@@ -157,6 +161,7 @@ impl ColorPoseEstimator {
             last_record: None,
             last_constraints: None,
             joint_export: false,
+            joint_export_with_volume: false,
             pending_stored: Vec::new(),
             joint_decided: None,
         }
@@ -249,8 +254,11 @@ impl PoseEstimator for ColorPoseEstimator {
         });
         // Stage S3 (brief item 1): the frame's matches reach the joint fit with or without a
         // pose, as long as there are >= 8 of them. Not on a capture-volume pass (the joint
-        // fit is not armed there either - review F4 scoping).
-        if self.joint_export && self.volume.is_none() {
+        // fit is not armed there either - review F4 scoping), EXCEPT while the pipeline says
+        // the joint fit is armed on the volume pass after all (the turntable volume wait,
+        // review finding 9 / brief point 6): there the matches must flow, or the wait runs
+        // the joint fit on stale or no colour.
+        if self.joint_export && (self.volume.is_none() || self.joint_export_with_volume) {
             self.last_constraints = self.tracker.last_constraints();
         }
         let pose = pose?;
@@ -312,6 +320,10 @@ impl PoseEstimator for ColorPoseEstimator {
 
     fn set_joint_decided(&mut self, decided: Option<bool>) {
         self.joint_decided = decided;
+    }
+
+    fn set_joint_export_with_volume(&mut self, on: bool) {
+        self.joint_export_with_volume = on;
     }
 
     fn set_stored_colour_keyframes(&mut self, keyframes: Vec<scancraft_color::StoredColourKeyframe>) {
