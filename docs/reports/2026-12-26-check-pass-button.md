@@ -60,11 +60,63 @@
 
 ## Tests
 
-<!-- TEST RESULTS -->
+All on the simulator (handheld Feature pass, 70 stored frames, `MockMotion` period 40 ms), in
+`apps/scancraft/src/check_pass_tests.rs` (10 tests) plus the script-gate test in `dev.rs`; each
+fault construction was verified against the simulator's truth (`MockDevice::scan_truth`).
+
+| Test | What it shows |
+| --- | --- |
+| `check_repairs_a_turned_group_and_undo_and_redo_are_bit_for_bit` | The last third turned 6° (worst 41.74 mm / 6.01° against the truth; the live pass itself 0.11 mm / 0.02°). The check moves 69 frames (median 0.01 mm, largest 2.30 mm at the frame centroids), sets none aside; after Use the Result the worst error is **0.09 mm / 0.01°**. One undo step named "Check Pass"; Undo and Redo give the old and new pass back bit for bit (frames, surface, poses, flags, pictures, record); set-aside frames are marked discarded |
+| `checked_pass_survives_save_reopen_bundle_continue_and_track_again` | After Use: save, close, reopen — frames, surface and state bit for bit, the `checked_pass` field in the project JSON; the same as a `.scancraftz` bundle. Continue Pass: 20 new rows, 18 tracked, **0 lost**. Track Again afterwards: its frame link lands **0.06 mm / 0.01°** from where the checked pass is (the log still holds the wrong poses; the link compares against the poses the pass holds now) |
+| `frame_link_uses_the_poses_the_pass_holds_now` | Unit test of the link: with the pass's current poses the link is identity; without them it is the log's 6° turn (fails without the override) |
+| `a_good_pass_is_left_bit_for_bit_and_the_card_says_so` | A good pass: Unchanged, `found_good()`, the card says "The pass was found good: nothing to change" with only Close, blocks nothing, and the pass is bit for bit as it was |
+| `a_pass_that_cannot_be_judged_says_so` | Every fifth frame kept, each turned its own way (too little shared shape): the library refuses — "Too few frames fit together to check the scan…" — `judged()` false, the card says "The pass could not be judged", never "good", nothing changed bit for bit |
+| `a_partly_judged_pass_says_so_and_not_good` | Half the pass turned 180°: the turned frames fit their own neighbours but could not be checked against the rest — `judged()` true, `found_good()` false, `partly_judged()` true, the card says "The pass was only partly checked: nothing changed" |
+| `reject_and_cancel_leave_the_pass_bit_for_bit` | Reject drops the waiting result; Cancel (also deterministically pre-cancelled in the library) leaves the pass bit for bit |
+| `a_waiting_result_blocks_what_track_agains_blocks` | A waiting changed result blocks edit, tools, proposals, Continue Pass, frame edits and capture starts with "Use or reject the check result first"; the close question names Check Pass; Track Again refuses over it; Reject unblocks everything |
+| `colour_pictures_move_with_their_frames` | 12 pictures of turned frames: each moved by exactly its frame's pose change (< 0.01 mm / 0.01°), the camera pose follows the sensor pose, and a point of the frame's surface projects to the **same pixel** before and after (< 0.1 px); back within 0.10 mm / 0.02° of the good pass's pictures |
+| `every_refusal_has_its_text` | Busy, capture running, imported scan, no stored frames, still being finished, and the library's three refusals (marker/laser frames, too few frames, no views) — each with its exact text |
+| `check_pass_steps_wait_for_the_run_but_cancel_and_screenshots_do_not` (dev.rs) | The `--auto` gate: `checkcancel`, `wait`, `shot` run while the check runs; every other step waits |
+
+Library: `scancraft-refine` 25 + 46 tests pass (the new `partly_judged` unit test included).
+Full app suite: see below.
 
 ## Times
 
-<!-- TIMES -->
+Measured on the pool sandbox (8 cores, no graphics card), release build:
+
+| What | Time |
+| --- | --- |
+| The check on the 70-frame simulator pass (in the app, background job) | under a second (the whole test with capture, fault, check and decision runs in ~5 s) |
+| Building the new surface after the check (70 frames, `Tracker::from_keyframes`) | included above; on the library's real passes the check itself is 48–50 s for ~1,200 frames (library report) |
+| Cancel | asked between stages; building the surface at the end cannot be interrupted — its result is dropped |
+
+<!-- FULL SUITE -->
+
+## Screenshots
+
+Under Xvfb with the simulated scanner (`--mock --mock-modes pop4`, Full-field HD / Feature), the
+script steps driving the card; pictures in `docs/design/check-pass/` (271 KB in total):
+
+| Picture | What it shows |
+| --- | --- |
+| `menu.png` | The pass menu: **Check Pass…** beside **Track Again…** (Reset Cleaning greyed below) |
+| `before.png` | The card before the run: what the check looks at, "nothing changes until you say so", Check Pass / Cancel |
+| `running.png` | While it runs: the library's progress as a bar and one plain line ("70 % · Weighing hidden frames"), Cancel, the ribbon's amber note, the pass unchanged behind |
+| `changed-new.png` | A changed answer, New view: moved / median / largest / left out as wrong, the library's warning, the explainer, Reject / Use the Result; the checked surface in colour |
+| `changed-both.png` | The same answer, Both view: before in orange, new in blue |
+| `unchanged.png` | "Nothing changed" with the library's why ("No clear gain: … better places could not be proven") and only Close |
+| `small-changed-new.png`, `small-changed-both.png`, `small-unchanged.png` | The same states in a 1024×700 window: the card fits, its body scrolls, the footer buttons stay reachable |
+
+Looking at the pictures found and fixed three faults (commit `c33942ae`): the "Moved on the
+surface" row was cut off in the card (now two rows, Median move / Largest move, with the
+measurement in the tooltip); a proposal's preview layer colours itself in the background but
+nothing polled it, so the New view stayed uncoloured (Track Again had the same gap); and the
+renderer re-uploads points only when the generation changes, so the proposal layers now fold the
+`colour_upload` bit into the generation like the pass loop does. The scripted captures vary from
+run to run (the `wait:N` steps count window frames), so the check's answer differs between runs —
+"277 frames moved, largest 4.73 mm" and "187 moved, largest 6.16 mm" in the pictures, "152 moved,
+89 set aside" in another; every answer the card shows is the library's own.
 
 ## What is left
 
@@ -72,7 +124,7 @@
   private real passes of `2026-12-24-pass-check-real.md` have not been through the button, and the
   card has not been clicked through in a Windows window (screenshots under Xvfb only).
 - The check itself decides as the library does (`crates/scancraft-refine/src` unchanged but for
-  the plain accessors `refusal_facts`, `Report::judged`, `Report::found_good`); its known limits
-  stay the library report's.
+  the plain accessors `refusal_facts`, `Report::judged`, `Report::found_good`,
+  `Report::partly_judged`); its known limits stay the library report's.
 - Building the new surface at the end of the run cannot be interrupted: Cancel during it drops the
   result when it lands.
