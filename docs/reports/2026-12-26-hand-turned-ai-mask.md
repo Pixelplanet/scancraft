@@ -60,11 +60,33 @@ recording run with every picture went on at a wrong place after a 125-picture lo
 5. Track Again with an AI mask: no speed limit, every picture gets its own mask. The first useful step, since it works on
    passes that are already recorded.
 
-## 5. How to repeat
+## 5. Recipes compared
+
+`recorded_hand_turned_recipes`: masks and depth made once, then tracked by Feature under different rules. In the lower
+four rows the AI answers every third picture, as it can live.
+
+| Mask of a picture | Tracked on | Tracker's depth image | Feature recording | Color recording | Cloud |
+|---|---|---|---|---|---|
+| its own | fringes and dots | whole | 700 of 763 | 957 of 1 062 | one part, clean |
+| its own | fringes and dots | cut to the part | 702 | 991 | Color: the part twice |
+| its own | fringes only | whole | 426 | 772 | incomplete |
+| common part of the answers before and after | fringes and dots | whole | 683 | 972 | one part, clean |
+| nearest answer | fringes and dots | whole | 666 | 952 | more specks at the rim |
+| last answer | fringes and dots | whole | 497 | 447 | broken |
+
+- **The tracker should see the whole depth image**, cut is only what it registers and fuses: looking past the part at the
+  background contradicts a wrong place, so the wrong return of the Color recording is gone.
+- **Live should run about 0.25 s behind**, so a picture gets the common part of the masks before and after it. The poses are
+  0.2-0.3 mm and 0.1-0.2 degrees from those with every picture's own mask, and nothing has to be predicted after a loss.
+- The dots take part in tracking here. Section 3 of the Hybrid report keeps them out of handheld tracking because of flat
+  dark surroundings; those are cut away here.
+
+## 6. How to repeat
 
 `apps/scancraft/src/live_ai_recorded.rs` (ignored tests, installed models needed): `recorded_hand_turned_object`
 (every Nth picture with its own mask) and `recorded_hand_turned_live` (live path at scanner speed);
-`SCANCRAFT_HAND_PASS`, `_OUT`, `_PROMPTS` or `_BOX`, `_VARIANT`, `_STEP`, `_SLOW`.
+`recorded_hand_turned_recipes` (section 5, `SCANCRAFT_HAND_RECIPES`); `SCANCRAFT_HAND_PASS`, `_OUT`, `_PROMPTS` or `_BOX`,
+`_VARIANT`, `_STEP`, `_SLOW`.
 
 Checked: the 30 live AI tests that need no models pass with the queue change. Not checked: the whole app suite with it, a
 scan with the scanner. The matcher's 30-40 ms per frame are not in the live runs.

@@ -257,3 +257,143 @@ fn recorded_hand_turned_live() {
     }
     println!("live: {frames} frames sent, states {states:?}, {} points; AI {:?}", surfels.len(), log.record.captures[0].live_ai_summary);
 }
+
+/// What the scan sees of one frame in [`recorded_hand_turned_recipes`].
+struct Fed(Option<scancraft_pipeline::FrameGeometry>, scancraft_core::PointCloud);
+
+impl scancraft_pipeline::DepthSource for Fed {
+    fn name(&self) -> &'static str {
+        "recorded cut"
+    }
+    fn process(&mut self, _: &SensorFrame) -> Option<scancraft_pipeline::FrameGeometry> {
+        self.0.take()
+    }
+    fn take_fill(&mut self) -> scancraft_core::PointCloud {
+        std::mem::take(&mut self.1)
+    }
+}
+
+/// Compares recipes for tracking only the object, on masks and depth made once: which mask a picture
+/// gets (`own`; the AI answers every third picture and the one between takes the `near`est answer,
+/// or `both` neighbours' common part; the `last` answer), whether the dots take part in tracking,
+/// and whether the visibility check sees the `whole` depth image (looking past the object
+/// contradicts a wrong place) or the `cut` one. `SCANCRAFT_HAND_RECIPES` `"own-dots-whole;..."`.
+#[test]
+#[ignore = "set SCANCRAFT_HAND_PASS, _OUT, _PROMPTS (one box) and _RECIPES; needs the installed SAM 2.1 models"]
+fn recorded_hand_turned_recipes() {
+    use scancraft_core::{BackProjection, DepthMap};
+    use scancraft_segment::Mask2D;
+    let pass = PathBuf::from(env("PASS").expect("SCANCRAFT_HAND_PASS"));
+    let out = PathBuf::from(env("OUT").expect("SCANCRAFT_HAND_OUT"));
+    std::fs::create_dir_all(&out).unwrap();
+    let b: Vec<f32> = env("BOX").expect("SCANCRAFT_HAND_BOX").split(',').map(|v| v.parse().unwrap()).collect();
+    let meta: serde_json::Value = serde_json::from_slice(&std::fs::read(pass.join("capture.json")).unwrap()).unwrap();
+    let config: scancraft_driver::ScanConfig = serde_json::from_value(meta["scan_config"].clone()).unwrap();
+    let files = scancraft_io::capture::read_calibration(&pass.join("calibration"), &["camparam.yaml", "Prgb.bin", "Distort.bin", "LC_RT.bin"].map(String::from));
+    let cal = Arc::new(offline::calibration_from_files(&files).unwrap());
+    let open = |name| std::io::BufReader::new(std::fs::File::open(pass.join(name)).unwrap());
+    let params = HybridParams { min_mm: 200.0, max_mm: 600.0, dot_fill: DotFill::WeakFringes, ..HybridParams::default() };
+
+    // Masks: from an earlier run's file, else from the AI.
+    let kept = out.join("masks.bin");
+    let known = std::fs::read(&kept).ok();
+    let mut model = known.is_none().then(|| load_live_like(&init_ort().0, &model_files_for(ModelVariant::Sam21Tiny512Mem2Fp16)));
+    let mut store = Vec::new();
+    let mut clip: Vec<(SensorFrame, DepthMap, DepthMap, Mask2D)> = Vec::new();
+    let every = number("EVERY", 1);
+    let mut n = 0;
+    offline::decode_recording(&config, cal, open("raw.bin"), Some(open("raw_rgb.bin")), |mut frame| {
+        let Some(colour) = frame.color.as_ref() else { return true };
+        n += 1;
+        if (n - 1) % every != 0 {
+            return true;
+        }
+        let (w, h) = (colour.image.width, colour.image.height);
+        let (k, size) = (clip.len(), (w * h) as usize);
+        let mask = match (&known, model.as_mut()) {
+            (Some(bytes), _) => bytes[k * size..(k + 1) * size].to_vec(),
+            (None, Some(m)) => {
+                let answer = if k == 0 {
+                    m.add_prompt(0, &colour.image, &FramePrompt::default().with_box(b[0] * w as f32, b[1] * h as f32, b[2] * w as f32, b[3] * h as f32))
+                } else {
+                    m.propagate(k as u64, &colour.image)
+                }
+                .unwrap();
+                assert_eq!((answer.mask.width, answer.mask.height), (w, h));
+                if answer.status.is_lost() { vec![0; size] } else { answer.mask.data }
+            }
+            _ => unreachable!(),
+        };
+        store.extend_from_slice(&mask);
+        let ir = frame.ir.take().unwrap();
+        let (placed, filled) = hybrid_depth_filled(&ir.left, ir.right.as_ref().unwrap(), frame.fringes.take().as_ref(), ir.rig.as_ref().unwrap(), &params);
+        let filled = filled.unwrap_or_else(|| placed.clone());
+        clip.push((frame, placed, filled, Mask2D { width: w, height: h, data: mask }));
+        true
+    })
+    .unwrap();
+    if known.is_none() {
+        std::fs::write(&kept, &store).unwrap();
+    }
+    drop((store, known, model));
+    println!("{} pictures", clip.len());
+
+    let recipes = env("RECIPES").expect("SCANCRAFT_HAND_RECIPES");
+    let run = |recipe: &str| {
+        let part: Vec<&str> = recipe.split('-').collect();
+        let (dots, whole) = (part[1] == "dots", part[2] == "whole");
+        let mut fed = config.clone();
+        fed.tracking = if part.get(3) == Some(&"color") { TrackingMode::Color } else { TrackingMode::Feature };
+        let mut pipeline = scancraft_pipeline::pipeline_for(&fed, params.min_mm, params.max_mm).unwrap();
+        let mut tracker = scancraft_slam::Tracker::with_config(crate::project::tracker_config(&config, None, true, true));
+        let project = BackProjection::new(params.min_mm, params.max_mm);
+        let mut rows = String::from("n,ms,state,inliers,rmse_mm,conflict,relocated,qx,qy,qz,qw,tx,ty,tz\n");
+        let mut states = BTreeMap::<String, usize>::new();
+        for (k, (frame, placed, filled, _)) in clip.iter().enumerate() {
+            let answers = match part[0] {
+                "own" => vec![k],
+                "near" => vec![(k + 1) / 3 * 3],
+                "both" => vec![k / 3 * 3, k.div_ceil(3) * 3],
+                "last" => vec![(k.saturating_sub(3)) / 3 * 3],
+                other => panic!("mask rule {other}"),
+            };
+            let camera = frame.color.as_ref().unwrap().camera.as_ref().unwrap();
+            let cut = |d: &DepthMap| answers.iter().fold(d.clone(), |d, &a| mask_depth_map(&d, camera, &clip[a.min(clip.len() - 1)].3).unwrap());
+            let (mine, all) = (cut(placed), cut(filled));
+            let cloud = if dots { all.to_point_cloud(params.min_mm, params.max_mm) } else { mine.to_point_cloud(params.min_mm, params.max_mm) };
+            let fill = if dots { Default::default() } else { all.to_point_cloud_of(&project, |i| mine.data[i] == 0) };
+            let depth = Some(match (whole, dots) {
+                (true, _) => filled.clone(),
+                (false, true) => all,
+                (false, false) => mine,
+            });
+            pipeline.depth = Box::new(Fed((!cloud.is_empty()).then_some(scancraft_pipeline::FrameGeometry { cloud, depth, depth_cropped: false }), fill));
+            let mut single = SensorFrame::new(frame.frame_index, frame.timestamp_ms);
+            single.color = frame.color.clone();
+            let Some(s) = pipeline.process(&single, &mut tracker) else {
+                *states.entry("none".into()).or_default() += 1;
+                continue;
+            };
+            let state = format!("{:?}", s.state).to_lowercase();
+            let (q, p) = (s.current_pose.rotation, s.current_pose.translation);
+            rows += &format!("{k},{},{state},{},{:.3},{:.3},{},{},{},{},{},{},{},{}\n", frame.timestamp_ms, s.inliers, s.rmse_mm, s.visibility_conflict, s.relocalized, q.x, q.y, q.z, q.w, p.x, p.y, p.z);
+            *states.entry(state).or_default() += 1;
+        }
+        tracker.flush();
+        let surfels: Vec<_> = tracker.fused_surfels().iter().map(|s| (s.position.to_array(), s.normal.to_array(), s.count as f32)).collect();
+        let dir = out.join(recipe);
+        std::fs::create_dir_all(&dir).unwrap();
+        crate::ff_vs_laser::write_ply(&dir.join("object.ply"), &surfels);
+        std::fs::write(dir.join("frames.csv"), rows).unwrap();
+        println!("recipe {recipe}: {states:?}, {} points", surfels.len());
+    };
+    let list = std::sync::Mutex::new(recipes.split(';').collect::<Vec<_>>());
+    std::thread::scope(|scope| {
+        for _ in 0..number("JOBS", 4) {
+            scope.spawn(|| loop {
+                let Some(next) = list.lock().unwrap().pop() else { break };
+                run(next);
+            });
+        }
+    });
+}
