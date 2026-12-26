@@ -1122,7 +1122,7 @@ const ALIKE_VIEWS: (usize, usize) = (8, 32);
 const ALIKE_RESIDUAL: f32 = std::f32::consts::SQRT_2;
 /// Stored-view pairs checked per frame by [`AlikeCheck::step`], bounding per-frame work while
 /// finishing in 1–3 frames on typical passes.
-const ALIKE_PAIRS_PER_FRAME: usize = 44;
+const ALIKE_PAIRS_PER_FRAME: usize = 90;
 /// Points a search fit runs on at most: a large frame is strided down to this many, so the frame
 /// that searches it cannot stall on one fit (2026-12-26). The support a fit must have scales with
 /// the points it ran on ([`Tracker::search_support`]).
@@ -1254,9 +1254,18 @@ impl AlikeCheck {
         let found = batch.par_iter().any(|&(ai, start)| {
             tracker.count_search_fit();
             let a = &self.views[ai];
-            // The same judgment the synchronous check made (2cb3ff57), only batched over frames:
-            // a full settle from the other view's start, then the same bars.
-            let fit = point_to_plane::settled(&a.points, target, start, gates, iterations);
+            // Fast pass first (no extra fine iterations on non-matching pairs); only settle
+            // pairs that come near the inlier/residual bar and explain part of the off-plane shape.
+            let mut fit = point_to_plane::align(&a.points, target, start, gates, iterations);
+            if fit.inlier_ratio < 0.8 * min_ratio
+                || fit.rmse_mm > 1.5 * self.max_rmse
+                || a.shape.share(target, &fit.pose, self.gate) < 0.5 * OFF_PLANE_SHARE
+            {
+                return false;
+            }
+            if let Some(&gate) = gates.last() {
+                fit = point_to_plane::settled(&a.points, target, fit.pose, &[gate], iterations);
+            }
             let fits = fit.inlier_ratio >= min_ratio && fit.rmse_mm <= self.max_rmse && apart(&fit.pose, &a.pose);
             if !fits {
                 return false;
