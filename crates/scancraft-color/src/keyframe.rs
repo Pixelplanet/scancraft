@@ -74,7 +74,9 @@ impl RgbKeyframe {
     }
 }
 
-fn encode_rgb_jpeg(image: &scancraft_core::RgbImage) -> Option<Arc<Vec<u8>>> {
+/// Encodes an RGB image as a JPEG (used for stored colour keyframes handed over from a pass
+/// opened from disk, review finding 7; also by [`RgbKeyframe::new`]).
+pub fn encode_rgb_jpeg(image: &scancraft_core::RgbImage) -> Option<Arc<Vec<u8>>> {
     if image.width == 0 || image.height == 0 || image.channels < 3 {
         return None;
     }

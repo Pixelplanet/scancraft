@@ -420,6 +420,10 @@ pub trait PoseEstimator: Send {
     fn colour_constraints(&self) -> Option<scancraft_slam::ColourConstraints> {
         None
     }
+    /// Stored colour keyframes from a pass opened from disk (review finding 7, brief point 5):
+    /// the estimator builds tracking keyframes from them at the first colour picture whose
+    /// camera and picture size still match theirs. Default: ignored.
+    fn set_stored_colour_keyframes(&mut self, _keyframes: Vec<scancraft_color::StoredColourKeyframe>) {}
     /// The colour tracking keyframes, for the next session of the same pass (Continue Pass,
     /// build point 4 of the colour-s2 frame-time brief). Default: none.
     fn export_colour_keyframes(&self) -> Vec<scancraft_color::TrackKeyframeData> {
@@ -987,6 +991,17 @@ impl PassPipeline {
         }
     }
 
+    /// Takes stored colour keyframes a pass opened from disk handed over (review finding 7,
+    /// brief point 5) and gives them to the colour estimator, which builds tracking keyframes
+    /// from them at the first colour picture whose camera and picture size still match theirs.
+    pub fn restore_stored_colour_keyframes(&mut self, tracker: &mut scancraft_slam::Tracker) {
+        if let Some(keyframes) = tracker.take_session_payload::<Vec<scancraft_color::StoredColourKeyframe>>() {
+            if let Some(p) = self.pose.as_mut() {
+                p.set_stored_colour_keyframes(keyframes);
+            }
+        }
+    }
+
     /// True while the pose estimator waits for the tracker to locate itself
     /// ([`start_locating`](Self::start_locating)).
     pub fn pose_withheld(&self) -> bool {
@@ -1518,6 +1533,21 @@ impl PassPipeline {
     /// for handheld passes).
     pub fn turntable_state(&self) -> Option<TurntableState> {
         self.depth.turntable_state()
+    }
+
+    /// Whether the joint colour + geometry fit acts on this pass at all: the option is on and
+    /// the scope includes this pass (a turntable-mode pass has a turntable state from its
+    /// first frame on, a handheld one never does). The worker gates the Continue-pass colour
+    /// keyframe restore on this (review finding 6 / brief point 5): restoring them on a pass
+    /// the joint fit never runs on changes today's tracking for nothing.
+    pub fn joint_acts_on_pass(&self) -> bool {
+        let cg = self.colour_geometry;
+        cg.joint
+            && match cg.scope {
+                ColourGeometryScope::Off => false,
+                ColourGeometryScope::Turntable => self.turntable_state().is_some(),
+                ColourGeometryScope::All => true,
+            }
     }
 
     /// Tests only: force a turntable pass onto the no-support path from the first frame

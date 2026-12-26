@@ -126,6 +126,9 @@ pub struct ColorPoseEstimator {
     last_constraints: Option<ColourConstraints>,
     /// Export the matches at all (the pipeline arms this when the joint stage is on).
     joint_export: bool,
+    /// Stored colour keyframes from a pass opened from disk, waiting for the first colour
+    /// picture to check their camera and picture size against (review finding 7, brief point 5).
+    pending_stored: Vec<scancraft_color::StoredColourKeyframe>,
     /// Whether the joint fit's evidence decided the pose of the frame about to be observed;
     /// `None` when the joint fit was not armed for it.
     joint_decided: Option<bool>,
@@ -154,6 +157,7 @@ impl ColorPoseEstimator {
             last_record: None,
             last_constraints: None,
             joint_export: false,
+            pending_stored: Vec::new(),
             joint_decided: None,
         }
     }
@@ -193,6 +197,28 @@ impl PoseEstimator for ColorPoseEstimator {
         // cropped/supported passes run the legacy config exactly (bit-identical to before S1).
         self.tracker.config = if self.volume.is_some() { self.legacy_config.clone() } else { self.cg_config.clone() };
         let color = frame.color.as_ref()?;
+        // Review finding 7 (brief point 5): stored keyframes from a pass opened from disk are
+        // built into tracking keyframes at the first colour picture whose camera and picture
+        // size still match theirs; a changed camera, calibration or picture size hands over
+        // nothing. (A frame without a colour picture returns above and leaves them pending.)
+        if !self.pending_stored.is_empty() {
+            let pending = std::mem::take(&mut self.pending_stored);
+            let same = color.camera.as_ref().is_some_and(|cam| {
+                pending[0].width == color.image.width && pending[0].height == color.image.height && **cam == pending[0].camera
+            });
+            if same {
+                let min = self.tracker.config.min_inliers;
+                let built: Vec<_> = pending
+                    .iter()
+                    .filter_map(|k| self.tracker.keyframe_from_stored(&k.jpeg, &k.sensor_pose, &k.points, min))
+                    .collect();
+                if !built.is_empty() {
+                    self.tracker.restore_keyframes(built);
+                }
+            } else {
+                log::info!("colour keyframes from disk not taken over: camera or picture size changed");
+            }
+        }
         let depth = geometry.depth.as_ref().or(frame.depth.as_ref());
         // Turntable: cut the depth to the capture volume at the predicted pose, so features
         // off the object get no 3D point and cannot enter a keyframe either — unless the
@@ -286,6 +312,10 @@ impl PoseEstimator for ColorPoseEstimator {
 
     fn set_joint_decided(&mut self, decided: Option<bool>) {
         self.joint_decided = decided;
+    }
+
+    fn set_stored_colour_keyframes(&mut self, keyframes: Vec<scancraft_color::StoredColourKeyframe>) {
+        self.pending_stored = keyframes;
     }
 
     fn colour_stats(&self) -> Option<ColourEstimatorStats> {
@@ -435,5 +465,66 @@ mod tests {
         // Far translation.
         let far = Transform::from_rotation_translation(Quat::from_rotation_z(2.0f32.to_radians()), Vec3::new(200.0, 0.0, 0.0));
         assert!(!turntable_colour_gate(&far, &predicted, &last, &region(), false));
+    }
+
+    /// Review finding 7 (brief point 5): stored colour keyframes from a pass opened from disk
+    /// become tracking keyframes at the first colour picture whose camera and picture size still
+    /// match theirs; a changed calibration or picture size hands over nothing. Fails before the
+    /// fix: `set_stored_colour_keyframes` did not exist and nothing was ever taken over.
+    #[test]
+    fn stored_keyframes_from_disk_are_taken_only_when_camera_and_size_match() {
+        use scancraft_driver::mock::{MockDevice, MockMotion};
+        use scancraft_driver::{ScanConfig, TrackingMode, TurntableMode};
+
+        let config = ScanConfig {
+            tracking: TrackingMode::Color,
+            turntable_mode: TurntableMode::TurntableContinuous,
+            ..ScanConfig::default()
+        };
+        let frame = MockDevice::scan_frame(&config, &MockMotion::default(), 10);
+        let color = frame.color.as_ref().expect("the mock frame has a colour picture");
+        let camera = color.camera.as_ref().expect("the mock colour picture is calibrated").as_ref().clone();
+        let (w, h) = (color.image.width, color.image.height);
+        let jpeg = scancraft_color::keyframe::encode_rgb_jpeg(&color.image).expect("the picture encodes as JPEG").as_ref().clone();
+        // Every full-resolution pixel a feature can land on has a stored point within 1.5 px
+        // (a 2 px grid), so feature detection, not the point supply, decides the outcome.
+        let mut points = Vec::new();
+        let mut y = 0.0f32;
+        while y < h as f32 {
+            let mut x = 0.0f32;
+            while x < w as f32 {
+                points.push((glam::Vec2::new(x, y), Vec3::new(x, y, 500.0)));
+                x += 2.0;
+            }
+            y += 2.0;
+        }
+        let stored = |camera: scancraft_core::ColorCamera, width: u32, height: u32| {
+            vec![scancraft_color::StoredColourKeyframe {
+                jpeg: jpeg.clone(),
+                sensor_pose: Transform::default(),
+                points: points.clone(),
+                camera,
+                width,
+                height,
+            }]
+        };
+        let geometry = FrameGeometry::default();
+
+        let mut est = ColorPoseEstimator::new(150.0, 600.0);
+        est.set_stored_colour_keyframes(stored(camera.clone(), w, h));
+        est.estimate(&frame, &geometry, &Transform::default());
+        assert!(est.tracker.keyframe_count() > 0, "matching camera and picture size hands the stored keyframes over");
+
+        let mut est = ColorPoseEstimator::new(150.0, 600.0);
+        let mut changed = camera.clone();
+        changed.intrinsics.fx += 1.0;
+        est.set_stored_colour_keyframes(stored(changed, w, h));
+        est.estimate(&frame, &geometry, &Transform::default());
+        assert_eq!(est.tracker.keyframe_count(), 0, "a changed calibration hands over nothing");
+
+        let mut est = ColorPoseEstimator::new(150.0, 600.0);
+        est.set_stored_colour_keyframes(stored(camera.clone(), w + 2, h));
+        est.estimate(&frame, &geometry, &Transform::default());
+        assert_eq!(est.tracker.keyframe_count(), 0, "a changed picture size hands over nothing");
     }
 }

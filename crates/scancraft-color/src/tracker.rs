@@ -398,6 +398,22 @@ fn spatial_support(points: &[Vec2]) -> bool {
     minor >= 0.02_f32.powi(2)
 }
 
+/// A stored colour keyframe handed over from a pass opened from disk (review finding 7,
+/// brief point 5): the JPEG, the pose the stored frame was fused at, and that frame's points
+/// as (pixel in the full-resolution picture, point in the sensor frame of that pose), with
+/// the camera and picture size they were captured at. The colour estimator builds tracking
+/// keyframes from them at the first colour picture whose camera and size still match — a
+/// changed camera, calibration or picture size hands over nothing.
+#[derive(Debug, Clone)]
+pub struct StoredColourKeyframe {
+    pub jpeg: Vec<u8>,
+    pub sensor_pose: Transform,
+    pub points: Vec<(Vec2, Vec3)>,
+    pub camera: ColorCamera,
+    pub width: u32,
+    pub height: u32,
+}
+
 impl ColorTracker {
     pub fn new(config: ColorTrackerConfig) -> Self {
         Self {
