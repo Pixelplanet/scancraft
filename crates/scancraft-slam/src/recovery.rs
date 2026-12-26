@@ -452,6 +452,84 @@ impl Tracker {
             .collect()
     }
 
+    /// Only ask for archived features during a search. Device time spans
+    /// periods when no frames arrived at all.
+    pub fn needs_print(&self) -> bool {
+        !self.external_tracking
+            && self.config.dense_marker.is_none()
+            && (self.locating
+                || self.lost_frames > 0
+                || self
+                    .last_accepted
+                    .zip(self.frame_time_ms)
+                    .is_some_and(|((ms, _), now)| now.saturating_sub(ms) > 500))
+    }
+
+    /// A proposal for this input only, in the pass coordinate frame.
+    pub fn offer_print(&mut self, rgb_ms: u64, pose: Transform) {
+        if self.needs_print() && pose.rotation.is_finite() && pose.translation.is_finite() {
+            self.printed = Some((rgb_ms, pose));
+        }
+    }
+
+    pub(super) fn fit_print(
+        &mut self,
+        (rgb, proposal): (u64, Transform),
+        source: &[(Vec3, Vec3)],
+        target: &PlaneTarget,
+        depth: Option<(&DepthMap, PinholeIntrinsics)>,
+    ) -> Option<(AlignResult, f32)> {
+        let previous = self.pending_print.take();
+        self.last_fit.loss_reason = Some("print_conflict");
+        let (map, k) = depth?;
+        let now = self.frame_time_ms?;
+        let gate = self.config.gates_mm.last().copied()?;
+        let fit = point_to_plane::settled(
+            source,
+            target,
+            proposal,
+            &[2. * gate, gate],
+            self.config.iterations_per_gate,
+        );
+        let pivot = source.iter().map(|p| p.0).sum::<Vec3>() / source.len().max(1) as f32;
+        let (deg, mm) = pivot_diff(&fit.pose, &proposal, pivot);
+        let c = self.visibility_conflict(&fit.pose, map, k);
+        // Print can resolve a plane or two identical shapes. It cannot
+        // explain missing surface, free-space contradiction or a bad fit.
+        let fence = self.stored_fence(map.scale_mm);
+        let checks = self.place_checks(source, fence);
+        if deg > 3.
+            || mm > gate
+            || fit.inliers < self.registration_limit.max(self.reference_limit())
+            || fit.inlier_ratio
+                < self
+                    .config
+                    .relocalize_min_inlier_ratio
+                    .max(self.config.min_inlier_ratio)
+            || fit.rmse_mm > checks.max_rmse
+            || c > self
+                .config
+                .relocalize_max_visibility_conflict
+                .min(self.config.max_visibility_conflict)
+            || !self.colour_consistent(&fit.pose)
+            || (!self.locating
+                && (self.quick_jump(&fit.pose) || self.turn_limit_refuses(&fit.pose)))
+            || seen_through(&checks.sample, &fit.pose, &checks.views, 4. * gate)
+                > self.return_conflict_limit(2 * STALE_POSE_MS, checks.sample.len(), false)
+        {
+            return None;
+        }
+        if !previous.is_some_and(|(t, stamp, p)| {
+            now > t && now - t <= STALE_POSE_MS && rgb > stamp && self.confirms(&fit.pose, &p)
+        }) {
+            self.pending_print = Some((now, rgb, fit.pose));
+            self.last_fit.loss_reason = Some("print_confirming");
+            return None;
+        }
+        self.last_fit.loss_reason = None;
+        Some((fit, c))
+    }
+
     pub(super) fn geometry_motion(&self) -> bool {
         !self.external_tracking
             && (!self.colour_pose || self.test_colour_recovery)

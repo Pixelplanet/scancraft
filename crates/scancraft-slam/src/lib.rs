@@ -733,6 +733,9 @@ pub struct Tracker {
     /// While locating (or locating in a seed): a pose that passed the strict gates on the last
     /// frame and waits for the next frame to confirm it. Nothing is fused before.
     locate_candidate: Option<Transform>,
+    // Independent RGB-D registrations. Never fed back into the archived matcher.
+    printed: Option<(u64, Transform)>,
+    pending_print: Option<(u64, u64, Transform)>,
     /// The independent starting pose (a keyframe or seed view, a prior hint) the candidate was
     /// first reached from: tried again on the next frame, so a still scanner can confirm it
     /// without the candidate confirming itself.
@@ -841,6 +844,8 @@ impl Tracker {
             turn_axes: None,
             turn_axes_done: false,
             locate_candidate: None,
+            printed: None,
+            pending_print: None,
             locate_origin: None,
             locate_attempts: 0,
             fixed_conflict_limit: None,
@@ -968,6 +973,8 @@ impl Tracker {
         self.turn_axes = None;
         self.turn_axes_done = false;
         self.locating = true;
+        self.printed = None;
+        self.pending_print = None;
         self.locate_candidate = None;
         self.locate_origin = None;
         self.locate_fixed = None;
@@ -1005,13 +1012,13 @@ impl Tracker {
     /// depth source that crops at the predicted pose must use that pose (not dead reckoning
     /// from before the loss) and keep the crop widened, not dropped, for this frame.
     pub fn has_unconfirmed(&self) -> bool {
-        self.unconfirmed.is_some()
+        self.unconfirmed.is_some() || self.pending_print.is_some()
     }
 
     /// True while locating ([`is_locating`](Self::is_locating)) and at least one candidate place
     /// is currently being confirmed.
     pub fn has_locate_candidate(&self) -> bool {
-        self.locate_candidate.is_some() || !self.returns.located.is_empty()
+        self.locate_candidate.is_some() || !self.returns.located.is_empty() || self.pending_print.is_some()
     }
 
     /// Frames needed for one full sweep of stored views while locating.
@@ -1109,6 +1116,12 @@ impl Tracker {
 
     /// Device time and pose source of the frame about to be registered.
     pub fn set_frame_context(&mut self, frame_index: u64, device_ms: u64, colour_pose: bool) {
+        if self.printed.take().is_none() {
+            self.pending_print = None;
+        }
+        if self.clock_ms.is_some_and(|last| device_ms <= last) {
+            self.pending_print = None;
+        }
         self.search_fits.store(0, std::sync::atomic::Ordering::Relaxed);
         // A device clock that went back (a new session, a reconnect) makes the last accepted pose
         // and the lost-since time meaningless.
@@ -1957,12 +1970,20 @@ impl Tracker {
         let mut accepted: Option<(point_to_plane::AlignResult, f32, bool, &str)> = None;
         let confirming = self.unconfirmed.is_some();
         let gap_depth = depth.filter(|_| self.missed_input());
-        let gap = gap_depth.is_some();
+        let gap = gap_depth.is_some() || self.printed.is_some();
         let mut turned_by_hand = false;
         let stale_gap = gap && self.last_accepted.zip(self.frame_time_ms)
             .is_some_and(|((ms,_),now)| now.saturating_sub(ms)>STALE_POSE_MS);
         if !stale_gap { self.returns.clear_pending(); }
-        if let Some(view) = gap_depth {
+        if let Some(print) = self.printed {
+            let Some((r, c)) = self.fit_print(print, &source, &target, depth) else {
+                let mut status = self.reject_registration(0, f32::INFINITY, 0.);
+                status.relocalized = self.pending_print.is_some();
+                return status;
+            };
+            accepted = Some((r, c, false, "stored_rgb"));
+            guesses.clear();
+        } else if let Some(view) = gap_depth {
             let mut alike_check = self.alike_check.take();
             let mut search = self.recover_gap(&source, &target, view, &mut alike_check);
             self.alike_check = alike_check;
@@ -2002,7 +2023,7 @@ impl Tracker {
         };
         // A strong RGB pose can preserve tangential motion ICP cannot see. Score it at that
         // pose before falling back to ICP, which may use the same estimate as a starting guess.
-        let fixed_fit = colour_hint.map(|h| (align(&source, &target, h.pose, &self.config.gates_mm, 0), true, "fixed"));
+        let fixed_fit = colour_hint.filter(|_| self.printed.is_none()).map(|h| (align(&source, &target, h.pose, &self.config.gates_mm, 0), true, "fixed"));
         let mut jump_candidate: Option<(point_to_plane::AlignResult, f32, &str)> = None;
         // Support (inliers, RMSE) of the best fit that passed the geometry gates but jumped.
         // The last field: the fit started at a strong colour pose (separate evidence).
@@ -2613,6 +2634,14 @@ impl Tracker {
         if self.pose_led {
             return self.lost_while_locating(0, f32::INFINITY, 0.0);
         }
+        if let Some(print) = self.printed {
+            if let Some((r,c)) = self.fit_print(print, source, target, depth) {
+                return self.lock_place(oriented, source, depth, r, c);
+            }
+            let mut status = self.lost_while_locating(0, f32::INFINITY, 0.);
+            status.relocalized = self.pending_print.is_some();
+            return status;
+        }
         // The pose waiting for confirmation and the last pose (stale after a pause: never
         // evidence on their own), the start the candidate was reached from, a prior hint and
         // stored keyframes: by the surface alone all of them, screened with a sample of the frame,
@@ -2689,6 +2718,11 @@ impl Tracker {
                 return self.lost_while_locating(inliers, rmse, conflict);
             }
         };
+        self.lock_place(oriented, source, depth, r, c)
+    }
+
+    fn lock_place(&mut self, oriented: &[(Vec3, Vec3)], source: &[(Vec3, Vec3)],
+        depth: Option<(&DepthMap, PinholeIntrinsics)>, r: point_to_plane::AlignResult, c: f32) -> TrackingStatus {
         // Locked: from here on the pass goes on as usual.
         self.confirmed_relocation = true;
         self.locating = false;

@@ -1217,6 +1217,13 @@ impl PassPipeline {
         tracker.set_external_tracking(pose_led || (self.pose.is_some() && !colour_pose));
         tracker.set_frame_context(frame.frame_index, frame.timestamp_ms, colour_pose);
         let was_locating = tracker.is_locating();
+        if tracker.needs_print() && !waits_for_map && !pose_led && geometry.depth.is_some() {
+            if let (Some(recorder), Some(rgb)) = (&mut self.color, frame.color.as_ref()) {
+                if let Some(pose) = recorder.find_place(rgb, &geometry.cloud, tracker) {
+                    tracker.offer_print(rgb.timestamp_ms, pose);
+                }
+            }
+        }
         let status = if deferred_fixed {
             self.register_deferred(frame, geometry, hint.expect("a fixed hint"), tracker)
         } else if waits_for_map {
