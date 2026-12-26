@@ -458,3 +458,26 @@ deleted on a maybe-busy file). No Windows run was made here.
 - "Deleted {n}; {k} kept: it holds/they hold a save that was interrupted" (orphan captures)
 
 All are sentence case, one sentence says what to do, per `docs/architecture/ui-wording.md`.
+
+### Follow-up review finding (second pass over `save.rs`, same day)
+
+A second line-by-line pass over the finished `save.rs` found one more rule-(a) gap in point 3's
+removal protection: when a removal target's **content** could not be read as the record was
+written (metadata readable, content not — reachable on Windows when another program holds the
+file open), `build_record` keeps an empty fingerprint, and the removal then ran on the place
+stamp alone. A same-length rewrite inside the 2 s tolerance would have been deleted without ever
+being verified. Rule (a) says otherwise nothing is deleted.
+
+- Test first: `a_removal_without_a_fingerprint_is_not_done_on_the_stamp_alone` writes the record
+  exactly as `build_record` writes it in that situation (place stamp present, fingerprint empty)
+  and asserts the file stays. It **failed on the code as it was** (the file was removed) and
+  passes with the fix.
+- Fix: `swap_in` skips a removal whose fingerprint is empty while a place stamp is recorded —
+  the file stays, the rest of the swap finishes, exactly as with a file that changed meanwhile.
+  The two doc comments that described the stamp-only fallback were corrected. No new
+  user-readable sentence (the skip is a log line, like the changed-file skip).
+- Verification: scancraft-io 120 passed, scancraft-driver + revopoint 289 passed, scancraft
+  1004 + 1 passed, all 0 failed, exit codes read directly; Windows GNU cross-check re-run, exit 0.
+- Stays open: the record-time fingerprint of a removal target is still one quick attempt without
+  the ~2 s retry (a transient hold leaves the fingerprint empty and the removal is then skipped,
+  which is safe but leaves the old file in place until a later save's own clean-up).
