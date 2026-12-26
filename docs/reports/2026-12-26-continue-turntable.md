@@ -133,3 +133,80 @@ per-case detail prints with `EVAL_ROWS=1`.
   direction documented, not implemented. A round part with a handle or slot is also over-refused today.
 - Memory while saving a long session (7.3 GB on 15 passes) — untouched, still open in 4.18.
 - All numbers are simulator numbers; no live scanner was used.
+
+## Appendix: the D diagnostic test (restore for the follow-up fix)
+
+The case above was built as a temporary test in `crates/scancraft-slam/src/return_tests.rs`
+(it fails on the code as it is, so it is not committed as a test). It uses the helpers that exist
+there at `fa1674fc` (`reopened`, `continued`, `on_a_platter`, `CENTRE`, `Surface`). A follow-up fix
+should restore it and make it pass. Verbatim:
+
+```rust
+fn cylinder(r: f32, h: f32, section: impl Fn(f32) -> f32) -> Surface {
+    let mut points = Vec::new();
+    for i in 0..360 {
+        let a = (i as f32).to_radians();
+        let out = Vec3::new(a.cos(), a.sin(), 0.);
+        let rr = r + section(a);
+        let dr = (section(a + 0.01) - section(a - 0.01)) / 0.02;
+        let normal = (out * rr - Vec3::new(-a.sin(), a.cos(), 0.) * dr).normalize();
+        let n = (h as i32).max(1);
+        for j in 0..=n {
+            let z = h * j as f32 / n as f32 - h / 2.;
+            points.push((CENTRE + Vec3::Z * z + out * rr, normal));
+        }
+    }
+    let m = (r as i32).max(1);
+    for i in -m..=m {
+        for j in -m..=m {
+            let (x, y) = (i as f32, j as f32);
+            if x * x + y * y > r * r {
+                continue;
+            }
+            points.push((CENTRE + Vec3::new(x, y, h / 2.), Vec3::Z));
+            points.push((CENTRE + Vec3::new(x, y, -h / 2.), -Vec3::Z));
+        }
+    }
+    points
+}
+
+#[test]
+fn zz_diag_cylinder() {
+    let plain = cylinder(32., 64., |_| 0.);
+    for arc in [100u64, 180] {
+        for noise in [0.1f32, 0.8] {
+            for side in [30f32, 120., 210., 300.] {
+                let mut pass = reopened(&plain, arc, noise);
+                let found = continued(&mut pass, &plain, side, 12);
+                eprintln!("[cyl] handheld arc={arc} noise={noise} side={side}: found={found:?} reason={}", pass.reason());
+                for turntable in [false, true] {
+                    let again = on_a_platter(&plain, turntable, arc, noise);
+                    let mut pass = again();
+                    let found = pass.found(&plain, 100_000, 50, 12, |ms| above(side - (ms - 100_000) as f32 * 0.004));
+                    eprintln!("[cyl] platter tt={turntable} arc={arc} noise={noise} side={side}: found={found:?} reason={}", pass.reason());
+                }
+            }
+        }
+    }
+    // Round parts with a feature: handle, flat, slot.
+    let features: Vec<(&str, Box<dyn Fn(f32) -> f32>)> = vec![
+        ("handle", Box::new(|a: f32| 12. * (-((a - 1.) / 0.16).powi(2)).exp())),
+        ("flat", Box::new(|a: f32| -8. * (-((a - 1.) / 0.35).powi(2)).exp())),
+        ("slot", Box::new(|a: f32| -6. * (-((a - 1.) / 0.12).powi(2)).exp())),
+    ];
+    for (what, section) in &features {
+        let scene = cylinder(32., 64., &**section);
+        for side in [30f32, 57., 90., 120., 210., 300.] {
+            let mut pass = reopened(&scene, 180, 0.1);
+            let found = continued(&mut pass, &scene, side, 12);
+            eprintln!("[cyl] {what} side={side}: found={found:?} reason={}", pass.reason());
+        }
+    }
+}
+```
+
+Measured on the code as it is (`fa1674fc`): plain cylinder 48 of 48 continued at frame 1, wrong
+(29-150 degrees off); handle and slot refused "alike" at every side including the known ones; flat
+locks ~40 degrees off at some known sides. In `AlikeCheck::new` the cause is visible directly: with
+one stored keyframe `spread()` yields a single a-view and b-view, `apart()` removes the only pair,
+`pairs` is empty and `step()` returns `Some(false)` at once.
