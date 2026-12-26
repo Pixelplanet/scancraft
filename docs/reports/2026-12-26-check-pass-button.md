@@ -121,8 +121,9 @@ the fix files back to `0689e5ef` (`0 passed; 4 failed` + the link test, exit 101
    `frame_link_after_a_check_rests_only_on_the_rows_whose_stored_frame_the_pass_holds`: 52 rows
    with every fourth stored (39 unstored vs 13 stored) and the larger part of the stored frames
    shifted 5 mm. On `0689e5ef`:
-   "the link follows the poses the pass holds now (4.9999957 mm 0° from the 5 mm shift)",
-   `LinkReport { shared: 52, agreeing: 39 }` — the 39 unstored rows outvoted; now the link
+   "the link follows the poses the pass holds now (4.999998 mm 0° from the 5 mm shift)",
+   `LinkReport { shared: 52, agreeing: 42 }` — the 39 unstored rows plus the 3 unmoved stored
+   rows outvoted the 10 moved ones; now the link
    follows the shift, a set-aside subset still links, and 5 rows give `Link::None`.
 5. **The numbers on the card did not say what happened.** A third of the pass turned 6° read as
    "Largest move 2.30 mm" because the way was measured at each frame's centroid, which lies near
