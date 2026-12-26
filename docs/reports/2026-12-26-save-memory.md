@@ -358,3 +358,98 @@ passes, no sleeping, no dependence on time.
   save's extra).
 - The measurements are from Linux; the Windows GNU cross-check passed (exit code 0, see Tests), but
   no Windows run and no real scanner were made here.
+
+## Review fixes: the eight interruption flaws (branch `agent/j-20261226-113236-2cf8`)
+
+An independent review of the design above found eight cases where an interrupted save can still
+lose scans or mix two saves; each was confirmed in the code and fixed test-first on
+`agent/j-20261226-113236-2cf8` (base `128f4b21`). Two rules decide every doubtful case, and are
+now written at the top of `fsutil/save.rs`: **(a)** a file is only replaced or deleted by the
+clean-up when it is certain that this belongs to the interrupted save — otherwise nothing is
+deleted; **(b)** the user can always save again and open the project again — no state blocks for
+ever. The record format keeps one version number (`COMMIT_FORMAT = 1`; the code was never
+released, so the format changed freely).
+
+| # | Test (failed on the code as it was) | Fix | Stays open |
+| --- | --- | --- | --- |
+| 1 | `an_unreadable_record_refuses_and_touches_nothing`, `an_unreadable_project_file_refuses_instead_of_third_version`, `an_unreadable_owner_file_refuses`, `an_unreadable_staged_file_refuses_the_finish`, `a_damaged_record_is_set_aside_and_kept`, `a_newer_format_record_refuses` (all `fsutil/save.rs`) | `read_commit` answers four different things (`RecordState::{Absent, Unreadable, Damaged, NewerFormat, Valid}`) instead of turning every error into `None`. Unreadable record, owner file, project file and staged-file metadata retry for about two seconds (20 ms doubling to 500 ms, 8 attempts — the `remove_waiting` pattern) and then refuse in one plain sentence, touching nothing. A damaged record sets the folder aside with a sentence that says the project may hold files of two saves and the folder must be kept until the project has been checked — never "it can be deleted". A newer format refuses: a newer ScanCraft has to open it. A folder without `commit.json` behaves as before. | The retry is per file and gives up after ~2 s by design (rule b: try again); a sync program that holds a file longer still causes a refusal, not a wrong decision. |
+| 2 | `an_old_record_never_undoes_a_newer_save` (save 1's removal fails, save 2 writes the file again with a byte-identical project file), `save_folders_are_ordered_by_the_time_in_their_name`, `a_superseded_folder_without_its_record_is_set_aside_not_finished` (crash between the two clearing steps) | A record names the folders it supersedes (`supersedes`) and carries the still-open removals of the records it replaces (not its own); a settle clears superseded folders first — their record first, then the folder, so a crash between the steps is repeatable — then handles the rest; save folders are ordered by the time in their name, not by string sort. A swap that ends with a pending clean-up is carried and superseded by the next save, so after a save has succeeded no older record ever acts again. | A save that fails before its own record is written clears nothing (its data are still in memory); older records stay but cannot act wrongly (points 3 and 4 guard every file they touch). |
+| 3 | `a_place_changed_by_another_program_is_not_overwritten`, `a_removal_only_removes_the_file_that_was_there`, `place_times_compare_with_a_tolerance` | The record keeps what every place held when it was written (`PlaceStamp`: length and change time) plus a fingerprint for removals; times compare with a 2 s tolerance and a difference of whole hours (1–24) counts as equal (FAT and network drives). Finishing never overwrites a place that no longer holds the recorded stamp, and a removal only removes the file that was still there; when a not-yet-filled place changed, the swap stops, the folder is set aside and the sentence says the project was saved again by another program after the interruption. The same stamps protect files that are moved in (raw recordings). | A program that rewrites a file with the same length and a forged change time inside the tolerance is not detectable — accepted limit; the project file itself is hashed in full (SHA-256 old and new), so a foreign project file is always caught. |
+| 4 | `a_vanished_staged_file_is_not_believed` | Files are put in place in order, and a missing staged file is believed only when no earlier non-optional file still waits **and** its place holds what was staged: length plus a short fingerprint in the record (SHA-256 over the first and last 64 KiB; the same for moved-in files). Otherwise the project file is not published: if nothing was placed yet the folder is set aside, else one sentence names the file and the next Save from the app writes everything anew and supersedes the damaged folder (which is kept, set aside) — rule (b). | The fingerprint covers the first and last 64 KiB only, so a same-length change in the middle of a large file is not detected (deliberate: a save never reads all its data twice). |
+| 5 | `a_remote_owner_counts_as_gone_when_the_lock_is_held`, `a_remote_owner_read_only_depends_on_the_lock_file`, and the app test `a_record_of_a_maybe_running_program_is_not_touched` (rewritten, see below) | Settle gets the lock knowledge explicitly: a save record of another host counts as ended once this process holds the project's lock (a process registry of held locks, `lock::project_lock_held`, fed by `LockFile` and by bundle working folders). Verified that every app save path runs under the project lock (folder tabs via the tab store's lock, Save As moves the lock into the job, bundles via `WorkFolder`'s lock plus the folder marking). The read-only look holds no lock: there a remote owner is still "may be running", but only while the project's lock file still names that owner. A local process that cannot be checked stays "may be running". | The premise "a save always runs under the lock" is enforced by the app's paths and the registry; the library `project::save_carrying` itself takes no lock (documented at the function) — a future caller that saves without the lock keeps the old, conservative behaviour. |
+| 6 | `a_folder_with_a_recorded_but_not_swapped_first_save_counts_as_taken` (`apps/scancraft/src/storage.rs`) | `occupied()` also counts a folder whose first save was recorded but not swapped in yet (`fsutil::save_record_may_exist`): it has no project file and no pass folders of its own, but it holds another project's data, so Save As asks the usual question (Save Anyway moves it aside as today) and the free-name proposals skip it. | None for this point. |
+| 7 | `a_crash_between_the_save_record_and_project_written_is_recovered`, `a_stopped_removal_with_save_data_is_offered_for_recovery` (`workdir.rs`) | A bundle working folder that holds a save record (or one that cannot be read) is never counted incomplete and never discarded automatically: `leftovers()` offers it for recovery (dead owner + save data → `Orphaned`, checked before the closing/complete rules), `recover()` accepts it and clears a closing mark, and recovering settles the save first, then marks the folder written (`project_written` in the app's `recover_project`). Every automatic deletion was audited and guards save data: `discard`, `remove_working_folder` (thus `close`), the start-up leftover sweep's two quiet-discard arms, `delete_orphan_captures`, and the staging-folder removal in `app.rs`. | A folder already set aside (`unfinished-save-*`) deliberately does not block discard: the settle told the user what it holds, and keeping or deleting it is their decision. |
+| 8 | `a_read_only_open_refuses_a_mix` (and the pre-existing `a_read_only_open_writes_nothing`) | The read-only open verifies a record with the same rules as 3 and 4 (`verify_read_only`: place stamps, fingerprints, order) and refuses with one plain sentence when they do not hold, instead of calling a mix complete. | The read-only open refuses rather than reading the staged files out of the save folder (the brief allowed refusal); opening normally finishes the swap. |
+
+### Changed test expectations
+
+- `a_record_of_a_maybe_running_program_is_not_touched` (app, `save_recovery_tests.rs`) was
+  rewritten for point 5: it previously expected *every* open beside a maybe-running remote owner
+  to refuse. Now the library save without the lock and the read-only open (while the lock file
+  still names that owner) still refuse and touch nothing, but the open that holds the project's
+  lock finishes the swap — the point-5 premise is that a save always runs under the lock, so
+  whoever holds it knows a save of another host is over. The property "a maybe-running save is
+  never touched by someone who cannot know it is over" is unchanged and still pinned.
+- No limit, target or other test was loosened; no test was newly ignored.
+
+### The matrices, extended
+
+The existing stop/fail matrices (every hooked operation of one save, six scenarios, plus an old
+app version in between, full drive, killed process) are unchanged and pass. The two-in-a-row
+matrix now crosses both saves' stop points, bounded by the brief's 60-second rule (measured
+38.7 s standalone): every one of the 130 stop points of the first save runs the second save
+stopped at its first operation and at its last one — where the second save completes instead, the
+open must show exactly its version (the last save that reported success is never undone) — and
+six evenly sampled first-save stops where the project file was already replaced (the dangerous
+zone) run the second save stopped at every one of its 168 operations. After each case: the open
+shows exactly one whole version (never mixed), a clean save succeeds and leaves exactly its own
+files, set-aside folders and the user's files are never touched, and no token save folder is
+left. The full cross (130 × 168) does not fit the time budget; the sampling is the documented
+bound.
+
+### Save speed and memory, before and after
+
+- Speed: a 10-pass project (10 × 4 MB keyframes + 0.5 MB views, 45 MB per save, 5 rounds per
+  run) measured with a small bench against the base worktree (`128f4b21`) and against this
+  branch, interleaved on an idle machine, both binaries rebuilt in fresh target dirs and verified
+  against the right sources (a first attempt was invalid: cargo did not recompile the path
+  dependency after the path switch). Before medians 50.8–72.9 ms, after 46.1–83.3 ms over 15
+  runs; the paired differences sit at -6.7 … +7.8 ms around zero (two outlier pairs excluded) —
+  no measurable slowdown; the added record-keeping (128 KiB hashed per file, metadata stamps) is
+  in the noise of writing 45 MB.
+- Memory: the target is unchanged and still pinned by `a_save_holds_no_second_copy_of_the_project`
+  (+13.8 MB at 10 passes over idle, flat against the pass count), which passes on this branch.
+
+### Windows
+
+`CARGO_INCREMENTAL=0 cargo check --target x86_64-pc-windows-gnu -j 4 -p scancraft-driver -p
+scancraft-io -p scancraft --tests` **passed, real exit code 0, no errors** (read from the command,
+not a pipe). The mingw target and `gcc-mingw-w64-x86-64` were installed in the sandbox for it (the
+first attempt failed in `zstd-sys`'s build script for want of `x86_64-w64-mingw32-gcc` — an
+environment gap, not a code error). That the app's test sources were really among the checked
+units is confirmed by the fingerprints: `test-bin-scancraft` was refreshed by the run and its
+dep-info lists `apps/scancraft/src/main.rs`, `save_recovery_tests.rs`, `app_project.rs`,
+`storage.rs`, `app.rs`; `scancraft-io` was re-checked after its sources were touched, so
+`fsutil/save.rs` and `workdir.rs` are covered too. The new code uses only `std::fs` operations
+that exist on both systems; sharing violations (errors 32 and 33) and access denied (5) arrive as
+ordinary io errors and take the retry-then-refuse path, which is what the rules want (nothing is
+deleted on a maybe-busy file). No Windows run was made here.
+
+### New wording (user-readable sentences added)
+
+- "… could not be read just now, probably because another program has it open; try again"
+  (unreadable record, owner, project file or staged metadata, after ~2 s of retries)
+- "the folder {name} holds a save record that is damaged; the project may hold files of two
+  saves, so keep the folder until the project has been checked" (damaged record, set aside)
+- "a save record here is of a newer format; a newer ScanCraft has to open the project"
+- "the project was saved again by another program after the interrupted save in {name} ({file}
+  changed); the folder is set aside and kept" (a place changed meanwhile)
+- "the interrupted save in {name} lost/is damaged at the staged file {file}; the folder is set
+  aside and kept" (staged file vanished or damaged after files were placed)
+- "{who} may still be saving this project" (remote owner, read-only look, lock file still names
+  them)
+- "{dir} holds a save that was interrupted; recover it first, then discard it" / "… open or save
+  the project so the save is finished, then remove the folder" (working-folder guards)
+- "Deleted {n}; {k} kept: it holds/they hold a save that was interrupted" (orphan captures)
+
+All are sentence case, one sentence says what to do, per `docs/architecture/ui-wording.md`.
