@@ -1795,5 +1795,7 @@ and holes on dark paint (the dots fill them, fused only). Left open:
 - **Closer than 200 mm** the part leaves the depth window. The app warns (Too close), but goes on tracking the desk.
 - **Loose specks** beside steep edges, where the dots see into shadow.
 - **One-layer fusion for Full-field HD, VCSEL and Full-field + Marker** is not measured.
-- **The object turned by hand** in front of a scanner that stands still: two recordings exist (not in the repository).
-  The still background can be told from the moving part; the hand has to be cut off it.
+- **The object turned by hand** in front of a scanner that stands still: tried on two recordings with the AI mask
+  (`docs/reports/2026-12-26-hand-turned-ai-mask.md`). The mask holds the part all the way and leaves the hand out, and the
+  clouds agree with normal passes to about 0.1 mm; the way back after a loss is too slow. Not in the app: the live mask is
+  off in Hybrid HD. Steps in the report, section 4; Track Again with an AI mask comes first.

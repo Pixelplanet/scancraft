@@ -33,7 +33,7 @@ fn gate_label(kind: FastSlotKind) -> &'static str {
 
 /// Loads one variant exactly as the app's live slot does: its post-processing settings (memory
 /// gate from `SCANCRAFT_SAM2_MEMORY_GATE`) and its vision cache capacity (none).
-fn load_live_like(ort: &OrtRuntime, files: &ModelFiles) -> Sam2VideoSegmenter {
+pub(crate) fn load_live_like(ort: &OrtRuntime, files: &ModelFiles) -> Sam2VideoSegmenter {
     let (mut seg, _) =
         Sam2VideoSegmenter::load(ort, files, ExecutionPreference::Auto, postprocess_config(FastSlotKind::Live))
             .expect("load variant");
@@ -41,7 +41,7 @@ fn load_live_like(ort: &OrtRuntime, files: &ModelFiles) -> Sam2VideoSegmenter {
     seg
 }
 
-struct RealSingleBackend {
+pub(crate) struct RealSingleBackend {
     gate: &'static str,
     variant: String,
     provider: String,
@@ -51,7 +51,7 @@ struct RealSingleBackend {
 }
 
 impl RealSingleBackend {
-    fn new(variant: ModelVariant, seg: Sam2VideoSegmenter, load_ms: f32) -> Self {
+    pub(crate) fn new(variant: ModelVariant, seg: Sam2VideoSegmenter, load_ms: f32) -> Self {
         let provider = seg.provider().to_string();
         let summary = format!("{} · {}", variant.display_name(), provider);
         Self {
@@ -80,14 +80,14 @@ impl LiveBackend for RealSingleBackend {
     }
 }
 
-fn model_files_for(variant: ModelVariant) -> ModelFiles {
+pub(crate) fn model_files_for(variant: ModelVariant) -> ModelFiles {
     match variant {
         ModelVariant::Sam21Tiny1024Fp32 => ModelFiles::sam21_tiny_from_dir(effective_models_dir()),
         _ => ModelFiles::for_variant(variant, default_ai_root().join("models").join(variant.dir_name())),
     }
 }
 
-fn init_ort() -> (OrtRuntime, f32) {
+pub(crate) fn init_ort() -> (OrtRuntime, f32) {
     let t0 = Instant::now();
     let rt_files = RuntimeFiles::ort_1244_dml_from_dir(effective_runtime_dir());
     rt_files.verify_all().expect("runtime verify_all");

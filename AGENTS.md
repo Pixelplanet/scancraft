@@ -1160,3 +1160,8 @@ scan, save, exact replay); plug/unplug, a moving-scanner scan and the review fin
   weight from one stored frame in three, and never used for a pose: in the tracked depth they let frames slide along
   the dark desk. Holes on the part 300 -> 94 mm2. Older passes keep their rules; Track Again applies the new ones.
   Four private replays keep the live poses to 0.0001 mm.
+- 2026-12-26 (branch `agent/hand-turned`, on `agent/hybrid-quality`) — **Object turned by hand, tried with the AI mask**
+  (`docs/reports/2026-12-26-hand-turned-ai-mask.md`). On two private Hybrid HD recordings SAM 2.1 follows the part in every
+  picture (one box, 127 ms per picture on the graphics chip); tracking only the part places 60-75 % of the pictures live,
+  about 0.1 mm from normal passes. Open: coming back after a loss. Fixed: the live AI always takes the newest picture
+  (no queue). Trial tests in `live_ai_recorded.rs`; the app itself still has no live mask in Hybrid HD.

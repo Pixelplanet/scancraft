@@ -736,7 +736,10 @@ pub struct LiveAiRunner {
 impl LiveAiRunner {
     pub fn new(state: Arc<LiveAiState>) -> Self {
         let lockstep = state.lockstep.load(Ordering::SeqCst);
-        let (jobs, job_rx) = std::sync::mpsc::sync_channel::<Job>(1);
+        // No queue: a job is only taken while the helper waits for one, so the AI always starts on
+        // the newest picture. With room for one, every picture first waited out the answer before it
+        // and its mask came a whole answer later than it had to (7.5 pictures old instead of 4.5).
+        let (jobs, job_rx) = std::sync::mpsc::sync_channel::<Job>(0);
         let (reply_tx, replies) = std::sync::mpsc::sync_channel::<(u64, Reply)>(1);
         let helper_state = Arc::clone(&state);
         std::thread::spawn(move || {

@@ -6920,6 +6920,7 @@ dependencies = [
  "scancraft-driver",
  "scancraft-driver-revopoint",
  "scancraft-fusion",
+ "scancraft-hybrid",
  "scancraft-io",
  "scancraft-laser",
  "scancraft-markers",

@@ -33,7 +33,7 @@ fn env_f32(name: &str) -> Option<f32> {
 }
 
 /// Binary PLY: x y z nx ny nz + a float tag.
-fn write_ply(path: &Path, pts: &[([f32; 3], [f32; 3], f32)]) {
+pub(crate) fn write_ply(path: &Path, pts: &[([f32; 3], [f32; 3], f32)]) {
     let mut f = std::io::BufWriter::new(std::fs::File::create(path).unwrap());
     write!(
         f,
