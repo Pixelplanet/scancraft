@@ -721,6 +721,15 @@ pub struct Tracker {
     /// once the incremental check [`alike_check`](Self::alike_check) finished.
     alike: Option<bool>,
     alike_check: Option<recovery::AlikeCheck>,
+    /// Whether the finished look-alike check had no stored-view pairs to compare (the stored
+    /// views cannot answer whether the sides look alike).
+    alike_pairs_empty: std::sync::atomic::AtomicBool,
+    alike_single_view: std::sync::atomic::AtomicBool,
+    /// The turned-frame check's verdict for the pose it ran on, once it ran (point D, 2026-12-26).
+    alike_turned: Option<(Transform, bool)>,
+    /// The model's principal axes for the turned-frame check, computed once per model.
+    turn_axes: Option<recovery::TurnAxes>,
+    turn_axes_done: bool,
     /// While locating (or locating in a seed): a pose that passed the strict gates on the last
     /// frame and waits for the next frame to confirm it. Nothing is fused before.
     locate_candidate: Option<Transform>,
@@ -826,6 +835,11 @@ impl Tracker {
             locating: false,
             alike: None,
             alike_check: None,
+            alike_pairs_empty: std::sync::atomic::AtomicBool::new(false),
+            alike_single_view: std::sync::atomic::AtomicBool::new(false),
+            alike_turned: None,
+            turn_axes: None,
+            turn_axes_done: false,
             locate_candidate: None,
             locate_origin: None,
             locate_attempts: 0,
@@ -948,6 +962,11 @@ impl Tracker {
         let _ = self.fused.take_new();
         self.alike = None;
         self.alike_check = None;
+        self.alike_pairs_empty.store(false, std::sync::atomic::Ordering::Relaxed);
+        self.alike_single_view.store(false, std::sync::atomic::Ordering::Relaxed);
+        self.alike_turned = None;
+        self.turn_axes = None;
+        self.turn_axes_done = false;
         self.locating = true;
         self.locate_candidate = None;
         self.locate_origin = None;
@@ -1278,6 +1297,11 @@ impl Tracker {
         // The pass's model may have changed since the last loss; check sides anew next time.
         self.alike = None;
         self.alike_check = None;
+        self.alike_pairs_empty.store(false, std::sync::atomic::Ordering::Relaxed);
+        self.alike_single_view.store(false, std::sync::atomic::Ordering::Relaxed);
+        self.alike_turned = None;
+        self.turn_axes = None;
+        self.turn_axes_done = false;
         self.refused_fixed_jump = None;
         if let Some(ms) = self.frame_time_ms {
             if !self.pose_led && self.config.dense_marker.is_none() {
@@ -1432,6 +1456,11 @@ impl Tracker {
         self.forget_turn();
         self.alike = None;
         self.alike_check = None;
+        self.alike_pairs_empty.store(false, std::sync::atomic::Ordering::Relaxed);
+        self.alike_single_view.store(false, std::sync::atomic::Ordering::Relaxed);
+        self.alike_turned = None;
+        self.turn_axes = None;
+        self.turn_axes_done = false;
         self.last_accepted = None;
         if let Some(seed) = self.seed.take() {
             for &(p, n) in &seed.points {
@@ -2532,6 +2561,42 @@ impl Tracker {
         step.translation.length() <= self.config.slow_translation_mm && step.rotation.angle_between(Quat::IDENTITY) <= self.config.slow_rotation_rad
     }
 
+    /// Whether the turned-frame check must run before a lock: the pair check fired, or it had no
+    /// pairs to compare (point D, 2026-12-26). A pair verdict of "not alike" with pairs present
+    /// clears the part without it.
+    fn needs_turned_check(&self) -> bool {
+        self.alike == Some(true)
+            || (self.alike_pairs_empty.load(std::sync::atomic::Ordering::Relaxed)
+                && self.alike_single_view.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    /// The look-alike verdict for the status: the pair check's own verdict (a box, a jar), and
+    /// where it had no pairs to compare, the turned-frame check's once it ran (point D,
+    /// 2026-12-26). The turned-frame check decides the lock, not this flag: a frame that shows a
+    /// handle still goes on although the stored views look alike.
+    fn alike_verdict(&self) -> Option<bool> {
+        match self.alike {
+            None => None,
+            Some(true) => Some(true),
+            Some(false)
+                if !(self.alike_pairs_empty.load(std::sync::atomic::Ordering::Relaxed)
+                    && self.alike_single_view.load(std::sync::atomic::Ordering::Relaxed)) =>
+            {
+                Some(false)
+            }
+            _ => self.alike_turned.as_ref().map(|(_, refuse)| *refuse),
+        }
+    }
+
+    /// The model's principal axes for the turned-frame check, computed once per model.
+    fn turn_axes(&mut self) -> Option<recovery::TurnAxes> {
+        if !self.turn_axes_done {
+            self.turn_axes = recovery::TurnAxes::of(self);
+            self.turn_axes_done = true;
+        }
+        self.turn_axes
+    }
+
     /// One dense frame while locating in the tracker's own model ([`begin_locating`](Self::begin_locating)):
     /// aligned from the pose waiting for confirmation, a prior hint, the last pose and a handful
     /// of stored keyframes (another handful on each frame), accepted only with the re-location
@@ -2558,12 +2623,9 @@ impl Tracker {
             let step_mm = depth.map_or(0.0, |(d, _)| d.scale_mm);
             let fence = self.stored_fence(step_mm);
             let alike = self.step_alike(target, fence);
-            if alike == Some(true) {
-                self.last_fit.loss_reason = Some("alike");
-                self.returns.searched = self.frame_time_ms;
-                self.locate_attempts += 1;
-                return self.lost_while_locating(0, f32::INFINITY, 0.0);
-            }
+            // A pair verdict of "alike" no longer refuses here: whether the frame itself fits
+            // just as well turned is asked at the lock attempt (point D, 2026-12-26), so a part
+            // whose frame shows its feature can still be placed.
             if alike == Some(false) {
                 let gate = self.config.gates_mm.last().copied().unwrap_or(1.0);
                 if !recovery::off_plane(source, 2. * gate, 3. * fence).enough() {
@@ -2737,13 +2799,54 @@ impl Tracker {
                 self.last_fit.loss_reason = Some(why);
             }
             if recovery::contended(&self.returns.located) {
-                self.last_fit.loss_reason = Some("ambiguous");
+                // A fired pair verdict explains the loss better than the contention does: the
+                // stored views already say the sides look alike (point D, 2026-12-26).
+                self.last_fit.loss_reason = Some(if self.alike == Some(true) { "alike" } else { "ambiguous" });
                 confirming = None;
             }
             self.returns.searched = self.frame_time_ms;
             // Only the best place can be confirmed, not a weaker one that is merely watched, and
             // only once every stored view has been tried (and the look-alike check has finished).
             let first = self.returns.located.first().filter(|p| p.frames >= frames).map(|p| p.last);
+            // Point D (2026-12-26): a frame that fits just as well turned about a model axis
+            // cannot be placed by its shape. Asked at the lock attempt, once per pose, when the
+            // stored views could not clear the part (the pair check fired or had no pairs).
+            if fence.is_some() && self.alike.is_some() && confirming.is_some() && self.needs_turned_check() {
+                let (r, _) = confirming.as_ref().unwrap();
+                let asked = self.alike_turned.as_ref().is_some_and(|(p, _)| self.same_fit(p, &r.pose));
+                let refuse = if asked {
+                    self.alike_turned.as_ref().unwrap().1
+                } else {
+                    let axes = self.turn_axes();
+                    let pair_fired = self.alike == Some(true);
+                    let empty = self.alike_pairs_empty.load(std::sync::atomic::Ordering::Relaxed)
+                        && self.alike_single_view.load(std::sync::atomic::Ordering::Relaxed);
+                    let refuse = axes.is_some_and(|axes| {
+                        if pair_fired {
+                            // The pair verdict stands unless the frame clearly does not fit
+                            // turned: every fit that stayed apart must lose clear share (a handle
+                            // or relief the frame shows), so a part whose sides differ can still
+                            // be placed and a marginal fit cannot talk its way past the verdict.
+                            let t = self.fits_turned(&fit_source, target, &r.pose, &axes, &recovery::TURN_SIDES_DEG, false);
+                            t.best_apart.is_none_or(|s| s >= t.cand - recovery::TURN_CLEAR_MARGIN)
+                        } else if empty {
+                            // No two stored views to compare (a smooth round part stores one):
+                            // refused only when the surface does not constrain the pose either,
+                            // so a frame with corners or relief still places it.
+                            self.fits_turned(&fit_source, target, &r.pose, &axes, &recovery::TURN_LOCAL_DEG, true).alike
+                        } else {
+                            false
+                        }
+                    });
+                    self.alike_turned = Some((r.pose, refuse));
+                    refuse
+                };
+                if refuse {
+                    self.last_fit.loss_reason = Some("alike");
+                    self.returns.searched = self.frame_time_ms;
+                    confirming = None;
+                }
+            }
             if fence.is_some() && self.alike.is_none() {
                 if confirming.is_some() {
                     self.last_fit.loss_reason = Some("confirming");
@@ -3142,7 +3245,7 @@ impl Tracker {
             too_fast_to_fuse: false,
             only_flat: false,
             locating: self.is_locating(),
-            sides_alike: self.locating && self.alike == Some(true),
+            sides_alike: self.locating && self.alike_verdict() == Some(true),
         }
     }
 
