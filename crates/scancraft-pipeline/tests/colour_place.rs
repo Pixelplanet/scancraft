@@ -191,3 +191,58 @@ fn gap_needs_two_distinct_pictures_before_placing_the_frame() {
         assert!(status.current_pose.translation.length() < 3.);
     }
 }
+
+// Most of the visible surface has no useful texture or orientation.
+// A single archived view also leaves no pair for the shape comparison.
+#[test]
+fn small_print_places_a_single_view_on_a_dominant_plane() {
+    fn patch(i: u64) -> SensorFrame {
+        let mut f = frame(5, i);
+        let image = &mut f.color.as_mut().unwrap().image;
+        for (index, pixel) in image.data.chunks_exact_mut(3).enumerate() {
+            if !(224..416).contains(&(index % 640)) || !(180..332).contains(&(index / 640)) {
+                pixel.fill(128);
+            }
+        }
+        f
+    }
+
+    for printed in [false, true] {
+        let config = ScanConfig {
+            tracking: TrackingMode::Feature,
+            color_texture: true,
+            ..Default::default()
+        };
+        let mut tracker = Tracker::new();
+        let mut pipeline = pipeline_for(&config, 150., 450.).unwrap();
+        let first = patch(1);
+        pipeline.process(&first, &mut tracker).unwrap();
+        tracker.flush();
+        assert_eq!(tracker.keyframes().len(), 1);
+        let mut next = pipeline_for(&config, 150., 450.).unwrap();
+        if printed {
+            let rgb = first.color.as_ref().unwrap();
+            let picture = RgbKeyframe::new(
+                1,
+                rgb,
+                rgb.camera.clone().unwrap(),
+                Transform::default(),
+                1.,
+                1,
+            )
+            .unwrap();
+            next.color.as_mut().unwrap().seed_places(vec![picture]);
+        }
+        assert!(tracker.begin_locating());
+        next.start_locating(&tracker);
+        let tentative = next.process(&patch(20), &mut tracker).unwrap();
+        assert_eq!(tentative.state, TrackingState::Lost);
+        assert_eq!(tracker.keyframes().len(), 1);
+        let status = next.process(&patch(21), &mut tracker).unwrap();
+        assert_eq!(status.state != TrackingState::Lost, printed);
+        if printed {
+            assert!(status.current_pose.translation.length() < 3.);
+            assert!(status.current_pose.rotation.angle_between(glam::Quat::IDENTITY) < 0.02);
+        }
+    }
+}
