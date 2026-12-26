@@ -10,7 +10,7 @@ use crate::math::{cholesky_solve, congruent, dot, mul, Pose, M6, V6};
 use crate::refine::{agrees, groups, Settings};
 use glam::{DMat3, DVec3};
 use rayon::prelude::*;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 const SHORT_BLOCK: usize = 5;
 const LONG_BLOCKS: usize = 4;
@@ -211,6 +211,34 @@ pub fn holdout(
     s: &Settings,
     cancel: &AtomicBool,
 ) -> Option<HoldOut> {
+    fn noop(_: f64) {}
+    holdout_inner(before, after, middles, frames, links, s, cancel, &noop)
+}
+
+/// Like [`holdout`], but reports the share of the hidden frames judged so far, 0.0..=1.0.
+pub(crate) fn holdout_with_progress(
+    before: &[Pose],
+    after: &[Pose],
+    middles: &[DVec3],
+    frames: &[usize],
+    links: &[Link],
+    s: &Settings,
+    cancel: &AtomicBool,
+    progress: &(dyn Fn(f64) + Sync),
+) -> Option<HoldOut> {
+    holdout_inner(before, after, middles, frames, links, s, cancel, progress)
+}
+
+fn holdout_inner(
+    before: &[Pose],
+    after: &[Pose],
+    middles: &[DVec3],
+    frames: &[usize],
+    links: &[Link],
+    s: &Settings,
+    cancel: &AtomicBool,
+    progress: &(dyn Fn(f64) + Sync),
+) -> Option<HoldOut> {
     let n = frames.len();
     let mut jobs: Vec<(bool, Vec<usize>)> = Vec::new();
     for first in 0..SHORT_EVERY {
@@ -240,6 +268,8 @@ pub fn holdout(
             }
         }
     }
+    let htotal: usize = jobs.iter().map(|(_, h)| h.len()).sum::<usize>().max(1);
+    let hdone = AtomicUsize::new(0);
     let results: Vec<(bool, Vec<(f64, f64)>)> = jobs
         .par_iter()
         .map(|(long, hidden)| {
@@ -247,6 +277,7 @@ pub fn holdout(
             if cancel.load(Ordering::Relaxed) {
                 return (*long, out);
             }
+            progress(hdone.load(Ordering::Relaxed) as f64 / htotal as f64);
             let is_hidden = |i: usize| hidden.binary_search(&i).is_ok();
             let rest: Vec<Link> = links
                 .iter()
@@ -276,6 +307,11 @@ pub fn holdout(
                 .collect();
             let piece = pieces(before.len(), &holding);
             for &h in hidden {
+                let k = hdone.fetch_add(1, Ordering::Relaxed) + 1;
+                progress(k as f64 / htotal as f64);
+                if cancel.load(Ordering::Relaxed) {
+                    return (*long, out);
+                }
                 let mut own: Vec<&Link> = adj[h]
                     .iter()
                     .map(|&idx| &links[idx])

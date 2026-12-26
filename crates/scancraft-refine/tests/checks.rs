@@ -17,11 +17,14 @@ use scancraft_refine::graph::{solve, Link};
 use scancraft_refine::holdout::{holdout, single};
 use scancraft_refine::math::{Pose, M6};
 use scancraft_refine::pair::{register, Pair, PairSettings};
-use scancraft_refine::{refine_pass, Cancelled, Decision, Report, Settings, Verdict};
+use scancraft_refine::{
+    refine_pass, refine_pass_with_progress, Cancelled, Decision, Report, Settings, Verdict,
+};
 use scancraft_slam::KeyframeData;
 use std::collections::BTreeMap;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
+use std::time::Instant;
 
 /// Enough for the parts here, and a hundredth of a second to register.
 const PICTURE: Camera = Camera {
@@ -2160,4 +2163,87 @@ fn a_fault_free_small_far_pass_is_left_as_stored() {
         ..s.clone()
     };
     assert!(check(&frames, &eager).moved, "rule off: nothing moved");
+}
+
+/// Third review, finding 4: progress and cancel. On a pass whose check takes seconds, the
+/// callback reports the stage and the share done, never backwards, at least every second, and
+/// ends at Done; Cancel set 200 ms in ends the check within a second.
+#[test]
+fn progress_is_monotone_and_cancel_ends_the_check_within_a_second() {
+    // The review's brick ring at full resolution with depth noise: the check takes seconds.
+    let shape = brick();
+    let scene = |q: DVec3| shape.sdf(q);
+    let ring_of = |k: usize| -> Pose {
+        orbit(CENTRE, 300.0, 3.7 * k as f64, 32.0 + 8.0 * (k as f64 * 0.17).sin())
+    };
+    let frames: Vec<KeyframeData> = (0..200)
+        .map(|i| {
+            let mut d = depth(&scene, &ring_of(i), Camera::FULL);
+            noise::noisy_depth(&mut d, noise::seed_for(4411, "brick"), i as u64);
+            let truth = ring_of(i);
+            let mut f = store(i as u64, &d, &truth, 4);
+            put(&mut f, &truth);
+            f
+        })
+        .collect();
+    let stored = stored(&frames);
+
+    let events: Mutex<Vec<(Instant, &'static str, f64)>> = Mutex::new(Vec::new());
+    let t0 = Instant::now();
+    let report = refine_pass_with_progress(
+        &stored,
+        &Settings::default(),
+        &AtomicBool::new(false),
+        &|p| {
+            events.lock().unwrap().push((Instant::now(), p.stage, p.done));
+        },
+    )
+    .expect("not cancelled");
+    let seconds = t0.elapsed().as_secs_f64();
+    let ev = events.lock().unwrap();
+    assert!(ev.len() >= 2, "no progress reported");
+    let mut last = 0.0f64;
+    let mut max_gap = 0.0f64;
+    let mut prev = t0;
+    let mut stages: Vec<&str> = Vec::new();
+    for (t, stage, done) in ev.iter() {
+        assert!(*done >= last - 1e-9, "progress went backwards: {last} -> {done}");
+        assert!((0.0..=1.0).contains(done), "share out of range: {done}");
+        max_gap = max_gap.max(t.duration_since(prev).as_secs_f64());
+        prev = *t;
+        last = *done;
+        if !stages.contains(stage) {
+            stages.push(stage);
+        }
+    }
+    assert_eq!(last, 1.0, "the last report is not Done at 1.0");
+    assert_eq!(ev.last().unwrap().1, "Done");
+    assert!(stages.len() >= 3, "too few stages: {stages:?}");
+    eprintln!(
+        "progress: {} reports, stages {stages:?}, largest gap {max_gap:.2}s over a {seconds:.1}s check, decision {:?}",
+        ev.len(),
+        report.decision
+    );
+    assert!(
+        max_gap <= 1.0,
+        "no progress for {max_gap:.2}s of a {seconds:.1}s check"
+    );
+    drop(ev);
+
+    // Cancel set 200 ms in: the check must end within a second.
+    let cancel = AtomicBool::new(false);
+    let latency = std::thread::scope(|scope| {
+        let handle = scope.spawn(|| refine_pass(&stored, &Settings::default(), &cancel));
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let set = Instant::now();
+        cancel.store(true, Ordering::Relaxed);
+        let result = handle.join().expect("the check thread joins");
+        assert!(
+            matches!(result, Err(Cancelled)),
+            "cancel did not stop the check"
+        );
+        set.elapsed().as_secs_f64()
+    });
+    eprintln!("cancel: check ended {latency:.2}s after Cancel was set");
+    assert!(latency < 1.0, "cancel took {latency:.2}s");
 }

@@ -3,7 +3,7 @@
 
 use crate::frame::{Frame, Sight};
 use crate::graph::{solve, Hold, Link};
-use crate::holdout::{holdout, single, HoldOut, Predicted};
+use crate::holdout::{holdout_with_progress, single, HoldOut, Predicted};
 use crate::math::{add_outer, dot, eigen, mirror, Pose, M6, V6};
 use crate::pair::{look, register, Look, Pair, PairSettings};
 use glam::DVec3;
@@ -11,7 +11,9 @@ use rayon::prelude::*;
 use scancraft_core::Transform;
 use scancraft_slam::KeyframeData;
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Mutex;
+use std::time::Instant;
 
 /// One stored frame and when it was measured. Numbers and times may start again with each session.
 #[derive(Clone, Copy, Debug)]
@@ -207,7 +209,7 @@ impl Report {
         fn count(n: usize) -> String {
             format!("{n} frame{}", if n == 1 { "" } else { "s" })
         }
-        let mut out = match &self.decision {
+        let out = match &self.decision {
             Decision::Unchanged(why) => format!("Unchanged. {why}"),
             Decision::Changed => {
                 let (_main_frames, aside_frames, unchecked_frames) = if self.groups.is_empty() {
@@ -320,6 +322,69 @@ impl Report {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Cancelled;
 
+/// Progress of a check: the stage and the share done, 0.0..=1.0. The share never goes backwards,
+/// and the callback fires at least every second while the check works.
+#[derive(Clone, Copy, Debug)]
+pub struct Progress {
+    pub stage: &'static str,
+    pub done: f64,
+}
+
+/// Calls the progress callback. The share done never goes backwards; a share that advanced or
+/// half a second since the last call fires it. Each `run` works in its own share of the whole
+/// check, so a strict second try continues where the first left off instead of going back.
+struct Reporter<'a> {
+    f: &'a (dyn Fn(Progress) + Sync),
+    /// Last share reported, when, and the base and span the current `run` works in.
+    state: Mutex<(f64, Instant, f64, f64)>,
+}
+
+impl<'a> Reporter<'a> {
+    fn new(f: &'a (dyn Fn(Progress) + Sync)) -> Self {
+        Self {
+            f,
+            state: Mutex::new((-1.0, Instant::now(), 0.0, 1.0)),
+        }
+    }
+
+    /// The share of the whole check one `run` call works in: its local 0..=1 maps to
+    /// base..base+span.
+    fn set_scale(&self, base: f64, span: f64) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.2 = base;
+        st.3 = span;
+    }
+
+    fn emit_global(&self, stage: &'static str, done: f64) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        if done < st.0 - 1e-9 {
+            return;
+        }
+        let first = st.0 < 0.0;
+        if !first && done <= st.0 + 0.004 && now.duration_since(st.1).as_secs_f64() < 0.5 {
+            return;
+        }
+        if done > st.0 {
+            st.0 = done;
+        }
+        st.1 = now;
+        (self.f)(Progress {
+            stage,
+            done: st.0.max(0.0),
+        });
+    }
+
+    /// `done` local to the current `run`, mapped into its share of the whole check.
+    fn emit(&self, stage: &'static str, done: f64) {
+        let (base, span) = {
+            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            (st.2, st.3)
+        };
+        self.emit_global(stage, base + span * done);
+    }
+}
+
 struct Pass<'a> {
     stored: &'a [StoredFrame<'a>],
     /// Places of the kept frames; everything below counts in kept frames.
@@ -328,6 +393,7 @@ struct Pass<'a> {
     poses: Vec<Pose>,
     s: &'a Settings,
     cancel: &'a AtomicBool,
+    reporter: Reporter<'a>,
 }
 
 /// How much of frame `a` lies where `b` could measure surface, 0..=1.
@@ -371,20 +437,32 @@ impl Pass<'_> {
         poses[b].inverse().then(&poses[a])
     }
 
-    /// For every frame, the later frames that share surface with it at `poses`.
-    fn neighbours(&self, poses: &[Pose]) -> Vec<Vec<usize>> {
+    /// For every frame, the later frames that share surface with it at `poses`. `lo` and `span`
+    /// are the share of the check this search works in, for the progress callback.
+    fn neighbours(
+        &self,
+        poses: &[Pose],
+        lo: f64,
+        span: f64,
+    ) -> Result<Vec<Vec<usize>>, Cancelled> {
         let n = self.frames.len();
+        let done = AtomicUsize::new(0);
         (0..n)
             .into_par_iter()
             .map(|i| {
-                (i + 1..n)
+                self.cancelled()?;
+                let near: Vec<usize> = (i + 1..n)
                     .filter(|&j| {
                         let rel = self.rel(poses, i, j);
                         rel.angle_deg() <= self.s.max_turn_deg
                             && overlap(&self.frames[i], &self.frames[j], &rel, self.s)
                                 >= self.s.min_overlap
                     })
-                    .collect()
+                    .collect();
+                let k = done.fetch_add(1, Ordering::Relaxed) + 1;
+                self.reporter
+                    .emit("Checking frame pairs", lo + span * k as f64 / n as f64);
+                Ok(near)
             })
             .collect()
     }
@@ -414,17 +492,25 @@ impl Pass<'_> {
         &self,
         poses: &[Pose],
         pairs: &[(usize, usize)],
+        lo: f64,
+        span: f64,
     ) -> Result<Vec<Option<Pair>>, Cancelled> {
+        let total = pairs.len().max(1);
+        let done = AtomicUsize::new(0);
         let found = pairs
             .par_iter()
             .map(|&(a, b)| {
                 self.cancelled()?;
-                Ok(register(
+                let pair = register(
                     &self.frames[a],
                     &self.frames[b],
                     &self.rel(poses, a, b),
                     &self.s.pair,
-                ))
+                );
+                let k = done.fetch_add(1, Ordering::Relaxed) + 1;
+                self.reporter
+                    .emit("Checking frame pairs", lo + span * k as f64 / total as f64);
+                Ok(pair)
             })
             .collect::<Result<Vec<_>, Cancelled>>()?;
         Ok(found)
@@ -975,7 +1061,33 @@ pub fn refine_pass_traced(
     cancel: &AtomicBool,
     trace: &mut Trace,
 ) -> Result<Report, Cancelled> {
-    let refuse = |reason: &str| Ok(unchanged(stored, reason));
+    fn noop(_: Progress) {}
+    refine_pass_inner(stored, s, cancel, trace, &noop)
+}
+
+/// Checks a finished pass and reports progress: the stage and the share done, never backwards,
+/// at least every second while the check works, and `Done` at 1.0 when it ends.
+pub fn refine_pass_with_progress(
+    stored: &[StoredFrame],
+    s: &Settings,
+    cancel: &AtomicBool,
+    progress: &(dyn Fn(Progress) + Sync),
+) -> Result<Report, Cancelled> {
+    refine_pass_inner(stored, s, cancel, &mut Trace::default(), progress)
+}
+
+fn refine_pass_inner(
+    stored: &[StoredFrame],
+    s: &Settings,
+    cancel: &AtomicBool,
+    trace: &mut Trace,
+    progress: &(dyn Fn(Progress) + Sync),
+) -> Result<Report, Cancelled> {
+    let reporter = Reporter::new(progress);
+    let refuse = |reason: &str| {
+        reporter.emit_global("Done", 1.0);
+        Ok(unchanged(stored, reason))
+    };
     if stored.iter().any(|f| !f.data.discarded && !f.data.keyframe) {
         return refuse("This pass holds frames that were placed by markers or laser lines, and only passes placed by shape or colour can be checked.");
     }
@@ -994,10 +1106,22 @@ pub fn refine_pass_traced(
     {
         return refuse("The pass was saved without the empty space its frames saw through, so contradictions cannot be found.");
     }
+    reporter.set_scale(0.0, 0.05);
+    reporter.emit_global("Reading frames", 0.0);
+    let total = kept.len().max(1);
+    let built = AtomicUsize::new(0);
     let frames: Vec<Frame> = kept
         .par_iter()
-        .map(|&i| Frame::new(stored[i].data))
-        .collect();
+        .map(|&i| {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(Cancelled);
+            }
+            let frame = Frame::new(stored[i].data);
+            let k = built.fetch_add(1, Ordering::Relaxed) + 1;
+            reporter.emit("Reading frames", k as f64 / total as f64);
+            Ok(frame)
+        })
+        .collect::<Result<Vec<_>, Cancelled>>()?;
     let poses: Vec<Pose> = kept
         .iter()
         .map(|&i| Pose::of(&stored[i].data.pose))
@@ -1009,21 +1133,24 @@ pub fn refine_pass_traced(
         poses,
         s,
         cancel,
+        reporter,
     };
-    let (report, loosened) = run(&pass, trace, false)?;
+    let (report, loosened) = run(&pass, trace, false, 0.05, 0.90)?;
     // The limits that follow a frame's own neighbours downwards admit links that the pass's usual
     // ones refuse. Where the solution then predicts no hidden link better, try without them: a
     // second try must show a clear margin so noise near the threshold cannot flip a refusal.
     if loosened && !report.moved && report.holdout.is_some() {
         trace.say("no proven gain: again without the loosened limits".into());
-        let (again, _) = run(&pass, trace, true)?;
+        let (again, _) = run(&pass, trace, true, 0.95, 0.04)?;
         if strict_retry_proven(&again, s) {
+            pass.reporter.emit_global("Done", 1.0);
             return Ok(again);
         }
         if again.moved {
             trace.say("strict retry gain too small: keeping refusal".into());
         }
     }
+    pass.reporter.emit_global("Done", 1.0);
     Ok(report)
 }
 
@@ -1054,7 +1181,14 @@ const ROUNDS: usize = 5;
 
 /// `strict`: every frame is judged by the pass's usual quality, not its neighbours'. Also says
 /// whether a link was admitted that the usual limits refuse.
-fn run(pass: &Pass, trace: &mut Trace, strict: bool) -> Result<(Report, bool), Cancelled> {
+fn run(
+    pass: &Pass,
+    trace: &mut Trace,
+    strict: bool,
+    base: f64,
+    span: f64,
+) -> Result<(Report, bool), Cancelled> {
+    pass.reporter.set_scale(base, span);
     let s = pass.s;
     let n = pass.frames.len();
     let mut counts = LinkCounts::default();
@@ -1074,7 +1208,11 @@ fn run(pass: &Pass, trace: &mut Trace, strict: bool) -> Result<(Report, bool), C
     let mut doubted: Vec<(usize, usize)> = Vec::new();
     let mut last_against: Vec<(usize, usize)> = Vec::new();
     for round in 0..ROUNDS {
-        let near = pass.neighbours(&poses);
+        // The rounds work in the first 60 % of this run; each round in its own band, the pair
+        // search and registration in most of it (they are the slow part).
+        let band = 0.60 / ROUNDS as f64;
+        let lo = band * round as f64;
+        let near = pass.neighbours(&poses, lo, band * 0.15)?;
         let mut pairs = pass.choose(&near);
         let linked_set: BTreeSet<(usize, usize)> =
             links.iter().filter(|l| !l.firm).map(|l| (l.a, l.b)).collect();
@@ -1093,7 +1231,7 @@ fn run(pass: &Pass, trace: &mut Trace, strict: bool) -> Result<(Report, bool), C
         });
         pass.cancelled()?;
         trace.say(format!("round {round}: {} pairs chosen", pairs.len()));
-        let found = pass.register(&poses, &pairs)?;
+        let found = pass.register(&poses, &pairs, lo + band * 0.15, band * 0.55)?;
         trace.say(format!("round {round}: registered"));
         let u = *usual.get_or_insert_with(|| {
             let u = Usual::of(&pairs, &found);
@@ -1153,7 +1291,16 @@ fn run(pass: &Pass, trace: &mut Trace, strict: bool) -> Result<(Report, bool), C
             .filter(|l| !l.firm)
             .map(|l| (l.a, l.b))
             .collect();
-        for part in groups(n, &linked, &[]).into_iter().filter(|p| p.len() > 1) {
+        let solves: Vec<Vec<usize>> = groups(n, &linked, &[])
+            .into_iter()
+            .filter(|p| p.len() > 1)
+            .collect();
+        let stotal = solves.len().max(1);
+        for (si, part) in solves.into_iter().enumerate() {
+            pass.reporter.emit(
+                "Solving places",
+                lo + band * (0.70 + 0.15 * si as f64 / stotal as f64),
+            );
             let mut free = vec![false; n];
             part[1..].iter().for_each(|&i| free[i] = true);
             let inside = |i: usize| part.binary_search(&i).is_ok();
@@ -1210,10 +1357,12 @@ fn run(pass: &Pass, trace: &mut Trace, strict: bool) -> Result<(Report, bool), C
         // (A pair tried twice speaks once.)
         doubted.sort_unstable();
         doubted.dedup();
+        let atotal = doubted.len().max(1);
+        let adone = AtomicUsize::new(0);
         let against: Vec<bool> = doubted
             .par_iter()
             .map(|&(a, b)| {
-                look(
+                let still = look(
                     &pass.frames[a],
                     &pass.frames[b],
                     &pass.rel(&poses, a, b),
@@ -1221,7 +1370,13 @@ fn run(pass: &Pass, trace: &mut Trace, strict: bool) -> Result<(Report, bool), C
                 )
                 .0
                 .conflict()
-                    > limits.max_through
+                    > limits.max_through;
+                let k = adone.fetch_add(1, Ordering::Relaxed) + 1;
+                pass.reporter.emit(
+                    "Solving places",
+                    lo + band * (0.85 + 0.10 * k as f64 / atotal as f64),
+                );
+                still
             })
             .collect();
         let against: Vec<(usize, usize)> = doubted
@@ -1244,6 +1399,7 @@ fn run(pass: &Pass, trace: &mut Trace, strict: bool) -> Result<(Report, bool), C
             agreeing.len(),
             parts.iter().map(|p| (p[0], p.len())).collect::<Vec<_>>()
         ));
+        pass.reporter.emit("Solving places", lo + band);
         let largest = parts.iter().map(Vec::len).max().unwrap_or(0);
         if round > 0 && (largest == n || largest <= joined) {
             break;
@@ -1750,7 +1906,7 @@ fn prove_main_places(
     let mut done = vec![false; n];
     // Deterministic rounds: the settled set is snapshotted per round, frames are tested in
     // parallel, and the proven join the settled set for the next round.
-    for _round in 0..4 {
+    for round in 0..4 {
         let snapshot = trusted.clone();
         let remaining: Vec<usize> = tested
             .iter()
@@ -1760,6 +1916,9 @@ fn prove_main_places(
         if remaining.is_empty() {
             break;
         }
+        let rlo = 0.86 + 0.02 * round as f64;
+        let rtotal = remaining.len().max(1);
+        let rdone = AtomicUsize::new(0);
         let results: Vec<(usize, PlaceProof)> = remaining
             .par_iter()
             .map(|&f| {
@@ -1767,7 +1926,11 @@ fn prove_main_places(
                     return (f, PlaceProof::NoEvidence);
                 }
                 let ps = partners_of(f, &snapshot);
-                (f, check_main_place(pass, f, poses, &ps, usual))
+                let proof = check_main_place(pass, f, poses, &ps, usual);
+                let k = rdone.fetch_add(1, Ordering::Relaxed) + 1;
+                pass.reporter
+                    .emit("Proving kept places", rlo + 0.02 * k as f64 / rtotal as f64);
+                (f, proof)
             })
             .collect();
         if pass.cancelled().is_err() {
@@ -1887,6 +2050,7 @@ fn finish(
 ) -> Result<Report, Cancelled> {
     let s = pass.s;
     let n = pass.frames.len();
+    pass.reporter.emit("Weighing hidden frames", 0.62);
     let frame_points: Vec<usize> = (0..n)
         .map(|i| pass.stored[pass.kept[i]].data.points.len())
         .collect();
@@ -2134,8 +2298,20 @@ fn finish(
     let mut why = String::from(FITS_AS_STORED);
     if largest > s.min_move_mm {
         pass.cancelled()?;
-        let h =
-            holdout(&pass.poses, &poses, &middles, &main, &own, s, pass.cancel).ok_or(Cancelled)?;
+        let h = holdout_with_progress(
+            &pass.poses,
+            &poses,
+            &middles,
+            &main,
+            &own,
+            s,
+            pass.cancel,
+            &|share: f64| {
+                pass.reporter
+                    .emit("Weighing hidden frames", 0.62 + 0.06 * share)
+            },
+        )
+        .ok_or(Cancelled)?;
         trace.say(format!("largest move {largest:.2} mm, hold-out {h:?}"));
         report.moved = h.better(s);
         report.holdout = Some(h);
@@ -2149,9 +2325,19 @@ fn finish(
         let few = far.len() * FEW <= main.len();
         if few || h.small_gain(s) {
             let right = |i: usize| inside(i) && !odd.contains(&i);
+            let ptotal = odd.len().max(1);
+            let pdone = AtomicUsize::new(0);
             let proofs: Vec<Option<Vec<(f64, f64)>>> = odd
                 .par_iter()
-                .map(|&i| single(&pass.poses, i, right, &own, s, pass.cancel))
+                .map(|&i| {
+                    let proof = single(&pass.poses, i, right, &own, s, pass.cancel);
+                    let k = pdone.fetch_add(1, Ordering::Relaxed) + 1;
+                    pass.reporter.emit(
+                        "Weighing hidden frames",
+                        0.68 + 0.04 * k as f64 / ptotal as f64,
+                    );
+                    proof
+                })
                 .collect();
             pass.cancelled()?;
             changed = odd
@@ -2230,6 +2416,7 @@ fn finish(
             });
         }
     }
+    pass.reporter.emit("Weighing hidden frames", 0.72);
     // The main part as it will be, and every other group against it.
     let solved = poses;
     let mut poses = pass.poses.clone();
@@ -2256,6 +2443,10 @@ fn finish(
             continue;
         }
         pass.cancelled()?;
+        pass.reporter.emit(
+            "Placing the parts",
+            0.72 + 0.13 * g as f64 / parts.len().max(1) as f64,
+        );
         let mut places = pass.places(part, &main, &poses, &usual);
         // Poses that could not be proven may still be right: a group that fits them is not
         // condemned for the main part's own drift.
@@ -2350,8 +2541,10 @@ fn finish(
             set_aside_frame[i] = true;
         }
     }
+    pass.reporter.emit("Proving kept places", 0.86);
     let condemned =
         prove_main_places(pass, &main, &poses, &set_aside_frame, &usual, trace);
+    pass.reporter.emit("Proving kept places", 0.95);
     if !condemned.is_empty() {
         for &i in &condemned {
             poses[i] = pass.poses[i];
@@ -2425,6 +2618,7 @@ fn finish(
             few_turn,
             weak_shape_frames,
         );
+    pass.reporter.emit("Summarising", 0.98);
     let raw_groups: Vec<Group> = parts
         .iter()
         .zip(verdicts)
