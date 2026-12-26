@@ -529,6 +529,78 @@ fn save_as_after_a_failed_folder_save_brings_the_staged_raw_recording() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+#[test]
+fn a_raw_staging_failure_stops_the_save_and_a_retry_brings_the_recording() {
+    let root = temp_dir("raw-staging-failure");
+    let mut app = app();
+    add_fixed_pass(&mut app, 1, table_and_block(), Transform::default());
+    let staging = root.join("staging");
+    std::fs::create_dir_all(staging.join("pass-1")).unwrap();
+    std::fs::write(staging.join("pass-1/raw.bin"), b"the only recording").unwrap();
+    app.project.staging = Some(staging.clone());
+    let first = root.join("A");
+    // A directory is not another project's file, so no conflict question hides the save fault.
+    std::fs::create_dir_all(first.join("pass-1/raw.bin")).unwrap();
+    app.save_project(first.clone());
+    finish_job(&mut app);
+    assert!(app.project.path.is_none(), "a save without its raw recording was published: {}", app.status);
+    assert_eq!(std::fs::read(staging.join("pass-1/raw.bin")).unwrap(), b"the only recording");
+    let second = root.join("B");
+    app.save_project(second.clone());
+    finish_job(&mut app);
+    assert_eq!(app.project.path.as_deref(), Some(second.as_path()), "{}", app.status);
+    assert_eq!(std::fs::read(second.join("pass-1/raw.bin")).unwrap(), b"the only recording");
+    assert!(app.project.staging.is_none(), "the retry finishes the raw move: {}", app.status);
+    release(&mut app);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn an_existing_bundle_save_retries_a_retained_raw_recording() {
+    let root = temp_dir("existing-bundle-raw-retry");
+    let mut app = app();
+    add_fixed_pass(&mut app, 1, table_and_block(), Transform::default());
+    let staging = root.join("staging");
+    std::fs::create_dir_all(staging.join("pass-1")).unwrap();
+    std::fs::write(staging.join("pass-1/raw.bin"), b"first recording").unwrap();
+    app.project.staging = Some(staging.clone());
+    let bundle = root.join("A.scancraftz");
+    app.save_project(bundle.clone());
+    finish_job(&mut app);
+    assert_eq!(app.project.path.as_deref(), Some(bundle.as_path()), "{}", app.status);
+    let work = app.project.store.work_dir().expect("the bundle working folder");
+    let published = work.join("pass-1/raw.bin");
+    assert_eq!(std::fs::read(&published).unwrap(), b"first recording");
+    // A retained staging original beside a missing working-folder copy is the state a failed
+    // move leaves. Saving this same bundle must heal it, not publish the project without the raw.
+    std::fs::remove_file(&published).unwrap();
+    std::fs::create_dir_all(staging.join("pass-1")).unwrap();
+    std::fs::write(staging.join("pass-1/raw.bin"), b"retained recording").unwrap();
+    app.project.staging = Some(staging.clone());
+    app.save_project(bundle.clone());
+    finish_job(&mut app);
+    assert_eq!(std::fs::read(&published).unwrap(), b"retained recording", "the existing-bundle arm never retried the staging original: {}", app.status);
+    assert!(app.project.staging.is_none(), "the healed move leaves no staging original: {}", app.status);
+    release(&mut app);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn an_enumeration_error_keeps_the_saved_staging_folder() {
+    let root = temp_dir("raw-enumeration-error");
+    let staging = root.join("staging");
+    std::fs::create_dir_all(staging.join("pass-1")).unwrap();
+    let raw = staging.join("pass-1/raw.bin");
+    std::fs::write(&raw, b"the only recording").unwrap();
+    let project = root.join("project");
+    let mut retained = Some(staging.clone());
+    FAIL_RAW_ENUMERATION.with(|fail| fail.set(true));
+    clear_saved_staging(Some(&project), &mut retained);
+    assert_eq!(std::fs::read(&raw).unwrap(), b"the only recording", "an enumeration error let the cleanup delete the only raw copy");
+    assert_eq!(retained.as_deref(), Some(staging.as_path()), "the tab must keep the folder for a retry");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// The stop matrix: every file operation of the save, hard links and without, for every
 /// scenario; after each stop the project is opened like the app does.
 #[test]
