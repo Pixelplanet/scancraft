@@ -185,9 +185,7 @@ pub fn decode_mask_rle(rle: &[u8], expected_len: usize) -> Result<Vec<u8>, IoErr
 }
 
 pub fn write_live_masks(path: &Path, events: &[LiveMaskEvent]) -> Result<(), IoError> {
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
+    fsutil::ensure_parent(path)?;
     fsutil::atomic_write_with(path, |w| {
         let mut bw = BufWriter::new(w);
         bw.write_all(LIVE_MASK_MAGIC)?;

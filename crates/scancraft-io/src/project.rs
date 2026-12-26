@@ -34,10 +34,10 @@
 //! Should a save stop between the two steps, both files are real; the `.scancraft` file is the
 //! newer one and is the one used ([`locate`]).
 //!
-//! Every file of a save is written to a temporary file that is flushed; once all are written they
-//! are renamed over the old ones, the project file last ([`fsutil::all_or_nothing`]). A save that
-//! fails or is cut off while writing leaves the previous project as it was, also when one of the
-//! old files cannot be replaced (another program holds it open).
+//! Every file of a save is written into the save's own folder first; once all are written they
+//! are swapped in with replacing renames, the project file last ([`fsutil::save::save_set`]). A
+//! save that fails or is cut off while writing leaves the previous project as it was; one cut off
+//! during the swap is finished by the next open or save.
 //!
 //! A bundle (`<name>.scancraftz`, [`crate::bundle`]) is the same layout in one ZIP file.
 
@@ -905,9 +905,7 @@ pub fn save_project_carrying(dir: &Path, project: &ProjectFile, keyframes: &[(u3
             return Err(IoError::Parse(format!("pass {id}: the keyframe file {} is not inside the project folder", record.keyframes)));
         }
         let path = dir.join(&record.keyframes);
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
+        fsutil::ensure_parent(&path)?;
         write_keyframes(&path, kfs)?;
     }
     write_project_file(dir, &target, project.as_ref())

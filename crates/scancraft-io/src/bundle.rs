@@ -184,12 +184,13 @@ fn pass_id(dir: &str) -> Option<u32> {
 pub fn classify(rel: &str, raw_recordings: &[String]) -> Option<Item> {
     let name = rel.rsplit('/').next().unwrap_or(rel).to_ascii_lowercase();
     let top_level = !rel.contains('/');
-    let never = name.ends_with(".tmp")
+    // A save folder and a set-aside one are never part of the project: not bundled, not read.
+    let in_save_folder = rel.split('/').next().is_some_and(crate::fsutil::is_save_folder_name);
+    let never = in_save_folder
+        || name.ends_with(".tmp")
         || name.ends_with(".lock")
         || name.contains(".lock.stale-")
         || name == crate::workdir::STATE_FILE
-        || name == crate::fsutil::SAVE_JOURNAL_FILE
-        || name == crate::fsutil::SAVE_DONE_FILE
         || name.ends_with(&format!(".{BUNDLE_EXTENSION}"))
         || matches!(name.as_str(), "thumbs.db" | "desktop.ini" | ".ds_store")
         || (top_level && (name == LEGACY_PROJECT_FILE || name == MANIFEST_ENTRY));

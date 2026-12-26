@@ -399,9 +399,7 @@ impl CaptureRecord {
 }
 
 pub fn write_capture(path: &Path, record: &CaptureRecord) -> Result<(), IoError> {
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
+    fsutil::ensure_parent(path)?;
     let json = serde_json::to_vec_pretty(record).map_err(|e| IoError::Parse(e.to_string()))?;
     fsutil::atomic_write(path, &json)
 }
@@ -577,9 +575,7 @@ fn finite(v: f32) -> f32 {
 
 /// Writes a tracking log (CSV, one header line; see [`TrackRow`]).
 pub fn write_tracking_log(path: &Path, rows: &[TrackRow]) -> Result<(), IoError> {
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
+    fsutil::ensure_parent(path)?;
     fsutil::atomic_write_with(path, |w| {
         use std::io::Write;
         writeln!(w, "{TRACKING_MAGIC}")?;
@@ -617,9 +613,7 @@ pub fn write_calibration(dir: &Path, files: &[(String, Vec<u8>)]) -> Result<(), 
             continue;
         }
         let path = dir.join(name);
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
+        fsutil::ensure_parent(&path)?;
         fsutil::atomic_write(&path, bytes)?;
     }
     Ok(())
