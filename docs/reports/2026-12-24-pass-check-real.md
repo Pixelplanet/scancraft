@@ -299,3 +299,332 @@ after, and all 9 seeds ran on `hard_passes` `gap,good short` after.)
 Tests on the final code (`b561d4e7`): `CARGO_TARGET_DIR=/tmp/scancraft-target CARGO_INCREMENTAL=0 cargo test --release
 -j 4 -p scancraft-refine`, exit code 0, **61 passed, 0 failed** (21 unit tests + 40 tests in `tests/checks.rs`, 233 s,
 +28 s over baseline).
+
+## Third review fixes (2026-12-26, branch `agent/j-20261226-000319-4400`)
+
+The third review found six problems in the pass check. Five are fixed, each with a test that
+fails on the code before the fix; one (finding 6) was measured three ways and deliberately
+left as it was, with the numbers below. Commits: `6f2a3c97` (findings 2 and 1), `6b3ad6e1`
+(findings 3 and 5), `aa7e4d9c` (finding 4). All numbers here are from this sandbox
+(simulated passes; the nine private recordings are checked on the owner's side).
+
+### Finding 2 (high): frames kept or moved to a wrong place — fixed
+
+Wrong before: on `brick fifthturn` (half the pass turned 72°) seeds 4411 and 5522, about 27
+kept frames ended 90° / 270-370 mm off, moved there by the check itself, verdict Main, text
+speaking of "small drift"; on `block sym` one frame stayed 90° off inside a run whose other
+frames were set aside. Flat faces fit in several places when the boss is out of view, and
+such frames counted as Main.
+
+Fix: a main-part frame the check moved to a new place, or that stays while its neighbours in
+time were set aside or moved, counts as Main only when its place is proven against the
+settled frames. The proof judges the empty-space view between the frame and six settled
+partners at the place the check holds (a fit can slide along a flat face, so the place
+itself is judged, not a refined one), summed over the partners, by the check's own
+standards. A contradicted frame is set aside, back at its stored place.
+
+Measured (review_passes, before -> after): `brick fifthturn` seed 4411 wrong 20.5 % -> 0.0 %
+(73 -> 100 frames set aside), seed 5522 19.8 % -> 0.0 % (74 -> 100); `block sym` seed 4411
+0.7 % -> 0.0 % and seed 5522 0.6 % -> 0.0 % (one more frame set aside). The other 26 matrix
+cases are unchanged from before. Test `a_half_turned_run_is_set_aside_when_its_place_contradicts_the_settled_frames`
+fails before (a frame kept at 89.9° / 333 mm off) and passes after.
+
+What the proof costs (stated plainly): on `hard_passes` the family `block gap N first 3 half`
+(a flat block seen with the half camera, first frame stored 3° turned) the old code moved
+the frames to the right place on 7 of 741 passes (seeds 4411, 5522, 6633); the new code
+refuses on those 7 ("No clear gain") and leaves the one wrong frame at 3.0° / 13.3 mm —
+inside the 10° / 40 mm target, but a repair the old code made. On a flat face with the boss
+out of view the old "repair" was a fit that happened to land right; the proof cannot exclude
+a turned place there, so the check now refuses. The same passes ARE repaired under a
+different noise realisation (see "How the numbers were produced" below), so these sit
+exactly at the evidence threshold. This is the one target miss of this round; numbers in
+"Targets".
+
+### Finding 1 (high): a fault-free small or far pass bent and called "improved" — fixed
+
+Wrong before: on the review's small/far cases (a 28x20x27 mm part, noisy depth, one ring of
+100 or 200 frames at 300-380 mm, stored poses exact or jittered by 0.05° / 0.15 mm; seeds
+8123, 9077, 31-35 at 380 mm, 2468 at 300 mm and with 200 frames) the worst frame went from
+0.08° / 0.25 mm to 1.0-1.5° / 6-9 mm, and more than half the frames were called "weakly
+held". The depth noise gives the pair fits a common bias, and the hold-out confirms it
+because the hidden links carry the same bias.
+
+Fix: a whole-pass move now needs the stored places to be contradicted beyond what the noise
+does to a pair fit of this strength — measured from the scatter of the pair fits themselves
+in their weak directions (`Settings::move_noise_ratio`, default 30; the fault-free
+small/far passes measure 18-25, a real drift 40-72). Within the noise, the pass is left as
+stored. A real drift of the same size on a well-held part is still improved (the `driftturn`
+cases below). Test `a_fault_free_small_far_pass_is_left_as_stored` fails before (the pass
+moved) and passes after (bit-for-bit as stored).
+
+Measured after: all 18 small/far runs (the review's seeds, exact and jittered) keep every
+frame bit-for-bit as stored — wrong 0.0 % -> 0.0 %, p95 identical (0.00°/0.0 mm exact,
+0.07°/0.5 mm jittered), worst 0.08° / 0.7 mm, nothing set aside. The real-drift repairs are
+unchanged (`driftturn` wrong 49.6 % -> 0.0 % on all six matrix runs, worst after
+0.14-0.20° / 0.8-1.2 mm). One more good pass is no longer bent: `hard_passes` seed 5522
+`bracket good short 2` was moved by the old code (worst 0.04° -> 0.12°, its GOOD PASS WORSE
+flag) and is now left as stored (worst 0.05° / 0.2 mm, "No clear gain").
+
+### Finding 6 (low): an unchecked frame carried further off — measured, deliberately not changed
+
+The review's case (`hard_passes` `bracket long 600 drift 3`, seed 4411): one frame the check
+could not check was carried from 2.00° / 8.9 mm off to 2.65° / 11.7 mm. Three ways were
+measured (temporary switch, removed after measuring):
+
+| What happens to an unchecked frame | Review's case (wrong % before -> after, worst °/mm) | 18 gap case-runs (seeds 4411/5522/6633) |
+| --- | --- | --- |
+| Carried on, as today | 33.0 -> 0.2, worst 2.00/8.9 -> 2.65/11.7 | all wrong -> 0.0, no right frame dropped |
+| Left where it was stored | 33.0 -> 0.0, worst -> 0.13/0.6 | passes get MORE wrong, e.g. `bracket gap 47 drift 3` 26.5 -> 29.4 % (worst 2.04/9.1 -> 2.95/13.1), `block gap 47 drift 3` 22.2 -> 35.1 % |
+| Set aside | 33.0 -> 0.0, worst -> 0.13/0.6 | 14 RIGHT frames dropped per gap case |
+
+Leaving the frame where it was makes already-bad passes worse; setting it aside drops right
+frames — both break the owner's rules. Carrying introduces no wrong frame in any run and
+drops none; on the review's single case it leaves 0.2 % wrong (the carried frame, still
+within the 10° / 40 mm target). So the check keeps carrying, and the summary says when
+frames were not checked. **This finding is not fixed**; it stays open with these numbers.
+
+### Finding 3 (medium): the flat-turn warning on passes left as stored — fixed
+
+Wrong before: "Flat surfaces dominate this pass, so 90- or 180-degree turns cannot be ruled
+out" showed on fault-free passes the check left exactly as stored, right after "Nothing to
+improve" (the review saw it on 10 of 30 fault-free parts; the baseline `brick twice good`
+runs of seeds 4411/5522/6633 all showed it on an unchanged pass).
+
+Fix: the warning is set only when the check changed the pass (frames moved or set aside). A
+pass left as stored gets none, however flat the part; a pass the check did change keeps it
+(a drift repair on a cube still warns). Test `flat_turn_warning_only_when_the_check_changed_the_pass`:
+a fault-free 48-frame brick ring had the warning set before and has none after (fails
+before, passes after); the changed-pass half guards against losing the warning altogether.
+
+### Finding 5 (low): untrue or unclear sentences — fixed
+
+Summaries rewritten after `docs/architecture/ui-wording.md`: first what was done and to how
+many frames ("Changed. 13 set aside, 40 moved to a better place."), then at most one
+sentence on what stays uncertain (flat turns, sparse views, or a weakly held direction, in
+that order). "The kept frames already fit each other to within a millimetre" (an untested
+claim, printed also after set-asides) is now "Every frame fits its neighbours as stored.";
+"free space between the frames" and "predict hidden frames" are gone ("empty space", "the
+frames left out of the check"); "0 frames set aside, the places of the others improved" now
+counts the moved frames; a warning no longer sits next to "nothing to improve". New test
+`summaries_use_plain_words_and_never_contradict_themselves`; the summary tests updated.
+
+### Finding 4 (medium): no progress — fixed
+
+New public entry point `refine_pass_with_progress(stored, settings, cancel, callback)`: the
+callback receives the stage ("Reading frames", "Checking frame pairs", "Solving places",
+"Weighing hidden frames", "Placing the parts", "Proving kept places", "Summarising",
+"Done") and the share done 0.0-1.0. The share never goes backwards (a strict second try
+continues in the share the first left), and the callback fires at least every second while
+the check works — the hot loops report from inside (per frame read, per pair registered,
+per hidden frame in the hold-out, per frame in the kept-place proof). `refine_pass` and
+`refine_pass_traced` are unchanged.
+
+Measured on the review's brick ring (200 frames, full resolution, noise; 7.2 s check): 58
+reports over 7 stages, largest gap between reports 0.51 s, monotone, ending at Done 1.0.
+Cancel: set 200 ms in, the check ended 0.02 s later (target below 1 s). Cancel was already
+fast before the change — measured 0.00-0.02 s at offsets 0.2-15 s into a clean 600-frame
+pass (22.3 s check) and a contaminated 200-frame pass (9.3 s) — because registration checks
+the flag per pair, the solve per round, the hold-out per job and the kept-place proof per
+frame; one unchecked stretch (the hold-out's per-hidden-frame loop) got a check too. Test
+`progress_is_monotone_and_cancel_ends_the_check_within_a_second` does not compile before
+the change (no progress entry point) and passes after.
+
+### Final numbers, before -> after
+
+| case | wrong % stored->after, old code | wrong % stored->after, new code | set aside old->new | far after | worst after deg/mm |
+| --- | --- | --- | --- | --- | --- |
+| block driftturn seed 4411 | 49.6->0.0 | 49.6->0.0 | 0->0 | 0 | 0.14/0.8 |
+| block driftturn seed 5522 | 49.6->0.0 | 49.6->0.0 | 0->0 | 0 | 0.20/0.8 |
+| block driftturn seed 6633 | 49.6->0.0 | 49.6->0.0 | 0->0 | 0 | 0.16/0.8 |
+| block fifthturn seed 4411 | 50.0->0.0 | 50.0->0.0 | 100->100 | 0 | 0.00/0.0 |
+| block fifthturn seed 5522 | 49.9->49.9 | 49.9->49.9 | 0->0 | 100 | 72.00/322.2 |
+| block fifthturn seed 6633 | 50.0->0.0 | 50.0->0.0 | 100->100 | 0 | 0.00/0.0 |
+| block good seed 4411 | 0.0->0.0 | 0.0->0.0 | 0->0 | 0 | 0.00/0.0 |
+| block good seed 5522 | 0.0->0.0 | 0.0->0.0 | 0->0 | 0 | 0.00/0.0 |
+| block good seed 6633 | 0.0->0.0 | 0.0->0.0 | 0->0 | 0 | 0.00/0.0 |
+| block jumpturn seed 4411 | 50.0->0.0 | 50.0->0.0 | 100->100 | 0 | 0.00/0.0 |
+| block jumpturn seed 5522 | 49.9->0.0 | 49.9->0.0 | 100->100 | 0 | 0.00/0.0 |
+| block jumpturn seed 6633 | 50.0->0.0 | 50.0->0.0 | 100->100 | 0 | 0.00/0.0 |
+| block sym seed 4411 | 29.7->0.7 | 29.7->0.0 | 59->60 | 0 | 0.00/0.0 |
+| block sym seed 5522 | 29.7->0.6 | 29.7->0.0 | 59->60 | 0 | 0.00/0.0 |
+| block sym seed 6633 | 29.7->0.0 | 29.7->0.0 | 60->60 | 0 | 0.00/0.0 |
+| brick driftturn seed 4411 | 49.6->0.0 | 49.6->0.0 | 0->0 | 0 | 0.16/0.9 |
+| brick driftturn seed 5522 | 49.6->0.0 | 49.6->0.0 | 0->0 | 0 | 0.14/1.2 |
+| brick driftturn seed 6633 | 49.6->0.0 | 49.6->0.0 | 0->0 | 0 | 0.15/1.1 |
+| brick fifthturn seed 4411 | 50.0->20.5 | 50.0->0.0 | 73->100 | 0 | 0.17/1.2 |
+| brick fifthturn seed 5522 | 50.0->19.8 | 50.0->0.0 | 74->100 | 0 | 0.12/1.0 |
+| brick fifthturn seed 6633 | 50.0->50.0 | 50.0->50.0 | 0->0 | 100 | 72.00/322.1 |
+| brick good seed 4411 | 0.0->0.0 | 0.0->0.0 | 0->0 | 0 | 0.00/0.0 |
+| brick good seed 5522 | 0.0->0.0 | 0.0->0.0 | 0->0 | 0 | 0.00/0.0 |
+| brick good seed 6633 | 0.0->0.0 | 0.0->0.0 | 0->0 | 0 | 0.00/0.0 |
+| brick jumpturn seed 4411 | 50.0->0.0 | 50.0->0.0 | 100->100 | 0 | 0.00/0.0 |
+| brick jumpturn seed 5522 | 50.0->0.0 | 50.0->0.0 | 100->100 | 0 | 0.00/0.0 |
+| brick jumpturn seed 6633 | 50.0->0.0 | 50.0->0.0 | 100->100 | 0 | 0.00/0.0 |
+| brick sym seed 4411 | 29.2->0.0 | 29.2->0.0 | 60->60 | 0 | 0.00/0.0 |
+| brick sym seed 5522 | 29.2->0.0 | 29.2->0.0 | 60->60 | 0 | 0.00/0.0 |
+| brick sym seed 6633 | 29.2->0.0 | 29.2->0.0 | 60->60 | 0 | 0.00/0.0 |
+| small part, dist/frames | wrong % stored->after, new code | p95 stored->after deg/mm | far after | worst after deg/mm |
+| --- | --- | --- | --- | --- |
+| seed 8123 dist 380 frames 100 | 0.0->0.0 | 0.00/0.0->0.00/0.0 | 0 | 0.00/0.0 |
+| seed 8123 dist 380 frames 100 jitter | 0.0->0.0 | 0.07/0.5->0.07/0.5 | 0 | 0.08/0.6 |
+| seed 9077 dist 380 frames 100 | 0.0->0.0 | 0.00/0.0->0.00/0.0 | 0 | 0.00/0.0 |
+| seed 9077 dist 380 frames 100 jitter | 0.0->0.0 | 0.07/0.5->0.07/0.5 | 0 | 0.08/0.6 |
+| seed 31 dist 380 frames 100 | 0.0->0.0 | 0.00/0.0->0.00/0.0 | 0 | 0.00/0.0 |
+| seed 31 dist 380 frames 100 jitter | 0.0->0.0 | 0.07/0.5->0.07/0.5 | 0 | 0.08/0.6 |
+| seed 32 dist 380 frames 100 | 0.0->0.0 | 0.00/0.0->0.00/0.0 | 0 | 0.00/0.0 |
+| seed 32 dist 380 frames 100 jitter | 0.0->0.0 | 0.07/0.5->0.07/0.5 | 0 | 0.08/0.7 |
+| seed 33 dist 380 frames 100 | 0.0->0.0 | 0.00/0.0->0.00/0.0 | 0 | 0.00/0.0 |
+| seed 33 dist 380 frames 100 jitter | 0.0->0.0 | 0.07/0.5->0.07/0.5 | 0 | 0.08/0.7 |
+| seed 34 dist 380 frames 100 | 0.0->0.0 | 0.00/0.0->0.00/0.0 | 0 | 0.00/0.0 |
+| seed 34 dist 380 frames 100 jitter | 0.0->0.0 | 0.07/0.5->0.07/0.5 | 0 | 0.08/0.6 |
+| seed 35 dist 380 frames 100 | 0.0->0.0 | 0.00/0.0->0.00/0.0 | 0 | 0.00/0.0 |
+| seed 35 dist 380 frames 100 jitter | 0.0->0.0 | 0.07/0.5->0.07/0.5 | 0 | 0.08/0.6 |
+| seed 2468 dist 300 frames 100 | 0.0->0.0 | 0.00/0.0->0.00/0.0 | 0 | 0.00/0.0 |
+| seed 2468 dist 300 frames 100 jitter | 0.0->0.0 | 0.07/0.4->0.07/0.4 | 0 | 0.08/0.5 |
+| seed 2468 dist 380 frames 200 | 0.0->0.0 | 0.00/0.0->0.00/0.0 | 0 | 0.00/0.0 |
+| seed 2468 dist 380 frames 200 jitter | 0.0->0.0 | 0.07/0.5->0.07/0.5 | 0 | 0.08/0.6 |
+
+| hard_passes suite (247 passes per seed) | fault flags old->new | more wrong | repaired lost | p95 worse | right lost | far after (new vs old) |
+| --- | --- | --- | --- | --- | --- | --- |
+| hard_passes seed 4411 (247 passes) | 0->0 | 1 | 1 | 0 | 0 | 5 (new vs old: 0) |
+| hard_passes seed 5522 (247 passes) | 1->0 | 4 | 4 | 0 | 0 | 6 (new vs old: 0) |
+| hard_passes seed 6633 (247 passes) | 1->1 | 2 | 2 | 0 | 0 | 4 (new vs old: 0) |
+
+### Fresh seeds 9001/9002/9003 (chosen after the code was finished)
+
+The fixes generalise to seeds nobody used while coding: all six fault-free `good` runs are left exactly as stored, all six `sym` and all six `driftturn` runs are repaired identically to the old code (driftturn worst after 0.13-0.18° / 0.9-1.2 mm), and two more cases of the finding-2 bug are fixed — `brick fifthturn` 9002/9003, where the old code left 19.1/21.8 % wrong with the text "small drift may remain" and the new code reaches 0.0 % (100 set aside, none of them right). The fresh refusals are honest: the check moves nothing there (UNCHANGED) and the far frames were wrong as stored. `block jumpturn`/`block fifthturn` 9002 are the sharp case: the old code reached wrong 50.0 -> 1.0 % by setting aside 99 frames that scored RIGHT as stored; the new code refuses and sets aside nothing — discarding right-scoring frames to make a pass look consistent is what the owner's rules forbid. The scorer re-anchors (best-anchor rule), so the old "1.0 %" there is consistency up to a global pose, not proof the old choice was the true one.
+
+| case | wrong % old code stored->after | wrong % new code stored->after | set aside new (right) | far after new | worst after new deg/mm | decision new |
+| --- | --- | --- | --- | --- | --- | --- |
+| block twice good seed 9001 sparse 0 | 0.0->0.0 | 0.0->0.0 | 0 (right 0) | 0 | 0.00/0.0 | UNCHANGED: Every frame fits its neighbours as stored |
+| block twice good seed 9002 sparse 0 | 0.0->0.0 | 0.0->0.0 | 0 (right 0) | 0 | 0.00/0.0 | UNCHANGED: Every frame fits its neighbours as stored |
+| block twice good seed 9003 sparse 0 | 0.0->0.0 | 0.0->0.0 | 0 (right 0) | 0 | 0.00/0.0 | UNCHANGED: Every frame fits its neighbours as stored |
+| block twice sym seed 9001 sparse 0 | 29.7->0.0 | 29.7->0.0 | 60 (right 0) | 0 | 0.00/0.0 | changed aside-only |
+| block twice sym seed 9002 sparse 0 | 29.7->0.0 | 29.7->0.0 | 60 (right 0) | 0 | 0.00/0.0 | changed aside-only |
+| block twice sym seed 9003 sparse 0 | 29.7->0.0 | 29.7->0.0 | 60 (right 0) | 0 | 0.00/0.0 | changed aside-only |
+| block twice jumpturn seed 9001 sparse 0 | 50.0->50.0 | 50.0->50.0 | 0 (right 0) | 100 | 90.00/387.6 | UNCHANGED: The kept part of the scan contradicts itself, and |
+| block twice jumpturn seed 9002 sparse 0 | 50.0->1.0 | 50.0->50.0 | 0 (right 0) | 100 | 90.00/387.6 | UNCHANGED: The scan falls into parts that contradict each ot |
+| block twice jumpturn seed 9003 sparse 0 | 50.0->50.0 | 50.0->50.0 | 0 (right 0) | 100 | 90.00/387.6 | UNCHANGED: The kept part of the scan contradicts itself, and |
+| block twice driftturn seed 9001 sparse 0 | 49.6->0.0 | 49.6->0.0 | 0 (right 0) | 0 | 0.14/1.2 | changed+moved |
+| block twice driftturn seed 9002 sparse 0 | 49.6->0.0 | 49.6->0.0 | 0 (right 0) | 0 | 0.15/0.9 | changed+moved |
+| block twice driftturn seed 9003 sparse 0 | 49.6->0.0 | 49.6->0.0 | 0 (right 0) | 0 | 0.15/1.0 | changed+moved |
+| block twice fifthturn seed 9001 sparse 0 | 50.0->50.0 | 50.0->50.0 | 0 (right 0) | 100 | 72.00/322.2 | UNCHANGED: The kept part of the scan contradicts itself, and |
+| block twice fifthturn seed 9002 sparse 0 | 50.0->1.0 | 50.0->50.0 | 0 (right 0) | 100 | 72.00/322.2 | UNCHANGED: The scan falls into parts that contradict each ot |
+| block twice fifthturn seed 9003 sparse 0 | 50.0->0.0 | 50.0->0.0 | 100 (right 0) | 0 | 0.00/0.0 | changed aside-only |
+| brick twice good seed 9001 sparse 0 | 0.0->0.0 | 0.0->0.0 | 0 (right 0) | 0 | 0.00/0.0 | UNCHANGED: Every frame fits its neighbours as stored |
+| brick twice good seed 9002 sparse 0 | 0.0->0.0 | 0.0->0.0 | 0 (right 0) | 0 | 0.00/0.0 | UNCHANGED: Every frame fits its neighbours as stored |
+| brick twice good seed 9003 sparse 0 | 0.0->0.0 | 0.0->0.0 | 0 (right 0) | 0 | 0.00/0.0 | UNCHANGED: Every frame fits its neighbours as stored |
+| brick twice sym seed 9001 sparse 0 | 29.2->0.0 | 29.2->0.0 | 60 (right 0) | 0 | 0.00/0.0 | changed aside-only |
+| brick twice sym seed 9002 sparse 0 | 29.2->0.0 | 29.2->0.0 | 60 (right 0) | 0 | 0.00/0.0 | changed aside-only |
+| brick twice sym seed 9003 sparse 0 | 29.2->0.0 | 29.2->0.0 | 60 (right 0) | 0 | 0.00/0.0 | changed aside-only |
+| brick twice jumpturn seed 9001 sparse 0 | 50.0->0.0 | 50.0->0.0 | 100 (right 0) | 0 | 0.00/0.0 | changed aside-only |
+| brick twice jumpturn seed 9002 sparse 0 | 50.0->0.0 | 50.0->0.0 | 100 (right 0) | 0 | 0.00/0.0 | changed aside-only |
+| brick twice jumpturn seed 9003 sparse 0 | 50.0->0.0 | 50.0->0.0 | 100 (right 0) | 0 | 0.00/0.0 | changed aside-only |
+| brick twice driftturn seed 9001 sparse 0 | 49.6->0.0 | 49.6->0.0 | 0 (right 0) | 0 | 0.13/0.9 | changed+moved |
+| brick twice driftturn seed 9002 sparse 0 | 49.6->0.0 | 49.6->0.0 | 0 (right 0) | 0 | 0.15/1.0 | changed+moved |
+| brick twice driftturn seed 9003 sparse 0 | 49.6->0.0 | 49.6->0.0 | 0 (right 0) | 0 | 0.18/1.1 | changed+moved |
+| brick twice fifthturn seed 9001 sparse 0 | 50.0->50.0 | 50.0->50.0 | 0 (right 0) | 100 | 72.00/322.1 | UNCHANGED: The kept part of the scan contradicts itself, and |
+| brick twice fifthturn seed 9002 sparse 0 | 50.0->19.1 | 50.0->0.0 | 100 (right 0) | 0 | 0.14/0.7 | changed+moved |
+| brick twice fifthturn seed 9003 sparse 0 | 50.0->21.8 | 50.0->0.0 | 100 (right 0) | 0 | 0.21/1.0 | changed+moved |
+
+Fresh seeds on the small-part cases (the old binary predates the `--parts small` mode, so no old column):
+
+| case | wrong % stored->after | set aside (right) | p95 after deg/mm | far after | worst after deg/mm | decision |
+| --- | --- | --- | --- | --- | --- | --- |
+| small twice good seed 9001 sparse 0 dist 380 frames 100 | 0.0->0.0 | 0 (right 0) | 0.00/0.0 | 0 | 0.00/0.0 | UNCHANGED: No clear gain |
+| small twice good seed 9001 sparse 0 dist 380 frames 100 jitter | 0.0->0.0 | 0 (right 0) | 0.07/0.5 | 0 | 0.08/0.6 | UNCHANGED: No clear gain |
+| small twice good seed 9002 sparse 0 dist 380 frames 100 | 0.0->0.0 | 0 (right 0) | 0.00/0.0 | 0 | 0.00/0.0 | UNCHANGED: No clear gain |
+| small twice good seed 9002 sparse 0 dist 380 frames 100 jitter | 0.0->0.0 | 0 (right 0) | 0.07/0.5 | 0 | 0.08/0.6 | UNCHANGED: No clear gain |
+| small twice good seed 9003 sparse 0 dist 380 frames 100 | 0.0->0.0 | 0 (right 0) | 0.00/0.0 | 0 | 0.00/0.0 | UNCHANGED: No clear gain |
+| small twice good seed 9003 sparse 0 dist 380 frames 100 jitter | 0.0->0.0 | 0 (right 0) | 0.07/0.5 | 0 | 0.08/0.6 | UNCHANGED: No clear gain |
+
+
+### How the numbers were produced (read this before comparing single runs)
+
+- `review_passes` and `hard_passes` were run as full matrices/seeds on the old binaries
+  (base `agent/j-20261225-140804-aea0`, kept in `/tmp/baseline-bin`) and on the final
+  binaries, same commands. `hard_passes.rs` is untouched by this branch and the shared
+  `support/parts.rs` / `support/score.rs` diffs are pure additions (a new `small_part`
+  shape; new `p95`/`far` score fields computed from the already-existing error list), so
+  old and new full runs see byte-identical simulated depth and score the same way.
+- The check itself is deterministic: the same isolated run repeated 3 times gives
+  bit-identical results.
+- One pre-existing quirk of the `hard_passes` harness: its picture cache seeds the simulated
+  noise with the cache size at insertion time, so a pass run with `--only` gets a different
+  noise realisation than the same pass inside a full seed run. Single-pass re-runs are
+  therefore NOT comparable to full-run rows; the old-vs-new full-run comparisons above are.
+  This quirk is what makes the 5 `gap first 3 half` refusals look contradictory when
+  re-run in isolation (they repair there) — they sit at the evidence threshold.
+- Fresh seeds 9001, 9002, 9003 (verified unused anywhere in the repository before the run)
+  were chosen after the code was finished and run on BOTH the old and the final binaries
+  (full matrix, 30 runs each; the old binary predates the `--parts small` mode, so the
+  fresh small-part rows have no old column). Note the harness scores with a best-anchor
+  rule: a global transform shared by all kept frames is absorbed, so "wrong" measures
+  consistency up to one global pose, and the "(right N)" column counts set-aside frames
+  that scored right as stored under the before-anchor.
+
+### Targets
+
+- **No kept frame more than 10° / 40 mm off in any run — met everywhere the check acted;
+  the only violations are pre-existing honest refusals, bit-identical to the old code.**
+  `review_passes`: `block fifthturn` seed 5522 and `brick fifthturn` seed 6633 refuse with
+  "The kept part of the scan contradicts itself, and no side is clearly the right one"
+  (100 kept frames at 72.0° / 322 mm, wrong 49.9 % and 50.0 % before and after — identical
+  to the old code; the check moved nothing there). `hard_passes`: the `free ball` /
+  `free cylinder` passes (a free ball looks the same turned) and `bracket gap 47 half-way 10`
+  refuse with "The shape does not hold the scan" — 15 passes across seeds
+  4411/5522/6633, every one with worst °/mm after bit-identical to the old code. On the
+  fresh seeds, six more runs refuse UNCHANGED (`block jumpturn` 9001/9002/9003, `block
+  fifthturn` 9001/9002, `brick fifthturn` 9001; far 100, worst 72-90° / 322-388 mm, wrong
+  identical to stored — the check moved nothing there; the old code refuses identically on
+  9001/9003 and on `brick fifthturn` 9001). In every other run of every suite the worst
+  kept frame after the check is within 0.2° / 1.2 mm (review matrix) and no run has kept
+  frames beyond 10° / 40 mm except these refusals.
+- **No right frame set aside — met.** 0 right frames set aside in all 30 review-matrix runs
+  and 0 right-frame fault flags in `hard_passes` seeds 4411, 5522, 6633 (741 passes).
+- **No pass worse than stored by more than 0.1° / 0.3 mm at 95 % — met.** 0 of 30 review
+  runs and 0 of 247 hard passes per seed (4411, 5522, 6633) exceed it; the small-part cases
+  keep their p95 bit-identical (0.00/0.0 and 0.07/0.5 before and after).
+- **What is repaired today is still repaired — NOT fully met, 7 passes of 741 (plus 2 fresh
+  review cases, see below).** All review-matrix repairs on the known seeds are kept
+  (`driftturn`, `jumpturn`, `sym` and the separable `fifthturn` cases reach wrong 0.0 % as
+  before). In `hard_passes`, 7 passes of the family `block gap N first 3 half` (seed 4411:
+  `gap 187`; seed 5522: `gap 94/117/140/187`; seed 6633: `gap 62/78`) were moved to the
+  right place by the old code (wrong 2.5 % -> 0.0 %, worst -> 0.3° / 1.6 mm) and are now
+  refused ("No clear gain"), leaving one wrong frame at 3.0° / 13.3 mm — within the
+  10° / 40 mm target, no right frame dropped, p95 unchanged. Cause: the finding-2 proof
+  cannot exclude a turned place on a flat block face with the boss out of view, and the old
+  repair there was a fit that happened to land right. On the fresh seeds, `block jumpturn`
+  and `block fifthturn` seed 9002 show the same trade-off in a sharper form: the old code
+  reached wrong 50.0 -> 1.0 % by setting aside 99 frames that scored RIGHT as stored
+  (the harness's "(right 99)" column), while the new code refuses and sets aside nothing.
+  Discarding frames that score right to make a pass look consistent is exactly what the
+  owner's rules forbid, so the new refusal is counted as honest, not as a regression — but
+  it is listed here so the trade-off is visible. Refusing honestly instead of guessing was
+  the owner's rule for exactly this situation; the miss is stated with numbers rather than
+  tuned away. No pass is MORE wrong after than before beyond these cases.
+
+### What stays open
+
+- Finding 6 is not fixed (measured above): an unchecked frame can still be carried further
+  off than it was stored; the alternatives measured worse against the owner's rules.
+- The 7 `block gap N first 3 half` repairs listed under "Targets" are lost; recovering them
+  needs evidence that separates a flat-face fit from a turned place without guessing.
+- Pre-existing, bit-identical before and after this work: `hard_passes` seed 6633
+  `bracket sides 2x8 off 1` keeps its GOOD PASS WORSE flag (the check moves the pass; the
+  worst frame goes 0.875° -> 0.936° while its mm improves 3.83 -> 3.75; 8 of 16 frames are
+  not checked). Seed 5522's old flag (`bracket good short 2`) is gone — that pass is now
+  left as stored.
+- The nine private real passes are checked on the owner's side; not run here.
+- No button in the app yet; the progress callback is library-only so far.
+- Pre-existing, unchanged by this work: on `block jumpturn` two congruent halves can still
+  be told apart only by one crossing frame (the check picks one half; see "Independent
+  review fixes" above), flat-faced 90°/180° symmetric parts without a telling feature still
+  cannot be checked by geometry alone, and the `hard_passes` picture-cache noise quirk
+  described above makes single-pass re-runs incomparable to full runs.
+
+Tests on the final code (`aa7e4d9c`; the commits after it touch only this report and
+`AGENTS.md`): `cargo test --release -j 4 -p scancraft-refine -- --skip discovery`,
+exit code 0, 21 unit tests + 45 tests in `tests/checks.rs` pass (re-run 03:49-04:00 UTC on
+the final binaries, 677 s while the benchmark matrix shared the machine; the same suite
+passed in 313 s uncontended earlier on the same commit).

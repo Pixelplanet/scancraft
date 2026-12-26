@@ -979,3 +979,13 @@ scan, save, exact replay); plug/unplug, a moving-scanner scan and the review fin
   0/12 `probe5` passes changed), no carrying unchecked groups across a jump (`half-way 10` 216 passes 31.2 -> 0.3 %),
   truthful summaries with flat-surface 90°/180° warning, and stronger evidence for 1–2 frame set-asides + midpoint
   flat-slide test. `scancraft-refine`: 61/61 tests pass (233 s). Private real passes and UI not tested here.
+- 2026-12-26 (agent pool, branch `agent/j-20261226-000319-4400`) — **Third pass-check review fixes** (section
+  "Third review fixes" of `docs/reports/2026-12-24-pass-check-real.md`): kept places proven against the settled
+  frames (`brick fifthturn` wrong 20.5/19.8 % -> 0.0 %), whole-pass moves refused within pair-fit noise
+  (fault-free small/far passes left bit-for-bit as stored), flat-turn warning only on passes the check changed,
+  summaries rewritten in plain words, and a progress callback beside the cancel flag (cancel measured
+  0.00-0.02 s). Finding 6 (unchecked frame carried further off) measured three ways and left as it was —
+  staying makes gap passes more wrong, setting aside drops 14 right frames per gap case. One target miss,
+  stated with numbers in the report: 7 of 741 `hard_passes` passes (`block gap N first 3 half`, seeds
+  4411/5522/6633) the old code repaired are now honestly refused (one frame left at 3.0°/13.3 mm, inside the
+  10°/40 mm target). `scancraft-refine` 21 + 45 tests pass. Private real passes and UI not tested here.
