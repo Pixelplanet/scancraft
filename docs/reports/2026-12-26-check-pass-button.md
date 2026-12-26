@@ -83,6 +83,10 @@ checks tests (the new `partly_judged` unit test included), `scancraft-slam` 185 
 `scancraft-pipeline --test pass_refine` 1 passed.
 Full app suite after the last UI edit: **989 passed, 0 failed, 36 ignored** (704 s, exit 0;
 `cargo test --release -j 4 -p scancraft -- --skip discovery`).
+Builds: `cargo build --release -j 4 --workspace --all-targets --exclude scancraft-splat` exit 0
+(28 min), `scancraft-splat --all-targets -j 1` exit 0 (20 min), and
+`cargo check --target x86_64-pc-windows-gnu -p scancraft --tests` exit 0 (the sandbox lacked the
+target stdlib and mingw gcc; both installed, then the check passed).
 
 ## Times
 
