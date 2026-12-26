@@ -2638,9 +2638,13 @@ impl Tracker {
             if let Some((r,c)) = self.fit_print(print, source, target, depth) {
                 return self.lock_place(oriented, source, depth, r, c);
             }
-            let mut status = self.lost_while_locating(0, f32::INFINITY, 0.);
-            status.relocalized = self.pending_print.is_some();
-            return status;
+            if self.pending_print.is_some() {
+                let mut status = self.lost_while_locating(0, f32::INFINITY, 0.);
+                status.relocalized = true;
+                return status;
+            }
+            // Keep the independent shape search alive. A lock below must
+            // also agree with the colour registration on this surface.
         }
         // The pose waiting for confirmation and the last pose (stale after a pause: never
         // evidence on their own), the start the candidate was reached from, a prior hint and
@@ -2718,6 +2722,14 @@ impl Tracker {
                 return self.lost_while_locating(inliers, rmse, conflict);
             }
         };
+        if let Some((_, print)) = self.printed {
+            let pivot = source.iter().map(|p| p.0).sum::<Vec3>() / source.len().max(1) as f32;
+            let (deg, mm) = pivot_diff(&r.pose, &print, pivot);
+            if deg > 3. || mm > self.config.gates_mm.last().copied().unwrap_or(1.) {
+                self.last_fit.loss_reason = Some("print_conflict");
+                return self.lost_while_locating(r.inliers, r.rmse_mm, c);
+            }
+        }
         self.lock_place(oriented, source, depth, r, c)
     }
 

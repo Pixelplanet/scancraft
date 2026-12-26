@@ -457,6 +457,9 @@ impl Tracker {
     pub fn needs_print(&self) -> bool {
         !self.external_tracking
             && self.config.dense_marker.is_none()
+            // Preserve the existing handheld colour estimator after a
+            // gap. Its trajectory can diverge from archived RGB-D poses.
+            && (self.locating || self.turn_history.is_some() || !self.colour_pose)
             && (self.locating
                 || self.lost_frames > 0
                 || self
@@ -484,21 +487,43 @@ impl Tracker {
         let (map, k) = depth?;
         let now = self.frame_time_ms?;
         let gate = self.config.gates_mm.last().copied()?;
-        let fit = point_to_plane::settled(
-            source,
-            target,
-            proposal,
-            &[2. * gate, gate],
-            self.config.iterations_per_gate,
-        );
         let pivot = source.iter().map(|p| p.0).sum::<Vec3>() / source.len().max(1) as f32;
+        // A print can identify the right side yet be several degrees off
+        // along a weak direction. Search the local surface independently
+        // from the closest depth views and require the best fit to agree.
+        let mut starts = vec![proposal];
+        if self.locating && self.turn_history.is_some() {
+            let mut views = self.keyframes.iter()
+                .filter(|k| k.keyframe && !k.discarded)
+                .map(|k| k.pose)
+                .collect::<Vec<_>>();
+            let cost = |p: &Transform| {
+                let (angle, distance) = pivot_diff(p, &proposal, pivot);
+                angle + distance
+            };
+            views.sort_by(|a,b| cost(a).total_cmp(&cost(b)));
+            starts.extend(views.into_iter().take(4));
+            starts.push(self.current_pose);
+        }
+        let fine = [2. * gate, gate];
+        let score = |r: &AlignResult| evidence(r, 0., point_to_plane::huber_scale(gate) as f32);
+        use rayon::prelude::*;
+        let fits: Vec<_> = starts.par_iter().enumerate().map(|(i, p)| {
+            self.count_search_fit();
+            let gates = if i == 0 { &fine[..] } else { &self.config.gates_mm };
+            point_to_plane::settled(source, target, *p, gates, self.config.iterations_per_gate)
+        }).collect();
+        let best = fits.into_iter().filter(|f| f.rmse_mm.is_finite())
+            .max_by(|a,b| score(a).total_cmp(&score(b)))?;
+        let fit = if self.locating { self.beside(source, target, best, point_to_plane::huber_scale(gate) as f32) } else { best };
         let (deg, mm) = pivot_diff(&fit.pose, &proposal, pivot);
         let c = self.visibility_conflict(&fit.pose, map, k);
         // Print can resolve a plane or two identical shapes. It cannot
         // explain missing surface, free-space contradiction or a bad fit.
         let fence = self.stored_fence(map.scale_mm);
         let checks = self.place_checks(source, fence);
-        if deg > 3.
+        if (self.locating && self.turn_history.is_some() && matches!(self.looks_known(source, target, &fit.pose, fence), Look::Worse))
+            || deg > 3.
             || mm > gate
             || fit.inliers < self.registration_limit.max(self.reference_limit())
             || fit.inlier_ratio
