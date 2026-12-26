@@ -477,6 +477,13 @@ fn unstored_pictures_move_with_their_temporal_neighbours() {
         registration: Vec::new(),
         coarse_voxels: None,
     };
+    // What the picture matching needs of a frame as it was before the check (round 2, finding 4:
+    // the frames are moved into the new ones, so the old side is this lightweight place).
+    let old_place = |f: &KeyframeData| crate::check_pass::OldPlace {
+        id: f.id,
+        pose: f.pose,
+        discarded: f.discarded,
+    };
     let moved = |f: &KeyframeData, by: Vec3| {
         let mut f = f.clone();
         f.pose = Transform::from_translation(f.pose.translation + by);
@@ -513,7 +520,7 @@ fn unstored_pictures_move_with_their_temporal_neighbours() {
         let new = vec![moved(&a, Vec3::new(10.0, 0.0, 0.0)), b.clone()];
         let rows = vec![row(0, 10, 1000, None), row(0, 11, 1100, Some(2))];
         let mut pics = vec![picture(Vec3::ZERO, 1000, 10)];
-        let moves: PictureMoves = move_pictures_with_frames(&mut pics, &rows, &old, &new);
+        let moves: PictureMoves = move_pictures_with_frames(&mut pics, &rows, &old.iter().map(old_place).collect::<Vec<_>>(), &new);
         assert_eq!(pics.len(), 1, "the picture stays in the pass");
         assert!(
             (at(&pics[0]) - Vec3::new(10.0, 0.0, 0.0)).length() < 0.01,
@@ -533,7 +540,7 @@ fn unstored_pictures_move_with_their_temporal_neighbours() {
         let rows = vec![row(0, 11, 1100, Some(2)), row(0, 12, 1200, Some(3))];
         // Stands 25 mm from both frames' places: no pose agreement. Nearest in time: B (20 ms).
         let mut pics = vec![picture(Vec3::new(75.0, 0.0, 0.0), 1120, 99)];
-        let moves = move_pictures_with_frames(&mut pics, &rows, &old, &new);
+        let moves = move_pictures_with_frames(&mut pics, &rows, &old.iter().map(old_place).collect::<Vec<_>>(), &new);
         assert_eq!(pics.len(), 1);
         assert!(
             (at(&pics[0]) - Vec3::new(85.0, 0.0, 0.0)).length() < 0.01,
@@ -556,7 +563,7 @@ fn unstored_pictures_move_with_their_temporal_neighbours() {
             .collect();
         // At 3000 ms: the nearest stored frame is 1000 ms away, far beyond the near window.
         let mut pics = vec![picture(Vec3::new(75.0, 0.0, 0.0), 3000, 99)];
-        let moves = move_pictures_with_frames(&mut pics, &rows, &old, &new);
+        let moves = move_pictures_with_frames(&mut pics, &rows, &old.iter().map(old_place).collect::<Vec<_>>(), &new);
         assert_eq!(pics.len(), 0, "left out: {moves:?}");
         assert_eq!(moves.left_out, 1, "{moves:?}");
         old.clear();
@@ -572,7 +579,7 @@ fn unstored_pictures_move_with_their_temporal_neighbours() {
             .map(|i| row(0, 20 + i as u64, 1000 + i as u64 * 100, Some(10 + i as u64)))
             .collect();
         let mut pics = vec![picture(Vec3::new(75.0, 0.0, 0.0), 3000, 99)];
-        let moves = move_pictures_with_frames(&mut pics, &rows, &old, &new);
+        let moves = move_pictures_with_frames(&mut pics, &rows, &old.iter().map(old_place).collect::<Vec<_>>(), &new);
         assert_eq!(pics.len(), 1, "kept: {moves:?}");
         assert!(
             (at(&pics[0]) - Vec3::new(75.0, 0.0, 0.0)).length() < 0.01,
@@ -593,7 +600,7 @@ fn unstored_pictures_move_with_their_temporal_neighbours() {
         let new = vec![s_new, b.clone()];
         let rows = vec![row(0, 13, 1300, None), row(0, 11, 1100, Some(2))];
         let mut pics = vec![picture(Vec3::new(200.0, 0.0, 0.0), 1300, 13)];
-        let moves = move_pictures_with_frames(&mut pics, &rows, &old, &new);
+        let moves = move_pictures_with_frames(&mut pics, &rows, &old.iter().map(old_place).collect::<Vec<_>>(), &new);
         assert_eq!(pics.len(), 0, "the set-aside frame's picture leaves: {moves:?}");
         assert_eq!(moves.set_aside, 1, "{moves:?}");
     }
@@ -612,7 +619,7 @@ fn unstored_pictures_move_with_their_temporal_neighbours() {
         let rows = vec![row(0, 20, 2000, Some(6)), row(1, 21, 3000, Some(7))];
         // Stands at both frames' place, taken at 2900 ms (near F's 3000), carrying E's number.
         let mut pics = vec![picture(Vec3::new(300.0, 0.0, 0.0), 2900, 20)];
-        let moves = move_pictures_with_frames(&mut pics, &rows, &old, &new);
+        let moves = move_pictures_with_frames(&mut pics, &rows, &old.iter().map(old_place).collect::<Vec<_>>(), &new);
         assert_eq!(pics.len(), 1);
         assert!(
             (at(&pics[0]) - Vec3::new(300.0, 50.0, 0.0)).length() < 0.01,
@@ -1257,4 +1264,210 @@ fn round2_marker_pass_refused_by_tracking_mode() {
     }
     pass_mut(&mut app, id).meta.scan_config.tracking = TrackingMode::Color;
     assert_eq!(app.check_pass_refusal(id), None, "a colour pass can still be checked: {}", app.status);
+}
+
+/// The progress bar holds back the share the app still needs (round 2, finding 7). The library
+/// ends its own bar at "Done" (100 %) before the app has applied the result and built the new
+/// surface; on b5023ac0 the card showed "100 % · Done" while the tracker was still rebuilt.
+#[test]
+fn round2_progress_holds_back_building_share() {
+    use std::sync::atomic::Ordering as AtomicOrdering;
+    let dir = temp_dir("check-fix-progress");
+    let mut app = recording_app_motion(&dir, motion());
+    let config = plain(TrackingMode::Feature, TurntableMode::HandheldFreeform, false);
+    let id = capture_pass(&mut app, config, 70);
+    let data = keyframe_data(&app, id);
+    let n = data.len();
+    let turned: HashSet<u64> = data[n * 2 / 3..].iter().map(|d| d.id).collect();
+    turn_session_frames(&mut app, id, 0, &turned, 6.0);
+    app.open_check_pass(id);
+    app.run_check_pass();
+    let run = app.check_pass_run().expect("a run");
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let samples = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sampler = {
+        let run = run.clone();
+        let stop = stop.clone();
+        let samples = samples.clone();
+        std::thread::spawn(move || {
+            while !stop.load(AtomicOrdering::Relaxed) {
+                samples.lock().unwrap().push((run.share(), run.stage()));
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        })
+    };
+    wait_for_jobs(&mut app, JOB);
+    stop.store(true, AtomicOrdering::Relaxed);
+    sampler.join().unwrap();
+    let samples = samples.lock().unwrap();
+    println!("{} samples, last {:?}", samples.len(), samples.last());
+    assert!(proposal(&app).outcome.changed(), "the check found the fault: {}", app.status);
+    assert!(
+        samples.iter().any(|(s, _)| *s > 0.5),
+        "the sampler saw the run progress ({} samples)",
+        samples.len()
+    );
+    assert!(
+        !samples.iter().any(|(_, st)| *st == "Done"),
+        "no sample shows the library's Done while the app still works: {:?}",
+        samples.iter().filter(|(_, st)| *st == "Done").take(3).collect::<Vec<_>>()
+    );
+    assert!(
+        samples.iter().any(|(_, st)| *st == "Building the new surface"),
+        "the run names the stage the app still has to do"
+    );
+    assert!((run.share() - 1.0).abs() < 1e-6, "the bar completes when the answer is ready: {}", run.share());
+}
+
+/// Cancel in the run's late phase drops the result and leaves the pass bit for bit (round 2,
+/// finding 7: Cancel should work while the surface is built, if that is simple).
+#[test]
+fn round2_cancel_in_late_phase_drops_result() {
+    use std::sync::atomic::Ordering as AtomicOrdering;
+    let dir = temp_dir("check-fix-cancel-late");
+    let mut app = recording_app_motion(&dir, motion());
+    let config = plain(TrackingMode::Feature, TurntableMode::HandheldFreeform, false);
+    let id = capture_pass(&mut app, config, 70);
+    let data = keyframe_data(&app, id);
+    let n = data.len();
+    let turned: HashSet<u64> = data[n * 2 / 3..].iter().map(|d| d.id).collect();
+    turn_session_frames(&mut app, id, 0, &turned, 6.0);
+    let before = keyframe_data(&app, id);
+    app.open_check_pass(id);
+    app.run_check_pass();
+    let run = app.check_pass_run().expect("a run");
+    let canceller = {
+        let run = run.clone();
+        std::thread::spawn(move || {
+            let t0 = std::time::Instant::now();
+            while t0.elapsed() < std::time::Duration::from_secs(120) {
+                if run.stage() == "Building the new surface" || run.share() >= 0.99 {
+                    run.cancel.store(true, AtomicOrdering::Relaxed);
+                    return true;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            false
+        })
+    };
+    wait_for_jobs(&mut app, JOB);
+    assert!(canceller.join().unwrap(), "the run reached its late phase");
+    assert!(
+        app.check_pass.as_ref().is_none_or(|c| c.proposal.is_none()),
+        "no answer after a cancel: {}",
+        app.status
+    );
+    println!("status after the cancel: {}", app.status);
+    assert_eq!(keyframe_data(&app, id), before, "the pass is bit for bit as it was");
+}
+
+/// The answer keeps no copy of the frames (round 2, finding 4). On `b5023ac0` the run copied the
+/// stored frames for the input, applied the report **also when nothing changed**, cloned them
+/// again for the new tracker, and the answer kept the input copy as long as the card lived (the
+/// reviewer's 2 000 frames of 54k points ran out of memory at 7.7 GB). Now the frames are moved
+/// into the new ones, nothing is applied when nothing changed, and the answer keeps only a count.
+/// Measured with the test-only counting allocator (`crate::mem_count`) in a fresh child process
+/// running only this test, so no other test's allocations pollute the counters.
+#[test]
+fn round2_answer_keeps_no_copy_of_frames() {
+    if std::env::var_os("SCANCRAFT_MEM_CHILD").is_some() {
+        memory_measurement_child();
+        return;
+    }
+    // A fresh process with only this test: the counters are the process's own.
+    let exe = std::env::current_exe().expect("the test binary");
+    let out = std::process::Command::new(exe)
+        .args([
+            "round2_answer_keeps_no_copy_of_frames",
+            "--nocapture",
+            "--test-threads=1",
+            "--skip",
+            "discovery",
+        ])
+        .env("SCANCRAFT_MEM_CHILD", "1")
+        .output()
+        .expect("the child measurement run");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    println!("child output:\n{stdout}");
+    assert!(out.status.success(), "the child measurement ran");
+    let line = stdout
+        .lines()
+        .find(|l| l.starts_with("MEMRES "))
+        .expect("the child prints MEMRES");
+    let v: Vec<f64> = line[7..]
+        .split_whitespace()
+        .map(|s| s.parse().expect("a number"))
+        .collect();
+    let (peak_mib, retained_mib, copy_mib, changed) = (v[0], v[1], v[2], v[3] != 0.0);
+    println!(
+        "peak growth {peak_mib:.0} MiB ({:.2} copies), retained by the answer {retained_mib:.0} MiB ({:.2} copies), one copy {copy_mib:.0} MiB, changed {changed}",
+        peak_mib / copy_mib,
+        retained_mib / copy_mib
+    );
+    assert!(!changed, "the pass is found good, so the unchanged path is measured");
+    assert!(
+        peak_mib < 1.6 * copy_mib,
+        "the peak grows by less than two copies of the frames: {peak_mib:.0} MiB of {copy_mib:.0} MiB"
+    );
+    assert!(
+        retained_mib < 0.5 * copy_mib,
+        "the answer holds no copy of the frames: {retained_mib:.0} MiB of {copy_mib:.0} MiB"
+    );
+}
+
+/// The measurement itself, run in the child process (see the test above): ~700 stored frames,
+/// the check run on a copy of them, the counters read around it.
+fn memory_measurement_child() {
+    use std::sync::atomic::Ordering as AtomicOrdering;
+    let dir = temp_dir("check-fix-memory");
+    let mut app = recording_app_motion(&dir, motion());
+    let config = plain(TrackingMode::Feature, TurntableMode::HandheldFreeform, false);
+    let id = capture_pass(&mut app, config, 70);
+    // ~700 frames: continue the pass until it has that many stored frames.
+    while pass(&app, id).keyframes.len() < 700 {
+        continue_pass(&mut app, id, 100);
+    }
+    let data = keyframe_data(&app, id);
+    let n = data.len();
+    let mib = 1024.0 * 1024.0;
+    let copy_mib = data.iter().map(|d| d.points.len() * 16).sum::<usize>() as f64 / mib;
+    println!("{n} frames: one copy of the frames {copy_mib:.0} MiB");
+    assert!(copy_mib > 100.0, "one copy is large enough to measure: {copy_mib:.0} MiB");
+    let cfg = {
+        let p = pass(&app, id);
+        crate::project::tracker_config(&p.meta.scan_config, p.meta.device.as_ref(), p.meta.dense_marker_fusion)
+    };
+    let tracker = scancraft_slam::Tracker::from_keyframes(
+        cfg.clone(),
+        data.into_iter().map(scancraft_slam::Keyframe::from_data).collect(),
+    );
+    let input = crate::check_pass::RunInput {
+        id,
+        tracker: Arc::new(std::sync::Mutex::new(tracker)),
+        rows: Vec::new(),
+        config: cfg,
+        pictures: Vec::new(),
+    };
+    // The counters measure the run itself: the peak starts at what is allocated now.
+    let allocated0 = crate::mem_count::ALLOCATED.load(AtomicOrdering::Relaxed);
+    crate::mem_count::PEAK.store(allocated0, AtomicOrdering::Relaxed);
+    let outcome = crate::check_pass::run(input, &crate::check_pass::Progress::default()).expect("a run");
+    let peak1 = crate::mem_count::PEAK.load(AtomicOrdering::Relaxed);
+    let allocated1 = crate::mem_count::ALLOCATED.load(AtomicOrdering::Relaxed);
+    let changed = outcome.changed();
+    drop(outcome);
+    let allocated2 = crate::mem_count::ALLOCATED.load(AtomicOrdering::Relaxed);
+    println!(
+        "allocated before the run {:.0} MiB, with the answer {:.0} MiB, after dropping it {:.0} MiB",
+        allocated0 as f64 / mib,
+        allocated1 as f64 / mib,
+        allocated2 as f64 / mib
+    );
+    println!(
+        "MEMRES {:.1} {:.1} {:.1} {}",
+        (peak1 - allocated0) as f64 / mib,
+        allocated1.saturating_sub(allocated2) as f64 / mib,
+        copy_mib,
+        changed as u8
+    );
 }

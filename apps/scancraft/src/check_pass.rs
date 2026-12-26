@@ -17,7 +17,10 @@ use scancraft_slam::{Keyframe, KeyframeData, Tracker, TrackerConfig};
 use crate::model::KeyframeInfo;
 
 /// How a check is getting on, and the wish to end it. The library reports the stage and the share
-/// done (never backwards, at least every second); the card reads them once a frame.
+/// done (never backwards, at least every second); the card reads them once a frame. The library's
+/// own bar ends at "Done" before the app has applied the result and built the new surface, so its
+/// share is scaled into the first 90 % and its "Done" is not the app's stage: the last tenth is
+/// the app's own work, named as its own stage.
 #[derive(Debug, Default)]
 pub struct Progress {
     /// Thousandths of the check done; only grows.
@@ -40,8 +43,22 @@ impl Progress {
     }
 
     fn report(&self, p: scancraft_refine::Progress) {
-        self.done.fetch_max((p.done * 1000.0) as u32, Ordering::Relaxed);
-        *self.stage.lock().unwrap_or_else(|e| e.into_inner()) = p.stage;
+        // The library's share is scaled into the first 90 %; its "Done" is its own end, not the
+        // app's — the app still has to apply the result and build the surface.
+        self.done.fetch_max((p.done * 900.0) as u32, Ordering::Relaxed);
+        if p.stage != "Done" {
+            *self.stage.lock().unwrap_or_else(|e| e.into_inner()) = p.stage;
+        }
+    }
+
+    /// The app's own last stage: applying the result and building the new surface.
+    fn building_stage(&self) {
+        *self.stage.lock().unwrap_or_else(|e| e.into_inner()) = "Building the new surface";
+    }
+
+    /// The answer is ready: the bar completes.
+    fn finished(&self) {
+        self.done.fetch_max(1000, Ordering::Relaxed);
     }
 }
 
@@ -73,8 +90,9 @@ pub struct RunInput {
 /// A finished check: the report, and what using it would change.
 pub struct CheckOutcome {
     pub report: Report,
-    /// The stored frames as they were (the check's input).
-    pub frames: Vec<KeyframeData>,
+    /// How many stored frames the check looked at (a count, not the frames: the answer keeps no
+    /// copy of them).
+    pub frame_count: usize,
     /// The new tracker built from [`Report::apply`] (new poses, set-aside frames marked
     /// discarded), when the check changed anything.
     pub tracker: Option<Tracker>,
@@ -89,9 +107,13 @@ pub struct CheckOutcome {
     /// frame's own surface (the largest move over its points) from [`MOVE_GATE_MM`] on, and in
     /// degrees: (count, median mm, largest mm, median deg, largest deg).
     pub moved: (usize, f32, f32, f32, f32),
-    /// Frames this check set aside, and kept frames it could not check.
+    /// Frames this check set aside, and kept frames it could not check (which move with the part
+    /// they were stored against) or left where they were stored on proof.
     pub set_aside: usize,
     pub not_checked: usize,
+    /// Kept frames the evidence left where they were stored on proof (they keep their place bit
+    /// for bit), counted separately from the ones it could not check.
+    pub stayed: usize,
 }
 
 impl CheckOutcome {
@@ -145,14 +167,71 @@ pub fn run(input: RunInput, progress: &Progress) -> Result<CheckOutcome, String>
         progress.report(p)
     })
     .map_err(|_| crate::replay::CANCELLED.to_string())?;
-    let new_frames = report.apply(&frames);
+    drop(stored); // the borrow of `frames` ends here; the frames are moved on below
+    let frame_count = frames.len();
     let changed = matches!(report.decision, Decision::Changed);
+    if changed {
+        progress.building_stage();
+    }
+    if progress.cancelled() {
+        return Err(crate::replay::CANCELLED.into());
+    }
+    // What using the result changes. Nothing is applied when nothing changed: no second copy of
+    // the frames is made for an answer that changes nothing, and the pictures stay as they are.
+    let mut moved = (0usize, 0.0f32, 0.0f32, 0.0f32, 0.0f32);
+    let mut picture_moves = PictureMoves::default();
+    let mut new_frames: Vec<KeyframeData> = Vec::new();
+    if changed {
+        // What each frame was before, for measuring what moved (id, pose, discarded; its points
+        // are the new frame's — the check never touches them). The frames themselves are moved
+        // into the new ones: their points are not cloned.
+        let old: Vec<OldPlace> = frames
+            .iter()
+            .map(|f| OldPlace {
+                id: f.id,
+                pose: f.pose,
+                discarded: f.discarded,
+            })
+            .collect();
+        new_frames = report.apply_owned(frames);
+        // How far the kept frames moved, measured on each frame's own surface (at the centroid a
+        // turn about an axis near it looked like nothing). A frame counts as moved from
+        // MOVE_GATE_MM on; the frames below are not mentioned, though their poses are used
+        // everywhere.
+        let mut mm: Vec<f32> = Vec::new();
+        let mut deg: Vec<f32> = Vec::new();
+        for (o, n) in old.iter().zip(&new_frames) {
+            if o.discarded || n.discarded || o.pose == n.pose {
+                continue;
+            }
+            let m = surface_move_mm(&n.points, n.centroid, &o.pose, &n.pose);
+            if m < MOVE_GATE_MM {
+                continue;
+            }
+            mm.push(m);
+            deg.push(scancraft_align::rotation_angle(o.pose.rotation, n.pose.rotation).to_degrees());
+        }
+        let median = |v: &mut Vec<f32>| {
+            v.sort_by(f32::total_cmp);
+            v.get(v.len() / 2).copied().unwrap_or(0.0)
+        };
+        let largest = |v: &Vec<f32>| v.iter().copied().fold(0.0f32, f32::max);
+        moved = (
+            mm.len(),
+            median(&mut mm),
+            largest(&mm),
+            median(&mut deg),
+            largest(&deg),
+        );
+        picture_moves = move_pictures_with_frames(&mut pictures, &rows, &old, &new_frames);
+    }
+    // The new tracker, built from the new frames (moved, not cloned) — the same rebuild a reopen
+    // does: from_keyframes re-fuses the kept frames synchronously.
     let (tracker, points) = if changed {
         if progress.cancelled() {
             return Err(crate::replay::CANCELLED.into());
         }
-        // The same rebuild a reopen does: from_keyframes re-fuses the kept frames synchronously.
-        let kfs = new_frames.iter().cloned().map(Keyframe::from_data).collect();
+        let kfs = new_frames.into_iter().map(Keyframe::from_data).collect();
         let mut t = Tracker::from_keyframes(config, kfs);
         // The run asked for each frame's fusion count, which nobody collects from here on.
         t.report_fusion_frames(false);
@@ -162,55 +241,37 @@ pub fn run(input: RunInput, progress: &Progress) -> Result<CheckOutcome, String>
     } else {
         (None, Vec::new())
     };
-    // How far the kept frames moved, measured on each frame's own surface (at the centroid a
-    // turn about an axis near it looked like nothing). A frame counts as moved from
-    // MOVE_GATE_MM on; the frames below are not mentioned, though their poses are used everywhere.
-    let mut mm: Vec<f32> = Vec::new();
-    let mut deg: Vec<f32> = Vec::new();
-    for (old, new) in frames.iter().zip(&new_frames) {
-        if old.discarded || new.discarded || old.pose == new.pose {
-            continue;
-        }
-        let m = surface_move_mm(old, new);
-        if m < MOVE_GATE_MM {
-            continue;
-        }
-        mm.push(m);
-        deg.push(scancraft_align::rotation_angle(old.pose.rotation, new.pose.rotation).to_degrees());
+    // A cancel asked while the surface was built drops the result: the pass stays as it was.
+    if progress.cancelled() {
+        return Err(crate::replay::CANCELLED.into());
     }
-    let median = |v: &mut Vec<f32>| {
-        v.sort_by(f32::total_cmp);
-        v.get(v.len() / 2).copied().unwrap_or(0.0)
-    };
-    let largest = |v: &Vec<f32>| v.iter().copied().fold(0.0f32, f32::max);
-    let moved = (
-        mm.len(),
-        median(&mut mm),
-        largest(&mm),
-        median(&mut deg),
-        largest(&deg),
-    );
-    let picture_moves = move_pictures_with_frames(&mut pictures, &rows, &frames, &new_frames);
+    progress.finished();
     let set_aside = report.set_aside.iter().filter(|a| **a).count();
-    let not_checked = report
-        .groups
-        .iter()
-        .filter(|g| matches!(g.verdict, scancraft_refine::Verdict::NotChecked(_)))
-        .map(|g| g.frames.len())
-        .sum();
+    // Frames the evidence says nothing about, and frames it left where they were stored on
+    // proof, counted separately: the first move with the part they were stored against, the
+    // second keep their place bit for bit.
+    let mut not_checked = 0;
+    let mut stayed = 0;
+    for g in &report.groups {
+        if matches!(g.verdict, scancraft_refine::Verdict::NotChecked(_)) {
+            if g.stayed_where_stored() {
+                stayed += g.frames.len();
+            } else {
+                not_checked += g.frames.len();
+            }
+        }
+    }
     log::info!(
-        "Check Pass, pass {id}: {} stored frames in {:.1} s, changed: {changed}, {} moved (median {:.2} mm, largest {:.2} mm, largest turn {:.2} deg), {} set aside",
-        frames.len(),
+        "Check Pass, pass {id}: {frame_count} stored frames in {:.1} s, changed: {changed}, {} moved (median {:.2} mm, largest {:.2} mm, largest turn {:.2} deg), {set_aside} set aside",
         started.elapsed().as_secs_f32(),
         moved.0,
         moved.1,
         moved.2,
         moved.4,
-        set_aside
     );
     Ok(CheckOutcome {
         report,
-        frames,
+        frame_count,
         tracker,
         points,
         pictures,
@@ -218,6 +279,7 @@ pub fn run(input: RunInput, progress: &Progress) -> Result<CheckOutcome, String>
         moved,
         set_aside,
         not_checked,
+        stayed,
     })
 }
 
@@ -237,31 +299,44 @@ fn same_place(a: &scancraft_core::Transform, b: &scancraft_core::Transform) -> b
 /// in the numbers, though their poses are used everywhere else.
 pub const MOVE_GATE_MM: f32 = 0.05;
 
+/// What the measurements need of a stored frame as it was before the check: its id, pose and
+/// discarded flag. Its points are the new frame's — the check never touches them — so the old
+/// frames themselves can be moved into the new ones instead of cloned.
+#[derive(Clone, Copy, Debug)]
+pub struct OldPlace {
+    pub id: u64,
+    pub pose: Transform,
+    pub discarded: bool,
+}
+
 /// How far a frame's own surface moved between two poses: the largest move over its points
 /// (sensor frame), over the corners of their bounding box when there are too many to walk with
 /// a transform each (the move is convex in the point, so the box's corners bound it from
 /// above), at the centroid when the frame has no points. 0 when the poses are equal.
-pub fn surface_move_mm(old: &KeyframeData, new: &KeyframeData) -> f32 {
-    if old.pose == new.pose {
+pub fn surface_move_mm(
+    points: &[([f32; 3], [i8; 3])],
+    centroid: Vec3,
+    old_pose: &Transform,
+    new_pose: &Transform,
+) -> f32 {
+    if old_pose == new_pose {
         return 0.0;
     }
     const EXACT_POINTS: usize = 8192;
-    let pts = &old.points;
-    if pts.is_empty() {
-        let c = old.centroid;
-        return old.pose.transform_point3(c).distance(new.pose.transform_point3(c));
+    if points.is_empty() {
+        return old_pose.transform_point3(centroid).distance(new_pose.transform_point3(centroid));
     }
-    if pts.len() <= EXACT_POINTS {
-        return pts
+    if points.len() <= EXACT_POINTS {
+        return points
             .iter()
             .map(|(p, _)| {
                 let p = Vec3::from_slice(p);
-                old.pose.transform_point3(p).distance(new.pose.transform_point3(p))
+                old_pose.transform_point3(p).distance(new_pose.transform_point3(p))
             })
             .fold(0.0f32, f32::max);
     }
     let (mut lo, mut hi) = (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY));
-    for (p, _) in pts {
+    for (p, _) in points {
         let p = Vec3::from_slice(p);
         lo = lo.min(p);
         hi = hi.max(p);
@@ -271,7 +346,7 @@ pub fn surface_move_mm(old: &KeyframeData, new: &KeyframeData) -> f32 {
         for y in [lo.y, hi.y] {
             for z in [lo.z, hi.z] {
                 let p = Vec3::new(x, y, z);
-                worst = worst.max(old.pose.transform_point3(p).distance(new.pose.transform_point3(p)));
+                worst = worst.max(old_pose.transform_point3(p).distance(new_pose.transform_point3(p)));
             }
         }
     }
@@ -298,8 +373,8 @@ pub struct PictureMoves {
 }
 
 /// The pose change of one stored frame (`new * old^-1`).
-fn frame_delta(old: &KeyframeData, new: &KeyframeData) -> Transform {
-    scancraft_align::compose(&new.pose, &old.pose.inverse())
+fn frame_delta(old: &Transform, new: &Transform) -> Transform {
+    scancraft_align::compose(new, &old.inverse())
 }
 
 /// Moves each colour picture with the stored frame it was taken with: by that frame's pose
@@ -330,7 +405,7 @@ fn frame_delta(old: &KeyframeData, new: &KeyframeData) -> Transform {
 pub fn move_pictures_with_frames(
     pictures: &mut Vec<scancraft_color::RgbKeyframe>,
     rows: &[LogRow],
-    old: &[KeyframeData],
+    old: &[OldPlace],
     new: &[KeyframeData],
 ) -> PictureMoves {
     let at: HashMap<u64, usize> = old.iter().enumerate().map(|(i, f)| (f.id, i)).collect();
@@ -442,7 +517,7 @@ pub fn move_pictures_with_frames(
                 continue;
             }
             if old[i].pose != new[i].pose {
-                let delta = frame_delta(&old[i], &new[i]);
+                let delta = frame_delta(&old[i].pose, &new[i].pose);
                 p.sensor_pose = scancraft_align::compose(&delta, &p.sensor_pose);
                 p.camera_pose = p.camera.world_from_color(&p.sensor_pose);
             }
@@ -466,8 +541,8 @@ pub fn move_pictures_with_frames(
         let nearest = frames.iter().min_by_key(|(fms, _)| (fms.abs_diff(ms), *fms)).copied();
         match nearest {
             Some((fms, i)) if fms.abs_diff(ms) <= w => {
-                if surface_move_mm(&old[i], &new[i]) >= MOVE_GATE_MM {
-                    let delta = frame_delta(&old[i], &new[i]);
+                if surface_move_mm(&new[i].points, new[i].centroid, &old[i].pose, &new[i].pose) >= MOVE_GATE_MM {
+                    let delta = frame_delta(&old[i].pose, &new[i].pose);
                     p.sensor_pose = scancraft_align::compose(&delta, &p.sensor_pose);
                     p.camera_pose = p.camera.world_from_color(&p.sensor_pose);
                     moves.with_neighbours += 1;
@@ -480,7 +555,7 @@ pub fn move_pictures_with_frames(
                 // session moved away from under it; otherwise it is left out.
                 let moved = frames
                     .iter()
-                    .any(|&(_, i)| surface_move_mm(&old[i], &new[i]) >= MOVE_GATE_MM);
+                    .any(|&(_, i)| surface_move_mm(&new[i].points, new[i].centroid, &old[i].pose, &new[i].pose) >= MOVE_GATE_MM);
                 if moved {
                     drop.push(pi);
                     moves.left_out += 1;

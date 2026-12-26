@@ -762,6 +762,42 @@ impl eframe::App for ScanCraft {
     }
 }
 
+/// Test-only counting allocator: the Check Pass memory test (check_pass_fix_tests, round 2
+/// finding 4) measures what a check run allocates and what its answer keeps. It counts, it does
+/// not limit: every allocation goes to the system allocator unchanged. Test builds only.
+#[cfg(test)]
+pub(crate) mod mem_count {
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// Bytes currently allocated through the global allocator.
+    pub static ALLOCATED: AtomicUsize = AtomicUsize::new(0);
+    /// High-water mark of ALLOCATED, in bytes.
+    pub static PEAK: AtomicUsize = AtomicUsize::new(0);
+
+    pub struct Counting;
+
+    unsafe impl GlobalAlloc for Counting {
+        unsafe fn alloc(&self, l: Layout) -> *mut u8 {
+            let p = System.alloc(l);
+            if !p.is_null() {
+                let n = ALLOCATED.fetch_add(l.size(), Ordering::Relaxed) + l.size();
+                PEAK.fetch_max(n, Ordering::Relaxed);
+            }
+            p
+        }
+
+        unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
+            ALLOCATED.fetch_sub(l.size(), Ordering::Relaxed);
+            System.dealloc(p, l)
+        }
+    }
+}
+
+#[cfg(test)]
+#[global_allocator]
+static MEM_COUNT_ALLOCATOR: mem_count::Counting = mem_count::Counting;
+
 fn main() -> eframe::Result<()> {
     logfile::init();
     let args: Vec<String> = std::env::args().skip(1).collect();

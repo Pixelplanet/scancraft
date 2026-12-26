@@ -193,6 +193,8 @@ fn progress(app: &ScanCraftApp, ui: &mut egui::Ui) {
     let line = if run.cancelled() {
         "Cancelling…".to_string()
     } else {
+        // The stage names the app's own last tenth too: "Building the new surface" while the
+        // result is applied and the surface built, not the library's "Done" at 100 %.
         format!("{:.0} % · {}", run.share() * 100.0, run.stage())
     };
     kit::status_line(ui, &line, t.text);
@@ -229,7 +231,7 @@ fn answer(app: &ScanCraftApp, ui: &mut egui::Ui) {
     if let Decision::Unchanged(why) = &report.decision {
         kit::note(ui, why);
     }
-    let frames = prop.outcome.frames.len();
+    let frames = prop.outcome.frame_count;
     kit::row(ui, "Frames looked at", |ui| {
         kit::value_text(ui, &thousands(frames), false)
     });

@@ -249,8 +249,8 @@ impl ScanCraftApp {
         });
     }
 
-    /// Asks the running job to stop. Building the surface at the end cannot be interrupted: its
-    /// result is then dropped.
+    /// Asks the running job to stop. The build of the new surface cannot be interrupted mid-way, but
+    /// a cancel asked before or after it drops the result: the pass stays as it was.
     pub fn cancel_check_pass(&mut self) {
         let Some(run) = self.check_pass_run() else {
             return;

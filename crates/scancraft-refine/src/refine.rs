@@ -165,6 +165,15 @@ pub struct Group {
     pub verdict: Verdict,
 }
 
+impl Group {
+    /// Whether the evidence left these frames where they were stored (the reason says so), as
+    /// opposed to frames it could not check at all: their stored place is judged the best fit on
+    /// proof, so they keep it bit for bit.
+    pub fn stayed_where_stored(&self) -> bool {
+        matches!(&self.verdict, Verdict::NotChecked(reason) if reason.contains(STAYED_MARK))
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct LinkCounts {
     /// Pairs of frames compared, those that gave a sound link, and those left out because another
@@ -249,6 +258,21 @@ impl Report {
                 pose: self.poses[i],
                 discarded: f.discarded || self.set_aside[i],
                 ..f.clone()
+            })
+            .collect()
+    }
+
+    /// The frames with the new poses, those set aside marked as discarded, **moving** the given
+    /// frames: their points are moved into the result, not cloned, so applying a report to the
+    /// only copy of the frames costs no second copy of their points. See [`Report::apply`].
+    pub fn apply_owned(&self, frames: Vec<KeyframeData>) -> Vec<KeyframeData> {
+        frames
+            .into_iter()
+            .enumerate()
+            .map(|(i, f)| KeyframeData {
+                pose: self.poses[i],
+                discarded: f.discarded || self.set_aside[i],
+                ..f
             })
             .collect()
     }
