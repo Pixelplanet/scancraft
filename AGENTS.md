@@ -1209,6 +1209,11 @@ scan, save, exact replay); plug/unplug, a moving-scanner scan and the review fin
   again"; the optional `checked_pass` field (date, build, counts, mm) is saved with the project. Track
   Again's frame link compares against the poses the pass holds now (`RunInput::current_poses`). Script
   steps `checkpass[:id]`, `checkrun`, `checkcancel`, `checkview:new|before|both`, `usecheck`,
-  `checkreject`/`rejectcheck`. Library accessors only in `scancraft-refine` (`refusal_facts`, `judged`,
-  `found_good`); merge repairs `1cf19a8e`, `2fd09fc9`. Simulator tests; real passes and a Windows
-  window not tried. Design: `docs/architecture/scan-sessions.md` "Check Pass", open-issues §4.19.
+  `checkreject`/`rejectcheck`, the screenshot aid `checkfault:<deg>`. Library accessors only in
+  `scancraft-refine` (`refusal_facts`, `judged`, `found_good`, `partly_judged`); merge repairs
+  `1cf19a8e`, `2fd09fc9`. Looking at the Xvfb screenshots fixed three faults (`c33942ae`): the
+  cut-off move row (now Median/Largest move), proposal layers never polled for their background
+  colour, and the renderer not re-uploading them (colour_upload folded into the generation, Track
+  Again's New view had the same gap). Pictures `docs/design/check-pass/` (271 KB). App suite 989
+  passed, refine 25+46, slam 185, pipeline pass_refine 1; real passes and a Windows window not
+  tried. Design: `docs/architecture/scan-sessions.md` "Check Pass", open-issues §4.19.

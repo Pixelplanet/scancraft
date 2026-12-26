@@ -78,8 +78,11 @@ fault construction was verified against the simulator's truth (`MockDevice::scan
 | `every_refusal_has_its_text` | Busy, capture running, imported scan, no stored frames, still being finished, and the library's three refusals (marker/laser frames, too few frames, no views) — each with its exact text |
 | `check_pass_steps_wait_for_the_run_but_cancel_and_screenshots_do_not` (dev.rs) | The `--auto` gate: `checkcancel`, `wait`, `shot` run while the check runs; every other step waits |
 
-Library: `scancraft-refine` 25 + 46 tests pass (the new `partly_judged` unit test included).
-Full app suite: see below.
+Library and neighbours, re-run after the last edit, all exit 0: `scancraft-refine` 25 lib + 46
+checks tests (the new `partly_judged` unit test included), `scancraft-slam` 185 passed / 3 ignored,
+`scancraft-pipeline --test pass_refine` 1 passed.
+Full app suite after the last UI edit: **989 passed, 0 failed, 36 ignored** (704 s, exit 0;
+`cargo test --release -j 4 -p scancraft -- --skip discovery`).
 
 ## Times
 
@@ -90,8 +93,8 @@ Measured on the pool sandbox (8 cores, no graphics card), release build:
 | The check on the 70-frame simulator pass (in the app, background job) | under a second (the whole test with capture, fault, check and decision runs in ~5 s) |
 | Building the new surface after the check (70 frames, `Tracker::from_keyframes`) | included above; on the library's real passes the check itself is 48–50 s for ~1,200 frames (library report) |
 | Cancel | asked between stages; building the surface at the end cannot be interrupted — its result is dropped |
-
-<!-- FULL SUITE -->
+| The full app suite (989 tests) | 704 s on 8 cores, release build |
+| The check on a scripted live pass (~240–400 stored frames) | 5–11 s in the background job (app log); the window stays smooth meanwhile |
 
 ## Screenshots
 

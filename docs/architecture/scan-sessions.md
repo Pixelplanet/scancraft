@@ -411,16 +411,19 @@ Report: `docs/reports/2026-12-26-check-pass-button.md`.
   the meshes made from the old surface follow the existing rule for a changed pass (`frames_change`).
 - **Never changed:** `capture.json` and `tracking.csv` (the live scan's; the check reads the log, never
   writes it), `live_mask.bin` (it holds no poses), `markers.json` (no frame attribution), `calibration/`.
-- The pass remembers the check in the optional field `pass_checked` (date, build, frames moved / set
-  aside / not checked, median and largest mm), saved with the project. Older versions still open the
-  project (the field is unknown to them and kept), and projects without it open as before.
+- The pass remembers the check in the optional project-file field `checked_pass` (`PassMeta::pass_checked`:
+  date, build, frames moved / set aside / not checked, median and largest mm), saved with the project.
+  Older versions still open the project (the field is unknown to them and kept), and projects without
+  it open as before.
 - **Afterwards** these still work: save, close, reopen (the same surface and poses, byte for byte the
   same frames), bundle, Continue Pass, Track Again on a checked pass (its frame link compares the
   recorded poses with the poses the pass holds **now** — `RunInput::current_poses` — so with moved
   frames it still puts the new result where the pass is), and Check Pass again (it finds nothing to
   change, or says so).
 - Script steps for `--auto`: `checkpass[:<id>]` (opens the card), `checkrun`, `checkcancel`,
-  `checkview:<new|before|both>`, `usecheck`, `checkreject` (also `rejectcheck`).
+  `checkview:<new|before|both>`, `usecheck`, `checkreject` (also `rejectcheck`), and the development
+  aid `checkfault:<deg>` (turns the last third of the last pass's stored frames, in the tracker, the
+  log and the pictures, so the check has a wrong group to find — for screenshots).
 
 ### Compressed raw recordings (2026-12-10)
 

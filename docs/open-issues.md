@@ -1794,16 +1794,17 @@ plain words whether the pass was found good, could not be judged, was only partl
 set aside, not checked, the library's warnings), with New / Before / Both and Use the Result / Reject. Using
 it is one undo step named "Check Pass" on a new tracker built from `report.apply(frames)`; the pass keeps its
 coordinates, cleaning and the table cut go with "clean it again", colour pictures move with their frames, and
-the pass remembers the check in the optional `pass_checked` field. Design and the table of every place a pose
-is stored twice: `docs/architecture/scan-sessions.md` "Check Pass", report
-`docs/reports/2026-12-26-check-pass-button.md`.
+the pass remembers the check in the optional project-file field `checked_pass`. Design and the table of every
+place a pose is stored twice: `docs/architecture/scan-sessions.md` "Check Pass", report
+`docs/reports/2026-12-26-check-pass-button.md`, pictures `docs/design/check-pass/`.
 
 Open:
 
 - **Not tried on real passes or with a real scanner.** The app tests run on the simulator (a turned group of
   frames repaired, undo/redo bit for bit, save/reopen/bundle, Continue Pass, Track Again after, colour
   pictures, every refusal); the nine private real passes of the library report have not been through the
-  button, and the card has not been clicked through in a Windows window.
+  button, and the card has not been clicked through in a Windows window (screenshots under Xvfb at
+  1600×1000 and 1024×700, `docs/design/check-pass/`).
 - **The check itself decides as the library does** (`crates/scancraft-refine/src` unchanged but for plain
   accessors); its known limits stay the library report's (a 10° jump half-way and a half pass turned by 72°
   can be left wrong or worse while reported as changed; finding 6 of the third review).
