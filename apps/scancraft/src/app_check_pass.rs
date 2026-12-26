@@ -42,6 +42,9 @@ pub struct CheckPassCard {
     /// The running job.
     pub run: Option<Arc<Progress>>,
     pub proposal: Option<Box<CheckProposal>>,
+    /// How many stored frames the pass had when the run started (0: no run yet, or not known).
+    /// An answer or a run made on a different number of frames is stale (finding 6).
+    pub started_with: usize,
 }
 
 /// What a run gives back to the interface.
@@ -139,6 +142,7 @@ impl ScanCraftApp {
             pass: id,
             run: None,
             proposal: None,
+            started_with: 0,
         });
         self.selection = Some(Node::Pass(id));
         self.say(
@@ -158,15 +162,53 @@ impl ScanCraftApp {
         }
     }
 
-    /// The card goes when its pass is gone.
+    /// The card goes when its pass is gone, and when its frames have changed since the run: an
+    /// answer made on the old frames describes frames the pass does not hold any more. Continue
+    /// Pass appends without calling frames_change, so the counts are compared here, every frame.
     pub fn sync_check_pass(&mut self) {
-        let gone = self
-            .check_pass
-            .as_ref()
-            .is_some_and(|c| c.run.is_none() && !self.passes.iter().any(|p| p.id == c.pass));
-        if gone {
+        let Some(c) = self.check_pass.as_ref() else {
+            return;
+        };
+        let id = c.pass;
+        if c.run.is_none() && !self.passes.iter().any(|p| p.id == id) {
             self.check_pass = None;
+            return;
         }
+        let frames_now = self.passes.iter().find(|p| p.id == id).map(|p| p.keyframes.len());
+        let stale = match (c.run.is_some(), c.proposal.as_ref(), frames_now) {
+            (_, _, None) => false,
+            (true, _, Some(n)) => c.started_with > 0 && c.started_with != n,
+            (false, Some(pr), Some(n)) => pr.outcome.frame_count != n,
+            (false, None, _) => false,
+        };
+        if stale {
+            self.drop_stale_check_card(id);
+        }
+    }
+
+    /// Drops the card on pass `id` because its frames changed under it: a run is asked to stop
+    /// and an answer is dropped, with a word why. Returns whether there was anything to drop.
+    pub(crate) fn drop_stale_check_card(&mut self, id: u32) -> bool {
+        let Some(c) = self.check_pass.as_ref() else {
+            return false;
+        };
+        if c.pass != id {
+            return false;
+        }
+        let run = c.run.clone();
+        let had = c.run.is_some() || c.proposal.is_some();
+        if let Some(run) = run {
+            run.cancel.store(true, Ordering::Relaxed);
+        }
+        self.check_pass = None;
+        if had {
+            let name = self.pass_name(id);
+            self.say(
+                Tone::Warning,
+                format!("The frames of {name} changed: the check's answer is dropped"),
+            );
+        }
+        had
     }
 
     /// The running job of the card.
@@ -181,6 +223,7 @@ impl ScanCraftApp {
             pass: 1,
             run: Some(Arc::new(Progress::default())),
             proposal: None,
+            started_with: 0,
         });
     }
 
@@ -237,8 +280,10 @@ impl ScanCraftApp {
             pictures: p.rgb_keyframes.clone(),
         };
         let progress = Arc::new(Progress::default());
+        let started_with = p.keyframes.len();
         if let Some(card) = &mut self.check_pass {
             card.run = Some(progress.clone());
+            card.started_with = started_with;
         }
         let name = p.name.clone();
         self.spawn_job(&format!("Checking {name}"), move || {
@@ -284,6 +329,15 @@ impl ScanCraftApp {
         let Some(p) = self.passes.iter().find(|p| p.id == done.pass) else {
             return;
         };
+        // The pass changed while it was checked (Continue Pass appended frames): the answer
+        // describes frames the pass does not hold any more, so it is dropped, not shown.
+        if outcome.frame_count != p.keyframes.len() {
+            self.say(
+                Tone::Warning,
+                format!("{name} changed while it was checked: the answer is dropped"),
+            );
+            return;
+        }
         let place = p.meta.transform;
         if !outcome.changed() {
             // An answer to read, not a decision: the card shows it with only Close. Never say

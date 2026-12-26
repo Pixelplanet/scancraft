@@ -1361,6 +1361,30 @@ fn round2_marker_pass_refused_by_tracking_mode() {
     assert_eq!(app.check_pass_refusal(id), None, "a colour pass can still be checked: {}", app.status);
 }
 
+/// An answer is dropped when the pass's frames change (round 2, finding 6). On b5023ac0 a
+/// "found good" answer stayed on the card after Continue Pass had added frames.
+#[test]
+fn round2_answer_dropped_when_frames_change() {
+    let dir = temp_dir("check-fix-stale-answer");
+    let mut app = recording_app_motion(&dir, motion());
+    let config = plain(TrackingMode::Feature, TurntableMode::HandheldFreeform, false);
+    let id = capture_pass(&mut app, config, 70);
+    run_check(&mut app, id);
+    assert!(!proposal(&app).outcome.changed(), "a good pass changes nothing: {}", app.status);
+    let before = pass(&app, id).keyframes.len();
+    // Continue Pass adds frames; it does not call frames_change.
+    continue_pass(&mut app, id, 30);
+    let after = pass(&app, id).keyframes.len();
+    println!("stored frames before {before}, after the continue {after}");
+    assert!(after > before, "the continue added frames");
+    app.sync_check_pass();
+    assert!(
+        app.check_pass.as_ref().is_none_or(|c| c.proposal.is_none()),
+        "the old answer is dropped when the frames change: {}",
+        app.status
+    );
+}
+
 /// The progress bar holds back the share the app still needs (round 2, finding 7). The library
 /// ends its own bar at "Done" (100 %) before the app has applied the result and built the new
 /// surface; on b5023ac0 the card showed "100 % · Done" while the tracker was still rebuilt.
