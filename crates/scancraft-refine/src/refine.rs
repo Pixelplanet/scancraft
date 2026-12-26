@@ -135,6 +135,10 @@ pub enum Decision {
 /// summary counts those frames separately from the ones that could not be checked.
 const STAYED_MARK: &str = "where it was stored";
 
+/// The reason a pass is left as stored because every frame already fits its neighbours there;
+/// the decision text matches on this prefix.
+const FITS_AS_STORED: &str = "Every frame fits its neighbours as stored.";
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Verdict {
     /// Belongs to the pass's main part.
@@ -205,6 +209,21 @@ impl Report {
             Decision::Changed => true,
             Decision::Unchanged(_) => self.groups.iter().any(|g| matches!(g.verdict, Verdict::Main)),
         }
+    }
+
+    /// Whether the check found the pass good: left as stored because every frame fits its
+    /// neighbours, with no frame left unchecked and no sparse views. A changed pass, a refusal
+    /// and a pass only partly judged are all `false` — the interface must never say "good" for
+    /// those ([`Report::judged`] says whether it was judged at all).
+    pub fn found_good(&self) -> bool {
+        let Decision::Unchanged(why) = &self.decision else {
+            return false;
+        };
+        why.starts_with(FITS_AS_STORED)
+            && !self.sparse_views
+            && self.groups.iter().all(|g| {
+                !matches!(&g.verdict, Verdict::NotChecked(reason) if !reason.contains(STAYED_MARK))
+            })
     }
 
     /// The frames with the new poses, those set aside marked as discarded. Points are untouched.
@@ -2346,7 +2365,6 @@ fn finish(
     let mut changed: Vec<usize> = Vec::new();
     // The prefix the decision text below matches on: the pass is left as stored because
     // every frame already fits its neighbours there.
-    const FITS_AS_STORED: &str = "Every frame fits its neighbours as stored.";
     let mut why = String::from(FITS_AS_STORED);
     if largest > s.min_move_mm {
         pass.cancelled()?;
@@ -2825,6 +2843,36 @@ mod tests {
         let mut r = unchanged(&[], "");
         r.decision = Decision::Changed;
         assert!(r.judged(), "a changed pass was judged, whatever its groups say");
+    }
+
+    #[test]
+    fn found_good_only_when_every_frame_fits_and_none_is_left_unchecked() {
+        let mut r = unchanged(&[], "Every frame fits its neighbours as stored.");
+        r.groups = vec![group(&[0, 1, 2], Verdict::Main)];
+        assert!(r.found_good(), "every frame fits, none unchecked");
+        // A frame left where it was stored on proof is not "unchecked".
+        r.groups.push(group(
+            &[3],
+            Verdict::NotChecked(format!("it stays {STAYED_MARK}")),
+        ));
+        assert!(r.found_good());
+        // A frame that could not be checked: not good, however well the rest fits.
+        r.groups.push(not_checked(&[4]));
+        assert!(!r.found_good(), "a partly judged pass is not found good");
+        // Sparse views: empty space could not be checked everywhere.
+        let mut r = unchanged(&[], "Every frame fits its neighbours as stored.");
+        r.groups = vec![group(&[0, 1, 2], Verdict::Main)];
+        r.sparse_views = true;
+        assert!(!r.found_good(), "sparse views mean only a partial judgement");
+        // A refusal and a changed pass are never "good".
+        assert!(!unchanged(&[], "too few frames").found_good());
+        let mut r = unchanged(&[], "Every frame fits its neighbours as stored.");
+        r.decision = Decision::Changed;
+        assert!(!r.found_good(), "a changed pass was not left as stored");
+        // "No clear gain" judged the pass but did not find it good.
+        let mut r = unchanged(&[], "No clear gain: every frame that would move stands where the rest of the pass saw empty space, so the pass is left as stored.");
+        r.groups = vec![group(&[0, 1, 2], Verdict::Main)];
+        assert!(r.judged() && !r.found_good());
     }
 
     fn group(frames: &[usize], verdict: Verdict) -> Group {
