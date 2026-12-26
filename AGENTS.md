@@ -1044,3 +1044,20 @@ scan, save, exact replay); plug/unplug, a moving-scanner scan and the review fin
   Real-mode planning fixed on the way: minutes of 100% CPU -> 10 s, and the scraper tests now
   get `SCANCRAFT_SCRAPER_DATA` (revo-scraper-v1 fetched) instead of `SCANCRAFT_ALIGN_DATA`.
   When `changed` is enough vs when `full` is due: Working Rules above + `tools/test/README.md`.
+- 2026-12-26 (agent pool, branch `agent/j-20261225-035242-34a2`, run 3) — **Test suite,
+  step 3: faster and fewer**, report `docs/reports/2026-12-25-test-suite.md` step 3 section:
+  the live_ai_truth orbit scene is built once per program (OnceLock; module 327.7 s -> 98.6 s
+  single-threaded, 30.0 s at 4 threads, no assert changed; five production faults injected
+  one at a time prove every changed test still fails when its rule is off); `run.sh` exports
+  `SCANCRAFT_GIT_MARKER=test-run` so a commit no longer rebuilds the app inside a test run
+  (A/B on a tools-only commit: 1 s Fresh vs 212 s; normal and installer builds keep the exact
+  commit and dirty flag, probed live); no redundant test removed (all 8 candidate groups read
+  and origin-checked: review-fault tests or materially different rules); saved times
+  re-timed and the map regenerated (65 programs, 2450 tests, `full --check` CHECK OK, parts
+  re-balanced 2104.4 -> 2047.1 s expected each); the first complete `run.sh full` exposed two
+  runner defects, fixed in 7f20de40 + c13c735b (whole-program runs counted the
+  `--skip discovery` tests NOT RUN so every full run exited 1; NOT RUN names printed under
+  FAILED: from a tab-collapsing read) — complete run on the final code: 2335 passed, 1 known
+  failed, 0 not run, 2683 s, exit 1 solely from the known Linux failure; `changed` on a
+  one-line app comment: exit 0, 738 passed. Commits 3e129d5f, 2c83eda8, bb61c8d6, 7f20de40,
+  c13c735b.

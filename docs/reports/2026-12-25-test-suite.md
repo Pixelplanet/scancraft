@@ -676,3 +676,235 @@ every test exactly once, balanced at 2104.4 s expected each (ratio 1.00),
 - Git Bash / Windows was not available in this sandbox; run.sh and plan.py are written
   for it (bash + awk + python3 stdlib, LF, CRLF-tolerant) but only Linux was tested.
 
+
+# Step 3 — faster and fewer (2026-12-26, Linux sandbox, 6 CPUs)
+
+## 1. The slowest tests, made faster without weakening them
+
+**What changed.** `apps/scancraft/src/live_ai_truth.rs::orbit_scene()` ray-traced the same
+40-frame simulator scene at every call site — six tests called it, one three times — and
+`SimScene::new` pre-renders every frame, so the scene builds cost more than the runs
+themselves (327.7 s of the module's saved time). The scene is read-only (frames, config and
+motion are only read; the on-demand image cache sits behind a `Mutex`), so it is now built
+once per test program behind a `OnceLock<Arc<SimScene>>` and shared (commit 2c83eda8). No
+assert, input or limit changed.
+
+**Measured** (`tools/test/time_tests.sh`, single-threaded, the same mode as the step 1
+measurement; before = the 2026-12-25 map, after = re-timed on the changed tree):
+
+| test | before (s) | after (s) |
+|---|---|---|
+| a_pass_that_switches_its_basis_replays_exactly_and_records_what_each_frame_used | 119.920 | 25.511 |
+| a_pass_that_moved_onto_a_hand_turned_object_stays_on_it_when_the_scanner_moves_again | 47.340 | 19.161 |
+| a_continued_pass_keeps_the_basis_its_model_was_made_on | 39.184 | 17.001 |
+| a_pass_tracked_on_the_scene_replays_exactly_with_a_fresh_and_with_a_late_mask | 31.712 | 8.492 |
+| the_lock_from_live_preview_is_placed_on_the_object_in_the_captures_own_first_frame | 23.623 | 8.960 |
+| a_pass_tracked_on_the_object_replays_exactly_also_through_a_lost_mask | 22.756 | 5.213 |
+| a_lock_without_a_mask_in_the_capture_is_recorded_as_it_was_clicked | 20.652 | 8.164 |
+| replaying_all_frames_gives_a_frame_without_a_gate_the_basis_and_erosion_of_the_pass | 20.259 | 5.031 |
+| the_truth_backend_answers_with_the_exact_silhouette_and_the_lag_delays_it | 2.296 | 1.057 |
+| the_deepest_point_of_a_mask_is_inside_it_also_when_the_centre_is_not | 0.007 | 0.001 |
+| **module sum (10 timed tests)** | **327.749** | **98.591** |
+
+The whole module also passes with `--test-threads=4` in 30.0 s wall (98.6 s single-threaded,
+13 passed / 0 failed in both modes), so the shared scene is safe under the suite's
+parallelism, not only serially.
+
+**Why the other slow-test candidates were not changed** (each analyzed; none weakened):
+- scancraft-align owns 44 % of the suite time, but its time is *searches*, not scene builds
+  (step 1 §4). One exact-duplicate search across two tests was found (a_gentle_bend's
+  `there` == align_all_finds_one_thickness's first align_robust: same cloud, same config) —
+  not shared: a cache key would have to identify cloud + config across tests, and a wrong
+  key silently joins two tests' state, for ~1 min of saving. Documented, not done.
+- The revopoint stop/sweep tests and the app's scanner sweeps are bounded by *intrinsic*
+  timeouts (driver retry limits, the app's own retry timeouts) — those waits are the rule
+  under test; shortening them would weaken the tests. `every_request_may_fail` already runs
+  its 64 cases concurrently.
+- pipeline `run_lost_stretch` already stops on a condition and waits condition-based for
+  fusion (review L9); the rank-7 turntable test's 140/90 ms pacing is the POP 4 frame rate,
+  i.e. the input itself.
+
+**Fault proof — each changed test still fails when the rule it pins is switched off.**
+Five faults were injected one at a time into the production code (never into the tests); the
+app was rebuilt (~3 min each) and the whole live_ai_truth module run single-threaded; every
+batch was reverted afterwards and `git status` showed only the intended change. Logs:
+`fault-A.log`, `fault-C.log`, `fault-F2.log`, `fault-F3.log`, `fault-F4.log` in the job's
+work folder.
+
+| changed test | rule switched off (fault site) | failure (panic message, shortened) |
+|---|---|---|
+| a_pass_tracked_on_the_scene… | replay records the real gate decision (replay.rs: decision forced to `Hold`) | `scene-fresh: left (0,0) right (40,0)` |
+| ″ | age erosion trims late masks (live_ai.rs: `age_erode_radius` → `0 * base * scale`) | `the late masks were trimmed` (the erode_px > 0 assert) |
+| ″ | lost frames are track-only (live_ai.rs: `TrackOnly` → `Hold`) | `scene-late: PoseComparison max 0.121 mm > 0.05` |
+| ″ | worker records the derived basis (worker.rs: `set_basis(basis)` → fixed `Object`) | `scene-fresh: PoseComparison max 2.58 mm` |
+| a_pass_tracked_on_the_object… | replay records the real gate decision | `object-lost: left (0,0) right (29,0)` |
+| ″ | lost frames are track-only | `object-lost: PoseComparison max 41.56 mm` |
+| ″ | worker records the derived basis | `scene-lost: PoseComparison max 11.55 mm` |
+| replaying_all_frames… | replay records the real gate decision | `PoseComparison max 49.82 mm` |
+| ″ | lost frames are track-only | `PoseComparison max 0.121 mm` |
+| ″ | worker records the derived basis | RunResult assert (gateless frames) |
+| a_pass_that_switches_its_basis… | replay records the real gate decision | `auto-turntable: left (0,0) right (44,0)` |
+| ″ | worker records the derived basis | `switch-to-object: PoseComparison max 2.07 mm` |
+| a_continued_pass… | a continued pass keeps its model basis (project.rs: `basis.filter(…)` → `\|_\| false`) | `Reported: every masked frame stays on the object` (scene_frames 18, expected 0) — the **only** failing test in that run (9 passed, 1 failed) |
+| ″ | age erosion | `Reported:` RunResult (pose_max 3.27 mm > 3.0) |
+| ″ | worker records the derived basis | RunResult assert |
+
+A sixth batch with three faults at once (fault-B.log) is kept as extra evidence but not used
+for attribution.
+
+## 2. `run.sh changed` no longer pays the app rebuild for a commit
+
+**Problem, measured live.** `apps/scancraft/build.rs` watches `.git/HEAD` (plus the index and
+the source folders) to embed the exact commit and dirty flag, so *any* commit re-ran it, the
+embedded `SCANCRAFT_GIT_COMMIT` changed and cargo recompiled the app: the step 2
+before-campaign paid `=== build scancraft rc=0 (182.1s) ===` for the docs-only commit
+1470ded2 (before-part-1.log).
+
+**Change** (commit 3e129d5f). `tools/test/run.sh` exports `SCANCRAFT_GIT_MARKER=test-run`.
+In marker mode the build script asks git nothing, embeds the fixed name with `dirty=false`
+and watches no git file — the decision lives in `build_info.rs::embed`, pinned by the new
+test `a_test_run_embeds_its_marker_and_watches_no_git_file`. Only run.sh sets the variable;
+a normal build and the installer build never see it. Switching between a marker build and a
+normal build rebuilds the app once (the embedded value differs) — documented in
+`tools/test/README.md`; a real source edit still recompiles through cargo's own
+fingerprinting (measured: 210 s for a one-line comment).
+
+**Proof that a normal build keeps the exact commit and dirty flag** (direct probes of the
+compiled build script from the repo root, plus real builds):
+- normal mode, clean tree @2c83eda8: emits `cargo:rustc-env=SCANCRAFT_GIT_COMMIT=2c83eda866e2718fb4532b76ff30c4a4efe13fd9`,
+  `DIRTY=0`, and watches `.git/HEAD`, `.git/refs/heads/agent/j-20261225-035242-34a2`,
+  `.git/index`, `apps`, `crates`, `Cargo.toml`, `Cargo.lock` (cargo records them as
+  `../../.git/HEAD` etc. in `target/release/build/scancraft-*/output`).
+- normal mode, one uncommitted comment in `apps/scancraft/src/logfile.rs`: same commit,
+  `DIRTY=1`; reverted: `DIRTY=0` again.
+- real normal build (`cargo build --release --locked -p scancraft`, no marker): rc=0, and
+  `strings target/release/scancraft` contains the exact full HEAD hash.
+- marker mode: `COMMIT=test-run`, `DIRTY=0`, and the only `rerun-if-changed` left is the
+  program icon.
+- installer build: `packaging/windows/build_release.ps1:79` runs plain
+  `cargo build --release -p scancraft`; no `SCANCRAFT_GIT_*` variable is set anywhere in
+  `packaging/` (the only match is a pre-existing warning text in `cross/dev_release.sh`).
+  Inno Setup cannot run on this Linux sandbox, so the installer itself was not executed —
+  the evidence is that it uses the same normal build path proven above.
+
+**Proof that the marker removes the cost** (A/B on the tools-only commit bb61c8d6, app
+sources untouched):
+- with `SCANCRAFT_GIT_MARKER=test-run`: `cargo test --release --no-run --locked -p scancraft
+  --bins --tests` after the commit moved HEAD → **1 s, Fresh**;
+- without it, same commit, same command → **212 s** rebuild, embedding the exact new HEAD
+  `bb61c8d661be0a3bb431792e4d20898a87cdf228` with `DIRTY=0`;
+- inside the tool itself: both complete `run.sh full` runs built the app in **0.3–0.4 s**
+  (`=== build scancraft rc=0 (0.3s) ===`) where the before-campaign paid 182.1 s; the marker
+  echo line appears in every run log.
+
+## 3. Redundant tests: none removed
+
+No test was removed. The brief allows a removal only with a proof (switch off each rule the
+test checks; another named test must fail every time), and keeps every test written for a
+user- or review-found fault. All eight candidate groups from step 1 §7 were read in code and
+checked against their origin commits; none met the bar:
+
+| candidate pair | what each side pins | origin | verdict |
+|---|---|---|---|
+| usb single-quote round-trip (usb/mod.rs vs usb/control.rs) | CGI-escaping through the link layer vs through the control transport | **both** introduced by 471878da "Fix USB control-transport review findings" | review-fault tests — always stay |
+| usb long-query (…script_that_removes_itself vs …script_in_pieces) | control transport's self-removing helper script vs the link layer's chunked pieces | 039589a0 (phase 3) vs b0ed1aac (transport split) | different layers/rules — stay |
+| usb no-answer timeout (both files) | `ctl.cgi_once("cam_type=unknown")` (control transport) vs `ctl.cgi("cam_type=unknown&query")` (link layer) | b0ed1aac | different methods/layers — stay |
+| mock_turntable lost-stretch pair | fixed scanner (exact dead reckoning, flute-basin seeding) vs moving scanner | the moving-scanner test's comment says "Review M4 (run 2)" | review-fault test — stays; different inputs anyway |
+| tracking_gates color pair | `check_sparse_distant_relocation_after_lost_frames` (lost-streak sweep) vs `check_…_refused_and_genuine_relock_accepted` (tentative relock reports Lost, no keyframe, nothing fused, second frame confirms, pose limits) | — | different helpers and rules — stay |
+| tracking_gates feature pair | same two helpers with TrackingMode::Feature (sweep 12 and 60) | — | different helpers/rules; per-mode gates — stay |
+| app audit bundle vs folder | saving over an existing folder vs over a `.scancraftz` bundle (different code paths) | audit_tests.rs originates from review-fix commits (efdfc134, b4a3db41) | review-fault tests — stay |
+| ui_viewport vs pipeline laser_pose_led | the app's UI message ("asks for the lines") vs the pipeline's pose wait | different crates | different rules — stay |
+
+## 4. Full suite before and after
+
+| | before (4 parts, unmodified tree @1470ded2) | after (1 complete run, final code) |
+|---|---|---|
+| tests in map | 2449 (110 ignored) | 2450 (110 ignored; +1 new marker test) |
+| passed / failed / not run | 2338 / 1 (known) / 0 | 2335 / 1 (known) / 0 |
+| wall with `RUST_TEST_THREADS=4` | 1085 + 753 + 689 + 660 = **3187 s** (sum of four part invocations) | **2683.1 s** since start (one invocation) |
+| app bin program | 877 passed over four part-runs, 548.8 s summed | 876 passed, one whole-program run, **379.4 s** |
+| app build inside the run | 182.1 s (part 1, docs-only commit) | 0.4 s |
+| expected per part (`--part K/4`) | 2104.4 s each | 2047.1 s each (ratio 1.00) |
+
+The passed counts differ by exactly the bookkeeping of the discovery-named tests plus the
+new test: the before part-runs executed the four discovery-named tests (selected mode passes
+names via `--exact`, which libtest exempts from `--skip` — proven live), the after
+whole-program run does not execute them (no names passed, `--skip discovery` filters them;
+they are also no longer *expected*, see section 5), and the new marker test ran. 2338 + 1
+new − 4 discovery = 2335.
+
+Caveat on comparability: the before total is a sum of four part invocations (each re-pays
+program startup, build checks and — in part 1 — the app rebuild), the after total is one
+invocation; the like-for-like numbers are the module measurement of section 1 (327.7 → 98.6 s
+single-threaded) and the app program (548.8 s over four part-runs → 379.4 s in one run).
+Measured after part walls (`full --part K/4` ×4, ~50 min) were not taken — the remaining
+budget went to the complete run on the final code, the runner fix it exposed (section 5) and
+`full --check`; the expected per-part times from the re-balanced map stand in until someone
+measures them.
+
+**Saved times and balance updated** (commit bb61c8d6): `test-times-2026-12-25.txt` re-timed
+for the ten live_ai_truth tests, the two build_info tests and the new marker test; the map
+regenerated with `map_tests.py` from warm per-package build logs — 65 programs, **2450
+tests**, and the diff against the old map is exactly those lines plus the header date (the
+four discovery tests stay `unknown`, as before). `python3 tools/test/test_plan.py`: 39/39
+OK. **`run.sh full --check` on the regenerated map: CHECK OK, exit 0** — 65 programs, 2450
+fresh tests, the map matched every fresh listing, the 4 parts cover every test exactly once
+(613/613/612/612), balanced at **2047.1 s expected each, ratio 1.00** (was 2104.4 s) — the
+229 s module saving shows up exactly in the balance (after-check.log).
+
+## 5. `run.sh full` once completely, `run.sh changed` on a small app change, and the defects the complete run exposed
+
+**Complete run on the final code** (`RUST_TEST_THREADS=4 bash tools/test/run.sh full`):
+**TOTAL passed 2335, failed 1, not run 0, 2683.1 s since start, exit 1** — the exit is
+solely the known Linux failure `align_all_holds_a_measured_thickness`
+(`scancraft-align/wall_thickness`: 14 passed, 1 failed); no drift warning in any of the 65
+programs (after-full2.log). The first complete run (same tree, runner before the fix below)
+had shown **not run 4** and mislabeled names — that is what the fix removed.
+
+**`run.sh changed HEAD` on a small app change** (a one-line comment appended to
+`apps/scancraft/src/logfile.rs`, reverted immediately after): decision *selective* — script
+self-tests (tools/test changed) + the app modules using the file (20 tests) + the app core
+group (717 tests); app build 210 s (a real source edit recompiles through cargo's own
+fingerprinting, marker or not); **exit 0, wall 293 s, TOTAL passed 738, failed 0, not run 0,
+RESULT: ok** (changed-run.log).
+
+**Defects the first complete run exposed, fixed in commits 7f20de40 + c13c735b** (part runs
+never hit either):
+1. Whole-program runs expected every listed non-ignored test while the run command passes no
+   names, so `--skip discovery` really filtered the four discovery-named tests
+   workspace-wide: they could never report, every complete run counted them NOT RUN and
+   exited 1 even with zero real failures. The expected set now mirrors the skip filter
+   **in whole-program runs only** — proven exact against the real binary (`--list` vs
+   `--list --skip discovery` differ by exactly the names containing "discovery"). Selected
+   runs are deliberately left untouched: they pass names via `--exact`, which libtest exempts
+   from `--skip` (proven live: `--skip discovery --exact <discovery-test>` runs it, 2 passed
+   for the app's two), so those tests still run when chosen, exactly as before.
+2. The result table wrote an empty failed-names field and the summary reads it with IFS=tab,
+   which collapses consecutive tabs, so NOT RUN names shifted one column left and printed
+   under `FAILED:`; `record()` now writes `-` for an empty name list and the summary skips
+   it (proven by reading synthetic lines back with the old and the new code).
+
+A test that genuinely never reports still counts NOT RUN and fails the run. Verification:
+logic proofs for both, the mirror proof against the real binary, the changed run above
+(exit 0, not run 0), the complete re-run (not run 0 in every group, exit 1 solely from the
+known failure), and `full --check` (CHECK OK).
+
+## What would help most next, but was not done
+
+- Measured after part walls (`full --part K/4` ×4, ~50 min): the budget went to the complete
+  run on the final code, the runner fix it exposed and `full --check`; the re-balanced
+  expected part times (2047.1 s each) stand in until someone measures them.
+- A lazy per-group build in run.sh (noted in step 2's assumptions): build each chosen program
+  when its group runs, not all of them up front — time-to-first-test would drop for small
+  changes.
+- Re-time the whole suite single-threaded on a quiet machine (~2.4 h) to refresh all saved
+  times, not only the changed ones.
+- Share the one exact-duplicate align search if a safe cache key (cloud identity + config)
+  is designed — ~1 min per full run.
+- `map_tests.py` and `time_tests.sh` build the app too; they could set `SCANCRAFT_GIT_MARKER`
+  themselves so a manual re-time never pays the commit rebuild either.
+- A Windows/Git Bash run of run.sh (only Linux was available in this sandbox), and an actual
+  Inno Setup installer build to confirm the embedded commit end to end.
+- The four discovery-named tests have no saved times (`unknown`) and never run in
+  whole-program runs; giving them times (they are fast simulator tests) would let part
+  assignment balance them instead of leaving them to selected runs only.
