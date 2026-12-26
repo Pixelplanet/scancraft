@@ -264,11 +264,16 @@ fn comparison(app: &mut ScanCraftApp, ui: &mut egui::Ui) -> Option<Press> {
         kit::value_text(ui, &thousands(moved), false)
     })
     .on_hover_text(format!(
-        "How far the moved frames stand from where they were, measured on the surface: median {median_mm:.2} mm, largest {largest_mm:.2} mm (median {median_deg:.2}°, largest {largest_deg:.2}°)."
+        "How far the moved frames stand from where they were, measured on the surface at each frame's centroid: median {median_mm:.2} mm, largest {largest_mm:.2} mm (median {median_deg:.2}°, largest {largest_deg:.2}°)."
     ));
-    kit::row(ui, "Moved on the surface", |ui| {
-        kit::value_text(ui, &format!("median {median_mm:.2} mm · largest {largest_mm:.2} mm"), false)
-    });
+    kit::row(ui, "Median move", |ui| {
+        kit::value_text(ui, &format!("{median_mm:.2} mm"), false)
+    })
+    .on_hover_text("Measured on the surface, at each moved frame's centroid.");
+    kit::row(ui, "Largest move", |ui| {
+        kit::value_text(ui, &format!("{largest_mm:.2} mm"), false)
+    })
+    .on_hover_text("Measured on the surface, at each moved frame's centroid.");
     if outcome.set_aside > 0 {
         kit::row(ui, "Left out as wrong", |ui| {
             kit::value_text(ui, &format!("{} frames", thousands(outcome.set_aside)), true)

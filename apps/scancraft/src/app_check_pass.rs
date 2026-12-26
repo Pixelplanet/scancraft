@@ -374,7 +374,10 @@ impl ScanCraftApp {
             return None;
         }
         let old = self.passes.iter().find(|p| p.id == card.pass)?;
-        let layer = |l: &CloudLayer| (l.generation, Arc::clone(&l.gpu));
+        // The colour_upload bit in the generation (the pass loop's convention in ui_viewport):
+        // the renderer re-uploads only when the generation changes, and a layer whose colour
+        // arrives in the background keeps its generation.
+        let layer = |l: &CloudLayer| (l.generation | ((l.colour_upload as u64) << 58), Arc::clone(&l.gpu));
         Some((
             card.pass,
             match (prop.view, &prop.both) {

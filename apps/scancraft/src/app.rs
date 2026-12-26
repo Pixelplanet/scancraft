@@ -3032,6 +3032,19 @@ impl ScanCraftApp {
         for p in &mut self.passes {
             p.layer.poll_colour();
         }
+        // A proposal's preview layer colours itself in the background like a pass's does; without
+        // this its New view would stay uncoloured (Track Again's had the same gap).
+        if let Some(prop) = self.track_again.as_mut().and_then(|c| c.proposal.as_mut()) {
+            prop.layer.poll_colour();
+        }
+        if let Some(layer) = self
+            .check_pass
+            .as_mut()
+            .and_then(|c| c.proposal.as_mut())
+            .and_then(|p| p.layer.as_mut())
+        {
+            layer.poll_colour();
+        }
         self.poll_stream_notes();
         if !self.pending_final.is_empty() {
             self.refresh_pending_final(None);
@@ -3628,7 +3641,10 @@ impl ScanCraftApp {
         if self.upload_pending() {
             return Some(ANIMATION_FRAME);
         }
-        if self.passes.iter().any(|p| p.layer.pending_colour.is_some()) || self.stream_start.is_some() || self.preview_starting || self.connecting || self.discovering || self.busy.is_some() || self.view_follow.easing() {
+        if self.passes.iter().any(|p| p.layer.pending_colour.is_some())
+            || self.track_again.as_ref().is_some_and(|c| c.proposal.as_ref().is_some_and(|p| p.layer.pending_colour.is_some()))
+            || self.check_pass.as_ref().is_some_and(|c| c.proposal.as_ref().is_some_and(|p| p.layer.as_ref().is_some_and(|l| l.pending_colour.is_some())))
+            || self.stream_start.is_some() || self.preview_starting || self.connecting || self.discovering || self.busy.is_some() || self.view_follow.easing() {
             return Some(ANIMATION_FRAME);
         }
         if self.capture != Capture::Idle || self.previewing || self.stops.running() {
