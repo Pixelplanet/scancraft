@@ -1792,7 +1792,7 @@ and holes on dark paint (the dots fill them, fused only). Left open:
 
 - **Dots in tracking.** Dark objects lose tracking because most of their pixels are missing there. Letting the dots
   track needs a guard against flat surroundings on which a frame can slide.
-- **Closer than 200 mm** the part leaves the depth window and only the desk is tracked; the app does not say so.
+- **Closer than 200 mm** the part leaves the depth window. The app warns (Too close), but goes on tracking the desk.
 - **Loose specks** beside steep edges, where the dots see into shadow.
 - **One-layer fusion for Full-field HD, VCSEL and Full-field + Marker** is not measured.
 - **The object turned by hand** in front of a scanner that stands still: two recordings exist (not in the repository).
