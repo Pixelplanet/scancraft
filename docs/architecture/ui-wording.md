@@ -150,18 +150,23 @@ disabled and never shows `on_disabled_hover_text` on it. Give its reason with
   neither message says the recording was moved or deleted.
 - An interrupted save is explained in one plain sentence, not as a generic "cleanup", and it never
   leaves the user unable to save again. A save is written whole into its own folder first and then
-  swapped in; an interrupted swap is only ever finished, never undone. The open says "the last save
-  was interrupted and has been finished now; the project is complete". A folder that is set aside
-  (no valid record, or an older app saved in between) is named once: "the folder <name> holds the
-  files of a save that was interrupted; it can be deleted when nothing is missing" — it is never
-  called deleted, and later opens do not mention it again. A save that fails while writing says the
-  real reason and leaves nothing behind; one that fails mid-swap says "the scan is saved in full,
-  but <file> could not be put in place (<reason>); saving again or opening the project finishes the
-  save"; a removal that fails says "the scan is saved in full, but <file> could not be removed
-  (<reason>); saving again or opening the project finishes the clean-up". A folder of a program that may still be running is left untouched and says so: "<who> may
-  still be saving this project; nothing was touched — wait for it to end, or save to another
-  folder". A read-only open writes nothing and says which whole state it read; where the files are
-  partly in place it refuses and says that opening normally (with the lock) finishes the save.
+  swapped in file by file — the old file into the save folder, then the new one into its place, the
+  project file last. A save that cannot finish while the app runs goes back at once and says
+  "<file> could not be put in place (<reason>); the project on disk is unchanged" — it never claims
+  the scan is saved. An unfinished swap exists only after a crash or a power loss: the open finishes
+  it when every staged file is whole ("the last save was interrupted and has been finished now; the
+  project is complete"), or puts the old files back when every old file is there ("… could not be
+  finished; it has been put back — the project is as it was before that save"), finishing being
+  preferred; a file another program holds is retried for about two seconds, then the sentence says
+  "<file> is used by another program; try again". What fits neither is moved aside as
+  "unfinished-save-<date>-<n>" next to the project, with one sentence — "the project may hold files
+  of two saves; <name> holds the rest of the interrupted save — keep that folder until the project
+  has been checked" — and saving and opening work again from then on; the folder is never called
+  deleted, and later opens do not mention it again. A save says "saved" only when its own swap has
+  finished. A folder of a program that may still be running is left untouched and says so: "<who>
+  may still be saving this project; nothing was touched — wait for it to end, then try again". A
+  read-only open writes nothing and says which whole state it read; where the files are partly in
+  place it refuses and says that opening normally (with the lock) sorts it out.
 - Undo and Redo of a capture say what became of the scan: "Undid Scan Pass 2 · Pass 2 is out of the
   project · Redo brings it back".
 - Values carry their unit; a size says what is measured ("mm rim" for the length around a hole).

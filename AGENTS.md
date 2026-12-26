@@ -1233,3 +1233,20 @@ scan, save, exact replay); plug/unplug, a moving-scanner scan and the review fin
   1535 lines (tests moved to `fsutil/save/tests.rs`); kill/error/second-error matrices and all 14
   findings pinned by tests; io 122, driver 71 + revopoint 217, app 1009+1 passed, Windows
   cross-check exit 0. No Windows run, no scanner.
+- 2026-12-26 (same branch, run 4) — **The fourth review's eight findings fixed** (report
+  `docs/reports/2026-12-26-save-memory.md`, section "Fourth review"): whole-content SHA-256
+  instead of 64 KiB-edge fingerprints and "swapped or not" from the staged file's existence (F1);
+  the go-back restores every file it can and reports the one it cannot, the old hash is read with
+  the ~2 s retries and an unreadable place fails the save before the record (F2); Add Project
+  converts to the project root and settles like Open, with a read-only fallback (F3, F4);
+  set-aside retries and always says its sentence, a save never writes a second record beside one
+  that could not be disposed of (F5); a failed first save removes what it staged in the target
+  (F6); one test per previously untested rule, each proven by switching the rule off (F7); the
+  wording documents corrected (F8). Also: a finished swap whose clean-up failed is never put back
+  by a later open, and the rule-8 free-name branch rolls the capture records back on failure and
+  forwards them on success. The final verification round caught two faults of these changes, both
+fixed with tests: the capture-record snapshot locked every pass (now only the records a free name
+points at), and an unreadable removal target was skipped silently while the save claimed success
+(now the save fails before the record, like a file's old content). `save.rs` 1535 → 1701,
+`app_project.rs` 4071 → 4201 lines; 15 new tests, each seen failing without its fix; io 137,
+driver 71 + revopoint 213, app 1013 passed, Windows cross-check exit 0. No Windows run, no scanner.

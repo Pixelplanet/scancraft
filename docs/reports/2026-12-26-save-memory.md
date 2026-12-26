@@ -319,12 +319,142 @@ space, not for the mechanism's line count; the numbers above say so plainly.
   own per-operation stop matrices; the library path has them.
 - `add_project` reads a folder another tab of this app holds open as it is — that tab settles
   under its own lock before writing.
-- The record-time fingerprint of a removal target is one quick attempt (no ~2 s retry): a
-  transient hold leaves it empty and the removal is then skipped (safe — rule a — but the old file
-  stays until a later save's own clean-up).
-- The staged-file fingerprint covers the first and last 64 KiB (plus the length); a same-length
-  rewrite in the middle is caught by the place stamp only within its tolerances.
+- ~~The record-time fingerprint of a removal target is one quick attempt (no ~2 s retry)~~ —
+  resolved in run 4 (see the fourth-review section): the old content's hash is read with the ~2 s
+  retries when the record is written; a removal whose target cannot be read is retried, then never
+  done.
+- ~~The staged-file fingerprint covers the first and last 64 KiB (plus the length); a same-length
+  rewrite in the middle is caught by the place stamp only within its tolerances~~ — resolved in
+  run 4: all hashes are SHA-256 over the whole content, streamed; "swapped or not" is decided from
+  the staged file's existence, not from a fingerprint.
 - The full operation cross is sampled per the 60 s rule; the matrices stop/fail at every hooked
   operation of the library save path, and the count depends on the scenario.
 - Re-measure the tester's real 15-pass session in the app (the memory target is pinned by the
   10-pass benchmark); opening still holds every keyframe once (measured, no second copy there).
+
+## Fourth review: eight findings fixed (run 4)
+
+The independent review of `c5a550b2..df6e63fb` found eight faults (two high) and a not-counted one.
+All are fixed. The design of the third review is unchanged — no new file kinds, no new record
+states (the format stays 2); the fixes make the existing rules hold where they leaked. Commits:
+`a4c4d6cc` (library), `4ff6802b` (app), plus this report.
+
+### The findings and their fixes
+
+| # | Finding | Fix | Pinned by |
+| --- | --- | --- | --- |
+| 1 high | Old and new content confused when only the middle of a file changed: fingerprints covered the first/last 64 KiB, `classify_dest` tried New first, `same_content` ignored lengths | All hashes are SHA-256 over the whole content, streamed in chunks (`sha256_file` / `sha256_waiting`; the 64 KiB `fingerprint_file` is deleted). "Swapped or not" is decided from the staged file — a rename consumes it, so New is only possible while the staged file is gone — and the staged file of a skipped optional file is kept | `a_same_length_change_in_the_middle_is_put_back_when_the_swap_fails`, `a_crash_before_the_swap_with_a_same_length_change_is_finished_and_the_change_kept` (both failed on df6e63fb), `f7b`, `f7c` |
+| 2 high | One unverifiable file aborted the whole go-back and left a permanent mix; the old fingerprint was read once at record time, an empty one never counted as Old | The go-back leaves never-swapped files alone, restores every file it can and reports the one it cannot at the end (`goback_one` / `goback_removal` collect the first problem); the old content's hash is read with the ~2 s retries when the record is written, and a place that cannot be read fails the save BEFORE the record (removals: retried, then never done) | `an_old_file_that_cannot_be_read_when_the_record_is_written_fails_the_save_before_anything_is_replaced`, `a_go_back_restores_every_file_it_can_and_reports_the_one_it_cannot` (both failed on df6e63fb) |
+| 3 medium | Add Project with a project-FILE path settled nothing (`recover_save` got the file) and imported a mix | `add_project` converts to the project root first (`project_root`, like `OpenTarget::of`); lock, settle and read all work on the folder, and the settle notice is shown | `f3_add_project_with_the_project_file_settles_the_interrupted_save` (failed on df6e63fb) |
+| 4 low | Add Project failed for a read-only folder (the lock cannot be created) | On a permission error the save folders are only inspected (`inspect_save_folders_read_only`, writes nothing); a mix still refuses | `f4_add_project_reads_a_read_only_folder` (failed on df6e63fb: "Permission denied") |
+| 5 low | A set-aside that failed was silent (one attempt, then only a log line) | `set_aside` retries briefly-held renames (Windows 5/32/33) and always returns its sentence; a save refuses to write a second record beside one that could not be disposed of (`settle_locked(for_save)`) | `a_set_aside_that_fails_still_says_the_sentence_and_never_blocks_the_open`, `a_save_refuses_when_an_existing_record_cannot_be_set_aside_instead_of_writing_a_second_one` (both failed on df6e63fb) |
+| 6 low | A failed first save left the staged raw recordings in the target | Everything the attempt created (hard link, copy, free-name copy) is recorded in `RawStaged::created` and removed again when the save fails — inside `stage_raw_files` on a staging error, at the call site when the project write fails; the originals stay in staging | `f6_a_failed_first_save_leaves_no_raw_recording_in_the_target` (failed on df6e63fb) |
+| 7 low | Eight protective rules had no test that can fail | One test per rule (f7a–f7h), each proven by switching the rule off once — table below | f7a–f7h |
+| 8 low | Documents described the previous design | `fsutil.rs` module doc, `ui-wording.md` (the false "the scan is saved in full, but …" message is gone; the real sentences are prescribed), `open-issues.md` 4.18 (record format 2, go-back-at-once) | read |
+
+Not counted, also fixed: after "saved" was reported, a failed clean-up must never let a later open
+undo that save — `decide` treats a record whose project file verifiably holds the new content as
+committed and never puts it back (`a_finished_swap_whose_clean_up_failed_is_never_put_back_by_a_later_open`,
+failed on df6e63fb).
+
+### Question E (leftover code)
+
+- `Holder` / `read_holder` in `lock.rs`: still used inside `lock.rs` (acquire, take_over, holder,
+  check_not_held_by_other) — kept, visibility narrowed to private.
+- `remove_record_retry` repeated the first step of `cleanup_with_retry`: both now share
+  `remove_record_once`.
+- Rule 8's free-name branch: kept (rule 8 requires it; it is reachable when a previous failed save
+  or another project left a recording of other content at the destination). Its side effects are
+  fixed: `SaveInput::write` snapshots the shared capture records and puts `raw_main` / `raw_rgb`
+  and the per-session `raw_file` / `raw_rgb_file` back when the save fails (a removed free-name
+  copy is never referenced), `apply_raw_rename_to_meta` renames the per-session files too, and on
+  success the open tab's pass fields are pointed at the free names as well
+  (`JobResult::Saved.raw_renames`), so the next save names the same files.
+
+### Finding 7: the rules and their switch-off proofs
+
+Each rule was switched off alone, its test run, and failed; the file was restored after every run:
+
+| Rule | Test | What was switched off | Result |
+| --- | --- | --- | --- |
+| 7a never overwrite a changed place (stamp + whole hash) | `f7a_the_swap_overwrites_no_place_that_changed_meanwhile` | the hash check (stamp alone) | FAILED as required |
+| 7b staged-file check before placing | `f7b_the_swap_places_no_staged_file_that_is_not_whole` | the check | FAILED as required |
+| 7c New only with the whole-content hash | `f7c_a_same_length_rewrite_of_a_swapped_file_is_not_the_new_content` | length alone accepted as New | FAILED as required |
+| 7d optional-file branch keeps the staged file | `f7d_an_optional_file_that_cannot_be_placed_keeps_its_staged_file` | the error propagated | FAILED as required |
+| 7e record path check | `f7e_a_record_path_outside_the_project_is_never_written` | the path check (a finishable `../` record writes outside the project) | FAILED as required |
+| 7f newer-format refusal | `f7f_a_newer_record_format_refuses_and_stays` | the NewerFormat arm | FAILED as required |
+| 7g read-only refusal of a damaged record | `f7g_the_read_only_look_refuses_a_damaged_record` | the Damaged arm | FAILED as required |
+| 7h no save while a recorder is active | `f7h_a_save_refuses_while_a_recorder_is_still_active` | the `require_recordings_final` call in the folder-save path | FAILED as required |
+
+### Test-first evidence (findings 1–6)
+
+- Library (findings 1, 2, 5, not-counted): the seven new tests ran on unfixed `df6e63fb` —
+  "FAILED. 27 passed; 7 failed"; with the fixes the whole scancraft-io suite is green.
+- App (findings 3, 4, 6): the three tests ran with the app fixes stashed (`df6e63fb` app code,
+  fixed library) — "FAILED. 0 passed; 3 failed" (f3: the save folder stayed and the mix was
+  imported; f4: "Could not add the project: … Permission denied"; f6: the staged recording stayed);
+  with the fixes all four new app tests pass ("ok. 4 passed; 0 failed").
+
+### Lines before and after (run 4)
+
+- `crates/scancraft-io/src/fsutil/save.rs`: 1535 → 1701 lines. The growth is the whole-content
+  hashing, the go-back that continues past one bad file, the set-aside sentences and the
+  committed-check; removed in exchange: the 64 KiB `fingerprint_file` / `fingerprint_waiting`, the
+  duplicated record-removal step, the single-attempt old-fingerprint read.
+- `apps/scancraft/src/app_project.rs`: 4071 → 4201 lines (the created-file bookkeeping, the
+  capture-record snapshot/rollback, the add_project root conversion and read-only fallback).
+- Tests: `save/tests.rs` 907 → 1326, `save_recovery_tests.rs` +153 (15 new tests in all).
+
+### Windows check list (no Windows machine here; reading + cross-check only)
+
+1. Held-file retries on the swap, go-back and set-aside renames: errors 5/32/33 are retried about
+   two seconds — the `cfg(windows)` arms in `swap_rename` / `rename_replace` / `set_aside` need one
+   live held-file run on Windows.
+2. The read-only-folder Add Project fallback needs an ACL-denied folder on Windows (the read-only
+   attribute is ignored for folders); the chmod-based test is effectively cfg(unix).
+3. Long paths (>260 characters): every hand-made Windows call goes through `verbatim_wide` (the
+   `\\?\` form) or `std::fs` — unchanged this round; worth one live long-path save.
+4. `cargo check --target x86_64-pc-windows-gnu --tests` passes (see Verification).
+
+### Two faults the final verification round caught (fixed before pushing)
+
+The first full-suite run of this round failed two app tests that had passed on `df6e63fb`; both
+were real faults of the run-4 changes, found by the tests, fixed and re-verified:
+
+- **The capture-record snapshot locked every pass.** `SaveInput::write` snapshotted all passes'
+  shared capture records up front (to roll a free name back on failure), so a save blocked on a
+  running pass's record before it had staged the earlier passes — `a_save_does_not_put_older_
+  capture_files_over_the_workers` failed ("the save prepares its files"). Now only the records a
+  free name actually points at (`raw_renames`) are snapshotted; with no renames nothing is locked
+  and the save behaves exactly as before.
+- **An unreadable removal target was skipped silently.** `make_record` gave a removal whose
+  content could not be read an empty hash, so the swap treated it as unverifiable, skipped it with
+  only a log line and the save claimed success — the app's fail matrix caught it at
+  `removeout fail=76`: both saves reported Ok, `outputs/merged.ply` stayed, no record was left to
+  finish the removal, and the open showed no whole version. Now such a target refuses the save
+  BEFORE the record, like a file's old content (finding 2's rule; rule 7: a save says "saved"
+  only when its own swap has finished). Pinned by the new library test
+  `a_removal_target_that_cannot_be_read_when_the_record_is_written_fails_the_save_before_
+  anything_is_replaced`, proven by switching the rule off (the test failed, exit 101), and by the
+  app matrix itself.
+
+### Verification (run 4)
+
+All on the final code, `CARGO_INCREMENTAL=0`, `--release -j 4`, tests with `-- --skip discovery`,
+exit codes read from the logs:
+
+- scancraft-io: `test result: ok. 137 passed; 0 failed`, exit 0 (129 before this round + 7
+  finding-7 tests + the removal-target test of the verification round; the 7 finding-1/2/5/
+  not-counted tests are included in the 129).
+- scancraft-driver: `test result: ok. 71 passed; 0 failed`; scancraft-driver-revopoint:
+  `test result: ok. 213 passed; 0 failed; 3 ignored`; exit 0.
+- scancraft (app): `test result: ok. 1013 passed; 0 failed; 36 ignored`, exit 0 (+4 new tests
+  f3/f4/f6/f7h; the first full run of this round had 2 failures — the two faults of the section
+  above — both fixed and re-run green).
+- Windows cross-check: `cargo check --target x86_64-pc-windows-gnu -j 4 -p scancraft-driver
+  -p scancraft-io -p scancraft --tests`, exit 0. (The first run failed: the new removal-target
+  test used `std::os::unix::fs::PermissionsExt` without a gate; it now carries `#[cfg(unix)]`
+  like the existing chmod-based finding-2 test — chmod has no meaning on Windows, where the
+  behaviour is covered by the check list above.)
+- The two faults of the verification round were found by the app suite itself: first full run
+  `1011 passed; 2 failed` (exit 101), after the fixes `1013 passed; 0 failed` (exit 0).
