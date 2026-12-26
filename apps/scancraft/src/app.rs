@@ -23028,4 +23028,11 @@ pub(crate) mod tests {
         use super::*;
         include!("save_memory_tests.rs");
     }
+
+    /// The interrupted-save matrix: a save stopped or failed at every file operation, then
+    /// opened like the app does (open-issues 4.18, review findings 1-2).
+    mod save_recovery {
+        use super::*;
+        include!("save_recovery_tests.rs");
+    }
 }
