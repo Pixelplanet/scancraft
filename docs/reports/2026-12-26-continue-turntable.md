@@ -179,7 +179,7 @@ pipeline does; the old-harness numbers are not comparable.)
 (jar/small box/true/true 2 -> 3, three things 27 -> 29). Full tables are in the job's working notes; the
 per-case detail prints with `EVAL_ROWS=1`.
 
-## Tests run at the end state (`0ff46a0d`)
+## Tests run at the end state (`6c8ddac9`; code identical to `0ff46a0d`, docs only on top)
 
 - `scancraft-slam`: **189 passed, 0 failed, 3 ignored** (the two number measurements above);
   `return_tests` 44 passed, including the two new D tests and the C bound test. Exit code 0, no warnings.
@@ -188,6 +188,8 @@ per-case detail prints with `EVAL_ROWS=1`.
   passed, the `turntable` module 76 passed, `turntable_table_markers` 11, `tracking_gates` 9,
   `track_bench` 12, `marker_pass_refine` 5, `colour_geometry` 4 + 20 ignored (pre-existing
   benchmarks), the rest small. No test was newly ignored.
+- Both suites were re-run once more on the final pushed HEAD after the doc commits: same numbers,
+  exit codes 0, no warnings.
 - Everything with `CARGO_INCREMENTAL=0 cargo test --release -j 4 ... -- --skip discovery`; exit codes read.
 
 ## What stays open
