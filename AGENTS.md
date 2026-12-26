@@ -1153,3 +1153,44 @@ scan, save, exact replay); plug/unplug, a moving-scanner scan and the review fin
   while a name field has the keys (testable seam `name_field_has_keys`, `c832eced`), and the window
   title shows the active project's given name (`ScanCraft <version> — <name>`; untitled, read-only
   and recovered keep the plain title, `ee500cde`).
+- 2026-12-23 (agent pool, branch `agent/j-20261222-212535-cbdf`, simulator only) — **Check and refine a finished
+  Feature or Color pass** (`docs/reports/2026-12-23-pass-refine-dense.md`): new crate `scancraft-refine`, not used by the
+  app yet. Stored frames are registered to each other directly; groups that contradict the rest are set aside, drift is
+  taken out, new poses are kept only if they predict hidden frames better. Wrong points in the bad benchmark passes
+  27-38 % -> 0-1.4 % on six seeds (4 to 6 held out), no good pass worse, 8 s for 249 frames; round and flat parts are refused.
+  Reworked on 2026-12-24 after a review (report section 10; `hard_passes` makes the review's passes).
+  `track_bench --passes / --refine / --study`; `refine_pass PASS_FOLDER` checks a saved pass. Next: run it on real passes.
+- 2026-12-24 (branch `agent/pass-check-real`) — **Pass check tested and fixed on nine private real passes** (`docs/reports/2026-12-24-pass-check-real.md`): sparse free-space coverage fallback, local quality adaptation, flat-face slide separation, honest weak-direction/unchecked summaries, exact block-sparse SSOR-PCG + caching (48.7–50.5 s for 1,182–1,206 frames on 8 threads, byte-exact 1 vs 8 threads), and pass-wide usual quality for unlinked groups. Controllers and boxes reach 0.0 % wrong with 0–1 unchecked frames; smooth jars drop to 0.0 % far with honest warnings; 0 right frames set aside across all nine passes; table-top handheld passes stay refused after an off-plane retry regressed against dot truth. All 194 tests pass (`--skip discovery`); held-out seeds 7 and 8 pass all "must" rules.
+- 2026-12-25 (branch `agent/pass-check-fix`) — **Review of the pass check** (section "Review" of
+  `docs/reports/2026-12-24-pass-check-real.md`): sparse views judged by the measured surface too, the refusal counts
+  every link again, a second try without the loosened limits, a test per rule. Nine private passes unchanged but for one
+  (6.8 -> 7.0 % wrong); simulator identical except one case worse and two better. Still open: a 10° jump half-way and a
+  half pass turned by 72° can be left wrong or worse while reported as changed. No button in the app yet.
+- 2026-12-25 (agent pool, branch `agent/j-20261225-140804-aea0`) — **Pass-check independent review fixes A–F** (section
+  "Independent review fixes" of `docs/reports/2026-12-24-pass-check-real.md`): unclosed measured-surface free-space guard
+  for thin walls (0 right aside on fins/heatsink), self-contradiction check and split on `main` (sparse `sym`/`driftturn`
+  all 9 seeds to 0.0 % wrong, 0 right aside), refusal on unproved `few` moves + strict-retry margin (0/180 good short and
+  0/12 `probe5` passes changed), no carrying unchecked groups across a jump (`half-way 10` 216 passes 31.2 -> 0.3 %),
+  truthful summaries with flat-surface 90°/180° warning, and stronger evidence for 1–2 frame set-asides + midpoint
+  flat-slide test. `scancraft-refine`: 61/61 tests pass (233 s). Private real passes and UI not tested here.
+- 2026-12-26 (agent pool, branch `agent/j-20261226-000319-4400`) — **Third pass-check review fixes** (section
+  "Third review fixes" of `docs/reports/2026-12-24-pass-check-real.md`): kept places proven against the settled
+  frames (`brick fifthturn` wrong 20.5/19.8 % -> 0.0 %), whole-pass moves refused within pair-fit noise
+  (fault-free small/far passes left bit-for-bit as stored), flat-turn warning only on passes the check changed,
+  summaries rewritten in plain words, and a progress callback beside the cancel flag (cancel measured
+  0.00-0.02 s). Finding 6 (unchecked frame carried further off) measured three ways and left as it was —
+  staying makes gap passes more wrong, setting aside drops 14 right frames per gap case. One target miss,
+  stated with numbers in the report: 7 of 741 `hard_passes` passes (`block gap N first 3 half`, seeds
+  4411/5522/6633) the old code repaired are now honestly refused (one frame left at 3.0°/13.3 mm, inside the
+  10°/40 mm target). `scancraft-refine` 21 + 45 tests pass. Private real passes and UI not tested here.
+- 2026-12-26 (agent pool, branch `agent/j-20261226-000319-4400`, run 2) — **Third pass-check review,
+  finding 6 fixed** (`7a2411b1`): an unchecked group's candidate places are now ordered by evidence
+  (non-contradicted first, best fit first, stable sort) in `refine.rs::places()`, so a frame whose stored
+  place fits the settled frames best stays bit for bit and the summary says so ("N left where they were
+  stored"), instead of being carried off by a far frame's correction; silent ties keep the listed order, so
+  the gap repairs are unchanged. The review's case (`bracket long 600 drift 3`, seed 4411) goes from worst
+  2.00°/8.9 mm -> 2.67°/12.0 mm to -> 0.16°/0.64 mm, wrong 33.0 -> 0.0 %; in 741 `hard_passes` passes exactly
+  that one pass changes, everything else bit-identical; review matrices (known + fresh seeds 6111/7222/8333)
+  unchanged. New test fails on the old code. Report: "Third review fixes, run 2" in
+  `docs/reports/2026-12-24-pass-check-real.md`. `scancraft-refine` 21 + 46 tests pass. Private real passes
+  and UI not tested here.
