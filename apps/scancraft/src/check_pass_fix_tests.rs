@@ -1924,3 +1924,67 @@ fn round2_track_again_input_leaves_out_set_aside_frames() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Finding 8: the picture time tie-break. When several stored frames stand where a picture was
+/// taken from (to rounding), the log's device time decides which one is the picture's own frame,
+/// and an exact tie is no agreement at all — never a pick by chance.
+#[test]
+fn round2_picture_tie_break_uses_the_log_time() {
+    let dir = temp_dir("check-fix-tiebreak");
+    let mut app = recording_app_motion(&dir, motion());
+    let config = plain(TrackingMode::Feature, TurntableMode::HandheldFreeform, true);
+    let id = capture_pass(&mut app, config, 70);
+    let data = keyframe_data(&app, id);
+    assert!(data.len() >= 3, "{} stored frames", data.len());
+    let (ia, ib) = (0usize, 1usize);
+    let (aid, bid) = (data[ia].id, data[ib].id);
+    let place = data[ia].pose;
+    // Two stored frames standing at one place: B's pose is A's. A moved 10 mm in x, B did not.
+    let old: Vec<crate::check_pass::OldPlace> = data
+        .iter()
+        .map(|d| crate::check_pass::OldPlace { id: d.id, pose: d.pose, discarded: d.discarded })
+        .collect();
+    let mut old = old;
+    old[ib].pose = place;
+    let mut new = data.clone();
+    new[ib].pose = place;
+    new[ia].pose.translation += Vec3::new(10.0, 0.0, 0.0);
+    // The log rows that name the two frames, with their device times (B earlier than A).
+    let rows = vec![
+        crate::check_pass::LogRow { session: 0, number: 0, device_ms: 5_000, keyframe: Some(bid) },
+        crate::check_pass::LogRow { session: 0, number: 1, device_ms: 10_000, keyframe: Some(aid) },
+    ];
+    let pic = pass(&app, id).rgb_keyframes.first().expect("a colour picture").clone();
+
+    // (a) The picture's time is nearer A's row: A is its own frame and it moves with A.
+    let mut pics = vec![{
+        let mut p = pic.clone();
+        p.sensor_pose = place;
+        p.timestamp_ms = 9_000;
+        p
+    }];
+    let moves = crate::check_pass::move_pictures_with_frames(&mut pics, &rows, &old, &new);
+    assert_eq!(moves.with_frame, 1, "the nearer row's frame is the picture's own: {moves:?}");
+    let dx = pics[0].sensor_pose.translation - place.translation;
+    assert!(
+        (dx - Vec3::new(10.0, 0.0, 0.0)).length() < 0.01,
+        "the picture moved with A's 10 mm, not B's place: {dx:?}"
+    );
+
+    // (b) An exact tie in time is no agreement: the picture is not moved with A by chance. The
+    // nearest stored frame in time is the tie gone to the earlier one (B), which did not move.
+    let mut pics = vec![{
+        let mut p = pic.clone();
+        p.sensor_pose = place;
+        p.timestamp_ms = 7_500;
+        p
+    }];
+    let moves = crate::check_pass::move_pictures_with_frames(&mut pics, &rows, &old, &new);
+    assert_eq!(moves.with_frame, 0, "an exact tie picks no own frame: {moves:?}");
+    assert_eq!(moves.kept, 1, "the picture keeps its place with the unmoved neighbour: {moves:?}");
+    assert_eq!(
+        pics[0].sensor_pose.translation, place.translation,
+        "the picture was not moved by chance: {moves:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
