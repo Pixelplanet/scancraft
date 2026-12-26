@@ -381,7 +381,8 @@ Leaving the frame where it was makes already-bad passes worse; setting it aside 
 frames — both break the owner's rules. Carrying introduces no wrong frame in any run and
 drops none; on the review's single case it leaves 0.2 % wrong (the carried frame, still
 within the 10° / 40 mm target). So the check keeps carrying, and the summary says when
-frames were not checked. **This finding is not fixed**; it stays open with these numbers.
+frames were not checked. **This finding is not fixed** in this run; it stays open with these
+numbers. (It is fixed in run 2 — see "Third review fixes, run 2" at the end of this report.)
 
 ### Finding 3 (medium): the flat-turn warning on passes left as stored — fixed
 
@@ -606,8 +607,9 @@ Fresh seeds on the small-part cases (the old binary predates the `--parts small`
 
 ### What stays open
 
-- Finding 6 is not fixed (measured above): an unchecked frame can still be carried further
-  off than it was stored; the alternatives measured worse against the owner's rules.
+- Finding 6 is not fixed in this run (measured above): an unchecked frame can still be carried
+  further off than it was stored; the alternatives measured worse against the owner's rules.
+  Fixed in run 2 — see "Third review fixes, run 2" at the end of this report.
 - The 7 `block gap N first 3 half` repairs listed under "Targets" are lost; recovering them
   needs evidence that separates a flat-face fit from a turned place without guessing.
 - Pre-existing, bit-identical before and after this work: `hard_passes` seed 6633
@@ -628,3 +630,117 @@ Tests on the final code (`aa7e4d9c`; the commits after it touch only this report
 exit code 0, 21 unit tests + 45 tests in `tests/checks.rs` pass (re-run 03:49-04:00 UTC on
 the final binaries, 677 s while the benchmark matrix shared the machine; the same suite
 passed in 313 s uncontended earlier on the same commit).
+
+## Third review fixes, run 2 (2026-12-26, branch `agent/j-20261226-000319-4400`)
+
+Run 2 fixed finding 6, the one finding run 1 left open. Commit `7a2411b1` (fix and test),
+then this section. "Before" below is the code run 1 finished on (`ebaa9a97`: findings 1-5
+fixed, finding 6 open); "after" is `7a2411b1`. All numbers are from this sandbox (simulated
+passes; the nine private recordings are checked on the owner's side).
+
+### Finding 6 (low): an unchecked frame carried further off — fixed
+
+Wrong before: a group the check could not place was carried by the *first listed* candidate
+place, even when its own stored place fit the settled frames better. The review's case
+(`hard_passes` `bracket long 600 drift 3`, seed 4411): one unchecked frame was carried from
+2.00° / 8.9 mm off to 2.67° / 12.0 mm, verdict "not checked", and the summary did not say it
+moved. Run 1 measured three global responses (always carry / always stay / always set aside):
+staying makes the gap passes more wrong (26.5 -> 29.4 %), setting aside drops 14 right frames
+per gap case — both break the owner's rules.
+
+Fix — a fourth way, per group, by evidence: in `places()` the candidate places are now ordered
+non-contradicted first and, among them, by how well the evidence fits (best first, stable
+sort). A frame whose stored place fits the settled frames best stays bit for bit; a frame
+whose stored place fits badly is still carried to the place that fits and repaired; places
+that contradict keep their listed order, and silent ties (nothing judged) keep theirs, so a
+group with no evidence either way still follows the main part it was stored against and the
+gap repairs are unchanged. The verdict reason says when a frame stays ("It fits the rest of
+the pass best where it was stored, so it stays there."), and the summary counts those frames
+separately from the ones that could not be checked: "Changed. 197 frames moved to a better
+place, 1 frame not checked, 1 frame left where it was stored."
+
+Test first: `unchecked_frame_stays_where_stored_when_that_place_fits_best` (200-frame bracket
+ring, stored drift 0.015°/frame; frame 0 unlinked and stored exactly right, frame 138 unlinked
+and stored 2.1° off by the drift). On the old code it fails — frame 0 is carried from
+0.00° / 0.00 mm to 2.69° / 12.18 mm — and on the fixed code it passes: frame 0 stays bit for
+bit with the stayed reason and the summary clause, frame 138 is still carried to the place
+that fits and repaired (2.07° / 9.90 mm -> 0.08° / 0.85 mm), and the main part's drift is
+still repaired (worst 2.99° -> 0.18°).
+
+Measured, before -> after:
+
+- The review's case, full `hard_passes` run seed 4411: wrong 33.02 % -> 0.19 % becomes
+  33.02 % -> 0.0 %; worst kept frame 2.00° / 8.9 mm -> 2.67° / 11.96 mm becomes
+  2.00° / 8.9 mm -> 0.16° / 0.64 mm. (A `--only "long 600"` spot check on both binaries, same
+  noise realisation: before 2.00/8.9 -> 2.65/11.7, wrong 33.0 -> 0.2 %; after 2.00/8.9 ->
+  0.13/0.6, wrong 33.0 -> 0.0 %. `--only` runs see a different noise than full runs — the
+  harness's picture-cache quirk — so only same-mode comparisons are valid.)
+- `hard_passes` seeds 4411, 5522, 6633 (741 passes): exactly **one** pass changes — the
+  review's case above. Every other pass is bit-identical: 0 passes more wrong, 0 repairs
+  lost, 0 passes with surface p95 worse by more than 0.3 mm, 0 right-frame flags, and the 15
+  passes with a kept frame beyond 10° / 40 mm are the same pre-existing honest refusals as
+  before (free ball / free cylinder, `bracket gap 47 half-way 10`), 0 new.
+- `review_passes` matrix, block and brick x good/sym/jumpturn/driftturn/fifthturn x seeds
+  4411/5522/6633 (30 runs): 0 cases changed, every number identical. The 2 runs with kept
+  frames beyond 10° / 40 mm (`block fifthturn` 5522, `brick fifthturn` 6633) are the same
+  pre-existing honest refusals, bit-identical; 0 right frames set aside everywhere.
+- The small/far cases of finding 1 (18 runs): every number identical — the finding-1 fix is
+  untouched (wrong 0.0 % -> 0.0 %, p95 bit-identical, worst unchanged). Two Unchanged-pass
+  summaries change wording (below).
+- Fresh seeds 6111, 7222, 8333 (chosen after the code was finished; never used before):
+  the 30-run review matrix and the 6 small/far runs are **byte-identical** between before
+  (`ebaa9a97`, rebuilt for this comparison) and after — the fix changes nothing there. The
+  flagged runs on these seeds are pre-existing and identical on both sides (see Targets).
+
+One wording consequence, stated plainly: on two fault-free small/far runs (`small good` seed
+34 and seed 2468, 100 frames at 380 mm, decision Unchanged) the summary drops the clause
+"and 1 frame could not be checked against the rest of the pass". That frame was judged
+against the rest (300+ judged pairs) and fits as stored — it now carries the stayed reason —
+so the old clause was untrue for it. Before: "Unchanged. Every frame fits its neighbours as
+stored, but some frames have too few depth points, so empty space could not be checked
+everywhere and 1 frame could not be checked against the rest of the pass." After: the same
+sentence without the last clause. No number changes on those runs.
+
+### Targets (run 2)
+
+- **No kept frame more than 10° / 40 mm off — met everywhere the check acted on the known
+  seeds; the violations are pre-existing and bit-identical before and after this fix.**
+  Known seeds: the 2 review-matrix refusals and the 15 `hard_passes` refusals listed above
+  (the check moved nothing there). Fresh seeds: three honest refusals (`block jumpturn` 6111
+  worst 90.0°/387.6 mm, `block fifthturn` 7222 72.0°/322.2 mm, `brick fifthturn` 7222
+  72.0°/322.1 mm — wrong identical to stored, bit-identical before/after), and two runs
+  where the check *acts* on a congruent-halves pass: `brick fifthturn` 6111 keeps frames at
+  worst 90.08°/407.3 mm (wrong 50.0 -> 48.2 %, 70 set aside of which 33 score right) and
+  `brick fifthturn` 8333 at 90.09°/407.4 mm (wrong 50.0 -> 49.1 %, 72 set aside of which 35
+  score right). Both are bit-identical before and after this fix, and the pre-run-1 code
+  shows the same shape (67/64 set aside, 33/35 scoring right, same worst) — the known
+  congruent-halves limit, not a regression of this round. Stated with numbers rather than
+  tuned away.
+- **No right frame set aside — met on all known seeds** (0 in 30 review runs, 0 right-frame
+  flags in 741 hard passes). On the fresh seeds the two `brick fifthturn` runs above set
+  aside 33/35 frames that score right under the harness's best-anchor rule — bit-identical
+  before and after this fix; with two congruent halves either half scores right relative to
+  the other, which is the same open limit.
+- **No pass worse than stored by more than 0.1° / 0.3 mm at 95 % — met.** 0 of 30 review
+  runs, 0 of 741 hard passes, 0 of 18 small/far runs; the small/far p95 stays bit-identical.
+- **What is repaired today is still repaired — met.** All review-matrix repairs are
+  identical; in `hard_passes` 0 repairs are lost (the 7 `block gap N first 3 half` refusals
+  from run 1 stay refused — no new losses), and the review's own case improves from 0.19 %
+  wrong to 0.0 %.
+
+### What stays open (after run 2)
+
+- The congruent-halves ambiguity on the fresh seeds (numbers above): two halves that fit
+  each other turned cannot be told apart from geometry alone; the check picks one. Pre-
+  existing, unchanged by this round.
+- The 7 `block gap N first 3 half` honest refusals from run 1 (finding 2) — unchanged.
+- `hard_passes` seed 6633 `bracket sides 2x8 off 1` keeps its GOOD PASS WORSE flag,
+  bit-identical before and after (worst 0.875° -> 0.936° while mm improves 3.83 -> 3.75;
+  8 of 16 frames not checked). Silent carry ties keep the listed order by design; changing
+  that was measured in run 1 to make gap passes worse.
+- The nine private real passes are checked on the owner's side; not run here.
+- No button in the app yet; the check is library-only so far.
+
+Tests on the fixed code (`7a2411b1`): `cargo test --release -j 4 -p scancraft-refine -- --skip
+discovery`, exit code 0 — 21 unit tests + 46 tests in `tests/checks.rs` pass (317 s), run
+before the benchmark matrix on the same commit.

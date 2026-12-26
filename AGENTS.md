@@ -989,3 +989,14 @@ scan, save, exact replay); plug/unplug, a moving-scanner scan and the review fin
   stated with numbers in the report: 7 of 741 `hard_passes` passes (`block gap N first 3 half`, seeds
   4411/5522/6633) the old code repaired are now honestly refused (one frame left at 3.0°/13.3 mm, inside the
   10°/40 mm target). `scancraft-refine` 21 + 45 tests pass. Private real passes and UI not tested here.
+- 2026-12-26 (agent pool, branch `agent/j-20261226-000319-4400`, run 2) — **Third pass-check review,
+  finding 6 fixed** (`7a2411b1`): an unchecked group's candidate places are now ordered by evidence
+  (non-contradicted first, best fit first, stable sort) in `refine.rs::places()`, so a frame whose stored
+  place fits the settled frames best stays bit for bit and the summary says so ("N left where they were
+  stored"), instead of being carried off by a far frame's correction; silent ties keep the listed order, so
+  the gap repairs are unchanged. The review's case (`bracket long 600 drift 3`, seed 4411) goes from worst
+  2.00°/8.9 mm -> 2.67°/12.0 mm to -> 0.16°/0.64 mm, wrong 33.0 -> 0.0 %; in 741 `hard_passes` passes exactly
+  that one pass changes, everything else bit-identical; review matrices (known + fresh seeds 6111/7222/8333)
+  unchanged. New test fails on the old code. Report: "Third review fixes, run 2" in
+  `docs/reports/2026-12-24-pass-check-real.md`. `scancraft-refine` 21 + 46 tests pass. Private real passes
+  and UI not tested here.
