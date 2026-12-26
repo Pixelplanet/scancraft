@@ -1513,3 +1513,34 @@ fn continue_pass_refuses_a_round_part_off_the_platters_centre() {
         }
     }
 }
+
+/// Point 3 (2026-12-26): `locate_sweep_frames` must say what the locating search needs — one
+/// group of LOCATE_VIEWS_PER_FRAME (32) starts a frame — not half of it (the recovery path's 64
+/// a frame), or the pipeline changes the platter cut before every stored view was tried with it.
+#[test]
+fn locate_sweep_frames_says_what_the_locating_search_needs() {
+    let scene = post(uneven);
+    let mut pass = Pass::new(true);
+    pass.track(&scene, 0, 2000, turning);
+    for deg in (0..360).step_by(10) {
+        let pose = turned(deg as f32);
+        let (seen, _) = view(&scene, &pose, 500 + deg, 0.1);
+        let seen: Vec<_> = seen.points.iter().map(|p| (Vec3::from(p.position), Vec3::from(p.normal))).collect();
+        pass.tracker.registration_model_add(&pose, &seen, None);
+    }
+    // 96 stored views over the turn and in height, all further apart than the coarsest gate.
+    let like = pass.tracker.keyframes().last().unwrap().to_data();
+    let views = (0..96u64).map(|id| {
+        let mut pose = turned(10. * (id % 12) as f32);
+        pose.translation.z += 35. * (id / 12) as f32;
+        Keyframe::from_data(KeyframeData { id, pose, ..like.clone() })
+    });
+    pass.tracker.keyframes = views.collect();
+    let starts = pass.tracker.view_starts(&[(CENTRE, Vec3::Y)]).len();
+    assert!(starts >= 65, "the case needs more than 64 starts, got {starts}");
+    // The search tries LOCATE_VIEWS_PER_FRAME starts a frame, so a full sweep needs
+    // ceil(starts / 32) frames; the old code said ceil(starts / 64), the recovery path's grouping.
+    let needed = starts.div_ceil(LOCATE_VIEWS_PER_FRAME);
+    assert!(needed > starts.div_ceil(64), "the case must tell the two groupings apart: {starts} starts");
+    assert_eq!(pass.tracker.locate_sweep_frames(), needed);
+}

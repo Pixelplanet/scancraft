@@ -1011,8 +1011,10 @@ impl Tracker {
         self.locate_candidate.is_some() || !self.returns.located.is_empty()
     }
 
-    /// Frames needed for one full sweep of stored views while locating.
-    pub fn locate_sweep_frames(&self) -> usize {
+    /// The stored keyframes the locating search starts from: one per place the coarsest gate does
+    /// not reach from another one. Shared by [`Tracker::view_starts`] and
+    /// [`Tracker::locate_sweep_frames`], so the sweep count always matches what the search tries.
+    fn spread_views(&self) -> Vec<&Keyframe> {
         let reach = self.config.gates_mm.first().copied().unwrap_or_default();
         let mut spread: Vec<&Keyframe> = Vec::new();
         for kf in self.keyframes.iter().filter(|k| !k.discarded && k.keyframe) {
@@ -1024,7 +1026,20 @@ impl Tracker {
                 spread.push(kf);
             }
         }
-        Self::screening_frames(spread.len()).max(1)
+        spread
+    }
+
+    /// Frames one full sweep of `starts` stored views needs while locating: the search tries
+    /// [`LOCATE_VIEWS_PER_FRAME`] starts a frame ([`Tracker::locate_frame`]). The pipeline asks
+    /// this through [`Tracker::locate_sweep_frames`] before it changes the platter cut, so it
+    /// must say what the search needs, not half of it (point 3, 2026-12-26).
+    fn locate_sweep_frames_for(starts: usize) -> usize {
+        starts.div_ceil(LOCATE_VIEWS_PER_FRAME)
+    }
+
+    /// Frames needed for one full sweep of stored views while locating.
+    pub fn locate_sweep_frames(&self) -> usize {
+        Self::locate_sweep_frames_for(self.spread_views().len()).max(1)
     }
 
     /// True while the frames after a longer loss fit somewhere, but no place is confirmed yet
@@ -2630,7 +2645,7 @@ impl Tracker {
             // the next group on the next frame, so the first frame that shows no known surface
             // cannot stall on a long pass (2026-12-26). No place is taken before every group was
             // tried (`frames` below), as before.
-            frames = views.len().div_ceil(LOCATE_VIEWS_PER_FRAME);
+            frames = Self::locate_sweep_frames_for(views.len());
             let group = views.len().min(LOCATE_VIEWS_PER_FRAME);
             let first = self.locate_attempts * group;
             let subset: Vec<Transform> = (0..group).map(|i| views[(first + i) % views.len()]).collect();
@@ -2892,19 +2907,8 @@ impl Tracker {
     /// A start at every stored view that the coarsest gate does not reach from another one, each
     /// placed by matching the frame's centroid to the keyframe's.
     fn view_starts(&self, source: &[(Vec3, Vec3)]) -> Vec<Transform> {
-        let reach = self.config.gates_mm.first().copied().unwrap_or_default();
-        let mut spread: Vec<&Keyframe> = Vec::new();
-        for kf in self.keyframes.iter().filter(|k| !k.discarded && k.keyframe) {
-            let near = |c: &&Keyframe| {
-                c.pose.translation.distance(kf.pose.translation) < reach
-                    && c.pose.rotation.angle_between(kf.pose.rotation) < 2.0 * self.config.slow_rotation_rad
-            };
-            if !spread.iter().any(near) {
-                spread.push(kf);
-            }
-        }
         let centroid = source.iter().map(|(p, _)| *p).sum::<Vec3>() / source.len().max(1) as f32;
-        spread
+        self.spread_views()
             .into_iter()
             .map(|kf| {
                 let rotation = kf.pose.rotation;
