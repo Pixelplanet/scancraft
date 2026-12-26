@@ -44,11 +44,12 @@ thread_local! {
     static OP_COUNT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
-/// Project folders with a save running in this process. A journal's owner check alone cannot
-/// distinguish a finished save from another thread's active one: both have this process's id.
-fn active_saves() -> &'static std::sync::Mutex<std::collections::BTreeSet<PathBuf>> {
-    static ACTIVE: std::sync::OnceLock<std::sync::Mutex<std::collections::BTreeSet<PathBuf>>> = std::sync::OnceLock::new();
-    ACTIVE.get_or_init(|| std::sync::Mutex::new(std::collections::BTreeSet::new()))
+/// Project folders with a save running in this process, and how many saves each has. A journal's
+/// owner check alone cannot distinguish a finished save from another thread's active one: both
+/// have this process's id. The count keeps one save's end from clearing another's guard.
+fn active_saves() -> &'static std::sync::Mutex<std::collections::BTreeMap<PathBuf, usize>> {
+    static ACTIVE: std::sync::OnceLock<std::sync::Mutex<std::collections::BTreeMap<PathBuf, usize>>> = std::sync::OnceLock::new();
+    ACTIVE.get_or_init(|| std::sync::Mutex::new(std::collections::BTreeMap::new()))
 }
 
 fn save_root_key(root: &Path) -> PathBuf {
@@ -61,18 +62,26 @@ struct ActiveSave(PathBuf);
 impl ActiveSave {
     fn new(root: &Path) -> Self {
         let key = save_root_key(root);
-        active_saves().lock().unwrap_or_else(|e| e.into_inner()).insert(key.clone());
+        let mut active = active_saves().lock().unwrap_or_else(|e| e.into_inner());
+        *active.entry(key.clone()).or_insert(0) += 1;
+        drop(active);
         Self(key)
     }
 
     fn is_active(root: &Path) -> bool {
-        active_saves().lock().unwrap_or_else(|e| e.into_inner()).contains(&save_root_key(root))
+        active_saves().lock().unwrap_or_else(|e| e.into_inner()).contains_key(&save_root_key(root))
     }
 }
 
 impl Drop for ActiveSave {
     fn drop(&mut self) {
-        active_saves().lock().unwrap_or_else(|e| e.into_inner()).remove(&self.0);
+        let mut active = active_saves().lock().unwrap_or_else(|e| e.into_inner());
+        let count = active.get(&self.0).copied().unwrap_or(0);
+        if count <= 1 {
+            active.remove(&self.0);
+        } else {
+            active.insert(self.0.clone(), count - 1);
+        }
     }
 }
 
@@ -712,10 +721,14 @@ fn evaluate(root: &Path, probe: Option<&dyn Fn(u32) -> crate::lock::ProcessProbe
         // has not happened, so the project file is the old one (or there was none).
         if observed.project_exists && hash == Some(new_hash) && old_hash != Some(new_hash) {
             Decision::Unknown("the project file is the new one and its staged file is still there".into())
-        } else if pure_first {
+        } else if pure_first && !observed.project_exists {
             Decision::RollForward
-        } else {
+        } else if !pure_first && observed.project_exists && old_hash.is_some_and(|old| hash == Some(old)) {
+            // Only the recorded old project (including old == new) may be rolled back. A third
+            // version, or no project file, is unknown: recovering around it could certify a mix.
             Decision::RollBack
+        } else {
+            Decision::Unknown("the project file is missing or matches neither recorded version while its staged file is still there".into())
         }
     } else if !observed.project_exists {
         if old_hash.is_none()
@@ -2244,6 +2257,46 @@ mod tests {
         assert!(matches!(recover_interrupted_save(&dir), SaveRecovery::RolledBack { .. }));
         assert_eq!(fs::read(dir.join("Part.scancraft")).unwrap(), b"old project");
         assert_eq!(fs::read(dir.join("Part.scancraft.save.tmp")).unwrap(), b"new project");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn overlapping_active_saves_keep_the_folder_protected_until_both_end() {
+        let dir = std::env::temp_dir().join(format!("scancraft-fsutil-active-twice-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("Part.scancraft"), b"old project").unwrap();
+        fs::write(dir.join("Part.scancraft.save.tmp"), b"new project").unwrap();
+        write_journal(&dir, "Part.scancraft", Some(b"old project"), b"new project", &[("Part.scancraft", true, None, None)]);
+        let first = ActiveSave::new(&dir);
+        let second = ActiveSave::new(&dir);
+        drop(first);
+        assert!(ActiveSave::is_active(&dir), "the second save is still running");
+        assert!(matches!(recover_interrupted_save(&dir), SaveRecovery::Kept { .. }));
+        assert_eq!(fs::read(dir.join("Part.scancraft")).unwrap(), b"old project");
+        assert_eq!(fs::read(dir.join("Part.scancraft.save.tmp")).unwrap(), b"new project");
+        assert!(save_journal_path(&dir).exists());
+        drop(second);
+        assert!(!ActiveSave::is_active(&dir));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_project_version_outside_the_record_is_never_rolled_back() {
+        let dir = std::env::temp_dir().join(format!("scancraft-fsutil-third-project-{}", std::process::id()));
+        for current in [Some(b"third project".as_slice()), None] {
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            if let Some(bytes) = current {
+                fs::write(dir.join("Part.scancraft"), bytes).unwrap();
+            }
+            fs::write(dir.join("Part.scancraft.save.tmp"), b"new project").unwrap();
+            write_journal(&dir, "Part.scancraft", Some(b"old project"), b"new project", &[("Part.scancraft", true, None, None)]);
+            assert!(matches!(recover_interrupted_save(&dir), SaveRecovery::Kept { .. }), "current project: {current:?}");
+            assert_eq!(fs::read(dir.join("Part.scancraft.save.tmp")).unwrap(), b"new project");
+            assert_eq!(fs::read(dir.join("Part.scancraft")).ok(), current.map(|b| b.to_vec()));
+            assert!(save_journal_path(&dir).exists(), "the unknown state keeps its record");
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 
