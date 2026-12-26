@@ -1217,3 +1217,22 @@ scan, save, exact replay); plug/unplug, a moving-scanner scan and the review fin
   Again's New view had the same gap). Pictures `docs/design/check-pass/` (271 KB). App suite 989
   passed, refine 25+46, slam 185, pipeline pass_refine 1; real passes and a Windows window not
   tried. Design: `docs/architecture/scan-sessions.md` "Check Pass", open-issues §4.19.
+- 2026-12-26 (agent pool, branch `agent/j-20261226-084456-bd32`, run 3, commits `c6bf97a0`..`4bd30e4b`)
+  — **Check Pass read-through: five faults fixed**, one commit each, each with a test that fails on
+  `0689e5ef` and passes now (report `docs/reports/2026-12-26-check-pass-button.md` "Fixes after the
+  read-through"). (1) A colour picture is matched among ALL log rows with its frame number by the
+  place it was taken from (sensor pose vs stored pose, 0.05 mm/0.05°) with time as second hint —
+  continued passes share frame numbers between sessions (`0b381b78`, on `c6bf97a0` mock frame-number
+  offset). (2) Pictures of tracked-but-unstored frames move by the nearest stored frame in time in
+  their session (3 median gaps, 250 ms..10 s); far ones are left out when their session moved
+  (`b15f4e88`). (3) Pictures of set-aside frames leave the pass with them; set-aside frames are
+  never neighbours; bringing a frame back singly does not bring its picture back (`b388dccc`; the
+  test tips a third of the pass about a horizontal axis — an upright turn leaves the table in its
+  own plane and the check still fits the frames on it). (4) Track Again's frame link uses only rows
+  whose stored frame the pass holds and did not set aside (`f2578c7d`). (5) Move numbers measure
+  each frame's own surface from 0.05 mm on, with the largest turn from 0.5°, in card, toast, record
+  (`max_deg`), tooltip and log (`4bd30e4b`; the 6°-turn scenario reads 24 moved / median 16.57 mm /
+  largest 16.80 mm / 6.0° where the centroid measure said largest 2.30 mm). Every reader of a stored
+  frame's or picture's pose in `apps/scancraft/src` listed in the report; only `frame_link` mixed
+  log and present poses. Fail-on-`0689e5ef` batch: all five tests fail there (outputs in the
+  report), pass now; full app suite, refine, color and the Windows cross check re-run green.
