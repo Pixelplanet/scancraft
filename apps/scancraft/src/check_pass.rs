@@ -304,27 +304,29 @@ fn frame_delta(old: &KeyframeData, new: &KeyframeData) -> Transform {
 
 /// Moves each colour picture with the stored frame it was taken with: by that frame's pose
 /// change (`new * old^-1` applied to the picture's sensor pose; the camera pose follows from the
-/// camera's fixed place on the scanner). The driver numbers frames from the start of each
-/// stream, so in a continued pass the same number occurs in several sessions: a picture's frame
-/// is found among **all** rows with its number by the place the picture was taken from (its
-/// sensor pose against the frame's pose before the check, to rounding), with the device time as
-/// the second hint when several frames stand at that place — never by chance.
+/// camera's fixed place on the scanner). A picture's frame is found **by place**: the stored
+/// frames that stand where the picture was taken from (its sensor pose against the frame's pose
+/// before the check, to rounding). No log is needed for that, so a pass Track Again made — which
+/// keeps the live log, whose frame ids name the live frames, not these — and a pass without a
+/// tracking log are matched the same way. When several stored frames stand at that place, the
+/// log's device time decides (a picture was taken at a time, not at a number), and an exact tie
+/// is no agreement at all — never picked by chance.
 ///
-/// A picture whose depth frame was tracked but not stored (no row names a stored frame for it,
-/// or none stands where the picture was taken) moves with the stored frames **around it in
-/// time, in its own session**: by the pose change of the nearest stored frame in time (an exact
-/// tie goes to the earlier one), when one is close — within three median gaps between stored
-/// frames (at least 250 ms, at most 10 s). The nearest frame is the best evidence for which
-/// group the picture's own frame belonged to: the check's changes are steps per group, and
-/// interpolating between a moved and an unmoved neighbour would put the picture at a place
-/// neither of them supports (when both neighbours moved together, the nearest frame's change is
-/// theirs to within the repair's own scatter). A picture with no stored frame near in time keeps
-/// its place only when nothing in its session moved (from [`MOVE_GATE_MM`] on, measured on the
-/// frames' own surface); when the session moved it is **left out** — it would paint the moved
-/// surface from the old place. A picture whose own stored frame the check **set aside as wrong**
-/// leaves the pass with it (a set-aside frame keeps its pose, so without this rule the picture
-/// would stay and paint the good surface with colours from a wrong place), and set-aside frames
-/// are never neighbours. Returns what happened to each picture.
+/// A picture whose depth frame was tracked but not stored (no stored frame stands where the
+/// picture was taken) moves with the stored frames **around it in time, in its own session**: by
+/// the pose change of the nearest stored frame in time (an exact tie goes to the earlier one),
+/// when one is close — within three median gaps between stored frames (at least 250 ms, at most
+/// 10 s). The nearest frame is the best evidence for which group the picture's own frame
+/// belonged to: the check's changes are steps per group, and interpolating between a moved and
+/// an unmoved neighbour would put the picture at a place neither of them supports (when both
+/// neighbours moved together, the nearest frame's change is theirs to within the repair's own
+/// scatter). A picture with no stored frame near in time keeps its place only when nothing in
+/// its session moved (from [`MOVE_GATE_MM`] on, measured on the frames' own surface); when the
+/// session moved it is **left out** — it would paint the moved surface from the old place. A
+/// picture whose own stored frame the check **set aside as wrong** leaves the pass with it (a
+/// set-aside frame keeps its pose, so without this rule the picture would stay and paint the
+/// good surface with colours from a wrong place), and set-aside frames are never neighbours.
+/// Returns what happened to each picture.
 pub fn move_pictures_with_frames(
     pictures: &mut Vec<scancraft_color::RgbKeyframe>,
     rows: &[LogRow],
@@ -341,12 +343,13 @@ pub fn move_pictures_with_frames(
         .filter(|(_, (o, n))| n.discarded && !o.discarded)
         .map(|(i, _)| i)
         .collect();
-    // Every row that names a stored frame, by the frame number it carries.
-    let mut by_number: HashMap<u64, Vec<&LogRow>> = HashMap::new();
+    // The row that named each stored frame (a frame is stored once), for the tie-break between
+    // frames standing at one place: the log's device time decides, never a chance pick.
+    let mut row_of: HashMap<u64, &LogRow> = HashMap::new();
     for r in rows {
         if let Some(kf) = r.keyframe {
             if at.contains_key(&kf) {
-                by_number.entry(r.number).or_default().push(r);
+                row_of.entry(kf).or_insert(r);
             }
         }
     }
@@ -393,39 +396,43 @@ pub fn move_pictures_with_frames(
     let mut moves = PictureMoves::default();
     let mut drop: Vec<usize> = Vec::new();
     for (pi, p) in pictures.iter_mut().enumerate() {
-        let chosen = by_number.get(&p.depth_frame_index).and_then(|candidates| {
-            // The stored frames that stand where the picture was taken.
-            let agreeing: Vec<(&LogRow, usize)> = candidates
-                .iter()
-                .filter_map(|r| {
-                    let i = *at.get(&r.keyframe?)?;
-                    same_place(&p.sensor_pose, &old[i].pose).then_some((*r, i))
-                })
-                .collect();
-            match agreeing.as_slice() {
-                [] => None,
-                [(_, i)] => Some(*i),
-                _ => {
-                    // Several sessions' frames stand at the same place: the device time decides,
-                    // and an exact tie is no agreement at all (never picked by chance).
-                    let mut best: Option<(u64, usize)> = None;
-                    let mut tied = false;
-                    for (r, i) in &agreeing {
-                        let d = r.device_ms.abs_diff(p.timestamp_ms);
-                        match best {
-                            None => best = Some((d, *i)),
-                            Some((b, _)) if d < b => {
-                                best = Some((d, *i));
-                                tied = false;
-                            }
-                            Some((b, _)) if d == b => tied = true,
-                            _ => {}
+        // The stored frames that stand where the picture was taken (to rounding). No log is
+        // needed to find them: a pass Track Again made keeps the live log, whose frame ids name
+        // the live frames rather than these, and a pass without a log has no rows at all — but
+        // the picture still stands exactly where its own frame stood.
+        let agreeing: Vec<usize> = old
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| same_place(&p.sensor_pose, &f.pose))
+            .map(|(i, _)| i)
+            .collect();
+        let chosen = match agreeing.as_slice() {
+            [] => None,
+            [i] => Some(*i),
+            _ => {
+                // Several stored frames stand at the same place: the log's device time decides
+                // (a picture was taken at a time, not at a number), and an exact tie is no
+                // agreement at all (never picked by chance).
+                let mut best: Option<(u64, usize)> = None;
+                let mut tied = false;
+                for &i in &agreeing {
+                    let Some(r) = row_of.get(&old[i].id) else {
+                        continue;
+                    };
+                    let d = r.device_ms.abs_diff(p.timestamp_ms);
+                    match best {
+                        None => best = Some((d, i)),
+                        Some((b, _)) if d < b => {
+                            best = Some((d, i));
+                            tied = false;
                         }
+                        Some((b, _)) if d == b => tied = true,
+                        _ => {}
                     }
-                    if tied { None } else { best.map(|(_, i)| i) }
                 }
+                if tied { None } else { best.map(|(_, i)| i) }
             }
-        });
+        };
         if let Some(i) = chosen {
             if aside.contains(&i) {
                 // The check set this picture's own frame aside as wrong: the picture leaves the

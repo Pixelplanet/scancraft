@@ -434,327 +434,193 @@ fn continued_pass_pictures_move_with_their_own_sessions_frames() {
     }
 }
 
-/// Makes the log rows `(session, frame number)` in `rows` name no stored frame
-/// (`keyframe = None`), as a real pass's rows do for frames that were tracked but not stored;
-/// the pictures of those frames are left referencing them. The frames stay in the tracker, so
-/// the check judges exactly the pass the continued-pass test proves repairable — for the
-/// pictures they are unstored, because no row names them, which is all the picture-matching
-/// code sees. (In a real pass such a frame would not be in the tracker either; the picture path
-/// is the same.)
-fn blank_log_links(app: &mut ScanCraftApp, id: u32, rows: &HashSet<(u32, u64)>) {
-    let capture = pass(app, id).meta.capture.clone();
-    if let Some(c) = capture {
-        let mut log = c.lock().unwrap();
-        for row in log.rows.iter_mut() {
-            if rows.contains(&(row.segment, row.frame)) {
-                row.keyframe = None;
-            }
-        }
-    }
-}
-
-/// Pictures of frames that were tracked but not stored move with the stored frames around them
-/// in time, in their own session (fault 2): by the pose change of the nearest stored frame in
-/// time when one is close; a picture with no stored frame near in time keeps its place when
-/// nothing in its session moved and is left out when the session moved (it would paint the
-/// moved surface from the old place). On `0689e5ef` these pictures stay where they were (or
-/// move with the other session's frame that shares their number).
-///
-/// The unstored frames are simulated by blanking their log rows' stored-frame link (see
-/// `blank_log_links`): the check still judges the whole pass, which is the placement the
-/// continued-pass test proves repairable.
+/// Pictures of frames that were tracked but not stored, and the other picture rules, checked
+/// directly against `move_pictures_with_frames` with hand-built frames, rows and pictures
+/// (round 2, finding 1 rework): a picture's own frame is found **by place** even when no log row
+/// names it — on `b5023ac0` the old matching needed a row naming the frame and left such
+/// pictures at their old places or moved them with a wrong neighbour. A picture of a frame that
+/// was tracked but not stored moves with the stored frames around it in time, in its own
+/// session; one with no stored frame near is left out when its session moved and kept when it
+/// did not; a set-aside frame's picture leaves; between two frames standing at one place the
+/// log's device time decides.
 #[test]
-fn pictures_of_unstored_frames_move_with_their_temporal_neighbours() {
-    use std::sync::atomic::Ordering as AtomicOrdering;
-    let dir = temp_dir("check-fix-unstored");
-    let motion = motion();
-    let (mut app, orbit, offset) = continued_app(&dir, motion);
-    let config = plain(TrackingMode::Feature, TurntableMode::HandheldFreeform, true);
-    let id = capture_pass(&mut app, config.clone(), 70);
-    offset.store(orbit.load(AtomicOrdering::SeqCst), AtomicOrdering::SeqCst);
-    continue_pass(&mut app, id, 40);
+fn unstored_pictures_move_with_their_temporal_neighbours() {
+    use crate::check_pass::{move_pictures_with_frames, LogRow, PictureMoves};
 
-    let rows = log_rows(&app, id);
-    let ranges = [session_range(&rows, 0), session_range(&rows, 1)];
-    assert!(ranges[0].1 < ranges[1].0, "the device clock carries on across the sessions: {ranges:?}");
-    // The stored frames of each session in device time: (ms, keyframe id, frame number).
-    let stored_of = |seg: u32| -> Vec<(u64, u64, u64)> {
-        let mut v: Vec<(u64, u64, u64)> = rows
-            .iter()
-            .filter(|r| r.segment == seg)
-            .filter_map(|r| r.keyframe.map(|k| (r.device_ms, k, r.frame)))
-            .collect();
-        v.sort_by_key(|&(ms, _, _)| ms);
-        v
+    let camera = Arc::new(scancraft_core::ColorCamera {
+        width: 640,
+        height: 512,
+        intrinsics: scancraft_core::PinholeIntrinsics {
+            fx: 500.0,
+            fy: 500.0,
+            cx: 320.0,
+            cy: 256.0,
+        },
+        distortion: [0.0; 5],
+        rotation: glam::Mat3::IDENTITY,
+        translation: Vec3::ZERO,
+    });
+    // A stored frame: pure translation poses, no points (the surface move is then the centroid's,
+    // the translation difference), not discarded.
+    let frame = |id: u64, at: Vec3| KeyframeData {
+        id,
+        pose: Transform::from_translation(at),
+        rmse_mm: 0.0,
+        visibility_conflict: 0.0,
+        new_points: 0,
+        discarded: false,
+        keyframe: true,
+        imu: None,
+        centroid: Vec3::ZERO,
+        points: Vec::new(),
+        view: None,
+        registration: Vec::new(),
+        coarse_voxels: None,
     };
-    let (s0, s1) = (stored_of(0), stored_of(1));
-    let pics = pass(&app, id).rgb_keyframes.clone();
-    let pics_of = |seg: u32| -> Vec<u64> {
-        let mut v: Vec<u64> = pics
-            .iter()
-            .filter(|p| session_of(&ranges, p.timestamp_ms) == seg)
-            .map(|p| p.timestamp_ms)
-            .collect();
-        v.sort_unstable();
-        v
+    let moved = |f: &KeyframeData, by: Vec3| {
+        let mut f = f.clone();
+        f.pose = Transform::from_translation(f.pose.translation + by);
+        f
     };
-    println!(
-        "stored frames: session 0 {}, session 1 {}; pictures {} / {}",
-        s0.len(),
-        s1.len(),
-        pics_of(0).len(),
-        pics_of(1).len()
-    );
-    assert!(s0.len() >= 40 && s1.len() >= 15, "stored frames per session: {} / {}", s0.len(), s1.len());
-
-    // The fault: the tail of the second session tracked wrong (turned 6 deg about the upright
-    // axis through the middle of the points), anchored on the last second-session picture whose
-    // own frame is stored, so the turned window holds that picture near its middle. A tail this
-    // size is the placement the continued-pass test proves the check can repair.
-    let own_stored = |ms: u64| -> bool {
-        let p = pics.iter().find(|p| p.timestamp_ms == ms).unwrap();
-        rows.iter()
-            .find(|r| r.segment == 1 && r.frame == p.depth_frame_index)
-            .is_some_and(|r| r.keyframe.is_some())
+    let row = |session: u32, number: u64, ms: u64, keyframe: Option<u64>| LogRow {
+        session,
+        number,
+        device_ms: ms,
+        keyframe,
     };
-    let pics1: Vec<u64> = pics_of(1).into_iter().filter(|&ms| own_stored(ms)).collect();
-    let p_near = *pics1.last().expect("a second-session picture whose own frame is stored");
-    let turned_start = p_near.saturating_sub(200).max(ranges[1].0);
-    let turned: HashSet<u64> = s1
-        .iter()
-        .filter(|(ms, _, _)| *ms >= turned_start)
-        .map(|&(_, k, _)| k)
-        .collect();
-    println!(
-        "turned window: {turned_start}..{} ms, {} stored frames, near picture at {p_near}",
-        ranges[1].1,
-        turned.len()
-    );
-    assert!(turned.len() >= 5, "the turned tail holds stored frames: {}", turned.len());
-    let orig_pics = pics.clone();
-    turn_session_frames(&mut app, id, 1, &turned, 6.0);
-    let pre_pics = pass(&app, id).rgb_keyframes.clone();
+    let picture = |at: Vec3, ms: u64, number: u64| scancraft_color::RgbKeyframe {
+        id: number,
+        timestamp_ms: ms,
+        jpeg: Arc::new(Vec::new()),
+        width: 640,
+        height: 512,
+        camera: camera.clone(),
+        sensor_pose: Transform::from_translation(at),
+        camera_pose: Transform::from_translation(at),
+        sharpness: 0.0,
+        depth_frame_index: number,
+    };
+    let at = |p: &scancraft_color::RgbKeyframe| p.sensor_pose.translation;
 
-    // far: a picture of the second session's clean part, with no stored frame near in time after
-    // the blanking below; clean: a picture of the first session, which did not move.
-    let far_cands: Vec<u64> = pics_of(1).into_iter().filter(|&ms| ms + 450 < turned_start).collect();
-    println!("far candidates: {far_cands:?} (turned starts at {turned_start})");
-    let p_far = *far_cands
-        .get(far_cands.len() / 2)
-        .expect("a second-session picture far before the turned window");
-    let clean_cands = pics_of(0);
-    let p_clean = *clean_cands.get(clean_cands.len() / 2).expect("a first-session picture");
-
-    // Blank the log links: the near picture's own row only (its neighbours stay stored and
-    // linked), and every row within +/-350 ms of the far pictures (no stored frame near in
-    // time).
-    let mut blanked: HashSet<(u32, u64)> = HashSet::new();
-    let pic_at = |ms: u64| pics.iter().find(|p| p.timestamp_ms == ms).unwrap();
-    blanked.insert((1, pic_at(p_near).depth_frame_index));
-    for (seg, ms) in [(1u32, p_far), (0u32, p_clean)] {
-        for r in rows
-            .iter()
-            .filter(|r| r.segment == seg && r.device_ms >= ms.saturating_sub(350) && r.device_ms <= ms + 350)
-        {
-            blanked.insert((r.segment, r.frame));
-        }
+    // 1. The picture's own frame found by place although no row names it (finding 1): frame A's
+    // row is blanked, the picture stands exactly at A's place, and A moves 10 mm while its
+    // neighbour B does not move. The picture must move by A's change, not stay (old code: no row
+    // names A, so it fell to the neighbour path and kept its place).
+    {
+        let a = frame(1, Vec3::ZERO);
+        let b = frame(2, Vec3::new(50.0, 0.0, 0.0));
+        let old = vec![a.clone(), b.clone()];
+        let new = vec![moved(&a, Vec3::new(10.0, 0.0, 0.0)), b.clone()];
+        let rows = vec![row(0, 10, 1000, None), row(0, 11, 1100, Some(2))];
+        let mut pics = vec![picture(Vec3::ZERO, 1000, 10)];
+        let moves: PictureMoves = move_pictures_with_frames(&mut pics, &rows, &old, &new);
+        assert_eq!(pics.len(), 1, "the picture stays in the pass");
+        assert!(
+            (at(&pics[0]) - Vec3::new(10.0, 0.0, 0.0)).length() < 0.01,
+            "the picture moved by its own frame's change although no row names it: {:?}",
+            at(&pics[0])
+        );
+        assert_eq!(moves.with_frame, 1, "counted as found by place: {moves:?}");
     }
-    println!(
-        "blanked rows: {} (near own row, far window around {p_far}, clean window around {p_clean})",
-        blanked.len()
-    );
-    blank_log_links(&mut app, id, &blanked);
-    let old_data = keyframe_data(&app, id);
 
-    // The check finds the fault and the result takes the pass.
-    run_check(&mut app, id);
-    assert!(
-        proposal(&app).outcome.changed(),
-        "the check found the fault: {} (decision {:?})",
-        proposal(&app).outcome.report.summary(),
-        proposal(&app).outcome.report.decision
-    );
-    app.use_check_result();
-    let new_data = keyframe_data(&app, id);
+    // 2. A picture of a frame that was tracked but not stored (it stands at no stored frame's
+    // place, its number matches no row) moves by the nearest stored frame's change in time.
+    {
+        let b = frame(2, Vec3::new(50.0, 0.0, 0.0));
+        let c = frame(3, Vec3::new(100.0, 0.0, 0.0));
+        let old = vec![b.clone(), c.clone()];
+        let new = vec![moved(&b, Vec3::new(10.0, 0.0, 0.0)), c.clone()];
+        let rows = vec![row(0, 11, 1100, Some(2)), row(0, 12, 1200, Some(3))];
+        // Stands 25 mm from both frames' places: no pose agreement. Nearest in time: B (20 ms).
+        let mut pics = vec![picture(Vec3::new(75.0, 0.0, 0.0), 1120, 99)];
+        let moves = move_pictures_with_frames(&mut pics, &rows, &old, &new);
+        assert_eq!(pics.len(), 1);
+        assert!(
+            (at(&pics[0]) - Vec3::new(85.0, 0.0, 0.0)).length() < 0.01,
+            "moved by the nearest stored frame's change: {:?}",
+            at(&pics[0])
+        );
+        assert_eq!(moves.with_neighbours, 1, "{moves:?}");
+    }
 
-    // The rule, restated locally from the spec (local copies, so this test also compiles on the
-    // old code it is run against): the linked stored frames of a session in device time, the
-    // near window, a frame's own surface move.
-    let rows_now = log_rows(&app, id);
-    let kept_of = |seg: u32| -> Vec<(u64, u64)> {
-        let mut v: Vec<(u64, u64)> = rows_now
-            .iter()
-            .filter(|r| r.segment == seg)
-            .filter_map(|r| r.keyframe.map(|k| (r.device_ms, k)))
+    // 3. No stored frame near in time, and the session moved: the picture is left out (it would
+    // paint the moved surface from the old place). Filler frames keep the near window small.
+    {
+        let mut old: Vec<KeyframeData> = (0..10)
+            .map(|i| frame(10 + i, Vec3::new(1000.0 + i as f32 * 10.0, 0.0, 0.0)))
             .collect();
-        v.sort_by_key(|&(ms, _)| ms);
-        v
-    };
-    let window = |frames: &[(u64, u64)]| -> u64 {
-        let mut gaps: Vec<u64> = frames.windows(2).map(|w| w[1].0 - w[0].0).collect();
-        gaps.sort_unstable();
-        let median = gaps.get(gaps.len() / 2).copied().unwrap_or(0);
-        (3 * median).clamp(250, 10_000)
-    };
-    // A frame's own surface move, mirroring the implementation exactly (a local copy, so this
-    // test also compiles on the old code it is run against): the largest move over the frame's
-    // points, over the corners of their bounding box when there are too many to walk, at the
-    // centroid when the frame has none.
-    let surface_move = |old: &KeyframeData, new: &KeyframeData| -> f32 {
-        if old.pose == new.pose {
-            return 0.0;
-        }
-        if old.points.is_empty() {
-            let c = old.centroid;
-            return old.pose.transform_point3(c).distance(new.pose.transform_point3(c));
-        }
-        if old.points.len() <= 8192 {
-            return old
-                .points
-                .iter()
-                .map(|(p, _)| {
-                    let p = Vec3::from_slice(p);
-                    old.pose.transform_point3(p).distance(new.pose.transform_point3(p))
-                })
-                .fold(0.0f32, f32::max);
-        }
-        let (mut lo, mut hi) = (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY));
-        for (p, _) in &old.points {
-            let p = Vec3::from_slice(p);
-            lo = lo.min(p);
-            hi = hi.max(p);
-        }
-        let mut worst = 0.0f32;
-        for x in [lo.x, hi.x] {
-            for y in [lo.y, hi.y] {
-                for z in [lo.z, hi.z] {
-                    let p = Vec3::new(x, y, z);
-                    worst = worst.max(old.pose.transform_point3(p).distance(new.pose.transform_point3(p)));
-                }
-            }
-        }
-        worst
-    };
-    let old_at: HashMap<u64, KeyframeData> = old_data.iter().map(|d| (d.id, d.clone())).collect();
-    let new_at: HashMap<u64, KeyframeData> = new_data.iter().map(|d| (d.id, d.clone())).collect();
-    let moved_of = |k: u64| -> bool {
-        match (old_at.get(&k), new_at.get(&k)) {
-            (Some(o), Some(n)) => surface_move(o, n) >= 0.05,
-            _ => false,
-        }
-    };
-    let post_pics = pass(&app, id).rgb_keyframes.clone();
-    let post_at: HashMap<u64, scancraft_color::RgbKeyframe> =
-        post_pics.iter().map(|p| (p.timestamp_ms, p.clone())).collect();
-    let orig_at: HashMap<u64, scancraft_color::RgbKeyframe> =
-        orig_pics.iter().map(|p| (p.timestamp_ms, p.clone())).collect();
+        let mut new = old.clone();
+        new[5] = moved(&old[5], Vec3::new(10.0, 0.0, 0.0)); // one frame of the session moved
+        let rows: Vec<LogRow> = (0..10)
+            .map(|i| row(0, 20 + i as u64, 1000 + i as u64 * 100, Some(10 + i as u64)))
+            .collect();
+        // At 3000 ms: the nearest stored frame is 1000 ms away, far beyond the near window.
+        let mut pics = vec![picture(Vec3::new(75.0, 0.0, 0.0), 3000, 99)];
+        let moves = move_pictures_with_frames(&mut pics, &rows, &old, &new);
+        assert_eq!(pics.len(), 0, "left out: {moves:?}");
+        assert_eq!(moves.left_out, 1, "{moves:?}");
+        old.clear();
+    }
 
-    let mut near_moved = 0;
-    let mut near_kept = 0;
-    let mut far_left_out = 0;
-    let mut far_kept = 0;
-    let mut sharp = 0;
-    for pic in &pre_pics {
-        let seg = session_of(&ranges, pic.timestamp_ms);
-        if !blanked.contains(&(seg, pic.depth_frame_index)) {
-            continue;
-        }
-        let frames = kept_of(seg);
-        let w = window(&frames);
-        let ms = pic.timestamp_ms;
-        // The nearest linked stored frame in time (an exact tie goes to the earlier one).
-        let nearest = frames.iter().min_by_key(|(fms, _)| (fms.abs_diff(ms), *fms)).copied();
-        let post = post_at.get(&ms);
-        match nearest {
-            Some((fms, k)) if fms.abs_diff(ms) <= w => {
-                // A stored frame is near in time: the picture stays and moves by that frame's
-                // pose change when the frame moved at all (from 0.05 mm of surface move on),
-                // otherwise it keeps its place.
-                let o = &old_at[&k];
-                let n = &new_at[&k];
-                let moved = moved_of(k);
-                let expected = if moved {
-                    compose(&compose(&n.pose, &o.pose.inverse()), &pic.sensor_pose)
-                } else {
-                    pic.sensor_pose
-                };
-                let post = post.expect("a picture with a stored frame near in time stays in the pass");
-                let mm = expected.translation.distance(post.sensor_pose.translation);
-                let deg = scancraft_align::rotation_angle(expected.rotation, post.sensor_pose.rotation).to_degrees();
-                assert!(
-                    mm < 0.01 && deg < 0.01,
-                    "picture of unstored frame {} moves by its nearest stored frame's change: {mm} mm {deg} deg off",
-                    pic.depth_frame_index
-                );
-                if moved {
-                    near_moved += 1;
-                    if seg == 1 && ms >= turned_start {
-                        // Sharp case: inside the turned window, whose nearest stored frame was
-                        // turned too — back where it stood before the fault.
-                        let orig = &orig_at[&ms];
-                        let mm = orig.sensor_pose.translation.distance(post.sensor_pose.translation);
-                        let deg =
-                            scancraft_align::rotation_angle(orig.sensor_pose.rotation, post.sensor_pose.rotation).to_degrees();
-                        assert!(
-                            mm < 1.5 && deg < 1.5,
-                            "picture of unstored turned frame {} back at its pre-fault place: {mm} mm {deg} deg off",
-                            pic.depth_frame_index
-                        );
-                        sharp += 1;
-                    }
-                } else {
-                    near_kept += 1;
-                }
-            }
-            _ => {
-                // No stored frame near in time: left out when the session moved, kept otherwise.
-                let moved = frames.iter().any(|&(_, k)| moved_of(k));
-                if moved {
-                    assert!(
-                        post.is_none(),
-                        "picture of unstored frame {} with no stored frame near in time is left out (its session moved)",
-                        pic.depth_frame_index
-                    );
-                    far_left_out += 1;
-                } else {
-                    let post =
-                        post.expect("a picture with no stored frame near and an unmoved session keeps its place");
-                    let mm = pic.sensor_pose.translation.distance(post.sensor_pose.translation);
-                    let deg =
-                        scancraft_align::rotation_angle(pic.sensor_pose.rotation, post.sensor_pose.rotation).to_degrees();
-                    assert!(
-                        mm < 0.01 && deg < 0.01,
-                        "picture of unstored frame {} in an unmoved session keeps its place: {mm} mm {deg} deg",
-                        pic.depth_frame_index
-                    );
-                    far_kept += 1;
-                }
-            }
-        }
+    // 4. The same with nothing moved in the session: the picture keeps its place.
+    {
+        let old: Vec<KeyframeData> = (0..10)
+            .map(|i| frame(10 + i, Vec3::new(1000.0 + i as f32 * 10.0, 0.0, 0.0)))
+            .collect();
+        let new = old.clone();
+        let rows: Vec<LogRow> = (0..10)
+            .map(|i| row(0, 20 + i as u64, 1000 + i as u64 * 100, Some(10 + i as u64)))
+            .collect();
+        let mut pics = vec![picture(Vec3::new(75.0, 0.0, 0.0), 3000, 99)];
+        let moves = move_pictures_with_frames(&mut pics, &rows, &old, &new);
+        assert_eq!(pics.len(), 1, "kept: {moves:?}");
+        assert!(
+            (at(&pics[0]) - Vec3::new(75.0, 0.0, 0.0)).length() < 0.01,
+            "kept its place: {:?}",
+            at(&pics[0])
+        );
+        assert_eq!(moves.kept, 1, "{moves:?}");
     }
-    println!(
-        "pictures of unstored frames: {near_moved} near moved, {near_kept} near kept, {far_left_out} far left out, {far_kept} far kept, {sharp} sharp; toast: {}",
-        app.status
-    );
-    assert!(
-        sharp >= 1,
-        "a picture of an unstored turned frame moved with its nearest stored frame, back to its pre-fault place"
-    );
-    assert!(
-        far_left_out >= 1,
-        "a picture with no stored frame near in time in the moved session was left out"
-    );
-    // The first session's far pictures keep their place only when nothing in it moved.
-    if kept_of(0).iter().any(|&(_, k)| moved_of(k)) {
-        assert_eq!(far_kept, 0, "a far picture in a moved session is left out, none kept");
-    } else {
-        assert!(far_kept >= 1, "a far picture in an unmoved session keeps its place");
+
+    // 5. A set-aside frame's picture leaves with it, although no row names the frame (finding 1:
+    // the old matching only applied the rule to pictures matched through a row).
+    {
+        let s = frame(4, Vec3::new(200.0, 0.0, 0.0));
+        let b = frame(2, Vec3::new(50.0, 0.0, 0.0));
+        let old = vec![s.clone(), b.clone()];
+        let mut s_new = s.clone();
+        s_new.discarded = true; // set aside by the check: discarded now, not before
+        let new = vec![s_new, b.clone()];
+        let rows = vec![row(0, 13, 1300, None), row(0, 11, 1100, Some(2))];
+        let mut pics = vec![picture(Vec3::new(200.0, 0.0, 0.0), 1300, 13)];
+        let moves = move_pictures_with_frames(&mut pics, &rows, &old, &new);
+        assert_eq!(pics.len(), 0, "the set-aside frame's picture leaves: {moves:?}");
+        assert_eq!(moves.set_aside, 1, "{moves:?}");
     }
-    assert!(
-        app.status.contains("left out"),
-        "the toast says what happened to the pictures without a stored frame near: {}",
-        app.status
-    );
+
+    // 6. Two stored frames stand at one place: the log's device time decides (the picture was
+    // taken at a time, not at a number). The picture carries the *other* frame's number, which
+    // the old number-first matching followed; the time says this picture belongs to F.
+    {
+        let e = frame(6, Vec3::new(300.0, 0.0, 0.0));
+        let f = frame(7, Vec3::new(300.0, 0.0, 0.0));
+        let old = vec![e.clone(), f.clone()];
+        let new = vec![
+            moved(&e, Vec3::new(10.0, 0.0, 0.0)),
+            moved(&f, Vec3::new(0.0, 50.0, 0.0)),
+        ];
+        let rows = vec![row(0, 20, 2000, Some(6)), row(1, 21, 3000, Some(7))];
+        // Stands at both frames' place, taken at 2900 ms (near F's 3000), carrying E's number.
+        let mut pics = vec![picture(Vec3::new(300.0, 0.0, 0.0), 2900, 20)];
+        let moves = move_pictures_with_frames(&mut pics, &rows, &old, &new);
+        assert_eq!(pics.len(), 1);
+        assert!(
+            (at(&pics[0]) - Vec3::new(300.0, 50.0, 0.0)).length() < 0.01,
+            "the device time decided between the two frames at one place: {:?}",
+            at(&pics[0])
+        );
+        assert_eq!(moves.with_frame, 1, "{moves:?}");
+    }
 }
 
 /// Pictures of frames the check set aside as wrong leave the pass with them (fault 3): a
@@ -1041,4 +907,233 @@ fn honest_move_numbers_measure_the_frames_own_surface() {
         "the tooltip says what the numbers mean in plain words: {words}"
     );
     assert!(words.contains("largest turn"), "the tooltip names the largest turn: {words}");
+}
+
+// ---------------------------------------------------------------------- round 2, finding 1
+//
+// Colour pictures are matched to their stored frame **by place** (round 2, finding 1): a pass
+// Track Again made keeps the live log, whose frame ids name the live frames, not the pass's, and
+// a pass without a tracking log has no rows at all — but a picture still stands exactly where
+// its own frame stood. The helpers below are local copies (so these tests also compile on the
+// old code they are run against).
+
+/// Whether a picture's sensor pose and a stored frame's pose are the same place, to rounding
+/// (a local copy of `check_pass::same_place`).
+fn same_place(a: &Transform, b: &Transform) -> bool {
+    a.translation.distance(b.translation) <= 0.05
+        && scancraft_align::rotation_angle(a.rotation, b.rotation).to_degrees() <= 0.05
+}
+
+fn pass_mut<'a>(app: &'a mut ScanCraftApp, id: u32) -> &'a mut ScanPass {
+    app.passes.iter_mut().find(|p| p.id == id).expect("the pass")
+}
+
+/// Turns the stored frames `ids` by `deg` about the upright axis through the middle of the
+/// pass's points, and every colour picture that stands at one of those frames' places (to
+/// rounding) with them: a live scan that tracked those frames wrong placed its pictures by the
+/// same wrong tracking. Pictures are found by pose, not through the log — on a pass Track Again
+/// made the log names the live frames, not these.
+fn turn_frames_and_pictures_by_pose(app: &mut ScanCraftApp, id: u32, ids: &HashSet<u64>, deg: f32) {
+    let old_data = keyframe_data(app, id);
+    let centre = {
+        let t = pass(app, id).tracker.lock().unwrap();
+        let pts = t.fused_points();
+        let n = (pts.len() as f32).max(1.0);
+        pts.iter().fold(Vec3::ZERO, |a, p| a + Vec3::from_slice(&p.position)) / n
+    };
+    let r = Quat::from_axis_angle(Vec3::Z, deg.to_radians());
+    let turn = Transform::from_rotation_translation(r, centre - r * centre);
+    rework_frames(app, id, &|d| {
+        if ids.contains(&d.id) {
+            d.pose = compose(&turn, &d.pose);
+        }
+    });
+    let turned_poses: Vec<Transform> = old_data
+        .iter()
+        .filter(|d| ids.contains(&d.id))
+        .map(|d| d.pose)
+        .collect();
+    let mut pics = pass(app, id).rgb_keyframes.clone();
+    for pic in pics.iter_mut() {
+        if turned_poses.iter().any(|pose| same_place(&pic.sensor_pose, pose)) {
+            pic.sensor_pose = compose(&turn, &pic.sensor_pose);
+            pic.camera_pose = pic.camera.world_from_color(&pic.sensor_pose);
+        }
+    }
+    pass_mut(app, id).rgb_keyframes = pics;
+}
+
+/// Blanks every second log row's stored-frame link, as a live run that skipped every second
+/// frame leaves it: the frames stay stored, but no row names them.
+fn thin_log_links(app: &mut ScanCraftApp, id: u32) -> usize {
+    let Some(c) = pass(app, id).meta.capture.clone() else {
+        return 0;
+    };
+    let mut log = c.lock().unwrap();
+    let mut linked = 0;
+    let mut thinned = 0;
+    for row in log.rows.iter_mut() {
+        if row.keyframe.is_some() {
+            linked += 1;
+            if linked % 2 == 0 {
+                row.keyframe = None;
+                thinned += 1;
+            }
+        }
+    }
+    thinned
+}
+
+/// Asserts that every colour picture that stood at exactly one stored frame's place (to
+/// rounding) moved by exactly that frame's pose change (or not at all when the frame did not
+/// move), and stays in the pass. Returns how many pictures were verified. Pictures standing at
+/// no stored frame's place (their frame was tracked but not stored) or at several (ambiguous)
+/// are not judged here.
+fn assert_pictures_move_with_their_own_frames(
+    app: &ScanCraftApp,
+    id: u32,
+    pre_pics: &[scancraft_color::RgbKeyframe],
+    old_data: &[KeyframeData],
+    new_data: &[KeyframeData],
+) -> usize {
+    let new_at: HashMap<u64, &KeyframeData> = new_data.iter().map(|d| (d.id, d)).collect();
+    let post: HashMap<u64, &scancraft_color::RgbKeyframe> = pass(app, id)
+        .rgb_keyframes
+        .iter()
+        .map(|p| (p.timestamp_ms, p))
+        .collect();
+    let mut verified = 0;
+    for pic in pre_pics {
+        let agreeing: Vec<&KeyframeData> = old_data
+            .iter()
+            .filter(|f| same_place(&pic.sensor_pose, &f.pose))
+            .collect();
+        let [frame] = agreeing.as_slice() else {
+            continue;
+        };
+        let Some(new) = new_at.get(&frame.id) else {
+            continue;
+        };
+        let after = post
+            .get(&pic.timestamp_ms)
+            .expect("a picture of a stored frame stays in the pass");
+        let expected = if frame.pose == new.pose {
+            pic.sensor_pose
+        } else {
+            compose(&compose(&new.pose, &frame.pose.inverse()), &pic.sensor_pose)
+        };
+        let mm = expected.translation.distance(after.sensor_pose.translation);
+        let deg = scancraft_align::rotation_angle(expected.rotation, after.sensor_pose.rotation).to_degrees();
+        assert!(
+            mm < 0.01 && deg < 0.01,
+            "picture of frame {} stood at its own frame's place but did not move with it: {mm} mm {deg} deg off",
+            pic.depth_frame_index
+        );
+        verified += 1;
+    }
+    verified
+}
+
+/// Pictures of a pass **without a tracking log** move with their own frames by pose (round 2,
+/// finding 1): no row names anything, so the old number-and-log matching found no frame for any
+/// picture and left them all at their old places while the check moved the frames out from under
+/// them. On `b5023ac0` every picture stays; with the fix each moves by its own frame's change.
+#[test]
+fn pictures_without_a_log_move_with_their_frames_by_pose() {
+    let dir = temp_dir("check-fix-nolog");
+    let motion = motion();
+    let mut app = recording_app_motion(&dir, motion);
+    let config = plain(TrackingMode::Feature, TurntableMode::HandheldFreeform, true);
+    let id = capture_pass(&mut app, config, 70);
+    let data = keyframe_data(&app, id);
+    let n = data.len();
+    assert!(n >= 20, "{n} stored frames");
+    // The fault: the last third tracked wrong — frames, their pictures and the log rows (while
+    // the log still exists), as a live scan's wrong tracking would.
+    let turned: HashSet<u64> = data[n * 2 / 3..].iter().map(|d| d.id).collect();
+    turn_session_frames(&mut app, id, 0, &turned, 6.0);
+    let pre_pics = pass(&app, id).rgb_keyframes.clone();
+    let old_data = keyframe_data(&app, id);
+    assert!(!pre_pics.is_empty(), "the pass has colour pictures");
+    // The pass without its tracking log (an imported or recovered pass): no rows at all.
+    pass_mut(&mut app, id).meta.capture = None;
+    run_check(&mut app, id);
+    assert!(
+        proposal(&app).outcome.changed(),
+        "the check found the fault: {}",
+        proposal(&app).outcome.report.summary()
+    );
+    app.use_check_result();
+    let new_data = keyframe_data(&app, id);
+    let verified = assert_pictures_move_with_their_own_frames(&app, id, &pre_pics, &old_data, &new_data);
+    println!("{verified} of {} pictures verified against their own frames", pre_pics.len());
+    assert!(
+        verified >= 5,
+        "pictures standing at their own frames' places were verified: {verified}"
+    );
+}
+
+/// Pictures on a pass **Track Again made** move with their own frames (round 2, finding 1):
+/// Track Again gives the pass the new run's frames and pictures but keeps the live log, so the
+/// old matching looked up wrong frames (or none) and left pictures at their old places — seen
+/// with a live run that skipped every second frame (the log thinned here, as the reviewer
+/// simulated). On `b5023ac0` the pictures of the thinned rows stay or move with a wrong
+/// neighbour; with the fix each picture is found by the place it was taken from.
+#[test]
+fn pictures_on_a_track_again_pass_move_with_their_frames() {
+    let dir = temp_dir("check-fix-tapics");
+    let motion = motion();
+    let mut app = recording_app_motion(&dir, motion);
+    let config = plain(TrackingMode::Feature, TurntableMode::HandheldFreeform, true);
+    let id = capture_pass(&mut app, config, 70);
+    // Track Again replaces the pass: the new run's frames (their own id space) and pictures,
+    // the live log kept.
+    app.open_track_again(id);
+    assert!(app.track_again.is_some(), "{}", app.status);
+    app.run_track_again();
+    wait_for_jobs(&mut app, JOB);
+    assert!(app.track_again_waits(), "{}", app.status);
+    app.replace_with_tracked();
+    assert!(
+        pass(&app, id).meta.tracked_again.is_some(),
+        "the pass was tracked again: {}",
+        app.status
+    );
+    let data = keyframe_data(&app, id);
+    let pics = pass(&app, id).rgb_keyframes.clone();
+    assert!(!pics.is_empty(), "the new pass has colour pictures");
+    let standing = pics
+        .iter()
+        .filter(|p| data.iter().any(|f| same_place(&p.sensor_pose, &f.pose)))
+        .count();
+    println!("{standing} of {} pictures stand exactly on a stored frame", pics.len());
+    assert!(
+        standing * 2 >= pics.len(),
+        "most pictures stand on their stored frame: {standing} of {}",
+        pics.len()
+    );
+    // A live run that skipped every second frame: every second row names no stored frame.
+    let thinned = thin_log_links(&mut app, id);
+    assert!(thinned > 0, "rows thinned: {thinned}");
+    // The fault on the new pass: the last third tracked wrong — frames, and the pictures
+    // standing at their places (found by pose: the log names the live frames now).
+    let n = data.len();
+    let turned: HashSet<u64> = data[n * 2 / 3..].iter().map(|d| d.id).collect();
+    turn_frames_and_pictures_by_pose(&mut app, id, &turned, 6.0);
+    let pre_pics = pass(&app, id).rgb_keyframes.clone();
+    let old_data = keyframe_data(&app, id);
+    run_check(&mut app, id);
+    assert!(
+        proposal(&app).outcome.changed(),
+        "the check found the fault: {}",
+        proposal(&app).outcome.report.summary()
+    );
+    app.use_check_result();
+    let new_data = keyframe_data(&app, id);
+    let verified = assert_pictures_move_with_their_own_frames(&app, id, &pre_pics, &old_data, &new_data);
+    println!("{verified} of {} pictures verified against their own frames", pre_pics.len());
+    assert!(
+        verified >= 5,
+        "pictures standing at their own frames' places were verified: {verified}"
+    );
 }
