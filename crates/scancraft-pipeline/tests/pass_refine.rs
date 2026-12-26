@@ -105,8 +105,10 @@ fn a_stored_pass_gives_the_live_cloud_and_a_good_one_is_left_alone() {
 
     let report = refine(&stored);
     let same = report.poses.iter().zip(&stored).all(|(p, f)| *p == f.pose);
+    // The merged check words this reason in plain words ("summaries in plain words", 6b3ad6e1):
+    // a fault-free pass is left as stored because every frame fits its neighbours.
     assert!(
-        matches!(&report.decision, Decision::Unchanged(why) if why.starts_with("Nothing to improve"))
+        matches!(&report.decision, Decision::Unchanged(why) if why.starts_with("Every frame fits its neighbours"))
             && same,
         "{:?} {:?}",
         report.decision,
