@@ -321,7 +321,11 @@ in this sandbox, so its 66-row numbers (546 / 0 / 33 / 523) are quoted as given,
   This is a pre-existing fault of the shared tracking path on an invisible jump (the simulator
   moves the object exactly one print repeat, so both places give identical images); fixing it
   would either change the off variant (forbidden here) or need a joint-only veto with its own full
-  matrix round. Left open with these numbers.
+  matrix round. Left open with these numbers. The deciding rule was NOT isolated in this run: code
+  reading of `judge_inner` suggests a pose 45 deg from the led pose (beyond `foreseen_max` 5 deg and
+  `foreseen_wide` 10 deg, so ELSEWHERE) should be Dropped, yet the frame reports Decided — an
+  instrumented run (per-frame verdict provenance) is needed before any veto is designed; do not
+  guess a threshold.
 
 ### Point 2 (high, contradictory lock) — FIXED (`cc7afd84`)
 
