@@ -106,6 +106,13 @@ struct Tweak {
     /// Stop and Continue at this frame (1-based within the pass) after this many seconds of pause:
     /// the tracker locates itself in the model it holds, as `replay.rs` does for a continued session.
     cont: Option<(u64, u64)>,
+    /// The object jumps at this frame (1-based within the pass) by this many frames' worth of
+    /// turn (a push by hand): from `at` on it is rendered `n` frames further along, while the
+    /// device clock runs on. With `stall`, the object instead stands still from `at` for `n`
+    /// frames and then turns on `n` frames behind schedule (the platter stalled).
+    jump: Option<(u64, u64)>,
+    /// See [`Tweak::jump`]: the jump is a stall, not a push.
+    stall: bool,
 }
 
 struct SceneRun {
@@ -414,6 +421,15 @@ fn run_scene_from(spec: &SceneSpec, options: &PipelineOptions, at_truth: bool) -
     if spec.tweak.period_ms > 0 {
         spec.motion.period_ms = spec.tweak.period_ms;
     }
+    // CG_JUMP=<at>-<n> [CG_STALL=1]: the object jumps (or stalls, with CG_STALL=1) at pass frame
+    // <at> by <n> frames' worth of turn, for single-scene probe runs (one process per scene).
+    if spec.tweak.jump.is_none() {
+        if let Ok(j) = std::env::var("CG_JUMP") {
+            let (at, n) = j.split_once('-').expect("CG_JUMP=<frame>-<frames>");
+            spec.tweak.jump = Some((at.parse().expect("a frame"), n.parse().expect("frames")));
+            spec.tweak.stall = std::env::var_os("CG_STALL").is_some();
+        }
+    }
     let spec = &spec;
     let mut pipeline = pipeline_with(&spec.config, spec.near, spec.far, options).expect("pipeline builds");
     if spec.config.light == LightSource::CrossLines {
@@ -434,8 +450,27 @@ fn run_scene_from(spec: &SceneSpec, options: &PipelineOptions, at_truth: bool) -
     let mut recs = Vec::with_capacity(spec.frames as usize);
     let mut states: Vec<Option<TurntableState>> = Vec::new();
     let mut frames = SceneFrames::new(spec);
+    // The motion index a pass frame is rendered at (a jump or stall shifts it; the device
+    // clock keeps the pass frame's own time).
+    let render_index = |i: u64| -> u64 {
+        let Some((at, n)) = spec.tweak.jump else { return i };
+        let rel = i - spec.tweak.first;
+        if spec.tweak.stall {
+            if rel < at {
+                i
+            } else if rel < at + n {
+                spec.tweak.first + at - 1
+            } else {
+                i - n
+            }
+        } else if rel >= at {
+            i + n
+        } else {
+            i
+        }
+    };
     for i in spec.tweak.first + 1..=spec.tweak.first + spec.frames {
-        let mut frame = frames.frame(i);
+        let mut frame = frames.frame_shifted(render_index(i), i);
         if let (Some(cut), Some(d)) = (spec.tweak.cut_mm, frame.depth.as_mut()) {
             let limit = cut / d.scale_mm;
             d.data.iter_mut().filter(|v| **v as f32 > limit).for_each(|v| *v = 0);
@@ -452,7 +487,7 @@ fn run_scene_from(spec: &SceneSpec, options: &PipelineOptions, at_truth: bool) -
             frame.depth.iter_mut().for_each(|d| d.data.fill((mm / d.scale_mm) as u16));
             frame.color.iter_mut().for_each(|c| c.image.data.fill(20));
         }
-        let truth = MockDevice::scan_truth(&spec.config, &spec.motion, i);
+        let truth = MockDevice::scan_truth(&spec.config, &spec.motion, render_index(i));
         scancraft_core::prof::take_report(); // clear anything the frame render left
         // Stop and Continue: at this frame the session ends and a new one starts after the
         // pause, which finds its place in the model the first one hold, as `replay.rs` does.
@@ -567,7 +602,9 @@ impl<'a> SceneFrames<'a> {
     fn new(spec: &'a SceneSpec) -> Self {
         let still = spec.motion.sway.is_none() && spec.motion.disturb_frames.is_none() && (spec.config.turntable_mode.is_turntable() || spec.motion.orbit_step_rad == 0.0);
         let key = format!("{:?}|{:?}", spec.motion, spec.config).bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3));
-        let dir = std::env::var_os("CG_CACHE").filter(|_| still).map(|d| std::path::PathBuf::from(d).join(format!("{key:016x}")));
+        let dir = std::env::var_os("CG_CACHE").filter(|_| still && spec.tweak.jump.is_none()).map(|d| std::path::PathBuf::from(d).join(format!("{key:016x}")));
+        // A jump or stall renders a frame at another motion index than its own: the cache,
+        // keyed by the frame index, would serve the wrong pixels.
         if let Some(d) = &dir {
             std::fs::create_dir_all(d).expect("the frame cache folder");
         }
@@ -610,6 +647,25 @@ impl<'a> SceneFrames<'a> {
         }
         f
     }
+
+    /// [`Self::frame`] rendered at motion index `render_i` but stamped as frame `stamp_i`
+    /// (a jump or stall: the device clock runs on while the object does not do what the
+    /// schedule says). The cache is off for such scenes ([`Self::new`]).
+    fn frame_shifted(&mut self, render_i: u64, stamp_i: u64) -> scancraft_core::SensorFrame {
+        let mut f = self.frame(render_i);
+        if render_i != stamp_i {
+            let ts = stamp_i * self.spec.motion.period_ms;
+            f.frame_index = stamp_i;
+            f.timestamp_ms = ts;
+            if let Some(c) = f.color.as_mut() {
+                c.timestamp_ms = ts;
+            }
+            if let Some(imu) = f.imu.as_mut() {
+                imu.timestamp_ms = ts;
+            }
+        }
+        f
+    }
 }
 
 /// With `CG_DUMP=<dir>`: one CSV per scene run with every frame's object error, step and colour
@@ -622,7 +678,7 @@ fn dump_frames(spec: &SceneSpec, options: &PipelineOptions, recs: &[FrameRec]) {
         (true, false) => "s1",
         _ => "base",
     };
-    let mut out = String::from("frame,lost,keyframe,start,matches,inliers,err_mm,step_mm,rot_err_deg,step_err_deg,prop_err_deg,conflict,verdict,accept,register_ms\n");
+    let mut out = String::from("frame,lost,keyframe,start,matches,inliers,err_mm,step_mm,rot_err_deg,step_err_deg,prop_err_deg,conflict,verdict,accept,register_ms,est_tx,est_ty,est_tz,est_qx,est_qy,est_qz,est_qw\n");
     let Some(first) = recs.iter().find(|r| r.tracked()) else { return };
     let to_est = compose(&first.est, &first.truth.inverse());
     let points: Vec<glam::Vec3> = vase_points(spec).iter().map(|p| glam::Vec3::from(*p)).collect();
@@ -636,10 +692,12 @@ fn dump_frames(spec: &SceneSpec, options: &PipelineOptions, recs: &[FrameRec]) {
         let step = last.map_or(0.0, |l| mean(&e, &l));
         let step_deg = last.map_or(0.0, |l| e.rotation.angle_between(l.rotation).to_degrees());
         let prop = r.proposal.map_or(f32::NAN, |p| deg(&err(&p, &r.truth)));
+        let (t, q) = (r.est.translation, r.est.rotation);
         out += &format!(
-            "{},{},{},{},{},{},{:.3},{:.3},{:.3},{:.3},{:.3},{:.4},{},{:?},{:.2}\n",
+            "{},{},{},{},{},{},{:.3},{:.3},{:.3},{:.3},{:.3},{:.4},{},{:?},{:.2},{:.3},{:.3},{:.3},{:.5},{:.5},{:.5},{:.5}\n",
             r.index, r.lost as u8, r.keyframe as u8, r.fit_start.unwrap_or("-"), r.matches, r.inliers,
-            mean(&e, &Transform::default()), step, deg(&e), step_deg, prop, r.conflict, r.verdict.map_or("-".to_owned(), |v| format!("{v:?}")), r.accept, r.register_ms
+            mean(&e, &Transform::default()), step, deg(&e), step_deg, prop, r.conflict, r.verdict.map_or("-".to_owned(), |v| format!("{v:?}")), r.accept, r.register_ms,
+            t.x, t.y, t.z, q.x, q.y, q.z, q.w
         );
         if r.tracked() {
             last = Some(e);
@@ -744,10 +802,55 @@ fn a_centred_round_part_is_not_lost() {
 }
 
 /// A print that repeats itself looks the same one repeat further: such a pass may be lost, but no frame
-/// may be fused there (finding 3: followed centimetres off with every frame decided).
+/// may be fused or shown there (finding 3: followed centimetres off with every frame decided).
+///
+/// Brief point 1d (review finding 10): the old check allowed all 16 frames to be lost, so losing
+/// everything passed. It now also demands the frames that are right today — measured on the fixed
+/// code and identical on the committed baseline, at both fit weights: `H_6 ... repeat=1` keeps its
+/// one fused frame and loses at most 15 of 16; `H_4 ... repeat=3` keeps its 8 fused and 5 followed
+/// frames and loses at most 3.
 #[test]
 fn a_repeating_print_fuses_nothing_wrong() {
-    check_rules(&["H_6_230_0.5_9_40_0.3_0+repeat=1", "H_4_230_0.5_8_40_0.3_0+repeat=3"], 16, 16, false);
+    for (name, max_lost, min_fused) in [("H_6_230_0.5_9_40_0.3_0+repeat=1", 15usize, 1usize), ("H_4_230_0.5_8_40_0.3_0+repeat=3", 3, 8)] {
+        for fit_weight in [8.0, 3.0] {
+            let mut spec = scene_named(name, Some(16));
+            spec.joint.fit_weight = fit_weight;
+            let run = run_scene(&spec, &joint());
+            let v = verdicts(&run);
+            println!("{name} weight {fit_weight}: {v:?}");
+            assert!(v.tracked_wrong == 0 && v.fused_wrong == 0, "{name} weight {fit_weight}: {v:?}");
+            let undecided = |r: &FrameRec| r.verdict.is_some_and(|v| v != JointVerdict::Decided) && run.texture.contains(&r.index);
+            assert!(!run.recs.iter().any(undecided), "{name} weight {fit_weight}: a frame kept for the texture is not Decided");
+            assert!(
+                v.lost <= max_lost && v.fused >= min_fused,
+                "{name} weight {fit_weight}: lost {} (at most {max_lost}), fused {} (at least {min_fused}) — the frames that are right today must stay right: {v:?}",
+                v.lost,
+                v.fused
+            );
+        }
+    }
+}
+
+/// Review finding 1 / brief point 1: a covered print that repeats itself must never be fused one
+/// repeat off. On the committed code (before the point-1 fix: the repeat mark only from one
+/// frame's evidence, and while a turntable pass is lost a pose decided only as a turn about the
+/// platter axis measured before the loss) these three scenes fused 12, 10 and 11 of 30 frames one
+/// repeat off (~40 mm / ~70 deg); with the fix none is fused wrong. Frames may be lost or shown
+/// unconfirmed — a wrong pose is never fused. Fails on the committed code (fused_wrong 12/10/11).
+#[test]
+fn a_covered_repeating_print_is_never_fused_one_repeat_off() {
+    for name in [
+        "H_7_230_0.56_8_50_0.3_0+shape=1+repeat=4+around=1+covered=10-16+period=150",
+        "H_7_230_0.56_8_50_0.3_0+shape=1+repeat=4+around=1+covered=10-15+period=330",
+        "H_7_230_0.56_8_50_0.3_0+shape=1+repeat=4+around=1+covered=10-17+period=100",
+    ] {
+        let mut spec = scene_named(name, Some(30));
+        spec.joint.fit_weight = 3.0;
+        let run = run_scene(&spec, &joint());
+        let v = verdicts(&run);
+        println!("{name}: {v:?}");
+        assert_eq!(v.fused_wrong, 0, "{name}: a frame one repeat off was fused: {v:?}");
+    }
 }
 
 /// A plain object turns in front of a printed desk: nearly every match is the desk's and says that nothing

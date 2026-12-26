@@ -252,6 +252,27 @@ pub(crate) struct JointHistory {
     put: Option<(u64, Transform)>,
     /// See [`Tracker::start_next_joint_fit_only_at`].
     only_start: Option<Transform>,
+    /// The decided poses of the pass, newest last, for the platter-axis measurement
+    /// ([`Tracker::measure_axis`]). Cleared where the history is cleared.
+    decided: VecDeque<(u64, Transform)>,
+    /// The platter axis frozen when the current loss began ([`Tracker::joint_lost`]); `None`
+    /// while tracking, on handheld passes, and when too little turn was measured before the
+    /// loss (then the axis rule does not fire).
+    axis: Option<TurnAxis>,
+}
+
+/// The platter axis measured from the decided frames before a loss ([`Tracker::measure_axis`]),
+/// with the limits derived from their scatter. `point` is any point on the axis line; `dir` is
+/// its unit direction.
+#[derive(Debug, Clone, Copy)]
+struct TurnAxis {
+    dir: Vec3,
+    point: Vec3,
+    /// A recovery pose's turn axis may tilt this far from `dir`, degrees.
+    tilt_deg: f32,
+    /// ... and its translation may lie this far (mm) from what a turn about the line
+    /// (`point`, `dir`) gives.
+    mm: f32,
 }
 
 /// See [`JointVerdict::Tentative`].
@@ -592,6 +613,13 @@ impl Tracker {
     pub(crate) fn joint_lost(&mut self) {
         if self.joint_colour {
             self.joint.pending = None;
+            // Review finding 1 / brief point 1b: freeze the platter axis when the loss begins,
+            // measured from the decided frames before it. Called for every lost frame, so only
+            // at the onset (`lost` was false); a Continue clears the history and with it the
+            // axis, so no axis is frozen there.
+            if !self.joint.lost {
+                self.joint.axis = self.measure_axis();
+            }
             self.joint.lost = true;
             self.last_fit.verdict = self.last_fit.verdict.map(|_| JointVerdict::Dropped);
         }
@@ -663,7 +691,9 @@ impl Tracker {
         let verdict = if self.locating {
             let colour_confirms = alone && strong.is_none_or(|n| kept as f64 >= cfg.keep_share * n as f64);
             let confirmed = (colour_confirms || surface_alone) && !self.refuted(pose, rows.obs.iter().any(|o| o.is_still()), all.as_ref(), turned.as_ref(), pivot);
-            if confirmed { (JointVerdict::Decided, false) } else { (JointVerdict::Dropped, false) }
+            // The axis rule of brief point 1b applies here too; after a Continue the history
+            // (and with it the axis) is cleared, so it does not fire there.
+            if confirmed && self.axis_allows(pose, pivot) { (JointVerdict::Decided, false) } else { (JointVerdict::Dropped, false) }
         } else if sure {
             self.judge(pose, expected.as_ref(), &resumed, stopped, alone, surface_alone, fit.misfit_mm2, pivot, &cfg)
         } else {
@@ -1001,28 +1031,18 @@ impl Tracker {
             let goes_on = self.tentative_paths(pivot).iter().any(|e| place(&pose, e, pivot, cfg) <= NEAR);
             if on || recent && !goes_on && !self.in_reach(&pose, pivot) {
                 self.joint.far = Some((now, pose));
-                // Cross-frame evidence, as before build point 2: a far pose the matches agree on,
-                // against where the motion led, sets the mark by itself (measured on the true
-                // repeating prints of measure 5 and the review rows: the one-frame test below
-                // never fires there, and without this path the mark stays unset and a wrong
-                // repeat is fused). The one-frame ask next to it stays. Both need a known,
-                // non-zero pace before, as the ask did in build point 2: on the second frame of
-                // a pass no motion is measured yet, and a mark set from one frame's turn would
-                // refuse the very pose a pass that starts while the object turns needs
-                // (step D point 5's test measured this). Mid-pass on a true repeat the pace is
-                // known, so the mark is still set there.
+                // Ask for the two-place test when the motion before is known and not zero.
+                // Since review findings 1-2 the mark itself is set ONLY by one-frame evidence
+                // ([`Tracker::two_place_evidence`], asked here, and the keyframes' self-test):
+                // "not where the motion led" is also what a push by hand or a stall looks
+                // like, and a mark set from it lasts for the session (measured: a quick
+                // movement, a 7-frame cover and a 3 s stall each lost the pass to the end
+                // under a falsely set mark). On the second frame of a pass no motion is
+                // measured yet, and a mark set from one frame's turn would refuse the very
+                // pose a pass that starts while the object turns needs (step D point 5's test
+                // measured this), so the ask needs a known, non-zero pace before, as before.
                 let (deg, mm) = self.pace(pivot);
                 let moving_before = self.joint.step.is_some() && (deg > 0.0 || mm > 0.0);
-                if moving_before {
-                    let led = self.expected_pose(pivot).map(|e| e.pose).or(self.joint.last.map(|(_, last)| last));
-                    if let Some(led) = led.filter(|_| on || support as f32 >= cfg.strong_share * rows.obs.len() as f32) {
-                        let moved: Vec<f32> = rows.obs.iter().filter_map(|o| o.sensor).map(|p| pose.transform_point3(p).distance(led.transform_point3(p))).collect();
-                        let mm = moved.iter().sum::<f32>() / moved.len().max(1) as f32;
-                        // (Less than any print repeats at is a jerk of a slow turn.)
-                        self.joint.repeat_mm = self.joint.repeat_mm.into_iter().chain((mm >= LEAST_REPEAT_MM).then_some(mm)).reduce(f32::min);
-                    }
-                }
-                // Ask for the two-place test when the motion before is known and not zero.
                 if moving_before {
                     self.joint.repeat_probe = Some(pose);
                 }
@@ -1051,13 +1071,11 @@ impl Tracker {
             let (deg, mm) = self.pace(pivot);
             let (deg, mm) = reach(now - then, deg, mm);
             if apart(&before, &pose, pivot, deg, mm) {
-                // Cross-frame evidence, as before build point 2 (see `learn_repeat`): two frames
-                // that put the object where it cannot have come to since set the mark by
-                // themselves; the one-frame ask next to it stays.
-                let moved: Vec<f32> = rows.obs.iter().filter_map(|o| o.sensor).map(|p| pose.transform_point3(p).distance(before.transform_point3(p))).collect();
-                let mm = moved.iter().sum::<f32>() / moved.len().max(1) as f32;
-                self.joint.repeat_mm = self.joint.repeat_mm.into_iter().chain((mm >= LEAST_REPEAT_MM).then_some(mm)).reduce(f32::min);
-                // Ask for the two-place test when the motion before is known and not zero.
+                // Ask for the one-frame two-place test when the motion before is known and not
+                // zero. The mark itself is not set from two frames' puts (review findings 1-2:
+                // cross-frame evidence is also what a push by hand or a stall looks like, and
+                // the mark it sets never goes away); only [`Tracker::two_place_evidence`], run
+                // on ONE frame's matches by [`Tracker::update_repeat_mark`], sets it.
                 let (pace_deg, pace_mm) = self.pace(pivot);
                 if self.joint.step.is_some() && (pace_deg > 0.0 || pace_mm > 0.0) {
                     self.joint.repeat_probe = Some(pose);
@@ -1176,8 +1194,21 @@ impl Tracker {
     /// with each other are none, so `resumed` does not decide it; it is decided only when the
     /// surface holds all six directions and fits nowhere else (`surface_alone`). Otherwise the
     /// frame stays lost.
+    ///
+    /// Review finding 1 / brief point 1b: while a turntable pass is lost, a pose may be Decided
+    /// only when it is a turn about the platter axis measured before the loss
+    /// ([`Tracker::axis_allows`]); anything else is Dropped, never guessed.
     #[allow(clippy::too_many_arguments)]
     fn judge(&self, pose: &Transform, expected: Option<&Expected>, resumed: &[Expected], stopped: bool, alone: bool, surface_alone: bool, misfit_mm2: f64, pivot: Vec3, cfg: &JointColourConfig) -> (JointVerdict, bool) {
+        let (verdict, continues) = self.judge_inner(pose, expected, resumed, stopped, alone, surface_alone, misfit_mm2, pivot, cfg);
+        if verdict == JointVerdict::Decided && self.joint.lost && !self.axis_allows(pose, pivot) {
+            return (JointVerdict::Dropped, false);
+        }
+        (verdict, continues)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn judge_inner(&self, pose: &Transform, expected: Option<&Expected>, resumed: &[Expected], stopped: bool, alone: bool, surface_alone: bool, misfit_mm2: f64, pivot: Vec3, cfg: &JointColourConfig) -> (JointVerdict, bool) {
         // (A few matches can fit a pose some degrees off as well as the right one. The surface shows it, but noisy
         // depth looks the same: the next frame tells.)
         let fits = misfit_mm2 <= self.most_misfit(cfg).max(cfg.misfit_factor * cfg.sigma_geo_mm * cfg.sigma_geo_mm);
@@ -1266,6 +1297,119 @@ impl Tracker {
         let (deg, mm) = self.pace(pivot);
         let (deg, mm) = reach(ms, deg, mm);
         !apart(&last, pose, pivot, deg, mm)
+    }
+
+    /// The platter axis measured from the decided frames before the loss, with limits derived
+    /// from their scatter. Only on turntable passes ([`Tracker::set_turntable_turn_limit`];
+    /// handheld passes never get one) and only when enough turn was measured: with too little
+    /// turn before the loss there is no trustworthy axis and the rule does not fire (the
+    /// ordinary loss rules decide, as before). Each usable step's motion is a turn about the
+    /// axis; its screw axis (direction, point) is one noisy measurement of the line, and the
+    /// scatter of the measurements sets the limits ([`AXIS_SCATTER_K`], with floors).
+    fn measure_axis(&self) -> Option<TurnAxis> {
+        self.turn_history.as_ref()?;
+        let decided: Vec<(u64, Transform)> = self.joint.decided.iter().copied().collect();
+        let mut steps: Vec<(Vec3, Vec3, Transform)> = Vec::new();
+        for w in decided.windows(2) {
+            let ((t0, p0), (t1, p1)) = (w[0], w[1]);
+            if t1 <= t0 {
+                continue;
+            }
+            let d = compose(&p1, &p0.inverse());
+            let (deg, _) = pivot_diff(&d, &Transform::default(), Vec3::ZERO);
+            if deg < AXIS_MIN_STEP_DEG {
+                continue;
+            }
+            // The screw axis of the step: direction d and a point q on it
+            // (q = 1/2 (t - (d.t) d + cot(theta/2) (d x t))). Canonical sign first: w >= 0,
+            // so the angle is in [0, pi].
+            let mut rot = d.rotation.normalize();
+            if rot.w < 0.0 {
+                rot = -rot;
+            }
+            let (axis, angle) = rot.to_axis_angle();
+            if angle < 1e-6 {
+                continue;
+            }
+            let dir = axis.normalize();
+            let t = d.translation;
+            let dt = dir.dot(t);
+            let half = 0.5 * angle;
+            let cot = if half.sin().abs() > 1e-6 { half.cos() / half.sin() } else { 0.0 };
+            let q = 0.5 * ((t - dir * dt) + dir.cross(t) * cot);
+            steps.push((dir, q, d));
+        }
+        if steps.len() < AXIS_MIN_STEPS {
+            return None;
+        }
+        // The mean direction (sign-aligned) and the mean point perpendicular to it.
+        let first = steps[0].0;
+        let mut sum = Vec3::ZERO;
+        for (dir, _, _) in &steps {
+            sum += if dir.dot(first) >= 0.0 { *dir } else { -*dir };
+        }
+        let dir = sum.normalize();
+        let mut point = Vec3::ZERO;
+        for (_, q, _) in &steps {
+            point += *q - dir * q.dot(dir);
+        }
+        point /= steps.len() as f32;
+        // The scatter of the measurements about the fitted line, in the two quantities the
+        // check uses: the tilt of a step's axis and the residual of its translation against a
+        // turn about the line.
+        let mut tilt = 0.0f32;
+        let mut mm = 0.0f32;
+        for (d, _, step) in &steps {
+            let cos = d.dot(dir).abs().min(1.0);
+            tilt = tilt.max(cos.acos().to_degrees());
+            let expected = point - step.rotation.normalize() * point;
+            mm = mm.max((step.translation - expected).length());
+        }
+        Some(TurnAxis {
+            dir,
+            point,
+            tilt_deg: AXIS_TILT_FLOOR_DEG.max(AXIS_SCATTER_K * tilt),
+            mm: AXIS_MM_FLOOR.max(AXIS_SCATTER_K * mm),
+        })
+    }
+
+    /// Review finding 1 / brief point 1b: while a turntable pass is lost, a pose may be Decided
+    /// only when it is a turn about the platter axis measured before the loss. The motion from
+    /// the last decided pose to `pose` must turn about that line: its rotation axis within
+    /// `tilt_deg` of the measured direction, and its translation within `mm` of what a turn
+    /// about the line gives (the whole residual, so a slide along the axis - one repeat off on
+    /// a thread that runs along it - is refused too). A pose that did not move (within the
+    /// usual same-pose limits) is a turn by zero and passes. Without a measured axis (handheld
+    /// passes, too little turn before the loss, a Continue that cleared the history) the rule
+    /// does not fire. A moved scanner is not a turn about the platter axis, so its poses are
+    /// refused and the frames dropped, never guessed; the way back is Stop and Continue Pass,
+    /// which clears the history and with it the axis.
+    fn axis_allows(&self, pose: &Transform, pivot: Vec3) -> bool {
+        let Some(axis) = &self.joint.axis else { return true };
+        let Some((_, last)) = self.joint.last else { return true };
+        let cfg = &self.config.joint_colour;
+        let d = compose(pose, &last.inverse());
+        let (deg, mm) = pivot_diff(&d, &Transform::default(), pivot);
+        if deg <= cfg.same_deg && mm <= cfg.same_mm {
+            return true;
+        }
+        let angle = d.rotation.angle_between(Quat::IDENTITY);
+        if angle < 1e-5 {
+            // A pure translation beyond the same-pose limits is not a turn about the axis.
+            return false;
+        }
+        // Canonical sign (w >= 0), so the axis belongs to the angle in [0, pi].
+        let mut rot = d.rotation.normalize();
+        if rot.w < 0.0 {
+            rot = -rot;
+        }
+        let (dir, _) = rot.to_axis_angle();
+        let cos = dir.normalize().dot(axis.dir).abs().min(1.0);
+        if cos.acos().to_degrees() > axis.tilt_deg {
+            return false;
+        }
+        let expected = axis.point - rot * axis.point;
+        (d.translation - expected).length() <= axis.mm
     }
 
     /// The misfit of a frame that fits as well as usual: before that is known no worse than the noise the
@@ -1370,6 +1514,15 @@ impl Tracker {
             Some((compose(&p.pose, &last.inverse()), ms))
         });
         self.joint.last = now.map(|ms| (ms, p.pose));
+        // The decided poses feed the platter-axis measurement of the next loss
+        // ([`Tracker::measure_axis`]); the loss is over, so the frozen axis is dropped.
+        if let Some(ms) = now {
+            if self.joint.decided.len() == AXIS_HISTORY {
+                self.joint.decided.pop_front();
+            }
+            self.joint.decided.push_back((ms, p.pose));
+        }
+        self.joint.axis = None;
         self.joint.seen = p.seen;
         (self.joint.followed, self.joint.lost, self.joint.tentative, self.joint.turning) = (0, false, None, false);
     }
@@ -1378,7 +1531,8 @@ impl Tracker {
     /// measured motion starts from it.
     pub(crate) fn start_joint_history(&mut self, pose: Transform) {
         self.last_fit.verdict = self.joint_colour.then_some(JointVerdict::Decided);
-        self.joint = JointHistory { last: self.frame_time_ms.map(|ms| (ms, pose)), ..JointHistory::default() };
+        let decided = self.frame_time_ms.map(|ms| (ms, pose)).into_iter().collect();
+        self.joint = JointHistory { last: self.frame_time_ms.map(|ms| (ms, pose)), decided, ..JointHistory::default() };
     }
 }
 
@@ -1396,6 +1550,25 @@ const QUARTER_TURN_DEG: f32 = 90.0;
 /// See [`Tracker::majority`].
 const MAJORITY: f32 = 0.7;
 const MANY: f32 = 48.0;
+
+/// Review finding 1 / brief point 1b: while a turntable pass is lost, a pose may be Decided only
+/// when it is a turn about the platter axis measured from the decided frames BEFORE the loss
+/// ([`Tracker::measure_axis`], checked by [`Tracker::axis_allows`]). A step turns at least this
+/// much to count towards the measurement (below it the screw point is all noise), and at least
+/// this many steps are needed: several trusted frames, not one.
+const AXIS_MIN_STEP_DEG: f32 = 2.0;
+const AXIS_MIN_STEPS: usize = 2;
+/// Decided poses kept for the axis measurement.
+const AXIS_HISTORY: usize = 16;
+/// The limits of the axis check: the measured scatter of the pre-loss steps times this factor,
+/// with floors below. Measured on the simulator scenes (cg_probe CSV dumps, see
+/// docs/reports/2026-12-26-joint-fixes.md): the pre-loss steps scatter at most ~0.1 deg and
+/// ~0.5 mm about their axis, a legitimate recovery pose lies at most ~0.5 deg and ~0.5 mm off
+/// it, and a pose one print repeat off lies ~60 mm off it. The floors cover the candidate
+/// pose's own noise with about 4x margin; the scatter term adapts the limits to noisier data.
+const AXIS_SCATTER_K: f32 = 8.0;
+const AXIS_TILT_FLOOR_DEG: f32 = 2.0;
+const AXIS_MM_FLOOR: f32 = 3.0;
 
 /// How much further the visibility conflict may go for a pose that many matches hold. (Desk that got into
 /// the model turns with it and hides more and more.)
@@ -1614,10 +1787,12 @@ mod tests {
         }
     }
 
-    /// A pose out of reach of the last decided frame that all matches agree on sets the repeat mark
-    /// from the cross-frame evidence (restored after the step-D baseline measured the regression)
-    /// and asks for the one-frame two-place test ([`Tracker::two_place_evidence`], build point 2,
-    /// kept) — but not when it only goes on from a tentative pose that was within reach.
+    /// A pose out of reach of the last decided frame that all matches agree on asks for the
+    /// one-frame two-place test ([`Tracker::two_place_evidence`], build point 2) — but sets no
+    /// mark by itself (review findings 1-2: cross-frame evidence is also what a push by hand or
+    /// a stall looks like, and the mark it set never went away; only ONE frame's matches may set
+    /// it, in [`Tracker::update_repeat_mark`]). Nor is the test asked when the pose only goes on
+    /// from a tentative one that was within reach.
     #[test]
     fn what_goes_on_from_a_tentative_pose_is_no_repeating_print() {
         let mut t = tracker();
@@ -1630,8 +1805,8 @@ mod tests {
             (t.joint.repeat_mm, t.joint.repeat_probe)
         };
         let (mark, probe) = repeat(tracker());
-        assert!(mark.is_some(), "the cross-frame evidence sets the mark");
-        assert!(probe.is_some(), "the one-frame test is asked next to it");
+        assert_eq!(mark, None, "cross-frame evidence sets no mark: only one frame's matches may");
+        assert!(probe.is_some(), "the one-frame test is asked for");
         t.conclude((JointVerdict::Tentative, false), true, false, turned(5.0 + step), 0.01, None);
         t.joint_accepted();
         assert_eq!(repeat(t), (None, None));
@@ -1658,9 +1833,9 @@ mod tests {
     }
 
     /// While the pass is lost the matches put the object where it cannot have come to since the frame before:
-    /// that sets the repeat mark from the cross-frame evidence (restored after the step-D baseline
-    /// measured that without it a wrong repeat is fused on return) and asks for the one-frame
-    /// two-place test ([`Tracker::two_place_evidence`], build point 2, kept). Then a pose the
+    /// that asks for the one-frame two-place test ([`Tracker::two_place_evidence`], build point 2)
+    /// but sets no mark by itself (review findings 1-2, as in
+    /// [`what_goes_on_from_a_tentative_pose_is_no_repeating_print`]). Then a pose the
     /// surface alone could hold (a box looks the same from four sides) is only believed around
     /// where the motion leads, once the mark is set.
     #[test]
@@ -1682,12 +1857,12 @@ mod tests {
             t
         };
         let t = put([(5_000, 60.0, 30), (5_100, 150.0, 30)], true);
-        assert!(t.joint.repeat_mm.is_some(), "the cross-frame evidence sets the mark");
-        assert!(t.joint.repeat_probe.is_some(), "the one-frame test is asked next to it");
-        // Too few matches, a turn that goes on, a pass that is not lost.
-        assert_eq!(put([(5_000, 60.0, 30), (5_100, 150.0, 20)], true).joint.repeat_mm, None);
-        assert_eq!(put([(5_000, 60.0, 30), (5_100, 65.0, 30)], true).joint.repeat_mm, None);
-        assert_eq!(put([(5_000, 60.0, 30), (5_100, 150.0, 30)], false).joint.repeat_mm, None);
+        assert_eq!(t.joint.repeat_mm, None, "two frames' puts set no mark: only one frame's matches may");
+        assert!(t.joint.repeat_probe.is_some(), "the one-frame test is asked for");
+        // Too few matches, a turn that goes on, a pass that is not lost: not even the ask.
+        assert_eq!(put([(5_000, 60.0, 30), (5_100, 150.0, 20)], true).joint.repeat_probe, None);
+        assert_eq!(put([(5_000, 60.0, 30), (5_100, 65.0, 30)], true).joint.repeat_probe, None);
+        assert_eq!(put([(5_000, 60.0, 30), (5_100, 150.0, 30)], false).joint.repeat_probe, None);
 
         // The astray check needs where the motion leads: a decided pair like `tracker()` sets up
         // (5 degrees a frame), not the step the ask needed above.
@@ -1702,6 +1877,131 @@ mod tests {
         assert!(t.astray(&turned(150.0), &rows, led.as_ref(), Vec3::ZERO));
         assert!(!t.astray(&led.expect("a motion").pose, &rows, led.as_ref(), Vec3::ZERO));
         assert!(t.astray(&turned(10.0), &rows, None, Vec3::ZERO));
+    }
+
+    /// A turntable pass whose decided frames turned `degs` about Z through the origin, one frame
+    /// 100 ms apart (the helper of `tracker_at`, with the turntable flag on).
+    fn turntable(degs: &[f32]) -> Tracker {
+        let mut t = Tracker::default();
+        t.set_joint_colour(true);
+        t.set_turntable_turn_limit(true);
+        for (k, deg) in degs.iter().enumerate() {
+            t.frame_time_ms = Some(100 * k as u64);
+            assert!(t.conclude((JointVerdict::Decided, false), true, false, turned(*deg), 0.01, None));
+            t.joint_accepted();
+        }
+        t.frame_time_ms = Some(100 * degs.len() as u64);
+        t
+    }
+
+    /// Brief point 1b / review finding 1: while a turntable pass is lost a pose may be Decided
+    /// only as a turn about the platter axis measured from the decided frames BEFORE the loss.
+    /// The axis comes from several steps (here three of 5 degrees), not one; a turn that goes on
+    /// passes, one print repeat off (0.4 deg and 60 mm, as measured on the H_7 repeat=4 scene),
+    /// a pure translation and a turn about another axis are refused.
+    #[test]
+    fn while_lost_only_a_turn_about_the_measured_axis_is_decided() {
+        let mut t = turntable(&[0.0, 5.0, 10.0, 15.0]);
+        t.joint_lost();
+        let axis = t.joint.axis.expect("three 5-degree steps measure an axis");
+        assert!((axis.dir.z.abs() - 1.0).abs() < 1e-3, "the axis is Z, got {:?}", axis.dir);
+        assert!(axis.tilt_deg >= AXIS_TILT_FLOOR_DEG && axis.mm >= AXIS_MM_FLOOR);
+        let last = turned(15.0);
+        assert!(t.axis_allows(&turned(20.0), Vec3::ZERO), "a turn that goes on about the axis");
+        assert!(t.axis_allows(&last, Vec3::ZERO), "standing still is a turn by zero");
+        // One print repeat off: a small turn and 60 mm sideways (the review's finding 1 pose).
+        let repeat_off = Transform::from_rotation_translation(Quat::from_rotation_z(15.4f32.to_radians()), Vec3::new(60.0, 0.0, 0.0));
+        assert!(!t.axis_allows(&repeat_off, Vec3::ZERO), "one repeat off is not a turn about the axis");
+        // A moved scanner: a translation no turn about the platter axis gives.
+        let moved = Transform::from_rotation_translation(last.rotation, Vec3::new(0.0, 0.0, 25.0));
+        assert!(!t.axis_allows(&moved, Vec3::ZERO), "a moved scanner is refused, never guessed");
+        // A turn about another axis.
+        let tilted = compose(&Transform::from_rotation_translation(Quat::from_rotation_x(10f32.to_radians()), Vec3::ZERO), &last);
+        assert!(!t.axis_allows(&tilted, Vec3::ZERO));
+        // The gate sits in `judge`: without it the surface alone would decide the wrong pose
+        // (the review's finding 1: one repeat off fused); with it the pose is Dropped, and a
+        // pose that is a turn about the axis keeps its Decided verdict.
+        let cfg = t.config.joint_colour.clone();
+        let (old, _) = t.judge_inner(&repeat_off, None, &[], false, true, true, 0.0, Vec3::ZERO, &cfg);
+        assert_eq!(old, JointVerdict::Decided, "without the axis rule the wrong pose is decided");
+        let (now, _) = t.judge(&repeat_off, None, &[], false, true, true, 0.0, Vec3::ZERO, &cfg);
+        assert_eq!(now, JointVerdict::Dropped, "with the axis rule it is dropped, never fused");
+        let path = [Expected { pose: turned(20.0), near: (5.0, 5.0), wide: false }];
+        let (verdict, continues) = t.judge(&turned(20.0), None, &path, false, true, true, 0.0, Vec3::ZERO, &cfg);
+        assert_eq!((verdict, continues), (JointVerdict::Decided, true), "a turn about the axis keeps its verdict");
+    }
+
+    /// Brief point 1b: when there is no trustworthy axis the rule does not fire. Too little turn
+    /// before the loss (steps under 2 degrees, or fewer than two steps) measures none; handheld
+    /// passes never get one, however much they turned; a Continue clears the history and with it
+    /// the axis (the way back after the scanner was moved).
+    #[test]
+    fn no_trustworthy_axis_means_the_rule_does_not_fire() {
+        // Steps under the minimum angle.
+        let mut slow = turntable(&[0.0, 1.0, 2.0, 3.0]);
+        slow.joint_lost();
+        assert!(slow.joint.axis.is_none(), "1-degree steps measure no axis");
+        assert!(slow.axis_allows(&turned(90.0), Vec3::ZERO), "without an axis the rule does not fire");
+        // Only one usable step: the review measured the axis from one step; several are required.
+        let mut one = turntable(&[0.0, 5.0]);
+        one.joint_lost();
+        assert!(one.joint.axis.is_none(), "one step is not several trusted frames");
+        // Handheld: no turntable flag, no axis, whatever the decided frames did.
+        let mut hand = Tracker::default();
+        hand.set_joint_colour(true);
+        for k in 0..4 {
+            hand.frame_time_ms = Some(100 * k);
+            assert!(hand.conclude((JointVerdict::Decided, false), true, false, turned(5.0 * k as f32), 0.01, None));
+            hand.joint_accepted();
+        }
+        hand.frame_time_ms = Some(400);
+        hand.joint_lost();
+        assert!(hand.joint.axis.is_none(), "handheld passes never get an axis");
+        assert!(hand.axis_allows(&turned(90.0), Vec3::ZERO));
+        // A Continue clears the decided poses and the frozen axis.
+        let mut cont = turntable(&[0.0, 5.0, 10.0, 15.0]);
+        cont.joint_lost();
+        assert!(cont.joint.axis.is_some());
+        cont.clear_joint_history();
+        assert!(cont.joint.axis.is_none() && cont.joint.decided.is_empty());
+        assert!(cont.axis_allows(&turned(90.0), Vec3::ZERO));
+    }
+
+    /// Brief point 1b: the limits of the axis check come from the measured scatter of the
+    /// pre-loss steps (times [`AXIS_SCATTER_K`], with floors). Clean turns sit at the floors; a
+    /// wobbly platter raises them, so a legitimate recovery is not refused for the platter's own
+    /// noise — and a tilt the clean limits refuse can pass the wobbly ones.
+    #[test]
+    fn the_axis_limits_come_from_the_measured_scatter() {
+        let clean = turntable(&[0.0, 5.0, 10.0, 15.0]);
+        // The same turn with the platter wobbling: each frame tilts about X by +-1.5 degrees and
+        // shifts 0.5 mm, so the steps' screw axes scatter.
+        let mut wobbly = Tracker::default();
+        wobbly.set_joint_colour(true);
+        wobbly.set_turntable_turn_limit(true);
+        for k in 0..4u64 {
+            let tilt = if k % 2 == 0 { 1.5f32 } else { -1.5 };
+            let pose = Transform::from_rotation_translation(
+                Quat::from_rotation_z((5.0 * k as f32).to_radians()) * Quat::from_rotation_x(tilt.to_radians()),
+                Vec3::new(0.5 * (k % 2) as f32, 0.0, 0.0),
+            );
+            wobbly.frame_time_ms = Some(100 * k);
+            assert!(wobbly.conclude((JointVerdict::Decided, false), true, false, pose, 0.01, None));
+            wobbly.joint_accepted();
+        }
+        wobbly.frame_time_ms = Some(400);
+        let (mut clean, mut wobbly) = (clean, wobbly);
+        clean.joint_lost();
+        wobbly.joint_lost();
+        let (c, w) = (clean.joint.axis.expect("clean axis"), wobbly.joint.axis.expect("wobbly axis"));
+        assert!((c.tilt_deg - AXIS_TILT_FLOOR_DEG).abs() < 1e-3 && (c.mm - AXIS_MM_FLOOR).abs() < 1e-3, "clean turns sit at the floors: {} deg, {} mm", c.tilt_deg, c.mm);
+        assert!(w.tilt_deg > c.tilt_deg && w.mm > c.mm, "the scatter raises the limits: {} deg / {} mm against {} / {}", w.tilt_deg, w.mm, c.tilt_deg, c.mm);
+        // A recovery tilted 5 degrees off the axis: refused by the clean limits, allowed by the
+        // wobbly ones (its translation still matches a turn about the line).
+        let last = turned(15.0);
+        let recovery = compose(&Transform::from_rotation_translation(Quat::from_rotation_x(5f32.to_radians()), Vec3::ZERO), &last);
+        assert!(!clean.axis_allows(&recovery, Vec3::ZERO));
+        assert!(wobbly.axis_allows(&recovery, Vec3::ZERO));
     }
 
     /// The one-frame two-place test itself (build point 2): the moved matches of ONE frame must

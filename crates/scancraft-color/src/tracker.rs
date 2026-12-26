@@ -714,17 +714,20 @@ impl ColorTracker {
         self.proposal = pose;
         self.moving = self.config.robust_solve.then(|| self.moving_pose(&corrs, &camera, pose.as_ref())).flatten();
         if self.config.refine_matches {
-            // Cross-frame evidence, as before build point 2 (restored after the step-D baseline
-            // measured the regression): after frames that could not be placed, the matches put
-            // this one at `pose` while the motion before put it at `led`, somewhere else, and its
-            // features find partners about there too — the print repeats itself. Measured on the
-            // review rows: without this path the mark stays unset after a cover and the wrong
-            // repeat is fused on return. The one-frame test next to it stays.
-            let object = self.led.take().zip(self.moving.or(pose));
-            if let Some((led, pose)) = object.filter(|_| self.repeat_seen.is_none()) {
+            // Review findings 1-2: the mark that a print repeats itself is set ONLY by
+            // one-frame evidence — the keyframes' own self-test ([`repeat_distance`], read
+            // through [`Self::repeat_mm`]) and this frame's two-place test ([`Self::two_places`]).
+            // "Not where the motion before led" is not evidence: a push by hand or a stall
+            // looks exactly like that, and a mark set from it never goes away (measured: a
+            // quick movement, a 7-frame cover and a 3 s stall each lost the pass to the end
+            // under a falsely set mark). The led pose stays a candidate *place* for the
+            // one-frame test, never a setter by itself.
+            let found = self.moving.or(pose);
+            let led = self.led.take();
+            if self.repeat_seen.is_none() && found.is_some() {
                 // (What the keyframes matched in one frame after the loss show holds for the ones after it, whichever
                 // keyframes those match.)
-                self.repeat_seen = self.repeat_mm().or_else(|| self.repeat_near(&obs, &camera, &led, &pose, require_depth));
+                self.repeat_seen = self.repeat_mm();
             }
             // Build point 2 of the colour-s2 frame-time brief, kept: direct evidence in ONE
             // frame — the moved matches support two poses at least REPEAT_MM apart
@@ -734,10 +737,8 @@ impl ColorTracker {
             // comparison on the true repeating prints: with the drop kept the scenes still fused
             // wrong, with it off they fuse 0 wrong, identical to before point 2); once set, the
             // mark stays for the session.
-            let found = self.moving.or(pose);
-            let asked = self.led.is_some() || self.repeat_seen.is_some();
+            let asked = led.is_some() || self.repeat_seen.is_some();
             if let (Some(found), true) = (found, asked) {
-                let led = self.led.take();
                 match self.two_places(&obs, &camera, &best, &found, led.as_ref(), require_depth) {
                     Some(mm) => {
                         self.repeat_seen = Some(self.repeat_seen.map_or(mm, |old: f32| old.min(mm)));
@@ -746,6 +747,8 @@ impl ColorTracker {
                         self.led = led;
                     }
                 }
+            } else {
+                self.led = led;
             }
         }
         self.pending = Some(obs);
@@ -769,44 +772,6 @@ impl ColorTracker {
         }
         let (x, y) = camera.undistort((px.x - k.cx) / k.fx, (px.y - k.cy) / k.fy);
         Corr { norm: Vec2::new(x, y), sensor: obs.points[qi], world: kf.world[ti], keyframe: kf.id, moved_px, searched }
-    }
-
-    /// Direct evidence in ONE frame that the print repeats (build point 2 of the colour-s2
-    /// After frames that could not be placed the matches put this one at `pose`, the motion before at `led`,
-    /// somewhere else. When its features find partners about there too and many of those agree, the print repeats
-    /// itself: how far apart, mm. (On an ordinary print hardly a third of them agree by chance.)
-    /// Restored next to [`Self::two_places`] after the step-D baseline measured that without it
-    /// the mark stays unset after a cover and a wrong repeat is fused on return.
-    fn repeat_near(&self, obs: &Observation, camera: &ColorCamera, led: &Transform, pose: &Transform, require_depth: bool) -> Option<f32> {
-        let points: Vec<Vec3> = obs.points.iter().flatten().copied().collect();
-        let mean = |of: &dyn Fn(Vec3) -> f32| points.iter().map(|p| of(*p)).sum::<f32>() / points.len().max(1) as f32;
-        let apart = |other: &Transform| mean(&|p| pose.transform_point3(p).distance(other.transform_point3(p)));
-        if apart(led) < REPEAT_MM {
-            return None;
-        }
-        let axis = self.turn_axis();
-        // The turn may have been faster or slower than that.
-        REPEAT_NEAR_MM.iter().find_map(|&mm| {
-            let start = match axis {
-                Some((axis, at)) => {
-                    let arm = mean(&|p| axis.cross(led.transform_point3(p) - at).length());
-                    let turn = Quat::from_axis_angle(axis, mm / arm.max(10.0));
-                    Transform::from_rotation_translation(turn * led.rotation, at + turn * (led.translation - at))
-                }
-                None if mm == 0.0 => *led,
-                None => return None,
-            };
-            let found = self.guided(obs, camera, &start, &vec![false; obs.features.len()], require_depth);
-            // (The still desk fits a pose of its own.)
-            let corrs: Vec<Corr> = found.into_iter().map(|(qi, _, ti, ki)| self.corr(obs, camera, (qi, ti, ki), true)).filter(|c| c.moved_px >= scancraft_slam::STILL_PX).collect();
-            let least = REPEAT_LEAST.max((REPEAT_SHARE * corrs.len() as f32) as usize);
-            if corrs.len() < least {
-                return None;
-            }
-            let pairs: Vec<(Vec3, Vec3)> = corrs.iter().filter_map(|c| c.sensor.map(|s| (s, c.world))).collect();
-            let there = solve_robust(&corrs, &pairs, camera, self.config.ransac_iterations, self.config.inlier_px / camera.intrinsics.fx)?;
-            Some(apart(&there)).filter(|mm| *mm >= REPEAT_MM && self.explained(&corrs, camera, &there) >= least)
-        })
     }
 
     /// frame-time brief): the moved matches support two poses at least `REPEAT_MM` apart — well
@@ -1486,9 +1451,11 @@ mod tests {
     }
 
     /// After a loss the matches put the frame somewhere else than the motion before: when they fit there as
-    /// well, the print repeats itself, and nothing says which of the two is right. Build point 2:
-    /// the mark is set only by the one-frame two-place test ([`ColorTracker::two_places`]).
-    #[test]
+    /// well, the print repeats itself, and nothing says which of the two is right. Review findings 1-2:
+    /// the mark is set only by the one-frame two-place test ([`ColorTracker::two_places`]) and the
+    /// keyframes' self-test — never by where the motion before led (a push by hand or a stall looks
+    /// the same, and the mark it set never went away). The led pose is a candidate place for the
+    /// one-frame test, not a setter.
     #[test]
     fn a_print_that_also_fits_where_the_motion_leads_repeats_itself() {
         let cam = camera();
@@ -1501,24 +1468,8 @@ mod tests {
         for (i, v) in repeating.data.iter_mut().enumerate() {
             *v = ordinary.data[i / 900 * 900 + i % 900 % 96];
         }
-        // The restored cross-frame path ([`ColorTracker::repeat_near`]): after a loss the
-        // features find partners about where the motion before puts the frame too.
-        let near = |texture: &crate::Gray, led: f32| {
-            let mut tracker = ColorTracker::new(config.clone());
-            let (c, d) = render_plane(&along(0.0), texture, &cam);
-            tracker.estimate(&c, Some(&d), &along(0.0));
-            tracker.accept_joint(&along(0.0));
-            let (c, d) = render_plane(&along(4.0), texture, &cam);
-            let obs = tracker.observe(&c, &cam, Some(&d), false);
-            tracker.repeat_near(&obs, &cam, &along(led), &along(4.0), false)
-        };
-        let mm = near(&repeating, 29.0).expect("the print fits 24 mm further as well");
-        assert!((mm - 24.0).abs() < 1.0, "{mm} mm");
-        assert_eq!(near(&ordinary, 29.0), None);
-        // The same pose, a little off, is no other one.
-        assert_eq!(near(&ordinary, 5.0), None);
-        assert_eq!(near(&repeating, 5.0), None);
-        // The one-frame test of build point 2 ([`ColorTracker::two_places`]), kept next to it.
+        // The one-frame test of build point 2 ([`ColorTracker::two_places`]), with the led pose
+        // (where the motion before a loss puts the frame) as the candidate other place.
         let seen = |texture: &crate::Gray, led_off: f32| {
             let mut tracker = ColorTracker::new(config.clone());
             let (c, d) = render_plane(&along(0.0), texture, &cam);
