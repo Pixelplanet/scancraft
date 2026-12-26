@@ -1137,3 +1137,101 @@ fn pictures_on_a_track_again_pass_move_with_their_frames() {
         "pictures standing at their own frames' places were verified: {verified}"
     );
 }
+
+// ---------------------------------------------------------------------- round 2, finding 2
+
+/// Offsets every log row's stored-frame id, reproducing a live run whose frame ids diverge from
+/// a fresh run's: real live tracking loses and relocalises frames, so its ids drift from a later
+/// run's; the simulator's live and replay runs store the same frames in the same order, so their
+/// ids would align and the divergence would not show.
+fn offset_log_keyframe_ids(app: &mut ScanCraftApp, id: u32, by: u64) {
+    let Some(c) = pass(app, id).meta.capture.clone() else {
+        return;
+    };
+    let mut log = c.lock().unwrap();
+    for row in log.rows.iter_mut() {
+        if let Some(kf) = row.keyframe {
+            row.keyframe = Some(kf + by);
+        }
+    }
+}
+
+/// Track Again → Check Pass → Track Again keeps the frame link (round 2, finding 2). Track
+/// Again gives the pass the new run's frame ids but keeps the live log; once Check Pass has run
+/// (Use the Result), the next Track Again looks up the poses the pass holds now **by the log's
+/// frame ids** — on `b5023ac0` those are the live ids, not the pass's, so the lookups miss (or
+/// hit a wrong frame) and the link is lost ("only 3 of 35 frames have a place in both"). Now the
+/// run's own rows, kept with the pass (`TrackedAgain::row_frames`), translate the log's rows to
+/// the ids the pass holds, at both boundaries that read them (the check's input and the link).
+#[test]
+fn track_again_after_a_check_on_a_tracked_again_pass_keeps_the_link() {
+    let dir = temp_dir("check-fix-ta2");
+    let motion = motion();
+    let mut app = recording_app_motion(&dir, motion);
+    let config = plain(TrackingMode::Feature, TurntableMode::HandheldFreeform, false);
+    let id = capture_pass(&mut app, config, 70);
+    // Track Again replaces the pass: the new run's frames (their own id space), the live log kept.
+    app.open_track_again(id);
+    assert!(app.track_again.is_some(), "{}", app.status);
+    app.run_track_again();
+    wait_for_jobs(&mut app, JOB);
+    assert!(app.track_again_waits(), "{}", app.status);
+    app.replace_with_tracked();
+    assert!(
+        pass(&app, id).meta.tracked_again.is_some(),
+        "the pass was tracked again: {}",
+        app.status
+    );
+    // The live log's ids are not the pass's any more (see offset_log_keyframe_ids).
+    offset_log_keyframe_ids(&mut app, id, 5000);
+    // A fault, then Check Pass and Use the Result: the pass holds its frames at new poses and
+    // remembers the check.
+    let data = keyframe_data(&app, id);
+    let n = data.len();
+    let turned: HashSet<u64> = data[n * 2 / 3..].iter().map(|d| d.id).collect();
+    turn_frames_and_pictures_by_pose(&mut app, id, &turned, 6.0);
+    run_check(&mut app, id);
+    assert!(
+        proposal(&app).outcome.changed(),
+        "the check found the fault: {}",
+        app.status
+    );
+    app.use_check_result();
+    assert!(
+        pass(&app, id).meta.pass_checked.is_some(),
+        "the pass remembers the check"
+    );
+    // Track Again again: the link must find the pass's present places.
+    app.open_track_again(id);
+    assert!(app.track_again.is_some(), "{}", app.status);
+    app.run_track_again();
+    wait_for_jobs(&mut app, JOB);
+    assert!(app.track_again_waits(), "{}", app.status);
+    let prop = app
+        .track_again
+        .as_ref()
+        .and_then(|c| c.proposal.as_ref())
+        .expect("a proposal");
+    let link = prop
+        .result
+        .link
+        .transform()
+        .expect("the new run has a place beside the pass");
+    let report = prop.result.link.report();
+    let mm = link.translation.length();
+    let deg = scancraft_align::rotation_angle(link.rotation, Quat::IDENTITY).to_degrees();
+    println!(
+        "the second Track Again link: {mm:.2} mm / {deg:.2} deg, share {:.2} of {} shared frames",
+        report.share(),
+        report.shared
+    );
+    assert!(
+        mm < 3.0 && deg < 3.0,
+        "the new run lands where the checked pass is: {mm} mm {deg} deg"
+    );
+    assert!(
+        report.share() > 0.5,
+        "the shared frames agree on the link: {:.2}",
+        report.share()
+    );
+}

@@ -863,8 +863,8 @@ pub struct TrackResult {
     pub sessions: u32,
     /// Why the old pass cannot be replaced by this (empty: it can).
     pub keep_only: Vec<String>,
-    /// The new run's own log, in its own frame.
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// The new run's own log, in its own frame: which stored frame each of its rows became
+    /// (kept with the pass as [`TrackedAgain::row_frames`], to translate the live log it keeps).
     pub rows: Vec<TrackRow>,
     /// The run's points before they were moved by the link.
     #[cfg(test)]
@@ -1032,7 +1032,27 @@ pub fn run(input: RunInput, progress: &Progress) -> Result<TrackResult, String> 
             report: LinkReport::default(),
         }
     } else {
-        frame_link(record, &log.rows, &kept, centre, on_map, &current_poses)
+        // The live log's rows name the live frames; a pass Track Again made holds the new run's
+        // (their own id space). Translate them to the ids the pass holds now, so the link's old
+        // side looks up the poses the pass holds by the right frame.
+        let translated: Vec<TrackRow>;
+        let old_rows = match meta.tracked_again.as_ref() {
+            Some(ta) => {
+                translated = log
+                    .rows
+                    .iter()
+                    .map(|row| {
+                        let keyframe = ta.row_keyframe(row);
+                        let mut row = row.clone();
+                        row.keyframe = keyframe;
+                        row
+                    })
+                    .collect();
+                &translated
+            }
+            None => &log.rows,
+        };
+        frame_link(record, old_rows, &kept, centre, on_map, &current_poses)
     };
     let (mut pictures, mut markers) = (r.pictures, r.markers);
     let mut tracker = r.tracker;
@@ -1216,6 +1236,14 @@ pub struct TrackedAgain {
     /// The alignment's quality (RMS mm, overlap) was measured on the surface before this one.
     /// No RMS: it was not measured.
     pub old_quality: Option<(Option<f32>, f32)>,
+    /// The new run's stored frames by (session, device time): the live log this pass keeps names
+    /// the live frames, whose ids are not this pass's any more (both count from 0). Empty in a
+    /// project saved before this was kept — then the log's ids are not trusted
+    /// ([`TrackedAgain::row_keyframe`]).
+    pub row_frames: Vec<(u32, u64, u64)>,
+    /// The latest device time the run's rows cover; a row after it was continued live after the
+    /// run and already names a current frame.
+    pub covered_until_ms: u64,
 }
 
 /// The part of an alignment's quality that tells whether it is still the one measured before (an RMS
@@ -1225,6 +1253,26 @@ pub fn quality_mark(q: &scancraft_align::Quality) -> (Option<f32>, f32) {
 }
 
 impl TrackedAgain {
+    /// The keyframe id a live-log row names for the pass as it is now. The pass keeps the live
+    /// log, but its frames are the new run's (their own id space, counting from 0 like the live
+    /// one's, so the ids collide without meaning the same frame): a row the run covered maps to
+    /// the frame the run stored for it (none: the run did not store that frame), a row after
+    /// `covered_until_ms` was continued live after the run and already names a current frame.
+    /// Without the map (a project saved before it was kept) the log's ids are not this pass's
+    /// and are not trusted: `None`.
+    pub fn row_keyframe(&self, row: &scancraft_io::capture::TrackRow) -> Option<u64> {
+        if self.row_frames.is_empty() && self.covered_until_ms == 0 {
+            return None;
+        }
+        if row.device_ms > self.covered_until_ms {
+            return row.keyframe;
+        }
+        self.row_frames
+            .iter()
+            .find(|&(s, ms, _)| *s == row.segment && *ms == row.device_ms)
+            .map(|&(_, _, kf)| kf)
+    }
+
     /// The pass's alignment quality is still the one measured on the old surface (a new alignment
     /// measures another).
     pub fn quality_is_old(&self, q: Option<scancraft_align::Quality>) -> bool {

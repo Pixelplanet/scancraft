@@ -739,6 +739,16 @@ pub(crate) fn fresh_mask(tracker: &scancraft_slam::Tracker, meta: &PassMeta) -> 
 fn note(r: &TrackResult, kept_markers: bool) -> TrackedAgain {
     let report = r.link.report();
     let build = crate::capture::app_build();
+    // The new run's stored frames by (session, device time), for translating the live log this
+    // pass keeps: its rows name the live frames, whose ids are not the new run's.
+    let ids: std::collections::HashSet<u64> = r.tracker.keyframes().iter().map(|k| k.id).collect();
+    let row_frames: Vec<(u32, u64, u64)> = r
+        .rows
+        .iter()
+        .filter_map(|row| row.keyframe.map(|kf| (row.segment, row.device_ms, kf)))
+        .filter(|&(_, _, kf)| ids.contains(&kf))
+        .collect();
+    let covered_until_ms = r.rows.iter().map(|row| row.device_ms).max().unwrap_or(0);
     TrackedAgain {
         date: scancraft_io::fsutil::format_utc(
             std::time::SystemTime::now()
@@ -766,6 +776,8 @@ fn note(r: &TrackResult, kept_markers: bool) -> TrackedAgain {
         uncovered: r.coverage.map(|c| c.share()),
         kept_markers,
         old_quality: None,
+        row_frames,
+        covered_until_ms,
     }
 }
 

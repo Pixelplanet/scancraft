@@ -206,7 +206,12 @@ impl ScanCraftApp {
                         session: r.segment,
                         number: r.frame,
                         device_ms: r.device_ms,
-                        keyframe: r.keyframe,
+                        // A pass Track Again made keeps the live log, whose frame ids name the
+                        // live frames: translate them to the ids the pass holds now.
+                        keyframe: match p.meta.tracked_again.as_ref() {
+                            Some(ta) => ta.row_keyframe(r),
+                            None => r.keyframe,
+                        },
                     })
                     .collect::<Vec<_>>()
             })
