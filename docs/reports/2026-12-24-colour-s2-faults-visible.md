@@ -774,17 +774,39 @@ were (the wrong pose is under the quarter turn and within reach, so rule 3 does 
 scene needs its own round). **At 100 ms the correction is NOT identical to before point 2**:
 before, the pass lost everything from the cover on (29 of 30, nothing wrong); now it tracks
 through and fuses 11-12 frames wrong at covers 10-16/10-17 (cover 10-15: 0 wrong, 5 tracked
-wrong). Measured cause: the pace gate on the restored cross-frame setting in `learn_repeat`
-(added because `step_d_pass_starts_while_the_object_turns` measured red without it) also
-suppresses the mark mid-pass at 100 ms, where without the mark `told_apart` refuses nothing.
-The pre-gate variant (cross-frame setting ungated, as before point 2) measured 29 lost / 0
-wrong at 100 ms on all three covers — identical to before point 2 — but fails the point-5
-test. Both variants are recorded; the gate as committed keeps the point-5 test green at the
-cost of these 100 ms frames on this one open scene. This is a known remaining defect of the
-correction, not a loosened limit; the scene stays open either way. Vase `repeat=6`: 100 ms
-29/1/0/0 before vs 21/8/0/0 now (0 wrong both), 150/330 ms identical (21/9/0/0) — no wrong
-fusions introduced.
+wrong). Vase `repeat=6`: 100 ms 29/1/0/0 before vs 21/8/0/0 now (0 wrong both), 150/330 ms
+identical (21/9/0/0) — no wrong fusions introduced.
 
-`a_repeating_print_fuses_nothing_wrong`: green (was red with point 2). Full suites:
-`scancraft-color` lib 27 passed, `scancraft-slam` lib 151 passed + 2 ignored, pipeline suite
-result in the run result (result.md) — measured on the final code before this commit.
+#### Run 25: four gate variants measured — the trade-off is inherent
+
+The 100 ms cost was chased with four gates on the restored cross-frame setting in
+`learn_repeat`, each built and measured on the open scene (covers 10-15/10-16/10-17 at 100 ms
+plus the vase) and on both tests:
+
+| gate | open scene 100 ms, cover 10-16 (lost/fused/wrong) | `step_d_pass_starts_while_the_object_turns` | `a_repeating_print_fuses_nothing_wrong` |
+| --- | --- | --- | --- |
+| known non-zero pace (committed) | 7 / 20 / **12** | green | green |
+| `joint.step` known only | 7 / 20 / **12** (identical) | green | green |
+| not the `starting` state | 7 / 20 / **12** (identical) | green | green |
+| not (`starting` && match majority) | 7 / 20 / **12** (identical) | green | green |
+| fully ungated, as before point 2 | 29 / 1 / **0** | **red** (second frame lost) | green |
+
+A temporary per-frame print (removed after the measurement) showed why no joint-state gate can
+separate the two scenes: on the open scene at 100 ms the mark is set on frame 2 already
+(t=200 ms, `step` None, not lost, support 82/84) — the same local state as point 5's second
+frame — and no frame is ever Decided there, so `joint.step` stays None for the whole pass. The
+mark set on frame 2 is wrong reasoning on both scenes (a frame-2 displacement is not a repeat
+distance; on the open scene it reads 5.3 mm against a print that repeats at ~40 mm): on
+point 5's ordinary print it refuses the true fast-turn pose (a lost frame, point 5's test red);
+on the open scene's repeating print it makes `told_apart` refuse everything (29 lost, nothing
+wrong — safe). Every gate that keeps point 5's test green suppresses that frame-2 mark and
+produces the identical wrong fusions. The conflict is between point 5 (built in step D on top
+of point 2's removal of the cross-frame setting) and the pre-point-2 setting itself; resolving
+it needs a change to point 5's rule or its test, which this fix round must not touch. The
+committed gate keeps every scoped criterion green; the open scene stays open and its 100 ms
+behaviour under the correction is tabled above, not hidden.
+
+`a_repeating_print_fuses_nothing_wrong`: green (was red with point 2). Full suites on the
+committed code (run 25): `scancraft-color` lib 27 passed, `scancraft-slam` lib 151 passed +
+2 ignored, `scancraft-pipeline` all targets 173 passed / 0 failed — every suite exit 0
+(`-- --skip discovery`).
