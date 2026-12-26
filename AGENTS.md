@@ -1048,3 +1048,26 @@ scan, save, exact replay); plug/unplug, a moving-scanner scan and the review fin
   fused, but 79-92 % of frames lost on passes that work today). Point 1 is partly open: a false lasting
   self-test mark on `H_-7_260_0.2_9_-40_0.3_2` costs right 34 -> 31 / lost 0 -> 9 with 0 wrong fused;
   the next fix needs transient-versus-durable evidence provenance, not a loosened threshold.
+- 2026-12-26 (agent pool, run 3, branch `agent/j-20261226-081311-2c53`) — **The eight points of the
+  run-2 review fixed commit by commit** (`cc7afd84` point 2 surface locks obey colour contradictions,
+  `13810507` point 3 uncalibrated RGB is absent, `e9afe47b` point 5 reopened passes restore
+  references, `c553cbff` point 6 bound disk picture restore, `e1ee5a23` point 7 count every lost
+  frame, `c7646531` point 1 a repeat lock needs independent rival evidence, `6209b74d` point 4
+  provisional vs durable repeat evidence, `bc87e47c` point 8 volume-wait export test; run-3 section
+  of `docs/reports/2026-12-26-joint-fixes.md`; `joint` stays off, off variant RESULT-identical to
+  run 2 on all 202 scenes). Final 202-scene matrix, both variants: off unchanged (2 109 fused /
+  1 790 wrong / 4 973 tracked wrong / 3 522 lost — the pre-existing forced-support wrong fusions);
+  joint w3 5 311 fused / **0 wrong** / 52 tracked wrong / 2 545 lost (run 2: 2 539; the +6 are three
+  `cont=13-20` scenes where the point-1 contest check refuses a lock on a revolved part — dropped,
+  never guessed; no scene gains wrong fused or loses right frames). Point 1's lock paths are fixed
+  (the review's Continue-jump scene 3 wrong -> 0, pass stays lost) but its uninterrupted-jump variant
+  still fuses wrong in BOTH variants (7 wrong on `+off=0`, off identical) — a pre-existing
+  shared-path fault on an invisible one-repeat jump, left open with numbers. Point 4 is partial: the
+  provisional/durable mark split with guarded disproof is in, but `H_-7_260_0.2_9_-40_0.3_2+cont=50-5`
+  is unchanged (`66 17 17 0 29 0 0`) because the continued frames never reach a lock path on that
+  revolved weak-texture vase. Time brief: cheap win `a777c6bb` fits each locate start once (every
+  lost frame 10-19 % cheaper on the point-1 Continue scene, both run orders, 0 of 404 matrix rows
+  changed); fit starts already run in parallel over a shared coarse pass, no change taken. Suites on
+  the final tree `a777c6bb`: slam lib 160 passed / 0 failed / 2 ignored, color lib 32 passed,
+  pipeline 186 passed / 0 failed / 62 ignored across all targets (all six review tests ok), app
+  check clean — all exit 0, `CARGO_INCREMENTAL=0 --release -j 4 -- --skip discovery`.
