@@ -13,13 +13,13 @@
 mod colour_metrics;
 
 use colour_metrics::{compose, compute, match_runs, object_errors, FrameRec, Metrics};
-use glam::Quat;
+use glam::{Quat, Vec3};
 use scancraft_core::Transform;
 use scancraft_color::{AcceptKind, ColorTrackCounters};
 use scancraft_driver::mock::{MockDevice, MockMotion, MockShape, TurnProfile, WeakTexture};
 use scancraft_driver::{LightSource, ScanConfig, TrackingMode, TurntableMode};
-use scancraft_pipeline::color::ColourEstimatorStats;
-use scancraft_pipeline::{pipeline_with, ColourGeometryOptions, DepthSource, FrameGeometry, PipelineOptions, TurntableState};
+use scancraft_pipeline::color::{ColourEstimatorStats, ColorPoseEstimator};
+use scancraft_pipeline::{pipeline_with, ColourGeometryOptions, DepthSource, FrameGeometry, PipelineOptions, PoseEstimator, TurntableRegion, TurntableState};
 use scancraft_slam::{JointColourConfig, JointVerdict, Tracker, TrackerConfig, TrackingState};
 use std::sync::Mutex;
 
@@ -125,6 +125,8 @@ struct SceneRun {
     metrics: Metrics,
     counters: Option<ColorTrackCounters>,
     stats: Option<ColourEstimatorStats>,
+    /// Actual colour references at the end of the pass, for hand-over fixtures.
+    colour_session: Option<scancraft_color::ColourSessionData>,
     /// Hash of the fused cloud's coordinates.
     cloud_bits: u64,
     points: [[f32; 3]; 8],
@@ -642,11 +644,12 @@ fn run_scene_from(spec: &SceneSpec, options: &PipelineOptions, at_truth: bool) -
     }
     let counters = pipeline.pose.as_ref().and_then(|p| p.colour_counters());
     let stats = pipeline.colour_estimator_stats();
+    let colour_session = pipeline.pose.as_ref().map(|p| p.export_colour_session());
     let metrics = compute(&recs);
     dump_frames(spec, options, &recs);
     let cloud_bits = hash_bits(tracker.fused_points().iter().flat_map(|p| p.position.map(f32::to_bits)));
     texture.extend(pipeline.rgb_keyframes().iter().map(|k| k.depth_frame_index));
-    SceneRun { recs, metrics, counters, stats, cloud_bits, points: vase_points(spec), texture }
+    SceneRun { recs, metrics, counters, stats, colour_session, cloud_bits, points: vase_points(spec), texture }
 }
 
 /// Appends the `k`-byte pixels of `data` as runs (count, pixel): halves the frames on disk.
@@ -2660,6 +2663,87 @@ fn step_d_pass_starts_while_the_object_turns() {
             // The second frame is placed (Tentative) and the third confirms it: both tracked.
             assert!(!run.recs[1].lost, "{full}: the second frame is lost");
             assert!(!run.recs[2].lost, "{full}: the third frame does not confirm the second");
+        }
+    }
+}
+
+/// Review finding 8: final lost counts did not prove that the volume wait exports colour.
+/// Establish real tracking references on a no-support pass, restore them into a fresh estimator,
+/// and prove one no-volume frame exports observations. On the next frame the volume appears with
+/// the pipeline's undecided-wait export flag on or off: only the enabled run may export fresh rows.
+#[test]
+fn review_volume_wait_exports_fresh_colour_constraints() {
+    let spec = scene_named("H_0.5_230_0.5_8_40_0.3_0", Some(12));
+    let established = run_scene(&spec, &joint());
+    let session = established
+        .colour_session
+        .expect("the no-support pass has a colour estimator");
+    assert!(
+        !session.keyframes.is_empty(),
+        "the fixture did not establish colour references"
+    );
+    let geometry = |frame: &scancraft_core::SensorFrame, depth_cropped: bool| {
+        let depth = frame.depth.clone().expect("the mock frame has depth");
+        let cloud = depth.to_point_cloud(spec.near, spec.far);
+        FrameGeometry { cloud, depth: Some(depth), depth_cropped }
+    };
+    for export_with_volume in [false, true] {
+        let mut estimator = ColorPoseEstimator::new(spec.near, spec.far);
+        estimator.restore_colour_session(session.clone());
+        estimator.set_joint_export(true);
+
+        let first = MockDevice::scan_frame(&spec.config, &spec.motion, 13);
+        let previous = session.keyframes.last().map_or_else(Transform::default, |k| k.pose);
+        estimator.estimate(&first, &geometry(&first, false), &previous);
+        let before = estimator.colour_constraints().map_or(0, |c| c.obs.len());
+        assert!(before > 0, "the established references exported no no-volume rows");
+
+        let second = MockDevice::scan_frame(&spec.config, &spec.motion, 14);
+        // Stay in the restored session's world frame. The slow scene's next step is inside the
+        // gate's documented first-step allowance; this fixture tests export, not gate limits.
+        let predicted = estimator
+            .colour_record()
+            .and_then(|r| r.pose)
+            .expect("the first restored frame has a pose in the session frame");
+        let previous = predicted;
+        let region = TurntableRegion {
+            normal: Vec3::Z,
+            offset: 0.0,
+            center: Vec3::ZERO,
+            radius_mm: 1000.0,
+            height_mm: 1000.0,
+            plane_margin_mm: 3.0,
+        };
+        estimator.set_turntable_volume(Some((region, predicted)));
+        estimator.set_joint_export_with_volume(export_with_volume);
+        // The depth source already applied the crop, so this fixture isolates export rather than
+        // testing the region mask or the turntable pose gate.
+        estimator.estimate(&second, &geometry(&second, true), &previous);
+        let after = estimator.colour_constraints().map_or(0, |c| c.obs.len());
+        let record = estimator.colour_record();
+        let pose = record.and_then(|r| r.pose);
+        let gate = pose.map(|pose| {
+            let step = compose(&pose, &previous.inverse());
+            let (axis, angle) = step.rotation.to_axis_angle();
+            (
+                pose.rotation.angle_between(predicted.rotation).to_degrees(),
+                (pose.translation - predicted.translation).length(),
+                angle.to_degrees(),
+                axis.dot(Vec3::Z).abs(),
+            )
+        });
+        println!(
+            "REVIEW_P8 export_with_volume={export_with_volume} references={} before={before} after={after} matches={} inliers={} withheld={} kind={:?} gate={gate:?}",
+            session.keyframes.len(),
+            record.map_or(0, |r| r.matches),
+            record.map_or(0, |r| r.inliers),
+            record.is_some_and(|r| r.withheld),
+            record.and_then(|r| r.kind)
+        );
+        if export_with_volume {
+            assert!(after > 0, "the undecided volume wait exported no fresh colour rows");
+        } else {
+            assert_eq!(after, 0, "the disabled control unexpectedly exported colour rows");
         }
     }
 }
