@@ -19,7 +19,7 @@ use crate::IoError;
 
 pub mod save;
 
-pub use save::{has_pending_save, inspect_save_folders_read_only, is_save_folder_name, save_set, settle_save_folders, ReadOnlySave, Settled};
+pub use save::{has_pending_save, inspect_save_folders_read_only, is_save_folder_name, save_record_may_exist, save_set, settle_save_folders, ReadOnlySave, Settled};
 
 /// Writes `bytes` to `<path>.tmp`, flushes it to disk and renames it over `path`. An interrupted
 /// or failed write leaves the previous `path` untouched (at worst a stray `.tmp` beside it).
@@ -50,6 +50,7 @@ thread_local! {
     static OP_COUNT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static FAIL_AFTER: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
     static BLOCKED: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+    static BLOCKED_REMOVAL: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
     static WRITTEN: std::cell::RefCell<Vec<(PathBuf, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
@@ -365,6 +366,9 @@ pub fn own_save_path(rel: &str) -> bool {
 /// `fs::remove_file`, retried for a moment on Windows when another program briefly holds the
 /// file open (the same errors [`rename_replace`] waits on).
 pub(crate) fn remove_waiting(path: &Path) -> io::Result<()> {
+    if BLOCKED_REMOVAL.with(|b| b.borrow().as_deref() == Some(path)) {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "used by another program (test)"));
+    }
     let mut wait = Duration::from_millis(20);
     for attempt in 0.. {
         match fs::remove_file(path) {
@@ -394,6 +398,13 @@ pub(crate) fn put_in_place(tmp: &Path, to: &Path) -> io::Result<()> {
 #[doc(hidden)]
 pub fn block_replacing(path: Option<&Path>) {
     BLOCKED.with(|b| *b.borrow_mut() = path.map(Path::to_path_buf));
+}
+
+/// For tests of saving: the file `path` cannot be removed by a save of this thread, as one that
+/// another program holds open on Windows (`None`: every file can be removed).
+#[doc(hidden)]
+pub fn block_removals(path: Option<&Path>) {
+    BLOCKED_REMOVAL.with(|b| *b.borrow_mut() = path.map(Path::to_path_buf));
 }
 
 /// The file [`atomic_write_with`] writes to.
