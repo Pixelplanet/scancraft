@@ -1203,11 +1203,14 @@ fn make_record(
         let place = place_stamp_now(&place_path)?;
         let len = place.map(|p| p.len).unwrap_or(0);
         // A removal whose target cannot be read is never done (rule a); the hash is read with the
-        // retries so a brief hold does not leave it empty.
+        // retries so a brief hold does not leave it empty. If it still cannot be read, the save
+        // fails BEFORE the record, like a file's old content (finding 2): an empty hash would let
+        // the swap skip the removal silently while the save claims success (rule 7) — the file
+        // would stay forever, and no record would be left to finish it.
         let sha = if place.is_some() {
             match sha256_waiting(&place_path) {
                 Ok(Some(h)) => h,
-                _ => String::new(),
+                _ => return Err(unreadable_sentence(&place_path)),
             }
         } else {
             String::new()

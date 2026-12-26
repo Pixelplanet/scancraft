@@ -1001,6 +1001,43 @@
         let _ = fs::remove_dir_all(&root);
     }
 
+    /// Finding 2 / rule 7, removals: a removal target that cannot be read when the record is
+    /// written refuses the save BEFORE the record. An empty hash would let the swap skip the
+    /// removal silently while the save claims success — seen in the app's fail matrix: the save
+    /// said "saved", the removed file stayed, and no record was left to finish it.
+    #[cfg(unix)]
+    #[test]
+    fn a_removal_target_that_cannot_be_read_when_the_record_is_written_fails_the_save_before_anything_is_replaced() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = temp("unreadable-removal");
+        let mut old = old_files();
+        old.push(("pass-1/old.json", b"old extra"));
+        write_files(&root, &old);
+        let before = snapshot(&root);
+        let target = root.join("pass-1/old.json");
+        let save = |root: &Path| {
+            save_set(root, || Ok(PROJECT.to_string()), || {
+                for (rel, bytes) in new_files() {
+                    atomic_write(&root.join(rel), bytes).map_err(|e| e.to_string())?;
+                }
+                remove_after(&root.join("pass-1/old.json"));
+                Ok(())
+            })
+        };
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o000)).unwrap();
+        let result = save(&root);
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(result.is_err(), "the save refuses before its record: {result:?}");
+        assert_eq!(snapshot(&root), before, "nothing was replaced");
+        assert!(save_folder_entries(&root).is_empty(), "left over: {:?}", save_folder_entries(&root));
+        // The next save works once the file can be read, and the removal happens.
+        let result = save(&root);
+        assert!(result.is_ok(), "the next save failed: {:?}", result.err());
+        assert!(!target.exists(), "removed after the swap");
+        assert_eq!(snapshot(&root), expected(&new_files()));
+        let _ = fs::remove_dir_all(&root);
+    }
+
     /// Finding 2 (high), put-back: one file that cannot be verified or moved must not abort the
     /// whole go-back — every other file is still restored, and the one problem is reported. On
     /// the old code the first problem returned early and the files after it stayed new (a mix).

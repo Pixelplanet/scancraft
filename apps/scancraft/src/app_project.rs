@@ -290,9 +290,13 @@ impl SaveInput {
     /// while a save writes (a save waits for them first), so nothing else changes these fields
     /// in between.
     pub(crate) fn write(mut self, name: String, dir: &std::path::Path, previous: Option<&std::path::Path>, raw_renames: &[RawRename]) -> Result<Option<String>, String> {
+        // Only the records a free name points at are mutated ([`apply_raw_renames`]); snapshotting
+        // any other record would lock it before the save reaches its pass — a running pass's
+        // record stays locked by its worker until the save has staged the earlier passes.
         let snapshot: Vec<(crate::capture::SharedCapture, scancraft_io::capture::CaptureRecord)> = self
             .passes
             .iter()
+            .filter(|p| raw_renames.iter().any(|r| r.pass == p.0))
             .filter_map(|p| p.4.capture.clone())
             .filter_map(|c| c.lock().ok().map(|l| (c.clone(), l.record.clone())))
             .collect();
