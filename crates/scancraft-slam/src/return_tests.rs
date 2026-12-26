@@ -4,7 +4,7 @@
 use super::tests::{at_x, depth_of};
 use super::*;
 
-type Surface = Vec<(Vec3, Vec3)>;
+pub(super) type Surface = Vec<(Vec3, Vec3)>;
 
 const CENTRE: Vec3 = Vec3::new(0., 250., 0.);
 
@@ -69,28 +69,28 @@ fn dense_view(scene: &[(Vec3, Vec3)], pose: &Transform, seed: u64, noise: f32) -
     (cloud, DepthMap::new(w as u32, h as u32, 0.01, data).with_intrinsics(k))
 }
 
-struct Pass {
-    tracker: Tracker,
+pub(super) struct Pass {
+    pub(super) tracker: Tracker,
     /// The pose of the first frame is the origin of the pass.
-    first: Option<Transform>,
-    frame: u64,
+    pub(super) first: Option<Transform>,
+    pub(super) frame: u64,
     /// Whether the last frame was found again and waits for another one.
     relocalized: bool,
     /// How far a point is off its surface at most (mm).
-    noise: f32,
+    pub(super) noise: f32,
     /// Frames as [`dense_view`] makes them, not [`view`].
-    dense: bool,
+    pub(super) dense: bool,
 }
 
 impl Pass {
-    fn new(turntable: bool) -> Self {
+    pub(super) fn new(turntable: bool) -> Self {
         let mut tracker = Tracker::new();
         tracker.set_turntable_turn_limit(turntable);
         Self { tracker, first: None, frame: 0, relocalized: false, noise: 0.1, dense: false }
     }
 
     /// Shows one frame. The error of its pose (mm, degrees) if it was placed.
-    fn see(&mut self, ms: u64, scene: &[(Vec3, Vec3)], pose: &Transform) -> Option<(f32, f32)> {
+    pub(super) fn see(&mut self, ms: u64, scene: &[(Vec3, Vec3)], pose: &Transform) -> Option<(f32, f32)> {
         let shown = if self.dense { dense_view } else { view };
         let (cloud, depth) = shown(scene, pose, self.frame + 1, self.noise);
         self.frame += 1;
@@ -125,20 +125,20 @@ impl Pass {
     }
 
     /// The first of `frames` frames, `dt` ms apart, that is placed, and its error.
-    fn found(&mut self, scene: &[(Vec3, Vec3)], from: u64, dt: u64, frames: u64, path: impl Fn(u64) -> Transform) -> Option<(u64, f32, f32)> {
+    pub(super) fn found(&mut self, scene: &[(Vec3, Vec3)], from: u64, dt: u64, frames: u64, path: impl Fn(u64) -> Transform) -> Option<(u64, f32, f32)> {
         (0..frames).find_map(|i| {
             let ms = from + i * dt;
             self.see(ms, scene, &path(ms)).map(|(mm, deg)| (i, mm, deg))
         })
     }
 
-    fn reason(&self) -> &'static str {
+    pub(super) fn reason(&self) -> &'static str {
         self.tracker.last_fit().loss_reason.unwrap_or_default()
     }
 }
 
 /// A surface y = 250 - h(x, z), 360 mm long and 150 mm high, seen from -Y.
-fn plate(h: impl Fn(f32, f32) -> f32) -> Surface {
+pub(super) fn plate(h: impl Fn(f32, f32) -> f32) -> Surface {
     let mut points = Vec::new();
     for i in -130..230 {
         for j in -75..75 {
@@ -184,7 +184,7 @@ fn bent(plate: &Surface, radius: f32) -> Surface {
 
 /// A table with blocks: their corner (x, z), size (x, z) and height. The sides are drafted, so that
 /// the scanner sees them.
-fn table(blocks: Vec<[f32; 5]>) -> impl Fn(f32, f32) -> f32 {
+pub(super) fn table(blocks: Vec<[f32; 5]>) -> impl Fn(f32, f32) -> f32 {
     move |x, z| {
         let height = |b: &[f32; 5]| {
             let inside = (x - b[0]).min(b[0] + b[2] - x).min(z - b[1]).min(b[1] + b[3] - z);
@@ -204,7 +204,7 @@ fn desk(piece: f32) -> Surface {
 }
 
 /// An upright post, 65 mm high, whose section is given by its radius over the angle.
-fn post(radius: impl Fn(f32) -> f32) -> Surface {
+pub(super) fn post(radius: impl Fn(f32) -> f32) -> Surface {
     let mut points = Vec::new();
     for i in 0..360 {
         let a = (i as f32).to_radians();
@@ -222,23 +222,23 @@ fn post(radius: impl Fn(f32) -> f32) -> Surface {
 }
 
 /// Turned by half this post looks the same.
-fn twin(a: f32) -> f32 {
+pub(super) fn twin(a: f32) -> f32 {
     32. + 7. * (2. * a).cos() + 2.5 * (4. * a + 0.7).sin()
 }
 
 /// No two sides of this one are alike.
-fn uneven(a: f32) -> f32 {
+pub(super) fn uneven(a: f32) -> f32 {
     twin(a) + 5. * (a - 1.).cos() + 3. * (3. * a).sin()
 }
 
 /// The scanner's pose on a platter turned by `deg`.
-fn turned(deg: f32) -> Transform {
+pub(super) fn turned(deg: f32) -> Transform {
     let rotation = Quat::from_rotation_z(deg.to_radians());
     Transform { rotation, translation: CENTRE - rotation * CENTRE, scale: Vec3::ONE }
 }
 
 /// 10 degrees a second.
-fn turning(ms: u64) -> Transform {
+pub(super) fn turning(ms: u64) -> Transform {
     turned(0.01 * ms as f32)
 }
 
@@ -999,7 +999,7 @@ fn a_turn_by_hand_in_a_pause_is_no_turn_of_the_platter() {
 }
 
 /// A post with `n` flat sides, 28 mm from its axis.
-fn prism(n: f32) -> impl Fn(f32) -> f32 {
+pub(super) fn prism(n: f32) -> impl Fn(f32) -> f32 {
     move |a| {
         let step = std::f32::consts::TAU / n;
         (28. / (a.rem_euclid(step) - step / 2.).cos()).min(35.)
@@ -1135,7 +1135,7 @@ fn continue_pass_in_numbers() {
 }
 
 /// A round platter with `parts` standing on it: their section, place (mm off its centre) and height.
-fn platter(parts: &[(&dyn Fn(f32) -> f32, Vec3, f32)]) -> Surface {
+pub(super) fn platter(parts: &[(&dyn Fn(f32) -> f32, Vec3, f32)]) -> Surface {
     let floor = CENTRE - Vec3::Z * 33.;
     let mut points = Vec::new();
     for i in -90..=90 {
@@ -1165,7 +1165,7 @@ fn platter(parts: &[(&dyn Fn(f32) -> f32, Vec3, f32)]) -> Surface {
 }
 
 /// The scanner beside the platter, looking down on it, the platter turned by `deg`.
-fn above(deg: f32) -> Transform {
+pub(super) fn above(deg: f32) -> Transform {
     compose(&turned(deg), &{
         let rotation = Quat::from_rotation_x(-35f32.to_radians());
         Transform { rotation, translation: CENTRE - rotation * CENTRE, scale: Vec3::ONE }
@@ -1173,7 +1173,7 @@ fn above(deg: f32) -> Transform {
 }
 
 /// Three things on a platter.
-fn three_things() -> Surface {
+pub(super) fn three_things() -> Surface {
     let round = |r: f32| move |_: f32| r;
     platter(&[(&round(14.), Vec3::new(-18., 10., 0.), 45.), (&round(11.), Vec3::new(22., 14., 0.), 28.), (&|a| 0.4 * prism(4.)(a), Vec3::new(4., -24., 0.), 20.)])
 }
@@ -1393,7 +1393,7 @@ fn continue_pass_bounds_work_per_frame_on_unknown_and_known_views() {
 }
 
 /// D diagnostic (temporary): a smooth round part continued at four sides, with and without a platter.
-fn cylinder(r: f32, h: f32, section: impl Fn(f32) -> f32) -> Surface {
+pub(super) fn cylinder(r: f32, h: f32, section: impl Fn(f32) -> f32) -> Surface {
     let mut points = Vec::new();
     for i in 0..360 {
         let a = (i as f32).to_radians();

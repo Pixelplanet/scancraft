@@ -3347,6 +3347,9 @@ pub(crate) fn surfel_point(s: &Surfel) -> Point3D {
 mod return_tests;
 
 #[cfg(test)]
+mod continue_probes;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
