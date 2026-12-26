@@ -338,12 +338,16 @@ impl SaveInput {
 /// How long a save waits for raw recordings that are still being written out.
 const RECORDING_FLUSH: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// Moves the raw recordings of a staging folder (`ProjectInfo::staging`) into the project folder
-/// `to`: renamed when on the same drive, else copied (to a temporary name, renamed when complete,
-/// so a failed copy never leaves a partial file under the real name) and then removed. A file
-/// the project already has with the same bytes was moved before (the source is removed); one
-/// with other content is never replaced: that is an error and the staged file stays. Every
-/// file is tried; the first error is returned after all of them.
+/// A save whose recorder is still active stops before recovery, copies or moves: copying the
+/// current EOF and unlinking the source could lose the tail that the open writer appends later.
+fn require_recordings_final(finished: bool) -> Result<(), String> {
+    if finished {
+        Ok(())
+    } else {
+        Err("the capture files are still being written; nothing was saved or moved — save again when the capture has stopped".into())
+    }
+}
+
 /// Whether two files have exactly the same bytes, compared in small chunks. A length alone does
 /// not prove that a staged recording was already moved: a stale destination of the same size must
 /// never cause the source to be deleted.
@@ -351,6 +355,14 @@ fn same_file_bytes(a: &std::path::Path, b: &std::path::Path) -> std::io::Result<
     use std::io::Read;
     let mut a = std::fs::File::open(a)?;
     let mut b = std::fs::File::open(b)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let (am, bm) = (a.metadata()?, b.metadata()?);
+        if am.dev() == bm.dev() && am.ino() == bm.ino() {
+            return Ok(true);
+        }
+    }
     let mut ab = [0u8; 64 * 1024];
     let mut bb = [0u8; 64 * 1024];
     loop {
@@ -369,8 +381,10 @@ fn same_file_bytes(a: &std::path::Path, b: &std::path::Path) -> std::io::Result<
 /// replacing a destination. A failed copy or rename leaves its partial file: it may be the only
 /// complete copy, and a retry uses a fresh name rather than truncating this one or a user's file.
 fn copy_raw_file(src: &std::path::Path, dest: &std::path::Path) -> std::io::Result<()> {
+    static NEXT_PARTIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let token = scancraft_io::lock::Owner::this_process().token;
-    let partial = dest.with_extension(format!("bin.partial-{token}.tmp"));
+    let serial = NEXT_PARTIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let partial = dest.with_extension(format!("bin.partial-{token}-{serial}.tmp"));
     let mut input = std::fs::File::open(src)?;
     let mut output = std::fs::OpenOptions::new().write(true).create_new(true).open(&partial)?;
     std::io::copy(&mut input, &mut output)?;
@@ -379,49 +393,94 @@ fn copy_raw_file(src: &std::path::Path, dest: &std::path::Path) -> std::io::Resu
     scancraft_io::fsutil::rename_noreplace(&partial, dest)
 }
 
-pub(crate) fn move_raw_files(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<usize> {
-    let mut moved = 0;
+/// The source of a raw move: a regular file, not a link, and not one this process is still writing.
+fn raw_source(src: &std::path::Path) -> std::io::Result<std::fs::Metadata> {
+    let meta = std::fs::symlink_metadata(src)?;
+    if !meta.is_file() {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("{} is not a regular file", src.display())));
+    }
+    if scancraft_driver::recording::recording_is_active(src) {
+        return Err(std::io::Error::new(std::io::ErrorKind::WouldBlock, format!("{} is still being written", src.display())));
+    }
+    Ok(meta)
+}
+
+/// First phase of moving staged recordings into `to`: hard-link each source beside its destination
+/// when the drive allows it, else copy it through a partial file. The source stays in staging until
+/// [`finish_raw_move`] after the whole project save has succeeded, so a failed Save As still has
+/// every original. An existing destination is accepted only beside byte-identical contents; other
+/// content is never replaced. Every file is tried; the first error is returned after all of them.
+fn stage_raw_files(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<usize> {
+    let mut staged = 0;
     let mut failed: Option<std::io::Error> = None;
-    for (src, size) in crate::app::raw_files_in(from) {
+    for (src, _) in crate::app::raw_files_in(from) {
         let (Some(pass), Some(fname)) = (src.parent().and_then(|p| p.file_name()), src.file_name()) else { continue };
         let dest = to.join(pass).join(fname);
         let result = (|| -> std::io::Result<()> {
+            let size = raw_source(&src)?.len();
             match std::fs::symlink_metadata(&dest) {
                 Ok(m) => {
                     if m.is_file() && m.len() == size && same_file_bytes(&src, &dest)? {
-                        // Moved before (its removal from staging failed then): only identical
-                        // bytes prove that the source is a second copy.
-                        return std::fs::remove_file(&src);
+                        return Ok(());
                     }
-                    // A different file, a link or a directory is never replaced or removed.
                     return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, format!("{} exists with other content", dest.display())));
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => return Err(e),
             }
             std::fs::create_dir_all(dest.parent().unwrap_or(to))?;
-            match scancraft_io::fsutil::rename_noreplace(&src, &dest) {
+            match std::fs::hard_link(&src, &dest) {
                 Ok(()) => return Ok(()),
-                Err(e) => {
-                    #[cfg(windows)]
-                    let cross_drive = e.raw_os_error() == Some(17); // ERROR_NOT_SAME_DEVICE
-                    #[cfg(unix)]
-                    let cross_drive = e.raw_os_error() == Some(18); // EXDEV
-                    #[cfg(not(any(windows, unix)))]
-                    let cross_drive = false;
-                    if !cross_drive {
-                        return Err(e);
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    // A destination appeared after the check above: never replace it.
+                    let m = std::fs::symlink_metadata(&dest)?;
+                    if m.is_file() && m.len() == size && same_file_bytes(&src, &dest)? {
+                        return Ok(());
                     }
+                    return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, format!("{} appeared with other content", dest.display())));
                 }
+                Err(_) => {}
             }
-            copy_raw_file(&src, &dest)?;
-            let _ = std::fs::remove_file(&src);
+            copy_raw_file(&src, &dest)
+        })();
+        match result {
+            Ok(()) => staged += 1,
+            Err(e) => {
+                log::warn!("raw recording {} not staged in {}: {e}", src.display(), dest.display());
+                failed.get_or_insert(e);
+            }
+        }
+    }
+    match failed {
+        Some(e) => Err(e),
+        None => Ok(staged),
+    }
+}
+
+/// Last phase of the raw move, after the project save succeeded: every destination must still be a
+/// regular file with exactly the source's bytes. The driver removes the source only if its recorder
+/// has finished; an active or changed file stays in staging and the next save tries again.
+fn finish_raw_move(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<usize> {
+    let mut moved = 0;
+    let mut failed: Option<std::io::Error> = None;
+    for (src, _) in crate::app::raw_files_in(from) {
+        let (Some(pass), Some(fname)) = (src.parent().and_then(|p| p.file_name()), src.file_name()) else { continue };
+        let dest = to.join(pass).join(fname);
+        let result = (|| -> std::io::Result<()> {
+            let size = raw_source(&src)?.len();
+            let meta = std::fs::symlink_metadata(&dest)?;
+            if !meta.is_file() || meta.len() != size || !same_file_bytes(&src, &dest)? {
+                return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, format!("{} no longer has the staged bytes", dest.display())));
+            }
+            if !scancraft_driver::recording::remove_recording_if_finished(&src)? {
+                return Err(std::io::Error::new(std::io::ErrorKind::WouldBlock, format!("{} is still being written", src.display())));
+            }
             Ok(())
         })();
         match result {
             Ok(()) => moved += 1,
             Err(e) => {
-                log::warn!("raw recording {} not moved to {}: {e}", src.display(), dest.display());
+                log::warn!("raw recording {} not finished in {}: {e}", src.display(), dest.display());
                 failed.get_or_insert(e);
             }
         }
@@ -430,6 +489,13 @@ pub(crate) fn move_raw_files(from: &std::path::Path, to: &std::path::Path) -> st
         Some(e) => Err(e),
         None => Ok(moved),
     }
+}
+
+/// A complete raw move for focused tests. The app splits these two phases around its project write.
+#[cfg(test)]
+fn move_raw_files(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<usize> {
+    stage_raw_files(from, to)?;
+    finish_raw_move(from, to)
 }
 
 /// What a save says about moving the staged raw recordings: nothing when they moved, else why
@@ -2379,7 +2445,7 @@ impl ScanCraftApp {
                 self.begin_saving();
                 self.spawn_job("Saving the bundle", move || {
                     let saved = (|| {
-                        let flushed = input.wait_for_recordings(RECORDING_FLUSH);
+                        require_recordings_final(input.wait_for_recordings(RECORDING_FLUSH))?;
                         // An interrupted save is recovered first (the working folder is this tab's
                         // own); while its record is still there, the save refuses to start.
                         let recovery = recover_save(&dir);
@@ -2387,9 +2453,6 @@ impl ScanCraftApp {
                             return Err(save_record_refusal(&dir, recovery));
                         }
                         let write_note = join_notice(recovery, input.write(name.clone(), &dir, None)?);
-                        if !flushed {
-                            log::warn!("a raw recording was still being written while saving");
-                        }
                         let mut work = work.lock().map_err(|_| "the working folder is unavailable".to_string())?;
                         // Save keeps everything the bundle holds (the working folder, its only
                         // other copy, goes when the tab closes) and adds what the settings ask
@@ -2419,12 +2482,17 @@ impl ScanCraftApp {
                 let root = self.prefs.work_root();
                 self.begin_saving();
                 self.spawn_job("Saving the bundle", move || {
+                    if let Err(e) = require_recordings_final(input.wait_for_recordings(RECORDING_FLUSH)) {
+                        return JobResult::Failed(format!("Could not save the bundle: {e}"));
+                    }
                     let mut work = match WorkFolder::create(&target, &root) {
                         Ok(w) => w,
                         Err(e) => return JobResult::Failed(format!("Could not save the bundle: {e}")),
                     };
                     let saved = (|| {
-                        input.wait_for_recordings(RECORDING_FLUSH);
+                        // Stage the recordings before the project file, which is renamed last.
+                        // Their staging originals stay until the bundle itself has been written.
+                        let staged = staging.as_deref().and_then(|st| staging_note(st, stage_raw_files(st, work.dir())));
                         let write_note = input.write(name.clone(), work.dir(), old_dir.as_deref())?;
                         // From now on the folder holds the project (for a new one, its only copy
                         // on disk): a crash while the bundle is written leaves it recoverable.
@@ -2457,23 +2525,22 @@ impl ScanCraftApp {
                                 Err(e) => return Err(e.to_string()),
                             }
                         }
-                        // Recorded before the project had a place: into the working folder (the
-                        // tab's data from now on), whatever the bundle takes.
-                        let note = staging.as_deref().and_then(|st| staging_note(st, move_raw_files(st, work.dir())));
-                        let note = join_notes([note, copy_note, write_note]);
-                        work.save(&contents).map(|r| (r, note)).map_err(|e| e.to_string())
+                        let note = join_notes([staged, copy_note, write_note]);
+                        let report = work.save(&contents).map_err(|e| e.to_string())?;
+                        // Only a complete bundle lets the staging originals go. If this finish
+                        // fails, JobResult::Saved keeps the staging folder and says to save again.
+                        let finished = staging.as_deref().and_then(|st| staging_note(st, finish_raw_move(st, work.dir())));
+                        Ok((report, join_notes([note, finished])))
                     })();
                     match saved {
                         Ok((report, note)) => JobResult::Saved { message: format!("{}{}", bundle_message(&passes, &report), note.unwrap_or_default()), path: target, name, store: Some(Store::bundle(work)) },
                         Err(e) => {
-                            // The tab keeps its staging folder: the recordings moved out of it go
-                            // back first. If that fails, the working folder with them stays.
-                            let kept = match staging.as_deref().map_or(Ok(0), |st| move_raw_files(work.dir(), st)) {
-                                Ok(_) => {
-                                    let _ = work.close();
-                                    String::new()
-                                }
-                                Err(back) => format!(" · the raw recordings are in {} ({back})", work.dir().display()),
+                            // The originals never left staging; only the working folder's copies
+                            // go. If it cannot be removed it stays for the next recovery question.
+                            let work_dir = work.dir().to_path_buf();
+                            let kept = match work.close() {
+                                Ok(()) => String::new(),
+                                Err(close) => format!(" · the working folder {} stays ({close})", work_dir.display()),
                             };
                             JobResult::Failed(format!("Could not save the bundle: {e}{kept}"))
                         }
@@ -2554,7 +2621,7 @@ impl ScanCraftApp {
         self.begin_saving();
         self.spawn_job("Saving the project", move || {
             let saved = (|| {
-                let flushed = input.wait_for_recordings(RECORDING_FLUSH);
+                require_recordings_final(input.wait_for_recordings(RECORDING_FLUSH))?;
                 // An interrupted save is recovered first (the folder is locked by this tab or this
                 // job), before anything is copied in; while its record is still there, the save
                 // refuses to start.
@@ -2599,18 +2666,14 @@ impl ScanCraftApp {
                     }
                     _ => (Vec::new(), None),
                 };
-                // Recorded before the project had a folder: moved in BEFORE the project file, so
-                // that file is still renamed last. A stop during the move leaves the old project
-                // (or no first project); every recording is in its source or a byte-identical
-                // destination, and the next save resumes the move.
-                let staged = staging.as_deref().and_then(|st| staging_note(st, move_raw_files(st, &target)));
+                // Recorded before the project had a folder: staged BEFORE the project file, so
+                // that file is still renamed last. A stop or a failed write leaves every original
+                // in staging; the next save, including Save As elsewhere, can stage it again.
+                let staged = staging.as_deref().and_then(|st| staging_note(st, stage_raw_files(st, &target)));
                 let write_note = join_notice(recovery, input.write(name.clone(), &target, old_dir.as_deref()).inspect_err(|_| workdir::remove_copies(&copied))?);
-                let mut note = join_notes([staged, note, write_note]);
-                if !flushed {
-                    log::warn!("a raw recording was still being written while saving; save again once the capture has stopped");
-                    note.get_or_insert_with(|| " · a raw recording was still being written: save again".into());
-                }
-                Ok::<_, String>(note)
+                // The project is complete only now: identical destinations let the sources go.
+                let finished = staging.as_deref().and_then(|st| staging_note(st, finish_raw_move(st, &target)));
+                Ok::<_, String>(join_notes([staged, note, write_note, finished]))
             })();
             match saved {
                 Ok(note) => {
@@ -3554,7 +3617,7 @@ impl ScanCraftApp {
 
 #[cfg(test)]
 mod note_tests {
-    use super::{copy_raw_file, join_notes, move_raw_files, read_only_fingerprint};
+    use super::{copy_raw_file, finish_raw_move, join_notes, move_raw_files, read_only_fingerprint, stage_raw_files};
 
     #[test]
     fn a_save_shows_all_its_notes() {
@@ -3604,6 +3667,54 @@ mod note_tests {
         assert_eq!(std::fs::read(&src).unwrap(), b"the recording", "the move removes the source only after the copy");
         assert_eq!(std::fs::read(&user_partial).unwrap(), b"the user's file");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_raw_move_refuses_a_recording_whose_writer_is_still_active() {
+        let root = std::env::temp_dir().join(format!("scancraft-raw-active-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let from = root.join("from");
+        let to = root.join("to");
+        std::fs::create_dir_all(from.join("pass-1")).unwrap();
+        let src = from.join("pass-1/raw.bin");
+        let stats = scancraft_driver::recording::RecordStats::new();
+        let recorder = scancraft_driver::recording::RawRecorder::open_with(
+            &src,
+            false,
+            stats.clone(),
+            1 << 20,
+            scancraft_driver::recording::RecorderOptions { compress: false, threads: 1 },
+        )
+        .unwrap();
+        assert!(!stats.finished.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(move_raw_files(&from, &to).is_err(), "an active recording is not moved");
+        assert!(src.exists(), "the active source stays");
+        assert!(!to.join("pass-1/raw.bin").exists(), "no prefix is published as the destination");
+        drop(recorder);
+        assert!(scancraft_driver::recording::wait_finished(&[stats], std::time::Duration::from_secs(5)));
+        assert_eq!(move_raw_files(&from, &to).unwrap(), 1, "the finished recording can move");
+        assert!(!src.exists() && to.join("pass-1/raw.bin").is_file());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_failed_folder_save_then_save_as_keeps_the_raw_recording() {
+        let root = std::env::temp_dir().join(format!("scancraft-raw-save-as-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let staging = root.join("staging");
+        let first = root.join("first");
+        let second = root.join("second");
+        std::fs::create_dir_all(staging.join("pass-1")).unwrap();
+        std::fs::write(staging.join("pass-1/raw.bin"), b"the only recording").unwrap();
+        // The folder-save sequence stages the raw files before writing the project. The project
+        // write now fails, before the finish phase; Save As tries the next folder with the same
+        // staging folder and must still have the original.
+        stage_raw_files(&staging, &first).unwrap();
+        assert_eq!(std::fs::read(staging.join("pass-1/raw.bin")).unwrap(), b"the only recording");
+        stage_raw_files(&staging, &second).unwrap();
+        finish_raw_move(&staging, &second).unwrap();
+        assert_eq!(std::fs::read(second.join("pass-1/raw.bin")).unwrap(), b"the only recording");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
