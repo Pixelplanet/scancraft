@@ -17621,6 +17621,72 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// F3: a leftover working folder that holds an interrupted save used to be read as it lay (a
+    /// mix) or called discardable ("it holds no changes; discard it"), and Discard refused it, so
+    /// the entry could not be removed. Now the recovery settles the save before anything is read
+    /// and never calls such a folder discardable; once the save is settled the entry can go.
+    #[test]
+    fn a_leftover_holding_an_interrupted_save_is_settled_before_it_is_read() {
+        let dir = temp_dir("recovery-save-data");
+        let root = dir.join("work");
+        let mut app = app();
+        app.prefs.work_root = Some(root.clone());
+        add_fixed_pass(&mut app, 1, table_and_block(), Transform::default());
+        let parts = dir.join("parts");
+        std::fs::create_dir_all(&parts).unwrap();
+        let bundle = parts.join("Bracket.scancraftz");
+        app.save_project(bundle.clone());
+        finish_job(&mut app);
+        app.shutdown();
+        let wd = leftover_of(&bundle, &root, None);
+        // The bundle's folder is gone: the folder opens as a recovered copy (recover_as_copy).
+        std::fs::rename(&parts, dir.join("parts-old")).unwrap();
+        // An incomplete folder (the old code would call it discardable) ...
+        let state_path = wd.join(scancraft_io::workdir::STATE_FILE);
+        let mut state: serde_json::Value = serde_json::from_slice(&std::fs::read(&state_path).unwrap()).unwrap();
+        state["complete"] = serde_json::json!(false);
+        std::fs::write(&state_path, serde_json::to_vec(&state).unwrap()).unwrap();
+        // ... that holds a crashed save: record + staged files, nothing swapped yet (rule 3 puts
+        // a held file back at once while the app runs, so only a crash leaves this state).
+        let project = wd.join("Bracket.scancraft");
+        let old = std::fs::read(&project).unwrap();
+        let mut value: serde_json::Value = serde_json::from_slice(&old).unwrap();
+        value["name"] = serde_json::json!("SettledSave");
+        let new = serde_json::to_vec(&value).unwrap();
+        scancraft_io::fsutil::save::interrupted_save_for_test(
+            &wd,
+            "Bracket.scancraft",
+            &[("pass-1/from-save.txt", b"from the interrupted save"), ("Bracket.scancraft", new.as_slice())],
+            &[],
+        );
+        assert!(scancraft_io::workdir::holds_save_data(&wd));
+
+        let mut next = self::app();
+        next.prefs.work_root = Some(root.clone());
+        next.recover_project(wd.clone());
+        finish_job(&mut next);
+        // The save was settled BEFORE the read: the new project file is what was opened (no mix),
+        // and the folder is not called discardable.
+        assert_eq!(next.passes.len(), 1, "{}", next.status);
+        assert!(
+            next.project.name.contains("SettledSave"),
+            "the settled project file was read, not the old one: {}",
+            next.project.name
+        );
+        assert!(next.status.contains("Save asks for a new place"), "{}", next.status);
+        assert!(!next.status.contains("discard it"), "{}", next.status);
+        assert!(!scancraft_io::workdir::holds_save_data(&wd), "the save was settled");
+        assert_eq!(
+            std::fs::read(wd.join("pass-1").join("from-save.txt")).unwrap(),
+            b"from the interrupted save",
+            "the settle finished the save: the staged file is in place"
+        );
+        // Once the save is settled the entry can be removed (F3: it could not be before).
+        scancraft_io::workdir::discard(&wd).unwrap();
+        assert!(!wd.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn a_bundle_whose_drive_is_there_is_never_called_unreachable() {
         use super::project_ops::path_root;

@@ -2,7 +2,8 @@
 //! inside the project folder (`.scancraft-save-<id>/`), recorded in `commit.json`, and only then
 //! swapped in. **A save that cannot finish goes back at once** — an unfinished swap exists only
 //! after a crash or a power loss. The eight rules and the review findings they answer are in
-//! `docs/reports/2026-12-26-save-memory.md`; in short:
+//! `docs/reports/2026-12-26-save-memory.md`; in short (rule 8, the raw recordings, lives in the
+//! app):
 //!
 //! 1. Stage everything (streamed, as before); write the record last, before anything is replaced.
 //! 2. Swap file by file, the project file last: the old file into the save folder's `old/` first,
