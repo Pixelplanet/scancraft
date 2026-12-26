@@ -76,6 +76,14 @@ pub struct Settings {
     /// Least fall of the hidden links' median, or twice that of their 95 % error, mm. Even exact
     /// poses are "improved" by a little: a solution also follows each frame's own noise.
     pub gain_mm: f64,
+    /// How far a frame's move must reach beyond the scatter of its own links before moving the
+    /// whole pass is allowed: the move along each held direction is divided by the error the links
+    /// predict there, and the median over the moving frames must exceed this. Measured on
+    /// simulated passes: fault-free small or far parts with noisy depth reach a median of 18-25
+    /// (the noise gives the pair fits a common bias, and the hidden links carry the same bias),
+    /// while a real drift of the same size on a well held part reaches 40-72. Zero switches the
+    /// rule off.
+    pub move_noise_ratio: f64,
 }
 
 impl Default for Settings {
@@ -109,6 +117,7 @@ impl Default for Settings {
             gain_p95: 1.0,
             gain_p95_alone: 0.5,
             gain_mm: 0.03,
+            move_noise_ratio: 30.0,
         }
     }
 }
@@ -1656,6 +1665,244 @@ fn split_contradicting(
     Some((winner, new_parts))
 }
 
+/// The outcome of the place proof for one frame.
+#[derive(Clone, Copy, PartialEq)]
+enum PlaceProof {
+    /// The frame's place fits the settled frames without contradiction.
+    Proven,
+    /// The frame's place contradicts a settled frame: too much of what that frame saw lies in
+    /// free space there, so the frame cannot be placed there.
+    Condemn,
+    /// No settled partner shares surface with the frame: nothing to judge against.
+    NoEvidence,
+}
+
+/// Prove one frame's place against the settled frames: how the frame and six settled partners
+/// spread over the pass see each other at the frame's final relative pose. The place itself is
+/// judged, not a refined one: a fit can slide along a flat face and then see free space where
+/// none is at the place the check holds. The free-space evidence is summed over the partners and
+/// judged by the same standards as the rest of the check (enough compared points, the usual
+/// share seen through subtracted, the single-pair limit), so the settings that switch
+/// contradictions off switch this off too. A frame with too little shared surface to judge is
+/// left, and the trace says so.
+fn check_main_place(
+    pass: &Pass,
+    f: usize,
+    poses: &[Pose],
+    partners: &[usize],
+    usual: &Usual,
+) -> PlaceProof {
+    let s = pass.s;
+    if partners.is_empty() {
+        return PlaceProof::NoEvidence;
+    }
+    let ff = &pass.frames[f];
+    let (mut judged, mut through) = (0usize, 0usize);
+    for &g in partners {
+        let rel = pass.rel(poses, f, g);
+        let (look, _) = look(ff, &pass.frames[g], &rel, &s.pair);
+        judged += look.judged[0] + look.judged[1];
+        through += look.through[0] + look.through[1];
+    }
+    if judged < s.min_judged {
+        return PlaceProof::NoEvidence;
+    }
+    if through as f64 / judged as f64 - 2.0 * usual.through > s.contradict_through_alone {
+        PlaceProof::Condemn
+    } else {
+        PlaceProof::Proven
+    }
+}
+
+/// Frames of `main` that count as Main at a place the check chose, or that stay while their
+/// neighbours in time were set aside or moved to a new place, without proof that the place fits
+/// the settled frames. Each contradicted frame is set aside and put back at its stored place; a
+/// frame with no settled partner to judge against is left, and the trace says so. Flat faces fit
+/// in several places when the boss is out of view, and such a frame is not Main anywhere.
+fn prove_main_places(
+    pass: &Pass,
+    main: &[usize],
+    poses: &[Pose],
+    set_aside_frame: &[bool],
+    usual: &Usual,
+    trace: &mut Trace,
+) -> Vec<usize> {
+    let s = pass.s;
+    let n = pass.frames.len();
+    // A new place is a move beyond twice what the stored-pose prior holds a frame within.
+    let new_place_mm = 2.0 * s.hold.mm * s.hold.cut;
+    let moved_at = |i: usize| {
+        moved_mm(
+            &pass.poses[i],
+            &poses[i],
+            pass.frames[i].centre.as_dvec3(),
+            s.hold.lever,
+        )
+    };
+    let moved_big = |i: usize| moved_at(i) > new_place_mm;
+    let mut under = vec![false; n];
+    for &i in main {
+        if moved_big(i) {
+            under[i] = true;
+            continue;
+        }
+        let lo = i.saturating_sub(8);
+        let hi = (i + 8).min(n - 1);
+        for j in lo..=hi {
+            if j != i && (set_aside_frame[j] || moved_big(j)) {
+                under[i] = true;
+                break;
+            }
+        }
+    }
+    let tested: Vec<usize> = main.iter().copied().filter(|&i| under[i]).collect();
+    if tested.is_empty() {
+        return Vec::new();
+    }
+    // Settled frames: main frames not under the rule at all — their place is their stored one and
+    // no neighbour in time was set aside or moved, so nothing about them is in question. Frames
+    // under the rule join the settled set only once proven. Partners are six settled frames
+    // spread over the pass; the pair fit inside the test decides whether they really share
+    // surface with the frame.
+    let mut trusted = vec![false; n];
+    for &i in main {
+        if !under[i] {
+            trusted[i] = true;
+        }
+    }
+    let partners_of = |f: usize, trust: &[bool]| -> Vec<usize> {
+        let ps: Vec<usize> = (0..n).filter(|&g| trust[g] && g != f).collect();
+        spread(&ps, 6)
+    };
+    let mut condemned: Vec<usize> = Vec::new();
+    let mut no_evidence: Vec<usize> = Vec::new();
+    let mut proven = 0usize;
+    let mut done = vec![false; n];
+    // Deterministic rounds: the settled set is snapshotted per round, frames are tested in
+    // parallel, and the proven join the settled set for the next round.
+    for _round in 0..4 {
+        let snapshot = trusted.clone();
+        let remaining: Vec<usize> = tested
+            .iter()
+            .copied()
+            .filter(|&i| !done[i])
+            .collect();
+        if remaining.is_empty() {
+            break;
+        }
+        let results: Vec<(usize, PlaceProof)> = remaining
+            .par_iter()
+            .map(|&f| {
+                if pass.cancelled().is_err() {
+                    return (f, PlaceProof::NoEvidence);
+                }
+                let ps = partners_of(f, &snapshot);
+                (f, check_main_place(pass, f, poses, &ps, usual))
+            })
+            .collect();
+        if pass.cancelled().is_err() {
+            break;
+        }
+        let mut joined = false;
+        for (f, proof) in results {
+            done[f] = true;
+            match proof {
+                PlaceProof::Proven => {
+                    trusted[f] = true;
+                    proven += 1;
+                    joined = true;
+                }
+                PlaceProof::Condemn => {
+                    condemned.push(f);
+                    trusted[f] = false;
+                }
+                PlaceProof::NoEvidence => no_evidence.push(f),
+            }
+        }
+        if !joined {
+            break;
+        }
+    }
+    condemned.sort_unstable();
+    if !condemned.is_empty() {
+        trace.say(format!(
+            "{} frames set aside: their place contradicts the settled frames (free space where those saw surface)",
+            condemned.len()
+        ));
+    }
+    if !no_evidence.is_empty() {
+        trace.say(format!(
+            "{} frames left at their place without proof: no settled frame shares surface with them",
+            no_evidence.len()
+        ));
+    }
+    if proven > 0 {
+        trace.say(format!(
+            "{proven} frames proven at their place against the settled frames"
+        ));
+    }
+    condemned
+}
+
+/// The median over the moving frames of how far each frame's move reaches beyond the scatter of
+/// its own links: in every direction the links hold, the move along it is divided by the error
+/// the links predict there, and the worst direction counts. Below `Settings::move_noise_ratio`
+/// the stored places are not contradicted beyond what the depth noise does to a pair fit of this
+/// strength.
+fn moves_beyond_noise(
+    pass: &Pass,
+    main: &[usize],
+    poses: &[Pose],
+    solved: &[Pose],
+    moves: &[f64],
+    own: &[Link],
+    s: &Settings,
+) -> bool {
+    let agreeing: Vec<&Link> = own.iter().filter(|l| !l.firm && agrees(l, solved, s)).collect();
+    let mut ratios: Vec<f64> = Vec::new();
+    for (k, &i) in main.iter().enumerate() {
+        if moves[k] <= s.min_move_mm {
+            continue;
+        }
+        let own_i: Vec<&&Link> = agreeing.iter().filter(|l| l.a == i || l.b == i).collect();
+        if own_i.is_empty() {
+            continue;
+        }
+        let middle = own_i
+            .iter()
+            .map(|l| solved[l.b].apply(l.pivot))
+            .sum::<DVec3>()
+            / own_i.len() as f64;
+        let lever = own_i.iter().map(|l| l.lever).sum::<f64>() / own_i.len() as f64;
+        let mut sum: M6 = [[0.0; 6]; 6];
+        for l in &own_i {
+            let m = in_world(l, solved, middle);
+            for r in 0..6 {
+                for c in 0..6 {
+                    let scale = |k: usize| if k < 3 { 1.0 / lever } else { 1.0 };
+                    sum[r][c] += m[r][c] * scale(r) * scale(c);
+                }
+            }
+        }
+        let (values, vectors) = eigen(&sum);
+        let x = poses[i].then(&pass.poses[i].inverse()).small_of(middle);
+        let xm: V6 = std::array::from_fn(|k| if k < 3 { x[k] * lever } else { x[k] });
+        let mut worst = 0.0f64;
+        for (v, d) in values.iter().zip(&vectors) {
+            if *v <= 1e-12 {
+                continue;
+            }
+            worst = worst.max(dot(d, &xm).abs() * v.sqrt());
+        }
+        ratios.push(worst);
+    }
+    if ratios.is_empty() {
+        return true;
+    }
+    ratios.sort_by(f64::total_cmp);
+    ratios[ratios.len() / 2] >= s.move_noise_ratio
+}
+
 /// Decides about the groups, proves the poses on hidden links, and writes the report.
 #[allow(clippy::too_many_arguments)]
 fn finish(
@@ -1990,7 +2237,17 @@ fn finish(
             }
         }
         if report.moved && changed.is_empty() {
-            changed = main.iter().copied().filter(|&i| i != anchor).collect();
+            // Moving the whole pass needs the stored places to be contradicted beyond what the
+            // noise does to a pair fit of this strength; otherwise the move only follows noise.
+            if moves_beyond_noise(pass, &main, &poses, &solved, &moves, &own, s) {
+                changed = main.iter().copied().filter(|&i| i != anchor).collect();
+            } else {
+                report.moved = false;
+                trace.say("whole-pass move refused: the moves stay within the noise of the pair fits".into());
+                why = String::from(
+                    "No clear gain: the new places differ from the stored ones by no more than the depth noise moves a pair fit here, so the pass is left as it was stored.",
+                );
+            }
         }
         if !report.moved {
             why = String::from(if h.short.links < HoldOut::LEAST_LINKS {
@@ -2113,6 +2370,46 @@ fn finish(
             );
         }
     }
+    // A frame of the main part that the check moved to a new place, or that stays while its
+    // neighbours in time were set aside or moved to a new place, counts as Main only when its
+    // place fits the settled frames; a contradicted frame is set aside, back at its stored place.
+    let mut set_aside_frame = vec![false; n];
+    for &g in &aside {
+        for &i in &parts[g] {
+            set_aside_frame[i] = true;
+        }
+    }
+    let condemned =
+        prove_main_places(pass, &main, &poses, &set_aside_frame, &usual, trace);
+    if !condemned.is_empty() {
+        for &i in &condemned {
+            poses[i] = pass.poses[i];
+        }
+        let rest: Vec<usize> = main
+            .iter()
+            .copied()
+            .filter(|i| condemned.binary_search(i).is_err())
+            .collect();
+        if rest.len() < min_main {
+            return refuse(
+                report,
+                "No frame of the scan could be placed without contradicting the settled frames.",
+            );
+        }
+        parts[main_at] = rest;
+        parts.push(condemned.clone());
+        verdicts.push(Verdict::SetAside(
+            "Too much of what the settled frames saw lies in free space at this place, so its place cannot be determined.".into(),
+        ));
+        aside.push(parts.len() - 1);
+        // Nothing may be reported as improved when every move was taken back.
+        if report.moved && poses.iter().enumerate().all(|(i, p)| *p == pass.poses[i]) {
+            report.moved = false;
+            why = String::from(
+                "No clear gain: every frame that would move stands where the settled frames saw free space, so the pass is left as it was stored.",
+            );
+        }
+    }
     let lost: usize = aside.iter().map(|g| points(&parts[*g])).sum();
     if lost as f64 > s.max_set_aside * all_points as f64 {
         report.moved = false;
@@ -2141,9 +2438,14 @@ fn finish(
         .sum();
     let sparse_views = pass.frames.iter().filter(|f| f.sparse_view).count() * 10 > n;
     report.sparse_views = sparse_views;
+    let main_kept: Vec<usize> = main
+        .iter()
+        .copied()
+        .filter(|i| condemned.binary_search(i).is_err())
+        .collect();
     report.flat_symmetry_risk = flat_surfaces_dominate(
         &pass.frames,
-        &main,
+        &main_kept,
         &poses,
         few_frames,
         few_turn,

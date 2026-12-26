@@ -24,6 +24,10 @@ pub struct Score {
     pub wrong: f64,
     pub right_points: usize,
     pub worst: (f64, f64),
+    /// 95 % of the kept frames' errors, degrees and mm.
+    pub p95: (f64, f64),
+    /// Kept frames more than 10 degrees or 40 mm off.
+    pub far: usize,
     pub surface_p95: f64,
     pub right: Vec<bool>,
 }
@@ -96,12 +100,27 @@ pub fn score(frames: &[KeyframeData], truth: &[Pose], shape: Option<&Shape>) -> 
         far.get(far.len() * 95 / 100).copied()
     };
     let right_points = points(&anchor);
+    let at = |q: f64| -> usize { ((errors.len().saturating_sub(1)) as f64 * q).round() as usize };
+    let mut degs: Vec<f64> = errors.iter().map(|e| e.0).collect();
+    let mut mms: Vec<f64> = errors.iter().map(|e| e.1).collect();
+    degs.sort_by(f64::total_cmp);
+    mms.sort_by(f64::total_cmp);
+    let p95 = (
+        degs.get(at(0.95)).copied().unwrap_or(0.0),
+        mms.get(at(0.95)).copied().unwrap_or(0.0),
+    );
+    let far = errors
+        .iter()
+        .filter(|e| e.0 > 10.0 || e.1 > 40.0)
+        .count();
     Score {
         wrong: 1.0 - right_points as f64 / all.max(1) as f64,
         right_points,
         worst: errors
             .iter()
             .fold((0.0, 0.0), |m, e| (m.0.max(e.0), m.1.max(e.1))),
+        p95,
+        far,
         surface_p95: shape.and_then(surface).unwrap_or(f64::NAN),
         right: (0..frames.len())
             .map(|i| right(&anchor, &frames[i], &truth[i]))

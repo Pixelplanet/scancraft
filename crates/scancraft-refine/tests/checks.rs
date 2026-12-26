@@ -363,6 +363,7 @@ fn drift_on_a_closed_loop_is_spread_and_a_good_pass_is_left_alone() {
         min_move_mm: 0.0,
         gain_median: 10.0,
         gain_p95: 10.0,
+        move_noise_ratio: 0.0,
         ..s.clone()
     };
     assert!(check(good, &eager).moved);
@@ -911,6 +912,7 @@ fn a_good_short_pass_stays_bit_for_bit() {
         // Rule off: it would be bent a little to follow each frame's own noise.
         let eager = Settings {
             min_move_mm: 0.0,
+            move_noise_ratio: 0.0,
             ..Settings::default()
         };
         assert!(check(&frames, &eager).moved);
@@ -1955,4 +1957,112 @@ fn midpoint_flat_slide_test_marks_smooth_slide_weak_and_keeps_link_sound() {
             p.lead
         );
     }
+}
+
+/// A kept frame's error in the pass's own coordinates: tied to the first kept frame, so a
+/// global move of the whole pass does not count, but a frame kept at a turned place does.
+fn kept_off(after: &[KeyframeData], truth: &[Pose], i: usize, anchor: usize) -> (f64, f64) {
+    let tie = truth[anchor].then(&Pose::of(&after[anchor].pose).inverse());
+    let got = tie.then(&Pose::of(&after[i].pose));
+    (
+        got.then(&truth[i].inverse()).angle_deg(),
+        got.t.distance(truth[i].t),
+    )
+}
+
+#[test]
+fn a_half_turned_run_is_set_aside_when_its_place_contradicts_the_settled_frames() {
+    // Brick, one ring of 200 frames, the second half stored turned 72 degrees about the world
+    // origin. Flat faces fit in several places when the boss is out of view, so the check must
+    // not keep frames of the turned run at a rival place, nor keep a frame that stays while its
+    // neighbours in time were set aside: a frame whose place contradicts the settled frames (free
+    // space where they saw surface) is set aside instead.
+    let shape = brick();
+    let n = 200;
+    let ring = |k: usize| {
+        orbit(
+            CENTRE,
+            300.0,
+            3.7 * k as f64,
+            32.0 + 8.0 * (k as f64 * 0.17).sin(),
+        )
+    };
+    let truth: Vec<Pose> = (0..n).map(ring).collect();
+    let frames: Vec<KeyframeData> = (0..n)
+        .map(|i| {
+            let mut d = depth(&|q| shape.sdf(q), &truth[i], Camera::FULL);
+            noise::noisy_depth(&mut d, noise::seed_for(4411, "brick"), i as u64);
+            let mut f = store(i as u64, &d, &truth[i], 4);
+            put(
+                &mut f,
+                &motion(DVec3::ZERO, if i * 2 >= n { 72.0 } else { 0.0 }, DVec3::ZERO)
+                    .then(&truth[i]),
+            );
+            f
+        })
+        .collect();
+    let report = check(&frames, &Settings::default());
+    let after = report.apply(&frames);
+    let anchor = (0..n).find(|&i| !after[i].discarded).expect("a kept frame");
+    for i in 0..n {
+        if after[i].discarded {
+            continue;
+        }
+        let (deg, mm) = kept_off(&after, &truth, i, anchor);
+        assert!(
+            deg <= 10.0 && mm <= 40.0,
+            "frame {i} kept at {deg:.1} degrees / {mm:.1} mm off (verdict {:?})",
+            report.groups.iter().find(|g| g.frames.contains(&i)).map(|g| &g.verdict)
+        );
+    }
+    // No right frame (the first half, stored at its true pose) may be set aside.
+    for i in 0..n / 2 {
+        assert!(!report.set_aside[i], "right frame {i} set aside");
+    }
+}
+
+/// A fault-free pass of a small part far away, with noisy depth. The noise gives the pair fits a
+/// common bias, and the hidden links carry the same bias, so the hold-out confirms a move that
+/// only follows the noise: the check must leave the pass as it was stored, not bend it and call
+/// that an improvement. Rule off (move_noise_ratio zero): the pass gets moved about.
+#[test]
+fn a_fault_free_small_far_pass_is_left_as_stored() {
+    let shape = parts::small_part();
+    let scene = move |q: DVec3| shape.sdf(q);
+    let centre = DVec3::new(0.0, 0.0, 13.5);
+    let n = 100;
+    let truth: Vec<Pose> = (0..n)
+        .map(|i| {
+            orbit(
+                centre,
+                380.0,
+                360.0 * i as f64 / n as f64,
+                32.0 + 8.0 * (i as f64 * 0.17).sin(),
+            )
+        })
+        .collect();
+    let frames: Vec<KeyframeData> = (0..n)
+        .map(|i| {
+            let mut d = depth(&scene, &truth[i], Camera::FULL);
+            noise::noisy_depth(&mut d, noise::seed_for(33, "small"), i as u64);
+            store(i as u64, &d, &truth[i], 4)
+        })
+        .collect();
+    let s = Settings::default();
+    let report = check(&frames, &s);
+    assert!(!report.moved, "a fault-free pass was moved: {report:?}");
+    assert!(
+        report.set_aside.iter().all(|a| !a),
+        "a right frame was set aside: {report:?}"
+    );
+    let after = report.apply(&frames);
+    for i in 0..n {
+        assert!(same_pose(&after[i], &frames[i]), "frame {i} moved");
+    }
+    // Rule off: the same pass is moved about.
+    let eager = Settings {
+        move_noise_ratio: 0.0,
+        ..s.clone()
+    };
+    assert!(check(&frames, &eager).moved, "rule off: nothing moved");
 }

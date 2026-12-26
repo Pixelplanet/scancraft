@@ -219,3 +219,15 @@ pub fn ball() -> Shape {
 pub fn plate() -> Shape {
     boxed([0.0, 0.0, -5.0], [600.0, 600.0, 5.0], 0.0)
 }
+
+/// A small part, 28x20x27 mm, with one boss on top so its sides are not all alike.
+pub fn small_part() -> Shape {
+    Shape::union(vec![
+        boxed([0.0, 0.0, 11.5], [14.0, 10.0, 11.5], 1.0),
+        Shape::Cylinder {
+            a: [6.0, 4.0, 23.0],
+            b: [6.0, 4.0, 27.0],
+            radius: 3.5,
+        },
+    ])
+}
