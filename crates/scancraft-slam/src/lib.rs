@@ -557,6 +557,11 @@ pub const MAX_QUICK_STEP_DEG: f32 = 25.0;
 /// next group follows on the next frame, so no frame stalls on a long pass (2026-12-26). The fits
 /// run on a sample of the frame, so this bounds the work per frame however large the frame is.
 const LOCATE_VIEWS_PER_FRAME: usize = 32;
+/// Frames after which the turned-frame check is asked again although its pose is still near
+/// (point 4, 2026-12-26): a verdict from a partly covered frame must not stay while the frame
+/// goes on to show the part's feature. The cost stays bounded: the check runs at the lock
+/// attempt only, so at most one re-ask in five frames.
+const TURNED_REASK_FRAMES: usize = 5;
 /// A gap longer than this makes the last accepted pose stale: it is no evidence about the next one
 /// (the scanner may have been covered or paused), so no step limit applies.
 pub const STALE_POSE_MS: u64 = 1000;
@@ -724,9 +729,11 @@ pub struct Tracker {
     /// Whether the finished look-alike check had no stored-view pairs to compare (the stored
     /// views cannot answer whether the sides look alike).
     alike_pairs_empty: std::sync::atomic::AtomicBool,
-    alike_single_view: std::sync::atomic::AtomicBool,
-    /// The turned-frame check's verdict for the pose it ran on, once it ran (point D, 2026-12-26).
-    alike_turned: Option<(Transform, bool)>,
+    /// The turned-frame check's verdict for the pose it ran on, once it ran (point D, 2026-12-26),
+    /// and the locating attempt it ran on: asked again after [`TURNED_REASK_FRAMES`] frames, also
+    /// when the pose is still near (point 4, 2026-12-26 — a refusal from a partly covered frame
+    /// must not stay while the frame goes on to show the feature).
+    alike_turned: Option<(Transform, bool, usize)>,
     /// The model's principal axes for the turned-frame check, computed once per model.
     turn_axes: Option<recovery::TurnAxes>,
     turn_axes_done: bool,
@@ -839,7 +846,6 @@ impl Tracker {
             alike: None,
             alike_check: None,
             alike_pairs_empty: std::sync::atomic::AtomicBool::new(false),
-            alike_single_view: std::sync::atomic::AtomicBool::new(false),
             alike_turned: None,
             turn_axes: None,
             turn_axes_done: false,
@@ -968,7 +974,6 @@ impl Tracker {
         self.alike = None;
         self.alike_check = None;
         self.alike_pairs_empty.store(false, std::sync::atomic::Ordering::Relaxed);
-        self.alike_single_view.store(false, std::sync::atomic::Ordering::Relaxed);
         self.alike_turned = None;
         self.turn_axes = None;
         self.turn_axes_done = false;
@@ -1021,8 +1026,10 @@ impl Tracker {
         self.locate_candidate.is_some() || !self.returns.located.is_empty() || self.pending_print.is_some()
     }
 
-    /// Frames needed for one full sweep of stored views while locating.
-    pub fn locate_sweep_frames(&self) -> usize {
+    /// The stored keyframes the locating search starts from: one per place the coarsest gate does
+    /// not reach from another one. Shared by [`Tracker::view_starts`] and
+    /// [`Tracker::locate_sweep_frames`], so the sweep count always matches what the search tries.
+    fn spread_views(&self) -> Vec<&Keyframe> {
         let reach = self.config.gates_mm.first().copied().unwrap_or_default();
         let mut spread: Vec<&Keyframe> = Vec::new();
         for kf in self.keyframes.iter().filter(|k| !k.discarded && k.keyframe) {
@@ -1034,7 +1041,20 @@ impl Tracker {
                 spread.push(kf);
             }
         }
-        Self::screening_frames(spread.len()).max(1)
+        spread
+    }
+
+    /// Frames one full sweep of `starts` stored views needs while locating: the search tries
+    /// [`LOCATE_VIEWS_PER_FRAME`] starts a frame ([`Tracker::locate_frame`]). The pipeline asks
+    /// this through [`Tracker::locate_sweep_frames`] before it changes the platter cut, so it
+    /// must say what the search needs, not half of it (point 3, 2026-12-26).
+    fn locate_sweep_frames_for(starts: usize) -> usize {
+        starts.div_ceil(LOCATE_VIEWS_PER_FRAME)
+    }
+
+    /// Frames needed for one full sweep of stored views while locating.
+    pub fn locate_sweep_frames(&self) -> usize {
+        Self::locate_sweep_frames_for(self.spread_views().len()).max(1)
     }
 
     /// True while the frames after a longer loss fit somewhere, but no place is confirmed yet
@@ -1311,7 +1331,6 @@ impl Tracker {
         self.alike = None;
         self.alike_check = None;
         self.alike_pairs_empty.store(false, std::sync::atomic::Ordering::Relaxed);
-        self.alike_single_view.store(false, std::sync::atomic::Ordering::Relaxed);
         self.alike_turned = None;
         self.turn_axes = None;
         self.turn_axes_done = false;
@@ -1470,7 +1489,6 @@ impl Tracker {
         self.alike = None;
         self.alike_check = None;
         self.alike_pairs_empty.store(false, std::sync::atomic::Ordering::Relaxed);
-        self.alike_single_view.store(false, std::sync::atomic::Ordering::Relaxed);
         self.alike_turned = None;
         self.turn_axes = None;
         self.turn_axes_done = false;
@@ -2583,29 +2601,24 @@ impl Tracker {
     }
 
     /// Whether the turned-frame check must run before a lock: the pair check fired, or it had no
-    /// pairs to compare (point D, 2026-12-26). A pair verdict of "not alike" with pairs present
-    /// clears the part without it.
+    /// pairs to compare (points D and 1, 2026-12-26: a smooth round part stores one view, and a
+    /// round part off the platter's centre slid over 12-14 degrees, too little for a pair and too
+    /// much for one view). A pair verdict of "not alike" with pairs present clears the part
+    /// without it.
     fn needs_turned_check(&self) -> bool {
-        self.alike == Some(true)
-            || (self.alike_pairs_empty.load(std::sync::atomic::Ordering::Relaxed)
-                && self.alike_single_view.load(std::sync::atomic::Ordering::Relaxed))
+        self.alike == Some(true) || self.alike_pairs_empty.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// The look-alike verdict for the status: the pair check's own verdict (a box, a jar), and
-    /// where it had no pairs to compare, the turned-frame check's once it ran (point D,
+    /// where it had no pairs to compare, the turned-frame check's once it ran (points D and 1,
     /// 2026-12-26). The turned-frame check decides the lock, not this flag: a frame that shows a
     /// handle still goes on although the stored views look alike.
     fn alike_verdict(&self) -> Option<bool> {
         match self.alike {
             None => None,
             Some(true) => Some(true),
-            Some(false)
-                if !(self.alike_pairs_empty.load(std::sync::atomic::Ordering::Relaxed)
-                    && self.alike_single_view.load(std::sync::atomic::Ordering::Relaxed)) =>
-            {
-                Some(false)
-            }
-            _ => self.alike_turned.as_ref().map(|(_, refuse)| *refuse),
+            Some(false) if !self.alike_pairs_empty.load(std::sync::atomic::Ordering::Relaxed) => Some(false),
+            _ => self.alike_turned.as_ref().map(|(_, refuse, _)| *refuse),
         }
     }
 
@@ -2673,7 +2686,7 @@ impl Tracker {
             // the next group on the next frame, so the first frame that shows no known surface
             // cannot stall on a long pass (2026-12-26). No place is taken before every group was
             // tried (`frames` below), as before.
-            frames = views.len().div_ceil(LOCATE_VIEWS_PER_FRAME);
+            frames = Self::locate_sweep_frames_for(views.len());
             let group = views.len().min(LOCATE_VIEWS_PER_FRAME);
             let first = self.locate_attempts * group;
             let subset: Vec<Transform> = (0..group).map(|i| views[(first + i) % views.len()]).collect();
@@ -2873,19 +2886,19 @@ impl Tracker {
             // Only the best place can be confirmed, not a weaker one that is merely watched, and
             // only once every stored view has been tried (and the look-alike check has finished).
             let first = self.returns.located.first().filter(|p| p.frames >= frames).map(|p| p.last);
-            // Point D (2026-12-26): a frame that fits just as well turned about a model axis
-            // cannot be placed by its shape. Asked at the lock attempt, once per pose, when the
-            // stored views could not clear the part (the pair check fired or had no pairs).
+            // Points D and 1 (2026-12-26): a frame that fits just as well turned about a model
+            // axis cannot be placed by its shape. Asked at the lock attempt, once per pose, when
+            // the stored views could not clear the part (the pair check fired or had no pairs).
             if fence.is_some() && self.alike.is_some() && confirming.is_some() && self.needs_turned_check() {
                 let (r, _) = confirming.as_ref().unwrap();
-                let asked = self.alike_turned.as_ref().is_some_and(|(p, _)| self.same_fit(p, &r.pose));
+                let asked = self.alike_turned.as_ref().is_some_and(|(p, _, at)| {
+                    self.same_fit(p, &r.pose) && self.locate_attempts.saturating_sub(*at) < TURNED_REASK_FRAMES
+                });
                 let refuse = if asked {
                     self.alike_turned.as_ref().unwrap().1
                 } else {
                     let axes = self.turn_axes();
                     let pair_fired = self.alike == Some(true);
-                    let empty = self.alike_pairs_empty.load(std::sync::atomic::Ordering::Relaxed)
-                        && self.alike_single_view.load(std::sync::atomic::Ordering::Relaxed);
                     let refuse = axes.is_some_and(|axes| {
                         if pair_fired {
                             // The pair verdict stands unless the frame clearly does not fit
@@ -2894,16 +2907,16 @@ impl Tracker {
                             // be placed and a marginal fit cannot talk its way past the verdict.
                             let t = self.fits_turned(&fit_source, target, &r.pose, &axes, &recovery::TURN_SIDES_DEG, false);
                             t.best_apart.is_none_or(|s| s >= t.cand - recovery::TURN_CLEAR_MARGIN)
-                        } else if empty {
-                            // No two stored views to compare (a smooth round part stores one):
-                            // refused only when the surface does not constrain the pose either,
-                            // so a frame with corners or relief still places it.
-                            self.fits_turned(&fit_source, target, &r.pose, &axes, &recovery::TURN_LOCAL_DEG, true).alike
                         } else {
-                            false
+                            // No two stored views far enough apart to compare (a smooth round
+                            // part stores one; a round part off the platter's centre slid over
+                            // 12-14 degrees, point 1): refused only when the surface does not
+                            // constrain the pose either, so a frame with corners or relief still
+                            // places it.
+                            self.fits_turned(&fit_source, target, &r.pose, &axes, &recovery::TURN_LOCAL_DEG, true).alike
                         }
                     });
-                    self.alike_turned = Some((r.pose, refuse));
+                    self.alike_turned = Some((r.pose, refuse, self.locate_attempts));
                     refuse
                 };
                 if refuse {
@@ -2950,19 +2963,8 @@ impl Tracker {
     /// A start at every stored view that the coarsest gate does not reach from another one, each
     /// placed by matching the frame's centroid to the keyframe's.
     fn view_starts(&self, source: &[(Vec3, Vec3)]) -> Vec<Transform> {
-        let reach = self.config.gates_mm.first().copied().unwrap_or_default();
-        let mut spread: Vec<&Keyframe> = Vec::new();
-        for kf in self.keyframes.iter().filter(|k| !k.discarded && k.keyframe) {
-            let near = |c: &&Keyframe| {
-                c.pose.translation.distance(kf.pose.translation) < reach
-                    && c.pose.rotation.angle_between(kf.pose.rotation) < 2.0 * self.config.slow_rotation_rad
-            };
-            if !spread.iter().any(near) {
-                spread.push(kf);
-            }
-        }
         let centroid = source.iter().map(|(p, _)| *p).sum::<Vec3>() / source.len().max(1) as f32;
-        spread
+        self.spread_views()
             .into_iter()
             .map(|kf| {
                 let rotation = kf.pose.rotation;
@@ -3391,6 +3393,9 @@ pub(crate) fn surfel_point(s: &Surfel) -> Point3D {
 
 #[cfg(test)]
 mod return_tests;
+
+#[cfg(test)]
+mod continue_probes;
 
 #[cfg(test)]
 mod tests {

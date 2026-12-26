@@ -4,7 +4,7 @@
 use super::tests::{at_x, depth_of};
 use super::*;
 
-type Surface = Vec<(Vec3, Vec3)>;
+pub(super) type Surface = Vec<(Vec3, Vec3)>;
 
 const CENTRE: Vec3 = Vec3::new(0., 250., 0.);
 
@@ -69,28 +69,28 @@ fn dense_view(scene: &[(Vec3, Vec3)], pose: &Transform, seed: u64, noise: f32) -
     (cloud, DepthMap::new(w as u32, h as u32, 0.01, data).with_intrinsics(k))
 }
 
-struct Pass {
-    tracker: Tracker,
+pub(super) struct Pass {
+    pub(super) tracker: Tracker,
     /// The pose of the first frame is the origin of the pass.
-    first: Option<Transform>,
-    frame: u64,
+    pub(super) first: Option<Transform>,
+    pub(super) frame: u64,
     /// Whether the last frame was found again and waits for another one.
     relocalized: bool,
     /// How far a point is off its surface at most (mm).
-    noise: f32,
+    pub(super) noise: f32,
     /// Frames as [`dense_view`] makes them, not [`view`].
-    dense: bool,
+    pub(super) dense: bool,
 }
 
 impl Pass {
-    fn new(turntable: bool) -> Self {
+    pub(super) fn new(turntable: bool) -> Self {
         let mut tracker = Tracker::new();
         tracker.set_turntable_turn_limit(turntable);
         Self { tracker, first: None, frame: 0, relocalized: false, noise: 0.1, dense: false }
     }
 
     /// Shows one frame. The error of its pose (mm, degrees) if it was placed.
-    fn see(&mut self, ms: u64, scene: &[(Vec3, Vec3)], pose: &Transform) -> Option<(f32, f32)> {
+    pub(super) fn see(&mut self, ms: u64, scene: &[(Vec3, Vec3)], pose: &Transform) -> Option<(f32, f32)> {
         let shown = if self.dense { dense_view } else { view };
         let (cloud, depth) = shown(scene, pose, self.frame + 1, self.noise);
         self.frame += 1;
@@ -125,20 +125,20 @@ impl Pass {
     }
 
     /// The first of `frames` frames, `dt` ms apart, that is placed, and its error.
-    fn found(&mut self, scene: &[(Vec3, Vec3)], from: u64, dt: u64, frames: u64, path: impl Fn(u64) -> Transform) -> Option<(u64, f32, f32)> {
+    pub(super) fn found(&mut self, scene: &[(Vec3, Vec3)], from: u64, dt: u64, frames: u64, path: impl Fn(u64) -> Transform) -> Option<(u64, f32, f32)> {
         (0..frames).find_map(|i| {
             let ms = from + i * dt;
             self.see(ms, scene, &path(ms)).map(|(mm, deg)| (i, mm, deg))
         })
     }
 
-    fn reason(&self) -> &'static str {
+    pub(super) fn reason(&self) -> &'static str {
         self.tracker.last_fit().loss_reason.unwrap_or_default()
     }
 }
 
 /// A surface y = 250 - h(x, z), 360 mm long and 150 mm high, seen from -Y.
-fn plate(h: impl Fn(f32, f32) -> f32) -> Surface {
+pub(super) fn plate(h: impl Fn(f32, f32) -> f32) -> Surface {
     let mut points = Vec::new();
     for i in -130..230 {
         for j in -75..75 {
@@ -184,7 +184,7 @@ fn bent(plate: &Surface, radius: f32) -> Surface {
 
 /// A table with blocks: their corner (x, z), size (x, z) and height. The sides are drafted, so that
 /// the scanner sees them.
-fn table(blocks: Vec<[f32; 5]>) -> impl Fn(f32, f32) -> f32 {
+pub(super) fn table(blocks: Vec<[f32; 5]>) -> impl Fn(f32, f32) -> f32 {
     move |x, z| {
         let height = |b: &[f32; 5]| {
             let inside = (x - b[0]).min(b[0] + b[2] - x).min(z - b[1]).min(b[1] + b[3] - z);
@@ -204,7 +204,7 @@ fn desk(piece: f32) -> Surface {
 }
 
 /// An upright post, 65 mm high, whose section is given by its radius over the angle.
-fn post(radius: impl Fn(f32) -> f32) -> Surface {
+pub(super) fn post(radius: impl Fn(f32) -> f32) -> Surface {
     let mut points = Vec::new();
     for i in 0..360 {
         let a = (i as f32).to_radians();
@@ -222,23 +222,23 @@ fn post(radius: impl Fn(f32) -> f32) -> Surface {
 }
 
 /// Turned by half this post looks the same.
-fn twin(a: f32) -> f32 {
+pub(super) fn twin(a: f32) -> f32 {
     32. + 7. * (2. * a).cos() + 2.5 * (4. * a + 0.7).sin()
 }
 
 /// No two sides of this one are alike.
-fn uneven(a: f32) -> f32 {
+pub(super) fn uneven(a: f32) -> f32 {
     twin(a) + 5. * (a - 1.).cos() + 3. * (3. * a).sin()
 }
 
 /// The scanner's pose on a platter turned by `deg`.
-fn turned(deg: f32) -> Transform {
+pub(super) fn turned(deg: f32) -> Transform {
     let rotation = Quat::from_rotation_z(deg.to_radians());
     Transform { rotation, translation: CENTRE - rotation * CENTRE, scale: Vec3::ONE }
 }
 
 /// 10 degrees a second.
-fn turning(ms: u64) -> Transform {
+pub(super) fn turning(ms: u64) -> Transform {
     turned(0.01 * ms as f32)
 }
 
@@ -999,7 +999,7 @@ fn a_turn_by_hand_in_a_pause_is_no_turn_of_the_platter() {
 }
 
 /// A post with `n` flat sides, 28 mm from its axis.
-fn prism(n: f32) -> impl Fn(f32) -> f32 {
+pub(super) fn prism(n: f32) -> impl Fn(f32) -> f32 {
     move |a| {
         let step = std::f32::consts::TAU / n;
         (28. / (a.rem_euclid(step) - step / 2.).cos()).min(35.)
@@ -1135,7 +1135,7 @@ fn continue_pass_in_numbers() {
 }
 
 /// A round platter with `parts` standing on it: their section, place (mm off its centre) and height.
-fn platter(parts: &[(&dyn Fn(f32) -> f32, Vec3, f32)]) -> Surface {
+pub(super) fn platter(parts: &[(&dyn Fn(f32) -> f32, Vec3, f32)]) -> Surface {
     let floor = CENTRE - Vec3::Z * 33.;
     let mut points = Vec::new();
     for i in -90..=90 {
@@ -1165,7 +1165,7 @@ fn platter(parts: &[(&dyn Fn(f32) -> f32, Vec3, f32)]) -> Surface {
 }
 
 /// The scanner beside the platter, looking down on it, the platter turned by `deg`.
-fn above(deg: f32) -> Transform {
+pub(super) fn above(deg: f32) -> Transform {
     compose(&turned(deg), &{
         let rotation = Quat::from_rotation_x(-35f32.to_radians());
         Transform { rotation, translation: CENTRE - rotation * CENTRE, scale: Vec3::ONE }
@@ -1173,7 +1173,7 @@ fn above(deg: f32) -> Transform {
 }
 
 /// Three things on a platter.
-fn three_things() -> Surface {
+pub(super) fn three_things() -> Surface {
     let round = |r: f32| move |_: f32| r;
     platter(&[(&round(14.), Vec3::new(-18., 10., 0.), 45.), (&round(11.), Vec3::new(22., 14., 0.), 28.), (&|a| 0.4 * prism(4.)(a), Vec3::new(4., -24., 0.), 20.)])
 }
@@ -1393,7 +1393,7 @@ fn continue_pass_bounds_work_per_frame_on_unknown_and_known_views() {
 }
 
 /// D diagnostic (temporary): a smooth round part continued at four sides, with and without a platter.
-fn cylinder(r: f32, h: f32, section: impl Fn(f32) -> f32) -> Surface {
+pub(super) fn cylinder(r: f32, h: f32, section: impl Fn(f32) -> f32) -> Surface {
     let mut points = Vec::new();
     for i in 0..360 {
         let a = (i as f32).to_radians();
@@ -1485,4 +1485,184 @@ fn continue_pass_finds_a_round_part_whose_frame_shows_its_feature() {
         "relief shown: {found:?} {}",
         pass.reason()
     );
+}
+
+/// Point 1 (2026-12-26): a round part that stands off the platter's centre. Its tracked poses
+/// slid over 12-14 degrees — too little for the stored-view pair check (sides more than 45
+/// degrees apart) — so no look-alike check ran and Continue Pass went on at a wrong place (26 of
+/// these 32 cases on the code before the fix, up to 392 mm / 146 degrees off). The turned-frame
+/// check now runs whenever the pair list is empty, and no case locks wrong.
+#[test]
+fn continue_pass_refuses_a_round_part_off_the_platters_centre() {
+    for r in [20f32, 32.] {
+        let round = move |_: f32| r;
+        let scene = platter(&[(&round, Vec3::new(25., 10., 0.), 40.)]);
+        for turntable in [false, true] {
+            for noise in [0.1f32, 0.8] {
+                let again = on_a_platter(&scene, turntable, 180, noise);
+                for side in [20f32, 110., 200., 290.] {
+                    let mut pass = again();
+                    let found = pass.found(&scene, 100_000, 50, 12, |ms| above(side - (ms - 100_000) as f32 * 0.004));
+                    assert!(
+                        found.is_none_or(|(_, mm, deg)| mm < 8. && deg < 5.),
+                        "r={r} tt={turntable} noise={noise} side={side}: locked wrong at {found:?} {}",
+                        pass.reason()
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Point 3 (2026-12-26): `locate_sweep_frames` must say what the locating search needs — one
+/// group of LOCATE_VIEWS_PER_FRAME (32) starts a frame — not half of it (the recovery path's 64
+/// a frame), or the pipeline changes the platter cut before every stored view was tried with it.
+#[test]
+fn locate_sweep_frames_says_what_the_locating_search_needs() {
+    let scene = post(uneven);
+    let mut pass = Pass::new(true);
+    pass.track(&scene, 0, 2000, turning);
+    for deg in (0..360).step_by(10) {
+        let pose = turned(deg as f32);
+        let (seen, _) = view(&scene, &pose, 500 + deg, 0.1);
+        let seen: Vec<_> = seen.points.iter().map(|p| (Vec3::from(p.position), Vec3::from(p.normal))).collect();
+        pass.tracker.registration_model_add(&pose, &seen, None);
+    }
+    // 96 stored views over the turn and in height, all further apart than the coarsest gate.
+    let like = pass.tracker.keyframes().last().unwrap().to_data();
+    let views = (0..96u64).map(|id| {
+        let mut pose = turned(10. * (id % 12) as f32);
+        pose.translation.z += 35. * (id / 12) as f32;
+        Keyframe::from_data(KeyframeData { id, pose, ..like.clone() })
+    });
+    pass.tracker.keyframes = views.collect();
+    let starts = pass.tracker.view_starts(&[(CENTRE, Vec3::Y)]).len();
+    assert!(starts >= 65, "the case needs more than 64 starts, got {starts}");
+    // The search tries LOCATE_VIEWS_PER_FRAME starts a frame, so a full sweep needs
+    // ceil(starts / 32) frames; the old code said ceil(starts / 64), the recovery path's grouping.
+    let needed = starts.div_ceil(LOCATE_VIEWS_PER_FRAME);
+    assert!(needed > starts.div_ceil(64), "the case must tell the two groupings apart: {starts} starts");
+    assert_eq!(pass.tracker.locate_sweep_frames(), needed);
+}
+
+/// Point 4 (2026-12-26): a refusal of the turned-frame check must not stay while the pose is
+/// near — also when it came from a partly covered frame, which the next frames may see through.
+/// The verdict is reused for five frames and asked again after that; the re-ask frames stay
+/// within the per-frame fit bound.
+#[test]
+fn continue_pass_asks_the_turned_check_again_after_five_frames() {
+    let plain = cylinder(32., 64., |_| 0.);
+    let mut pass = reopened(&plain, 180, 0.1);
+    let mut verdicts: Vec<(u64, bool, usize)> = Vec::new();
+    for i in 0..12u64 {
+        let ms = 100_000 + i * 50;
+        let found = pass.see(ms, &plain, &turned(30. - (ms - 100_000) as f32 * 0.004));
+        assert!(found.is_none(), "frame {i}: the smooth round part locked at {found:?}");
+        assert!(pass.tracker.search_fits() <= 150, "frame {i}: {} fits", pass.tracker.search_fits());
+        if let Some((_, refuse, at)) = pass.tracker.alike_turned {
+            verdicts.push((i, refuse, at));
+        }
+    }
+    // Refused from the second frame on, every frame the lock attempt was reached.
+    assert!(verdicts.len() >= 10, "the lock attempt must be reached on the frames: {verdicts:?}");
+    assert!(verdicts.iter().all(|(_, refuse, _)| *refuse), "{verdicts:?}");
+    let (first_frame, _, first_at) = verdicts[0];
+    // Reused while the pose is near and fewer than five frames have passed ...
+    assert!(
+        verdicts.iter().filter(|(i, _, _)| *i < first_frame + TURNED_REASK_FRAMES as u64).all(|(_, _, at)| *at == first_at),
+        "verdict not reused within the window: {verdicts:?}"
+    );
+    // ... and asked again after five frames, then every five frames.
+    assert!(
+        verdicts.iter().any(|(_, _, at)| *at == first_at + TURNED_REASK_FRAMES),
+        "never asked again after five frames: {verdicts:?}"
+    );
+}
+
+
+/// Point 5 (2026-12-26), rule 1: no lock before the look-alike check has finished. A full-turn
+/// pass of a part whose sides all differ stores 361 views, and the pair check needs three frames
+/// for them. On the second frame a place is already confirming, but the check is still running,
+/// so the frame is not locked; it locks right on the third. With the gate switched off the second
+/// frame locks already, before the check could have refused it.
+#[test]
+fn continue_pass_locks_only_once_the_look_alike_check_has_finished() {
+    let scene = post(uneven);
+    let mut pass = reopened(&scene, 360, 0.1);
+    let mut locked = None;
+    for i in 0..6u64 {
+        let ms = 100_000 + i * 50;
+        let found = pass.see(ms, &scene, &turned(90. - (ms - 100_000) as f32 * 0.004));
+        if i == 1 {
+            // A place confirms ("confirming" is only said when one does), but the check over the
+            // stored views has not finished, so the frame must not lock.
+            assert!(found.is_none(), "frame 1 locked at {found:?} before the look-alike check finished");
+            assert!(pass.tracker.alike.is_none(), "frame 1: the check should still be running");
+            assert_eq!(pass.reason(), "confirming", "frame 1: no place was waiting, the case proves nothing");
+        }
+        if let Some((mm, deg)) = found {
+            locked = Some((i, mm, deg));
+            break;
+        }
+    }
+    let (i, mm, deg) = locked.expect("the known side must lock once the check has finished");
+    assert!(i >= 2, "locked on frame {i}, before the look-alike check finished");
+    assert!(mm < 5. && deg < 3., "locked wrong: {mm} mm, {deg} deg");
+}
+
+/// Point 5 (2026-12-26), rule 2: an independent start has to lead to a place once, not on every
+/// frame (`Place::note_reached`). On a turntable pass continued while the platter turns on, the
+/// stored views fall behind the part: after the first frames no independent start leads to the
+/// right place again, and without the rule the pass is never placed although the place fits and
+/// looks as the pass did there. With it, the place reached once is followed and locks right.
+#[test]
+fn continue_pass_follows_a_place_an_independent_start_reached_once() {
+    let scene = post(uneven);
+    let mut pass = Pass::new(true);
+    pass.noise = 0.1;
+    for ms in (0..18_000).step_by(100) {
+        pass.see(ms, &scene, &turning(ms));
+    }
+    let stored: Vec<_> = pass.tracker.keyframes().iter().map(|k| k.to_data()).collect();
+    assert_eq!(stored.len(), 180, "the case needs the full turn stored");
+    let mut again = Pass::new(true);
+    again.noise = 0.1;
+    again.tracker = Tracker::from_keyframes(TrackerConfig::default(), stored.iter().map(|k| Keyframe::from_data(k.clone())).collect());
+    again.tracker.set_turntable_turn_limit(true);
+    (again.first, again.frame) = (Some(turned(0.)), 5000);
+    assert!(again.tracker.begin_locating());
+    // The platter turns on at 10 deg/s from 200 degrees, 20 degrees past the scanned arc.
+    let found = again.found(&scene, 100_000, 50, 8, |ms| turned(200. + (ms - 100_000) as f32 * 0.01));
+    assert!(
+        found.is_some_and(|(_, mm, deg)| mm < 5. && deg < 3.),
+        "the place reached once must be followed to a right lock within eight frames: {found:?} {}",
+        again.reason()
+    );
+}
+
+/// Point 5 (2026-12-26), rule 3: a residual under VIEW_RESIDUAL_MM (0.15 mm) never counts against
+/// a place ([`Tracker::looks_known`]). A frame ten times noisier than the clean pass lies on the
+/// model by its own noise — over VIEW_RESIDUAL times the stored view's residual, but under the
+/// floor — and must still look known; without the floor it counts as worse and the place is
+/// refused.
+#[test]
+fn continue_pass_residual_floor_admits_a_frame_no_rougher_than_its_own_noise() {
+    let scene = post(uneven);
+    let mut pass = Pass::new(false);
+    pass.noise = 0.02;
+    for i in 0..=40u64 {
+        pass.see(i * 50, &scene, &turned(i as f32));
+    }
+    let target = PlaneTarget::new(scene.iter().map(|p| p.0).collect(), scene.iter().map(|p| p.1).collect());
+    let pose = turned(30.);
+    let (cloud, _) = view(&scene, &pose, 999, 0.2);
+    let source: Vec<(Vec3, Vec3)> = cloud.points.iter().map(|p| (Vec3::from(p.position), Vec3::from(p.normal))).collect();
+    let gate = pass.tracker.config.gates_mm.last().copied().unwrap_or(1.);
+    let (_, rms) = point_to_plane::residual(&source, &target, &pose, gate);
+    // The case must lie between the plain comparison (VIEW_RESIDUAL times the stored view's
+    // residual, hundredths of a millimetre here) and the floor, or it proves nothing.
+    assert!(rms > 0.05 && rms < 0.15, "rms {rms} mm must lie in the floor's window");
+    let fence = pass.tracker.stored_fence(0.0);
+    let look = pass.tracker.looks_known(&source, &target, &pose, fence);
+    assert_eq!(look, recovery::Look::Same, "rms {rms} mm must stay under the 0.15 mm floor");
 }

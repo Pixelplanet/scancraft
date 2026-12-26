@@ -1179,3 +1179,21 @@ scan, save, exact replay); plug/unplug, a moving-scanner scan and the review fin
   `recover_gap` return path runs only the pair check; on the flat-end cylinder scene a wide shallow flat
   still locks ~40 deg wrong at low noise and handle/slot are over-refused there (pre-existing,
   byte-identical before/after). Simulator only.
+- 2026-12-26 (agent pool, branch `agent/j-20261226-134827-87b6`) — **The independent review's seven Continue Pass
+  points, measured and answered** (report `docs/reports/2026-12-26-continue-turntable.md` section F; the review's
+  measuring programs wired in as `continue_probes.rs`, point 0). Point 1 HIGH fixed (`2bd00012`): the turned-frame
+  check runs whenever the stored-view pair list is empty — probe_round "platter off 25" arc 180: 26 of 32 wrong ->
+  0 (all refused), new test fails on the base. Measured cost, written down in open-issues 4.18: on the platter
+  scenes of `continue_pass_on_a_platter_in_numbers` the widened check refuses right places at known sides (three
+  things 28 -> 19 right, uneven 19 -> 11, box 8 -> 0, wrong already 0 there) because a turned fit keeps its
+  point-to-plane share on a flat platter; a visibility-gate follow-up was measured inert and reverted. probe_fuzz
+  identical row by row; probe_continue wrong 700 -> 606 for right 512 -> 501. Point 2 measured, left as is (every
+  probe_noise row identical on base, head and `c5a550b2`, where `looks_known` does not exist; the refusals come
+  from the older residual fence). Point 3 fixed (`c7a47e5b`, shared `spread_views`/`locate_sweep_frames_for`),
+  point 4 fixed (`271a79bd`, turned verdict re-asked after 5 frames), point 5 fixed (`d92a1147`, three tests each
+  seen failing with its rule off). Point 6 measured, not changed: the late-loss crop widening (`volume_drift_mm`
+  vs `step_drift_mm`) is identical in every metric on all 30 turntable-motion benchmark cases incl. the ten with
+  losses of 77-170 frames, and in the pipeline loss tests (the old line fails
+  `a_platter_stopped_during_an_unpaused_loss_recovers`, the new line passes it — better in that one place,
+  worse nowhere). Point 7 written down (open-issues 4.18). Slam suite 196 passed, 9 ignored; pipeline 194
+  passed, 24 ignored; app Continue tests 26 passed, 1 ignored. Simulator only, no scanner.
