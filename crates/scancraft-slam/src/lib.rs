@@ -546,6 +546,13 @@ const MAX_COARSE_VOXELS: i32 = 64;
 const SEED_VIEWS: u32 = 1000;
 /// Fewest registration surfels a frame needs to be aligned by ICP.
 const MIN_ALIGN_SURFELS: usize = 50;
+/// Review point 1 (run 3): two independent starts' fits of the SAME frame that land further
+/// apart than this are different minima, not fit noise — the placement is contested and no lock
+/// may come from it ([`Tracker::locate_step`]). Fits of one minimum agree to well under a
+/// millimetre; distinct minima (one repeat apart on a repeating print) are millimetres and
+/// degrees apart.
+const LOCATED_APART_MM: f32 = 5.0;
+const LOCATED_APART_RAD: f32 = 0.035;
 /// Turntable turn limit ([`Tracker::set_turntable_turn_limit`]): how far back the platter's turn
 /// rate is measured, the rate assumed before a second of it is known, the least rate allowed, and
 /// the slack on top (pose noise, a turn that sped up).
@@ -2575,18 +2582,25 @@ impl Tracker {
         let mut best: Option<(point_to_plane::AlignResult, f32)> = None;
         let mut accepted: Option<(point_to_plane::AlignResult, f32, Transform, bool)> = None;
         let mut confirming: Option<(point_to_plane::AlignResult, f32)> = None;
-        for (guess, independent) in guesses {
+        // Review point 1 (run 3): the surface-gate-passing fits of the INDEPENDENT starts, kept
+        // whether or not they agree with the colour pose. `colour_consistent` hides a
+        // disagreement between the independent starts and the colour pose, and a lock that only
+        // the colour side of the frame supports is exactly a guessed repeat.
+        let mut independent_fits: Vec<Transform> = Vec::new();
+        for (guess, independent) in guesses.into_iter() {
             let r = match cut.as_deref() {
                 Some(cut) => point_to_plane::align_cut(source, target, guess, &self.config.gates_mm, self.config.iterations_per_gate, Some(cut)),
                 None => align(source, target, guess, &self.config.gates_mm, self.config.iterations_per_gate),
             };
             let c = depth.map_or(0.0, |(d, k)| self.visibility_conflict(&r.pose, d, k));
-            if r.inliers >= self.registration_limit
+            let surface_ok = r.inliers >= self.registration_limit
                 && r.inlier_ratio >= self.config.relocalize_min_inlier_ratio.max(self.config.min_inlier_ratio)
                 && r.rmse_mm <= self.config.max_rmse_mm
-                && c <= self.config.relocalize_max_visibility_conflict.min(self.config.max_visibility_conflict)
-                && self.colour_consistent(&r.pose)
-            {
+                && c <= self.config.relocalize_max_visibility_conflict.min(self.config.max_visibility_conflict);
+            if independent && surface_ok {
+                independent_fits.push(r.pose);
+            }
+            if surface_ok && self.colour_consistent(&r.pose) {
                 if independent && candidate.is_some_and(|p| self.confirms(&r.pose, &p)) && confirming.as_ref().is_none_or(|(a, _)| better(&r, a)) {
                     confirming = Some((r, c));
                 }
@@ -2599,9 +2613,30 @@ impl Tracker {
             }
         }
         if let Some((r, c)) = confirming {
-            self.locate_candidate = None;
-            self.locate_origin = None;
-            return Located::Lock(r, c);
+            // Review point 1 (run 3): a lock needs evidence that tells the chosen place from its
+            // rivals. Two independent starts that fit this frame's surface well but land in
+            // different minima say the frame cannot be placed for certain — on a print that
+            // repeats, the colour matches support the wrong repeat unanimously (measured: no
+            // rival among the frame's own correspondences), and the surface of a revolved part
+            // cannot tell two spins apart, so the disagreement between independent starts is the
+            // only rival evidence there is. Measured on H_1_230_0.5_7.46128_0_0.3_0+shape=1
+            // +repeat=4+around=1+clutter=0+period=150+cont=8-5 with a one-repeat jump during the
+            // pause: without this check frames 11-13 fused 45-46 degrees wrong (peak 27.54 mm);
+            // with it the pass stays lost, as the off variant does. Fits of one minimum agree to
+            // fit noise; different minima are millimetres and degrees apart, so the margin is
+            // tight on purpose — `confirms`' slow-motion limits (25 mm) bridge distinct minima.
+            // Scoped to the frames the joint colour fit is armed on (the pipeline arms it only
+            // with a colour pose): those are the frames whose lock a colour majority can carry,
+            // and the surface-only locating path keeps its 2026-12-10 rules unchanged.
+            let contested = self.joint_colour && independent_fits.iter().any(|p| {
+                p.translation.distance(r.pose.translation) > LOCATED_APART_MM
+                    || p.rotation.angle_between(r.pose.rotation) > LOCATED_APART_RAD
+            });
+            if !contested {
+                self.locate_candidate = None;
+                self.locate_origin = None;
+                return Located::Lock(r, c);
+            }
         }
         if let Some((r, c, start, independent)) = accepted {
             // The start to try again next frame: this fit's own if independent, else the one the

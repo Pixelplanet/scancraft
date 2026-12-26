@@ -2359,6 +2359,44 @@ fn review_all_lost_frames_are_counted() {
     assert_eq!(v.fused_wrong, 0);
 }
 
+/// Review point 1: a repeat lock needs evidence that tells the chosen place from its rivals.
+/// The scene is a cylinder (15 mm Y offset) whose print repeats every 45 degrees; the object
+/// jumps exactly one repeat during the Continue pause. The frame's own colour matches support
+/// the wrong repeat unanimously (measured: no rival among the frame's correspondences), and a
+/// revolved surface cannot tell two spins apart, so nothing in the frame distinguishes the
+/// right place: the pass must stay lost, as the off variant does, instead of fusing frames
+/// 11-13 45-46 degrees wrong (peak 27.54 mm) the way the old code did. The rival evidence the
+/// fix uses is the independent re-location starts: two of them fitting this frame's surface
+/// well but landing in different minima mean the placement is contested and no lock may come
+/// from it (`Tracker::locate_step`, LOCATED_APART_MM/RAD).
+#[test]
+fn review_repeat_lock_needs_independent_rival_evidence() {
+    let mut spec = scene_named("H_1_230_0.5_7.46128_0_0.3_0+shape=1+repeat=4+around=1+clutter=0+period=150+cont=8-5", Some(13));
+    spec.joint.fit_weight = 3.0;
+    spec.tweak.jump = Some((8, 45));
+    let run = run_scene(&spec, &joint());
+    let v = verdicts(&run);
+    println!(
+        "REVIEW_P1 jump: frames={} lost={} lost_at_end={} fused={} fused_wrong={} tracked_wrong={} worst={:.2}mm/{:.2}deg",
+        run.recs.len(), v.lost, v.lost_at_end, v.fused, v.fused_wrong, v.tracked_wrong, v.worst_fused_mm, v.worst_fused_deg
+    );
+    assert_eq!(v.fused_wrong, 0, "a repeat-off pose was fused after Continue");
+    assert_eq!(v.tracked_wrong, 0, "a repeat-off pose was tracked after Continue");
+    // Positive control: an ordinary Continue (review finding 5's scene) must still lock and
+    // track — a fix that refuses every Continue lock is not a fix.
+    let mut control = scene_named("H_6_270_0.4_9_30_0.3_2+cont=20-5+period=150", Some(30));
+    control.joint.fit_weight = 3.0;
+    let run = run_scene(&control, &joint());
+    let v = verdicts(&run);
+    let continued = run.recs.iter().skip(19).filter(|r| r.tracked()).count();
+    println!(
+        "REVIEW_P1 control: lost={} fused={} fused_wrong={} tracked_wrong={} continued_tracked={}",
+        v.lost, v.fused, v.fused_wrong, v.tracked_wrong, continued
+    );
+    assert_eq!((v.lost, v.fused, v.fused_wrong, v.tracked_wrong), (1, 19, 0, 0), "the ordinary Continue control changed: {v:?}");
+    assert!(continued > 0, "the ordinary Continue no longer tracks");
+}
+
 /// Review finding 5: opening a project and continuing must restore the actual colour tracking
 /// references and joint locating context, not rebuild different ones from the saved RGB pictures.
 /// The disk run rebuilds the slam tracker and round-trips the versioned sidecar at Continue.
