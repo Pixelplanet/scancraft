@@ -1153,3 +1153,16 @@ scan, save, exact replay); plug/unplug, a moving-scanner scan and the review fin
   while a name field has the keys (testable seam `name_field_has_keys`, `c832eced`), and the window
   title shows the active project's given name (`ScanCraft <version> — <name>`; untitled, read-only
   and recovered keep the plain title, `ee500cde`).
+- 2026-12-26 (agent pool, branch `agent/j-20261225-235551-6543`) — **Continue Pass on a turntable: A/B/C
+  fixed, D diagnosed and left open** (`docs/reports/2026-12-26-continue-turntable.md`). A: a continued
+  session uses the pass's own platter (its region in the pass's frame, a second candidate for cutting
+  before a place is found; a really changed platter stays on its own detection; saved and replayed behave
+  like live). B: a return after the platter stopped during the loss is let through on `PlaceChecks`
+  evidence as strong as Continue Pass asks — `RETURN_TURN` not widened. C: the look-alike check works in
+  batches of 90 view pairs a frame with a fast pre-filter and finishes at once on the `recover_gap` path;
+  worst frame 882 -> 147 ms in the bound test (work bounded in fits, not ms). The two number measurements
+  before/after: wrong did not rise in any row. D not fixed: a smooth cylinder stores one keyframe
+  (point-to-plane cannot see a turn about its own axis, the pose slides), so `sides_alike` has no two
+  views far apart and never fires — the tester's 48/48 cases reproduced on the simulator; a part with a
+  handle or slot is over-refused. Fix direction (ask whether the frame fits turned about the part's axis)
+  written in open-issues 4.18. Simulator only, no scanner.
