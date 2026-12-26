@@ -318,10 +318,11 @@ fn put_tree(dir: &std::path::Path, files: &std::collections::BTreeMap<String, Ve
     }
 }
 
-/// After an injected failure, open recovers first. The regular files must be exactly one whole
-/// reference version; every retained copy must belong to one of them, and no journal-listed file
-/// may have lost all of its copies. This is stronger than comparing directory listings: a safe
-/// leftover may stay, but a mixed project, a changed byte or a destroyed copy fails.
+/// After an injected failure, an open settles the save folders first: a recorded swap whose
+/// project file is still the recorded old or new one is finished, anything else is set aside.
+/// The regular files must then be exactly one whole reference version (save folders and set-aside
+/// ones are not project files). This is stronger than comparing directory listings: a mixed
+/// project or a changed byte fails.
 fn assert_whole_after_failed_save(
     folder: &std::path::Path,
     old: &std::collections::BTreeMap<String, Vec<u8>>,
@@ -334,66 +335,21 @@ fn assert_whole_after_failed_save(
         files
             .iter()
             .filter(|(rel, _)| {
-                let rel = rel.as_str();
-                ![
-                    scancraft_io::fsutil::SAVE_JOURNAL_FILE,
-                    scancraft_io::fsutil::SAVE_DONE_FILE,
-                    ".scancraft-save.json.tmp",
-                    ".scancraft-save.done.tmp",
-                    ".scancraft.lock",
-                ]
-                .contains(&rel)
-                    && !rel.ends_with(".save.tmp")
-                    && !rel.ends_with(".old.tmp")
+                let first = rel.split('/').next().unwrap_or(rel.as_str());
+                !first.starts_with(".scancraft-save-") && !first.starts_with("unfinished-save-") && rel.as_str() != ".scancraft.lock"
             })
             .map(|(rel, bytes)| (rel.clone(), bytes.clone()))
             .collect::<Tree>()
     };
-    let recovery = scancraft_io::fsutil::recover_interrupted_save(folder);
+    // What an open does first (the caller has cleared any injected block).
+    let settled = scancraft_io::fsutil::settle_save_folders(folder);
+    assert!(settled.refused.is_none(), "{ctx}: the open refuses: {:?}", settled.refused);
     let now = tree(folder);
     let (now_regular, old_regular, new_regular) = (regular(&now), regular(old), regular(new));
     let old_match = now_regular == old_regular;
     let new_match = now_regular == new_regular;
-    assert!(old_match ^ new_match, "{ctx}: not exactly one whole version (old={old_match}, new={new_match}); recovery: {recovery:?}");
-    for (rel, bytes) in &now {
-        let (base, old_copy) = if let Some(base) = rel.strip_suffix(".old.tmp") {
-            (base, true)
-        } else if let Some(base) = rel.strip_suffix(".save.tmp") {
-            (base, false)
-        } else {
-            continue;
-        };
-        let intact = [old, new].into_iter().any(|reference| {
-            reference.get(base).is_some_and(|expected| {
-                if old_copy {
-                    expected == bytes
-                } else {
-                    bytes.len() <= expected.len() && expected.starts_with(bytes)
-                }
-            })
-        });
-        assert!(intact, "{ctx}: retained {rel} is not an intact copy or write prefix of {base}");
-    }
-    if let Ok(bytes) = std::fs::read(scancraft_io::fsutil::save_journal_path(folder)) {
-        let journal: scancraft_io::fsutil::SaveJournal = serde_json::from_slice(&bytes).expect("a readable save record");
-        for file in &journal.files {
-            let old_copy = format!("{}.old.tmp", file.path);
-            let new_copy = format!("{}.save.tmp", file.path);
-            assert!(
-                [file.path.as_str(), old_copy.as_str(), new_copy.as_str()].into_iter().any(|rel| now.contains_key(rel)),
-                "{ctx}: every copy of journal-listed {} is gone",
-                file.path
-            );
-            if let Some(current) = now.get(&file.path) {
-                assert!(
-                    [old, new].into_iter().any(|reference| reference.get(&file.path) == Some(current)),
-                    "{ctx}: current {} matches no complete reference version",
-                    file.path
-                );
-            }
-        }
-    }
-    let (back, unread) = project::load_readable(folder).unwrap_or_else(|e| panic!("{ctx}: the recovered project does not open: {e}"));
+    assert!(old_match ^ new_match, "{ctx}: not exactly one whole version (old={old_match}, new={new_match}); settled: {settled:?}");
+    let (back, unread) = project::load_readable(folder).unwrap_or_else(|e| panic!("{ctx}: the settled project does not open: {e}"));
     assert!(unread.is_empty(), "{ctx}: {unread:?}");
     assert_eq!(back.passes.len(), 2, "{ctx}: every pass is there");
     assert_eq!(back.notes, if old_match { "version 1" } else { new_notes }, "{ctx}: the readable project is the matched whole version");
@@ -1905,7 +1861,8 @@ include!("audit_texts_tests.rs");
 // ------------------------------------------- the independent review of 2026-12-24
 
 /// On Windows a file that another program holds open cannot be replaced. Whichever file of the
-/// save that is, the project stays as it was, also on a drive without hard links.
+/// save that is, the save says so, and the open (which settles the save folders first) finishes
+/// the swap: the project is one whole version, and once the file is free the same save works.
 #[test]
 fn a_save_that_cannot_replace_one_file_leaves_the_project_as_it_was() {
     use scancraft_io::fsutil::{block_replacing, fail_writes_after};
@@ -1922,18 +1879,16 @@ fn a_save_that_cannot_replace_one_file_leaves_the_project_as_it_was() {
         let files = fail_writes_after(None);
         let new = tree(&folder);
         assert!(files.len() > 5, "{files:?}");
-        for no_links in [false, true] {
-            for (path, _) in &files {
-                put_tree(&folder, &old);
-                block_replacing(Some(path), no_links);
-                let saved = project::save(&folder, &rich_project(version));
-                block_replacing(None, false);
-                assert!(saved.is_err(), "{}", path.display());
-                assert_whole_after_failed_save(&folder, &old, &new, &format!("version {version}"), &format!("{} (no_links={no_links})", path.display()));
-            }
+        for (path, _) in &files {
+            put_tree(&folder, &old);
+            block_replacing(Some(path));
+            let saved = project::save(&folder, &rich_project(version));
+            block_replacing(None);
+            assert!(saved.is_err(), "{}", path.display());
+            assert_whole_after_failed_save(&folder, &old, &new, &format!("version {version}"), &format!("{}", path.display()));
         }
-        // The checks above validated every failure and its retained copies. Once the file is free
-        // the same save works from a clean old reference and leaves nothing beside the project.
+        // The checks above validated every failure. Once the file is free the same save works
+        // from a clean old reference and leaves nothing beside the project.
         put_tree(&folder, &old);
         project::save(&folder, &rich_project(version)).unwrap();
         assert!(tree(&folder).keys().eq(new.keys()), "{:?}", tree(&folder).keys());

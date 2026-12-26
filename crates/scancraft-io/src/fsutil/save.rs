@@ -173,15 +173,18 @@ fn root_mutex(root: &Path) -> &'static Mutex<()> {
     m
 }
 
-/// A held per-root lock.
-pub struct RootGuard(MutexGuard<'static, ()>);
+/// A held per-root lock (the guard is held for its Drop, never read).
+pub struct RootGuard {
+    #[allow(dead_code)]
+    guard: MutexGuard<'static, ()>,
+}
 
 /// Takes the per-root lock, `None` when another thread of this process holds it (a save runs).
 pub(crate) fn try_root(root: &Path) -> Option<RootGuard> {
     match root_mutex(root).try_lock() {
-        Ok(g) => Some(RootGuard(g)),
+        Ok(g) => Some(RootGuard { guard: g }),
         Err(TryLockError::WouldBlock) => None,
-        Err(TryLockError::Poisoned(e)) => Some(RootGuard(e.into_inner())),
+        Err(TryLockError::Poisoned(e)) => Some(RootGuard { guard: e.into_inner() }),
     }
 }
 
@@ -474,7 +477,9 @@ fn remove_file_if_exists(path: &Path) -> io::Result<()> {
 /// Puts the record's files in place one by one (a staged file that is no longer there has already
 /// been put in place), then does the removals, then deletes the record and the folder. Every step
 /// can be repeated. A staged file whose length does not match the record is damaged and stops the
-/// swap. A removal or clean-up that fails keeps record and folder for the next settle (a notice).
+/// swap. A removal that fails stops the swap before the record is deleted (record and folder stay,
+/// with a notice); a clean-up failure after the removals leaves whatever remains for the next
+/// settle (a notice).
 fn swap_in(root: &Path, dir: &Path, record: &CommitRecord, notices: &mut Vec<String>) -> Result<(), SwapStop> {
     for f in &record.files {
         let staged = dir.join(&f.path);
@@ -504,13 +509,19 @@ fn swap_in(root: &Path, dir: &Path, record: &CommitRecord, notices: &mut Vec<Str
             return Err(SwapStop { file: f.path.clone(), why: e.to_string() });
         }
     }
-    let mut pending = false;
+    // The removals are part of the recorded swap: a removal that fails keeps the record and the
+    // folder, so the next settle retries it — deleting the record here would lose the removal and
+    // leave a file of the old save beside the new one for good.
     for rel in &record.removals {
-        if op_hook().and_then(|()| after_op(remove_file_if_exists(&root.join(rel)))).is_err() {
-            log::warn!("{} could not be removed", root.join(rel).display());
-            pending = true;
+        if let Err(e) = op_hook().and_then(|()| after_op(remove_file_if_exists(&root.join(rel)))) {
+            log::warn!("{} could not be removed: {e}", root.join(rel).display());
+            notices.push(format!(
+                "the scan is saved in full, but {rel} could not be removed ({e}); saving again or opening the project finishes the clean-up"
+            ));
+            return Ok(());
         }
     }
+    let mut pending = false;
     for name in [COMMIT_FILE, OWNER_FILE] {
         if op_hook().and_then(|()| after_op(remove_file_if_exists(&dir.join(name)))).is_err() {
             pending = true;
@@ -986,6 +997,52 @@ mod tests {
         let before = snapshot(&dir);
         assert!(matches!(inspect_save_folders_read_only(&dir), ReadOnlySave::Refuse(_)));
         assert_eq!(snapshot(&dir), before, "nothing on disk changed");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A removal that fails keeps the record and the folder: the next settle retries it, and the
+    /// save itself has still completed (the project file is in place). Deleting the record anyway
+    /// would lose the removal and leave a file of the old save beside the new one for good.
+    #[test]
+    fn a_failed_removal_keeps_the_record_and_the_next_settle_finishes_it() {
+        let dir = temp("failed-removal");
+        let save = |dir: &Path| {
+            save_set(dir, || Ok("Part.scancraft".to_string()), || {
+                atomic_write(&dir.join("pass-1/keyframes.bin"), b"new keyframes").map_err(|e| e.to_string())?;
+                remove_after(&dir.join("outputs/old.ply"));
+                atomic_write(&dir.join("Part.scancraft"), b"new project").map_err(|e| e.to_string())?;
+                Ok(())
+            })
+        };
+        // Find the operation index of the removal: the hook fails the operation there.
+        let mut found = false;
+        for m in 0..64u64 {
+            let _ = fs::remove_dir_all(&dir);
+            old_state(&dir);
+            crate::fsutil::arm_op_hook(Some(m), false);
+            let result = save(&dir);
+            crate::fsutil::arm_op_hook(None, false);
+            if let Ok(((), notices)) = result {
+                if notices.iter().any(|n| n.contains("could not be removed")) {
+                    found = true;
+                    break;
+                }
+            }
+        }
+        assert!(found, "no operation index fails the removal");
+        // The state the failed removal left: the new files are in place, the old file stays, and
+        // the record and folder stay with it.
+        assert_eq!(fs::read(dir.join("Part.scancraft")).unwrap(), b"new project", "the new project file is in place");
+        assert_eq!(fs::read(dir.join("pass-1/keyframes.bin")).unwrap(), b"new keyframes");
+        assert_eq!(fs::read(dir.join("outputs/old.ply")).unwrap(), b"old output", "the removal did not happen");
+        let folder = dir.join(names(&dir).into_iter().find(|n| n.starts_with(SAVE_FOLDER_PREFIX)).expect("the folder stays"));
+        assert!(folder.join(COMMIT_FILE).is_file(), "the record stays");
+        // The next settle retries the removal and finishes the clean-up.
+        let settled = settle_save_folders(&dir);
+        assert!(settled.refused.is_none(), "{:?}", settled.refused);
+        assert!(!folder.exists(), "the folder is gone after the retry");
+        assert!(!dir.join("outputs/old.ply").exists(), "the removal happened");
+        assert_eq!(names(&dir), ["Part.scancraft", "outputs", "pass-1"]);
         let _ = fs::remove_dir_all(&dir);
     }
 

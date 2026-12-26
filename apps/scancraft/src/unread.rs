@@ -211,9 +211,7 @@ pub fn bring_along(from: &Path, to: &Path, rel: &str) -> Result<bool, String> {
         // gone): not brought along, and the save message says so.
         return Ok(false);
     }
-    if let Some(parent) = dest.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
+    fsutil::ensure_parent(&dest).map_err(|e| e.to_string())?;
     let mut file = std::fs::File::open(&src).map_err(|e| format!("{} cannot be read, so it cannot be brought along ({e})", src.display()))?;
     fsutil::atomic_write_with(&dest, |w| std::io::copy(&mut file, w).map(|_| ()).map_err(Into::into)).map_err(|e| format!("{}: {e}", src.display()))?;
     Ok(true)

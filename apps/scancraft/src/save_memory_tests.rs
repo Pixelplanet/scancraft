@@ -311,14 +311,15 @@ fn a_save_holds_no_second_copy_of_the_project() {
     );
 }
 
-/// Leftover temporary files of a killed save (`<file>.save.tmp` while the set was written,
-/// `<file>.old.tmp` kept beside a replaced file) are NOT deleted on the next open when no save
-/// record proves them leftovers: one of them may be the only copy of a file. The user's own
-/// similarly named files and a nested project's files stay untouched too. (The recovery of a
-/// recorded interrupted save is tested in `save_recovery_tests.rs`.)
+/// A save folder without a record (a save killed while writing its files, before its record was
+/// written) never blocked anything on the old branch either — but it stayed as `<file>.save.tmp`
+/// beside the project files and every later save was refused over it. Now the folder is set aside
+/// on the next open: renamed once to `unfinished-save-<date>-<n>/`, named in one plain sentence,
+/// never read as part of the project, never deleted, and not mentioned again on later opens. The
+/// user's own similarly named files and a nested project stay untouched.
 #[test]
-fn leftovers_without_a_record_stay_on_the_next_open() {
-    let dir = temp_dir("save-tmp-cleanup");
+fn a_save_folder_without_a_record_is_set_aside_on_the_next_open() {
+    let dir = temp_dir("save-folder-set-aside");
     let folder = dir.join("Part");
     let mut stored = synthetic_project(1, 2, 90);
     stored.merged = None;
@@ -327,43 +328,48 @@ fn leftovers_without_a_record_stay_on_the_next_open() {
         p.rgb_keyframes = Vec::new();
     }
     project::save(&folder, &stored).expect("the project is written");
-    std::fs::create_dir_all(folder.join("outputs")).unwrap();
-    // A killed save's leftovers, beside the files they were written for — but no record.
-    std::fs::write(folder.join("pass-1/keyframes.bin.save.tmp"), b"half a keyframe file").unwrap();
-    std::fs::write(folder.join("pass-1/views.bin.save.tmp"), b"half a views file").unwrap();
-    std::fs::write(folder.join("Part.scancraft.old.tmp"), b"the replaced project file").unwrap();
-    std::fs::write(folder.join("outputs/merged.ply.save.tmp"), b"half a cloud").unwrap();
-    // Not ScanCraft's temporary names, and a nested project: they stay.
+    // A killed save's folder: an owner token in the name, an owner, a half-written file, no record.
+    let killed = folder.join(".scancraft-save-1-2-3");
+    std::fs::create_dir_all(killed.join("pass-1")).unwrap();
+    std::fs::write(killed.join("owner.json"), serde_json::to_vec(&scancraft_io::lock::Owner::this_process()).unwrap()).unwrap();
+    std::fs::write(killed.join("pass-1/keyframes.bin"), b"half a keyframe file").unwrap();
+    // Not ScanCraft's save folders, and a nested project: they stay as they are.
     std::fs::write(folder.join("notes.tmp"), b"another program's file").unwrap();
     std::fs::write(folder.join("thesis.old.tmp"), b"the user's own file").unwrap();
-    std::fs::write(folder.join("pass-1/keyframes.bin.save.tmp.txt"), b"not a temporary name").unwrap();
+    std::fs::create_dir_all(folder.join(".scancraft-save-photos")).unwrap();
+    std::fs::write(folder.join(".scancraft-save-photos/keep.txt"), b"the user's own folder with a save-like name").unwrap();
     std::fs::create_dir_all(folder.join("nested/pass-1")).unwrap();
     std::fs::write(folder.join("nested/Nested.scancraft"), b"{}").unwrap();
-    std::fs::write(folder.join("nested/pass-1/keyframes.bin.old.tmp"), b"the nested project's only old copy").unwrap();
+    std::fs::write(folder.join("nested/pass-1/keyframes.bin"), b"the nested project's keyframes").unwrap();
     let mut app = opened(&folder);
-    for kept in [
-        "pass-1/keyframes.bin.save.tmp",
-        "pass-1/views.bin.save.tmp",
-        "Part.scancraft.old.tmp",
-        "outputs/merged.ply.save.tmp",
-        "notes.tmp",
-        "thesis.old.tmp",
-        "pass-1/keyframes.bin.save.tmp.txt",
-        "nested/pass-1/keyframes.bin.old.tmp",
-    ] {
-        assert!(folder.join(kept).exists(), "{kept} is gone although no record proves it is a leftover");
-    }
     assert_eq!(app.passes.len(), 1, "the project opens whole: {}", app.status);
+    assert!(app.status.contains("interrupted"), "the open says what the folder is in one plain sentence: {}", app.status);
+    assert!(!killed.exists(), "the folder is renamed, not left under its save name");
+    let set_aside: Vec<_> = std::fs::read_dir(&folder)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with("unfinished-save-"))
+        .collect();
+    assert_eq!(set_aside.len(), 1, "exactly one folder was set aside: {set_aside:?}");
+    assert_eq!(std::fs::read(folder.join(&set_aside[0]).join("pass-1/keyframes.bin")).unwrap(), b"half a keyframe file", "set aside, not deleted");
+    for kept in ["notes.tmp", "thesis.old.tmp", ".scancraft-save-photos/keep.txt", "nested/Nested.scancraft", "nested/pass-1/keyframes.bin"] {
+        assert!(folder.join(kept).exists(), "{kept} is gone");
+    }
     app.shutdown();
+    // A later open is not told about it again.
+    let mut again = opened(&folder);
+    assert_eq!(again.passes.len(), 1, "the project still opens whole: {}", again.status);
+    assert!(!again.status.contains("interrupted"), "a set-aside folder is not mentioned again: {}", again.status);
+    again.shutdown();
     let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// While another ScanCraft holds the project's lock, nothing below the folder is touched: the
-/// open is refused (the lock question). Once the lock is free the project opens — and leftovers
-/// without a record still stay (only a recorded, completed save's proven leftovers go).
+/// open is refused before it settles anything, so even a recorded, partly swapped save stays as
+/// it is. Once the lock is free the open finishes the swap and the new state opens whole.
 #[test]
-fn a_projects_temporary_files_are_not_touched_while_another_app_holds_its_lock() {
-    let dir = temp_dir("save-tmp-locked");
+fn a_pending_save_is_not_touched_while_another_app_holds_its_lock() {
+    let dir = temp_dir("save-folder-locked");
     let folder = dir.join("Part");
     let mut stored = synthetic_project(1, 2, 90);
     stored.merged = None;
@@ -372,20 +378,54 @@ fn a_projects_temporary_files_are_not_touched_while_another_app_holds_its_lock()
         p.rgb_keyframes = Vec::new();
     }
     project::save(&folder, &stored).expect("the project is written");
-    let leftover = folder.join("pass-1/keyframes.bin.save.tmp");
-    std::fs::write(&leftover, b"half a keyframe file").unwrap();
+    // A real interrupted save: the swap stops at the project file, record and folder stay.
+    let project_file = folder.join("Part.scancraft");
+    let new_project = {
+        let mut newer = synthetic_project(1, 2, 90);
+        newer.merged = None;
+        newer.mesh = None;
+        for p in &mut newer.passes {
+            p.rgb_keyframes = Vec::new();
+        }
+        newer.notes = "version 2".into();
+        newer
+    };
+    scancraft_io::fsutil::block_replacing(Some(&project_file));
+    let failed = project::save(&folder, &new_project);
+    scancraft_io::fsutil::block_replacing(None);
+    assert!(failed.is_err(), "the held project file must stop the save");
+    let save_folder = std::fs::read_dir(&folder)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with(".scancraft-save-")))
+        .expect("the save folder stays");
     // Another app (this process, another lock) holds the project open.
     let held = scancraft_io::lock::LockFile::lock_project(&folder).expect("the lock is free");
+    let before = snapshot_of(&folder);
     let mut app = app();
     app.open_project(folder.clone());
     finish_job(&mut app);
     assert!(app.passes.is_empty(), "the locked project is not opened: {}", app.status);
-    assert!(leftover.exists(), "the temporary file is not touched while the lock is held");
+    assert_eq!(snapshot_of(&folder), before, "nothing below the folder is touched while the lock is held");
+    assert!(save_folder.exists(), "the pending save is not settled while another app holds the lock");
     drop(held);
     app.open_project(folder.clone());
     finish_job(&mut app);
     assert_eq!(app.passes.len(), 1, "once the lock is free the project opens: {}", app.status);
-    assert!(leftover.exists(), "without a record the leftover is not proven and stays");
+    assert!(!save_folder.exists(), "the open finishes the recorded swap: {}", app.status);
+    let written = String::from_utf8(std::fs::read(&project_file).unwrap()).unwrap();
+    assert!(written.contains("version 2"), "the finished swap put the new project file in place");
     app.shutdown();
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Every file below `root` as (relative path, bytes), sorted.
+fn snapshot_of(root: &Path) -> Vec<(String, Vec<u8>)> {
+    let mut out: Vec<(String, Vec<u8>)> = scancraft_io::fsutil::walk_files(root)
+        .unwrap()
+        .into_iter()
+        .map(|f| (f.rel, std::fs::read(&f.path).unwrap()))
+        .collect();
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
 }

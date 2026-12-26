@@ -1101,8 +1101,13 @@ fn write_rgb_keyframes(dir: &Path, id: u32, kfs: &[scancraft_color::RgbKeyframe]
         }
         return Ok(());
     }
-    std::fs::create_dir_all(&rgb_dir).map_err(|e| e.to_string())?;
-    let on_disk: Vec<String> = std::fs::read_dir(&rgb_dir).map_err(|e| e.to_string())?.flatten().filter_map(|f| f.file_name().to_str().map(str::to_string)).collect();
+    fsutil::ensure_parent(&dir.join(rgb_manifest_rel(id))).map_err(|e| e.to_string())?;
+    // (Inside a save the pictures go into the save's own folder; the folder here may not exist yet.)
+    let on_disk: Vec<String> = match std::fs::read_dir(&rgb_dir) {
+        Ok(entries) => entries.flatten().filter_map(|f| f.file_name().to_str().map(str::to_string)).collect(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => return Err(e.to_string()),
+    };
     let mut active: std::collections::HashSet<String> = kept.iter().filter_map(|e| e.get("jpeg_file")?.as_str().map(str::to_string)).collect();
     let mut free = on_disk.iter().chain(&active).filter_map(|n| picture_number(n)).max().map_or(0, |n| n + 1).max(kfs.len());
     let mut entries = Vec::with_capacity(kfs.len() + kept.len());
@@ -1319,9 +1324,7 @@ fn origin_of(scan_config: &serde_json::Value) -> (PassOrigin, Option<String>) {
 
 /// Writes a fixed surface with its normals and colours (a mesh file without faces).
 pub(crate) fn write_surface(path: &Path, surface: &PointCloud) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
+    fsutil::ensure_parent(path).map_err(|e| e.to_string())?;
     // The same bytes as a mesh PLY of the points without faces, without copying the points into one.
     scancraft_io::save_surface_ply_binary(&surface.points, path).map_err(|e| e.to_string())
 }
@@ -1362,6 +1365,12 @@ pub fn save_keeping(dir: &Path, project: &StoredProject, previous: Option<&Path>
         project.merged.as_ref().map(|(cloud, from)| (cloud, from.as_slice())),
         project.mesh.as_ref(),
     )
+    .map(|(not_brought, notices)| {
+        for n in notices {
+            log::info!("save in {}: {n}", dir.display());
+        }
+        not_brought
+    })
 }
 
 /// [`save_keeping`], but each pass's keyframes come from `keyframes_of`, called once per pass in
@@ -1377,8 +1386,19 @@ pub fn save_keeping_with(
     keyframes_of: &mut dyn FnMut(u32) -> Result<Vec<KeyframeData>, String>,
     merged: Option<(&PointCloud, &[u32])>,
     mesh: Option<&Mesh>,
-) -> Result<Vec<String>, String> {
-    fsutil::all_or_nothing_journaled(dir, || write_project(dir, project, previous, unread, keyframes_of, merged, mesh))
+) -> Result<(Vec<String>, Vec<String>), String> {
+    let name = project.name.clone();
+    fsutil::save_set(
+        dir,
+        || {
+            let target = files::project_file_for_save(dir, &name).map_err(|e| e.to_string())?;
+            target
+                .strip_prefix(dir)
+                .map(fsutil::rel_string)
+                .map_err(|_| format!("the project file {} is outside {}", target.display(), dir.display()))
+        },
+        || write_project(dir, project, previous, unread, keyframes_of, merged, mesh),
+    )
 }
 
 fn write_project(
@@ -1450,9 +1470,7 @@ fn write_project(
         // keyframes.bin: every stored frame, streamed one record at a time from the snapshot (the
         // same bytes files::write_keyframes writes).
         let keyframes_file = dir.join(files::keyframes_path(p.id));
-        if let Some(parent) = keyframes_file.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-        }
+        fsutil::ensure_parent(&keyframes_file).map_err(|e| e.to_string())?;
         let mut writer = files::KeyframesWriter::create(&keyframes_file, kfs.len() as u64).map_err(|e| e.to_string())?;
         for k in &kfs {
             writer.write_record(&to_record_ref(k)).map_err(|e| e.to_string())?;
@@ -1467,9 +1485,7 @@ fn write_project(
         } else if view_count == 0 {
             fsutil::remove_after(&views_file);
         } else {
-            if let Some(parent) = views_file.parent() {
-                std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-            }
+            fsutil::ensure_parent(&views_file).map_err(|e| e.to_string())?;
             let mut writer = files::KeyframeViewsWriter::create(&views_file, view_count as u64).map_err(|e| e.to_string())?;
             for k in kfs.iter().filter(has_view_data) {
                 writer.write_record(&to_view_record_ref(k).expect("only keyframes with view data are written")).map_err(|e| e.to_string())?;
@@ -1479,9 +1495,7 @@ fn write_project(
         match &p.mask {
             Some(mask) => {
                 let path = dir.join(mask_path(p.id));
-                if let Some(parent) = path.parent() {
-                    std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-                }
+                fsutil::ensure_parent(&path).map_err(|e| e.to_string())?;
                 // Atomic (a crash keeps the old file): the mask holds the surfel positions and is large.
                 fsutil::atomic_write_with(&path, |w| mask.write_to(w).map_err(scancraft_io::IoError::from)).map_err(|e| e.to_string())?;
             }
@@ -1515,7 +1529,7 @@ fn write_project(
         passes.insert(at, r);
     }
     let mut outputs = Vec::new();
-    std::fs::create_dir_all(dir.join("outputs")).map_err(|e| e.to_string())?;
+    fsutil::ensure_parent(&dir.join(MERGED_FILE)).map_err(|e| e.to_string())?;
     if let Some((cloud, from)) = merged {
         scancraft_io::save_ply_binary(cloud, dir.join(MERGED_FILE)).map_err(e)?;
         outputs.push(OutputRecord { kind: "merged".into(), file: MERGED_FILE.into(), points: cloud.len(), passes: from.to_vec() });
@@ -1779,8 +1793,7 @@ pub fn marker_map_path(id: u32) -> String {
 }
 
 fn write_marker_map(path: &Path, map: &scancraft_markers::StoredMarkerMap) -> Result<(), String> {
-    let parent = path.parent().ok_or_else(|| format!("{} has no folder", path.display()))?;
-    std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    fsutil::ensure_parent(path).map_err(|e| e.to_string())?;
     let json = serde_json::to_string_pretty(map).map_err(|e| e.to_string())?;
     fsutil::atomic_write(path, json.as_bytes()).map_err(|e| format!("cannot write {}: {e}", path.display()))
 }
@@ -2122,7 +2135,7 @@ mod tests {
         std::fs::write(rgb.join("thesis.old.tmp"), b"the user's file").unwrap();
         std::fs::write(rgb.join("nested/Nested.scancraft"), b"another project").unwrap();
         std::fs::write(rgb.join("nested/pass-1/raw.bin"), b"another project's scan").unwrap();
-        fsutil::all_or_nothing_journaled(&dir, || {
+        fsutil::save_set(&dir, || Ok("Part.scancraft".to_string()), || {
             retire_rgb_pictures(&rgb);
             fsutil::atomic_write(&dir.join("Part.scancraft"), b"new project").map_err(|e| e.to_string())
         })
@@ -2131,7 +2144,10 @@ mod tests {
         assert_eq!(std::fs::read(rgb.join("thesis.old.tmp")).unwrap(), b"the user's file");
         assert_eq!(std::fs::read(rgb.join("nested/Nested.scancraft")).unwrap(), b"another project");
         assert_eq!(std::fs::read(rgb.join("nested/pass-1/raw.bin")).unwrap(), b"another project's scan");
-        assert!(!fsutil::save_journal_path(&dir).exists() && !fsutil::save_done_path(&dir).exists(), "the file removals settle the record");
+        assert!(
+            !std::fs::read_dir(&dir).unwrap().flatten().any(|e| e.file_name().to_string_lossy().starts_with(".scancraft-save-")),
+            "the save folder is gone after the swap"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

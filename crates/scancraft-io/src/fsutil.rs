@@ -286,7 +286,7 @@ pub fn sha256_file(path: &Path) -> io::Result<String> {
 }
 
 /// A `/`-separated relative path.
-pub(crate) fn rel_string(path: &Path) -> String {
+pub fn rel_string(path: &Path) -> String {
     path.components().map(|c| c.as_os_str().to_string_lossy()).collect::<Vec<_>>().join("/")
 }
 

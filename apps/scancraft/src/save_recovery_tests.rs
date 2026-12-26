@@ -1,36 +1,41 @@
-// The interrupted-save matrix (`docs/reports/2026-12-26-save-memory.md`, review findings 1-2):
-// a save stopped before or after EVERY file operation (write, sync, link, rename, remove), with
-// hard links and without, for an overwritten project, a first save and Save As — then the project
-// is opened like the app does, and every pass must be there, complete, all files from one and the
-// same save. The same with an operation that FAILS instead of a stop, followed by Save again,
-// also when that fails too. The user's own similarly named files and a nested project stay
-// untouched throughout, and a read-only open changes nothing on disk.
+// The interrupted-save matrix (`docs/reports/2026-12-26-save-memory.md`): a save stopped before
+// or after EVERY file operation (a child process killed on the spot, exit 86 — no clean-up runs),
+// and a save whose operation FAILS instead, for an overwritten project, a first save, Save As, an
+// added pass, a removed output and an unchanged project file; with an app version in between that
+// saved without knowing the record. After EVERY single case: opening gives every pass, complete,
+// all files of one and the same save — and then a clean Save succeeds, always, without the user
+// deleting anything, and leaves exactly the files of that save (plus set-aside folders). The
+// user's own similarly named files and a nested project stay untouched throughout, and a
+// read-only open changes nothing on disk.
 //
 // The stops run in a child process (this test binary, one test, alone): the file-operation hook
-// of `scancraft_io::fsutil` stops the process on the spot (exit code 86), as a killed save — no
-// clean-up runs. The parent iterates the operation index until the save completes (exit 0).
+// of `scancraft_io::fsutil` stops the process on the spot (exit code 86), as a killed save. The
+// parent iterates the operation index until the save completes (exit 0).
 //
 // Run one case by hand:
-// SCANCRAFT_SAVE_RECOVERY_CHILD=1 SCANCRAFT_SAVE_PHASE=1 SCANCRAFT_SAVE_SCENARIO=overwrite SCANCRAFT_SAVE_STOP=20 SCANCRAFT_SAVE_LINKS=1 SCANCRAFT_SAVE_DIR=/tmp/case cargo test --release save_recovery_child -- --nocapture --test-threads=1
+// SCANCRAFT_SAVE_RECOVERY_CHILD=1 SCANCRAFT_SAVE_PHASE=1 SCANCRAFT_SAVE_SCENARIO=overwrite SCANCRAFT_SAVE_STOP=20 SCANCRAFT_SAVE_DIR=/tmp/case cargo test --release save_recovery_child -- --nocapture --test-threads=1
 
 use std::path::{Path, PathBuf};
 
-use crate::storage::Store;
 use scancraft_io::fsutil;
 
 /// The child's exit codes: 86 = stopped by the hook (a killed save), 0 = the save completed,
-/// 77 = the app's before-save refusal (the record of the save before is still there),
 /// 78 = the save failed (and says why on stderr).
 const EXIT_STOPPED: i32 = 86;
-const EXIT_REFUSED: i32 = 77;
 const EXIT_FAILED: i32 = 78;
 
+/// The scenarios of the matrix.
+const SCENARIOS: &[&str] = &["overwrite", "first", "saveas", "addpass", "removeout", "sameproject"];
+
 /// The user's own files with similar names, and a nested project with its own lock and its own
-/// leftovers, inside the project folder. Nothing may ever touch them.
+/// files, inside the project folder. Nothing may ever touch them — including a folder that looks
+/// like a save folder but is not one this code writes (no owner token in its name).
 const USER_FILES: &[(&str, &str)] = &[
     ("thesis.old.tmp", "the user's own file"),
     ("notes.tmp", "another program's file"),
     ("pass-1/keyframes.bin.save.tmp.txt", "not a temporary name"),
+    (".scancraft-save-photos/keep.txt", "the user's own folder with a save-like name"),
+    ("unfinished-save-2020-01-01-9/keep.txt", "the user's own folder with a set-aside-like name"),
     ("nested/Nested.scancraft", "{\"format\":1,\"name\":\"Nested\"}"),
     ("nested/.scancraft.lock", "{\"pid\":1,\"host\":\"other-pc\"}"),
     ("nested/pass-1/keyframes.bin", "the nested project's keyframes"),
@@ -49,21 +54,21 @@ fn create_user_files(target: &Path) {
     }
 }
 
-/// A small deterministic project of `passes` passes (3 keyframes of 40 points each, with views
+/// A small deterministic project of `passes` passes (few keyframes of few points each, with views
 /// and a registration sample), a merged cloud when `merged`, no mesh, pictures, markers or
 /// capture record. `version` seeds every byte that can differ, so two versions never share a
 /// file's content.
 fn version_project(version: u32, passes: u32, merged: bool) -> project::StoredProject {
-    let keyframes = 3usize;
-    let points = 40usize;
-    let registration = 8usize;
+    let keyframes = 2usize;
+    let points = 12usize;
+    let registration = 4usize;
     let view = || {
         scancraft_slam::FreeSpaceView::from_u16(
-            32,
-            24,
-            scancraft_core::PinholeIntrinsics { fx: 500.0, fy: 500.0, cx: 16.0, cy: 12.0 },
+            16,
+            12,
+            scancraft_core::PinholeIntrinsics { fx: 500.0, fy: 500.0, cx: 8.0, cy: 6.0 },
             1.0,
-            vec![300u16; 32 * 24],
+            vec![300u16; 16 * 12],
         )
         .expect("a free-space view")
     };
@@ -119,7 +124,7 @@ fn version_project(version: u32, passes: u32, merged: bool) -> project::StoredPr
         reference: Some(1),
         next_pass_id: passes + 1,
         passes: stored_passes,
-        merged: merged.then(|| (cloud(120, 2.0 + version as f32), (1..=passes).collect())),
+        merged: merged.then(|| (cloud(40, 2.0 + version as f32), (1..=passes).collect())),
         merged_table_cut: None,
         cleaned: None,
         mesh: None,
@@ -141,7 +146,6 @@ fn b_project(scenario: &str) -> project::StoredProject {
         // The new save REMOVES a file (the merged cloud is gone).
         "removeout" => version_project(2, 2, false),
         // The project JSON stays byte for byte the old one; only the external scan data changes.
-        // The done mark, not the project hash, must decide whether this save completed.
         "sameproject" => {
             let mut p = version_project(1, 2, true);
             p.passes[0].keyframes[0].points[0].0[0] += 0.25;
@@ -149,6 +153,11 @@ fn b_project(scenario: &str) -> project::StoredProject {
         }
         _ => version_project(2, 2, true),
     }
+}
+
+/// The project a second save in a row writes (version 3).
+fn c_project() -> project::StoredProject {
+    version_project(3, 2, true)
 }
 
 /// Every file below `root` as (relative `/`-separated path, bytes), sorted.
@@ -162,85 +171,40 @@ fn snapshot(root: &Path) -> Vec<(String, Vec<u8>)> {
     out
 }
 
-/// The names of the save record and the lock: never part of a version comparison.
-const RECORD_NAMES: &[&str] = &[
-    fsutil::SAVE_JOURNAL_FILE,
-    fsutil::SAVE_DONE_FILE,
-    ".scancraft-save.json.tmp",
-    ".scancraft-save.done.tmp",
-    ".scancraft.lock",
-];
-
-fn is_leftover(rel: &str) -> bool {
-    rel.ends_with(".save.tmp") || rel.ends_with(".old.tmp")
+/// The first `/`-separated component of a relative path (the top-level name).
+fn first_component(rel: &str) -> &str {
+    rel.split('/').next().unwrap_or(rel)
 }
 
-/// The regular files of a snapshot: no record, no lock, no save leftovers, no user files.
-fn regular<'a>(snap: &'a [(String, Vec<u8>)], ignore: &[&str]) -> Vec<(&'a str, &'a [u8])> {
+/// Save folders (`.scancraft-save-*` with an owner token, and set-aside `unfinished-save-*`) are
+/// not project files: comparisons of a folder's content ignore them.
+fn is_save_folder_rel(rel: &str) -> bool {
+    let first = first_component(rel);
+    first.starts_with(".scancraft-save-") || first.starts_with("unfinished-save-")
+}
+
+/// The project files of a snapshot: no lock, no save folders, no user files.
+fn project_files<'a>(snap: &'a [(String, Vec<u8>)], ignore: &[&str]) -> Vec<(&'a str, &'a [u8])> {
     snap.iter()
-        .filter(|(rel, _)| !RECORD_NAMES.contains(&rel.as_str()) && !is_leftover(rel) && !ignore.contains(&rel.as_str()))
+        .filter(|(rel, _)| !is_save_folder_rel(rel) && rel != ".scancraft.lock" && !ignore.contains(&rel.as_str()))
         .map(|(rel, bytes)| (rel.as_str(), bytes.as_slice()))
         .collect()
 }
 
-fn same_regular(actual: &[(String, Vec<u8>)], reference: &[(String, Vec<u8>)], ignore: &[&str]) -> bool {
-    let a = regular(actual, ignore);
-    let r = regular(reference, ignore);
-    a.len() == r.len() && a.iter().zip(r.iter()).all(|((ar, ab), (rr, rb))| ar == rr && ab == rb)
+/// The set-aside folders of a snapshot (their files, with content).
+fn set_aside_files(snap: &[(String, Vec<u8>)]) -> Vec<(String, Vec<u8>)> {
+    snap.iter().filter(|(rel, _)| first_component(rel).starts_with("unfinished-save-")).cloned().collect()
 }
 
-fn assert_same_regular(actual: &[(String, Vec<u8>)], reference: &[(String, Vec<u8>)], ignore: &[&str], ctx: &str) {
-    fn names_of<'a>(v: &[(&'a str, &'a [u8])]) -> Vec<&'a str> {
-        v.iter().map(|(rel, _)| *rel).collect()
-    }
-    let a = regular(actual, ignore);
-    let r = regular(reference, ignore);
-    assert_eq!(names_of(&a), names_of(&r), "{ctx}: the file set differs");
-    for ((ar, ab), (rr, rb)) in a.iter().zip(r.iter()) {
-        assert_eq!(ab, rb, "{ctx}: {ar} (expected {rr}) differs in content");
-    }
-}
-
-/// Every save leftover in the folder must still be a copy of its base file from one of the
-/// references. An old copy is made only after its staged write finished, so it must be exact. A
-/// staged new copy can have been stopped in the middle of a write: it must be an exact prefix of
-/// a referenced new version, never an unrelated or truncated-old byte sequence.
-fn assert_leftovers_intact(snap: &[(String, Vec<u8>)], refs: &[&[(String, Vec<u8>)]], ignore: &[&str], ctx: &str) {
-    for (rel, bytes) in snap {
-        if ignore.contains(&rel.as_str()) || !is_leftover(rel) {
-            continue;
-        }
-        let (base, old_copy) = rel
-            .strip_suffix(".old.tmp")
-            .map(|base| (base, true))
-            .or_else(|| rel.strip_suffix(".save.tmp").map(|base| (base, false)))
-            .expect("a leftover suffix");
-        let ok = refs.iter().any(|m| {
-            m.iter().any(|(r, b)| {
-                r == base && if old_copy { b == bytes } else { bytes.len() <= b.len() && b.starts_with(bytes) }
-            })
-        });
-        assert!(ok, "{ctx}: leftover {rel} is no intact copy or write prefix of {base} — a copy was destroyed");
-    }
-}
-
-/// No journal-listed file may vanish altogether. Current files are complete renames, so their
-/// bytes must be exactly one referenced version; old and staged copies are checked by
-/// `assert_leftovers_intact` (a staged write may legitimately be a prefix).
-fn assert_journal_copies(snap: &[(String, Vec<u8>)], journal: &[u8], refs: &[&[(String, Vec<u8>)]], ctx: &str) {
-    let journal: fsutil::SaveJournal = serde_json::from_slice(journal).expect("the child wrote a readable save record");
-    for file in &journal.files {
-        let old = format!("{}.old.tmp", file.path);
-        let save = format!("{}.save.tmp", file.path);
-        let present = [file.path.as_str(), old.as_str(), save.as_str()]
-            .iter()
-            .any(|rel| snap.iter().any(|(r, _)| r == rel));
-        assert!(present, "{ctx}: every copy of journal-listed {} is gone", file.path);
-        if let Some((_, bytes)) = snap.iter().find(|(rel, _)| rel == &file.path) {
-            let known = refs.iter().any(|reference| reference.iter().any(|(rel, b)| rel == &file.path && b == bytes));
-            assert!(known, "{ctx}: current {} matches no complete reference version", file.path);
-        }
-    }
+/// No save folder with an owner token may remain (the user's own lookalike folder excepted):
+/// every one was finished or set aside.
+fn assert_no_token_save_folders(snap: &[(String, Vec<u8>)], ignore: &[&str], ctx: &str) {
+    let left: Vec<&str> = snap
+        .iter()
+        .map(|(rel, _)| rel.as_str())
+        .filter(|rel| first_component(rel).starts_with(".scancraft-save-") && !ignore.contains(rel))
+        .collect();
+    assert!(left.is_empty(), "{ctx}: a save folder is still there: {left:?}");
 }
 
 fn assert_user_files_intact(snap: &[(String, Vec<u8>)], ctx: &str) {
@@ -252,16 +216,7 @@ fn assert_user_files_intact(snap: &[(String, Vec<u8>)], ctx: &str) {
     }
 }
 
-fn assert_no_leftovers(snap: &[(String, Vec<u8>)], ignore: &[&str], ctx: &str) {
-    let left: Vec<&str> = snap
-        .iter()
-        .map(|(rel, _)| rel.as_str())
-        .filter(|rel| is_leftover(rel) && !ignore.contains(rel))
-        .collect();
-    assert!(left.is_empty(), "{ctx}: leftovers remain after a completed save: {left:?}");
-}
-
-/// Opens the project like the app does (lock taken, an interrupted save recovered first).
+/// Opens the project like the app does (lock taken, the save folders settled first).
 fn open_like_app(folder: &Path) -> ScanCraftApp {
     let mut app = app();
     app.open_project(folder.to_path_buf());
@@ -269,13 +224,9 @@ fn open_like_app(folder: &Path) -> ScanCraftApp {
     app
 }
 
-/// What the app does before and during a save into `dir`: recover an interrupted save first,
-/// refuse while the record of the save before it is still there, then write.
+/// What the app does before and during a save into `dir`: the save itself settles the save
+/// folders first (finishing a recorded swap, setting the rest aside), then writes.
 fn app_style_save(dir: &Path, stored: &project::StoredProject, previous: Option<&Path>) -> Result<(), String> {
-    let recovery = fsutil::recover_interrupted_save(dir);
-    if fsutil::save_journal_path(dir).exists() {
-        return Err(format!("the record of the save before this one is still there ({recovery:?})"));
-    }
     project::save_carrying(dir, stored, previous)
 }
 
@@ -323,7 +274,7 @@ fn build_refs(root: &Path, scenario: &str) -> Refs {
     // C is saved over the A state, as the second save of a row does.
     let c_dir = refs.join("c");
     project::save_carrying(&c_dir, &base_project(scenario), None).expect("the reference C base saves");
-    project::save_carrying(&c_dir, &version_project(3, 2, true), None).expect("the reference C saves");
+    project::save_carrying(&c_dir, &c_project(), None).expect("the reference C saves");
     let c = snapshot(&c_dir);
     // Saves are deterministic: the same version twice is byte for byte the same.
     let b2_dir = refs.join("b2");
@@ -338,8 +289,22 @@ fn build_refs(root: &Path, scenario: &str) -> Refs {
     }
 }
 
+/// The whole versions an open may show after an interrupted save of B (and optionally C): the old
+/// state (where the scenario starts from one), B, and C.
+fn candidates<'a>(scenario: &str, refs: &'a Refs, with_c: bool) -> Vec<(&'static str, &'a [(String, Vec<u8>)], usize)> {
+    let mut out: Vec<(&'static str, &[(String, Vec<u8>)], usize)> = Vec::new();
+    if !matches!(scenario, "first" | "saveas") {
+        out.push(("old", refs.a.as_ref().expect("an old version"), refs.a_passes));
+    }
+    out.push(("new", &refs.b, refs.b_passes));
+    if with_c {
+        out.push(("second", &refs.c, 2));
+    }
+    out
+}
+
 /// Runs the child (this test binary, one test) and returns its exit code and output.
-fn run_child(dir: &Path, phase: u32, scenario: &str, stop: u64, links: bool) -> (i32, String) {
+fn run_child(dir: &Path, phase: u32, scenario: &str, stop: u64) -> (i32, String) {
     let out = std::process::Command::new(std::env::current_exe().expect("the test binary"))
         .arg("save_recovery_child")
         .arg("--nocapture")
@@ -348,7 +313,6 @@ fn run_child(dir: &Path, phase: u32, scenario: &str, stop: u64, links: bool) -> 
         .env("SCANCRAFT_SAVE_PHASE", phase.to_string())
         .env("SCANCRAFT_SAVE_SCENARIO", scenario)
         .env("SCANCRAFT_SAVE_STOP", stop.to_string())
-        .env("SCANCRAFT_SAVE_LINKS", if links { "1" } else { "0" })
         .env("SCANCRAFT_SAVE_DIR", dir)
         .output()
         .expect("the child process runs");
@@ -358,8 +322,8 @@ fn run_child(dir: &Path, phase: u32, scenario: &str, stop: u64, links: bool) -> 
 
 /// The child's work. Phase 1: build the scenario's old state, then save version B with the
 /// file-operation hook armed at SCANCRAFT_SAVE_STOP — the hook stops the process on the spot.
-/// Phase 2: what the app does before a save (recover, refuse while the record is there), then
-/// save version C the same way. Runs only when spawned by the parent tests.
+/// Phase 2: save version C the same way (the save settles the folders of the save before it
+/// first, as the app does). Runs only when spawned by the parent tests.
 #[test]
 fn save_recovery_child() {
     if std::env::var("SCANCRAFT_SAVE_RECOVERY_CHILD").is_err() {
@@ -370,7 +334,6 @@ fn save_recovery_child() {
     let phase: u32 = env("SCANCRAFT_SAVE_PHASE").parse().expect("a phase");
     let scenario = env("SCANCRAFT_SAVE_SCENARIO");
     let stop: u64 = env("SCANCRAFT_SAVE_STOP").parse().expect("a stop index");
-    let no_links = env("SCANCRAFT_SAVE_LINKS") == "0";
     let target = dir.join("Part");
     let source = dir.join("Source");
     let previous: Option<&Path> = (scenario == "saveas").then_some(source.as_path());
@@ -386,17 +349,9 @@ fn save_recovery_child() {
             other => panic!("unknown scenario {other}"),
         }
         create_user_files(&target);
-    } else {
-        // Phase 2: the app's before-save sequence, then the next save.
-        let recovery = fsutil::recover_interrupted_save(&target);
-        if fsutil::save_journal_path(&target).exists() {
-            eprintln!("SAVE_REFUSED {recovery:?}");
-            std::process::exit(EXIT_REFUSED);
-        }
     }
     fsutil::arm_op_hook(Some(stop), true);
-    fsutil::block_replacing(None, no_links);
-    let stored = if phase == 1 { b_project(&scenario) } else { version_project(3, 2, true) };
+    let stored = if phase == 1 { b_project(&scenario) } else { c_project() };
     match project::save_carrying(&target, &stored, previous) {
         Ok(()) => {}
         Err(e) => {
@@ -406,99 +361,534 @@ fn save_recovery_child() {
     }
 }
 
-fn without_lock(snap: &[(String, Vec<u8>)]) -> Vec<(String, Vec<u8>)> {
-    snap.iter().filter(|(rel, _)| rel != ".scancraft.lock").cloned().collect()
-}
-
-/// The opened project must be one whole version: every regular file byte for byte one reference,
-/// every pass there, and leftovers only as intact copies or prefixes of an interrupted write.
-fn check_consistent(target: &Path, scenario: &str, refs: &Refs, ignore: &[&str], ctx: &str) {
-    let journal_bytes = std::fs::read(fsutil::save_journal_path(target)).ok();
-    let journal_before = journal_bytes.is_some();
-    let before = snapshot(target);
-    let mut app = open_like_app(target);
-    let post = snapshot(target);
+/// After an interrupted save: the open shows exactly one whole version (every pass, complete, all
+/// files of one and the same save) — or, where nothing was ever completed, no project at all —
+/// and no save folder is left over. Then a clean Save must succeed, always, without the user
+/// deleting anything, and leave exactly the files of that save (plus set-aside folders, which it
+/// never touches). Returns the snapshot after the open.
+fn check_open_then_clean_save(
+    case: &Path,
+    scenario: &str,
+    ignore: &[&str],
+    ctx: &str,
+    whole: &[(&'static str, &[(String, Vec<u8>)], usize)],
+    clean: &project::StoredProject,
+    clean_ref: &[(String, Vec<u8>)],
+) -> Vec<(String, Vec<u8>)> {
+    let target = case.join("Part");
+    let source = case.join("Source");
+    let previous: Option<&Path> = (scenario == "saveas").then_some(source.as_path());
+    let mut app = open_like_app(&target);
     let opened = !app.passes.is_empty();
     let pass_count = app.passes.len();
     let status = app.status.clone();
-    let opened_seen = match &app.project.store {
-        Store::Folder { seen, .. } => seen.lock().ok().and_then(|seen| *seen),
-        _ => None,
-    };
     app.shutdown();
-    assert_user_files_intact(&post, ctx);
-    let old = match scenario {
-        "first" | "saveas" => None,
-        _ => refs.a.as_ref(),
-    };
-    if old.is_none() && opened {
-        assert!(opened_seen.is_some(), "{ctx}: a rolled-forward first save must open with its conflict stamp: {status}");
-    }
-    let mut all_refs: Vec<&[(String, Vec<u8>)]> = vec![&refs.b, &refs.c];
-    if let Some(a) = old {
-        all_refs.push(a);
-    }
-    if let Some(journal) = journal_bytes.as_deref() {
-        assert_journal_copies(&post, journal, &all_refs, ctx);
-    }
-    let mut candidates: Vec<(&str, &[(String, Vec<u8>)], usize)> = Vec::new();
-    if let Some(a) = old {
-        candidates.push(("old", a, refs.a_passes));
-    }
-    candidates.push(("new", &refs.b, refs.b_passes));
-    candidates.push(("second", &refs.c, 2));
-    if !journal_before {
-        // No record: the recovery touched nothing at all. A completed save can have removed its
-        // record already (its done mark or the final stop can still be there), so any one whole
-        // reference version is valid, not just the old one.
-        assert_eq!(without_lock(&post), without_lock(&before), "{ctx}: an open without a record changed the disk");
-        let matches: Vec<&str> = candidates
+    let after = snapshot(&target);
+    assert_user_files_intact(&after, ctx);
+    let pf = project_files(&after, ignore);
+    if opened {
+        let matches: Vec<&str> = whole
             .iter()
-            .filter(|(_, reference, _)| same_regular(&post, reference, ignore))
+            .filter(|(_, reference, _)| project_files(reference, ignore) == pf)
             .map(|(name, _, _)| *name)
             .collect();
-        if matches.len() == 1 {
-            let (_, _, want_passes) = candidates.iter().find(|(name, _, _)| *name == matches[0]).expect("the matching candidate");
-            assert!(opened, "{ctx}: the whole {} project must open, status: {status}", matches[0]);
-            assert_eq!(pass_count, *want_passes, "{ctx}: every pass of the {} version is there", matches[0]);
-        } else if matches.is_empty() && old.is_none() && regular(&post, ignore).is_empty() {
-            assert!(!opened, "{ctx}: no record and no project file — the open must fail, status: {status}");
-        } else {
-            panic!("{ctx}: without a record the folder is not exactly one whole version (matches: {matches:?}, status: {status})");
+        assert_eq!(matches.len(), 1, "{ctx}: the open shows no one whole version (matches: {matches:?}, status: {status})");
+        let want = whole.iter().find(|(name, _, _)| *name == matches[0]).expect("the matching candidate").2;
+        assert_eq!(pass_count, want, "{ctx}: every pass of the {} version is there", matches[0]);
+        assert_no_token_save_folders(&after, ignore, ctx);
+    } else {
+        // Nothing was ever completed (a first save died before its project file): there is no
+        // project to open. Any save folder left is one without a record (the open never got to
+        // settle it); the clean save below sets it aside.
+        assert!(pf.is_empty(), "{ctx}: the open failed although project files are there: {status}");
+    }
+    // The clean save: it must succeed, always.
+    let saved = app_style_save(&target, clean, previous);
+    assert!(saved.is_ok(), "{ctx}: a clean save must always succeed, without the user deleting anything; got: {:?}", saved.err());
+    let final_snap = snapshot(&target);
+    assert_user_files_intact(&final_snap, ctx);
+    assert_eq!(
+        project_files(&final_snap, ignore),
+        project_files(clean_ref, ignore),
+        "{ctx}: the clean save must leave exactly the files of that save"
+    );
+    assert_no_token_save_folders(&final_snap, ignore, ctx);
+    // Set-aside folders the open left are never touched by the save (new ones may appear).
+    for (rel, bytes) in set_aside_files(&after) {
+        match final_snap.iter().find(|(r, _)| *r == rel) {
+            Some((_, now)) => assert_eq!(now, &bytes, "{ctx}: the clean save touched the set-aside file {rel}"),
+            None => panic!("{ctx}: the clean save removed the set-aside file {rel}"),
         }
-        assert_leftovers_intact(&post, &all_refs, ignore, ctx);
+    }
+    after
+}
+
+/// What an app version that does not know the save record does when it saves: it writes its files
+/// directly into the folder (no save folder, no record) and removes what it no longer needs.
+/// Everything it does not know — save folders, set-aside folders, the lock, the user's files —
+/// stays as it is.
+fn old_app_save(target: &Path, version: &[(String, Vec<u8>)], ignore: &[&str]) {
+    for (rel, _) in snapshot(target) {
+        if is_save_folder_rel(&rel) || rel == ".scancraft.lock" || ignore.contains(&rel.as_str()) {
+            continue;
+        }
+        if !version.iter().any(|(r, _)| *r == rel) {
+            let _ = std::fs::remove_file(target.join(&rel));
+        }
+    }
+    for (rel, bytes) in version {
+        let path = target.join(rel);
+        std::fs::create_dir_all(path.parent().expect("a parent")).expect("the folder");
+        std::fs::write(path, bytes).expect("the file");
+    }
+}
+
+/// Runs one function per scenario, each on its own thread (the scenarios are independent).
+fn run_scenarios(f: fn(&str)) {
+    let handles: Vec<_> = SCENARIOS
+        .iter()
+        .map(|s| {
+            let s = s.to_string();
+            std::thread::spawn(move || f(&s))
+        })
+        .collect();
+    for h in handles {
+        if let Err(e) = h.join() {
+            std::panic::resume_unwind(e);
+        }
+    }
+}
+
+/// The stop matrix: every file operation of the save, for every scenario; after each stop the
+/// project is opened like the app does, and a clean save must succeed.
+#[test]
+fn interrupted_save_at_every_file_operation_opens_as_one_whole_version() {
+    if std::env::var("SCANCRAFT_SAVE_RECOVERY_CHILD").is_ok() {
         return;
     }
-    // A record was there: the open recovered it. Exactly one whole version must come out. If an
-    // unclear leftover keeps the record, the state that was opened must still be verified as
-    // wholly old or wholly new; an unreadable/mixed state may not be shown as a project.
-    assert!(opened, "{ctx}: the recovered project must open, status: {status}");
-    let journal_after = std::fs::read(fsutil::save_journal_path(target)).ok();
-    if let Some(after) = journal_after.as_deref() {
-        assert_eq!(after, journal_bytes.as_deref().expect("the old record"), "{ctx}: recovery rewrote the record instead of settling it");
-        assert!(
-            matches!(
-                fsutil::inspect_interrupted_save(target),
-                fsutil::SaveInspection::Complete | fsutil::SaveInspection::OldStateInPlace
-            ),
-            "{ctx}: a retained record must describe a verified readable state"
-        );
-        assert_journal_copies(&post, after, &all_refs, ctx);
+    run_scenarios(run_stop_matrix);
+}
+
+fn run_stop_matrix(scenario: &str) {
+    let root = temp_dir(&format!("save-stop-{scenario}"));
+    let refs = build_refs(&root, scenario);
+    let ignore = user_file_names();
+    let whole = candidates(scenario, &refs, false);
+    let mut n = 0u64;
+    loop {
+        let case = root.join(format!("case-{n}"));
+        std::fs::create_dir_all(&case).expect("the case folder");
+        let (code, out) = run_child(&case, 1, scenario, n);
+        let ctx = format!("{scenario} stop={n}");
+        match code {
+            EXIT_STOPPED => {
+                check_open_then_clean_save(&case, scenario, &ignore, &ctx, &whole, &b_project(scenario), &refs.b);
+                n += 1;
+            }
+            0 => {
+                // The save completed: the folder is exactly the new version, and the open and a
+                // clean save still hold.
+                check_open_then_clean_save(&case, scenario, &ignore, &format!("{ctx} completed"), &whole, &b_project(scenario), &refs.b);
+                eprintln!("{scenario}: {n} stop points checked");
+                break;
+            }
+            other => panic!("{ctx}: unexpected child exit {other}\n{out}"),
+        }
+        assert!(n < 600, "{scenario}: no completion after {n} stops");
     }
-    let matches_old = old.is_some_and(|a| same_regular(&post, a, ignore));
-    let matches_b = same_regular(&post, &refs.b, ignore);
-    let matches_c = same_regular(&post, &refs.c, ignore);
-    let count = matches_old as u8 + matches_b as u8 + matches_c as u8;
-    assert_eq!(count, 1, "{ctx}: the folder is not exactly one whole version (old={matches_old}, new={matches_b}, second={matches_c})");
-    let (want_passes, version) = if matches_b {
-        (refs.b_passes, 2)
-    } else if matches_c {
-        (2, 3)
-    } else {
-        (refs.a_passes, 1)
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// The fail matrix: an operation FAILS instead of a stop, then Save again (also failing), then
+/// the project is opened like the app does, then a clean save must produce the new version whole.
+#[test]
+fn a_save_failing_at_every_file_operation_leaves_one_whole_version() {
+    if std::env::var("SCANCRAFT_SAVE_RECOVERY_CHILD").is_ok() {
+        return;
+    }
+    run_scenarios(run_fail_matrix);
+}
+
+fn run_fail_matrix(scenario: &str) {
+    let root = temp_dir(&format!("save-fail-{scenario}"));
+    let refs = build_refs(&root, scenario);
+    let ignore = user_file_names();
+    let whole = candidates(scenario, &refs, false);
+    let case = root.join("case");
+    let target = case.join("Part");
+    let source = case.join("Source");
+    let previous: Option<&Path> = (scenario == "saveas").then_some(source.as_path());
+    let reset = |case: &Path| {
+        let _ = std::fs::remove_dir_all(case.join("Part"));
+        let _ = std::fs::remove_dir_all(case.join("Source"));
+        match scenario {
+            "overwrite" | "addpass" | "removeout" | "sameproject" => {
+                app_style_save(&case.join("Part"), &base_project(scenario), None).expect("the base state saves")
+            }
+            "saveas" => app_style_save(&case.join("Source"), &base_project(scenario), None).expect("the source saves"),
+            "first" => {}
+            other => panic!("unknown scenario {other}"),
+        }
+        create_user_files(&case.join("Part"));
     };
-    assert_eq!(pass_count, want_passes, "{ctx}: every pass of version {version} is there");
-    assert_leftovers_intact(&post, &all_refs, ignore, ctx);
+    // How many file operations the save of B over the base state makes.
+    reset(&case);
+    fsutil::arm_op_hook(None, false);
+    app_style_save(&target, &b_project(scenario), previous).expect("the probe save works");
+    let total = fsutil::op_count();
+    fsutil::arm_op_hook(None, false);
+    assert!(total > 10, "{scenario}: only {total} operations counted");
+    for m in 0..total + 2 {
+        reset(&case);
+        fsutil::arm_op_hook(Some(m), false);
+        let r1 = app_style_save(&target, &b_project(scenario), previous);
+        // Save again, also with a failing operation.
+        fsutil::arm_op_hook(Some(m), false);
+        let r2 = app_style_save(&target, &b_project(scenario), previous);
+        fsutil::arm_op_hook(None, false);
+        let ctx = format!("{scenario} fail={m} (first save {}, second {})", r1.is_ok(), r2.is_ok());
+        check_open_then_clean_save(&case, scenario, &ignore, &ctx, &whole, &b_project(scenario), &refs.b);
+    }
+    eprintln!("{scenario}: {} fail points checked", total + 2);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// The stop matrix with an app version in between that saved without knowing the record: after
+/// every stop, an old app writes version C directly into the folder. The interrupted save's
+/// folder is old news (a third project version) and is set aside; the open shows C whole, and a
+/// clean save succeeds.
+#[test]
+fn an_old_app_version_saving_in_between_sets_the_folder_aside() {
+    if std::env::var("SCANCRAFT_SAVE_RECOVERY_CHILD").is_ok() {
+        return;
+    }
+    run_scenarios(run_inbetween_matrix);
+}
+
+fn run_inbetween_matrix(scenario: &str) {
+    let root = temp_dir(&format!("save-inbetween-{scenario}"));
+    let refs = build_refs(&root, scenario);
+    let ignore = user_file_names();
+    let whole = candidates(scenario, &refs, true);
+    let only_c: Vec<(&'static str, &[(String, Vec<u8>)], usize)> = vec![("second", &refs.c, 2)];
+    let mut n = 0u64;
+    loop {
+        let case = root.join(format!("case-{n}"));
+        std::fs::create_dir_all(&case).expect("the case folder");
+        let (code, out) = run_child(&case, 1, scenario, n);
+        let ctx = format!("{scenario} in-between stop={n}");
+        match code {
+            EXIT_STOPPED => {
+                let target = case.join("Part");
+                let had_folder = snapshot(&target).iter().any(|(rel, _)| first_component(rel).starts_with(".scancraft-save-") && !ignore.contains(&rel.as_str()));
+                old_app_save(&target, &refs.c, &ignore);
+                let after = check_open_then_clean_save(&case, scenario, &ignore, &ctx, &only_c, &b_project(scenario), &refs.b);
+                if had_folder {
+                    assert!(
+                        !set_aside_files(&after).is_empty(),
+                        "{ctx}: the interrupted save's folder was not set aside beside the old app's version"
+                    );
+                }
+                let _ = whole;
+                n += 1;
+            }
+            0 => {
+                eprintln!("{scenario}: {n} in-between stop points checked");
+                break;
+            }
+            other => panic!("{ctx}: unexpected child exit {other}\n{out}"),
+        }
+        assert!(n < 600, "{scenario}: no completion after {n} stops");
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// The fail matrix with an app version in between: the save fails at every operation, then an old
+/// app saves version C directly. The open shows C whole (the folder set aside), and a clean save
+/// succeeds.
+#[test]
+fn a_failed_save_with_an_old_app_version_in_between_still_saves_again() {
+    if std::env::var("SCANCRAFT_SAVE_RECOVERY_CHILD").is_ok() {
+        return;
+    }
+    run_scenarios(run_fail_inbetween_matrix);
+}
+
+fn run_fail_inbetween_matrix(scenario: &str) {
+    let root = temp_dir(&format!("save-fail-inbetween-{scenario}"));
+    let refs = build_refs(&root, scenario);
+    let ignore = user_file_names();
+    let only_c: Vec<(&'static str, &[(String, Vec<u8>)], usize)> = vec![("second", &refs.c, 2)];
+    let case = root.join("case");
+    let target = case.join("Part");
+    let source = case.join("Source");
+    let previous: Option<&Path> = (scenario == "saveas").then_some(source.as_path());
+    let reset = |case: &Path| {
+        let _ = std::fs::remove_dir_all(case.join("Part"));
+        let _ = std::fs::remove_dir_all(case.join("Source"));
+        match scenario {
+            "overwrite" | "addpass" | "removeout" | "sameproject" => {
+                app_style_save(&case.join("Part"), &base_project(scenario), None).expect("the base state saves")
+            }
+            "saveas" => app_style_save(&case.join("Source"), &base_project(scenario), None).expect("the source saves"),
+            "first" => {}
+            other => panic!("unknown scenario {other}"),
+        }
+        create_user_files(&case.join("Part"));
+    };
+    reset(&case);
+    fsutil::arm_op_hook(None, false);
+    app_style_save(&target, &b_project(scenario), previous).expect("the probe save works");
+    let total = fsutil::op_count();
+    fsutil::arm_op_hook(None, false);
+    assert!(total > 10, "{scenario}: only {total} operations counted");
+    for m in 0..total + 2 {
+        reset(&case);
+        fsutil::arm_op_hook(Some(m), false);
+        let r1 = app_style_save(&target, &b_project(scenario), previous);
+        fsutil::arm_op_hook(None, false);
+        old_app_save(&target, &refs.c, &ignore);
+        let ctx = format!("{scenario} fail-in-between={m} (first save {})", r1.is_ok());
+        check_open_then_clean_save(&case, scenario, &ignore, &ctx, &only_c, &b_project(scenario), &refs.b);
+    }
+    eprintln!("{scenario}: {} fail-in-between points checked", total + 2);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Two interrupted saves in a row: after every stop of the first save, a second save runs and is
+/// stopped too. The opened project must still be one whole version, and a clean save must succeed.
+#[test]
+fn two_interrupted_saves_in_a_row_stay_one_whole_version() {
+    if std::env::var("SCANCRAFT_SAVE_RECOVERY_CHILD").is_ok() {
+        return;
+    }
+    let root = temp_dir("save-recovery-twice");
+    let refs = build_refs(&root, "overwrite");
+    let ignore = user_file_names();
+    let whole = candidates("overwrite", &refs, true);
+    // Every stop point of the first save, then the second save stopped at its first operation.
+    let mut late: Vec<u64> = Vec::new();
+    let mut n1 = 0u64;
+    loop {
+        let case = root.join(format!("a-{n1}"));
+        std::fs::create_dir_all(&case).expect("the case folder");
+        let (code, out) = run_child(&case, 1, "overwrite", n1);
+        if code == 0 {
+            break;
+        }
+        assert_eq!(code, EXIT_STOPPED, "n1={n1}: {out}");
+        let target = case.join("Part");
+        let b_project_file = refs.b.iter().find(|(rel, _)| rel == "Part.scancraft").map(|(_, bytes)| bytes.clone());
+        if b_project_file.is_some_and(|b| snapshot(&target).iter().any(|(rel, bytes)| rel == "Part.scancraft" && *bytes == b)) {
+            late.push(n1);
+        }
+        let (code2, out2) = run_child(&case, 2, "overwrite", 0);
+        assert!(matches!(code2, 0 | EXIT_STOPPED | EXIT_FAILED), "n1={n1}: second save exit {code2}\n{out2}");
+        check_open_then_clean_save(&case, "overwrite", &ignore, &format!("n1={n1} second=0 exit={code2}"), &whole, &b_project("overwrite"), &refs.b);
+        n1 += 1;
+        assert!(n1 < 600, "no completion after {n1} stops");
+    }
+    // Where the first save had already replaced the project file, stop the second save everywhere.
+    for n1 in late.iter().take(2) {
+        let mut m = 0u64;
+        loop {
+            let case = root.join(format!("b-{n1}-{m}"));
+            std::fs::create_dir_all(&case).expect("the case folder");
+            let (code1, out1) = run_child(&case, 1, "overwrite", *n1);
+            assert_eq!(code1, EXIT_STOPPED, "n1={n1}: {out1}");
+            let (code2, out2) = run_child(&case, 2, "overwrite", m);
+            let ctx = format!("n1={n1} m={m} exit={code2}");
+            if code2 == 0 {
+                // The second save completed: exactly version C, and the open and a clean save hold.
+                check_open_then_clean_save(&case, "overwrite", &ignore, &format!("{ctx} completed"), &whole, &b_project("overwrite"), &refs.b);
+                break;
+            }
+            assert!(matches!(code2, EXIT_STOPPED | EXIT_FAILED), "{ctx}: {out2}");
+            check_open_then_clean_save(&case, "overwrite", &ignore, &ctx, &whole, &b_project("overwrite"), &refs.b);
+            m += 1;
+            assert!(m < 600, "n1={n1}: no completion after {m} stops");
+        }
+    }
+    eprintln!("two-in-a-row checked over {n1} first-save stops, {} late ones in depth", late.len().min(2));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A save folder whose record names a program that may still be running stops everything: the
+/// open and the save refuse with one plain sentence and touch nothing; the read-only open refuses
+/// too. Once the owner is known dead, the open finishes the swap.
+#[test]
+fn a_record_of_a_maybe_running_program_is_not_touched() {
+    if std::env::var("SCANCRAFT_SAVE_RECOVERY_CHILD").is_ok() {
+        return;
+    }
+    let root = temp_dir("save-running-owner");
+    let refs = build_refs(&root, "overwrite");
+    let ignore = user_file_names();
+    let target = root.join("case/Part");
+    app_style_save(&target, &base_project("overwrite"), None).expect("the old state saves");
+    create_user_files(&target);
+    // A real interrupted save: the swap stops at the project file (the data files are in place).
+    fsutil::block_replacing(Some(&target.join("Part.scancraft")));
+    let failed = app_style_save(&target, &b_project("overwrite"), None);
+    fsutil::block_replacing(None);
+    assert!(failed.is_err(), "the held project file must stop the save");
+    let folder = snapshot(&target)
+        .iter()
+        .map(|(rel, _)| first_component(rel).to_string())
+        .find(|name| name.starts_with(".scancraft-save-") && !ignore.contains(&name.as_str()))
+        .expect("the save folder stays");
+    let folder = target.join(folder);
+    // Give the record a foreign owner (another computer's save: it cannot be checked from here).
+    let record_path = folder.join("commit.json");
+    let mut record: serde_json::Value = serde_json::from_slice(&std::fs::read(&record_path).unwrap()).unwrap();
+    record["owner"] = serde_json::to_value(scancraft_io::lock::Owner {
+        app: "ScanCraft 0.3.0".into(),
+        pid: 4242,
+        host: "other-pc".into(),
+        process_started_ms: None,
+        since: 0,
+        token: "foreign".into(),
+    })
+    .unwrap();
+    std::fs::write(&record_path, serde_json::to_vec(&record).unwrap()).unwrap();
+    // The open refuses, touches nothing.
+    let before = snapshot(&target);
+    let mut app = open_like_app(&target);
+    assert!(app.passes.is_empty(), "the open of a maybe-running save must refuse: {}", app.status);
+    assert!(app.status.contains("may still be saving"), "the refusal says why: {}", app.status);
+    app.shutdown();
+    assert_eq!(snapshot(&target), before, "the refused open touched nothing");
+    // The save refuses too, touches nothing.
+    let refused = app_style_save(&target, &b_project("overwrite"), None);
+    assert!(refused.is_err(), "a save beside a maybe-running one must refuse");
+    assert_eq!(snapshot(&target), before, "the refused save touched nothing");
+    // Once the owner is known dead (this process's own record again), the open finishes the swap.
+    let mut record: serde_json::Value = serde_json::from_slice(&std::fs::read(&record_path).unwrap()).unwrap();
+    record["owner"] = serde_json::to_value(scancraft_io::lock::Owner::this_process()).unwrap();
+    std::fs::write(&record_path, serde_json::to_vec(&record).unwrap()).unwrap();
+    let whole = candidates("overwrite", &refs, false);
+    check_open_then_clean_save(&root.join("case"), "overwrite", &ignore, "owner dead again", &whole, &b_project("overwrite"), &refs.b);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Opens the folder the way the lock question's Open Read-Only does (a foreign holder's lock is
+/// in place): the question is offered, then the read-only open runs.
+fn open_read_only_like_app(folder: &Path) -> ScanCraftApp {
+    let mut app = app();
+    app.open_project(folder.to_path_buf());
+    finish_job(&mut app);
+    assert!(app.lock_prompt.is_some(), "the lock question is offered");
+    app.open_read_only();
+    finish_job(&mut app);
+    app
+}
+
+/// A foreign holder's lock file (another computer): the lock question applies.
+fn foreign_lock(target: &Path) {
+    let owner = scancraft_io::lock::Owner {
+        app: "ScanCraft 0.4.0".into(),
+        pid: 999_999,
+        host: "other-pc".into(),
+        process_started_ms: None,
+        since: 0,
+        token: "foreign".into(),
+    };
+    std::fs::write(target.join(".scancraft.lock"), serde_json::to_vec_pretty(&owner).expect("the lock")).expect("the lock file");
+}
+
+/// A read-only open changes nothing on the disk: without a record it opens as usual; with a
+/// record whose files are partly in place it refuses in one plain sentence (opening normally
+/// finishes the save); where nothing was replaced yet, or the project file is already in place,
+/// it opens the whole state that lies on disk and says so.
+#[test]
+fn a_read_only_open_changes_nothing_and_says_what_it_found() {
+    if std::env::var("SCANCRAFT_SAVE_RECOVERY_CHILD").is_ok() {
+        return;
+    }
+    let root = temp_dir("save-recovery-readonly");
+    let refs = build_refs(&root, "overwrite");
+    let ignore = user_file_names();
+    let a = refs.a.as_ref().expect("an old version");
+    let bytes_of = |snap: &[(String, Vec<u8>)], rel: &str| snap.iter().find(|(r, _)| r == rel).unwrap_or_else(|| panic!("{rel} in the reference")).1.clone();
+    let case = root.join("case");
+    let target = case.join("Part");
+    let reset = |case: &Path| {
+        let _ = std::fs::remove_dir_all(case.join("Part"));
+        app_style_save(&case.join("Part"), &base_project("overwrite"), None).expect("the old state saves");
+        create_user_files(&case.join("Part"));
+    };
+    // A real interrupted save stopped at the project file: the data files are in place, the
+    // project file still staged. Returns the save folder and its record.
+    let interrupted = |case: &Path| -> (PathBuf, scancraft_io::fsutil::save::CommitRecord) {
+        fsutil::block_replacing(Some(&case.join("Part/Part.scancraft")));
+        let failed = app_style_save(&case.join("Part"), &b_project("overwrite"), None);
+        fsutil::block_replacing(None);
+        assert!(failed.is_err(), "the held project file must stop the save");
+        let name = snapshot(&case.join("Part"))
+            .iter()
+            .map(|(rel, _)| first_component(rel).to_string())
+            .find(|name| name.starts_with(".scancraft-save-") && !ignore.contains(&name.as_str()))
+            .expect("the save folder stays");
+        let folder = case.join("Part").join(name);
+        let record: scancraft_io::fsutil::save::CommitRecord =
+            serde_json::from_slice(&std::fs::read(folder.join("commit.json")).unwrap()).expect("a readable record");
+        (folder, record)
+    };
+    // Case 1: a save folder without a record (a save killed while writing its files): the
+    // read-only open opens the old state as usual and changes nothing.
+    reset(&case);
+    let junk = target.join(".scancraft-save-1-2-3");
+    std::fs::create_dir_all(junk.join("pass-1")).unwrap();
+    std::fs::write(junk.join("owner.json"), serde_json::to_vec(&scancraft_io::lock::Owner::this_process()).unwrap()).unwrap();
+    std::fs::write(junk.join("pass-1/keyframes.bin"), b"half a keyframe file").unwrap();
+    foreign_lock(&target);
+    let before = snapshot(&target);
+    let mut app = open_read_only_like_app(&target);
+    assert_eq!(app.passes.len(), refs.a_passes, "the old state opens read-only: {}", app.status);
+    assert_eq!(snapshot(&target), before, "case 1: nothing on disk changed (the folder is not set aside read-only)");
+    app.shutdown();
+    // Case 2: a record whose files are partly in place: refused in one plain sentence.
+    reset(&case);
+    let (_folder, _record) = interrupted(&case);
+    foreign_lock(&target);
+    let before = snapshot(&target);
+    let mut app = open_read_only_like_app(&target);
+    assert!(app.passes.is_empty(), "a partly swapped state is not shown as a project: {}", app.status);
+    assert!(app.status.contains("read-only") || app.status.contains("interrupted"), "the refusal says why: {}", app.status);
+    assert_eq!(snapshot(&target), before, "case 2: nothing on disk changed");
+    app.shutdown();
+    // Case 3: the same record, but nothing was put in place yet (the old state lies whole): the
+    // read-only open reads it and says so.
+    reset(&case);
+    let (folder, record) = interrupted(&case);
+    for f in &record.files {
+        if f.path == record.project {
+            continue;
+        }
+        // Put the old bytes back at the destination and the new bytes back into the folder.
+        std::fs::write(target.join(&f.path), bytes_of(a, &f.path)).expect("the old bytes back");
+        let staged = folder.join(&f.path);
+        std::fs::create_dir_all(staged.parent().expect("a parent")).unwrap();
+        std::fs::write(staged, bytes_of(&refs.b, &f.path)).expect("the staged bytes back");
+    }
+    foreign_lock(&target);
+    let before = snapshot(&target);
+    let mut app = open_read_only_like_app(&target);
+    assert_eq!(app.passes.len(), refs.a_passes, "the old state opens read-only: {}", app.status);
+    assert_eq!(snapshot(&target), before, "case 3: nothing on disk changed");
+    app.shutdown();
+    // Case 4: the project file is in place too (the swap reached its last file): the new state
+    // lies whole on disk and opens with a notice.
+    reset(&case);
+    let (folder, record) = interrupted(&case);
+    std::fs::rename(folder.join(&record.project), target.join(&record.project)).expect("the project file placed");
+    foreign_lock(&target);
+    let before = snapshot(&target);
+    let mut app = open_read_only_like_app(&target);
+    assert_eq!(app.passes.len(), refs.b_passes, "the new state opens read-only: {}", app.status);
+    assert_eq!(snapshot(&target), before, "case 4: nothing on disk changed");
+    app.shutdown();
+    let _ = std::fs::remove_dir_all(&root);
 }
 
 /// A failed folder save must not move the staging originals into that folder's only raw copy.
@@ -632,347 +1022,10 @@ fn a_failed_first_bundle_save_keeps_its_written_working_folder() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// The stop matrix: every file operation of the save, hard links and without, for every
-/// scenario; after each stop the project is opened like the app does.
-#[test]
-fn interrupted_save_at_every_file_operation_opens_as_one_whole_version() {
-    if std::env::var("SCANCRAFT_SAVE_RECOVERY_CHILD").is_ok() {
-        return;
-    }
-    for scenario in ["overwrite", "first", "saveas", "addpass", "removeout", "sameproject"] {
-        for links in [true, false] {
-            run_stop_matrix(scenario, links);
-        }
-    }
-}
-
-fn run_stop_matrix(scenario: &str, links: bool) {
-    let root = temp_dir(&format!("save-recovery-{scenario}-{}", if links { "links" } else { "nolinks" }));
-    let refs = build_refs(&root, scenario);
-    let ignore = user_file_names();
-    let mut n = 0u64;
-    loop {
-        let case = root.join(format!("case-{n}"));
-        std::fs::create_dir_all(&case).expect("the case folder");
-        let (code, out) = run_child(&case, 1, scenario, n, links);
-        let target = case.join("Part");
-        let ctx = format!("{scenario} links={links} stop={n}");
-        match code {
-            EXIT_STOPPED => {
-                check_consistent(&target, scenario, &refs, &ignore, &ctx);
-                n += 1;
-            }
-            0 => {
-                // The save completed: the folder is exactly the new version, no record, no leftovers.
-                let snap = snapshot(&target);
-                assert_same_regular(&snap, &refs.b, &ignore, &format!("{ctx} completed"));
-                assert_no_leftovers(&snap, &ignore, &format!("{ctx} completed"));
-                assert!(!fsutil::save_journal_path(&target).exists() && !fsutil::save_done_path(&target).exists(), "{ctx}: record gone");
-                assert_user_files_intact(&snap, &ctx);
-                eprintln!("{scenario} links={links}: {} stop points checked", n);
-                break;
-            }
-            other => panic!("{ctx}: unexpected child exit {other}\n{out}"),
-        }
-        assert!(n < 600, "{scenario} links={links}: no completion after {n} stops");
-    }
-    let _ = std::fs::remove_dir_all(&root);
-}
-
-/// The fail matrix: an operation FAILS instead of a stop, then Save again (also failing), then
-/// the project is opened like the app does, then a clean save must produce the new version whole.
-#[test]
-fn a_save_failing_at_every_file_operation_leaves_one_whole_version() {
-    if std::env::var("SCANCRAFT_SAVE_RECOVERY_CHILD").is_ok() {
-        return;
-    }
-    for scenario in ["overwrite", "first", "saveas", "addpass", "removeout", "sameproject"] {
-        for links in [true, false] {
-            run_fail_matrix(scenario, links);
-        }
-    }
-}
-
-fn run_fail_matrix(scenario: &str, links: bool) {
-    let root = temp_dir(&format!("save-fail-{scenario}-{}", if links { "links" } else { "nolinks" }));
-    let refs = build_refs(&root, scenario);
-    let ignore = user_file_names();
-    let work = root.join("work");
-    let target = work.join("Part");
-    let source = work.join("Source");
-    let previous: Option<&Path> = (scenario == "saveas").then_some(source.as_path());
-    let reset = |target: &Path, source: &Path| {
-        let _ = std::fs::remove_dir_all(target);
-        let _ = std::fs::remove_dir_all(source);
-        match scenario {
-            "overwrite" | "addpass" | "removeout" | "sameproject" => {
-                app_style_save(target, &base_project(scenario), None).expect("the base state saves")
-            }
-            "saveas" => app_style_save(source, &base_project(scenario), None).expect("the source saves"),
-            "first" => {}
-            other => panic!("unknown scenario {other}"),
-        }
-        create_user_files(target);
-    };
-    // How many file operations the save of B over the base state makes.
-    reset(&target, &source);
-    fsutil::block_replacing(None, !links);
-    fsutil::arm_op_hook(None, false);
-    app_style_save(&target, &b_project(scenario), previous).expect("the probe save works");
-    let total = fsutil::op_count();
-    fsutil::arm_op_hook(None, false);
-    fsutil::block_replacing(None, false);
-    assert!(total > 10, "{scenario}: only {total} operations counted");
-    for m in 0..total + 2 {
-        reset(&target, &source);
-        fsutil::block_replacing(None, !links);
-        fsutil::arm_op_hook(Some(m), false);
-        let r1 = app_style_save(&target, &b_project(scenario), previous);
-        // Save again, also with a failing operation.
-        fsutil::arm_op_hook(Some(m), false);
-        let r2 = app_style_save(&target, &b_project(scenario), previous);
-        fsutil::arm_op_hook(None, false);
-        fsutil::block_replacing(None, false);
-        let ctx = format!("{scenario} links={links} fail={m} (first save {}, second {})", r1.is_ok(), r2.is_ok());
-        check_consistent(&target, scenario, &refs, &ignore, &ctx);
-        // Save again, cleanly. If an earlier interrupted write left a staged or old copy, the
-        // save must refuse rather than truncate it; that is a successful safety outcome, not a
-        // reason to delete the copy to make this test pass.
-        let r3 = app_style_save(&target, &b_project(scenario), previous);
-        let final_snap = snapshot(&target);
-        match r3 {
-            Ok(()) => {
-                assert_same_regular(&final_snap, &refs.b, &ignore, &ctx);
-                assert_no_leftovers(&final_snap, &ignore, &ctx);
-                assert!(!fsutil::save_journal_path(&target).exists() && !fsutil::save_done_path(&target).exists(), "{ctx}: record gone");
-            }
-            Err(e) => {
-                assert!(
-                    e.contains("still there from an earlier interrupted save") || e.contains("record of the save before"),
-                    "{ctx}: an unexpected clean-save failure: {e}"
-                );
-                assert_user_files_intact(&final_snap, &ctx);
-                let mut all: Vec<&[(String, Vec<u8>)]> = vec![&refs.b];
-                if let Some(a) = refs.a.as_ref() {
-                    all.push(a);
-                }
-                assert_leftovers_intact(&final_snap, &all, &ignore, &ctx);
-            }
-        }
-        assert_user_files_intact(&final_snap, &ctx);
-    }
-    eprintln!("{scenario} links={links}: {} fail points checked", total + 2);
-    let _ = std::fs::remove_dir_all(&root);
-}
-
-/// Two interrupted saves in a row: after every stop of the first save, a second save runs (what
-/// the app does before it: recover, refuse while the record is there) and is stopped too. The
-/// opened project must still be one whole version, and nothing may be destroyed.
-#[test]
-fn two_interrupted_saves_in_a_row_stay_one_whole_version() {
-    if std::env::var("SCANCRAFT_SAVE_RECOVERY_CHILD").is_ok() {
-        return;
-    }
-    for links in [true, false] {
-        let root = temp_dir(&format!("save-recovery-twice-{}", if links { "links" } else { "nolinks" }));
-        let refs = build_refs(&root, "overwrite");
-        let ignore = user_file_names();
-        // Every stop point of the first save, then the second save stopped at its first operation.
-        let mut late: Vec<u64> = Vec::new();
-        let mut n1 = 0u64;
-        loop {
-            let case = root.join(format!("a-{n1}"));
-            std::fs::create_dir_all(&case).expect("the case folder");
-            let (code, out) = run_child(&case, 1, "overwrite", n1, links);
-            let target = case.join("Part");
-            if code == 0 {
-                break;
-            }
-            assert_eq!(code, EXIT_STOPPED, "links={links} n1={n1}: {out}");
-            let snap = snapshot(&target);
-            let b_project_file = refs.b.iter().find(|(rel, _)| rel == "Part.scancraft").map(|(_, bytes)| bytes.clone());
-            if b_project_file.is_some_and(|b| snap.iter().any(|(rel, bytes)| rel == "Part.scancraft" && *bytes == b)) {
-                late.push(n1);
-            }
-            let (code2, out2) = run_child(&case, 2, "overwrite", 0, links);
-            assert!(
-                matches!(code2, 0 | EXIT_REFUSED | EXIT_FAILED | EXIT_STOPPED),
-                "links={links} n1={n1}: second save exit {code2}\n{out2}"
-            );
-            check_consistent(&target, "overwrite", &refs, &ignore, &format!("links={links} n1={n1} second=0 exit={code2}"));
-            n1 += 1;
-            assert!(n1 < 600, "links={links}: no completion after {n1} stops");
-        }
-        // Where the first save had already replaced the project file, stop the second save everywhere.
-        for n1 in late.iter().take(2) {
-            let mut m = 0u64;
-            loop {
-                let case = root.join(format!("b-{n1}-{m}"));
-                std::fs::create_dir_all(&case).expect("the case folder");
-                let (code1, out1) = run_child(&case, 1, "overwrite", *n1, links);
-                assert_eq!(code1, EXIT_STOPPED, "links={links} n1={n1}: {out1}");
-                let target = case.join("Part");
-                let (code2, out2) = run_child(&case, 2, "overwrite", m, links);
-                let ctx = format!("links={links} n1={n1} m={m} exit={code2}");
-                if code2 == 0 {
-                    let snap = snapshot(&target);
-                    assert_same_regular(&snap, &refs.c, &ignore, &format!("{ctx} completed"));
-                    assert_no_leftovers(&snap, &ignore, &ctx);
-                    assert_user_files_intact(&snap, &ctx);
-                    break;
-                }
-                assert!(matches!(code2, EXIT_REFUSED | EXIT_FAILED | EXIT_STOPPED), "{ctx}: {out2}");
-                check_consistent(&target, "overwrite", &refs, &ignore, &ctx);
-                m += 1;
-                assert!(m < 600, "links={links} n1={n1}: no completion after {m} stops");
-            }
-        }
-        eprintln!("links={links}: two-in-a-row checked over {} first-save stops, {} late ones in depth", n1, late.len().min(2));
-        let _ = std::fs::remove_dir_all(&root);
-    }
-}
-
-/// Opens the folder the way the lock question's Open Read-Only does (a foreign holder's lock is
-/// in place): the question is offered, then the read-only open runs.
-fn open_read_only_like_app(folder: &Path) -> ScanCraftApp {
-    let mut app = app();
-    app.open_project(folder.to_path_buf());
-    finish_job(&mut app);
-    assert!(app.lock_prompt.is_some(), "the lock question is offered");
-    app.open_read_only();
-    finish_job(&mut app);
-    app
-}
-
-/// A read-only open changes nothing on the disk: it reads the old state where that lies in
-/// place and says so, refuses a mixed one with an explanation, and leaves a completed save's
-/// leftovers where they are.
-#[test]
-fn a_read_only_open_changes_nothing_and_says_what_it_found() {
-    if std::env::var("SCANCRAFT_SAVE_RECOVERY_CHILD").is_ok() {
-        return;
-    }
-    let root = temp_dir("save-recovery-readonly");
-    let refs = build_refs(&root, "overwrite");
-    let target = root.join("ro/Part");
-    let a = refs.a.as_ref().expect("an old version");
-    let project_rel = "Part.scancraft";
-    let hash_of = |snap: &[(String, Vec<u8>)], rel: &str| -> String {
-        let dir = root.join("hash");
-        std::fs::create_dir_all(&dir).expect("the hash folder");
-        let path = dir.join(rel.replace('/', "_"));
-        std::fs::write(&path, &snap.iter().find(|(r, _)| r == rel).expect("the project file").1).expect("the bytes");
-        fsutil::sha256_file(&path).expect("the hash")
-    };
-    let old_hash = hash_of(a, project_rel);
-    let new_hash = hash_of(&refs.b, project_rel);
-    let write_record = |target: &Path, files: &[(&str, bool)]| {
-        let journal = fsutil::SaveJournal {
-            format: 1,
-            save_id: "read-only-test".into(),
-            owner: scancraft_io::lock::Owner::this_process(),
-            project: project_rel.into(),
-            project_old_sha256: Some(old_hash.clone()),
-            project_new_sha256: new_hash.clone(),
-            files: files
-                .iter()
-                .map(|(path, had_old)| fsutil::JournalFile {
-                    path: (*path).into(),
-                    had_old: *had_old,
-                    optional: false,
-                    old_sha256: (*had_old).then(|| hash_of(a, path)),
-                    new_sha256: Some(hash_of(&refs.b, path)),
-                })
-                .collect(),
-            removals: Vec::new(),
-        };
-        std::fs::write(fsutil::save_journal_path(target), serde_json::to_vec(&journal).expect("the record")).expect("the record file");
-    };
-    let all_files: Vec<(&str, bool)> = a.iter().map(|(rel, _)| (rel.as_str(), true)).collect();
-    let foreign_lock = |target: &Path| {
-        let owner = scancraft_io::lock::Owner {
-            app: "ScanCraft 0.4.0".into(),
-            pid: 999_999,
-            host: "other-pc".into(),
-            process_started_ms: None,
-            since: 0,
-            token: "foreign".into(),
-        };
-        std::fs::write(target.join(".scancraft.lock"), serde_json::to_vec_pretty(&owner).expect("the lock")).expect("the lock file");
-    };
-    // Case 1: the record is there, the old state lies in place (stopped before the first replace).
-    app_style_save(&target, &base_project("overwrite"), None).expect("the old state saves");
-    create_user_files(&target);
-    write_record(&target, &all_files);
-    assert!(matches!(fsutil::inspect_interrupted_save(&target), fsutil::SaveInspection::OldStateInPlace));
-    foreign_lock(&target);
-    let before = snapshot(&target);
-    let mut app = open_read_only_like_app(&target);
-    assert!(!app.passes.is_empty(), "the old state opens read-only: {}", app.status);
-    assert_eq!(app.passes.len(), refs.a_passes, "every old pass is there");
-    assert_eq!(snapshot(&target), before, "case 1: nothing on disk changed");
-    app.shutdown();
-    // Case 2: the old state is split between the files and their old copies — refused, not shown as a mix.
-    let _ = std::fs::remove_dir_all(&target);
-    app_style_save(&target, &base_project("overwrite"), None).expect("the old state saves");
-    create_user_files(&target);
-    write_record(&target, &all_files);
-    // pass-1's keyframes were replaced (new in place, old beside), the project file is still old.
-    let b_keyframes = refs.b.iter().find(|(rel, _)| rel == "pass-1/keyframes.bin").expect("B's keyframes").1.clone();
-    let a_keyframes = a.iter().find(|(rel, _)| rel == "pass-1/keyframes.bin").expect("A's keyframes").1.clone();
-    std::fs::write(target.join("pass-1/keyframes.bin"), &b_keyframes).expect("the new keyframes");
-    std::fs::write(target.join("pass-1/keyframes.bin.old.tmp"), &a_keyframes).expect("the old copy");
-    std::fs::write(target.join("Part.scancraft.save.tmp"), &refs.b.iter().find(|(rel, _)| rel == project_rel).expect("B's project file").1).expect("the staged project file");
-    assert!(matches!(fsutil::inspect_interrupted_save(&target), fsutil::SaveInspection::Mixed));
-    foreign_lock(&target);
-    let before = snapshot(&target);
-    let mut app = open_read_only_like_app(&target);
-    assert!(app.passes.is_empty(), "a mixed state is not shown as a project");
-    assert!(app.status.contains("read-only") || app.status.contains("interrupted"), "the refusal says why: {}", app.status);
-    assert_eq!(snapshot(&target), before, "case 2: nothing on disk changed");
-    app.shutdown();
-    // Case 3: the save had completed; its leftover old copy stays, the new state opens.
-    let _ = std::fs::remove_dir_all(&target);
-    std::fs::create_dir_all(&target).expect("the folder");
-    for (rel, bytes) in &refs.b {
-        let path = target.join(rel);
-        std::fs::create_dir_all(path.parent().expect("a parent")).expect("the folder");
-        std::fs::write(path, bytes).expect("the file");
-    }
-    create_user_files(&target);
-    write_record(&target, &all_files);
-    std::fs::write(fsutil::save_done_path(&target), b"read-only-test").expect("the done mark");
-    std::fs::write(target.join("pass-1/keyframes.bin.old.tmp"), &a_keyframes).expect("the leftover old copy");
-    assert!(matches!(fsutil::inspect_interrupted_save(&target), fsutil::SaveInspection::Complete));
-    foreign_lock(&target);
-    let before = snapshot(&target);
-    let mut app = open_read_only_like_app(&target);
-    assert_eq!(app.passes.len(), refs.b_passes, "the new state opens read-only: {}", app.status);
-    assert_eq!(snapshot(&target), before, "case 3: nothing on disk changed (the leftover stays)");
-    app.shutdown();
-    let _ = std::fs::remove_dir_all(&root);
-}
-
-/// Save folders (`.scancraft-save-*` and set-aside `unfinished-save-*`) are not project files:
-/// comparisons of a folder's content ignore them. (On a branch without save folders this filter
-/// matches nothing.)
-fn is_save_folder_rel(rel: &str) -> bool {
-    let first = rel.split('/').next().unwrap_or(rel);
-    first.starts_with(".scancraft-save-") || first.starts_with("unfinished-save-")
-}
-
-/// The project files of a snapshot: no lock, no save folders, no user files.
-fn project_files<'a>(snap: &'a [(String, Vec<u8>)], ignore: &[&str]) -> Vec<(&'a str, &'a [u8])> {
-    snap.iter()
-        .filter(|(rel, _)| !is_save_folder_rel(rel) && rel != ".scancraft.lock" && !ignore.contains(&rel.as_str()))
-        .map(|(rel, bytes)| (rel.as_str(), bytes.as_slice()))
-        .collect()
-}
-
-/// The fault this redesign fixes (docs/reports/2026-12-26-save-memory.md): a save that fails while
-/// writing its files leaves staged files behind, and every later save of the project is refused
-/// until the user finds and deletes files by hand. This test states the requirement — a user must
-/// always be able to save again — and fails on the branch that has the fault.
+/// The fault this redesign fixes (docs/reports/2026-12-26-save-memory.md): on the old branch a
+/// save that failed while writing its files left staged files behind, and every later save of the
+/// project was refused until the user found and deleted files by hand. This test states the
+/// requirement — a user must always be able to save again — and failed on that branch.
 #[test]
 fn save_again_after_a_full_drive_works_without_deleting_anything() {
     if std::env::var("SCANCRAFT_SAVE_RECOVERY_CHILD").is_ok() {
@@ -982,11 +1035,19 @@ fn save_again_after_a_full_drive_works_without_deleting_anything() {
     let target = root.join("Part");
     app_style_save(&target, &base_project("overwrite"), None).expect("the base state saves");
     create_user_files(&target);
+    let ignore = user_file_names();
+    let old = snapshot(&target);
     // The drive fills up while the new save is writing its files.
     fsutil::fail_writes_after(Some(2_000));
     let failed = app_style_save(&target, &b_project("overwrite"), None);
     fsutil::fail_writes_after(None);
     assert!(failed.is_err(), "the save must fail on a full drive");
+    // Nothing is left over from the failed save: the project on disk is untouched and whole, and
+    // no save folder stays (a failure before the record deletes its own folder at once).
+    let after_fail = snapshot(&target);
+    assert_eq!(project_files(&after_fail, &ignore), project_files(&old, &ignore), "the failed save touched the project on disk");
+    assert_no_token_save_folders(&after_fail, &ignore, "after the failed save");
+    assert_user_files_intact(&after_fail, "after the failed save");
     // The user makes room and saves again. This must succeed — no deleting files by hand.
     let again = app_style_save(&target, &b_project("overwrite"), None);
     assert!(
@@ -996,44 +1057,66 @@ fn save_again_after_a_full_drive_works_without_deleting_anything() {
     );
     let refs = build_refs(&root, "overwrite");
     let snap = snapshot(&target);
-    let ignore = user_file_names();
     assert_eq!(
         project_files(&snap, &ignore),
         project_files(&refs.b, &ignore),
         "the save after room was made must leave exactly the new version"
     );
+    assert_no_token_save_folders(&snap, &ignore, "after the save that followed");
     assert_user_files_intact(&snap, "the save after room was made");
     let _ = std::fs::remove_dir_all(&root);
 }
 
 /// The same requirement for a save killed while writing its files (power loss, the app killed):
-/// the next save must succeed. The kill runs in a child process, stopped on the spot by the hook
-/// early in the save, while its files are being written.
+/// the record-less folder it leaves behind must not block the next save — the next save sets it
+/// aside and writes its own. The kill runs in a child process, stopped on the spot by the hook
+/// while its files are being written (before its record exists).
 #[test]
 fn save_again_after_a_save_killed_while_writing_works() {
     if std::env::var("SCANCRAFT_SAVE_RECOVERY_CHILD").is_ok() {
         return;
     }
     let root = temp_dir("save-again-after-killed-write");
-    let case = root.join("case");
-    std::fs::create_dir_all(&case).expect("the case folder");
-    let (code, out) = run_child(&case, 1, "overwrite", 3, true);
-    assert_eq!(code, EXIT_STOPPED, "the child must be killed while writing: {out}");
+    let refs = build_refs(&root, "overwrite");
+    let ignore = user_file_names();
+    // Find a stop index that kills the save while it is writing (a save folder without a record).
+    let mut n = 0u64;
+    let case = loop {
+        let case = root.join(format!("case-{n}"));
+        std::fs::create_dir_all(&case).expect("the case folder");
+        let (code, out) = run_child(&case, 1, "overwrite", n);
+        assert_eq!(code, EXIT_STOPPED, "stop={n}: the child must be killed, not finish: {out}");
+        let target = case.join("Part");
+        let recordless = snapshot(&target).iter().any(|(rel, _)| {
+            let first = first_component(rel);
+            first.starts_with(".scancraft-save-") && !ignore.contains(&rel.as_str()) && !rel.ends_with("commit.json")
+        }) && !snapshot(&target).iter().any(|(rel, _)| rel.ends_with("commit.json"));
+        if recordless {
+            break case;
+        }
+        n += 1;
+        assert!(n < 600, "no stop point kills the save while writing");
+    };
     let target = case.join("Part");
+    // The project on disk is untouched and whole: the kill happened before anything was replaced.
+    let killed = snapshot(&target);
+    let old = refs.a.as_ref().expect("an old version");
+    assert_eq!(project_files(&killed, &ignore), project_files(old, &ignore), "the killed save touched the project on disk");
+    // Saving again must succeed — the record-less folder is set aside, not blocking.
     let again = app_style_save(&target, &b_project("overwrite"), None);
     assert!(
         again.is_ok(),
         "saving again after a killed write must succeed, not be refused; got: {:?}",
         again.err()
     );
-    let refs = build_refs(&root, "overwrite");
     let snap = snapshot(&target);
-    let ignore = user_file_names();
     assert_eq!(
         project_files(&snap, &ignore),
         project_files(&refs.b, &ignore),
         "the save after the killed write must leave exactly the new version"
     );
+    assert_no_token_save_folders(&snap, &ignore, "after the save that followed");
+    assert!(!set_aside_files(&snap).is_empty(), "the killed save's folder is set aside, not deleted");
     assert_user_files_intact(&snap, "the save after the killed write");
     let _ = std::fs::remove_dir_all(&root);
 }
