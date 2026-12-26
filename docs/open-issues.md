@@ -1779,8 +1779,10 @@ Left open:
   its handle, under 5 mm / 3 degrees). Still open: the return-after-a-loss path runs only the stored-view
   check, not the turned-frame check; a side that no view of the pass shows is not found (as intended:
   turn a known side to the scanner); unknown sides of a box scanned over a short arc can still lock wrong
-  (unchanged by this fix); a very shallow relief may still be refused; whether a shallow flat or slot (a
-  small share of the points) is seen well enough was not re-measured after the fix. A known side is
+  (unchanged by this fix); a very shallow relief may still be refused; on the flat-end cylinder scene a
+  wide shallow flat still locks about 40 degrees wrong at low noise and the handle and slot are still
+  over-refused there (measured 2026-12-26, byte-identical before and after the fix — pre-existing, see
+  the report's D section). A known side is
   refused as well when the frame fits worse than is usual for the pass, because the pass itself has
   drifted there.
 - **Memory while saving a long session.** All pictures of all passes are built in memory: 7.3 GB on a 15-pass

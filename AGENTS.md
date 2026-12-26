@@ -1176,4 +1176,6 @@ scan, save, exact replay); plug/unplug, a moving-scanner scan and the review fin
   mug found at the sides showing its handle, refused at the smooth ones. Check time once per Continue:
   157.8 ms with 201 stored views on 4 cores. Both number measurements before/after: wrong did not rise
   and right did not fall in any row. scancraft-slam 189 passed, scancraft-pipeline all green. Open: the
-  `recover_gap` return path runs only the pair check; flat/slot features not re-measured. Simulator only.
+  `recover_gap` return path runs only the pair check; on the flat-end cylinder scene a wide shallow flat
+  still locks ~40 deg wrong at low noise and handle/slot are over-refused there (pre-existing,
+  byte-identical before/after). Simulator only.

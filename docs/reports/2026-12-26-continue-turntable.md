@@ -93,9 +93,25 @@ A round part whose frame shows its feature is still found
 (`continue_pass_finds_a_round_part_whose_frame_shows_its_feature`): a mug's handle places the pass at the
 sides that show it (under 5 mm / 3 degrees), the sides that show only the smooth wall are refused
 "alike", a handle the pass never saw cannot place the frame, and a reliefed vase is found at a showing
-side. (Whether a shallow flat or slot — a small share of the points — is seen well enough was not
-re-measured after the fix; the before-fix diagnostic had the handle and slot over-refused everywhere and
-the flat locking ~40 degrees off at some known sides.)
+side. Before this fix the mug was not found anywhere (measurement row `mug, true` 0/0/14); after it, one
+right place appears there and the showing sides lock right.
+
+Feature diagnostic on the flat-end cylinder scene (temporary test, since removed; cylinder r 32 h 64,
+arc 180, feature at world angle 1 rad, in frame at scanner sides about 137-157; before-numbers from the
+same scene on the pre-fix code):
+
+| feature | noise | showing side 147 | hidden sides | before the fix |
+| --- | --- | --- | --- | --- |
+| handle +12 mm | 0.1 | refused "alike" | refused | refused everywhere |
+| handle +12 mm | 0.8 | **found right** (4.1 mm, 0.75 deg) | refused "alike" | refused everywhere |
+| flat -8 mm, wide | 0.1 | locked wrong, 40 deg off (171.7 mm) | wrong at 90-160, "residual" at 30/210/300 | same wrong locks |
+| flat -8 mm, wide | 0.8 | refused "alike" | refused "alike" | not measured |
+| slot -6 mm, narrow | 0.1 / 0.8 | refused "alike" | refused | refused everywhere |
+
+The flat's wrong locks are **byte-identical before and after** (side 90: 171.45135 mm / 40.110607 deg in
+both runs), so that is a pre-existing search weakness, not a regression; the handle and slot over-refusal
+on this scene is pre-existing too (the old code refused them everywhere). On the tall post scene (no end
+caps) the handle is found right at the showing sides — that is the committed mug test.
 
 Time of the check (it runs once per Continue, 4 cores, release build): with **201 stored views**
 (pair verdict fired) **157.8 ms**, plus 3.5 ms once per model for the axes; 87-110 ms on a 181-view mug
@@ -181,8 +197,10 @@ per-case detail prints with `EVAL_ROWS=1`.
   side that no stored view shows is not found (as intended: turn a known side to the scanner). Unknown
   sides of a box scanned over a short arc can still lock wrong (pre-existing; the `box, false` row keeps
   its 8 wrong, unchanged by D). A very shallow relief may still be refused (the clear margin 0.16 sits
-  between the measured handle drop 0.182 and a marginal 0.147). Flat and slot features were not
-  re-measured after the fix.
+  between the measured handle drop 0.182 and a marginal 0.147). On the flat-end cylinder scene a wide
+  shallow flat still locks about 40 degrees wrong at low noise and the handle and slot are still
+  over-refused there — all pre-existing, byte-identical before and after this fix (table above); why the
+  turned-frame check does not catch the flat's wrong lock is not yet diagnosed.
 - Memory while saving a long session (7.3 GB on 15 passes) — untouched, still open in 4.18.
 - All numbers are simulator numbers; no live scanner was used.
 
