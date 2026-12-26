@@ -221,6 +221,35 @@ fn continued_app(dir: &std::path::Path, motion: MockMotion) -> (ScanCraftApp, Ar
     (app, orbit, offset)
 }
 
+/// Continues the pass for `frames` more log rows **and** until the new session has a colour
+/// picture of its own. Colour pictures come on their own schedule, and under load a fixed frame
+/// count can stop before the session has taken one (round 2, finding 9: the test failed 2 of 33
+/// runs with "colour pictures in both sessions: 13 / 0"); the test waits for what it needs
+/// instead of assuming a speed.
+fn continue_pass_with_pictures(app: &mut ScanCraftApp, id: u32, frames: usize) {
+    let before = logged(app, id);
+    // The latest device time of the sessions so far: a picture after it belongs to the new one.
+    let s0_max = log_rows(app, id).iter().map(|r| r.device_ms).max().unwrap_or(0);
+    app.continue_scan(id);
+    pump(app, std::time::Duration::from_secs(60), "the capture to continue", &|a| {
+        a.capture == Capture::Running
+    });
+    pump(
+        app,
+        std::time::Duration::from_secs(180),
+        "frames and a colour picture of the new session",
+        &|a| {
+            logged(a, id) >= before + frames
+                && pass(a, id).rgb_keyframes.iter().any(|p| p.timestamp_ms > s0_max)
+        },
+    );
+    app.stop_scan();
+    pump(app, std::time::Duration::from_secs(60), "the capture to stop", &|a| {
+        a.capture == Capture::Idle
+    });
+    settle_capture(app, id);
+}
+
 /// A continued pass (two sessions whose frame numbers overlap, colour pictures in both), saved
 /// and reopened, with the second session's last third tracked wrong: every picture must move
 /// with **its own session's** frame, never with the other session's frame of the same number.
@@ -235,7 +264,7 @@ fn continued_pass_pictures_move_with_their_own_sessions_frames() {
     let id = capture_pass(&mut app, config.clone(), 70);
     // The second session: the numbering starts again, the clock and the scene carry on.
     offset.store(orbit.load(AtomicOrdering::SeqCst), AtomicOrdering::SeqCst);
-    continue_pass(&mut app, id, 40);
+    continue_pass_with_pictures(&mut app, id, 40);
 
     let rows = log_rows(&app, id);
     let ranges = [session_range(&rows, 0), session_range(&rows, 1)];
