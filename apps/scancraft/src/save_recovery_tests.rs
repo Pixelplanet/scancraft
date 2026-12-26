@@ -952,3 +952,88 @@ fn a_read_only_open_changes_nothing_and_says_what_it_found() {
     app.shutdown();
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// Save folders (`.scancraft-save-*` and set-aside `unfinished-save-*`) are not project files:
+/// comparisons of a folder's content ignore them. (On a branch without save folders this filter
+/// matches nothing.)
+fn is_save_folder_rel(rel: &str) -> bool {
+    let first = rel.split('/').next().unwrap_or(rel);
+    first.starts_with(".scancraft-save-") || first.starts_with("unfinished-save-")
+}
+
+/// The project files of a snapshot: no lock, no save folders, no user files.
+fn project_files<'a>(snap: &'a [(String, Vec<u8>)], ignore: &[&str]) -> Vec<(&'a str, &'a [u8])> {
+    snap.iter()
+        .filter(|(rel, _)| !is_save_folder_rel(rel) && rel != ".scancraft.lock" && !ignore.contains(&rel.as_str()))
+        .map(|(rel, bytes)| (rel.as_str(), bytes.as_slice()))
+        .collect()
+}
+
+/// The fault this redesign fixes (docs/reports/2026-12-26-save-memory.md): a save that fails while
+/// writing its files leaves staged files behind, and every later save of the project is refused
+/// until the user finds and deletes files by hand. This test states the requirement — a user must
+/// always be able to save again — and fails on the branch that has the fault.
+#[test]
+fn save_again_after_a_full_drive_works_without_deleting_anything() {
+    if std::env::var("SCANCRAFT_SAVE_RECOVERY_CHILD").is_ok() {
+        return;
+    }
+    let root = temp_dir("save-again-after-full-drive");
+    let target = root.join("Part");
+    app_style_save(&target, &base_project("overwrite"), None).expect("the base state saves");
+    create_user_files(&target);
+    // The drive fills up while the new save is writing its files.
+    fsutil::fail_writes_after(Some(2_000));
+    let failed = app_style_save(&target, &b_project("overwrite"), None);
+    fsutil::fail_writes_after(None);
+    assert!(failed.is_err(), "the save must fail on a full drive");
+    // The user makes room and saves again. This must succeed — no deleting files by hand.
+    let again = app_style_save(&target, &b_project("overwrite"), None);
+    assert!(
+        again.is_ok(),
+        "saving again after room was made must succeed, not be refused; got: {:?}",
+        again.err()
+    );
+    let refs = build_refs(&root, "overwrite");
+    let snap = snapshot(&target);
+    let ignore = user_file_names();
+    assert_eq!(
+        project_files(&snap, &ignore),
+        project_files(&refs.b, &ignore),
+        "the save after room was made must leave exactly the new version"
+    );
+    assert_user_files_intact(&snap, "the save after room was made");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// The same requirement for a save killed while writing its files (power loss, the app killed):
+/// the next save must succeed. The kill runs in a child process, stopped on the spot by the hook
+/// early in the save, while its files are being written.
+#[test]
+fn save_again_after_a_save_killed_while_writing_works() {
+    if std::env::var("SCANCRAFT_SAVE_RECOVERY_CHILD").is_ok() {
+        return;
+    }
+    let root = temp_dir("save-again-after-killed-write");
+    let case = root.join("case");
+    std::fs::create_dir_all(&case).expect("the case folder");
+    let (code, out) = run_child(&case, 1, "overwrite", 3, true);
+    assert_eq!(code, EXIT_STOPPED, "the child must be killed while writing: {out}");
+    let target = case.join("Part");
+    let again = app_style_save(&target, &b_project("overwrite"), None);
+    assert!(
+        again.is_ok(),
+        "saving again after a killed write must succeed, not be refused; got: {:?}",
+        again.err()
+    );
+    let refs = build_refs(&root, "overwrite");
+    let snap = snapshot(&target);
+    let ignore = user_file_names();
+    assert_eq!(
+        project_files(&snap, &ignore),
+        project_files(&refs.b, &ignore),
+        "the save after the killed write must leave exactly the new version"
+    );
+    assert_user_files_intact(&snap, "the save after the killed write");
+    let _ = std::fs::remove_dir_all(&root);
+}
