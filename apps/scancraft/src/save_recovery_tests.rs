@@ -353,7 +353,7 @@ fn save_recovery_child() {
     fsutil::arm_op_hook(Some(stop), true);
     let stored = if phase == 1 { b_project(&scenario) } else { c_project() };
     match project::save_carrying(&target, &stored, previous) {
-        Ok(()) => {}
+        Ok(()) => eprintln!("SAVE_OPS {}", fsutil::op_count()),
         Err(e) => {
             eprintln!("SAVE_FAILED {e}");
             std::process::exit(EXIT_FAILED);
@@ -656,7 +656,12 @@ fn run_fail_inbetween_matrix(scenario: &str) {
 }
 
 /// Two interrupted saves in a row: after every stop of the first save, a second save runs and is
-/// stopped too. The opened project must still be one whole version, and a clean save must succeed.
+/// stopped too. The opened project must still be one whole version (never mixed), a save that
+/// reported success is never undone by an older record, and a clean save must succeed. The full
+/// cross of both saves' stop points is too slow, so it is bounded: every stop of the first save
+/// with the second stopped at its first and at its last operation (or completing), and evenly
+/// sampled first-save stops — where the project file was already replaced, the dangerous zone —
+/// with the second save stopped at every one of its operations.
 #[test]
 fn two_interrupted_saves_in_a_row_stay_one_whole_version() {
     if std::env::var("SCANCRAFT_SAVE_RECOVERY_CHILD").is_ok() {
@@ -666,6 +671,9 @@ fn two_interrupted_saves_in_a_row_stay_one_whole_version() {
     let refs = build_refs(&root, "overwrite");
     let ignore = user_file_names();
     let whole = candidates("overwrite", &refs, true);
+    // When the second save reported success, the open must show exactly its version.
+    let only_c: Vec<(&'static str, &[(String, Vec<u8>)], usize)> = vec![("second", &refs.c, 2)];
+    let clean = b_project("overwrite");
     // Every stop point of the first save, then the second save stopped at its first operation.
     let mut late: Vec<u64> = Vec::new();
     let mut n1 = 0u64;
@@ -684,12 +692,52 @@ fn two_interrupted_saves_in_a_row_stay_one_whole_version() {
         }
         let (code2, out2) = run_child(&case, 2, "overwrite", 0);
         assert!(matches!(code2, 0 | EXIT_STOPPED | EXIT_FAILED), "n1={n1}: second save exit {code2}\n{out2}");
-        check_open_then_clean_save(&case, "overwrite", &ignore, &format!("n1={n1} second=0 exit={code2}"), &whole, &b_project("overwrite"), &refs.b);
+        let ctx = format!("n1={n1} second=0 exit={code2}");
+        let shown = if code2 == 0 { &only_c } else { &whole };
+        check_open_then_clean_save(&case, "overwrite", &ignore, &ctx, shown, &clean, &refs.b);
         n1 += 1;
         assert!(n1 < 600, "no completion after {n1} stops");
     }
-    // Where the first save had already replaced the project file, stop the second save everywhere.
-    for n1 in late.iter().take(2) {
+    let first_stops = n1;
+    // The second save's operation count on a state that holds a recorded save folder (the most
+    // settle work there can be), probed by letting it complete.
+    let probe = root.join("probe");
+    std::fs::create_dir_all(&probe).expect("the case folder");
+    let probe_n1 = late.first().copied().unwrap_or(0);
+    let (code1, out1) = run_child(&probe, 1, "overwrite", probe_n1);
+    assert_eq!(code1, EXIT_STOPPED, "probe first save: {out1}");
+    let (code2, out2) = run_child(&probe, 2, "overwrite", u64::MAX);
+    assert_eq!(code2, 0, "the probe second save completes: {out2}");
+    let ops2: u64 = out2
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("SAVE_OPS "))
+        .and_then(|n| n.trim().parse().ok())
+        .expect("the child prints its operation count");
+    assert!(ops2 > 1, "the second save has {ops2} operations");
+    // Every stop point of the first save again, the second save stopped at its last operation.
+    // Where its own operation count is smaller there, it completes — and the open must show
+    // exactly its version: the last save that reported success is never undone.
+    for n1 in 0..first_stops {
+        let case = root.join(format!("c-{n1}"));
+        std::fs::create_dir_all(&case).expect("the case folder");
+        let (code1, out1) = run_child(&case, 1, "overwrite", n1);
+        assert_eq!(code1, EXIT_STOPPED, "n1={n1}: {out1}");
+        let (code2, out2) = run_child(&case, 2, "overwrite", ops2 - 1);
+        let ctx = format!("n1={n1} second=last exit={code2}");
+        let _ = match code2 {
+            0 => check_open_then_clean_save(&case, "overwrite", &ignore, &ctx, &only_c, &clean, &refs.b),
+            EXIT_STOPPED | EXIT_FAILED => check_open_then_clean_save(&case, "overwrite", &ignore, &ctx, &whole, &clean, &refs.b),
+            other => panic!("{ctx}: unexpected child exit {other}\n{out2}"),
+        };
+    }
+    // Where the first save had already replaced the project file, stop the second save everywhere
+    // (evenly sampled: the full cross of both saves' stop points does not fit the time budget).
+    let sampled: Vec<u64> = if late.len() <= 6 {
+        late.clone()
+    } else {
+        (0..6).map(|i| late[i * late.len() / 6]).collect()
+    };
+    for n1 in &sampled {
         let mut m = 0u64;
         loop {
             let case = root.join(format!("b-{n1}-{m}"));
@@ -699,17 +747,20 @@ fn two_interrupted_saves_in_a_row_stay_one_whole_version() {
             let (code2, out2) = run_child(&case, 2, "overwrite", m);
             let ctx = format!("n1={n1} m={m} exit={code2}");
             if code2 == 0 {
-                // The second save completed: exactly version C, and the open and a clean save hold.
-                check_open_then_clean_save(&case, "overwrite", &ignore, &format!("{ctx} completed"), &whole, &b_project("overwrite"), &refs.b);
+                // The second save completed: exactly its version, and the open and a clean save hold.
+                check_open_then_clean_save(&case, "overwrite", &ignore, &format!("{ctx} completed"), &only_c, &clean, &refs.b);
                 break;
             }
             assert!(matches!(code2, EXIT_STOPPED | EXIT_FAILED), "{ctx}: {out2}");
-            check_open_then_clean_save(&case, "overwrite", &ignore, &ctx, &whole, &b_project("overwrite"), &refs.b);
+            check_open_then_clean_save(&case, "overwrite", &ignore, &ctx, &whole, &clean, &refs.b);
             m += 1;
             assert!(m < 600, "n1={n1}: no completion after {m} stops");
         }
     }
-    eprintln!("two-in-a-row checked over {n1} first-save stops, {} late ones in depth", late.len().min(2));
+    eprintln!(
+        "two-in-a-row checked over {first_stops} first-save stops (second save at its first and last operation), {} late ones in depth, second save has {ops2} operations",
+        sampled.len()
+    );
     let _ = std::fs::remove_dir_all(&root);
 }
 
