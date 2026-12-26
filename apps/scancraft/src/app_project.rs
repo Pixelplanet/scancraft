@@ -413,7 +413,7 @@ fn raw_source(src: &std::path::Path) -> std::io::Result<std::fs::Metadata> {
 fn stage_raw_files(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<usize> {
     let mut staged = 0;
     let mut failed: Option<std::io::Error> = None;
-    for (src, _) in crate::app::raw_files_in(from) {
+    for (src, _) in crate::app::try_raw_files_in(from)? {
         let (Some(pass), Some(fname)) = (src.parent().and_then(|p| p.file_name()), src.file_name()) else { continue };
         let dest = to.join(pass).join(fname);
         let result = (|| -> std::io::Result<()> {
@@ -463,7 +463,7 @@ fn stage_raw_files(from: &std::path::Path, to: &std::path::Path) -> std::io::Res
 fn finish_raw_move(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<usize> {
     let mut moved = 0;
     let mut failed: Option<std::io::Error> = None;
-    for (src, _) in crate::app::raw_files_in(from) {
+    for (src, _) in crate::app::try_raw_files_in(from)? {
         let (Some(pass), Some(fname)) = (src.parent().and_then(|p| p.file_name()), src.file_name()) else { continue };
         let dest = to.join(pass).join(fname);
         let result = (|| -> std::io::Result<()> {
@@ -496,6 +496,17 @@ fn finish_raw_move(from: &std::path::Path, to: &std::path::Path) -> std::io::Res
 fn move_raw_files(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<usize> {
     stage_raw_files(from, to)?;
     finish_raw_move(from, to)
+}
+
+/// Stages every retained raw recording before the project file is written. Unlike the finish
+/// phase after a successful save, an error here aborts the save: publishing without a scan's raw
+/// recording would leave a persistent mixed project.
+fn require_raw_staged(staging: Option<&std::path::Path>, to: &std::path::Path) -> Result<(), String> {
+    let Some(staging) = staging else { return Ok(()) };
+    stage_raw_files(staging, to).map_err(|e| {
+        format!("the raw recordings in {} could not be staged in {} ({e}); nothing was published — the originals stay in staging", staging.display(), to.display())
+    })?;
+    Ok(())
 }
 
 /// What a save says about moving the staged raw recordings: nothing when they moved, else why
@@ -2452,6 +2463,7 @@ impl ScanCraftApp {
                         if scancraft_io::fsutil::save_journal_path(&dir).exists() {
                             return Err(save_record_refusal(&dir, recovery));
                         }
+                        require_raw_staged(staging.as_deref(), &dir)?;
                         let write_note = join_notice(recovery, input.write(name.clone(), &dir, None)?);
                         let mut work = work.lock().map_err(|_| "the working folder is unavailable".to_string())?;
                         // Save keeps everything the bundle holds (the working folder, its only
@@ -2467,7 +2479,9 @@ impl ScanCraftApp {
                         } else {
                             work.save_as(&target, &contents)
                         };
-                        report.map_err(|e| e.to_string()).map(|r| (r, write_note))
+                        let report = report.map_err(|e| e.to_string())?;
+                        let finished = staging.as_deref().and_then(|st| staging_note(st, finish_raw_move(st, &dir)));
+                        Ok((report, join_notes([write_note, finished])))
                     })();
                     match saved {
                         Ok((report, note)) => JobResult::Saved { message: format!("{}{}", bundle_message(&passes, &report), note.unwrap_or_default()), path: target, name, store: None },
@@ -2492,7 +2506,7 @@ impl ScanCraftApp {
                     let saved = (|| {
                         // Stage the recordings before the project file, which is renamed last.
                         // Their staging originals stay until the bundle itself has been written.
-                        let staged = staging.as_deref().and_then(|st| staging_note(st, stage_raw_files(st, work.dir())));
+                        require_raw_staged(staging.as_deref(), work.dir())?;
                         let write_note = input.write(name.clone(), work.dir(), old_dir.as_deref())?;
                         // From now on the folder holds the project (for a new one, its only copy
                         // on disk): a crash while the bundle is written leaves it recoverable.
@@ -2525,7 +2539,7 @@ impl ScanCraftApp {
                                 Err(e) => return Err(e.to_string()),
                             }
                         }
-                        let note = join_notes([staged, copy_note, write_note]);
+                        let note = join_notes([copy_note, write_note]);
                         let report = work.save(&contents).map_err(|e| e.to_string())?;
                         // Only a complete bundle lets the staging originals go. If this finish
                         // fails, JobResult::Saved keeps the staging folder and says to save again.
@@ -2669,11 +2683,14 @@ impl ScanCraftApp {
                 // Recorded before the project had a folder: staged BEFORE the project file, so
                 // that file is still renamed last. A stop or a failed write leaves every original
                 // in staging; the next save, including Save As elsewhere, can stage it again.
-                let staged = staging.as_deref().and_then(|st| staging_note(st, stage_raw_files(st, &target)));
+                if let Err(e) = require_raw_staged(staging.as_deref(), &target) {
+                    workdir::remove_copies(&copied);
+                    return Err(e);
+                }
                 let write_note = join_notice(recovery, input.write(name.clone(), &target, old_dir.as_deref()).inspect_err(|_| workdir::remove_copies(&copied))?);
                 // The project is complete only now: identical destinations let the sources go.
                 let finished = staging.as_deref().and_then(|st| staging_note(st, finish_raw_move(st, &target)));
-                Ok::<_, String>(join_notes([staged, note, write_note, finished]))
+                Ok::<_, String>(join_notes([note, write_note, finished]))
             })();
             match saved {
                 Ok(note) => {

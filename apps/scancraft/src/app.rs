@@ -2775,7 +2775,14 @@ impl ScanCraftApp {
         let crate::storage::Store::Bundle { work, dir } = &self.project.store else { return false };
         let deleted: Vec<String> = self.deleted_passes().into_iter().map(scancraft_io::project::pass_dir).collect();
         let of_deleted = |f: &std::path::Path| f.parent().and_then(|p| p.file_name()).is_some_and(|n| deleted.iter().any(|d| n == d.as_str()));
-        raw_files_in(dir).iter().any(|f| !of_deleted(&f.0)) && work.lock().is_ok_and(|w| !w.held_contents().includes(scancraft_io::bundle::Item::RawRecordings))
+        let raw = match try_raw_files_in(dir) {
+            Ok(files) => files.iter().any(|f| !of_deleted(&f.0)),
+            Err(e) => {
+                log::warn!("could not list the working folder's raw recordings in {}; treating them as present: {e}", dir.display());
+                true
+            }
+        };
+        raw && work.lock().map(|w| !w.held_contents().includes(scancraft_io::bundle::Item::RawRecordings)).unwrap_or(true)
     }
 
     /// "raw scan recordings (1.2 GB in <folder>)" when this tab's staging folder holds some (they
@@ -6162,15 +6169,8 @@ impl ScanCraftApp {
                     self.unread_replaced();
                     // Staged raw recordings moved into the project: the staging folder goes
                     // (it stays while one of them could not be moved).
-                    if self.project.store.data_dir().is_some() {
-                        if let Some(staging) = self.project.staging.take() {
-                            if crate::app::staging_holds_raw(&staging) {
-                                self.project.staging = Some(staging);
-                            } else {
-                                let _ = std::fs::remove_dir_all(&staging);
-                            }
-                        }
-                    }
+                    let data_dir = self.project.store.data_dir();
+                    crate::app::clear_saved_staging(data_dir.as_deref(), &mut self.project.staging);
                     self.tool = None;
                     // Raw recordings that could not be moved into the project: the tab stays open
                     // (closing it would delete them) and the project counts as unsaved.
@@ -6330,22 +6330,73 @@ pub(crate) const REMOVE_WAIT: Duration = Duration::from_secs(30);
 /// The status line while a disconnect still stops the scanner.
 const DISCONNECTING: &str = "Disconnecting…";
 
-/// The raw recordings in the pass folders of `dir` (a staging folder): (path, size).
-pub(crate) fn raw_files_in(dir: &std::path::Path) -> Vec<(std::path::PathBuf, u64)> {
+#[cfg(test)]
+thread_local! {
+    /// One enumeration error on this thread, for the saved-staging cleanup regression.
+    static FAIL_RAW_ENUMERATION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The raw recordings in the pass folders of `dir` (a staging folder): (path, size). Every
+/// enumeration and metadata error is returned: a partial list must never prove that none exist.
+pub(crate) fn try_raw_files_in(dir: &std::path::Path) -> std::io::Result<Vec<(std::path::PathBuf, u64)>> {
+    #[cfg(test)]
+    if FAIL_RAW_ENUMERATION.with(|fail| fail.replace(false)) {
+        return Err(std::io::Error::new(std::io::ErrorKind::Other, "injected raw-folder enumeration error"));
+    }
     let mut files = Vec::new();
-    for pass in std::fs::read_dir(dir).into_iter().flatten().flatten().filter(|e| e.file_name().to_string_lossy().starts_with("pass-")) {
-        for f in std::fs::read_dir(pass.path()).into_iter().flatten().flatten() {
+    for pass in std::fs::read_dir(dir)? {
+        let pass = pass?;
+        if !pass.file_name().to_string_lossy().starts_with("pass-") {
+            continue;
+        }
+        for f in std::fs::read_dir(pass.path())? {
+            let f = f?;
             if f.file_name().to_str().is_some_and(scancraft_io::capture::is_raw_stream_name) {
-                files.push((f.path(), f.metadata().map(|m| m.len()).unwrap_or(0)));
+                files.push((f.path(), f.metadata()?.len()));
             }
         }
     }
-    files
+    Ok(files)
 }
 
-/// Whether a staging folder still holds a raw recording.
+/// The raw recordings for displays and recovery lists. Safety-critical moves and cleanup use
+/// [`try_raw_files_in`] directly, so an error cannot turn into an empty list there.
+pub(crate) fn raw_files_in(dir: &std::path::Path) -> Vec<(std::path::PathBuf, u64)> {
+    try_raw_files_in(dir).unwrap_or_else(|e| {
+        log::warn!("could not list the raw recordings in {}: {e}", dir.display());
+        Vec::new()
+    })
+}
+
+/// Whether a staging folder still holds a raw recording. An enumeration error means "may still
+/// hold one", never "proven empty"; only a missing top-level folder is known to hold nothing.
 pub(crate) fn staging_holds_raw(dir: &std::path::Path) -> bool {
-    !raw_files_in(dir).is_empty()
+    match try_raw_files_in(dir) {
+        Ok(files) => !files.is_empty(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => {
+            log::warn!("could not list the raw recordings in {}; keeping the folder: {e}", dir.display());
+            true
+        }
+    }
+}
+
+/// The staging cleanup after a successful save. A folder that may still hold a recording stays
+/// referenced by the tab, so a later save or close can retry instead of losing the only copy.
+pub(crate) fn clear_saved_staging(data_dir: Option<&std::path::Path>, staging: &mut Option<std::path::PathBuf>) {
+    if data_dir.is_some() {
+        if let Some(dir) = staging.take() {
+            if staging_holds_raw(&dir) {
+                *staging = Some(dir);
+            } else if let Err(e) = std::fs::remove_dir_all(&dir) {
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    return;
+                }
+                log::warn!("could not remove the saved staging folder {}; keeping it for a retry: {e}", dir.display());
+                *staging = Some(dir);
+            }
+        }
+    }
 }
 
 /// Staging folders (`<working-folder root>/captures/<pid>-<ms>`) of ScanCraft processes that are
