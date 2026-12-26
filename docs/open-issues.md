@@ -1786,5 +1786,10 @@ Left open:
   the report's D section). A known side is
   refused as well when the frame fits worse than is usual for the pass, because the pass itself has
   drifted there.
+- **A return that agrees with the platter's rate is taken although other sides look the same.**
+  After a loss on the turntable, a place that fits the platter's expected turn is accepted even when
+  other sides look alike; if the platter was turned by hand meanwhile, the return is 60-180 degrees
+  off (box with a rib: 3 of 6 cases, measured 2026-12-26). It was so before the Continue work. The
+  decision should come from the colour of the sides (branch `agent/colour-place`), not from the rate.
 - **Memory while saving a long session.** All pictures of all passes are built in memory: 7.3 GB on a 15-pass
   session. Too much for an 8 GB computer; write them to disk one after the other.
