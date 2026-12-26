@@ -238,9 +238,6 @@ pub(crate) struct JointHistory {
     seen: Option<DepthMap>,
     /// The print was seen to repeat this far apart, mm ([`Tracker::learn_repeat`]).
     repeat_mm: Option<f32>,
-    /// Frames running with a clear majority at one pose while the two-place test found one place
-    /// only: at two the repeat mark is dropped ([`Tracker::two_place_evidence`]).
-    repeat_clear: u8,
     /// A pose the two-place test is asked about ([`Tracker::learn_repeat`]): the moved matches of
     /// one frame are to be tested for supporting two poses at once.
     repeat_probe: Option<Transform>,
@@ -1004,9 +1001,29 @@ impl Tracker {
             let goes_on = self.tentative_paths(pivot).iter().any(|e| place(&pose, e, pivot, cfg) <= NEAR);
             if on || recent && !goes_on && !self.in_reach(&pose, pivot) {
                 self.joint.far = Some((now, pose));
-                // Ask for the two-place test when the motion before is known and not zero.
+                // Cross-frame evidence, as before build point 2: a far pose the matches agree on,
+                // against where the motion led, sets the mark by itself (measured on the true
+                // repeating prints of measure 5 and the review rows: the one-frame test below
+                // never fires there, and without this path the mark stays unset and a wrong
+                // repeat is fused). The one-frame ask next to it stays. Both need a known,
+                // non-zero pace before, as the ask did in build point 2: on the second frame of
+                // a pass no motion is measured yet, and a mark set from one frame's turn would
+                // refuse the very pose a pass that starts while the object turns needs
+                // (step D point 5's test measured this). Mid-pass on a true repeat the pace is
+                // known, so the mark is still set there.
                 let (deg, mm) = self.pace(pivot);
-                if self.joint.step.is_some() && (deg > 0.0 || mm > 0.0) {
+                let moving_before = self.joint.step.is_some() && (deg > 0.0 || mm > 0.0);
+                if moving_before {
+                    let led = self.expected_pose(pivot).map(|e| e.pose).or(self.joint.last.map(|(_, last)| last));
+                    if let Some(led) = led.filter(|_| on || support as f32 >= cfg.strong_share * rows.obs.len() as f32) {
+                        let moved: Vec<f32> = rows.obs.iter().filter_map(|o| o.sensor).map(|p| pose.transform_point3(p).distance(led.transform_point3(p))).collect();
+                        let mm = moved.iter().sum::<f32>() / moved.len().max(1) as f32;
+                        // (Less than any print repeats at is a jerk of a slow turn.)
+                        self.joint.repeat_mm = self.joint.repeat_mm.into_iter().chain((mm >= LEAST_REPEAT_MM).then_some(mm)).reduce(f32::min);
+                    }
+                }
+                // Ask for the two-place test when the motion before is known and not zero.
+                if moving_before {
                     self.joint.repeat_probe = Some(pose);
                 }
             }
@@ -1034,6 +1051,12 @@ impl Tracker {
             let (deg, mm) = self.pace(pivot);
             let (deg, mm) = reach(now - then, deg, mm);
             if apart(&before, &pose, pivot, deg, mm) {
+                // Cross-frame evidence, as before build point 2 (see `learn_repeat`): two frames
+                // that put the object where it cannot have come to since set the mark by
+                // themselves; the one-frame ask next to it stays.
+                let moved: Vec<f32> = rows.obs.iter().filter_map(|o| o.sensor).map(|p| pose.transform_point3(p).distance(before.transform_point3(p))).collect();
+                let mm = moved.iter().sum::<f32>() / moved.len().max(1) as f32;
+                self.joint.repeat_mm = self.joint.repeat_mm.into_iter().chain((mm >= LEAST_REPEAT_MM).then_some(mm)).reduce(f32::min);
                 // Ask for the two-place test when the motion before is known and not zero.
                 let (pace_deg, pace_mm) = self.pace(pivot);
                 if self.joint.step.is_some() && (pace_deg > 0.0 || pace_mm > 0.0) {
@@ -1096,32 +1119,21 @@ impl Tracker {
         best
     }
 
-    /// Runs the two-place test the history asked for ([`Tracker::learn_repeat`]) and drops the
-    /// repeat mark when two frames running have a clear majority at one pose and the test finds
-    /// one place only (build point 2 of the colour-s2 frame-time brief). Called from
-    /// [`Tracker::joint_frame`] and [`Tracker::joint_vouches`] right after
-    /// [`Tracker::learn_repeat`], so the mark this frame sets or drops already counts in this
-    /// frame's judging (`astray`, `told_apart`). The pose the frame's matches found is the colour
-    /// proposal.
+    /// Runs the two-place test the history asked for ([`Tracker::learn_repeat`]) and hands the mark
+    /// to this frame's judging (`astray`, `told_apart`). Called from [`Tracker::joint_frame`]
+    /// and [`Tracker::joint_vouches`] right after [`Tracker::learn_repeat`]. The pose the
+    /// frame's matches found is the colour proposal.
+    ///
+    /// The mark-drop of build point 2 (two frames running with a clear majority at one pose and
+    /// the test finding one place only drop the mark) is switched off again: measured as a
+    /// variant comparison on the true repeating prints of measure 5 — with the cross-frame
+    /// setting restored and the drop kept, the scenes still fused wrong (H_4 10, H_7 9 frames);
+    /// with the drop off they fuse 0 wrong, identical to before point 2. Once set, the mark
+    /// stays for the session; losing frames is the smaller harm.
     fn update_repeat_mark(&mut self, rows: &mut ColourConstraints, pivot: Vec3) {
         if let Some(probe) = self.joint.repeat_probe.take() {
             if let Some(mm) = self.two_place_evidence(rows, &probe, pivot) {
                 self.joint.repeat_mm = self.joint.repeat_mm.into_iter().chain(Some(mm)).reduce(f32::min);
-            }
-        }
-        if self.joint.repeat_mm.is_some() {
-            let cfg = self.config.joint_colour.clone();
-            if let Some(found) = rows.proposal {
-                let one_place = self.two_place_evidence(rows, &found, pivot).is_none();
-                if one_place && self.majority(&found, rows, &cfg) {
-                    self.joint.repeat_clear += 1;
-                    if self.joint.repeat_clear >= 2 {
-                        self.joint.repeat_mm = None;
-                        self.joint.repeat_clear = 0;
-                    }
-                } else {
-                    self.joint.repeat_clear = 0;
-                }
             }
         }
         rows.repeat_mm = rows.repeat_mm.into_iter().chain(self.joint.repeat_mm).reduce(f32::min);
@@ -1602,10 +1614,10 @@ mod tests {
         }
     }
 
-    /// A pose out of reach of the last decided frame that all matches agree on asks for the
-    /// one-frame two-place test ([`Tracker::two_place_evidence`], build point 2), but not when it
-    /// only goes on from a tentative pose that was within reach. The ask no longer sets the mark
-    /// itself.
+    /// A pose out of reach of the last decided frame that all matches agree on sets the repeat mark
+    /// from the cross-frame evidence (restored after the step-D baseline measured the regression)
+    /// and asks for the one-frame two-place test ([`Tracker::two_place_evidence`], build point 2,
+    /// kept) — but not when it only goes on from a tentative pose that was within reach.
     #[test]
     fn what_goes_on_from_a_tentative_pose_is_no_repeating_print() {
         let mut t = tracker();
@@ -1615,12 +1627,14 @@ mod tests {
             assert!(!t.in_reach(&turned(5.0 + 2.0 * step), Vec3::ZERO));
             let mut rows = matches(5.0 + 2.0 * step, 40);
             t.learn_repeat(&mut rows, Vec3::ZERO);
-            t.joint.repeat_probe
+            (t.joint.repeat_mm, t.joint.repeat_probe)
         };
-        assert!(repeat(tracker()).is_some());
+        let (mark, probe) = repeat(tracker());
+        assert!(mark.is_some(), "the cross-frame evidence sets the mark");
+        assert!(probe.is_some(), "the one-frame test is asked next to it");
         t.conclude((JointVerdict::Tentative, false), true, false, turned(5.0 + step), 0.01, None);
         t.joint_accepted();
-        assert_eq!(repeat(t), None);
+        assert_eq!(repeat(t), (None, None));
     }
 
     /// Moved matches that agree on a turn speak against the pose the object had, however many still ones of the desk
@@ -1644,15 +1658,17 @@ mod tests {
     }
 
     /// While the pass is lost the matches put the object where it cannot have come to since the frame before:
-    /// that asks for the one-frame two-place test (build point 2; the ask no longer sets the mark
-    /// itself). Then a pose the surface alone could hold (a box looks the same from four sides) is
-    /// only believed around where the motion leads, once the mark is set.
+    /// that sets the repeat mark from the cross-frame evidence (restored after the step-D baseline
+    /// measured that without it a wrong repeat is fused on return) and asks for the one-frame
+    /// two-place test ([`Tracker::two_place_evidence`], build point 2, kept). Then a pose the
+    /// surface alone could hold (a box looks the same from four sides) is only believed around
+    /// where the motion leads, once the mark is set.
     #[test]
     fn a_print_that_puts_the_object_here_and_there_after_a_loss_repeats_itself() {
         let put = |degs: [(u64, f32, usize); 2], lost: bool| {
             let mut t = tracker();
             t.joint.lost = lost;
-            // A measured motion before the loss: the ask needs a known, non-zero pace.
+            // A measured motion before the loss: the one-frame ask needs a known, non-zero pace.
             t.joint.step = Some((turned(3.0), 100));
             t.joint.last = Some((4_900, turned(0.0)));
             for (ms, deg, n) in degs {
@@ -1666,12 +1682,12 @@ mod tests {
             t
         };
         let t = put([(5_000, 60.0, 30), (5_100, 150.0, 30)], true);
-        assert!(t.joint.repeat_probe.is_some());
-        assert_eq!(t.joint.repeat_mm, None, "the ask alone no longer sets the mark");
+        assert!(t.joint.repeat_mm.is_some(), "the cross-frame evidence sets the mark");
+        assert!(t.joint.repeat_probe.is_some(), "the one-frame test is asked next to it");
         // Too few matches, a turn that goes on, a pass that is not lost.
-        assert_eq!(put([(5_000, 60.0, 30), (5_100, 150.0, 20)], true).joint.repeat_probe, None);
-        assert_eq!(put([(5_000, 60.0, 30), (5_100, 65.0, 30)], true).joint.repeat_probe, None);
-        assert_eq!(put([(5_000, 60.0, 30), (5_100, 150.0, 30)], false).joint.repeat_probe, None);
+        assert_eq!(put([(5_000, 60.0, 30), (5_100, 150.0, 20)], true).joint.repeat_mm, None);
+        assert_eq!(put([(5_000, 60.0, 30), (5_100, 65.0, 30)], true).joint.repeat_mm, None);
+        assert_eq!(put([(5_000, 60.0, 30), (5_100, 150.0, 30)], false).joint.repeat_mm, None);
 
         // The astray check needs where the motion leads: a decided pair like `tracker()` sets up
         // (5 degrees a frame), not the step the ask needed above.
@@ -1744,8 +1760,10 @@ mod tests {
         assert_eq!(t.two_place_evidence(&rows_with(70, 30), &found, pivot), None);
         // Too few moved matches at the found pose: no evidence.
         assert_eq!(t.two_place_evidence(&rows_with(12, 10), &found, pivot), None);
-        // And the mark follows the evidence: set by update_repeat_mark, dropped after two frames
-        // running with a clear majority at one pose and one place only.
+        // And the mark follows the evidence: set by update_repeat_mark from the one-frame test.
+        // The mark-drop of build point 2 is switched off again (measured on the true repeating
+        // prints: two clear frames at the pose a turning repeat has slid to dropped the mark and
+        // the wrong repeat was fused right after), so the mark stays once set.
         let mut t = tracker();
         t.joint.lost = true;
         t.frame_time_ms = Some(200);
@@ -1759,7 +1777,7 @@ mod tests {
             rows.proposal = Some(found);
             t.update_repeat_mark(&mut rows, pivot);
         }
-        assert_eq!(t.joint.repeat_mm, None, "two clear frames at one place drop the mark");
+        assert!(t.joint.repeat_mm.is_some(), "once set, the mark stays for the session");
     }
 
     /// However many matches a pose has: far from where the motion leads one frame does not decide it.

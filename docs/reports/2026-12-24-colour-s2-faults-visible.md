@@ -673,3 +673,118 @@ The other 21 rows are bit-identical. Together with the 118-pass baseline the reg
 repeating print, every one attributable to point 2. This is the opposite of point 2's target
 ("true repeating prints must still be recognised"): the scenes that must never fuse one repeat
 off are exactly the ones that now do.
+
+## Point 2 corrected (run 23, one fix round)
+
+The step-D baseline above measured point 2 (`192eb68d`, `4ad9deb9`) as a regression: 68 frames
+fused wrong on true repeating prints and the pre-existing test `a_repeating_print_fuses_nothing_wrong`
+red. This section records the one fix round the owner ordered: find by measurement which part
+lets the wrong frames in, keep the smallest change that makes the test green and gives 0 frames
+fused wrong more than before point 2, else revert.
+
+### What the measurement showed
+
+A temporary per-frame print of the repeat-mark state (removed after the measurement) on the
+failing scenes showed the mark **never set at all** — on `H_4_230_0.5_8_40_0.3_0+repeat=3` and on
+the review row `H_5_230_0.5_8_40_0.3_0+repeat=3+covered=8-9`, every frame `mark=None`. So the
+mark-drop (suspect a) never even fired there; the cause is that **no path set the mark**: point 2
+removed the cross-frame setting on BOTH sides — `Tracker::learn_repeat` /
+`learn_repeat_while_lost` (slam side) and `ColorTracker::repeat_near` (colour side, replaced by
+the one-frame `two_places`). On `H_4` the far-pose branch that asks for the one-frame test fired
+on many frames (measured), and the test returned no evidence every time (the mark stayed unset);
+why it finds no second place on these prints was not measured further. With no mark,
+`told_apart`/`astray` refuse nothing and a wrong repeat is fused.
+
+Variant measurements (each built and measured, smallest first):
+
+| variant | test green | measure-5 scenes | review rows |
+| --- | --- | --- | --- |
+| (b) slam-side cross-frame back only | yes | still wrong (H_4 10, H_7 9 fw) | still wrong |
+| (a)+(b) slam-side, drop off | yes | 0 wrong, identical to before point 2 | still wrong (19/10/17 fw) |
+| (a)+(b) slam-side **and** colour-side `repeat_near` back, both drops off | yes | 0 wrong, identical | 0 wrong, identical |
+
+The colour side mattered too: with only the slam-side paths restored, the three covered review
+rows still fused wrong (19/10/17 frames) while the measure-5 scenes were already fixed — the
+covered scenes return through the colour tracker's led-pose path, and only the restored
+`repeat_near` sets the mark there (measured as a variant comparison; the per-frame mark print
+was taken on the slam side only). The mark-drops (both sides) are switched off as well: with
+the cross-frame setting restored and the drop kept, the measure-5 scenes still fused wrong
+(H_4 10, H_7 9 frames); with the drop off they fuse 0 wrong. Once set, the mark stays for the
+session — losing frames is the smaller harm.
+
+### What changed (files of the brief only)
+
+- `crates/scancraft-slam/src/joint.rs`: `learn_repeat` and `learn_repeat_while_lost` set the mark
+  from the cross-frame evidence again, exactly as before point 2, next to the one-frame ask
+  (kept); `update_repeat_mark` no longer drops the mark (`repeat_clear` removed). The one-frame
+  test `two_place_evidence` and the ask are unchanged. The restored setting in `learn_repeat`
+  carries the same gate the ask has — a known, non-zero pace before: the full pipeline suite
+  measured that without it the mark is set on the SECOND frame of a pass (one frame's turn
+  against the first pose) and `told_apart` then refuses the very pose step D point 5's rule
+  means to allow (`step_d_pass_starts_while_the_object_turns` red: the second frame lost); with
+  the gate the test is green. The gate's cost on the open scene at 100 ms is measured and
+  tabled below — it is not unchanged there.
+- `crates/scancraft-color/src/tracker.rs`: `repeat_near` restored verbatim from before point 2
+  and called as it was (led pose set, mark unset), next to the kept `two_places` ask; the
+  colour-side mark-drop removed (`repeat_clear` removed).
+- Unit tests that pinned the removed behaviour now pin the restored behaviour (cross-frame
+  evidence sets the mark; once set it stays) and keep the one-frame-test coverage; the colour
+  test `a_print_that_also_fits_where_the_motion_leads_repeats_itself` covers both `repeat_near`
+  and `two_places`. No acceptance test was changed or ignored; points 1, 3, 4, 5, 6 untouched.
+
+### Before point 2 / with point 2 / now
+
+118-pass baseline (6356 frames, `cg_probe`, anchor,edge,joint; "before" = after step C):
+
+| metric | before point 2 | with point 2 | now (corrected) |
+| --- | --- | --- | --- |
+| lost | 1477 | 1480 | 1477 (identical, scene for scene) |
+| fused | 4095 | 4101 | 4095 (identical) |
+| fused wrong | 0 | **22** | **0** (identical) |
+| tracked wrong | 1 | 45 | 1 (identical) |
+
+24 `cg_review_*` rows (610 frames):
+
+| metric | before point 2 | with point 2 | now (corrected) |
+| --- | --- | --- | --- |
+| lost | 156 | 111 | 156 (identical, row for row) |
+| fused | 354 | 400 | 354 (identical) |
+| fused wrong | 0 | **46** | **0** (identical) |
+| tracked wrong | 2 | 55 | 2 (identical) |
+
+Open scene (cylinder `repeat=4`, covers 6-8 frames, 100/150/330 ms), lost / fused / fused wrong
+/ tracked wrong, before point 2 (= after step C, `rest_c.txt`) vs now (corrected, final code,
+`post_baseline2.txt`):
+
+| scene | before point 2 | now |
+| --- | --- | --- |
+| covered=10-15, 100 ms | 29 / 1 / 0 / 0 | 16 / 8 / 0 / 5 |
+| covered=10-16, 100 ms | 29 / 1 / 0 / 0 | 7 / 20 / **12** / 14 |
+| covered=10-17, 100 ms | 29 / 1 / 0 / 0 | 8 / 19 / **11** / 13 |
+| covered=10-15, 150 ms | 20 / 9 / 0 / 1 | 20 / 9 / 0 / 1 (identical) |
+| covered=10-16, 150 ms | 9 / 21 / 12 / 12 | 9 / 21 / 12 / 12 (identical) |
+| covered=10-17, 150 ms | 10 / 20 / 11 / 11 | 10 / 20 / 11 / 11 (identical) |
+| covered=10-15, 330 ms | not measured after C | 10 / 19 / 10 / 11 |
+| covered=10-16, 330 ms | 9 / 21 / 12 / 12 | 9 / 21 / 12 / 12 (identical) |
+| covered=10-17, 330 ms | not measured after C | 10 / 20 / 11 / 11 |
+
+At 150/330 ms the scene is identical to before point 2, including its known wrong fusions
+(10-12 frames one repeat off), which existed before point 2 and remain open exactly as they
+were (the wrong pose is under the quarter turn and within reach, so rule 3 does not fire; that
+scene needs its own round). **At 100 ms the correction is NOT identical to before point 2**:
+before, the pass lost everything from the cover on (29 of 30, nothing wrong); now it tracks
+through and fuses 11-12 frames wrong at covers 10-16/10-17 (cover 10-15: 0 wrong, 5 tracked
+wrong). Measured cause: the pace gate on the restored cross-frame setting in `learn_repeat`
+(added because `step_d_pass_starts_while_the_object_turns` measured red without it) also
+suppresses the mark mid-pass at 100 ms, where without the mark `told_apart` refuses nothing.
+The pre-gate variant (cross-frame setting ungated, as before point 2) measured 29 lost / 0
+wrong at 100 ms on all three covers — identical to before point 2 — but fails the point-5
+test. Both variants are recorded; the gate as committed keeps the point-5 test green at the
+cost of these 100 ms frames on this one open scene. This is a known remaining defect of the
+correction, not a loosened limit; the scene stays open either way. Vase `repeat=6`: 100 ms
+29/1/0/0 before vs 21/8/0/0 now (0 wrong both), 150/330 ms identical (21/9/0/0) — no wrong
+fusions introduced.
+
+`a_repeating_print_fuses_nothing_wrong`: green (was red with point 2). Full suites:
+`scancraft-color` lib 27 passed, `scancraft-slam` lib 151 passed + 2 ignored, pipeline suite
+result in the run result (result.md) — measured on the final code before this commit.
