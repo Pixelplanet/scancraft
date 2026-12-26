@@ -1619,3 +1619,308 @@ fn memory_measurement_child() {
         changed as u8
     );
 }
+// --------------------------------------------------------------------------- finding 8
+// Rules the reviewer listed that no test noticed (round 2, finding 8). Each test fails when its
+// rule is broken; the breaks were tried in a scratch copy and are listed in the report.
+
+/// Finding 8, rules 1-3: Use the Result drops the merged model and the mesh made from the old
+/// frames, resets the cleaning, the table cut and the whole-pass object, and clears the previews
+/// waiting for a decision; one Undo brings everything back.
+#[test]
+fn round2_use_drops_results_and_resets_the_pass() {
+    let dir = temp_dir("check-fix-use-drops");
+    let mut app = recording_app_motion(&dir, motion());
+    let config = plain(TrackingMode::Feature, TurntableMode::HandheldFreeform, false);
+    let id = capture_pass(&mut app, config, 70);
+    let data = keyframe_data(&app, id);
+    let n = data.len();
+    let turned: HashSet<u64> = data[n * 2 / 3..].iter().map(|d| d.id).collect();
+    turn_session_frames(&mut app, id, 0, &turned, 6.0);
+
+    // What was made from the old frames: a merged model and a mesh that name the pass.
+    let g = app.generation();
+    let cloud = scancraft_core::PointCloud::from_points(
+        data.iter()
+            .flat_map(|d| d.points.iter().map(|&(pos, _)| scancraft_core::Point3D::new(pos)))
+            .collect(),
+    );
+    app.merged = Some(crate::model::MergedLayer::new(cloud, g, vec![id], "Merged".into()));
+    let mut mesh = scancraft_core::Mesh::new();
+    for y in 0..4u32 {
+        for x in 0..4u32 {
+            mesh.add_vertex(scancraft_core::Point3D::new([x as f32, y as f32, 0.0]));
+        }
+    }
+    for y in 0..3u32 {
+        for x in 0..3u32 {
+            let i = y * 4 + x;
+            mesh.add_triangle(i, i + 1, i + 5);
+            mesh.add_triangle(i, i + 5, i + 4);
+        }
+    }
+    let analysis = scancraft_mesh::Mesher::analyze(&mesh);
+    let mut mesh_layer = crate::model::MeshLayer::new(mesh, analysis, g);
+    mesh_layer.source = Some(crate::app::results::MeshSource {
+        from: crate::app::results::MadeFrom::IncludedPasses,
+        passes: vec![id],
+    });
+    app.mesh = Some(mesh_layer);
+
+    // Made on the old surface: the cleaning, the table cut, a whole-pass object.
+    {
+        let p = pass_mut(&mut app, id);
+        p.edit = Some(Arc::new(scancraft_core::PointCloud::new()));
+        p.meta.table_cut = Some(scancraft_fusion::KnownTable {
+            plane: scancraft_fusion::SupportPlane { point: Vec3::ZERO, normal: Vec3::Z },
+            margin_mm: 0.5,
+            centre: Vec3::ZERO,
+        });
+        p.meta.object_set = true;
+    }
+    run_check(&mut app, id);
+    assert!(proposal(&app).outcome.changed(), "{}", app.status);
+    // A preview waiting for a decision (set after the check started: an open proposal blocks
+    // starting one, and Use the Result must clear it all the same).
+    app.align_preview = Some(AlignPreview {
+        pass: id,
+        method: crate::project::AlignMethod::Auto,
+        alignment: scancraft_align::Alignment {
+            transform: Transform::default(),
+            quality: scancraft_align::Quality::NONE,
+        },
+        check: None,
+        placements: Vec::new(),
+        shown: 0,
+        layer: crate::model::CloudLayer::new(scancraft_core::PointCloud::new(), app.generation()),
+        hand: None,
+    });
+    app.use_check_result();
+    assert!(app.merged.is_none(), "the merged model made from the old frames is dropped: {}", app.status);
+    assert!(app.mesh.is_none(), "the mesh made from the old frames is dropped: {}", app.status);
+    assert!(app.align_preview.is_none(), "a preview waiting for a decision is cleared");
+    {
+        let p = pass(&app, id);
+        assert!(p.edit.is_none(), "the cleaning made on the old surface is reset");
+        assert!(p.meta.table_cut.is_none(), "the table cut made on the old surface is reset");
+        assert!(!p.meta.object_set, "the whole-pass object is taken back");
+    }
+    // One Undo brings the old pass and what was made from it back.
+    app.undo();
+    assert!(
+        app.merged.is_some() && app.mesh.is_some(),
+        "Undo restores the results made from the old frames: {}",
+        app.status
+    );
+    let p = pass(&app, id);
+    assert!(
+        p.edit.is_some() && p.meta.table_cut.is_some() && p.meta.object_set,
+        "Undo restores the cleaning, the table cut and the object"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Finding 8, rules 4-7: the card travels with its tab, a parked tab's waiting result still
+/// counts, and no way out (tab close, quit, Save then close, Save All then quit) drops it.
+#[test]
+fn round2_waiting_result_survives_every_way_out() {
+    let dir = temp_dir("check-fix-ways-out");
+    let mut app = recording_app_motion(&dir, motion());
+    let config = plain(TrackingMode::Feature, TurntableMode::HandheldFreeform, false);
+    let id = capture_pass(&mut app, config, 70);
+    let data = keyframe_data(&app, id);
+    let n = data.len();
+    let turned: HashSet<u64> = data[n * 2 / 3..].iter().map(|d| d.id).collect();
+    turn_session_frames(&mut app, id, 0, &turned, 6.0);
+    // Save so the project is not dirty: only the waiting result should cause a question.
+    let folder = dir.join("Bracket");
+    app.save_project(folder.clone());
+    wait_for_jobs(&mut app, JOB);
+    assert!(!app.dirty(), "the project is saved: {}", app.status);
+    run_check(&mut app, id);
+    assert!(app.check_pass_waits() && app.result_waits(), "{}", app.status);
+    assert!(!app.dirty(), "a waiting result is not an unsaved change");
+
+    // Rule 4: the card travels with its tab, and the parked tab's result still counts.
+    app.new_tab();
+    assert_eq!(app.active_tab, 1, "the new tab is active");
+    assert!(app.check_pass.is_none(), "the other tab has no check card");
+    assert!(!app.check_pass_waits(), "the active tab waits for nothing");
+    assert!(app.any_result_waits(), "but the parked tab's result still counts");
+    app.switch_tab(0);
+    assert!(
+        app.check_pass.as_ref().is_some_and(|c| c.proposal.is_some()),
+        "the card came back with its tab: {}",
+        app.status
+    );
+
+    // Rule 6, tab close: the question names the result and offers no Save that would drop it.
+    app.request_close_tab(0);
+    assert_eq!(app.close_prompt, Some(ClosePrompt::Tab), "closing the tab asks");
+    let (message, save) = app.close_question();
+    assert!(message.contains("Check Pass"), "the question names the result: {message}");
+    assert_eq!(save, None, "Save would not keep the result: {message}");
+
+    // Rule 7, Save then close: saving must not close the tab while the result is unapplied.
+    app.save_then_close();
+    wait_for_jobs(&mut app, JOB);
+    assert!(app.passes.iter().any(|p| p.id == id), "the tab still holds its pass: {}", app.status);
+    assert!(app.check_pass_waits(), "the result still waits: {}", app.status);
+    assert_eq!(app.close_prompt, Some(ClosePrompt::Tab), "the question asks again: {}", app.status);
+    app.close_prompt = None;
+
+    // The quit question is not stale while a result waits (the window's x must not do nothing).
+    app.close_prompt = Some(ClosePrompt::Quit);
+    assert!(!app.drop_stale_quit_prompt(), "the quit question stays while a result waits");
+    assert_eq!(app.close_prompt, Some(ClosePrompt::Quit));
+    app.close_prompt = None;
+
+    // Rule 7, Save All then quit: must not quit while the result is unapplied.
+    app.save_all_then_quit();
+    wait_for_jobs(&mut app, JOB);
+    assert!(!app.close_window, "Save All quit and dropped the waiting result");
+    assert!(app.check_pass_waits(), "the result still waits: {}", app.status);
+    assert_eq!(app.close_prompt, Some(ClosePrompt::Quit), "the quit question asks again");
+    app.close_prompt = None;
+
+    // Rule 6, quit: Discard Result gives up the result and quits (nothing else is unsaved).
+    app.close_prompt = Some(ClosePrompt::Quit);
+    app.discard_results_and_quit();
+    assert!(!app.check_pass_waits(), "the result is given up");
+    assert!(app.close_window || app.quit_confirmed, "the quit goes ahead: {}", app.status);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Finding 8, rule 9: shutting down cancels a running check, so no answer lands in a tab that is
+/// going away.
+#[test]
+fn round2_shutdown_cancels_the_run() {
+    let dir = temp_dir("check-fix-shutdown");
+    let mut app = recording_app_motion(&dir, motion());
+    let config = plain(TrackingMode::Feature, TurntableMode::HandheldFreeform, false);
+    let id = capture_pass(&mut app, config, 70);
+    let data = keyframe_data(&app, id);
+    let n = data.len();
+    let turned: HashSet<u64> = data[n * 2 / 3..].iter().map(|d| d.id).collect();
+    turn_session_frames(&mut app, id, 0, &turned, 6.0);
+
+    app.open_check_pass(id);
+    app.run_check_pass();
+    let run = app.check_pass_run().expect("a run");
+    assert!(!run.cancel.load(std::sync::atomic::Ordering::Relaxed), "the run starts uncancelled");
+    let step = Arc::new(std::sync::Mutex::new("Closing"));
+    let _task = app.begin_shutdown(step);
+    assert!(
+        run.cancel.load(std::sync::atomic::Ordering::Relaxed),
+        "the shutdown asks the run to stop"
+    );
+    wait_for_jobs(&mut app, JOB);
+    assert!(
+        app.check_pass.as_ref().is_none_or(|c| c.proposal.is_none()),
+        "no answer lands in a tab that is going away: {}",
+        app.status
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Finding 8, rule 10: the card goes with its pass — a pass cannot be deleted out from under its
+/// waiting result, and a card whose pass is gone is dropped.
+#[test]
+fn round2_card_goes_with_its_pass() {
+    let dir = temp_dir("check-fix-card-pass");
+    let mut app = recording_app_motion(&dir, motion());
+    let config = plain(TrackingMode::Feature, TurntableMode::HandheldFreeform, false);
+    let id = capture_pass(&mut app, config, 70);
+    let data = keyframe_data(&app, id);
+    let n = data.len();
+    let turned: HashSet<u64> = data[n * 2 / 3..].iter().map(|d| d.id).collect();
+    turn_session_frames(&mut app, id, 0, &turned, 6.0);
+    run_check(&mut app, id);
+    assert!(app.check_pass_waits(), "{}", app.status);
+
+    // Deleting the pass is refused while its result waits (can_edit is false then).
+    app.delete_pass(id);
+    assert!(app.passes.iter().any(|p| p.id == id), "the pass is not deleted under its waiting result");
+    assert!(app.check_pass.is_some(), "the card stays with its pass");
+
+    // The pass gone another way (a load, a script): the card goes with it.
+    app.passes.retain(|p| p.id != id);
+    app.sync_check_pass();
+    assert!(app.check_pass.is_none(), "the card is dropped when its pass is gone: {}", app.status);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Finding 8, rule 13: Track Again on a checked pass links against the poses the pass holds now,
+/// and the frames the check set aside are left out of that map.
+#[test]
+fn round2_track_again_input_leaves_out_set_aside_frames() {
+    let dir = temp_dir("check-fix-current-poses");
+    let mut app = recording_app_motion(&dir, motion());
+    let config = plain(TrackingMode::Feature, TurntableMode::HandheldFreeform, true);
+    // Try a few faults until the check sets a group aside (an upright turn leaves the table in
+    // its own plane and sets nothing aside; a tip about a horizontal axis does), as in
+    // pictures_of_set_aside_frames_leave_the_pass.
+    let shapes: [(Vec3, f32, usize, usize, usize, usize); 6] = [
+        (Vec3::X, 35.0, 2, 3, 1, 1),
+        (Vec3::X, 20.0, 2, 3, 1, 1),
+        (Vec3::X, 20.0, 1, 3, 2, 3),
+        (Vec3::X, 45.0, 3, 4, 1, 1),
+        (Vec3::Y, 25.0, 2, 3, 1, 1),
+        (Vec3::X, 30.0, 1, 2, 1, 1),
+    ];
+    let mut tried: Vec<String> = Vec::new();
+    let mut chosen: Option<u32> = None;
+    for (axis, deg, fn_, fd, tn, td) in shapes {
+        let id = capture_pass(&mut app, config.clone(), 70);
+        let rows = log_rows(&app, id);
+        let mut stored: Vec<(u64, u64)> = rows
+            .iter()
+            .filter(|r| r.segment == 0)
+            .filter_map(|r| r.keyframe.map(|k| (r.device_ms, k)))
+            .collect();
+        stored.sort_by_key(|&(ms, _)| ms);
+        let n = stored.len();
+        if n < 24 {
+            tried.push(format!("{deg} deg: only {n} stored frames"));
+            continue;
+        }
+        let from = n * fn_ / fd;
+        let to = (n * tn / td).max(from + 1).min(n);
+        let turned: HashSet<u64> = stored[from..to].iter().map(|&(_, k)| k).collect();
+        turn_session_frames_about(&mut app, id, 0, &turned, axis, deg);
+        run_check(&mut app, id);
+        let sa = proposal(&app).outcome.set_aside;
+        let changed = proposal(&app).outcome.changed();
+        tried.push(format!("tip {axis:?} {deg} deg frames {from}..{to} of {n}: {sa} aside, changed {changed}"));
+        if sa > 0 && changed {
+            chosen = Some(id);
+            break;
+        }
+        app.reject_check();
+    }
+    for t in &tried {
+        println!("tried: {t}");
+    }
+    let Some(id) = chosen else {
+        panic!("no fault shape set frames aside: {tried:?}");
+    };
+    app.use_check_result();
+    let data = keyframe_data(&app, id);
+    let aside: HashSet<u64> = data.iter().filter(|d| d.discarded).map(|d| d.id).collect();
+    assert!(!aside.is_empty(), "the check set frames aside and Use marked them discarded");
+    let held = data.iter().filter(|d| !d.discarded).count();
+
+    // The input a Track Again on this pass starts from.
+    let p = pass(&app, id);
+    let options = crate::track_again::Options::recorded(&p.meta.scan_config);
+    let input = crate::app::track_again_ops::run_input(p, &dir, options).expect("a run input");
+    assert!(!input.current_poses.is_empty(), "a checked pass links against the poses it holds now");
+    assert_eq!(
+        input.current_poses.len(),
+        held,
+        "exactly the frames the pass holds and did not set aside are in the map"
+    );
+    for k in &aside {
+        assert!(!input.current_poses.contains_key(k), "a set-aside frame is left out of the link");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
