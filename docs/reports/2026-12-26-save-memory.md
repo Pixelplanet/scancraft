@@ -344,15 +344,21 @@ the safe outcome required by "when unsure, keep it", not a license to delete it.
 - `CARGO_INCREMENTAL=0 cargo test --release -j 4 -p scancraft-io -- --skip discovery`: 114 passed,
   0 failed (plus one pre-existing ignored integration test).
 - The focused app recovery run passed 9 tests, 0 failed: all stop/fail/repeated/read-only matrices and
-  the raw staging, existing-bundle, enumeration and Save As regressions.
+  the raw staging, existing-bundle, enumeration and Save As regressions. The final first-bundle
+  regression then passed on its own (1 passed, exit 0) after failing before its fix (exit 101).
 - `CARGO_INCREMENTAL=0 cargo test --release -j 4 -p scancraft -- --skip discovery`: **997 passed,
   0 failed, 36 pre-existing ignored** (2 filtered), plus the end-to-end pipeline test **1 passed**,
-  including all four new save-memory tests and the nine-test save-recovery suite.
+  including all four new save-memory tests and the nine-test save-recovery suite. That full run was at
+  `d3acc000`, before the final app-only first-bundle fix. A fresh full run on the final head was
+  interrupted during compilation by the sandbox deadline and produced no test result; it must be rerun.
 - The focused memory run passed: `a_save_holds_no_second_copy_of_the_project`, **+13.8 MB at 10 passes
   over 154 MB idle** (one pass is 12.1 MB; opening held 141.7 MB).
 
 ## What stays open
 
+- The final head still needs a full `scancraft` test run and the Windows GNU test cross-check. The full
+  app run attempted for this handoff was stopped during compilation by the sandbox deadline, before any
+  test result; the previous full results above are explicitly from `d3acc000`.
 - The exhaustive stop/fail hook matrix covers `project::save_carrying` through `fsutil`. The app's
   later ZIP container rewrite and the separate raw-copy helper have focused failure regressions, but
   not their own stop/fail-before-and-after-every-operation matrices in both link modes. That literal
@@ -371,7 +377,7 @@ the safe outcome required by "when unsure, keep it", not a license to delete it.
   still built per mask (one pass at a time).
 - Opening a project still holds every keyframe once (needed to show and to keep scanning);
   that is the idle memory, not the save's extra.
-- The measurements are from Linux. The final cross-check is
-  `CARGO_INCREMENTAL=0 cargo check --target x86_64-pc-windows-gnu -j 4 -p scancraft-driver -p scancraft-io -p scancraft --tests`:
-  **passed, exit code 0**. This includes the test code, the `cfg(windows)` memory reader and the
-  `AtomicFile` drop order. No Windows run was made here.
+- The measurements are from Linux. At `d3acc000`, before the final app-only first-bundle fix,
+  `CARGO_INCREMENTAL=0 cargo check --target x86_64-pc-windows-gnu -j 4 -p scancraft-driver -p scancraft-io -p scancraft --tests`
+  **passed, exit code 0**. This included the test code, the `cfg(windows)` memory reader and the
+  `AtomicFile` drop order. The final head still needs that cross-check rerun; no Windows run was made here.
