@@ -20,8 +20,9 @@
 # in the temp folder, so they must never run side by side); a program that does not
 # compile, crashes or is killed counts as failed; the real exit code is read directly
 # (output goes to a file, never through a pipe). An expected test that never reports
-# counts as NOT RUN and fails the run — but the names --skip discovery filters out are
-# not expected (they can never report), so they are neither run nor counted.
+# counts as NOT RUN and fails the run; in a whole-program run the names --skip discovery
+# filters out are not expected (they can never report there), while selected runs still
+# pass them via --exact, which libtest exempts from --skip, so they run when chosen.
 #
 # Works in Git Bash on Windows and in Linux: bash + awk + date + python3 (the same
 # Python tools/eval needs). Keep this file LF (see .gitattributes); quote paths.
@@ -304,11 +305,15 @@ run_one_program() { # gid pkg target mode
             > "$tmp/all-$pkg-$target.txt"
         comm -23 "$tmp/all-$pkg-$target.txt" <(sort -u "$tmp/listign-$pkg-$target.txt") > "$expfile"
     fi
-    # The run command always passes --skip discovery (standing rule), so those names can
-    # never report: they are not expected. Without this every run would count them NOT RUN
-    # and fail — a whole-program run could never exit 0.
-    grep -v "discovery" "$expfile" > "$expfile.run" || true
-    mv "$expfile.run" "$expfile"
+    if [ "$mode" = whole ]; then
+        # A whole-program run passes no names, so --skip discovery really filters those
+        # tests out: they can never report and are not expected (without this every
+        # complete run counted them NOT RUN and exited 1). Selected runs pass names via
+        # --exact, which libtest exempts from --skip (proven: --skip discovery --exact
+        # <discovery-test> runs it), so they still run there and stay expected.
+        grep -v "discovery" "$expfile" > "$expfile.run" || true
+        mv "$expfile.run" "$expfile"
+    fi
 
     start=$(now)
     rc=0
