@@ -1763,23 +1763,25 @@ by shape could go on at a wrong side, up to half a turn off (it now takes a plac
 return after a long loss, and none at all when a stored view of the part could be taken for one of another
 side); frames without any depth still read "Tracking". Fixed on 2026-12-26 (report
 `docs/reports/2026-12-26-continue-turntable.md`): the platter found at another height (A), the turntable
-stopped during a loss (B), and the 4-8 s first frame (C, now bounded to ~150 ms a frame in the tests).
+stopped during a loss (B), the 4-8 s first frame (C, now bounded to ~150 ms a frame in the tests), and a
+smooth round part not refused (D, now refused by a turned-frame check, `f137b8ae` + `0ff46a0d`).
 Left open:
 
-- **Continue Pass by shape, what it still cannot do.** A part whose sides are the same shape is refused only
-  when the stored views show two sides far enough apart: a box, and a round jar once the pass has seen about
-  130 degrees of it. **A smooth round part is not refused** (tester, 48 of 48 cases went on 53-173 degrees
-  off): point-to-plane tracking cannot see a turn about the part's own axis, so the pose slides, the whole
-  pass stores one keyframe, and the look-alike check has no two views far enough apart to compare. Measured
-  on the simulator 2026-12-26 (cylinder r 32 h 64, arcs 100/180, two noise levels, handheld and platter):
-  1 keyframe, pose span 0.0 degrees, every continued side locked on the second frame 29-150 degrees off.
-  A round part with a handle or a slot is refused everywhere (also at sides it knows), and one with a flat
-  locks ~40 degrees off at some known sides; the check cannot see a feature that is a small share of the
-  points. What would answer it: ask whether the frame would fit just as well turned about the part's axis,
-  not only compare stored views. When just one side of such a part has been scanned, nothing stored shows
-  that the sides are alike, and a wrong side can still be taken (seen on one of six recordings, half a turn
-  off). A side that no view of the pass shows is not found (as intended: turn a known side to the scanner).
-  A known side is refused as well when the frame fits worse than is usual for the pass, because the pass
-  itself has drifted there.
+- **Continue Pass by shape, what it still cannot do.** Fixed 2026-12-26 (point D, same report): a smooth
+  round part is now refused. The cause was that point-to-plane tracking cannot see a turn about a surface
+  of revolution, so the pose slides and the whole pass stores one keyframe (measured on the simulator:
+  cylinder r 32 h 64, arcs 100/180, two noise levels, handheld and platter, 1 keyframe, pose span 0.0
+  degrees); the stored-view look-alike check then has no two views far enough apart to compare and never
+  fired (the tester's 48 of 48 cases went on 53-173 degrees off; reproduced: every continued side locked
+  on the second frame 29-150 degrees off). The tracker now asks at the lock attempt whether the frame
+  would fit just as well turned about a model axis, and refuses when it would; a frame that shows a
+  handle or relief fits visibly worse turned and is still placed (a mug is found at the sides that show
+  its handle, under 5 mm / 3 degrees). Still open: the return-after-a-loss path runs only the stored-view
+  check, not the turned-frame check; a side that no view of the pass shows is not found (as intended:
+  turn a known side to the scanner); unknown sides of a box scanned over a short arc can still lock wrong
+  (unchanged by this fix); a very shallow relief may still be refused; whether a shallow flat or slot (a
+  small share of the points) is seen well enough was not re-measured after the fix. A known side is
+  refused as well when the frame fits worse than is usual for the pass, because the pass itself has
+  drifted there.
 - **Memory while saving a long session.** All pictures of all passes are built in memory: 7.3 GB on a 15-pass
   session. Too much for an 8 GB computer; write them to disk one after the other.

@@ -1,4 +1,4 @@
-# Continue This Pass on a turntable: three weak points fixed, one found (2026-12-26)
+# Continue This Pass on a turntable: four weak points fixed (2026-12-26)
 
 Branch `agent/j-20261225-235551-6543`. Simulator only (`MockDevice`, the synthetic scenes of
 `return_tests.rs`); no scanner was used. The owner's rules were kept throughout: a frame that cannot be
@@ -7,7 +7,7 @@ never what places a frame; Continue Pass fuses nothing before it has found its p
 target was loosened; every fix came after a test that failed on the code as it was.
 
 Commits: A `5d982214`, B `2cb3ff57` (both by the previous worker, reviewed here), C `08536998` +
-`e44d19d2` + `fa1674fc`.
+`e44d19d2` + `fa1674fc`, D `f137b8ae` + `0ff46a0d`.
 
 ## A. Continue Pass finds the platter at another height — fixed (`5d982214`)
 
@@ -58,39 +58,82 @@ The owner saw 4-8 s on four busy cores; the bound is now on the work, not on the
 machine cannot fail the test. Known sides still lock on frame 1-2, unknown sides never lock, and no place
 is found fewer than before (measurements below).
 
-## D. A smooth round part is not refused — found and diagnosed, NOT fixed
+## D. A smooth round part is not refused — fixed (`f137b8ae` + `0ff46a0d`)
 
-The tester continued passes of a plain cylinder (arcs of 100 and 180 degrees, free on a post by hand, on a
-platter by hand, and in turntable mode; two noise levels; four sides shown) and all 48 cases went on at
+The tester continued passes of a plain cylinder (arcs of 100 and 180 degrees, free on a post by hand, on
+a platter by hand, and in turntable mode; two noise levels; four sides shown) and all 48 cases went on at
 the second frame, 53 to 173 degrees away from the truth. The commit before (`57ff8541`) did the same.
 
-Built as a simulator case (cylinder r 32 mm, h 64 mm, flat ends, with and without a platter): **48 of 48
-lock at frame 1, wrong** (29-150 degrees off, 105-483 mm) — the tester's report reproduced exactly.
+Built as a simulator test (cylinder r 32 mm, h 64 mm, flat ends, with and without a platter):
+**48 of 48 locked wrong on the code as it was** (frame 1-2, 29-150 degrees off) — the tester's report
+reproduced exactly. The test `continue_pass_refuses_a_smooth_round_part` failed there and now passes:
+all 48 cases are refused with the reason "alike".
 
-Why `sides_alike` says no: **the pass stores only one keyframe, stored pose span 0.0 degrees.**
-Point-to-plane tracking cannot see a rotation about a surface of revolution, so the pose slides while the
-cylinder is tracked, no second keyframe is ever stored, and the look-alike check has no pair of views
-more than 45 degrees apart (its "apart" pre-filter). It can never fire, `alike` stays `None`/`false`, and
-Continue Pass takes the first fitting place. It is not the check's starts, its limits or its apart test
-that fail — there is simply nothing to compare.
+Why `sides_alike` said no (measured on the simulator, written down before the fix): point-to-plane
+tracking cannot see a turn about a surface of revolution, so the pose slides while the cylinder is
+tracked. The pass stores **one keyframe, stored pose span 0.0 degrees**; the look-alike check's "apart"
+pre-filter removes the only pair, its pair set is empty, and it answers "not alike" at once. It was not
+the check's starts, its limits or its apart test that failed — there was simply nothing to compare.
 
-Also measured (same diagnostic): a round part with a handle or a slot is refused "alike" at **all** sides,
-including the known ones (over-refusal — the feature is a small share of the points and the bars do not
-see it); a cylinder with one flat locks about 40 degrees off at some known sides and is refused as
-"residual" at others. From the platter measurement's rows: a round jar is refused "alike" once the pass
-has seen about 130 degrees of it (stored poses span enough), and not at a 40-degree arc.
+The fix (`crates/scancraft-slam/src/recovery.rs`, `lib.rs`): at the lock attempt on the locating path,
+once per pose, the tracker asks whether the frame **would fit just as well turned about a model axis** —
+not whether the part is a cylinder. It fits the frame from starts turned by 90/180/270 degrees (when the
+stored-view pair check fired) or by small turns of 15/30 degrees (when the stored views show one side
+only, span under 10 degrees) about each model axis, and refuses the place when a turned fit that stays
+away from the candidate pose passes the same bars as the candidate itself. The axes come from the surface
+itself: first a symmetry axis refined by a circle fit over the side surfels (deterministic grid and fixed
+refinement steps, so a replay matches the live run), then the normal-covariance and position principal
+axes, each with its own refined turn centre. A frame that shows a feature (handle, flat, slot, relief)
+fits visibly worse turned, so it is still placed; a fired pair verdict stands unless every turned fit
+loses clear share (margin 0.16), which keeps a marginal fit from talking its way past the verdict. The
+blanket "alike" refusal in `PlaceChecks` was removed so a frame that shows its feature can still be
+placed; the return path (`recover_gap`) is unchanged.
 
-What was tried: bisecting the check's configurations (starts, apart angle, fit bars) — none can fire
-without two stored views far apart, so no configuration of the current check answers this case. The
-direction that would answer it, written down in `docs/open-issues.md` 4.18: ask whether the frame would
-fit just as well **turned about the part's own axis** (fit the source from the confirming pose turned by
-90/180/270 degrees about the model's axes and refuse when a turned fit passes the same bars), not only
-compare stored views. That is a new check with its own before/after measurement (wrong may not rise and
-right may not fall in any row of the two number measurements); it was not started because the remaining
-time did not allow doing it with its tests. The code is left as it was; only the text of 4.18 is corrected
-(it said a "jar" is refused, which is true only once the stored views span enough angle).
+A round part whose frame shows its feature is still found
+(`continue_pass_finds_a_round_part_whose_frame_shows_its_feature`): a mug's handle places the pass at the
+sides that show it (under 5 mm / 3 degrees), the sides that show only the smooth wall are refused
+"alike", a handle the pass never saw cannot place the frame, and a reliefed vase is found at a showing
+side. (Whether a shallow flat or slot — a small share of the points — is seen well enough was not
+re-measured after the fix; the before-fix diagnostic had the handle and slot over-refused everywhere and
+the flat locking ~40 degrees off at some known sides.)
 
-## Measurements before and after
+Time of the check (it runs once per Continue, 4 cores, release build): with **201 stored views**
+(pair verdict fired) **157.8 ms**, plus 3.5 ms once per model for the axes; 87-110 ms on a 181-view mug
+pass; 115-150 ms on the single-view round path.
+
+Measurements before and after (the two ignored measurements, before on `f1325426`, after on `0ff46a0d`;
+right / wrong / not found): **wrong did not rise and right did not fall in any row.**
+
+`continue_pass_in_numbers` (16 rows, before -> after):
+
+| scene | before | after |
+| --- | --- | --- |
+| all, false | 2/21/131 | 2/21/131 |
+| all, true | 26/3/69 | 27/3/68 |
+| box, false | 0/8/14 | 0/8/14 |
+| box, true | 2/0/12 | 2/0/12 |
+| box+rib, false | 0/5/17 | 0/5/17 |
+| box+rib, true | 2/0/12 | 2/0/12 |
+| jar, false | 0/1/21 | 0/1/21 |
+| jar, true | 0/3/11 | 0/3/11 |
+| mug, false | 0/0/22 | 0/0/22 |
+| mug, true | 0/0/14 | 1/0/13 |
+| twin, false | 1/7/14 | 1/7/14 |
+| twin, true | 6/0/8 | 6/0/8 |
+| uneven, false | 1/0/21 | 1/0/21 |
+| uneven, true | 10/0/4 | 10/0/4 |
+| vase, false | 0/0/22 | 0/0/22 |
+| vase, true | 6/0/8 | 6/0/8 |
+
+`continue_pass_on_a_platter_in_numbers` (20 rows): **identical in every row** before -> after (box
+0/2/10 and 9/0/21, off-centre box 0/3/9 and 14/0/16, jar with small box 0/0/12, 0/0/30 and 2/0/28,
+three things 0/0/12 and 29/0/1, uneven 0/1/11, 20/0/10 and 0/2/10, each in its false/true variants).
+
+The box and the cup with a handle, asked for by the brief: the box rows above are unchanged (its 8 wrong
+in `box, false` are the pre-existing short-arc unknown-side locks, not made worse), and the mug gains one
+right place (`mug, true` 0/0/14 -> 1/0/13) with no wrong anywhere.
+
+## Measurements before and after (A+B+C)
 
 The two ignored measurements, run before (on `2cb3ff57`, A+B in) and after (on `fa1674fc`, A+B+C in):
 `continue_pass_in_numbers` and `continue_pass_on_a_platter_in_numbers`, each row right / wrong / not
@@ -120,93 +163,36 @@ pipeline does; the old-harness numbers are not comparable.)
 (jar/small box/true/true 2 -> 3, three things 27 -> 29). Full tables are in the job's working notes; the
 per-case detail prints with `EVAL_ROWS=1`.
 
-## Tests run at the end state (`fa1674fc`)
+## Tests run at the end state (`0ff46a0d`)
 
-- `scancraft-slam`: 187 passed, 0 failed, 3 ignored (the two number measurements above).
-- `scancraft-pipeline`: all 14 test binaries ok (turntable 78, `mock_turntable` 19, `pause` 4/4).
-- `return_tests` 41 passed; `continue_pass_looks_at_every_side_first` green; the new C bound test green.
+- `scancraft-slam`: **189 passed, 0 failed, 3 ignored** (the two number measurements above);
+  `return_tests` 44 passed, including the two new D tests and the C bound test. Exit code 0, no warnings.
+- `scancraft-pipeline`: **all 14 test binaries ok, exit code 0, 0 failed** (193 passed in total):
+  lib 117 passed + 2 ignored (pre-existing `dots` diagnostics), `mock_turntable` 20 passed, `pause` 4
+  passed, the `turntable` module 76 passed, `turntable_table_markers` 11, `tracking_gates` 9,
+  `track_bench` 12, `marker_pass_refine` 5, `colour_geometry` 4 + 20 ignored (pre-existing
+  benchmarks), the rest small. No test was newly ignored.
 - Everything with `CARGO_INCREMENTAL=0 cargo test --release -j 4 ... -- --skip discovery`; exit codes read.
 
 ## What stays open
 
-- **D, the smooth round part** (above): root cause known (one keyframe, pose slides about the axis), fix
-  direction documented, not implemented. A round part with a handle or slot is also over-refused today.
+- **D, what the turned-frame check does not cover.** The return-after-a-loss path (`recover_gap`) runs
+  only the stored-view pair check, not the turned-frame check (a return needs its verdict at once). A
+  side that no stored view shows is not found (as intended: turn a known side to the scanner). Unknown
+  sides of a box scanned over a short arc can still lock wrong (pre-existing; the `box, false` row keeps
+  its 8 wrong, unchanged by D). A very shallow relief may still be refused (the clear margin 0.16 sits
+  between the measured handle drop 0.182 and a marginal 0.147). Flat and slot features were not
+  re-measured after the fix.
 - Memory while saving a long session (7.3 GB on 15 passes) — untouched, still open in 4.18.
 - All numbers are simulator numbers; no live scanner was used.
 
-## Appendix: the D diagnostic test (restore for the follow-up fix)
+## Appendix: the D diagnostic, now a committed test
 
-The case above was built as a temporary test in `crates/scancraft-slam/src/return_tests.rs`
-(it fails on the code as it is, so it is not committed as a test). It uses the helpers that exist
-there at `fa1674fc` (`reopened`, `continued`, `on_a_platter`, `CENTRE`, `Surface`). A follow-up fix
-should restore it and make it pass. Verbatim:
-
-```rust
-fn cylinder(r: f32, h: f32, section: impl Fn(f32) -> f32) -> Surface {
-    let mut points = Vec::new();
-    for i in 0..360 {
-        let a = (i as f32).to_radians();
-        let out = Vec3::new(a.cos(), a.sin(), 0.);
-        let rr = r + section(a);
-        let dr = (section(a + 0.01) - section(a - 0.01)) / 0.02;
-        let normal = (out * rr - Vec3::new(-a.sin(), a.cos(), 0.) * dr).normalize();
-        let n = (h as i32).max(1);
-        for j in 0..=n {
-            let z = h * j as f32 / n as f32 - h / 2.;
-            points.push((CENTRE + Vec3::Z * z + out * rr, normal));
-        }
-    }
-    let m = (r as i32).max(1);
-    for i in -m..=m {
-        for j in -m..=m {
-            let (x, y) = (i as f32, j as f32);
-            if x * x + y * y > r * r {
-                continue;
-            }
-            points.push((CENTRE + Vec3::new(x, y, h / 2.), Vec3::Z));
-            points.push((CENTRE + Vec3::new(x, y, -h / 2.), -Vec3::Z));
-        }
-    }
-    points
-}
-
-#[test]
-fn zz_diag_cylinder() {
-    let plain = cylinder(32., 64., |_| 0.);
-    for arc in [100u64, 180] {
-        for noise in [0.1f32, 0.8] {
-            for side in [30f32, 120., 210., 300.] {
-                let mut pass = reopened(&plain, arc, noise);
-                let found = continued(&mut pass, &plain, side, 12);
-                eprintln!("[cyl] handheld arc={arc} noise={noise} side={side}: found={found:?} reason={}", pass.reason());
-                for turntable in [false, true] {
-                    let again = on_a_platter(&plain, turntable, arc, noise);
-                    let mut pass = again();
-                    let found = pass.found(&plain, 100_000, 50, 12, |ms| above(side - (ms - 100_000) as f32 * 0.004));
-                    eprintln!("[cyl] platter tt={turntable} arc={arc} noise={noise} side={side}: found={found:?} reason={}", pass.reason());
-                }
-            }
-        }
-    }
-    // Round parts with a feature: handle, flat, slot.
-    let features: Vec<(&str, Box<dyn Fn(f32) -> f32>)> = vec![
-        ("handle", Box::new(|a: f32| 12. * (-((a - 1.) / 0.16).powi(2)).exp())),
-        ("flat", Box::new(|a: f32| -8. * (-((a - 1.) / 0.35).powi(2)).exp())),
-        ("slot", Box::new(|a: f32| -6. * (-((a - 1.) / 0.12).powi(2)).exp())),
-    ];
-    for (what, section) in &features {
-        let scene = cylinder(32., 64., &**section);
-        for side in [30f32, 57., 90., 120., 210., 300.] {
-            let mut pass = reopened(&scene, 180, 0.1);
-            let found = continued(&mut pass, &scene, side, 12);
-            eprintln!("[cyl] {what} side={side}: found={found:?} reason={}", pass.reason());
-        }
-    }
-}
-```
-
-Measured on the code as it is (`fa1674fc`): plain cylinder 48 of 48 continued at frame 1, wrong
-(29-150 degrees off); handle and slot refused "alike" at every side including the known ones; flat
-locks ~40 degrees off at some known sides. In `AlikeCheck::new` the cause is visible directly: with
-one stored keyframe `spread()` yields a single a-view and b-view, `apart()` removes the only pair,
-`pairs` is empty and `step()` returns `Some(false)` at once.
+The case was first built as a temporary test that fails on the code as it is (recorded verbatim in
+`f1325426`). It is now the committed test `continue_pass_refuses_a_smooth_round_part` in
+`crates/scancraft-slam/src/return_tests.rs`, together with its counterpart
+`continue_pass_finds_a_round_part_whose_frame_shows_its_feature`; the `cylinder` scene helper lives next
+to them. Measured on the code as it was (`f1325426`): plain cylinder 48 of 48 continued at frame 1-2,
+wrong (29-150 degrees off); in `AlikeCheck::new` the cause is visible directly: with one stored keyframe
+`spread()` yields a single a-view and b-view, `apart()` removes the only pair, `pairs` is empty and
+`step()` returns `Some(false)` at once.

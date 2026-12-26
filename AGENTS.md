@@ -1166,3 +1166,14 @@ scan, save, exact replay); plug/unplug, a moving-scanner scan and the review fin
   views far apart and never fires — the tester's 48/48 cases reproduced on the simulator; a part with a
   handle or slot is over-refused. Fix direction (ask whether the frame fits turned about the part's axis)
   written in open-issues 4.18. Simulator only, no scanner.
+- 2026-12-26 (later, same branch) — **Continue Pass refuses a smooth round part** (point D fixed,
+  `f137b8ae` + `0ff46a0d`, report updated). Root cause confirmed: one stored keyframe, pose span 0.0
+  degrees, so the pair check had nothing to compare. New turned-frame check at the lock attempt asks
+  whether the frame fits just as well turned about a model axis (symmetry axis from a circle fit over
+  the side surfels, then the principal axes; deterministic, replay matches live); a frame showing a
+  handle or relief fits worse turned and is still placed. Test `continue_pass_refuses_a_smooth_round_part`:
+  48/48 cylinder cases refused "alike" (all 48 locked wrong before); `continue_pass_finds_a_round_part_whose_frame_shows_its_feature`:
+  mug found at the sides showing its handle, refused at the smooth ones. Check time once per Continue:
+  157.8 ms with 201 stored views on 4 cores. Both number measurements before/after: wrong did not rise
+  and right did not fall in any row. scancraft-slam 189 passed, scancraft-pipeline all green. Open: the
+  `recover_gap` return path runs only the pair check; flat/slot features not re-measured. Simulator only.
