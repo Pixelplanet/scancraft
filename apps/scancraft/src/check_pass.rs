@@ -44,15 +44,25 @@ impl Progress {
     }
 }
 
+/// One row of the pass's tracking log, as the check needs it: when a frame was measured and
+/// which stored frame it became. A copy; the log is never changed.
+#[derive(Clone, Copy, Debug)]
+pub struct LogRow {
+    pub session: u32,
+    /// The driver's frame number, which starts again with each stream (session).
+    pub number: u64,
+    /// The frame's device time stamp, ms (the device clock does not start again with a stream).
+    pub device_ms: u64,
+    pub keyframe: Option<u64>,
+}
+
 /// What a run starts from. The frames are copied inside the job, under a brief lock; the check
 /// itself never holds the tracker.
 pub struct RunInput {
     pub id: u32,
     pub tracker: crate::model::SharedTracker,
-    /// Keyframe id -> (session, frame number, device time ms), from the pass's tracking log.
-    pub times: HashMap<u64, (u32, u64, u64)>,
-    /// Driver frame number -> keyframe id, for moving a colour picture with its depth frame.
-    pub frame_to_keyframe: HashMap<u64, u64>,
+    /// The pass's tracking log rows (every processed frame, with the stored frame it became).
+    pub rows: Vec<LogRow>,
     /// The tracker config the pass is rebuilt with (the same a reopen uses).
     pub config: TrackerConfig,
     /// The pass's colour pictures, to move with their frames.
@@ -95,11 +105,17 @@ pub fn run(input: RunInput, progress: &Progress) -> Result<CheckOutcome, String>
     let RunInput {
         id,
         tracker,
-        times,
-        frame_to_keyframe,
+        rows,
         config,
         mut pictures,
     } = input;
+    // Keyframe id -> (session, frame number, device time ms), from the pass's tracking log.
+    let mut times: HashMap<u64, (u32, u64, u64)> = HashMap::new();
+    for r in &rows {
+        if let Some(kf) = r.keyframe {
+            times.insert(kf, (r.session, r.number, r.device_ms));
+        }
+    }
     // A copy of the stored frames, under a brief lock; the check works on the copy.
     let frames: Vec<KeyframeData> = {
         let t = tracker
@@ -168,7 +184,7 @@ pub fn run(input: RunInput, progress: &Progress) -> Result<CheckOutcome, String>
         median(&mut deg),
         largest(&deg),
     );
-    let pictures_unmoved = move_pictures_with_frames(&mut pictures, &frame_to_keyframe, &frames, &new_frames);
+    let pictures_unmoved = move_pictures_with_frames(&mut pictures, &rows, &frames, &new_frames);
     let set_aside = report.set_aside.iter().filter(|a| **a).count();
     let not_checked = report
         .groups
@@ -196,24 +212,80 @@ pub fn run(input: RunInput, progress: &Progress) -> Result<CheckOutcome, String>
     })
 }
 
-/// Moves each colour picture with the stored frame its depth frame became: by that frame's pose
+/// How closely a picture's sensor pose must match a stored frame's pose for the frame to count
+/// as the one the picture was taken with. Both are stored as f32 and round-trip exactly, so the
+/// tolerance only covers rounding, never a real difference of place.
+const PICTURE_POSE_MM: f32 = 0.05;
+const PICTURE_POSE_DEG: f32 = 0.05;
+
+/// Whether a picture's sensor pose and a stored frame's pose are the same place, to rounding.
+fn same_place(a: &scancraft_core::Transform, b: &scancraft_core::Transform) -> bool {
+    a.translation.distance(b.translation) <= PICTURE_POSE_MM
+        && scancraft_align::rotation_angle(a.rotation, b.rotation).to_degrees() <= PICTURE_POSE_DEG
+}
+
+/// Moves each colour picture with the stored frame it was taken with: by that frame's pose
 /// change (`new * old^-1` applied to the picture's sensor pose; the camera pose follows from the
-/// camera's fixed place on the scanner). Returns how many pictures have no stored frame (their
-/// depth frame was not stored): they keep their place.
+/// camera's fixed place on the scanner). The driver numbers frames from the start of each
+/// stream, so in a continued pass the same number occurs in several sessions: a picture's frame
+/// is found among **all** rows with its number by the place the picture was taken from (its
+/// sensor pose against the frame's pose before the check, to rounding), with the device time as
+/// the second hint when several frames stand at that place — never by chance. Returns how many
+/// pictures found no stored frame: they keep their place.
 pub fn move_pictures_with_frames(
     pictures: &mut [scancraft_color::RgbKeyframe],
-    frame_to_keyframe: &HashMap<u64, u64>,
+    rows: &[LogRow],
     old: &[KeyframeData],
     new: &[KeyframeData],
 ) -> usize {
     let at: HashMap<u64, usize> = old.iter().enumerate().map(|(i, f)| (f.id, i)).collect();
+    // Every row that names a stored frame, by the frame number it carries.
+    let mut by_number: HashMap<u64, Vec<&LogRow>> = HashMap::new();
+    for r in rows {
+        if let Some(kf) = r.keyframe {
+            if at.contains_key(&kf) {
+                by_number.entry(r.number).or_default().push(r);
+            }
+        }
+    }
     let mut unmoved = 0;
     for p in pictures.iter_mut() {
-        let Some(&kf) = frame_to_keyframe.get(&p.depth_frame_index) else {
+        let Some(candidates) = by_number.get(&p.depth_frame_index) else {
             unmoved += 1;
             continue;
         };
-        let Some(&i) = at.get(&kf) else {
+        // The stored frames that stand where the picture was taken.
+        let agreeing: Vec<(&LogRow, usize)> = candidates
+            .iter()
+            .filter_map(|r| {
+                let i = *at.get(&r.keyframe?)?;
+                same_place(&p.sensor_pose, &old[i].pose).then_some((*r, i))
+            })
+            .collect();
+        let chosen = match agreeing.as_slice() {
+            [] => None,
+            [(_, i)] => Some(*i),
+            _ => {
+                // Several sessions' frames stand at the same place: the device time decides,
+                // and an exact tie is no agreement at all (never picked by chance).
+                let mut best: Option<(u64, usize)> = None;
+                let mut tied = false;
+                for (r, i) in &agreeing {
+                    let d = r.device_ms.abs_diff(p.timestamp_ms);
+                    match best {
+                        None => best = Some((d, *i)),
+                        Some((b, _)) if d < b => {
+                            best = Some((d, *i));
+                            tied = false;
+                        }
+                        Some((b, _)) if d == b => tied = true,
+                        _ => {}
+                    }
+                }
+                if tied { None } else { best.map(|(_, i)| i) }
+            }
+        };
+        let Some(i) = chosen else {
             unmoved += 1;
             continue;
         };

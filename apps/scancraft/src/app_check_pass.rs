@@ -194,28 +194,27 @@ impl ScanCraftApp {
         };
         // The time and session of each frame, and which stored frame a colour picture's depth
         // frame became, from the pass's tracking log (a copy; the log is never changed).
-        let (times, frame_to_keyframe) = p
+        let rows = p
             .meta
             .capture
             .as_ref()
             .and_then(|c| c.lock().ok())
             .map(|log| {
-                let mut times = std::collections::HashMap::new();
-                let mut frame_to_keyframe = std::collections::HashMap::new();
-                for row in &log.rows {
-                    if let Some(kf) = row.keyframe {
-                        times.insert(kf, (row.segment, row.frame, row.device_ms));
-                        frame_to_keyframe.insert(row.frame, kf);
-                    }
-                }
-                (times, frame_to_keyframe)
+                log.rows
+                    .iter()
+                    .map(|r| check::LogRow {
+                        session: r.segment,
+                        number: r.frame,
+                        device_ms: r.device_ms,
+                        keyframe: r.keyframe,
+                    })
+                    .collect::<Vec<_>>()
             })
             .unwrap_or_default();
         let input = RunInput {
             id,
             tracker: p.tracker.clone(),
-            times,
-            frame_to_keyframe,
+            rows,
             config: crate::project::tracker_config(
                 &p.meta.scan_config,
                 p.meta.device.as_ref(),

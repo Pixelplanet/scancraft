@@ -6919,6 +6919,10 @@ mod track_again_tests;
 mod check_pass_tests;
 
 #[cfg(test)]
+#[path = "check_pass_fix_tests.rs"]
+mod check_pass_fix_tests;
+
+#[cfg(test)]
 pub(crate) mod tests {
     use super::*;
     use crate::alignment::{self, EdgeChange, RefineOutcome};

@@ -661,8 +661,7 @@ fn reject_and_cancel_leave_the_pass_bit_for_bit() {
     let input = RunInput {
         id,
         tracker,
-        times: HashMap::new(),
-        frame_to_keyframe: HashMap::new(),
+        rows: Vec::new(),
         config,
         pictures: Vec::new(),
     };
