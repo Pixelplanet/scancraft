@@ -668,6 +668,32 @@ pub fn wait_finished(stats: &[Arc<RecordStats>], limit: std::time::Duration) -> 
     }
 }
 
+/// Whether this process has a writer of `path` that has not finished and closed its file.
+/// A save uses this before publishing a copy of a staged recording.
+pub fn recording_is_active(path: &Path) -> bool {
+    let key = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    active_writers().iter().any(|(p, s)| *p == key && !s.finished.load(Ordering::SeqCst))
+}
+
+/// Removes `path` only when no writer of it in this process is still active. The registry lock
+/// stays held through the removal, so a new recorder of the same path cannot register meanwhile.
+/// `Ok(false)` means an active writer made the caller keep the file. This is the last step of a
+/// save's raw-file move, after the destination has been verified byte for byte.
+pub fn remove_recording_if_finished(path: &Path) -> std::io::Result<bool> {
+    let key = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut active = active_writers();
+    if active.iter().any(|(p, s)| *p == key && !s.finished.load(Ordering::SeqCst)) {
+        return Ok(false);
+    }
+    match std::fs::remove_file(path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    active.retain(|(p, _)| *p != key);
+    Ok(true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -684,6 +710,25 @@ mod tests {
     fn finish(rec: RawRecorder, stats: &Arc<RecordStats>) {
         drop(rec);
         assert!(wait_finished(&[stats.clone()], std::time::Duration::from_secs(60)));
+    }
+
+    #[test]
+    fn a_raw_source_is_removed_only_when_its_writer_is_finished() {
+        let path = temp("remove-active").join("raw.bin");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, b"the recording").unwrap();
+        let key = std::path::absolute(&path).unwrap();
+        let stats = RecordStats::new();
+        active_writers().push((key.clone(), stats.clone()));
+        assert!(recording_is_active(&path));
+        assert!(!remove_recording_if_finished(&path).unwrap(), "the active source stays");
+        assert_eq!(std::fs::read(&path).unwrap(), b"the recording");
+        stats.finished.store(true, Ordering::SeqCst);
+        assert!(!recording_is_active(&path));
+        assert!(remove_recording_if_finished(&path).unwrap());
+        assert!(!path.exists());
+        assert!(!active_writers().iter().any(|(p, _)| *p == key));
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
     /// The decoded records of `path`.
