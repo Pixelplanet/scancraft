@@ -212,6 +212,14 @@ executed against the unfixed code and all exited 101 before these fixes:
    removal, and the bundle's raw-present check also fails closed. A one-shot injected enumeration
    error pins the actual cleanup path.
 
+A final audit then found one more last-copy path:
+
+10. **HIGH — a failed first Save as Bundle could remove the only written copy.** The app wrote the
+    project into a fresh working folder and then removed that folder when the later ZIP write failed.
+    A complete working folder now stays on disk and the error names it; only a folder with no project
+    file yet may be removed. `a_failed_first_bundle_save_keeps_its_written_working_folder` exited 101
+    before this fix and passes afterward, reopening the retained folder with its pass and surface.
+
 The second review also questioned the folder Save As oracle. The old folder arm did move raw files
 before `input.write`, so the existing obstructed-folder regression is valid and stays; the new
 staging-failure and existing-bundle tests cover the separate bundle cases without replacing it.

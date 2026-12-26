@@ -1794,9 +1794,11 @@ side); frames without any depth still read "Tracking". Left open:
   As) retries it. A recorder registers before opening its file, an active recorder refuses the save
   and cannot be unlinked, and a raw-folder enumeration error keeps the staging folder rather than
   proving it empty. Read-only open writes nothing, reads only a verified whole state and rechecks the
-  contents it read. The stop/failure matrices cover every hooked
-  `fsutil` operation of `project::save_carrying`, both link modes, overwrite/first save/Save
-  As/add/remove/identical project JSON and repeated saves; the app's ZIP rewrite and raw-copy helper
+  contents it read. A failed first Save as Bundle keeps its already-written working folder and names
+  it in the error, so the ZIP failure cannot remove the only copy of a new scan. The stop/failure
+  matrices cover every hooked `fsutil` operation of `project::save_carrying`, both link modes,
+  overwrite/first save/Save As/add/remove/identical project JSON and repeated saves; the app's ZIP
+  rewrite and raw-copy helper
   have focused regressions, not their own stop matrices. **Open:** equivalent per-operation stop/fail
   matrices for those two app sequences, and re-measuring the tester's real 15-pass session in the app.
   Deliberate safe limit: a failure while writing before

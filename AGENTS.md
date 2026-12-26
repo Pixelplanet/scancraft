@@ -1184,6 +1184,8 @@ scan, save, exact replay); plug/unplug, a moving-scanner scan and the review fin
   `project::save_carrying` in both link modes for overwrite, first save, Save As, added/removed files,
   identical project JSON and repeated saves; the app's ZIP rewrite and raw-copy helper have focused
   regressions, not their own stop matrices (equivalent per-operation matrices for those two app
-  sequences stay open). The streamed bytes and low-memory test are unchanged.
+  sequences stay open). A failed first Save as Bundle keeps its already-written working folder and
+  names it in the error, so the ZIP failure cannot remove the only copy of a new scan. The streamed
+  bytes and low-memory test are unchanged.
   Safe limit: an unrecorded staged file from a failure before the journal exists stays and blocks a
   retry rather than being truncated; its fate is a manual decision.
