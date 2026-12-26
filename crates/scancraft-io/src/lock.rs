@@ -19,10 +19,12 @@
 //! whose it was ([`LockFile::replaced`]) so the app can say so. The lock is removed when its
 //! [`LockFile`] is dropped (only if it is still ours).
 
+use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 use serde::{Deserialize, Serialize};
 
@@ -34,6 +36,39 @@ pub const FOLDER_LOCK_FILE: &str = ".scancraft.lock";
 
 /// A lock that cannot be read and is younger than this may be one being written right now.
 const UNREADABLE_GRACE_SECS: u64 = 10;
+
+/// Roots whose project lock this process holds (refcounted, canonicalized like the per-root save
+/// locks). A save always runs under the project's lock, so a settle that knows the lock is held
+/// treats a save record of another host as ended ([`project_lock_held`]); a working folder marks
+/// itself while it holds its bundle's lock.
+static HELD_ROOTS: OnceLock<Mutex<HashMap<PathBuf, usize>>> = OnceLock::new();
+
+fn held_roots() -> &'static Mutex<HashMap<PathBuf, usize>> {
+    HELD_ROOTS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Marks `root` as a project this process holds the lock for (refcounted; pair with
+/// [`unmark_lock_held`]).
+pub fn mark_lock_held(root: &Path) {
+    let mut map = held_roots().lock().unwrap_or_else(|e| e.into_inner());
+    *map.entry(fsutil::save_root_key(root)).or_insert(0) += 1;
+}
+
+/// Removes one mark of [`mark_lock_held`].
+pub fn unmark_lock_held(root: &Path) {
+    let mut map = held_roots().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(n) = map.get_mut(&fsutil::save_root_key(root)) {
+        *n -= 1;
+        if *n == 0 {
+            map.remove(&fsutil::save_root_key(root));
+        }
+    }
+}
+
+/// Whether this process holds the project lock for `root` (see [`mark_lock_held`]).
+pub fn project_lock_held(root: &Path) -> bool {
+    held_roots().lock().unwrap_or_else(|e| e.into_inner()).get(&fsutil::save_root_key(root)).is_some_and(|n| *n > 0)
+}
 
 /// Who holds a lock or a working folder.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -311,6 +346,7 @@ impl LockFile {
             let _ = fs::remove_file(path);
             return Err(e);
         }
+        mark_lock_held(&locked_target(path));
         Ok(LockFile { path: path.to_path_buf(), owner, replaced: None })
     }
 
@@ -339,6 +375,7 @@ impl LockFile {
 
 impl Drop for LockFile {
     fn drop(&mut self) {
+        unmark_lock_held(&locked_target(&self.path));
         if self.is_held() {
             let _ = fs::remove_file(&self.path);
         }
@@ -370,13 +407,13 @@ pub fn check_not_held_by_other(path: &Path) -> Result<(), IoError> {
     }
 }
 
-enum Holder {
+pub(crate) enum Holder {
     Gone,
     Owner(Owner),
     Unreadable { age_secs: u64 },
 }
 
-fn read_holder(path: &Path) -> Holder {
+pub(crate) fn read_holder(path: &Path) -> Holder {
     let text = match fs::read(path) {
         Ok(t) => t,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Holder::Gone,
