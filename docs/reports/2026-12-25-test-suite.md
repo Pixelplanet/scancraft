@@ -409,3 +409,270 @@ mods plus inline `console`, `test_frame`, `scanner_tests`, `tests`, and `fake_ht
   upper bound; the slam probe ran on free CPUs.
 - The one FAILED test (section 1) is reported as found; step 1 changed no code, so it is
   still failing on this branch.
+
+
+# Step 2 — the selective runner `tools/test/run.sh` (2026-12-26)
+
+Step 1 (above) measured what the suite costs. This step built the runner that uses
+those numbers, and proved that its `changed` mode misses nothing it should catch.
+
+## What was built
+
+- `tools/test/run.sh` (bash) + `tools/test/plan.py` (Python, stdlib only — the same
+  Python `tools/eval` needs) + `tools/test/map_tests.py` + the map
+  `tools/test/test-map-2026-12-25.txt` (one PROGRAM line per compiled test program,
+  one TEST line per test with its measured seconds joined in).
+- `run.sh changed [BASE] [--dry-run]`: touched files = `git diff BASE` (default: merge
+  base with `origin/dev`) plus uncommitted and untracked files. It prints the choice
+  and the expected minutes **before** anything runs. Rules: a touched library crate
+  runs all of its tests plus a core group of every dependent crate; a touched app file
+  runs the test modules that use it plus the app's core group; `Cargo.toml`,
+  `Cargo.lock`, `build.rs`, `scancraft-core` or a file it does not know mean the full
+  suite; only documents touched means nothing runs, and it says so.
+- `run.sh full [--part K/N] [--check]`: everything `.github/workflows/windows.yml`
+  runs. Parts are LPT-balanced by the measured times and together hold every test
+  exactly once, so they can run on different machines; `--check` proves the map and
+  the part assignment against a fresh `cargo test -- --list` of every program.
+- `run.sh real`: the ignored tests on the published scans — a test is selected when
+  its ignore reason or its own body names a published variable. It fetches the sets
+  with `tools/testdata/fetch.sh` and sets the variables they need
+  (`SCANCRAFT_ALIGN_DATA`, `SCANCRAFT_SCRAPER_DATA`, `SCANCRAFT_USB_DATA`;
+  `testdata/README.md`). A test that skips itself because
+  its data is missing counts as **NOT RUN**, never as passed, and NOT RUN makes the
+  exit code 1 (the mistake of 2026-12-24 is pinned by self-tests against the repo's
+  real skip messages).
+- One summary line per group at the end (`GROUP <name>: passed p, failed f, not run n,
+  Xs`), the `FAILED:` / `NOT RUN:` name lists, a TOTAL line, and a real exit code. A
+  test program that does not compile, crashes or is killed counts as failed; output
+  goes to a file, never through a pipe, so the exit code is the real one. `--dry-run`
+  prints only the choice. Standing rules honoured: always `--release` and
+  `--skip discovery`; scancraft-splat is built alone with `-j 1`, everything else with
+  `-j ${SCANCRAFT_TEST_JOBS:-4}`; test programs run one at a time (the revopoint
+  driver programs and the app share `/tmp/scancraft-scanner.lock`); `run.sh` re-lists
+  every program it builds and widens the choice when the map has drifted.
+- Self-tests: `python3 tools/test/test_plan.py` — 39 tests (map parsing, file
+  classification, the selection rules, the core group, part balance, real-mode skip
+  classification, the real-mode selection rule, the call pre-filter, drift), the
+  same pattern as `tools/eval/test_compare.py`.
+- Docs: `tools/test/README.md` (when `changed` is enough — while working, before
+  pushing a task branch; when `full` is due — before a merge into `dev`, before a
+  build for a user, after a merge with conflicts) and a 6-line rule in AGENTS.md
+  "Working Rules".
+
+## The core group, and why it was widened
+
+First version: one fast smoke test per program plus one per top-level module (capped
+at 12, 16 for the app). The 30-fault dry run (below) showed **4 misses** — A11, L2,
+L14, L15b — all behaviour faults whose only catcher is a fast named test in a
+dependent crate (the app's audit tests, 0.013–0.053 s) that the one-hop file-reference
+closure cannot see. A15 looked chosen, but its named catch did not pin the path; its
+real catcher (found by the campaign's fallback, note below) was outside the
+pre-widening choice too, so the widening fixed five faults' catches, not four.
+
+Widened **by rule, not by name**: the core group is now every test with a saved time
+≤ 1 s, plus the fastest remaining test of each top-level module of lib/bin programs
+and of each other program (≤ 10 s). Ignored tests and tests that failed when the map
+was measured stay out. Cost: the app core group is 715 tests / ~109 s expected (27 s
+wall, libtest runs in parallel); all crates together a few minutes. After the
+widening, all 30 catches are chosen (evidence: `pre-widening-choices.txt` vs
+`final-choices.txt` in the job's work folder).
+
+Also fixed while proving: for an app file touch, the tests of the app files
+referencing it were added **twice** (the crate-reference step and the app step
+overlapped) — they now come from the app step only, pinned by
+`test_app_referencing_tests_are_not_added_twice`.
+
+## The 30-fault proof
+
+30 faults injected one at a time — 12 in the app, 18 over 13 library crates; real
+faults (a sign, a limit, a missing check, a wrong unit, an early return). For each:
+the catch test was run **alone** and failed (rc 101), and `changed` chose it. 13 of
+the 30 have no same-file catcher (6 app, 7 library) — those are the ones a choice can
+miss. 6 faults (3 app, 3 library) also ran `changed` **for real**: exit code 1 every
+time, wall time measured. Every fault was reverted by reverse text edit and `git diff`
+was empty after each (the campaign aborts otherwise). Four first designs turned out
+to be no-ops (constants a round-trip cancels, a dead path) and were replaced by
+guaranteed-catch faults at new sites; the no-op rows are kept in the table for
+honesty. Expected times are sums of the saved single-test times; wall times are lower
+because libtest runs tests in parallel.
+
+| fault | file | type | catch test | catch location | chosen pre-widening | chosen now | expected time | real run | caught |
+|---|---|---|---|---|---|---|---|---|---|
+| A1 | imports.rs | limit | `imports::tests::a_ply_file_becomes_a_fixed_pass_and_metres_are_noticed` | same file | yes | yes | 11.6 min |  | yes |
+| A10 | scan_modes.rs | sign | `scan_modes::tests::full_field_presets_mirror_revo` | same file | yes | yes | 11.9 min |  | yes |
+| A11 | app_scan_window.rs | sign | `app::tests::audit::near_and_far_show_the_fixed_range_of_the_laser_modes` | other module | no | yes | 11.5 min | exit 1, 432 s | yes |
+| A12 | plane_cut.rs | sign | `plane_cut::tests::the_plane_moves_turns_and_flips` | same file | yes | yes | 11.6 min |  | yes |
+| A13 | wall_field.rs | missing-check | `app::place_ops::tests::a_measured_wall_thickness_places_the_pass_again_and_is_saved_with_it` | other module | yes | yes | 17.4 min |  | yes |
+| A15 | app_scan_window.rs | wrong-unit-order | `app::tests::audit::a_user_who_changes_nothing_scans_with_the_same_settings_as_before` | other module | no | yes | 11.5 min |  | yes |
+| A16 | ui_dock.rs | wrong-value | `app::tests::audit::near_and_far_show_the_fixed_range_of_the_laser_modes` | other module | yes | yes | 11.9 min |  | yes |
+| A17 | scan_modes.rs | wrong-value | — | — | — | — | — | no-op fault, replaced by A17b |
+| A17b | app_scan_window.rs | wrong-value | `app::tests::audit::near_and_far_show_the_fixed_range_of_the_laser_modes` | other module | n/a | yes | 11.5 min |  | yes |
+| A2 | logfile.rs | unit | `logfile::tests::a_log_line_carries_seconds_and_milliseconds` | same file | yes | yes | 4.1 min | exit 1, 268 s | yes |
+| A3 | build_info.rs | missing-check | `build_info::tests::the_dirty_flag_comes_from_git_also_with_a_commit_override` | same file | yes | yes | 1.8 min | exit 1, 263 s | yes |
+| A5 | distance_histogram.rs | wrong-value | `app::tests::camera_view_histogram_sits_beside_full_image` | other module | yes | yes | 12.6 min |  | yes |
+| A8 | model.rs | limit | `model::tests::thousands_groups_digits` | same file | yes | yes | 34.1 min |  | yes |
+| L1 | modes.rs | limit | `mode_texts::tests::distances_are_the_windows_the_driver_uses` | other module | yes | yes | 30.4 min |  | yes |
+| L10 | lib.rs | missing-check | `tests::an_unavailable_mode_is_refused_and_the_declared_one_starts` | same file | yes | yes | 1 s | exit 1, 4 s | yes |
+| L11 | lib.rs | unit | — | — | — | — | — | no-op fault, replaced by L11b |
+| L11b | lib.rs | sign | `tests::hybrid_recovers_slanted_plane` | same file | n/a | yes | 3.0 min |  | yes |
+| L12 | turntable.rs | limit | `turntable::tests::disc_fitted_radius_covers_the_disc_plus_margin` | same file | yes | yes | 21.3 min |  | yes |
+| L13 | holes.rs | limit | `holes::tests::blending_removes_the_crease_at_a_jagged_rim` | same file | yes | yes | 7.4 min |  | yes |
+| L14 | types.rs | wrong-value | `app::tests::audit::a_user_who_changes_nothing_scans_with_the_same_settings_as_before` | other crate | no | yes | 21.7 min |  | yes |
+| L15 | colorize.rs | limit | — | — | — | — | — | no-op fault, replaced by L15c |
+| L15b | mode_texts.rs | limit | `app::tests::audit::an_untouched_depth_window_follows_the_scan_mode_and_says_so` | other crate | no | yes | 17.3 min |  | yes |
+| L15c | colorize.rs | limit | `colorize::tests::colours_visible_points_and_skips_hidden_ones` | same file | n/a | yes | 3.3 min |  | yes |
+| L16 | crop.rs | missing-check | `crop::tests::test_roi_crop` | same file | yes | yes | 4.7 min |  | yes |
+| L17 | fsutil.rs | unit | `fsutil::tests::calendar_and_paths` | same file | yes | yes | 15.1 min |  | yes |
+| L1b | modes.rs | wrong-unit | `device::request_sequence_tests::a_normal_start_and_stop_sends_what_it_always_sent` | other module | yes | yes | 30.4 min |  | yes |
+| L2 | lib.rs | limit | `app::tests::audit::near_and_far_show_the_fixed_range_of_the_laser_modes` | other crate | no | yes | 4.9 min | exit 1, 404 s | yes |
+| L4 | voxel.rs | sign | `voxel::tests::a_tiny_voxel_size_leaves_the_cloud_as_it_is` | same file | yes | yes | 4.7 min |  | yes |
+| L5 | depth.rs | sign | `depth::tests::window_covers_range` | same file | yes | yes | 3.0 min | exit 1, 375 s | yes |
+| L6 | fsutil.rs | wrong-unit | `fsutil::tests::calendar_and_paths` | same file | yes | yes | 15.1 min |  | yes |
+| L7 | kabsch.rs | sign | `kabsch::tests::test_kabsch_translation_and_rotation` | same file | yes | yes | 26.0 min |  | yes |
+| L8 | frame.rs | sign | `depth::tests::window_covers_range` | other crate | yes | yes | full suite |  | yes |
+| L9 | preprocess.rs | wrong-unit | — | — | — | — | — | no-op fault, replaced by L9b |
+| L9b | lib.rs | limit | `app::tests::audit::near_and_far_show_the_fixed_range_of_the_laser_modes` | other crate | n/a | yes | 4.9 min |  | yes |
+
+Real `changed` runs (fault still injected, `run.sh changed HEAD`):
+
+| fault | exit code | wall time | what failed |
+|---|---|---|---|
+| A2 (app, logfile.rs) | 1 | 268 s | `logfile::tests::a_log_line_carries_seconds_and_milliseconds` |
+| A3 (app, build_info.rs) | 1 | 263 s | `build_info::tests::the_dirty_flag_comes_from_git_also_with_a_commit_override` |
+| A11 (app, app_scan_window.rs) | 1 | 433 s | `app::tests::audit::near_and_far_show_the_fixed_range_of_the_laser_modes` + 3 more |
+| L2 (lib, scancraft-laser) | 1 | 404 s | `app::tests::audit::near_and_far_show_the_fixed_range_of_the_laser_modes` (cross-crate) |
+| L10 (lib, driver-template) | 1 | 4 s | `tests::an_unavailable_mode_is_refused_and_the_declared_one_starts` |
+| L5 (lib, scancraft-stereo) | 1 | 375 s | `depth::tests::window_covers_range` |
+
+A15 note: the first named catch test did not pin that code path; the campaign's
+fallback found the real catchers (three app audit tests), and the table names the one
+that was re-run alone and failed (rc 101).
+
+## The 10 new faults after the widening
+
+Ten faults none of the 30 used, run after the rule was widened. Six first designs
+were no-ops and were replaced (rows kept); the ten valid faults were all caught by a
+named test run alone and all chosen by `changed`.
+
+| fault | file | type | catch test | catch location | chosen pre-widening | chosen now | expected time | real run | caught |
+|---|---|---|---|---|---|---|---|---|---|
+| N1 | lib.rs | missing-check | — | — | — | — | — | no-op fault, replaced by N1b |
+| N10 | depth_timing.rs | limit | `depth_timing::tests::a_keyframe_made_from_a_waiting_frame_is_reported_for_that_frame` | same file | n/a | yes | ? |  | yes |
+| N1b | scanner_buttons.rs | missing-check | `scanner_buttons::tests::laser_exposure_and_level_steps_stay_in_their_range` | same file | n/a | yes | 11.5 min |  | yes |
+| N2 | lib.rs | limit | — | — | — | — | — | no-op fault, replaced by N2b |
+| N2b | modes.rs | wrong-unit | — | — | — | — | — | no-op fault, replaced by N2c |
+| N2c | modes.rs | wrong-unit | `app::tests::audit::a_user_who_changes_nothing_scans_with_the_same_settings_as_before` | other crate | n/a | yes | 30.4 min |  | yes |
+| N3 | depth.rs | unit | — | — | — | — | — | no-op fault, replaced by N3b |
+| N3b | fsutil.rs | wrong-unit | `fsutil::tests::calendar_and_paths` | same file | n/a | yes | 15.1 min |  | yes |
+| N4 | fsutil.rs | unit | — | — | — | — | — | no-op fault, replaced by N4b |
+| N4b | depth.rs | limit | `depth::tests::window_covers_range` | same file | n/a | yes | 3.0 min |  | yes |
+| N5 | kabsch.rs | limit | `kabsch::tests::three_and_coplanar_point_pairs_give_the_exact_rotation` | same file | n/a | yes | ? |  | yes |
+| N6 | colorize.rs | limit | — | — | — | — | — | no-op fault, replaced by N6b |
+| N6b | storage.rs | limit | `storage::tests::a_place_that_is_taken_is_named_and_a_free_one_proposed` | same file | n/a | yes | 14.6 min |  | yes |
+| N7 | preprocess.rs | unit | — | — | — | — | — | no-op fault, replaced by N7b |
+| N7b | distance_histogram.rs | limit | `distance_histogram::tests::distance_bands_follow_the_scanning_window` | same file | n/a | yes | 12.6 min |  | yes |
+| N8 | library.rs | limit | `library::tests::a_stored_map_round_trips_and_lists` | same file | n/a | yes | ? |  | yes |
+| X1 | mode_texts.rs | limit | `app::tests::audit::near_and_far_show_the_fixed_range_of_the_laser_modes` | other crate | n/a | yes | ? |  | yes |
+
+## Compile time: time to the first test
+
+A probe comment appended to one file, then `run.sh changed HEAD`; the timer stops when
+the first test program reports its group line (so it includes building every program
+the choice runs).
+`changed` builds only the programs it runs — not the ~25-minute whole-workspace
+cascade of step 1 section 3.
+
+| change | chosen build | first test program (started, s) | first results (s) | probe reverted |
+|---|---|---|---|---|
+| app (apps/scancraft/src/logfile.rs) | 200 s in 1 program(s) | scancraft/scancraft (205 s) | 255 s | yes |
+| scancraft-align (crates/scancraft-align/src/thin_wall.rs) | 436 s in 4 program(s) | scancraft-align/manual_place (441 s) | 659 s | yes |
+| scancraft-slam (crates/scancraft-slam/src/kabsch.rs) | 557 s in 9 program(s) | scancraft-slam/scancraft_slam (563 s) | 572 s | yes |
+
+Whole-workspace build for comparison: ~25 min cold (step 1, section 3). The chosen build is only the programs the choice runs; the first program starts when its build finishes, so `changed` shows a first result in about 4 min for an app file, 11 min for scancraft-align and 10 min for scancraft-slam instead of 25+ min for the whole workspace.
+
+## Real-mode defects the live check caught, and the rule that fixes them
+
+The first live `run.sh real --dry-run` spun at 100 % CPU for minutes without printing
+anything, and once planning was fast enough to finish, the choice it printed was
+wrong for the scraper tests. Three defects, all fixed in `tools/test/plan.py`:
+
+- **The call search was O(bodies × functions).** `find_real_tests` searched every
+  explored body with a regex per function name of the whole program; the app program
+  has thousands of functions. Now a body's identifiers are extracted once and only
+  those that are function names are confirmed with the call regex — an exact
+  pre-filter (pinned by `test_called_functions_prefilter_is_exact`; old and new
+  compared equal on the 64 programs whose old-algorithm run finished, the app
+  program's old run being the pathology itself). Planning dropped from minutes to
+  ~10 s.
+- **Same-named helpers in different files lost variables.** The explored-set was
+  keyed by function name, so when two files of one program define the same helper —
+  the scraper tests' `real_data_scraper.rs` and the included
+  `examples/revo_cases/mod.rs` both define `files()`, reading `SCANCRAFT_SCRAPER_DATA`
+  and `SCANCRAFT_ALIGN_DATA` respectively — only the body that popped first was
+  explored. The scraper tests were planned with `SCANCRAFT_ALIGN_DATA` only:
+  `run.sh real` would not have fetched `revo-scraper-v1` or set
+  `SCANCRAFT_SCRAPER_DATA`, and every scraper test would have skipped itself
+  (NOT RUN) — exactly the variable the brief warns about.
+- **Cross-file call resolution over-selects.** The obvious fix for the previous
+  defect (explore every same-named body) selected 31 app tests that actually need
+  models, GPUs or private recordings: generic names (`new`, `with`, `apply`) and
+  dispatcher functions connect every test to every variable in the app crate. The
+  shipped rule therefore does not resolve cross-file calls at all: **a test is on
+  the published scans when its ignore reason or its own body names a published
+  variable**, and it runs with those variables plus whatever a walk over the
+  helpers of its own file finds (a superset is harmless — an extra variable set
+  changes nothing; a missing one makes the test skip itself). Pinned by
+  `test_a_helper_alone_does_not_select`,
+  `test_other_files_same_named_helper_is_not_explored` and
+  `test_cross_file_helper_is_not_walked`.
+
+On the real map the new rule selects **exactly the 26 tests the old code selected**
+(no added, no removed), with one correction: the five scraper tests now get
+`SCANCRAFT_SCRAPER_DATA` — and `revo-scraper-v1` is fetched — instead of
+`SCANCRAFT_ALIGN_DATA`. Tests whose only data use sits in another file's helpers
+and whose reason names no variable stay unselected; on today's map that changes
+nothing.
+
+## `run.sh real`: the choice and the NOT-RUN classification, live
+
+The dry run (`run.sh real --dry-run`, exit 0) prints before anything runs: the fetch sets (`revo-scraper-v1`, `revo-shell-v1`, `usb-pop4-v1`), the env lines (`SCANCRAFT_ALIGN_DATA=$dest/revo-shell-v1/list.txt`, `SCANCRAFT_SCRAPER_DATA=$dest/revo-scraper-v1/list.txt`, `SCANCRAFT_USB_DATA=$dest/usb-pop4-v1/`), 26 groups r1..r26 (one per ignored test on a published scan) each with the variable it needs, and the 84 ignored tests it deliberately does NOT select (they need a GPU, models or other data), each named.
+
+The live NOT-RUN check ran one ignored test with its variable unset: `any_scan_can_be_the_reference` printed "SCANCRAFT_ALIGN_DATA is not set; skipping" and libtest reported `test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 6 filtered out; finished in 0.00s` with exit code 0 — the false pass of 2026-12-24. `plan.py classify` read that output and returned `not_run / the test skipped itself (data missing)`, so `run.sh real` counts the test NOT RUN and exits 1, never passed.
+
+## Verification summary
+
+- `python3 tools/test/test_plan.py`: 39/39 pass.
+- 30/30 faults caught by a named test run alone; 30/30 chosen by `changed`
+  (4 were missed before the core group was widened, and A15's real catcher was
+  outside it too — the reason for the widening).
+- 6/6 real `changed` runs exited 1 with the catch test named in the FAILED list.
+- 10/10 post-widening faults caught and chosen.
+- `run.sh changed` end-to-end on a probe comment: RESULT ok, exit 0.
+- real-mode NOT-RUN classification: self-tests + the live check above.
+- real-mode selection after the fix: same 26 tests as before, scraper tests now
+  planned with `SCANCRAFT_SCRAPER_DATA` (and `revo-scraper-v1` fetched), planning
+  10.6 s instead of minutes.
+- `full --check`: ran end to end on 2026-12-26 (Linux, this sandbox): 42 build steps, then all 65
+programs listed fresh (`--list` + `--list --ignored`, 2449 tests); the map matched
+every fresh list exactly (no EXTRA, MISSING or NOT LISTED line), the 4 parts cover
+every test exactly once, balanced at 2104.4 s expected each (ratio 1.00),
+`CHECK OK`, exit code 0. Log: full-check.log in the job's work folder.
+
+## Assumptions
+
+- Times come from the 2026-12-25 map (Linux, 4 CPUs, release). Expected minutes are
+  sums of saved per-test times; measured wall times differ with machine load and
+  libtest parallelism. A `?` in the tables means the test has no saved time in the
+  map (it was added after the map was measured).
+- The known Linux failure `align_all_holds_a_measured_thickness` (scancraft-align
+  `tests/wall_thickness.rs`) is left alone: it is excluded from core groups (map-failed)
+  but runs in the full suite and in scancraft-align's own whole-program runs.
+- `run.sh` builds all chosen programs before running the first group, so
+  time-to-first-test includes the whole chosen build; a lazy per-group build is a
+  possible step-3 improvement.
+- Fault-injection evidence (choice listings, campaign logs, per-fault JSON) lives in
+  the job's work folder `/home/agent/job/work/`, not in the repo; the tables above are
+  generated from it by `make_table.py`.
+- Git Bash / Windows was not available in this sandbox; run.sh and plan.py are written
+  for it (bash + awk + python3 stdlib, LF, CRLF-tolerant) but only Linux was tested.
+

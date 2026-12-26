@@ -1034,3 +1034,13 @@ scan, save, exact replay); plug/unplug, a moving-scanner scan and the review fin
   unread passes it keeps, a late capture-record failure is a note not a failed save, and a save names
   kept files not brought along. Report: `docs/reports/2026-12-23-audit-fix-app.md` "Third review".
   App 864 passed, scancraft-io 86, Linux only.
+- 2026-12-25/26 (agent pool, branch `agent/j-20261225-035242-34a2`) — **Test suite measurement
+  (step 1) and the selective runner (step 2)**, report `docs/reports/2026-12-25-test-suite.md`:
+  per-test times of all 2449 tests in 65 programs; `tools/test/run.sh` with `changed` (what a
+  change can break — proven by 30 + 10 injected faults, each caught by a named test and chosen;
+  core group widened by rule after 4 dry-run misses), `full --part K/N` (LPT-balanced parts,
+  `--check` proves map and assignment against a fresh listing: 65 programs, 2449 tests,
+  CHECK OK) and `real` (published scans; a self-skipped test counts NOT RUN, never passed).
+  Real-mode planning fixed on the way: minutes of 100% CPU -> 10 s, and the scraper tests now
+  get `SCANCRAFT_SCRAPER_DATA` (revo-scraper-v1 fetched) instead of `SCANCRAFT_ALIGN_DATA`.
+  When `changed` is enough vs when `full` is due: Working Rules above + `tools/test/README.md`.
