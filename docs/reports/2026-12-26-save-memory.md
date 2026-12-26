@@ -337,10 +337,15 @@ passes, no sleeping, no dependence on time.
   code lines before its tests (713 with doc comments), against the ~1,200 lines of rules it
   replaces, and `fsutil.rs` itself went from 2,694 to 800 lines. The result is clearly smaller and,
   unlike what it replaces, never blocks saving.
-- Drive full is tested with the write-limit switch (`fail_writes_after`), not a real small tmpfs or
-  loop file: a real one needs root and is Linux-only, which does not suit the repository's suite
-  (it must run on Windows too). The switch fails the same write operations a full drive fails, and
-  the fault test makes room and saves again.
+- Drive full is tested in the suite with the write-limit switch (`fail_writes_after`): a real
+  tmpfs or loop file needs root and is Linux-only, which cannot be a repository test (the suite
+  must run on Windows too). The switch fails the same write operations a full drive fails, and the
+  fault test makes room and saves again. The real thing was also demonstrated once in the sandbox
+  (not committed): an 8 MB tmpfs, a filler file leaving ~1.5 MB free, a save whose set is 3 MB —
+  the write failed with the real `No space left on device (os error 28)`, the failed save had
+  deleted its own folder at once (the project folder held only its old `pass-1/`, no
+  `.scancraft-save-*` left over), and after removing the filler the same save succeeded and left
+  exactly its own files.
 - The exhaustive stop/fail matrix covers `project::save_carrying` through `fsutil`. The app's later
   ZIP container rewrite and the separate raw-copy helper have focused failure regressions, not
   their own per-operation matrices (a pre-existing open item, unchanged by this redesign).
