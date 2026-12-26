@@ -196,6 +196,17 @@ pub struct Report {
 }
 
 impl Report {
+    /// Whether the check judged the pass's frames at all, as opposed to refusing it (too few
+    /// frames, a shape that does not hold the scan, parts that contradict each other, …). A
+    /// refused pass was not found good: it could not be judged, and the decision says why. The
+    /// interface uses this to word an unchanged result honestly.
+    pub fn judged(&self) -> bool {
+        match self.decision {
+            Decision::Changed => true,
+            Decision::Unchanged(_) => self.groups.iter().any(|g| matches!(g.verdict, Verdict::Main)),
+        }
+    }
+
     /// The frames with the new poses, those set aside marked as discarded. Points are untouched.
     pub fn apply(&self, frames: &[KeyframeData]) -> Vec<KeyframeData> {
         frames
@@ -1078,6 +1089,25 @@ impl Trace {
     }
 }
 
+/// Why the check refuses these stored frames before it does any work, from the facts about them:
+/// how many are kept (not discarded), how many of those were placed by markers or laser lines
+/// (stored frames that are not keyframes), and how many lack the free-space view they saw
+/// through. Cheap — no pairing, no solving — so an interface can ask it on every frame and disable
+/// its button with the reason. The rules live here, not in the caller; [`refine_pass`] asks the
+/// same question with the same facts.
+pub fn refusal_facts(kept: usize, not_keyframe: usize, without_view: usize, s: &Settings) -> Option<&'static str> {
+    if not_keyframe > 0 {
+        return Some("This pass holds frames that were placed by markers or laser lines, and only passes placed by shape or colour can be checked.");
+    }
+    if kept < s.min_frames {
+        return Some("The pass has too few stored frames to check them against each other.");
+    }
+    if without_view * 10 > kept {
+        return Some("The pass was saved without the empty space its frames saw through, so contradictions cannot be found.");
+    }
+    None
+}
+
 /// Checks a finished pass. See the crate's text for what it does and when it refuses.
 pub fn refine_pass(
     stored: &[StoredFrame],
@@ -1120,23 +1150,13 @@ fn refine_pass_inner(
         reporter.emit_global("Done", 1.0);
         Ok(unchanged(stored, reason))
     };
-    if stored.iter().any(|f| !f.data.discarded && !f.data.keyframe) {
-        return refuse("This pass holds frames that were placed by markers or laser lines, and only passes placed by shape or colour can be checked.");
-    }
     let kept: Vec<usize> = (0..stored.len())
         .filter(|&i| !stored[i].data.discarded)
         .collect();
-    if kept.len() < s.min_frames {
-        return refuse("The pass has too few stored frames to check them against each other.");
-    }
-    if kept
-        .iter()
-        .filter(|&&i| stored[i].data.view.is_none())
-        .count()
-        * 10
-        > kept.len()
-    {
-        return refuse("The pass was saved without the empty space its frames saw through, so contradictions cannot be found.");
+    let not_keyframe = kept.iter().filter(|&&i| !stored[i].data.keyframe).count();
+    let without_view = kept.iter().filter(|&&i| stored[i].data.view.is_none()).count();
+    if let Some(reason) = refusal_facts(kept.len(), not_keyframe, without_view, s) {
+        return refuse(reason);
     }
     reporter.set_scale(0.0, 0.05);
     reporter.emit_global("Reading frames", 0.0);
@@ -2777,6 +2797,35 @@ fn fold_not_checked(raw: Vec<Group>) -> Vec<Group> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_cheap_refusal_asks_the_same_questions_in_the_same_order_as_the_check() {
+        let s = Settings::default();
+        // Frames placed by markers or laser lines refuse first, whatever else is wrong.
+        assert!(refusal_facts(0, 1, 0, &s).unwrap().contains("markers or laser lines"));
+        assert!(refusal_facts(3, 1, 3, &s).unwrap().contains("markers or laser lines"));
+        // Too few kept frames, then too many without the free-space view.
+        assert!(refusal_facts(s.min_frames - 1, 0, 0, &s).unwrap().contains("too few"));
+        assert!(refusal_facts(s.min_frames, 0, s.min_frames / 10 + 1, &s).unwrap().contains("empty space"));
+        assert_eq!(refusal_facts(s.min_frames, 0, s.min_frames / 10, &s), None);
+        assert_eq!(refusal_facts(100, 0, 10, &s), None, "a tenth without views is allowed");
+        assert!(refusal_facts(100, 0, 11, &s).is_some());
+    }
+
+    #[test]
+    fn a_refused_report_was_not_judged_and_a_judged_one_was() {
+        let refused = unchanged(&[], "too few frames");
+        assert!(!refused.judged(), "an early refusal has no groups");
+        let mut r = unchanged(&[], "no clear majority");
+        r.groups = vec![not_checked(&[0, 1, 2])];
+        assert!(!r.judged(), "a refusal names every frame not checked");
+        let mut r = unchanged(&[], "Every frame fits its neighbours as stored.");
+        r.groups = vec![group(&[0, 1, 2], Verdict::Main), not_checked(&[3])];
+        assert!(r.judged());
+        let mut r = unchanged(&[], "");
+        r.decision = Decision::Changed;
+        assert!(r.judged(), "a changed pass was judged, whatever its groups say");
+    }
 
     fn group(frames: &[usize], verdict: Verdict) -> Group {
         let at = |i: usize| (0u32, i as u64 + 1, (i as u64 + 1) * 66);

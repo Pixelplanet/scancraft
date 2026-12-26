@@ -35,6 +35,6 @@ pub mod pair;
 mod refine;
 
 pub use refine::{
-    refine_pass, refine_pass_traced, refine_pass_with_progress, Cancelled, Decision, Group,
-    LinkCounts, Progress, Report, Settings, StoredFrame, Trace, Usual, Verdict,
+    refusal_facts, refine_pass, refine_pass_traced, refine_pass_with_progress, Cancelled, Decision,
+    Group, LinkCounts, Progress, Report, Settings, StoredFrame, Trace, Usual, Verdict,
 };
