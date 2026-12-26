@@ -501,6 +501,34 @@ fn check_consistent(target: &Path, scenario: &str, refs: &Refs, ignore: &[&str],
     assert_leftovers_intact(&post, &all_refs, ignore, ctx);
 }
 
+/// A failed folder save must not move the staging originals into that folder's only raw copy.
+/// An empty directory at a required file's place is not another project, but its rename fails
+/// after the raw staging and the save record; Save As into a fresh folder must still get the raw.
+#[test]
+fn save_as_after_a_failed_folder_save_brings_the_staged_raw_recording() {
+    let root = temp_dir("save-as-after-failed-raw-stage");
+    let mut app = app();
+    add_fixed_pass(&mut app, 1, table_and_block(), Transform::default());
+    let staging = root.join("staging");
+    std::fs::create_dir_all(staging.join("pass-1")).unwrap();
+    std::fs::write(staging.join("pass-1/raw.bin"), b"the only recording").unwrap();
+    app.project.staging = Some(staging.clone());
+    let first = root.join("A");
+    std::fs::create_dir_all(first.join("pass-1/keyframes.bin")).unwrap();
+    app.save_project(first.clone());
+    finish_job(&mut app);
+    assert!(app.project.path.is_none(), "the obstructed save succeeded: {}", app.status);
+    assert_eq!(std::fs::read(staging.join("pass-1/raw.bin")).unwrap(), b"the only recording", "the failed save left no original for Save As: {}", app.status);
+    let second = root.join("B");
+    app.save_project(second.clone());
+    finish_job(&mut app);
+    assert_eq!(app.project.path.as_deref(), Some(second.as_path()), "{}", app.status);
+    assert_eq!(std::fs::read(second.join("pass-1/raw.bin")).unwrap(), b"the only recording");
+    assert!(app.project.staging.is_none(), "the finished move leaves no staging original: {}", app.status);
+    release(&mut app);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// The stop matrix: every file operation of the save, hard links and without, for every
 /// scenario; after each stop the project is opened like the app does.
 #[test]
