@@ -131,7 +131,8 @@ pub struct CommitRemoval {
     #[serde(default)]
     pub place: Option<PlaceStamp>,
     /// Fingerprint of the file at its place when the record was written; empty when it could not
-    /// be read then (the length and time check alone decides then).
+    /// be read then — such a removal is not done on the stamp alone (rule a: nothing is deleted
+    /// unless it is certain).
     #[serde(default)]
     pub sha: String,
 }
@@ -805,7 +806,8 @@ fn build_record(root: &Path, dir: &Path, owner: &Owner, project_rel: &str, set: 
         let place_path = root.join(rel);
         let place = place_stamp_now(&place_path)?;
         // A fingerprint of what is there now, so a same-length rewrite within the time tolerance
-        // is still noticed. One quick attempt: if it cannot be read, the stamp check alone decides.
+        // is still noticed. One quick attempt: if it cannot be read, the fingerprint stays empty
+        // and the removal is later not done on the stamp alone (rule a).
         let sha = fingerprint_file(&place_path).unwrap_or_default();
         removals.push(CommitRemoval { path: rel.clone(), place, sha });
     }
@@ -993,6 +995,13 @@ fn swap_in(root: &Path, dir: &Path, record: &CommitRecord, notices: &mut Vec<Str
         let dest = root.join(&r.path);
         if !places_equal(r.place, place_now(&dest)?) {
             log::warn!("{} is not removed: it changed since the record was written (or is already gone)", dest.display());
+            continue;
+        }
+        if r.sha.is_empty() && r.place.is_some() {
+            // The content was never verified (it could not be read when the record was written):
+            // the stamp alone does not say the file is still the one that was there, so it is not
+            // removed — rule (a): otherwise nothing is deleted.
+            log::warn!("{} is not removed: its content could not be verified when the record was written", dest.display());
             continue;
         }
         if !r.sha.is_empty() {
@@ -2149,6 +2158,41 @@ mod tests {
         assert!(settled.refused.is_none(), "{:?}", settled.refused);
         assert_eq!(fs::read(dir.join("outputs/old.ply")).unwrap(), b"new output", "the newer file is not removed");
         assert!(!folder.exists(), "the folder is finished");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Point 3, rule (a): a removal whose content could not be fingerprinted when the record was
+    /// written (the record keeps an empty fingerprint, which is what `build_record` writes when
+    /// the read fails) is not done on the place stamp alone: the file may have been rewritten
+    /// meanwhile. It stays; the rest of the swap finishes.
+    #[test]
+    fn a_removal_without_a_fingerprint_is_not_done_on_the_stamp_alone() {
+        let dir = temp("removal-unverified");
+        old_state(&dir);
+        block_removals(Some(&dir.join("outputs/old.ply")));
+        let _ = save_two(&dir);
+        block_removals(None);
+        let folder = save_folder(&dir);
+        let record_path = folder.join(COMMIT_FILE);
+        assert!(record_path.is_file(), "record 1 stays");
+        // The record as build_record writes it when the removal target's content could not be
+        // read: the place stamp is there, the fingerprint is empty.
+        let mut record: serde_json::Value = serde_json::from_slice(&fs::read(&record_path).unwrap()).unwrap();
+        let removal = record["removals"]
+            .as_array_mut()
+            .and_then(|rs| rs.iter_mut().find(|r| r["path"] == "outputs/old.ply"))
+            .expect("the removal of outputs/old.ply");
+        assert!(removal["place"].is_object(), "the place stamp is recorded");
+        removal["sha"] = serde_json::Value::String(String::new());
+        fs::write(&record_path, serde_json::to_vec(&record).unwrap()).unwrap();
+        // Settling finishes the swap; the unverified file is not removed.
+        let settled = settle_save_folders(&dir);
+        assert!(settled.refused.is_none(), "{:?}", settled.refused);
+        assert_eq!(
+            fs::read(dir.join("outputs/old.ply")).unwrap(),
+            b"old output",
+            "a file whose content was never verified is not removed on the stamp alone"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
