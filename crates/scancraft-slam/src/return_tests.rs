@@ -1544,3 +1544,37 @@ fn locate_sweep_frames_says_what_the_locating_search_needs() {
     assert!(needed > starts.div_ceil(64), "the case must tell the two groupings apart: {starts} starts");
     assert_eq!(pass.tracker.locate_sweep_frames(), needed);
 }
+
+/// Point 4 (2026-12-26): a refusal of the turned-frame check must not stay while the pose is
+/// near — also when it came from a partly covered frame, which the next frames may see through.
+/// The verdict is reused for five frames and asked again after that; the re-ask frames stay
+/// within the per-frame fit bound.
+#[test]
+fn continue_pass_asks_the_turned_check_again_after_five_frames() {
+    let plain = cylinder(32., 64., |_| 0.);
+    let mut pass = reopened(&plain, 180, 0.1);
+    let mut verdicts: Vec<(u64, bool, usize)> = Vec::new();
+    for i in 0..12u64 {
+        let ms = 100_000 + i * 50;
+        let found = pass.see(ms, &plain, &turned(30. - (ms - 100_000) as f32 * 0.004));
+        assert!(found.is_none(), "frame {i}: the smooth round part locked at {found:?}");
+        assert!(pass.tracker.search_fits() <= 150, "frame {i}: {} fits", pass.tracker.search_fits());
+        if let Some((_, refuse, at)) = pass.tracker.alike_turned {
+            verdicts.push((i, refuse, at));
+        }
+    }
+    // Refused from the second frame on, every frame the lock attempt was reached.
+    assert!(verdicts.len() >= 10, "the lock attempt must be reached on the frames: {verdicts:?}");
+    assert!(verdicts.iter().all(|(_, refuse, _)| *refuse), "{verdicts:?}");
+    let (first_frame, _, first_at) = verdicts[0];
+    // Reused while the pose is near and fewer than five frames have passed ...
+    assert!(
+        verdicts.iter().filter(|(i, _, _)| *i < first_frame + TURNED_REASK_FRAMES as u64).all(|(_, _, at)| *at == first_at),
+        "verdict not reused within the window: {verdicts:?}"
+    );
+    // ... and asked again after five frames, then every five frames.
+    assert!(
+        verdicts.iter().any(|(_, _, at)| *at == first_at + TURNED_REASK_FRAMES),
+        "never asked again after five frames: {verdicts:?}"
+    );
+}
