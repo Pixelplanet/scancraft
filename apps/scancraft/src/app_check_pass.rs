@@ -103,6 +103,15 @@ impl ScanCraftApp {
         if p.is_fixed() {
             return Some("An imported scan has no stored frames to check".into());
         }
+        // The check compares the frames' shapes against each other; a pass placed by markers is
+        // placed by the markers, not by their shape, so the check cannot judge it (its frames
+        // can all be keyframes and still say nothing about the markers' places).
+        if matches!(
+            p.meta.scan_config.tracking,
+            scancraft_driver::TrackingMode::Marker | scancraft_driver::TrackingMode::GlobalMarker
+        ) {
+            return Some("This pass is placed by markers, not by shape: the check cannot judge it".into());
+        }
         if p.keyframes.is_empty() {
             return Some("This pass has no stored frames to check".into());
         }

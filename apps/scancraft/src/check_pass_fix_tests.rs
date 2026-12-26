@@ -1235,3 +1235,26 @@ fn track_again_after_a_check_on_a_tracked_again_pass_keeps_the_link() {
         report.share()
     );
 }
+
+/// A pass placed by markers is refused by its tracking mode (round 2, finding 5). The library's
+/// refusal looks at the frames only, so a turntable Marker pass whose frames are all keyframes
+/// was not refused; the check compares shapes, but marker tracking places the frames by the
+/// markers.
+#[test]
+fn round2_marker_pass_refused_by_tracking_mode() {
+    let dir = temp_dir("check-fix-marker-refusal");
+    let mut app = recording_app_motion(&dir, motion());
+    let config = plain(TrackingMode::Feature, TurntableMode::HandheldFreeform, false);
+    let id = capture_pass(&mut app, config, 70);
+    assert_eq!(app.check_pass_refusal(id), None, "a feature pass can be checked: {}", app.status);
+    for (mode, name) in [(TrackingMode::Marker, "Marker"), (TrackingMode::GlobalMarker, "Global Marker")] {
+        pass_mut(&mut app, id).meta.scan_config.tracking = mode;
+        assert!(
+            app.check_pass_refusal(id).is_some(),
+            "a {name} pass is refused by its tracking mode"
+        );
+        println!("{name} refusal: {:?}", app.check_pass_refusal(id));
+    }
+    pass_mut(&mut app, id).meta.scan_config.tracking = TrackingMode::Color;
+    assert_eq!(app.check_pass_refusal(id), None, "a colour pass can still be checked: {}", app.status);
+}
