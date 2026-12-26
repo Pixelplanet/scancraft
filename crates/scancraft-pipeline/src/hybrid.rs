@@ -2,7 +2,7 @@
 //! (`scancraft-hybrid`, `docs/protocol/hybrid.md`).
 
 use crate::{DepthSource, FrameGeometry};
-use scancraft_core::{BackProjection, PointCloud, SensorFrame};
+use scancraft_core::{BackProjection, DepthMap, PointCloud, SensorFrame};
 pub use scancraft_hybrid::DotFill;
 use scancraft_hybrid::{hybrid_depth_filled, HybridParams};
 
@@ -10,11 +10,13 @@ pub struct HybridStereoDepth {
     pub params: HybridParams,
     /// The last frame's surface that only the dots place ([`DepthSource::take_fill`]).
     fill: PointCloud,
+    /// The last frame's depth image with that surface in it ([`DepthSource::object_geometry`]).
+    filled: Option<DepthMap>,
 }
 
 impl HybridStereoDepth {
     pub fn new(min_mm: f32, max_mm: f32) -> Self {
-        Self { params: HybridParams { min_mm, max_mm, ..HybridParams::default() }, fill: PointCloud::new() }
+        Self { params: HybridParams { min_mm, max_mm, ..HybridParams::default() }, fill: PointCloud::new(), filled: None }
     }
 
     /// What pixels without a usable fringe phase give ([`crate::PipelineOptions::hybrid_dots`]).
@@ -25,8 +27,8 @@ impl HybridStereoDepth {
 }
 
 /// The frame's geometry for tracking and fusion (pixels the fringes place) and the surface that
-/// only the dots place, which is fused but not tracked on.
-fn geometry(frame: &SensorFrame, params: &HybridParams) -> Option<(FrameGeometry, PointCloud)> {
+/// only the dots place, which is fused but not tracked on, with the depth image of both.
+fn geometry(frame: &SensorFrame, params: &HybridParams) -> Option<(FrameGeometry, PointCloud, Option<DepthMap>)> {
     let ir = frame.ir.as_ref().filter(|ir| ir.rectified)?;
     let (right, rig) = (ir.right.as_ref()?, ir.rig.as_ref()?);
     let stereo = scancraft_core::prof::span("hybrid.stereo");
@@ -37,10 +39,10 @@ fn geometry(frame: &SensorFrame, params: &HybridParams) -> Option<(FrameGeometry
     if cloud.is_empty() {
         return None;
     }
-    let fill = filled.map_or_else(PointCloud::new, |f| {
+    let fill = filled.as_ref().map_or_else(PointCloud::new, |f| {
         f.to_point_cloud_of(&BackProjection::new(params.min_mm, params.max_mm), |i| depth.data[i] == 0)
     });
-    Some((FrameGeometry { cloud, depth: Some(depth), depth_cropped: false }, fill))
+    Some((FrameGeometry { cloud, depth: Some(depth), depth_cropped: false }, fill, filled))
 }
 
 struct HybridPrepare(HybridParams);
@@ -64,8 +66,8 @@ impl DepthSource for HybridStereoDepth {
     fn process_prepared(&mut self, frame: &SensorFrame, work: crate::PreparedGeometry) -> Option<FrameGeometry> {
         match work {
             crate::PreparedGeometry::StereoFilled(geometry) => {
-                let (geometry, fill) = geometry?;
-                self.fill = fill;
+                let (geometry, fill, filled) = geometry?;
+                (self.fill, self.filled) = (fill, filled);
                 Some(geometry)
             }
             _ => self.process(frame),
@@ -76,9 +78,20 @@ impl DepthSource for HybridStereoDepth {
         std::mem::take(&mut self.fill)
     }
 
+    fn cuts_objects(&self) -> bool {
+        true
+    }
+
+    fn object_geometry(&mut self, geometry: FrameGeometry, cut: crate::ObjectCut) -> Option<(FrameGeometry, DepthMap)> {
+        let whole = self.filled.take().or(geometry.depth)?;
+        let depth = cut(&whole)?;
+        let cloud = depth.to_point_cloud(self.params.min_mm, self.params.max_mm);
+        (!cloud.is_empty()).then(|| (FrameGeometry { cloud, depth: Some(depth), depth_cropped: false }, whole))
+    }
+
     fn process(&mut self, frame: &SensorFrame) -> Option<FrameGeometry> {
-        let (geometry, fill) = geometry(frame, &self.params)?;
-        self.fill = fill;
+        let (geometry, fill, filled) = geometry(frame, &self.params)?;
+        (self.fill, self.filled) = (fill, filled);
         Some(geometry)
     }
 }
@@ -202,6 +215,67 @@ mod tests {
         let (_, masked, filled) = run_wavy(Wavy { fill: true, masks: true });
         assert!(masked > 0);
         assert_eq!(filled, 0);
+    }
+
+    /// Eight frames of the wall: poses and fused points.
+    fn follow(cut: Option<crate::ObjectCut>, pooled: bool, imu: bool) -> (Vec<Transform>, Vec<Point3D>) {
+        let config = ScanConfig { light: LightSource::HybridHd, tracking: TrackingMode::Feature, ..Default::default() };
+        let options = crate::PipelineOptions { hybrid_dots: super::DotFill::Off, ..Default::default() };
+        let mut pipeline = pipeline_with(&config, 200.0, 450.0, &options).unwrap();
+        assert!(pipeline.can_track_object());
+        let preparer = pipeline.preparer(false).unwrap();
+        let mut tracker = Tracker::new();
+        let mut poses = Vec::new();
+        for i in 0..8 {
+            let mut frame = frame(Some(300.0));
+            (frame.frame_index, frame.timestamp_ms) = (i, 1000 + 66 * i);
+            if imu {
+                // The scanner is waved about: 10 degrees a frame.
+                frame.imu = Some(scancraft_core::ImuSample { timestamp_ms: frame.timestamp_ms, orientation: glam::Quat::from_rotation_z(0.17 * i as f32), ..Default::default() });
+            }
+            let prepared = pooled.then(|| preparer.prepare(&frame).unwrap());
+            let status = match cut {
+                Some(cut) => pipeline.process_object(&frame, prepared, cut, true, &mut tracker),
+                None => pipeline.process(&frame, &mut tracker),
+            };
+            poses.push(status.expect("the wall is in view").current_pose);
+        }
+        (poses, tracker.fused_points())
+    }
+
+    #[test]
+    fn an_object_cut_that_keeps_everything_changes_nothing() {
+        let plain = follow(None, false, false);
+        let everything: crate::ObjectCut = &|d| Some(d.clone());
+        for pooled in [false, true] {
+            let object = follow(Some(everything), pooled, false);
+            assert_eq!(object.0, plain.0, "pooled {pooled}");
+            assert!(object.1 == plain.1, "pooled {pooled}: the same points");
+        }
+        // The motion sensor sits in the scanner: it says nothing about an object turned by hand.
+        assert_eq!(follow(Some(everything), false, true).0, plain.0);
+    }
+
+    #[test]
+    fn nothing_off_the_object_is_tracked_or_fused() {
+        let left_third = |d: &DepthMap| {
+            let mut cut = d.clone();
+            cut.data.iter_mut().enumerate().filter(|(i, _)| *i as u32 % W > W / 3).for_each(|(_, v)| *v = 0);
+            Some(cut)
+        };
+        let (_, whole) = follow(None, false, false);
+        let (_, points) = follow(Some(&left_third), true, false);
+        assert!(points.len() * 5 < whole.len() * 2 && points.len() * 5 > whole.len(), "{} of {}", points.len(), whole.len());
+        // The picture's left third, 300 mm away: x below (106 - 160) / 300 * 300 mm.
+        assert!(points.iter().all(|p| p.position[0] < -50.0));
+
+        // Without the object in view the tracker does not hear of the frame.
+        let config = ScanConfig { light: LightSource::HybridHd, tracking: TrackingMode::Feature, ..Default::default() };
+        let mut pipeline = pipeline_with(&config, 200.0, 450.0, &Default::default()).unwrap();
+        let mut tracker = Tracker::new();
+        let nothing: crate::ObjectCut = &|d| Some(DepthMap { data: vec![0; d.data.len()], ..d.clone() });
+        assert!(pipeline.process_object(&frame(Some(300.0)), None, nothing, true, &mut tracker).is_none());
+        assert!(tracker.fused_points().is_empty() && !tracker.has_model());
     }
 
     #[test]

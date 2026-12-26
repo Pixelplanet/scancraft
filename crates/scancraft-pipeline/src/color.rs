@@ -102,6 +102,8 @@ pub struct ColorPoseEstimator {
     /// Turntable capture volume in the tracker (object) frame with this frame's predicted
     /// pose, set before every estimate; `None` outside turntable capture.
     volume: Option<(crate::TurntableRegion, Transform)>,
+    /// The depth image holds only the object: a feature without depth is not on it.
+    object_only: bool,
     /// The config `with_config` was given (the colour-geometry one when its switches are on).
     cg_config: ColorTrackerConfig,
     /// The legacy config (defaults + this pass's depth range). Review finding F4: the
@@ -137,6 +139,7 @@ impl ColorPoseEstimator {
             fixed_min_inliers: 100,
             fixed_max_rms_px: 1.8,
             volume: None,
+            object_only: false,
             cg_config,
             legacy_config,
             stats: ColourEstimatorStats::default(),
@@ -157,6 +160,10 @@ impl PoseEstimator for ColorPoseEstimator {
 
     fn set_turntable_volume(&mut self, volume: Option<(crate::TurntableRegion, Transform)>) {
         self.volume = volume;
+    }
+
+    fn set_object_only(&mut self, on: bool) {
+        self.object_only = on;
     }
 
     fn estimate(&mut self, frame: &SensorFrame, geometry: &FrameGeometry, last_pose: &Transform) -> Option<PoseHint> {
@@ -180,7 +187,7 @@ impl PoseEstimator for ColorPoseEstimator {
             }
             (d, _) => d,
         };
-        let pose = self.tracker.estimate_masked(color, depth, last_pose, self.volume.is_some());
+        let pose = self.tracker.estimate_masked(color, depth, last_pose, self.volume.is_some() || self.object_only);
         let s = self.tracker.last_stats;
         log::trace!("colour tracking: {s:?}");
         // S0 diagnostics: the frame's record starts here; observe() fills in the accept event.

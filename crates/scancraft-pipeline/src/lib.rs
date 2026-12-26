@@ -68,8 +68,9 @@ pub enum PreparedGeometry {
     /// used by visibility checks, colour association and free-space carving. `None`: matched, and
     /// nothing lies in the depth window; the sequential stage must not match the frame again.
     Stereo(Option<FrameGeometry>),
-    /// As `Stereo`, with the frame's [`DepthSource::take_fill`] surface.
-    StereoFilled(Option<(FrameGeometry, PointCloud)>),
+    /// As `Stereo`, with the frame's [`DepthSource::take_fill`] surface and the depth image that
+    /// holds both (`None`: there is no fill).
+    StereoFilled(Option<(FrameGeometry, PointCloud, Option<DepthMap>)>),
 }
 
 /// What a [`PosePreparer`] extracted from a frame.
@@ -110,6 +111,10 @@ impl FramePreparer for PipelinePreparer {
     }
 }
 
+/// Cuts a depth image to the object (pixels off it become 0), `None` if it cannot be cut
+/// ([`PassPipeline::process_object`]).
+pub type ObjectCut<'a> = &'a dyn Fn(&DepthMap) -> Option<DepthMap>;
+
 /// Turns sensor frames into geometry: on-device depth, host stereo, laser-line triangulation.
 pub trait DepthSource: Send {
     fn name(&self) -> &'static str;
@@ -128,6 +133,16 @@ pub trait DepthSource: Send {
     /// placed by the dots alone). Asked right after the frame's geometry; empty by default.
     fn take_fill(&mut self) -> PointCloud {
         PointCloud::new()
+    }
+    /// The object alone, from the `geometry` of the frame just processed: its cloud with the cut
+    /// depth image, and the whole depth image they were cut from. `None`: nothing of the object is
+    /// there, or this source has no depth image to cut ([`Self::cuts_objects`]).
+    fn object_geometry(&mut self, _geometry: FrameGeometry, _cut: ObjectCut) -> Option<(FrameGeometry, DepthMap)> {
+        None
+    }
+    /// Whether [`object_geometry`](Self::object_geometry) works for frames of this source.
+    fn cuts_objects(&self) -> bool {
+        false
     }
     /// True if the sensor stays still while the object moves (turntable capture). The pipeline
     /// then gives the tracker no IMU motion prior: the IMU measures the scanner, not the object.
@@ -457,6 +472,9 @@ pub trait PoseEstimator: Send {
     /// given before every frame. The marker tracker tells the turntable's markers from the
     /// table's by it ([`scancraft_markers::split`]).
     fn set_turntable_region(&mut self, _region: Option<&TurntableRegion>) {}
+    /// The frame's geometry holds only the object to follow ([`PassPipeline::process_object`]):
+    /// image features off it must have no say.
+    fn set_object_only(&mut self, _on: bool) {}
     /// Turntable capture: the capture volume in the tracker (object) frame plus this frame's
     /// predicted pose, given before [`estimate`](Self::estimate) so the estimator can restrict
     /// its features to the object (colour features, the dot pattern). The default ignores it.
@@ -981,7 +999,7 @@ impl PassPipeline {
     /// ([`FramePreparer`]). Identical results: the sequential stage sees the frames in arrival
     /// order and keeps every piece of state.
     pub fn process_prepared(&mut self, frame: &SensorFrame, prepared: PreparedFrame, tracker: &mut Tracker) -> Option<TrackingStatus> {
-        self.run_with(frame, tracker, true, None, Some(prepared), false)
+        self.run_with(frame, tracker, true, None, Some(prepared), false, None)
     }
 
     /// Whether [`process_split`](Self::process_split) can fuse something other than what it tracks
@@ -1016,19 +1034,41 @@ impl PassPipeline {
             cut.depth = Some(fuse_depth.clone());
             return self.run(&cut, tracker, true);
         }
-        self.run_with(frame, tracker, true, Some(fuse_depth), None, false)
+        self.run_with(frame, tracker, true, Some(fuse_depth), None, false, None)
+    }
+
+    /// Whether [`process_object`](Self::process_object) works in this pass.
+    pub fn can_track_object(&self) -> bool {
+        self.depth.cuts_objects() && self.pose.as_ref().is_none_or(|p| p.is_colour())
+    }
+
+    /// Tracks and fuses only the object `cut` leaves of the depth image: an object turned by hand
+    /// in front of a scanner that stands still. The still surroundings would hold the pose, so they
+    /// take no part in finding it. The tracker still sees them behind the object: a place where the
+    /// scanner looks past the model at the background is a wrong one
+    /// (`docs/reports/2026-12-26-hand-turned-ai-mask.md` section 5). Surface that is fused only
+    /// otherwise ([`DepthSource::take_fill`]) is tracked on here too: what makes it slide is cut
+    /// away. `None`: no geometry, or nothing of the object in view; the tracker does not hear of the
+    /// frame. `fuse: false` only follows. `prepared` work of the frame pool does not know the
+    /// object and is used as it is.
+    pub fn process_object(&mut self, frame: &SensorFrame, prepared: Option<PreparedFrame>, cut: ObjectCut, fuse: bool, tracker: &mut Tracker) -> Option<TrackingStatus> {
+        if !self.can_track_object() {
+            return None;
+        }
+        self.run_with(frame, tracker, fuse, None, prepared, false, Some(cut))
     }
 
     fn run(&mut self, frame: &SensorFrame, tracker: &mut Tracker, fuse: bool) -> Option<TrackingStatus> {
-        self.run_with(frame, tracker, fuse, None, None, false)
+        self.run_with(frame, tracker, fuse, None, None, false, None)
     }
 
     /// The coarse foreground appears too near. Let this very frame establish
     /// support before deciding whether to follow the pose without fusion.
     pub fn process_near(&mut self, frame: &SensorFrame, tracker: &mut Tracker, prepared: Option<PreparedFrame>, cut: Option<&DepthMap>) -> Option<TrackingStatus> {
-        self.run_with(frame, tracker, true, cut, prepared, true)
+        self.run_with(frame, tracker, true, cut, prepared, true, None)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn run_with(
         &mut self,
         frame: &SensorFrame,
@@ -1037,6 +1077,7 @@ impl PassPipeline {
         fuse_depth: Option<&DepthMap>,
         prepared: Option<PreparedFrame>,
         near: bool,
+        object: Option<ObjectCut>,
     ) -> Option<TrackingStatus> {
         self.color_estimate_ms = None;
         let _run = scancraft_core::prof::span("pl.run");
@@ -1050,11 +1091,12 @@ impl PassPipeline {
             tracker.use_dense_marker_fusion(rules);
         }
         // Deferred placement (`depth_timing`): only for plain fused frames of a dense source.
-        let defer = self.timing.is_some() && fuse && fuse_depth.is_none() && !self.depth.pose_led();
+        let defer = self.timing.is_some() && fuse && fuse_depth.is_none() && object.is_none() && !self.depth.pose_led();
         let repeat = !withheld && self.pose.as_ref().is_some_and(|p| p.repeats_previous_prepared(frame, prepared_pose));
         let keep_repeat = repeat && defer && !self.pending.is_empty() && self.timing.as_ref().is_some_and(|t| t.repeat_offset_ms.is_some());
         let update_imu = |tracker: &mut Tracker, depth: &dyn DepthSource| {
-            if let Some(imu) = frame.imu.filter(|_| !depth.sensor_static()) {
+            // (The motion sensor is in the scanner: it knows nothing of an object that is turned.)
+            if let Some(imu) = frame.imu.filter(|_| object.is_none() && !depth.sensor_static()) {
                 tracker.update_imu(imu);
             }
         };
@@ -1117,6 +1159,14 @@ impl PassPipeline {
             None if pose_led && self.pose.is_some() => FrameGeometry::default(),
             None => return None,
         };
+        // The depth image before the cut, when only the object is tracked.
+        let mut whole = None;
+        if let Some(cut) = object {
+            let (cut_geometry, uncut) = self.depth.object_geometry(geometry, cut)?;
+            geometry = cut_geometry;
+            whole = Some(uncut);
+            fill = PointCloud::new();
+        }
         let fuse = fuse && !(near && self.turntable_state() == Some(TurntableState::NoSupport));
         let full_cloud = self.depth.registration_view(&mut geometry);
         let _s = scancraft_core::prof::span("pl.pose");
@@ -1124,6 +1174,7 @@ impl PassPipeline {
         let hint = self.pose.as_mut().filter(|_| !withheld).and_then(|p| {
             p.set_turntable_region(region.as_ref());
             p.set_turntable_volume(self.depth.turntable_object_volume());
+            p.set_object_only(object.is_some());
             let pose_prepared = prepared.as_mut().and_then(|pf| pf.pose.take());
             let start = p.is_colour().then(std::time::Instant::now);
             let result = p.estimate_prepared(frame, &geometry, &tracker.current_pose, pose_prepared);
@@ -1224,6 +1275,12 @@ impl PassPipeline {
             // (A withheld estimator of a dense pass leaves the frame to the tracker's own locating;
             // a pose-led frame has no pose then.)
             tracker.skip_frame_as_lost()
+        } else if let Some(whole) = &whole {
+            if fuse {
+                tracker.register_with(&geometry.cloud, Some(whole), hint)
+            } else {
+                tracker.register_track_only(&geometry.cloud, Some(whole), hint)
+            }
         } else if pose_led {
             tracker.register_pose_led(&geometry.cloud, geometry.depth.as_ref(), hint, fuse)
         } else if let Some(cloud) = fuse.then(|| fuse_depth.and_then(|d| self.depth.cloud_of_depth(d))).flatten() {
@@ -1704,6 +1761,15 @@ pub enum GlobalMarkerStep {
 /// a scan starts; the scan worker gates by it.
 pub fn live_mask_can_cut(config: &ScanConfig) -> bool {
     config.light == LightSource::FullFieldHd
+}
+
+/// Whether a scan with `config` can follow an object that is turned by hand, cut out of the
+/// surroundings by an object mask ([`PassPipeline::process_object`]): Hybrid HD with Feature or
+/// Color tracking, without a turntable.
+pub fn can_follow_object(config: &ScanConfig) -> bool {
+    config.light == LightSource::HybridHd
+        && matches!(config.tracking, TrackingMode::Feature | TrackingMode::Color)
+        && config.turntable_mode == TurntableMode::HandheldFreeform
 }
 
 /// The pipeline for a scan configuration, or why there is none yet.
