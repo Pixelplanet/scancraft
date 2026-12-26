@@ -724,7 +724,6 @@ pub struct Tracker {
     /// Whether the finished look-alike check had no stored-view pairs to compare (the stored
     /// views cannot answer whether the sides look alike).
     alike_pairs_empty: std::sync::atomic::AtomicBool,
-    alike_single_view: std::sync::atomic::AtomicBool,
     /// The turned-frame check's verdict for the pose it ran on, once it ran (point D, 2026-12-26).
     alike_turned: Option<(Transform, bool)>,
     /// The model's principal axes for the turned-frame check, computed once per model.
@@ -836,7 +835,6 @@ impl Tracker {
             alike: None,
             alike_check: None,
             alike_pairs_empty: std::sync::atomic::AtomicBool::new(false),
-            alike_single_view: std::sync::atomic::AtomicBool::new(false),
             alike_turned: None,
             turn_axes: None,
             turn_axes_done: false,
@@ -963,7 +961,6 @@ impl Tracker {
         self.alike = None;
         self.alike_check = None;
         self.alike_pairs_empty.store(false, std::sync::atomic::Ordering::Relaxed);
-        self.alike_single_view.store(false, std::sync::atomic::Ordering::Relaxed);
         self.alike_turned = None;
         self.turn_axes = None;
         self.turn_axes_done = false;
@@ -1298,7 +1295,6 @@ impl Tracker {
         self.alike = None;
         self.alike_check = None;
         self.alike_pairs_empty.store(false, std::sync::atomic::Ordering::Relaxed);
-        self.alike_single_view.store(false, std::sync::atomic::Ordering::Relaxed);
         self.alike_turned = None;
         self.turn_axes = None;
         self.turn_axes_done = false;
@@ -1457,7 +1453,6 @@ impl Tracker {
         self.alike = None;
         self.alike_check = None;
         self.alike_pairs_empty.store(false, std::sync::atomic::Ordering::Relaxed);
-        self.alike_single_view.store(false, std::sync::atomic::Ordering::Relaxed);
         self.alike_turned = None;
         self.turn_axes = None;
         self.turn_axes_done = false;
@@ -2562,28 +2557,23 @@ impl Tracker {
     }
 
     /// Whether the turned-frame check must run before a lock: the pair check fired, or it had no
-    /// pairs to compare (point D, 2026-12-26). A pair verdict of "not alike" with pairs present
-    /// clears the part without it.
+    /// pairs to compare (points D and 1, 2026-12-26: a smooth round part stores one view, and a
+    /// round part off the platter's centre slid over 12-14 degrees, too little for a pair and too
+    /// much for one view). A pair verdict of "not alike" with pairs present clears the part
+    /// without it.
     fn needs_turned_check(&self) -> bool {
-        self.alike == Some(true)
-            || (self.alike_pairs_empty.load(std::sync::atomic::Ordering::Relaxed)
-                && self.alike_single_view.load(std::sync::atomic::Ordering::Relaxed))
+        self.alike == Some(true) || self.alike_pairs_empty.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// The look-alike verdict for the status: the pair check's own verdict (a box, a jar), and
-    /// where it had no pairs to compare, the turned-frame check's once it ran (point D,
+    /// where it had no pairs to compare, the turned-frame check's once it ran (points D and 1,
     /// 2026-12-26). The turned-frame check decides the lock, not this flag: a frame that shows a
     /// handle still goes on although the stored views look alike.
     fn alike_verdict(&self) -> Option<bool> {
         match self.alike {
             None => None,
             Some(true) => Some(true),
-            Some(false)
-                if !(self.alike_pairs_empty.load(std::sync::atomic::Ordering::Relaxed)
-                    && self.alike_single_view.load(std::sync::atomic::Ordering::Relaxed)) =>
-            {
-                Some(false)
-            }
+            Some(false) if !self.alike_pairs_empty.load(std::sync::atomic::Ordering::Relaxed) => Some(false),
             _ => self.alike_turned.as_ref().map(|(_, refuse)| *refuse),
         }
     }
@@ -2827,9 +2817,9 @@ impl Tracker {
             // Only the best place can be confirmed, not a weaker one that is merely watched, and
             // only once every stored view has been tried (and the look-alike check has finished).
             let first = self.returns.located.first().filter(|p| p.frames >= frames).map(|p| p.last);
-            // Point D (2026-12-26): a frame that fits just as well turned about a model axis
-            // cannot be placed by its shape. Asked at the lock attempt, once per pose, when the
-            // stored views could not clear the part (the pair check fired or had no pairs).
+            // Points D and 1 (2026-12-26): a frame that fits just as well turned about a model
+            // axis cannot be placed by its shape. Asked at the lock attempt, once per pose, when
+            // the stored views could not clear the part (the pair check fired or had no pairs).
             if fence.is_some() && self.alike.is_some() && confirming.is_some() && self.needs_turned_check() {
                 let (r, _) = confirming.as_ref().unwrap();
                 let asked = self.alike_turned.as_ref().is_some_and(|(p, _)| self.same_fit(p, &r.pose));
@@ -2838,8 +2828,6 @@ impl Tracker {
                 } else {
                     let axes = self.turn_axes();
                     let pair_fired = self.alike == Some(true);
-                    let empty = self.alike_pairs_empty.load(std::sync::atomic::Ordering::Relaxed)
-                        && self.alike_single_view.load(std::sync::atomic::Ordering::Relaxed);
                     let refuse = axes.is_some_and(|axes| {
                         if pair_fired {
                             // The pair verdict stands unless the frame clearly does not fit
@@ -2848,13 +2836,13 @@ impl Tracker {
                             // be placed and a marginal fit cannot talk its way past the verdict.
                             let t = self.fits_turned(&fit_source, target, &r.pose, &axes, &recovery::TURN_SIDES_DEG, false);
                             t.best_apart.is_none_or(|s| s >= t.cand - recovery::TURN_CLEAR_MARGIN)
-                        } else if empty {
-                            // No two stored views to compare (a smooth round part stores one):
-                            // refused only when the surface does not constrain the pose either,
-                            // so a frame with corners or relief still places it.
-                            self.fits_turned(&fit_source, target, &r.pose, &axes, &recovery::TURN_LOCAL_DEG, true).alike
                         } else {
-                            false
+                            // No two stored views far enough apart to compare (a smooth round
+                            // part stores one; a round part off the platter's centre slid over
+                            // 12-14 degrees, point 1): refused only when the surface does not
+                            // constrain the pose either, so a frame with corners or relief still
+                            // places it.
+                            self.fits_turned(&fit_source, target, &r.pose, &axes, &recovery::TURN_LOCAL_DEG, true).alike
                         }
                     });
                     self.alike_turned = Some((r.pose, refuse));

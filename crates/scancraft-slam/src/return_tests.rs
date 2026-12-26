@@ -1486,3 +1486,30 @@ fn continue_pass_finds_a_round_part_whose_frame_shows_its_feature() {
         pass.reason()
     );
 }
+
+/// Point 1 (2026-12-26): a round part that stands off the platter's centre. Its tracked poses
+/// slid over 12-14 degrees — too little for the stored-view pair check (sides more than 45
+/// degrees apart) — so no look-alike check ran and Continue Pass went on at a wrong place (26 of
+/// these 32 cases on the code before the fix, up to 392 mm / 146 degrees off). The turned-frame
+/// check now runs whenever the pair list is empty, and no case locks wrong.
+#[test]
+fn continue_pass_refuses_a_round_part_off_the_platters_centre() {
+    for r in [20f32, 32.] {
+        let round = move |_: f32| r;
+        let scene = platter(&[(&round, Vec3::new(25., 10., 0.), 40.)]);
+        for turntable in [false, true] {
+            for noise in [0.1f32, 0.8] {
+                let again = on_a_platter(&scene, turntable, 180, noise);
+                for side in [20f32, 110., 200., 290.] {
+                    let mut pass = again();
+                    let found = pass.found(&scene, 100_000, 50, 12, |ms| above(side - (ms - 100_000) as f32 * 0.004));
+                    assert!(
+                        found.is_none_or(|(_, mm, deg)| mm < 8. && deg < 5.),
+                        "r={r} tt={turntable} noise={noise} side={side}: locked wrong at {found:?} {}",
+                        pass.reason()
+                    );
+                }
+            }
+        }
+    }
+}

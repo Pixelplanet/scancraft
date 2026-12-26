@@ -1014,7 +1014,6 @@ impl Tracker {
                 let check = alike_check.get_or_insert_with(|| AlikeCheck::new(self, fence));
                 let a = check.finish(self, target);
                 self.alike_pairs_empty.store(check.pairs.is_empty(), std::sync::atomic::Ordering::Relaxed);
-                self.alike_single_view.store(check.single_view, std::sync::atomic::Ordering::Relaxed);
                 *alike_check = None;
                 search.alike = Some(a);
                 Some(a)
@@ -1120,9 +1119,6 @@ const ALIKE_VIEWS: (usize, usize) = (8, 32);
 /// Two sides count as alike up to this many times the residual that a place may have: few pairs of
 /// views are compared, and the frame that comes may show a flatter part of the side than they do.
 const ALIKE_RESIDUAL: f32 = std::f32::consts::SQRT_2;
-/// Stored views span less than this show one side only: a smooth round part slides while it is
-/// tracked and stores one view, so the pair check has nothing to compare (point D, 2026-12-26).
-pub(super) const SINGLE_VIEW_DEG: f32 = 10.;
 /// Stored-view pairs checked per frame by [`AlikeCheck::step`], bounding per-frame work while
 /// finishing in 1–3 frames on typical passes.
 const ALIKE_PAIRS_PER_FRAME: usize = 90;
@@ -1156,9 +1152,6 @@ pub(super) struct AlikeCheck {
     next: usize,
     gate: f32,
     max_rmse: f32,
-    /// The stored views show essentially one side (a smooth round part slides while it is
-    /// tracked and stores one view), so no two of them can be compared (point D, 2026-12-26).
-    single_view: bool,
 }
 
 impl AlikeCheck {
@@ -1227,13 +1220,7 @@ impl AlikeCheck {
                 }
             }
         }
-        let mut span = 0f32;
-        for a in &views {
-            for b in &views {
-                span = span.max(a.pose.rotation.angle_between(b.pose.rotation).to_degrees());
-            }
-        }
-        Self { views, pairs, next: 0, gate, max_rmse, single_view: span < SINGLE_VIEW_DEG }
+        Self { views, pairs, next: 0, gate, max_rmse }
     }
 
     /// Runs the whole check now, on this frame. Loss recovery needs the verdict at once (the
@@ -1749,7 +1736,6 @@ impl Tracker {
         let done = check.step(self, target);
         if done.is_some() {
             self.alike_pairs_empty.store(check.pairs.is_empty(), std::sync::atomic::Ordering::Relaxed);
-            self.alike_single_view.store(check.single_view, std::sync::atomic::Ordering::Relaxed);
             *slot = None;
         }
         done
