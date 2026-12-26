@@ -19390,7 +19390,8 @@ pub(crate) mod tests {
         std::fs::create_dir_all(folder.join("pass-1/raw.bin")).unwrap();
         app.save_project(folder.clone());
         wait_for_jobs(&mut app, Duration::from_secs(60));
-        assert!(app.status.contains("still in"), "the save says the recordings are not in the project: {}", app.status);
+        assert!(app.status.contains("nothing was published"), "the save without its recordings was published: {}", app.status);
+        assert!(app.project.path.is_none(), "a project without its raw recording got a place: {}", app.status);
         assert_eq!(app.project.staging.as_deref(), Some(staging.as_path()));
         assert_eq!(file_len(&staging.join("pass-1/raw.bin")), session0);
         // Closing would delete them: it asks first.
@@ -19399,22 +19400,23 @@ pub(crate) mod tests {
         assert_eq!(app.close_prompt, Some(ClosePrompt::Tab), "the tab closed without asking");
         assert!(app.staged_raw_note().is_some_and(|n| n.contains(&staging.display().to_string())));
         app.close_prompt = None;
-        // Continuing the pass now records into the project, into a file of its own (the first
-        // session's file is still in staging).
+        // No project place was published, so Continue appends to the retained recording in the
+        // current capture folder (staging), rather than writing into the refused target.
         continue_pass(&mut app, id, 6);
         recorded(&app, id);
-        assert!(folder.join("pass-1/raw-1.bin").is_file(), "the continued session has its own file");
-        // The next save that can, moves the first session in; nothing is lost or mixed.
+        let continued_size = file_len(&staging.join("pass-1/raw.bin"));
+        assert!(continued_size > session0, "the continued session did not append to the retained recording");
+        // The next save that can, moves the whole recording in; nothing is lost or mixed.
         std::fs::remove_dir(folder.join("pass-1/raw.bin")).unwrap();
         app.save_project(folder.clone());
         wait_for_jobs(&mut app, Duration::from_secs(60));
         assert!(app.project.staging.is_none() && !staging.exists() && !app.dirty(), "{}", app.status);
-        assert_eq!(file_len(&folder.join("pass-1/raw.bin")), session0);
+        assert_eq!(file_len(&folder.join("pass-1/raw.bin")), continued_size);
         let rows = logged(&app, id);
         release(&mut app);
         let r = crate::replay::replay_pass(&folder, id, crate::replay::ReplayFrames::Logged).unwrap();
         let c = r.comparison.unwrap();
-        println!("two-file replay: {} rows, {} missing; {c:?}", r.rows.len(), r.missing);
+        println!("continued replay: {} rows, {} missing; {c:?}", r.rows.len(), r.missing);
         assert_eq!((r.rows.len(), r.missing), (rows, 0));
         assert!(c.state_differs == 0 && c.max_translation_mm < 0.05, "{c:?}");
         assert!(r.rows.iter().any(|r| r.segment == 1), "the continued session was replayed");
