@@ -1,5 +1,10 @@
 // Shared by `build.rs` (included there) and the app's tests: what the build script embeds about
 // the code an app was built from, and when it must look again.
+//
+// `SCANCRAFT_GIT_MARKER` (set only by `tools/test/run.sh`) makes a test build embed a fixed
+// name instead of the commit and watch no git file, so a commit does not rebuild the app for
+// a test run; a normal build or the installer build never sets it and keeps the exact commit
+// and dirty flag.
 
 /// The files whose change must make the build script look at the checkout again, given the
 /// top-level folder of the checkout. Cargo reruns a build script that names any file only when
@@ -35,6 +40,25 @@ pub fn commit_and_dirty(commit_override: Option<&str>, dirty_override: Option<&s
     (commit, dirty)
 }
 
+/// What the build script embeds about the code, and whether it watches the checkout's git
+/// files. `marker` is `SCANCRAFT_GIT_MARKER`: a test build embeds that fixed name instead of
+/// the commit, claims a fixed clean state, and watches no git file, so a commit does not
+/// rebuild the app for a test run. Without it the commit and dirty flag are exactly what
+/// `commit_and_dirty` says and the git files stay watched.
+pub struct Embed {
+    pub commit: String,
+    pub dirty: bool,
+    pub watch_git: bool,
+}
+
+pub fn embed(commit_override: Option<&str>, dirty_override: Option<&str>, marker: Option<&str>, head: Option<&str>, status: Option<&str>) -> Embed {
+    if let Some(m) = marker.map(str::trim).filter(|m| !m.is_empty()) {
+        return Embed { commit: m.to_string(), dirty: false, watch_git: false };
+    }
+    let (commit, dirty) = commit_and_dirty(commit_override, dirty_override, head, status);
+    Embed { commit, dirty, watch_git: true }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -59,5 +83,22 @@ mod tests {
         assert_eq!(commit_and_dirty(Some("release-1"), Some("1"), None, None), ("release-1".into(), true));
         assert_eq!(commit_and_dirty(Some("release-1"), None, None, None), ("release-1".into(), false));
         assert_eq!(commit_and_dirty(None, None, None, None).0, "unknown");
+    }
+
+    #[test]
+    fn a_test_run_embeds_its_marker_and_watches_no_git_file() {
+        // The marker wins over everything git says, and no git file is watched: a commit
+        // must not rerun the build script for a test run.
+        let e = embed(None, None, Some("test-run"), Some("abc123"), Some(" M apps/scancraft/src/app.rs"));
+        assert_eq!(e.commit, "test-run");
+        assert!(!e.dirty, "a test build claims a fixed state, not the checkout's");
+        assert!(!e.watch_git);
+        // A blank marker is no marker, and without one everything is as it was.
+        let e = embed(None, None, Some("  "), Some("abc123"), Some(""));
+        assert_eq!((e.commit.as_str(), e.dirty, e.watch_git), ("abc123", false, true));
+        let e = embed(Some("release-1"), None, None, Some("abc123"), Some(" M x"));
+        assert_eq!((e.commit.as_str(), e.dirty, e.watch_git), ("release-1", true, true), "an override does not hide changes");
+        let e = embed(None, Some("1"), None, None, None);
+        assert_eq!((e.commit.as_str(), e.dirty, e.watch_git), ("unknown", true, true));
     }
 }

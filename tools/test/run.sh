@@ -136,6 +136,13 @@ if [ "$decision" = "none" ]; then
     exit 0
 fi
 
+# Test builds embed a fixed marker instead of the git commit and watch no git file
+# (apps/scancraft/build.rs reads SCANCRAFT_GIT_MARKER): a commit must not cost an app
+# rebuild inside a test run. Only this script sets the variable; a normal build and the
+# installer build never see it and keep the exact commit and dirty flag.
+export SCANCRAFT_GIT_MARKER=${SCANCRAFT_GIT_MARKER:-test-run}
+echo "env: SCANCRAFT_GIT_MARKER=$SCANCRAFT_GIT_MARKER (test builds embed a fixed marker, not the commit; apps/scancraft/build.rs)"
+
 # ---------------------------------------------------------------- fetch + env (real)
 dest=${SCANCRAFT_TESTDATA:-"$HOME/scancraft-testdata"}
 fetch_sets=$(awk -F'\t' '$1=="FETCH" {print $2}' "$tmp/plan.txt")

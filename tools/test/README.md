@@ -117,6 +117,13 @@ and `--skip discovery`; scancraft-splat is built alone with `-j 1`, everything e
 `-j ${SCANCRAFT_TEST_JOBS:-4}`; test programs run one at a time (the
 scancraft-driver-revopoint programs and the app share a lock file in the temp folder).
 
+`run.sh` exports `SCANCRAFT_GIT_MARKER=test-run` for its builds: `apps/scancraft/build.rs`
+then embeds that fixed name instead of the git commit and watches no git file, so a commit
+does not cost an app rebuild (~3 min) inside a test run. Only the script sets the variable;
+a normal build and the installer build (`packaging/windows/build_release.ps1`) never see it
+and keep the exact commit and dirty flag. Switching between a marker build and a normal
+build rebuilds the app once (the embedded value differs).
+
 **When `changed` is enough:** while working, and before pushing a task branch.
 **When `full` is due:** before a merge into `dev`, before a build for a user, and after
 a merge with conflicts. **`real`** is due whenever the change touches alignment,
