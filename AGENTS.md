@@ -1189,3 +1189,26 @@ scan, save, exact replay); plug/unplug, a moving-scanner scan and the review fin
   bytes and low-memory test are unchanged.
   Safe limit: an unrecorded staged file from a failure before the journal exists stays and blocks a
   retry rather than being truncated; its fate is a manual decision.
+- 2026-12-26 (agent pool, branch `agent/j-20261226-054114-ffea`) — **Saving again after an
+  interrupted save always works** (report `docs/reports/2026-12-26-save-memory.md` rewritten): the
+  reviewed recovery (hash record of all files, `.save.tmp`/`.old.tmp`, rollback, done mark) was
+  refused because a left staged file blocked every later save until the user deleted files by hand
+  (full drive, kill while writing, rollback leftovers); the two fault tests failed on that branch.
+  New design (`crates/scancraft-io/src/fsutil/save.rs`, fsutil.rs 2694 → 800 lines plus save.rs): a save writes
+  the whole new set into its own `.scancraft-save-<id>/` folder, records it in `commit.json`
+  (paths + byte lengths in swap order, project file last, optional flags, removals, owner, SHA-256
+  of the old and new project file only), then swaps it in with replacing renames, project file
+  last; an interrupted swap is only ever **finished**, never undone. Open (with the lock) and every
+  save settle the folders first: a recorded swap whose project file is the recorded old or new one
+  is finished; a third project version or no valid record is set aside as
+  `unfinished-save-<date>-<n>/` (one plain sentence, never blocks, never read as project, not
+  bundled, not mentioned again); a folder of a maybe-running program is left untouched and refuses
+  with one sentence. A save that fails before its record deletes its own folder at once; one that
+  fails mid-swap keeps record and folder and says saving again (or opening) finishes it; a failed
+  removal keeps the record too (the fail matrix caught the lost removal). Read-only open writes
+  nothing. Kept: streamed writing, low memory, byte-identical files, raw recordings linked/copied
+  before the project file (not into the save folder) with originals removed only after success, the
+  recorder registering before open, a failed first Save as Bundle keeping its working folder, the
+  user's files and nested projects never touched. The matrices stop/fail at every hooked operation
+  for six scenarios plus an old app version in between, and after every case require a clean Save
+  to succeed and leave exactly its own files.

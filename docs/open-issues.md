@@ -1784,25 +1784,35 @@ side); frames without any depth still read "Tracking". Left open:
   +35.7 MB on a larger 10-pass project). The files are byte for byte the same (folders and `.scancraftz`
   bundles, A/B compared).
 - ~~**The first interrupted-save clean-up could delete the only good copy.**~~ — fixed on
-  `agent/j-20261226-010203-e1ad` after the independent review: a save records its old/new hashes before
-  the first rename; open and Save recover first, putting back one whole old state or completing a
-  verified first save. Only a completed save's journal-listed, hash-proven leftovers are removed; no
-  recursive suffix walk, and no record means no cleanup. A third or missing current project and
-  overlapping active saves stay refused. Raw recordings are hard-linked or copied before the project
-  file in every folder/bundle save arm, but their staging originals go only after the whole save
-  succeeds; a staging error publishes nothing and the next save (including an existing bundle or Save
-  As) retries it. A recorder registers before opening its file, an active recorder refuses the save
-  and cannot be unlinked, and a raw-folder enumeration error keeps the staging folder rather than
-  proving it empty. Read-only open writes nothing, reads only a verified whole state and rechecks the
-  contents it read. A failed first Save as Bundle keeps its already-written working folder and names
-  it in the error, so the ZIP failure cannot remove the only copy of a new scan. The stop/failure
-  matrices cover every hooked `fsutil` operation of `project::save_carrying`, both link modes,
-  overwrite/first save/Save As/add/remove/identical project JSON and repeated saves; the app's ZIP
-  rewrite and raw-copy helper
-  have focused regressions, not their own stop matrices. **Open:** equivalent per-operation stop/fail
-  matrices for those two app sequences, and re-measuring the tester's real 15-pass session in the app.
-  Deliberate safe limit: a failure while writing before
-  the journal exists can leave an unrecorded `.save.tmp`; it stays and a later save refuses to truncate
-  it, so deciding that file's fate is manual rather than risking the only copy.
+  `agent/j-20261226-010203-e1ad` after the independent review, then **redesigned on
+  `agent/j-20261226-054114-ffea`** because the reviewer refused the first fix: its staged
+  `<file>.save.tmp` files (fixed name, `create_new`) blocked every later save until the user deleted
+  files by hand — after a full drive, after a kill while writing (no record yet), after a rollback.
+  A user must always be able to save again. The new design ([report](reports/2026-12-26-save-memory.md)):
+  a save writes the whole new set into its own folder `.scancraft-save-<id>/` (unique, never reused),
+  each file synced, then a small `commit.json` (paths + byte lengths in swap order, project file
+  last, optional flags, removals, owner, SHA-256 of the old and new project file only), then swaps
+  the files in with replacing renames, project file last, then removals, then deletes the record and
+  the folder. An interrupted swap is only ever **finished**, never undone: open (with the lock) and
+  every save first look at each `.scancraft-save-*` folder — a valid record whose project file is
+  the recorded old or new one is finished (always the whole new state); a third project version
+  (an older app or another PC saved in between) or no valid record means the folder is set aside as
+  `unfinished-save-<date>-<n>/` (one plain sentence, never blocks, never read as project, not
+  bundled, not mentioned again); a folder of a program that may still be running is left untouched
+  and refuses with one sentence. A save that fails before its record deletes its own folder at once
+  (the data are still in memory); one that fails during the swap keeps record and folder and says
+  the scan is saved in full but `<file>` is in use — saving again (or opening) finishes it. First
+  save and Save As are the same case. Read-only open writes nothing: without a record it opens as
+  usual, partly swapped it refuses in one sentence, otherwise it reads the whole state on disk and
+  says so. Raw recordings are still linked or copied before the project file (not into the save
+  folder) with originals removed only after the whole save succeeded; a recorder registers before
+  opening its file; a failed first Save as Bundle keeps its written working folder; the user's own
+  files and nested projects are never touched. The stop/failure matrices cover every hooked
+  `fsutil` operation of `project::save_carrying`, overwrite/first save/Save As/add/remove/identical
+  project JSON, with an app version in between that saved without knowing the record, and after
+  every case a clean Save must succeed and leave exactly its own files; the app's ZIP rewrite and
+  raw-copy helper have focused regressions, not their own stop matrices. **Open:** equivalent
+  per-operation stop/fail matrices for those two app sequences, and re-measuring the tester's real
+  15-pass session in the app.
 - **First look at something else.** The first frame that shows no known surface takes 4 to 8 s on four busy
   cores (the wide search). Bound the time per frame.

@@ -148,13 +148,20 @@ disabled and never shows `on_disabled_hover_text` on it. Give its reason with
   recordings in <folder> could not be staged in <place> (<reason>); nothing was published — the
   originals stay in staging". A later note that they stayed after a complete save says to save again;
   neither message says the recording was moved or deleted.
-- An interrupted save is explained in one plain sentence, not as a generic "cleanup": "the last save
-  was interrupted; the project was put back to how it was before that save, and the newer files are
-  kept as *.save.tmp"; an interrupted first save says it "was completed from its finished files";
-  a completed save says only its proven leftovers were removed. Anything unclear is named as kept,
-  never as deleted. A read-only open says which complete state it read and that nothing on disk was
-  changed; if the old state is split between the files and their old copies, it refuses and says that
-  opening normally (with the lock) can put it back.
+- An interrupted save is explained in one plain sentence, not as a generic "cleanup", and it never
+  leaves the user unable to save again. A save is written whole into its own folder first and then
+  swapped in; an interrupted swap is only ever finished, never undone. The open says "the last save
+  was interrupted and has been finished now; the project is complete". A folder that is set aside
+  (no valid record, or an older app saved in between) is named once: "the folder <name> holds the
+  files of a save that was interrupted; it can be deleted when nothing is missing" — it is never
+  called deleted, and later opens do not mention it again. A save that fails while writing says the
+  real reason and leaves nothing behind; one that fails mid-swap says "the scan is saved in full,
+  but <file> could not be put in place (<reason>); saving again or opening the project finishes the
+  save"; a removal that fails says "the scan is saved in full, but <file> could not be removed
+  (<reason>); saving again or opening the project finishes the clean-up". A folder of a program that may still be running is left untouched and says so: "<who> may
+  still be saving this project; nothing was touched — wait for it to end, or save to another
+  folder". A read-only open writes nothing and says which whole state it read; where the files are
+  partly in place it refuses and says that opening normally (with the lock) finishes the save.
 - Undo and Redo of a capture say what became of the scan: "Undid Scan Pass 2 · Pass 2 is out of the
   project · Redo brings it back".
 - Values carry their unit; a size says what is measured ("mm rim" for the length around a hole).
