@@ -283,7 +283,37 @@ impl SaveInput {
     /// records are pointed at them before anything is written. Returns a note when a late capture
     /// record could not be written or kept files were not at `previous` to copy (the project
     /// itself is complete).
+    ///
+    /// The capture records are shared with the running app, so a free name must not stay in the
+    /// live record when the save fails and its copy is removed again (finding 6, question E):
+    /// what the renames touch is snapshotted here and put back on any error. No recorder runs
+    /// while a save writes (a save waits for them first), so nothing else changes these fields
+    /// in between.
     pub(crate) fn write(mut self, name: String, dir: &std::path::Path, previous: Option<&std::path::Path>, raw_renames: &[RawRename]) -> Result<Option<String>, String> {
+        let snapshot: Vec<(crate::capture::SharedCapture, scancraft_io::capture::CaptureRecord)> = self
+            .passes
+            .iter()
+            .filter_map(|p| p.4.capture.clone())
+            .filter_map(|c| c.lock().ok().map(|l| (c.clone(), l.record.clone())))
+            .collect();
+        let result = self.write_inner(name, dir, previous, raw_renames);
+        if result.is_err() {
+            for (capture, record) in snapshot {
+                if let Ok(mut log) = capture.lock() {
+                    log.record.raw_main = record.raw_main;
+                    log.record.raw_rgb = record.raw_rgb;
+                    for (segment, before) in log.record.captures.iter_mut().zip(record.captures) {
+                        segment.raw_file = before.raw_file;
+                        segment.raw_rgb_file = before.raw_rgb_file;
+                    }
+                }
+            }
+        }
+        result
+    }
+
+    /// The write itself, after [`SaveInput::write`] has snapshotted the shared capture records.
+    fn write_inner(mut self, name: String, dir: &std::path::Path, previous: Option<&std::path::Path>, raw_renames: &[RawRename]) -> Result<Option<String>, String> {
         apply_raw_renames(&mut self, raw_renames);
         let unread = std::mem::take(&mut self.unread);
         // A worker that outlasted the wait writes its pass's capture files too, maybe before this
@@ -466,16 +496,35 @@ fn free_raw_name(dest: &std::path::Path, src: &std::path::Path) -> std::io::Resu
 /// staged as `from_name` lies as `to_name`, and the capture record points at the new name.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RawRename {
-    pass: u32,
-    from_name: String,
-    to_name: String,
+    pub(crate) pass: u32,
+    pub(crate) from_name: String,
+    pub(crate) to_name: String,
 }
 
-/// What staging the raw recordings did: how many are in place, and which took a free name.
+/// What staging the raw recordings did: how many are in place, which took a free name, and which
+/// destinations this attempt created (hard link or copy) — removed again when the save fails
+/// (finding 6: a failed first save must not leave recordings in the target; the originals stay in
+/// staging). A destination that already held the same recording (judged by rule 8) is not created
+/// and never removed.
 #[derive(Debug, Default)]
 pub(crate) struct RawStaged {
     staged: usize,
     renames: Vec<RawRename>,
+    created: Vec<std::path::PathBuf>,
+}
+
+impl RawStaged {
+    /// Removes every destination this attempt created (best effort; the originals are still in
+    /// staging). Logs what could not be removed.
+    fn remove_created(&self) {
+        for path in &self.created {
+            if let Err(e) = std::fs::remove_file(path) {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    log::warn!("the staged raw recording {} could not be removed again: {e}", path.display());
+                }
+            }
+        }
+    }
 }
 
 /// Judges an existing destination by rule 8 (F7) — the one judging path for both the first look
@@ -507,6 +556,7 @@ fn judge_raw_dest(src: &std::path::Path, dest: &std::path::Path, m: &std::fs::Me
     let (free, already) = free_raw_name(dest, src)?;
     if !already {
         copy_raw_file(src, &free, false)?;
+        out.created.push(free.clone());
     }
     if let Some(id) = pass_id {
         out.renames.push(RawRename { pass: id, from_name: fname.to_string(), to_name: free.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default() });
@@ -533,7 +583,11 @@ fn raw_source(src: &std::path::Path) -> std::io::Result<std::fs::Metadata> {
 /// same bytes are already there; one file the byte-for-byte start of the other is the same
 /// recording and the longer one stays (the longer source replaces the shorter destination
 /// atomically); other content gives the new recording a free name, which the capture record is
-/// pointed at ([`apply_raw_renames`]). Every file is tried; the first error is returned after all.
+/// pointed at ([`apply_raw_renames`]). Every file is tried; the first error is returned after all,
+/// and what this attempt created is removed again before the error is returned (finding 6: a
+/// failed save leaves no recordings behind; the originals stay in staging). On success the
+/// returned value lists what was created, so the caller can remove it again when the project
+/// write itself fails.
 fn stage_raw_files(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<RawStaged> {
     let mut out = RawStaged::default();
     let mut failed: Option<std::io::Error> = None;
@@ -551,7 +605,10 @@ fn stage_raw_files(from: &std::path::Path, to: &std::path::Path) -> std::io::Res
             }
             std::fs::create_dir_all(dest.parent().unwrap_or(to))?;
             match std::fs::hard_link(&src, &dest) {
-                Ok(()) => return Ok(()),
+                Ok(()) => {
+                    out.created.push(dest.clone());
+                    return Ok(());
+                }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                     // A destination appeared after the check above: judge it by the same rules.
                     let m = std::fs::symlink_metadata(&dest)?;
@@ -560,6 +617,7 @@ fn stage_raw_files(from: &std::path::Path, to: &std::path::Path) -> std::io::Res
                 Err(_) => {}
             }
             copy_raw_file(&src, &dest, false)?;
+            out.created.push(dest.clone());
             Ok(())
         })();
         match result {
@@ -571,7 +629,12 @@ fn stage_raw_files(from: &std::path::Path, to: &std::path::Path) -> std::io::Res
         }
     }
     match failed {
-        Some(e) => Err(e),
+        Some(e) => {
+            // Finding 6: a failed save leaves nothing of this attempt behind; the originals
+            // stay in staging.
+            out.remove_created();
+            Err(e)
+        }
         None => Ok(out),
     }
 }
@@ -642,8 +705,10 @@ fn apply_raw_renames(input: &mut SaveInput, renames: &[RawRename]) {
     }
 }
 
-/// Points one pass's fields at the free name its recording took (rule 8).
-fn apply_raw_rename_to_meta(meta: &mut project::PassMeta, r: &RawRename) {
+/// Points one pass's fields at the free name its recording took (rule 8). Also the per-session
+/// files of a continued pass (question E: they were skipped before), and the shared live capture
+/// record — which [`SaveInput::write`] puts back when the save fails.
+pub(crate) fn apply_raw_rename_to_meta(meta: &mut project::PassMeta, r: &RawRename) {
     let old_rel = format!("{}/{}", scancraft_io::project::pass_dir(r.pass), r.from_name);
     if meta.raw_recording.as_deref() == Some(old_rel.as_str()) {
         meta.raw_recording = Some(format!("{}/{}", scancraft_io::project::pass_dir(r.pass), r.to_name));
@@ -656,20 +721,29 @@ fn apply_raw_rename_to_meta(meta: &mut project::PassMeta, r: &RawRename) {
             if log.record.raw_rgb.as_deref() == Some(r.from_name.as_str()) {
                 log.record.raw_rgb = Some(r.to_name.clone());
             }
+            for segment in &mut log.record.captures {
+                if segment.raw_file.as_deref() == Some(r.from_name.as_str()) {
+                    segment.raw_file = Some(r.to_name.clone());
+                }
+                if segment.raw_rgb_file.as_deref() == Some(r.from_name.as_str()) {
+                    segment.raw_rgb_file = Some(r.to_name.clone());
+                }
+            }
         }
     }
 }
 
 /// Stages every retained raw recording before the project file is written. Unlike the finish
 /// phase after a successful save, an error here aborts the save: publishing without a scan's raw
-/// recording would leave a persistent mixed project. Returns the free names recordings took
-/// (rule 8), which [`apply_raw_renames`] points the save at before the project is written.
-fn require_raw_staged(staging: Option<&std::path::Path>, to: &std::path::Path) -> Result<Vec<RawRename>, String> {
-    let Some(staging) = staging else { return Ok(Vec::new()) };
-    let staged = stage_raw_files(staging, to).map_err(|e| {
+/// recording would leave a persistent mixed project. Returns what the staging did, including the
+/// free names recordings took (rule 8), which [`apply_raw_renames`] points the save at before the
+/// project is written; on a failed project write the caller removes what this attempt created
+/// ([`RawStaged::remove_created`], finding 6).
+fn require_raw_staged(staging: Option<&std::path::Path>, to: &std::path::Path) -> Result<RawStaged, String> {
+    let Some(staging) = staging else { return Ok(RawStaged::default()) };
+    stage_raw_files(staging, to).map_err(|e| {
         format!("the raw recordings in {} could not be staged in {} ({e}); nothing was published — the originals stay in staging", staging.display(), to.display())
-    })?;
-    Ok(staged.renames)
+    })
 }
 
 /// What a save says about moving the staged raw recordings: nothing when they moved, else why
@@ -2621,13 +2695,21 @@ impl ScanCraftApp {
                 }
                 self.begin_saving();
                 self.spawn_job("Saving the bundle", move || {
-                    let saved = (|| -> Result<(scancraft_io::bundle::BundleReport, Option<String>), String> {
+                    let saved = (|| -> Result<(scancraft_io::bundle::BundleReport, Option<String>, Vec<RawRename>), String> {
                         require_recordings_final(input.wait_for_recordings(RECORDING_FLUSH))?;
                         // An interrupted save is settled first (the working folder is this tab's
                         // own): a recorded swap is finished, anything else is set aside.
                         let recovery = recover_save(&dir)?;
-                        let renames = require_raw_staged(staging.as_deref(), &dir)?;
-                        let write_note = join_notice(recovery, input.write(name.clone(), &dir, None, &renames)?);
+                        let staged_raw = require_raw_staged(staging.as_deref(), &dir)?;
+                        let write_note = match input.write(name.clone(), &dir, None, &staged_raw.renames) {
+                            Ok(n) => join_notice(recovery, n),
+                            Err(e) => {
+                                // Finding 6: a failed save leaves none of this attempt's
+                                // recordings behind; the originals stay in staging.
+                                staged_raw.remove_created();
+                                return Err(e);
+                            }
+                        };
                         let mut work = work.lock().map_err(|_| "the working folder is unavailable".to_string())?;
                         // Save keeps everything the bundle holds (the working folder, its only
                         // other copy, goes when the tab closes) and adds what the settings ask
@@ -2643,11 +2725,11 @@ impl ScanCraftApp {
                             work.save_as(&target, &contents)
                         };
                         let report = report.map_err(|e| e.to_string())?;
-                        let finished = staging.as_deref().and_then(|st| staging_note(st, finish_raw_move(st, &dir, &renames)));
-                        Ok((report, join_notes([write_note, finished])))
+                        let finished = staging.as_deref().and_then(|st| staging_note(st, finish_raw_move(st, &dir, &staged_raw.renames)));
+                        Ok((report, join_notes([write_note, finished]), staged_raw.renames))
                     })();
                     match saved {
-                        Ok((report, note)) => JobResult::Saved { message: format!("{}{}", bundle_message(&passes, &report), note.unwrap_or_default()), path: target, name, store: None },
+                        Ok((report, note, raw_renames)) => JobResult::Saved { message: format!("{}{}", bundle_message(&passes, &report), note.unwrap_or_default()), path: target, name, store: None, raw_renames },
                         Err(e) => JobResult::Failed(format!("Could not save the bundle: {e}")),
                     }
                 });
@@ -2669,8 +2751,16 @@ impl ScanCraftApp {
                     let saved = (|| {
                         // Stage the recordings before the project file, which is renamed last.
                         // Their staging originals stay until the bundle itself has been written.
-                        let renames = require_raw_staged(staging.as_deref(), work.dir())?;
-                        let write_note = input.write(name.clone(), work.dir(), old_dir.as_deref(), &renames)?;
+                        let staged_raw = require_raw_staged(staging.as_deref(), work.dir())?;
+                        let write_note = match input.write(name.clone(), work.dir(), old_dir.as_deref(), &staged_raw.renames) {
+                            Ok(n) => n,
+                            Err(e) => {
+                                // Finding 6: a failed save leaves none of this attempt's
+                                // recordings behind; the originals stay in staging.
+                                staged_raw.remove_created();
+                                return Err(e);
+                            }
+                        };
                         // From now on the folder holds the project (for a new one, its only copy
                         // on disk): a crash while the bundle is written leaves it recoverable.
                         work.project_written().map_err(|e| e.to_string())?;
@@ -2706,11 +2796,11 @@ impl ScanCraftApp {
                         let report = work.save(&contents).map_err(|e| e.to_string())?;
                         // Only a complete bundle lets the staging originals go. If this finish
                         // fails, JobResult::Saved keeps the staging folder and says to save again.
-                        let finished = staging.as_deref().and_then(|st| staging_note(st, finish_raw_move(st, work.dir(), &renames)));
-                        Ok((report, join_notes([note, finished])))
+                        let finished = staging.as_deref().and_then(|st| staging_note(st, finish_raw_move(st, work.dir(), &staged_raw.renames)));
+                        Ok((report, join_notes([note, finished]), staged_raw.renames))
                     })();
                     match saved {
-                        Ok((report, note)) => JobResult::Saved { message: format!("{}{}", bundle_message(&passes, &report), note.unwrap_or_default()), path: target, name, store: Some(Store::bundle(work)) },
+                        Ok((report, note, raw_renames)) => JobResult::Saved { message: format!("{}{}", bundle_message(&passes, &report), note.unwrap_or_default()), path: target, name, store: Some(Store::bundle(work)), raw_renames },
                         Err(e) => {
                             // Once the project file is written, this folder can hold the only copy
                             // of a new scan. Keep it for recovery; only an incomplete folder (no
@@ -2848,26 +2938,36 @@ impl ScanCraftApp {
                 // Recorded before the project had a folder: staged BEFORE the project file, so
                 // that file is still renamed last. A stop or a failed write leaves every original
                 // in staging; the next save, including Save As elsewhere, can stage it again.
-                let renames = match require_raw_staged(staging.as_deref(), &target) {
+                let staged_raw = match require_raw_staged(staging.as_deref(), &target) {
                     Ok(r) => r,
                     Err(e) => {
                         workdir::remove_copies(&copied);
                         return Err(e);
                     }
                 };
-                let write_note = join_notice(recovery, input.write(name.clone(), &target, old_dir.as_deref(), &renames).inspect_err(|_| workdir::remove_copies(&copied))?);
+                let write_note = match input.write(name.clone(), &target, old_dir.as_deref(), &staged_raw.renames) {
+                    Ok(n) => join_notice(recovery, n),
+                    Err(e) => {
+                        // Finding 6: a failed save leaves nothing of this attempt behind (the
+                        // originals stay in staging; the live capture record is put back by
+                        // SaveInput::write).
+                        staged_raw.remove_created();
+                        workdir::remove_copies(&copied);
+                        return Err(e);
+                    }
+                };
                 // The project is complete only now: identical destinations let the sources go.
-                let finished = staging.as_deref().and_then(|st| staging_note(st, finish_raw_move(st, &target, &renames)));
-                Ok::<_, String>(join_notes([note, write_note, finished]))
+                let finished = staging.as_deref().and_then(|st| staging_note(st, finish_raw_move(st, &target, &staged_raw.renames)));
+                Ok::<_, String>((join_notes([note, write_note, finished]), staged_raw.renames))
             })();
             match saved {
-                Ok(note) => {
+                Ok((note, raw_renames)) => {
                     // What the project file is now: the next save checks nobody else saved since.
                     let stamp = scancraft_io::project::project_file_stamp(&target);
                     if let Some(Ok(mut s)) = seen.as_ref().map(|s| s.lock()) {
                         *s = stamp;
                     }
-                    JobResult::Saved { message: format!("Saved {passes} to {}{set_aside}{}", target.display(), note.unwrap_or_default()), path: target, name, store: lock.map(|l| Store::folder(l, stamp)) }
+                    JobResult::Saved { message: format!("Saved {passes} to {}{set_aside}{}", target.display(), note.unwrap_or_default()), path: target, name, store: lock.map(|l| Store::folder(l, stamp)), raw_renames }
                 }
                 Err(e) => JobResult::Failed(format!("Could not save the project: {e}{set_aside}")),
             }
@@ -3633,36 +3733,58 @@ impl ScanCraftApp {
                 drop(copy);
                 match read {
                     Ok((name, passes)) if passes.is_empty() => JobResult::Failed(format!("{name} holds no passes")),
-                    Ok((name, passes)) => JobResult::AddedProject { name, passes },
+                    Ok((name, passes)) => JobResult::AddedProject { name, passes, notice: None },
                     Err(e) => JobResult::Failed(e),
                 }
             });
             return;
         }
-        if let Err(e) = scancraft_io::project::locate(&dir) {
-            self.say(Tone::Error, e.to_string());
-            return;
-        }
+        // The project root first (finding 3): the dialog gives a folder, its .scancraft file or an
+        // older project.json — the lock, the settle and the read all work on the folder, so a
+        // partly swapped project is never imported as a mix whatever form was picked.
+        let root = match scancraft_io::project::project_root(&dir) {
+            Ok(r) => r,
+            Err(e) => {
+                self.say(Tone::Error, e.to_string());
+                return;
+            }
+        };
         self.spawn_undoable(&format!("Adding {label}"), &format!("Add Project {label}"), move || {
             // Like Open (F13): an interrupted save is settled under the project's lock before
             // anything is read, so a partly swapped folder is never imported as a mix. A folder
             // another program is saving refuses with one plain sentence; one open in another tab
             // of this app is read as it is (that tab settles under its own lock before writing).
-            let lock = match scancraft_io::lock::LockFile::lock_project(&dir) {
+            // A read-only place takes no lock (finding 4): the save folders are only inspected,
+            // which writes nothing, and a mix refuses instead of being imported.
+            let mut notice: Option<String> = None;
+            let lock = match scancraft_io::lock::LockFile::lock_project(&root) {
                 Ok(l) => Some(l),
                 Err(scancraft_io::IoError::Locked { owner: Some(o), .. }) if o.is_this_process() => None,
+                Err(scancraft_io::IoError::Io(e)) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                    match scancraft_io::fsutil::inspect_save_folders_read_only(&root) {
+                        scancraft_io::fsutil::ReadOnlySave::Open => None,
+                        scancraft_io::fsutil::ReadOnlySave::OpenWithNotice(n) => {
+                            notice = Some(n);
+                            None
+                        }
+                        scancraft_io::fsutil::ReadOnlySave::Refuse(m) => {
+                            return JobResult::Failed(format!("Could not add the project: {m}"));
+                        }
+                    }
+                }
                 Err(e) => return JobResult::Failed(format!("Could not add the project: {e}")),
             };
             if lock.is_some() {
-                if let Err(e) = recover_save(&dir) {
-                    return JobResult::Failed(e);
+                match recover_save(&root) {
+                    Ok(n) => notice = join_notice(notice, n),
+                    Err(e) => return JobResult::Failed(e),
                 }
             }
-            let read = crate::imports::read_project(&dir);
+            let read = crate::imports::read_project(&root);
             drop(lock);
             match read {
                 Ok((name, passes)) if passes.is_empty() => JobResult::Failed(format!("{name} holds no passes")),
-                Ok((name, passes)) => JobResult::AddedProject { name, passes },
+                Ok((name, passes)) => JobResult::AddedProject { name, passes, notice },
                 Err(e) => JobResult::Failed(e),
             }
         });
@@ -3753,7 +3875,7 @@ impl ScanCraftApp {
         }
     }
 
-    pub(super) fn install_added(&mut self, project: String, mut passes: Vec<LoadedPass>) {
+    pub(super) fn install_added(&mut self, project: String, mut passes: Vec<LoadedPass>, notice: Option<String>) {
         let taken: Vec<String> = self.passes.iter().map(|p| p.name.clone()).collect();
         self.next_pass_id = crate::imports::remap(&mut passes, self.next_pass_id, &taken, &project, &|id| self.pass_folder_taken(id));
         let added: Vec<ScanPass> = passes
@@ -3765,7 +3887,11 @@ impl ScanCraftApp {
             })
             .collect();
         let n = self.append_passes(added);
-        self.say(Tone::Success, format!("Added {n} pass{} from {project}, unaligned. Next: clean them, then Align All", if n == 1 { "" } else { "es" }));
+        let message = format!("Added {n} pass{} from {project}, unaligned. Next: clean them, then Align All", if n == 1 { "" } else { "es" });
+        match notice {
+            Some(notice) => self.say(Tone::Warning, format!("{message} · {notice}")),
+            None => self.say(Tone::Success, message),
+        }
     }
 
     /// Multiplies an imported pass's coordinates by `factor` (e.g. metres to mm; undoable). An

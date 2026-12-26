@@ -1212,3 +1212,156 @@ fn save_again_after_a_save_killed_while_writing_works() {
     assert_user_files_intact(&snap, "the save after the killed write");
     let _ = std::fs::remove_dir_all(&root);
 }
+
+// ------------------------------------------------------- Review findings 3, 4, 6, 7h (run 4)
+// Finding 3: Add Project with the project FILE path settled nothing (recover_save got the file,
+// not the folder) and imported a half-swapped mix. Finding 4: the lock it takes refused a
+// read-only folder. Finding 6: a failed first save left the staged raw recordings in the target.
+// Finding 7h: no test failed when "no save while a recorder is active" was switched off.
+
+/// A unsaved tab with one pass and its raw recording still in the staging folder (as
+/// `unsaved_with_recording` in the audit tests builds it).
+fn unsaved_tab_with_staged_recording(dir: &Path) -> ScanCraftApp {
+    let mut app = app();
+    app.prefs.work_root = Some(dir.join("work"));
+    add_fixed_pass(&mut app, 1, table_and_block(), Transform::default());
+    let staging = dir.join("work/captures/1-1");
+    std::fs::create_dir_all(staging.join("pass-1")).unwrap();
+    std::fs::write(staging.join("pass-1/raw.bin"), b"the only recording").unwrap();
+    app.project.staging = Some(staging);
+    app
+}
+
+/// Finding 3: Add Project… with the project file (not the folder) settles an interrupted save
+/// under the project's lock before it reads, exactly like Open — a half-swapped folder is never
+/// imported as a mix, whatever form the dialog returned.
+#[test]
+fn f3_add_project_with_the_project_file_settles_the_interrupted_save() {
+    let root = temp_dir("f3-add-project-file");
+    let refs = build_refs(&root, "overwrite");
+    let target = root.join("case/Part");
+    app_style_save(&target, &base_project("overwrite"), None).expect("the old state saves");
+    // A crashed save of the new version, then a crash mid-swap: one pass file is in place (its
+    // old copy aside in the save folder), the rest is still old.
+    let staged: Vec<(&str, &[u8])> = refs.b.iter().map(|(rel, bytes)| (rel.as_str(), bytes.as_slice())).collect();
+    let folder = scancraft_io::fsutil::save::interrupted_save_for_test(&target, "Part.scancraft", &staged, &[]);
+    let swapped = refs
+        .b
+        .iter()
+        .map(|(rel, _)| rel.as_str())
+        .find(|rel| rel.starts_with("pass-1/") && target.join(rel).is_file())
+        .expect("a pass file of the new version");
+    let oldcopy = folder.join("old").join(swapped);
+    std::fs::create_dir_all(oldcopy.parent().unwrap()).unwrap();
+    std::fs::rename(target.join(swapped), &oldcopy).unwrap();
+    std::fs::rename(folder.join(swapped), target.join(swapped)).unwrap();
+    // Add Project… with the FILE the dialog returned, not the folder.
+    let mut app = app();
+    app.add_project(target.join("Part.scancraft"));
+    finish_job(&mut app);
+    assert!(!app.status.contains("Could not add"), "{}", app.status);
+    assert_eq!(app.passes.len(), refs.b_passes, "the settled project is imported: {}", app.status);
+    // The settle finished the save: the folder is the new version wholly, and no save folder
+    // is left (on the unfixed code the record stayed and the mix was imported).
+    let after: Vec<(String, Vec<u8>)> = snapshot(&target).into_iter().filter(|(rel, _)| rel != ".scancraft.lock").collect();
+    assert_eq!(after, refs.b, "the imported project is one whole version, not a mix");
+    assert!(!scancraft_io::fsutil::save_record_may_exist(&target), "the interrupted save was settled");
+    app.shutdown();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Finding 4: Add Project… reads a read-only folder. The lock cannot be created there, so the
+/// save folders are only inspected (which writes nothing) instead of refusing the add.
+#[test]
+fn f4_add_project_reads_a_read_only_folder() {
+    let root = temp_dir("f4-add-readonly");
+    let refs = build_refs(&root, "overwrite");
+    let target = root.join("case/Part");
+    app_style_save(&target, &base_project("overwrite"), None).expect("the old state saves");
+    let mut perms = std::fs::metadata(&target).unwrap().permissions();
+    perms.set_readonly(true);
+    std::fs::set_permissions(&target, perms).unwrap();
+    let mut app = app();
+    app.add_project(target.clone());
+    finish_job(&mut app);
+    let mut perms = std::fs::metadata(&target).unwrap().permissions();
+    perms.set_readonly(false);
+    std::fs::set_permissions(&target, perms).unwrap();
+    assert!(!app.status.contains("Could not add"), "a read-only folder is added, not refused: {}", app.status);
+    assert_eq!(app.passes.len(), refs.a_passes, "the read-only project is imported: {}", app.status);
+    app.shutdown();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Finding 6: a first save that fails after the raw recordings were staged leaves none of them
+/// in the target — the originals stay in staging, and the next save works. (On the unfixed code
+/// the staged copy stayed and the retry asked about "the data of another project".)
+#[test]
+fn f6_a_failed_first_save_leaves_no_raw_recording_in_the_target() {
+    let dir = temp_dir("f6-failed-first-save");
+    let mut app = unsaved_tab_with_staged_recording(&dir);
+    let target = dir.join("Part");
+    std::fs::create_dir_all(&target).unwrap();
+    // The project file cannot be put in place: a directory sits where it goes, so the write
+    // fails after the raw recording was staged.
+    std::fs::create_dir_all(target.join("Part.scancraft")).unwrap();
+    app.save_project(target.clone());
+    finish_job(&mut app);
+    assert!(app.status.contains("Could not save"), "{}", app.status);
+    assert!(!target.join("pass-1/raw.bin").exists(), "the staged recording is removed again: {}", app.status);
+    let left: Vec<String> = std::fs::read_dir(&target).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+    assert!(
+        left.iter().all(|n| n == "Part.scancraft" || n == ".scancraft.lock" || target.join(n).is_dir()),
+        "no files of the save are left (empty folders are harmless): {left:?}"
+    );
+    // The original is still in staging, and the next save (the obstacle gone) works.
+    let staged = app.project.staging.clone().unwrap().join("pass-1/raw.bin");
+    assert_eq!(std::fs::read(&staged).ok().as_deref(), Some(b"the only recording".as_slice()), "the original stays in staging");
+    std::fs::remove_dir_all(target.join("Part.scancraft")).unwrap();
+    app.save_project(target.clone());
+    finish_job(&mut app);
+    assert!(app.status.starts_with("Saved"), "the next save works: {}", app.status);
+    assert_eq!(std::fs::read(target.join("pass-1/raw.bin")).unwrap(), b"the only recording");
+    app.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Finding 7h: a save refuses while a recorder of the pass is still active — the capture files
+/// are still being written. Switching the refusal off lets the save run over the active capture.
+#[test]
+fn f7h_a_save_refuses_while_a_recorder_is_still_active() {
+    let dir = temp_dir("f7h-recorder-active");
+    let mut app = unsaved_tab_with_staged_recording(&dir);
+    // The pass's capture record holds a live recording whose writer has not finished: a
+    // RawRecorder on a file of its own (not the staged one) holds the stats unfinished.
+    let capture = crate::capture::CaptureLog::shared();
+    let stats = scancraft_driver::recording::RecordStats::new();
+    {
+        let mut log = capture.lock().unwrap();
+        log.live.push(crate::capture::LiveRecording { segment: 0, main: stats.clone(), rgb: scancraft_driver::recording::RecordStats::new(), main_on: true, rgb_on: false });
+    }
+    app.passes[0].meta.capture = Some(capture);
+    let elsewhere = dir.join("elsewhere/raw.bin");
+    let recorder = scancraft_driver::recording::RawRecorder::open_with(
+        &elsewhere,
+        false,
+        stats.clone(),
+        1 << 20,
+        scancraft_driver::recording::RecorderOptions { compress: false, threads: 1 },
+    )
+    .unwrap();
+    assert!(!app.capture_files_final(std::time::Duration::from_millis(100)), "the active recorder is seen");
+    let target = dir.join("Part");
+    app.save_project(target.clone());
+    finish_job(&mut app);
+    assert!(app.status.contains("still being written"), "the save refuses while the recorder runs: {}", app.status);
+    assert!(!target.join("pass-1/raw.bin").exists(), "nothing was published: {}", app.status);
+    // The recorder ends: the next save works.
+    drop(recorder);
+    assert!(scancraft_driver::recording::wait_finished(&[stats], std::time::Duration::from_secs(5)));
+    app.save_project(target.clone());
+    finish_job(&mut app);
+    assert!(app.status.starts_with("Saved"), "the save works once the capture has stopped: {}", app.status);
+    app.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}

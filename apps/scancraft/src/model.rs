@@ -949,15 +949,17 @@ pub enum JobResult {
     },
     Merged { cloud: PointCloud, passes: Vec<u32>, message: String },
     /// `store`: the project's new place on disk (it moved to another folder or bundle), `None`
-    /// when it was saved where it already was.
-    Saved { path: std::path::PathBuf, name: String, message: String, store: Option<crate::storage::Store> },
+    /// when it was saved where it already was. `raw_renames`: raw recordings that took a free
+    /// name while staging (rule 8) — the open tab's pass fields are pointed at them, so the
+    /// next save names the same files.
+    Saved { path: std::path::PathBuf, name: String, message: String, store: Option<crate::storage::Store>, raw_renames: Vec<crate::app::project_ops::RawRename> },
     Opened(Box<OpenedProject>),
     /// A scan file read as a new pass.
     Imported(Box<crate::imports::ImportedScan>),
     /// Track Again: a recorded pass computed again, to compare before anything changes.
     TrackedAgain(crate::app::TrackAgainDone),
     /// The passes of another project (ids still those of that project).
-    AddedProject { name: String, passes: Vec<crate::project::LoadedPass> },
+    AddedProject { name: String, passes: Vec<crate::project::LoadedPass>, notice: Option<String> },
 }
 
 /// A project read from disk with its trackers rebuilt.

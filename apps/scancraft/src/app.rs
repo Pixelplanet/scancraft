@@ -6133,7 +6133,17 @@ impl ScanCraftApp {
                     self.selection = Some(Node::Merged);
                     self.say(Tone::Success, message);
                 }
-                JobResult::Saved { path, name, message, store } => {
+                JobResult::Saved { path, name, message, store, raw_renames } => {
+                    // Raw recordings that took a free name while staging (rule 8): the open
+                    // tab's pass fields point at the new names too, so the next save names the
+                    // same files (the capture records were pointed at them by the save itself).
+                    for r in &raw_renames {
+                        for p in &mut self.passes {
+                            if p.id == r.pass {
+                                crate::app::project_ops::apply_raw_rename_to_meta(&mut p.meta, r);
+                            }
+                        }
+                    }
                     // Saved somewhere else: the tab moves there; the old place is let go (a
                     // bundle's old working folder removed).
                     if let Some(store) = store {
@@ -6221,7 +6231,7 @@ impl ScanCraftApp {
                 JobResult::TrackedAgain(done) => self.tracked_again(done),
                 JobResult::Opened(opened) => self.install_project(*opened),
                 JobResult::Imported(scan) => self.install_imported(*scan),
-                JobResult::AddedProject { name, passes } => self.install_added(name, passes),
+                JobResult::AddedProject { name, passes, notice } => self.install_added(name, passes, notice),
                 JobResult::Exported(message) => self.say(Tone::Success, message),
                 JobResult::Failed(message) => {
                     // A failed save must not close the tab it was for, nor quit, nor stay
