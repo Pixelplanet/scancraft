@@ -831,6 +831,41 @@ fn a_repeating_print_fuses_nothing_wrong() {
     }
 }
 
+/// A false one-frame repeat mark must not poison an ordinary stop-and-go pass for the rest of
+/// the session. On the base revision these 12 frames fuse 1, 2, 5, 6 and 7 and lose only frame
+/// 3. The synthetic axis-turn starts of `ColorTracker::two_places` set a false mark at frame 4;
+/// the current code then fuses only 2 frames and loses the rest. The mark may come only from
+/// evidence in one frame at two measured places, never from a pose an axis start manufactured.
+#[test]
+fn a_false_repeat_mark_does_not_poison_a_stop_and_go_pass() {
+    let mut spec = scene_named("H_9.2_350_0.33_7.8_60_0.5_2+clutter=0", Some(12));
+    spec.joint.fit_weight = 3.0;
+    let run = run_scene(&spec, &joint());
+    let v = verdicts(&run);
+    println!("H_9.2 stop-and-go: {v:?}");
+    assert_eq!((v.fused_wrong, v.tracked_wrong), (0, 0), "{v:?}");
+    assert!(
+        v.lost <= 1 && v.fused >= 5,
+        "the frames that are right on the base revision must stay right (5 fused, at most 1 lost): {v:?}"
+    );
+}
+
+/// Run 2: removing the synthetic axis starts must not remove the true repeat protection with
+/// them. With the keyframe self-test's lasting mark still waiting for later matches, this scene
+/// showed one frame 24 mm off (none fused). Setting the mark from the self-test when the keyframe
+/// is stored keeps the base revision's 7 right fused frames, at most 19 lost and no wrong pose.
+#[test]
+fn a_keyframe_self_test_marks_a_covered_repeat_at_once() {
+    let name = "H_5_230_0.5_9_40_0.3_0+repeat=3+covered=8-9";
+    let mut spec = scene_named(name, Some(30));
+    spec.joint.fit_weight = 3.0;
+    let run = run_scene(&spec, &joint());
+    let v = verdicts(&run);
+    println!("{name}: {v:?}");
+    assert_eq!((v.fused_wrong, v.tracked_wrong), (0, 0), "{v:?}");
+    assert!(v.lost <= 19 && v.fused >= 7, "the frames that are right on the base revision must stay right: {v:?}");
+}
+
 /// Review finding 1 / brief point 1: a covered print that repeats itself must never be fused one
 /// repeat off. On the committed code (before the point-1 fix: the repeat mark only from one
 /// frame's evidence, and while a turntable pass is lost a pose decided only as a turn about the

@@ -312,9 +312,7 @@ const REPEAT_MM: f32 = 5.0;
 /// the pose that was found for the one-frame two-place test ([`ColorTracker::two_places`]); true
 /// repeats measured 0.63-0.82, a false one 0.49.
 const REPEAT_FOUND_SHARE: f32 = 0.6;
-/// Turns of the found pose about the object's axis, mm, that [`ColorTracker::two_places`] tries
-/// as the other place, and how many of the matches there have to agree.
-const REPEAT_NEAR_MM: [f32; 5] = [0.0, 6.0, -6.0, 12.0, -12.0];
+/// How many moved matches must agree at each of the two measured places.
 const REPEAT_LEAST: usize = 20;
 const REPEAT_SHARE: f32 = 0.38;
 
@@ -740,21 +738,15 @@ impl ColorTracker {
             // one-frame test, never a setter by itself.
             let found = self.moving.or(pose);
             let led = self.led.take();
-            if self.repeat_seen.is_none() && found.is_some() {
-                // (What the keyframes matched in one frame after the loss show holds for the ones after it, whichever
-                // keyframes those match.)
-                self.repeat_seen = self.repeat_mm();
-            }
-            // Build point 2 of the colour-s2 frame-time brief, kept: direct evidence in ONE
-            // frame — the moved matches support two poses at least REPEAT_MM apart
-            // ([`Self::two_places`]). The test runs when the history asks for it (the led pose
-            // is set: where the motion before a loss puts the frame) and while the mark is set.
-            // The mark-drop of build point 2 is switched off again (measured as a variant
-            // comparison on the true repeating prints: with the drop kept the scenes still fused
-            // wrong, with it off they fuse 0 wrong, identical to before point 2); once set, the
-            // mark stays for the session.
-            let asked = led.is_some() || self.repeat_seen.is_some();
-            if let (Some(found), true) = (found, asked) {
+            // The keyframe self-test sets the lasting mark when the keyframe is stored
+            // ([`Self::store_spaced`]); matches in a later frame may use that evidence for this
+            // frame, but must not set a session mark across frames. Direct evidence in ONE frame:
+            // the moved matches support the found pose and the measured led pose at least
+            // REPEAT_MM apart ([`Self::two_places`]). Synthetic turns about an axis are not a
+            // second measured place: on ordinary scenes they manufactured false session marks
+            // (up to 0.964 support), which lost otherwise good passes. With no led pose there is
+            // no two-place test to run. Once set, the mark stays for the session.
+            if let Some(found) = found.filter(|_| led.is_some()) {
                 match self.two_places(&obs, &camera, &best, &found, led.as_ref(), require_depth) {
                     Some(mm) => {
                         self.repeat_seen = Some(self.repeat_seen.map_or(mm, |old: f32| old.min(mm)));
@@ -794,9 +786,9 @@ impl ColorTracker {
     /// over half of them at the pose that was found (`REPEAT_FOUND_SHARE`; true repeats measured
     /// 0.63-0.82, a false one 0.49), and at least `REPEAT_LEAST` and `REPEAT_SHARE` of them at
     /// the other place. `best` is the frame's per-feature match table (as `estimate_masked`
-    /// builds it). The other places tried are the led pose (where the motion before a loss puts
-    /// the frame) when it is far enough, and turns of the found pose about the object's axis by
-    /// the `REPEAT_NEAR_MM` steps (the turn may have been faster or slower than the motion led).
+    /// builds it). The only other place tried is the led pose (where the motion before a loss
+    /// puts the frame) when it is far enough. Both places are measured; a turn manufactured from
+    /// an axis is only a start for a pose search, never evidence that the print repeats.
     /// Returns the distance of the two places, mm.
     fn two_places(&self, obs: &Observation, camera: &ColorCamera, best: &[Option<(u32, usize, usize)>], found: &Transform, led: Option<&Transform>, require_depth: bool) -> Option<f32> {
         let points: Vec<Vec3> = obs.points.iter().flatten().copied().collect();
@@ -814,32 +806,9 @@ impl ColorTracker {
         if at_found < REPEAT_LEAST || (at_found as f32) < REPEAT_FOUND_SHARE * moved.len() as f32 {
             return None;
         }
-        // Candidate other places: the led pose, turns of the found pose about the axis, and the
-        // keyframe self-test's repeat step ([`repeat_distance`]) composed to both sides of the
-        // found pose: a print that repeats itself fits a pose one repeat away just as well, and
-        // that step can be far more than the small axis turns reach.
-        let mut starts: Vec<Transform> = Vec::new();
-        if let Some(led) = led.filter(|led| apart(led) >= REPEAT_MM) {
-            starts.push(*led);
-        }
-        if let Some((axis, at)) = self.turn_axis() {
-            let arm = mean(&|p| axis.cross(found.transform_point3(p) - at).length());
-            for &mm in REPEAT_NEAR_MM.iter().filter(|&&mm| mm != 0.0) {
-                let turn = Quat::from_axis_angle(axis, mm / arm.max(10.0));
-                starts.push(Transform::from_rotation_translation(turn * found.rotation, at + turn * (found.translation - at)));
-            }
-        }
-        for step in self.keyframes.iter().filter_map(|k| k.repeat_mm) {
-            // The self-test's step is a chord length, mm: as a turn about the axis it is
-            // mm / arm, to both sides of the found pose.
-            if let Some((axis, at)) = self.turn_axis() {
-                let arm = mean(&|p| axis.cross(found.transform_point3(p) - at).length()).max(10.0);
-                for side in [1.0, -1.0] {
-                    let turn = Quat::from_axis_angle(axis, side * step / arm);
-                    starts.push(Transform::from_rotation_translation(turn * found.rotation, at + turn * (found.translation - at)));
-                }
-            }
-        }
+        // The one other measured place. The keyframe self-test ([`repeat_distance`]) is independent
+        // evidence and needs no pose manufactured here.
+        let starts: Vec<Transform> = led.filter(|led| apart(led) >= REPEAT_MM).copied().into_iter().collect();
         let tol = self.config.inlier_px / camera.intrinsics.fx;
         for start in starts {
             if apart(&start) < REPEAT_MM {
@@ -880,21 +849,6 @@ impl ColorTracker {
             }
         }
         None
-    }
-
-    /// The axis (direction and a point on it) the object has turned about, from the two keyframes furthest apart.
-    fn turn_axis(&self) -> Option<(Vec3, Vec3)> {
-        let newest = self.keyframes.back()?.pose;
-        let turned = |k: &&TrackKeyframe| k.pose.rotation.angle_between(newest.rotation);
-        let from = self.keyframes.iter().max_by(|a, b| turned(a).total_cmp(&turned(b))).filter(|k| turned(k) >= 3f32.to_radians())?.pose;
-        let mut turn = newest.rotation * from.rotation.inverse();
-        if turn.w < 0.0 {
-            turn = -turn;
-        }
-        let (axis, angle) = turn.to_axis_angle();
-        let shift = newest.translation - turn * from.translation;
-        let shift = shift - axis * axis.dot(shift);
-        Some((axis, 0.5 * (shift + axis.cross(shift) / (0.5 * angle).tan())))
     }
 
     fn solve(&mut self, corrs: &[Corr], camera: &ColorCamera, predicted: &Transform, stats: &mut ColorTrackStats) -> Option<Transform> {
@@ -1137,6 +1091,14 @@ impl ColorTracker {
         }
         let forced = low_inliers && !self.keyframes.is_empty() && !far_from_all;
         let repeat_mm = if self.config.refine_matches { repeat_distance(&features, &world) } else { None };
+        // Review findings 1-2 (brief point 1a): this self-test looks at ONE frame only. Set the
+        // session mark here, when that evidence exists, rather than from later frames' matches
+        // (which also say where a hand push or a stall led). On the 57-scene repeat regression
+        // set the self-test fired only on the genuinely repeating prints; waiting for later
+        // matches left H_5 repeat=3 covered=8-9 one frame shown one repeat off.
+        if let Some(mm) = repeat_mm {
+            self.repeat_seen = Some(self.repeat_seen.map_or(mm, |old: f32| old.min(mm)));
+        }
         self.keyframes.push_back(TrackKeyframe { id: self.next_keyframe_id, pose: q, features, world, image: obs.image, repeat_mm });
         self.next_keyframe_id += 1;
         while self.keyframes.len() > self.config.max_keyframes {
