@@ -19,7 +19,9 @@
 # one at a time (the scancraft-driver-revopoint programs and the app share a lock file
 # in the temp folder, so they must never run side by side); a program that does not
 # compile, crashes or is killed counts as failed; the real exit code is read directly
-# (output goes to a file, never through a pipe).
+# (output goes to a file, never through a pipe). An expected test that never reports
+# counts as NOT RUN and fails the run — but the names --skip discovery filters out are
+# not expected (they can never report), so they are neither run nor counted.
 #
 # Works in Git Bash on Windows and in Linux: bash + awk + date + python3 (the same
 # Python tools/eval needs). Keep this file LF (see .gitattributes); quote paths.
@@ -218,7 +220,10 @@ fi
 : > "$tmp/rectable.txt"
 
 record() { # gid passed failed notrun seconds failednames notrunnames
-    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "$4" "$5" "$6" "$7" >> "$tmp/rectable.txt"
+    # "-" stands for an empty name list: the summary reads this file with IFS=tab, and
+    # bash collapses consecutive IFS whitespace, so an empty field would shift the notrun
+    # names one column left and the summary would print them under FAILED:.
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "$4" "$5" "${6:--}" "${7:--}" >> "$tmp/rectable.txt"
 }
 
 # ---------------------------------------------------------------- script self-tests
@@ -299,6 +304,11 @@ run_one_program() { # gid pkg target mode
             > "$tmp/all-$pkg-$target.txt"
         comm -23 "$tmp/all-$pkg-$target.txt" <(sort -u "$tmp/listign-$pkg-$target.txt") > "$expfile"
     fi
+    # The run command always passes --skip discovery (standing rule), so those names can
+    # never report: they are not expected. Without this every run would count them NOT RUN
+    # and fail — a whole-program run could never exit 0.
+    grep -v "discovery" "$expfile" > "$expfile.run" || true
+    mv "$expfile.run" "$expfile"
 
     start=$(now)
     rc=0
@@ -441,8 +451,8 @@ while IFS=$'\t' read -r tag gid name expected estimated reason; do
         [ "$rg" = "$gid" ] || continue
         p=$((p + rp)); f=$((f + rf)); n=$((n + rn))
         s=$(awk -v a="$s" -v b="$rs" 'BEGIN {printf "%.1f", a + b}')
-        [ -n "$rfn" ] && fnames="$fnames $rfn"
-        [ -n "$rnn" ] && nnames="$nnames $rnn"
+        [ -n "$rfn" ] && [ "$rfn" != "-" ] && fnames="$fnames $rfn"
+        [ -n "$rnn" ] && [ "$rnn" != "-" ] && nnames="$nnames $rnn"
     done < "$tmp/rectable.txt"
     total_p=$((total_p + p)); total_f=$((total_f + f)); total_n=$((total_n + n))
     total_s=$(awk -v a="$total_s" -v b="$s" 'BEGIN {printf "%.1f", a + b}')
