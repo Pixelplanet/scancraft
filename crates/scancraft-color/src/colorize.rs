@@ -208,6 +208,7 @@ mod tests {
             sensor_pose,
             sharpness: 1.0,
             depth_frame_index: 0,
+            tracking_points: Vec::new(),
         };
         // Scanner frame: +Y forward. A wall at y = 300 facing the camera; one point hidden behind
         // a nearer one on the same ray.

@@ -619,7 +619,7 @@ pub async fn scan_worker(
     capture: Option<(crate::capture::SharedCapture, usize)>,
     markers: MarkerPlan,
 ) -> WorkerEndReason {
-    scan_worker_in(frames, ui, config, scan_config, tracker, paused, live_ai, capture, None, markers).await
+    scan_worker_in(frames, ui, config, scan_config, tracker, paused, live_ai, capture, None, Vec::new(), markers).await
 }
 
 /// [`scan_worker`] for a pass whose model was begun earlier (Continue Pass, a reopened project):
@@ -636,6 +636,9 @@ pub async fn scan_worker_in(
     live_ai: Arc<LiveAiState>,
     capture: Option<(crate::capture::SharedCapture, usize)>,
     model_basis: Option<TrackBasis>,
+    // Saved RGB keyframes of a continued pass opened from disk. Empty for a new pass or when
+    // the live session can hand its richer typed state over directly (review finding 7).
+    stored_rgb_keyframes: Vec<scancraft_color::RgbKeyframe>,
     markers: MarkerPlan,
 ) -> WorkerEndReason {
     let mut frames = frames.into();
@@ -709,11 +712,13 @@ pub async fn scan_worker_in(
         // restore changed today's tracking for nothing (measured on H_8_330_0.4_8_40_0.2_0
         // cont=20-5: 8 fused / 7 wrong with the restore, 4 / 3 without).
         if t.is_locating() && pipeline.joint_acts_on_pass() {
-            pipeline.restore_colour_keyframes(&mut t);
-            // Review finding 7 (brief point 5): a pass opened from disk hands over its stored
-            // colour keyframes this way; the estimator takes them only when the first colour
-            // picture's camera and size still match theirs.
-            pipeline.restore_stored_colour_keyframes(&mut t);
+            let live = pipeline.restore_colour_keyframes(&mut t);
+            // Review finding 7 (brief point 5): a pass opened from disk falls back to its saved
+            // RGB keyframes only when no live session exists. The estimator validates every
+            // entry's camera, calibration and picture size against the first new picture.
+            if !live {
+                pipeline.restore_stored_colour_keyframes(stored_rgb_keyframes);
+            }
         }
         if let Some((c, seg)) = capture.as_ref() {
             if let Some(s) = c.lock().ok().as_mut().and_then(|l| l.record.captures.get_mut(*seg)) {

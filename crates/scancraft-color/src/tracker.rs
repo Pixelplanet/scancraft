@@ -14,6 +14,7 @@
 
 use crate::features::{detect, hamming, match_features, Feature, FeatureConfig};
 use crate::image_ops::{align_patch, blur3, downsample2, to_gray, Gray};
+use crate::keyframe::RgbKeyframe;
 use crate::registration::DepthInColor;
 use glam::{Quat, Vec2, Vec3};
 use scancraft_core::{ColorCamera, ColorFrame, DepthMap, Transform};
@@ -304,6 +305,16 @@ pub struct TrackKeyframeData {
     pub repeat_mm: Option<f32>,
 }
 
+/// The colour state one live session hands to the next on Continue Pass. One typed value avoids
+/// the old opaque payload's wrong-type downcast consuming the other kind of handover. Only the
+/// keyframes and the one-frame repeat mark cross the session boundary: led pose, joint motion,
+/// axis and turning-rate history are deliberately rebuilt from new measurements.
+#[derive(Debug, Clone, Default)]
+pub struct ColourSessionData {
+    pub keyframes: Vec<TrackKeyframeData>,
+    pub repeat_seen: Option<f32>,
+}
+
 /// Two poses this far apart (mm, mean over the features) that the print fits equally well are two of its
 /// repeats, not one pose measured twice.
 const REPEAT_MM: f32 = 5.0;
@@ -324,6 +335,9 @@ pub struct ColorTracker {
     /// (stage S3; kept whether or not the estimate found a pose - brief item 1).
     last_corrs: Vec<Corr>,
     last_camera: Option<ColorCamera>,
+    /// The last observation's feature pixels (full resolution) and sensor points, for the RGB
+    /// recorder's optional disk-Continue handover. Cleared by every new estimate.
+    last_tracking_points: Vec<(Vec2, Vec3)>,
     /// See [`scancraft_slam::ColourConstraints::moving`].
     moving: Option<Transform>,
     /// See [`set_foreseen`](Self::set_foreseen).
@@ -412,6 +426,21 @@ pub struct StoredColourKeyframe {
     pub height: u32,
 }
 
+impl StoredColourKeyframe {
+    /// The disk handover of one saved RGB keyframe. Ordinary recordings and old manifests have
+    /// no tracking points and hand over nothing; no geometry is invented from the merged cloud.
+    pub fn from_rgb(kf: &RgbKeyframe) -> Option<Self> {
+        (!kf.tracking_points.is_empty()).then(|| Self {
+            jpeg: kf.jpeg.as_ref().clone(),
+            sensor_pose: kf.sensor_pose,
+            points: kf.tracking_points.clone(),
+            camera: kf.camera.as_ref().clone(),
+            width: kf.width,
+            height: kf.height,
+        })
+    }
+}
+
 impl ColorTracker {
     pub fn new(config: ColorTrackerConfig) -> Self {
         Self {
@@ -420,6 +449,7 @@ impl ColorTracker {
             next_keyframe_id: 0,
             last_corrs: Vec::new(),
             last_camera: None,
+            last_tracking_points: Vec::new(),
             moving: None,
             foreseen: None,
             bridge: None,
@@ -443,6 +473,27 @@ impl ColorTracker {
         self.keyframes.len()
     }
 
+    /// The typed live-session handover (Continue Pass, review findings 6-7). The repeat mark is
+    /// part of the session: without it a restored print can lock one repeat off.
+    pub fn export_session(&self) -> ColourSessionData {
+        ColourSessionData { keyframes: self.export_keyframes(), repeat_seen: self.repeat_seen }
+    }
+
+    /// Restores [`Self::export_session`]. No led pose, motion, axis or rate history is restored.
+    /// An existing mark is combined by minimum: restoring into a non-empty tracker must never
+    /// weaken its repeat protection.
+    pub fn restore_session(&mut self, data: ColourSessionData) {
+        if let Some(mm) = data.repeat_seen {
+            self.repeat_seen = Some(self.repeat_seen.map_or(mm, |old: f32| old.min(mm)));
+        }
+        self.restore_keyframes(data.keyframes);
+    }
+
+    /// Feature pixels and sensor points of the last estimate, for the RGB disk handover.
+    pub fn tracking_points(&self) -> Vec<(Vec2, Vec3)> {
+        self.last_tracking_points.clone()
+    }
+
     /// The tracking keyframes, for handing them to the next session's tracker (Continue Pass,
     /// build point 4 of the colour-s2 frame-time brief): the worker of a continued session
     /// builds a new pipeline, and without its keyframes colour cannot confirm the lock.
@@ -460,26 +511,31 @@ impl ColorTracker {
     pub fn restore_keyframes(&mut self, data: Vec<TrackKeyframeData>) {
         let skip = data.len().saturating_sub(self.config.max_keyframes);
         for d in data.into_iter().skip(skip) {
+            // The self-test was evidence inside the keyframe's own ONE frame, live or rebuilt
+            // from disk; restoring it must not lose that mark (review findings 1-2 and 7).
+            if let Some(mm) = d.repeat_mm {
+                self.repeat_seen = Some(self.repeat_seen.map_or(mm, |old: f32| old.min(mm)));
+            }
             self.keyframes.push_back(TrackKeyframe { id: self.next_keyframe_id, pose: d.pose, features: d.features, world: d.world, image: d.image, repeat_mm: d.repeat_mm });
             self.next_keyframe_id += 1;
         }
     }
 
-    /// Builds a tracking keyframe's features with their world points from a stored colour
-    /// picture and the stored frame's points (a pass opened from disk, build point 4 of the
-    /// colour-s2 frame-time brief): the picture is decoded, features are detected in it and
-    /// each is given the 3D point of the stored frame it lands on. `sensor_pose` is the pose
-    /// the stored frame was fused at; `points` are (pixel in the full-resolution picture, point
-    /// in the sensor frame of that pose). Returns `None` when the picture decodes to fewer than
-    /// `min_inliers` features with points.
-    pub fn keyframe_from_stored(
-        &self,
-        jpeg: &[u8],
-        sensor_pose: &Transform,
-        points: &[(Vec2, Vec3)],
-        min_inliers: usize,
-    ) -> Option<TrackKeyframeData> {
-        let img = crate::image_ops::decode_jpeg(jpeg)?;
+    /// Builds a tracking keyframe from a stored colour picture and its own feature-point pairs
+    /// (a pass opened from disk, review finding 7). The stored camera, calibration and picture
+    /// size must equal the incoming `camera` (already scaled to its picture), and the decoded
+    /// JPEG's real size must equal the stored size. Features are detected in the picture and
+    /// each is given the nearest stored sensor point, carried into the world by the pose the
+    /// stored frame was fused at. Returns `None` on any mismatch or when fewer than `min_inliers`
+    /// features have points. The one-frame repeat self-test is run again on the rebuilt keyframe.
+    pub fn keyframe_from_stored(&self, stored: &StoredColourKeyframe, camera: &ColorCamera, min_inliers: usize) -> Option<TrackKeyframeData> {
+        if stored.width != camera.width || stored.height != camera.height || stored.camera != *camera {
+            return None;
+        }
+        let img = crate::image_ops::decode_jpeg(&stored.jpeg)?;
+        if img.width != stored.width || img.height != stored.height {
+            return None;
+        }
         let gray = downsample2(&to_gray(&img));
         let features = detect(&gray, &self.config.features);
         // A feature's point: the stored frame's nearest point in the picture (half-resolution
@@ -489,7 +545,8 @@ impl ColorTracker {
         let mut kept = Vec::with_capacity(features.len());
         for f in features {
             let px = f.pos * 2.0 + Vec2::splat(0.5);
-            let best = points
+            let best = stored
+                .points
                 .iter()
                 .filter(|(p, _)| (p.x - px.x).abs() <= 1.5 && (p.y - px.y).abs() <= 1.5)
                 .min_by(|(a, _), (b, _)| {
@@ -499,10 +556,14 @@ impl ColorTracker {
                 });
             if let Some((_, p)) = best {
                 kept.push(f);
-                world.push(sensor_pose.transform_point3(*p));
+                world.push(stored.sensor_pose.transform_point3(*p));
             }
         }
-        (kept.len() >= min_inliers).then_some(TrackKeyframeData { pose: *sensor_pose, features: kept, world, image: Some(Arc::new(gray)), repeat_mm: None })
+        if kept.len() < min_inliers {
+            return None;
+        }
+        let repeat_mm = if self.config.refine_matches { repeat_distance(&kept, &world) } else { None };
+        Some(TrackKeyframeData { pose: stored.sensor_pose, features: kept, world, image: Some(Arc::new(gray)), repeat_mm })
     }
 
     /// The last estimate's colour matches as joint-fit constraints (stage S3, brief item 1):
@@ -687,6 +748,7 @@ impl ColorTracker {
 
     /// With a cropped capture volume, a query without depth may belong to the desk.
     pub fn estimate_masked(&mut self, color: &ColorFrame, depth: Option<&DepthMap>, predicted: &Transform, require_depth: bool) -> Option<Transform> {
+        self.last_tracking_points.clear();
         let camera = color.camera.as_deref()?;
         let camera = if (camera.width, camera.height) == (color.image.width, color.image.height) {
             camera.clone()
@@ -694,6 +756,7 @@ impl ColorTracker {
             camera.scaled(color.image.width, color.image.height)
         };
         let obs = self.observe(color, &camera, depth, require_depth);
+        self.last_tracking_points = obs.pixels.iter().zip(&obs.points).filter_map(|(px, point)| point.map(|point| (*px, point))).collect();
         let mut stats = ColorTrackStats {
             features: obs.features.len(),
             features_with_depth: obs.points.iter().flatten().count(),
@@ -1141,6 +1204,7 @@ impl ColorTracker {
         self.pending = None;
         self.last_corrs = Vec::new();
         self.last_camera = None;
+        self.last_tracking_points.clear();
         self.moving = None;
         self.foreseen = None;
         self.bridge = None;
@@ -1469,6 +1533,72 @@ mod tests {
         // The same pose, a little off, is no other one.
         assert_eq!(seen(&ordinary, 1.0), None);
         assert_eq!(seen(&repeating, 1.0), None);
+    }
+
+    #[test]
+    fn continue_session_preserves_the_repeat_mark_but_no_motion_history() {
+        let mut config = ColorTrackerConfig::colour_geometry();
+        config.apply_joint();
+        let mut before = ColorTracker::new(config.clone());
+        before.repeat_seen = Some(23.5);
+        before.led = Some(Transform::from_translation(Vec3::new(10.0, 0.0, 0.0)));
+        before.moving = before.led;
+        before.foreseen = before.led;
+        let mut after = ColorTracker::new(config.clone());
+        after.restore_session(before.export_session());
+        assert_eq!(after.repeat_seen, Some(23.5), "the one-frame repeat mark crosses Continue");
+        assert!(after.led.is_none() && after.moving.is_none() && after.foreseen.is_none(), "motion history is measured again, not restored");
+
+        // Restoring into a tracker that already has evidence may make the mark stricter, never
+        // weaker (the live Continue tracker is empty; this pins the public method's contract).
+        let mut existing = ColorTracker::new(config);
+        existing.repeat_seen = Some(10.0);
+        existing.restore_session(ColourSessionData { keyframes: Vec::new(), repeat_seen: Some(23.5) });
+        assert_eq!(existing.repeat_seen, Some(10.0), "a later session cannot loosen an existing mark");
+        existing.restore_session(ColourSessionData::default());
+        assert_eq!(existing.repeat_seen, Some(10.0), "an empty session cannot erase the mark");
+    }
+
+    #[test]
+    fn stored_keyframes_recompute_the_repeat_self_test_and_check_the_real_jpeg_size() {
+        let cam = camera();
+        let ordinary = crate::features::blob_texture(900, 700, 3);
+        let mut repeating = ordinary.clone();
+        for (i, v) in repeating.data.iter_mut().enumerate() {
+            *v = ordinary.data[i / 900 * 900 + i % 900 % 96];
+        }
+        let mut config = ColorTrackerConfig::colour_geometry();
+        config.apply_joint();
+        for (texture, want_repeat) in [(&ordinary, false), (&repeating, true)] {
+            let (color, depth) = render_plane(&Transform::default(), texture, &cam);
+            let mut tracker = ColorTracker::new(config.clone());
+            tracker.estimate(&color, Some(&depth), &Transform::default());
+            let stored = StoredColourKeyframe {
+                jpeg: crate::keyframe::encode_rgb_jpeg(&color.image).expect("JPEG").as_ref().clone(),
+                sensor_pose: Transform::default(),
+                points: tracker.tracking_points(),
+                camera: color.camera.as_ref().expect("calibrated").as_ref().clone(),
+                width: color.image.width,
+                height: color.image.height,
+            };
+            assert!(!stored.points.is_empty());
+            let built = tracker.keyframe_from_stored(&stored, &stored.camera, 0).expect("matching stored keyframe builds");
+            assert_eq!(built.repeat_mm.is_some(), want_repeat, "the self-test is recomputed, not hardcoded");
+            let mut restored = ColorTracker::new(config.clone());
+            restored.restore_keyframes(vec![built]);
+            assert_eq!(restored.repeat_seen.is_some(), want_repeat, "the rebuilt one-frame evidence restores the lasting mark");
+        }
+
+        let tiny = scancraft_core::RgbImage { width: 4, height: 4, channels: 3, data: vec![0; 4 * 4 * 3] };
+        let stored = StoredColourKeyframe {
+            jpeg: crate::keyframe::encode_rgb_jpeg(&tiny).unwrap().as_ref().clone(),
+            sensor_pose: Transform::default(),
+            points: Vec::new(),
+            camera: cam.as_ref().clone(),
+            width: cam.width,
+            height: cam.height,
+        };
+        assert!(ColorTracker::new(config).keyframe_from_stored(&stored, &cam, 0).is_none(), "the decoded JPEG size must match too");
     }
 
     #[test]
@@ -2014,13 +2144,13 @@ mod tests {
             old.accept_joint(&pose);
         }
         assert!(old.keyframe_count() >= 1, "the slide left keyframes");
-        let exported = old.export_keyframes();
-        assert_eq!(exported.len(), old.keyframe_count());
+        let exported = old.export_session();
+        assert_eq!(exported.keyframes.len(), old.keyframe_count());
 
-        // The next session's tracker starts empty and takes the keyframes back.
+        // The next session's tracker starts empty and takes the typed session back.
         let mut new = ColorTracker::new(config.clone());
         assert_eq!(new.keyframe_count(), 0);
-        new.restore_keyframes(exported);
+        new.restore_session(exported);
         assert_eq!(new.keyframe_count(), old.keyframe_count());
 
         // A frame both trackers see: the restored one finds the same pose from the handed-over

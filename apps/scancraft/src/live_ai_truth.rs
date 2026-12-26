@@ -413,6 +413,7 @@ pub fn run_full(spec: &RunSpec) -> Finished {
             Arc::clone(&state),
             Some((Arc::clone(&capture), segment)),
             model_basis,
+            Vec::new(),
             crate::worker::MarkerPlan::default(),
         ));
         let mut reported = None;

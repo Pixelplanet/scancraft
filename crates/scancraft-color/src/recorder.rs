@@ -23,12 +23,18 @@ impl ColorRecorder {
 
     /// An accepted frame at `sensor_pose` (world <- scanner frame).
     pub fn observe(&mut self, frame: &SensorFrame, sensor_pose: &Transform) {
+        self.observe_with_tracking(frame, sensor_pose, &[]);
+    }
+
+    /// [`Self::observe`] with feature pixels and sensor points kept for a disk Continue. The
+    /// ordinary path passes none, so joint-off recording is unchanged.
+    pub fn observe_with_tracking(&mut self, frame: &SensorFrame, sensor_pose: &Transform, tracking_points: &[(glam::Vec2, glam::Vec3)]) {
         self.frames_seen += 1;
         let Some(color) = frame.color.as_ref() else { return };
         let Some(camera) = color.camera.clone() else { return };
         self.frames_with_color += 1;
         let sharpness = frame_sharpness(color);
-        if let Some(kf) = self.selector.offer(color, &camera, *sensor_pose, sharpness, frame.frame_index) {
+        if let Some(kf) = self.selector.offer_with_tracking(color, &camera, *sensor_pose, sharpness, frame.frame_index, tracking_points) {
             log::debug!("RGB keyframe {} (t={} ms, sharpness {:.0})", kf.id, kf.timestamp_ms, kf.sharpness);
             self.keyframes.push(kf);
         }

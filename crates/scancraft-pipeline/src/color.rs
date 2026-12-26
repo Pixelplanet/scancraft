@@ -208,20 +208,26 @@ impl PoseEstimator for ColorPoseEstimator {
         // nothing. (A frame without a colour picture returns above and leaves them pending.)
         if !self.pending_stored.is_empty() {
             let pending = std::mem::take(&mut self.pending_stored);
-            let same = color.camera.as_ref().is_some_and(|cam| {
-                pending[0].width == color.image.width && pending[0].height == color.image.height && **cam == pending[0].camera
-            });
-            if same {
-                let min = self.tracker.config.min_inliers;
-                let built: Vec<_> = pending
-                    .iter()
-                    .filter_map(|k| self.tracker.keyframe_from_stored(&k.jpeg, &k.sensor_pose, &k.points, min))
-                    .collect();
-                if !built.is_empty() {
-                    self.tracker.restore_keyframes(built);
+            // The tracker scales its camera to the picture below; disk entries must be judged
+            // against that same camera, per entry (never just pending[0]).
+            let camera = color.camera.as_ref().map(|cam| {
+                if (cam.width, cam.height) == (color.image.width, color.image.height) {
+                    cam.as_ref().clone()
+                } else {
+                    cam.scaled(color.image.width, color.image.height)
                 }
-            } else {
-                log::info!("colour keyframes from disk not taken over: camera or picture size changed");
+            });
+            let min = self.tracker.config.min_inliers;
+            let built: Vec<_> = pending
+                .iter()
+                .filter_map(|k| camera.as_ref().and_then(|cam| self.tracker.keyframe_from_stored(k, cam, min)))
+                .collect();
+            let refused = pending.len() - built.len();
+            if !built.is_empty() {
+                self.tracker.restore_keyframes(built);
+            }
+            if refused > 0 {
+                log::info!("colour keyframes from disk not taken over: {refused} of {} entries had a different camera, calibration, picture size or too few features", pending.len());
             }
         }
         let depth = geometry.depth.as_ref().or(frame.depth.as_ref());
@@ -310,12 +316,16 @@ impl PoseEstimator for ColorPoseEstimator {
         self.last_constraints.clone()
     }
 
-    fn export_colour_keyframes(&self) -> Vec<scancraft_color::TrackKeyframeData> {
-        self.tracker.export_keyframes()
+    fn colour_tracking_points(&self) -> Vec<(glam::Vec2, glam::Vec3)> {
+        self.tracker.tracking_points()
     }
 
-    fn restore_colour_keyframes(&mut self, keyframes: Vec<scancraft_color::TrackKeyframeData>) {
-        self.tracker.restore_keyframes(keyframes);
+    fn export_colour_session(&self) -> scancraft_color::ColourSessionData {
+        self.tracker.export_session()
+    }
+
+    fn restore_colour_session(&mut self, data: scancraft_color::ColourSessionData) {
+        self.tracker.restore_session(data);
     }
 
     fn set_joint_decided(&mut self, decided: Option<bool>) {
@@ -530,7 +540,7 @@ mod tests {
         let mut est = ColorPoseEstimator::new(150.0, 600.0);
         let mut changed = camera.clone();
         changed.intrinsics.fx += 1.0;
-        est.set_stored_colour_keyframes(stored(changed, w, h));
+        est.set_stored_colour_keyframes(stored(changed.clone(), w, h));
         est.estimate(&frame, &geometry, &Transform::default());
         assert_eq!(est.tracker.keyframe_count(), 0, "a changed calibration hands over nothing");
 
@@ -538,5 +548,23 @@ mod tests {
         est.set_stored_colour_keyframes(stored(camera.clone(), w + 2, h));
         est.estimate(&frame, &geometry, &Transform::default());
         assert_eq!(est.tracker.keyframe_count(), 0, "a changed picture size hands over nothing");
+
+        // Run 2: validate EVERY entry, not just pending[0]. Before this fix the first case
+        // hands over nothing (the changed first entry vetoes the matching second), and the
+        // second hands over both (the matching first entry lets the changed second through).
+        for changed_first in [true, false] {
+            let (first, second) = if changed_first {
+                (stored(changed.clone(), w, h), stored(camera.clone(), w, h))
+            } else {
+                (stored(camera.clone(), w, h), stored(changed.clone(), w, h))
+            };
+            let mut est = ColorPoseEstimator::new(150.0, 600.0);
+            est.set_stored_colour_keyframes(first.into_iter().chain(second).collect());
+            est.estimate(&frame, &geometry, &Transform::default());
+            assert_eq!(
+                est.tracker.keyframe_count(), 1,
+                "changed_first={changed_first}: only the entry whose camera and size match may be taken over"
+            );
+        }
     }
 }

@@ -35,6 +35,11 @@ pub struct RgbKeyframe {
     pub sharpness: f32,
     /// Index of the depth frame whose pose was used.
     pub depth_frame_index: u64,
+    /// Feature pixels (full resolution) and their sensor-frame points, captured only on joint
+    /// passes so a Continue from disk can rebuild tracking keyframes (review finding 7). Empty
+    /// for ordinary colour recording and for projects saved before this field existed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tracking_points: Vec<(glam::Vec2, Vec3)>,
 }
 
 impl RgbKeyframe {
@@ -54,6 +59,7 @@ impl RgbKeyframe {
             sensor_pose,
             sharpness,
             depth_frame_index,
+            tracking_points: Vec::new(),
         })
     }
 
@@ -149,6 +155,13 @@ impl KeyframeSelector {
     /// Offers a colour frame with its sensor pose (only frames the tracker accepted). Returns a
     /// keyframe when one is chosen. `sharpness` comes from [`frame_sharpness`].
     pub fn offer(&mut self, frame: &ColorFrame, camera: &Arc<ColorCamera>, sensor_pose: Transform, sharpness: f32, depth_frame_index: u64) -> Option<RgbKeyframe> {
+        self.offer_with_tracking(frame, camera, sensor_pose, sharpness, depth_frame_index, &[])
+    }
+
+    /// [`Self::offer`] with the frame's feature pixels and sensor points for a disk Continue.
+    /// Every candidate keeps its own pairs; the sharpest candidate taken from the window takes
+    /// its pairs with it, never another candidate's.
+    pub fn offer_with_tracking(&mut self, frame: &ColorFrame, camera: &Arc<ColorCamera>, sensor_pose: Transform, sharpness: f32, depth_frame_index: u64, tracking_points: &[(glam::Vec2, Vec3)]) -> Option<RgbKeyframe> {
         self.level = Some(match self.level {
             Some(l) => 0.9 * l + 0.1 * sharpness,
             None => sharpness,
@@ -162,7 +175,9 @@ impl KeyframeSelector {
             return None;
         }
         let id = self.next_id;
-        self.candidates.push(RgbKeyframe::new(id, frame, camera.clone(), sensor_pose, sharpness, depth_frame_index)?);
+        let mut candidate = RgbKeyframe::new(id, frame, camera.clone(), sensor_pose, sharpness, depth_frame_index)?;
+        candidate.tracking_points = tracking_points.to_vec();
+        self.candidates.push(candidate);
         let level = self.level.unwrap_or(sharpness);
         let sharp_enough = sharpness >= self.config.blur_ratio * level;
         if self.candidates.len() < self.config.window && !(sharp_enough && self.candidates.len() == 1 && self.last_pose.is_none()) {
@@ -224,6 +239,27 @@ mod tests {
         // camera_pose = sensor pose + extrinsic: the colour centre is 24 mm to the right.
         assert!((kf.center() - Vec3::new(21.0 + 24.0, 0.0, 0.0)).length() < 1e-4, "{}", kf.center());
         assert!((kf.view_dir() - Vec3::Y).length() < 1e-5, "optical axis looks along scanner +Y");
+    }
+
+    #[test]
+    fn tracking_points_stay_with_their_own_candidate() {
+        let cam = camera();
+        let mut sel = KeyframeSelector::new(SelectorConfig { window: 3, ..SelectorConfig::default() });
+        let at = |x: f32| Transform::from_translation(Vec3::new(x, 0.0, 0.0));
+        let offer = |sel: &mut KeyframeSelector, ts: u64, x: f32, sharpness: f32| {
+            let points = [(glam::Vec2::new(ts as f32, 0.0), Vec3::new(ts as f32, 0.0, 500.0))];
+            sel.offer_with_tracking(&frame(ts), &cam, at(x), sharpness, ts, &points)
+        };
+        let first = offer(&mut sel, 0, 0.0, 100.0).expect("first sharp frame");
+        assert_eq!(first.tracking_points[0].0.x, 0.0);
+        assert!(offer(&mut sel, 80, 1.0, 100.0).is_none(), "not moved enough");
+        assert!(offer(&mut sel, 160, 20.0, 40.0).is_none());
+        assert!(offer(&mut sel, 240, 21.0, 120.0).is_none());
+        let best = offer(&mut sel, 320, 22.0, 70.0).expect("window complete");
+        assert_eq!(best.timestamp_ms, 240, "the sharpest candidate wins");
+        assert_eq!(best.tracking_points.len(), 1);
+        assert_eq!(best.tracking_points[0].0.x, 240.0, "its own pairs go with it");
+        assert_eq!(best.tracking_points[0].1.x, 240.0);
     }
 
     #[test]

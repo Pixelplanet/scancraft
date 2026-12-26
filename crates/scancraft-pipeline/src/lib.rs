@@ -429,14 +429,18 @@ pub trait PoseEstimator: Send {
     /// the estimator builds tracking keyframes from them at the first colour picture whose
     /// camera and picture size still match theirs. Default: ignored.
     fn set_stored_colour_keyframes(&mut self, _keyframes: Vec<scancraft_color::StoredColourKeyframe>) {}
-    /// The colour tracking keyframes, for the next session of the same pass (Continue Pass,
-    /// build point 4 of the colour-s2 frame-time brief). Default: none.
-    fn export_colour_keyframes(&self) -> Vec<scancraft_color::TrackKeyframeData> {
+    /// The last observation's feature pixels and sensor points for the RGB disk handover.
+    /// Default: none (and no cost on estimators without colour tracking).
+    fn colour_tracking_points(&self) -> Vec<(glam::Vec2, glam::Vec3)> {
         Vec::new()
     }
-    /// Puts keyframes a previous session of the same pass exported back
-    /// ([`PoseEstimator::export_colour_keyframes`]). Default: ignored.
-    fn restore_colour_keyframes(&mut self, _keyframes: Vec<scancraft_color::TrackKeyframeData>) {}
+    /// The typed colour state for the next session of the same pass (Continue Pass, review
+    /// findings 6-7). Default: empty.
+    fn export_colour_session(&self) -> scancraft_color::ColourSessionData {
+        Default::default()
+    }
+    /// Puts the typed state a previous session exported back. Default: ignored.
+    fn restore_colour_session(&mut self, _data: scancraft_color::ColourSessionData) {}
     /// Before [`observe`](Self::observe): whether the joint colour + geometry fit's evidence
     /// decided this frame's pose (`None`: the joint fit was not armed).
     fn set_joint_decided(&mut self, _decided: Option<bool>) {}
@@ -972,39 +976,40 @@ impl PassPipeline {
         }
     }
 
-    /// Hands the colour tracking keyframes to the tracker, for the next session of the same
-    /// pass (Continue Pass, build point 4 of the colour-s2 frame-time brief): the worker of a
-    /// continued session builds a new pipeline, and without the keyframes colour cannot
-    /// confirm the lock. Call at the end of a session, with the pass's tracker.
+    /// Hands the typed colour session to the tracker for the next session of the same pass
+    /// (Continue Pass, review findings 6-7). Call at the end of a session, with the pass's
+    /// tracker. Keyframes and the one-frame repeat mark cross; motion history does not.
     pub fn stash_colour_keyframes(&self, tracker: &mut scancraft_slam::Tracker) {
         if let Some(p) = self.pose.as_ref() {
-            let keyframes = p.export_colour_keyframes();
-            if !keyframes.is_empty() {
-                tracker.stash_session_payload(keyframes);
+            let session = p.export_colour_session();
+            if !session.keyframes.is_empty() || session.repeat_seen.is_some() {
+                tracker.stash_session_payload(session);
             }
         }
     }
 
-    /// Takes back the colour keyframes a previous session of the same pass stashed
-    /// ([`PassPipeline::stash_colour_keyframes`]). Call at the start of a continued session,
-    /// after [`PassPipeline::start_locating`].
-    pub fn restore_colour_keyframes(&mut self, tracker: &mut scancraft_slam::Tracker) {
-        if let Some(keyframes) = tracker.take_session_payload::<Vec<scancraft_color::TrackKeyframeData>>() {
-            if let Some(p) = self.pose.as_mut() {
-                p.restore_colour_keyframes(keyframes);
-            }
-        }
+    /// Takes back the live colour session a previous session stashed
+    /// ([`PassPipeline::stash_colour_keyframes`]). Returns whether one existed, so the worker
+    /// uses saved RGB keyframes only as a fallback after opening a project from disk.
+    pub fn restore_colour_keyframes(&mut self, tracker: &mut scancraft_slam::Tracker) -> bool {
+        let Some(session) = tracker.take_session_payload::<scancraft_color::ColourSessionData>() else { return false };
+        let Some(p) = self.pose.as_mut() else { return false };
+        p.restore_colour_session(session);
+        true
     }
 
-    /// Takes stored colour keyframes a pass opened from disk handed over (review finding 7,
-    /// brief point 5) and gives them to the colour estimator, which builds tracking keyframes
-    /// from them at the first colour picture whose camera and picture size still match theirs.
-    pub fn restore_stored_colour_keyframes(&mut self, tracker: &mut scancraft_slam::Tracker) {
-        if let Some(keyframes) = tracker.take_session_payload::<Vec<scancraft_color::StoredColourKeyframe>>() {
-            if let Some(p) = self.pose.as_mut() {
-                p.set_stored_colour_keyframes(keyframes);
-            }
+    /// Gives saved RGB keyframes from a pass opened from disk to the colour estimator (review
+    /// finding 7). Only joint recordings carry tracking points; old manifests and ordinary
+    /// colour recording hand over nothing rather than inventing geometry from the merged cloud.
+    /// The estimator validates every entry against the first new colour picture.
+    pub fn restore_stored_colour_keyframes(&mut self, keyframes: Vec<scancraft_color::RgbKeyframe>) -> bool {
+        let stored: Vec<_> = keyframes.iter().filter_map(scancraft_color::StoredColourKeyframe::from_rgb).collect();
+        if stored.is_empty() {
+            return false;
         }
+        let Some(p) = self.pose.as_mut() else { return false };
+        p.set_stored_colour_keyframes(stored);
+        true
     }
 
     /// True while the pose estimator waits for the tracker to locate itself
@@ -1369,7 +1374,14 @@ impl PassPipeline {
             // The colour camera is calibrated against the dot pair's frame, the pose is the `ir`
             // frame's (`SensorFrame::dots_to_ir`).
             let pose = frame.dots_to_ir.map_or(status.current_pose, |t| compose(&status.current_pose, &t));
-            c.observe(frame, &pose);
+            if joint_now {
+                // Review finding 7: only a joint candidate pays for the disk-Continue pairs.
+                // They come from this frame's own colour observation, not the merged model.
+                let points = self.pose.as_ref().map(|p| p.colour_tracking_points()).unwrap_or_default();
+                c.observe_with_tracking(frame, &pose, &points);
+            } else {
+                c.observe(frame, &pose);
+            }
         }
         Some(status)
     }

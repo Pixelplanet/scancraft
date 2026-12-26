@@ -4,7 +4,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use glam::{Quat, Vec3};
+use glam::{Quat, Vec2, Vec3};
 use scancraft_align::{PassCloud, Quality, View};
 use scancraft_core::{Mesh, Point3D, PointCloud, Transform};
 use scancraft_driver::{DeviceInfo, LightSource, ScanConfig};
@@ -860,6 +860,10 @@ struct RgbKeyframeManifestEntry {
     camera_pose: Transform,
     sharpness: f32,
     depth_frame_index: u64,
+    /// Joint-pass feature pixels and sensor points for Continue from disk (review finding 7).
+    /// Optional so projects saved before this field and ordinary colour passes read unchanged.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    tracking_points: Vec<(Vec2, Vec3)>,
 }
 
 fn write_rgb_keyframes(dir: &Path, id: u32, kfs: &[scancraft_color::RgbKeyframe]) -> Result<(), String> {
@@ -885,6 +889,7 @@ fn write_rgb_keyframes(dir: &Path, id: u32, kfs: &[scancraft_color::RgbKeyframe]
             camera_pose: kf.camera_pose,
             sharpness: kf.sharpness,
             depth_frame_index: kf.depth_frame_index,
+            tracking_points: kf.tracking_points.clone(),
         });
     }
     let json = serde_json::to_string_pretty(&entries).map_err(|e| e.to_string())?;
@@ -931,6 +936,7 @@ fn read_rgb_keyframes(dir: &Path, manifest_rel: &str) -> Result<Vec<scancraft_co
             camera_pose: e.camera_pose,
             sharpness: e.sharpness,
             depth_frame_index: e.depth_frame_index,
+            tracking_points: e.tracking_points,
         });
     }
     out.reverse();
@@ -2244,7 +2250,8 @@ mod tests {
             timestamp_ms: 120,
             camera: Some(cam.clone()),
         };
-        let kf = scancraft_color::RgbKeyframe::new(3, &color_frame, cam, Transform::from_translation(Vec3::new(1.0, 2.0, 3.0)), 42.5, 9).unwrap();
+        let mut kf = scancraft_color::RgbKeyframe::new(3, &color_frame, cam, Transform::from_translation(Vec3::new(1.0, 2.0, 3.0)), 42.5, 9).unwrap();
+        kf.tracking_points = vec![(Vec2::new(4.0, 5.0), Vec3::new(6.0, 7.0, 500.0))];
         let project = StoredProject {
             name: "RgbTest".into(),
             reference: Some(1),
@@ -2284,6 +2291,17 @@ mod tests {
         let back = &loaded.passes[0].rgb_keyframes[0];
         assert_eq!((back.id, back.timestamp_ms, back.width, back.height, back.depth_frame_index), (3, 120, 32, 24, 9));
         assert_eq!(&back.jpeg[..2], &[0xff, 0xd8]);
+        assert_eq!(back.tracking_points, vec![(Vec2::new(4.0, 5.0), Vec3::new(6.0, 7.0, 500.0))], "joint tracking pairs survive the project round trip");
+
+        // A manifest written before the optional field existed still loads, with no pairs.
+        let manifest = dir.join(rgb_manifest_rel(1));
+        let mut entries: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&manifest).unwrap()).unwrap();
+        for entry in entries.as_array_mut().unwrap() {
+            entry.as_object_mut().unwrap().remove("tracking_points");
+        }
+        std::fs::write(&manifest, serde_json::to_string_pretty(&entries).unwrap()).unwrap();
+        let loaded = load(&dir).unwrap();
+        assert!(loaded.passes[0].rgb_keyframes[0].tracking_points.is_empty(), "an older manifest hands over no invented geometry");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -2959,6 +2959,9 @@ impl ScanCraftApp {
                     let continued = self.continue_pass.take().and_then(|id| self.passes.iter_mut().find(|p| p.id == id));
                     let mut dropped_choice: Option<String> = None;
                     let mut model_basis = None;
+                    // Disk fallback for Continue's colour session (review finding 7); a live
+                    // session in the tracker takes precedence in the worker.
+                    let mut stored_rgb_keyframes = Vec::new();
                     let mut hid_others: Option<&'static str> = None;
                     // The markers this capture locates against (Continue Pass: the pass's own, in
                     // its frame; a new pass has none: it is a fresh scan).
@@ -2969,6 +2972,7 @@ impl ScanCraftApp {
                     let (id, tracker, verb) = match continued {
                         Some(pass) => {
                             pass.layer.visible = true;
+                            stored_rgb_keyframes = pass.rgb_keyframes.clone();
                             // An object the user accepted for the whole pass belongs to the points
                             // it was judged on: the frames about to come (table, clutter) were
                             // never seen. Merge isolates the object again unless it is accepted
@@ -3076,7 +3080,7 @@ impl ScanCraftApp {
                     self.locate_by_markers = marker_seed.is_some() && matches!(scan_config.tracking, scancraft_driver::TrackingMode::Marker | scancraft_driver::TrackingMode::GlobalMarker);
                     markers.seed = marker_seed;
                     markers.locate = verb == "Continuing";
-                    let worker = worker::scan_worker_in(rx, tx, config, scan_config, tracker, self.paused_flag.clone(), Arc::clone(&self.live_ai), session.clone(), model_basis, markers);
+                    let worker = worker::scan_worker_in(rx, tx, config, scan_config, tracker, self.paused_flag.clone(), Arc::clone(&self.live_ai), session.clone(), model_basis, stored_rgb_keyframes, markers);
                     // The worker may still log the frame it had queued after the stop wrote the
                     // pass's capture files: write them once more when it ends, and let a save
                     // wait for it (`worker::ScanWorkers`). The event tells the app when a stream
