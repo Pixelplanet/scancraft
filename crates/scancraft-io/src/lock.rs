@@ -407,13 +407,13 @@ pub fn check_not_held_by_other(path: &Path) -> Result<(), IoError> {
     }
 }
 
-pub(crate) enum Holder {
+enum Holder {
     Gone,
     Owner(Owner),
     Unreadable { age_secs: u64 },
 }
 
-pub(crate) fn read_holder(path: &Path) -> Holder {
+fn read_holder(path: &Path) -> Holder {
     let text = match fs::read(path) {
         Ok(t) => t,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Holder::Gone,

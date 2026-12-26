@@ -14,11 +14,16 @@
 //!    first); if putting back fails too, the record stays — the state after a crash.
 //! 4. An open or save that finds a record looks at each file and either finishes (every staged
 //!    file there and whole) or puts back (every old file there), finishing preferred; a held file
-//!    is retried, then refused with "… is used by another program; try again".
+//!    is retried, then refused with "… is used by another program; try again". "Swapped or not"
+//!    is decided by whether the staged file still exists (a rename consumes it), and every content
+//!    check hashes the WHOLE file (streamed) — a same-length change in the middle is noticed. Once
+//!    the project file verifiably holds the new content the save is committed and never put back.
 //! 5. When neither is possible: never block — move the folder aside as `unfinished-save-<date>-<n>/`
 //!    with one sentence (the project may hold files of two saves; keep the folder until checked).
+//!    When the move itself fails, the sentence is said all the same — never silent.
 //! 6. One record at a time: a save settles an existing record first and never writes a second
-//!    beside it; of two records (two computers) the one whose old project file matches is handled.
+//!    beside it — when a record could not be disposed of, the save refuses with one sentence; of
+//!    two records (two computers) the one whose old project file matches is handled.
 //! 7. A save says "saved" only when its own swap has finished.
 //!
 //! Two rules decide every doubtful case: (a) a file is only replaced, moved or deleted when it is
@@ -28,13 +33,12 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fs::{self, File, Metadata};
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, OnceLock, TryLockError};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 use crate::lock::{project_lock_held, Liveness, Owner};
 use crate::IoError;
@@ -119,10 +123,12 @@ pub struct CommitFile {
     pub optional: bool,
     #[serde(default)]
     pub place: Option<PlaceStamp>,
-    /// SHA-256 over the first and last 64 KiB of the staged file.
+    /// SHA-256 over the whole staged file (streamed in chunks, never whole in memory).
     #[serde(default)]
     pub sha: String,
-    /// SHA-256 over the first and last 64 KiB of the old file at the place.
+    /// SHA-256 over the whole old file at the place, read when the record was written; empty
+    /// when there was none. A place whose old content could not be read fails the save before
+    /// the record, so an existing place always has one (finding 2).
     #[serde(default)]
     pub old_sha: String,
 }
@@ -136,8 +142,9 @@ pub struct CommitRemoval {
     pub place: Option<PlaceStamp>,
     #[serde(default)]
     pub len: u64,
-    /// Fingerprint of the file at its place when the record was written; empty when it could not
-    /// be read then — such a removal is never done (rule a).
+    /// Fingerprint of the file at its place when the record was written (SHA-256 over the whole
+    /// file); empty when there was none or it could not be read then — such a removal is never
+    /// done (rule a).
     #[serde(default)]
     pub sha: String,
 }
@@ -330,34 +337,12 @@ fn sha256_waiting(path: &Path) -> io::Result<Option<String>> {
     waiting(path, |p| sha256_file(p))
 }
 
-fn fingerprint_waiting(path: &Path) -> io::Result<Option<String>> {
-    waiting(path, |p| fingerprint_file(p))
-}
-
 fn unreadable_sentence(path: &Path) -> String {
     format!("{} could not be read just now, probably because another program has it open; try again", path.display())
 }
 
 fn held_sentence(path: &Path) -> String {
     format!("{} is used by another program; try again", path.display())
-}
-
-/// SHA-256 over the first and last 64 KiB of a file: a short fingerprint that tells whether a
-/// place still holds what was staged, without reading a whole large file.
-pub fn fingerprint_file(path: &Path) -> io::Result<String> {
-    let mut f = File::open(path)?;
-    let len = f.metadata()?.len();
-    let mut sha = Sha256::new();
-    let mut buf = [0u8; 65536];
-    let first = len.min(65536) as usize;
-    f.read_exact(&mut buf[..first])?;
-    sha.update(&buf[..first]);
-    if len > 65536 {
-        f.seek(SeekFrom::Start(len - 65536))?;
-        f.read_exact(&mut buf)?;
-        sha.update(&buf);
-    }
-    Ok(sha.finalize().iter().map(|b| format!("{b:02x}")).collect())
 }
 
 /// Runs `save` as one save of the project folder `root`: settles the save folders already there
@@ -379,7 +364,7 @@ pub fn save_set<T>(
     op_hook().map_err(|e| e.to_string())?;
     after_op(fs::create_dir_all(root)).map_err(|e| format!("{}: {e}", root.display()))?;
     let Some(_guard) = try_root(root) else { return Err(busy_sentence()) };
-    let settled = settle_locked(root);
+    let settled = settle_locked(root, true);
     if let Some(refused) = settled.refused {
         return Err(refused);
     }
@@ -608,26 +593,33 @@ enum Dest {
     Third,
 }
 
-/// Classifies the place of one recorded file (rule 4: look at each file). The old content is only
-/// believed when its fingerprint was recorded: the stamp alone does not tell a same-length rewrite
-/// apart (rule a).
-fn classify_dest(root: &Path, f: &CommitFile) -> Result<Dest, Stop> {
+/// Classifies the place of one recorded file (rule 4: look at each file). A rename consumes the
+/// staged file: while it still lies in the save folder, the new content cannot be in its place,
+/// so `New` is only possible when the staged file is gone (finding 1). The hashes cover the whole
+/// content (streamed), so a same-length change in the middle of a file is noticed; the old
+/// content is only believed when its hash was recorded (rule a).
+fn classify_dest(root: &Path, dir: &Path, f: &CommitFile) -> Result<Dest, Stop> {
     let dest = root.join(&f.path);
+    let staged_path = dir.join(&f.path);
+    let staged_gone = match meta_waiting(&staged_path) {
+        Ok(m) => m.is_none(),
+        Err(_) => return Err(Stop::Unreadable(unreadable_sentence(&staged_path))),
+    };
     match place_now(&dest)? {
         PlaceNow::Absent => Ok(Dest::Absent),
         PlaceNow::Other => Ok(Dest::Third),
         PlaceNow::File(stamp) => {
-            if stamp.len == f.len && !f.sha.is_empty() {
-                match fingerprint_waiting(&dest) {
-                    Ok(Some(fp)) if fp == f.sha => return Ok(Dest::New),
+            if staged_gone && stamp.len == f.len && !f.sha.is_empty() {
+                match sha256_waiting(&dest) {
+                    Ok(Some(h)) if h == f.sha => return Ok(Dest::New),
                     Ok(_) => {}
                     Err(_) => return Err(Stop::Unreadable(unreadable_sentence(&dest))),
                 }
             }
             if let Some(place) = f.place {
                 if places_equal(Some(place), Some(stamp)) && !f.old_sha.is_empty() {
-                    match fingerprint_waiting(&dest) {
-                        Ok(Some(fp)) if fp == f.old_sha => return Ok(Dest::Old),
+                    match sha256_waiting(&dest) {
+                        Ok(Some(h)) if h == f.old_sha => return Ok(Dest::Old),
                         Ok(_) => {}
                         Err(_) => return Err(Stop::Unreadable(unreadable_sentence(&dest))),
                     }
@@ -639,9 +631,9 @@ fn classify_dest(root: &Path, f: &CommitFile) -> Result<Dest, Stop> {
 }
 
 /// What a file of the save is — staged or moved aside: whole (the recorded length and
-/// fingerprint), damaged, or gone. An empty fingerprint lets the length alone decide (a staged
-/// file always has one; an old copy whose content could not be read when the record was written
-/// is believed no further than its length — rule a).
+/// whole-content hash), damaged, or gone. An empty hash lets the length alone decide — only for a
+/// removal's old copy, whose move into the save folder was verified when it happened; a recorded
+/// file's old copy without a hash is not verifiable (rule a, [`oldcopy_of`]).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum FileState {
     Whole,
@@ -656,8 +648,8 @@ fn classify_file(path: &Path, len: u64, sha: &str) -> Result<FileState, Stop> {
             if sha.is_empty() {
                 return Ok(FileState::Whole);
             }
-            match fingerprint_waiting(path) {
-                Ok(Some(fp)) if fp == sha => Ok(FileState::Whole),
+            match sha256_waiting(path) {
+                Ok(Some(h)) if h == sha => Ok(FileState::Whole),
                 Ok(_) => Ok(FileState::Damaged),
                 Err(_) => Err(Stop::Unreadable(unreadable_sentence(path))),
             }
@@ -673,9 +665,16 @@ fn classify_staged(dir: &Path, f: &CommitFile) -> Result<FileState, Stop> {
 }
 
 /// The old copy of one recorded file (moved aside during the swap), when the file had one.
+/// Without a recorded hash of the old content the copy is not verifiable — the length alone does
+/// not tell a same-length rewrite apart — and counts as damaged (rule a).
 fn oldcopy_of(dir: &Path, f: &CommitFile) -> Result<FileState, Stop> {
     match f.place {
-        Some(place) => classify_file(&dir.join(OLD_AREA).join(&f.path), place.len, &f.old_sha),
+        Some(place) => {
+            if f.old_sha.is_empty() {
+                return Ok(FileState::Damaged);
+            }
+            classify_file(&dir.join(OLD_AREA).join(&f.path), place.len, &f.old_sha)
+        }
         None => Ok(FileState::Absent),
     }
 }
@@ -713,8 +712,8 @@ fn classify_removal_dest(root: &Path, r: &CommitRemoval) -> Result<RemDest, Stop
             if r.sha.is_empty() {
                 return Ok(RemDest::Unverifiable);
             }
-            match fingerprint_waiting(&dest) {
-                Ok(Some(fp)) if fp == r.sha => Ok(RemDest::Recorded),
+            match sha256_waiting(&dest) {
+                Ok(Some(h)) if h == r.sha => Ok(RemDest::Recorded),
                 Ok(_) => Ok(RemDest::Third),
                 Err(_) => Err(Stop::Unreadable(unreadable_sentence(&dest))),
             }
@@ -732,12 +731,16 @@ enum Decision {
 
 /// Looks at each file of the record and decides: finish when every staged file is there and whole
 /// (and no place was written by somebody else), put back when every old file is there, else set
-/// aside (rule 5). Finishing is preferred.
+/// aside (rule 5). Finishing is preferred. Once the project file — swapped last — verifiably
+/// holds the new content, the swap reached its end: the save is committed (it may have been
+/// reported, with only its clean-up failing) and is never put back by a later open.
 fn decide(root: &Path, dir: &Path, record: &CommitRecord) -> Result<Decision, Stop> {
     let mut finish_ok = true;
     let mut goback_ok = true;
-    for f in &record.files {
-        let d = classify_dest(root, f)?;
+    let mut committed = false;
+    let last = record.files.len().saturating_sub(1);
+    for (i, f) in record.files.iter().enumerate() {
+        let d = classify_dest(root, dir, f)?;
         let s = classify_staged(dir, f)?;
         let o = oldcopy_of(dir, f)?;
         let f_ok = match (d, s) {
@@ -759,6 +762,9 @@ fn decide(root: &Path, dir: &Path, record: &CommitRecord) -> Result<Decision, St
         };
         finish_ok &= f_ok;
         goback_ok &= g_ok;
+        if i == last && d == Dest::New {
+            committed = true;
+        }
     }
     for r in &record.removals {
         match classify_removal_dest(root, r)? {
@@ -774,6 +780,10 @@ fn decide(root: &Path, dir: &Path, record: &CommitRecord) -> Result<Decision, St
             }
             RemDest::Recorded | RemDest::Unverifiable => {}
         }
+    }
+    if committed {
+        // A reported save is never undone by a later open (the review's not-counted finding).
+        goback_ok = false;
     }
     Ok(if finish_ok {
         Decision::Finish
@@ -832,15 +842,23 @@ fn remove_file(root: &Path, dir: &Path, r: &CommitRemoval) -> Result<(), Stop> {
 
 /// The swap of a running save (rule 2): file by file, the old file into the save folder first,
 /// then the new one into its place; the project file last; then the removals. Every place is
-/// re-checked against the record first: a place that no longer holds what the record says is never
-/// overwritten (rule a). On any error the caller puts everything back with [`goback_files`].
+/// re-checked against the record first — stamp and whole-content hash, so a same-length rewrite
+/// within the time tolerance is not overwritten either (rule a, finding 1) — and every staged
+/// file is re-verified before it is placed. On any error the caller puts everything back with
+/// [`goback_files`].
 fn swap_forward(root: &Path, dir: &Path, record: &CommitRecord) -> Result<(), Stop> {
     for f in &record.files {
         let dest = root.join(&f.path);
         match place_now(&dest)? {
             PlaceNow::Absent if f.place.is_none() => {}
             PlaceNow::Absent => return Err(Stop::OldLost { file: f.path.clone() }),
-            PlaceNow::File(stamp) if f.place.is_some_and(|p| places_equal(Some(p), Some(stamp))) => {}
+            PlaceNow::File(stamp) if f.place.is_some_and(|p| places_equal(Some(p), Some(stamp))) => {
+                match sha256_waiting(&dest) {
+                    Ok(Some(h)) if !f.old_sha.is_empty() && h == f.old_sha => {}
+                    Ok(_) => return Err(Stop::Changed { file: f.path.clone() }),
+                    Err(_) => return Err(Stop::Unreadable(unreadable_sentence(&dest))),
+                }
+            }
             _ => return Err(Stop::Changed { file: f.path.clone() }),
         }
         if !matches!(classify_staged(dir, f)?, FileState::Whole) {
@@ -851,13 +869,14 @@ fn swap_forward(root: &Path, dir: &Path, record: &CommitRecord) -> Result<(), St
                 return Err(e);
             }
             // The save does without this one: put the old file back where it was, if it was moved
-            // aside, then go on without the file.
+            // aside, then go on without the file. The staged file is KEPT: while it exists the
+            // place cannot be taken for the new content (finding 1), and a later finish may still
+            // place it.
             if f.place.is_some() && matches!(place_now(&dest)?, PlaceNow::Absent) {
                 swap_rename(&dir.join(OLD_AREA).join(&f.path), &dest).map_err(|e2| {
                     Stop::Held { file: f.path.clone(), why: format!("{e}; and the old file could not be put back: {e2}") }
                 })?;
             }
-            let _ = fs::remove_file(dir.join(&f.path));
             log::warn!("{} not put in place: {e}; the save does without it", f.path);
         }
     }
@@ -878,7 +897,7 @@ fn swap_forward(root: &Path, dir: &Path, record: &CommitRecord) -> Result<(), St
 /// stopped. Every step can be repeated. The caller removes the folder afterwards.
 fn finish_files(root: &Path, dir: &Path, record: &CommitRecord) -> Result<(), Stop> {
     for f in &record.files {
-        match (classify_dest(root, f)?, classify_staged(dir, f)?) {
+        match (classify_dest(root, dir, f)?, classify_staged(dir, f)?) {
             (Dest::New, _) => {}
             (Dest::Old, FileState::Whole) => place_file(root, dir, f, true)?,
             // The old file is already aside (a crash between the two renames) or there was none.
@@ -900,53 +919,97 @@ fn finish_files(root: &Path, dir: &Path, record: &CommitRecord) -> Result<(), St
 
 /// Puts a swap back (rules 3 and 4): a plain loop over the record in reverse, from the old files
 /// in the save folder — the one put-back path for a failed running save and for a crashed one.
-/// Every step can be repeated. The caller removes the record and the folder afterwards.
+/// Every step can be repeated. One file that cannot be verified or moved does NOT abort the loop:
+/// every other file is still restored and the first problem is reported at the end (finding 2) —
+/// the caller keeps the record then, and the next open or save starts again from it. The caller
+/// removes the record and the folder only when nothing was left over.
 fn goback_files(root: &Path, dir: &Path, record: &CommitRecord) -> Result<(), Stop> {
+    let mut first: Option<Stop> = None;
     for f in record.files.iter().rev() {
-        let dest = root.join(&f.path);
-        let d = classify_dest(root, f)?;
-        match d {
-            // Old and new content identical: the place already holds both, so putting back
-            // means leaving it — moving it away and back could only lose it (F1).
-            Dest::New if same_content(f) => continue,
-            Dest::New => swap_rename(&dest, &dir.join(&f.path)).map_err(|e| held(&f.path, e))?,
-            Dest::Old | Dest::Absent => {}
-            Dest::Third => return Err(Stop::Changed { file: f.path.clone() }),
-        }
-        if f.place.is_some() && d != Dest::Old {
-            match oldcopy_of(dir, f)? {
-                FileState::Whole => {
-                    if matches!(place_now(&dest)?, PlaceNow::Absent) {
-                        if let Some(parent) = dest.parent() {
-                            make_dir_all(parent).map_err(|e| held(&f.path, e))?;
-                        }
-                        swap_rename(&dir.join(OLD_AREA).join(&f.path), &dest).map_err(|e| held(&f.path, e))?;
-                    }
-                }
-                FileState::Absent | FileState::Damaged => return Err(Stop::OldLost { file: f.path.clone() }),
+        if let Err(stop) = goback_one(root, dir, f) {
+            if first.is_none() {
+                first = Some(stop);
             }
         }
     }
     for r in record.removals.iter().rev() {
-        let dest = root.join(&r.path);
-        let oldcopy = dir.join(OLD_AREA).join(&r.path);
-        if let FileState::Whole = classify_file(&oldcopy, r.len, &r.sha)? {
-            if matches!(place_now(&dest)?, PlaceNow::Absent) {
-                if let Some(parent) = dest.parent() {
-                    make_dir_all(parent).map_err(|e| held(&r.path, e))?;
-                }
-                swap_rename(&oldcopy, &dest).map_err(|e| held(&r.path, e))?;
+        if let Err(stop) = goback_removal(root, dir, r) {
+            if first.is_none() {
+                first = Some(stop);
             }
+        }
+    }
+    match first {
+        None => Ok(()),
+        Some(stop) => Err(stop),
+    }
+}
+
+/// Puts one recorded file back. A file whose place still holds the old content (never swapped, or
+/// already put back) is left alone; a swapped one is moved back to its staged name and the old
+/// file restored from the save folder; a place that is empty after a crash between the two
+/// renames gets its old file back.
+fn goback_one(root: &Path, dir: &Path, f: &CommitFile) -> Result<(), Stop> {
+    let dest = root.join(&f.path);
+    let d = classify_dest(root, dir, f)?;
+    match d {
+        // Old and new content identical: the place already holds both, so putting back means
+        // leaving it — moving it away and back could only lose it.
+        Dest::New if same_content(f) => return Ok(()),
+        Dest::New => {
+            // The staged name is free (the rename consumed it — that is why this is New).
+            swap_rename(&dest, &dir.join(&f.path)).map_err(|e| held(&f.path, e))?;
+        }
+        Dest::Old => return Ok(()),
+        Dest::Absent => {}
+        Dest::Third => return Err(Stop::Changed { file: f.path.clone() }),
+    }
+    if f.place.is_some() {
+        match oldcopy_of(dir, f)? {
+            FileState::Whole => {
+                if matches!(place_now(&dest)?, PlaceNow::Absent) {
+                    if let Some(parent) = dest.parent() {
+                        make_dir_all(parent).map_err(|e| held(&f.path, e))?;
+                    }
+                    swap_rename(&dir.join(OLD_AREA).join(&f.path), &dest).map_err(|e| held(&f.path, e))?;
+                }
+            }
+            FileState::Absent | FileState::Damaged => return Err(Stop::OldLost { file: f.path.clone() }),
         }
     }
     Ok(())
 }
 
+/// Puts one recorded removal back: the old copy returns to its place when the place is empty.
+fn goback_removal(root: &Path, dir: &Path, r: &CommitRemoval) -> Result<(), Stop> {
+    let dest = root.join(&r.path);
+    let oldcopy = dir.join(OLD_AREA).join(&r.path);
+    if let FileState::Whole = classify_file(&oldcopy, r.len, &r.sha)? {
+        if matches!(place_now(&dest)?, PlaceNow::Absent) {
+            if let Some(parent) = dest.parent() {
+                make_dir_all(parent).map_err(|e| held(&r.path, e))?;
+            }
+            swap_rename(&oldcopy, &dest).map_err(|e| held(&r.path, e))?;
+        }
+    }
+    Ok(())
+}
+
+/// Removes the record of a save folder once (one hooked operation); a missing record is no error,
+/// so a retry after a transient failure finishes the clean-up.
+fn remove_record_once(dir: &Path) -> io::Result<()> {
+    op_hook()?;
+    match after_op(remove_waiting(&dir.join(COMMIT_FILE))) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        other => other,
+    }
+}
+
 /// Removes the record first, then the owner, then the save folder (rule 2: only when the whole
 /// swap is done does the folder go away, the record first — a crash in between leaves a folder
-/// without a record, which the next settle sets aside, never finishes). A file already gone is no
-/// error, so a retry after a transient failure finishes the clean-up.
+/// without a record, which the next settle sets aside, never finishes).
 fn cleanup_dir(dir: &Path) -> io::Result<()> {
+    remove_record_once(dir)?;
     let remove = |path: &Path| -> io::Result<()> {
         op_hook()?;
         match after_op(remove_waiting(path)) {
@@ -954,7 +1017,6 @@ fn cleanup_dir(dir: &Path) -> io::Result<()> {
             other => other,
         }
     };
-    remove(&dir.join(COMMIT_FILE))?;
     remove(&dir.join(OWNER_FILE))?;
     op_hook()?;
     match after_op(fs::remove_dir_all(dir)) {
@@ -976,15 +1038,14 @@ fn cleanup_with_retry(dir: &Path) -> io::Result<()> {
     Err(last.expect("three attempts"))
 }
 
-/// Removes just the record of a save folder (the first step of its clean-up), retried against a
-/// transient failure.
+/// Removes just the record of a save folder, retried against a transient failure. Used when the
+/// rest of the clean-up could not finish: without its record a leftover folder is never finished
+/// or put back by a later open, only set aside.
 fn remove_record_retry(dir: &Path) -> io::Result<()> {
     let mut last = None;
     for _ in 0..3 {
-        // A hooked failure counts as one failed attempt, not as the end of the retry loop.
-        match op_hook().and_then(|()| after_op(remove_waiting(&dir.join(COMMIT_FILE)))) {
+        match remove_record_once(dir) {
             Ok(()) => return Ok(()),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
             Err(e) => last = Some(e),
         }
     }
@@ -1030,8 +1091,19 @@ fn run_save<T>(root: &Path, dir: &Path, owner: &Owner, project_rel: &str, save: 
         Ok(()) => {
             // Rule 7: the save says "saved" only now, when its own swap has finished.
             if let Err(e) = cleanup_with_retry(dir) {
-                log::warn!("the save folder {} could not be removed: {e}", dir.display());
-                notices.push("the save is complete, but its clean-up could not finish; saving again or opening the project finishes it".to_string());
+                // The swap is done and committed (the project file is in place): the record must
+                // not survive to be put back by a later open — remove it on its own when the whole
+                // clean-up could not finish. A folder without its record is only ever set aside.
+                match remove_record_retry(dir) {
+                    Ok(()) => {
+                        log::warn!("the save folder {} could not be removed: {e}", dir.display());
+                        notices.push("the save is complete, but its folder could not be removed; it can be deleted".to_string());
+                    }
+                    Err(e2) => {
+                        log::warn!("the save folder {} could not be removed: {e}; and its record not removed either: {e2}", dir.display());
+                        notices.push("the save is complete, but its clean-up could not finish; saving again or opening the project finishes it".to_string());
+                    }
+                }
             }
             Ok((out, notices))
         }
@@ -1109,13 +1181,20 @@ fn make_record(
     let mut recorded: Vec<CommitFile> = Vec::with_capacity(files.len());
     for (path, len, optional) in files {
         let staged = dir.join(path);
-        let sha = fingerprint_file(&staged).map_err(|e| format!("the staged file {path} could not be read: {e}"))?;
+        let sha = sha256_file(&staged).map_err(|e| format!("the staged file {path} could not be read: {e}"))?;
         let place_path = root.join(path);
         let place = place_stamp_now(&place_path)?;
-        // A fingerprint of the old content, so a same-length rewrite within the time tolerance is
-        // still noticed. One quick attempt: if it cannot be read, the fingerprint stays empty and
-        // the place is later never treated as still holding the old file (rule a).
-        let old_sha = if place.is_some() { fingerprint_file(&place_path).unwrap_or_default() } else { String::new() };
+        // The hash of the old content, read with the same retries as the project file. If it
+        // cannot be read, the save fails BEFORE the record: an empty hash would make the place
+        // unverifiable later and the put-back impossible (finding 2).
+        let old_sha = if place.is_some() {
+            match sha256_waiting(&place_path) {
+                Ok(Some(h)) => h,
+                _ => return Err(unreadable_sentence(&place_path)),
+            }
+        } else {
+            String::new()
+        };
         recorded.push(CommitFile { path: path.clone(), len: *len, optional: *optional, place, sha, old_sha });
     }
     let mut recorded_removals: Vec<CommitRemoval> = Vec::with_capacity(removals.len());
@@ -1123,7 +1202,16 @@ fn make_record(
         let place_path = root.join(rel);
         let place = place_stamp_now(&place_path)?;
         let len = place.map(|p| p.len).unwrap_or(0);
-        let sha = if place.is_some() { fingerprint_file(&place_path).unwrap_or_default() } else { String::new() };
+        // A removal whose target cannot be read is never done (rule a); the hash is read with the
+        // retries so a brief hold does not leave it empty.
+        let sha = if place.is_some() {
+            match sha256_waiting(&place_path) {
+                Ok(Some(h)) => h,
+                _ => String::new(),
+            }
+        } else {
+            String::new()
+        };
         recorded_removals.push(CommitRemoval { path: rel.clone(), place, len, sha });
     }
     let project_path = root.join(project_rel);
@@ -1163,7 +1251,7 @@ pub struct Settled {
 /// running stay as they are; one with a valid record refuses with one plain sentence.
 pub fn settle_save_folders(root: &Path) -> Settled {
     match try_root(root) {
-        Some(_guard) => settle_locked(root),
+        Some(_guard) => settle_locked(root, false),
         None => Settled { notices: Vec::new(), refused: Some(busy_sentence()) },
     }
 }
@@ -1235,8 +1323,10 @@ fn matching_records(root: &Path, seen: &[SeenFolder]) -> Vec<usize> {
     matching
 }
 
-/// Settles the save folders of `root` with the per-root lock already held.
-fn settle_locked(root: &Path) -> Settled {
+/// Settles the save folders of `root` with the per-root lock already held. `for_save`: a save
+/// must not write a second record beside one that could not be disposed of (rule 6) and refuses
+/// with the one plain sentence; an open is only told (rule 5, never block).
+fn settle_locked(root: &Path, for_save: bool) -> Settled {
     let mut out = Settled { notices: Vec::new(), refused: None };
     let seen = match see_folders(root) {
         Ok(s) => s,
@@ -1269,28 +1359,39 @@ fn settle_locked(root: &Path) -> Settled {
             (matching.len() == 1).then(|| matching[0])
         }
     };
+    // A valid record whose folder could not be disposed of (set aside, or cleaned up after
+    // finishing) is still here: a save refuses rather than write a second one beside it.
+    let mut left: Option<String> = None;
     for (i, s) in seen.iter().enumerate() {
         match &s.record {
             RecordState::Valid(r) => {
                 if Some(i) == handled {
-                    settle_one(root, &s.dir, r, &mut out);
+                    settle_one(root, &s.dir, r, &mut out, for_save, &mut left);
                     if out.refused.is_some() {
                         return out;
                     }
-                } else {
-                    set_aside(root, &s.dir, &mut out, &SetAside::Unresolvable);
+                } else if let SetAsideResult::Failed(sentence) = set_aside(root, &s.dir, &mut out, &SetAside::Unresolvable) {
+                    if left.is_none() {
+                        left = Some(sentence);
+                    }
                 }
             }
             RecordState::Absent | RecordState::Damaged => {
                 // No (valid) record: the swap never began, or cannot be read. A folder of a program
-                // that may still be running is left as it is; any other is set aside.
+                // that may still be running is left as it is; any other is set aside. Without a
+                // valid record this never blocks a save (there is no record to write beside).
                 if s.owner.as_ref().is_some_and(|o| owner_running(root, o, false)) {
                     continue;
                 }
                 let why = if matches!(s.record, RecordState::Absent) { SetAside::NoRecord } else { SetAside::DamagedRecord };
-                set_aside(root, &s.dir, &mut out, &why);
+                let _ = set_aside(root, &s.dir, &mut out, &why);
             }
             RecordState::Unreadable(_) | RecordState::NewerFormat => unreachable!("refused above"),
+        }
+    }
+    if for_save {
+        if let Some(sentence) = left {
+            out.refused = Some(sentence);
         }
     }
     out
@@ -1298,8 +1399,10 @@ fn settle_locked(root: &Path) -> Settled {
 
 /// Settles one recorded swap (rule 4): decide from the record, then finish or put back; a file
 /// held past the retries refuses with one plain sentence and nothing else changes; what cannot be
-/// decided either way is set aside (rule 5, never block).
-fn settle_one(root: &Path, dir: &Path, record: &CommitRecord, out: &mut Settled) {
+/// decided either way is set aside (rule 5, never block). A valid record that is still here
+/// afterwards (its folder could not be set aside or cleaned up) is reported through `left`, so a
+/// save refuses rather than write a second record beside it (rule 6).
+fn settle_one(root: &Path, dir: &Path, record: &CommitRecord, out: &mut Settled, for_save: bool, left: &mut Option<String>) {
     for _ in 0..3 {
         let decision = match decide(root, dir, record) {
             Ok(d) => d,
@@ -1310,8 +1413,14 @@ fn settle_one(root: &Path, dir: &Path, record: &CommitRecord, out: &mut Settled)
         };
         let result = match decision {
             Decision::SetAside => {
-                set_aside(root, dir, out, &SetAside::Unresolvable);
-                return;
+                return match set_aside(root, dir, out, &SetAside::Unresolvable) {
+                    SetAsideResult::Moved => {}
+                    SetAsideResult::Failed(sentence) => {
+                        if left.is_none() {
+                            *left = Some(sentence);
+                        }
+                    }
+                };
             }
             Decision::Finish => finish_files(root, dir, record).map(|()| {
                 out.notices.push("the last save was interrupted and has been finished now; the project is complete".to_string());
@@ -1329,6 +1438,13 @@ fn settle_one(root: &Path, dir: &Path, record: &CommitRecord, out: &mut Settled)
                     out.notices.push(
                         "the interrupted save is sorted out, but its folder could not be removed; saving again or opening the project finishes it".to_string(),
                     );
+                    // The record may still be there: a save must not write a second one beside it.
+                    if for_save && matches!(read_commit(dir), RecordState::Valid(_)) && left.is_none() {
+                        *left = Some(format!(
+                            "the folder {} of the last save could not be removed ({e}); saving is not started while its record is still here — try again once it can be removed",
+                            dir.display()
+                        ));
+                    }
                 }
                 return;
             }
@@ -1339,7 +1455,11 @@ fn settle_one(root: &Path, dir: &Path, record: &CommitRecord, out: &mut Settled)
             Err(_) => continue, // changed meanwhile: decide again from the record
         }
     }
-    set_aside(root, dir, out, &SetAside::Unresolvable);
+    if let SetAsideResult::Failed(sentence) = set_aside(root, dir, out, &SetAside::Unresolvable) {
+        if left.is_none() {
+            *left = Some(sentence);
+        }
+    }
 }
 
 /// Why a folder is set aside, for the one plain sentence that says so.
@@ -1352,15 +1472,41 @@ enum SetAside {
     Unresolvable,
 }
 
+/// What moving a save folder aside did.
+enum SetAsideResult {
+    /// Renamed to `unfinished-save-<date>-<n>`; the sentence was pushed to `out.notices`.
+    Moved,
+    /// The rename failed after the retries; the folder stays as it was and the one plain sentence
+    /// was pushed to `out.notices` (finding 5: never silent). The sentence is returned so a save
+    /// can refuse rather than write a second record beside the one that is still here (rule 6).
+    Failed(String),
+}
+
 /// Renames a save folder once to `unfinished-save-<date>-<n>/` and says so in one plain sentence
 /// (rule 5). It never blocks anything, is never read as part of the project, is not taken into a
-/// bundle and is not mentioned again on later opens. The folder is always kept.
-fn set_aside(root: &Path, dir: &Path, out: &mut Settled, why: &SetAside) {
+/// bundle and is not mentioned again on later opens. The folder is always kept. The rename is
+/// retried like `rename_replace` (on Windows a folder cannot be renamed while a program holds a
+/// file inside it open); when it still fails, the sentence is said all the same (finding 5).
+fn set_aside(root: &Path, dir: &Path, out: &mut Settled, why: &SetAside) -> SetAsideResult {
     let (y, mo, d, ..) = civil_utc(unix_now());
     let date = format!("{y:04}-{mo:02}-{d:02}");
     for n in 1..1000u32 {
         let target = root.join(format!("{SET_ASIDE_PREFIX}{date}-{n}"));
-        match rename_noreplace(dir, &target) {
+        let mut wait = Duration::from_millis(20);
+        let mut attempt = 0;
+        let renamed = loop {
+            match rename_noreplace(dir, &target) {
+                Ok(()) => break Ok(()),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => break Err(e),
+                Err(e) if attempt < 8 && cfg!(windows) && super::is_briefly_held(e.raw_os_error()) => {
+                    std::thread::sleep(wait);
+                    wait = (wait * 2).min(Duration::from_millis(500));
+                    attempt += 1;
+                }
+                Err(e) => break Err(e),
+            }
+        };
+        match renamed {
             Ok(()) => {
                 let name = target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                 let sentence = match why {
@@ -1383,15 +1529,33 @@ fn set_aside(root: &Path, dir: &Path, out: &mut Settled, why: &SetAside) {
                     ),
                 };
                 out.notices.push(sentence);
-                return;
+                return SetAsideResult::Moved;
             }
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(e) => {
                 log::warn!("{} could not be set aside: {e}", dir.display());
-                return;
+                let name = dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                let sentence = match why {
+                    SetAside::NoRecord => format!(
+                        "the folder {name} holds files of a save that stopped before anything was replaced and could not be moved aside ({e}); it can be deleted when nothing is missing"
+                    ),
+                    SetAside::DamagedRecord => format!(
+                        "the folder {name} holds a save record this version cannot read and could not be moved aside ({e}); the project may hold files of two saves — keep that folder until the project has been checked"
+                    ),
+                    SetAside::Unresolvable => format!(
+                        "the project may hold files of two saves; the folder {name} holds the rest of the interrupted save and could not be moved aside ({e}) — keep that folder until the project has been checked; saving works again once it can be moved"
+                    ),
+                };
+                out.notices.push(sentence.clone());
+                return SetAsideResult::Failed(sentence);
             }
         }
     }
+    // Every name is taken: say so rather than stay silent.
+    let name = dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let sentence = format!("the project may hold files of two saves; the folder {name} holds the rest of an interrupted save and no free name was found to move it aside — keep that folder until the project has been checked");
+    out.notices.push(sentence.clone());
+    SetAsideResult::Failed(sentence)
 }
 
 /// What a read-only open finds in the save folders of `root`. It writes nothing.
@@ -1461,17 +1625,16 @@ fn certify_read_only(root: &Path, dir: &Path, record: &CommitRecord) -> Result<C
     let mut all_old = true;
     let mut all_new = true;
     for f in &record.files {
-        let d = classify_dest(root, f).map_err(|s| s.settle_sentence(root))?;
+        let d = classify_dest(root, dir, f).map_err(|s| s.settle_sentence(root))?;
         let s = classify_staged(dir, f).map_err(|s| s.settle_sentence(root))?;
         match (d, s) {
             (Dest::Old, FileState::Whole) => all_new = false,
             (Dest::Absent, FileState::Whole) if f.place.is_none() => all_new = false,
             (Dest::Absent, FileState::Whole) => {
-                // The old file may already be aside (a crash between the two renames): that is
-                // partly swapped, not untouched.
-                if !matches!(oldcopy_of(dir, f).map_err(|s| s.settle_sentence(root))?, FileState::Whole) {
-                    all_old = false;
-                }
+                // The place is empty although the file had one: a crash between the two renames
+                // (the old file lies aside in the save folder) or a lost file — partly swapped
+                // either way, not the untouched old state.
+                all_old = false;
                 all_new = false;
             }
             (Dest::New, _) => all_old = false,

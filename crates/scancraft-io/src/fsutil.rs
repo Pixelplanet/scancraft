@@ -3,10 +3,13 @@
 //!
 //! A project save ([`save::save_set`]) writes the whole new set of files into a folder of its own
 //! inside the project folder, records them in `commit.json`, and only then swaps them in with
-//! replacing renames, the project file last. An interrupted swap is only ever finished, never
-//! undone ([`save::settle_save_folders`], on the open and before every save); anything else is set
-//! aside as `unfinished-save-<date>-<n>/`, which never blocks a later save. `atomic_write` of a
-//! single file outside a save keeps its own temporary name, as before.
+//! replacing renames, the project file last. **A save that cannot finish goes back at once** — an
+//! unfinished swap exists only after a crash or a power loss; an open or a save that finds a
+//! record either finishes it (every staged file there and whole) or puts it back (every old file
+//! there), finishing preferred, and a save whose project file is verifiably in place is never put
+//! back ([`save::settle_save_folders`]). Anything unresolvable is set aside as
+//! `unfinished-save-<date>-<n>/`, which never blocks a later save. `atomic_write` of a single file
+//! outside a save keeps its own temporary name, as before.
 
 use std::fs::{self, File, Metadata};
 use std::io::{self, BufWriter, Read, Write};

@@ -905,3 +905,386 @@
         }
         assert!(hit > 0, "no operation hit the record write");
     }
+
+    /// A large file whose first and last 64 KiB are the same for every mark: only the middle
+    /// differs, so a fingerprint of the edges cannot tell two marks apart (finding 1).
+    fn patterned(len: usize) -> Vec<u8> {
+        (0..len).map(|i| (i % 251) as u8).collect()
+    }
+
+    fn with_middle_mark(base: &[u8], mark: &[u8]) -> Vec<u8> {
+        let mut v = base.to_vec();
+        let at = v.len() / 2;
+        v[at..at + mark.len()].copy_from_slice(mark);
+        v
+    }
+
+    /// Finding 1 (high), held file without a crash: old and new keyframes have the same length
+    /// and differ only in the middle. The swap stops at the held project file; the put-back must
+    /// restore the old keyframes too — old and new are not "the same content" because their edges
+    /// match. On the old code the false same-content verdict left the new keyframes in place and
+    /// deleted the old copy with the save folder.
+    #[test]
+    fn a_same_length_change_in_the_middle_is_put_back_when_the_swap_fails() {
+        let root = temp("mid-change-putback");
+        let base = patterned(200 * 1024);
+        let old_kf = with_middle_mark(&base, b"OLD-MIDDLE");
+        let new_kf = with_middle_mark(&base, b"NEW-MIDDLE");
+        write_files(
+            &root,
+            &[(PROJECT, b"old project file"), ("pass-1/keyframes.bin", &old_kf), ("pass-1/views.bin", b"old views")],
+        );
+        let before = snapshot(&root);
+        block_replacing(Some(&root.join(PROJECT)));
+        let result = save_set(&root, || Ok(PROJECT.to_string()), || {
+            atomic_write(&root.join("pass-1/keyframes.bin"), &new_kf).map_err(|e| e.to_string())?;
+            atomic_write(&root.join("pass-1/views.bin"), b"new views!!").map_err(|e| e.to_string())?;
+            atomic_write(&root.join(PROJECT), b"new project file v2").map_err(|e| e.to_string())?;
+            Ok(())
+        });
+        block_replacing(None);
+        assert!(result.is_err(), "the held project file stops the save: {result:?}");
+        assert_eq!(snapshot(&root), before, "the whole old state is back, the keyframes included");
+        assert!(save_folder_entries(&root).is_empty(), "left over: {:?}", save_folder_entries(&root));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Finding 1 (high), crash before the swap: the same same-length middle change. The open must
+    /// finish the save — the staged new keyframes go in place — not mistake the old place for the
+    /// new file because the length and the edge fingerprint match, skip it and delete the staged
+    /// change with the folder.
+    #[test]
+    fn a_crash_before_the_swap_with_a_same_length_change_is_finished_and_the_change_kept() {
+        let root = temp("mid-change-crash");
+        let base = patterned(200 * 1024);
+        let old_kf = with_middle_mark(&base, b"OLD-MIDDLE");
+        let new_kf = with_middle_mark(&base, b"NEW-MIDDLE");
+        write_files(
+            &root,
+            &[(PROJECT, b"old project file"), ("pass-1/keyframes.bin", &old_kf), ("pass-1/views.bin", b"old views")],
+        );
+        interrupted_save_for_test(
+            &root,
+            PROJECT,
+            &[("pass-1/keyframes.bin", &new_kf), ("pass-1/views.bin", b"new views!!"), (PROJECT, b"new project file v2")],
+            &[],
+        );
+        let settled = settle_save_folders(&root);
+        assert!(settled.refused.is_none(), "{:?}", settled.refused);
+        assert_eq!(fs::read(root.join("pass-1/keyframes.bin")).unwrap(), new_kf, "the staged change is put in place");
+        assert_eq!(fs::read(root.join(PROJECT)).unwrap(), b"new project file v2");
+        assert_eq!(fs::read(root.join("pass-1/views.bin")).unwrap(), b"new views!!");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Finding 2 (high), record time: an old file that cannot be read when the record is written
+    /// (held open by another program) fails the save BEFORE the record — an empty old fingerprint
+    /// would make the place unverifiable later and the put-back impossible. On the old code the
+    /// unreadable fingerprint was swallowed and the save went on.
+    #[cfg(unix)]
+    #[test]
+    fn an_old_file_that_cannot_be_read_when_the_record_is_written_fails_the_save_before_anything_is_replaced() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = temp("unreadable-old");
+        write_files(&root, &old_files());
+        let before = snapshot(&root);
+        let views = root.join("pass-1/views.bin");
+        fs::set_permissions(&views, fs::Permissions::from_mode(0o000)).unwrap();
+        let result = save_new(&root);
+        fs::set_permissions(&views, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(result.is_err(), "the save refuses before its record: {result:?}");
+        assert_eq!(snapshot(&root), before, "nothing was replaced");
+        assert!(save_folder_entries(&root).is_empty(), "left over: {:?}", save_folder_entries(&root));
+        // The next save works once the file can be read.
+        save_new(&root).unwrap_or_else(|e| panic!("the next save failed: {e}"));
+        assert_eq!(snapshot(&root), expected(&new_files()));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Finding 2 (high), put-back: one file that cannot be verified or moved must not abort the
+    /// whole go-back — every other file is still restored, and the one problem is reported. On
+    /// the old code the first problem returned early and the files after it stayed new (a mix).
+    #[test]
+    fn a_go_back_restores_every_file_it_can_and_reports_the_one_it_cannot() {
+        let root = temp("goback-continues");
+        write_files(&root, &old_files());
+        let dir = crashed_save(&root);
+        let record = match read_commit(&dir) {
+            RecordState::Valid(r) => r,
+            _ => panic!("no valid record"),
+        };
+        // Simulate the swap of keyframes and views (the project file not yet): old aside, new in place.
+        for rel in ["pass-1/keyframes.bin", "pass-1/views.bin"] {
+            let oldcopy = dir.join(OLD_AREA).join(rel);
+            fs::create_dir_all(oldcopy.parent().unwrap()).unwrap();
+            fs::rename(root.join(rel), &oldcopy).unwrap();
+            fs::rename(dir.join(rel), root.join(rel)).unwrap();
+        }
+        // views cannot be moved back (held); keyframes, later in the reverse loop, can.
+        block_replacing(Some(&root.join("pass-1/views.bin")));
+        let result = goback_files(&root, &dir, &record);
+        block_replacing(None);
+        assert!(result.is_err(), "the held file is reported: {}", result.err().map(|e| e.to_string()).unwrap_or_default());
+        assert_eq!(fs::read(root.join("pass-1/keyframes.bin")).unwrap(), b"old keyframes", "the file after the held one is still restored");
+        assert_eq!(fs::read(root.join("pass-1/views.bin")).unwrap(), b"new views!!", "the held file is left and reported");
+        assert_eq!(fs::read(root.join(PROJECT)).unwrap(), b"old project file", "the never-swapped project file is left alone");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Finding 5 (low): a set-aside that fails is not silent — the one plain sentence is still
+    /// said (the project may hold files of two saves, the folder is kept), and the open never
+    /// blocks. On the old code the failure was only a log line.
+    #[test]
+    fn a_set_aside_that_fails_still_says_the_sentence_and_never_blocks_the_open() {
+        let root = temp("setaside-fails");
+        write_files(&root, &old_files());
+        crashed_save(&root);
+        // A third project version: neither finishing nor putting back is possible (rule 5).
+        fs::write(root.join(PROJECT), b"another project file entirely").unwrap();
+        // The folder cannot be moved aside: the project folder is read-only.
+        let mut perms = fs::metadata(&root).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&root, perms).unwrap();
+        let settled = settle_save_folders(&root);
+        let mut perms = fs::metadata(&root).unwrap().permissions();
+        perms.set_readonly(false);
+        fs::set_permissions(&root, perms).unwrap();
+        assert!(settled.refused.is_none(), "the open never blocks: {:?}", settled.refused);
+        assert!(
+            settled.notices.iter().any(|n| n.contains("two saves")),
+            "the sentence is said even when the folder could not be moved: {:?}",
+            settled.notices
+        );
+        assert_eq!(save_folder_entries(&root).len(), 1, "the folder is kept: {:?}", save_folder_entries(&root));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Finding 5 (low) with rule 6: when the existing record cannot be set aside, a save refuses
+    /// instead of writing a second record beside it. On the old code the silent failure let the
+    /// save proceed and write its own record next to the first.
+    #[cfg(unix)]
+    #[test]
+    fn a_save_refuses_when_an_existing_record_cannot_be_set_aside_instead_of_writing_a_second_one() {
+        let root = temp("setaside-save-refuses");
+        write_files(&root, &old_files());
+        let dir = crashed_save(&root);
+        fs::write(root.join(PROJECT), b"another project file entirely").unwrap();
+        let mut perms = fs::metadata(&root).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&root, perms).unwrap();
+        let result = save_new(&root);
+        let mut perms = fs::metadata(&root).unwrap().permissions();
+        perms.set_readonly(false);
+        fs::set_permissions(&root, perms).unwrap();
+        let err = result.expect_err("the save refuses rather than writing a second record");
+        let name = dir.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(err.contains(&name), "the refusal names the folder that could not be set aside: {err}");
+        assert_eq!(save_folder_entries(&root), vec![name], "no second record folder");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Not counted in the review: after a save was reported, a clean-up that failed (the record
+    /// and folder are still there) must never lead a later open to UNDO that save. Once the
+    /// project file — swapped last — verifiably holds the new content, the save is committed: the
+    /// open finishes or sets aside, never puts back. On the old code a lost new file flipped the
+    /// decision to put-back and restored the whole old state over the reported save.
+    #[test]
+    fn a_finished_swap_whose_clean_up_failed_is_never_put_back_by_a_later_open() {
+        let root = temp("committed-never-goback");
+        write_files(&root, &old_files());
+        let dir = crashed_save(&root);
+        let record = match read_commit(&dir) {
+            RecordState::Valid(r) => r,
+            _ => panic!("no valid record"),
+        };
+        // Simulate the whole swap, as if it had finished and the clean-up then failed (record kept).
+        for f in &record.files {
+            let dest = root.join(&f.path);
+            if f.place.is_some() {
+                let oldcopy = dir.join(OLD_AREA).join(&f.path);
+                fs::create_dir_all(oldcopy.parent().unwrap()).unwrap();
+                fs::rename(&dest, &oldcopy).unwrap();
+            }
+            fs::rename(dir.join(&f.path), &dest).unwrap();
+        }
+        // One new file is lost meanwhile (user cleanup, antivirus).
+        fs::remove_file(root.join("pass-1/keyframes.bin")).unwrap();
+        let settled = settle_save_folders(&root);
+        assert!(settled.refused.is_none(), "{:?}", settled.refused);
+        assert_eq!(fs::read(root.join(PROJECT)).unwrap(), b"new project file v2", "the reported save is not undone");
+        assert!(!root.join("pass-1/keyframes.bin").exists(), "the old keyframes are not restored over the loss");
+        assert!(settled.notices.iter().any(|n| n.contains("two saves")), "{:?}", settled.notices);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Finding 7a: the swap re-checks every place against the record before it overwrites it —
+    /// stamp AND whole-content hash. A same-length rewrite within the time tolerance (somebody
+    /// wrote the file meanwhile) must stop the swap, not be moved aside and replaced. Switching
+    /// the hash check off (the stamp alone) lets the swap run over the changed file.
+    #[test]
+    fn f7a_the_swap_overwrites_no_place_that_changed_meanwhile() {
+        let root = temp("f7a-changed-place");
+        write_files(&root, &old_files());
+        let dir = interrupted_save_for_test(&root, PROJECT, &new_files(), &[]);
+        let record = match read_commit(&dir) {
+            RecordState::Valid(r) => r,
+            _ => panic!("no valid record"),
+        };
+        // Somebody rewrites the first file: same length, within the 2 s stamp tolerance.
+        fs::write(root.join("pass-1/keyframes.bin"), b"OLD KEYFRAMES").unwrap();
+        let result = swap_forward(&root, &dir, &record);
+        assert!(matches!(result, Err(Stop::Changed { .. })), "a changed place stops the swap");
+        assert_eq!(fs::read(root.join("pass-1/keyframes.bin")).unwrap(), b"OLD KEYFRAMES", "the changed file is untouched");
+        assert!(dir.join("pass-1/keyframes.bin").exists(), "the staged file stays");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Finding 7b: every staged file is re-verified (length and whole-content hash) before it is
+    /// placed. A staged file corrupted in the middle at the same length must stop the swap.
+    /// Switching the check off places the corrupted bytes.
+    #[test]
+    fn f7b_the_swap_places_no_staged_file_that_is_not_whole() {
+        let root = temp("f7b-staged-corrupt");
+        write_files(&root, &old_files());
+        let base = patterned(200 * 1024);
+        let new_kf = with_middle_mark(&base, b"NEW-MIDDLE");
+        let dir = interrupted_save_for_test(
+            &root,
+            PROJECT,
+            &[("pass-1/keyframes.bin", &new_kf), ("pass-1/views.bin", b"new views!!"), (PROJECT, b"new project file v2")],
+            &[],
+        );
+        let record = match read_commit(&dir) {
+            RecordState::Valid(r) => r,
+            _ => panic!("no valid record"),
+        };
+        // The staged file is corrupted in the middle, at the same length (a pulled stick, an
+        // antivirus, a user cleanup).
+        let staged = dir.join("pass-1/keyframes.bin");
+        let corrupted = with_middle_mark(&new_kf, b"CORRUPTED");
+        fs::write(&staged, &corrupted).unwrap();
+        let before = snapshot(&root);
+        let result = swap_forward(&root, &dir, &record);
+        assert!(matches!(result, Err(Stop::StagedLost { .. })), "a damaged staged file stops the swap");
+        assert_eq!(snapshot(&root), before, "nothing was placed");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Finding 7c: a place counts as the new content only when the staged file is gone AND the
+    /// whole-content hash matches — the length alone never does. Here a crash swapped the
+    /// keyframes, and somebody then rewrote the place at the same length: the open must set the
+    /// folder aside (two saves), not finish the save over the foreign bytes. Switching the hash
+    /// check off finishes the save and mixes the third content in.
+    #[test]
+    fn f7c_a_same_length_rewrite_of_a_swapped_file_is_not_the_new_content() {
+        let root = temp("f7c-third-content");
+        write_files(&root, &old_files());
+        let dir = crashed_save(&root);
+        // Simulate the crash mid-swap: the keyframes are in place, their old copy aside.
+        let oldcopy = dir.join(OLD_AREA).join("pass-1/keyframes.bin");
+        fs::create_dir_all(oldcopy.parent().unwrap()).unwrap();
+        fs::rename(root.join("pass-1/keyframes.bin"), &oldcopy).unwrap();
+        fs::rename(dir.join("pass-1/keyframes.bin"), root.join("pass-1/keyframes.bin")).unwrap();
+        // Somebody rewrites the place meanwhile: the same length as the new file, other bytes.
+        fs::write(root.join("pass-1/keyframes.bin"), b"THIRD KEYFRAMES").unwrap();
+        let settled = settle_save_folders(&root);
+        assert!(settled.refused.is_none(), "{:?}", settled.refused);
+        assert_eq!(fs::read(root.join(PROJECT)).unwrap(), b"old project file", "the project file stays old");
+        assert_eq!(fs::read(root.join("pass-1/views.bin")).unwrap(), b"old views", "nothing else was finished");
+        assert_eq!(fs::read(root.join("pass-1/keyframes.bin")).unwrap(), b"THIRD KEYFRAMES", "the foreign bytes are left alone");
+        let entries = save_folder_entries(&root);
+        assert_eq!(entries.len(), 1, "{:?}", entries);
+        assert!(entries[0].starts_with(SET_ASIDE_PREFIX), "the folder is set aside: {:?}", entries);
+        assert!(settled.notices.iter().any(|n| n.contains("two saves")), "{:?}", settled.notices);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Finding 7d: a file the save can do without (optional) does not stop the swap when its
+    /// place is held — the old file stays, the staged file is KEPT (while it exists the place
+    /// cannot be taken for the new content, finding 1), and the save goes on without the file.
+    /// Switching the branch off fails the whole swap; deleting the staged file loses the new
+    /// content.
+    #[test]
+    fn f7d_an_optional_file_that_cannot_be_placed_keeps_its_staged_file() {
+        let root = temp("f7d-optional");
+        write_files(&root, &old_files());
+        let dir = interrupted_save_for_test(&root, PROJECT, &new_files(), &[]);
+        // The first file becomes one the save can do without.
+        let record_path = dir.join(COMMIT_FILE);
+        let mut record: CommitRecord = serde_json::from_slice(&fs::read(&record_path).unwrap()).unwrap();
+        record.files[0].optional = true;
+        fs::write(&record_path, serde_json::to_vec(&record).unwrap()).unwrap();
+        let record = match read_commit(&dir) {
+            RecordState::Valid(r) => r,
+            _ => panic!("no valid record"),
+        };
+        block_replacing(Some(&root.join("pass-1/keyframes.bin")));
+        let result = swap_forward(&root, &dir, &record);
+        block_replacing(None);
+        assert!(result.is_ok(), "the save goes on without the optional file");
+        assert_eq!(fs::read(root.join("pass-1/keyframes.bin")).unwrap(), b"old keyframes", "the old file stays");
+        assert!(dir.join("pass-1/keyframes.bin").exists(), "the staged file is kept");
+        assert_eq!(fs::read(root.join("pass-1/views.bin")).unwrap(), b"new views!!", "the other files are placed");
+        assert_eq!(fs::read(root.join(PROJECT)).unwrap(), b"new project file v2", "the project file is placed");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Finding 7e: a record that names a path outside the project folder is never acted on.
+    /// Without the path check the record validates and the finish writes the staged file to
+    /// `../<name>.bin` — outside the project. (The older test with a `../` path passed without
+    /// the check because that record was unfinishable anyway; this one is finishable.)
+    #[test]
+    fn f7e_a_record_path_outside_the_project_is_never_written() {
+        let root = temp("f7e-escape");
+        write_files(&root, &old_files());
+        let escape = root.join("..").join(format!("{}.bin", root.file_name().unwrap().to_string_lossy()));
+        let rel = format!("../{}.bin", root.file_name().unwrap().to_string_lossy());
+        let _ = interrupted_save_for_test(&root, PROJECT, &[(rel.as_str(), b"escaped content"), (PROJECT, b"new project file v2")], &[]);
+        let settled = settle_save_folders(&root);
+        assert!(settled.refused.is_none(), "{:?}", settled.refused);
+        assert!(!escape.exists(), "nothing is written outside the project: {}", escape.display());
+        assert_eq!(fs::read(root.join(PROJECT)).unwrap(), b"old project file", "the project file stays old");
+        let entries = save_folder_entries(&root);
+        assert_eq!(entries.len(), 1, "{:?}", entries);
+        assert!(entries[0].starts_with(SET_ASIDE_PREFIX), "the folder is set aside: {:?}", entries);
+        let _ = fs::remove_file(&escape);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Finding 7f: a record of a newer format refuses the open or save in one plain sentence and
+    /// stays where it is — a newer ScanCraft has to open the project. Switching the refusal off
+    /// sorts the folder away as an ordinary damaged record.
+    #[test]
+    fn f7f_a_newer_record_format_refuses_and_stays() {
+        let root = temp("f7f-newer-format");
+        write_files(&root, &old_files());
+        let dir = crashed_save(&root);
+        let record_path = dir.join(COMMIT_FILE);
+        let mut record: CommitRecord = serde_json::from_slice(&fs::read(&record_path).unwrap()).unwrap();
+        record.format = 999;
+        fs::write(&record_path, serde_json::to_vec(&record).unwrap()).unwrap();
+        let before = snapshot(&root);
+        let settled = settle_save_folders(&root);
+        assert!(settled.refused.as_deref().is_some_and(|s| s.contains("newer format")), "{:?}", settled.refused);
+        assert_eq!(snapshot(&root), before, "nothing was touched");
+        let entries = save_folder_entries(&root);
+        assert_eq!(entries.len(), 1, "{:?}", entries);
+        assert!(entries[0].starts_with(SAVE_FOLDER_PREFIX), "the folder stays: {:?}", entries);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Finding 7g: the read-only look refuses a damaged record in one plain sentence (a normal
+    /// open sorts it out). Switching the refusal off opens the project over a folder whose
+    /// record cannot be read.
+    #[test]
+    fn f7g_the_read_only_look_refuses_a_damaged_record() {
+        let root = temp("f7g-damaged-readonly");
+        write_files(&root, &old_files());
+        let dir = crashed_save(&root);
+        fs::write(dir.join(COMMIT_FILE), b"this is no record").unwrap();
+        match inspect_save_folders_read_only(&root) {
+            ReadOnlySave::Refuse(s) => assert!(s.contains("damaged"), "{s}"),
+            _ => panic!("a damaged record refuses the read-only open"),
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
