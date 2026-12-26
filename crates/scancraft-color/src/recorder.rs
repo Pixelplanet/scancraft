@@ -9,6 +9,8 @@ use scancraft_core::{ColorFrame, Point3D, SensorFrame, Transform};
 #[derive(Debug, Default)]
 pub struct ColorRecorder {
     selector: KeyframeSelector,
+    places: crate::place::Index,
+    archived: Vec<RgbKeyframe>,
     keyframes: Vec<RgbKeyframe>,
     /// The latest accepted colour frame and its sensor pose.
     last_view: Option<(ColorFrame, Transform)>,
@@ -19,6 +21,17 @@ pub struct ColorRecorder {
 impl ColorRecorder {
     pub fn new(config: SelectorConfig) -> Self {
         Self { selector: KeyframeSelector::new(config), ..Self::default() }
+    }
+
+    /// Earlier sessions are searchable, but never emitted again as new texture views.
+    pub fn seed_places(&mut self, pictures: Vec<RgbKeyframe>) {
+        self.archived = pictures;
+        self.places = Default::default();
+    }
+
+    /// Build the index only when locating, from the pass's own supported surface.
+    pub fn find_place(&mut self, frame: &ColorFrame, cloud: &scancraft_core::PointCloud, tracker: &scancraft_slam::Tracker) -> Option<Transform> {
+        self.places.find(&self.archived, &self.keyframes, frame, cloud, tracker.keyframes())
     }
 
     /// An accepted frame at `sensor_pose` (world <- scanner frame).

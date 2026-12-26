@@ -651,7 +651,7 @@ fn reprojection(camera: &ColorCamera, pose: &Transform, c: &Corr) -> Option<Vec2
 }
 
 /// RANSAC over 3D-3D pairs (sensor point, world point): pose with the most pairs within `tol` mm.
-fn ransac_3d(pairs: &[(Vec3, Vec3)], iterations: usize, tol: f32) -> Option<(Transform, usize)> {
+pub(crate) fn ransac_3d(pairs: &[(Vec3, Vec3)], iterations: usize, tol: f32) -> Option<(Transform, usize)> {
     if pairs.len() < 3 {
         return None;
     }
