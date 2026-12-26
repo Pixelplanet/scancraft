@@ -318,7 +318,9 @@ Attribution (a binary built at `2bd00012`, point 1 only, run on the flagged rows
 every one of them; point 3 is excluded by code reading (`view_starts` is semantically identical before and
 after, and `locate_sweep_frames` is called only by the pipeline), point 4 by the same rows coming out
 identical on the point-1-only binary. Cause of the platter cost: on a flat platter a fit turned about the
-vertical axis keeps its point-to-plane share, because the displaced object points land on the platter, so
+vertical axis keeps its point-to-plane share within the local margin (0.10): the displaced object
+points keep their height above the platter and become outliers, but the objects are under ~10 % of the
+frame's points (the frame is mostly platter), so the share drop stays inside `TURN_LOCAL_MARGIN` and
 `fits_turned` calls the frame "alike turned". A follow-up that also required the turned fit to pass the
 visibility-conflict gate was implemented, measured **inert** (not one row of probe_round, probe_continue, both
 number tables or the slam suite changed — the platter dominates the agree count, so the conflict fraction

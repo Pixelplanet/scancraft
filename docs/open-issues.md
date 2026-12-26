@@ -1799,14 +1799,19 @@ Left open:
   `continue_pass_on_a_platter_in_numbers` it refuses right places at known sides where nothing wrong
   was locked before: three things 28 -> 19 right, uneven 19 -> 11, box 8 -> 0, box off centre 13 -> 4,
   jar + small box 2 -> 0 (wrong 0 in all those rows, before and after). Cause: on a flat platter a fit
-  turned about the vertical axis keeps its point-to-plane share, because the displaced object points
-  land on the platter, so `fits_turned` calls the frame "alike turned". Tried and measured inert (not
+  turned about the vertical axis keeps its point-to-plane share within the local margin (0.10) — the
+  displaced object points keep their height above the platter and become outliers, but the objects are
+  under ~10 % of the frame's points (the frame is mostly platter), so the share drop stays inside
+  `TURN_LOCAL_MARGIN` and `fits_turned` calls the frame "alike turned". Tried and measured inert (not
   committed): requiring the turned fit to pass the visibility-conflict gate too — the platter
   dominates the agree count, so the conflict fraction stays under the 0.08 limit and not one row of
-  probe_round / probe_continue / both number tables / the slam suite changed. Directions that may
-  separate the cases: judge the turned fit by its rmse against the candidate's own noise (a smooth
-  cylinder turned about its axis keeps the rmse, a prism or a displaced object adds a systematic
-  offset — compare in quadrature, `turned^2 <= cand^2 + tol^2`), or count the visibility conflict over
-  the non-platter surfels only.
+  probe_round / probe_continue / both number tables / the slam suite changed. Also analyzed and NOT
+  worth trying as-is: an rmse criterion (rmse is computed over inliers only, and the displaced points
+  are outliers, so the turned rmse stays at the noise level — same blindness class). Levers that do
+  see the displacement: a share margin that scales with the frame's own noise instead of the fixed
+  0.10 (the point-2 own-roughness idea — a fixed tighter margin would let noise alone clear a smooth
+  round part at high noise and re-open the point-1 wrong locks), the visibility conflict counted over
+  the object surfels only (the dominant planar surface excluded from both counts), or the turned
+  agreement computed over the object region only.
 - **Memory while saving a long session.** All pictures of all passes are built in memory: 7.3 GB on a 15-pass
   session. Too much for an 8 GB computer; write them to disk one after the other.
