@@ -701,6 +701,16 @@ stored, but some frames have too few depth points, so empty space could not be c
 everywhere and 1 frame could not be checked against the rest of the pass." After: the same
 sentence without the last clause. No number changes on those runs.
 
+The before/after numbers in one table ("before" = `ebaa9a97`, "after" = `7a2411b1`):
+
+| Suite | Runs | Changed by this fix | Before -> after |
+| --- | --- | --- | --- |
+| `review_passes` block/brick x 5 faults x seeds 4411/5522/6633 | 30 | 0 cases | every number identical; all repairs kept (`driftturn` wrong 49.6 -> 0.0 % as before); 0 right frames set aside; 2 far runs are the same pre-existing refusals |
+| `hard_passes` seeds 4411/5522/6633 | 741 passes | 1 pass (the review's case) | `bracket long 600 drift 3` seed 4411: worst 2.00°/8.9 mm -> 2.67°/11.96 mm becomes -> 0.16°/0.64 mm; wrong 33.02 -> 0.19 % becomes -> 0.0 %; all other 740 passes bit-identical, 0 repairs lost, 0 p95 worse, 0 new far passes |
+| small/far cases of finding 1 (seeds 8123, 9077, 31-35, 2468) | 18 | 0 numbers; 2 summary wordings | every frame bit-for-bit as stored, p95 identical (finding 1 untouched); 2 Unchanged summaries drop an untrue clause (above) |
+| fresh seeds 6111/7222/8333, review matrix | 30 | 0 cases | byte-identical before/after; pre-existing flagged runs identical on both sides (Targets below) |
+| fresh seeds 6111/7222/8333, small/far | 6 | 0 | byte-identical before/after; all bit-for-bit as stored |
+
 ### Targets (run 2)
 
 - **No kept frame more than 10° / 40 mm off — met everywhere the check acted on the known
