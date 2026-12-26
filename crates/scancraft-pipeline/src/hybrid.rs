@@ -235,7 +235,7 @@ mod tests {
             }
             let prepared = pooled.then(|| preparer.prepare(&frame).unwrap());
             let status = match cut {
-                Some(cut) => pipeline.process_object(&frame, prepared, cut, true, &mut tracker),
+                Some(cut) => pipeline.process_object(&frame, prepared, cut, None, true, &mut tracker),
                 None => pipeline.process(&frame, &mut tracker),
             };
             poses.push(status.expect("the wall is in view").current_pose);
@@ -274,7 +274,7 @@ mod tests {
         let mut pipeline = pipeline_with(&config, 200.0, 450.0, &Default::default()).unwrap();
         let mut tracker = Tracker::new();
         let nothing: crate::ObjectCut = &|d| Some(DepthMap { data: vec![0; d.data.len()], ..d.clone() });
-        assert!(pipeline.process_object(&frame(Some(300.0)), None, nothing, true, &mut tracker).is_none());
+        assert!(pipeline.process_object(&frame(Some(300.0)), None, nothing, None, true, &mut tracker).is_none());
         assert!(tracker.fused_points().is_empty() && !tracker.has_model());
     }
 

@@ -15,6 +15,8 @@ use scancraft_io::live_mask::TrackBasis;
 use scancraft_slam::{Keyframe, Tracker};
 
 use crate::capture::CaptureLog;
+use crate::live_ai::LiveBackend;
+use crate::object_masks::{ObjectMasks, ObjectPick};
 use crate::project::{PassMarker, PassMeta};
 use crate::replay::{FrameAction, ReplayFrame, ReplayFrames, ReplayTuning};
 
@@ -277,6 +279,9 @@ pub struct Options {
     /// (the historical meaning, and what `Options` built outside the card means).
     pub window_moved: (bool, bool),
     pub accuracy: AccuracyPreset,
+    /// Track only this object, found by the AI in every picture: for one that was turned by hand in
+    /// front of the scanner. `None`: whatever is in view.
+    pub object: Option<ObjectPick>,
 }
 
 impl Options {
@@ -286,6 +291,7 @@ impl Options {
             window: None,
             window_moved: (false, false),
             accuracy: config.accuracy,
+            object: None,
         }
     }
 
@@ -294,6 +300,8 @@ impl Options {
         ScanConfig {
             tracking: self.tracking,
             accuracy: self.accuracy,
+            // (The object is cut out by its mask, not by a turntable's volume.)
+            turntable_mode: if self.object.is_some() { TurntableMode::HandheldFreeform } else { pass.turntable_mode },
             ..pass.clone()
         }
     }
@@ -407,6 +415,26 @@ pub fn offered_tracking(
         out.push(first.tracking);
     }
     (out, no_colour)
+}
+
+/// Why a recording cannot be tracked by one object alone ([`Options::object`]).
+pub fn object_blocked(record: &CaptureRecord, colour: bool, colour_calibration: bool, tracking: TrackingMode) -> Option<&'static str> {
+    let configs = session_configs(record);
+    let follows = |c: &ScanConfig| {
+        let c = ScanConfig { tracking, turntable_mode: TurntableMode::HandheldFreeform, ..c.clone() };
+        scancraft_pipeline::can_follow_object(&c)
+    };
+    if !configs.iter().all(follows) {
+        Some("Only for Full-field HD and Hybrid HD with Feature or Color tracking")
+    } else if configs.len() > 1 {
+        Some("Not for a pass that was continued")
+    } else if !colour {
+        Some("The AI finds the object in the colour pictures, which this pass did not record")
+    } else if !colour_calibration {
+        Some("This recording does not have the scanner's colour calibration")
+    } else {
+        None
+    }
 }
 
 /// Whether the calibration files hold the colour camera's.
@@ -719,6 +747,8 @@ pub struct Progress {
     /// Thousandths of the recording read; only grows.
     done: std::sync::atomic::AtomicU32,
     pub frames: std::sync::atomic::AtomicUsize,
+    /// Pictures the AI has looked for the object in, of how many ([`Options::object`]).
+    pub pictures: (std::sync::atomic::AtomicUsize, std::sync::atomic::AtomicUsize),
     /// All frames are through; the surface is being built.
     pub building: std::sync::atomic::AtomicBool,
     pub cancel: std::sync::atomic::AtomicBool,
@@ -734,6 +764,12 @@ impl Progress {
     pub fn cancelled(&self) -> bool {
         self.cancel.load(Relaxed)
     }
+
+    /// Pictures done and all, while the AI is still looking for the object.
+    pub fn following(&self) -> Option<(usize, usize)> {
+        let (done, all) = (self.pictures.0.load(Relaxed), self.pictures.1.load(Relaxed));
+        (all > 0 && self.frames.load(Relaxed) == 0).then_some((done, all))
+    }
 }
 
 /// What a run starts from.
@@ -747,6 +783,8 @@ pub struct RunInput {
     pub old: crate::project::PassSource,
     /// Its frame is not that of its live log (replaced or recovered without a link).
     pub unlinked: bool,
+    /// The AI that finds [`Options::object`].
+    pub ai: Option<std::sync::Arc<dyn LiveBackend>>,
 }
 
 /// Frames of a run, live or new.
@@ -838,6 +876,8 @@ pub struct TrackResult {
     pub decoded: usize,
     pub processed: usize,
     pub skipped: std::collections::BTreeMap<&'static str, usize>,
+    /// Pictures the object was found in, of how many ([`Options::object`]).
+    pub object_found: Option<(usize, usize)>,
     pub coverage: Option<Coverage>,
     #[cfg_attr(not(test), allow(dead_code))]
     pub recordings: Recordings,
@@ -867,8 +907,10 @@ impl TrackResult {
         let mut config = self.options.config(&old.scan_config);
         config.turntable_mode = self.motion.unwrap_or(config.turntable_mode);
         // The model is on the turntable, as after a switch while capturing, or no longer is.
-        let track_basis = if self.found_turntable {
+        let track_basis = if self.found_turntable || self.options.object.is_some() {
             Some(TrackBasis::Object)
+        } else if old.tracked_again.as_ref().is_some_and(|t| t.object.is_some()) {
+            None
         } else if old.scan_config.turntable_mode.is_turntable()
             && !config.turntable_mode.is_turntable()
         {
@@ -921,6 +963,7 @@ pub fn run(input: RunInput, progress: &Progress) -> Result<TrackResult, String> 
         options,
         old,
         unlinked,
+        ai,
     } = input;
     let configs = session_configs(&log.record);
     // Sessions captured in modes that no single one can stand in for keep their own.
@@ -934,11 +977,27 @@ pub fn run(input: RunInput, progress: &Progress) -> Result<TrackResult, String> 
     let record = &log.record;
     let recordings = check_recordings(record, &pass_dir);
     let gaps = LiveGaps::of(&log);
+    let masks: Option<ObjectMasks> = match &options.object {
+        None => None,
+        Some(pick) => {
+            object_blocked(record, recordings.colour, has_colour_calibration(&log.calibration), options.tracking).map_or(Ok(()), |why| Err(why.to_string()))?;
+            let go_on = |done: usize, of: usize| {
+                progress.pictures.0.store(done, Relaxed);
+                progress.pictures.1.store(of, Relaxed);
+                !progress.cancelled()
+            };
+            let ai = ai.ok_or("the AI models are not installed")?;
+            Some(crate::object_masks::follow(&crate::object_masks::Pictures::of(&log, &pass_dir)?, pick, &*ai, &go_on)?)
+        }
+    };
     let change = |c: &mut ScanConfig| {
         if one_for_all {
             c.tracking = options.tracking;
         }
         c.accuracy = options.accuracy;
+        if options.object.is_some() {
+            c.turntable_mode = TurntableMode::HandheldFreeform;
+        }
     };
     // The rules a new pass would run with today, whatever the record names.
     let line_pieces = |o: &mut scancraft_pipeline::PipelineOptions| {
@@ -971,6 +1030,7 @@ pub fn run(input: RunInput, progress: &Progress) -> Result<TrackResult, String> 
         keep_readable: true,
         pair_by_rule: true,
         fill_gates: true,
+        object: masks.as_ref(),
         ..Default::default()
     };
     let map = meta.marker_map.as_ref().map(|m| &m.map);
@@ -1048,9 +1108,10 @@ pub fn run(input: RunInput, progress: &Progress) -> Result<TrackResult, String> 
         r.decoded,
         started.elapsed().as_secs_f32()
     );
+    // (Of one object the old surface, with all that stood round it, says nothing.)
     let coverage = link
         .transform()
-        .filter(|_| !old_points.is_empty())
+        .filter(|_| !old_points.is_empty() && masks.is_none())
         .map(|_| {
             let new: Vec<Vec3> = points.iter().map(|p| Vec3::from(p.position)).collect();
             Coverage {
@@ -1084,15 +1145,16 @@ pub fn run(input: RunInput, progress: &Progress) -> Result<TrackResult, String> 
             sessions(&[i])
         ));
     }
-    if !r.ai_masked_sessions.is_empty() {
+    if !r.ai_masked_sessions.is_empty() && masks.is_none() {
         keep_only.push(format!("{} ran with the live object mask, which was not recorded: the background is in the new result", sessions(&r.ai_masked_sessions)));
     }
-    if !r.unmappable_mask_sessions.is_empty() {
+    if !r.unmappable_mask_sessions.is_empty() && masks.is_none() {
         keep_only.push(format!("{} has a recorded live object mask whose frame numbers cannot be brought together with the recording: the masks would cut the wrong frames", sessions(&r.unmappable_mask_sessions)));
     }
-    // A pass that never had points has nothing to lose its place against.
+    // A pass that never had points has nothing to lose its place against. Nor has one of an object
+    // that was turned by hand: the old result followed what stood still round it.
     if let Link::None { why, .. } = &link {
-        if !old_points.is_empty() {
+        if !old_points.is_empty() && masks.is_none() {
             keep_only.push(format!(
                 "its place against the old pass is not known: {why}"
             ));
@@ -1114,6 +1176,7 @@ pub fn run(input: RunInput, progress: &Progress) -> Result<TrackResult, String> 
         decoded: r.decoded,
         processed: r.rows.len(),
         skipped: r.skipped,
+        object_found: masks.as_ref().map(|m| (m.found(), m.pictures())),
         coverage,
         recordings,
         motion: r.motion,
@@ -1201,6 +1264,10 @@ pub struct TrackedAgain {
     /// The alignment's quality (RMS mm, overlap) was measured on the surface before this one.
     /// No RMS: it was not measured.
     pub old_quality: Option<(Option<f32>, f32)>,
+    /// Only this object was tracked, found by the AI in `found` of `pictures` pictures.
+    pub object: Option<ObjectPick>,
+    pub found: u64,
+    pub pictures: u64,
 }
 
 /// The part of an alignment's quality that tells whether it is still the one measured before (an RMS
@@ -1245,6 +1312,9 @@ impl TrackedAgain {
         }));
         if self.kept_markers {
             lines.push("The markers are those of the old result".into());
+        }
+        if self.object.is_some() {
+            lines.push(format!("Only the object was tracked: the AI found it in {} of {} pictures", self.found, self.pictures));
         }
         lines.join("\n")
     }

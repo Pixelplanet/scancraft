@@ -2292,6 +2292,9 @@ impl ScanCraftApp {
         if let Some(why) = pass.continue_unread() {
             return Some(why);
         }
+        if pass.meta.tracked_again.as_ref().is_some_and(|t| t.object.is_some()) {
+            return Some("This pass holds only the object the AI cut out: start a new pass and align it".into());
+        }
         let Some(conn) = &self.connection else { return Some("Connect a scanner first".into()) };
         if self.capture != Capture::Idle {
             return Some("Stop the capture first".into());
@@ -5339,6 +5342,12 @@ impl ScanCraftApp {
     /// (`live_ai::mask_off_reason`): such a pass is captured unmasked.
     pub fn live_mask_off_reason(&self) -> Option<String> {
         crate::live_ai::mask_off_reason(self.connection.as_ref().map(|c| &c.capabilities), &self.hint_config())
+    }
+
+    /// Whether a pass with the live AI mask tracks only the object in the chosen scan mode, always
+    /// (`mask_wait.rs`): there is no "Scene" to choose then.
+    pub fn live_mask_follows_object(&self) -> bool {
+        self.live_ai.frames_wait(&self.hint_config())
     }
 
     /// Whether a stream (Live Preview or a capture) is running that the live mask reports on.

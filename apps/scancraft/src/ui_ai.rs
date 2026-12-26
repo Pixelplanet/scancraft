@@ -520,7 +520,7 @@ pub fn scan_live_ai_controls(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
         // frame with no way back.
         let toggle = ui.add_enabled(has_rgb || enabled, egui::Checkbox::new(&mut enabled, "Capture only the locked object"));
         let toggle = if has_rgb || enabled {
-            toggle.on_hover_text("Cuts every depth frame to the object you click in the colour view. Nothing is captured until the object is locked, or while it is lost. Works in passes with colour and the scanner's own depth image (Full-field HD); other passes are captured whole.")
+            toggle.on_hover_text("Cuts every depth frame to the object you click in the colour view. Nothing is captured until the object is locked, or while it is lost. Works in passes with colour in Full-field HD, and in Hybrid HD without a turntable; other passes are captured whole.")
         } else if app.connection.is_none() {
             toggle.on_disabled_hover_text("Connect a scanner with a colour camera to use the AI mask")
         } else {
@@ -595,16 +595,25 @@ pub fn scan_live_ai_controls(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
                 kit::value_text(ui, &format!("{lag}{suffix}"), lagging);
             });
         }
-        let mut erode = app.settings.live_ai_erode;
-        if ui
-            .checkbox(&mut erode, "Trim mask edge")
-            .on_hover_text("Shrinks the mask edge to keep background points out: 2 px when the mask is fresh, up to a few more when it lags behind the camera. Costs a thin rim of the object (about 5 % of the points); turn off to keep every edge point")
-            .changed()
-        {
-            app.settings.live_ai_erode = erode;
-            app.sync_live_ai_setting();
+        if app.live_mask_follows_object() {
+            kit::note_with_tip(
+                ui,
+                "Only the object is tracked: turn it by hand, or move the scanner round it.",
+                "What stands still behind the object is not used in this mode, so the object may be turned by hand while the scanner stays where it is. The capture runs about a quarter of a second behind, because each frame waits for the AI.",
+            );
+            kit::note(ui, crate::live_ai::ROUND_OBJECT_HINT);
+        } else {
+            let mut erode = app.settings.live_ai_erode;
+            if ui
+                .checkbox(&mut erode, "Trim mask edge")
+                .on_hover_text("Shrinks the mask edge to keep background points out: 2 px when the mask is fresh, up to a few more when it lags behind the camera. Costs a thin rim of the object (about 5 % of the points); turn off to keep every edge point")
+                .changed()
+            {
+                app.settings.live_ai_erode = erode;
+                app.sync_live_ai_setting();
+            }
+            scene_choice_rows(app, ui, &hud);
         }
-        scene_choice_rows(app, ui, &hud);
         if hud.held_frames > 0 {
             kit::row(ui, "Held back", |ui| kit::value_text(ui, &format!("{} frames not captured", thousands(hud.held_frames as usize)), true));
         }

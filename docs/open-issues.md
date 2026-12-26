@@ -1796,6 +1796,19 @@ and holes on dark paint (the dots fill them, fused only). Left open:
 - **Loose specks** beside steep edges, where the dots see into shadow.
 - **One-layer fusion for Full-field HD, VCSEL and Full-field + Marker** is not measured.
 - **The object turned by hand** in front of a scanner that stands still: tried on two recordings with the AI mask
-  (`docs/reports/2026-12-26-hand-turned-ai-mask.md`). The mask holds the part all the way and leaves the hand out, and the
-  clouds agree with normal passes to about 0.1 mm; the way back after a loss is too slow. Not in the app: the live mask is
-  off in Hybrid HD. Steps in the report, section 4; Track Again with an AI mask comes first.
+  (`docs/reports/2026-12-26-hand-turned-ai-mask.md`). Built on `agent/hand-turned`: Track Again with "Track only the
+  object", and the live AI mask in Hybrid HD, about a quarter of a second behind. The clouds agree with normal passes to
+  about 0.1 mm. Not tried with the scanner. Open: round objects drift (only their colour shows the turn); about the last
+  half second of a live pass is not used.
+
+### 4.20 One tracking mode that uses whatever is in view (user, 2026-12-26) — being researched
+
+The user's question: now that several tracking modes work, could one "universal" mode track whatever it finds, sometimes
+markers, sometimes shape or colour, sometimes a mix? Could a laser pass be tracked by features, and which other
+combinations make sense? Fixed modes are easier, with one logic per pass, but a combination may be worth it.
+
+What a design has to settle: which cues each light source really delivers and when; how cues are weighed and when one is
+left out, so that a wrong cue never wins (a frame that cannot be placed is dropped, not guessed); that everything used in
+one pose belongs to the same rigid thing (table and turning object never mixed); what the user still chooses. A first
+joint solve of colour and shape is on its own branch and not merged. The study goes to
+`docs/reports/2026-12-26-universal-tracking.md`; nothing is decided or built before it is read.

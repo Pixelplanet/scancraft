@@ -35,6 +35,52 @@ pub struct RgbKeyframe {
     pub sharpness: f32,
     /// Index of the depth frame whose pose was used.
     pub depth_frame_index: u64,
+    /// The part of the picture the scanned object is in, when that is known (the pass followed one
+    /// object, cut out by the AI): what stands in front of it elsewhere, such as the hand that
+    /// turns it, gives no colour. `None`: the whole picture counts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub object: Option<Arc<ObjectArea>>,
+}
+
+/// A part of a picture, coarsely (at most [`ObjectArea::WIDTH`] columns).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ObjectArea {
+    pub width: u32,
+    pub height: u32,
+    /// Lengths of the runs outside, inside, outside, ... the area, row by row, as text.
+    runs: String,
+}
+
+impl ObjectArea {
+    pub const WIDTH: u32 = 320;
+
+    /// Of a mask with one byte per pixel (above 127: inside). A coarse pixel is inside when all of
+    /// it is.
+    pub fn of(mask: &[u8], width: u32, height: u32) -> Self {
+        let step = width.div_ceil(Self::WIDTH).max(1);
+        let (w, h) = (width / step, height / step);
+        let inside = |x: u32, y: u32| (0..step * step).all(|i| mask.get(((y * step + i / step) * width + x * step + i % step) as usize).is_some_and(|v| *v > 127));
+        let mut runs = vec![0u32];
+        for i in 0..w * h {
+            if inside(i % w, i / w) == (runs.len() % 2 == 1) {
+                runs.push(0);
+            }
+            *runs.last_mut().unwrap() += 1;
+        }
+        Self { width: w, height: h, runs: runs.iter().map(u32::to_string).collect::<Vec<_>>().join(" ") }
+    }
+
+    /// The coarse mask, `true` inside. All `false` when the runs do not fit the size.
+    pub fn unpack(&self) -> Vec<bool> {
+        let size = (self.width as usize).saturating_mul(self.height as usize).min(1 << 24);
+        let mut out = Vec::with_capacity(size);
+        for (i, n) in self.runs.split(' ').enumerate() {
+            let end = n.parse::<usize>().unwrap_or(0).saturating_add(out.len()).min(size);
+            out.resize(end, i % 2 == 1);
+        }
+        out.resize(size, false);
+        out
+    }
 }
 
 impl RgbKeyframe {
@@ -54,6 +100,7 @@ impl RgbKeyframe {
             sensor_pose,
             sharpness,
             depth_frame_index,
+            object: None,
         })
     }
 
@@ -137,6 +184,8 @@ pub struct KeyframeSelector {
     level: Option<f32>,
     candidates: Vec<RgbKeyframe>,
     next_id: u64,
+    /// The object's area on the frames offered from now on ([`RgbKeyframe::object`]).
+    pub object: Option<Arc<ObjectArea>>,
 }
 
 impl KeyframeSelector {
@@ -160,7 +209,9 @@ impl KeyframeSelector {
             return None;
         }
         let id = self.next_id;
-        self.candidates.push(RgbKeyframe::new(id, frame, camera.clone(), sensor_pose, sharpness, depth_frame_index)?);
+        let mut candidate = RgbKeyframe::new(id, frame, camera.clone(), sensor_pose, sharpness, depth_frame_index)?;
+        candidate.object = self.object.clone();
+        self.candidates.push(candidate);
         let level = self.level.unwrap_or(sharpness);
         let sharp_enough = sharpness >= self.config.blur_ratio * level;
         if self.candidates.len() < self.config.window && !(sharp_enough && self.candidates.len() == 1 && self.last_pose.is_none()) {
@@ -217,7 +268,12 @@ mod tests {
         assert!(sel.offer(&frame(80), &cam, at(1.0), 100.0, 2).is_none(), "not moved enough");
         assert!(sel.offer(&frame(160), &cam, at(20.0), 40.0, 3).is_none());
         assert!(sel.offer(&frame(240), &cam, at(21.0), 120.0, 4).is_none());
+        let area = |inside: bool| Some(Arc::new(ObjectArea::of(&[inside as u8 * 255; 64], 8, 8)));
+        // (The object's area belongs to the frame it was seen on, not to the last one offered.)
+        sel.candidates.last_mut().unwrap().object = area(true);
+        sel.object = area(false);
         let kf = sel.offer(&frame(320), &cam, at(22.0), 70.0, 5).expect("window complete");
+        assert_eq!(kf.object, area(true));
         assert_eq!((kf.id, kf.timestamp_ms, kf.depth_frame_index), (1, 240, 4));
         // camera_pose = sensor pose + extrinsic: the colour centre is 24 mm to the right.
         assert!((kf.center() - Vec3::new(21.0 + 24.0, 0.0, 0.0)).length() < 1e-4, "{}", kf.center());

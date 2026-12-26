@@ -196,6 +196,20 @@ pub enum LivePhase {
 }
 
 impl LivePhase {
+    /// Counts a frame held for this reason.
+    fn count_in(&self, held: &mut LiveAiHeldReasons) {
+        match self {
+            Self::NeedsClick => held.needs_click += 1,
+            Self::Locking => held.locking += 1,
+            Self::Lost => held.lost += 1,
+            Self::Lagging => held.lagging += 1,
+            Self::NoColour => held.no_colour += 1,
+            Self::NoDepth => held.no_depth += 1,
+            Self::Unavailable(_) => held.unavailable += 1,
+            Self::Off | Self::Tracking | Self::PassOff(_) => {}
+        }
+    }
+
     /// Whether frames are cut to a mask and fused.
     pub fn is_recording(&self) -> bool {
         matches!(self, Self::Tracking)
@@ -315,6 +329,8 @@ pub struct LiveAiState {
     /// Tests: the AI answers this many frames late (see [`LiveAiRunner`]).
     #[cfg(test)]
     sim_lag_frames: AtomicU64,
+    #[cfg(test)]
+    always_wait: AtomicBool,
 }
 
 /// One prompt of the lock, as it was recorded.
@@ -347,6 +363,8 @@ impl LiveAiState {
             lock_prompts: Mutex::new(Vec::new()),
             #[cfg(test)]
             sim_lag_frames: AtomicU64::new(0),
+            #[cfg(test)]
+            always_wait: AtomicBool::new(false),
         }
     }
 
@@ -357,6 +375,21 @@ impl LiveAiState {
 
     pub fn set_scene_choice(&self, choice: SceneChoice) {
         self.choice.store(choice.to_u8(), Ordering::SeqCst);
+    }
+
+    /// Whether the frames of a scan with `config` wait for the AI (`mask_wait.rs`).
+    pub fn frames_wait(&self, config: &scancraft_driver::ScanConfig) -> bool {
+        // Tests: the simulator has no Hybrid HD.
+        #[cfg(test)]
+        if self.always_wait.load(Ordering::SeqCst) {
+            return scancraft_pipeline::can_follow_object(config);
+        }
+        scancraft_pipeline::live_mask_waits(config)
+    }
+
+    #[cfg(test)]
+    pub fn set_always_wait(&self) {
+        self.always_wait.store(true, Ordering::SeqCst);
     }
 
     /// Tests and benchmarks: the AI answers each frame this many frames late and is busy until
@@ -696,6 +729,33 @@ impl LiveStats {
     }
 }
 
+/// An answer of the AI, kept for the frames around its picture ([`LiveAiRunner::object_on`]).
+struct Answer {
+    device_index: u64,
+    timestamp_ms: u64,
+    /// The object was found.
+    good: bool,
+    iou: f32,
+    mask: Arc<Mask2D>,
+}
+
+/// Answers kept: more than a waiting line can span (`crate::mask_wait`).
+const ANSWERS_KEPT: usize = 24;
+
+/// What tracking the object alone cannot do.
+pub const ROUND_OBJECT_HINT: &str = "A round object needs Color tracking and something printed on it.";
+
+/// Where the object is on a frame that waits for the AI.
+#[derive(Debug)]
+pub enum ObjectOn {
+    /// Seen on the frame's own picture, or on both the picture before and after it.
+    Mask(Arc<Mask2D>, f32),
+    /// Unknown: the frame is not used.
+    Hold(LivePhase),
+    /// The AI has not answered yet.
+    Wait,
+}
+
 /// The live mask of one stream (a Live Preview or a capture): feeds frames to the AI helper,
 /// keeps its newest answer, decides what may be fused.
 pub struct LiveAiRunner {
@@ -712,6 +772,8 @@ pub struct LiveAiRunner {
     masked: u64,
     stats: LiveStats,
     recent_rgb: VecDeque<(u64, u64, RgbImage)>,
+    /// The newest answers of the current lock, by frame.
+    answers: VecDeque<Answer>,
     eroded_cache: Option<(u64, usize, Arc<Mask2D>)>,
     pending_events: Vec<scancraft_io::live_mask::LiveMaskEvent>,
     /// Numbers the masks taken ([`LiveMaskOutput::seq`]).
@@ -776,6 +838,7 @@ impl LiveAiRunner {
             masked: 0,
             stats: LiveStats::default(),
             recent_rgb: VecDeque::with_capacity(8),
+            answers: VecDeque::new(),
             eroded_cache: None,
             pending_events: Vec::new(),
             next_mask_seq: 0,
@@ -845,10 +908,26 @@ impl LiveAiRunner {
                 self.pending_prompt = false;
                 out.seq = self.next_mask_seq;
                 self.next_mask_seq += 1;
+                // (A correction is made on a picture shown earlier: the answers since are of the
+                // object before it.)
+                while self.answers.back().is_some_and(|a| a.device_index >= out.device_index) {
+                    self.answers.pop_back();
+                }
+                if self.answers.len() == ANSWERS_KEPT {
+                    self.answers.pop_front();
+                }
+                self.answers.push_back(Answer {
+                    device_index: out.device_index,
+                    timestamp_ms: out.timestamp_ms,
+                    good: out.tracking && out.iou >= self.min_iou,
+                    iou: out.iou,
+                    mask: Arc::clone(&out.mask),
+                });
                 self.latest = Some(Ok(out));
             }
             Reply::Failed(e) => {
                 self.pending_prompt = false;
+                self.answers.clear();
                 self.latest = Some(Err(e));
             }
             Reply::Idle => {}
@@ -862,6 +941,7 @@ impl LiveAiRunner {
             self.latest = None;
             self.pending_prompt = false;
             self.recent_rgb.clear();
+            self.answers.clear();
             self.eroded_cache = None;
             self.delayed.clear();
             return;
@@ -883,6 +963,7 @@ impl LiveAiRunner {
         if reset {
             self.epoch += 1;
             self.latest = None;
+            self.answers.clear();
             self.pending_prompt = false;
             self.eroded_cache = None;
         }
@@ -1012,6 +1093,7 @@ impl LiveAiRunner {
                 }
                 if wants_prompt {
                     self.latest = None;
+                    self.answers.clear();
                     self.pending_prompt = true;
                 }
                 if lockstep {
@@ -1185,16 +1267,7 @@ impl LiveAiRunner {
             Some(_) => self.masked += 1,
             None => {
                 self.held += 1;
-                match &phase {
-                    LivePhase::NeedsClick => self.stats.held_by_reason.needs_click += 1,
-                    LivePhase::Locking => self.stats.held_by_reason.locking += 1,
-                    LivePhase::Lost => self.stats.held_by_reason.lost += 1,
-                    LivePhase::Lagging => self.stats.held_by_reason.lagging += 1,
-                    LivePhase::NoColour => self.stats.held_by_reason.no_colour += 1,
-                    LivePhase::NoDepth => self.stats.held_by_reason.no_depth += 1,
-                    LivePhase::Unavailable(_) => self.stats.held_by_reason.unavailable += 1,
-                    LivePhase::Off | LivePhase::Tracking | LivePhase::PassOff(_) => {}
-                }
+                phase.count_in(&mut self.stats.held_by_reason);
             }
         }
         log::debug!(
@@ -1286,6 +1359,75 @@ impl LiveAiRunner {
         }
     }
 
+    /// Where the object is on a frame that waits for the AI, which answers only every few pictures:
+    /// on a frame between two answers it is where both see it. An object that is turned leaves a
+    /// strip on either side of one answer alone, and what lies there is the still background, which
+    /// would hold the pose (`docs/reports/2026-12-26-hand-turned-ai-mask.md`).
+    pub fn object_on(&self, frame_index: u64) -> ObjectOn {
+        match self.latest.as_ref() {
+            Some(Err(e)) => return ObjectOn::Hold(LivePhase::Unavailable(e.clone())),
+            None if !self.pending_prompt => return ObjectOn::Hold(LivePhase::NeedsClick),
+            _ => {}
+        }
+        let after = self.answers.partition_point(|a| a.device_index < frame_index);
+        let Some(next) = self.answers.get(after) else { return ObjectOn::Wait };
+        if next.device_index == frame_index {
+            return if next.good { ObjectOn::Mask(Arc::clone(&next.mask), next.iou) } else { ObjectOn::Hold(LivePhase::Lost) };
+        }
+        let Some(before) = after.checked_sub(1).map(|i| &self.answers[i]) else {
+            // Before the object was chosen.
+            return ObjectOn::Hold(LivePhase::NeedsClick);
+        };
+        if is_lagging(next.device_index, next.timestamp_ms, before.device_index, before.timestamp_ms) {
+            return ObjectOn::Hold(LivePhase::Lagging);
+        }
+        if !before.good || !next.good || before.mask.data.len() != next.mask.data.len() {
+            return ObjectOn::Hold(LivePhase::Lost);
+        }
+        let data = before.mask.data.iter().zip(&next.mask.data).map(|(a, b)| *a.min(b)).collect();
+        ObjectOn::Mask(Arc::new(Mask2D { width: next.mask.width, height: next.mask.height, data }), before.iou.min(next.iou))
+    }
+
+    /// Records what a frame that waited was used with, and counts it. Its mask is stored as one of
+    /// the frame's own, so a replay needs no rule about answers.
+    pub fn settle(&mut self, frame_index: u64, frame_ts_ms: u64, object: Result<(&Mask2D, f32), LivePhase>) {
+        use scancraft_io::live_mask::{GateDecision, LiveMaskEvent, NO_MASK_SEQ};
+        self.resolve_inherited_lock();
+        let (decision, mask_seq) = match object {
+            Ok((mask, iou)) => {
+                let seq = self.next_mask_seq;
+                self.next_mask_seq += 1;
+                self.pending_events.push(LiveMaskEvent::Mask {
+                    segment: 0,
+                    seq,
+                    device_index: frame_index,
+                    timestamp_ms: frame_ts_ms,
+                    tracking: true,
+                    iou,
+                    width: mask.width,
+                    height: mask.height,
+                    mask_rle: scancraft_io::live_mask::encode_mask_rle(&mask.data),
+                });
+                self.masked += 1;
+                self.stats.mask_age_count += 1;
+                (GateDecision::Masked, seq)
+            }
+            Err(phase) => {
+                self.held += 1;
+                phase.count_in(&mut self.stats.held_by_reason);
+                (GateDecision::Hold, NO_MASK_SEQ)
+            }
+        };
+        self.pending_events.push(LiveMaskEvent::Gate { segment: 0, frame_index, decision, mask_device_index: frame_index, mask_seq, erode_px: 0, basis: TrackBasis::Object });
+        let (held, masked) = (self.held, self.masked);
+        self.state.set_hud(|h| {
+            h.held_frames = held;
+            h.masked_frames = masked;
+            h.basis = Some(TrackBasis::Object);
+            h.basis_auto = false;
+        });
+    }
+
     /// Writes the inherited lock (the preview's) into the record once the runner has a mask of its
     /// own: an Include prompt at the deepest point of that mask, stamped with the frame the mask
     /// answers, so the post-scan tool seeds on the object where it is in the capture. Without such
@@ -1369,7 +1511,15 @@ pub fn mask_off_reason(caps: Option<&scancraft_driver::ScannerCapabilities>, con
     if let Some(why) = caps.and_then(|c| c.scan_color_refusal(config)) {
         return Some(why);
     }
-    (!scancraft_pipeline::live_mask_can_cut(config)).then(|| format!("{} gives no depth image to cut", config.light.label()))
+    no_cut_reason(config)
+}
+
+/// Why the mask cannot cut what a scan with `config` measures, or `None` when it can.
+pub fn no_cut_reason(config: &scancraft_driver::ScanConfig) -> Option<String> {
+    (!scancraft_pipeline::live_mask_can_cut(config)).then(|| match config.light {
+        scancraft_driver::LightSource::HybridHd => "Hybrid HD can follow an object only without a turntable".to_string(),
+        light => format!("{} gives no depth image to cut", light.label()),
+    })
 }
 
 fn is_lagging(frame_index: u64, frame_ts_ms: u64, ai_index: u64, ai_ts_ms: u64) -> bool {
@@ -1886,6 +2036,38 @@ mod tests {
             anchor_ms: 0.0,
             overlay_ms: 0.0,
         };
+        // A frame that waits for the AI: where the answers before and after it both see the object.
+        let answer = |frame, columns: std::ops::Range<usize>, iou| LiveMaskOutput {
+            mask: Arc::new(Mask2D { width: 4, height: 4, data: (0..16).map(|i| columns.contains(&(i % 4)) as u8 * 255).collect() }),
+            iou,
+            ..out(frame, 1_000 + frame * 50)
+        };
+        let on = |runner: &LiveAiRunner, frame| match runner.object_on(frame) {
+            ObjectOn::Mask(m, iou) => Ok((m.data[..4].iter().map(|v| *v > 0).collect::<Vec<_>>(), iou)),
+            ObjectOn::Hold(why) => Err(Some(why)),
+            ObjectOn::Wait => Err(None),
+        };
+        assert_eq!(on(&runner, 3), Err(Some(LivePhase::NeedsClick)));
+        runner.pending_prompt = true;
+        assert_eq!(on(&runner, 3), Err(None), "the first answer is on its way");
+        for a in [answer(4, 0..2, 0.9), answer(8, 1..3, 0.8), answer(12, 1..4, 0.1), answer(16, 0..4, 0.9), answer(33, 0..4, 0.9)] {
+            runner.take_reply(runner.epoch, Reply::Mask(a));
+        }
+        assert_eq!(on(&runner, 3), Err(Some(LivePhase::NeedsClick)), "before the click");
+        assert_eq!(on(&runner, 4), Ok((vec![true, true, false, false], 0.9)));
+        assert_eq!(on(&runner, 6), Ok((vec![false, true, false, false], 0.8)));
+        assert_eq!(on(&runner, 10), Err(Some(LivePhase::Lost)));
+        assert_eq!(on(&runner, 12), Err(Some(LivePhase::Lost)));
+        assert_eq!(on(&runner, 14), Err(Some(LivePhase::Lost)));
+        assert_eq!(on(&runner, 20), Err(Some(LivePhase::Lagging)), "850 ms between the answers");
+        assert_eq!(on(&runner, 34), Err(None));
+        // A correction on a picture shown earlier takes back what was answered since.
+        runner.take_reply(runner.epoch, Reply::Mask(answer(14, 0..1, 0.9)));
+        assert_eq!(on(&runner, 16), Err(None));
+        assert_eq!(on(&runner, 14), Ok((vec![true, false, false, false], 0.9)));
+        runner.take_reply(runner.epoch, Reply::Failed("no".into()));
+        assert_eq!(on(&runner, 14), Err(Some(LivePhase::Unavailable("no".into()))));
+
         runner.latest = Some(Ok(out(10, 0)));
         assert_eq!(runner.hold_reason(10, 0), None);
         assert_eq!(runner.hold_reason(10 + MAX_MASK_LAG_FRAMES - 1, 0), None);
@@ -2012,6 +2194,9 @@ mod tests {
         let lines = ScanConfig { light: LightSource::CrossLines, tracking: TrackingMode::Color, color_texture: true, ..ScanConfig::default() };
         let mock_caps = scancraft_driver::ScannerCapabilities { has_rgb_camera: true, ..Default::default() };
         assert_eq!(mask_off_reason(Some(&mock_caps), &lines).as_deref(), Some("Cross Lines gives no depth image to cut"));
+        let hybrid = |turntable_mode| scancraft_driver::ScanConfig { light: scancraft_driver::LightSource::HybridHd, turntable_mode, ..colour.clone() };
+        assert_eq!(no_cut_reason(&hybrid(scancraft_driver::types::TurntableMode::HandheldFreeform)), None);
+        assert_eq!(no_cut_reason(&hybrid(scancraft_driver::types::TurntableMode::TurntableContinuous)).as_deref(), Some("Hybrid HD can follow an object only without a turntable"));
         assert_eq!(
             LivePhase::PassOff("Cross Lines gives no depth image to cut".into()).message().as_deref(),
             Some("Live mask off for this pass · Cross Lines gives no depth image to cut")

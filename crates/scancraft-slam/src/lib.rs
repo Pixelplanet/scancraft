@@ -550,6 +550,9 @@ const FILL_EVERY: u64 = 3;
 const SEED_VIEWS: u32 = 1000;
 /// Fewest registration surfels a frame needs to be aligned by ICP.
 const MIN_ALIGN_SURFELS: usize = 50;
+/// The least [`point_to_plane::hold`] at which a view of the object alone has a place by its shape:
+/// a simulated round vase has 0.02 to 0.06, a game controller in two recordings 0.12 to 0.55.
+const MIN_SHAPE_HOLD: f32 = 0.08;
 /// Turntable turn limit ([`Tracker::set_turntable_turn_limit`]): how far back the platter's turn
 /// rate is measured, the rate assumed before a second of it is known, the least rate allowed, and
 /// the slack on top (pose noise, a turn that sped up).
@@ -772,6 +775,8 @@ pub struct Tracker {
     colour_pose: bool,
     external_tracking: bool,
     test_colour_recovery: bool,
+    /// See [`Tracker::set_object_only`].
+    object_only: bool,
     confirmed_relocation: bool,
     recovery_log: Option<String>,
     /// The relative support limit had expired when the frame being registered started: whatever
@@ -857,6 +862,7 @@ impl Tracker {
             colour_pose: false,
             external_tracking: false,
             test_colour_recovery: false,
+            object_only: false,
             confirmed_relocation: false,
             recovery_log: None,
             limit_was_expired: false,
@@ -1137,6 +1143,14 @@ impl Tracker {
     /// Whether markers or laser lines place the frames of this pass, not its geometry.
     pub fn external_tracking(&self) -> bool {
         self.external_tracking
+    }
+
+    /// The frames hold only the scanned object, cut out of its surroundings. After a loss a pass
+    /// with Color tracking then finds its place by the object's shape, as Feature does: colour alone
+    /// took 15 s to come back, or came back at a wrong place
+    /// (`docs/reports/2026-12-26-hand-turned-ai-mask.md` section 7).
+    pub fn set_object_only(&mut self, on: bool) {
+        self.object_only = on;
     }
 
     /// Offline comparison only. Never enabled by live capture.
@@ -1878,6 +1892,14 @@ impl Tracker {
             return self.locate_frame(&oriented, &source, depth, &target);
         }
 
+        // The object alone, tracked by colour: a round or flat view fits anywhere along itself, so
+        // only colour can say where it is. Without a colour pose the frame is not placed.
+        let shape_holds = !self.colour_object() || point_to_plane::hold(&source) >= MIN_SHAPE_HOLD;
+        if !shape_holds && self.hint.is_none() {
+            self.last_fit.loss_reason = Some("ambiguous");
+            return self.reject_registration(0, f32::INFINITY, 0.0);
+        }
+
         let iterations = if self.recovery_only {
             self.config.iterations_per_gate.saturating_mul(2)
         } else {
@@ -1910,7 +1932,7 @@ impl Tracker {
         };
         let mut accepted: Option<(point_to_plane::AlignResult, f32, bool, &str)> = None;
         let confirming = self.unconfirmed.is_some();
-        let gap_depth = depth.filter(|_| self.missed_input());
+        let gap_depth = depth.filter(|_| shape_holds && self.missed_input());
         let gap = gap_depth.is_some();
         let mut turned_by_hand = false;
         let stale_gap = gap && self.last_accepted.zip(self.frame_time_ms)
@@ -2267,7 +2289,7 @@ impl Tracker {
         if stale_gap {
             self.returns.clear_pending();
         }
-        if settle && !gap && !confirming && !returning && !self.recovery_only {
+        if (settle || (depth.is_some() && self.colour_object())) && !gap && !confirming && !returning && !self.recovery_only {
             self.returns.record(result.rmse_mm, result.inliers);
         }
         let step = compose(&result.pose, &self.current_pose.inverse());

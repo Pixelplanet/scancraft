@@ -231,6 +231,19 @@ pub(crate) fn weakest(source: &[(Vec3, Vec3)], target: &PlaneTarget, pose: &Tran
             (d_sq <= gate * gate && (pose.rotation * n).dot(m) >= 0.5).then_some((pw.as_dvec3(), m.as_dvec3()))
         })
         .collect();
+    softest(&matched).map(|s| s.0)
+}
+
+/// How firmly a surface holds its own place: the millimetres along its normals that its points move
+/// on average (RMS) for each millimetre of the motion it resists least. 0 for a plane or a surface of
+/// revolution, whose shape does not say how far it slid or turned.
+pub(crate) fn hold(source: &[(Vec3, Vec3)]) -> f32 {
+    let points: Vec<_> = source.iter().map(|(p, n)| (p.as_dvec3(), n.as_dvec3())).collect();
+    softest(&points).map_or(0.0, |s| s.1 as f32)
+}
+
+/// The motion that points with normals resist least, and how much they resist it ([`hold`]).
+fn softest(matched: &[(DVec3, DVec3)]) -> Option<(Motion, f64)> {
     if matched.len() < 12 {
         return None;
     }
@@ -239,7 +252,7 @@ pub(crate) fn weakest(source: &[(Vec3, Vec3)], target: &PlaneTarget, pose: &Tran
     // Turns are measured by what they move at the usual distance from the pivot.
     let radius = (matched.iter().map(|m| (m.0 - pivot).length_squared()).sum::<f64>() / count).sqrt().max(1.0);
     let mut ata = [[0f64; 6]; 6];
-    for &(p, n) in &matched {
+    for &(p, n) in matched {
         let c = (p - pivot).cross(n) / radius;
         let j = [c.x, c.y, c.z, n.x, n.y, n.z];
         for a in 0..6 {
@@ -266,7 +279,8 @@ pub(crate) fn weakest(source: &[(Vec3, Vec3)], target: &PlaneTarget, pose: &Tran
     if !moved.is_finite() || moved < 1e-3 {
         return None;
     }
-    Some(Motion { pivot: pivot.as_vec3(), turn: (turn / moved).as_vec3(), shift: (shift / moved).as_vec3() })
+    let along = (matched.iter().map(|m| (turn.cross(m.0 - pivot) + shift).dot(m.1).powi(2)).sum::<f64>() / count).sqrt();
+    Some((Motion { pivot: pivot.as_vec3(), turn: (turn / moved).as_vec3(), shift: (shift / moved).as_vec3() }, along / moved))
 }
 
 /// Solves the symmetric 6x6 system by Gaussian elimination with partial pivoting.
@@ -292,6 +306,22 @@ fn solve6(mut a: [[f64; 6]; 6], mut b: [f64; 6]) -> Option<[f64; 6]> {
         x[row] = (b[row] - s) / a[row][row];
     }
     Some(x)
+}
+
+#[test]
+fn a_round_or_flat_surface_does_not_hold_its_place_and_a_box_corner_does() {
+    let grid = |f: &dyn Fn(f32, f32) -> (Vec3, Vec3)| -> Vec<_> { (0..20).flat_map(|i| (0..20).map(move |j| (i as f32, j as f32))).map(|(i, j)| f(i, j)).collect() };
+    let plane = grid(&|i, j| (Vec3::new(i, j, 0.0), Vec3::Z));
+    let round = grid(&|i, j| {
+        let n = Vec3::new((i * 0.1).cos(), (i * 0.1).sin(), 0.0);
+        (n * 30.0 + Vec3::Z * j * 3.0, n)
+    });
+    let corner: Vec<_> = [(Vec3::X, Vec3::Y, Vec3::Z), (Vec3::Y, Vec3::Z, Vec3::X), (Vec3::Z, Vec3::X, Vec3::Y)]
+        .into_iter()
+        .flat_map(|(a, b, n)| grid(&move |i, j| (a * i + b * j, n)))
+        .collect();
+    assert!(hold(&plane) < 0.01 && hold(&round) < 0.01, "{} {}", hold(&plane), hold(&round));
+    assert!(hold(&corner) > 0.2, "{}", hold(&corner));
 }
 
 #[test]

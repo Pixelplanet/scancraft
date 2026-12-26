@@ -1069,6 +1069,8 @@ struct RgbKeyframeManifestEntry {
     camera_pose: Transform,
     sharpness: f32,
     depth_frame_index: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    object: Option<Arc<scancraft_color::ObjectArea>>,
 }
 
 /// The number of a colour picture file written by this app (`view-000012.jpg`, `kf-3.jpg`).
@@ -1120,6 +1122,7 @@ fn write_rgb_keyframes(dir: &Path, id: u32, kfs: &[scancraft_color::RgbKeyframe]
             camera_pose: kf.camera_pose,
             sharpness: kf.sharpness,
             depth_frame_index: kf.depth_frame_index,
+            object: kf.object.clone(),
         };
         entries.push(serde_json::to_value(entry).map_err(|e| e.to_string())?);
     }
@@ -1182,6 +1185,7 @@ fn read_rgb_keyframes(dir: &Path, manifest_rel: &str) -> Result<(Vec<scancraft_c
             camera_pose: e.camera_pose,
             sharpness: e.sharpness,
             depth_frame_index: e.depth_frame_index,
+            object: e.object,
         });
     }
     out.reverse();

@@ -10,9 +10,10 @@ use super::*;
 use crate::replay::{ReplayFrames, ReplayTuning};
 use crate::track_again::{self as again, Counts, Link, Options, Progress, RunInput};
 use scancraft_align::compose;
-use scancraft_driver::mock::MockMotion;
+use scancraft_driver::mock::{MockMotion, MockObject};
 use scancraft_driver::{LightSource, MockDevice, TrackingMode, TurntableMode};
 use scancraft_io::capture::{CaptureRecord, CaptureSegment, TrackRow};
+use scancraft_io::live_mask::TrackBasis;
 
 const JOB: Duration = Duration::from_secs(300);
 
@@ -1208,7 +1209,7 @@ fn track_again_holds_and_leaves_out_what_the_live_scan_did_and_reads_what_a_bad_
     // The live object mask: nothing was fused at rows 10 to 20 (held), only followed at 25 to 30, and
     // the frames between were never looked at.
     let mut i = input(&app, id, options);
-    use scancraft_io::live_mask::{GateDecision, LiveMaskEvent, NO_MASK_SEQ, TrackBasis};
+    use scancraft_io::live_mask::{GateDecision, LiveMaskEvent, NO_MASK_SEQ};
     let (w, h) = (64u32, 48u32);
     let mut events = vec![LiveMaskEvent::Mask {
         segment: 0,
@@ -1455,7 +1456,7 @@ fn track_again_finds_masks_by_device_time_when_live_and_replay_frame_numbers_dif
     // Sanity: the device times are unchanged, so the map from live number to device time exists.
     assert!(i.log.rows.iter().all(|r| r.frame > OFFSET));
 
-    use scancraft_io::live_mask::{GateDecision, LiveMaskEvent, NO_MASK_SEQ, TrackBasis};
+    use scancraft_io::live_mask::{GateDecision, LiveMaskEvent, NO_MASK_SEQ};
     let (w, h) = (64u32, 48u32);
     // A mask on the first row's frame, with its own device time.
     let first = i.log.rows[0].clone();
@@ -2413,6 +2414,7 @@ fn track_again_changes_nothing_until_decided_and_replace_can_be_undone_saved_and
         window: None,
         window_moved: (false, false),
         accuracy: scancraft_driver::AccuracyPreset::FastPreview,
+        object: None,
     };
     app.run_track_again();
     wait_for_jobs(&mut app, JOB);
@@ -3662,3 +3664,211 @@ fn align_pass_refuses_while_a_track_again_result_waits_and_replace_closes_a_stal
 
 #[path = "combined_tests.rs"]
 mod combined;
+
+// ---------------------------------------------------------------------- only the object
+
+/// An app with a pass of `frames` frames of [`crate::live_ai_truth::turned_by_hand`], recorded by a scan that tracks by
+/// shape: on what stands still, which is most of the view.
+fn hand_turned_pass(dir: &std::path::Path, frames: usize) -> (ScanCraftApp, u32, Arc<crate::live_ai_truth::SimScene>) {
+    let motion = crate::live_ai_truth::turned_by_hand();
+    let config = ScanConfig { color_texture: true, ..plain(TrackingMode::Feature, TurntableMode::HandheldFreeform) };
+    let mut app = recording_app_motion(dir, motion);
+    app.ai_status.ready = true;
+    let id = capture_pass(&mut app, config.clone(), frames);
+    (app, id, crate::live_ai_truth::SimScene::new("turned by hand", config, motion, 0))
+}
+
+/// A box round `object` on picture `n` (from 1).
+fn boxed(scene: &crate::live_ai_truth::SimScene, object: MockObject, n: u64) -> crate::object_masks::ObjectPick {
+    let image = scene.image(n);
+    let mask = image.mask_of(object, 0);
+    let (mut x, mut y) = ((u32::MAX, 0), (u32::MAX, 0));
+    for i in (0..mask.len()).filter(|i| mask[*i] > 0) {
+        let at = (i as u32 % image.width, i as u32 / image.width);
+        (x, y) = ((x.0.min(at.0), x.1.max(at.0)), (y.0.min(at.1), y.1.max(at.1)));
+    }
+    let (w, h) = (image.width as f32, image.height as f32);
+    crate::object_masks::ObjectPick { picture_ms: n * scene.motion.period_ms, area: [x.0 as f32 / w, y.0 as f32 / h, x.1 as f32 / w, y.1 as f32 / h] }
+}
+
+#[test]
+fn track_again_follows_an_object_turned_by_hand() {
+    use crate::live_ai_truth::{RunResult, TruthBackend, pose_errors, score_tracking};
+    let dir = temp_dir("again-object");
+    let (app, id, scene) = hand_turned_pass(&dir, 60);
+    let options = as_recorded(&app, id);
+    let live = pose_errors(&scene.config, &scene.motion, &capture_of(&app, id).lock().unwrap().rows);
+    assert!(live.iter().any(|e| e.2 > 30.0), "the case needs an object that turns away from what the scan was tracked on");
+    let gone = Some((40, 43));
+    let one = || TruthBackend::with_lost_window(scene.clone(), 0, gone) as Arc<dyn crate::live_ai::LiveBackend>;
+    let all = TruthBackend::of_all_that_turns(scene.clone(), gone) as Arc<dyn crate::live_ai::LiveBackend>;
+    let target = MockObject::Vase;
+    for (what, ai) in [("vase", one()), ("vase and turntable", all)] {
+        let options = Options { tracking: TrackingMode::Color, object: Some(boxed(&scene, target, 30)), ..options };
+        let i = RunInput { ai: Some(ai), ..input(&app, id, options) };
+        let old = i.meta.clone();
+        let r = again::run(i, &Progress::default()).unwrap();
+        let mut object = RunResult::default();
+        score_tracking(&scene.config, &scene.motion, target, &r.rows, &r.tracker, &mut object);
+        println!("{what}: {object:?}, {:?}, {:?}, found {:?}", r.new, r.skipped, r.object_found);
+        let (found, of) = r.object_found.unwrap();
+        assert_eq!(of - found, 4, "the AI lost it on four pictures");
+        assert_eq!(r.skipped.get(crate::replay::OBJECT_NOT_FOUND), Some(&4));
+        assert_eq!((r.new.used, r.new.lost), (found, 0));
+        // On a round vase only the printed pattern shows the turn: colour drifts 4 to 7 % of it
+        // (59 degrees, at 330 mm).
+        assert!(object.pose_max_mm < 25.0 && object.rot_max_deg < 5.0, "{object:?}");
+        assert!(what != "vase" || object.off_pct() < 0.5, "only the object is in the cloud: {object:?}");
+        assert!(r.keep_only.is_empty() && r.coverage.is_none());
+        assert!(!r.pictures.is_empty() && r.pictures.iter().all(|p| p.object.is_some()));
+        let meta = r.meta(&old);
+        assert_eq!((meta.track_basis, meta.scan_config.turntable_mode), (Some(TrackBasis::Object), TurntableMode::HandheldFreeform));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn track_again_object_starts_where_the_ai_follows_it_without_a_gap() {
+    let dir = temp_dir("again-object-start");
+    // Gone for 20 pictures (1.2 s): what was before belongs to no run.
+    let (app, id, scene) = hand_turned_pass(&dir, 50);
+    let ai: Arc<dyn crate::live_ai::LiveBackend> = crate::live_ai_truth::TruthBackend::of_all_that_turns(scene.clone(), Some((6, 25)));
+    let options = as_recorded(&app, id);
+    let pick = boxed(&scene, MockObject::Vase, 40);
+    let go = |pick, ai: &Arc<dyn crate::live_ai::LiveBackend>, progress: &Progress| again::run(RunInput { ai: Some(ai.clone()), ..input(&app, id, Options { object: Some(pick), ..options }) }, progress);
+    let r = go(pick, &ai, &Progress::default()).unwrap();
+    println!("{:?} {:?} {:?}", r.new, r.skipped, r.rows.iter().map(|r| (r.frame, &r.state, &r.loss_reason)).collect::<Vec<_>>());
+    assert_eq!(r.skipped.values().sum::<usize>(), 25, "{:?}", r.skipped);
+    assert_eq!(r.rows.iter().find(|r| r.state == "tracking").map(|r| r.frame), Some(26));
+
+    // A box on a picture the AI finds nothing on, a picture that is not there, and a run that is cancelled.
+    let why = |r: Result<again::TrackResult, String>| r.err().unwrap();
+    let gone = crate::object_masks::ObjectPick { picture_ms: 10 * 60, ..pick };
+    assert_eq!(why(go(gone, &ai, &Progress::default())), crate::object_masks::NOTHING_THERE);
+    assert!(why(go(crate::object_masks::ObjectPick { picture_ms: 7, ..pick }, &ai, &Progress::default())).contains("not in the recording"));
+    let stop = Progress::default();
+    stop.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(why(go(pick, &ai, &stop)), crate::replay::CANCELLED);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn track_again_card_asks_for_the_object_and_replace_needs_no_link() {
+    let dir = temp_dir("again-object-card");
+    let (mut app, id, scene) = hand_turned_pass(&dir, 40);
+    let ai = crate::live_ai_truth::TruthBackend::of_all_that_turns(scene.clone(), None);
+    let area = boxed(&scene, MockObject::Vase, 1).area;
+    recorded(&app, id);
+    app.open_track_again(id);
+    let card = card_texts(&mut app);
+    assert!(card.contains("Track only the object") && !card.contains("Drag a box"), "{card}");
+    let until = |app: &mut ScanCraftApp, what: &str| {
+        let t0 = std::time::Instant::now();
+        while if what.is_empty() { app.object_missing().is_some() } else { !app.object_missing().unwrap_or_default().starts_with(what) } {
+            assert!(t0.elapsed() < Duration::from_secs(60), "waiting for {what:?}: {:?}", app.object_missing());
+            app.track_again.as_mut().unwrap().object.poll();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    };
+    let object = |app: &mut ScanCraftApp, what: &str, value: &str| assert!(app.track_again.as_mut().unwrap().set_option(what, value), "{what}");
+    let blind = crate::live_ai_truth::TruthBackend::with_lost_window(scene, 0, Some((1, 1000)));
+    app.track_again.as_mut().unwrap().object.set_ai(blind);
+    object(&mut app, "object", "on");
+    until(&mut app, "Drag a box");
+    assert!(app.track_again.as_ref().unwrap().picks_object());
+    app.run_track_again();
+    assert!(app.track_again.as_ref().unwrap().run.is_none(), "nothing runs without a box");
+    object(&mut app, "box", "0,0,0.1,0.1");
+    until(&mut app, "The AI finds no object");
+    app.track_again.as_mut().unwrap().object.set_ai(ai);
+    // Without the models the card offers them instead.
+    app.ai_status.ready = false;
+    let card = card_texts(&mut app);
+    assert!(card.contains("The AI models are not installed") && card.contains("Install AI Models"), "{card}");
+    app.ai_status.ready = true;
+    object(&mut app, "box", &area.map(|v| v.to_string()).join(","));
+    until(&mut app, "");
+    let card = card_texts(&mut app);
+    assert!(card.contains("Only the green part is tracked"), "{card}");
+
+    app.run_track_again();
+    wait_for_jobs(&mut app, JOB);
+    assert!(app.track_again.as_ref().unwrap().proposal.is_some(), "{}", app.status);
+    let card = card_texts(&mut app);
+    let n = app.track_again.as_ref().unwrap().proposal.as_ref().unwrap().result.object_found.unwrap();
+    assert!(n.0 == n.1 && n.0 >= 40 && card.contains(&format!("Object found | {} of {} pictures", n.0, n.1)), "{card}");
+    // The only pass: the new result is what the project is measured from now.
+    assert_eq!(app.replace_blocked(), None);
+    app.replace_with_tracked();
+    let p = app.passes.iter().find(|p| p.id == id).unwrap();
+    assert!(matches!(p.meta.alignment, AlignState::Reference) && p.meta.transform == Transform::default());
+    let tracked = p.meta.tracked_again.clone().unwrap();
+    assert!(tracked.object.is_some_and(|o| o.picture_ms == 60) && tracked.found == tracked.pictures);
+    assert!(app.continue_refusal(id).unwrap().contains("only the object"));
+
+    // The choice is there again, and saved with the pass: the pictures' object areas too.
+    let areas = |app: &ScanCraftApp| app.passes[0].rgb_keyframes.iter().map(|k| k.object.clone()).collect::<Vec<_>>();
+    let before = areas(&app);
+    assert!(!before.is_empty() && before.iter().all(Option::is_some));
+    let meta: crate::project::PassMeta = app.passes[0].meta.clone();
+    app.open_track_again(id);
+    let card = app.track_again.as_ref().unwrap();
+    assert!(card.object.on, "a pass tracked by its object asks for it again");
+    app.close_track_again();
+    assert_eq!(serde_json::from_str::<again::TrackedAgain>(&serde_json::to_string(&meta.tracked_again).unwrap()).unwrap().object, tracked.object);
+
+    // Undo brings the old pass back; what was saved keeps the result.
+    let folder = dir.join("Vase");
+    saved(&mut app, &folder);
+    app.undo();
+    assert!(app.passes[0].meta.tracked_again.is_none());
+    release(&mut app);
+    drop(app);
+    let app = reopened(&dir, &folder);
+    assert_eq!(app.passes[0].meta.tracked_again.as_ref().unwrap().object, tracked.object);
+    assert_eq!(areas(&app), before, "the pictures still colour only the object");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Track Again on a recording whose object was turned by hand, with the installed AI.
+/// `SCANCRAFT_HAND_PROJECT` a copy of the project folder, `SCANCRAFT_HAND_OUT` the output folder,
+/// `SCANCRAFT_HAND_BOX` `x0,y0,x1,y1` in fractions of picture `SCANCRAFT_HAND_PICTURE` (from 0),
+/// `SCANCRAFT_HAND_TRACKING` `color` or `feature`.
+#[test]
+#[ignore = "set SCANCRAFT_HAND_PROJECT, _OUT and _BOX; needs the installed SAM 2.1 models"]
+fn track_again_object_on_a_recording() {
+    let env = |name: &str| std::env::var(format!("SCANCRAFT_HAND_{name}")).ok().filter(|v| !v.is_empty());
+    let out = std::path::PathBuf::from(env("OUT").expect("SCANCRAFT_HAND_OUT"));
+    std::fs::create_dir_all(&out).unwrap();
+    let dir = temp_dir(&format!("again-hand-{}", out.file_name().unwrap().to_string_lossy()));
+    let mut app = next_app(&dir);
+    app.open_project(env("PROJECT").expect("SCANCRAFT_HAND_PROJECT").into());
+    wait_for_jobs(&mut app, JOB);
+    let id = app.passes[0].id;
+    let i = input(&app, id, as_recorded(&app, id));
+    let mut times = Vec::new();
+    crate::object_masks::Pictures::of(&i.log, &i.pass_dir).unwrap().each(|p| { times.push(p.ms); true }).unwrap();
+    let area: Vec<f32> = env("BOX").expect("SCANCRAFT_HAND_BOX").split(',').map(|v| v.parse().unwrap()).collect();
+    let object = crate::object_masks::ObjectPick { picture_ms: times[env("PICTURE").map_or(0, |v| v.parse().unwrap())], area: area.try_into().unwrap() };
+    let tracking = if env("TRACKING").as_deref() == Some("color") { TrackingMode::Color } else { TrackingMode::Feature };
+    let options = Options { tracking, object: Some(object), ..i.options };
+    let ai: Arc<dyn crate::live_ai::LiveBackend> = Arc::new(crate::object_masks::RecordedBackend(app.ai_engine.clone()));
+    let progress = Progress::default();
+    let t0 = Instant::now();
+    let r = again::run(RunInput { ai: Some(ai), options, ..i }, &progress).unwrap();
+    println!("{tracking:?}: {} pictures, {:.0} s, peak memory {} MB", times.len(), t0.elapsed().as_secs_f32(), peak_mb());
+    println!("old {:?}, new {:?}, skipped {:?}, found {:?}, keep only {:?}", r.old, r.new, r.skipped, r.object_found, r.keep_only);
+    let mut why = std::collections::BTreeMap::<_, usize>::new();
+    let mut csv = String::from("frame,ms,state,why,inliers,rmse_mm,conflict,qx,qy,qz,qw,tx,ty,tz\n");
+    for row in &r.rows {
+        *why.entry((row.state.clone(), row.loss_reason.clone())).or_default() += 1;
+        let (q, t) = (row.rotation, row.translation);
+        csv += &format!("{},{},{},{},{},{:.3},{:.3},{},{},{},{},{},{},{}\n", row.frame, row.device_ms, row.state, row.loss_reason, row.inliers, row.rmse_mm, row.conflict, q[0], q[1], q[2], q[3], t[0], t[1], t[2]);
+    }
+    println!("{why:?}, {} pictures kept", r.pictures.len());
+    std::fs::write(out.join("frames.csv"), csv).unwrap();
+    let surfels: Vec<_> = r.tracker.fused_surfels().iter().map(|s| (s.position.to_array(), s.normal.to_array(), s.count as f32)).collect();
+    crate::ff_vs_laser::write_ply(&out.join("object.ply"), &surfels);
+    release(&mut app);
+    let _ = std::fs::remove_dir_all(&dir);
+}

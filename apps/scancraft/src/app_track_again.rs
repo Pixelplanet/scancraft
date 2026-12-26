@@ -12,6 +12,8 @@ use scancraft_render::GpuPoint;
 
 use super::*;
 use crate::capture::CaptureLog;
+use crate::object_masks::{Pictures, RecordedBackend};
+use crate::object_pick::ObjectChoice;
 use crate::track_again::{
     self as again, Counts, Options, Progress, Recordings, RunInput, TrackResult, TrackedAgain,
 };
@@ -62,6 +64,8 @@ pub struct TrackAgainCard {
     pub received: u64,
     /// Said before the run: what will not carry over.
     pub notes: Vec<String>,
+    /// Track only one object ([`Options::object`]).
+    pub object: ObjectChoice,
     dir: PathBuf,
     /// The running job.
     pub run: Option<Arc<Progress>>,
@@ -90,9 +94,14 @@ impl TrackAgainCard {
                 Some(d) => self.options.accuracy = *d,
                 None => return false,
             },
-            _ => return false,
+            _ => return self.object.set(what, value),
         }
         true
+    }
+
+    /// The recorded pictures are in the middle of the window, to choose the object on.
+    pub fn picks_object(&self) -> bool {
+        self.object.on && self.run.is_none() && self.proposal.is_none()
     }
 }
 
@@ -261,7 +270,7 @@ impl ScanCraftApp {
         let Some(p) = self.passes.iter().find(|p| p.id == id) else {
             return;
         };
-        let Some(card) = card_for(p, dir) else {
+        let Some(card) = card_for(p, dir, Arc::new(RecordedBackend(self.ai_engine.clone()))) else {
             self.say(
                 Tone::Warning,
                 "Track Again: the pass's record is unavailable",
@@ -327,6 +336,7 @@ impl ScanCraftApp {
             live: Counts::default(),
             received: 0,
             notes: Vec::new(),
+            object: ObjectChoice::new(Err(String::new()), None, None, Arc::new(RecordedBackend(self.ai_engine.clone()))),
             dir: PathBuf::new(),
             run,
             proposal: None,
@@ -347,6 +357,10 @@ impl ScanCraftApp {
             self.say(Tone::Warning, format!("Track Again: {why}"));
             return;
         }
+        if let Some(why) = self.object_missing() {
+            self.say(Tone::Warning, format!("Track Again: {why}"));
+            return;
+        }
         let Some(card) = &mut self.track_again else {
             return;
         };
@@ -360,15 +374,18 @@ impl ScanCraftApp {
         let mut options = card.options;
         let changed = card.window != card.recorded_window;
         options.window = changed.then_some(card.window);
+        options.object = card.object.pick().filter(|_| card.object.on);
         // Only the limit the user moved is overridden, per session; the other keeps each
         // session's recorded value (sessions can be recorded at different limits).
         options.window_moved = (changed && card.window.0 != card.recorded_window.0, changed && card.window.1 != card.recorded_window.1);
         let Some(input) = run_input(p, &card.dir, options) else {
             return;
         };
+        let input = RunInput { ai: Some(card.object.ai()), ..input };
         let progress = Arc::new(Progress::default());
         card.run = Some(progress.clone());
-        card.options = options;
+        // (The object stays with its own choice.)
+        card.options = Options { object: None, ..options };
         let name = p.name.clone();
         self.spawn_job(&format!("Tracking {name} again"), move || {
             JobResult::TrackedAgain(TrackAgainDone {
@@ -376,6 +393,22 @@ impl ScanCraftApp {
                 result: run_caught(input, &progress),
             })
         });
+    }
+
+    /// Why only the object cannot be tracked yet, when that is what the card asks for.
+    pub fn object_missing(&self) -> Option<String> {
+        let object = &self.track_again.as_ref()?.object;
+        if object.on && !self.ai_status.ready {
+            return Some("The AI models are not installed".into());
+        }
+        object.missing()
+    }
+
+    /// The waiting result has no place in the project's frame, and its old pass is none to hold on
+    /// to: the object was turned by hand, and the old result followed what stood still.
+    fn loses_place(&self) -> bool {
+        let result = self.track_again.as_ref().and_then(|c| c.proposal.as_ref()).map(|p| &p.result);
+        result.is_some_and(|r| r.options.object.is_some() && r.link.transform().is_none())
     }
 
     /// Asks the running job to stop. Building the surface at the end cannot be interrupted: its
@@ -519,6 +552,11 @@ impl ScanCraftApp {
         if r.points.is_empty() {
             return Some("The new result has no points".into());
         }
+        let id = self.track_again.as_ref()?.pass;
+        let is_reference = self.passes.iter().any(|p| p.id == id && matches!(p.meta.alignment, AlignState::Reference));
+        if self.loses_place() && is_reference && self.passes.iter().any(|p| p.id != id && p.meta.alignment.is_placed()) {
+            return Some("Only Keep Both: other passes are aligned to the old result".into());
+        }
         (!r.keep_only.is_empty()).then(|| format!("Only Keep Both: {}", r.keep_only.join("; ")))
     }
 
@@ -546,6 +584,7 @@ impl ScanCraftApp {
             self.say(Tone::Warning, why);
             return;
         }
+        let loses_place = self.loses_place();
         let Some((id, prop)) = self.take_proposal() else {
             return;
         };
@@ -554,7 +593,7 @@ impl ScanCraftApp {
         self.picking = None;
         self.record(self.snapshot("Track Again"));
         let g = self.generation();
-        let first = !self.passes.iter().any(|p| p.meta.alignment.is_placed());
+        let first = !self.passes.iter().any(|p| (p.id != id || !loses_place) && p.meta.alignment.is_placed());
         let Some(p) = self.passes.iter_mut().find(|p| p.id == id) else {
             return;
         };
@@ -566,12 +605,15 @@ impl ScanCraftApp {
         );
         let name = p.name.clone();
         let mut meta = r.meta(&p.meta);
-        let kept_markers = r.markers.is_empty() && !p.markers.is_empty() && had_points;
+        if loses_place {
+            (meta.transform, meta.alignment) = (Transform::default(), AlignState::Unaligned);
+        }
+        let kept_markers = r.markers.is_empty() && !p.markers.is_empty() && had_points && !loses_place;
         meta.tracked_again = Some(TrackedAgain {
             old_quality: meta.alignment.quality().as_ref().map(again::quality_mark),
             ..note(&r, kept_markers)
         });
-        if !had_points && first {
+        if (!had_points || loses_place) && first {
             meta.alignment = AlignState::Reference;
             meta.included = true;
         }
@@ -596,7 +638,8 @@ impl ScanCraftApp {
             ""
         };
         let markers = if kept_markers { OLD_MARKERS } else { "" };
-        self.say(Tone::Success, format!("Replaced {name} with the new result{cleaning}{markers} · Undo brings the old one back until the project is closed"));
+        let place = if loses_place && !first { " · Not aligned: place it on the Align stage" } else { "" };
+        self.say(Tone::Success, format!("Replaced {name} with the new result{cleaning}{markers}{place} · Undo brings the old one back until the project is closed"));
     }
 
     /// The new result becomes a pass of its own beside the old one.
@@ -754,6 +797,9 @@ fn note(r: &TrackResult, kept_markers: bool) -> TrackedAgain {
         uncovered: r.coverage.map(|c| c.share()),
         kept_markers,
         old_quality: None,
+        object: r.options.object,
+        found: r.object_found.map_or(0, |(n, _)| n as u64),
+        pictures: r.object_found.map_or(0, |(_, n)| n as u64),
     }
 }
 
@@ -768,6 +814,7 @@ pub(super) fn run_input(p: &ScanPass, root: &Path, options: Options) -> Option<R
         options,
         old: p.source(),
         unlinked: p.meta.tracked_again.as_ref().is_some_and(|t| t.unlinked),
+        ai: None,
     })
 }
 
@@ -781,7 +828,7 @@ pub(super) fn run_caught(input: RunInput, progress: &Progress) -> Result<Box<Tra
         .map(Box::new)
 }
 
-fn card_for(p: &ScanPass, dir: PathBuf) -> Option<TrackAgainCard> {
+fn card_for(p: &ScanPass, dir: PathBuf, ai: Arc<dyn crate::live_ai::LiveBackend>) -> Option<TrackAgainCard> {
     let log = p.meta.capture.as_ref()?.lock().ok()?;
     let record = &log.record;
     let recordings =
@@ -865,6 +912,10 @@ fn card_for(p: &ScanPass, dir: PathBuf) -> Option<TrackAgainCard> {
             thousands(live.thrown_away)
         ));
     }
+    let blocked = again::object_blocked(record, recordings.colour, again::has_colour_calibration(&log.calibration), recorded.tracking);
+    let pictures = Pictures::of(&log, &dir.join(scancraft_io::project::pass_dir(p.id)));
+    let mut object = ObjectChoice::new(pictures, blocked, p.meta.tracked_again.as_ref().and_then(|t| t.object), ai);
+    object.set_on(p.meta.tracked_again.as_ref().is_some_and(|t| t.object.is_some()));
     notes.push(
         "Replace drops the merged model and the mesh made from this pass; Undo brings them back."
             .into(),
@@ -881,6 +932,7 @@ fn card_for(p: &ScanPass, dir: PathBuf) -> Option<TrackAgainCard> {
         recordings,
         live,
         notes,
+        object,
         dir,
         run: None,
         proposal: None,
@@ -1293,5 +1345,6 @@ fn left_pass(root: &Path, id: u32) -> Result<RunInput, String> {
         options,
         old: PassSource::Fixed(Arc::new(PointCloud::new())),
         unlinked: false,
+        ai: None,
     })
 }

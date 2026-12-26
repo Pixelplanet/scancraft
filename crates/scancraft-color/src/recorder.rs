@@ -2,8 +2,9 @@
 //! points for the live view.
 
 use crate::colorize::{colorize_from_view, colorize_points, ColorizeConfig, ColorizeStats};
-use crate::keyframe::{frame_sharpness, KeyframeSelector, RgbKeyframe, SelectorConfig};
+use crate::keyframe::{frame_sharpness, KeyframeSelector, ObjectArea, RgbKeyframe, SelectorConfig};
 use scancraft_core::{ColorFrame, Point3D, SensorFrame, Transform};
+use std::sync::Arc;
 
 /// Records colour for one pass. Feed it every frame the tracker accepted, with its pose.
 #[derive(Debug, Default)]
@@ -19,6 +20,11 @@ pub struct ColorRecorder {
 impl ColorRecorder {
     pub fn new(config: SelectorConfig) -> Self {
         Self { selector: KeyframeSelector::new(config), ..Self::default() }
+    }
+
+    /// Where the scanned object is on the frames observed from now on, when only it is scanned.
+    pub fn set_object(&mut self, area: Option<Arc<ObjectArea>>) {
+        self.selector.object = area;
     }
 
     /// An accepted frame at `sensor_pose` (world <- scanner frame).

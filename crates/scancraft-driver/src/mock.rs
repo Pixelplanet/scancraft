@@ -1812,13 +1812,18 @@ fn decode_main(payload: &[u8], cal: &MockCalibration) -> Option<SensorFrame> {
 }
 
 fn decode_rgb(payload: &[u8], cal: &MockCalibration) -> Option<ColorFrame> {
+    let (timestamp_ms, image) = rgb_record(payload)?;
+    Some(ColorFrame { image, jpeg: None, timestamp_ms, camera: Some(Arc::new(cal.color.clone())) })
+}
+
+fn rgb_record(payload: &[u8]) -> Option<(u64, RgbImage)> {
     let mut r = Reader { b: payload, at: 0 };
     if r.u8()? != RECORD_VERSION {
         return None;
     }
     let (ts, w, h, ch) = (r.u64()?, r.u32()?, r.u32()?, r.u8()?);
     let data = r.take((w * h * ch as u32) as usize)?.to_vec();
-    Some(ColorFrame { image: RgbImage { width: w, height: h, channels: ch, data }, jpeg: None, timestamp_ms: ts, camera: Some(Arc::new(cal.color.clone())) })
+    Some((ts, RgbImage { width: w, height: h, channels: ch, data }))
 }
 
 /// Decodes a recording of the simulator: `calibration` is its `mock.json`, `main` the main
@@ -1826,6 +1831,18 @@ fn decode_rgb(payload: &[u8], cal: &MockCalibration) -> Option<ColorFrame> {
 /// order through `each`; returning `false` stops.
 pub fn decode_recording(calibration: &[u8], main: &[u8], rgb: Option<&[u8]>, each: impl FnMut(SensorFrame) -> bool) -> Result<usize, String> {
     decode_recording_paired(calibration, main, rgb, &|_| crate::ColorPick::Rule, each)
+}
+
+/// The pictures of a recorded colour stream of the simulator with their device times, in recorded
+/// order, without the depth frames; returning `false` stops.
+pub fn each_colour_picture(rgb: &[u8], mut each: impl FnMut(u64, RgbImage) -> bool) -> Result<(), String> {
+    let rgb = crate::recording::container::unpack(rgb).map_err(|e| format!("the colour recording: {e}"))?;
+    for (ts, image) in (Records { bytes: rgb.as_ref(), at: 0, magic: RGB_MAGIC }).filter_map(rgb_record) {
+        if !each(ts, image) {
+            break;
+        }
+    }
+    Ok(())
 }
 
 /// [`decode_recording`] with the colour pairing of the live run: `pairing` gives, per depth

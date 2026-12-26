@@ -680,6 +680,17 @@ impl DepthSource for OnDeviceDepth {
         Some(depth.to_point_cloud_with(&BackProjection { min_mm: self.min_mm, max_mm: self.max_mm, edge: self.edge }))
     }
 
+    fn cuts_objects(&self) -> bool {
+        true
+    }
+
+    fn object_geometry(&mut self, geometry: FrameGeometry, cut: ObjectCut) -> Option<(FrameGeometry, DepthMap)> {
+        let whole = geometry.depth?;
+        let depth = cut(&whole)?;
+        let cloud = self.cloud_of_depth(&depth)?;
+        (!cloud.is_empty()).then(|| (FrameGeometry { cloud, depth: Some(depth), depth_cropped: false }, whole))
+    }
+
     fn preparer(&self, _split_sides: bool) -> Option<Box<dyn GeometryPreparer>> {
         Some(Box::new(DepthPreparer { projection: BackProjection { min_mm: self.min_mm, max_mm: self.max_mm, edge: self.edge } }))
     }
@@ -1049,13 +1060,30 @@ impl PassPipeline {
     /// (`docs/reports/2026-12-26-hand-turned-ai-mask.md` section 5). Surface that is fused only
     /// otherwise ([`DepthSource::take_fill`]) is tracked on here too: what makes it slide is cut
     /// away. `None`: no geometry, or nothing of the object in view; the tracker does not hear of the
-    /// frame. `fuse: false` only follows. `prepared` work of the frame pool does not know the
-    /// object and is used as it is.
-    pub fn process_object(&mut self, frame: &SensorFrame, prepared: Option<PreparedFrame>, cut: ObjectCut, fuse: bool, tracker: &mut Tracker) -> Option<TrackingStatus> {
+    /// frame. `area` is the object on the frame's colour picture. `fuse: false` only follows.
+    /// `prepared` work of the frame pool does not know the object and is used as it is.
+    pub fn process_object(
+        &mut self,
+        frame: &SensorFrame,
+        prepared: Option<PreparedFrame>,
+        cut: ObjectCut,
+        area: Option<std::sync::Arc<scancraft_color::ObjectArea>>,
+        fuse: bool,
+        tracker: &mut Tracker,
+    ) -> Option<TrackingStatus> {
         if !self.can_track_object() {
             return None;
         }
-        self.run_with(frame, tracker, fuse, None, prepared, false, Some(cut))
+        self.show_object(area);
+        let status = self.run_with(frame, tracker, fuse, None, prepared, false, Some(cut));
+        self.show_object(None);
+        status
+    }
+
+    fn show_object(&mut self, area: Option<std::sync::Arc<scancraft_color::ObjectArea>>) {
+        if let Some(c) = &mut self.color {
+            c.set_object(area);
+        }
     }
 
     fn run(&mut self, frame: &SensorFrame, tracker: &mut Tracker, fuse: bool) -> Option<TrackingStatus> {
@@ -1266,6 +1294,7 @@ impl PassPipeline {
         let colour_pose = !pose_led && self.pose.as_ref().is_some_and(|p| p.is_colour() && !p.pose_required());
         // The absence of a pose hint does not turn a marker or laser pass into Feature.
         tracker.set_external_tracking(pose_led || (self.pose.is_some() && !colour_pose));
+        tracker.set_object_only(object.is_some());
         tracker.set_frame_context(frame.frame_index, frame.timestamp_ms, colour_pose);
         let status = if deferred_fixed {
             self.register_deferred(frame, geometry, hint.expect("a fixed hint"), tracker)
@@ -1754,20 +1783,27 @@ pub enum GlobalMarkerStep {
     Track(scancraft_markers::MarkerMap),
 }
 
-/// Whether the live AI mask can cut the geometry of a scan with `config`. The mask cuts the
-/// scanner's own depth image (`SensorFrame::depth`), which only Full-field HD delivers (also
-/// through the turntable filter); laser lines, host stereo (VCSEL Rapid, Hybrid HD) and the dots
-/// make their geometry inside the pipeline, with no depth image to cut. The app asks this before
-/// a scan starts; the scan worker gates by it.
+/// Whether the live AI mask can cut the geometry of a scan with `config`: the scanner's own depth
+/// image (`SensorFrame::depth`), which only Full-field HD delivers (also through the turntable
+/// filter), or Hybrid HD's while it only follows the object ([`live_mask_waits`]). Laser lines,
+/// VCSEL Rapid and the dots make their geometry inside the pipeline, with no depth image to cut.
+/// The app asks this before a scan starts; the scan worker gates by it.
 pub fn live_mask_can_cut(config: &ScanConfig) -> bool {
-    config.light == LightSource::FullFieldHd
+    config.light == LightSource::FullFieldHd || live_mask_waits(config)
+}
+
+/// Whether a scan with `config` holds its frames back until the AI has answered a picture at or
+/// after theirs, and then tracks only the object ([`PassPipeline::process_object`]): Hybrid HD
+/// with an object that may be turned by hand.
+pub fn live_mask_waits(config: &ScanConfig) -> bool {
+    config.light == LightSource::HybridHd && can_follow_object(config)
 }
 
 /// Whether a scan with `config` can follow an object that is turned by hand, cut out of the
-/// surroundings by an object mask ([`PassPipeline::process_object`]): Hybrid HD with Feature or
-/// Color tracking, without a turntable.
+/// surroundings by an object mask ([`PassPipeline::process_object`]): Full-field HD and Hybrid HD
+/// with Feature or Color tracking, without a turntable.
 pub fn can_follow_object(config: &ScanConfig) -> bool {
-    config.light == LightSource::HybridHd
+    matches!(config.light, LightSource::FullFieldHd | LightSource::HybridHd)
         && matches!(config.tracking, TrackingMode::Feature | TrackingMode::Color)
         && config.turntable_mode == TurntableMode::HandheldFreeform
 }
@@ -2089,7 +2125,10 @@ mod tests {
                 let config = ScanConfig { light, turntable_mode, ..ScanConfig::default() };
                 let Ok(p) = pipeline_for(&config, 150.0, 400.0) else { continue };
                 let device_depth = p.depth.name() == "on-device depth" || (p.depth.name() == "turntable" && light == LightSource::FullFieldHd);
-                assert_eq!(live_mask_can_cut(&config), device_depth, "{light:?} {turntable_mode:?}: {}", p.depth.name());
+                let object_only = light == LightSource::HybridHd && turntable_mode == TurntableMode::HandheldFreeform;
+                assert_eq!(live_mask_can_cut(&config), device_depth || object_only, "{light:?} {turntable_mode:?}: {}", p.depth.name());
+                assert_eq!(live_mask_waits(&config), object_only);
+                assert!(!object_only || p.can_track_object());
             }
         }
         assert!(!live_mask_can_cut(&ScanConfig { light: LightSource::CrossLines, ..ScanConfig::default() }));

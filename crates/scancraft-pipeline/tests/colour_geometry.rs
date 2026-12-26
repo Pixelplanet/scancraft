@@ -989,3 +989,63 @@ fn cg_texture_tuning() {
         }
     }
 }
+
+/// The object is turned by hand in front of the still scanner and is all that is tracked
+/// (`PassPipeline::process_object`): the table and wall, most of the view, take no part.
+#[test]
+fn colour_follows_an_object_turned_by_hand_when_only_it_is_tracked() {
+    let (worst, placed) = turned_by_hand(0..0);
+    assert_eq!(placed, 45);
+    assert!(worst.0 < 8.0 && worst.1 < 2.5, "{worst:?}");
+}
+
+/// The shape of a round object fits at every turn. After a gap in which it turned on, a frame whose
+/// colour gives no pose is not placed by its shape (it was 7 degrees off, and 20 after a few more).
+#[test]
+fn a_round_object_that_turned_on_unseen_is_never_placed_by_its_shape() {
+    for unseen in [22..31, 20..33] {
+        let (worst, placed) = turned_by_hand(unseen.clone());
+        assert!(placed >= unseen.start as usize - 1, "{unseen:?}: {placed} placed");
+        assert!(worst.0 < 8.0 && worst.1 < 2.5, "{unseen:?}: {worst:?}");
+    }
+}
+
+/// 45 frames of a round printed vase turned by 1 degree each, without those `unseen`: the largest error
+/// of a placed frame in mm and degrees, and how many were placed.
+fn turned_by_hand(unseen: std::ops::Range<u64>) -> ((f32, f32), usize) {
+    let _guard = RUN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let frames = 45;
+    let mut spec = shh(frames);
+    spec.motion.turntable_step_rad = 1f32.to_radians();
+    let mut pipeline = pipeline_with(&spec.config, spec.near, spec.far, &PipelineOptions { colour_geometry: ColourGeometryOptions::recommended(), ..off() }).unwrap();
+    let mut tracker = Tracker::with_config(TrackerConfig { fusion_voxel_mm: 0.8, imu_to_sensor: Some(Quat::IDENTITY), ..TrackerConfig::default() });
+    let (mut first, mut worst, mut placed) = (None, (0f32, 0f32), 0);
+    for i in (1..=frames).filter(|i| !unseen.contains(i)) {
+        let frame = MockDevice::scan_frame(&spec.config, &spec.motion, i);
+        let truth = MockDevice::scan_truth(&spec.config, &spec.motion, i);
+        let cut = |d: &scancraft_core::DepthMap| {
+            let k = d.intrinsics?;
+            let mut out = d.clone();
+            for (n, v) in out.data.iter_mut().enumerate() {
+                let z = *v as f32 * d.scale_mm;
+                let (x, y) = (n as u32 % d.width, n as u32 / d.width);
+                let p = truth.transform_point3(glam::Vec3::new((x as f32 - k.cx) / k.fx * z, z, -(y as f32 - k.cy) / k.fy * z));
+                if p.z < 2.0 || (p.truncate() - glam::Vec2::from(spec.motion.vase_offset_mm)).length() > 45.0 {
+                    *v = 0;
+                }
+            }
+            Some(out)
+        };
+        let status = pipeline.process_object(&frame, None, &cut, None, true, &mut tracker).expect("the object is in view");
+        if status.state == TrackingState::Lost {
+            continue;
+        }
+        placed += 1;
+        let est = status.current_pose;
+        let to_truth = *first.get_or_insert_with(|| compose(&truth, &est.inverse()));
+        let off = compose(&truth.inverse(), &compose(&to_truth, &est));
+        worst = (worst.0.max(off.translation.length()), worst.1.max(off.rotation.to_axis_angle().1.to_degrees()));
+    }
+    println!("unseen {unseen:?}: {placed} placed, worst {:.2} mm, {:.2} deg", worst.0, worst.1);
+    (worst, placed)
+}

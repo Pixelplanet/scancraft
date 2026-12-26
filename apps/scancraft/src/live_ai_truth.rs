@@ -87,6 +87,23 @@ impl SimScene {
     }
 }
 
+/// The scanner stands still and the hand turns the objects: a round vase with a printed pattern
+/// (only its colours show that it turns).
+pub fn turned_by_hand() -> MockMotion {
+    MockMotion {
+        turntable_step_rad: 1.0f32.to_radians(),
+        period_ms: 60,
+        hand_turn: Some((1, 100_000)),
+        orbit_step_rad: 0.0,
+        smooth_textured_vase: true,
+        texture_cell_mm: 6.0,
+        texture_contrast: 0.6,
+        // The front of the vase is 45 mm nearer, and depth starts at 250 mm.
+        camera_distance_mm: Some(330.0),
+        ..Default::default()
+    }
+}
+
 struct TruthState {
     object: Option<MockObject>,
     frame: u64,
@@ -100,6 +117,8 @@ pub struct TruthBackend {
     scene: Arc<SimScene>,
     dilate_px: u32,
     lost: LostWindow,
+    /// Whatever is clicked, the turntable and all on it are taken for the object.
+    all_that_turns: bool,
     state: Mutex<TruthState>,
 }
 
@@ -110,7 +129,11 @@ impl TruthBackend {
 
     /// A backend that reports the object lost (IoU below the limit) for the frames of `lost`.
     pub fn with_lost_window(scene: Arc<SimScene>, dilate_px: u32, lost: LostWindow) -> Arc<Self> {
-        Arc::new(Self { scene, dilate_px, lost, state: Mutex::new(TruthState { object: None, frame: 1 }) })
+        Arc::new(Self { scene, dilate_px, lost, all_that_turns: false, state: Mutex::new(TruthState { object: None, frame: 1 }) })
+    }
+
+    pub fn of_all_that_turns(scene: Arc<SimScene>, lost: LostWindow) -> Arc<Self> {
+        Arc::new(Self { scene, dilate_px: 0, lost, all_that_turns: true, state: Mutex::new(TruthState { object: None, frame: 1 }) })
     }
 }
 
@@ -135,6 +158,11 @@ impl LiveBackend for TruthBackend {
                 let img = self.0.scene.image(st.frame);
                 let lost = self.0.lost.is_some_and(|(a, b)| (a..=b).contains(&st.frame));
                 match st.object {
+                    Some(_) if self.0.all_that_turns => {
+                        let all = [MockObject::Turntable, MockObject::Vase, MockObject::Canister, MockObject::Block].map(|o| img.mask_of(o, 0));
+                        let data = (0..all[0].len()).map(|i| if all.iter().any(|m| m[i] > 0) { 255 } else { 0 }).collect();
+                        frame_mask(Mask2D { width: img.width, height: img.height, data }, lost, idx)
+                    }
                     Some(o) if lost => frame_mask(Mask2D { width: img.width, height: img.height, data: img.mask_of(o, self.0.dilate_px) }, true, idx),
                     Some(o) => frame_mask(Mask2D { width: img.width, height: img.height, data: img.mask_of(o, self.0.dilate_px) }, false, idx),
                     None => frame_mask(Mask2D { width: img.width, height: img.height, data: vec![0; (img.width * img.height) as usize] }, true, idx),
@@ -245,6 +273,8 @@ pub struct RunSpec {
     /// The capture stops before this frame and a new one continues the pass (same tracker, a new
     /// worker, the capture record's next session).
     pub continue_at: Option<Continue>,
+    /// Each frame waits for the AI, as with Hybrid HD (`mask_wait.rs`).
+    pub waits: bool,
 }
 
 /// Continue Pass in a simulated scan.
@@ -270,7 +300,7 @@ pub enum ContinueBasis {
 
 impl RunSpec {
     pub fn new(scene: &Arc<SimScene>, object: MockObject, choice: SceneChoice, lag: u64, dilate_px: u32) -> Self {
-        Self { scene: Arc::clone(scene), object, choice, lag, dilate_px, click_frame: 1, lost_frames: None, switch_at: None, switch_then: None, ai_off: false, no_erosion: false, continue_at: None }
+        Self { scene: Arc::clone(scene), object, choice, lag, dilate_px, click_frame: 1, lost_frames: None, switch_at: None, switch_then: None, ai_off: false, no_erosion: false, continue_at: None, waits: false }
     }
 }
 
@@ -378,6 +408,9 @@ pub fn run_full(spec: &RunSpec) -> Finished {
     state.set_sim_lag_frames(spec.lag);
     state.set_scene_choice(spec.choice);
     state.set_erode_enabled(!spec.no_erosion);
+    if spec.waits {
+        state.set_always_wait();
+    }
     state.set_enabled(!spec.ai_off);
     let (nx, ny) = scene.click_on(spec.object, spec.click_frame).expect("the object is in view on the click frame");
 
@@ -731,6 +764,28 @@ mod tests {
         drop(live);
         let _ = std::fs::remove_dir_all(&dir);
         finished
+    }
+
+    #[test]
+    fn an_object_turned_by_hand_is_followed_live_and_the_pass_replays_exactly() {
+        let config = ScanConfig { tracking: scancraft_driver::TrackingMode::Color, turntable_mode: TurntableMode::HandheldFreeform, ..ScanConfig::default() };
+        let scene = SimScene::new("turned by hand", config, turned_by_hand(), 60);
+        let mut spec = RunSpec::new(&scene, MockObject::Vase, SceneChoice::ObjectMoves, 5, 0);
+        spec.waits = true;
+        // The AI answers frames 1, 6, 11 ... 51; the answer for 56 would come after the last frame, so
+        // 52 to 60 end with the pass. Lost at 26, it leaves 22 to 30 without two good answers.
+        for (name, lost, held) in [("waits", None, 9), ("waits-lost", Some((22, 30)), 18)] {
+            spec.lost_frames = lost;
+            let f = replays_exactly(name, &spec);
+            let (r, log) = (&f.result, f.capture.lock().unwrap());
+            println!("{name}: {r:?}, {:?}", log.record.captures[0].frames);
+            assert_eq!((r.held, log.rows.len(), r.tracking_only), (held, 60 - held, 0), "{name}: {r:?}");
+            // (The vase is round: when it turned on unseen, only colour can say where it is, and it need not.)
+            assert!(r.lost == 0 || lost.is_some() && r.aligned >= 21, "{name}: {r:?}");
+            // (The colour of a round vase drifts, `track_again_follows_an_object_turned_by_hand`.)
+            assert!(r.rot_max_deg < 5.0 && r.off_pct() < 0.5, "{name}: {r:?}");
+            assert_eq!(f.reported_basis, Some(TrackBasis::Object));
+        }
     }
 
     fn orbit_scene() -> Arc<SimScene> {

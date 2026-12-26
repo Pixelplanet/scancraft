@@ -1,6 +1,6 @@
 //! The AI mask on a recorded Hybrid HD pass whose object was turned by hand in front of a scanner
-//! that stood still (`#[ignore]`, real GPU, private recording; nothing here is offered in the app,
-//! where the live mask cannot cut Hybrid HD yet, `scancraft_pipeline::live_mask_can_cut`).
+//! that stood still (`#[ignore]`, real GPU, private recording). `recorded_hand_turned_live` is the
+//! app's own live path at scanner speed (`mask_wait.rs`); the others are the trials before it.
 //!
 //! The model follows the clicked object through the recorded colour pictures, the depth is cut to
 //! its mask, and the tracker sees only the cut depth: does the object track itself then?
@@ -192,19 +192,7 @@ fn recorded_hand_turned_live() {
     let config: scancraft_driver::ScanConfig = serde_json::from_value(meta["scan_config"].clone()).unwrap();
     let files = scancraft_io::capture::read_calibration(&pass.join("calibration"), &["camparam.yaml", "Prgb.bin", "Distort.bin", "LC_RT.bin"].map(String::from));
     let cal = Arc::new(offline::calibration_from_files(&files).unwrap());
-    let open = |name| std::io::BufReader::new(std::fs::File::open(pass.join(name)).unwrap());
-    let params = HybridParams { min_mm: 200.0, max_mm: 600.0, dot_fill: DotFill::WeakFringes, ..HybridParams::default() };
-    let mut clip = Vec::new();
-    offline::decode_recording(&config, cal, open("raw.bin"), Some(open("raw_rgb.bin")), |mut frame| {
-        let ir = frame.ir.take().unwrap();
-        let (placed, filled) = hybrid_depth_filled(&ir.left, ir.right.as_ref().unwrap(), frame.fringes.take().as_ref(), ir.rig.as_ref().unwrap(), &params);
-        frame.depth = Some(filled.unwrap_or(placed));
-        clip.push(frame);
-        true
-    })
-    .unwrap();
     let mut fed = config.clone();
-    fed.light = LightSource::FullFieldHd;
     fed.tracking = if env("TRACKING").as_deref() == Some("color") { TrackingMode::Color } else { TrackingMode::Feature };
 
     let (ort, _) = init_ort();
@@ -215,8 +203,8 @@ fn recorded_hand_turned_live() {
     live.act(LiveAction::Box { nx0: b[0], ny0: b[1], nx1: b[2], ny1: b[3] });
     let worker = WorkerConfig {
         point_pitch_mm: config.accuracy.point_pitch_mm(),
-        min_mm: params.min_mm,
-        max_mm: params.max_mm,
+        min_mm: 200.0,
+        max_mm: 600.0,
         imu_to_sensor: None,
         laser_metro: None,
         live_mask_off: None,
@@ -224,7 +212,7 @@ fn recorded_hand_turned_live() {
         marker_line_pieces: false,
         colour_geometry_version: None,
         one_layer: true,
-        hybrid_dots: DotFill::Off,
+        hybrid_dots: DotFill::WeakFringes,
     };
     let tracker = new_tracker(&worker);
     let capture = crate::capture::CaptureLog::shared();
@@ -234,15 +222,21 @@ fn recorded_hand_turned_live() {
     let (ui, mut updates) = tokio::sync::mpsc::channel(2);
     let task = rt.spawn(scan_worker(input, ui, worker, fed, tracker.clone(), Arc::new(std::sync::atomic::AtomicBool::new(false)), live, Some((capture.clone(), 0)), MarkerPlan::default()));
     rt.spawn(async move { while updates.recv().await.is_some() {} });
-    let (first_ms, frames, start) = (clip[0].timestamp_ms, clip.len(), Instant::now());
-    for f in clip {
+    let open = |name| std::io::BufReader::new(std::fs::File::open(pass.join(name)).unwrap());
+    let (mut frames, mut late, mut first) = (0usize, 0usize, None);
+    offline::decode_recording(&config, cal, open("raw.bin"), Some(open("raw_rgb.bin")), |f| {
+        let (first_ms, start) = *first.get_or_insert_with(|| (f.timestamp_ms, Instant::now()));
         let due = Duration::from_secs_f64(f.timestamp_ms.saturating_sub(first_ms) as f64 * slow / 1000.0);
+        late += (start.elapsed() > due + Duration::from_millis(30)) as usize;
         std::thread::sleep(due.saturating_sub(start.elapsed()));
-        assert!(send(f));
-    }
+        frames += 1;
+        send(f)
+    })
+    .unwrap();
+    println!("{late} of {frames} frames sent more than 30 ms late");
     drop(send);
     rt.block_on(task).unwrap();
-    let mut tracker = tracker.lock().unwrap();
+    let tracker = tracker.lock().unwrap();
     tracker.flush();
     let surfels: Vec<_> = tracker.fused_surfels().iter().map(|s| (s.position.to_array(), s.normal.to_array(), s.count as f32)).collect();
     crate::ff_vs_laser::write_ply(&out.join("object.ply"), &surfels);
@@ -255,6 +249,7 @@ fn recorded_hand_turned_live() {
         let (q, t) = (r.rotation, r.translation);
         writeln!(csv, "{},{},{},{},{},{},{},{},{},{},{},{},{}", r.frame, r.device_ms, r.state, r.inliers, r.rmse_mm, r.proc_ms, q[0], q[1], q[2], q[3], t[0], t[1], t[2]).unwrap();
     }
+    println!("counts {:?}", log.record.captures[0].frames);
     println!("live: {frames} frames sent, states {states:?}, {} points; AI {:?}", surfels.len(), log.record.captures[0].live_ai_summary);
 }
 

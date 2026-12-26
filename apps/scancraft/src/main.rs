@@ -29,6 +29,7 @@ mod file_picker;
 mod imports;
 mod isolation;
 mod live_ai;
+mod mask_wait;
 #[cfg(test)]
 mod live_ai_bench;
 #[cfg(test)]
@@ -37,6 +38,8 @@ mod live_ai_recorded;
 mod live_ai_truth;
 mod logfile;
 mod model;
+mod object_masks;
+mod object_pick;
 mod param_sender;
 mod plane_cut;
 mod removal;

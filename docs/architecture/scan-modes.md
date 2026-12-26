@@ -104,8 +104,8 @@ turning, from the dated reports:
 | Full-field HD + Feature | hand-held over Wi-Fi on the older firmware v5.3.94 (2026-11) only; **not** scanned moving on v5.3.99 or over USB |
 | Full-field HD + Marker | **USB hand-held on v5.3.99, 2026-12-11** ([report](../reports/2026-12-11-ff-marker-quality.md): median 0.32 mm from a laser reference after the timing fix) |
 | Cross Lines + Marker | six-pass real scan 2026-12-12, hand-held and on a turntable ([report](../reports/2026-12-12-codex-feedback.md)); fixes since are checked by replays |
-| Hybrid HD + Color | hand-held over USB 2026-12-15: tracking broke down partway; gates added since, **not retested** ([report](../reports/2026-12-15-hybrid-color.md), "Live test 2026-12-15"); turntable passes of Hybrid were recorded the same day |
-| Hybrid HD + Feature | hand-held over USB 2026-12-15 (one pass, before the tracking gates): judged not good by the owner, the stream stalled twice for about 3 s; **not retested** |
+| Hybrid HD + Color | **hand-held over USB 2026-12-26**: works, comes back after a loss; clouds rough, dark paint missing, both worked on since ([report](../reports/2026-12-26-hybrid-quality.md)). The object turned by hand: [report](../reports/2026-12-26-hand-turned-ai-mask.md) |
+| Hybrid HD + Feature | **hand-held over USB 2026-12-26**: as with Color |
 | all others (VCSEL Rapid, Single Line, Cross Lines + Color, Full-field + Color, Global Marker with a real map) | not scanned with a moving scanner; "Handheld untested" in Scan Setup |
 
 ### Wi-Fi regression check (2026-12-07, branch `agent/usb-modes`, USB cable unplugged)

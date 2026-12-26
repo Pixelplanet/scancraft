@@ -5,8 +5,7 @@ that stands still, one captured with Color tracking (1 116 frames, 50 s), one wi
 both failed: the tracker holds on to the still background. Question: is SAM 2.1's mask good enough to track the part
 alone, and is it fast enough live? Laptop with a Radeon 890M, model `sam21-tiny-512-mem2-fp16` on DirectML.
 
-**The live mask is off in Hybrid HD today** (`scancraft_pipeline::live_mask_can_cut`): the depth is made inside the
-pipeline. The trials here compute the depth first and feed it as on-device depth. Nothing of this is in the app yet.
+Sections 1 to 5 are trials with the depth computed first and fed as on-device depth. Section 7 is what is built.
 
 ## 1. Mask
 
@@ -84,9 +83,66 @@ four rows the AI answers every third picture, as it can live.
 ## 6. How to repeat
 
 `apps/scancraft/src/live_ai_recorded.rs` (ignored tests, installed models needed): `recorded_hand_turned_object`
-(every Nth picture with its own mask) and `recorded_hand_turned_live` (live path at scanner speed);
+(every Nth picture with its own mask), `recorded_hand_turned_live` (the app's live path at scanner speed),
 `recorded_hand_turned_recipes` (section 5, `SCANCRAFT_HAND_RECIPES`); `SCANCRAFT_HAND_PASS`, `_OUT`, `_PROMPTS` or `_BOX`,
-`_VARIANT`, `_STEP`, `_SLOW`.
+`_VARIANT`, `_STEP`, `_SLOW`. Track Again on a project: `track_again_object_on_a_recording`
+(`apps/scancraft/src/track_again_tests.rs`; `SCANCRAFT_HAND_PROJECT`, `_OUT`, `_BOX`, `_PICTURE`, `_TRACKING`).
 
-Checked: the 30 live AI tests that need no models pass with the queue change. Not checked: the whole app suite with it, a
-scan with the scanner. The matcher's 30-40 ms per frame are not in the live runs.
+## 7. Built: Track Again with "Track only the object"
+
+The user draws a box round the object on one recorded picture; the AI follows it to the end and back to the beginning
+(`object_masks.rs`), and each frame is cut to the mask of its own picture. Full-field HD and Hybrid HD, Feature or Color.
+
+| Recording | Live, as scanned | Track Again, Feature | Color, first version | Color, final |
+|---|---|---|---|---|
+| Color, 1 062 pictures | 187 placed | 946 | 612 | 944 |
+| Feature, 763 pictures | 350 | 679 | 504, the part twice | 681 |
+
+The live numbers are mostly frames placed on the background. The object was found in every picture. A run takes 3 to 5
+minutes. Against the normal handheld passes, along the normal: 95-96 % within 1 mm, median 0.08-0.12 mm (Color
+recording, Feature run); 84-94 %, 0.11-0.14 mm (Feature recording, which does not show one grip from all sides).
+
+Two things were needed beyond section 5:
+
+- **The strip the colour camera does not see.** It sits beside the depth camera, so a mask of its picture says nothing
+  about background hidden behind the object's edge; 3.8 % of the points of a simulated vase came from there.
+  `cut_to_object` drops what lies more than 15 mm behind what the colour camera sees at that pixel: none left.
+- **The way back after a loss with Color.** Recovery by shape (`recovery.rs`) was for Feature only; Color came back
+  after 15 s, or at a wrong place, and drew the part twice. With only the object in the frame Color now finds its place
+  by shape after a loss (`Tracker::set_object_only`), and goes on by colour. A first version fitted every frame by shape:
+  good on the controller, but the round vase drifted 6.3 degrees in 44 instead of 1.5.
+- **A round object after a loss.** Its shape fits at every turn. After 9 unseen frames colour had no pose for the next
+  one, and the shape placed it 7 degrees off (before these changes too), which spoiled the colour map: 20 degrees a second
+  later. Now a view whose shape does not hold its place (`point_to_plane::hold` under 0.08: vase 0.02 to 0.06,
+  controller 0.12 to 0.55) is placed by colour or not at all: at most 1.8 degrees off, and the pass waits until the
+  object is turned back to a side that colour knows.
+
+Passes that track the whole view are unchanged. A round object shows its turn only by colour: a simulated printed vase
+follows a 59 degree turn with 4 to 7 % drift.
+
+## 8. Built: the live mask in Hybrid HD
+
+`mask_wait.rs`: each frame waits until the AI has answered a picture at or after its own, and is cut to what the answers
+before and after it have in common, about a quarter of a second behind the scanner. Handheld with Feature or Color, and
+always tracked on the object alone. A frame that finds no answer within 800 ms is dropped. The pass keeps one mask for
+each frame, so a replay gives the same poses.
+
+`recorded_hand_turned_live`, the recordings at scanner speed on the development laptop (Radeon 890M, 165-190 ms per
+answer while tracking runs, a picture every 47 ms):
+
+| Recording, tracking | Placed | Lost | Not processed |
+|---|---|---|---|
+| Feature, as scanned | 350 | 211 | 242 |
+| Feature, first version | 449 | 153 | 154 |
+| Feature, final | 513 | 178 | 59 |
+| Color, as scanned | 187 | 330 | 599 |
+| Color, first version | 595 | 155 | 306 |
+| Color, final | 785 | 104 | 164 |
+
+- The driver keeps only its newest frame, and two were in work at most: a round of the worker that took longer than 47 ms
+  cost one. The worker now fetches frames between its steps and has up to 8 in work while they wait for the AI.
+- Color needs 40-45 ms for a frame of the 47 there are, so it still drops some.
+- In the Color recording live tracking loses the part where Track Again does. In the Feature recording it does not come
+  back after the fast turn at frame 693, Track Again does after 2 s.
+- At the end of a pass the frames that still wait are not used, about half a second.
+- Not tried with the scanner. When these recordings were made the screen showed no working tracking to go by.

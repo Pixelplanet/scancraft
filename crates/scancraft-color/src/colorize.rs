@@ -78,7 +78,21 @@ pub fn colorize_points(points: &mut [Point3D], keyframes: &[RgbKeyframe], config
                     kf.camera.scaled(image.width, image.height)
                 };
                 let sharpness_weight = (kf.sharpness / max_sharpness).clamp(0.05, 1.0);
-                view_contributions(&positions, &normals, &image, &camera, &kf.camera_pose, sharpness_weight, config)
+                let mut view = view_contributions(&positions, &normals, &image, &camera, &kf.camera_pose, sharpness_weight, config);
+                if let Some(area) = kf.object.as_deref().filter(|a| a.width > 0 && a.height > 0) {
+                    let (inside, to_camera) = (area.unpack(), kf.camera_pose.inverse());
+                    if inside.len() != area.width as usize * area.height as usize {
+                        return Vec::new();
+                    }
+                    view.retain(|(i, ..)| {
+                        let px = camera.project_color(to_camera.transform_point3(positions[*i as usize]));
+                        px.is_some_and(|p| {
+                            let at = |v: f32, of: u32, n: u32| ((v / of as f32 * n as f32) as usize).min(n as usize - 1);
+                            inside[at(p.y, camera.height, area.height) * area.width as usize + at(p.x, camera.width, area.width)]
+                        })
+                    });
+                }
+                view
             })
             .collect();
 
@@ -208,6 +222,7 @@ mod tests {
             sensor_pose,
             sharpness: 1.0,
             depth_frame_index: 0,
+            object: None,
         };
         // Scanner frame: +Y forward. A wall at y = 300 facing the camera; one point hidden behind
         // a nearer one on the same ray.
@@ -218,11 +233,33 @@ mod tests {
             Point3D::new([20.0, 150.0, 0.0]).with_normal(facing), // on the ray of (40, 300, 0)
             Point3D::new([0.0, -50.0, 0.0]).with_normal(facing), // behind the camera
         ];
-        let stats = colorize_points(&mut points, &[kf], &ColorizeConfig::default());
+        let stats = colorize_points(&mut points, std::slice::from_ref(&kf), &ColorizeConfig::default());
         assert!(points[0].color.r > 180 && points[0].color.b < 60, "{:?}", points[0].color);
         assert!(points[2].color.b > 180, "near point is blue: {:?}", points[2].color);
         assert_eq!(points[1].color, ColorRgba::WHITE, "hidden behind the near point");
         assert_eq!(points[3].color, ColorRgba::WHITE);
         assert_eq!(stats.keyframes_used, 1);
+
+        // Only the object's part of the picture gives colour: here its left quarter.
+        let mask: Vec<u8> = (0..160 * 120).map(|i| if i % 160 < 40 { 255 } else { 0 }).collect();
+        let kf = RgbKeyframe { object: Some(Arc::new(crate::ObjectArea::of(&mask, 160, 120))), ..kf };
+        let mut points = vec![
+            Point3D::new([-100.0, 300.0, 0.0]).with_normal(facing), // column 30
+            Point3D::new([-40.0, 300.0, 0.0]).with_normal(facing),  // column 60
+        ];
+        colorize_points(&mut points, &[kf], &ColorizeConfig::default());
+        assert!(points[0].color.r > 180, "{:?}", points[0].color);
+        assert_eq!(points[1].color, ColorRgba::WHITE);
+    }
+
+    #[test]
+    fn an_object_area_keeps_what_is_wholly_inside() {
+        // 1280 x 8, inside from column 6 to 13: only the coarse pixel of columns 8-11 is.
+        let mask: Vec<u8> = (0..1280 * 8).map(|i| if (6..14).contains(&(i % 1280)) { 255 } else { 0 }).collect();
+        let area = crate::ObjectArea::of(&mask, 1280, 8);
+        assert_eq!((area.width, area.height), (320, 2));
+        let inside = area.unpack();
+        assert_eq!(inside.iter().enumerate().filter(|(_, v)| **v).map(|(i, _)| i).collect::<Vec<_>>(), [2, 322]);
+        assert!(crate::ObjectArea::of(&[], 4, 4).unpack().iter().all(|v| !v), "a mask that is too short holds nothing");
     }
 }

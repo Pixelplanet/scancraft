@@ -318,6 +318,9 @@ impl std::io::Read for Counted {
 /// Why a frame was left out: the live AI mask had no object then.
 const HELD_BY_MASK: &str = "held by the object mask";
 
+/// Why a frame was left out: the AI did not find the object to track in its picture.
+pub const OBJECT_NOT_FOUND: &str = "the object was not found in the picture";
+
 /// A run ended by [`FrameAction::Stop`]: never a result.
 pub const CANCELLED: &str = "cancelled";
 
@@ -497,6 +500,9 @@ pub struct ReplayTuning<'a> {
     pub pair_by_rule: bool,
     /// Live AI mask: a frame between two that were not fused is not fused either.
     pub fill_gates: bool,
+    /// Track only this object, cut out of every frame ([`scancraft_pipeline::PassPipeline::process_object`]);
+    /// a recorded live mask then plays no part.
+    pub object: Option<&'a crate::object_masks::ObjectMasks>,
 }
 
 /// One `colour_diag.csv` row (see [`ReplayTuning::colour_diag`]).
@@ -798,8 +804,9 @@ pub(crate) fn replay_log(
         let s = record.captures.get(seg);
         // A session whose masks cannot be placed runs unmasked: its masks would cut the wrong
         // frames, and the run says so (`unmappable_mask_sessions`).
-        let all_masks = masks_by_session.get(&seg).filter(|_| !unmappable_mask_sessions.contains(&seg));
+        let all_masks = masks_by_session.get(&seg).filter(|_| tuning.object.is_none() && !unmappable_mask_sessions.contains(&seg));
         let has_live_mask = all_masks.is_some();
+        let mask_waits = s.is_some_and(|s| s.settings[crate::mask_wait::MASK_WAITS] == true);
         let frame_map = frame_maps.entry(seg).or_insert_with(|| LiveFrameMap::of(log, seg));
         // From this device time on the live run processed every frame unmasked (its safety net
         // found no colour or depth image from the session's start, `worker.rs`): no gate records.
@@ -862,7 +869,7 @@ pub(crate) fn replay_log(
         if let Some(tune) = tuning.pipeline {
             tune(&mut options);
         }
-        if !tuning.settled_motion && s.and_then(|s| s.settings.get("auto_turntable_ms")).is_some_and(|ms| ms.is_u64()) {
+        if !tuning.settled_motion && tuning.object.is_none() && s.and_then(|s| s.settings.get("auto_turntable_ms")).is_some_and(|ms| ms.is_u64()) {
             config.turntable_mode = scancraft_driver::TurntableMode::Auto;
         }
         // The byte layout: never the changed settings.
@@ -881,7 +888,7 @@ pub(crate) fn replay_log(
         let preparer = (cfg!(test) && std::env::var_os("SCANCRAFT_PROFILE_PREPARED").is_some())
             .then(|| pipeline.preparer(false)).flatten();
         let held: std::collections::HashSet<_> = s.into_iter().flat_map(|s| s.near_held_ms.iter().copied()).collect();
-        if let Some(ms) = s.and_then(|s| s.settings.get("auto_turntable_ms")).and_then(serde_json::Value::as_u64) {
+        if let Some(ms) = s.filter(|_| tuning.object.is_none()).and_then(|s| s.settings.get("auto_turntable_ms")).and_then(serde_json::Value::as_u64) {
             pipeline.replay_turntable_at(ms);
         }
         if let Some(made) = tuning.pipeline_made {
@@ -1003,7 +1010,19 @@ pub(crate) fn replay_log(
             // the cut is fused (`TrackBasis::Scene`).
             let mut fuse_depth: Option<scancraft_core::DepthMap> = None;
             let mut registers_cut = Some(false);
-            if let Some(sm) = session_masks {
+            // The object's area on the colour picture, when only the object is tracked.
+            let mut object = None;
+            let camera = frame.color.as_ref().and_then(|c| c.camera.clone());
+            if let Some(sm) = session_masks.filter(|_| mask_waits) {
+                // Each frame has its own mask, or none at all.
+                let mask = recorded_gate.filter(|g| g.decision == GateDecision::Masked).and_then(|g| sm.masks.get(&g.mask_seq));
+                object = mask.cloned().zip(camera.clone());
+                registers_cut = Some(true);
+                if object.is_none() {
+                    *skipped.entry(HELD_BY_MASK).or_default() += 1;
+                    return true;
+                }
+            } else if let Some(sm) = session_masks {
                 let gate = match recorded_gate {
                     Some(g) => g,
                     None => if let Some(g) = tuning.fill_gates.then(|| sm.between_unfused(frame.timestamp_ms)).flatten() { g } else {
@@ -1072,6 +1091,22 @@ pub(crate) fn replay_log(
             if crate::worker::basis_changed(&mut last_cut_replaces, registers_cut) {
                 tracker.reset_support_history();
             }
+            if let Some(masks) = tuning.object {
+                use crate::object_masks::ObjectAt;
+                let why = match (masks.at(frame.color.as_ref().map(|c| c.timestamp_ms)), camera) {
+                    (ObjectAt::Mask(mask), Some(camera)) => {
+                        object = Some((Arc::new(mask), camera));
+                        ""
+                    }
+                    (ObjectAt::NotFound, _) => OBJECT_NOT_FOUND,
+                    (ObjectAt::BeforeStart, _) => "before the object was in view without a gap",
+                    _ => "no colour picture to find the object on",
+                };
+                if object.is_none() {
+                    *skipped.entry(why).or_default() += 1;
+                    return true;
+                }
+            }
             // From here on the tracker gets the frame, whatever the live run did with it.
             while resumes.front().is_some_and(|&t| t <= frame.timestamp_ms) {
                 resumes.pop_front();
@@ -1103,6 +1138,9 @@ pub(crate) fn replay_log(
             let was_volume = pipeline.selects_volume();
             let too_near = held.contains(&frame.timestamp_ms) || action == FrameAction::Hold;
             let status = match fuse_depth.as_ref() {
+                _ if object.is_some() => object
+                    .as_ref()
+                    .and_then(|(mask, camera)| crate::object_masks::process_object(&mut pipeline, &mut tracker, &frame, prepared, (mask, camera), !too_near)),
                 _ if too_near => Some(pipeline.track_only(&frame, &mut tracker).unwrap_or_else(|| tracker.skip_frame_as_lost())),
                 Some(cut) => pipeline.process_split(&frame, cut, &mut tracker),
                 None => match prepared {

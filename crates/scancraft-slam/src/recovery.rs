@@ -458,8 +458,19 @@ impl Tracker {
                 .is_none_or(|h| self.colour_pose && h.kind != HintKind::Fixed)
     }
 
+    /// Color tracking of the object alone ([`Tracker::set_object_only`]): it is tracked by colour,
+    /// but finds its place by shape after a loss. (Fitted by shape all the time, a round vase drifted
+    /// four times as far.)
+    pub(super) fn colour_object(&self) -> bool {
+        self.object_only
+            && self.colour_pose
+            && !self.external_tracking
+            && !self.pose_led
+            && self.config.dense_marker.is_none()
+    }
+
     pub(super) fn missed_input(&self) -> bool {
-        if !self.geometry_motion()
+        if !(self.geometry_motion() || self.colour_object())
             || (self.unconfirmed.is_some() && self.unconfirmed_by_colour)
             || self.hint.is_some_and(|h| h.kind == HintKind::Fixed)
         {
@@ -1417,6 +1428,11 @@ mod tests {
         assert!(!tracker.missed_input());
         tracker.test_colour_recovery(true);
         assert!(tracker.missed_input());
+        tracker.test_colour_recovery(false);
+        tracker.set_object_only(true);
+        assert!(tracker.missed_input(), "Color finds an object alone by its shape too");
+        assert!(!tracker.geometry_motion(), "but does not track it by shape");
+        tracker.set_object_only(false);
         tracker.colour_pose = false;
         tracker.set_external_tracking(true);
         assert!(!tracker.missed_input());

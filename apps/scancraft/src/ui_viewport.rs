@@ -285,6 +285,12 @@ pub fn central(app: &mut ScanCraftApp, root: &mut egui::Ui) {
             let bottom = view.bottom() - kit::nav::bar_height() - 2.0 * kit::SHELL_GAP;
             let area = Rect::from_min_max(pos2(view.left() + ui_panels::BROWSER_WIDTH + 2.0 * kit::SHELL_GAP, cards.bottom + kit::SHELL_GAP), pos2(view.right() - ui_panels::PROPERTIES_WIDTH - 2.0 * kit::SHELL_GAP, bottom));
             pair_panes(app, ui, area);
+        } else if app.track_again.as_ref().is_some_and(|c| c.picks_object()) {
+            let bottom = view.bottom() - kit::nav::bar_height() - 2.0 * kit::SHELL_GAP;
+            let area = Rect::from_min_max(pos2(view.left() + ui_panels::BROWSER_WIDTH + 2.0 * kit::SHELL_GAP, cards.bottom + kit::SHELL_GAP), pos2(view.right() - ui_panels::PROPERTIES_WIDTH - 2.0 * kit::SHELL_GAP, bottom));
+            if let Some(card) = &mut app.track_again {
+                card.object.pane(ui, area);
+            }
         } else if ai_picking {
             let bottom = view.bottom() - kit::nav::bar_height() - 2.0 * kit::SHELL_GAP;
             let area = Rect::from_min_max(pos2(view.left() + ui_panels::BROWSER_WIDTH + 2.0 * kit::SHELL_GAP, cards.bottom + kit::SHELL_GAP), pos2(view.right() - ui_panels::PROPERTIES_WIDTH - 2.0 * kit::SHELL_GAP, bottom));

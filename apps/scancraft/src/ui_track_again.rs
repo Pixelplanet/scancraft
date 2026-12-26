@@ -49,6 +49,7 @@ pub fn card(app: &mut ScanCraftApp, ctx: &egui::Context, bounds: Rect) -> Rect {
             let running = app.track_again.as_ref().is_some_and(|c| c.run.is_some());
             let cancelling = app.track_again.as_ref().and_then(|c| c.run.as_ref()).is_some_and(|r| r.cancelled());
             let replace = app.replace_blocked();
+            let why = app.edit_blocked().map(str::to_string).or_else(|| app.object_missing());
             let actions = if waits {
                 // Keep Both is in the card's body.
                 kit::Actions {
@@ -60,8 +61,7 @@ pub fn card(app: &mut ScanCraftApp, ctx: &egui::Context, bounds: Rect) -> Rect {
             } else if running {
                 kit::Actions { cancel: Some("Cancel"), cancel_enabled: !cancelling, ..Default::default() }
             } else {
-                let why = app.edit_blocked();
-                kit::Actions { primary: Some(("Track Again", why.is_none())), primary_tip: why, cancel: Some("Cancel"), ..Default::default() }
+                kit::Actions { primary: Some(("Track Again", why.is_none())), primary_tip: why.as_deref(), cancel: Some("Cancel"), ..Default::default() }
             };
             t.secondary_hline(ui.painter(), ui.max_rect().x_range(), ui.cursor().top(), t.dialog_rule);
             let r = egui::Frame::NONE.fill(t.dialog_footer).corner_radius(egui::CornerRadius { nw: 0, ne: 0, sw: t.radius_xl, se: t.radius_xl }).show(ui, |ui| kit::dialog_footer(ui, &actions)).inner;
@@ -174,6 +174,8 @@ fn progress(app: &ScanCraftApp, ui: &mut egui::Ui) {
         "Cancelling…".to_string()
     } else if run.building.load(Relaxed) {
         "Building the surface…".to_string()
+    } else if let Some((done, of)) = run.following() {
+        format!("Finding the object · picture {} of {}", thousands(done), thousands(of))
     } else {
         format!(
             "{:.0} % · {} frames",
@@ -184,6 +186,8 @@ fn progress(app: &ScanCraftApp, ui: &mut egui::Ui) {
     kit::status_line(ui, &line, t.text);
     let bar = egui::ProgressBar::new(if run.building.load(Relaxed) {
         1.0
+    } else if let Some((done, of)) = run.following() {
+        done as f32 / of as f32
     } else {
         run.share()
     })
@@ -197,6 +201,8 @@ fn progress(app: &ScanCraftApp, ui: &mut egui::Ui) {
 fn options(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
     let blocked = app.edit_blocked().is_some();
     let fixed = app.track_again_fixed_range();
+    let models = app.ai_status.ready;
+    let mut install = false;
     let Some(card) = app.track_again.as_mut() else {
         return;
     };
@@ -251,6 +257,14 @@ fn options(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
     if let Some(why) = card.no_colour {
         kit::note(ui, why);
     }
+    if card.object.poll() {
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
+    }
+    card.object.rows(ui, !blocked);
+    if card.object.on && !models {
+        kit::status_line(ui, "The AI models are not installed", t.warning);
+        install = kit::wide_button(ui, "Install AI Models…", Button::Primary, !blocked).clicked();
+    }
     let labels = DETAILS.map(|d| d.label());
     let mut i = DETAILS
         .iter()
@@ -297,6 +311,9 @@ fn options(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
     for n in &card.notes {
         kit::note(ui, n);
     }
+    if install {
+        app.ai_pack_modal = true;
+    }
 }
 
 fn comparison(app: &mut ScanCraftApp, ui: &mut egui::Ui) -> Option<Press> {
@@ -341,12 +358,14 @@ fn comparison(app: &mut ScanCraftApp, ui: &mut egui::Ui) -> Option<Press> {
             if worse { t.warning } else { t.form_success },
         );
     };
+    // The old frames and points are of all that was in view.
+    let object = r.object_found;
     pair(
         ui,
         "Frames used",
         r.old.used,
         r.new.used,
-        r.new.used < r.old.used,
+        r.new.used < r.old.used && object.is_none(),
     );
     pair(ui, "Lost", r.old.lost, r.new.lost, false);
     if r.old.waited + r.new.waited > 0 {
@@ -376,8 +395,11 @@ fn comparison(app: &mut ScanCraftApp, ui: &mut egui::Ui) -> Option<Press> {
         "Points",
         r.old.points,
         r.new.points,
-        r.new.points < r.old.points,
+        r.new.points < r.old.points && object.is_none(),
     );
+    if let Some((found, of)) = object {
+        kit::status_row(ui, "Object found", &format!("{} of {} pictures", thousands(found), thousands(of)), if found == of { t.form_success } else { t.warning });
+    }
     let skipped: usize = r.skipped.values().sum();
     if skipped > 0 {
         let list: Vec<String> = r
@@ -397,6 +419,9 @@ fn comparison(app: &mut ScanCraftApp, ui: &mut egui::Ui) -> Option<Press> {
                 "How far the poses moved between the live scan and the new result, over the {} frames both have ({:.2}°, 95 % under {:.2}°). {} of them agree on where the new result lies.",
                 thousands(report.shared), report.median_deg, report.p95_deg, thousands(report.agreeing)
             ));
+        }
+        Link::None { .. } if object.is_some() => {
+            kit::note(ui, "The old result followed what stood still, the new one the object: the two have no place beside each other.");
         }
         Link::None { why, .. } => {
             kit::status_line(ui, "Place against the old pass not known", t.warning);
