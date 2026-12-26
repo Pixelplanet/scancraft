@@ -259,21 +259,30 @@ fn comparison(app: &mut ScanCraftApp, ui: &mut egui::Ui) -> Option<Press> {
     ui.add_space(t.space_6);
     kit::section_heading(ui, "The check's answer");
     kit::note(ui, &report.summary());
-    let (moved, median_mm, largest_mm, median_deg, largest_deg) = outcome.moved;
+    let (moved, median_mm, largest_mm, _median_deg, largest_deg) = outcome.moved;
+    let turn = (largest_deg >= 0.5)
+        .then(|| format!(", largest turn {largest_deg:.1}°"))
+        .unwrap_or_default();
     kit::row(ui, "Frames moved", |ui| {
         kit::value_text(ui, &thousands(moved), false)
     })
     .on_hover_text(format!(
-        "How far the moved frames stand from where they were, measured on the surface at each frame's centroid: median {median_mm:.2} mm, largest {largest_mm:.2} mm (median {median_deg:.2}°, largest {largest_deg:.2}°)."
+        "Frames whose own surface moved 0.05 mm or more: median {median_mm:.2} mm, largest {largest_mm:.2} mm{turn}. In plain words, the millimetres say how far a moved frame's own surface points moved (the largest over its points), not how far the scanner moved."
     ));
     kit::row(ui, "Median move", |ui| {
         kit::value_text(ui, &format!("{median_mm:.2} mm"), false)
     })
-    .on_hover_text("Measured on the surface, at each moved frame's centroid.");
+    .on_hover_text("Half of the moved frames' surfaces moved less, half more; each measured as the largest move over its own points.");
     kit::row(ui, "Largest move", |ui| {
         kit::value_text(ui, &format!("{largest_mm:.2} mm"), false)
     })
-    .on_hover_text("Measured on the surface, at each moved frame's centroid.");
+    .on_hover_text("The moved frame whose own surface moved most, measured over its points (over the corners of their bounding box for very large frames).");
+    if largest_deg >= 0.5 {
+        kit::row(ui, "Largest turn", |ui| {
+            kit::value_text(ui, &format!("{largest_deg:.1}°"), false)
+        })
+        .on_hover_text("How far the most-turned moved frame turned.");
+    }
     if outcome.set_aside > 0 {
         kit::row(ui, "Left out as wrong", |ui| {
             kit::value_text(ui, &format!("{} frames", thousands(outcome.set_aside)), true)

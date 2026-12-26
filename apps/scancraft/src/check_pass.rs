@@ -85,9 +85,9 @@ pub struct CheckOutcome {
     /// What using the result does to the pictures (moved with their frame, with the frames
     /// around them in time, kept, left out).
     pub picture_moves: PictureMoves,
-    /// Kept frames whose pose the check changed, and how far they moved, measured at each frame's
-    /// centroid (mm on the surface) and in degrees: (count, median mm, largest mm, median deg,
-    /// largest deg).
+    /// Kept frames whose pose the check changed, and how far they moved, measured on each
+    /// frame's own surface (the largest move over its points) from [`MOVE_GATE_MM`] on, and in
+    /// degrees: (count, median mm, largest mm, median deg, largest deg).
     pub moved: (usize, f32, f32, f32, f32),
     /// Frames this check set aside, and kept frames it could not check.
     pub set_aside: usize,
@@ -162,16 +162,20 @@ pub fn run(input: RunInput, progress: &Progress) -> Result<CheckOutcome, String>
     } else {
         (None, Vec::new())
     };
-    // How far the kept frames moved, measured where their surface is: each frame's centroid.
+    // How far the kept frames moved, measured on each frame's own surface (at the centroid a
+    // turn about an axis near it looked like nothing). A frame counts as moved from
+    // MOVE_GATE_MM on; the frames below are not mentioned, though their poses are used everywhere.
     let mut mm: Vec<f32> = Vec::new();
     let mut deg: Vec<f32> = Vec::new();
     for (old, new) in frames.iter().zip(&new_frames) {
-        if old.discarded || old.pose == new.pose {
+        if old.discarded || new.discarded || old.pose == new.pose {
             continue;
         }
-        let a = old.pose.transform_point3(old.centroid);
-        let b = new.pose.transform_point3(old.centroid);
-        mm.push(a.distance(b));
+        let m = surface_move_mm(old, new);
+        if m < MOVE_GATE_MM {
+            continue;
+        }
+        mm.push(m);
         deg.push(scancraft_align::rotation_angle(old.pose.rotation, new.pose.rotation).to_degrees());
     }
     let median = |v: &mut Vec<f32>| {
@@ -195,10 +199,13 @@ pub fn run(input: RunInput, progress: &Progress) -> Result<CheckOutcome, String>
         .map(|g| g.frames.len())
         .sum();
     log::info!(
-        "Check Pass, pass {id}: {} stored frames in {:.1} s, changed: {changed}, {} moved, {} set aside",
+        "Check Pass, pass {id}: {} stored frames in {:.1} s, changed: {changed}, {} moved (median {:.2} mm, largest {:.2} mm, largest turn {:.2} deg), {} set aside",
         frames.len(),
         started.elapsed().as_secs_f32(),
         moved.0,
+        moved.1,
+        moved.2,
+        moved.4,
         set_aside
     );
     Ok(CheckOutcome {
@@ -504,9 +511,11 @@ pub struct CheckedPass {
     pub moved: u64,
     pub set_aside: u64,
     pub not_checked: u64,
-    /// How far the moved frames moved, mm on the surface: median and largest.
+    /// How far the moved frames moved, mm on each frame's own surface: median and largest.
     pub median_mm: f32,
     pub max_mm: f32,
+    /// The largest turn of a moved frame, degrees (shown from 0.5° on).
+    pub max_deg: f32,
 }
 
 impl CheckedPass {
@@ -516,10 +525,18 @@ impl CheckedPass {
             "Checked on {} by ScanCraft {}",
             self.date, self.app
         )];
-        lines.push(format!(
+        let mut l = format!(
             "{} frames moved (median {:.2} mm, largest {:.2} mm), {} set aside, {} not checked",
             self.moved, self.median_mm, self.max_mm, self.set_aside, self.not_checked
-        ));
+        );
+        if self.max_deg >= 0.5 {
+            l += &format!(", largest turn {:.1}°", self.max_deg);
+        }
+        lines.push(l);
+        lines.push(
+            "In plain words: the millimetres say how far a moved frame's own surface points moved (the largest over its points), not how far the scanner moved; frames that moved less than 0.05 mm are not counted."
+                .to_string(),
+        );
         lines.join("\n")
     }
 }

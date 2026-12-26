@@ -889,3 +889,156 @@ fn pictures_of_set_aside_frames_leave_the_pass() {
         );
     }
 }
+
+/// The numbers on the card say what happened (fault 5): a frame counts as moved from 0.05 mm of
+/// its own surface move on, the millimetres are the largest move over the frame's own points,
+/// and the largest turn is shown from 0.5° — in the toast, the saved record, the inspector's
+/// tooltip and the log line. A third of the pass turned 6° used to read as a small largest move
+/// because the way was measured at each frame's centroid near the turn axis; on the frame's own
+/// surface it is the tens of millimetres the scanner actually stands off. On `0689e5ef` the
+/// numbers are the centroid ones, the toast names no turn, and the record has no max_deg.
+#[test]
+fn honest_move_numbers_measure_the_frames_own_surface() {
+    let dir = temp_dir("check-fix-numbers");
+    let motion = motion();
+    let mut app = recording_app_motion(&dir, motion);
+    let config = plain(TrackingMode::Feature, TurntableMode::HandheldFreeform, true);
+    let id = capture_pass(&mut app, config, 70);
+    let data = keyframe_data(&app, id);
+    let n = data.len();
+    assert!(n >= 20, "{n} stored frames");
+    // The fault: the last third turned 6° about the upright axis through the middle of the
+    // points — the placement the repair test proves the check can repair.
+    let turned: HashSet<u64> = data[n * 2 / 3..].iter().map(|d| d.id).collect();
+    turn_session_frames(&mut app, id, 0, &turned, 6.0);
+    let old_data = keyframe_data(&app, id);
+    run_check(&mut app, id);
+    assert!(
+        proposal(&app).outcome.changed(),
+        "the check found the fault: {}",
+        proposal(&app).outcome.report.summary()
+    );
+    let moved = proposal(&app).outcome.moved;
+    // The new poses, and the spec restated locally (local copies, so this test also compiles on
+    // the old code it is run against): a frame's own surface move (the largest over its points,
+    // the bounding-box corners for very large frames, the centroid for none) and the centroid
+    // measure the old code used.
+    let new_data = proposal(&app).outcome.report.apply(&old_data);
+    let surface_move = |old: &KeyframeData, new: &KeyframeData| -> f32 {
+        if old.pose == new.pose {
+            return 0.0;
+        }
+        if old.points.is_empty() {
+            let c = old.centroid;
+            return old.pose.transform_point3(c).distance(new.pose.transform_point3(c));
+        }
+        if old.points.len() <= 8192 {
+            return old
+                .points
+                .iter()
+                .map(|(p, _)| {
+                    let p = Vec3::from_slice(p);
+                    old.pose.transform_point3(p).distance(new.pose.transform_point3(p))
+                })
+                .fold(0.0f32, f32::max);
+        }
+        let (mut lo, mut hi) = (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY));
+        for (p, _) in &old.points {
+            let p = Vec3::from_slice(p);
+            lo = lo.min(p);
+            hi = hi.max(p);
+        }
+        let mut worst = 0.0f32;
+        for x in [lo.x, hi.x] {
+            for y in [lo.y, hi.y] {
+                for z in [lo.z, hi.z] {
+                    let p = Vec3::new(x, y, z);
+                    worst = worst.max(old.pose.transform_point3(p).distance(new.pose.transform_point3(p)));
+                }
+            }
+        }
+        worst
+    };
+    let mut mm: Vec<f32> = Vec::new();
+    let mut deg: Vec<f32> = Vec::new();
+    let mut centroid_max: f32 = 0.0;
+    for (o, nw) in old_data.iter().zip(&new_data) {
+        if o.discarded || nw.discarded || o.pose == nw.pose {
+            continue;
+        }
+        let c = o.pose.transform_point3(o.centroid).distance(nw.pose.transform_point3(o.centroid));
+        centroid_max = centroid_max.max(c);
+        let m = surface_move(o, nw);
+        if m < 0.05 {
+            continue;
+        }
+        mm.push(m);
+        deg.push(scancraft_align::rotation_angle(o.pose.rotation, nw.pose.rotation).to_degrees());
+    }
+    mm.sort_by(f32::total_cmp);
+    deg.sort_by(f32::total_cmp);
+    let median = |v: &Vec<f32>| v.get(v.len() / 2).copied().unwrap_or(0.0);
+    let largest = |v: &Vec<f32>| v.iter().copied().fold(0.0f32, f32::max);
+    let (count, med, max, max_deg) = (mm.len(), median(&mm), largest(&mm), largest(&deg));
+    println!(
+        "local: {count} moved (median {med:.2} mm, largest {max:.2} mm, largest turn {max_deg:.2} deg); centroid largest {centroid_max:.2} mm; card: {moved:?}"
+    );
+    // The scenario must discriminate: on the frames' own surfaces the turn is a large move.
+    assert!(
+        max > 10.0,
+        "the turned frames' own surfaces moved tens of millimetres: {max:.2} mm (centroid measure {centroid_max:.2} mm)"
+    );
+    // The card's numbers are the surface ones, gated at 0.05 mm.
+    assert_eq!(
+        moved.0, count,
+        "the moved count is the frames whose own surface moved 0.05 mm or more"
+    );
+    assert!(
+        (moved.1 - med).abs() < 0.01,
+        "the median move is the surface measure: {} vs {med:.2}",
+        moved.1
+    );
+    assert!(
+        (moved.2 - max).abs() < 0.01,
+        "the largest move is the surface measure: {} vs {max:.2} (centroid measure {centroid_max:.2})",
+        moved.2
+    );
+    assert!(
+        (moved.4 - max_deg).abs() < 0.01,
+        "the largest turn: {} vs {max_deg:.2}",
+        moved.4
+    );
+    // The toast names the largest turn (shown from 0.5° on).
+    assert!(max_deg >= 0.5, "the scenario turns at least 0.5 deg: {max_deg}");
+    assert!(
+        app.status.contains("largest turn"),
+        "the toast names the largest turn: {}",
+        app.status
+    );
+    // The saved record carries the same numbers, with the largest turn.
+    app.use_check_result();
+    let checked = pass(&app, id)
+        .meta
+        .pass_checked
+        .as_ref()
+        .expect("the pass remembers the check");
+    assert_eq!(checked.moved, count as u64);
+    assert!((checked.median_mm - med).abs() < 0.01);
+    assert!((checked.max_mm - max).abs() < 0.01);
+    let v = serde_json::to_value(checked).expect("the record serialises");
+    let saved_deg = v
+        .get("max_deg")
+        .and_then(|v| v.as_f64())
+        .expect("the record carries the largest turn as max_deg (a new field, absent on 0689e5ef)");
+    assert!(
+        (saved_deg - max_deg as f64).abs() < 0.01,
+        "the saved largest turn: {saved_deg} vs {max_deg}"
+    );
+    // The inspector's tooltip says what the numbers mean, in plain words.
+    let words = checked.words();
+    assert!(
+        words.contains("In plain words"),
+        "the tooltip says what the numbers mean in plain words: {words}"
+    );
+    assert!(words.contains("largest turn"), "the tooltip names the largest turn: {words}");
+}

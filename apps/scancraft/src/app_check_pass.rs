@@ -299,6 +299,9 @@ impl ScanCraftApp {
         let layer =
             CloudLayer::from_capture(outcome.points.clone(), &outcome.pictures, place, g);
         let moved = outcome.moved;
+        let turn = (moved.4 >= 0.5)
+            .then(|| format!(", largest turn {:.1}°", moved.4))
+            .unwrap_or_default();
         if let Some(card) = &mut self.check_pass {
             card.proposal = Some(Box::new(CheckProposal {
                 outcome: *outcome,
@@ -310,7 +313,7 @@ impl ScanCraftApp {
         self.say(
             Tone::Success,
             format!(
-                "{name} checked: {} frames moved (median {:.2} mm, largest {:.2} mm) · compare, then choose",
+                "{name} checked: {} frames moved (median {:.2} mm, largest {:.2} mm{turn}) · compare, then choose",
                 moved.0, moved.1, moved.2
             ),
         );
@@ -444,6 +447,7 @@ impl ScanCraftApp {
             not_checked: outcome.not_checked as u64,
             median_mm: outcome.moved.1,
             max_mm: outcome.moved.2,
+            max_deg: outcome.moved.4,
         });
         // The pass keeps its coordinates: transform and alignment are not touched. The cleaning,
         // the object choice and the table cut were made on the old surface and go, as Track
@@ -489,11 +493,14 @@ impl ScanCraftApp {
                 pm.set_aside
             );
         }
+        let turn = (outcome.moved.4 >= 0.5)
+            .then(|| format!(", largest turn {:.1}°", outcome.moved.4))
+            .unwrap_or_default();
         self.say(
             Tone::Success,
             format!(
-                "Checked {name}: {} frames moved, {} set aside{cleaning}{pictures} · Undo brings the old pass back until the project is closed",
-                outcome.moved.0, outcome.set_aside
+                "Checked {name}: {} frames moved (median {:.2} mm, largest {:.2} mm{turn}), {} set aside{cleaning}{pictures} · Undo brings the old pass back until the project is closed",
+                outcome.moved.0, outcome.moved.1, outcome.moved.2, outcome.set_aside
             ),
         );
     }
