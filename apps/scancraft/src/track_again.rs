@@ -857,7 +857,7 @@ pub struct TrackResult {
     #[cfg(test)]
     pub decoded_with: Vec<ScanConfig>,
     #[cfg(test)]
-    pub tracked_with: Vec<(ScanConfig, bool)>,
+    pub tracked_with: Vec<(ScanConfig, bool, scancraft_pipeline::hybrid::DotFill)>,
 }
 
 impl TrackResult {

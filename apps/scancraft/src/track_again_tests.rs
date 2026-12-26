@@ -13,6 +13,7 @@ use scancraft_align::compose;
 use scancraft_driver::mock::MockMotion;
 use scancraft_driver::{LightSource, MockDevice, TrackingMode, TurntableMode};
 use scancraft_io::capture::{CaptureRecord, CaptureSegment, TrackRow};
+use scancraft_pipeline::hybrid::DotFill;
 
 const JOB: Duration = Duration::from_secs(300);
 
@@ -3656,6 +3657,185 @@ fn align_pass_refuses_while_a_track_again_result_waits_and_replace_closes_a_stal
     app.replace_with_tracked();
     assert!(!app.track_again_waits(), "the result was decided: {}", app.status);
     assert!(app.align_preview.is_none(), "the stale preview survived Replace: {}", app.status);
+    release(&mut app);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ------------------------------------------------------------------ Hybrid HD rules
+
+/// A capture record from before the Hybrid HD rules: no `hybrid_dots` / `one_layer_fusion`
+/// entries, so a replay runs without them.
+fn strip_hybrid_rules(record: &mut CaptureRecord) {
+    let strip = |s: &mut serde_json::Value| {
+        if let Some(o) = s.as_object_mut() {
+            o.remove("hybrid_dots");
+            o.remove("one_layer_fusion");
+        }
+    };
+    strip(&mut record.settings);
+    for c in &mut record.captures {
+        strip(&mut c.settings);
+    }
+}
+
+/// An app with a simulator that supports the POP 4 modes, set to Hybrid HD. The simulator sends
+/// the IR pair for Hybrid HD (as the real scanner does), so these passes have host-stereo geometry.
+fn hybrid_app(dir: &std::path::Path, motion: MockMotion) -> ScanCraftApp {
+    let mut app = recording_app(dir);
+    app.disconnect();
+    let device = MockDevice::new(DeviceTransport::Virtual {
+        name: "simulated_scanner_0".into(),
+    })
+    .with_motion(motion)
+    .with_mode_support(scancraft_driver_revopoint::modes::pop4_modes());
+    simulator_device(&mut app, device);
+    app.scan_config.light = LightSource::HybridHd;
+    app
+}
+
+#[test]
+fn track_again_on_an_old_hybrid_pass_uses_todays_rules_and_says_so_in_the_pass() {
+    let dir = temp_dir("again-hybrid-old");
+    let mut app = hybrid_app(&dir, MockMotion {
+        period_ms: 40,
+        ..Default::default()
+    });
+    let id = capture_pass(
+        &mut app,
+        plain(TrackingMode::Feature, TurntableMode::HandheldFreeform),
+        4,
+    );
+    // The capture recorded the new rules ...
+    {
+        let log = capture_of(&app, id);
+        let log = log.lock().unwrap();
+        let said = &log.record.captures[0].settings;
+        assert_eq!(said["hybrid_dots"].as_str(), Some("weak_fringes"));
+        assert_eq!(said["one_layer_fusion"].as_bool(), Some(true));
+    }
+    // ... and the pass is made one from before them: no entries, no flag.
+    let mut i = input(&app, id, as_recorded(&app, id));
+    strip_hybrid_rules(&mut i.log.record);
+    i.meta.one_layer_fusion = false;
+    assert!(
+        !crate::replay::recorded_one_layer(&i.log.record),
+        "the record no longer names the rule"
+    );
+    assert_eq!(
+        scancraft_pipeline::hybrid_dots_recorded(&i.log.record.captures[0].settings).unwrap(),
+        DotFill::Off
+    );
+    let old_meta = i.meta.clone();
+    let r = again::run(i, &Progress::default()).unwrap();
+    // Track Again runs with the rules a new pass would run with today, whatever the record names.
+    assert!(
+        r.tracker.config().noise.surface.merge_by_column,
+        "one-layer fusion"
+    );
+    assert_eq!(r.tracked_with.len(), 1);
+    assert_eq!(
+        r.tracked_with[0].2,
+        DotFill::WeakFringes,
+        "the dot fill a new Hybrid HD pass runs with"
+    );
+    // And the pass it proposes says so.
+    assert!(!old_meta.one_layer_fusion);
+    assert!(
+        r.meta(&old_meta).one_layer_fusion,
+        "the new pass says it fuses into one layer"
+    );
+    release(&mut app);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_replay_uses_the_hybrid_rules_its_record_names_and_one_without_them_does_not() {
+    let dir = temp_dir("replay-hybrid-rules");
+    let mut app = hybrid_app(&dir, MockMotion {
+        period_ms: 40,
+        ..Default::default()
+    });
+    let id = capture_pass(
+        &mut app,
+        plain(TrackingMode::Feature, TurntableMode::HandheldFreeform),
+        4,
+    );
+    let i = input(&app, id, as_recorded(&app, id));
+    // Recorded with the new rules: the replay uses them.
+    let r = crate::replay::replay_log(
+        &i.log,
+        &i.pass_dir,
+        id,
+        None,
+        ReplayFrames::Logged,
+        &ReplayTuning::default(),
+    )
+    .unwrap();
+    assert!(
+        r.tracker.config().noise.surface.merge_by_column,
+        "the recorded one-layer rule"
+    );
+    assert_eq!(r.tracked_with.len(), 1);
+    assert_eq!(
+        r.tracked_with[0].2,
+        DotFill::WeakFringes,
+        "the recorded dot fill"
+    );
+    // The same recording without the entries (a pass from before the rules): without them.
+    let mut old = i.log.clone();
+    strip_hybrid_rules(&mut old.record);
+    let r = crate::replay::replay_log(
+        &old,
+        &i.pass_dir,
+        id,
+        None,
+        ReplayFrames::Logged,
+        &ReplayTuning::default(),
+    )
+    .unwrap();
+    assert!(
+        !r.tracker.config().noise.surface.merge_by_column,
+        "no one-layer rule recorded"
+    );
+    assert_eq!(
+        r.tracked_with[0].2,
+        DotFill::Off,
+        "no dot fill recorded"
+    );
+    release(&mut app);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn track_again_rebuilds_a_linked_tracker_with_the_new_runs_one_layer_rule() {
+    // An old Hybrid HD pass (no rule entries, no flag) whose live scan lay elsewhere: the new run
+    // links to it under a transform of its own, and the tracker rebuilt under that link must take
+    // the new run's one-layer rule, not the old pass's flag.
+    let dir = temp_dir("again-hybrid-link");
+    let mut app = hybrid_app(&dir, MockMotion {
+        period_ms: 40,
+        ..Default::default()
+    });
+    let id = capture_pass(
+        &mut app,
+        plain(TrackingMode::Feature, TurntableMode::HandheldFreeform),
+        16,
+    );
+    let options = as_recorded(&app, id);
+    let s = motion(35.0, [80.0, -20.0, 40.0]);
+    let mut i = elsewhere(&app, id, options, &s);
+    strip_hybrid_rules(&mut i.log.record);
+    i.meta.one_layer_fusion = false;
+    let r = again::run(i, &Progress::default()).unwrap();
+    let t = r
+        .link
+        .transform()
+        .expect("the moved pass links to the new run");
+    assert!(t != Transform::default(), "the link branch runs");
+    assert!(
+        r.tracker.config().noise.surface.merge_by_column,
+        "the rebuild takes the new run's one-layer rule, not the old pass's flag"
+    );
     release(&mut app);
     let _ = std::fs::remove_dir_all(&dir);
 }
