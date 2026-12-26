@@ -341,9 +341,44 @@ const RECORDING_FLUSH: std::time::Duration = std::time::Duration::from_secs(30);
 /// Moves the raw recordings of a staging folder (`ProjectInfo::staging`) into the project folder
 /// `to`: renamed when on the same drive, else copied (to a temporary name, renamed when complete,
 /// so a failed copy never leaves a partial file under the real name) and then removed. A file
-/// the project already has with the same size was moved before (the source is removed); one
+/// the project already has with the same bytes was moved before (the source is removed); one
 /// with other content is never replaced: that is an error and the staged file stays. Every
 /// file is tried; the first error is returned after all of them.
+/// Whether two files have exactly the same bytes, compared in small chunks. A length alone does
+/// not prove that a staged recording was already moved: a stale destination of the same size must
+/// never cause the source to be deleted.
+fn same_file_bytes(a: &std::path::Path, b: &std::path::Path) -> std::io::Result<bool> {
+    use std::io::Read;
+    let mut a = std::fs::File::open(a)?;
+    let mut b = std::fs::File::open(b)?;
+    let mut ab = [0u8; 64 * 1024];
+    let mut bb = [0u8; 64 * 1024];
+    loop {
+        let na = a.read(&mut ab)?;
+        let nb = b.read(&mut bb)?;
+        if na != nb || ab[..na] != bb[..nb] {
+            return Ok(false);
+        }
+        if na == 0 {
+            return Ok(true);
+        }
+    }
+}
+
+/// Copies one recording through a unique, create-new partial file and puts it in place without
+/// replacing a destination. A failed copy or rename leaves its partial file: it may be the only
+/// complete copy, and a retry uses a fresh name rather than truncating this one or a user's file.
+fn copy_raw_file(src: &std::path::Path, dest: &std::path::Path) -> std::io::Result<()> {
+    let token = scancraft_io::lock::Owner::this_process().token;
+    let partial = dest.with_extension(format!("bin.partial-{token}.tmp"));
+    let mut input = std::fs::File::open(src)?;
+    let mut output = std::fs::OpenOptions::new().write(true).create_new(true).open(&partial)?;
+    std::io::copy(&mut input, &mut output)?;
+    output.sync_all()?;
+    drop(output);
+    scancraft_io::fsutil::rename_noreplace(&partial, dest)
+}
+
 pub(crate) fn move_raw_files(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<usize> {
     let mut moved = 0;
     let mut failed: Option<std::io::Error> = None;
@@ -351,25 +386,35 @@ pub(crate) fn move_raw_files(from: &std::path::Path, to: &std::path::Path) -> st
         let (Some(pass), Some(fname)) = (src.parent().and_then(|p| p.file_name()), src.file_name()) else { continue };
         let dest = to.join(pass).join(fname);
         let result = (|| -> std::io::Result<()> {
-            if let Ok(m) = std::fs::metadata(&dest) {
-                if m.len() == size {
-                    // Moved before (its removal from staging failed then).
-                    return std::fs::remove_file(&src);
-                }
-                if m.len() > 0 {
+            match std::fs::symlink_metadata(&dest) {
+                Ok(m) => {
+                    if m.is_file() && m.len() == size && same_file_bytes(&src, &dest)? {
+                        // Moved before (its removal from staging failed then): only identical
+                        // bytes prove that the source is a second copy.
+                        return std::fs::remove_file(&src);
+                    }
+                    // A different file, a link or a directory is never replaced or removed.
                     return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, format!("{} exists with other content", dest.display())));
                 }
-                std::fs::remove_file(&dest)?;
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
             }
             std::fs::create_dir_all(dest.parent().unwrap_or(to))?;
-            if std::fs::rename(&src, &dest).is_ok() {
-                return Ok(());
+            match scancraft_io::fsutil::rename_noreplace(&src, &dest) {
+                Ok(()) => return Ok(()),
+                Err(e) => {
+                    #[cfg(windows)]
+                    let cross_drive = e.raw_os_error() == Some(17); // ERROR_NOT_SAME_DEVICE
+                    #[cfg(unix)]
+                    let cross_drive = e.raw_os_error() == Some(18); // EXDEV
+                    #[cfg(not(any(windows, unix)))]
+                    let cross_drive = false;
+                    if !cross_drive {
+                        return Err(e);
+                    }
+                }
             }
-            let partial = dest.with_extension("bin.partial.tmp");
-            if let Err(e) = std::fs::copy(&src, &partial).and_then(|_| std::fs::rename(&partial, &dest)) {
-                let _ = std::fs::remove_file(&partial);
-                return Err(e);
-            }
+            copy_raw_file(&src, &dest)?;
             let _ = std::fs::remove_file(&src);
             Ok(())
         })();
@@ -443,6 +488,41 @@ fn save_record_refusal(dir: &std::path::Path, recovery: Option<String>) -> Strin
         dir.display(),
         recovery.as_deref().map(|m| format!(" ({m})")).unwrap_or_default()
     )
+}
+
+/// The open refusal while a save record is still there: showing the folder now could show a mix
+/// of two saves. The files and the record stay for a later recovery or a manual look.
+fn open_record_refusal(dir: &std::path::Path, recovery: Option<String>) -> String {
+    format!(
+        "Could not open the project: the record of the last save is still in {} and the files could not be settled{}; nothing was deleted",
+        dir.display(),
+        recovery.as_deref().map(|m| format!(" ({m})")).unwrap_or_default()
+    )
+}
+
+/// Content of every project-owned file a read-only open can read, before and after that read.
+/// Raw stream recordings are not read by `load_readable` (and can be gigabytes), and staged old/new
+/// copies are not project files; everything else, including the save record and done mark, is
+/// hashed. This catches a same-size save even on a filesystem with coarse modification times.
+fn read_only_fingerprint(dir: &std::path::Path) -> Result<Vec<(String, String)>, String> {
+    let files = scancraft_io::fsutil::walk_files(dir).map_err(|e| format!("the project could not be checked while it is opened read-only: {e}"))?;
+    let mut out = Vec::new();
+    for file in files {
+        if !scancraft_io::fsutil::own_save_path(&file.rel)
+            || file.rel.ends_with(".save.tmp")
+            || file.rel.ends_with(".old.tmp")
+        {
+            continue;
+        }
+        let in_pass = file.rel.split('/').next().is_some_and(|first| first.strip_prefix("pass-").is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())));
+        let name = std::path::Path::new(&file.rel).file_name().map(|n| n.to_string_lossy()).unwrap_or_default();
+        if in_pass && scancraft_io::capture::is_raw_stream_name(&name) {
+            continue;
+        }
+        let hash = scancraft_io::fsutil::sha256_file(&file.path).map_err(|e| format!("{} could not be checked while it is opened read-only: {e}", file.path.display()))?;
+        out.push((file.rel, hash));
+    }
+    Ok(out)
 }
 
 /// Reads the project in `dir` and rebuilds its passes (runs in a job). The caller fills in the
@@ -2519,9 +2599,12 @@ impl ScanCraftApp {
                     }
                     _ => (Vec::new(), None),
                 };
-                let write_note = join_notice(recovery, input.write(name.clone(), &target, old_dir.as_deref()).inspect_err(|_| workdir::remove_copies(&copied))?);
-                // Recorded before the project had a folder: moved in.
+                // Recorded before the project had a folder: moved in BEFORE the project file, so
+                // that file is still renamed last. A stop during the move leaves the old project
+                // (or no first project); every recording is in its source or a byte-identical
+                // destination, and the next save resumes the move.
                 let staged = staging.as_deref().and_then(|st| staging_note(st, move_raw_files(st, &target)));
+                let write_note = join_notice(recovery, input.write(name.clone(), &target, old_dir.as_deref()).inspect_err(|_| workdir::remove_copies(&copied))?);
                 let mut note = join_notes([staged, note, write_note]);
                 if !flushed {
                     log::warn!("a raw recording was still being written while saving; save again once the capture has stopped");
@@ -2610,6 +2693,10 @@ impl ScanCraftApp {
                     };
                     // An interrupted save is recovered first (the working folder is locked and ours).
                     let recovery = recover_save(work.dir());
+                    if scancraft_io::fsutil::save_journal_path(work.dir()).exists() {
+                        // Do not close (remove) the working folder: it holds the unsettled files.
+                        return JobResult::Failed(open_record_refusal(work.dir(), recovery));
+                    }
                     match read_opened(work.dir()) {
                         Ok(mut opened) => {
                             opened.path = bundle;
@@ -2626,10 +2713,23 @@ impl ScanCraftApp {
             }
             OpenTarget::Folder(dir) => {
                 self.spawn_job("Opening the project", move || {
-                    // Taken before reading: a save by someone else after this is a conflict.
-                    let seen = scancraft_io::project::project_file_stamp(&dir);
                     // An interrupted save is recovered first (the lock is held: no save runs here).
                     let recovery = recover_save(&dir);
+                    // A verified old or new state can be read even when an unclear leftover keeps
+                    // the record for a later cleanup. A mixed or unverifiable state is still
+                    // refused; the folder itself is never removed by this open.
+                    let inspection = scancraft_io::fsutil::inspect_interrupted_save(&dir);
+                    if !matches!(
+                        inspection,
+                        scancraft_io::fsutil::SaveInspection::None
+                            | scancraft_io::fsutil::SaveInspection::Complete
+                            | scancraft_io::fsutil::SaveInspection::OldStateInPlace
+                    ) {
+                        return JobResult::Failed(open_record_refusal(&dir, recovery));
+                    }
+                    // Taken after recovery and before reading: a roll-forward can create the
+                    // project file, and the next save must compare against that new file.
+                    let seen = scancraft_io::project::project_file_stamp(&dir);
                     match read_opened(&dir) {
                         Ok(mut opened) => {
                             opened.store = Store::folder(lock, seen);
@@ -2719,7 +2819,12 @@ impl ScanCraftApp {
                     // at. Where the old state lies in place it is read as it is; where it is split
                     // between the files and their *.old.tmp copies it cannot be read without
                     // writing, and the open says so instead of showing a mix.
-                    let notice = match scancraft_io::fsutil::inspect_interrupted_save(&dir) {
+                    let before = match read_only_fingerprint(&dir) {
+                        Ok(before) => before,
+                        Err(e) => return JobResult::Failed(format!("Could not open the project read-only: {e}; nothing on disk was changed")),
+                    };
+                    let inspection = scancraft_io::fsutil::inspect_interrupted_save(&dir);
+                    let notice = match inspection.clone() {
                         scancraft_io::fsutil::SaveInspection::None => None,
                         scancraft_io::fsutil::SaveInspection::Complete => {
                             Some("the last save had finished; only its clean-up was interrupted".to_string())
@@ -2734,11 +2839,29 @@ impl ScanCraftApp {
                             ))
                         }
                         scancraft_io::fsutil::SaveInspection::Unknown(m) => {
-                            Some(format!("a save record here could not be interpreted ({m}); nothing on disk was changed"))
+                            return JobResult::Failed(format!(
+                                "Could not open the project read-only: the last save could not be verified ({m}); nothing on disk was changed"
+                            ))
                         }
-                        scancraft_io::fsutil::SaveInspection::Refused(m) => Some(format!("{m}; nothing on disk was changed")),
+                        scancraft_io::fsutil::SaveInspection::Refused(m) => {
+                            return JobResult::Failed(format!("Could not open the project read-only: {m}; nothing on disk was changed"))
+                        }
                     };
-                    match read_opened(&dir) {
+                    let opened = read_opened(&dir);
+                    // Inspection and reading are separate and hold no lock (read-only must not
+                    // write one). Compare the contents as well as the inspection: a writer that
+                    // changed the state meanwhile invalidates what was read, even when the project
+                    // file kept its size and its coarse modification time.
+                    let after = match read_only_fingerprint(&dir) {
+                        Ok(after) => after,
+                        Err(e) => return JobResult::Failed(format!("Could not open the project read-only: {e}; nothing on disk was changed, so open it again")),
+                    };
+                    if before != after || inspection != scancraft_io::fsutil::inspect_interrupted_save(&dir) {
+                        return JobResult::Failed(
+                            "Could not open the project read-only: the project changed while it was being opened; nothing on disk was changed, so open it again".into(),
+                        );
+                    }
+                    match opened {
                         Ok(mut opened) => {
                             opened.store = Store::read_only_folder(dir);
                             opened.read_only = true;
@@ -2774,6 +2897,10 @@ impl ScanCraftApp {
             };
             // An interrupted save is recovered first (the recovered working folder is ours alone).
             let recovery = recover_save(work.dir());
+            if scancraft_io::fsutil::save_journal_path(work.dir()).exists() {
+                // The folder stays listed for another recovery; it is not closed or removed.
+                return JobResult::Failed(open_record_refusal(work.dir(), recovery));
+            }
             let missing = !work.bundle().exists();
             match read_opened(work.dir()) {
                 Ok(mut opened) => {
@@ -3427,11 +3554,73 @@ impl ScanCraftApp {
 
 #[cfg(test)]
 mod note_tests {
-    use super::join_notes;
+    use super::{copy_raw_file, join_notes, move_raw_files, read_only_fingerprint};
 
     #[test]
     fn a_save_shows_all_its_notes() {
         assert_eq!(join_notes([None, None, None]), None);
         assert_eq!(join_notes([Some(" · a".into()), None, Some(" · b".into())]).as_deref(), Some(" · a · b"));
+    }
+
+    #[test]
+    fn a_raw_move_deletes_a_source_only_when_the_destination_has_the_same_bytes() {
+        let root = std::env::temp_dir().join(format!("scancraft-raw-move-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let from = root.join("from");
+        let to = root.join("to");
+        std::fs::create_dir_all(from.join("pass-1")).unwrap();
+        std::fs::create_dir_all(to.join("pass-1")).unwrap();
+        let src = from.join("pass-1/raw.bin");
+        let dest = to.join("pass-1/raw.bin");
+        std::fs::write(&src, b"good").unwrap();
+        std::fs::write(&dest, b"evil").unwrap();
+        assert!(move_raw_files(&from, &to).is_err(), "equal length is not equal content");
+        assert_eq!(std::fs::read(&src).unwrap(), b"good", "the only good source stays");
+        assert_eq!(std::fs::read(&dest).unwrap(), b"evil", "the different destination stays");
+        std::fs::write(&dest, b"").unwrap();
+        assert!(move_raw_files(&from, &to).is_err(), "even an empty differing destination is not removed");
+        assert_eq!(std::fs::read(&src).unwrap(), b"good");
+        assert_eq!(std::fs::read(&dest).unwrap(), b"");
+        std::fs::write(&dest, b"good").unwrap();
+        assert_eq!(move_raw_files(&from, &to).unwrap(), 1, "an identical copy was already moved");
+        assert!(!src.exists(), "only the proven second copy is removed");
+        assert_eq!(std::fs::read(&dest).unwrap(), b"good");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_raw_copy_never_truncates_an_existing_partial_name() {
+        let dir = std::env::temp_dir().join(format!("scancraft-raw-copy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("raw.bin");
+        let dest = dir.join("moved/raw.bin");
+        std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        std::fs::write(&src, b"the recording").unwrap();
+        let user_partial = dest.with_extension("bin.partial.tmp");
+        std::fs::write(&user_partial, b"the user's file").unwrap();
+        copy_raw_file(&src, &dest).unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"the recording");
+        assert_eq!(std::fs::read(&src).unwrap(), b"the recording", "the move removes the source only after the copy");
+        assert_eq!(std::fs::read(&user_partial).unwrap(), b"the user's file");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_read_only_check_hashes_the_files_it_reads_not_the_raw_streams() {
+        let dir = std::env::temp_dir().join(format!("scancraft-read-only-hash-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("pass-1")).unwrap();
+        std::fs::write(dir.join("Part.scancraft"), b"old").unwrap();
+        std::fs::write(dir.join("pass-1/keyframes.bin"), b"aaaa").unwrap();
+        std::fs::write(dir.join("pass-1/raw.bin"), b"raw old").unwrap();
+        std::fs::write(dir.join("pass-1/keyframes.bin.old.tmp"), b"old copy").unwrap();
+        let before = read_only_fingerprint(&dir).unwrap();
+        std::fs::write(dir.join("pass-1/raw.bin"), b"raw new").unwrap();
+        std::fs::write(dir.join("pass-1/keyframes.bin.old.tmp"), b"new copy").unwrap();
+        assert_eq!(read_only_fingerprint(&dir).unwrap(), before, "raw streams and staged copies are not read");
+        std::fs::write(dir.join("pass-1/keyframes.bin"), b"bbbb").unwrap();
+        assert_ne!(read_only_fingerprint(&dir).unwrap(), before, "a same-length content change invalidates the open");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

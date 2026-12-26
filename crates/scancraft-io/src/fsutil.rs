@@ -627,7 +627,8 @@ fn rename_noreplace_inner(from: &Path, to: &Path) -> io::Result<()> {
 /// Whether `rel` is a path this project's own save can write: the top folder, `outputs/`, or one
 /// of its `pass-<n>/` folders. Nothing else is ever touched by a recovery, so another project in
 /// a subfolder and the user's own similarly named files stay untouched.
-fn own_save_path(rel: &str) -> bool {
+#[doc(hidden)]
+pub fn own_save_path(rel: &str) -> bool {
     if !is_safe_relative(rel) {
         return false;
     }

@@ -1067,6 +1067,26 @@ fn picture_number(name: &str) -> Option<usize> {
     digits.bytes().all(|b| b.is_ascii_digit()).then(|| digits.parse().ok())?
 }
 
+/// Queues only the recorder-owned pictures directly inside an obsolete colour directory. Unknown
+/// files, links and subdirectories (including a nested project) stay; each queued file gets its
+/// own journal hash and can be recovered after an interrupted removal.
+fn retire_rgb_pictures(dir: &Path) {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+        Err(e) => {
+            log::warn!("the obsolete colour directory {} could not be read; it stays: {e}", dir.display());
+            return;
+        }
+    };
+    for entry in entries.flatten() {
+        let owned = entry.file_name().to_str().and_then(picture_number).is_some();
+        if owned && entry.file_type().is_ok_and(|kind| kind.is_file()) {
+            fsutil::remove_after(&entry.path());
+        }
+    }
+}
+
 /// Writes a pass's colour pictures and their list. A picture that is there already is not
 /// written again, and one with other content is never written over (the list on disk still
 /// names it until the save is complete): the new one gets a free number. `unread`: pictures (or
@@ -1077,7 +1097,7 @@ fn write_rgb_keyframes(dir: &Path, id: u32, kfs: &[scancraft_color::RgbKeyframe]
     let kept = unread.map(|u| u.entries.as_slice()).unwrap_or_default();
     if kfs.is_empty() && kept.is_empty() {
         if !list_unread {
-            fsutil::remove_after(&rgb_dir);
+            retire_rgb_pictures(&rgb_dir);
         }
         return Ok(());
     }
@@ -1116,8 +1136,14 @@ fn write_rgb_keyframes(dir: &Path, id: u32, kfs: &[scancraft_color::RgbKeyframe]
     entries.extend(kept.iter().cloned());
     let json = serde_json::to_string_pretty(&entries).map_err(|e| e.to_string())?;
     fsutil::atomic_write(&dir.join(rgb_manifest_rel(id)), json.as_bytes()).map_err(|e| e.to_string())?;
-    // Only retire recorder-owned names after the replacement manifest exists.
-    for name in on_disk.iter().filter(|n| !list_unread && picture_number(n).is_some() && !active.contains(*n)) {
+    // Only retire recorder-owned regular files after the replacement manifest exists. A link or
+    // directory with a similar name is not known to be ours and stays.
+    for name in on_disk.iter().filter(|n| {
+        !list_unread
+            && picture_number(n).is_some()
+            && !active.contains(*n)
+            && std::fs::symlink_metadata(rgb_dir.join(n)).is_ok_and(|m| m.is_file())
+    }) {
         fsutil::remove_after(&rgb_dir.join(name));
     }
     Ok(())
@@ -2083,6 +2109,31 @@ mod tests {
     use super::*;
     use scancraft_align::synthetic;
     use scancraft_core::PointCloud;
+
+    #[test]
+    fn an_obsolete_colour_directory_loses_only_its_numbered_pictures() {
+        let dir = std::env::temp_dir().join(format!("scancraft-rgb-removal-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let rgb = dir.join("pass-1/rgb");
+        std::fs::create_dir_all(rgb.join("nested/pass-1")).unwrap();
+        std::fs::write(dir.join("Part.scancraft"), b"old project").unwrap();
+        std::fs::write(rgb.join("view-000000.jpg"), b"old picture").unwrap();
+        std::fs::write(rgb.join("kf-2.jpg"), b"old keyframe picture").unwrap();
+        std::fs::write(rgb.join("thesis.old.tmp"), b"the user's file").unwrap();
+        std::fs::write(rgb.join("nested/Nested.scancraft"), b"another project").unwrap();
+        std::fs::write(rgb.join("nested/pass-1/raw.bin"), b"another project's scan").unwrap();
+        fsutil::all_or_nothing_journaled(&dir, || {
+            retire_rgb_pictures(&rgb);
+            fsutil::atomic_write(&dir.join("Part.scancraft"), b"new project").map_err(|e| e.to_string())
+        })
+        .unwrap();
+        assert!(!rgb.join("view-000000.jpg").exists() && !rgb.join("kf-2.jpg").exists(), "the recorder's pictures are removed");
+        assert_eq!(std::fs::read(rgb.join("thesis.old.tmp")).unwrap(), b"the user's file");
+        assert_eq!(std::fs::read(rgb.join("nested/Nested.scancraft")).unwrap(), b"another project");
+        assert_eq!(std::fs::read(rgb.join("nested/pass-1/raw.bin")).unwrap(), b"another project's scan");
+        assert!(!fsutil::save_journal_path(&dir).exists() && !fsutil::save_done_path(&dir).exists(), "the file removals settle the record");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn a_full_field_marker_pass_tracker_starts_with_the_dense_marker_rules_and_others_do_not() {
