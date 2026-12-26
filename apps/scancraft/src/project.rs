@@ -864,6 +864,9 @@ struct RgbKeyframeManifestEntry {
     /// Optional so projects saved before this field and ordinary colour passes read unchanged.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     tracking_points: Vec<(Vec2, Vec3)>,
+    /// One-frame repeat evidence for a safe disk Continue; optional in older manifests.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    repeat_mm: Option<f32>,
 }
 
 fn write_rgb_keyframes(dir: &Path, id: u32, kfs: &[scancraft_color::RgbKeyframe]) -> Result<(), String> {
@@ -890,6 +893,7 @@ fn write_rgb_keyframes(dir: &Path, id: u32, kfs: &[scancraft_color::RgbKeyframe]
             sharpness: kf.sharpness,
             depth_frame_index: kf.depth_frame_index,
             tracking_points: kf.tracking_points.clone(),
+            repeat_mm: kf.repeat_mm,
         });
     }
     let json = serde_json::to_string_pretty(&entries).map_err(|e| e.to_string())?;
@@ -937,6 +941,7 @@ fn read_rgb_keyframes(dir: &Path, manifest_rel: &str) -> Result<Vec<scancraft_co
             sharpness: e.sharpness,
             depth_frame_index: e.depth_frame_index,
             tracking_points: e.tracking_points,
+            repeat_mm: e.repeat_mm,
         });
     }
     out.reverse();
@@ -2252,6 +2257,7 @@ mod tests {
         };
         let mut kf = scancraft_color::RgbKeyframe::new(3, &color_frame, cam, Transform::from_translation(Vec3::new(1.0, 2.0, 3.0)), 42.5, 9).unwrap();
         kf.tracking_points = vec![(Vec2::new(4.0, 5.0), Vec3::new(6.0, 7.0, 500.0))];
+        kf.repeat_mm = Some(12.5);
         let project = StoredProject {
             name: "RgbTest".into(),
             reference: Some(1),
@@ -2292,16 +2298,19 @@ mod tests {
         assert_eq!((back.id, back.timestamp_ms, back.width, back.height, back.depth_frame_index), (3, 120, 32, 24, 9));
         assert_eq!(&back.jpeg[..2], &[0xff, 0xd8]);
         assert_eq!(back.tracking_points, vec![(Vec2::new(4.0, 5.0), Vec3::new(6.0, 7.0, 500.0))], "joint tracking pairs survive the project round trip");
+        assert_eq!(back.repeat_mm, Some(12.5), "the one-frame repeat evidence survives the project round trip");
 
-        // A manifest written before the optional field existed still loads, with no pairs.
+        // A manifest written before the optional fields existed still loads, with no pairs or mark.
         let manifest = dir.join(rgb_manifest_rel(1));
         let mut entries: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&manifest).unwrap()).unwrap();
         for entry in entries.as_array_mut().unwrap() {
             entry.as_object_mut().unwrap().remove("tracking_points");
+            entry.as_object_mut().unwrap().remove("repeat_mm");
         }
         std::fs::write(&manifest, serde_json::to_string_pretty(&entries).unwrap()).unwrap();
         let loaded = load(&dir).unwrap();
         assert!(loaded.passes[0].rgb_keyframes[0].tracking_points.is_empty(), "an older manifest hands over no invented geometry");
+        assert_eq!(loaded.passes[0].rgb_keyframes[0].repeat_mm, None, "an older manifest invents no repeat evidence");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

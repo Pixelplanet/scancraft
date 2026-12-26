@@ -424,6 +424,9 @@ pub struct StoredColourKeyframe {
     pub camera: ColorCamera,
     pub width: u32,
     pub height: u32,
+    /// Repeat evidence saved with the RGB keyframe. It is safety evidence, not geometry: camera
+    /// mismatches still refuse the keyframe, while the mark may only keep an ambiguous pose lost.
+    pub repeat_mm: Option<f32>,
 }
 
 impl StoredColourKeyframe {
@@ -437,6 +440,7 @@ impl StoredColourKeyframe {
             camera: kf.camera.as_ref().clone(),
             width: kf.width,
             height: kf.height,
+            repeat_mm: kf.repeat_mm,
         })
     }
 }
@@ -562,7 +566,9 @@ impl ColorTracker {
         if kept.len() < min_inliers {
             return None;
         }
-        let repeat_mm = if self.config.refine_matches { repeat_distance(&kept, &world) } else { None };
+        let measured = if self.config.refine_matches { repeat_distance(&kept, &world) } else { None };
+        // Recompute the self-test, but never discard stronger evidence saved with the picture.
+        let repeat_mm = stored.repeat_mm.into_iter().chain(measured).reduce(f32::min);
         Some(TrackKeyframeData { pose: stored.sensor_pose, features: kept, world, image: Some(Arc::new(gray)), repeat_mm })
     }
 
@@ -595,8 +601,9 @@ impl ColorTracker {
     }
 
     /// How far apart the print of the matched keyframes repeats itself, when most matches of the last
-    /// frame come from such keyframes or a frame has shown it ([`Self::two_places`]).
-    fn repeat_mm(&self) -> Option<f32> {
+    /// frame come from such keyframes or a frame has shown it ([`Self::two_places`]). Also the mark
+    /// saved with RGB keyframes for a disk Continue.
+    pub fn repeat_mm(&self) -> Option<f32> {
         let of = |c: &Corr| self.keyframes.iter().find(|k| k.id == c.keyframe).and_then(|k| k.repeat_mm);
         let mut mm: Vec<f32> = self.last_corrs.iter().filter_map(of).collect();
         mm.sort_by(f32::total_cmp);
@@ -1580,6 +1587,7 @@ mod tests {
                 camera: color.camera.as_ref().expect("calibrated").as_ref().clone(),
                 width: color.image.width,
                 height: color.image.height,
+                repeat_mm: None,
             };
             assert!(!stored.points.is_empty());
             let built = tracker.keyframe_from_stored(&stored, &stored.camera, 0).expect("matching stored keyframe builds");
@@ -1587,6 +1595,13 @@ mod tests {
             let mut restored = ColorTracker::new(config.clone());
             restored.restore_keyframes(vec![built]);
             assert_eq!(restored.repeat_seen.is_some(), want_repeat, "the rebuilt one-frame evidence restores the lasting mark");
+            if !want_repeat {
+                // Evidence learned by the session's two-place test is not reproducible from the
+                // JPEG alone; the saved mark survives and is never replaced by a weaker result.
+                let marked = StoredColourKeyframe { repeat_mm: Some(12.0), ..stored.clone() };
+                let built = tracker.keyframe_from_stored(&marked, &marked.camera, 0).expect("matching marked keyframe builds");
+                assert_eq!(built.repeat_mm, Some(12.0), "the disk handover keeps the session mark");
+            }
         }
 
         let tiny = scancraft_core::RgbImage { width: 4, height: 4, channels: 3, data: vec![0; 4 * 4 * 3] };
@@ -1597,6 +1612,7 @@ mod tests {
             camera: cam.as_ref().clone(),
             width: cam.width,
             height: cam.height,
+            repeat_mm: None,
         };
         assert!(ColorTracker::new(config).keyframe_from_stored(&stored, &cam, 0).is_none(), "the decoded JPEG size must match too");
     }

@@ -40,6 +40,11 @@ pub struct RgbKeyframe {
     /// for ordinary colour recording and for projects saved before this field existed.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tracking_points: Vec<(glam::Vec2, Vec3)>,
+    /// The session's one-frame repeat evidence when this keyframe was saved. The recorder keeps
+    /// it current on every saved keyframe, so a disk Continue does not lose a mark learned after
+    /// the picture was selected. Optional for old manifests; it only refuses ambiguous poses.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repeat_mm: Option<f32>,
 }
 
 impl RgbKeyframe {
@@ -60,6 +65,7 @@ impl RgbKeyframe {
             sharpness,
             depth_frame_index,
             tracking_points: Vec::new(),
+            repeat_mm: None,
         })
     }
 

@@ -1104,7 +1104,11 @@ impl Tracker {
             self.weak_origin = None;
             self.slide_hold_ms = None;
             self.last_accepted = None;
+            // A clock reset clears pose and motion history, not the one-frame evidence that a
+            // print repeats; that mark only refuses an ambiguous pose in the new session too.
+            let repeat_mm = self.joint_repeat_mark();
             self.joint = Default::default();
+            self.restore_joint_repeat_mark(repeat_mm);
         }
         self.frame_time_ms = Some(device_ms);
         self.fusion_frame = self.report_fusion_frames.then_some(frame_index);

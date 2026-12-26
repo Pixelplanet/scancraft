@@ -434,6 +434,11 @@ pub trait PoseEstimator: Send {
     fn colour_tracking_points(&self) -> Vec<(glam::Vec2, glam::Vec3)> {
         Vec::new()
     }
+    /// The one-frame repeat evidence to save with RGB keyframes for a disk Continue.
+    /// Default: none (and no cost on estimators without colour tracking).
+    fn colour_repeat_mark(&self) -> Option<f32> {
+        None
+    }
     /// The typed colour state for the next session of the same pass (Continue Pass, review
     /// findings 6-7). Default: empty.
     fn export_colour_session(&self) -> scancraft_color::ColourSessionData {
@@ -983,6 +988,10 @@ impl PassPipeline {
         if let Some(p) = self.pose.as_ref() {
             let session = p.export_colour_session();
             if !session.keyframes.is_empty() || session.repeat_seen.is_some() {
+                // The last frame may have learned the mark while lost, after the last RGB
+                // keyframe was exported. Keep it on the pass tracker for the project save too;
+                // the typed payload still crosses to the next live session unchanged.
+                tracker.restore_joint_repeat_mark(session.repeat_seen);
                 tracker.stash_session_payload(session);
             }
         }
@@ -994,15 +1003,25 @@ impl PassPipeline {
     pub fn restore_colour_keyframes(&mut self, tracker: &mut scancraft_slam::Tracker) -> bool {
         let Some(session) = tracker.take_session_payload::<scancraft_color::ColourSessionData>() else { return false };
         let Some(p) = self.pose.as_mut() else { return false };
+        let repeat_mm = session.repeat_seen;
         p.restore_colour_session(session);
+        // Protect a depth-only first frame too. This mark only refuses an ambiguous pose; no
+        // lead, motion, axis or rate history crosses with it.
+        tracker.restore_joint_repeat_mark(repeat_mm);
         true
     }
 
     /// Gives saved RGB keyframes from a pass opened from disk to the colour estimator (review
     /// finding 7). Only joint recordings carry tracking points; old manifests and ordinary
     /// colour recording hand over nothing rather than inventing geometry from the merged cloud.
-    /// The estimator validates every entry against the first new colour picture.
-    pub fn restore_stored_colour_keyframes(&mut self, keyframes: Vec<scancraft_color::RgbKeyframe>) -> bool {
+    /// The estimator validates every entry's geometry against the first new colour picture. The
+    /// saved repeat mark is transferred separately: it is not geometry and may only refuse an
+    /// ambiguous pose, including on a depth-only first frame before that validation.
+    pub fn restore_stored_colour_keyframes(&mut self, tracker: &mut scancraft_slam::Tracker, keyframes: Vec<scancraft_color::RgbKeyframe>) -> bool {
+        let repeat_mm = keyframes.iter().filter_map(|kf| kf.repeat_mm).reduce(f32::min);
+        // Safety evidence is not geometry: keep it even when no entry has tracking pairs or
+        // this pipeline has no pose estimator. It can only refuse an ambiguous pose.
+        tracker.restore_joint_repeat_mark(repeat_mm);
         let stored: Vec<_> = keyframes.iter().filter_map(scancraft_color::StoredColourKeyframe::from_rgb).collect();
         if stored.is_empty() {
             return false;
@@ -1378,7 +1397,8 @@ impl PassPipeline {
                 // Review finding 7: only a joint candidate pays for the disk-Continue pairs.
                 // They come from this frame's own colour observation, not the merged model.
                 let points = self.pose.as_ref().map(|p| p.colour_tracking_points()).unwrap_or_default();
-                c.observe_with_tracking(frame, &pose, &points);
+                let repeat_mm = self.pose.as_ref().and_then(|p| p.colour_repeat_mark());
+                c.observe_with_tracking(frame, &pose, &points, repeat_mm);
             } else {
                 c.observe(frame, &pose);
             }
@@ -2098,6 +2118,59 @@ mod tests {
 
     use super::*;
     use scancraft_core::PinholeIntrinsics;
+
+    fn rgb_keyframe_with_mark(repeat_mm: Option<f32>) -> scancraft_color::RgbKeyframe {
+        scancraft_color::RgbKeyframe {
+            id: 0,
+            timestamp_ms: 0,
+            jpeg: std::sync::Arc::new(Vec::new()),
+            width: 1,
+            height: 1,
+            camera: std::sync::Arc::new(scancraft_core::ColorCamera {
+                width: 1,
+                height: 1,
+                intrinsics: PinholeIntrinsics { fx: 1.0, fy: 1.0, cx: 0.0, cy: 0.0 },
+                distortion: [0.0; 5],
+                rotation: glam::Mat3::IDENTITY,
+                translation: glam::Vec3::ZERO,
+            }),
+            sensor_pose: Transform::default(),
+            camera_pose: Transform::default(),
+            sharpness: 0.0,
+            depth_frame_index: 0,
+            tracking_points: Vec::new(),
+            repeat_mm,
+        }
+    }
+
+    #[test]
+    fn disk_restore_keeps_repeat_evidence_without_tracking_geometry() {
+        let config = ScanConfig { tracking: TrackingMode::Color, turntable_mode: TurntableMode::TurntableContinuous, ..ScanConfig::default() };
+        let mut pipeline = pipeline_for(&config, 150.0, 400.0).expect("a Color turntable pipeline");
+        let mut tracker = Tracker::new();
+        assert!(!pipeline.restore_stored_colour_keyframes(&mut tracker, vec![rgb_keyframe_with_mark(Some(20.0))]), "no geometry is handed over");
+        assert_eq!(tracker.joint_repeat_mark(), Some(20.0), "the refusal-only mark survives even when the picture has no tracking pairs");
+    }
+
+    #[test]
+    fn stashing_the_last_colour_session_also_preserves_its_final_repeat_mark() {
+        struct FinalMark;
+        impl PoseEstimator for FinalMark {
+            fn name(&self) -> &'static str { "final-mark test" }
+            fn estimate(&mut self, _frame: &SensorFrame, _geometry: &FrameGeometry, _last_pose: &Transform) -> Option<PoseHint> { None }
+            fn export_colour_session(&self) -> scancraft_color::ColourSessionData {
+                scancraft_color::ColourSessionData { keyframes: Vec::new(), repeat_seen: Some(20.0) }
+            }
+        }
+        let config = ScanConfig { tracking: TrackingMode::Color, ..ScanConfig::default() };
+        let mut pipeline = pipeline_for(&config, 150.0, 400.0).expect("a Color pipeline");
+        pipeline.pose = Some(Box::new(FinalMark));
+        let mut tracker = Tracker::new();
+        pipeline.stash_colour_keyframes(&mut tracker);
+        assert_eq!(tracker.joint_repeat_mark(), Some(20.0), "a mark learned on the last, lost frame reaches the pass tracker for saving");
+        let session = tracker.take_session_payload::<scancraft_color::ColourSessionData>().expect("the live Continue payload remains");
+        assert_eq!(session.repeat_seen, Some(20.0), "reading the mark for safety does not consume or weaken the live handover");
+    }
 
     #[test]
     fn the_live_mask_cuts_only_the_depth_sources_with_a_depth_image() {

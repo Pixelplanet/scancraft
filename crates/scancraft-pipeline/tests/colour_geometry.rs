@@ -469,8 +469,45 @@ fn run_scene_from(spec: &SceneSpec, options: &PipelineOptions, at_truth: bool) -
             i
         }
     };
+    // Review finding 10: a cont= scene is two app sessions, not one pipeline with a locating
+    // flag. The pause is real device time; the rendered motion index does not advance during it.
+    let mut cont_pause_ms = 0u64;
+    let mut texture = Vec::new();
     for i in spec.tweak.first + 1..=spec.tweak.first + spec.frames {
+        if let Some((at, pause_s)) = spec.tweak.cont {
+            if i - spec.tweak.first == at {
+                // Stop the first session as apps/scancraft/src/worker.rs does: its typed colour
+                // session goes to the persistent tracker, then the pipeline is finished and replaced.
+                texture.extend(pipeline.rgb_keyframes().iter().map(|k| k.depth_frame_index));
+                if pipeline.joint_acts_on_pass() {
+                    pipeline.stash_colour_keyframes(&mut tracker);
+                }
+                pipeline.finish();
+                pipeline = pipeline_with(&spec.config, spec.near, spec.far, options).expect("pipeline builds");
+                if spec.config.light == LightSource::CrossLines {
+                    pipeline.depth = Box::new(CrossStandIn { near: spec.near, far: spec.far });
+                }
+                if spec.force_no_support {
+                    pipeline.force_turntable_no_support(None);
+                }
+                tracker.begin_locating();
+                pipeline.start_locating(&tracker);
+                if tracker.is_locating() && pipeline.joint_acts_on_pass() {
+                    pipeline.restore_colour_keyframes(&mut tracker);
+                }
+                cont_pause_ms = pause_s * 1000;
+            }
+        }
         let mut frame = frames.frame_shifted(render_index(i), i);
+        if cont_pause_ms > 0 {
+            frame.timestamp_ms += cont_pause_ms;
+            if let Some(c) = frame.color.as_mut() {
+                c.timestamp_ms += cont_pause_ms;
+            }
+            if let Some(imu) = frame.imu.as_mut() {
+                imu.timestamp_ms += cont_pause_ms;
+            }
+        }
         if let (Some(cut), Some(d)) = (spec.tweak.cut_mm, frame.depth.as_mut()) {
             let limit = cut / d.scale_mm;
             d.data.iter_mut().filter(|v| **v as f32 > limit).for_each(|v| *v = 0);
@@ -489,14 +526,6 @@ fn run_scene_from(spec: &SceneSpec, options: &PipelineOptions, at_truth: bool) -
         }
         let truth = MockDevice::scan_truth(&spec.config, &spec.motion, render_index(i));
         scancraft_core::prof::take_report(); // clear anything the frame render left
-        // Stop and Continue: at this frame the session ends and a new one starts after the
-        // pause, which finds its place in the model the first one hold, as `replay.rs` does.
-        if let Some((at, _pause_s)) = spec.tweak.cont {
-            if i - spec.tweak.first == at {
-                tracker.begin_locating();
-                pipeline.start_locating(&tracker);
-            }
-        }
         if let Some((est, before)) = recs.iter().rev().find(|r: &&FrameRec| r.tracked()).map(|r| (r.est, r.truth)).filter(|_| at_truth) {
             tracker.start_next_joint_fit_only_at(compose(&est, &compose(&before.inverse(), &truth)));
         }
@@ -555,7 +584,7 @@ fn run_scene_from(spec: &SceneSpec, options: &PipelineOptions, at_truth: bool) -
     let metrics = compute(&recs);
     dump_frames(spec, options, &recs);
     let cloud_bits = hash_bits(tracker.fused_points().iter().flat_map(|p| p.position.map(f32::to_bits)));
-    let texture = pipeline.rgb_keyframes().iter().map(|k| k.depth_frame_index).collect();
+    texture.extend(pipeline.rgb_keyframes().iter().map(|k| k.depth_frame_index));
     SceneRun { recs, metrics, counters, stats, cloud_bits, points: vase_points(spec), texture }
 }
 

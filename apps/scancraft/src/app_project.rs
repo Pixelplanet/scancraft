@@ -239,8 +239,17 @@ impl SaveInput {
     /// The project to write, named `name` (runs in the job: it locks the passes' trackers).
     fn into_project(self, name: String) -> Result<StoredProject, String> {
         let mut stored = Vec::with_capacity(self.passes.len());
-        for (id, pass_name, frames, visible, meta, tracker, surface, edit, rgb_keyframes, mask, markers) in self.passes {
+        for (id, pass_name, frames, visible, meta, tracker, surface, edit, mut rgb_keyframes, mask, markers) in self.passes {
             let Ok(t) = tracker.lock() else { return Err("A pass's tracker is unavailable".into()) };
+            // The worker exports each RGB picture when it is selected, but a print's one-frame
+            // repeat evidence may be learned later (even on a lost final frame). Apply the final
+            // session mark to every picture at the save boundary; minimum only ever makes the
+            // refusal stricter. This changes no picture, pose or keyframe admission.
+            if let Some(mm) = t.joint_repeat_mark() {
+                for kf in &mut rgb_keyframes {
+                    kf.repeat_mm = Some(kf.repeat_mm.map_or(mm, |old: f32| old.min(mm)));
+                }
+            }
             stored.push(StoredPass { id, name: pass_name, frames, visible, meta, keyframes: t.keyframes().iter().map(scancraft_slam::Keyframe::to_data).collect(), surface, edit, rgb_keyframes, mask, markers });
         }
         Ok(StoredProject { name, reference: self.reference, next_pass_id: self.next_pass_id, passes: stored, merged: self.merged, merged_table_cut: self.merged_table_cut, cleaned: None, mesh: self.mesh, settings: self.settings, notes: self.notes })
@@ -2705,5 +2714,68 @@ impl ScanCraftApp {
         let note = if factor == 1000.0 { " (metres to mm)" } else { "" };
         let cleared = if cleared > 0 { format!("; cleared {cleared} kept-open place{}", if cleared == 1 { "" } else { "s" }) } else { String::new() };
         self.say(Tone::Success, format!("Scaled {name} by {factor}{note}{cleared}"));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::project::{PassMeta, PassStart};
+    use scancraft_core::{ColorCamera, PinholeIntrinsics};
+
+    fn rgb_keyframe(id: u64, repeat_mm: Option<f32>) -> scancraft_color::RgbKeyframe {
+        scancraft_color::RgbKeyframe {
+            id,
+            timestamp_ms: 0,
+            jpeg: Arc::new(Vec::new()),
+            width: 1,
+            height: 1,
+            camera: Arc::new(ColorCamera {
+                width: 1,
+                height: 1,
+                intrinsics: PinholeIntrinsics { fx: 1.0, fy: 1.0, cx: 0.0, cy: 0.0 },
+                distortion: [0.0; 5],
+                rotation: glam::Mat3::IDENTITY,
+                translation: glam::Vec3::ZERO,
+            }),
+            sensor_pose: Transform::default(),
+            camera_pose: Transform::default(),
+            sharpness: 0.0,
+            depth_frame_index: 0,
+            tracking_points: Vec::new(),
+            repeat_mm,
+        }
+    }
+
+    #[test]
+    fn save_applies_the_final_repeat_mark_to_already_exported_rgb_keyframes() {
+        let tracker = Arc::new(std::sync::Mutex::new(scancraft_slam::Tracker::new()));
+        tracker.lock().unwrap().restore_joint_repeat_mark(Some(20.0));
+        let input = SaveInput {
+            passes: vec![(
+                1,
+                "Pass 1".into(),
+                0,
+                true,
+                PassMeta::new(scancraft_driver::ScanConfig::default(), None, PassStart::Moved),
+                tracker,
+                None,
+                None,
+                vec![rgb_keyframe(0, None), rgb_keyframe(1, Some(30.0))],
+                None,
+                Vec::new(),
+            )],
+            reference: None,
+            next_pass_id: 2,
+            merged: None,
+            merged_table_cut: None,
+            mesh: None,
+            settings: serde_json::json!({}),
+            notes: String::new(),
+            scan_workers: Arc::new(crate::worker::ScanWorkers::default()),
+        };
+        let saved = input.into_project("Repeat test".into()).expect("the save input converts");
+        let marks: Vec<_> = saved.passes[0].rgb_keyframes.iter().map(|kf| kf.repeat_mm).collect();
+        assert_eq!(marks, vec![Some(20.0), Some(20.0)], "the final session mark reaches pictures exported before it was learned, and never loosens a stronger mark");
     }
 }

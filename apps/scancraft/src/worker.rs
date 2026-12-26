@@ -717,7 +717,7 @@ pub async fn scan_worker_in(
             // RGB keyframes only when no live session exists. The estimator validates every
             // entry's camera, calibration and picture size against the first new picture.
             if !live {
-                pipeline.restore_stored_colour_keyframes(stored_rgb_keyframes);
+                pipeline.restore_stored_colour_keyframes(&mut t, stored_rgb_keyframes);
             }
         }
         if let Some((c, seg)) = capture.as_ref() {

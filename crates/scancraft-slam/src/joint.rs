@@ -640,17 +640,36 @@ impl Tracker {
     ///
     /// Kept across the Continue: the quality statistics (`support`, `background`, `misfit` —
     /// they say how well a pose fit, not where; without them every frame whose matches mostly
-    /// did not move counts as doubtful and the fit ranking goes wrong) and the reference depth
+    /// did not move counts as doubtful and the fit ranking goes wrong), the reference depth
     /// images (`references`, `seen` — views of the scene in the pass's own world frame, which
     /// the object has not left; they mask the background out of the fits, and without them the
-    /// desk biases every fit after the lock).
+    /// desk biases every fit after the lock), and the one-frame `repeat_mm` evidence. The repeat
+    /// mark only refuses an ambiguous pose; unlike the pose, motion, axis and rate history it
+    /// must protect even a depth-only first frame of the continued session.
     pub(crate) fn clear_joint_history(&mut self) {
         if self.joint_colour {
             let (support, background, misfit) = (std::mem::take(&mut self.joint.support), std::mem::take(&mut self.joint.background), std::mem::take(&mut self.joint.misfit));
             let (references, seen) = (std::mem::take(&mut self.joint.references), self.joint.seen.take());
-            self.joint = JointHistory { lost: true, support, background, misfit, references, seen, ..JointHistory::default() };
+            let repeat_mm = self.joint.repeat_mm;
+            self.joint = JointHistory { lost: true, repeat_mm, support, background, misfit, references, seen, ..JointHistory::default() };
+            // The platter may have been pushed or stopped during the pause: no turning-rate
+            // sample from before it may refuse (or allow) a pose in the new session.
+            self.turn_history = None;
             self.last_fit.verdict = None;
         }
+    }
+
+    /// Restores one-frame repeat evidence from the colour session. Combined by minimum: a
+    /// handover can make the mark stricter, never weaker. This supplies no pose or motion.
+    pub fn restore_joint_repeat_mark(&mut self, repeat_mm: Option<f32>) {
+        if let Some(mm) = repeat_mm {
+            self.joint.repeat_mm = self.joint.repeat_mm.into_iter().chain(Some(mm)).reduce(f32::min);
+        }
+    }
+
+    /// The session's one-frame repeat evidence, for the Continue handover and diagnostics.
+    pub fn joint_repeat_mark(&self) -> Option<f32> {
+        self.joint.repeat_mm
     }
 
     /// For tests: the next joint fit starts at this pose and nowhere else (the truth, to tell a
@@ -703,9 +722,11 @@ impl Tracker {
             // lost under a mark it is not, and colour confirms nothing — the pass stays lost
             // rather than fusing the wrong side; measured: H_6 repeat=3 + cont fused one frame
             // 21 mm / 35 deg off without this check). A surface that holds all six directions
-            // can still confirm.
+            // can still confirm an UNMARKED pose, but local surface rank cannot tell two repeats
+            // apart, so the surface path needs `told_apart` too (independent review).
             let colour_confirms = alone && strong.is_none_or(|n| kept as f64 >= cfg.keep_share * n as f64) && self.told_apart(pose, &rows, expected.as_ref());
-            let confirmed = (colour_confirms || surface_alone) && !self.refuted(pose, rows.obs.iter().any(|o| o.is_still()), all.as_ref(), turned.as_ref(), pivot);
+            let surface_confirms = surface_alone && self.told_apart(pose, &rows, expected.as_ref());
+            let confirmed = (colour_confirms || surface_confirms) && !self.refuted(pose, rows.obs.iter().any(|o| o.is_still()), all.as_ref(), turned.as_ref(), pivot);
             // The axis rule of brief point 1b applies here too; after a Continue the history
             // (and with it the axis) is cleared, so it does not fire there.
             if confirmed && self.axis_allows(pose, pivot) { (JointVerdict::Decided, false) } else { (JointVerdict::Dropped, false) }
@@ -1171,9 +1192,12 @@ impl Tracker {
     /// with the drop off they fuse 0 wrong, identical to before point 2. Once set, the mark
     /// stays for the session; losing frames is the smaller harm.
     fn update_repeat_mark(&mut self, rows: &mut ColourConstraints, pivot: Vec3) {
+        // The colour tracker's restored/one-frame mark is session evidence too. Merge it into
+        // the slam history so a later depth-only frame cannot lose the protection.
+        self.restore_joint_repeat_mark(rows.repeat_mm);
         if let Some(probe) = self.joint.repeat_probe.take() {
             if let Some(mm) = self.two_place_evidence(rows, &probe, pivot) {
-                self.joint.repeat_mm = self.joint.repeat_mm.into_iter().chain(Some(mm)).reduce(f32::min);
+                self.restore_joint_repeat_mark(Some(mm));
             }
         }
         rows.repeat_mm = rows.repeat_mm.into_iter().chain(self.joint.repeat_mm).reduce(f32::min);
@@ -1989,6 +2013,42 @@ mod tests {
         assert!(cont.axis_allows(&turned(90.0), Vec3::ZERO));
     }
 
+    /// Continue clears pose, motion, axis and rate history, but not evidence that the print
+    /// repeats: that mark only refuses an ambiguous pose and must also protect a depth-only
+    /// first frame of the continued session (review finding 10, independent review).
+    #[test]
+    fn continue_keeps_the_repeat_mark_but_clears_motion_axis_and_rate() {
+        let mut t = turntable(&[0.0, 5.0, 10.0, 15.0]);
+        t.joint_lost();
+        t.joint.repeat_mm = Some(20.0);
+        assert!(t.joint.axis.is_some() && t.turn_history.is_some());
+        t.clear_joint_history();
+        assert_eq!(t.joint.repeat_mm, Some(20.0), "the one-frame repeat evidence crosses Continue");
+        assert!(t.joint.axis.is_none() && t.joint.decided.is_empty() && t.turn_history.is_none(), "pose, axis and rate history do not cross Continue");
+        assert!(t.joint.last.is_none() && t.joint.step.is_none() && t.joint.repeat_probe.is_none());
+        t.restore_joint_repeat_mark(Some(30.0));
+        assert_eq!(t.joint_repeat_mark(), Some(20.0), "a handover cannot loosen the mark");
+        t.restore_joint_repeat_mark(Some(10.0));
+        assert_eq!(t.joint_repeat_mark(), Some(10.0), "stronger evidence makes it stricter");
+    }
+
+    /// A mark restored in the colour tracker reaches the slam history on the first frame that
+    /// exports it, so a later frame without a colour picture remains protected too.
+    #[test]
+    fn an_incoming_colour_repeat_mark_becomes_session_evidence() {
+        let mut t = tracker();
+        let mut rows = ColourConstraints::none();
+        rows.repeat_mm = Some(20.0);
+        t.update_repeat_mark(&mut rows, Vec3::ZERO);
+        assert_eq!(t.joint.repeat_mm, Some(20.0));
+        assert_eq!(rows.repeat_mm, Some(20.0));
+        // A second, larger measurement never loosens the existing mark.
+        rows.repeat_mm = Some(30.0);
+        t.update_repeat_mark(&mut rows, Vec3::ZERO);
+        assert_eq!(t.joint.repeat_mm, Some(20.0));
+        assert_eq!(rows.repeat_mm, Some(20.0));
+    }
+
     /// Brief point 1b: the limits of the axis check come from the measured scatter of the
     /// pre-loss steps (times [`AXIS_SCATTER_K`], with floors). Clean turns sit at the floors; a
     /// wobbly platter raises them, so a legitimate recovery is not refused for the platter's own
@@ -2252,6 +2312,19 @@ mod tests {
         let mut t = tracker();
         locating(&mut t);
         assert!(vouch(&mut t, &box_source, &box_target, none, Transform::default()), "a box corner holds all six directions");
+        // The same surface under a repeat mark proves nothing about which repeat it is: the
+        // six-direction check must not bypass `told_apart` (review finding 10, independent review).
+        let mut marked = ColourConstraints::none();
+        marked.repeat_mm = Some(20.0);
+        let mut t = tracker();
+        locating(&mut t);
+        assert!(!vouch(&mut t, &box_source, &box_target, marked, Transform::default()), "a marked repeat cannot confirm a lock through the surface alone");
+        // The restored session mark protects even a depth-only first frame, which exports no
+        // colour rows of its own.
+        let mut t = tracker();
+        locating(&mut t);
+        t.restore_joint_repeat_mark(Some(20.0));
+        assert!(!vouch(&mut t, &box_source, &box_target, ColourConstraints::none(), Transform::default()), "a depth-only frame inherits the restored repeat mark");
 
         // Colour evidence: 40 moved matches at the pose are a clear majority and confirm the
         // lock even on the flat wall; 12 of 40 (what chance gives on a round part) do not.

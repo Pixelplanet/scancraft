@@ -320,6 +320,10 @@ impl PoseEstimator for ColorPoseEstimator {
         self.tracker.tracking_points()
     }
 
+    fn colour_repeat_mark(&self) -> Option<f32> {
+        self.tracker.repeat_mm()
+    }
+
     fn export_colour_session(&self) -> scancraft_color::ColourSessionData {
         self.tracker.export_session()
     }
@@ -528,6 +532,7 @@ mod tests {
                 camera,
                 width,
                 height,
+                repeat_mm: None,
             }]
         };
         let geometry = FrameGeometry::default();
