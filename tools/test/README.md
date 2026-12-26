@@ -102,10 +102,13 @@ has drifted.
   runs. The parts are balanced by the measured times and together hold every test
   exactly once (a self-check proves it against `cargo test -- --list`), so they can run
   on different machines.
-- `run.sh real` — the ignored tests on the published scans: fetches the sets with
-  `tools/testdata/fetch.sh` and sets the variables they need (`SCANCRAFT_ALIGN_DATA`,
-  `SCANCRAFT_SCRAPER_DATA`; see `testdata/README.md`). A test that skips itself because
-  its data is missing counts as **NOT RUN**, never as passed.
+- `run.sh real` — the ignored tests on the published scans: a test is selected when
+  its ignore reason or its own body names a published variable, and it runs with
+  those variables plus whatever the helpers of its own file read. Fetches the sets
+  with `tools/testdata/fetch.sh` and sets the variables they need
+  (`SCANCRAFT_ALIGN_DATA`, `SCANCRAFT_SCRAPER_DATA`, `SCANCRAFT_USB_DATA`; see
+  `testdata/README.md`). A test that skips itself because its data is missing
+  counts as **NOT RUN**, never as passed.
 
 One line per group at the end (passed, failed, not run, seconds), the names of failed
 tests, and a real exit code; a test program that does not compile, crashes or is killed

@@ -507,12 +507,16 @@ class FindRealTests(unittest.TestCase):
         w(self.dir, "crates/scancraft-aaa/src/real.rs", """
 fn setup() -> Option<i32> {
     let v = std::env::var_os("SCANCRAFT_ALIGN_DATA")?;
+    let o = std::env::var_os("SCANCRAFT_SOLID_OUT");
     eprintln!("SCANCRAFT_ALIGN_DATA is not set; skipping");
     Some(1)
 }
 #[test]
-#[ignore = "needs the Revo scans"]
+#[ignore = "needs the Revo scans (SCANCRAFT_ALIGN_DATA)"]
 fn real_test() { let _ = setup(); }
+#[test]
+#[ignore = "slow"]
+fn helper_only_test() { let _ = setup(); }
 #[test]
 fn plain_test() {}
 """)
@@ -522,7 +526,8 @@ fn plain_test() {}
 fn gpu_test() {}
 """)
         self.fx.lib("scancraft-aaa", "scancraft_aaa", "crates/scancraft-aaa/src/lib.rs", {
-            "real::real_test": "ignored", "real::plain_test": "0.1", "gpu::gpu_test": "ignored",
+            "real::real_test": "ignored", "real::helper_only_test": "ignored",
+            "real::plain_test": "0.1", "gpu::gpu_test": "ignored",
         })
         self.repo = self.fx.repo()
 
@@ -534,6 +539,80 @@ fn gpu_test() {}
         self.assertNotIn("real::plain_test", names)
         entry = [f for f in found if f["test"] == "real::real_test"][0]
         self.assertEqual(entry["vars"], ["SCANCRAFT_ALIGN_DATA"])
+        # the same-file helper walk widens the variables it runs with
+        self.assertIn("SCANCRAFT_SOLID_OUT", entry["all_vars"])
+
+    def test_a_helper_alone_does_not_select(self):
+        """Reason and own body name no published var: not on the published scans."""
+        found = plan.find_real_tests(self.repo, self.fx.programs)
+        names = {f["test"] for f in found}
+        self.assertNotIn("real::helper_only_test", names)
+
+    def test_called_functions_prefilter_is_exact(self):
+        """called_functions must find exactly what the naive all-names scan finds."""
+        fn_index = {name: [("f.rs", "")] for name in
+                    ("foo", "bar", "baz", "setup", "helper")}
+        bodies = [
+            "fn a() { foo(); bar (); }",
+            "fn b() { x.baz(); a::setup(); }",
+            "fn c() { let foobar = 1; let _foo = 2; foo; }",
+            "fn d() { helper(\n    1); }",
+            'fn e() { println!("foo( not a call"); }',
+            "fn f() { foox(); xfoo(); }",
+        ]
+        for body in bodies:
+            naive = sorted(n for n in fn_index if plan.call_re(n).search(body))
+            fast = sorted(plan.called_functions(body, fn_index, "skipme"))
+            self.assertEqual(naive, fast, body)
+        self.assertEqual(plan.called_functions("fn a() { foo(); }", fn_index, "foo"), [])
+
+
+class FindRealTestsResolution(unittest.TestCase):
+    """Same-file helpers widen the vars; other files' same-named helpers do not."""
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="plan-test-")
+        self.addCleanup(shutil.rmtree, self.dir, True)
+        self.fx = Fixture(self.dir)
+        self.fx.package("scancraft-aaa")
+        w(self.dir, "crates/scancraft-aaa/src/lib.rs", "mod real;\nmod other;\n")
+        w(self.dir, "crates/scancraft-aaa/src/real.rs", """
+fn files() -> Option<i32> {
+    let v = std::env::var_os("SCANCRAFT_SCRAPER_DATA")?;
+    Some(1)
+}
+#[test]
+#[ignore = "needs SCANCRAFT_SCRAPER_DATA"]
+fn scraper_test() { let _ = files(); }
+#[test]
+#[ignore = "needs SCANCRAFT_ALIGN_DATA"]
+fn cross_test() { let _ = shared(); }
+""")
+        w(self.dir, "crates/scancraft-aaa/src/other.rs", """
+fn files() -> i32 {
+    std::env::var_os("SCANCRAFT_ALIGN_DATA").map(|_| 1).unwrap_or(0)
+}
+fn shared() -> i32 {
+    std::env::var_os("SCANCRAFT_USB_DATA").map(|_| 1).unwrap_or(0)
+}
+""")
+        self.fx.lib("scancraft-aaa", "scancraft_aaa", "crates/scancraft-aaa/src/lib.rs",
+                    {"real::scraper_test": "ignored", "real::cross_test": "ignored"})
+        self.repo = self.fx.repo()
+
+    def test_other_files_same_named_helper_is_not_explored(self):
+        """real.rs defines files() itself: other.rs's files() (ALIGN_DATA) stays out."""
+        found = plan.find_real_tests(self.repo, self.fx.programs)
+        entry = [f for f in found if f["test"] == "real::scraper_test"]
+        self.assertEqual(len(entry), 1)
+        self.assertEqual(entry[0]["vars"], ["SCANCRAFT_SCRAPER_DATA"])
+
+    def test_cross_file_helper_is_not_walked(self):
+        """shared() lives only in other.rs (USB_DATA): the vars stay what the reason names."""
+        found = plan.find_real_tests(self.repo, self.fx.programs)
+        entry = [f for f in found if f["test"] == "real::cross_test"]
+        self.assertEqual(len(entry), 1)
+        self.assertEqual(entry[0]["vars"], ["SCANCRAFT_ALIGN_DATA"])
 
 
 class Executables(unittest.TestCase):

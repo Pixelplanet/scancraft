@@ -235,6 +235,25 @@ def call_re(name):
     return r
 
 
+_IDENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+
+
+def called_functions(body, fn_index, skip):
+    """Names in fn_index that `body` calls (call_re match), fast pre-filtered.
+
+    call_re(name) can only match where `name` stands as its own identifier token,
+    so extracting the body's identifiers first is an exact pre-filter; the call_re
+    search then confirms each candidate. Without it, every body is searched with
+    every function name of the program (minutes at 100% CPU on the app)."""
+    out = []
+    for name in set(_IDENT_RE.findall(body)):
+        if name == skip or name not in fn_index:
+            continue
+        if call_re(name).search(body):
+            out.append(name)
+    return out
+
+
 class FileInfo(object):
     """What one source file declares and references."""
 
@@ -378,11 +397,13 @@ class CrateParse(object):
         """Record #[test] fns and all fn bodies of this text at this module path."""
         lines = text.splitlines()
         attrs = []
+        attr_lines = []
         offset = 0
         for line in lines:
             am = _ATTR_RE.match(line)
             if am:
                 attrs.append(am.group(1))
+                attr_lines.append(line.strip())
                 offset += len(line) + 1
                 continue
             fm = _FN_RE.match(line)
@@ -395,12 +416,16 @@ class CrateParse(object):
                 info.fns.setdefault(name, body)
                 if "test" in attrs:
                     full = module_path + "::" + name if module_path else name
-                    info.tests[full] = {"ignored": "ignore" in attrs, "body": body}
+                    reason = " ".join(l for l in attr_lines if "ignore" in l)
+                    info.tests[full] = {"ignored": "ignore" in attrs,
+                                        "reason": reason, "body": body}
                 attrs = []
+                attr_lines = []
                 offset += len(line) + 1
                 continue
             if line.strip() and not line.strip().startswith("//"):
                 attrs = []
+                attr_lines = []
             offset += len(line) + 1
 
     def _scan_refs(self, info, module_path):
@@ -910,52 +935,58 @@ def classify_real_output(output, rc, result_line):
 
 
 def find_real_tests(repo, programs):
-    """Ignored tests that need a published data set.
+    """Ignored tests on the published scans.
 
-    A test needs a var when its own body or a helper it calls (transitively, within the
-    files of its program) mentions the var. Returns a list of dicts."""
+    A test is selected when its ignore reason or its own body names a published
+    variable (PUBLISHED_VARS). It is then run with those variables plus whatever a
+    walk over the helpers defined in the test's OWN file finds — a superset is
+    harmless (an extra variable set changes nothing), a missing one makes the test
+    skip itself. Cross-file call resolution is deliberately not attempted: in the
+    app crate generic names (new, with, apply) and dispatcher functions connect
+    every test to every variable, which selected 31 tests that actually need
+    models, GPUs or private recordings. A test whose data use sits only in another
+    file's helpers, with a reason and a body that name no published variable,
+    stays unselected."""
     out = []
     for key in sorted(programs):
         prog = programs[key]
         parse = repo.parses.get(key)
         if parse is None:
             continue
-        # fn index over all files of the program: name -> list of (file, body)
-        fn_index = {}
         for frel, info in parse.files.items():
-            for fname, body in info.fns.items():
-                fn_index.setdefault(fname, []).append((frel, body))
-        for frel, info in parse.files.items():
+            # helpers of this file only: name -> body (unique within one file)
+            file_fns = dict(info.fns)
             for tname, tinfo in info.tests.items():
                 if tname not in prog.tests:
                     continue
                 ignored = (prog.tests[tname] == "ignored") or tinfo["ignored"]
                 if not ignored:
                     continue
-                vars_found = set()
+                reason = tinfo.get("reason", "")
+                body = tinfo["body"]
+                vars_found = {v for v in DATA_VARS if v in reason or v in body}
+                selected = {v for v in vars_found if v in PUBLISHED_VARS}
+                if not selected:
+                    continue
+                # same-file helper walk, only to widen the variables it runs with
                 seen = set()
-                stack = [(tname.split("::")[-1], tinfo["body"])]
+                stack = [(tname.split("::")[-1], body)]
                 while stack:
-                    fname, body = stack.pop()
+                    fname, b = stack.pop()
                     if fname in seen:
                         continue
                     seen.add(fname)
                     for v in DATA_VARS:
-                        if v in body:
+                        if v in b:
                             vars_found.add(v)
-                    for other, entries in fn_index.items():
-                        if other == fname:
-                            continue
-                        if call_re(other).search(body):
-                            for _f, obody in entries:
-                                stack.append((other, obody))
+                    for other in called_functions(b, file_fns, fname):
+                        stack.append((other, file_fns[other]))
                 published = sorted(v for v in vars_found if v in PUBLISHED_VARS)
-                if published:
-                    out.append({
-                        "package": key[0], "target": key[1], "test": tname,
-                        "vars": published, "file": frel,
-                        "all_vars": sorted(vars_found),
-                    })
+                out.append({
+                    "package": key[0], "target": key[1], "test": tname,
+                    "vars": published, "file": frel,
+                    "all_vars": sorted(vars_found),
+                })
     return out
 
 
