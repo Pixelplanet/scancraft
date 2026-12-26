@@ -564,20 +564,20 @@ mod tests {
 
     /// Point 6: a folder whose first save was recorded but not swapped in yet has no project file
     /// and no pass folders of its own — it still counts as another project, so a save into it asks
-    /// first and Save Anyway moves it aside.
+    /// first and Save Anyway moves it aside. (A save that failed while the program ran went back
+    /// at once and left no record; only a crash leaves one — built here as a crashed save.)
     #[test]
     fn a_folder_with_a_recorded_but_not_swapped_first_save_counts_as_taken() {
         let dir = temp("occupied-save");
         let folder = dir.join("Part");
         std::fs::create_dir_all(&folder).unwrap();
         assert_eq!(occupied(&folder), None);
-        // A first save interrupted after its record, before the project file was swapped in.
-        scancraft_io::fsutil::block_replacing(Some(&folder.join("Part.scancraft")));
-        let saved = scancraft_io::fsutil::save_set(&folder, || Ok("Part.scancraft".to_string()), || {
-            scancraft_io::fsutil::atomic_write(&folder.join("Part.scancraft"), b"{}").map_err(|e| e.to_string())
-        });
-        scancraft_io::fsutil::block_replacing(None);
-        assert!(saved.is_err(), "the held project file stops the swap");
+        // A first save crashed after its record, before the project file was swapped in: the save
+        // folder with its record is there, the project file is not.
+        let save = folder.join(".scancraft-save-1-2-3");
+        std::fs::create_dir_all(&save).unwrap();
+        std::fs::write(save.join("commit.json"), b"{}").unwrap();
+        std::fs::write(save.join("Part.scancraft"), b"{}").unwrap();
         assert!(!folder.join("Part.scancraft").exists(), "no project file is in place");
         assert!(!folder.join("pass-1").exists(), "no pass folders outside the save folder");
         assert!(occupied(&folder).is_some(), "a recorded first save holds another project's data");

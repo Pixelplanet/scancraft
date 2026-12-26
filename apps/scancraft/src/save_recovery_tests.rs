@@ -779,17 +779,11 @@ fn a_record_of_a_maybe_running_program_is_not_touched() {
     let target = root.join("case/Part");
     app_style_save(&target, &base_project("overwrite"), None).expect("the old state saves");
     create_user_files(&target);
-    // A real interrupted save: the swap stops at the project file (the data files are in place).
-    fsutil::block_replacing(Some(&target.join("Part.scancraft")));
-    let failed = app_style_save(&target, &b_project("overwrite"), None);
-    fsutil::block_replacing(None);
-    assert!(failed.is_err(), "the held project file must stop the save");
-    let folder = snapshot(&target)
-        .iter()
-        .map(|(rel, _)| first_component(rel).to_string())
-        .find(|name| name.starts_with(".scancraft-save-") && !ignore.contains(&name.as_str()))
-        .expect("the save folder stays");
-    let folder = target.join(folder);
+    // A real crashed save: the record and every staged file in the save folder, nothing swapped
+    // yet (while the app runs a held file is put back at once, rule 3 — an unfinished swap exists
+    // only after a crash, so the state is built the way a crash leaves it).
+    let staged: Vec<(&str, &[u8])> = refs.b.iter().map(|(rel, bytes)| (rel.as_str(), bytes.as_slice())).collect();
+    let folder = scancraft_io::fsutil::save::interrupted_save_for_test(&target, "Part.scancraft", &staged, &[]);
     // Give the record a foreign owner (another computer's save: it cannot be checked from here).
     let record_path = folder.join("commit.json");
     let mut record: serde_json::Value = serde_json::from_slice(&std::fs::read(&record_path).unwrap()).unwrap();
@@ -862,8 +856,8 @@ fn foreign_lock(target: &Path) {
 
 /// A read-only open changes nothing on the disk: without a record it opens as usual; with a
 /// record whose files are partly in place it refuses in one plain sentence (opening normally
-/// finishes the save); where nothing was replaced yet, or the project file is already in place,
-/// it opens the whole state that lies on disk and says so.
+/// finishes the save); where nothing was replaced yet, or every file is in place, it opens the
+/// whole state that lies on disk and says so.
 #[test]
 fn a_read_only_open_changes_nothing_and_says_what_it_found() {
     if std::env::var("SCANCRAFT_SAVE_RECOVERY_CHILD").is_ok() {
@@ -871,9 +865,6 @@ fn a_read_only_open_changes_nothing_and_says_what_it_found() {
     }
     let root = temp_dir("save-recovery-readonly");
     let refs = build_refs(&root, "overwrite");
-    let ignore = user_file_names();
-    let a = refs.a.as_ref().expect("an old version");
-    let bytes_of = |snap: &[(String, Vec<u8>)], rel: &str| snap.iter().find(|(r, _)| r == rel).unwrap_or_else(|| panic!("{rel} in the reference")).1.clone();
     let case = root.join("case");
     let target = case.join("Part");
     let reset = |case: &Path| {
@@ -881,22 +872,20 @@ fn a_read_only_open_changes_nothing_and_says_what_it_found() {
         app_style_save(&case.join("Part"), &base_project("overwrite"), None).expect("the old state saves");
         create_user_files(&case.join("Part"));
     };
-    // A real interrupted save stopped at the project file: the data files are in place, the
-    // project file still staged. Returns the save folder and its record.
-    let interrupted = |case: &Path| -> (PathBuf, scancraft_io::fsutil::save::CommitRecord) {
-        fsutil::block_replacing(Some(&case.join("Part/Part.scancraft")));
-        let failed = app_style_save(&case.join("Part"), &b_project("overwrite"), None);
-        fsutil::block_replacing(None);
-        assert!(failed.is_err(), "the held project file must stop the save");
-        let name = snapshot(&case.join("Part"))
-            .iter()
-            .map(|(rel, _)| first_component(rel).to_string())
-            .find(|name| name.starts_with(".scancraft-save-") && !ignore.contains(&name.as_str()))
-            .expect("the save folder stays");
-        let folder = case.join("Part").join(name);
-        let record: scancraft_io::fsutil::save::CommitRecord =
-            serde_json::from_slice(&std::fs::read(folder.join("commit.json")).unwrap()).expect("a readable record");
-        (folder, record)
+    // A crashed save over the old state: the record and every staged file in the save folder.
+    // While the app runs, a held file is put back at once (rule 3) — an unfinished swap exists
+    // only after a crash, so the state is built the way a crash leaves it. `swapped` names the
+    // files whose swap had completed when the crash came (old file in `old/`, new file in place).
+    let crashed = |case: &Path, swapped: &[&str]| -> PathBuf {
+        let staged: Vec<(&str, &[u8])> = refs.b.iter().map(|(rel, bytes)| (rel.as_str(), bytes.as_slice())).collect();
+        let folder = scancraft_io::fsutil::save::interrupted_save_for_test(&case.join("Part"), "Part.scancraft", &staged, &[]);
+        for rel in swapped {
+            let old = folder.join("old").join(rel);
+            std::fs::create_dir_all(old.parent().expect("a parent")).unwrap();
+            std::fs::rename(case.join("Part").join(rel), &old).expect("the old file aside");
+            std::fs::rename(folder.join(rel), case.join("Part").join(rel)).expect("the new file in place");
+        }
+        folder
     };
     // Case 1: a save folder without a record (a save killed while writing its files): the
     // read-only open opens the old state as usual and changes nothing.
@@ -911,47 +900,86 @@ fn a_read_only_open_changes_nothing_and_says_what_it_found() {
     assert_eq!(app.passes.len(), refs.a_passes, "the old state opens read-only: {}", app.status);
     assert_eq!(snapshot(&target), before, "case 1: nothing on disk changed (the folder is not set aside read-only)");
     app.shutdown();
-    // Case 2: a record whose files are partly in place: refused in one plain sentence.
+    // Case 2: a record whose files are partly in place (the data files new, the project file
+    // still old): refused in one plain sentence.
     reset(&case);
-    let (_folder, _record) = interrupted(&case);
+    let data_files: Vec<&str> = refs.b.iter().map(|(rel, _)| rel.as_str()).filter(|rel| *rel != "Part.scancraft").collect();
+    crashed(&case, &data_files);
     foreign_lock(&target);
     let before = snapshot(&target);
     let mut app = open_read_only_like_app(&target);
     assert!(app.passes.is_empty(), "a partly swapped state is not shown as a project: {}", app.status);
-    assert!(app.status.contains("read-only") || app.status.contains("interrupted"), "the refusal says why: {}", app.status);
+    assert!(app.status.contains("partly in place"), "the refusal says why: {}", app.status);
     assert_eq!(snapshot(&target), before, "case 2: nothing on disk changed");
     app.shutdown();
     // Case 3: the same record, but nothing was put in place yet (the old state lies whole): the
     // read-only open reads it and says so.
     reset(&case);
-    let (folder, record) = interrupted(&case);
-    for f in &record.files {
-        if f.path == record.project {
-            continue;
-        }
-        // Put the old bytes back at the destination and the new bytes back into the folder.
-        std::fs::write(target.join(&f.path), bytes_of(a, &f.path)).expect("the old bytes back");
-        let staged = folder.join(&f.path);
-        std::fs::create_dir_all(staged.parent().expect("a parent")).unwrap();
-        std::fs::write(staged, bytes_of(&refs.b, &f.path)).expect("the staged bytes back");
-    }
+    crashed(&case, &[]);
     foreign_lock(&target);
     let before = snapshot(&target);
     let mut app = open_read_only_like_app(&target);
     assert_eq!(app.passes.len(), refs.a_passes, "the old state opens read-only: {}", app.status);
     assert_eq!(snapshot(&target), before, "case 3: nothing on disk changed");
     app.shutdown();
-    // Case 4: the project file is in place too (the swap reached its last file): the new state
-    // lies whole on disk and opens with a notice.
+    // Case 4: every file is in place (the swap reached its last file): the new state lies whole
+    // on disk and opens with a notice.
     reset(&case);
-    let (folder, record) = interrupted(&case);
-    std::fs::rename(folder.join(&record.project), target.join(&record.project)).expect("the project file placed");
+    let all_files: Vec<&str> = refs.b.iter().map(|(rel, _)| rel.as_str()).collect();
+    crashed(&case, &all_files);
     foreign_lock(&target);
     let before = snapshot(&target);
     let mut app = open_read_only_like_app(&target);
     assert_eq!(app.passes.len(), refs.b_passes, "the new state opens read-only: {}", app.status);
     assert_eq!(snapshot(&target), before, "case 4: nothing on disk changed");
     app.shutdown();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// F13: Add Project settles an interrupted save like Open does. A partly swapped folder (new
+/// pass files, old project file) is never imported as a mix: the project's lock is taken and the
+/// save settled before anything is read, so the added passes are the finished save's, whole. A
+/// folder another program holds the lock for refuses with one plain sentence and imports nothing.
+#[test]
+fn add_project_settles_an_interrupted_save_like_open_does() {
+    if std::env::var("SCANCRAFT_SAVE_RECOVERY_CHILD").is_ok() {
+        return;
+    }
+    let root = temp_dir("add-project-settles");
+    let refs = build_refs(&root, "overwrite");
+    let ignore = user_file_names();
+    let target = root.join("case/Part");
+    app_style_save(&target, &base_project("overwrite"), None).expect("the old state saves");
+    create_user_files(&target);
+    // A crashed save, half swapped: the pass files are new, the project file still old — the mix
+    // F13 imported silently. (While the app runs a held file is put back at once, rule 3, so the
+    // state is built the way a crash leaves it.)
+    let staged: Vec<(&str, &[u8])> = refs.b.iter().map(|(rel, bytes)| (rel.as_str(), bytes.as_slice())).collect();
+    let folder = scancraft_io::fsutil::save::interrupted_save_for_test(&target, "Part.scancraft", &staged, &[]);
+    for (rel, _) in refs.b.iter().filter(|(rel, _)| rel != "Part.scancraft") {
+        let old = folder.join("old").join(rel);
+        std::fs::create_dir_all(old.parent().expect("a parent")).unwrap();
+        std::fs::rename(target.join(rel), &old).expect("the old file aside");
+        std::fs::rename(folder.join(rel), target.join(rel)).expect("the new file in place");
+    }
+    // Add Project: the lock is taken and the save settled (finished) before anything is read.
+    let mut first = app();
+    first.add_project(target.clone());
+    finish_job(&mut first);
+    assert_eq!(first.passes.len(), refs.b_passes, "the finished save is added whole: {}", first.status);
+    assert_eq!(first.passes[0].name, "Scan 1 v2", "the new version, not the old project file: {}", first.status);
+    let after = snapshot(&target);
+    assert_eq!(project_files(&after, &ignore), project_files(&refs.b, &ignore), "the disk is the new version whole");
+    assert_no_token_save_folders(&after, &ignore, "after the add");
+    first.shutdown();
+    // A folder another program holds the lock for: refused with one plain sentence, nothing read.
+    let mut other = app();
+    foreign_lock(&target);
+    other.add_project(target.clone());
+    finish_job(&mut other);
+    assert!(other.passes.is_empty(), "nothing imported: {}", other.status);
+    assert!(other.status.contains("Could not add the project"), "one plain sentence: {}", other.status);
+    other.shutdown();
     let _ = std::fs::remove_dir_all(&root);
 }
 

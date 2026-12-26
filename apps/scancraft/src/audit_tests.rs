@@ -1833,7 +1833,7 @@ fn a_save_does_not_put_older_capture_files_over_the_workers() {
     let second = log(1);
     let held = second.lock().unwrap();
     std::thread::scope(|s| {
-        let save = s.spawn(|| input.write("Part".into(), &folder, None));
+        let save = s.spawn(|| input.write("Part".into(), &folder, None, &[]));
         // The save has prepared the files of pass 1 and waits for those of pass 2: pass 1's
         // capture record lies staged in the save's own folder (`.scancraft-save-<id>/`).
         let staged_capture = || {
@@ -2391,7 +2391,7 @@ fn a_late_capture_record_that_cannot_be_written_is_a_note_not_a_failed_save() {
     // the save's own staged write (in its own folder) is unaffected.
     std::fs::create_dir_all(target.join("pass-1/tracking.csv.tmp")).unwrap();
     let input = app.save_input();
-    let result = input.write("Part".to_string(), &target, None);
+    let result = input.write("Part".to_string(), &target, None, &[]);
     app.scan_workers.end(1);
     let note = result.expect("the complete project must not be reported as failed");
     let note = note.expect("a note about the capture record that was not written");
@@ -2426,7 +2426,7 @@ fn a_save_names_the_kept_files_that_were_not_brought_along() {
     // The old folder goes away before the save.
     std::fs::remove_dir_all(&old).unwrap();
     let input = app.save_input();
-    let note = input.write("New".to_string(), &target, Some(&old)).expect("the save itself works");
+    let note = input.write("New".to_string(), &target, Some(&old), &[]).expect("the save itself works");
     let note = note.expect("a note about what was not brought along");
     assert!(note.contains("not copied from") && note.contains("outputs/mesh.ply"),
         "the note does not name the missing file and the old place: {note}");
@@ -2448,7 +2448,7 @@ fn a_save_that_brings_every_kept_file_along_has_no_note() {
     let mut app = opened(&folder);
     assert!(!app.project.unread.outputs.is_empty(), "the mesh could not be read: {}", app.status);
     let input = app.save_input();
-    let note = input.write("New".to_string(), &target, Some(&folder)).expect("the save works");
+    let note = input.write("New".to_string(), &target, Some(&folder), &[]).expect("the save works");
     assert!(note.is_none(), "unexpected note although everything was copied: {note:?}");
     assert!(target.join("outputs/mesh.ply").is_file(), "the kept mesh was not copied");
     assert_eq!(std::fs::read(target.join("outputs/mesh.ply")).unwrap(), on_disk);

@@ -185,7 +185,7 @@ fn save_memory_child() {
     };
     let target = dir.join("Saved");
     let input = app.save_input();
-    let written = input.write("Part".to_string(), &target, None);
+    let written = input.write("Part".to_string(), &target, None, &[]);
     stop.store(true, Ordering::Relaxed);
     let _ = sampler.join();
     let peak = peak.load(Ordering::Relaxed);
@@ -343,7 +343,11 @@ fn a_save_folder_without_a_record_is_set_aside_on_the_next_open() {
     std::fs::write(folder.join("nested/pass-1/keyframes.bin"), b"the nested project's keyframes").unwrap();
     let mut app = opened(&folder);
     assert_eq!(app.passes.len(), 1, "the project opens whole: {}", app.status);
-    assert!(app.status.contains("interrupted"), "the open says what the folder is in one plain sentence: {}", app.status);
+    assert!(
+        app.status.contains("unfinished-save-") && app.status.contains("stopped before anything was replaced"),
+        "the open says what the folder is in one plain sentence: {}",
+        app.status
+    );
     assert!(!killed.exists(), "the folder is renamed, not left under its save name");
     let set_aside: Vec<_> = std::fs::read_dir(&folder)
         .unwrap()
@@ -359,7 +363,7 @@ fn a_save_folder_without_a_record_is_set_aside_on_the_next_open() {
     // A later open is not told about it again.
     let mut again = opened(&folder);
     assert_eq!(again.passes.len(), 1, "the project still opens whole: {}", again.status);
-    assert!(!again.status.contains("interrupted"), "a set-aside folder is not mentioned again: {}", again.status);
+    assert!(!again.status.contains("unfinished-save"), "a set-aside folder is not mentioned again: {}", again.status);
     again.shutdown();
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -378,7 +382,10 @@ fn a_pending_save_is_not_touched_while_another_app_holds_its_lock() {
         p.rgb_keyframes = Vec::new();
     }
     project::save(&folder, &stored).expect("the project is written");
-    // A real interrupted save: the swap stops at the project file, record and folder stay.
+    // A real interrupted save: a crash stopped it after its record, before anything was
+    // swapped (a save that failed while the program ran went back at once and left no
+    // record — only a crash leaves one). The staged files are those a version-2 save writes,
+    // captured from a completed save in a scratch folder.
     let project_file = folder.join("Part.scancraft");
     let new_project = {
         let mut newer = synthetic_project(1, 2, 90);
@@ -390,15 +397,17 @@ fn a_pending_save_is_not_touched_while_another_app_holds_its_lock() {
         newer.notes = "version 2".into();
         newer
     };
-    scancraft_io::fsutil::block_replacing(Some(&project_file));
-    let failed = project::save(&folder, &new_project);
-    scancraft_io::fsutil::block_replacing(None);
-    assert!(failed.is_err(), "the held project file must stop the save");
-    let save_folder = std::fs::read_dir(&folder)
+    let scratch = dir.join("scratch");
+    project::save(&scratch, &new_project).expect("the scratch save works");
+    let staged: Vec<(String, Vec<u8>)> = scancraft_io::fsutil::walk_files(&scratch)
         .unwrap()
-        .map(|e| e.unwrap().path())
-        .find(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with(".scancraft-save-")))
-        .expect("the save folder stays");
+        .into_iter()
+        .filter(|f| f.rel != ".scancraft.lock")
+        .map(|f| (f.rel, std::fs::read(&f.path).unwrap()))
+        .collect();
+    let staged_refs: Vec<(&str, &[u8])> = staged.iter().map(|(r, b)| (r.as_str(), b.as_slice())).collect();
+    let save_folder = scancraft_io::fsutil::save::interrupted_save_for_test(&folder, "Part.scancraft", &staged_refs, &[]);
+    assert!(save_folder.is_dir(), "the crashed save's folder is there");
     // Another app (this process, another lock) holds the project open.
     let held = scancraft_io::lock::LockFile::lock_project(&folder).expect("the lock is free");
     let before = snapshot_of(&folder);

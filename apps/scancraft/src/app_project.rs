@@ -278,10 +278,13 @@ impl SaveInput {
         done & scancraft_driver::recording::wait_finished(&stats, deadline.saturating_duration_since(std::time::Instant::now()))
     }
 
-    /// Writes the project, named `name`, into `dir` ([`project::save_keeping`]). Returns a note
-    /// when a late capture record could not be written or kept files were not at `previous` to
-    /// copy (the project itself is complete).
-    pub(crate) fn write(mut self, name: String, dir: &std::path::Path, previous: Option<&std::path::Path>) -> Result<Option<String>, String> {
+    /// Writes the project, named `name`, into `dir` ([`project::save_keeping`]). `raw_renames`
+    /// are the free names raw recordings took while staging (rule 8): the pass fields and capture
+    /// records are pointed at them before anything is written. Returns a note when a late capture
+    /// record could not be written or kept files were not at `previous` to copy (the project
+    /// itself is complete).
+    pub(crate) fn write(mut self, name: String, dir: &std::path::Path, previous: Option<&std::path::Path>, raw_renames: &[RawRename]) -> Result<Option<String>, String> {
+        apply_raw_renames(&mut self, raw_renames);
         let unread = std::mem::take(&mut self.unread);
         // A worker that outlasted the wait writes its pass's capture files too, maybe before this
         // save puts its own in place: those are then written again as they are now.
@@ -381,20 +384,134 @@ fn same_file_bytes(a: &std::path::Path, b: &std::path::Path) -> std::io::Result<
     }
 }
 
-/// Copies one recording through a unique, create-new partial file and puts it in place without
-/// replacing a destination. A failed copy or rename leaves its partial file: it may be the only
-/// complete copy, and a retry uses a fresh name rather than truncating this one or a user's file.
-fn copy_raw_file(src: &std::path::Path, dest: &std::path::Path) -> std::io::Result<()> {
+/// Copies one recording through a unique, create-new partial file and puts it in place (without
+/// replacing a destination, or over it when `replace` — the same recording with more data, rule
+/// 8). A copy that did not finish removes its partial again (the source stays in staging until
+/// the whole save has succeeded, so the partial is never the only copy — a full drive must not
+/// stay full of them, F6); a name that is already there is never truncated or removed.
+fn copy_raw_file(src: &std::path::Path, dest: &std::path::Path, replace: bool) -> std::io::Result<()> {
     static NEXT_PARTIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let token = scancraft_io::lock::Owner::this_process().token;
     let serial = NEXT_PARTIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let partial = dest.with_extension(format!("bin.partial-{token}-{serial}.tmp"));
-    let mut input = std::fs::File::open(src)?;
-    let mut output = std::fs::OpenOptions::new().write(true).create_new(true).open(&partial)?;
-    std::io::copy(&mut input, &mut output)?;
-    output.sync_all()?;
-    drop(output);
-    scancraft_io::fsutil::rename_noreplace(&partial, dest)
+    let mut created = false;
+    let result = (|| -> std::io::Result<()> {
+        let mut input = std::fs::File::open(src)?;
+        let mut output = std::fs::OpenOptions::new().write(true).create_new(true).open(&partial)?;
+        created = true;
+        std::io::copy(&mut input, &mut output)?;
+        output.sync_all()?;
+        drop(output);
+        if replace {
+            scancraft_io::fsutil::rename_replace(&partial, dest)
+        } else {
+            scancraft_io::fsutil::rename_noreplace(&partial, dest)
+        }
+    })();
+    if result.is_err() && created {
+        let _ = std::fs::remove_file(&partial);
+    }
+    result
+}
+
+/// Whether the shorter of two files is the byte-for-byte start of the longer: the same
+/// recording, one continued after the other was copied (rule 8). Equal lengths are not a prefix
+/// relation (that is `same_file_bytes`'s job). Compared in chunks, never whole files in memory.
+fn one_is_start_of_the_other(a: &std::path::Path, b: &std::path::Path) -> std::io::Result<bool> {
+    use std::io::Read;
+    let (la, lb) = (a.metadata()?.len(), b.metadata()?.len());
+    if la == lb {
+        return Ok(false);
+    }
+    let (short, long, mut left) = if la < lb { (a, b, la) } else { (b, a, lb) };
+    let mut fs = std::fs::File::open(short)?;
+    let mut fl = std::fs::File::open(long)?;
+    let mut buf_s = vec![0u8; 64 * 1024];
+    let mut buf_l = vec![0u8; 64 * 1024];
+    while left > 0 {
+        let chunk = left.min(buf_s.len() as u64) as usize;
+        fs.read_exact(&mut buf_s[..chunk])?;
+        fl.read_exact(&mut buf_l[..chunk])?;
+        if buf_s[..chunk] != buf_l[..chunk] {
+            return Ok(false);
+        }
+        left -= chunk as u64;
+    }
+    Ok(true)
+}
+
+/// A free name beside `dest` for a recording whose destination holds other content (rule 8):
+/// `raw.bin` becomes `raw-2.bin`, `raw-3.bin`, … (the `raw-<n>.bin` family a continued session
+/// uses), never an existing file with other content. A sibling that already holds the source's
+/// bytes (a previous save attempt's copy) is reused, so a retried save is idempotent; the bool
+/// says whether the file is already there.
+fn free_raw_name(dest: &std::path::Path, src: &std::path::Path) -> std::io::Result<(std::path::PathBuf, bool)> {
+    let stem = dest.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    let ext = dest.extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_default();
+    let size = src.metadata()?.len();
+    for n in 2..1000u32 {
+        let name = if ext.is_empty() { format!("{stem}-{n}") } else { format!("{stem}-{n}.{ext}") };
+        let candidate = dest.with_file_name(name);
+        match std::fs::symlink_metadata(&candidate) {
+            Ok(m) if m.is_file() && m.len() == size && same_file_bytes(src, &candidate)? => return Ok((candidate, true)),
+            Ok(_) => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((candidate, false)),
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, format!("no free name beside {}", dest.display())))
+}
+
+/// One raw recording that had to take a free name (rule 8): in pass `pass`, the file the save
+/// staged as `from_name` lies as `to_name`, and the capture record points at the new name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RawRename {
+    pass: u32,
+    from_name: String,
+    to_name: String,
+}
+
+/// What staging the raw recordings did: how many are in place, and which took a free name.
+#[derive(Debug, Default)]
+pub(crate) struct RawStaged {
+    staged: usize,
+    renames: Vec<RawRename>,
+}
+
+/// Judges an existing destination by rule 8 (F7) — the one judging path for both the first look
+/// and a destination that appeared during the hard link: the same bytes are already there; one
+/// file the byte-for-byte start of the other is the same recording and the longer one stays (the
+/// longer source replaces the shorter destination atomically through a partial file); other
+/// content gives the new recording a free name, copied there and recorded in `out.renames`.
+/// `Err` when the destination is not a regular file.
+fn judge_raw_dest(src: &std::path::Path, dest: &std::path::Path, m: &std::fs::Metadata, size: u64, fname: &str, pass_id: Option<u32>, out: &mut RawStaged) -> std::io::Result<()> {
+    if !m.is_file() {
+        return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, format!("{} exists and is not a file", dest.display())));
+    }
+    if m.len() == size && same_file_bytes(src, dest)? {
+        return Ok(());
+    }
+    if one_is_start_of_the_other(src, dest)? {
+        if size < m.len() {
+            // The project copy holds this recording and more (the pass continued after the
+            // copy): the longer one stays, the finish phase removes the source once its writer
+            // has ended.
+            return Ok(());
+        }
+        // The source holds the recording and more: it replaces the shorter copy, atomically
+        // through a partial file, never truncated in place.
+        copy_raw_file(src, dest, true)?;
+        return Ok(());
+    }
+    // Other content: the new recording takes a free name (rule 8).
+    let (free, already) = free_raw_name(dest, src)?;
+    if !already {
+        copy_raw_file(src, &free, false)?;
+    }
+    if let Some(id) = pass_id {
+        out.renames.push(RawRename { pass: id, from_name: fname.to_string(), to_name: free.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default() });
+    }
+    Ok(())
 }
 
 /// The source of a raw move: a regular file, not a link, and not one this process is still writing.
@@ -412,23 +529,23 @@ fn raw_source(src: &std::path::Path) -> std::io::Result<std::fs::Metadata> {
 /// First phase of moving staged recordings into `to`: hard-link each source beside its destination
 /// when the drive allows it, else copy it through a partial file. The source stays in staging until
 /// [`finish_raw_move`] after the whole project save has succeeded, so a failed Save As still has
-/// every original. An existing destination is accepted only beside byte-identical contents; other
-/// content is never replaced. Every file is tried; the first error is returned after all of them.
-fn stage_raw_files(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<usize> {
-    let mut staged = 0;
+/// every original. An existing destination is never a reason to refuse the save (rule 8, F7): the
+/// same bytes are already there; one file the byte-for-byte start of the other is the same
+/// recording and the longer one stays (the longer source replaces the shorter destination
+/// atomically); other content gives the new recording a free name, which the capture record is
+/// pointed at ([`apply_raw_renames`]). Every file is tried; the first error is returned after all.
+fn stage_raw_files(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<RawStaged> {
+    let mut out = RawStaged::default();
     let mut failed: Option<std::io::Error> = None;
     for (src, _) in crate::app::try_raw_files_in(from)? {
         let (Some(pass), Some(fname)) = (src.parent().and_then(|p| p.file_name()), src.file_name()) else { continue };
-        let dest = to.join(pass).join(fname);
+        let fname = fname.to_string_lossy().into_owned();
+        let pass_id = pass.to_string_lossy().strip_prefix("pass-").and_then(|n| n.parse::<u32>().ok());
+        let dest = to.join(pass).join(&fname);
         let result = (|| -> std::io::Result<()> {
             let size = raw_source(&src)?.len();
             match std::fs::symlink_metadata(&dest) {
-                Ok(m) => {
-                    if m.is_file() && m.len() == size && same_file_bytes(&src, &dest)? {
-                        return Ok(());
-                    }
-                    return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, format!("{} exists with other content", dest.display())));
-                }
+                Ok(m) => return judge_raw_dest(&src, &dest, &m, size, &fname, pass_id, &mut out),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => return Err(e),
             }
@@ -436,19 +553,17 @@ fn stage_raw_files(from: &std::path::Path, to: &std::path::Path) -> std::io::Res
             match std::fs::hard_link(&src, &dest) {
                 Ok(()) => return Ok(()),
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    // A destination appeared after the check above: never replace it.
+                    // A destination appeared after the check above: judge it by the same rules.
                     let m = std::fs::symlink_metadata(&dest)?;
-                    if m.is_file() && m.len() == size && same_file_bytes(&src, &dest)? {
-                        return Ok(());
-                    }
-                    return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, format!("{} appeared with other content", dest.display())));
+                    return judge_raw_dest(&src, &dest, &m, size, &fname, pass_id, &mut out);
                 }
                 Err(_) => {}
             }
-            copy_raw_file(&src, &dest)
+            copy_raw_file(&src, &dest, false)?;
+            Ok(())
         })();
         match result {
-            Ok(()) => staged += 1,
+            Ok(_) => out.staged += 1,
             Err(e) => {
                 log::warn!("raw recording {} not staged in {}: {e}", src.display(), dest.display());
                 failed.get_or_insert(e);
@@ -457,23 +572,35 @@ fn stage_raw_files(from: &std::path::Path, to: &std::path::Path) -> std::io::Res
     }
     match failed {
         Some(e) => Err(e),
-        None => Ok(staged),
+        None => Ok(out),
     }
 }
 
-/// Last phase of the raw move, after the project save succeeded: every destination must still be a
-/// regular file with exactly the source's bytes. The driver removes the source only if its recorder
-/// has finished; an active or changed file stays in staging and the next save tries again.
-fn finish_raw_move(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<usize> {
+/// Last phase of the raw move, after the project save succeeded: every destination must still hold
+/// the source's bytes — exactly, or more of the same recording (the destination grew after the
+/// copy; the source is its byte-for-byte start, so removing it loses nothing, rule 8). Sources
+/// that took a free name are found under their new name (`renames`). The driver removes the source
+/// only if its recorder has finished; an active or changed file stays in staging and the next save
+/// tries again.
+fn finish_raw_move(from: &std::path::Path, to: &std::path::Path, renames: &[RawRename]) -> std::io::Result<usize> {
     let mut moved = 0;
     let mut failed: Option<std::io::Error> = None;
     for (src, _) in crate::app::try_raw_files_in(from)? {
         let (Some(pass), Some(fname)) = (src.parent().and_then(|p| p.file_name()), src.file_name()) else { continue };
-        let dest = to.join(pass).join(fname);
+        let fname = fname.to_string_lossy().into_owned();
+        let renamed = renames.iter().find(|r| {
+            Some(r.pass) == pass.to_string_lossy().strip_prefix("pass-").and_then(|n| n.parse::<u32>().ok()) && r.from_name == fname
+        });
+        let dest = match renamed {
+            Some(r) => to.join(pass).join(&r.to_name),
+            None => to.join(pass).join(&fname),
+        };
         let result = (|| -> std::io::Result<()> {
             let size = raw_source(&src)?.len();
             let meta = std::fs::symlink_metadata(&dest)?;
-            if !meta.is_file() || meta.len() != size || !same_file_bytes(&src, &dest)? {
+            let exact = meta.is_file() && meta.len() == size && same_file_bytes(&src, &dest)?;
+            let contains = !exact && meta.is_file() && meta.len() > size && one_is_start_of_the_other(&src, &dest)?;
+            if !exact && !contains {
                 return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, format!("{} no longer has the staged bytes", dest.display())));
             }
             if !scancraft_driver::recording::remove_recording_if_finished(&src)? {
@@ -498,19 +625,51 @@ fn finish_raw_move(from: &std::path::Path, to: &std::path::Path) -> std::io::Res
 /// A complete raw move for focused tests. The app splits these two phases around its project write.
 #[cfg(test)]
 fn move_raw_files(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<usize> {
-    stage_raw_files(from, to)?;
-    finish_raw_move(from, to)
+    let staged = stage_raw_files(from, to)?;
+    finish_raw_move(from, to, &staged.renames)
+}
+
+/// Points the save at the free names raw recordings took (rule 8): the pass's `raw_recording`
+/// field and its capture record name the file the save actually wrote, so the project file and
+/// capture.json (both written by the save itself) point at it.
+fn apply_raw_renames(input: &mut SaveInput, renames: &[RawRename]) {
+    for r in renames {
+        for p in &mut input.passes {
+            if p.0 == r.pass {
+                apply_raw_rename_to_meta(&mut p.4, r);
+            }
+        }
+    }
+}
+
+/// Points one pass's fields at the free name its recording took (rule 8).
+fn apply_raw_rename_to_meta(meta: &mut project::PassMeta, r: &RawRename) {
+    let old_rel = format!("{}/{}", scancraft_io::project::pass_dir(r.pass), r.from_name);
+    if meta.raw_recording.as_deref() == Some(old_rel.as_str()) {
+        meta.raw_recording = Some(format!("{}/{}", scancraft_io::project::pass_dir(r.pass), r.to_name));
+    }
+    if let Some(capture) = &meta.capture {
+        if let Ok(mut log) = capture.lock() {
+            if log.record.raw_main.as_deref() == Some(r.from_name.as_str()) {
+                log.record.raw_main = Some(r.to_name.clone());
+            }
+            if log.record.raw_rgb.as_deref() == Some(r.from_name.as_str()) {
+                log.record.raw_rgb = Some(r.to_name.clone());
+            }
+        }
+    }
 }
 
 /// Stages every retained raw recording before the project file is written. Unlike the finish
 /// phase after a successful save, an error here aborts the save: publishing without a scan's raw
-/// recording would leave a persistent mixed project.
-fn require_raw_staged(staging: Option<&std::path::Path>, to: &std::path::Path) -> Result<(), String> {
-    let Some(staging) = staging else { return Ok(()) };
-    stage_raw_files(staging, to).map_err(|e| {
+/// recording would leave a persistent mixed project. Returns the free names recordings took
+/// (rule 8), which [`apply_raw_renames`] points the save at before the project is written.
+fn require_raw_staged(staging: Option<&std::path::Path>, to: &std::path::Path) -> Result<Vec<RawRename>, String> {
+    let Some(staging) = staging else { return Ok(Vec::new()) };
+    let staged = stage_raw_files(staging, to).map_err(|e| {
         format!("the raw recordings in {} could not be staged in {} ({e}); nothing was published — the originals stay in staging", staging.display(), to.display())
     })?;
-    Ok(())
+    Ok(staged.renames)
 }
 
 /// What a save says about moving the staged raw recordings: nothing when they moved, else why
@@ -783,14 +942,24 @@ fn leftover_what(l: &workdir::Leftover, now: Option<BundleNow>, short: bool) -> 
 }
 
 /// Opens the leftover working folder `dir` as a recovered copy (its bundle's folder is gone or
-/// cannot be reached, `now`): nothing is locked or written there, and Save asks for a new place.
-/// Refused for a folder another running ScanCraft uses and for one that holds no project.
+/// cannot be reached, `now`): nothing is locked there, and Save asks for a new place. Refused for
+/// a folder another running ScanCraft uses. A folder that holds data of an interrupted save is
+/// settled first (its owner is dead — checked above — and no lock can be taken beside a gone
+/// bundle): the save is finished or put back before anything is read, and such a folder is never
+/// called discardable (F3).
 fn recover_as_copy(dir: &std::path::Path, state: &workdir::WorkState, now: BundleNow) -> JobResult {
     use scancraft_io::lock::Liveness;
     if !state.owner.is_this_process() && state.owner.liveness() != Liveness::Dead {
         return JobResult::Failed(format!("Could not recover {}: another ScanCraft uses it", dir.display()));
     }
-    if state.closing || !state.complete {
+    let had_save_data = workdir::holds_save_data(dir);
+    if had_save_data {
+        match recover_save(dir) {
+            Ok(_) => {}
+            Err(e) => return JobResult::Failed(e),
+        }
+    }
+    if !had_save_data && (state.closing || !state.complete) {
         return JobResult::Failed(format!("Could not recover {}: it holds no changes; discard it", dir.display()));
     }
     match read_opened(dir) {
@@ -805,7 +974,15 @@ fn recover_as_copy(dir: &std::path::Path, state: &workdir::WorkState, now: Bundl
             });
             JobResult::Opened(Box::new(opened))
         }
-        Err(e) => JobResult::Failed(format!("Could not recover {}: {e}", dir.display())),
+        Err(e) => {
+            if had_save_data {
+                // The interrupted save left no readable project (it was put back before anything
+                // was replaced): the folder is kept, not called discardable.
+                JobResult::Failed(format!("Could not recover {}: {e}; the folder is kept — check it before deleting it", dir.display()))
+            } else {
+                JobResult::Failed(format!("Could not recover {}: {e}", dir.display()))
+            }
+        }
     }
 }
 
@@ -2449,8 +2626,8 @@ impl ScanCraftApp {
                         // An interrupted save is settled first (the working folder is this tab's
                         // own): a recorded swap is finished, anything else is set aside.
                         let recovery = recover_save(&dir)?;
-                        require_raw_staged(staging.as_deref(), &dir)?;
-                        let write_note = join_notice(recovery, input.write(name.clone(), &dir, None)?);
+                        let renames = require_raw_staged(staging.as_deref(), &dir)?;
+                        let write_note = join_notice(recovery, input.write(name.clone(), &dir, None, &renames)?);
                         let mut work = work.lock().map_err(|_| "the working folder is unavailable".to_string())?;
                         // Save keeps everything the bundle holds (the working folder, its only
                         // other copy, goes when the tab closes) and adds what the settings ask
@@ -2466,7 +2643,7 @@ impl ScanCraftApp {
                             work.save_as(&target, &contents)
                         };
                         let report = report.map_err(|e| e.to_string())?;
-                        let finished = staging.as_deref().and_then(|st| staging_note(st, finish_raw_move(st, &dir)));
+                        let finished = staging.as_deref().and_then(|st| staging_note(st, finish_raw_move(st, &dir, &renames)));
                         Ok((report, join_notes([write_note, finished])))
                     })();
                     match saved {
@@ -2492,8 +2669,8 @@ impl ScanCraftApp {
                     let saved = (|| {
                         // Stage the recordings before the project file, which is renamed last.
                         // Their staging originals stay until the bundle itself has been written.
-                        require_raw_staged(staging.as_deref(), work.dir())?;
-                        let write_note = input.write(name.clone(), work.dir(), old_dir.as_deref())?;
+                        let renames = require_raw_staged(staging.as_deref(), work.dir())?;
+                        let write_note = input.write(name.clone(), work.dir(), old_dir.as_deref(), &renames)?;
                         // From now on the folder holds the project (for a new one, its only copy
                         // on disk): a crash while the bundle is written leaves it recoverable.
                         work.project_written().map_err(|e| e.to_string())?;
@@ -2529,7 +2706,7 @@ impl ScanCraftApp {
                         let report = work.save(&contents).map_err(|e| e.to_string())?;
                         // Only a complete bundle lets the staging originals go. If this finish
                         // fails, JobResult::Saved keeps the staging folder and says to save again.
-                        let finished = staging.as_deref().and_then(|st| staging_note(st, finish_raw_move(st, work.dir())));
+                        let finished = staging.as_deref().and_then(|st| staging_note(st, finish_raw_move(st, work.dir(), &renames)));
                         Ok((report, join_notes([note, finished])))
                     })();
                     match saved {
@@ -2671,13 +2848,16 @@ impl ScanCraftApp {
                 // Recorded before the project had a folder: staged BEFORE the project file, so
                 // that file is still renamed last. A stop or a failed write leaves every original
                 // in staging; the next save, including Save As elsewhere, can stage it again.
-                if let Err(e) = require_raw_staged(staging.as_deref(), &target) {
-                    workdir::remove_copies(&copied);
-                    return Err(e);
-                }
-                let write_note = join_notice(recovery, input.write(name.clone(), &target, old_dir.as_deref()).inspect_err(|_| workdir::remove_copies(&copied))?);
+                let renames = match require_raw_staged(staging.as_deref(), &target) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        workdir::remove_copies(&copied);
+                        return Err(e);
+                    }
+                };
+                let write_note = join_notice(recovery, input.write(name.clone(), &target, old_dir.as_deref(), &renames).inspect_err(|_| workdir::remove_copies(&copied))?);
                 // The project is complete only now: identical destinations let the sources go.
-                let finished = staging.as_deref().and_then(|st| staging_note(st, finish_raw_move(st, &target)));
+                let finished = staging.as_deref().and_then(|st| staging_note(st, finish_raw_move(st, &target, &renames)));
                 Ok::<_, String>(join_notes([note, write_note, finished]))
             })();
             match saved {
@@ -3463,10 +3643,28 @@ impl ScanCraftApp {
             self.say(Tone::Error, e.to_string());
             return;
         }
-        self.spawn_undoable(&format!("Adding {label}"), &format!("Add Project {label}"), move || match crate::imports::read_project(&dir) {
-            Ok((name, passes)) if passes.is_empty() => JobResult::Failed(format!("{name} holds no passes")),
-            Ok((name, passes)) => JobResult::AddedProject { name, passes },
-            Err(e) => JobResult::Failed(e),
+        self.spawn_undoable(&format!("Adding {label}"), &format!("Add Project {label}"), move || {
+            // Like Open (F13): an interrupted save is settled under the project's lock before
+            // anything is read, so a partly swapped folder is never imported as a mix. A folder
+            // another program is saving refuses with one plain sentence; one open in another tab
+            // of this app is read as it is (that tab settles under its own lock before writing).
+            let lock = match scancraft_io::lock::LockFile::lock_project(&dir) {
+                Ok(l) => Some(l),
+                Err(scancraft_io::IoError::Locked { owner: Some(o), .. }) if o.is_this_process() => None,
+                Err(e) => return JobResult::Failed(format!("Could not add the project: {e}")),
+            };
+            if lock.is_some() {
+                if let Err(e) = recover_save(&dir) {
+                    return JobResult::Failed(e);
+                }
+            }
+            let read = crate::imports::read_project(&dir);
+            drop(lock);
+            match read {
+                Ok((name, passes)) if passes.is_empty() => JobResult::Failed(format!("{name} holds no passes")),
+                Ok((name, passes)) => JobResult::AddedProject { name, passes },
+                Err(e) => JobResult::Failed(e),
+            }
         });
     }
 
@@ -3623,7 +3821,7 @@ impl ScanCraftApp {
 
 #[cfg(test)]
 mod note_tests {
-    use super::{copy_raw_file, finish_raw_move, join_notes, move_raw_files, read_only_fingerprint, stage_raw_files};
+    use super::{apply_raw_rename_to_meta, copy_raw_file, finish_raw_move, join_notes, move_raw_files, read_only_fingerprint, stage_raw_files, RawRename};
 
     #[test]
     fn a_save_shows_all_its_notes() {
@@ -3631,8 +3829,12 @@ mod note_tests {
         assert_eq!(join_notes([Some(" · a".into()), None, Some(" · b".into())]).as_deref(), Some(" · a · b"));
     }
 
+    /// Rule 8 (F7): a raw move never refuses over an existing destination and never deletes the
+    /// only copy of a recording. Other content is never replaced — the recording takes a free
+    /// name; one file the byte-for-byte start of the other is the same recording and the longer
+    /// one stays; the source goes only when the destination verifiably holds all its bytes.
     #[test]
-    fn a_raw_move_deletes_a_source_only_when_the_destination_has_the_same_bytes() {
+    fn a_raw_move_judges_an_existing_destination_by_rule_8_and_never_loses_the_only_copy() {
         let root = std::env::temp_dir().join(format!("scancraft-raw-move-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let from = root.join("from");
@@ -3641,19 +3843,43 @@ mod note_tests {
         std::fs::create_dir_all(to.join("pass-1")).unwrap();
         let src = from.join("pass-1/raw.bin");
         let dest = to.join("pass-1/raw.bin");
+        // Other content at the destination (even of the same length): never replaced, never a
+        // refusal — the recording takes a free name, and the source stays until the finish.
         std::fs::write(&src, b"good").unwrap();
         std::fs::write(&dest, b"evil").unwrap();
-        assert!(move_raw_files(&from, &to).is_err(), "equal length is not equal content");
-        assert_eq!(std::fs::read(&src).unwrap(), b"good", "the only good source stays");
-        assert_eq!(std::fs::read(&dest).unwrap(), b"evil", "the different destination stays");
-        std::fs::write(&dest, b"").unwrap();
-        assert!(move_raw_files(&from, &to).is_err(), "even an empty differing destination is not removed");
-        assert_eq!(std::fs::read(&src).unwrap(), b"good");
-        assert_eq!(std::fs::read(&dest).unwrap(), b"");
+        let staged = stage_raw_files(&from, &to).unwrap();
+        assert_eq!(
+            staged.renames,
+            vec![RawRename { pass: 1, from_name: "raw.bin".into(), to_name: "raw-2.bin".into() }],
+            "{staged:?}"
+        );
+        assert_eq!(std::fs::read(&dest).unwrap(), b"evil", "the other content is never replaced");
+        assert_eq!(std::fs::read(to.join("pass-1/raw-2.bin")).unwrap(), b"good");
+        assert!(src.exists(), "the only copy stays until the finish proves the copy");
+        finish_raw_move(&from, &to, &staged.renames).unwrap();
+        assert!(!src.exists(), "the proven copy lets the source go");
+        assert_eq!(std::fs::read(&dest).unwrap(), b"evil", "the other content is still untouched");
+        // The destination is the start of the source (a copy that stopped part-way): the same
+        // recording — the longer source replaces it atomically, no free name.
+        std::fs::write(&src, b"good").unwrap();
+        std::fs::write(&dest, b"go").unwrap();
+        let staged = stage_raw_files(&from, &to).unwrap();
+        assert!(staged.renames.is_empty(), "{staged:?}");
+        assert_eq!(std::fs::read(&dest).unwrap(), b"good", "the longer one stays");
+        // The source is the start of the destination (the project copy grew after the copy): the
+        // longer destination stays, and the finish may remove the source — the destination holds
+        // all of its bytes.
+        std::fs::write(&src, b"go").unwrap();
         std::fs::write(&dest, b"good").unwrap();
+        let staged = stage_raw_files(&from, &to).unwrap();
+        assert!(staged.renames.is_empty(), "{staged:?}");
+        assert_eq!(std::fs::read(&dest).unwrap(), b"good");
+        finish_raw_move(&from, &to, &staged.renames).unwrap();
+        assert!(!src.exists(), "the destination holds all of the source's bytes");
+        // An identical copy: already moved, the source goes.
+        std::fs::write(&src, b"good").unwrap();
         assert_eq!(move_raw_files(&from, &to).unwrap(), 1, "an identical copy was already moved");
         assert!(!src.exists(), "only the proven second copy is removed");
-        assert_eq!(std::fs::read(&dest).unwrap(), b"good");
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -3668,7 +3894,7 @@ mod note_tests {
         std::fs::write(&src, b"the recording").unwrap();
         let user_partial = dest.with_extension("bin.partial.tmp");
         std::fs::write(&user_partial, b"the user's file").unwrap();
-        copy_raw_file(&src, &dest).unwrap();
+        copy_raw_file(&src, &dest, false).unwrap();
         assert_eq!(std::fs::read(&dest).unwrap(), b"the recording");
         assert_eq!(std::fs::read(&src).unwrap(), b"the recording", "the move removes the source only after the copy");
         assert_eq!(std::fs::read(&user_partial).unwrap(), b"the user's file");
@@ -3717,10 +3943,110 @@ mod note_tests {
         // staging folder and must still have the original.
         stage_raw_files(&staging, &first).unwrap();
         assert_eq!(std::fs::read(staging.join("pass-1/raw.bin")).unwrap(), b"the only recording");
-        stage_raw_files(&staging, &second).unwrap();
-        finish_raw_move(&staging, &second).unwrap();
+        let staged = stage_raw_files(&staging, &second).unwrap();
+        finish_raw_move(&staging, &second, &staged.renames).unwrap();
         assert_eq!(std::fs::read(second.join("pass-1/raw.bin")).unwrap(), b"the only recording");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// F6: a copy that did not finish removes its partial — a full drive must not stay full of
+    /// them, and the source stays in staging.
+    #[test]
+    fn a_raw_copy_that_fails_removes_its_partial_and_keeps_the_source() {
+        let dir = std::env::temp_dir().join(format!("scancraft-raw-partial-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("moved")).unwrap();
+        let src = dir.join("raw.bin");
+        let dest = dir.join("moved/raw.bin");
+        std::fs::write(&src, b"the recording").unwrap();
+        // The destination exists: the copy runs, the no-replace rename fails, the partial goes.
+        std::fs::write(&dest, b"other content").unwrap();
+        assert!(copy_raw_file(&src, &dest, false).is_err());
+        assert_eq!(std::fs::read(&dest).unwrap(), b"other content", "the destination is never replaced");
+        assert_eq!(std::fs::read(&src).unwrap(), b"the recording", "the source stays");
+        let partials: Vec<_> = std::fs::read_dir(dir.join("moved")).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n.contains("partial")).collect();
+        assert!(partials.is_empty(), "no partial left: {partials:?}");
+        // A read error mid-copy (a directory as the source) also leaves no partial.
+        let src2 = dir.join("moved/raw2.bin");
+        assert!(copy_raw_file(&dir.join("moved"), &src2, false).is_err());
+        let partials: Vec<_> = std::fs::read_dir(dir.join("moved")).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n.contains("partial")).collect();
+        assert!(partials.is_empty(), "no partial left after the read error: {partials:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// F7 / rule 8: an existing destination is never a reason to refuse the save — the same
+    /// bytes are already there, one file the start of the other is the same recording (the
+    /// longer one stays), and other content gives the new recording a free name that the
+    /// capture record is pointed at.
+    #[test]
+    fn an_existing_raw_destination_is_judged_by_rule_8_not_refused() {
+        let root = std::env::temp_dir().join(format!("scancraft-raw-rule8-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let staging = root.join("staging");
+        let project = root.join("project");
+        std::fs::create_dir_all(staging.join("pass-1")).unwrap();
+        std::fs::create_dir_all(project.join("pass-1")).unwrap();
+        let src = staging.join("pass-1/raw.bin");
+        let dest = project.join("pass-1/raw.bin");
+
+        // The same bytes: already there, nothing written, no rename.
+        std::fs::write(&src, b"abcdef").unwrap();
+        std::fs::write(&dest, b"abcdef").unwrap();
+        let staged = stage_raw_files(&staging, &project).unwrap();
+        assert!(staged.renames.is_empty(), "{staged:?}");
+        assert_eq!(std::fs::read(&dest).unwrap(), b"abcdef");
+
+        // The destination is the start of the source (the pass continued after the copy): the
+        // longer source replaces the shorter destination, atomically.
+        std::fs::write(&src, b"abcdefgh").unwrap();
+        let staged = stage_raw_files(&staging, &project).unwrap();
+        assert!(staged.renames.is_empty(), "{staged:?}");
+        assert_eq!(std::fs::read(&dest).unwrap(), b"abcdefgh", "the longer one stays");
+
+        // The source is the start of the destination (the project copy grew): the longer
+        // destination stays, the source is not copied over it.
+        std::fs::write(&src, b"abc").unwrap();
+        std::fs::write(&dest, b"abcdefgh").unwrap();
+        let staged = stage_raw_files(&staging, &project).unwrap();
+        assert!(staged.renames.is_empty(), "{staged:?}");
+        assert_eq!(std::fs::read(&dest).unwrap(), b"abcdefgh", "the longer one stays");
+        // …and the finish phase may remove the source: the destination holds all of its bytes.
+        finish_raw_move(&staging, &project, &staged.renames).unwrap();
+        assert!(!src.exists(), "the contained source is removed");
+        std::fs::write(&src, b"abc").unwrap();
+
+        // Other content: the new recording takes a free name, and the rename is reported.
+        std::fs::write(&src, b"XYZ").unwrap();
+        std::fs::write(&dest, b"abcdefgh").unwrap();
+        let staged = stage_raw_files(&staging, &project).unwrap();
+        assert_eq!(staged.renames, vec![RawRename { pass: 1, from_name: "raw.bin".into(), to_name: "raw-2.bin".into() }], "{staged:?}");
+        assert_eq!(std::fs::read(project.join("pass-1/raw-2.bin")).unwrap(), b"XYZ");
+        assert_eq!(std::fs::read(&dest).unwrap(), b"abcdefgh", "the other content is never replaced");
+        // A retried save reuses the name a previous attempt gave the recording (idempotent).
+        let again = stage_raw_files(&staging, &project).unwrap();
+        assert_eq!(again.renames, staged.renames, "{again:?}");
+        assert!(!project.join("pass-1/raw-3.bin").exists(), "no second copy");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Rule 8, the capture record: the pass's fields point at the free name the recording took.
+    #[test]
+    fn a_raw_rename_points_the_pass_and_its_capture_record_at_the_new_name() {
+        let mut meta = crate::project::PassMeta::new(scancraft_driver::ScanConfig::default(), None, crate::project::PassStart::Moved);
+        meta.raw_recording = Some("pass-1/raw.bin".to_string());
+        let capture: crate::capture::SharedCapture = std::sync::Arc::new(std::sync::Mutex::new(crate::capture::CaptureLog::default()));
+        {
+            let mut log = capture.lock().unwrap();
+            log.record.raw_main = Some("raw.bin".to_string());
+            log.record.raw_rgb = Some("raw_rgb.bin".to_string());
+        }
+        meta.capture = Some(capture.clone());
+        let rename = RawRename { pass: 1, from_name: "raw.bin".into(), to_name: "raw-2.bin".into() };
+        apply_raw_rename_to_meta(&mut meta, &rename);
+        assert_eq!(meta.raw_recording.as_deref(), Some("pass-1/raw-2.bin"));
+        let log = capture.lock().unwrap();
+        assert_eq!(log.record.raw_main.as_deref(), Some("raw-2.bin"));
+        assert_eq!(log.record.raw_rgb.as_deref(), Some("raw_rgb.bin"), "the other stream is untouched");
     }
 
     #[test]
