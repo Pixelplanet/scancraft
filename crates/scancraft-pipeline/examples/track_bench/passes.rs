@@ -356,6 +356,8 @@ impl SavedPass {
                 turntable: self.motion.is_turntable(),
                 shape: self.motion.shape(),
                 cells: &self.cells,
+                // No live run behind these stored frames: no per-frame fit diagnostics.
+                diagnostics: Vec::new(),
                 times_ms: Vec::new(),
                 fusion_wait_ms: 0.0,
             })
