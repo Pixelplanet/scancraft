@@ -21,6 +21,7 @@ use scancraft_core::{ColorCamera, ColorFrame, DepthMap, Transform};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// Where a colour keyframe is anchored ([`ColorTrackerConfig::anchor`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -412,6 +413,8 @@ pub struct ColorTracker {
     /// Consecutive frames without a colour pose.
     failures: usize,
     pub last_stats: ColorTrackStats,
+    /// Number of stored JPEGs actually decoded for a disk handover (bounded-restore diagnostic).
+    stored_builds: AtomicUsize,
     /// What accept() did with every frame so far (S0 diagnostics).
     counters: ColorTrackCounters,
     /// What accept() did with the last frame it was given the final pose of (S0 diagnostics).
@@ -476,7 +479,9 @@ fn spatial_support(points: &[Vec2]) -> bool {
 /// changed camera, calibration or picture size hands over nothing.
 #[derive(Debug, Clone)]
 pub struct StoredColourKeyframe {
-    pub jpeg: Vec<u8>,
+    /// Shared with the project's RGB keyframe; restoring tracking views must not duplicate every
+    /// JPEG before the bounded newest set is known.
+    pub jpeg: Arc<Vec<u8>>,
     pub sensor_pose: Transform,
     pub points: Vec<(Vec2, Vec3)>,
     pub camera: ColorCamera,
@@ -492,7 +497,7 @@ impl StoredColourKeyframe {
     /// no tracking points and hand over nothing; no geometry is invented from the merged cloud.
     pub fn from_rgb(kf: &RgbKeyframe) -> Option<Self> {
         (!kf.tracking_points.is_empty()).then(|| Self {
-            jpeg: kf.jpeg.as_ref().clone(),
+            jpeg: kf.jpeg.clone(),
             sensor_pose: kf.sensor_pose,
             points: kf.tracking_points.clone(),
             camera: kf.camera.as_ref().clone(),
@@ -522,6 +527,7 @@ impl ColorTracker {
             proposal: None,
             failures: 0,
             last_stats: ColorTrackStats::default(),
+            stored_builds: AtomicUsize::new(0),
             counters: ColorTrackCounters::default(),
             last_accept: AcceptEvent { kind: AcceptKind::NoPending, dev_deg: f32::NAN, dev_mm: f32::NAN },
         }
@@ -599,6 +605,11 @@ impl ColorTracker {
         }
     }
 
+    /// Stored pictures decoded so far, for the bounded disk-restore regression and diagnostics.
+    pub fn stored_builds(&self) -> usize {
+        self.stored_builds.load(Ordering::Relaxed)
+    }
+
     /// Builds a tracking keyframe from a stored colour picture and its own feature-point pairs
     /// (a pass opened from disk, review finding 7). The stored camera, calibration and picture
     /// size must equal the incoming `camera` (already scaled to its picture), and the decoded
@@ -614,6 +625,7 @@ impl ColorTracker {
         if img.width != stored.width || img.height != stored.height {
             return None;
         }
+        self.stored_builds.fetch_add(1, Ordering::Relaxed);
         let gray = downsample2(&to_gray(&img));
         let features = detect(&gray, &self.config.features);
         // A feature's point: the stored frame's nearest point in the picture (half-resolution
@@ -1732,7 +1744,7 @@ mod tests {
             let mut tracker = ColorTracker::new(config.clone());
             tracker.estimate(&color, Some(&depth), &Transform::default());
             let stored = StoredColourKeyframe {
-                jpeg: crate::keyframe::encode_rgb_jpeg(&color.image).expect("JPEG").as_ref().clone(),
+                jpeg: crate::keyframe::encode_rgb_jpeg(&color.image).expect("JPEG"),
                 sensor_pose: Transform::default(),
                 points: tracker.tracking_points(),
                 camera: color.camera.as_ref().expect("calibrated").as_ref().clone(),
@@ -1757,7 +1769,7 @@ mod tests {
 
         let tiny = scancraft_core::RgbImage { width: 4, height: 4, channels: 3, data: vec![0; 4 * 4 * 3] };
         let stored = StoredColourKeyframe {
-            jpeg: crate::keyframe::encode_rgb_jpeg(&tiny).unwrap().as_ref().clone(),
+            jpeg: crate::keyframe::encode_rgb_jpeg(&tiny).unwrap(),
             sensor_pose: Transform::default(),
             points: Vec::new(),
             camera: cam.as_ref().clone(),

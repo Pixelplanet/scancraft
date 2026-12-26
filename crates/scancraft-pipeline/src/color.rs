@@ -249,16 +249,41 @@ impl PoseEstimator for ColorPoseEstimator {
         if !self.pending_stored.is_empty() {
             let pending = std::mem::take(&mut self.pending_stored);
             let min = self.tracker.config.min_inliers;
-            let built: Vec<_> = pending
-                .iter()
-                .filter_map(|k| camera.as_ref().and_then(|cam| self.tracker.keyframe_from_stored(k, cam, min)))
-                .collect();
-            let refused = pending.len() - built.len();
+            // Repeat evidence is session-wide refusal state, not a property of only the views
+            // that fit in the bounded restore. Reduce it before older pictures are deferred.
+            let repeat_mm = pending.iter().filter_map(|k| k.repeat_mm).reduce(f32::min);
+            // Newest first, and stop after the tracker's bounded set is full. In particular, do
+            // not decode hundreds of older JPEGs only to have restore_keyframes trim them away.
+            // Invalid newer entries are skipped; older entries can still supply a valid view.
+            let mut built = Vec::with_capacity(self.tracker.config.max_keyframes);
+            let mut refused = 0usize;
+            for k in pending.iter().rev() {
+                if built.len() >= self.tracker.config.max_keyframes {
+                    break;
+                }
+                if let Some(kf) = camera.as_ref().and_then(|cam| self.tracker.keyframe_from_stored(k, cam, min)) {
+                    built.push(kf);
+                } else {
+                    refused += 1;
+                }
+            }
+            let deferred = pending.len().saturating_sub(built.len() + refused);
+            built.reverse();
             if !built.is_empty() {
                 self.tracker.restore_keyframes(built);
             }
-            if refused > 0 {
-                log::info!("colour keyframes from disk not taken over: {refused} of {} entries had a different camera, calibration, picture size or too few features", pending.len());
+            if repeat_mm.is_some() {
+                // An empty restore combines the mark by minimum and cannot erase stronger
+                // evidence already restored from the typed session.
+                self.tracker.restore_session(scancraft_color::ColourSessionData {
+                    keyframes: Vec::new(),
+                    repeat_seen: repeat_mm,
+                    camera: None,
+                    locating: None,
+                });
+            }
+            if refused > 0 || deferred > 0 {
+                log::info!("colour keyframes from disk not taken over: {refused} invalid and {deferred} older than the bounded newest set, of {} entries", pending.len());
             }
         }
         let depth = geometry.depth.as_ref().or(frame.depth.as_ref());
@@ -558,7 +583,7 @@ mod tests {
             let mut est = boot();
             let keyframes = est.tracker.keyframe_count();
             est.set_stored_colour_keyframes(vec![scancraft_color::StoredColourKeyframe {
-                jpeg: Vec::new(),
+                jpeg: std::sync::Arc::new(Vec::new()),
                 sensor_pose: Transform::default(),
                 points: Vec::new(),
                 camera: camera.clone(),
@@ -696,7 +721,7 @@ mod tests {
         let color = frame.color.as_ref().expect("the mock frame has a colour picture");
         let camera = color.camera.as_ref().expect("the mock colour picture is calibrated").as_ref().clone();
         let (w, h) = (color.image.width, color.image.height);
-        let jpeg = scancraft_color::keyframe::encode_rgb_jpeg(&color.image).expect("the picture encodes as JPEG").as_ref().clone();
+        let jpeg = scancraft_color::keyframe::encode_rgb_jpeg(&color.image).expect("the picture encodes as JPEG");
         // Every full-resolution pixel a feature can land on has a stored point within 1.5 px
         // (a 2 px grid), so feature detection, not the point supply, decides the outcome.
         let mut points = Vec::new();
@@ -756,5 +781,44 @@ mod tests {
                 "changed_first={changed_first}: only the entry whose camera and size match may be taken over"
             );
         }
+
+        // Review finding 6: a long manifest must not decode every JPEG before the tracker trims
+        // its ten views. Empty pairs and min_inliers=0 isolate the restore loop from feature
+        // detection; the JPEG Arc is shared by all 500 entries.
+        let entry = scancraft_color::StoredColourKeyframe {
+            jpeg: jpeg.clone(),
+            sensor_pose: Transform::default(),
+            points: Vec::new(),
+            camera: camera.clone(),
+            width: w,
+            height: h,
+            repeat_mm: None,
+        };
+        let many: Vec<_> = (0..500)
+            .map(|i| scancraft_color::StoredColourKeyframe {
+                repeat_mm: (i == 0).then_some(7.5),
+                ..entry.clone()
+            })
+            .collect();
+        assert_eq!(std::sync::Arc::strong_count(&many[0].jpeg), 502, "entries must share the project's JPEG buffer (the original, the template and 500 entries)");
+        // Newest entries that cannot be tracking references are skipped, not allowed to displace
+        // the newest valid views or to cause grey-view construction. Camera/size refusal happens
+        // before decoding; a corrupt JPEG never reaches feature detection.
+        let wrong_camera = scancraft_color::StoredColourKeyframe { camera: changed.clone(), ..entry.clone() };
+        let corrupt = scancraft_color::StoredColourKeyframe { jpeg: std::sync::Arc::new(vec![0; 32]), ..entry.clone() };
+        let invalid: Vec<_> = (0..25).map(|_| wrong_camera.clone()).chain((0..25).map(|_| corrupt.clone())).collect();
+        let mut est = ColorPoseEstimator::new(150.0, 600.0);
+        est.tracker.config.min_inliers = 0;
+        est.cg_config.min_inliers = 0;
+        est.legacy_config.min_inliers = 0;
+        est.set_stored_colour_keyframes(many.into_iter().chain(invalid).collect());
+        est.estimate(&frame, &geometry, &Transform::default());
+        assert_eq!(est.tracker.stored_builds(), 10, "the restore decoded older or invalid JPEGs before trimming");
+        assert_eq!(est.tracker.keyframe_count(), 10, "the bounded newest valid views were not retained");
+        assert_eq!(
+            est.tracker.repeat_mm(),
+            Some(7.5),
+            "deferred pictures must not take their repeat evidence with them"
+        );
     }
 }
