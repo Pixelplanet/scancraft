@@ -449,6 +449,9 @@ pub trait PoseEstimator: Send {
     /// Before [`observe`](Self::observe): whether the joint colour + geometry fit's evidence
     /// decided this frame's pose (`None`: the joint fit was not armed).
     fn set_joint_decided(&mut self, _decided: Option<bool>) {}
+    /// Whether the joint fit disproved the provisional repeat mark (review point 4, run 3); the
+    /// estimator stops exporting it. Default: ignored.
+    fn set_joint_repeat_provisional_cleared(&mut self, _cleared: bool) {}
     /// Markers found in the frame last passed to `estimate`: centre in the rectified left image
     /// and depth (empty for estimators without markers).
     fn marker_hints(&self) -> Vec<scancraft_laser::MarkerHint> {
@@ -990,12 +993,14 @@ impl PassPipeline {
             session.locating = tracker.export_joint_locating();
             if !session.keyframes.is_empty()
                 || session.repeat_seen.is_some()
+                || session.repeat_provisional.is_some()
                 || session.locating.is_some()
             {
                 // The last frame may have learned the mark while lost, after the last RGB
                 // keyframe was exported. Keep it on the pass tracker for the project save too;
                 // the typed payload still crosses to the next live session unchanged.
                 tracker.restore_joint_repeat_mark(session.repeat_seen);
+                tracker.restore_joint_repeat_provisional_mark(session.repeat_provisional);
                 tracker.stash_session_payload(session);
             }
         }
@@ -1014,11 +1019,13 @@ impl PassPipeline {
             return false;
         };
         let repeat_mm = session.repeat_seen;
+        let repeat_provisional = session.repeat_provisional;
         tracker.restore_joint_locating(session.locating.take());
         p.restore_colour_session(session);
         // Protect a depth-only first frame too. This mark only refuses an ambiguous pose; no
         // lead, motion, axis or rate history crosses with it.
         tracker.restore_joint_repeat_mark(repeat_mm);
+        tracker.restore_joint_repeat_provisional_mark(repeat_provisional);
         true
     }
 
@@ -1031,8 +1038,10 @@ impl PassPipeline {
     pub fn restore_stored_colour_keyframes(&mut self, tracker: &mut scancraft_slam::Tracker, keyframes: Vec<scancraft_color::RgbKeyframe>) -> bool {
         let repeat_mm = keyframes.iter().filter_map(|kf| kf.repeat_mm).reduce(f32::min);
         // Safety evidence is not geometry: keep it even when no entry has tracking pairs or
-        // this pipeline has no pose estimator. It can only refuse an ambiguous pose.
-        tracker.restore_joint_repeat_mark(repeat_mm);
+        // this pipeline has no pose estimator. It can only refuse an ambiguous pose. Stored
+        // keyframe marks are self-test evidence, so they restore as PROVISIONAL (clearable by
+        // independent unique measurements, review point 4 run 3), not as durable marks.
+        tracker.restore_joint_repeat_provisional_mark(repeat_mm);
         let stored: Vec<_> = keyframes.iter().filter_map(scancraft_color::StoredColourKeyframe::from_rgb).collect();
         if stored.is_empty() {
             return false;
@@ -1390,6 +1399,7 @@ impl PassPipeline {
                 p.observe_recovery(frame, &status);
             } else {
                 p.set_joint_decided(tracker.last_fit().verdict.filter(|_| joint_now).map(|v| v == JointVerdict::Decided));
+                p.set_joint_repeat_provisional_cleared(joint_now && tracker.joint_repeat_provisional_cleared());
                 p.observe(frame, &status);
             }
         }
@@ -2173,6 +2183,7 @@ mod tests {
                 scancraft_color::ColourSessionData {
                     keyframes: Vec::new(),
                     repeat_seen: Some(20.0),
+                    repeat_provisional: None,
                     camera: None,
                     locating: None,
                 }

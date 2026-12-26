@@ -317,6 +317,10 @@ pub struct TrackKeyframeData {
 pub struct ColourSessionData {
     pub keyframes: Vec<TrackKeyframeData>,
     pub repeat_seen: Option<f32>,
+    /// Provisional (keyframe self-test) repeat evidence, kept apart from the durable one-frame
+    /// mark so a continued pass can disprove a false self-test mark (review point 4, run 3).
+    /// Old sessions without the field restore no provisional mark.
+    pub repeat_provisional: Option<f32>,
     /// The calibrated camera and picture size the references were measured with. The estimator
     /// checks this against the first new colour picture before restoring any reference.
     pub camera: Option<ColorCamera>,
@@ -330,11 +334,13 @@ pub const STORED_COLOUR_KEYFRAME_LIMIT: usize = 10;
 
 fn bounded_session(mut data: ColourSessionData) -> ColourSessionData {
     // Repeat evidence is session-wide safety state, not something to lose with an old picture.
-    data.repeat_seen = data
+    // Keyframe self-test marks are PROVISIONAL evidence: they merge into the provisional mark,
+    // never into the durable one-frame mark (review point 4, run 3).
+    data.repeat_provisional = data
         .keyframes
         .iter()
         .filter_map(|k| k.repeat_mm)
-        .chain(data.repeat_seen)
+        .chain(data.repeat_provisional)
         .reduce(f32::min);
     if data.keyframes.len() > STORED_COLOUR_KEYFRAME_LIMIT {
         data.keyframes = data
@@ -405,8 +411,16 @@ pub struct ColorTracker {
     bridge: Option<TrackKeyframe>,
     /// See [`set_led`](Self::set_led).
     led: Option<Transform>,
-    /// See [`two_places`](Self::two_places); for the rest of the pass.
+    /// See [`two_places`](Self::two_places); for the rest of the pass. DURABLE evidence: the
+    /// one-frame two-place test is direct proof, never disproved by later frames.
     repeat_seen: Option<f32>,
+    /// PROVISIONAL session evidence: keyframe self-test marks, live ([`Self::store_spaced`]) or
+    /// promoted when references are restored ([`Self::restore_keyframes`]). One picture's
+    /// evidence only; independent unique measurements can disprove it (review point 4, run 3).
+    repeat_provisional: Option<f32>,
+    /// The provisional mark was disproved by independent unique measurements (review point 4,
+    /// run 3): it is no longer set, exported, restored or derived from keyframes this session.
+    repeat_provisional_disproved: bool,
     pending: Option<Observation>,
     /// Whether the pending frame's pose came from colour (only those may become keyframes).
     proposal: Option<Transform>,
@@ -523,6 +537,8 @@ impl ColorTracker {
             bridge: None,
             led: None,
             repeat_seen: None,
+            repeat_provisional: None,
+            repeat_provisional_disproved: false,
             pending: None,
             proposal: None,
             failures: 0,
@@ -548,6 +564,7 @@ impl ColorTracker {
         ColourSessionData {
             keyframes: self.export_keyframes(),
             repeat_seen: self.repeat_seen,
+            repeat_provisional: if self.repeat_provisional_disproved { None } else { self.repeat_provisional },
             camera: self.session_camera.clone(),
             locating: None,
         }
@@ -561,11 +578,15 @@ impl ColorTracker {
         let ColourSessionData {
             keyframes,
             repeat_seen,
+            repeat_provisional,
             camera,
             locating: _,
         } = data;
         if let Some(mm) = repeat_seen {
             self.repeat_seen = Some(self.repeat_seen.map_or(mm, |old: f32| old.min(mm)));
+        }
+        if let Some(mm) = repeat_provisional.filter(|_| !self.repeat_provisional_disproved) {
+            self.repeat_provisional = Some(self.repeat_provisional.map_or(mm, |old: f32| old.min(mm)));
         }
         if camera.is_some() {
             self.session_camera = camera;
@@ -585,7 +606,7 @@ impl ColorTracker {
     pub fn export_keyframes(&self) -> Vec<TrackKeyframeData> {
         self.keyframes
             .iter()
-            .map(|k| TrackKeyframeData { pose: k.pose, features: k.features.clone(), world: k.world.clone(), image: k.image.clone(), repeat_mm: k.repeat_mm })
+            .map(|k| TrackKeyframeData { pose: k.pose, features: k.features.clone(), world: k.world.clone(), image: k.image.clone(), repeat_mm: if self.repeat_provisional_disproved { None } else { k.repeat_mm } })
             .collect()
     }
 
@@ -596,9 +617,12 @@ impl ColorTracker {
         let skip = data.len().saturating_sub(self.config.max_keyframes);
         for d in data.into_iter().skip(skip) {
             // The self-test was evidence inside the keyframe's own ONE frame, live or rebuilt
-            // from disk; restoring it must not lose that mark (review findings 1-2 and 7).
-            if let Some(mm) = d.repeat_mm {
-                self.repeat_seen = Some(self.repeat_seen.map_or(mm, |old: f32| old.min(mm)));
+            // from disk; restoring it must not lose that mark (review findings 1-2 and 7). It is
+            // PROVISIONAL evidence (review point 4, run 3): unlike the one-frame two-place test
+            // it can be disproved by independent unique measurements, so it never merges into
+            // the durable `repeat_seen`.
+            if let Some(mm) = d.repeat_mm.filter(|_| !self.repeat_provisional_disproved) {
+                self.repeat_provisional = Some(self.repeat_provisional.map_or(mm, |old: f32| old.min(mm)));
             }
             self.keyframes.push_back(TrackKeyframe { id: self.next_keyframe_id, pose: d.pose, features: d.features, world: d.world, image: d.image, repeat_mm: d.repeat_mm });
             self.next_keyframe_id += 1;
@@ -683,17 +707,39 @@ impl ColorTracker {
             // range [1, 3] the joint terms apply.
             proposal_rms_px: if posed { self.last_stats.rms_px } else { 2.0 },
             repeat_mm: self.repeat_mm(),
+            repeat_durable: self.repeat_seen,
+            repeat_provisional: self.repeat_provisional_mark(),
         })
     }
 
     /// How far apart the print of the matched keyframes repeats itself, when most matches of the last
     /// frame come from such keyframes or a frame has shown it ([`Self::two_places`]). Also the mark
-    /// saved with RGB keyframes for a disk Continue.
+    /// saved with RGB keyframes for a disk Continue. The effective mark: durable and provisional
+    /// evidence combined by minimum.
     pub fn repeat_mm(&self) -> Option<f32> {
+        self.repeat_provisional_mark().into_iter().chain(self.repeat_seen).reduce(f32::min)
+    }
+
+    /// The PROVISIONAL part of [`Self::repeat_mm`]: keyframe self-test evidence only (the marks
+    /// of the keyframes most of the last frame's matches come from, and the session mark promoted
+    /// from restored references). Disprovable by independent unique measurements.
+    pub fn repeat_provisional_mark(&self) -> Option<f32> {
+        if self.repeat_provisional_disproved {
+            return None;
+        }
         let of = |c: &Corr| self.keyframes.iter().find(|k| k.id == c.keyframe).and_then(|k| k.repeat_mm);
         let mut mm: Vec<f32> = self.last_corrs.iter().filter_map(of).collect();
         mm.sort_by(f32::total_cmp);
-        mm.first().copied().filter(|_| 2 * mm.len() > self.last_corrs.len()).into_iter().chain(self.repeat_seen).reduce(f32::min)
+        mm.first().copied().filter(|_| 2 * mm.len() > self.last_corrs.len()).into_iter().chain(self.repeat_provisional).reduce(f32::min)
+    }
+
+    /// Disproves the provisional repeat mark for the rest of the session (review point 4, run 3):
+    /// the joint fit measured independent unique evidence against it. The mark stops being set,
+    /// exported, restored or derived from the keyframes' self-test marks; the durable one-frame
+    /// mark (`repeat_seen`) is untouched.
+    pub fn clear_repeat_provisional(&mut self) {
+        self.repeat_provisional_disproved = true;
+        self.repeat_provisional = None;
     }
 
     /// Where the measured motion puts the next frame, when the frames before it could not be placed. The
@@ -1258,9 +1304,12 @@ impl ColorTracker {
         // session mark here, when that evidence exists, rather than from later frames' matches
         // (which also say where a hand push or a stall led). On the 57-scene repeat regression
         // set the self-test fired only on the genuinely repeating prints; waiting for later
-        // matches left H_5 repeat=3 covered=8-9 one frame shown one repeat off.
-        if let Some(mm) = repeat_mm {
-            self.repeat_seen = Some(self.repeat_seen.map_or(mm, |old: f32| old.min(mm)));
+        // matches left H_5 repeat=3 covered=8-9 one frame shown one repeat off. Review point 4
+        // (run 3): the self-test is PROVISIONAL evidence — one picture's, disprovable by
+        // independent unique measurements — so it never merges into the durable `repeat_seen`,
+        // which only the one-frame two-place test ([`Self::two_places`]) sets.
+        if let Some(mm) = repeat_mm.filter(|_| !self.repeat_provisional_disproved) {
+            self.repeat_provisional = Some(self.repeat_provisional.map_or(mm, |old: f32| old.min(mm)));
         }
         self.keyframes.push_back(TrackKeyframe { id: self.next_keyframe_id, pose: q, features, world, image: obs.image, repeat_mm });
         self.next_keyframe_id += 1;
@@ -1332,6 +1381,8 @@ impl ColorTracker {
         self.bridge = None;
         self.led = None;
         self.repeat_seen = None;
+        self.repeat_provisional = None;
+        self.repeat_provisional_disproved = false;
     }
 }
 
@@ -1678,6 +1729,7 @@ mod tests {
         existing.restore_session(ColourSessionData {
             keyframes: Vec::new(),
             repeat_seen: Some(23.5),
+            repeat_provisional: None,
             camera: None,
             locating: None,
         });
@@ -1688,6 +1740,55 @@ mod tests {
         );
         existing.restore_session(ColourSessionData::default());
         assert_eq!(existing.repeat_seen, Some(10.0), "an empty session cannot erase the mark");
+    }
+
+    /// Review point 4 (run 3): once the joint fit disproved the provisional (self-test) mark,
+    /// the tracker stops setting, exporting, restoring and deriving it; the durable one-frame
+    /// mark is untouched.
+    #[test]
+    fn a_disproved_provisional_mark_is_not_exported_or_restored() {
+        let config = ColorTrackerConfig::colour_geometry();
+        let mut t = ColorTracker::new(config.clone());
+        t.repeat_seen = Some(30.0);
+        t.repeat_provisional = Some(24.0);
+        assert_eq!(t.repeat_mm(), Some(24.0));
+        t.clear_repeat_provisional();
+        assert_eq!(t.repeat_provisional_mark(), None);
+        assert_eq!(t.repeat_mm(), Some(30.0), "the durable mark survives the disproof");
+        // The export carries no provisional mark and strips the keyframes' self-test marks.
+        t.keyframes.push_back(TrackKeyframe {
+            id: 0,
+            pose: Transform::default(),
+            features: Vec::new(),
+            world: Vec::new(),
+            image: None,
+            repeat_mm: Some(24.0),
+        });
+        let session = t.export_session();
+        assert_eq!(session.repeat_provisional, None);
+        assert_eq!(session.repeat_seen, Some(30.0));
+        assert!(session.keyframes.iter().all(|k| k.repeat_mm.is_none()), "a disproved mark does not travel with the references");
+        // A tracker that already disproved the mark ignores it on restore, from a session or
+        // from restored references.
+        let mut u = ColorTracker::new(config);
+        u.clear_repeat_provisional();
+        u.restore_session(ColourSessionData {
+            keyframes: Vec::new(),
+            repeat_seen: None,
+            repeat_provisional: Some(24.0),
+            camera: None,
+            locating: None,
+        });
+        assert_eq!(u.repeat_provisional, None);
+        u.restore_keyframes(vec![TrackKeyframeData {
+            pose: Transform::default(),
+            features: Vec::new(),
+            world: Vec::new(),
+            image: None,
+            repeat_mm: Some(24.0),
+        }]);
+        assert_eq!(u.repeat_provisional, None);
+        assert_eq!(u.repeat_mm(), None);
     }
 
     #[test]
@@ -1704,6 +1805,7 @@ mod tests {
         let file = ColourSessionFile::new(ColourSessionData {
             keyframes,
             repeat_seen: Some(20.0),
+            repeat_provisional: None,
             camera: Some(camera().as_ref().clone()),
             locating: None,
         });
@@ -1716,10 +1818,11 @@ mod tests {
         assert_eq!(data.keyframes.first().unwrap().pose.translation.x, 490.0);
         assert_eq!(data.keyframes.last().unwrap().pose.translation.x, 499.0);
         assert_eq!(
-            data.repeat_seen,
+            data.repeat_provisional,
             Some(1.5),
             "trimming pictures must not drop their stronger repeat evidence"
         );
+        assert_eq!(data.repeat_seen, Some(20.0), "the durable mark is kept apart");
 
         let mut future = ColourSessionFile::new(ColourSessionData::default());
         future.version = ColourSessionFile::VERSION + 1;
@@ -1757,7 +1860,10 @@ mod tests {
             assert_eq!(built.repeat_mm.is_some(), want_repeat, "the self-test is recomputed, not hardcoded");
             let mut restored = ColorTracker::new(config.clone());
             restored.restore_keyframes(vec![built]);
-            assert_eq!(restored.repeat_seen.is_some(), want_repeat, "the rebuilt one-frame evidence restores the lasting mark");
+            // The rebuilt self-test is PROVISIONAL evidence (review point 4, run 3): it restores
+            // the clearable mark, never the durable one-frame mark.
+            assert_eq!(restored.repeat_provisional.is_some(), want_repeat, "the rebuilt one-frame evidence restores the provisional mark");
+            assert_eq!(restored.repeat_seen.is_none(), true, "a rebuilt self-test never becomes durable evidence");
             if !want_repeat {
                 // Evidence learned by the session's two-place test is not reproducible from the
                 // JPEG alone; the saved mark survives and is never replaced by a weaker result.

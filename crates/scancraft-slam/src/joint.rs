@@ -275,8 +275,19 @@ pub(crate) struct JointHistory {
     references: VecDeque<(Transform, DepthMap)>,
     /// The depth image of the last decided frame.
     seen: Option<DepthMap>,
-    /// The print was seen to repeat this far apart, mm ([`Tracker::learn_repeat`]).
+    /// The print was seen to repeat this far apart, mm ([`Tracker::learn_repeat`]). DURABLE
+    /// evidence only: the one-frame two-place test ([`Tracker::two_place_evidence`]) and the
+    /// colour tracker's durable mark. Never disproved.
     repeat_mm: Option<f32>,
+    /// PROVISIONAL repeat evidence: keyframe self-test marks (the colour tracker's provisional
+    /// mark). One picture's evidence; independent unique measurements can disprove a false mark
+    /// (review point 4, run 3), which clears it for the rest of the session.
+    repeat_provisional: Option<f32>,
+    /// Consecutive locating frames whose own measurements uniquely support their lock pose
+    /// while under a provisional mark (review point 4, run 3).
+    repeat_clear: u8,
+    /// The provisional mark was disproved; it stays cleared for the session.
+    repeat_provisional_cleared: bool,
     /// A pose the two-place test is asked about ([`Tracker::learn_repeat`]): the moved matches of
     /// one frame are to be tested for supporting two poses at once.
     repeat_probe: Option<Transform>,
@@ -535,6 +546,36 @@ impl Tracker {
             return None;
         };
         let pose = best.fit.geometry.pose;
+        // Review point 4 (run 3): a PROVISIONAL mark (keyframe self-test evidence) can be
+        // disproved by independent unique measurements; a DURABLE mark (one-frame two-place
+        // evidence) never is. Under a provisional-only mark every lock path below needs
+        // `told_apart`, which returns false while lost under any mark, so one false self-test
+        // mark refused every continued frame forever — measured: H_-7_260_0.2_9_-40_0.3_2
+        // +cont=50-5 lost all 16 frames after the Continue. Two consecutive lost frames whose
+        // own measurements uniquely support the best pose disprove the provisional mark for the
+        // rest of the session. UNIQUE means independent evidence pins THIS place: the surface
+        // fit holds all six directions at a good misfit — on a revolved part the spin is open
+        // and at a wrong repeat the misfit is high, so a true repeat's mark is never
+        // disproved — plus a clear colour majority no strong proposal contradicts, no
+        // refutation, and the one-frame two-place test finding no second place. The mutation
+        // waits until the verdict is computed (the closures above borrow `rows` and `self`),
+        // so the clearing takes effect from the next frame.
+        let mark_provisional = !self.joint.repeat_provisional_cleared && self.joint.repeat_mm.is_none() && self.joint.repeat_provisional.is_some();
+        let disproof = if mark_provisional {
+            let gate = cfg.support_gate_px as f32;
+            let kept = rows.support(&pose, gate).0;
+            let alone = self.majority(&pose, &rows, &cfg);
+            let surface_alone = self.joint.lost && self.surface_holds_all_six(&best.fit, &rows, &cfg);
+            let strong_n = if strong { proposal.map(|(_, n)| n) } else { None };
+            let unique = surface_alone
+                && alone
+                && strong_n.is_none_or(|n| kept as f64 >= cfg.keep_share * n as f64)
+                && !refuted(best)
+                && self.two_place_evidence(&rows, &pose, pivot).is_none();
+            Some(if unique { self.joint.repeat_clear.saturating_add(1) } else { 0 })
+        } else {
+            None
+        };
         let at = place(&pose);
         let margin = cfg.margin_matches * lambda * cfg.support_gate_px * cfg.support_gate_px;
         let support = |c: &Candidate| rows.support(&c.fit.geometry.pose, gate).0;
@@ -595,6 +636,15 @@ impl Tracker {
             (_, Some(c)) => ((JointVerdict::Followed, false), c),
             _ => ((JointVerdict::Dropped, false), best),
         };
+        if let Some(streak) = disproof {
+            if streak >= 2 {
+                self.joint.repeat_provisional_cleared = true;
+                self.joint.repeat_provisional = None;
+                self.joint.repeat_clear = 0;
+            } else {
+                self.joint.repeat_clear = streak;
+            }
+        }
         self.last_fit.joint = Some(best.fit.diag);
         self.last_fit.colour_disagreed = contradicted;
         let (best_misfit, pose) = (best.fit.misfit_mm2, best.fit.geometry.pose);
@@ -722,9 +772,13 @@ impl Tracker {
             ),
         };
         let repeat_mm = self.joint.repeat_mm;
+        let repeat_provisional = self.joint.repeat_provisional;
+        let repeat_provisional_cleared = self.joint.repeat_provisional_cleared;
         self.joint = JointHistory {
             lost: true,
             repeat_mm,
+            repeat_provisional,
+            repeat_provisional_cleared,
             support,
             background,
             misfit,
@@ -741,7 +795,9 @@ impl Tracker {
             let (support, background, misfit) = (std::mem::take(&mut self.joint.support), std::mem::take(&mut self.joint.background), std::mem::take(&mut self.joint.misfit));
             let (references, seen) = (std::mem::take(&mut self.joint.references), self.joint.seen.take());
             let repeat_mm = self.joint.repeat_mm;
-            self.joint = JointHistory { lost: true, repeat_mm, support, background, misfit, references, seen, ..JointHistory::default() };
+            let repeat_provisional = self.joint.repeat_provisional;
+            let repeat_provisional_cleared = self.joint.repeat_provisional_cleared;
+            self.joint = JointHistory { lost: true, repeat_mm, repeat_provisional, repeat_provisional_cleared, support, background, misfit, references, seen, ..JointHistory::default() };
             // The platter may have been pushed or stopped during the pause: no turning-rate
             // sample from before it may refuse (or allow) a pose in the new session.
             self.turn_history = None;
@@ -751,15 +807,38 @@ impl Tracker {
 
     /// Restores one-frame repeat evidence from the colour session. Combined by minimum: a
     /// handover can make the mark stricter, never weaker. This supplies no pose or motion.
+    /// DURABLE evidence (the one-frame two-place test): never disproved.
     pub fn restore_joint_repeat_mark(&mut self, repeat_mm: Option<f32>) {
         if let Some(mm) = repeat_mm {
             self.joint.repeat_mm = self.joint.repeat_mm.into_iter().chain(Some(mm)).reduce(f32::min);
         }
     }
 
-    /// The session's one-frame repeat evidence, for the Continue handover and diagnostics.
+    /// Restores PROVISIONAL repeat evidence (keyframe self-test marks) from the colour session
+    /// or from stored RGB keyframes. Combined by minimum like the durable mark, but clearable:
+    /// independent unique measurements can disprove a false self-test mark (review point 4,
+    /// run 3). Ignored once the provisional mark was disproved.
+    pub fn restore_joint_repeat_provisional_mark(&mut self, repeat_mm: Option<f32>) {
+        if self.joint.repeat_provisional_cleared {
+            return;
+        }
+        if let Some(mm) = repeat_mm {
+            self.joint.repeat_provisional = self.joint.repeat_provisional.into_iter().chain(Some(mm)).reduce(f32::min);
+        }
+    }
+
+    /// The session's effective repeat mark (durable and, unless disproved, provisional), for
+    /// the Continue handover and diagnostics.
     pub fn joint_repeat_mark(&self) -> Option<f32> {
-        self.joint.repeat_mm
+        let provisional = if self.joint.repeat_provisional_cleared { None } else { self.joint.repeat_provisional };
+        self.joint.repeat_mm.into_iter().chain(provisional).reduce(f32::min)
+    }
+
+    /// Whether the provisional repeat mark was disproved by independent unique measurements
+    /// (review point 4, run 3). The pipeline hands this to the colour tracker so it stops
+    /// exporting the disproved mark.
+    pub fn joint_repeat_provisional_cleared(&self) -> bool {
+        self.joint.repeat_provisional_cleared
     }
 
     /// For tests: the next joint fit starts at this pose and nowhere else (the truth, to tell a
@@ -798,6 +877,33 @@ impl Tracker {
         // so only the six-directions part can be checked (the re-location that found this pose
         // already compared it against independent starts).
         let surface_alone = self.joint.lost && self.surface_holds_all_six(&fit, &rows, &cfg);
+        // Review point 4 (run 3): a PROVISIONAL mark (keyframe self-test evidence) can be
+        // disproved by independent unique measurements; a DURABLE mark (one-frame two-place
+        // evidence) never is. Under a provisional-only mark both lock paths below used to
+        // require a prior decided pose that locating itself cannot produce (`told_apart` returns
+        // false while lost under any mark), so one false self-test mark refused every continued
+        // frame forever — measured: H_-7_260_0.2_9_-40_0.3_2+cont=50-5 lost all 16 frames after
+        // the Continue. Two consecutive lost frames whose own measurements uniquely support
+        // their pose disprove the provisional mark for the rest of the session. UNIQUE means
+        // independent evidence pins THIS place: the surface fit holds all six directions at a
+        // good misfit (`surface_alone`) — on a revolved part the spin is open and at a wrong
+        // repeat the misfit is high, so a true repeat's mark is never disproved — plus a clear
+        // colour majority no strong proposal contradicts, no refutation, and the one-frame
+        // two-place test finding no second place.
+        if !self.joint.repeat_provisional_cleared && self.joint.repeat_mm.is_none() && self.joint.repeat_provisional.is_some() {
+            let unique = surface_alone
+                && alone
+                && strong.is_none_or(|n| kept as f64 >= cfg.keep_share * n as f64)
+                && !self.refuted(pose, rows.obs.iter().any(|o| o.is_still()), all.as_ref(), turned.as_ref(), pivot)
+                && self.two_place_evidence(&rows, pose, pivot).is_none();
+            self.joint.repeat_clear = if unique { self.joint.repeat_clear.saturating_add(1) } else { 0 };
+            if self.joint.repeat_clear >= 2 {
+                self.joint.repeat_provisional_cleared = true;
+                self.joint.repeat_provisional = None;
+                rows.repeat_provisional = None;
+                rows.repeat_mm = rows.repeat_durable.into_iter().chain(self.joint.repeat_mm).reduce(f32::min);
+            }
+        }
         // While locating (Continue Pass, build point 4 of the colour-s2 frame-time brief) the
         // history before is cleared, so `judge` has no led pose to check against: the lock is
         // confirmed by the frame's own evidence instead — a clear majority of the moved matches
@@ -1285,15 +1391,39 @@ impl Tracker {
     /// with the drop off they fuse 0 wrong, identical to before point 2. Once set, the mark
     /// stays for the session; losing frames is the smaller harm.
     fn update_repeat_mark(&mut self, rows: &mut ColourConstraints, pivot: Vec3) {
-        // The colour tracker's restored/one-frame mark is session evidence too. Merge it into
-        // the slam history so a later depth-only frame cannot lose the protection.
-        self.restore_joint_repeat_mark(rows.repeat_mm);
+        // Durable evidence — the colour tracker's one-frame mark and this frame's own two-place
+        // test — merges into the permanent session mark, so a later depth-only frame cannot
+        // lose the protection. PROVISIONAL evidence (keyframe self-tests) merges into the
+        // clearable provisional mark instead (review point 4, run 3: a false self-test mark
+        // must not refuse a continued pass forever).
+        self.restore_joint_repeat_mark(rows.repeat_durable);
+        if !self.joint.repeat_provisional_cleared {
+            // A row that carries only the combined mark (older callers, tests) has no split
+            // fields: its mark is one frame's export, and only the one-frame tests are durable
+            // by construction, so it is treated as provisional evidence.
+            let incoming = if rows.repeat_durable.is_none() && rows.repeat_provisional.is_none() { rows.repeat_mm } else { rows.repeat_provisional };
+            if let Some(mm) = incoming {
+                self.joint.repeat_provisional = Some(self.joint.repeat_provisional.map_or(mm, |old: f32| old.min(mm)));
+            }
+        }
         if let Some(probe) = self.joint.repeat_probe.take() {
             if let Some(mm) = self.two_place_evidence(rows, &probe, pivot) {
                 self.restore_joint_repeat_mark(Some(mm));
             }
         }
-        rows.repeat_mm = rows.repeat_mm.into_iter().chain(self.joint.repeat_mm).reduce(f32::min);
+        // The effective mark this frame's judging sees. Once the provisional mark was
+        // disproved, the colour tracker's combined export is no longer consulted: only durable
+        // evidence counts.
+        rows.repeat_mm = if self.joint.repeat_provisional_cleared {
+            rows.repeat_durable.into_iter().chain(self.joint.repeat_mm).reduce(f32::min)
+        } else {
+            rows.repeat_mm
+                .into_iter()
+                .chain(rows.repeat_durable)
+                .chain(self.joint.repeat_mm)
+                .chain(self.joint.repeat_provisional)
+                .reduce(f32::min)
+        };
     }
 
     /// How fast the object last moved, degrees and mm a millisecond.
@@ -2194,15 +2324,54 @@ mod tests {
     fn an_incoming_colour_repeat_mark_becomes_session_evidence() {
         let mut t = tracker();
         let mut rows = ColourConstraints::none();
-        rows.repeat_mm = Some(20.0);
+        // Durable one-frame evidence merges into the permanent session mark.
+        rows.repeat_durable = Some(20.0);
         t.update_repeat_mark(&mut rows, Vec3::ZERO);
         assert_eq!(t.joint.repeat_mm, Some(20.0));
         assert_eq!(rows.repeat_mm, Some(20.0));
         // A second, larger measurement never loosens the existing mark.
-        rows.repeat_mm = Some(30.0);
+        rows.repeat_durable = Some(30.0);
         t.update_repeat_mark(&mut rows, Vec3::ZERO);
         assert_eq!(t.joint.repeat_mm, Some(20.0));
         assert_eq!(rows.repeat_mm, Some(20.0));
+        // Provisional self-test evidence merges into the clearable mark instead (review point 4,
+        // run 3): the effective mark sees it, the durable one does not.
+        let mut t2 = tracker();
+        let mut rows2 = ColourConstraints::none();
+        rows2.repeat_provisional = Some(12.0);
+        t2.update_repeat_mark(&mut rows2, Vec3::ZERO);
+        assert_eq!(t2.joint.repeat_mm, None);
+        assert_eq!(t2.joint.repeat_provisional, Some(12.0));
+        assert_eq!(t2.joint_repeat_mark(), Some(12.0));
+        assert_eq!(rows2.repeat_mm, Some(12.0));
+    }
+
+    /// Review point 4 (run 3): the provisional mark is clearable session state, the durable one
+    /// is not. Once the joint fit disproved the provisional mark, no handover — live Continue or
+    /// a pass opened from disk — may import it again, and a Continue keeps the cleared state.
+    #[test]
+    fn a_disproved_provisional_mark_stays_cleared_and_never_returns() {
+        let mut t = tracker();
+        t.restore_joint_repeat_provisional_mark(Some(24.0));
+        assert_eq!(t.joint_repeat_mark(), Some(24.0));
+        assert_eq!(t.joint.repeat_mm, None, "provisional evidence is not durable");
+        // A durable mark is independent of the disproof.
+        t.restore_joint_repeat_mark(Some(30.0));
+        // The disproof the joint fit measures (two unique frames) sets the cleared flag.
+        t.joint.repeat_provisional_cleared = true;
+        t.joint.repeat_provisional = None;
+        assert!(t.joint_repeat_provisional_cleared());
+        assert_eq!(t.joint_repeat_mark(), Some(30.0), "only the durable mark remains");
+        // A later handover cannot re-import the disproved provisional mark.
+        t.restore_joint_repeat_provisional_mark(Some(24.0));
+        assert_eq!(t.joint.repeat_provisional, None);
+        assert_eq!(t.joint_repeat_mark(), Some(30.0));
+        // A Continue (history cleared for locating) keeps the cleared state.
+        t.clear_joint_history();
+        assert!(t.joint_repeat_provisional_cleared());
+        t.restore_joint_repeat_provisional_mark(Some(24.0));
+        assert_eq!(t.joint.repeat_provisional, None);
+        assert_eq!(t.joint_repeat_mark(), Some(30.0));
     }
 
     /// Brief point 1b: the limits of the axis check come from the measured scatter of the

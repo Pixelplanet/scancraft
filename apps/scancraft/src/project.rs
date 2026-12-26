@@ -2498,6 +2498,7 @@ mod tests {
                 repeat_mm: Some(12.5),
             }],
             repeat_seen: Some(12.5),
+            repeat_provisional: None,
             camera: Some(cam.as_ref().clone()),
             locating: None,
         };

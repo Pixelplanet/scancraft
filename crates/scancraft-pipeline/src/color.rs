@@ -237,6 +237,7 @@ impl PoseEstimator for ColorPoseEstimator {
                     .restore_session(scancraft_color::ColourSessionData {
                         keyframes: Vec::new(),
                         repeat_seen: session.repeat_seen,
+                        repeat_provisional: session.repeat_provisional,
                         camera: None,
                         locating: None,
                     });
@@ -274,10 +275,12 @@ impl PoseEstimator for ColorPoseEstimator {
             }
             if repeat_mm.is_some() {
                 // An empty restore combines the mark by minimum and cannot erase stronger
-                // evidence already restored from the typed session.
+                // evidence already restored from the typed session. Stored keyframe marks are
+                // self-test evidence: PROVISIONAL (clearable), not the durable one-frame mark.
                 self.tracker.restore_session(scancraft_color::ColourSessionData {
                     keyframes: Vec::new(),
-                    repeat_seen: repeat_mm,
+                    repeat_seen: None,
+                    repeat_provisional: repeat_mm,
                     camera: None,
                     locating: None,
                 });
@@ -394,6 +397,12 @@ impl PoseEstimator for ColorPoseEstimator {
 
     fn set_joint_decided(&mut self, decided: Option<bool>) {
         self.joint_decided = decided;
+    }
+
+    fn set_joint_repeat_provisional_cleared(&mut self, cleared: bool) {
+        if cleared {
+            self.tracker.clear_repeat_provisional();
+        }
     }
 
     fn set_joint_export_with_volume(&mut self, on: bool) {
@@ -655,6 +664,7 @@ mod tests {
         let session = |camera| scancraft_color::ColourSessionData {
             keyframes: vec![reference.clone()],
             repeat_seen: Some(12.0),
+            repeat_provisional: None,
             camera: Some(camera),
             locating: None,
         };

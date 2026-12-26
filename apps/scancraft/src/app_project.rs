@@ -2783,6 +2783,7 @@ mod tests {
             .stash_session_payload(scancraft_color::ColourSessionData {
                 keyframes: Vec::new(),
                 repeat_seen: Some(30.0),
+                repeat_provisional: None,
                 camera: None,
                 locating: None,
             });

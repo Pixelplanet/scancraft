@@ -5546,7 +5546,7 @@ mod joint_s4_tests {
     }
 
     fn constraints(cam: &ColorCamera, obs: Vec<ColourObservation>, proposal: Option<Transform>, support: usize, rms_px: f32) -> ColourConstraints {
-        ColourConstraints { obs, camera: cam.clone(), proposal, moving: None, proposal_support: support, proposal_rms_px: rms_px, repeat_mm: None }
+        ColourConstraints { obs, camera: cam.clone(), proposal, moving: None, proposal_support: support, proposal_rms_px: rms_px, repeat_mm: None, repeat_durable: None, repeat_provisional: None }
     }
 
     /// A tracker that has seen frame 0 (the unspun cylinder) and holds its model.

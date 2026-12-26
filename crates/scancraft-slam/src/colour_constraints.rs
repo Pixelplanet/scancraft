@@ -61,7 +61,17 @@ pub struct ColourConstraints {
     /// without a proposal, where no RMS exists.
     pub proposal_rms_px: f32,
     /// The print repeats itself this far apart, mm: the matches fit one pose per repeat alike.
+    /// The effective mark: the minimum of the durable and the provisional evidence.
     pub repeat_mm: Option<f32>,
+    /// Durable repeat evidence: the one-frame two-place test (the colour tracker's `two_places`,
+    /// the slam tracker's `two_place_evidence`) — the moved matches of ONE frame support two
+    /// poses. Never disproved by later frames.
+    pub repeat_durable: Option<f32>,
+    /// Provisional repeat evidence: a keyframe's own self-test (the colour tracker's
+    /// `repeat_distance`). Evidence inside one picture only; independent unique measurements can
+    /// disprove it (review point 4, run 3: a false self-test mark must not refuse a continued
+    /// pass forever).
+    pub repeat_provisional: Option<f32>,
 }
 
 impl ColourConstraints {
@@ -69,7 +79,7 @@ impl ColourConstraints {
     pub fn none() -> Self {
         let k = scancraft_core::PinholeIntrinsics { fx: 1.0, fy: 1.0, cx: 0.0, cy: 0.0 };
         let camera = ColorCamera { width: 1, height: 1, intrinsics: k, distortion: [0.0; 5], rotation: glam::Mat3::IDENTITY, translation: Vec3::ZERO };
-        Self { obs: Vec::new(), camera, proposal: None, moving: None, proposal_support: 0, proposal_rms_px: 2.0, repeat_mm: None }
+        Self { obs: Vec::new(), camera, proposal: None, moving: None, proposal_support: 0, proposal_rms_px: 2.0, repeat_mm: None, repeat_durable: None, repeat_provisional: None }
     }
 
     /// The reprojection residual of one observation under `pose` (world <- sensor), in pixels of
