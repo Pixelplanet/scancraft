@@ -103,6 +103,8 @@ struct Tweak {
     /// The first this many frames of the pass come without a colour picture (the scanner's
     /// colour stream starts late).
     first_no_colour: u64,
+    /// From this 1-based pass frame on, RGB stays present but loses its camera calibration.
+    uncalibrated_from: Option<u64>,
     /// Stop and Continue at this frame (1-based within the pass) after this many seconds of pause:
     /// the tracker locates itself in the model it holds, as `replay.rs` does for a continued session.
     cont: Option<(u64, u64)>,
@@ -499,6 +501,11 @@ fn run_scene_from(spec: &SceneSpec, options: &PipelineOptions, at_truth: bool) -
             }
         }
         let mut frame = frames.frame_shifted(render_index(i), i);
+        if spec.tweak.uncalibrated_from.is_some_and(|from| i - spec.tweak.first >= from) {
+            if let Some(colour) = frame.color.as_mut() {
+                colour.camera = None;
+            }
+        }
         if cont_pause_ms > 0 {
             frame.timestamp_ms += cont_pause_ms;
             if let Some(c) = frame.color.as_mut() {
@@ -2253,6 +2260,22 @@ fn cg_probe() {
             oe.median_mm, oe.p90_mm, oe.max_mm, oe.max_step_mm, run.metrics.turn_ratio, run.metrics.median_register_ms
         );
     }
+}
+
+/// Review point 3: RGB without calibration is no colour picture. From frame 10 of this scene
+/// only the calibration is removed; the old estimator re-exported frame 9's 120 matches and
+/// fused frame 10 4.60 degrees wrong. Removing RGB altogether exported zero rows and fused none
+/// wrong, so uncalibrated RGB must behave exactly like absent RGB.
+#[test]
+fn review_uncalibrated_colour_is_absent() {
+    let mut spec = scene_named("H_6_230_0.3_9_0_0.3_0", Some(15));
+    spec.tweak.uncalibrated_from = Some(10);
+    spec.joint.fit_weight = 3.0;
+    let run = run_scene(&spec, &joint());
+    let v = verdicts(&run);
+    println!("REVIEW_P3 frames={} lost={} fused={} fused_wrong={} tracked_wrong={} worst={:.2}mm/{:.2}deg", run.recs.len(), v.lost, v.fused, v.fused_wrong, v.tracked_wrong, v.worst_fused_mm, v.worst_fused_deg);
+    assert_eq!(v.fused_wrong, 0, "stale calibrated matches were used for uncalibrated RGB");
+    assert_eq!(v.tracked_wrong, 0, "uncalibrated RGB produced a wrong tracked pose");
 }
 
 // ---------------------------------------------------------------------------

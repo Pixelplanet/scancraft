@@ -683,14 +683,14 @@ impl ColorTracker {
         out
     }
 
-    fn observe(&self, color: &ColorFrame, camera: &ColorCamera, depth: Option<&DepthMap>, cropped: bool) -> Observation {
+    fn observe(&self, color: &ColorFrame, camera: &ColorCamera, depth: Option<&DepthMap>, cropped: bool, previous_inliers: usize) -> Observation {
         let gray = downsample2(&to_gray(&color.image));
         // Cropping removes background queries. Seek more distinct features
         // on the remaining surface without lowering the vote floor.
         let mut detector = self.config.features.clone();
         if cropped {
             detector.max_features = detector.max_features.saturating_mul(2);
-            if self.last_stats.inliers < self.config.keyframe_min_inliers && !self.keyframes.is_empty() {
+            if previous_inliers < self.config.keyframe_min_inliers && !self.keyframes.is_empty() {
                 detector.fast_threshold = (detector.fast_threshold / 2).max(1);
             }
         }
@@ -755,14 +755,20 @@ impl ColorTracker {
 
     /// With a cropped capture volume, a query without depth may belong to the desk.
     pub fn estimate_masked(&mut self, color: &ColorFrame, depth: Option<&DepthMap>, predicted: &Transform, require_depth: bool) -> Option<Transform> {
-        self.last_tracking_points.clear();
-        let camera = color.camera.as_deref()?;
+        // Review finding 3: no output of an earlier picture may survive into this frame. Keep the
+        // previous inlier count only for observe's established cropped-detector adjustment.
+        let previous_inliers = self.last_stats.inliers;
+        self.clear_frame();
+        let Some(camera) = color.camera.as_deref() else {
+            self.abort_frame();
+            return None;
+        };
         let camera = if (camera.width, camera.height) == (color.image.width, color.image.height) {
             camera.clone()
         } else {
             camera.scaled(color.image.width, color.image.height)
         };
-        let obs = self.observe(color, &camera, depth, require_depth);
+        let obs = self.observe(color, &camera, depth, require_depth, previous_inliers);
         self.last_tracking_points = obs.pixels.iter().zip(&obs.points).filter_map(|(px, point)| point.map(|point| (*px, point))).collect();
         let mut stats = ColorTrackStats {
             features: obs.features.len(),
@@ -1196,6 +1202,27 @@ impl ColorTracker {
                 s_deg >= deg || s_mm >= mm
             })
         })
+    }
+
+    /// Clears every output and pending observation of the previous frame. Keyframes, the durable
+    /// repeat evidence, failure streak and cumulative counters are session state and stay.
+    pub fn clear_frame(&mut self) {
+        self.last_corrs.clear();
+        self.last_camera = None;
+        self.last_tracking_points.clear();
+        self.moving = None;
+        self.pending = None;
+        self.proposal = None;
+        self.last_stats = ColorTrackStats::default();
+        self.last_accept = AcceptEvent::default();
+    }
+
+    /// Aborts the current frame before a calibrated estimate exists. Guidance meant for this
+    /// frame is consumed too; the keyframe map and the cross-gap bridge remain session state.
+    pub fn abort_frame(&mut self) {
+        self.clear_frame();
+        self.foreseen = None;
+        self.led = None;
     }
 
     /// Drops the frame of the last estimate (it was not accepted).

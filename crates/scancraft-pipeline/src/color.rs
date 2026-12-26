@@ -197,11 +197,18 @@ impl PoseEstimator for ColorPoseEstimator {
     fn estimate(&mut self, frame: &SensorFrame, geometry: &FrameGeometry, last_pose: &Transform) -> Option<PoseHint> {
         self.last_record = None;
         self.last_constraints = None;
+        self.joint_decided = None;
+        self.stats.last_inliers = 0;
         // Review finding F4: the colour-geometry switches act on NoSupport passes only. The
         // volume is set before every estimate (lib.rs), so this picks the config for this frame:
         // cropped/supported passes run the legacy config exactly (bit-identical to before S1).
         self.tracker.config = if self.volume.is_some() { self.legacy_config.clone() } else { self.cg_config.clone() };
-        let color = frame.color.as_ref()?;
+        // Review finding 3: an RGB picture without calibration is absent, not a reason to reuse
+        // the previous frame's matches. Return before stored keyframes are drained as well.
+        let Some(color) = frame.color.as_ref().filter(|colour| colour.camera.is_some()) else {
+            self.tracker.abort_frame();
+            return None;
+        };
         // Review finding 7 (brief point 5): stored keyframes from a pass opened from disk are
         // built into tracking keyframes at the first colour picture whose camera and picture
         // size still match theirs; a changed camera, calibration or picture size hands over
@@ -296,7 +303,7 @@ impl PoseEstimator for ColorPoseEstimator {
                 if let Some(r) = self.last_record.as_mut() {
                     r.withheld = true;
                 }
-                self.tracker.reject();
+                self.tracker.abort_frame();
                 self.last_constraints = None;
                 return None;
             }
@@ -491,6 +498,84 @@ mod tests {
         // Far translation.
         let far = Transform::from_rotation_translation(Quat::from_rotation_z(2.0f32.to_radians()), Vec3::new(200.0, 0.0, 0.0));
         assert!(!turntable_colour_gate(&far, &predicted, &last, &region(), false));
+    }
+
+    /// Review finding 3: absent and uncalibrated RGB both invalidate every per-frame colour
+    /// output before returning. In particular, neither may re-export the previous picture's
+    /// matches or consume the stored-keyframe handover meant for a later calibrated picture.
+    #[test]
+    fn absent_or_uncalibrated_rgb_clears_all_per_frame_state() {
+        use scancraft_driver::mock::{MockDevice, MockMotion};
+        use scancraft_driver::{ScanConfig, TrackingMode};
+
+        let config = ScanConfig { tracking: TrackingMode::Color, ..ScanConfig::default() };
+        let frame = MockDevice::scan_frame(&config, &MockMotion::default(), 10);
+        let geometry = FrameGeometry::default();
+        let camera = frame.color.as_ref().unwrap().camera.as_ref().unwrap().as_ref().clone();
+        let (width, height) = (frame.color.as_ref().unwrap().image.width, frame.color.as_ref().unwrap().image.height);
+        let boot = || {
+            let mut est = ColorPoseEstimator::new(150.0, 600.0);
+            est.set_joint_export(true);
+            est.estimate(&frame, &geometry, &Transform::default());
+            est.tracker.accept(&Transform::default());
+            assert_eq!(est.tracker.keyframe_count(), 1, "the mock picture bootstraps one keyframe");
+            est.estimate(&frame, &geometry, &Transform::default());
+            assert!(est.last_constraints.is_some(), "the second calibrated picture exports fresh matches");
+            assert!(!est.tracker.tracking_points().is_empty());
+            est
+        };
+
+        for uncalibrated in [false, true] {
+            let mut est = boot();
+            let keyframes = est.tracker.keyframe_count();
+            est.set_stored_colour_keyframes(vec![scancraft_color::StoredColourKeyframe {
+                jpeg: Vec::new(),
+                sensor_pose: Transform::default(),
+                points: Vec::new(),
+                camera: camera.clone(),
+                width,
+                height,
+                repeat_mm: None,
+            }]);
+            est.set_joint_decided(Some(true));
+            let mut bad = frame.clone();
+            if uncalibrated {
+                bad.color.as_mut().unwrap().camera = None;
+            } else {
+                bad.color = None;
+            }
+            assert!(est.estimate(&bad, &geometry, &Transform::default()).is_none());
+            assert!(est.last_record.is_none());
+            assert!(est.last_constraints.is_none(), "uncalibrated={uncalibrated}: stale pipeline rows survived");
+            assert!(est.tracker.last_constraints().is_none(), "uncalibrated={uncalibrated}: stale tracker rows survived");
+            assert!(est.tracker.tracking_points().is_empty());
+            assert_eq!(est.stats.last_inliers, 0);
+            assert!(est.joint_decided.is_none());
+            assert_eq!(est.pending_stored.len(), 1, "uncalibrated={uncalibrated}: the handover was drained without a calibrated picture");
+            assert_eq!(est.tracker.keyframe_count(), keyframes);
+            est.tracker.accept(&Transform::default());
+            assert_eq!(est.tracker.last_accept.kind, scancraft_color::AcceptKind::NoPending, "uncalibrated={uncalibrated}: an old observation stayed pending");
+        }
+
+        // Direct tracker callers get the same invalidation at their own camera early return.
+        let mut est = boot();
+        let mut colour = frame.color.clone().unwrap();
+        colour.camera = None;
+        assert!(est.tracker.estimate_masked(&colour, None, &Transform::default(), false).is_none());
+        assert!(est.tracker.last_constraints().is_none());
+        assert!(est.tracker.tracking_points().is_empty());
+        est.tracker.accept(&Transform::default());
+        assert_eq!(est.tracker.last_accept.kind, scancraft_color::AcceptKind::NoPending);
+
+        // A calibrated frame that matches but cannot solve is not an abort: its fresh rows still
+        // reach the joint fit with no proposal. Only another frame's rows are invalidated.
+        let mut est = boot();
+        est.tracker.config.min_inliers = usize::MAX;
+        let colour = frame.color.clone().unwrap();
+        assert!(est.tracker.estimate_masked(&colour, frame.depth.as_ref(), &Transform::default(), false).is_none());
+        let rows = est.tracker.last_constraints().expect("fresh no-pose matches still export");
+        assert!(rows.proposal.is_none());
+        assert!(!rows.obs.is_empty());
     }
 
     /// Review finding 7 (brief point 5): stored colour keyframes from a pass opened from disk
