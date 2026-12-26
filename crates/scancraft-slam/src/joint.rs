@@ -609,6 +609,13 @@ impl Tracker {
         }
     }
 
+    /// Whether the last frame's moved matches said the object turned on (the `turned` argument
+    /// of [`Tracker::unmoved_points`]): a round part turns without changing the depth, and the
+    /// background cut is still meaningful then.
+    pub(crate) fn joint_surely_turned(&self) -> bool {
+        self.joint.surely_turned
+    }
+
     /// The frame is lost, whatever the joint fit said about it.
     pub(crate) fn joint_lost(&mut self) {
         if self.joint_colour {
@@ -689,7 +696,15 @@ impl Tracker {
         // usual — and no strong colour pose contradicts it. Until one of the two confirms it,
         // the frame is shown and not fused.
         let verdict = if self.locating {
-            let colour_confirms = alone && strong.is_none_or(|n| kept as f64 >= cfg.keep_share * n as f64);
+            // Brief point 2: a wrong side must not be taken. On a print that repeats itself the
+            // moved matches support one repeat off just as well as the right pose, so a colour
+            // majority alone must not confirm a lock while the mark says the print repeats:
+            // `told_apart` asks whether this pose is distinguishable from one repeat off (while
+            // lost under a mark it is not, and colour confirms nothing — the pass stays lost
+            // rather than fusing the wrong side; measured: H_6 repeat=3 + cont fused one frame
+            // 21 mm / 35 deg off without this check). A surface that holds all six directions
+            // can still confirm.
+            let colour_confirms = alone && strong.is_none_or(|n| kept as f64 >= cfg.keep_share * n as f64) && self.told_apart(pose, &rows, expected.as_ref());
             let confirmed = (colour_confirms || surface_alone) && !self.refuted(pose, rows.obs.iter().any(|o| o.is_still()), all.as_ref(), turned.as_ref(), pivot);
             // The axis rule of brief point 1b applies here too; after a Continue the history
             // (and with it the axis) is cleared, so it does not fire there.
@@ -802,7 +817,14 @@ impl Tracker {
     /// Per point whether its depth pixel shows the same as at an earlier keyframe; `None` when
     /// hardly any changed (or nothing is known), so that all points count alike (but also
     /// then when the matches show that the object has `turned`).
-    fn unmoved_points(&self, source: &[(Vec3, Vec3)], depth: Option<(&DepthMap, PinholeIntrinsics)>, turned: bool) -> Option<Vec<bool>> {
+    /// The static-background cut joint tracking itself uses: per source point, whether its
+    /// depth pixel shows the same as at an earlier keyframe although the image changed
+    /// elsewhere. `None` when there is no reference image yet, or when too little moved (the
+    /// cut is only meaningful while the object turns: with everything unmoved every point
+    /// would be "background" and an inlier share judged on it would mean nothing). Used by
+    /// the joint fits and, while locating a joint pass, by [`Tracker::locate_step`] to judge
+    /// the inlier share on the part of the frame the model can explain (`align_cut`).
+    pub(crate) fn unmoved_points(&self, source: &[(Vec3, Vec3)], depth: Option<(&DepthMap, PinholeIntrinsics)>, turned: bool) -> Option<Vec<bool>> {
         let cfg = &self.config.joint_colour;
         let (now, k) = depth?;
         let (_, then) = self.reference(centre(source), now)?;

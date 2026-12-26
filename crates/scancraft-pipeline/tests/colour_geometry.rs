@@ -853,6 +853,59 @@ fn a_covered_repeating_print_is_never_fused_one_repeat_off() {
     }
 }
 
+/// Brief point 2 / review finding 3: Continue Pass must lock in a joint pass. The joint
+/// keyframes strip the background from the model, so the whole-frame inlier share at the
+/// right pose stays under the relock limit and the colour pose (a `Fixed` hint) was never
+/// used as a start — a continued joint pass lost every frame to the end. Now the share is
+/// judged on the part of the frame the model can explain (the static-background cut joint
+/// tracking itself uses, `align_cut`; the limit is not lowered) and the colour pose starts
+/// the search. These scenes lost 22 / 14 of 41 frames to the end before the fix; now they
+/// lock at the right pose (1 lost — the Continue frame itself — and 20-25 fused, 0 wrong).
+/// Fails before the fix (lost 22, fused 13).
+///
+/// A wrong side must not be taken: on a print that repeats itself the moved matches support
+/// one repeat off just as well, so colour alone must not confirm the lock under the repeat
+/// mark (`told_apart` in `joint_vouches`' locating branch) — those scenes stay lost rather
+/// than fusing the wrong side (without the check H_6 repeat=3 fused one frame 21 mm / 35 deg
+/// off). Nothing is fused before the place is found and confirmed.
+#[test]
+#[ignore = "heavy: 11 runs x 41 frames, about 8 min; run explicitly. Measured numbers in docs/reports/2026-12-26-joint-fixes.md"]
+fn a_continued_joint_pass_locks_and_never_takes_a_wrong_side() {
+    let run = |name: &str| {
+        let mut spec = scene_named(name, Some(41));
+        spec.joint.fit_weight = 3.0;
+        let run = run_scene(&spec, &joint());
+        let v = verdicts(&run);
+        println!("{name}: {v:?}");
+        v
+    };
+    // Must lock: the object turning through the Continue, and standing still through it.
+    for period in [100u64, 150, 330] {
+        for name in [
+            format!("H_6_270_0.4_9_30_0.3_2+cont=20-5+period={period}"),
+            format!("H_6_270_0.4_9_30_0.3_2+run=19+stop=40+cont=25-5+period={period}"),
+        ] {
+            let v = run(&name);
+            assert!(v.tracked_wrong == 0 && v.fused_wrong == 0, "{name}: {v:?}");
+            assert!(v.lost <= 2 && v.fused >= 20, "{name}: the continued pass did not lock: {v:?}");
+        }
+    }
+    for shape in ["+shape=1", "+shape=2"] {
+        let name = format!("H_6_270_0.4_9_30_0.3_2+cont=20-5+period=150{shape}");
+        let v = run(&name);
+        assert!(v.tracked_wrong == 0 && v.fused_wrong == 0 && v.lost <= 2 && v.fused >= 20, "{name}: {v:?}");
+    }
+    // Must not take a wrong side: repeating prints may stay lost, never fuse one repeat off.
+    for name in [
+        "H_6_230_0.5_8_40_0.3_0+repeat=3+cont=20-5+period=150",
+        "H_7_230_0.56_8_50_0.3_0+shape=1+repeat=4+around=1+cont=20-5+period=150",
+        "H_8_240_0.5_9_50_0.3_0+repeat=6+around=1+cont=20-5+period=150",
+    ] {
+        let v = run(name);
+        assert_eq!((v.fused_wrong, v.tracked_wrong), (0, 0), "{name}: a wrong side was taken: {v:?}");
+    }
+}
+
 /// A plain object turns in front of a printed desk: nearly every match is the desk's and says that nothing
 /// moves. The depth image says otherwise, so the object did not stop: the frames are lost, not shown (or
 /// fused) where the object no longer is.

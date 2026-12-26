@@ -2443,8 +2443,16 @@ impl Tracker {
         // evidence on their own), the start the candidate was reached from, a prior hint and a
         // handful of stored keyframes (another handful on each frame).
         let mut guesses: Vec<(Transform, bool)> = self.locate_candidate.map(|p| (p, false)).into_iter().collect();
-        if let Some(PoseHint { pose, kind: HintKind::Prior }) = self.hint {
-            guesses.push((pose, true));
+        // Brief point 2 / review finding 3: while locating a JOINT pass the colour pose is a
+        // start too, whatever its kind — a strong colour pose arrives as `Fixed`, and `Fixed`
+        // hints were only honoured outside joint passes (the fixed-pose path below refuses
+        // them while `colour_pose` is set), so the colour estimate never started the search
+        // and a continued joint pass could not find its place. It is a START, not an answer:
+        // the lock it leads to must still pass `joint_vouches` before anything is fused.
+        match self.hint {
+            Some(PoseHint { pose, kind: HintKind::Prior }) => guesses.push((pose, true)),
+            Some(PoseHint { pose, kind: HintKind::Fixed }) if self.joint_colour && self.colour_pose => guesses.push((pose, true)),
+            _ => {}
         }
         guesses.extend(self.locate_origin.map(|p| (p, true)));
         guesses.push((self.current_pose, false));
@@ -2505,12 +2513,25 @@ impl Tracker {
     /// `locate_origin`.
     fn locate_step(&mut self, source: &[(Vec3, Vec3)], target: &PlaneTarget, depth: Option<(&DepthMap, PinholeIntrinsics)>, guesses: Vec<(Transform, bool)>) -> Located {
         let candidate = self.locate_candidate;
+        // Brief point 2 / review finding 3: while locating a JOINT pass the model holds the
+        // object without its background (joint keyframes strip it), so the inlier share over
+        // the WHOLE frame can never reach the limit at the right pose. Judge it on the part
+        // of the frame the model can explain instead — the static-background cut joint
+        // tracking itself uses (`align_cut`): unmoved points that do not fit are the
+        // background and stay out of the denominator. The limit itself is not lowered. When
+        // the cut is unavailable (no reference image, or the object stands still) the share
+        // stays the whole-frame one, as before.
+        let joint = self.joint_colour && self.colour_pose;
+        let cut = if joint { self.unmoved_points(source, depth, self.joint_surely_turned()) } else { None };
         let better = |r: &point_to_plane::AlignResult, a: &point_to_plane::AlignResult| r.inliers > a.inliers || (r.inliers == a.inliers && r.rmse_mm < a.rmse_mm);
         let mut best: Option<(point_to_plane::AlignResult, f32)> = None;
         let mut accepted: Option<(point_to_plane::AlignResult, f32, Transform, bool)> = None;
         let mut confirming: Option<(point_to_plane::AlignResult, f32)> = None;
         for (guess, independent) in guesses {
-            let r = align(source, target, guess, &self.config.gates_mm, self.config.iterations_per_gate);
+            let r = match cut.as_deref() {
+                Some(cut) => point_to_plane::align_cut(source, target, guess, &self.config.gates_mm, self.config.iterations_per_gate, Some(cut)),
+                None => align(source, target, guess, &self.config.gates_mm, self.config.iterations_per_gate),
+            };
             let c = depth.map_or(0.0, |(d, k)| self.visibility_conflict(&r.pose, d, k));
             if r.inliers >= self.registration_limit
                 && r.inlier_ratio >= self.config.relocalize_min_inlier_ratio.max(self.config.min_inlier_ratio)

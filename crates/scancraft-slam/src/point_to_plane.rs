@@ -148,7 +148,7 @@ pub const MISFIT_CAP_MM: f64 = 2.0;
 /// `gates_mm` is the coarse-to-fine schedule of correspondence distances; each stage runs
 /// `iterations` Gauss-Newton steps or until the update is negligible.
 pub fn align(source: &[(Vec3, Vec3)], target: &PlaneTarget, guess: Transform, gates_mm: &[f32], iterations: usize) -> AlignResult {
-    align_impl(source, target, guess, gates_mm, iterations, None).geometry
+    align_impl(source, target, guess, gates_mm, iterations, None, None).geometry
 }
 
 /// [`align`] with colour rows: the pose is decided by geometry and colour together. With
@@ -161,7 +161,27 @@ pub fn align_joint(
     iterations: usize,
     colour: Option<&ColourTerms>,
 ) -> JointResult {
-    align_impl(source, target, guess, gates_mm, iterations, colour)
+    let unmoved = colour.and_then(|c| c.unmoved);
+    align_impl(source, target, guess, gates_mm, iterations, colour, unmoved)
+}
+
+/// [`align`] judged on the part of the frame the model can explain (brief point 2, review
+/// finding 3): `unmoved` is the static-background cut joint tracking itself uses
+/// ([`ColourTerms::unmoved`]). Points it marks that do not fit are the background behind the
+/// object — they do not pull beyond [`UNMOVED_REACH_MM`] and do not count in the inlier
+/// share's denominator, so a model that holds the object without its background (joint
+/// keyframes strip it) can still reach the share limit on a frame that shows both. With
+/// `unmoved = None` the result is bit-identical to [`align`]; the geometry solve runs the
+/// original float operations (no colour rows, no re-centring).
+pub fn align_cut(
+    source: &[(Vec3, Vec3)],
+    target: &PlaneTarget,
+    guess: Transform,
+    gates_mm: &[f32],
+    iterations: usize,
+    unmoved: Option<&[bool]>,
+) -> AlignResult {
+    align_impl(source, target, guess, gates_mm, iterations, None, unmoved).geometry
 }
 
 // ---------------------------------------------------------------------------
@@ -294,6 +314,7 @@ fn align_impl(
     gates_mm: &[f32],
     iterations: usize,
     colour: Option<&ColourTerms>,
+    unmoved: Option<&[bool]>,
 ) -> JointResult {
     let _al = scancraft_core::prof::span("x.align");
     let mut rot = guess.rotation.as_dquat();
@@ -309,7 +330,6 @@ fn align_impl(
     if source.is_empty() || target.is_empty() {
         return empty(JointDiag::default());
     }
-    let unmoved = colour.and_then(|c| c.unmoved);
     let mut colour_rows = colour.map(ColourRows::new);
     // The re-centred solve parametrisation, only when colour rows take part (with None the
     // code below runs the exact original float operations, so `align` stays bit-identical).
