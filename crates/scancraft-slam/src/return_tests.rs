@@ -1375,3 +1375,98 @@ fn continue_pass_bounds_work_per_frame_on_unknown_and_known_views() {
     let worst_fits = fits_unk.max(fits_kn).max(fits_u_unk).max(fits_u_kn);
     eprintln!("[C-bench] worst frame: {worst_ms:.1} ms, {worst_fits} search fits (limit {MAX_FITS_PER_FRAME})");
 }
+
+/// D diagnostic (temporary): a smooth round part continued at four sides, with and without a platter.
+fn cylinder(r: f32, h: f32, section: impl Fn(f32) -> f32) -> Surface {
+    let mut points = Vec::new();
+    for i in 0..360 {
+        let a = (i as f32).to_radians();
+        let out = Vec3::new(a.cos(), a.sin(), 0.);
+        let rr = r + section(a);
+        let dr = (section(a + 0.01) - section(a - 0.01)) / 0.02;
+        let normal = (out * rr - Vec3::new(-a.sin(), a.cos(), 0.) * dr).normalize();
+        let n = (h as i32).max(1);
+        for j in 0..=n {
+            let z = h * j as f32 / n as f32 - h / 2.;
+            points.push((CENTRE + Vec3::Z * z + out * rr, normal));
+        }
+    }
+    let m = (r as i32).max(1);
+    for i in -m..=m {
+        for j in -m..=m {
+            let (x, y) = (i as f32, j as f32);
+            if x * x + y * y > r * r {
+                continue;
+            }
+            points.push((CENTRE + Vec3::new(x, y, h / 2.), Vec3::Z));
+            points.push((CENTRE + Vec3::new(x, y, -h / 2.), -Vec3::Z));
+        }
+    }
+    points
+}
+
+/// Point D (2026-12-26): a smooth round part looks the same from every side. Point-to-plane
+/// tracking slides about its axis, so the pass stores one view and the look-alike check has no
+/// two views to compare; Continue Pass must still refuse to go on by the shape alone.
+#[test]
+fn continue_pass_refuses_a_smooth_round_part() {
+    let plain = cylinder(32., 64., |_| 0.);
+    for arc in [100u64, 180] {
+        for noise in [0.1f32, 0.8] {
+            for side in [30f32, 120., 210., 300.] {
+                let mut pass = reopened(&plain, arc, noise);
+                let found = continued(&mut pass, &plain, side, 12);
+                assert!(found.is_none(), "hand arc={arc} noise={noise} side={side}: went on at {found:?}");
+                assert_eq!(pass.reason(), "alike", "hand arc={arc} noise={noise} side={side}");
+            }
+            for turntable in [false, true] {
+                for side in [30f32, 120., 210., 300.] {
+                    let again = on_a_platter(&plain, turntable, arc, noise);
+                    let mut pass = again();
+                    let found = pass.found(&plain, 100_000, 50, 12, |ms| above(side - (ms - 100_000) as f32 * 0.004));
+                    assert!(found.is_none(), "platter tt={turntable} arc={arc} noise={noise} side={side}: went on at {found:?}");
+                    assert_eq!(pass.reason(), "alike", "platter tt={turntable} arc={arc} noise={noise} side={side}");
+                }
+            }
+        }
+    }
+}
+
+/// Point D (2026-12-26): a round part whose frame shows its feature is still found. The handle of
+/// a mug pins the pose, so Continue Pass goes on where the frame shows it and refuses where the
+/// frame shows only the smooth side, which fits every turn; a feature the pass never saw cannot
+/// place the frame either.
+#[test]
+fn continue_pass_finds_a_round_part_whose_frame_shows_its_feature() {
+    let mug = post(|a: f32| 32. + 12. * (-((a - 1.) / 0.16).powi(2)).exp());
+    // The handle stands at world angle 1 rad; the scanner has it in frame from about 137 to 157 deg.
+    for side in [137f32, 147., 157.] {
+        let mut pass = reopened(&mug, 180, 0.1);
+        let found = continued(&mut pass, &mug, side, 12);
+        assert!(
+            found.is_some_and(|(_, mm, deg)| mm < 5. && deg < 3.),
+            "handle shown at {side}: {found:?} {}",
+            pass.reason()
+        );
+    }
+    // Where the frame shows only the smooth side, the pass is refused, as for a plain round part.
+    for side in [90f32, 270.] {
+        let mut pass = reopened(&mug, 180, 0.1);
+        let found = continued(&mut pass, &mug, side, 12);
+        assert!(found.is_none(), "handle hidden at {side}: went on at {found:?}");
+        assert_eq!(pass.reason(), "alike", "handle hidden at {side}");
+    }
+    // A handle the pass never saw cannot place the frame.
+    let mut pass = reopened(&mug, 40, 0.1);
+    let found = continued(&mut pass, &mug, 147., 12);
+    assert!(found.is_none(), "unseen handle: went on at {found:?}");
+    // Relief the frame shows places it too.
+    let vase = post(|a: f32| 32. + 2.5 * (3. * a).sin() + 0.8 * (7. * a).cos());
+    let mut pass = reopened(&vase, 180, 0.1);
+    let found = continued(&mut pass, &vase, 147., 12);
+    assert!(
+        found.is_some_and(|(_, mm, deg)| mm < 5. && deg < 3.),
+        "relief shown: {found:?} {}",
+        pass.reason()
+    );
+}
