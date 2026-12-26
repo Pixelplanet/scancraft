@@ -280,6 +280,8 @@ impl ScanCraftApp {
                 "the pass was found good, nothing changed"
             } else if !report.judged() {
                 "the pass could not be judged, nothing changed"
+            } else if report.partly_judged() {
+                "the pass was only partly checked, nothing changed"
             } else {
                 "nothing changed"
             };
@@ -484,6 +486,100 @@ impl ScanCraftApp {
         self.say(
             Tone::Normal,
             format!("Rejected: {} is as it was", self.pass_name(card.pass)),
+        );
+    }
+
+    /// Development aid for screenshots (`--auto` step `checkfault:<deg>`, not reachable from the
+    /// interface): turns the last third of the pass's stored frames by `deg` about the upright
+    /// axis through the middle of its points, in the tracker, their colour pictures and the
+    /// tracking log — a live scan that tracked those frames wrong, so the check has something to
+    /// find.
+    pub fn dev_turn_last_third(&mut self, id: u32, deg: f32) {
+        use glam::Quat;
+        use scancraft_core::Transform;
+        use scancraft_slam::{Keyframe, Tracker};
+
+        let Some(p) = self.passes.iter().find(|p| p.id == id) else {
+            return;
+        };
+        let config = crate::project::tracker_config(
+            &p.meta.scan_config,
+            p.meta.device.as_ref(),
+            p.meta.dense_marker_fusion,
+        );
+        let (mut data, centre, capture) = {
+            let t = p.tracker.lock().unwrap();
+            let data: Vec<scancraft_slam::KeyframeData> = t.keyframes().iter().map(Keyframe::to_data).collect();
+            let pts = t.fused_points();
+            let n = (pts.len() as f32).max(1.0);
+            let centre = pts
+                .iter()
+                .fold(glam::Vec3::ZERO, |a, q| a + glam::Vec3::from_slice(&q.position))
+                / n;
+            (data, centre, p.meta.capture.clone())
+        };
+        if data.len() < 6 {
+            return;
+        }
+        let from = data.len() * 2 / 3;
+        let ids: std::collections::HashSet<u64> = data[from..].iter().map(|d| d.id).collect();
+        let r = Quat::from_rotation_z(deg.to_radians());
+        let turn = Transform::from_rotation_translation(r, centre - r * centre);
+        for d in data.iter_mut() {
+            if ids.contains(&d.id) {
+                d.pose = scancraft_align::compose(&turn, &d.pose);
+            }
+        }
+        let tracker = Tracker::from_keyframes(config, data.into_iter().map(Keyframe::from_data).collect());
+        let points = tracker.fused_points();
+        // The log and the colour pictures hold the wrong poses too, as a live scan's would.
+        let mut frame_to_keyframe: std::collections::HashMap<u64, u64> = std::collections::HashMap::new();
+        if let Some(c) = capture {
+            if let Ok(mut log) = c.lock() {
+                for row in log.rows.iter_mut() {
+                    if let Some(kf) = row.keyframe {
+                        frame_to_keyframe.insert(row.frame, kf);
+                    }
+                    if row.keyframe.is_some_and(|k| ids.contains(&k)) {
+                        let pose = scancraft_align::compose(
+                            &turn,
+                            &Transform::from_rotation_translation(
+                                Quat::from_array(row.rotation),
+                                glam::Vec3::from(row.translation),
+                            ),
+                        );
+                        row.rotation = pose.rotation.to_array();
+                        row.translation = pose.translation.to_array();
+                    }
+                }
+            }
+        }
+        let g = self.generation();
+        let name = self
+            .passes
+            .iter()
+            .find(|p| p.id == id)
+            .map(|p| p.name.clone())
+            .unwrap_or_default();
+        let Some(p) = self.passes.iter_mut().find(|p| p.id == id) else {
+            return;
+        };
+        for pic in p.rgb_keyframes.iter_mut() {
+            if frame_to_keyframe
+                .get(&pic.depth_frame_index)
+                .is_some_and(|k| ids.contains(k))
+            {
+                pic.sensor_pose = scancraft_align::compose(&turn, &pic.sensor_pose);
+                pic.camera_pose = pic.camera.world_from_color(&pic.sensor_pose);
+            }
+        }
+        let keyframes = KeyframeInfo::list(&tracker);
+        p.tracker = Arc::new(Mutex::new(tracker));
+        p.layer = CloudLayer::from_capture(points, &p.rgb_keyframes, p.meta.transform, g);
+        p.keyframes = keyframes;
+        self.say(
+            Tone::Warning,
+            format!("Development aid: the last third of {name} turned by {deg}°"),
         );
     }
 

@@ -138,8 +138,9 @@ fn rework_frames(app: &mut ScanCraftApp, id: u32, change: &dyn Fn(&mut KeyframeD
 }
 
 /// Turns the stored frames at list positions `range` by `deg` about the upright axis through
-/// the middle of the pass's points, in the tracker and (when `log_too`) in the tracking log: a
-/// live scan that tracked those frames wrong. Returns the turned keyframes' ids.
+/// the middle of the pass's points, in the tracker, in their colour pictures and (when `log_too`)
+/// in the tracking log: a live scan that tracked those frames wrong. Returns the turned
+/// keyframes' ids.
 fn turn_frames(app: &mut ScanCraftApp, id: u32, range: std::ops::Range<usize>, deg: f32, log_too: bool) -> Vec<u64> {
     let data = keyframe_data(app, id);
     let ids: HashSet<u64> = range.map(|i| data[i].id).collect();
@@ -156,6 +157,29 @@ fn turn_frames(app: &mut ScanCraftApp, id: u32, range: std::ops::Range<usize>, d
             d.pose = compose(&turn, &d.pose);
         }
     });
+    // The pictures of the turned frames were placed by the same wrong tracking: turn them too.
+    {
+        let p = pass(app, id);
+        let capture = p.meta.capture.clone();
+        let mut pics = p.rgb_keyframes.clone();
+        if let Some(c) = capture {
+            if let Ok(log) = c.lock() {
+                for pic in pics.iter_mut() {
+                    let kf = log
+                        .rows
+                        .iter()
+                        .find(|row| row.frame == pic.depth_frame_index)
+                        .and_then(|row| row.keyframe);
+                    if kf.is_some_and(|k| ids.contains(&k)) {
+                        pic.sensor_pose = compose(&turn, &pic.sensor_pose);
+                        pic.camera_pose = pic.camera.world_from_color(&pic.sensor_pose);
+                    }
+                }
+            }
+        }
+        let p = app.passes.iter_mut().find(|p| p.id == id).unwrap();
+        p.rgb_keyframes = pics;
+    }
     if log_too {
         let capture = pass(app, id).meta.capture.clone();
         if let Some(c) = capture {
@@ -532,10 +556,22 @@ fn a_good_pass_is_left_bit_for_bit_and_the_card_says_so() {
 fn a_pass_that_cannot_be_judged_says_so() {
     let dir = temp_dir("check-unjudged");
     let (mut app, _motion, id) = pass_app(&dir, false);
-    let n = keyframe_data(&app, id).len();
-    // Half the pass turned round the upright axis: two halves that contradict each other and
-    // none is clearly the right one.
-    turn_frames(&mut app, id, n / 2..n, 180.0, false);
+    // Few frames that share too little shape: every fifth frame kept, each turned its own way,
+    // so no part of the scan fits together enough to judge. (The button still opens: fourteen
+    // kept frames pass the cheap refusal; the check itself refuses with its reason.)
+    let data = keyframe_data(&app, id);
+    let pos: HashMap<u64, usize> = data.iter().enumerate().map(|(i, d)| (d.id, i)).collect();
+    rework_frames(&mut app, id, &|d| {
+        let i = pos.get(&d.id).copied().unwrap_or(0);
+        d.discarded = i % 5 != 0;
+        if i % 5 == 0 {
+            let deg = ((i * 53) % 360) as f32;
+            d.pose = compose(
+                &Transform::from_rotation_translation(Quat::from_rotation_z(deg.to_radians()), Vec3::ZERO),
+                &d.pose,
+            );
+        }
+    });
     let before = state(&app);
     run_check(&mut app, id);
     {
@@ -543,11 +579,40 @@ fn a_pass_that_cannot_be_judged_says_so() {
         assert!(!prop.outcome.changed(), "nothing is changed: {}", prop.outcome.report.summary());
         assert!(!prop.outcome.report.found_good(), "never called good");
         assert!(!prop.outcome.report.judged(), "it could not be judged: {}", prop.outcome.report.summary());
+        assert!(!prop.outcome.report.partly_judged(), "not partly judged either: it was refused");
     }
     let card = card_texts(&mut app);
     println!("the card with an unjudgeable pass: {card}");
     assert!(card.contains("could not be judged"), "{card}");
     assert!(!card.contains("found good"), "{card}");
+    assert!(!card.contains("Use the Result"), "no decision for an unchanged answer: {card}");
+    assert_eq!(state(&app), before, "the pass is bit for bit as it was");
+}
+
+#[test]
+fn a_partly_judged_pass_says_so_and_not_good() {
+    let dir = temp_dir("check-partly");
+    let (mut app, _motion, id) = pass_app(&dir, false);
+    let n = keyframe_data(&app, id).len();
+    // Half the pass turned round the upright axis: the turned frames fit their own neighbours
+    // but could not be checked against the rest, so the pass was only partly judged.
+    turn_frames(&mut app, id, n / 2..n, 180.0, false);
+    let before = state(&app);
+    run_check(&mut app, id);
+    {
+        let prop = proposal(&app);
+        let r = &prop.outcome.report;
+        assert!(!prop.outcome.changed(), "nothing is changed: {}", r.summary());
+        assert!(r.judged(), "part of the pass was judged: {}", r.summary());
+        assert!(!r.found_good(), "never called good: {}", r.summary());
+        assert!(r.partly_judged(), "and says it was only partly judged: {}", r.summary());
+        assert!(prop.outcome.not_checked > 0, "frames left unchecked: {}", r.summary());
+    }
+    let card = card_texts(&mut app);
+    println!("the card with a partly judged pass: {card}");
+    assert!(card.contains("only partly checked"), "{card}");
+    assert!(!card.contains("found good"), "{card}");
+    assert!(!card.contains("could not be judged"), "it was judged in part: {card}");
     assert_eq!(state(&app), before, "the pass is bit for bit as it was");
 }
 
@@ -642,25 +707,33 @@ fn a_waiting_result_blocks_what_track_agains_blocks() {
 fn colour_pictures_move_with_their_frames() {
     let dir = temp_dir("check-colour");
     let (mut app, _motion, id) = pass_app(&dir, true);
-    let (before_pics, before_data) = {
+    let (orig_pics, orig_data) = {
         let p = pass(&app, id);
         assert!(!p.rgb_keyframes.is_empty(), "the pass has colour pictures");
         (p.rgb_keyframes.clone(), keyframe_data(&app, id))
     };
-    let n = before_data.len();
+    let n = orig_data.len();
+    // A live scan that tracked the last third wrong: the frames and their pictures both stand
+    // at the wrong place, as the tracker placed them.
     turn_frames(&mut app, id, n * 2 / 3..n, 6.0, false);
+    let turned_data = keyframe_data(&app, id);
+    let turned_pics = pass(&app, id).rgb_keyframes.clone();
     run_check(&mut app, id);
     assert!(proposal(&app).outcome.changed(), "{}", app.status);
     app.use_check_result();
-    let after_data = keyframe_data(&app, id);
-    let old_at: HashMap<u64, KeyframeData> = before_data.into_iter().map(|d| (d.id, d)).collect();
-    let new_at: HashMap<u64, KeyframeData> = after_data.into_iter().map(|d| (d.id, d)).collect();
+    let new_data = keyframe_data(&app, id);
+    let turned_at: HashMap<u64, KeyframeData> = turned_data.into_iter().map(|d| (d.id, d)).collect();
+    let new_at: HashMap<u64, KeyframeData> = new_data.into_iter().map(|d| (d.id, d)).collect();
+    let orig_pic_at: HashMap<u64, scancraft_color::RgbKeyframe> =
+        orig_pics.into_iter().map(|p| (p.id, p)).collect();
     let mut checked = 0;
     let mut moved_pics = 0;
+    let mut back_mm = 0.0f32;
+    let mut back_deg = 0.0f32;
     {
         let p = pass(&app, id);
-        assert_eq!(p.rgb_keyframes.len(), before_pics.len(), "no picture lost");
-        for (before, after) in before_pics.iter().zip(&p.rgb_keyframes) {
+        assert_eq!(p.rgb_keyframes.len(), turned_pics.len(), "no picture lost");
+        for (before, after) in turned_pics.iter().zip(&p.rgb_keyframes) {
             assert_eq!(before.id, after.id);
             // Which stored frame this picture's depth frame became, from the log.
             let kf = p.meta.capture.as_ref().and_then(|c| {
@@ -672,44 +745,56 @@ fn colour_pictures_move_with_their_frames() {
                 })
             });
             let Some(kf) = kf else { continue };
-            let (Some(old), Some(new)) = (old_at.get(&kf), new_at.get(&kf)) else { continue };
+            let (Some(old), Some(new)) = (turned_at.get(&kf), new_at.get(&kf)) else {
+                continue;
+            };
             if old.pose == new.pose {
                 assert_eq!(before.sensor_pose, after.sensor_pose, "an unmoved frame's picture stays");
                 continue;
             }
             moved_pics += 1;
-            // The picture moved by exactly its frame's pose change.
+            // The picture moved by exactly its frame's pose change (turned -> repaired).
             let delta = compose(&new.pose, &old.pose.inverse());
             let want_sensor = compose(&delta, &before.sensor_pose);
             let mm = want_sensor.translation.distance(after.sensor_pose.translation);
             let deg = scancraft_align::rotation_angle(want_sensor.rotation, after.sensor_pose.rotation).to_degrees();
             assert!(mm < 0.01 && deg < 0.01, "the picture moved with its frame: {mm} mm {deg} deg");
+            // The camera pose follows the sensor pose (the camera's fixed place on the scanner).
             let want_camera = after.camera.world_from_color(&after.sensor_pose);
             assert_eq!(
                 want_camera.translation.to_array().map(f32::to_bits),
                 after.camera_pose.translation.to_array().map(f32::to_bits),
                 "the camera pose follows the sensor pose"
             );
-            // A point of the frame's own surface, in the world before and after, projects to
-            // the same pixel of the picture before and after.
+            // A point of the frame's own surface projects to the same pixel before and after.
             if let Some(&(pt, _)) = old.points.first() {
                 let pt = Vec3::from(pt);
                 let world_before = old.pose.transform_point3(pt);
                 let world_after = new.pose.transform_point3(pt);
                 let px = |pose: &Transform, world: Vec3| {
-                    let local = pose.inverse().transform_point3(world);
-                    after.camera.project_color(local)
+                    after.camera.project_color(pose.inverse().transform_point3(world))
                 };
                 if let (Some(a), Some(b)) = (px(&before.camera_pose, world_before), px(&after.camera_pose, world_after)) {
-                    assert!((a - b).length() < 0.5, "the point stays on its pixel: {a:?} vs {b:?}");
+                    assert!((a - b).length() < 0.1, "the point stays on its pixel: {a:?} vs {b:?}");
                     checked += 1;
                 }
+            }
+            // Printed, not asserted (the repair's own accuracy sets this): the picture is back
+            // near where the good pass had it.
+            if let Some(op) = orig_pic_at.get(&before.id) {
+                back_mm = back_mm.max(op.sensor_pose.translation.distance(after.sensor_pose.translation));
+                back_deg = back_deg.max(
+                    scancraft_align::rotation_angle(op.sensor_pose.rotation, after.sensor_pose.rotation)
+                        .to_degrees(),
+                );
             }
         }
     }
     assert!(moved_pics > 0, "some pictures belonged to moved frames");
     assert!(checked > 0, "at least one moved picture was checked pixel for pixel");
-    println!("{moved_pics} pictures moved with their frames; {checked} keep their points on the same pixels");
+    println!(
+        "{moved_pics} pictures moved with their frames; {checked} keep their points on the same pixels; back within {back_mm:.2} mm / {back_deg:.2} deg of the good pass's pictures"
+    );
 }
 
 #[test]

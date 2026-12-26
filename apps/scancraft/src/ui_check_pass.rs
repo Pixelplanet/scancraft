@@ -221,6 +221,8 @@ fn answer(app: &ScanCraftApp, ui: &mut egui::Ui) {
         kit::status_line(ui, "The pass was found good: nothing to change", t.form_success);
     } else if !report.judged() {
         kit::status_line(ui, "The pass could not be judged", t.warning);
+    } else if report.partly_judged() {
+        kit::status_line(ui, "The pass was only partly checked: nothing changed", t.warning);
     } else {
         kit::status_line(ui, "Nothing changed", t.text);
     }

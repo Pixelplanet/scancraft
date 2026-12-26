@@ -17,9 +17,11 @@
   line, and **Cancel**. A panic in the check is a failed job with a message, not a hanging app.
   Closing the project, the tab or the app while it runs behaves as with Track Again.
 - **Nothing changed:** one sentence says whether the pass was **found good** (every frame fits its
-  neighbours as stored, none left unchecked) or **could not be judged** (few frames, a round or
-  flat part, contradictions with no clear right side) — never "good" for a pass that could not be
-  judged — and why, with only **Close**.
+  neighbours as stored, none left unchecked), **could not be judged** (a refusal: too few frames
+  that fit together, parts that contradict each other with no clear right side) or was **only
+  partly checked** (every frame fits its neighbours, but some could not be checked against the
+  rest, or the views are too sparse) — never "good" for the last two — and why, with only
+  **Close**.
 - **Changed:** how many frames moved and how far (median and largest, mm measured at each frame's
   centroid on the surface), how many are set aside as wrong, how many could not be checked, and
   the library's warnings. The view shows **New / Before / Both** as Track Again does. Buttons:

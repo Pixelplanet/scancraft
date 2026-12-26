@@ -1790,7 +1790,7 @@ side); frames without any depth still read "Tracking". Left open:
 The pass check (`scancraft-refine`, reports `2026-12-24-pass-check-real.md`) has its button: "Check Pass…"
 in the pass menu beside "Track Again…", disabled with the library's own refusal as its tooltip. The run is
 a background job on a copy of the stored frames with the library's progress and Cancel; the answer says in
-plain words whether the pass was found good, could not be judged, or what changed (frames moved and how far,
+plain words whether the pass was found good, could not be judged, was only partly checked, or what changed (frames moved and how far,
 set aside, not checked, the library's warnings), with New / Before / Both and Use the Result / Reject. Using
 it is one undo step named "Check Pass" on a new tracker built from `report.apply(frames)`; the pass keeps its
 coordinates, cleaning and the table cut go with "clean it again", colour pictures move with their frames, and

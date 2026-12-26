@@ -80,7 +80,9 @@
 //!   Check Pass (`app_check_pass.rs`): `checkpass[:<pass id>]` (opens the card; without an id on the
 //!   last pass), `checkrun` (its Check Pass button; `checkcancel`, `wait` and `shot` run meanwhile,
 //!   other steps wait for the result), `checkcancel`, `checkview:<new|before|both>`, `usecheck`
-//!   (Use the Result), `checkreject` (also `rejectcheck`).
+//!   (Use the Result), `checkreject` (also `rejectcheck`), `checkfault:<deg>` (development aid
+//!   for screenshots: turns the last third of the last pass's stored frames by <deg>, in the
+//!   tracker and the log, so the check has a wrong group to find).
 
 use std::collections::VecDeque;
 use std::path::Path;
@@ -882,6 +884,12 @@ impl Script {
             }),
             "usecheck" => app.use_check_result(),
             "checkreject" | "rejectcheck" => app.reject_check(),
+            "checkfault" => {
+                let deg: f32 = arg.parse().unwrap_or(6.0);
+                if let Some(id) = app.passes.last().map(|p| p.id) {
+                    app.dev_turn_last_third(id, deg);
+                }
+            }
             "leftovers" => app.check_leftovers(),
             "recover" => {
                 if app.orphan_captures.is_empty() {

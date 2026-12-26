@@ -138,6 +138,9 @@ const STAYED_MARK: &str = "where it was stored";
 /// The reason a pass is left as stored because every frame already fits its neighbours there;
 /// the decision text matches on this prefix.
 const FITS_AS_STORED: &str = "Every frame fits its neighbours as stored.";
+/// The same wording without its full stop: the prefix of the caveat form the check builds when
+/// frames were left unchecked or the views are sparse ("... as stored, but ...").
+const FITS_AS_STORED_PREFIX: &str = "Every frame fits its neighbours as stored";
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Verdict {
@@ -219,11 +222,22 @@ impl Report {
         let Decision::Unchanged(why) = &self.decision else {
             return false;
         };
-        why.starts_with(FITS_AS_STORED)
+        why.starts_with(FITS_AS_STORED_PREFIX)
             && !self.sparse_views
             && self.groups.iter().all(|g| {
                 !matches!(&g.verdict, Verdict::NotChecked(reason) if !reason.contains(STAYED_MARK))
             })
+    }
+
+    /// Whether the pass was only **partly** judged: left as stored because every frame fits its
+    /// neighbours, but some frames could not be checked against the rest of the pass (or the
+    /// views are too sparse to check the empty space everywhere), so it was not found good
+    /// either. The interface words this honestly: neither "good" nor "could not be judged".
+    pub fn partly_judged(&self) -> bool {
+        let Decision::Unchanged(why) = &self.decision else {
+            return false;
+        };
+        why.starts_with(FITS_AS_STORED_PREFIX) && !self.found_good()
     }
 
     /// The frames with the new poses, those set aside marked as discarded. Points are untouched.
@@ -2873,6 +2887,28 @@ mod tests {
         let mut r = unchanged(&[], "No clear gain: every frame that would move stands where the rest of the pass saw empty space, so the pass is left as stored.");
         r.groups = vec![group(&[0, 1, 2], Verdict::Main)];
         assert!(r.judged() && !r.found_good());
+        assert!(!r.partly_judged(), "a 'no clear gain' pass was judged, not partly");
+    }
+
+    #[test]
+    fn partly_judged_is_fits_as_stored_but_not_good() {
+        // Every frame fits, but one could not be checked against the rest: partly judged.
+        let mut r = unchanged(&[], "Every frame fits its neighbours as stored, but 1 frame could not be checked against the rest of the pass.");
+        r.groups = vec![group(&[0, 1, 2], Verdict::Main), not_checked(&[3])];
+        assert!(r.judged() && !r.found_good() && r.partly_judged());
+        // Sparse views with every frame fitting: partly judged too.
+        let mut r = unchanged(&[], "Every frame fits its neighbours as stored, but some frames have too few depth points, so empty space could not be checked everywhere.");
+        r.groups = vec![group(&[0, 1, 2], Verdict::Main)];
+        r.sparse_views = true;
+        assert!(r.partly_judged());
+        // Found good, refused, changed and "no clear gain" are not partly judged.
+        let mut r = unchanged(&[], "Every frame fits its neighbours as stored.");
+        r.groups = vec![group(&[0, 1, 2], Verdict::Main)];
+        assert!(r.found_good() && !r.partly_judged());
+        assert!(!unchanged(&[], "too few frames").partly_judged());
+        let mut r = unchanged(&[], "Every frame fits its neighbours as stored.");
+        r.decision = Decision::Changed;
+        assert!(!r.partly_judged());
     }
 
     fn group(frames: &[usize], verdict: Verdict) -> Group {

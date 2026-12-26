@@ -387,9 +387,11 @@ Report: `docs/reports/2026-12-26-check-pass-button.md`.
   a failed job with a message, not a hanging app. Closing the project, the tab or the app while it runs
   behaves as with Track Again.
 - **The answer** uses `Report::summary()` and the group verdicts as its source. Nothing changed: one
-  sentence that says whether the pass was **found good** (`Report::found_good`) or **could not be
-  judged** (`Report::judged`: few frames, a round or flat part, …), and only Close — never "good" for a
-  pass that could not be judged. Changed: how many frames moved and how far (median and largest, mm
+  sentence that says whether the pass was **found good** (`Report::found_good`), **could not be
+  judged** (`Report::judged`: a refusal — few frames that fit together, parts that contradict each
+  other with no clear right side), or was **only partly checked** (`Report::partly_judged`: every
+  frame fits its neighbours but some could not be checked against the rest, or the views are too
+  sparse) — never "good" for the last two — and why, with only Close. Changed: how many frames moved and how far (median and largest, mm
   measured at each frame's centroid on the surface), how many are set aside as wrong, how many could
   not be checked, and the library's warnings. The view shows New / Before / Both as Track Again does;
   the buttons are **Use the Result** and **Reject** (no Keep Both).
