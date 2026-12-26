@@ -304,9 +304,10 @@ Right places, before vs after, over the whole probe set:
 - `probe_fuzz` (seeds 0..60 by hand) and `probe_fuzz` with `PLATTER=1` (seeds 0..17): **identical row by row**
   — hand: right 246, near 6, wrong 30, none 438; platter: right 7, near 5, wrong 3, none 189, both sides.
 - `probe_continue` (19 shapes x arcs 20,30,40,60,100,200 x 3 noises x 12 sides = 4104 side-cases): wrong
-  700 -> 606 (-94), right 512 -> 501 (-11), near 7 -> 7, none 2885 -> 2990. All 11 lost right places are on
-  known sides of the hex and oct prisms at arcs 20-40 (genuinely symmetric shapes: turned 45/60 degrees the
-  frame fits within the gate); unknown-side rights are unchanged (131 -> 131) and 20 rows reduced wrong locks.
+  700 -> 606 (-94), right 512 -> 501 (net -11: twelve lost, all on known sides of the hex and oct prisms at
+  arcs 20-40 — genuinely symmetric shapes: turned 45/60 degrees the frame fits within the gate — and one
+  gained, uneven arc 200 known side), near 7 -> 7, none 2885 -> 2990. Unknown-side rights are unchanged
+  (131 -> 131) and 20 rows reduced wrong locks.
 - `continue_pass_in_numbers`: wrong did not rise in any row (all, known 27/3/68 -> 26/2/70; jar, known
   0/3/11 -> 0/2/12; vase, known 6/0/8 -> 5/0/9).
 - `continue_pass_on_a_platter_in_numbers`: wrong did not rise in any row either, but the known-side rows lose
