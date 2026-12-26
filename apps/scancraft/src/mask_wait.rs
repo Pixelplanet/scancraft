@@ -82,7 +82,11 @@ mod tests {
     /// Every frame of a scan through the line, the AI answering `lag` frames late: what each was
     /// used with, the most frames that waited, and the gates recorded.
     fn through(lag: u64, change: impl Fn(&mut SensorFrame)) -> (Vec<(u64, Object)>, usize, Vec<(u64, GateDecision)>) {
-        let scene = SimScene::new("line", Default::default(), MockMotion { period_ms: 50, ..Default::default() }, 40);
+        run_line(lag, 50, 40, change)
+    }
+
+    fn run_line(lag: u64, period_ms: u64, frames: u64, change: impl Fn(&mut SensorFrame)) -> (Vec<(u64, Object)>, usize, Vec<(u64, GateDecision)>) {
+        let scene = SimScene::new("line", Default::default(), MockMotion { period_ms, ..Default::default() }, frames);
         let state = Arc::new(LiveAiState::with_backend(TruthBackend::new(scene.clone(), 0)));
         state.set_lockstep(true);
         state.set_sim_lag_frames(lag);
@@ -99,7 +103,7 @@ mod tests {
             most = most.max(line.line.len());
             out.extend(std::iter::from_fn(|| line.next(&mut ai)).take(PER_ARRIVAL).map(|(w, object)| (w.frame.frame_index, object)));
         }
-        assert_eq!(out.len() as u64 + line.clear(), 40);
+        assert_eq!(out.len() as u64 + line.clear(), frames);
         assert!(out.iter().map(|o| o.0).eq(1..=out.len() as u64), "in order, each once");
         let gates = ai.take_recorded_events(0).into_iter().filter_map(|e| match e {
             LiveMaskEvent::Gate { frame_index, decision, .. } => Some((frame_index, decision)),
@@ -122,5 +126,15 @@ mod tests {
         // Without its camera a picture says nothing about the depth.
         let (out, ..) = through(0, |f| if f.frame_index % 2 == 0 { f.color.as_mut().unwrap().camera = None });
         assert!(out.len() == 40 && out.iter().all(|(n, o)| if n % 2 == 0 { matches!(o, Err(LivePhase::NoColour)) } else { o.is_ok() }));
+    }
+
+    #[test]
+    fn a_fast_line_is_capped_by_the_frame_count_before_the_time_limit() {
+        // 20 ms a frame: the 800 ms limit alone would let 40 frames wait, so only the cap on their
+        // number keeps the line short (a Hybrid HD frame holds about 10 MB).
+        let (out, most, gates) = run_line(1_000, 20, 60, |_| ());
+        assert!(out.iter().all(|o| matches!(o.1, Err(LivePhase::Lagging))) && gates.iter().all(|g| g.1 == GateDecision::Hold));
+        assert!(most <= MAX_WAITING + 1, "{most} waited, cap is {MAX_WAITING}");
+        assert!(out.len() >= 60 - (MAX_WAITING + 1), "only {} of 60 came out", out.len());
     }
 }
