@@ -791,6 +791,9 @@ fn continue_pass_on_changed_platter_stays_on_own_detection() {
 #[test]
 fn continue_pass_on_turntable_bounds_work_per_frame() {
     use std::time::Instant;
+    // The work a locating frame may cost is bounded in search fits, not in milliseconds (a time
+    // assert fails on a loaded computer); the times are only printed.
+    const MAX_FITS_PER_FRAME: usize = 150;
     let config = ScanConfig {
         turntable_mode: TurntableMode::TurntableContinuous,
         tracking: TrackingMode::Feature,
@@ -823,10 +826,9 @@ fn continue_pass_on_turntable_bounds_work_per_frame() {
     let mut pipeline = scancraft_pipeline::pipeline_with(&config, 250.0, 500.0, &options).unwrap();
     pipeline.start_locating(&tracker);
 
-    scancraft_core::prof::set_enabled(true);
-    let _ = scancraft_core::prof::take_report();
     let mut first_ms = 0.0f64;
     let mut max_unknown_ms = 0.0f64;
+    let mut max_unknown_fits = 0usize;
     for step in 0..12u64 {
         let idx = 220 + step;
         let mut frame = MockDevice::scan_frame(&config, &motion, idx);
@@ -835,38 +837,36 @@ fn continue_pass_on_turntable_bounds_work_per_frame() {
         let t0 = Instant::now();
         let status = pipeline.process(&frame, &mut tracker);
         let dt = t0.elapsed().as_secs_f64() * 1000.0;
+        let fits = tracker.search_fits();
+        eprintln!("[C-mock] unk step {step}: {dt:.1} ms, {fits} search fits");
+        assert!(fits <= MAX_FITS_PER_FRAME, "unseen side step {step}: {fits} search fits (limit {MAX_FITS_PER_FRAME})");
         if step == 0 {
             first_ms = dt;
-            let report = scancraft_core::prof::take_report();
-            eprintln!("[C-mock] frame 0 (unknown): {dt:.1} ms; spans={report:?}");
         }
         max_unknown_ms = max_unknown_ms.max(dt);
+        max_unknown_fits = max_unknown_fits.max(fits);
         if let Some(s) = status {
             assert_eq!(s.state, TrackingState::Lost, "unseen side step {step} must not fuse");
         }
     }
-    scancraft_core::prof::set_enabled(false);
-    eprintln!("[C-mock] unknown 12 frames: first={first_ms:.1} ms, max={max_unknown_ms:.1} ms");
+    eprintln!("[C-mock] unknown 12 frames: first={first_ms:.1} ms, max={max_unknown_ms:.1} ms, max fits={max_unknown_fits}");
 
-    scancraft_core::prof::set_enabled(true);
-    let _ = scancraft_core::prof::take_report();
     let mut max_known_ms = 0.0f64;
-    let mut worst_known_spans = Vec::new();
+    let mut max_known_fits = 0usize;
     let mut placed = None;
     for step in 0..24u64 {
         let idx = 50 + step;
         let mut frame = MockDevice::scan_frame(&config, &motion, idx);
         frame.frame_index = 20 + step;
         frame.timestamp_ms = (20 + step) * motion.period_ms;
-        let _ = scancraft_core::prof::take_report();
         let t0 = Instant::now();
         let Some(status) = pipeline.process(&frame, &mut tracker) else { continue };
         let dt = t0.elapsed().as_secs_f64() * 1000.0;
-        let rep = scancraft_core::prof::take_report();
-        if dt > max_known_ms {
-            max_known_ms = dt;
-            worst_known_spans = rep;
-        }
+        let fits = tracker.search_fits();
+        eprintln!("[C-mock] known step {step}: {dt:.1} ms, {fits} search fits");
+        assert!(fits <= MAX_FITS_PER_FRAME, "known side step {step}: {fits} search fits (limit {MAX_FITS_PER_FRAME})");
+        max_known_ms = max_known_ms.max(dt);
+        max_known_fits = max_known_fits.max(fits);
         if status.state != TrackingState::Lost {
             let truth = MockDevice::scan_truth(&config, &motion, idx);
             let want = compose(&truth0.inverse(), &truth);
@@ -875,10 +875,10 @@ fn continue_pass_on_turntable_bounds_work_per_frame() {
             break;
         }
     }
-    scancraft_core::prof::set_enabled(false);
-    eprintln!("[C-mock] known: max={max_known_ms:.1} ms, placed={placed:?}, spans={worst_known_spans:?}");
+    eprintln!("[C-mock] known: max={max_known_ms:.1} ms, max fits={max_known_fits}, placed={placed:?}");
     let (step, rot_err, trans_err) = placed.expect("known side after unknown frames must lock");
     assert!(rot_err < 3.0 && trans_err < 10.0, "step {step}: {rot_err:.2} deg / {trans_err:.2} mm");
-    let worst = max_unknown_ms.max(max_known_ms);
-    assert!(worst <= 250.0, "longest locating frame on MockDevice took {worst:.1} ms (limit 250 ms)");
+    let worst_ms = max_unknown_ms.max(max_known_ms);
+    let worst_fits = max_unknown_fits.max(max_known_fits);
+    eprintln!("[C-mock] worst frame: {worst_ms:.1} ms, {worst_fits} search fits (limit {MAX_FITS_PER_FRAME})");
 }

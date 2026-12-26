@@ -82,6 +82,91 @@ pub(crate) fn huber_scale(gate: f32) -> f64 {
     (gate as f64 * 0.25).max(0.5)
 }
 
+/// Below this many visited points an accumulation stays sequential: the plain loop is fast enough
+/// and bit-identical to the plain loop. Larger ones run in ordered chunks (below).
+const PAR_MIN_POINTS: usize = 1000;
+/// Visited points per parallel chunk of [`accumulate`].
+const PAR_CHUNK_POINTS: usize = 1024;
+
+/// One Gauss-Newton accumulation over the source, visited every `step`-th point. Chunks are
+/// multiples of `step`, so each chunk visits exactly the points the plain loop would visit in its
+/// place, and the partial sums fold in chunk order: the result is deterministic, and a replay
+/// matches the live run bit for bit.
+#[allow(clippy::too_many_arguments)]
+fn accumulate(
+    source: &[(Vec3, Vec3)],
+    step: usize,
+    rot: DQuat,
+    trans: DVec3,
+    target: &PlaneTarget,
+    gate_sq: f32,
+    huber: f64,
+) -> ([[f64; 6]; 6], [f64; 6], usize) {
+    let visited = source.len().div_ceil(step);
+    if visited < PAR_MIN_POINTS {
+        return accumulate_slice(source, step, rot, trans, target, gate_sq, huber);
+    }
+    use rayon::prelude::*;
+    let partials: Vec<_> = source
+        .par_chunks(PAR_CHUNK_POINTS * step)
+        .map(|chunk| accumulate_slice(chunk, step, rot, trans, target, gate_sq, huber))
+        .collect();
+    let mut ata = [[0.0f64; 6]; 6];
+    let mut atb = [0.0f64; 6];
+    let mut used = 0usize;
+    for (pa, pb, pu) in partials {
+        for a in 0..6 {
+            atb[a] += pb[a];
+            for b in a..6 {
+                ata[a][b] += pa[a][b];
+            }
+        }
+        used += pu;
+    }
+    (ata, atb, used)
+}
+
+/// The plain accumulation loop over `slice`, visiting every `step`-th point.
+#[allow(clippy::too_many_arguments)]
+fn accumulate_slice(
+    slice: &[(Vec3, Vec3)],
+    step: usize,
+    rot: DQuat,
+    trans: DVec3,
+    target: &PlaneTarget,
+    gate_sq: f32,
+    huber: f64,
+) -> ([[f64; 6]; 6], [f64; 6], usize) {
+    let mut ata = [[0.0f64; 6]; 6];
+    let mut atb = [0.0f64; 6];
+    let mut used = 0usize;
+    for &(p, n_src) in slice.iter().step_by(step) {
+        let pw = rot * p.as_dvec3() + trans;
+        let (d_sq, i) = target.nearest(pw.as_vec3());
+        if d_sq > gate_sq {
+            continue;
+        }
+        let n = target.normals[i].as_dvec3();
+        // Reject pairs whose surfaces face different ways (wrong side / wrong surface).
+        if (rot * n_src.as_dvec3()).dot(n) < 0.5 {
+            continue;
+        }
+        let q = Vec3::from_array(target.points[i]).as_dvec3();
+        let r = n.dot(pw - q);
+        let w = if r.abs() <= huber { 1.0 } else { huber / r.abs() };
+        let c = pw.cross(n);
+        let j = [c.x, c.y, c.z, n.x, n.y, n.z];
+        for a in 0..6 {
+            atb[a] -= w * j[a] * r;
+            for b in a..6 {
+                ata[a][b] += w * j[a] * j[b];
+            }
+        }
+        used += 1;
+    }
+    (ata, atb, used)
+}
+
 fn align_impl(source: &[(Vec3, Vec3)], target: &PlaneTarget, guess: Transform, gates_mm: &[f32], iterations: usize, settle: bool) -> AlignResult {
     let _al = scancraft_core::prof::span("x.align");
     let mut rot = guess.rotation.as_dquat();
@@ -93,71 +178,19 @@ fn align_impl(source: &[(Vec3, Vec3)], target: &PlaneTarget, guess: Transform, g
 
     let (few, many) = COARSE_POINTS;
     let coarse_step = if settle && source.len() >= 2 * few { source.len().div_ceil(many).max(2) } else { 1 };
-    let accumulate_slice = |slice: &[(Vec3, Vec3)], step: usize, rot: DQuat, trans: DVec3, gate_sq: f32, huber: f64| -> ([[f64; 6]; 6], [f64; 6], usize) {
-        let mut ata = [[0.0f64; 6]; 6];
-        let mut atb = [0.0f64; 6];
-        let mut used = 0usize;
-        for &(p, n_src) in slice.iter().step_by(step) {
-            let pw = rot * p.as_dvec3() + trans;
-            let (d_sq, i) = target.nearest(pw.as_vec3());
-            if d_sq > gate_sq {
-                continue;
-            }
-            let n = target.normals[i].as_dvec3();
-            // Reject pairs whose surfaces face different ways (wrong side / wrong surface).
-            if (rot * n_src.as_dvec3()).dot(n) < 0.5 {
-                continue;
-            }
-            let q = Vec3::from_array(target.points[i]).as_dvec3();
-            let r = n.dot(pw - q);
-            let w = if r.abs() <= huber { 1.0 } else { huber / r.abs() };
-            let c = pw.cross(n);
-            let j = [c.x, c.y, c.z, n.x, n.y, n.z];
-            for a in 0..6 {
-                atb[a] -= w * j[a] * r;
-                for b in a..6 {
-                    ata[a][b] += w * j[a] * j[b];
-                }
-            }
-            used += 1;
-        }
-        (ata, atb, used)
-    };
-    let run_gate = |rot: &mut DQuat, trans: &mut DVec3, gate: f32, step: usize, limit: usize| -> Option<usize> {
-        use rayon::prelude::*;
+    for (stage, &gate) in gates_mm.iter().enumerate() {
+        let last = stage + 1 == gates_mm.len();
+        let step = if last { 1 } else { coarse_step };
+        let fine = settle && last;
+        let limit = if fine { iterations.saturating_add(20) } else { iterations };
         let gate_sq = gate * gate;
         // Huber threshold: a fraction of the gate, but never below the sensor noise level.
         let huber = huber_scale(gate);
-        let mut last_used = 0usize;
         for _ in 0..limit {
-            let (mut ata, atb, used) = if source.len() / step >= 1000 {
-                // Parallel per-chunk accumulate, then deterministic ordered fold so replay matches live.
-                // Align chunk size to a multiple of `step` so `step_by(step)` visits the exact same points.
-                let chunk_len = (1024 / step).max(1) * step;
-                let partials: Vec<_> = source
-                    .par_chunks(chunk_len)
-                    .map(|chunk| accumulate_slice(chunk, step, *rot, *trans, gate_sq, huber))
-                    .collect();
-                let mut ata = [[0.0f64; 6]; 6];
-                let mut atb = [0.0f64; 6];
-                let mut used = 0usize;
-                for (pa, pb, pu) in partials {
-                    for a in 0..6 {
-                        atb[a] += pb[a];
-                        for b in a..6 {
-                            ata[a][b] += pa[a][b];
-                        }
-                    }
-                    used += pu;
-                }
-                (ata, atb, used)
-            } else {
-                accumulate_slice(source, step, *rot, *trans, gate_sq, huber)
-            };
+            let (mut ata, atb, used) = accumulate(source, step, rot, trans, target, gate_sq, huber);
             if used < 12 {
-                return None;
+                return empty;
             }
-            last_used = used;
             // Light Levenberg damping: directions the geometry does not constrain (e.g. sliding
             // along a flat wall) stay where the guess put them instead of making the system singular.
             let trace: f64 = (0..6).map(|a| ata[a][a]).sum();
@@ -167,12 +200,12 @@ fn align_impl(source: &[(Vec3, Vec3)], target: &PlaneTarget, guess: Transform, g
                     ata[a][b] = ata[b][a];
                 }
             }
-            let Some(x) = solve6(ata, atb) else { return None };
+            let Some(x) = solve6(ata, atb) else { return empty };
             let omega = DVec3::new(x[0], x[1], x[2]);
             let dt = DVec3::new(x[3], x[4], x[5]);
             let d_rot = if omega.length() > 1e-12 { DQuat::from_scaled_axis(omega) } else { DQuat::IDENTITY };
-            *rot = (d_rot * *rot).normalize();
-            *trans = d_rot * *trans + dt;
+            rot = (d_rot * rot).normalize();
+            trans = d_rot * trans + dt;
             // A small normal residual can hide a large tangential slide.
             // Test the actual pose update. At 0.4 m this stops below
             // 0.005 mm, one percent of the Huber noise floor.
@@ -180,55 +213,20 @@ fn align_impl(source: &[(Vec3, Vec3)], target: &PlaneTarget, guess: Transform, g
                 break;
             }
         }
-        Some(last_used)
-    };
-    for (stage, &gate) in gates_mm.iter().enumerate() {
-        let last = stage + 1 == gates_mm.len();
-        let fine = settle && last;
-        if fine && coarse_step > 1 {
-            // Settle into the fine basin on the coarse subsample (~2000 pts) first, then polish
-            // on every point so large non-matching frames never burn 26 full-cloud iterations.
-            let Some(used) = run_gate(&mut rot, &mut trans, gate, coarse_step, 20) else {
-                return empty;
-            };
-            let coarse_len = source.len().div_ceil(coarse_step);
-            if used.saturating_mul(4) >= coarse_len {
-                if run_gate(&mut rot, &mut trans, gate, 1, iterations).is_none() {
-                    return empty;
-                }
-            }
-        } else {
-            let step = if last { 1 } else { coarse_step };
-            let limit = if fine { iterations.saturating_add(20) } else { iterations };
-            if run_gate(&mut rot, &mut trans, gate, step, limit).is_none() {
-                return empty;
-            }
-        }
     }
 
     // Score with the finest gate.
     let gate = gates_mm.last().copied().unwrap_or(1.0);
-    let gate_sq = gate * gate;
-    let score_slice = |slice: &[(Vec3, Vec3)]| -> (usize, f64) {
-        let (mut inliers, mut sq) = (0usize, 0.0f64);
-        for &(p, n_src) in slice {
-            let pw = rot * p.as_dvec3() + trans;
-            let (d_sq, i) = target.nearest(pw.as_vec3());
-            if d_sq <= gate_sq && (rot * n_src.as_dvec3()).dot(target.normals[i].as_dvec3()) >= 0.5 {
-                let r = target.normals[i].as_dvec3().dot(pw - Vec3::from_array(target.points[i]).as_dvec3());
-                sq += r * r;
-                inliers += 1;
-            }
+    let (mut inliers, mut sq) = (0usize, 0.0f64);
+    for &(p, n_src) in source {
+        let pw = rot * p.as_dvec3() + trans;
+        let (d_sq, i) = target.nearest(pw.as_vec3());
+        if d_sq <= gate * gate && (rot * n_src.as_dvec3()).dot(target.normals[i].as_dvec3()) >= 0.5 {
+            let r = target.normals[i].as_dvec3().dot(pw - Vec3::from_array(target.points[i]).as_dvec3());
+            sq += r * r;
+            inliers += 1;
         }
-        (inliers, sq)
-    };
-    let (inliers, sq) = if source.len() >= 2000 {
-        use rayon::prelude::*;
-        let partials: Vec<_> = source.par_chunks(1024).map(score_slice).collect();
-        partials.into_iter().fold((0usize, 0.0f64), |(i0, s0), (i1, s1)| (i0 + i1, s0 + s1))
-    } else {
-        score_slice(source)
-    };
+    }
     AlignResult {
         pose: Transform { rotation: Quat::from(rot.as_quat()), translation: trans.as_vec3(), scale: Vec3::ONE },
         inliers,

@@ -553,6 +553,10 @@ const NATIVE_DEPTH_INLIERS: usize = 300;
 pub const MAX_QUICK_STEP_MS: u64 = 200;
 pub const MAX_QUICK_STEP_MM: f32 = 60.0;
 pub const MAX_QUICK_STEP_DEG: f32 = 25.0;
+/// Stored views the wide search of a locating frame (Continue Pass) is started from at most; the
+/// next group follows on the next frame, so no frame stalls on a long pass (2026-12-26). The fits
+/// run on a sample of the frame, so this bounds the work per frame however large the frame is.
+const LOCATE_VIEWS_PER_FRAME: usize = 32;
 /// A gap longer than this makes the last accepted pose stale: it is no evidence about the next one
 /// (the scanner may have been covered or paused), so no step limit applies.
 pub const STALE_POSE_MS: u64 = 1000;
@@ -695,6 +699,10 @@ pub struct Tracker {
     track_only: bool,
     /// Turntable recovery explicitly registers a frame whose prediction may span a gap.
     recovery_only: bool,
+    /// Search fits (screened starts, locating fits, look-alike pairs, beside trials) the current
+    /// frame has run, reset by [`set_frame_context`](Self::set_frame_context): what the wide
+    /// search costs per frame, bounded since 2026-12-26 and asserted by the tests.
+    search_fits: std::sync::atomic::AtomicUsize,
     /// Set while a frame of a pose-led depth source is registered (`register_pose_led`): a frame
     /// too sparse to align that has no fixed pose is counted as a frame without a pose instead of
     /// leaving the state as it was.
@@ -811,6 +819,7 @@ impl Tracker {
             seed_state: SeedState::None,
             track_only: false,
             recovery_only: false,
+            search_fits: std::sync::atomic::AtomicUsize::new(0),
             pose_led: false,
             fusion_points: None,
             fusion_depth_mm: None,
@@ -1081,6 +1090,7 @@ impl Tracker {
 
     /// Device time and pose source of the frame about to be registered.
     pub fn set_frame_context(&mut self, frame_index: u64, device_ms: u64, colour_pose: bool) {
+        self.search_fits.store(0, std::sync::atomic::Ordering::Relaxed);
         // A device clock that went back (a new session, a reconnect) makes the last accepted pose
         // and the lost-since time meaningless.
         if self.last_accepted.is_some_and(|(ms, _)| device_ms < ms) {
@@ -1328,6 +1338,17 @@ impl Tracker {
     /// from a non-colour start that agrees is accepted by itself and never gets here.
     fn colour_alone_accepted(&self, inliers: usize, independent_best: usize) -> bool {
         inliers >= COLOUR_ALONE_FACTOR * self.registration_limit.max(1) && 2 * inliers >= 3 * independent_best
+    }
+
+    /// Search fits (screened starts, locating fits, look-alike pairs, beside trials) the current
+    /// frame has run since [`set_frame_context`](Self::set_frame_context) reset the count.
+    pub fn search_fits(&self) -> usize {
+        self.search_fits.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Counts one search fit of the current frame ([`search_fits`](Self::search_fits)).
+    pub(crate) fn count_search_fit(&self) {
+        self.search_fits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// True while the tracker is finding its place in its model ([`begin_locating`](Self::begin_locating))
@@ -2553,8 +2574,27 @@ impl Tracker {
                 }
             }
             let views = self.view_starts(source);
-            frames = Self::screening_frames(views.len());
-            guesses.extend(self.screen(source, target, depth, &views, self.locate_attempts).into_iter().map(|p| (p, true)));
+            // The wide search over the stored views is bounded per frame: a few views a frame,
+            // the next group on the next frame, so the first frame that shows no known surface
+            // cannot stall on a long pass (2026-12-26). No place is taken before every group was
+            // tried (`frames` below), as before.
+            frames = views.len().div_ceil(LOCATE_VIEWS_PER_FRAME);
+            let group = views.len().min(LOCATE_VIEWS_PER_FRAME);
+            let first = self.locate_attempts * group;
+            let subset: Vec<Transform> = (0..group).map(|i| views[(first + i) % views.len()]).collect();
+            // Best first: while a candidate waits for confirmation, the stored views nearest to it
+            // are tried every frame as well, so an independent start lands next to the candidate on
+            // the next frame instead of waiting for its group's turn.
+            if let Some(candidate) = self.locate_candidate {
+                let rank = |p: &Transform| {
+                    p.translation.distance(candidate.translation) + 200.0 * p.rotation.angle_between(candidate.rotation)
+                };
+                let mut nearest: Vec<Transform> = views.clone();
+                nearest.sort_by(|a, b| rank(a).total_cmp(&rank(b)));
+                nearest.truncate(LOCATE_VIEWS_PER_FRAME / 2);
+                guesses.extend(self.screen(source, target, depth, &nearest, 0).into_iter().map(|p| (p, true)));
+            }
+            guesses.extend(self.screen(source, target, depth, &subset, 0).into_iter().map(|p| (p, true)));
             let beside: Vec<Transform> = [self.locate_candidate, Some(self.current_pose)]
                 .into_iter()
                 .flatten()
@@ -2633,13 +2673,20 @@ impl Tracker {
         let checks = fence.map(|f| self.place_checks(source, f));
         let mut refused = None;
         let locate_fit = if geometry { point_to_plane::settled } else { align };
+        // A large frame is strided down for the search fits so no frame stalls on one fit; the
+        // support gate scales with the points the fit ran on.
+        let fit_source = recovery::search_points(source, recovery::SEARCH_FIT_POINTS);
+        let support = self.search_support(self.registration_limit, fit_source.len(), source.len());
         let fits: Vec<_> = guesses
             .par_iter()
-            .map(|(guess, _)| locate_fit(source, target, *guess, &self.config.gates_mm, self.config.iterations_per_gate))
+            .map(|(guess, _)| {
+                self.count_search_fit();
+                locate_fit(&fit_source, target, *guess, &self.config.gates_mm, self.config.iterations_per_gate)
+            })
             .collect();
         for (i, ((guess, independent), r)) in guesses.into_iter().zip(fits).enumerate() {
             let c = depth.map_or(0.0, |(d, k)| self.visibility_conflict(&r.pose, d, k));
-            if r.inliers >= self.registration_limit
+            if r.inliers >= support
                 && r.inlier_ratio >= self.config.relocalize_min_inlier_ratio.max(self.config.min_inlier_ratio)
                 && r.rmse_mm <= self.config.max_rmse_mm
                 && c <= self.config.relocalize_max_visibility_conflict.min(self.config.max_visibility_conflict)
@@ -2651,7 +2698,7 @@ impl Tracker {
                 })
             {
                 let gate = self.config.gates_mm.last().copied().unwrap_or(1.0);
-                let share = if geometry { point_to_plane::agreement(source, target, &r.pose, gate) } else { 0.0 };
+                let share = if geometry { point_to_plane::agreement(&fit_source, target, &r.pose, gate) } else { 0.0 };
                 let score = recovery::evidence(&point_to_plane::AlignResult { inlier_ratio: share, ..r }, c, self.config.max_rmse_mm);
                 found.push(recovery::Fit { result: r, conflict: c, score });
                 if independent && candidate.is_some_and(|p| self.confirms(&r.pose, &p)) && confirming.as_ref().is_none_or(|(a, _)| better(&r, a)) {
@@ -2678,7 +2725,7 @@ impl Tracker {
                 if conflict <= self.config.relocalize_max_visibility_conflict.min(self.config.max_visibility_conflict) && self.colour_consistent(&result.pose)
                     && checks.as_ref().is_none_or(|k| self.refuses_place(k, target, &result, conflict).is_none())
                 {
-                    let inlier_ratio = point_to_plane::agreement(source, target, &result.pose, gate);
+                    let inlier_ratio = point_to_plane::agreement(&fit_source, target, &result.pose, gate);
                     let score = recovery::evidence(&point_to_plane::AlignResult { inlier_ratio, ..result }, conflict, self.config.max_rmse_mm);
                     *fit = recovery::Fit { result, conflict, score };
                 }

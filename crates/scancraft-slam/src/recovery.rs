@@ -24,7 +24,8 @@ const RETURN_TURN_MAX_DEG: f32 = 75.;
 /// seen every side of the part.
 const SIDE_STEP_DEG: f32 = 2. * TURN_SLACK_DEG;
 /// Stored views one frame is started from while its place is open ([`Tracker::screen`]); a longer
-/// pass takes them in turns.
+/// pass takes them in turns. The fits run on a sample of the frame ([`sampled`]), so a group is
+/// bounded work however large the frame is.
 const SCREENED_VIEWS: usize = 64;
 /// Handheld: share of the points off the frame's largest flat piece that such a return must
 /// explain, the same half that [`TrackerConfig::relocalize_min_inlier_ratio`] asks of the whole
@@ -559,6 +560,17 @@ impl Tracker {
         fit.inlier_ratio >= least.max(self.config.min_inlier_ratio)
     }
 
+    /// The support a fit must have when it ran on `fit_len` of the frame's `full_len` points: the
+    /// same share of the points, so capping a large frame ([`search_points`]) neither loosens nor
+    /// tightens the gate.
+    pub(super) fn search_support(&self, limit: usize, fit_len: usize, full_len: usize) -> usize {
+        if full_len == 0 || fit_len >= full_len {
+            limit
+        } else {
+            (limit * fit_len).div_ceil(full_len)
+        }
+    }
+
     /// Turntable: the best fit next to `fit`. A round part resists a turn about its axis so little
     /// that a fit stops several millimetres beside a better place. So start again a few millimetres
     /// on in the direction that the surface resists least, and go on from the best. Not by hand: the
@@ -581,15 +593,16 @@ impl Tracker {
         let Some(&gate) = fine.last() else {
             return fit;
         };
-        // Trial shifts run on at most 2000 points so large frames stay bounded; if a shift improves
-        // on the initial fit, polish the winner once on every point.
-        let sub_step = source.len().div_ceil(2000).max(1);
-        let sub: Vec<(Vec3, Vec3)> = if sub_step > 1 {
-            source.iter().step_by(sub_step).copied().collect()
+        // Trials run on at most [`BESIDE_POINTS`] points so a large frame stays bounded; a shift
+        // that improves on the initial fit is polished once on every point and kept only if it
+        // wins there too. On a small frame nothing changes.
+        let trial_owned;
+        let trial: &[(Vec3, Vec3)] = if source.len() > BESIDE_POINTS {
+            trial_owned = search_points(source, BESIDE_POINTS);
+            &trial_owned
         } else {
-            Vec::new()
+            source
         };
-        let trial: &[(Vec3, Vec3)] = if sub.is_empty() { source } else { &sub };
         let value = |pts: &[(Vec3, Vec3)], fit: &AlignResult| {
             let inlier_ratio = point_to_plane::agreement(pts, target, &fit.pose, gate);
             evidence(
@@ -610,6 +623,7 @@ impl Tracker {
             let fits: Vec<_> = BESIDE_MM
                 .par_iter()
                 .map(|&mm| {
+                    self.count_search_fit();
                     let start = weakest.moved(&best.1.pose, mm);
                     let iterations = self.config.iterations_per_gate;
                     let fit = point_to_plane::settled(trial, target, start, fine, iterations);
@@ -627,9 +641,20 @@ impl Tracker {
             best = better;
             moved = true;
         }
-        if moved && !sub.is_empty() {
-            let polished = point_to_plane::settled(source, target, best.1.pose, fine, self.config.iterations_per_gate);
-            if self.enough_support(&polished) && self.reachable(&polished.pose) && value(source, &polished) > value(source, &fit) {
+        if moved && trial.len() < source.len() {
+            // The polish and its judgement run on at most [`SEARCH_FIT_POINTS`] points too, so a
+            // large frame stays bounded; on a small frame this is every point, as before.
+            let work_owned;
+            let work: &[(Vec3, Vec3)] = if source.len() > SEARCH_FIT_POINTS {
+                work_owned = search_points(source, SEARCH_FIT_POINTS);
+                &work_owned
+            } else {
+                source
+            };
+            let polished =
+                point_to_plane::settled(work, target, best.1.pose, fine, self.config.iterations_per_gate);
+            self.count_search_fit();
+            if self.enough_support(&polished) && self.reachable(&polished.pose) && value(work, &polished) > value(work, &fit) {
                 return polished;
             }
             return fit;
@@ -665,6 +690,7 @@ impl Tracker {
         let mut fits: Vec<(f32, Transform)> = (0..group)
             .into_par_iter()
             .filter_map(|i| {
+                self.count_search_fit();
                 let start = starts[(first + i) % starts.len()];
                 // Fast pass first (no extra +20 fine iterations on non-matching starts);
                 // only settle starts that actually come near the acceptance bar.
@@ -837,7 +863,10 @@ impl Tracker {
             }
             let settled: Vec<AlignResult> = tried[before..]
                 .par_iter()
-                .map(|start| settled(&sample, *start))
+                .map(|start| {
+                    self.count_search_fit();
+                    settled(&sample, *start)
+                })
                 .collect();
             for fit in settled {
                 let explains = fit.inlier_ratio >= self.config.min_inlier_ratio
@@ -872,6 +901,7 @@ impl Tracker {
             .places
             .par_iter()
             .map(|place| {
+                self.count_search_fit();
                 let fit = settled(&sample, place.last);
                 self.same_place(place, &fit.pose, now)
                     && (conflict_at(&fit.pose).max(seen_through(&fit.pose)) > conflict_limit(&fit)
@@ -894,10 +924,15 @@ impl Tracker {
             (true, false) => RETURN_PLACES.0,
             (true, true) => RETURN_PLACES.1,
         };
-        // One place with the whole frame: whether it passes every check, else why not.
+        // One place with the whole frame: whether it passes every check, else why not. A large frame
+        // is strided down for these fits ([`search_points`]); the support floor scales with it.
+        let fit_source = search_points(source, SEARCH_FIT_POINTS);
+        let support = self.search_support(self.registration_limit, fit_source.len(), source.len());
+        let reference = self.search_support(self.reference_limit(), fit_source.len(), source.len());
         let worth_a_look = |fit: &AlignResult| self.enough_support(fit) && fit.rmse_mm <= noise;
         let judge = |start: &Transform, any_turn: bool| {
-            let mut fit = settled(source, *start);
+            self.count_search_fit();
+            let mut fit = settled(&fit_source, *start);
             // Handheld the full fit passes every check by itself, wherever the sparse one stopped.
             let stable = anywhere || self.same_fit(start, &fit.pose);
             if worth_a_look(&fit) {
@@ -906,9 +941,9 @@ impl Tracker {
             let conflict = conflict_at(&fit.pose);
             let contradicted = conflict.max(seen_through(&fit.pose));
             let floor = if large_pose_step(&last, &fit.pose) {
-                self.registration_limit.max(self.reference_limit())
+                support.max(reference)
             } else {
-                self.registration_limit
+                support
             };
             let reason = if only_flat(&fit.pose) {
                 "flat"
@@ -930,7 +965,7 @@ impl Tracker {
             };
             // The places left all explain the frame: now one that the pass knows only in part
             // must not lose for that.
-            let judged: &[(Vec3, Vec3)] = if anywhere { &shape.points } else { source };
+            let judged: &[(Vec3, Vec3)] = if anywhere { &shape.points } else { &fit_source };
             let mut agreeing = fit;
             agreeing.inlier_ratio = point_to_plane::agreement(judged, target, &fit.pose, gate);
             let place = Fit {
@@ -1086,6 +1121,20 @@ const ALIKE_RESIDUAL: f32 = std::f32::consts::SQRT_2;
 /// Stored-view pairs checked per frame by [`AlikeCheck::step`], bounding per-frame work while
 /// finishing in 1–3 frames on typical passes.
 const ALIKE_PAIRS_PER_FRAME: usize = 44;
+/// Points a search fit runs on at most: a large frame is strided down to this many, so the frame
+/// that searches it cannot stall on one fit (2026-12-26). The support a fit must have scales with
+/// the points it ran on ([`Tracker::search_support`]).
+pub(super) const SEARCH_FIT_POINTS: usize = 1500;
+/// Points [`Tracker::beside`] trials run on at most; the winner is polished on every point once.
+pub(super) const BESIDE_POINTS: usize = 2000;
+
+/// `source` strided down to at most `cap` points, keeping the frame's spread.
+pub(super) fn search_points(source: &[(Vec3, Vec3)], cap: usize) -> Vec<(Vec3, Vec3)> {
+    if source.len() <= cap {
+        return source.to_vec();
+    }
+    source.iter().step_by(source.len().div_ceil(cap)).copied().collect()
+}
 
 struct AlikeView {
     keyframe_idx: usize,
@@ -1125,18 +1174,24 @@ impl AlikeCheck {
         let apart = |a: &Transform, b: &Transform| {
             a.rotation.angle_between(b.rotation).to_degrees() > SIDES_APART_DEG
         };
-        let views: Vec<AlikeView> = spread(ALIKE_VIEWS.0)
-            .into_iter()
-            .filter_map(|(idx, a)| {
-                let raw: Vec<(Vec3, Vec3)> = a.registration.iter().map(PackedPoint::unpack).collect();
-                let shape = off_plane(&raw, 2. * gate, 3. * fence);
-                if !shape.enough() {
-                    return None;
-                }
-                let points = sampled(&raw);
-                Some(AlikeView { keyframe_idx: idx, pose: a.pose, points, shape })
-            })
-            .collect();
+        let views: Vec<AlikeView> = {
+            // The off-plane shape of each sampled view is independent: prepare them in parallel so
+            // the first locating frame does not stall on the construction (2026-12-26).
+            use rayon::prelude::*;
+            let prepared: Vec<Option<AlikeView>> = spread(ALIKE_VIEWS.0)
+                .into_par_iter()
+                .map(|(idx, a)| {
+                    let raw: Vec<(Vec3, Vec3)> = a.registration.iter().map(PackedPoint::unpack).collect();
+                    let shape = off_plane(&raw, 2. * gate, 3. * fence);
+                    if !shape.enough() {
+                        return None;
+                    }
+                    let points = sampled(&raw);
+                    Some(AlikeView { keyframe_idx: idx, pose: a.pose, points, shape })
+                })
+                .collect();
+            prepared.into_iter().flatten().collect()
+        };
         let mut b_views: Vec<&Keyframe> = Vec::new();
         for (_, b) in spread(ALIKE_VIEWS.1) {
             let b_world = b.pose.transform_point3(b.centroid);
@@ -1198,6 +1253,7 @@ impl AlikeCheck {
             a.rotation.angle_between(b.rotation).to_degrees() > SIDES_APART_DEG
         };
         let found = batch.par_iter().any(|&(ai, start)| {
+            tracker.count_search_fit();
             let a = &self.views[ai];
             // Fast pass first (no extra +20 fine iterations on non-matching pairs); only settle
             // pairs that come near the inlier/residual bar and explain part of the off-plane shape.

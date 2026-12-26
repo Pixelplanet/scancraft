@@ -96,7 +96,12 @@ impl Pass {
         self.frame += 1;
         self.tracker.set_frame_context(self.frame, ms, false);
         let turntable = self.tracker.turn_history.is_some();
-        let status = if turntable && self.tracker.lost_frames() > 0 {
+        // A lost turntable pass goes through `register_recovery`, as the pipeline sends it. A pass
+        // that is locating (Continue Pass) is the exception: the pipeline still calls `process`
+        // for it (its turntable region is not anchored while locating, so it is not recovery-only),
+        // and every frame must reach `locate_frame` — one frame without a fit may not end the
+        // search for good.
+        let status = if turntable && self.tracker.lost_frames() > 0 && !self.tracker.is_locating() {
             self.tracker.register_recovery(&cloud, Some(&depth), None)
         } else {
             self.tracker.register_with(&cloud, Some(&depth), None)
@@ -1302,37 +1307,46 @@ fn a_platter_stopped_during_a_loss_returns_when_sides_are_distinct() {
 #[test]
 fn continue_pass_bounds_work_per_frame_on_unknown_and_known_views() {
     use std::time::Instant;
-    let measure = |label: &str, pass: &mut Pass, scene: &Surface, from_ms: u64, frames: u64, path: &dyn Fn(u64) -> Transform| -> (Option<(u64, f32, f32)>, f64, f64) {
+    // The work a frame may cost is bounded in fits (screened starts, locating fits, look-alike
+    // pairs, beside trials), not in milliseconds: a time assert fails on a loaded computer. The
+    // times are only printed.
+    const MAX_FITS_PER_FRAME: usize = 150;
+    let measure = |label: &str, pass: &mut Pass, scene: &Surface, from_ms: u64, frames: u64, path: &dyn Fn(u64) -> Transform| -> (Option<(u64, f32, f32)>, f64, usize) {
         let mut first_ms = 0.0f64;
         let mut max_ms = 0.0f64;
+        let mut max_fits = 0usize;
         let mut found = None;
         for i in 0..frames {
             let ms = from_ms + i * 50;
             let t0 = Instant::now();
             let res = pass.see(ms, scene, &path(ms));
             let dt = t0.elapsed().as_secs_f64() * 1000.0;
+            let fits = pass.tracker.search_fits();
+            eprintln!("[C-bench] {label} frame {i}: {dt:.1} ms, {fits} search fits");
+            assert!(fits <= MAX_FITS_PER_FRAME, "{label} frame {i}: {fits} search fits (limit {MAX_FITS_PER_FRAME})");
             if i == 0 {
                 first_ms = dt;
             }
             max_ms = max_ms.max(dt);
+            max_fits = max_fits.max(fits);
             if let Some((mm, deg)) = res {
                 found = Some((i, mm, deg));
                 break;
             }
         }
-        eprintln!("[C-bench] {label}: first={first_ms:.1} ms, max={max_ms:.1} ms, found={found:?}, reason={}", pass.reason());
-        (found, first_ms, max_ms)
+        eprintln!("[C-bench] {label}: first={first_ms:.1} ms, max={max_ms:.1} ms, max fits={max_fits}, found={found:?}, reason={}", pass.reason());
+        (found, max_ms, max_fits)
     };
 
     // 1. Dense platter scene (three_things, 200 deg scanned): unknown side (270 deg) then known (65 deg).
     let platter_scene = three_things();
     let again_platter = on_a_platter(&platter_scene, true, 200, 0.4);
     let mut p_unknown = again_platter();
-    let (f_unk, _, max_unk) = measure("three_things unknown(270)", &mut p_unknown, &platter_scene, 100_000, 12, &|ms| above(270. - (ms - 100_000) as f32 * 0.004));
+    let (f_unk, max_unk, fits_unk) = measure("three_things unknown(270)", &mut p_unknown, &platter_scene, 100_000, 12, &|ms| above(270. - (ms - 100_000) as f32 * 0.004));
     assert!(f_unk.is_none(), "unknown side must not lock: {f_unk:?}");
 
     let mut p_known = again_platter();
-    let (f_kn, _, max_kn) = measure("three_things known(65)", &mut p_known, &platter_scene, 100_000, 16, &|ms| above(65. - (ms - 100_000) as f32 * 0.004));
+    let (f_kn, max_kn, fits_kn) = measure("three_things known(65)", &mut p_known, &platter_scene, 100_000, 16, &|ms| above(65. - (ms - 100_000) as f32 * 0.004));
     assert!(f_kn.is_some_and(|(_, mm, deg)| mm < 5. && deg < 2.), "known side must lock: {f_kn:?} {}", p_known.reason());
 
     // 2. Full-turn post (uneven, 360 deg scanned): unknown surface (ground) then known side (90 deg).
@@ -1350,13 +1364,14 @@ fn continue_pass_bounds_work_per_frame_on_unknown_and_known_views() {
     };
     let unknown_scene = plate(ground);
     let mut u_unk = make_uneven();
-    let (fu_unk, _, max_u_unk) = measure("uneven unknown(ground)", &mut u_unk, &unknown_scene, 60_000, 10, &|_| at_x(0.));
+    let (fu_unk, max_u_unk, fits_u_unk) = measure("uneven unknown(ground)", &mut u_unk, &unknown_scene, 60_000, 10, &|_| at_x(0.));
     assert!(fu_unk.is_none(), "unrelated surface must not lock: {fu_unk:?}");
 
     let mut u_kn = make_uneven();
-    let (fu_kn, _, max_u_kn) = measure("uneven known(90)", &mut u_kn, &uneven_scene, 60_000, 16, &|ms| turned(90. - (ms - 60_000) as f32 * 0.002));
+    let (fu_kn, max_u_kn, fits_u_kn) = measure("uneven known(90)", &mut u_kn, &uneven_scene, 60_000, 16, &|ms| turned(90. - (ms - 60_000) as f32 * 0.002));
     assert!(fu_kn.is_some_and(|(_, mm, deg)| mm < 5. && deg < 1.), "uneven known side must lock: {fu_kn:?} {}", u_kn.reason());
 
-    let worst = max_unk.max(max_kn).max(max_u_unk).max(max_u_kn);
-    assert!(worst <= 250.0, "longest locating frame took {worst:.1} ms (limit 250 ms)");
+    let worst_ms = max_unk.max(max_kn).max(max_u_unk).max(max_u_kn);
+    let worst_fits = fits_unk.max(fits_kn).max(fits_u_unk).max(fits_u_kn);
+    eprintln!("[C-bench] worst frame: {worst_ms:.1} ms, {worst_fits} search fits (limit {MAX_FITS_PER_FRAME})");
 }
