@@ -581,6 +581,18 @@ const LAPSED_LIMIT_FRAMES: usize = 150;
 const LAPSED_LIMIT_MS: u64 = 10_000;
 /// Lost frames after which a pass tracked by the joint fit also tries to re-locate.
 const JOINT_RELOCATE_AFTER: usize = 3;
+/// While lost under the joint fit, the old chain of starts runs only every this many lost
+/// frames (brief point 4, review finding 5); re-location already uses the same cadence.
+const JOINT_CHAIN_EVERY: usize = 3;
+
+/// Whether the old chain of starts may run on this lost frame under the joint fit: not before
+/// [`JOINT_RELOCATE_AFTER`] lost frames, then only every [`JOINT_CHAIN_EVERY`]th (brief point 4,
+/// review finding 5 — a lost frame cost about 600 ms because the chain ran on every frame on
+/// top of the joint fit). A frame the chain is not due on is rejected like the first lost
+/// frames are: dropped, never guessed.
+fn joint_chain_due(lost_frames: usize) -> bool {
+    lost_frames >= JOINT_RELOCATE_AFTER && lost_frames % JOINT_CHAIN_EVERY == 0
+}
 /// A pose that only RGB features support must have this many times the support limit.
 const COLOUR_ALONE_FACTOR: usize = 2;
 
@@ -596,6 +608,23 @@ fn distant_return_needs_both_model_and_frame_support() {
     assert!(!strong_return(800, 0.95, 900));
     assert!(!strong_return(2000, 0.7, 900));
     assert!(strong_return(1800, 0.8, 900));
+}
+
+/// Brief point 4 (review finding 5): the old chain of starts runs on the first lost frame it is
+/// due on exactly as before, then only every third lost frame — never on the frames between.
+#[test]
+fn lost_chain_runs_every_third_lost_frame_only() {
+    assert!(!joint_chain_due(0));
+    assert!(!joint_chain_due(1));
+    assert!(!joint_chain_due(2));
+    assert!(joint_chain_due(3), "the first chain run is the same frame as before");
+    assert!(!joint_chain_due(4));
+    assert!(!joint_chain_due(5));
+    assert!(joint_chain_due(6));
+    assert!(!joint_chain_due(7));
+    assert!(!joint_chain_due(8));
+    assert!(joint_chain_due(9));
+    assert!(joint_chain_due(150));
 }
 /// Share (percent) of the last settled support a re-location far from the last accepted pose needs.
 const SUPPORT_REFERENCE_SHARE: usize = 35;
@@ -1866,7 +1895,14 @@ impl Tracker {
             if let Some((r, c, label)) = self.joint_frame(&source, &target, depth) {
                 self.unconfirmed = None;
                 accepted = Some((r, c, false, label));
-            } else if self.lost_frames < JOINT_RELOCATE_AFTER {
+            } else if !joint_chain_due(self.lost_frames) {
+                // Brief point 4 (review finding 5): while lost, the old chain of starts below
+                // runs only on every JOINT_CHAIN_EVERYth lost frame — the cadence re-location
+                // already uses (`lost_frames % 3 == 0` below) — instead of on every frame on top
+                // of the joint fit. A skipped frame is rejected exactly like the first
+                // JOINT_RELOCATE_AFTER lost frames are today: dropped, never guessed. What the
+                // chain finds still needs `joint_vouches` below, so a frame it places on a
+                // cadence frame is judged the same as before.
                 return self.reject_registration(0, f32::INFINITY, 0.0);
             }
         }
