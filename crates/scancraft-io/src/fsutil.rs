@@ -164,7 +164,7 @@ impl AtomicFile {
             }
             rename_replace(&self.tmp, &self.path).map_err(IoError::from)
         })();
-        if result.is_err() {
+        if result.is_err() && !preserve_staged() {
             let _ = fs::remove_file(&self.tmp);
         }
         result
@@ -174,10 +174,13 @@ impl AtomicFile {
 impl Drop for AtomicFile {
     fn drop(&mut self) {
         if self.w.is_some() {
-            // Not finished: as a failed write, the temporary file goes. The writer is dropped
+            // Not finished: as a failed write, the temporary file goes, except in a journaled
+            // project save, where it may be the only copy of a new scan. The writer is dropped
             // first: a file still open cannot be removed on Windows.
             drop(self.w.take());
-            let _ = fs::remove_file(&self.tmp);
+            if !preserve_staged() {
+                let _ = fs::remove_file(&self.tmp);
+            }
         }
     }
 }
@@ -204,14 +207,19 @@ pub fn remove_after(path: &Path) {
     }
 }
 
-fn remove_any(path: &Path) {
+fn remove_any(path: &Path) -> bool {
     if let Err(e) = op_hook() {
         log::warn!("{} is no longer used and was not deleted: {e}", path.display());
-        return;
+        return false;
     }
     let removed = if path.is_dir() { fs::remove_dir_all(path) } else { fs::remove_file(path) };
-    if let Err(e) = removed.or_else(|e| if e.kind() == io::ErrorKind::NotFound { Ok(()) } else { Err(e) }) {
-        log::warn!("{} is no longer used and could not be deleted: {e}", path.display());
+    match removed {
+        Ok(()) => true,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => true,
+        Err(e) => {
+            log::warn!("{} is no longer used and could not be deleted: {e}", path.display());
+            false
+        }
     }
 }
 
@@ -736,6 +744,14 @@ struct StagedSet {
     unused: Vec<PathBuf>,
     /// Of `written`: those whose failure does not fail the save.
     optional: Vec<PathBuf>,
+    /// A journaled project save keeps every staged file on an error: any can be the only copy of
+    /// a new scan. Plain [`all_or_nothing`] sets keep their older clean-up behaviour.
+    preserve: bool,
+}
+
+/// Whether the set on this thread keeps its staged files when a write fails.
+fn preserve_staged() -> bool {
+    STAGED.with(|s| s.borrow().as_ref().is_some_and(|set| set.preserve))
 }
 
 thread_local! {
@@ -771,19 +787,25 @@ fn all_or_nothing_inner<T>(root: Option<&Path>, save: impl FnOnce() -> Result<T,
     if STAGED.with(|s| s.borrow().is_some()) {
         return save();
     }
-    /// Ends the set on every way out, also a panic: what was not renamed is deleted.
-    struct Clear;
+    /// Ends the set on every way out, also a panic. A plain set deletes what was not renamed; a
+    /// journaled project save keeps it, because it may be the only copy of a new scan.
+    struct Clear {
+        preserve: bool,
+    }
     impl Drop for Clear {
         fn drop(&mut self) {
             if let Some(set) = STAGED.with(|s| s.borrow_mut().take()) {
-                for (tmp, _) in set.written {
-                    let _ = fs::remove_file(tmp);
+                if !self.preserve {
+                    for (tmp, _) in set.written {
+                        let _ = fs::remove_file(tmp);
+                    }
                 }
             }
         }
     }
-    STAGED.with(|s| *s.borrow_mut() = Some(StagedSet::default()));
-    let clear = Clear;
+    let preserve = root.is_some();
+    STAGED.with(|s| *s.borrow_mut() = Some(StagedSet { preserve, ..StagedSet::default() }));
+    let clear = Clear { preserve };
     let out = save()?;
     // The record of the save, in place before the first rename. While the set is still staged,
     // so a failure here cleans the staged files and replaces nothing.
@@ -803,19 +825,36 @@ fn all_or_nothing_inner<T>(root: Option<&Path>, save: impl FnOnce() -> Result<T,
     // there the set is complete. So it is always replaced in one step, whatever the file system.
     let last = set.written.iter().rposition(|(_, to)| !set.optional.contains(to));
     let mut replaced: Vec<(PathBuf, Before)> = Vec::new();
+    let mut record_needed = false;
     for i in 0..set.written.len() {
         let (tmp, to) = &set.written[i];
         let put = match if last.is_some_and(|l| i < l) { keep_old(to) } else { Ok(Before::NotKept) } {
-            Ok(before) => put_in_place(tmp, to).map_err(|e| (e, before.put_back(to, false).err())).map(|()| before),
+            Ok(before) => match put_in_place(tmp, to) {
+                Ok(()) => Ok(before),
+                // A journaled save does not guess whether a failed rename reached the disk. Its
+                // record and every file stay for the next open's hash-checked recovery.
+                Err(e) if preserve => Err((e, None)),
+                Err(e) => Err((e, before.put_back(to, false).err())),
+            },
             Err(e) => Err((e, None)),
         };
         match put {
             Ok(before) => replaced.push((to.clone(), before)),
+            Err((e, None)) if preserve && set.optional.contains(to) => {
+                log::warn!("{} not written: {e}; its record stays for the next open", to.display());
+                record_needed = true;
+            }
             Err((e, None)) if set.optional.contains(to) => {
                 log::warn!("{} not written: {e}", to.display());
                 let _ = fs::remove_file(tmp);
             }
             Err((e, stuck)) => {
+                if preserve {
+                    return Err(format!(
+                        "{}: {e}. The save record and every staged file were kept; open the project to recover the last complete state",
+                        to.display()
+                    ));
+                }
                 let mut why = format!("{}: {e}", to.display());
                 let mut stuck: Vec<String> = stuck.map(|e| format!("{} ({e})", to.display())).into_iter().collect();
                 for (to, before) in replaced.iter().rev() {
@@ -841,35 +880,57 @@ fn all_or_nothing_inner<T>(root: Option<&Path>, save: impl FnOnce() -> Result<T,
             }
         }
     }
-    // Every file is in place: the done mark says so, then the leftovers go.
+    // Every file is in place: the done mark says so, then the leftovers go. If the mark cannot be
+    // written, nothing is cleaned up: with an unchanged project file the hashes alone cannot tell
+    // a completed save from an interrupted one after its old copies were deleted.
+    let mut cleanup_allowed = true;
     if let (Some(root), Some(id)) = (root, &save_id) {
         if let Err(e) = write_direct(&save_done_path(root), id.as_bytes()) {
-            log::warn!("the done mark of the save in {} could not be written: {e}", root.display());
+            log::warn!("the done mark of the save in {} could not be written: {e}; nothing was cleaned up", root.display());
+            cleanup_allowed = false;
+            record_needed = true;
         }
     }
-    for (_, before) in &replaced {
-        if let Before::Linked(old) | Before::Moved(old) = before {
-            if op_hook().is_ok() {
-                let _ = remove_waiting(old);
+    if cleanup_allowed {
+        for (_, before) in &replaced {
+            if let Before::Linked(old) | Before::Moved(old) = before {
+                if let Err(e) = op_hook().and_then(|()| remove_waiting(old)) {
+                    log::warn!("{} could not be removed: {e}; the save record stays", old.display());
+                    record_needed = true;
+                }
+            }
+        }
+        for path in &set.unused {
+            // (Not one that was written after all.)
+            if !set.written.iter().any(|(_, to)| to == path) && !remove_any(path) {
+                record_needed = true;
             }
         }
     }
-    for path in &set.unused {
-        // (Not one that was written after all.)
-        if !set.written.iter().any(|(_, to)| to == path) {
-            remove_any(path);
-        }
-    }
-    // The record goes first: a done mark without its record changes nothing on the next open.
-    if let (Some(root), Some(_)) = (root, &save_id) {
-        if op_hook().is_ok() {
-            if let Err(e) = fs::remove_file(save_journal_path(root)) {
-                log::warn!("{} could not be removed: {e}", save_journal_path(root).display());
-            }
-        }
-        if op_hook().is_ok() {
-            if let Err(e) = fs::remove_file(save_done_path(root)) {
-                log::warn!("{} could not be removed: {e}", save_done_path(root).display());
+    // The record goes first, and the done mark only after the record is really gone. While any
+    // cleanup failed both stay, so the next open can finish exactly the proven leftovers.
+    if !record_needed {
+        if let (Some(root), Some(_)) = (root, &save_id) {
+            let journal_removed = match op_hook() {
+                Ok(()) => match fs::remove_file(save_journal_path(root)) {
+                    Ok(()) => true,
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => true,
+                    Err(e) => {
+                        log::warn!("{} could not be removed: {e}; the done mark stays", save_journal_path(root).display());
+                        false
+                    }
+                },
+                Err(e) => {
+                    log::warn!("{} could not be removed: {e}; the done mark stays", save_journal_path(root).display());
+                    false
+                }
+            };
+            if journal_removed {
+                if let Err(e) = op_hook().and_then(|()| fs::remove_file(save_done_path(root))) {
+                    if e.kind() != io::ErrorKind::NotFound {
+                        log::warn!("{} could not be removed: {e}", save_done_path(root).display());
+                    }
+                }
             }
         }
     }
@@ -1854,6 +1915,89 @@ mod tests {
         assert_eq!(fs::read(dir.join("project.json")).unwrap(), b"old stub", "the place is untouched");
         assert_eq!(fs::read(dir.join("pass-1/keyframes.bin.save.tmp")).unwrap(), b"unclear", "not proven: kept");
         assert!(save_journal_path(&dir).exists(), "the record stays while something is kept");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A failed cleanup must not take the record away with it: without the record the next open
+    /// cannot prove that the old file beside the complete new one is a leftover, and the next save
+    /// refuses to replace it. The done mark and record stay so the next open can finish the cleanup.
+    #[test]
+    fn a_failed_leftover_removal_keeps_the_record_for_the_next_open() {
+        let dir = std::env::temp_dir().join(format!("scancraft-fsutil-cleanup-record-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let save = |d: &Path| {
+            fs::create_dir_all(d.join("pass-1")).unwrap();
+            fs::write(d.join("Part.scancraft"), b"old project").unwrap();
+            fs::write(d.join("pass-1/keyframes.bin"), b"old keyframes").unwrap();
+            all_or_nothing_journaled(d, || {
+                atomic_write(&d.join("pass-1/keyframes.bin"), b"new keyframes").map_err(|e| e.to_string())?;
+                atomic_write(&d.join("Part.scancraft"), b"new project").map_err(|e| e.to_string())
+            })
+        };
+        // Count the operations of an identical save. With one replaced file and no removals, the
+        // first old-file cleanup is followed by the record removal, done-mark removal and final hook.
+        let probe = dir.join("probe");
+        arm_op_hook(None, false);
+        save(&probe).unwrap();
+        let total = op_count();
+        arm_op_hook(None, false);
+        assert!(total >= 4, "{total} operations counted");
+        let target = dir.join("target");
+        arm_op_hook(Some(total - 4), false);
+        let result = save(&target);
+        arm_op_hook(None, false);
+        assert!(result.is_ok(), "the project file is complete; only the leftover cleanup failed: {:?}", result.err());
+        assert_eq!(fs::read(target.join("Part.scancraft")).unwrap(), b"new project");
+        assert_eq!(fs::read(target.join("pass-1/keyframes.bin")).unwrap(), b"new keyframes");
+        assert!(target.join("pass-1/keyframes.bin.old.tmp").exists(), "the failed removal left the old file");
+        assert!(save_journal_path(&target).exists(), "the record must stay while a proven leftover remains");
+        assert!(save_done_path(&target).exists(), "the done mark stays with its record");
+        // The next open finishes exactly that proven cleanup.
+        match recover_interrupted_save(&target) {
+            SaveRecovery::Cleaned { removed: 1, kept } => assert!(kept.is_empty(), "{kept:?}"),
+            other => panic!("{other:?}"),
+        }
+        assert!(!target.join("pass-1/keyframes.bin.old.tmp").exists());
+        assert!(!save_journal_path(&target).exists() && !save_done_path(&target).exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A journaled save that fails after replacing files puts the old state back without
+    /// destroying the new one: replaced and added files, and the files not reached yet, all stay
+    /// under their `.save.tmp` names. Any of them can be the only copy of a new scan.
+    #[test]
+    fn a_failed_journaled_save_keeps_every_new_copy() {
+        let dir = std::env::temp_dir().join(format!("scancraft-fsutil-failed-keep-{}", std::process::id()));
+        for no_links in [false, true] {
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(dir.join("pass-1")).unwrap();
+            fs::create_dir_all(dir.join("pass-2")).unwrap();
+            fs::write(dir.join("Part.scancraft"), b"old project").unwrap();
+            fs::write(dir.join("pass-1/keyframes.bin"), b"old keyframes").unwrap();
+            let project = dir.join("Part.scancraft");
+            block_replacing(Some(&project), no_links);
+            let result = all_or_nothing_journaled(&dir, || {
+                atomic_write(&dir.join("pass-1/keyframes.bin"), b"new keyframes").map_err(|e| e.to_string())?;
+                atomic_write(&dir.join("pass-2/keyframes.bin"), b"new pass-2 keyframes").map_err(|e| e.to_string())?;
+                atomic_write(&project, b"new project").map_err(|e| e.to_string())
+            });
+            block_replacing(None, false);
+            assert!(result.is_err(), "the project file could not be replaced (no links: {no_links})");
+            // The next open recovers from the record, without having to guess which operation
+            // actually reached the disk.
+            match recover_interrupted_save(&dir) {
+                SaveRecovery::RolledBack { problems, .. } => assert!(problems.is_empty(), "{problems:?}"),
+                other => panic!("{other:?}"),
+            }
+            // The old state is whole again.
+            assert_eq!(fs::read(dir.join("Part.scancraft")).unwrap(), b"old project");
+            assert_eq!(fs::read(dir.join("pass-1/keyframes.bin")).unwrap(), b"old keyframes");
+            assert!(!dir.join("pass-2/keyframes.bin").exists(), "the added file is set aside");
+            // Every new byte is still there, including the file whose rename was refused.
+            assert_eq!(fs::read(dir.join("pass-1/keyframes.bin.save.tmp")).unwrap(), b"new keyframes", "no links: {no_links}");
+            assert_eq!(fs::read(dir.join("pass-2/keyframes.bin.save.tmp")).unwrap(), b"new pass-2 keyframes", "no links: {no_links}");
+            assert_eq!(fs::read(dir.join("Part.scancraft.save.tmp")).unwrap(), b"new project", "no links: {no_links}");
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 }
