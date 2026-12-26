@@ -1597,37 +1597,47 @@ never copy or translate their code. The owner sees the most gain in item 1.
 
 ### 4.17 Colour tracking joint: review follow-ups (2026-12-26, branch `agent/j-20261226-081311-2c53`) — partly done
 
-Report: [2026-12-26-joint-fixes.md](reports/2026-12-26-joint-fixes.md). Fixed: the repeat mark
-is set only from one-frame evidence and a turntable pass that is lost may decide only a turn
-about the measured platter axis (findings 1-2); Continue Pass locks in a joint pass with the
-share judged on the explainable part of the frame (finding 3); the old start chain runs every
-third lost frame only (finding 5); the Continue colour-keyframe restore is gated to passes
-joint acts on and a pass opened from disk hands its stored keyframes over when camera and size
-match (findings 6-7); "no colour picture" is shown in the status pill and the volume wait keeps
-the colour matches flowing (findings 8-9). **Open:**
+Report: [2026-12-26-joint-fixes.md](reports/2026-12-26-joint-fixes.md). Code HEAD `3e7c96c6`; joint
+stays off by default (`COLOUR_GEOMETRY_VERSION_FOR_NEW_PASSES` unchanged). Implemented and
+tested: the one-frame repeat-evidence rule and measured-axis refusal while a turntable pass is
+lost (findings 1-2, with the residual below); Continue Pass locks on the explainable part of the
+frame and uses the colour pose as a start (finding 3); the old start chain runs every third lost
+frame only (finding 5); Continue restores colour keyframes only for joint passes, with typed live
+handover and validated disk RGB fallback (findings 6-7); "no colour picture" is shown and the
+volume wait keeps colour matches flowing (findings 8-9); and the `cont=` scenes now replace the
+pipeline and apply the pause as the app does, without crossing pose/motion/axis/rate history
+(finding 10).
 
-- **Finding 10 (measured, left out):** making the `cont=` simulator scenes mirror the app (new
-  pipeline, stash/restore, the pause in the timestamps) exposes a wrong-side lock on a 3-fold
-  repeating print after a 5 s Continue — `H_6_230_0.5_8_40_0.3_0+repeat=3+cont=20-5+period=150`
-  locks one repeat off (12 fused wrong / 17 tracked wrong, worst 21.7 mm / 36.1 deg) where the
-  old harness stayed lost (0 wrong). The restored keyframes match all three sides of the print
-  and no frame sets the one-frame repeat mark. Needs a fix round before the harness can mirror
-  the app; joint is off by default, so the app is not exposed today.
-- **Finding 4 (measured, left off):** joint forced onto the cut frame of a supported turntable
-  pass meets "no scene more wrong fused" (0 of 46 scenes worse) but loses 79-92 % of frames on
-  passes that work today (SXC 0 lost / 517 fused -> 409 lost / 32 fused) and would break the
-  deliberate F4 resolution and its pinning tests. Joint on cropped frames is a design task.
+**State after the final 202-scene run (weight 3):** base joint -> final joint is right 5 167 ->
+5 311, tracked wrong 95 -> 52, lost 2 699 -> 2 539, wrong fused 79 -> 0; no scene gets more wrong
+fused. Off has identical RESULT count fields to the original appendix on all 202 scenes (not a
+separate pose-bit-identity check). Seven scenes have fewer right frames: six intentional app-like
+`cont=` harness changes and the one residual below. Pooled median tracked/lost register time is
+126.00/829.52 ms at base joint and 129.97/319.30 ms at final joint (parallel-run timings,
+indicative); the controlled point-4 23-scene comparison is verdict-identical with mean median
+124.7 -> 80.4 ms. Suites: slam 157 passed / 2 ignored, color 30 passed, pipeline 179 passed / 62
+ignored; the heavy app-like Continue test passes in 306.90 s.
+
+**Open:**
+
+- **Point 1 residual: a false lasting keyframe self-test mark on an ordinary pass.**
+  `H_-7_260_0.2_9_-40_0.3_2` goes right 34 -> 31 and lost 0 -> 9, with wrong fused 0 -> 0;
+  bisection isolates `4b4fb9e5`'s immediate self-test mark. Its false frame-47 evidence (21 hits,
+  24.382 mm) is effectively indistinguishable from covered H_5's true early evidence (21 hits,
+  23.931 mm), so do not tune the threshold. Removing the lasting mark leaves a wrong followed
+  frame on covered H_5. Gating both raw evidence and the mark by colour/final-pose agreement
+  causes wrong fusions on measure 5; gating only the direct mark write leaves raw evidence able
+  to re-enter lasting slam history through `ColourConstraints` and the Continue/disk restores.
+  Next fix: explicit transient-versus-durable evidence provenance across those paths, with
+  mixed eligible/ineligible handover tests. Until then point 1 is **partly open**, although the
+  required H_6 and measure-5 rows show no wrong frames and the full set has 0 wrong fused.
+- **Finding 4 / brief point 3 (measured, left off):** joint forced onto the cut frame of a
+  supported turntable pass meets "no scene more wrong fused" (0 of 46 scenes worse) but loses
+  79-92 % of frames on passes that work today (SXC 0 lost / 517 fused -> 409 lost / 32 fused)
+  and would break the deliberate F4 resolution and its pinning tests. Joint on cropped frames is
+  a design task, not a switch.
 - **Pre-existing, found during the point-3 measurement:** today's tracking (joint off) fuses
   wrong frames en masse on forced-support simulator scenes (H_7 +support=1: 46 of 48 fused
   wrong). Own investigation needed.
-- **Regression from point 1 on one held-out scene** (202-scene re-run, report section
-  "Final 202-scene set"): `H_9.2_350_0.33_7.8_60_0.5_2+clutter=0` fuses 28 right frames at base
-  `7deba3f4` but 2 after point 1 (lost 1 -> 56, 0 wrong fused throughout; bisected: already
-  broken at `3e6e3fe5`, point 2 inert on this no-cont scene). Frame 5's fit start diverges
-  (base `joint` -> Decided; after `joint-velocity` -> Followed) and the pass never re-locks.
-  Suspected interaction of the removed cross-frame repeat mark with the motion-led start
-  selection on stop-and-go scenes. Joint-only (variant off is bit-identical; joint off by
-  default). Follow-up: re-check the start selection after a loss.
-- **Finding 7 remaining step:** the app-side building of the stored colour-keyframe payload
-  from a project's saved keyframes at Continue (the gate is inert today, untestable in the
-  sandbox).
+- **Validation still missing:** findings 7 and 10 are covered by simulator and app tests, not a
+  real Windows app-window Continue/reopen run; no live scanner or owner recordings were available.

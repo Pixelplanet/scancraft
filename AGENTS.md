@@ -1038,3 +1038,13 @@ scan, save, exact replay); plug/unplug, a moving-scanner scan and the review fin
   scenes mirroring the app) measured and left out — it exposes a wrong-side lock on a 3-fold repeat print after
   a Continue (12 fused wrong) that the current rules cannot prevent. Suites: slam 155, color 26, pipeline 100,
   colour_geometry 18 + the cont test, app pill test.
+- 2026-12-26 (agent pool, run 2, branch `agent/j-20261226-081311-2c53`) — **Joint review follow-ups
+  completed and measured** (`4b4fb9e5`, `2174a4f8`, `3e7c96c6`; `docs/reports/2026-12-26-joint-fixes.md`,
+  open-issues 4.17; `joint` stays off). Finding 10: `cont=` scenes now start a fresh pipeline and apply the
+  pause as the app does; point 5: live and disk colour-keyframe handover is wired and validated. Final 202
+  scenes, joint base -> final: right / tracked wrong / lost / wrong fused 5 167 / 95 / 2 699 / 79 ->
+  5 311 / 52 / 2 539 / 0; off RESULT counts unchanged. Suites: slam 157, color 30, pipeline 179, plus the
+  heavy app-like Continue test. Point 3 stays a measured leave-off (46 supported scenes: no scene more wrong
+  fused, but 79-92 % of frames lost on passes that work today). Point 1 is partly open: a false lasting
+  self-test mark on `H_-7_260_0.2_9_-40_0.3_2` costs right 34 -> 31 / lost 0 -> 9 with 0 wrong fused;
+  the next fix needs transient-versus-durable evidence provenance, not a loosened threshold.

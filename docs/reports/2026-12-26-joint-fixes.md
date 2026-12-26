@@ -35,6 +35,30 @@ with the then-newest binary via the eval scripts and are marked as such).
 - Verification: slam lib 151 passed, color lib 26 passed at the time; scene batches in
   `eval/p1a`, `eval/p1b` (outside the repo). `H_6_230_0.5_8_40_0.3_0+repeat=3` shows no wrong
   frames; measure 5 shows none either.
+- **Run-2 follow-up (`4b4fb9e5`).** The first version still allowed synthetic axis-turn and
+  keyframe-step starts to manufacture the second place in `two_places`; that could set a false
+  lasting mark on an ordinary stop-and-go pass. Those starts are removed: the two places must be
+  measured, and the keyframe self-test sets the mark when the keyframe is stored
+  (`store_spaced`), not from later cross-frame matches. New regressions
+  `a_false_repeat_mark_does_not_poison_a_stop_and_go_pass` and
+  `a_keyframe_self_test_marks_a_covered_repeat_at_once` fail on the run-1 code and pass now.
+  On the 57-scene repeat regression batch (run-1 code -> this follow-up): right frames
+  **474 -> 502**, lost **1 419 -> 1 361**, wrong fused **0 -> 0**, tracked wrong **50 -> 50**;
+  no scene in that batch has fewer right frames. In particular the held-out H_9.2 stop-and-go
+  scene is back to 5 fused / 1 lost / 0 wrong on its 12-frame regression test, while the covered
+  H_5 repeat keeps 7 right fused / 19 lost / 0 wrong.
+- **Residual found by the full 202-scene run:** the immediate keyframe self-test mark also fires
+  once on the ordinary `H_-7_260_0.2_9_-40_0.3_2` pass (frame 47, 21 hits at 24.382 mm against
+  the existing 20-hit floor), and the pass then loses its last 9 frames: right 34 -> 31, wrong
+  fused 0 -> 0. The true H_5 repeat's early self-test is nearly identical (21 hits at 23.931 mm),
+  so this is NOT fixed by tuning that threshold. Two scratch alternatives were measured and
+  rejected: removing the lasting self-test mark leaves one wrong followed frame on covered H_5;
+  gating the mark by colour/final-pose agreement either causes wrong fusions on measure 5 (when
+  raw keyframe evidence is gated too) or leaves raw evidence able to re-enter the lasting slam
+  history through `ColourConstraints` and the Continue/disk restores (when only the direct write
+  is gated). A correct fix needs explicit transient-versus-durable evidence provenance across
+  those paths. The pushed branch therefore keeps the safe direction (drop, never fuse wrong) and
+  records point 1 as partly open rather than claiming this regression is fixed.
 
 ## Point 2 — finding 3: Continue Pass locks in a joint pass (commit `3e6e3fe5`)
 
@@ -105,11 +129,19 @@ onto the cut frame (temporary env switch, since reverted). Full writeup and logs
   camera, calibration and picture size still match theirs — a changed camera or size hands
   over nothing. New test `stored_keyframes_from_disk_are_taken_only_when_camera_and_size_match`
   (match taken over; fx+1 refused; width+2 refused).
-- NOT wired (remaining step): the app-side building of the stored payload from a project's
-  saved keyframes at Continue. The gate is inert today (no capture version enables joint) and
-  untestable in this sandbox.
-- Verification: color lib 26 passed, pipeline lib 100 passed (incl. the new test), `cargo
-  check --release -p scancraft` clean.
+- **Run-2 completion (`2174a4f8`, `3e7c96c6`): the app side is wired.** Live Continue hands
+  over a typed `ColourSessionData`; a pass opened from disk rebuilds the payload from its saved
+  RGB keyframes. Every entry is checked for camera, calibration, picture size and JPEG
+  decodability before its tracking pairs are used; old manifests without tracking geometry
+  hand over nothing rather than inventing pairs from the merged cloud. The optional saved
+  `repeat_mm` is refusal-only evidence, is min-combined when restored, and is applied at project
+  save to every exported RGB keyframe (including pictures exported before the mark was learned).
+  Thus a depth-only first frame after Continue also inherits the mark, while pose, motion, axis
+  and rate history do not cross the session boundary.
+- Verification: the disk restore and final-mark tests fail before the fixes and pass after
+  (pipeline lib 100 passed / 2 failed before -> 102 passed after; app save test failed with
+  `[None, Some(30.0)]` instead of `[Some(20.0), Some(20.0)]` before). Final suites are listed
+  below; `cargo check --release -p scancraft` is clean.
 
 ## Point 6 — findings 8-10
 
@@ -130,98 +162,123 @@ exports fresh matches). Verified by the existing non-ignored test
 `step_d_turntable_volume_waits_for_a_decided_frame` (SXC+nocolour=3/5 at 100/330 ms: lost
 exactly the colour-less frames, 0 wrong) in the full colour_geometry suite.
 
-### Finding 10: cont= scenes should start a new pipeline as the app does — LEFT OUT, measured
+### Finding 10: cont= scenes start a new pipeline as the app does (commit `3e7c96c6`)
 
-Implemented (new pipeline at the cont frame, stash/restore gated as the app does, the pause
-added to the frame/colour/IMU timestamps) and measured with the cargo-built binary:
+The `cont=` harness now finishes the old pipeline, replaces it with a new one, restores the
+typed colour state and applies the pause to frame/colour/IMU timestamps, as the app does. The
+first app-like version exposed a wrong-side lock on a 3-fold repeat; that was fixed rather
+than hidden by keeping the old harness:
 
-| cont scene (41 frames, joint w3) | old harness semantics | app-like semantics |
-|---|---|---|
-| 8 lock scenes (H_6_270… cont=20-5 / run=19+stop=40+cont=25-5 at 100/150/330 ms, +shape=1/2) | lock: lost 1, fused 20-25, 0 wrong | lock: lost 1, fused 20-25, 0 wrong (same) |
-| H_6_230_0.5_8_40_0.3_0+repeat=3+cont=20-5+period=150 | 22 lost at end, 0 wrong | **locks one repeat off: 12 fused wrong / 17 tracked wrong, worst 21.68 mm / 36.09 deg** |
-| H_7_230_0.56_8_50_0.3_0+shape=1+repeat=4+around=1+cont=20-5+period=150 | 22 lost at end, 0 wrong | 22 lost at end, 0 wrong (same) |
-| H_8_240_0.5_9_50_0.3_0+repeat=6+around=1+cont=20-5+period=150 | 22 lost at end, 0 wrong | 22 lost at end, 0 wrong (same) |
+- No pose, motion, axis or turning-rate history crosses Continue. The one-frame repeat mark
+  does cross, but only as refusal evidence; a handover can make it stricter, never looser.
+  Surface-only locating must still pass `told_apart`, so six-direction geometry cannot bypass
+  the repeat check, including on a depth-only first frame.
+- Live and disk restores carry the mark even when no tracking geometry is restored. The last
+  colour session is stashed with its final mark, and project save min-applies that mark to all
+  RGB keyframes, including already-exported pictures. Old manifests remain readable.
+- Regression coverage includes `continue_keeps_the_repeat_mark_but_clears_motion_axis_and_rate`,
+  `an_incoming_colour_repeat_mark_becomes_session_evidence`,
+  `disk_restore_keeps_repeat_evidence_without_tracking_geometry`,
+  `stashing_the_last_colour_session_also_preserves_its_final_repeat_mark`, and
+  `save_applies_the_final_repeat_mark_to_already_exported_rgb_keyframes`. The disk/save tests
+  were run against the pre-fix code and failed there.
+- The heavy ignored 11-scene app-like Continue test passes on the final code (306.90 s): the
+  ordinary lock scenes lock with 0 wrong; repeat=3/4/6 scenes stay lost with 0 wrong. Its
+  non-timing verdicts are unchanged from the preceding safety-guard run. The six `cont=` rows
+  in the final 202-scene comparison are therefore reported separately from the 196 scenes
+  whose harness semantics did not change.
 
-The app-like semantics expose a wrong-side lock on a 3-fold repeating print after a 5 s
-Continue: the restored keyframes match all three sides of the print, colour and surface agree
-at the wrong side (`told_apart` holds there), and the one-frame repeat mark is not set by any
-frame of this scene. The current rules cannot prevent it, and the owner's rule — a frame at a
-wrong pose must never be fused — forbids committing a harness that enshrines it or weakening
-the point-2 test that catches it. Per the brief's escape clause the harness change is LEFT
-OUT (the cont= scenes keep their point-2 semantics); the measurement above is the evidence
-for a follow-up fix round. Joint is off by default (no capture version enables it), so the
-app is not exposed to this path today.
+Joint remains off by default; these tests exercise the opt-in joint path and the Continue
+hand-over safety properties, not an enabled-by-default capture mode.
 
 ## Final 202-scene set (tools/eval/joint_or_not.py, weight 3)
 
-404 runs (202 scenes × variants a=off and b=joint w3), all exit 0, cargo-built binary of the
-final tree, `CG_PAR=4`, frame cache reused. Before-numbers from
-`docs/reports/2026-12-26-joint-or-not.md` (7deba3f4, same script and scene list). "Right" =
-fused − fused wrong (frames fused at a correct pose); "wrong" = >5 mm or >3° off relative to
-the first tracked frame, as in that report. Raw output: `eval/joint-final/` (status.tsv, logs,
-per-frame CSVs), comparison script `eval/compare_final.py`.
+The final code tree is `3e7c96c6` (this document is committed separately). The final matrix is
+404 runs (202 scenes x variants a=off and
+b=joint w3), all exit 0, using the cargo-built binary, `CG_PAR=4` and the shared frame cache. A
+separate 202-run joint-w3 matrix at base `7deba3f4` supplies the before numbers on the same
+machine; the original appendix in `docs/reports/2026-12-26-joint-or-not.md` is an additional
+cross-check. Each variant covers 9 078 frames across the 202 scenes. "Right" = fused - fused wrong;
+"tracked wrong" = more than 5 mm or 3 deg off relative to the first tracked frame, as in that
+report. Raw output is outside the repository in `/home/agent/eval/joint-r2-final`,
+`/home/agent/eval/joint-r2-base` and `/home/agent/eval/joint-r2-comparison.{txt,json}`;
+`compare_r2_final.py` is the comparison script.
 
-| variant | lost | fused | fused wrong | tracked wrong | right |
-| --- | --- | --- | --- | --- | --- |
-| (a) off, before | 3 522 (38.8 %) | 2 109 | 1 790 | 4 973 | 319 |
-| (a) off, after | **3 522** | **2 109** | **1 790** | **4 973** | **319** |
-| (b) joint w3, before | 2 699 (29.7 %) | 5 246 | 79 | 95 | 5 167 |
-| (b) joint w3, after | **2 588 (28.5 %)** | **5 286** | **0** | **52** | **5 286** |
+| variant | right | tracked wrong | lost | wrong fused | fused | followed | lost at end |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| off, original report | 319 | 4 973 | 3 522 | 1 790 | 2 109 | - | - |
+| off, final | **319** | **4 973** | **3 522** | **1 790** | **2 109** | 0 | 2 781 |
+| joint w3, base `7deba3f4` | 5 167 | 95 | 2 699 | 79 | 5 246 | 431 | 2 484 |
+| joint w3, final | **5 311** | **52** | **2 539** | **0** | **5 311** | 471 | 1 974 |
 
-- **(a) after is bit-identical to (a) before** on all 202 scenes — the whole branch leaves
-  today's tracking untouched (joint stays off by default).
-- **(b): wrong fusions 79 → 0** (all 79 were the covered repeat=4 family; point 1's one-frame
-  mark + axis rule fixed them), tracked wrong 95 → 52, lost 2 699 → 2 588 (−111), fused
-  5 246 → 5 286 (+40), right frames 5 167 → 5 286 (+119). **Scenes with more fused wrong
-  after: 0.**
-- **Scenes with fewer right frames (b after vs before): 7 of 202.** Six are small shifts on
-  the cont= locating scenes (`H_6_270_0.4_9_30_0.3_2+run=11+stop=9+cont=13-20` at 100/150/330 ms,
-  ±`+shape=1`): right 23 → 21 / 21 → 20, lost 2 → 1, 0 wrong — point 2's locating path.
-  One is a real regression, documented honestly:
-  - **`H_9.2_350_0.33_7.8_60_0.5_2+clutter=0`: right 28 → 2 (lost 1 → 56), 0 wrong fused
-    throughout.** Bisect with cargo-built binaries: fine at base `7deba3f4` (28 fused / 1 lost),
-    already broken at `3e6e3fe5` (points 1+2); point 2's changes are locating-gated and inert
-    on this no-cont scene, so **point 1** causes it. Frame evidence (CG_DUMP CSVs): frames 1-4
-    identical to base; at frame 5 the fit start differs (base `joint` → Decided and fused;
-    final `joint-velocity` → Followed) and the pass never re-locks (every later frame Dropped
-    NoPending). Suspected interaction between the removed cross-frame repeat mark and the
-    motion-led start selection on this stop-and-go scene. Safe direction (nothing wrong fused),
-    joint-only (variant (a) bit-identical, joint off by default) — but a real effectiveness
-    loss on one held-out scene; follow-up in open-issues 4.17, not fixed here because a
-    tracking change at this point could not be re-verified to the owner's standard in the
-    remaining run time.
-- **Time per frame** (per-frame CSVs, pooled medians; machine noise between runs is
-  significant — treat as indicative): (a) tracked 105.0 ms / lost 410.1 ms; (b) tracked
-  145.6 ms / lost 375.1 ms. Before (old report, median over scenes): (a) 158.2 all / 104.4
-  tracked; (b) 168.6 / 127.0, with the measure-5 lost-frame cost under (b) at 762.1 ms
-  (all-frames median in that set). The controlled evidence for point 4's lost-frame cost
-  reduction is its own 23-scene measurement above (mean median register 124.7 → 80.4 ms,
-  verdicts identical).
+- Final off has identical RESULT count fields to the original off appendix on all 202 scenes;
+  the base-joint rerun likewise matches the original joint appendix on all 202. This is a
+  count-field comparison, **not** a separately checked pose-bit-identity claim.
+- Final joint versus base joint: wrong fused **79 -> 0**, tracked wrong **95 -> 52**, lost
+  **2 699 -> 2 539** (-160), fused **5 246 -> 5 311** (+65), right **5 167 -> 5 311** (+144).
+  No scene gets more wrong fused frames; 33 scenes change at least one RESULT count field.
+- **Seven scenes have fewer right frames.** Six are the intentional app-like `cont=` harness
+  change (finding 10): three `H_6_270...cont=13-20` rows go right 23 -> 21 and three `+shape=1`
+  rows 21 -> 20, with lost 2 -> 1 and wrong fused 0 -> 0. On those six scenes together: off
+  right/tracked-wrong/lost/wrong-fused = 6/168/6/45; base joint = 132/0/12/0; final joint =
+  123/0/6/0. They are reported separately from the 196 scenes whose harness semantics did not
+  change.
+- Excluding those six scenes (196 scenes), base joint is right 5 035 / tracked wrong 95 / lost
+  2 687 / wrong fused 79; final joint is **5 188 / 52 / 2 533 / 0**. Exactly one non-Continue
+  scene has fewer right frames:
+  - **`H_-7_260_0.2_9_-40_0.3_2`: right 34 -> 31, lost 0 -> 9, wrong fused 0 -> 0.** Single-scene
+    reruns are deterministic. Bisection isolates the change to `4b4fb9e5`'s immediate keyframe
+    self-test mark; the parent `0e6f041b` keeps 34 right / 0 lost. This is a safe effectiveness
+    regression (frames are dropped, none fused wrong), but it is a real residual point-1 fault,
+    not an intentional harness difference. Its evidence and the rejected fix attempts are in
+    point 1 above and in open-issues 4.17.
 
-## Suites on the final tree (HEAD `ddc00ff1`, `CARGO_INCREMENTAL=0`, `--release -j 4`, `-- --skip discovery`)
+### Time per tracked and per lost frame
 
-- `scancraft-slam --lib`: 155 passed, 0 failed, 2 ignored (incl. the new
-  `lost_chain_runs_every_third_lost_frame_only`).
-- `scancraft-color --lib`: 26 passed, 0 failed.
-- `scancraft-pipeline --lib`: 100 passed, 0 failed, 2 ignored (incl. the new
-  `stored_keyframes_from_disk_are_taken_only_when_camera_and_size_match`).
-- `scancraft-pipeline --test colour_geometry` (non-ignored): 18 passed, 0 failed, 59 ignored —
-  incl. `step_d_turntable_volume_waits_for_a_decided_frame` (finding 9) and
-  `a_covered_repeating_print_is_never_fused_one_repeat_off` (point 1).
-- Ignored `a_continued_joint_pass_locks_and_never_takes_a_wrong_side` (point 2): 1 passed
-  (lock scenes lost 1 / fused 20-25 / 0 wrong; repeat scenes stay lost, 0 wrong).
-- App: `cargo test --release -p scancraft a_locating_pass_says_where_to_aim`: 1 passed
-  (finding 8 assertion); `cargo check --release -p scancraft` clean.
+Pooled `register_ms` from every per-frame CSV, with four scene processes running in parallel.
+These are indicative same-machine timings, not a quiet-machine benchmark; the controlled point-4
+comparison is below.
+
+| variant | frames | n | median ms | mean ms | p95 ms | max ms |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| off final | tracked | 5 556 | 100.97 | 133.58 | 346.04 | 1 244.93 |
+| off final | lost | 3 522 | 375.91 | 527.43 | 1 429.29 | 5 304.47 |
+| joint base | tracked | 6 379 | 126.00 | 200.93 | 615.26 | 3 023.44 |
+| joint base | lost | 2 699 | 829.52 | 992.49 | 2 766.67 | 11 818.05 |
+| joint final | tracked | 6 539 | 129.97 | 219.54 | 704.09 | 3 842.79 |
+| joint final | lost | 2 539 | **319.30** | **694.47** | 2 921.10 | 8 076.79 |
+
+Thus the final joint lost-frame median is 829.52 -> 319.30 ms and its mean 992.49 -> 694.47 ms;
+tracked-frame cost does not improve (median 126.00 -> 129.97 ms). The controlled evidence for
+point 4 remains its own 23-scene before/after run: every verdict field identical, mean of the
+per-scene median register times 124.7 -> 80.4 ms.
+
+## Suites on the final code tree (`3e7c96c6`, `CARGO_INCREMENTAL=0`, `--release -j 4`, `-- --skip discovery`)
+
+- `scancraft-slam --lib`: **157 passed, 0 failed, 2 ignored** (including
+  `lost_chain_runs_every_third_lost_frame_only` and the Continue repeat-evidence tests).
+- `scancraft-color --lib`: **30 passed, 0 failed**.
+- `scancraft-pipeline`: **179 passed, 0 failed, 62 ignored** across lib, integration and doc
+  targets; this includes lib **102 passed / 2 ignored** and `colour_geometry` **20 passed /
+  59 ignored**. The latter includes `step_d_turntable_volume_waits_for_a_decided_frame`
+  (finding 9), `a_covered_repeating_print_is_never_fused_one_repeat_off` (point 1), and the two
+  run-2 repeat-mark regressions.
+- Ignored `a_continued_joint_pass_locks_and_never_takes_a_wrong_side` (point 2 / finding 10):
+  **1 passed in 306.90 s** (ordinary lock scenes lost 1 / fused 20-25 / 0 wrong; repeat scenes
+  stay lost, 0 wrong).
+- App: RGB round-trip, the status-pill assertion and the final-mark save regression pass;
+  `cargo check --release -p scancraft` is clean. Logs are outside the repository under
+  `/home/agent/eval/r2_final_*` and `/home/agent/eval/r2_disk_fixes_*`.
 
 ## Remaining steps / open issues
 
-- **Regression from point 1 on one held-out scene** (see the 202-scene section):
-  `H_9.2_350_0.33_7.8_60_0.5_2+clutter=0` right 28 → 2, 0 wrong fused; bisected to point 1;
-  follow-up needed on the motion-led start selection after a loss on stop-and-go scenes.
-- Finding 10 follow-up: make the post-Continue locating refuse a wrong side of a repeating
-  print (the repeat mark must be settable, or the locating search must challenge the restored
-  keyframes' side) before the cont= harness can mirror the app.
-- Point 3: joint on cropped/supported frames is a design task; today's tracking's wrong
-  fusions on forced-support scenes need their own investigation.
-- Finding 7: app-side stored-payload building at Continue.
-- All results simulated; no scanner, no owner recordings, no app window in the sandbox.
+- **Point 1 is partly open:** the false lasting self-test mark on `H_-7_260_0.2_9_-40_0.3_2`
+  costs 9 right frames (34 -> 31), with 0 wrong fused. Fix transient-versus-durable repeat
+  evidence provenance through `ColourConstraints`, slam history, live Continue and disk restore;
+  do not tune the indistinguishable self-test scores or weaken the covered-repeat tests.
+- **Point 3 remains a measured leave-off:** joint on cropped/supported frames is a design task.
+  Today's tracking's wrong fusions on forced-support scenes need their own investigation.
+- Findings 7 and 10 are implemented and tested in the simulator/app tests, but still need a real
+  Windows app-window Continue/reopen run and live scanner/recordings validation.
+- All results are simulated; no scanner, owner recordings or app window were available in the
+  sandbox.
