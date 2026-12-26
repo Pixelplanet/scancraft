@@ -725,7 +725,10 @@ impl Tracker {
             // can still confirm an UNMARKED pose, but local surface rank cannot tell two repeats
             // apart, so the surface path needs `told_apart` too (independent review).
             let colour_confirms = alone && strong.is_none_or(|n| kept as f64 >= cfg.keep_share * n as f64) && self.told_apart(pose, &rows, expected.as_ref());
-            let surface_confirms = surface_alone && self.told_apart(pose, &rows, expected.as_ref());
+            // Review finding 2: a six-direction surface is not independent permission to ignore
+            // the colour matches. If a strong proposal explains the frame elsewhere and this pose
+            // keeps too few of its matches, the surface path must refuse the lock too.
+            let surface_confirms = surface_alone && strong.is_none_or(|n| kept as f64 >= cfg.keep_share * n as f64) && self.told_apart(pose, &rows, expected.as_ref());
             let confirmed = (colour_confirms || surface_confirms) && !self.refuted(pose, rows.obs.iter().any(|o| o.is_still()), all.as_ref(), turned.as_ref(), pivot);
             // The axis rule of brief point 1b applies here too; after a Continue the history
             // (and with it the axis) is cleared, so it does not fire there.
@@ -2351,6 +2354,20 @@ mod tests {
             rows
         };
         assert!(!vouch(&mut t, &wall_source, &wall_target, contradicting, turned(0.0)), "a strong colour pose contradicts the lock");
+
+        // Review finding 2: surface confirmation must obey the same strong-proposal contradiction
+        // check as colour confirmation. All 40 matches moved to 40 degrees and none supports the
+        // identity; the six-direction box surface must not vouch for identity anyway. The flat
+        // wall refuses the same rows through its colour path, and matching rows remain a positive
+        // control on both surfaces.
+        for (name, source, target) in [("wall", &wall_source, &wall_target), ("box", &box_source, &box_target)] {
+            let mut t = tracker();
+            locating(&mut t);
+            assert!(!vouch(&mut t, source, target, matches(40.0, 40), turned(0.0)), "{name}: a surface lock ignored 0/40 support at identity and 40/40 at 40 degrees");
+            let mut t = tracker();
+            locating(&mut t);
+            assert!(vouch(&mut t, source, target, matches(0.0, 40), turned(0.0)), "{name}: consistent colour and surface evidence must still lock");
+        }
 
         // Without the locating rule the same calls go through `judge` on the cleared history,
         // which has no led pose: the majority case above is not decided there.
