@@ -985,7 +985,8 @@ impl DepthSource for TurntableFilter {
         }
         self.candidate_frames += 1;
         let limit = if has_candidate {
-            sweep_frames.max(1).saturating_mul(2).saturating_add(2)
+            // Long enough to become sure of the candidate (up to five frames in a row) with this cut.
+            sweep_frames.max(1).saturating_mul(2).saturating_add(7)
         } else {
             sweep_frames.max(1)
         };
@@ -1679,13 +1680,14 @@ impl TurntableFilter {
     /// old platter surface is no longer present).
     fn anchor_after_locate(&mut self, pose: scancraft_core::Transform) {
         let adopt_pass = self.pass_region.is_some_and(|pass_reg| {
+            // No platter in view. A pass that knows its own keeps it; one measured from the stored
+            // views may not exist at all, even if the frame was placed with that cut: a pass whose
+            // platter was never in view was tracked without one, and most of what the cut leaves
+            // is then unknown to it.
+            let Some(own) = self.region else { return self.pass_region_known };
             if self.using_pass_candidate {
                 return true;
             }
-            // No platter in view. A pass that knows its own keeps it; one measured from the stored
-            // views may not exist at all: a pass whose platter was never in view was tracked
-            // without a cut, and cutting it from now on would let the background in.
-            let Some(own) = self.region else { return self.pass_region_known };
             let own_in_pass = region_in_frame(own, &pose);
             if own_in_pass.normal.dot(pass_reg.normal) < 10.0_f32.to_radians().cos()
                 || in_plane_distance(&pass_reg, own_in_pass.center) > 40.0
@@ -2932,6 +2934,26 @@ mod tests {
         assert!(!filter.pending_anchor);
         filter.set_predicted_pose(None);
         assert!(filter.object_region.is_none(), "stale anchor dropped with the pose");
+    }
+
+    /// A pass continued with no platter in view: the platter that was handed over with the pass is
+    /// kept, one only measured from its stored views is not. A pass whose platter was never in view
+    /// was tracked without a cut and lost its place at once when it got one (2026-12-26).
+    #[test]
+    fn without_a_platter_in_view_only_a_known_one_is_kept() {
+        let region = simple_region();
+        for (known, placed_with_it) in [(true, false), (true, true), (false, false), (false, true)] {
+            let mut filter = TurntableFilter::new(Box::new(OnDeviceDepth::new(150.0, 600.0)), TurntableConfig::default());
+            filter.using_pass_candidate = placed_with_it;
+            if known {
+                filter.set_pass_region(region);
+            } else {
+                filter.pass_region = Some(region);
+            }
+            filter.note_located(Transform::default());
+            assert_eq!(filter.region.is_some(), known, "known {known}, placed with it {placed_with_it}");
+            assert_eq!(filter.object_region.is_some(), known, "known {known}, placed with it {placed_with_it}");
+        }
     }
 
     #[test]

@@ -216,3 +216,38 @@ to them. Measured on the code as it was (`f1325426`): plain cylinder 48 of 48 co
 wrong (29-150 degrees off); in `AlikeCheck::new` the cause is visible directly: with one stored keyframe
 `spread()` yields a single a-view and b-view, `apart()` removes the only pair, `pairs` is empty and
 `step()` returns `Some(false)` at once.
+
+## E. A side that the pass never saw, taken for one that it knows — fixed (2026-12-26, second round)
+
+A pass that has not gone round the part does not know that a side it never saw looks like one it knows.
+The look-alike checks (D and the pair check) compare what the pass has stored, so they say "not alike",
+and such a side passed every gate: on recorded turntable passes 2 of 40 continued stops after a gap of 60
+frames went on a quarter or half turn off, in the version before point D as well.
+
+What tells the two apart is how the frame lies on the model compared with the view that the pass stored
+there. Measured over 12 replays, every frame taken as a possible start (1104 right and 385 wrong places):
+within 6 degrees of a stored view the right place lies at 0.95 to 1.25 times the residual of that view, a
+wrong one at 1.30 to 1.97 times, and a wrong one shows 7 to 14 % more unknown surface. Further away from
+every stored view there is nothing to compare with; there the residual has to be at most 0.75 of the limit
+for five frames in a row (`Tracker::looks_known`, `Place::is_sure`).
+
+| rule, simulated on the 12 replays | right | wrong | not found |
+| --- | --- | --- | --- |
+| before (two frames agree) | 137 | 79 | 192 |
+| compared with the stored view, else 0.75 for 5 frames | 117 | 0 | 291 |
+| the same with 0.8 | 128 | 6 | 274 |
+
+`continue_pass_in_numbers` before -> after (right/wrong/not found): all, side not seen 2/21/131 ->
+2/15/137; all, side known 27/3/68 -> 30/4/64; box + rib, not seen 0/5/17 -> 0/0/22; jar, not seen 0/1/21
+-> 0/0/22; vase, known 6/0/8 -> 8/1/5 (the wrong one is 6.0 mm / 1.4 degrees off, just over the limit of
+5 mm for "right"). `continue_pass_on_a_platter_in_numbers`: wrong falls from 14 to 9 or fewer in every
+row, right falls a little (box 9 -> 7, box off centre 14 -> 12 and 13, three things 29 -> 26, uneven 20
+-> 18).
+
+**What stays:** a side that is exactly the same shape as a known one (a plain box, a part with two equal
+halves) and that the pass never saw cannot be told apart by shape: 8 and 7 wrong places in the simulator.
+Colour or markers can tell. The rule finds its place less often than before; the pass then waits for a
+better view instead of going on in the wrong place.
+
+Also fixed: a pass whose platter was never in view got a cut after Continue, from a platter measured out
+of its stored views, and lost its place at once (`pass_region_known`).

@@ -2809,6 +2809,13 @@ impl Tracker {
                 for (place, look) in self.returns.located.iter_mut().zip(looks) {
                     place.note_look(look);
                 }
+                if let Some(fit) = distinct.first() {
+                    let led = confirming.as_ref().is_some_and(|(r, _)| self.same_fit(&r.pose, &fit.result.pose));
+                    let reached = self.returns.located.first_mut().is_some_and(|p| p.note_reached(led));
+                    if confirming.is_none() && reached {
+                        confirming = Some((fit.result, fit.conflict));
+                    }
+                }
             }
             if recovery::contended(&self.returns.located) {
                 // A fired pair verdict explains the loss better than the contention does: the

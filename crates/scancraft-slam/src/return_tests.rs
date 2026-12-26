@@ -1065,6 +1065,22 @@ fn continue_pass_does_not_choose_between_the_sides_of_a_box() {
     }
 }
 
+/// A pass that has not gone round the part, continued at a side that it never saw. That side looks
+/// like one it knows but for a rib, and nothing in the pass says that there are such sides: the
+/// place passed every gate a quarter turn off, until 2026-12-26.
+#[test]
+fn continue_pass_at_an_unseen_side_takes_no_side_that_looks_like_it() {
+    let scene = post(|a| prism(4.)(a) + 6. * (-((a - 2.2) / 0.12).powi(2)).exp());
+    for (arc, noise, side) in [(40, 0.1, 127.), (40, 0.8, 67.), (40, 0.8, 127.), (40, 0.8, 187.), (40, 0.8, 307.)] {
+        let mut pass = reopened(&scene, arc, noise);
+        let found = continued(&mut pass, &scene, side, 12);
+        assert!(found.is_none(), "{arc}, {noise} mm, {side}: {found:?}");
+        // Back at a side that it knows it goes on.
+        let found = continued(&mut pass, &scene, 20., 8);
+        assert!(found.is_some_and(|(_, mm, deg)| mm < 5. && deg < 1.), "{arc}, {noise} mm: {found:?} {}", pass.reason());
+    }
+}
+
 /// Measures how often a continued pass goes on in the right place, in a wrong one or not at all, by
 /// part, for sides that it knows and others (`EVAL_ROWS=1`: every wrong place).
 #[test]

@@ -1307,6 +1307,9 @@ const SAME_VIEW: (f32, f32) = (6., 10.);
 /// and shows 7 to 10 % more unknown surface, although both pass every other check (2026-12-26).
 const VIEW_RESIDUAL: f32 = 1.2;
 const VIEW_UNKNOWN: f32 = 0.05;
+/// Closer than the depth cameras measure (about 0.2 mm on a plane): a residual under this says
+/// nothing against a place, however well the stored view lies there.
+const VIEW_RESIDUAL_MM: f32 = 0.15;
 /// Away from every stored view there is nothing to compare with: there a frame has to stay within
 /// this share of the residual that a place may have, for this many frames in a row.
 const AWAY_RESIDUAL: f32 = 0.75;
@@ -1673,7 +1676,7 @@ impl Tracker {
         // The model of a short pass is little more than the view itself: what counts then is how the
         // view fitted when it came.
         let usual = if view_rms.is_finite() { view_rms } else { 0. }.max(if view.rmse_mm.is_finite() { view.rmse_mm } else { 0. });
-        if rms <= VIEW_RESIDUAL * usual && known >= view_known - VIEW_UNKNOWN {
+        if rms <= (VIEW_RESIDUAL * usual).max(VIEW_RESIDUAL_MM) && known >= view_known - VIEW_UNKNOWN {
             Look::Same
         } else {
             Look::Worse
@@ -1852,6 +1855,9 @@ pub(super) struct Place {
     /// ([`Tracker::looks_known`]).
     sure: usize,
     look: Look,
+    /// A start that owes nothing to the frames before led here as well. Asked for once: a part that
+    /// turns on leaves the stored views behind, and then none of them leads here again.
+    reached: bool,
 }
 
 impl Place {
@@ -1862,6 +1868,12 @@ impl Place {
             Look::Close => self.sure >= AWAY_FRAMES,
             Look::Worse => false,
         }
+    }
+
+    /// Notes whether an independent start led here on this frame; whether one ever did.
+    pub(super) fn note_reached(&mut self, now: bool) -> bool {
+        self.reached |= now;
+        self.reached
     }
 
     pub(super) fn worse(&self) -> bool {
@@ -2056,6 +2068,7 @@ impl Tracker {
                     weak: WEAK_FRAMES,
                     sure: 0,
                     look: Look::Worse,
+                    reached: false,
                 },
             };
             place.last = pose;
@@ -2509,6 +2522,7 @@ mod tests {
             weak: 0,
             sure: 0,
             look: Look::Worse,
+            reached: false,
         }];
         t.set_frame_context(1, 9050, false);
         assert!(t.returns.pending() && t.platter.is_some());
