@@ -46,8 +46,8 @@ impl View {
             }
         }
         let cfg = FeatureConfig {
-            fast_threshold: 9,
-            max_features: 2400,
+            fast_threshold: 7,
+            max_features: 8000,
             ..Default::default()
         };
         for f in detect(&gray, &cfg) {
@@ -71,6 +71,9 @@ impl View {
                 .color_to_sensor(camera.unproject_color(f.pos * 2. + Vec2::splat(0.5), nearest));
             out.points.push(pose.transform_point3(q));
             out.features.push(f);
+            if out.features.len() == 600 {
+                break;
+            }
         }
         out
     }
