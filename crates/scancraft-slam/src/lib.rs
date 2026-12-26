@@ -2512,6 +2512,7 @@ impl Tracker {
         guesses.extend(self.locate_origin.map(|p| (p, true)));
         guesses.push((self.current_pose, false));
         guesses.extend(self.keyframe_guesses(source, self.locate_attempts).into_iter().map(|p| (p, true)));
+        Self::dedupe_locate_starts(&mut guesses);
         self.locate_attempts += 1;
         let (r, c) = match self.locate_step(source, target, depth, guesses) {
             Located::Lock(r, c) => (r, c),
@@ -2554,6 +2555,27 @@ impl Tracker {
         let is_keyframe = !self.track_only && self.is_new_keyframe();
         let stored = (!self.track_only && is_keyframe).then(|| self.store_frame(oriented, source, r.rmse_mm, c, depth.map(|(d, _)| d), true));
         self.status(r.inliers, r.rmse_mm, c, stored, false)
+    }
+
+    /// Exact duplicate starts (same pose bits, same independence flag) are fitted once. The
+    /// candidate of the frame before is stored as both `locate_candidate` and `current_pose`
+    /// ([`Tracker::locate_frame`]), so the repeated locate search aligned the same start twice
+    /// on every lost frame. The fit of an identical start is deterministic and every consumer of
+    /// [`Tracker::locate_step`]'s loop keeps the first of equal fits (`better` is strict on
+    /// ties; the contest check only asks `.any()` over `independent_fits`), so dropping the
+    /// later copy changes no verdict — it only removes the repeated fit. A same-pose start with
+    /// a different independence flag is NOT a duplicate: the independent copy is the one that
+    /// may confirm a lock.
+    fn dedupe_locate_starts(guesses: &mut Vec<(Transform, bool)>) {
+        let mut seen: Vec<(Transform, bool)> = Vec::with_capacity(guesses.len());
+        guesses.retain(|g| {
+            if seen.contains(g) {
+                false
+            } else {
+                seen.push(*g);
+                true
+            }
+        });
     }
 
     /// One locating frame's fits from `guesses` (`(start, independent)`), accepted only with the
@@ -4058,6 +4080,25 @@ mod tests {
         }
         assert_eq!(locked_at, Some(1), "located on the first frame, confirmed by the second");
         assert!(tracker.fused_points().len() >= fused);
+    }
+
+    /// Run 3 time brief, cheap win: the repeated locate search fitted the frame-before's
+    /// candidate twice (it is stored as both `locate_candidate` and `current_pose`). Exact
+    /// duplicates — same pose bits, same independence flag — are fitted once; a same-pose start
+    /// with the other flag is kept, because the independent copy is the one that may confirm a
+    /// lock. The fit of an identical start is deterministic and `locate_step` keeps the first of
+    /// equal fits, so no verdict changes — the measured win is in the run-3 report.
+    #[test]
+    fn locate_starts_fit_each_exact_duplicate_once() {
+        let a = Transform { translation: Vec3::new(1.0, 2.0, 3.0), rotation: Quat::IDENTITY, scale: Vec3::ONE };
+        let b = Transform { translation: Vec3::new(-4.0, 0.0, 1.0), rotation: Quat::from_axis_angle(Vec3::Y, 0.5), scale: Vec3::ONE };
+        let mut guesses = vec![(a, false), (b, true), (a, false), (a, true), (b, true), (b, false), (a, false)];
+        Tracker::dedupe_locate_starts(&mut guesses);
+        assert_eq!(
+            guesses,
+            vec![(a, false), (b, true), (a, true), (b, false)],
+            "exact duplicates dropped with the first occurrence's flag kept; a different flag is not a duplicate"
+        );
     }
 
     #[test]
