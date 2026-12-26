@@ -1578,3 +1578,91 @@ fn continue_pass_asks_the_turned_check_again_after_five_frames() {
         "never asked again after five frames: {verdicts:?}"
     );
 }
+
+
+/// Point 5 (2026-12-26), rule 1: no lock before the look-alike check has finished. A full-turn
+/// pass of a part whose sides all differ stores 361 views, and the pair check needs three frames
+/// for them. On the second frame a place is already confirming, but the check is still running,
+/// so the frame is not locked; it locks right on the third. With the gate switched off the second
+/// frame locks already, before the check could have refused it.
+#[test]
+fn continue_pass_locks_only_once_the_look_alike_check_has_finished() {
+    let scene = post(uneven);
+    let mut pass = reopened(&scene, 360, 0.1);
+    let mut locked = None;
+    for i in 0..6u64 {
+        let ms = 100_000 + i * 50;
+        let found = pass.see(ms, &scene, &turned(90. - (ms - 100_000) as f32 * 0.004));
+        if i == 1 {
+            // A place confirms ("confirming" is only said when one does), but the check over the
+            // stored views has not finished, so the frame must not lock.
+            assert!(found.is_none(), "frame 1 locked at {found:?} before the look-alike check finished");
+            assert!(pass.tracker.alike.is_none(), "frame 1: the check should still be running");
+            assert_eq!(pass.reason(), "confirming", "frame 1: no place was waiting, the case proves nothing");
+        }
+        if let Some((mm, deg)) = found {
+            locked = Some((i, mm, deg));
+            break;
+        }
+    }
+    let (i, mm, deg) = locked.expect("the known side must lock once the check has finished");
+    assert!(i >= 2, "locked on frame {i}, before the look-alike check finished");
+    assert!(mm < 5. && deg < 3., "locked wrong: {mm} mm, {deg} deg");
+}
+
+/// Point 5 (2026-12-26), rule 2: an independent start has to lead to a place once, not on every
+/// frame (`Place::note_reached`). On a turntable pass continued while the platter turns on, the
+/// stored views fall behind the part: after the first frames no independent start leads to the
+/// right place again, and without the rule the pass is never placed although the place fits and
+/// looks as the pass did there. With it, the place reached once is followed and locks right.
+#[test]
+fn continue_pass_follows_a_place_an_independent_start_reached_once() {
+    let scene = post(uneven);
+    let mut pass = Pass::new(true);
+    pass.noise = 0.1;
+    for ms in (0..18_000).step_by(100) {
+        pass.see(ms, &scene, &turning(ms));
+    }
+    let stored: Vec<_> = pass.tracker.keyframes().iter().map(|k| k.to_data()).collect();
+    assert_eq!(stored.len(), 180, "the case needs the full turn stored");
+    let mut again = Pass::new(true);
+    again.noise = 0.1;
+    again.tracker = Tracker::from_keyframes(TrackerConfig::default(), stored.iter().map(|k| Keyframe::from_data(k.clone())).collect());
+    again.tracker.set_turntable_turn_limit(true);
+    (again.first, again.frame) = (Some(turned(0.)), 5000);
+    assert!(again.tracker.begin_locating());
+    // The platter turns on at 10 deg/s from 200 degrees, 20 degrees past the scanned arc.
+    let found = again.found(&scene, 100_000, 50, 8, |ms| turned(200. + (ms - 100_000) as f32 * 0.01));
+    assert!(
+        found.is_some_and(|(_, mm, deg)| mm < 5. && deg < 3.),
+        "the place reached once must be followed to a right lock within eight frames: {found:?} {}",
+        again.reason()
+    );
+}
+
+/// Point 5 (2026-12-26), rule 3: a residual under VIEW_RESIDUAL_MM (0.15 mm) never counts against
+/// a place ([`Tracker::looks_known`]). A frame ten times noisier than the clean pass lies on the
+/// model by its own noise — over VIEW_RESIDUAL times the stored view's residual, but under the
+/// floor — and must still look known; without the floor it counts as worse and the place is
+/// refused.
+#[test]
+fn continue_pass_residual_floor_admits_a_frame_no_rougher_than_its_own_noise() {
+    let scene = post(uneven);
+    let mut pass = Pass::new(false);
+    pass.noise = 0.02;
+    for i in 0..=40u64 {
+        pass.see(i * 50, &scene, &turned(i as f32));
+    }
+    let target = PlaneTarget::new(scene.iter().map(|p| p.0).collect(), scene.iter().map(|p| p.1).collect());
+    let pose = turned(30.);
+    let (cloud, _) = view(&scene, &pose, 999, 0.2);
+    let source: Vec<(Vec3, Vec3)> = cloud.points.iter().map(|p| (Vec3::from(p.position), Vec3::from(p.normal))).collect();
+    let gate = pass.tracker.config.gates_mm.last().copied().unwrap_or(1.);
+    let (_, rms) = point_to_plane::residual(&source, &target, &pose, gate);
+    // The case must lie between the plain comparison (VIEW_RESIDUAL times the stored view's
+    // residual, hundredths of a millimetre here) and the floor, or it proves nothing.
+    assert!(rms > 0.05 && rms < 0.15, "rms {rms} mm must lie in the floor's window");
+    let fence = pass.tracker.stored_fence(0.0);
+    let look = pass.tracker.looks_known(&source, &target, &pose, fence);
+    assert_eq!(look, recovery::Look::Same, "rms {rms} mm must stay under the 0.15 mm floor");
+}
