@@ -2232,9 +2232,10 @@ fn percentile(v: &mut Vec<f32>, q: f32) -> f32 {
 
 fn verdicts(run: &SceneRun) -> Verdicts {
     let mut v = Verdicts { lost_at_end: run.recs.iter().rev().take_while(|r| r.lost).count(), ..Verdicts::default() };
-    let Some(first) = run.recs.iter().find(|r| r.tracked()).copied() else { return v };
     let mut lost_ms: Vec<f32> = Vec::new();
     let mut tracked_ms: Vec<f32> = Vec::new();
+    // Count every frame before looking for a pose reference. An all-lost run has no `first`, but
+    // its losses and their registration costs are still real results, not an empty verdict.
     for r in &run.recs {
         v.lost += r.lost as usize;
         // `followed` keeps its old meaning (Followed | Tentative) so `cg_probe` output stays
@@ -2246,6 +2247,13 @@ fn verdicts(run: &SceneRun) -> Verdicts {
         } else if r.tracked() {
             tracked_ms.push(r.register_ms);
         }
+    }
+    let Some(first) = run.recs.iter().find(|r| r.tracked()).copied() else {
+        v.lost_register_ms = percentile(&mut lost_ms, 0.5);
+        v.lost_register_p90_ms = percentile(&mut lost_ms, 0.9);
+        return v;
+    };
+    for r in &run.recs {
         if !r.tracked() {
             continue;
         }
@@ -2328,8 +2336,27 @@ fn review_uncalibrated_colour_is_absent() {
     let run = run_scene(&spec, &joint());
     let v = verdicts(&run);
     println!("REVIEW_P3 frames={} lost={} fused={} fused_wrong={} tracked_wrong={} worst={:.2}mm/{:.2}deg", run.recs.len(), v.lost, v.fused, v.fused_wrong, v.tracked_wrong, v.worst_fused_mm, v.worst_fused_deg);
+    assert!(v.fused > 0, "an all-lost run is not evidence that stale colour is fixed");
     assert_eq!(v.fused_wrong, 0, "stale calibrated matches were used for uncalibrated RGB");
     assert_eq!(v.tracked_wrong, 0, "uncalibrated RGB produced a wrong tracked pose");
+}
+
+/// Review finding 7: an all-lost run must report its losses even though it has no first tracked
+/// pose to measure errors against. Before the fix this reported lost=0, lost_at_end=6.
+#[test]
+fn review_all_lost_frames_are_counted() {
+    let spec = scene_named("SXC+nocolour=6+period=100", Some(6));
+    let run = run_scene(&spec, &joint());
+    let v = verdicts(&run);
+    println!(
+        "REVIEW_P7 frames={} lost={} lost_at_end={} fused={} fused_wrong={}",
+        run.recs.len(), v.lost, v.lost_at_end, v.fused, v.fused_wrong
+    );
+    assert_eq!(run.recs.len(), 6);
+    assert_eq!(v.lost, 6, "the early return hid every loss");
+    assert_eq!(v.lost_at_end, 6);
+    assert_eq!(v.fused, 0, "this negative control must not fuse a guessed pose");
+    assert_eq!(v.fused_wrong, 0);
 }
 
 /// Review finding 5: opening a project and continuing must restore the actual colour tracking
@@ -2618,6 +2645,7 @@ fn step_d_turntable_volume_waits_for_a_decided_frame() {
             "STEP_D6 nocolour={nocolour} period={period} frames={} lost={} lost_at_end={} fused={} fused_wrong={} tracked_wrong={}",
             run.recs.len(), v.lost, v.lost_at_end, v.fused, v.fused_wrong, v.tracked_wrong
         );
+        assert!(v.fused > 0, "{full}: an all-lost run is not a successful volume hand-over");
         assert_eq!(v.fused_wrong, 0, "{full}: frames fused wrong");
         assert_eq!(v.tracked_wrong, 0, "{full}: frames tracked wrong");
         // Only the frames before the first colour picture are missing.
@@ -2630,6 +2658,7 @@ fn step_d_turntable_volume_waits_for_a_decided_frame() {
     let run = run_scene(&spec, &joint());
     let v = verdicts(&run);
     println!("STEP_D6 plain frames={} lost={} fused={} fused_wrong={} tracked_wrong={}", run.recs.len(), v.lost, v.fused, v.fused_wrong, v.tracked_wrong);
+    assert!(v.fused > 0, "SXC plain: an all-lost run is not a successful hand-over");
     assert_eq!(v.lost, 0, "SXC plain: frames lost");
     assert_eq!(v.fused_wrong, 0, "SXC plain: frames fused wrong");
     assert_eq!(v.tracked_wrong, 0, "SXC plain: frames tracked wrong");
