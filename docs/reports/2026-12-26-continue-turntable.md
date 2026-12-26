@@ -221,33 +221,47 @@ wrong (29-150 degrees off); in `AlikeCheck::new` the cause is visible directly: 
 
 A pass that has not gone round the part does not know that a side it never saw looks like one it knows.
 The look-alike checks (D and the pair check) compare what the pass has stored, so they say "not alike",
-and such a side passed every gate: on recorded turntable passes 2 of 40 continued stops after a gap of 60
-frames went on a quarter or half turn off, in the version before point D as well.
+and such a side passed every gate a quarter or half turn off. The version before points A to D did the same.
 
 What tells the two apart is how the frame lies on the model compared with the view that the pass stored
-there. Measured over 12 replays, every frame taken as a possible start (1104 right and 385 wrong places):
-within 6 degrees of a stored view the right place lies at 0.95 to 1.25 times the residual of that view, a
-wrong one at 1.30 to 1.97 times, and a wrong one shows 7 to 14 % more unknown surface. Further away from
-every stored view there is nothing to compare with; there the residual has to be at most 0.75 of the limit
-for five frames in a row (`Tracker::looks_known`, `Place::is_sure`).
+there. Measured over 12 replays of recorded turntable passes, every frame taken as a possible start (1372
+right and 550 wrong places): within 3 degrees of a stored view the right place lies at 0.95 to 1.25 times the
+residual of that view (5 to 95 %) and shows no more unknown surface; a wrong one lies at 1.31 to 1.97 times and
+shows 7 to 14 % more. Away from every stored view (6 degrees, 10 mm) there is nothing to compare with; there the residual
+has to stay within 0.75 of the limit for five frames in a row. A residual under 0.15 mm never counts
+against a place. Code: `Tracker::looks_known`, `Place::is_sure`.
 
-| rule, simulated on the 12 replays | right | wrong | not found |
+| rule, worked out on the 12 replays | right | wrong | not found |
 | --- | --- | --- | --- |
 | before (two frames agree) | 137 | 79 | 192 |
 | compared with the stored view, else 0.75 for 5 frames | 117 | 0 | 291 |
 | the same with 0.8 | 128 | 6 | 274 |
 
-`continue_pass_in_numbers` before -> after (right/wrong/not found): all, side not seen 2/21/131 ->
-2/15/137; all, side known 27/3/68 -> 30/4/64; box + rib, not seen 0/5/17 -> 0/0/22; jar, not seen 0/1/21
--> 0/0/22; vase, known 6/0/8 -> 8/1/5 (the wrong one is 6.0 mm / 1.4 degrees off, just over the limit of
-5 mm for "right"). `continue_pass_on_a_platter_in_numbers`: wrong falls from 14 to 9 or fewer in every
-row, right falls a little (box 9 -> 7, box off centre 14 -> 12 and 13, three things 29 -> 26, uneven 20
--> 18).
+Waiting longer showed two more faults, both fixed:
 
-**What stays:** a side that is exactly the same shape as a known one (a plain box, a part with two equal
-halves) and that the pass never saw cannot be told apart by shape: 8 and 7 wrong places in the simulator.
-Colour or markers can tell. The rule finds its place less often than before; the pass then waits for a
-better view instead of going on in the wrong place.
+- **A followed place had to be reached afresh.** The lock asked on every frame for a start from a stored view that
+  leads to the same place. A part that turns on leaves the stored views behind, and the pass was never placed. Such a
+  start is now asked for once; from then on the place is followed (`Place::note_reached`).
+- **A guessed platter.** A pass whose platter was never in view was tracked without a cut. After Continue it got one,
+  measured out of its stored views; most of what that cut leaves is unknown to the pass, and it lost its place on
+  the next frame. With no platter in view only one that is known from the pass is taken now
+  (`pass_region_known` in `anchor_after_locate`), whichever cut the frame was placed with.
 
-Also fixed: a pass whose platter was never in view got a cut after Continue, from a platter measured out
-of its stored views, and lost its place at once (`pass_region_known`).
+**The real app code on six recorded passes** (75 stops: 0, 20 and 60 frames missed, each in its own run, a new
+session as in the app; right = within 10 mm and 3 degrees of the uninterrupted run):
+
+| | right | wrong | not found | lost again after a right start |
+| --- | --- | --- | --- | --- |
+| before points A to D | 32 | 2 | 41 | 0 |
+| now | 32 | 0 | 43 | 0 |
+
+**Simulator** (right/wrong/not found, points A to D -> now). `continue_pass_in_numbers`: all, side not seen
+2/21/131 -> 2/15/137; all, side known 27/3/68 -> 31/4/63 (one more is 6.0 mm off, the limit for right is 5 mm); box + rib, not seen
+0/5/17 -> 0/0/22; uneven, known 10/0/4 -> 11/0/3; vase, known 6/0/8 -> 9/1/4.
+`continue_pass_on_a_platter_in_numbers`: uneven, side not seen 1 and 2 wrong -> 0; box, known 9 -> 8 right; box off centre
+14 -> 13; three things 29 -> 27; the other rows as before.
+
+**What stays.** A side that has exactly the shape of a known one and that the pass never saw (a plain box: 8
+wrong places; a part with two equal halves: 7) cannot be told apart by shape. Colour or markers can. The
+replays are all turntable passes in Hybrid HD: a handheld pass, or a scanner that stands further away than before and so
+measures with more noise, is not covered by them.

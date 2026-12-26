@@ -1778,8 +1778,9 @@ Left open:
   handle or relief fits visibly worse turned and is still placed (a mug is found at the sides that show
   its handle, under 5 mm / 3 degrees). Still open: the return-after-a-loss path runs only the stored-view
   check, not the turned-frame check; a side that no view of the pass shows is not found (as intended:
-  turn a known side to the scanner); unknown sides of a box scanned over a short arc can still lock wrong
-  (unchanged by this fix); a very shallow relief may still be refused; on the flat-end cylinder scene a
+  turn a known side to the scanner); a side that the pass never saw and that looks like a known one but for
+  a detail is now refused (section E of the report), one of exactly the same shape (a plain box scanned over a
+  short arc) can still lock wrong: only colour or markers can tell; a very shallow relief may still be refused; on the flat-end cylinder scene a
   wide shallow flat still locks about 40 degrees wrong at low noise and the handle and slot are still
   over-refused there (measured 2026-12-26, byte-identical before and after the fix — pre-existing, see
   the report's D section). A known side is
