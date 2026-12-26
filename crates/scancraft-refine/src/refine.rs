@@ -131,6 +131,10 @@ pub enum Decision {
     Changed,
 }
 
+/// Marker in a `NotChecked` reason for a frame the evidence leaves where it was stored; the
+/// summary counts those frames separately from the ones that could not be checked.
+const STAYED_MARK: &str = "where it was stored";
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Verdict {
     /// Belongs to the pass's main part.
@@ -138,7 +142,8 @@ pub enum Verdict {
     /// Contradicts the main part; why.
     SetAside(String),
     /// Neither supported nor contradicted; why. It keeps its place relative to the frames of the
-    /// main part it was stored against, and moves with them.
+    /// main part it was stored against and moves with them, unless the evidence judges its stored
+    /// place the best fit: then it stays where it was stored and the reason says so.
     NotChecked(String),
 }
 
@@ -212,20 +217,27 @@ impl Report {
         let out = match &self.decision {
             Decision::Unchanged(why) => format!("Unchanged. {why}"),
             Decision::Changed => {
-                let (_main_frames, aside_frames, unchecked_frames) = if self.groups.is_empty() {
-                    let aside = self.set_aside.iter().filter(|a| **a).count();
-                    (self.poses.len().saturating_sub(aside), aside, 0)
-                } else {
-                    let (mut m, mut a, mut u) = (0usize, 0usize, 0usize);
-                    for g in &self.groups {
-                        match g.verdict {
-                            Verdict::Main => m += g.frames.len(),
-                            Verdict::SetAside(_) => a += g.frames.len(),
-                            Verdict::NotChecked(_) => u += g.frames.len(),
+                let (_main_frames, aside_frames, unchecked_frames, stayed_frames) =
+                    if self.groups.is_empty() {
+                        let aside = self.set_aside.iter().filter(|a| **a).count();
+                        (self.poses.len().saturating_sub(aside), aside, 0, 0)
+                    } else {
+                        let (mut m, mut a, mut u, mut t) = (0usize, 0usize, 0usize, 0usize);
+                        for g in &self.groups {
+                            match &g.verdict {
+                                Verdict::Main => m += g.frames.len(),
+                                Verdict::SetAside(_) => a += g.frames.len(),
+                                Verdict::NotChecked(reason) => {
+                                    if reason.contains(STAYED_MARK) {
+                                        t += g.frames.len();
+                                    } else {
+                                        u += g.frames.len();
+                                    }
+                                }
+                            }
                         }
-                    }
-                    (m, a, u)
-                };
+                        (m, a, u, t)
+                    };
                 let moved = self.moved_frames;
                 let has_weak = self.free.iter().any(|line| {
                     if line.contains("weakly") {
@@ -278,6 +290,12 @@ impl Report {
                 } else {
                     format!(", {} not checked", count(unchecked_frames))
                 };
+                let stayed = if stayed_frames == 0 {
+                    String::new()
+                } else {
+                    let where_was = if stayed_frames == 1 { "it was" } else { "they were" };
+                    format!(", {} left where {where_was} stored", count(stayed_frames))
+                };
                 let mut text = if !self.moved || moved == 0 {
                     let why = if self.left_why.is_empty() {
                         String::new()
@@ -290,10 +308,10 @@ impl Report {
                         unchecked
                     )
                 } else if aside_frames == 0 {
-                    format!("Changed. {} moved to a better place{unchecked}.", count(moved))
+                    format!("Changed. {} moved to a better place{unchecked}{stayed}.", count(moved))
                 } else {
                     format!(
-                        "Changed. {} set aside, {} moved to a better place{unchecked}.",
+                        "Changed. {} set aside, {} moved to a better place{unchecked}{stayed}.",
                         count(aside_frames),
                         count(moved)
                     )
@@ -623,7 +641,9 @@ impl Pass<'_> {
     /// not stored: the one that shares most surface, its neighbours in time, or one that stays where
     /// it is (the main part may have jumped just before the group). If they share no surface at all,
     /// nothing tells these apart: then it follows the frame before it, as the tracker cannot have
-    /// placed it by surface it did not see.
+    /// placed it by surface it did not see. Among the places that do not contradict, the one the
+    /// evidence fits best comes first, so a group whose stored place fits best stays where it was
+    /// stored instead of being carried off by a far frame's correction.
     fn places(&self, part: &[usize], main: &[usize], poses: &[Pose], usual: &Usual) -> Vec<Place> {
         let seen = spread(part, 12);
         let shared: Vec<f64> = main
@@ -698,8 +718,20 @@ impl Pass<'_> {
                 p.contradicts |= poor && e.pairs >= 4 && e.fit_judged >= min_fit;
             }
         }
-        // Fits first (of those that can be judged), then as listed.
-        places.sort_by_key(|p| p.contradicts);
+        // Places that do not contradict first, and among them the one the evidence fits best: a
+        // group whose stored place fits the settled frames better than any carried place stays
+        // where it was stored instead of being carried further off (review finding 6). Places that
+        // contradict keep their listed order, and so do silent ties (nothing judged), so a group
+        // with no evidence either way still follows the main part it was stored against.
+        places.sort_by(|a, b| {
+            a.contradicts.cmp(&b.contradicts).then_with(|| {
+                if a.contradicts {
+                    std::cmp::Ordering::Equal
+                } else {
+                    b.evidence.quality().total_cmp(&a.evidence.quality())
+                }
+            })
+        });
         places
     }
 }
@@ -2510,6 +2542,12 @@ fn finish(
             )
         } else if excused {
             Verdict::NotChecked("It does not fit the rest of the pass as stored, but would fit if the rest had drifted, which could not be proven.".into())
+        } else if place.motion.is_none() {
+            // The evidence judges the stored place the best fit: the frame stays bit for bit and
+            // the reason says so, instead of being carried off by another frame's correction.
+            Verdict::NotChecked(
+                "It fits the rest of the pass best where it was stored, so it stays there.".into(),
+            )
         } else {
             Verdict::NotChecked("It does not contradict the rest of the pass, but too little shape holds its exact place.".into())
         };
@@ -2597,7 +2635,9 @@ fn finish(
     let unchecked: usize = parts
         .iter()
         .zip(&verdicts)
-        .filter(|(_, v)| matches!(v, Verdict::NotChecked(_)))
+        .filter(|(_, v)| {
+            matches!(v, Verdict::NotChecked(reason) if !reason.contains(STAYED_MARK))
+        })
         .map(|(p, _)| p.len())
         .sum();
     let sparse_views = pass.frames.iter().filter(|f| f.sparse_view).count() * 10 > n;

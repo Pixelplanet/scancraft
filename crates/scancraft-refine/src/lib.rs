@@ -12,7 +12,8 @@
 //! 3. **Groups.** Frames that hold on to each other form groups. The one with the most points is
 //!    the main part. Another group is set aside only if the main part saw through it or the surface
 //!    both saw does not fit, wherever the frames it was stored against now stand. Without evidence
-//!    either way it keeps its place relative to those frames and is listed as not checked.
+//!    either way it keeps its place relative to those frames and is listed as not checked; when the
+//!    evidence judges its stored place the best fit, it stays there and the report says so.
 //! 4. **Proof** ([`holdout`]). New poses are kept only if they predict links they have not seen
 //!    clearly better than the stored poses do. Otherwise every pose stays bit for bit. In a pass
 //!    that is good but for a few frames only those frames may move.

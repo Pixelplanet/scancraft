@@ -2247,3 +2247,75 @@ fn progress_is_monotone_and_cancel_ends_the_check_within_a_second() {
     eprintln!("cancel: check ended {latency:.2}s after Cancel was set");
     assert!(latency < 1.0, "cancel took {latency:.2}s");
 }
+
+
+#[test]
+fn unchecked_frame_stays_where_stored_when_that_place_fits_best() {
+    // Review finding 6: a frame the check could not place was carried further off than it was
+    // stored. A 200-frame ring round the bracket, stored with a drift of 0.015 degrees a frame:
+    // frame 0 stands alone (no link holds it) and is stored exactly right; frame 138 stands alone
+    // too and is stored 2.1 degrees off by the drift. The check takes the drift out of the main
+    // part. Frame 0's stored place fits the settled frames best (0.81 of the judged surface
+    // against 0.56 for the place a far frame's correction carries it to), so it must not be
+    // carried off; frame 138's stored place fits badly (0.44, contradicting), so it is still
+    // carried to the place that fits and repaired. Before the fix both were carried by the first
+    // listed candidate: frame 0 to 2.7 degrees / 12 mm off, and the summary said only
+    // "2 frames not checked".
+    let n = 200usize;
+    let (truth, frames) = pass_with(Camera::FULL, &bracket(), 0..n, |i| turned(0.015 * i as f64));
+    let report = check(&frames, &Settings::default());
+    let after = report.apply(&frames);
+    let err = |fr: &KeyframeData, i: usize| {
+        let got = Pose::of(&fr.pose);
+        (got.then(&truth[i].inverse()).angle_deg(), got.t.distance(truth[i].t))
+    };
+    // The scene as built: frame 0 stored exactly right, frame 138 stored wrong by the drift.
+    let (d0, m0) = err(&frames[0], 0);
+    assert!(d0 < 0.01 && m0 < 0.01, "frame 0 must be stored right: {d0}/{m0}");
+    let (d138, m138) = err(&frames[138], 138);
+    assert!(
+        d138 > 1.0 && m138 > 5.0,
+        "frame 138 must be stored wrong by the drift: {d138}/{m138}"
+    );
+    // The drift of the main part is still repaired.
+    assert!(report.moved, "the drift must still be repaired: {}", report.summary());
+    let main_err = |fs: &[KeyframeData]| {
+        (1..n)
+            .filter(|&i| i != 138)
+            .map(|i| err(&fs[i], i).0)
+            .fold(0.0f64, f64::max)
+    };
+    let (main_before, main_after) = (main_err(&frames), main_err(&after));
+    assert!(
+        main_after < main_before,
+        "main part not repaired: {main_before} -> {main_after}"
+    );
+    // Frame 0 is not carried further off than it was stored, and not set aside.
+    let (d1, m1) = err(&after[0], 0);
+    assert!(
+        !after[0].discarded,
+        "a right frame is not set aside: {}",
+        report.summary()
+    );
+    assert!(
+        d1 <= d0 + 0.1 && m1 <= m0 + 0.3,
+        "unchecked frame 0 carried further off than stored: {d0}/{m0} -> {d1}/{m1}; {}",
+        report.summary()
+    );
+    // What stays bit for bit, the text says so.
+    if same_pose(&after[0], &frames[0]) {
+        assert!(
+            report.summary().contains("left where it was stored"),
+            "the summary must say frame 0 stays where it was stored: {}",
+            report.summary()
+        );
+    }
+    // Frame 138 is still carried to the place that fits and repaired.
+    let (e1, f1) = err(&after[138], 138);
+    assert!(
+        e1 < d138 && f1 < m138,
+        "frame 138's repair is lost: {d138}/{m138} -> {e1}/{f1}; {}",
+        report.summary()
+    );
+}
+
