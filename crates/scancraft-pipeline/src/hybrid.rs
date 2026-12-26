@@ -85,9 +85,10 @@ impl DepthSource for HybridStereoDepth {
 
 #[cfg(test)]
 mod tests {
+    use super::DotFill;
     use crate::{pipeline_with, DepthSource, FrameGeometry, PreparedGeometry};
     use glam::Vec3;
-    use scancraft_core::{DepthMap, IrImages, PinholeIntrinsics, Point3D, PointCloud, RgbImage, SensorFrame, StereoRig, Transform};
+    use scancraft_core::{DepthMap, FringeImages, IrImages, PinholeIntrinsics, Point3D, PointCloud, RgbImage, SensorFrame, StereoRig, Transform};
     use scancraft_driver::{LightSource, ScanConfig, TrackingMode};
     use scancraft_slam::Tracker;
     use std::sync::Arc;
@@ -219,5 +220,193 @@ mod tests {
             // pool's word and does not match the images again.
             assert!(pipe.process_prepared(&wall, prepared, &mut Tracker::new()).is_none(), "{light:?}: matched again");
         }
+    }
+
+    /// A rectified rig like the POP 4's Hybrid HD one (the fringe matcher is proven on it in
+    /// `scancraft-hybrid`'s tests).
+    fn hybrid_rig() -> StereoRig {
+        StereoRig {
+            width: 320,
+            height: 120,
+            intrinsics: PinholeIntrinsics { fx: 742.28, fy: 742.28, cx: 160.0, cy: 60.0 },
+            baseline_mm: 118.58,
+            disparity_offset_px: 152.0,
+            calibration_set: "test".into(),
+            rectification: None,
+        }
+    }
+
+    /// Renders one frame of a wall `z_of_s(s)` (s = mm along x at the surface, z = depth) seen by
+    /// the rig sliding `slide` mm along x: a random dot texture and 4-step fringes attached to the
+    /// surface (projector coordinate), the fringe modulation attenuated to 3% where `dark(s)`
+    /// holds (dark paint: the fringes are unreadable, the dots still are). Returns the images and
+    /// the true depth of each left-image column.
+    fn render_slide(
+        rig: &StereoRig,
+        slide: f32,
+        z_of_s: &impl Fn(f32) -> f32,
+        dark: &impl Fn(f32) -> bool,
+    ) -> (RgbImage, RgbImage, FringeImages, Vec<f32>) {
+        use std::f32::consts::PI;
+        let (w, h) = (rig.width as usize, rig.height as usize);
+        // Surface coordinate s (mm along x at the surface) -> texture.
+        let dots = |s: f32, y: usize| -> f32 {
+            let mut z = ((s.floor() as i64 as u64) << 20 ^ y as u64).wrapping_add(0x9e3779b97f4a7c15);
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
+            let v = ((z ^ (z >> 31)) & 0xff) as f32;
+            if v > 180.0 { 220.0 } else { 40.0 }
+        };
+        let fringe = |s: f32, k: usize| 100.0 + 60.0 * (2.0 * PI * s / 4.0 + PI / 2.0 * k as f32).cos();
+        // For each rectified image, the surface coordinate seen at pixel x, by fixed-point
+        // iteration of x = fx * X / Z + cx with X = s - slide (the scanner stands at `slide`).
+        let k = rig.intrinsics;
+        let surface_s = |x: usize, right: bool| -> f32 {
+            let cx = if right { k.cx + rig.disparity_offset_px } else { k.cx };
+            let mut s = slide;
+            for _ in 0..40 {
+                let z = z_of_s(s);
+                s = (x as f32 - cx) * z / k.fx + slide + if right { rig.baseline_mm } else { 0.0 };
+            }
+            s
+        };
+        let mut left = RgbImage { width: w as u32, height: h as u32, channels: 1, data: vec![0; w * h] };
+        let mut right = left.clone();
+        let mut fl: Vec<RgbImage> = (0..4).map(|_| left.clone()).collect();
+        let mut fr = fl.clone();
+        let mut truth = vec![0.0f32; w];
+        for x in 0..w {
+            let (sl, sr) = (surface_s(x, false), surface_s(x, true));
+            truth[x] = z_of_s(sl);
+            for y in 0..h {
+                left.data[y * w + x] = dots(sl, y) as u8;
+                right.data[y * w + x] = dots(sr, y) as u8;
+                for kk in 0..4 {
+                    let (vl, vr) = (fringe(sl, kk), fringe(sr, kk));
+                    fl[kk].data[y * w + x] = if dark(sl) { (100.0 + (vl - 100.0) * 0.03) as u8 } else { vl as u8 };
+                    fr[kk].data[y * w + x] = if dark(sr) { (100.0 + (vr - 100.0) * 0.03) as u8 } else { vr as u8 };
+                }
+            }
+        }
+        (left, right, FringeImages { left: fl, right: fr }, truth)
+    }
+
+    /// One end-to-end Hybrid HD pass over a synthetic IR pair with a dark patch: the dots fill
+    /// the patch (through `process` and through `process_prepared`), with the surface's depth,
+    /// the fringe surface is unchanged where it is seen, and a rebuild from the keyframes is bit
+    /// for bit the live model.
+    #[test]
+    fn hybrid_hd_with_dots_fills_the_dark_patch_end_to_end_and_a_rebuild_matches() {
+        let rig = hybrid_rig();
+        let z_of_s = |s: f32| 300.0 + 5.0 * (s / 9.0).sin() + 0.05 * s;
+        let dark = |s: f32| (10.0..30.0).contains(&s);
+        const STEP: f32 = 4.0; // above the 3 mm keyframe gate: every frame is fused and stored
+        let frames: Vec<(SensorFrame, Vec<f32>)> = (0..6u64)
+            .map(|k| {
+                let (left, right, fringes, truth) = render_slide(&rig, STEP * k as f32, &z_of_s, &dark);
+                let mut f = SensorFrame::new(k, 1000 + 100 * k);
+                f.ir = Some(IrImages { left, right: Some(right), rectified: true, rig: Some(Arc::new(rig.clone())) });
+                f.fringes = Some(fringes);
+                (f, truth)
+            })
+            .collect();
+        let config = ScanConfig { light: LightSource::HybridHd, tracking: TrackingMode::Feature, ..Default::default() };
+        let options = |dots: DotFill| crate::PipelineOptions { hybrid_dots: dots, ..Default::default() };
+        let rules = || {
+            let mut c = scancraft_slam::TrackerConfig::default();
+            c.noise.surface = c.noise.surface.clone().one_layer();
+            c
+        };
+        let bits = |t: &Tracker| -> Vec<[u32; 7]> {
+            t.fused_points()
+                .into_iter()
+                .map(|p| [p.position[0], p.position[1], p.position[2], p.normal[0], p.normal[1], p.normal[2], p.confidence].map(f32::to_bits))
+                .collect()
+        };
+        let run = |dots: DotFill, prepared: bool| -> (Tracker, Vec<Transform>) {
+            let mut pipe = pipeline_with(&config, 200.0, 450.0, &options(dots)).unwrap();
+            let mut tracker = Tracker::with_config(rules());
+            let preparer = prepared.then(|| pipe.preparer(false).unwrap());
+            let mut poses = Vec::new();
+            for (frame, _) in &frames {
+                let status = match &preparer {
+                    Some(p) => pipe.process_prepared(frame, p.prepare(frame).expect("the frame has geometry"), &mut tracker),
+                    None => pipe.process(frame, &mut tracker),
+                }
+                .expect("a status");
+                assert_ne!(status.state, scancraft_slam::TrackingState::Lost, "frame {} lost", frame.frame_index);
+                poses.push(status.current_pose);
+            }
+            tracker.flush();
+            (tracker, poses)
+        };
+        let (tracked, poses) = run(DotFill::WeakFringes, false);
+        let (tracked_prepared, poses_prepared) = run(DotFill::WeakFringes, true);
+        let (plain, poses_plain) = run(DotFill::Off, false);
+        // `process` and `process_prepared` agree, and the fill never moves a pose.
+        assert_eq!(poses, poses_prepared, "process and process_prepared agree");
+        assert_eq!(poses, poses_plain, "the fill never moves a pose");
+        assert_eq!(bits(&tracked), bits(&tracked_prepared), "process and process_prepared fuse the same model");
+        for (k, pose) in poses.iter().enumerate() {
+            assert!((pose.translation.x - STEP * k as f32).abs() < 1.0, "frame {k} tracked: {:?}", pose.translation);
+        }
+        // The dark patch is filled in both legs, where nothing else measured; without the dots
+        // it is a hole.
+        let in_patch = |t: &Tracker| {
+            t.fused_points().iter().filter(|p| (13.0..27.0).contains(&p.position[0]) && (p.position[1] - 300.0).abs() < 40.0).count()
+        };
+        let (filled_a, filled_b, filled_c) = (in_patch(&tracked), in_patch(&tracked_prepared), in_patch(&plain));
+        println!("patch points: process {filled_a}, prepared {filled_b}, dots off {filled_c}");
+        assert!(filled_a > 500 && filled_b > 500, "the patch is filled in both legs");
+        assert_eq!(filled_c, 0, "without the dots the patch is a hole");
+        // What the fringes place does not depend on the fill: outside the patch (plus the merge
+        // reach) the two runs fuse bit for bit the same points.
+        let outside = |t: &Tracker| -> Vec<[u32; 7]> {
+            t.fused_points()
+                .into_iter()
+                .filter(|p| !(5.0..35.0).contains(&p.position[0]))
+                .map(|p| [p.position[0], p.position[1], p.position[2], p.normal[0], p.normal[1], p.normal[2], p.confidence].map(f32::to_bits))
+                .collect()
+        };
+        assert!(!outside(&tracked).is_empty());
+        assert_eq!(outside(&tracked), outside(&plain), "the fringe surface is unchanged where it is seen");
+        // The fill's depth is the surface's, not the raw speckle match's scatter: the fill cloud
+        // of one frame, taken from the depth source itself, against the rendered truth.
+        let mut pipe = pipeline_with(&config, 200.0, 450.0, &options(DotFill::WeakFringes)).unwrap();
+        let (frame, truth) = &frames[2];
+        pipe.depth.process(frame).expect("geometry");
+        let fill = pipe.depth.take_fill();
+        let k = rig.intrinsics;
+        let residuals: Vec<f32> = fill
+            .points
+            .iter()
+            .map(|p| {
+                let u = (p.position[0] / p.position[1] * k.fx + k.cx).round() as usize;
+                p.position[1] - truth[u.min(truth.len() - 1)]
+            })
+            .collect();
+        let mean = residuals.iter().sum::<f32>() / residuals.len().max(1) as f32;
+        let std = (residuals.iter().map(|r| (r - mean).powi(2)).sum::<f32>() / residuals.len().max(1) as f32).sqrt();
+        let mut sorted = residuals.clone();
+        sorted.sort_by(f32::total_cmp);
+        let pct = |q: f32| sorted[((sorted.len() as f32 * q) as usize).min(sorted.len() - 1)];
+        println!(
+            "fill depth: {} points, mean {mean:.3} mm, std {std:.3} mm (p50 {:.3}, p99 {:.3}, max {:.3})",
+            residuals.len(),
+            pct(0.5),
+            pct(0.99),
+            sorted.last().copied().unwrap_or(0.0)
+        );
+        assert!(residuals.len() > 500, "the patch gives fill points");
+        // (Measured on this scene: with the plane fit std 0.23 mm, p99 0.40 mm; without it —
+        // the raw speckle match — std 0.55 mm, p99 1.46 mm.)
+        assert!(
+            mean.abs() < 1.0 && std < 0.4 && pct(0.99) < 0.8,
+            "the fill continues the surface (mean {mean:.3} mm, std {std:.3} mm, p99 {:.3} mm)",
+            pct(0.99)
+        );
+        // A rebuild from the stored keyframes is bit for bit the live model.
+        let restored = Tracker::from_keyframes(rules(), tracked.keyframes().iter().map(scancraft_slam::Keyframe::to_data).map(scancraft_slam::Keyframe::from_data).collect());
+        assert_eq!(bits(&restored), bits(&tracked), "a rebuild matches the live model");
     }
 }
