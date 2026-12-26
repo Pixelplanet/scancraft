@@ -654,6 +654,29 @@ pub fn remove_copies(copied: &[PathBuf]) {
     }
 }
 
+/// Moves the set-aside save folders inside `dir` out beside it, so removing the working folder
+/// never deletes one the settle told the user to keep (F12: "keep that folder until the project
+/// has been checked"). Same drive (beside), so each move is one rename; a name that is taken
+/// gets a suffix. The first error stops the removal — the folder stays with its save folders.
+fn move_set_aside_out(dir: &Path) -> Result<(), IoError> {
+    let Some(parent) = dir.parent() else { return Ok(()) };
+    for entry in fs::read_dir(dir)?.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !name.starts_with(fsutil::SET_ASIDE_PREFIX) {
+            continue;
+        }
+        let mut target = parent.join(&name);
+        for n in 1..1000u32 {
+            if !target.exists() {
+                break;
+            }
+            target = parent.join(format!("{name}-{n}"));
+        }
+        fs::rename(entry.path(), &target)?;
+    }
+    Ok(())
+}
+
 /// Removes a working folder: renamed to `<dir>.closing` first, so a removal that stops part-way
 /// (a file held open) never leaves something that looks like a working folder with work in it.
 /// When the rename keeps failing (on Windows: a file below the folder is open), the folder is
@@ -669,6 +692,8 @@ fn remove_working_folder(dir: &Path) -> Result<(), IoError> {
             dir.display()
         )));
     }
+    // Set-aside save folders are kept: they move out beside the working folder first (F12).
+    move_set_aside_out(dir)?;
     let mut closing = dir.as_os_str().to_os_string();
     closing.push(CLOSING_SUFFIX);
     let closing = PathBuf::from(closing);
@@ -746,12 +771,17 @@ pub fn leftovers(root: &Path) -> Vec<Leftover> {
         .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
         .map(|e| {
             let dir = e.path();
+            // Save folders and set-aside ones are not working folders: the settle of the project
+            // they belong to handles them, and a set-aside one is kept, never listed as damaged.
+            if fsutil::is_save_folder_name(&dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()) {
+                return None;
+            }
             if dir.to_string_lossy().ends_with(CLOSING_SUFFIX) && !holds_save_data(&dir) {
-                return Leftover { dir, state: None, status: LeftoverStatus::Closing };
+                return Some(Leftover { dir, state: None, status: LeftoverStatus::Closing });
             }
             let state = match read_state(&dir) {
                 Ok(s) => s,
-                Err(e) => return Leftover { dir, state: None, status: LeftoverStatus::Damaged(e.to_string()) },
+                Err(e) => return Some(Leftover { dir, state: None, status: LeftoverStatus::Damaged(e.to_string()) }),
             };
             let status = if state.owner.is_this_process() || state.owner.liveness() != Liveness::Dead {
                 LeftoverStatus::InUse(state.owner.clone())
@@ -770,8 +800,9 @@ pub fn leftovers(root: &Path) -> Vec<Leftover> {
                 let changed = changed_files(&dir, &state.entries).unwrap_or_else(|e| vec![format!("(cannot be checked: {e})")]);
                 LeftoverStatus::Orphaned { changed, bundle_changed: state.bundle_changed() }
             };
-            Leftover { dir, state: Some(state), status }
+            Some(Leftover { dir, state: Some(state), status })
         })
+        .flatten()
         .collect();
     out.sort_by(|a, b| a.dir.cmp(&b.dir));
     out
@@ -788,6 +819,8 @@ pub fn discard(dir: &Path) -> Result<(), IoError> {
         )));
     }
     if dir.to_string_lossy().ends_with(CLOSING_SUFFIX) {
+        // Set-aside save folders are kept: they move out beside the folder first (F12).
+        move_set_aside_out(dir)?;
         fs::remove_dir_all(dir)?;
         return Ok(());
     }
@@ -969,6 +1002,41 @@ mod tests {
         assert!(discard(&root.join("Foreign")).is_err());
         discard(&root.join("Part-1234.closing")).unwrap();
         discard(&root.join("Broken")).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// F12: a set-aside save folder inside a working folder is moved out beside it before the
+    /// working folder is removed — never deleted with it, although the settle's sentence says
+    /// "keep that folder until the project has been checked". A name that is taken gets a suffix,
+    /// never an overwrite, and save folders are never listed as working folders.
+    #[test]
+    fn a_set_aside_save_folder_is_kept_when_the_working_folder_is_removed() {
+        let dir = temp("work-f12");
+        let bundle_path = sample_bundle(&dir);
+        let root = dir.join("root");
+        let work = WorkFolder::open(&bundle_path, &root).unwrap();
+        let wd = work.dir().to_path_buf();
+        let aside = wd.join("unfinished-save-2026-12-26-1");
+        fs::create_dir_all(&aside).unwrap();
+        fs::write(aside.join("commit.json"), b"{}").unwrap();
+        // The tab closes: the working folder goes, the set-aside folder moves out beside it.
+        work.close().unwrap();
+        assert!(!wd.exists(), "the working folder is removed");
+        let kept = root.join("unfinished-save-2026-12-26-1");
+        assert_eq!(fs::read(kept.join("commit.json")).unwrap(), b"{}", "the set-aside folder is kept beside the working folder");
+        // A stopped removal (the .closing arm of discard) keeps it too, under a free name.
+        let closing = root.join("Part-1.closing");
+        fs::create_dir_all(closing.join("unfinished-save-2026-12-26-1")).unwrap();
+        fs::write(closing.join("unfinished-save-2026-12-26-1").join("commit.json"), b"{}").unwrap();
+        discard(&closing).unwrap();
+        assert!(!closing.exists());
+        assert!(
+            root.join("unfinished-save-2026-12-26-1-1").join("commit.json").is_file(),
+            "a taken name gets a suffix, never an overwrite"
+        );
+        // Save folders and set-aside ones are not listed as working folders at all.
+        fs::create_dir_all(root.join(".scancraft-save-1-2-3")).unwrap();
+        assert!(leftovers(&root).is_empty(), "save folders are never listed as working folders: {:?}", leftovers(&root));
         let _ = fs::remove_dir_all(&dir);
     }
 

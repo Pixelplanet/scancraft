@@ -19,7 +19,7 @@ use crate::IoError;
 
 pub mod save;
 
-pub use save::{inspect_save_folders_read_only, is_save_folder_name, save_record_may_exist, save_set, settle_save_folders, ReadOnlySave, Settled};
+pub use save::{inspect_save_folders_read_only, is_save_folder_name, save_record_may_exist, save_set, settle_save_folders, ReadOnlySave, Settled, SET_ASIDE_PREFIX};
 
 /// Writes `bytes` to `<path>.tmp`, flushes it to disk and renames it over `path`. An interrupted
 /// or failed write leaves the previous `path` untouched (at worst a stray `.tmp` beside it).
@@ -787,6 +787,39 @@ mod tests {
         }
         assert_eq!(format_bytes(1_400_000_000), "1.4 GB");
         assert!(free_space(&std::env::temp_dir().join("does/not/exist")).unwrap() > 0);
+    }
+
+    /// F9: paths over 260 characters. The hand-made Windows calls (`MoveFileExW`,
+    /// `GetDiskFreeSpaceExW`) go through `verbatim_wide`, which puts the `\\?\` form in front
+    /// (UNC as `\\?\UNC\`); the `std::fs` calls do that themselves. The unit test pins the
+    /// conversion; the round trip walks a path longer than 260 characters through both renames
+    /// and the free-space call.
+    #[test]
+    fn windows_paths_over_260_characters_use_the_verbatim_form() {
+        let wide = |s: &str| s.encode_utf16().collect::<Vec<u16>>();
+        let back = |w: &[u16]| String::from_utf16(w).unwrap();
+        assert_eq!(back(&to_verbatim_wide(&wide(r"C:\a\b"))), r"\\?\C:\a\b");
+        assert_eq!(back(&to_verbatim_wide(&wide(r"\\server\share\x"))), r"\\?\UNC\server\share\x");
+        assert_eq!(back(&to_verbatim_wide(&wide(r"\\?\C:\already"))), r"\\?\C:\already");
+        assert_eq!(back(&to_verbatim_wide(&wide(r"\\?\UNC\server\share"))), r"\\?\UNC\server\share");
+
+        let root = std::env::temp_dir().join(format!("scancraft-long-path-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let mut deep = root.clone();
+        for i in 0..12 {
+            deep = deep.join(format!("directory-{i:02}-abcdefghijklmnopqrstuvwxyz"));
+        }
+        fs::create_dir_all(&deep).unwrap();
+        let from = deep.join("raw.bin");
+        let to = deep.join("moved.bin");
+        fs::write(&from, b"recording").unwrap();
+        assert!(from.to_string_lossy().len() > 260, "the path is really long: {}", from.display());
+        rename_noreplace(&from, &to).unwrap();
+        assert_eq!(fs::read(&to).unwrap(), b"recording");
+        rename_replace(&to, &from).unwrap();
+        assert_eq!(fs::read(&from).unwrap(), b"recording");
+        assert!(free_space(&deep).unwrap() > 0);
+        let _ = fs::remove_dir_all(&root);
     }
 
     /// A file streamed in pieces ([`AtomicFile`]) is put in place exactly as [`atomic_write`]
