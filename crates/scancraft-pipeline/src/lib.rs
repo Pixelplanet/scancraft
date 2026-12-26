@@ -68,6 +68,8 @@ pub enum PreparedGeometry {
     /// used by visibility checks, colour association and free-space carving. `None`: matched, and
     /// nothing lies in the depth window; the sequential stage must not match the frame again.
     Stereo(Option<FrameGeometry>),
+    /// As `Stereo`, with the frame's [`DepthSource::take_fill`] surface.
+    StereoFilled(Option<(FrameGeometry, PointCloud)>),
 }
 
 /// What a [`PosePreparer`] extracted from a frame.
@@ -120,6 +122,12 @@ pub trait DepthSource: Send {
     fn sample_uncropped_distances(&mut self) {}
     fn take_uncropped_distances(&mut self) -> Option<Vec<f32>> {
         None
+    }
+    /// Surface of the frame just processed that is fused with it but takes no part in finding its
+    /// pose, nor in the visibility check: measured less well than the rest (Hybrid HD: dark paint
+    /// placed by the dots alone). Asked right after the frame's geometry; empty by default.
+    fn take_fill(&mut self) -> PointCloud {
+        PointCloud::new()
     }
     /// True if the sensor stays still while the object moves (turntable capture). The pipeline
     /// then gives the tracker no IMU motion prior: the IMU measures the scanner, not the object.
@@ -732,7 +740,7 @@ impl DepthSource for LaserLines {
         let result = match prepared {
             PreparedGeometry::Lines(lines) => self.0.process_prepared(frame, lines)?,
             PreparedGeometry::Paired(paired) => self.0.process_paired(frame, paired)?,
-            PreparedGeometry::Cloud(_) | PreparedGeometry::Stereo(_) => return self.process(frame),
+            PreparedGeometry::Cloud(_) | PreparedGeometry::Stereo(_) | PreparedGeometry::StereoFilled(_) => return self.process(frame),
         };
         (!result.cloud.is_empty()).then_some(FrameGeometry { cloud: result.cloud, depth: None, depth_cropped: false })
     }
@@ -1069,6 +1077,7 @@ impl PassPipeline {
             Some(p) if p.geometry_prepared => p.geometry.take().and_then(|g| self.depth.process_prepared(frame, g)),
             _ => self.depth.process(frame),
         };
+        let mut fill = self.depth.take_fill();
         drop(_s);
         if !had_turntable_volume && self.depth.turntable_object_volume().is_some() {
             tracker.reset_support_history();
@@ -1160,6 +1169,7 @@ impl PassPipeline {
         let fixed = hint.is_some_and(|h| h.kind == HintKind::Fixed);
         if !fixed {
             self.depth.drop_base(&mut geometry.cloud);
+            self.depth.drop_base(&mut fill);
         }
         let waits_for_map = self.tracks_marker_map() && !tracker.has_model() && !fixed;
         // Locating by markers (Continue Pass, Same Position with the set-up's markers): only a
@@ -1185,6 +1195,7 @@ impl PassPipeline {
         let recovery_only = recovery_only || self.depth.turntable_recovery_only();
         let fuse = fuse && !recovery_only;
         let deferred_fixed = defer && fixed && !waits_for_map && fuse;
+        tracker.set_frame_fill(&PointCloud::new());
         if defer && !deferred_fixed {
             // No marker pose to place the waiting frames with: they go where the last motion
             // takes them, before this frame is handled as before.
@@ -1197,6 +1208,10 @@ impl PassPipeline {
             self.depth.append_turntable_backfill(&mut backfill);
         }
         let carries_backfill = !backfill.is_empty();
+        // (The object mask of a split frame was not applied to the fill.)
+        if fuse && fuse_depth.is_none() && !deferred_fixed && !pose_led {
+            tracker.set_frame_fill(&fill);
+        }
         let colour_pose = !pose_led && self.pose.as_ref().is_some_and(|p| p.is_colour() && !p.pose_required());
         // The absence of a pose hint does not turn a marker or laser pass into Feature.
         tracker.set_external_tracking(pose_led || (self.pose.is_some() && !colour_pose));
@@ -1514,6 +1529,49 @@ pub struct PipelineOptions {
     /// Off by default; applies only to plain Color tracking (never Feature, Marker or the laser
     /// dots). A pass replays with the version its capture record names.
     pub colour_geometry: ColourGeometryOptions,
+    /// Hybrid HD: what pixels give whose fringes are too weak to read, such as dark paint
+    /// ([`hybrid_dots_default`]). `Off` (the default) drops them, as every pass captured before
+    /// the rule did. The capture record keeps it per session (`hybrid_dots`).
+    pub hybrid_dots: hybrid::DotFill,
+}
+
+/// What a Hybrid HD capture does with pixels whose fringes are too weak to read: in a pass that
+/// fuses into one layer ([`one_layer_default`]) the speckle match, which found them already, gives
+/// surface there. It is fused, and never used to find the pose ([`DepthSource::take_fill`]). It is
+/// several times noisier, so a pass that does not average its frames goes without
+/// (`docs/reports/2026-12-26-hybrid-quality.md`).
+pub fn hybrid_dots_default(one_layer: bool) -> hybrid::DotFill {
+    if one_layer { hybrid::DotFill::WeakFringes } else { hybrid::DotFill::Off }
+}
+
+/// The capture record's `hybrid_dots` entry for a session that ran with `dots`.
+pub fn hybrid_dots_record(dots: hybrid::DotFill) -> &'static str {
+    match dots {
+        hybrid::DotFill::Off => "off",
+        hybrid::DotFill::WeakFringes => "weak_fringes",
+    }
+}
+
+/// What a recorded session's settings say ([`hybrid_dots_record`]); a session from before the
+/// rule has no entry and ran without it. An unknown entry (a later version's) is an error: the
+/// replay would silently run other rules.
+pub fn hybrid_dots_recorded(settings: &serde_json::Value) -> Result<hybrid::DotFill, String> {
+    use hybrid::DotFill;
+    match settings.get("hybrid_dots") {
+        None | Some(serde_json::Value::Null) => Ok(DotFill::Off),
+        Some(v) => [DotFill::Off, DotFill::WeakFringes]
+            .into_iter()
+            .find(|d| v.as_str() == Some(hybrid_dots_record(*d)))
+            .ok_or_else(|| format!("unknown hybrid_dots {v}")),
+    }
+}
+
+/// Whether a new pass with `config` fuses its frames into one layer
+/// (`scancraft_slam::SurfaceFilter::one_layer`): dense depth placed by aligning it, in the mode
+/// that was measured (Hybrid HD with Feature or Color tracking). The pass keeps the answer
+/// (optional pass field `one_layer_fusion`): a pass fused before the rule stays as it was.
+pub fn one_layer_default(config: &ScanConfig) -> bool {
+    config.light == LightSource::HybridHd && matches!(config.tracking, TrackingMode::Feature | TrackingMode::Color)
 }
 
 /// Where the colour-geometry changes apply ([`PipelineOptions::colour_geometry`]).
@@ -1684,7 +1742,7 @@ pub fn pipeline_with(config: &ScanConfig, min_mm: f32, max_mm: f32, options: &Pi
             let (lo, hi) = if lo + 20.0 <= hi { (lo, hi) } else { VCSEL_RANGE_MM };
             Box::new(StereoMatchDepth::new(lo, hi))
         }
-        LightSource::HybridHd => Box::new(hybrid::HybridStereoDepth::new(min_mm, max_mm)),
+        LightSource::HybridHd => Box::new(hybrid::HybridStereoDepth::new(min_mm, max_mm).with_dot_fill(options.hybrid_dots)),
         other => return Err(format!("no depth source for {} yet", other.label())),
     };
     let mut depth = depth;
@@ -1892,6 +1950,20 @@ mod tests {
         assert!(!is_colour_geometry_pass(&ScanConfig { tracking: TrackingMode::Feature, ..color_tt }), "a Feature pass records nothing new");
         assert!(!is_colour_geometry_pass(&ScanConfig { tracking: TrackingMode::Marker, ..color_tt }));
         assert!(!is_colour_geometry_pass(&ScanConfig { turntable_mode: TurntableMode::HandheldFreeform, ..color_tt }), "handheld Color is not a turntable pass");
+    }
+
+    #[test]
+    fn a_session_says_what_it_did_with_weak_fringes_and_an_old_one_dropped_them() {
+        use super::hybrid::DotFill;
+        use super::{hybrid_dots_default, hybrid_dots_record, hybrid_dots_recorded};
+        for dots in [DotFill::Off, DotFill::WeakFringes] {
+            assert_eq!(hybrid_dots_recorded(&serde_json::json!({ "hybrid_dots": hybrid_dots_record(dots) })), Ok(dots));
+        }
+        assert_eq!((hybrid_dots_default(true), hybrid_dots_default(false)), (DotFill::WeakFringes, DotFill::Off));
+        assert_eq!(super::PipelineOptions::default().hybrid_dots, DotFill::Off);
+        assert_eq!(hybrid_dots_recorded(&serde_json::json!({ "min_mm": 150.0 })), Ok(DotFill::Off), "captured before the rule");
+        assert_eq!(hybrid_dots_recorded(&serde_json::Value::Null), Ok(DotFill::Off));
+        assert!(hybrid_dots_recorded(&serde_json::json!({ "hybrid_dots": "v9" })).is_err(), "a later version's rule fails the replay");
     }
 
     #[test]

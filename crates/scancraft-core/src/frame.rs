@@ -180,6 +180,12 @@ impl DepthMap {
     /// [`to_point_cloud`](Self::to_point_cloud) for axes and normals; normals are estimated only
     /// from kept pixels, so they do not bend across discontinuities.
     pub fn to_point_cloud_with(&self, options: &BackProjection) -> PointCloud {
+        self.to_point_cloud_of(options, |_| true)
+    }
+
+    /// [`to_point_cloud_with`](Self::to_point_cloud_with) for the pixels `take` names (index into
+    /// `data`). The others still shape the normals of their neighbours.
+    pub fn to_point_cloud_of(&self, options: &BackProjection, take: impl Fn(usize) -> bool) -> PointCloud {
         let Some(k) = self.intrinsics else {
             return PointCloud::new();
         };
@@ -199,6 +205,9 @@ impl DepthMap {
         let mut cloud = PointCloud::new();
         for v in 0..h {
             for u in 0..w {
+                if !take(v * w + u) {
+                    continue;
+                }
                 let Some(p) = unproject(u, v) else { continue };
                 // Tangents over a few pixels: one-pixel differences are dominated by depth noise
                 // (~0.3 mm noise vs ~0.35 mm pixel pitch on the POP 4). Central difference where

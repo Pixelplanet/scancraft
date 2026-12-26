@@ -886,6 +886,7 @@ impl TrackResult {
             track_basis,
             marker_map,
             dense_marker_fusion: fresh.dense_marker_fusion,
+            one_layer_fusion: fresh.one_layer_fusion,
             marker_line_pieces: fresh.marker_line_pieces,
             table_cut: None,
             object_set: false,
@@ -943,6 +944,7 @@ pub fn run(input: RunInput, progress: &Progress) -> Result<TrackResult, String> 
     let line_pieces = |o: &mut scancraft_pipeline::PipelineOptions| {
         o.marker_line_pieces =
             scancraft_pipeline::marker_line_pieces_default(&options.config(&meta.scan_config));
+        o.hybrid_dots = scancraft_pipeline::hybrid_dots_default(scancraft_pipeline::one_layer_default(&options.config(&meta.scan_config)));
     };
     let colour_geometry = scancraft_pipeline::ColourGeometryOptions::for_capture_version(
         crate::worker::COLOUR_GEOMETRY_VERSION_FOR_NEW_PASSES,
@@ -958,6 +960,7 @@ pub fn run(input: RunInput, progress: &Progress) -> Result<TrackResult, String> 
     let tuning = ReplayTuning {
         pipeline: Some(&line_pieces),
         colour_geometry: Some(colour_geometry),
+        one_layer: Some(scancraft_pipeline::one_layer_default(&options.config(&meta.scan_config))),
         config: Some(&change),
         window: options.window,
         window_moved: options.window_moved,
@@ -1025,9 +1028,9 @@ pub fn run(input: RunInput, progress: &Progress) -> Result<TrackResult, String> 
         // The run's own model is not needed any more: not both at once in memory.
         drop(tracker);
         let config = options.config(&meta.scan_config);
-        let dense = PassMeta::new(config.clone(), None, meta.start).dense_marker_fusion;
+        let fresh = PassMeta::new(config.clone(), None, meta.start);
         tracker = Tracker::from_keyframes(
-            crate::project::tracker_config(&config, meta.device.as_ref(), dense),
+            crate::project::tracker_config(&config, meta.device.as_ref(), fresh.dense_marker_fusion, fresh.one_layer_fusion),
             keyframes,
         );
         move_pictures(&mut pictures, &t);

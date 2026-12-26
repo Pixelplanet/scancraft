@@ -1153,3 +1153,10 @@ scan, save, exact replay); plug/unplug, a moving-scanner scan and the review fin
   while a name field has the keys (testable seam `name_field_has_keys`, `c832eced`), and the window
   title shows the active project's given name (`ScanCraft <version> — <name>`; untitled, read-only
   and recovered keep the plain title, `ee500cde`).
+- 2026-12-26 (branch `agent/hybrid-quality`) — **Hybrid HD with Feature / Color: smooth clouds, dark paint filled**
+  (`docs/reports/2026-12-26-hybrid-quality.md`). New passes fuse into one layer (`SurfaceFilter::one_layer`, pass flag
+  `one_layer_fusion`): scatter on a painted part 0.48 -> 0.16 mm. Pixels whose fringes are too weak take the speckle
+  match (`DotFill::WeakFringes`, capture setting `hybrid_dots`), plane-fitted in the picture, fused with a tenth of the
+  weight from one stored frame in three, and never used for a pose: in the tracked depth they let frames slide along
+  the dark desk. Holes on the part 300 -> 94 mm2. Older passes keep their rules; Track Again applies the new ones.
+  Four private replays keep the live poses to 0.0001 mm.

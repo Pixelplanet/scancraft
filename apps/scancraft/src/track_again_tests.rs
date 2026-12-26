@@ -487,7 +487,7 @@ fn link_measured(name: &str, i: RunInput) -> (again::TrackResult, f32, f32) {
     // is the same surface on a turned voxel grid.
     let config = r.options.config(&meta.scan_config);
     let again = scancraft_slam::Tracker::from_keyframes(
-        project::tracker_config(&config, meta.device.as_ref(), meta.dense_marker_fusion),
+        project::tracker_config(&config, meta.device.as_ref(), meta.dense_marker_fusion, meta.one_layer_fusion),
         logged
             .tracker
             .keyframes()
@@ -570,6 +570,7 @@ fn elsewhere(app: &ScanCraftApp, id: u32, options: Options, s: &Transform) -> Ru
             &p.meta.scan_config,
             p.meta.device.as_ref(),
             p.meta.dense_marker_fusion,
+            p.meta.one_layer_fusion,
         ),
         again::moved_keyframes(&p.tracker.lock().unwrap(), s),
     );

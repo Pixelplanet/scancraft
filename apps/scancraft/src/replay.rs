@@ -426,6 +426,14 @@ pub(crate) fn session_colour_geometry(
     }
 }
 
+/// Whether the recorded pass fused its frames into one layer
+/// ([`crate::project::PassMeta::one_layer_fusion`]): its first session says; a pass keeps the rule
+/// it was started with. A record without the entry was captured before the rule.
+pub(crate) fn recorded_one_layer(record: &scancraft_io::capture::CaptureRecord) -> bool {
+    let first = record.captures.first().map_or(&record.settings, |s| &s.settings);
+    first.get("one_layer_fusion").and_then(serde_json::Value::as_bool).unwrap_or(false)
+}
+
 /// Where a replayed session's laser planes come from: the ones the live session started with
 /// (kept with the pass's calibration files), else calibrated online like the live run did. Never
 /// the plane cache of the computer replaying, which may hold other planes or none.
@@ -463,6 +471,9 @@ pub struct ReplayTuning<'a> {
     /// `None` replays each session with the options its recorded `colour_geometry_version` maps
     /// to (a record without the field: off).
     pub colour_geometry: Option<scancraft_pipeline::ColourGeometryOptions>,
+    /// Whether the frames are fused into one layer; `None`: as the recorded pass was (the first
+    /// session's `one_layer_fusion`; a record without it: no).
+    pub one_layer: Option<bool>,
     /// Changes the scan settings the tracker and the pipelines run with. The recording is still
     /// decoded with the recorded ones: they pick the byte layout.
     pub config: Option<&'a dyn Fn(&mut ScanConfig)>,
@@ -582,7 +593,9 @@ pub(crate) fn replay_log(
     if let Some(change) = tuning.config {
         change(&mut run_config);
     }
-    let mut tracker_settings = crate::project::tracker_config(&run_config, device.as_ref(), true);
+    // One tracker for the pass, so the rule its first session started it with.
+    let one_layer = tuning.one_layer.unwrap_or_else(|| recorded_one_layer(record));
+    let mut tracker_settings = crate::project::tracker_config(&run_config, device.as_ref(), true, one_layer);
     if let Some(tune) = tuning.tracker {
         tune(&mut tracker_settings);
     }
@@ -843,6 +856,7 @@ pub(crate) fn replay_log(
                 Some(cg) => cg,
                 None => session_colour_geometry(s)?,
             },
+            hybrid_dots: scancraft_pipeline::hybrid_dots_recorded(s.map_or(&serde_json::Value::Null, |s| &s.settings))?,
             ..Default::default()
         };
         if let Some(tune) = tuning.pipeline {
@@ -1667,6 +1681,20 @@ mod tests {
         assert_eq!(session_spans(&old, &dir)[0].0, Some((dir.join("raw.bin"), 0, 1000)));
         assert_eq!(session_spans(&old, &dir)[1].0, None);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_pass_replays_with_the_fusion_it_was_captured_with() {
+        use scancraft_io::capture::{CaptureRecord, CaptureSegment};
+        let session = |settings: serde_json::Value| CaptureSegment { settings, ..Default::default() };
+        let mut record = CaptureRecord { settings: serde_json::json!({ "min_mm": 150.0 }), ..Default::default() };
+        assert!(!recorded_one_layer(&record), "no session list: a record of the first version");
+        record.captures = vec![session(serde_json::json!({ "one_layer_fusion": false })), session(serde_json::json!({ "one_layer_fusion": true }))];
+        assert!(!recorded_one_layer(&record), "the pass keeps the rule it was started with when it is continued");
+        record.captures[0] = session(serde_json::json!({ "one_layer_fusion": true, "hybrid_dots": "weak_fringes" }));
+        assert!(recorded_one_layer(&record));
+        record.captures[0] = session(serde_json::json!({ "min_mm": 150.0 }));
+        assert!(!recorded_one_layer(&record), "captured before the rule");
     }
 
     #[test]

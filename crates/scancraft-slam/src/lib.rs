@@ -196,6 +196,17 @@ impl PackedPoint {
         Self { p: p.to_array(), n: [q(n.x), q(n.y), q(n.z)] }
     }
 
+    /// A point of the frame's fill ([`Tracker::set_frame_fill`]) is stored with a normal of half
+    /// the length: saved keyframes keep their form, and older versions read it as any other point.
+    fn fill(p: Vec3, n: Vec3) -> Self {
+        Self::new(p, n * 0.5)
+    }
+
+    fn is_fill(&self) -> bool {
+        let length2: i32 = self.n.iter().map(|&v| (v as i32).pow(2)).sum();
+        (1..95 * 95).contains(&length2)
+    }
+
     fn unpack(&self) -> (Vec3, Vec3) {
         (Vec3::from(self.p), Vec3::new(self.n[0] as f32, self.n[1] as f32, self.n[2] as f32).normalize_or_zero())
     }
@@ -533,6 +544,8 @@ impl Default for TrackerConfig {
 /// The widest coarse support cell (fusion voxels) a rebuild accepts from stored keyframes (the
 /// default is 4, adapted widths are a few); the project reader limits it the same.
 const MAX_COARSE_VOXELS: i32 = 64;
+/// One stored frame in this many keeps its fill ([`Tracker::set_frame_fill`]).
+const FILL_EVERY: u64 = 3;
 /// Views a seed surfel (surface of an earlier pass) counts as in the registration model.
 const SEED_VIEWS: u32 = 1000;
 /// Fewest registration surfels a frame needs to be aligned by ICP.
@@ -706,6 +719,8 @@ pub struct Tracker {
     /// Median depth (mm) of `fusion_points`, for the point spacing of a model that fuses only a
     /// cut of the frame (the registered depth image also holds the desk and the wall).
     fusion_depth_mm: Option<f32>,
+    /// What [`set_frame_fill`](Self::set_frame_fill) handed over for the frame being registered.
+    fill_points: Vec<(Vec3, Vec3)>,
     /// Set by [`begin_locating`](Self::begin_locating): the tracker holds a model but does not
     /// know where the scanner is (a continued pass). Cleared on the first confirmed lock.
     locating: bool,
@@ -785,6 +800,11 @@ impl Tracker {
         Self::with_config(TrackerConfig::default())
     }
 
+    /// The settings it runs with (rules handed over later included).
+    pub fn config(&self) -> &TrackerConfig {
+        &self.config
+    }
+
     pub fn with_config(config: TrackerConfig) -> Self {
         Self {
             registration_model: VoxelMap::new(config.registration_voxel_mm),
@@ -812,6 +832,7 @@ impl Tracker {
             pose_led: false,
             fusion_points: None,
             fusion_depth_mm: None,
+            fill_points: Vec::new(),
             locating: false,
             alike: None,
             locate_candidate: None,
@@ -1051,6 +1072,16 @@ impl Tracker {
     /// Diagnostics of the fit the last registered frame was accepted from ([`FitDiag`]).
     pub fn last_fit(&self) -> FitDiag {
         self.last_fit
+    }
+
+    /// Surface of the frame about to be registered that was measured less well than the rest (Hybrid
+    /// HD: what only the dots place). It is fused and stored with the frame, with less weight
+    /// ([`SurfaceFilter::fill_weight`]), and takes no part in finding the pose, in the visibility
+    /// check or in the registration model. One stored frame in three keeps it: averaging needs no
+    /// more, and the points cost time and room. Replaces what an earlier frame left. A model that
+    /// does not fuse into one layer ([`SurfaceFilter::one_layer`]) ignores it.
+    pub fn set_frame_fill(&mut self, fill: &PointCloud) {
+        self.fill_points = fill.points.iter().map(|p| (Vec3::from(p.position), Vec3::from(p.normal))).filter(|(_, n)| n.length_squared() > 0.5).collect();
     }
 
     /// Device time and pose source of the frame about to be registered.
@@ -1387,13 +1418,17 @@ impl Tracker {
             }
             self.seed = Some(seed);
         }
+        // Only passes that fuse into one layer have stored a fill apart from the rest.
+        let with_fill = self.config.noise.surface.merge_by_column;
         let jobs: Vec<(Vec<(Vec3, Vec3)>, fusion::FuseJob)> = self
             .keyframes
             .iter()
             .filter(|k| !k.discarded)
             .map(|kf| {
                 let sample: Vec<(Vec3, Vec3)> = if kf.registration.is_empty() {
-                    VoxelMap::from_points(self.config.registration_voxel_mm, kf.oriented())
+                    // (Nothing registers against the fill.)
+                    let own = kf.points.iter().filter(|p| !(with_fill && p.is_fill())).map(PackedPoint::unpack);
+                    VoxelMap::from_points(self.config.registration_voxel_mm, own)
                         .surfels()
                         .iter()
                         .map(|s| (s.position, s.normal))
@@ -1401,8 +1436,8 @@ impl Tracker {
                 } else {
                     kf.registration.iter().map(PackedPoint::unpack).collect()
                 };
-                let points: Vec<(Vec3, Vec3)> = kf.oriented().collect();
-                (sample, self.fuse_job(&kf.pose, &points, kf.view.clone()))
+                let of = |fill: bool| kf.points.iter().filter(|p| (with_fill && p.is_fill()) == fill).map(PackedPoint::unpack).collect();
+                (sample, self.fuse_job(&kf.pose, of(false), of(true), kf.view.clone()))
             })
             .collect();
         // Synchronous, after any pending background merges, so the result is deterministic.
@@ -2902,15 +2937,19 @@ impl Tracker {
         // ~0.2 mm apart at 300 mm): binning it into 0.3 mm cubes in the sensor frame keeps only
         // one point per cube and rounds off a 0.2-0.3 mm relief edge. Those frames keep their
         // samples; dense depth modes keep the thinning that merges repeated views.
-        let fused_points: Vec<(Vec3, Vec3)> = if self.pose_led && !laser_fusion_overrides().1 {
-            dense.to_vec()
-        } else {
-            VoxelMap::from_points(self.config.fusion_voxel_mm, dense.iter().copied()).surfels().iter().map(|s| (s.position, s.normal)).collect()
+        let thinned = |points: &[(Vec3, Vec3)]| -> Vec<(Vec3, Vec3)> {
+            VoxelMap::from_points(self.config.fusion_voxel_mm, points.iter().copied()).surfels().iter().map(|s| (s.position, s.normal)).collect()
         };
+        let fused_points: Vec<(Vec3, Vec3)> = if self.pose_led && !laser_fusion_overrides().1 { dense.to_vec() } else { thinned(dense) };
+        let with_fill = self.config.noise.surface.merge_by_column && self.next_keyframe_id % FILL_EVERY == 0;
+        let fill = if with_fill { thinned(&self.fill_points) } else { Vec::new() };
         // Quantise normals before both live fusion and storage so a rebuilt model gets the exact
         // same inputs (confidence and borderline surface decisions cannot drift on reload).
-        let packed: Vec<PackedPoint> = fused_points.iter().map(|&(p, n)| PackedPoint::new(p, n)).collect();
+        let mut packed: Vec<PackedPoint> = fused_points.iter().map(|&(p, n)| PackedPoint::new(p, n)).collect();
         let points: Vec<(Vec3, Vec3)> = packed.iter().map(PackedPoint::unpack).collect();
+        let packed_fill: Vec<PackedPoint> = fill.iter().map(|&(p, n)| PackedPoint::fill(p, n)).collect();
+        let fill: Vec<(Vec3, Vec3)> = packed_fill.iter().map(PackedPoint::unpack).collect();
+        packed.extend(packed_fill);
         let packed_reg: Vec<PackedPoint> = sample.iter().map(|&(p, n)| PackedPoint::new(p, n)).collect();
         let reg_points: Vec<(Vec3, Vec3)> = packed_reg.iter().map(PackedPoint::unpack).collect();
         // Tracking needs the registration model now; the fine surface is merged in the background.
@@ -2928,7 +2967,7 @@ impl Tracker {
             (new_coarse as f32 * ratio * ratio) as usize
         };
         let _s = scancraft_core::prof::span("slam.fuse_submit");
-        let mut job = self.fuse_job(&pose, &points, view.clone());
+        let mut job = self.fuse_job(&pose, points, fill, view.clone());
         job.frame = self.fusion_frame;
         self.fused.submit(job);
         drop(_s);
@@ -3012,11 +3051,12 @@ impl Tracker {
     }
 
     /// The fusion job for a keyframe's fusion-pitch points (sensor frame) at `pose`.
-    fn fuse_job(&self, pose: &Transform, points: &[(Vec3, Vec3)], view: Option<FreeSpaceView>) -> fusion::FuseJob {
+    fn fuse_job(&self, pose: &Transform, points: Vec<(Vec3, Vec3)>, fill: Vec<(Vec3, Vec3)>, view: Option<FreeSpaceView>) -> fusion::FuseJob {
         fusion::FuseJob {
             frame: None,
             pose: *pose,
-            points: points.to_vec(),
+            points,
+            fill,
             view,
             carve_margin_mm: self.config.noise.carve_margin_mm,
             carve_margin_per_mm: self.config.noise.carve_margin_per_mm,
@@ -4817,6 +4857,46 @@ mod tests {
         assert_eq!(widen(Some(6)), 6.max(TrackerConfig::default().noise.surface.coarse_voxels));
         assert_eq!(widen(Some(-5)), TrackerConfig::default().noise.surface.coarse_voxels);
         assert_eq!(widen(None), TrackerConfig::default().noise.surface.coarse_voxels);
+    }
+
+    #[test]
+    fn a_frames_fill_is_fused_and_stored_apart_and_a_rebuild_matches() {
+        let one_layer = || {
+            let mut c = TrackerConfig::default();
+            c.noise.surface = c.noise.surface.clone().one_layer();
+            c
+        };
+        let s = scene();
+        let run = |config: TrackerConfig, fill: bool| {
+            let mut t = Tracker::with_config(config);
+            for k in 0..4 {
+                let patch = (0..if fill { 1600 } else { 0 }).map(|i| Point3D::new([(i % 40) as f32, 900.0, (i / 40) as f32]).with_normal([0.0, -1.0, 0.0])).collect();
+                t.set_frame_fill(&PointCloud::from_points(patch));
+                t.register_frame(&observe(&s, &pose_at(k * 2), k as u32 + 1));
+            }
+            t.flush();
+            t
+        };
+        let bits = |t: &Tracker| -> Vec<[u32; 7]> {
+            let of = |p: Point3D| [p.position[0], p.position[1], p.position[2], p.normal[0], p.normal[1], p.normal[2], p.confidence].map(f32::to_bits);
+            t.fused_points().into_iter().map(of).collect()
+        };
+        let registration = |t: &Tracker| -> Vec<Vec3> { t.registration_model.surfels().iter().map(|s| s.position).collect() };
+        let far = |t: &Tracker| t.fused_points().iter().filter(|p| p.position[1] > 700.0).count();
+        let (with, without) = (run(one_layer(), true), run(one_layer(), false));
+        assert!(far(&with) > 1000 && far(&without) == 0, "{} points of the fill", far(&with));
+        assert_eq!(with.current_pose, without.current_pose);
+        assert_eq!(registration(&with), registration(&without), "nothing registers against the fill");
+        let saved = |views: bool| -> Vec<Keyframe> {
+            let data = with.keyframes().iter().map(Keyframe::to_data);
+            data.map(|d| Keyframe::from_data(if views { d } else { KeyframeData { registration: Vec::new(), ..d } })).collect()
+        };
+        let restored = Tracker::from_keyframes(one_layer(), saved(true));
+        assert_eq!(bits(&restored), bits(&with));
+        assert_eq!(registration(&restored), registration(&with));
+        assert!(registration(&Tracker::from_keyframes(one_layer(), saved(false))).iter().all(|p| p.y < 700.0));
+        // Without the one-layer rules there is no such surface.
+        assert_eq!(bits(&run(TrackerConfig::default(), true)), bits(&run(TrackerConfig::default(), false)));
     }
 
     #[test]

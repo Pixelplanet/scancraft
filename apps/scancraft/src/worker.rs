@@ -190,6 +190,11 @@ pub struct WorkerConfig {
     /// [`COLOUR_GEOMETRY_VERSION_FOR_NEW_PASSES`] (`None`: the constant). The capture record
     /// names the version the pass actually ran with.
     pub colour_geometry_version: Option<u8>,
+    /// A new pass fuses its frames into one layer (the pass's `one_layer_fusion`,
+    /// `scancraft_pipeline::one_layer_default`). Read when the tracker is made ([`new_tracker`]).
+    pub one_layer: bool,
+    /// Hybrid HD: `scancraft_pipeline::PipelineOptions::hybrid_dots`.
+    pub hybrid_dots: scancraft_pipeline::hybrid::DotFill,
 }
 
 /// A pass with the live AI mask on whose frames cannot be masked from its start (no colour image
@@ -373,11 +378,15 @@ pub(crate) fn range_stereo_depth(frame: &SensorFrame, stereo: &mut scancraft_ste
 
 /// A tracker for a new pass.
 pub fn new_tracker(config: &WorkerConfig) -> SharedTracker {
-    Arc::new(std::sync::Mutex::new(Tracker::with_config(TrackerConfig {
+    let mut tracker = TrackerConfig {
         fusion_voxel_mm: config.point_pitch_mm,
         imu_to_sensor: config.imu_to_sensor.map(glam::Quat::from_array),
         ..TrackerConfig::default()
-    })))
+    };
+    if config.one_layer {
+        tracker.noise.surface = tracker.noise.surface.one_layer();
+    }
+    Arc::new(std::sync::Mutex::new(Tracker::with_config(tracker)))
 }
 
 /// Where a scan worker leaves its marker tracker's map and observations (Marker / Global Marker
@@ -680,6 +689,7 @@ pub async fn scan_worker_in(
         transport: config.transport.clone(),
         marker_line_pieces: config.marker_line_pieces,
         colour_geometry,
+        hybrid_dots: config.hybrid_dots,
         ..Default::default()
     };
     let mut pipeline = match scancraft_pipeline::pipeline_with(&scan_config, config.min_mm, config.max_mm, &options) {
@@ -2069,7 +2079,9 @@ mod tests {
     }
 
     /// Feed a private recording at camera cadence through the real latest-frame
-    /// channel, including previews and asynchronous fusion. No device I/O.
+    /// channel, including previews and asynchronous fusion. No device I/O. With the rules of a new
+    /// pass; `SCANCRAFT_SPEED_RULES=old` runs without the one-layer fusion and the dot fill.
+    /// `SCANCRAFT_SPEED_FRAMES`: how many frames (default 240).
     #[test]
     #[ignore = "set SCANCRAFT_SPEED_PASS to a recorded Hybrid HD pass"]
     fn recorded_worker_speed() {
@@ -2085,18 +2097,22 @@ mod tests {
         let cal = Arc::new(offline::calibration_from_files(&files).unwrap());
         let open = |name| std::io::BufReader::new(std::fs::File::open(pass.join(name)).unwrap());
         let colour_pass = config.tracking == scancraft_driver::TrackingMode::Color;
+        let longest: usize = std::env::var("SCANCRAFT_SPEED_FRAMES").ok().and_then(|v| v.parse().ok()).unwrap_or(240);
         let mut clip = Vec::new();
         offline::decode_recording(&config, cal, open("raw.bin"), Some(open("raw_rgb.bin")), |frame| {
             clip.push(frame);
-            clip.len() < 240
+            clip.len() < longest
         }).unwrap();
         assert!(clip.iter().any(|f| f.color.is_some()));
         let start_ms = clip[0].timestamp_ms;
         let frames = clip.len();
+        let new_rules = std::env::var("SCANCRAFT_SPEED_RULES").as_deref() != Ok("old");
         let worker = WorkerConfig {
             point_pitch_mm: config.accuracy.point_pitch_mm(),
             min_mm: meta["settings"]["min_mm"].as_f64().unwrap_or(150.) as f32,
             max_mm: meta["settings"]["max_mm"].as_f64().unwrap_or(450.) as f32,
+            one_layer: new_rules && scancraft_pipeline::one_layer_default(&config),
+            hybrid_dots: scancraft_pipeline::hybrid_dots_default(new_rules && scancraft_pipeline::one_layer_default(&config)),
             ..worker_config()
         };
         let tracker = new_tracker(&worker);
@@ -2135,7 +2151,7 @@ mod tests {
     }
 
     fn worker_config() -> WorkerConfig {
-        WorkerConfig { min_mm: 150.0, max_mm: 420.0, point_pitch_mm: 1.0, imu_to_sensor: None, laser_metro: None, live_mask_off: None, transport: None, marker_line_pieces: false, colour_geometry_version: None }
+        WorkerConfig { min_mm: 150.0, max_mm: 420.0, point_pitch_mm: 1.0, imu_to_sensor: None, laser_metro: None, live_mask_off: None, transport: None, marker_line_pieces: false, colour_geometry_version: None, one_layer: false, hybrid_dots: Default::default() }
     }
 
     #[test]
@@ -3034,7 +3050,7 @@ mod tests {
         let (send, frames) = mpsc::channel(2);
         let (ui, mut updates) = mpsc::channel(8);
         let worker = WorkerConfig { min_mm: 200., max_mm: 600., ..worker_config() };
-        let tracker = Arc::new(std::sync::Mutex::new(Tracker::with_config(crate::project::tracker_config(&config, None, true))));
+        let tracker = Arc::new(std::sync::Mutex::new(Tracker::with_config(crate::project::tracker_config(&config, None, true, false))));
         let task = rt.spawn(scan_worker(frames, ui, worker, config, tracker.clone(), Arc::new(AtomicBool::new(false)),
             Arc::new(LiveAiState::with_backend(Arc::new(BrokenBackend))), Some((capture.clone(), 0)), MarkerPlan::default()));
         let mut raw = Vec::new();

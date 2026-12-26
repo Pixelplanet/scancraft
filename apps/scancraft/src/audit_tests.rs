@@ -944,7 +944,7 @@ fn a_pass_stopped_just_before_a_tab_switch_gets_its_last_frames() {
     let more = stored_keyframes(1.0).into_iter().map(|k| scancraft_slam::KeyframeData { id: k.id + 2, ..k });
     let kfs = stored_keyframes(1.0).into_iter().chain(more).map(scancraft_slam::Keyframe::from_data).collect();
     let first = stored_keyframes(1.0).into_iter().map(scancraft_slam::Keyframe::from_data).collect();
-    *app.passes[0].tracker.lock().unwrap() = scancraft_slam::Tracker::from_keyframes(project::tracker_config(&ScanConfig::default(), None, false), first);
+    *app.passes[0].tracker.lock().unwrap() = scancraft_slam::Tracker::from_keyframes(project::tracker_config(&ScanConfig::default(), None, false, false), first);
     app.scan_workers.begin(1);
     app.active_pass = Some(1);
     app.capture = Capture::Running;
@@ -953,7 +953,7 @@ fn a_pass_stopped_just_before_a_tab_switch_gets_its_last_frames() {
     let workers = app.scan_workers.clone();
     app.new_tab();
     // The worker adds its last frames and ends while the other tab is shown.
-    *app.tabs[0].passes_for_test()[0].tracker.lock().unwrap() = scancraft_slam::Tracker::from_keyframes(project::tracker_config(&ScanConfig::default(), None, false), kfs);
+    *app.tabs[0].passes_for_test()[0].tracker.lock().unwrap() = scancraft_slam::Tracker::from_keyframes(project::tracker_config(&ScanConfig::default(), None, false, false), kfs);
     workers.end(1);
     app.refresh_pending_final(Some(1));
     app.switch_tab(0);
@@ -982,7 +982,7 @@ fn a_pass_stopped_in_its_first_frames_is_empty_only_when_its_worker_says_so() {
     assert_eq!(start(&mut app), (0, false));
     assert_eq!(app.passes.len(), 2, "the pass was dropped although its worker still adds frames");
     let kfs = stored_keyframes(1.0).into_iter().map(scancraft_slam::Keyframe::from_data).collect();
-    *app.passes[1].tracker.lock().unwrap() = scancraft_slam::Tracker::from_keyframes(project::tracker_config(&ScanConfig::default(), None, false), kfs);
+    *app.passes[1].tracker.lock().unwrap() = scancraft_slam::Tracker::from_keyframes(project::tracker_config(&ScanConfig::default(), None, false, false), kfs);
     app.scan_workers.end(2);
     app.refresh_pending_final(Some(2));
     assert!(app.passes[1].layer.len() > 0 && app.passes[1].keyframes.len() == 2 && app.passes[1].meta.included);
@@ -1561,7 +1561,7 @@ fn add_late_frames(app: &ScanCraftApp, pass: usize) {
     let mut kfs: Vec<_> = t.keyframes().to_vec();
     let from = kfs.iter().map(|k| k.id + 1).max().unwrap_or(0);
     kfs.extend(stored_keyframes(1.0).into_iter().map(|k| scancraft_slam::Keyframe::from_data(scancraft_slam::KeyframeData { id: k.id + from, ..k })));
-    *t = scancraft_slam::Tracker::from_keyframes(project::tracker_config(&ScanConfig::default(), None, false), kfs);
+    *t = scancraft_slam::Tracker::from_keyframes(project::tracker_config(&ScanConfig::default(), None, false, false), kfs);
 }
 
 /// Saved while the last frames of a Continue were still being worked in: the file ends up with

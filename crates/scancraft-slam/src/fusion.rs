@@ -19,6 +19,8 @@ pub(crate) struct FuseJob {
     pub frame: Option<u64>,
     pub pose: Transform,
     pub points: Vec<(Vec3, Vec3)>,
+    /// Surface the frame measured less well ([`SurfaceModel::insert_fill`]), merged after `points`.
+    pub fill: Vec<(Vec3, Vec3)>,
     pub view: Option<FreeSpaceView>,
     pub carve_margin_mm: f32,
     pub carve_margin_per_mm: f32,
@@ -28,32 +30,32 @@ pub(crate) struct FuseJob {
 /// surface). Returns the number of new surfels.
 pub(crate) fn fuse_into(model: &mut SurfaceModel, job: &FuseJob) -> usize {
     let mut bounds = (job.pose.translation, job.pose.translation);
-    let new_points = insert_points(model, &job.pose, &job.points, &mut bounds);
+    let new_points = insert_points(model, &job.pose, &job.points, false, &mut bounds) + insert_points(model, &job.pose, &job.fill, true, &mut bounds);
     finish(model, job, bounds);
     new_points
 }
 
 /// Inserts points (sensor frame) at `pose`, growing `bounds` (the world-space box this view
 /// saw, sensor to measured surface). Returns the number of new surfels.
-fn insert_points(model: &mut SurfaceModel, pose: &Transform, points: &[(Vec3, Vec3)], bounds: &mut (Vec3, Vec3)) -> usize {
+fn insert_points(model: &mut SurfaceModel, pose: &Transform, points: &[(Vec3, Vec3)], fill: bool, bounds: &mut (Vec3, Vec3)) -> usize {
     // Pose-led passes require each surfel to have been seen from spread-out viewpoints
     // (`SurfaceFilter::min_view_spread_mm`). The rule is off for dense depth sources: they then
     // pay no per-point work and their model is byte-identical to before.
     let view = (model.filter().min_view_spread_mm > 0.0).then(|| View { position: pose.translation, forward: pose.rotation * Vec3::Y });
     // One matrix for all points: `Transform::transform_point3` builds it again on every call.
     let to_world = pose.to_mat4();
-    let mut new_points = 0;
-    for &(p, n) in points {
-        // Squarely seen surface is measured better than surface seen at a grazing angle.
-        let view_cos = n.dot(p.normalize_or_zero()).abs();
-        let w = to_world.transform_point3(p);
-        bounds.0 = bounds.0.min(w);
-        bounds.1 = bounds.1.max(w);
-        if model.insert_observed(w, pose.rotation * n, view_cos, view).is_some() {
-            new_points += 1;
-        }
-    }
-    new_points
+    let placed: Vec<(Vec3, Vec3, f32)> = points
+        .iter()
+        .map(|&(p, n)| {
+            // Squarely seen surface is measured better than surface seen at a grazing angle.
+            let view_cos = n.dot(p.normalize_or_zero()).abs();
+            let w = to_world.transform_point3(p);
+            bounds.0 = bounds.0.min(w);
+            bounds.1 = bounds.1.max(w);
+            (w, pose.rotation * n, view_cos)
+        })
+        .collect();
+    if fill { model.insert_fill(&placed, view) } else { model.insert_frame(&placed, view) }
 }
 
 /// Free-space carving with the job's view inside `bounds`, then a visibility refresh.
@@ -79,7 +81,7 @@ fn finish(model: &mut SurfaceModel, job: &FuseJob, (lo, hi): (Vec3, Vec3)) {
 /// Runs `work` with a few Rayon threads of its own, not the shared ones: a shared thread may be
 /// waiting for this very merge ([`Fusion::flush`] in a job over all passes), and would then never
 /// come to help it. A rebuild started on Rayon threads (opening a project) stays on those.
-fn on_carve_threads<R: Send>(work: impl FnOnce() -> R + Send) -> R {
+pub(crate) fn on_carve_threads<R: Send>(work: impl FnOnce() -> R + Send) -> R {
     static THREADS: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
     if rayon::current_thread_index().is_some() {
         return work();
@@ -95,7 +97,8 @@ fn on_carve_threads<R: Send>(work: impl FnOnce() -> R + Send) -> R {
 }
 
 /// Points merged per lock hold, so readers of the model never wait for a whole keyframe.
-const CHUNK: usize = 16_384;
+/// A multiple of the lookup block, so a merge in pieces gives the same model as a rebuild's.
+const CHUNK: usize = 4 * crate::surface::LOOKUP_BLOCK;
 
 pub(crate) struct Fusion {
     model: Arc<Mutex<SurfaceModel>>,
@@ -136,8 +139,10 @@ impl Fusion {
                         let _s = scancraft_core::prof::span("fusion.job");
                         let mut bounds = (job.pose.translation, job.pose.translation);
                         let insert = scancraft_core::prof::span("fusion.insert");
-                        for chunk in job.points.chunks(CHUNK) {
-                            insert_points(&mut model.lock().unwrap(), &job.pose, chunk, &mut bounds);
+                        for (points, fill) in [(&job.points, false), (&job.fill, true)] {
+                            for chunk in points.chunks(CHUNK) {
+                                insert_points(&mut model.lock().unwrap(), &job.pose, chunk, fill, &mut bounds);
+                            }
                         }
                         drop(insert);
                         {
@@ -256,6 +261,7 @@ mod tests {
                 frame: None,
                 pose: Transform::default(),
                 points,
+                fill: Vec::new(),
                 view: FreeSpaceView::from_u16(80, 64, k, 0.1, vec![4000; 80 * 64]),
                 carve_margin_mm: 1.0,
                 carve_margin_per_mm: 0.0,
@@ -301,6 +307,7 @@ mod tests {
                 frame: None,
                 pose: Transform { translation: shift, ..Default::default() },
                 points,
+                fill: Vec::new(),
                 view: FreeSpaceView::from_u16(160, 128, k, 0.1, vec![3000; 160 * 128]),
                 carve_margin_mm: 1.0,
                 carve_margin_per_mm: 0.003,

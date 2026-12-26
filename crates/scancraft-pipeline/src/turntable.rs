@@ -999,6 +999,19 @@ impl DepthSource for TurntableFilter {
         self.review(&turning, if turned { markers.scene_markers() } else { Vec::new() }.as_slice(), &pose);
     }
 
+    /// Cut like the frame's own points ([`Self::filter_geometry`]); it finds no region and grows none.
+    fn take_fill(&mut self) -> PointCloud {
+        let fill = self.inner.take_fill();
+        if fill.is_empty() || self.uncropped {
+            return fill;
+        }
+        let mut fill = self.crop_unplaced_lines(&fill);
+        if let Some(disc) = self.measured_disc {
+            fill.points.retain(|p| !disc.contains(Vec3::from(p.position)));
+        }
+        fill
+    }
+
     fn drop_base(&self, cloud: &mut PointCloud) {
         let Some(region) = self.region.filter(|r| r.base.is_some()) else { return };
         let (volume, place) = self.volume_now(&region);
@@ -3655,6 +3668,40 @@ mod tests {
         assert!(registration_limit(&g.cloud).is_none());
         assert_eq!(filter.registration_view(&mut g).unwrap().len(), 4100);
         assert_eq!(g.cloud.len(), 4000);
+    }
+
+    /// On-device depth whose surface comes as the fill as well.
+    struct Doubled(OnDeviceDepth, PointCloud);
+
+    impl DepthSource for Doubled {
+        fn name(&self) -> &'static str {
+            "doubled"
+        }
+        fn process(&mut self, frame: &SensorFrame) -> Option<FrameGeometry> {
+            let geometry = self.0.process(frame)?;
+            self.1 = geometry.cloud.clone();
+            Some(geometry)
+        }
+        fn take_fill(&mut self) -> PointCloud {
+            std::mem::take(&mut self.1)
+        }
+    }
+
+    #[test]
+    fn what_only_the_dots_place_is_cut_like_the_frame() {
+        let config = TurntableConfig { init_frames: 1, ..Default::default() };
+        let mut filter = TurntableFilter::new(Box::new(Doubled(OnDeviceDepth::new(150.0, 600.0), PointCloud::new())), config);
+        let (mut kept, mut seen) = (0, 0);
+        for i in 0..6 {
+            let all = OnDeviceDepth::new(150.0, 600.0).process(&frame(i, 0.0)).unwrap().cloud.len();
+            let Some(geometry) = filter.process(&frame(i, 0.0)) else { continue };
+            let fill = filter.take_fill();
+            assert_eq!(fill.points, geometry.cloud.points, "frame {i}");
+            assert!(filter.take_fill().is_empty(), "frame {i}: handed out once");
+            (kept, seen) = (kept + fill.len(), seen + all);
+        }
+        assert!(filter.region().is_some());
+        assert!(kept > 0 && kept < seen, "{kept} of {seen}: the scene has something to cut");
     }
 
     #[test]

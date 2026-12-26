@@ -1784,3 +1784,16 @@ side); frames without any depth still read "Tracking". Left open:
   session. Too much for an 8 GB computer; write them to disk one after the other.
 - **First look at something else.** The first frame that shows no known surface takes 4 to 8 s on four busy
   cores (the wide search). Bound the time per frame.
+
+### 4.19 Hybrid HD, handheld: what the 2026-12-26 test scans showed (2026-12-26) — open
+
+Report: `docs/reports/2026-12-26-hybrid-quality.md`. Fixed on `agent/hybrid-quality`: rough clouds (one-layer fusion)
+and holes on dark paint (the dots fill them, fused only). Left open:
+
+- **Dots in tracking.** Dark objects lose tracking because most of their pixels are missing there. Letting the dots
+  track needs a guard against flat surroundings on which a frame can slide.
+- **Closer than 200 mm** the part leaves the depth window and only the desk is tracked; the app does not say so.
+- **Loose specks** beside steep edges, where the dots see into shadow.
+- **One-layer fusion for Full-field HD, VCSEL and Full-field + Marker** is not measured.
+- **The object turned by hand** in front of a scanner that stands still: two recordings exist (not in the repository).
+  The still background can be told from the moving part; the hand has to be cut off it.

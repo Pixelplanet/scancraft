@@ -12,6 +12,9 @@
 //! FFM_MERGE=<mm> FFM_MINOBS=<n> FFM_CARVE=<mm> FFM_CARVE_PER=<per mm> FFM_CONFLICT=<share>
 //! FFM_MAXSPEED=<mm/s> FFM_REFINE=<mm>,<deg>|off FFM_CONFIRMED_VIEWS=<n>
 //! FFM_WITH_LASER=1 (replay the laser pass too)
+//! FFM_ONE_LAYER=0|1 FFM_DOTS=off|weak (Hybrid HD: the fusion into one layer, the
+//! pixels with weak fringes; FFM_KEYFRAMES=1 also writes keyframes.bin and tracking.csv for
+//! `scancraft-slam`'s fuse_bench; without them: as recorded)
 //! cargo test -p scancraft --release ff_vs_laser -- --ignored --nocapture
 //! ```
 
@@ -101,6 +104,12 @@ fn replay_into(project: &Path, id: u32, out: &Path, name: &str, choice: Option<&
         if let Some(c) = choice {
             o.marker_depth = c.clone();
         }
+        use scancraft_pipeline::hybrid::DotFill;
+        match env("FFM_DOTS").as_deref() {
+            Some("off") => o.hybrid_dots = DotFill::Off,
+            Some("weak") => o.hybrid_dots = DotFill::WeakFringes,
+            _ => {}
+        }
     };
     // A rebuilt tracker starts with the app's rules for the mode; the pipeline then hands over the
     // chosen ones. With the rules off the tracker must start without them.
@@ -112,7 +121,7 @@ fn replay_into(project: &Path, id: u32, out: &Path, name: &str, choice: Option<&
             c.dense_marker = None;
         }
     };
-    let tuning = ReplayTuning { tracker: Some(&tune_tracker), pipeline: Some(&tune_pipeline), ..Default::default() };
+    let tuning = ReplayTuning { tracker: Some(&tune_tracker), pipeline: Some(&tune_pipeline), one_layer: env("FFM_ONE_LAYER").map(|v| v == "1"), ..Default::default() };
     let r = replay_pass_tuned(project, id, ReplayFrames::Logged, &tuning).unwrap();
     r.tracker.flush();
     let pts = r.tracker.fused_points();
@@ -131,7 +140,8 @@ fn replay_into(project: &Path, id: u32, out: &Path, name: &str, choice: Option<&
         t0.elapsed().as_secs_f32(),
         r.comparison
     );
-    let v: Vec<_> = pts.iter().map(|p| (p.position, p.normal, p.confidence)).collect();
+    // The tag is how many observations made the point.
+    let v: Vec<_> = r.tracker.fused_surfels().iter().map(|s| (s.position.to_array(), s.normal.to_array(), s.count as f32)).collect();
     write_ply(&out.join(format!("{name}_fused.ply")), &v);
     let mut frames = Vec::new();
     for k in r.tracker.keyframes().iter().filter(|k| !k.discarded) {
@@ -165,6 +175,12 @@ fn replay_into(project: &Path, id: u32, out: &Path, name: &str, choice: Option<&
             t[2]
         )
         .unwrap();
+    }
+    drop(csv);
+    if env("FFM_KEYFRAMES").as_deref() == Some("1") {
+        let stored: Vec<_> = r.tracker.keyframes().iter().map(|k| crate::project::to_record(&k.to_data())).collect();
+        scancraft_io::project::write_keyframes(&out.join("keyframes.bin"), &stored).unwrap();
+        std::fs::copy(out.join(format!("{name}_replay_rows.csv")), out.join("tracking.csv")).unwrap();
     }
 }
 

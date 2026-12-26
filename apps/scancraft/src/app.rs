@@ -3020,6 +3020,8 @@ impl ScanCraftApp {
             transport: self.connection.as_ref().map(|c| c.info.active_transport.clone()),
             marker_line_pieces: false,
             colour_geometry_version: self.colour_geometry_version_override,
+            one_layer: false,
+            hybrid_dots: Default::default(),
         }
     }
 
@@ -3199,6 +3201,7 @@ impl ScanCraftApp {
                                 self.next_pass_id = self.next_pass_id.max(id + 1);
                             }
                             let generation = if map_capture { self.preview_generation() } else { self.generation() };
+                            config.one_layer = scancraft_pipeline::one_layer_default(&scan_config);
                             let tracker = worker::new_tracker(&config);
                             let device = self.connection.as_ref().map(|c| c.info.clone());
                             let first = !self.passes.iter().any(|p| p.meta.alignment.is_placed());
@@ -3273,6 +3276,9 @@ impl ScanCraftApp {
                     // pass has them (Cross Lines + Dark), a pass from before them keeps detecting as
                     // it did. A marker map capture has no pass of its own: the rules of a new pass.
                     config.marker_line_pieces = self.passes.iter().find(|p| p.id == id).map_or_else(|| scancraft_pipeline::marker_line_pieces_default(&scan_config), |p| p.meta.marker_line_pieces);
+                    // Hybrid HD: surface that only the dots place needs the averaging of a one-layer
+                    // pass; an older pass that is continued goes on without it.
+                    config.hybrid_dots = scancraft_pipeline::hybrid_dots_default(self.passes.iter().any(|p| p.id == id && p.meta.one_layer_fusion));
                     let session = if self.marker_maps.capturing() { None } else { self.begin_capture_record(id, &scan_config, &config, &start, verb == "Continuing") };
                     self.active_segment = session.as_ref().map(|(_, seg)| *seg);
                     // The recording describes itself from the start (calibration, stream layout,
@@ -6472,7 +6478,13 @@ impl ScanCraftApp {
             settings["colour_geometry_version"] = serde_json::json!(version);
         }
         let pass = self.passes.iter_mut().find(|p| p.id == id)?;
-        let tracker = format!("{:?}", project::tracker_config(scan_config, pass.meta.device.as_ref(), pass.meta.dense_marker_fusion));
+        // Hybrid HD: how it treats weak fringes, and whether the pass fuses into one layer. A
+        // replay reads both; a session without them ran before the rules.
+        if scan_config.light == scancraft_driver::LightSource::HybridHd {
+            settings["hybrid_dots"] = scancraft_pipeline::hybrid_dots_record(worker.hybrid_dots).into();
+            settings["one_layer_fusion"] = pass.meta.one_layer_fusion.into();
+        }
+        let tracker = format!("{:?}", project::tracker_config(scan_config, pass.meta.device.as_ref(), pass.meta.dense_marker_fusion, pass.meta.one_layer_fusion));
         let capture = pass.meta.capture.get_or_insert_with(crate::capture::CaptureLog::shared).clone();
         let mut log = capture.lock().ok()?;
         let segment = log.begin(crate::capture::SessionStart {
@@ -13326,7 +13338,7 @@ pub(crate) mod tests {
         for k in data.iter_mut().skip(1) {
             k.keyframe = false;
         }
-        let config = crate::project::tracker_config(&app.passes[0].meta.scan_config, app.passes[0].meta.device.as_ref(), app.passes[0].meta.dense_marker_fusion);
+        let config = crate::project::tracker_config(&app.passes[0].meta.scan_config, app.passes[0].meta.device.as_ref(), app.passes[0].meta.dense_marker_fusion, app.passes[0].meta.one_layer_fusion);
         let rebuilt = scancraft_slam::Tracker::from_keyframes(config, data.into_iter().map(scancraft_slam::Keyframe::from_data).collect());
         app.passes[0].tracker = Arc::new(std::sync::Mutex::new(rebuilt));
         app.take_tracker_state(id, true);
@@ -19499,6 +19511,42 @@ pub(crate) mod tests {
         assert_eq!(r.rows.iter().filter(|r| r.segment == 2).count(), last);
         assert!(r.rows.iter().all(|r| r.segment != 1));
         assert!(c.state_differs == 0 && c.max_translation_mm < 0.05, "{c:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_new_hybrid_pass_records_its_one_layer_fusion_and_an_older_one_continues_as_it_was() {
+        let dir = temp_dir("hybrid-one-layer");
+        let mut app = recording_app(&dir);
+        app.disconnect();
+        let device = scancraft_driver::MockDevice::new(DeviceTransport::Virtual { name: "simulated_scanner_0".into() })
+            .with_motion(scancraft_driver::mock::MockMotion { period_ms: 40, ..Default::default() })
+            .with_mode_support(scancraft_driver_revopoint::modes::pop4_modes());
+        simulator_device(&mut app, device);
+        let plain = ScanConfig { color_texture: false, ..ScanConfig::default() };
+        app.scan_config.light = scancraft_driver::LightSource::HybridHd;
+        let id = capture_pass(&mut app, plain.clone(), 4);
+        let rules = |app: &ScanCraftApp| app.passes.iter().find(|p| p.id == id).unwrap().tracker.lock().unwrap().config().noise.surface.clone();
+        assert!(rules(&app).merge_by_column);
+        // As a pass from before the rule: opened again, it is rebuilt with the plain merge.
+        {
+            let pass = app.passes.iter_mut().find(|p| p.id == id).unwrap();
+            pass.meta.one_layer_fusion = false;
+            let rules = project::tracker_config(&pass.meta.scan_config, pass.meta.device.as_ref(), false, false);
+            *pass.tracker.lock().unwrap() = scancraft_slam::Tracker::with_config(rules);
+        }
+        continue_pass(&mut app, id, 4);
+        recorded(&app, id);
+        assert!(!rules(&app).merge_by_column);
+        let settings: Vec<serde_json::Value> = capture_of(&app, id).lock().unwrap().record.captures.iter().map(|c| c.settings.clone()).collect();
+        let said: Vec<_> = settings.iter().map(|s| (s["hybrid_dots"].as_str(), s["one_layer_fusion"].as_bool())).collect();
+        assert_eq!(said, vec![(Some("weak_fringes"), Some(true)), (Some("off"), Some(false))]);
+        // Any other mode says nothing about it.
+        app.scan_config.light = plain.light;
+        let other = capture_pass(&mut app, plain, 4);
+        let settings = capture_of(&app, other).lock().unwrap().record.captures[0].settings.clone();
+        assert!(settings.get("hybrid_dots").is_none() && settings.get("one_layer_fusion").is_none(), "{settings}");
+        release(&mut app);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

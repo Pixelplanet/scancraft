@@ -22,6 +22,17 @@ use stereo::{score_at, sweep, Normalized, PhaseTerms, SweepInput};
 /// Raw unit of the produced depth maps (same as the POP 4's on-device z16).
 pub const DEPTH_SCALE_MM: f32 = 0.01;
 
+/// What a pixel without a usable fringe phase gives [`hybrid_depth_filled`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum DotFill {
+    /// Nothing: depth only where the fringe phase places the pixel.
+    #[default]
+    Off,
+    /// The depth of the speckle match alone where the fringes are too weak to read (dark paint, far
+    /// or slanted surface). A pixel with readable fringes that disagree still gives nothing.
+    WeakFringes,
+}
+
 #[derive(Debug, Clone)]
 pub struct HybridParams {
     /// Working range; sets the disparity search window.
@@ -45,6 +56,8 @@ pub struct HybridParams {
     /// (~25 ms) instead of the full disparity sweep (~180 ms); the fringe phase refines it
     /// either way.
     pub fast_coarse: bool,
+    /// Pixels the fringe phase does not place ([`hybrid_depth_filled`] with `fast_coarse` only).
+    pub dot_fill: DotFill,
 }
 
 impl Default for HybridParams {
@@ -60,6 +73,7 @@ impl Default for HybridParams {
             min_margin: 0.04,
             median_tolerance_px: 1.0,
             fast_coarse: true,
+            dot_fill: DotFill::Off,
         }
     }
 }
@@ -72,6 +86,20 @@ pub fn hybrid_depth(left: &RgbImage, right: &RgbImage, fringes: Option<&FringeIm
     disparity_to_depth(&disparity, left.width, left.height, rig, params)
 }
 
+/// [`hybrid_depth`] and, if [`HybridParams::dot_fill`] asks for it, the same map with the pixels
+/// filled in that only the speckle match places. The first map does not depend on the fill.
+///
+/// The two are apart because the fill is surface, not a reference: it is several times noisier,
+/// and it adds mostly what is dark and flat (a desk), on which a frame can be laid anywhere.
+pub fn hybrid_depth_filled(left: &RgbImage, right: &RgbImage, fringes: Option<&FringeImages>, rig: &StereoRig, params: &HybridParams) -> (DepthMap, Option<DepthMap>) {
+    if !params.fast_coarse {
+        return (hybrid_depth(left, right, fringes, rig, params), None);
+    }
+    let (placed, filled) = fast_disparity(left, right, fringes, rig, params);
+    let depth = |d: &[f32]| disparity_to_depth(d, left.width, left.height, rig, params);
+    (depth(&placed), filled.map(|d| depth(&d)))
+}
+
 /// Speckle-only stereo: rectified pair + rig -> depth. The swap point for `scancraft-stereo`.
 pub fn match_pair(left: &RgbImage, right: &RgbImage, rig: &StereoRig, params: &HybridParams) -> DepthMap {
     hybrid_depth(left, right, None, rig, params)
@@ -80,7 +108,8 @@ pub fn match_pair(left: &RgbImage, right: &RgbImage, rig: &StereoRig, params: &H
 /// Sub-pixel disparity `x_left - x_right` per left pixel, NaN where invalid.
 pub fn hybrid_disparity(left: &RgbImage, right: &RgbImage, fringes: Option<&FringeImages>, rig: &StereoRig, p: &HybridParams) -> Vec<f32> {
     if p.fast_coarse {
-        return fast_disparity(left, right, fringes, rig, p);
+        let p = HybridParams { dot_fill: DotFill::Off, ..p.clone() };
+        return fast_disparity(left, right, fringes, rig, &p).0;
     }
     let (w, h) = (left.width as usize, left.height as usize);
     let ln = Normalized::new(left, p.radius);
@@ -138,7 +167,8 @@ thread_local! {
 /// speckle pair. Where fringes are present, each pixel is then placed by its fringe phase, found
 /// within 1.5 px of the speckle match (the fringe period is several pixels, so the speckle match
 /// selects the right fringe); pixels without a usable phase are dropped, as in the sweep path.
-fn fast_disparity(left: &RgbImage, right: &RgbImage, fringes: Option<&FringeImages>, rig: &StereoRig, p: &HybridParams) -> Vec<f32> {
+/// The second map has them filled in ([`HybridParams::dot_fill`]).
+fn fast_disparity(left: &RgbImage, right: &RgbImage, fringes: Option<&FringeImages>, rig: &StereoRig, p: &HybridParams) -> (Vec<f32>, Option<Vec<f32>>) {
     let _prof = scancraft_core::prof::span("hybrid.fast");
     let (w, h) = (left.width as usize, left.height as usize);
     let d_min = rig.disparity_from_depth(p.max_mm).floor() as i32 - 1;
@@ -157,7 +187,7 @@ fn fast_disparity(left: &RgbImage, right: &RgbImage, fringes: Option<&FringeImag
     let phases = phases.filter(|(pl, _)| pl.width == w && pl.height == h);
     drop(phase);
     let Some((pl, pr)) = &phases else {
-        return median_filter_check(&prior.data, w, h, p.median_tolerance_px);
+        return (median_filter_check(&prior.data, w, h, p.median_tolerance_px), None);
     };
     let mut disparity = vec![f32::NAN; w * h];
     use rayon::prelude::*;
@@ -165,7 +195,10 @@ fn fast_disparity(left: &RgbImage, right: &RgbImage, fringes: Option<&FringeImag
         for (x, out) in row.iter_mut().enumerate() {
             let i = y * w + x;
             let d = prior.data[i];
-            if d.is_nan() || pl.modulation[i] < p.min_modulation {
+            if d.is_nan() {
+                continue;
+            }
+            if pl.modulation[i] < p.min_modulation {
                 continue;
             }
             let guess = x as f32 - d;
@@ -176,7 +209,81 @@ fn fast_disparity(left: &RgbImage, right: &RgbImage, fringes: Option<&FringeImag
             }
         }
     });
-    median_filter_check(&disparity, w, h, p.median_tolerance_px)
+    let placed = median_filter_check(&disparity, w, h, p.median_tolerance_px);
+    let filled = (p.dot_fill == DotFill::WeakFringes).then(|| {
+        disparity.par_iter_mut().zip(&prior.data).zip(&pl.modulation).with_min_len(8192)
+            .filter(|(_, m)| **m < p.min_modulation)
+            .for_each(|((out, d), _)| *out = *d);
+        fit_dots(&median_filter_check(&disparity, w, h, p.median_tolerance_px), &placed, w, h)
+    });
+    (placed, filled)
+}
+
+/// Half width (pixels) of the window a pixel placed by the dots is fitted in: at the working
+/// distance the window is about as wide as the ones the speckle match itself compares.
+const DOT_FIT_RADIUS: usize = 4;
+/// What a neighbour placed by the fringes counts in that fit; one placed by the dots counts 1.
+const FRINGE_WEIGHT: f32 = 8.0;
+
+/// Gives each pixel of `filled` that `placed` lacks the value of a plane fitted to its
+/// neighbourhood. The speckle match scatters from pixel to pixel by far more than the fringes do;
+/// the plane averages that out, and leans on fringe-placed neighbours where there are any. The
+/// first round takes neighbours near the pixel's own value, the second those near the first
+/// round's plane, so that a step in the scene is not smoothed over. A pixel with too few of them
+/// (a scrap, the rim of a hole) is dropped.
+fn fit_dots(filled: &[f32], placed: &[f32], w: usize, h: usize) -> Vec<f32> {
+    use rayon::prelude::*;
+    let _prof = scancraft_core::prof::span("hybrid.dots");
+    const R: usize = DOT_FIT_RADIUS;
+    let mut out = placed.to_vec();
+    out.par_chunks_mut(w.max(1)).with_min_len(8).enumerate().for_each(|(y, row)| {
+        for (x, out) in row.iter_mut().enumerate() {
+            let own = filled[y * w + x];
+            if !out.is_nan() || own.is_nan() {
+                continue;
+            }
+            // value = own + a + b * dx + c * dy
+            let mut plane = Some([0.0f32; 3]);
+            for (gate, least) in [(1.5, 16), (0.75, 24)] {
+                let Some([a, b, c]) = plane else { break };
+                let (mut n, mut m, mut v) = (0, [0.0f32; 6], [0.0f32; 3]);
+                for yy in y.saturating_sub(R)..(y + R + 1).min(h) {
+                    let dy = yy as f32 - y as f32;
+                    for xx in x.saturating_sub(R)..(x + R + 1).min(w) {
+                        let (i, dx) = (yy * w + xx, xx as f32 - x as f32);
+                        let d = filled[i] - own;
+                        // (False for a pixel without a value.)
+                        if (d - (a + b * dx + c * dy)).abs() <= gate {
+                            let k = if placed[i].is_nan() { 1.0 } else { FRINGE_WEIGHT };
+                            n += 1;
+                            for (s, t) in m.iter_mut().zip([1.0, dx, dy, dx * dx, dx * dy, dy * dy]) {
+                                *s += k * t;
+                            }
+                            for (s, t) in v.iter_mut().zip([1.0, dx, dy]) {
+                                *s += k * t * d;
+                            }
+                        }
+                    }
+                }
+                plane = if n >= least { solve3(m, v) } else { None };
+            }
+            *out = plane.map_or(f32::NAN, |p| own + p[0]);
+        }
+    });
+    out
+}
+
+/// Solves the symmetric system `[[m0, m1, m2], [m1, m3, m4], [m2, m4, m5]] x = v`; `None` if the
+/// samples lie in a line.
+fn solve3(m: [f32; 6], v: [f32; 3]) -> Option<[f32; 3]> {
+    let [a, b, c, d, e, f] = m;
+    let (c0, c1, c2) = (d * f - e * e, c * e - b * f, b * e - c * d);
+    let det = a * c0 + b * c1 + c * c2;
+    if det <= 1e-3 * a * d * f {
+        return None;
+    }
+    let (c3, c4, c5) = (a * f - c * c, b * c - a * e, a * d - b * b);
+    Some([(c0 * v[0] + c1 * v[1] + c2 * v[2]) / det, (c1 * v[0] + c3 * v[1] + c4 * v[2]) / det, (c2 * v[0] + c4 * v[1] + c5 * v[2]) / det])
 }
 
 fn parabola(input: &SweepInput, x: usize, y: usize, d: i32) -> Option<f32> {
@@ -386,6 +493,82 @@ mod tests {
         let rms = (err2 / n as f64).sqrt();
         assert!(n > 2700, "coverage {n}");
         assert!(rms < 0.3, "rms {rms} mm over {n} px");
+    }
+
+    #[test]
+    fn weak_fringes_leave_a_hole_unless_the_speckle_match_fills_it() {
+        let rig = rig();
+        let (l, r, mut f) = render(&rig, |_| 350.0);
+        // Dark paint in columns 200..240 of the left image and where the right one sees them: the
+        // fringes there are below the limit, the dots are still found.
+        let disparity = rig.disparity_from_depth(350.0).round() as i32;
+        for (images, shift) in [(&mut f.left, 0), (&mut f.right, disparity)] {
+            for (i, v) in images.iter_mut().flat_map(|image| image.data.iter_mut().enumerate()) {
+                if (200..240).contains(&(i as i32 % rig.width as i32 + shift)) {
+                    *v = (100.0 + (*v as f32 - 100.0) * 0.03).round() as u8;
+                }
+            }
+        }
+        let area = |depth: &DepthMap, from: u32, to: u32| -> Vec<f32> {
+            (8..32).flat_map(|y| (from..to).map(move |x| (x, y))).filter_map(|(x, y)| depth.get_depth_mm(x, y)).collect()
+        };
+        let with = |dot_fill: DotFill| hybrid_depth_filled(&l, &r, Some(&f), &rig, &HybridParams { dot_fill, ..HybridParams::default() });
+        let (plain, none) = with(DotFill::Off);
+        assert!(none.is_none());
+        assert!(area(&plain, 205, 235).is_empty(), "{} pixels", area(&plain, 205, 235).len());
+        assert!(area(&plain, 250, 290).len() > 500);
+        let (placed, filled) = with(DotFill::WeakFringes);
+        let filled = filled.unwrap();
+        assert_eq!(placed.data, plain.data, "what tracking gets does not depend on the fill");
+        assert_eq!(placed.data, hybrid_depth(&l, &r, Some(&f), &rig, &HybridParams { dot_fill: DotFill::WeakFringes, ..HybridParams::default() }).data);
+        let dark = area(&filled, 205, 235);
+        assert!(dark.len() > 650, "{} of 720 pixels", dark.len());
+        let mean = dark.iter().sum::<f32>() / dark.len() as f32;
+        assert!((mean - 350.0).abs() < 2.0, "mean {mean}");
+        assert_eq!(area(&filled, 250, 290), area(&plain, 250, 290), "readable fringes place their pixels as before");
+    }
+
+    #[test]
+    fn dots_are_averaged_on_a_slope_beside_a_step_and_lean_on_the_fringes() {
+        let (w, h) = (120usize, 60usize);
+        // Sloped surface with a step of 5 px at column 80; fringes place the first 30 columns.
+        let truth = |x: usize, y: usize| 90.0 + 0.3 * x as f32 - 0.2 * y as f32 + if x >= 80 { 5.0 } else { 0.0 };
+        let mut seed = 7u32;
+        let mut noise = move || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            ((seed >> 8) as f32 / (1u32 << 24) as f32 - 0.5) * 0.7
+        };
+        let (mut placed, mut filled) = (vec![f32::NAN; w * h], vec![f32::NAN; w * h]);
+        for (i, v) in filled.iter_mut().enumerate() {
+            let (x, y) = (i % w, i / w);
+            if x < 30 {
+                placed[i] = truth(x, y);
+                *v = placed[i];
+            } else {
+                *v = truth(x, y) + noise();
+            }
+        }
+        filled[30 * w + 100] = f32::NAN;
+        // A scrap by itself.
+        for x in 40..70 {
+            for y in 0..20 {
+                if !((54..57).contains(&x) && (9..12).contains(&y)) {
+                    filled[y * w + x] = f32::NAN;
+                }
+            }
+        }
+        let out = fit_dots(&filled, &placed, w, h);
+        let rms = |d: &[f32], xs: std::ops::Range<usize>, ys: std::ops::Range<usize>| {
+            let e: Vec<f32> = ys.flat_map(|y| xs.clone().map(move |x| (x, y))).map(|(x, y)| d[y * w + x] - truth(x, y)).filter(|e| !e.is_nan()).collect();
+            (e.iter().map(|v| v * v).sum::<f32>() / e.len() as f32).sqrt()
+        };
+        assert!(rms(&filled, 40..70, 25..55) > 0.18);
+        assert!(rms(&out, 40..70, 25..55) < 0.045, "{}", rms(&out, 40..70, 25..55));
+        assert!(rms(&out, 76..84, 25..55) < 0.09, "the step stays: {}", rms(&out, 76..84, 25..55));
+        assert!(rms(&out, 30..32, 25..55) < rms(&out, 40..70, 25..55), "next to the fringes");
+        assert!((0..h).all(|y| (0..30).all(|x| out[y * w + x] == placed[y * w + x])), "what the fringes place stays");
+        assert!(out[30 * w + 100].is_nan(), "a hole stays a hole");
+        assert!(out[10 * w + 55].is_nan(), "a scrap is dropped");
     }
 
     #[test]

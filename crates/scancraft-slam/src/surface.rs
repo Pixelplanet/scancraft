@@ -22,6 +22,7 @@
 //! only, not for the sheet.
 
 use crate::voxel_index::{CellMap, VoxelIndex};
+use crate::fusion::on_carve_threads;
 use crate::voxel_map::Surfel;
 use glam::Vec3;
 use rayon::prelude::*;
@@ -54,10 +55,39 @@ pub struct SurfaceFilter {
     /// (`Tracker::use_dense_marker_fusion`). Averaging along the normal makes one layer whose
     /// noise falls with every frame, like a TSDF does.
     pub merge_along_normal_mm: f32,
+    /// With [`merge_along_normal_mm`](Self::merge_along_normal_mm): which of the surfels in reach
+    /// an observation joins. `false` takes the nearest one, so an observation above the surface
+    /// joins a surfel above it and one below a surfel below it: once two layers exist they stay
+    /// apart, each averaging its own half of the noise. `true` takes the one nearest *across* the
+    /// surface whatever its height, so every surfel averages the whole spread and the layers meet.
+    pub merge_by_column: bool,
+    /// With `merge_by_column`: hide a surfel when another one in its column (two voxels across the
+    /// surface, the merge distance along it, not facing the other way) has more than this many
+    /// times its observations (by weight). Those are strays beside a well-observed surface; a surfel with
+    /// nothing better in its column, such as at the rim of what was scanned, stays. `0` turns it
+    /// off.
+    pub column_dominance: f32,
+    /// With `merge_by_column`: what an observation of a frame's fill counts in the average of a
+    /// surfel and against others in its column ([`SurfaceModel::insert_fill`]); any other counts 1.
+    pub fill_weight: f32,
     /// A surfel is output only once this many observations merged into it (`0` or `1`: off),
     /// *in addition to* confidence or support. Dense marker-placed depth sets it so that a
-    /// stray patch one frame saw is not kept as surface.
+    /// stray patch one frame saw is not kept as surface. With `merge_by_column` the minimum is
+    /// lower where the neighbourhood was not seen often either: surface seen once, by a scanner
+    /// held still at the start or at the rim of the scan, is output until it is known better.
     pub min_observations: u32,
+}
+
+impl SurfaceFilter {
+    /// The rules that average the frames of one surface into one layer, for dense depth whose
+    /// poses come from aligning it (Hybrid HD with Feature or Color tracking). Measured on
+    /// handheld recordings of 2026-12-26 (`docs/reports/2026-12-26-hybrid-quality.md`): single
+    /// frames scatter by 0.2-0.25 mm and agree with each other to 0.1 mm, but the plain voxel
+    /// merge spread the finished cloud by 0.4-0.5 mm, because it keeps every observation more
+    /// than a voxel off the surface as a point of its own.
+    pub fn one_layer(self) -> Self {
+        Self { merge_along_normal_mm: 2.0, merge_by_column: true, column_dominance: 5.0, fill_weight: 0.1, min_observations: 3, ..self }
+    }
 }
 
 impl Default for SurfaceFilter {
@@ -69,6 +99,9 @@ impl Default for SurfaceFilter {
             coarse_voxels: 4,
             min_view_spread_mm: 0.0,
             merge_along_normal_mm: 0.0,
+            merge_by_column: false,
+            column_dominance: 0.0,
+            fill_weight: 1.0,
             min_observations: 0,
         }
     }
@@ -93,6 +126,8 @@ pub struct View {
 struct Info {
     /// Sum of |cos| of the angle between surface normal and viewing ray over all observations.
     view_weight: f32,
+    /// Sum of the observations' weights: their number, unless some came as fill.
+    weight: f32,
     /// Sum of the (sign-aligned) observed unit normals.
     normal_sum: Vec3,
     misses: u32,
@@ -159,6 +194,11 @@ impl ViewSpread {
 #[derive(Debug, Clone)]
 struct Coarse {
     members: Vec<u32>,
+    /// Most observations any member ever had.
+    most: u32,
+    /// The largest weight any member ever had, and that member's index (with
+    /// [`SurfaceFilter::column_dominance`]).
+    heaviest: (f32, u32),
     confidence: f32,
     /// Indices of the 3 x 3 x 3 cells around this one (itself in the middle) in x, y, z order,
     /// [`NO_CELL`] where nothing was ever stored. Kept as links so that [`SurfaceModel::refresh`]
@@ -170,6 +210,8 @@ struct Coarse {
     listed: bool,
     /// The neighbourhood had [`SurfaceFilter::min_support`] when it was last evaluated.
     supported: bool,
+    /// Observations a member needed to be output when it was last evaluated.
+    needed: u32,
 }
 
 const NO_CELL: u32 = u32::MAX;
@@ -213,6 +255,23 @@ pub struct SurfaceModel {
 }
 
 const CARVE_BLOCK: usize = 256;
+
+/// Observations whose surfels are looked up together ([`SurfaceModel::insert_frame`]). A frame
+/// inserted in pieces of a multiple of this gives the same model as one inserted whole.
+pub(crate) const LOOKUP_BLOCK: usize = 4096;
+
+/// How far across the surface a better observed surfel hides a stray one, in voxels
+/// ([`SurfaceFilter::column_dominance`]).
+const DOMINANCE_ACROSS_VOXELS: f32 = 2.0;
+
+/// How much sooner a surfel made of fill alone gives way ([`SurfaceFilter::fill_weight`]).
+const FILL_DOMINANCE: f32 = 0.6;
+/// How many times the observations of other surface it needs to be shown at all, once the
+/// neighbourhood has been seen that often.
+const FILL_OBSERVATIONS: u32 = 3;
+
+/// A voxel and the six that share a face with it.
+const CROSS: [[i32; 3]; 7] = [[0, 0, 0], [1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]];
 
 impl SurfaceModel {
     pub fn new(voxel_mm: f32, filter: SurfaceFilter) -> Self {
@@ -325,7 +384,7 @@ impl SurfaceModel {
                 }
             }
         }
-        self.coarse.push(Coarse { members: Vec::new(), confidence: 0.0, around, dirty: false, listed: false, supported: false });
+        self.coarse.push(Coarse { members: Vec::new(), most: 0, heaviest: (0.0, 0), confidence: 0.0, around, dirty: false, listed: false, supported: false, needed: 0 });
         cell
     }
 
@@ -372,20 +431,28 @@ impl SurfaceModel {
     /// viewpoint feeds the surfel's own spread ([`SurfaceFilter::min_view_spread_mm`]); `None`
     /// behaves exactly like [`insert`](Self::insert) (dense depth sources do not need the rule).
     pub fn insert_observed(&mut self, position: Vec3, normal: Vec3, view_cos: f32, view: Option<View>) -> Option<usize> {
+        self.insert_weighted(position, normal, view_cos, view, 1.0)
+    }
+
+    fn insert_weighted(&mut self, position: Vec3, normal: Vec3, view_cos: f32, view: Option<View>, weight: f32) -> Option<usize> {
         let key = self.key(position);
-        let mut best: Option<(f32, u32)> = None;
-        for i in self.cells.around(key).into_iter().flatten() {
-            let d = self.surfels[i as usize].position.distance_squared(position);
-            if best.is_none_or(|(bd, _)| d < bd) {
-                best = Some((d, i));
+        let column = if self.filter.merge_by_column { self.merge_along_normal(position, normal) } else { None };
+        let target = column.or_else(|| {
+            let mut best: Option<(f32, u32)> = None;
+            for i in self.cells.around(key).into_iter().flatten() {
+                let d = self.surfels[i as usize].position.distance_squared(position);
+                if best.is_none_or(|(bd, _)| d < bd) {
+                    best = Some((d, i));
+                }
             }
-        }
-        let target = match best {
-            Some((d, i)) if d <= self.voxel_mm * self.voxel_mm => Some(i),
-            _ => self.merge_along_normal(position, normal).or_else(|| self.cells.get(key)),
-        };
+            match best {
+                Some((d, i)) if d <= self.voxel_mm * self.voxel_mm => Some(i),
+                _ if self.filter.merge_by_column => self.cells.get(key),
+                _ => self.merge_along_normal(position, normal).or_else(|| self.cells.get(key)),
+            }
+        });
         if let Some(i) = target {
-            self.merge(i as usize, position, normal, view_cos, view);
+            self.merge(i as usize, position, normal, view_cos, view, weight);
             return None;
         }
         let i = self.surfels.len();
@@ -404,6 +471,7 @@ impl SurfaceModel {
         self.surfels.push(Surfel { position, normal, count: 1 });
         self.info.push(Info {
             view_weight: view_cos,
+            weight,
             normal_sum: normal,
             misses: 0,
             confidence: 0.0,
@@ -429,6 +497,48 @@ impl SurfaceModel {
         Some(i)
     }
 
+    /// Adds one frame's observations (position, normal, `view_cos` as for
+    /// [`insert`](Self::insert)). Returns the number of new surfels. With
+    /// [`SurfaceFilter::merge_by_column`] the surfel each one joins is looked up in parallel, in
+    /// the model as it was before the block of [`LOOKUP_BLOCK`]; otherwise this is [`insert_observed`](Self::insert_observed)
+    /// one after the other.
+    pub fn insert_frame(&mut self, points: &[(Vec3, Vec3, f32)], view: Option<View>) -> usize {
+        self.insert_all(points, view, 1.0)
+    }
+
+    /// [`insert_frame`](Self::insert_frame) for the frame's fill: surface it measured less well
+    /// than the rest ([`SurfaceFilter::fill_weight`]). It closes what nothing else measured and
+    /// hardly moves what something else did.
+    pub fn insert_fill(&mut self, points: &[(Vec3, Vec3, f32)], view: Option<View>) -> usize {
+        self.insert_all(points, view, if self.filter.merge_by_column { self.filter.fill_weight } else { 1.0 })
+    }
+
+    fn insert_all(&mut self, points: &[(Vec3, Vec3, f32)], view: Option<View>, weight: f32) -> usize {
+        let before = self.surfels.len();
+        if !self.filter.merge_by_column {
+            for &(position, normal, view_cos) in points {
+                self.insert_weighted(position, normal, view_cos, view, weight);
+            }
+            return self.surfels.len() - before;
+        }
+        for block in points.chunks(LOOKUP_BLOCK) {
+            let this = &*self;
+            let targets: Vec<Option<u32>> = on_carve_threads(|| {
+                block.par_iter().with_min_len(256).map(|&(position, normal, _)| this.merge_along_normal(position, normal)).collect()
+            });
+            for (&(position, normal, view_cos), target) in block.iter().zip(targets) {
+                match target {
+                    // One absorbed by another surfel since the lookup is looked up again.
+                    Some(i) if !self.info[i as usize].carved => self.merge(i as usize, position, normal, view_cos, view, weight),
+                    _ => {
+                        self.insert_weighted(position, normal, view_cos, view, weight);
+                    }
+                }
+            }
+        }
+        self.surfels.len() - before
+    }
+
     /// The surfel an observation belongs to under [`SurfaceFilter::merge_along_normal_mm`]: one
     /// facing the same way (normals within 60 degrees), at most the merge distance from the
     /// observation along its own normal and at most one voxel across it; the closest by
@@ -446,7 +556,7 @@ impl SurfaceModel {
         }
         let steps = (reach / self.voxel_mm).ceil() as i32;
         let across_max = self.voxel_mm * self.voxel_mm;
-        let along_scale = self.voxel_mm / reach;
+        let along_scale = if self.filter.merge_by_column { 0.0 } else { self.voxel_mm / reach };
         let mut best: Option<(f32, u32)> = None;
         let consider = |i: u32, best: &mut Option<(f32, u32)>| {
             let s = &self.surfels[i as usize];
@@ -467,7 +577,6 @@ impl SurfaceModel {
                 *best = Some((score, i));
             }
         };
-        const CROSS: [[i32; 3]; 7] = [[0, 0, 0], [1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]];
         for k in -steps..=steps {
             let key = self.key(position + n * (k as f32 * self.voxel_mm));
             if k == 0 {
@@ -486,20 +595,146 @@ impl SurfaceModel {
         best.map(|(_, i)| i)
     }
 
-    fn merge(&mut self, i: usize, position: Vec3, normal: Vec3, view_cos: f32, view: Option<View>) {
-        let s = &mut self.surfels[i];
+    /// Whether surfel `i` was seen (nearly) only as a frame's fill.
+    fn only_fill(&self, i: usize) -> bool {
+        self.info[i].weight < 0.5 * self.surfels[i].count as f32
+    }
+
+    /// Whether another surfel in the column of surfel `i` has more than `times` its weight
+    /// ([`SurfaceFilter::column_dominance`]). `heaviest`: weight and index of the best surfel in the
+    /// cells around it. Looked for along the surfel's own normal and, because a stray's normal is
+    /// unreliable, along that of the best one; there one that faces another way is left alone (the
+    /// wall below a rim), unless only fill made it.
+    fn dominated(&self, i: u32, times: f32, heaviest: (f32, u32)) -> bool {
+        let s = &self.surfels[i as usize];
+        let only_fill = self.only_fill(i as usize);
+        let times = if only_fill { times * FILL_DOMINANCE } else { times };
+        if self.info[i as usize].weight * times >= heaviest.0 {
+            return false;
+        }
+        // At most two coarse cells away: a change farther off would not evaluate this surfel again.
+        let near = (2 * self.filter.coarse_voxels.max(1) - 1) as f32 * self.voxel_mm;
+        let (reach, needed) = (self.filter.merge_along_normal_mm.min(near), self.info[i as usize].weight * times);
+        let across = DOMINANCE_ACROSS_VOXELS * self.voxel_mm;
+        let better = |j: u32| {
+            let o = &self.surfels[j as usize];
+            if j == i || self.info[j as usize].weight <= needed || self.info[j as usize].carved || o.normal.dot(s.normal) < -0.2 {
+                return false;
+            }
+            // Along the better one's normal: a stray's own normal is unreliable.
+            let d = s.position - o.position;
+            let along = d.dot(o.normal);
+            along.abs() <= reach && d.length_squared() - along * along <= across * across
+        };
+        let steps = (reach / self.voxel_mm).ceil() as i32;
+        let along = |n: Vec3| {
+            (0..=2 * steps).any(|k| {
+                // 0, 1, -1, 2, -2, ...: the better surfel is mostly close by.
+                let k = if k % 2 == 0 { -(k / 2) } else { k / 2 + 1 };
+                let [x, y, z] = self.key(s.position + n * (k as f32 * self.voxel_mm));
+                CROSS.iter().any(|[dx, dy, dz]| self.cells.get([x + dx, y + dy, z + dz]).is_some_and(better))
+            })
+        };
+        let up = self.surfels[heaviest.1 as usize].normal;
+        let agree = up.dot(s.normal);
+        // (Nearly the same line is not walked twice.)
+        (agree < 0.98 && (agree > 0.5 || only_fill) && along(up)) || along(s.normal)
+    }
+
+    fn merge(&mut self, i: usize, position: Vec3, normal: Vec3, view_cos: f32, view: Option<View>, weight: f32) {
+        let (s, info) = (&mut self.surfels[i], &mut self.info[i]);
         s.count += 1;
-        let w = 1.0 / s.count as f32;
+        info.weight += weight;
+        let w = weight / info.weight;
         s.position += (position - s.position) * w;
         let n = if normal.dot(s.normal) < 0.0 { -normal } else { normal };
         s.normal = (s.normal + (n - s.normal) * w).normalize_or(s.normal);
-        let info = &mut self.info[i];
         info.view_weight += view_cos;
         info.normal_sum += n;
         if let (Some(views), Some(view)) = (self.views.as_mut(), view) {
             views[i].note(view);
         }
         self.update_confidence(i);
+        if self.filter.merge_by_column {
+            self.settle(i);
+        }
+    }
+
+    /// Files surfel `i` under the voxel its mean has moved to. With
+    /// [`SurfaceFilter::merge_by_column`] the mean travels up to the merge distance: filed under
+    /// the voxel of its first observation it would not be found where it is. Two surfels that meet
+    /// in one voxel and face the same way have measured the same spot: the one of less weight is
+    /// absorbed by the other.
+    fn settle(&mut self, i: usize) {
+        let key = self.key(self.surfels[i].position);
+        let old = self.info[i].key;
+        if key == old {
+            return;
+        }
+        if let Some(j) = self.cells.get(key) {
+            let j = j as usize;
+            if self.surfels[j].normal.dot(self.surfels[i].normal) < 0.5 {
+                return;
+            }
+            let (from, into) = if self.info[j].weight > self.info[i].weight { (i, j) } else { (j, i) };
+            self.absorb(from, into);
+            if into == j {
+                return;
+            }
+        }
+        if self.cells.get(old) == Some(i as u32) {
+            self.cells.remove(old);
+        }
+        self.cells.insert(key, i as u32);
+        self.info[i].key = key;
+        let coarse = self.coarse_key(key);
+        if coarse == self.coarse_key(old) {
+            return;
+        }
+        let (lo, hi) = &mut self.carve_blocks[i / CARVE_BLOCK];
+        for a in 0..3 {
+            lo[a] = lo[a].min(coarse[a]);
+            hi[a] = hi[a].max(coarse[a]);
+        }
+        let (from, to) = (self.info[i].cell, self.coarse_cell(coarse));
+        let confidence = self.info[i].confidence;
+        let cell = &mut self.coarse[from as usize];
+        cell.confidence -= confidence;
+        cell.members.retain(|&m| m != i as u32);
+        let cell = &mut self.coarse[to as usize];
+        cell.confidence += confidence;
+        cell.members.push(i as u32);
+        cell.most = cell.most.max(self.surfels[i].count);
+        if self.info[i].weight > cell.heaviest.0 {
+            cell.heaviest = (self.info[i].weight, i as u32);
+        }
+        self.info[i].cell = to;
+        self.mark_dirty(from);
+        self.mark_dirty(to);
+    }
+
+    /// Adds the observations of surfel `from` to `into` and removes `from` like a carved one.
+    fn absorb(&mut self, from: usize, into: usize) {
+        let (a, b) = (self.surfels[from], self.surfels[into]);
+        let weight = self.info[from].weight + self.info[into].weight;
+        let w = self.info[from].weight / weight;
+        let s = &mut self.surfels[into];
+        s.count = a.count + b.count;
+        s.position += (a.position - b.position) * w;
+        s.normal = (b.normal + (a.normal - b.normal) * w).normalize_or(b.normal);
+        let (view_weight, normal_sum, misses) = (self.info[from].view_weight, self.info[from].normal_sum, self.info[from].misses);
+        let info = &mut self.info[into];
+        info.weight = weight;
+        info.view_weight += view_weight;
+        info.normal_sum += normal_sum;
+        info.misses += misses;
+        self.info[from].carved = true;
+        let key = self.info[from].key;
+        if self.cells.get(key) == Some(from as u32) {
+            self.cells.remove(key);
+        }
+        self.update_confidence(from);
+        self.update_confidence(into);
     }
 
     /// Observations weighted by viewing angle, times normal agreement (1 when all observations
@@ -519,7 +754,13 @@ impl SurfaceModel {
         let delta = c - info.confidence;
         info.confidence = c;
         let cell = info.cell;
-        self.coarse[cell as usize].confidence += delta;
+        let count = self.surfels[i].count;
+        let coarse = &mut self.coarse[cell as usize];
+        coarse.confidence += delta;
+        coarse.most = coarse.most.max(count);
+        if info.weight > coarse.heaviest.0 {
+            coarse.heaviest = (info.weight, i as u32);
+        }
         self.mark_dirty(cell);
     }
 
@@ -602,51 +843,38 @@ impl SurfaceModel {
                 }
             }
         }
-        self.dirty.clear();
-        let min_spread = self.filter.min_view_spread_mm;
-        let min_observations = self.filter.min_observations;
-        let mut withdrawn = false;
-        for c in region {
-            let mut support = 0.0;
-            for n in self.coarse[c as usize].around {
-                if n != NO_CELL {
-                    support += self.coarse[n as usize].confidence;
+        if self.filter.merge_by_column && self.filter.column_dominance > 0.0 {
+            // Who is dominated depends on surfels up to two cells away.
+            for k in 0..region.len() {
+                for n in self.coarse[region[k] as usize].around {
+                    if n != NO_CELL && !std::mem::replace(&mut self.coarse[n as usize].listed, true) {
+                        region.push(n);
+                    }
                 }
             }
+        }
+        self.dirty.clear();
+        // Working out who is output only reads the model, so it runs in parallel; the changes are
+        // then made one by one in the order of the cells.
+        let this = &*self;
+        let evaluated: Vec<(bool, u32, Vec<(u32, bool)>)> =
+            on_carve_threads(|| region.par_iter().with_min_len(64).map(|&c| this.evaluate(c)).collect());
+        let mut withdrawn = false;
+        for (c, (supported, needed, changes)) in region.into_iter().zip(evaluated) {
             let cell = &mut self.coarse[c as usize];
             cell.listed = false;
-            let supported = support >= self.filter.min_support;
-            let changed = std::mem::take(&mut cell.dirty) | (cell.supported != supported);
+            cell.dirty = false;
             cell.supported = supported;
-            // Nothing about the members changed, and the support still says the same: neither can
-            // their visibility.
-            if !changed {
-                continue;
-            }
-            for &i in &cell.members {
+            cell.needed = needed;
+            for (i, show) in changes {
                 let info = &mut self.info[i as usize];
-                // The spread is the surfel's own (real surface next to a sheet does not vouch
-                // for it); support stays a neighbourhood matter as before.
-                let spread_ok = min_spread <= 0.0
-                    || self.views.as_ref().is_some_and(|views| views[i as usize].spread_mm() >= min_spread);
-                // With the observation minimum (dense marker-placed depth) a surfel also needs
-                // neighbours: many frames repeat the same stray pixel, so confidence alone does
-                // not make an isolated surfel surface.
-                let (observed_ok, alone_ok) = if min_observations > 1 {
-                    (self.surfels[i as usize].count >= min_observations, false)
-                } else {
-                    (true, info.confidence >= self.filter.min_confidence)
-                };
-                let show = !info.carved
-                    && (!self.filter.enabled || (spread_ok && observed_ok && (alone_ok || supported)));
-                if show && !info.visible {
-                    info.visible = true;
+                info.visible = show;
+                if show {
                     self.visible += 1;
                     if !info.reported {
                         self.unreported.push(i);
                     }
-                } else if !show && info.visible {
-                    info.visible = false;
+                } else {
                     self.visible -= 1;
                     // Stays `reported`: the consumer still holds it until it takes a full copy, so
                     // should it come back it must not be handed out twice.
@@ -660,6 +888,57 @@ impl SurfaceModel {
         if withdrawn {
             self.revision += 1;
         }
+    }
+
+    /// What a refresh finds for coarse cell `c`: whether its neighbourhood has the support, the
+    /// observations a member needs, and the members whose visibility changes (with the new one).
+    fn evaluate(&self, c: u32) -> (bool, u32, Vec<(u32, bool)>) {
+        let f = &self.filter;
+        let cell = &self.coarse[c as usize];
+        let (mut support, mut most, mut heaviest) = (0.0, 0, (0.0f32, 0));
+        for n in cell.around {
+            if n != NO_CELL {
+                support += self.coarse[n as usize].confidence;
+                most = most.max(self.coarse[n as usize].most);
+                if self.coarse[n as usize].heaviest.0 > heaviest.0 {
+                    heaviest = self.coarse[n as usize].heaviest;
+                }
+            }
+        }
+        let supported = support >= f.min_support;
+        // Merging by column the minimum follows what the neighbourhood has: surface seen once
+        // (a scanner held still at the start, the rim of the scan) is shown until its surroundings
+        // are known better.
+        let needed = if f.merge_by_column { f.min_observations.min(1 + most / 4) } else { f.min_observations };
+        let fill_needed = if f.merge_by_column { (FILL_OBSERVATIONS * f.min_observations).min(1 + most / 4) } else { needed };
+        let dominance = if f.merge_by_column { f.column_dominance } else { 0.0 };
+        // Nothing about the members changed, and the neighbourhood still says the same: neither
+        // can their visibility. (A better surfel in the column may lie in a neighbouring cell.)
+        if !cell.dirty && cell.supported == supported && cell.needed == needed && dominance <= 0.0 {
+            return (supported, needed, Vec::new());
+        }
+        let mut changes = Vec::new();
+        for &i in &cell.members {
+            let (info, count) = (&self.info[i as usize], self.surfels[i as usize].count);
+            // With the observation minimum (dense marker-placed depth) a surfel also needs
+            // neighbours: many frames repeat the same stray pixel, so confidence alone does
+            // not make an isolated surfel surface.
+            let needed = if self.only_fill(i as usize) { fill_needed } else { needed };
+            let (observed_ok, alone_ok) =
+                if f.min_observations > 1 { (count >= needed, false) } else { (true, info.confidence >= f.min_confidence) };
+            // The spread is the surfel's own (real surface next to a sheet does not vouch
+            // for it); support stays a neighbourhood matter as before.
+            let spread_ok = || {
+                f.min_view_spread_mm <= 0.0
+                    || self.views.as_ref().is_some_and(|views| views[i as usize].spread_mm() >= f.min_view_spread_mm)
+            };
+            let dominated = || dominance > 0.0 && self.dominated(i, dominance, heaviest);
+            let show = !info.carved && (!f.enabled || (observed_ok && (alone_ok || supported) && spread_ok())) && !dominated();
+            if show != info.visible {
+                changes.push((i, show));
+            }
+        }
+        (supported, needed, changes)
     }
 
     /// The output surface (as of the last [`refresh`](Self::refresh)).
@@ -789,7 +1068,7 @@ mod tests {
                 info.normal_sum += n;
                 i
             } else {
-                let info = Info { view_weight: view_cos, normal_sum: n, misses: 0, confidence: 0.0, key, cell: 0, carved: false, visible: false, reported: false };
+                let info = Info { view_weight: view_cos, weight: 1.0, normal_sum: n, misses: 0, confidence: 0.0, key, cell: 0, carved: false, visible: false, reported: false };
                 self.surfels.push((Surfel { position: p, normal: n, count: 1 }, info));
                 self.cells.insert(key, self.surfels.len() - 1);
                 self.surfels.len() - 1
@@ -927,7 +1206,7 @@ mod tests {
         // 32 bytes per surfel, allocated only while the pose-spread rule is on (see the module
         // docs and result notes); dense depth models do not carry it at all.
         assert_eq!(std::mem::size_of::<ViewSpread>(), 32);
-        assert_eq!(std::mem::size_of::<Info>(), 44, "the dense-source per-surfel state");
+        assert_eq!(std::mem::size_of::<Info>(), 48, "the dense-source per-surfel state");
     }
 
     #[test]
@@ -1093,6 +1372,214 @@ mod tests {
         assert_eq!(merged.len(), 900, "one surfel per patch point");
         assert_eq!(layers(&merged), vec![1000], "one layer at the mean depth");
         assert!(merged.output_surfels().iter().all(|s| s.count == 3));
+    }
+
+    /// Uniform numbers in 0..1 and, from them, normally distributed ones.
+    struct Noise(u32);
+
+    impl Noise {
+        fn uniform(&mut self) -> f32 {
+            self.0 = self.0.wrapping_mul(1664525).wrapping_add(1013904223);
+            (self.0 >> 8) as f32 / (1u32 << 24) as f32
+        }
+
+        fn normal(&mut self) -> f32 {
+            (-2.0 * self.uniform().max(1e-7).ln()).sqrt() * (std::f32::consts::TAU * self.uniform()).cos()
+        }
+    }
+
+    /// One frame of the surface `y = height(x)` (facing -Y), 24 x 24 mm: pixels 0.4 mm apart in a
+    /// random raster position, 0.22 mm noise per pixel, the whole frame 0.1 mm off, normals 10
+    /// degrees off, one pixel in 25 a stray up to 1.8 mm away (what lies farther off is left to
+    /// free-space carving).
+    fn noisy_frame(noise: &mut Noise, height: impl Fn(f32) -> f32) -> Vec<(Vec3, Vec3, f32)> {
+        let (ox, oz, off) = (noise.uniform() * 0.4, noise.uniform() * 0.4, noise.normal() * 0.1);
+        let mut out = Vec::new();
+        for i in 0..60 {
+            for j in 0..60 {
+                let (x, z) = (i as f32 * 0.4 + ox, j as f32 * 0.4 + oz);
+                let stray = if noise.uniform() < 0.04 { (noise.uniform() - 0.5) * 3.6 } else { 0.0 };
+                let y = height(x) + off + noise.normal() * 0.22 + stray;
+                let n = Vec3::new(noise.normal() * 0.17, -1.0, noise.normal() * 0.17).normalize();
+                out.push((Vec3::new(x, 100.0 + y, z), n, 1.0));
+            }
+        }
+        out
+    }
+
+    /// Spread of the output around `y = 100 + height(x)`, away from the border: (rms, share more
+    /// than 0.5 mm off).
+    fn spread(m: &SurfaceModel, height: impl Fn(f32) -> f32) -> (f32, f32) {
+        let inner = |p: &Vec3| (2.0..22.0).contains(&p.x) && (2.0..22.0).contains(&p.z);
+        let d: Vec<f32> = m.output_surfels().iter().map(|s| s.position).filter(inner).map(|p| p.y - 100.0 - height(p.x)).collect();
+        ((d.iter().map(|v| v * v).sum::<f32>() / d.len() as f32).sqrt(), d.iter().filter(|v| v.abs() > 0.5).count() as f32 / d.len() as f32)
+    }
+
+    /// Everything the model keeps up to date step by step agrees with working it out afresh.
+    fn assert_consistent(m: &mut SurfaceModel) {
+        m.refresh();
+        let shown: Vec<bool> = m.info.iter().map(|i| i.visible).collect();
+        let mut members = vec![0; m.surfels.len()];
+        for (c, cell) in m.coarse.iter().enumerate() {
+            let sum: f32 = cell.members.iter().map(|&i| m.info[i as usize].confidence).sum();
+            assert!((sum - cell.confidence).abs() < 0.01 * sum.max(1.0), "cell {c}: {} for {sum}", cell.confidence);
+            for &i in &cell.members {
+                members[i as usize] += 1;
+                assert_eq!(m.info[i as usize].cell, c as u32);
+            }
+        }
+        assert!(members.iter().all(|&n| n == 1), "every surfel is in one coarse cell");
+        for (i, info) in m.info.iter().enumerate().filter(|(_, info)| !info.carved) {
+            assert_eq!(m.cells.get(info.key), Some(i as u32), "found where it is filed");
+            assert_eq!(m.coarse_index[&m.coarse_key(info.key)], info.cell);
+            let (lo, hi) = m.carve_blocks[i / CARVE_BLOCK];
+            let k = m.coarse_key(info.key);
+            assert!((0..3).all(|a| lo[a] <= k[a] && k[a] <= hi[a]), "inside its carve block");
+        }
+        assert_eq!(m.visible, shown.iter().filter(|&&v| v).count());
+        m.mark_all_dirty();
+        m.refresh();
+        assert_eq!(shown, m.info.iter().map(|i| i.visible).collect::<Vec<_>>(), "a full evaluation shows the same surfels");
+    }
+
+    #[test]
+    fn one_layer_fusion_averages_noisy_frames_of_a_surface_that_the_voxel_merge_stacks() {
+        let flat = |_: f32| 0.0;
+        let mut plain = SurfaceModel::new(0.3, SurfaceFilter::default());
+        let mut layer = SurfaceModel::new(0.3, SurfaceFilter::default().one_layer());
+        let mut noise = Noise(5);
+        for _ in 0..60 {
+            let frame = noisy_frame(&mut noise, flat);
+            plain.insert_frame(&frame, None);
+            layer.insert_frame(&frame, None);
+            plain.refresh();
+            layer.refresh();
+        }
+        let (stacked, averaged) = (spread(&plain, flat), spread(&layer, flat));
+        assert!(stacked.0 > 0.4, "the voxel merge keeps the scatter and the strays: {stacked:?}");
+        assert!(averaged.0 < 0.1 && averaged.1 < 0.005, "one layer at the mean: {averaged:?}");
+        // No holes: every square millimetre of the surface has a point.
+        let mut seen = vec![false; 400];
+        for s in layer.output_surfels() {
+            let (x, z) = (s.position.x - 2.0, s.position.z - 2.0);
+            if (0.0..20.0).contains(&x) && (0.0..20.0).contains(&z) {
+                seen[x as usize * 20 + z as usize] = true;
+            }
+        }
+        assert!(seen.iter().all(|&s| s));
+        assert_consistent(&mut layer);
+    }
+
+    #[test]
+    fn one_layer_fusion_keeps_a_step_and_both_sides_of_a_thin_wall() {
+        // A 1 mm step, less than the merge distance: each level keeps its height.
+        let step = |x: f32| if x < 12.0 { 0.0 } else { 1.0 };
+        let mut m = SurfaceModel::new(0.3, SurfaceFilter::default().one_layer());
+        let mut noise = Noise(9);
+        for _ in 0..60 {
+            m.insert_frame(&noisy_frame(&mut noise, step), None);
+        }
+        m.refresh();
+        let near: Vec<Surfel> = m.output_surfels().into_iter().filter(|s| (s.position.x - 12.0).abs() < 6.0).collect();
+        for (side, level) in [(-1.0, 100.0), (1.0, 101.0)] {
+            // From one millimetre beside the edge on.
+            let d: Vec<f32> =
+                near.iter().filter(|s| (s.position.x - 12.0) * side > 1.0).map(|s| s.position.y - level).collect();
+            let mean = d.iter().sum::<f32>() / d.len() as f32;
+            assert!(d.len() > 100 && mean.abs() < 0.08, "level {level}: {mean} from {}", d.len());
+        }
+        // The other side of a wall 1 mm thick, seen in fewer frames, faces the other way and stays.
+        let mut wall = SurfaceModel::new(0.3, SurfaceFilter::default().one_layer());
+        for k in 0..60 {
+            wall.insert_frame(&noisy_frame(&mut noise, |_| 0.0), None);
+            if k % 10 == 0 {
+                let back: Vec<_> = noisy_frame(&mut noise, |_| 1.0).into_iter().map(|(p, n, c)| (p, -n, c)).collect();
+                wall.insert_frame(&back, None);
+            }
+        }
+        wall.refresh();
+        let back = wall.output_surfels().iter().filter(|s| s.normal.y > 0.5 && (s.position.y - 101.0).abs() < 0.4).count();
+        assert!(back > 2000, "{back} points of the back");
+        assert_consistent(&mut wall);
+    }
+
+    #[test]
+    fn one_layer_fusion_shows_surface_seen_once_and_drops_strays_once_it_is_known_better() {
+        let mut m = SurfaceModel::new(0.3, SurfaceFilter::default().one_layer());
+        let mut noise = Noise(3);
+        m.insert_frame(&noisy_frame(&mut noise, |_| 0.0), None);
+        m.refresh();
+        assert!(m.len() > 2500, "a scanner held still at the start shows what it sees: {}", m.len());
+        for _ in 0..30 {
+            m.insert_frame(&noisy_frame(&mut noise, |_| 0.0), None);
+            m.refresh();
+        }
+        let off = m.output_surfels().iter().filter(|s| (s.position.y - 100.0).abs() > 0.6).count();
+        assert!(off < m.len() / 100, "{off} strays of {}", m.len());
+        assert_consistent(&mut m);
+    }
+
+    #[test]
+    fn a_frames_fill_closes_gaps_and_hardly_moves_what_was_measured_well() {
+        let flat = |_: f32| 0.0;
+        // The fill lies 0.4 mm behind the surface and scatters twice as much (its strays within the
+        // merge distance; what lies farther off is left to free-space carving).
+        let coarse = |noise: &mut Noise| -> Vec<(Vec3, Vec3, f32)> {
+            noisy_frame(noise, flat).into_iter().map(|(p, n, c)| (Vec3::new(p.x, 100.4 + ((p.y - 100.0) * 2.0).clamp(-1.4, 1.4), p.z), n, c)).collect()
+        };
+        let model = || SurfaceModel::new(0.3, SurfaceFilter::default().one_layer());
+        let (mut without, mut with, mut equal) = (model(), model(), model());
+        let mut noise = Noise(17);
+        for _ in 0..60 {
+            // Measured well everywhere but in a strip.
+            let good: Vec<_> = noisy_frame(&mut noise, flat).into_iter().filter(|(p, ..)| !(9.0..15.0).contains(&p.x)).collect();
+            let fill = coarse(&mut noise);
+            for m in [&mut without, &mut with, &mut equal] {
+                m.insert_frame(&good, None);
+            }
+            with.insert_fill(&fill, None);
+            equal.insert_frame(&fill, None);
+        }
+        let rms = |m: &mut SurfaceModel, x: std::ops::Range<f32>| {
+            m.refresh();
+            let d: Vec<f32> = m.output_surfels().iter().map(|s| s.position).filter(|p| x.contains(&p.x) && (2.0..22.0).contains(&p.z)).map(|p| p.y - 100.0).collect();
+            (d.len(), (d.iter().map(|v| v * v).sum::<f32>() / d.len().max(1) as f32).sqrt())
+        };
+        let (alone, filled, mixed) = (rms(&mut without, 2.0..8.0), rms(&mut with, 2.0..8.0), rms(&mut equal, 2.0..8.0));
+        assert!(filled.1 < alone.1 + 0.05, "beside the gap: {filled:?}, without fill {alone:?}");
+        assert!(mixed.1 > 0.15, "with the same weight the fill pulls it off: {mixed:?}");
+        assert_eq!(rms(&mut without, 10.0..14.0).0, 0, "nothing measured there");
+        let gap = rms(&mut with, 10.0..14.0);
+        assert!(gap.0 > 500, "the fill closes the gap: {gap:?}");
+        println!("beside the gap: alone {alone:?}, with fill {filled:?}, fill of full weight {mixed:?}; in the gap {gap:?}");
+        assert_consistent(&mut with);
+    }
+
+    #[test]
+    fn one_layer_fusion_gives_the_same_model_in_pieces_of_whole_lookup_blocks_and_through_carving() {
+        let filter = SurfaceFilter::default().one_layer();
+        let (mut whole, mut pieces) = (SurfaceModel::new(0.3, filter.clone()), SurfaceModel::new(0.3, filter));
+        let mut noise = Noise(21);
+        for k in 0..12 {
+            // Four frames at once: more points than one lookup block.
+            let frame: Vec<_> = (0..4).flat_map(|_| noisy_frame(&mut noise, |x| 0.02 * (x - 12.0).powi(2))).collect();
+            assert!(frame.len() > 3 * LOOKUP_BLOCK);
+            whole.insert_frame(&frame, None);
+            for piece in frame.chunks(2 * LOOKUP_BLOCK) {
+                pieces.insert_frame(piece, None);
+            }
+            if k % 3 == 2 {
+                let seen = |p: Vec3| (p.x - 6.0).abs() < 2.0 && p.y > 100.3;
+                let (lo, hi) = (Vec3::new(0.0, 95.0, 0.0), Vec3::new(24.0, 105.0, 24.0));
+                assert_eq!(whole.carve_within(lo, hi, seen), pieces.carve_within(lo, hi, seen));
+            }
+            whole.refresh();
+            pieces.refresh();
+        }
+        let points = |m: &SurfaceModel| m.points().iter().map(|p| p.position.map(f32::to_bits)).collect::<Vec<_>>();
+        assert!(whole.len() > 2500);
+        assert_eq!(points(&whole), points(&pieces));
+        assert_consistent(&mut whole);
     }
 
     #[test]
