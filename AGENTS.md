@@ -1219,3 +1219,17 @@ scan, save, exact replay); plug/unplug, a moving-scanner scan and the review fin
   `swap_in` now skips it (rule a: nothing is deleted unless certain). Test failed first, then the
   fix; scancraft-io 120, driver 289, app 1004+1 passed, Windows cross-check exit 0. Report:
   `docs/reports/2026-12-26-save-memory.md` "Follow-up review finding".
+- 2026-12-26 (agent pool, branch `agent/j-20261226-113236-2cf8`, run 3) — **Save recovery
+  simplified** (report `docs/reports/2026-12-26-save-memory.md` rewritten): the third review's 14
+  findings are answered by one rule instead of more states — a save that cannot finish goes back
+  at once, so an unfinished swap exists only after a crash or power loss. Record format 2: swap
+  file by file (old file into the save folder's `old/` first, project file last), any error while
+  running puts everything back and says the disk is unchanged, an open or save then finishes
+  (every staged file whole) or puts back (every old file there), finishing preferred, and what
+  fits neither is moved aside as `unfinished-save-<date>-<n>/` with one sentence — never a block.
+  One record at a time (supersedes, carried removals, record order gone); raw recordings: a failed
+  copy removes its partial, an existing destination is judged (same recording → the longer stays;
+  other content → a free name the capture record points at) instead of refusing. `save.rs` 2366 →
+  1535 lines (tests moved to `fsutil/save/tests.rs`); kill/error/second-error matrices and all 14
+  findings pinned by tests; io 122, driver 71 + revopoint 217, app 1009+1 passed, Windows
+  cross-check exit 0. No Windows run, no scanner.
