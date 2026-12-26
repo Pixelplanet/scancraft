@@ -14,7 +14,7 @@
 //! leak) and how often each basis was used.
 
 use std::collections::HashMap;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use glam::{Mat4, Quat, Vec3};
@@ -277,6 +277,8 @@ pub struct RunSpec {
     pub waits: bool,
     /// The user turns the mask on or off before this frame.
     pub mask_at: Option<(u64, bool)>,
+    /// The frames `a..b` are fed while the capture is paused (the user paused the scan).
+    pub pause: Option<(u64, u64)>,
 }
 
 /// Continue Pass in a simulated scan.
@@ -302,7 +304,7 @@ pub enum ContinueBasis {
 
 impl RunSpec {
     pub fn new(scene: &Arc<SimScene>, object: MockObject, choice: SceneChoice, lag: u64, dilate_px: u32) -> Self {
-        Self { scene: Arc::clone(scene), object, choice, lag, dilate_px, click_frame: 1, lost_frames: None, switch_at: None, switch_then: None, ai_off: false, no_erosion: false, continue_at: None, waits: false, mask_at: None }
+        Self { scene: Arc::clone(scene), object, choice, lag, dilate_px, click_frame: 1, lost_frames: None, switch_at: None, switch_then: None, ai_off: false, no_erosion: false, continue_at: None, waits: false, mask_at: None, pause: None }
     }
 }
 
@@ -434,6 +436,7 @@ pub fn run_full(spec: &RunSpec) -> Finished {
         not_recorded: Some("simulation".into()),
     });
     let rt = tokio::runtime::Runtime::new().unwrap();
+    let paused = Arc::new(AtomicBool::new(false));
     // One capture: the frames `from..to`, answered one by one. Returns the basis its updates reported.
     let capture_frames = |model_basis: Option<TrackBasis>, segment: usize, from: u64, to: u64| -> Option<TrackBasis> {
         let (frame_tx, frame_rx) = mpsc::channel(4);
@@ -444,7 +447,7 @@ pub fn run_full(spec: &RunSpec) -> Finished {
             worker_cfg.clone(),
             scene.config.clone(),
             Arc::clone(&tracker),
-            Arc::new(AtomicBool::new(false)),
+            Arc::clone(&paused),
             Arc::clone(&state),
             Some((Arc::clone(&capture), segment)),
             model_basis,
@@ -462,6 +465,13 @@ pub fn run_full(spec: &RunSpec) -> Finished {
                 for (at, choice) in spec.switch_at.into_iter().chain(spec.switch_then) {
                     if frame.frame_index == at {
                         state.set_scene_choice(choice);
+                    }
+                }
+                if let Some((a, b)) = spec.pause {
+                    if frame.frame_index == a {
+                        paused.store(true, Ordering::Relaxed);
+                    } else if frame.frame_index == b {
+                        paused.store(false, Ordering::Relaxed);
                     }
                 }
                 frame_tx.send(frame.clone()).await.unwrap();
@@ -807,6 +817,23 @@ mod tests {
         (spec.ai_off, spec.mask_at) = (true, Some((25, true)));
         let f = replays_exactly("waits-on", &spec);
         assert_eq!((f.capture.lock().unwrap().rows.len(), f.result.held, f.reported_basis), (40, 0, None), "{:?}", f.result);
+    }
+
+    #[test]
+    fn a_pause_empties_the_waiting_line_and_counts_what_it_dropped_as_paused() {
+        let config = ScanConfig { tracking: scancraft_driver::TrackingMode::Color, turntable_mode: TurntableMode::HandheldFreeform, ..ScanConfig::default() };
+        let scene = SimScene::new("turned by hand", config, turned_by_hand(), 60);
+        let mut spec = RunSpec::new(&scene, MockObject::Vase, SceneChoice::ObjectMoves, 5, 0);
+        spec.waits = true;
+        // Ten frames fed while paused. What still waited for the AI when the pause began is of
+        // another place by now: it is dropped with them and counted as paused, not tracked late.
+        spec.pause = Some((11, 21));
+        let f = run_full(&spec);
+        let log = f.capture.lock().unwrap();
+        let frames = &log.record.captures[0].frames;
+        println!("pause: {frames:?}, rows {:?}", log.rows.iter().map(|r| r.frame).collect::<Vec<_>>());
+        assert!(frames.paused > 10, "only the ten fed frames were counted, the line was not emptied: {frames:?}");
+        assert!(log.rows.iter().all(|row| row.frame < 11 || row.frame >= 21), "a paused frame was tracked");
     }
 
     fn orbit_scene() -> Arc<SimScene> {

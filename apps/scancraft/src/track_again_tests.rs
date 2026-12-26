@@ -3727,6 +3727,69 @@ fn track_again_follows_an_object_turned_by_hand() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A backend that answers with the simulator's truth and records the order the pictures are fed
+/// to the AI in (`LiveSession::note_device_frame`).
+struct WalkRecording {
+    inner: Arc<crate::live_ai_truth::TruthBackend>,
+    seen: Arc<Mutex<Vec<u64>>>,
+}
+
+impl crate::live_ai::LiveBackend for WalkRecording {
+    fn with_session(&self, op: &mut dyn FnMut(&mut dyn crate::live_ai::LiveSession, &crate::live_ai::LiveBackendMeta)) -> Result<(), String> {
+        struct W<'a> {
+            inner: &'a mut dyn crate::live_ai::LiveSession,
+            seen: &'a Mutex<Vec<u64>>,
+        }
+        impl crate::live_ai::LiveSession for W<'_> {
+            fn note_device_frame(&mut self, device_index: u64) {
+                self.seen.lock().unwrap().push(device_index);
+                self.inner.note_device_frame(device_index);
+            }
+            fn reset(&mut self) {
+                self.inner.reset();
+            }
+            fn add_prompt(&mut self, frame_index: u64, rgb: &scancraft_core::RgbImage, prompt: &scancraft_segment::FramePrompt) -> Result<scancraft_segment::FrameMask, String> {
+                self.inner.add_prompt(frame_index, rgb, prompt)
+            }
+            fn propagate(&mut self, frame_index: u64, rgb: &scancraft_core::RgbImage) -> Result<scancraft_segment::FrameMask, String> {
+                self.inner.propagate(frame_index, rgb)
+            }
+        }
+        let seen = &self.seen;
+        self.inner.with_session(&mut |session, meta| {
+            let mut w = W { inner: session, seen };
+            op(&mut w, meta);
+        })
+    }
+}
+
+#[test]
+fn track_again_walks_the_ai_forward_from_the_chosen_picture_then_back_to_the_first() {
+    let dir = temp_dir("again-walk");
+    let (app, id, scene) = hand_turned_pass(&dir, 12);
+    let pick = boxed(&scene, MockObject::Vase, 5);
+    let i = input(&app, id, Options { tracking: TrackingMode::Color, object: Some(pick), ..as_recorded(&app, id) });
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let ai = WalkRecording { inner: crate::live_ai_truth::TruthBackend::new(scene.clone(), 0), seen: Arc::clone(&seen) };
+    let pictures = crate::object_masks::Pictures::of(&i.log, &i.pass_dir).unwrap();
+    let mut times = Vec::new();
+    pictures.each(|p| {
+        times.push(p.ms);
+        true
+    })
+    .unwrap();
+    let n = times.len();
+    let chosen = times.iter().position(|ms| *ms == pick.picture_ms).expect("the chosen picture is in the recording");
+    assert!(chosen > 0 && chosen + 1 < n, "the case needs pictures on both sides of the chosen one");
+    crate::object_masks::follow(&pictures, &pick, &ai, &|_, _| true).unwrap();
+    // Forward from the chosen picture to the last, then back down to the first; the chosen picture
+    // is fed twice, re-prompted on the way back (the model looks back at lower numbers).
+    let mut expected: Vec<u64> = ((chosen + 1) as u64..=n as u64).collect();
+    expected.extend((1..=(chosen + 1) as u64).rev());
+    assert_eq!(*seen.lock().unwrap(), expected, "the AI was walked in another order");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn track_again_object_starts_where_the_ai_follows_it_without_a_gap() {
     let dir = temp_dir("again-object-start");
