@@ -413,6 +413,38 @@ fn bundle_message(passes: &str, report: &scancraft_io::bundle::BundleReport) -> 
     message
 }
 
+/// Joins two notices with the separator the open messages use.
+fn join_notice(a: Option<String>, b: Option<String>) -> Option<String> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(format!("{a} · {b}")),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
+}
+
+/// Recovers an interrupted save in `dir` (this app holds the project's lock): puts the old state
+/// back, or completes an interrupted first save, and removes only proven leftovers of a completed
+/// save — never a file that may be the last copy. Returns the sentence to tell the user, if any.
+fn recover_save(dir: &std::path::Path) -> Option<String> {
+    let recovery = scancraft_io::fsutil::recover_interrupted_save(dir);
+    let message = recovery.message();
+    if let Some(m) = &message {
+        log::info!("save recovery in {}: {m}", dir.display());
+    }
+    message
+}
+
+/// The refusal of a save while the record of the save before it is still in `dir`: saving over an
+/// unrecovered state could mix two saves, so the save waits until the record is cleared.
+fn save_record_refusal(dir: &std::path::Path, recovery: Option<String>) -> String {
+    format!(
+        "the record of the save before this one is still in {} and could not be cleared{}; nothing was deleted — save to another folder",
+        dir.display(),
+        recovery.as_deref().map(|m| format!(" ({m})")).unwrap_or_default()
+    )
+}
+
 /// Reads the project in `dir` and rebuilds its passes (runs in a job). The caller fills in the
 /// path shown and the store.
 fn read_opened(dir: &std::path::Path) -> Result<OpenedProject, String> {
@@ -2268,12 +2300,13 @@ impl ScanCraftApp {
                 self.spawn_job("Saving the bundle", move || {
                     let saved = (|| {
                         let flushed = input.wait_for_recordings(RECORDING_FLUSH);
-                        // A killed save's temporary files go (the working folder is this tab's own).
-                        let removed = scancraft_io::fsutil::remove_stale_save_tmp(&dir);
-                        if !removed.is_empty() {
-                            log::info!("removed {} temporary files of a killed save below {}", removed.len(), dir.display());
+                        // An interrupted save is recovered first (the working folder is this tab's
+                        // own); while its record is still there, the save refuses to start.
+                        let recovery = recover_save(&dir);
+                        if scancraft_io::fsutil::save_journal_path(&dir).exists() {
+                            return Err(save_record_refusal(&dir, recovery));
                         }
-                        let write_note = input.write(name.clone(), &dir, None)?;
+                        let write_note = join_notice(recovery, input.write(name.clone(), &dir, None)?);
                         if !flushed {
                             log::warn!("a raw recording was still being written while saving");
                         }
@@ -2442,6 +2475,13 @@ impl ScanCraftApp {
         self.spawn_job("Saving the project", move || {
             let saved = (|| {
                 let flushed = input.wait_for_recordings(RECORDING_FLUSH);
+                // An interrupted save is recovered first (the folder is locked by this tab or this
+                // job), before anything is copied in; while its record is still there, the save
+                // refuses to start.
+                let recovery = recover_save(&target);
+                if scancraft_io::fsutil::save_journal_path(&target).exists() {
+                    return Err(save_record_refusal(&target, recovery));
+                }
                 // From a bundle (or another folder): bring the files the app does not hold. First, so
                 // that a save that fails leaves nothing there that looks like another project.
                 // A folder tab keeps its old folder (it stays where it is), so recordings that
@@ -2479,12 +2519,7 @@ impl ScanCraftApp {
                     }
                     _ => (Vec::new(), None),
                 };
-                // A killed save's temporary files go (the folder is locked by this tab or this job).
-                let removed = scancraft_io::fsutil::remove_stale_save_tmp(&target);
-                if !removed.is_empty() {
-                    log::info!("removed {} temporary files of a killed save below {}", removed.len(), target.display());
-                }
-                let write_note = input.write(name.clone(), &target, old_dir.as_deref()).inspect_err(|_| workdir::remove_copies(&copied))?;
+                let write_note = join_notice(recovery, input.write(name.clone(), &target, old_dir.as_deref()).inspect_err(|_| workdir::remove_copies(&copied))?);
                 // Recorded before the project had a folder: moved in.
                 let staged = staging.as_deref().and_then(|st| staging_note(st, move_raw_files(st, &target)));
                 let mut note = join_notes([staged, note, write_note]);
@@ -2573,21 +2608,18 @@ impl ScanCraftApp {
                         Ok(w) => w,
                         Err(e) => return JobResult::Failed(format!("Could not open the bundle: {e}")),
                     };
-                    // A killed save's temporary files go (the working folder is locked and ours).
-                    let removed = scancraft_io::fsutil::remove_stale_save_tmp(work.dir());
-                    if !removed.is_empty() {
-                        log::info!("removed {} temporary files of a killed save below {}", removed.len(), work.dir().display());
-                    }
+                    // An interrupted save is recovered first (the working folder is locked and ours).
+                    let recovery = recover_save(work.dir());
                     match read_opened(work.dir()) {
                         Ok(mut opened) => {
                             opened.path = bundle;
                             opened.store = Store::bundle(work);
-                            opened.notice = notice;
+                            opened.notice = join_notice(notice, recovery);
                             JobResult::Opened(Box::new(opened))
                         }
                         Err(e) => {
                             let _ = work.close();
-                            JobResult::Failed(format!("Could not open the bundle: {e}"))
+                            JobResult::Failed(format!("Could not open the bundle: {e}{}", recovery.as_deref().map(|m| format!(" · {m}")).unwrap_or_default()))
                         }
                     }
                 });
@@ -2596,18 +2628,15 @@ impl ScanCraftApp {
                 self.spawn_job("Opening the project", move || {
                     // Taken before reading: a save by someone else after this is a conflict.
                     let seen = scancraft_io::project::project_file_stamp(&dir);
-                    // A killed save's temporary files go (the lock is held: no save runs here).
-                    let removed = scancraft_io::fsutil::remove_stale_save_tmp(&dir);
-                    if !removed.is_empty() {
-                        log::info!("removed {} temporary files of a killed save below {}", removed.len(), dir.display());
-                    }
+                    // An interrupted save is recovered first (the lock is held: no save runs here).
+                    let recovery = recover_save(&dir);
                     match read_opened(&dir) {
                         Ok(mut opened) => {
                             opened.store = Store::folder(lock, seen);
-                            opened.notice = notice;
+                            opened.notice = join_notice(notice, recovery);
                             JobResult::Opened(Box::new(opened))
                         }
-                        Err(e) => JobResult::Failed(format!("Could not open the project: {e}")),
+                        Err(e) => JobResult::Failed(format!("Could not open the project: {e}{}", recovery.as_deref().map(|m| format!(" · {m}")).unwrap_or_default())),
                     }
                 });
             }
@@ -2685,13 +2714,39 @@ impl ScanCraftApp {
                 });
             }
             OpenTarget::Folder(dir) => {
-                self.spawn_job("Opening a read-only copy", move || match read_opened(&dir) {
-                    Ok(mut opened) => {
-                        opened.store = Store::read_only_folder(dir);
-                        opened.read_only = true;
-                        JobResult::Opened(Box::new(opened))
+                self.spawn_job("Opening a read-only copy", move || {
+                    // Read-only changes nothing on the disk: an interrupted save is only looked
+                    // at. Where the old state lies in place it is read as it is; where it is split
+                    // between the files and their *.old.tmp copies it cannot be read without
+                    // writing, and the open says so instead of showing a mix.
+                    let notice = match scancraft_io::fsutil::inspect_interrupted_save(&dir) {
+                        scancraft_io::fsutil::SaveInspection::None => None,
+                        scancraft_io::fsutil::SaveInspection::Complete => {
+                            Some("the last save had finished; only its clean-up was interrupted".to_string())
+                        }
+                        scancraft_io::fsutil::SaveInspection::OldStateInPlace => Some(
+                            "the last save was interrupted before it replaced any file; this is the state from before that save, and nothing on disk was changed".to_string(),
+                        ),
+                        scancraft_io::fsutil::SaveInspection::Mixed => {
+                            return JobResult::Failed(format!(
+                                "Could not open the project read-only: the last save of {} was interrupted and its old state is split between the files and their *.old.tmp copies; opening it normally (with the lock) puts the old state back",
+                                dir.display()
+                            ))
+                        }
+                        scancraft_io::fsutil::SaveInspection::Unknown(m) => {
+                            Some(format!("a save record here could not be interpreted ({m}); nothing on disk was changed"))
+                        }
+                        scancraft_io::fsutil::SaveInspection::Refused(m) => Some(format!("{m}; nothing on disk was changed")),
+                    };
+                    match read_opened(&dir) {
+                        Ok(mut opened) => {
+                            opened.store = Store::read_only_folder(dir);
+                            opened.read_only = true;
+                            opened.notice = join_notice(opened.notice, notice);
+                            JobResult::Opened(Box::new(opened))
+                        }
+                        Err(e) => JobResult::Failed(format!("Could not open the project: {e}")),
                     }
-                    Err(e) => JobResult::Failed(format!("Could not open the project: {e}")),
                 });
             }
         }
@@ -2717,20 +2772,18 @@ impl ScanCraftApp {
                 Ok(w) => w,
                 Err(e) => return JobResult::Failed(format!("Could not recover {}: {e}", dir.display())),
             };
-            // A killed save's temporary files go (the recovered working folder is ours alone).
-            let removed = scancraft_io::fsutil::remove_stale_save_tmp(work.dir());
-            if !removed.is_empty() {
-                log::info!("removed {} temporary files of a killed save below {}", removed.len(), work.dir().display());
-            }
+            // An interrupted save is recovered first (the recovered working folder is ours alone).
+            let recovery = recover_save(work.dir());
             let missing = !work.bundle().exists();
             match read_opened(work.dir()) {
                 Ok(mut opened) => {
                     opened.path = work.bundle().to_path_buf();
                     opened.store = Store::bundle(work);
                     opened.recovered = true;
-                    if missing {
-                        opened.notice = Some("its bundle file was missing: Save writes it again".into());
-                    }
+                    opened.notice = join_notice(
+                        missing.then(|| "its bundle file was missing: Save writes it again".to_string()),
+                        recovery,
+                    );
                     JobResult::Opened(Box::new(opened))
                 }
                 // The folder stays (listed again at the next start).

@@ -1352,7 +1352,7 @@ pub fn save_keeping_with(
     merged: Option<(&PointCloud, &[u32])>,
     mesh: Option<&Mesh>,
 ) -> Result<Vec<String>, String> {
-    fsutil::all_or_nothing(|| write_project(dir, project, previous, unread, keyframes_of, merged, mesh))
+    fsutil::all_or_nothing_journaled(dir, || write_project(dir, project, previous, unread, keyframes_of, merged, mesh))
 }
 
 fn write_project(

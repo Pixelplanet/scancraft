@@ -312,11 +312,12 @@ fn a_save_holds_no_second_copy_of_the_project() {
 }
 
 /// Leftover temporary files of a killed save (`<file>.save.tmp` while the set was written,
-/// `<file>.old.tmp` kept beside a replaced file) are removed when the project is opened again:
-/// only ScanCraft's own names, only below the project folder, and only while this app holds the
-/// project's lock.
+/// `<file>.old.tmp` kept beside a replaced file) are NOT deleted on the next open when no save
+/// record proves them leftovers: one of them may be the only copy of a file. The user's own
+/// similarly named files and a nested project's files stay untouched too. (The recovery of a
+/// recorded interrupted save is tested in `save_recovery_tests.rs`.)
 #[test]
-fn a_killed_saves_temporary_files_are_cleared_on_the_next_open() {
+fn leftovers_without_a_record_stay_on_the_next_open() {
     let dir = temp_dir("save-tmp-cleanup");
     let folder = dir.join("Part");
     let mut stored = synthetic_project(1, 2, 90);
@@ -327,33 +328,39 @@ fn a_killed_saves_temporary_files_are_cleared_on_the_next_open() {
     }
     project::save(&folder, &stored).expect("the project is written");
     std::fs::create_dir_all(folder.join("outputs")).unwrap();
-    // A killed save's leftovers, beside the files they were written for.
+    // A killed save's leftovers, beside the files they were written for — but no record.
     std::fs::write(folder.join("pass-1/keyframes.bin.save.tmp"), b"half a keyframe file").unwrap();
     std::fs::write(folder.join("pass-1/views.bin.save.tmp"), b"half a views file").unwrap();
     std::fs::write(folder.join("Part.scancraft.old.tmp"), b"the replaced project file").unwrap();
     std::fs::write(folder.join("outputs/merged.ply.save.tmp"), b"half a cloud").unwrap();
-    // Not ScanCraft's temporary names: they stay.
+    // Not ScanCraft's temporary names, and a nested project: they stay.
     std::fs::write(folder.join("notes.tmp"), b"another program's file").unwrap();
+    std::fs::write(folder.join("thesis.old.tmp"), b"the user's own file").unwrap();
     std::fs::write(folder.join("pass-1/keyframes.bin.save.tmp.txt"), b"not a temporary name").unwrap();
+    std::fs::create_dir_all(folder.join("nested/pass-1")).unwrap();
+    std::fs::write(folder.join("nested/Nested.scancraft"), b"{}").unwrap();
+    std::fs::write(folder.join("nested/pass-1/keyframes.bin.old.tmp"), b"the nested project's only old copy").unwrap();
     let mut app = opened(&folder);
-    for gone in [
+    for kept in [
         "pass-1/keyframes.bin.save.tmp",
         "pass-1/views.bin.save.tmp",
         "Part.scancraft.old.tmp",
         "outputs/merged.ply.save.tmp",
+        "notes.tmp",
+        "thesis.old.tmp",
+        "pass-1/keyframes.bin.save.tmp.txt",
+        "nested/pass-1/keyframes.bin.old.tmp",
     ] {
-        assert!(!folder.join(gone).exists(), "{gone} of a killed save is still there after the open");
-    }
-    for kept in ["notes.tmp", "pass-1/keyframes.bin.save.tmp.txt"] {
-        assert!(folder.join(kept).exists(), "{kept} is not ScanCraft's temporary file and stays");
+        assert!(folder.join(kept).exists(), "{kept} is gone although no record proves it is a leftover");
     }
     assert_eq!(app.passes.len(), 1, "the project opens whole: {}", app.status);
     app.shutdown();
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// While another ScanCraft holds the project's lock, its temporary files are not touched: the
-/// open is refused (the lock question), and nothing below the folder is removed.
+/// While another ScanCraft holds the project's lock, nothing below the folder is touched: the
+/// open is refused (the lock question). Once the lock is free the project opens — and leftovers
+/// without a record still stay (only a recorded, completed save's proven leftovers go).
 #[test]
 fn a_projects_temporary_files_are_not_touched_while_another_app_holds_its_lock() {
     let dir = temp_dir("save-tmp-locked");
@@ -378,7 +385,7 @@ fn a_projects_temporary_files_are_not_touched_while_another_app_holds_its_lock()
     app.open_project(folder.clone());
     finish_job(&mut app);
     assert_eq!(app.passes.len(), 1, "once the lock is free the project opens: {}", app.status);
-    assert!(!leftover.exists(), "the open with the lock clears the killed save's temporary file");
+    assert!(leftover.exists(), "without a record the leftover is not proven and stays");
     app.shutdown();
     let _ = std::fs::remove_dir_all(&dir);
 }
