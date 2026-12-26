@@ -2305,6 +2305,17 @@ impl ScanCraftApp {
         if self.track_again_waits() {
             return Some(TRACK_AGAIN_FIRST.into());
         }
+        // Hybrid HD follows the object or the whole view for a whole pass (`worker.rs`).
+        if self.live_ai.frames_wait(&pass.meta.scan_config) {
+            let object = pass.meta.model_basis() == Some(scancraft_io::live_mask::TrackBasis::Object);
+            if object != self.live_ai.is_enabled() {
+                return Some(if object {
+                    "This pass follows only the locked object: turn on the AI mask first".into()
+                } else {
+                    "This pass holds the whole view: turn off the AI mask first".into()
+                });
+            }
+        }
         // The same scanner: calibration and laser planes belong to one device. A pass of this
         // session keeps the plain serial; one from a saved project keeps an anonymous hash made
         // with the key of the PC that saved it. A hash cannot be compared with a plain serial (and
@@ -22506,6 +22517,18 @@ pub(crate) mod tests {
         assert!(text.contains("nothing is captured. Untick the box"), "{text}");
         click_live_ai_label(&mut app, "Capture only the locked object");
         assert!(!app.settings.live_ai_segment && !app.live_ai.is_enabled(), "the checkbox could not be switched off");
+        // A running Hybrid HD pass keeps what it began with: the box waits for the stop.
+        app.settings.live_ai_segment = true;
+        app.sync_live_ai_setting();
+        app.live_ai.set_always_wait();
+        (app.scan_config.tracking, app.scan_config.turntable_mode) = (scancraft_driver::TrackingMode::Feature, scancraft_driver::TurntableMode::HandheldFreeform);
+        assert!(app.live_mask_follows_object());
+        app.capture = Capture::Running;
+        click_live_ai_label(&mut app, "Capture only the locked object");
+        assert!(app.live_ai.is_enabled(), "the pass runs");
+        app.capture = Capture::Idle;
+        click_live_ai_label(&mut app, "Capture only the locked object");
+        assert!(!app.live_ai.is_enabled());
         // Off and no colour scanner: the box is disabled again, with its reason.
         let text = live_ai_texts(&mut app, &ctx);
         assert!(!text.contains("Untick the box"), "{text}");
@@ -22809,6 +22832,16 @@ pub(crate) mod tests {
         });
         let why = app.continue_refusal(id).expect("mode not startable");
         assert!(why.contains("Hybrid is off on this link"), "{why}");
+        // A Hybrid HD pass follows the object or the whole view, as it began.
+        use scancraft_io::live_mask::TrackBasis;
+        for (basis, mask, expected) in [(None, true, "turn off the AI mask"), (Some(TrackBasis::Object), false, "turn on the AI mask"), (None, false, "Hybrid is off"), (Some(TrackBasis::Object), true, "Hybrid is off")] {
+            let p = app.passes.iter_mut().find(|p| p.id == id).unwrap();
+            (p.meta.scan_config.tracking, p.meta.track_basis) = (TrackingMode::Feature, basis);
+            app.live_ai.set_enabled(mask);
+            let why = app.continue_refusal(id).unwrap();
+            assert!(why.contains(expected), "{basis:?}, mask {mask}: {why}");
+        }
+        app.live_ai.set_enabled(false);
         app.passes.iter_mut().find(|p| p.id == id).unwrap().meta.scan_config.light = LightSource::FullFieldHd;
         app.passes.iter_mut().find(|p| p.id == id).unwrap().meta.scan_config.tracking = TrackingMode::Feature;
         // No scanner at all.

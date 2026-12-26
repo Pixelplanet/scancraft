@@ -245,7 +245,7 @@ fn options(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
                 &labels,
                 &vec![!blocked; labels.len()],
             ) {
-                card.options.tracking = card.tracking[i];
+                card.set_tracking(card.tracking[i]);
             }
         });
     } else {

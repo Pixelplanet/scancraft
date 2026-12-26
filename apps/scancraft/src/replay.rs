@@ -540,6 +540,14 @@ fn colour_diag_row(
 /// The `colour_diag.csv` header (see [`colour_diag_row`]).
 const COLOUR_DIAG_HEADER: &str = "frame,device_ms,turntable_state,colour_qx,colour_qy,colour_qz,colour_qw,colour_tx,colour_ty,colour_tz,kind,withheld,inliers,depth_inliers,rms_px,accept_kind,dev_deg,dev_mm,fit_start,fixed_inliers,fixed_limit,fixed_ratio,fixed_rmse_mm,fixed_conflict,fixed_passed,colour_diff_deg,colour_diff_mm,final_qx,final_qy,final_qz,final_qw,final_tx,final_ty,final_tz,state";
 
+/// The window a session recorded at `recorded` runs with: the `moved` limits (near, far) of `window`,
+/// the others its own. With neither moved, all of `window`.
+pub fn window_for(window: Option<(f32, f32)>, (moved_near, moved_far): (bool, bool), recorded: (f32, f32)) -> (f32, f32) {
+    let Some((near, far)) = window else { return recorded };
+    let both = !moved_near && !moved_far;
+    (if moved_near || both { near } else { recorded.0 }, if moved_far || both { far } else { recorded.1 })
+}
+
 /// Zero-based logged row ranges as start+count, separated by commas.
 #[cfg(test)]
 fn replay_gaps(spec: &str) -> Result<Vec<std::ops::Range<usize>>, String> {
@@ -826,17 +834,7 @@ pub(crate) fn replay_log(
         };
         let mut config: ScanConfig = s.and_then(|s| serde_json::from_value(s.scan_config.clone()).ok()).unwrap_or_else(|| first_config.clone());
         let recorded_window = window(s.map(|s| &s.settings).filter(|v| !v.is_null()).unwrap_or(&record.settings));
-        let (min_mm, max_mm) = match tuning.window {
-            None => recorded_window,
-            Some((near, far)) => {
-                let (moved_near, moved_far) = tuning.window_moved;
-                let both = !moved_near && !moved_far;
-                (
-                    if moved_near || both { near } else { recorded_window.0 },
-                    if moved_far || both { far } else { recorded_window.1 },
-                )
-            }
-        };
+        let (min_mm, max_mm) = window_for(tuning.window, tuning.window_moved, recorded_window);
         // A pass tracked against a stored marker map (Global Marker step 2) replays against it.
         let global_markers = match marker_map {
             Some(map) if config.tracking == scancraft_driver::TrackingMode::GlobalMarker => scancraft_pipeline::GlobalMarkerStep::Track(map.clone()),

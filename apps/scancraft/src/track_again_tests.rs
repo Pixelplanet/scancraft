@@ -1763,18 +1763,18 @@ fn track_again_changed_window_applies_only_the_moved_limit_per_session() {
         window_moved: (true, false),
         ..as_recorded(&app, id)
     };
-    assert_eq!(options.window_for((250.0, 500.0)), (300.0, 500.0));
-    assert_eq!(options.window_for((100.0, 600.0)), (300.0, 600.0), "session 2 keeps its Far");
+    assert_eq!(crate::replay::window_for(options.window, options.window_moved, (250.0, 500.0)), (300.0, 500.0));
+    assert_eq!(crate::replay::window_for(options.window, options.window_moved, (100.0, 600.0)), (300.0, 600.0), "session 2 keeps its Far");
     // Moving only Far: session 2 keeps its own Near (100).
     let options = Options {
         window: Some((250.0, 550.0)),
         window_moved: (false, true),
         ..as_recorded(&app, id)
     };
-    assert_eq!(options.window_for((100.0, 600.0)), (100.0, 550.0), "session 2 keeps its Near");
+    assert_eq!(crate::replay::window_for(options.window, options.window_moved, (100.0, 600.0)), (100.0, 550.0), "session 2 keeps its Near");
     // No window change: every session keeps its own.
     let options = as_recorded(&app, id);
-    assert_eq!(options.window_for((100.0, 600.0)), (100.0, 600.0));
+    assert_eq!(crate::replay::window_for(options.window, options.window_moved, (100.0, 600.0)), (100.0, 600.0));
 
     // The run itself: with only Near moved, session 2's rows keep their far reach. Check through
     // the tuning the run builds (window_moved reaches the replay).

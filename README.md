@@ -10,8 +10,7 @@ Status: work in progress (0.4.0). Every POP 4 scan mode starts, streams and trac
 over Wi-Fi, and every mode except VCSEL Rapid also over USB on Windows. Real moving scans so far:
 Full-field HD + Marker (hand-held over USB, firmware v5.3.99), Full-field HD + Feature (hand-held
 over Wi-Fi on the older firmware v5.3.94), Cross Lines + Marker (hand-held and on a turntable) and
-Hybrid HD + Feature / Color (hand-held over USB; the Feature pass was not good and tracking broke
-down in the Color pass, both before the tracking was tightened, not retested). Scan Setup marks
+Hybrid HD + Feature / Color (hand-held over USB; both work since 2026-12-26). Scan Setup marks
 VCSEL Rapid, Hybrid HD, Cross Lines, Single Line and Color tracking "Handheld untested" and Global
 Marker "Simulator only". Turntable scanning with markers on the turntable and on the table is new
 in 0.4.0 (tested on the simulator and on replays; a live check is open). See

@@ -1165,3 +1165,10 @@ scan, save, exact replay); plug/unplug, a moving-scanner scan and the review fin
   picture (one box, 127 ms per picture on the graphics chip); tracking only the part places 60-75 % of the pictures live,
   about 0.1 mm from normal passes. Open: coming back after a loss. Fixed: the live AI always takes the newest picture
   (no queue). Trial tests in `live_ai_recorded.rs`; the app itself still has no live mask in Hybrid HD.
+- 2026-12-26 (branch `agent/hand-turned`, evening) — **Object turned by hand, built** (same report, sections 7 and 8).
+  Track Again has "Track only the object" (a box on one recorded picture, the AI follows it through all). The live mask
+  works in Hybrid HD, handheld, Feature or Color: each frame waits for the AI's answers before and after it
+  (`mask_wait.rs`), the record keeps one mask per frame and replays exactly. Tracker, for the object alone
+  (`Tracker::set_object_only`): Color finds its place by shape after a loss, but never on a round or flat view
+  (`point_to_plane::hold`); the guard against sliding refuses one frame instead of half a second. Not tried with the
+  scanner. No change for passes that track the whole view.

@@ -275,6 +275,8 @@ pub struct RunSpec {
     pub continue_at: Option<Continue>,
     /// Each frame waits for the AI, as with Hybrid HD (`mask_wait.rs`).
     pub waits: bool,
+    /// The user turns the mask on or off before this frame.
+    pub mask_at: Option<(u64, bool)>,
 }
 
 /// Continue Pass in a simulated scan.
@@ -300,7 +302,7 @@ pub enum ContinueBasis {
 
 impl RunSpec {
     pub fn new(scene: &Arc<SimScene>, object: MockObject, choice: SceneChoice, lag: u64, dilate_px: u32) -> Self {
-        Self { scene: Arc::clone(scene), object, choice, lag, dilate_px, click_frame: 1, lost_frames: None, switch_at: None, switch_then: None, ai_off: false, no_erosion: false, continue_at: None, waits: false }
+        Self { scene: Arc::clone(scene), object, choice, lag, dilate_px, click_frame: 1, lost_frames: None, switch_at: None, switch_then: None, ai_off: false, no_erosion: false, continue_at: None, waits: false, mask_at: None }
     }
 }
 
@@ -428,7 +430,7 @@ pub fn run_full(spec: &RunSpec) -> Finished {
         pass_dir: None,
         continued: false,
         seeded: false,
-        live_ai: true,
+        live_ai: !spec.ai_off,
         not_recorded: Some("simulation".into()),
     });
     let rt = tokio::runtime::Runtime::new().unwrap();
@@ -453,6 +455,9 @@ pub fn run_full(spec: &RunSpec) -> Finished {
             for frame in scene.frames.iter().filter(|f| (from..to).contains(&f.frame_index)) {
                 if frame.frame_index == spec.click_frame && !spec.ai_off {
                     state.act(LiveAction::Include { nx, ny });
+                }
+                if let Some((_, on)) = spec.mask_at.filter(|m| m.0 == frame.frame_index) {
+                    state.set_enabled(on);
                 }
                 for (at, choice) in spec.switch_at.into_iter().chain(spec.switch_then) {
                     if frame.frame_index == at {
@@ -785,7 +790,23 @@ mod tests {
             // (The colour of a round vase drifts, `track_again_follows_an_object_turned_by_hand`.)
             assert!(r.rot_max_deg < 5.0 && r.off_pct() < 0.5, "{name}: {r:?}");
             assert_eq!(f.reported_basis, Some(TrackBasis::Object));
+            assert_eq!(log.record.captures[0].live_ai_summary.as_ref().unwrap().mask_age_max_frames, 4);
         }
+    }
+
+    /// A Hybrid HD pass stays what it began as: the object alone, or the whole view.
+    #[test]
+    fn the_mask_switched_during_a_pass_whose_frames_wait_changes_nothing_fused() {
+        let mut spec = RunSpec::new(&orbit_scene(), MockObject::Vase, SceneChoice::ObjectMoves, 1, 0);
+        spec.waits = true;
+        spec.mask_at = Some((25, false));
+        let f = replays_exactly("waits-off", &spec);
+        let rows = f.capture.lock().unwrap().rows.len();
+        assert!((22..=24).contains(&rows), "no frame after the switch: {rows}");
+        assert_eq!(f.result.held as usize, 40 - rows);
+        (spec.ai_off, spec.mask_at) = (true, Some((25, true)));
+        let f = replays_exactly("waits-on", &spec);
+        assert_eq!((f.capture.lock().unwrap().rows.len(), f.result.held, f.reported_basis), (40, 0, None), "{:?}", f.result);
     }
 
     fn orbit_scene() -> Arc<SimScene> {

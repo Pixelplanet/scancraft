@@ -57,6 +57,14 @@ impl ObjectChoice {
         self.ai.clone()
     }
 
+    /// Whether the chosen tracking allows it, and why not.
+    pub fn block(&mut self, why: Option<&'static str>) {
+        self.blocked = why;
+        if why.is_some() {
+            self.on = false;
+        }
+    }
+
     /// Switches it on or off. The pictures are read the first time.
     pub fn set_on(&mut self, on: bool) {
         self.on = on && self.blocked.is_none();

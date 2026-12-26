@@ -551,7 +551,7 @@ const SEED_VIEWS: u32 = 1000;
 /// Fewest registration surfels a frame needs to be aligned by ICP.
 const MIN_ALIGN_SURFELS: usize = 50;
 /// The least [`point_to_plane::hold`] at which a view of the object alone has a place by its shape:
-/// a simulated round vase has 0.02 to 0.06, a game controller in two recordings 0.12 to 0.55.
+/// a simulated round vase has 0.02 to 0.06, a plastic part in two recordings 0.12 to 0.55.
 const MIN_SHAPE_HOLD: f32 = 0.08;
 /// Turntable turn limit ([`Tracker::set_turntable_turn_limit`]): how far back the platter's turn
 /// rate is measured, the rate assumed before a second of it is known, the least rate allowed, and
@@ -2513,7 +2513,9 @@ impl Tracker {
         });
         if drift || fast_turn {
             self.weak_origin = None;
-            self.slide_hold_ms = Some(now);
+            // An object turned by hand turns this far all the time, and after half a second it shows
+            // another side: only this frame is refused, the next one is searched for as after any loss.
+            self.slide_hold_ms = (!self.object_only).then_some(now);
             return true;
         }
         false
@@ -6058,6 +6060,13 @@ fn accumulating_motion_after_a_weak_return_needs_clean_visibility() {
     assert!(t.slide_risk(&Transform::default(), 0.0));
     t.frame_time_ms = Some(900);
     assert!(!t.slide_risk(&Transform::default(), 0.0));
+
+    // The object alone: only the frame itself.
+    t.set_object_only(true);
+    t.weak_origin = Some(Transform::default());
+    let turned = Transform { translation: Vec3::X * 80.0, rotation: Quat::from_rotation_y(0.4), scale: Vec3::ONE };
+    assert!(t.slide_risk(&turned, 0.055));
+    assert!(!t.slide_risk(&turned, 0.0), "the next frame is looked at");
 }
 
 #[test]

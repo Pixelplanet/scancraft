@@ -59,14 +59,14 @@ impl MaskWait {
         let front = &self.line.front()?.frame;
         let camera = front.color.as_ref().and_then(|c| c.camera.clone());
         let late = newest.saturating_sub(front.timestamp_ms) >= MAX_MASK_LAG_MS || self.line.len() > MAX_WAITING;
-        let (object, iou) = match (camera, ai.object_on(front.frame_index)) {
-            (None, _) => (Err(LivePhase::NoColour), 0.0),
-            (Some(camera), ObjectOn::Mask(mask, iou)) => (Ok((mask, camera)), iou),
-            (_, ObjectOn::Hold(why)) => (Err(why), 0.0),
-            (_, ObjectOn::Wait) if late => (Err(LivePhase::Lagging), 0.0),
+        let (object, iou, age) = match (camera, ai.object_on(front.frame_index)) {
+            (None, _) => (Err(LivePhase::NoColour), 0.0, 0),
+            (Some(camera), ObjectOn::Mask(mask, iou, age)) => (Ok((mask, camera)), iou, age),
+            (_, ObjectOn::Hold(why)) => (Err(why), 0.0, 0),
+            (_, ObjectOn::Wait) if late => (Err(LivePhase::Lagging), 0.0, 0),
             (_, ObjectOn::Wait) => return None,
         };
-        ai.settle(front.frame_index, front.timestamp_ms, object.as_ref().map(|(mask, _)| (&**mask, iou)).map_err(Clone::clone));
+        ai.settle(front.frame_index, front.timestamp_ms, object.as_ref().map(|(mask, _)| (&**mask, iou, age)).map_err(Clone::clone));
         Some((self.line.pop_front()?, object))
     }
 }

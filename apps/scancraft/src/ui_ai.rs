@@ -518,9 +518,13 @@ pub fn scan_live_ai_controls(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
         let mut enabled = app.settings.live_ai_segment;
         // Switching off always works: a mask left on after the scanner changed would hold every
         // frame with no way back.
-        let toggle = ui.add_enabled(has_rgb || enabled, egui::Checkbox::new(&mut enabled, "Capture only the locked object"));
-        let toggle = if has_rgb || enabled {
-            toggle.on_hover_text("Cuts every depth frame to the object you click in the colour view. Nothing is captured until the object is locked, or while it is lost. Works in passes with colour in Full-field HD, and in Hybrid HD without a turntable; other passes are captured whole.")
+        // A Hybrid HD pass follows the object or the whole view, not one after the other.
+        let fixed = matches!(app.capture, Capture::Starting | Capture::Running | Capture::Paused) && app.live_mask_follows_object();
+        let toggle = ui.add_enabled((has_rgb || enabled) && !fixed, egui::Checkbox::new(&mut enabled, "Capture only the locked object"));
+        let toggle = if fixed {
+            toggle.on_disabled_hover_text("Stop the pass first: a Hybrid HD pass follows either the object or the whole view")
+        } else if has_rgb || enabled {
+            toggle.on_hover_text("Cuts every depth frame to the object you click in the colour view. Nothing is captured until the object is locked, or while it is lost. Works in passes with colour in Full-field HD, and in Hybrid HD by hand with Feature or Color tracking; other passes are captured whole.")
         } else if app.connection.is_none() {
             toggle.on_disabled_hover_text("Connect a scanner with a colour camera to use the AI mask")
         } else {

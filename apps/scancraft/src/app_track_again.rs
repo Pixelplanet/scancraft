@@ -57,6 +57,8 @@ pub struct TrackAgainCard {
     pub window: (f32, f32),
     pub recorded_window: (f32, f32),
     pub tracking: Vec<TrackingMode>,
+    /// For each of `tracking`: why it cannot follow one object alone.
+    object_blocked: Vec<Option<&'static str>>,
     pub no_colour: Option<&'static str>,
     pub recordings: Recordings,
     pub live: Counts,
@@ -73,6 +75,13 @@ pub struct TrackAgainCard {
 }
 
 impl TrackAgainCard {
+    pub fn set_tracking(&mut self, mode: TrackingMode) {
+        self.options.tracking = mode;
+        if let Some(i) = self.tracking.iter().position(|m| *m == mode) {
+            self.object.block(self.object_blocked[i]);
+        }
+    }
+
     /// Sets one option by name (scripts). `false`: unknown, or the recording does not allow it.
     pub fn set_option(&mut self, what: &str, value: &str) -> bool {
         let same = |label: &str| {
@@ -84,7 +93,7 @@ impl TrackAgainCard {
             ("near", Ok(mm)) => self.window.0 = mm,
             ("far", Ok(mm)) => self.window.1 = mm,
             ("tracking", _) => match self.tracking.iter().find(|m| same(m.label())) {
-                Some(m) => self.options.tracking = *m,
+                Some(&m) => self.set_tracking(m),
                 None => return false,
             },
             ("detail", _) => match DETAILS
@@ -331,6 +340,7 @@ impl ScanCraftApp {
             window: (150.0, 450.0),
             recorded_window: (150.0, 450.0),
             tracking: vec![options.tracking],
+            object_blocked: vec![None],
             no_colour: None,
             recordings: Recordings::default(),
             live: Counts::default(),
@@ -912,9 +922,10 @@ fn card_for(p: &ScanPass, dir: PathBuf, ai: Arc<dyn crate::live_ai::LiveBackend>
             thousands(live.thrown_away)
         ));
     }
-    let blocked = again::object_blocked(record, recordings.colour, again::has_colour_calibration(&log.calibration), recorded.tracking);
+    let calibration = again::has_colour_calibration(&log.calibration);
+    let blocked = |m| again::object_blocked(record, recordings.colour, calibration, m);
     let pictures = Pictures::of(&log, &dir.join(scancraft_io::project::pass_dir(p.id)));
-    let mut object = ObjectChoice::new(pictures, blocked, p.meta.tracked_again.as_ref().and_then(|t| t.object), ai);
+    let mut object = ObjectChoice::new(pictures, blocked(recorded.tracking), p.meta.tracked_again.as_ref().and_then(|t| t.object), ai);
     object.set_on(p.meta.tracked_again.as_ref().is_some_and(|t| t.object.is_some()));
     notes.push(
         "Replace drops the merged model and the mesh made from this pass; Undo brings them back."
@@ -926,6 +937,7 @@ fn card_for(p: &ScanPass, dir: PathBuf, ai: Arc<dyn crate::live_ai::LiveBackend>
         recorded,
         window,
         recorded_window: window,
+        object_blocked: tracking.iter().map(|m| blocked(*m)).collect(),
         tracking,
         no_colour,
         received: record.total_frames().received,
@@ -1347,4 +1359,20 @@ fn left_pass(root: &Path, id: u32) -> Result<RunInput, String> {
         unlinked: false,
         ai: None,
     })
+}
+
+#[test]
+fn the_object_choice_follows_the_chosen_tracking() {
+    let mut app = crate::app::tests::app();
+    app.fake_track_again_run();
+    let card = app.track_again.as_mut().unwrap();
+    (card.tracking, card.object_blocked) = (vec![TrackingMode::Marker, TrackingMode::Feature], vec![Some("no"), None]);
+    card.set_tracking(TrackingMode::Marker);
+    card.object.set_on(true);
+    assert!(!card.object.on && card.object.blocked == Some("no"));
+    assert!(card.set_option("tracking", "Feature"));
+    card.object.set_on(true);
+    assert!(card.object.on);
+    card.set_tracking(TrackingMode::Marker);
+    assert!(!card.object.on);
 }

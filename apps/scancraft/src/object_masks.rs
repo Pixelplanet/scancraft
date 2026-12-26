@@ -199,7 +199,9 @@ impl ObjectMasks {
 
     fn take(&mut self, ms: u64, answer: Result<scancraft_segment::FrameMask, String>) -> Result<bool, String> {
         let answer = answer?;
-        let found = !answer.status.is_lost() && answer.mask.data.iter().any(|v| *v > 127);
+        // (As sure as the live mask must be.)
+        let sure = answer.iou_score >= scancraft_segment::PostprocessConfig::default().min_iou;
+        let found = sure && !answer.status.is_lost() && answer.mask.data.iter().any(|v| *v > 127);
         if found {
             (self.width, self.height) = (answer.mask.width, answer.mask.height);
         }
@@ -348,4 +350,18 @@ impl LiveBackend for RecordedBackend {
             Ok(())
         })
     }
+}
+
+#[test]
+fn an_unsure_answer_is_no_mask() {
+    use scancraft_segment::{FrameMask, FrameTimings, TrackingStatus};
+    let answer = |iou_score, status| {
+        let mask = Mask2D { width: 2, height: 1, data: vec![255, 0] };
+        Ok(FrameMask { frame_index: 0, mask, iou_score, stability_score: 0.99, object_score_logit: 1.0, status, timings: FrameTimings::default() })
+    };
+    let mut masks = ObjectMasks::default();
+    assert_eq!(masks.take(10, answer(0.9, TrackingStatus::Tracked)), Ok(true));
+    // Steady, but the AI does not trust it: the live mask holds such a frame too.
+    assert_eq!(masks.take(20, answer(0.3, TrackingStatus::LowConfidence)), Ok(false));
+    assert!(matches!(masks.at(Some(10)), ObjectAt::Mask(_)) && matches!(masks.at(Some(20)), ObjectAt::NotFound));
 }

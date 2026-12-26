@@ -305,22 +305,6 @@ impl Options {
             ..pass.clone()
         }
     }
-
-    /// The window a session recorded at `recorded` runs with under these options: the moved
-    /// limits from `window`, the others the session's own.
-    pub fn window_for(&self, recorded: (f32, f32)) -> (f32, f32) {
-        match self.window {
-            None => recorded,
-            Some((near, far)) => {
-                let (moved_near, moved_far) = self.window_moved;
-                let both = !moved_near && !moved_far;
-                (
-                    if moved_near || both { near } else { recorded.0 },
-                    if moved_far || both { far } else { recorded.1 },
-                )
-            }
-        }
-    }
 }
 
 /// The near and far limit the pass's first session was captured with, mm.

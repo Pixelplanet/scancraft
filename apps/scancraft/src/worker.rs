@@ -669,8 +669,13 @@ pub async fn scan_worker_in(
     // (kept in `LiveAiState`) waits for the next pass that can use it.
     let cuts_depth = scancraft_pipeline::live_mask_can_cut(&scan_config);
     let mut mask_off: Option<String> = config.live_mask_off.clone().or_else(|| crate::live_ai::no_cut_reason(&scan_config));
-    // Hybrid HD: each frame waits for the AI and only the object is tracked (`mask_wait.rs`).
-    let mask_waits = !map_capture && live_ai.frames_wait(&scan_config);
+    // Hybrid HD: each frame waits for the AI and only the object is tracked (`mask_wait.rs`), from the
+    // first frame of the capture to the last. Whole frames do not fit a model of the object alone.
+    let can_wait = !map_capture && live_ai.frames_wait(&scan_config);
+    let mask_waits = can_wait && live_ai.is_enabled();
+    if can_wait && !mask_waits {
+        mask_off.get_or_insert_with(|| "it began without the mask".into());
+    }
     // Whether the HUD says so (again after the mask was turned off and on), and whether the record does.
     let (mut mask_off_said, mut mask_off_recorded) = (false, false);
     // The run of frames from the start that could not be masked: since when (host clock, device
@@ -811,8 +816,7 @@ pub async fn scan_worker_in(
         let mut range_image = None;
         // Hybrid can return a perfectly stable background when the foreground
         // is entirely inside the near limit. This decision cannot depend on UI load.
-        // (Frames that wait for the AI are cut to the object: a background is no danger to them.)
-        let check_near = guard && !(mask_waits && live_ai.is_enabled() && mask_off.is_none()) && pipeline.turntable_state() != Some(scancraft_pipeline::TurntableState::Cropped);
+        let check_near = guard && pipeline.turntable_state() != Some(scancraft_pipeline::TurntableState::Cropped);
         let mut distance_samples_mm = if ui_has_room || check_near {
             match &frame.depth {
                 Some(depth) => depth.distance_samples_mm(),
@@ -866,7 +870,7 @@ pub async fn scan_worker_in(
                 }
             }
         }
-        let ai_on = live_ai.is_enabled() && !map_capture && mask_off.is_none();
+        let ai_on = (live_ai.is_enabled() || mask_waits) && !map_capture && mask_off.is_none();
         match mask_off.as_deref() {
             Some(why) if live_ai.is_enabled() && !map_capture => {
                 if !mask_off_said {

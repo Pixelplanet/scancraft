@@ -748,8 +748,9 @@ pub const ROUND_OBJECT_HINT: &str = "A round object needs Color tracking and som
 /// Where the object is on a frame that waits for the AI.
 #[derive(Debug)]
 pub enum ObjectOn {
-    /// Seen on the frame's own picture, or on both the picture before and after it.
-    Mask(Arc<Mask2D>, f32),
+    /// Seen on the frame's own picture, or on both the picture before and after it: the mask, the
+    /// AI's confidence, and how many frames later the second picture is (0: its own).
+    Mask(Arc<Mask2D>, f32, u64),
     /// Unknown: the frame is not used.
     Hold(LivePhase),
     /// The AI has not answered yet.
@@ -1372,7 +1373,7 @@ impl LiveAiRunner {
         let after = self.answers.partition_point(|a| a.device_index < frame_index);
         let Some(next) = self.answers.get(after) else { return ObjectOn::Wait };
         if next.device_index == frame_index {
-            return if next.good { ObjectOn::Mask(Arc::clone(&next.mask), next.iou) } else { ObjectOn::Hold(LivePhase::Lost) };
+            return if next.good { ObjectOn::Mask(Arc::clone(&next.mask), next.iou, 0) } else { ObjectOn::Hold(LivePhase::Lost) };
         }
         let Some(before) = after.checked_sub(1).map(|i| &self.answers[i]) else {
             // Before the object was chosen.
@@ -1385,18 +1386,20 @@ impl LiveAiRunner {
             return ObjectOn::Hold(LivePhase::Lost);
         }
         let data = before.mask.data.iter().zip(&next.mask.data).map(|(a, b)| *a.min(b)).collect();
-        ObjectOn::Mask(Arc::new(Mask2D { width: next.mask.width, height: next.mask.height, data }), before.iou.min(next.iou))
+        ObjectOn::Mask(Arc::new(Mask2D { width: next.mask.width, height: next.mask.height, data }), before.iou.min(next.iou), next.device_index - frame_index)
     }
 
     /// Records what a frame that waited was used with, and counts it. Its mask is stored as one of
     /// the frame's own, so a replay needs no rule about answers.
-    pub fn settle(&mut self, frame_index: u64, frame_ts_ms: u64, object: Result<(&Mask2D, f32), LivePhase>) {
+    pub fn settle(&mut self, frame_index: u64, frame_ts_ms: u64, object: Result<(&Mask2D, f32, u64), LivePhase>) {
         use scancraft_io::live_mask::{GateDecision, LiveMaskEvent, NO_MASK_SEQ};
         self.resolve_inherited_lock();
         let (decision, mask_seq) = match object {
-            Ok((mask, iou)) => {
+            Ok((mask, iou, age)) => {
                 let seq = self.next_mask_seq;
                 self.next_mask_seq += 1;
+                self.stats.mask_age_sum += age;
+                self.stats.mask_age_max = self.stats.mask_age_max.max(age);
                 self.pending_events.push(LiveMaskEvent::Mask {
                     segment: 0,
                     seq,
@@ -1517,7 +1520,8 @@ pub fn mask_off_reason(caps: Option<&scancraft_driver::ScannerCapabilities>, con
 /// Why the mask cannot cut what a scan with `config` measures, or `None` when it can.
 pub fn no_cut_reason(config: &scancraft_driver::ScanConfig) -> Option<String> {
     (!scancraft_pipeline::live_mask_can_cut(config)).then(|| match config.light {
-        scancraft_driver::LightSource::HybridHd => "Hybrid HD can follow an object only without a turntable".to_string(),
+        scancraft_driver::LightSource::HybridHd if config.turntable_mode.is_turntable() => "Hybrid HD can follow an object only without a turntable".to_string(),
+        scancraft_driver::LightSource::HybridHd => "Hybrid HD can follow an object only with Feature or Color tracking".to_string(),
         light => format!("{} gives no depth image to cut", light.label()),
     })
 }
@@ -2043,7 +2047,7 @@ mod tests {
             ..out(frame, 1_000 + frame * 50)
         };
         let on = |runner: &LiveAiRunner, frame| match runner.object_on(frame) {
-            ObjectOn::Mask(m, iou) => Ok((m.data[..4].iter().map(|v| *v > 0).collect::<Vec<_>>(), iou)),
+            ObjectOn::Mask(m, iou, age) => Ok((m.data[..4].iter().map(|v| *v > 0).collect::<Vec<_>>(), iou, age)),
             ObjectOn::Hold(why) => Err(Some(why)),
             ObjectOn::Wait => Err(None),
         };
@@ -2054,8 +2058,8 @@ mod tests {
             runner.take_reply(runner.epoch, Reply::Mask(a));
         }
         assert_eq!(on(&runner, 3), Err(Some(LivePhase::NeedsClick)), "before the click");
-        assert_eq!(on(&runner, 4), Ok((vec![true, true, false, false], 0.9)));
-        assert_eq!(on(&runner, 6), Ok((vec![false, true, false, false], 0.8)));
+        assert_eq!(on(&runner, 4), Ok((vec![true, true, false, false], 0.9, 0)));
+        assert_eq!(on(&runner, 6), Ok((vec![false, true, false, false], 0.8, 2)));
         assert_eq!(on(&runner, 10), Err(Some(LivePhase::Lost)));
         assert_eq!(on(&runner, 12), Err(Some(LivePhase::Lost)));
         assert_eq!(on(&runner, 14), Err(Some(LivePhase::Lost)));
@@ -2064,7 +2068,7 @@ mod tests {
         // A correction on a picture shown earlier takes back what was answered since.
         runner.take_reply(runner.epoch, Reply::Mask(answer(14, 0..1, 0.9)));
         assert_eq!(on(&runner, 16), Err(None));
-        assert_eq!(on(&runner, 14), Ok((vec![true, false, false, false], 0.9)));
+        assert_eq!(on(&runner, 14), Ok((vec![true, false, false, false], 0.9, 0)));
         runner.take_reply(runner.epoch, Reply::Failed("no".into()));
         assert_eq!(on(&runner, 14), Err(Some(LivePhase::Unavailable("no".into()))));
 

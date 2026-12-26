@@ -95,14 +95,14 @@ The user draws a box round the object on one recorded picture; the AI follows it
 
 | Recording | Live, as scanned | Track Again, Feature | Color, first version | Color, final |
 |---|---|---|---|---|
-| Color, 1 062 pictures | 187 placed | 946 | 612 | 944 |
-| Feature, 763 pictures | 350 | 679 | 504, the part twice | 681 |
+| Color, 1 062 pictures | 187 placed | 948 | 612 | 926 |
+| Feature, 763 pictures | 350 | 689 | 504, the part twice | 614 |
 
 The live numbers are mostly frames placed on the background. The object was found in every picture. A run takes 3 to 5
-minutes. Against the normal handheld passes, along the normal: 95-96 % within 1 mm, median 0.08-0.12 mm (Color
-recording, Feature run); 84-94 %, 0.11-0.14 mm (Feature recording, which does not show one grip from all sides).
+minutes. Against the normal handheld passes, along the normal: 95 % within 1 mm, median 0.08-0.13 mm (Color
+recording, both runs); 83-95 %, 0.10-0.15 mm (Feature recording, which does not show one grip from all sides).
 
-Two things were needed beyond section 5:
+Four things were needed beyond section 5:
 
 - **The strip the colour camera does not see.** It sits beside the depth camera, so a mask of its picture says nothing
   about background hidden behind the object's edge; 3.8 % of the points of a simulated vase came from there.
@@ -110,12 +110,18 @@ Two things were needed beyond section 5:
 - **The way back after a loss with Color.** Recovery by shape (`recovery.rs`) was for Feature only; Color came back
   after 15 s, or at a wrong place, and drew the part twice. With only the object in the frame Color now finds its place
   by shape after a loss (`Tracker::set_object_only`), and goes on by colour. A first version fitted every frame by shape:
-  good on the controller, but the round vase drifted 6.3 degrees in 44 instead of 1.5.
+  good on this part, but the round vase drifted 6.3 degrees in 44 instead of 1.5.
 - **A round object after a loss.** Its shape fits at every turn. After 9 unseen frames colour had no pose for the next
   one, and the shape placed it 7 degrees off (before these changes too), which spoiled the colour map: 20 degrees a second
   later. Now a view whose shape does not hold its place (`point_to_plane::hold` under 0.08: vase 0.02 to 0.06,
-  controller 0.12 to 0.55) is placed by colour or not at all: at most 1.8 degrees off, and the pass waits until the
+  this part 0.12 to 0.55) is placed by colour or not at all: at most 1.8 degrees off, and the pass waits until the
   object is turned back to a side that colour knows.
+
+- **Half a second thrown away after each fast turn.** The guard against sliding (`slide_risk`) refused every frame for
+  500 ms after a large move that followed a weak return. By hand every turn is a large move. With the object alone only
+  the suspicious frame itself is refused: 481 to 614 placed (Feature recording, Color), and the clouds stay as exact.
+
+What is still lost are the fastest turns (0.5 to 3 s each), until the object shows a side the model has.
 
 Passes that track the whole view are unchanged. A round object shows its turn only by colour: a simulated printed vase
 follows a 59 degree turn with 4 to 7 % drift.
