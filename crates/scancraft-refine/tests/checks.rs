@@ -347,7 +347,7 @@ fn drift_on_a_closed_loop_is_spread_and_a_good_pass_is_left_alone() {
     let s = Settings::default();
     let report = check(good, &s);
     assert!(
-        matches!(&report.decision, Decision::Unchanged(why) if why.starts_with("Nothing to improve")),
+        matches!(&report.decision, Decision::Unchanged(why) if why.starts_with("Every frame fits its neighbours as stored")),
         "{:?} {:?}",
         report.decision,
         report.holdout
@@ -572,9 +572,9 @@ fn an_old_or_foreign_pass_is_refused_with_a_reason_and_no_crash() {
     };
     let mut frames = good.clone();
     frames.iter_mut().for_each(|f| f.registration.clear());
-    assert!(reason(&frames).starts_with("Nothing to improve"));
+    assert!(reason(&frames).starts_with("Every frame fits its neighbours as stored"));
     frames.iter_mut().for_each(|f| f.view = None);
-    assert!(reason(&frames).contains("free space"));
+    assert!(reason(&frames).contains("empty space"));
     frames[3].points.clear();
     reason(&frames);
     assert!(reason(&[]).contains("too few"));
@@ -813,7 +813,7 @@ fn a_pass_of_a_few_frames_from_each_side_does_not_crash() {
                 "{sides} x {each}: {report:?}"
             );
             // A frame a degree off was neither put right nor proven wrong: it must say so.
-            let fits = why(&report).starts_with("Nothing to improve");
+            let fits = why(&report).starts_with("Every frame fits its neighbours as stored");
             assert!(deg < 1.0 || !fits, "{sides} x {each}: {report:?}");
         }
     }
@@ -906,7 +906,7 @@ fn a_good_short_pass_stays_bit_for_bit() {
         };
         let (_, frames) = pass_of(&shape, 0..26, wobble);
         let report = check(&frames, &Settings::default());
-        assert!(why(&report).starts_with("Nothing to improve"), "{report:?}");
+        assert!(why(&report).starts_with("Every frame fits its neighbours as stored"), "{report:?}");
         let after = report.apply(&frames);
         assert!(after.iter().zip(&frames).all(|(a, b)| same_pose(a, b)));
         // Rule off: it would be bent a little to follow each frame's own noise.
@@ -1204,7 +1204,7 @@ fn summary_reports_unchecked_and_weakly_held_passes_honestly() {
     assert_eq!(bracket_report.decision, Decision::Changed, "{bracket_summary}");
     assert!(!bracket_summary.contains("weakly"), "{bracket_summary}");
     assert!(
-        bracket_summary.contains("the places of the others improved"),
+        bracket_summary.contains("moved to a better place"),
         "{bracket_summary}"
     );
 
@@ -1251,7 +1251,7 @@ fn summary_counts_the_frames_that_actually_moved_and_says_why_none_did() {
     let report = check(&frames, &Settings::default());
     assert!(report.moved, "{report:?}");
     let summary = report.summary();
-    assert!(summary.contains("1 frame improved"), "{summary}");
+    assert!(summary.contains("1 frame moved to a better place"), "{summary}");
     assert!(
         !summary.contains("the places of the others improved"),
         "{summary}"
@@ -1276,9 +1276,47 @@ fn summary_counts_the_frames_that_actually_moved_and_says_why_none_did() {
         "changed pass must not say Nothing to improve: {summary}"
     );
     assert!(
-        summary.contains("already fit each other") || summary.contains("No clear gain"),
+        summary.contains("fit each other as stored") || summary.contains("No clear gain"),
         "the reason nothing moved is dropped: {summary}"
     );
+}
+
+#[test]
+fn summaries_use_plain_words_and_never_contradict_themselves() {
+    // The third review found untrue or unclear sentences: "free space between the frames",
+    // "predict hidden frames", "fit each other to within a millimetre", and "0 frames set
+    // aside, the places of the others improved". No summary may contain them, and a changed
+    // pass says what it did, by count.
+    let (_, frames) = pass_of(&block_with_boss(), 0..48, |i| {
+        turned(if i == 20 { 3.0 } else { 0.0 })
+    });
+    let moved = check(&frames, &Settings::default());
+    let (truth, good) = round_trip();
+    let mut turned_frames = good.clone();
+    for i in 30..48 {
+        put(
+            &mut turned_frames[i],
+            &motion(CENTRE, 180.0, DVec3::ZERO).then(&truth[i]),
+        );
+    }
+    let aside = check(&turned_frames, &Settings::default());
+    let sound = check(good, &Settings::default());
+    for (name, report) in [("moved", &moved), ("aside", &aside), ("sound", &sound)] {
+        let s = report.summary();
+        for bad in [
+            "free space",
+            "predict hidden",
+            "within a millimetre",
+            "0 frames set aside",
+            "the places of the others improved",
+            "Nothing to improve",
+        ] {
+            assert!(!s.contains(bad), "{name} summary still says {bad:?}: {s}");
+        }
+    }
+    let s = moved.summary();
+    assert!(s.contains("moved to a better place"), "{s}");
+    assert!(!s.contains("set aside"), "{s}");
 }
 
 #[test]
@@ -1299,7 +1337,7 @@ fn nothing_to_improve_is_said_only_when_free_space_was_judged_and_nothing_is_unc
         text.contains("could not be checked"),
         "unchecked frames are not named: {text}"
     );
-    assert!(!text.starts_with("Nothing to improve"), "{text}");
+    assert!(!text.starts_with("Every frame fits its neighbours as stored."), "{text}");
 
     // A good pass whose views are mostly eroded by dropouts: the free space between the frames
     // could not be checked everywhere, and the sentence must say so.
@@ -1337,8 +1375,8 @@ fn nothing_to_improve_is_said_only_when_free_space_was_judged_and_nothing_is_unc
     let text = why(&report);
     eprintln!("sparse good pass: {text}");
     assert!(
-        text.contains("free space") && text.contains("could not be checked"),
-        "the unchecked free space is not named: {text}"
+        text.contains("empty space") && text.contains("could not be checked"),
+        "the unchecked empty space is not named: {text}"
     );
 }
 
@@ -1870,13 +1908,70 @@ fn summary_warns_on_flat_faced_symmetry_and_sparse_changed_passes() {
     eprintln!("sparse moved summary: {sparse_summary}");
     assert!(
         sparse_report.moved
-            && sparse_summary.contains("free space")
+            && sparse_summary.contains("empty space")
             && sparse_summary.contains("could not be checked")
             && !sparse_summary.contains("Flat surfaces"),
         "sparse-view warning dropped or false flat-surface warning on bracket: {sparse_summary}"
     );
 }
 
+#[test]
+fn flat_turn_warning_only_when_the_check_changed_the_pass() {
+    // Third review, finding 3: the "Flat surfaces dominate ..." warning showed on fault-free
+    // passes the check left exactly as stored, right after "Nothing to improve". The warning
+    // now belongs to a pass the check changed; a pass left as stored gets none, however flat
+    // the part is.
+    let shape = brick();
+    let scene = |q: DVec3| shape.sdf(q);
+    let ring_of = |k: usize| -> Pose {
+        orbit(CENTRE, 300.0, 3.7 * k as f64, 32.0 + 8.0 * (k as f64 * 0.17).sin())
+    };
+    // A fault-free ring of a flat-faced part, left exactly as stored. Before the fix the
+    // flat-surface warning was set on this pass.
+    let frames: Vec<KeyframeData> = (0..48)
+        .map(|i| {
+            let truth = ring_of(i);
+            let d = depth(&scene, &truth, PICTURE);
+            let mut f = store(i as u64, &d, &truth, 4);
+            put(&mut f, &truth);
+            f
+        })
+        .collect();
+    let report = check(&frames, &Settings::default());
+    assert!(!report.moved && report.set_aside.iter().all(|a| !*a));
+    assert!(matches!(report.decision, Decision::Unchanged(_)));
+    assert!(
+        !report.flat_symmetry_risk,
+        "flat-surface warning on a pass left exactly as stored: {}",
+        report.summary()
+    );
+    assert!(!report.summary().contains("Flat surfaces"));
+
+    // The warning stays when the check did change the pass: repairing a whole-pass drift on a
+    // cube moves every frame, and the flat faces still dominate.
+    let cube = scancraft_synth::sdf::Shape::Box {
+        center: [0.0, 0.0, 30.0],
+        half: [30.0, 30.0, 30.0],
+        round: 1.0,
+    };
+    let n = 48usize;
+    let frames: Vec<KeyframeData> = (0..n)
+        .map(|i| {
+            let truth = orbit(CENTRE, 300.0, 360.0 * i as f64 / n as f64, 34.0);
+            let mut f = take(&|q| cube.sdf(q), i as u64, &truth);
+            let drift = motion(DVec3::ZERO, 2.5 * i as f64 / n as f64, DVec3::ZERO);
+            put(&mut f, &drift.then(&truth));
+            f
+        })
+        .collect();
+    let report = check(&frames, &Settings::default());
+    assert!(report.moved, "the drift repair should move the pass");
+    assert!(
+        report.flat_symmetry_risk,
+        "the warning was lost on a pass the check changed: {}",
+        report.summary()
+    );
+}
 #[test]
 fn one_or_two_frame_groups_are_not_set_aside_on_borderline_half_res_fit() {
     // Half-resolution block pass with a 10-degree jump (`block gap 78 half-way 10 half`, seed 101):

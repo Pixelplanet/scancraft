@@ -210,7 +210,7 @@ impl Report {
         let mut out = match &self.decision {
             Decision::Unchanged(why) => format!("Unchanged. {why}"),
             Decision::Changed => {
-                let (main_frames, aside_frames, unchecked_frames) = if self.groups.is_empty() {
+                let (_main_frames, aside_frames, unchecked_frames) = if self.groups.is_empty() {
                     let aside = self.set_aside.iter().filter(|a| **a).count();
                     (self.poses.len().saturating_sub(aside), aside, 0)
                 } else {
@@ -224,7 +224,6 @@ impl Report {
                     }
                     (m, a, u)
                 };
-                let kept = main_frames + unchecked_frames;
                 let moved = self.moved_frames;
                 let has_weak = self.free.iter().any(|line| {
                     if line.contains("weakly") {
@@ -277,9 +276,7 @@ impl Report {
                 } else {
                     format!(", {} not checked", count(unchecked_frames))
                 };
-                let all_main_moved = moved + 1 >= main_frames
-                    || moved * 20 >= main_frames.saturating_mul(19);
-                let mut text = if !self.moved {
+                let mut text = if !self.moved || moved == 0 {
                     let why = if self.left_why.is_empty() {
                         String::new()
                     } else {
@@ -290,58 +287,31 @@ impl Report {
                         count(aside_frames),
                         unchecked
                     )
-                } else if unchecked_frames * 20 > kept {
-                    if has_weak {
-                        format!(
-                            "Changed. {} set aside, {} improved (shape holds one direction only weakly, so small drift may remain){unchecked}.",
-                            count(aside_frames),
-                            count(moved)
-                        )
-                    } else {
-                        format!(
-                            "Changed. {} set aside, {} improved{unchecked}.",
-                            count(aside_frames),
-                            count(moved)
-                        )
-                    }
-                } else if has_weak {
-                    format!(
-                        "Changed. {} set aside, {} improved{unchecked}, though the shape holds one direction only weakly so small drift may remain.",
-                        count(aside_frames),
-                        count(moved)
-                    )
-                } else if unchecked_frames == 0 && all_main_moved {
-                    format!(
-                        "Changed. {} set aside, the places of the others improved.",
-                        count(aside_frames)
-                    )
-                } else if all_main_moved {
-                    format!(
-                        "Changed. {} set aside, {} improved{unchecked}.",
-                        count(aside_frames),
-                        count(moved)
-                    )
+                } else if aside_frames == 0 {
+                    format!("Changed. {} moved to a better place{unchecked}.", count(moved))
                 } else {
                     format!(
-                        "Changed. {} set aside, {} improved{}, the others left exactly where they were.",
+                        "Changed. {} set aside, {} moved to a better place{unchecked}.",
                         count(aside_frames),
-                        count(moved),
-                        unchecked
+                        count(moved)
                     )
                 };
-                if self.sparse_views && !text.contains("free space") {
-                    text.push_str(
-                        " The free space between the frames could not be checked everywhere.",
-                    );
+                // At most one sentence on what stays uncertain and what the user can do.
+                let uncertainty = if self.flat_symmetry_risk {
+                    Some(" Flat surfaces dominate this pass, so 90- or 180-degree turns cannot be ruled out; a telling feature in the scan would settle it.")
+                } else if self.sparse_views {
+                    Some(" Some frames have too few depth points, so empty space could not be checked everywhere.")
+                } else if has_weak {
+                    Some(" The shape holds one direction only weakly, so small drift may remain.")
+                } else {
+                    None
+                };
+                if let Some(sentence) = uncertainty {
+                    text.push_str(sentence);
                 }
                 text
             }
         };
-        if self.flat_symmetry_risk {
-            out.push_str(
-                " Flat surfaces dominate this pass, so 90- or 180-degree turns cannot be ruled out without a telling feature.",
-            );
-        }
         out
     }
 }
@@ -1022,7 +992,7 @@ pub fn refine_pass_traced(
         * 10
         > kept.len()
     {
-        return refuse("The pass was saved without the free space its frames saw, so contradictions cannot be found.");
+        return refuse("The pass was saved without the empty space its frames saw through, so contradictions cannot be found.");
     }
     let frames: Vec<Frame> = kept
         .par_iter()
@@ -1826,7 +1796,7 @@ fn prove_main_places(
     condemned.sort_unstable();
     if !condemned.is_empty() {
         trace.say(format!(
-            "{} frames set aside: their place contradicts the settled frames (free space where those saw surface)",
+            "{} frames set aside: their place contradicts the settled frames (empty space where those saw surface)",
             condemned.len()
         ));
     }
@@ -2158,9 +2128,10 @@ fn finish(
         .collect();
     let largest = moves.iter().copied().fold(0.0, f64::max);
     let mut changed: Vec<usize> = Vec::new();
-    let mut why = String::from(
-        "Nothing to improve: the frames already fit each other to within a millimetre.",
-    );
+    // The prefix the decision text below matches on: the pass is left as stored because
+    // every frame already fits its neighbours there.
+    const FITS_AS_STORED: &str = "Every frame fits its neighbours as stored.";
+    let mut why = String::from(FITS_AS_STORED);
     if largest > s.min_move_mm {
         pass.cancelled()?;
         let h =
@@ -2245,7 +2216,7 @@ fn finish(
                 report.moved = false;
                 trace.say("whole-pass move refused: the moves stay within the noise of the pair fits".into());
                 why = String::from(
-                    "No clear gain: the new places differ from the stored ones by no more than the depth noise moves a pair fit here, so the pass is left as it was stored.",
+                    "No clear gain: the new places differ from the stored ones by no more than the depth noise itself moves a pair fit, so the pass is left as stored.",
                 );
             }
         }
@@ -2255,7 +2226,7 @@ fn finish(
             } else if h.small_gain(s) || few {
                 "No clear gain: some frames may stand slightly wrong, but better places for them could not be proven."
             } else {
-                "No clear gain: new places for the frames did not predict hidden frames better."
+                "No clear gain: the new places fit the frames left out of the check no better than the stored ones."
             });
         }
     }
@@ -2274,7 +2245,7 @@ fn finish(
             report.moved = false;
             poses = pass.poses.clone();
             why = String::from(
-                "No clear gain: new places for the frames introduced free-space contradictions.",
+                "No clear gain: the new places would put surface where other frames saw empty space.",
             );
         }
     }
@@ -2327,7 +2298,7 @@ fn finish(
             let fits = 100.0 * (e.quality() / usual.quality).min(1.0);
             Verdict::SetAside(if e.contradicts_by_free_for(part.len(), s, &usual) {
                 format!(
-                    "It lies where the rest of the pass saw free space ({:.1} % of the compared points), and {fits:.0} % of the shared surface fits.",
+                    "It lies where the rest of the pass saw empty space ({:.1} % of the compared points), and {fits:.0} % of the shared surface fits.",
                     100.0 * e.conflict()
                 )
             } else {
@@ -2344,12 +2315,12 @@ fn finish(
             )
         } else if e.fit_judged < s.min_judged {
             Verdict::NotChecked(
-                "Too little surface is shared with the rest of the scan to tell.".into(),
+                "Too little surface is shared with the rest of the pass to tell.".into(),
             )
         } else if excused {
-            Verdict::NotChecked("It does not fit the rest of the scan as stored, but would fit if the rest had drifted, which could not be proven.".into())
+            Verdict::NotChecked("It does not fit the rest of the pass as stored, but would fit if the rest had drifted, which could not be proven.".into())
         } else {
-            Verdict::NotChecked("It does not contradict the rest of the scan, but too little shape holds its exact place.".into())
+            Verdict::NotChecked("It does not contradict the rest of the pass, but too little shape holds its exact place.".into())
         };
         if let (false, false, Some(motion)) = (place.contradicts, ambiguous_jump, place.motion) {
             for &i in part {
@@ -2399,14 +2370,14 @@ fn finish(
         parts[main_at] = rest;
         parts.push(condemned.clone());
         verdicts.push(Verdict::SetAside(
-            "Too much of what the settled frames saw lies in free space at this place, so its place cannot be determined.".into(),
+            "Too much of what the rest of the pass saw lies in empty space at this place, so its place could not be determined.".into(),
         ));
         aside.push(parts.len() - 1);
         // Nothing may be reported as improved when every move was taken back.
         if report.moved && poses.iter().enumerate().all(|(i, p)| *p == pass.poses[i]) {
             report.moved = false;
             why = String::from(
-                "No clear gain: every frame that would move stands where the settled frames saw free space, so the pass is left as it was stored.",
+                "No clear gain: every frame that would move stands where the rest of the pass saw empty space, so the pass is left as stored.",
             );
         }
     }
@@ -2443,14 +2414,17 @@ fn finish(
         .copied()
         .filter(|i| condemned.binary_search(i).is_err())
         .collect();
-    report.flat_symmetry_risk = flat_surfaces_dominate(
-        &pass.frames,
-        &main_kept,
-        &poses,
-        few_frames,
-        few_turn,
-        weak_shape_frames,
-    );
+    // The turn warning belongs to a pass the check changed: on a pass left exactly as stored
+    // (nothing moved, nothing set aside) it is noise, also right after "nothing to improve".
+    report.flat_symmetry_risk = (report.moved || !aside.is_empty())
+        && flat_surfaces_dominate(
+            &pass.frames,
+            &main_kept,
+            &poses,
+            few_frames,
+            few_turn,
+            weak_shape_frames,
+        );
     let raw_groups: Vec<Group> = parts
         .iter()
         .zip(verdicts)
@@ -2460,8 +2434,8 @@ fn finish(
     // are reported as runs instead of hundreds of single-frame entries.
     report.groups = fold_not_checked(raw_groups);
     if !report.moved && !aside.is_empty() {
-        report.left_why = if why.starts_with("Nothing to improve") {
-            "The kept frames already fit each other to within a millimetre.".into()
+        report.left_why = if why.starts_with(FITS_AS_STORED) {
+            "The kept frames fit each other as stored.".into()
         } else {
             why
         };
@@ -2469,11 +2443,11 @@ fn finish(
     } else if report.moved {
         report.decision = Decision::Changed;
     } else {
-        // "Nothing to improve" claims the pass is sound; "No clear gain" still needs to name any
-        // sparse views or unchecked frames that could not be judged.
+        // A pass left as stored because every frame fits claims the pass is sound; a "No clear
+        // gain" still needs to name any sparse views or unchecked frames that could not be judged.
         let mut but: Vec<String> = Vec::new();
         if sparse_views {
-            but.push("the free space between them could not be checked everywhere".into());
+            but.push("some frames have too few depth points, so empty space could not be checked everywhere".into());
         }
         if unchecked > 0 {
             but.push(format!(
@@ -2486,9 +2460,9 @@ fn finish(
             ));
         }
         if !but.is_empty() {
-            if why.starts_with("Nothing to improve") {
+            if why.starts_with(FITS_AS_STORED) {
                 why = format!(
-                    "The frames already fit each other to within a millimetre, but {}.",
+                    "Every frame fits its neighbours as stored, but {}.",
                     but.join(" and ")
                 );
             } else {
@@ -2787,7 +2761,8 @@ mod tests {
 
     #[test]
     fn summary_is_truthful_for_sparse_unchecked_short_and_flat_symmetry_cases() {
-        // 1. Short pass (14 frames in main, 13 moved, 0 unchecked): must say "places of the others improved".
+        // 1. Short pass (14 frames in main, 13 moved, 0 set aside, 0 unchecked): the summary
+        //    counts the moved frames and claims nothing about a "0 set aside".
         let mut r = unchanged(&[], "");
         r.decision = Decision::Changed;
         r.moved = true;
@@ -2795,11 +2770,11 @@ mod tests {
         r.groups = vec![group(&(0..14).collect::<Vec<_>>(), Verdict::Main)];
         let s = r.summary();
         assert!(
-            s.contains("the places of the others improved"),
+            s.contains("13 frames moved to a better place") && !s.contains("set aside"),
             "short pass all-moved summary wrong: {s}"
         );
 
-        // 2. Even 1 unchecked frame must prevent "the places of the others improved".
+        // 2. Even 1 unchecked frame is named next to the moved count.
         let mut r = unchanged(&[], "");
         r.decision = Decision::Changed;
         r.moved = true;
@@ -2810,19 +2785,24 @@ mod tests {
         ];
         let s = r.summary();
         assert!(
-            !s.contains("the places of the others improved")
-                && s.contains("49 frames improved")
-                && s.contains("1 frame not checked"),
-            "unchecked frame contradicted by 'others improved': {s}"
+            s.contains("49 frames moved to a better place") && s.contains("1 frame not checked"),
+            "unchecked frame missing from the summary: {s}"
         );
 
-        // 3. Sparse views and flat-surface symmetry risk both appear on Changed summaries.
+        // 3. At most one uncertainty sentence, the flat-surface one first; sparse views alone
+        //    give the sparse sentence.
         r.sparse_views = true;
         r.flat_symmetry_risk = true;
         let s = r.summary();
         assert!(
-            s.contains("free space") && s.contains("Flat surfaces dominate"),
-            "missing sparse or flat-surface warning: {s}"
+            s.contains("Flat surfaces dominate") && !s.contains("too few depth points"),
+            "more than one uncertainty sentence, or the wrong one: {s}"
+        );
+        r.flat_symmetry_risk = false;
+        let s = r.summary();
+        assert!(
+            s.contains("too few depth points") && !s.contains("Flat surfaces"),
+            "sparse sentence missing: {s}"
         );
     }
 
