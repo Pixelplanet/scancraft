@@ -22,8 +22,9 @@ use scancraft_slam::{HintKind, Tracker, TrackerConfig, TrackingState};
 use std::time::Instant;
 
 const N: usize = 32;
-const CASES: [&str; 10] = [
-    "round", "print", "few", "gap", "mixed", "grey", "close", "trap", "exit", "reverse",
+const CASES: [&str; 12] = [
+    "round", "print", "few", "gap", "mixed", "grey", "close", "trap", "exit", "reverse", "block",
+    "alone",
 ];
 
 struct Input {
@@ -51,11 +52,93 @@ fn print(frame: &mut SensorFrame, k: usize) -> Pose {
     }
 }
 
+// An alternative to stickers on the rotating fixture. The front of mock.rs's
+// block faces both cameras throughout this short arc. Stickers affect IR only.
+fn block_stickers() -> [Vec3; 7] {
+    let q = glam::Quat::from_rotation_z(22f32.to_radians());
+    [
+        (-11., 8.),
+        (6., 6.),
+        (-3., 17.),
+        (12., 21.),
+        (-12., 28.),
+        (2., 33.),
+        (12., 42.),
+    ]
+    .map(|(x, z)| Vec3::new(-62., -14., 0.) + q * Vec3::new(x, -15., z))
+}
+
+fn paint_block(frame: &mut SensorFrame, truth: Pose) {
+    let ir = frame.ir.as_mut().unwrap();
+    let rig = ir.rig.as_ref().unwrap();
+    let k = rig.intrinsics;
+    let camera = truth.inverse();
+    let n =
+        (camera.q * (glam::DQuat::from_rotation_z(22f64.to_radians()) * DVec3::NEG_Y)).as_vec3();
+    for centre in block_stickers() {
+        let p = camera.apply(centre.as_dvec3()).as_vec3();
+        for (im, baseline, offset) in [
+            (&mut ir.left, 0., 0.),
+            (
+                ir.right.as_mut().unwrap(),
+                rig.baseline_mm,
+                rig.disparity_offset_px,
+            ),
+        ] {
+            let c = p - Vec3::X * baseline;
+            let u = (k.cx + offset + k.fx * c.x / c.y).round() as usize;
+            let v = (k.cy - k.fy * c.z / c.y).round() as usize;
+            assert!(n.dot(c) < 0.);
+            if baseline == 0. {
+                let depth = frame
+                    .depth
+                    .as_ref()
+                    .unwrap()
+                    .get_depth_mm(u as u32, v as u32)
+                    .unwrap();
+                assert!(
+                    (depth - c.y).abs() < 1.,
+                    "block sticker hidden or outside face"
+                );
+            }
+            let width = im.width as usize;
+            for y in v - 18..=v + 18 {
+                for x in u - 18..=u + 18 {
+                    let i = y * width + x;
+                    let mut sum = 0u32;
+                    for sub in 0..9 {
+                        let dx = (sub % 3 - 1) as f32 / 3.;
+                        let dy = (sub / 3 - 1) as f32 / 3.;
+                        let ray = Vec3::new(
+                            (x as f32 + dx - k.cx - offset) / k.fx,
+                            1.,
+                            (k.cy - y as f32 - dy) / k.fy,
+                        );
+                        let d = (ray * (n.dot(c) / n.dot(ray))).distance(c);
+                        sum += if d <= 3. {
+                            250
+                        } else if d <= 4.5 {
+                            12
+                        } else {
+                            im.data[i] as u32
+                        };
+                    }
+                    im.data[i] = ((sum + 4) / 9) as u8;
+                }
+            }
+        }
+    }
+}
+
 fn render(case: &str, seed: u64, config: &ScanConfig) -> Vec<Input> {
     let motion = MockMotion {
         smooth_textured_vase: matches!(case, "round" | "trap" | "reverse" | "close"),
-        spin_cue_only_on_object: matches!(case, "round" | "grey" | "close"),
-        table_markers: if case == "mixed" { 26 } else { 0 },
+        spin_cue_only_on_object: matches!(case, "round" | "grey" | "close" | "block" | "alone"),
+        table_markers: if matches!(case, "mixed" | "block") {
+            26
+        } else {
+            0
+        },
         ..if case == "close" {
             // Short SC2 from tests/colour_geometry.rs.
             MockMotion {
@@ -93,6 +176,9 @@ fn render(case: &str, seed: u64, config: &ScanConfig) -> Vec<Input> {
             } else {
                 Pose::of(&MockDevice::scan_truth(config, &motion, view as u64 + 1))
             };
+            if matches!(case, "block" | "alone") {
+                paint_block(&mut frame, truth);
+            }
             // Isolate sticker availability in the IR channel. The RGB and depth
             // pictures stay unchanged while the IR field of view narrows.
             let ir = frame.ir.as_mut().unwrap();
@@ -219,8 +305,14 @@ fn track(case: &str, inputs: &[Input], config: ScanConfig) -> Vec<Observation> {
     if config.tracking == TrackingMode::GlobalMarker {
         // Known reference layout, even when no sticker is in view. No frame poses supplied.
         let mut map = MarkerMap::new();
-        for [x, y] in MOCK_MARKERS {
-            map.add(Vec3::new(x, y, 0.), 6.);
+        if matches!(case, "block" | "alone") {
+            for p in block_stickers() {
+                map.add(p, 6.);
+            }
+        } else {
+            for [x, y] in MOCK_MARKERS {
+                map.add(Vec3::new(x, y, 0.), 6.);
+            }
         }
         options.global_markers = GlobalMarkerStep::Track(map);
     }
@@ -293,6 +385,7 @@ fn combine(
     markers: &[Observation],
     handheld: bool,
     check_spin: bool,
+    check_leader: bool,
 ) -> Vec<Option<Pose>> {
     if handheld {
         // One rigid scene. Only a strong colour solution can place the page.
@@ -328,6 +421,27 @@ fn combine(
                     .then_some(a)
             })
             .collect();
+    }
+    // A desk can outvote a small cluster on the part. On this offline
+    // experiment reject the entire marker run on a credible conflict.
+    if check_leader {
+        let (a, origin) = anchors[0];
+        let motion = |track: &[Observation], i: usize| {
+            (track[a].cropped && track[i].cropped).then_some(())?;
+            Some(origin.then(&track[a].pose?.inverse()).then(&track[i].pose?))
+        };
+        for &(i, marker) in &anchors[1..] {
+            if let Some((f, c)) = motion(feature, i).zip(motion(color, i)) {
+                if feature[a].spin_mm > 10.
+                    && feature[i].spin_mm > 10.
+                    && agrees(f, c)
+                    && !agrees(f, marker)
+                    && !agrees(c, marker)
+                {
+                    return vec![None; out.len()];
+                }
+            }
+        }
     }
     for pair in anchors.windows(2) {
         let [(a, start), (b, end)] = [pair[0], pair[1]];
@@ -451,12 +565,16 @@ fn main() {
             .map(|o| o.spin_mm.round() as i32)
             .collect::<Vec<_>>()
     );
-    for (name, check) in [("NoSpinVeto", false), ("Combined", true)] {
+    for (name, spin, leader) in [
+        ("NoSpinVeto", false, true),
+        ("NoLeaderVeto", true, false),
+        ("Combined", true, true),
+    ] {
         score(
             &case,
             name,
             &inputs,
-            &combine(&f, &c, &m, handheld, check),
+            &combine(&f, &c, &m, handheld, spin, leader),
             false,
         );
     }
@@ -492,13 +610,17 @@ mod tests {
             };
         }
         let c = f.clone();
-        let p = combine(&f, &c, &m, false, true);
+        let p = combine(&f, &c, &m, false, true, true);
         assert_eq!(p[4], local(104.).pose);
         assert_eq!(p[7], None);
         f[3].spin_mm = 0.;
-        assert_eq!(combine(&f, &c, &m, false, true)[4], None);
+        assert_eq!(combine(&f, &c, &m, false, true, true)[4], None);
         f[3] = c[3];
         m[6].pose = local(120.).pose;
-        assert_eq!(combine(&f, &c, &m, false, true)[4], None);
+        assert!(combine(&f, &c, &m, false, true, true)
+            .iter()
+            .all(Option::is_none));
+        assert!(combine(&f, &c, &m, false, true, false)[6].is_some());
+        assert_eq!(combine(&f, &c, &m, false, true, true)[4], None);
     }
 }
