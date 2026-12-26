@@ -19,7 +19,7 @@ use crate::IoError;
 
 pub mod save;
 
-pub use save::{has_pending_save, inspect_save_folders_read_only, is_save_folder_name, save_record_may_exist, save_set, settle_save_folders, ReadOnlySave, Settled};
+pub use save::{inspect_save_folders_read_only, is_save_folder_name, save_record_may_exist, save_set, settle_save_folders, ReadOnlySave, Settled};
 
 /// Writes `bytes` to `<path>.tmp`, flushes it to disk and renames it over `path`. An interrupted
 /// or failed write leaves the previous `path` untouched (at worst a stray `.tmp` beside it).
@@ -52,6 +52,11 @@ thread_local! {
     static BLOCKED: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
     static BLOCKED_REMOVAL: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
     static WRITTEN: std::cell::RefCell<Vec<(PathBuf, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// Test hook: fail once, `after` operation boundaries past the first armed hook's failure
+    /// (the put-back after a first failure). Counted from the first hook's failure.
+    static SECOND_AFTER: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    static SECOND_COUNT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static FIRST_FIRED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// The key of a project folder in the per-root lock registry: the canonical path when it can be
@@ -68,6 +73,17 @@ pub(crate) fn save_root_key(root: &Path) -> PathBuf {
 pub fn arm_op_hook(at: Option<u64>, stop: bool) {
     OP_COUNT.with(|c| c.set(0));
     OP_HOOK.with(|h| h.set(at.map(|at| (at, if stop { OpHook::Stop } else { OpHook::Fail }))));
+    SECOND_AFTER.with(|h| h.set(None));
+    SECOND_COUNT.with(|c| c.set(0));
+    FIRST_FIRED.with(|f| f.set(false));
+}
+
+/// Arms a second, one-shot failure `after` operation boundaries past the first armed hook's
+/// failure (without resetting the count): the put-back after a first failure. `None` disarms.
+#[doc(hidden)]
+pub fn arm_second_op_hook(after: Option<u64>) {
+    SECOND_AFTER.with(|h| h.set(after));
+    SECOND_COUNT.with(|c| c.set(0));
 }
 
 /// Counts one operation boundary; at the armed one, stops the process or fails the operation.
@@ -77,13 +93,30 @@ pub(crate) fn op_hook() -> io::Result<()> {
         c.set(n + 1);
         n
     });
+    // The second hook: a one-shot failure a number of boundaries past the first hook's failure.
+    if FIRST_FIRED.with(|f| f.get()) {
+        if let Some(after) = SECOND_AFTER.with(|h| h.get()) {
+            let count = SECOND_COUNT.with(|cell| {
+                let n = cell.get() + 1;
+                cell.set(n);
+                n
+            });
+            if count >= after {
+                SECOND_AFTER.with(|h| h.set(None));
+                return Err(op_hook_error());
+            }
+        }
+    }
     let Some((at, kind)) = OP_HOOK.with(|h| h.get()) else { return Ok(()) };
     if n != at {
         return Ok(());
     }
     match kind {
         OpHook::Stop => std::process::exit(86),
-        OpHook::Fail => Err(op_hook_error()),
+        OpHook::Fail => {
+            FIRST_FIRED.with(|f| f.set(true));
+            Err(op_hook_error())
+        }
     }
 }
 
@@ -291,16 +324,62 @@ pub fn rel_string(path: &Path) -> String {
     path.components().map(|c| c.as_os_str().to_string_lossy()).collect::<Vec<_>>().join("/")
 }
 
-/// The wide (verbatim) form of a path for the Windows API.
+/// The wide (verbatim) form of a path for the Windows API: absolute, normalised, and prefixed
+/// with `\\?\` (UNC paths as `\\?\UNC\...`), so paths over 260 characters work (F9). Already
+/// verbatim paths (`\\?\`, `\\.\`) pass through unchanged.
 #[cfg(windows)]
 fn verbatim_wide(path: &Path) -> io::Result<Vec<u16>> {
     use std::os::windows::ffi::OsStrExt;
-    let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    let absolute = absolutize(path)?;
+    let wide: Vec<u16> = absolute.as_os_str().encode_wide().collect();
     if wide.iter().any(|&c| c == 0) {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("{} contains a NUL byte", path.display())));
     }
+    let mut wide = to_verbatim_wide(&wide);
     wide.push(0);
     Ok(wide)
+}
+
+/// Makes `path` absolute (against the current directory) and removes `.` and `..` textually: the
+/// `\\?\` form does not resolve them itself.
+#[cfg(windows)]
+fn absolutize(path: &Path) -> io::Result<PathBuf> {
+    use std::path::Component;
+    let joined = if path.is_absolute() { path.to_path_buf() } else { std::env::current_dir()?.join(path) };
+    let mut out = PathBuf::new();
+    for c in joined.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    Ok(out)
+}
+
+/// The `\\?\` prefix added to an absolute wide path (no trailing NUL): already-verbatim paths
+/// pass through, a UNC path (`\\server\share`) becomes `\\?\UNC\server\share`. Works on the wide
+/// characters alone, so it is testable off Windows.
+#[cfg(any(windows, test))]
+fn to_verbatim_wide(wide: &[u16]) -> Vec<u16> {
+    const BS: u16 = b'\\' as u16;
+    let q = b'?' as u16;
+    let dot = b'.' as u16;
+    if wide.len() >= 4 && wide[0] == BS && wide[1] == BS && (wide[2] == q || wide[2] == dot) && wide[3] == BS {
+        return wide.to_vec();
+    }
+    let unc = wide.len() >= 2 && wide[0] == BS && wide[1] == BS;
+    let mut out = Vec::with_capacity(wide.len() + 8);
+    out.extend_from_slice(&[BS, BS, q, BS]);
+    if unc {
+        out.extend_from_slice(&[b'U' as u16, b'N' as u16, b'C' as u16, BS]);
+        out.extend_from_slice(&wide[2..]);
+    } else {
+        out.extend_from_slice(wide);
+    }
+    out
 }
 
 /// A no-replace rename: fails rather than replacing an existing destination. Linux has an atomic
@@ -363,6 +442,13 @@ pub fn own_save_path(rel: &str) -> bool {
     first == "outputs" || first.strip_prefix("pass-").is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
 }
 
+/// Whether a save of this thread may not touch `path` because a test holds it open as another
+/// program would on Windows: [`block_replacing`] (no replace, no rename of it) or
+/// [`block_removals`] (no removal). The save's own renames ask this before every move.
+pub(crate) fn held_by_test(path: &Path) -> bool {
+    BLOCKED.with(|b| b.borrow().as_deref() == Some(path)) || BLOCKED_REMOVAL.with(|b| b.borrow().as_deref() == Some(path))
+}
+
 /// `fs::remove_file`, retried for a moment on Windows when another program briefly holds the
 /// file open (the same errors [`rename_replace`] waits on).
 pub(crate) fn remove_waiting(path: &Path) -> io::Result<()> {
@@ -381,16 +467,6 @@ pub(crate) fn remove_waiting(path: &Path) -> io::Result<()> {
         }
     }
     unreachable!()
-}
-
-/// Renames `tmp` over `to`, refused when `to` is the file [`block_replacing`] holds (a test:
-/// another program holds it open on Windows).
-pub(crate) fn put_in_place(tmp: &Path, to: &Path) -> io::Result<()> {
-    if BLOCKED.with(|b| b.borrow().as_deref() == Some(to)) {
-        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "used by another program (test)"));
-    }
-    op_hook()?;
-    after_op(rename_replace(tmp, to))
 }
 
 /// For tests of saving: the file `path` cannot be replaced by a save of this thread, as one that
@@ -497,9 +573,8 @@ pub fn free_space(path: &Path) -> io::Result<u64> {
 
 #[cfg(windows)]
 fn free_space_of(path: &Path) -> io::Result<u64> {
-    use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
-    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    let wide = verbatim_wide(path)?;
     let mut free = 0u64;
     // SAFETY: `wide` is NUL-terminated and outlives the call; the out-pointers are valid or null.
     let ok = unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), &mut free, std::ptr::null_mut(), std::ptr::null_mut()) };

@@ -1,29 +1,37 @@
 //! The save of a project folder: the whole new set of files is written into a folder of its own
 //! inside the project folder (`.scancraft-save-<id>/`), recorded in `commit.json`, and only then
-//! swapped in with replacing renames, the project file last. An interrupted swap is only ever
-//! *finished*, never undone: [`settle_save_folders`] runs on the open (with the lock) and before
-//! every save, finishes a recorded swap whose project file on disk is still the recorded old or
-//! new one, and sets every other save folder aside as `unfinished-save-<date>-<n>/`, which never
-//! blocks anything, is never read as part of the project and is not taken into a bundle. A save
-//! that fails before its record is written deletes its own folder at once (the data are still in
-//! memory, the project on disk is untouched); one that fails during the swap keeps record and
-//! folder, and the next save or open finishes it. Only the small project file is hashed in full,
-//! so a save never reads all its data twice. `docs/reports/2026-12-26-save-memory.md` describes
-//! the design and what an interruption leaves at each point.
+//! swapped in. **A save that cannot finish goes back at once** — an unfinished swap exists only
+//! after a crash or a power loss (the design: `docs/reports/2026-12-26-save-memory.md`).
 //!
-//! Two rules decide every doubtful case: (a) a file is only replaced or deleted by the clean-up
-//! when it is certain that this belongs to the interrupted save — otherwise nothing is deleted;
-//! (b) the user can always save again and open the project again — no state blocks for ever.
-//! Concretely: a record that cannot be read just now is not "no record" (four different answers,
-//! [`RecordState`]); a record names the folders it supersedes, so an older record never acts
-//! after a newer save succeeded; the record keeps what every place held when it was written, and
-//! a place that changed meanwhile is never overwritten or removed; a staged file that has
-//! vanished is only believed when its place still holds what was staged (length and a short
-//! fingerprint); and a save record of another host counts as ended once this process holds the
-//! project's lock ([`crate::lock::project_lock_held`]).
+//! 1. Everything is staged as before (streamed, one pass's files at a time); the record is written
+//!    last, before anything is replaced.
+//! 2. The swap moves file by file, the project file last: the old file is renamed into the save
+//!    folder (`old/`), then the new one into its place. Old files stay until the whole swap is
+//!    done; only then the folder goes away (the record first). Removed files are moved into `old/`
+//!    too, never deleted outright.
+//! 3. Any error during the swap while the program runs (held file, no permission, full drive, a
+//!    staged file missing or short): everything done is put back from the old files, and the error
+//!    says the project on disk is unchanged. Held files are retried for about two seconds first.
+//!    If putting back fails too, the record stays — the state after a crash.
+//! 4. An open or a save that finds a record (crash, power loss) looks at each file and either
+//!    **finishes** (every staged file there and whole) or **puts back** (every old file there);
+//!    finishing is preferred. Both are plain loops over the record. A held file is retried, then
+//!    the user reads "… is used by another program; try again" and nothing else changes.
+//! 5. When neither is possible (files lost, somebody wrote other files later): **never block**.
+//!    The folder is moved aside as `unfinished-save-<date>-<n>/`, what is on disk is opened, and
+//!    one sentence says the project may hold files of two saves, which folder holds the rest, and
+//!    that it should be kept until the project was checked. Saving works again from then on.
+//! 6. One record at a time: a save first settles an existing record by rule 4 or 5 and never
+//!    writes a second one beside it. Of two records (two computers), the one whose old project
+//!    file matches is handled, the other is moved aside by rule 5.
+//! 7. A save says "saved" only when its own swap has finished.
+//!
+//! Two rules decide every doubtful case: (a) a file is only replaced, moved or deleted when it is
+//! certain that it belongs to this save — otherwise nothing is touched; (b) the user can always
+//! save again and open the project again — no state blocks for ever.
 
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs::{self, File, Metadata};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -33,11 +41,11 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::lock::{project_lock_held, read_holder, Holder, Liveness, LockFile, Owner, ProcessProbe};
+use crate::lock::{project_lock_held, Liveness, Owner};
 use crate::IoError;
 
 use super::{
-    after_op, civil_utc, is_safe_relative, mtime_ns, op_hook, own_save_path, put_in_place, rel_string, remove_waiting, rename_noreplace, rename_replace,
+    after_op, civil_utc, held_by_test, is_safe_relative, mtime_ns, op_hook, own_save_path, rel_string, remove_waiting, rename_noreplace, rename_replace,
     save_root_key, sha256_file, unix_now,
 };
 
@@ -49,7 +57,9 @@ pub const SET_ASIDE_PREFIX: &str = "unfinished-save-";
 pub const COMMIT_FILE: &str = "commit.json";
 /// The owner inside a save folder, written first, so a folder without a record still says whose it is.
 pub const OWNER_FILE: &str = "owner.json";
-const COMMIT_FORMAT: u32 = 1;
+/// The subfolder of a save folder the old files are moved into during the swap.
+const OLD_AREA: &str = "old";
+const COMMIT_FORMAT: u32 = 2;
 
 /// Whether `name` is a save folder or a set-aside one (never part of the project, never bundled).
 pub fn is_save_folder_name(name: &str) -> bool {
@@ -64,11 +74,10 @@ fn save_token(name: &str) -> Option<&str> {
     (parts.len() == 3 && parts.iter().all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_hexdigit()))).then_some(token)
 }
 
-/// The time a save folder's name records (the middle token group, ns since 1970): the order saves
-/// happened in, which the name's sort order is not.
-fn save_token_time(name: &str) -> Option<u64> {
-    let token = save_token(name)?;
-    u64::from_str_radix(token.split('-').nth(1)?, 16).ok()
+/// Whether `rel` is a path this project's own save can write: [`own_save_path`], and not the save
+/// folder's own `old/` area.
+fn record_path_ok(rel: &str) -> bool {
+    is_safe_relative(rel) && own_save_path(rel) && rel.split('/').next() != Some(OLD_AREA)
 }
 
 /// What a file's place held when the record was written: its length and time of change.
@@ -99,40 +108,41 @@ fn times_equal(a: u64, b: u64) -> bool {
     (1..=24).contains(&hours) && diff % HOUR_NS == 0
 }
 
-/// The stamp of the file at `path` as a place state.
 fn place_stamp_of(meta: &Metadata) -> PlaceStamp {
     PlaceStamp { len: meta.len(), mtime_ns: mtime_ns(meta) }
 }
 
-/// One file of a save's record: its path relative to the project folder, its byte length (checked
-/// before it is put in place), whether the save can do without it, what its place held when the
-/// record was written, and a short fingerprint of the staged content.
+/// One file of a save's record: its path relative to the project folder, the byte length and a
+/// short fingerprint of the staged (new) content, whether the save can do without it, what its
+/// place held when the record was written, and a fingerprint of that old content (empty when there
+/// was none or it could not be read — such a place is never treated as still holding the old file).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CommitFile {
     pub path: String,
     pub len: u64,
     #[serde(default)]
     pub optional: bool,
-    /// What the file's place held when the record was written (nothing, or length and change
-    /// time): a place that no longer holds that is never overwritten.
     #[serde(default)]
     pub place: Option<PlaceStamp>,
-    /// SHA-256 over the first and last 64 KiB of the staged file: what its place must hold when
-    /// the staged copy is already gone.
+    /// SHA-256 over the first and last 64 KiB of the staged file.
     #[serde(default)]
     pub sha: String,
+    /// SHA-256 over the first and last 64 KiB of the old file at the place.
+    #[serde(default)]
+    pub old_sha: String,
 }
 
-/// A file the save removes once its own files are in place, with what its place held when the
-/// record was written: it is only removed when it is still the one that was there.
+/// A file the save removes once its own files are in place (moved into the save folder, so a
+/// put-back restores it), with what its place held when the record was written.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CommitRemoval {
     pub path: String,
     #[serde(default)]
     pub place: Option<PlaceStamp>,
+    #[serde(default)]
+    pub len: u64,
     /// Fingerprint of the file at its place when the record was written; empty when it could not
-    /// be read then — such a removal is not done on the stamp alone (rule a: nothing is deleted
-    /// unless it is certain).
+    /// be read then — such a removal is never done (rule a).
     #[serde(default)]
     pub sha: String,
 }
@@ -151,14 +161,9 @@ pub struct CommitRecord {
     pub project_new_sha256: String,
     /// The new files in the order they are put in place (the project file last).
     pub files: Vec<CommitFile>,
-    /// Files already in the folder that this save removes after its files are in place.
+    /// Files already in the folder that this save moves into its folder after its files are in place.
     #[serde(default)]
     pub removals: Vec<CommitRemoval>,
-    /// Save folders this save replaces: once this record exists, they are cleared (their record
-    /// first, then the folder) and never act again. The removals still open in them are carried
-    /// into this record.
-    #[serde(default)]
-    pub supersedes: Vec<String>,
 }
 
 /// The save running on this thread, if any: where its folder is and what it has written.
@@ -172,8 +177,7 @@ struct Set {
 
 thread_local! {
     static SET: RefCell<Option<Set>> = const { RefCell::new(None) };
-    /// Test hook: the next `n` reads (and metadata lookups) of this path fail as if another
-    /// program held the file open, then they work.
+    /// Test hook: the next `n` reads of this path fail as if another program held the file open.
     static BLOCKED_READS: RefCell<Option<(PathBuf, u32)>> = const { RefCell::new(None) };
 }
 
@@ -270,20 +274,13 @@ pub(crate) fn try_root(root: &Path) -> Option<RootGuard> {
     }
 }
 
-/// For tests: hold the per-root lock as another thread's running save would.
-#[doc(hidden)]
-pub fn hold_root_for_test(root: &Path) -> Option<RootGuard> {
-    try_root(root)
-}
-
-/// The sentence when a save of this project is still running on this computer.
 fn busy_sentence() -> String {
     "a save of this project is still running on this computer; wait for it to end, then save again".to_string()
 }
 
-/// For tests: the next `n` reads and metadata lookups of `path` fail as if another program held
-/// the file open (a virus scanner, a sync client), then they work. `None`: every read works.
-#[doc(hidden)]
+/// For tests: the next `n` reads of `path` fail as if another program held the file open (a virus
+/// scanner, a sync client), then they work. `None`: every read works.
+#[cfg(test)]
 pub fn block_reads(path: Option<(&Path, u32)>) {
     BLOCKED_READS.with(|b| *b.borrow_mut() = path.map(|(p, n)| (p.to_path_buf(), n)));
 }
@@ -302,91 +299,52 @@ fn read_blocked(path: &Path) -> bool {
     })
 }
 
-/// The one plain sentence when a file cannot be read just now (after the retries).
+/// Runs `f` on `path` with the read retries: a file another program briefly holds open is retried
+/// for about two seconds, then the error is returned. `Ok(None)` when the file is not there. One
+/// hooked operation per call (the stop and fail matrices count these).
+fn waiting<T>(path: &Path, f: impl Fn(&Path) -> io::Result<T>) -> io::Result<Option<T>> {
+    op_hook()?;
+    let mut wait = Duration::from_millis(20);
+    for attempt in 0..9 {
+        let blocked = read_blocked(path);
+        if !blocked {
+            match f(path) {
+                Ok(v) => return Ok(Some(v)),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+                Err(e) if attempt == 8 => return Err(e),
+                Err(_) => {}
+            }
+        } else if attempt == 8 {
+            return Err(io::Error::new(io::ErrorKind::Other, "held by another program (test)"));
+        }
+        std::thread::sleep(wait);
+        wait = (wait * 2).min(Duration::from_millis(500));
+    }
+    unreachable!()
+}
+
+fn read_waiting(path: &Path) -> io::Result<Option<Vec<u8>>> {
+    waiting(path, |p| fs::read(p))
+}
+
+fn meta_waiting(path: &Path) -> io::Result<Option<Metadata>> {
+    waiting(path, |p| fs::symlink_metadata(p))
+}
+
+fn sha256_waiting(path: &Path) -> io::Result<Option<String>> {
+    waiting(path, |p| sha256_file(p))
+}
+
+fn fingerprint_waiting(path: &Path) -> io::Result<Option<String>> {
+    waiting(path, |p| fingerprint_file(p))
+}
+
 fn unreadable_sentence(path: &Path) -> String {
     format!("{} could not be read just now, probably because another program has it open; try again", path.display())
 }
 
-/// Reads a small file, retrying when another program briefly holds it open (the pattern of
-/// `remove_waiting`: about two seconds, then the error). `Ok(None)` when it is not there. The test
-/// hook counts one operation for the whole read, so the stop and fail matrices see one operation.
-fn read_waiting(path: &Path) -> io::Result<Option<Vec<u8>>> {
-    op_hook()?;
-    let mut wait = Duration::from_millis(20);
-    for attempt in 0.. {
-        if read_blocked(path) {
-            if attempt < 8 {
-                std::thread::sleep(wait);
-                wait = (wait * 2).min(Duration::from_millis(500));
-                continue;
-            }
-            return Err(io::Error::new(io::ErrorKind::Other, "held by another program (test)"));
-        }
-        match fs::read(path) {
-            Ok(bytes) => return Ok(Some(bytes)),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(_) if attempt < 8 => {
-                std::thread::sleep(wait);
-                wait = (wait * 2).min(Duration::from_millis(500));
-            }
-            Err(e) => return Err(e),
-        }
-    }
-    unreachable!()
-}
-
-/// The metadata of a file, with the same retry as [`read_waiting`]. `Ok(None)` when it is not
-/// there. Not a hooked operation (a metadata lookup changes nothing; the content reads around it
-/// are hooked).
-fn meta_waiting(path: &Path) -> io::Result<Option<Metadata>> {
-    let mut wait = Duration::from_millis(20);
-    for attempt in 0.. {
-        if read_blocked(path) {
-            if attempt < 8 {
-                std::thread::sleep(wait);
-                wait = (wait * 2).min(Duration::from_millis(500));
-                continue;
-            }
-            return Err(io::Error::new(io::ErrorKind::Other, "held by another program (test)"));
-        }
-        match fs::symlink_metadata(path) {
-            Ok(m) => return Ok(Some(m)),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(_) if attempt < 8 => {
-                std::thread::sleep(wait);
-                wait = (wait * 2).min(Duration::from_millis(500));
-            }
-            Err(e) => return Err(e),
-        }
-    }
-    unreachable!()
-}
-
-/// The SHA-256 of a small file, with the same retry as [`read_waiting`]. `Ok(None)` when it is
-/// not there.
-fn sha256_waiting(path: &Path) -> io::Result<Option<String>> {
-    op_hook()?;
-    let mut wait = Duration::from_millis(20);
-    for attempt in 0.. {
-        if read_blocked(path) {
-            if attempt < 8 {
-                std::thread::sleep(wait);
-                wait = (wait * 2).min(Duration::from_millis(500));
-                continue;
-            }
-            return Err(io::Error::new(io::ErrorKind::Other, "held by another program (test)"));
-        }
-        match sha256_file(path) {
-            Ok(h) => return Ok(Some(h)),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(_) if attempt < 8 => {
-                std::thread::sleep(wait);
-                wait = (wait * 2).min(Duration::from_millis(500));
-            }
-            Err(e) => return Err(e),
-        }
-    }
-    unreachable!()
+fn held_sentence(path: &Path) -> String {
+    format!("{} is used by another program; try again", path.display())
 }
 
 /// SHA-256 over the first and last 64 KiB of a file: a short fingerprint that tells whether a
@@ -407,39 +365,13 @@ pub fn fingerprint_file(path: &Path) -> io::Result<String> {
     Ok(sha.finalize().iter().map(|b| format!("{b:02x}")).collect())
 }
 
-/// [`fingerprint_file`] with the same retry as [`read_waiting`]. `Ok(None)` when it is not there.
-fn fingerprint_waiting(path: &Path) -> io::Result<Option<String>> {
-    op_hook()?;
-    let mut wait = Duration::from_millis(20);
-    for attempt in 0.. {
-        if read_blocked(path) {
-            if attempt < 8 {
-                std::thread::sleep(wait);
-                wait = (wait * 2).min(Duration::from_millis(500));
-                continue;
-            }
-            return Err(io::Error::new(io::ErrorKind::Other, "held by another program (test)"));
-        }
-        match fingerprint_file(path) {
-            Ok(h) => return Ok(Some(h)),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(_) if attempt < 8 => {
-                std::thread::sleep(wait);
-                wait = (wait * 2).min(Duration::from_millis(500));
-            }
-            Err(e) => return Err(e),
-        }
-    }
-    unreachable!()
-}
-
-/// Runs `save` as one save of the project folder `root`: settles the save folders already there,
-/// writes every new file into a fresh `.scancraft-save-<id>/` folder, records them in
-/// `commit.json`, then swaps them in (the project file last) and removes what the save no longer
-/// needs. `project_rel` names the project file relative to `root`; it is evaluated after the
-/// settle, so a save finished there is seen. Returns the result and the sentences to tell the
-/// user. A failure before the record deletes this save's own folder; a failure during the swap
-/// keeps record and folder and says that saving again (or opening) finishes it.
+/// Runs `save` as one save of the project folder `root`: settles the save folders already there
+/// (rule 6), writes every new file into a fresh `.scancraft-save-<id>/` folder, records them in
+/// `commit.json`, then swaps them in (the project file last). `project_rel` names the project file
+/// relative to `root`; it is evaluated after the settle, so a save finished there is seen. A
+/// failure before the record deletes this save's own folder; a failure during the swap puts
+/// everything back at once (rule 3) and says the project on disk is unchanged; only when putting
+/// back fails too does the record stay (the state after a crash).
 pub fn save_set<T>(
     root: &Path,
     project_rel: impl FnOnce() -> Result<String, String>,
@@ -452,16 +384,16 @@ pub fn save_set<T>(
     op_hook().map_err(|e| e.to_string())?;
     after_op(fs::create_dir_all(root)).map_err(|e| format!("{}: {e}", root.display()))?;
     let Some(_guard) = try_root(root) else { return Err(busy_sentence()) };
-    let settled = settle_locked(root, None, SettleMode::Save);
+    let settled = settle_locked(root);
     if let Some(refused) = settled.refused {
         return Err(refused);
     }
     let project_rel = project_rel()?;
-    if !is_safe_relative(&project_rel) || !own_save_path(&project_rel) {
+    if !record_path_ok(&project_rel) {
         return Err(format!("{project_rel} is not a project file inside the project folder"));
     }
     let (dir, owner) = create_save_folder(root)?;
-    let (out, mut notices) = run_save(root, &dir, &owner, &project_rel, save, &settled)?;
+    let (out, mut notices) = run_save(root, &dir, &owner, &project_rel, save)?;
     let mut all = settled.notices;
     all.append(&mut notices);
     Ok((out, all))
@@ -483,7 +415,15 @@ fn create_save_folder(root: &Path) -> Result<(PathBuf, Owner), String> {
                 return Ok((dir, owner));
             }
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(format!("the save folder {} could not be created: {e}", dir.display())),
+            Err(e) => {
+                // The create may have succeeded before the error was reported (a crash window,
+                // or the test hook): take the folder back when it is ours — empty, under the
+                // fresh name. A foreign folder (a name collision) is never empty and stays.
+                if fs::read_dir(&dir).ok().is_some_and(|mut d| d.next().is_none()) {
+                    let _ = fs::remove_dir(&dir);
+                }
+                return Err(format!("the save folder {} could not be created: {e}", dir.display()));
+            }
         }
     }
     Err("no free name for the save folder".to_string())
@@ -500,7 +440,7 @@ fn write_synced(path: &Path, bytes: &[u8]) -> io::Result<()> {
 }
 
 /// The record, written into the save folder (temporary name, sync, rename) once every file is
-/// complete, before anything is put in place.
+/// complete, before anything is put in place (rule 1: the record is written last).
 fn write_commit(dir: &Path, record: &CommitRecord) -> io::Result<()> {
     let bytes = serde_json::to_vec(record).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     let tmp = dir.join(format!("{COMMIT_FILE}.tmp"));
@@ -509,13 +449,13 @@ fn write_commit(dir: &Path, record: &CommitRecord) -> io::Result<()> {
     after_op(rename_replace(&tmp, &dir.join(COMMIT_FILE)))
 }
 
-/// What reading a save folder's record gave: four different answers, not one.
+/// What reading a save folder's record gave.
 enum RecordState {
     /// No `commit.json`: the swap never began.
     Absent,
     /// There, but it cannot be read just now (after the retries): refuse, touch nothing.
     Unreadable(String),
-    /// There, but it is no valid record: the swap may have begun.
+    /// There, but it is no valid record of this version: the swap may have begun.
     Damaged,
     /// A record of a newer format: a newer ScanCraft has to open it.
     NewerFormat,
@@ -523,8 +463,7 @@ enum RecordState {
     Valid(CommitRecord),
 }
 
-/// Reads and validates the record of a save folder. "Not there", "cannot be read", "damaged" and
-/// "of a newer format" are four different answers: only `Absent` means the swap never began.
+/// Reads and validates the record of a save folder.
 fn read_commit(dir: &Path) -> RecordState {
     let path = dir.join(COMMIT_FILE);
     let bytes = match read_waiting(&path) {
@@ -539,21 +478,19 @@ fn read_commit(dir: &Path) -> RecordState {
     if record.format > COMMIT_FORMAT {
         return RecordState::NewerFormat;
     }
-    let own = |rel: &str| is_safe_relative(rel) && own_save_path(rel);
     if record.format != COMMIT_FORMAT
-        || !own(&record.project)
-        || record.files.iter().any(|f| !own(&f.path))
-        || record.removals.iter().any(|r| !own(&r.path))
+        || !record_path_ok(&record.project)
+        || record.files.iter().any(|f| !record_path_ok(&f.path))
+        || record.removals.iter().any(|r| !record_path_ok(&r.path))
         || record.files.last().map(|f| f.path.as_str()) != Some(record.project.as_str())
-        || record.supersedes.iter().any(|s| save_token(s).is_none())
+        || record.files.iter().any(|f| f.sha.is_empty())
     {
         return RecordState::Damaged;
     }
     RecordState::Valid(record)
 }
 
-/// The owner of a save folder without a valid record: the `owner.json` written first. `Err` with
-/// the plain sentence when the file is there but cannot be read just now.
+/// The owner of a save folder without a valid record: the `owner.json` written first.
 fn read_owner(dir: &Path) -> Result<Option<Owner>, String> {
     let path = dir.join(OWNER_FILE);
     match read_waiting(&path) {
@@ -563,8 +500,7 @@ fn read_owner(dir: &Path) -> Result<Option<Owner>, String> {
     }
 }
 
-/// The save folders of `root` (token-named ones only), oldest first (the time in the name, then
-/// the name): the order the saves happened in, which a plain name sort is not.
+/// The save folders of `root` (token-named ones only), by name.
 fn save_folders(root: &Path) -> Vec<PathBuf> {
     let mut folders: Vec<PathBuf> = fs::read_dir(root)
         .ok()
@@ -574,156 +510,510 @@ fn save_folders(root: &Path) -> Vec<PathBuf> {
         .map(|e| e.path())
         .filter(|p| p.is_dir() && p.file_name().and_then(|n| n.to_str()).is_some_and(|n| save_token(n).is_some()))
         .collect();
-    folders.sort_by(|a, b| {
-        let key = |p: &PathBuf| (p.file_name().and_then(|n| n.to_str()).and_then(save_token_time).unwrap_or(0), p.file_name().map(|n| n.to_os_string()).unwrap_or_default());
-        key(a).cmp(&key(b))
-    });
+    folders.sort();
     folders
-}
-
-/// How a save record of another host is judged: by the locks this process holds (a settle or a
-/// save, which runs under the project's lock), or by the lock file (the read-only look, which
-/// holds no lock).
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum RemoteRule {
-    Registry,
-    LockFile,
 }
 
 /// Whether the owner of a save folder may still be running. A process of this one is never running
 /// here (the per-root lock is held). Another host counts as ended when this process holds the
-/// project's lock (a save always runs under it, so its holder knows the other host's save is over),
-/// or — read-only, which holds no lock — only while the project's lock file still names that very
-/// owner. A process on this computer that cannot be checked stays "may be running".
-fn owner_running(root: &Path, owner: &Owner, probe: Option<&dyn Fn(u32) -> ProcessProbe>, remote_rule: RemoteRule) -> bool {
+/// project's lock (a save always runs under it, so its holder knows the other host's save is over);
+/// the read-only look, which holds no lock, cannot know and counts them as running.
+fn owner_running(root: &Path, owner: &Owner, read_only: bool) -> bool {
     if owner.is_this_process() {
         return false;
     }
-    let liveness = probe.map_or_else(|| owner.liveness(), |p| owner.liveness_with(p));
-    match liveness {
+    match owner.liveness() {
         Liveness::Dead => false,
-        Liveness::Unknown => match remote_rule {
-            RemoteRule::Registry => !project_lock_held(root),
-            RemoteRule::LockFile => lock_file_names(root, owner),
-        },
+        Liveness::Unknown => {
+            if read_only {
+                true
+            } else {
+                !project_lock_held(root)
+            }
+        }
         _ => true,
     }
 }
 
-/// Whether the project's lock file still names this very owner (the read-only look: a remote save
-/// is only "may be running" while its lock is still there). An unreadable lock file counts as
-/// naming them (nothing is touched then).
-fn lock_file_names(root: &Path, owner: &Owner) -> bool {
-    match read_holder(&LockFile::path_for(root)) {
-        Holder::Owner(h) => h.token == owner.token && h.pid == owner.pid && h.host == owner.host,
-        Holder::Gone => false,
-        Holder::Unreadable { .. } => true,
-    }
-}
-
-/// What a save folder is, seen with the per-root lock held (so no thread of this process is saving
-/// this root): the record and what the project file on disk says about it.
-enum Folder {
-    /// No record and no owner that may be running: the swap never began, the project on disk is
-    /// whole; the folder is set aside.
-    NoRecord,
-    /// No usable record, but the owner may still be running: leave the folder as it is.
-    Leave,
-    /// A valid record whose owner may still be running: nothing is touched at all.
-    Running(String),
-    /// A valid record, but the project file on disk is a third version: old news.
-    Third,
-    /// The project file on disk is the recorded new one: the swap reached its last file.
-    New(CommitRecord),
-    /// The project file on disk is the recorded old one (or none, as recorded): finish the swap.
-    Old(CommitRecord),
-    /// A file of the folder cannot be read just now: refuse, touch nothing.
+/// What stopped a swap or a settle loop. The record and the folder stay; the next open or save
+/// starts again from the record (rule 4).
+enum Stop {
+    /// A file operation failed (a held file, no permission, a full drive, ...).
+    Held { file: String, why: String },
+    /// A place no longer holds what the record says it held: somebody wrote it meanwhile.
+    Changed { file: String },
+    /// A staged file is gone or not whole: the new content is lost.
+    StagedLost { file: String },
+    /// An old file is gone: the state from before the save cannot be restored.
+    OldLost { file: String },
+    /// A file cannot be read just now.
     Unreadable(String),
-    /// A record of a newer format: refuse; a newer ScanCraft has to open it.
-    NewerFormat,
-    /// A damaged record: the swap may have begun; set the folder aside and keep it.
-    Damaged,
 }
 
-/// The hash of the project file on disk: `Ok(None)` when there is no file (or it is not a file,
-/// as before), `Err` with the plain sentence when it cannot be read just now.
-fn project_file_hash(path: &Path) -> Result<Option<String>, String> {
+impl std::fmt::Display for Stop {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Stop::Held { file, why } => write!(f, "{file}: {why}"),
+            Stop::Changed { file } => write!(f, "{file} was changed by another program meanwhile"),
+            Stop::StagedLost { file } => write!(f, "the staged file {file} is gone or damaged"),
+            Stop::OldLost { file } => write!(f, "the old file {file} is gone"),
+            Stop::Unreadable(s) => write!(f, "{s}"),
+        }
+    }
+}
+
+impl Stop {
+    /// The one plain sentence for a stop while settling (rule 4: try again).
+    fn settle_sentence(&self, root: &Path) -> String {
+        match self {
+            Stop::Held { file, .. } => held_sentence(&root.join(file)),
+            Stop::Unreadable(s) => s.clone(),
+            Stop::Changed { file } => format!("{} was changed by another program meanwhile; try again", root.join(file).display()),
+            Stop::StagedLost { file } => format!("the staged file {} of the interrupted save is gone; try again", root.join(file).display()),
+            Stop::OldLost { file } => format!("the old file {} of the interrupted save is gone; try again", root.join(file).display()),
+        }
+    }
+
+    /// The reason a save of this program gives for its own stop (rule 3).
+    fn own_sentence(&self, root: &Path) -> String {
+        match self {
+            Stop::Held { file, why } => format!("{} could not be put in place ({why})", root.join(file).display()),
+            Stop::Changed { file } => format!("{} was changed by another program meanwhile", root.join(file).display()),
+            Stop::StagedLost { file } => format!("the staged file {} is gone or damaged", root.join(file).display()),
+            Stop::OldLost { file } => format!("the old file {} is gone", root.join(file).display()),
+            Stop::Unreadable(s) => s.clone(),
+        }
+    }
+}
+
+/// What a place holds right now: no file, a file (with its stamp), or something that is not a
+/// regular file (a directory — never moved or replaced by a save).
+enum PlaceNow {
+    Absent,
+    File(PlaceStamp),
+    Other,
+}
+
+fn place_now(path: &Path) -> Result<PlaceNow, Stop> {
     match meta_waiting(path) {
-        Ok(None) => Ok(None),
-        Ok(Some(m)) if !m.is_file() => Ok(None),
-        Ok(Some(_)) => sha256_waiting(path).map_err(|_| unreadable_sentence(path)),
-        Err(_) => Err(unreadable_sentence(path)),
+        Ok(None) => Ok(PlaceNow::Absent),
+        Ok(Some(m)) if m.is_file() => Ok(PlaceNow::File(place_stamp_of(&m))),
+        Ok(Some(_)) => Ok(PlaceNow::Other),
+        Err(_) => Err(Stop::Unreadable(unreadable_sentence(path))),
     }
 }
 
-/// Classifies one save folder. Only the small project file is hashed in full.
-fn classify(root: &Path, dir: &Path, probe: Option<&dyn Fn(u32) -> ProcessProbe>, remote_rule: RemoteRule) -> Folder {
-    let record = read_commit(dir);
-    let owner = match &record {
-        RecordState::Valid(r) => Some(r.owner.clone()),
-        _ => match read_owner(dir) {
-            Ok(o) => o,
-            Err(s) => return Folder::Unreadable(s),
+/// What a file's place holds for the record: the new content, the old content, nothing (as
+/// recorded), or something else (somebody wrote it meanwhile).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Dest {
+    New,
+    Old,
+    Absent,
+    Third,
+}
+
+/// Classifies the place of one recorded file (rule 4: look at each file). The old content is only
+/// believed when its fingerprint was recorded: the stamp alone does not tell a same-length rewrite
+/// apart (rule a).
+fn classify_dest(root: &Path, f: &CommitFile) -> Result<Dest, Stop> {
+    let dest = root.join(&f.path);
+    match place_now(&dest)? {
+        PlaceNow::Absent => Ok(Dest::Absent),
+        PlaceNow::Other => Ok(Dest::Third),
+        PlaceNow::File(stamp) => {
+            if stamp.len == f.len && !f.sha.is_empty() {
+                match fingerprint_waiting(&dest) {
+                    Ok(Some(fp)) if fp == f.sha => return Ok(Dest::New),
+                    Ok(_) => {}
+                    Err(_) => return Err(Stop::Unreadable(unreadable_sentence(&dest))),
+                }
+            }
+            if let Some(place) = f.place {
+                if places_equal(Some(place), Some(stamp)) && !f.old_sha.is_empty() {
+                    match fingerprint_waiting(&dest) {
+                        Ok(Some(fp)) if fp == f.old_sha => return Ok(Dest::Old),
+                        Ok(_) => {}
+                        Err(_) => return Err(Stop::Unreadable(unreadable_sentence(&dest))),
+                    }
+                }
+            }
+            Ok(Dest::Third)
+        }
+    }
+}
+
+/// What a staged file is: whole (the recorded length and fingerprint), damaged, or gone.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Staged {
+    Whole,
+    Damaged,
+    Absent,
+}
+
+fn classify_staged(dir: &Path, f: &CommitFile) -> Result<Staged, Stop> {
+    let staged = dir.join(&f.path);
+    match meta_waiting(&staged) {
+        Ok(None) => Ok(Staged::Absent),
+        Ok(Some(m)) if m.is_file() && m.len() == f.len => match fingerprint_waiting(&staged) {
+            Ok(Some(fp)) if fp == f.sha => Ok(Staged::Whole),
+            Ok(_) => Ok(Staged::Damaged),
+            Err(_) => Err(Stop::Unreadable(unreadable_sentence(&staged))),
         },
-    };
-    let running = owner.as_ref().is_some_and(|o| owner_running(root, o, probe, remote_rule));
-    match record {
-        RecordState::Absent => {
-            if running {
-                Folder::Leave
-            } else {
-                Folder::NoRecord
+        Ok(Some(_)) => Ok(Staged::Damaged),
+        Err(_) => Err(Stop::Unreadable(unreadable_sentence(&staged))),
+    }
+}
+
+/// What an old copy in the save folder's `old/` area is.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum OldCopy {
+    Whole,
+    Damaged,
+    Absent,
+}
+
+/// Classifies an old copy by its path, expected length and fingerprint. The copy lives inside this
+/// save's own folder; the length is enough when no fingerprint was recorded.
+fn classify_oldcopy(oldcopy: &Path, len: u64, sha: &str) -> Result<OldCopy, Stop> {
+    match meta_waiting(oldcopy) {
+        Ok(None) => Ok(OldCopy::Absent),
+        Ok(Some(m)) if m.is_file() && m.len() == len => {
+            if sha.is_empty() {
+                return Ok(OldCopy::Whole);
+            }
+            match fingerprint_waiting(oldcopy) {
+                Ok(Some(fp)) if fp == sha => Ok(OldCopy::Whole),
+                Ok(_) => Ok(OldCopy::Damaged),
+                Err(_) => Err(Stop::Unreadable(unreadable_sentence(oldcopy))),
             }
         }
-        RecordState::Unreadable(s) => Folder::Unreadable(s),
-        RecordState::Damaged => {
-            if running {
-                Folder::Leave
-            } else {
-                Folder::Damaged
+        Ok(Some(_)) => Ok(OldCopy::Damaged),
+        Err(_) => Err(Stop::Unreadable(unreadable_sentence(oldcopy))),
+    }
+}
+
+/// The old copy of one recorded file (moved aside during the swap), when the file had one.
+fn oldcopy_of(dir: &Path, f: &CommitFile) -> Result<OldCopy, Stop> {
+    match f.place {
+        Some(place) => classify_oldcopy(&dir.join(OLD_AREA).join(&f.path), place.len, &f.old_sha),
+        None => Ok(OldCopy::Absent),
+    }
+}
+
+/// Old and new content are byte-identical (a save that writes the same bytes again): a place
+/// holding the new fingerprint holds the old one too, so putting back means leaving it — moving
+/// it away and back could only lose it (F1).
+fn same_content(f: &CommitFile) -> bool {
+    f.place.is_some() && !f.old_sha.is_empty() && f.old_sha == f.sha
+}
+
+/// What the place of a recorded removal holds.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum RemDest {
+    /// Still the file the record names (stamp and fingerprint match): the save may move it aside.
+    Recorded,
+    /// Gone (already moved into the save folder, or lost).
+    Absent,
+    /// The stamp matches but the content was never fingerprinted: not certain, never touched.
+    Unverifiable,
+    /// Something else: somebody wrote it meanwhile.
+    Third,
+}
+
+fn classify_removal_dest(root: &Path, r: &CommitRemoval) -> Result<RemDest, Stop> {
+    let dest = root.join(&r.path);
+    match place_now(&dest)? {
+        PlaceNow::Absent => Ok(RemDest::Absent),
+        PlaceNow::Other => Ok(RemDest::Third),
+        PlaceNow::File(stamp) => {
+            let Some(place) = r.place else { return Ok(RemDest::Third) };
+            if !places_equal(Some(place), Some(stamp)) {
+                return Ok(RemDest::Third);
             }
-        }
-        RecordState::NewerFormat => {
-            if running {
-                Folder::Leave
-            } else {
-                Folder::NewerFormat
+            if r.sha.is_empty() {
+                return Ok(RemDest::Unverifiable);
             }
-        }
-        RecordState::Valid(record) => {
-            if running {
-                let who = owner.map(|o| o.describe()).unwrap_or_default();
-                return Folder::Running(format!("{who} may still be saving this project"));
+            match fingerprint_waiting(&dest) {
+                Ok(Some(fp)) if fp == r.sha => Ok(RemDest::Recorded),
+                Ok(_) => Ok(RemDest::Third),
+                Err(_) => Err(Stop::Unreadable(unreadable_sentence(&dest))),
             }
-            let project_path = root.join(&record.project);
-            let current = match project_file_hash(&project_path) {
-                Ok(h) => h,
-                Err(s) => return Folder::Unreadable(s),
-            };
-            if current.as_deref() == Some(record.project_new_sha256.as_str()) {
-                return Folder::New(record);
-            }
-            let is_old = match &record.project_old_sha256 {
-                None => current.is_none(),
-                Some(h) => current.as_deref() == Some(h.as_str()),
-            };
-            if !is_old {
-                return Folder::Third;
-            }
-            Folder::Old(record)
         }
     }
 }
 
-/// Runs the save with the set active, then records and swaps it in.
-fn run_save<T>(
-    root: &Path,
-    dir: &Path,
-    owner: &Owner,
-    project_rel: &str,
-    save: impl FnOnce() -> Result<T, String>,
-    settled: &Settled,
-) -> Result<(T, Vec<String>), String> {
+/// What settling one record decided (rule 4): finish, put back, or set aside (rule 5).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Decision {
+    Finish,
+    GoBack,
+    SetAside,
+}
+
+/// Looks at each file of the record and decides: finish when every staged file is there and whole
+/// (and no place was written by somebody else), put back when every old file is there, else set
+/// aside (rule 5). Finishing is preferred.
+fn decide(root: &Path, dir: &Path, record: &CommitRecord) -> Result<Decision, Stop> {
+    let mut finish_ok = true;
+    let mut goback_ok = true;
+    for f in &record.files {
+        let d = classify_dest(root, f)?;
+        let s = classify_staged(dir, f)?;
+        let o = oldcopy_of(dir, f)?;
+        let f_ok = match (d, s) {
+            (Dest::New, _) => true,
+            (Dest::Old | Dest::Absent, Staged::Whole) => true,
+            _ => false,
+        };
+        let g_ok = match (d, f.place.is_some(), o) {
+            (Dest::Third, _, _) => false,
+            (Dest::Old, true, _) => true,
+            (Dest::Old, false, _) => false,
+            (Dest::New, true, _) if same_content(f) => true,
+            (Dest::New, true, OldCopy::Whole) => true,
+            (Dest::New, true, _) => false,
+            (Dest::New, false, _) => true,
+            (Dest::Absent, true, OldCopy::Whole) => true,
+            (Dest::Absent, true, _) => false,
+            (Dest::Absent, false, _) => true,
+        };
+        finish_ok &= f_ok;
+        goback_ok &= g_ok;
+    }
+    for r in &record.removals {
+        match classify_removal_dest(root, r)? {
+            RemDest::Third => {
+                finish_ok = false;
+                goback_ok = false;
+            }
+            RemDest::Absent => {
+                // Put back needs the old copy to restore; finishing does not need the file.
+                if !matches!(classify_oldcopy(&dir.join(OLD_AREA).join(&r.path), r.len, &r.sha)?, OldCopy::Whole) {
+                    goback_ok = false;
+                }
+            }
+            RemDest::Recorded | RemDest::Unverifiable => {}
+        }
+    }
+    Ok(if finish_ok {
+        Decision::Finish
+    } else if goback_ok {
+        Decision::GoBack
+    } else {
+        Decision::SetAside
+    })
+}
+
+/// One rename of the swap: retried on a briefly held file (Windows errors 5/32/33, about two
+/// seconds — rule 3), and failed at once by the test hook when the file is "held".
+fn swap_rename(from: &Path, to: &Path) -> io::Result<()> {
+    if held_by_test(from) || held_by_test(to) {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "used by another program (test)"));
+    }
+    op_hook()?;
+    after_op(rename_replace(from, to))
+}
+
+/// `create_dir_all` as one hooked operation.
+fn make_dir_all(path: &Path) -> io::Result<()> {
+    op_hook()?;
+    after_op(fs::create_dir_all(path))
+}
+
+fn held(file: &str, e: io::Error) -> Stop {
+    Stop::Held { file: file.to_string(), why: e.to_string() }
+}
+
+/// Puts one recorded file in place: the old file into the save folder first (when `old_aside`),
+/// then the staged file into its place. Shared by the running swap and the finish.
+fn place_file(root: &Path, dir: &Path, f: &CommitFile, old_aside: bool) -> Result<(), Stop> {
+    let dest = root.join(&f.path);
+    let oldcopy = dir.join(OLD_AREA).join(&f.path);
+    if old_aside {
+        if let Some(parent) = oldcopy.parent() {
+            make_dir_all(parent).map_err(|e| held(&f.path, e))?;
+        }
+        swap_rename(&dest, &oldcopy).map_err(|e| held(&f.path, e))?;
+    }
+    if let Some(parent) = dest.parent() {
+        make_dir_all(parent).map_err(|e| held(&f.path, e))?;
+    }
+    swap_rename(&dir.join(&f.path), &dest).map_err(|e| held(&f.path, e))
+}
+
+/// Moves one recorded removal into the save folder. Shared by the running swap and the finish.
+fn remove_file(root: &Path, dir: &Path, r: &CommitRemoval) -> Result<(), Stop> {
+    let oldcopy = dir.join(OLD_AREA).join(&r.path);
+    if let Some(parent) = oldcopy.parent() {
+        make_dir_all(parent).map_err(|e| held(&r.path, e))?;
+    }
+    swap_rename(&root.join(&r.path), &oldcopy).map_err(|e| held(&r.path, e))
+}
+
+/// The swap of a running save (rule 2): file by file, the old file into the save folder first,
+/// then the new one into its place; the project file last; then the removals. Every place is
+/// re-checked against the record first: a place that no longer holds what the record says is never
+/// overwritten (rule a). On any error the caller puts everything back with [`goback_files`].
+fn swap_forward(root: &Path, dir: &Path, record: &CommitRecord) -> Result<(), Stop> {
+    for f in &record.files {
+        let dest = root.join(&f.path);
+        match place_now(&dest)? {
+            PlaceNow::Absent if f.place.is_none() => {}
+            PlaceNow::Absent => return Err(Stop::OldLost { file: f.path.clone() }),
+            PlaceNow::File(stamp) if f.place.is_some_and(|p| places_equal(Some(p), Some(stamp))) => {}
+            _ => return Err(Stop::Changed { file: f.path.clone() }),
+        }
+        if !matches!(classify_staged(dir, f)?, Staged::Whole) {
+            return Err(Stop::StagedLost { file: f.path.clone() });
+        }
+        if let Err(e) = place_file(root, dir, f, f.place.is_some()) {
+            if !f.optional {
+                return Err(e);
+            }
+            // The save does without this one: put the old file back where it was, if it was moved
+            // aside, then go on without the file.
+            if f.place.is_some() && matches!(place_now(&dest)?, PlaceNow::Absent) {
+                swap_rename(&dir.join(OLD_AREA).join(&f.path), &dest).map_err(|e2| {
+                    Stop::Held { file: f.path.clone(), why: format!("{e}; and the old file could not be put back: {e2}") }
+                })?;
+            }
+            let _ = fs::remove_file(dir.join(&f.path));
+            log::warn!("{} not put in place: {e}; the save does without it", f.path);
+        }
+    }
+    for r in &record.removals {
+        match classify_removal_dest(root, r)? {
+            RemDest::Recorded => remove_file(root, dir, r)?,
+            // Not certain it is the same file, or somebody wrote it meanwhile: never removed
+            // (rule a). The save goes on without the removal.
+            RemDest::Absent | RemDest::Unverifiable | RemDest::Third => {
+                log::warn!("{} is not removed: it is gone, unverifiable or changed meanwhile", root.join(&r.path).display())
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Finishes a recorded swap (rule 4): a plain loop over the record, continuing where the crash
+/// stopped. Every step can be repeated. The caller removes the folder afterwards.
+fn finish_files(root: &Path, dir: &Path, record: &CommitRecord) -> Result<(), Stop> {
+    for f in &record.files {
+        match (classify_dest(root, f)?, classify_staged(dir, f)?) {
+            (Dest::New, _) => {}
+            (Dest::Old, Staged::Whole) => place_file(root, dir, f, true)?,
+            // The old file is already aside (a crash between the two renames) or there was none.
+            (Dest::Absent, Staged::Whole) => place_file(root, dir, f, false)?,
+            (Dest::Old | Dest::Absent, _) => return Err(Stop::StagedLost { file: f.path.clone() }),
+            (Dest::Third, _) => return Err(Stop::Changed { file: f.path.clone() }),
+        }
+    }
+    for r in &record.removals {
+        match classify_removal_dest(root, r)? {
+            RemDest::Recorded => remove_file(root, dir, r)?,
+            RemDest::Absent | RemDest::Unverifiable | RemDest::Third => {
+                log::warn!("{} is not removed: it is gone, unverifiable or changed meanwhile", root.join(&r.path).display())
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Puts a swap back (rules 3 and 4): a plain loop over the record in reverse, from the old files
+/// in the save folder — the one put-back path for a failed running save and for a crashed one.
+/// Every step can be repeated. The caller removes the record and the folder afterwards.
+fn goback_files(root: &Path, dir: &Path, record: &CommitRecord) -> Result<(), Stop> {
+    for f in record.files.iter().rev() {
+        let dest = root.join(&f.path);
+        let d = classify_dest(root, f)?;
+        match d {
+            // Old and new content identical: the place already holds both, so putting back
+            // means leaving it — moving it away and back could only lose it (F1).
+            Dest::New if same_content(f) => continue,
+            Dest::New => swap_rename(&dest, &dir.join(&f.path)).map_err(|e| held(&f.path, e))?,
+            Dest::Old | Dest::Absent => {}
+            Dest::Third => return Err(Stop::Changed { file: f.path.clone() }),
+        }
+        if f.place.is_some() && d != Dest::Old {
+            match oldcopy_of(dir, f)? {
+                OldCopy::Whole => {
+                    if matches!(place_now(&dest)?, PlaceNow::Absent) {
+                        if let Some(parent) = dest.parent() {
+                            make_dir_all(parent).map_err(|e| held(&f.path, e))?;
+                        }
+                        swap_rename(&dir.join(OLD_AREA).join(&f.path), &dest).map_err(|e| held(&f.path, e))?;
+                    }
+                }
+                OldCopy::Absent | OldCopy::Damaged => return Err(Stop::OldLost { file: f.path.clone() }),
+            }
+        }
+    }
+    for r in record.removals.iter().rev() {
+        let dest = root.join(&r.path);
+        let oldcopy = dir.join(OLD_AREA).join(&r.path);
+        if let OldCopy::Whole = classify_oldcopy(&oldcopy, r.len, &r.sha)? {
+            if matches!(place_now(&dest)?, PlaceNow::Absent) {
+                if let Some(parent) = dest.parent() {
+                    make_dir_all(parent).map_err(|e| held(&r.path, e))?;
+                }
+                swap_rename(&oldcopy, &dest).map_err(|e| held(&r.path, e))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Removes the record first, then the owner, then the save folder (rule 2: only when the whole
+/// swap is done does the folder go away, the record first — a crash in between leaves a folder
+/// without a record, which the next settle sets aside, never finishes). A file already gone is no
+/// error, so a retry after a transient failure finishes the clean-up.
+fn cleanup_dir(dir: &Path) -> io::Result<()> {
+    let remove = |path: &Path| -> io::Result<()> {
+        op_hook()?;
+        match after_op(remove_waiting(path)) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            other => other,
+        }
+    };
+    remove(&dir.join(COMMIT_FILE))?;
+    remove(&dir.join(OWNER_FILE))?;
+    op_hook()?;
+    match after_op(fs::remove_dir_all(dir)) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        other => other,
+    }
+}
+
+/// [`cleanup_dir`], retried a few times: a transient failure must not leave a folder behind when
+/// the swap itself is done.
+fn cleanup_with_retry(dir: &Path) -> io::Result<()> {
+    let mut last = None;
+    for _ in 0..3 {
+        match cleanup_dir(dir) {
+            Ok(()) => return Ok(()),
+            Err(e) => last = Some(e),
+        }
+    }
+    Err(last.expect("three attempts"))
+}
+
+/// Removes just the record of a save folder (the first step of its clean-up), retried against a
+/// transient failure.
+fn remove_record_retry(dir: &Path) -> io::Result<()> {
+    let mut last = None;
+    for _ in 0..3 {
+        // A hooked failure counts as one failed attempt, not as the end of the retry loop.
+        match op_hook().and_then(|()| after_op(remove_waiting(&dir.join(COMMIT_FILE)))) {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => last = Some(e),
+        }
+    }
+    Err(last.expect("three attempts"))
+}
+
+/// Runs the save with the set active, then records and swaps it in (rules 1-3, 7).
+fn run_save<T>(root: &Path, dir: &Path, owner: &Owner, project_rel: &str, save: impl FnOnce() -> Result<T, String>) -> Result<(T, Vec<String>), String> {
     struct Clear;
     impl Drop for Clear {
         fn drop(&mut self) {
@@ -745,7 +1035,7 @@ fn run_save<T>(
     };
     let set = SET.with(|s| s.borrow_mut().take()).expect("the set is still here");
     drop(clear);
-    let record = match build_record(root, dir, owner, project_rel, &set, settled) {
+    let record = match build_record(root, dir, owner, project_rel, &set) {
         Ok(record) => record,
         Err(e) => {
             let _ = fs::remove_dir_all(dir);
@@ -757,9 +1047,42 @@ fn run_save<T>(
         return Err(format!("the save's record could not be written, so no file was replaced: {e}"));
     }
     let mut notices = Vec::new();
-    match swap_in(root, dir, &record, &mut notices) {
-        Ok(_) => Ok((out, notices)),
-        Err(stop) => Err(stop.sentence()),
+    match swap_forward(root, dir, &record) {
+        Ok(()) => {
+            // Rule 7: the save says "saved" only now, when its own swap has finished.
+            if let Err(e) = cleanup_with_retry(dir) {
+                log::warn!("the save folder {} could not be removed: {e}", dir.display());
+                notices.push("the save is complete, but its clean-up could not finish; saving again or opening the project finishes it".to_string());
+            }
+            Ok((out, notices))
+        }
+        Err(stop) => {
+            // Rule 3: put everything back at once, from the old files.
+            match goback_files(root, dir, &record) {
+                Ok(()) => {
+                    // The record must go with the put-back; a record left behind would be
+                    // finished by the next settle (rule 4), publishing a save that failed.
+                    if let Err(e) = remove_record_retry(dir) {
+                        return Err(format!(
+                            "{}; the project on disk is unchanged, but the save's record could not be removed ({e}) — opening the project or saving again sorts it out",
+                            stop.own_sentence(root)
+                        ));
+                    }
+                    let _ = cleanup_with_retry(dir);
+                    let suffix = if matches!(stop, Stop::OldLost { .. }) {
+                        "; the other files are back as they were"
+                    } else {
+                        "; the project on disk is unchanged"
+                    };
+                    Err(format!("{}{suffix}", stop.own_sentence(root)))
+                }
+                Err(back) => Err(format!(
+                    "{}; putting the old files back also failed ({}) — the record of this save is kept, and opening the project or saving again sorts it out",
+                    stop.own_sentence(root),
+                    back.own_sentence(root)
+                )),
+            }
+        }
     }
 }
 
@@ -776,47 +1099,53 @@ fn place_stamp_now(path: &Path) -> Result<Option<PlaceStamp>, String> {
 }
 
 /// Builds the record from what the save wrote: the files in write order with the project file
-/// moved last, each with what its place held now and a fingerprint of its staged content; the
-/// removals (not one that was written after all) with their place states; the still-open removals
-/// of the records this save supersedes (carried, not ones this save writes itself); the folders it
-/// supersedes; and the hashes of the one small file — the project file before and after.
-fn build_record(root: &Path, dir: &Path, owner: &Owner, project_rel: &str, set: &Set, settled: &Settled) -> Result<CommitRecord, String> {
-    let own = |rel: &str| is_safe_relative(rel) && own_save_path(rel);
-    if set.files.iter().any(|(rel, _, _)| !own(rel)) || set.removals.iter().any(|rel| !own(rel)) {
+/// moved last, each with what its place held now and fingerprints of the staged and the old
+/// content; the removals (not one that was written after all) with their place states; and the
+/// hashes of the one small file — the project file before and after.
+fn build_record(root: &Path, dir: &Path, owner: &Owner, project_rel: &str, set: &Set) -> Result<CommitRecord, String> {
+    if set.files.iter().any(|(rel, _, _)| !record_path_ok(rel)) || set.removals.iter().any(|rel| !record_path_ok(rel)) {
         return Err("the save named a file that is not this project's own; nothing was replaced".to_string());
     }
-    let mut files: Vec<CommitFile> = Vec::with_capacity(set.files.len());
-    for (path, len, optional) in &set.files {
-        let staged = dir.join(path);
-        let sha = fingerprint_file(&staged).map_err(|e| format!("the staged file {path} could not be read: {e}"))?;
-        let place = place_stamp_now(&root.join(path))?;
-        files.push(CommitFile { path: path.clone(), len: *len, optional: *optional, place, sha });
-    }
-    let Some(pos) = files.iter().position(|f| f.path == project_rel) else {
+    let mut files: Vec<(String, u64, bool)> = set.files.clone();
+    let Some(pos) = files.iter().position(|(rel, _, _)| rel == project_rel) else {
         return Err(format!("the save did not write its project file {project_rel}; nothing was replaced"));
     };
     let project = files.remove(pos);
     files.push(project);
-    let written: HashSet<&str> = files.iter().map(|f| f.path.as_str()).collect();
-    let mut removals: Vec<CommitRemoval> = Vec::new();
-    for rel in &set.removals {
-        if written.contains(rel.as_str()) {
-            continue;
-        }
+    let written: std::collections::HashSet<&str> = files.iter().map(|(rel, _, _)| rel.as_str()).collect();
+    let removals: Vec<String> = set.removals.iter().filter(|rel| !written.contains(rel.as_str())).cloned().collect();
+    make_record(root, dir, owner, project_rel, &files, &removals)
+}
+
+/// The record for a list of staged files (write order, project file last) and removals, with what
+/// every place holds right now.
+fn make_record(
+    root: &Path,
+    dir: &Path,
+    owner: &Owner,
+    project_rel: &str,
+    files: &[(String, u64, bool)],
+    removals: &[String],
+) -> Result<CommitRecord, String> {
+    let mut recorded: Vec<CommitFile> = Vec::with_capacity(files.len());
+    for (path, len, optional) in files {
+        let staged = dir.join(path);
+        let sha = fingerprint_file(&staged).map_err(|e| format!("the staged file {path} could not be read: {e}"))?;
+        let place_path = root.join(path);
+        let place = place_stamp_now(&place_path)?;
+        // A fingerprint of the old content, so a same-length rewrite within the time tolerance is
+        // still noticed. One quick attempt: if it cannot be read, the fingerprint stays empty and
+        // the place is later never treated as still holding the old file (rule a).
+        let old_sha = if place.is_some() { fingerprint_file(&place_path).unwrap_or_default() } else { String::new() };
+        recorded.push(CommitFile { path: path.clone(), len: *len, optional: *optional, place, sha, old_sha });
+    }
+    let mut recorded_removals: Vec<CommitRemoval> = Vec::with_capacity(removals.len());
+    for rel in removals {
         let place_path = root.join(rel);
         let place = place_stamp_now(&place_path)?;
-        // A fingerprint of what is there now, so a same-length rewrite within the time tolerance
-        // is still noticed. One quick attempt: if it cannot be read, the fingerprint stays empty
-        // and the removal is later not done on the stamp alone (rule a).
-        let sha = fingerprint_file(&place_path).unwrap_or_default();
-        removals.push(CommitRemoval { path: rel.clone(), place, sha });
-    }
-    // The removals still open in the records this save supersedes are carried into this record
-    // (not ones this save writes itself), so an older record never acts again.
-    for carried in &settled.carry {
-        if !written.contains(carried.path.as_str()) && !removals.iter().any(|r| r.path == carried.path) {
-            removals.push(carried.clone());
-        }
+        let len = place.map(|p| p.len).unwrap_or(0);
+        let sha = if place.is_some() { fingerprint_file(&place_path).unwrap_or_default() } else { String::new() };
+        recorded_removals.push(CommitRemoval { path: rel.clone(), place, len, sha });
     }
     let project_path = root.join(project_rel);
     let project_old_sha256 = match sha256_waiting(&project_path) {
@@ -834,458 +1163,219 @@ fn build_record(root: &Path, dir: &Path, owner: &Owner, project_rel: &str, set: 
         project: project_rel.to_string(),
         project_old_sha256,
         project_new_sha256,
-        files,
-        removals,
-        supersedes: settled.supersedes.clone(),
+        files: recorded,
+        removals: recorded_removals,
     })
-}
-
-/// What stopped a swap. Record and folder stay; the next open or save retries or sets the folder
-/// aside, as the stop says.
-pub(crate) enum SwapStop {
-    /// A file operation failed (a held file, a full drive, ...): retry later.
-    Held { file: String, why: String },
-    /// A file cannot be read just now: refuse, touch nothing, try again.
-    Unreadable(String),
-    /// A place no longer holds what the record says it held: someone saved again meanwhile.
-    PlaceChanged { file: String },
-    /// A staged file is gone, but its place does not hold what was staged (or an earlier file
-    /// still waits): it vanished, it was not put in place.
-    StagedLost { file: String, placed_any: bool },
-    /// A staged file is there but not of the recorded length: it is damaged.
-    StagedDamaged { file: String, placed_any: bool },
-}
-
-impl SwapStop {
-    /// The one plain sentence to tell the user.
-    fn sentence(&self) -> String {
-        match self {
-            SwapStop::Held { file, why } => format!(
-                "the scan is saved in full, but {file} could not be put in place ({why}); saving again or opening the project finishes the save"
-            ),
-            SwapStop::Unreadable(s) => s.clone(),
-            SwapStop::PlaceChanged { file } => format!(
-                "the project was saved again by another program after this save started ({file} changed); saving again or opening the project sorts it out"
-            ),
-            SwapStop::StagedLost { file, .. } => format!(
-                "the interrupted save lost the staged file {file}; saving again writes everything anew"
-            ),
-            SwapStop::StagedDamaged { file, .. } => format!(
-                "the interrupted save is damaged at the staged file {file}; saving again writes everything anew"
-            ),
-        }
-    }
-}
-
-/// `remove_file`, with `NotFound` already settled, retried briefly on a held file (Windows).
-fn remove_file_if_exists(path: &Path) -> io::Result<()> {
-    match remove_waiting(path) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-        r => r,
-    }
-}
-
-/// The place state of the file at `path` right now for a check during a swap: `None` when there is
-/// no file there. `Err` when it cannot be read just now.
-fn place_now(path: &Path) -> Result<Option<PlaceStamp>, SwapStop> {
-    match meta_waiting(path) {
-        Ok(None) => Ok(None),
-        Ok(Some(m)) if !m.is_file() => Ok(None),
-        Ok(Some(m)) => Ok(Some(place_stamp_of(&m))),
-        Err(_) => Err(SwapStop::Unreadable(unreadable_sentence(path))),
-    }
-}
-
-/// How a swap ended.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum SwapEnd {
-    /// Every file is in place, the removals are done, the record and the folder are gone.
-    Clean,
-    /// The project file is in place, but the clean-up is not finished (a removal or the folder
-    /// itself could not be removed): the record and folder stay and the next settle retries. A save
-    /// treats such a folder as superseded, so the old record never acts again.
-    PendingCleanup,
-}
-
-/// Puts the record's files in place one by one, then does the removals, then clears the folders
-/// the record supersedes, then deletes the record and the folder. Every step can be repeated.
-///
-/// A staged file that is no longer there is believed put in place only when no earlier
-/// non-optional file still waits (files go in place in order) *and* its place still holds what was
-/// staged (length and fingerprint); otherwise the swap stops before the project file. A place that
-/// no longer holds what the record says it held is never overwritten, and a removal only happens
-/// when the file is still the one that was there.
-fn swap_in(root: &Path, dir: &Path, record: &CommitRecord, notices: &mut Vec<String>) -> Result<SwapEnd, SwapStop> {
-    // Which files still wait (staged present) when this run starts. A missing staged file is only
-    // believed when no earlier non-optional one still waits: files are put in place in order, so
-    // an earlier waiting file means this one was never reached.
-    let mut waiting: Vec<Option<Metadata>> = Vec::with_capacity(record.files.len());
-    for f in &record.files {
-        match meta_waiting(&dir.join(&f.path)) {
-            Ok(m) => waiting.push(m),
-            Err(_) => return Err(SwapStop::Unreadable(unreadable_sentence(&dir.join(&f.path)))),
-        }
-    }
-    let mut placed_any = false;
-    for (i, f) in record.files.iter().enumerate() {
-        let staged = dir.join(&f.path);
-        let dest = root.join(&f.path);
-        match &waiting[i] {
-            None => {
-                // The staged copy is gone: already put in place — or vanished.
-                if f.optional {
-                    continue;
-                }
-                let earlier_waiting = record.files[..i].iter().zip(waiting[..i].iter()).any(|(g, w)| !g.optional && w.is_some());
-                if earlier_waiting {
-                    return Err(SwapStop::StagedLost { file: f.path.clone(), placed_any });
-                }
-                let now = place_now(&dest)?;
-                let holds_staged = match &now {
-                    Some(stamp) if stamp.len == f.len => match fingerprint_waiting(&dest) {
-                        Ok(Some(fp)) => fp == f.sha,
-                        Ok(None) => false,
-                        Err(_) => return Err(SwapStop::Unreadable(unreadable_sentence(&dest))),
-                    },
-                    _ => false,
-                };
-                if holds_staged {
-                    // The place holds what was staged: put in place earlier, believed.
-                    placed_any = true;
-                } else if !places_equal(f.place, now) {
-                    // The place no longer holds what it held when the record was written, and it
-                    // does not hold what was staged either: someone wrote it meanwhile.
-                    return Err(SwapStop::PlaceChanged { file: f.path.clone() });
-                } else {
-                    // The place still holds exactly what it held at record time: the staged file
-                    // vanished without being put in place.
-                    return Err(SwapStop::StagedLost { file: f.path.clone(), placed_any });
-                }
-            }
-            Some(m) => {
-                if !m.is_file() || m.len() != f.len {
-                    return Err(SwapStop::StagedDamaged { file: f.path.clone(), placed_any });
-                }
-                // A place that no longer holds what the record says it held is not overwritten.
-                if !places_equal(f.place, place_now(&dest)?) {
-                    return Err(SwapStop::PlaceChanged { file: f.path.clone() });
-                }
-                if let Some(parent) = dest.parent() {
-                    if let Err(e) = op_hook().and_then(|()| after_op(fs::create_dir_all(parent))) {
-                        return Err(SwapStop::Held { file: f.path.clone(), why: e.to_string() });
-                    }
-                }
-                if let Err(e) = put_in_place(&staged, &dest) {
-                    if f.optional {
-                        log::warn!("{} not put in place: {e}; the save does without it", f.path);
-                        let _ = fs::remove_file(&staged);
-                        continue;
-                    }
-                    return Err(SwapStop::Held { file: f.path.clone(), why: e.to_string() });
-                }
-                placed_any = true;
-            }
-        }
-    }
-    // The removals are part of the recorded swap: a removal that fails keeps the record and the
-    // folder, so the next settle retries it — deleting the record here would lose the removal and
-    // leave a file of the old save beside the new one for good. A file that is no longer the one
-    // that was there is not removed.
-    for r in &record.removals {
-        let dest = root.join(&r.path);
-        if !places_equal(r.place, place_now(&dest)?) {
-            log::warn!("{} is not removed: it changed since the record was written (or is already gone)", dest.display());
-            continue;
-        }
-        if r.sha.is_empty() && r.place.is_some() {
-            // The content was never verified (it could not be read when the record was written):
-            // the stamp alone does not say the file is still the one that was there, so it is not
-            // removed — rule (a): otherwise nothing is deleted.
-            log::warn!("{} is not removed: its content could not be verified when the record was written", dest.display());
-            continue;
-        }
-        if !r.sha.is_empty() {
-            match fingerprint_file(&dest) {
-                Ok(fp) if fp == r.sha => {}
-                Ok(_) => {
-                    log::warn!("{} is not removed: its content changed since the record was written", dest.display());
-                    continue;
-                }
-                Err(e) => {
-                    log::warn!("{} is not removed: it cannot be read just now ({e})", dest.display());
-                    continue;
-                }
-            }
-        }
-        if let Err(e) = op_hook().and_then(|()| after_op(remove_file_if_exists(&dest))) {
-            log::warn!("{} could not be removed: {e}", dest.display());
-            notices.push(format!(
-                "the scan is saved in full, but {} could not be removed ({e}); saving again or opening the project finishes the clean-up",
-                r.path
-            ));
-            return Ok(SwapEnd::PendingCleanup);
-        }
-    }
-    // Once this save has succeeded, the folders it supersedes never act again: their record first,
-    // then the folder. If that fails, this record stays so the next settle retries the clearing.
-    if let Err(e) = clear_superseded(root, &record.supersedes) {
-        notices.push(format!("the save is complete, but an older save folder could not be cleared ({e}); saving again or opening the project finishes the clean-up"));
-        return Ok(SwapEnd::PendingCleanup);
-    }
-    let mut pending = false;
-    for name in [COMMIT_FILE, OWNER_FILE] {
-        if op_hook().and_then(|()| after_op(remove_file_if_exists(&dir.join(name)))).is_err() {
-            pending = true;
-        }
-    }
-    // The folder holds only this save's own remainders now (every recorded file was put in place
-    // or, optional, deleted): the emptied subfolders go with it.
-    if op_hook().and_then(|()| after_op(fs::remove_dir_all(dir))).is_err() {
-        pending = true;
-    }
-    if pending {
-        notices.push("the save is complete, but its clean-up could not finish; saving again or opening the project finishes it".to_string());
-        return Ok(SwapEnd::PendingCleanup);
-    }
-    Ok(SwapEnd::Clean)
-}
-
-/// Clears the save folders a record supersedes: the record first, then the folder, so a crash in
-/// between leaves a recordless folder that the next settle sets aside (kept), never finished. Only
-/// token-named folders are ever touched. `Err` on the first folder that could not be cleared (the
-/// caller keeps its own record so the next settle retries).
-fn clear_superseded(root: &Path, names: &[String]) -> Result<(), String> {
-    let mut first: Option<String> = None;
-    for name in names {
-        let dir = root.join(name);
-        if !dir.is_dir() || dir.file_name().and_then(|n| n.to_str()).is_none_or(|n| save_token(n).is_none()) {
-            continue;
-        }
-        let cleared = (|| -> io::Result<()> {
-            op_hook()?;
-            after_op(remove_file_if_exists(&dir.join(COMMIT_FILE)))?;
-            op_hook()?;
-            after_op(fs::remove_dir_all(&dir))
-        })();
-        if let Err(e) = cleared {
-            log::warn!("{} could not be cleared: {e}; it is kept", dir.display());
-            if first.is_none() {
-                first = Some(format!("{}: {e}", dir.display()));
-            }
-        }
-    }
-    match first {
-        Some(e) => Err(e),
-        None => Ok(()),
-    }
 }
 
 /// What settling the save folders of a project folder did.
 #[derive(Debug)]
 pub struct Settled {
-    /// One plain sentence per folder that was finished or set aside.
+    /// One plain sentence per folder that was finished, put back or set aside.
     pub notices: Vec<String>,
-    /// Why the open or save must not proceed (a folder of a program that may still be running, a
-    /// file that cannot be read just now, a swap that could not be finished). Nothing was deleted.
+    /// Why the open or save must not proceed just now (a folder of a program that may still be
+    /// running, a file held open past the retries). Nothing was deleted.
     pub refused: Option<String>,
-    /// Removals still open in records that could not be finished: the next save carries them into
-    /// its own record (not ones it writes itself).
-    pub carry: Vec<CommitRemoval>,
-    /// Folders whose records could not be finished: the next save names them in `supersedes`, so
-    /// they never act again once its record exists.
-    pub supersedes: Vec<String>,
-}
-
-/// For whom the settle runs: an open (with the lock) refuses what it cannot finish; a save must
-/// always be able to run (rule b), so it carries the open removals and supersedes the folders it
-/// cannot finish, and sets aside what it cannot use.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum SettleMode {
-    Open,
-    Save,
 }
 
 /// Looks at each `.scancraft-save-*` folder of `root` (the open holds the lock, a save holds the
-/// per-root lock): finishes a recorded swap whose project file on disk is the recorded old or new
-/// one, and sets every other folder aside. Folders of a program that may still be running stay as
-/// they are; one with a valid record refuses with one plain sentence.
+/// per-root lock): settles a recorded swap by rule 4 (finish or put back) or rule 5 (set aside,
+/// never block), and sets every other save folder aside. Folders of a program that may still be
+/// running stay as they are; one with a valid record refuses with one plain sentence.
 pub fn settle_save_folders(root: &Path) -> Settled {
-    settle_save_folders_with_probe(root, None)
-}
-
-/// [`settle_save_folders`] with the process look-up given (tests).
-#[doc(hidden)]
-pub fn settle_save_folders_with_probe(root: &Path, probe: Option<&dyn Fn(u32) -> ProcessProbe>) -> Settled {
     match try_root(root) {
-        Some(_guard) => settle_locked(root, probe, SettleMode::Open),
-        None => Settled { notices: Vec::new(), refused: Some(busy_sentence()), carry: Vec::new(), supersedes: Vec::new() },
+        Some(_guard) => settle_locked(root),
+        None => Settled { notices: Vec::new(), refused: Some(busy_sentence()) },
     }
 }
 
-/// The result of finishing one recorded swap.
-enum FinishResult {
-    Done,
-    /// The project file is in place but the clean-up is pending; the record and folder stay.
-    PendingCleanup,
-    Stopped(SwapStop),
+/// One save folder seen by the settle: its record and its owner.
+struct SeenFolder {
+    dir: PathBuf,
+    record: RecordState,
+    owner: Option<Owner>,
 }
 
-/// Settles the save folders of `root` with the per-root lock already held.
-fn settle_locked(root: &Path, probe: Option<&dyn Fn(u32) -> ProcessProbe>, mode: SettleMode) -> Settled {
-    let mut out = Settled { notices: Vec::new(), refused: None, carry: Vec::new(), supersedes: Vec::new() };
-    let folders = save_folders(root);
-    let classified: Vec<(&PathBuf, Folder)> = folders.iter().map(|dir| (dir, classify(root, dir, probe, RemoteRule::Registry))).collect();
-    // A recorded save of a program that may still be running stops everything: the disk may be
-    // mid-swap, so nothing is touched at all. The same for a file that cannot be read just now and
-    // a record of a newer format: refuse before anything is touched.
-    for (_, f) in &classified {
-        match f {
-            Folder::Running(who) => {
-                out.refused = Some(format!("{who}; nothing was touched — wait for it to end, or save to another folder"));
-                return out;
+/// Reads every save folder of `root` (record and owner); `Err` with the plain sentence when one
+/// cannot be read just now.
+fn see_folders(root: &Path) -> Result<Vec<SeenFolder>, String> {
+    let mut seen = Vec::new();
+    for dir in save_folders(root) {
+        let record = read_commit(&dir);
+        let owner = match &record {
+            RecordState::Valid(r) => Some(r.owner.clone()),
+            _ => read_owner(&dir)?,
+        };
+        seen.push(SeenFolder { dir, record, owner });
+    }
+    Ok(seen)
+}
+
+/// The one plain sentence that stops everything before anything is touched, if any: a record of a
+/// program that may still be running, an unreadable record, a newer format — and, for the
+/// read-only look, a damaged record (a normal open sorts those out).
+fn first_refusal(root: &Path, seen: &[SeenFolder], read_only: bool) -> Option<String> {
+    for s in seen {
+        if matches!(s.record, RecordState::Valid(_)) && s.owner.as_ref().is_some_and(|o| owner_running(root, o, read_only)) {
+            let who = s.owner.as_ref().map(|o| o.describe()).unwrap_or_default();
+            return Some(format!("{who} may still be saving this project; nothing was touched — wait for it to end, then try again"));
+        }
+        match &s.record {
+            RecordState::Unreadable(sentence) => return Some(sentence.clone()),
+            RecordState::NewerFormat => {
+                return Some("a save record here is of a newer format; a newer ScanCraft has to open the project".to_string())
             }
-            Folder::Unreadable(s) => {
-                out.refused = Some(s.clone());
-                return out;
-            }
-            Folder::NewerFormat => {
-                out.refused = Some("a save record here is of a newer format; a newer ScanCraft has to open the project".to_string());
-                return out;
+            RecordState::Damaged if read_only => {
+                return Some("a save record here is damaged; open the project normally (with the lock) to sort it out".to_string())
             }
             _ => {}
         }
     }
-    for (dir, folder) in classified {
-        let name = dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        match folder {
-            Folder::Running(_) | Folder::Unreadable(_) | Folder::NewerFormat => unreachable!("checked above"),
-            Folder::Leave => {}
-            Folder::NoRecord => set_aside(root, dir, &mut out, &SetAside::NoRecord),
-            Folder::Third => set_aside(root, dir, &mut out, &SetAside::NoRecord),
-            Folder::Damaged => set_aside(root, dir, &mut out, &SetAside::DamagedRecord),
-            Folder::New(record) | Folder::Old(record) => {
-                // A settle first clears the folders a valid record supersedes (their record first,
-                // then the folder), then handles the rest.
-                if let Err(e) = clear_superseded(root, &record.supersedes) {
-                    out.refused = Some(format!("an older save folder could not be cleared ({e}); try again"));
-                    break;
-                }
-                match finish(root, dir, &record, &mut out) {
-                    FinishResult::Done => {}
-                    FinishResult::PendingCleanup => match mode {
-                        // The project is complete; the open says the clean-up is pending and
-                        // leaves the folder for the next try.
-                        SettleMode::Open => {}
-                        // Rule (b) and point 2: the save carries the still-open removals and
-                        // supersedes this folder, so the old record never acts again once this
-                        // save's record exists.
-                        SettleMode::Save => {
-                            out.carry.extend(record.removals.iter().cloned());
-                            out.supersedes.push(name.clone());
-                            out.notices.push("the older interrupted save could not be fully cleaned up; this save replaces it".to_string());
-                        }
-                    },
-                    FinishResult::Stopped(stop) => match &stop {
-                        SwapStop::Held { file, .. } => match mode {
-                            SettleMode::Open => {
-                                out.refused = Some(stop.sentence());
-                                break;
-                            }
-                            SettleMode::Save => {
-                                // Rule (b): the save must be able to run. It writes everything
-                                // anew, carries the still-open removals and supersedes this folder.
-                                out.carry.extend(record.removals.iter().cloned());
-                                out.supersedes.push(name.clone());
-                                out.notices.push(format!(
-                                    "the older interrupted save could not be finished ({file}); this save writes everything again and replaces it"
-                                ));
-                            }
-                        },
-                        SwapStop::Unreadable(s) => {
-                            out.refused = Some(s.clone());
-                            break;
-                        }
-                        SwapStop::PlaceChanged { file } => {
-                            set_aside(root, dir, &mut out, &SetAside::PlaceChanged { file: file.clone() });
-                        }
-                        SwapStop::StagedLost { file, placed_any } | SwapStop::StagedDamaged { file, placed_any } => {
-                            let damaged = matches!(&stop, SwapStop::StagedDamaged { .. });
-                            let file = file.clone();
-                            let placed_any = *placed_any;
-                            if !placed_any {
-                                // Nothing was put in place: the project on disk is whole.
-                                set_aside(root, dir, &mut out, &SetAside::StagedBad { file, damaged });
-                            } else {
-                                match mode {
-                                    SettleMode::Open => {
-                                        out.refused = Some(staged_bad_refusal(dir, &file, damaged));
-                                        break;
-                                    }
-                                    SettleMode::Save => {
-                                        // Rule (b): the next save writes everything again and must
-                                        // go through; the damaged folder is kept, set aside.
-                                        set_aside(root, dir, &mut out, &SetAside::StagedBad { file, damaged });
-                                    }
-                                }
-                            }
-                        }
-                    },
+    None
+}
+
+/// The indices of the records whose old or new project file matches what is on disk (rule 6).
+fn matching_records(root: &Path, seen: &[SeenFolder]) -> Vec<usize> {
+    let mut matching = Vec::new();
+    let mut hash_cache: HashMap<String, Option<String>> = HashMap::new();
+    for (i, s) in seen.iter().enumerate() {
+        let RecordState::Valid(r) = &s.record else { continue };
+        let hash = hash_cache
+            .entry(r.project.clone())
+            .or_insert_with(|| sha256_waiting(&root.join(&r.project)).ok().flatten())
+            .clone();
+        let is_old = match &r.project_old_sha256 {
+            None => hash.is_none(),
+            Some(h) => hash.as_deref() == Some(h.as_str()),
+        };
+        let is_new = hash.as_deref() == Some(r.project_new_sha256.as_str());
+        if is_old || is_new {
+            matching.push(i);
+        }
+    }
+    matching
+}
+
+/// Settles the save folders of `root` with the per-root lock already held.
+fn settle_locked(root: &Path) -> Settled {
+    let mut out = Settled { notices: Vec::new(), refused: None };
+    let seen = match see_folders(root) {
+        Ok(s) => s,
+        Err(s) => {
+            out.refused = Some(s);
+            return out;
+        }
+    };
+    // A recorded save of a program that may still be running stops everything: the disk may be
+    // mid-swap, so nothing is touched at all.
+    if let Some(refused) = first_refusal(root, &seen, false) {
+        out.refused = Some(refused);
+        return out;
+    }
+    // Rule 6: one record at a time. A single record is always handled (decide() re-checks every
+    // file, so a project file written meanwhile is caught there); with several records (two
+    // computers) the one whose old or new project file matches what is on disk is handled, and
+    // when none or several match, all are set aside (rule 5, never block).
+    let valid: Vec<usize> = seen
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| matches!(s.record, RecordState::Valid(_)))
+        .map(|(i, _)| i)
+        .collect();
+    let handled = match valid.len() {
+        0 => None,
+        1 => Some(valid[0]),
+        _ => {
+            let matching = matching_records(root, &seen);
+            (matching.len() == 1).then(|| matching[0])
+        }
+    };
+    for (i, s) in seen.iter().enumerate() {
+        match &s.record {
+            RecordState::Valid(r) => {
+                if Some(i) == handled {
+                    settle_one(root, &s.dir, r, &mut out);
+                    if out.refused.is_some() {
+                        return out;
+                    }
+                } else {
+                    set_aside(root, &s.dir, &mut out, &SetAside::Unresolvable);
                 }
             }
-        }
-        if out.refused.is_some() {
-            break;
+            RecordState::Absent | RecordState::Damaged => {
+                // No (valid) record: the swap never began, or cannot be read. A folder of a program
+                // that may still be running is left as it is; any other is set aside.
+                if s.owner.as_ref().is_some_and(|o| owner_running(root, o, false)) {
+                    continue;
+                }
+                let why = if matches!(s.record, RecordState::Absent) { SetAside::NoRecord } else { SetAside::DamagedRecord };
+                set_aside(root, &s.dir, &mut out, &why);
+            }
+            RecordState::Unreadable(_) | RecordState::NewerFormat => unreachable!("refused above"),
         }
     }
     out
 }
 
-/// The one plain sentence when a swap stops at a staged file that is lost or damaged after files
-/// were put in place (the open refuses; the disk may mix two saves).
-fn staged_bad_refusal(dir: &Path, file: &str, damaged: bool) -> String {
-    let what = if damaged { "is damaged at" } else { "lost" };
-    format!(
-        "the interrupted save in {} {what} the staged file {file} after files were put in place; the project on disk may mix two saves, so save the project again from the app that has it open",
-        dir.display()
-    )
-}
-
-/// Finishes a recorded swap and says so.
-fn finish(root: &Path, dir: &Path, record: &CommitRecord, out: &mut Settled) -> FinishResult {
-    let mut notices = Vec::new();
-    match swap_in(root, dir, record, &mut notices) {
-        Ok(SwapEnd::Clean) => {
-            out.notices.push("the last save was interrupted and has been finished now; the project is complete".to_string());
-            out.notices.extend(notices);
-            FinishResult::Done
-        }
-        Ok(SwapEnd::PendingCleanup) => {
-            out.notices.extend(notices);
-            FinishResult::PendingCleanup
-        }
-        Err(stop) => {
-            out.notices.extend(notices);
-            FinishResult::Stopped(stop)
+/// Settles one recorded swap (rule 4): decide from the record, then finish or put back; a file
+/// held past the retries refuses with one plain sentence and nothing else changes; what cannot be
+/// decided either way is set aside (rule 5, never block).
+fn settle_one(root: &Path, dir: &Path, record: &CommitRecord, out: &mut Settled) {
+    for _ in 0..3 {
+        let decision = match decide(root, dir, record) {
+            Ok(d) => d,
+            Err(stop) => {
+                out.refused = Some(stop.settle_sentence(root));
+                return;
+            }
+        };
+        let result = match decision {
+            Decision::SetAside => {
+                set_aside(root, dir, out, &SetAside::Unresolvable);
+                return;
+            }
+            Decision::Finish => finish_files(root, dir, record).map(|()| {
+                out.notices.push("the last save was interrupted and has been finished now; the project is complete".to_string());
+            }),
+            Decision::GoBack => goback_files(root, dir, record).map(|()| {
+                out.notices.push(
+                    "the last save was interrupted and could not be finished; it has been put back — the project is as it was before that save".to_string(),
+                );
+            }),
+        };
+        match result {
+            Ok(()) => {
+                if let Err(e) = cleanup_with_retry(dir) {
+                    log::warn!("the save folder {} could not be removed: {e}", dir.display());
+                    out.notices.push(
+                        "the interrupted save is sorted out, but its folder could not be removed; saving again or opening the project finishes it".to_string(),
+                    );
+                }
+                return;
+            }
+            Err(stop @ (Stop::Held { .. } | Stop::Unreadable(_))) => {
+                out.refused = Some(stop.settle_sentence(root));
+                return;
+            }
+            Err(_) => continue, // changed meanwhile: decide again from the record
         }
     }
+    set_aside(root, dir, out, &SetAside::Unresolvable);
 }
 
 /// Why a folder is set aside, for the one plain sentence that says so.
 enum SetAside {
-    /// No valid record (or a third project version): the swap never began or is old news.
+    /// No record: the swap never began; the project on disk is whole.
     NoRecord,
-    /// A damaged record: the swap may have begun; the project may hold files of two saves.
+    /// A damaged record of an older format: the swap may have begun.
     DamagedRecord,
-    /// A place changed meanwhile: the project was saved again by another program.
-    PlaceChanged { file: String },
-    /// A staged file is lost or damaged.
-    StagedBad { file: String, damaged: bool },
+    /// Neither finishing nor putting back is possible (rule 5).
+    Unresolvable,
 }
 
-/// Renames a save folder once to `unfinished-save-<date>-<n>/` and says so in one plain sentence.
-/// It never blocks anything, is never read as part of the project, is not taken into a bundle and
-/// is not mentioned again on later opens. The folder is always kept: only the NoRecord sentence
-/// says it can be deleted, and only when nothing is missing.
+/// Renames a save folder once to `unfinished-save-<date>-<n>/` and says so in one plain sentence
+/// (rule 5). It never blocks anything, is never read as part of the project, is not taken into a
+/// bundle and is not mentioned again on later opens. The folder is always kept.
 fn set_aside(root: &Path, dir: &Path, out: &mut Settled, why: &SetAside) {
     let (y, mo, d, ..) = civil_utc(unix_now());
     let date = format!("{y:04}-{mo:02}-{d:02}");
@@ -1295,19 +1385,23 @@ fn set_aside(root: &Path, dir: &Path, out: &mut Settled, why: &SetAside) {
             Ok(()) => {
                 let name = target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                 let sentence = match why {
-                    SetAside::NoRecord => format!(
-                        "the folder {name} holds the files of a save that was interrupted; it can be deleted when nothing is missing"
-                    ),
-                    SetAside::DamagedRecord => format!(
-                        "the folder {name} holds a save record that is damaged; the project may hold files of two saves, so keep the folder until the project has been checked"
-                    ),
-                    SetAside::PlaceChanged { file } => format!(
-                        "the project was saved again by another program after the interrupted save in {name} ({file} changed); the folder is set aside and kept"
-                    ),
-                    SetAside::StagedBad { file, damaged } => {
-                        let what = if *damaged { "is damaged at" } else { "lost" };
-                        format!("the interrupted save in {name} {what} the staged file {file}; the folder is set aside and kept")
+                    SetAside::NoRecord => {
+                        // No record: the swap never began — or it finished and the clean-up had
+                        // already removed the record. The `old/` area tells the two apart (read
+                        // at the new name: the folder was just renamed).
+                        let holds_old = fs::read_dir(target.join(OLD_AREA)).ok().is_some_and(|mut d| d.next().is_some());
+                        if holds_old {
+                            format!("the folder {name} holds the old files of a save that already finished; it can be deleted")
+                        } else {
+                            format!("the folder {name} holds files of a save that stopped before anything was replaced; it can be deleted")
+                        }
                     }
+                    SetAside::DamagedRecord => format!(
+                        "the folder {name} holds a save record this version cannot read; the project may hold files of two saves — keep that folder until the project has been checked"
+                    ),
+                    SetAside::Unresolvable => format!(
+                        "the project may hold files of two saves; {name} holds the rest of the interrupted save — keep that folder until the project has been checked"
+                    ),
                 };
                 out.notices.push(sentence);
                 return;
@@ -1328,150 +1422,97 @@ pub enum ReadOnlySave {
     Open,
     /// Open as usual, and tell the user this one plain sentence.
     OpenWithNotice(String),
-    /// Refuse with this one plain sentence (opening normally finishes the save).
+    /// Refuse with this one plain sentence (opening normally settles the save).
     Refuse(String),
 }
 
 /// The read-only look at the save folders of `root`: it writes nothing, so a recorded swap is
-/// never finished here — it is verified with the same rules the finish uses (a place that changed
-/// is not overwritten; a vanished staged file is only believed when its place holds what was
-/// staged), and the open refuses in one plain sentence when they do not hold.
+/// never finished or put back here — it is only certified: where every file still lies as before
+/// the save, or every file is verifiably in place, the open reads that whole state and says so;
+/// anything else refuses in one plain sentence (opening normally settles the save).
 pub fn inspect_save_folders_read_only(root: &Path) -> ReadOnlySave {
-    inspect_save_folders_read_only_with_probe(root, None)
-}
-
-/// [`inspect_save_folders_read_only`] with the process look-up given (tests).
-#[doc(hidden)]
-pub fn inspect_save_folders_read_only_with_probe(root: &Path, probe: Option<&dyn Fn(u32) -> ProcessProbe>) -> ReadOnlySave {
     let Some(_guard) = try_root(root) else { return ReadOnlySave::Refuse(busy_sentence()) };
-    let folders = save_folders(root);
-    let classified: Vec<(&PathBuf, Folder)> = folders.iter().map(|dir| (dir, classify(root, dir, probe, RemoteRule::LockFile))).collect();
-    for (_, f) in &classified {
-        match f {
-            Folder::Running(who) => return ReadOnlySave::Refuse(format!("{who}; nothing on disk was changed")),
-            Folder::Unreadable(s) => return ReadOnlySave::Refuse(s.clone()),
-            Folder::NewerFormat => {
-                return ReadOnlySave::Refuse("a save record here is of a newer format; a newer ScanCraft has to open the project".to_string())
-            }
-            Folder::Damaged => {
-                return ReadOnlySave::Refuse("a save record here is damaged; open the project normally (with the lock) to sort it out".to_string())
-            }
-            _ => {}
-        }
+    let seen = match see_folders(root) {
+        Ok(s) => s,
+        Err(s) => return ReadOnlySave::Refuse(s),
+    };
+    if let Some(refused) = first_refusal(root, &seen, true) {
+        return ReadOnlySave::Refuse(refused);
     }
-    let mut notice: Option<String> = None;
-    for (dir, folder) in classified {
-        match folder {
-            Folder::Running(_) | Folder::Unreadable(_) | Folder::NewerFormat | Folder::Damaged => unreachable!("checked above"),
-            Folder::Leave | Folder::NoRecord | Folder::Third => {}
-            Folder::New(record) => {
-                // The project file is in place: every file must be verifiably in place too.
-                if let Err(s) = verify_read_only(root, dir, &record, true) {
-                    return ReadOnlySave::Refuse(s);
-                }
-                notice.get_or_insert_with(|| "the last save was interrupted after its project file was in place; the project on disk is complete".to_string());
-            }
-            Folder::Old(record) => match verify_read_only(root, dir, &record, false) {
-                Ok(ReadOnlyOld::NothingPlaced) => {
-                    notice.get_or_insert_with(|| "the last save was interrupted before it replaced any file; this is the state from before that save".to_string());
-                }
-                Ok(ReadOnlyOld::PartlyPlaced) => {
-                    return ReadOnlySave::Refuse(
-                        "the last save was interrupted and its files are partly in place; open the project normally (with the lock) to finish it".to_string(),
-                    )
-                }
-                Err(s) => return ReadOnlySave::Refuse(s),
-            },
-        }
+    let valid: Vec<usize> = seen
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| matches!(s.record, RecordState::Valid(_)))
+        .map(|(i, _)| i)
+        .collect();
+    if valid.is_empty() {
+        return ReadOnlySave::Open;
     }
-    match notice {
-        Some(n) => ReadOnlySave::OpenWithNotice(n),
-        None => ReadOnlySave::Open,
+    if valid.len() > 1 {
+        return ReadOnlySave::Refuse(
+            "several interrupted saves are recorded here; open the project normally (with the lock) to sort them out".to_string(),
+        );
+    }
+    let s = &seen[valid[0]];
+    let RecordState::Valid(record) = &s.record else { unreachable!() };
+    match certify_read_only(root, &s.dir, record) {
+        Ok(Certified::Old) => ReadOnlySave::OpenWithNotice(
+            "the last save was interrupted before it replaced any file; this is the state from before that save".to_string(),
+        ),
+        Ok(Certified::New) => ReadOnlySave::OpenWithNotice(
+            "the last save was interrupted after its project file was in place; the project on disk is complete".to_string(),
+        ),
+        Ok(Certified::Mixed) => ReadOnlySave::Refuse(
+            "the last save was interrupted and its files are partly in place; open the project normally (with the lock) to finish it".to_string(),
+        ),
+        Err(sentence) => ReadOnlySave::Refuse(sentence),
     }
 }
 
-/// What the read-only verification of an old (not yet published) record found.
-enum ReadOnlyOld {
-    NothingPlaced,
-    PartlyPlaced,
+/// What the read-only certification of one record found.
+enum Certified {
+    Old,
+    New,
+    Mixed,
 }
 
-/// Verifies a record against the disk with the rules the finish uses, without writing. For a new
-/// record (project file in place): every file must be verifiably in place. For an old one: whether
-/// nothing was placed yet (the old state lies whole) or files are partly in place.
-fn verify_read_only(root: &Path, dir: &Path, record: &CommitRecord, project_in_place: bool) -> Result<ReadOnlyOld, String> {
-    let mut waiting: Vec<bool> = Vec::with_capacity(record.files.len());
+/// Certifies a record against the disk without writing: every file still as before the save
+/// (`Old`), every file verifiably in place (`New`), or anything else (`Mixed`).
+fn certify_read_only(root: &Path, dir: &Path, record: &CommitRecord) -> Result<Certified, String> {
+    let mut all_old = true;
+    let mut all_new = true;
     for f in &record.files {
-        match meta_waiting(&dir.join(&f.path)) {
-            Ok(m) => waiting.push(m.is_some()),
-            Err(_) => return Err(unreadable_sentence(&dir.join(&f.path))),
+        let d = classify_dest(root, f).map_err(|s| s.settle_sentence(root))?;
+        let s = classify_staged(dir, f).map_err(|s| s.settle_sentence(root))?;
+        match (d, s) {
+            (Dest::Old, Staged::Whole) => all_new = false,
+            (Dest::Absent, Staged::Whole) if f.place.is_none() => all_new = false,
+            (Dest::Absent, Staged::Whole) => {
+                // The old file may already be aside (a crash between the two renames): that is
+                // partly swapped, not untouched.
+                if !matches!(oldcopy_of(dir, f).map_err(|s| s.settle_sentence(root))?, OldCopy::Whole) {
+                    all_old = false;
+                }
+                all_new = false;
+            }
+            (Dest::New, _) => all_old = false,
+            _ => return Ok(Certified::Mixed),
         }
     }
-    let mut placed_any = false;
-    for (i, f) in record.files.iter().enumerate() {
-        let dest = root.join(&f.path);
-        if waiting[i] {
-            if project_in_place {
-                // The project file is already in place, so no file may still wait.
-                return Err(format!(
-                    "the last save was interrupted and the staged file {} is still waiting although its project file is in place; open the project normally (with the lock)",
-                    f.path
-                ));
-            }
-            // Not yet put in place: its place must still hold what the record says it held.
-            let now = match meta_waiting(&dest) {
-                Ok(m) => m.filter(|m| m.is_file()).map(|m| place_stamp_of(&m)),
-                Err(_) => return Err(unreadable_sentence(&dest)),
-            };
-            if !places_equal(f.place, now) {
-                return Err(format!(
-                    "the project on disk was changed by another program after the interrupted save ({} changed); open the project normally (with the lock)",
-                    f.path
-                ));
-            }
-            continue;
-        }
-        // The staged copy is gone: believed only when no earlier non-optional file still waits and
-        // the place holds what was staged (length and fingerprint).
-        if f.optional {
-            continue;
-        }
-        let earlier_waiting = record.files[..i].iter().zip(waiting[..i].iter()).any(|(g, w)| !g.optional && *w);
-        if earlier_waiting {
-            return Err(format!(
-                "the interrupted save in {} lost the staged file {}; open the project normally (with the lock) to sort it out",
-                dir.display(),
-                f.path
-            ));
-        }
-        let now = match meta_waiting(&dest) {
-            Ok(m) => m.filter(|m| m.is_file()).map(|m| place_stamp_of(&m)),
-            Err(_) => return Err(unreadable_sentence(&dest)),
-        };
-        let holds_staged = match &now {
-            Some(stamp) if stamp.len == f.len => match fingerprint_waiting(&dest) {
-                Ok(Some(fp)) => fp == f.sha,
-                Ok(None) => false,
-                Err(_) => return Err(unreadable_sentence(&dest)),
-            },
-            _ => false,
-        };
-        if holds_staged {
-            placed_any = true;
-        } else if !places_equal(f.place, now) {
-            return Err(format!(
-                "the project on disk was changed by another program after the interrupted save ({} changed); open the project normally (with the lock)",
-                f.path
-            ));
-        } else {
-            return Err(format!(
-                "the interrupted save in {} lost the staged file {}; open the project normally (with the lock) to sort it out",
-                dir.display(),
-                f.path
-            ));
+    for r in &record.removals {
+        match classify_removal_dest(root, r).map_err(|s| s.settle_sentence(root))? {
+            RemDest::Recorded | RemDest::Unverifiable => all_new = false,
+            RemDest::Absent => all_old = false,
+            RemDest::Third => return Ok(Certified::Mixed),
         }
     }
-    Ok(if placed_any { ReadOnlyOld::PartlyPlaced } else { ReadOnlyOld::NothingPlaced })
+    Ok(if all_new {
+        Certified::New
+    } else if all_old {
+        Certified::Old
+    } else {
+        Certified::Mixed
+    })
 }
 
 /// Whether `root` holds a save folder whose record is not confirmed absent (valid, unreadable,
@@ -1484,883 +1525,940 @@ pub fn save_record_may_exist(root: &Path) -> bool {
     })
 }
 
-/// Whether `root` holds a save folder with a record that is not confirmed absent (an open or save
-/// would finish or refuse it). Used to tell an occupied target folder from a free one; writes
-/// nothing.
-#[doc(hidden)]
-pub fn has_pending_save(root: &Path) -> bool {
-    save_record_may_exist(root)
+/// For tests: builds the state a crashed save leaves before anything was swapped — a save folder
+/// with its owner, its record and the staged files. Returns the folder. The record is built like a
+/// real save builds it (place stamps and fingerprints from the current disk state); `removals`
+/// names files of the project the save would remove.
+#[cfg(test)]
+pub fn interrupted_save_for_test(root: &Path, project_rel: &str, staged: &[(&str, &[u8])], removals: &[&str]) -> PathBuf {
+    let owner = Owner::this_process();
+    let dir = root.join(format!("{SAVE_FOLDER_PREFIX}{}", owner.token));
+    fs::create_dir_all(&dir).expect("the save folder");
+    fs::write(dir.join(OWNER_FILE), serde_json::to_vec(&owner).unwrap()).unwrap();
+    let mut files: Vec<(String, u64, bool)> = Vec::new();
+    for (rel, bytes) in staged {
+        let path = dir.join(rel);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, bytes).unwrap();
+        files.push((rel.to_string(), bytes.len() as u64, false));
+    }
+    // The project file last, as a real record has it.
+    if let Some(pos) = files.iter().position(|(rel, _, _)| rel == project_rel) {
+        let project = files.remove(pos);
+        files.push(project);
+    }
+    let removals: Vec<String> = removals.iter().map(|r| r.to_string()).collect();
+    let record = make_record(root, &dir, &owner, project_rel, &files, &removals).expect("the record");
+    fs::write(dir.join(COMMIT_FILE), serde_json::to_vec(&record).unwrap()).unwrap();
+    dir
 }
-
 #[cfg(test)]
 mod tests {
-
+    //! The rules of the save, each pinned by a test that fails when its rule is switched off
+    //! (`docs/reports/2026-12-26-save-memory.md` lists the rules and the review findings).
 
     use super::*;
-    use crate::fsutil::{atomic_write, atomic_write_optional, block_removals, block_replacing, fail_writes_after, remove_after};
+    use crate::fsutil::{arm_op_hook, arm_second_op_hook, atomic_write, block_replacing, op_count, remove_after};
+    use std::collections::BTreeMap;
+    use std::process::Command;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    const PROJECT: &str = "Part.scancraft";
+
+    static TEMP_N: AtomicU64 = AtomicU64::new(0);
 
     fn temp(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("scancraft-save-{name}-{}", std::process::id()));
+        let n = TEMP_N.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("scancraft-save-{}-{}-{}", name, std::process::id(), n));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
     }
 
-    /// A save of two files and a removal over an old state, as the app's write_project does.
-    fn save_two(dir: &Path) -> Result<(), String> {
-        save_set(dir, || Ok("Part.scancraft".to_string()), || {
-            atomic_write(&dir.join("pass-1/keyframes.bin"), b"new keyframes").map_err(|e| e.to_string())?;
-            remove_after(&dir.join("outputs/old.ply"));
-            atomic_write(&dir.join("Part.scancraft"), b"new project").map_err(|e| e.to_string())?;
-            Ok(())
-        })
-        .map(|_| ())
+    fn old_files() -> Vec<(&'static str, &'static [u8])> {
+        vec![
+            (PROJECT, b"old project file"),
+            ("pass-1/keyframes.bin", b"old keyframes"),
+            ("pass-1/views.bin", b"old views"),
+        ]
     }
 
-    fn old_state(dir: &Path) {
-        fs::create_dir_all(dir.join("pass-1")).unwrap();
-        fs::create_dir_all(dir.join("outputs")).unwrap();
-        fs::write(dir.join("pass-1/keyframes.bin"), b"old keyframes").unwrap();
-        fs::write(dir.join("outputs/old.ply"), b"old output").unwrap();
-        fs::write(dir.join("Part.scancraft"), b"old project").unwrap();
+    fn new_files() -> Vec<(&'static str, &'static [u8])> {
+        vec![
+            (PROJECT, b"new project file v2"),
+            ("pass-1/keyframes.bin", b"new keyframes!!"),
+            ("pass-1/views.bin", b"new views!!"),
+        ]
     }
 
-    fn names(dir: &Path) -> Vec<String> {
-        let mut names: Vec<String> = fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+    fn write_files(root: &Path, files: &[(&str, &[u8])]) {
+        for (rel, bytes) in files {
+            let path = root.join(rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, bytes).unwrap();
+        }
+    }
+
+    fn expected(files: &[(&str, &[u8])]) -> BTreeMap<String, Vec<u8>> {
+        files.iter().map(|(rel, bytes)| (rel.to_string(), bytes.to_vec())).collect()
+    }
+
+    /// Every file under `root` but the save folders, as relative path -> content.
+    fn snapshot(root: &Path) -> BTreeMap<String, Vec<u8>> {
+        fn walk(root: &Path, dir: &Path, out: &mut BTreeMap<String, Vec<u8>>) {
+            for entry in fs::read_dir(dir).unwrap().flatten() {
+                let path = entry.path();
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if path.is_dir() {
+                    if name.starts_with(SAVE_FOLDER_PREFIX) || name.starts_with(SET_ASIDE_PREFIX) {
+                        continue;
+                    }
+                    walk(root, &path, out);
+                } else if path.is_file() {
+                    out.insert(rel_string(path.strip_prefix(root).unwrap()), fs::read(&path).unwrap());
+                }
+            }
+        }
+        let mut out = BTreeMap::new();
+        walk(root, root, &mut out);
+        out
+    }
+
+    /// The names of save or set-aside folders in `root`.
+    fn save_folder_entries(root: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(root)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with(SAVE_FOLDER_PREFIX) || n.starts_with(SET_ASIDE_PREFIX))
+            .collect();
         names.sort();
         names
     }
 
-    /// A save that fails while writing leaves the project untouched and nothing behind; the next
-    /// save starts fresh and succeeds.
-    #[test]
-    fn a_failed_save_leaves_nothing_and_the_next_save_works() {
-        let dir = temp("failwrite");
-        old_state(&dir);
-        for limit in 0..40u64 {
-            fail_writes_after(Some(limit));
-            let result = save_two(&dir);
-            fail_writes_after(None);
-            if result.is_ok() {
-                break;
+    /// One save of `new_files()` over the current state of `root`.
+    fn save_new(root: &Path) -> Result<((), Vec<String>), String> {
+        save_set(root, || Ok(PROJECT.to_string()), || {
+            for (rel, bytes) in new_files() {
+                atomic_write(&root.join(rel), bytes).map_err(|e| e.to_string())?;
             }
-            assert_eq!(fs::read(dir.join("Part.scancraft")).unwrap(), b"old project", "limit {limit}");
-            assert_eq!(fs::read(dir.join("pass-1/keyframes.bin")).unwrap(), b"old keyframes", "limit {limit}");
-            assert_eq!(names(&dir), ["Part.scancraft", "outputs", "pass-1"], "limit {limit}: nothing is left behind");
-        }
-        save_two(&dir).expect("the clean save works");
-        assert_eq!(fs::read(dir.join("Part.scancraft")).unwrap(), b"new project");
-        assert_eq!(fs::read(dir.join("pass-1/keyframes.bin")).unwrap(), b"new keyframes");
-        assert!(!dir.join("outputs/old.ply").exists(), "the removal happened after the swap");
-        assert_eq!(names(&dir), ["Part.scancraft", "outputs", "pass-1"], "no save folder is left");
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    /// A file another program holds open stops the swap mid-way: record and folder stay, the error
-    /// says saving again finishes it, and the next save (which settles first) succeeds.
-    #[test]
-    fn a_held_file_keeps_the_record_and_the_next_save_finishes_it() {
-        let dir = temp("held");
-        old_state(&dir);
-        block_replacing(Some(&dir.join("Part.scancraft")));
-        let err = save_two(&dir).unwrap_err();
-        block_replacing(None);
-        assert!(err.contains("saved in full") && err.contains("Part.scancraft"), "{err}");
-        // The keyframes were already swapped, the project file not: the folder with its record stays.
-        assert_eq!(fs::read(dir.join("pass-1/keyframes.bin")).unwrap(), b"new keyframes");
-        assert_eq!(fs::read(dir.join("Part.scancraft")).unwrap(), b"old project");
-        assert!(names(&dir).iter().any(|n| n.starts_with(SAVE_FOLDER_PREFIX)), "the save folder stays");
-        // Opening (settling) finishes the swap.
-        let settled = settle_save_folders(&dir);
-        assert!(settled.refused.is_none(), "{:?}", settled.refused);
-        assert_eq!(fs::read(dir.join("Part.scancraft")).unwrap(), b"new project");
-        assert!(!names(&dir).iter().any(|n| n.starts_with(SAVE_FOLDER_PREFIX)), "the folder is gone");
-        // And a save that finds the held file still held says so again, then works once it is free.
-        block_replacing(Some(&dir.join("pass-1/keyframes.bin")));
-        let err = save_two(&dir).unwrap_err();
-        block_replacing(None);
-        assert!(err.contains("saved in full"), "{err}");
-        save_two(&dir).expect("the save after the file was let go works");
-        assert_eq!(fs::read(dir.join("Part.scancraft")).unwrap(), b"new project");
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    /// The optional file (the legacy project.json stub): when it cannot be put in place the save
-    /// has still worked.
-    #[test]
-    fn a_file_the_save_can_do_without_does_not_fail_it() {
-        // A required file in the way fails the save.
-        let dir = temp("optional-required");
-        old_state(&dir);
-        fs::remove_file(dir.join("project.json")).ok();
-        fs::create_dir_all(dir.join("project.json/in the way")).unwrap();
-        let save = |dir: &Path, optional: bool| {
-            save_set(dir, || Ok("Part.scancraft".to_string()), || {
-                atomic_write(&dir.join("pass-1/keyframes.bin"), b"new keyframes").map_err(|e| e.to_string())?;
-                if optional {
-                    atomic_write_optional(&dir.join("project.json"), b"new stub").map_err(|e| e.to_string())?;
-                } else {
-                    atomic_write(&dir.join("project.json"), b"new stub").map_err(|e| e.to_string())?;
-                }
-                atomic_write(&dir.join("Part.scancraft"), b"new project").map_err(|e| e.to_string())
-            })
-            .map(|_| ())
-        };
-        assert!(save(&dir, false).is_err(), "a required file in the way fails the save");
-        let _ = fs::remove_dir_all(&dir);
-        // The same file optional and held by another program: the save works without it.
-        let dir = temp("optional-held");
-        old_state(&dir);
-        fs::write(dir.join("project.json"), b"old stub").unwrap();
-        block_replacing(Some(&dir.join("project.json")));
-        save(&dir, true).expect("the optional file does not fail the save");
-        block_replacing(None);
-        assert_eq!(fs::read(dir.join("Part.scancraft")).unwrap(), b"new project");
-        assert_eq!(fs::read(dir.join("project.json")).unwrap(), b"old stub", "the held file was left as it was");
-        assert!(!names(&dir).iter().any(|n| n.starts_with(SAVE_FOLDER_PREFIX)), "no folder is left: {:?}", names(&dir));
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    /// A save folder without a valid record is set aside (never blocks, never read as project);
-    /// one of a program that may still be running is left alone; a third project version sets the
-    /// folder aside; a damaged record is no record.
-    #[test]
-    fn save_folders_are_finished_or_set_aside() {
-        let dir = temp("folders");
-        old_state(&dir);
-        // No record at all: set aside.
-        let junk = dir.join(format!("{SAVE_FOLDER_PREFIX}1-2-3"));
-        fs::create_dir_all(junk.join("pass-1")).unwrap();
-        fs::write(junk.join("pass-1/keyframes.bin"), b"partial").unwrap();
-        // A damaged record: no valid record, set aside.
-        let damaged = dir.join(format!("{SAVE_FOLDER_PREFIX}4-5-6"));
-        fs::create_dir_all(&damaged).unwrap();
-        fs::write(damaged.join(COMMIT_FILE), b"{not json").unwrap();
-        let settled = settle_save_folders(&dir);
-        assert!(settled.refused.is_none());
-        assert_eq!(settled.notices.len(), 2, "{:?}", settled.notices);
-        assert!(!junk.exists() && !damaged.exists());
-        assert!(names(&dir).iter().filter(|n| n.starts_with(SET_ASIDE_PREFIX)).count() == 2, "{:?}", names(&dir));
-        assert_eq!(fs::read(dir.join("Part.scancraft")).unwrap(), b"old project", "the project is untouched");
-        // A second settle mentions nothing again.
-        let settled = settle_save_folders(&dir);
-        assert!(settled.notices.is_empty() && settled.refused.is_none(), "{:?}", settled);
-        // A save works right over the set-aside folders.
-        save_two(&dir).expect("the save works beside set-aside folders");
-        assert_eq!(fs::read(dir.join("Part.scancraft")).unwrap(), b"new project");
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    /// A record whose owner may still be running refuses the open and the save, and nothing is
-    /// touched; a dead owner's recorded swap is finished.
-    #[test]
-    fn a_record_of_a_maybe_running_save_is_not_touched() {
-        let dir = temp("running");
-        old_state(&dir);
-        // Build a real interrupted save: stop the swap by holding the project file.
-        block_replacing(Some(&dir.join("Part.scancraft")));
-        let _ = save_two(&dir);
-        block_replacing(None);
-        let folder = dir.join(names(&dir).into_iter().find(|n| n.starts_with(SAVE_FOLDER_PREFIX)).expect("the save folder stays"));
-        // Give the record a foreign owner (another program's save).
-        let record_path = folder.join(COMMIT_FILE);
-        let mut record: serde_json::Value = serde_json::from_slice(&fs::read(&record_path).unwrap()).unwrap();
-        record["owner"] = serde_json::to_value(Owner {
-            app: "ScanCraft 0.3.0".into(),
-            pid: 4242,
-            host: crate::fsutil::host_name(),
-            process_started_ms: None,
-            since: 0,
-            token: "foreign".into(),
+            Ok(())
         })
-        .unwrap();
-        fs::write(&record_path, serde_json::to_vec(&record).unwrap()).unwrap();
-        // The owner may still be running (probed alive): refuse, touch nothing.
-        let before = snapshot(&dir);
-        let alive = |_: u32| ProcessProbe::readable(None);
-        let settled = settle_save_folders_with_probe(&dir, Some(&alive));
-        assert!(settled.refused.is_some(), "{:?}", settled);
-        assert_eq!(snapshot(&dir), before, "nothing was touched");
-        let inspected = inspect_save_folders_read_only_with_probe(&dir, Some(&alive));
-        assert!(matches!(inspected, ReadOnlySave::Refuse(_)), "{inspected:?}");
-        assert_eq!(snapshot(&dir), before, "the read-only look wrote nothing");
-        // The owner is dead: the swap is finished.
-        let dead = |_: u32| ProcessProbe::gone();
-        let settled = settle_save_folders_with_probe(&dir, Some(&dead));
-        assert!(settled.refused.is_none(), "{:?}", settled.refused);
-        assert_eq!(fs::read(dir.join("Part.scancraft")).unwrap(), b"new project");
-        assert!(!folder.exists());
-        let _ = fs::remove_dir_all(&dir);
     }
 
-    /// A third project version (somebody saved in between, an older app or another PC): the folder
-    /// is old news and is set aside, the disk state is left as it is.
-    #[test]
-    fn a_third_project_version_sets_the_folder_aside() {
-        let dir = temp("third");
-        old_state(&dir);
-        block_replacing(Some(&dir.join("Part.scancraft")));
-        let _ = save_two(&dir);
-        block_replacing(None);
-        // Somebody else saved in between: a different project file now.
-        fs::write(dir.join("Part.scancraft"), b"somebody else's project").unwrap();
-        let project_files = |snap: &[(String, Vec<u8>)]| {
-            snap.iter().filter(|(rel, _)| !rel.starts_with(SAVE_FOLDER_PREFIX) && !rel.starts_with(SET_ASIDE_PREFIX)).cloned().collect::<Vec<_>>()
-        };
-        let before = snapshot(&dir);
-        let settled = settle_save_folders(&dir);
-        assert!(settled.refused.is_none(), "{:?}", settled.refused);
-        assert_eq!(settled.notices.len(), 1, "{:?}", settled.notices);
-        assert!(names(&dir).iter().any(|n| n.starts_with(SET_ASIDE_PREFIX)));
-        let after = snapshot(&dir);
-        assert_eq!(project_files(&after), project_files(&before), "only the folder moved");
-        assert_eq!(fs::read(dir.join("Part.scancraft")).unwrap(), b"somebody else's project");
-        let _ = fs::remove_dir_all(&dir);
+    /// How many operation boundaries one clean save has (the matrices sweep all of them).
+    fn clean_save_ops() -> u64 {
+        let root = temp("count");
+        write_files(&root, &old_files());
+        arm_op_hook(None, false);
+        save_new(&root).unwrap();
+        let total = op_count();
+        arm_op_hook(None, false);
+        let _ = fs::remove_dir_all(&root);
+        assert!(total > 20, "a save has many operations, got {total}");
+        total
     }
 
-    /// A staged file with the wrong length: set aside when nothing was put in place yet, refused
-    /// with what is damaged once files were swapped.
-    #[test]
-    fn a_damaged_staged_file_is_set_aside_or_named() {
-        let dir = temp("damaged");
-        old_state(&dir);
-        // Nothing put in place yet: stop the save right after its record (hold every file).
-        block_replacing(Some(&dir.join("pass-1/keyframes.bin")));
-        let _ = save_two(&dir);
-        block_replacing(None);
-        let folder = dir.join(names(&dir).into_iter().find(|n| n.starts_with(SAVE_FOLDER_PREFIX)).expect("the folder"));
-        // Damage a staged file.
-        fs::write(folder.join("pass-1/keyframes.bin"), b"corrupt").unwrap();
-        let settled = settle_save_folders(&dir);
-        assert!(settled.refused.is_none(), "{:?}", settled.refused);
-        assert!(names(&dir).iter().any(|n| n.starts_with(SET_ASIDE_PREFIX)), "set aside: {:?}", names(&dir));
-        assert_eq!(fs::read(dir.join("Part.scancraft")).unwrap(), b"old project", "the old state is whole");
-        // Partly put in place: the open says what is damaged and refuses.
-        let _ = fs::remove_dir_all(&dir);
-        old_state(&dir);
-        block_replacing(Some(&dir.join("Part.scancraft")));
-        let _ = save_two(&dir);
-        block_replacing(None);
-        let folder = dir.join(names(&dir).into_iter().find(|n| n.starts_with(SAVE_FOLDER_PREFIX)).expect("the folder"));
-        // The keyframes were swapped already; damage the staged project file.
-        fs::write(folder.join("Part.scancraft"), b"corrupt").unwrap();
-        let settled = settle_save_folders(&dir);
-        assert!(settled.refused.as_ref().is_some_and(|r| r.contains("damaged")), "{:?}", settled);
-        let inspected = inspect_save_folders_read_only(&dir);
-        assert!(matches!(inspected, ReadOnlySave::Refuse(_)), "{inspected:?}");
-        let _ = fs::remove_dir_all(&dir);
+    /// Builds a crashed-save state over the current disk state and returns the save folder.
+    fn crashed_save(root: &Path) -> PathBuf {
+        interrupted_save_for_test(root, PROJECT, &new_files(), &[])
     }
 
-    /// The read-only look writes nothing: a swap that had not replaced anything reads the old
-    /// state with a notice, a partly swapped one refuses, a finished one opens with a notice.
+    /// Rule 3: an error at every operation while the program runs leaves the disk byte for byte
+    /// the old one (or, when the error hit the clean-up after a finished swap, the new one), leaves
+    /// nothing over, and the next save works.
     #[test]
-    fn a_read_only_open_writes_nothing() {
-        let dir = temp("readonly");
-        old_state(&dir);
-        // Not replaced anything yet: hold the first file of the swap.
-        block_replacing(Some(&dir.join("pass-1/keyframes.bin")));
-        let _ = save_two(&dir);
-        block_replacing(None);
-        let before = snapshot(&dir);
-        match inspect_save_folders_read_only(&dir) {
-            ReadOnlySave::OpenWithNotice(_) => {}
-            other => panic!("expected a notice, got {other:?}"),
-        }
-        assert_eq!(snapshot(&dir), before, "nothing on disk changed");
-        // The normal open finishes it.
-        let settled = settle_save_folders(&dir);
-        assert!(settled.refused.is_none());
-        assert_eq!(fs::read(dir.join("Part.scancraft")).unwrap(), b"new project");
-        // Partly in place: refuse.
-        let _ = fs::remove_dir_all(&dir);
-        old_state(&dir);
-        block_replacing(Some(&dir.join("Part.scancraft")));
-        let _ = save_two(&dir);
-        block_replacing(None);
-        let before = snapshot(&dir);
-        assert!(matches!(inspect_save_folders_read_only(&dir), ReadOnlySave::Refuse(_)));
-        assert_eq!(snapshot(&dir), before, "nothing on disk changed");
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    /// A removal that fails keeps the record and the folder: the next settle retries it, and the
-    /// save itself has still completed (the project file is in place). Deleting the record anyway
-    /// would lose the removal and leave a file of the old save beside the new one for good.
-    #[test]
-    fn a_failed_removal_keeps_the_record_and_the_next_settle_finishes_it() {
-        let dir = temp("failed-removal");
-        let save = |dir: &Path| {
-            save_set(dir, || Ok("Part.scancraft".to_string()), || {
-                atomic_write(&dir.join("pass-1/keyframes.bin"), b"new keyframes").map_err(|e| e.to_string())?;
-                remove_after(&dir.join("outputs/old.ply"));
-                atomic_write(&dir.join("Part.scancraft"), b"new project").map_err(|e| e.to_string())?;
-                Ok(())
-            })
-        };
-        // Find the operation index of the removal: the hook fails the operation there.
-        let mut found = false;
-        for m in 0..256u64 {
-            let _ = fs::remove_dir_all(&dir);
-            old_state(&dir);
-            crate::fsutil::arm_op_hook(Some(m), false);
-            let result = save(&dir);
-            crate::fsutil::arm_op_hook(None, false);
-            if let Ok(((), notices)) = result {
-                if notices.iter().any(|n| n.contains("could not be removed")) {
-                    found = true;
-                    break;
+    fn an_error_at_every_operation_leaves_the_disk_byte_for_byte_the_old_one_and_the_next_save_works() {
+        let total = clean_save_ops();
+        let mut errors = 0;
+        let mut cleanups = 0;
+        for at in 0..total {
+            let root = temp(&format!("err-{at}"));
+            write_files(&root, &old_files());
+            let before = snapshot(&root);
+            arm_op_hook(Some(at), false);
+            let result = save_new(&root);
+            arm_op_hook(None, false);
+            match result {
+                Err(e) => {
+                    errors += 1;
+                    assert_eq!(snapshot(&root), before, "operation {at}: the disk is not byte for byte the old one ({e})");
+                    assert!(
+                        save_folder_entries(&root).is_empty(),
+                        "operation {at}: left over: {:?} ({e})",
+                        save_folder_entries(&root)
+                    );
+                }
+                Ok(((), notices)) => {
+                    // The error hit the clean-up after the swap had finished: the save is complete.
+                    cleanups += 1;
+                    assert_eq!(snapshot(&root), expected(&new_files()), "operation {at}: the disk is not the new one ({notices:?})");
+                    assert!(
+                        save_folder_entries(&root).is_empty(),
+                        "operation {at}: left over: {:?} ({notices:?})",
+                        save_folder_entries(&root)
+                    );
                 }
             }
+            // The next save works.
+            save_new(&root).unwrap_or_else(|e| panic!("operation {at}: the next save failed: {e}"));
+            assert_eq!(snapshot(&root), expected(&new_files()), "operation {at}: the next save did not produce the new state");
+            let _ = fs::remove_dir_all(&root);
         }
-        assert!(found, "no operation index fails the removal");
-        // The state the failed removal left: the new files are in place, the old file stays, and
-        // the record and folder stay with it.
-        assert_eq!(fs::read(dir.join("Part.scancraft")).unwrap(), b"new project", "the new project file is in place");
-        assert_eq!(fs::read(dir.join("pass-1/keyframes.bin")).unwrap(), b"new keyframes");
-        assert_eq!(fs::read(dir.join("outputs/old.ply")).unwrap(), b"old output", "the removal did not happen");
-        let folder = dir.join(names(&dir).into_iter().find(|n| n.starts_with(SAVE_FOLDER_PREFIX)).expect("the folder stays"));
-        assert!(folder.join(COMMIT_FILE).is_file(), "the record stays");
-        // The next settle retries the removal and finishes the clean-up.
-        let settled = settle_save_folders(&dir);
+        assert!(errors > 0, "no operation failed the save");
+        assert!(cleanups > 0, "no operation hit the clean-up after a finished swap");
+    }
+
+    /// Child entry of the kill matrix: with `SCANCRAFT_SAVE_KILL_DIR` and `SCANCRAFT_SAVE_KILL_AT`
+    /// set, runs one save on that folder with the stop hook armed at that operation (the process
+    /// exits 86 there, as a killed save). Exits 42 when the save completed (the operation index was
+    /// beyond the last one) and 43 when it failed. Does nothing in a normal test run.
+    #[test]
+    fn kill_child_entry() {
+        let Ok(dir) = std::env::var("SCANCRAFT_SAVE_KILL_DIR") else { return };
+        let at: u64 = std::env::var("SCANCRAFT_SAVE_KILL_AT").expect("SCANCRAFT_SAVE_KILL_AT").parse().expect("a number");
+        let root = PathBuf::from(dir);
+        arm_op_hook(Some(at), true);
+        match save_new(&root) {
+            Ok(_) => std::process::exit(42),
+            Err(e) => {
+                eprintln!("the save failed instead of being killed at operation {at}: {e}");
+                std::process::exit(43);
+            }
+        }
+    }
+
+    /// A save stopped at every operation by a killed process, then opened: wholly old or wholly
+    /// new, never mixed. The project file is never new while another file is still old (it is
+    /// swapped last), and a record, where one exists, names it last.
+    #[test]
+    fn a_save_killed_at_every_operation_then_opened_is_wholly_old_or_wholly_new_never_mixed() {
+        let total = clean_save_ops();
+        let exe = std::env::current_exe().unwrap();
+        for at in 0..total {
+            let root = temp(&format!("kill-{at}"));
+            write_files(&root, &old_files());
+            let status = Command::new(&exe)
+                .args(["--exact", "fsutil::save::tests::kill_child_entry", "--nocapture", "--test-threads=1"])
+                .env("SCANCRAFT_SAVE_KILL_DIR", &root)
+                .env("SCANCRAFT_SAVE_KILL_AT", at.to_string())
+                .status()
+                .expect("the child runs");
+            match status.code() {
+                Some(86) => {}
+                Some(42) => panic!("operation {at}: the child was not killed (fewer operations than the {total} counted)"),
+                Some(43) => panic!("operation {at}: the child's save failed instead of being killed"),
+                other => panic!("operation {at}: unexpected exit status {other:?}"),
+            }
+            // Before the open: the project file is never new while the project is mixed.
+            let project_new = fs::read(root.join(PROJECT)).map(|b| b == b"new project file v2").unwrap_or(false);
+            if project_new {
+                assert_eq!(snapshot(&root), expected(&new_files()), "operation {at}: the project file is new but the project is mixed");
+            }
+            for name in save_folder_entries(&root) {
+                if let Ok(bytes) = fs::read(root.join(&name).join(COMMIT_FILE)) {
+                    let record: CommitRecord = serde_json::from_slice(&bytes).expect("the record parses");
+                    assert_eq!(
+                        record.files.last().map(|f| f.path.as_str()),
+                        Some(PROJECT),
+                        "operation {at}: the project file is not last in the record"
+                    );
+                }
+            }
+            // Open: the settle sorts the state out, never refuses, never leaves a mix.
+            let settled = settle_save_folders(&root);
+            assert!(settled.refused.is_none(), "operation {at}: the open refused: {:?}", settled.refused);
+            let after = snapshot(&root);
+            assert!(
+                after == expected(&old_files()) || after == expected(&new_files()),
+                "operation {at}: a mixed project after the open"
+            );
+            // Saving works again from then on.
+            save_new(&root).unwrap_or_else(|e| panic!("operation {at}: the next save failed: {e}"));
+            assert_eq!(snapshot(&root), expected(&new_files()), "operation {at}");
+            let _ = fs::remove_dir_all(&root);
+        }
+    }
+
+    /// The same error matrix with a second error while going back: the record is kept (the state
+    /// after a crash), and the open sorts it out — wholly old or wholly new, never mixed, never
+    /// refused; saving works again from then on.
+    #[test]
+    fn a_second_error_while_going_back_then_open_is_wholly_old_or_wholly_new() {
+        let total = clean_save_ops();
+        let mut put_back_failed = 0;
+        for at in 0..total {
+            for after in 1..=10u64 {
+                let root = temp(&format!("err2-{at}-{after}"));
+                write_files(&root, &old_files());
+                let before = snapshot(&root);
+                arm_op_hook(Some(at), false);
+                arm_second_op_hook(Some(after));
+                let result = save_new(&root);
+                arm_op_hook(None, false);
+                arm_second_op_hook(None);
+                match result {
+                    Ok(_) => {
+                        assert_eq!(snapshot(&root), expected(&new_files()), "op {at}+{after}: not the new state");
+                        assert!(save_folder_entries(&root).is_empty(), "op {at}+{after}: left over: {:?}", save_folder_entries(&root));
+                    }
+                    Err(e) if e.contains("putting the old files back also failed") => {
+                        put_back_failed += 1;
+                        // The record was kept: the open must sort the state out.
+                        let settled = settle_save_folders(&root);
+                        assert!(settled.refused.is_none(), "op {at}+{after}: the open refused: {:?}", settled.refused);
+                        let snap = snapshot(&root);
+                        assert!(
+                            snap == before || snap == expected(&new_files()),
+                            "op {at}+{after}: a mixed project after the open ({e})"
+                        );
+                    }
+                    Err(e) => {
+                        assert_eq!(snapshot(&root), before, "op {at}+{after}: the disk is not byte for byte the old one ({e})");
+                        assert!(
+                            save_folder_entries(&root).is_empty(),
+                            "op {at}+{after}: left over: {:?} ({e})",
+                            save_folder_entries(&root)
+                        );
+                    }
+                }
+                // Saving works again from then on.
+                save_new(&root).unwrap_or_else(|e| panic!("op {at}+{after}: the next save failed: {e}"));
+                assert_eq!(snapshot(&root), expected(&new_files()), "op {at}+{after}");
+                let _ = fs::remove_dir_all(&root);
+            }
+        }
+        assert!(put_back_failed > 0, "no run hit a second error while going back");
+    }
+
+    /// Rule 4, finish: a crashed save whose staged files are all whole is finished by the open.
+    #[test]
+    fn a_crashed_save_is_finished_when_every_staged_file_is_whole() {
+        let root = temp("finish");
+        write_files(&root, &old_files());
+        crashed_save(&root);
+        let settled = settle_save_folders(&root);
         assert!(settled.refused.is_none(), "{:?}", settled.refused);
-        assert!(!folder.exists(), "the folder is gone after the retry");
-        assert!(!dir.join("outputs/old.ply").exists(), "the removal happened");
-        assert_eq!(names(&dir), ["Part.scancraft", "outputs", "pass-1"]);
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    /// Two saves in a row, the first interrupted mid-swap: the second settles the first, then
-    /// writes its own; a save on another thread of the same project is refused while one runs.
-    #[test]
-    fn two_saves_in_a_row_and_one_at_a_time_per_folder() {
-        let dir = temp("twice");
-        old_state(&dir);
-        block_replacing(Some(&dir.join("Part.scancraft")));
-        let _ = save_two(&dir);
-        block_replacing(None);
-        save_two(&dir).expect("the second save settles the first and writes its own");
-        assert_eq!(fs::read(dir.join("Part.scancraft")).unwrap(), b"new project");
-        assert!(!names(&dir).iter().any(|n| n.starts_with(SAVE_FOLDER_PREFIX)), "no folder is left: {:?}", names(&dir));
-        // A held per-root lock (another thread's save) refuses.
-        let guard = hold_root_for_test(&dir).expect("the lock is free");
-        assert!(save_two(&dir).is_err(), "a save beside a running one is refused");
-        assert!(matches!(settle_save_folders(&dir).refused, Some(_)));
-        drop(guard);
-        save_two(&dir).expect("the save works once the other ended");
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    fn snapshot(root: &Path) -> Vec<(String, Vec<u8>)> {
-        let mut out: Vec<(String, Vec<u8>)> = crate::fsutil::walk_files(root)
-            .unwrap()
-            .into_iter()
-            .map(|f| (f.rel, fs::read(&f.path).unwrap()))
-            .collect();
-        out.sort_by(|a, b| a.0.cmp(&b.0));
-        out
-    }
-
-    fn save_folder(dir: &Path) -> PathBuf {
-        dir.join(names(dir).into_iter().find(|n| n.starts_with(SAVE_FOLDER_PREFIX)).expect("the save folder"))
-    }
-
-    fn foreign_owner(host: &str) -> Owner {
-        Owner { app: "ScanCraft 0.4.0".into(), pid: 4242, host: host.into(), process_started_ms: None, since: 0, token: "foreign".into() }
-    }
-
-    fn set_record_owner(folder: &Path, owner: &Owner) {
-        let record_path = folder.join(COMMIT_FILE);
-        let mut record: serde_json::Value = serde_json::from_slice(&fs::read(&record_path).unwrap()).unwrap();
-        record["owner"] = serde_json::to_value(owner).unwrap();
-        fs::write(&record_path, serde_json::to_vec(&record).unwrap()).unwrap();
-    }
-
-    /// Point 1: a record that cannot be read just now is not "no record". The settle refuses with
-    /// one plain sentence and touches nothing; a brief hold is retried and then works.
-    #[test]
-    fn an_unreadable_record_refuses_and_touches_nothing() {
-        let dir = temp("unreadable-record");
-        old_state(&dir);
-        block_replacing(Some(&dir.join("Part.scancraft")));
-        let _ = save_two(&dir);
-        block_replacing(None);
-        let folder = save_folder(&dir);
-        let before = snapshot(&dir);
-        // Another program holds commit.json open, past the retries.
-        block_reads(Some((&folder.join(COMMIT_FILE), 9)));
-        let settled = settle_save_folders(&dir);
-        block_reads(None);
-        let refused = settled.refused.expect("refused");
-        assert!(refused.contains("could not be read just now"), "{refused}");
-        assert_eq!(snapshot(&dir), before, "nothing was touched");
-        assert!(folder.exists(), "the folder is not set aside as rubbish");
-        // The read-only look refuses too, and writes nothing.
-        block_reads(Some((&folder.join(COMMIT_FILE), 9)));
-        let inspected = inspect_save_folders_read_only(&dir);
-        block_reads(None);
-        assert!(matches!(inspected, ReadOnlySave::Refuse(_)), "{inspected:?}");
-        assert_eq!(snapshot(&dir), before, "the read-only look wrote nothing");
-        // A brief hold (two reads) is retried, then the read works and the swap is finished.
-        block_reads(Some((&folder.join(COMMIT_FILE), 2)));
-        let settled = settle_save_folders(&dir);
-        assert!(settled.refused.is_none(), "{:?}", settled.refused);
-        assert_eq!(fs::read(dir.join("Part.scancraft")).unwrap(), b"new project");
-        assert!(!folder.exists());
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    /// Point 1: a damaged record sets the folder aside with a sentence that says the project may
-    /// hold files of two saves and that the folder must be kept — never "it can be deleted".
-    #[test]
-    fn a_damaged_record_is_set_aside_and_kept() {
-        let dir = temp("damaged-record");
-        old_state(&dir);
-        let damaged = dir.join(format!("{SAVE_FOLDER_PREFIX}4-5-6"));
-        fs::create_dir_all(&damaged).unwrap();
-        fs::write(damaged.join(COMMIT_FILE), b"{not json").unwrap();
-        let settled = settle_save_folders(&dir);
-        assert!(settled.refused.is_none(), "{:?}", settled.refused);
-        assert_eq!(settled.notices.len(), 1, "{:?}", settled.notices);
-        let sentence = &settled.notices[0];
-        assert!(sentence.contains("two saves"), "{sentence}");
-        assert!(sentence.contains("keep the folder"), "{sentence}");
-        assert!(!sentence.contains("can be deleted"), "{sentence}");
-        assert!(!damaged.exists());
-        let aside = names(&dir).into_iter().find(|n| n.starts_with(SET_ASIDE_PREFIX)).expect("set aside");
-        assert!(dir.join(aside).join(COMMIT_FILE).is_file(), "the damaged record is kept, not deleted");
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    /// Point 1: a record of a newer format refuses: a newer ScanCraft has to open it.
-    #[test]
-    fn a_newer_format_record_refuses() {
-        let dir = temp("newer-format");
-        old_state(&dir);
-        block_replacing(Some(&dir.join("Part.scancraft")));
-        let _ = save_two(&dir);
-        block_replacing(None);
-        let folder = save_folder(&dir);
-        let record_path = folder.join(COMMIT_FILE);
-        let mut record: serde_json::Value = serde_json::from_slice(&fs::read(&record_path).unwrap()).unwrap();
-        record["format"] = serde_json::Value::from(99u32);
-        fs::write(&record_path, serde_json::to_vec(&record).unwrap()).unwrap();
-        let before = snapshot(&dir);
-        let settled = settle_save_folders(&dir);
-        let refused = settled.refused.expect("refused");
-        assert!(refused.contains("newer ScanCraft"), "{refused}");
-        assert_eq!(snapshot(&dir), before, "nothing was touched");
-        assert!(folder.exists());
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    /// Point 1: an unreadable project file is not a "third version" (which would set the folder
-    /// aside): the settle refuses and touches nothing.
-    #[test]
-    fn an_unreadable_project_file_refuses_instead_of_third_version() {
-        let dir = temp("unreadable-project");
-        old_state(&dir);
-        block_replacing(Some(&dir.join("Part.scancraft")));
-        let _ = save_two(&dir);
-        block_replacing(None);
-        let folder = save_folder(&dir);
-        let before = snapshot(&dir);
-        block_reads(Some((&dir.join("Part.scancraft"), 9)));
-        let settled = settle_save_folders(&dir);
-        block_reads(None);
-        let refused = settled.refused.expect("refused");
-        assert!(refused.contains("could not be read just now"), "{refused}");
-        assert_eq!(snapshot(&dir), before, "nothing was touched");
-        assert!(folder.exists(), "the folder is not set aside");
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    /// Point 1: an unreadable owner file refuses instead of counting as "no record".
-    #[test]
-    fn an_unreadable_owner_file_refuses() {
-        let dir = temp("unreadable-owner");
-        old_state(&dir);
-        let folder = dir.join(format!("{SAVE_FOLDER_PREFIX}1-9-0"));
-        fs::create_dir_all(&folder).unwrap();
-        fs::write(folder.join(OWNER_FILE), b"{}").unwrap();
-        let before = snapshot(&dir);
-        block_reads(Some((&folder.join(OWNER_FILE), 9)));
-        let settled = settle_save_folders(&dir);
-        block_reads(None);
-        let refused = settled.refused.expect("refused");
-        assert!(refused.contains("could not be read just now"), "{refused}");
-        assert_eq!(snapshot(&dir), before, "nothing was touched");
-        assert!(folder.exists(), "the folder is not set aside");
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    /// Point 1: the metadata of a staged file cannot be read just now: the finish refuses and
-    /// touches nothing.
-    #[test]
-    fn an_unreadable_staged_file_refuses_the_finish() {
-        let dir = temp("unreadable-staged");
-        old_state(&dir);
-        block_replacing(Some(&dir.join("Part.scancraft")));
-        let _ = save_two(&dir);
-        block_replacing(None);
-        let folder = save_folder(&dir);
-        let before = snapshot(&dir);
-        block_reads(Some((&folder.join("Part.scancraft"), 9)));
-        let settled = settle_save_folders(&dir);
-        block_reads(None);
-        let refused = settled.refused.expect("refused");
-        assert!(refused.contains("could not be read just now"), "{refused}");
-        assert_eq!(snapshot(&dir), before, "nothing was touched");
-        assert!(folder.exists());
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    /// Point 2: an old record never undoes a newer save. Save 1 puts all its files in place, but
-    /// its removal fails, so its record stays. Save 2 writes the removed file again (same length)
-    /// and succeeds with a byte-identical project file. Save 2's record supersedes save 1's
-    /// folder, and the next settle never deletes save 2's file through record 1.
-    #[test]
-    fn an_old_record_never_undoes_a_newer_save() {
-        let dir = temp("old-record-never-acts");
-        old_state(&dir);
-        block_removals(Some(&dir.join("outputs/old.ply")));
-        save_two(&dir).expect("save 1 reports success, with a notice about the removal");
-        let folder1 = save_folder(&dir);
-        assert!(folder1.join(COMMIT_FILE).is_file(), "record 1 stays");
-        // Save 2 writes the removed file again and succeeds; the project file is byte for byte
-        // the same as save 1's.
-        let save2 = |dir: &Path| {
-            save_set(dir, || Ok("Part.scancraft".to_string()), || {
-                atomic_write(&dir.join("pass-1/keyframes.bin"), b"new keyframes").map_err(|e| e.to_string())?;
-                atomic_write(&dir.join("outputs/old.ply"), b"new output").map_err(|e| e.to_string())?;
-                atomic_write(&dir.join("Part.scancraft"), b"new project").map_err(|e| e.to_string())?;
-                Ok(())
-            })
-            .map(|_| ())
-        };
-        save2(&dir).expect("save 2 goes through");
-        block_removals(None);
-        assert_eq!(fs::read(dir.join("outputs/old.ply")).unwrap(), b"new output", "save 2's file is in place");
-        assert!(!folder1.exists(), "save 2 cleared the folder it supersedes");
-        // The next settle must not delete save 2's file through record 1.
-        let settled = settle_save_folders(&dir);
-        assert!(settled.refused.is_none(), "{:?}", settled.refused);
-        assert_eq!(fs::read(dir.join("outputs/old.ply")).unwrap(), b"new output", "record 1 never acts again");
-        assert!(!names(&dir).iter().any(|n| n.starts_with(SAVE_FOLDER_PREFIX)), "no save folder is left: {:?}", names(&dir));
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    /// Point 2: the folders are ordered by the time in their name, which the name's sort order is
-    /// not ("10" sorts before "9" as a string).
-    #[test]
-    fn save_folders_are_ordered_by_the_time_in_their_name() {
-        let dir = temp("folder-order");
-        fs::create_dir_all(dir.join(format!("{SAVE_FOLDER_PREFIX}1-10-0"))).unwrap();
-        fs::create_dir_all(dir.join(format!("{SAVE_FOLDER_PREFIX}1-9-0"))).unwrap();
-        fs::create_dir_all(dir.join(format!("{SAVE_FOLDER_PREFIX}1-9-1"))).unwrap();
-        let got: Vec<String> = save_folders(&dir).iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
-        assert_eq!(
-            got,
-            [
-                format!("{SAVE_FOLDER_PREFIX}1-9-0"),
-                format!("{SAVE_FOLDER_PREFIX}1-9-1"),
-                format!("{SAVE_FOLDER_PREFIX}1-10-0")
-            ]
-        );
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    /// Point 2, crash between the two clearing steps: a superseded folder whose record is already
-    /// removed but which still exists is set aside (kept), never finished — its staged files are
-    /// not put in place.
-    #[test]
-    fn a_superseded_folder_without_its_record_is_set_aside_not_finished() {
-        let dir = temp("cleared-record-first");
-        old_state(&dir);
-        // The state a crash leaves between removing a superseded folder's record and the folder.
-        let stale = dir.join(format!("{SAVE_FOLDER_PREFIX}1-9-0"));
-        fs::create_dir_all(stale.join("pass-1")).unwrap();
-        fs::write(stale.join(OWNER_FILE), b"{}").unwrap();
-        fs::write(stale.join("pass-1/keyframes.bin"), b"staged but never recorded").unwrap();
-        let before = snapshot(&dir);
-        let settled = settle_save_folders(&dir);
-        assert!(settled.refused.is_none(), "{:?}", settled.refused);
-        assert_eq!(fs::read(dir.join("Part.scancraft")).unwrap(), b"old project", "nothing was published");
-        assert_eq!(fs::read(dir.join("pass-1/keyframes.bin")).unwrap(), b"old keyframes");
-        let aside = names(&dir).into_iter().find(|n| n.starts_with(SET_ASIDE_PREFIX)).expect("set aside and kept");
-        assert!(dir.join(aside).join("pass-1/keyframes.bin").is_file(), "the staged file is kept");
-        let after: Vec<(String, Vec<u8>)> = snapshot(&dir).into_iter().filter(|(rel, _)| !rel.starts_with(SET_ASIDE_PREFIX)).collect();
-        let before: Vec<(String, Vec<u8>)> = before.into_iter().filter(|(rel, _)| !rel.starts_with(SAVE_FOLDER_PREFIX)).collect();
-        assert_eq!(after, before, "only the folder moved");
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    /// Point 3: a place that another program changed after the interruption is never overwritten.
-    /// The swap stopped after file A, before B; something wrote newer A and B with the same
-    /// project file. The settle sets the folder aside and says so; B keeps the newer content.
-    #[test]
-    fn a_place_changed_by_another_program_is_not_overwritten() {
-        let dir = temp("place-changed");
-        old_state(&dir);
-        fs::write(dir.join("pass-1/views.bin"), b"old views").unwrap();
-        let save3 = |dir: &Path| {
-            save_set(dir, || Ok("Part.scancraft".to_string()), || {
-                atomic_write(&dir.join("pass-1/keyframes.bin"), b"new keyframes").map_err(|e| e.to_string())?;
-                atomic_write(&dir.join("pass-1/views.bin"), b"new views").map_err(|e| e.to_string())?;
-                atomic_write(&dir.join("Part.scancraft"), b"new project").map_err(|e| e.to_string())?;
-                Ok(())
-            })
-            .map(|_| ())
-        };
-        // Stop the swap after A (the keyframes), at B (the views).
-        block_replacing(Some(&dir.join("pass-1/views.bin")));
-        let _ = save3(&dir);
-        block_replacing(None);
-        let folder = save_folder(&dir);
-        // Another program writes newer A and B and the same project file.
-        fs::write(dir.join("pass-1/keyframes.bin"), b"external keyframes").unwrap();
-        fs::write(dir.join("pass-1/views.bin"), b"external views").unwrap();
-        fs::write(dir.join("Part.scancraft"), b"new project").unwrap();
-        // The read-only look refuses (point 8): it does not call the mix complete.
-        assert!(matches!(inspect_save_folders_read_only(&dir), ReadOnlySave::Refuse(_)));
-        let settled = settle_save_folders(&dir);
-        assert!(settled.refused.is_none(), "{:?}", settled.refused);
+        assert_eq!(snapshot(&root), expected(&new_files()), "finished: the new state is in place");
         assert!(
-            settled.notices.iter().any(|n| n.contains("saved again by another program")),
+            settled.notices.iter().any(|n| n.contains("interrupted and has been finished")),
             "{:?}",
             settled.notices
         );
-        assert_eq!(fs::read(dir.join("pass-1/keyframes.bin")).unwrap(), b"external keyframes", "A is not overwritten");
-        assert_eq!(fs::read(dir.join("pass-1/views.bin")).unwrap(), b"external views", "the staged old B is not put over the newer B");
-        assert_eq!(fs::read(dir.join("Part.scancraft")).unwrap(), b"new project");
-        assert!(names(&dir).iter().any(|n| n.starts_with(SET_ASIDE_PREFIX)), "set aside and kept");
-        assert!(folder.join(COMMIT_FILE).is_file() || names(&dir).iter().any(|n| n.starts_with(SET_ASIDE_PREFIX)));
-        // Rule (b): a save still works afterwards.
-        save3(&dir).expect("a save works afterwards");
-        assert_eq!(fs::read(dir.join("pass-1/views.bin")).unwrap(), b"new views");
-        let _ = fs::remove_dir_all(&dir);
+        assert!(save_folder_entries(&root).is_empty(), "the folder is gone: {:?}", save_folder_entries(&root));
+        let _ = fs::remove_dir_all(&root);
     }
 
-    /// Point 3, removals: a file is only removed when it is still the one that was there. Save 1's
-    /// removal failed; meanwhile the file was written anew with the same length, inside the time
-    /// tolerance — the fingerprint in the record still tells the two apart.
+    /// Rule 4, put back: a staged file lost or short makes finishing impossible; with every old
+    /// file in place the open puts the save back.
     #[test]
-    fn a_removal_only_removes_the_file_that_was_there() {
-        let dir = temp("removal-protected");
-        old_state(&dir);
-        block_removals(Some(&dir.join("outputs/old.ply")));
-        let _ = save_two(&dir);
-        block_removals(None);
-        let folder = save_folder(&dir);
-        assert!(folder.join(COMMIT_FILE).is_file(), "record 1 stays");
-        // Written anew: same length as "old output", within the 2 s time tolerance.
-        fs::write(dir.join("outputs/old.ply"), b"new output").unwrap();
-        let settled = settle_save_folders(&dir);
+    fn a_crashed_save_is_put_back_when_a_staged_file_is_lost_or_short() {
+        for how in ["lost", "short"] {
+            let root = temp(&format!("goback-{how}"));
+            write_files(&root, &old_files());
+            let dir = crashed_save(&root);
+            let staged = dir.join("pass-1/views.bin");
+            if how == "lost" {
+                fs::remove_file(&staged).unwrap();
+            } else {
+                fs::write(&staged, b"new").unwrap(); // truncated
+            }
+            let settled = settle_save_folders(&root);
+            assert!(settled.refused.is_none(), "{how}: {:?}", settled.refused);
+            assert_eq!(snapshot(&root), expected(&old_files()), "{how}: put back to the old state");
+            assert!(settled.notices.iter().any(|n| n.contains("put back")), "{how}: {:?}", settled.notices);
+            assert!(save_folder_entries(&root).is_empty(), "{how}: {:?}", save_folder_entries(&root));
+            // Saving works again.
+            save_new(&root).unwrap_or_else(|e| panic!("{how}: the next save failed: {e}"));
+            assert_eq!(snapshot(&root), expected(&new_files()), "{how}");
+            let _ = fs::remove_dir_all(&root);
+        }
+    }
+
+    /// A crash between the two renames of one file (the old file in the save folder's `old/`
+    /// area, the new one not yet in place): finished when every staged file is whole, put back
+    /// when one is lost.
+    #[test]
+    fn a_crash_between_the_two_renames_is_finished_or_put_back() {
+        for decision in ["finish", "goback"] {
+            let root = temp(&format!("half-{decision}"));
+            write_files(&root, &old_files());
+            let dir = crashed_save(&root);
+            let rel = "pass-1/keyframes.bin";
+            fs::create_dir_all(dir.join("old/pass-1")).unwrap();
+            fs::rename(root.join(rel), dir.join("old").join(rel)).unwrap();
+            if decision == "goback" {
+                fs::remove_file(dir.join("pass-1/views.bin")).unwrap();
+            }
+            let settled = settle_save_folders(&root);
+            assert!(settled.refused.is_none(), "{decision}: {:?}", settled.refused);
+            let want = if decision == "finish" { expected(&new_files()) } else { expected(&old_files()) };
+            assert_eq!(snapshot(&root), want, "{decision}");
+            assert!(save_folder_entries(&root).is_empty(), "{decision}: {:?}", save_folder_entries(&root));
+            let _ = fs::remove_dir_all(&root);
+        }
+    }
+
+    /// Rule 4, held file (F3): the settle refuses with "… is used by another program; try again"
+    /// and changes nothing else; released, the next try starts again from the record.
+    #[test]
+    fn a_held_file_during_the_settle_refuses_with_try_again_and_changes_nothing() {
+        let root = temp("held");
+        write_files(&root, &old_files());
+        let dir = crashed_save(&root);
+        // Half swap of the first file, so the settle has to move files.
+        let rel = "pass-1/keyframes.bin";
+        fs::create_dir_all(dir.join("old/pass-1")).unwrap();
+        fs::rename(root.join(rel), dir.join("old").join(rel)).unwrap();
+        fs::rename(dir.join(rel), root.join(rel)).unwrap();
+        let held = root.join("pass-1/views.bin");
+        block_replacing(Some(&held));
+        let settled = settle_save_folders(&root);
+        block_replacing(None);
+        let refused = settled.refused.expect("a held file refuses the settle");
+        assert!(refused.contains("is used by another program; try again"), "{refused}");
+        assert!(refused.contains("views.bin"), "{refused}");
+        // Nothing else changed: the half-swapped state is exactly as it was.
+        assert_eq!(fs::read(root.join("pass-1/keyframes.bin")).unwrap(), b"new keyframes!!");
+        assert_eq!(fs::read(root.join("pass-1/views.bin")).unwrap(), b"old views");
+        assert_eq!(fs::read(root.join(PROJECT)).unwrap(), b"old project file");
+        // Released: the next try starts again from the record and finishes.
+        let settled = settle_save_folders(&root);
         assert!(settled.refused.is_none(), "{:?}", settled.refused);
-        assert_eq!(fs::read(dir.join("outputs/old.ply")).unwrap(), b"new output", "the newer file is not removed");
-        assert!(!folder.exists(), "the folder is finished");
-        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(snapshot(&root), expected(&new_files()));
+        let _ = fs::remove_dir_all(&root);
     }
 
-    /// Point 3, rule (a): a removal whose content could not be fingerprinted when the record was
-    /// written (the record keeps an empty fingerprint, which is what `build_record` writes when
-    /// the read fails) is not done on the place stamp alone: the file may have been rewritten
-    /// meanwhile. It stays; the rest of the swap finishes.
+    /// The read-only look (F3, read-only arm): a whole old or new state opens with a notice, a
+    /// mix refuses with one plain sentence; it never writes.
     #[test]
-    fn a_removal_without_a_fingerprint_is_not_done_on_the_stamp_alone() {
-        let dir = temp("removal-unverified");
-        old_state(&dir);
-        block_removals(Some(&dir.join("outputs/old.ply")));
-        let _ = save_two(&dir);
-        block_removals(None);
-        let folder = save_folder(&dir);
-        let record_path = folder.join(COMMIT_FILE);
-        assert!(record_path.is_file(), "record 1 stays");
-        // The record as build_record writes it when the removal target's content could not be
-        // read: the place stamp is there, the fingerprint is empty.
-        let mut record: serde_json::Value = serde_json::from_slice(&fs::read(&record_path).unwrap()).unwrap();
-        let removal = record["removals"]
-            .as_array_mut()
-            .and_then(|rs| rs.iter_mut().find(|r| r["path"] == "outputs/old.ply"))
-            .expect("the removal of outputs/old.ply");
-        assert!(removal["place"].is_object(), "the place stamp is recorded");
-        removal["sha"] = serde_json::Value::String(String::new());
+    fn a_read_only_open_certifies_a_whole_state_and_refuses_a_mix() {
+        let root = temp("readonly");
+        write_files(&root, &old_files());
+        let dir = crashed_save(&root);
+        match inspect_save_folders_read_only(&root) {
+            ReadOnlySave::OpenWithNotice(n) => assert!(n.contains("before it replaced any file"), "{n}"),
+            other => panic!("expected a whole old state, got {other:?}"),
+        }
+        // Half swap one file: mixed.
+        let rel = "pass-1/keyframes.bin";
+        fs::create_dir_all(dir.join("old/pass-1")).unwrap();
+        fs::rename(root.join(rel), dir.join("old").join(rel)).unwrap();
+        fs::rename(dir.join(rel), root.join(rel)).unwrap();
+        match inspect_save_folders_read_only(&root) {
+            ReadOnlySave::Refuse(n) => assert!(n.contains("partly in place"), "{n}"),
+            other => panic!("expected a refusal for the mix, got {other:?}"),
+        }
+        // Finish the swap by hand: wholly new.
+        for rel in ["pass-1/views.bin", PROJECT] {
+            let old = dir.join("old").join(rel);
+            fs::create_dir_all(old.parent().unwrap()).unwrap();
+            fs::rename(root.join(rel), &old).unwrap();
+            fs::rename(dir.join(rel), root.join(rel)).unwrap();
+        }
+        match inspect_save_folders_read_only(&root) {
+            ReadOnlySave::OpenWithNotice(n) => assert!(n.contains("complete"), "{n}"),
+            other => panic!("expected a whole new state, got {other:?}"),
+        }
+        // It wrote nothing: the record and the save folder are still there.
+        assert!(dir.join(COMMIT_FILE).is_file(), "the read-only look wrote nothing");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// F11: a remote owner counts as running for the read-only look and for an open without the
+    /// lock, and as ended once this process holds the project lock (the old "the lock file names
+    /// the owner" rule could never match and is gone).
+    #[test]
+    fn a_remote_owner_is_running_read_only_and_ended_under_the_project_lock() {
+        let root = temp("remote");
+        write_files(&root, &old_files());
+        let dir = crashed_save(&root);
+        let record_path = dir.join(COMMIT_FILE);
+        let mut record: CommitRecord = serde_json::from_slice(&fs::read(&record_path).unwrap()).unwrap();
+        record.owner.host = "OTHER-PC".to_string();
+        record.owner.pid = 60999;
         fs::write(&record_path, serde_json::to_vec(&record).unwrap()).unwrap();
-        // Settling finishes the swap; the unverified file is not removed.
-        let settled = settle_save_folders(&dir);
-        assert!(settled.refused.is_none(), "{:?}", settled.refused);
-        assert_eq!(
-            fs::read(dir.join("outputs/old.ply")).unwrap(),
-            b"old output",
-            "a file whose content was never verified is not removed on the stamp alone"
-        );
-        let _ = fs::remove_dir_all(&dir);
-    }
 
-    /// Point 3: place times compare with a tolerance of 2 seconds, and a difference of whole hours
-    /// up to 24 counts as equal (FAT and network drives).
-    #[test]
-    fn place_times_compare_with_a_tolerance() {
-        const HOUR: u64 = 3_600_000_000_000;
-        let stamp = |len: u64, t: u64| Some(PlaceStamp { len, mtime_ns: t });
-        let t0 = 1_000_000_000_000u64;
-        assert!(places_equal(stamp(10, t0), stamp(10, t0)));
-        assert!(places_equal(stamp(10, t0), stamp(10, t0 + 2_000_000_000)), "2 s tolerance");
-        assert!(!places_equal(stamp(10, t0), stamp(10, t0 + 2_000_000_001)), "over 2 s and under an hour");
-        assert!(!places_equal(stamp(10, t0), stamp(11, t0)), "the length differs");
-        assert!(places_equal(stamp(10, t0), stamp(10, t0 + HOUR)), "one whole hour");
-        assert!(places_equal(stamp(10, t0), stamp(10, t0 + 24 * HOUR)), "up to 24 hours");
-        assert!(!places_equal(stamp(10, t0), stamp(10, t0 + 25 * HOUR)), "over 24 hours");
-        assert!(!places_equal(stamp(10, t0), stamp(10, t0 + HOUR + 1)), "not a whole number of hours");
-        assert!(places_equal(None, None));
-        assert!(!places_equal(None, stamp(10, t0)));
-        assert!(!places_equal(stamp(10, t0), None));
-    }
+        match inspect_save_folders_read_only(&root) {
+            ReadOnlySave::Refuse(n) => assert!(n.contains("may still be saving"), "{n}"),
+            other => panic!("read-only must refuse a remote owner, got {other:?}"),
+        }
+        let settled = settle_save_folders(&root);
+        assert!(settled.refused.is_some(), "without the lock a remote owner may still be running");
+        assert_eq!(snapshot(&root), expected(&old_files()), "nothing was touched");
 
-    /// Point 4: a staged file that has vanished counts as "already in place" only when its place
-    /// holds what was staged. Nothing placed yet: set aside, the old state stays whole. Partly
-    /// placed: the open refuses and names the file; the next save goes through (rule b) and keeps
-    /// the folder set aside.
-    #[test]
-    fn a_vanished_staged_file_is_not_believed() {
-        // Nothing placed yet.
-        let dir = temp("vanished-none");
-        old_state(&dir);
-        block_replacing(Some(&dir.join("pass-1/keyframes.bin")));
-        let _ = save_two(&dir);
-        block_replacing(None);
-        let folder = save_folder(&dir);
-        fs::remove_file(folder.join("pass-1/keyframes.bin")).unwrap();
-        let settled = settle_save_folders(&dir);
-        assert!(settled.refused.is_none(), "{:?}", settled.refused);
-        assert!(settled.notices.iter().any(|n| n.contains("keyframes.bin")), "{:?}", settled.notices);
-        assert_eq!(fs::read(dir.join("Part.scancraft")).unwrap(), b"old project", "the old state is whole");
-        assert_eq!(fs::read(dir.join("pass-1/keyframes.bin")).unwrap(), b"old keyframes");
-        assert!(names(&dir).iter().any(|n| n.starts_with(SET_ASIDE_PREFIX)), "set aside and kept");
-        let _ = fs::remove_dir_all(&dir);
-        // Partly placed: the staged project file vanished after the keyframes were put in place.
-        let dir = temp("vanished-partly");
-        old_state(&dir);
-        block_replacing(Some(&dir.join("Part.scancraft")));
-        let _ = save_two(&dir);
-        block_replacing(None);
-        let folder = save_folder(&dir);
-        fs::remove_file(folder.join("Part.scancraft")).unwrap();
-        let settled = settle_save_folders(&dir);
-        let refused = settled.refused.expect("the open refuses");
-        assert!(refused.contains("Part.scancraft"), "{refused}");
-        assert_eq!(fs::read(dir.join("Part.scancraft")).unwrap(), b"old project", "the project file is not published");
-        // Rule (b): saving again writes everything anew and must go through.
-        save_two(&dir).expect("the next save goes through");
-        assert_eq!(fs::read(dir.join("Part.scancraft")).unwrap(), b"new project");
-        assert_eq!(fs::read(dir.join("pass-1/keyframes.bin")).unwrap(), b"new keyframes");
+        let lock = crate::lock::LockFile::lock_project(&root).expect("the project lock");
+        let settled = settle_save_folders(&root);
         assert!(
-            names(&dir).iter().any(|n| n.starts_with(SET_ASIDE_PREFIX)),
-            "the damaged folder is kept, set aside: {:?}",
-            names(&dir)
+            settled.refused.is_none(),
+            "under the lock the remote save counts as ended: {:?}",
+            settled.refused
         );
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    /// Point 5: a save record of another host counts as ended once this process holds the
-    /// project's lock; without the lock it may still be running and nothing is touched.
-    #[test]
-    fn a_remote_owner_counts_as_gone_when_the_lock_is_held() {
-        let dir = temp("remote-lock");
-        old_state(&dir);
-        block_replacing(Some(&dir.join("Part.scancraft")));
-        let _ = save_two(&dir);
-        block_replacing(None);
-        let folder = save_folder(&dir);
-        set_record_owner(&folder, &foreign_owner("other-pc"));
-        // Without the lock: the remote owner may still be running; refuse, touch nothing.
-        let before = snapshot(&dir);
-        let settled = settle_save_folders(&dir);
-        assert!(settled.refused.is_some(), "{:?}", settled);
-        assert_eq!(snapshot(&dir), before, "nothing was touched");
-        // With the project's lock held (a save always runs under it): the remote save is over.
-        let lock = LockFile::lock_project(&dir).expect("the lock is free");
-        let settled = settle_save_folders(&dir);
-        assert!(settled.refused.is_none(), "{:?}", settled.refused);
-        assert_eq!(fs::read(dir.join("Part.scancraft")).unwrap(), b"new project");
-        assert!(!folder.exists());
         drop(lock);
-        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(snapshot(&root), expected(&new_files()), "finished under the lock");
+        let _ = fs::remove_dir_all(&root);
     }
 
-    /// Point 5, the read-only look (no lock): a remote owner is only "may be running" while the
-    /// project's lock file still names that very owner.
+    /// Rule 5 (F2): when neither finishing nor putting back is possible, the folder is set aside
+    /// with the one sentence, the open never refuses, and saving works again.
     #[test]
-    fn a_remote_owner_read_only_depends_on_the_lock_file() {
-        let dir = temp("remote-readonly");
-        old_state(&dir);
-        // Stop the save before anything was put in place.
-        block_replacing(Some(&dir.join("pass-1/keyframes.bin")));
-        let _ = save_two(&dir);
-        block_replacing(None);
-        let folder = save_folder(&dir);
-        let foreign = foreign_owner("other-pc");
-        set_record_owner(&folder, &foreign);
-        // No lock file at all: the look cannot know, but nothing names the owner either, so the
-        // record is judged on its files: nothing was placed, the old state lies whole.
-        match inspect_save_folders_read_only(&dir) {
-            ReadOnlySave::OpenWithNotice(_) => {}
-            other => panic!("expected a notice, got {other:?}"),
-        }
-        // A lock file that still names that very owner: may be running -> refuse.
-        let lock_path = LockFile::path_for(&dir);
-        fs::write(&lock_path, serde_json::to_vec(&foreign).unwrap()).unwrap();
-        assert!(matches!(inspect_save_folders_read_only(&dir), ReadOnlySave::Refuse(_)));
-        // A lock file that names someone else: the remote save is over -> the look proceeds.
-        fs::write(&lock_path, serde_json::to_vec(&foreign_owner("third-pc")).unwrap()).unwrap();
-        match inspect_save_folders_read_only(&dir) {
-            ReadOnlySave::OpenWithNotice(_) => {}
-            other => panic!("expected a notice, got {other:?}"),
-        }
-        let _ = fs::remove_dir_all(&dir);
+    fn f2_a_lost_staged_file_is_put_back_or_set_aside_and_never_blocks_saving() {
+        // (a) Staged file lost, old files intact: put back.
+        let root = temp("f2a");
+        write_files(&root, &old_files());
+        let dir = crashed_save(&root);
+        fs::remove_file(dir.join("pass-1/views.bin")).unwrap();
+        let settled = settle_save_folders(&root);
+        assert!(settled.refused.is_none(), "never refuses: {:?}", settled.refused);
+        assert_eq!(snapshot(&root), expected(&old_files()), "put back to the old state");
+        assert!(settled.notices.iter().any(|n| n.contains("put back")), "{:?}", settled.notices);
+        save_new(&root).unwrap_or_else(|e| panic!("the next save failed: {e}"));
+        assert_eq!(snapshot(&root), expected(&new_files()));
+        let _ = fs::remove_dir_all(&root);
+
+        // (b) Staged file lost and the old file lost too: set aside, never block.
+        let root = temp("f2b");
+        write_files(&root, &old_files());
+        let dir = crashed_save(&root);
+        fs::remove_file(dir.join("pass-1/views.bin")).unwrap();
+        fs::remove_file(root.join("pass-1/views.bin")).unwrap();
+        let settled = settle_save_folders(&root);
+        assert!(settled.refused.is_none(), "never blocks: {:?}", settled.refused);
+        let entries = save_folder_entries(&root);
+        assert_eq!(entries.len(), 1, "the folder is kept: {entries:?}");
+        assert!(entries[0].starts_with(SET_ASIDE_PREFIX), "{entries:?}");
+        assert!(
+            settled
+                .notices
+                .iter()
+                .any(|n| n.contains("two saves") && n.contains(&entries[0]) && n.contains("keep")),
+            "{:?}",
+            settled.notices
+        );
+        // The project opens (what is there) and saving works again.
+        save_new(&root).unwrap_or_else(|e| panic!("the next save failed: {e}"));
+        assert_eq!(snapshot(&root), expected(&new_files()));
+        let _ = fs::remove_dir_all(&root);
     }
 
-    /// Point 8: the read-only open does not call a mix complete. A new record (the project file is
-    /// in place) whose data file changed meanwhile, or whose data file is gone, refuses; an old
-    /// record whose waiting file's place changed refuses too.
+    /// Rule 5 (F5): a file somebody wrote later is a third state — the folder is set aside with
+    /// the "two saves" sentence, not opened as if it were fine.
     #[test]
-    fn a_read_only_open_refuses_a_mix() {
-        // New record, data file changed meanwhile.
-        let dir = temp("readonly-mix");
-        old_state(&dir);
-        block_removals(Some(&dir.join("outputs/old.ply")));
-        let _ = save_two(&dir);
-        block_removals(None);
-        assert!(save_folder(&dir).join(COMMIT_FILE).is_file(), "the record stays (New)");
-        fs::write(dir.join("pass-1/keyframes.bin"), b"changed elsewhere").unwrap();
-        let before = snapshot(&dir);
-        match inspect_save_folders_read_only(&dir) {
-            ReadOnlySave::Refuse(s) => assert!(s.contains("changed by another program"), "{s}"),
-            other => panic!("expected a refusal, got {other:?}"),
-        }
-        assert_eq!(snapshot(&dir), before, "the read-only look wrote nothing");
-        // The normal open sets the folder aside and keeps the changed file; a save still works.
-        let settled = settle_save_folders(&dir);
+    fn f5_a_file_changed_meanwhile_sets_the_folder_aside_with_the_two_saves_sentence() {
+        let root = temp("f5");
+        write_files(&root, &old_files());
+        let dir = crashed_save(&root);
+        // Half swap of the first file.
+        let rel = "pass-1/keyframes.bin";
+        fs::create_dir_all(dir.join("old/pass-1")).unwrap();
+        fs::rename(root.join(rel), dir.join("old").join(rel)).unwrap();
+        fs::rename(dir.join(rel), root.join(rel)).unwrap();
+        // Somebody wrote an unplaced file later: same length, within the time tolerance, other
+        // content — the fingerprint must catch what the stamp cannot.
+        fs::write(root.join("pass-1/views.bin"), b"FOR views").unwrap();
+        let settled = settle_save_folders(&root);
+        assert!(settled.refused.is_none(), "never blocks: {:?}", settled.refused);
+        let entries = save_folder_entries(&root);
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        assert!(entries[0].starts_with(SET_ASIDE_PREFIX), "{entries:?}");
+        assert!(
+            settled.notices.iter().any(|n| n.contains("two saves") && n.contains(&entries[0])),
+            "{:?}",
+            settled.notices
+        );
+        // The settle touched nothing: the half-swapped state is as it was.
+        assert_eq!(fs::read(root.join("pass-1/keyframes.bin")).unwrap(), b"new keyframes!!");
+        assert_eq!(fs::read(root.join("pass-1/views.bin")).unwrap(), b"FOR views");
+        // Saving works again.
+        save_new(&root).unwrap_or_else(|e| panic!("the next save failed: {e}"));
+        assert_eq!(snapshot(&root), expected(&new_files()));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// F8: a project file missing after an interrupted swap is finished (the complete staged save
+    /// repairs the project), never set aside and called deletable.
+    #[test]
+    fn f8_a_missing_project_file_is_finished_not_set_aside() {
+        let root = temp("f8");
+        write_files(&root, &old_files());
+        crashed_save(&root);
+        // The project file is gone from its place (a stick pulled during the last rename).
+        fs::remove_file(root.join(PROJECT)).unwrap();
+        let settled = settle_save_folders(&root);
         assert!(settled.refused.is_none(), "{:?}", settled.refused);
-        assert_eq!(fs::read(dir.join("pass-1/keyframes.bin")).unwrap(), b"changed elsewhere");
-        save_two(&dir).expect("a save works afterwards");
-        let _ = fs::remove_dir_all(&dir);
-        // New record, data file gone.
-        let dir = temp("readonly-gone");
-        old_state(&dir);
-        block_removals(Some(&dir.join("outputs/old.ply")));
-        let _ = save_two(&dir);
-        block_removals(None);
-        fs::remove_file(dir.join("pass-1/keyframes.bin")).unwrap();
-        assert!(matches!(inspect_save_folders_read_only(&dir), ReadOnlySave::Refuse(_)), "not called complete");
-        let _ = fs::remove_dir_all(&dir);
-        // Old record (project file still the old one), a placed file changed meanwhile.
-        let dir = temp("readonly-old-changed");
-        old_state(&dir);
-        block_replacing(Some(&dir.join("Part.scancraft")));
-        let _ = save_two(&dir);
+        assert_eq!(snapshot(&root), expected(&new_files()), "the staged save was finished");
+        assert!(
+            settled.notices.iter().any(|n| n.contains("finished now")),
+            "{:?}",
+            settled.notices
+        );
+        assert!(
+            !settled.notices.iter().any(|n| n.contains("can be deleted")),
+            "not called deletable: {:?}",
+            settled.notices
+        );
+        assert!(save_folder_entries(&root).is_empty(), "{:?}", save_folder_entries(&root));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Rule 5, no record: a save folder without a record never began its swap — or finished and
+    /// lost its record in the clean-up. Both are set aside with a sentence that says which, and
+    /// never block.
+    #[test]
+    fn a_folder_without_a_record_is_set_aside_with_the_sentence_that_fits() {
+        // No record, no old/ area: the swap never began.
+        let root = temp("norecord");
+        write_files(&root, &old_files());
+        let dir = root.join(format!("{SAVE_FOLDER_PREFIX}1-2-3"));
+        fs::create_dir_all(dir.join("pass-1")).unwrap();
+        fs::write(dir.join(OWNER_FILE), serde_json::to_vec(&Owner::this_process()).unwrap()).unwrap();
+        fs::write(dir.join("pass-1/keyframes.bin"), b"staged but never recorded").unwrap();
+        let settled = settle_save_folders(&root);
+        assert!(settled.refused.is_none(), "{:?}", settled.refused);
+        assert_eq!(snapshot(&root), expected(&old_files()), "the disk is untouched");
+        let entries = save_folder_entries(&root);
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        assert!(entries[0].starts_with(SET_ASIDE_PREFIX), "{entries:?}");
+        assert!(
+            settled.notices.iter().any(|n| n.contains("stopped before anything was replaced")),
+            "{:?}",
+            settled.notices
+        );
+        let _ = fs::remove_dir_all(&root);
+
+        // No record but an old/ area: the swap finished and the clean-up lost the record.
+        let root = temp("norecord-old");
+        write_files(&root, &new_files());
+        let dir = root.join(format!("{SAVE_FOLDER_PREFIX}1-2-4"));
+        fs::create_dir_all(dir.join("old/pass-1")).unwrap();
+        fs::write(dir.join(OWNER_FILE), serde_json::to_vec(&Owner::this_process()).unwrap()).unwrap();
+        fs::write(dir.join("old/pass-1/keyframes.bin"), b"old keyframes").unwrap();
+        let settled = settle_save_folders(&root);
+        assert!(settled.refused.is_none(), "{:?}", settled.refused);
+        assert_eq!(snapshot(&root), expected(&new_files()), "the disk is untouched");
+        assert!(
+            settled.notices.iter().any(|n| n.contains("already finished")),
+            "{:?}",
+            settled.notices
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Rule 6: a save settles an existing record first and never writes a second one beside it.
+    #[test]
+    fn a_save_settles_an_existing_record_first_and_never_writes_a_second_one() {
+        let root = temp("rule6");
+        write_files(&root, &old_files());
+        crashed_save(&root);
+        let ((), notices) = save_new(&root).expect("the save works");
+        assert!(
+            notices.iter().any(|n| n.contains("interrupted and has been finished")),
+            "the earlier save was settled first: {notices:?}"
+        );
+        assert_eq!(snapshot(&root), expected(&new_files()));
+        assert!(save_folder_entries(&root).is_empty(), "no folder left: {:?}", save_folder_entries(&root));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Rule 6 (F4): when the existing record cannot be settled, the save refuses before writing
+    /// its own — two records never coexist from one process.
+    #[test]
+    fn a_save_refuses_before_writing_a_second_record_when_the_first_cannot_be_settled() {
+        let root = temp("rule6-refuse");
+        write_files(&root, &old_files());
+        let dir = crashed_save(&root);
+        let record_path = dir.join(COMMIT_FILE);
+        // The record cannot be read just now (another program holds it open).
+        block_reads(Some((&record_path, 100)));
+        let result = save_new(&root);
+        block_reads(None);
+        assert!(result.is_err(), "the save refuses while the first record cannot be settled");
+        assert_eq!(save_folder_entries(&root).len(), 1, "no second save folder: {:?}", save_folder_entries(&root));
+        assert_eq!(snapshot(&root), expected(&old_files()), "nothing was touched");
+        // Released: the next save settles the first and works.
+        let ((), notices) = save_new(&root).expect("the next save works");
+        assert!(notices.iter().any(|n| n.contains("finished")), "{notices:?}");
+        assert_eq!(snapshot(&root), expected(&new_files()));
+        assert!(save_folder_entries(&root).is_empty(), "{:?}", save_folder_entries(&root));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Rule 6 (F4), two computers: of two records the one whose old project file matches is
+    /// handled, the other is set aside by rule 5.
+    #[test]
+    fn of_two_records_the_one_whose_old_project_file_matches_is_handled_the_other_is_set_aside() {
+        let root = temp("rule6-two");
+        write_files(&root, &old_files());
+        // Record A: built against the current old project file — it matches.
+        crashed_save(&root);
+        // Record B: built against a different old project file — it does not match.
+        let scratch = temp("rule6-two-scratch");
+        write_files(&scratch, &[(PROJECT, b"another old project"), ("pass-1/keyframes.bin", b"other old keys")]);
+        let other_new: Vec<(&str, &[u8])> = vec![(PROJECT, b"other new project"), ("pass-1/keyframes.bin", b"other new keys")];
+        let dir_b_scratch = interrupted_save_for_test(&scratch, PROJECT, &other_new, &[]);
+        let dir_b = root.join(dir_b_scratch.file_name().unwrap());
+        fs::rename(&dir_b_scratch, &dir_b).unwrap();
+        let _ = fs::remove_dir_all(&scratch);
+
+        let settled = settle_save_folders(&root);
+        assert!(settled.refused.is_none(), "never blocks: {:?}", settled.refused);
+        assert_eq!(snapshot(&root), expected(&new_files()), "record A was finished");
+        let entries = save_folder_entries(&root);
+        assert_eq!(entries.len(), 1, "record B was set aside: {entries:?}");
+        assert!(entries[0].starts_with(SET_ASIDE_PREFIX), "{entries:?}");
+        assert!(settled.notices.iter().any(|n| n.contains("two saves")), "{:?}", settled.notices);
+        // Saving works again.
+        save_new(&root).unwrap_or_else(|e| panic!("the next save failed: {e}"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Rule 6, two computers with the same old state: both records match, so both are set aside —
+    /// never blocked, never mixed.
+    #[test]
+    fn two_matching_records_are_both_set_aside_and_never_block() {
+        let root = temp("rule6-both");
+        write_files(&root, &old_files());
+        crashed_save(&root);
+        // A second record built against the same old state (another computer saved it too).
+        let scratch = temp("rule6-both-scratch");
+        write_files(&scratch, &old_files());
+        let dir_b_scratch = crashed_save(&scratch);
+        let dir_b = root.join(dir_b_scratch.file_name().unwrap());
+        fs::rename(&dir_b_scratch, &dir_b).unwrap();
+        let _ = fs::remove_dir_all(&scratch);
+
+        let settled = settle_save_folders(&root);
+        assert!(settled.refused.is_none(), "never blocks: {:?}", settled.refused);
+        assert_eq!(snapshot(&root), expected(&old_files()), "the disk is untouched");
+        let entries = save_folder_entries(&root);
+        assert_eq!(entries.len(), 2, "both set aside: {entries:?}");
+        assert!(entries.iter().all(|n| n.starts_with(SET_ASIDE_PREFIX)), "{entries:?}");
+        // Saving works again.
+        save_new(&root).unwrap_or_else(|e| panic!("the next save failed: {e}"));
+        assert_eq!(snapshot(&root), expected(&new_files()));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Rule 7 (F1): a save says "saved" only when its own swap has finished; a failed save reports
+    /// the failure and the unchanged disk, and the next save works.
+    #[test]
+    fn f1_a_failed_save_never_claims_success_and_the_next_save_works() {
+        let root = temp("f1");
+        write_files(&root, &old_files());
+        save_new(&root).expect("the first save works");
+        let before = snapshot(&root);
+        // The second save fails on a held file.
+        let held = root.join("pass-1/views.bin");
+        block_replacing(Some(&held));
+        let result = save_new(&root);
         block_replacing(None);
-        fs::write(dir.join("pass-1/keyframes.bin"), b"changed elsewhere").unwrap();
-        assert!(matches!(inspect_save_folders_read_only(&dir), ReadOnlySave::Refuse(_)));
-        let _ = fs::remove_dir_all(&dir);
+        let err = result.expect_err("the held file fails this save");
+        assert!(err.contains("could not be put in place"), "{err}");
+        assert!(err.contains("the project on disk is unchanged"), "{err}");
+        assert!(!err.contains("saved in full"), "no success claim: {err}");
+        assert_eq!(snapshot(&root), before, "byte for byte unchanged");
+        assert!(save_folder_entries(&root).is_empty(), "nothing left over: {:?}", save_folder_entries(&root));
+        // The next save works and only now says success.
+        save_new(&root).unwrap_or_else(|e| panic!("the next save failed: {e}"));
+        assert_eq!(snapshot(&root), expected(&new_files()));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Rule 2/3: a removal is moved into the save folder (never deleted outright) and restored
+    /// when the save goes back.
+    #[test]
+    fn a_removal_is_moved_aside_and_restored_when_the_save_goes_back() {
+        // A save that removes a file: after the swap the file is gone.
+        let root = temp("removal");
+        let mut old = old_files();
+        old.push(("pass-1/old.json", b"old extra"));
+        write_files(&root, &old);
+        let result = save_set(&root, || Ok(PROJECT.to_string()), || {
+            for (rel, bytes) in new_files() {
+                atomic_write(&root.join(rel), bytes).map_err(|e| e.to_string())?;
+            }
+            remove_after(&root.join("pass-1/old.json"));
+            Ok(())
+        });
+        assert!(result.is_ok(), "{:?}", result.err());
+        assert!(!root.join("pass-1/old.json").exists(), "removed after the swap");
+        assert_eq!(snapshot(&root), expected(&new_files()));
+        let _ = fs::remove_dir_all(&root);
+
+        // A crashed save whose swap had moved the removal aside, with a staged file lost so the
+        // open puts it back: the removed file is restored.
+        let root = temp("removal-goback");
+        write_files(&root, &old);
+        let dir = interrupted_save_for_test(&root, PROJECT, &new_files(), &["pass-1/old.json"]);
+        fs::create_dir_all(dir.join("old/pass-1")).unwrap();
+        fs::rename(root.join("pass-1/old.json"), dir.join("old/pass-1/old.json")).unwrap();
+        fs::remove_file(dir.join("pass-1/views.bin")).unwrap(); // finishing impossible
+        let settled = settle_save_folders(&root);
+        assert!(settled.refused.is_none(), "{:?}", settled.refused);
+        assert_eq!(snapshot(&root), expected(&old), "put back, the removed file restored");
+        assert!(settled.notices.iter().any(|n| n.contains("put back")), "{:?}", settled.notices);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Rule a: a removal whose place changed meanwhile, or whose content was never fingerprinted,
+    /// is never done.
+    #[test]
+    fn a_removal_that_is_not_certain_is_never_done() {
+        // The place changed meanwhile: a third state — the folder is set aside, the file stays.
+        let root = temp("removal-changed");
+        let mut old = old_files();
+        old.push(("pass-1/old.json", b"old extra"));
+        write_files(&root, &old);
+        interrupted_save_for_test(&root, PROJECT, &new_files(), &["pass-1/old.json"]);
+        fs::write(root.join("pass-1/old.json"), b"someone else's content").unwrap();
+        let settled = settle_save_folders(&root);
+        assert!(settled.refused.is_none(), "{:?}", settled.refused);
+        assert_eq!(fs::read(root.join("pass-1/old.json")).unwrap(), b"someone else's content", "never removed");
+        let _ = fs::remove_dir_all(&root);
+
+        // The content could not be read when the record was written (empty fingerprint): the
+        // removal is skipped even when the stamp matches.
+        let root = temp("removal-unverifiable");
+        write_files(&root, &old);
+        let dir = interrupted_save_for_test(&root, PROJECT, &new_files(), &["pass-1/old.json"]);
+        let record_path = dir.join(COMMIT_FILE);
+        let mut record: CommitRecord = serde_json::from_slice(&fs::read(&record_path).unwrap()).unwrap();
+        record.removals[0].sha.clear();
+        fs::write(&record_path, serde_json::to_vec(&record).unwrap()).unwrap();
+        let settled = settle_save_folders(&root);
+        assert!(settled.refused.is_none(), "{:?}", settled.refused);
+        assert_eq!(fs::read(root.join("pass-1/old.json")).unwrap(), b"old extra", "an unverifiable removal is never done");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Rule a, files: a same-length rewrite inside the time tolerance is caught by the
+    /// fingerprint, not trusted on the stamp alone.
+    #[test]
+    fn a_same_length_rewrite_within_the_tolerance_is_caught_by_the_fingerprint() {
+        let root = temp("fingerprint");
+        write_files(&root, &old_files());
+        crashed_save(&root);
+        // Same length as "old keyframes" (12 bytes), written within the 2 s tolerance.
+        fs::write(root.join("pass-1/keyframes.bin"), b"for keyframes").unwrap();
+        let settled = settle_save_folders(&root);
+        assert!(settled.refused.is_none(), "never blocks: {:?}", settled.refused);
+        // A third state: neither finished nor put back — set aside, the file untouched.
+        assert_eq!(fs::read(root.join("pass-1/keyframes.bin")).unwrap(), b"for keyframes");
+        let entries = save_folder_entries(&root);
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        assert!(entries[0].starts_with(SET_ASIDE_PREFIX), "{entries:?}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// The place-stamp tolerances (FAT rounds times, time zones shift them by whole hours).
+    #[test]
+    fn place_stamps_compare_with_the_fat_and_timezone_tolerances() {
+        let a = PlaceStamp { len: 10, mtime_ns: 1_000_000_000_000 };
+        let at = |len: u64, delta_ns: u64| Some(PlaceStamp { len, mtime_ns: 1_000_000_000_000 + delta_ns });
+        assert!(places_equal(Some(a), at(10, 0)));
+        assert!(places_equal(Some(a), at(10, 2_000_000_000)), "2 s tolerance");
+        assert!(!places_equal(Some(a), at(10, 2_000_000_001)), "over the tolerance");
+        assert!(places_equal(Some(a), at(10, 3 * 3_600_000_000_000)), "whole hours");
+        assert!(!places_equal(Some(a), at(10, 3 * 3_600_000_000_000 + 1)), "hours plus a second");
+        assert!(!places_equal(Some(a), at(10, 25 * 3_600_000_000_000)), "over 24 hours");
+        assert!(!places_equal(Some(a), at(11, 0)), "another length");
+        assert!(places_equal(None, None));
+        assert!(!places_equal(Some(a), None));
+        assert!(!places_equal(None, Some(a)));
+    }
+
+    /// F10: the mechanisms that carried a removal into a newer save are gone — the record has no
+    /// `supersedes` and no carried removals, and a newer save rewrites every file it keeps.
+    #[test]
+    fn f10_no_carried_removals_and_a_newer_save_rewrites_what_it_keeps() {
+        let root = temp("f10");
+        let mut old = old_files();
+        old.push(("pass-1/old.json", b"old extra"));
+        write_files(&root, &old);
+        // A crashed save that would remove pass-1/old.json.
+        let dir = interrupted_save_for_test(&root, PROJECT, &new_files(), &["pass-1/old.json"]);
+        let json: serde_json::Value = serde_json::from_slice(&fs::read(dir.join(COMMIT_FILE)).unwrap()).unwrap();
+        let obj = json.as_object().unwrap();
+        assert!(!obj.contains_key("supersedes"), "no supersedes in the record: {json}");
+        assert_eq!(obj.get("format").and_then(|f| f.as_u64()), Some(2), "record format 2: {json}");
+        // The newer save settles the first (finishing it removes old.json) and then writes every
+        // file it keeps — among them old.json, which it still holds.
+        let mut newer = new_files();
+        newer.push(("pass-1/old.json", b"old extra"));
+        let result = save_set(&root, || Ok(PROJECT.to_string()), || {
+            for &(rel, bytes) in &newer {
+                atomic_write(&root.join(rel), bytes).map_err(|e| e.to_string())?;
+            }
+            Ok(())
+        });
+        assert!(result.is_ok(), "{:?}", result.err());
+        assert_eq!(fs::read(root.join("pass-1/old.json")).unwrap(), b"old extra", "the newer save's file is in place");
+        assert_eq!(snapshot(&root), expected(&newer));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// F14: a record that names a path outside the project's own areas is never acted on.
+    #[test]
+    fn a_record_naming_a_path_outside_the_project_is_never_acted_on() {
+        for bad in ["../outside.bin", "/etc/passwd", "pass-1/../../evil.bin"] {
+            let root = temp(&format!("paths-{}", bad.replace(['/', '.'], "_")));
+            write_files(&root, &old_files());
+            let dir = crashed_save(&root);
+            let record_path = dir.join(COMMIT_FILE);
+            let mut record: CommitRecord = serde_json::from_slice(&fs::read(&record_path).unwrap()).unwrap();
+            record.files[0].path = bad.to_string();
+            fs::write(&record_path, serde_json::to_vec(&record).unwrap()).unwrap();
+            let settled = settle_save_folders(&root);
+            assert!(settled.refused.is_none(), "{bad}: never blocks: {:?}", settled.refused);
+            assert_eq!(snapshot(&root), expected(&old_files()), "{bad}: the disk is untouched");
+            let entries = save_folder_entries(&root);
+            assert_eq!(entries.len(), 1, "{bad}: {entries:?}");
+            assert!(entries[0].starts_with(SET_ASIDE_PREFIX), "{bad}: {entries:?}");
+            let _ = fs::remove_dir_all(&root);
+        }
+    }
+
+    /// F14: a file the save wrote and also registered for removal is not removed (the record
+    /// keeps only real removals), and the project file is last in the record.
+    #[test]
+    fn a_written_file_is_not_removed_and_the_project_file_is_last() {
+        let root = temp("written-not-removed");
+        write_files(&root, &old_files());
+        let result = save_set(&root, || Ok(PROJECT.to_string()), || {
+            for (rel, bytes) in new_files() {
+                atomic_write(&root.join(rel), bytes).map_err(|e| e.to_string())?;
+            }
+            // Registered for removal after being written: a caller's mistake the record must absorb.
+            remove_after(&root.join("pass-1/views.bin"));
+            Ok(())
+        });
+        assert!(result.is_ok(), "{:?}", result.err());
+        assert_eq!(fs::read(root.join("pass-1/views.bin")).unwrap(), b"new views!!", "the written file stays");
+        assert_eq!(snapshot(&root), expected(&new_files()));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// F14: a failed record write leaves no folder and replaces nothing.
+    #[test]
+    fn a_failed_record_write_leaves_no_folder_and_replaces_nothing() {
+        let total = clean_save_ops();
+        let mut hit = 0;
+        for at in 0..total {
+            let root = temp(&format!("record-{at}"));
+            write_files(&root, &old_files());
+            let before = snapshot(&root);
+            arm_op_hook(Some(at), false);
+            let result = save_new(&root);
+            arm_op_hook(None, false);
+            if let Err(e) = result {
+                if e.contains("the save's record could not be written") {
+                    hit += 1;
+                    assert_eq!(snapshot(&root), before, "operation {at}: nothing was replaced");
+                    assert!(save_folder_entries(&root).is_empty(), "operation {at}: no folder left");
+                }
+            }
+            let _ = fs::remove_dir_all(&root);
+        }
+        assert!(hit > 0, "no operation hit the record write");
     }
 }

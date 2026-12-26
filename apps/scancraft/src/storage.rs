@@ -185,7 +185,7 @@ impl OpenTarget {
             Err(scancraft_io::IoError::NotAProject(_))
                 if path.is_dir()
                     && scancraft_io::project::project_files_in(path).ok().is_some_and(|files| files.is_empty())
-                    && scancraft_io::fsutil::has_pending_save(path) =>
+                    && scancraft_io::fsutil::save_record_may_exist(path) =>
             {
                 path.to_path_buf()
             }

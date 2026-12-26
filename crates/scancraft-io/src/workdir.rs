@@ -1267,15 +1267,10 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// Writes a first save into `wd` that is recorded but stopped before the project file is
-    /// swapped in (another program holds it): the folder holds a record and the staged file.
+    /// Writes a first save into `wd` that is recorded but stopped before anything is swapped (the
+    /// state a crash or a power loss leaves): the folder holds a record and the staged file.
     fn interrupted_first_save(wd: &Path) {
-        fsutil::block_replacing(Some(&wd.join("Part.scancraft")));
-        let saved = fsutil::save_set(wd, || Ok("Part.scancraft".to_string()), || {
-            fsutil::atomic_write(&wd.join("Part.scancraft"), b"{ \"name\": \"Part\" }").map_err(|e| e.to_string())
-        });
-        fsutil::block_replacing(None);
-        assert!(saved.is_err(), "the held project file stops the swap");
+        fsutil::save::interrupted_save_for_test(wd, "Part.scancraft", &[("Part.scancraft", b"{ \"name\": \"Part\" }")], &[]);
         assert!(fsutil::save_record_may_exist(wd), "the record stays");
         assert!(!wd.join("Part.scancraft").exists(), "the project file is not in place");
     }
