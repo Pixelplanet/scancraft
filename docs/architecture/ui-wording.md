@@ -33,6 +33,10 @@ A disabled button, ribbon button or menu entry always says why in its tooltip.
 | **Capture** | Recording frames into a pass: the ribbon's **Start** / **Stop**, "Stop the capture first". | "scanning", "recording" |
 | **Frame** | One stored keyframe of a pass. | |
 | **Track Again** | Computing a pass again from every recorded frame, with today's tracking ("Track Again…" in the pass menu). The outcome waits as the **new result** until the user decides. | "replay", "re-track", "reprocess" |
+| **Check Pass** | Checking a finished pass's stored frames against each other ("Check Pass…" in the pass menu, beside Track Again…): frames at a wrong place are found, drift is taken out, or the card says plainly why nothing changed. It never runs by itself and never changes a pass without the user's yes. | "verify", "validate", "fix pass" |
+| **Use the Result** / **Reject** (Check Pass) | The decision on a changed check result: it takes the pass's frames (one undo step named "Check Pass"), or is dropped and the pass stays bit for bit as it was. No Keep Both: the check moves the pass's own frames, it does not make a second pass. | "accept", "apply" |
+| **Found good / could not be judged** | The two ways a check can change nothing. "Found good" only when every frame fits its neighbours as stored and none was left unchecked; a pass that was refused or only partly judged (few frames, a round or flat part) says it **could not be judged**, never "good". | "OK", "passed", "fine" for a pass that could not be judged |
+| **Set aside** | A frame the check left out as wrong; it is marked discarded, and single frames come back in the frame list as today. | "deleted", "removed" |
 | **Replace** / **Keep Both** / **Reject** | The decision on a new result: it takes the pass's place (one undo step), becomes a pass of its own beside the old one, or is dropped. | "accept", "overwrite", "discard" |
 | **Recover** | Making passes of recordings that a crash or an unsaved project left. "Keep" leaves them on disk for later. | "import", "restore" |
 | **Merged model** | The point cloud Merge makes from the included passes. | "merge result", "project model" (that is what a pass is aligned onto) |
@@ -96,7 +100,7 @@ A disabled button, ribbon button or menu entry always says why in its tooltip.
 | **Double-click a tab / Rename…** | Names a project that has never been saved: the tab's text becomes a field, Enter or a click elsewhere takes the name, Esc leaves the old one. A saved project is renamed by Save As… instead. | "Rename" on a saved project |
 | **Another Project Is There** | The question when a new project is saved where another one already is: Save Anyway renames the other project's folder and keeps it (another bundle is replaced; the question says that), Save As… proposes a free name. | |
 | **Close / Quit** | Close a tab; quit the app. | |
-| **Back / Discard Result** (close / quit) | A waiting Track Again result is something closing or quitting would drop. The question names it in one sentence, says "unsaved changes" only where there are some, and offers no Save (saving the project does not keep the result). Its buttons are **Back** (keep the result) and **Discard Result** (give it up; anything else unsaved is asked about next). Replace, Keep Both and Reject stay on the Track Again card. A Windows session end holds for a waiting result the way it holds for unsaved work. | "Quit Anyway", "Cancel" |
+| **Back / Discard Result** (close / quit) | A waiting Track Again or Check Pass result is something closing or quitting would drop. The question names it in one sentence ("Track Again — Replace, Keep Both or Reject", "Check Pass — Use the Result or Reject"), says "unsaved changes" only where there are some, and offers no Save (saving the project does not keep the result). Its buttons are **Back** (keep the result) and **Discard Result** (give it up; anything else unsaved is asked about next). Replace, Keep Both and Reject stay on the Track Again card, Use the Result and Reject on the Check Pass card. A Windows session end holds for a waiting result the way it holds for unsaved work. | "Quit Anyway", "Cancel" |
 | **Include in Merge / Leave Out of Merge** | Whether Merge uses a pass. | |
 | **Shown / hidden** | The eye in the browser. Tools work on shown passes. | "visible" |
 
@@ -107,6 +111,7 @@ Fixed phrases for why something is disabled:
 - "Connect a scanner first"
 - "Accept or reject the proposed alignment first" (a proposal waits)
 - "Replace, keep or reject the new result first" (a result of Track Again waits)
+- "Use or reject the check result first" (a changed result of Check Pass waits)
 - "Apply or cancel the open tool first" (the live preview of Flip, Move / Turn or Two Sides is no
   proposal)
 - "The capture is still starting" / "The capture is stopping"

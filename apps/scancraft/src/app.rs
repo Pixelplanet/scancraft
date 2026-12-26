@@ -6294,6 +6294,11 @@ impl ScanCraftApp {
         if let Some(run) = self.track_again_run() {
             run.cancel.store(true, Ordering::Relaxed);
         }
+        // A running Check Pass works on copies in memory, but its result must not land in a tab
+        // that is going away: ask it to stop, as with Track Again.
+        if let Some(run) = self.check_pass_run() {
+            run.cancel.store(true, Ordering::Relaxed);
+        }
         // A recovery ends here, with its folder as it is: the next start offers it again. The app
         // still takes events while its window waits for the scanner, and ending the recovery as a
         // Cancel does would give the recordings to a tab whose files are deleted on the way out.

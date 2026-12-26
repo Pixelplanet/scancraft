@@ -165,6 +165,16 @@ impl ScanCraftApp {
         self.check_pass.as_ref().and_then(|c| c.run.clone())
     }
 
+    /// A card whose job runs, without a job.
+    #[cfg(test)]
+    pub fn fake_check_pass_run(&mut self) {
+        self.check_pass = Some(CheckPassCard {
+            pass: 1,
+            run: Some(Arc::new(Progress::default())),
+            proposal: None,
+        });
+    }
+
     /// Starts the check on a copy of the pass's stored frames, as a background job.
     pub fn run_check_pass(&mut self) {
         let Some(card) = self

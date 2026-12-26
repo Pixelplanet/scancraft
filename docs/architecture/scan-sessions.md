@@ -365,6 +365,61 @@ recording is never deleted here. Undoing Recover makes the recording one that wa
 a deleted pass: `Snapshot::recovered`), and quitting during a recovery leaves its folder for the next
 start.
 
+### Check Pass (2026-12-26)
+
+"Check Pass…" in the pass menu, beside "Track Again…", runs the pass check (`scancraft-refine`) on a
+finished Feature or Color pass's **stored frames**: it finds frames that stand at a wrong place, takes
+out drift, or says plainly why it changed nothing. It never runs by itself and never changes a pass
+without the user's yes. Code: `apps/scancraft/src/check_pass.rs` (the run on a copy, the refusal, the
+saved record), `app_check_pass.rs` (card, job, decision), `ui_check_pass.rs`, `check_pass_tests.rs`.
+Report: `docs/reports/2026-12-26-check-pass-button.md`.
+
+- **The refusal is the library's.** The menu asks `check_pass_refusal` on every frame: cheap counts and
+  flags only, no disk access and no tracker lock. The app adds only what it knows (project busy or a
+  scan running, a result of Check Pass or Track Again waiting, an imported scan, no stored frames, a
+  pass still being finished); the rules about the frames themselves come from the library's
+  `refusal_facts` (frames placed by markers or laser lines, too few stored frames, saved without the
+  empty-space views) and are not repeated in the app.
+- **The run** is a background job on a copy of the stored frames, cloned under a brief lock; the
+  tracker's lock is never held while it computes. Each frame's time and session come from the pass's
+  tracking log, read the way `crates/scancraft-refine/examples/refine_pass.rs` reads it. The library's
+  progress shows as a bar and one plain line, with Cancel; a panic in the check is caught and shown as
+  a failed job with a message, not a hanging app. Closing the project, the tab or the app while it runs
+  behaves as with Track Again.
+- **The answer** uses `Report::summary()` and the group verdicts as its source. Nothing changed: one
+  sentence that says whether the pass was **found good** (`Report::found_good`) or **could not be
+  judged** (`Report::judged`: few frames, a round or flat part, …), and only Close — never "good" for a
+  pass that could not be judged. Changed: how many frames moved and how far (median and largest, mm
+  measured at each frame's centroid on the surface), how many are set aside as wrong, how many could
+  not be checked, and the library's warnings. The view shows New / Before / Both as Track Again does;
+  the buttons are **Use the Result** and **Reject** (no Keep Both).
+- **One shared "a result waits".** While a changed result waits, the same things are blocked as for
+  Track Again, through `result_waits` / `result_first` (which replaced the Track-Again-only copies),
+  and the close and quit questions name it ("Check Pass — Use the Result or Reject").
+- **Using it** is one undo step named "Check Pass". A **new** tracker is built from
+  `report.apply(frames)` by the same `Tracker::from_keyframes` rebuild a reopen uses; the old tracker
+  is never touched, so Undo gives the old pass back bit for bit. Frames set aside are marked
+  discarded, so single ones come back in the frame list as today. The pass keeps its coordinates (the
+  first good frame does not move; transform and alignment are untouched); cleaning, object choice and
+  the table cut were made on the old surface and go, as Track Again's Replace does, with the toast
+  saying "clean it again" when the pass had been cleaned. Colour pictures move with their frames (the
+  sensor pose by that frame's pose change, the camera pose following from the camera's fixed place on
+  the scanner); a picture whose depth frame is not a stored frame keeps its place, and the toast says
+  how many. Markers stay: they belong to the pass's place, which does not move. The merged model and
+  the meshes made from the old surface follow the existing rule for a changed pass (`frames_change`).
+- **Never changed:** `capture.json` and `tracking.csv` (the live scan's; the check reads the log, never
+  writes it), `live_mask.bin` (it holds no poses), `markers.json` (no frame attribution), `calibration/`.
+- The pass remembers the check in the optional field `pass_checked` (date, build, frames moved / set
+  aside / not checked, median and largest mm), saved with the project. Older versions still open the
+  project (the field is unknown to them and kept), and projects without it open as before.
+- **Afterwards** these still work: save, close, reopen (the same surface and poses, byte for byte the
+  same frames), bundle, Continue Pass, Track Again on a checked pass (its frame link compares the
+  recorded poses with the poses the pass holds **now** — `RunInput::current_poses` — so with moved
+  frames it still puts the new result where the pass is), and Check Pass again (it finds nothing to
+  change, or says so).
+- Script steps for `--auto`: `checkpass[:<id>]` (opens the card), `checkrun`, `checkcancel`,
+  `checkview:<new|before|both>`, `usecheck`, `checkreject` (also `rejectcheck`).
+
 ### Compressed raw recordings (2026-12-10)
 
 **Why.** A POP 4 laser scan over USB runs at about 104 fps (device frame time 7000 µs) and each

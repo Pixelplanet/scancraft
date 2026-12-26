@@ -1194,3 +1194,21 @@ scan, save, exact replay); plug/unplug, a moving-scanner scan and the review fin
   unchanged. New test fails on the old code. Report: "Third review fixes, run 2" in
   `docs/reports/2026-12-24-pass-check-real.md`. `scancraft-refine` 21 + 46 tests pass. Private real passes
   and UI not tested here.
+- 2026-12-26 (agent pool, branch `agent/j-20261226-084456-bd32`) — **Check Pass… in the app**
+  (`docs/reports/2026-12-26-check-pass-button.md`): the pass check has its button beside Track Again…,
+  disabled with the library's own refusal (`refusal_facts`) as its tooltip, asked on every frame with
+  counts and flags only. The run is a background job on a copy of the stored frames (frame times from
+  the tracking log as `refine_pass.rs` reads them), with the library's progress and Cancel; a panic is
+  a failed job. The answer says in plain words whether the pass was found good (`Report::found_good`)
+  or could not be judged (`Report::judged`), or what changed (moved median/largest mm at each frame's
+  centroid, set aside, not checked, the library's warnings), with New / Before / Both and Use the
+  Result / Reject. One shared "a result waits" mechanism (`result_waits` / `result_first`) replaced the
+  Track-Again-only copies. Use the Result is one undo step named "Check Pass" on a new tracker built
+  from `report.apply(frames)` by the reopen rebuild; set-aside frames marked discarded; colour pictures
+  move with their frames; the pass keeps its coordinates, cleaning and the table cut go with "clean it
+  again"; the optional `checked_pass` field (date, build, counts, mm) is saved with the project. Track
+  Again's frame link compares against the poses the pass holds now (`RunInput::current_poses`). Script
+  steps `checkpass[:id]`, `checkrun`, `checkcancel`, `checkview:new|before|both`, `usecheck`,
+  `checkreject`/`rejectcheck`. Library accessors only in `scancraft-refine` (`refusal_facts`, `judged`,
+  `found_good`); merge repairs `1cf19a8e`, `2fd09fc9`. Simulator tests; real passes and a Windows
+  window not tried. Design: `docs/architecture/scan-sessions.md` "Check Pass", open-issues §4.19.

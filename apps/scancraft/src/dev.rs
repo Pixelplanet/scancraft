@@ -80,7 +80,7 @@
 //!   Check Pass (`app_check_pass.rs`): `checkpass[:<pass id>]` (opens the card; without an id on the
 //!   last pass), `checkrun` (its Check Pass button; `checkcancel`, `wait` and `shot` run meanwhile,
 //!   other steps wait for the result), `checkcancel`, `checkview:<new|before|both>`, `usecheck`
-//!   (Use the Result), `checkreject`.
+//!   (Use the Result), `checkreject` (also `rejectcheck`).
 
 use std::collections::VecDeque;
 use std::path::Path;
@@ -881,7 +881,7 @@ impl Script {
                 _ => crate::app::CheckView::New,
             }),
             "usecheck" => app.use_check_result(),
-            "checkreject" => app.reject_check(),
+            "checkreject" | "rejectcheck" => app.reject_check(),
             "leftovers" => app.check_leftovers(),
             "recover" => {
                 if app.orphan_captures.is_empty() {
@@ -1084,6 +1084,20 @@ mod tests {
             assert!(!super::step_gate_holds(&mut app, false, false, step), "{step} runs meanwhile");
         }
         for step in ["trackreplace", "trackkeep", "trackreject", "trackview", "start", "undo"] {
+            assert!(super::step_gate_holds(&mut app, false, false, step), "{step} waits for the result");
+        }
+    }
+
+    #[test]
+    fn check_pass_steps_wait_for_the_run_but_cancel_and_screenshots_do_not() {
+        let mut app = crate::app::ScanCraftApp::new(std::sync::Arc::new(tokio::runtime::Runtime::new().unwrap()), crate::app::StartConnection::None, None);
+        app.busy = Some("Checking Pass 1".into());
+        assert!(super::step_gate_holds(&mut app, false, false, "shot"), "another job holds every step");
+        app.fake_check_pass_run();
+        for step in ["checkcancel", "wait", "shot"] {
+            assert!(!super::step_gate_holds(&mut app, false, false, step), "{step} runs meanwhile");
+        }
+        for step in ["usecheck", "checkreject", "rejectcheck", "checkview", "checkrun", "start", "undo"] {
             assert!(super::step_gate_holds(&mut app, false, false, step), "{step} waits for the result");
         }
     }
