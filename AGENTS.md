@@ -1027,3 +1027,14 @@ scan, save, exact replay); plug/unplug, a moving-scanner scan and the review fin
   2-9 instead of losing them; the pass still dies at frame 10 on a ~50 deg off proposal — different fault,
   reported). Point 6: the turntable volume waits until one frame is Decided (`Tracker::joint_volume_wait`);
   SXC+nocolour=3/5 loses exactly the colour-less frames, 0 wrong. `joint` stays off by default.
+- 2026-12-26 (agent pool, branch `agent/j-20261226-081311-2c53`) — **Colour joint tracking: the review's
+  findings fixed point by point** (`docs/reports/2026-12-26-joint-fixes.md`, open-issues 4.17; `joint` stays off
+  by default). Points 1-2 (one-frame repeat mark + turntable axis rule while lost; Continue locks with the share
+  judged on the explainable part of the frame), point 4 (old start chain every third lost frame only; 23 scenes
+  verdict-identical, mean register 124.7 -> 80.4 ms), point 5 (Continue keyframe restore gated to joint passes;
+  stored keyframes from disk taken over only when camera and size match), point 6 findings 8-9 ("no colour
+  picture" pill; matches flow during the volume wait). Point 3 (joint on supported passes) measured and left off
+  (0 of 46 scenes more wrong fused but 79-92 % of frames lost on passes that work today); finding 10 (cont=
+  scenes mirroring the app) measured and left out — it exposes a wrong-side lock on a 3-fold repeat print after
+  a Continue (12 fused wrong) that the current rules cannot prevent. Suites: slam 155, color 26, pipeline 100,
+  colour_geometry 18 + the cont test, app pill test.

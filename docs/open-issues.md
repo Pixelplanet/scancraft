@@ -1594,3 +1594,40 @@ never copy or translate their code. The owner sees the most gain in item 1.
 - **A capture stopped within its first frames may lose its pass** when the worker holds the tracker at that moment.
   Read in `finish_capture`, not seen ([live-speed](reports/2026-12-22-live-speed.md), Review).
 - **Live speed on the scanner:** only recordings were used so far.
+
+### 4.17 Colour tracking joint: review follow-ups (2026-12-26, branch `agent/j-20261226-081311-2c53`) — partly done
+
+Report: [2026-12-26-joint-fixes.md](reports/2026-12-26-joint-fixes.md). Fixed: the repeat mark
+is set only from one-frame evidence and a turntable pass that is lost may decide only a turn
+about the measured platter axis (findings 1-2); Continue Pass locks in a joint pass with the
+share judged on the explainable part of the frame (finding 3); the old start chain runs every
+third lost frame only (finding 5); the Continue colour-keyframe restore is gated to passes
+joint acts on and a pass opened from disk hands its stored keyframes over when camera and size
+match (findings 6-7); "no colour picture" is shown in the status pill and the volume wait keeps
+the colour matches flowing (findings 8-9). **Open:**
+
+- **Finding 10 (measured, left out):** making the `cont=` simulator scenes mirror the app (new
+  pipeline, stash/restore, the pause in the timestamps) exposes a wrong-side lock on a 3-fold
+  repeating print after a 5 s Continue — `H_6_230_0.5_8_40_0.3_0+repeat=3+cont=20-5+period=150`
+  locks one repeat off (12 fused wrong / 17 tracked wrong, worst 21.7 mm / 36.1 deg) where the
+  old harness stayed lost (0 wrong). The restored keyframes match all three sides of the print
+  and no frame sets the one-frame repeat mark. Needs a fix round before the harness can mirror
+  the app; joint is off by default, so the app is not exposed today.
+- **Finding 4 (measured, left off):** joint forced onto the cut frame of a supported turntable
+  pass meets "no scene more wrong fused" (0 of 46 scenes worse) but loses 79-92 % of frames on
+  passes that work today (SXC 0 lost / 517 fused -> 409 lost / 32 fused) and would break the
+  deliberate F4 resolution and its pinning tests. Joint on cropped frames is a design task.
+- **Pre-existing, found during the point-3 measurement:** today's tracking (joint off) fuses
+  wrong frames en masse on forced-support simulator scenes (H_7 +support=1: 46 of 48 fused
+  wrong). Own investigation needed.
+- **Regression from point 1 on one held-out scene** (202-scene re-run, report section
+  "Final 202-scene set"): `H_9.2_350_0.33_7.8_60_0.5_2+clutter=0` fuses 28 right frames at base
+  `7deba3f4` but 2 after point 1 (lost 1 -> 56, 0 wrong fused throughout; bisected: already
+  broken at `3e6e3fe5`, point 2 inert on this no-cont scene). Frame 5's fit start diverges
+  (base `joint` -> Decided; after `joint-velocity` -> Followed) and the pass never re-locks.
+  Suspected interaction of the removed cross-frame repeat mark with the motion-led start
+  selection on stop-and-go scenes. Joint-only (variant off is bit-identical; joint off by
+  default). Follow-up: re-check the start selection after a loss.
+- **Finding 7 remaining step:** the app-side building of the stored colour-keyframe payload
+  from a project's saved keyframes at Continue (the gate is inert today, untestable in the
+  sandbox).
