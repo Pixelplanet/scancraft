@@ -1164,7 +1164,26 @@ scan, save, exact replay); plug/unplug, a moving-scanner scan and the review fin
   `save_surface_ply_binary`, `ObjectMask::write_to`); the project file is written last, inside the same
   all-or-nothing staging. Measured after: +13.8 MB at 10 passes (9 % of idle, target 15 %), flat
   against the pass count; files byte for byte identical (folders and `.scancraftz`, A/B compared).
-  Leftover `*.save.tmp` / `*.old.tmp` of a killed save are removed on the next open and before the next
-  save (`remove_stale_save_tmp`: only ScanCraft's own names, only below the project folder, only while
-  this app holds the lock). New tests fail on the old code first. Open: re-measure the tester's real
-  15-pass case in the app; opening still holds every keyframe once (measured, no second copy there).
+  The first leftover clean-up was found unsafe by independent review and replaced on the next branch;
+  see the following entry. Open: re-measure the tester's real 15-pass case in the app; opening still
+  holds every keyframe once (measured, no second copy there).
+- 2026-12-26 (agent pool, branch `agent/j-20261226-010203-e1ad`) — **Interrupted saves recover before
+  anything is deleted** (same report, open-issues 4.18): the review reproduced deletion of the only old
+  and new copies between the two renames, and deletion of user/nested-project files by the recursive
+  suffix cleanup. A save now writes `.scancraft-save.json` with owner and old/new SHA-256 before its
+  first rename and `.scancraft-save.done` after placement. Open and Save recover first: all old copies
+  go back while the project file is the recorded old one, a first save rolls forward only when every
+  file verifies, and only a completed save's journal-listed hash-proven leftovers are removed. No
+  record means touch nothing; unclear files, third/missing project versions and journals stay, and
+  overlapping active saves keep their guard. Raw recordings are hard-linked or copied before the
+  project file in every folder/bundle save arm, but their staging originals go only after the whole
+  save succeeds; staging errors publish nothing and the next save retries them. A recorder registers
+  before opening its file, an active recorder refuses the save and cannot be unlinked, and raw-folder
+  enumeration errors keep the staging folder. Read-only open writes nothing and content-checks what
+  it read. Stop/fail matrices cover every hooked `fsutil` operation of
+  `project::save_carrying` in both link modes for overwrite, first save, Save As, added/removed files,
+  identical project JSON and repeated saves; the app's ZIP rewrite and raw-copy helper have focused
+  regressions, not their own stop matrices (equivalent per-operation matrices for those two app
+  sequences stay open). The streamed bytes and low-memory test are unchanged.
+  Safe limit: an unrecorded staged file from a failure before the journal exists stays and blocks a
+  retry rather than being truncated; its fate is a manual decision.

@@ -142,6 +142,19 @@ disabled and never shows `on_disabled_hover_text` on it. Give its reason with
 - An export card says "Replaces the existing file" when its target is there. A point cloud is proposed as
   "<project> points.ply", a mesh as "<project>.ply".
 - A refused save says "Not saved: " and the real reason ("Not saved: stop the capture first").
+- A save that finds a recorder still active says "the capture files are still being written; nothing
+  was saved or moved — save again when the capture has stopped", not that a prefix was saved.
+- A raw recording that cannot be staged stops the save before anything is published: "the raw
+  recordings in <folder> could not be staged in <place> (<reason>); nothing was published — the
+  originals stay in staging". A later note that they stayed after a complete save says to save again;
+  neither message says the recording was moved or deleted.
+- An interrupted save is explained in one plain sentence, not as a generic "cleanup": "the last save
+  was interrupted; the project was put back to how it was before that save, and the newer files are
+  kept as *.save.tmp"; an interrupted first save says it "was completed from its finished files";
+  a completed save says only its proven leftovers were removed. Anything unclear is named as kept,
+  never as deleted. A read-only open says which complete state it read and that nothing on disk was
+  changed; if the old state is split between the files and their old copies, it refuses and says that
+  opening normally (with the lock) can put it back.
 - Undo and Redo of a capture say what became of the scan: "Undid Scan Pass 2 · Pass 2 is out of the
   project · Redo brings it back".
 - Values carry their unit; a size says what is measured ("mm rim" for the length around a hole).
