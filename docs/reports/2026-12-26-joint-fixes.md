@@ -290,7 +290,8 @@ reproduced and fixed (2, 3, 5, 6, 7 first, then 1, 4, 8 — the pushed branch hi
 order): `cc7afd84` (point 2), `13810507` (point 3), `e9afe47b` (point 5), `c553cbff` (point 6),
 `e1ee5a23` (point 7), `c7646531` (point 1), `6209b74d` (point 4), `bc87e47c` (point 8), plus
 `a777c6bb` for the time brief's cheap win. `joint` stays off by default
-(`COLOUR_GEOMETRY_VERSION_FOR_NEW_PASSES` untouched) and the off variant is unchanged — verified
+(`ColourGeometryOptions::off()`/`recommended()` untouched — the joint set stays reachable only
+through the `anchor,edge,joint` parse token) and the off variant is unchanged — verified
 RESULT-field-identical to run 2 on all 202 scenes. All numbers are simulator measurements
 (`cg_probe`, spec `anchor,edge,joint`, `CG_JOINT=fit_weight=3`) on the cargo-built binary; no
 scanner, owner recordings or app window were available. The review's `/tmp/review` scratch is not
