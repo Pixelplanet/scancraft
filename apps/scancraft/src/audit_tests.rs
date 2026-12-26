@@ -1834,13 +1834,19 @@ fn a_save_does_not_put_older_capture_files_over_the_workers() {
     let held = second.lock().unwrap();
     std::thread::scope(|s| {
         let save = s.spawn(|| input.write("Part".into(), &folder, None));
-        // The save has prepared the files of pass 1 and waits for those of pass 2.
-        let staged = folder.join("pass-1/capture.json.save.tmp");
+        // The save has prepared the files of pass 1 and waits for those of pass 2: pass 1's
+        // capture record lies staged in the save's own folder (`.scancraft-save-<id>/`).
+        let staged_capture = || {
+            std::fs::read_dir(&folder).ok()?.flatten().map(|e| e.path()).find(|p| {
+                p.file_name().and_then(|n| n.to_str()).is_some_and(scancraft_io::fsutil::is_save_folder_name)
+                    && p.join("pass-1/capture.json").is_file()
+            })
+        };
         let t0 = std::time::Instant::now();
-        while !staged.exists() && t0.elapsed() < Duration::from_secs(20) {
+        while staged_capture().is_none() && t0.elapsed() < Duration::from_secs(20) {
             std::thread::yield_now();
         }
-        assert!(staged.exists(), "the save prepares its files");
+        assert!(staged_capture().is_some(), "the save prepares its files");
         let (first, mut newer) = (log(0), serde_json::json!({ "version": "of the worker" }));
         let mut first = first.lock().unwrap();
         std::mem::swap(&mut first.record.settings, &mut newer);
@@ -2367,9 +2373,9 @@ fn clear_all_with_nothing_unread_says_the_plain_message() {
 /// A save whose late capture record cannot be written (the worker outlasted the wait, then the
 /// write fails) still returns the project as written, with a note: the project is complete on
 /// disk and the next save writes the record again. Before, the error failed the whole save.
-/// The late write runs outside the save's `all_or_nothing`, so its temporary file is
-/// `tracking.csv.tmp` (within the set it is `tracking.csv.save.tmp`): a directory at that path
-/// fails only the late write, as a full disk would.
+/// The late write runs outside the save's set, so its temporary file is `tracking.csv.tmp`
+/// beside the project files (within the set the file would lie in the save's own folder): a
+/// directory at that path fails only the late write, as a full disk would.
 #[test]
 fn a_late_capture_record_that_cannot_be_written_is_a_note_not_a_failed_save() {
     let dir = temp_dir("save8-late-capture");
@@ -2382,7 +2388,7 @@ fn a_late_capture_record_that_cannot_be_written_is_a_note_not_a_failed_save() {
     // after the project is in place.
     app.scan_workers.begin(1);
     // A directory at the late write's temporary path: File::create fails there (EISDIR), while
-    // the save's own staged write (`.save.tmp`) is unaffected.
+    // the save's own staged write (in its own folder) is unaffected.
     std::fs::create_dir_all(target.join("pass-1/tracking.csv.tmp")).unwrap();
     let input = app.save_input();
     let result = input.write("Part".to_string(), &target, None);

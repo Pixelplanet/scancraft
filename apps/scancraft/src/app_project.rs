@@ -3709,13 +3709,15 @@ mod note_tests {
         let dir = std::env::temp_dir().join(format!("scancraft-read-only-hash-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("pass-1")).unwrap();
+        // A save folder of an interrupted save: its staged copies are not project files.
+        std::fs::create_dir_all(dir.join(".scancraft-save-1-2-3/pass-1")).unwrap();
         std::fs::write(dir.join("Part.scancraft"), b"old").unwrap();
         std::fs::write(dir.join("pass-1/keyframes.bin"), b"aaaa").unwrap();
         std::fs::write(dir.join("pass-1/raw.bin"), b"raw old").unwrap();
-        std::fs::write(dir.join("pass-1/keyframes.bin.old.tmp"), b"old copy").unwrap();
+        std::fs::write(dir.join(".scancraft-save-1-2-3/pass-1/keyframes.bin"), b"staged copy").unwrap();
         let before = read_only_fingerprint(&dir).unwrap();
         std::fs::write(dir.join("pass-1/raw.bin"), b"raw new").unwrap();
-        std::fs::write(dir.join("pass-1/keyframes.bin.old.tmp"), b"new copy").unwrap();
+        std::fs::write(dir.join(".scancraft-save-1-2-3/pass-1/keyframes.bin"), b"new staged copy").unwrap();
         assert_eq!(read_only_fingerprint(&dir).unwrap(), before, "raw streams and staged copies are not read");
         std::fs::write(dir.join("pass-1/keyframes.bin"), b"bbbb").unwrap();
         assert_ne!(read_only_fingerprint(&dir).unwrap(), before, "a same-length content change invalidates the open");

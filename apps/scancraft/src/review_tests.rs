@@ -143,15 +143,19 @@ fn a_cancelled_card_save_leaves_no_mark_on_the_next_direct_save() {
     let preferred = dir.join("Preferred");
     let old = dir.join("OldArchive").join("OldPart");
     let taken = preferred.join("Taken");
-    // Two projects on disk: the one to work on, and one sitting at the card's target.
+    // Two projects on disk: the one to work on, and one sitting at the card's target. Each is
+    // made by its own app (pass ids are unique within one project; reusing the app would add a
+    // second pass with id 1, which no save can write).
     let mut maker = make_app();
     add_fixed_pass(&mut maker, 1, table_and_block(), Transform::default());
     maker.save_project(old.clone());
     finish_job(&mut maker);
     release(&mut maker);
+    let mut maker = make_app();
     add_fixed_pass(&mut maker, 1, table_and_block(), Transform::default());
     maker.save_project(taken.clone());
     finish_job(&mut maker);
+    assert!(maker.status.starts_with("Saved"), "the second project is on disk: {}", maker.status);
     release(&mut maker);
 
     let mut app = make_app();
