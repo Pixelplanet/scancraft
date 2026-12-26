@@ -483,6 +483,12 @@ impl ScanCraftApp {
                 pm.left_out
             );
         }
+        if pm.set_aside > 0 {
+            pictures += &format!(
+                " · {} colour pictures of frames set aside as wrong were left out",
+                pm.set_aside
+            );
+        }
         self.say(
             Tone::Success,
             format!(

@@ -133,13 +133,20 @@ fn rework_frames(app: &mut ScanCraftApp, id: u32, change: &dyn Fn(&mut KeyframeD
 /// middle of the pass's points — in the tracker, in that session's colour pictures and in that
 /// session's log rows: a live scan that tracked those frames wrong.
 fn turn_session_frames(app: &mut ScanCraftApp, id: u32, seg: u32, ids: &HashSet<u64>, deg: f32) {
+    turn_session_frames_about(app, id, seg, ids, Vec3::Z, deg);
+}
+
+/// The same turn about any axis through the middle of the pass's points. A turn about the upright
+/// axis leaves a flat table lying in its own plane, so the check can still fit the turned frames
+/// on the table; a tip about a horizontal axis lifts the table points off it and contradicts.
+fn turn_session_frames_about(app: &mut ScanCraftApp, id: u32, seg: u32, ids: &HashSet<u64>, axis: Vec3, deg: f32) {
     let centre = {
         let t = pass(app, id).tracker.lock().unwrap();
         let pts = t.fused_points();
         let n = (pts.len() as f32).max(1.0);
         pts.iter().fold(Vec3::ZERO, |a, p| a + Vec3::from_slice(&p.position)) / n
     };
-    let r = Quat::from_rotation_z(deg.to_radians());
+    let r = Quat::from_axis_angle(axis.normalize(), deg.to_radians());
     let turn = Transform::from_rotation_translation(r, centre - r * centre);
     rework_frames(app, id, &|d| {
         if ids.contains(&d.id) {
@@ -748,4 +755,137 @@ fn pictures_of_unstored_frames_move_with_their_temporal_neighbours() {
         "the toast says what happened to the pictures without a stored frame near: {}",
         app.status
     );
+}
+
+/// Pictures of frames the check set aside as wrong leave the pass with them (fault 3): a
+/// set-aside frame keeps its pose, so without this rule its picture would stay and paint the
+/// good surface with colours from a wrong place — and everything that reads the pass's pictures
+/// (the layer, the merged model, texture, splats, Continue Pass in Color mode, AI Segment) would
+/// use it. On `0689e5ef` the pictures stay. Bringing a single set-aside frame back in the frame
+/// list does not bring its picture back (that would need a parked store for dropped pictures);
+/// Undo brings everything back.
+#[test]
+fn pictures_of_set_aside_frames_leave_the_pass() {
+    let dir = temp_dir("check-fix-setaside");
+    let motion = motion();
+    let mut app = recording_app_motion(&dir, motion);
+    let config = plain(TrackingMode::Feature, TurntableMode::HandheldFreeform, true);
+    // Try a few faults until the check sets a group aside. A turn about the upright axis leaves
+    // the table lying in its own plane, so the turned frames still fit their neighbours on it
+    // (measured: every upright turn reads "fits as stored"); a tip about a horizontal axis lifts
+    // the table points off the plane, where the rest of the pass saw empty space, and the library
+    // sets the group aside — its candidate places are only "as stored" or "carried with a main
+    // frame's motion", never a fresh search. Every try prints the check's own answer.
+    let mut tried: Vec<String> = Vec::new();
+    let mut chosen: Option<(u32, Vec<scancraft_color::RgbKeyframe>, Vec<KeyframeData>)> = None;
+    // (axis, deg, from num/den, to num/den)
+    let shapes: [(Vec3, f32, usize, usize, usize, usize); 6] = [
+        (Vec3::X, 35.0, 2, 3, 1, 1),
+        (Vec3::X, 20.0, 2, 3, 1, 1),
+        (Vec3::X, 20.0, 1, 3, 2, 3),
+        (Vec3::X, 45.0, 3, 4, 1, 1),
+        (Vec3::Y, 25.0, 2, 3, 1, 1),
+        (Vec3::X, 30.0, 1, 2, 1, 1),
+    ];
+    for (axis, deg, fn_, fd, tn, td) in shapes {
+        let id = capture_pass(&mut app, config.clone(), 70);
+        let rows = log_rows(&app, id);
+        let mut stored: Vec<(u64, u64)> = rows
+            .iter()
+            .filter(|r| r.segment == 0)
+            .filter_map(|r| r.keyframe.map(|k| (r.device_ms, k)))
+            .collect();
+        stored.sort_by_key(|&(ms, _)| ms);
+        let n = stored.len();
+        if n < 24 {
+            tried.push(format!("{deg} deg: only {n} stored frames"));
+            continue;
+        }
+        let from = n * fn_ / fd;
+        let to = (n * tn / td).max(from + 1).min(n);
+        let turned: HashSet<u64> = stored[from..to].iter().map(|&(_, k)| k).collect();
+        turn_session_frames_about(&mut app, id, 0, &turned, axis, deg);
+        // The pictures as the check sees them: the tip above moved them with their frames (a live
+        // scan's pictures would stand where its log says), and it is not an undo step, so Undo
+        // after Use the Result brings back exactly this state.
+        let pre_pics = pass(&app, id).rgb_keyframes.clone();
+        let old_data = keyframe_data(&app, id);
+        run_check(&mut app, id);
+        let sa = proposal(&app).outcome.set_aside;
+        let changed = proposal(&app).outcome.changed();
+        let summary = proposal(&app).outcome.report.summary();
+        tried.push(format!(
+            "tip {axis:?} {deg} deg frames {from}..{to} of {n}: {sa} aside, changed {changed} — {summary}"
+        ));
+        if sa > 0 && changed {
+            chosen = Some((id, pre_pics, old_data));
+            break;
+        }
+        app.reject_check();
+    }
+    for t in &tried {
+        println!("tried: {t}");
+    }
+    let Some((id, pre_pics, old_data)) = chosen else {
+        panic!("no fault shape set frames aside: {tried:?}");
+    };
+    let rows = log_rows(&app, id);
+    let set_aside_count = proposal(&app).outcome.set_aside;
+    println!("the check set {set_aside_count} frames aside: {}", proposal(&app).outcome.report.summary());
+    app.use_check_result();
+    let new_data = keyframe_data(&app, id);
+    let old_at: HashMap<u64, KeyframeData> = old_data.iter().map(|d| (d.id, d.clone())).collect();
+    // The frames the check set aside: discarded now, not before.
+    let aside: HashSet<u64> = new_data
+        .iter()
+        .filter(|d| d.discarded && old_at.get(&d.id).is_some_and(|o| !o.discarded))
+        .map(|d| d.id)
+        .collect();
+    assert_eq!(aside.len(), set_aside_count, "the set-aside frames are marked discarded");
+    // Their pictures (the rows name the stored frame each picture's depth frame became).
+    let aside_pics: Vec<u64> = pre_pics
+        .iter()
+        .filter(|p| {
+            rows.iter()
+                .find(|r| r.segment == 0 && r.frame == p.depth_frame_index)
+                .and_then(|r| r.keyframe)
+                .is_some_and(|k| aside.contains(&k))
+        })
+        .map(|p| p.timestamp_ms)
+        .collect();
+    println!("set aside: {set_aside_count} frames, {} of their pictures", aside_pics.len());
+    assert!(!aside_pics.is_empty(), "the set-aside frames have colour pictures");
+    let post_pics = pass(&app, id).rgb_keyframes.clone();
+    let post_at: HashSet<u64> = post_pics.iter().map(|p| p.timestamp_ms).collect();
+    for ts in &aside_pics {
+        assert!(
+            !post_at.contains(ts),
+            "the picture of a set-aside frame is out of the pass (it would paint the good surface from a wrong place)"
+        );
+    }
+    let collateral = post_pics.len() as i64 - (pre_pics.len() as i64 - aside_pics.len() as i64);
+    println!(
+        "pictures: {} before, {} after, {} of set-aside frames, collateral {collateral}; toast: {}",
+        pre_pics.len(),
+        post_pics.len(),
+        aside_pics.len(),
+        app.status
+    );
+    assert!(
+        app.status.contains("colour pictures of frames set aside as wrong were left out"),
+        "the toast says the pictures of set-aside frames left: {}",
+        app.status
+    );
+    // Undo brings everything back bit for bit.
+    app.undo();
+    let undone = pass(&app, id).rgb_keyframes.clone();
+    assert_eq!(undone.len(), pre_pics.len(), "undo brings the pictures back");
+    for (a, b) in pre_pics.iter().zip(&undone) {
+        assert_eq!(a.timestamp_ms, b.timestamp_ms);
+        assert_eq!(
+            a.sensor_pose.translation.to_array().map(f32::to_bits),
+            b.sensor_pose.translation.to_array().map(f32::to_bits),
+            "undo restores the picture poses bit for bit"
+        );
+    }
 }

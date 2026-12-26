@@ -5,7 +5,7 @@
 //! The check never touches the pass: the run works on a copy of the stored frames, and using the
 //! result builds a **new** tracker from them, so Undo keeps the old one bit for bit.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Mutex;
 
@@ -285,6 +285,9 @@ pub struct PictureMoves {
     /// No stored frame near them in time and their session moved: left out, they would paint
     /// the moved surface from the old place.
     pub left_out: usize,
+    /// Their own stored frame the check set aside as wrong: left out, they would paint the good
+    /// surface with colours from a wrong place.
+    pub set_aside: usize,
 }
 
 /// The pose change of one stored frame (`new * old^-1`).
@@ -311,7 +314,10 @@ fn frame_delta(old: &KeyframeData, new: &KeyframeData) -> Transform {
 /// theirs to within the repair's own scatter). A picture with no stored frame near in time keeps
 /// its place only when nothing in its session moved (from [`MOVE_GATE_MM`] on, measured on the
 /// frames' own surface); when the session moved it is **left out** — it would paint the moved
-/// surface from the old place. Returns what happened to each picture.
+/// surface from the old place. A picture whose own stored frame the check **set aside as wrong**
+/// leaves the pass with it (a set-aside frame keeps its pose, so without this rule the picture
+/// would stay and paint the good surface with colours from a wrong place), and set-aside frames
+/// are never neighbours. Returns what happened to each picture.
 pub fn move_pictures_with_frames(
     pictures: &mut Vec<scancraft_color::RgbKeyframe>,
     rows: &[LogRow],
@@ -319,6 +325,15 @@ pub fn move_pictures_with_frames(
     new: &[KeyframeData],
 ) -> PictureMoves {
     let at: HashMap<u64, usize> = old.iter().enumerate().map(|(i, f)| (f.id, i)).collect();
+    // Frames the check set aside as wrong (discarded now, not before): their pictures must not
+    // colour the new surface — the check said that place is wrong.
+    let aside: HashSet<usize> = old
+        .iter()
+        .zip(new)
+        .enumerate()
+        .filter(|(_, (o, n))| n.discarded && !o.discarded)
+        .map(|(i, _)| i)
+        .collect();
     // Every row that names a stored frame, by the frame number it carries.
     let mut by_number: HashMap<u64, Vec<&LogRow>> = HashMap::new();
     for r in rows {
@@ -339,6 +354,9 @@ pub fn move_pictures_with_frames(
         e.1 = e.1.max(r.device_ms);
         let Some(kf) = r.keyframe else { continue };
         let Some(&i) = at.get(&kf) else { continue };
+        if aside.contains(&i) {
+            continue; // a set-aside frame is no neighbour: its place is known to be wrong
+        }
         session_frames.entry(r.session).or_default().push((r.device_ms, i));
     }
     for v in session_frames.values_mut() {
@@ -402,6 +420,13 @@ pub fn move_pictures_with_frames(
             }
         });
         if let Some(i) = chosen {
+            if aside.contains(&i) {
+                // The check set this picture's own frame aside as wrong: the picture leaves the
+                // pass with it, it would paint the good surface from a wrong place.
+                drop.push(pi);
+                moves.set_aside += 1;
+                continue;
+            }
             if old[i].pose != new[i].pose {
                 let delta = frame_delta(&old[i], &new[i]);
                 p.sensor_pose = scancraft_align::compose(&delta, &p.sensor_pose);
