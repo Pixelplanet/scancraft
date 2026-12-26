@@ -1009,11 +1009,13 @@ impl Tracker {
             if let Some(a) = self.alike {
                 Some(a)
             } else {
-                let a = self.step_alike_with(alike_check, target, fence);
-                if let Some(val) = a {
-                    search.alike = Some(val);
-                }
-                a
+                // Loss recovery: the verdict is needed on this frame (2cb3ff57), so the check
+                // runs to its end now instead of a batch a frame.
+                let check = alike_check.get_or_insert_with(|| AlikeCheck::new(self, fence));
+                let a = check.finish(self, target);
+                *alike_check = None;
+                search.alike = Some(a);
+                Some(a)
             }
         } else {
             None
@@ -1169,8 +1171,6 @@ impl AlikeCheck {
         };
         let gate = tracker.config.gates_mm.last().copied().unwrap_or(1.);
         let max_rmse = (fence * ALIKE_RESIDUAL).min(tracker.config.max_rmse_mm);
-        let reach = tracker.config.gates_mm.first().copied().unwrap_or_default();
-        let rot_step = 2. * tracker.config.slow_rotation_rad;
         let apart = |a: &Transform, b: &Transform| {
             a.rotation.angle_between(b.rotation).to_degrees() > SIDES_APART_DEG
         };
@@ -1178,31 +1178,18 @@ impl AlikeCheck {
             // The off-plane shape of each sampled view is independent: prepare them in parallel so
             // the first locating frame does not stall on the construction (2026-12-26).
             use rayon::prelude::*;
-            let prepared: Vec<Option<AlikeView>> = spread(ALIKE_VIEWS.0)
+            let prepared: Vec<AlikeView> = spread(ALIKE_VIEWS.0)
                 .into_par_iter()
                 .map(|(idx, a)| {
                     let raw: Vec<(Vec3, Vec3)> = a.registration.iter().map(PackedPoint::unpack).collect();
                     let shape = off_plane(&raw, 2. * gate, 3. * fence);
-                    if !shape.enough() {
-                        return None;
-                    }
                     let points = sampled(&raw);
-                    Some(AlikeView { keyframe_idx: idx, pose: a.pose, points, shape })
+                    AlikeView { keyframe_idx: idx, pose: a.pose, points, shape }
                 })
                 .collect();
-            prepared.into_iter().flatten().collect()
+            prepared
         };
-        let mut b_views: Vec<&Keyframe> = Vec::new();
-        for (_, b) in spread(ALIKE_VIEWS.1) {
-            let b_world = b.pose.transform_point3(b.centroid);
-            let near = |c: &&Keyframe| {
-                c.pose.transform_point3(c.centroid).distance(b_world) < reach
-                    && c.pose.rotation.angle_between(b.pose.rotation) < rot_step
-            };
-            if !b_views.iter().any(near) {
-                b_views.push(b);
-            }
-        }
+        let b_views: Vec<&Keyframe> = spread(ALIKE_VIEWS.1).into_iter().map(|(_, b)| b).collect();
         // Per `a` view, rank `b` starts closest to 180° / 90° first (2-fold / 4-fold symmetry),
         // then interleave round-robin across `a` views so symmetric parts trigger on batch 1.
         let mut per_a: Vec<Vec<(f32, usize, Transform)>> = views
@@ -1237,6 +1224,18 @@ impl AlikeCheck {
         Self { views, pairs, next: 0, gate, max_rmse }
     }
 
+    /// Runs the whole check now, on this frame. Loss recovery needs the verdict at once (the
+    /// synchronous check gave it on the first frame the check applied, 2cb3ff57); the locating
+    /// path advances the same check a batch a frame instead ([`Self::step`]).
+    fn finish(&mut self, tracker: &Tracker, target: &PlaneTarget) -> bool {
+        while self.next < self.pairs.len() {
+            if let Some(found) = self.step(tracker, target) {
+                return found;
+            }
+        }
+        false
+    }
+
     fn step(&mut self, tracker: &Tracker, target: &PlaneTarget) -> Option<bool> {
         use rayon::prelude::*;
         let _span = scancraft_core::prof::span("slam.alike");
@@ -1255,18 +1254,9 @@ impl AlikeCheck {
         let found = batch.par_iter().any(|&(ai, start)| {
             tracker.count_search_fit();
             let a = &self.views[ai];
-            // Fast pass first (no extra +20 fine iterations on non-matching pairs); only settle
-            // pairs that come near the inlier/residual bar and explain part of the off-plane shape.
-            let mut fit = point_to_plane::align(&a.points, target, start, gates, iterations);
-            if fit.inlier_ratio < 0.8 * min_ratio
-                || fit.rmse_mm > 1.5 * self.max_rmse
-                || a.shape.share(target, &fit.pose, self.gate) < 0.5 * OFF_PLANE_SHARE
-            {
-                return false;
-            }
-            if let Some(&gate) = gates.last() {
-                fit = point_to_plane::settled(&a.points, target, fit.pose, &[gate], iterations);
-            }
+            // The same judgment the synchronous check made (2cb3ff57), only batched over frames:
+            // a full settle from the other view's start, then the same bars.
+            let fit = point_to_plane::settled(&a.points, target, start, gates, iterations);
             let fits = fit.inlier_ratio >= min_ratio && fit.rmse_mm <= self.max_rmse && apart(&fit.pose, &a.pose);
             if !fits {
                 return false;
