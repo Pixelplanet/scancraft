@@ -9,7 +9,8 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Mutex;
 
-use scancraft_core::Point3D;
+use glam::Vec3;
+use scancraft_core::{Point3D, Transform};
 use scancraft_refine::{refine_pass_with_progress, Decision, Report, Settings, StoredFrame};
 use scancraft_slam::{Keyframe, KeyframeData, Tracker, TrackerConfig};
 
@@ -81,8 +82,9 @@ pub struct CheckOutcome {
     pub points: Vec<Point3D>,
     /// The pass's colour pictures, moved with their frames.
     pub pictures: Vec<scancraft_color::RgbKeyframe>,
-    /// Pictures whose depth frame is not a stored frame: kept as they are.
-    pub pictures_unmoved: usize,
+    /// What using the result does to the pictures (moved with their frame, with the frames
+    /// around them in time, kept, left out).
+    pub picture_moves: PictureMoves,
     /// Kept frames whose pose the check changed, and how far they moved, measured at each frame's
     /// centroid (mm on the surface) and in degrees: (count, median mm, largest mm, median deg,
     /// largest deg).
@@ -184,7 +186,7 @@ pub fn run(input: RunInput, progress: &Progress) -> Result<CheckOutcome, String>
         median(&mut deg),
         largest(&deg),
     );
-    let pictures_unmoved = move_pictures_with_frames(&mut pictures, &rows, &frames, &new_frames);
+    let picture_moves = move_pictures_with_frames(&mut pictures, &rows, &frames, &new_frames);
     let set_aside = report.set_aside.iter().filter(|a| **a).count();
     let not_checked = report
         .groups
@@ -205,7 +207,7 @@ pub fn run(input: RunInput, progress: &Progress) -> Result<CheckOutcome, String>
         tracker,
         points,
         pictures,
-        pictures_unmoved,
+        picture_moves,
         moved,
         set_aside,
         not_checked,
@@ -224,20 +226,98 @@ fn same_place(a: &scancraft_core::Transform, b: &scancraft_core::Transform) -> b
         && scancraft_align::rotation_angle(a.rotation, b.rotation).to_degrees() <= PICTURE_POSE_DEG
 }
 
+/// A frame counts as moved from this surface move on (mm); the frames below are not mentioned
+/// in the numbers, though their poses are used everywhere else.
+pub const MOVE_GATE_MM: f32 = 0.05;
+
+/// How far a frame's own surface moved between two poses: the largest move over its points
+/// (sensor frame), over the corners of their bounding box when there are too many to walk with
+/// a transform each (the move is convex in the point, so the box's corners bound it from
+/// above), at the centroid when the frame has no points. 0 when the poses are equal.
+pub fn surface_move_mm(old: &KeyframeData, new: &KeyframeData) -> f32 {
+    if old.pose == new.pose {
+        return 0.0;
+    }
+    const EXACT_POINTS: usize = 8192;
+    let pts = &old.points;
+    if pts.is_empty() {
+        let c = old.centroid;
+        return old.pose.transform_point3(c).distance(new.pose.transform_point3(c));
+    }
+    if pts.len() <= EXACT_POINTS {
+        return pts
+            .iter()
+            .map(|(p, _)| {
+                let p = Vec3::from_slice(p);
+                old.pose.transform_point3(p).distance(new.pose.transform_point3(p))
+            })
+            .fold(0.0f32, f32::max);
+    }
+    let (mut lo, mut hi) = (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY));
+    for (p, _) in pts {
+        let p = Vec3::from_slice(p);
+        lo = lo.min(p);
+        hi = hi.max(p);
+    }
+    let mut worst = 0.0f32;
+    for x in [lo.x, hi.x] {
+        for y in [lo.y, hi.y] {
+            for z in [lo.z, hi.z] {
+                let p = Vec3::new(x, y, z);
+                worst = worst.max(old.pose.transform_point3(p).distance(new.pose.transform_point3(p)));
+            }
+        }
+    }
+    worst
+}
+
+/// What using the check's result does to the pass's colour pictures.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PictureMoves {
+    /// Found their own stored frame (moved with it, or it did not move).
+    pub with_frame: usize,
+    /// Their depth frame was tracked but not stored: moved with the stored frames around them
+    /// in time, in the same session.
+    pub with_neighbours: usize,
+    /// Kept their place: stored frames near them in time but nothing moved, or no stored frame
+    /// near and nothing in their session moved.
+    pub kept: usize,
+    /// No stored frame near them in time and their session moved: left out, they would paint
+    /// the moved surface from the old place.
+    pub left_out: usize,
+}
+
+/// The pose change of one stored frame (`new * old^-1`).
+fn frame_delta(old: &KeyframeData, new: &KeyframeData) -> Transform {
+    scancraft_align::compose(&new.pose, &old.pose.inverse())
+}
+
 /// Moves each colour picture with the stored frame it was taken with: by that frame's pose
 /// change (`new * old^-1` applied to the picture's sensor pose; the camera pose follows from the
 /// camera's fixed place on the scanner). The driver numbers frames from the start of each
 /// stream, so in a continued pass the same number occurs in several sessions: a picture's frame
 /// is found among **all** rows with its number by the place the picture was taken from (its
 /// sensor pose against the frame's pose before the check, to rounding), with the device time as
-/// the second hint when several frames stand at that place — never by chance. Returns how many
-/// pictures found no stored frame: they keep their place.
+/// the second hint when several frames stand at that place — never by chance.
+///
+/// A picture whose depth frame was tracked but not stored (no row names a stored frame for it,
+/// or none stands where the picture was taken) moves with the stored frames **around it in
+/// time, in its own session**: by the pose change of the nearest stored frame in time (an exact
+/// tie goes to the earlier one), when one is close — within three median gaps between stored
+/// frames (at least 250 ms, at most 10 s). The nearest frame is the best evidence for which
+/// group the picture's own frame belonged to: the check's changes are steps per group, and
+/// interpolating between a moved and an unmoved neighbour would put the picture at a place
+/// neither of them supports (when both neighbours moved together, the nearest frame's change is
+/// theirs to within the repair's own scatter). A picture with no stored frame near in time keeps
+/// its place only when nothing in its session moved (from [`MOVE_GATE_MM`] on, measured on the
+/// frames' own surface); when the session moved it is **left out** — it would paint the moved
+/// surface from the old place. Returns what happened to each picture.
 pub fn move_pictures_with_frames(
-    pictures: &mut [scancraft_color::RgbKeyframe],
+    pictures: &mut Vec<scancraft_color::RgbKeyframe>,
     rows: &[LogRow],
     old: &[KeyframeData],
     new: &[KeyframeData],
-) -> usize {
+) -> PictureMoves {
     let at: HashMap<u64, usize> = old.iter().enumerate().map(|(i, f)| (f.id, i)).collect();
     // Every row that names a stored frame, by the frame number it carries.
     let mut by_number: HashMap<u64, Vec<&LogRow>> = HashMap::new();
@@ -248,55 +328,133 @@ pub fn move_pictures_with_frames(
             }
         }
     }
-    let mut unmoved = 0;
-    for p in pictures.iter_mut() {
-        let Some(candidates) = by_number.get(&p.depth_frame_index) else {
-            unmoved += 1;
-            continue;
-        };
-        // The stored frames that stand where the picture was taken.
-        let agreeing: Vec<(&LogRow, usize)> = candidates
+    // The stored frames of each session in device time, and the device-time range of each
+    // session over all rows (the clock carries on across sessions, so the ranges do not
+    // overlap; a picture's session is the range its time falls in, else the nearest).
+    let mut session_frames: HashMap<u32, Vec<(u64, usize)>> = HashMap::new();
+    let mut ranges: HashMap<u32, (u64, u64)> = HashMap::new();
+    for r in rows {
+        let e = ranges.entry(r.session).or_insert((r.device_ms, r.device_ms));
+        e.0 = e.0.min(r.device_ms);
+        e.1 = e.1.max(r.device_ms);
+        let Some(kf) = r.keyframe else { continue };
+        let Some(&i) = at.get(&kf) else { continue };
+        session_frames.entry(r.session).or_default().push((r.device_ms, i));
+    }
+    for v in session_frames.values_mut() {
+        v.sort_by_key(|&(ms, _)| ms);
+    }
+    // How near in time a stored frame must be to count as around a picture.
+    let window = |frames: &[(u64, usize)]| -> u64 {
+        let mut gaps: Vec<u64> = frames.windows(2).map(|w| w[1].0 - w[0].0).collect();
+        gaps.sort_unstable();
+        let median = gaps.get(gaps.len() / 2).copied().unwrap_or(0);
+        (3 * median).clamp(250, 10_000)
+    };
+    let session_of = |ms: u64| -> Option<u32> {
+        ranges
             .iter()
-            .filter_map(|r| {
-                let i = *at.get(&r.keyframe?)?;
-                same_place(&p.sensor_pose, &old[i].pose).then_some((*r, i))
-            })
-            .collect();
-        let chosen = match agreeing.as_slice() {
-            [] => None,
-            [(_, i)] => Some(*i),
-            _ => {
-                // Several sessions' frames stand at the same place: the device time decides,
-                // and an exact tie is no agreement at all (never picked by chance).
-                let mut best: Option<(u64, usize)> = None;
-                let mut tied = false;
-                for (r, i) in &agreeing {
-                    let d = r.device_ms.abs_diff(p.timestamp_ms);
-                    match best {
-                        None => best = Some((d, *i)),
-                        Some((b, _)) if d < b => {
-                            best = Some((d, *i));
-                            tied = false;
-                        }
-                        Some((b, _)) if d == b => tied = true,
-                        _ => {}
-                    }
+            .min_by_key(|(_, &(lo, hi))| {
+                if ms < lo {
+                    lo - ms
+                } else if ms > hi {
+                    ms - hi
+                } else {
+                    0
                 }
-                if tied { None } else { best.map(|(_, i)| i) }
+            })
+            .map(|(&s, _)| s)
+    };
+    let mut moves = PictureMoves::default();
+    let mut drop: Vec<usize> = Vec::new();
+    for (pi, p) in pictures.iter_mut().enumerate() {
+        let chosen = by_number.get(&p.depth_frame_index).and_then(|candidates| {
+            // The stored frames that stand where the picture was taken.
+            let agreeing: Vec<(&LogRow, usize)> = candidates
+                .iter()
+                .filter_map(|r| {
+                    let i = *at.get(&r.keyframe?)?;
+                    same_place(&p.sensor_pose, &old[i].pose).then_some((*r, i))
+                })
+                .collect();
+            match agreeing.as_slice() {
+                [] => None,
+                [(_, i)] => Some(*i),
+                _ => {
+                    // Several sessions' frames stand at the same place: the device time decides,
+                    // and an exact tie is no agreement at all (never picked by chance).
+                    let mut best: Option<(u64, usize)> = None;
+                    let mut tied = false;
+                    for (r, i) in &agreeing {
+                        let d = r.device_ms.abs_diff(p.timestamp_ms);
+                        match best {
+                            None => best = Some((d, *i)),
+                            Some((b, _)) if d < b => {
+                                best = Some((d, *i));
+                                tied = false;
+                            }
+                            Some((b, _)) if d == b => tied = true,
+                            _ => {}
+                        }
+                    }
+                    if tied { None } else { best.map(|(_, i)| i) }
+                }
             }
-        };
-        let Some(i) = chosen else {
-            unmoved += 1;
-            continue;
-        };
-        if old[i].pose == new[i].pose {
+        });
+        if let Some(i) = chosen {
+            if old[i].pose != new[i].pose {
+                let delta = frame_delta(&old[i], &new[i]);
+                p.sensor_pose = scancraft_align::compose(&delta, &p.sensor_pose);
+                p.camera_pose = p.camera.world_from_color(&p.sensor_pose);
+            }
+            moves.with_frame += 1;
             continue;
         }
-        let delta = scancraft_align::compose(&new[i].pose, &old[i].pose.inverse());
-        p.sensor_pose = scancraft_align::compose(&delta, &p.sensor_pose);
-        p.camera_pose = p.camera.world_from_color(&p.sensor_pose);
+        // The depth frame was tracked but not stored (or stands nowhere near the picture):
+        // move the picture with the stored frames around it in time, in its own session.
+        let Some(seg) = session_of(p.timestamp_ms) else {
+            moves.kept += 1;
+            continue;
+        };
+        let Some(frames) = session_frames.get(&seg) else {
+            // No stored frame in this session at all: the check changed nothing here.
+            moves.kept += 1;
+            continue;
+        };
+        let w = window(frames);
+        let ms = p.timestamp_ms;
+        // The nearest stored frame in time (an exact tie goes to the earlier one).
+        let nearest = frames.iter().min_by_key(|(fms, _)| (fms.abs_diff(ms), *fms)).copied();
+        match nearest {
+            Some((fms, i)) if fms.abs_diff(ms) <= w => {
+                if surface_move_mm(&old[i], &new[i]) >= MOVE_GATE_MM {
+                    let delta = frame_delta(&old[i], &new[i]);
+                    p.sensor_pose = scancraft_align::compose(&delta, &p.sensor_pose);
+                    p.camera_pose = p.camera.world_from_color(&p.sensor_pose);
+                    moves.with_neighbours += 1;
+                } else {
+                    moves.kept += 1;
+                }
+            }
+            _ => {
+                // No stored frame near in time. The picture may stay only when nothing in its
+                // session moved away from under it; otherwise it is left out.
+                let moved = frames
+                    .iter()
+                    .any(|&(_, i)| surface_move_mm(&old[i], &new[i]) >= MOVE_GATE_MM);
+                if moved {
+                    drop.push(pi);
+                    moves.left_out += 1;
+                } else {
+                    moves.kept += 1;
+                }
+            }
+        }
     }
-    unmoved
+    for &pi in drop.iter().rev() {
+        pictures.remove(pi);
+    }
+    moves
 }
 
 /// Why the check cannot run on a pass with these stored frames, from the library's own cheap

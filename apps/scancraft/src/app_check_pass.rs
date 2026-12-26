@@ -463,18 +463,30 @@ impl ScanCraftApp {
         // Markers stay: they belong to the pass's place, which does not move.
         self.selection = Some(Node::Pass(id));
         let cleaning = if was_cleaned { " · clean it again" } else { "" };
-        let unmoved = if outcome.pictures_unmoved > 0 {
-            format!(
-                " · {} colour pictures had no stored frame and keep their place",
-                outcome.pictures_unmoved
-            )
-        } else {
-            String::new()
-        };
+        let pm = outcome.picture_moves;
+        let mut pictures = String::new();
+        if pm.with_neighbours > 0 {
+            pictures += &format!(
+                " · {} colour pictures of frames that were not stored moved with the frames around them",
+                pm.with_neighbours
+            );
+        }
+        if pm.kept > 0 {
+            pictures += &format!(
+                " · {} colour pictures with no stored frame near keep their place",
+                pm.kept
+            );
+        }
+        if pm.left_out > 0 {
+            pictures += &format!(
+                " · {} colour pictures with no stored frame near were left out (their session moved)",
+                pm.left_out
+            );
+        }
         self.say(
             Tone::Success,
             format!(
-                "Checked {name}: {} frames moved, {} set aside{cleaning}{unmoved} · Undo brings the old pass back until the project is closed",
+                "Checked {name}: {} frames moved, {} set aside{cleaning}{pictures} · Undo brings the old pass back until the project is closed",
                 outcome.moved.0, outcome.set_aside
             ),
         );
