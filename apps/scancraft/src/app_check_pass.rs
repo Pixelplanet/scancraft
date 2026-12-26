@@ -459,6 +459,7 @@ impl ScanCraftApp {
             moved: outcome.moved.0 as u64,
             set_aside: outcome.set_aside as u64,
             not_checked: outcome.not_checked as u64,
+            stayed: outcome.stayed as u64,
             median_mm: outcome.moved.1,
             max_mm: outcome.moved.2,
             max_deg: outcome.moved.4,

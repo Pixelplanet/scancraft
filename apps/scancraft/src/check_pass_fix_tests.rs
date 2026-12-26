@@ -1243,6 +1243,101 @@ fn track_again_after_a_check_on_a_tracked_again_pass_keeps_the_link() {
     );
 }
 
+// ---------------------------------------------------------------------- round 2, findings 3-7, 9
+
+/// The texts the Check Pass card paints in a headless frame.
+fn card_texts(app: &mut ScanCraftApp) -> Vec<String> {
+    fn texts(shape: &egui::Shape, out: &mut Vec<String>) {
+        match shape {
+            egui::Shape::Text(t) => out.push(t.galley.text().to_string()),
+            egui::Shape::Vec(v) => v.iter().for_each(|s| texts(s, out)),
+            _ => {}
+        }
+    }
+    let ctx = egui::Context::default();
+    scancraft_ui::fonts::install(&ctx);
+    let mut out = Vec::new();
+    for _ in 0..2 {
+        let full = crate::test_frame::run_ui(
+            &ctx,
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 1000.0))),
+                ..Default::default()
+            },
+            |ui| {
+                crate::ui_check_pass::card(app, ui.ctx(), ui.max_rect());
+            },
+        );
+        out.clear();
+        for c in &full.shapes {
+            texts(&c.shape, &mut out);
+        }
+    }
+    out
+}
+
+/// The card's sentences use the app's own numbers (round 2, finding 3). The library's summary
+/// counts every pose change, however small, and the app's rows count a frame as moved from
+/// 0.05 mm on: on b5023ac0 the card showed both ("69 frames moved to a better place" above
+/// "Frames moved 24"). Now one sentence, built from the app's numbers. "Could not be checked"
+/// also counted the frames the evidence left where they were stored on proof.
+#[test]
+fn round2_card_sentences_use_the_apps_own_numbers() {
+    let dir = temp_dir("check-fix-card-numbers");
+    let mut app = recording_app_motion(&dir, motion());
+    let config = plain(TrackingMode::Feature, TurntableMode::HandheldFreeform, false);
+    let id = capture_pass(&mut app, config, 70);
+    let data = keyframe_data(&app, id);
+    let n = data.len();
+    let turned: HashSet<u64> = data[n * 2 / 3..].iter().map(|d| d.id).collect();
+    turn_session_frames(&mut app, id, 0, &turned, 6.0);
+    run_check(&mut app, id);
+    assert!(proposal(&app).outcome.changed(), "{}", app.status);
+    let (gated, library, not_checked, stayed, honest_not_checked, summary) = {
+        let o = &proposal(&app).outcome;
+        let stayed: usize = o
+            .report
+            .groups
+            .iter()
+            .map(|g| match &g.verdict {
+                scancraft_refine::Verdict::NotChecked(reason) if reason.contains("where it was stored") => g.frames.len(),
+                _ => 0,
+            })
+            .sum();
+        let honest: usize = o
+            .report
+            .groups
+            .iter()
+            .map(|g| match &g.verdict {
+                scancraft_refine::Verdict::NotChecked(reason) if !reason.contains("where it was stored") => g.frames.len(),
+                _ => 0,
+            })
+            .sum();
+        (o.moved.0, o.report.moved_frames, o.not_checked, stayed, honest, o.report.summary())
+    };
+    println!("library moved_frames {library}, app gated moved {gated}, not_checked {not_checked} (honest {honest_not_checked}), stayed {stayed}");
+    println!("library summary: {summary}");
+    assert!(gated > 0, "the scenario moved frames");
+    let texts = card_texts(&mut app);
+    for t in &texts {
+        println!("painted: {t:?}");
+    }
+    // One sentence says what moved, and it uses the app's gated count, not the library's.
+    let sentences: Vec<&String> = texts.iter().filter(|t| t.contains("moved to a better place")).collect();
+    assert_eq!(sentences.len(), 1, "one sentence says what moved: {texts:?}");
+    assert!(
+        sentences[0].contains(&format!("{gated} frames moved to a better place")),
+        "the sentence uses the app's gated count ({gated}), not the library's ({library}): {:?}",
+        sentences[0]
+    );
+    // "Could not be checked" counts only the frames the evidence says nothing about, not the
+    // ones it left where they were stored on proof.
+    assert_eq!(
+        not_checked, honest_not_checked,
+        "not_checked excludes the {stayed} frames left where they were stored"
+    );
+}
+
 /// A pass placed by markers is refused by its tracking mode (round 2, finding 5). The library's
 /// refusal looks at the frames only, so a turntable Marker pass whose frames are all keyframes
 /// was not refused; the check compares shapes, but marker tracking places the frames by the

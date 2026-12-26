@@ -589,10 +589,12 @@ pub struct CheckedPass {
     /// When, and by which version of the app.
     pub date: String,
     pub app: String,
-    /// Kept frames whose pose moved, frames set aside as wrong, frames not checked.
+    /// Kept frames whose pose moved, frames set aside as wrong, frames not checked, frames left
+    /// where they were stored on proof.
     pub moved: u64,
     pub set_aside: u64,
     pub not_checked: u64,
+    pub stayed: u64,
     /// How far the moved frames moved, mm on each frame's own surface: median and largest.
     pub median_mm: f32,
     pub max_mm: f32,
@@ -608,8 +610,8 @@ impl CheckedPass {
             self.date, self.app
         )];
         let mut l = format!(
-            "{} frames moved (median {:.2} mm, largest {:.2} mm), {} set aside, {} not checked",
-            self.moved, self.median_mm, self.max_mm, self.set_aside, self.not_checked
+            "{} frames moved (median {:.2} mm, largest {:.2} mm), {} set aside, {} not checked, {} left where they were stored",
+            self.moved, self.median_mm, self.max_mm, self.set_aside, self.not_checked, self.stayed
         );
         if self.max_deg >= 0.5 {
             l += &format!(", largest turn {:.1}°", self.max_deg);

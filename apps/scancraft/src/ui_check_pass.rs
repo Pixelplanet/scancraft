@@ -260,8 +260,26 @@ fn comparison(app: &mut ScanCraftApp, ui: &mut egui::Ui) -> Option<Press> {
     }
     ui.add_space(t.space_6);
     kit::section_heading(ui, "The check's answer");
-    kit::note(ui, &report.summary());
     let (moved, median_mm, largest_mm, _median_deg, largest_deg) = outcome.moved;
+    // One set of numbers, the app's own: a frame counts as moved from 0.05 mm on its own
+    // surface, while the library's summary counts every pose change, however small — the card
+    // must not show two different counts of the same thing.
+    let mut sentence = if moved > 0 {
+        format!("Changed. {} frames moved to a better place", thousands(moved))
+    } else {
+        "Changed. No kept frame moved 0.05 mm or more".to_string()
+    };
+    if outcome.set_aside > 0 {
+        sentence += &format!(", {} set aside as wrong", thousands(outcome.set_aside));
+    }
+    if outcome.not_checked > 0 {
+        sentence += &format!(", {} could not be checked", thousands(outcome.not_checked));
+    }
+    if outcome.stayed > 0 {
+        sentence += &format!(", {} left where they were stored", thousands(outcome.stayed));
+    }
+    sentence.push('.');
+    kit::note(ui, &sentence);
     let turn = (largest_deg >= 0.5)
         .then(|| format!(", largest turn {largest_deg:.1}°"))
         .unwrap_or_default();
@@ -297,7 +315,13 @@ fn comparison(app: &mut ScanCraftApp, ui: &mut egui::Ui) -> Option<Press> {
         kit::row(ui, "Could not be checked", |ui| {
             kit::value_text(ui, &format!("{} frames", thousands(outcome.not_checked)), false)
         })
-        .on_hover_text("Frames the evidence says nothing about; they keep their place.");
+        .on_hover_text("Frames the evidence says nothing about; they move with the part they were stored against, not to a place of their own.");
+    }
+    if outcome.stayed > 0 {
+        kit::row(ui, "Left where they were stored", |ui| {
+            kit::value_text(ui, &format!("{} frames", thousands(outcome.stayed)), false)
+        })
+        .on_hover_text("The evidence judges their stored place the best fit, so they keep it bit for bit.");
     }
     if !report.left_why.is_empty() {
         kit::note(ui, &report.left_why);
