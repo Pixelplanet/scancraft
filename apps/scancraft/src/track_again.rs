@@ -106,13 +106,16 @@ fn angle_deg(a: Quat, b: Quat) -> f32 {
 
 /// The motion old <- new that most frames agree on. `centre`: the middle of the old surface (old
 /// frame), where distances are measured. `on_map`: the pass was tracked against a stored marker map.
-/// `new` holds no frames the new run threw away at an Auto switch of its own.
+/// `new` holds no frames the new run threw away at an Auto switch of its own. `current`: the poses
+/// the pass holds now, by keyframe id — for a pass Check Pass moved, the old side is where the pass
+/// is now, not where the live log recorded the frames (empty: the log's poses, as recorded).
 pub fn frame_link(
     record: &CaptureRecord,
     old: &[TrackRow],
     new: &[TrackRow],
     centre: Vec3,
     on_map: bool,
+    current: &HashMap<u64, Transform>,
 ) -> Link {
     let by_key: HashMap<(u32, u64), &TrackRow> = old
         .iter()
@@ -125,7 +128,14 @@ pub fn frame_link(
         .filter_map(|r| {
             by_key
                 .get(&(r.segment, r.device_ms))
-                .map(|l| scancraft_align::compose(&pose_of(l), &pose_of(r).inverse()))
+                .map(|l| {
+                    let old_pose = l
+                        .keyframe
+                        .and_then(|k| current.get(&k))
+                        .copied()
+                        .unwrap_or_else(|| pose_of(l));
+                    scancraft_align::compose(&old_pose, &pose_of(r).inverse())
+                })
         })
         .collect();
     link_of(&motions, centre, on_map)
@@ -747,6 +757,8 @@ pub struct RunInput {
     pub old: crate::project::PassSource,
     /// Its frame is not that of its live log (replaced or recovered without a link).
     pub unlinked: bool,
+    /// The poses the pass holds now, by keyframe id (a pass Check Pass moved; empty otherwise).
+    pub current_poses: HashMap<u64, Transform>,
 }
 
 /// Frames of a run, live or new.
@@ -889,6 +901,8 @@ impl TrackResult {
             marker_line_pieces: fresh.marker_line_pieces,
             table_cut: None,
             object_set: false,
+            // A run from the recording supersedes what Check Pass did to the frames.
+            pass_checked: None,
             // (Values a later version wrote: not in place of those of this run.)
             kept_config: old
                 .kept_config
@@ -920,6 +934,7 @@ pub fn run(input: RunInput, progress: &Progress) -> Result<TrackResult, String> 
         options,
         old,
         unlinked,
+        current_poses,
     } = input;
     let configs = session_configs(&log.record);
     // Sessions captured in modes that no single one can stand in for keep their own.
@@ -1014,7 +1029,7 @@ pub fn run(input: RunInput, progress: &Progress) -> Result<TrackResult, String> 
             report: LinkReport::default(),
         }
     } else {
-        frame_link(record, &log.rows, &kept, centre, on_map)
+        frame_link(record, &log.rows, &kept, centre, on_map, &current_poses)
     };
     let (mut pictures, mut markers) = (r.pictures, r.markers);
     let mut tracker = r.tracker;

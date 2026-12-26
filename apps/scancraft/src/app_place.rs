@@ -289,8 +289,8 @@ impl ScanCraftApp {
             Some("Apply or cancel the open tool first")
         } else if self.align_preview.is_some() || self.poses_preview.is_some() {
             Some("Accept or reject the proposed alignment first")
-        } else if self.track_again_waits() {
-            Some(super::TRACK_AGAIN_FIRST)
+        } else if let Some(why) = self.result_first() {
+            Some(why)
         } else {
             None
         }

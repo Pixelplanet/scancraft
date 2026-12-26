@@ -135,6 +135,12 @@ pub fn central(app: &mut ScanCraftApp, root: &mut egui::Ui) {
             // Old and new in two colours.
             frame.point_shading = PointShading::Vertex;
         }
+        // Check Pass's result stands in for its pass the same way.
+        let checked = app.check_pass_layers();
+        previewed.extend(checked.iter().map(|(id, _)| *id));
+        if checked.as_ref().is_some_and(|(_, layers)| layers.len() > 1) {
+            frame.point_shading = PointShading::Vertex;
+        }
         // Isolate Object or AI Segment preview shows points coloured by object / background label.
         let isolating = app.tool == Some(crate::model::Tool::IsolateObject) && app.object_picking.is_some();
         let ai_picking = app.tool == Some(crate::model::Tool::AiSegment) && app.ai_picking.is_some();
@@ -221,6 +227,9 @@ pub fn central(app: &mut ScanCraftApp, root: &mut egui::Ui) {
         }
         if !isolating && !ai_has_preview && !exclusive {
             for (generation, points) in tracked_again.into_iter().flat_map(|(_, layers)| layers) {
+                frame.points.push(PointLayer { generation, points, overlay: false });
+            }
+            for (generation, points) in checked.into_iter().flat_map(|(_, layers)| layers) {
                 frame.points.push(PointLayer { generation, points, overlay: false });
             }
             if let Some(a) = &app.align_preview {

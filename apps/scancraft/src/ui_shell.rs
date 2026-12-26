@@ -530,7 +530,7 @@ pub fn close_prompt(app: &mut ScanCraftApp, ctx: &egui::Context) {
     let (icon, title, message, primary, destructive, cancel) = match prompt {
         ClosePrompt::Tab => {
             let (message, save) = app.close_question();
-            let waits = app.track_again_waits();
+            let waits = app.result_waits();
             (
                 "save",
                 "Close Project",
@@ -542,7 +542,7 @@ pub fn close_prompt(app: &mut ScanCraftApp, ctx: &egui::Context) {
         }
         ClosePrompt::Quit => {
             let (message, save_all) = app.quit_question();
-            let waits = app.any_track_again_waits();
+            let waits = app.any_result_waits();
             (
                 warning,
                 "Quit ScanCraft",
@@ -571,7 +571,7 @@ pub fn close_prompt(app: &mut ScanCraftApp, ctx: &egui::Context) {
         (_, Some(kit::Choice::Cancel)) => app.close_prompt = None,
         (ClosePrompt::Tab, Some(kit::Choice::Primary)) => app.save_then_close(),
         (ClosePrompt::Tab, Some(kit::Choice::Destructive)) => {
-            if app.track_again_waits() {
+            if app.result_waits() {
                 app.discard_result_and_close_tab();
             } else {
                 app.close_active_tab();
@@ -581,7 +581,7 @@ pub fn close_prompt(app: &mut ScanCraftApp, ctx: &egui::Context) {
         (ClosePrompt::Quit, Some(kit::Choice::Destructive)) => {
             // `close_window` routes through the main loop's close-when-idle, which stops a
             // running capture through its normal stop before the window closes.
-            if app.any_track_again_waits() {
+            if app.any_result_waits() {
                 app.discard_results_and_quit();
             } else {
                 app.quit_without_saving();

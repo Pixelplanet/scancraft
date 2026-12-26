@@ -26,6 +26,7 @@ mod cli;
 mod dev;
 mod distance_histogram;
 mod file_picker;
+mod check_pass;
 mod imports;
 mod isolation;
 mod live_ai;
@@ -52,6 +53,7 @@ mod storage;
 mod stream_status;
 mod track_again;
 mod ui_ai;
+mod ui_check_pass;
 mod ui_dock;
 mod ui_history;
 mod ui_marker_maps;
@@ -303,8 +305,8 @@ impl ScanCraft {
     /// The app's state as Windows' session messages need it.
     fn session_state(&self) -> session_close::AppState {
         session_close::AppState {
-            // A waiting Track Again result is unsaved work too: a session end holds for it.
-            dirty: self.app.any_dirty() || self.app.any_track_again_waits(),
+            // A waiting result is unsaved work too: a session end holds for it.
+            dirty: self.app.any_dirty() || self.app.any_result_waits(),
             capture: self.app.capture != Capture::Idle,
             streaming: self.app.previewing || self.app.preview_starting || self.app.stops.running(),
             busy: self.app.busy.is_some(),
@@ -321,7 +323,7 @@ impl ScanCraft {
         if self.app.quit_confirmed {
             return true;
         }
-        let action = close_action(self.app.any_dirty() || self.app.any_track_again_waits(), self.app.capture, !from_window);
+        let action = close_action(self.app.any_dirty() || self.app.any_result_waits(), self.app.capture, !from_window);
         if from_window && action != CloseAction::Close {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
         }

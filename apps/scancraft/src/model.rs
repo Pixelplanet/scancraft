@@ -316,6 +316,8 @@ pub struct KeyframeInfo {
     /// Also a keyframe (re-location, seed views). A pose-led (laser-line) pass stores every fused
     /// frame so a rebuild keeps its points, but the browser lists the keyframes only.
     pub keyframe: bool,
+    /// The frame carries the free space it saw through (what the pass check needs).
+    pub view: bool,
 }
 
 impl KeyframeInfo {
@@ -328,6 +330,7 @@ impl KeyframeInfo {
             points: k.point_count(),
             discarded: k.discarded,
             keyframe: k.is_keyframe(),
+            view: k.has_view(),
         }
     }
 
@@ -956,6 +959,8 @@ pub enum JobResult {
     Imported(Box<crate::imports::ImportedScan>),
     /// Track Again: a recorded pass computed again, to compare before anything changes.
     TrackedAgain(crate::app::TrackAgainDone),
+    /// Check Pass: a pass's stored frames checked, to compare before anything changes.
+    CheckedPass(crate::app::CheckPassDone),
     /// The passes of another project (ids still those of that project).
     AddedProject { name: String, passes: Vec<crate::project::LoadedPass> },
 }

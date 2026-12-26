@@ -77,6 +77,10 @@
 //!   `trackreject`, `leftovers` (asks at once about what a crash left, which a scripted run does not
 //!   do at start), `recover` (the Recover of the question at start about recordings a crash left, or
 //!   of the message about an opened project's unsaved passes; `trackcancel` ends it).
+//!   Check Pass (`app_check_pass.rs`): `checkpass[:<pass id>]` (opens the card; without an id on the
+//!   last pass), `checkrun` (its Check Pass button; `checkcancel`, `wait` and `shot` run meanwhile,
+//!   other steps wait for the result), `checkcancel`, `checkview:<new|before|both>`, `usecheck`
+//!   (Use the Result), `checkreject`.
 
 use std::collections::VecDeque;
 use std::path::Path;
@@ -864,6 +868,20 @@ impl Script {
             "trackreplace" => app.replace_with_tracked(),
             "trackkeep" => app.keep_both_tracked(),
             "trackreject" => app.reject_tracked(),
+            "checkpass" => {
+                if let Some(id) = arg.parse().ok().or_else(|| app.passes.last().map(|p| p.id)) {
+                    app.open_check_pass(id);
+                }
+            }
+            "checkrun" => app.run_check_pass(),
+            "checkcancel" => app.cancel_check_pass(),
+            "checkview" => app.set_check_view(match arg {
+                "before" => crate::app::CheckView::Before,
+                "both" => crate::app::CheckView::Both,
+                _ => crate::app::CheckView::New,
+            }),
+            "usecheck" => app.use_check_result(),
+            "checkreject" => app.reject_check(),
             "leftovers" => app.check_leftovers(),
             "recover" => {
                 if app.orphan_captures.is_empty() {
@@ -1018,10 +1036,13 @@ fn setup_tile(app: &mut ScanCraftApp, fix: bool, field: &str, name: &str) -> Res
 
 /// Whether the next script step must wait: input pending, a job, a proposal, a capture (only
 /// `wait` / `shot` / `stop` / `drag` / live mask actions and opening / closing the Scan Setup run then), or discovery / connect /
-/// preview start. While Track Again or a recovery runs, `trackcancel`, `wait` and `shot` go on.
+/// preview start. While Track Again, a recovery or a Check Pass runs, its cancel, `wait` and
+/// `shot` go on.
 fn step_gate_holds(app: &mut ScanCraftApp, input_pending: bool, capturing: bool, next: &str) -> bool {
     input_pending
-        || (app.busy.is_some() && !(app.track_again_run().is_some() && matches!(next, "trackcancel" | "wait" | "shot")))
+        || (app.busy.is_some()
+            && !((app.track_again_run().is_some() && matches!(next, "trackcancel" | "wait" | "shot"))
+                || (app.check_pass_run().is_some() && matches!(next, "checkcancel" | "wait" | "shot"))))
         || app.proposal_pending()
         || app.device_op_pending()
         || (next == "shotdistance" && (!(app.previewing || capturing) || !app.distance_histogram.as_ref().is_some_and(|h| h.has_samples())))

@@ -467,6 +467,9 @@ pub struct PassMeta {
     /// Track Again made this pass's surface from its recording. Saved as the optional pass field
     /// `tracked_again`.
     pub tracked_again: Option<crate::track_again::TrackedAgain>,
+    /// Check Pass moved this pass's frames (and set some aside). Saved as the optional pass field
+    /// `checked_pass`; older versions ignore it and projects without it open as before.
+    pub pass_checked: Option<crate::check_pass::CheckedPass>,
     /// Parts of the saved pass that could not be read when the project was opened: a save keeps
     /// their files and entries (`crate::app::unread`).
     pub unread: Vec<UnreadPart>,
@@ -518,6 +521,7 @@ impl PassMeta {
             dense_marker_fusion: scancraft_pipeline::marker_depth_defaults(&scan_config, None).1.is_some(),
             marker_line_pieces: scancraft_pipeline::marker_line_pieces_default(&scan_config),
             tracked_again: None,
+            pass_checked: None,
             unread: Vec::new(),
             kept_config: Vec::new(),
             scan_config,
@@ -1361,6 +1365,7 @@ fn write_project(dir: &Path, project: &StoredProject, previous: Option<&Path>, u
                 other.insert(MARKER_LINE_PIECES_FIELD.to_string(), p.meta.marker_line_pieces.into());
                 other.insert(TRACK_BASIS_FIELD.to_string(), p.meta.track_basis.and_then(track_basis_name).into());
                 other.insert(TRACKED_AGAIN_FIELD.to_string(), p.meta.tracked_again.as_ref().and_then(|t| serde_json::to_value(t).ok()).unwrap_or_default());
+                other.insert(CHECKED_FIELD.to_string(), p.meta.pass_checked.as_ref().and_then(|t| serde_json::to_value(t).ok()).unwrap_or_default());
                 other
             },
         })
@@ -1621,6 +1626,7 @@ pub fn load_readable(path: &Path) -> Result<(StoredProject, Unread), String> {
                 dense_marker_fusion: record.other.get(DENSE_MARKER_FUSION_FIELD).and_then(|v| v.as_bool()).unwrap_or(false),
                 marker_line_pieces: record.other.get(MARKER_LINE_PIECES_FIELD).and_then(|v| v.as_bool()).unwrap_or(false),
                 tracked_again: record.other.get(TRACKED_AGAIN_FIELD).and_then(|v| serde_json::from_value(v.clone()).ok()),
+                pass_checked: record.other.get(CHECKED_FIELD).and_then(|v| serde_json::from_value(v.clone()).ok()),
                 object_set: record.other.get(OBJECT_SET_FIELD).and_then(|v| v.as_bool()).unwrap_or(false)
                     && match edit.as_deref() {
                         Some(e) => record.other.get(OBJECT_SET_SURFACE_FIELD).and_then(|v| v.as_str()) == Some(surface_fingerprint(e).as_str()),
@@ -1751,6 +1757,10 @@ pub const TRACK_BASIS_FIELD: &str = "track_basis";
 /// The pass field that says Track Again made the pass's surface from its recording
 /// ([`PassMeta::tracked_again`]), or `null`.
 pub const TRACKED_AGAIN_FIELD: &str = "tracked_again";
+
+/// The pass field that holds what Check Pass did to the pass's frames
+/// ([`PassMeta::pass_checked`]), or `null`.
+pub const CHECKED_FIELD: &str = "checked_pass";
 
 fn track_basis_name(basis: scancraft_io::live_mask::TrackBasis) -> Option<&'static str> {
     use scancraft_io::live_mask::TrackBasis;

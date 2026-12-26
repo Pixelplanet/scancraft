@@ -6,6 +6,7 @@ use glam::Vec3;
 use scancraft_core::Transform;
 
 use super::tests::*;
+use super::track_again_ops::TRACK_AGAIN_FIRST;
 use super::*;
 use crate::replay::{ReplayFrames, ReplayTuning};
 use crate::track_again::{self as again, Counts, Link, Options, Progress, RunInput};
@@ -66,7 +67,7 @@ fn moved(rows: &[TrackRow], t: &Transform, error: impl Fn(usize) -> Transform) -
 }
 
 fn link(old: &[TrackRow], new: &[TrackRow], on_map: bool) -> Link {
-    again::frame_link(&CaptureRecord::default(), old, new, Vec3::ZERO, on_map)
+    again::frame_link(&CaptureRecord::default(), old, new, Vec3::ZERO, on_map, &std::collections::HashMap::new())
 }
 
 fn differ(a: &Transform, b: &Transform) -> (f32, f32) {
@@ -179,7 +180,7 @@ fn track_again_link_leaves_out_the_frames_before_the_auto_switch() {
             Transform::default()
         }
     });
-    let Link::Held { t: got, report } = again::frame_link(&record, &old, &new, Vec3::ZERO, false)
+    let Link::Held { t: got, report } = again::frame_link(&record, &old, &new, Vec3::ZERO, false, &std::collections::HashMap::new())
     else {
         panic!("no link")
     };
@@ -472,7 +473,7 @@ fn link_measured(name: &str, i: RunInput) -> (again::TrackResult, f32, f32) {
     )
     .unwrap();
     let centre = old.iter().fold(Vec3::ZERO, |a, p| a + *p) / old.len() as f32;
-    let floor = match again::frame_link(&log.record, &log.rows, &logged.rows, centre, false) {
+    let floor = match again::frame_link(&log.record, &log.rows, &logged.rows, centre, false, &std::collections::HashMap::new()) {
         Link::Held { t, .. } => without(
             &old,
             &positions(&logged.tracker.fused_points())
@@ -3507,7 +3508,7 @@ fn track_again_recovers_the_real_recordings() {
         .iter()
         .fold(Vec3::ZERO, |a, p| a + Vec3::from(p.position))
         / points.len().max(1) as f32;
-    let floor = again::frame_link(&log.record, &log.rows, &logged.rows, centre, false);
+    let floor = again::frame_link(&log.record, &log.rows, &logged.rows, centre, false, &std::collections::HashMap::new());
     let t = floor
         .transform()
         .expect("the logged frames replay to the live poses");
