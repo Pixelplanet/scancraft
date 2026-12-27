@@ -458,3 +458,167 @@ exit codes read from the logs:
   behaviour is covered by the check list above.)
 - The two faults of the verification round were found by the app suite itself: first full run
   `1011 passed; 2 failed` (exit 101), after the fixes `1013 passed; 0 failed` (exit 0).
+
+## Second review: five findings fixed (run 5)
+
+The second independent review (range `df6e63fb..5508bacb`) found the eight run-4 faults fixed and
+the branch ready for a test build, with five smaller points. They were fixed in the brief's order
+A, B, D, C, E, then the accompanying items (two texts, an unused `mut`, the one condition without
+a failing test). Commits: A `41685f2b`, B `90605245`, D `8f6d01b5`, C `72cee927`, E `10194b7e`,
+F (texts/mut/staged_gone) `db9052c7`.
+
+### A — a failed save whose record is kept keeps the recordings it staged (medium)
+
+`app_project.rs`: the three write-error arms (bundle over an existing bundle, first bundle save,
+folder save) ran `staged_raw.remove_created()` / `remove_copies` on every error — including "the
+record of this save is kept", whose swap a later open may finish and whose finished project names
+those very files. The new helper `remove_staged_unless_record_kept` keeps them when a save record
+is still there (a save settles older records first, so a record found after a failed write is this
+save's own) and removes them only when no record survives (finding 6 of run 4).
+Test `a_a_failed_save_with_a_kept_record_keeps_its_staged_raw_recording` (cfg(unix), two-pass
+chmod-timing scenario: the swap fails on pass 2, the put-back fails too, the record is kept):
+failed on the unfixed code (the recording was removed, exit 101), passes with the fix.
+
+### B — the put-back leaves never-swapped files alone (low)
+
+`save.rs::goback_one` reported failure for files it never swapped (a held or foreign-written place
+of a file whose staged copy still exists), which kept the record and let a later open publish — or
+warn about — a save that was reported failed. Now: while the staged copy is still there and whole,
+the place was never replaced — an empty place falls through (a crash between the two renames must
+be restored), a present place is left alone and nothing is said about it; a place that cannot be
+looked at keeps the record (the safe side). Tests
+`b_goback_leaves_a_never_swapped_file_alone_even_when_its_place_cannot_be_read` (cfg(unix),
+chmod 000) and `b_goback_leaves_a_foreign_written_place_of_a_never_swapped_file_alone`: both
+failed pre-fix with the expected messages, pass post-fix.
+
+### D — the settle's sentences survive a failed save (low)
+
+What settling an earlier interrupted save did was dropped when the save then failed: only the
+save's own error reached the user, and the next open said nothing about the folder already set
+aside. Now every error after the settle carries its notices: in the library `save_set` wraps all
+post-settle error paths (`with_settled_notices`: the refusal, the project-file name, the path
+check, the save-folder creation, the run itself); in the app `with_recovery` covers both save
+arms' error returns (the copy steps, the raw staging, the write) and `recover_save`'s refusal.
+Tests: library `d_a_failed_save_carries_the_settle_notices` (failed pre-fix with only "No space
+left"); app `d_a_failed_save_says_what_the_settle_did` (folder arm) and
+`d_a_failed_bundle_save_says_what_the_settle_did` (bundle arm) — both failed on the pre-D code
+with exactly the review's message (the save error without the two-saves sentence), pass fixed.
+
+### C — Add Project accepts what Open accepts (low)
+
+`add_project` found the project root with `project_root` alone, so a folder whose project file is
+not in place (a crash between its two renames, an interrupted first save) was refused as holding
+no project while Open settles and reads the same folder; and a lock failure on a read-only
+filesystem (`ErrorKind::ReadOnlyFilesystem`, write-protected media) was refused because only
+`PermissionDenied` was handled. Now `add_project` uses `storage::OpenTarget::of` — the one way
+Open finds the root, no second way — and the new `lock_read_only` matches both error kinds and
+takes the read-only look. Tests: `c_add_project_settles_a_folder_whose_project_file_is_not_in_place`
+(two scenarios: a crash between the project file's renames; an interrupted first save) failed
+pre-fix with "holds no ScanCraft project (no .scancraft file)"; `c_a_read_only_filesystem_
+lock_failure_takes_the_read_only_look` (portable unit test of the error-kind mapping). The
+EROFS→`ReadOnlyFilesystem` mapping was verified on this machine with a standalone probe on a real
+read-only tmpfs mount (os error 30, for `File::create` and `OpenOptions::create_new` — what
+`LockFile::create` uses); an end-to-end add on a read-only mount was not run (a committed test
+cannot mount; the arm has the same shape as the f4 `PermissionDenied` arm, which is tested
+end-to-end).
+
+### E — saving large projects: hash while writing, re-read only on change (low, performance)
+
+The review measured record+hash+swap at 4.3 s (first save) and 10–13 s (over an existing one) on a
+3 GB project: staged and old files were each hashed twice (record, then swap), about 12 GB read.
+Now:
+
+- A staged file is hashed **as it is written**: `OutFile` carries a `Sha256` within a save (the
+  plain temporary-file arm does not), `AtomicFile::finish` passes the digest to
+  `register_written`, `Set.files` carries it, and `make_record` uses it — reading a staged file
+  back only for a record without one (the test-built records). `project_new_sha256` comes from the
+  recorded entry. Only the bytes that reached the file are hashed (partial writes, the test hook's
+  short writes, the final buffer flush in `finish` all go through `OutFile::write`).
+- The swap re-reads a place's old content **only when its stamp may have changed** since the
+  record: `stamp_proves_unchanged` = same length, exactly the same `mtime_ns`, and a sub-second
+  component. Whole-second stamps may come from a coarse file system (FAT rounds to 2 s, some
+  network drives to 1 s), where a same-length write inside one slot leaves the stamp unchanged —
+  there the safe side re-reads the content instead of skipping it.
+
+Measured on a synthetic 2.93 GiB project (15 files × 200 MiB, Xeon with SHA-NI, 4 cores, Linux
+overlay fs, release; temporary example `save_bench.rs`, not committed — method and command in the
+run's result file):
+
+| Round | Before (clean `5508bacb`) | After (two runs) |
+| --- | --- | --- |
+| first save, total | 8.27 s | 6.45–7.29 s |
+| first save, write phase | 4.42 s | 4.64–5.14 s (now includes the hashing) |
+| first save, record+hash+swap | 3.85 s | 1.80–2.15 s |
+| save over existing, total | 11.95 s | 10.51–11.88 s |
+| save over existing, write phase | 4.02 s | 5.33–5.42 s |
+| save over existing, record+hash+swap | 7.93 s | 5.19–6.47 s |
+
+What still reads, deliberately: the record reads every old file once (its hash is needed for any
+later put-back), and the swap still re-verifies every staged file (rule 3, pinned by f7b). The
+bench's second round also verified the written hashes end to end: 15 × 200 MiB staged files were
+re-hashed at the swap against the record's written digests and matched.
+
+Residual risk, said plainly: a deliberate `utimes` forgery, or a same-length write inside one time
+slot on a sub-second-but-coarse file system, is not noticed at the swap; the put-back's old-copy
+hash check then refuses loudly (record kept, folder set aside with the two-saves sentence) instead
+of losing data. Crash-recovery classification (`classify_dest`, `finish_files`) always re-hashes on
+a loose stamp match — unchanged. The foreign-write protection holds: f7a (a same-length foreign
+write between record and swap) still stops the swap, and the new tests pin both halves of the
+gate — `e_the_swap_rereads_a_place_only_when_its_stamp_may_have_changed` (cfg(unix): on a
+fine-timestamp file system a chmod-000 place with an exactly unchanged stamp does not stop the
+swap; this half failed on the unfixed code with the unreadable error; on a coarse file system the
+safe side re-reads and the held file stops it) and
+`e_a_place_whose_stamp_changed_is_reread_and_accepted_when_the_content_is_old`.
+
+### The accompanying items
+
+- The two texts that said an unfinished swap exists "only after a crash or a power loss"
+  (`fsutil.rs`, `save.rs` module docs, and the same sentence in `docs/architecture/ui-wording.md`)
+  now say: after a crash or a power loss, **or when a running save could not put its files back
+  either** — which is when a record is kept while the program runs.
+- The unused `mut self` removed from `SaveInput::write` (`app_project.rs`).
+- The `staged_gone &&` condition in `classify_dest` had no test that fails without it. Added
+  `staged_gone_a_place_is_new_only_when_the_staged_file_is_gone`: old and new project file
+  byte-identical, the project file never swapped (staged copy still present), one staged data file
+  lost, one file hand-swapped — the settle must put the save back (wholly old disk), not set the
+  folder aside. Switch-off proof: with `staged_gone &&` removed the identical project file
+  classifies as New, counts as committed, and the folder is set aside with the two-saves sentence
+  — the test fails (exit 101, message captured); with the condition restored it passes. The
+  condition stays.
+
+### Verification (run 5)
+
+All on the final code (`db9052c7` plus this report), `CARGO_INCREMENTAL=0`, `--release -j 4`,
+tests with `-- --skip discovery`, exit codes read from the logs:
+
+- scancraft-io (all targets): `test result: ok. 143 passed; 0 failed; 0 ignored`, exit 0
+  (run 4's 137 + the run-5 tests: B×2, D×1, E×2, staged_gone×1; the A/D/C app tests live in the
+  app suite).
+- scancraft-driver: `test result: ok. 71 passed; 0 failed`; scancraft-driver-revopoint:
+  `test result: ok. 213 passed; 0 failed; 3 ignored`; exit 0.
+- scancraft (app): `test result: ok. 1018 passed; 0 failed; 36 ignored`, exit 0 (+1 passed in the
+  second test binary) — run 4's 1013 + the five new app tests (A×1, D×2, C×2). This full run also
+  compiled the `mut self` removal and the E changes in the app's dependency tree.
+- Test-first / switch-off evidence (all exit 101 on the unfixed code, logs kept in the run's
+  result file): A `/tmp/r5-A-testfirst-genuine.log`, B `/tmp/r5-B-pre.log`, D library
+  `/tmp/r5-D-pre.log`, D app `/tmp/r5-prefix-D.log` (both arms, the review's exact message), C
+  `/tmp/r5-prefix-C.log` ("holds no ScanCraft project"), E `/tmp/r5-E-pre.log` (the no-reread
+  half), staged_gone switch-off `/tmp/r5-F-stagedgone-off.log` (set aside with the two-saves
+  sentence instead of put back).
+- E benchmark: method — temporary example `crates/scancraft-io/examples/save_bench.rs` (deleted
+  before committing; it timed `save_set` and the in-closure write phase on a synthetic project of
+  15 × 200 MiB files, `./target/release/examples/save_bench <dir> 200 15`, two rounds: first save
+  into an empty target, then over the existing one). Before: clean `5508bacb`. After: the E commit.
+  Numbers in the table above. Peak disk during round 1 ~6 GiB.
+
+### Windows (no Windows machine here)
+
+- Cross-check: `cargo check --target x86_64-pc-windows-gnu -j 4 -p scancraft-driver -p
+  scancraft-io -p scancraft --tests`, exit 0, no errors.
+- What must be checked on a real Windows machine (unchanged from run 4, plus the new paths):
+  errors 32/33 (sharing violations) and 5 (access denied) on the swap renames and the set-aside
+  rename — the retry loops cover them by reading; a lock failure on write-protected media now
+  takes the read-only look (`ReadOnlyFilesystem` — on Windows this is ERROR_WRITE_PROTECT,
+  untested here); the E stamp gate on NTFS (100 ns time stamps: a foreign write changes
+  `mtime_ns`, so f7a's protection holds; a whole-second stamp never skips the re-read); long paths
+  (`\\?\` form) untouched by this round.

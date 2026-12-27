@@ -1250,3 +1250,15 @@ points at), and an unreadable removal target was skipped silently while the save
 (now the save fails before the record, like a file's old content). `save.rs` 1535 → 1701,
 `app_project.rs` 4071 → 4201 lines; 15 new tests, each seen failing without its fix; io 137,
 driver 71 + revopoint 213, app 1013 passed, Windows cross-check exit 0. No Windows run, no scanner.
+- 2026-12-27 (agent pool, branch `agent/j-20261226-113236-2cf8`, run 5) — **The second review's five
+  findings fixed** (report `docs/reports/2026-12-26-save-memory.md`, section "Second review"): A — a
+  failed save whose record is kept keeps the staged/copied recordings the finished project needs;
+  B — the put-back leaves never-swapped files alone and says nothing about them; D — every error
+  after a settle carries its notices (library and both app save arms); C — Add Project finds the
+  root with `OpenTarget::of` like Open (a folder whose project file is not in place is settled, not
+  refused) and takes the read-only look on `ReadOnlyFilesystem` lock failures too; E — staged files
+  are hashed while written and the swap re-reads a place only when its stamp may have changed
+  (record+hash+swap on a 2.93 GiB synthetic project: 3.85 s → 1.8–2.2 s first save, 7.93 s →
+  5.2–6.5 s over existing). Also: the "only after a crash" texts corrected, an unused `mut self`
+  removed, and the `staged_gone &&` condition given its switch-off test. Commits `41685f2b`,
+  `90605245`, `8f6d01b5`, `72cee927`, `10194b7e`, `db9052c7`. No Windows run, no scanner.
