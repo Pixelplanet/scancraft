@@ -114,4 +114,91 @@ create offer as the window's own fields. The steps also run during a capture.
 - The scanner IP is stored per keystroke, so a half-typed address is kept; the Connect card
   validates it before use, as before.
 
+## After the review (2026-12-27, same branch, commits f7c99246, 0449f8bd, 81e045e0)
+
+An independent review of `ada6d73a..5d0f8549` found nine problems. All nine held in the code;
+all nine are fixed, each with a test that was seen failing with the fix switched off (mutation
+check on this branch). Numbers are the review's.
+
+1. **Default export format did nothing (high).** `apply_prefs_loaded` now applies the stored
+   default at start (`refresh_export_defaults`; the chosen flag is false at start);
+   `set_export_format_default` clears `export_format_chosen` so a changed default takes effect at
+   once even after an earlier export; `close_tool` clears the flag when an Export card closes, so
+   a per-export choice ends with its card; and the Export stage's dock calls
+   `refresh_export_defaults` like the card does, so the stage line and the suggested ribbon button
+   follow the default whenever no choice is active. The ribbon buttons keep their meaning: clicking
+   "STL" is still a choice of STL for that export. Test:
+   `the_export_default_format_applies_at_start_when_changed_and_after_a_card`.
+2. **Reset ignored "disabled while running" (high).** `SettingKey::reset` asks `setting_blocked`
+   first and refuses with the reason (nothing changes, nothing stored); the window's Reset button
+   is disabled with the reason while blocked. Resetting the marker map folder during a map capture
+   no longer replaces the library and drops the capture slot. Test:
+   `a_reset_is_refused_while_its_run_would_be_disturbed`.
+3. **A save could reset all other settings (medium).** `save_merging` rewritten: with no file at
+   the path, this instance's WHOLE settings are written (the old merge from an empty object wrote
+   only the fields just changed and dropped the rest, in the file and in memory); a damaged file —
+   including valid JSON with a wrong-typed field — is set aside first and the whole settings
+   written, the set-aside path returned so the app says so; an unreadable file (an I/O error that
+   is not "not found") refuses the save and writes nothing. Test:
+   `a_save_without_a_readable_disk_file_writes_the_whole_settings`.
+4. **Two instances still lost each other's changes (medium).** Object values changed on both
+   sides now merge field by field (`merge_object`, recursive), so two instances editing different
+   items of what a bundle holds keep both changes; and working-folder roots are reconciled
+   (`reconcile_work_roots`): a root the disk had goes into the past roots when this save moves the
+   root elsewhere, and when both instances changed the past-roots list their union is kept. Crash
+   recovery looks in every remembered root and nothing is saved into a past one, so remembering
+   one too many is safe and forgetting one is not. Tests:
+   `two_instances_editing_different_items_of_one_setting_keep_both`,
+   `a_root_another_instance_set_is_remembered_when_this_save_moves_it`.
+5. **Choosing the shown folder stored nothing (medium).** `apply_folder_path`: applying the folder
+   the field shows is a no-op only while it IS the stored setting; while the setting is unset the
+   shown folder is only the fallback (last save's folder, project's folder, Documents/ScanCraft),
+   and choosing or typing it on purpose now stores it, so a later save elsewhere cannot move it.
+   Test: `choosing_the_folder_already_shown_makes_it_the_setting`.
+6. **Choose… for the unpack folder skipped all checks (medium).** New
+   `PickPurpose::SettingsUnpackFolder`; the Settings window uses it and the answer goes through
+   `apply_folder_path` like a typed path (writable check, busy check, message, field sync). The
+   Save card's own "Unpack into / Browse…" still uses the old `WorkRoot` branch — pre-existing,
+   outside the Settings window, deliberately left as is. Test:
+   `a_chosen_unpack_folder_goes_through_the_same_checks_as_a_typed_one`.
+7. **Folder fields misled after typing (low).** Closing the window discards an uncommitted typed
+   text (`close_settings` / `open_settings` force-sync all fields), so a reopened window shows the
+   setting, not a stale typed path; Esc commits nothing; the focus-loss commit now requires a text
+   actually typed (Enter always commits), so clicking into a field and out again stores nothing.
+   The field's egui id is stable (`("settings_folder_field", i)`) so tests can give it the
+   keyboard. The old test never pressed Enter; the new one drives real key events. Tests:
+   `a_folder_field_commits_on_enter_and_esc_commits_nothing`,
+   `closing_the_window_discards_an_uncommitted_typed_folder`.
+8. **`--connect <ip>` stored an invalid address (low).** New `ScanCraftApp::connect_ip_arg`: only
+   a valid IPv4 address is kept and stored; an invalid one says the reason and leaves the stored
+   address as it was. Test: `a_connect_argument_that_is_not_an_ip_is_not_kept`.
+9. **"The Open dialog starts there" was false after a start (low).** `apply_prefs_loaded` now sets
+   the dialog's start folder (`settings.save_folder`) to `default_save_folder()` — the default
+   project folder, else the last save's folder, else Documents/ScanCraft. Test:
+   `the_open_dialog_starts_in_the_default_project_folder_after_a_start`.
+
+Also noted, not counted by the review: with the AI Models card open over Settings, Esc closes
+Settings behind it (the card draws on top); after adopting another instance's marker map folder
+the library is not reloaded until the next folder change; the layout test's "not cut" check only
+requires clip rects inside the window.
+
+The flow suite on this HEAD finishes 1100 passed / 3 failed / 41 ignored (app binary); the three
+failures are all in the check-pass / pass-frames family
+(`continued_pass_pictures_move_with_their_own_sessions_frames`,
+`checked_pass_survives_save_reopen_bundle_continue_and_track_again`,
+`results_do_not_outlive_a_change_of_their_passes_frames`), none in settings code, which this round
+never touches. They are pre-existing and load-dependent, not caused by these fixes:
+
+- the flow run at the base `5d0f8549`, before these fixes, failed three tests of the same family;
+- all three pass when run alone on this HEAD (25.3 s / 12.1 s / 2.6 s);
+- two identical `check_pass` group runs on this HEAD failed different pairs (run 1:
+  `continued_pass_pictures…` + `pictures_without_a_log…`; run 2: `continued_pass_pictures…` +
+  `round2_card_sentences…`), and each of those passes alone too.
+
+The mechanism: these tests drive the simulator with wall-clock frame timing and assert on stored
+keyframe counts and repair outcomes (`the second session stored frames: 2` where >= 6 is expected);
+on this 4-CPU sandbox the parallel test threads perturb the timing. The same suite passes whole on
+the owner's Windows PC (app 1011 passed, session log 2026-12-27). Left for their own investigation;
+no check-pass code was touched here.
+
 SETTINGS DONE: 10 settings in 4 sections, 14d7606f

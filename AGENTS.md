@@ -1460,3 +1460,14 @@ driver 71 + revopoint 213, app 1013 passed, Windows cross-check exit 0. No Windo
   or job are disabled with the reason. New `Prefs` fields and the merging save in `storage.rs`, window in
   `ui_settings.rs`, logic in `app_settings.rs`; `--auto` steps `settings[:section]`, `setting:<key>:<value>`,
   `settingreset:<key>`, `settingsclose`. Not yet clicked through in a real window.
+- 2026-12-27 (same branch, review fixes `f7c99246`..`81e045e0`) — **Settings window review, nine findings fixed**
+  (report `docs/reports/2026-12-27-settings-window.md` section "After the review"): the default export format now
+  applies at start and after a change (`refresh_export_defaults` in `apply_prefs_loaded`, the chosen flag cleared on
+  change and card close); Reset asks `setting_blocked` first (a reset during a map capture no longer drops the capture
+  slot); `save_merging` rewritten (no file or a damaged one writes the whole in-memory settings and says so, an
+  unreadable one refuses the save; object values merge field by field and working-folder roots are reconciled into the
+  past roots, so two instances keep both changes); choosing the folder already shown stores it; Choose… for the unpack
+  folder goes through `apply_folder_path` like typing; folder fields commit only on Enter or a real edit (Esc and window
+  close discard, stable egui field ids); `--connect` keeps only a valid IPv4; the Open dialog starts at the default
+  folder. Each fix has a test seen failing with the fix switched off. The three `check_pass*` colour-picture tests fail
+  intermittently under load, pre-existing at `5d0f8549` and unrelated (they pass alone).

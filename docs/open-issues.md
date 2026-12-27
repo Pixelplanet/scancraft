@@ -1764,6 +1764,15 @@ it differs from its default; changes apply and store at once. Report:
   capture).
 - Script steps for screenshots: `settings[:section]`, `settingsclose`, `setting:<key>:<value>`,
   `settingreset:<key>`.
+- Review 2026-12-27 (nine findings, all held and fixed in `f7c99246`..`81e045e0`; report section
+  "After the review"): the default export format applies at start, after a change and when a card
+  closes; Reset respects the running-state block (button disabled with the reason); a save never
+  drops settings (no file or a damaged one writes the whole settings and says so, an unreadable
+  one refuses); two instances keep both changes (field-level merge, working-folder roots
+  reconciled into the past roots); choosing the folder already shown stores it as the setting;
+  Choose… for the unpack folder goes through the same checks as typing; folder fields commit only
+  on Enter or a real edit (Esc and window close discard); `--connect` keeps only a valid IP; the
+  Open dialog starts at the default folder after a start.
 - Open: not clicked through in a real window on the owner's PC yet (layout verified by
   measured-rect tests at 1280x720 and 1920x1080); a reset that meets a newer value another
   instance wrote meanwhile keeps that newer value.
