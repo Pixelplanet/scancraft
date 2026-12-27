@@ -12,9 +12,13 @@
 //! separately), wrong share and worst error before and after, and of the variant's wrong frames
 //! how many the check found (repaired or set aside). Known-good frames are classified by
 //! construction (variant and gap side), never by the score threshold, which calls a 5 mm shift
-//! right. GOOD-CHANGED marks any change to a known-good frame, in every variant. At the end, per
-//! fault variant, how many cases were found, and in how many good cases every known-good frame
-//! was preserved. Env `SUMMARY=1` prints each report's summary and groups, `TRACE=1` the check's trace.
+//! right. Errors are measured under the best rigid fit of the kept poses onto the truth, before
+//! and after: no side is the fixed reference, so moving either side of a wrong pass counts as
+//! repairing it. GOOD-CHANGED marks a change to a known-good frame of a `good` case (a fault
+//! variant may move either side). At the end, per fault variant, how many cases were found, and
+//! in how many good cases every known-good frame was preserved. Env `SUMMARY=1` prints each
+//! report's summary and groups, `TRACE=1` the check's trace.
+//! `--drift yes` runs the drift scenes (below `run_drift`).
 //! `--pairs yes` prints, for one good gap case per part, what right pairs look like at each view
 //! difference (turn between the views): fit quality and share seen through, across the gap and
 //! within one side, binned by turn.
@@ -91,20 +95,14 @@ fn fault(variant: &str, gap_end: usize, i: usize) -> Option<Pose> {
     }
 }
 
-/// The best rigid fit over the frames before the gap (always right in these variants, as in the
-/// app's test). It is computed once from the original frames, so setting an anchor frame aside
-/// cannot change the ruler used for the before and after scores.
-fn anchor_fit(
+/// Each frame's error against the truth under the best rigid fit of the `fit_over` frames' poses
+/// onto the truth: no side is the fixed reference. (degrees, mm at four marks), for every frame.
+fn best_fit_errors(
     frames: &[KeyframeData],
     truth: &[Pose],
     fit_over: &[usize],
-) -> scancraft_core::Transform {
-    let marks = [
-        glam::Vec3::ZERO,
-        glam::Vec3::X * 300.0,
-        glam::Vec3::Y * 300.0,
-        glam::Vec3::Z * 300.0,
-    ];
+) -> Vec<(f64, f64)> {
+    let marks = marks();
     let mut pairs = Vec::new();
     for &i in fit_over {
         let got = frames[i].pose;
@@ -113,26 +111,12 @@ fn anchor_fit(
             pairs.push((got.transform_point3(m), want.transform_point3(m)));
         }
     }
-    scancraft_align::fit_pairs(&pairs)
+    let fit = scancraft_align::fit_pairs(&pairs)
         .expect("enough pairs to fit")
-        .transform
-}
-
-/// Each frame's error against the truth with the fixed anchor fit: (degrees, mm at four marks).
-fn errors_with_fit(
-    frames: &[KeyframeData],
-    truth: &[Pose],
-    fit: &scancraft_core::Transform,
-) -> Vec<(f64, f64)> {
-    let marks = [
-        glam::Vec3::ZERO,
-        glam::Vec3::X * 300.0,
-        glam::Vec3::Y * 300.0,
-        glam::Vec3::Z * 300.0,
-    ];
+        .transform;
     (0..frames.len())
         .map(|i| {
-            let got = scancraft_align::compose(fit, &frames[i].pose);
+            let got = scancraft_align::compose(&fit, &frames[i].pose);
             let want = truth[i].to_transform();
             let deg =
                 scancraft_align::rotation_angle(got.rotation, want.rotation).to_degrees() as f64;
@@ -161,13 +145,14 @@ fn repaired(before: (f64, f64), after: (f64, f64), discarded: bool) -> bool {
 }
 
 fn main() {
-    let (mut parts_arg, mut seed, mut frames_n, mut pairs, mut out, mut only) = (
+    let (mut parts_arg, mut seed, mut frames_n, mut pairs, mut out, mut only, mut drift) = (
         "bracket,block,brick".to_string(),
         1u64,
         FRAMES,
         false,
         None,
         String::new(),
+        false,
     );
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
@@ -179,8 +164,13 @@ fn main() {
             "--pairs" => pairs = v == "yes",
             "--out" => out = Some(v),
             "--only" => only = v,
+            "--drift" => drift = v == "yes",
             _ => panic!("unknown option {a}"),
         }
+    }
+    if drift {
+        run_drift(&parts_arg, seed);
+        return;
     }
     let mut results = Vec::new();
     let mut found: HashMap<String, (usize, usize)> = HashMap::new();
@@ -208,9 +198,8 @@ fn main() {
         for len in GAPS {
             for place in PLACES {
                 let gap = gap_of(frames_n, len, place);
-                // The ruler is fixed on the frames before the gap, always right in these variants.
                 // A small `--frames` with a long gap at the first place can start the gap at frame
-                // 0, leaving no right frame to fix it on: the case cannot be scored.
+                // 0, leaving no frame before it: the case cannot be scored against a before side.
                 if gap.start == 0 {
                     continue;
                 }
@@ -257,10 +246,9 @@ fn main() {
                     } else {
                         kept_idx.iter().copied().filter(|&i| i < gap.end).collect()
                     };
-                    // Fix the ruler before the check: a result may discard an anchor frame.
-                    let before_gap: Vec<usize> = (0..gap.start).collect();
-                    let anchor = anchor_fit(&frames, &truth, &before_gap);
-                    let eb = errors_with_fit(&frames, &truth, &anchor);
+                    // No fixed reference: the errors are measured under the best rigid fit of the
+                    // kept poses onto the truth, before and after the check.
+                    let eb = best_fit_errors(&frames, &truth, &kept_idx);
                     let start = std::time::Instant::now();
                     let mut trace = Trace::default();
                     trace.live = std::env::var_os("TRACE").is_some();
@@ -273,7 +261,12 @@ fn main() {
                     .expect("not cancelled");
                     let seconds = start.elapsed().as_secs_f64();
                     let after = report.apply(&frames);
-                    let ea = errors_with_fit(&after, &truth, &anchor);
+                    let kept_after: Vec<usize> = kept_idx
+                        .iter()
+                        .copied()
+                        .filter(|&i| !report.set_aside[i])
+                        .collect();
+                    let ea = best_fit_errors(&after, &truth, &kept_after);
                     let wrong_share = |e: &Vec<(f64, f64)>| {
                         kept_idx.iter().filter(|&&i| !is_right(e[i])).count() as f64
                             / kept_idx.len().max(1) as f64
@@ -407,7 +400,7 @@ fn main() {
                         } else {
                             "missed"
                         },
-                        if good_changed {
+                        if good_changed && variant == "good" {
                             " GOOD-CHANGED"
                         } else {
                             ""
@@ -573,5 +566,163 @@ fn print_pairs(
             med(wt),
             p80(wt),
         );
+    }
+}
+
+/// A small deterministic RNG (xorshift64) for the random gap places of the drift scenes.
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.0 = x;
+        x
+    }
+
+    fn below(&mut self, n: u64) -> u64 {
+        self.next() % n.max(1)
+    }
+}
+
+/// The marks a pose is scored on (the part is about 300 mm across).
+fn marks() -> [glam::Vec3; 4] {
+    [
+        glam::Vec3::ZERO,
+        glam::Vec3::X * 300.0,
+        glam::Vec3::Y * 300.0,
+        glam::Vec3::Z * 300.0,
+    ]
+}
+
+/// Passes that drift and have many small gaps, as real hand-held and turntable passes do:
+/// 300 to 1000 frames, the stored poses drifting smoothly by 5 to 15 degrees over the pass, 5 to
+/// 15 gaps of 3 to 12 frames (the usual step is one frame) at random places, and one pass with a
+/// jump of 10 degrees in the middle. The truth is the smooth orbit; the check must repair the
+/// drift with its links across the gaps and set nothing aside.
+///
+/// One line per scene: kept frames, seconds, frames set aside, the share of kept frames right and
+/// wrong after the check (best rigid fit onto the truth, 1 degree and 5 mm), the worst error
+/// before and after, moved and not checked. Env `SUMMARY=1` prints each report's summary.
+fn run_drift(parts_arg: &str, seed: u64) {
+    // (frames, drift degrees over the pass, gaps, extra jump degrees from the middle on)
+    let family: [(usize, f64, usize, f64); 9] = [
+        (300, 5.0, 5, 0.0),
+        (300, 15.0, 5, 0.0),
+        (300, 15.0, 15, 0.0),
+        (600, 10.0, 10, 0.0),
+        (1000, 5.0, 15, 0.0),
+        (1000, 15.0, 5, 0.0),
+        (1000, 15.0, 15, 0.0),
+        (600, 10.0, 10, 10.0),
+        (600, 0.0, 10, 10.0),
+    ];
+    for part in parts_arg.split(',') {
+        let shape = shape(part);
+        let scene = move |q: DVec3| shape.sdf(q);
+        let mut pictures: HashMap<usize, KeyframeData> = HashMap::new();
+        let picture = |pictures: &mut HashMap<usize, KeyframeData>, k: usize| {
+            pictures
+                .entry(k)
+                .or_insert_with(|| {
+                    let mut d = parts::depth(&scene, &ring(k), Camera::FULL);
+                    noise::noisy_depth(&mut d, noise::seed_for(seed, part), k as u64);
+                    store(k as u64, &d, &ring(k), 4)
+                })
+                .clone()
+        };
+        for (n, drift_deg, gaps, jump_deg) in family {
+            let label = format!(
+                "{part} n {n} drift {drift_deg} gaps {gaps} jump {jump_deg}"
+            );
+            let truth: Vec<Pose> = (0..n).map(ring).collect();
+            // G gaps of 3 to 12 frames, one in each of g+1 equal segments, at a random place.
+            let mut rng = Rng(seed ^ (n as u64) << 32 ^ (drift_deg as u64) << 16 ^ gaps as u64);
+            let mut discarded = vec![false; n];
+            for g in 0..gaps {
+                let seg = n / (gaps + 1);
+                let lo = g * seg + 1;
+                let hi = ((g + 1) * seg).min(n.saturating_sub(13)).max(lo + 12);
+                let len = 3 + rng.below(10) as usize;
+                let start = lo + rng.below((hi - lo).max(1) as u64) as usize;
+                for i in start..(start + len).min(n) {
+                    discarded[i] = true;
+                }
+            }
+            let frames: Vec<KeyframeData> = (0..n)
+                .map(|i| {
+                    let mut f = picture(&mut pictures, i);
+                    f.id = i as u64;
+                    f.discarded = discarded[i];
+                    let angle = drift_deg * i as f64 / (n - 1) as f64
+                        + if jump_deg > 0.0 && i >= n / 2 { jump_deg } else { 0.0 };
+                    if angle != 0.0 {
+                        put(&mut f, &motion(CENTRE, angle, DVec3::ZERO).then(&truth[i]));
+                    }
+                    f
+                })
+                .collect();
+            let kept_idx: Vec<usize> = (0..n).filter(|&i| !frames[i].discarded).collect();
+            let before = best_fit_errors(&frames, &truth, &kept_idx);
+            let wrong_before = kept_idx.iter().filter(|&&i| !is_right(before[i])).count();
+            let worst_before = kept_idx.iter().fold((0.0f64, 0.0f64), |w, &i| {
+                (w.0.max(before[i].0), w.1.max(before[i].1))
+            });
+            let stored = parts::stored(&frames);
+            let started = std::time::Instant::now();
+            let report = refine_pass_traced(&stored, &Settings::default(), &AtomicBool::new(false), &mut Trace::default())
+                .expect("not cancelled");
+            let seconds = started.elapsed().as_secs_f64();
+            let after_frames = report.apply(&frames);
+            let aside = report.set_aside.iter().filter(|a| **a).count();
+            let kept_after: Vec<usize> = kept_idx
+                .iter()
+                .copied()
+                .filter(|&i| !report.set_aside[i])
+                .collect();
+            let after = best_fit_errors(&after_frames, &truth, &kept_after);
+            let wrong_after = kept_after.iter().filter(|&&i| !is_right(after[i])).count();
+            let worst_after = kept_after.iter().fold((0.0f64, 0.0f64), |w, &i| {
+                (w.0.max(after[i].0), w.1.max(after[i].1))
+            });
+            let open = report
+                .groups
+                .iter()
+                .filter(|g| matches!(g.verdict, Verdict::NotChecked(_)))
+                .map(|g| g.frames.len())
+                .sum::<usize>();
+            println!(
+                "{label:<42} n {:4} {:5.1} s aside {:3} wrong {:5.1} > {:5.1} % worst {:5.2}/{:5.1} > {:5.2}/{:5.1} moved {:3} open {:3}  {}",
+                kept_idx.len(),
+                seconds,
+                aside,
+                100.0 * wrong_before as f64 / kept_idx.len().max(1) as f64,
+                100.0 * wrong_after as f64 / kept_after.len().max(1) as f64,
+                worst_before.0,
+                worst_before.1,
+                worst_after.0,
+                worst_after.1,
+                report.moved_frames,
+                open,
+                match &report.decision {
+                    Decision::Unchanged(why) => format!("unchanged: {why}"),
+                    Decision::Changed => "changed".to_string(),
+                },
+            );
+            if std::env::var_os("SUMMARY").is_some() {
+                println!("    summary: {}", report.summary());
+                for g in &report.groups {
+                    println!(
+                        "    group {:4} frames {}..{} {:?}",
+                        g.frames.len(),
+                        g.frames[0],
+                        g.frames[g.frames.len() - 1],
+                        g.verdict
+                    );
+                }
+            }
+        }
     }
 }
