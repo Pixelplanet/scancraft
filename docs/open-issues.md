@@ -1988,21 +1988,22 @@ branch. Confirmed on the owner's desk recording (2026-12-27), cut in two and rep
 0 of 479 pictures placed after the cut, with Color and with Feature, although the scan goes on at the same spot. Numbers:
 `docs/reports/2026-12-27-cross-lines-feature.md` "After the review" (F3) and section 5 item 5.
 
-### 4.26 AI Object: easier to reach and use (owner, 2026-12-27) — Clean and Scan built, window and real models not tried
+### 4.26 AI Object: easier to reach and use (owner, 2026-12-27) — built, tried with the real models and the simulator, real scan open
 
 The owner's wish: "better integration of the AI object segmentation … more userfriendly to reach and use". Built on
-`agent/ai-easy`: one name and icon on both stages, one click in Clean instead of three steps (lost pictures have no
+`agent/ai-easy`: one name and icon on both stages, one box round the object in Clean instead of three steps (lost pictures have no
 vote, everything that goes is red and counted, every way out stops the run), the engine's figures in a closed Details
-fold. On Scan: Capture Everything / Only the Object in Scan Setup and in the card, a large colour picture to click the
+fold. On Scan: Capture Everything / Only the Object in Scan Setup and in the card, a large colour picture to mark the
 object in, one state behind every message, what was left out and why after Stop, the object forgotten with the scanner
 and the project. Report: [2026-12-27-ai-object-easy](reports/2026-12-27-ai-object-easy.md). Names and texts:
 `docs/architecture/ui-wording.md` (AI Object, Picture, AI models, Details, Capture, Choose the Object).
 
 Open:
 
-- **Try it in the window with the real models and the scanner** (all tests use stand-ins and the simulator): the look
-  of the large picture and of the Capture row, whether the live preview keeps up with the larger picture (also over
-  Wi-Fi), and the message for a computer without a suitable graphics card.
+- **Try it with the scanner**: whether the live preview keeps up with the larger picture (also over Wi-Fi), how much of a
+  neighbour comes along while the mask is late, and the message for a computer without a suitable graphics card.
+- **"Not the Object" while scanning** names the object by one point of what was found, so it may shrink to a part; Clean
+  uses the box of what was found.
 - Clean's 3D view while the tool is open (only its pass shown) has no test of its own.
 
 Decided for later, not in this round:

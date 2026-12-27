@@ -22503,7 +22503,7 @@ pub(crate) mod tests {
         }
         let text = texts.join(" | ");
         assert!(text.contains("Install AI Models…"), "the card offers the install: {text}");
-        assert!(text.contains("the object you click in a colour picture"), "and says what the models are for: {text}");
+        assert!(text.contains("the object you mark in a colour picture"), "and says what the models are for: {text}");
         assert!(text.contains("about 600 MB"), "and what it costs to download: {text}");
         let update = out.platform_output.accesskit_update.expect("AccessKit is on");
         let bounds = update
@@ -22528,7 +22528,7 @@ pub(crate) mod tests {
         scancraft_ui::fonts::install(&ctx);
         let text = live_ai_texts(&mut app, &ctx);
         assert!(text.contains("Install AI Models…"), "the section offers the install without a click: {text}");
-        assert!(text.contains("the object you click in a colour picture"), "and says what the models are for: {text}");
+        assert!(text.contains("the object you mark in a colour picture"), "and says what the models are for: {text}");
     }
 
     fn live_ai_texts(app: &mut ScanCraftApp, ctx: &egui::Context) -> String {

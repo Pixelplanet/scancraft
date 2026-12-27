@@ -1852,13 +1852,15 @@ pub fn build_live_inset_overlay(
 }
 
 /// The click, Shift/right click or drag on the colour view as an action. `rect` is where the
-/// image is drawn; `shift` / `secondary` mark an exclusion; a drag of at least 8 points is a box.
+/// image is drawn; `shift` / `secondary` mark an exclusion; a drag of at least
+/// 16 points that is no thin line is a box (a click that slipped is not).
 pub fn action_from_gesture(rect: eframe::egui::Rect, start: eframe::egui::Pos2, end: eframe::egui::Pos2, shift: bool, secondary: bool) -> Option<LiveAction> {
     if !rect.contains(start) {
         return None;
     }
     let n = |p: eframe::egui::Pos2| ((p.x - rect.min.x) / rect.width().max(1.0), (p.y - rect.min.y) / rect.height().max(1.0));
-    if (end - start).length() >= 8.0 && !shift && !secondary {
+    let d = (end - start).abs();
+    if d.length() >= 16.0 && d.min_elem() >= 6.0 && !shift && !secondary {
         let (nx0, ny0) = n(start);
         let (nx1, ny1) = n(end);
         return Some(LiveAction::Box { nx0, ny0, nx1, ny1 }.clamped());
@@ -2026,6 +2028,9 @@ mod tests {
         }
         // A wobble under 8 points is still a click; a gesture that starts off the image is nothing.
         assert!(matches!(c(action_from_gesture(rect, pos2(200.0, 150.0), pos2(203.0, 152.0), false, false)), LiveAction::Include { .. }));
+        for slip in [pos2(209.0, 157.0), pos2(240.0, 153.0)] {
+            assert!(matches!(c(action_from_gesture(rect, pos2(200.0, 150.0), slip, false, false)), LiveAction::Include { .. }), "a click that slipped");
+        }
         assert!(action_from_gesture(rect, pos2(50.0, 150.0), pos2(200.0, 150.0), false, false).is_none());
     }
 

@@ -98,21 +98,31 @@ camouflage pattern, 195 colour pictures, 1,878,598 points.
   names what it takes back. After clicks alone that keep less than one point in 50, the card says "Very little is kept:
   if this is only a part of the object, drag a box round the whole object".
 - **The same pass with one box:** 456,312 points kept (456,529 in a second run), found in 195 of 195 pictures; what is
-  left is the controller, with a few loose specks beside it. PASS2
+  left is the controller, with a few loose specks beside it. The
+  other pass, the black underside with 261 pictures: 422,950 of 1,692,705 points, found in 253 pictures, a few loose
+  points left. Checking all pictures takes about a minute on this laptop.
+- **Scan, with the simulator and the real models:** a box round the vase during the live preview, Start, only the vase is
+  captured (17,077 points in 64 frames, one frame left out at the start). A strip of the block standing behind the vase
+  came along where the mask was a few frames old; the laptop was building at the same time.
+- **A second reader of the code** found that a click made earlier in another picture went on counting after a box was
+  drawn, that marks without effect stayed drawn, and that a click that slipped became a tiny box. Fixed: a box voids
+  earlier clicks in pictures without a box. The first click in a picture the object was only followed into takes the box
+  of what was found there along, instead of one point of it. The test for it found one more: a click that found nothing in a
+  picture with a voided click left no result at all.
 - **Found on the way and fixed:** the box began where the pointer was when the drag was noticed, not where the button
   went down, so a quick drag cut off a corner; on Scan the notices went on asking for a click while the AI was loading
   after the click.
 
 ## Open
 
-- **Never used in the app window.** The still pictures above show neither movement nor how clicking and dragging in the
-  live picture feels. In a 1100 pt wide window with the card open the large picture covers the right part of the Camera
+- **How drawing a box in the live picture feels** by hand: the window was driven by a script. In a 1100 pt wide window with the card open the large picture covers the right part of the Camera
   card (its sliders) until it is closed, and the setup line in the dock is cut before "only the object" (whole in its
   tooltip; the dock's last line says it).
-- **Real models and a real scan.** How well the live preview keeps up with a picture of the camera's full width, also
+- **A real scan.** How well the live preview keeps up with a picture of the camera's full width, also
   over Wi-Fi, was not measured. The AI gets the camera's picture as before.
 - **On a computer without a graphics card** the message rests on what was loaded last, or on whether DirectML is
   there; it was not tried on such a computer.
 - **Clean's 3D view** (only the tool's pass shown, merged model and mesh hidden) still has no test of its own.
+- **"Not the Object" while scanning** still names the object by one point of what was found; Clean uses its box.
 - Decided for later: clicking the object in the 3D view, a proposed object without a click, taking the object over to
   the next aligned pass, a download with its own progress and Cancel, Try Again on the processor.

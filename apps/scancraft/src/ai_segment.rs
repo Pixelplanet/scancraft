@@ -390,9 +390,40 @@ impl AiPicking {
         self.masks.get(self.selected).and_then(|m| m.as_ref())
     }
 
-    /// Whether a box was drawn round the object (a click alone may find only a part of it).
+    /// The picks in the order they were made: each click or drawn box with its picture (a click
+    /// may bring the box of what was found there along, before it).
+    fn steps(&self) -> impl Iterator<Item = (usize, &[ImagePick])> {
+        let mut seen = std::collections::HashMap::new();
+        self.clicks.iter().map(move |&(at, added)| {
+            let from = seen.entry(at).or_insert(0usize);
+            let picks = &self.prompts[at][*from..*from + added];
+            *from += added;
+            (at, picks)
+        })
+    }
+
+    /// Whether the user drew a box round the object (a click alone may find only a part of it).
     pub fn any_box(&self) -> bool {
-        self.prompts.iter().flatten().any(|p| p.corner.is_some())
+        self.steps().any(|(_, picks)| picks.last().is_some_and(|p| p.corner.is_some()))
+    }
+
+    /// The picks of a picture that count. A box names the object anew: what was picked before it
+    /// in the same picture is void, and so are earlier clicks in pictures without a box, which may
+    /// have found only a part.
+    fn counting_picks(&self, picture: usize) -> &[ImagePick] {
+        let (mut from, mut here, mut boxed) = (0, 0, false);
+        for (at, picks) in self.steps() {
+            let has_box = picks.iter().any(|p| p.corner.is_some());
+            if at == picture {
+                if has_box {
+                    (from, boxed) = (here, true);
+                }
+                here += picks.len();
+            } else if !boxed && picks.last().is_some_and(|p| p.corner.is_some()) {
+                from = here;
+            }
+        }
+        self.prompts.get(picture).map_or(&[], |picks| &picks[from.min(picks.len())..])
     }
 
     pub fn any_prompts(&self) -> bool {
@@ -400,14 +431,12 @@ impl AiPicking {
     }
 
     pub fn build_prompt_for(&self, kf_idx: usize) -> Option<FramePrompt> {
-        let picks = self.prompts.get(kf_idx)?;
+        let picks = self.counting_picks(kf_idx);
         if picks.is_empty() {
             return None;
         }
-        // A box names the object anew: only what was clicked after it counts.
-        let from = picks.iter().rposition(|p| p.corner.is_some()).unwrap_or(0);
         let mut fp = FramePrompt::default();
-        for p in &picks[from..] {
+        for p in picks {
             match p.corner {
                 Some([x, y]) => fp = fp.with_box(p.x, p.y, x, y),
                 None => fp.points.push(PointPrompt { x: p.x, y: p.y, positive: p.positive }),
@@ -433,15 +462,28 @@ impl AiPicking {
     pub fn click(&mut self, pick: ImagePick) -> Result<(), &'static str> {
         let at = self.selected;
         let mut added = 1;
-        // "Not this" alone names no object: a spot of what was found in this picture goes with it.
-        if !pick.positive && !self.prompts[at].iter().any(|p| p.positive) {
-            let object = self.masks[at].as_ref().filter(|m| !m.status.is_lost()).map(|m| &m.mask);
-            let Some((x, y)) = object.and_then(crate::live_ai::mask_anchor) else {
-                return Err("Choose the object in this picture first, then what does not belong to it");
-            };
-            let (w, h) = self.current_dimensions();
-            self.prompts[at].push(ImagePick { x: x * w.saturating_sub(1) as f32, y: y * h.saturating_sub(1) as f32, positive: true, corner: None });
-            added = 2;
+        // The first click in a picture where the object was found corrects it: the box of what was
+        // found goes with it, since a click alone would name only the part under it.
+        if pick.corner.is_none() && self.counting_picks(at).is_empty() {
+            let found = self.masks[at].as_ref().filter(|m| !m.status.is_lost()).and_then(|m| mask_box(&m.mask));
+            match found {
+                Some(b) if !pick.positive => {
+                    self.prompts[at].push(b);
+                    added = 2;
+                }
+                None if !pick.positive => return Err("Choose the object in this picture first, then what does not belong to it"),
+                Some(b) if self.any_box() => {
+                    if let Some(b) = box_with(b, pick) {
+                        self.prompts[at].push(b);
+                        added = 2;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if pick.corner.is_some() {
+            // What was found before belongs to the earlier choice.
+            self.masks.iter_mut().for_each(|m| *m = None);
         }
         self.prompts[at].push(pick);
         self.clicks.push((at, added));
@@ -459,7 +501,7 @@ impl AiPicking {
         self.take_back_click(at);
         self.select(at);
         self.clicks_changed();
-        self.next = match (self.prompts[at].is_empty(), self.any_prompts()) {
+        self.next = match (self.counting_picks(at).is_empty(), self.any_prompts()) {
             (false, _) => Some(Step::Look(at)),
             (true, true) => Some(Step::All),
             (true, false) => None,
@@ -549,7 +591,7 @@ impl AiPicking {
                     self.take_back_click(picture);
                     self.nothing_there = true;
                     if self.next.is_none() {
-                        self.next = match (self.prompts[picture].is_empty(), self.any_prompts()) {
+                        self.next = match (self.counting_picks(picture).is_empty(), self.any_prompts()) {
                             (false, _) => Some(step),
                             (true, true) => Some(Step::All),
                             (true, false) => None,
@@ -629,14 +671,14 @@ impl AiPicking {
         if stale {
             let _ = self.ensure_decoded(idx);
             let img = match (&self.decoded[idx], &self.masks[idx]) {
-                (Some(dk), Some(m)) => build_overlay_image(&dk.rgb, &m.mask, &self.prompts[idx]),
-                (Some(dk), None) if !self.prompts[idx].is_empty() => {
+                (Some(dk), Some(m)) => build_overlay_image(&dk.rgb, &m.mask, self.counting_picks(idx)),
+                (Some(dk), None) if !self.counting_picks(idx).is_empty() => {
                     let empty = Mask2D {
                         width: dk.rgb.width,
                         height: dk.rgb.height,
                         data: vec![0u8; (dk.rgb.width * dk.rgb.height) as usize],
                     };
-                    build_overlay_image(&dk.rgb, &empty, &self.prompts[idx])
+                    build_overlay_image(&dk.rgb, &empty, self.counting_picks(idx))
                 }
                 (Some(dk), None) => dk.display.clone(),
                 (None, _) => ColorImage::example(),
@@ -756,6 +798,26 @@ pub fn decode_keyframe(kf: &RgbKeyframe) -> Result<DecodedKeyframe, String> {
     let rgb = read_picture(kf)?;
     let display = ColorImage::from_rgb([rgb.width as usize, rgb.height as usize], &rgb.data);
     Ok(DecodedKeyframe { kf: kf.clone(), rgb: Arc::new(rgb), display })
+}
+
+/// The box round what is in `mask`.
+fn mask_box(mask: &Mask2D) -> Option<ImagePick> {
+    let (mut x0, mut y0, mut x1, mut y1) = (u32::MAX, u32::MAX, 0, 0);
+    for y in 0..mask.height {
+        for x in (0..mask.width).filter(|&x| mask.is_foreground(x, y)) {
+            (x0, y0, x1, y1) = (x0.min(x), y0.min(y), x1.max(x), y1.max(y));
+        }
+    }
+    (x0 <= x1).then(|| ImagePick { x: x0 as f32, y: y0 as f32, positive: true, corner: Some([x1 as f32, y1 as f32]) })
+}
+
+/// The box `b` grown to hold the click of a missing part. `None` when the click is further off
+/// than a quarter of the box: it names something else.
+fn box_with(b: ImagePick, click: ImagePick) -> Option<ImagePick> {
+    let [x1, y1] = b.corner?;
+    let (rx, ry) = ((x1 - b.x) * 0.25, (y1 - b.y) * 0.25);
+    let near = (b.x - rx..=x1 + rx).contains(&click.x) && (b.y - ry..=y1 + ry).contains(&click.y);
+    near.then(|| ImagePick { x: b.x.min(click.x), y: b.y.min(click.y), positive: true, corner: Some([x1.max(click.x), y1.max(click.y)]) })
 }
 
 /// Composites a translucent green object tint and green/red prompt markers over `rgb`.

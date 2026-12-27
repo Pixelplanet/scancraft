@@ -12,7 +12,7 @@ use crate::ui_panels::grey_because;
 pub const EVERYTHING: &str = "Everything";
 pub const ONLY_THE_OBJECT: &str = "Only the Object";
 
-const CHOICE_TIP: &str = "Only the Object finds what you click in the colour picture and leaves out the rest. Nothing is captured until it is found, or while it is lost. It works in passes with colour in Full-field HD, and in Hybrid HD by hand with Feature or Color tracking.";
+const CHOICE_TIP: &str = "Only the Object finds what you mark in the colour picture and leaves out the rest. Nothing is captured until it is found, or while it is lost. It works in passes with colour in Full-field HD, and in Hybrid HD by hand with Feature or Color tracking.";
 
 /// The two segments. `locked`: why neither can be changed here.
 pub fn choice(app: &mut ScanCraftApp, ui: &mut egui::Ui, locked: Option<&str>) {
@@ -196,9 +196,9 @@ fn headline(app: &ScanCraftApp, state: &ObjectState) -> (String, egui::Color32) 
     match state {
         ObjectState::GettingReady if app.object_chosen() => ("Getting the AI ready…".into(), t.agent_busy),
         ObjectState::Finding => ("Looking for the object…".into(), t.agent_busy),
-        ObjectState::Chosen => ("The green object is captured: press Start, or click another one".into(), t.agent_ok),
+        ObjectState::Chosen => ("The green object is captured: press Start, or mark another one".into(), t.agent_ok),
         ObjectState::Capturing => ("Object found: only the green part is captured".into(), t.agent_ok),
-        ObjectState::Lost => ("Object lost: click it again".into(), t.warning),
+        ObjectState::Lost => ("Object lost: mark it again".into(), t.warning),
         ObjectState::Held(why) => (why.clone(), t.warning),
         _ => ("Drag a box round the object, or click it".into(), t.form_ink),
     }
@@ -214,7 +214,7 @@ fn footer(app: &mut ScanCraftApp, ui: &mut egui::Ui, state: &ObjectState) -> Opt
             act = Some(Act::Close);
         }
         // A lost object: the headline asks for the click, and nothing is forgotten before it.
-        if *state != ObjectState::Lost && kit::button(ui, "Choose Again", Button::Normal, true).on_hover_text("Forget this object and click another one").clicked() {
+        if *state != ObjectState::Lost && kit::button(ui, "Choose Again", Button::Normal, true).on_hover_text("Forget this object and choose another one").clicked() {
             act = Some(Act::Again);
         }
     } else {

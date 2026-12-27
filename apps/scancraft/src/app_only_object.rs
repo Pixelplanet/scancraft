@@ -287,8 +287,8 @@ impl ScanCraftApp {
         match (self.settings.live_ai_segment, by_hand) {
             (false, false) => "Every surface in the depth range is captured.",
             (false, true) => "Every surface in the depth range is captured. To turn the object by hand, choose Only the Object.",
-            (true, false) => "Only the object you click is captured.",
-            (true, true) => "Only the object you click is captured. You may turn it by hand while the scanner stands.",
+            (true, false) => "Only the object you mark is captured.",
+            (true, true) => "Only the object you mark is captured. You may turn it by hand while the scanner stands.",
         }
     }
 
@@ -427,9 +427,9 @@ impl ScanCraftApp {
     /// What Choose Again does, for its tooltip.
     pub fn choose_again_tip(&self) -> &'static str {
         if self.object_state() == ObjectState::Lost {
-            "Open the colour picture and choose the object again, or another one. Until you click, the lost object is captured again if it comes back."
+            "Open the colour picture and choose the object again, or another one. Until then the lost object is captured again if it comes back."
         } else {
-            "Open the colour picture and click another object. Nothing is captured until then."
+            "Open the colour picture and choose another object. Nothing is captured until then."
         }
     }
 
@@ -733,7 +733,7 @@ impl LeftOut {
     fn by_size(&self) -> Vec<(u64, &'static str, &'static str)> {
         let r = &self.reasons;
         let mut all = vec![
-            (r.needs_click, "before an object was chosen", "no object was chosen"),
+            (r.needs_click, "before the object was found", "no object was chosen"),
             (r.lost, "while the object was lost", "the object was lost"),
             (r.locking, "while the AI looked for the object", "the object was not found in time"),
             (r.lagging, "while the AI was behind", "the AI could not keep up"),

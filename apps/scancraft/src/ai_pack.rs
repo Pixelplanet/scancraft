@@ -58,7 +58,7 @@ fn ensure_hash_cache() {
 /// What the models are for, in plain words: the consent dialog, the AI Object button's tooltip
 /// and the installer's task all say this.
 pub const PURPOSE_SENTENCE: &str =
-    "AI Object finds the object you click in a colour picture: in Clean everything else is deleted, and while scanning only the object is captured.";
+    "AI Object finds the object you mark in a colour picture: in Clean everything else is deleted, and while scanning only the object is captured.";
 /// What installing them means for the user: said wherever they are offered. The download and the
 /// segmentation run locally; the bundled Microsoft DirectML component has its own licence and
 /// diagnostics notice, which the consent dialog shows in full (do not claim "nothing is sent"
@@ -72,7 +72,7 @@ pub const DOWNLOAD_JOB_LABEL: &str = "Downloading AI models";
 /// Clean's AI Object ribbon button's tooltip before the models are installed (one static string:
 /// ribbon tooltips are `&'static str`).
 pub const INSTALL_TOOLTIP: &str =
-    "Keep the object you click in a colour picture. The AI models are not installed: click to install them (about 600 MB once, runs on this PC; your scans and images are not uploaded. The Microsoft DirectML component has its own licence and diagnostics notice).";
+    "Keep the object you mark in a colour picture. The AI models are not installed: click to install them (about 600 MB once, runs on this PC; your scans and images are not uploaded. The Microsoft DirectML component has its own licence and diagnostics notice).";
 
 /// The marker file the Windows installer writes when "Download the AI models (about 600 MB) on
 /// first start" was ticked (see `packaging/windows/scancraft.iss`). The app takes it away when it

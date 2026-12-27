@@ -366,8 +366,8 @@ fn ai_models_section(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
         };
         kit::status_line(ui, &msg, if status.ready { t.agent_ok } else { t.warning });
     });
-    kit::row(ui, "Live model", |ui| kit::value_text(ui, &status.live_variant_summary, !status.live_models_ready));
-    kit::row(ui, "Folder", |ui| kit::value_text(ui, &status.models_dir.display().to_string(), true));
+    kit::row(ui, "Live model", |ui| kit::value_text(ui, &status.live_variant_summary, !status.live_models_ready).on_hover_text(&status.live_variant_summary));
+    kit::row(ui, "Folder", |ui| kit::value_text(ui, &status.models_dir.display().to_string(), true).on_hover_text(status.models_dir.display().to_string()));
     ui.add_space(t.space_8);
     ui.horizontal(|ui| {
         let label = if status.ready { "Manage AI Models…" } else { "Install AI Models…" };
@@ -386,7 +386,7 @@ fn ai_models_section(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
     ui.add_space(t.space_4);
     kit::note(
         ui,
-        "AI segmentation finds the object to keep in Clean from one box drawn round it, and can show a live mask of the object while scanning. The buttons open the AI Models card, where install, remove, the model variant and the folder are.",
+        "AI Object finds the object you draw a box round, in Clean and while scanning. Both buttons open AI Models, where you install or remove the files and choose their folder.",
     );
 }
 

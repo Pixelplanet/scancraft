@@ -378,7 +378,7 @@ fn the_setup_says_what_is_captured_and_when_the_object_may_be_turned() {
     app.settings.live_ai_segment = true;
     app.sync_live_ai_setting();
     let text = hint(&mut app);
-    assert!(text.contains("Only the object you click is captured.") && !text.contains("by hand"), "{text}");
+    assert!(text.contains("Only the object you mark is captured.") && !text.contains("by hand"), "{text}");
     app.scan_config.light = LightSource::HybridHd;
     let text = hint(&mut app);
     assert!(text.contains("You may turn it by hand while the scanner stands."), "{text}");
@@ -388,7 +388,7 @@ fn the_setup_says_what_is_captured_and_when_the_object_may_be_turned() {
     assert!(!app.setup_summary().contains("only the object"));
     let text = hint(&mut app);
     assert!(text.contains("The next pass is captured whole") && text.contains("Every surface in the depth range is captured."), "{text}");
-    assert!(!text.contains("Only the object you click is captured"), "both at once: {text}");
+    assert!(!text.contains("Only the object you mark is captured"), "both at once: {text}");
     // The dialog says it once: More settings speaks up only for its own Record colour.
     let dialog = |app: &mut ScanCraftApp| {
         app.setup_open = true;
@@ -758,7 +758,7 @@ fn choose_again_says_what_it_does_and_is_not_offered_where_it_does_nothing() {
     let ctx = window();
     app.color_texture = Some(ctx.load_texture("colour", egui::ColorImage::filled([640, 512], egui::Color32::GRAY), TextureOptions::LINEAR));
     let text = view(&mut app, &ctx, 1440.0, 900.0);
-    assert!(text.contains("Object lost: click it again") && text.contains("Done") && !text.contains("Choose Again"), "{text}");
+    assert!(text.contains("Object lost: mark it again") && text.contains("Done") && !text.contains("Choose Again"), "{text}");
     // Found again: now it forgets the object.
     app.live_ai.publish_for_test(LivePhase::Tracking);
     assert!(view(&mut app, &ctx, 1440.0, 900.0).contains("Choose Again") && !is_grey(&mut app, "Choose Again", card));
@@ -852,7 +852,7 @@ fn after_stop_the_status_and_the_strip_say_what_was_left_out_and_why() {
     let reasons = segment.live_ai_summary.clone().unwrap().held_by_reason;
     assert!(app.status.starts_with("Capture stopped · ") && app.status.contains(&format!("{} frames left out: ", segment.frames.ai_held)), "{}", app.status);
     assert!(app.status.contains(&format!("{} while the object was lost", reasons.lost)), "{reasons:?}: {}", app.status);
-    assert!(app.status.contains(&format!("{} before an object was chosen", reasons.needs_click)), "{reasons:?}: {}", app.status);
+    assert!(app.status.contains(&format!("{} before the object was found", reasons.needs_click)), "{reasons:?}: {}", app.status);
     let ctx = window();
     let strip = words(&frame(&ctx, (400.0, 900.0), vec![], &mut |ui| crate::ui_setup::pass_strip(&mut app, ui)));
     assert!(strip.contains(&format!("AI Object: {} frames left out", segment.frames.ai_held)) && strip.contains("while the object was lost"), "{strip}");

@@ -93,7 +93,8 @@ struct OrangeSession<'a>(&'a OrangeFinder);
 impl PictureSession for OrangeSession<'_> {
     fn reset(&mut self) {}
     fn clicked(&mut self, id: u64, picture: &RgbImage, prompt: &FramePrompt) -> Result<FrameMask, String> {
-        let clicks: Vec<_> = prompt.points.iter().map(|p| (p.x, p.y, p.positive)).collect();
+        // With a box round the object a click beside it does not lose it.
+        let clicks: Vec<_> = prompt.points.iter().map(|p| (p.x, p.y, p.positive && prompt.boxes.is_empty())).collect();
         let part = self.0.colourful.load(Ordering::SeqCst) && prompt.boxes.is_empty();
         *self.0.spot.lock().unwrap() = clicks.first().filter(|_| part).map(|c| (c.0, c.1));
         self.0.look(id, picture, &clicks)
@@ -240,6 +241,44 @@ fn one_click_is_enough_and_keep_object_deletes_exactly_the_red_points() {
     assert!(app.status.contains("kept 121 of 144"), "{}", app.status);
     app.undo();
     assert!(!app.passes[0].is_cleaned() && app.passes[0].layer.len() == total && !app.passes[0].meta.object_set);
+}
+
+#[test]
+fn a_box_voids_the_clicks_before_it_and_a_click_elsewhere_corrects_what_was_found() {
+    let (mut app, _) = clean_app(&[true, true, true]);
+    app.open_tool(Tool::AiSegment);
+    let prompt = |app: &ScanCraftApp, i: usize| app.ai_picking.as_ref().unwrap().build_prompt_for(i).map(|p| (p.points.len(), p.boxes.len()));
+    let drawn = ImagePick { x: 20.0, y: 20.0, positive: true, corner: Some([44.0, 44.0]) };
+    let mut pick = |picture: usize, p: ImagePick| {
+        app.select_ai_picture(picture);
+        app.add_ai_pick(p);
+        finish_job(&mut app);
+        [0, 1, 2].map(|i| prompt(&app, i))
+    };
+    assert_eq!(pick(0, on_object()), [Some((1, 0)), None, None]);
+    // The click may have found only a part: the box in another picture takes its place.
+    assert_eq!(pick(2, drawn), [None, None, Some((0, 1))]);
+    // A click that finds nothing is taken back, and the result is there again, though the voided
+    // click of that picture is still known.
+    assert_eq!(pick(0, beside()), [None, None, Some((0, 1))]);
+    // "Not this" and a missing part in a picture the object was only followed into: the box of what
+    // was found there goes with the click.
+    assert_eq!(pick(1, ImagePick { x: 25.0, y: 25.0, positive: false, corner: None }), [None, Some((1, 1)), Some((0, 1))]);
+    assert_eq!(pick(0, ImagePick { x: 41.0, y: 30.0, positive: true, corner: None }), [Some((1, 1)), Some((1, 1)), Some((0, 1))]);
+    assert_eq!(state(&app), AiState::Found);
+    let ai = app.ai_picking.as_ref().unwrap();
+    let b = ai.build_prompt_for(0).unwrap().boxes[0];
+    assert_eq!((b.x0, b.y0, b.x1, b.y1), (24.0, 24.0, 41.0, 39.0), "grown to hold the click");
+    assert!(ai.any_box());
+    // Undo goes back step by step: with the box gone the first click counts again.
+    for _ in 0..3 {
+        app.undo_ai_pick();
+        finish_job(&mut app);
+    }
+    let ai = app.ai_picking.as_ref().unwrap();
+    assert!(!ai.any_box() && ai.build_prompt_for(0).is_some_and(|p| p.points.len() == 1 && p.boxes.is_empty()));
+    assert!(ai.build_prompt_for(1).is_none() && ai.build_prompt_for(2).is_none());
+    assert_eq!(state(&app), AiState::Found);
 }
 
 /// The left half of the split view with `events`; the picture is in its middle.

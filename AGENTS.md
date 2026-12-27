@@ -1540,3 +1540,10 @@ driver 71 + revopoint 213, app 1013 passed, Windows cross-check exit 0. No Windo
   object, and the button is not offered where it does nothing; missing faster models are still said after an install
   from Scan and in the card; "Same object as the last pass" needs that pass; "captured whole" comes before "models not
   installed". Suite 1120 passed, 2 unstable Check Pass tests failed (they pass alone). Nothing tried in the window.
+- 2026-12-27 (branch `agent/ai-easy`, tried with the real models) — In the app window on a handheld controller scan
+  (Radeon 890M, 512 px models) one click kept 1,580 of 1,878,598 points: one field of the camouflage pattern. Measured on
+  11 views: a click finds the whole object in 28 % (512 px) / 60 % (1024 px), a box in all of them, and the AI's score
+  does not tell the two apart. So the **box comes first** in Clean and Scan and in every text (`ImagePick::corner`,
+  `ui_viewport::object_gesture`); clicks correct it, a box voids earlier clicks (`AiPicking::counting_picks`), and very
+  little kept after clicks alone warns. Same pass with one box: 456,312 points, the whole controller; the other pass
+  422,950. Script steps `aipicture`, `aiclick`, `ainot`, `aibox`, `onlyobject`, `objectpicture`. A real scan is open.

@@ -999,7 +999,7 @@ fn ribbon_groups_plain(app: &ScanCraftApp) -> Vec<RibbonGroup<'static>> {
                         crate::ai_object::NAME,
                         app.ai_object_button_blocked(),
                         app.settings.live_ai_segment,
-                        "Capture only the object you click in the colour picture (experimental). Press again to show its card, and once more to capture everything",
+                        "Capture only the object you mark in the colour picture (experimental). Press again to show its card, and once more to capture everything",
                     ),
                 ],
             },
@@ -1124,7 +1124,7 @@ fn ribbon_groups_plain(app: &ScanCraftApp) -> Vec<RibbonGroup<'static>> {
                         app.tool_blocked(Tool::AiSegment).filter(|_| !pressed(Tool::AiSegment)),
                         pressed(Tool::AiSegment),
                         if app.ai_status.ready {
-                            "Keep the object you click in a colour picture of the pass; everything else is deleted"
+                            "Keep the object you mark in a colour picture of the pass; everything else is deleted"
                         } else {
                             crate::ai_pack::INSTALL_TOOLTIP
                         },

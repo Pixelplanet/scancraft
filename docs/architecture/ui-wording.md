@@ -202,7 +202,7 @@ disabled and never shows `on_disabled_hover_text` on it. Give its reason with
   for the object…", "Checking all pictures: 12 of 40" (with **Cancel Search**), "Marking the
   points…", "Object found: Keep Object deletes the red points". After a cancel or an error: the
   plain reason and **Try Again**; the raw error is under Details. A click beside the object is taken
-  back: "Nothing found there: click the middle of the object, or choose another picture". The result
+  back: "Nothing found there: drag a box closely round the object, or choose another picture". The result
   counts what is kept, what is deleted (red), how much of it is in no picture with the object, and in
   how many pictures the object was found; when that is fewer than half, a warning says so and Keep
   Object still works. Found in none: Keep Object is grey with that reason.
@@ -216,7 +216,7 @@ disabled and never shows `on_disabled_hover_text` on it. Give its reason with
   missing (never "nothing is captured" beside it).
 - After Stop the status line and the Pass finished strip say what AI Object left out, the biggest
   reason first: "Capture stopped · 41 200 points · 120 frames left out: 80 while the object was
-  lost, 40 before an object was chosen". Nothing captured at all is a warning with its reason.
+  lost, 40 before the object was found". Nothing captured at all is a warning with its reason.
 - After an install the app goes on with what the user wanted: Clean's tool starts, Scan switches to
   Only the Object and asks for the click. Where the faster models did not come with it, the status
   line keeps that warning, and the card on Scan says "The faster models are missing: a scan of only

@@ -473,7 +473,7 @@ pub fn ai_segment_form(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
         kit::row(ui, "Found in", |ui| kit::value_text(ui, &format!("{} of {} pictures", thousands(found.found_in), thousands(found.pictures)), false))
             .on_hover_text("Pictures without the object are not used");
         if found.found_in == 0 {
-            kit::status_line(ui, "The object was not found in any picture: choose another picture and click it there", t.warning);
+            kit::status_line(ui, "The object was not found in any picture: choose another picture and draw a box round it there", t.warning);
         }
         if let Some(w) = &warning {
             kit::status_line(ui, w, t.warning);

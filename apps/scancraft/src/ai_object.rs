@@ -475,4 +475,4 @@ impl ScanCraftApp {
     }
 }
 
-pub const NOTHING_THERE: &str = "Nothing found there: click the middle of the object, or choose another picture";
+pub const NOTHING_THERE: &str = "Nothing found there: drag a box closely round the object, or choose another picture";
