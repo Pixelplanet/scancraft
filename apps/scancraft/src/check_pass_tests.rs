@@ -552,9 +552,17 @@ fn frame_link_uses_the_poses_the_pass_holds_now() {
 #[test]
 fn a_good_pass_is_left_bit_for_bit_and_the_card_says_so() {
     let dir = temp_dir("check-good");
-    let (mut app, _motion, id) = pass_app(&dir, false);
+    let (mut app, motion, id) = pass_app(&dir, false);
     let before = state(&app);
     let before_data = keyframe_data(&app, id);
+    let all: HashSet<u64> = before_data.iter().map(|d| d.id).collect();
+    let errors = pose_errors(&app, id, &motion, &all);
+    println!("the live pass against the truth: worst {:?} of {} frames", worst(&errors, &all), errors.len());
+    if std::env::var_os("XX_ROWS").is_some() {
+        for r in &pass(&app, id).meta.capture.as_ref().unwrap().lock().unwrap().rows {
+            println!("row {} {} {} {:?} {:?}", r.frame, r.device_ms, r.state, r.keyframe, r.keyframe.and_then(|k| errors.iter().find(|e| e.0 == k)));
+        }
+    }
     run_check(&mut app, id);
     {
         let prop = proposal(&app);
@@ -578,6 +586,44 @@ fn a_good_pass_is_left_bit_for_bit_and_the_card_says_so() {
     app.close_check_pass();
     assert!(app.check_pass.is_none());
     assert_eq!(state(&app), before);
+}
+
+/// A computer that is busy skips pictures, and a scan that is lost for a moment has a gap: the
+/// frames on both sides of it stand right, and the check must not set any of them aside.
+#[test]
+fn a_good_pass_with_gaps_is_left_as_it_is() {
+    let dir = temp_dir("check-gaps");
+    let motion = motion();
+    let mut app = recording_app_motion(&dir, motion);
+    let id = capture_pass(&mut app, plain(TrackingMode::Feature, TurntableMode::HandheldFreeform, false), 105);
+    let number: HashMap<u64, u64> = pass(&app, id).meta.capture.as_ref().unwrap().lock().unwrap().rows.iter().filter_map(|r| r.keyframe.map(|k| (k, r.frame))).collect();
+    let whole = keyframe_data(&app, id);
+    let mut wrong = Vec::new();
+    for gaps in [
+        &[20..=29u64, 36..=51, 54..=57, 59..=63][..],
+        &[20..=29],
+        &[36..=51],
+        &[20..=51],
+        &[40..=70],
+        &[30..=45, 60..=75],
+    ] {
+        rework_frames(&mut app, id, &|d| *d = whole.iter().find(|w| w.id == d.id).unwrap().clone());
+        rework_frames(&mut app, id, &|d| d.discarded = gaps.iter().any(|g| g.contains(&number[&d.id])));
+        let kept: HashSet<u64> = keyframe_data(&app, id).iter().filter(|d| !d.discarded).map(|d| d.id).collect();
+        let errors = pose_errors(&app, id, &motion, &kept);
+        run_check(&mut app, id);
+        let o = &proposal(&app).outcome;
+        println!("gaps {gaps:?}: {} frames, worst {:?}: {}", kept.len(), worst(&errors, &kept), o.report.summary());
+        for g in &o.report.groups {
+            println!("   {} frames from {:?}: {:?}", g.frames.len(), g.frames.first(), g.verdict);
+        }
+        if o.changed() {
+            wrong.push(format!("{gaps:?}: {}", o.report.summary()));
+        }
+        app.close_check_pass();
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
