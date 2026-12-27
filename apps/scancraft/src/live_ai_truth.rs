@@ -836,6 +836,28 @@ mod tests {
         assert!(log.rows.iter().all(|row| row.frame < 11 || row.frame >= 21), "a paused frame was tracked");
     }
 
+    #[test]
+    fn a_replay_of_every_frame_holds_those_without_their_own_recorded_mask() {
+        // ReplayFrames::All feeds every recorded frame, also the ones the live run held. A waits
+        // pass gives each frame its own recorded mask or none: a frame without one must be held
+        // again, not processed whole or with another frame's mask (replay.rs).
+        let config = ScanConfig { tracking: scancraft_driver::TrackingMode::Color, turntable_mode: TurntableMode::HandheldFreeform, ..ScanConfig::default() };
+        let scene = SimScene::new("turned by hand", config, turned_by_hand(), 60);
+        let mut spec = RunSpec::new(&scene, MockObject::Vase, SceneChoice::ObjectMoves, 5, 0);
+        spec.waits = true;
+        spec.lost_frames = Some((22, 30));
+        let f = run_full(&spec);
+        let dir = temp("waits-all-held");
+        save_pass(&spec.scene, &f, &dir, 1);
+        let r = crate::replay::replay_pass(&dir, 1, crate::replay::ReplayFrames::All).unwrap();
+        // Processed frames, live and replayed: the same set, or the replay tracked frames the
+        // live run held (lost 22 to 30, and 52 to 60 left waiting when the pass ended).
+        let live: std::collections::BTreeSet<u64> = f.capture.lock().unwrap().rows.iter().map(|row| row.device_ms).collect();
+        let replayed: std::collections::BTreeSet<u64> = r.rows.iter().map(|row| row.device_ms).collect();
+        assert_eq!(replayed, live, "the replay processed frames the live run held, or missed frames it processed");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     fn orbit_scene() -> Arc<SimScene> {
         let config = ScanConfig { turntable_mode: TurntableMode::HandheldFreeform, ..ScanConfig::default() };
         SimScene::new("orbit", config, MockMotion { orbit_step_rad: 0.012, period_ms: 66, ..Default::default() }, 40)
