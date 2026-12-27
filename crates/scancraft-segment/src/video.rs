@@ -1,12 +1,14 @@
 //! Stateful SAM 2.1 video segmentation loop and DirectML-vs-CPU adapter self-test.
 
-use crate::graphs::{Sam2Graphs, VisionFeatures};
+use crate::chain::{ChainStep, GpuChain};
+use crate::graphs::{MaskDecoderOutput, Sam2Graphs, VisionFeatures};
 use crate::manifest::{ModelFiles, ModelVariant};
 use crate::memory_bank::{MemoryBank, MemoryEntry};
 use crate::postprocess::{FrameMask, FrameTimings, PostprocessConfig, threshold_mask};
 use crate::preprocess::{FramePrompt, ImageTransform, ResizeMode, preprocess_rgb};
 use crate::runtime::{ActiveProvider, ExecutionPreference, OrtRuntime, SelfTestReport, enumerate_dxgi_adapters};
 use crate::{Result, SegmentError};
+use ort::value::DynValue;
 use scancraft_core::RgbImage;
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
@@ -64,10 +66,18 @@ pub struct VariantSelectionReport {
 /// Stateful SAM 2.1 video segmenter carrying the memory bank across frames.
 pub struct Sam2VideoSegmenter {
     graphs: Sam2Graphs,
+    /// Runs the graphs without pauses on a graphics card; used while no encoded pictures are kept (live mask).
+    chain: Option<GpuChain>,
     bank: MemoryBank,
     config: PostprocessConfig,
     resize_mode: ResizeMode,
     vision_cache: VisionCache,
+}
+
+/// A picture's features, in main memory or still on the graphics card.
+enum Features {
+    Main(Arc<VisionFeatures>),
+    Card(DynValue),
 }
 
 /// Bounded FIFO cache of encoded frames; capacity 0 stores nothing.
@@ -163,7 +173,13 @@ impl Sam2VideoSegmenter {
                     .map(|a| a.name.clone())
                     .unwrap_or_else(|| format!("DXGI adapter {id}"));
                 let graphs = Sam2Graphs::load_preverified(runtime, models, ActiveProvider::DirectMl { device_id: id, adapter_name })?;
-                Ok((Self::from_graphs(graphs, config), None))
+                let mut seg = Self::from_graphs(graphs, config);
+                if seg.chain.is_some() {
+                    let one_by_one = run_self_test_clip(&mut seg)?;
+                    seg.check_chain(&one_by_one);
+                    seg.reset();
+                }
+                Ok((seg, None))
             }
             ExecutionPreference::Auto => {
                 let adapters = enumerate_dxgi_adapters();
@@ -184,6 +200,7 @@ impl Sam2VideoSegmenter {
                                     Ok(cand_clip) => {
                                         let report = compare_self_test(provider.clone(), &cpu_clip, &cand_clip);
                                         if report.passed {
+                                            cand.check_chain(&cpu_clip);
                                             cand.reset();
                                             return Ok((cand, Some(report)));
                                         }
@@ -227,15 +244,39 @@ impl Sam2VideoSegmenter {
         }
     }
 
-    fn from_graphs(graphs: Sam2Graphs, config: PostprocessConfig) -> Self {
+    fn from_graphs((graphs, chain): (Sam2Graphs, Option<GpuChain>), config: PostprocessConfig) -> Self {
         let bank = MemoryBank::new(graphs.constants.clone());
         Self {
             graphs,
+            chain,
             bank,
             config,
             resize_mode: ResizeMode::DirectResize,
             vision_cache: VisionCache::new(DEFAULT_VISION_CACHE_CAP),
         }
+    }
+
+    /// Keeps the chain only if its masks agree with `reference`: some drivers may not cope with it.
+    fn check_chain(&mut self, reference: &ClipOutput) {
+        if self.chain.is_none() {
+            return;
+        }
+        let provider = self.provider().clone();
+        let outcome = self.without_vision_cache(run_self_test_clip).map(|clip| compare_self_test(provider.clone(), reference, &clip));
+        match outcome {
+            Ok(report) if report.passed => return,
+            Ok(report) => log::warn!("AI graphs run one by one on {provider}: the chain's self-test {}", report.message),
+            Err(e) => log::warn!("AI graphs run one by one on {provider}: {e}"),
+        }
+        self.chain = None;
+    }
+
+    /// Runs `work` as the live mask runs: without keeping encoded pictures.
+    fn without_vision_cache<R>(&mut self, work: impl FnOnce(&mut Self) -> R) -> R {
+        let kept = std::mem::replace(&mut self.vision_cache, VisionCache::new(0));
+        let result = work(self);
+        self.vision_cache = kept;
+        result
     }
 
     /// Evaluates candidate variants in `candidates` via the DirectML-vs-CPU self-test plus a short
@@ -260,7 +301,7 @@ impl Sam2VideoSegmenter {
                 Ok((mut seg, self_test)) => {
                     let provider = seg.provider().clone();
                     let passed = self_test.as_ref().map(|r| r.passed).unwrap_or(true);
-                    match benchmark_short_clip(&mut seg) {
+                    match seg.without_vision_cache(benchmark_short_clip) {
                         Ok(mean_ms) => {
                             seg.reset();
                             let is_gpu = matches!(provider, ActiveProvider::DirectMl { .. });
@@ -390,6 +431,25 @@ impl Sam2VideoSegmenter {
         let total_t0 = Instant::now();
         let model_size = self.graphs.constants.image_size;
 
+        if prompt.is_none() && self.vision_cache.cap == 0 && self.chain.is_some() {
+            match self.follow_on_card(frame_index, image) {
+                Ok((tf, preprocess_ms, step)) => {
+                    let timings = FrameTimings {
+                        preprocess_ms,
+                        vision_encoder_ms: step.submit_vision_ms,
+                        memory_attention_ms: step.submit_attention_ms,
+                        mask_decoder_ms: step.decode_and_wait_ms,
+                        ..FrameTimings::default()
+                    };
+                    return self.finish_step(frame_index, total_t0, tf, Features::Card(step.feats2), step.decoded, timings, false, store_in_memory);
+                }
+                Err(e) => {
+                    log::warn!("AI graphs run one by one from now on: {e}");
+                    self.chain = None;
+                }
+            }
+        }
+
         let resize_tag = match self.resize_mode {
             ResizeMode::DirectResize => 0,
             ResizeMode::Letterbox => 1,
@@ -423,7 +483,7 @@ impl Sam2VideoSegmenter {
 
         let t2 = Instant::now();
         let cond_feats = if let Some(assembled) = self.bank.assemble_for_frame(frame_index) {
-            self.graphs.attend_memory(&vfeats.feats2, &vfeats.pos2, &assembled)?
+            self.graphs.attend_memory(&vfeats.feats2, &assembled)?
         } else if let Some(no_mem) = &self.graphs.constants.no_memory_embedding {
             let mut out = vfeats.feats2.clone();
             let (_, c, fh, fw) = out.dim();
@@ -453,17 +513,62 @@ impl Sam2VideoSegmenter {
             .decode_mask(&vfeats.feats0, &vfeats.feats1, &cond_feats, &input_points, &input_labels)?;
         let mask_decoder_ms = t3.elapsed().as_secs_f32() * 1000.0;
 
-        let is_from_pts = prompt.is_some();
+        let timings = FrameTimings { preprocess_ms, vision_encoder_ms, memory_attention_ms, mask_decoder_ms, ..FrameTimings::default() };
+        self.finish_step(frame_index, total_t0, tf, Features::Main(vfeats), decoded, timings, prompt.is_some(), store_in_memory)
+    }
+
+    /// Follows the object into `image` with the chain. The memory bank is left as it was.
+    fn follow_on_card(&mut self, frame_index: u64, image: &RgbImage) -> Result<(ImageTransform, f32, ChainStep)> {
+        let t = Instant::now();
+        let (pixel_values, tf) = preprocess_rgb(image, self.graphs.constants.image_size, self.resize_mode)?;
+        let (points, labels) = FramePrompt::default().encode(&tf);
+        let preprocess_ms = t.elapsed().as_secs_f32() * 1000.0;
+        let (chain, bank) = (self.chain.as_mut().ok_or(SegmentError::NoPrompt)?, &self.bank);
+        let step = chain.track(&mut self.graphs, &pixel_values, || bank.assemble_for_frame(frame_index).ok_or(SegmentError::NoPrompt), &points, &labels)?;
+        Ok((tf, preprocess_ms, step))
+    }
+
+    /// Turns the decoder's result into the picture's mask and stores the memory for the next ones.
+    #[allow(clippy::too_many_arguments)]
+    fn finish_step(
+        &mut self,
+        frame_index: u64,
+        started: Instant,
+        tf: ImageTransform,
+        features: Features,
+        decoded: MaskDecoderOutput,
+        timings: FrameTimings,
+        is_from_pts: bool,
+        store_in_memory: bool,
+    ) -> Result<FrameMask> {
         let encode_this = should_write_memory(is_from_pts, store_in_memory, decoded.object_score_logit, decoded.iou_score, &self.config);
-        let memory_encoder_ms = if encode_this {
-            let t4 = Instant::now();
-            let (memory_tokens, memory_pos_enc) = self.graphs.encode_memory(
-                &vfeats.feats2,
-                &decoded.high_res_mask,
-                decoded.object_score_logit,
-                is_from_pts,
-            )?;
-            let elapsed = t4.elapsed().as_secs_f32() * 1000.0;
+        let hr_slice = decoded.high_res_mask.as_slice().ok_or_else(|| SegmentError::InvalidShape {
+            name: "high_res_mask",
+            detail: "non-contiguous mask".into(),
+        })?;
+        let s = self.graphs.constants.image_size as usize;
+        let config = &self.config;
+        let finish = || {
+            let t = Instant::now();
+            let mut mask = threshold_mask(frame_index, hr_slice, s, s, &tf, decoded.iou_score, decoded.object_score_logit, config, timings);
+            mask.timings.postprocess_ms = t.elapsed().as_secs_f32() * 1000.0;
+            mask
+        };
+        // The memory is for the next picture and the mask for this one: the graph runs while the mask is finished.
+        let mut frame_mask = if encode_this {
+            let (graphs, chain) = (&mut self.graphs, &mut self.chain);
+            let (mask, memory) = std::thread::scope(|scope| {
+                let finishing = scope.spawn(finish);
+                let t = Instant::now();
+                let memory = match (&features, chain) {
+                    (Features::Card(feats2), Some(chain)) => chain.encode_memory(graphs, feats2, &decoded),
+                    (Features::Card(_), None) => Err(SegmentError::InvalidInput("features left on a closed card".into())),
+                    (Features::Main(f), _) => graphs.encode_memory(&f.feats2, &decoded.high_res_mask, decoded.object_score_logit, is_from_pts),
+                };
+                let ms = t.elapsed().as_secs_f32() * 1000.0;
+                (finishing.join().unwrap_or_else(|e| std::panic::resume_unwind(e)), memory.map(|m| (m, ms)))
+            });
+            let ((memory_tokens, memory_pos_enc), memory_encoder_ms) = memory?;
             self.bank.insert(MemoryEntry {
                 frame_index,
                 memory_tokens,
@@ -472,39 +577,11 @@ impl Sam2VideoSegmenter {
                 object_score_logit: decoded.object_score_logit,
                 is_conditioning: is_from_pts,
             })?;
-            elapsed
+            FrameMask { timings: FrameTimings { memory_encoder_ms, ..mask.timings }, ..mask }
         } else {
-            0.0
+            finish()
         };
-
-        let t5 = Instant::now();
-        let hr_slice = decoded.high_res_mask.as_slice().ok_or_else(|| SegmentError::InvalidShape {
-            name: "high_res_mask",
-            detail: "non-contiguous mask".into(),
-        })?;
-        let s = model_size as usize;
-        let preliminary_timings = FrameTimings {
-            preprocess_ms,
-            vision_encoder_ms,
-            memory_attention_ms,
-            mask_decoder_ms,
-            memory_encoder_ms,
-            postprocess_ms: 0.0,
-            total_ms: 0.0,
-        };
-        let mut frame_mask = threshold_mask(
-            frame_index,
-            hr_slice,
-            s,
-            s,
-            &tf,
-            decoded.iou_score,
-            decoded.object_score_logit,
-            &self.config,
-            preliminary_timings,
-        );
-        frame_mask.timings.postprocess_ms = t5.elapsed().as_secs_f32() * 1000.0;
-        frame_mask.timings.total_ms = total_t0.elapsed().as_secs_f32() * 1000.0;
+        frame_mask.timings.total_ms = started.elapsed().as_secs_f32() * 1000.0;
         Ok(frame_mask)
     }
 }
@@ -593,7 +670,7 @@ mod tests {
 
     fn feats() -> Arc<VisionFeatures> {
         let z = || Array4::<f32>::zeros((1, 1, 1, 1));
-        Arc::new(VisionFeatures { feats0: z(), feats1: z(), feats2: z(), pos2: z() })
+        Arc::new(VisionFeatures { feats0: z(), feats1: z(), feats2: z() })
     }
 
     fn tf() -> ImageTransform {

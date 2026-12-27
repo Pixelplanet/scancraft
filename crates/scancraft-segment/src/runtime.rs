@@ -3,9 +3,11 @@
 use crate::manifest::RuntimeFiles;
 use crate::{Result, SegmentError};
 use ort::environment::Environment;
+use ort::AsPointer;
+use ort::ep::directml::{self, DMLSessionBuilderExt};
 use ort::ep;
 use ort::session::Session;
-use ort::session::builder::GraphOptimizationLevel;
+use ort::session::builder::{GraphOptimizationLevel, SessionBuilder};
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
@@ -73,6 +75,11 @@ pub struct OrtRuntime {
     _keep_alive: Arc<()>,
 }
 
+/// One opened graphics card (DirectML device and command queue) that several sessions share.
+pub(crate) struct DmlQueue {
+    owner: SessionBuilder,
+}
+
 impl OrtRuntime {
     /// Verifies `files` (SHA-256), preloads `DirectML.dll` / `onnxruntime_providers_shared.dll`,
     /// and initializes the process-global ONNX Runtime `Environment`.
@@ -120,23 +127,54 @@ impl OrtRuntime {
 
     /// Creates an inference session for `model_path` using `provider`.
     pub fn create_session(&self, model_path: &Path, provider: &ActiveProvider, opt_level: GraphOptimizationLevel) -> Result<Session> {
-        let builder = Session::builder(&self.env)?.with_optimization_level(opt_level)?;
         let mut builder = match provider {
-            ActiveProvider::DirectMl { device_id, .. } => builder
-                // Mandatory per ONNX Runtime DirectML documentation:
-                // memory pattern and parallel execution must be disabled.
-                .with_memory_pattern(false)?
-                .with_parallel_execution(false)?
+            ActiveProvider::DirectMl { device_id, .. } => self
+                .dml_options(opt_level)?
                 .with_execution_providers([ep::DirectML::default().with_device_id(*device_id).build()])?,
             ActiveProvider::Cpu => {
                 let threads = std::thread::available_parallelism().map(|n| n.get().min(8)).unwrap_or(4);
-                builder
+                Session::builder(&self.env)?
+                    .with_optimization_level(opt_level)?
                     .with_intra_threads(threads)?
                     .with_execution_providers([ep::CPU::default().with_arena_allocator(true).build()])?
             }
         };
         let session = builder.commit_from_file(model_path)?;
         Ok(session)
+    }
+
+    fn dml_options(&self, opt_level: GraphOptimizationLevel) -> Result<SessionBuilder> {
+        // Mandatory per ONNX Runtime DirectML documentation: memory pattern and parallel execution must be disabled.
+        Ok(Session::builder(&self.env)?
+            .with_optimization_level(opt_level)?
+            .with_memory_pattern(false)?
+            .with_parallel_execution(false)?)
+    }
+
+    /// Opens graphics card `device_id` once, for sessions that hand tensors to each other on the card.
+    pub(crate) fn dml_queue(&self, device_id: i32) -> Result<DmlQueue> {
+        let owner = Session::builder(&self.env)?
+            .with_execution_providers([ep::DirectML::default().with_device_id(device_id).build().error_on_failure()])?;
+        Ok(DmlQueue { owner })
+    }
+
+    /// Options for a session on `queue`. By device number instead, ONNX Runtime opens the card anew for every session,
+    /// and neither tensors nor the order of work carry over from one to the next.
+    pub(crate) fn dml_builder(&self, queue: &DmlQueue, opt_level: GraphOptimizationLevel) -> Result<SessionBuilder> {
+        let missing = || SegmentError::NoUsableBackend("this ONNX Runtime has no DirectML".into());
+        let api = directml::api().ok_or_else(missing)?;
+        let device = queue.owner.dml_device().ok_or_else(missing)??;
+        let commands = queue.owner.d3d_command_queue().ok_or_else(missing)??;
+        if device.is_null() || commands.is_null() {
+            return Err(missing());
+        }
+        let mut builder = self.dml_options(opt_level)?;
+        // SAFETY: both pointers belong to `queue.owner`, alive during the call; the session options take their own
+        // references to them.
+        unsafe {
+            ort::Error::result_from_status((api.SessionOptionsAppendExecutionProvider_DML1)(builder.ptr_mut(), device.cast(), commands.cast()))
+        }?;
+        Ok(builder)
     }
 }
 

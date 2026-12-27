@@ -126,3 +126,48 @@ fn load_fastest_variant_selects_fast_512_variant() {
     assert!(r0.mask.is_foreground(96, 128));
     assert!(r1.mask.is_foreground(118, 128));
 }
+
+/// The live mask (no encoded pictures kept: graphs run as a chain on a graphics card) gives the masks of the
+/// one-by-one path, also with a second prompt on the way.
+#[test]
+#[ignore]
+fn chained_graphs_give_the_same_masks_as_one_by_one() {
+    use scancraft_segment::ModelVariant;
+    let local = PathBuf::from(std::env::var("LOCALAPPDATA").unwrap()).join("ScanCraft/ai");
+    let rt_dir = std::env::var("SCANCRAFT_ORT_DIR").map(PathBuf::from).unwrap_or_else(|_| local.join("runtime/ort-1.24.4-dml"));
+    let runtime = OrtRuntime::init(&RuntimeFiles::ort_1244_dml_from_dir(&rt_dir)).expect("OrtRuntime::init");
+    let mut tested = 0;
+    for &variant in ModelVariant::all() {
+        let dir = local.join("models").join(variant.dir_name());
+        if !dir.join("constants.json").is_file() {
+            continue;
+        }
+        let files = ModelFiles::for_variant(variant, &dir);
+        let run = |cache: usize| {
+            let preference = ExecutionPreference::DirectMl { device_id: None };
+            let (mut seg, _) = Sam2VideoSegmenter::load(&runtime, &files, preference, PostprocessConfig::default()).expect("load");
+            seg.set_vision_cache_capacity(cache);
+            let at = |i: u64| 80 + 6 * i as usize;
+            (0..12u64)
+                .map(|i| {
+                    let image = synthetic_moving_frame(at(i), 128);
+                    let x = at(i) as f32;
+                    let prompt = match i {
+                        0 => FramePrompt::default().with_point(x, 128.0, true),
+                        7 => FramePrompt::default().with_point(x, 128.0, true).with_point(10.0, 10.0, false),
+                        _ => return seg.propagate(i, &image).unwrap(),
+                    };
+                    seg.add_prompt(i, &image, &prompt).unwrap()
+                })
+                .collect::<Vec<_>>()
+        };
+        let (one_by_one, chained) = (run(8), run(0));
+        for (a, b) in one_by_one.iter().zip(&chained) {
+            let iou = a.mask.iou(&b.mask);
+            assert!(iou >= 0.999, "{} frame {}: IoU {iou}", variant.dir_name(), a.frame_index);
+            assert!((a.iou_score - b.iou_score).abs() < 0.01 && a.status == b.status);
+        }
+        tested += 1;
+    }
+    assert!(tested > 0, "no model installed under ScanCraft/ai/models");
+}

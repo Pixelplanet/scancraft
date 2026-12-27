@@ -41,6 +41,8 @@
 //!      Microsoft's privacy terms (with OS/framework opt-outs). Disclose this clearly in the
 //!      consent dialog before enabling or downloading DirectML.
 
+mod chain;
+mod par;
 pub mod fallback;
 pub mod graphs;
 pub mod manifest;
