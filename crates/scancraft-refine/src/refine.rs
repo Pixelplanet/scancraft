@@ -24,6 +24,10 @@ pub struct StoredFrame<'a> {
     pub time_ms: u64,
 }
 
+/// Strong free-space evidence needs no similar-turn reference: 5 % seen through is far above
+/// the right pairs measured at these gaps, while a lower fit alone still means NotChecked.
+const GAP_FREE_SPACE_ALONE: f64 = 0.05;
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
     pub pair: PairSettings,
@@ -219,7 +223,10 @@ impl Report {
     pub fn judged(&self) -> bool {
         match self.decision {
             Decision::Changed => true,
-            Decision::Unchanged(_) => self.groups.iter().any(|g| matches!(g.verdict, Verdict::Main)),
+            Decision::Unchanged(_) => self
+                .groups
+                .iter()
+                .any(|g| matches!(g.verdict, Verdict::Main)),
         }
     }
 
@@ -361,7 +368,11 @@ impl Report {
                 let stayed = if stayed_frames == 0 {
                     String::new()
                 } else {
-                    let where_was = if stayed_frames == 1 { "it was" } else { "they were" };
+                    let where_was = if stayed_frames == 1 {
+                        "it was"
+                    } else {
+                        "they were"
+                    };
                     format!(", {} left where {where_was} stored", count(stayed_frames))
                 };
                 let mut text = if !self.moved || moved == 0 {
@@ -376,7 +387,10 @@ impl Report {
                         unchecked
                     )
                 } else if aside_frames == 0 {
-                    format!("Changed. {} moved to a better place{unchecked}{stayed}.", count(moved))
+                    format!(
+                        "Changed. {} moved to a better place{unchecked}{stayed}.",
+                        count(moved)
+                    )
                 } else {
                     format!(
                         "Changed. {} set aside, {} moved to a better place{unchecked}{stayed}.",
@@ -533,12 +547,7 @@ impl Pass<'_> {
 
     /// For every frame, the later frames that share surface with it at `poses`. `lo` and `span`
     /// are the share of the check this search works in, for the progress callback.
-    fn neighbours(
-        &self,
-        poses: &[Pose],
-        lo: f64,
-        span: f64,
-    ) -> Result<Vec<Vec<usize>>, Cancelled> {
+    fn neighbours(&self, poses: &[Pose], lo: f64, span: f64) -> Result<Vec<Vec<usize>>, Cancelled> {
         let n = self.frames.len();
         let done = AtomicUsize::new(0);
         (0..n)
@@ -641,51 +650,37 @@ impl Pass<'_> {
             })
             .collect();
         shared = spread(&shared, self.s.group_pairs);
-        let looks: Vec<(Look, f64, f64, f64, bool)> = shared
+        let looks: Vec<(Look, f64, Option<(f64, f64)>, bool)> = shared
             .par_iter()
             .map(|&(i, j)| {
                 let rel = self.rel(poses, i, j);
                 let (l, q) = look(&self.frames[i], &self.frames[j], &rel, &self.s.pair);
                 let gap = self.spans_gap(i, j);
-                let expected_q = if gap {
-                    view.quality_at(rel.angle_deg(), usual)
+                // Only an independent, similar-turn reference may condemn a gap pair.
+                let reference = if gap {
+                    view.reference_at(rel.angle_deg())
                 } else {
-                    usual.quality
+                    Some((usual.quality, usual.through))
                 };
-                let expected_t = if gap {
-                    view.through_at(rel.angle_deg(), usual)
-                } else {
-                    usual.through
-                };
-                (l, q, expected_q, expected_t, gap)
+                (l, q, reference, gap)
             })
             .collect();
         let mut e = Evidence::default();
-        for (l, quality, expected_q, expected_t, gap) in looks {
-            let (through, judged) = l.total();
-            let fit_judged = l.total_covered();
-            e.pairs += 1;
-            e.through += through;
-            e.judged += judged;
-            e.fit_judged += fit_judged;
-            e.fits += quality * fit_judged as f64;
-            if gap {
-                e.gap_fit_judged += fit_judged;
-                e.gap_fits_expected += expected_q * fit_judged as f64;
-                e.gap_judged += judged;
-                e.gap_through_expected += 2.0 * expected_t * judged as f64;
-            }
+        for (l, quality, reference, gap) in looks {
+            e.add(l, quality, reference, gap);
         }
         e
     }
 
     /// Deterministically samples overlapping pairs inside `group` at `poses` and returns
-    /// `(judged_pairs, contradicting_pairs)` using the same `max_through` limit as `against`.
+    /// `(judged_pairs, contradicting_pairs)`. A cross-gap pair without a similar-turn reference
+    /// counts only when its seen-through share passes the strong free-space rule.
     fn self_contradictions(
         &self,
         group: &[usize],
         poses: &[Pose],
-        max_through: f64,
+        usual: &Usual,
+        view: &ViewExpectation,
     ) -> (usize, Vec<(usize, usize)>) {
         const MAX_CHECK: usize = 600;
         let mut cand: Vec<(usize, usize)> = Vec::new();
@@ -720,12 +715,24 @@ impl Pass<'_> {
                 ((a, b), l)
             })
             .collect();
+        let ordinary_limit = usual.limits(&self.s.pair).max_through;
         let mut judged = 0usize;
         let mut bad = Vec::new();
         for ((a, b), l) in checked {
-            if l.judged[0] >= 30 || l.judged[1] >= 30 {
+            let rel = self.rel(poses, a, b);
+            let limit = if self.spans_gap(a, b) {
+                match view.reference_at(rel.angle_deg()) {
+                    Some((_, through)) => Some(self.s.pair.max_through + 2.0 * through),
+                    None => Some(GAP_FREE_SPACE_ALONE),
+                }
+            } else {
+                Some(ordinary_limit)
+            };
+            let Some(limit) = limit else { continue };
+            let (conflict, weight) = l.evidence();
+            if weight > 0 {
                 judged += 1;
-                if l.conflict() > max_through {
+                if conflict > limit {
                     bad.push((a, b));
                 }
             }
@@ -818,8 +825,10 @@ impl Pass<'_> {
             };
             for p in &mut places {
                 let e = &p.evidence;
-                let poor = e.quality() < carried_q * e.expected_quality(usual);
-                p.contradicts |= poor && e.pairs >= 4 && e.fit_judged >= min_fit;
+                let poor = e
+                    .quality_reference(usual)
+                    .is_some_and(|(q, expected, fit)| q < carried_q * expected && fit >= min_fit);
+                p.contradicts |= poor && e.referenced_pair_count() >= 4;
             }
         }
         // Places that do not contradict first, and among them the one the evidence fits best: a
@@ -836,6 +845,42 @@ impl Pass<'_> {
                 }
             })
         });
+        // Rule: a raw fit difference across a gap never moves a group. Only right views at a
+        // similar turn can show that another place fits clearly better; without that independent
+        // reference the stored place stays and the group is NotChecked.
+        if let Some(stored) = places
+            .iter()
+            .position(|p| p.motion.is_none() && !p.contradicts && p.evidence.has_gap)
+        {
+            let min_fit = if part.len() <= 2 {
+                2 * self.s.min_judged
+            } else {
+                self.s.min_judged
+            };
+            let reference = |e: &Evidence| {
+                e.quality_reference(usual)
+                    .filter(|(_, _, fit)| *fit >= min_fit)
+                    .map(|(q, expected, _)| q / expected.max(1e-9))
+            };
+            let stored_ref = reference(&places[stored].evidence);
+            let mut best: Option<(usize, f64)> = None;
+            for (i, p) in places.iter().enumerate() {
+                if i == stored || p.contradicts {
+                    continue;
+                }
+                let (Some(a), Some(b)) = (stored_ref, reference(&p.evidence)) else {
+                    continue;
+                };
+                let score = b - a;
+                if score > 0.05 && best.map_or(true, |(_, old)| score > old) {
+                    best = Some((i, score));
+                }
+            }
+            let chosen = best.map_or(stored, |(i, _)| i);
+            if chosen != 0 {
+                places.swap(0, chosen);
+            }
+        }
         places
     }
 }
@@ -882,68 +927,174 @@ fn first_right(
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct Evidence {
     pub pairs: usize,
-    pub through: usize,
+    /// Weighted mean of the per-pair guarded conflicts, and its valid sample weight.
+    pub through: f64,
     pub judged: usize,
     pub fit_judged: usize,
     pub fits: f64,
-    /// The part of the evidence that spans a gap, and what right views at the same turn
-    /// predict for it. Zero in evidence without a gap keeps the old neighbour reference.
-    pub gap_fit_judged: usize,
-    pub gap_fits_expected: f64,
+    /// Whether any compared pair spans a gap, and the weighted free-space sample on gap pairs
+    /// without an independent similar-turn reference. It is used only by the strong free-space
+    /// rule, never for a fit verdict.
+    pub has_gap: bool,
+    pub gap_through: f64,
     pub gap_judged: usize,
-    pub gap_through_expected: f64,
+    /// Pair counts eligible for each negative rule; raw `pairs` also includes unreferenced gaps.
+    pub referenced_pairs: usize,
+    pub unreferenced_gap_pairs: usize,
+    /// Only points with an independent right-view reference may condemn a place. Ordinary
+    /// pairs always have one; a gap pair has one only when this pass measured right views at a
+    /// similar turn.
+    pub referenced_fit_judged: usize,
+    pub referenced_fits: f64,
+    pub referenced_expected_fits: f64,
+    pub referenced_judged: usize,
+    pub referenced_through: f64,
+    pub referenced_expected_through: f64,
 }
 
 impl Evidence {
+    fn add(&mut self, l: Look, quality: f64, reference: Option<(f64, f64)>, gap: bool) {
+        let (pair_conflict, weight) = l.evidence();
+        let fit_judged = l.total_covered();
+        self.pairs += 1;
+        self.through += pair_conflict * weight as f64;
+        self.judged += weight;
+        self.fit_judged += fit_judged;
+        self.fits += quality * fit_judged as f64;
+        self.has_gap |= gap;
+        if gap && reference.is_none() {
+            self.unreferenced_gap_pairs += 1;
+            self.gap_through += pair_conflict * weight as f64;
+            self.gap_judged += weight;
+        }
+        if let Some((expected_q, expected_t)) = reference {
+            self.referenced_pairs += 1;
+            self.referenced_fit_judged += fit_judged;
+            self.referenced_fits += quality * fit_judged as f64;
+            self.referenced_expected_fits += expected_q * fit_judged as f64;
+            self.referenced_judged += weight;
+            self.referenced_through += pair_conflict * weight as f64;
+            self.referenced_expected_through += 2.0 * expected_t * weight as f64;
+        }
+    }
+
     fn conflict(&self) -> f64 {
-        self.through as f64 / self.judged.max(1) as f64
+        self.through / self.judged.max(1) as f64
+    }
+
+    fn referenced_pair_count(&self) -> usize {
+        if self.has_gap {
+            self.referenced_pairs
+        } else {
+            self.pairs
+        }
     }
 
     fn quality(&self) -> f64 {
         self.fits / self.fit_judged.max(1) as f64
     }
 
+    /// Actual fit, expected fit and sample count that may be used as negative evidence.
+    fn quality_reference(&self, usual: &Usual) -> Option<(f64, f64, usize)> {
+        if !self.has_gap {
+            return Some((self.quality(), usual.quality, self.fit_judged));
+        }
+        (self.referenced_fit_judged > 0).then(|| {
+            (
+                self.referenced_fits / self.referenced_fit_judged as f64,
+                self.referenced_expected_fits / self.referenced_fit_judged as f64,
+                self.referenced_fit_judged,
+            )
+        })
+    }
+
+    /// Actual seen-through share, its allowed share and sample count for free-space evidence.
+    fn through_reference(&self, usual: &Usual) -> Option<(f64, f64, usize)> {
+        if !self.has_gap {
+            return Some((self.conflict(), 2.0 * usual.through, self.judged));
+        }
+        (self.referenced_judged > 0).then(|| {
+            (
+                self.referenced_through / self.referenced_judged as f64,
+                self.referenced_expected_through / self.referenced_judged as f64,
+                self.referenced_judged,
+            )
+        })
+    }
+
     /// The fit expected from right views with the same difference, not just from neighbours.
     fn expected_quality(&self, usual: &Usual) -> f64 {
-        if self.fit_judged == 0 {
+        if !self.has_gap {
             return usual.quality;
         }
-        let ordinary = self.fit_judged.saturating_sub(self.gap_fit_judged);
-        (ordinary as f64 * usual.quality + self.gap_fits_expected)
-            / self.fit_judged as f64
+        self.quality_reference(usual)
+            .map(|(_, expected, _)| expected)
+            .unwrap_or(usual.quality)
     }
 
     /// The share seen through that right views at the same difference allow.
     fn expected_through(&self, usual: &Usual) -> f64 {
-        if self.judged == 0 {
+        if !self.has_gap {
             return 2.0 * usual.through;
         }
-        let ordinary = self.judged.saturating_sub(self.gap_judged);
-        (ordinary as f64 * 2.0 * usual.through + self.gap_through_expected)
-            / self.judged as f64
+        self.through_reference(usual)
+            .map(|(_, expected, _)| expected)
+            .unwrap_or(2.0 * usual.through)
     }
 
-    fn contradicts_by_free_for(&self, group_len: usize, s: &Settings, usual: &Usual) -> bool {
-        if group_len <= 2 && self.pairs < 4 {
+    /// Seen-through surface on a gap pair with no similar-turn reference can condemn by itself.
+    /// Pairs that do have a reference are judged by that reference instead, however high their
+    /// raw seen-through share is.
+    fn strong_gap_free_for(&self, group_len: usize, s: &Settings) -> bool {
+        if !self.has_gap || (group_len <= 2 && self.unreferenced_gap_pairs < 4) {
             return false;
         }
         let scale = if group_len <= 2 { 2 } else { 1 };
+        self.gap_judged >= scale * s.min_judged
+            && self.gap_through / self.gap_judged.max(1) as f64
+                > scale as f64 * GAP_FREE_SPACE_ALONE
+    }
+
+    fn contradicts_by_free_for(&self, group_len: usize, s: &Settings, usual: &Usual) -> bool {
+        let scale = if group_len <= 2 { 2 } else { 1 };
         let min_judged = scale * s.min_judged;
         let through_scale = scale as f64;
-        let has_free = self.judged >= min_judged;
-        let has_fit = self.fit_judged >= min_judged;
-        let through = self.conflict() - self.expected_through(usual);
-        has_free
-            && (through > through_scale * s.contradict_through_alone
-                || (has_fit
-                    && through > through_scale * s.contradict_through
-                    && self.quality() < s.contradict_quality * self.expected_quality(usual)))
+        if !self.has_gap {
+            if group_len <= 2 && self.referenced_pair_count() < 4 {
+                return false;
+            }
+            let has_free = self.judged >= min_judged;
+            let has_fit = self.fit_judged >= min_judged;
+            let through = self.conflict() - self.expected_through(usual);
+            return has_free
+                && (through > through_scale * s.contradict_through_alone
+                    || (has_fit
+                        && through > through_scale * s.contradict_through
+                        && self.quality() < s.contradict_quality * self.expected_quality(usual)));
+        }
+        // Low agreement across a gap is not proof. A large seen-through share is different:
+        // it is surface where the other views measured empty space, so it can condemn alone.
+        let strong_gap_free = self.strong_gap_free_for(group_len, s);
+        let referenced_free = (group_len > 2 || self.referenced_pair_count() >= 4)
+            && self
+                .through_reference(usual)
+                .is_some_and(|(conflict, expected_through, judged)| {
+                    let quality = self.quality_reference(usual);
+                    let has_free = judged >= min_judged;
+                    let has_fit = quality.is_some_and(|(_, _, fit)| fit >= min_judged);
+                    let through = conflict - expected_through;
+                    has_free
+                        && (through > through_scale * s.contradict_through_alone
+                            || (has_fit
+                                && through > through_scale * s.contradict_through
+                                && quality.is_some_and(|(q, expected, _)| {
+                                    q < s.contradict_quality * expected
+                                })))
+                });
+        strong_gap_free || referenced_free
     }
 
     fn contradicts_for(&self, group_len: usize, s: &Settings, usual: &Usual) -> bool {
-        if group_len <= 2 && self.pairs < 4 {
-            return false;
-        }
         let min_fit = if group_len <= 2 {
             2 * s.min_judged
         } else {
@@ -954,9 +1105,22 @@ impl Evidence {
         } else {
             s.contradict_quality_alone
         };
-        let has_fit = self.fit_judged >= min_fit;
-        self.contradicts_by_free_for(group_len, s, usual)
-            || (has_fit && self.quality() < q_bar * self.expected_quality(usual))
+        if !self.has_gap {
+            if group_len <= 2 && self.referenced_pair_count() < 4 {
+                return false;
+            }
+            let has_fit = self.fit_judged >= min_fit;
+            return self.contradicts_by_free_for(group_len, s, usual)
+                || (has_fit && self.quality() < q_bar * self.expected_quality(usual));
+        }
+        let free = self.contradicts_by_free_for(group_len, s, usual);
+        let Some((quality, expected, fit)) = self.quality_reference(usual) else {
+            return free;
+        };
+        if group_len <= 2 && self.referenced_pair_count() < 4 {
+            return free;
+        }
+        free || (fit >= min_fit && quality < q_bar * expected)
     }
 
     #[cfg(test)]
@@ -1214,7 +1378,12 @@ impl Trace {
 /// through. Cheap — no pairing, no solving — so an interface can ask it on every frame and disable
 /// its button with the reason. The rules live here, not in the caller; [`refine_pass`] asks the
 /// same question with the same facts.
-pub fn refusal_facts(kept: usize, not_keyframe: usize, without_view: usize, s: &Settings) -> Option<&'static str> {
+pub fn refusal_facts(
+    kept: usize,
+    not_keyframe: usize,
+    without_view: usize,
+    s: &Settings,
+) -> Option<&'static str> {
     if not_keyframe > 0 {
         return Some("This pass holds frames that were placed by markers or laser lines, and only passes placed by shape or colour can be checked.");
     }
@@ -1280,7 +1449,11 @@ fn gap_marks(stored: &[StoredFrame], kept: &[usize]) -> (Vec<bool>, Vec<usize>) 
     }
     let median = |mut v: Vec<u64>| {
         v.sort_unstable();
-        if v.is_empty() { 0 } else { v[v.len() / 2] }
+        if v.is_empty() {
+            0
+        } else {
+            v[v.len() / 2]
+        }
     };
     let usual_ms = median(times);
     let usual_n = median(numbers);
@@ -1321,7 +1494,10 @@ fn refine_pass_inner(
         .filter(|&i| !stored[i].data.discarded)
         .collect();
     let not_keyframe = kept.iter().filter(|&&i| !stored[i].data.keyframe).count();
-    let without_view = kept.iter().filter(|&&i| stored[i].data.view.is_none()).count();
+    let without_view = kept
+        .iter()
+        .filter(|&&i| stored[i].data.view.is_none())
+        .count();
     if let Some(reason) = refusal_facts(kept.len(), not_keyframe, without_view, s) {
         return refuse(reason);
     }
@@ -1436,8 +1612,11 @@ fn run(
         let lo = band * round as f64;
         let near = pass.neighbours(&poses, lo, band * 0.15)?;
         let mut pairs = pass.choose(&near);
-        let linked_set: BTreeSet<(usize, usize)> =
-            links.iter().filter(|l| !l.firm).map(|l| (l.a, l.b)).collect();
+        let linked_set: BTreeSet<(usize, usize)> = links
+            .iter()
+            .filter(|l| !l.firm)
+            .map(|l| (l.a, l.b))
+            .collect();
         pairs.retain(|p| match done.get(p) {
             None => true,
             // A pair without a link gets another try only if its relative pose moved since last time.
@@ -1455,19 +1634,26 @@ fn run(
         trace.say(format!("round {round}: {} pairs chosen", pairs.len()));
         let found = pass.register(&poses, &pairs, lo + band * 0.15, band * 0.55)?;
         trace.say(format!("round {round}: registered"));
-        let u = *usual.get_or_insert_with(|| {
-            let u = Usual::of(&pairs, &found);
+        // The baseline describes ordinary neighbours, never a view change across a gap. If the
+        // first round has no ordinary pair, wait for a later round instead of learning the bar
+        // from the very cross-gap fits it will judge.
+        let (ordinary_pairs, ordinary_found): (Vec<_>, Vec<_>) = pairs
+            .iter()
+            .zip(&found)
+            .filter(|((a, b), _)| !pass.spans_gap(*a, *b))
+            .map(|(pair, found)| (*pair, (*found).clone()))
+            .unzip();
+        if usual.is_none() && !ordinary_pairs.is_empty() {
+            let u = Usual::of(&ordinary_pairs, &ordinary_found);
             if !strict {
-                frame_q = local_quality(n, &pairs, &found, &u, &s.pair);
+                frame_q = local_quality(n, &ordinary_pairs, &ordinary_found, &u, &s.pair);
             }
-            u
-        });
+            usual = Some(u);
+            view = Some(ViewExpectation::of(pass, &pairs, &found, &u));
+        }
+        let u = usual.unwrap_or(Usual::NONE);
         if view.is_none() {
-            view = Some(if strict {
-                ViewExpectation::none()
-            } else {
-                ViewExpectation::of(pass, &pairs, &found, &u)
-            });
+            view = Some(ViewExpectation::none());
         }
         let view = view.as_ref().expect("the view reference was just set");
         let limits = u.limits(&s.pair);
@@ -1481,22 +1667,38 @@ fn run(
                 ..u
             }
             .limits(&s.pair);
-            if pass.spans_gap(a, b) && !strict {
-                // A gap changes the views, not the rightness of the poses. Judge this pair
-                // against right pairs at the same turn instead of against close neighbours.
-                pair_limits.usual_quality =
-                    view.link_quality_at(pair.rel.angle_deg(), &u);
-                pair_limits.max_through = s.pair.max_through
-                    + 2.0 * view.through_at(pair.rel.angle_deg(), &u);
+            let gap = pass.spans_gap(a, b);
+            let gap_reference = gap
+                .then(|| view.reference_at(pair.rel.angle_deg()))
+                .flatten();
+            if gap {
+                // Rule: a gap is judged by right views at its own turn; close neighbours alone
+                // would condemn right views. Without that reference, this pair gives no negative
+                // evidence and the group stays unchecked rather than being set aside.
+                if !strict {
+                    pair_limits.usual_quality = view.link_quality_at(pair.rel.angle_deg(), &u);
+                }
+                if let Some((_, through)) = gap_reference {
+                    pair_limits.max_through = s.pair.max_through + 2.0 * through;
+                }
             }
             if pair.quality < pair_limits.min_quality * pair_limits.usual_quality {
                 poor_fit += 1;
             }
-            if pair.look.conflict() > pair_limits.max_through {
+            // Without a similar-turn reference only strong free-space evidence speaks against
+            // a gap pair; its fit alone never does.
+            let doubt_limit = if gap && gap_reference.is_none() {
+                GAP_FREE_SPACE_ALONE
+            } else {
+                pair_limits.max_through
+            };
+            if pair.look.conflict() > doubt_limit {
                 doubted.push((a, b));
             }
             counts.ambiguous += usize::from(pair.lead < s.pair.clear_lead);
-            if pair.sound(&pair_limits) {
+            // An unreferenced gap pair is neither positive nor negative evidence: in particular it
+            // must not merge a right island before the gap with a wrong side after it.
+            if (!gap || gap_reference.is_some()) && pair.sound(&pair_limits) {
                 counts.sound += 1;
                 loosened |= !pair.sound(&limits);
                 links.push(link_of(pair, a, b));
@@ -1600,15 +1802,21 @@ fn run(
         let against: Vec<bool> = doubted
             .par_iter()
             .map(|&(a, b)| {
-                let still = look(
-                    &pass.frames[a],
-                    &pass.frames[b],
-                    &pass.rel(&poses, a, b),
-                    &s.pair,
-                )
-                .0
-                .conflict()
-                    > limits.max_through;
+                let rel = pass.rel(&poses, a, b);
+                let limit = if pass.spans_gap(a, b) {
+                    Some(match view.reference_at(rel.angle_deg()) {
+                        Some((_, through)) => s.pair.max_through + 2.0 * through,
+                        None => GAP_FREE_SPACE_ALONE,
+                    })
+                } else {
+                    Some(limits.max_through)
+                };
+                let still = limit.is_some_and(|limit| {
+                    look(&pass.frames[a], &pass.frames[b], &rel, &s.pair)
+                        .0
+                        .conflict()
+                        > limit
+                });
                 let k = adone.fetch_add(1, Ordering::Relaxed) + 1;
                 pass.reporter.emit(
                     "Solving places",
@@ -1648,7 +1856,17 @@ fn run(
     let view = view.unwrap_or_else(ViewExpectation::none);
     trace.say(format!("{usual:?}"));
     Ok((
-        finish(pass, poses, links, parts, last_against, counts, usual, &view, trace)?,
+        finish(
+            pass,
+            poses,
+            links,
+            parts,
+            last_against,
+            counts,
+            usual,
+            &view,
+            trace,
+        )?,
         loosened,
     ))
 }
@@ -1656,7 +1874,10 @@ fn run(
 /// For each frame `a`, pick its closest pair `(a, b)` with `b > a && b - a <= 8` that turns at
 /// least `2.5°` (so dense passes do not inflate quality with correlated speckle noise); if none
 /// reaches `2.5°`, fall back to the smallest `b - a`.
-fn reference_pairs<'a>(pairs: &[(usize, usize)], found: &'a [Option<Pair>]) -> Vec<(usize, &'a Pair)> {
+fn reference_pairs<'a>(
+    pairs: &[(usize, usize)],
+    found: &'a [Option<Pair>],
+) -> Vec<(usize, &'a Pair)> {
     let mut best: BTreeMap<usize, (usize, &'a Pair, bool)> = BTreeMap::new();
     for (&(a, b), pair) in pairs.iter().zip(found) {
         if b <= a || b - a > 8 {
@@ -1761,8 +1982,10 @@ impl Usual {
 /// spanning a gap use this reference; ordinary neighbours keep the old `Usual` limits.
 #[derive(Clone, Debug)]
 struct ViewExpectation {
-    /// Typical right fit for a group judgement, and the fit a link must reach, per 5-degree bin.
+    /// Independent (within-one-side) fit and seen-through references. Cross-gap pairs never
+    /// define this reference: a wrong side must not lower the bar used to judge itself.
     quality: Vec<f64>,
+    /// Unclamped fit for admitting links; verdict references keep the conservative clamp below.
     link_quality: Vec<f64>,
     through: Vec<f64>,
     known: Vec<bool>,
@@ -1770,6 +1993,9 @@ struct ViewExpectation {
 
 impl ViewExpectation {
     const BINS: usize = 11;
+    /// A reference bin is five degrees wide; do not borrow a distant view's quality.
+    const MAX_BIN_DISTANCE: isize = 1;
+    const MIN_REFERENCE_PAIRS: usize = 2;
 
     fn none() -> Self {
         Self {
@@ -1780,19 +2006,15 @@ impl ViewExpectation {
         }
     }
 
-    fn of(
-        pass: &Pass,
-        pairs: &[(usize, usize)],
-        found: &[Option<Pair>],
-        usual: &Usual,
-    ) -> Self {
+    fn of(pass: &Pass, pairs: &[(usize, usize)], found: &[Option<Pair>], usual: &Usual) -> Self {
         let mut near_q: Vec<Vec<f64>> = (0..Self::BINS).map(|_| Vec::new()).collect();
-        let mut gap_q: Vec<Vec<f64>> = (0..Self::BINS).map(|_| Vec::new()).collect();
         let mut near_t: Vec<Vec<f64>> = (0..Self::BINS).map(|_| Vec::new()).collect();
         let s = pass.s;
         for (&(a, b), pair) in pairs.iter().zip(found) {
             let Some(p) = pair.as_ref() else { continue };
-            // A pair that is wrong in another way is not a right-view reference.
+            // A pair that is wrong in another way is not a right-view reference. Seen-through is
+            // not filtered by the neighbour limit: wide right views can legitimately exceed it,
+            // and the robust percentiles below keep isolated bad pairs from setting the reference.
             if p.partners < s.pair.min_partners
                 || p.rms_mm > s.pair.max_rms_mm
                 || p.lead < s.pair.clear_lead
@@ -1806,15 +2028,13 @@ impl ViewExpectation {
                 continue;
             }
             let bin = bin as usize;
-            if pass.spans_gap(a, b) {
-                gap_q[bin].push(p.quality);
-            } else {
+            if !pass.spans_gap(a, b) {
                 near_q[bin].push(p.quality);
                 near_t[bin].push(p.look.conflict());
             }
         }
         let percentile = |v: &Vec<f64>, part: f64| {
-            if v.is_empty() {
+            if v.len() < Self::MIN_REFERENCE_PAIRS {
                 return None;
             }
             let mut v = v.clone();
@@ -1824,49 +2044,41 @@ impl ViewExpectation {
         };
         let mut out = Self::none();
         for bin in 0..Self::BINS {
-            let near = percentile(&near_q[bin], 0.5);
-            let across_high = percentile(&gap_q[bin], 0.8);
-            // Within one side the views are known to be right. Across a gap use the upper
-            // part of the distribution, so a wrong minority cannot lower the reference.
-            let q = match (near, across_high) {
-                (Some(a), Some(b)) => Some(a.max(b)),
-                (Some(a), None) => Some(a),
-                (None, Some(b)) => Some(b),
-                (None, None) => None,
-            };
-            if let Some(q) = q {
+            if let Some(q) = percentile(&near_q[bin], 0.5) {
+                // Only within-one-side pairs are independent evidence, for links and verdicts.
                 out.known[bin] = true;
                 out.quality[bin] = q.min(usual.quality);
                 out.link_quality[bin] = q;
-                // Free space is only relaxed by right pairs within a side, never by a
-                // possibly wrong cross-gap pair.
                 out.through[bin] = percentile(&near_t[bin], 0.8).unwrap_or(usual.through);
             }
         }
         out
     }
 
-    fn at(values: &[f64], known: &[bool], turn: f64, fallback: f64) -> f64 {
-        if !known.iter().any(|&k| k) {
-            return fallback;
-        }
+    fn at(values: &[f64], known: &[bool], turn: f64) -> Option<f64> {
         let bin = (turn / 5.0).floor() as isize;
         let nearest = (0..known.len())
-            .filter(|&i| known[i])
+            .filter(|&i| {
+                known[i] && (i as isize - bin).unsigned_abs() <= Self::MAX_BIN_DISTANCE as usize
+            })
             .min_by_key(|&i| (i as isize - bin).unsigned_abs());
-        nearest.map(|i| values[i]).unwrap_or(fallback)
+        nearest.map(|i| values[i])
     }
 
-    fn quality_at(&self, turn: f64, usual: &Usual) -> f64 {
-        Self::at(&self.quality, &self.known, turn, usual.quality)
+    /// The independent reference for a negative verdict, if this pass measured a similar view.
+    fn reference_at(&self, turn: f64) -> Option<(f64, f64)> {
+        let bin = (turn / 5.0).floor() as isize;
+        let nearest = (0..self.known.len())
+            .filter(|&i| {
+                self.known[i]
+                    && (i as isize - bin).unsigned_abs() <= Self::MAX_BIN_DISTANCE as usize
+            })
+            .min_by_key(|&i| (i as isize - bin).unsigned_abs())?;
+        Some((self.quality[nearest], self.through[nearest]))
     }
 
     fn link_quality_at(&self, turn: f64, usual: &Usual) -> f64 {
-        Self::at(&self.link_quality, &self.known, turn, usual.quality)
-    }
-
-    fn through_at(&self, turn: f64, usual: &Usual) -> f64 {
-        Self::at(&self.through, &self.known, turn, usual.through)
+        Self::at(&self.link_quality, &self.known, turn).unwrap_or(usual.quality)
     }
 }
 
@@ -2176,25 +2388,39 @@ fn check_main_place(
         return PlaceProof::NoEvidence;
     }
     let ff = &pass.frames[f];
-    let (mut judged, mut through) = (0usize, 0usize);
+    let (mut judged, mut through) = (0usize, 0.0f64);
+    let (mut gap_judged, mut gap_through) = (0usize, 0.0f64);
     let mut allowed = 0.0;
     for &g in partners {
         let rel = pass.rel(poses, f, g);
-        let (look, _) = look(ff, &pass.frames[g], &rel, &s.pair);
-        let pair_judged = look.judged[0] + look.judged[1];
-        judged += pair_judged;
-        through += look.through[0] + look.through[1];
-        let expected = if pass.spans_gap(f, g) {
-            view.through_at(rel.angle_deg(), usual)
+        let gap = pass.spans_gap(f, g);
+        let expected = if gap {
+            view.reference_at(rel.angle_deg())
+                .map(|(_, through)| through)
         } else {
-            usual.through
+            Some(usual.through)
         };
+        let (look, _) = look(ff, &pass.frames[g], &rel, &s.pair);
+        let (pair_conflict, pair_judged) = look.evidence();
+        let pair_through = pair_conflict * pair_judged as f64;
+        if gap && expected.is_none() {
+            // No similar right view: only a large seen-through share is evidence, never fit.
+            gap_judged += pair_judged;
+            gap_through += pair_through;
+            continue;
+        }
+        let expected = expected.expect("ordinary and referenced gap pairs have a reference");
+        judged += pair_judged;
+        through += pair_through;
         allowed += 2.0 * expected * pair_judged as f64;
+    }
+    if gap_judged >= s.min_judged && gap_through / gap_judged.max(1) as f64 > GAP_FREE_SPACE_ALONE {
+        return PlaceProof::Condemn;
     }
     if judged < s.min_judged {
         return PlaceProof::NoEvidence;
     }
-    if through as f64 / judged as f64 - allowed / judged as f64 > s.contradict_through_alone {
+    if through / judged as f64 - allowed / judged as f64 > s.contradict_through_alone {
         PlaceProof::Condemn
     } else {
         PlaceProof::Proven
@@ -2270,11 +2496,7 @@ fn prove_main_places(
     // parallel, and the proven join the settled set for the next round.
     for round in 0..4 {
         let snapshot = trusted.clone();
-        let remaining: Vec<usize> = tested
-            .iter()
-            .copied()
-            .filter(|&i| !done[i])
-            .collect();
+        let remaining: Vec<usize> = tested.iter().copied().filter(|&i| !done[i]).collect();
         if remaining.is_empty() {
             break;
         }
@@ -2353,7 +2575,10 @@ fn moves_beyond_noise(
     own: &[Link],
     s: &Settings,
 ) -> bool {
-    let agreeing: Vec<&Link> = own.iter().filter(|l| !l.firm && agrees(l, solved, s)).collect();
+    let agreeing: Vec<&Link> = own
+        .iter()
+        .filter(|l| !l.firm && agrees(l, solved, s))
+        .collect();
     let mut ratios: Vec<f64> = Vec::new();
     for (k, &i) in main.iter().enumerate() {
         if moves[k] <= s.min_move_mm {
@@ -2398,6 +2623,28 @@ fn moves_beyond_noise(
     ratios[ratios.len() / 2] >= s.move_noise_ratio
 }
 
+/// A gap or a new capture session ends a part for verdicts. Cross-gap pairs judge the sides
+/// against each other; they must not carry a right island into the wrong side's set-aside.
+fn split_at_gaps(pass: &Pass, parts: Vec<Vec<usize>>) -> Vec<Vec<usize>> {
+    let mut sides: Vec<Vec<usize>> = Vec::new();
+    for part in parts {
+        let mut side = Vec::new();
+        for i in part {
+            if side
+                .last()
+                .is_some_and(|&previous| pass.spans_gap(previous, i))
+            {
+                sides.push(std::mem::take(&mut side));
+            }
+            side.push(i);
+        }
+        if !side.is_empty() {
+            sides.push(side);
+        }
+    }
+    sides
+}
+
 /// Decides about the groups, proves the poses on hidden links, and writes the report.
 #[allow(clippy::too_many_arguments)]
 fn finish(
@@ -2413,6 +2660,7 @@ fn finish(
 ) -> Result<Report, Cancelled> {
     let s = pass.s;
     let n = pass.frames.len();
+    parts = split_at_gaps(pass, parts);
     pass.reporter.emit("Weighing hidden frames", 0.62);
     let frame_points: Vec<usize> = (0..n)
         .map(|i| pass.stored[pass.kept[i]].data.points.len())
@@ -2440,14 +2688,33 @@ fn finish(
         report.decision = Decision::Unchanged(reason.into());
         Ok(report)
     };
-    let Some(mut main_at) = (0..parts.len()).max_by_key(|&g| (points(&parts[g]), std::cmp::Reverse(g)))
-    else {
+    let select_main = |parts: &[Vec<usize>]| -> Option<(usize, usize)> {
+        let mut main_at =
+            (0..parts.len()).max_by_key(|&g| (points(&parts[g]), std::cmp::Reverse(g)))?;
+        // Rule: the first stored side is the gap reference, so a wrong later majority can be found.
+        // This is a temporal prior, not proof; a wrong first side remains a documented limitation.
+        let anchor = (0..parts.len()).find(|&g| {
+            g != main_at
+                && parts[g][0] == 0
+                && parts[g].len() >= 3
+                && pass.spans_gap(0, parts[main_at][0])
+        });
+        if let Some(g) = anchor {
+            main_at = g;
+        }
+        let min_main = if anchor.is_some() {
+            3
+        } else {
+            s.min_frames.min(n / 4).max(3)
+        };
+        Some((main_at, min_main))
+    };
+    let Some((mut main_at, mut min_main)) = select_main(&parts) else {
         return refuse(
             report,
             "The pass has too few stored frames to check them against each other.",
         );
     };
-    let min_main = s.min_frames.min(n / 4).max(3);
     let mut main = parts[main_at].clone();
     if main.len() < min_main {
         return refuse(
@@ -2459,11 +2726,10 @@ fn finish(
     // Check `main` against itself before judging any other frames against it: a contaminated main
     // group would throw out right frames. If contradictions remain, try to split into agreeing
     // sides; continue only if one side is clearly better supported and consistent within itself.
-    let self_max_through = usual.limits(&s.pair).max_through;
     let middles: Vec<DVec3> = pass.frames.iter().map(|f| f.centre.as_dvec3()).collect();
     for split_try in 0..2 {
         pass.cancelled()?;
-        let (judged, bad) = pass.self_contradictions(&main, &solved, self_max_through);
+        let (judged, bad) = pass.self_contradictions(&main, &solved, &usual, view);
         if !is_self_contradictory(judged, bad.len()) {
             break;
         }
@@ -2477,7 +2743,7 @@ fn finish(
         all_conflicts.dedup();
         let agreeing_pairs: Vec<(usize, usize)> = links
             .iter()
-            .filter(|l| !l.firm && agrees(l, &solved, s))
+            .filter(|l| !l.firm && agrees(l, &solved, s) && !pass.spans_gap(l.a, l.b))
             .map(|l| (l.a, l.b))
             .collect();
         let Some((winner, new_parts)) =
@@ -2519,14 +2785,24 @@ fn finish(
         for &i in &winner {
             solved[i] = re_solved.poses[i];
         }
-        parts = new_parts;
-        main_at = parts
-            .iter()
-            .position(|p| p == &winner)
-            .expect("winner in new_parts");
-        main = winner;
+        parts = split_at_gaps(pass, new_parts);
+        let Some((new_main_at, new_min_main)) = select_main(&parts) else {
+            return refuse(
+                report,
+                "The pass has too few stored frames to check them against each other.",
+            );
+        };
+        main_at = new_main_at;
+        min_main = new_min_main;
+        main = parts[main_at].clone();
+        if main.len() < min_main {
+            return refuse(
+                report,
+                "Too few frames fit together to check the scan: they share too little shape, or something in view did not move with the part.",
+            );
+        }
         if split_try == 1 {
-            let (judged2, bad2) = pass.self_contradictions(&main, &solved, self_max_through);
+            let (judged2, bad2) = pass.self_contradictions(&main, &solved, &usual, view);
             if is_self_contradictory(judged2, bad2.len()) {
                 return refuse(
                     report,
@@ -2762,7 +3038,10 @@ fn finish(
                 changed = main.iter().copied().filter(|&i| i != anchor).collect();
             } else {
                 report.moved = false;
-                trace.say("whole-pass move refused: the moves stay within the noise of the pair fits".into());
+                trace.say(
+                    "whole-pass move refused: the moves stay within the noise of the pair fits"
+                        .into(),
+                );
                 why = String::from(
                     "No clear gain: the new places differ from the stored ones by no more than the depth noise itself moves a pair fit, so the pass is left as stored.",
                 );
@@ -2785,7 +3064,7 @@ fn finish(
     if report.moved {
         changed.iter().for_each(|&i| poses[i] = solved[i]);
         // Never report "improved" if the final kept poses contradict each other in free space.
-        let (judged, bad) = pass.self_contradictions(&main, &poses, self_max_through);
+        let (judged, bad) = pass.self_contradictions(&main, &poses, &usual, view);
         if is_self_contradictory(judged, bad.len()) {
             trace.say(format!(
                 "final moved main contradicts itself: {} of {judged} pairs; reverting move",
@@ -2846,13 +3125,32 @@ fn finish(
             });
         let place = places.swap_remove(0);
         let e = place.evidence;
+        let min_fit = if part.len() <= 2 {
+            2 * s.min_judged
+        } else {
+            s.min_judged
+        };
+        let gap_unchecked = e.has_gap
+            && e.quality_reference(&usual)
+                .map_or(true, |(_, _, fit)| fit < min_fit);
         verdicts[g] = if place.contradicts && !excused {
             aside.push(g);
-            let fits = 100.0 * (e.quality() / e.expected_quality(&usual)).min(1.0);
+            // Report the same referenced evidence that condemned the place, not raw gap pairs.
+            let (actual_q, expected_q) = e.quality_reference(&usual).map_or(
+                (e.quality(), e.expected_quality(&usual)),
+                |(q, expected, _)| (q, expected),
+            );
+            let actual_through = if e.strong_gap_free_for(part.len(), s) {
+                e.gap_through / e.gap_judged.max(1) as f64
+            } else {
+                e.through_reference(&usual)
+                    .map_or(e.conflict(), |(conflict, _, _)| conflict)
+            };
+            let fits = 100.0 * (actual_q / expected_q.max(1e-9)).min(1.0);
             Verdict::SetAside(if e.contradicts_by_free_for(part.len(), s, &usual) {
                 format!(
                     "It lies where the rest of the pass saw empty space ({:.1} % of the compared points), and {fits:.0} % of the shared surface fits.",
-                    100.0 * e.conflict()
+                    100.0 * actual_through
                 )
             } else {
                 format!("Only {fits:.0} % of the surface it shares with the rest of the pass fits.")
@@ -2870,6 +3168,10 @@ fn finish(
             Verdict::NotChecked(
                 "Too little surface is shared with the rest of the pass to tell.".into(),
             )
+        } else if gap_unchecked {
+            Verdict::NotChecked(
+                "The views across the gap have no similar right views to judge this place.".into(),
+            )
         } else if excused {
             Verdict::NotChecked("It does not fit the rest of the pass as stored, but would fit if the rest had drifted, which could not be proven.".into())
         } else if place.motion.is_none() {
@@ -2881,14 +3183,19 @@ fn finish(
         } else {
             Verdict::NotChecked("It does not contradict the rest of the pass, but too little shape holds its exact place.".into())
         };
-        if let (false, false, Some(motion)) = (place.contradicts, ambiguous_jump, place.motion) {
+        if let (false, false, false, Some(motion)) = (
+            place.contradicts,
+            ambiguous_jump,
+            gap_unchecked,
+            place.motion,
+        ) {
             for &i in part {
                 poses[i] = motion.then(&pass.poses[i]);
             }
         }
     }
     if !report.moved && !aside.is_empty() {
-        let (judged, bad) = pass.self_contradictions(&main, &poses, self_max_through);
+        let (judged, bad) = pass.self_contradictions(&main, &poses, &usual, view);
         if is_self_contradictory(judged, bad.len()) {
             trace.say(format!(
                 "stored main contradicts itself: {} of {judged} pairs; refusing set-aside",
@@ -2910,8 +3217,7 @@ fn finish(
         }
     }
     pass.reporter.emit("Proving kept places", 0.86);
-    let condemned =
-        prove_main_places(pass, &main, &poses, &set_aside_frame, &usual, view, trace);
+    let condemned = prove_main_places(pass, &main, &poses, &set_aside_frame, &usual, view, trace);
     pass.reporter.emit("Proving kept places", 0.95);
     if !condemned.is_empty() {
         for &i in &condemned {
@@ -2943,7 +3249,15 @@ fn finish(
         }
     }
     let lost: usize = aside.iter().map(|g| points(&parts[*g])).sum();
-    if lost as f64 > s.max_set_aside * all_points as f64 {
+    // The referenced first side may judge a later majority wrong; all other set-asides keep the
+    // usual majority safeguard.
+    let anchored_gap_set_aside = parts[main_at].first() == Some(&0)
+        && parts[main_at].len() >= 3
+        && !aside.is_empty()
+        && aside
+            .iter()
+            .all(|&g| pass.spans_gap(parts[main_at][0], parts[g][0]));
+    if lost as f64 > s.max_set_aside * all_points as f64 && !anchored_gap_set_aside {
         report.moved = false;
         return refuse(report, "The scan falls into parts that contradict each other, and none is clearly the right one.");
     }
@@ -2965,9 +3279,7 @@ fn finish(
     let unchecked: usize = parts
         .iter()
         .zip(&verdicts)
-        .filter(|(_, v)| {
-            matches!(v, Verdict::NotChecked(reason) if !reason.contains(STAYED_MARK))
-        })
+        .filter(|(_, v)| matches!(v, Verdict::NotChecked(reason) if !reason.contains(STAYED_MARK)))
         .map(|(p, _)| p.len())
         .sum();
     let sparse_views = pass.frames.iter().filter(|f| f.sparse_view).count() * 10 > n;
@@ -3031,11 +3343,7 @@ fn finish(
                 );
             } else {
                 let first = &but[0];
-                let cap = format!(
-                    "{}{}",
-                    first[..1].to_uppercase(),
-                    &first[1..]
-                );
+                let cap = format!("{}{}", first[..1].to_uppercase(), &first[1..]);
                 let tail = if but.len() == 2 {
                     format!("{cap}, and {}.", but[1])
                 } else {
@@ -3112,13 +3420,25 @@ mod tests {
     fn the_cheap_refusal_asks_the_same_questions_in_the_same_order_as_the_check() {
         let s = Settings::default();
         // Frames placed by markers or laser lines refuse first, whatever else is wrong.
-        assert!(refusal_facts(0, 1, 0, &s).unwrap().contains("markers or laser lines"));
-        assert!(refusal_facts(3, 1, 3, &s).unwrap().contains("markers or laser lines"));
+        assert!(refusal_facts(0, 1, 0, &s)
+            .unwrap()
+            .contains("markers or laser lines"));
+        assert!(refusal_facts(3, 1, 3, &s)
+            .unwrap()
+            .contains("markers or laser lines"));
         // Too few kept frames, then too many without the free-space view.
-        assert!(refusal_facts(s.min_frames - 1, 0, 0, &s).unwrap().contains("too few"));
-        assert!(refusal_facts(s.min_frames, 0, s.min_frames / 10 + 1, &s).unwrap().contains("empty space"));
+        assert!(refusal_facts(s.min_frames - 1, 0, 0, &s)
+            .unwrap()
+            .contains("too few"));
+        assert!(refusal_facts(s.min_frames, 0, s.min_frames / 10 + 1, &s)
+            .unwrap()
+            .contains("empty space"));
         assert_eq!(refusal_facts(s.min_frames, 0, s.min_frames / 10, &s), None);
-        assert_eq!(refusal_facts(100, 0, 10, &s), None, "a tenth without views is allowed");
+        assert_eq!(
+            refusal_facts(100, 0, 10, &s),
+            None,
+            "a tenth without views is allowed"
+        );
         assert!(refusal_facts(100, 0, 11, &s).is_some());
     }
 
@@ -3134,7 +3454,10 @@ mod tests {
         assert!(r.judged());
         let mut r = unchanged(&[], "");
         r.decision = Decision::Changed;
-        assert!(r.judged(), "a changed pass was judged, whatever its groups say");
+        assert!(
+            r.judged(),
+            "a changed pass was judged, whatever its groups say"
+        );
     }
 
     #[test]
@@ -3155,7 +3478,10 @@ mod tests {
         let mut r = unchanged(&[], "Every frame fits its neighbours as stored.");
         r.groups = vec![group(&[0, 1, 2], Verdict::Main)];
         r.sparse_views = true;
-        assert!(!r.found_good(), "sparse views mean only a partial judgement");
+        assert!(
+            !r.found_good(),
+            "sparse views mean only a partial judgement"
+        );
         // A refusal and a changed pass are never "good".
         assert!(!unchanged(&[], "too few frames").found_good());
         let mut r = unchanged(&[], "Every frame fits its neighbours as stored.");
@@ -3165,7 +3491,10 @@ mod tests {
         let mut r = unchanged(&[], "No clear gain: every frame that would move stands where the rest of the pass saw empty space, so the pass is left as stored.");
         r.groups = vec![group(&[0, 1, 2], Verdict::Main)];
         assert!(r.judged() && !r.found_good());
-        assert!(!r.partly_judged(), "a 'no clear gain' pass was judged, not partly");
+        assert!(
+            !r.partly_judged(),
+            "a 'no clear gain' pass was judged, not partly"
+        );
     }
 
     #[test]
@@ -3259,7 +3588,11 @@ mod tests {
         };
         let q = local_quality(n, &pairs, &found, &usual, &PairSettings::default());
         assert_eq!(q[5], 0.9);
-        assert!((q[25] - 0.72).abs() < 1e-9, "never below four fifths: {}", q[25]);
+        assert!(
+            (q[25] - 0.72).abs() < 1e-9,
+            "never below four fifths: {}",
+            q[25]
+        );
     }
 
     #[test]
@@ -3270,13 +3603,127 @@ mod tests {
         };
         let e = Evidence {
             pairs: 10,
-            through: 0,
+            through: 0.0,
             judged: 0,
             fit_judged: 1000,
             fits: 500.0,
             ..Evidence::default()
         };
         assert!(e.contradicts(&Settings::default(), &usual));
+    }
+
+    #[test]
+    fn a_gap_without_a_similar_right_view_needs_strong_free_space() {
+        let usual = Usual {
+            quality: 0.98,
+            through: 0.0,
+        };
+        // Rule: low fit across a gap is not proof. Without a similar right view, only surface
+        // clearly seen through (over 5 %) condemns; 1 % and a poor fit leave the frames in place.
+        let e = Evidence {
+            pairs: 10,
+            through: 10.0,
+            judged: 1000,
+            fit_judged: 1000,
+            fits: 100.0,
+            has_gap: true,
+            gap_through: 10.0,
+            gap_judged: 1000,
+            unreferenced_gap_pairs: 10,
+            ..Evidence::default()
+        };
+        assert!(!e.contradicts(&Settings::default(), &usual));
+        assert!(!e.contradicts_by_free(&Settings::default(), &usual));
+        let strong = Evidence {
+            through: 60.0,
+            gap_through: 60.0,
+            ..e
+        };
+        assert!(strong.contradicts_by_free(&Settings::default(), &usual));
+        assert!(strong.contradicts(&Settings::default(), &usual));
+        let referenced = Evidence {
+            referenced_pairs: 10,
+            referenced_fit_judged: 1000,
+            referenced_fits: 100.0,
+            referenced_expected_fits: 980.0,
+            referenced_judged: 1000,
+            ..e
+        };
+        assert!(referenced.contradicts(&Settings::default(), &usual));
+    }
+
+    #[test]
+    fn a_similar_right_view_sets_the_gap_free_space_limit() {
+        let usual = Usual {
+            quality: 0.98,
+            through: 0.0,
+        };
+        // Right views at this turn also see 20 % through and allow twice that. The raw share must
+        // not fall back to the 5 % unreferenced rule, and the good fit is not a contradiction.
+        let e = Evidence {
+            pairs: 10,
+            through: 200.0,
+            judged: 1000,
+            fit_judged: 1000,
+            fits: 950.0,
+            has_gap: true,
+            referenced_pairs: 10,
+            referenced_fit_judged: 1000,
+            referenced_fits: 950.0,
+            referenced_expected_fits: 980.0,
+            referenced_judged: 1000,
+            referenced_through: 200.0,
+            referenced_expected_through: 400.0,
+            ..Evidence::default()
+        };
+        assert!(!e.strong_gap_free_for(3, &Settings::default()));
+        assert!(!e.contradicts(&Settings::default(), &usual));
+    }
+
+    #[test]
+    fn tiny_free_space_samples_never_pool_into_a_contradiction() {
+        let mut e = Evidence::default();
+        let tiny = Look {
+            judged: [25, 25],
+            through: [2, 2],
+            covered: [25, 25],
+        };
+        for _ in 0..6 {
+            e.add(tiny, 0.0, None, true);
+        }
+        // Raw totals would be 24 through of 300 (8 %), but every pair's own conflict is zero.
+        assert_eq!(e.pairs, 6);
+        assert_eq!(e.judged, 0);
+        assert_eq!(e.gap_judged, 0);
+        assert!(!e.contradicts_by_free_for(3, &Settings::default(), &Usual::NONE));
+        assert!(!e.contradicts_for(3, &Settings::default(), &Usual::NONE));
+    }
+
+    #[test]
+    fn only_eligible_pairs_count_towards_a_small_groups_four_pair_gate() {
+        let s = Settings::default();
+        let usual = Usual {
+            quality: 1.0,
+            through: 0.0,
+        };
+        let mut e = Evidence {
+            pairs: 4,
+            judged: 1000,
+            fit_judged: 1000,
+            fits: 100.0,
+            has_gap: true,
+            referenced_pairs: 1,
+            unreferenced_gap_pairs: 3,
+            referenced_fit_judged: 1000,
+            referenced_fits: 100.0,
+            referenced_expected_fits: 1000.0,
+            referenced_judged: 1000,
+            ..Evidence::default()
+        };
+        assert!(!e.contradicts_for(1, &s, &usual));
+        e.pairs = 7;
+        e.referenced_pairs = 4;
+        assert!(e.contradicts_for(1, &s, &usual));
     }
 
     #[test]
@@ -3388,21 +3835,31 @@ mod tests {
                 t: p.t + DVec3::new(0.0, i as f64 * 0.2, 0.0),
             })
             .collect();
-        assert!(!has_jump_between(&main, &drifted, &solved, &middles, &s, 0, 19));
+        assert!(!has_jump_between(
+            &main, &drifted, &solved, &middles, &s, 0, 19
+        ));
 
         // Single outlier frame at 10 (5 mm off, then back) -> not a jump across the pass.
         let mut outlier = solved.clone();
         outlier[10].t.y += 5.0;
-        assert!(!has_jump_between(&main, &outlier, &solved, &middles, &s, 0, 19));
+        assert!(!has_jump_between(
+            &main, &outlier, &solved, &middles, &s, 0, 19
+        ));
 
         // Real jump of 5 mm from frame 10 onward -> detected.
         let mut jumped = solved.clone();
         for p in &mut jumped[10..] {
             p.t.y += 5.0;
         }
-        assert!(has_jump_between(&main, &jumped, &solved, &middles, &s, 0, 19));
-        assert!(!has_jump_between(&main, &jumped, &solved, &middles, &s, 0, 9));
-        assert!(!has_jump_between(&main, &jumped, &solved, &middles, &s, 10, 19));
+        assert!(has_jump_between(
+            &main, &jumped, &solved, &middles, &s, 0, 19
+        ));
+        assert!(!has_jump_between(
+            &main, &jumped, &solved, &middles, &s, 0, 9
+        ));
+        assert!(!has_jump_between(
+            &main, &jumped, &solved, &middles, &s, 10, 19
+        ));
     }
 
     #[test]
@@ -3463,7 +3920,7 @@ mod tests {
         // 2 * usual.through (0.006) it is 0.002 <= 0.005: only poor fit contradicts here.
         let e = Evidence {
             pairs: 6,
-            through: 8,
+            through: 8.0,
             judged: 1000,
             fits: 500.0,
             fit_judged: 1000,
@@ -3475,7 +3932,7 @@ mod tests {
         // conflict (0.7 % vs 1.0 %) does not set it aside, while clear conflict (2 %) still does.
         let borderline = Evidence {
             pairs: 5,
-            through: 7,
+            through: 7.0,
             judged: 1000,
             fits: 800.0,
             fit_judged: 1000,
@@ -3490,7 +3947,7 @@ mod tests {
         assert!(!borderline.contradicts_for(2, &s, &clean));
         let clear = Evidence {
             pairs: 5,
-            through: 20,
+            through: 20.0,
             judged: 1000,
             fits: 400.0,
             fit_judged: 1000,

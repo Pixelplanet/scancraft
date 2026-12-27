@@ -13,7 +13,7 @@ use scancraft_driver::mock::MockMotion;
 use scancraft_driver::{MockDevice, ScanConfig, TrackingMode, TurntableMode};
 use scancraft_slam::{Keyframe, KeyframeData, Tracker};
 
-use super::check_pass_ops::{CHECK_PASS_FIRST, CheckProposal};
+use super::check_pass_ops::{CheckProposal, CHECK_PASS_FIRST};
 use super::tests::*;
 use super::*;
 use crate::check_pass::{self as check, Progress, RunInput};
@@ -42,7 +42,11 @@ fn motion() -> MockMotion {
 fn pass_app(dir: &std::path::Path, color_texture: bool) -> (ScanCraftApp, MockMotion, u32) {
     let motion = motion();
     let mut app = recording_app_motion(dir, motion);
-    let config = plain(TrackingMode::Feature, TurntableMode::HandheldFreeform, color_texture);
+    let config = plain(
+        TrackingMode::Feature,
+        TurntableMode::HandheldFreeform,
+        color_texture,
+    );
     let id = capture_pass(&mut app, config, 70);
     (app, motion, id)
 }
@@ -125,13 +129,19 @@ fn state(app: &ScanCraftApp) -> String {
 fn rework_frames(app: &mut ScanCraftApp, id: u32, change: &dyn Fn(&mut KeyframeData)) {
     let config = {
         let p = pass(app, id);
-        crate::project::tracker_config(&p.meta.scan_config, p.meta.device.as_ref(), p.meta.dense_marker_fusion, p.meta.one_layer_fusion)
+        crate::project::tracker_config(
+            &p.meta.scan_config,
+            p.meta.device.as_ref(),
+            p.meta.dense_marker_fusion,
+            p.meta.one_layer_fusion,
+        )
     };
     let mut data = keyframe_data(app, id);
     for d in &mut data {
         change(d);
     }
-    let tracker = Tracker::from_keyframes(config, data.into_iter().map(Keyframe::from_data).collect());
+    let tracker =
+        Tracker::from_keyframes(config, data.into_iter().map(Keyframe::from_data).collect());
     let p = app.passes.iter_mut().find(|p| p.id == id).unwrap();
     p.tracker = Arc::new(Mutex::new(tracker));
     p.keyframes = KeyframeInfo::list(&p.tracker.lock().unwrap());
@@ -141,14 +151,22 @@ fn rework_frames(app: &mut ScanCraftApp, id: u32, change: &dyn Fn(&mut KeyframeD
 /// the middle of the pass's points, in the tracker, in their colour pictures and (when `log_too`)
 /// in the tracking log: a live scan that tracked those frames wrong. Returns the turned
 /// keyframes' ids.
-fn turn_frames(app: &mut ScanCraftApp, id: u32, range: std::ops::Range<usize>, deg: f32, log_too: bool) -> Vec<u64> {
+fn turn_frames(
+    app: &mut ScanCraftApp,
+    id: u32,
+    range: std::ops::Range<usize>,
+    deg: f32,
+    log_too: bool,
+) -> Vec<u64> {
     let data = keyframe_data(app, id);
     let ids: HashSet<u64> = range.map(|i| data[i].id).collect();
     let centre = {
         let t = pass(app, id).tracker.lock().unwrap();
         let pts = t.fused_points();
         let n = (pts.len() as f32).max(1.0);
-        pts.iter().fold(Vec3::ZERO, |a, p| a + Vec3::from_slice(&p.position)) / n
+        pts.iter()
+            .fold(Vec3::ZERO, |a, p| a + Vec3::from_slice(&p.position))
+            / n
     };
     let r = Quat::from_rotation_z(deg.to_radians());
     let turn = Transform::from_rotation_translation(r, centre - r * centre);
@@ -202,9 +220,41 @@ fn turn_frames(app: &mut ScanCraftApp, id: u32, range: std::ops::Range<usize>, d
     ids.into_iter().collect()
 }
 
+/// Applies one wrong tracking motion to the listed stored frames. The tracking log's times and
+/// numbers stay unchanged: they are what the check uses to see the gap.
+fn move_stored_frames(app: &mut ScanCraftApp, id: u32, ids: &HashSet<u64>, motion: Transform) {
+    rework_frames(app, id, &|d| {
+        if ids.contains(&d.id) {
+            d.pose = compose(&motion, &d.pose);
+        }
+    });
+}
+
+/// Distance between two poses at four marks, and their turn. This does not let a pure turn hide
+/// behind an unchanged sensor translation.
+fn pose_delta(a: Transform, b: Transform) -> (f32, f32) {
+    let marks = [
+        Vec3::ZERO,
+        Vec3::X * 300.0,
+        Vec3::Y * 300.0,
+        Vec3::Z * 300.0,
+    ];
+    let mm = marks
+        .iter()
+        .map(|m| a.transform_point3(*m).distance(b.transform_point3(*m)))
+        .fold(0.0f32, f32::max);
+    let deg = scancraft_align::rotation_angle(a.rotation, b.rotation).to_degrees();
+    (mm, deg)
+}
+
 /// Each kept keyframe's pose error against the simulator's truth, after the best rigid fit over
 /// the keyframes in `fit_over`: (id, worst mm at four marks, deg) per frame.
-fn pose_errors(app: &ScanCraftApp, id: u32, motion: &MockMotion, fit_over: &HashSet<u64>) -> Vec<(u64, f32, f32)> {
+fn pose_errors(
+    app: &ScanCraftApp,
+    id: u32,
+    motion: &MockMotion,
+    fit_over: &HashSet<u64>,
+) -> Vec<(u64, f32, f32)> {
     let p = pass(app, id);
     let config = p.meta.scan_config.clone();
     let mut frame_of: HashMap<u64, u64> = HashMap::new();
@@ -215,7 +265,12 @@ fn pose_errors(app: &ScanCraftApp, id: u32, motion: &MockMotion, fit_over: &Hash
             }
         }
     }
-    let marks = [Vec3::ZERO, Vec3::X * 300.0, Vec3::Y * 300.0, Vec3::Z * 300.0];
+    let marks = [
+        Vec3::ZERO,
+        Vec3::X * 300.0,
+        Vec3::Y * 300.0,
+        Vec3::Z * 300.0,
+    ];
     let t = p.tracker.lock().unwrap();
     let mut pairs: Vec<(Vec3, Vec3)> = Vec::new();
     let mut rows: Vec<(u64, Transform, Transform)> = Vec::new();
@@ -223,7 +278,9 @@ fn pose_errors(app: &ScanCraftApp, id: u32, motion: &MockMotion, fit_over: &Hash
         if k.discarded {
             continue;
         }
-        let Some(&f) = frame_of.get(&k.id) else { continue };
+        let Some(&f) = frame_of.get(&k.id) else {
+            continue;
+        };
         let want = MockDevice::scan_truth(&config, motion, f);
         rows.push((k.id, k.pose, want));
         if fit_over.contains(&k.id) {
@@ -232,7 +289,9 @@ fn pose_errors(app: &ScanCraftApp, id: u32, motion: &MockMotion, fit_over: &Hash
             }
         }
     }
-    let fit = scancraft_align::fit_pairs(&pairs).expect("enough pairs to fit").transform;
+    let fit = scancraft_align::fit_pairs(&pairs)
+        .expect("enough pairs to fit")
+        .transform;
     rows.into_iter()
         .map(|(id, got, want)| {
             let got = compose(&fit, &got);
@@ -250,7 +309,9 @@ fn worst(errors: &[(u64, f32, f32)], ids: &HashSet<u64>) -> (f32, f32) {
     errors
         .iter()
         .filter(|(id, _, _)| ids.contains(id))
-        .fold((0.0f32, 0.0f32), |(mm, deg), (_, m, d)| (mm.max(*m), deg.max(*d)))
+        .fold((0.0f32, 0.0f32), |(mm, deg), (_, m, d)| {
+            (mm.max(*m), deg.max(*d))
+        })
 }
 
 /// Opens the card, runs the check and waits for the answer.
@@ -262,7 +323,9 @@ fn run_check(app: &mut ScanCraftApp, id: u32) {
     assert!(app.check_pass_run().is_some(), "{}", app.status);
     wait_for_jobs(app, JOB);
     assert!(
-        app.check_pass.as_ref().is_some_and(|c| c.proposal.is_some()),
+        app.check_pass
+            .as_ref()
+            .is_some_and(|c| c.proposal.is_some()),
         "no answer: {}",
         app.status
     );
@@ -314,15 +377,23 @@ fn check_repairs_a_turned_group_and_undo_and_redo_are_bit_for_bit() {
     let before = pose_errors(&app, id, &motion, &all);
     let (mm0, deg0) = worst(&before, &all);
     println!("live pass: worst {mm0:.2} mm / {deg0:.2} deg against the truth");
-    assert!(mm0 < 10.0 && deg0 < 3.0, "the live pass tracks well: {mm0} mm {deg0} deg");
+    assert!(
+        mm0 < 10.0 && deg0 < 3.0,
+        "the live pass tracks well: {mm0} mm {deg0} deg"
+    );
 
     // The last third turned by 6 degrees: a fault the check can see.
-    let turned: HashSet<u64> = turn_frames(&mut app, id, n * 2 / 3..n, 6.0, false).into_iter().collect();
+    let turned: HashSet<u64> = turn_frames(&mut app, id, n * 2 / 3..n, 6.0, false)
+        .into_iter()
+        .collect();
     let good: HashSet<u64> = all.difference(&turned).copied().collect();
     let corrupted = pose_errors(&app, id, &motion, &good);
     let (mm1, deg1) = worst(&corrupted, &turned);
     println!("turned group: worst {mm1:.2} mm / {deg1:.2} deg against the truth");
-    assert!(deg1 > 3.0, "the fault is visible against the truth: {deg1} deg");
+    assert!(
+        deg1 > 3.0,
+        "the fault is visible against the truth: {deg1} deg"
+    );
 
     // The check in the app finds and repairs it.
     run_check(&mut app, id);
@@ -350,10 +421,19 @@ fn check_repairs_a_turned_group_and_undo_and_redo_are_bit_for_bit() {
     let old_discarded = old_data.iter().filter(|d| d.discarded).count();
     app.use_check_result();
     assert!(app.check_pass.is_none(), "the card is decided");
-    assert_eq!(app.history.undo_label(), Some("Check Pass"), "one undo step: {}", app.status);
+    assert_eq!(
+        app.history.undo_label(),
+        Some("Check Pass"),
+        "one undo step: {}",
+        app.status
+    );
     {
         let p = pass(&app, id);
-        let checked = p.meta.pass_checked.as_ref().expect("the pass remembers the check");
+        let checked = p
+            .meta
+            .pass_checked
+            .as_ref()
+            .expect("the pass remembers the check");
         assert_eq!(checked.moved, moved.0 as u64);
         assert_eq!(checked.set_aside, set_aside as u64);
         assert!(checked.median_mm > 0.0);
@@ -366,7 +446,11 @@ fn check_repairs_a_turned_group_and_undo_and_redo_are_bit_for_bit() {
     );
 
     // The poses are against the truth again.
-    let kept: HashSet<u64> = new_data.iter().filter(|d| !d.discarded).map(|d| d.id).collect();
+    let kept: HashSet<u64> = new_data
+        .iter()
+        .filter(|d| !d.discarded)
+        .map(|d| d.id)
+        .collect();
     let after = pose_errors(&app, id, &motion, &good);
     let (mm2, deg2) = worst(&after, &kept);
     println!("after the check: worst {mm2:.2} mm / {deg2:.2} deg against the truth");
@@ -379,14 +463,37 @@ fn check_repairs_a_turned_group_and_undo_and_redo_are_bit_for_bit() {
     let new_state = state(&app);
     let new_points = layer_points(&app, id);
     app.undo();
-    assert_eq!(keyframe_data(&app, id), old_data, "undo restores the old frames bit for bit");
-    assert_eq!(layer_points(&app, id), old_points, "undo restores the old surface bit for bit");
-    assert_eq!(state(&app), old_state, "undo restores everything bit for bit");
-    assert!(pass(&app, id).meta.pass_checked.is_none(), "undo takes the record back");
+    assert_eq!(
+        keyframe_data(&app, id),
+        old_data,
+        "undo restores the old frames bit for bit"
+    );
+    assert_eq!(
+        layer_points(&app, id),
+        old_points,
+        "undo restores the old surface bit for bit"
+    );
+    assert_eq!(
+        state(&app),
+        old_state,
+        "undo restores everything bit for bit"
+    );
+    assert!(
+        pass(&app, id).meta.pass_checked.is_none(),
+        "undo takes the record back"
+    );
     app.redo();
-    assert_eq!(keyframe_data(&app, id), new_data, "redo restores the checked frames bit for bit");
+    assert_eq!(
+        keyframe_data(&app, id),
+        new_data,
+        "redo restores the checked frames bit for bit"
+    );
     assert_eq!(layer_points(&app, id), new_points);
-    assert_eq!(state(&app), new_state, "redo restores everything bit for bit");
+    assert_eq!(
+        state(&app),
+        new_state,
+        "redo restores everything bit for bit"
+    );
     assert!(pass(&app, id).meta.pass_checked.is_some());
 }
 
@@ -401,7 +508,12 @@ fn a_checked_pass_keeps_its_one_layer_fusion() {
         p.meta.scan_config.light = scancraft_driver::LightSource::HybridHd;
         p.meta.one_layer_fusion = true;
     }
-    let half = |d: &KeyframeData| d.points.iter().filter(|(_, n)| n.iter().map(|v| (*v as i32).pow(2)).sum::<i32>() < 80 * 80).count();
+    let half = |d: &KeyframeData| {
+        d.points
+            .iter()
+            .filter(|(_, n)| n.iter().map(|v| (*v as i32).pow(2)).sum::<i32>() < 80 * 80)
+            .count()
+    };
     rework_frames(&mut app, id, &|d| {
         for (_, n) in d.points.iter_mut().step_by(10) {
             *n = n.map(|v| v / 2);
@@ -411,10 +523,26 @@ fn a_checked_pass_keeps_its_one_layer_fusion() {
     assert!(filled.iter().all(|n| *n > 0), "{filled:?}");
     turn_frames(&mut app, id, filled.len() * 2 / 3..filled.len(), 6.0, false);
     run_check(&mut app, id);
-    assert!(proposal(&app).outcome.changed(), "{}", proposal(&app).outcome.report.summary());
+    assert!(
+        proposal(&app).outcome.changed(),
+        "{}",
+        proposal(&app).outcome.report.summary()
+    );
     app.use_check_result();
-    assert_eq!(keyframe_data(&app, id).iter().map(half).collect::<Vec<_>>(), filled);
-    assert!(pass(&app, id).tracker.lock().unwrap().config().noise.surface.merge_by_column);
+    assert_eq!(
+        keyframe_data(&app, id).iter().map(half).collect::<Vec<_>>(),
+        filled
+    );
+    assert!(
+        pass(&app, id)
+            .tracker
+            .lock()
+            .unwrap()
+            .config()
+            .noise
+            .surface
+            .merge_by_column
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -443,17 +571,33 @@ fn checked_pass_survives_save_reopen_bundle_continue_and_track_again() {
     app.open_project(folder.clone());
     wait_for_jobs(&mut app, JOB);
     assert_eq!(app.passes.len(), 1, "{}", app.status);
-    assert_eq!(keyframe_data(&app, id), new_data, "reopen reproduces the frames bit for bit");
-    assert_eq!(layer_points(&app, id), new_points, "reopen reproduces the surface bit for bit");
+    assert_eq!(
+        keyframe_data(&app, id),
+        new_data,
+        "reopen reproduces the frames bit for bit"
+    );
+    assert_eq!(
+        layer_points(&app, id),
+        new_points,
+        "reopen reproduces the surface bit for bit"
+    );
     assert_eq!(state(&app), new_state);
     {
-        let checked = pass(&app, id).meta.pass_checked.as_ref().expect("the record survives the save");
+        let checked = pass(&app, id)
+            .meta
+            .pass_checked
+            .as_ref()
+            .expect("the record survives the save");
         assert!(checked.moved > 0);
     }
     let v = {
         let file = scancraft_io::project::locate(&folder).unwrap().file;
-        let json: serde_json::Value = serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
-        json["passes"][0].get("checked_pass").cloned().unwrap_or_else(|| "(missing)".into())
+        let json: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
+        json["passes"][0]
+            .get("checked_pass")
+            .cloned()
+            .unwrap_or_else(|| "(missing)".into())
     };
     assert!(v.is_object(), "the optional field is saved: {v}");
 
@@ -466,7 +610,11 @@ fn checked_pass_survives_save_reopen_bundle_continue_and_track_again() {
     let mut app = recording_app_motion(&dir, motion);
     app.open_project(bundle);
     wait_for_jobs(&mut app, JOB);
-    assert_eq!(keyframe_data(&app, id), new_data, "the bundle reopens bit for bit");
+    assert_eq!(
+        keyframe_data(&app, id),
+        new_data,
+        "the bundle reopens bit for bit"
+    );
     assert_eq!(state(&app), new_state);
     assert!(pass(&app, id).meta.pass_checked.is_some());
 
@@ -478,11 +626,24 @@ fn checked_pass_survives_save_reopen_bundle_continue_and_track_again() {
         let log = p.meta.capture.as_ref().unwrap().lock().unwrap();
         let new_rows = &log.rows[before_rows..];
         let lost = new_rows.iter().filter(|r| r.state == "lost").count();
-        let tracked = new_rows.iter().filter(|r| r.state == "tracking" || r.state == "slow").count();
-        println!("continued: {} new rows, {tracked} tracked, {lost} lost", new_rows.len());
+        let tracked = new_rows
+            .iter()
+            .filter(|r| r.state == "tracking" || r.state == "slow")
+            .count();
+        println!(
+            "continued: {} new rows, {tracked} tracked, {lost} lost",
+            new_rows.len()
+        );
         assert!(new_rows.len() >= 20, "{} new rows", new_rows.len());
-        assert_eq!(lost, 0, "no lost frame after Continue Pass on a checked pass");
-        assert!(tracked >= 15, "the continued frames track on: {tracked} of {}", new_rows.len());
+        assert_eq!(
+            lost, 0,
+            "no lost frame after Continue Pass on a checked pass"
+        );
+        assert!(
+            tracked >= 15,
+            "the continued frames track on: {tracked} of {}",
+            new_rows.len()
+        );
     }
 
     // Track Again afterwards lands where the checked pass is: the log still holds the wrong
@@ -501,7 +662,10 @@ fn checked_pass_survives_save_reopen_bundle_continue_and_track_again() {
     let mm = link.translation.length();
     let deg = scancraft_align::rotation_angle(link.rotation, Quat::IDENTITY).to_degrees();
     println!("the Track Again link: {mm:.2} mm / {deg:.2} deg from where the pass is");
-    assert!(mm < 3.0 && deg < 3.0, "the new run lands where the checked pass is: {mm} mm {deg} deg");
+    assert!(
+        mm < 3.0 && deg < 3.0,
+        "the new run lands where the checked pass is: {mm} mm {deg} deg"
+    );
 }
 
 #[test]
@@ -522,7 +686,12 @@ fn frame_link_uses_the_poses_the_pass_holds_now() {
         ..Default::default()
     };
     let good: Vec<Transform> = (0..10)
-        .map(|i| Transform::from_rotation_translation(Quat::IDENTITY, Vec3::new(i as f32 * 10.0, 0.0, 0.0)))
+        .map(|i| {
+            Transform::from_rotation_translation(
+                Quat::IDENTITY,
+                Vec3::new(i as f32 * 10.0, 0.0, 0.0),
+            )
+        })
         .collect();
     let old: Vec<_> = good
         .iter()
@@ -534,19 +703,30 @@ fn frame_link_uses_the_poses_the_pass_holds_now() {
         .enumerate()
         .map(|(i, &p)| row(i as u64 * 66, 1000 + i as u64, p))
         .collect();
-    let current: HashMap<u64, Transform> = good.iter().enumerate().map(|(i, &p)| (i as u64 + 1, p)).collect();
+    let current: HashMap<u64, Transform> = good
+        .iter()
+        .enumerate()
+        .map(|(i, &p)| (i as u64 + 1, p))
+        .collect();
     let record = scancraft_io::capture::CaptureRecord::default();
     // With the pass's current poses the link is identity...
     let link = crate::track_again::frame_link(&record, &old, &new, Vec3::ZERO, false, &current);
     let t = link.transform().expect("a link with the current poses");
     let mm = t.translation.length();
     let deg = scancraft_align::rotation_angle(t.rotation, Quat::IDENTITY).to_degrees();
-    assert!(mm < 0.5 && deg < 0.5, "the link is where the pass is now: {mm} mm {deg} deg");
+    assert!(
+        mm < 0.5 && deg < 0.5,
+        "the link is where the pass is now: {mm} mm {deg} deg"
+    );
     // ...without them it is the turn (the log's wrong poses).
-    let link = crate::track_again::frame_link(&record, &old, &new, Vec3::ZERO, false, &HashMap::new());
+    let link =
+        crate::track_again::frame_link(&record, &old, &new, Vec3::ZERO, false, &HashMap::new());
     let t = link.transform().expect("a link with the log's poses");
     let deg = scancraft_align::rotation_angle(t.rotation, turn.rotation).to_degrees();
-    assert!(deg < 0.5, "without the current poses the link is the log's turn: {deg} deg");
+    assert!(
+        deg < 0.5,
+        "without the current poses the link is the log's turn: {deg} deg"
+    );
 }
 
 #[test]
@@ -557,23 +737,53 @@ fn a_good_pass_is_left_bit_for_bit_and_the_card_says_so() {
     let before_data = keyframe_data(&app, id);
     let all: HashSet<u64> = before_data.iter().map(|d| d.id).collect();
     let errors = pose_errors(&app, id, &motion, &all);
-    println!("the live pass against the truth: worst {:?} of {} frames", worst(&errors, &all), errors.len());
+    println!(
+        "the live pass against the truth: worst {:?} of {} frames",
+        worst(&errors, &all),
+        errors.len()
+    );
     if std::env::var_os("XX_ROWS").is_some() {
-        for r in &pass(&app, id).meta.capture.as_ref().unwrap().lock().unwrap().rows {
-            println!("row {} {} {} {:?} {:?}", r.frame, r.device_ms, r.state, r.keyframe, r.keyframe.and_then(|k| errors.iter().find(|e| e.0 == k)));
+        for r in &pass(&app, id)
+            .meta
+            .capture
+            .as_ref()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .rows
+        {
+            println!(
+                "row {} {} {} {:?} {:?}",
+                r.frame,
+                r.device_ms,
+                r.state,
+                r.keyframe,
+                r.keyframe.and_then(|k| errors.iter().find(|e| e.0 == k))
+            );
         }
     }
     run_check(&mut app, id);
     {
         let prop = proposal(&app);
-        assert!(!prop.outcome.changed(), "a good pass changes nothing: {}", prop.outcome.report.summary());
-        assert!(prop.outcome.report.found_good(), "and says it was found good: {}", prop.outcome.report.summary());
+        assert!(
+            !prop.outcome.changed(),
+            "a good pass changes nothing: {}",
+            prop.outcome.report.summary()
+        );
+        assert!(
+            prop.outcome.report.found_good(),
+            "and says it was found good: {}",
+            prop.outcome.report.summary()
+        );
     }
     // The card says so, with only Close.
     let card = card_texts(&mut app);
     println!("the card with a good pass: {card}");
     assert!(card.contains("found good"), "{card}");
-    assert!(!card.contains("Use the Result"), "no decision for an unchanged answer: {card}");
+    assert!(
+        !card.contains("Use the Result"),
+        "no decision for an unchanged answer: {card}"
+    );
     assert!(card.contains("Close"), "{card}");
     // It blocks nothing: an answer to read is not a decision waiting.
     assert!(!app.check_pass_waits());
@@ -595,34 +805,261 @@ fn a_good_pass_with_gaps_is_left_as_it_is() {
     let dir = temp_dir("check-gaps");
     let motion = motion();
     let mut app = recording_app_motion(&dir, motion);
-    let id = capture_pass(&mut app, plain(TrackingMode::Feature, TurntableMode::HandheldFreeform, false), 105);
-    let number: HashMap<u64, u64> = pass(&app, id).meta.capture.as_ref().unwrap().lock().unwrap().rows.iter().filter_map(|r| r.keyframe.map(|k| (k, r.frame))).collect();
+    let id = capture_pass(
+        &mut app,
+        plain(
+            TrackingMode::Feature,
+            TurntableMode::HandheldFreeform,
+            false,
+        ),
+        105,
+    );
+    let number: HashMap<u64, u64> = pass(&app, id)
+        .meta
+        .capture
+        .as_ref()
+        .unwrap()
+        .lock()
+        .unwrap()
+        .rows
+        .iter()
+        .filter_map(|r| r.keyframe.map(|k| (k, r.frame)))
+        .collect();
+    // A busy computer can make the live tracker skip or misplace pictures. This test is about the
+    // check, so start every variant from the simulator's exact poses instead of that live luck.
+    let config = pass(&app, id).meta.scan_config.clone();
+    rework_frames(&mut app, id, &|d| match number.get(&d.id) {
+        Some(&frame) if frame < 105 => {
+            d.pose = MockDevice::scan_truth(&config, &motion, frame);
+        }
+        _ => d.discarded = true,
+    });
     let whole = keyframe_data(&app, id);
-    let mut wrong = Vec::new();
-    for gaps in [
+    let centre = {
+        let t = pass(&app, id).tracker.lock().unwrap();
+        let pts = t.fused_points();
+        let n = (pts.len() as f32).max(1.0);
+        pts.iter()
+            .fold(Vec3::ZERO, |a, p| a + Vec3::from_slice(&p.position))
+            / n
+    };
+    let patterns = [
         &[20..=29u64, 36..=51, 54..=57, 59..=63][..],
         &[20..=29],
         &[36..=51],
         &[20..=51],
         &[40..=70],
         &[30..=45, 60..=75],
-    ] {
-        rework_frames(&mut app, id, &|d| *d = whole.iter().find(|w| w.id == d.id).unwrap().clone());
-        rework_frames(&mut app, id, &|d| d.discarded = gaps.iter().any(|g| g.contains(&number[&d.id])));
-        let kept: HashSet<u64> = keyframe_data(&app, id).iter().filter(|d| !d.discarded).map(|d| d.id).collect();
+    ];
+    let mut wrong = Vec::new();
+    for gaps in patterns.iter() {
+        rework_frames(&mut app, id, &|d| {
+            *d = whole.iter().find(|w| w.id == d.id).unwrap().clone()
+        });
+        rework_frames(&mut app, id, &|d| {
+            d.discarded = d.discarded
+                || number
+                    .get(&d.id)
+                    .is_some_and(|n| gaps.iter().any(|g| g.contains(n)))
+        });
+        let kept: HashSet<u64> = keyframe_data(&app, id)
+            .iter()
+            .filter(|d| !d.discarded)
+            .map(|d| d.id)
+            .collect();
         let errors = pose_errors(&app, id, &motion, &kept);
+        let worst_error = worst(&errors, &kept);
+        assert!(
+            worst_error.0 <= 0.2 && worst_error.1 <= 0.03,
+            "the gap input is not right: {worst_error:?}"
+        );
+        let before = keyframe_data(&app, id);
         run_check(&mut app, id);
         let o = &proposal(&app).outcome;
-        println!("gaps {gaps:?}: {} frames, worst {:?}: {}", kept.len(), worst(&errors, &kept), o.report.summary());
+        println!(
+            "gaps {gaps:?}: {} frames, worst {:?}: {}",
+            kept.len(),
+            worst_error,
+            o.report.summary()
+        );
         for g in &o.report.groups {
-            println!("   {} frames from {:?}: {:?}", g.frames.len(), g.frames.first(), g.verdict);
+            println!(
+                "   {} frames from {:?}: {:?}",
+                g.frames.len(),
+                g.frames.first(),
+                g.verdict
+            );
         }
-        if o.changed() {
-            wrong.push(format!("{gaps:?}: {}", o.report.summary()));
+        let changed_poses = before
+            .iter()
+            .enumerate()
+            .filter(|(i, d)| o.report.poses[*i] != d.pose || o.report.set_aside[*i])
+            .count();
+        if o.changed() || changed_poses > 0 {
+            wrong.push(format!(
+                "{gaps:?}: {} changed poses, {}",
+                changed_poses,
+                o.report.summary()
+            ));
         }
         app.close_check_pass();
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
+
+    // The same gaps with the part after the last gap tracked wrong. A frame is found when it is
+    // set aside or moved at least half way back to its known right pose; a wide error threshold
+    // must not make a 5 mm shift look right. Count cases and frames separately.
+    // Found cases, all cases, found frames, all wrong frames, ambiguous cases left unchanged.
+    let mut counts: HashMap<String, (usize, usize, usize, usize, usize)> = HashMap::new();
+    let mut good_aside = 0usize;
+    let mut good_damaged = 0usize;
+    let mut good_worst = (0.0f32, 0.0f32);
+    for gaps in patterns.iter() {
+        let last = gaps.iter().map(|g| *g.end()).max().unwrap();
+        for (variant, deg, mm) in [
+            ("turn 3", 3.0f32, 0.0f32),
+            ("turn 6", 6.0, 0.0),
+            ("turn 12", 12.0, 0.0),
+            ("shift 5", 0.0, 5.0),
+            ("shift 15", 0.0, 15.0),
+        ] {
+            rework_frames(&mut app, id, &|d| {
+                *d = whole.iter().find(|w| w.id == d.id).unwrap().clone()
+            });
+            rework_frames(&mut app, id, &|d| {
+                d.discarded = d.discarded
+                    || number
+                        .get(&d.id)
+                        .is_some_and(|n| gaps.iter().any(|g| g.contains(n)))
+            });
+            let fault_ids: HashSet<u64> = whole
+                .iter()
+                .filter(|d| number.get(&d.id).is_some_and(|n| *n > last))
+                .map(|d| d.id)
+                .collect();
+            let turn = if deg > 0.0 {
+                let r = Quat::from_rotation_z(deg.to_radians());
+                Transform::from_rotation_translation(r, centre - r * centre)
+            } else {
+                Transform::from_rotation_translation(Quat::IDENTITY, Vec3::X * mm)
+            };
+            move_stored_frames(&mut app, id, &fault_ids, turn);
+            let faulty = keyframe_data(&app, id);
+            let at: HashMap<u64, usize> =
+                faulty.iter().enumerate().map(|(i, d)| (d.id, i)).collect();
+            let original: HashMap<u64, Transform> = whole.iter().map(|d| (d.id, d.pose)).collect();
+            let fault_ids: HashSet<u64> = faulty
+                .iter()
+                .filter(|d| !d.discarded && fault_ids.contains(&d.id))
+                .map(|d| d.id)
+                .collect();
+            run_check(&mut app, id);
+            let o = &proposal(&app).outcome;
+            let mut found = 0usize;
+            let mut missed = 0usize;
+            let mut missed_ids = Vec::new();
+            for &fid in &fault_ids {
+                let i = at[&fid];
+                let before = pose_delta(faulty[i].pose, original[&fid]);
+                let after = pose_delta(o.report.poses[i], original[&fid]);
+                // Allow a small residual in the other measure: repairing a shift can leave a
+                // fraction of a degree. The fault's own error must still drop by at least half.
+                let mm_ok = after.0 <= 0.5 || after.0 < before.0 * 0.5;
+                let deg_ok = after.1 <= 0.5 || after.1 < before.1 * 0.5;
+                let improved = after.0 < before.0 * 0.5 || after.1 < before.1 * 0.5;
+                let repaired = !o.report.set_aside[i] && mm_ok && deg_ok && improved;
+                if o.report.set_aside[i] || repaired {
+                    found += 1;
+                } else {
+                    missed += 1;
+                    missed_ids.push(fid);
+                }
+            }
+            let right_aside: Vec<u64> = faulty
+                .iter()
+                .enumerate()
+                .filter(|(i, d)| {
+                    !d.discarded && !fault_ids.contains(&d.id) && o.report.set_aside[*i]
+                })
+                .map(|(_, d)| number[&d.id])
+                .collect();
+            good_aside += right_aside.len();
+            let mut case_good_damaged = 0usize;
+            for (i, d) in faulty.iter().enumerate() {
+                if d.discarded || fault_ids.contains(&d.id) {
+                    continue;
+                }
+                let before = pose_delta(d.pose, original[&d.id]);
+                let after = pose_delta(o.report.poses[i], original[&d.id]);
+                good_worst = (good_worst.0.max(after.0), good_worst.1.max(after.1));
+                // A right frame stays right to the same 0.2 mm / 0.03 degree bound as the input.
+                if o.report.set_aside[i] || after.0 > before.0 + 0.2 || after.1 > before.1 + 0.03 {
+                    good_damaged += 1;
+                    case_good_damaged += 1;
+                }
+            }
+            let total = fault_ids.len();
+            let case_found = total > 0 && missed == 0;
+            let ambiguous = matches!(
+                &o.report.decision,
+                scancraft_refine::Decision::Unchanged(why)
+                    if why.contains("none is clearly the right one")
+            );
+            let c = counts.entry(variant.to_string()).or_insert((0, 0, 0, 0, 0));
+            c.0 += usize::from(case_found);
+            c.1 += 1;
+            c.2 += found;
+            c.3 += total;
+            c.4 += usize::from(ambiguous && missed > 0);
+            println!(
+                "COUNTER gaps {gaps:?} {variant}: found {found}/{total}, missed {missed}, {}",
+                o.report.summary()
+            );
+            if missed > 0 || case_good_damaged > 0 {
+                let missed_frames: Vec<u64> = missed_ids.iter().map(|id| number[id]).collect();
+                println!(
+                    "DETAIL {variant}: right set aside {right_aside:?}, right damaged {case_good_damaged}, missed frames {missed_frames:?}"
+                );
+                for g in &o.report.groups {
+                    println!(
+                        "DETAIL group {} frames {:?}: {:?}",
+                        g.frames.len(),
+                        g.frames,
+                        g.verdict
+                    );
+                }
+                for fid in missed_ids.iter().take(5) {
+                    let i = at[fid];
+                    println!(
+                        "DETAIL missed frame {}: before {:?}, after {:?}",
+                        number[fid],
+                        pose_delta(faulty[i].pose, original[fid]),
+                        pose_delta(o.report.poses[i], original[&fid])
+                    );
+                }
+            }
+            app.close_check_pass();
+        }
+    }
+    for (variant, (cases, total_cases, frames, total_frames, ambiguous)) in &counts {
+        println!(
+            "COUNTER TOTAL {variant}: cases {cases}/{total_cases}, frames {frames}/{total_frames}, ambiguous {ambiguous}"
+        );
+    }
+    println!("COUNTER right frames: {good_aside} set aside, {good_damaged} damaged, worst {good_worst:?}");
+    assert_eq!(good_aside, 0, "right frames were set aside in a fault case");
+    assert_eq!(
+        good_damaged, 0,
+        "right frames were moved away from their right poses"
+    );
+    for (variant, c) in &counts {
+        assert_eq!(
+            c.0, c.1,
+            "{variant}: a whole counter-case was missed: {c:?}"
+        );
+        assert_eq!(c.2, c.3, "{variant}: wrong frames were missed: {c:?}");
+    }
+    println!("COUNTER smallest fault found in every gap pattern: 3 degrees and 5 mm");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -641,7 +1078,10 @@ fn a_pass_that_cannot_be_judged_says_so() {
         if i % 5 == 0 {
             let deg = ((i * 53) % 360) as f32;
             d.pose = compose(
-                &Transform::from_rotation_translation(Quat::from_rotation_z(deg.to_radians()), Vec3::ZERO),
+                &Transform::from_rotation_translation(
+                    Quat::from_rotation_z(deg.to_radians()),
+                    Vec3::ZERO,
+                ),
                 &d.pose,
             );
         }
@@ -650,16 +1090,30 @@ fn a_pass_that_cannot_be_judged_says_so() {
     run_check(&mut app, id);
     {
         let prop = proposal(&app);
-        assert!(!prop.outcome.changed(), "nothing is changed: {}", prop.outcome.report.summary());
+        assert!(
+            !prop.outcome.changed(),
+            "nothing is changed: {}",
+            prop.outcome.report.summary()
+        );
         assert!(!prop.outcome.report.found_good(), "never called good");
-        assert!(!prop.outcome.report.judged(), "it could not be judged: {}", prop.outcome.report.summary());
-        assert!(!prop.outcome.report.partly_judged(), "not partly judged either: it was refused");
+        assert!(
+            !prop.outcome.report.judged(),
+            "it could not be judged: {}",
+            prop.outcome.report.summary()
+        );
+        assert!(
+            !prop.outcome.report.partly_judged(),
+            "not partly judged either: it was refused"
+        );
     }
     let card = card_texts(&mut app);
     println!("the card with an unjudgeable pass: {card}");
     assert!(card.contains("could not be judged"), "{card}");
     assert!(!card.contains("found good"), "{card}");
-    assert!(!card.contains("Use the Result"), "no decision for an unchanged answer: {card}");
+    assert!(
+        !card.contains("Use the Result"),
+        "no decision for an unchanged answer: {card}"
+    );
     assert_eq!(state(&app), before, "the pass is bit for bit as it was");
 }
 
@@ -676,17 +1130,32 @@ fn a_partly_judged_pass_says_so_and_not_good() {
     {
         let prop = proposal(&app);
         let r = &prop.outcome.report;
-        assert!(!prop.outcome.changed(), "nothing is changed: {}", r.summary());
+        assert!(
+            !prop.outcome.changed(),
+            "nothing is changed: {}",
+            r.summary()
+        );
         assert!(r.judged(), "part of the pass was judged: {}", r.summary());
         assert!(!r.found_good(), "never called good: {}", r.summary());
-        assert!(r.partly_judged(), "and says it was only partly judged: {}", r.summary());
-        assert!(prop.outcome.not_checked > 0, "frames left unchecked: {}", r.summary());
+        assert!(
+            r.partly_judged(),
+            "and says it was only partly judged: {}",
+            r.summary()
+        );
+        assert!(
+            prop.outcome.not_checked > 0,
+            "frames left unchecked: {}",
+            r.summary()
+        );
     }
     let card = card_texts(&mut app);
     println!("the card with a partly judged pass: {card}");
     assert!(card.contains("only partly checked"), "{card}");
     assert!(!card.contains("found good"), "{card}");
-    assert!(!card.contains("could not be judged"), "it was judged in part: {card}");
+    assert!(
+        !card.contains("could not be judged"),
+        "it was judged in part: {card}"
+    );
     assert_eq!(state(&app), before, "the pass is bit for bit as it was");
 }
 
@@ -719,7 +1188,11 @@ fn reject_and_cancel_leave_the_pass_bit_for_bit() {
     wait_for_jobs(&mut app, JOB);
     assert_eq!(state(&app), before, "cancel leaves the pass bit for bit");
     assert_eq!(keyframe_data(&app, id), before_data);
-    if app.check_pass.as_ref().is_some_and(|c| c.proposal.is_some()) {
+    if app
+        .check_pass
+        .as_ref()
+        .is_some_and(|c| c.proposal.is_some())
+    {
         app.reject_check();
     }
     assert_eq!(state(&app), before);
@@ -729,7 +1202,12 @@ fn reject_and_cancel_leave_the_pass_bit_for_bit() {
         let p = pass(&app, id);
         (
             p.tracker.clone(),
-            crate::project::tracker_config(&p.meta.scan_config, p.meta.device.as_ref(), p.meta.dense_marker_fusion, p.meta.one_layer_fusion),
+            crate::project::tracker_config(
+                &p.meta.scan_config,
+                p.meta.device.as_ref(),
+                p.meta.dense_marker_fusion,
+                p.meta.one_layer_fusion,
+            ),
         )
     };
     let input = RunInput {
@@ -740,8 +1218,13 @@ fn reject_and_cancel_leave_the_pass_bit_for_bit() {
         pictures: Vec::new(),
     };
     let progress = Progress::default();
-    progress.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
-    assert!(check::run(input, &progress).is_err(), "a cancelled run gives no result");
+    progress
+        .cancel
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    assert!(
+        check::run(input, &progress).is_err(),
+        "a cancelled run gives no result"
+    );
     assert_eq!(state(&app), before);
 }
 
@@ -764,12 +1247,19 @@ fn a_waiting_result_blocks_what_track_agains_blocks() {
     // No capture starts over it.
     app.setup_seen = true;
     app.start_scan();
-    assert_eq!(app.capture, Capture::Idle, "a capture started over a waiting result");
+    assert_eq!(
+        app.capture,
+        Capture::Idle,
+        "a capture started over a waiting result"
+    );
     // The close question names it.
     let (question, _) = app.close_question();
     assert!(question.contains("Check Pass"), "{question}");
     // And Track Again refuses over it too.
-    assert_eq!(app.track_again_refusal(id).as_deref(), Some(CHECK_PASS_FIRST));
+    assert_eq!(
+        app.track_again_refusal(id).as_deref(),
+        Some(CHECK_PASS_FIRST)
+    );
     // Deciding it unblocks everything.
     app.reject_check();
     assert!(app.can_edit(), "{}", app.status);
@@ -795,7 +1285,8 @@ fn colour_pictures_move_with_their_frames() {
     assert!(proposal(&app).outcome.changed(), "{}", app.status);
     app.use_check_result();
     let new_data = keyframe_data(&app, id);
-    let turned_at: HashMap<u64, KeyframeData> = turned_data.into_iter().map(|d| (d.id, d)).collect();
+    let turned_at: HashMap<u64, KeyframeData> =
+        turned_data.into_iter().map(|d| (d.id, d)).collect();
     let new_at: HashMap<u64, KeyframeData> = new_data.into_iter().map(|d| (d.id, d)).collect();
     let orig_pic_at: HashMap<u64, scancraft_color::RgbKeyframe> =
         orig_pics.into_iter().map(|p| (p.id, p)).collect();
@@ -822,16 +1313,26 @@ fn colour_pictures_move_with_their_frames() {
                 continue;
             };
             if old.pose == new.pose {
-                assert_eq!(before.sensor_pose, after.sensor_pose, "an unmoved frame's picture stays");
+                assert_eq!(
+                    before.sensor_pose, after.sensor_pose,
+                    "an unmoved frame's picture stays"
+                );
                 continue;
             }
             moved_pics += 1;
             // The picture moved by exactly its frame's pose change (turned -> repaired).
             let delta = compose(&new.pose, &old.pose.inverse());
             let want_sensor = compose(&delta, &before.sensor_pose);
-            let mm = want_sensor.translation.distance(after.sensor_pose.translation);
-            let deg = scancraft_align::rotation_angle(want_sensor.rotation, after.sensor_pose.rotation).to_degrees();
-            assert!(mm < 0.01 && deg < 0.01, "the picture moved with its frame: {mm} mm {deg} deg");
+            let mm = want_sensor
+                .translation
+                .distance(after.sensor_pose.translation);
+            let deg =
+                scancraft_align::rotation_angle(want_sensor.rotation, after.sensor_pose.rotation)
+                    .to_degrees();
+            assert!(
+                mm < 0.01 && deg < 0.01,
+                "the picture moved with its frame: {mm} mm {deg} deg"
+            );
             // The camera pose follows the sensor pose (the camera's fixed place on the scanner).
             let want_camera = after.camera.world_from_color(&after.sensor_pose);
             assert_eq!(
@@ -845,26 +1346,44 @@ fn colour_pictures_move_with_their_frames() {
                 let world_before = old.pose.transform_point3(pt);
                 let world_after = new.pose.transform_point3(pt);
                 let px = |pose: &Transform, world: Vec3| {
-                    after.camera.project_color(pose.inverse().transform_point3(world))
+                    after
+                        .camera
+                        .project_color(pose.inverse().transform_point3(world))
                 };
-                if let (Some(a), Some(b)) = (px(&before.camera_pose, world_before), px(&after.camera_pose, world_after)) {
-                    assert!((a - b).length() < 0.1, "the point stays on its pixel: {a:?} vs {b:?}");
+                if let (Some(a), Some(b)) = (
+                    px(&before.camera_pose, world_before),
+                    px(&after.camera_pose, world_after),
+                ) {
+                    assert!(
+                        (a - b).length() < 0.1,
+                        "the point stays on its pixel: {a:?} vs {b:?}"
+                    );
                     checked += 1;
                 }
             }
             // Printed, not asserted (the repair's own accuracy sets this): the picture is back
             // near where the good pass had it.
             if let Some(op) = orig_pic_at.get(&before.id) {
-                back_mm = back_mm.max(op.sensor_pose.translation.distance(after.sensor_pose.translation));
+                back_mm = back_mm.max(
+                    op.sensor_pose
+                        .translation
+                        .distance(after.sensor_pose.translation),
+                );
                 back_deg = back_deg.max(
-                    scancraft_align::rotation_angle(op.sensor_pose.rotation, after.sensor_pose.rotation)
-                        .to_degrees(),
+                    scancraft_align::rotation_angle(
+                        op.sensor_pose.rotation,
+                        after.sensor_pose.rotation,
+                    )
+                    .to_degrees(),
                 );
             }
         }
     }
     assert!(moved_pics > 0, "some pictures belonged to moved frames");
-    assert!(checked > 0, "at least one moved picture was checked pixel for pixel");
+    assert!(
+        checked > 0,
+        "at least one moved picture was checked pixel for pixel"
+    );
     println!(
         "{moved_pics} pictures moved with their frames; {checked} keep their points on the same pixels; back within {back_mm:.2} mm / {back_deg:.2} deg of the good pass's pictures"
     );
@@ -877,11 +1396,17 @@ fn every_refusal_has_its_text() {
 
     // The project is busy.
     app.busy = Some("another job".into());
-    assert_eq!(app.check_pass_refusal(id).as_deref(), Some("Another operation is running"));
+    assert_eq!(
+        app.check_pass_refusal(id).as_deref(),
+        Some("Another operation is running")
+    );
     app.busy = None;
     // A scan runs.
     app.capture = Capture::Running;
-    assert_eq!(app.check_pass_refusal(id).as_deref(), Some("Stop the capture first"));
+    assert_eq!(
+        app.check_pass_refusal(id).as_deref(),
+        Some("Stop the capture first")
+    );
     app.capture = Capture::Idle;
     // An imported scan.
     {
@@ -916,7 +1441,11 @@ fn every_refusal_has_its_text() {
         Some("The pass is still being finished: wait a moment")
     );
     app.pending_final.remove(&id);
-    assert_eq!(app.check_pass_refusal(id), None, "the pass can be checked again");
+    assert_eq!(
+        app.check_pass_refusal(id),
+        None,
+        "the pass can be checked again"
+    );
 
     // The library's own refusals, asked through the app (the rules stay in the library):
     // frames placed by markers or laser lines.
@@ -926,7 +1455,11 @@ fn every_refusal_has_its_text() {
         Some("This pass holds frames that were placed by markers or laser lines, and only passes placed by shape or colour can be checked.")
     );
     // Too few stored frames: all but five discarded.
-    let keep: HashSet<u64> = keyframe_data(&app, id).iter().take(5).map(|d| d.id).collect();
+    let keep: HashSet<u64> = keyframe_data(&app, id)
+        .iter()
+        .take(5)
+        .map(|d| d.id)
+        .collect();
     rework_frames(&mut app, id, &|d| {
         d.keyframe = true;
         d.discarded = !keep.contains(&d.id);
