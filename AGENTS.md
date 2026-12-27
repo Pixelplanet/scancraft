@@ -1449,3 +1449,14 @@ driver 71 + revopoint 213, app 1013 passed, Windows cross-check exit 0. No Windo
   85 % of the pictures were searched twice (the pool used the ordinary threshold, a small object needs the halved one).
   The pool now searches with the settings the last picture left behind: 61 -> 50 ms per picture, about 40 % / 20 % more
   pictures placed in the two recordings. Found on the way: a wrong place after a loss is sometimes kept (open-issues 4.19).
+- 2026-12-27 (agent pool, branch `agent/j-20261227-095452-6921`) — **Settings window** (open-issues 4.17,
+  `docs/reports/2026-12-27-settings-window.md`): one window (gear in the app bar, its menu "Settings…", Ctrl+comma)
+  with four sections and ten settings — default project folder and form, bundle contents, unpack folder, record raw,
+  scanner IP, marker candidates, marker map folder, export folder and format, AI models status with buttons to the
+  existing card. Every setting says what it is for and resets to its default; changes store at once; a default set
+  here is never overwritten by a single save or export; folder changes never move files (a missing folder is offered
+  to be created, an unwritable one refused); `settings.json` keeps unknown fields, sets a damaged file aside with one
+  message, and merges so two instances never lose each other's change; the settings that would disturb a running scan
+  or job are disabled with the reason. New `Prefs` fields and the merging save in `storage.rs`, window in
+  `ui_settings.rs`, logic in `app_settings.rs`; `--auto` steps `settings[:section]`, `setting:<key>:<value>`,
+  `settingreset:<key>`, `settingsclose`. Not yet clicked through in a real window.
