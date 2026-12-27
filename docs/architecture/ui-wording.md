@@ -153,7 +153,8 @@ disabled and never shows `on_disabled_hover_text` on it. Give its reason with
   swapped in file by file — the old file into the save folder, then the new one into its place, the
   project file last. A save that cannot finish while the app runs goes back at once and says
   "<file> could not be put in place (<reason>); the project on disk is unchanged" — it never claims
-  the scan is saved. An unfinished swap exists only after a crash or a power loss: the open finishes
+  the scan is saved. An unfinished swap exists after a crash or a power loss, or when a running save
+  could not put its files back either: the open finishes
   it when every staged file is whole ("the last save was interrupted and has been finished now; the
   project is complete"), or puts the old files back when every old file is there ("… could not be
   finished; it has been put back — the project is as it was before that save"), finishing being

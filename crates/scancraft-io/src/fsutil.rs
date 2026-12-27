@@ -4,7 +4,8 @@
 //! A project save ([`save::save_set`]) writes the whole new set of files into a folder of its own
 //! inside the project folder, records them in `commit.json`, and only then swaps them in with
 //! replacing renames, the project file last. **A save that cannot finish goes back at once** — an
-//! unfinished swap exists only after a crash or a power loss; an open or a save that finds a
+//! unfinished swap exists after a crash or a power loss, or when a running save could not put
+//! its files back either; an open or a save that finds a
 //! record either finishes it (every staged file there and whole) or puts it back (every old file
 //! there), finishing preferred, and a save whose project file is verifiably in place is never put
 //! back ([`save::settle_save_folders`]). Anything unresolvable is set aside as

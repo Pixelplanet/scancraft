@@ -1481,3 +1481,43 @@
         assert_eq!(fs::read(root.join("pass-1/keyframes.bin")).unwrap(), b"new keyframes!!", "the new file is in place");
         let _ = fs::remove_dir_all(&root);
     }
+
+    /// The `staged_gone` condition in classify_dest: a place counts as the new content only when
+    /// the staged file is GONE (a rename consumed it). Here the old and the new project file are
+    /// byte-identical and the project file was never swapped (its staged copy still exists), so
+    /// its place must classify as Old and the settle puts the save back. Without the condition
+    /// the identical content classifies as New, the project file counts as committed, and the
+    /// folder is set aside as unresolvable although every old file is there.
+    #[test]
+    fn staged_gone_a_place_is_new_only_when_the_staged_file_is_gone() {
+        let root = temp("staged-gone-identical-project");
+        let old: Vec<(&str, &[u8])> = vec![
+            (PROJECT, b"same project"),
+            ("pass-1/keyframes.bin", b"old keyframes"),
+            ("pass-1/views.bin", b"old views"),
+        ];
+        let new: Vec<(&str, &[u8])> = vec![
+            (PROJECT, b"same project"),
+            ("pass-1/keyframes.bin", b"new keyframes!!"),
+            ("pass-1/views.bin", b"new views!!"),
+        ];
+        write_files(&root, &old);
+        let dir = interrupted_save_for_test(&root, PROJECT, &new, &[]);
+        // A crash mid-swap: the keyframes are swapped (old copy aside), the views' staged copy is
+        // lost, and the project file was never swapped — its staged copy still exists.
+        let oldcopy = dir.join(OLD_AREA).join("pass-1/keyframes.bin");
+        fs::create_dir_all(oldcopy.parent().unwrap()).unwrap();
+        fs::rename(root.join("pass-1/keyframes.bin"), &oldcopy).unwrap();
+        fs::rename(dir.join("pass-1/keyframes.bin"), root.join("pass-1/keyframes.bin")).unwrap();
+        fs::remove_file(dir.join("pass-1/views.bin")).unwrap();
+        let settled = settle_save_folders(&root);
+        assert!(settled.refused.is_none(), "{:?}", settled.refused);
+        assert!(
+            settled.notices.iter().any(|n| n.contains("put back")),
+            "the save is put back, not set aside: {:?}",
+            settled.notices
+        );
+        assert_eq!(snapshot(&root), expected(&old), "the disk is wholly the old state");
+        assert!(save_folder_entries(&root).is_empty(), "nothing is left over: {:?}", save_folder_entries(&root));
+        let _ = fs::remove_dir_all(&root);
+    }

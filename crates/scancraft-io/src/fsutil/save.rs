@@ -1,7 +1,7 @@
 //! The save of a project folder: the whole new set of files is written into a folder of its own
 //! inside the project folder (`.scancraft-save-<id>/`), recorded in `commit.json`, and only then
-//! swapped in. **A save that cannot finish goes back at once** — an unfinished swap exists only
-//! after a crash or a power loss. The eight rules and the review findings they answer are in
+//! swapped in. **A save that cannot finish goes back at once** — an unfinished swap exists after
+//! a crash or a power loss, or when a running save could not put its files back either. The eight rules and the review findings they answer are in
 //! `docs/reports/2026-12-26-save-memory.md`; in short (rule 8, the raw recordings, lives in the
 //! app):
 //!
