@@ -158,4 +158,4 @@ variants (with colour / geometry only) and how far apart their poses are where b
    replay (`--replay-pass`); the poses must match live, and Track Again must offer Feature on a
    Color recording and Color on a Feature recording only when pictures exist.
 
-CROSS FEATURE DONE: works on the simulator (handheld tracking within the Color variant's own limits, round part no worse than Hybrid HD + Feature, loss/return and Stop/Continue pass); not yet run on the scanner, turntable capture and long-loss re-localisation open, 192468aa
+CROSS FEATURE DONE: works on the simulator (handheld tracking within the Color variant's own limits, round part no worse than Hybrid HD + Feature, loss/return and Stop/Continue pass); not yet run on the scanner, turntable capture and long-loss re-localisation open, 3958f626
