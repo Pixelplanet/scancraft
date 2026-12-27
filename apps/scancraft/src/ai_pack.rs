@@ -1765,6 +1765,7 @@ mod tests {
     #[test]
     fn missing_directories_report_not_ready() {
         let root = std::env::temp_dir().join(format!("scancraft-ai-missing-{}", std::process::id()));
+        crate::app::tests::test_tmp::register(&root);
         let _ = std::fs::remove_dir_all(&root);
         let status = inspect_pack_in(&root.join("models"), &root.join("runtime"), None);
         assert!(!status.ready);
@@ -1777,6 +1778,7 @@ mod tests {
     #[test]
     fn install_from_folder_rejects_empty_and_bad_checksum() {
         let root = std::env::temp_dir().join(format!("scancraft-ai-bad-{}", std::process::id()));
+        crate::app::tests::test_tmp::register(&root);
         let src = root.join("src");
         let dst_m = root.join("dst_m");
         let dst_r = root.join("dst_r");
@@ -1796,6 +1798,7 @@ mod tests {
     #[test]
     fn verify_candidate_checks_exact_digest() {
         let p = std::env::temp_dir().join(format!("scancraft-ai-hash-{}.bin", std::process::id()));
+        crate::app::tests::test_tmp::register(&p);
         std::fs::write(&p, b"scancraft").unwrap();
         let expected = scancraft_segment::sha256_file(&p).unwrap();
         assert!(verify_candidate(&p, &expected).is_ok());
@@ -1806,6 +1809,7 @@ mod tests {
     #[test]
     fn the_installer_marker_is_found_until_the_request_is_cleared() {
         let root = std::env::temp_dir().join(format!("scancraft-ai-flag-{}", std::process::id()));
+        crate::app::tests::test_tmp::register(&root);
         let (user, shared) = (root.join("user"), root.join("shared"));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&user).unwrap();
@@ -1920,6 +1924,7 @@ mod tests {
 
         // Round-trip via JSON file.
         let dir = std::env::temp_dir().join(format!("scancraft-sel-cache-{}", std::process::id()));
+        crate::app::tests::test_tmp::register(&dir);
         let _ = std::fs::remove_dir_all(&dir);
         let path = dir.join("selection-cache.json");
         save_selection_cache(&path, &cache).unwrap();
@@ -1931,6 +1936,7 @@ mod tests {
     #[test]
     fn install_release_archive_rejects_bad_size_without_touching_dest() {
         let dir = std::env::temp_dir().join(format!("scancraft-rel-arch-{}", std::process::id()));
+        crate::app::tests::test_tmp::register(&dir);
         let _ = std::fs::remove_dir_all(&dir);
         let dest = dir.join("models/sam21-tiny-512-mem2-fp16");
         std::fs::create_dir_all(&dest).unwrap();
@@ -2079,6 +2085,7 @@ mod tests {
 
     fn temp_cache_dir(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("scancraft-selcache-{tag}-{}", unique_suffix()));
+        crate::app::tests::test_tmp::register(&dir);
         let _ = std::fs::remove_dir_all(&dir);
         dir
     }
@@ -2300,6 +2307,7 @@ mod tests {
     #[test]
     fn a_refresh_keeps_the_download_error_until_something_is_installed() {
         let dir = std::env::temp_dir().join(format!("scancraft-carry-err-{}", std::process::id()));
+        crate::app::tests::test_tmp::register(&dir);
         let mut previous = inspect_pack_in(&dir.join("m"), &dir.join("r"), None);
         previous.live_models_error = Some("512 px mem2 FP16 could not be downloaded".into());
         let fresh = inspect_pack_in(&dir.join("m"), &dir.join("r"), None);
@@ -2351,6 +2359,7 @@ mod tests {
     #[test]
     fn changing_the_live_variant_never_waits_for_a_busy_live_slot() {
         let dir = std::env::temp_dir().join(format!("scancraft-override-busy-{}", std::process::id()));
+        crate::app::tests::test_tmp::register(&dir);
         let _ = std::fs::remove_dir_all(&dir);
         let cache_path = dir.join("selection-cache.json");
         let engine = Arc::new(SharedAiEngine::default());
