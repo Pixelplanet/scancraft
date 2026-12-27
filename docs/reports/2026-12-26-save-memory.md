@@ -559,9 +559,12 @@ bench's second round also verified the written hashes end to end: 15 × 200 MiB 
 re-hashed at the swap against the record's written digests and matched.
 
 Residual risk, said plainly: a deliberate `utimes` forgery, or a same-length write inside one time
-slot on a sub-second-but-coarse file system, is not noticed at the swap; the put-back's old-copy
-hash check then refuses loudly (record kept, folder set aside with the two-saves sentence) instead
-of losing data. Crash-recovery classification (`classify_dest`, `finish_files`) always re-hashes on
+slot on a sub-second-but-coarse file system, is not noticed at the swap when the stamp proves
+unchanged — the swap then replaces the file as if it were unchanged. (An earlier wording of this
+paragraph said the put-back's old-copy hash check would then refuse loudly; that is true only when
+a later file fails and the put-back runs — the old copy in `old/` is then the foreign content and
+the hash check does refuse, record kept. On a successful swap no put-back runs and the file is
+simply replaced; corrected in run 6.) Crash-recovery classification (`classify_dest`, `finish_files`) always re-hashes on
 a loose stamp match — unchanged. The foreign-write protection holds: f7a (a same-length foreign
 write between record and swap) still stops the swap, and the new tests pin both halves of the
 gate — `e_the_swap_rereads_a_place_only_when_its_stamp_may_have_changed` (cfg(unix): on a
@@ -622,3 +625,82 @@ tests with `-- --skip discovery`, exit codes read from the logs:
   untested here); the E stamp gate on NTFS (100 ns time stamps: a foreign write changes
   `mtime_ns`, so f7a's protection holds; a whole-second stamp never skips the re-read); long paths
   (`\\?\` form) untouched by this round.
+
+## Third review: three points fixed (run 6)
+
+The third independent review found the saving ready for a test build and three low points, all in
+error paths. Each fix has a test seen failing first on the unfixed code (`e9a4540f`); the logs are
+named below.
+
+### Point 1 — errors after the settle lost its warning (app, `app_project.rs`)
+
+- Bundle arm: after `input.write` succeeded, a failing `work.save` / `work.save_as` returned
+  through `?` and dropped `write_note`, so the settle's warning ("may hold files of two saves")
+  never appeared. It now goes with the error (`with_recovery`). Test
+  `r6_a_bundle_save_error_carries_the_settle_warning` (the bundle's folder read-only, so the
+  bundle write fails after the project write into the working folder succeeded): pre-fix only
+  "Could not save the bundle: File IO error: Permission denied"; post-fix the warning is there and
+  the next save works.
+- Add Project: the read after the settle failed and dropped `notice`. Now
+  `JobResult::Failed(with_recovery(e, &notice))`. Test
+  `r6_add_project_read_error_carries_the_settle_notice` (a pass file without read permission, which
+  the record does not cover, so the settle itself is unaffected): pre-fix only "Could not add the
+  project: ..."; post-fix the notice is there.
+- Left deliberately (same shape, not named by the review, no test): the bundle arm's `work.lock()`
+  error line just above the save, and Add Project's "holds no passes" arm.
+
+### Point 2 — the put-back's early leave-alone ignored `old/` (library, `save.rs`)
+
+`goback_one` returned Ok whenever the staged copy was still whole and a file sat at the place —
+even when this save had already moved the old file into `old/` between its two renames. A foreign
+write at the place was then reported as success and the old content deleted with the folder; a
+foreign deletion of a never-swapped file was reported as a failed put-back, keeping the record so
+the next open published the refused save. Now the early leave-alone applies only while
+`old/<path>` does not exist; with an old copy present the place is restored from it (empty place)
+or reported as changed (record and old copy stay). Tests
+`r6_goback_reports_a_place_written_between_the_two_renames_as_changed` (pre-fix Ok, post-fix
+Changed) and `r6_goback_says_nothing_about_a_deleted_place_of_a_never_swapped_file` (pre-fix
+OldLost, post-fix Ok). The kill/error matrices and the run-5 B tests are unchanged (full suite
+below).
+
+### Point 3 — the same sentence three times in one message
+
+When the set-aside itself fails, `set_aside` pushes its sentence to the notices AND returns it as
+`Failed(sentence)`, which `settle_one`/`settle_locked` turn into the refusal — so `save_set`
+wrapped `with_settled_notices(refused, [the same sentence])` (twice in the library error), and the
+app's `with_recovery` added it a third time. `with_settled_notices` (library) and `with_recovery`
+(app) now add only what the error does not already contain (the app splits its joined string on
+" · "). Test `r6_a_settle_sentence_is_not_repeated_in_the_error_that_already_carries_it` (library,
+project folder read-only so the set-aside rename fails): pre-fix the sentence twice, post-fix
+once. Test `r6_the_settle_sentence_appears_once_in_a_refused_save` (app, same obstacle): pre-fix
+**three** occurrences in the status — the review's exact count — post-fix one.
+
+### Wording corrected (code comment + this report)
+
+The finding-E comment in `swap_forward` and the "Residual risk" paragraph above claimed a forged
+stamp (same length, restored time) makes the put-back refuse. No put-back runs when the swap
+succeeds — the file is replaced. The put-back refusal applies only when a later file fails (the
+old copy in `old/` is then the foreign content and the hash check does refuse). Both texts
+corrected.
+
+### Verification (run 6)
+
+All on the final code (`38d59063` plus this report), `CARGO_INCREMENTAL=0`, `--release -j 4`,
+tests with `-- --skip discovery`, exit codes read from the logs:
+
+- Test-first evidence, all exit 101 on the unfixed code: library `/tmp/r6-lib-pre.log` (3 failed:
+  the two goback tests and the duplicate-sentence test, which showed the sentence twice), app
+  `/tmp/r6-app-pre.log` (3 failed; `r6_the_settle_sentence_appears_once_in_a_refused_save` showed
+  `left: 3, right: 1` — the review's exact triple).
+- scancraft-io (all targets): `test result: ok. 146 passed; 0 failed; 0 ignored`, exit 0
+  (`/tmp/r6-io-full.log`) — run 5's 143 + the three new library tests; the kill/error matrices and
+  the run-5 B/D/E tests all pass unchanged.
+- scancraft app, `save_recovery` module: `test result: ok. 28 passed; 0 failed`, exit 0
+  (`/tmp/r6-app-save_recovery.log`, 52.5 s incl. the child-process matrices); `save_memory`
+  module: `test result: ok. 4 passed; 0 failed`, exit 0 (`/tmp/r6-app-save_memory.log`). The three
+  new app tests pass post-fix (`/tmp/r6-app-post.log`, 3 passed).
+- Windows cross-check: `cargo check --target x86_64-pc-windows-gnu -j 4 -p scancraft-driver -p
+  scancraft-io -p scancraft --tests`, exit 0, no errors (`/tmp/r6-win.log`).
+- No Windows run, no scanner. The new obstacles are Unix permission bits; on Windows the same
+  paths are reached by errors 32/33 (sharing violations) and 5 (access denied), which the retry
+  loops cover by reading — worth one manual check on a real Windows machine.
