@@ -23,7 +23,11 @@ in 0.4.0 (tested on the simulator and on replays; a live check is open). See
   Scan; so far tested on the simulator and on a replay only) or Color tracking. Every scan of a real scanner records its raw streams into the project
   and can be replayed without the scanner.
 - **Clean:** Plane Cut (the table), Isolate Object, Remove Strays / Outliers, Crop Box, and AI
-  Segment (SAM 2.1 on your own PC, an optional download of about 600 MB).
+  Object (see below).
+- **AI Object:** click the object in a colour picture. On Clean one click finds it in all pictures
+  of the pass and Keep Object deletes the rest; on Scan only the object is captured (experimental).
+  It runs on your own PC (SAM 2.1) and needs an optional download of about 600 MB, offered where it
+  is used, and a scan with colour.
 - **Align:** Align All over several passes (also the two sides of a thin wall), Orient.
 - **Mesh:** Reconstruct, Make Solid (watertight, marker stickers filled), Fill Holes.
 - **Export:** point cloud (PLY), mesh (PLY, OBJ, STL). Projects are `.scancraft` folders or

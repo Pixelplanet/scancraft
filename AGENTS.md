@@ -1453,3 +1453,10 @@ driver 71 + revopoint 213, app 1013 passed, Windows cross-check exit 0. No Windo
   came from a slip in normal tracking (17-25 degrees within three pictures, twice the usual residual), not from the return
   after a loss. `recovery.rs::Doubt`: such a place is followed, not stored, until the object fits as before; given up after
   20 pictures. Color live, 8 runs each: wrong pictures kept 21 -> 0. Report `2026-12-27-hand-turned-slip.md`.
+- 2026-12-27 (branch `agent/ai-easy`, part 1) — **AI Object**: one name and icon for "AI Mask" / "AI Segment" on Scan
+  and Clean (`ai_object.rs`, `ui-wording.md`), engine words only in a closed `kit::details` fold, AI Models dialog
+  reworded. Clean: one click finds the object in all pictures by itself; pictures without it have no vote and are
+  counted; everything that goes is red; Cancel, closing, another tool and Undo stop the run between pictures (Undo and
+  the tool follow when it ended); starts on the best picture, works on the selected pass, offers the next one. The
+  models sit behind `ai_segment::PictureFinder`, tests use a stand-in. Not tried with the real models or in a window.
+  Left out: open-issues 4.22.

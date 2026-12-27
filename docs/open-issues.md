@@ -1909,3 +1909,19 @@ Open:
 - **The check itself decides as the library does** (`crates/scancraft-refine/src` unchanged but for plain
   accessors); its known limits stay the library report's (a 10° jump half-way and a half pass turned by 72°
   can be left wrong or worse while reported as changed; finding 6 of the third review).
+
+### 4.22 AI Object: easier to reach and use (owner, 2026-12-27) — Clean and the names built, Scan stage next
+
+The owner's wish: "better integration of the AI object segmentation … more userfriendly to reach and use". Built on
+`agent/ai-easy`: one name and icon on both stages, one click in Clean instead of three steps (lost pictures have no
+vote, everything that goes is red and counted, every way out stops the run), the engine's figures in a closed Details
+fold. Names and texts: `docs/architecture/ui-wording.md` (AI Object, Picture, AI models, Details). Checked with a
+stand-in for the models only: the real models, a graphics card and the window have not been tried.
+
+Decided for later, not in this round:
+
+- **Clicking the object in the 3D view** instead of in a picture.
+- **A proposed object without a click** (what stands in the middle, or on the table).
+- **Taking the object over to the next aligned pass**, so that only the first pass needs a click.
+- **The download with progress and Cancel in a slot of its own**, so that other work goes on meanwhile.
+- **Try Again on the processor** when the graphics card fails.
