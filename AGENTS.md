@@ -1236,3 +1236,24 @@ scan, save, exact replay); plug/unplug, a moving-scanner scan and the review fin
   frame's or picture's pose in `apps/scancraft/src` listed in the report; only `frame_link` mixed
   log and present poses. Fail-on-`0689e5ef` batch: all five tests fail there (outputs in the
   report), pass now; full app suite, refine, color and the Windows cross check re-run green.
+- 2026-12-27 (agent pool, branch `agent/j-20261226-084456-bd32`, run 4, commits `19e199de`..`f2cfce8c`)
+  — **Check Pass round 2: the independent review's nine findings fixed** (report
+  `docs/reports/2026-12-26-check-pass-button.md`, section "Round 2"). (1) A picture is matched by
+  pose against all stored frames first — no log needed — and the log only breaks ties (exact tie =
+  no agreement); (2) Track Again keeps a row→frame map (`TrackedAgain::row_frames`) so the frame
+  link survives Track Again after a check; (3) the card's sentences are built from the app's own
+  gated numbers (one set, not the library's 69 vs the app's 24); (4) the run moves frames instead
+  of cloning and applies only when something changed (measured at 762 frames: peak 2.27 → 1.45
+  copies, the answer holds 1.13 → 0); (5) Marker / Global Marker passes are refused by tracking
+  mode; (6) an answer is dropped when the pass's frames change (count compared every frame);
+  (7) the library's share is scaled into the first 90 % and the app names its own building stage,
+  with cancel honoured in the late phase (enforced in-run and at delivery); (8) thirteen tests pin
+  the rules no test noticed, each proven by breaking the rule in a scratch copy (16 single
+  mutations all noticed; the late cancel noticed as a pair because it is enforced twice); one
+  test was rewritten after its first version missed a mutation (clean project → unsaved project);
+  (9) the continued-pass picture test waits for what it needs (5/5 stable runs). Every fix has a
+  test that fails on `b5023ac0` (failing outputs quoted in the report). Final verification on the
+  clean tree: app suite 1011 passed / 0 failed (exit 0), refine 25 + 46, color 16, Windows cross
+  check exit 0. Found on the way: restoring mutated files with preserved mtimes made cargo reuse
+  the mutated build for later runs — one suite run was invalidated this way and re-run clean
+  after touching the sources.

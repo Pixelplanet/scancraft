@@ -171,6 +171,133 @@ one that mixed the live log's poses with the pass's present ones after Use the R
 - `tracking.csv` itself — never written by Check Pass; after Use the Result it still holds the
   live scan's old poses, and only fix 4's rule keeps them out of a later Track Again link.
 
+## Round 2: the independent review's nine findings (run 4, commits `19e199de`..`f2cfce8c`)
+
+An independent reviewer probed the button in a scratch copy and found nine faults. Each was
+reproduced with a test that **fails on `b5023ac0`** (the head the review started from) before the
+fix — the failing outputs are quoted below — then fixed, one commit per finding, pushed after
+each. The new tests live in `apps/scancraft/src/check_pass_fix_tests.rs` unless named otherwise.
+
+1. **Colour pictures stayed at old places on a pass Track Again made** (HIGH). Track Again gives
+   the pass new keyframe ids but keeps the old live log, so matching pictures through the log
+   looked up wrong frames; a pass without a log matched nothing. Now each picture is matched
+   **by pose against all stored frames first** (0.05 mm / 0.05°) — no log needed — and the log
+   only breaks ties between frames standing at one place (by device time; an exact tie is no
+   agreement, never a chance pick) and names frames that were tracked but not stored. Fail-first
+   (`/tmp/f1_old.log`, 3 failed on `b5023ac0`): `unstored_pictures_move_with_their_temporal_neighbours`
+   — "the picture moved by its own frame's change although no row names it: Vec3(0.0, 0.0, 0.0)";
+   also `pictures_without_a_log_move_with_their_frames_by_pose` and
+   `pictures_on_a_track_again_pass_move_with_their_frames`.
+2. **Track Again after Check Pass lost the link** (MEDIUM). The live log's ids were joined to the
+   ids of the Track Again frames ("only 3 of 35 frames kept their place" where it was 35 of 35
+   without the check). Now Track Again keeps a correct row→frame map (`TrackedAgain::row_frames`,
+   by session and device time of the new run's rows), and a pass with `tracked_again` does not
+   use the log's keyframe ids. Fail-first (`/tmp/f2_old.log`):
+   `track_again_after_a_check_on_a_tracked_again_pass_keeps_the_link` — "the new run has a place
+   beside the pass", `0 passed; 1 failed`, exit 101.
+3. **The card showed two different numbers of moved frames** (MEDIUM). The library's sentence
+   ("69 frames moved") sat above the app's gated count ("Frames moved 24"), and "could not be
+   checked" counted frames the summary calls "left where they were stored". Now every sentence is
+   built from the app's own numbers (the 0.05 mm gate). Fail-first (`/tmp/r2_old.log`):
+   `round2_card_sentences_use_the_apps_own_numbers` — 'the sentence uses the app's gated count
+   (24), not the library's (69): "Changed. 69 frames moved to a better place."'
+4. **Memory** (MEDIUM). The run held copies of all stored frames for the input, for
+   `report.apply` (also when nothing changed) and for the new tracker; the input copy lived as
+   long as the card, only for its length. Now: apply only when something changed, move instead of
+   clone, keep a count instead of the frames. Measured with a counting allocator
+   (`crate::mem_count`, test-only) at 762 frames × 49 774 points (one copy = 579 MiB): on
+   `b5023ac0` the peak grew by **1313 MiB = 2.27 copies** (limit 1.6) and the answer held
+   **657 MiB = 1.13 copies** (limit 0.5) — `round2_answer_keeps_no_copy_of_frames` failed with
+   "the peak grows by less than two copies of the frames: 1313 MiB of 579 MiB"
+   (`/tmp/r2_mem_old.log`); with the fix the peak is 1.45 copies and the answer holds 0.
+5. **A turntable marker pass was not refused when all its frames are keyframes** (LOW). Now
+   refused by the pass's tracking mode too (Marker, Global Marker). Fail-first:
+   `round2_marker_pass_refused_by_tracking_mode` — "a Marker pass is refused by its tracking
+   mode".
+6. **A stale answer card** (LOW). After "found good", Continue Pass added frames and the card
+   still gave the old answer. Now an answer is dropped when the pass's frames change (the count
+   is compared every frame in `sync_check_pass`, because Continue Pass appends without calling
+   `frames_change`), with a word why. Fail-first: `round2_answer_dropped_when_frames_change` —
+   "the old answer is dropped when the frames change" (the old answer was still there).
+7. **Progress said "100 %, Done" while the tracker was rebuilt** (LOW). The library's share is
+   now scaled into the first 90 % and its "Done" is not shown as the app's; the app names its own
+   last stage ("Building the new surface") and completes the bar only when the answer is ready.
+   Cancel is honoured in the late phase too (checked before applying, before building the tracker
+   and after the surface is built; a cancel there drops the result). Fail-first
+   (`/tmp/r2_old.log`): `round2_progress_holds_back_building_share` — 'no sample shows the
+   library's Done while the app still works: [(1.0, "Done"), (1.0, "Done"), (1.0, "Done")]'
+   (4386 samples, last (1.0, "Done")). The cancel half pins behaviour that did not exist on
+   `b5023ac0` (no late phase, no stage API, so the test cannot compile there); it is proven by
+   break-verification: removing the in-run cancel checks alone is not noticed (the delivery
+   check in `checked_pass` still drops the result), removing both makes the test fail.
+8. **Rules no test noticed** (LOW). Thirteen tests now pin them: Use drops the merged model and
+   mesh and clears previews, and resets the cleaned surface, table cut and object mask
+   (`round2_use_drops_results_and_resets_the_pass`); the card travels with its tab and a parked
+   tab's result still counts, and close / Save-then-close / Save-All-then-quit / Discard-Result-
+   on-quit all re-ask or give up honestly (`round2_waiting_result_survives_every_way_out`);
+   Discard Result on closing a tab gives up the result while unsaved changes still ask
+   (`round2_discard_result_closes_the_tab` — with an unsaved project, because with a clean one
+   the tab closes either way and the difference is invisible); shutdown cancels the run
+   (`round2_shutdown_cancels_the_run`); the card goes with its pass
+   (`round2_card_goes_with_its_pass`); Track Again's input leaves out set-aside frames
+   (`round2_track_again_input_leaves_out_set_aside_frames`); the picture time tie-break
+   (`round2_picture_tie_break_uses_the_log_time`); the window and the session count a waiting
+   result (`a_waiting_check_pass_result_holds_the_window_and_the_session` in `main.rs`); and the
+   existing `a_waiting_result_blocks_what_track_agains_blocks` pins `proposal_blocks` and the
+   other blocks. **Break-verification**: every rule was broken in a scratch copy (exact-string
+   mutations, restored after each run) and the test that notices it recorded — 16 single mutations,
+   each noticed by its test; the late cancel is enforced twice (in-run checks and at delivery
+   in `checked_pass`), so removing either alone leaves the test green and the pair was broken
+   together to be noticed:
+
+   | Rule broken (mutation) | Test that notices | Failure message |
+   |---|---|---|
+   | `clear_previews` removed on Use | `round2_use_drops_results_and_resets_the_pass` | "a preview waiting for a decision is cleared" |
+   | `frames_change` removed on Use | same | "the merged model made from the old frames is dropped" |
+   | table-cut / object / edit reset removed | same | "the cleaning made on the old surface is reset" |
+   | shutdown's check-cancel removed | `round2_shutdown_cancels_the_run` | "the shutdown asks the run to stop" |
+   | card not swapped on tab switch | `round2_waiting_result_survives_every_way_out` | "the other tab has no check card" |
+   | close question without `result_waits` | same | "closing the tab asks" (left None) |
+   | Save-then-close re-ask removed | same | "the tab still holds its pass" (it closed and dropped the result) |
+   | Save-All-then-quit re-ask removed | same | "Save All quit and dropped the waiting result" |
+   | Discard-Result-on-quit reject removed | same | "the result is given up" |
+   | Discard-Result-on-tab-close reject removed | `round2_discard_result_closes_the_tab` | "the result is given up" |
+   | parked tabs not counted in `any_result_waits` | `round2_waiting_result_survives_every_way_out` | "but the parked tab's result still counts" |
+   | pass-gone drop removed in `sync_check_pass` | `round2_card_goes_with_its_pass` | "the card is dropped when its pass is gone" |
+   | discarded filter removed from `current_poses` | `round2_track_again_input_leaves_out_set_aside_frames` | "exactly the frames the pass holds and did not set aside are in the map: left 70, right 46" |
+   | window/session without `any_result_waits` | `a_waiting_check_pass_result_holds_the_window_and_the_session` | "the window closed and dropped the waiting result" |
+   | `result_first` without the check branch | `a_waiting_result_blocks_what_track_agains_blocks` | `edit_blocked` left None |
+   | exact tie picks a frame anyway | `round2_picture_tie_break_uses_the_log_time` | "an exact tie picks no own frame: PictureMoves { with_frame: 1, .. }" |
+   | late-phase cancel removed (in-run checks **and** the delivery check in `checked_pass`) | `round2_cancel_in_late_phase_drops_result` | "no answer after a cancel" (the result landed) |
+
+   One mutation initially went unnoticed: the tab-close discard test first used a **clean**
+   project, where the tab closes either way and the card goes away with it; with an unsaved
+   project the tab stays open and only the discard itself can give the result up. The test was
+   rewritten for that case (commit `f2cfce8c`) and then noticed the mutation.
+9. **The continued-pass picture test was flaky under load** (LOW, 2 of 33 runs). The helper now
+   pumps until the log has the new session's rows and a newer picture exists, instead of assuming
+   a speed. Stability: 5 consecutive runs pass (plus every full-suite run), each ~19 s.
+
+### Verification of round 2
+
+- Each fix's test fails on `b5023ac0` with the output quoted above and passes now; the whole app
+  suite passes (**1011 passed, 0 failed**, 36 ignored, `cargo test --release -j 4 -p scancraft --
+  --skip discovery`, exit 0, 651 s), `scancraft-refine` passes (25 lib + 46 checks, exit 0),
+  `scancraft-color` passes (16 tests, exit 0), the continued-pass picture test passes 5 runs in
+  a row, and `cargo check --target x86_64-pc-windows-gnu -p scancraft --tests` exits 0.
+- Break-verification caution found on the way: restoring mutated files with preserved mtimes
+  made cargo reuse the mutated build for later runs (one full-suite run was invalidated this
+  way and re-run clean); the mutation runner now restores with fresh mtimes.
+
+### What is not covered
+
+- Not tried on real passes or with a real scanner; the app tests run on the simulator and the
+  card has not been clicked through in a Windows window.
+- The memory measurement counts copies of the stored frames with a test-only allocator, not
+  absolute RSS; the reviewer's 7.7 GB case was not reproduced as such.
+- Per-commit compile state of the round-2 commits was not checked one by one; the final tree is
+  verified.
+
 ## Tests
 
 All on the simulator (handheld Feature pass, 70 stored frames, `MockMotion` period 40 ms), in
