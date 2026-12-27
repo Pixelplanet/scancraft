@@ -702,6 +702,8 @@ pub struct Tracker {
     recent: recovery::History,
     returns: recovery::Returns,
     registration_model: VoxelMap,
+    registration_sampler: voxel_map::FrameSampler,
+    fusion_sampler: voxel_map::FrameSampler,
     /// The display surface, merged on a background thread (`fusion.rs`).
     fused: fusion::Fusion,
     lost_frames: usize,
@@ -855,6 +857,8 @@ impl Tracker {
     pub fn with_config(config: TrackerConfig) -> Self {
         Self {
             registration_model: VoxelMap::new(config.registration_voxel_mm),
+            registration_sampler: Default::default(),
+            fusion_sampler: Default::default(),
             fused: fusion::Fusion::new(SurfaceModel::new(config.fusion_voxel_mm, config.noise.surface.clone())),
             config,
             current_pose: Transform::default(),
@@ -1916,8 +1920,7 @@ impl Tracker {
             .map(|p| (Vec3::from(p.position), Vec3::from(p.normal)))
             .filter(|(_, n)| n.length_squared() > 0.5)
             .collect();
-        let sample = VoxelMap::from_points(self.config.registration_voxel_mm, oriented.iter().copied());
-        let source: Vec<(Vec3, Vec3)> = sample.surfels().iter().map(|s| (s.position, s.normal)).collect();
+        let source = self.registration_sampler.sample(self.config.registration_voxel_mm, &oriented);
         drop(_s);
 
         // A fixed pose while locating is the lock: the caller hands over only fixed poses in this
@@ -3245,9 +3248,7 @@ impl Tracker {
         // ~0.2 mm apart at 300 mm): binning it into 0.3 mm cubes in the sensor frame keeps only
         // one point per cube and rounds off a 0.2-0.3 mm relief edge. Those frames keep their
         // samples; dense depth modes keep the thinning that merges repeated views.
-        let thinned = |points: &[(Vec3, Vec3)]| -> Vec<(Vec3, Vec3)> {
-            VoxelMap::from_points(self.config.fusion_voxel_mm, points.iter().copied()).surfels().iter().map(|s| (s.position, s.normal)).collect()
-        };
+        let mut thinned = |points: &[(Vec3, Vec3)]| self.fusion_sampler.sample(self.config.fusion_voxel_mm, points);
         let fused_points: Vec<(Vec3, Vec3)> = if self.pose_led && !laser_fusion_overrides().1 { dense.to_vec() } else { thinned(dense) };
         let with_fill = self.config.noise.surface.merge_by_column && self.next_keyframe_id % FILL_EVERY == 0;
         let fill = if with_fill { thinned(&self.fill_points) } else { Vec::new() };

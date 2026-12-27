@@ -584,11 +584,8 @@ impl SurfaceModel {
                     consider(i, &mut best);
                 }
             } else {
-                let [kx, ky, kz] = key;
-                for [dx, dy, dz] in CROSS {
-                    if let Some(i) = self.cells.get([kx + dx, ky + dy, kz + dz]) {
-                        consider(i, &mut best);
-                    }
+                for i in self.cells.cross(key).into_iter().flatten() {
+                    consider(i, &mut best);
                 }
             }
         }
