@@ -747,10 +747,10 @@ fn track_again_keeps_the_motion_the_run_ended_with() {
     let switch = i.log.record.captures[0].settings["auto_turntable_ms"]
         .as_u64()
         .expect("the simulator pass must switch");
-    let live = app.passes[0].layer.len();
 
     // Pictures from before the switch lie in a frame that was thrown away.
     let r = again::run(i, &Progress::default()).unwrap();
+    let turning = r.points.len();
     let early = r.rows.iter().filter(|r| r.device_ms <= switch).count();
     assert!(early > 5 && r.new.thrown_away == early, "{:?}", r.new);
     assert!(
@@ -795,6 +795,7 @@ fn track_again_keeps_the_motion_the_run_ended_with() {
         r.new.thrown_away == 0
             && r.meta(&handheld).scan_config.turntable_mode == TurntableMode::HandheldFreeform
     );
+    let standing = r.points.len();
 
     // A crash before the record named the switch: the run finds the turntable, and the pass says so.
     recorded(&app, id);
@@ -818,7 +819,7 @@ fn track_again_keeps_the_motion_the_run_ended_with() {
     wait_for_jobs(&mut app, JOB);
     let p = app.passes.first().expect("recovered");
     println!(
-        "crashed before the switch was written: {} points, {live} live; {}",
+        "crashed before the switch was written: {} points, {turning} turning, {standing} standing still; {}",
         p.layer.len(),
         app.status
     );
@@ -829,8 +830,10 @@ fn track_again_keeps_the_motion_the_run_ended_with() {
             Some(scancraft_io::live_mask::TrackBasis::Object)
         )
     );
+    // Not against the live pass: one that switched a frame later (a busy computer) has 40 % fewer
+    // points, all of the static wall, which only some switch times let into the region.
     assert!(
-        p.layer.len() < live * 11 / 10,
+        p.layer.len() * 2 < standing && turning * 2 < standing,
         "the turning part was scanned as if it stood still"
     );
     let _ = std::fs::remove_dir_all(&dir);

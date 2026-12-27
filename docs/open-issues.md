@@ -2054,3 +2054,23 @@ are from the scan. A cheap first test needs no change in ScanCraft: export a cle
 a PC with a strong graphics card. Useful at best as a proposal that ScanCraft then fits to the
 scan and measures (planes, cylinders and axes already come from `scancraft-align::fit`), never as the result itself. Related:
 the scan-to-CAD line in `docs/architecture/merge-and-ai.md`.
+
+### 4.28 Turntable passes: the capture region depends on the frame it is taken from (2026-12-28) — open, found on the simulator
+
+Found while looking into a test that failed on a busy computer
+(`track_again_keeps_the_motion_the_run_ended_with`: it compared with the live pass; it now compares
+with the same recording scanned as if the part stood still). One simulator recording (Marker, Auto
+motion, 1 degree a frame, 26 table stickers, static wall behind the turntable), tracked again with
+the turntable switch set to different frames:
+
+| switch at | region radius | points | what is in it |
+| --- | --- | --- | --- |
+| 660 / 720 / 780 ms | 191-193 mm | 94-97 k | part, platter **and a piece of the static wall** |
+| 840 / 900 / 1080 / 1200 ms | 141-149 mm | 49-54 k | part and platter |
+| 960 ms | 117 mm, plane 7 mm higher (the platter's top) | 22 k | part, without the platter |
+
+- The part (vase, cylinder, block) is there in every case. What comes and goes is scenery: the wall
+  does not turn with the part, so where it gets in it is fused in the wrong place.
+- Open: take the region from several frames, or drop what does not turn with the part. Not looked at:
+  whether the region varies as much on real turntable recordings.
+
