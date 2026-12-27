@@ -1519,3 +1519,11 @@ driver 71 + revopoint 213, app 1013 passed, Windows cross-check exit 0. No Windo
   its sensor it places 10-17/20; nothing is fused meanwhile (pinned); the fix needs a dot-depth model persisted
   with the pass or rebuilt from its recording. F4: the report's "recovery not merged" reason was wrong (it is in
   the base); the 11-frame Feature-vs-Color difference is measured and open.
+- 2026-12-27 (branch `agent/combined-1227`) — **Continue Pass for Cross Lines on the dot pattern** (open-issues 4.25;
+  report `docs/reports/2026-12-27-cross-lines-feature.md`, last section). The dot model's shape alone does not find the
+  place on a desk, so the pass keeps the corners of its colour pictures (`scancraft-slam/src/place.rs`,
+  `scancraft-color/src/places.rs`, `scancraft-pipeline/src/place.rs`), saved as the optional `pass-<id>/places.bin` with
+  a key over the stored poses; setting `dot_place` per session, older records replay bit for bit. Real recording cut
+  in two: located with the 2nd picture, 47 of 47 placeable pictures placed (Feature: median 0.9 mm, worst 1.8 mm from
+  the uncut run). A pass without the file is refused before the capture. Also: the tracker's k-d tree no longer
+  panics on large models with points tied by chance. Not tried live; turntable passes unchanged.

@@ -21,7 +21,9 @@ Status: adopted 2026-11-01 after review. This is the model the scan-mode work bu
    only for an object that has not moved (if it moved, start a new pass): the
    capture first *locates* the scanner on the pass's data (its markers in Marker modes, its
    surface in Feature / Color, confirmed by a second fit from an independent start) and fuses
-   nothing until it has; it never carries on from the last pose.
+   nothing until it has; it never carries on from the last pose. **Cross Lines + Color / Feature,
+   handheld**, is placed by the colour pictures its captures kept (`pass-<id>/places.bin`, section 8):
+   the laser lines are no model for the dots. A pass that has none is refused before the start.
 3. **A new pass is always a fresh scan** (product owner, 2026-12-12; before, the Scan dock offered
    *Object moved* / *Same position*). It gets its own frame and is *unaligned* until the user
    places it on the Align stage (or, with Global Marker on a stored map, is in that map's frame).
@@ -47,8 +49,9 @@ Scan Setup… / Change Setup… in the Scan card); the card only shows their sum
   (`continued_config`), combined with the card's adjustable ones. It never mixes modes into a
   pass. If the card shows other settings, the strip says so and offers **New Pass, Other Settings…**.
   It is refused, with the reason, for an imported or cleaned pass, another scanner (serial; the
-  model for a reopened project, whose serial is blanked), a capture or job running, no scanner, or
-  a pass mode the connected scanner cannot start now (`continue_refusal`).
+  model for a reopened project, whose serial is blanked), a capture or job running, no scanner,
+  a pass mode the connected scanner cannot start now, or a pass without what its place is found on
+  (`continue_refusal`, `locate_blocked`).
 - A pass captured before this rule can hold sessions of different settings: the pass card shows
   **Mixed settings** (`mixed_segments` over the capture record) and its tooltip lists them.
 - **New Pass, Same Settings** starts a pass from the last pass's setup (user decision Q3);
@@ -220,6 +223,17 @@ pass, useful for step-wise turntable scans; the frames are tracked like any othe
 ## 8. Persistence
 
 Project folder (form A): `<name>.scancraft`, the project file (JSON: passes, modes, alignments, settings, output metadata; relative paths only; opened by double-click) + per pass `pass-<n>/keyframes.bin` (packed points), `surface.ply` (imported), `cleaned.ply` + `cleaned_observations.bin`, `object.bin`, `rgb/` (colour keyframes), `raw.bin` / `raw_rgb.bin` (raw streams), `capture.json`, `tracking.csv`, `calibration/` (see below), `markers.json` (optional marker map: the tracker's, or Revo's `marker_framework.mkf` read with an imported scan) + `outputs/`. Opening a project restores everything editable. One project per folder. Older folders with `project.json` keep opening; saving one writes the `.scancraft` file and turns `project.json` into a stub that older versions refuse ("saved by a newer version") instead of opening a stale copy. A save is all or nothing (since 2026-12-23, below).
+
+**`pass-<n>/places.bin`** (optional, since 2026-12-27; `scancraft_io::write_places`): what Continue Pass
+finds its place on in a handheld Cross Lines pass tracked on the dot pattern. Frames of the dot tracker 10 mm or
+5 degrees apart, from all captures of the pass: pose, thinned surface with normals, stored view, and the corners
+of the colour picture (pixel, surface point, descriptor). In memory they belong to the pass's tracker
+(`Tracker::set_place_frames`); a tracker made anew from moved or scaled frames has none.
+The file begins with a key over the ids and poses of `keyframes.bin` (`scancraft_slam::poses_key`): when they are
+others (a version that does not know the file has saved the pass since), or when it cannot be read, the project
+opens without it and Continue Pass is refused with the reason. The Keyframes choice of a bundle covers it.
+The capture record's setting `dot_place` says per session that it ran with this rule; without it (older records)
+a session replays as it ran.
 
 **What a save, an undo and a delete may do to a scan** (2026-12-23,
 `docs/reports/2026-12-23-audit-fix-app.md`):

@@ -51,9 +51,9 @@ combination; ScanCraft does.
   marker-only), the user can pick Turntable; the turntable filter is built for Feature exactly as
   for Color (`init_frames = 1`, `require_visible_support`). See open issues for what the
   simulator shows on a turntable.
-- Continue Pass: **does not locate for dot-tracked Cross Lines** (both Feature and Color) — the
-  continued pass cannot find its place in the sparse line model and fuses nothing meanwhile. Root
-  cause, real-path test and fix direction: open issue 5 and "After the review" (F3).
+- Continue Pass: did not locate for dot-tracked Cross Lines (both Feature and Color) — the
+  continued pass could not find its place in the sparse line model and fused nothing meanwhile (open
+  issue 5, "After the review" F3). Fixed the same day: "Continue Pass finds its place".
 - Track Again: `session_tracking` offers (Cross Lines, Color | Feature) as changeable — a Color
   recording can be tracked again as Feature, a Feature recording as Color **only when it holds
   pictures and the colour calibration** (the existing `colour` / `colour_calibration` gates);
@@ -151,7 +151,8 @@ variants (with colour / geometry only) and how far apart their poses are where b
    set: a dot-tracked Cross Lines pass gives no line points and says to scan once with Marker
    tracking first (enforced since review F1 — before, it calibrated online from its own frames
    and saved the result).
-5. **Continue Pass does not locate (dot-tracked Cross Lines, Feature and Color alike).** Through
+5. **Fixed, see "Continue Pass finds its place" at the end. Continue Pass did not locate (dot-tracked
+   Cross Lines, Feature and Color alike).** Through
    the app's real path (fresh pipeline, tracker rebuilt from the stored keyframes,
    `begin_locating` + `start_locating`) the continued pass places 0 of 20 frames and stays
    locating, resuming on or back over the scanned area. Root cause (measured): `DotsPose::locate_in`
@@ -196,7 +197,9 @@ variants (with colour / geometry only) and how far apart their poses are where b
 4. **Loss and return:** cover the scanner (or switch off the dot projector by covering the lens)
    for ~2 s mid-pass, uncover; expect Lost during the cover and a re-lock after (a short cover; a
    long one may not re-lock, open issue 2).
-5. **Stop / Continue and a saved pass:** Stop mid-pass, Continue, then save, close, reopen and
+5. **Stop / Continue and a saved pass:** Stop mid-pass, Continue **with the scanner looking at a part it
+   has already scanned** (the colour stream starts about 3 s after the depth: until then it only says
+   that it is looking for its place), then save, close, reopen, Continue once more, and
    replay (`--replay-pass`); the poses must match live, and Track Again must offer Feature on a
    Color recording and Color on a Feature recording only when pictures exist.
 
@@ -225,7 +228,8 @@ is fixed on this branch, what does not is written down here.
   `cross_lines_is_not_entered_with_carried_feature_tracking` plus the updated picker tests. The
   audit fixture `audit_start_settings.txt` still shows `FullFieldHd -> CrossLines Feature` because
   `start_settings()` sets the choice directly, not through the picker — unchanged by design.
-- **F3 (medium) — the gap is real, root-caused, not fixed in this run.** The old test only called
+- **F3 (medium) — the gap is real, root-caused, not fixed in this run** (fixed later the same day, see
+  the last section; the two tests named here were replaced). The old test only called
   `note_pause` on the same pipeline; the app's Continue Pass builds a fresh pipeline and calls
   `begin_locating` + `start_locating`. Through that real path the continued pass places 0 of 20
   frames (Feature and Color, resuming on at frame 41 or back over the scanned area at frame 8) and
@@ -283,3 +287,84 @@ Verification of the fixes (this run):
   scancraft-laser, scancraft-pipeline and the app with these changes).
 
 CROSS FEATURE DONE: works on the simulator (handheld tracking within the Color variant's own limits, round part no worse than Hybrid HD + Feature, loss/return and Stop/Continue pass); review F1/F2 fixed (stored-planes rule, picker keeps Marker), F3 root-caused and pinned (Continue Pass cannot locate in the line model, fuses nothing), F4 corrected; not yet run on the scanner, turntable capture, long-loss re-localisation and Continue Pass locating open
+
+## Continue Pass finds its place (2026-12-27, evening)
+
+Branch `agent/combined-1227`. Tracking Color or Feature on the dot pattern, handheld.
+
+**The dot model alone is not enough.** The first idea was to keep the dot tracker's own model (points,
+normals, stored views) and to locate in it by shape. Tried first on a recorded desk scan (957 pictures,
+stopped after 478): it locates at some cuts, and at others (after 150, 300, 350 pictures) not once in 100
+pictures although the scanner stood right on it. No threshold separated its right places from doubtful
+ones: a desk fits along itself.
+
+**The place comes from the colour pictures, the shape checks it.** While a capture runs, the dot tracker's
+frames that show something new (10 mm or 5 degrees apart) keep their colour picture's corners: pixel, surface
+point, 256-bit descriptor. They stay with the pass (`scancraft_slam::PlaceFrame`,
+`scancraft-slam/src/place.rs`). A continued capture matches its picture against each kept one, solves the
+pose (RANSAC + PnP, at least 20 agreeing points, spread over the picture, no rival place), and lets the
+dot surface refine it. The surface may move it by 5 mm / 3 degrees at most, and two pictures must agree before anything
+is fused. Corners that stand still in the picture are left out: that is the scanner's own projected light.
+The search by shape is off for these passes, so a place the pictures do not show is never taken. Both
+trackings use the same path: Feature needs the colour pictures for it too.
+
+**What is kept, and when it is dropped.** `pass-<id>/places.bin` (optional; about 22 MB for the 34 s before the cut). It holds the
+frames of all captures of the pass. Its key is the ids and poses of the stored frames: when these are not
+the ones it was written for, the file is not used. Track Again makes new ones; Check Pass's result and scaling
+have none; discarded frames take theirs along, and Undo brings them back. Save As, bundles, tabs and
+Add Passes carry them. A pass without any (from before, without colour pictures, checked or scaled) is refused
+before the capture starts: "Pass 1 does not have what the scanner needs to find its place again: start a new pass instead."
+The capture record names the rule per session (`dot_place`); a session without it replays as it ran.
+
+**The recording, cut in two and replayed with `--replay-pass`** (session 1 against the uncut run, poses compared
+400 mm in front of the scanner):
+
+| Tracking, session 1 goes on at | before | locating | placed (uncut run) | median | worst |
+| --- | --- | --- | --- | --- | --- |
+| Feature, the picture after the stop | 0 of 479 | 2 pictures | 47 (47) | 0.86 mm / 0.7 deg | 1.79 mm / 1.2 deg |
+| Feature, picture 310 | - | 2 | 214 (216) | 0.10 mm / 0.1 deg | 1.37 mm / 1.7 deg |
+| Feature, picture 190 | - | 2 | 334 (336) | 0.08 mm / 0.1 deg | 0.95 mm / 1.5 deg |
+| Color, the picture after the stop | 0 of 479 | 2 | 25 (6) | 4.9 mm / 0.5 deg (4 pictures) | 5.2 mm |
+| Color, picture 190 | - | 2 | 99 (214) | 0.48 mm / 0.3 deg | 13.2 mm / 7.9 deg |
+
+- Three captures (Feature: pictures 1-300, 281-478, 421-957; the third starts where only the second has been): the
+  second finds its place with the 2nd picture, the third with the 3rd; 196 of 198 and 102 of 105 placed, median 0.07 and
+  0.20 mm, worst 0.55 and 2.38 mm.
+- About 47 pictures after the stop the scanner reaches a part it has never seen; the uncut run is lost there
+  too. The remaining 432 pictures place nothing in either run.
+- Clouds: the share of points with another one more than 1.5 mm off along the normal is 52.8 % against 53.5 % uncut
+  (Feature), 67.6 % against 67.8 % (Color): no second surface.
+- The first cut of this recording took the colour file apart by its share, not by its time: session 1 had no colour for its
+  first 24 pictures and then found nothing before the unseen part. Cut at the same moment in both files it is
+  the table above; the build before the change still places none of the 479 there. A capture whose pictures show nothing known stays locating and adds nothing.
+- Records from before (`dot_place` absent) replay bit for bit as they did: 957 rows, same cloud.
+- Color's large differences are Color's own: its uncut run is up to 36 mm off the Feature run before the cut,
+  misled by the projected light in the pictures (below).
+
+**Cost.** Same poses and points with and without the rule, 68.6 against 68.1 ms per picture. At the stop
+22 ms for 106 frames. Locating takes 75-130 ms per picture.
+
+**A crash on the way.** A replay of the look-back ended in a panic of the k-d tree (kiddo) in the tracker's model:
+points that share a coordinate by chance, in about one of a thousand models of 140 000 points. Any long capture could
+have met it. Such a model is now built again with another jitter; all others are built as before
+(`a_model_with_points_tied_by_chance_still_gets_its_index`).
+
+Open:
+
+- Not tried live. The colour stream starts about 3 s after the depth: a continued pass cannot find its place before that.
+- Some places need many pictures or are not found (few corners: a plain surface close up). Library runs on the same
+  recording: most cuts at the 2nd picture, one after 11, one after 51, one not within 120.
+- Color takes the scanner's projected light for features of the scene.
+- The simulator draws no laser lines, so no automatic test replays a continued pass of this kind through the app; the
+  pipeline tests use stand-in lines, the replay was checked on the recording.
+- Turntable passes in this mode are continued as before, on the laser lines, and most likely stay locating (not measured).
+  The desk in their pictures stands still while the object turns, so the pictures cannot place them.
+
+Tests: `scancraft-pipeline/tests/cross_lines_feature.rs` (`continue_pass_finds_its_place_in_what_every_capture_saw`: two
+stops, going on and looking back, Color and Feature; `continue_pass_that_cannot_locate_fuses_nothing`: another scene,
+no kept frames, the old rule, no colour pictures), unit tests in `place.rs` / `places.rs`, `places_round_trip_and_a_damaged_file_is_refused`,
+and in the app `a_dot_pass_is_continued_only_with_what_its_place_is_found_on`, `place_frames_are_saved_and_dropped_when_the_poses_are_not_theirs`,
+`place_frames_move_with_the_frames_they_belong_to`, `a_dot_pass_keeps_its_place_frames_when_the_capture_ends`.
+App suite: 1109 passed, 2 failed (`laser_rows_show_in_laser_modes_only`,
+`the_laser_rows_fit_beside_the_image_at_the_small_window_sizes`); both fail the same way in the build of this branch
+before the change.

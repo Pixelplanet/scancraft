@@ -1968,22 +1968,21 @@ Track Again uses it.
 
 Open: the colour picture's own time against the fringes.
 
-### 4.25 Continue Pass cannot locate a dot-tracked Cross Lines pass (review F3, 2026-12-27) — open, root-caused
+### 4.25 Continue Pass cannot locate a dot-tracked Cross Lines pass (review F3, 2026-12-27) — fixed, not tried live
 
-Through the app's real Continue Pass path (fresh pipeline, tracker rebuilt from the stored keyframes,
-`begin_locating` + `start_locating`) a continued Cross Lines + Feature **or Color** pass places 0 frames and
-stays locating — on the simulator with the stand-in laser lines, resuming on or back over the scanned area.
-Root cause, measured: `DotsPose::locate_in` seeds the inner dot tracker with the OUTER model (the fused laser
-lines, 875 surfels on the simulator) but the inner tracker sees dense dot stereo depth, and dense frames never
-pass the location gates against the sparse line model; a pose-led frame without a fixed pose is skipped by
-design (`scancraft_slam::Tracker::register`), so the outer tracker cannot locate on the lines either. With a
-first-pass model that matches the inner sensor (9 039 surfels of dot stereo depth) the same path locates and
-places 10-17 of 20 frames. Meanwhile nothing is placed, stored or fused while the pass cannot locate (pinned by
-`continue_pass_that_cannot_locate_fuses_nothing` in `crates/scancraft-pipeline/tests/cross_lines_feature.rs`).
+The dot tracker was given the fused laser lines to find its place in, but sees dense dot depth: 0 of 479 pictures
+placed on a desk recording cut in two, with Color and with Feature. Now the pass keeps the corners of its colour
+pictures with their surface points (`pass-<id>/places.bin`, setting `dot_place`); a continued capture is placed by
+them and checked by the surface. On the same recording it finds its place with the 2nd picture and places the
+47 pictures the uncut run places too (Feature: median 0.9 mm, worst 1.8 mm from it; looking back at earlier parts
+0.1 mm, worst 1.4). A pass without this file is refused with the reason. Numbers and why the shape alone is
+not enough: `docs/reports/2026-12-27-cross-lines-feature.md`, last section.
 
-Fix direction: a dot-depth model in the pass's frame at Continue time — persisted with the pass (a new optional
-pass file, like `views.bin`) or rebuilt by replaying the pass's raw recording through a fresh `DotsPose`
-(deterministic, as Track Again does). The path is shared with Cross Lines + Color and predates the Feature
-branch. Confirmed on the owner's desk recording (2026-12-27), cut in two and replayed as stopped and continued:
-0 of 479 pictures placed after the cut, with Color and with Feature, although the scan goes on at the same spot. Numbers:
-`docs/reports/2026-12-27-cross-lines-feature.md` "After the review" (F3) and section 5 item 5.
+Open:
+
+- Not tried on the scanner. The colour stream starts about 3 s after the depth; no place is found before that.
+- A plain surface close up has few corners: some places need 10-50 pictures or are not found (nothing is added then).
+- Cross Lines + Color takes the scanner's projected light for features of the scene; its poses drift by up to 36 mm
+  from those of Feature on this recording, with and without a stop.
+- Turntable passes in this mode are not covered: they are continued as before, on the laser lines, and most likely
+  stay locating (not measured). The desk in their pictures stands still while the object turns.
