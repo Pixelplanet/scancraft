@@ -46,11 +46,16 @@ pub fn ai_pack_modal(app: &mut ScanCraftApp, ctx: &egui::Context) {
     let mut selected_override: Option<Option<ModelVariant>> = None;
 
     // A modal like every other dialog: egui stacks modals and Esc closes the top one first.
+    // A Window clamps itself to the screen; a Modal does not, so the width is clamped here:
+    // 580 pt outside as before, less in a small window, or its edges are clipped away.
+    let frame = kit::frame(Surface::Feature).inner_margin(Margin::same(t.space_16 as i8));
+    let margin_x = frame.total_margin().sum().x;
+    let width = (580.0 - margin_x).min((ctx.content_rect().width() - margin_x).max(240.0));
     let response = egui::Modal::new(egui::Id::new("ai-pack-dialog"))
         .backdrop_color(egui::Color32::from_black_alpha(150))
-        .frame(kit::frame(Surface::Feature).inner_margin(Margin::same(t.space_16 as i8)))
+        .frame(frame)
         .show(ctx, |ui| {
-            ui.set_width(580.0);
+            ui.set_width(width);
             kit::scope(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(egui::RichText::new("AI Models").size(15.0).strong().color(t.text));
