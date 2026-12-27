@@ -589,33 +589,98 @@ fn a_good_pass_is_left_bit_for_bit_and_the_card_says_so() {
 }
 
 /// A computer that is busy skips pictures, and a scan that is lost for a moment has a gap: the
-/// frames on both sides of it stand right, and the check must not set any of them aside.
+/// frames on both sides of it stand right, and the check must not set any of them aside. The
+/// counter-cases turn or shift the smaller side and count, without a fixed frame of reference: a case counts as repaired when the kept frames stand right relative to each other
+/// (best rigid fit of the kept poses onto the truth), as cut when one of the two sides is set
+/// aside whole (whichever side), and right frames lost are frames set aside beyond the smaller
+/// side.
 #[test]
 fn a_good_pass_with_gaps_is_left_as_it_is() {
     let dir = temp_dir("check-gaps");
     let motion = motion();
     let mut app = recording_app_motion(&dir, motion);
-    let id = capture_pass(&mut app, plain(TrackingMode::Feature, TurntableMode::HandheldFreeform, false), 105);
-    let number: HashMap<u64, u64> = pass(&app, id).meta.capture.as_ref().unwrap().lock().unwrap().rows.iter().filter_map(|r| r.keyframe.map(|k| (k, r.frame))).collect();
+    let id = capture_pass(
+        &mut app,
+        plain(TrackingMode::Feature, TurntableMode::HandheldFreeform, false),
+        105,
+    );
+    let number: HashMap<u64, u64> = pass(&app, id)
+        .meta
+        .capture
+        .as_ref()
+        .unwrap()
+        .lock()
+        .unwrap()
+        .rows
+        .iter()
+        .filter_map(|r| r.keyframe.map(|k| (k, r.frame)))
+        .collect();
+    // A busy computer can make the live tracker skip or misplace pictures. This test is about the
+    // check, so start every variant from the simulator's exact poses instead of that live luck.
+    let config = pass(&app, id).meta.scan_config.clone();
+    rework_frames(&mut app, id, &|d| match number.get(&d.id) {
+        Some(&frame) if frame < 105 => {
+            d.pose = MockDevice::scan_truth(&config, &motion, frame);
+        }
+        _ => d.discarded = true,
+    });
     let whole = keyframe_data(&app, id);
+    let centre = {
+        let t = pass(&app, id).tracker.lock().unwrap();
+        let pts = t.fused_points();
+        let n = (pts.len() as f32).max(1.0);
+        pts.iter()
+            .fold(Vec3::ZERO, |a, p| a + Vec3::from_slice(&p.position))
+            / n
+    };
+    let patterns: Vec<Vec<std::ops::RangeInclusive<u64>>> = vec![
+        vec![20..=29u64, 36..=51, 54..=57, 59..=63],
+        vec![20..=29],
+        vec![36..=51],
+        vec![20..=51],
+        vec![40..=70],
+        vec![30..=45, 60..=75],
+    ];
+    let apply_gaps = |app: &mut ScanCraftApp, gaps: &Vec<std::ops::RangeInclusive<u64>>| {
+        rework_frames(app, id, &|d| {
+            *d = whole.iter().find(|w| w.id == d.id).unwrap().clone()
+        });
+        rework_frames(app, id, &|d| {
+            d.discarded = d.discarded
+                || number
+                    .get(&d.id)
+                    .is_some_and(|n| gaps.iter().any(|g| g.contains(n)))
+        });
+    };
     let mut wrong = Vec::new();
-    for gaps in [
-        &[20..=29u64, 36..=51, 54..=57, 59..=63][..],
-        &[20..=29],
-        &[36..=51],
-        &[20..=51],
-        &[40..=70],
-        &[30..=45, 60..=75],
-    ] {
-        rework_frames(&mut app, id, &|d| *d = whole.iter().find(|w| w.id == d.id).unwrap().clone());
-        rework_frames(&mut app, id, &|d| d.discarded = gaps.iter().any(|g| g.contains(&number[&d.id])));
-        let kept: HashSet<u64> = keyframe_data(&app, id).iter().filter(|d| !d.discarded).map(|d| d.id).collect();
+    for gaps in patterns.iter() {
+        apply_gaps(&mut app, gaps);
+        let kept: HashSet<u64> = keyframe_data(&app, id)
+            .iter()
+            .filter(|d| !d.discarded)
+            .map(|d| d.id)
+            .collect();
         let errors = pose_errors(&app, id, &motion, &kept);
+        let worst_error = worst(&errors, &kept);
+        assert!(
+            worst_error.0 <= 0.2 && worst_error.1 <= 0.03,
+            "the gap input is not right: {worst_error:?}"
+        );
         run_check(&mut app, id);
         let o = &proposal(&app).outcome;
-        println!("gaps {gaps:?}: {} frames, worst {:?}: {}", kept.len(), worst(&errors, &kept), o.report.summary());
+        println!(
+            "gaps {gaps:?}: {} frames, worst {:?}: {}",
+            kept.len(),
+            worst_error,
+            o.report.summary()
+        );
         for g in &o.report.groups {
-            println!("   {} frames from {:?}: {:?}", g.frames.len(), g.frames.first(), g.verdict);
+            println!(
+                "   {} frames from {:?}: {:?}",
+                g.frames.len(),
+                g.frames.first(),
+                g.verdict
+            );
         }
         if o.changed() {
             wrong.push(format!("{gaps:?}: {}", o.report.summary()));
@@ -623,6 +688,156 @@ fn a_good_pass_with_gaps_is_left_as_it_is() {
         app.close_check_pass();
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
+
+    // The counter-cases: the same gaps with one side tracked wrong. The wrong side is the smaller
+    // one, so frames set aside beyond the smaller side are good frames eaten from the bigger,
+    // right side.
+    let marks = [Vec3::ZERO, Vec3::X * 300.0, Vec3::Y * 300.0, Vec3::Z * 300.0];
+    let mut found_cases: HashMap<String, (usize, usize)> = HashMap::new();
+    let mut right_lost_total = 0usize;
+    let mut good_lost_total = 0usize;
+    let mut missed_cases: Vec<String> = Vec::new();
+    for gaps in patterns.iter() {
+        let last_end = gaps.iter().map(|g| *g.end()).max().unwrap();
+        for (variant, deg, mm) in [
+            ("turn 3", 3.0f32, 0.0f32),
+            ("turn 6", 6.0, 0.0),
+            ("turn 12", 12.0, 0.0),
+            ("shift 5", 0.0, 5.0),
+            ("shift 15", 0.0, 15.0),
+        ] {
+            apply_gaps(&mut app, gaps);
+            let before_fault = keyframe_data(&app, id);
+            let after: HashSet<u64> = before_fault
+                .iter()
+                .filter(|d| !d.discarded && number.get(&d.id).is_some_and(|n| *n > last_end))
+                .map(|d| d.id)
+                .collect();
+            let before: HashSet<u64> = before_fault
+                .iter()
+                .filter(|d| !d.discarded && !after.contains(&d.id))
+                .map(|d| d.id)
+                .collect();
+            let (wrong_side, right_side) = if after.len() <= before.len() {
+                (after, before)
+            } else {
+                (before, after)
+            };
+            let fault = if deg > 0.0 {
+                let r = Quat::from_rotation_z(deg.to_radians());
+                Transform::from_rotation_translation(r, centre - r * centre)
+            } else {
+                Transform::from_rotation_translation(Quat::IDENTITY, Vec3::X * mm)
+            };
+            rework_frames(&mut app, id, &|d| {
+                if wrong_side.contains(&d.id) {
+                    d.pose = compose(&fault, &d.pose);
+                }
+            });
+            let data = keyframe_data(&app, id);
+            let truth: Vec<Transform> = data
+                .iter()
+                .map(|d| MockDevice::scan_truth(&config, &motion, number[&d.id]))
+                .collect();
+            run_check(&mut app, id);
+            let o = &proposal(&app).outcome;
+            let r = &o.report;
+            // Kept frames after the check, and the best rigid fit of their new poses onto the
+            // truth: no side is the fixed reference.
+            let kept_after: Vec<usize> = (0..data.len())
+                .filter(|&i| !data[i].discarded && !r.set_aside[i])
+                .collect();
+            let mut pairs: Vec<(Vec3, Vec3)> = Vec::new();
+            for &i in &kept_after {
+                for m in marks {
+                    pairs.push((
+                        r.poses[i].transform_point3(m),
+                        truth[i].transform_point3(m),
+                    ));
+                }
+            }
+            let fit = scancraft_align::fit_pairs(&pairs)
+                .expect("enough pairs to fit")
+                .transform;
+            let residual = |i: usize| -> (f32, f32) {
+                let got = compose(&fit, &r.poses[i]);
+                let mm = marks
+                    .iter()
+                    .map(|m| got.transform_point3(*m).distance(truth[i].transform_point3(*m)))
+                    .fold(0.0f32, f32::max);
+                let deg = scancraft_align::rotation_angle(got.rotation, truth[i].rotation)
+                    .to_degrees();
+                (mm, deg)
+            };
+            let right = |i: usize| {
+                let (mm, deg) = residual(i);
+                mm <= 5.0 && deg <= 1.0
+            };
+            let set_aside = r.set_aside.iter().filter(|a| **a).count();
+            let aside_of = |side: &HashSet<u64>| {
+                data.iter()
+                    .enumerate()
+                    .filter(|(i, d)| side.contains(&d.id) && r.set_aside[*i])
+                    .count()
+            };
+            let cut = aside_of(&wrong_side) == wrong_side.len()
+                || aside_of(&right_side) == right_side.len();
+            let smaller = wrong_side.len().min(right_side.len());
+            // Frames set aside beyond the smaller side, and the good frames among them (the wrong
+            // side is the smaller one here, so both count the same loss).
+            let right_lost = set_aside.saturating_sub(smaller);
+            let good_lost = aside_of(&right_side);
+            right_lost_total += right_lost;
+            good_lost_total += good_lost;
+            let repaired = !cut && kept_after.iter().all(|&i| right(i));
+            let wrong_left = kept_after
+                .iter()
+                .filter(|&&i| wrong_side.contains(&data[i].id) && !right(i))
+                .count();
+            let found = cut || repaired;
+            let c = found_cases.entry(variant.to_string()).or_insert((0, 0));
+            c.0 += usize::from(found);
+            c.1 += 1;
+            if !found {
+                missed_cases.push(format!("{gaps:?} {variant}"));
+            }
+            println!(
+                "COUNTER gaps {gaps:?} {variant}: {} ({}), set aside {set_aside} of {} (wrong {}/right {}, smaller {smaller}), right lost {right_lost} (good {good_lost}), wrong left {wrong_left}: {}",
+                if found { "found" } else { "MISSED" },
+                if cut { "cut" } else if repaired { "repaired" } else { "unresolved" },
+                data.len(),
+                aside_of(&wrong_side),
+                aside_of(&right_side),
+                r.summary()
+            );
+            app.close_check_pass();
+        }
+    }
+    println!(
+        "counter-cases found / cases, right frames lost {right_lost_total} (good {good_lost_total}):"
+    );
+    for (variant, (found, cases)) in &found_cases {
+        println!("  {variant:<8} {found} / {cases}");
+    }
+    println!("missed: {missed_cases:?}");
+    // No good frame may be set aside, on either count. The found counts pin today's rule as a
+    // floor, not a ceiling: at a view difference where the pass's own right pairs fit as poorly as
+    // the wrong side does (the turn-12 cases across a long gap), fit alone says nothing and the
+    // side is left not checked rather than cut on a pass-wide bar — the bar that set good sides
+    // aside. See the report's gap section.
+    assert_eq!(good_lost_total, 0, "good frames set aside: {missed_cases:?}");
+    assert_eq!(right_lost_total, 0, "right frames lost: {missed_cases:?}");
+    for (variant, floor) in [
+        ("turn 3", 4),
+        ("turn 6", 4),
+        ("turn 12", 2),
+        ("shift 5", 6),
+        ("shift 15", 5),
+    ] {
+        let (found, cases) = found_cases[variant];
+        assert_eq!(cases, 6, "{variant}");
+        assert!(found >= floor, "{variant}: found {found} of {cases}, floor {floor}");
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 
