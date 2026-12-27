@@ -51,9 +51,12 @@ combination; ScanCraft does.
   marker-only), the user can pick Turntable; the turntable filter is built for Feature exactly as
   for Color (`init_frames = 1`, `require_visible_support`). See open issues for what the
   simulator shows on a turntable.
-- Continue Pass: **does not locate for dot-tracked Cross Lines** (both Feature and Color) — the
-  continued pass cannot find its place in the sparse line model and fuses nothing meanwhile. Root
-  cause, real-path test and fix direction: open issue 5 and "After the review" (F3).
+- Continue Pass: **refused for dot-tracked Cross Lines** (both Feature and Color; second review
+  F3, fixed): the continued pass cannot find its place in the sparse line model (root cause:
+  open issue 5), so the app now greys the Continue button with the reason "Cross Lines placed by
+  the dots cannot find its place again yet: start a new pass and align it" instead of starting a
+  capture that would stay "Locating" and fuse nothing. A new pass with the same settings stays
+  allowed (it locates nothing). The same-pipeline pause works and is tested in section 4.
 - Track Again: `session_tracking` offers (Cross Lines, Color | Feature) as changeable — a Color
   recording can be tracked again as Feature, a Feature recording as Color **only when it holds
   pictures and the colour calibration** (the existing `colour` / `colour_calibration` gates);
@@ -123,8 +126,10 @@ Measured (release, this branch):
   other.
 - **Sudden loss and return (dot pair blacked out for frames 25-29):** the 5 gap frames read Lost
   and fuse nothing, the other 55 track, max error 2.78 deg / 10.3 mm, 0 wrong.
-- **Stop / Continue (`note_pause`, clock +12 s):** tracking resumes on the first frame after the
-  pause and stays inside the same envelope.
+- **Pause (`note_pause`, clock +12 s, the same pipeline):** tracking resumes on the first frame
+  after the pause and stays inside the same envelope. This is the same-pipeline pause only: the
+  app's Continue Pass (a new capture session on the pass) is refused for dot-tracked Cross Lines
+  (section 2) — it never located.
 
 `examples/dots_replay.rs` now prints, for a real recording, placed and lost frames of both dot
 variants (with colour / geometry only) and how far apart their poses are where both place a frame
@@ -151,19 +156,22 @@ variants (with colour / geometry only) and how far apart their poses are where b
    set: a dot-tracked Cross Lines pass gives no line points and says to scan once with Marker
    tracking first (enforced since review F1 — before, it calibrated online from its own frames
    and saved the result).
-5. **Continue Pass does not locate (dot-tracked Cross Lines, Feature and Color alike).** Through
-   the app's real path (fresh pipeline, tracker rebuilt from the stored keyframes,
-   `begin_locating` + `start_locating`) the continued pass places 0 of 20 frames and stays
-   locating, resuming on or back over the scanned area. Root cause (measured): `DotsPose::locate_in`
-   seeds the inner dot tracker with the OUTER model — the fused laser lines, 875 surfels on the
-   simulator — but the inner tracker sees dense dot stereo depth, and dense frames never pass the
-   location gates against the sparse line model; a pose-led frame without a fixed pose is skipped
-   by design, so the outer tracker never gets one either. With a first-pass model that matches the
-   inner sensor (9 039 surfels of dot depth) the same path locates and places 10-17 of 20 frames.
-   The fix needs a dot-depth model in the pass's frame at Continue time (rebuilt from the pass's
-   raw recording or persisted with the pass). Shared with Cross Lines + Color, predates this
-   branch; no real-scanner measurement. Meanwhile nothing is fused while it cannot locate —
-   pinned by `continue_pass_that_cannot_locate_fuses_nothing`. Details: "After the review" (F3).
+5. **Continue Pass cannot locate (dot-tracked Cross Lines, Feature and Color alike) — now
+   refused in the app (second review F3).** Through the app's real path (fresh pipeline, tracker
+   rebuilt from the stored keyframes, `begin_locating` + `start_locating`) the continued pass
+   placed 0 of 20 frames and stayed locating, resuming on or back over the scanned area. Root
+   cause (measured): `DotsPose::locate_in` seeds the inner dot tracker with the OUTER model — the
+   fused laser lines, 875 surfels on the simulator — but the inner tracker sees dense dot stereo
+   depth, and dense frames never pass the location gates against the sparse line model; a pose-led
+   frame without a fixed pose is skipped by design, so the outer tracker never gets one either.
+   With a first-pass model that matches the inner sensor (9 039 surfels of dot depth) the same
+   path locates and places 10-17 of 20 frames. The fix needs a dot-depth model in the pass's frame
+   at Continue time (rebuilt from the pass's raw recording or persisted with the pass). Shared
+   with Cross Lines + Color, predates this branch; no real-scanner measurement. Until then the
+   app refuses the continue with the reason (section 2); what is pinned in the pipeline:
+   while the pass cannot locate, no frame is placed, stored or fused
+   (`continue_pass_that_cannot_locate_fuses_nothing`), so a Continue Pass that never finds its
+   place damages nothing. Details: "After the review" (F3) and "After the second review".
 
 ## 6. Verification (this branch)
 

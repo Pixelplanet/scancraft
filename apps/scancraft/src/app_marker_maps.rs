@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use glam::Vec3;
 use scancraft_core::Transform;
-use scancraft_driver::{ScanConfig, TrackingMode};
+use scancraft_driver::{LightSource, ScanConfig, TrackingMode};
 use scancraft_markers::{MapOrigin, StoredMarkerMap, MIN_MAP_MARKERS};
 
 use super::{Capture, ScanCraftApp, Tone};
@@ -381,11 +381,13 @@ pub(crate) fn marker_seed(markers: impl IntoIterator<Item = (Vec3, Option<f32>)>
 }
 
 impl ScanCraftApp {
-    /// Whether a capture that has to find its place by markers lacks the markers to do it:
-    /// laser lines with Marker tracking (or Global Marker without a stored map) are placed by
-    /// markers only. `continue_pass`: the pass to continue, judged on the settings it is captured
-    /// with (`continued_config`: the pass's own scan mode and tracking, not the card's); `None`: a
-    /// new pass with the card's settings (a new pass is a fresh scan: it never has to locate).
+    /// Whether a capture that has to find its place again cannot: laser lines with Marker tracking
+    /// (or Global Marker without a stored map) are placed by markers only and lack the markers to
+    /// do it, and dot-tracked Cross Lines (Color / Feature) cannot locate in the line model at all
+    /// (refused with the reason in `locate_blocked_with`). `continue_pass`: the pass to continue,
+    /// judged on the settings it is captured with (`continued_config`: the pass's own scan mode and
+    /// tracking, not the card's); `None`: a new pass with the card's settings (a new pass is a
+    /// fresh scan: it never has to locate).
     pub(crate) fn locate_blocked(&self, continue_pass: Option<u32>) -> Option<String> {
         let config = match continue_pass {
             Some(id) => super::continued_config(&self.passes.iter().find(|p| p.id == id)?.meta.scan_config, &self.scan_config),
@@ -396,6 +398,19 @@ impl ScanCraftApp {
 
     /// `locate_blocked` for a capture that starts with `config`.
     pub(crate) fn locate_blocked_with(&self, config: &ScanConfig, continue_pass: Option<u32>) -> Option<String> {
+        // Dot-tracked Cross Lines (Color / Feature) cannot find its place again on a continue:
+        // the dot tracker is seeded with the pass's model, which is fused from the laser lines,
+        // and its dense dot frames never pass the location gates against that sparse line model,
+        // so the capture would stay "Locating" and fuse nothing (measured on the simulator:
+        // docs/reports/2026-12-27-cross-lines-feature.md, F3). Until a dot-depth model is kept
+        // with the pass, refuse the continue with the reason. A new pass locates nothing, so it
+        // stays allowed.
+        if continue_pass.is_some()
+            && config.light == LightSource::CrossLines
+            && matches!(config.tracking, TrackingMode::Color | TrackingMode::Feature)
+        {
+            return Some("Cross Lines placed by the dots cannot find its place again yet: start a new pass and align it".into());
+        }
         let stored_map = match continue_pass {
             Some(id) => self.passes.iter().find(|p| p.id == id).is_some_and(|p| p.meta.marker_map.is_some()),
             None => self.marker_map_for_capture(config).is_some(),

@@ -3790,6 +3790,18 @@ impl ScanCraftApp {
                     }
                 }
             }
+            if u.capture_files_dirty {
+                // The laser planes became known after the capture files were first written (at
+                // the start): write them now, so a crash before the next periodic write does not
+                // leave the record naming no planes — a replay of a dot-tracked session would
+                // then give no line points although the live run fused them.
+                if let Some(id) = self.active_pass {
+                    if let Some(capture) = self.passes.iter().find(|p| p.id == id).and_then(|p| p.meta.capture.clone()) {
+                        let _ = write_capture_files(capture, id, false);
+                        self.capture_files_written = Some(Instant::now());
+                    }
+                }
+            }
             // Whatever the tracker fused belongs in the pass, even if it arrives just after a
             // pause; the worker stops registering while paused.
             if !matches!(self.capture, Capture::Running | Capture::Paused) || u.new_points.is_empty() {
@@ -21227,6 +21239,49 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Second review 2026-12-27: the capture files are written at the start, before the laser
+    /// planes are known, and next only after `CAPTURE_FILES_EVERY` (30 s); `set_laser_planes`
+    /// updated only the in-memory record. A crash in that window left the record on disk naming
+    /// no planes, and a replay of a dot-tracked session then gave no line points (`NoPlanes`)
+    /// although the live run had fused them from stored planes. Now the worker flags the update
+    /// that logs the planes and the app writes the files at once. (Cross Lines + Marker here:
+    /// its planes are known from the first frame whatever the machine's cache holds, so the test
+    /// needs no environment; the dot-tracked case goes through the same `set_laser_planes` call.)
+    #[test]
+    fn capture_files_are_written_again_as_soon_as_the_laser_planes_are_known() {
+        let dir = temp_dir("planes-known-write");
+        let rt = Arc::new(tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build().unwrap());
+        let mut app = ScanCraftApp::new(rt, StartConnection::None, None);
+        app.prefs.work_root = Some(dir.join("work"));
+        app.record_simulator = true;
+        app.min_free_to_record = (200 << 20, 100 << 20);
+        let device = scancraft_driver::MockDevice::new(DeviceTransport::Virtual { name: "simulated_scanner_0".into() })
+            .with_mode_support(scancraft_driver_revopoint::modes::pop4_modes());
+        simulator_device(&mut app, device);
+        app.scan_config.light = scancraft_driver::LightSource::CrossLines;
+        app.scan_config.tracking = scancraft_driver::TrackingMode::Marker;
+        app.scan_config.color_texture = false;
+        app.start_scan();
+        pump(&mut app, Duration::from_secs(60), "the capture to start", &|a| a.capture == Capture::Running && a.active_pass.is_some());
+        let id = app.active_pass.unwrap();
+        let root = capture_of(&app, id).lock().unwrap().record_root.clone().expect("a recording folder");
+        let record_path = root.join(scancraft_io::capture::capture_path(id));
+        let origin = |log: &crate::capture::CaptureLog| log.record.captures.first().and_then(|c| c.laser_planes.get("origin").and_then(|o| o.as_str()).map(str::to_owned));
+        let on_disk = |p: &std::path::Path| scancraft_io::capture::read_capture(p).ok().and_then(|r| r.captures.first().and_then(|c| c.laser_planes.get("origin").and_then(|o| o.as_str()).map(str::to_owned)));
+        // The worker logs the planes on the first frame; the app must write the files at once,
+        // not at the next 30 s tick: wait well under CAPTURE_FILES_EVERY for the disk to name
+        // the same origin the in-memory record names.
+        pump(&mut app, Duration::from_secs(30), "the planes in the record", &|a| origin(&capture_of(a, id).lock().unwrap()).is_some());
+        let in_memory = origin(&capture_of(&app, id).lock().unwrap()).expect("the worker logged the planes");
+        pump(&mut app, Duration::from_secs(15), "the planes in the capture files on disk", &|_| on_disk(&record_path).as_deref() == Some(in_memory.as_str()));
+        assert_eq!(on_disk(&record_path).as_deref(), Some(in_memory.as_str()), "the disk record names the planes the live run started with");
+        app.stop_scan();
+        pump(&mut app, Duration::from_secs(60), "the capture to stop", &|a| a.capture == Capture::Idle);
+        settle_capture(&mut app, id);
+        release(&mut app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn a_save_started_before_the_scan_worker_ended_waits_and_holds_every_row() {
         // Save is only possible once the capture is Idle, which the stop reaches before its
@@ -21953,6 +22008,7 @@ pub(crate) mod tests {
             rates: None,
             track_basis: None,
             turntable_region: None,
+            capture_files_dirty: false,
         }
     }
 
@@ -23081,6 +23137,42 @@ pub(crate) mod tests {
         assert!(app.passes.iter().find(|p| p.id == id).unwrap().meta.alignment.is_placed());
         assert_eq!(app.start_blocked(), None);
         assert_eq!(app.start_blocked_for_new_pass(id), None, "judged on the pass's own settings");
+    }
+
+    /// Second review 2026-12-27 (F3): a dot-tracked Cross Lines pass (Color / Feature) cannot
+    /// find its place again on a continue — the dot tracker is seeded with the fused laser
+    /// lines and its dense dot frames never match that sparse model — so Continue greys out
+    /// with the reason instead of starting a capture that would stay "Locating" and fuse
+    /// nothing. A new pass with the same settings stays allowed (it locates nothing).
+    #[test]
+    fn continue_is_refused_for_dot_tracked_cross_lines() {
+        use scancraft_driver::{LightSource, TrackingMode};
+        let mut app = pop4_app();
+        let id = capture_pass(&mut app, ScanConfig { color_texture: false, ..ScanConfig::default() }, 3);
+        let set_pass = |app: &mut ScanCraftApp, light, tracking| {
+            let p = app.passes.iter_mut().find(|p| p.id == id).unwrap();
+            p.meta.scan_config.light = light;
+            p.meta.scan_config.tracking = tracking;
+        };
+        for tracking in [TrackingMode::Feature, TrackingMode::Color] {
+            set_pass(&mut app, LightSource::CrossLines, tracking);
+            let why = app.continue_refusal(id).expect("dot-tracked Cross Lines cannot locate on a continue");
+            assert!(why.contains("cannot find its place again"), "{tracking:?}: {why}");
+            app.continue_scan(id);
+            assert!(app.status.starts_with("Cannot continue") && app.status.contains("cannot find its place again"), "{}", app.status);
+            assert_eq!(app.capture, Capture::Idle);
+            assert_eq!(app.continue_pass, None);
+            // A new pass with the same settings is a fresh scan: it locates nothing.
+            assert_eq!(app.start_blocked_for_new_pass(id), None, "{tracking:?}: a new pass stays allowed");
+        }
+        // Marker tracking on the same light is placed by its markers (judged by their count),
+        // and a surface mode is not affected.
+        let grid = |n: usize| (0..n).map(|i| project::PassMarker::tracked([20.0 * i as f32, 0.0, 0.0], false)).collect::<Vec<_>>();
+        set_pass(&mut app, LightSource::CrossLines, TrackingMode::Marker);
+        app.passes.iter_mut().find(|p| p.id == id).unwrap().markers = grid(super::marker_map_ops::LOCATE_MIN_MARKERS);
+        assert_eq!(app.continue_refusal(id), None, "Marker tracking locates by its markers");
+        set_pass(&mut app, LightSource::FullFieldHd, TrackingMode::Feature);
+        assert_eq!(app.continue_refusal(id), None, "Feature tracking locates on the surface");
     }
 
     #[test]

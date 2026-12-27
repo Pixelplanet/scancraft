@@ -790,6 +790,10 @@ pub struct ScanUpdate {
     /// Turntable capture: the pass's platter region in the pass's own frame, sent when the
     /// worker first knows and when it changes (`PassMeta::turntable_region`, kept for Continue Pass).
     pub turntable_region: Option<scancraft_pipeline::TurntableRegion>,
+    /// The capture record changed in a way that must reach its files at once (the laser planes
+    /// became known, after the files were first written at the start): the app writes them now,
+    /// so a crash before the next periodic write does not leave the record naming no planes.
+    pub capture_files_dirty: bool,
 }
 
 /// Frame rates measured by the scan worker over the last two seconds.
