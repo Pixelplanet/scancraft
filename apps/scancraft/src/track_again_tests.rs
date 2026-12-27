@@ -1518,17 +1518,17 @@ fn track_again_finds_masks_by_device_time_when_live_and_replay_frame_numbers_dif
     assert_eq!(r.skipped["followed without fusing (object mask)"], recorded(&followed), "{:?}", r.skipped);
     assert!(r.keep_only.is_empty(), "{:?}", r.keep_only);
 
-    // A session whose masks cannot be placed at all (no tracking rows, and a gate at a frame no
-    // row or mask event names): only Keep Both, and it says why. The session runs unmasked.
+    // A session whose masks cannot be placed at all (no tracking rows, and a gate that names a
+    // mask no mask event recorded): only Keep Both, and it says why. The session runs unmasked.
     let mut i = input(&app, id, options);
     i.log.rows.clear();
     i.log.live_masks = vec![
         LiveMaskEvent::Gate {
             segment: 0,
             frame_index: 9999,
-            decision: GateDecision::Hold,
+            decision: GateDecision::Masked,
             mask_device_index: 0,
-            mask_seq: NO_MASK_SEQ,
+            mask_seq: 0,
             erode_px: 0,
             basis: TrackBasis::Scene,
         },
@@ -1538,6 +1538,109 @@ fn track_again_finds_masks_by_device_time_when_live_and_replay_frame_numbers_dif
         r.keep_only.iter().any(|w| w.contains("cannot be brought together")),
         "{:?}",
         r.keep_only
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 2026-12-27 combined review, finding 2: a session whose every gate is Hold (the live run held
+/// every frame: no tracking rows, no mask event) is not "unmappable" — there is no mask to
+/// misplace. Its frames are skipped as held, not tracked and fused unmasked, and the card does
+/// not say the masks cannot be matched to the recording.
+#[test]
+fn track_again_skips_a_session_whose_every_gate_was_held_as_held() {
+    let dir = temp_dir("again-all-held");
+    let mut app = recording_app_motion(&dir, MockMotion::default());
+    let config = ScanConfig {
+        color_texture: true,
+        ..plain(TrackingMode::Feature, TurntableMode::HandheldFreeform)
+    };
+    let id = capture_pass(&mut app, config, 40);
+    let options = as_recorded(&app, id);
+    let quiet = Progress::default();
+
+    use scancraft_io::live_mask::{GateDecision, LiveMaskEvent, NO_MASK_SEQ};
+    // The live run held every frame of the session: a Hold gate per frame, no rows, no mask.
+    let mut i = input(&app, id, options);
+    let live_frames: Vec<u64> = (0..40).collect();
+    i.log.rows.clear();
+    i.log.live_masks = live_frames
+        .iter()
+        .map(|&f| LiveMaskEvent::Gate {
+            segment: 0,
+            frame_index: f,
+            decision: GateDecision::Hold,
+            mask_device_index: 0,
+            mask_seq: NO_MASK_SEQ,
+            erode_px: 0,
+            basis: TrackBasis::Object,
+        })
+        .collect();
+    let r = again::run(i, &quiet).unwrap();
+    // No frame of the session is tracked: every decoded frame is skipped as held by the mask.
+    assert!(r.rows.is_empty(), "{} frames were tracked unmasked", r.rows.len());
+    assert_eq!(r.skipped.get("held by the object mask").copied().unwrap_or(0), r.decoded, "{:?}", r.skipped);
+    // The card does not claim the masks cannot be matched to the recording.
+    assert!(
+        !r.keep_only.iter().any(|w| w.contains("cannot be brought together")),
+        "{:?}",
+        r.keep_only
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 2026-12-27 combined review, finding 3: Track Again moves the new result's keyframes, pictures
+/// and markers by the frame link, but left the turntable capture volume in the run's own frame.
+/// After Replace, Continue Pass read the platter region in the wrong frame
+/// (`PassMeta::turntable_region`). The region must move by the link like everything else.
+#[test]
+fn track_again_moves_the_turntable_region_by_the_frame_link() {
+    let dir = temp_dir("again-region-link");
+    // A manual turntable, as the POP 4 delivers it.
+    let mut app = recording_app_motion(
+        &dir,
+        MockMotion {
+            turntable_step_rad: 2.5f32.to_radians(),
+            period_ms: 140,
+            ..Default::default()
+        },
+    );
+    let config = ScanConfig {
+        turntable_mode: TurntableMode::TurntableContinuous,
+        tracking: TrackingMode::Feature,
+        color_texture: false,
+        ..ScanConfig::default()
+    };
+    let id = capture_pass(&mut app, config, 50);
+    let options = as_recorded(&app, id);
+    let quiet = Progress::default();
+
+    // The run on the recording as it lies: the same frames, so the link moves nothing and the
+    // region stays in the run's own frame.
+    let plain_run = again::run(input(&app, id, options), &quiet).unwrap();
+    let region = plain_run.turntable_region.expect("the run finds the turntable region");
+    let (mm, deg) = plain_run.link.transform().map_or((0.0, 0.0), |t| differ(&t, &Transform::default()));
+    assert!(mm < 0.5 && deg < 0.1, "the plain run links identity: {mm} mm / {deg} deg");
+
+    // The live scan lay elsewhere (s: old <- new): the link is s, and everything of the new
+    // result moves by it into the old pass's frame — the capture volume too.
+    let s = motion(30.0, [50.0, -20.0, 10.0]);
+    let r = again::run(elsewhere(&app, id, options, &s), &quiet).unwrap();
+    let link = r.link.transform().expect("a link");
+    let (mm, deg) = differ(&link, &s);
+    assert!(mm < 1.0 && deg < 0.5, "link {mm} mm / {deg} deg from s");
+    let want = scancraft_pipeline::turntable::region_in_frame(region, &link);
+    let got = r.turntable_region.expect("the region");
+    assert!(
+        got.center.distance(want.center) < 0.5
+            && got.normal.angle_between(want.normal).to_degrees() < 0.5
+            && (got.offset - want.offset).abs() < 0.5,
+        "the region did not move by the link: center {:?} vs {:?}, normal {:?} vs {:?}, offset {} vs {}",
+        got.center,
+        want.center,
+        got.normal,
+        want.normal,
+        got.offset,
+        want.offset
     );
     let _ = std::fs::remove_dir_all(&dir);
 }

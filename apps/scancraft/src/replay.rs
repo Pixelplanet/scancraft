@@ -751,6 +751,9 @@ pub(crate) fn replay_log(
     // Sessions with masks whose live frame numbers cannot be brought together with the recording:
     // no tracking rows and no mask event of that session. Their masks would cut the wrong frames.
     let mut unmappable_mask_sessions: Vec<usize> = Vec::new();
+    // Per session, whether a gate event decided anything but Hold: such a gate names a mask or a
+    // track-only step whose frame the map must place.
+    let mut non_hold_gate: std::collections::HashMap<usize, bool> = std::collections::HashMap::new();
     for ev in &log.live_masks {
         use scancraft_io::live_mask::{decode_mask_rle, LiveMaskEvent};
         let entry = |seg: u32, map: &mut std::collections::HashMap<usize, ReplaySessionMasks>| {
@@ -768,12 +771,10 @@ pub(crate) fn replay_log(
             }
             LiveMaskEvent::Gate { segment, frame_index, decision, mask_seq, erode_px, basis, .. } => {
                 entry(*segment, &mut masks_by_session);
+                *non_hold_gate.entry(*segment as usize).or_insert(false) |= *decision != scancraft_io::live_mask::GateDecision::Hold;
                 let map = frame_maps.entry(*segment as usize).or_insert_with(|| LiveFrameMap::of(log, *segment as usize));
                 // A gate names a live frame number: its device time comes from the map.
                 let Some(ms) = map.device_of(*frame_index) else {
-                    if !unmappable_mask_sessions.contains(&(*segment as usize)) {
-                        unmappable_mask_sessions.push(*segment as usize);
-                    }
                     continue;
                 };
                 if let Some(sm) = masks_by_session.get_mut(&(*segment as usize)) {
@@ -784,11 +785,14 @@ pub(crate) fn replay_log(
             LiveMaskEvent::Prompt { .. } => {}
         }
     }
-    // A session with gates but no way to place them (no tracking rows, no mask event): its masks
-    // would be put on the wrong frames. The run says so and offers only Keep Both.
+    // A session with gates but no way to place them (no tracking rows, no mask event) runs
+    // unmasked and says so, offering only Keep Both — unless every one of its gates is Hold: the
+    // live run held every frame of it, so there is no mask to misplace. Its empty mask record
+    // then defaults every frame to Hold and the frames are skipped as held, not tracked and
+    // fused unmasked (2026-12-27 combined review, finding 2).
     for seg in masks_by_session.keys() {
         let map = frame_maps.entry(*seg).or_insert_with(|| LiveFrameMap::of(log, *seg));
-        if !map.complete() && !unmappable_mask_sessions.contains(seg) {
+        if !map.complete() && non_hold_gate.get(seg).copied().unwrap_or(false) && !unmappable_mask_sessions.contains(seg) {
             unmappable_mask_sessions.push(*seg);
         }
     }
