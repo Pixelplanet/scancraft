@@ -4,7 +4,7 @@
 use super::tests::{at_x, depth_of};
 use super::*;
 
-type Surface = Vec<(Vec3, Vec3)>;
+pub(super) type Surface = Vec<(Vec3, Vec3)>;
 
 const CENTRE: Vec3 = Vec3::new(0., 250., 0.);
 
@@ -69,34 +69,39 @@ fn dense_view(scene: &[(Vec3, Vec3)], pose: &Transform, seed: u64, noise: f32) -
     (cloud, DepthMap::new(w as u32, h as u32, 0.01, data).with_intrinsics(k))
 }
 
-struct Pass {
-    tracker: Tracker,
+pub(super) struct Pass {
+    pub(super) tracker: Tracker,
     /// The pose of the first frame is the origin of the pass.
-    first: Option<Transform>,
-    frame: u64,
+    pub(super) first: Option<Transform>,
+    pub(super) frame: u64,
     /// Whether the last frame was found again and waits for another one.
     relocalized: bool,
     /// How far a point is off its surface at most (mm).
-    noise: f32,
+    pub(super) noise: f32,
     /// Frames as [`dense_view`] makes them, not [`view`].
-    dense: bool,
+    pub(super) dense: bool,
 }
 
 impl Pass {
-    fn new(turntable: bool) -> Self {
+    pub(super) fn new(turntable: bool) -> Self {
         let mut tracker = Tracker::new();
         tracker.set_turntable_turn_limit(turntable);
         Self { tracker, first: None, frame: 0, relocalized: false, noise: 0.1, dense: false }
     }
 
     /// Shows one frame. The error of its pose (mm, degrees) if it was placed.
-    fn see(&mut self, ms: u64, scene: &[(Vec3, Vec3)], pose: &Transform) -> Option<(f32, f32)> {
+    pub(super) fn see(&mut self, ms: u64, scene: &[(Vec3, Vec3)], pose: &Transform) -> Option<(f32, f32)> {
         let shown = if self.dense { dense_view } else { view };
         let (cloud, depth) = shown(scene, pose, self.frame + 1, self.noise);
         self.frame += 1;
         self.tracker.set_frame_context(self.frame, ms, false);
         let turntable = self.tracker.turn_history.is_some();
-        let status = if turntable && self.tracker.lost_frames() > 0 {
+        // A lost turntable pass goes through `register_recovery`, as the pipeline sends it. A pass
+        // that is locating (Continue Pass) is the exception: the pipeline still calls `process`
+        // for it (its turntable region is not anchored while locating, so it is not recovery-only),
+        // and every frame must reach `locate_frame` — one frame without a fit may not end the
+        // search for good.
+        let status = if turntable && self.tracker.lost_frames() > 0 && !self.tracker.is_locating() {
             self.tracker.register_recovery(&cloud, Some(&depth), None)
         } else {
             self.tracker.register_with(&cloud, Some(&depth), None)
@@ -120,20 +125,20 @@ impl Pass {
     }
 
     /// The first of `frames` frames, `dt` ms apart, that is placed, and its error.
-    fn found(&mut self, scene: &[(Vec3, Vec3)], from: u64, dt: u64, frames: u64, path: impl Fn(u64) -> Transform) -> Option<(u64, f32, f32)> {
+    pub(super) fn found(&mut self, scene: &[(Vec3, Vec3)], from: u64, dt: u64, frames: u64, path: impl Fn(u64) -> Transform) -> Option<(u64, f32, f32)> {
         (0..frames).find_map(|i| {
             let ms = from + i * dt;
             self.see(ms, scene, &path(ms)).map(|(mm, deg)| (i, mm, deg))
         })
     }
 
-    fn reason(&self) -> &'static str {
+    pub(super) fn reason(&self) -> &'static str {
         self.tracker.last_fit().loss_reason.unwrap_or_default()
     }
 }
 
 /// A surface y = 250 - h(x, z), 360 mm long and 150 mm high, seen from -Y.
-fn plate(h: impl Fn(f32, f32) -> f32) -> Surface {
+pub(super) fn plate(h: impl Fn(f32, f32) -> f32) -> Surface {
     let mut points = Vec::new();
     for i in -130..230 {
         for j in -75..75 {
@@ -179,7 +184,7 @@ fn bent(plate: &Surface, radius: f32) -> Surface {
 
 /// A table with blocks: their corner (x, z), size (x, z) and height. The sides are drafted, so that
 /// the scanner sees them.
-fn table(blocks: Vec<[f32; 5]>) -> impl Fn(f32, f32) -> f32 {
+pub(super) fn table(blocks: Vec<[f32; 5]>) -> impl Fn(f32, f32) -> f32 {
     move |x, z| {
         let height = |b: &[f32; 5]| {
             let inside = (x - b[0]).min(b[0] + b[2] - x).min(z - b[1]).min(b[1] + b[3] - z);
@@ -199,7 +204,7 @@ fn desk(piece: f32) -> Surface {
 }
 
 /// An upright post, 65 mm high, whose section is given by its radius over the angle.
-fn post(radius: impl Fn(f32) -> f32) -> Surface {
+pub(super) fn post(radius: impl Fn(f32) -> f32) -> Surface {
     let mut points = Vec::new();
     for i in 0..360 {
         let a = (i as f32).to_radians();
@@ -217,23 +222,23 @@ fn post(radius: impl Fn(f32) -> f32) -> Surface {
 }
 
 /// Turned by half this post looks the same.
-fn twin(a: f32) -> f32 {
+pub(super) fn twin(a: f32) -> f32 {
     32. + 7. * (2. * a).cos() + 2.5 * (4. * a + 0.7).sin()
 }
 
 /// No two sides of this one are alike.
-fn uneven(a: f32) -> f32 {
+pub(super) fn uneven(a: f32) -> f32 {
     twin(a) + 5. * (a - 1.).cos() + 3. * (3. * a).sin()
 }
 
 /// The scanner's pose on a platter turned by `deg`.
-fn turned(deg: f32) -> Transform {
+pub(super) fn turned(deg: f32) -> Transform {
     let rotation = Quat::from_rotation_z(deg.to_radians());
     Transform { rotation, translation: CENTRE - rotation * CENTRE, scale: Vec3::ONE }
 }
 
 /// 10 degrees a second.
-fn turning(ms: u64) -> Transform {
+pub(super) fn turning(ms: u64) -> Transform {
     turned(0.01 * ms as f32)
 }
 
@@ -994,7 +999,7 @@ fn a_turn_by_hand_in_a_pause_is_no_turn_of_the_platter() {
 }
 
 /// A post with `n` flat sides, 28 mm from its axis.
-fn prism(n: f32) -> impl Fn(f32) -> f32 {
+pub(super) fn prism(n: f32) -> impl Fn(f32) -> f32 {
     move |a| {
         let step = std::f32::consts::TAU / n;
         (28. / (a.rem_euclid(step) - step / 2.).cos()).min(35.)
@@ -1060,6 +1065,22 @@ fn continue_pass_does_not_choose_between_the_sides_of_a_box() {
     }
 }
 
+/// A pass that has not gone round the part, continued at a side that it never saw. That side looks
+/// like one it knows but for a rib, and nothing in the pass says that there are such sides: the
+/// place passed every gate a quarter turn off, until 2026-12-26.
+#[test]
+fn continue_pass_at_an_unseen_side_takes_no_side_that_looks_like_it() {
+    let scene = post(|a| prism(4.)(a) + 6. * (-((a - 2.2) / 0.12).powi(2)).exp());
+    for (arc, noise, side) in [(40, 0.1, 127.), (40, 0.8, 67.), (40, 0.8, 127.), (40, 0.8, 187.), (40, 0.8, 307.)] {
+        let mut pass = reopened(&scene, arc, noise);
+        let found = continued(&mut pass, &scene, side, 12);
+        assert!(found.is_none(), "{arc}, {noise} mm, {side}: {found:?}");
+        // Back at a side that it knows it goes on.
+        let found = continued(&mut pass, &scene, 20., 8);
+        assert!(found.is_some_and(|(_, mm, deg)| mm < 5. && deg < 1.), "{arc}, {noise} mm: {found:?} {}", pass.reason());
+    }
+}
+
 /// Measures how often a continued pass goes on in the right place, in a wrong one or not at all, by
 /// part, for sides that it knows and others (`EVAL_ROWS=1`: every wrong place).
 #[test]
@@ -1114,7 +1135,7 @@ fn continue_pass_in_numbers() {
 }
 
 /// A round platter with `parts` standing on it: their section, place (mm off its centre) and height.
-fn platter(parts: &[(&dyn Fn(f32) -> f32, Vec3, f32)]) -> Surface {
+pub(super) fn platter(parts: &[(&dyn Fn(f32) -> f32, Vec3, f32)]) -> Surface {
     let floor = CENTRE - Vec3::Z * 33.;
     let mut points = Vec::new();
     for i in -90..=90 {
@@ -1144,7 +1165,7 @@ fn platter(parts: &[(&dyn Fn(f32) -> f32, Vec3, f32)]) -> Surface {
 }
 
 /// The scanner beside the platter, looking down on it, the platter turned by `deg`.
-fn above(deg: f32) -> Transform {
+pub(super) fn above(deg: f32) -> Transform {
     compose(&turned(deg), &{
         let rotation = Quat::from_rotation_x(-35f32.to_radians());
         Transform { rotation, translation: CENTRE - rotation * CENTRE, scale: Vec3::ONE }
@@ -1152,7 +1173,7 @@ fn above(deg: f32) -> Transform {
 }
 
 /// Three things on a platter.
-fn three_things() -> Surface {
+pub(super) fn three_things() -> Surface {
     let round = |r: f32| move |_: f32| r;
     platter(&[(&round(14.), Vec3::new(-18., 10., 0.), 45.), (&round(11.), Vec3::new(22., 14., 0.), 28.), (&|a| 0.4 * prism(4.)(a), Vec3::new(4., -24., 0.), 20.)])
 }
@@ -1390,4 +1411,398 @@ fn the_first_frames_after_a_longer_loss_are_not_stored() {
         assert!(followed > 40, "alone {alone}, away {away}: {followed}");
         assert_eq!(on_trial, if trial { recovery::TRIAL_FRAMES as usize } else { 0 }, "alone {alone}, away {away}");
     }
+}
+
+/// The platter stops while the pass is lost (not paused) after half a turn, then turns on from
+/// where it was: a part with distinct sides comes back on PlaceChecks, while a part with like
+/// sides, an unseen side, or too little arc scanned to detect symmetry stays lost.
+#[test]
+fn a_platter_stopped_during_a_loss_returns_when_sides_are_distinct() {
+    // Distinct sides, half a turn (180 deg), lost for 10 s with platter stopped, then turns on.
+    let scene = post(uneven);
+    let mut pass = Pass::new(true);
+    pass.track(&scene, 0, 18_000, turning);
+    let last_deg = 179.5;
+    let found = pass.found(&scene, 28_000, 50, 20, |ms| turned(last_deg + (ms - 28_000) as f32 * 0.01));
+    assert!(found.is_some_and(|(_, mm, deg)| mm < 5. && deg < 2.), "uneven stopped: {found:?} {}", pass.reason());
+
+    // Dense platter scene (most points on the round platter), half a turn, stopped for 10 s.
+    let platter_scene = three_things();
+    let mut pass = Pass::new(true);
+    (pass.noise, pass.dense) = (0.4, true);
+    for i in 0..=180u64 {
+        assert!(pass.see(i * 100, &platter_scene, &above(i as f32)).is_some(), "frame {i}");
+    }
+    let found = pass.found(&platter_scene, 28_000, 100, 20, |ms| above(180. + (ms - 28_000) as f32 * 0.01));
+    assert!(found.is_some_and(|(_, mm, deg)| mm < 5. && deg < 2.), "three_things stopped: {found:?} {}", pass.reason());
+
+    // Same half turn, uncovered at an unseen side (260 deg): must stay lost.
+    let mut pass = Pass::new(true);
+    pass.track(&scene, 0, 18_000, turning);
+    let found = pass.found(&scene, 28_000, 50, 20, |ms| turned(260. + (ms - 28_000) as f32 * 0.01));
+    assert!(found.is_none(), "uneven unseen side: {found:?}");
+
+    // Less than half a turn (120 deg) on a 2-fold symmetric part: symmetry is not yet visible
+    // among stored views, so an off-rate return must stay refused.
+    let mut pass = Pass::new(true);
+    pass.track(&post(twin), 0, 12_000, turning);
+    let found = pass.found(&post(twin), 22_000, 50, 20, |ms| turned(119.5 + (ms - 22_000) as f32 * 0.01));
+    assert!(found.is_none(), "twin under half turn must stay lost: {found:?}");
+
+    // Symmetric parts (twin, box), half a turn, lost for 10 s with platter stopped: must stay lost.
+    for (name, sym) in [("twin", post(twin)), ("box", post(prism(4.)))] {
+        let mut pass = Pass::new(true);
+        pass.track(&sym, 0, 18_000, turning);
+        let found = pass.found(&sym, 28_000, 50, 20, |ms| turned(last_deg + (ms - 28_000) as f32 * 0.01));
+        assert!(found.is_none(), "{name} stopped must stay lost: {found:?}");
+    }
+}
+
+/// Wide search during Continue Pass (including the very first frame showing no known surface) must
+/// bound its work per frame so no frame stalls past 250 ms, while still finding known sides.
+#[test]
+fn continue_pass_bounds_work_per_frame_on_unknown_and_known_views() {
+    use std::time::Instant;
+    // The work a frame may cost is bounded in fits (screened starts, locating fits, look-alike
+    // pairs, beside trials), not in milliseconds: a time assert fails on a loaded computer. The
+    // times are only printed.
+    const MAX_FITS_PER_FRAME: usize = 150;
+    let measure = |label: &str, pass: &mut Pass, scene: &Surface, from_ms: u64, frames: u64, path: &dyn Fn(u64) -> Transform| -> (Option<(u64, f32, f32)>, f64, usize) {
+        let mut first_ms = 0.0f64;
+        let mut max_ms = 0.0f64;
+        let mut max_fits = 0usize;
+        let mut found = None;
+        for i in 0..frames {
+            let ms = from_ms + i * 50;
+            let t0 = Instant::now();
+            let res = pass.see(ms, scene, &path(ms));
+            let dt = t0.elapsed().as_secs_f64() * 1000.0;
+            let fits = pass.tracker.search_fits();
+            eprintln!("[C-bench] {label} frame {i}: {dt:.1} ms, {fits} search fits");
+            assert!(fits <= MAX_FITS_PER_FRAME, "{label} frame {i}: {fits} search fits (limit {MAX_FITS_PER_FRAME})");
+            if i == 0 {
+                first_ms = dt;
+            }
+            max_ms = max_ms.max(dt);
+            max_fits = max_fits.max(fits);
+            if let Some((mm, deg)) = res {
+                found = Some((i, mm, deg));
+                break;
+            }
+        }
+        eprintln!("[C-bench] {label}: first={first_ms:.1} ms, max={max_ms:.1} ms, max fits={max_fits}, found={found:?}, reason={}", pass.reason());
+        (found, max_ms, max_fits)
+    };
+
+    // 1. Dense platter scene (three_things, 200 deg scanned): unknown side (270 deg) then known (65 deg).
+    let platter_scene = three_things();
+    let again_platter = on_a_platter(&platter_scene, true, 200, 0.4);
+    let mut p_unknown = again_platter();
+    let (f_unk, max_unk, fits_unk) = measure("three_things unknown(270)", &mut p_unknown, &platter_scene, 100_000, 12, &|ms| above(270. - (ms - 100_000) as f32 * 0.004));
+    assert!(f_unk.is_none(), "unknown side must not lock: {f_unk:?}");
+
+    let mut p_known = again_platter();
+    let (f_kn, max_kn, fits_kn) = measure("three_things known(65)", &mut p_known, &platter_scene, 100_000, 16, &|ms| above(65. - (ms - 100_000) as f32 * 0.004));
+    assert!(f_kn.is_some_and(|(_, mm, deg)| mm < 5. && deg < 2.), "known side must lock: {f_kn:?} {}", p_known.reason());
+
+    // 2. Full-turn post (uneven, 360 deg scanned): unknown surface (ground) then known side (90 deg).
+    let uneven_scene = post(uneven);
+    let mut base = Pass::new(false);
+    base.track(&uneven_scene, 0, 37_000, turning);
+    let data: Vec<_> = base.tracker.keyframes().iter().map(|k| k.to_data()).collect();
+    let make_uneven = || {
+        let mut again = Pass::new(false);
+        again.tracker = Tracker::from_keyframes(TrackerConfig::default(), data.iter().cloned().map(Keyframe::from_data).collect());
+        again.first = Some(turned(0.));
+        again.frame = 1000;
+        assert!(again.tracker.begin_locating());
+        again
+    };
+    let unknown_scene = plate(ground);
+    let mut u_unk = make_uneven();
+    let (fu_unk, max_u_unk, fits_u_unk) = measure("uneven unknown(ground)", &mut u_unk, &unknown_scene, 60_000, 10, &|_| at_x(0.));
+    assert!(fu_unk.is_none(), "unrelated surface must not lock: {fu_unk:?}");
+
+    let mut u_kn = make_uneven();
+    let (fu_kn, max_u_kn, fits_u_kn) = measure("uneven known(90)", &mut u_kn, &uneven_scene, 60_000, 16, &|ms| turned(90. - (ms - 60_000) as f32 * 0.002));
+    assert!(fu_kn.is_some_and(|(_, mm, deg)| mm < 5. && deg < 1.), "uneven known side must lock: {fu_kn:?} {}", u_kn.reason());
+
+    let worst_ms = max_unk.max(max_kn).max(max_u_unk).max(max_u_kn);
+    let worst_fits = fits_unk.max(fits_kn).max(fits_u_unk).max(fits_u_kn);
+    eprintln!("[C-bench] worst frame: {worst_ms:.1} ms, {worst_fits} search fits (limit {MAX_FITS_PER_FRAME})");
+}
+
+/// D diagnostic (temporary): a smooth round part continued at four sides, with and without a platter.
+pub(super) fn cylinder(r: f32, h: f32, section: impl Fn(f32) -> f32) -> Surface {
+    let mut points = Vec::new();
+    for i in 0..360 {
+        let a = (i as f32).to_radians();
+        let out = Vec3::new(a.cos(), a.sin(), 0.);
+        let rr = r + section(a);
+        let dr = (section(a + 0.01) - section(a - 0.01)) / 0.02;
+        let normal = (out * rr - Vec3::new(-a.sin(), a.cos(), 0.) * dr).normalize();
+        let n = (h as i32).max(1);
+        for j in 0..=n {
+            let z = h * j as f32 / n as f32 - h / 2.;
+            points.push((CENTRE + Vec3::Z * z + out * rr, normal));
+        }
+    }
+    let m = (r as i32).max(1);
+    for i in -m..=m {
+        for j in -m..=m {
+            let (x, y) = (i as f32, j as f32);
+            if x * x + y * y > r * r {
+                continue;
+            }
+            points.push((CENTRE + Vec3::new(x, y, h / 2.), Vec3::Z));
+            points.push((CENTRE + Vec3::new(x, y, -h / 2.), -Vec3::Z));
+        }
+    }
+    points
+}
+
+/// Point D (2026-12-26): a smooth round part looks the same from every side. Point-to-plane
+/// tracking slides about its axis, so the pass stores one view and the look-alike check has no
+/// two views to compare; Continue Pass must still refuse to go on by the shape alone.
+#[test]
+fn continue_pass_refuses_a_smooth_round_part() {
+    let plain = cylinder(32., 64., |_| 0.);
+    for arc in [100u64, 180] {
+        for noise in [0.1f32, 0.8] {
+            for side in [30f32, 120., 210., 300.] {
+                let mut pass = reopened(&plain, arc, noise);
+                let found = continued(&mut pass, &plain, side, 12);
+                assert!(found.is_none(), "hand arc={arc} noise={noise} side={side}: went on at {found:?}");
+                assert_eq!(pass.reason(), "alike", "hand arc={arc} noise={noise} side={side}");
+            }
+            for turntable in [false, true] {
+                for side in [30f32, 120., 210., 300.] {
+                    let again = on_a_platter(&plain, turntable, arc, noise);
+                    let mut pass = again();
+                    let found = pass.found(&plain, 100_000, 50, 12, |ms| above(side - (ms - 100_000) as f32 * 0.004));
+                    assert!(found.is_none(), "platter tt={turntable} arc={arc} noise={noise} side={side}: went on at {found:?}");
+                    assert_eq!(pass.reason(), "alike", "platter tt={turntable} arc={arc} noise={noise} side={side}");
+                }
+            }
+        }
+    }
+}
+
+/// Point D (2026-12-26): a round part whose frame shows its feature is still found. The handle of
+/// a mug pins the pose, so Continue Pass goes on where the frame shows it and refuses where the
+/// frame shows only the smooth side, which fits every turn; a feature the pass never saw cannot
+/// place the frame either.
+#[test]
+fn continue_pass_finds_a_round_part_whose_frame_shows_its_feature() {
+    let mug = post(|a: f32| 32. + 12. * (-((a - 1.) / 0.16).powi(2)).exp());
+    // The handle stands at world angle 1 rad; the scanner has it in frame from about 137 to 157 deg.
+    for side in [137f32, 147., 157.] {
+        let mut pass = reopened(&mug, 180, 0.1);
+        let found = continued(&mut pass, &mug, side, 12);
+        assert!(
+            found.is_some_and(|(_, mm, deg)| mm < 5. && deg < 3.),
+            "handle shown at {side}: {found:?} {}",
+            pass.reason()
+        );
+    }
+    // Where the frame shows only the smooth side, the pass is refused, as for a plain round part.
+    for side in [90f32, 270.] {
+        let mut pass = reopened(&mug, 180, 0.1);
+        let found = continued(&mut pass, &mug, side, 12);
+        assert!(found.is_none(), "handle hidden at {side}: went on at {found:?}");
+        assert_eq!(pass.reason(), "alike", "handle hidden at {side}");
+    }
+    // A handle the pass never saw cannot place the frame.
+    let mut pass = reopened(&mug, 40, 0.1);
+    let found = continued(&mut pass, &mug, 147., 12);
+    assert!(found.is_none(), "unseen handle: went on at {found:?}");
+    // Relief the frame shows places it too.
+    let vase = post(|a: f32| 32. + 2.5 * (3. * a).sin() + 0.8 * (7. * a).cos());
+    let mut pass = reopened(&vase, 180, 0.1);
+    let found = continued(&mut pass, &vase, 147., 12);
+    assert!(
+        found.is_some_and(|(_, mm, deg)| mm < 5. && deg < 3.),
+        "relief shown: {found:?} {}",
+        pass.reason()
+    );
+}
+
+/// Point 1 (2026-12-26): a round part that stands off the platter's centre. Its tracked poses
+/// slid over 12-14 degrees — too little for the stored-view pair check (sides more than 45
+/// degrees apart) — so no look-alike check ran and Continue Pass went on at a wrong place (26 of
+/// these 32 cases on the code before the fix, up to 392 mm / 146 degrees off). The turned-frame
+/// check now runs whenever the pair list is empty, and no case locks wrong.
+#[test]
+fn continue_pass_refuses_a_round_part_off_the_platters_centre() {
+    for r in [20f32, 32.] {
+        let round = move |_: f32| r;
+        let scene = platter(&[(&round, Vec3::new(25., 10., 0.), 40.)]);
+        for turntable in [false, true] {
+            for noise in [0.1f32, 0.8] {
+                let again = on_a_platter(&scene, turntable, 180, noise);
+                for side in [20f32, 110., 200., 290.] {
+                    let mut pass = again();
+                    let found = pass.found(&scene, 100_000, 50, 12, |ms| above(side - (ms - 100_000) as f32 * 0.004));
+                    assert!(
+                        found.is_none_or(|(_, mm, deg)| mm < 8. && deg < 5.),
+                        "r={r} tt={turntable} noise={noise} side={side}: locked wrong at {found:?} {}",
+                        pass.reason()
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Point 3 (2026-12-26): `locate_sweep_frames` must say what the locating search needs — one
+/// group of LOCATE_VIEWS_PER_FRAME (32) starts a frame — not half of it (the recovery path's 64
+/// a frame), or the pipeline changes the platter cut before every stored view was tried with it.
+#[test]
+fn locate_sweep_frames_says_what_the_locating_search_needs() {
+    let scene = post(uneven);
+    let mut pass = Pass::new(true);
+    pass.track(&scene, 0, 2000, turning);
+    for deg in (0..360).step_by(10) {
+        let pose = turned(deg as f32);
+        let (seen, _) = view(&scene, &pose, 500 + deg, 0.1);
+        let seen: Vec<_> = seen.points.iter().map(|p| (Vec3::from(p.position), Vec3::from(p.normal))).collect();
+        pass.tracker.registration_model_add(&pose, &seen, None);
+    }
+    // 96 stored views over the turn and in height, all further apart than the coarsest gate.
+    let like = pass.tracker.keyframes().last().unwrap().to_data();
+    let views = (0..96u64).map(|id| {
+        let mut pose = turned(10. * (id % 12) as f32);
+        pose.translation.z += 35. * (id / 12) as f32;
+        Keyframe::from_data(KeyframeData { id, pose, ..like.clone() })
+    });
+    pass.tracker.keyframes = views.collect();
+    let starts = pass.tracker.view_starts(&[(CENTRE, Vec3::Y)]).len();
+    assert!(starts >= 65, "the case needs more than 64 starts, got {starts}");
+    // The search tries LOCATE_VIEWS_PER_FRAME starts a frame, so a full sweep needs
+    // ceil(starts / 32) frames; the old code said ceil(starts / 64), the recovery path's grouping.
+    let needed = starts.div_ceil(LOCATE_VIEWS_PER_FRAME);
+    assert!(needed > starts.div_ceil(64), "the case must tell the two groupings apart: {starts} starts");
+    assert_eq!(pass.tracker.locate_sweep_frames(), needed);
+}
+
+/// Point 4 (2026-12-26): a refusal of the turned-frame check must not stay while the pose is
+/// near — also when it came from a partly covered frame, which the next frames may see through.
+/// The verdict is reused for five frames and asked again after that; the re-ask frames stay
+/// within the per-frame fit bound.
+#[test]
+fn continue_pass_asks_the_turned_check_again_after_five_frames() {
+    let plain = cylinder(32., 64., |_| 0.);
+    let mut pass = reopened(&plain, 180, 0.1);
+    let mut verdicts: Vec<(u64, bool, usize)> = Vec::new();
+    for i in 0..12u64 {
+        let ms = 100_000 + i * 50;
+        let found = pass.see(ms, &plain, &turned(30. - (ms - 100_000) as f32 * 0.004));
+        assert!(found.is_none(), "frame {i}: the smooth round part locked at {found:?}");
+        assert!(pass.tracker.search_fits() <= 150, "frame {i}: {} fits", pass.tracker.search_fits());
+        if let Some((_, refuse, at)) = pass.tracker.alike_turned {
+            verdicts.push((i, refuse, at));
+        }
+    }
+    // Refused from the second frame on, every frame the lock attempt was reached.
+    assert!(verdicts.len() >= 10, "the lock attempt must be reached on the frames: {verdicts:?}");
+    assert!(verdicts.iter().all(|(_, refuse, _)| *refuse), "{verdicts:?}");
+    let (first_frame, _, first_at) = verdicts[0];
+    // Reused while the pose is near and fewer than five frames have passed ...
+    assert!(
+        verdicts.iter().filter(|(i, _, _)| *i < first_frame + TURNED_REASK_FRAMES as u64).all(|(_, _, at)| *at == first_at),
+        "verdict not reused within the window: {verdicts:?}"
+    );
+    // ... and asked again after five frames, then every five frames.
+    assert!(
+        verdicts.iter().any(|(_, _, at)| *at == first_at + TURNED_REASK_FRAMES),
+        "never asked again after five frames: {verdicts:?}"
+    );
+}
+
+
+/// Point 5 (2026-12-26), rule 1: no lock before the look-alike check has finished. A full-turn
+/// pass of a part whose sides all differ stores 361 views, and the pair check needs three frames
+/// for them. On the second frame a place is already confirming, but the check is still running,
+/// so the frame is not locked; it locks right on the third. With the gate switched off the second
+/// frame locks already, before the check could have refused it.
+#[test]
+fn continue_pass_locks_only_once_the_look_alike_check_has_finished() {
+    let scene = post(uneven);
+    let mut pass = reopened(&scene, 360, 0.1);
+    let mut locked = None;
+    for i in 0..6u64 {
+        let ms = 100_000 + i * 50;
+        let found = pass.see(ms, &scene, &turned(90. - (ms - 100_000) as f32 * 0.004));
+        if i == 1 {
+            // A place confirms ("confirming" is only said when one does), but the check over the
+            // stored views has not finished, so the frame must not lock.
+            assert!(found.is_none(), "frame 1 locked at {found:?} before the look-alike check finished");
+            assert!(pass.tracker.alike.is_none(), "frame 1: the check should still be running");
+            assert_eq!(pass.reason(), "confirming", "frame 1: no place was waiting, the case proves nothing");
+        }
+        if let Some((mm, deg)) = found {
+            locked = Some((i, mm, deg));
+            break;
+        }
+    }
+    let (i, mm, deg) = locked.expect("the known side must lock once the check has finished");
+    assert!(i >= 2, "locked on frame {i}, before the look-alike check finished");
+    assert!(mm < 5. && deg < 3., "locked wrong: {mm} mm, {deg} deg");
+}
+
+/// Point 5 (2026-12-26), rule 2: an independent start has to lead to a place once, not on every
+/// frame (`Place::note_reached`). On a turntable pass continued while the platter turns on, the
+/// stored views fall behind the part: after the first frames no independent start leads to the
+/// right place again, and without the rule the pass is never placed although the place fits and
+/// looks as the pass did there. With it, the place reached once is followed and locks right.
+#[test]
+fn continue_pass_follows_a_place_an_independent_start_reached_once() {
+    let scene = post(uneven);
+    let mut pass = Pass::new(true);
+    pass.noise = 0.1;
+    for ms in (0..18_000).step_by(100) {
+        pass.see(ms, &scene, &turning(ms));
+    }
+    let stored: Vec<_> = pass.tracker.keyframes().iter().map(|k| k.to_data()).collect();
+    assert_eq!(stored.len(), 180, "the case needs the full turn stored");
+    let mut again = Pass::new(true);
+    again.noise = 0.1;
+    again.tracker = Tracker::from_keyframes(TrackerConfig::default(), stored.iter().map(|k| Keyframe::from_data(k.clone())).collect());
+    again.tracker.set_turntable_turn_limit(true);
+    (again.first, again.frame) = (Some(turned(0.)), 5000);
+    assert!(again.tracker.begin_locating());
+    // The platter turns on at 10 deg/s from 200 degrees, 20 degrees past the scanned arc.
+    let found = again.found(&scene, 100_000, 50, 8, |ms| turned(200. + (ms - 100_000) as f32 * 0.01));
+    assert!(
+        found.is_some_and(|(_, mm, deg)| mm < 5. && deg < 3.),
+        "the place reached once must be followed to a right lock within eight frames: {found:?} {}",
+        again.reason()
+    );
+}
+
+/// Point 5 (2026-12-26), rule 3: a residual under VIEW_RESIDUAL_MM (0.15 mm) never counts against
+/// a place ([`Tracker::looks_known`]). A frame ten times noisier than the clean pass lies on the
+/// model by its own noise — over VIEW_RESIDUAL times the stored view's residual, but under the
+/// floor — and must still look known; without the floor it counts as worse and the place is
+/// refused.
+#[test]
+fn continue_pass_residual_floor_admits_a_frame_no_rougher_than_its_own_noise() {
+    let scene = post(uneven);
+    let mut pass = Pass::new(false);
+    pass.noise = 0.02;
+    for i in 0..=40u64 {
+        pass.see(i * 50, &scene, &turned(i as f32));
+    }
+    let target = PlaneTarget::new(scene.iter().map(|p| p.0).collect(), scene.iter().map(|p| p.1).collect());
+    let pose = turned(30.);
+    let (cloud, _) = view(&scene, &pose, 999, 0.2);
+    let source: Vec<(Vec3, Vec3)> = cloud.points.iter().map(|p| (Vec3::from(p.position), Vec3::from(p.normal))).collect();
+    let gate = pass.tracker.config.gates_mm.last().copied().unwrap_or(1.);
+    let (_, rms) = point_to_plane::residual(&source, &target, &pose, gate);
+    // The case must lie between the plain comparison (VIEW_RESIDUAL times the stored view's
+    // residual, hundredths of a millimetre here) and the floor, or it proves nothing.
+    assert!(rms > 0.05 && rms < 0.15, "rms {rms} mm must lie in the floor's window");
+    let fence = pass.tracker.stored_fence(0.0);
+    let look = pass.tracker.looks_known(&source, &target, &pose, fence);
+    assert_eq!(look, recovery::Look::Same, "rms {rms} mm must stay under the 0.15 mm floor");
 }

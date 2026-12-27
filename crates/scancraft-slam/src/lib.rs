@@ -569,6 +569,15 @@ const NATIVE_DEPTH_INLIERS: usize = 300;
 pub const MAX_QUICK_STEP_MS: u64 = 200;
 pub const MAX_QUICK_STEP_MM: f32 = 60.0;
 pub const MAX_QUICK_STEP_DEG: f32 = 25.0;
+/// Stored views the wide search of a locating frame (Continue Pass) is started from at most; the
+/// next group follows on the next frame, so no frame stalls on a long pass (2026-12-26). The fits
+/// run on a sample of the frame, so this bounds the work per frame however large the frame is.
+const LOCATE_VIEWS_PER_FRAME: usize = 32;
+/// Frames after which the turned-frame check is asked again although its pose is still near
+/// (point 4, 2026-12-26): a verdict from a partly covered frame must not stay while the frame
+/// goes on to show the part's feature. The cost stays bounded: the check runs at the lock
+/// attempt only, so at most one re-ask in five frames.
+const TURNED_REASK_FRAMES: usize = 5;
 /// A gap longer than this makes the last accepted pose stale: it is no evidence about the next one
 /// (the scanner may have been covered or paused), so no step limit applies.
 pub const STALE_POSE_MS: u64 = 1000;
@@ -719,6 +728,10 @@ pub struct Tracker {
     track_only: bool,
     /// Turntable recovery explicitly registers a frame whose prediction may span a gap.
     recovery_only: bool,
+    /// Search fits (screened starts, locating fits, look-alike pairs, beside trials) the current
+    /// frame has run, reset by [`set_frame_context`](Self::set_frame_context): what the wide
+    /// search costs per frame, bounded since 2026-12-26 and asserted by the tests.
+    search_fits: std::sync::atomic::AtomicUsize,
     /// Set while a frame of a pose-led depth source is registered (`register_pose_led`): a frame
     /// too sparse to align that has no fixed pose is counted as a frame without a pose instead of
     /// leaving the state as it was.
@@ -735,8 +748,21 @@ pub struct Tracker {
     /// Set by [`begin_locating`](Self::begin_locating): the tracker holds a model but does not
     /// know where the scanner is (a continued pass). Cleared on the first confirmed lock.
     locating: bool,
-    /// While `locating`: whether the part has sides that look alike, once that was looked at.
+    /// While `locating` (or lost on a turntable): whether the part has sides that look alike,
+    /// once the incremental check [`alike_check`](Self::alike_check) finished.
     alike: Option<bool>,
+    alike_check: Option<recovery::AlikeCheck>,
+    /// Whether the finished look-alike check had no stored-view pairs to compare (the stored
+    /// views cannot answer whether the sides look alike).
+    alike_pairs_empty: std::sync::atomic::AtomicBool,
+    /// The turned-frame check's verdict for the pose it ran on, once it ran (point D, 2026-12-26),
+    /// and the locating attempt it ran on: asked again after [`TURNED_REASK_FRAMES`] frames, also
+    /// when the pose is still near (point 4, 2026-12-26 — a refusal from a partly covered frame
+    /// must not stay while the frame goes on to show the feature).
+    alike_turned: Option<(Transform, bool, usize)>,
+    /// The model's principal axes for the turned-frame check, computed once per model.
+    turn_axes: Option<recovery::TurnAxes>,
+    turn_axes_done: bool,
     /// While locating (or locating in a seed): a pose that passed the strict gates on the last
     /// frame and waits for the next frame to confirm it. Nothing is fused before.
     locate_candidate: Option<Transform>,
@@ -850,12 +876,18 @@ impl Tracker {
             seed_state: SeedState::None,
             track_only: false,
             recovery_only: false,
+            search_fits: std::sync::atomic::AtomicUsize::new(0),
             pose_led: false,
             fusion_points: None,
             fusion_depth_mm: None,
             fill_points: Vec::new(),
             locating: false,
             alike: None,
+            alike_check: None,
+            alike_pairs_empty: std::sync::atomic::AtomicBool::new(false),
+            alike_turned: None,
+            turn_axes: None,
+            turn_axes_done: false,
             locate_candidate: None,
             locate_origin: None,
             locate_attempts: 0,
@@ -982,6 +1014,11 @@ impl Tracker {
         self.fused.flush();
         let _ = self.fused.take_new();
         self.alike = None;
+        self.alike_check = None;
+        self.alike_pairs_empty.store(false, std::sync::atomic::Ordering::Relaxed);
+        self.alike_turned = None;
+        self.turn_axes = None;
+        self.turn_axes_done = false;
         self.locating = true;
         self.locate_candidate = None;
         self.locate_origin = None;
@@ -1021,6 +1058,43 @@ impl Tracker {
     /// from before the loss) and keep the crop widened, not dropped, for this frame.
     pub fn has_unconfirmed(&self) -> bool {
         self.unconfirmed.is_some()
+    }
+
+    /// True while locating ([`is_locating`](Self::is_locating)) and at least one candidate place
+    /// is currently being confirmed.
+    pub fn has_locate_candidate(&self) -> bool {
+        self.locate_candidate.is_some() || !self.returns.located.is_empty()
+    }
+
+    /// The stored keyframes the locating search starts from: one per place the coarsest gate does
+    /// not reach from another one. Shared by [`Tracker::view_starts`] and
+    /// [`Tracker::locate_sweep_frames`], so the sweep count always matches what the search tries.
+    fn spread_views(&self) -> Vec<&Keyframe> {
+        let reach = self.config.gates_mm.first().copied().unwrap_or_default();
+        let mut spread: Vec<&Keyframe> = Vec::new();
+        for kf in self.keyframes.iter().filter(|k| !k.discarded && k.keyframe) {
+            let near = |c: &&Keyframe| {
+                c.pose.translation.distance(kf.pose.translation) < reach
+                    && c.pose.rotation.angle_between(kf.pose.rotation) < 2.0 * self.config.slow_rotation_rad
+            };
+            if !spread.iter().any(near) {
+                spread.push(kf);
+            }
+        }
+        spread
+    }
+
+    /// Frames one full sweep of `starts` stored views needs while locating: the search tries
+    /// [`LOCATE_VIEWS_PER_FRAME`] starts a frame ([`Tracker::locate_frame`]). The pipeline asks
+    /// this through [`Tracker::locate_sweep_frames`] before it changes the platter cut, so it
+    /// must say what the search needs, not half of it (point 3, 2026-12-26).
+    fn locate_sweep_frames_for(starts: usize) -> usize {
+        starts.div_ceil(LOCATE_VIEWS_PER_FRAME)
+    }
+
+    /// Frames needed for one full sweep of stored views while locating.
+    pub fn locate_sweep_frames(&self) -> usize {
+        Self::locate_sweep_frames_for(self.spread_views().len()).max(1)
     }
 
     /// True while the frames after a longer loss fit somewhere, but no place is confirmed yet
@@ -1112,6 +1186,7 @@ impl Tracker {
 
     /// Device time and pose source of the frame about to be registered.
     pub fn set_frame_context(&mut self, frame_index: u64, device_ms: u64, colour_pose: bool) {
+        self.search_fits.store(0, std::sync::atomic::Ordering::Relaxed);
         // A device clock that went back (a new session, a reconnect) makes the last accepted pose
         // and the lost-since time meaningless.
         if self.last_accepted.is_some_and(|(ms, _)| device_ms < ms) {
@@ -1325,6 +1400,13 @@ impl Tracker {
                 self.support_reference = Some(*sorted.select_nth_unstable(mid).1);
             }
         }
+        // The pass's model may have changed since the last loss; check sides anew next time.
+        self.alike = None;
+        self.alike_check = None;
+        self.alike_pairs_empty.store(false, std::sync::atomic::Ordering::Relaxed);
+        self.alike_turned = None;
+        self.turn_axes = None;
+        self.turn_axes_done = false;
         self.refused_fixed_jump = None;
         if let Some(ms) = self.frame_time_ms {
             if !self.pose_led && self.config.dense_marker.is_none() {
@@ -1385,6 +1467,17 @@ impl Tracker {
     /// from a non-colour start that agrees is accepted by itself and never gets here.
     fn colour_alone_accepted(&self, inliers: usize, independent_best: usize) -> bool {
         inliers >= COLOUR_ALONE_FACTOR * self.registration_limit.max(1) && 2 * inliers >= 3 * independent_best
+    }
+
+    /// Search fits (screened starts, locating fits, look-alike pairs, beside trials) the current
+    /// frame has run since [`set_frame_context`](Self::set_frame_context) reset the count.
+    pub fn search_fits(&self) -> usize {
+        self.search_fits.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Counts one search fit of the current frame ([`search_fits`](Self::search_fits)).
+    pub(crate) fn count_search_fit(&self) {
+        self.search_fits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// True while the tracker is finding its place in its model ([`begin_locating`](Self::begin_locating))
@@ -1466,6 +1559,12 @@ impl Tracker {
         self.registration_model.clear();
         self.clear_support();
         self.forget_turn();
+        self.alike = None;
+        self.alike_check = None;
+        self.alike_pairs_empty.store(false, std::sync::atomic::Ordering::Relaxed);
+        self.alike_turned = None;
+        self.turn_axes = None;
+        self.turn_axes_done = false;
         self.last_accepted = None;
         if let Some(seed) = self.seed.take() {
             for &(p, n) in &seed.points {
@@ -1984,7 +2083,9 @@ impl Tracker {
             .is_some_and(|((ms,_),now)| now.saturating_sub(ms)>STALE_POSE_MS);
         if !stale_gap { self.returns.clear_pending(); }
         if let Some(view) = gap_depth {
-            let mut search = self.recover_gap(&source, &target, view);
+            let mut alike_check = self.alike_check.take();
+            let mut search = self.recover_gap(&source, &target, view, &mut alike_check);
+            self.alike_check = alike_check;
             let found = if stale_gap {
                 self.choose_return(&mut search)
             } else {
@@ -2590,6 +2691,37 @@ impl Tracker {
         step.translation.length() <= self.config.slow_translation_mm && step.rotation.angle_between(Quat::IDENTITY) <= self.config.slow_rotation_rad
     }
 
+    /// Whether the turned-frame check must run before a lock: the pair check fired, or it had no
+    /// pairs to compare (points D and 1, 2026-12-26: a smooth round part stores one view, and a
+    /// round part off the platter's centre slid over 12-14 degrees, too little for a pair and too
+    /// much for one view). A pair verdict of "not alike" with pairs present clears the part
+    /// without it.
+    fn needs_turned_check(&self) -> bool {
+        self.alike == Some(true) || self.alike_pairs_empty.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// The look-alike verdict for the status: the pair check's own verdict (a box, a jar), and
+    /// where it had no pairs to compare, the turned-frame check's once it ran (points D and 1,
+    /// 2026-12-26). The turned-frame check decides the lock, not this flag: a frame that shows a
+    /// handle still goes on although the stored views look alike.
+    fn alike_verdict(&self) -> Option<bool> {
+        match self.alike {
+            None => None,
+            Some(true) => Some(true),
+            Some(false) if !self.alike_pairs_empty.load(std::sync::atomic::Ordering::Relaxed) => Some(false),
+            _ => self.alike_turned.as_ref().map(|(_, refuse, _)| *refuse),
+        }
+    }
+
+    /// The model's principal axes for the turned-frame check, computed once per model.
+    fn turn_axes(&mut self) -> Option<recovery::TurnAxes> {
+        if !self.turn_axes_done {
+            self.turn_axes = recovery::TurnAxes::of(self);
+            self.turn_axes_done = true;
+        }
+        self.turn_axes
+    }
+
     /// One dense frame while locating in the tracker's own model ([`begin_locating`](Self::begin_locating)):
     /// aligned from the pose waiting for confirmation, a prior hint, the last pose and a handful
     /// of stored keyframes (another handful on each frame), accepted only with the re-location
@@ -2613,9 +2745,43 @@ impl Tracker {
         let mut guesses: Vec<(Transform, bool)> = Vec::new();
         let mut frames = 1;
         if self.geometry_motion() {
+            let step_mm = depth.map_or(0.0, |(d, _)| d.scale_mm);
+            let fence = self.stored_fence(step_mm);
+            let alike = self.step_alike(target, fence);
+            // A pair verdict of "alike" no longer refuses here: whether the frame itself fits
+            // just as well turned is asked at the lock attempt (point D, 2026-12-26), so a part
+            // whose frame shows its feature can still be placed.
+            if alike == Some(false) {
+                let gate = self.config.gates_mm.last().copied().unwrap_or(1.0);
+                if !recovery::off_plane(source, 2. * gate, 3. * fence).enough() {
+                    self.last_fit.loss_reason = Some("flat");
+                    self.returns.searched = self.frame_time_ms;
+                    self.locate_attempts += 1;
+                    return self.lost_while_locating(0, f32::INFINITY, 0.0);
+                }
+            }
             let views = self.view_starts(source);
-            frames = Self::screening_frames(views.len());
-            guesses.extend(self.screen(source, target, depth, &views, self.locate_attempts).into_iter().map(|p| (p, true)));
+            // The wide search over the stored views is bounded per frame: a few views a frame,
+            // the next group on the next frame, so the first frame that shows no known surface
+            // cannot stall on a long pass (2026-12-26). No place is taken before every group was
+            // tried (`frames` below), as before.
+            frames = Self::locate_sweep_frames_for(views.len());
+            let group = views.len().min(LOCATE_VIEWS_PER_FRAME);
+            let first = self.locate_attempts * group;
+            let subset: Vec<Transform> = (0..group).map(|i| views[(first + i) % views.len()]).collect();
+            // Best first: while a candidate waits for confirmation, the stored views nearest to it
+            // are tried every frame as well, so an independent start lands next to the candidate on
+            // the next frame instead of waiting for its group's turn.
+            if let Some(candidate) = self.locate_candidate {
+                let rank = |p: &Transform| {
+                    p.translation.distance(candidate.translation) + 200.0 * p.rotation.angle_between(candidate.rotation)
+                };
+                let mut nearest: Vec<Transform> = views.clone();
+                nearest.sort_by(|a, b| rank(a).total_cmp(&rank(b)));
+                nearest.truncate(LOCATE_VIEWS_PER_FRAME / 2);
+                guesses.extend(self.screen(source, target, depth, &nearest, 0).into_iter().map(|p| (p, true)));
+            }
+            guesses.extend(self.screen(source, target, depth, &subset, 0).into_iter().map(|p| (p, true)));
             let beside: Vec<Transform> = [self.locate_candidate, Some(self.current_pose)]
                 .into_iter()
                 .flatten()
@@ -2691,19 +2857,23 @@ impl Tracker {
         guesses.extend(known.iter().map(|p| (p.last, false)));
         let step_mm = depth.map_or(0.0, |(d, _)| d.scale_mm);
         let fence = (geometry && self.locating).then(|| self.stored_fence(step_mm));
-        if let (Some(fence), None) = (fence, self.alike) {
-            self.alike = Some(self.sides_alike(target, fence));
-        }
         let checks = fence.map(|f| self.place_checks(source, f));
         let mut refused = None;
         let locate_fit = if geometry { point_to_plane::settled } else { align };
+        // A large frame is strided down for the search fits so no frame stalls on one fit; the
+        // support gate scales with the points the fit ran on.
+        let fit_source = recovery::search_points(source, recovery::SEARCH_FIT_POINTS);
+        let support = self.search_support(self.registration_limit, fit_source.len(), source.len());
         let fits: Vec<_> = guesses
             .par_iter()
-            .map(|(guess, _)| locate_fit(source, target, *guess, &self.config.gates_mm, self.config.iterations_per_gate))
+            .map(|(guess, _)| {
+                self.count_search_fit();
+                locate_fit(&fit_source, target, *guess, &self.config.gates_mm, self.config.iterations_per_gate)
+            })
             .collect();
         for (i, ((guess, independent), r)) in guesses.into_iter().zip(fits).enumerate() {
             let c = depth.map_or(0.0, |(d, k)| self.visibility_conflict(&r.pose, d, k));
-            if r.inliers >= self.registration_limit
+            if r.inliers >= support
                 && r.inlier_ratio >= self.config.relocalize_min_inlier_ratio.max(self.config.min_inlier_ratio)
                 && r.rmse_mm <= self.config.max_rmse_mm
                 && c <= self.config.relocalize_max_visibility_conflict.min(self.config.max_visibility_conflict)
@@ -2715,7 +2885,7 @@ impl Tracker {
                 })
             {
                 let gate = self.config.gates_mm.last().copied().unwrap_or(1.0);
-                let share = if geometry { point_to_plane::agreement(source, target, &r.pose, gate) } else { 0.0 };
+                let share = if geometry { point_to_plane::agreement(&fit_source, target, &r.pose, gate) } else { 0.0 };
                 let score = recovery::evidence(&point_to_plane::AlignResult { inlier_ratio: share, ..r }, c, self.config.max_rmse_mm);
                 found.push(recovery::Fit { result: r, conflict: c, score });
                 if independent && candidate.is_some_and(|p| self.confirms(&r.pose, &p)) && confirming.as_ref().is_none_or(|(a, _)| better(&r, a)) {
@@ -2742,7 +2912,7 @@ impl Tracker {
                 if conflict <= self.config.relocalize_max_visibility_conflict.min(self.config.max_visibility_conflict) && self.colour_consistent(&result.pose)
                     && checks.as_ref().is_none_or(|k| self.refuses_place(k, target, &result, conflict).is_none())
                 {
-                    let inlier_ratio = point_to_plane::agreement(source, target, &result.pose, gate);
+                    let inlier_ratio = point_to_plane::agreement(&fit_source, target, &result.pose, gate);
                     let score = recovery::evidence(&point_to_plane::AlignResult { inlier_ratio, ..result }, conflict, self.config.max_rmse_mm);
                     *fit = recovery::Fit { result, conflict, score };
                 }
@@ -2753,14 +2923,86 @@ impl Tracker {
             if let (true, Some(why)) = (distinct.is_empty(), refused) {
                 self.last_fit.loss_reason = Some(why);
             }
+            if let Some(fence) = fence {
+                let looks: Vec<recovery::Look> = self
+                    .returns
+                    .located
+                    .iter()
+                    .enumerate()
+                    .map(|(i, p)| if i == 0 && !distinct.is_empty() { self.looks_known(&fit_source, target, &p.last, fence) } else { recovery::Look::Worse })
+                    .collect();
+                for (place, look) in self.returns.located.iter_mut().zip(looks) {
+                    place.note_look(look);
+                }
+                if let Some(fit) = distinct.first() {
+                    let led = confirming.as_ref().is_some_and(|(r, _)| self.same_fit(&r.pose, &fit.result.pose));
+                    let reached = self.returns.located.first_mut().is_some_and(|p| p.note_reached(led));
+                    if confirming.is_none() && reached {
+                        confirming = Some((fit.result, fit.conflict));
+                    }
+                }
+            }
             if recovery::contended(&self.returns.located) {
-                self.last_fit.loss_reason = Some("ambiguous");
+                // A fired pair verdict explains the loss better than the contention does: the
+                // stored views already say the sides look alike (point D, 2026-12-26).
+                self.last_fit.loss_reason = Some(if self.alike == Some(true) { "alike" } else { "ambiguous" });
                 confirming = None;
             }
             self.returns.searched = self.frame_time_ms;
             // Only the best place can be confirmed, not a weaker one that is merely watched, and
-            // only once every stored view has been tried.
+            // only once every stored view has been tried (and the look-alike check has finished).
             let first = self.returns.located.first().filter(|p| p.frames >= frames).map(|p| p.last);
+            // Points D and 1 (2026-12-26): a frame that fits just as well turned about a model
+            // axis cannot be placed by its shape. Asked at the lock attempt, once per pose, when
+            // the stored views could not clear the part (the pair check fired or had no pairs).
+            if fence.is_some() && self.alike.is_some() && confirming.is_some() && self.needs_turned_check() {
+                let (r, _) = confirming.as_ref().unwrap();
+                let asked = self.alike_turned.as_ref().is_some_and(|(p, _, at)| {
+                    self.same_fit(p, &r.pose) && self.locate_attempts.saturating_sub(*at) < TURNED_REASK_FRAMES
+                });
+                let refuse = if asked {
+                    self.alike_turned.as_ref().unwrap().1
+                } else {
+                    let axes = self.turn_axes();
+                    let pair_fired = self.alike == Some(true);
+                    let refuse = axes.is_some_and(|axes| {
+                        if pair_fired {
+                            // The pair verdict stands unless the frame clearly does not fit
+                            // turned: every fit that stayed apart must lose clear share (a handle
+                            // or relief the frame shows), so a part whose sides differ can still
+                            // be placed and a marginal fit cannot talk its way past the verdict.
+                            let t = self.fits_turned(&fit_source, target, &r.pose, &axes, &recovery::TURN_SIDES_DEG, false);
+                            t.best_apart.is_none_or(|s| s >= t.cand - recovery::TURN_CLEAR_MARGIN)
+                        } else {
+                            // No two stored views far enough apart to compare (a smooth round
+                            // part stores one; a round part off the platter's centre slid over
+                            // 12-14 degrees, point 1): refused only when the surface does not
+                            // constrain the pose either, so a frame with corners or relief still
+                            // places it.
+                            self.fits_turned(&fit_source, target, &r.pose, &axes, &recovery::TURN_LOCAL_DEG, true).alike
+                        }
+                    });
+                    self.alike_turned = Some((r.pose, refuse, self.locate_attempts));
+                    refuse
+                };
+                if refuse {
+                    self.last_fit.loss_reason = Some("alike");
+                    self.returns.searched = self.frame_time_ms;
+                    confirming = None;
+                }
+            }
+            if fence.is_some() && self.alike.is_none() {
+                if confirming.is_some() {
+                    self.last_fit.loss_reason = Some("confirming");
+                }
+                confirming = None;
+            }
+            // Last, so that a reason that says more is kept.
+            if fence.is_some() && confirming.is_some() && !self.returns.located.first().is_some_and(recovery::Place::is_sure) {
+                let worse = self.returns.located.first().is_none_or(recovery::Place::worse);
+                self.last_fit.loss_reason = Some(if worse { "residual" } else { "confirming" });
+                confirming = None;
+            }
             confirming = confirming
                 .filter(|(r, _)| first.is_some_and(|p| self.same_fit(&p, &r.pose)))
                 .map(|(r, c)| distinct.first().map_or((r, c), |f| (f.result, f.conflict)));
@@ -2787,19 +3029,8 @@ impl Tracker {
     /// A start at every stored view that the coarsest gate does not reach from another one, each
     /// placed by matching the frame's centroid to the keyframe's.
     fn view_starts(&self, source: &[(Vec3, Vec3)]) -> Vec<Transform> {
-        let reach = self.config.gates_mm.first().copied().unwrap_or_default();
-        let mut spread: Vec<&Keyframe> = Vec::new();
-        for kf in self.keyframes.iter().filter(|k| !k.discarded && k.keyframe) {
-            let near = |c: &&Keyframe| {
-                c.pose.translation.distance(kf.pose.translation) < reach
-                    && c.pose.rotation.angle_between(kf.pose.rotation) < 2.0 * self.config.slow_rotation_rad
-            };
-            if !spread.iter().any(near) {
-                spread.push(kf);
-            }
-        }
         let centroid = source.iter().map(|(p, _)| *p).sum::<Vec3>() / source.len().max(1) as f32;
-        spread
+        self.spread_views()
             .into_iter()
             .map(|kf| {
                 let rotation = kf.pose.rotation;
@@ -3158,7 +3389,7 @@ impl Tracker {
             too_fast_to_fuse: false,
             only_flat: false,
             locating: self.is_locating(),
-            sides_alike: self.locating && self.alike == Some(true),
+            sides_alike: self.locating && self.alike_verdict() == Some(true),
         }
     }
 
@@ -3233,6 +3464,9 @@ pub(crate) fn surfel_point(s: &Surfel) -> Point3D {
 
 #[cfg(test)]
 mod return_tests;
+
+#[cfg(test)]
+mod continue_probes;
 
 #[cfg(test)]
 mod tests {
@@ -4675,7 +4909,8 @@ mod tests {
                 assert!(err < 0.8, "frame {k}: {err:.3} mm off the truth after the lock");
             }
         }
-        assert_eq!(locked_at, Some(1), "located on the first frame, confirmed by the second");
+        // No stored view shows quite the same surface: five frames in a row have to fit closely there.
+        assert_eq!(locked_at, Some(4), "located on the first frame, sure on the fifth");
         assert!(tracker.fused_points().len() >= fused);
     }
 

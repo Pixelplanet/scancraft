@@ -82,6 +82,91 @@ pub(crate) fn huber_scale(gate: f32) -> f64 {
     (gate as f64 * 0.25).max(0.5)
 }
 
+/// Below this many visited points an accumulation stays sequential: the plain loop is fast enough
+/// and bit-identical to the plain loop. Larger ones run in ordered chunks (below).
+const PAR_MIN_POINTS: usize = 1000;
+/// Visited points per parallel chunk of [`accumulate`].
+const PAR_CHUNK_POINTS: usize = 1024;
+
+/// One Gauss-Newton accumulation over the source, visited every `step`-th point. Chunks are
+/// multiples of `step`, so each chunk visits exactly the points the plain loop would visit in its
+/// place, and the partial sums fold in chunk order: the result is deterministic, and a replay
+/// matches the live run bit for bit.
+#[allow(clippy::too_many_arguments)]
+fn accumulate(
+    source: &[(Vec3, Vec3)],
+    step: usize,
+    rot: DQuat,
+    trans: DVec3,
+    target: &PlaneTarget,
+    gate_sq: f32,
+    huber: f64,
+) -> ([[f64; 6]; 6], [f64; 6], usize) {
+    let visited = source.len().div_ceil(step);
+    if visited < PAR_MIN_POINTS {
+        return accumulate_slice(source, step, rot, trans, target, gate_sq, huber);
+    }
+    use rayon::prelude::*;
+    let partials: Vec<_> = source
+        .par_chunks(PAR_CHUNK_POINTS * step)
+        .map(|chunk| accumulate_slice(chunk, step, rot, trans, target, gate_sq, huber))
+        .collect();
+    let mut ata = [[0.0f64; 6]; 6];
+    let mut atb = [0.0f64; 6];
+    let mut used = 0usize;
+    for (pa, pb, pu) in partials {
+        for a in 0..6 {
+            atb[a] += pb[a];
+            for b in a..6 {
+                ata[a][b] += pa[a][b];
+            }
+        }
+        used += pu;
+    }
+    (ata, atb, used)
+}
+
+/// The plain accumulation loop over `slice`, visiting every `step`-th point.
+#[allow(clippy::too_many_arguments)]
+fn accumulate_slice(
+    slice: &[(Vec3, Vec3)],
+    step: usize,
+    rot: DQuat,
+    trans: DVec3,
+    target: &PlaneTarget,
+    gate_sq: f32,
+    huber: f64,
+) -> ([[f64; 6]; 6], [f64; 6], usize) {
+    let mut ata = [[0.0f64; 6]; 6];
+    let mut atb = [0.0f64; 6];
+    let mut used = 0usize;
+    for &(p, n_src) in slice.iter().step_by(step) {
+        let pw = rot * p.as_dvec3() + trans;
+        let (d_sq, i) = target.nearest(pw.as_vec3());
+        if d_sq > gate_sq {
+            continue;
+        }
+        let n = target.normals[i].as_dvec3();
+        // Reject pairs whose surfaces face different ways (wrong side / wrong surface).
+        if (rot * n_src.as_dvec3()).dot(n) < 0.5 {
+            continue;
+        }
+        let q = Vec3::from_array(target.points[i]).as_dvec3();
+        let r = n.dot(pw - q);
+        let w = if r.abs() <= huber { 1.0 } else { huber / r.abs() };
+        let c = pw.cross(n);
+        let j = [c.x, c.y, c.z, n.x, n.y, n.z];
+        for a in 0..6 {
+            atb[a] -= w * j[a] * r;
+            for b in a..6 {
+                ata[a][b] += w * j[a] * j[b];
+            }
+        }
+        used += 1;
+    }
+    (ata, atb, used)
+}
+
 fn align_impl(source: &[(Vec3, Vec3)], target: &PlaneTarget, guess: Transform, gates_mm: &[f32], iterations: usize, settle: bool) -> AlignResult {
     let _al = scancraft_core::prof::span("x.align");
     let mut rot = guess.rotation.as_dquat();
@@ -102,33 +187,7 @@ fn align_impl(source: &[(Vec3, Vec3)], target: &PlaneTarget, guess: Transform, g
         // Huber threshold: a fraction of the gate, but never below the sensor noise level.
         let huber = huber_scale(gate);
         for _ in 0..limit {
-            let mut ata = [[0.0f64; 6]; 6];
-            let mut atb = [0.0f64; 6];
-            let mut used = 0usize;
-            for &(p, n_src) in source.iter().step_by(step) {
-                let pw = rot * p.as_dvec3() + trans;
-                let (d_sq, i) = target.nearest(pw.as_vec3());
-                if d_sq > gate_sq {
-                    continue;
-                }
-                let n = target.normals[i].as_dvec3();
-                // Reject pairs whose surfaces face different ways (wrong side / wrong surface).
-                if (rot * n_src.as_dvec3()).dot(n) < 0.5 {
-                    continue;
-                }
-                let q = Vec3::from_array(target.points[i]).as_dvec3();
-                let r = n.dot(pw - q);
-                let w = if r.abs() <= huber { 1.0 } else { huber / r.abs() };
-                let c = pw.cross(n);
-                let j = [c.x, c.y, c.z, n.x, n.y, n.z];
-                for a in 0..6 {
-                    atb[a] -= w * j[a] * r;
-                    for b in a..6 {
-                        ata[a][b] += w * j[a] * j[b];
-                    }
-                }
-                used += 1;
-            }
+            let (mut ata, atb, used) = accumulate(source, step, rot, trans, target, gate_sq, huber);
             if used < 12 {
                 return empty;
             }
@@ -201,6 +260,27 @@ pub(crate) fn agreement(source: &[(Vec3, Vec3)], target: &PlaneTarget, pose: &Tr
         on += (d_sq <= gate * gate && (pose.rotation * n_src).dot(target.normals[i]) >= 0.5) as usize;
     }
     on as f32 / known.max(1) as f32
+}
+
+/// How `source` lies on the target at `pose`: the share of its points with known surface straight in
+/// front of or behind them (as in [`agreement`]), and the RMS distance of those that lie on it.
+pub(crate) fn residual(source: &[(Vec3, Vec3)], target: &PlaneTarget, pose: &Transform, gate: f32) -> (f32, f32) {
+    let (mut known, mut on, mut sq) = (0usize, 0usize, 0f32);
+    for &(p, n_src) in source {
+        let pw = pose.transform_point3(p);
+        let (d_sq, i) = target.nearest(pw);
+        let along = target.normals[i].dot(pw - Vec3::from_array(target.points[i]));
+        if d_sq > (4.0 * gate).powi(2) || d_sq - along * along > gate * gate {
+            continue;
+        }
+        known += 1;
+        if d_sq <= gate * gate && (pose.rotation * n_src).dot(target.normals[i]) >= 0.5 {
+            on += 1;
+            sq += along * along;
+        }
+    }
+    let rms = if on == 0 { f32::INFINITY } else { (sq / on as f32).sqrt() };
+    (known as f32 / source.len().max(1) as f32, rms)
 }
 
 /// A small motion of a frame: a turn about `pivot` and a shift, for each millimetre that its points

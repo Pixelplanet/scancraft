@@ -24,7 +24,8 @@ const RETURN_TURN_MAX_DEG: f32 = 75.;
 /// seen every side of the part.
 const SIDE_STEP_DEG: f32 = 2. * TURN_SLACK_DEG;
 /// Stored views one frame is started from while its place is open ([`Tracker::screen`]); a longer
-/// pass takes them in turns.
+/// pass takes them in turns. The fits run on a sample of the frame ([`sampled`]), so a group is
+/// bounded work however large the frame is.
 const SCREENED_VIEWS: usize = 64;
 /// Handheld: share of the points off the frame's largest flat piece that such a return must
 /// explain, the same half that [`TrackerConfig::relocalize_min_inlier_ratio`] asks of the whole
@@ -435,6 +436,8 @@ pub(super) struct Search {
     /// taken, and whether this frame tried one.
     groups: usize,
     screened: bool,
+    /// Result of [`Tracker::sides_alike`] computed during this search, to cache on the tracker.
+    alike: Option<bool>,
     pub reason: &'static str,
     pub inliers: usize,
     pub rmse: f32,
@@ -453,6 +456,7 @@ impl Default for Search {
             frames: 2,
             groups: 0,
             screened: false,
+            alike: None,
             reason: "no_fit",
             inliers: 0,
             rmse: f32::INFINITY,
@@ -739,6 +743,17 @@ impl Tracker {
         fit.inlier_ratio >= least.max(self.config.min_inlier_ratio)
     }
 
+    /// The support a fit must have when it ran on `fit_len` of the frame's `full_len` points: the
+    /// same share of the points, so capping a large frame ([`search_points`]) neither loosens nor
+    /// tightens the gate.
+    pub(super) fn search_support(&self, limit: usize, fit_len: usize, full_len: usize) -> usize {
+        if full_len == 0 || fit_len >= full_len {
+            limit
+        } else {
+            (limit * fit_len).div_ceil(full_len)
+        }
+    }
+
     /// Turntable: the best fit next to `fit`. A round part resists a turn about its axis so little
     /// that a fit stops several millimetres beside a better place. So start again a few millimetres
     /// on in the direction that the surface resists least, and go on from the best. Not by hand: the
@@ -761,8 +776,18 @@ impl Tracker {
         let Some(&gate) = fine.last() else {
             return fit;
         };
-        let value = |fit: &AlignResult| {
-            let inlier_ratio = point_to_plane::agreement(source, target, &fit.pose, gate);
+        // Trials run on at most [`BESIDE_POINTS`] points so a large frame stays bounded; a shift
+        // that improves on the initial fit is polished once on every point and kept only if it
+        // wins there too. On a small frame nothing changes.
+        let trial_owned;
+        let trial: &[(Vec3, Vec3)] = if source.len() > BESIDE_POINTS {
+            trial_owned = search_points(source, BESIDE_POINTS);
+            &trial_owned
+        } else {
+            source
+        };
+        let value = |pts: &[(Vec3, Vec3)], fit: &AlignResult| {
+            let inlier_ratio = point_to_plane::agreement(pts, target, &fit.pose, gate);
             evidence(
                 &AlignResult {
                     inlier_ratio,
@@ -772,18 +797,20 @@ impl Tracker {
                 scale,
             )
         };
-        let mut best = (value(&fit), fit);
+        let mut best = (value(trial, &fit), fit);
+        let mut moved = false;
         for _ in 0..BESIDE_ROUNDS {
-            let Some(weakest) = point_to_plane::weakest(source, target, &best.1.pose, gate) else {
+            let Some(weakest) = point_to_plane::weakest(trial, target, &best.1.pose, gate) else {
                 break;
             };
             let fits: Vec<_> = BESIDE_MM
                 .par_iter()
                 .map(|&mm| {
+                    self.count_search_fit();
                     let start = weakest.moved(&best.1.pose, mm);
                     let iterations = self.config.iterations_per_gate;
-                    let fit = point_to_plane::settled(source, target, start, fine, iterations);
-                    (value(&fit), fit)
+                    let fit = point_to_plane::settled(trial, target, start, fine, iterations);
+                    (value(trial, &fit), fit)
                 })
                 .collect();
             let better = fits
@@ -795,6 +822,25 @@ impl Tracker {
                 break;
             };
             best = better;
+            moved = true;
+        }
+        if moved && trial.len() < source.len() {
+            // The polish and its judgement run on at most [`SEARCH_FIT_POINTS`] points too, so a
+            // large frame stays bounded; on a small frame this is every point, as before.
+            let work_owned;
+            let work: &[(Vec3, Vec3)] = if source.len() > SEARCH_FIT_POINTS {
+                work_owned = search_points(source, SEARCH_FIT_POINTS);
+                &work_owned
+            } else {
+                source
+            };
+            let polished =
+                point_to_plane::settled(work, target, best.1.pose, fine, self.config.iterations_per_gate);
+            self.count_search_fit();
+            if self.enough_support(&polished) && self.reachable(&polished.pose) && value(work, &polished) > value(work, &fit) {
+                return polished;
+            }
+            return fit;
         }
         best.1
     }
@@ -813,18 +859,32 @@ impl Tracker {
     ) -> Vec<Transform> {
         use rayon::prelude::*;
         let _span = scancraft_core::prof::span("slam.screen");
+        if starts.is_empty() {
+            return Vec::new();
+        }
         let sample = sampled(source);
         let group = starts.len().min(SCREENED_VIEWS);
         let first = attempt * group;
         let noise = self.config.max_rmse_mm.max(f32::EPSILON);
+        let iterations = self.config.iterations_per_gate;
+        let gates = &self.config.gates_mm;
+        let fine_gate = gates.last().copied();
+        let min_ratio = self.config.min_inlier_ratio;
         let mut fits: Vec<(f32, Transform)> = (0..group)
             .into_par_iter()
             .filter_map(|i| {
+                self.count_search_fit();
                 let start = starts[(first + i) % starts.len()];
-                let iterations = self.config.iterations_per_gate;
-                let gates = &self.config.gates_mm;
-                let fit = point_to_plane::settled(&sample, target, start, gates, iterations);
-                if fit.inlier_ratio < self.config.min_inlier_ratio || fit.rmse_mm > noise {
+                // Fast pass first (no extra +20 fine iterations on non-matching starts);
+                // only settle starts that actually come near the acceptance bar.
+                let mut fit = point_to_plane::align(&sample, target, start, gates, iterations);
+                if fit.inlier_ratio < 0.8 * min_ratio || fit.rmse_mm > 1.5 * noise {
+                    return None;
+                }
+                if let Some(gate) = fine_gate {
+                    fit = point_to_plane::settled(&sample, target, fit.pose, &[gate], iterations);
+                }
+                if fit.inlier_ratio < min_ratio || fit.rmse_mm > noise {
                     return None;
                 }
                 let conflict = depth.map_or(0., |(d, k)| self.visibility_conflict(&fit.pose, d, k));
@@ -853,6 +913,7 @@ impl Tracker {
         source: &[(Vec3, Vec3)],
         target: &PlaneTarget,
         depth: (&DepthMap, PinholeIntrinsics),
+        alike_check: &mut Option<AlikeCheck>,
     ) -> Search {
         use rayon::prelude::*;
         let _span = scancraft_core::prof::span("slam.gap");
@@ -985,7 +1046,10 @@ impl Tracker {
             }
             let settled: Vec<AlignResult> = tried[before..]
                 .par_iter()
-                .map(|start| settled(&sample, *start))
+                .map(|start| {
+                    self.count_search_fit();
+                    settled(&sample, *start)
+                })
                 .collect();
             for fit in settled {
                 let explains = fit.inlier_ratio >= self.config.min_inlier_ratio
@@ -1024,6 +1088,7 @@ impl Tracker {
             .places
             .par_iter()
             .map(|place| {
+                self.count_search_fit();
                 let fit = settled(&sample, place.last);
                 self.same_place(place, &fit.pose, now)
                     && (conflict_at(&fit.pose).max(seen_through(&fit.pose)) > conflict_limit(&fit)
@@ -1047,10 +1112,15 @@ impl Tracker {
             (true, false) => RETURN_PLACES.0,
             (true, true) => RETURN_PLACES.1,
         };
-        // One place with the whole frame: whether it passes every check, else why not.
+        // One place with the whole frame: whether it passes every check, else why not. A large frame
+        // is strided down for these fits ([`search_points`]); the support floor scales with it.
+        let fit_source = search_points(source, SEARCH_FIT_POINTS);
+        let support = self.search_support(self.registration_limit, fit_source.len(), source.len());
+        let reference = self.search_support(self.reference_limit(), fit_source.len(), source.len());
         let worth_a_look = |fit: &AlignResult| self.enough_support(fit) && fit.rmse_mm <= noise;
         let judge = |start: &Transform, any_turn: bool| {
-            let mut fit = settled(source, *start);
+            self.count_search_fit();
+            let mut fit = settled(&fit_source, *start);
             // Handheld the full fit passes every check by itself, wherever the sparse one stopped.
             let stable = anywhere || self.same_fit(start, &fit.pose);
             if worth_a_look(&fit) {
@@ -1059,9 +1129,9 @@ impl Tracker {
             let conflict = conflict_at(&fit.pose);
             let contradicted = conflict.max(seen_through(&fit.pose));
             let floor = if large_pose_step(&last, &fit.pose) {
-                self.registration_limit.max(self.reference_limit())
+                support.max(reference)
             } else {
-                self.registration_limit
+                support
             };
             let reason = if only_flat(&fit.pose) {
                 "flat"
@@ -1085,7 +1155,7 @@ impl Tracker {
             };
             // The places left all explain the frame: now one that the pass knows only in part
             // must not lose for that.
-            let judged: &[(Vec3, Vec3)] = if anywhere { &shape.points } else { source };
+            let judged: &[(Vec3, Vec3)] = if anywhere { &shape.points } else { &fit_source };
             let mut agreeing = fit;
             agreeing.inlier_ratio = point_to_plane::agreement(judged, target, &fit.pose, gate);
             let place = Fit {
@@ -1117,13 +1187,38 @@ impl Tracker {
         }
         // The platter need not have gone on as before: it may have been stopped or turned by hand
         // while nobody looked. A pass that knows every side also knows the one in view, and the
-        // sides that look like it stand against each other.
+        // sides that look like it stand against each other. With at least half a turn known (so
+        // any rotational symmetry appears among the stored views), an off-rate return is still
+        // allowed if it passes everything Continue Pass asks (`PlaceChecks`).
         let best = search.places.iter().map(|p| p.score).reduce(f32::max);
         let paused = turntable && self.paused_ms > 0 && best.is_some();
-        search.any_turn = stale
-            && (paused || best.is_none())
-            && self.returns.off_rate >= WEAK_FRAMES
-            && self.every_side_known();
+        let all_sides = self.every_side_known();
+        let off_rate_ready = stale && (paused || best.is_none()) && self.returns.off_rate >= WEAK_FRAMES;
+        let check_by_shape = off_rate_ready && !all_sides && turntable && best.is_none() && self.half_turn_known();
+        let alike_done = if check_by_shape {
+            if let Some(a) = self.alike {
+                Some(a)
+            } else {
+                // Loss recovery: the verdict is needed on this frame (2cb3ff57), so the check
+                // runs to its end now instead of a batch a frame.
+                let check = alike_check.get_or_insert_with(|| AlikeCheck::new(self, fence));
+                let a = check.finish(self, target);
+                self.alike_pairs_empty.store(check.pairs.is_empty(), std::sync::atomic::Ordering::Relaxed);
+                *alike_check = None;
+                search.alike = Some(a);
+                Some(a)
+            }
+        } else {
+            None
+        };
+        let place_checks = (check_by_shape && alike_done == Some(false)).then(|| self.place_checks(source, fence));
+        let flat_only = place_checks.as_ref().is_some_and(|c| !c.shape.enough());
+        if flat_only && !paused && !all_sides {
+            if search.places.is_empty() {
+                search.reason = "flat";
+            }
+        }
+        search.any_turn = off_rate_ready && (all_sides || (place_checks.is_some() && !flat_only));
         if paused || search.any_turn {
             let views = self.view_starts(source);
             search.groups = Self::screening_frames(views.len());
@@ -1144,7 +1239,8 @@ impl Tracker {
             let screened =
                 self.screen(source, target, Some(depth), &views, self.returns.screened);
             let mut starts: Vec<Transform> = Vec::new();
-            for start in screened.into_iter().chain(known) {
+            let extra = place_checks.is_some().then_some(last);
+            for start in screened.into_iter().chain(known).chain(extra) {
                 if !done.iter().chain(&starts).any(|p| {
                     p.translation.distance(start.translation) <= mm
                         && p.rotation.angle_between(start.rotation) <= rad
@@ -1160,7 +1256,16 @@ impl Tracker {
                 let unlike = self.turned_unlike_platter(&place.result.pose, now);
                 if !reason.is_empty() {
                     continue;
-                } else if search.any_turn || (stale && !unlike) {
+                }
+                if let Some(checks) = place_checks.as_ref() {
+                    if let Some(why) = self.refuses_place(checks, target, &place.result, place.conflict) {
+                        if search.places.is_empty() && place.result.inliers >= search.inliers {
+                            search.refuse(&place.result, place.conflict, why);
+                        }
+                        continue;
+                    }
+                }
+                if search.any_turn || (stale && !unlike) {
                     search.places.push(place);
                 } else if unlike {
                     search.rivals.push(place);
@@ -1193,8 +1298,6 @@ pub(super) struct PlaceChecks<'a> {
     views: Vec<(Transform, &'a FreeSpaceView)>,
     max_rmse: f32,
     gate: f32,
-    /// The part looks alike from several sides ([`Tracker::sides_alike`]).
-    alike: bool,
 }
 
 /// Views further apart than this show different sides of a part (those of a box are 90 degrees
@@ -1206,47 +1309,641 @@ const ALIKE_VIEWS: (usize, usize) = (8, 32);
 /// Two sides count as alike up to this many times the residual that a place may have: few pairs of
 /// views are compared, and the frame that comes may show a flatter part of the side than they do.
 const ALIKE_RESIDUAL: f32 = std::f32::consts::SQRT_2;
+/// Stored-view pairs checked per frame by [`AlikeCheck::step`], bounding per-frame work while
+/// finishing in 1–3 frames on typical passes.
+const ALIKE_PAIRS_PER_FRAME: usize = 90;
+/// Points a search fit runs on at most: a large frame is strided down to this many, so the frame
+/// that searches it cannot stall on one fit (2026-12-26). The support a fit must have scales with
+/// the points it ran on ([`Tracker::search_support`]).
+pub(super) const SEARCH_FIT_POINTS: usize = 1500;
+/// Points [`Tracker::beside`] trials run on at most; the winner is polished on every point once.
+pub(super) const BESIDE_POINTS: usize = 2000;
 
-impl Tracker {
-    /// Whether some stored view of the pass could be taken for one from another side (a box, a jar): a
-    /// frame that fits somewhere then does not say which side is in view. At the side in view
-    /// itself the pass may know nothing yet, so no better fit shows up beside the wrong one.
-    ///
-    /// Such a view has to pass there what a frame has to ([`refuses_place`](Self::refuses_place)):
-    /// most points of a table or a platter fit from every side, whatever stands on it.
-    pub(super) fn sides_alike(&self, target: &PlaneTarget, fence: f32) -> bool {
-        use rayon::prelude::*;
-        let views: Vec<&Keyframe> = self.keyframes.iter().filter(|k| k.keyframe && !k.discarded).collect();
-        let spread = |n: usize| {
-            let count = n.min(views.len());
-            let views = &views;
-            (0..count).map(move |i| views[i * (views.len() - 1) / (count - 1).max(1)])
+/// `source` strided down to at most `cap` points, keeping the frame's spread.
+pub(super) fn search_points(source: &[(Vec3, Vec3)], cap: usize) -> Vec<(Vec3, Vec3)> {
+    if source.len() <= cap {
+        return source.to_vec();
+    }
+    source.iter().step_by(source.len().div_ceil(cap)).copied().collect()
+}
+
+struct AlikeView {
+    keyframe_idx: usize,
+    pose: Transform,
+    points: Vec<(Vec3, Vec3)>,
+    shape: OffPlane,
+}
+
+/// Incremental look-alike side check across frames (best-first: symmetric angles ~180° / ~90°
+/// checked first across every sampled side, bounded to [`ALIKE_PAIRS_PER_FRAME`] pairs per frame).
+pub(super) struct AlikeCheck {
+    views: Vec<AlikeView>,
+    pairs: Vec<(usize, Transform)>,
+    next: usize,
+    gate: f32,
+    max_rmse: f32,
+}
+
+impl AlikeCheck {
+    fn new(tracker: &Tracker, fence: f32) -> Self {
+        let kept: Vec<(usize, &Keyframe)> = tracker
+            .keyframes
+            .iter()
+            .enumerate()
+            .filter(|(_, k)| k.keyframe && !k.discarded)
+            .collect();
+        let spread = |n: usize| -> Vec<(usize, &Keyframe)> {
+            let count = n.min(kept.len());
+            (0..count)
+                .map(|i| kept[i * (kept.len() - 1) / (count - 1).max(1)])
+                .collect()
         };
-        let gate = self.config.gates_mm.last().copied().unwrap_or(1.);
-        let max_rmse = (fence * ALIKE_RESIDUAL).min(self.config.max_rmse_mm);
-        let older = self.older_views();
-        let apart = |a: &Transform, b: &Transform| a.rotation.angle_between(b.rotation).to_degrees() > SIDES_APART_DEG;
-        let shown: Vec<_> = spread(ALIKE_VIEWS.0)
-            .map(|a| {
-                let points: Vec<(Vec3, Vec3)> = a.registration.iter().map(PackedPoint::unpack).collect();
-                (a, sampled(&points), off_plane(&points, 2. * gate, 3. * fence))
+        let gate = tracker.config.gates_mm.last().copied().unwrap_or(1.);
+        let max_rmse = (fence * ALIKE_RESIDUAL).min(tracker.config.max_rmse_mm);
+        let apart = |a: &Transform, b: &Transform| {
+            a.rotation.angle_between(b.rotation).to_degrees() > SIDES_APART_DEG
+        };
+        let views: Vec<AlikeView> = {
+            // The off-plane shape of each sampled view is independent: prepare them in parallel so
+            // the first locating frame does not stall on the construction (2026-12-26).
+            use rayon::prelude::*;
+            let prepared: Vec<AlikeView> = spread(ALIKE_VIEWS.0)
+                .into_par_iter()
+                .map(|(idx, a)| {
+                    let raw: Vec<(Vec3, Vec3)> = a.registration.iter().map(PackedPoint::unpack).collect();
+                    let shape = off_plane(&raw, 2. * gate, 3. * fence);
+                    let points = sampled(&raw);
+                    AlikeView { keyframe_idx: idx, pose: a.pose, points, shape }
+                })
+                .collect();
+            prepared
+        };
+        let b_views: Vec<&Keyframe> = spread(ALIKE_VIEWS.1).into_iter().map(|(_, b)| b).collect();
+        // Per `a` view, rank `b` starts closest to 180° / 90° first (2-fold / 4-fold symmetry),
+        // then interleave round-robin across `a` views so symmetric parts trigger on batch 1.
+        let mut per_a: Vec<Vec<(f32, usize, Transform)>> = views
+            .iter()
+            .enumerate()
+            .map(|(ai, a)| {
+                let a_centroid = tracker.keyframes[a.keyframe_idx].centroid;
+                let mut list: Vec<_> = b_views
+                    .iter()
+                    .filter(|b| apart(&a.pose, &b.pose))
+                    .map(|b| {
+                        let deg = a.pose.rotation.angle_between(b.pose.rotation).to_degrees();
+                        let prio = (deg - 180.).abs().min((deg - 90.).abs());
+                        let rotation = b.pose.rotation;
+                        let translation = b.pose.transform_point3(b.centroid) - rotation * a_centroid;
+                        (prio, ai, Transform { rotation, translation, scale: Vec3::ONE })
+                    })
+                    .collect();
+                list.sort_by(|x, y| x.0.total_cmp(&y.0));
+                list
             })
             .collect();
-        let pairs: Vec<_> = shown
+        let max_len = per_a.iter().map(Vec::len).max().unwrap_or(0);
+        let mut pairs = Vec::with_capacity(per_a.iter().map(Vec::len).sum());
+        for rank in 0..max_len {
+            for list in &mut per_a {
+                if let Some(&(_, ai, start)) = list.get(rank) {
+                    pairs.push((ai, start));
+                }
+            }
+        }
+        Self { views, pairs, next: 0, gate, max_rmse }
+    }
+
+    /// Runs the whole check now, on this frame. Loss recovery needs the verdict at once (the
+    /// synchronous check gave it on the first frame the check applied, 2cb3ff57); the locating
+    /// path advances the same check a batch a frame instead ([`Self::step`]).
+    fn finish(&mut self, tracker: &Tracker, target: &PlaneTarget) -> bool {
+        while self.next < self.pairs.len() {
+            if let Some(found) = self.step(tracker, target) {
+                return found;
+            }
+        }
+        false
+    }
+
+    fn step(&mut self, tracker: &Tracker, target: &PlaneTarget) -> Option<bool> {
+        use rayon::prelude::*;
+        let _span = scancraft_core::prof::span("slam.alike");
+        if self.next >= self.pairs.len() {
+            return Some(false);
+        }
+        let end = (self.next + ALIKE_PAIRS_PER_FRAME).min(self.pairs.len());
+        let batch = &self.pairs[self.next..end];
+        let older = tracker.older_views();
+        let gates = &tracker.config.gates_mm;
+        let iterations = tracker.config.iterations_per_gate;
+        let min_ratio = tracker.config.relocalize_min_inlier_ratio;
+        let apart = |a: &Transform, b: &Transform| {
+            a.rotation.angle_between(b.rotation).to_degrees() > SIDES_APART_DEG
+        };
+        let found = batch.par_iter().any(|&(ai, start)| {
+            tracker.count_search_fit();
+            let a = &self.views[ai];
+            // Fast pass first (no extra fine iterations on non-matching pairs); only settle
+            // pairs that come near the inlier/residual bar and explain part of the off-plane shape.
+            let mut fit = point_to_plane::align(&a.points, target, start, gates, iterations);
+            if fit.inlier_ratio < 0.8 * min_ratio
+                || fit.rmse_mm > 1.5 * self.max_rmse
+                || a.shape.share(target, &fit.pose, self.gate) < 0.5 * OFF_PLANE_SHARE
+            {
+                return false;
+            }
+            if let Some(&gate) = gates.last() {
+                fit = point_to_plane::settled(&a.points, target, fit.pose, &[gate], iterations);
+            }
+            let fits = fit.inlier_ratio >= min_ratio && fit.rmse_mm <= self.max_rmse && apart(&fit.pose, &a.pose);
+            if !fits {
+                return false;
+            }
+            let limit = tracker.return_conflict_limit(2 * STALE_POSE_MS, a.points.len(), false);
+            let view = tracker.keyframes.get(a.keyframe_idx).and_then(|k| k.view.as_ref());
+            a.shape.explained(target, &fit.pose, self.gate)
+                && seen_through(&a.points, &fit.pose, &older, 4. * self.gate) <= limit
+                && view.is_none_or(|v| tracker.hides(v, &fit.pose, 4. * self.gate) <= limit)
+        });
+        if found {
+            self.next = self.pairs.len();
+            Some(true)
+        } else {
+            self.next = end;
+            (self.next >= self.pairs.len()).then_some(false)
+        }
+    }
+}
+
+/// A stored view turned by less than this from a place, with the middle of what it shows less than
+/// that many millimetres away, shows the same surface.
+const SAME_VIEW: (f32, f32) = (6., 10.);
+/// At a place where a stored view shows the same surface, a frame may lie this much worse on the
+/// model than that view does, and this share less of it on known surface. On recorded passes the
+/// right place stays within 1.0 to 1.1 of the view, another side that looks alike lies at 1.3 to 1.5
+/// and shows 7 to 10 % more unknown surface, although both pass every other check (2026-12-26).
+const VIEW_RESIDUAL: f32 = 1.2;
+const VIEW_UNKNOWN: f32 = 0.05;
+/// Closer than the depth cameras measure (about 0.2 mm on a plane): a residual under this says
+/// nothing against a place, however well the stored view lies there.
+const VIEW_RESIDUAL_MM: f32 = 0.15;
+/// Away from every stored view there is nothing to compare with: there a frame has to stay within
+/// this share of the residual that a place may have, for this many frames in a row.
+const AWAY_RESIDUAL: f32 = 0.75;
+const AWAY_FRAMES: usize = 5;
+
+/// Whether a frame looks at a place as the pass did there ([`Tracker::looks_known`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Look {
+    /// As the stored view beside it.
+    Same,
+    /// No stored view is near, but the frame lies closely on the model.
+    Close,
+    /// Worse than the pass itself: likely another side that looks alike.
+    Worse,
+}
+
+/// Angles a confirming frame is turned by about each model axis to ask whether it would fit just
+/// as well turned (point D, 2026-12-26): a quarter or half turn shows sides that look alike.
+pub(super) const TURN_SIDES_DEG: [f32; 3] = [90., 180., 270.];
+/// Small turns: a pose the surface does not constrain (a smooth round part slides about its axis)
+/// fits just as well turned by these, a constrained one (corners, relief, a handle) does not.
+pub(super) const TURN_LOCAL_DEG: [f32; 4] = [15., 30., -15., -30.];
+/// A turned fit counts as just as good within this much inlier share of the candidate's: noise
+/// and fit error move the share a little, a feature the frame shows moves it far more.
+const TURN_SHARE_MARGIN: f32 = 0.02;
+/// Small-turn starts land less cleanly (the turn centre is the model's centroid, not the part's
+/// axis), so the local check allows a wider share margin; its real test is how far the fit stays
+/// from the candidate pose.
+const TURN_LOCAL_MARGIN: f32 = 0.10;
+
+/// A quarter/half-turned fit is judged at this multiple of the finest gate: the turn axis and
+/// centre are estimated from the model, so a turned start lands a few millimetres off the surface
+/// even on a perfectly round part, and the share must not punish that (point D, 2026-12-26).
+const TURN_GATE_SCALE: f32 = 2.0;
+/// Overriding a fired pair verdict needs clear evidence: every turned fit that stayed apart from
+/// the candidate must lose at least this much share, or the pair verdict stands (point D,
+/// 2026-12-26). A handle the frame shows costs far more; noise and a shallow relief cost less.
+pub(super) const TURN_CLEAR_MARGIN: f32 = 0.16;
+
+/// What the turned fits of one frame showed ([`Tracker::fits_turned`]).
+pub(super) struct TurnedFit {
+    /// The share of the candidate pose itself, at the judge gate.
+    pub cand: f32,
+    /// The best share of a fit that stayed apart from the candidate pose, if any.
+    pub best_apart: Option<f32>,
+    /// Whether a turned fit counts as just as good: stayed apart, passed the bars, and within the
+    /// margin of the candidate's share.
+    pub alike: bool,
+}
+
+/// The principal axes of the model through its centroid: what a confirming frame is turned about
+/// to ask whether it would fit just as well turned ([`Tracker::fits_turned`]).
+#[derive(Clone, Copy)]
+pub(super) struct TurnAxes {
+    /// (direction, turn centre) pairs: the refined symmetry axis from the surface itself, the
+    /// likely symmetry axis from the surface normals and the model's principal axes, each with
+    /// its own refined centre.
+    axes: [(Vec3, Vec3); 5],
+    len: usize,
+}
+
+fn push_axis(axes: &mut [(Vec3, Vec3); 5], len: &mut usize, d: Vec3, c: Vec3) {
+    if *len < axes.len() && !axes[..*len].iter().any(|&(e, _)| e.dot(d).abs() > 0.996) {
+        axes[*len] = (d, c);
+        *len += 1;
+    }
+}
+
+impl TurnAxes {
+    /// From a sample of the model's surfels; `None` when there are too few to say. The first axis
+    /// is the symmetry axis refined from the surface itself ([`revolution_axis`]): on a surface of
+    /// revolution the side normals stand perpendicular to it and the side points lie on one
+    /// circle about it, which holds even when a smooth round part tracked with a sliding pose
+    /// fused one side only and its position principal axes tilt. The remaining axes are the
+    /// eigenvector the surface normals stand most perpendicular to and the model's principal axes,
+    /// each with its turn centre refined from the surfels whose normals stand perpendicular to it.
+    pub(super) fn of(tracker: &Tracker) -> Option<Self> {
+        let surfels = tracker.registration_model.surfels();
+        let step = (surfels.len() / 20_000).max(1);
+        let (mut n, mut mean) = (0usize, Vec3::ZERO);
+        let mut ncov = [[0f64; 3]; 3];
+        for s in surfels.iter().step_by(step) {
+            mean += s.position;
+            n += 1;
+            let v = [s.normal.x as f64, s.normal.y as f64, s.normal.z as f64];
+            for i in 0..3 {
+                for j in 0..3 {
+                    ncov[i][j] += v[i] * v[j];
+                }
+            }
+        }
+        if n < 16 {
+            return None;
+        }
+        mean /= n as f32;
+        let mut cov = [[0f64; 3]; 3];
+        for s in surfels.iter().step_by(step) {
+            let d = s.position - mean;
+            let v = [d.x as f64, d.y as f64, d.z as f64];
+            for i in 0..3 {
+                for j in 0..3 {
+                    cov[i][j] += v[i] * v[j];
+                }
+            }
+        }
+        let (pos_axes, _) = jacobi_axes(cov);
+        let (norm_axes, norm_vals) = jacobi_axes(ncov);
+        // The symmetry axis: the direction the normals stand most perpendicular to.
+        let mut smallest = 0;
+        for i in 1..3 {
+            if norm_vals[i] < norm_vals[smallest] {
+                smallest = i;
+            }
+        }
+        let mut axes: [(Vec3, Vec3); 5] = [(Vec3::ZERO, Vec3::ZERO); 5];
+        let mut len = 0;
+        if let Some((d, c)) = revolution_axis(surfels, step, n) {
+            push_axis(&mut axes, &mut len, d, c);
+        }
+        for d in [norm_axes[smallest], pos_axes[0], pos_axes[1], pos_axes[2]] {
+            push_axis(&mut axes, &mut len, d, refine_center(surfels, step, d, mean));
+        }
+        (len > 0).then_some(Self { axes, len })
+    }
+}
+
+/// The symmetry axis of a surface of revolution, refined from the surfels themselves: the
+/// direction about which the side surfels (normals perpendicular to it) lie closest to one
+/// circle, with the circle's centre as the turn centre. Deterministic (fixed direction grid and
+/// fixed refinement steps), so a replay matches the live run.
+fn revolution_axis(surfels: &[Surfel], step: usize, sampled: usize) -> Option<(Vec3, Vec3)> {
+    // Fixed directions over the sphere (golden-angle spiral), antipodal ones tried once.
+    let mut dirs: Vec<Vec3> = Vec::with_capacity(32);
+    for i in 0..64 {
+        let y = 1.0 - 2.0 * (i as f32 + 0.5) / 64.0;
+        let r = (1.0 - y * y).sqrt();
+        let phi = i as f32 * 2.399963229728653;
+        let d = Vec3::new(phi.cos() * r, y, phi.sin() * r);
+        if !dirs.iter().any(|e| e.dot(d).abs() > 0.999) {
+            dirs.push(d);
+        }
+    }
+    let mut best: Option<(f32, Vec3, Vec3)> = None;
+    for d in dirs {
+        if let Some((rms, c)) = circle_rms(surfels, step, sampled, d) {
+            if best.as_ref().is_none_or(|(b, _, _)| rms < *b) {
+                best = Some((rms, d, c));
+            }
+        }
+    }
+    let (mut rms, mut d, mut c) = best?;
+    // Coordinate descent on the direction, fixed steps so the result is deterministic.
+    for deg in [4.0f32, 1.5, 0.5] {
+        for _ in 0..6 {
+            let a = if d.z.abs() < 0.9 { Vec3::Z } else { Vec3::X };
+            let e1 = d.cross(a).normalize();
+            let e2 = d.cross(e1).normalize();
+            let s = deg.to_radians().tan();
+            let mut moved = false;
+            for n in [e1, -e1, e2, -e2] {
+                let nd = (d + n * s).normalize();
+                if let Some((r2, c2)) = circle_rms(surfels, step, sampled, nd) {
+                    if r2 < rms - 1e-4 {
+                        rms = r2;
+                        d = nd;
+                        c = c2;
+                        moved = true;
+                    }
+                }
+            }
+            if !moved {
+                break;
+            }
+        }
+    }
+    Some((d, c))
+}
+
+/// How closely the side surfels of one direction lie on a single circle about it: the RMS radial
+/// residual of an algebraic (Kasa) circle fit to their positions projected into the plane
+/// perpendicular to `d`, and the circle's centre (a point on the axis line). `None` when too few
+/// surfels stand perpendicular to `d` or the fit is degenerate.
+fn circle_rms(surfels: &[Surfel], step: usize, sampled: usize, d: Vec3) -> Option<(f32, Vec3)> {
+    let a = if d.z.abs() < 0.9 { Vec3::Z } else { Vec3::X };
+    let e1 = d.cross(a).normalize();
+    let e2 = d.cross(e1).normalize();
+    let (mut n, mut su, mut sv, mut suu, mut suv, mut svv) = (0usize, 0f64, 0f64, 0f64, 0f64, 0f64);
+    let (mut swu, mut swv, mut sw) = (0f64, 0f64, 0f64);
+    for s in surfels.iter().step_by(step) {
+        if s.normal.dot(d).abs() > 0.3 {
+            continue;
+        }
+        let p = s.position;
+        let (u, v) = (p.dot(e1) as f64, p.dot(e2) as f64);
+        let w = u * u + v * v;
+        n += 1;
+        su += u;
+        sv += v;
+        suu += u * u;
+        suv += u * v;
+        svv += v * v;
+        swu += w * u;
+        swv += w * v;
+        sw += w;
+    }
+    // At least a tenth of the sample must stand perpendicular, or a small lucky patch would win.
+    if n < 64 || n * 10 < sampled {
+        return None;
+    }
+    // Kasa fit: minimise sum (u^2 + v^2 + D u + E v + F)^2 over D, E, F.
+    let m = [
+        [suu, suv, su],
+        [suv, svv, sv],
+        [su, sv, n as f64],
+    ];
+    let rhs = [-swu, -swv, -sw];
+    let mut a = m;
+    let mut b = rhs;
+    for col in 0..3 {
+        let mut pivot = col;
+        for row in col + 1..3 {
+            if a[row][col].abs() > a[pivot][col].abs() {
+                pivot = row;
+            }
+        }
+        if a[pivot][col].abs() < 1e-9 {
+            return None;
+        }
+        a.swap(col, pivot);
+        b.swap(col, pivot);
+        for row in col + 1..3 {
+            let f = a[row][col] / a[col][col];
+            for k in col..3 {
+                a[row][k] -= f * a[col][k];
+            }
+            b[row] -= f * b[col];
+        }
+    }
+    let mut x = [0f64; 3];
+    for col in (0..3).rev() {
+        let mut s = b[col];
+        for k in col + 1..3 {
+            s -= a[col][k] * x[k];
+        }
+        x[col] = s / a[col][col];
+    }
+    let (cu, cv) = (-x[0] / 2.0, -x[1] / 2.0);
+    let r_sq = cu * cu + cv * cv - x[2];
+    if r_sq <= 0.0 {
+        return None;
+    }
+    let r = r_sq.sqrt();
+    let mut acc = 0f64;
+    for s in surfels.iter().step_by(step) {
+        if s.normal.dot(d).abs() > 0.3 {
+            continue;
+        }
+        let p = s.position;
+        let (u, v) = (p.dot(e1) as f64 - cu, p.dot(e2) as f64 - cv);
+        let dr = (u * u + v * v).sqrt() - r;
+        acc += dr * dr;
+    }
+    let center = e1 * cu as f32 + e2 * cv as f32;
+    Some(((acc / n as f64).sqrt() as f32, center))
+}
+
+/// The turn centre for one axis: fixed-point refinement from the surfels whose normals stand
+/// perpendicular to it (on a surface of revolution they point away from the axis).
+fn refine_center(surfels: &[Surfel], step: usize, d: Vec3, mean: Vec3) -> Vec3 {
+    let mut c = mean;
+    for _ in 0..8 {
+        let (mut acc, mut m) = (Vec3::ZERO, 0usize);
+        for s in surfels.iter().step_by(step) {
+            if s.normal.dot(d).abs() > 0.3 {
+                continue;
+            }
+            let p = s.position - d * s.position.dot(d);
+            let cp = c - d * c.dot(d);
+            let rho = (p - cp).dot(s.normal);
+            acc += p - s.normal * rho;
+            m += 1;
+        }
+        if m < 8 {
+            break;
+        }
+        c = acc / m as f32 + d * mean.dot(d);
+    }
+    c
+}
+
+/// Eigenvectors of a symmetric 3x3 matrix by cyclic Jacobi rotations (fixed sweeps, so the axes
+/// are deterministic and a replay matches the live run).
+fn jacobi_axes(mut a: [[f64; 3]; 3]) -> ([Vec3; 3], [f64; 3]) {
+    let mut v = [[1f64, 0., 0.], [0., 1., 0.], [0., 0., 1.]];
+    for _ in 0..8 {
+        for (p, q) in [(0usize, 1usize), (0, 2), (1, 2)] {
+            let apq = a[p][q];
+            if apq.abs() < 1e-12 {
+                continue;
+            }
+            let theta = (a[q][q] - a[p][p]) / (2.0 * apq);
+            let sign = if theta >= 0.0 { 1.0 } else { -1.0 };
+            let t = sign / (theta.abs() + (1.0 + theta * theta).sqrt());
+            let c = 1.0 / (1.0 + t * t).sqrt();
+            let s = t * c;
+            for k in 0..3 {
+                if k != p && k != q {
+                    let (akp, akq) = (a[k][p], a[k][q]);
+                    a[k][p] = c * akp - s * akq;
+                    a[p][k] = a[k][p];
+                    a[k][q] = s * akp + c * akq;
+                    a[q][k] = a[k][q];
+                }
+            }
+            let (app, aqq) = (a[p][p], a[q][q]);
+            a[p][p] = c * c * app - 2.0 * s * c * apq + s * s * aqq;
+            a[q][q] = s * s * app + 2.0 * s * c * apq + c * c * aqq;
+            a[p][q] = 0.0;
+            a[q][p] = 0.0;
+            for k in 0..3 {
+                let (vkp, vkq) = (v[k][p], v[k][q]);
+                v[k][p] = c * vkp - s * vkq;
+                v[k][q] = s * vkp + c * vkq;
+            }
+        }
+    }
+    // The columns of `v` are the eigenvectors, the diagonal the eigenvalues.
+    (
+        [
+            Vec3::new(v[0][0] as f32, v[1][0] as f32, v[2][0] as f32),
+            Vec3::new(v[0][1] as f32, v[1][1] as f32, v[2][1] as f32),
+            Vec3::new(v[0][2] as f32, v[1][2] as f32, v[2][2] as f32),
+        ],
+        [a[0][0], a[1][1], a[2][2]],
+    )
+}
+
+impl Tracker {
+    /// Continue Pass: whether `source` looks at `pose` as the pass did there. A pass that has not
+    /// gone round the part does not know whether a side it never saw looks like one that it knows, so
+    /// passing the gates does not tell the two apart; a side that only looks alike lies visibly
+    /// worse on the model than the view that was stored there.
+    pub(super) fn looks_known(&self, source: &[(Vec3, Vec3)], target: &PlaneTarget, pose: &Transform, fence: f32) -> Look {
+        let gate = self.config.gates_mm.last().copied().unwrap_or(1.);
+        let (known, rms) = point_to_plane::residual(source, target, pose, gate);
+        let middle = pose.transform_point3(source.iter().map(|(p, _)| *p).sum::<Vec3>() / source.len().max(1) as f32);
+        let away = |k: &Keyframe| {
+            let turn = k.pose.rotation.angle_between(pose.rotation).to_degrees() / SAME_VIEW.0;
+            turn.max(k.pose.transform_point3(k.centroid).distance(middle) / SAME_VIEW.1)
+        };
+        let view = self
+            .keyframes
             .iter()
-            .flat_map(|a| spread(ALIKE_VIEWS.1).filter(move |b| apart(&a.0.pose, &b.pose)).map(move |b| (a, b)))
-            .collect();
-        pairs.par_iter().any(|((a, points, shape), b)| {
-            let rotation = b.pose.rotation;
-            let translation = b.pose.transform_point3(b.centroid) - rotation * a.centroid;
-            let start = Transform { rotation, translation, scale: Vec3::ONE };
-            let fit = point_to_plane::settled(points, target, start, &self.config.gates_mm, self.config.iterations_per_gate);
-            let fits = fit.inlier_ratio >= self.config.relocalize_min_inlier_ratio && fit.rmse_mm <= max_rmse && apart(&fit.pose, &a.pose);
-            let limit = self.return_conflict_limit(2 * STALE_POSE_MS, points.len(), false);
-            fits && shape.explained(target, &fit.pose, gate)
-                && seen_through(points, &fit.pose, &older, 4. * gate) <= limit
-                && a.view.as_ref().is_none_or(|v| self.hides(v, &fit.pose, 4. * gate) <= limit)
-        })
+            .filter(|k| k.keyframe && !k.discarded && !k.registration.is_empty())
+            .map(|k| (away(k), k))
+            .filter(|(d, _)| *d < 1.)
+            .min_by(|a, b| a.0.total_cmp(&b.0));
+        let Some((_, view)) = view else {
+            return if rms <= AWAY_RESIDUAL * fence { Look::Close } else { Look::Worse };
+        };
+        let points: Vec<(Vec3, Vec3)> = view.registration.iter().map(PackedPoint::unpack).collect();
+        let points = search_points(&points, SEARCH_FIT_POINTS);
+        let (view_known, view_rms) = point_to_plane::residual(&points, target, &view.pose, gate);
+        // The model of a short pass is little more than the view itself: what counts then is how the
+        // view fitted when it came.
+        let usual = if view_rms.is_finite() { view_rms } else { 0. }.max(if view.rmse_mm.is_finite() { view.rmse_mm } else { 0. });
+        if rms <= (VIEW_RESIDUAL * usual).max(VIEW_RESIDUAL_MM) && known >= view_known - VIEW_UNKNOWN {
+            Look::Same
+        } else {
+            Look::Worse
+        }
+    }
+
+    /// Whether `source` fits the model just as well from a start turned about a model axis as at
+    /// `pose` itself: the part looks the same from the turned side, or the surface does not
+    /// constrain the pose, so the frame cannot be placed by its shape alone (point D, 2026-12-26).
+    /// A fit runs from each turned start, so the start need not be exact and a constrained pose
+    /// slides back instead of counting. The share is judged at [`TURN_GATE_SCALE`] times the
+    /// finest gate, because the turn axis and centre are estimated from the model and a turned
+    /// start lands a few millimetres off even on a perfectly round part. `local` asks about small
+    /// turns (the pose must stay at least half the turn away); otherwise a quarter/half turn must
+    /// land more than [`SIDES_APART_DEG`] away.
+    pub(super) fn fits_turned(
+        &self,
+        source: &[(Vec3, Vec3)],
+        target: &PlaneTarget,
+        pose: &Transform,
+        axes: &TurnAxes,
+        angles: &[f32],
+        local: bool,
+    ) -> TurnedFit {
+        let margin = if local { TURN_LOCAL_MARGIN } else { TURN_SHARE_MARGIN };
+        let gates = &self.config.gates_mm;
+        let iterations = self.config.iterations_per_gate;
+        // Small turns displace a point little, so they are judged at the finest gate itself; only
+        // a quarter or half turn needs the wider gate, because the estimated axis and centre put
+        // its start a few millimetres off even on a perfectly round part.
+        let gate = gates.last().copied().unwrap_or(1.0) * if local { 1.0 } else { TURN_GATE_SCALE };
+        let cand_share = point_to_plane::agreement(source, target, pose, gate);
+        let min_share = self.config.relocalize_min_inlier_ratio.max(self.config.min_inlier_ratio);
+        let (mut best_apart, mut alike) = (None, false);
+        for &deg in angles {
+            for &(axis, center) in &axes.axes[..axes.len] {
+                let rotation = Quat::from_axis_angle(axis, deg.to_radians());
+                let start = Transform {
+                    rotation: rotation * pose.rotation,
+                    translation: rotation * (pose.translation - center) + center,
+                    scale: Vec3::ONE,
+                };
+                self.count_search_fit();
+                let fit = point_to_plane::settled(source, target, start, gates, iterations);
+                let apart = fit.pose.rotation.angle_between(pose.rotation).to_degrees();
+                let min_apart = if local { deg.abs() * 0.5 } else { SIDES_APART_DEG };
+                if apart <= min_apart {
+                    continue;
+                }
+                let share = point_to_plane::agreement(source, target, &fit.pose, gate);
+                best_apart = Some(best_apart.map_or(share, |b: f32| b.max(share)));
+                let ok = share >= min_share && fit.rmse_mm <= self.config.max_rmse_mm && share >= cand_share - margin;
+                alike |= ok;
+            }
+        }
+        TurnedFit { cand: cand_share, best_apart, alike }
+    }
+}
+
+impl Tracker {
+    /// Advances the incremental look-alike check by one bounded batch (`AlikeCheck::step`).
+    /// Returns `Some(alike)` once finished, or `None` while more batches remain for later frames.
+    pub(super) fn step_alike_with(
+        &self,
+        slot: &mut Option<AlikeCheck>,
+        target: &PlaneTarget,
+        fence: f32,
+    ) -> Option<bool> {
+        let check = slot.get_or_insert_with(|| AlikeCheck::new(self, fence));
+        let done = check.step(self, target);
+        if done.is_some() {
+            self.alike_pairs_empty.store(check.pairs.is_empty(), std::sync::atomic::Ordering::Relaxed);
+            *slot = None;
+        }
+        done
+    }
+
+    /// Advances `self.alike_check` by one bounded batch and caches the result in `self.alike` once done.
+    pub(super) fn step_alike(&mut self, target: &PlaneTarget, fence: f32) -> Option<bool> {
+        if let Some(a) = self.alike {
+            return Some(a);
+        }
+        let mut slot = self.alike_check.take();
+        let done = self.step_alike_with(&mut slot, target, fence);
+        if let Some(a) = done {
+            self.alike = Some(a);
+        } else {
+            self.alike_check = slot;
+        }
+        done
     }
 
     /// The share of the model's surface that `view`, taken from `pose`, looked through, of what it
@@ -1286,15 +1983,14 @@ impl Tracker {
             views: self.older_views(),
             max_rmse: fence.min(self.config.max_rmse_mm.max(f32::EPSILON)),
             gate,
-            alike: self.alike.unwrap_or(false),
         }
     }
 
-    /// Why Continue Pass may not take `fit`, if so.
+    /// Why Continue Pass may not take `fit`, if so. Sides that look alike are not refused here:
+    /// on the locating path the turned-frame check decides at the lock attempt, so a frame that
+    /// shows its feature can still be placed (point D, 2026-12-26); the return path only builds
+    /// these checks when the pair verdict has cleared the part.
     pub(super) fn refuses_place(&self, checks: &PlaceChecks, target: &PlaneTarget, fit: &AlignResult, conflict: f32) -> Option<&'static str> {
-        if checks.alike {
-            return Some("alike");
-        }
         let through = seen_through(&checks.sample, &fit.pose, &checks.views, 4. * checks.gate);
         let limit = self.return_conflict_limit(2 * STALE_POSE_MS, checks.sample.len(), false);
         if !checks.shape.explained(target, &fit.pose, checks.gate) {
@@ -1331,6 +2027,39 @@ pub(super) struct Place {
     pub frames: usize,
     /// Frames in a row in which it was clearly weaker than the best place, or not found.
     weak: usize,
+    /// Frames in a row in which it was the best place and the frame looked as the pass did there
+    /// ([`Tracker::looks_known`]).
+    sure: usize,
+    look: Look,
+    /// A start that owes nothing to the frames before led here as well. Asked for once: a part that
+    /// turns on leaves the stored views behind, and then none of them leads here again.
+    reached: bool,
+}
+
+impl Place {
+    /// Continue Pass may go on here.
+    pub(super) fn is_sure(&self) -> bool {
+        match self.look {
+            Look::Same => self.sure >= 2,
+            Look::Close => self.sure >= AWAY_FRAMES,
+            Look::Worse => false,
+        }
+    }
+
+    /// Notes whether an independent start led here on this frame; whether one ever did.
+    pub(super) fn note_reached(&mut self, now: bool) -> bool {
+        self.reached |= now;
+        self.reached
+    }
+
+    pub(super) fn worse(&self) -> bool {
+        self.look == Look::Worse
+    }
+
+    pub(super) fn note_look(&mut self, look: Look) {
+        self.sure = if look == Look::Worse { 0 } else { self.sure + 1 };
+        self.look = look;
+    }
 }
 
 #[derive(Default)]
@@ -1454,17 +2183,24 @@ impl Tracker {
 
     /// Whether the pass has seen the part from every side.
     fn every_side_known(&self) -> bool {
-        let Some((platter, (_, last))) = self.platter.as_ref().zip(self.last_accepted) else {
-            return false;
-        };
+        self.largest_unseen_arc_deg().is_some_and(|gap| gap <= SIDE_STEP_DEG)
+    }
+
+    /// Whether the pass has turned at least half way round (so any 2-fold or higher rotational
+    /// symmetry has matching views among the stored keyframes for [`Self::sides_alike`]).
+    fn half_turn_known(&self) -> bool {
+        self.largest_unseen_arc_deg().is_some_and(|gap| 360. - gap >= 180. - TURN_SLACK_DEG)
+    }
+
+    /// Largest angular gap (degrees) between consecutive stored views around the platter axis.
+    fn largest_unseen_arc_deg(&self) -> Option<f32> {
+        let (platter, (_, last)) = self.platter.as_ref().zip(self.last_accepted)?;
         let views = self.keyframes.iter().filter(|k| k.keyframe && !k.discarded);
         let mut sides: Vec<f32> = views.map(|k| platter.angle(&k.pose, &last)).collect();
         sides.sort_by(f32::total_cmp);
-        let Some(&first) = sides.first() else {
-            return false;
-        };
+        let &first = sides.first()?;
         sides.push(first + 360.);
-        sides.windows(2).all(|w| w[1] - w[0] <= SIDE_STEP_DEG)
+        sides.windows(2).map(|w| w[1] - w[0]).reduce(f32::max)
     }
 
     /// [`Self::same_fit`] for two frames: per 100 ms, at most twice as far.
@@ -1506,6 +2242,9 @@ impl Tracker {
                     seen: now,
                     frames: 0,
                     weak: WEAK_FRAMES,
+                    sure: 0,
+                    look: Look::Worse,
+                    reached: false,
                 },
             };
             place.last = pose;
@@ -1535,6 +2274,9 @@ impl Tracker {
     /// place: the pose and the model stay as they are until a second frame agrees and no other
     /// place is left in question.
     pub(super) fn choose_return(&mut self, search: &mut Search) -> Option<Fit> {
+        if let Some(alike) = search.alike.take() {
+            self.alike = Some(alike);
+        }
         if !search.near.is_empty() {
             self.returns.near = std::mem::take(&mut search.near);
         }
@@ -1959,6 +2701,9 @@ mod tests {
             seen: 9000,
             frames: 1,
             weak: 0,
+            sure: 0,
+            look: Look::Worse,
+            reached: false,
         }];
         t.set_frame_context(1, 9050, false);
         assert!(t.returns.pending() && t.platter.is_some());

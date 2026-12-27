@@ -1176,3 +1176,47 @@ scan, save, exact replay); plug/unplug, a moving-scanner scan and the review fin
   second. Track Again on the two recordings: 981-996 of 1 062 and 689-692 of 763 pictures, Feature and Color alike. Live
   far fewer (a third to a half), best with Feature. Not tried with the scanner. No
   change for passes that track the whole view.
+- 2026-12-26 (agent pool, branch `agent/j-20261225-235551-6543`) — **Continue Pass on a turntable: A/B/C
+  fixed, D diagnosed and left open** (`docs/reports/2026-12-26-continue-turntable.md`). A: a continued
+  session uses the pass's own platter (its region in the pass's frame, a second candidate for cutting
+  before a place is found; a really changed platter stays on its own detection; saved and replayed behave
+  like live). B: a return after the platter stopped during the loss is let through on `PlaceChecks`
+  evidence as strong as Continue Pass asks — `RETURN_TURN` not widened. C: the look-alike check works in
+  batches of 90 view pairs a frame with a fast pre-filter and finishes at once on the `recover_gap` path;
+  worst frame 882 -> 147 ms in the bound test (work bounded in fits, not ms). The two number measurements
+  before/after: wrong did not rise in any row. D not fixed: a smooth cylinder stores one keyframe
+  (point-to-plane cannot see a turn about its own axis, the pose slides), so `sides_alike` has no two
+  views far apart and never fires — the tester's 48/48 cases reproduced on the simulator; a part with a
+  handle or slot is over-refused. Fix direction (ask whether the frame fits turned about the part's axis)
+  written in open-issues 4.18. Simulator only, no scanner.
+- 2026-12-26 (later, same branch) — **Continue Pass refuses a smooth round part** (point D fixed,
+  `f137b8ae` + `0ff46a0d`, report updated). Root cause confirmed: one stored keyframe, pose span 0.0
+  degrees, so the pair check had nothing to compare. New turned-frame check at the lock attempt asks
+  whether the frame fits just as well turned about a model axis (symmetry axis from a circle fit over
+  the side surfels, then the principal axes; deterministic, replay matches live); a frame showing a
+  handle or relief fits worse turned and is still placed. Test `continue_pass_refuses_a_smooth_round_part`:
+  48/48 cylinder cases refused "alike" (all 48 locked wrong before); `continue_pass_finds_a_round_part_whose_frame_shows_its_feature`:
+  mug found at the sides showing its handle, refused at the smooth ones. Check time once per Continue:
+  157.8 ms with 201 stored views on 4 cores. Both number measurements before/after: wrong did not rise
+  and right did not fall in any row. scancraft-slam 189 passed, scancraft-pipeline all green. Open: the
+  `recover_gap` return path runs only the pair check; on the flat-end cylinder scene a wide shallow flat
+  still locks ~40 deg wrong at low noise and handle/slot are over-refused there (pre-existing,
+  byte-identical before/after). Simulator only.
+- 2026-12-26 (agent pool, branch `agent/j-20261226-134827-87b6`) — **The independent review's seven Continue Pass
+  points, measured and answered** (report `docs/reports/2026-12-26-continue-turntable.md` section F; the review's
+  measuring programs wired in as `continue_probes.rs`, point 0). Point 1 HIGH fixed (`2bd00012`): the turned-frame
+  check runs whenever the stored-view pair list is empty — probe_round "platter off 25" arc 180: 26 of 32 wrong ->
+  0 (all refused), new test fails on the base. Measured cost, written down in open-issues 4.18: on the platter
+  scenes of `continue_pass_on_a_platter_in_numbers` the widened check refuses right places at known sides (three
+  things 28 -> 19 right, uneven 19 -> 11, box 8 -> 0, wrong already 0 there) because a turned fit keeps its
+  point-to-plane share on a flat platter; a visibility-gate follow-up was measured inert and reverted. probe_fuzz
+  identical row by row; probe_continue wrong 700 -> 606 for right 512 -> 501. Point 2 measured, left as is (every
+  probe_noise row identical on base, head and `c5a550b2`, where `looks_known` does not exist; the refusals come
+  from the older residual fence). Point 3 fixed (`c7a47e5b`, shared `spread_views`/`locate_sweep_frames_for`),
+  point 4 fixed (`271a79bd`, turned verdict re-asked after 5 frames), point 5 fixed (`d92a1147`, three tests each
+  seen failing with its rule off). Point 6 measured, not changed: the late-loss crop widening (`volume_drift_mm`
+  vs `step_drift_mm`) is identical in every metric on all 30 turntable-motion benchmark cases incl. the ten with
+  losses of 77-170 frames, and in the pipeline loss tests (the old line fails
+  `a_platter_stopped_during_an_unpaused_loss_recovers`, the new line passes it — better in that one place,
+  worse nowhere). Point 7 written down (open-issues 4.18). Slam suite 196 passed, 9 ignored; pipeline 194
+  passed, 24 ignored; app Continue tests 26 passed, 1 ignored. Simulator only, no scanner.

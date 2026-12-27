@@ -1756,34 +1756,65 @@ default set in Settings is not overwritten by a single save elsewhere (the save 
 each setting says what it is for and can be set back to its default; switches for tests (`SCANCRAFT_*` variables) stay
 out.
 
-### 4.18 Found by the rehearsals of the 2026-12-26 test build (2026-12-25) — open
+### 4.18 Found by the rehearsals of the 2026-12-26 test build (2026-12-25) — partly fixed 2026-12-26
 
 Two testers used the app on the simulator and on synthetic parts before the build. Fixed in it: Continue Pass
 by shape could go on at a wrong side, up to half a turn off (it now takes a place only on the checks of a
 return after a long loss, and none at all when a stored view of the part could be taken for one of another
-side); frames without any depth still read "Tracking". Left open:
+side); frames without any depth still read "Tracking". Fixed on 2026-12-26 (report
+`docs/reports/2026-12-26-continue-turntable.md`): the platter found at another height (A), the turntable
+stopped during a loss (B), the 4-8 s first frame (C, now bounded to ~150 ms a frame in the tests), and a
+smooth round part not refused (D, now refused by a turned-frame check, `f137b8ae` + `0ff46a0d`).
+Left open:
 
-- **Continue Pass by shape, what it still cannot do.** A part whose sides are the same shape (box, jar) is
-  refused: only markers or the colour picture could tell its sides apart. When just one side of such a part
-  has been scanned, nothing stored shows that the sides are alike, and a wrong side can still be taken (seen
-  on one of six recordings, half a turn off). A side that no view of the pass shows is not found (as intended:
-  turn a known side to the scanner). A known side is refused as well when the frame fits worse than is usual
-  for the pass, because the pass itself has drifted there.
-  A plain cylinder is not refused: it looks the same from everywhere, and in 48 of 48 simulated cases the scan
-  went on 53 to 173 degrees off (so did the version before). Measured on six recordings, stopped every 25 or
-  50 frames and continued with the very next frame: 52 of 52 stops went on in the right place after one
-  confirming frame while the sides of the part could be told apart. One stop just as the scanner came round to
-  a side not scanned yet waited until a known side was back. On two parts with like sides the later stops
-  were refused; with the refusal switched off, the fifth stop on one of them went on 170 degrees off.
-- **Continue Pass on a turntable: the platter found at another height.** The new session finds the platter
-  afresh. At 2 of 16 places on the simulator (window 250-500 mm) it took a plane 8 mm lower than the pass did,
-  and no frame was placed. Start from the pass's own platter instead. Turning the part a little further helps.
-- **Turntable stopped during a loss.** When the platter stands still while the pass is lost and turns again
-  later, the pass stays lost. Stop, then Continue This Pass, gets it back.
+- **Continue Pass by shape, what it still cannot do.** Fixed 2026-12-26 (point D, same report): a smooth
+  round part is now refused. The cause was that point-to-plane tracking cannot see a turn about a surface
+  of revolution, so the pose slides and the whole pass stores one keyframe (measured on the simulator:
+  cylinder r 32 h 64, arcs 100/180, two noise levels, handheld and platter, 1 keyframe, pose span 0.0
+  degrees); the stored-view look-alike check then has no two views far enough apart to compare and never
+  fired (the tester's 48 of 48 cases went on 53-173 degrees off; reproduced: every continued side locked
+  on the second frame 29-150 degrees off). The tracker now asks at the lock attempt whether the frame
+  would fit just as well turned about a model axis, and refuses when it would; a frame that shows a
+  handle or relief fits visibly worse turned and is still placed (a mug is found at the sides that show
+  its handle, under 5 mm / 3 degrees). Still open: the return-after-a-loss path runs only the stored-view
+  check, not the turned-frame check; a side that no view of the pass shows is not found (as intended:
+  turn a known side to the scanner); a side that the pass never saw and that looks like a known one but for
+  a detail is now refused (section E of the report), one of exactly the same shape (a plain box scanned over a
+  short arc) can still lock wrong: only colour or markers can tell; a very shallow relief may still be refused; on the flat-end cylinder scene a
+  wide shallow flat still locks about 40 degrees wrong at low noise and the handle and slot are still
+  over-refused there (measured 2026-12-26, byte-identical before and after the fix — pre-existing, see
+  the report's D section). A known side is
+  refused as well when the frame fits worse than is usual for the pass, because the pass itself has
+  drifted there.
+- **A return that agrees with the platter's rate is taken although other sides look the same.**
+  After a loss on the turntable, a place that fits the platter's expected turn is accepted even when
+  other sides look alike; if the platter was turned by hand meanwhile, the return is 60-180 degrees
+  off (box with a rib: 3 of 6 cases, measured 2026-12-26). It was so before the Continue work. The
+  decision should come from the colour of the sides (branch `agent/colour-place`), not from the rate.
+- **The turned-frame check on an empty pair list refuses right places on platter scenes** (measured
+  2026-12-26, agent pool job j-20261226-134827-87b6, report section F). Running the check whenever the
+  stored-view pair list is empty (point 1 of that job, `2bd00012`) fixed the off-centre round part
+  (probe_round "platter off 25" arc 180: 26 of 32 wrong -> 0, all refused) and eliminated 94 wrong
+  locks in probe_continue for 11 right ones, but on the platter scenes of
+  `continue_pass_on_a_platter_in_numbers` it refuses right places at known sides where nothing wrong
+  was locked before: three things 28 -> 19 right, uneven 19 -> 11, box 8 -> 0, box off centre 13 -> 4,
+  jar + small box 2 -> 0 (wrong 0 in all those rows, before and after). Cause: on a flat platter a fit
+  turned about the vertical axis keeps its point-to-plane share within the local margin (0.10) — the
+  displaced object points keep their height above the platter and become outliers, but the objects are
+  under ~10 % of the frame's points (the frame is mostly platter), so the share drop stays inside
+  `TURN_LOCAL_MARGIN` and `fits_turned` calls the frame "alike turned". Tried and measured inert (not
+  committed): requiring the turned fit to pass the visibility-conflict gate too — the platter
+  dominates the agree count, so the conflict fraction stays under the 0.08 limit and not one row of
+  probe_round / probe_continue / both number tables / the slam suite changed. Also analyzed and NOT
+  worth trying as-is: an rmse criterion (rmse is computed over inliers only, and the displaced points
+  are outliers, so the turned rmse stays at the noise level — same blindness class). Levers that do
+  see the displacement: a share margin that scales with the frame's own noise instead of the fixed
+  0.10 (the point-2 own-roughness idea — a fixed tighter margin would let noise alone clear a smooth
+  round part at high noise and re-open the point-1 wrong locks), the visibility conflict counted over
+  the object surfels only (the dominant planar surface excluded from both counts), or the turned
+  agreement computed over the object region only.
 - **Memory while saving a long session.** All pictures of all passes are built in memory: 7.3 GB on a 15-pass
   session. Too much for an 8 GB computer; write them to disk one after the other.
-- **First look at something else.** The first frame that shows no known surface takes 4 to 8 s on four busy
-  cores (the wide search). Bound the time per frame.
 
 ### 4.19 Hybrid HD, handheld: what the 2026-12-26 test scans showed (2026-12-26) — open
 

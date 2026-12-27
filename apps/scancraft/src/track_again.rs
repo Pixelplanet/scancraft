@@ -868,6 +868,8 @@ pub struct TrackResult {
     /// The motion the run ended with, and whether it found the turntable itself (Auto).
     pub motion: Option<TurntableMode>,
     pub found_turntable: bool,
+    /// Turntable capture: the capture volume in the pass's own frame, once anchored.
+    pub turntable_region: Option<scancraft_pipeline::TurntableRegion>,
     /// Capture sessions of the recording.
     pub sessions: u32,
     /// Why the old pass cannot be replaced by this (empty: it can).
@@ -910,6 +912,7 @@ impl TrackResult {
         PassMeta {
             scan_config: config,
             track_basis,
+            turntable_region: if self.motion.unwrap_or(old.scan_config.turntable_mode).is_turntable() { self.turntable_region } else { None },
             marker_map,
             dense_marker_fusion: fresh.dense_marker_fusion,
             one_layer_fusion: fresh.one_layer_fusion,
@@ -1165,6 +1168,7 @@ pub fn run(input: RunInput, progress: &Progress) -> Result<TrackResult, String> 
         recordings,
         motion: r.motion,
         found_turntable: !r.auto_switched.is_empty(),
+        turntable_region: r.turntable_region,
         keep_only,
         rows: r.rows,
         #[cfg(test)]
