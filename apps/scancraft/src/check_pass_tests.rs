@@ -390,6 +390,34 @@ fn check_repairs_a_turned_group_and_undo_and_redo_are_bit_for_bit() {
     assert!(pass(&app, id).meta.pass_checked.is_some());
 }
 
+/// A Hybrid HD pass is fused into one layer; the surface the check builds follows the same rules,
+/// and the frames keep what was filled in on dark paint (stored with half a normal).
+#[test]
+fn a_checked_pass_keeps_its_one_layer_fusion() {
+    let dir = temp_dir("check-one-layer");
+    let (mut app, _, id) = pass_app(&dir, false);
+    {
+        let p = app.passes.iter_mut().find(|p| p.id == id).unwrap();
+        p.meta.scan_config.light = scancraft_driver::LightSource::HybridHd;
+        p.meta.one_layer_fusion = true;
+    }
+    let half = |d: &KeyframeData| d.points.iter().filter(|(_, n)| n.iter().map(|v| (*v as i32).pow(2)).sum::<i32>() < 80 * 80).count();
+    rework_frames(&mut app, id, &|d| {
+        for (_, n) in d.points.iter_mut().step_by(10) {
+            *n = n.map(|v| v / 2);
+        }
+    });
+    let filled: Vec<usize> = keyframe_data(&app, id).iter().map(half).collect();
+    assert!(filled.iter().all(|n| *n > 0), "{filled:?}");
+    turn_frames(&mut app, id, filled.len() * 2 / 3..filled.len(), 6.0, false);
+    run_check(&mut app, id);
+    assert!(proposal(&app).outcome.changed(), "{}", proposal(&app).outcome.report.summary());
+    app.use_check_result();
+    assert_eq!(keyframe_data(&app, id).iter().map(half).collect::<Vec<_>>(), filled);
+    assert!(pass(&app, id).tracker.lock().unwrap().config().noise.surface.merge_by_column);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn checked_pass_survives_save_reopen_bundle_continue_and_track_again() {
     let dir = temp_dir("check-reopen");
