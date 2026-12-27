@@ -1521,3 +1521,93 @@
         assert!(save_folder_entries(&root).is_empty(), "nothing is left over: {:?}", save_folder_entries(&root));
         let _ = fs::remove_dir_all(&root);
     }
+
+    // Run 6, third review, point 2: the put-back's early "leave the place alone" fired even when
+    // this save had already moved the old file into old/ — between its two renames the place is
+    // this save's to restore or to report, not a bystander's.
+
+    /// Point 2, first case: another program writes the place between the two renames and the
+    /// second rename then fails. The staged copy is still there, so the unfixed code left the
+    /// place alone and reported success — and the old content in old/ was deleted with the
+    /// folder. The put-back must report the place as changed (record and old copy stay).
+    #[test]
+    fn r6_goback_reports_a_place_written_between_the_two_renames_as_changed() {
+        let root = temp("r6-goback-between-renames");
+        write_files(&root, &old_files());
+        let dir = crashed_save(&root);
+        let record = match read_commit(&dir) {
+            RecordState::Valid(r) => r,
+            _ => panic!("no valid record"),
+        };
+        // The swap's first rename for the keyframes: the old file into old/.
+        let oldcopy = dir.join(OLD_AREA).join("pass-1/keyframes.bin");
+        fs::create_dir_all(oldcopy.parent().unwrap()).unwrap();
+        fs::rename(root.join("pass-1/keyframes.bin"), &oldcopy).unwrap();
+        // Another program writes the place; the second rename then fails and the put-back runs.
+        fs::write(root.join("pass-1/keyframes.bin"), b"foreign keys!").unwrap();
+        let f = record.files.iter().find(|f| f.path == "pass-1/keyframes.bin").expect("the keyframes entry");
+        let result = goback_one(&root, &dir, f);
+        assert!(
+            matches!(result, Err(Stop::Changed { .. })),
+            "a place written between the two renames is reported as changed, not left alone"
+        );
+        assert_eq!(
+            fs::read(root.join("pass-1/keyframes.bin")).unwrap(),
+            b"foreign keys!",
+            "the foreign bytes are untouched"
+        );
+        assert!(oldcopy.exists(), "the old copy stays with the record");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Point 2, second case: another program deletes a file this save never swapped (no old copy
+    /// in old/, the staged copy still there). The put-back must say nothing about it — on the
+    /// unfixed code it reported the put-back as failed, kept the record, and the next open
+    /// published the save that was reported failed.
+    #[test]
+    fn r6_goback_says_nothing_about_a_deleted_place_of_a_never_swapped_file() {
+        let root = temp("r6-goback-foreign-delete");
+        write_files(&root, &old_files());
+        let dir = crashed_save(&root);
+        let record = match read_commit(&dir) {
+            RecordState::Valid(r) => r,
+            _ => panic!("no valid record"),
+        };
+        fs::remove_file(root.join("pass-1/views.bin")).unwrap();
+        let f = record.files.iter().find(|f| f.path == "pass-1/views.bin").expect("the views entry");
+        let result = goback_one(&root, &dir, f);
+        assert!(result.is_ok(), "a deleted place of a never-swapped file says nothing");
+        assert!(dir.join("pass-1/views.bin").exists(), "the staged file stays");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Run 6, third review, point 3: when the set-aside itself fails, its sentence is carried
+    /// both as the refusal and as a notice — save_set must not add a notice the error already
+    /// contains. On the unfixed code the same sentence appeared twice in the library error (and
+    /// three times in the app, which wraps it once more). Unix only: the obstacle is a project
+    /// folder without write permission, so the set-aside rename fails.
+    #[cfg(unix)]
+    #[test]
+    fn r6_a_settle_sentence_is_not_repeated_in_the_error_that_already_carries_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = temp("r6-notice-not-repeated");
+        write_files(&root, &old_files());
+        // An interrupted save that can neither be finished nor put back (a staged file lost, its
+        // place written by somebody else), so the settle must set the folder aside.
+        let dir = crashed_save(&root);
+        fs::remove_file(dir.join("pass-1/views.bin")).unwrap();
+        fs::write(root.join("pass-1/views.bin"), b"foreign views!").unwrap();
+        // The set-aside cannot run: the project folder is read-only. Its sentence is then both
+        // the refusal and a notice.
+        let mut perms = fs::metadata(&root).unwrap().permissions();
+        perms.set_mode(0o555);
+        fs::set_permissions(&root, perms).unwrap();
+        let result = save_new(&root);
+        let mut perms = fs::metadata(&root).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&root, perms).unwrap();
+        let err = result.expect_err("the save refuses while the record cannot be set aside");
+        let count = err.matches("may hold files of two saves").count();
+        assert_eq!(count, 1, "the sentence appears exactly once, not once per layer: {err}");
+        let _ = fs::remove_dir_all(&root);
+    }

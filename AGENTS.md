@@ -1329,6 +1329,7 @@ driver 71 + revopoint 213, app 1013 passed, Windows cross-check exit 0. No Windo
   5.2–6.5 s over existing). Also: the "only after a crash" texts corrected, an unused `mut self`
   removed, and the `staged_gone &&` condition given its switch-off test. Commits `41685f2b`,
   `90605245`, `8f6d01b5`, `72cee927`, `10194b7e`, `db9052c7`. No Windows run, no scanner.
+<<<<<<< ours
 - 2026-12-23 (agent pool, branch `agent/j-20261222-212535-cbdf`, simulator only) — **Check and refine a finished
   Feature or Color pass** (`docs/reports/2026-12-23-pass-refine-dense.md`): new crate `scancraft-refine`, not used by the
   app yet. Stored frames are registered to each other directly; groups that contradict the rest are set aside, drift is
@@ -1434,3 +1435,16 @@ driver 71 + revopoint 213, app 1013 passed, Windows cross-check exit 0. No Windo
   the mutated build for later runs — one suite run was invalidated this way and re-run clean
   after touching the sources.
 - 2026-12-27 (agent pool, branch `agent/j-20261227-033629-00d6`) — **Colour features found ahead while frames wait for the AI mask** (`docs/reports/2026-12-27-color-ahead.md`): Hybrid HD + Color with the live AI mask on finds the picture-only part of a frame's colour observation (greyscale, corners, descriptors) on the frame pool while the frame waits for the AI, instead of on the scan worker's thread — the same "prepared" way as Hybrid HD's stereo. Prepared features carry the detector settings they were found with and are used only when those match the settings the frame needs, so every pose is bit-for-bit the in-place one; three A/B tests (color unit, pipeline pool vs sequential with and without mask, app simulator pass with waiting frames) compare both ways. Pool window 8 ≤ the 20 frames that may wait; a dropped frame leaves nothing behind; stop waits at most one picture. Replay and Track Again unchanged (option off, no pool). Simulator: the in-place search 2.14 → 0.04 ms/picture on the worker (50 of 51 pictures covered), worker iteration 34.5 → 27.5 ms. KnownPrint measured (0.02 + 0.13 ms/picture) and left alone. No scanner used.
+=======
+- 2026-12-27 (agent pool, branch `agent/j-20261226-113236-2cf8`, run 6) — **The third review's
+  three error-path points fixed** (report `docs/reports/2026-12-26-save-memory.md`, section "Third
+  review"): errors after a settle carry its warning (bundle arm's `work.save`/`save_as`, Add
+  Project's read); the put-back leaves a place alone only while `old/` holds no copy of it (a
+  foreign write between the two renames is now reported as changed, a foreign deletion of a
+  never-swapped file says nothing); a settle sentence is no longer repeated per layer (it appeared
+  three times in one message when the set-aside itself failed). Each fix has a test seen failing
+  first — the app test reproduced the review's exact triple pre-fix. Also the finding-E wording
+  corrected (no put-back runs on a successful swap). Commits `855fcb23`, `38d59063`. io 146
+  passed, app save_recovery 28 + save_memory 4 passed, Windows cross-check exit 0. No Windows run,
+  no scanner.
+>>>>>>> theirs
