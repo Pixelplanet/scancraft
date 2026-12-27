@@ -19,7 +19,9 @@ use std::f32::consts::TAU;
 /// POP 4 by the movement itself (`docs/reports/2026-12-27-hybrid-time-gap.md`).
 pub const GAP_MS: f32 = 30.0;
 /// A picture this much later says nothing about how the scanner moves now.
-const LONGEST_STEP_MS: u64 = 150;
+const LONGEST_STEP_MS: u64 = 300;
+/// The fringes are 10 to 15 px wide; a longer period comes from a picture with few of them.
+const LONGEST_PERIOD_PX: f32 = 15.0;
 /// The phase is looked for this far to either side of where it is expected, px.
 pub(crate) const PHASE_REACH_PX: f32 = 1.5;
 
@@ -156,20 +158,40 @@ impl Movement {
         }).collect()
     }
 
-    /// Empties `maps` where the disagreement may be a whole fringe period away from the measured one:
-    /// where it does not fit the way the surface moved since the picture `before` (and how many ms ago
-    /// that was), or, with nothing to go by, where it is more than the phase search allows for anyway.
-    /// Judged tile by tile, so an object that moves before a still wall stands for itself. Returns
-    /// whether anything was emptied.
-    pub fn drop_doubtful(&self, before: Option<(&Self, u64)>, maps: &mut [&mut DepthMap]) -> bool {
-        let before = before.filter(|(b, ms)| (1..=LONGEST_STEP_MS).contains(ms) && (b.width, b.height) == (self.width, self.height));
-        let misfit = before.map_or_else(|| vec![f32::NAN; self.measured.len()], |(b, ms)| self.misfit(b, ms));
-        let mut kept = self.measured.clone();
-        for (m, off) in kept.iter_mut().zip(misfit).filter(|(m, _)| m.is_finite()) {
-            let fits = if off.is_nan() { m.abs() <= PHASE_REACH_PX } else { off.abs() <= self.period / 4.0 };
-            if !fits {
-                *m = f32::INFINITY;
+    /// Which tiles' disagreement can be trusted not to be a whole fringe period away from the measured
+    /// one, given the picture `before` (and how many ms ago that was). A tile counts when it fits the way its
+    /// surface moved since then. One that cannot tell, or nearly fits, counts when it agrees with
+    /// a trusted neighbour; one that contradicts its own movement never does. With nothing to go by,
+    /// only what the phase search would find anyway counts.
+    fn trusted(&self, before: Option<(&Self, u64)>) -> Vec<bool> {
+        let alone = |m: f32| m.abs() <= PHASE_REACH_PX;
+        let Some((before, ms)) = before.filter(|(b, ms)| (1..=LONGEST_STEP_MS).contains(ms) && (b.width, b.height) == (self.width, self.height)) else {
+            return self.measured.iter().map(|m| alone(*m)).collect();
+        };
+        let period = self.period.min(LONGEST_PERIOD_PX);
+        let misfit = self.misfit(before, ms);
+        let mut trusted: Vec<bool> = self.measured.iter().zip(&misfit).map(|(m, off)| if off.is_nan() { alone(*m) } else { off.abs() <= period / 4.0 }).collect();
+        let (cols, rows) = (tiles(self.width), tiles(self.height));
+        loop {
+            let more: Vec<usize> = (0..trusted.len())
+                .filter(|&t| !trusted[t] && self.measured[t].is_finite() && !(misfit[t].abs() > period / 2.0))
+                .filter(|&t| around(t, cols, rows).any(|n| trusted[n] && (self.measured[n] - self.measured[t]).abs() <= period / 4.0))
+                .collect();
+            if more.is_empty() {
+                return trusted;
             }
+            more.into_iter().for_each(|t| trusted[t] = true);
+        }
+    }
+
+    /// Empties `maps` where the disagreement may be a whole fringe period away from the measured one,
+    /// judged tile by tile, so an object that moves before a still wall stands for itself. `before` is
+    /// the picture before and how many ms ago it was. Returns whether anything was emptied.
+    pub fn drop_doubtful(&self, before: Option<(&Self, u64)>, maps: &mut [&mut DepthMap]) -> bool {
+        let trusted = self.trusted(before);
+        let mut kept = self.measured.clone();
+        for (m, _) in kept.iter_mut().zip(trusted).filter(|(m, trusted)| m.is_finite() && !trusted) {
+            *m = f32::INFINITY;
         }
         if !kept.iter().any(|m| m.is_infinite()) {
             return false;
@@ -187,6 +209,12 @@ impl Movement {
     }
 }
 
+/// A tile and the up to eight around it.
+fn around(t: usize, cols: usize, rows: usize) -> impl Iterator<Item = usize> {
+    let (x, y) = (t % cols, t / cols);
+    (y.saturating_sub(1)..(y + 2).min(rows)).flat_map(move |y| (x.saturating_sub(1)..(x + 2).min(cols)).map(move |x| y * cols + x))
+}
+
 /// Gives every tile without a value (NaN) the mean of its neighbours that have one, from the measured
 /// tiles outwards.
 fn fill(measured: &[f32], cols: usize, rows: usize) -> Vec<f32> {
@@ -194,13 +222,44 @@ fn fill(measured: &[f32], cols: usize, rows: usize) -> Vec<f32> {
     while v.iter().any(|v| v.is_nan()) {
         let known = v.clone();
         for t in (0..v.len()).filter(|&t| known[t].is_nan()) {
-            let (x, y) = (t % cols, t / cols);
-            let near = (y.saturating_sub(1)..(y + 2).min(rows)).flat_map(|y| (x.saturating_sub(1)..(x + 2).min(cols)).map(move |x| y * cols + x));
-            let (sum, n) = near.map(|i| known[i]).filter(|v| !v.is_nan()).fold((0.0, 0), |(s, n), v| (s + v, n + 1));
+            let (sum, n) = around(t, cols, rows).map(|i| known[i]).filter(|v| !v.is_nan()).fold((0.0, 0), |(s, n), v| (s + v, n + 1));
             if n > 0 {
                 v[t] = sum / n as f32;
             }
         }
     }
     v
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_tile_that_cannot_tell_goes_by_its_neighbours_and_a_contradicted_one_never() {
+        // Five tiles in a row, 47 ms after the picture before. Per tile: its reading, and the reading that
+        // its own surface's movement lets expect (`None`: no dots there in the picture before).
+        let cases = [
+            (2.0, Some(2.0), true),
+            (2.2, None, true),
+            (2.5, Some(-2.0), true),
+            // A whole period (13 px) off, although it looks like its neighbours.
+            (2.4, Some(15.4), false),
+            (-4.0, None, false),
+        ];
+        let picture = |speckle: &dyn Fn(usize) -> f32| Movement {
+            width: TILE * cases.len(),
+            height: TILE,
+            measured: cases.iter().map(|c| c.0).collect(),
+            filled: cases.iter().map(|c| c.0).collect(),
+            period: 13.0,
+            speckle: (0..(TILE / KEPT).pow(2) * cases.len()).map(|i| speckle(i / (TILE / KEPT) % cases.len())).collect(),
+        };
+        let now = picture(&|_| 100.0);
+        let before = picture(&|t| cases[t].1.map_or(f32::NAN, |px: f32| 100.0 + px * 47.0 / GAP_MS));
+        assert_eq!(now.trusted(Some((&before, 47))), cases.map(|c| c.2));
+        // Without a picture before, or with one from long ago, only what needs no shift counts.
+        assert_eq!(now.trusted(None), [false; 5]);
+        assert_eq!(now.trusted(Some((&before, 1000))), [false; 5]);
+    }
 }

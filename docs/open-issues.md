@@ -1942,7 +1942,7 @@ Open: Color is worse than shape alone where the colour pictures are dark; the ti
 The fringe images are taken about 30 ms before the dots. A moving scanner shifts them against each other by up to 6 px, and
 the matcher looked only 1.5 px around the dots' match, so whole pictures lost their depth. Now the shift is measured
 per picture (`crates/scancraft-hybrid/src/movement.rs`, `docs/reports/2026-12-27-hybrid-time-gap.md`). Four handheld
-passes: 390 lost pictures -> 140, about 14 % more points. New passes record the rule; older ones replay as they ran, and
+passes: 390 lost pictures -> 164, about 12 % more points. New passes record the rule; older ones replay as they ran, and
 Track Again uses it.
 
 Open: the colour picture's own time against the fringes.

@@ -36,7 +36,9 @@ movement stood out.
 - The phase repeats every 10 to 15 px, so a fast movement could be read a whole period wrong. The change of the dots since the
   picture before says which reading is right, **tile by tile**: where the two differ by more than a quarter of a period, that part
   of the picture gives no depth (nor does what its neighbours filled in from it). So an object that moves before a still wall
-  is judged by itself. Without a picture in the last 150 ms only what the search finds without any shift counts (1.5 px).
+  is judged by itself. A tile that cannot tell (no dots there in the picture before) or nearly fits counts when it agrees
+  with a trusted neighbour; one that is more than half a period off never does. Without a picture in the last 300 ms only
+  what the search finds without any shift counts (1.5 px).
 
 A new pass runs with the rule and records it (`hybrid_movement` in its capture settings). A pass from before it replays
 as it ran. Track Again uses the rule on any pass.
@@ -47,10 +49,10 @@ Replayed twice with everything else the same. The recordings are private.
 
 | Pass | Pictures | Lost before | Lost now | Points |
 |---|---|---|---|---|
-| handheld, Color 1 | 1267 | 55 | 12 | 1.88 -> 2.18 M |
-| handheld, Color 2 | 2012 | 133 | 30 | 1.69 -> 1.87 M |
-| handheld, Feature 1 | 1475 | 139 | 70 | 1.49 -> 1.76 M |
-| handheld, Feature 2 | 1073 | 63 | 28 | 1.57 -> 1.72 M |
+| handheld, Color 1 | 1267 | 55 | 9 | 1.88 -> 2.16 M |
+| handheld, Color 2 | 2012 | 133 | 36 | 1.69 -> 1.88 M |
+| handheld, Feature 1 | 1475 | 139 | 86 | 1.49 -> 1.74 M |
+| handheld, Feature 2 | 1073 | 63 | 33 | 1.57 -> 1.67 M |
 
 - Most of the remaining losses are pictures with the object out of view, too far away or too near.
 - **The added depth is as good as the rest.** Two neighbouring pictures were compared along the line of sight: half of the pixels
