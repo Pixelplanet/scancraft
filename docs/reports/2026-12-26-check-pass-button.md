@@ -295,8 +295,9 @@ each. The new tests live in `apps/scancraft/src/check_pass_fix_tests.rs` unless 
   card has not been clicked through in a Windows window.
 - The memory measurement counts copies of the stored frames with a test-only allocator, not
   absolute RSS; the reviewer's 7.7 GB case was not reproduced as such.
-- Per-commit compile state of the round-2 commits was not checked one by one; the final tree is
-  verified.
+- Per-commit compile state: all eleven round-2 commits (`19e199de`..`f2cfce8c`) pass
+  `cargo check -p scancraft --tests` individually (exit 0 each); the final tree is verified as
+  above.
 
 ## Tests
 
