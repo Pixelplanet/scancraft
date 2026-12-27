@@ -118,16 +118,25 @@ pub fn settings_window(app: &mut ScanCraftApp, ctx: &egui::Context) {
 }
 
 /// One setting: its name with the Reset at the right (shown only while it differs from its
-/// default), the control, and a short line saying what it is for.
+/// default, disabled with the reason while a run it would disturb is going on), the control,
+/// and a short line saying what it is for.
 fn setting_block(app: &mut ScanCraftApp, ui: &mut egui::Ui, key: SettingKey, note: &str, control: impl FnOnce(&mut ScanCraftApp, &mut egui::Ui)) {
     let t = Tokens::get();
     let differs = !key.is_default(app);
+    let blocked = app.setting_blocked(key);
     let mut reset_clicked = false;
     ui.horizontal(|ui| {
         ui.label(egui::RichText::new(key.label()).strong().color(t.text));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if differs && kit::button(ui, "Reset", Button::Normal, true).on_hover_text("Back to the default").clicked() {
-                reset_clicked = true;
+            if differs {
+                let r = kit::button(ui, "Reset", Button::Normal, blocked.is_none()).on_hover_text("Back to the default");
+                let r = match blocked {
+                    Some(why) => crate::ui_panels::grey_because(r, why),
+                    None => r,
+                };
+                if r.clicked() {
+                    reset_clicked = true;
+                }
             }
         });
     });
@@ -151,7 +160,8 @@ fn folder_block(app: &mut ScanCraftApp, ui: &mut egui::Ui, kind: FolderSetting, 
             let buttons_w = kit::button_width(ui, "Choose…") + kit::button_width(ui, "Open") + 2.0 * ui.spacing().item_spacing.x;
             let field_w = (ui.available_width() - buttons_w).max(60.0);
             let mut text = app.settings_window.folder_text[i].clone();
-            let id = ui.id().with(("settings_folder", i));
+            // A stable id, so a test can give the field the keyboard without a click.
+            let id = egui::Id::new(("settings_folder_field", i));
             let response = ui
                 .add_enabled_ui(blocked.is_none(), |ui| {
                     let r = kit::text_edit(ui, &mut text).id(id).desired_width(field_w).show(ui).response.response;
@@ -164,9 +174,15 @@ fn folder_block(app: &mut ScanCraftApp, ui: &mut egui::Ui, kind: FolderSetting, 
             if text != app.settings_window.folder_text[i] {
                 app.set_folder_edit(kind, &text);
             }
-            // Committed with Enter or when the field loses the keyboard (a click on Choose…
-            // included; a newer apply supersedes an unanswered create offer).
-            if blocked.is_none() && response.lost_focus() && (ui.input(|i| i.key_pressed(egui::Key::Enter)) || !response.has_focus()) {
+            // Committed with Enter, or when the field loses the keyboard after a text was typed
+            // into it (a click on Choose… included; a newer apply supersedes an unanswered create
+            // offer). Esc closes the window and commits nothing; a field only clicked into and
+            // out of again (no text typed) commits nothing either.
+            let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
+            let esc = ui.input(|i| i.key_pressed(egui::Key::Escape));
+            let edited = text != app.settings_window.folder_synced[i];
+            let focused = response.has_focus() || response.lost_focus();
+            if blocked.is_none() && !esc && focused && (enter || (response.lost_focus() && edited)) {
                 app.apply_folder_edit(kind);
             }
             let browsing = app.picker.is_open();
@@ -250,7 +266,7 @@ fn projects_section(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
         ui,
         FolderSetting::UnpackFolder,
         "Where an opened bundle is unpacked while its tab is open (it needs room for the whole bundle). Open bundles keep their working folder: the new folder applies to the next one opened. No file is moved.",
-        PickPurpose::WorkRoot,
+        PickPurpose::SettingsUnpackFolder,
     );
     setting_block(
         app,
@@ -518,29 +534,61 @@ mod tests {
         assert!(!app.settings_window.open, "Esc closed the window");
     }
 
-    /// A folder field commits on Enter: a folder that does not exist offers to create it, and
-    /// the create answer applies it (the window's own confirm modal answers).
+    /// Review finding 7 (2026-12-27): the old test never pressed Enter — it called the commit
+    /// by hand. Now the field is given the keyboard and real key events drive it: typing stores
+    /// nothing, Enter commits (a folder that does not exist offers to create it, and the create
+    /// answer applies it), and Esc closes the window committing nothing.
     #[test]
-    fn a_typed_folder_commits_on_enter_and_offers_the_create() {
+    fn a_folder_field_commits_on_enter_and_esc_commits_nothing() {
         let mut app = app();
         let ctx = ctx();
-        let dir = std::env::temp_dir().join(format!("scancraft-settings-ui-create-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("scancraft-settings-ui-keys-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let missing = dir.join("New");
         app.open_settings(SettingsSection::Projects);
         drawn(&mut app, &ctx, 1280.0, 720.0);
-        // Type into the project folder field and press Enter (the field has the focus).
-        app.set_folder_edit(FolderSetting::ProjectFolder, &missing.display().to_string());
-        app.apply_folder_edit(FolderSetting::ProjectFolder);
-        assert_eq!(app.settings_window.pending_create.as_ref().map(|(k, _)| *k), Some(FolderSetting::ProjectFolder));
+        let field = egui::Id::new(("settings_folder_field", FolderSetting::ProjectFolder.index()));
+        let key = |key: egui::Key, modifiers: egui::Modifiers| egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers };
+        // Give the field the keyboard, select all, type a folder that does not exist yet.
+        ctx.memory_mut(|m| m.request_focus(field));
+        frame(&mut app, &ctx, 1280.0, 720.0, Vec::new());
+        frame(&mut app, &ctx, 1280.0, 720.0, vec![key(egui::Key::A, egui::Modifiers::COMMAND), egui::Event::Text(missing.display().to_string())]);
+        assert_eq!(app.settings_window.folder_text[FolderSetting::ProjectFolder.index()], missing.display().to_string(), "the typed text is in the field");
+        assert!(app.prefs.default_project_folder.is_none(), "typing alone stores nothing");
+        // Enter commits it: a folder that does not exist offers to create it.
+        frame(&mut app, &ctx, 1280.0, 720.0, vec![key(egui::Key::Enter, egui::Modifiers::NONE)]);
+        frame(&mut app, &ctx, 1280.0, 720.0, Vec::new());
+        assert_eq!(app.settings_window.pending_create.as_ref().map(|(k, _)| *k), Some(FolderSetting::ProjectFolder), "Enter committed the typed folder: {}", app.status);
         assert!(!missing.exists(), "nothing is created before the answer");
+        // The create answer applies it (the window's own confirm modal answers).
         drawn(&mut app, &ctx, 1280.0, 720.0);
         app.confirm_create_folder();
         assert!(missing.is_dir());
         assert_eq!(app.prefs.default_project_folder.as_deref(), Some(missing.as_path()));
         let on_disk = crate::storage::Prefs::load(app.prefs_path.as_ref().unwrap());
         assert_eq!(on_disk.default_project_folder.as_deref(), Some(missing.as_path()), "stored at once");
+        // Esc closes the window and commits nothing: a typed text is discarded, not kept.
+        // (One settle frame first: egui judges what covers a widget by the previous frame's
+        // widgets, so the just-answered create modal would still cover the field for a frame.)
+        let other = dir.join("Other");
+        frame(&mut app, &ctx, 1280.0, 720.0, Vec::new());
+        ctx.memory_mut(|m| m.request_focus(field));
+        frame(&mut app, &ctx, 1280.0, 720.0, Vec::new());
+        frame(&mut app, &ctx, 1280.0, 720.0, vec![key(egui::Key::A, egui::Modifiers::COMMAND), egui::Event::Text(other.display().to_string())]);
+        assert_eq!(app.settings_window.folder_text[FolderSetting::ProjectFolder.index()], other.display().to_string(), "the second text is typed");
+        let esc = key(egui::Key::Escape, egui::Modifiers::NONE);
+        for _ in 0..3 {
+            frame(&mut app, &ctx, 1280.0, 720.0, vec![esc.clone()]);
+        }
+        assert!(!app.settings_window.open, "Esc closed the window");
+        assert_eq!(app.prefs.default_project_folder.as_deref(), Some(missing.as_path()), "Esc stored nothing new: {}", app.status);
+        assert!(app.settings_window.pending_create.is_none(), "Esc offered no create");
+        assert_eq!(
+            app.settings_window.folder_text[FolderSetting::ProjectFolder.index()],
+            missing.display().to_string(),
+            "the typed text is discarded, the field shows the setting"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
