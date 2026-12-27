@@ -1,0 +1,66 @@
+name: Scanner support
+description: A scanner or a firmware version that ScanCraft does not support yet.
+labels: ["scanner support"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Support for a scanner needs someone who owns one and can test with it. If you only want to use its scans, you may not need a driver: export PLY, OBJ or STL from the maker's software and use **Import Scan…**.
+
+        The manual for writing a driver is [adding-a-scanner.md](https://github.com/Pixelplanet/scancraft/blob/main/docs/guides/adding-a-scanner.md). **This page is public:** please leave out serial numbers and Wi-Fi details.
+  - type: input
+    id: model
+    attributes:
+      label: Scanner
+      description: Maker and exact model.
+    validations:
+      required: true
+  - type: input
+    id: firmware
+    attributes:
+      label: Firmware version
+      description: And the version of the maker's software, if you use it.
+  - type: dropdown
+    id: kind
+    attributes:
+      label: What is this about?
+      options:
+        - A scanner ScanCraft does not know
+        - A supported scanner that stopped working after a firmware update
+        - A mode or connection of a supported scanner that is missing
+    validations:
+      required: true
+  - type: checkboxes
+    id: links
+    attributes:
+      label: How does it connect?
+      options:
+        - label: USB
+        - label: Wi-Fi
+        - label: Something else, described below
+  - type: dropdown
+    id: own
+    attributes:
+      label: Do you own it, and can you test with it?
+      options:
+        - "Yes, for several rounds of testing"
+        - "Yes, now and then"
+        - "No"
+    validations:
+      required: true
+  - type: checkboxes
+    id: can-do
+    attributes:
+      label: What could you do?
+      options:
+        - label: Export scans from the maker's software
+        - label: Record what the scanner sends (Wireshark or USBPcap)
+        - label: Run a small test program and send its output
+        - label: Write code for the driver
+  - type: textarea
+    id: known
+    attributes:
+      label: What is known about it?
+      description: |
+        Light sources, cameras, an official developer kit, published notes, projects that already read it. Please link them. Do not attach the maker's software, firmware or decompiled code.
+        Do not attach raw captures or calibration files either: they usually hold the serial number. Say that you have them, and we will tell you which parts help.

@@ -1,0 +1,65 @@
+name: Task
+description: A piece of work described so that someone else can do it. Mostly used by the maintainers.
+labels: ["help wanted"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Write it for someone who does not know the project. Anyone must be able to check the result, so the data has to be published, generated or simulated.
+  - type: textarea
+    id: problem
+    attributes:
+      label: The problem
+      description: In plain words. What happens today, and why it matters.
+    validations:
+      required: true
+  - type: textarea
+    id: code
+    attributes:
+      label: Where in the code
+      description: Files and function names. Check that they exist on `dev`.
+    validations:
+      required: true
+  - type: dropdown
+    id: needs
+    attributes:
+      label: What you need
+      multiple: true
+      options:
+        - Nothing but the repository
+        - Simulated scanner
+        - Synthetic scenes
+        - Published test set
+        - Your own hardware
+    validations:
+      required: true
+  - type: textarea
+    id: data
+    attributes:
+      label: Data and commands
+      description: The name of the test set or scene, and the exact commands that show the problem.
+  - type: textarea
+    id: done
+    attributes:
+      label: Done when
+      description: Something that can be measured or tested, and what must not get worse.
+    validations:
+      required: true
+  - type: textarea
+    id: hints
+    attributes:
+      label: Hints and pitfalls
+  - type: textarea
+    id: out-of-scope
+    attributes:
+      label: Not part of this task
+  - type: dropdown
+    id: size
+    attributes:
+      label: Size
+      options:
+        - S (an evening or two)
+        - M (some days)
+        - L (a week or more)
+    validations:
+      required: true

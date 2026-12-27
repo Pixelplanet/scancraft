@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Contributing guide
+    url: https://github.com/Pixelplanet/scancraft/blob/main/CONTRIBUTING.md
+    about: How to set up, test and send a change. No scanner needed.
+  - name: Adding another scanner
+    url: https://github.com/Pixelplanet/scancraft/blob/main/docs/guides/adding-a-scanner.md
+    about: The manual for writing a driver, with a conformance kit and a template driver.

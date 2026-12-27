@@ -9,6 +9,7 @@ documents disagree, the one higher in this list wins.
 
 | Document | Content |
 | --- | --- |
+| [../CONTRIBUTING.md](../CONTRIBUTING.md) | **Start here to help from outside:** setup, which tests to run, test data, pull requests, licence, private data |
 | [STATUS.md](STATUS.md) | **Start here for planning:** what is done and what is open (2026-12-17, release 0.4.0), area by area, open work grouped by what it needs (scanner, code only, user decision, not started) |
 | [HANDOFF.md](HANDOFF.md) | Where the project stands, first steps on a new machine, rules for the scanner, next tests, known gaps |
 | [handover/2026-12-03-for-the-usb-session.md](handover/2026-12-03-for-the-usb-session.md) | Dated note (2026-12-03) for the USB session: branches in flight, what meets USB, that day's rules; read it as of its date |

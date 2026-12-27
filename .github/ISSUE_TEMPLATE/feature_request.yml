@@ -1,0 +1,40 @@
+name: Feature request
+description: Something ScanCraft should be able to do, or do better.
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What are you trying to do?
+      description: Describe the job, and what stops you today. This helps more than a finished design.
+      placeholder: I scan small castings from both sides and need the distance between two holes. Today I export the mesh and measure it in another program.
+    validations:
+      required: true
+  - type: textarea
+    id: idea
+    attributes:
+      label: How could it work?
+      description: Your idea, if you have one. How another program does it is useful too. Please describe it in your own words, and do not paste its code.
+  - type: dropdown
+    id: area
+    attributes:
+      label: Which part is it about?
+      options:
+        - Connecting and scanning
+        - Cleaning
+        - Aligning
+        - Meshing
+        - Import and export
+        - Installation
+        - Tools and documentation
+        - Something else
+    validations:
+      required: true
+  - type: dropdown
+    id: help
+    attributes:
+      label: Would you like to work on it?
+      options:
+        - "No, I only want to suggest it"
+        - "Yes, with some guidance"
+        - "Yes"

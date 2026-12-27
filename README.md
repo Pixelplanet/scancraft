@@ -118,7 +118,14 @@ Open items and numbers:
 | `docs/` | protocol notes and architecture; start at [docs/README.md](docs/README.md) |
 | `tools/scanner` | shell helpers for the scanner (remote shell, DSP log, restart) |
 
-Contributors and agents: read [AGENTS.md](AGENTS.md) and [docs/HANDOFF.md](docs/HANDOFF.md) first.
+## Contributing
+
+Help is welcome, and most of it needs no scanner: there is a simulated one, a set of synthetic
+scenes and published real scans. [CONTRIBUTING.md](CONTRIBUTING.md) explains the setup, the tests,
+the test data and how to send a change. Pull requests go to the `dev` branch.
+
+The maintainers' own agents also follow [AGENTS.md](AGENTS.md) and
+[docs/HANDOFF.md](docs/HANDOFF.md).
 
 ## Licence
 

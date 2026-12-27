@@ -1,0 +1,92 @@
+name: Bug report
+description: Something does not work as it should.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for the report. **This page is public.** Please leave out serial numbers, Wi-Fi names and passwords, network addresses and user names.
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened, and what did you expect?
+      placeholder: Align All placed the second pass upside down. I expected it on top of the first one.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to see it again
+      description: From the start of the app. If it happens only sometimes, say how often. Please try the simulated scanner too (`scancraft --mock`) if the problem could show there.
+      placeholder: |
+        1. Import Scan…, two PLY files
+        2. Align All
+        3. …
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: ScanCraft version
+      description: The release (for example 0.4.0), or the branch and commit if you built it yourself.
+    validations:
+      required: true
+  - type: input
+    id: system
+    attributes:
+      label: Operating system and graphics card
+      placeholder: Windows 11, Radeon 890M
+    validations:
+      required: true
+  - type: input
+    id: scanner
+    attributes:
+      label: Scanner
+      description: Model and firmware version, or "simulated scanner", or leave it empty if no scanner was involved.
+      placeholder: Revopoint POP 4, firmware v5.3.99
+  - type: dropdown
+    id: connection
+    attributes:
+      label: Connection
+      options:
+        - No scanner involved
+        - USB
+        - Wi-Fi, same network as the PC
+        - Wi-Fi, the scanner's own network
+        - Simulated scanner
+  - type: input
+    id: mode
+    attributes:
+      label: Scan mode and tracking
+      description: As shown in Scan Setup, if the problem is about scanning. Say if the object was on a turntable.
+      placeholder: Cross Lines, Marker, turntable
+  - type: textarea
+    id: log
+    attributes:
+      label: Log lines
+      description: |
+        **The log contains your scanner's serial number, and it can contain folder names with your user name. Replace them before you paste.** Copy only the lines around the problem. Please do not attach the whole file.
+        Logs are in `%LOCALAPPDATA%\ScanCraft\logs` (Windows) or `~/.local/share/ScanCraft/logs` (Linux). The newest file is the last run.
+      render: text
+  - type: dropdown
+    id: data
+    attributes:
+      label: Could you share a recording or a project that shows it?
+      description: Please do not upload it yet. Pictures in it can show your room, and we will say what we need.
+      options:
+        - "No"
+        - "Yes, it can be public"
+        - "Perhaps, please ask"
+        - "It also happens with the simulated scanner or published test data"
+  - type: textarea
+    id: more
+    attributes:
+      label: Anything else
+      description: Screenshots, or what you already tried.
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Before you send
+      options:
+        - label: I removed serial numbers, network names and user names from the text, the log lines and the screenshots.
+          required: true
