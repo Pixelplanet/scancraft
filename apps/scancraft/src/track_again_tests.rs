@@ -1509,17 +1509,17 @@ fn track_again_finds_masks_by_device_time_when_live_and_replay_frame_numbers_dif
     assert_eq!(r.skipped["followed without fusing (object mask)"], 6, "{:?}", r.skipped);
     assert!(r.keep_only.is_empty(), "{:?}", r.keep_only);
 
-    // A session whose masks cannot be placed at all (no tracking rows, and a gate at a frame no
-    // row or mask event names): only Keep Both, and it says why. The session runs unmasked.
+    // A session whose masks cannot be placed at all (no tracking rows, and a gate that names a
+    // mask no mask event recorded): only Keep Both, and it says why. The session runs unmasked.
     let mut i = input(&app, id, options);
     i.log.rows.clear();
     i.log.live_masks = vec![
         LiveMaskEvent::Gate {
             segment: 0,
             frame_index: 9999,
-            decision: GateDecision::Hold,
+            decision: GateDecision::Masked,
             mask_device_index: 0,
-            mask_seq: NO_MASK_SEQ,
+            mask_seq: 0,
             erode_px: 0,
             basis: TrackBasis::Scene,
         },
@@ -1527,6 +1527,52 @@ fn track_again_finds_masks_by_device_time_when_live_and_replay_frame_numbers_dif
     let r = again::run(i, &quiet).unwrap();
     assert!(
         r.keep_only.iter().any(|w| w.contains("cannot be brought together")),
+        "{:?}",
+        r.keep_only
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 2026-12-27 combined review, finding 2: a session whose every gate is Hold (the live run held
+/// every frame: no tracking rows, no mask event) is not "unmappable" — there is no mask to
+/// misplace. Its frames are skipped as held, not tracked and fused unmasked, and the card does
+/// not say the masks cannot be matched to the recording.
+#[test]
+fn track_again_skips_a_session_whose_every_gate_was_held_as_held() {
+    let dir = temp_dir("again-all-held");
+    let mut app = recording_app_motion(&dir, MockMotion::default());
+    let config = ScanConfig {
+        color_texture: true,
+        ..plain(TrackingMode::Feature, TurntableMode::HandheldFreeform)
+    };
+    let id = capture_pass(&mut app, config, 40);
+    let options = as_recorded(&app, id);
+    let quiet = Progress::default();
+
+    use scancraft_io::live_mask::{GateDecision, LiveMaskEvent, NO_MASK_SEQ};
+    // The live run held every frame of the session: a Hold gate per frame, no rows, no mask.
+    let mut i = input(&app, id, options);
+    let live_frames: Vec<u64> = (0..40).collect();
+    i.log.rows.clear();
+    i.log.live_masks = live_frames
+        .iter()
+        .map(|&f| LiveMaskEvent::Gate {
+            segment: 0,
+            frame_index: f,
+            decision: GateDecision::Hold,
+            mask_device_index: 0,
+            mask_seq: NO_MASK_SEQ,
+            erode_px: 0,
+            basis: TrackBasis::Object,
+        })
+        .collect();
+    let r = again::run(i, &quiet).unwrap();
+    // No frame of the session is tracked: every decoded frame is skipped as held by the mask.
+    assert!(r.rows.is_empty(), "{} frames were tracked unmasked", r.rows.len());
+    assert_eq!(r.skipped.get("held by the object mask").copied().unwrap_or(0), r.decoded, "{:?}", r.skipped);
+    // The card does not claim the masks cannot be matched to the recording.
+    assert!(
+        !r.keep_only.iter().any(|w| w.contains("cannot be brought together")),
         "{:?}",
         r.keep_only
     );
