@@ -596,6 +596,9 @@ impl eframe::App for ScanCraft {
         if scancraft_render::take_graphics_error().is_some() {
             self.app.say(app::Tone::Error, "The graphics card could not draw this scene, so it is hidden · nothing is lost: save the project (details are in the log)");
         }
+        if let Some(message) = scancraft_render::take_draw_notice() {
+            self.app.say(app::Tone::Warning, message);
+        }
         // The title bar follows the active project's given name (save-dialog step 2: everything
         // that shows the project's name follows it). Sent only when it changed.
         let title = self.app.desired_window_title();
