@@ -314,6 +314,15 @@ pub enum LaserPlanesChoice {
     /// online (and saved to the cache).
     #[default]
     Live,
+    /// Stored planes only ([`scancraft_laser::PLANES_ENV`], else the per-scanner cache): without
+    /// them the frames give no line points, nothing is calibrated from all pairings and nothing
+    /// is written to the cache. Live, a dot-tracked pass (Feature / Color on the lines + dots
+    /// stream) uses this — its planes come from a Marker pass, which calibrates them from
+    /// markers (review F1, 2026-12-27).
+    StoredOnly,
+    /// No planes at all and the cache is not read either: a replay of a dot-tracked session that
+    /// had no stored planes (live fused no lines), never the cache of the computer replaying.
+    NoPlanes,
     /// These planes (a replay of a session that started with them).
     Given(scancraft_laser::planes::LaserPlaneSet),
     /// Calibrated online, without reading or writing the cache (a replay of a session that
@@ -1913,6 +1922,16 @@ pub fn pipeline_for(config: &ScanConfig, min_mm: f32, max_mm: f32) -> Result<Pas
 fn laser_depth(pattern: scancraft_laser::Pattern, choice: &LaserPlanesChoice, options: &PipelineOptions) -> scancraft_laser::LaserLineDepth {
     let mut depth = match choice {
         LaserPlanesChoice::Live => scancraft_laser::LaserLineDepth::new(pattern),
+        LaserPlanesChoice::StoredOnly => {
+            let mut d = scancraft_laser::LaserLineDepth::new(pattern);
+            d.require_stored_planes();
+            d
+        }
+        LaserPlanesChoice::NoPlanes => {
+            let mut d = scancraft_laser::LaserLineDepth::without_cache(pattern);
+            d.require_stored_planes();
+            d
+        }
         LaserPlanesChoice::Given(planes) => scancraft_laser::LaserLineDepth::with_planes(pattern, planes.clone()),
         LaserPlanesChoice::Online => scancraft_laser::LaserLineDepth::without_cache(pattern),
     };
@@ -1932,7 +1951,17 @@ pub const VCSEL_RANGE_MM: (f32, f32) = (200.0, 600.0);
 pub fn pipeline_with(config: &ScanConfig, min_mm: f32, max_mm: f32, options: &PipelineOptions) -> Result<PassPipeline, String> {
     let depth: Box<dyn DepthSource> = match config.light {
         LightSource::FullFieldHd => Box::new(OnDeviceDepth::new(min_mm, max_mm)),
-        LightSource::CrossLines => Box::new(LaserLines(laser_depth(scancraft_laser::Pattern::Cross, &options.laser, options))),
+        LightSource::CrossLines => {
+            // Dot-tracked passes (Feature / Color) never calibrate the planes from all pairings:
+            // their planes come from a Marker pass. Without stored planes they give no line
+            // points and the app says what to do first (review F1, 2026-12-27). An explicit
+            // choice (a replay's Given / Online / NoPlanes) stays as it is.
+            let choice = match (&options.laser, config.tracking) {
+                (LaserPlanesChoice::Live, TrackingMode::Feature | TrackingMode::Color) => LaserPlanesChoice::StoredOnly,
+                _ => options.laser.clone(),
+            };
+            Box::new(LaserLines(laser_depth(scancraft_laser::Pattern::Cross, &choice, options)))
+        }
         LightSource::SingleLine => Box::new(LaserLines(laser_depth(scancraft_laser::Pattern::Single, &options.laser, options))),
         LightSource::VcselRapid => {
             // The stereo search covers the VCSEL working range (`VCSEL_RANGE_MM`) at most:

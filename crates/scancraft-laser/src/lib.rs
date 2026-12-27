@@ -728,6 +728,9 @@ pub struct LaserLineDepth {
     overwrite_cache: bool,
     /// The stored cross-line planes were checked ([`LaserPlaneSet::plausible_cross`]).
     cross_checked: bool,
+    /// Stored planes only ([`Self::require_stored_planes`]): never calibrate from all pairings
+    /// and never write the cache; without stored planes the frames give no line points.
+    stored_only: bool,
     markers: MarkerCalibration,
     /// Stereo baseline of the last frame's rig, mm (0 before the first frame).
     baseline_mm: f32,
@@ -778,17 +781,17 @@ impl LaserLineDepth {
             _ => PlanesOrigin::Unknown,
         };
         let keep_env_file = planes_file.as_ref().is_some_and(|p| p.exists());
-        Self { params: params_from_env(), calibration: CalibrationParams::default(), validate_stored_planes: false, validation: Vec::new(), validation_attempts: 0, pattern, start_planes: planes.clone(), planes, pending: Vec::new(), planes_file, use_cache: true, origin, single_checked: false, overwrite_cache: false, cross_checked: false, markers: MarkerCalibration::default(), baseline_mm: 0.0, keep_env_file, faint: FaintLines::default(), keep_pairings: !from_env, pairings_file: None, pairings_saved: 0, pairings_loaded: false, metro: None, metro_planes: None, metro_rig_ok: None, warned_no_model: false }
+        Self { params: params_from_env(), calibration: CalibrationParams::default(), validate_stored_planes: false, validation: Vec::new(), validation_attempts: 0, pattern, start_planes: planes.clone(), planes, pending: Vec::new(), planes_file, use_cache: true, origin, single_checked: false, overwrite_cache: false, cross_checked: false, stored_only: false, markers: MarkerCalibration::default(), baseline_mm: 0.0, keep_env_file, faint: FaintLines::default(), keep_pairings: !from_env, pairings_file: None, pairings_saved: 0, pairings_loaded: false, metro: None, metro_planes: None, metro_rig_ok: None, warned_no_model: false }
     }
 
     pub fn with_planes(pattern: Pattern, planes: LaserPlaneSet) -> Self {
-        Self { params: params_from_env(), calibration: CalibrationParams::default(), validate_stored_planes: false, validation: Vec::new(), validation_attempts: 0, pattern, start_planes: Some(planes.clone()), planes: Some(planes), pending: Vec::new(), planes_file: None, use_cache: false, origin: PlanesOrigin::Given, single_checked: false, overwrite_cache: false, cross_checked: false, markers: MarkerCalibration::default(), baseline_mm: 0.0, keep_env_file: false, faint: FaintLines::default(), keep_pairings: false, pairings_file: None, pairings_saved: 0, pairings_loaded: false, metro: None, metro_planes: None, metro_rig_ok: None, warned_no_model: false }
+        Self { params: params_from_env(), calibration: CalibrationParams::default(), validate_stored_planes: false, validation: Vec::new(), validation_attempts: 0, pattern, start_planes: Some(planes.clone()), planes: Some(planes), pending: Vec::new(), planes_file: None, use_cache: false, origin: PlanesOrigin::Given, single_checked: false, overwrite_cache: false, cross_checked: false, stored_only: false, markers: MarkerCalibration::default(), baseline_mm: 0.0, keep_env_file: false, faint: FaintLines::default(), keep_pairings: false, pairings_file: None, pairings_saved: 0, pairings_loaded: false, metro: None, metro_planes: None, metro_rig_ok: None, warned_no_model: false }
     }
 
     /// Calibrates the planes online from the first frames and never reads or writes the
     /// per-scanner cache or [`PLANES_ENV`]: a replay of a session that calibrated online.
     pub fn without_cache(pattern: Pattern) -> Self {
-        Self { params: params_from_env(), calibration: CalibrationParams::default(), validate_stored_planes: false, validation: Vec::new(), validation_attempts: 0, pattern, planes: None, pending: Vec::new(), planes_file: None, use_cache: false, origin: PlanesOrigin::Unknown, start_planes: None, single_checked: false, overwrite_cache: false, cross_checked: false, markers: MarkerCalibration::default(), baseline_mm: 0.0, keep_env_file: false, faint: FaintLines::default(), keep_pairings: false, pairings_file: None, pairings_saved: 0, pairings_loaded: false, metro: None, metro_planes: None, metro_rig_ok: None, warned_no_model: false }
+        Self { params: params_from_env(), calibration: CalibrationParams::default(), validate_stored_planes: false, validation: Vec::new(), validation_attempts: 0, pattern, planes: None, pending: Vec::new(), planes_file: None, use_cache: false, origin: PlanesOrigin::Unknown, start_planes: None, single_checked: false, overwrite_cache: false, cross_checked: false, stored_only: false, markers: MarkerCalibration::default(), baseline_mm: 0.0, keep_env_file: false, faint: FaintLines::default(), keep_pairings: false, pairings_file: None, pairings_saved: 0, pairings_loaded: false, metro: None, metro_planes: None, metro_rig_ok: None, warned_no_model: false }
     }
 
     /// Where the planes this started with came from.
@@ -851,9 +854,10 @@ impl LaserLineDepth {
             && self.metro.as_ref().is_some_and(|m| m.single_plane().is_some())
     }
 
-    /// No planes yet: frames give no points until the calibration (online, or from markers in a
-    /// marker pass) is done. False in [`PairingMode::Metro`] and for a single line whose plane
-    /// the factory model supplies, which need no planes.
+    /// No planes yet: frames give no points until planes exist (calibrated online, from markers
+    /// in a marker pass, or stored — a [`Self::require_stored_planes`] pass never calibrates on
+    /// its own). False in [`PairingMode::Metro`] and for a single line whose plane the factory
+    /// model supplies, which need no planes.
     pub fn calibrating(&self) -> bool {
         self.planes.is_none() && !self.metro_only() && !self.single_from_model()
     }
@@ -865,7 +869,7 @@ impl LaserLineDepth {
     /// line near them in 1 700 frames; the same settings on a sprayed part gave 749).
     /// Cross lines only.
     pub fn lines_too_faint(&self) -> bool {
-        self.planes.is_none() && !self.metro_only() && !self.single_from_model() && self.pattern == Pattern::Cross && (self.faint.too_faint() || self.markers.stalled)
+        self.planes.is_none() && !self.metro_only() && !self.single_from_model() && !self.stored_only && self.pattern == Pattern::Cross && (self.faint.too_faint() || self.markers.stalled)
     }
 
     /// How far the calibration from markers is, 0..=1: lines that crossed a marker at its depth
@@ -1233,15 +1237,29 @@ impl LaserLineDepth {
             // most lines wrongly (2026-12-08: the 5-plane set cached on 2026-12-04).
             self.cross_checked = true;
             if let Some(set) = self.planes.as_ref().filter(|s| !s.plausible_cross(MIN_PLANES_PER_FAMILY)) {
-                log::warn!(
-                    "laser planes: the stored cross-line set is not usable ({} + {} planes per family); calibrating it again",
-                    set.family_count(-1),
-                    set.family_count(1)
-                );
-                self.overwrite_cache = matches!(self.origin, PlanesOrigin::Cache(_));
-                self.planes = None;
-                self.start_planes = None;
-                self.origin = PlanesOrigin::Online;
+                if self.stored_only {
+                    // No calibration of its own: refuse the set and give no points until a Marker
+                    // pass replaces it. The origin stays Unknown so the session records no planes
+                    // and a replay gives no points too (review F1, 2026-12-27).
+                    log::warn!(
+                        "laser planes: the stored cross-line set is not usable ({} + {} planes per family); scan once with Marker tracking to calibrate it",
+                        set.family_count(-1),
+                        set.family_count(1)
+                    );
+                    self.planes = None;
+                    self.start_planes = None;
+                    self.origin = PlanesOrigin::Unknown;
+                } else {
+                    log::warn!(
+                        "laser planes: the stored cross-line set is not usable ({} + {} planes per family); calibrating it again",
+                        set.family_count(-1),
+                        set.family_count(1)
+                    );
+                    self.overwrite_cache = matches!(self.origin, PlanesOrigin::Cache(_));
+                    self.planes = None;
+                    self.start_planes = None;
+                    self.origin = PlanesOrigin::Online;
+                }
             }
         }
         if self.pattern == Pattern::Cross && self.params.pairing != PairingMode::Planes && self.metro.is_none() && !self.warned_no_model {
@@ -1255,7 +1273,13 @@ impl LaserLineDepth {
             self.load_pairings();
         }
         if self.origin == PlanesOrigin::Unknown {
-            self.origin = if metro_only || single_from_model { PlanesOrigin::Model } else { PlanesOrigin::Online };
+            if metro_only || single_from_model {
+                self.origin = PlanesOrigin::Model;
+            } else if !(self.stored_only && self.planes.is_none()) {
+                // A stored-only pass without planes keeps Unknown: the session records no planes,
+                // so a replay gives no line points like the live run instead of calibrating online.
+                self.origin = PlanesOrigin::Online;
+            }
         }
     }
 
@@ -1272,7 +1296,7 @@ impl LaserLineDepth {
         let metro_only = self.metro_only();
         self.baseline_mm = geometry.baseline_mm;
         // Cross lines only: one single line gives a few pairings per frame however bright it is.
-        if !metro_only && self.planes.is_none() && self.pattern == Pattern::Cross {
+        if !metro_only && self.planes.is_none() && self.pattern == Pattern::Cross && !self.stored_only {
             self.faint.observe(cands.len());
         }
         let families: Vec<i8> = cands.iter().map(|c| if lc[c.left].slope > 0.0 { 1 } else { -1 }).collect();
@@ -1284,6 +1308,12 @@ impl LaserLineDepth {
             if self.planes.is_none() {
                 return Some(LaserFrame { cloud: PointCloud::new(), stats });
             }
+        }
+        if !metro_only && self.planes.is_none() && self.stored_only {
+            // Stored planes only, and none: no points, no calibration from all pairings, no cache
+            // write. The pass waits for a Marker pass to calibrate the planes (review F1,
+            // 2026-12-27).
+            return Some(LaserFrame { cloud: PointCloud::new(), stats });
         }
         if !metro_only && self.planes.is_none() {
             self.pending.push(FrameCandidates { candidates: cands, families });
@@ -1372,6 +1402,19 @@ impl LaserLineDepth {
             self.markers.seen = true;
             self.pending.clear();
         }
+    }
+
+    /// A dot-tracked pass (Feature / Color on the lines + dots stream): no markers are ever
+    /// observed, so the planes must come from storage ([`PLANES_ENV`] or the per-scanner cache,
+    /// read at the first frame as usual). Without them the frames give **no line points**, nothing
+    /// is calibrated from all pairings and nothing is written to the cache — a still scene can
+    /// calibrate ghost planes that would poison the cache for every later pass. The app tells the
+    /// user to scan once with Marker tracking first, which calibrates the planes from markers.
+    /// Marker passes keep [`Self::expect_markers`]; a replay of a session that had no planes uses
+    /// [`Self::without_cache`] with this, so the cache of the computer replaying is not read.
+    pub fn require_stored_planes(&mut self) {
+        self.stored_only = true;
+        self.pending.clear();
     }
 
     pub fn observe_markers(&mut self, hints: &[MarkerHint]) {
@@ -1584,8 +1627,12 @@ impl LaserLineDepth {
     }
 
     /// Writes calibrated planes to the per-scanner cache (or [`PLANES_ENV`]'s file) if there is
-    /// none yet or the stored ones were rejected.
+    /// none yet or the stored ones were rejected. Never for a [`Self::require_stored_planes`]
+    /// pass: it calibrates nothing of its own.
     fn save_to_cache(&mut self, set: &LaserPlaneSet) {
+        if self.stored_only {
+            return;
+        }
         let Some(path) = &self.planes_file else { return };
         if path.exists() && (!self.overwrite_cache || self.keep_env_file) {
             return;

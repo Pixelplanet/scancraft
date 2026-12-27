@@ -699,7 +699,14 @@ pub(crate) fn tracking_status_line(app: &ScanCraftApp, t: &Tokens) -> (egui::Col
             scancraft_slam::TrackingState::Idle | scancraft_slam::TrackingState::Tracking | scancraft_slam::TrackingState::Slow if s.laser_calibrating && s.laser_faint => {
                 (t.error, crate::ui_viewport::with_calibration_progress("Laser lines too faint to calibrate", Some(s)))
             }
-            scancraft_slam::TrackingState::Tracking | scancraft_slam::TrackingState::Slow if s.laser_calibrating => (t.warning, crate::ui_viewport::with_calibration_progress("Calibrating the laser lines", Some(s))),
+            scancraft_slam::TrackingState::Tracking | scancraft_slam::TrackingState::Slow if s.laser_calibrating => {
+                // Dot-tracked Cross Lines never calibrate on their own (review F1, 2026-12-27).
+                let c = app.hint_config();
+                let dot_tracked = c.light == scancraft_driver::LightSource::CrossLines
+                    && matches!(c.tracking, scancraft_driver::TrackingMode::Color | scancraft_driver::TrackingMode::Feature);
+                let what = if dot_tracked { crate::ui_viewport::NO_STORED_PLANES } else { "Calibrating the laser lines" };
+                (t.warning, crate::ui_viewport::with_calibration_progress(what, Some(s)))
+            }
             scancraft_slam::TrackingState::Idle | scancraft_slam::TrackingState::Slow if s.too_fast_to_fuse => (t.warning, "Tracking (too fast to add points)".to_string()),
             scancraft_slam::TrackingState::Slow => (t.warning, "Tracking (slow down)".to_string()),
             scancraft_slam::TrackingState::Tracking if crate::ui_viewport::room_light_hint(s, &app.hint_config()) => (t.warning, "Tracking (too much room light)".to_string()),
