@@ -1,4 +1,4 @@
-//! Live SAM 2.1 object masking during Live Preview and capture (Scan -> AI Mask).
+//! Live SAM 2.1 object masking during Live Preview and capture (Scan -> AI Object).
 //!
 //! The guarantee of this module: **while AI masking is on, no depth frame reaches the tracker
 //! (and so the pass) unless it was cut to the locked object.** Before the first click, while the
@@ -56,7 +56,7 @@ impl LiveAction {
     }
 }
 
-/// What the tracker registers while the live mask is on ("Scene" in the AI Mask section).
+/// What the tracker registers while the live mask is on ("Scene" in AI Object's section).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum SceneChoice {
     /// The scanner moves in a static scene (the usual handheld scan): the tracker aligns the
@@ -220,13 +220,13 @@ impl LivePhase {
         Some(match self {
             Self::Off | Self::Tracking => return None,
             Self::NeedsClick => "Click the object in the colour view to start".to_string(),
-            Self::Locking => "Locking onto the object…".to_string(),
-            Self::Lost => "Mask lost · click the object again".to_string(),
+            Self::Locking => "Finding the object…".to_string(),
+            Self::Lost => "Object lost · click it again".to_string(),
             Self::Lagging => "Waiting for the AI · nothing captured".to_string(),
-            Self::NoColour => "No colour image for the live AI mask · nothing is captured".to_string(),
-            Self::NoDepth => "Live AI mask needs the scanner's own depth in this mode · nothing is captured".to_string(),
-            Self::Unavailable(e) => format!("Live AI mask unavailable · nothing is captured ({e})"),
-            Self::PassOff(why) => format!("Live mask off for this pass · {why}"),
+            Self::NoColour => "AI Object gets no colour picture · nothing is captured".to_string(),
+            Self::NoDepth => "AI Object needs the scanner's own depth in this mode · nothing is captured".to_string(),
+            Self::Unavailable(e) => format!("AI Object cannot run · nothing is captured ({e})"),
+            Self::PassOff(why) => format!("AI Object is off for this pass · {why}"),
         })
     }
 }
@@ -630,7 +630,7 @@ fn run_job(seg: &mut dyn LiveSession, meta: &LiveBackendMeta, job: &Job, memo: &
 }
 
 /// A foreground pixel nearest the centroid of the mask, as image fractions.
-fn mask_anchor(mask: &Mask2D) -> Option<(f32, f32)> {
+pub(crate) fn mask_anchor(mask: &Mask2D) -> Option<(f32, f32)> {
     let (w, h) = (mask.width as usize, mask.height as usize);
     let (mut sx, mut sy, mut n) = (0.0f64, 0.0f64, 0u64);
     for y in 0..h {
@@ -2012,7 +2012,7 @@ mod tests {
     #[test]
     fn every_hold_says_what_the_user_has_to_do() {
         assert_eq!(LivePhase::NeedsClick.message().as_deref(), Some("Click the object in the colour view to start"));
-        assert_eq!(LivePhase::Lost.message().as_deref(), Some("Mask lost · click the object again"));
+        assert_eq!(LivePhase::Lost.message().as_deref(), Some("Object lost · click it again"));
         for p in [LivePhase::Locking, LivePhase::Lagging, LivePhase::NoColour, LivePhase::NoDepth, LivePhase::Unavailable("x".into())] {
             assert!(p.message().is_some(), "{p:?}");
             assert!(!p.is_recording());
@@ -2203,7 +2203,7 @@ mod tests {
         assert_eq!(no_cut_reason(&hybrid(scancraft_driver::types::TurntableMode::TurntableContinuous)).as_deref(), Some("Hybrid HD can follow an object only without a turntable"));
         assert_eq!(
             LivePhase::PassOff("Cross Lines gives no depth image to cut".into()).message().as_deref(),
-            Some("Live mask off for this pass · Cross Lines gives no depth image to cut")
+            Some("AI Object is off for this pass · Cross Lines gives no depth image to cut")
         );
         assert!(!LivePhase::PassOff(String::new()).is_recording());
     }

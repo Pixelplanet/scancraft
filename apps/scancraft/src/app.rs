@@ -678,6 +678,8 @@ pub enum ToastAction {
     ChooseObject(CleanTarget),
     /// The opened project's folder holds recordings of passes it does not have.
     RecoverPasses,
+    /// After Keep Object: AI Object on the next pass without a chosen object.
+    NextAiObject(u32),
 }
 
 impl ToastAction {
@@ -686,6 +688,7 @@ impl ToastAction {
             ToastAction::MetresToMm(_) => "Convert to mm",
             ToastAction::ChooseObject(_) => "Choose Object",
             ToastAction::RecoverPasses => "Recover",
+            ToastAction::NextAiObject(_) => "Next Pass",
         }
     }
 }
@@ -950,8 +953,9 @@ pub struct ScanCraftApp {
     /// The key of a proposal that could not be computed, and why (not tried again until the key
     /// changes).
     pub proposal_failed: Option<(u64, String)>,
-    /// The AI Segment tool's interactive SAM 2.1 picking/propagation state.
+    /// The open AI Object tool in Clean: its pictures, clicks and result.
     pub ai_picking: Option<crate::ai_segment::AiPicking>,
+    pub(crate) ai_object: crate::ai_object::AiObjectState,
     /// Optional AI Pack runtime, installation status, and consent modal flag.
     pub ai_engine: Arc<crate::ai_pack::SharedAiEngine>,
     pub ai_status: crate::ai_pack::AiPackStatus,
@@ -1052,7 +1056,7 @@ pub struct ScanCraftApp {
     pub inspector_auto_for: Option<Node>,
     /// The Connect stage's scanner card while a scanner is connected (facts, Wi-Fi, Disconnect).
     pub scanner_card_open: bool,
-    /// The Scan stage's AI Mask card (the live mask's controls) is open.
+    /// The Scan stage's AI Object card (the live mask's controls) is open.
     pub ai_mask_open: bool,
     /// The Pass finished card was closed with its ×.
     pub strip_dismissed: bool,
@@ -1375,6 +1379,7 @@ impl ScanCraftApp {
             proposal_job: None,
             proposal_failed: None,
             ai_picking: None,
+            ai_object: crate::ai_object::AiObjectState::new(ai_engine.clone()),
             ai_engine,
             ai_status,
             ai_pack_modal: false,
@@ -1647,6 +1652,7 @@ impl ScanCraftApp {
             ToastAction::MetresToMm(id) => self.scale_pass(id, 1000.0),
             ToastAction::ChooseObject(target) => self.choose_object_after_cut(target),
             ToastAction::RecoverPasses => self.recover_unsaved_passes(),
+            ToastAction::NextAiObject(id) => self.choose_ai_object_in(id),
         }
         if let Some(note) = note {
             self.say(Tone::Warning, format!("{} · {note}", self.status));
@@ -1691,11 +1697,11 @@ impl ScanCraftApp {
         // Make Solid's click targets are a copy of the points as they were: read again (the
         // viewport does it on the next click when the card is open).
         self.solid_picking = None;
-        // An open Isolate Object / AI Segment tool works on a copy of the old points, placed as they were.
+        // An open Isolate Object / AI Object tool works on a copy of the old points, placed as they were.
         if self.object_picking.take().is_some() && self.tool == Some(Tool::IsolateObject) {
             self.tool = None;
         }
-        if self.ai_picking.take().is_some() && self.tool == Some(Tool::AiSegment) {
+        if self.drop_ai_picking() && self.tool == Some(Tool::AiSegment) {
             self.tool = None;
         }
         self.close_plane_cut();
@@ -2315,9 +2321,9 @@ impl ScanCraftApp {
             let object = pass.meta.model_basis() == Some(scancraft_io::live_mask::TrackBasis::Object);
             if object != self.live_ai.is_enabled() {
                 return Some(if object {
-                    "This pass follows only the locked object: turn on the AI mask first".into()
+                    "This pass follows only the object: turn on AI Object first".into()
                 } else {
-                    "This pass holds the whole view: turn off the AI mask first".into()
+                    "This pass holds the whole view: turn off AI Object first".into()
                 });
             }
         }
@@ -3361,7 +3367,7 @@ impl ScanCraftApp {
                         // `ended` drops here: the registry entry goes and the app is told.
                     });
                     let hidden = hid_others.unwrap_or("");
-                    let mask_note = live_mask_off.filter(|_| self.live_ai.is_enabled()).map(|why| format!(" · live mask off for this pass · {why}")).unwrap_or_default();
+                    let mask_note = live_mask_off.filter(|_| self.live_ai.is_enabled()).map(|why| format!(" · AI Object is off for this pass · {why}")).unwrap_or_default();
                     let tone = if mask_note.is_empty() { Tone::Normal } else { Tone::Warning };
                     match &start.not_recorded {
                         _ if self.marker_maps.capturing() => self.say(Tone::Normal, "Capturing a marker map · move around the work area so every marker is seen from several sides"),
@@ -4008,9 +4014,7 @@ impl ScanCraftApp {
         self.clear_previews();
         self.picking = None;
         self.object_picking = None;
-        if self.ai_picking.take().is_some() {
-            self.ai_engine.clear_vision_caches();
-        }
+        self.drop_ai_picking();
         self.datum_picking = None;
         self.scale_picking = None;
         self.plane_cut = None;
@@ -4291,7 +4295,9 @@ impl ScanCraftApp {
     }
 
     pub fn undo(&mut self) {
-        self.jump_history(-1);
+        if !self.undo_stops_ai_object() {
+            self.jump_history(-1);
+        }
     }
 
     pub fn redo(&mut self) {
@@ -4466,6 +4472,7 @@ impl ScanCraftApp {
         self.clear_previews();
         self.picking = None;
         self.object_picking = None;
+        self.drop_ai_picking();
         self.merged = None;
         self.mesh = None;
         self.project.unread.outputs.clear();
@@ -4486,7 +4493,8 @@ impl ScanCraftApp {
 
     /// Why a tool cannot run now, or `None` when it can.
     pub fn tool_blocked(&self, tool: Tool) -> Option<&'static str> {
-        if self.busy.is_some() {
+        // Another tool may open during AI Object's run: it stops it first (`open_tool`).
+        if self.busy.is_some() && (tool == Tool::AiSegment || !self.ai_job_running()) {
             return Some("Another operation is running");
         }
         // The old project can be saved and exported while a new result waits, not changed.
@@ -4537,7 +4545,7 @@ impl ScanCraftApp {
                     None
                 }
             }
-            Tool::AiSegment => self.ai_segment_blocked(),
+            Tool::AiSegment => self.ai_object_blocked(),
             Tool::Smooth | Tool::Decimate => self.mesh.is_none().then_some("Reconstruct a surface first"),
             Tool::FillHoles => match &self.mesh {
                 None => Some("Reconstruct a surface first"),
@@ -4561,6 +4569,9 @@ impl ScanCraftApp {
     }
 
     pub fn open_tool(&mut self, tool: Tool) {
+        if self.tool_stops_ai_object(tool) {
+            return;
+        }
         // A name being typed in the tab is taken before the Save card shows it; a refused one is
         // left, since the card asks for the name itself.
         if tool == Tool::SaveProject && self.tab_rename.is_some() && !self.accept_tab_rename() {
@@ -4616,10 +4627,8 @@ impl ScanCraftApp {
         if tool != Tool::IsolateObject && !tool.is_file() {
             self.object_picking = None;
         }
-        if tool != Tool::AiSegment && !tool.is_file() {
-            if self.ai_picking.take().is_some() {
-                self.ai_engine.clear_vision_caches();
-            }
+        if tool != Tool::AiSegment {
+            self.drop_ai_picking();
         }
         if tool != Tool::Datums && !tool.is_file() {
             self.datum_picking = None;
@@ -4663,9 +4672,7 @@ impl ScanCraftApp {
         self.tool = None;
         self.picking = None;
         self.object_picking = None;
-        if self.ai_picking.take().is_some() {
-            self.ai_engine.clear_vision_caches();
-        }
+        self.drop_ai_picking();
         self.datum_picking = None;
         self.scale_picking = None;
         self.plane_cut = None;
@@ -5196,7 +5203,7 @@ impl ScanCraftApp {
         self.drop_live_lock_for_engine_change();
     }
 
-    /// The installer's "Download the AI models (about 380 MB) on first start" task: its checkbox
+    /// The installer's "Download the AI models (about 600 MB) on first start" task: its checkbox
     /// is the consent, so the download starts at the first start of the app, with the AI dialog
     /// open (its purpose, the licence notices and the progress) and the status line saying so.
     /// True when a download started.
@@ -5254,7 +5261,7 @@ impl ScanCraftApp {
                 Ok(status) => JobResult::AiPackUpdated {
                     ok: status.ready,
                     message: if status.ready {
-                        format!("AI models installed & verified ({:.0} MB)", status.total_mb())
+                        format!("AI models installed and checked ({:.0} MB)", status.total_mb())
                     } else {
                         "Copied matching files; still waiting for the remaining AI model files".to_string()
                     },
@@ -5285,17 +5292,17 @@ impl ScanCraftApp {
             return;
         }
         let engine = Arc::clone(&self.ai_engine);
-        self.spawn_engine_job("Downloading 512 px Live AI models", move || {
+        self.spawn_engine_job("Downloading faster AI models", move || {
             engine.unload();
             match crate::ai_pack::download_live_512_pack() {
                 Ok(status) => JobResult::AiPackUpdated {
                     ok: status.live_models_ready && status.live_models_error.is_none(),
-                    message: if let Some(why) = &status.live_models_error {
-                        format!("Some 512 px live AI models are missing: {why}")
+                    message: if status.live_models_error.is_some() {
+                        "Some of the faster AI models could not be downloaded: the reason is in AI Models, under Details".to_string()
                     } else if status.live_models_ready {
-                        format!("Fast 512 px live AI models verified ({:.0} MB total)", status.total_mb())
+                        format!("Faster AI models installed and checked ({:.0} MB in all)", status.total_mb())
                     } else {
-                        "Downloaded archive did not install a verified 512 px live model".to_string()
+                        "The download did not hold a faster AI model that passes its check".to_string()
                     },
                     status,
                 },
@@ -5309,7 +5316,7 @@ impl ScanCraftApp {
             return;
         }
         let engine = Arc::clone(&self.ai_engine);
-        self.spawn_engine_job("Downloading 512 px mem4 AI models", move || {
+        self.spawn_engine_job("Downloading AI models with longer memory", move || {
             engine.unload();
             match crate::ai_pack::download_mem4_live_pack() {
                 Ok(status) => JobResult::AiPackUpdated {
@@ -5343,10 +5350,10 @@ impl ScanCraftApp {
                 self.ai_engine.warm_up_live();
                 self.refresh_ai_status();
                 let name = variant.map_or("Auto (fastest)".to_string(), |v| v.display_name().to_string());
-                let hint = if had_lock { " · click the object again to lock it" } else { "" };
-                self.say(Tone::Normal, format!("Live AI model set to {name}{hint}"));
+                let hint = if had_lock { " · click the object again" } else { "" };
+                self.say(Tone::Normal, format!("AI model for scanning set to {name}{hint}"));
             }
-            Err(e) => self.say(Tone::Error, format!("Could not save live AI model choice: {e}")),
+            Err(e) => self.say(Tone::Error, format!("The AI model for scanning could not be saved: {e}")),
         }
     }
 
@@ -5356,10 +5363,10 @@ impl ScanCraftApp {
         }
         let engine = Arc::clone(&self.ai_engine);
         self.engine_replacement_rewarm = true;
-        self.spawn_engine_job("Benchmarking live AI models", move || match engine.rebenchmark_live() {
+        self.spawn_engine_job("Testing the AI models' speed", move || match engine.rebenchmark_live() {
             Ok(status) => JobResult::AiPackUpdated {
                 ok: status.ready,
-                message: format!("Live AI benchmark: {}", status.live_variant_summary),
+                message: format!("AI speed test: {}", status.live_variant_summary),
                 status,
             },
             Err(e) => JobResult::Failed(e),
@@ -5432,252 +5439,6 @@ impl ScanCraftApp {
         self.live_color_frame_index = None;
     }
 
-    pub fn ai_segment_blocked(&self) -> Option<&'static str> {
-        if self.ai_picking.is_some() {
-            return None;
-        }
-        if !self.ai_status.ready {
-            return Some("Install the AI models first (AI Segment → Install AI Models…)");
-        }
-        let targets = self.clean_targets();
-        let target = match targets.as_slice() {
-            [] => return Some("Nothing shown: show a pass to segment"),
-            [CleanTarget::Merged] => return Some("AI Segment needs a scan pass with RGB keyframes (hide Merged model)"),
-            [CleanTarget::Pass(id)] => *id,
-            _ => return Some("Show only the pass to segment (hide the others)"),
-        };
-        let Some(pass) = self.passes.iter().find(|p| p.id == target) else {
-            return Some("Pass not found");
-        };
-        if pass.rgb_keyframes.is_empty() {
-            return Some("Selected pass has no recorded RGB keyframes (enable colour scanner)");
-        }
-        None
-    }
-
-    pub fn start_ai_picking(&mut self) -> bool {
-        if self.ai_picking.is_some() {
-            return true;
-        }
-        if !self.ai_status.ready {
-            // The tool opens without picking: its card says what the models are for and offers
-            // Install AI Models… (which opens the consent dialog).
-            return true;
-        }
-        if let Some(why) = self.ai_segment_blocked() {
-            self.say(Tone::Warning, why);
-            return false;
-        }
-        let Some(&CleanTarget::Pass(id)) = self.clean_targets().first() else { return false };
-        let Some(p) = self.passes.iter().find(|p| p.id == id) else { return false };
-        let input = match p.source().editable() {
-            Ok(c) => Arc::new(c),
-            Err(e) => {
-                self.say(Tone::Error, e);
-                return false;
-            }
-        };
-        let live_masks = p
-            .meta
-            .capture
-            .as_ref()
-            .and_then(|c| c.lock().ok().map(|l| l.live_masks.clone()))
-            .filter(|v| !v.is_empty())
-            .or_else(|| {
-                self.project
-                    .store
-                    .data_dir()
-                    .map(|d| d.join(scancraft_io::project::live_mask_path(p.id)))
-                    .filter(|f| f.is_file())
-                    .and_then(|f| scancraft_io::live_mask::read_live_masks(&f).ok())
-            })
-            .unwrap_or_default();
-        let seeded = crate::ai_segment::seed_prompts_from_live_masks(&p.rgb_keyframes, &live_masks);
-        let fast_512 = self.ai_status.live_models_ready;
-        match crate::ai_segment::AiPicking::open_with_options(p.id, p.name.clone(), input, p.meta.transform, &p.rgb_keyframes, fast_512) {
-            Ok(mut picking) => {
-                let has_seed = if let Some((seed_idx, picks)) = seeded {
-                    if seed_idx < picking.prompts.len() && !picks.is_empty() {
-                        picking.prompts[seed_idx] = picks;
-                        picking.selected = seed_idx;
-                        let _ = picking.ensure_decoded(seed_idx);
-                        true
-                    } else {
-                        false
-                    }
-                } else {
-                    false
-                };
-                self.ai_picking = Some(picking);
-                if has_seed {
-                    self.evaluate_selected_ai_prompt();
-                    self.say(Tone::Normal, "Started from the live mask · adjust clicks or run Propagate all");
-                } else {
-                    self.say(Tone::Normal, "Click the object on the keyframe, then run Propagate all");
-                }
-                true
-            }
-            Err(e) => {
-                self.say(Tone::Error, e);
-                false
-            }
-        }
-    }
-
-    pub fn select_ai_keyframe(&mut self, index: usize) {
-        if let Some(ai) = self.ai_picking.as_mut() {
-            ai.selected = index.min(ai.keyframe_count().saturating_sub(1));
-            let _ = ai.ensure_decoded(ai.selected);
-            ai.preview_texture = None;
-        }
-    }
-
-    pub fn add_ai_pick(&mut self, pick: crate::ai_segment::ImagePick) {
-        let Some(ai) = self.ai_picking.as_mut() else { return };
-        if ai.propagate_progress.is_some() {
-            return;
-        }
-        let idx = ai.selected;
-        ai.prompts[idx].push(pick);
-        ai.labels = None;
-        ai.preview = None;
-        ai.masked_displays[idx] = None;
-        ai.texture_rev += 1;
-        ai.preview_texture = None;
-        if self.busy.is_some() {
-            ai.pending_reprompt = Some(idx);
-            return;
-        }
-        self.evaluate_selected_ai_prompt();
-    }
-
-    pub fn undo_ai_pick(&mut self) {
-        let Some(ai) = self.ai_picking.as_mut() else { return };
-        if ai.propagate_progress.is_some() {
-            return;
-        }
-        let idx = ai.selected;
-        if ai.prompts[idx].pop().is_some() {
-            ai.labels = None;
-            ai.preview = None;
-            ai.masks[idx] = None;
-            ai.masked_displays[idx] = None;
-            ai.texture_rev += 1;
-            ai.preview_texture = None;
-            if ai.prompts[idx].is_empty() {
-                ai.pending_reprompt = None;
-            } else if self.busy.is_some() {
-                ai.pending_reprompt = Some(idx);
-            } else {
-                self.evaluate_selected_ai_prompt();
-            }
-        }
-    }
-
-    fn evaluate_selected_ai_prompt(&mut self) {
-        let Some(idx) = self.ai_picking.as_ref().map(|ai| ai.selected) else { return };
-        self.evaluate_keyframe_prompt(idx);
-    }
-
-    fn evaluate_keyframe_prompt(&mut self, idx: usize) {
-        let live_ready = self.ai_status.live_models_ready;
-        let Some(ai) = self.ai_picking.as_mut() else { return };
-        let Some(prompt) = ai.build_prompt_for(idx) else { return };
-        let pass = ai.pass;
-        let fast_512 = ai.fast_512 && live_ready;
-        let Some(dk) = ai.ensure_decoded(idx) else { return };
-        let kf_id = dk.kf.id;
-        let rgb = dk.rgb.clone();
-        let picks = ai.prompts[idx].clone();
-        ai.pending_reprompt = None;
-        let engine = Arc::clone(&self.ai_engine);
-        self.spawn_job("Running SAM 2.1 prompt", move || {
-            match crate::ai_segment::run_single_keyframe_with(&engine, &rgb, &prompt, &picks, kf_id, fast_512) {
-                Ok((mask, overlay)) => JobResult::AiPrompted { pass, keyframe_index: idx, mask, overlay },
-                Err(e) => JobResult::Failed(e),
-            }
-        });
-    }
-
-    pub fn propagate_ai_segment(&mut self) {
-        if self.busy.is_some() {
-            return;
-        }
-        let Some(ai) = self.ai_picking.as_mut() else { return };
-        if !ai.any_prompts() {
-            self.say(Tone::Warning, "Click on at least one keyframe to mark the object first");
-            return;
-        }
-        let pass = ai.pass;
-        let fast_512 = ai.fast_512 && self.ai_status.live_models_ready;
-        let keyframes = ai.ensure_all_decoded();
-        let prompts: Vec<Option<scancraft_segment::FramePrompt>> =
-            (0..keyframes.len()).map(|i| ai.build_prompt_for(i)).collect();
-        let pass_points = ai.input.points.clone();
-        let total = keyframes.len();
-        let progress = Arc::new((std::sync::atomic::AtomicUsize::new(0), std::sync::atomic::AtomicUsize::new(total)));
-        let cancel = Arc::new(AtomicBool::new(false));
-        ai.propagate_progress = Some(Arc::clone(&progress));
-        ai.propagate_cancel = Some(Arc::clone(&cancel));
-        let engine = Arc::clone(&self.ai_engine);
-        self.spawn_job("Segmenting keyframes with SAM 2.1", move || {
-            match crate::ai_segment::propagate_and_project_3d_with(
-                &engine,
-                &keyframes,
-                &prompts,
-                &pass_points,
-                fast_512,
-                Some(&progress),
-                Some(&cancel),
-            ) {
-                Ok((masks, labels, provider)) => {
-                    let kept = labels.iter().filter(|l| **l == scancraft_segment::PointLabel::Object).count();
-                    JobResult::AiPropagated {
-                        pass,
-                        masks,
-                        labels,
-                        message: format!(
-                            "SAM 2.1 ({provider}): segmented {kept} of {} points across {} keyframes",
-                            thousands(pass_points.len()),
-                            keyframes.len()
-                        ),
-                    }
-                }
-                Err(e) => JobResult::Failed(e),
-            }
-        });
-    }
-
-    pub fn cancel_ai_propagate(&mut self) {
-        if let Some(cancel) = self.ai_picking.as_ref().and_then(|a| a.propagate_cancel.as_ref()) {
-            cancel.store(true, Ordering::Relaxed);
-            self.say(Tone::Normal, "Cancelling SAM 2.1 propagation…");
-        }
-    }
-
-    fn commit_ai_segment(&mut self) {
-        let Some((pass, kept, total)) = self
-            .ai_picking
-            .as_ref()
-            .and_then(|ai| ai.filter_pass_cloud().map(|c| (ai.pass, c, ai.input.len())))
-        else {
-            self.say(Tone::Warning, "Click a keyframe and run Propagate all first");
-            return;
-        };
-        if kept.is_empty() {
-            self.say(Tone::Warning, "No object points remained; adjust the clicks and propagate again");
-            return;
-        }
-        self.history.push(self.snapshot("AI segment object"));
-        let msg = format!("AI Segment: kept {} of {} points", thousands(kept.len()), thousands(total));
-        self.apply_cleaned(vec![(pass, kept)], None);
-        self.mark_object_set(&[pass]);
-        self.say(Tone::Success, msg);
-        self.ai_picking = None;
-        self.ai_engine.clear_vision_caches();
-        self.tool = None;
-    }
-
     pub fn remove_object_pick(&mut self, index: usize) {
         let Some(o) = self.object_picking.as_mut() else { return };
         if index < o.picks.len() {
@@ -5726,7 +5487,7 @@ impl ScanCraftApp {
 
     /// Run the open tool (its OK button).
     pub fn run_tool(&mut self, tool: Tool) {
-        if self.tool_blocked(tool).is_some() {
+        if self.busy.is_some() || self.tool_blocked(tool).is_some() {
             return;
         }
         if tool == Tool::MakeSolid && self.solid_picking.is_none() {
@@ -5775,7 +5536,7 @@ impl ScanCraftApp {
                 return;
             }
             Tool::AiSegment => {
-                self.commit_ai_segment();
+                self.keep_ai_object();
                 return;
             }
             Tool::PlaneCut => {
@@ -6080,6 +5841,7 @@ impl ScanCraftApp {
         }
         while let Ok(result) = self.job_rx.try_recv() {
             self.busy = None;
+            let of_ai_object = self.ai_job_ended();
             // One job at a time: a result that arrives while an engine replacement is pending is
             // that job's (even a failed one has unloaded the engines already).
             if std::mem::take(&mut self.engine_replacement_pending) {
@@ -6157,30 +5919,8 @@ impl ScanCraftApp {
                     // Picks made while it ran.
                     self.segment_picks();
                 }
-                JobResult::AiPrompted { pass, keyframe_index, mask, overlay } => {
-                    let score = mask.iou_score;
-                    let queued = if let Some(ai) = self.ai_picking.as_mut().filter(|a| a.pass == pass) {
-                        ai.set_prompt_result(keyframe_index, mask, overlay);
-                        ai.pending_reprompt.take()
-                    } else {
-                        None
-                    };
-                    self.refresh_ai_status();
-                    if let Some(next_idx) = queued {
-                        self.evaluate_keyframe_prompt(next_idx);
-                    } else {
-                        self.say(Tone::Normal, format!("SAM 2.1 mask updated (IoU {score:.2}) · run Propagate all when ready"));
-                    }
-                }
-                JobResult::AiPropagated { pass, masks, labels, message } => {
-                    let g = self.preview_generation();
-                    let provider = self.ai_engine.provider_summary().unwrap_or_default();
-                    if let Some(ai) = self.ai_picking.as_mut().filter(|a| a.pass == pass) {
-                        ai.set_propagation_result(masks, labels, provider, g);
-                    }
-                    self.refresh_ai_status();
-                    self.say(Tone::Success, message);
-                }
+                JobResult::AiPrompted { run, picture, result } => self.ai_looked(run, picture, result),
+                JobResult::AiPropagated { run, result } => self.ai_checked_all(run, result),
                 JobResult::AiPackUpdated { status, message, ok } => {
                     self.ai_status = status;
                     self.ai_startup_download = false;
@@ -6308,10 +6048,8 @@ impl ScanCraftApp {
                     if self.save_all_queue.take().is_some() {
                         self.quit_confirmed = false;
                     }
-                    if let Some(ai) = self.ai_picking.as_mut() {
-                        ai.propagate_progress = None;
-                        ai.propagate_cancel = None;
-                        ai.pending_reprompt = None;
+                    if of_ai_object {
+                        self.ai_job_crashed(&message);
                     }
                     self.ai_startup_download = false;
                     self.say(Tone::Error, message)
@@ -6319,6 +6057,7 @@ impl ScanCraftApp {
             }
         }
         self.follow_plane_cut_targets();
+        self.step_ai_object();
     }
 
     // ------------------------------------------------------------------ view
@@ -6999,12 +6738,12 @@ pub(crate) struct HiddenForCapture {
 /// The status line after the optional mem4 download: a failure is a note about the optional
 /// models, never the live warning (live tracking runs on mem2).
 fn mem4_result_message(status: &crate::ai_pack::AiPackStatus) -> String {
-    if let Some(why) = &status.optional_models_error {
-        format!("Optional mem4 models missing: {why}")
+    if status.optional_models_error.is_some() {
+        "Some AI models with longer memory could not be downloaded: the reason is in AI Models, under Details".to_string()
     } else if status.mem4_models_ready {
-        format!("Optional 512 px mem4 AI models verified ({:.0} MB total)", status.total_mb())
+        format!("AI models with longer memory installed and checked ({:.0} MB in all)", status.total_mb())
     } else {
-        "Downloaded archive did not install the verified 512 px mem4 models".to_string()
+        "The download did not hold AI models with longer memory that pass their check".to_string()
     }
 }
 
@@ -7014,13 +6753,13 @@ fn download_result_message(status: &crate::ai_pack::AiPackStatus) -> (bool, Stri
         return (false, "Downloaded files did not complete the AI model checks".to_string());
     }
     match &status.live_models_error {
-        Some(why) => (
+        // The raw error names engine models: AI Models shows it under Details.
+        Some(_) => (
             true,
-            format!(
-                "AI models ready, but the fast 512 px live models are missing ({why}). Live masking uses the slower 1024 px model; install the 512 px live models again later from the AI dialog."
-            ),
+            "AI models ready, but the faster ones could not be downloaded: a scan of only the object would lag. The reason is in AI Models, under Details; download them again there"
+                .to_string(),
         ),
-        None => (true, format!("AI models verified and ready ({:.0} MB)", status.total_mb())),
+        None => (true, format!("AI models installed and checked ({:.0} MB)", status.total_mb())),
     }
 }
 
@@ -7031,6 +6770,10 @@ mod track_again_tests;
 #[cfg(test)]
 #[path = "check_pass_tests.rs"]
 mod check_pass_tests;
+
+#[cfg(test)]
+#[path = "ai_object_tests.rs"]
+mod ai_object_tests;
 
 #[cfg(test)]
 #[path = "check_pass_fix_tests.rs"]
@@ -8809,7 +8552,7 @@ pub(crate) mod tests {
         app.settings.live_ai_segment = true;
         app.sync_live_ai_setting();
         app.live_ai.publish_for_test(crate::live_ai::LivePhase::Lost);
-        assert_eq!(notice(&app), "Mask lost · click the object again");
+        assert_eq!(notice(&app), "Object lost · click it again");
     }
 
     #[test]
@@ -9522,7 +9265,7 @@ pub(crate) mod tests {
         app.tool = None;
         app.stage = Stage::Scan;
         app.ai_mask_open = true;
-        assert_ne!(card(&mut app), egui::Rect::NOTHING, "the AI Mask button opens its card");
+        assert_ne!(card(&mut app), egui::Rect::NOTHING, "the AI Object button opens its card");
     }
 
     #[test]
@@ -9607,7 +9350,7 @@ pub(crate) mod tests {
                 add_pass(&mut app, 1, AlignState::Reference);
             }
             let text = dock_text_in(&mut app, &ctx, crate::ui_dock::DOCK_MIN_WIDTH, 81.0);
-            for want in ["Connect a scanner first", "live AI mask is on", "Scan mode changed to Cross Lines"] {
+            for want in ["Connect a scanner first", "AI Object is on", "Scan mode changed to Cross Lines"] {
                 assert!(text.contains(want), "placed={pass_placed}: the dock lacks {want:?}: {text}");
             }
         }
@@ -9627,7 +9370,7 @@ pub(crate) mod tests {
         assert!(pressed(&app), "the button shows the mask is on while its card is closed");
         app.settings.live_ai_segment = false;
         assert!(!pressed(&app));
-        assert!(!dock_text_in(&mut app, &ctx, 700.0, 81.0).contains("AI mask"));
+        assert!(!dock_text_in(&mut app, &ctx, 700.0, 81.0).contains("AI Object"));
     }
 
     #[test]
@@ -9755,7 +9498,7 @@ pub(crate) mod tests {
         app.settings.live_ai_segment = true;
         app.inset_view = InsetView::Color;
         app.color_texture = Some(ctx.load_texture("test_colour", egui::ColorImage::from_rgba_unmultiplied([1280, 1024], &vec![128u8; 1280 * 1024 * 4]), TextureOptions::LINEAR));
-        app.live_ai.publish_pass_off("Live AI mask needs the scanner's own depth in this mode and nothing is captured");
+        app.live_ai.publish_pass_off("AI Object needs the scanner's own depth in this mode and nothing is captured");
         let (l, _) = camera_view_frame(&mut app, &ctx, Vec::new(), 1600.0, 860.0);
         let image = l.fitted.expect("the colour frame");
         let caption = l.caption.expect("the caption");
@@ -16186,9 +15929,7 @@ pub(crate) mod tests {
         app.add_ai_pick(crate::ai_segment::ImagePick { x: 64.0, y: 64.0, positive: true });
         finish_job(&mut app);
         assert!(app.ai_picking.as_ref().unwrap().current_mask().is_some());
-        app.propagate_ai_segment();
-        finish_job(&mut app);
-        let kept_preview = app.ai_picking.as_ref().unwrap().kept_count();
+        let kept_preview = app.ai_picking.as_ref().unwrap().found.as_ref().expect("a result").kept;
         assert!(kept_preview > 0 && kept_preview < total, "kept_preview={kept_preview}, total={total}");
         app.run_tool(Tool::AiSegment);
         assert!(app.passes[0].is_cleaned());
@@ -16241,11 +15982,12 @@ pub(crate) mod tests {
             assert_eq!(ai.selected, 1);
             assert_eq!(ai.prompts[1].len(), 1);
         }
-        // Opening spawned an evaluation job so `app.busy` is set; clicking while busy queues instead of dropping!
+        // Opening started the look at that picture, so the app is busy: a click waits, it is not dropped.
+        assert!(app.busy.is_some());
         app.add_ai_pick(crate::ai_segment::ImagePick { x: 10.0, y: 10.0, positive: false });
         let ai = app.ai_picking.as_mut().unwrap();
         assert_eq!(ai.prompts[1].len(), 2, "click while busy must be recorded, not dropped");
-        assert_eq!(ai.pending_reprompt, Some(1));
+        assert_eq!(ai.next, Some(crate::ai_segment::Step::Look(1)));
         // Background decoding completes cleanly when drained.
         let t0 = Instant::now();
         while ai.decoded_count() < ai.keyframe_count() {
@@ -16392,8 +16134,6 @@ pub(crate) mod tests {
         let (px, _) = app.passes[0].rgb_keyframes[0].project_world(Vec3::new(0.0, -30.0, 55.0)).unwrap();
         app.open_tool(Tool::AiSegment);
         app.add_ai_pick(crate::ai_segment::ImagePick { x: px.x, y: px.y, positive: true });
-        finish_job(&mut app);
-        app.propagate_ai_segment();
         finish_job(&mut app);
         app.run_tool(Tool::AiSegment);
 
@@ -18991,10 +18731,10 @@ pub(crate) mod tests {
         let ctx = egui::Context::default();
         scancraft_ui::fonts::install(&ctx);
         let text = live_ai_texts(&mut app, &ctx);
-        assert!(text.contains(&format!("Live mask off for the next pass · {why}")), "said before Start: {text}");
+        assert!(text.contains(&format!("AI Object is off for the next pass · {why}")), "said before Start: {text}");
         app.start_scan();
         pump(&mut app, Duration::from_secs(60), "capture running", &|a| a.capture == Capture::Running);
-        assert!(app.status.contains(&format!("live mask off for this pass · {why}")), "said at the start: {}", app.status);
+        assert!(app.status.contains(&format!("AI Object is off for this pass · {why}")), "said at the start: {}", app.status);
         let id = app.active_pass.unwrap();
         pump(&mut app, Duration::from_secs(120), "frames to be tracked", &|a| logged(a, id) >= 8);
         assert_eq!(app.live_ai.hud().phase, crate::live_ai::LivePhase::PassOff(why.into()));
@@ -22224,7 +21964,7 @@ pub(crate) mod tests {
     // ------------------------------------------------------------ AI models: entry points and the installer request
 
     /// An AI Pack status of a computer where nothing is installed.
-    fn ai_not_installed() -> crate::ai_pack::AiPackStatus {
+    pub(crate) fn ai_not_installed() -> crate::ai_pack::AiPackStatus {
         crate::ai_pack::inspect_pack_in(std::path::Path::new("/nonexistent/scancraft-ai/models"), std::path::Path::new("/nonexistent/scancraft-ai/runtime"), None)
     }
 
@@ -22365,16 +22105,16 @@ pub(crate) mod tests {
         // The live warning (`live_models_error`) is untouched: mem2 runs.
         assert!(status.live_models_error.is_none());
         let (ok, msg) = download_result_message(&status);
-        assert!(ok && msg.starts_with("AI models verified and ready"), "{msg}");
-        // The mem4 job's own line is the note, naming the cause, never the live warning text.
+        assert!(ok && msg.starts_with("AI models installed and checked"), "{msg}");
+        // The mem4 job's own line is the note, saying where the cause is, never the live warning text.
         let msg = mem4_result_message(&status);
-        assert!(msg.starts_with("Optional mem4 models missing: ") && msg.contains("exit 6"), "{msg}");
-        assert!(!msg.contains("live models are missing"), "{msg}");
+        assert!(msg.contains("longer memory could not be downloaded") && msg.contains("under Details"), "{msg}");
+        assert!(!msg.contains("faster") && !msg.contains("512 px"), "{msg}");
         status.optional_models_error = None;
         status.mem4_models_ready = true;
-        assert!(mem4_result_message(&status).starts_with("Optional 512 px mem4 AI models verified"));
+        assert!(mem4_result_message(&status).starts_with("AI models with longer memory installed and checked"));
         status.mem4_models_ready = false;
-        assert!(mem4_result_message(&status).starts_with("Downloaded archive did not install"));
+        assert!(mem4_result_message(&status).starts_with("The download did not hold"));
     }
 
     #[test]
@@ -22407,7 +22147,7 @@ pub(crate) mod tests {
         wait_for_jobs(&mut app, Duration::from_secs(20));
         assert_eq!(app.ai_engine.warm_up_requests_for_tests(), before, "a job that loaded nothing needs no warm-up");
         app.engine_replacement_rewarm = true;
-        app.spawn_engine_job("Benchmarking live AI models", || JobResult::Failed("x".into()));
+        app.spawn_engine_job("Testing the AI models' speed", || JobResult::Failed("x".into()));
         wait_for_jobs(&mut app, Duration::from_secs(20));
         assert_eq!(app.ai_engine.warm_up_requests_for_tests(), before + 1);
         assert!(!app.engine_replacement_rewarm);
@@ -22419,11 +22159,11 @@ pub(crate) mod tests {
         assert_eq!(download_result_message(&status), (false, "Downloaded files did not complete the AI model checks".to_string()));
         status.ready = true;
         let (ok, msg) = download_result_message(&status);
-        assert!(ok && msg.starts_with("AI models verified and ready"), "{msg}");
+        assert!(ok && msg.starts_with("AI models installed and checked"), "{msg}");
         status.live_models_error = Some("512 px mem2 FP16 could not be downloaded from GitHub (exit 6)".into());
         let (ok, msg) = download_result_message(&status);
         assert!(ok, "AI itself works on the 1024 px model");
-        assert!(msg.contains("512 px live models are missing") && msg.contains("exit 6") && msg.contains("1024 px"), "{msg}");
+        assert!(msg.contains("the faster ones could not be downloaded") && msg.contains("under Details") && !msg.contains("512 px"), "{msg}");
     }
 
     #[test]
@@ -22463,10 +22203,11 @@ pub(crate) mod tests {
 
     #[test]
     fn the_clean_ribbon_offers_the_ai_models_and_the_button_opens_the_install_card() {
-        // Without the models the AI Segment button was disabled, so the feature was not
-        // findable. It is always offered now; clicked without the models it opens its card,
-        // which says why and offers Install AI Models….
+        // Without the models the button was disabled, so the feature was not findable. On a pass
+        // it can work on, it opens its card, which says why and offers Install AI Models….
         let mut app = app();
+        add_fixed_pass(&mut app, 1, table_and_block(), Transform::default());
+        app.passes[0].rgb_keyframes = vec![super::ai_object_tests::colour_picture(1, true)];
         app.stage = Stage::Clean;
         app.ai_status = ai_not_installed();
         let ctx = egui::Context::default();
@@ -22484,20 +22225,22 @@ pub(crate) mod tests {
         let bounds = update
             .nodes
             .iter()
-            .find(|(_, n)| n.label() == Some("AI Segment"))
+            .find(|(_, n)| n.label() == Some("AI Object"))
             .and_then(|(_, n)| n.bounds())
-            .unwrap_or_else(|| panic!("no enabled AI Segment button: {labels:?}"));
+            .unwrap_or_else(|| panic!("no enabled AI Object button: {labels:?}"));
         let at = egui::pos2(((bounds.x0 + bounds.x1) / 2.0) as f32, ((bounds.y0 + bounds.y1) / 2.0) as f32);
         run(&mut app, vec![egui::Event::PointerMoved(at), egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() }]);
         run(&mut app, vec![egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() }]);
-        assert_eq!(app.tool, Some(Tool::AiSegment), "AI Segment opens its card when the models are missing");
+        assert_eq!(app.tool, Some(Tool::AiSegment), "AI Object opens its card when the models are missing");
         assert!(!app.ai_pack_modal, "the card offers the install; the dialog opens from there");
     }
 
     #[test]
-    fn the_ai_segment_card_says_what_the_models_are_for_and_offers_installing_them() {
+    fn the_ai_object_card_says_what_the_models_are_for_and_offers_installing_them() {
         let mut app = app();
         app.ai_status = ai_not_installed();
+        add_fixed_pass(&mut app, 1, table_and_block(), Transform::default());
+        app.passes[0].rgb_keyframes = vec![super::ai_object_tests::colour_picture(1, true)];
         let ctx = egui::Context::default();
         scancraft_ui::fonts::install(&ctx);
         ctx.enable_accesskit();
@@ -22516,7 +22259,7 @@ pub(crate) mod tests {
         }
         let text = texts.join(" | ");
         assert!(text.contains("Install AI Models…"), "the card offers the install: {text}");
-        assert!(text.contains("pick the object to keep with one click"), "and says what the models are for: {text}");
+        assert!(text.contains("the object you click in a colour picture"), "and says what the models are for: {text}");
         assert!(text.contains("about 600 MB"), "and what it costs to download: {text}");
         let update = out.platform_output.accesskit_update.expect("AccessKit is on");
         let bounds = update
@@ -22532,8 +22275,8 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn the_scan_stages_live_ai_mask_offers_installing_the_models() {
-        // The experimental live AI mask on the Scan stage shows the same offer as the Clean tool.
+    fn the_scan_stages_ai_object_offers_installing_the_models() {
+        // AI Object on the Scan stage shows the same offer as the Clean tool.
         // Its section is open from the start (a closed one cost the user a second click).
         let mut app = app();
         app.ai_status = ai_not_installed();
@@ -22541,7 +22284,7 @@ pub(crate) mod tests {
         scancraft_ui::fonts::install(&ctx);
         let text = live_ai_texts(&mut app, &ctx);
         assert!(text.contains("Install AI Models…"), "the section offers the install without a click: {text}");
-        assert!(text.contains("pick the object to keep with one click"), "and says what the models are for: {text}");
+        assert!(text.contains("the object you click in a colour picture"), "and says what the models are for: {text}");
     }
 
     fn live_ai_texts(app: &mut ScanCraftApp, ctx: &egui::Context) -> String {
@@ -22573,8 +22316,8 @@ pub(crate) mod tests {
         scancraft_ui::fonts::install(&ctx);
         // Installed: the section is open without a click and the toggle is there, off.
         let text = live_ai_texts(&mut app, &ctx);
-        assert!(text.contains("Capture only the locked object"), "the toggle is visible: {text}");
-        assert!(!text.contains("Reset Mask"), "nothing to reset while it is off: {text}");
+        assert!(text.contains("Capture only the object"), "the toggle is visible: {text}");
+        assert!(!text.contains("Choose Again"), "nothing to reset while it is off: {text}");
         assert_eq!(app.inset_view, InsetView::Ir);
         app.settings.live_ai_segment = true;
         app.sync_live_ai_setting();
@@ -22585,8 +22328,8 @@ pub(crate) mod tests {
         assert_eq!(app.inset_view, InsetView::Ir);
         // On, before a stream runs: what to do first.
         let text = live_ai_texts(&mut app, &ctx);
-        assert!(text.contains("Reset Mask"), "{text}");
-        assert!(text.contains("Shift or right click = background"), "the gestures are explained: {text}");
+        assert!(text.contains("Choose Again"), "{text}");
+        assert!(text.contains("Shift or right click = not the object"), "the gestures are explained: {text}");
         assert!(text.contains("Start Live Preview, then click the object"), "{text}");
         // Previewing with nothing locked: the card, the pill and the camera view say the same.
         app.previewing = true;
@@ -22595,14 +22338,14 @@ pub(crate) mod tests {
         assert!(text.contains("Click the object in the colour view to start"), "{text}");
         assert_eq!(app.live_ai_message().as_deref(), Some("Click the object in the colour view to start"));
         app.live_ai.publish_for_test(crate::live_ai::LivePhase::Lost);
-        assert_eq!(app.live_ai_message().as_deref(), Some("Mask lost · click the object again"));
+        assert_eq!(app.live_ai_message().as_deref(), Some("Object lost · click it again"));
         app.live_ai.publish_for_test(crate::live_ai::LivePhase::Tracking);
         assert_eq!(app.live_ai_message(), None);
-        assert!(live_ai_texts(&mut app, &ctx).contains("Locked · capturing the object only"));
-        // Switched on while the stream runs, before the worker answered: not "Locked".
+        assert!(live_ai_texts(&mut app, &ctx).contains("Object found · capturing only the object"));
+        // Switched on while the stream runs, before the worker answered: not "Object found".
         app.live_ai.publish_for_test(crate::live_ai::LivePhase::Off);
         let text = live_ai_texts(&mut app, &ctx);
-        assert!(text.contains("Starting the AI mask") && !text.contains("Locked"), "{text}");
+        assert!(text.contains("Starting AI Object") && !text.contains("Object found"), "{text}");
         // Off: no message, whatever the last phase was.
         app.settings.live_ai_segment = false;
         app.sync_live_ai_setting();
@@ -22693,9 +22436,9 @@ pub(crate) mod tests {
         app.ai_status = ai_not_installed();
         let text = live_ai_texts(&mut app, &ctx);
         assert!(text.contains("nothing is captured until the models are installed"), "{text}");
-        click_live_ai_label(&mut app, "Turn Off Live AI Mask");
+        click_live_ai_label(&mut app, "Turn Off AI Object");
         assert!(!app.settings.live_ai_segment && !app.live_ai.is_enabled(), "the button did not turn the mask off");
-        assert!(!live_ai_texts(&mut app, &ctx).contains("Turn Off Live AI Mask"));
+        assert!(!live_ai_texts(&mut app, &ctx).contains("Turn Off AI Object"));
         // Models there, no colour scanner connected: the checkbox stays usable while it is on.
         app.ai_status = ai_ready();
         app.settings.live_ai_segment = true;
@@ -22703,7 +22446,7 @@ pub(crate) mod tests {
         assert!(app.connection.is_none());
         let text = live_ai_texts(&mut app, &ctx);
         assert!(text.contains("nothing is captured. Untick the box"), "{text}");
-        click_live_ai_label(&mut app, "Capture only the locked object");
+        click_live_ai_label(&mut app, "Capture only the object");
         assert!(!app.settings.live_ai_segment && !app.live_ai.is_enabled(), "the checkbox could not be switched off");
         // A running Hybrid HD pass keeps what it began with: the box waits for the stop.
         app.settings.live_ai_segment = true;
@@ -22712,17 +22455,17 @@ pub(crate) mod tests {
         (app.scan_config.tracking, app.scan_config.turntable_mode) = (scancraft_driver::TrackingMode::Feature, scancraft_driver::TurntableMode::HandheldFreeform);
         assert!(app.live_mask_follows_object());
         app.capture = Capture::Running;
-        click_live_ai_label(&mut app, "Capture only the locked object");
+        click_live_ai_label(&mut app, "Capture only the object");
         assert!(app.live_ai.is_enabled(), "the pass runs");
         app.capture = Capture::Idle;
-        click_live_ai_label(&mut app, "Capture only the locked object");
+        click_live_ai_label(&mut app, "Capture only the object");
         assert!(!app.live_ai.is_enabled());
         // Off and no colour scanner: the box is disabled again, with its reason.
         let text = live_ai_texts(&mut app, &ctx);
         assert!(!text.contains("Untick the box"), "{text}");
     }
 
-    fn ai_ready() -> crate::ai_pack::AiPackStatus {
+    pub(crate) fn ai_ready() -> crate::ai_pack::AiPackStatus {
         let mut status = ai_not_installed();
         status.ready = true;
         status.models_ready = true;
@@ -23022,7 +22765,7 @@ pub(crate) mod tests {
         assert!(why.contains("Hybrid is off on this link"), "{why}");
         // A Hybrid HD pass follows the object or the whole view, as it began.
         use scancraft_io::live_mask::TrackBasis;
-        for (basis, mask, expected) in [(None, true, "turn off the AI mask"), (Some(TrackBasis::Object), false, "turn on the AI mask"), (None, false, "Hybrid is off"), (Some(TrackBasis::Object), true, "Hybrid is off")] {
+        for (basis, mask, expected) in [(None, true, "turn off AI Object"), (Some(TrackBasis::Object), false, "turn on AI Object"), (None, false, "Hybrid is off"), (Some(TrackBasis::Object), true, "Hybrid is off")] {
             let p = app.passes.iter_mut().find(|p| p.id == id).unwrap();
             (p.meta.scan_config.tracking, p.meta.track_basis) = (TrackingMode::Feature, basis);
             app.live_ai.set_enabled(mask);

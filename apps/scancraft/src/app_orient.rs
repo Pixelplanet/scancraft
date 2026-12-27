@@ -270,7 +270,7 @@ impl ScanCraftApp {
             })
             .collect();
         // Picking state in the old frame no longer holds (as invalidate_results does for the
-        // Isolate Object and AI Segment tools).
+        // Isolate Object and AI Object tools).
         self.solid_picking = None;
         self.picking = None;
         self.datum_picking = None;
@@ -279,7 +279,7 @@ impl ScanCraftApp {
         if self.object_picking.take().is_some() && self.tool == Some(Tool::IsolateObject) {
             self.tool = None;
         }
-        if self.ai_picking.take().is_some() && self.tool == Some(Tool::AiSegment) {
+        if self.drop_ai_picking() && self.tool == Some(Tool::AiSegment) {
             self.tool = None;
         }
         if matches!(self.tool, Some(Tool::PointPairs(_) | Tool::Flip(_) | Tool::MoveTurn(_) | Tool::TwoSides(_) | Tool::Datums | Tool::Scale(_))) {

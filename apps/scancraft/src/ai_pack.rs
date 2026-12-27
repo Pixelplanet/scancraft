@@ -55,10 +55,10 @@ fn ensure_hash_cache() {
     });
 }
 
-/// What the models are for, in plain words: the consent dialog, the AI Segment button's tooltip
+/// What the models are for, in plain words: the consent dialog, the AI Object button's tooltip
 /// and the installer's task all say this.
 pub const PURPOSE_SENTENCE: &str =
-    "AI segmentation lets you pick the object to keep with one click in Clean, and can show a live mask of the object while scanning.";
+    "AI Object finds the object you click in a colour picture: in Clean everything else is deleted, and while scanning only the object is captured.";
 /// What installing them means for the user: said wherever they are offered. The download and the
 /// segmentation run locally; the bundled Microsoft DirectML component has its own licence and
 /// diagnostics notice, which the consent dialog shows in full (do not claim "nothing is sent"
@@ -69,10 +69,10 @@ pub const DOWNLOAD_SENTENCE: &str =
 /// The label of the download job (the status line shows it while it runs).
 pub const DOWNLOAD_JOB_LABEL: &str = "Downloading AI models";
 
-/// The AI Segment ribbon button's tooltip before the models are installed (one static string:
+/// Clean's AI Object ribbon button's tooltip before the models are installed (one static string:
 /// ribbon tooltips are `&'static str`).
 pub const INSTALL_TOOLTIP: &str =
-    "AI segmentation picks the object to keep with one click in Clean. The AI models are not installed: click to install them (about 600 MB once, runs on this PC; your scans and images are not uploaded. The Microsoft DirectML component has its own licence and diagnostics notice).";
+    "Keep the object you click in a colour picture. The AI models are not installed: click to install them (about 600 MB once, runs on this PC; your scans and images are not uploaded. The Microsoft DirectML component has its own licence and diagnostics notice).";
 
 /// The marker file the Windows installer writes when "Download the AI models (about 600 MB) on
 /// first start" was ticked (see `packaging/windows/scancraft.iss`). The app takes it away when it
@@ -159,18 +159,18 @@ impl AiPackStatus {
 }
 
 /// What a fast 512 px segmenter instance is for. Each kind has its own loaded segmenter (and so its
-/// own SAM memory): a click in AI Segment must never reset the memory the live mask follows.
+/// own SAM memory): a click in Clean's AI Object must never reset the memory the live mask follows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FastSlotKind {
     /// The live mask on the scan streams.
     Live,
-    /// Post-scan AI Segment in its fast 512 px mode.
+    /// AI Object on Clean in its fast 512 px mode.
     PostScan,
 }
 
 impl FastSlotKind {
     /// How many encoded frames the segmenter keeps. The live mask never sees a frame twice, so a
-    /// cache would only cost memory (about 160 MB at 512 px); AI Segment re-clicks the same
+    /// cache would only cost memory (about 160 MB at 512 px); AI Object re-clicks the same
     /// keyframe and profits from it.
     pub fn vision_cache_capacity(self) -> usize {
         match self {
@@ -286,7 +286,7 @@ fn slot_loaded_or_busy<T>(slot: &Slot<T>, epoch: &AtomicU64) -> bool {
 }
 
 /// Shared lazy holder for the loaded ONNX Runtime + verified SAM 2.1 segmenters: 1024 px
-/// post-scan, and the fast 512 px segmenters for live capture and for AI Segment's fast mode
+/// post-scan, and the fast 512 px segmenters for live capture and for AI Object's fast mode on Clean
 /// (separate instances, see [`FastSlotKind`]).
 #[derive(Default)]
 pub struct SharedAiEngine {
@@ -510,7 +510,7 @@ impl SharedAiEngine {
         self.with_fast_segmenter_meta(FastSlotKind::Live, op)
     }
 
-    /// Runs `op` with AI Segment's own fast 512 px segmenter: a second instance of the same
+    /// Runs `op` with Clean's own fast 512 px segmenter: a second instance of the same
     /// variant, so a click there never touches the live mask's SAM memory.
     pub fn with_post_scan_fast_segmenter_meta<T>(&self, op: impl FnOnce(&mut Sam2VideoSegmenter, &LiveEngineMeta) -> Result<T, String>) -> Result<T, String> {
         self.with_fast_segmenter_meta(FastSlotKind::PostScan, op)
@@ -1617,7 +1617,10 @@ fn download_live_variants_with(
     let mut status = inspect_pack_in(models_dir, runtime_dir, None);
     if let Some(msg) = report.live_message() {
         if report.live.len() == variants.len() {
-            return Err(msg);
+            // This text is the status line: which models it was goes into the log only.
+            log::warn!("{msg}");
+            let what = if optional { "The AI models with longer memory" } else { "The faster AI models" };
+            return Err(format!("{what} could not be downloaded ({})", report.live[0].1));
         }
         if optional {
             status.optional_models_error = Some(msg);
@@ -2266,10 +2269,10 @@ mod tests {
         let engine = SharedAiEngine::default();
         let live = engine.fast_slot(FastSlotKind::Live) as *const Slot<LoadedLiveEngine>;
         let post = engine.fast_slot(FastSlotKind::PostScan) as *const Slot<LoadedLiveEngine>;
-        assert_ne!(live, post, "AI Segment's clicks must not reset the live mask's SAM memory");
+        assert_ne!(live, post, "Clean's clicks must not reset the live mask's SAM memory");
         assert_eq!(live, &engine.live as *const _);
 
-        // Holding the live mask's segmenter (a stream running) does not make AI Segment wait.
+        // Holding the live mask's segmenter (a stream running) does not make Clean's AI Object wait.
         // The loader fails at once, so the check does not depend on models installed on this PC
         // (with them, a real load and self-test can take longer than the timeout).
         let engine = Arc::new(engine);
@@ -2440,6 +2443,7 @@ mod tests {
         let both = StubFetcher::new(&ALL_GITHUB, true, true);
         let err = download_live_variants_with(&both, &DEFAULT_LIVE_VARIANTS, false, &models, &root.join("rt"), "https://x").unwrap_err();
         assert!(err.contains("exit code: 6"), "{err}");
+        assert!(err.starts_with("The faster AI models could not be downloaded") && !err.contains("512"), "this is the status line: {err}");
         assert!(both.called("github:sam21-tiny-512-mem2-fp32"), "the second variant is still tried");
         // One fails: the call succeeds and the status names what is missing.
         let one = StubFetcher::new(&[ModelVariant::Sam21Tiny512Mem2Fp16], true, true);

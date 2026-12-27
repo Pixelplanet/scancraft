@@ -161,18 +161,18 @@ fn scan(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
     }
 }
 
-/// What the live AI mask means for the next pass: the setting persists, so a mask left on says
-/// so here even with the AI Mask card closed. The bool is true for a warning.
+/// What AI Object means for the next pass: the setting persists, so it says so here when it was
+/// left on, even with its card closed. The bool is true for a warning.
 fn live_mask_state(app: &ScanCraftApp) -> Option<(String, bool)> {
     if !app.settings.live_ai_segment {
         return None;
     }
     if !app.ai_status.ready {
-        return Some(("The live AI mask is on, but the AI models are not installed: nothing is captured. Open AI Mask to turn it off or install them.".into(), true));
+        return Some(("AI Object is on, but the AI models are not installed: nothing is captured. Open AI Object to turn it off or install them.".into(), true));
     }
     match app.live_mask_line() {
-        Some(why) => Some((format!("Live AI mask will be off for this pass: {why}"), true)),
-        None => Some(("Live AI mask is on: nothing is captured until you click the object in the colour view (AI Mask in the ribbon).".into(), false)),
+        Some(why) => Some((format!("AI Object will be off for this pass: {why}"), true)),
+        None => Some(("AI Object is on: nothing is captured until you click the object in the colour view.".into(), false)),
     }
 }
 
@@ -298,7 +298,7 @@ fn clean(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
     let cleaned = app.passes.iter().filter(|p| p.is_cleaned()).count();
     line(ui, format!("Works on {} · {} points", app.clean_targets_label(), thousands(app.clean_len())), if targets.is_empty() { t.text_dim } else { t.text }, true);
     line(ui, format!("Cleaned {cleaned} of {} passes", app.passes.len()), t.text_dim, false);
-    reason(ui, "Tools work on each shown pass separately; hide the others (eye in the browser) to work on one. Next: Plane Cut, then Isolate Object.", t.text_dim);
+    reason(ui, "Tools work on each shown pass separately; hide the others (eye in the browser) to work on one. Next: Plane Cut, then Isolate Object or AI Object.", t.text_dim);
 }
 
 // ----------------------------------------------------------------------------------------- Mesh

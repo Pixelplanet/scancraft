@@ -141,10 +141,9 @@ pub fn central(app: &mut ScanCraftApp, root: &mut egui::Ui) {
         if checked.as_ref().is_some_and(|(_, layers)| layers.len() > 1) {
             frame.point_shading = PointShading::Vertex;
         }
-        // Isolate Object or AI Segment preview shows points coloured by object / background label.
+        // Isolate Object and AI Object show only the pass they work on, with what goes in red.
         let isolating = app.tool == Some(crate::model::Tool::IsolateObject) && app.object_picking.is_some();
         let ai_picking = app.tool == Some(crate::model::Tool::AiSegment) && app.ai_picking.is_some();
-        let ai_has_preview = ai_picking && app.ai_picking.as_ref().is_some_and(|a| a.preview.is_some());
         // The orientation tools show only what they work on: the proposed orientation, the
         // datum preview, or the pass being scaled (plus the grid and their pick markers).
         let datuming = app.tool == Some(crate::model::Tool::Datums) && app.datum_picking.is_some();
@@ -184,11 +183,12 @@ pub fn central(app: &mut ScanCraftApp, root: &mut egui::Ui) {
             if let Some(o) = &app.object_picking {
                 frame.points.push(PointLayer { generation: o.generation | 1 << 60, points: Arc::clone(&o.layer), overlay: false });
             }
-        } else if ai_has_preview {
-            frame.point_shading = PointShading::Vertex;
-            if let Some(layer) = app.ai_picking.as_ref().and_then(|a| a.preview.as_ref()) {
-                frame.points.push(PointLayer { generation: layer.generation | 1 << 60, points: Arc::clone(&layer.gpu), overlay: false });
-            }
+        } else if let Some(ai) = app.ai_picking.as_ref().filter(|_| ai_picking) {
+            let layer = match &ai.found {
+                Some(f) => Some((f.generation | 1 << 60, Arc::clone(&f.layer))),
+                None => app.passes.iter().find(|p| p.id == ai.pass).map(|p| (p.layer.generation | ((p.layer.colour_upload as u64) << 58), Arc::clone(&p.layer.gpu))),
+            };
+            frame.points.extend(layer.map(|(generation, points)| PointLayer { generation, points, overlay: false }));
         } else if colour_passes {
             let colours: Vec<[u8; 3]> = app.passes.iter().map(|p| app.pass_colour(p.id)).collect();
             for (p, colour) in app.passes.iter_mut().zip(colours) {
@@ -215,8 +215,8 @@ pub fn central(app: &mut ScanCraftApp, root: &mut egui::Ui) {
                 frame.points.push(PointLayer { generation, points, overlay: false });
             }
         }
-        let proposing = !isolating && !colour_passes && !exclusive && app.shown_proposal().is_some_and(|p| p.removed() > 0 || !p.parts.is_empty());
-        if proposing || isolating {
+        let proposing = !isolating && !ai_picking && !colour_passes && !exclusive && app.shown_proposal().is_some_and(|p| p.removed() > 0 || !p.parts.is_empty());
+        if proposing || isolating || ai_picking {
             let c = t.error;
             frame.removal_colour = Some([c.r() as f32 / 255.0, c.g() as f32 / 255.0, c.b() as f32 / 255.0]);
             // Only Remove Strays marks points that lie behind the visible surface; every other
@@ -225,7 +225,7 @@ pub fn central(app: &mut ScanCraftApp, root: &mut egui::Ui) {
             let strays = proposing && app.shown_proposal().is_some_and(|p| matches!(p.spec, crate::removal::Spec::Strays));
             frame.removal_see_through_mm = if strays { scancraft_render::REMOVAL_SEE_THROUGH_MM } else { 0.0 };
         }
-        if !isolating && !ai_has_preview && !exclusive {
+        if !isolating && !ai_picking && !exclusive {
             for (generation, points) in tracked_again.into_iter().flat_map(|(_, layers)| layers) {
                 frame.points.push(PointLayer { generation, points, overlay: false });
             }
@@ -281,7 +281,7 @@ pub fn central(app: &mut ScanCraftApp, root: &mut egui::Ui) {
                 outline: rgba(t.accent, 210),
             });
         }
-        if let Some(m) = app.mesh.as_ref().filter(|m| m.visible && !isolating && !exclusive && !plane_tool) {
+        if let Some(m) = app.mesh.as_ref().filter(|m| m.visible && !isolating && !ai_picking && !exclusive && !plane_tool) {
             frame.mesh = Some(GpuMeshLayer { generation: m.generation, mesh: Arc::clone(&m.gpu), faces: true, edges: app.show_edges });
         }
         if app.show_grid {
@@ -749,7 +749,7 @@ fn toast(app: &mut ScanCraftApp, ctx: &egui::Context, top_centre: egui::Pos2) {
                 if kit::close_button(ui, "Dismiss").clicked() {
                     close = true;
                 }
-                if kit::button(ui, "Undo", kit::Button::Normal, app.history.can_undo() && app.can_edit()).clicked() {
+                if kit::button(ui, "Undo", kit::Button::Normal, app.undo_ready()).clicked() {
                     undo = true;
                 }
                 if let Some(a) = action {
@@ -2763,18 +2763,18 @@ fn live_mask_gestures(app: &mut ScanCraftApp, ui: &egui::Ui, resp: &egui::Respon
     if let Some(a) = action {
         app.trigger_live_ai(a);
     }
-    resp.clone().on_hover_text("Click the object to lock the live AI mask · Shift or right click: this is background · drag: box round the object");
+    resp.clone().on_hover_text("Click the object · Shift or right click: not the object · drag: box round the object");
     action
 }
 
-/// What the live mask needs from the user, over the colour image: wrapped to the image's width
+/// What AI Object needs from the user, over the colour image: wrapped to the image's width
 /// and kept inside it. Returns where it was drawn.
 fn live_mask_caption(app: &ScanCraftApp, ui: &egui::Ui, image: Rect) -> Option<Rect> {
     let t = Tokens::get();
     let phase = app.live_ai.hud().phase;
     let text = match phase.message() {
         Some(m) => m,
-        None if app.live_ai.is_enabled() => "Mask follows the object".to_string(),
+        None if app.live_ai.is_enabled() => "Object found".to_string(),
         None => return None,
     };
     let colour = if phase.is_recording() { t.agent_ok } else { t.warning };

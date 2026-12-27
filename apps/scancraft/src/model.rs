@@ -114,7 +114,7 @@ impl Tool {
             Tool::Downsample => "Downsample",
             Tool::Crop => "Crop Box",
             Tool::IsolateObject => "Isolate Object",
-            Tool::AiSegment => "AI Segment",
+            Tool::AiSegment => crate::ai_object::NAME,
             Tool::Reconstruct => "Reconstruct Surface",
             Tool::Smooth => "Smooth",
             Tool::Decimate => "Decimate",
@@ -135,7 +135,7 @@ impl Tool {
             Tool::Downsample => "snap",
             Tool::Crop => "box",
             Tool::IsolateObject => "body",
-            Tool::AiSegment => "filter",
+            Tool::AiSegment => crate::ai_object::ICON,
             Tool::Reconstruct => "mesh_body",
             Tool::Smooth => "surface",
             Tool::Decimate => "reach",
@@ -933,20 +933,10 @@ pub enum JobResult {
     /// the object Isolate Object kept of each (the second undo step), and the target the toast's
     /// Choose Object reopens (one target shown).
     PlaneCut { cut: Vec<(CleanTarget, PointCloud, Option<scancraft_fusion::KnownTable>)>, isolated: Vec<(CleanTarget, PointCloud)>, message: String, choose: Option<CleanTarget> },
-    /// Initial single-keyframe SAM 2.1 mask (preview + score) before propagating across all keyframes.
-    AiPrompted {
-        pass: u32,
-        keyframe_index: usize,
-        mask: scancraft_segment::FrameMask,
-        overlay: egui::ColorImage,
-    },
-    /// SAM 2.1 video propagation + 3D depth-buffered multi-view labels for the active pass.
-    AiPropagated {
-        pass: u32,
-        masks: Vec<scancraft_segment::FrameMask>,
-        labels: Vec<scancraft_segment::PointLabel>,
-        message: String,
-    },
+    /// AI Object looked at the clicked picture (`run`: whose job it was).
+    AiPrompted { run: u64, picture: usize, result: Result<scancraft_segment::FrameMask, crate::ai_segment::RunEnd> },
+    /// AI Object checked all pictures of its pass.
+    AiPropagated { run: u64, result: Result<crate::ai_segment::FoundObject, crate::ai_segment::RunEnd> },
     /// AI Pack install / download / verification finished.
     AiPackUpdated {
         status: crate::ai_pack::AiPackStatus,

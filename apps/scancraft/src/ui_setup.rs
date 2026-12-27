@@ -907,7 +907,7 @@ fn more_settings_drawer(app: &mut ScanCraftApp, ui: &mut egui::Ui, locked: bool)
             ui.label(egui::RichText::new(&density_text).size(t.font_small).color(t.form_dim));
             if let Some(why) = &ai_off {
                 ui.label(egui::RichText::new("·").size(t.font_small).color(t.form_dim));
-                ui.label(egui::RichText::new(format!("Live AI mask off: {why}")).size(t.font_small).color(t.warning));
+                ui.label(egui::RichText::new(format!("AI Object is off: {why}")).size(t.font_small).color(t.warning));
             }
         }).response;
         let bar_rect = Rect::from_min_max(header_resp.rect.min, pos2(ui.max_rect().right().max(header_resp.rect.right()), header_resp.rect.bottom()));
@@ -954,7 +954,7 @@ fn more_settings_drawer(app: &mut ScanCraftApp, ui: &mut egui::Ui, locked: bool)
                         None => dim(ui, "Records the colour image for surface texture."),
                     }
                     if let Some(why) = &ai_off {
-                        ui.label(egui::RichText::new(format!("Live AI mask will be off for this pass: {why}")).size(t.font_small).color(t.warning));
+                        ui.label(egui::RichText::new(format!("AI Object will be off for this pass: {why}")).size(t.font_small).color(t.warning));
                     }
                 };
                 let density_block = |app: &mut ScanCraftApp, ui: &mut egui::Ui| {

@@ -1,19 +1,21 @@
-//! Post-scan interactive SAM 2.1 segmentation (`Tool::AiSegment`) and 3D multi-view voting.
+//! AI Object in Clean (`Tool::AiSegment`): finding the clicked object in a pass's colour pictures
+//! (SAM 2.1) and voting the pictures' masks onto the pass's points. What the app does with it is
+//! in `ai_object.rs`.
 
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 
 use eframe::egui::{self, Color32, ColorImage};
 use glam::Vec3;
 use scancraft_color::RgbKeyframe;
-use scancraft_core::{ColorRgba, Point3D, PointCloud, RgbImage, Transform};
+use scancraft_core::{Point3D, PointCloud, RgbImage, Transform};
+use scancraft_render::GpuPoint;
 use scancraft_segment::{
     ColorDepthBuffer, FrameMask, FramePrompt, Mask2D, MultiViewVoter, PointLabel, PointPrompt,
-    Project3DConfig,
+    Project3DConfig, Sam2VideoSegmenter,
 };
 
 use crate::ai_pack::SharedAiEngine;
-use crate::model::CloudLayer;
 
 /// A user click on the selected keyframe: `(x_px, y_px, positive)`.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -27,45 +29,205 @@ pub struct ImagePick {
 #[derive(Clone)]
 pub struct DecodedKeyframe {
     pub kf: RgbKeyframe,
-    pub rgb: RgbImage,
+    pub rgb: Arc<RgbImage>,
     pub display: ColorImage,
 }
 
-/// State of the interactive AI Segment tool for one target pass.
+/// What looks for the object in the pictures: the loaded SAM 2.1 models, or a stand-in in tests.
+pub trait PictureFinder: Send + Sync {
+    /// Runs `job` with the loaded models (`fast`: the smaller ones); the text says what they run on.
+    fn with_session(&self, fast: bool, job: &mut dyn FnMut(&mut dyn PictureSession, &str) -> Result<(), RunEnd>) -> Result<(), RunEnd>;
+    /// Loads the models in the background, so the first click does not wait for them.
+    fn warm_up(self: Arc<Self>, fast: bool);
+}
+
+/// One look through a pass's pictures; it remembers the object between them until `reset`.
+pub trait PictureSession {
+    fn reset(&mut self);
+    /// The object at the clicks in `prompt`.
+    fn clicked(&mut self, id: u64, picture: &RgbImage, prompt: &FramePrompt) -> Result<FrameMask, String>;
+    /// The same object in the next picture.
+    fn follow(&mut self, id: u64, picture: &RgbImage) -> Result<FrameMask, String>;
+}
+
+struct SamSession<'a>(&'a mut Sam2VideoSegmenter);
+
+impl PictureSession for SamSession<'_> {
+    fn reset(&mut self) {
+        self.0.reset();
+    }
+    fn clicked(&mut self, id: u64, picture: &RgbImage, prompt: &FramePrompt) -> Result<FrameMask, String> {
+        self.0.add_prompt(id, picture, prompt).map_err(|e| e.to_string())
+    }
+    fn follow(&mut self, id: u64, picture: &RgbImage) -> Result<FrameMask, String> {
+        self.0.propagate(id, picture).map_err(|e| e.to_string())
+    }
+}
+
+impl PictureFinder for SharedAiEngine {
+    fn with_session(&self, fast: bool, job: &mut dyn FnMut(&mut dyn PictureSession, &str) -> Result<(), RunEnd>) -> Result<(), RunEnd> {
+        let ran = if fast {
+            self.with_post_scan_fast_segmenter_meta(|seg, meta| Ok(job(&mut SamSession(seg), &meta.summary)))
+        } else {
+            self.with_segmenter(|seg, provider| Ok(job(&mut SamSession(seg), provider)))
+        };
+        ran.unwrap_or_else(|detail| Err(RunEnd::NotStarted(detail)))
+    }
+
+    fn warm_up(self: Arc<Self>, fast: bool) {
+        let load = move || {
+            if let Err(e) = self.with_session(fast, &mut |_, _| Ok(())) {
+                log::debug!("AI Object: loading the models ahead failed: {e:?}");
+            }
+        };
+        std::thread::Builder::new().name("scancraft-ai-object-warmup".into()).spawn(load).ok();
+    }
+}
+
+/// Why looking for the object ended without a result.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RunEnd {
+    Cancelled,
+    /// The models did not load (the raw reason).
+    NotStarted(String),
+    /// A picture could not be looked at (the raw reason).
+    Failed(String),
+}
+
+impl RunEnd {
+    /// What the user reads; the raw reason goes into Details.
+    pub fn message(&self) -> &'static str {
+        match self {
+            RunEnd::Cancelled => "Stopped: the pictures are not all checked",
+            RunEnd::NotStarted(_) => "The AI could not start",
+            RunEnd::Failed(_) => "The AI could not look at the pictures",
+        }
+    }
+
+    pub fn detail(&self) -> &str {
+        match self {
+            RunEnd::Cancelled => "",
+            RunEnd::NotStarted(e) | RunEnd::Failed(e) => e,
+        }
+    }
+}
+
+/// How far a run through all pictures is.
+#[derive(Debug, Default)]
+pub struct RunProgress {
+    pub done: AtomicUsize,
+    /// The pictures are done and their votes go onto the points.
+    pub marking: AtomicBool,
+}
+
+/// A running job of the tool.
+pub struct AiRun {
+    /// Tells its result from that of an older run (also one of a tool closed meanwhile).
+    pub id: u64,
+    /// All pictures (`false`: only the clicked one).
+    pub all: bool,
+    pub cancel: Arc<AtomicBool>,
+    pub progress: Arc<RunProgress>,
+}
+
+impl AiRun {
+    fn new(all: bool) -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        Self { id: NEXT.fetch_add(1, Ordering::Relaxed), all, cancel: Arc::default(), progress: Arc::default() }
+    }
+}
+
+/// What the tool does as soon as the app is free.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Step {
+    /// Look for the object at the clicks in this picture.
+    Look(usize),
+    /// Find it in all pictures and mark the points.
+    All,
+}
+
+/// The object as found in all pictures, on the pass's points.
+pub struct FoundObject {
+    /// One mask per picture (`None`: the picture cannot be read).
+    pub masks: Vec<Option<FrameMask>>,
+    /// One label per point of the pass.
+    pub labels: Vec<PointLabel>,
+    /// What the AI ran on, for Details.
+    pub provider: String,
+}
+
+/// [`FoundObject`] as the card and the view show it.
+pub struct ShownObject {
+    pub labels: Vec<PointLabel>,
+    /// The pass in its own colours with everything Keep Object deletes marked (drawn red).
+    pub layer: Arc<Vec<GpuPoint>>,
+    pub generation: u64,
+    pub provider: String,
+    pub kept: usize,
+    /// Deleted points no picture shows (hidden, out of view, or only in pictures without the object).
+    pub unseen: usize,
+    pub pictures: usize,
+    /// Pictures the object was found in; the others have no vote.
+    pub found_in: usize,
+}
+
+impl ShownObject {
+    pub fn deleted(&self) -> usize {
+        self.labels.len() - self.kept
+    }
+
+    /// The object is missing in more than half of the pictures.
+    pub fn mostly_lost(&self) -> bool {
+        (self.pictures - self.found_in) * 2 > self.pictures
+    }
+}
+
+/// What the card says the tool is doing.
+#[derive(Debug, PartialEq)]
+pub enum AiState {
+    NeedsClick,
+    /// Looking at the clicked picture (or about to).
+    Looking,
+    Checking { done: usize, total: usize },
+    Marking,
+    Stopping,
+    /// Cancelled or failed; Try Again goes on.
+    Stopped(RunEnd),
+    Found,
+}
+
+/// State of the interactive AI Object tool for one target pass.
 pub struct AiPicking {
     pub pass: u32,
     pub pass_name: String,
     /// Pass points in the pass's own coordinate frame (`source.pass_cloud()`).
     pub input: Arc<PointCloud>,
-    /// Pass placement `project <- pass` (for aligning the 3D preview with the pass).
-    pub pass_transform: Transform,
+    /// The same points as the view shows them (project frame, scanner colours).
+    shown: Arc<PointCloud>,
     pub raw_keyframes: Vec<RgbKeyframe>,
     pub decoded: Vec<Option<DecodedKeyframe>>,
     decoded_count: usize,
     decode_rx: Option<Mutex<mpsc::Receiver<(usize, DecodedKeyframe)>>>,
     pub selected: usize,
-    /// Click prompts per keyframe index (`selected -> prompts`).
+    /// Click prompts per picture.
     pub prompts: Vec<Vec<ImagePick>>,
-    /// Per-keyframe masks from prompt preview or full propagation.
+    /// The clicks in their order: the picture and how many prompt points the click added.
+    clicks: Vec<(usize, usize)>,
+    /// Mask per picture, from the click's own look or the run through all pictures.
     pub masks: Vec<Option<FrameMask>>,
-    /// Per-keyframe masked RGBA image ready for upload to an egui texture.
-    pub masked_displays: Vec<Option<ColorImage>>,
-    /// Cached texture for the currently selected keyframe.
+    /// Cached texture for the selected picture.
     pub preview_texture: Option<(usize, u64, egui::TextureHandle)>,
     pub texture_rev: u64,
-    /// 3D per-point labels produced by propagating across all keyframes.
-    pub labels: Option<Vec<PointLabel>>,
-    /// 3D tinted preview cloud placed in the project frame (green = object, red = background).
-    pub preview: Option<CloudLayer>,
-    pub provider_label: String,
-    /// Use the faster 512 px model for interactive clicks & quick propagation (`false` = 1024 px).
+    /// The object in all pictures, for the clicks as they are now.
+    pub found: Option<ShownObject>,
+    /// Use the faster, smaller models.
     pub fast_512: bool,
-    /// Latest keyframe index that needs a follow-up prompt run once the current busy job finishes.
-    pub pending_reprompt: Option<usize>,
-    /// Live propagation progress `(done_keyframes, total_keyframes)` while running.
-    pub propagate_progress: Option<Arc<(AtomicUsize, AtomicUsize)>>,
-    /// Cancellation flag checked between keyframes during propagation.
-    pub propagate_cancel: Option<Arc<AtomicBool>>,
+    pub run: Option<AiRun>,
+    pub next: Option<Step>,
+    /// Why the work stopped before a result, and the step Try Again goes on with.
+    pub stopped: Option<(RunEnd, Step)>,
+    /// The last click found nothing and was taken back.
+    pub nothing_there: bool,
 }
 
 impl AiPicking {
@@ -77,31 +239,62 @@ impl AiPicking {
         pass_transform: Transform,
         raw_keyframes: &[RgbKeyframe],
     ) -> Result<Self, String> {
-        Self::open_with_options(pass, pass_name, input, pass_transform, raw_keyframes, false)
+        Self::open(pass, pass_name, input, None, pass_transform, raw_keyframes, false, 0)
     }
 
-    pub fn open_with_options(
+    /// `shown` is the pass as the view has it, used when it holds the same points; `first` the
+    /// picture to start on (read at once, the others in the background).
+    #[allow(clippy::too_many_arguments)]
+    pub fn open(
         pass: u32,
         pass_name: String,
         input: Arc<PointCloud>,
+        shown: Option<Arc<PointCloud>>,
         pass_transform: Transform,
         raw_keyframes: &[RgbKeyframe],
         fast_512: bool,
+        first: usize,
     ) -> Result<Self, String> {
         if raw_keyframes.is_empty() {
-            return Err("No RGB keyframes in the selected pass".to_string());
+            return Err("This pass has no colour pictures".to_string());
         }
         let n = raw_keyframes.len();
-        let mut decoded: Vec<Option<DecodedKeyframe>> = vec![None; n];
-        let mut decoded_count = 0usize;
-        // Decode the first frame immediately so opening the tool is instant (~4 ms); decode the
-        // rest on a background worker thread.
-        if let Ok(first) = decode_keyframe(&raw_keyframes[0]) {
-            decoded[0] = Some(first);
-            decoded_count = 1;
-        }
-        let decode_rx = if n > 1 {
-            let rest: Vec<(usize, RgbKeyframe)> = raw_keyframes.iter().enumerate().skip(1).map(|(i, k)| (i, k.clone())).collect();
+        let first = first.min(n - 1);
+        let shown = shown.filter(|s| s.len() == input.len()).unwrap_or_else(|| {
+            let placed = input.points.iter().map(|p| {
+                let mut q = *p;
+                q.position = pass_transform.transform_point3(Vec3::from(p.position)).to_array();
+                q.normal = (pass_transform.rotation * Vec3::from(p.normal)).to_array();
+                q
+            });
+            Arc::new(PointCloud::from_points(placed.collect()))
+        });
+        let mut picking = Self {
+            pass,
+            pass_name,
+            input,
+            shown,
+            raw_keyframes: raw_keyframes.to_vec(),
+            decoded: vec![None; n],
+            decoded_count: 0,
+            decode_rx: None,
+            selected: first,
+            prompts: vec![Vec::new(); n],
+            clicks: Vec::new(),
+            masks: vec![None; n],
+            preview_texture: None,
+            texture_rev: 1,
+            found: None,
+            fast_512,
+            run: None,
+            next: None,
+            stopped: None,
+            nothing_there: false,
+        };
+        // The first picture at once (about 4 ms), the rest on a thread of its own.
+        let _ = picking.ensure_decoded(first);
+        if n > 1 {
+            let rest: Vec<(usize, RgbKeyframe)> = raw_keyframes.iter().cloned().enumerate().filter(|(i, _)| *i != first).collect();
             let (tx, rx) = mpsc::channel();
             std::thread::spawn(move || {
                 for (i, kf) in rest {
@@ -112,39 +305,16 @@ impl AiPicking {
                     }
                 }
             });
-            Some(Mutex::new(rx))
-        } else {
-            None
-        };
-        Ok(Self {
-            pass,
-            pass_name,
-            input,
-            pass_transform,
-            raw_keyframes: raw_keyframes.to_vec(),
-            decoded,
-            decoded_count,
-            decode_rx,
-            selected: 0,
-            prompts: vec![Vec::new(); n],
-            masks: vec![None; n],
-            masked_displays: vec![None; n],
-            preview_texture: None,
-            texture_rev: 1,
-            labels: None,
-            preview: None,
-            provider_label: String::new(),
-            fast_512,
-            pending_reprompt: None,
-            propagate_progress: None,
-            propagate_cancel: None,
-        })
+            picking.decode_rx = Some(Mutex::new(rx));
+        }
+        Ok(picking)
     }
 
     pub fn keyframe_count(&self) -> usize {
         self.raw_keyframes.len()
     }
 
+    #[cfg(test)]
     pub fn decoded_count(&self) -> usize {
         self.decoded_count
     }
@@ -195,34 +365,23 @@ impl AiPicking {
         self.decoded[idx].as_ref()
     }
 
-    /// Ensures every keyframe is decoded before full propagation.
-    pub fn ensure_all_decoded(&mut self) -> Vec<(RgbKeyframe, RgbImage)> {
+    /// Every picture for a run, in their order; those not read yet are read by the run.
+    pub fn pictures(&mut self) -> Vec<RunPicture> {
         let _ = self.drain_decoded();
-        let n = self.raw_keyframes.len();
-        let mut out = Vec::with_capacity(n);
-        for i in 0..n {
-            if let Some(dk) = self.ensure_decoded(i) {
-                out.push((dk.kf.clone(), dk.rgb.clone()));
-            }
-        }
-        out
+        self.raw_keyframes.iter().zip(&self.decoded).map(|(kf, d)| (kf.clone(), d.as_ref().map(|d| Arc::clone(&d.rgb)))).collect()
     }
 
-    pub fn current_raw_keyframe(&self) -> &RgbKeyframe {
-        &self.raw_keyframes[self.selected.min(self.raw_keyframes.len() - 1)]
+    pub fn select(&mut self, picture: usize) {
+        self.selected = picture.min(self.keyframe_count() - 1);
+        self.preview_texture = None;
     }
 
     pub fn current_dimensions(&self) -> (u32, u32) {
-        let kf = self.current_raw_keyframe();
-        if let Some(dk) = self.decoded.get(self.selected).and_then(|d| d.as_ref()) {
-            (dk.rgb.width, dk.rgb.height)
-        } else {
-            (kf.camera.width.max(1), kf.camera.height.max(1))
+        let kf = &self.raw_keyframes[self.selected];
+        match &self.decoded[self.selected] {
+            Some(dk) => (dk.rgb.width, dk.rgb.height),
+            None => (kf.camera.width.max(1), kf.camera.height.max(1)),
         }
-    }
-
-    pub fn current_prompts(&self) -> &[ImagePick] {
-        &self.prompts[self.selected.min(self.prompts.len() - 1)]
     }
 
     pub fn current_mask(&self) -> Option<&FrameMask> {
@@ -249,86 +408,225 @@ impl AiPicking {
         Some(fp)
     }
 
-    pub fn set_prompt_result(&mut self, kf_idx: usize, mask: FrameMask, overlay: ColorImage) {
-        if kf_idx < self.masks.len() {
-            self.masks[kf_idx] = Some(mask);
-            self.masked_displays[kf_idx] = Some(overlay);
-            self.texture_rev += 1;
-            self.preview_texture = None;
+    /// The clicks of the live choice, on the picture they were made on.
+    pub fn seed(&mut self, picture: usize, picks: Vec<ImagePick>) {
+        if picture >= self.keyframe_count() || picks.is_empty() {
+            return;
+        }
+        self.clicks = vec![(picture, 1); picks.len()];
+        self.prompts[picture] = picks;
+        self.select(picture);
+        self.clicks_changed();
+        self.next = Some(Step::Look(picture));
+    }
+
+    /// Takes a click on the selected picture: the object is looked for again with all clicks, also
+    /// in the middle of a run. `Err` says why the click cannot be used.
+    pub fn click(&mut self, pick: ImagePick) -> Result<(), &'static str> {
+        let at = self.selected;
+        let mut added = 1;
+        // "Not this" alone names no object: a spot of what was found in this picture goes with it.
+        if !pick.positive && !self.prompts[at].iter().any(|p| p.positive) {
+            let object = self.masks[at].as_ref().filter(|m| !m.status.is_lost()).map(|m| &m.mask);
+            let Some((x, y)) = object.and_then(crate::live_ai::mask_anchor) else {
+                return Err("Click the object in this picture first, then what does not belong to it");
+            };
+            let (w, h) = self.current_dimensions();
+            self.prompts[at].push(ImagePick { x: x * w.saturating_sub(1) as f32, y: y * h.saturating_sub(1) as f32, positive: true });
+            added = 2;
+        }
+        self.prompts[at].push(pick);
+        self.clicks.push((at, added));
+        self.clicks_changed();
+        self.next = Some(Step::Look(at));
+        Ok(())
+    }
+
+    /// Takes the last click back and shows its picture.
+    pub fn undo_click(&mut self) {
+        let Some((at, _)) = self.clicks.last().copied() else { return };
+        if let Some(run) = &self.run {
+            run.cancel.store(true, Ordering::Relaxed);
+        }
+        self.take_back_click(at);
+        self.select(at);
+        self.clicks_changed();
+        self.next = match (self.prompts[at].is_empty(), self.any_prompts()) {
+            (false, _) => Some(Step::Look(at)),
+            (true, true) => Some(Step::All),
+            (true, false) => None,
+        };
+    }
+
+    pub fn can_undo_click(&self) -> bool {
+        !self.clicks.is_empty()
+    }
+
+    fn take_back_click(&mut self, picture: usize) {
+        let Some(i) = self.clicks.iter().rposition(|(p, _)| *p == picture) else { return };
+        let (_, added) = self.clicks.remove(i);
+        let left = self.prompts[picture].len().saturating_sub(added);
+        self.prompts[picture].truncate(left);
+        self.masks[picture] = None;
+        self.texture_rev += 1;
+    }
+
+    /// The result no longer fits the clicks: it goes, and a running search for the old clicks stops.
+    fn clicks_changed(&mut self) {
+        self.found = None;
+        self.stopped = None;
+        self.nothing_there = false;
+        self.texture_rev += 1;
+        if let Some(run) = self.run.as_ref().filter(|r| r.all || !self.any_prompts()) {
+            run.cancel.store(true, Ordering::Relaxed);
         }
     }
 
-    pub fn set_propagation_result(
-        &mut self,
-        masks: Vec<FrameMask>,
-        labels: Vec<PointLabel>,
-        provider_label: String,
-        generation: u64,
-    ) {
-        let n = self.raw_keyframes.len();
-        for (i, m) in masks.into_iter().enumerate() {
-            if i < n {
-                let _ = self.ensure_decoded(i);
-                if let Some(dk) = self.decoded[i].as_ref() {
-                    let overlay = build_overlay_image(&dk.rgb, &m.mask, &self.prompts[i]);
-                    self.masked_displays[i] = Some(overlay);
+    /// Switches between the fast and the exact models; a result is worked out again.
+    pub fn set_fast(&mut self, fast: bool) {
+        if self.fast_512 == fast {
+            return;
+        }
+        self.fast_512 = fast;
+        if self.any_prompts() {
+            let next = self.next.take().or(Some(Step::All));
+            self.clicks_changed();
+            self.next = next;
+        }
+    }
+
+    /// Cancel: the running search stops, nothing waits.
+    pub fn cancel(&mut self) {
+        let waiting = self.next.take();
+        match &self.run {
+            Some(run) => run.cancel.store(true, Ordering::Relaxed),
+            None => self.stopped = waiting.map(|step| (RunEnd::Cancelled, step)),
+        }
+    }
+
+    pub fn try_again(&mut self) {
+        if let Some((_, step)) = self.stopped.take() {
+            self.next = Some(step);
+        }
+    }
+
+    /// Notes a job as started; its result comes back with the run's id.
+    pub fn start_run(&mut self, all: bool) -> &AiRun {
+        self.stopped = None;
+        self.run.insert(AiRun::new(all))
+    }
+
+    pub fn is_run(&self, id: u64) -> bool {
+        self.run.as_ref().is_some_and(|r| r.id == id)
+    }
+
+    /// The clicked picture was looked at. Found: all pictures are next. Nothing there: the click
+    /// is taken back.
+    pub fn looked(&mut self, picture: usize, result: Result<FrameMask, RunEnd>) {
+        let cancelled = self.run.take().is_some_and(|r| r.cancel.load(Ordering::Relaxed));
+        let step = Step::Look(picture);
+        match result {
+            _ if cancelled => self.stop(RunEnd::Cancelled, step),
+            Err(why) => self.stop(why, step),
+            Ok(mask) => {
+                let lost = mask.status.is_lost();
+                self.masks[picture] = Some(mask);
+                self.texture_rev += 1;
+                if lost && self.next != Some(step) {
+                    self.take_back_click(picture);
+                    self.nothing_there = true;
+                    if self.next.is_none() {
+                        self.next = match (self.prompts[picture].is_empty(), self.any_prompts()) {
+                            (false, _) => Some(step),
+                            (true, true) => Some(Step::All),
+                            (true, false) => None,
+                        };
+                    }
+                } else if self.next.is_none() {
+                    self.next = Some(Step::All);
                 }
-                self.masks[i] = Some(m);
             }
         }
-        let colored = colored_preview_points(&self.input.points, &labels, &self.pass_transform);
-        self.preview = Some(CloudLayer::new(PointCloud::from_points(colored), generation));
-        self.labels = Some(labels);
-        self.provider_label = provider_label;
-        self.propagate_progress = None;
-        self.propagate_cancel = None;
+    }
+
+    /// All pictures were checked. A result for clicks that changed meanwhile is dropped.
+    pub fn checked_all(&mut self, result: Result<FoundObject, RunEnd>, generation: u64) {
+        let cancelled = self.run.take().is_some_and(|r| r.cancel.load(Ordering::Relaxed));
+        let found = match result {
+            _ if cancelled => return self.stop(RunEnd::Cancelled, Step::All),
+            Err(why) => return self.stop(why, Step::All),
+            Ok(found) => found,
+        };
+        let count = |of: fn(&PointLabel) -> bool| found.labels.iter().filter(|l| of(l)).count();
+        self.found = Some(ShownObject {
+            layer: Arc::new(self.shown.points.iter().zip(&found.labels).map(|(p, l)| GpuPoint::from_point(p).marked(*l != PointLabel::Object)).collect()),
+            generation,
+            provider: found.provider,
+            kept: count(|l| *l == PointLabel::Object),
+            unseen: count(|l| matches!(l, PointLabel::Occluded | PointLabel::OutOfView)),
+            pictures: found.masks.len(),
+            found_in: found.masks.iter().flatten().filter(|m| !m.status.is_lost()).count(),
+            labels: found.labels,
+        });
+        self.nothing_there = false;
+        self.masks = found.masks;
+        self.masks.resize(self.raw_keyframes.len(), None);
         self.texture_rev += 1;
-        self.preview_texture = None;
     }
 
-    pub fn kept_count(&self) -> usize {
-        self.labels
-            .as_ref()
-            .map(|l| l.iter().filter(|lbl| **lbl == PointLabel::Object).count())
-            .unwrap_or(0)
+    /// A job ended without a result: what waits goes on, else the card says why it stopped.
+    pub fn stop(&mut self, why: RunEnd, step: Step) {
+        self.run = None;
+        if self.next.is_none() && self.any_prompts() {
+            self.stopped = Some((why, step));
+        }
     }
 
-    pub fn filter_pass_cloud(&self) -> Option<PointCloud> {
-        let labels = self.labels.as_ref()?;
-        let kept: Vec<Point3D> = self
-            .input
-            .points
-            .iter()
-            .zip(labels)
-            .filter(|(_, lbl)| **lbl == PointLabel::Object)
-            .map(|(p, _)| *p)
-            .collect();
-        Some(PointCloud::from_points(kept))
+    pub fn state(&self) -> AiState {
+        if let Some(run) = &self.run {
+            let p = &run.progress;
+            return match () {
+                _ if run.cancel.load(Ordering::Relaxed) && self.next.is_none() => AiState::Stopping,
+                _ if !run.all || self.next.is_some() => AiState::Looking,
+                _ if p.marking.load(Ordering::Relaxed) => AiState::Marking,
+                _ => AiState::Checking { done: p.done.load(Ordering::Relaxed), total: self.keyframe_count() },
+            };
+        }
+        match (&self.next, &self.stopped, &self.found) {
+            (Some(_), ..) => AiState::Looking,
+            (_, Some((why, _)), _) => AiState::Stopped(why.clone()),
+            (.., Some(_)) => AiState::Found,
+            _ => AiState::NeedsClick,
+        }
+    }
+
+    /// The object's points, in the pass's own frame.
+    pub fn kept_cloud(&self) -> Option<PointCloud> {
+        let found = self.found.as_ref()?;
+        let kept = self.input.points.iter().zip(&found.labels).filter(|(_, l)| **l == PointLabel::Object).map(|(p, _)| *p);
+        Some(PointCloud::from_points(kept.collect()))
     }
 
     pub fn texture(&mut self, ctx: &egui::Context) -> &egui::TextureHandle {
-        let idx = self.selected.min(self.raw_keyframes.len().saturating_sub(1));
+        let idx = self.selected;
         let stale = self
             .preview_texture
             .as_ref()
             .is_none_or(|(k, rev, _)| *k != idx || *rev != self.texture_rev);
         if stale {
             let _ = self.ensure_decoded(idx);
-            let img = if let Some(overlay) = self.masked_displays[idx].as_ref() {
-                overlay.clone()
-            } else if let Some(dk) = self.decoded[idx].as_ref() {
-                if !self.prompts[idx].is_empty() {
+            let img = match (&self.decoded[idx], &self.masks[idx]) {
+                (Some(dk), Some(m)) => build_overlay_image(&dk.rgb, &m.mask, &self.prompts[idx]),
+                (Some(dk), None) if !self.prompts[idx].is_empty() => {
                     let empty = Mask2D {
                         width: dk.rgb.width,
                         height: dk.rgb.height,
                         data: vec![0u8; (dk.rgb.width * dk.rgb.height) as usize],
                     };
                     build_overlay_image(&dk.rgb, &empty, &self.prompts[idx])
-                } else {
-                    dk.display.clone()
                 }
-            } else {
-                ColorImage::example()
+                (Some(dk), None) => dk.display.clone(),
+                (None, _) => ColorImage::example(),
             };
             let tex = ctx.load_texture(
                 format!("ai-kf-{}-{}", self.pass, idx),
@@ -339,6 +637,32 @@ impl AiPicking {
         }
         &self.preview_texture.as_ref().unwrap().2
     }
+}
+
+/// The picture that shows the most of the scan in its middle and is sharp: where the tool starts.
+pub fn best_picture(points: &[Point3D], pictures: &[RgbKeyframe]) -> usize {
+    /// Enough points to compare the views.
+    const SAMPLE: usize = 4000;
+    let step = points.len().div_ceil(SAMPLE).max(1);
+    let sample: Vec<Vec3> = points.iter().step_by(step).map(|p| Vec3::from(p.position)).collect();
+    let mut sharp: Vec<f32> = pictures.iter().map(|k| k.sharpness.max(0.0)).collect();
+    sharp.sort_by(f32::total_cmp);
+    let usual = sharp.get(sharp.len() / 2).copied().unwrap_or(0.0).max(1e-3);
+    let score = |k: &RgbKeyframe| {
+        let (w, h) = (k.camera.width as f32, k.camera.height as f32);
+        // The middle: 60 % of the width and height.
+        let middle = |x: f32, size: f32| (x - size / 2.0).abs() <= 0.3 * size;
+        let shown = sample.iter().filter(|p| k.project_world(**p).is_some_and(|(px, _)| middle(px.x, w) && middle(px.y, h))).count();
+        shown as f32 * k.sharpness.max(0.0) / (k.sharpness.max(0.0) + usual)
+    };
+    let mut best = (0, f32::NEG_INFINITY);
+    for (i, k) in pictures.iter().enumerate() {
+        let s = score(k);
+        if s > best.1 {
+            best = (i, s);
+        }
+    }
+    best.0
 }
 
 /// Extracts initial keyframe index and image-pixel prompts from a recorded `live_mask.bin` event stream.
@@ -406,27 +730,17 @@ pub fn seed_prompts_from_live_masks(
     Some((best_idx, picks))
 }
 
-pub fn decode_keyframe(kf: &RgbKeyframe) -> Result<DecodedKeyframe, String> {
+fn read_picture(kf: &RgbKeyframe) -> Result<RgbImage, String> {
     let img = image::load_from_memory(&kf.jpeg)
         .map_err(|e| format!("Decode keyframe {}: {e}", kf.id))?
         .to_rgb8();
-    let (w, h) = (img.width(), img.height());
-    let data = img.into_raw();
-    let mut rgba = Vec::with_capacity((w * h * 4) as usize);
-    for px in data.chunks_exact(3) {
-        rgba.extend_from_slice(&[px[0], px[1], px[2], 255]);
-    }
-    let display = ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba);
-    Ok(DecodedKeyframe {
-        kf: kf.clone(),
-        rgb: RgbImage {
-            width: w,
-            height: h,
-            channels: 3,
-            data,
-        },
-        display,
-    })
+    Ok(RgbImage { width: img.width(), height: img.height(), channels: 3, data: img.into_raw() })
+}
+
+pub fn decode_keyframe(kf: &RgbKeyframe) -> Result<DecodedKeyframe, String> {
+    let rgb = read_picture(kf)?;
+    let display = ColorImage::from_rgb([rgb.width as usize, rgb.height as usize], &rgb.data);
+    Ok(DecodedKeyframe { kf: kf.clone(), rgb: Arc::new(rgb), display })
 }
 
 /// Composites a translucent green object tint and green/red prompt markers over `rgb`.
@@ -477,184 +791,120 @@ fn draw_crosshair(pixels: &mut [Color32], w: usize, h: usize, cx: i32, cy: i32, 
     }
 }
 
-/// Colours 3D preview points in green (kept object), red (dropped background), or muted grey (unseen).
-pub fn colored_preview_points(
-    pass_points: &[Point3D],
-    labels: &[PointLabel],
-    pass_transform: &Transform,
-) -> Vec<Point3D> {
-    let keep = ColorRgba::new(72, 200, 120, 255);
-    let drop = ColorRgba::new(220, 75, 75, 255);
-    let unseen = ColorRgba::new(135, 140, 150, 255);
-    pass_points
-        .iter()
-        .zip(labels)
-        .map(|(p, lbl)| {
-            let mut q = *p;
-            q.position = pass_transform.transform_point3(Vec3::from(p.position)).to_array();
-            q.normal = (pass_transform.rotation * Vec3::from(p.normal)).to_array();
-            q.color = match lbl {
-                PointLabel::Object => keep,
-                PointLabel::Background => drop,
-                PointLabel::Occluded | PointLabel::OutOfView => unseen,
-            };
-            q
-        })
-        .collect()
+/// A picture for a run: read already, or `None` to be read by the run.
+pub type RunPicture = (RgbKeyframe, Option<Arc<RgbImage>>);
+
+/// Looks for the object at the clicks of one picture.
+pub fn look_at_picture(finder: &dyn PictureFinder, id: u64, rgb: &RgbImage, prompt: &FramePrompt, fast: bool) -> Result<FrameMask, RunEnd> {
+    let mut mask = None;
+    finder.with_session(fast, &mut |session, _| {
+        session.reset();
+        mask = Some(session.clicked(id, rgb, prompt).map_err(RunEnd::Failed)?);
+        Ok(())
+    })?;
+    mask.ok_or_else(|| RunEnd::Failed("no mask".to_string()))
 }
 
-/// Evaluates SAM 2.1 on a single prompted keyframe (fast immediate visual feedback).
-#[cfg(test)]
-pub fn run_single_keyframe(
-    engine: &SharedAiEngine,
-    rgb: &RgbImage,
-    prompt: &FramePrompt,
-    picks: &[ImagePick],
-    frame_index: u64,
-) -> Result<(FrameMask, ColorImage), String> {
-    run_single_keyframe_with(engine, rgb, prompt, picks, frame_index, false)
+fn check_cancel(cancel: Option<&AtomicBool>) -> Result<(), RunEnd> {
+    match cancel {
+        Some(c) if c.load(Ordering::Relaxed) => Err(RunEnd::Cancelled),
+        _ => Ok(()),
+    }
 }
 
-pub fn run_single_keyframe_with(
-    engine: &SharedAiEngine,
-    rgb: &RgbImage,
-    prompt: &FramePrompt,
-    picks: &[ImagePick],
-    frame_index: u64,
-    fast_512: bool,
-) -> Result<(FrameMask, ColorImage), String> {
-    let run_on = |seg: &mut scancraft_segment::Sam2VideoSegmenter| {
-        seg.reset();
-        seg.add_prompt(frame_index, rgb, prompt)
-            .map_err(|e| format!("SAM 2.1 prompt failed: {e}"))
-    };
-    let mask = if fast_512 {
-        engine.with_post_scan_fast_segmenter_meta(|seg, _| run_on(seg))?
-    } else {
-        engine.with_segmenter(|seg, _| run_on(seg))?
-    };
-    let overlay = build_overlay_image(rgb, &mask.mask, picks);
-    Ok((mask, overlay))
-}
-
-/// Propagates SAM 2.1 forward and backward from the prompted keyframes across the whole keyframe
-/// sequence, then projects every view's 2D mask onto `pass_points` with depth-buffer occlusion.
-#[cfg(test)]
-pub fn propagate_and_project_3d(
-    engine: &SharedAiEngine,
-    keyframes: &[(RgbKeyframe, RgbImage)],
-    prompts_by_kf: &[Option<FramePrompt>],
-    pass_points: &[Point3D],
-) -> Result<(Vec<FrameMask>, Vec<PointLabel>, String), String> {
-    propagate_and_project_3d_with(engine, keyframes, prompts_by_kf, pass_points, false, None, None)
-}
-
-fn run_propagation(
-    seg: &mut scancraft_segment::Sam2VideoSegmenter,
-    provider: &str,
-    keyframes: &[(RgbKeyframe, RgbImage)],
-    prompts_by_kf: &[Option<FramePrompt>],
-    anchor: usize,
-    out_masks: &mut [Option<FrameMask>],
-    progress: Option<&(AtomicUsize, AtomicUsize)>,
+/// Follows the object from the first clicked picture to both ends. A picture that cannot be read
+/// gets no mask.
+fn find_in_pictures(
+    session: &mut dyn PictureSession,
+    pictures: &[RunPicture],
+    prompts: &[Option<FramePrompt>],
+    first: usize,
+    masks: &mut [Option<FrameMask>],
+    progress: Option<&RunProgress>,
     cancel: Option<&AtomicBool>,
-) -> Result<String, String> {
-    let n = keyframes.len();
-    let step = |seg: &mut scancraft_segment::Sam2VideoSegmenter, idx: usize| -> Result<FrameMask, String> {
-        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
-            return Err("Segmentation cancelled".to_string());
-        }
-        let (kf, rgb) = &keyframes[idx];
-        let m = match &prompts_by_kf[idx] {
-            Some(prompt) => seg.add_prompt(kf.id, rgb, prompt),
-            None => seg.propagate(kf.id, rgb),
-        }
-        .map_err(|e| format!("SAM 2.1 failed on keyframe {}: {e}", kf.id))?;
-        if let Some((done, _)) = progress {
-            done.fetch_add(1, Ordering::Relaxed);
-        }
-        Ok(m)
+) -> Result<(), RunEnd> {
+    let step = |session: &mut dyn PictureSession, i: usize| -> Result<Option<FrameMask>, RunEnd> {
+        check_cancel(cancel)?;
+        let (kf, read) = &pictures[i];
+        let Some(rgb) = read.clone().or_else(|| read_picture(kf).ok().map(Arc::new)) else { return Ok(None) };
+        let mask = match &prompts[i] {
+            Some(prompt) => session.clicked(kf.id, &rgb, prompt),
+            None => session.follow(kf.id, &rgb),
+        };
+        mask.map(Some).map_err(|e| RunEnd::Failed(format!("picture {}: {e}", i + 1)))
     };
-    seg.reset();
-    for idx in anchor..n {
-        out_masks[idx] = Some(step(seg, idx)?);
+    let count = || {
+        if let Some(p) = progress {
+            p.done.fetch_add(1, Ordering::Relaxed);
+        }
+    };
+    session.reset();
+    for i in first..pictures.len() {
+        masks[i] = step(session, i)?;
+        count();
     }
-    if anchor > 0 {
-        seg.reset();
-        for idx in (0..=anchor).rev() {
-            let m = step(seg, idx)?;
-            out_masks[idx].get_or_insert(m);
+    if first > 0 {
+        session.reset();
+        // The clicked picture again, so the way back starts from the object too.
+        step(session, first)?;
+        for i in (0..first).rev() {
+            masks[i] = step(session, i)?;
+            count();
         }
     }
-    Ok(provider.to_string())
+    Ok(())
 }
 
-pub fn propagate_and_project_3d_with(
-    engine: &SharedAiEngine,
-    keyframes: &[(RgbKeyframe, RgbImage)],
-    prompts_by_kf: &[Option<FramePrompt>],
-    pass_points: &[Point3D],
-    fast_512: bool,
-    progress: Option<&(AtomicUsize, AtomicUsize)>,
+/// Finds the clicked object in every picture, then votes the masks onto `points` (own frame of the
+/// pass), with the points hidden in a picture left out of its vote. `cancel` stops it between
+/// pictures and between votes.
+pub fn find_object(
+    finder: &dyn PictureFinder,
+    pictures: &[RunPicture],
+    prompts: &[Option<FramePrompt>],
+    points: &[Point3D],
+    fast: bool,
+    progress: Option<&RunProgress>,
     cancel: Option<&AtomicBool>,
-) -> Result<(Vec<FrameMask>, Vec<PointLabel>, String), String> {
-    let n = keyframes.len();
-    if n == 0 {
-        return Err("No RGB keyframes to propagate".to_string());
-    }
-    let anchor = prompts_by_kf
-        .iter()
-        .position(|p| p.is_some())
-        .ok_or_else(|| "Click on a keyframe first to mark the object".to_string())?;
-
-    let mut out_masks: Vec<Option<FrameMask>> = vec![None; n];
-    let provider_label = if fast_512 {
-        engine.with_post_scan_fast_segmenter_meta(|seg, meta| {
-            run_propagation(seg, &meta.summary, keyframes, prompts_by_kf, anchor, &mut out_masks, progress, cancel)
-        })?
-    } else {
-        engine.with_segmenter(|seg, provider| {
-            run_propagation(seg, provider, keyframes, prompts_by_kf, anchor, &mut out_masks, progress, cancel)
-        })?
+) -> Result<FoundObject, RunEnd> {
+    let Some(first) = prompts.iter().position(|p| p.is_some()) else {
+        return Err(RunEnd::Failed("no click".to_string()));
     };
-
-    let masks: Vec<FrameMask> = out_masks
-        .into_iter()
-        .collect::<Option<Vec<_>>>()
-        .ok_or_else(|| "Incomplete SAM 2.1 propagation".to_string())?;
-
-    let labels = project_masks_to_points(keyframes, &masks, pass_points, &Project3DConfig::default());
-    Ok((masks, labels, provider_label))
+    let mut masks: Vec<Option<FrameMask>> = vec![None; pictures.len()];
+    let mut provider = String::new();
+    finder.with_session(fast, &mut |session, runs_on| {
+        provider = runs_on.to_string();
+        find_in_pictures(session, pictures, prompts, first, &mut masks, progress, cancel)
+    })?;
+    if let Some(p) = progress {
+        p.marking.store(true, Ordering::Relaxed);
+    }
+    let labels = vote_masks(pictures.iter().map(|(kf, _)| kf).zip(&masks), points, &Project3DConfig::default(), cancel)?;
+    Ok(FoundObject { masks, labels, provider })
 }
 
-/// Model-free multi-view 3D labeling given masks and calibrated posed keyframes.
-pub fn project_masks_to_points(
-    keyframes: &[(RgbKeyframe, RgbImage)],
-    masks: &[FrameMask],
-    pass_points: &[Point3D],
+/// Labels every point by the pictures that show it. Pictures the object was not found in have no
+/// vote: their empty mask would call the object background.
+pub fn vote_masks<'a>(
+    pictures: impl Iterator<Item = (&'a RgbKeyframe, &'a Option<FrameMask>)>,
+    points: &[Point3D],
     cfg: &Project3DConfig,
-) -> Vec<PointLabel> {
-    let world_pts: Vec<Vec3> = pass_points.iter().map(|p| Vec3::from(p.position)).collect();
-    let mut voter = MultiViewVoter::new(world_pts.len());
-    for ((kf, _), fm) in keyframes.iter().zip(masks) {
+    cancel: Option<&AtomicBool>,
+) -> Result<Vec<PointLabel>, RunEnd> {
+    let mut voter = MultiViewVoter::new(points.len());
+    for (kf, mask) in pictures {
+        check_cancel(cancel)?;
+        let Some(mask) = mask.as_ref().filter(|m| !m.status.is_lost()) else { continue };
         // Keyframes store sensor poses in the pass coordinate frame; transform into sensor frame
         // for z-buffer construction and 3D projection.
-        let sensor_pts: Vec<Vec3> = world_pts
-            .iter()
-            .map(|p| kf.sensor_pose.inverse().transform_point3(*p))
-            .collect();
+        let to_sensor = kf.sensor_pose.inverse();
+        let sensor_pts: Vec<Vec3> = points.iter().map(|p| to_sensor.transform_point3(Vec3::from(p.position))).collect();
         let zbuf = ColorDepthBuffer::from_sensor_points(&sensor_pts, &kf.camera, 1);
-        let view_labels = scancraft_segment::project3d::label_points_from_mask(
-            &sensor_pts,
-            None,
-            &kf.camera,
-            &zbuf,
-            &fm.mask,
-            cfg,
-        );
+        let view_labels = scancraft_segment::project3d::label_points_from_mask(&sensor_pts, None, &kf.camera, &zbuf, &mask.mask, cfg);
         voter.add_view(&view_labels);
     }
-    voter.resolve(0.5)
+    check_cancel(cancel)?;
+    Ok(voter.resolve(0.5))
 }
 
 #[cfg(test)]
@@ -664,49 +914,79 @@ mod tests {
     use scancraft_core::{ColorCamera, ColorFrame, PinholeIntrinsics};
     use scancraft_segment::{FrameTimings, TrackingStatus};
 
-    #[test]
-    fn projects_and_votes_masks_onto_3d_pass_points() {
+    /// A picture of `size` pixels; `at`: where the camera stands (pass frame).
+    fn view(id: u64, size: u32, focal: f32, at: Vec3, sharpness: f32) -> RgbKeyframe {
+        let half = size as f32 / 2.0;
         let cam = Arc::new(ColorCamera {
-            width: 64,
-            height: 64,
-            intrinsics: PinholeIntrinsics { fx: 100.0, fy: 100.0, cx: 32.0, cy: 32.0 },
+            width: size,
+            height: size,
+            intrinsics: PinholeIntrinsics { fx: focal, fy: focal, cx: half, cy: half },
             distortion: [0.0; 5],
             rotation: Mat3::IDENTITY,
             translation: Vec3::ZERO,
         });
-        let rgb = RgbImage { width: 64, height: 64, channels: 3, data: vec![120; 64 * 64 * 3] };
-        let frame = ColorFrame { image: rgb.clone(), jpeg: None, timestamp_ms: 0, camera: Some(cam.clone()) };
-        let kf = RgbKeyframe::new(0, &frame, cam, Transform::default(), 50.0, 0).unwrap();
+        let rgb = RgbImage { width: size, height: size, channels: 3, data: vec![120; (size * size * 3) as usize] };
+        let frame = ColorFrame { image: rgb, jpeg: None, timestamp_ms: id, camera: Some(cam.clone()) };
+        RgbKeyframe::new(id, &frame, cam, Transform::from_translation(at), sharpness, id).unwrap()
+    }
 
-        let mut mask_data = vec![0u8; 64 * 64];
-        for y in 24..40 {
-            for x in 24..40 {
-                mask_data[y * 64 + x] = 255;
-            }
-        }
-        let fm = FrameMask {
+    fn mask(size: u32, inside: impl Fn(u32, u32) -> bool, status: TrackingStatus) -> Option<FrameMask> {
+        let data = (0..size * size).map(|i| if inside(i % size, i / size) { 255 } else { 0 }).collect();
+        Some(FrameMask {
             frame_index: 0,
-            mask: Mask2D { width: 64, height: 64, data: mask_data },
+            mask: Mask2D { width: size, height: size, data },
             iou_score: 0.98,
             stability_score: 0.99,
             object_score_logit: 5.0,
-            status: TrackingStatus::Tracked,
+            status,
             timings: FrameTimings::default(),
-        };
+        })
+    }
 
-        // Scanner +Y forward maps to optical +Z = 200 mm.
-        let pts = vec![
-            Point3D::new([0.0, 200.0, 0.0]),   // center -> (32, 32) inside mask
-            Point3D::new([40.0, 200.0, 0.0]),  // right -> (52, 32) outside mask
-            Point3D::new([0.0, 300.0, 0.0]),   // occluded behind center point
-        ];
-        let labels = project_masks_to_points(&[(kf, rgb)], &[fm], &pts, &Project3DConfig::default());
-        assert_eq!(labels[0], PointLabel::Object);
-        assert_eq!(labels[1], PointLabel::Background);
-        assert_eq!(labels[2], PointLabel::OutOfView);
+    fn lost() -> TrackingStatus {
+        TrackingStatus::Lost { reason: scancraft_segment::LostReason::EmptyMask }
+    }
 
-        let colored = colored_preview_points(&pts, &labels, &Transform::default());
-        assert_ne!(colored[0].color, colored[1].color);
+    /// The scanner looks along +Y: a point in the middle of the picture, one beside it, one
+    /// hidden behind the first.
+    fn three_points() -> Vec<Point3D> {
+        vec![Point3D::new([0.0, 200.0, 0.0]), Point3D::new([40.0, 200.0, 0.0]), Point3D::new([0.0, 300.0, 0.0])]
+    }
+
+    #[test]
+    fn projects_and_votes_masks_onto_3d_pass_points() {
+        let kf = view(0, 64, 100.0, Vec3::ZERO, 50.0);
+        let middle = mask(64, |x, y| (24..40).contains(&x) && (24..40).contains(&y), TrackingStatus::Tracked);
+        let labels = vote_masks([(&kf, &middle)].into_iter(), &three_points(), &Project3DConfig::default(), None).unwrap();
+        assert_eq!(labels, [PointLabel::Object, PointLabel::Background, PointLabel::OutOfView]);
+    }
+
+    #[test]
+    fn pictures_without_the_object_have_no_vote() {
+        let kf = view(0, 64, 100.0, Vec3::ZERO, 50.0);
+        let middle = mask(64, |x, y| (24..40).contains(&x) && (24..40).contains(&y), TrackingStatus::Tracked);
+        let empty = mask(64, |_, _| false, lost());
+        let cfg = Project3DConfig::default();
+        // Found once, lost twice, one picture cannot be read: the one that has it decides.
+        let votes = [(&kf, &middle), (&kf, &empty), (&kf, &empty), (&kf, &None)];
+        let labels = vote_masks(votes.into_iter(), &three_points(), &cfg, None).unwrap();
+        assert_eq!(labels[..2], [PointLabel::Object, PointLabel::Background]);
+        // Lost everywhere: no picture says anything about any point.
+        let labels = vote_masks([(&kf, &empty)].into_iter(), &three_points(), &cfg, None).unwrap();
+        assert_eq!(labels, [PointLabel::OutOfView; 3]);
+        // Cancel also ends the marking.
+        let stop = AtomicBool::new(true);
+        assert_eq!(vote_masks([(&kf, &middle)].into_iter(), &three_points(), &cfg, Some(&stop)), Err(RunEnd::Cancelled));
+    }
+
+    #[test]
+    fn the_best_picture_shows_most_of_the_scan_in_its_middle_and_is_sharp() {
+        let points: Vec<Point3D> = (-10..=10).flat_map(|x| (-10..=10).map(move |z| Point3D::new([x as f32, 200.0, z as f32]))).collect();
+        let at = |x: f32| Vec3::new(x, 0.0, 0.0);
+        // Beside the object, blurred on it, sharp on it, sharper with half of it.
+        let views = [view(0, 64, 100.0, at(100.0), 60.0), view(1, 64, 100.0, at(0.0), 4.0), view(2, 64, 100.0, at(0.0), 50.0), view(3, 64, 100.0, at(38.0), 60.0)];
+        assert_eq!(best_picture(&points, &views), 2);
+        assert_eq!(best_picture(&[], &views[..1]), 0);
     }
 
     #[test]
@@ -756,35 +1036,5 @@ mod tests {
         assert_eq!(picks.len(), 2);
         assert!(picks[0].positive && (picks[0].x - 49.5).abs() < 0.1);
         assert!(!picks[1].positive && (picks[1].x - 79.2).abs() < 0.1);
-    }
-
-    #[test]
-    fn propagate_cancel_flag_stops_before_finishing() {
-        let cam = Arc::new(ColorCamera {
-            width: 32,
-            height: 32,
-            intrinsics: PinholeIntrinsics { fx: 50.0, fy: 50.0, cx: 16.0, cy: 16.0 },
-            distortion: [0.0; 5],
-            rotation: Mat3::IDENTITY,
-            translation: Vec3::ZERO,
-        });
-        let rgb = RgbImage { width: 32, height: 32, channels: 3, data: vec![90; 32 * 32 * 3] };
-        let frame = ColorFrame { image: rgb.clone(), jpeg: None, timestamp_ms: 100, camera: Some(cam.clone()) };
-        let kf = RgbKeyframe::new(0, &frame, cam, Transform::default(), 50.0, 0).unwrap();
-        let cancel = AtomicBool::new(true);
-        let progress = (AtomicUsize::new(0), AtomicUsize::new(1));
-        let engine = SharedAiEngine::default();
-        let err = propagate_and_project_3d_with(
-            &engine,
-            &[(kf, rgb)],
-            &[Some(FramePrompt::default().with_point(16.0, 16.0, true))],
-            &[Point3D::new([0.0, 200.0, 0.0])],
-            false,
-            Some(&progress),
-            Some(&cancel),
-        );
-        // Either model missing on test environment or cancelled immediately before/inside closure.
-        assert!(err.is_err());
-        assert_eq!(progress.0.load(Ordering::Relaxed), 0);
     }
 }

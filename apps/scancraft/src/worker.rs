@@ -681,7 +681,7 @@ pub async fn scan_worker_in(
     let can_wait = !map_capture && live_ai.frames_wait(&scan_config);
     let mask_waits = can_wait && live_ai.is_enabled();
     if can_wait && !mask_waits {
-        mask_off.get_or_insert_with(|| "it began without the mask".into());
+        mask_off.get_or_insert_with(|| "it began without AI Object".into());
     }
     // Whether the HUD says so (again after the mask was turned off and on), and whether the record does.
     let (mut mask_off_said, mut mask_off_recorded) = (false, false);
@@ -2520,7 +2520,7 @@ mod tests {
         assert_eq!(h.fused(), fused_before, "the model changed while the mask was lost");
         assert_eq!(h.tracker.lock().unwrap().keyframes().len(), keyframes_before, "a held frame became a keyframe");
         assert_eq!(h.live.hud().phase, LivePhase::Lost);
-        assert_eq!(LivePhase::Lost.message().as_deref(), Some("Mask lost · click the object again"));
+        assert_eq!(LivePhase::Lost.message().as_deref(), Some("Object lost · click it again"));
         assert_eq!(h.live.hud().held_frames, 3);
         // Even though the AI would follow again at frame 6, the next frames stay what the AI
         // says: tracked again with a good IoU resumes fusion by itself ...
@@ -2731,7 +2731,7 @@ mod tests {
         assert!(h.fused() > 0, "the unmasked pass fuses");
         let phase = h.live.hud().phase;
         assert_eq!(phase, LivePhase::PassOff("no colour images arrive".into()));
-        assert_eq!(phase.message().as_deref(), Some("Live mask off for this pass · no colour images arrive"));
+        assert_eq!(phase.message().as_deref(), Some("AI Object is off for this pass · no colour images arrive"));
         assert!(h.live.is_enabled(), "the setting stays on for the next pass");
     }
 

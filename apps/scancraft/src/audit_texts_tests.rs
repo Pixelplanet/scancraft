@@ -52,6 +52,12 @@ fn tooltip(app: &mut ScanCraftApp, label: &str, draw: impl Fn(&mut ScanCraftApp,
     texts.join(" | ")
 }
 
+/// Opens a `kit::section` that starts closed.
+fn details_open(ui: &egui::Ui, id: &str) {
+    let id = ui.make_persistent_id(id);
+    ui.ctx().data_mut(|d| d.insert_persisted(id, true));
+}
+
 fn card(app: &mut ScanCraftApp, tool: Tool) -> String {
     painted(app, |app, ui| crate::ui_panels::tool_form_for_test(app, ui, tool)).join(" | ")
 }
@@ -696,6 +702,9 @@ fn grey_buttons_of_the_ai_cards_say_why() {
     let scan: Draw = |a, ui| crate::ui_ai::scan_live_ai_controls(a, ui);
     let install = "Install AI Models…";
     let mut app = app();
+    let cloud = PointCloud::from_points(table_and_block());
+    add_fixed_pass(&mut app, 1, cloud.points.clone(), Transform::default());
+    app.passes[0].rgb_keyframes = (0..3).map(|k| picture(40, k)).collect();
     app.ai_status.ready = false;
     app.busy = Some("Merging".into());
     missing.extend(silent(&mut app, tool, &[(install, BUSY)]));
@@ -703,24 +712,29 @@ fn grey_buttons_of_the_ai_cards_say_why() {
         a.ai_pack_modal = true;
         crate::ui_ai::ai_pack_modal(a, &ui.ctx().clone());
     };
-    missing.extend(silent(&mut app, dialog, &[("Working…", BUSY), ("From folder…", BUSY), ("Recheck", BUSY)]));
+    missing.extend(silent(&mut app, dialog, &[("Working…", BUSY), ("Install From Folder…", BUSY), ("Check Files", BUSY)]));
     app.busy = None;
     app.capture = Capture::Running;
     missing.extend(silent(&mut app, tool, &[(install, "Stop the capture first")]));
     missing.extend(silent(&mut app, scan, &[(install, "Stop the capture first")]));
     app.capture = Capture::Idle;
-    // The tool itself, on a pass with three keyframes.
+    // The tool itself, on a pass with three pictures.
     app.ai_status.ready = true;
     app.ai_status.live_models_ready = false;
-    let frames: Vec<_> = (0..3).map(|k| picture(40, k)).collect();
-    let cloud = Arc::new(PointCloud::from_points(table_and_block()));
-    app.ai_picking = Some(crate::ai_segment::AiPicking::from_pass(1, "Pass 1".into(), cloud, Transform::default(), &frames).unwrap());
-    let fast = "Fast 512 px model (quick preview)";
-    missing.extend(silent(&mut app, tool, &[("  <  ", "First keyframe"), (fast, "Download the 512 px models first"), ("Undo point", "No points on this keyframe"), ("Propagate all", "Click the object on a keyframe first")]));
-    app.ai_picking.as_mut().unwrap().selected = 2;
-    missing.extend(silent(&mut app, tool, &[("  >  ", "Last keyframe")]));
-    app.ai_picking.as_mut().unwrap().propagate_progress = Some(Default::default());
-    missing.extend(silent(&mut app, tool, &[("  <  ", "Propagating: wait or cancel")]));
+    let frames = app.passes[0].rgb_keyframes.clone();
+    app.ai_picking = Some(crate::ai_segment::AiPicking::from_pass(1, "Pass 1".into(), Arc::new(cloud), Transform::default(), &frames).unwrap());
+    let opened: Draw = |a, ui| {
+        details_open(ui, "ai_object_details");
+        crate::ui_ai::ai_segment_form(a, ui)
+    };
+    missing.extend(silent(&mut app, opened, &[("Fast model (512 px)", "Download the faster models first"), ("Undo Last Click", "No clicks yet")]));
+    // While it stops: Cancel was pressed already.
+    let ai = app.ai_picking.as_mut().unwrap();
+    ai.click(crate::ai_segment::ImagePick { x: 4.0, y: 4.0, positive: true }).unwrap();
+    ai.next = None;
+    ai.start_run(true);
+    ai.cancel();
+    missing.extend(silent(&mut app, tool, &[("Cancel Search", "It stops after the picture it is looking at")]));
     assert!(missing.is_empty(), "{missing:#?}");
 }
 

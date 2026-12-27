@@ -12,6 +12,7 @@
 // Release builds on Windows: no console window next to the app.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod ai_object;
 mod ai_pack;
 mod ai_segment;
 mod alignment;

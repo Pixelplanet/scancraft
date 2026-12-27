@@ -1758,7 +1758,7 @@ fn an_unreadable_cleaned_model_of_an_older_project_stays() {
 #[test]
 fn unreadable_side_files_are_named_and_kept() {
     let dir = temp_dir("side-files");
-    for (rel, named) in [("pass-1/live_mask.bin", "the calibration or live mask of Captured 1"), ("pass-1/calibration/camparam.yaml", "the calibration or live mask of Captured 1"), ("pass-2/cleaned_observations.bin", "the cleaned surface of Cleaned 1")] {
+    for (rel, named) in [("pass-1/live_mask.bin", "the calibration or the AI Object record of Captured 1"), ("pass-1/calibration/camparam.yaml", "the calibration or the AI Object record of Captured 1"), ("pass-2/cleaned_observations.bin", "the cleaned surface of Cleaned 1")] {
         let folder = dir.join("Part");
         project::save(&folder, &rich_project(1)).unwrap();
         let path = folder.join(rel);

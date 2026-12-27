@@ -3550,7 +3550,7 @@ impl ScanCraftApp {
         self.clear_previews();
         self.picking = None;
         self.object_picking = None;
-        self.ai_picking = None;
+        self.drop_ai_picking();
         self.plane_cut = None;
         self.highlight = None;
         self.passes.clear();

@@ -1171,10 +1171,10 @@ pub fn run(input: RunInput, progress: &Progress) -> Result<TrackResult, String> 
         ));
     }
     if !r.ai_masked_sessions.is_empty() && masks.is_none() {
-        keep_only.push(format!("{} ran with the live object mask, which was not recorded: the background is in the new result", sessions(&r.ai_masked_sessions)));
+        keep_only.push(format!("{} captured only the object (AI Object), but where it was is not recorded: the background is in the new result", sessions(&r.ai_masked_sessions)));
     }
     if !r.unmappable_mask_sessions.is_empty() && masks.is_none() {
-        keep_only.push(format!("{} has a recorded live object mask whose frame numbers cannot be brought together with the recording: the masks would cut the wrong frames", sessions(&r.unmappable_mask_sessions)));
+        keep_only.push(format!("{} captured only the object (AI Object), but its record does not fit the frames of the recording: the wrong parts would be cut", sessions(&r.unmappable_mask_sessions)));
     }
     // A pass that never had points has nothing to lose its place against. Nor has one of an object
     // that was turned by hand: the old result followed what stood still round it.
