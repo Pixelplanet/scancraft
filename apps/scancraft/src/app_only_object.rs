@@ -505,7 +505,7 @@ impl ScanCraftApp {
             ObjectState::NoScanner => ("Only the object will be captured: you choose it once a scanner is connected.".into(), false),
             ObjectState::Whole(why) if capturing => (format!("AI Object is off for this pass: {why}"), true),
             ObjectState::Whole(why) => (format!("AI Object will be off for this pass: {why}"), true),
-            ObjectState::NotChosen => ("Only the object · not chosen yet: nothing is captured until you click it.".into(), capturing),
+            ObjectState::NotChosen => ("Only the object · not chosen yet: nothing is captured until you choose it.".into(), capturing),
             ObjectState::GettingReady => ("Only the object · getting the AI ready…".into(), false),
             ObjectState::Finding => ("Only the object · looking for it…".into(), false),
             ObjectState::Chosen if self.same_object_as_last_pass() => ("Only the object · the same as in the last pass".into(), false),

@@ -22573,7 +22573,7 @@ pub(crate) mod tests {
         // On, before a stream runs: what to do first.
         let text = live_ai_texts(&mut app, &ctx);
         assert!(text.contains("Choose the object") && text.contains("Start Live Preview"), "{text}");
-        assert!(text.contains("click it in the colour picture, or drag a box round it"), "the gestures are explained: {text}");
+        assert!(text.contains("drag a box round it in the colour picture, or click it"), "the gestures are explained: {text}");
         assert!(!text.contains("Choose Again"), "nothing was chosen: {text}");
         // Previewing with nothing locked: the card, the pill and the camera view say the same.
         app.previewing = true;

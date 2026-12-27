@@ -466,6 +466,11 @@ impl AiPicking {
         };
     }
 
+    /// Whether what Undo takes back is a box.
+    pub fn last_is_box(&self) -> bool {
+        self.clicks.last().and_then(|(at, _)| self.prompts[*at].last()).is_some_and(|p| p.corner.is_some())
+    }
+
     pub fn can_undo_click(&self) -> bool {
         !self.clicks.is_empty()
     }

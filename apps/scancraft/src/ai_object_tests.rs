@@ -281,11 +281,12 @@ fn a_box_finds_all_of_an_object_of_which_a_click_finds_a_part() {
     let ai = app.ai_picking.as_ref().unwrap();
     let pick = *ai.prompts[ai.selected].last().unwrap();
     let [x, y] = pick.corner.expect("a box, not a click");
-    assert!(pick.x < 24.0 && pick.y < 24.0 && x > 40.0 && y > 40.0 && pick.positive, "round the object: {pick:?}");
+    assert!(pick.x < 24.0 && pick.y < 24.0 && x > 40.0 && y > 40.0 && pick.positive, "round the object, from where the button went down: {pick:?}");
     let prompt = ai.build_prompt_for(ai.selected).unwrap();
     assert!(prompt.points.is_empty() && prompt.boxes.len() == 1, "the box names the object anew: {prompt:?}");
     finish_job(&mut app);
     assert_eq!((kept(&app), app.keep_object_warning()), (OBJECT, None));
+    assert!(card(&mut app).contains("Undo Last Box"));
 
     // A click after the box corrects it, and the last box or click can be taken back.
     app.add_ai_pick(ImagePick { positive: false, ..beside() });

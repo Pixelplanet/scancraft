@@ -417,15 +417,15 @@ pub fn ai_segment_form(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
         let stopping = state == AiState::Stopping;
         let r = kit::wide_button(ui, "Cancel Search", Button::Normal, !stopping);
-        let r = if stopping { grey_because(r, "It stops after the picture it is looking at") } else { r.on_hover_text("Stop looking; the clicks stay and nothing is changed") };
+        let r = if stopping { grey_because(r, "It stops after the picture it is looking at") } else { r.on_hover_text("Stop looking; the box and the clicks stay and nothing is changed") };
         cancel = r.clicked();
     }
     if matches!(state, AiState::Stopped(_)) {
-        again = kit::wide_button(ui, "Try Again", Button::Primary, true).on_hover_text("Find the object in all pictures with the clicks made so far").clicked();
+        again = kit::wide_button(ui, "Try Again", Button::Primary, true).on_hover_text("Find the object in all pictures with the box and the clicks made so far").clicked();
     }
     let can_undo = ai.can_undo_click();
-    let r = kit::wide_button(ui, "Undo Last Click", Button::Normal, can_undo);
-    let r = if can_undo { r.on_hover_text("Take the last click back and look again") } else { grey_because(r, "No clicks yet") };
+    let r = kit::wide_button(ui, if ai.last_is_box() { "Undo Last Box" } else { "Undo Last Click" }, Button::Normal, can_undo);
+    let r = if can_undo { r.on_hover_text("Take it back and look again") } else { grey_because(r, "No box or click yet") };
     if r.clicked() {
         undo = true;
     }
@@ -568,7 +568,7 @@ fn object_state_rows(app: &mut ScanCraftApp, ui: &mut egui::Ui, state: &ObjectSt
         }
         ObjectState::NotChosen => {
             kit::status_line(ui, "Choose the object", if app.capture == Capture::Idle { t.text } else { t.warning });
-            kit::note(ui, "Nothing is captured until you click it in the colour picture, or drag a box round it.");
+            kit::note(ui, "Nothing is captured until you drag a box round it in the colour picture, or click it.");
             if app.live_stream_running() {
                 let open = app.object_picture_open();
                 let r = kit::wide_button(ui, "Choose the Object", Button::Primary, !open);

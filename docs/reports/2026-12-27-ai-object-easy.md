@@ -8,15 +8,15 @@ Clean, then the Scan stage. Texts: `docs/architecture/ui-wording.md`. What was l
 
 - One name, one icon and one dialog on both stages: **AI Object**, **AI Models**. Figures and engine words (match,
   IoU, model sizes, what the AI runs on, raw errors) are in a closed **Details** fold.
-- **Clean:** one click on the object instead of click, "Propagate", "Apply". Everything that goes is red before Keep
-  Object deletes it.
+- **Clean:** one box round the object (first built with one click, see "With the real models") instead of click,
+  "Propagate", "Apply". Everything that goes is red before Keep Object deletes it.
 - **Scan:** a choice **Capture: Everything / Only the Object**, and a large colour picture to click the object in.
 - What is captured did not change: the same frames are left out, with the same masks and poses. No tracking, mask or
   fusion code was touched; the only change below the interface is the size of the picture the live preview sends to
   the window while the large picture is open. Only Clean's voting changed (a picture in which the object was not found
   has no vote).
-- **Checked with stand-ins for the AI models and with the simulated scanner only.** The real models, a graphics card,
-  a real scanner and the app window were not used.
+- Checked with stand-ins and the simulated scanner first, then in the app window with the real models (next to last
+  section). A real scanner was not used.
 
 ## What changed on Scan
 
@@ -75,6 +75,33 @@ fails without it.
 Whole app suite after these fixes: 1120 passed, 2 failed, 41 ignored (Windows, 12 threads, 904 s). The two are Check
 Pass tests (`continued_pass_pictures_move_with_their_own_sessions_frames`, `colour_pictures_move_with_their_frames`),
 code this branch does not touch; run alone (2 threads) both passed three times out of three.
+
+## With the real models: a click finds too little, a box finds the object
+
+Tried in the app window (laptop, Radeon 890M, fast 512 px models) on a handheld scan of a game controller in a
+camouflage pattern, 195 colour pictures, 1,878,598 points.
+
+- **One click** on the controller kept 1,580 points: the AI took one field of the pattern for the object. The card said
+  "Object found" in green.
+- How often that happens was measured outside the app: 11 views of three objects (controller 8, cup 2, dice 1), 24
+  random clicks well inside the object in each, compared with the outline from a box and the 1024 px models. A click
+  counts as right when the outlines overlap by more than 0.8.
+
+| | 1 click | 2 clicks | box |
+| --- | --- | --- | --- |
+| 512 px models (the default) | 28 % | 67 % | right in 11 of 11 views (overlap 0.93-0.99) |
+| 1024 px models | 60 % | 81 % | the reference |
+
+  The AI's own score does not tell a wrong answer from a right one, so the app cannot ask again by itself.
+- **So the box comes first** on both stages and in every text; clicks correct it. Clean's picture takes a drawn box as
+  Scan's did, a box starts the choice in that picture anew, a box drawn while scanning is carried over as a box, Undo
+  names what it takes back. After clicks alone that keep less than one point in 50, the card says "Very little is kept:
+  if this is only a part of the object, drag a box round the whole object".
+- **The same pass with one box:** 456,312 points kept (456,529 in a second run), found in 195 of 195 pictures; what is
+  left is the controller, with a few loose specks beside it. PASS2
+- **Found on the way and fixed:** the box began where the pointer was when the drag was noticed, not where the button
+  went down, so a quick drag cut off a corner; on Scan the notices went on asking for a click while the AI was loading
+  after the click.
 
 ## Open
 

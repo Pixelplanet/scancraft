@@ -2801,7 +2801,8 @@ pub(crate) fn object_gesture(ui: &egui::Ui, resp: &egui::Response, image: Rect, 
     let shift = exclude || ui.input(|i| i.modifiers.shift);
     let id = resp.id.with("live-mask-drag");
     if resp.drag_started_by(egui::PointerButton::Primary) {
-        if let Some(p) = resp.interact_pointer_pos() {
+        // Where the button went down: a quick drag is noticed only further on.
+        if let Some(p) = ui.input(|i| i.pointer.press_origin()).or_else(|| resp.interact_pointer_pos()) {
             ui.data_mut(|d| d.insert_temp(id, p));
         }
     }

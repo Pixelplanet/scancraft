@@ -474,7 +474,7 @@ fn a_click_in_the_large_picture_chooses_the_object_and_done_closes_it() {
     // The picture is uploaded once the view shows it.
     let t0 = std::time::Instant::now();
     let mut text = String::new();
-    while !text.contains("drag a box round it") || app.color_texture.is_none() {
+    while !text.contains("Drag a box round the object, or click it") || app.color_texture.is_none() {
         assert!(t0.elapsed() < LIMIT, "{text}");
         app.poll_updates(&ctx);
         text = view(&mut app, &ctx, 1440.0, 900.0);
@@ -534,7 +534,7 @@ fn not_the_object_ends_with_the_object() {
     assert!(!app.ai_object.scan.click_excludes);
     let ctx = window();
     let t0 = std::time::Instant::now();
-    while app.color_texture.is_none() || !view(&mut app, &ctx, 1440.0, 900.0).contains("drag a box round it") {
+    while app.color_texture.is_none() || !view(&mut app, &ctx, 1440.0, 900.0).contains("Drag a box round the object, or click it") {
         assert!(t0.elapsed() < LIMIT);
         app.poll_updates(&ctx);
         app.poll_jobs();
@@ -657,11 +657,11 @@ fn dock_card_caption_and_pill_say_the_same_in_every_state() {
     asks_for_the_object(&mut app);
     // (phase, capture, object chosen, state, dock, card, colour picture, pill or alert)
     let cases: [(LivePhase, Capture, bool, ObjectState, &str, &str, &str, Option<&str>); 7] = [
-        (LivePhase::NeedsClick, Capture::Idle, false, ObjectState::NotChosen, "not chosen yet: nothing is captured until you click it", "Choose the object", "Drag a box round the object in the colour view to start", None),
+        (LivePhase::NeedsClick, Capture::Idle, false, ObjectState::NotChosen, "not chosen yet: nothing is captured until you choose it", "Choose the object", "Drag a box round the object in the colour view to start", None),
         (LivePhase::Tracking, Capture::Idle, true, ObjectState::Chosen, "Only the object · chosen", "Object chosen: press Start", "Object chosen", Some("Live preview")),
         (LivePhase::Tracking, Capture::Running, true, ObjectState::Capturing, "Only the object · found", "Object found: only it is captured", "Capturing only the object", None),
         (LivePhase::Lost, Capture::Running, true, ObjectState::Lost, "Object lost · nothing is captured", "Object lost: nothing is captured", "Object lost · show it to the camera or choose it again", Some("Object lost · show it to the camera or choose it again")),
-        (LivePhase::NeedsClick, Capture::Running, false, ObjectState::NotChosen, "nothing is captured until you click it", "Choose the object", "Drag a box round the object in the colour view to start", Some("Drag a box round the object in the colour view to start")),
+        (LivePhase::NeedsClick, Capture::Running, false, ObjectState::NotChosen, "nothing is captured until you choose it", "Choose the object", "Drag a box round the object in the colour view to start", Some("Drag a box round the object in the colour view to start")),
         // Clicked, and the worker has not answered a picture yet: no second click is asked for.
         (LivePhase::NeedsClick, Capture::Running, true, ObjectState::Finding, "looking for it", "Looking for", "Looking for the object…", Some("Looking for the object…")),
         (LivePhase::Off, Capture::Running, false, ObjectState::GettingReady, "getting the AI ready", "Getting the AI ready…", "Starting AI Object…", None),

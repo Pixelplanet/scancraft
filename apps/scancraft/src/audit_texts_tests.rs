@@ -734,7 +734,7 @@ fn grey_buttons_of_the_ai_cards_say_why() {
         details_open(ui, "ai_object_details");
         crate::ui_ai::ai_segment_form(a, ui)
     };
-    missing.extend(silent(&mut app, opened, &[("Fast model (512 px)", "Download the faster models first"), ("Undo Last Click", "No clicks yet")]));
+    missing.extend(silent(&mut app, opened, &[("Fast model (512 px)", "Download the faster models first"), ("Undo Last Click", "No box or click yet")]));
     // While it stops: Cancel was pressed already.
     let ai = app.ai_picking.as_mut().unwrap();
     ai.click(crate::ai_segment::ImagePick { x: 4.0, y: 4.0, positive: true, corner: None }).unwrap();
