@@ -75,6 +75,15 @@ fn words(out: &egui::FullOutput) -> String {
     texts.join(" | ")
 }
 
+/// Whether a text that begins with `start` was drawn with its end cut off.
+fn cut_off(shape: &egui::Shape, start: &str) -> bool {
+    match shape {
+        egui::Shape::Text(t) => t.galley.elided && t.galley.text().starts_with(start),
+        egui::Shape::Vec(v) => v.iter().any(|s| cut_off(s, start)),
+        _ => false,
+    }
+}
+
 fn press(at: egui::Pos2, button: egui::PointerButton, pressed: bool) -> egui::Event {
     egui::Event::PointerButton { pos: at, button, pressed, modifiers: Default::default() }
 }
@@ -856,6 +865,10 @@ fn after_stop_the_status_and_the_strip_say_what_was_left_out_and_why() {
     let ctx = window();
     let strip = words(&frame(&ctx, (400.0, 900.0), vec![], &mut |ui| crate::ui_setup::pass_strip(&mut app, ui)));
     assert!(strip.contains(&format!("AI Object: {} frames left out", segment.frames.ai_held)) && strip.contains("while the object was lost"), "{strip}");
+    // The card it stands on cuts lines that do not say otherwise: the reasons stand at the end.
+    let card = frame(&ctx, (400.0, 900.0), vec![], &mut |ui| scancraft_ui::kit::scope(ui, |ui| crate::ui_setup::pass_strip(&mut app, ui)));
+    let cut = card.shapes.iter().any(|c| cut_off(&c.shape, "AI Object: "));
+    assert!(!cut, "{}", words(&card));
     // The next pass of the project goes on with the object.
     assert!(app.object_chosen() && app.same_object_as_last_pass());
     pump(&mut app, LIMIT, "the object in the preview after it", &|a| a.object_state() == ObjectState::Chosen);

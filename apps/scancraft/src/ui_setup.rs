@@ -914,7 +914,7 @@ fn more_settings_drawer(app: &mut ScanCraftApp, ui: &mut egui::Ui, locked: bool)
             ui.label(egui::RichText::new(&density_text).size(t.font_small).color(t.form_dim));
             if let Some(why) = &ai_off {
                 ui.label(egui::RichText::new("·").size(t.font_small).color(t.form_dim));
-                ui.label(egui::RichText::new(format!("AI Object is off: {why}")).size(t.font_small).color(t.warning));
+                ui.add(egui::Label::new(egui::RichText::new(format!("AI Object is off: {why}")).size(t.font_small).color(t.warning)).wrap());
             }
         }).response;
         let bar_rect = Rect::from_min_max(header_resp.rect.min, pos2(ui.max_rect().right().max(header_resp.rect.right()), header_resp.rect.bottom()));
@@ -956,15 +956,15 @@ fn more_settings_drawer(app: &mut ScanCraftApp, ui: &mut egui::Ui, locked: bool)
                     });
                     match &colour.fixed {
                         Some(why) => {
-                            ui.label(egui::RichText::new(why).size(t.font_small).color(if colour.on { t.form_dim } else { t.warning }));
+                            ui.add(egui::Label::new(egui::RichText::new(why).size(t.font_small).color(if colour.on { t.form_dim } else { t.warning })).wrap());
                         }
                         None => dim(ui, "Records the colour image for surface texture."),
                     }
                     if let Some(note) = app.not_continuable() {
-                        ui.label(egui::RichText::new(note).size(t.font_small).color(t.warning));
+                        ui.add(egui::Label::new(egui::RichText::new(note).size(t.font_small).color(t.warning)).wrap());
                     }
                     if let Some(why) = &ai_off {
-                        ui.label(egui::RichText::new(format!("AI Object will be off for this pass: {why}")).size(t.font_small).color(t.warning));
+                        ui.add(egui::Label::new(egui::RichText::new(format!("AI Object will be off for this pass: {why}")).size(t.font_small).color(t.warning)).wrap());
                     }
                 };
                 let density_block = |app: &mut ScanCraftApp, ui: &mut egui::Ui| {
@@ -1100,7 +1100,7 @@ fn notice_row(ui: &mut egui::Ui, tag: &str, text: &str, color: Color32, action: 
     panel(ui, Some(color), |ui| {
         ui.horizontal_wrapped(|ui| {
             ui.label(egui::RichText::new(tag).font(fonts::semibold(t.font_small)).color(color));
-            ui.label(egui::RichText::new(text).size(t.font_small).color(t.form_ink));
+            ui.add(egui::Label::new(egui::RichText::new(text).size(t.font_small).color(t.form_ink)).wrap());
             if let Some((label, flag)) = action {
                 if kit::button(ui, label, Button::Normal, true).clicked() {
                     *flag = true;
@@ -1123,7 +1123,7 @@ fn setup_notice_strip(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
             ui.set_width(ui.available_width());
             ui.horizontal_wrapped(|ui| {
                 ui.label(egui::RichText::new("Adjusted").font(fonts::semibold(t.font_small)).color(t.form_primary));
-                ui.label(egui::RichText::new(&n.text).size(t.font_small).color(t.form_ink));
+                ui.add(egui::Label::new(egui::RichText::new(&n.text).size(t.font_small).color(t.form_ink)).wrap());
                 if n.reset && kit::button(ui, "Reset", Button::Normal, true).clicked() {
                     reset = true;
                 }
@@ -1367,7 +1367,7 @@ pub fn pass_strip(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
             stat(ui, "POINTS", &thousands(points), &format!("{keyframes} keyframes"));
         });
         if let Some(left_out) = &left_out {
-            ui.label(egui::RichText::new(format!("AI Object: {left_out}")).size(t.font_small).color(if points == 0 { t.warning } else { t.form_dim }));
+            ui.add(egui::Label::new(egui::RichText::new(format!("AI Object: {left_out}")).size(t.font_small).color(if points == 0 { t.warning } else { t.form_dim })).wrap());
         }
         if let Some(lines) = &mixed {
             ui.label(egui::RichText::new("Mixed settings (captured before 2026-12)").size(t.font_small).color(t.warning));
@@ -1682,6 +1682,48 @@ mod tests {
         let rect = ctx.memory(|m| m.area_rect(egui::Id::new("scan_setup_modal"))).expect("modal area rect");
         assert!(rect.width() <= 600.0 + 1.0, "narrow modal wider than viewport: {rect:?}");
         assert!(rect.bottom() <= 680.0 + 1.0, "narrow modal taller than viewport: {rect:?}");
+        app.disconnect();
+    }
+
+    /// Seen on Windows (2026-12-27): "Without colour, Continue Pass will not work for this pass: the s…".
+    /// The three columns of More settings cut their notes instead of wrapping them.
+    #[test]
+    fn no_note_in_the_setup_is_cut_off() {
+        fn cut(shape: &egui::Shape, out: &mut Vec<(String, bool)>) {
+            match shape {
+                egui::Shape::Text(t) => out.push((t.galley.text().to_string(), t.galley.elided)),
+                egui::Shape::Vec(v) => v.iter().for_each(|s| cut(s, out)),
+                _ => {}
+            }
+        }
+        let mut app = connected_pop4_app();
+        app.open_setup();
+        app.setup_more_open = true;
+        let ctx = ctx();
+        for light in [LightSource::CrossLines, LightSource::HybridHd, LightSource::SingleLine] {
+            app.choose_mode(Field::Light, Choice { light, tracking: TrackingMode::Feature, object: ObjectType::General });
+            app.choose_mode(Field::Tracking, Choice { light, tracking: if light == LightSource::SingleLine { TrackingMode::Marker } else { TrackingMode::Feature }, object: ObjectType::General });
+            app.set_record_colour(false);
+            for width in [1440.0, 1100.0, 600.0] {
+                let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(width, 900.0));
+                let mut found = Vec::new();
+                // Lines scrolled out of sight are not drawn: look at all of it, part by part.
+                for scroll in [0.0, 300.0, 600.0, 900.0, 1200.0, 3000.0] {
+                    app.setup_scroll = Some(scroll);
+                    for settled in [false, false, true] {
+                        let out = crate::test_frame::run_ui(&ctx, egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| scan_setup_modal(&mut app, ui.ctx()));
+                        if settled {
+                            out.shapes.iter().for_each(|c| cut(&c.shape, &mut found));
+                        }
+                    }
+                }
+                assert_eq!(found.iter().any(|(t, _)| t.starts_with("Without colour, Continue Pass")), light == LightSource::CrossLines, "{light:?} at {width}: {found:?}");
+                // The mode's summary is one line on purpose: a click opens all of it (`mode_details_bar`).
+                let summary = format!("{} · ", light.label());
+                let short: Vec<_> = found.iter().filter(|(t, elided)| *elided && !t.starts_with(&summary)).collect();
+                assert!(short.is_empty(), "{light:?} at {width}: {short:?}");
+            }
+        }
         app.disconnect();
     }
 }
