@@ -1527,3 +1527,9 @@ driver 71 + revopoint 213, app 1013 passed, Windows cross-check exit 0. No Windo
   in two: located with the 2nd picture, 47 of 47 placeable pictures placed (Feature: median 0.9 mm, worst 1.8 mm from
   the uncut run). A pass without the file is refused before the capture. Also: the tracker's k-d tree no longer
   panics on large models with points tied by chance. Not tried live; turntable passes unchanged.
+- 2026-12-27 (branch `agent/combined-1227`, review of the entry above) — Eight findings checked, five fixed (two of them the
+  same), one documented, two refuted (report, "After its review"). Cross Lines + Feature records colour over USB as well
+  (Continue Pass needs the pictures; same requests as Cross Lines + Color, **not run on the scanner yet**), the refusal and the setup
+  name missing colour as the reason, turntable passes in this mode are refused (0 pictures placed in 32 simulator runs), an
+  unreadable `places.bin` survives a save, and the places of a discarded stretch come back with Undo. Stated limit: a print
+  that repeats can place the scanner one period off when only one copy was scanned.

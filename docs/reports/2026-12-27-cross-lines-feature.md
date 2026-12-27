@@ -25,9 +25,9 @@ combination; ScanCraft does.
   (healthy in every run, capture note 2026-12-04 §7), so the depth start does not depend on the
   colour stream. No new command was needed or invented. The RGB stream and the pictures follow
   the Record colour setting exactly as in Color: over Wi-Fi they are recorded when the user asks
-  for them (on by default, without the fill); over USB this mode sends no colour at all (the
-  colour-off rule keys on tracking != Color; for Feature the pictures are not needed and the
-  lines + dots stream next to RGB over USB is unverified). Stop is the same close sequence as
+  for them (on by default, without the fill). Over USB this mode sent no colour at all at first;
+  since the evening of 2026-12-27 it follows the setting there too, because Continue Pass needs the
+  pictures (last section, "After its review"). Stop is the same close sequence as
   Color.
 - Exposure: `lines_with_dots()` in `device.rs` now covers Color **and** Feature, so the laser
   exposure applies at the next start (not live) and there is no auto-exposure — the same rules as
@@ -183,6 +183,10 @@ variants (with colour / geometry only) and how far apart their poses are where b
 
 ## 7. Scanner test plan (POP 4, firmware v5.3.99)
 
+0. **Colour over USB, first and alone:** Cross Lines + Feature over USB with Record colour on, static scene, 20 s, Stop, and
+   once more. New since the evening of 2026-12-27; the requests are those of Cross Lines + Color, which ran clean. Expect
+   colour in the Camera View and a scanner that answers after Stop; if it does not, power cycle and turn Record colour off.
+   Then Continue the pass on a part it has seen.
 1. **Static scene, Wi-Fi:** Cross Lines + Feature, General preset, a part with clear shape (the
    shell part or a mug with a handle). Expect the same start as Cross Lines + Color (the DSP log
    shows the same messages minus the fill), frames placed by the dots, lines fused; watch the
@@ -306,18 +310,21 @@ pose (RANSAC + PnP, at least 20 agreeing points, spread over the picture, no riv
 dot surface refine it. The surface may move it by 5 mm / 3 degrees at most, and two pictures must agree before anything
 is fused. Corners that stand still in the picture are left out: that is the scanner's own projected light.
 The search by shape is off for these passes, so a place the pictures do not show is never taken. Both
-trackings use the same path: Feature needs the colour pictures for it too.
+trackings use the same path: Feature needs the colour pictures for it too, so Record colour must be on.
 
 **What is kept, and when it is dropped.** `pass-<id>/places.bin` (optional; about 22 MB for the 34 s before the cut). It holds the
 frames of all captures of the pass. Its key is the ids and poses of the stored frames: when these are not
-the ones it was written for, the file is not used. Track Again makes new ones; Check Pass's result and scaling
-have none; discarded frames take theirs along, and Undo brings them back. Save As, bundles, tabs and
-Add Passes carry them. A pass without any (from before, without colour pictures, checked or scaled) is refused
-before the capture starts: "Pass 1 does not have what the scanner needs to find its place again: start a new pass instead."
+the ones it was written for, the file is not used. Track Again makes new ones; scaling drops them (Check Pass
+does not run on laser passes); those of discarded frames stay but are not used, and Undo brings them back. Save As,
+bundles, tabs and Add Passes carry them. A file that cannot be read is named when the project opens and kept by a save.
+A pass without any (from before, without colour pictures, scaled) is refused before the capture starts, with the reason
+(texts: "After its review" below).
 The capture record names the rule per session (`dot_place`); a session without it replays as it ran.
 
 **The recording, cut in two and replayed with `--replay-pass`** (session 1 against the uncut run, poses compared
-400 mm in front of the scanner):
+400 mm in front of the scanner). It is a USB recording of Cross Lines + **Color**; the Feature rows are the same recording
+with its tracking set to Feature, so its colour pictures were there. A real USB Feature pass had none before the
+change under "After its review":
 
 | Tracking, session 1 goes on at | before | locating | placed (uncut run) | median | worst |
 | --- | --- | --- | --- | --- | --- |
@@ -362,8 +369,13 @@ Open:
   pictures are used only until the place is found; using them after a loss too would be the next step.
 - The simulator draws no laser lines, so no automatic test replays a continued pass of this kind through the app; the
   pipeline tests use stand-in lines, the replay was checked on the recording.
-- Turntable passes in this mode are continued as before, on the laser lines, and most likely stay locating (not measured).
-  The desk in their pictures stands still while the object turns, so the pictures cannot place them.
+- Turntable passes in this mode cannot be continued ("After its review"). The desk in their pictures stands still while
+  the object turns, so the pictures cannot place them.
+- **A print that repeats.** Two labels of the same kind, wallpaper, a woven mat: when the pass has seen both copies, a
+  picture that fits both places nothing. When it has seen only one and the scanner looks at the other, the place found is
+  off by the distance between them (review probe: a flat print repeating every 450 mm, one copy scanned: 41 mm found
+  where 490 mm was right). The surface check does not notice it when the shape repeats too, as on a flat desk. No
+  relocaliser that works on pictures can tell the two apart; continue on a part of the scene that exists only once.
 
 Tests: `scancraft-pipeline/tests/cross_lines_feature.rs` (`continue_pass_finds_its_place_in_what_every_capture_saw`: two
 stops, going on and looking back, Color and Feature; `continue_pass_that_cannot_locate_fuses_nothing`: another scene,
@@ -373,3 +385,41 @@ and in the app `a_dot_pass_is_continued_only_with_what_its_place_is_found_on`, `
 App suite: 1109 passed, 2 failed (`laser_rows_show_in_laser_modes_only`,
 `the_laser_rows_fit_beside_the_image_at_the_small_window_sizes`); both fail the same way in the build of this branch
 before the change.
+
+### After its review (2026-12-27, night)
+
+Eight findings, two of them the same.
+
+- **Colour over USB (high).** Cross Lines + Feature sent no colour over USB, so such a pass could never be continued, and the
+  refusal told the user to start a new pass, which then was refused the same way. Now the mode records colour over USB when
+  Record colour is on (the default). The scanner gets exactly the requests of Cross Lines + Color over USB, which ran live
+  without trouble (`docs/protocol/captures/2026-12-04-usb-modes.md` section 7): in
+  `tests/fixtures/request_sequences.txt` the Feature sections with colour are the recorded Color ones. The marker modes stay
+  without colour over USB. **Not run on the scanner yet: first item of the test plan in section 7.**
+  - The refusal names the reason: "Pass 1 was scanned without colour pictures, by which the scanner finds its place again: start
+    a new pass with Record colour on." On a scanner or link without colour: "The scanner finds its place again in Pass 1 by
+    colour pictures, but this scanner has no colour camera: start a new pass instead."
+  - Scan Setup and the dock say it before the capture: "Without colour, Continue Pass will not work for this pass: ...".
+  - A Feature pass that Track Again made from a Color one is continued with colour, whatever its setting says.
+- **Turntable passes (low).** Measured on the simulator: two scenes, two prints, 1 and 3 degrees a picture, going on and
+  looking back, both trackings: not one picture placed in 32 runs. Continue Pass is refused now ("The scanner cannot find its
+  place again in Pass 1, a turntable pass with Cross Lines and Color tracking: start a new pass instead."). The capture
+  itself is unchanged (`a_continued_turntable_pass_finds_no_place`).
+- **An unreadable `places.bin` (medium)** was deleted by the next save. It is now treated like the other files of a pass
+  (`unread.rs`, `Part::Places`): named when the project opens, kept by a save, taken along by Save As; Continue Pass asks to open the
+  project again. A readable file with another key is still dropped: it belongs to other poses.
+- **Discard, Continue, Undo (low).** The frames of the discarded stretch were lost for finding the place. They now stay with the
+  pass, are not used while the stretch is discarded, and count again after Undo
+  (`a_discarded_stretch_that_comes_back_gives_places_again`). They are saved too, because a stretch can come back after opening.
+- **A repeating print (medium)**: a limit of the method, now stated under "Open" above. Not changed.
+- **Refuted.** "Track Again of a pass without pictures lets the laser lines locate": laser depth is pose-led, so without a dot
+  pose every picture is skipped as lost (`run_with`); `continue_pass_that_cannot_locate_fuses_nothing` runs this case, 0 placed.
+  "Check Pass drops the places without saying so": Check Pass refuses Cross Lines and Single Line passes (`check_pass_refusal`);
+  the line named belongs to a development aid. The sentence above that said otherwise is corrected.
+
+**Checks.** The tests of the five changes (colour over USB, turntable refusal, setup note, unreadable file, discarded stretch)
+were seen failing with the change switched off; the wording of the refusals and the colour of a continued Feature pass are
+asserted, but were not tried that way. Six replays of the desk recording
+(Feature going on after the stop and at picture 190, Color, the first cut, three captures, a record from before) give the same
+poses and clouds, bit for bit, as the build before these fixes. Tests: pipeline 218, tracker 225, driver (POP 4) 220, colour, files and
+driver interface 234 passed; app 1110 passed, 2 failed (the same two as above). The texts were not looked at in a window.

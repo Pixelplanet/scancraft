@@ -230,8 +230,11 @@ finds its place on in a handheld Cross Lines pass tracked on the dot pattern. Fr
 of the colour picture (pixel, surface point, descriptor). In memory they belong to the pass's tracker
 (`Tracker::set_place_frames`); a tracker made anew from moved or scaled frames has none.
 The file begins with a key over the ids and poses of `keyframes.bin` (`scancraft_slam::poses_key`): when they are
-others (a version that does not know the file has saved the pass since), or when it cannot be read, the project
-opens without it and Continue Pass is refused with the reason. The Keyframes choice of a bundle covers it.
+others (a version that does not know the file has saved the pass since), the project opens without it and Continue
+Pass is refused with the reason. When it cannot be read, it is an unread part like the others (below): named, kept by a
+save, and Continue Pass asks to open the project again. Frames of a discarded stretch are in it too, marked by the
+stretch itself: no place is found on them until it comes back. The Keyframes choice of a bundle covers it. It needs
+colour pictures, so Record colour must be on (the setup says so); turntable passes of this kind cannot be continued.
 The capture record's setting `dot_place` says per session that it ran with this rule; without it (older records)
 a session replays as it ran.
 

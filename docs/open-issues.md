@@ -1974,17 +1974,23 @@ The dot tracker was given the fused laser lines to find its place in, but sees d
 placed on a desk recording cut in two, with Color and with Feature. Now the pass keeps the corners of its colour
 pictures with their surface points (`pass-<id>/places.bin`, setting `dot_place`); a continued capture is placed by
 them and checked by the surface. On the same recording it finds its place with the 2nd picture and places the
-47 pictures the uncut run places too (Feature: median 0.9 mm, worst 1.8 mm from it; looking back at earlier parts
-0.1 mm, worst 1.4). A pass without this file is refused with the reason. Numbers and why the shape alone is
+47 pictures the uncut run places too (tracked as Feature: median 0.9 mm, worst 1.8 mm from it; looking back at earlier parts
+0.1 mm, worst 1.4). The recording is a USB Color one, so it has colour pictures; a USB Feature pass had none until it was
+made to record colour as well (same evening). A pass without this file is refused with the reason, and so is every
+turntable pass in this mode. Numbers and why the shape alone is
 not enough: `docs/reports/2026-12-27-cross-lines-feature.md`, last section.
 
 Open:
 
 - Not tried on the scanner. The colour stream starts about 3 s after the depth; no place is found before that.
+- Cross Lines + Feature **with colour over USB** is new and untried: the requests are those of Cross Lines + Color (ran clean),
+  but it is the first thing to check (report, section 7, item 0).
+- A print that repeats (two labels of the same kind, wallpaper): when the pass has seen only one copy and the scanner looks at the
+  other, the place found is off by the distance between them, and a flat surface does not show it. Pictures cannot tell.
 - A plain surface close up has few corners: some places need 10-50 pictures or are not found (nothing is added then).
 - Cross Lines + Color takes the scanner's projected light for features of the scene; its poses drift by up to 36 mm
   from those of Feature on this recording, with and without a stop.
 - A continued Color capture that loses its place does not come back by the pictures of the captures before (they are
   used only at its start): 99 of 214 pictures placed when going on at an early part.
-- Turntable passes in this mode are not covered: they are continued as before, on the laser lines, and most likely
-  stay locating (not measured). The desk in their pictures stands still while the object turns.
+- Turntable passes in this mode cannot be continued: on the laser lines they never find their place (simulator, 0 pictures
+  in 32 runs), and the desk in their pictures stands still while the object turns.
