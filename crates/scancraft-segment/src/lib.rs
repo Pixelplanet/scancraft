@@ -41,6 +41,8 @@
 //!      Microsoft's privacy terms (with OS/framework opt-outs). Disclose this clearly in the
 //!      consent dialog before enabling or downloading DirectML.
 
+mod chain;
+mod par;
 pub mod fallback;
 pub mod graphs;
 pub mod manifest;
@@ -61,7 +63,7 @@ pub use postprocess::{FrameMask, FrameTimings, LostReason, Mask2D, PostprocessCo
 pub use preprocess::{BoxPrompt, FramePrompt, ImageTransform, PointPrompt, ResizeMode};
 pub use project3d::{ColorDepthBuffer, DepthMaskProjection, MultiViewVoter, PointLabel, Project3DConfig};
 pub use runtime::{ActiveProvider, ExecutionPreference, GpuAdapterInfo, OrtRuntime, SelfTestReport, enumerate_dxgi_adapters};
-pub use video::{DEFAULT_VISION_CACHE_CAP, Sam2VideoSegmenter, VariantBenchmark, VariantSelectionReport};
+pub use video::{DEFAULT_VISION_CACHE_CAP, ENGINE_REVISION, Sam2VideoSegmenter, VariantBenchmark, VariantSelectionReport};
 
 /// Errors returned by `scancraft-segment`.
 #[derive(Debug, thiserror::Error)]

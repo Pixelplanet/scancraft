@@ -1,5 +1,6 @@
 //! Mask upsampling, thresholding, stability/IoU scoring, and lost-object detection.
 
+use crate::par::for_row_blocks;
 use crate::preprocess::ImageTransform;
 
 /// Configuration for converting decoder logits into a binary mask and tracking status.
@@ -23,6 +24,10 @@ pub struct PostprocessConfig {
     /// (`tools/sam2/validate_sam2_video.py`) validates that behaviour, so the default is `false`.
     /// Prompted frames are always written.
     pub skip_low_quality_memory: bool,
+    /// Prepares the graphs to run as one chain on a graphics card, without waiting in between (live mask). It is used
+    /// while no encoded pictures are kept (`Sam2VideoSegmenter::set_vision_cache_capacity(0)`); preparing it takes
+    /// time and memory on the card, so AI Segment leaves it off.
+    pub run_as_chain: bool,
 }
 
 impl Default for PostprocessConfig {
@@ -35,6 +40,7 @@ impl Default for PostprocessConfig {
             min_object_score: 0.0,
             min_foreground_pixels: 16,
             skip_low_quality_memory: false,
+            run_as_chain: false,
         }
     }
 }
@@ -62,7 +68,10 @@ impl TrackingStatus {
     }
 }
 
-/// Per-stage wall-clock timings for one frame, in milliseconds.
+/// Per-stage wall-clock timings for one frame, in milliseconds. `memory_encoder_ms` and `postprocess_ms` run side by
+/// side, so the stages can add up to more than `total_ms`. When the graphs run as a chain on a graphics card (live
+/// mask), `vision_encoder_ms` and `memory_attention_ms` are only the time to submit them, and `mask_decoder_ms` holds
+/// the wait for the whole chain.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct FrameTimings {
     pub preprocess_ms: f32,
@@ -72,6 +81,8 @@ pub struct FrameTimings {
     pub memory_encoder_ms: f32,
     pub postprocess_ms: f32,
     pub total_ms: f32,
+    /// The graphs ran as a chain: the first three stages have the meaning above.
+    pub chained: bool,
 }
 
 /// Binary 2D segmentation mask (`0` = background, `255` = foreground).
@@ -178,56 +189,54 @@ pub struct FrameMask {
 
 /// Computes SAM's mask stability score: `IoU(logits > threshold + delta, logits > threshold - delta)`.
 pub fn compute_stability_score(logits: &[f32], threshold: f32, delta: f32) -> f32 {
-    let hi_t = threshold + delta;
-    let lo_t = threshold - delta;
-    let mut inter = 0usize;
-    let mut union = 0usize;
-    for &v in logits {
-        let lo = v > lo_t;
-        if lo {
-            union += 1;
-            if v > hi_t {
-                inter += 1;
-            }
-        }
-    }
+    let (inter, union) = stability_counts(logits, threshold, delta);
     if union == 0 { 0.0 } else { inter as f32 / union as f32 }
+}
+
+fn stability_counts(logits: &[f32], threshold: f32, delta: f32) -> (usize, usize) {
+    let (hi_t, lo_t) = (threshold + delta, threshold - delta);
+    logits.iter().fold((0, 0), |(inter, union), &v| (inter + usize::from(v > lo_t && v > hi_t), union + usize::from(v > lo_t)))
 }
 
 /// Bilinearly resamples `src_w x src_h` model-space logits into original image resolution.
 pub fn resample_mask_logits(logits: &[f32], src_w: usize, src_h: usize, tf: &ImageTransform) -> Vec<f32> {
+    resample_map(logits, src_w, src_h, tf, |v| v).unwrap_or_else(|| vec![0.0; tf.orig_width as usize * tf.orig_height as usize])
+}
+
+/// Resamples the logits to the original image and stores `to(logit)` per pixel; `None` without usable logits.
+fn resample_map<T: Copy + Default + Send>(logits: &[f32], src_w: usize, src_h: usize, tf: &ImageTransform, to: impl Fn(f32) -> T + Sync) -> Option<Vec<T>> {
     let (dst_w, dst_h) = (tf.orig_width as usize, tf.orig_height as usize);
-    let mut out = vec![0.0f32; dst_w * dst_h];
     if src_w == 0 || src_h == 0 || logits.len() < src_w * src_h {
-        return out;
+        return None;
     }
+    let mut out = vec![T::default(); dst_w * dst_h];
     let sx_model = src_w as f32 / tf.model_size as f32;
     let sy_model = src_h as f32 / tf.model_size as f32;
-
-    for y in 0..dst_h {
-        let my = ((y as f32 + 0.5) * tf.scale_y + tf.pad_y) * sy_model - 0.5;
-        let my_c = my.clamp(0.0, (src_h - 1) as f32);
-        let y0 = my_c.floor() as usize;
-        let y1 = (y0 + 1).min(src_h - 1);
-        let wy = my_c - y0 as f32;
-
-        for x in 0..dst_w {
+    let columns: Vec<(usize, usize, f32)> = (0..dst_w)
+        .map(|x| {
             let mx = ((x as f32 + 0.5) * tf.scale_x + tf.pad_x) * sx_model - 0.5;
             let mx_c = mx.clamp(0.0, (src_w - 1) as f32);
             let x0 = mx_c.floor() as usize;
-            let x1 = (x0 + 1).min(src_w - 1);
-            let wx = mx_c - x0 as f32;
+            (x0, (x0 + 1).min(src_w - 1), mx_c - x0 as f32)
+        })
+        .collect();
 
-            let v00 = logits[y0 * src_w + x0];
-            let v10 = logits[y0 * src_w + x1];
-            let v01 = logits[y1 * src_w + x0];
-            let v11 = logits[y1 * src_w + x1];
-            let top = v00 + (v10 - v00) * wx;
-            let bot = v01 + (v11 - v01) * wx;
-            out[y * dst_w + x] = top + (bot - top) * wy;
+    for_row_blocks(&mut out, dst_w, |first, block| {
+        for (k, row) in block.chunks_mut(dst_w).enumerate() {
+            let my = (((first + k) as f32 + 0.5) * tf.scale_y + tf.pad_y) * sy_model - 0.5;
+            let my_c = my.clamp(0.0, (src_h - 1) as f32);
+            let y0 = my_c.floor() as usize;
+            let y1 = (y0 + 1).min(src_h - 1);
+            let wy = my_c - y0 as f32;
+            let (upper, lower) = (&logits[y0 * src_w..(y0 + 1) * src_w], &logits[y1 * src_w..(y1 + 1) * src_w]);
+            for (o, &(x0, x1, wx)) in row.iter_mut().zip(&columns) {
+                let top = upper[x0] + (upper[x1] - upper[x0]) * wx;
+                let bot = lower[x0] + (lower[x1] - lower[x0]) * wx;
+                *o = to(top + (bot - top) * wy);
+            }
         }
-    }
-    out
+    });
+    Some(out)
 }
 
 /// Resamples, thresholds, scores stability, and determines tracking status for one frame.
@@ -243,17 +252,16 @@ pub fn threshold_mask(
     timings: FrameTimings,
 ) -> FrameMask {
     let stability_score = compute_stability_score(model_logits, cfg.mask_threshold, cfg.stability_delta);
-    let orig_logits = if src_w == tf.orig_width as usize && src_h == tf.orig_height as usize && tf.pad_x == 0.0 && tf.pad_y == 0.0 {
-        model_logits[..src_w * src_h].to_vec()
-    } else {
-        resample_mask_logits(model_logits, src_w, src_h, tf)
-    };
-
     let suppressed = object_score_logit <= cfg.min_object_score;
-    let data: Vec<u8> = orig_logits
-        .iter()
-        .map(|&v| if !suppressed && v > cfg.mask_threshold { 255 } else { 0 })
-        .collect();
+    let to_mask = |v: f32| if !suppressed && v > cfg.mask_threshold { 255u8 } else { 0 };
+    let same_size = src_w == tf.orig_width as usize && src_h == tf.orig_height as usize && tf.pad_x == 0.0 && tf.pad_y == 0.0;
+    let data: Vec<u8> = if same_size {
+        model_logits[..src_w * src_h].iter().map(|&v| to_mask(v)).collect()
+    } else {
+        // Without usable logits every pixel counts as logit 0.
+        resample_map(model_logits, src_w, src_h, tf, to_mask)
+            .unwrap_or_else(|| vec![to_mask(0.0); tf.orig_width as usize * tf.orig_height as usize])
+    };
     let mask = Mask2D { width: tf.orig_width, height: tf.orig_height, data };
     let fg = mask.foreground_count();
 
@@ -367,5 +375,58 @@ mod tests {
             }
             assert_eq!(fast.data, ref_data, "mismatch at radius {r}");
         }
+    }
+
+    /// The plain single-threaded version the threaded one replaced.
+    fn resample_reference(logits: &[f32], src_w: usize, src_h: usize, tf: &ImageTransform) -> Vec<f32> {
+        let (dst_w, dst_h) = (tf.orig_width as usize, tf.orig_height as usize);
+        let mut out = vec![0.0f32; dst_w * dst_h];
+        if src_w == 0 || src_h == 0 || logits.len() < src_w * src_h {
+            return out;
+        }
+        let sx_model = src_w as f32 / tf.model_size as f32;
+        let sy_model = src_h as f32 / tf.model_size as f32;
+
+        for y in 0..dst_h {
+            let my = ((y as f32 + 0.5) * tf.scale_y + tf.pad_y) * sy_model - 0.5;
+            let my_c = my.clamp(0.0, (src_h - 1) as f32);
+            let y0 = my_c.floor() as usize;
+            let y1 = (y0 + 1).min(src_h - 1);
+            let wy = my_c - y0 as f32;
+
+            for x in 0..dst_w {
+                let mx = ((x as f32 + 0.5) * tf.scale_x + tf.pad_x) * sx_model - 0.5;
+                let mx_c = mx.clamp(0.0, (src_w - 1) as f32);
+                let x0 = mx_c.floor() as usize;
+                let x1 = (x0 + 1).min(src_w - 1);
+                let wx = mx_c - x0 as f32;
+
+                let v00 = logits[y0 * src_w + x0];
+                let v10 = logits[y0 * src_w + x1];
+                let v01 = logits[y1 * src_w + x0];
+                let v11 = logits[y1 * src_w + x1];
+                let top = v00 + (v10 - v00) * wx;
+                let bot = v01 + (v11 - v01) * wx;
+                out[y * dst_w + x] = top + (bot - top) * wy;
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn threaded_mask_is_exactly_the_reference_mask() {
+        let size = 256usize;
+        let logits: Vec<f32> = (0..size * size).map(|i| ((i % size) as f32 * 0.11).sin() * 6.0 + ((i / size) as f32 * 0.07).cos() * 5.0).collect();
+        let cfg = PostprocessConfig::default();
+        for (w, h) in [(1280u32, 1024u32), (640, 480), (256, 256), (31, 700)] {
+            for mode in [ResizeMode::DirectResize, ResizeMode::Letterbox] {
+                let tf = ImageTransform::new(w, h, size as u32, mode).unwrap();
+                let reference = resample_reference(&logits, size, size, &tf);
+                assert!(resample_mask_logits(&logits, size, size, &tf) == reference, "{w}x{h} {mode:?}");
+                let mask = threshold_mask(0, &logits, size, size, &tf, 0.9, 4.0, &cfg, FrameTimings::default()).mask;
+                assert!(mask.data.iter().zip(&reference).all(|(&m, &v)| (m == 255) == (v > cfg.mask_threshold)), "{w}x{h} {mode:?}");
+            }
+        }
+        assert_eq!(resample_mask_logits(&[], 0, 0, &ImageTransform::new(8, 4, 8, ResizeMode::DirectResize).unwrap()), vec![0.0; 32]);
     }
 }

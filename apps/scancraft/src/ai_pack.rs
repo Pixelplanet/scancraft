@@ -659,6 +659,9 @@ struct CachedVariantBench {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct SelectionCacheKey {
     app_version: String,
+    /// How the graphs are run (`scancraft_segment::ENGINE_REVISION`); 0 in files from before it was stored.
+    #[serde(default)]
+    engine: u32,
     ort_version: String,
     dml_version: String,
     adapters: Vec<CachedAdapter>,
@@ -714,6 +717,7 @@ fn build_cache_key(candidates: &[(ModelVariant, ModelFiles)], adapters: &[Cached
     installed.sort();
     SelectionCacheKey {
         app_version: env!("CARGO_PKG_VERSION").to_string(),
+        engine: scancraft_segment::ENGINE_REVISION,
         ort_version: ORT_VERSION_PIN.to_string(),
         dml_version: DIRECTML_VERSION_PIN.to_string(),
         adapters: adapters.to_vec(),
@@ -827,7 +831,11 @@ fn resolve_cached_live_choice(
 /// The post-processing settings a slot loads with (the benchmarks use the same function, so what
 /// they measure is what the app runs).
 pub(crate) fn postprocess_config(kind: FastSlotKind) -> PostprocessConfig {
-    PostprocessConfig { skip_low_quality_memory: kind.skips_low_quality_memory(), ..PostprocessConfig::default() }
+    PostprocessConfig {
+        skip_low_quality_memory: kind.skips_low_quality_memory(),
+        run_as_chain: kind.vision_cache_capacity() == 0,
+        ..PostprocessConfig::default()
+    }
 }
 
 fn load_live_engine(models_dir: &Path, models_root: &Path, runtime_dir: &Path, kind: FastSlotKind) -> Result<LoadedLiveEngine, String> {
@@ -1878,6 +1886,14 @@ mod tests {
         let (v, _, ms) = resolve_cached_live_choice(&cache, &key_v1, &cands_2).expect("cache hit");
         assert_eq!(v, ModelVariant::Sam21Tiny512Mem2Fp16);
         assert_eq!(ms, Some(123.0));
+
+        // Measured by a version that ran the graphs one by one (its file has no engine number): measured again.
+        let mut older = serde_json::to_value(&cache).unwrap();
+        older["key"].as_object_mut().unwrap().remove("engine").expect("stored in the key");
+        let older: SelectionCache = serde_json::from_value(older).unwrap();
+        assert!(older.key.is_some() && resolve_cached_live_choice(&older, &key_v1, &cands_2).is_none());
+        // Only the live mask pays for the chain.
+        assert!(postprocess_config(FastSlotKind::Live).run_as_chain && !postprocess_config(FastSlotKind::PostScan).run_as_chain);
 
         // Driver version change or installed variant change invalidates.
         assert!(resolve_cached_live_choice(&cache, &key_v2, &cands_2).is_none());

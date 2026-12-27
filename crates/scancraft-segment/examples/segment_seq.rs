@@ -25,6 +25,9 @@ struct CliArgs {
     backend: ExecutionPreference,
     save_masks: Option<PathBuf>,
     no_overlay: bool,
+    pace_ms: Option<u64>,
+    drop_late: bool,
+    vision_cache: Option<usize>,
     initial_prompt: FramePrompt,
     reprompts: BTreeMap<usize, FramePrompt>,
 }
@@ -68,6 +71,9 @@ fn parse_args() -> Result<CliArgs> {
     let mut backend = ExecutionPreference::Auto;
     let mut save_masks = None;
     let mut no_overlay = false;
+    let mut pace_ms = None;
+    let mut drop_late = false;
+    let mut vision_cache = None;
     let mut initial_prompt = FramePrompt::default();
     let mut reprompts: BTreeMap<usize, FramePrompt> = BTreeMap::new();
 
@@ -85,6 +91,9 @@ fn parse_args() -> Result<CliArgs> {
             "--runtime-dir" => runtime_dir = PathBuf::from(it.next().context("missing --runtime-dir value")?),
             "--save-masks" => save_masks = Some(PathBuf::from(it.next().context("missing --save-masks value")?)),
             "--no-overlay" => no_overlay = true,
+            "--pace" => pace_ms = Some(it.next().context("missing --pace value")?.parse()?),
+            "--drop-late" => drop_late = true,
+            "--vision-cache" => vision_cache = Some(it.next().context("missing --vision-cache value")?.parse()?),
             "--backend" => {
                 let val = it.next().context("missing --backend value")?;
                 backend = match val.to_ascii_lowercase().as_str() {
@@ -123,7 +132,7 @@ fn parse_args() -> Result<CliArgs> {
             }
             "--help" | "-h" => {
                 println!(
-                    "Usage: segment_seq --input <dir> --output <dir> --point <x,y> [--variant <1024-fp32|512-mem4-fp32|512-mem4-fp16|512-mem2-fp32|512-mem2-fp16>] [--save-masks <dir>] [--no-overlay] [--neg-point <x,y>] [--box <x0,y0,x1,y1>] [--reprompt <idx>:<x,y>[:pos|neg]] [--backend auto|directml|cpu] [--model-dir <dir>] [--runtime-dir <dir>]"
+                    "Usage: segment_seq --input <dir> --output <dir> --point <x,y> [--variant <1024-fp32|512-mem4-fp32|512-mem4-fp16|512-mem2-fp32|512-mem2-fp16>] [--save-masks <dir>] [--no-overlay] [--pace <ms between pictures, as a live scan>] [--drop-late (with --pace: skip pictures that arrive while the AI is busy, as the app does)] [--vision-cache <pictures, 0 as the live mask>] [--neg-point <x,y>] [--box <x0,y0,x1,y1>] [--reprompt <idx>:<x,y>[:pos|neg]] [--backend auto|directml|cpu] [--model-dir <dir>] [--runtime-dir <dir>]"
                 );
                 std::process::exit(0);
             }
@@ -140,7 +149,7 @@ fn parse_args() -> Result<CliArgs> {
         let exports = default_ai_subdir("exports").join(variant.dir_name());
         if exports.is_dir() { exports } else { default_ai_subdir("models").join(variant.dir_name()) }
     });
-    Ok(CliArgs { input, output, model_dir, runtime_dir, variant, backend, save_masks, no_overlay, initial_prompt, reprompts })
+    Ok(CliArgs { input, output, model_dir, runtime_dir, variant, backend, save_masks, no_overlay, pace_ms, drop_late, vision_cache, initial_prompt, reprompts })
 }
 
 fn collect_frames(dir: &Path) -> Result<Vec<PathBuf>> {
@@ -239,9 +248,11 @@ fn main() -> Result<()> {
     let models = ModelFiles::for_variant(args.variant, &args.model_dir);
     let runtime_files = RuntimeFiles::ort_1244_dml_from_dir(&args.runtime_dir);
 
+    // Keeping no encoded pictures is how the live mask runs.
+    let config = PostprocessConfig { run_as_chain: args.vision_cache == Some(0), ..PostprocessConfig::default() };
     let load_t0 = std::time::Instant::now();
     let runtime = OrtRuntime::init(&runtime_files)?;
-    let (mut segmenter, self_test) = Sam2VideoSegmenter::load(&runtime, &models, args.backend, PostprocessConfig::default())?;
+    let (mut segmenter, self_test) = Sam2VideoSegmenter::load(&runtime, &models, args.backend, config)?;
     let load_ms = load_t0.elapsed().as_secs_f32() * 1000.0;
 
     println!("Variant: {} ({})", args.variant.display_name(), args.model_dir.display());
@@ -251,22 +262,42 @@ fn main() -> Result<()> {
     }
     println!("Processing {} frames from {} -> {}", frames.len(), args.input.display(), args.output.display());
 
+    if let Some(cap) = args.vision_cache {
+        segmenter.set_vision_cache_capacity(cap);
+    }
+    // Decoded up front: a live scan hands over finished pictures.
+    let images = frames.iter().map(|p| load_rgb(p)).collect::<Result<Vec<_>>>()?;
+    let mut next_due = std::time::Instant::now();
     let mut tracked_timings = Vec::new();
-    for (idx, path) in frames.iter().enumerate() {
-        let img = load_rgb(path)?;
+    let live_start = std::time::Instant::now();
+    let mut dropped = 0usize;
+    for (idx, (path, img)) in frames.iter().zip(&images).enumerate() {
+        if let (Some(pace), true) = (args.pace_ms, args.drop_late) {
+            // Pictures arrive on a fixed clock, whatever the AI does.
+            let arrival = live_start + std::time::Duration::from_millis(pace * idx as u64);
+            let now = std::time::Instant::now();
+            if idx > 0 && now > arrival {
+                dropped += 1;
+                continue;
+            }
+            std::thread::sleep(arrival.saturating_duration_since(now));
+        } else if let Some(pace) = args.pace_ms {
+            std::thread::sleep(next_due.saturating_duration_since(std::time::Instant::now()));
+            next_due = next_due.max(std::time::Instant::now()) + std::time::Duration::from_millis(pace);
+        }
         let prompt_used: Option<&FramePrompt> = if idx == 0 {
             Some(&args.initial_prompt)
         } else {
             args.reprompts.get(&idx)
         };
         let res = if let Some(p) = prompt_used {
-            segmenter.add_prompt(idx as u64, &img, p)?
+            segmenter.add_prompt(idx as u64, img, p)?
         } else {
-            segmenter.propagate(idx as u64, &img)?
+            segmenter.propagate(idx as u64, img)?
         };
         let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("frame");
         if !args.no_overlay {
-            write_outputs(&args.output, stem, &img, &res, prompt_used)?;
+            write_outputs(&args.output, stem, img, &res, prompt_used)?;
         }
         if let Some(mask_dir) = &args.save_masks {
             let mask_img = image::GrayImage::from_raw(res.mask.width, res.mask.height, res.mask.data.clone())
@@ -309,6 +340,9 @@ fn main() -> Result<()> {
             avg(|t| t.total_ms),
             peak_rss_mb.unwrap_or(0.0),
         );
+        if args.drop_late {
+            println!("Pictures with their own mask: {} of {} ({dropped} arrived while the AI was busy)", images.len() - dropped, images.len());
+        }
     }
 
     Ok(())

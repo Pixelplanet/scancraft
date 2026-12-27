@@ -697,6 +697,7 @@ struct LiveStats {
     variant: Option<String>,
     provider: Option<String>,
     frames_segmented: u64,
+    frames_chained: u64,
     frames_skipped_busy: u64,
     sam_sum_ms: f64,
     sam_preprocess_sum_ms: f64,
@@ -727,6 +728,7 @@ impl LiveStats {
             variant: self.variant.clone(),
             provider: self.provider.clone(),
             frames_segmented: self.frames_segmented,
+            frames_chained: self.frames_chained,
             frames_skipped_busy: self.frames_skipped_busy,
             sam_mean_ms: mean_seg(self.sam_sum_ms),
             sam_preprocess_mean_ms: mean_seg(self.sam_preprocess_sum_ms),
@@ -908,6 +910,7 @@ impl LiveAiRunner {
                 self.stats.provider = Some(out.provider_name.clone());
             }
             self.stats.frames_segmented += 1;
+            self.stats.frames_chained += u64::from(out.timings.chained);
             self.stats.sam_sum_ms += out.timings.total_ms as f64;
             self.stats.sam_preprocess_sum_ms += out.timings.preprocess_ms as f64;
             self.stats.sam_vision_sum_ms += out.timings.vision_encoder_ms as f64;

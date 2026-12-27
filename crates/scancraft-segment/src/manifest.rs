@@ -461,12 +461,12 @@ pub fn verify_sha256(path: &Path, expected_hex: &str) -> Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::io::Write;
     use std::sync::Mutex;
 
-    static HASH_TEST_LOCK: Mutex<()> = Mutex::new(());
+    pub(crate) static HASH_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     fn temp_file(name: &str, bytes: &[u8]) -> PathBuf {
         let path = std::env::temp_dir().join(format!("scancraft_segment_test_{}_{name}", std::process::id()));
