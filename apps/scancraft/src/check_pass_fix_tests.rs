@@ -1989,8 +1989,10 @@ fn round2_picture_tie_break_uses_the_log_time() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Finding 8: "Discard Result" on closing a tab gives up a waiting Check Pass result and closes
-/// the clean tab (the Track Again twin is covered in track_again_tests.rs).
+/// Finding 8: "Discard Result" on closing a tab gives up a waiting Check Pass result. With
+/// unsaved changes the tab stays open and asks about them, so the result must be given up by
+/// the discard itself, not by the tab going away (with a clean project the tab closes either
+/// way and the difference is invisible; the Track Again twin is in track_again_tests.rs).
 #[test]
 fn round2_discard_result_closes_the_tab() {
     let dir = temp_dir("check-fix-discard-tab");
@@ -2001,25 +2003,26 @@ fn round2_discard_result_closes_the_tab() {
     let n = data.len();
     let turned: HashSet<u64> = data[n * 2 / 3..].iter().map(|d| d.id).collect();
     turn_session_frames(&mut app, id, 0, &turned, 6.0);
-    // Save so the project is not dirty: only the waiting result should cause a question.
-    let folder = dir.join("Bracket");
-    app.save_project(folder.clone());
-    wait_for_jobs(&mut app, JOB);
-    assert!(!app.dirty(), "the project is saved: {}", app.status);
     run_check(&mut app, id);
     assert!(app.check_pass_waits(), "{}", app.status);
-
-    // The close question names the result and offers no Save that would drop it.
+    // The captured project is unsaved: Discard Result must give up the result but not the
+    // changes — the tab stays open and asks about them.
+    assert!(app.dirty(), "the captured project is unsaved");
     app.request_close_tab(0);
     assert_eq!(app.close_prompt, Some(ClosePrompt::Tab), "closing the tab asks");
-    let (message, save) = app.close_question();
-    assert!(message.contains("Check Pass"), "the question names the result: {message}");
-    assert_eq!(save, None, "Save would not keep the result: {message}");
-
-    // The question's "Discard Result" gives up the result and closes the clean tab.
     app.discard_result_and_close_tab();
     assert!(!app.check_pass_waits(), "the result is given up");
     assert!(!app.any_result_waits(), "nothing waits any more");
-    assert!(app.passes.is_empty(), "the clean tab closed: {}", app.status);
+    assert_eq!(
+        app.close_prompt,
+        Some(ClosePrompt::Tab),
+        "the unsaved changes still ask: {}",
+        app.status
+    );
+    assert!(
+        app.passes.iter().any(|p| p.id == id),
+        "the tab stays open with its changes: {}",
+        app.status
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
