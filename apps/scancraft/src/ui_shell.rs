@@ -978,9 +978,9 @@ fn ribbon_groups_plain(app: &ScanCraftApp) -> Vec<RibbonGroup<'static>> {
                         "ai_mask",
                         crate::ai_object::ICON,
                         crate::ai_object::NAME,
-                        None,
-                        app.ai_mask_open || app.settings.live_ai_segment,
-                        "Capture only the object you click in the colour view (experimental). The AI models are installed from here",
+                        app.ai_object_button_blocked(),
+                        app.settings.live_ai_segment,
+                        "Capture only the object you click in the colour picture (experimental). Press again to show its card, and once more to capture everything",
                     ),
                 ],
             },
@@ -1211,7 +1211,7 @@ pub fn ribbon(app: &mut ScanCraftApp, ui: &mut egui::Ui, rect: Rect) {
             }
         }
         "inset" => app.show_inset = !app.show_inset,
-        "ai_mask" => app.ai_mask_open = !app.ai_mask_open,
+        "ai_mask" => app.press_ai_object(),
         "clear" => app.clear_session(),
         "import_scan" => app.pick(&ui.ctx().clone(), PickPurpose::ImportScans),
         "add_project" => app.pick(&ui.ctx().clone(), PickPurpose::AddProjects),

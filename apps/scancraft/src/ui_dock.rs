@@ -14,7 +14,6 @@ use scancraft_ui::{Tokens, fonts, kit};
 use crate::app::{Capture, ScanCraftApp};
 use crate::model::{Stage, thousands};
 use crate::project::AlignState;
-use crate::scan_modes;
 
 /// The least width the dock keeps; the ribbon's buttons give way (to the More menu) before it.
 pub const DOCK_MIN_WIDTH: f32 = 420.0;
@@ -121,7 +120,7 @@ fn scan(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
         scan_live(app, ui);
         return;
     }
-    let summary = scan_modes::summary(&app.scan_config, app.modes(), app.record_colour().on);
+    let summary = app.setup_summary();
     let blocked = app.start_blocked();
     let (near, far) = app.shown_window();
     let mut info = format!("Depth {near:.0}–{far:.0} mm · Recording raw: {}", if app.prefs.record_raw { "on" } else { "off" });
@@ -146,7 +145,7 @@ fn scan(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
         };
         line(ui, next, t.text_dim, false);
     }
-    if let Some((text, color)) = live_mask_state(app) {
+    if let Some((text, color)) = app.object_state_line() {
         reason(ui, &text, if color { t.warning } else { t.text_dim });
     }
     // What the Scan Setup dialog moved by itself (it used to show on the Scan card).
@@ -158,21 +157,6 @@ fn scan(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
         if let Some(why) = colour.fixed.as_ref().filter(|_| app.connection.is_some()) {
             reason(ui, &format!("Colour off: {why}"), t.text_dim);
         }
-    }
-}
-
-/// What AI Object means for the next pass: the setting persists, so it says so here when it was
-/// left on, even with its card closed. The bool is true for a warning.
-fn live_mask_state(app: &ScanCraftApp) -> Option<(String, bool)> {
-    if !app.settings.live_ai_segment {
-        return None;
-    }
-    if !app.ai_status.ready {
-        return Some(("AI Object is on, but the AI models are not installed: nothing is captured. Open AI Object to turn it off or install them.".into(), true));
-    }
-    match app.live_mask_line() {
-        Some(why) => Some((format!("AI Object will be off for this pass: {why}"), true)),
-        None => Some(("AI Object is on: nothing is captured until you click the object in the colour view.".into(), false)),
     }
 }
 
@@ -203,7 +187,7 @@ fn scan_live(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
         let fit = if s.rmse_mm > 0.0 && !app.no_depth() { format!(" · {:.2} mm RMS", s.rmse_mm) } else { String::new() };
         line(ui, format!("{state}{fit}"), t.text_dim, false);
     }
-    if let Some((text, warn)) = live_mask_state(app) {
+    if let Some((text, warn)) = app.object_state_line() {
         reason(ui, &text, if warn { t.warning } else { t.text_dim });
     }
     line(ui, "Setup locked while capturing · Stop (Space) ends the pass.", t.text_dim, false);

@@ -17,7 +17,7 @@ use crate::model::{thousands, JobResult, Node, Stage, Tool};
 pub const NAME: &str = "AI Object";
 pub const ICON: &str = "ai_object";
 
-const BUSY: &str = "Another operation is running";
+pub(crate) const BUSY: &str = "Another operation is running";
 
 /// What AI Object keeps between frames besides the open tool ([`AiPicking`]).
 pub struct AiObjectState {
@@ -27,6 +27,8 @@ pub struct AiObjectState {
     job: Option<Arc<AtomicBool>>,
     /// What the user asked for during a run, done once the run has ended.
     after: Option<AfterRun>,
+    /// "Only the Object" on Scan.
+    pub scan: crate::app::only_object::OnlyObject,
 }
 
 /// Asked for while the pictures are being checked: it stops the run and waits for its end.
@@ -38,7 +40,7 @@ enum AfterRun {
 
 impl AiObjectState {
     pub fn new(finder: Arc<dyn PictureFinder>) -> Self {
-        Self { finder, job: None, after: None }
+        Self { finder, job: None, after: None, scan: Default::default() }
     }
 }
 

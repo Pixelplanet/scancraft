@@ -13,14 +13,14 @@ use scancraft_segment::{FrameMask, FramePrompt, FrameTimings, LostReason, Mask2D
 
 use super::tests::*;
 use super::*;
-use crate::ai_segment::{AiState, ImagePick, PictureFinder, PictureSession, RunEnd, Step};
+use crate::ai_segment::{AiState, ImagePick, PictureFinder, PictureSession, RunEnd};
 
 const LIMIT: Duration = Duration::from_secs(120);
 const SIZE: u32 = 64;
 
 /// Finds what is orange; a click beside it finds nothing.
 #[derive(Default)]
-struct OrangeFinder {
+pub(super) struct OrangeFinder {
     /// Every look: the picture and its number of clicks (0: followed from the picture before).
     looks: Mutex<Vec<(u64, usize)>>,
     /// Holds every look until it is switched off.
@@ -146,7 +146,7 @@ fn add_scene(app: &mut ScanCraftApp, id: u32, pictures: &[bool]) {
 }
 
 /// An app on Clean with the models "installed" and one pass with `pictures`.
-fn clean_app(pictures: &[bool]) -> (ScanCraftApp, Arc<OrangeFinder>) {
+pub(super) fn clean_app(pictures: &[bool]) -> (ScanCraftApp, Arc<OrangeFinder>) {
     let mut app = app();
     app.ai_status = ai_ready();
     let finder = Arc::new(OrangeFinder::default());
@@ -526,6 +526,23 @@ fn only_details_and_the_licence_texts_speak_of_the_engine() {
     }
     app.stage = Stage::Scan;
     seen.push(texts(&mut app, crate::ui_ai::scan_live_ai_controls));
+    // Every state of the choice on Scan: card, dock and what the Camera View and the alert say.
+    simulator(&mut app, scancraft_driver::mock::MockMotion::default());
+    app.settings.live_ai_segment = true;
+    app.sync_live_ai_setting();
+    app.scan_config.color_texture = true;
+    app.previewing = true;
+    use crate::live_ai::LivePhase;
+    for phase in [LivePhase::Off, LivePhase::NeedsClick, LivePhase::Locking, LivePhase::Tracking, LivePhase::Lost, LivePhase::Lagging, LivePhase::NoColour, LivePhase::NoDepth, LivePhase::Unavailable("SAM 2.1 512 px".into())] {
+        app.live_ai.publish_for_test(phase.clone());
+        seen.push(texts(&mut app, crate::ui_ai::scan_live_ai_controls));
+        seen.extend(app.object_state_line().map(|l| l.0));
+        seen.extend(phase.message());
+    }
+    seen.push(texts(&mut app, |app, ui| crate::ui_ai_choose::setup_row(app, ui, false, 52.0)));
+    app.ai_status.live_on_processor = true;
+    seen.push(texts(&mut app, crate::ui_ai::scan_live_ai_controls));
+    app.previewing = false;
     app.ai_pack_modal = true;
     let dialog = texts(&mut app, |app, ui| crate::ui_ai::ai_pack_modal(app, &ui.ctx().clone()));
     assert!(dialog.contains("AI Models") && dialog.contains("DETAILS"), "{dialog}");

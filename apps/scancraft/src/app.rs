@@ -45,6 +45,8 @@ mod history_ops;
 pub(crate) mod results;
 #[path = "app_hints.rs"]
 mod hints;
+#[path = "app_only_object.rs"]
+pub(crate) mod only_object;
 #[path = "app_scan_window.rs"]
 pub(crate) mod scan_window;
 #[path = "app_view.rs"]
@@ -1950,6 +1952,7 @@ impl ScanCraftApp {
         self.rates = None;
         self.stop_preview();
         self.stop_scan();
+        self.forget_chosen_object();
         let connected = self.connection.is_some();
         if let Some(conn) = self.connection.take() {
             let tx = self.dev_tx.clone();
@@ -2365,6 +2368,7 @@ impl ScanCraftApp {
 
     pub fn close_setup(&mut self) {
         self.setup_open = false;
+        self.setup_closed(false);
     }
 
     /// Start Capture from a button or `Space`: the first capture of a session with no pass shows
@@ -5189,6 +5193,7 @@ impl ScanCraftApp {
     /// [`finish_engine_replacement`](Self::finish_engine_replacement).
     fn spawn_engine_job(&mut self, label: &str, job: impl FnOnce() -> JobResult + Send + 'static) {
         self.engine_replacement_pending = true;
+        self.ai_model_job_starts(label);
         self.spawn_job(label, job);
         if self.busy.is_none() {
             self.engine_replacement_pending = false;
@@ -5398,6 +5403,7 @@ impl ScanCraftApp {
         if matches!(self.capture, Capture::Running | Capture::Paused) && matches!(self.live_ai.hud().phase, crate::live_ai::LivePhase::PassOff(_)) {
             return;
         }
+        self.object_clicked(action);
         self.live_ai.act_on_frame(action, self.live_color_frame_index);
     }
 
@@ -5785,7 +5791,7 @@ impl ScanCraftApp {
                 self.prefs.set_work_root(first);
                 self.save_prefs();
             }
-            P::AiPackFolder => self.install_ai_pack_from(first),
+            P::AiPackFolder => self.run_ai_model_job(|a| a.install_ai_pack_from(first)),
             P::ExportFile => {
                 // The format follows the chosen extension when it names one we write.
                 let ext = first.extension().map(|e| e.to_string_lossy().to_ascii_lowercase());
@@ -5844,7 +5850,8 @@ impl ScanCraftApp {
             let of_ai_object = self.ai_job_ended();
             // One job at a time: a result that arrives while an engine replacement is pending is
             // that job's (even a failed one has unloaded the engines already).
-            if std::mem::take(&mut self.engine_replacement_pending) {
+            let of_ai_models = std::mem::take(&mut self.engine_replacement_pending);
+            if of_ai_models {
                 self.finish_engine_replacement();
                 // The job loaded the live engine under the epoch it just made stale.
                 if std::mem::take(&mut self.engine_replacement_rewarm) {
@@ -5923,8 +5930,10 @@ impl ScanCraftApp {
                 JobResult::AiPropagated { run, result } => self.ai_checked_all(run, result),
                 JobResult::AiPackUpdated { status, message, ok } => {
                     self.ai_status = status;
-                    self.ai_startup_download = false;
-                    self.say(if ok { Tone::Success } else { Tone::Warning }, message);
+                    let for_installer = std::mem::take(&mut self.ai_startup_download);
+                    if !self.go_on_with_ai_models(for_installer) {
+                        self.say(if ok { Tone::Success } else { Tone::Warning }, message);
+                    }
                 }
                 JobResult::Merged { cloud, passes, message } => {
                     // Meshing starts again from the new model.
@@ -6052,11 +6061,16 @@ impl ScanCraftApp {
                         self.ai_job_crashed(&message);
                     }
                     self.ai_startup_download = false;
-                    self.say(Tone::Error, message)
+                    if of_ai_models {
+                        self.ai_model_job_failed(message);
+                    } else {
+                        self.say(Tone::Error, message)
+                    }
                 }
             }
         }
         self.follow_plane_cut_targets();
+        self.step_only_object();
         self.step_ai_object();
     }
 
@@ -6534,6 +6548,7 @@ impl ScanCraftApp {
     /// changed. Returns the pass's point count and whether an empty pass was kept for its
     /// recording; the caller says what happened.
     fn finish_capture(&mut self) -> (usize, bool) {
+        self.object_capture_ends();
         self.capture = Capture::Idle;
         self.capture_mode = None;
         self.updates = None;
@@ -6774,6 +6789,10 @@ mod check_pass_tests;
 #[cfg(test)]
 #[path = "ai_object_tests.rs"]
 mod ai_object_tests;
+
+#[cfg(test)]
+#[path = "only_object_tests.rs"]
+mod only_object_tests;
 
 #[cfg(test)]
 #[path = "check_pass_fix_tests.rs"]
@@ -8552,7 +8571,7 @@ pub(crate) mod tests {
         app.settings.live_ai_segment = true;
         app.sync_live_ai_setting();
         app.live_ai.publish_for_test(crate::live_ai::LivePhase::Lost);
-        assert_eq!(notice(&app), "Object lost · click it again");
+        assert_eq!(notice(&app), "Object lost · show it to the camera or choose it again");
     }
 
     #[test]
@@ -18731,7 +18750,7 @@ pub(crate) mod tests {
         let ctx = egui::Context::default();
         scancraft_ui::fonts::install(&ctx);
         let text = live_ai_texts(&mut app, &ctx);
-        assert!(text.contains(&format!("AI Object is off for the next pass · {why}")), "said before Start: {text}");
+        assert!(text.contains(&format!("The next pass is captured whole · {why}")), "said before Start: {text}");
         app.start_scan();
         pump(&mut app, Duration::from_secs(60), "capture running", &|a| a.capture == Capture::Running);
         assert!(app.status.contains(&format!("AI Object is off for this pass · {why}")), "said at the start: {}", app.status);
@@ -22314,10 +22333,10 @@ pub(crate) mod tests {
         app.ai_status = ai_ready();
         let ctx = egui::Context::default();
         scancraft_ui::fonts::install(&ctx);
-        // Installed: the section is open without a click and the toggle is there, off.
+        // Installed: the section is open without a click and the choice is there, Everything.
         let text = live_ai_texts(&mut app, &ctx);
-        assert!(text.contains("Capture only the object"), "the toggle is visible: {text}");
-        assert!(!text.contains("Choose Again"), "nothing to reset while it is off: {text}");
+        assert!(text.contains("Everything | Only the Object"), "the choice is visible: {text}");
+        assert!(!text.contains("Choose Again") && !text.contains("Choose the object"), "nothing to choose while it is off: {text}");
         assert_eq!(app.inset_view, InsetView::Ir);
         app.settings.live_ai_segment = true;
         app.sync_live_ai_setting();
@@ -22328,24 +22347,24 @@ pub(crate) mod tests {
         assert_eq!(app.inset_view, InsetView::Ir);
         // On, before a stream runs: what to do first.
         let text = live_ai_texts(&mut app, &ctx);
-        assert!(text.contains("Choose Again"), "{text}");
-        assert!(text.contains("Shift or right click = not the object"), "the gestures are explained: {text}");
-        assert!(text.contains("Start Live Preview, then click the object"), "{text}");
+        assert!(text.contains("Choose the object") && text.contains("Start Live Preview"), "{text}");
+        assert!(text.contains("click it in the colour picture, or drag a box round it"), "the gestures are explained: {text}");
+        assert!(!text.contains("Choose Again"), "nothing was chosen: {text}");
         // Previewing with nothing locked: the card, the pill and the camera view say the same.
         app.previewing = true;
         app.live_ai.publish_for_test(crate::live_ai::LivePhase::NeedsClick);
         let text = live_ai_texts(&mut app, &ctx);
-        assert!(text.contains("Click the object in the colour view to start"), "{text}");
+        assert!(text.contains("Choose the object") && text.contains("Choose the Object"), "{text}");
         assert_eq!(app.live_ai_message().as_deref(), Some("Click the object in the colour view to start"));
         app.live_ai.publish_for_test(crate::live_ai::LivePhase::Lost);
-        assert_eq!(app.live_ai_message().as_deref(), Some("Object lost · click it again"));
+        assert_eq!(app.live_ai_message().as_deref(), Some("Object lost · show it to the camera or choose it again"));
         app.live_ai.publish_for_test(crate::live_ai::LivePhase::Tracking);
         assert_eq!(app.live_ai_message(), None);
-        assert!(live_ai_texts(&mut app, &ctx).contains("Object found · capturing only the object"));
-        // Switched on while the stream runs, before the worker answered: not "Object found".
+        assert!(live_ai_texts(&mut app, &ctx).contains("Object chosen: press Start"));
+        // Switched on while the stream runs, before the worker answered: not "chosen".
         app.live_ai.publish_for_test(crate::live_ai::LivePhase::Off);
         let text = live_ai_texts(&mut app, &ctx);
-        assert!(text.contains("Starting AI Object") && !text.contains("Object found"), "{text}");
+        assert!(text.contains("Getting the AI ready…") && !text.contains("Object chosen"), "{text}");
         // Off: no message, whatever the last phase was.
         app.settings.live_ai_segment = false;
         app.sync_live_ai_setting();
@@ -22435,34 +22454,34 @@ pub(crate) mod tests {
         app.sync_live_ai_setting();
         app.ai_status = ai_not_installed();
         let text = live_ai_texts(&mut app, &ctx);
-        assert!(text.contains("nothing is captured until the models are installed"), "{text}");
-        click_live_ai_label(&mut app, "Turn Off AI Object");
-        assert!(!app.settings.live_ai_segment && !app.live_ai.is_enabled(), "the button did not turn the mask off");
-        assert!(!live_ai_texts(&mut app, &ctx).contains("Turn Off AI Object"));
-        // Models there, no colour scanner connected: the checkbox stays usable while it is on.
+        assert!(text.contains("Nothing is captured until the AI models are installed, or Everything is chosen"), "{text}");
+        click_live_ai_label(&mut app, "Everything");
+        assert!(!app.settings.live_ai_segment && !app.live_ai.is_enabled(), "Everything did not turn it off");
+        assert!(!live_ai_texts(&mut app, &ctx).contains("Nothing is captured until"));
+        // Models there, no colour scanner connected: it can still be turned off.
         app.ai_status = ai_ready();
         app.settings.live_ai_segment = true;
         app.sync_live_ai_setting();
         assert!(app.connection.is_none());
         let text = live_ai_texts(&mut app, &ctx);
-        assert!(text.contains("nothing is captured. Untick the box"), "{text}");
-        click_live_ai_label(&mut app, "Capture only the object");
-        assert!(!app.settings.live_ai_segment && !app.live_ai.is_enabled(), "the checkbox could not be switched off");
-        // A running Hybrid HD pass keeps what it began with: the box waits for the stop.
+        assert!(text.contains("Choose the object once a scanner is connected"), "{text}");
+        click_live_ai_label(&mut app, "Everything");
+        assert!(!app.settings.live_ai_segment && !app.live_ai.is_enabled(), "it could not be switched off");
+        // A running Hybrid HD pass keeps what it began with: the choice waits for the stop.
         app.settings.live_ai_segment = true;
         app.sync_live_ai_setting();
         app.live_ai.set_always_wait();
         (app.scan_config.tracking, app.scan_config.turntable_mode) = (scancraft_driver::TrackingMode::Feature, scancraft_driver::TurntableMode::HandheldFreeform);
         assert!(app.live_mask_follows_object());
         app.capture = Capture::Running;
-        click_live_ai_label(&mut app, "Capture only the object");
+        click_live_ai_label(&mut app, "Everything");
         assert!(app.live_ai.is_enabled(), "the pass runs");
         app.capture = Capture::Idle;
-        click_live_ai_label(&mut app, "Capture only the object");
+        click_live_ai_label(&mut app, "Everything");
         assert!(!app.live_ai.is_enabled());
-        // Off and no colour scanner: the box is disabled again, with its reason.
-        let text = live_ai_texts(&mut app, &ctx);
-        assert!(!text.contains("Untick the box"), "{text}");
+        // Off and no scanner: turning it on does nothing.
+        click_live_ai_label(&mut app, "Only the Object");
+        assert!(!app.settings.live_ai_segment && !app.live_ai.is_enabled());
     }
 
     pub(crate) fn ai_ready() -> crate::ai_pack::AiPackStatus {

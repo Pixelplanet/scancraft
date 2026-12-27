@@ -12,6 +12,7 @@ use crate::ai_pack::{
 };
 use crate::ai_object::NOTHING_THERE;
 use crate::ai_segment::{AiPicking, AiState, ImagePick, RunEnd};
+use crate::app::only_object::{ObjectState, Wanted};
 use crate::app::{Capture, ScanCraftApp};
 use crate::file_picker::PickPurpose;
 use crate::model::thousands;
@@ -22,9 +23,16 @@ pub fn ai_pack_modal(app: &mut ScanCraftApp, ctx: &egui::Context) {
     if !app.ai_pack_modal {
         return;
     }
+    if app.ai_object.scan.ask_remove {
+        ask_remove(app, ctx);
+        return;
+    }
     let t = Tokens::get();
     let status = app.ai_status.clone();
-    let busy = app.busy.is_some();
+    let job_error = app.ai_object.scan.job_error.clone();
+    // The reason every button of the dialog gives while it is grey.
+    let blocked = app.ai_models_blocked();
+    let busy = blocked.is_some();
     let downloading = app.busy.as_deref().is_some_and(|b| b.starts_with("Downloading"));
     let mut close = false;
     let mut action_download = false;
@@ -86,7 +94,13 @@ pub fn ai_pack_modal(app: &mut ScanCraftApp, ctx: &egui::Context) {
                     if status.ready && !status.live_models_ready {
                         kit::status_line(ui, "The faster models are missing: a scan of only the object would lag", t.warning);
                     }
+                    if job_error.is_some() {
+                        kit::status_line(ui, "The last download or installation failed: the reason is under Details", t.error);
+                    }
                     kit::details(ui, "ai_models_details", |ui| {
+                        if let Some(why) = &job_error {
+                            kit::note(ui, why);
+                        }
                         kit::row(ui, "In Clean", |ui| kit::value_text(ui, &status.provider_summary, !status.ready));
                         kit::row(ui, "While scanning", |ui| kit::value_text(ui, &status.live_variant_summary, !status.live_models_ready));
                         if let Some(why) = &status.live_models_error {
@@ -124,7 +138,7 @@ pub fn ai_pack_modal(app: &mut ScanCraftApp, ctx: &egui::Context) {
                                             }
                                         })
                                         .response
-                                        .on_disabled_hover_text(BUSY);
+                                        .on_disabled_hover_text(blocked.unwrap_or_default());
                                 });
                             });
                         }
@@ -153,7 +167,7 @@ pub fn ai_pack_modal(app: &mut ScanCraftApp, ctx: &egui::Context) {
                         if status.ready {
                             ui.horizontal(|ui| {
                                 if kit::button(ui, "Test Speed Again", Button::Normal, !busy)
-                                    .on_hover_text(if busy { BUSY } else { "Compare the installed models on this PC's graphics card and choose the fastest for scanning" })
+                                    .on_hover_text(blocked.unwrap_or("Compare the installed models on this PC's graphics card and choose the fastest for scanning"))
                                     .clicked()
                                 {
                                     action_rebenchmark = true;
@@ -161,7 +175,7 @@ pub fn ai_pack_modal(app: &mut ScanCraftApp, ctx: &egui::Context) {
                                 if status.live_models_ready && !status.mem4_models_ready {
                                     let label = format!("Install Longer Memory (about {LIVE_512_ESTIMATED_MB:.0} MB)");
                                     if kit::button(ui, &label, Button::Normal, !busy)
-                                        .on_hover_text(if busy { BUSY } else { "Optional faster models that remember four pictures instead of two (mem4, 512 px)" })
+                                        .on_hover_text(blocked.unwrap_or("Optional faster models that remember four pictures instead of two (mem4, 512 px)"))
                                         .clicked()
                                     {
                                         action_download_mem4 = true;
@@ -189,11 +203,11 @@ pub fn ai_pack_modal(app: &mut ScanCraftApp, ctx: &egui::Context) {
                     if !status.ready {
                         if kit::button(
                             ui,
-                            if busy { "Working…" } else { "Download AI Models (about 600 MB)" },
+                            if app.busy.is_some() { "Working…" } else { "Download AI Models (about 600 MB)" },
                             Button::Primary,
                             !busy,
                         )
-                        .on_hover_text(if busy { BUSY } else { "Download the models and the runtime they need, then check them" })
+                        .on_hover_text(blocked.unwrap_or("Download the models and the runtime they need, then check them"))
                         .clicked()
                         {
                             action_download = true;
@@ -202,29 +216,29 @@ pub fn ai_pack_modal(app: &mut ScanCraftApp, ctx: &egui::Context) {
                         let dl_label = format!("Download Faster Models (about {LIVE_512_ESTIMATED_MB:.0} MB)");
                         if kit::button(
                             ui,
-                            if busy { "Working…" } else { &dl_label },
+                            if app.busy.is_some() { "Working…" } else { &dl_label },
                             Button::Primary,
                             !busy && status.live_download_available,
                         )
-                        .on_hover_text(if busy { BUSY } else { "Smaller models that keep up with a running scan" })
+                        .on_hover_text(blocked.unwrap_or("Smaller models that keep up with a running scan"))
                         .clicked()
                         {
                             action_download_512 = true;
                         }
                     }
                     if kit::button(ui, "Install From Folder…", Button::Normal, !busy)
-                        .on_hover_text(if busy { BUSY } else { "Copy the files from a folder on this PC and check them" })
+                        .on_hover_text(blocked.unwrap_or("Copy the files from a folder on this PC and check them"))
                         .clicked()
                     {
                         action_install_folder = true;
                     }
                     if status.models_dir.exists() || status.runtime_dir.exists() {
-                        if kit::button(ui, "Remove", Button::Danger, !busy).on_hover_text(if busy { BUSY } else { "Delete the models and the runtime from this PC" }).clicked() {
+                        if kit::button(ui, "Remove", Button::Danger, !busy).on_hover_text(blocked.unwrap_or("Delete the models and the runtime from this PC")).clicked() {
                             action_remove = true;
                         }
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if kit::button(ui, "Check Files", Button::Normal, !busy).on_hover_text(if busy { BUSY } else { "Check the installed files again" }).clicked() {
+                        if kit::button(ui, "Check Files", Button::Normal, !busy).on_hover_text(blocked.unwrap_or("Check the installed files again")).clicked() {
                             action_refresh = true;
                         }
                     });
@@ -233,7 +247,7 @@ pub fn ai_pack_modal(app: &mut ScanCraftApp, ctx: &egui::Context) {
         });
 
     if close {
-        app.ai_pack_modal = false;
+        app.close_ai_models();
     }
     if action_refresh {
         app.refresh_ai_status();
@@ -242,22 +256,36 @@ pub fn ai_pack_modal(app: &mut ScanCraftApp, ctx: &egui::Context) {
         app.pick(ctx, PickPurpose::AiPackFolder);
     }
     if action_download {
-        app.download_ai_pack();
+        app.run_ai_model_job(ScanCraftApp::download_ai_pack);
     }
     if action_download_512 {
-        app.download_live_512_pack();
+        app.run_ai_model_job(ScanCraftApp::download_live_512_pack);
     }
     if action_download_mem4 {
-        app.download_mem4_live_pack();
+        app.run_ai_model_job(ScanCraftApp::download_mem4_live_pack);
     }
     if action_rebenchmark {
-        app.rebenchmark_live_ai();
+        app.run_ai_model_job(ScanCraftApp::rebenchmark_live_ai);
     }
     if let Some(choice) = selected_override {
-        app.set_live_ai_variant(choice);
+        app.run_ai_model_job(|a| a.set_live_ai_variant(choice));
     }
     if action_remove {
-        app.remove_ai_pack();
+        app.ai_object.scan.ask_remove = true;
+    }
+}
+
+/// The question before the models are deleted, in place of the dialog.
+fn ask_remove(app: &mut ScanCraftApp, ctx: &egui::Context) {
+    let message = format!("The AI models ({:.0} MB) are deleted from this PC. AI Object works again only after a new download. Your scans are not changed.", app.ai_status.total_mb());
+    let actions = kit::Actions { cancel: Some("Cancel"), destructive: Some(("Remove", app.ai_models_blocked().is_none())), ..Default::default() };
+    match kit::confirm_modal(ctx, egui::Id::new("remove_ai_models"), crate::ui_shell::warning_icon(), "Remove AI Models", &message, &actions) {
+        Some(kit::Choice::Destructive) => {
+            app.ai_object.scan.ask_remove = false;
+            app.run_ai_model_job(ScanCraftApp::remove_ai_pack);
+        }
+        Some(_) => app.ai_object.scan.ask_remove = false,
+        None => {}
     }
 }
 
@@ -342,9 +370,6 @@ fn install_button(ui: &mut egui::Ui, kind: Button, why: Option<&str>) -> bool {
     why.into_iter().fold(r, grey_because).clicked()
 }
 
-/// Why the AI cards' buttons are grey while the app works on something.
-const BUSY: &str = "Another operation is running";
-
 /// Right-hand property card form when `Tool::AiSegment` is open.
 pub fn ai_segment_form(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
     let t = Tokens::get();
@@ -356,7 +381,7 @@ pub fn ai_segment_form(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
             kit::status_line(ui, "The AI models are not installed", t.warning);
             kit::note(ui, &format!("{PURPOSE_SENTENCE} {DOWNLOAD_SENTENCE}"));
             if install_button(ui, Button::Primary, app.ai_install_blocked()) {
-                app.ai_pack_modal = true;
+                app.open_ai_models(Some(Wanted::Clean));
             }
         } else {
             // Opens by itself as soon as the app is free (`step_ai_object`).
@@ -461,7 +486,14 @@ pub fn ai_segment_form(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
         }
     }
 
-    if picture != ai.selected + 1 {
+    let selected = ai.selected + 1;
+    if app.clean_ai_on_processor() {
+        kit::status_line(ui, NO_GRAPHICS_CARD_CLEAN, t.warning);
+    }
+    ui.add_space(t.space_4);
+    models_button(app, ui);
+
+    if picture != selected {
         app.select_ai_picture(picture - 1);
     }
     if fast_ready && app.ai_picking.as_ref().is_some_and(|ai| ai.fast_512 != fast) {
@@ -476,157 +508,181 @@ pub fn ai_segment_form(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
     }
 }
 
-/// AI Object on the Scan stage: capture only the object. This is where the user learns that it
-/// needs a click before anything is captured.
+/// "AI Models…" at the end of both cards: the dialog to install, check and remove them.
+fn models_button(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
+    if kit::wide_button(ui, "AI Models…", Button::Ghost, true).on_hover_text("What is installed, its licences and its speed; install or remove the models").clicked() {
+        app.open_ai_models(None);
+    }
+}
+
+/// AI Object on the Scan stage: the choice what is captured, and where the object stands: to be
+/// chosen, chosen, or lost.
 pub fn scan_live_ai_controls(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
     let t = Tokens::get();
-    // The card holds nothing else, so its section is always open (without the models it is the way
-    // to install them, or to turn it off).
-    kit::section(ui, "live_ai", crate::ai_object::NAME, true, |ui| {
-        if !app.ai_status.ready {
-            kit::note(ui, &format!("The AI models are not installed. {PURPOSE_SENTENCE} {DOWNLOAD_SENTENCE}"));
-            // A mask left on cannot run without the models, and every frame is held then: the
-            // way out must not depend on them.
-            if app.settings.live_ai_segment {
-                kit::status_line(ui, "AI Object is on, so nothing is captured until the models are installed", t.warning);
-                if kit::wide_button(ui, "Turn Off AI Object", Button::Normal, true).clicked() {
-                    app.settings.live_ai_segment = false;
-                    app.sync_live_ai_setting();
-                }
-            }
-            if install_button(ui, Button::Normal, (app.capture != Capture::Idle).then_some("Stop the capture first")) {
-                app.ai_pack_modal = true;
-            }
-            return;
-        }
-        let has_rgb = app.connection.as_ref().is_some_and(|c| c.capabilities.has_rgb_camera);
-        let mut enabled = app.settings.live_ai_segment;
-        // Switching off always works: a mask left on after the scanner changed would hold every
-        // frame with no way back.
-        // A Hybrid HD pass follows the object or the whole view, not one after the other.
-        let fixed = matches!(app.capture, Capture::Starting | Capture::Running | Capture::Paused) && app.live_mask_follows_object();
-        let toggle = ui.add_enabled((has_rgb || enabled) && !fixed, egui::Checkbox::new(&mut enabled, "Capture only the object"));
-        let toggle = if fixed {
-            toggle.on_disabled_hover_text("Stop the pass first: a Hybrid HD pass follows either the object or the whole view")
-        } else if has_rgb || enabled {
-            toggle.on_hover_text("Experimental: only the object you click in the colour view is captured. Nothing is captured until it is found, or while it is lost. Works in passes with colour in Full-field HD, and in Hybrid HD by hand with Feature or Color tracking; other passes are captured whole.")
-        } else if app.connection.is_none() {
-            toggle.on_disabled_hover_text("Connect a scanner with a colour camera to use AI Object")
+    // Below the Pass finished strip the card holds two things; alone, its title says it.
+    if crate::ui_panels::scan_strip_visible(app) {
+        kit::section_heading(ui, crate::ai_object::NAME);
+        ui.add_space(t.space_4);
+    }
+    crate::ui_ai_choose::card_row(app, ui);
+    let state = app.object_state();
+    let no_colour_camera = app.connection.as_ref().is_some_and(|c| !c.capabilities.has_rgb_camera);
+    if !app.ai_status.ready {
+        ui.add_space(t.space_4);
+        if state == ObjectState::NoModels {
+            kit::status_line(ui, "Nothing is captured until the AI models are installed, or Everything is chosen", t.warning);
         } else {
-            toggle.on_disabled_hover_text("This scanner has no colour camera, which AI Object needs")
-        };
-        if toggle.changed() {
-            app.settings.live_ai_segment = enabled;
-            app.sync_live_ai_setting();
+            kit::status_line(ui, "The AI models are not installed", t.warning);
         }
-        if !enabled {
-            kit::note(ui, "Off: every surface the scanner sees is captured.");
-            return;
+        kit::note(ui, &format!("{PURPOSE_SENTENCE} {DOWNLOAD_SENTENCE}"));
+        // Why it cannot work here comes before any download.
+        let why = if app.capture != Capture::Idle { Some("Stop the capture first") } else { no_colour_camera.then_some("This scanner has no colour camera, which AI Object needs") };
+        if install_button(ui, Button::Normal, why.or(app.ai_install_blocked())) {
+            app.open_ai_models(Some(Wanted::Scan));
         }
-        let hud = app.live_ai.hud();
-        let warming = app.ai_engine.is_live_warming_up();
-        let capturing = matches!(app.capture, Capture::Running | Capture::Paused);
-        let pass_off = capturing && matches!(hud.phase, crate::live_ai::LivePhase::PassOff(_));
-        if app.connection.is_none() {
-            kit::status_line(ui, "No scanner with a colour camera is connected, so nothing is captured. Untick the box to capture everything.", t.warning);
-        } else if !has_rgb {
-            // Such a scan is captured whole (`live_ai::mask_off_reason`): nothing is held.
-            kit::status_line(ui, "This scanner has no colour camera, so AI Object is off · every surface is captured", t.warning);
-        } else if warming && !app.live_stream_running() {
-            kit::status_line(ui, "Getting the AI ready…", t.agent_busy);
-        } else if app.live_stream_running() {
-            match hud.phase.message() {
-                Some(m) => {
-                    if warming && matches!(hud.phase, crate::live_ai::LivePhase::Locking | crate::live_ai::LivePhase::NeedsClick) {
-                        kit::status_line(ui, "Getting the AI ready…", t.agent_busy);
-                    } else {
-                        kit::status_line(ui, &m, t.warning);
-                    }
-                }
-                // Switched on during a running stream: the worker has not answered yet, so nothing
-                // is locked (only `Tracking` means locked).
-                None if matches!(hud.phase, crate::live_ai::LivePhase::Off) => kit::status_line(ui, "Starting AI Object…", t.agent_busy),
-                None => kit::status_line(ui, "Object found · capturing only the object", t.agent_ok),
-            };
-        } else {
-            kit::status_line(ui, "Start Live Preview, then click the object", t.text_dim);
-        }
-        if has_rgb {
-            if pass_off {
-                if app.live_ai.holds_lock() {
-                    kit::note(ui, "The object stays chosen for the next pass that can use it.");
-                } else {
-                    kit::note(ui, "No object is chosen: click it in the colour view before a pass that can use it.");
-                }
-            } else if let Some(why) = (!capturing).then(|| app.live_mask_off_reason()).flatten() {
-                // Said before Start: the chosen mode cannot be masked, so its pass is captured whole.
-                kit::status_line(ui, &format!("AI Object is off for the next pass · {why}"), t.warning);
+        return;
+    }
+    if state != ObjectState::Off {
+        ui.add_space(t.space_6);
+        object_state_rows(app, ui, &state);
+        live_details(app, ui);
+    }
+    if app.live_ai_on_processor() {
+        kit::status_line(ui, NO_GRAPHICS_CARD_SCAN, t.warning);
+    }
+    ui.add_space(t.space_4);
+    models_button(app, ui);
+}
+
+/// W5: what the user has to expect on a computer without a graphics card the AI can use.
+const NO_GRAPHICS_CARD_SCAN: &str = "No suitable graphics card: the AI runs on the processor and may be too slow to follow the object, so a scan of only the object may capture nothing";
+const NO_GRAPHICS_CARD_CLEAN: &str = "No suitable graphics card: the AI runs on the processor, so a long pass can take several minutes";
+
+/// Where the object stands, and the button that goes on from there.
+fn object_state_rows(app: &mut ScanCraftApp, ui: &mut egui::Ui, state: &ObjectState) {
+    let t = Tokens::get();
+    let mut again = false;
+    match state {
+        ObjectState::Off | ObjectState::NoModels => {}
+        ObjectState::NoScanner => kit::status_line(ui, "Choose the object once a scanner is connected", t.text_dim),
+        ObjectState::Whole(_) => {
+            if app.object_chosen() {
+                kit::note(ui, "The object stays chosen for the next pass that can use it.");
             }
         }
+        ObjectState::NotChosen => {
+            kit::status_line(ui, "Choose the object", if app.capture == Capture::Idle { t.text } else { t.warning });
+            kit::note(ui, "Nothing is captured until you click it in the colour picture, or drag a box round it.");
+            if app.live_stream_running() {
+                let open = app.object_picture_open();
+                let r = kit::wide_button(ui, "Choose the Object", Button::Primary, !open);
+                let r = if open { grey_because(r, "Click it in the picture beside this card") } else { r.on_hover_text("Open the colour picture large") };
+                if r.clicked() {
+                    app.open_object_picture();
+                }
+            } else {
+                let why = app.preview_for_choosing_blocked();
+                let r = kit::wide_button(ui, "Start Live Preview", Button::Primary, why.is_none());
+                let r = why.map_or_else(|| r.clone().on_hover_text("Show the colour picture to click the object in"), |why| grey_because(r.clone(), why));
+                if r.clicked() {
+                    app.open_object_picture();
+                }
+            }
+        }
+        ObjectState::GettingReady => kit::status_line(ui, "Getting the AI ready…", t.agent_busy),
+        ObjectState::Finding => kit::status_line(ui, "Looking for the object…", t.agent_busy),
+        ObjectState::Chosen => {
+            let text = if app.same_object_as_last_pass() { "Same object as the last pass" } else { "Object chosen: press Start" };
+            kit::status_line(ui, text, t.agent_ok);
+            again = true;
+        }
+        ObjectState::Capturing => {
+            kit::status_line(ui, "Object found: only it is captured", t.agent_ok);
+            again = true;
+        }
+        ObjectState::Lost => {
+            kit::status_line(ui, "Object lost: nothing is captured", t.warning);
+            kit::note(ui, "Show it to the camera, or choose it again.");
+            again = true;
+        }
+        ObjectState::Held(why) => {
+            kit::status_line(ui, why, t.warning);
+            again = app.object_chosen();
+        }
+    }
+    let held = app.live_ai.hud().held_frames;
+    if app.capture != Capture::Idle && held > 0 {
+        kit::row(ui, "Left out", |ui| kit::value_text(ui, &format!("{} frame{}", thousands(held as usize), if held == 1 { "" } else { "s" }), true)).on_hover_text("Frames of this capture without the object");
+    }
+    if again && kit::wide_button(ui, "Choose Again", Button::Normal, true).on_hover_text("Open the colour picture and click another object. Nothing is captured until then.").clicked() {
+        app.choose_object_again();
+    }
+    if !matches!(state, ObjectState::Whole(_)) {
         if app.live_mask_follows_object() {
             kit::note_with_tip(
                 ui,
-                "Only the object is tracked: turn it by hand, or move the scanner round it.",
-                "What stands still behind the object is not used in this mode, so the object may be turned by hand while the scanner stays where it is. The capture runs about a quarter of a second behind, because each frame waits for the AI.",
+                crate::live_ai::ROUND_OBJECT_HINT,
+                "Only the object is tracked in this mode, not what stands still behind it: turn it by hand, or move the scanner round it. The capture runs about a quarter of a second behind, because each frame waits for the AI.",
             );
-            kit::note(ui, crate::live_ai::ROUND_OBJECT_HINT);
-        } else {
+        } else if scancraft_pipeline::can_follow_object(&app.hint_config()) {
+            // The one choice a hand-held scan may need: whether the object is turned.
+            scene_choice_rows(app, ui);
+        }
+    }
+}
+
+/// Figures and rare settings.
+fn live_details(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
+    let hud = app.live_ai.hud();
+    let follows = app.live_mask_follows_object();
+    let scene_shown = scancraft_pipeline::can_follow_object(&app.hint_config());
+    kit::details(ui, "live_ai_details", |ui| {
+        if !follows {
             let mut erode = app.settings.live_ai_erode;
-            if ui
-                .checkbox(&mut erode, "Trim the object's edge")
+            if kit::checkbox(ui, "Trim the object's edge", &mut erode)
                 .on_hover_text("Leaves out a thin rim of the object (about 5 % of its points) to keep background points out; turn off to keep every edge point")
                 .changed()
             {
                 app.settings.live_ai_erode = erode;
                 app.sync_live_ai_setting();
             }
-            scene_choice_rows(app, ui, &hud);
+            if !scene_shown {
+                scene_choice_rows(app, ui);
+            }
         }
-        if hud.held_frames > 0 {
-            kit::row(ui, "Held back", |ui| kit::value_text(ui, &format!("{} frames not captured", thousands(hud.held_frames as usize)), true));
+        if let crate::live_ai::LivePhase::Unavailable(why) = &hud.phase {
+            kit::note(ui, why);
         }
-        ui.horizontal(|ui| {
-            if kit::button(ui, "Choose Again", Button::Normal, true)
-                .on_hover_text("Forget the object. Nothing is captured until you click one again.")
-                .clicked()
-            {
-                app.reset_live_ai_mask();
-            }
-        });
-        kit::note(ui, "In the colour view: click = object · Shift or right click = not the object · drag = box round the object.");
-        kit::details(ui, "live_ai_details", |ui| {
-            if let Some(iou) = hud.iou {
-                kit::row(ui, "Match", |ui| {
-                    let unstable = iou < PostprocessConfig::default().min_iou;
-                    let provider = hud.provider.as_deref().unwrap_or("");
-                    let speed = hud.sam_ms.map(|ms| format!(" · ~{ms:.0} ms/f")).unwrap_or_default();
-                    kit::value_text(ui, &format!("IoU {iou:.2} · {provider}{speed}"), unstable);
-                });
-            }
-            if hud.mask_age_frames.is_some() || hud.mask_age_ms.is_some() {
-                kit::row(ui, "AI delay", |ui| {
-                    let lag = match (hud.mask_age_ms, hud.mask_age_frames) {
-                        (Some(ms), Some(f)) => format!("{ms} ms ({f} f)"),
-                        (None, Some(f)) => format!("{f} frames"),
-                        (Some(ms), None) => format!("{ms} ms"),
-                        (None, None) => unreachable!(),
-                    };
-                    let lagging = hud.phase == crate::live_ai::LivePhase::Lagging;
-                    let suffix = (hud.erode_px > 0).then(|| format!(" · trimmed {} px", hud.erode_px)).unwrap_or_default();
-                    kit::value_text(ui, &format!("{lag}{suffix}"), lagging);
-                });
-            }
-            if hud.iou.is_none() && hud.mask_age_frames.is_none() && hud.mask_age_ms.is_none() {
-                kit::note(ui, "Figures of the AI appear here while it follows the object.");
-            }
-        });
-        ui.add_space(t.space_2);
+        if let Some(iou) = hud.iou {
+            kit::row(ui, "Match", |ui| {
+                let unstable = iou < PostprocessConfig::default().min_iou;
+                let provider = hud.provider.as_deref().unwrap_or("");
+                let speed = hud.sam_ms.map(|ms| format!(" · ~{ms:.0} ms/f")).unwrap_or_default();
+                kit::value_text(ui, &format!("IoU {iou:.2} · {provider}{speed}"), unstable);
+            });
+        }
+        if hud.mask_age_frames.is_some() || hud.mask_age_ms.is_some() {
+            kit::row(ui, "AI delay", |ui| {
+                let lag = match (hud.mask_age_ms, hud.mask_age_frames) {
+                    (Some(ms), Some(f)) => format!("{ms} ms ({f} f)"),
+                    (None, Some(f)) => format!("{f} frames"),
+                    (Some(ms), None) => format!("{ms} ms"),
+                    (None, None) => unreachable!(),
+                };
+                let lagging = hud.phase == crate::live_ai::LivePhase::Lagging;
+                let suffix = (hud.erode_px > 0).then(|| format!(" · trimmed {} px", hud.erode_px)).unwrap_or_default();
+                kit::value_text(ui, &format!("{lag}{suffix}"), lagging);
+            });
+        }
+        if hud.iou.is_none() && hud.mask_age_frames.is_none() && hud.mask_age_ms.is_none() {
+            kit::note(ui, "Figures of the AI appear here while it follows the object.");
+        }
     });
 }
 
 /// "Scene": what the tracker registers while AI Object is on (`scene_basis.rs`), and what it is
 /// registering now.
-fn scene_choice_rows(app: &mut ScanCraftApp, ui: &mut egui::Ui, hud: &crate::live_ai::LiveHud) {
+fn scene_choice_rows(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
     use crate::live_ai::SceneChoice;
     let current = app.live_ai.scene_choice();
     let mut chosen = current;
@@ -644,6 +700,7 @@ fn scene_choice_rows(app: &mut ScanCraftApp, ui: &mut egui::Ui, hud: &crate::liv
     if chosen != current {
         app.live_ai.set_scene_choice(chosen);
     }
+    let hud = app.live_ai.hud();
     if let Some(basis) = hud.basis {
         kit::row(ui, "Tracking on", |ui| {
             let auto = if hud.basis_auto { " (automatic)" } else { "" };

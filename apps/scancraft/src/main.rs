@@ -59,6 +59,7 @@ mod storage;
 mod stream_status;
 mod track_again;
 mod ui_ai;
+mod ui_ai_choose;
 mod ui_check_pass;
 mod ui_dock;
 mod ui_history;
@@ -536,6 +537,8 @@ impl ScanCraft {
                 app.display_menu = false;
             } else if app.tool.is_none() && app.inspector_open {
                 app.inspector_open = false;
+            } else if app.object_picture_open() {
+                app.close_object_picture();
             } else if app.tool.is_none() && app.stage == Stage::Scan && (app.ai_mask_open || ui_panels::scan_strip_visible(app)) {
                 ui_panels::close_scan_card(app);
             } else if app.tool.is_none() && app.stage == Stage::Connect && app.scanner_card_open {

@@ -436,10 +436,12 @@ pub fn central(app: &mut ScanCraftApp, root: &mut egui::Ui) {
             let rect = kit::viewport_alert(ui.painter(), at.0, at.1, level, &text);
             toast_top = rect.bottom() + 6.0;
             // The light warning can be ended by following its own advice: the user says the
-            // scanner is off (warnings review, second reader).
+            // scanner is off (warnings review, second reader). AI Object's alert opens the
+            // picture to choose the object in.
             let mut action = None;
-            if text == crate::session_close::LIGHT_MAY_BE_ON {
-                let label = "Scanner Is Off";
+            let light = text == crate::session_close::LIGHT_MAY_BE_ON;
+            let choose = app.object_alert_action().filter(|_| app.live_ai_message().as_deref() == Some(&text));
+            if let Some(label) = if light { Some("Scanner Is Off") } else { choose } {
                 let width = kit::button_width(ui, label);
                 let height = t.form_button_height;
                 let button_rect = Rect::from_center_size(
@@ -448,7 +450,11 @@ pub fn central(app: &mut ScanCraftApp, root: &mut egui::Ui) {
                 );
                 let mut child = ui.new_child(egui::UiBuilder::new().max_rect(button_rect));
                 if kit::button(&mut child, label, kit::Button::Normal, true).clicked() {
-                    app.stops.scanners_are_off();
+                    if light {
+                        app.stops.scanners_are_off();
+                    } else {
+                        app.choose_object_again();
+                    }
                 }
                 toast_top = button_rect.bottom() + 6.0;
                 action = Some((label.to_string(), button_rect));
@@ -534,6 +540,10 @@ pub fn central(app: &mut ScanCraftApp, root: &mut egui::Ui) {
         let props_bounds = Rect::from_min_max(pos2(view.right() - kit::SHELL_GAP - ui_panels::PROPERTIES_WIDTH, props_top), pos2(view.right() - kit::SHELL_GAP, bar.top() - kit::SHELL_GAP - 30.0));
         let props_rect = ui_panels::properties(app, ctx, props_bounds);
         app.free_view = free_view_of(view, column_right, inspector_rect, props_rect);
+        // Last: it draws in what the cards, the alert and the pill leave.
+        let right = if props_rect.is_positive() { props_rect.left() } else { triad_center.x - TRIAD_RADIUS };
+        let room = crate::ui_ai_choose::picture_room(view, column_right, right - kit::SHELL_GAP, toast_top, bar.top() - kit::SHELL_GAP - 30.0);
+        crate::ui_ai_choose::object_picture(app, ctx, room);
     });
 }
 
@@ -561,7 +571,8 @@ pub(crate) struct ViewportAlert {
     pub text: String,
     pub rect: Rect,
     pub border: Rect,
-    /// The alert's action button ("Scanner Is Off" on the light warning), when it has one.
+    /// The alert's action button ("Scanner Is Off" on the light warning, "Choose Again" on a
+    /// lost object), when it has one.
     pub action: Option<(String, Rect)>,
 }
 
@@ -620,7 +631,8 @@ pub(crate) fn viewport_notice(app: &ScanCraftApp, t: &Tokens) -> Option<Notice> 
         (None, Capture::Paused) => Some(Notice::Pill(t.warning, "Paused".to_string())),
         (None, Capture::Starting) => Some(Notice::Pill(t.agent_busy, "Starting capture…".to_string())),
         (None, Capture::Stopping) => Some(Notice::Pill(t.agent_busy, "Stopping…".to_string())),
-        (None, Capture::Idle) if app.previewing && ai_pill.is_some() => ai_pill.map(|m| Notice::Pill(t.warning, format!("Live preview · {m}"))),
+        // The large picture says it itself.
+        (None, Capture::Idle) if app.previewing && ai_pill.is_some() && !app.object_picture_open() => ai_pill.map(|m| Notice::Pill(t.warning, format!("Live preview · {m}"))),
         (None, Capture::Idle) if app.previewing => Some(Notice::Pill(t.agent_ok, "Live preview".to_string())),
         // Clean with no tool open: what the automatic isolation leaves out is red.
         // A choice that may be wrong says so (Merge would use it as it is).
@@ -1567,7 +1579,7 @@ pub(crate) fn focus_strip_w(view_w: f32) -> f32 {
 }
 
 /// The texture of a camera view, as the card shows it (the live AI mask over colour).
-fn feed_texture(app: &ScanCraftApp, view: crate::app::InsetView) -> Option<&egui::TextureHandle> {
+pub(crate) fn feed_texture(app: &ScanCraftApp, view: crate::app::InsetView) -> Option<&egui::TextureHandle> {
     match view {
         crate::app::InsetView::Ir => app.ir_texture.as_ref(),
         crate::app::InsetView::Depth => app.depth_texture.as_ref(),
@@ -1686,7 +1698,7 @@ fn draw_feed(app: &mut ScanCraftApp, ui: &mut egui::Ui, slot: Rect, view: crate:
                     paint_marker_dots(ui.painter(), r, o, app.prefs.show_marker_candidates);
                 }
             } else if view == crate::app::InsetView::Color && app.settings.live_ai_segment {
-                out.live_action = live_mask_gestures(app, ui, &resp, r);
+                out.live_action = live_mask_gestures(app, ui, &resp, r, false);
                 out.caption = live_mask_caption(app, ui, r);
             }
         }
@@ -2736,10 +2748,11 @@ mod tests {
 }
 
 /// Clicks on the live colour view while the AI mask is on: left click locks the object, Shift or
-/// right click marks background, a drag draws a box round the object.
-fn live_mask_gestures(app: &mut ScanCraftApp, ui: &egui::Ui, resp: &egui::Response, image: Rect) -> Option<crate::live_ai::LiveAction> {
+/// right click marks background, a drag draws a box round the object. With `exclude` a plain
+/// click marks background too.
+pub(crate) fn live_mask_gestures(app: &mut ScanCraftApp, ui: &egui::Ui, resp: &egui::Response, image: Rect, exclude: bool) -> Option<crate::live_ai::LiveAction> {
     use crate::live_ai::action_from_gesture;
-    let shift = ui.input(|i| i.modifiers.shift);
+    let shift = exclude || ui.input(|i| i.modifiers.shift);
     let id = resp.id.with("live-mask-drag");
     if resp.drag_started_by(egui::PointerButton::Primary) {
         if let Some(p) = resp.interact_pointer_pos() {
@@ -2774,8 +2787,11 @@ fn live_mask_caption(app: &ScanCraftApp, ui: &egui::Ui, image: Rect) -> Option<R
     let phase = app.live_ai.hud().phase;
     let text = match phase.message() {
         Some(m) => m,
-        None if app.live_ai.is_enabled() => "Object found".to_string(),
-        None => return None,
+        None if !app.live_ai.is_enabled() => return None,
+        // Switched on in a running stream: nothing is known about the object yet.
+        None if phase == crate::live_ai::LivePhase::Off => "Starting AI Object…".to_string(),
+        None if app.capture == Capture::Idle => "Object chosen".to_string(),
+        None => "Capturing only the object".to_string(),
     };
     let colour = if phase.is_recording() { t.agent_ok } else { t.warning };
     let font = egui::FontId::proportional(t.font_body);

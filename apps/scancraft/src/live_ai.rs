@@ -29,6 +29,9 @@ use crate::ai_pack::{LiveEngineMeta, SharedAiEngine};
 /// held as lagging until the AI catches up.
 pub const MAX_MASK_LAG_MS: u64 = 800;
 
+/// Width of the live preview's colour picture while the object is chosen in the large picture.
+pub const LARGE_PICTURE_W: usize = 960;
+
 /// Fallback frame-count lag limit when device timestamps are unavailable (`0`).
 pub const MAX_MASK_LAG_FRAMES: u64 = 12;
 
@@ -189,6 +192,7 @@ pub enum LivePhase {
     /// The mode delivers no on-device depth to cut.
     NoDepth,
     /// The AI cannot run (models or runtime missing, a failed frame).
+    /// The text is for the card's Details.
     Unavailable(String),
     /// The running pass cannot be masked (no colour frames, no depth image to cut) and is captured
     /// whole; the setting stays on for the next pass. The text says why (it follows a "·").
@@ -220,12 +224,12 @@ impl LivePhase {
         Some(match self {
             Self::Off | Self::Tracking => return None,
             Self::NeedsClick => "Click the object in the colour view to start".to_string(),
-            Self::Locking => "Finding the object…".to_string(),
-            Self::Lost => "Object lost · click it again".to_string(),
+            Self::Locking => "Looking for the object…".to_string(),
+            Self::Lost => "Object lost · show it to the camera or choose it again".to_string(),
             Self::Lagging => "Waiting for the AI · nothing captured".to_string(),
             Self::NoColour => "AI Object gets no colour picture · nothing is captured".to_string(),
             Self::NoDepth => "AI Object needs the scanner's own depth in this mode · nothing is captured".to_string(),
-            Self::Unavailable(e) => format!("AI Object cannot run · nothing is captured ({e})"),
+            Self::Unavailable(_) => "AI Object cannot run · nothing is captured".to_string(),
             Self::PassOff(why) => format!("AI Object is off for this pass · {why}"),
         })
     }
@@ -326,6 +330,8 @@ pub struct LiveAiState {
     /// or capture that dispatched them recorded them. A capture that continues the lock writes
     /// them as its own first events, so the post-scan tool can seed from them.
     lock_prompts: Mutex<Vec<LockPrompt>>,
+    /// The large picture to choose the object in is shown: the live preview sends wider pictures.
+    large_picture: AtomicBool,
     /// Tests: the AI answers this many frames late (see [`LiveAiRunner`]).
     #[cfg(test)]
     sim_lag_frames: AtomicU64,
@@ -361,6 +367,7 @@ impl LiveAiState {
             index_floor: AtomicU64::new(0),
             choice: AtomicU8::new(SceneChoice::Automatic.to_u8()),
             lock_prompts: Mutex::new(Vec::new()),
+            large_picture: AtomicBool::new(false),
             #[cfg(test)]
             sim_lag_frames: AtomicU64::new(0),
             #[cfg(test)]
@@ -401,6 +408,16 @@ impl LiveAiState {
 
     pub fn is_enabled(&self) -> bool {
         self.enabled.load(Ordering::Relaxed)
+    }
+
+    pub fn set_large_picture(&self, on: bool) {
+        self.large_picture.store(on, Ordering::Relaxed);
+    }
+
+    /// The widest picture the live preview sends the window: `small` for the Camera View. Only
+    /// what is shown: the AI always gets the camera's own picture.
+    pub fn preview_width(&self, small: usize) -> usize {
+        if self.large_picture.load(Ordering::Relaxed) { LARGE_PICTURE_W } else { small }
     }
 
     pub fn is_erode_enabled(&self) -> bool {
@@ -2012,7 +2029,7 @@ mod tests {
     #[test]
     fn every_hold_says_what_the_user_has_to_do() {
         assert_eq!(LivePhase::NeedsClick.message().as_deref(), Some("Click the object in the colour view to start"));
-        assert_eq!(LivePhase::Lost.message().as_deref(), Some("Object lost · click it again"));
+        assert_eq!(LivePhase::Lost.message().as_deref(), Some("Object lost · show it to the camera or choose it again"));
         for p in [LivePhase::Locking, LivePhase::Lagging, LivePhase::NoColour, LivePhase::NoDepth, LivePhase::Unavailable("x".into())] {
             assert!(p.message().is_some(), "{p:?}");
             assert!(!p.is_recording());

@@ -1674,7 +1674,7 @@ pub async fn preview_worker(mut frames: mpsc::Receiver<PreviewFrame>, ui: mpsc::
                 let overlay = if last_overlay_key != Some(key) {
                     last_overlay_key = Some(key);
                     let t0 = std::time::Instant::now();
-                    let ov = crate::live_ai::build_live_inset_overlay(rgb, None, None, &m.mask, None, 480);
+                    let ov = crate::live_ai::build_live_inset_overlay(rgb, None, None, &m.mask, None, live_ai.preview_width(480));
                     overlay_ms_to_record = Some(t0.elapsed().as_secs_f32() * 1000.0);
                     Some(ov)
                 } else {
@@ -1692,7 +1692,7 @@ pub async fn preview_worker(mut frames: mpsc::Receiver<PreviewFrame>, ui: mpsc::
             ai.record_overlay_ms(ms);
         }
         let ir_image = frame.ir_image.as_ref().or(frame.rgb_image.as_ref()).and_then(|img| ir_preview(img, 320));
-        let color_image = frame.rgb_image.as_ref().and_then(|img| rgb_preview(img, 320));
+        let color_image = frame.rgb_image.as_ref().and_then(|img| rgb_preview(img, live_ai.preview_width(320)));
         let update = ScanUpdate {
             ai_held: false,
             auto_turntable: false,
@@ -2520,7 +2520,7 @@ mod tests {
         assert_eq!(h.fused(), fused_before, "the model changed while the mask was lost");
         assert_eq!(h.tracker.lock().unwrap().keyframes().len(), keyframes_before, "a held frame became a keyframe");
         assert_eq!(h.live.hud().phase, LivePhase::Lost);
-        assert_eq!(LivePhase::Lost.message().as_deref(), Some("Object lost · click it again"));
+        assert_eq!(LivePhase::Lost.message().as_deref(), Some("Object lost · show it to the camera or choose it again"));
         assert_eq!(h.live.hud().held_frames, 3);
         // Even though the AI would follow again at frame 6, the next frames stay what the AI
         // says: tracked again with a good IoU resumes fusion by itself ...
@@ -2659,6 +2659,38 @@ mod tests {
         let count = |d: &DepthMap| d.data.iter().filter(|v| **v != 0).count();
         assert!(count(&cut) < count(&depth));
         assert!(MAX_MASK_LAG_FRAMES > 1);
+    }
+
+    #[test]
+    fn the_preview_sends_the_cameras_full_picture_only_for_the_large_view() {
+        for (large, chosen) in [(false, false), (true, false), (false, true), (true, true)] {
+            let live = Arc::new(LiveAiState::with_backend(FakeBackend::new(OBJECT)));
+            live.set_lockstep(true);
+            live.set_enabled(true);
+            live.set_large_picture(large);
+            if chosen {
+                live.act(LiveAction::Include { nx: 0.5, ny: 0.5 });
+            }
+            let rt = tokio::runtime::Runtime::new().unwrap();
+            let (ptx, prx) = mpsc::channel(4);
+            let (utx, mut urx) = mpsc::channel(16);
+            rt.spawn(preview_worker(prx, utx, live));
+            let cfg = scancraft_driver::ScanConfig { color_texture: true, ..Default::default() };
+            let f = MockDevice::scan_frame(&cfg, &MockMotion::default(), 1);
+            let camera = f.color.as_ref().unwrap().image.width as usize;
+            assert!(camera >= 640, "{camera}");
+            let shown = rt.block_on(async {
+                let frame = PreviewFrame { frame_index: 1, timestamp_ms: f.timestamp_ms, ir_image: None, rgb_image: f.color.map(|c| c.image), average_distance_mm: None, distance_samples_mm: Vec::new(), imu: None };
+                ptx.send(frame).await.unwrap();
+                urx.recv().await.unwrap()
+            });
+            let colour = shown.color_image.expect("the colour picture").size[0];
+            assert_eq!(colour, if large { camera } else { 320 }, "large {large}");
+            assert_eq!(shown.ai_mask_overlay.is_some(), chosen);
+            if let (true, Some(overlay)) = (large, shown.ai_mask_overlay) {
+                assert_eq!(overlay.size[0], camera, "the green picture is as sharp");
+            }
+        }
     }
 
     #[test]

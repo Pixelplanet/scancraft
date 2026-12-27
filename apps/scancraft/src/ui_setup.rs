@@ -826,6 +826,9 @@ fn global_marker_panel(app: &mut ScanCraftApp, ui: &mut egui::Ui, locked: bool) 
     }
 }
 
+/// Label width of the Motion and Capture rows, so their controls start on one line.
+const ROW_LABEL_W: f32 = 52.0;
+
 /// Inline Motion row (M2): always visible because Turntable changes tracking & table removal.
 /// Stacks cleanly on narrow dialogs (<= 640 pt) and hosts the single quiet "Handheld use is not
 /// tested with this mode." caption (M1) below all selection rows so switching modes never shifts
@@ -847,7 +850,10 @@ fn motion_row(app: &mut ScanCraftApp, ui: &mut egui::Ui, locked: bool, handheld_
     let wide = ui.available_width() > 640.0;
     ui.add_enabled_ui(!locked, |ui| {
         ui.horizontal(|ui| {
-            ui.label(egui::RichText::new("Motion").font(fonts::semibold(t.font_label)).color(t.form_ink)).on_hover_text(tip);
+            ui.allocate_ui_with_layout(vec2(ROW_LABEL_W, t.control_height), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                ui.set_min_width(ROW_LABEL_W);
+                ui.label(egui::RichText::new("Motion").font(fonts::semibold(t.font_label)).color(t.form_ink)).on_hover_text(tip);
+            });
             ui.add_space(t.space_6);
             let mut i = motions.iter().position(|m| *m == app.scan_config.turntable_mode).unwrap_or(0);
             let seg_w = if wide { 310.0 } else { ui.available_width().min(310.0).max(200.0) };
@@ -1053,7 +1059,9 @@ pub fn scan_setup_modal(app: &mut ScanCraftApp, ctx: &egui::Context) {
         }
     }
     if start {
-        app.close_setup();
+        // Not `close_setup`: the capture needs no live preview to choose the object in.
+        app.setup_open = false;
+        app.setup_closed(true);
         app.start_scan();
     } else if close {
         app.close_setup();
@@ -1196,6 +1204,7 @@ fn setup_body(app: &mut ScanCraftApp, ui: &mut egui::Ui, locked: bool) {
     let selected_untested = is_handheld_untested(m.and_then(|m| m.info.light(choice.light)))
         || is_handheld_untested(m.and_then(|m| m.info.tracking(choice.tracking)));
     motion_row(app, ui, locked, selected_untested);
+    crate::ui_ai_choose::setup_row(app, ui, locked, ROW_LABEL_W);
 
     // 5. More settings (collapsed drawer with labelled summary: Detail, Record colour, Density).
     more_settings_drawer(app, ui, locked);
@@ -1236,7 +1245,7 @@ fn setup_footer(app: &ScanCraftApp, ui: &mut egui::Ui, can_start: bool, why_not:
         (width - buttons_w - reset_w - 3.0 * t.space_12).max(120.0)
     };
     let m = app.modes();
-    let summary = scan_modes::summary(&app.scan_config, m, app.record_colour().on);
+    let summary = app.setup_summary();
     let plan = app.global_marker_plan();
     let status = why_not.map(|s| s.to_string()).or_else(|| plan.clone());
     let mut job = egui::text::LayoutJob::default();
@@ -1338,6 +1347,7 @@ pub fn pass_strip(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
     let own = app.setup_differs_from_pass(id);
     let refusal = app.continue_refusal(id);
     let mixed = app.mixed_settings(id);
+    let left_out = app.left_out_of_pass(id);
     panel(ui, Some(t.form_primary), |ui| {
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new(format!("{name} finished")).font(fonts::semibold(t.font_label)).color(t.form_ink));
@@ -1352,6 +1362,9 @@ pub fn pass_strip(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
             stat(ui, "FRAMES", &thousands(frames as usize), &lost.filter(|(l, _)| *l > 0).map(|(l, n)| format!("{l} lost ({:.1}%)", 100.0 * l as f32 / n.max(1) as f32)).unwrap_or_else(|| "none lost".into()));
             stat(ui, "POINTS", &thousands(points), &format!("{keyframes} keyframes"));
         });
+        if let Some(left_out) = &left_out {
+            ui.label(egui::RichText::new(format!("AI Object: {left_out}")).size(t.font_small).color(if points == 0 { t.warning } else { t.form_dim }));
+        }
         if let Some(lines) = &mixed {
             ui.label(egui::RichText::new("Mixed settings (captured before 2026-12)").size(t.font_small).color(t.warning));
             for l in lines {
