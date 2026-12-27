@@ -1088,6 +1088,10 @@ pub async fn scan_worker_in(
         let mut keyframe = None;
         let mut overlay = None;
         let is_paused = paused.load(Ordering::Relaxed);
+        // A picture waiting for the AI is of another place after a pause: drop it.
+        if is_paused {
+            ai.drop_waiting();
+        }
         // Turned off, or paused: what still waits is not used (after a pause it could be of another
         // place, and the frames the user sees are the ones they can discard).
         if !waits || is_paused {
@@ -1360,6 +1364,8 @@ pub async fn scan_worker_in(
             log.record_driver_drops(*seg);
         }
     }
+    // A picture still waiting for the AI never reaches it: count it before the summary is taken.
+    ai.drop_waiting();
     if let (Some((c, seg)), Some(summary)) = (capture.as_ref(), ai.summary()) {
         if let Ok(mut log) = c.lock() {
             if let Some(s) = log.record.captures.get_mut(*seg) {
