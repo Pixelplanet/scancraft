@@ -701,7 +701,7 @@ pub struct Tracker {
     velocity: Transform,
     recent: recovery::History,
     returns: recovery::Returns,
-    registration_model: VoxelMap,
+    registration_model: point_to_plane::RegistrationModel,
     registration_sampler: voxel_map::FrameSampler,
     fusion_sampler: voxel_map::FrameSampler,
     /// The display surface, merged on a background thread (`fusion.rs`).
@@ -856,7 +856,7 @@ impl Tracker {
 
     pub fn with_config(config: TrackerConfig) -> Self {
         Self {
-            registration_model: VoxelMap::new(config.registration_voxel_mm),
+            registration_model: point_to_plane::RegistrationModel::new(config.registration_voxel_mm),
             registration_sampler: Default::default(),
             fusion_sampler: Default::default(),
             fused: fusion::Fusion::new(SurfaceModel::new(config.fusion_voxel_mm, config.noise.surface.clone())),
@@ -961,7 +961,7 @@ impl Tracker {
         if points.is_empty() {
             return false;
         }
-        self.registration_model.clear();
+        self.registration_model.edit().clear();
         for &(p, n) in &points {
             self.registration_model_insert_seed(p, n);
         }
@@ -984,7 +984,7 @@ impl Tracker {
         }
         self.seed = None;
         self.seed_state = SeedState::Abandoned;
-        self.registration_model.clear();
+        self.registration_model.edit().clear();
         self.locate_candidate = None;
         self.locate_origin = None;
         self.current_pose = Transform::default();
@@ -1560,7 +1560,7 @@ impl Tracker {
     /// [`model_revision`](Self::model_revision) increases; callers should replace their copy of the
     /// model with [`fused_points`](Self::fused_points) (or use [`take_update`](Self::take_update)).
     fn rebuild(&mut self) {
-        self.registration_model.clear();
+        self.registration_model.edit().clear();
         self.clear_support();
         self.forget_turn();
         self.alike = None;
@@ -1995,12 +1995,6 @@ impl Tracker {
             return self.start_world(&oriented, &source, depth);
         }
 
-        let _pt = scancraft_core::prof::span("x.plane_target_new");
-        let target = PlaneTarget::new(
-            self.registration_model.surfels().iter().map(|s| s.position).collect(),
-            self.registration_model.surfels().iter().map(|s| s.normal).collect(),
-        );
-        drop(_pt);
         if scancraft_core::prof::enabled() {
             use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
             static N: AtomicUsize = AtomicUsize::new(0);
@@ -2016,6 +2010,7 @@ impl Tracker {
         if let Some(PoseHint { pose, kind: HintKind::Fixed }) = self.hint.filter(|_| marker_fixed) {
             if let Some((max_mm, max_deg)) = self.config.dense_marker.as_ref().and_then(|r| r.refine).filter(|_| !self.pose_led) {
                 // A short alignment from the marker pose: kept when it converges near it.
+                let target = self.registration_model.target();
                 let r = align(&source, &target, pose, &[4.0, 2.0, 1.0], self.config.iterations_per_gate);
                 let at_marker = align(&source, &target, pose, &[1.0], 0);
                 let step = compose(&r.pose, &pose.inverse());
@@ -2031,6 +2026,7 @@ impl Tracker {
             return self.apply_fixed_pose(&oriented, &source, depth, true);
         }
 
+        let target = self.registration_model.target();
         if self.locating {
             return self.locate_frame(&oriented, &source, depth, &target);
         }
@@ -2581,10 +2577,7 @@ impl Tracker {
         if self.pose_led {
             return Some(self.lost_while_locating(0, f32::INFINITY, 0.0));
         }
-        let target = PlaneTarget::new(
-            self.registration_model.surfels().iter().map(|s| s.position).collect(),
-            self.registration_model.surfels().iter().map(|s| s.normal).collect(),
-        );
+        let target = self.registration_model.target();
         // The pose waiting for confirmation and the start it was reached from first; then the
         // hint and the seed's views.
         let mut guesses: Vec<(Transform, bool)> = self.locate_candidate.map(|p| (p, false)).into_iter().collect();
@@ -3078,7 +3071,7 @@ impl Tracker {
         if attempts + 1 >= self.config.seed_max_frames {
             self.seed = None;
             self.seed_state = SeedState::Abandoned;
-            self.registration_model.clear();
+            self.registration_model.edit().clear();
             self.current_pose = Transform::default();
             self.state = TrackingState::Idle;
             return true;
@@ -3309,18 +3302,20 @@ impl Tracker {
     fn registration_model_add(&mut self, pose: &Transform, sample: &[(Vec3, Vec3)], view: Option<&FreeSpaceView>) -> usize {
         let mut new_voxels = 0;
         // One view per frame (`DenseMarkerFusion::confirmed_views`).
-        self.registration_model.begin_view();
+        let model = self.registration_model.edit();
+        model.begin_view();
+        let to_world = pose.to_mat4();
         for &(p, n) in sample {
-            if self.registration_model.insert(pose.transform_point3(p), pose.rotation * n).is_some() {
+            if model.insert(to_world.transform_point3(p), pose.rotation * n).is_some() {
                 new_voxels += 1;
             }
         }
         if let Some(view) = view {
-            let to_sensor = pose.inverse();
+            let to_sensor = pose.inverse().to_mat4();
             let (margin, per_mm) = (self.config.noise.carve_margin_mm, self.config.noise.carve_margin_per_mm);
             // Registration surfels are averages over a coarser voxel: allow for that.
             let extra = self.config.registration_voxel_mm;
-            self.registration_model.carve(move |p: Vec3| {
+            model.carve(move |p: Vec3| {
                 let q = to_sensor.transform_point3(p);
                 view.sees_through(q, margin + extra + per_mm * q.y)
             });
@@ -3341,10 +3336,10 @@ impl Tracker {
         }
         let Some(rules) = self.config.dense_marker.as_ref() else { return };
         let Some(view) = depth.and_then(|(d, _)| FreeSpaceView::from_depth(d, self.config.noise.carve_block_px)) else { return };
-        let to_sensor = pose.inverse();
+        let to_sensor = pose.inverse().to_mat4();
         let margin = self.config.noise.carve_margin_mm + self.config.registration_voxel_mm;
         let per_mm = self.config.noise.carve_margin_per_mm;
-        self.registration_model.carve_below_views(rules.confirmed_views, move |p: Vec3| {
+        self.registration_model.edit().carve_below_views(rules.confirmed_views, move |p: Vec3| {
             let q = to_sensor.transform_point3(p);
             view.sees_through(q, margin + per_mm * q.y)
         });
@@ -3353,9 +3348,10 @@ impl Tracker {
     /// Adds a seed point (surface of an earlier pass) to the registration model; it counts as
     /// seen by many views.
     fn registration_model_insert_seed(&mut self, p: Vec3, n: Vec3) {
-        self.registration_model.begin_view();
-        if let Some(i) = self.registration_model.insert(p, n) {
-            self.registration_model.set_min_views(i, SEED_VIEWS);
+        let model = self.registration_model.edit();
+        model.begin_view();
+        if let Some(i) = model.insert(p, n) {
+            model.set_min_views(i, SEED_VIEWS);
         }
     }
 
@@ -3404,12 +3400,13 @@ impl Tracker {
         const IN_FRONT_MM: f32 = 8.0;
         const EDGE_MM: f32 = 10.0;
         let to_sensor = pose.inverse();
+        let matrix = to_sensor.to_mat4();
         let surfels = self.registration_model.surfels();
         let stride = (surfels.len() / 20_000).max(1);
         let (w, h) = (depth.width as i64, depth.height as i64);
         let (mut agree, mut conflict) = (0usize, 0usize);
         for s in surfels.iter().step_by(stride) {
-            let p = to_sensor.transform_point3(s.position);
+            let p = matrix.transform_point3(s.position);
             // Only surfaces facing the sensor can be seen.
             if (to_sensor.rotation * s.normal).dot(p) >= 0.0 || p.y <= 1.0 {
                 continue;
@@ -4707,6 +4704,44 @@ mod tests {
         assert_eq!(t.fused_points().len(), count);
         assert!(t.is_locating());
         assert!(t.take_new_points().is_empty());
+    }
+
+    #[test]
+    fn cached_target_matches_fresh_after_edits_undo_and_continue() {
+        let scene = scene();
+        let mut tracker = Tracker::new();
+        for k in 0..8 {
+            let pose = pose_at(k);
+            tracker.register_with(&observe(&scene, &pose, k as u32), None, fixed(pose));
+            tracker.registration_model.check_target();
+        }
+        let model = &mut tracker.registration_model;
+        let s = model.surfels()[0];
+        let count = model.len();
+        // An average changes without a change of length.
+        model.edit().insert(s.position, Vec3::X);
+        assert_eq!(model.len(), count);
+        model.check_target();
+        let p = Vec3::splat(500.);
+        model.edit().insert(p, Vec3::Z);
+        model.check_target();
+        assert_eq!(model.edit().carve(|q| q == p), 1);
+        model.check_target();
+        tracker.rebuild();
+        tracker.registration_model.check_target();
+        let id = tracker.keyframes().last().unwrap().id;
+        assert!(tracker.set_discarded(id, true));
+        tracker.registration_model.check_target();
+        tracker.set_discarded_many(&[(id, false)]);
+        tracker.registration_model.check_target();
+        let mut resumed = Tracker::from_keyframes(tracker.config.clone(), tracker.keyframes().to_vec());
+        resumed.registration_model.check_target();
+        assert!(resumed.begin_locating());
+        for k in 0..8 {
+            resumed.register_frame(&observe(&scene, &pose_at(k), 100 + k as u32));
+            resumed.registration_model.check_target();
+        }
+        assert!(!resumed.is_locating());
     }
 
     #[test]

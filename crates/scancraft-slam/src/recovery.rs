@@ -299,7 +299,24 @@ impl OffPlane {
         } else {
             0.
         };
-        self.enough() && self.share(target, pose, gate) - margin >= OFF_PLANE_SHARE
+        if !self.enough() {
+            return false;
+        }
+        // Use the very same f32 comparison on both bounds. As soon as
+        // all remaining outcomes agree, further queries cannot change it.
+        let n = self.points.len();
+        let passes = |on: usize| on as f32 / n as f32 - margin >= OFF_PLANE_SHARE;
+        let mut on = 0;
+        for (i, p) in self.points.iter().enumerate() {
+            if point_to_plane::offset(p, target, pose, gate).is_some_and(|along| along <= 0.5 * self.heights[i]) {
+                on += 1;
+            }
+            if i % 32 == 31 {
+                if passes(on) { return true; }
+                if !passes(on + (n - i - 1)) { return false; }
+            }
+        }
+        passes(on)
     }
 }
 
@@ -975,8 +992,8 @@ impl Tracker {
         } else {
             OffPlane::default()
         };
-        let views = if stale {
-            self.older_views()
+        let views: Vec<_> = if stale {
+            self.older_views().into_iter().map(|(inv, view)| (inv.to_mat4(), view)).collect()
         } else {
             Vec::new()
         };
@@ -1017,6 +1034,7 @@ impl Tracker {
         // camera positions themselves.
         let mut fits = Vec::new();
         let mut tried: Vec<Transform> = Vec::new();
+        let mut sampled_fits = Vec::new();
         for retry in [false, true] {
             let starts = if !retry {
                 self.gap_starts(source, last, now, stale)
@@ -1045,31 +1063,39 @@ impl Tracker {
                     tried.push(start);
                 }
             }
-            let settled: Vec<AlignResult> = tried[before..]
+            // Every plausible start needs its visibility check. Run it
+            // alongside other starts, then judge them in their original
+            // order. Refusals still need visibility only on a new best.
+            let checked: Vec<_> = tried[before..]
                 .par_iter()
                 .map(|start| {
                     self.count_search_fit();
-                    settled(&sample, *start)
+                    let fit = settled(&sample, *start);
+                    let explains = fit.inlier_ratio >= self.config.min_inlier_ratio
+                        && fit.rmse_mm <= noise
+                        && self.reachable(&fit.pose);
+                    let unlike = stale && self.turned_unlike_platter(&fit.pose, now);
+                    let conflict = (explains && !unlike).then(|| conflict_at(&fit.pose));
+                    (fit, explains, unlike, conflict)
                 })
                 .collect();
-            for fit in settled {
-                let explains = fit.inlier_ratio >= self.config.min_inlier_ratio
-                    && fit.rmse_mm <= noise
-                    && self.reachable(&fit.pose);
-                let unlike = stale && self.turned_unlike_platter(&fit.pose, now);
+            for (fit, explains, unlike, checked_conflict) in checked {
+                if !self.returns.places.is_empty() {
+                    sampled_fits.push(fit);
+                }
                 let fits_here = explains && !unlike;
                 let best_refused = fit.inliers > search.inliers;
                 if !fits_here && !best_refused {
                     continue;
                 }
-                let conflict = conflict_at(&fit.pose);
+                let conflict = checked_conflict.unwrap_or_else(|| conflict_at(&fit.pose));
                 if best_refused {
                     let reason = if explains && unlike { "turn" } else { "no_fit" };
                     search.refuse(&fit, conflict, reason);
                 }
                 if let Some(reason) = fits_here.then(|| self.picture_refuses(&fit.pose, depth)).flatten() {
                     if best_refused {
-                        search.refuse(&fit, conflict_at(&fit.pose), reason);
+                        search.refuse(&fit, conflict, reason);
                     }
                 } else if fits_here {
                     let contradicted = conflict.max(seen_through(&fit.pose));
@@ -1090,7 +1116,13 @@ impl Tracker {
             .par_iter()
             .map(|place| {
                 self.count_search_fit();
-                let fit = settled(&sample, place.last);
+                // A stale gap starts at previous places too. Reuse that
+                // exact fit, never one from a nearby deduplicated start.
+                let fit = tried.iter().position(|p| {
+                    p.translation.to_array().map(f32::to_bits) == place.last.translation.to_array().map(f32::to_bits)
+                        && p.rotation.to_array().map(f32::to_bits) == place.last.rotation.to_array().map(f32::to_bits)
+                        && p.scale.to_array().map(f32::to_bits) == place.last.scale.to_array().map(f32::to_bits)
+                }).map_or_else(|| settled(&sample, place.last), |i| sampled_fits[i]);
                 self.same_place(place, &fit.pose, now)
                     && (conflict_at(&fit.pose).max(seen_through(&fit.pose)) > conflict_limit(&fit)
                         || !self.reachable(&fit.pose)
@@ -2661,6 +2693,28 @@ mod tests {
             k.discarded = true;
         }
         assert!(!at(&starts(&t), 20.) && !t.every_side_known());
+    }
+
+    #[test]
+    fn bounded_off_plane_check_matches_the_whole_share() {
+        let target = PlaneTarget::new(vec![Vec3::ZERO], vec![Vec3::Z]);
+        let pose = Transform::default();
+        for n in [63, 64, 65, 101, 192] {
+            for hits in 0..=n {
+                let mut shape = OffPlane {
+                    points: (0..n).map(|i| (if i < hits { Vec3::ZERO } else { Vec3::Y * 4. }, Vec3::Z)).collect(),
+                    heights: vec![1.; n],
+                    fine: false,
+                };
+                for fine in [false, true] {
+                    shape.points.reverse();
+                    shape.fine = fine;
+                    let margin = if fine { clear_margin(n) } else { 0. };
+                    let expected = shape.enough() && shape.share(&target, &pose, 2.) - margin >= OFF_PLANE_SHARE;
+                    assert_eq!(shape.explained(&target, &pose, 2.), expected);
+                }
+            }
+        }
     }
 
     /// 55 of 100 points lie on known surface.

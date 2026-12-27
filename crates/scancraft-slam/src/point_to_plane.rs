@@ -3,6 +3,63 @@
 use glam::{DQuat, DVec3, Quat, Vec3};
 use kiddo::{ImmutableKdTree, SquaredEuclidean};
 use scancraft_core::Transform;
+use std::sync::Arc;
+
+/// One immutable target per version of the registration model. A failed
+/// attempt, locating frame or non-keyframe normally leaves the model alone.
+/// Even merging into an occupied voxel can move a point, and carving can
+/// renumber all later points (including their jitter). Make every write go
+/// through edit so neither change can leave an old tree in use.
+pub(crate) struct RegistrationModel {
+    map: crate::VoxelMap,
+    cached: Option<Arc<PlaneTarget>>,
+}
+
+impl std::ops::Deref for RegistrationModel {
+    type Target = crate::VoxelMap;
+
+    fn deref(&self) -> &Self::Target {
+        &self.map
+    }
+}
+
+impl RegistrationModel {
+    pub fn new(voxel_mm: f32) -> Self {
+        Self { map: crate::VoxelMap::new(voxel_mm), cached: None }
+    }
+
+    pub fn edit(&mut self) -> &mut crate::VoxelMap {
+        self.cached = None;
+        &mut self.map
+    }
+
+    pub fn target(&mut self) -> Arc<PlaneTarget> {
+        let _span = scancraft_core::prof::span("x.plane_target_new");
+        let points = self.map.surfels();
+        self.cached.get_or_insert_with(|| {
+            Arc::new(PlaneTarget::build(
+                points.iter().map(|s| s.position.to_array()).collect(),
+                points.iter().map(|s| s.normal).collect(),
+            ))
+        }).clone()
+    }
+
+    #[cfg(test)]
+    pub fn check_target(&mut self) {
+        let kept = self.target();
+        assert!(Arc::ptr_eq(&kept, &self.target()));
+        let fresh = PlaneTarget::new(
+            self.surfels().iter().map(|s| s.position).collect(),
+            self.surfels().iter().map(|s| s.normal).collect(),
+        );
+        assert_eq!(kept.points, fresh.points);
+        assert_eq!(kept.normals, fresh.normals);
+        for s in self.surfels() {
+            let query = s.position + Vec3::new(0.7, -0.5, 1.2);
+            assert_eq!(kept.nearest(query), fresh.nearest(query));
+        }
+    }
+}
 
 /// Oriented target surface with a nearest-neighbour index.
 pub struct PlaneTarget {
@@ -13,7 +70,10 @@ pub struct PlaneTarget {
 
 impl PlaneTarget {
     pub fn new(points: Vec<Vec3>, normals: Vec<Vec3>) -> Self {
-        let points: Vec<[f32; 3]> = points.iter().map(|p| p.to_array()).collect();
+        Self::build(points.iter().map(|p| p.to_array()).collect(), normals)
+    }
+
+    fn build(points: Vec<[f32; 3]>, normals: Vec<Vec3>) -> Self {
         // kiddo's immutable tree panics when many points share one coordinate on an axis (e.g. a
         // perfectly flat, axis-aligned surface). Break exact ties with a deterministic jitter of
         // about a micrometre, far below sensor precision; lookups still return the true points.
@@ -217,16 +277,26 @@ fn align_impl(source: &[(Vec3, Vec3)], target: &PlaneTarget, guess: Transform, g
 
     // Score with the finest gate.
     let gate = gates_mm.last().copied().unwrap_or(1.0);
-    let (mut inliers, mut sq) = (0usize, 0.0f64);
-    for &(p, n_src) in source {
+    let score = |&(p, n_src): &(Vec3, Vec3)| {
         let pw = rot * p.as_dvec3() + trans;
         let (d_sq, i) = target.nearest(pw.as_vec3());
         if d_sq <= gate * gate && (rot * n_src.as_dvec3()).dot(target.normals[i].as_dvec3()) >= 0.5 {
             let r = target.normals[i].as_dvec3().dot(pw - Vec3::from_array(target.points[i]).as_dvec3());
-            sq += r * r;
-            inliers += 1;
+            Some(r * r)
+        } else {
+            None
         }
-    }
+    };
+    // Queries are independent. Add the squared errors one by one in
+    // source order even when Rayon computed them on different threads.
+    let sum = |(n, sq), r| (n + 1usize, sq + r);
+    let (inliers, sq) = if source.len() >= 2 * PAR_CHUNK_POINTS && rayon::current_num_threads() > 1 {
+        use rayon::prelude::*;
+        let scores: Vec<_> = source.par_iter().with_min_len(512).map(score).collect();
+        scores.into_iter().flatten().fold((0, 0.0f64), sum)
+    } else {
+        source.iter().filter_map(score).fold((0, 0.0f64), sum)
+    };
     AlignResult {
         pose: Transform { rotation: Quat::from(rot.as_quat()), translation: trans.as_vec3(), scale: Vec3::ONE },
         inliers,
@@ -411,4 +481,22 @@ fn score_checks_rotated_normals_even_without_iterations() {
     let score = |n| align(&[(Vec3::ZERO, n)], &target, pose, &[2.0], 0);
     assert_eq!(score(Vec3::Z).inliers, 0);
     assert_eq!(score(-Vec3::Z).inliers, 1);
+}
+
+#[test]
+fn parallel_scores_keep_the_scalar_sum() {
+    let source: Vec<_> = (0..4097).map(|i| {
+        let v = (0.13 * i as f32).sin();
+        (Vec3::new(0.0, 0.0, v), if i % 7 == 0 { -Vec3::Z } else { Vec3::Z })
+    }).collect();
+    let target = PlaneTarget::new(vec![Vec3::ZERO], vec![Vec3::Z]);
+    let score = |threads| {
+        rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap().install(|| {
+            align(&source, &target, Transform::default(), &[0.8], 0)
+        })
+    };
+    let (a, b) = (score(1), score(4));
+    assert!(a.inliers > 0 && a.inliers < source.len());
+    assert_eq!(a.inliers, b.inliers);
+    assert_eq!(a.rmse_mm.to_bits(), b.rmse_mm.to_bits());
 }
