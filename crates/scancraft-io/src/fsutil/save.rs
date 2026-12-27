@@ -365,11 +365,15 @@ fn held_sentence(path: &Path) -> String {
 /// Finding D (run 5): what settling an earlier interrupted save did is never lost — every error
 /// after the settle carries its sentences as well, so the user reads both.
 fn with_settled_notices(error: String, notices: &[String]) -> String {
-    if notices.is_empty() {
-        error
-    } else {
-        format!("{error} · {}", notices.join(" · "))
+    // Point 3 (run 6): a notice the error already contains is not added again — when the
+    // set-aside itself fails, its sentence is carried both as the refusal and as a notice.
+    let mut out = error;
+    for n in notices {
+        if !out.contains(n.as_str()) {
+            out = format!("{out} · {n}");
+        }
     }
+    out
 }
 
 pub fn save_set<T>(
@@ -881,8 +885,10 @@ fn swap_forward(root: &Path, dir: &Path, record: &CommitRecord) -> Result<(), St
             PlaceNow::File(stamp) if f.place.is_some_and(|p| places_equal(Some(p), Some(stamp))) => {
                 // Finding E (run 5): the old content is re-read only when the place may have
                 // changed since the record — an exactly unchanged, fine-grained stamp proves it
-                // did not (stamp_proves_unchanged). A deliberate utimes forgery is not noticed;
-                // the put-back's old-copy hash then refuses loudly instead of losing data.
+                // did not (stamp_proves_unchanged). A deliberate utimes forgery is not noticed
+                // then: the swap replaces the file as if it were unchanged (no put-back runs on a
+                // successful swap). If a later file fails, the put-back does refuse — the old
+                // copy in old/ is the foreign content, not the recorded old hash.
                 if !stamp_proves_unchanged(f.place, stamp) {
                     match sha256_waiting(&dest) {
                         Ok(Some(h)) if !f.old_sha.is_empty() && h == f.old_sha => {}
@@ -983,17 +989,20 @@ fn goback_files(root: &Path, dir: &Path, record: &CommitRecord) -> Result<(), St
 /// renames gets its old file back.
 fn goback_one(root: &Path, dir: &Path, f: &CommitFile) -> Result<(), Stop> {
     let dest = root.join(&f.path);
-    // Finding B (run 5): while the staged copy is still there and whole, the new content never
-    // left the save folder — this save never replaced the place. Leave the place as it is and
-    // say nothing about it: a held or foreign-written place is not this save's doing, and
-    // reporting it as a failed put-back kept the record and let a later open publish (or warn
-    // about) a save that was reported failed. Only an empty place means the old file was moved
-    // aside between the two renames and must be restored. A place that cannot be looked at keeps
-    // the record (the safe side: it cannot be proven untouched).
+    // Finding B (run 5), point 2 (run 6): while the staged copy is still there and whole AND this
+    // save never moved the old file into old/ (it is not there), the place was never this save's
+    // to restore — leave it as it is, whatever it holds or whether it is gone, and say nothing
+    // about it: a held, foreign-written or deleted place is not this save's doing, and reporting
+    // it as a failed put-back kept the record and let a later open publish (or warn about) a save
+    // that was reported failed. Once old/<path> exists the save is between its two renames: fall
+    // through, so an empty place is restored from old/ and a place holding something else is
+    // reported as changed — the old copy in old/ is the only old content left. A place that
+    // cannot be looked at keeps the record (the safe side: it cannot be proven untouched).
     if matches!(classify_staged(dir, f)?, FileState::Whole) {
-        match place_now(&dest)? {
-            PlaceNow::Absent => {}
-            PlaceNow::File(_) | PlaceNow::Other => return Ok(()),
+        let old_moved = !matches!(meta_waiting(&dir.join(OLD_AREA).join(&f.path)), Ok(None));
+        if !old_moved {
+            let _ = place_now(&dest)?; // an unreadable place still keeps the record
+            return Ok(());
         }
     }
     let d = classify_dest(root, dir, f)?;
