@@ -1625,3 +1625,151 @@ fn c_a_read_only_filesystem_lock_failure_takes_the_read_only_look() {
     assert!(crate::app::project_ops::lock_read_only(&std::io::Error::from(std::io::ErrorKind::ReadOnlyFilesystem)));
     assert!(!crate::app::project_ops::lock_read_only(&std::io::Error::from(std::io::ErrorKind::Other)));
 }
+
+/// Run 6, third review, point 1, bundle arm: after `input.write` succeeded, a failing
+/// `work.save` returned through `?` and dropped `write_note` — the warning of the settle that ran
+/// before it ("may hold files of two saves") never appeared. On the unfixed code only the
+/// bundle's own error was shown. Unix only: the obstacle is the bundle's folder without write
+/// permission, so writing the bundle fails after the project write into the working folder.
+#[cfg(unix)]
+#[test]
+fn r6_a_bundle_save_error_carries_the_settle_warning() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = temp_dir("r6-bundle-save-error-carries-notice");
+    let mut app = app();
+    app.prefs.work_root = Some(dir.join("work"));
+    add_fixed_pass(&mut app, 1, table_and_block(), Transform::default());
+    let bundle = dir.join("A.scancraftz");
+    app.save_project(bundle.clone());
+    finish_job(&mut app);
+    assert!(app.status.starts_with("Saved"), "{}", app.status);
+    let work = app.project.store.work_dir().expect("the bundle working folder");
+    let project_file = std::fs::read_dir(&work)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .find(|n| n.ends_with(".scancraft"))
+        .expect("the project file");
+    // An interrupted save in the working folder that can neither be finished nor put back: a
+    // staged file is lost and its place was written by somebody else.
+    let staged: Vec<(&str, &[u8])> = vec![(project_file.as_str(), b"new project file"), ("pass-1/views.bin", b"new views!!")];
+    let save_folder = scancraft_io::fsutil::save::interrupted_save_for_test(&work, &project_file, &staged, &[]);
+    std::fs::remove_file(save_folder.join("pass-1/views.bin")).unwrap();
+    std::fs::write(work.join("pass-1/views.bin"), b"foreign views!").unwrap();
+    // The bundle itself cannot be written: its folder is read-only. The project write into the
+    // working folder succeeds first, so the failure is the bundle's own, after `input.write`.
+    let mut perms = std::fs::metadata(&dir).unwrap().permissions();
+    perms.set_mode(0o555);
+    std::fs::set_permissions(&dir, perms).unwrap();
+    app.save_project(bundle.clone());
+    finish_job(&mut app);
+    let mut perms = std::fs::metadata(&dir).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&dir, perms).unwrap();
+    assert!(app.status.contains("Could not save"), "{}", app.status);
+    assert!(
+        app.status.contains("may hold files of two saves"),
+        "the settle's warning survives the failed bundle write: {}",
+        app.status
+    );
+    // The obstacle gone, the next save works.
+    app.save_project(bundle.clone());
+    finish_job(&mut app);
+    assert!(app.status.starts_with("Saved"), "the next save works: {}", app.status);
+    app.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Run 6, third review, point 1, Add Project: the notice of the settle that ran before the read
+/// was dropped when the read failed. On the unfixed code only the read's own error was shown.
+/// Unix only: the obstacle is a pass file without read permission, so the read after the settle
+/// fails.
+#[cfg(unix)]
+#[test]
+fn r6_add_project_read_error_carries_the_settle_notice() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = temp_dir("r6-add-project-read-error");
+    let mut first = app();
+    add_fixed_pass(&mut first, 1, table_and_block(), Transform::default());
+    let target = root.join("Part");
+    first.save_project(target.clone());
+    finish_job(&mut first);
+    assert!(first.status.starts_with("Saved"), "{}", first.status);
+    first.shutdown();
+    let project_file = std::fs::read_dir(&target)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .find(|n| n.ends_with(".scancraft"))
+        .expect("the project file");
+    // An interrupted save that can neither be finished nor put back: settled (set aside, with its
+    // warning) before the read.
+    let staged: Vec<(&str, &[u8])> = vec![(project_file.as_str(), b"new project file"), ("pass-1/views.bin", b"new views!!")];
+    let save_folder = scancraft_io::fsutil::save::interrupted_save_for_test(&target, &project_file, &staged, &[]);
+    std::fs::remove_file(save_folder.join("pass-1/views.bin")).unwrap();
+    std::fs::write(target.join("pass-1/views.bin"), b"foreign views!").unwrap();
+    // The read after the settle fails: a pass file another program holds open (no read
+    // permission). The record does not cover it, so the settle itself is unaffected.
+    let held = target.join("pass-1/keyframes.bin");
+    let mut perms = std::fs::metadata(&held).unwrap().permissions();
+    perms.set_mode(0o000);
+    std::fs::set_permissions(&held, perms).unwrap();
+    let mut app = app();
+    app.add_project(target.clone());
+    finish_job(&mut app);
+    let mut perms = std::fs::metadata(&held).unwrap().permissions();
+    perms.set_mode(0o644);
+    std::fs::set_permissions(&held, perms).unwrap();
+    assert!(app.status.contains("Could not add the project"), "{}", app.status);
+    assert!(
+        app.status.contains("may hold files of two saves"),
+        "the settle's notice survives the failed read: {}",
+        app.status
+    );
+    app.shutdown();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Run 6, third review, point 3, app side: when the set-aside itself fails, its sentence is
+/// carried both as the refusal and as a notice, and the app wrapped it once more — the same
+/// sentence appeared three times in one message. Each layer must add only what the error does not
+/// already contain. Unix only: the obstacle is the project folder without write permission, so
+/// the set-aside rename fails.
+#[cfg(unix)]
+#[test]
+fn r6_the_settle_sentence_appears_once_in_a_refused_save() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = temp_dir("r6-sentence-once");
+    let mut app = app();
+    add_fixed_pass(&mut app, 1, table_and_block(), Transform::default());
+    let target = dir.join("Part");
+    app.save_project(target.clone());
+    finish_job(&mut app);
+    assert!(app.status.starts_with("Saved"), "{}", app.status);
+    let project_file = std::fs::read_dir(&target)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .find(|n| n.ends_with(".scancraft"))
+        .expect("the project file");
+    // An interrupted save that can neither be finished nor put back.
+    let staged: Vec<(&str, &[u8])> = vec![(project_file.as_str(), b"new project file"), ("pass-1/views.bin", b"new views!!")];
+    let save_folder = scancraft_io::fsutil::save::interrupted_save_for_test(&target, &project_file, &staged, &[]);
+    std::fs::remove_file(save_folder.join("pass-1/views.bin")).unwrap();
+    std::fs::write(target.join("pass-1/views.bin"), b"foreign views!").unwrap();
+    // The set-aside cannot run: the project folder is read-only. Its sentence is then carried as
+    // refusal and as notice, by the library and again by the app.
+    let mut perms = std::fs::metadata(&target).unwrap().permissions();
+    perms.set_mode(0o555);
+    std::fs::set_permissions(&target, perms).unwrap();
+    app.save_project(target.clone());
+    finish_job(&mut app);
+    let mut perms = std::fs::metadata(&target).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&target, perms).unwrap();
+    assert!(app.status.contains("Could not save"), "{}", app.status);
+    let count = app.status.matches("may hold files of two saves").count();
+    assert_eq!(count, 1, "the sentence appears exactly once, not once per layer: {}", app.status);
+    app.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}

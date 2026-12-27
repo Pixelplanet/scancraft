@@ -825,10 +825,17 @@ fn remove_staged_unless_record_kept(staged: &RawStaged, copied: &[PathBuf], root
 /// Finding D (run 5): the sentences of a settle that ran before a failed step are not lost — the
 /// error carries them.
 fn with_recovery(error: String, recovery: &Option<String>) -> String {
-    match recovery {
-        Some(r) => format!("{error} · {r}"),
-        None => error,
+    // Point 3 (run 6): as in the library, add only what the error does not already contain — when
+    // the set-aside itself fails, its sentence comes back as refusal and notice and must not be
+    // repeated per layer. The recovery string may hold several sentences, joined with " · ".
+    let Some(r) = recovery else { return error };
+    let mut out = error;
+    for part in r.split(" · ") {
+        if !part.is_empty() && !out.contains(part) {
+            out = format!("{out} · {part}");
+        }
     }
+    out
 }
 
 /// Whether a lock failure means the place is read-only (finding C, run 5): no permission, or a
@@ -2763,7 +2770,9 @@ impl ScanCraftApp {
                         } else {
                             work.save_as(&target, &contents)
                         };
-                        let report = report.map_err(|e| e.to_string())?;
+                        // Point 1 (run 6): the bundle write fails after `input.write` succeeded —
+                        // the settle's warning (in `write_note`) goes with the error, not lost.
+                        let report = report.map_err(|e| with_recovery(e.to_string(), &write_note))?;
                         let finished = staging.as_deref().and_then(|st| staging_note(st, finish_raw_move(st, &dir, &staged_raw.renames)));
                         Ok((report, join_notes([write_note, finished]), staged_raw.renames))
                     })();
@@ -3832,7 +3841,8 @@ impl ScanCraftApp {
             match read {
                 Ok((name, passes)) if passes.is_empty() => JobResult::Failed(format!("{name} holds no passes")),
                 Ok((name, passes)) => JobResult::AddedProject { name, passes, notice },
-                Err(e) => JobResult::Failed(e),
+                // Point 1 (run 6): the read fails after the settle — its notice goes with the error.
+                Err(e) => JobResult::Failed(with_recovery(e, &notice)),
             }
         });
     }
