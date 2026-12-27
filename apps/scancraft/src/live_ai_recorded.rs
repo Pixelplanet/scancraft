@@ -244,11 +244,11 @@ fn recorded_hand_turned_live() {
     let log = capture.lock().unwrap();
     let mut states = BTreeMap::<String, usize>::new();
     let mut csv = std::io::BufWriter::new(std::fs::File::create(out.join("frames.csv")).unwrap());
-    writeln!(csv, "frame,ms,state,inliers,rmse_mm,proc_ms,qx,qy,qz,qw,tx,ty,tz").unwrap();
+    writeln!(csv, "frame,ms,state,inliers,rmse_mm,proc_ms,qx,qy,qz,qw,tx,ty,tz,kept").unwrap();
     for r in &log.rows {
         *states.entry(r.state.clone()).or_default() += 1;
         let (q, t) = (r.rotation, r.translation);
-        writeln!(csv, "{},{},{},{},{},{},{},{},{},{},{},{},{}", r.frame, r.device_ms, r.state, r.inliers, r.rmse_mm, r.proc_ms, q[0], q[1], q[2], q[3], t[0], t[1], t[2]).unwrap();
+        writeln!(csv, "{},{},{},{},{},{},{},{},{},{},{},{},{},{}", r.frame, r.device_ms, r.state, r.inliers, r.rmse_mm, r.proc_ms, q[0], q[1], q[2], q[3], t[0], t[1], t[2], r.keyframe.is_some() as u8).unwrap();
     }
     println!("counts {:?}", log.record.captures[0].frames);
     println!("live: {frames} frames sent, states {states:?}, {} points; AI {:?}", surfels.len(), log.record.captures[0].live_ai_summary);

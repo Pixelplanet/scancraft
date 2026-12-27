@@ -68,6 +68,14 @@ const LEAST_PRINT: f32 = 0.15;
 /// Frames followed without storing them after a longer loss. In eight live runs on two recordings the
 /// places half a turn off that nothing refused lasted one to three.
 pub(super) const TRIAL_FRAMES: u8 = 6;
+/// See [`Doubt`]: the turn from the last place (radians) and the residual, over the usual one, that
+/// start it; the median residual of so many frames that ends it; and the frames it may last after the
+/// first.
+const DOUBT_TURN: f32 = 5. * std::f32::consts::PI / 180.;
+const DOUBT_FIT: f32 = 1.6;
+const SETTLED_FIT: f32 = 1.25;
+pub(super) const SETTLED_FRAMES: usize = 3;
+pub(super) const DOUBT_FRAMES: u8 = 20;
 
 /// The object as an ellipse in the picture (sensor frame, seen along +Y).
 #[derive(Clone, Copy)]
@@ -102,6 +110,19 @@ impl Outline {
     }
 }
 
+/// The object alone turned quickly and suddenly fits much worse than usual: this may be the wrong
+/// place. Turned fast by hand, a recorded part was laid 17 to 25 degrees off within three pictures and
+/// followed there. In 36 live runs every wrong place began like this (9 of 9). Right ones fitted as
+/// usual again after 7 frames (median; 95 % within 18), wrong ones never did. The frames until then
+/// are followed, not stored; after [`DOUBT_FRAMES`] the tracker goes on from the last sure place.
+pub(super) struct Doubt {
+    usual_mm: f32,
+    fits: Vec<f32>,
+    frames: u8,
+    /// The last sure place with its device time.
+    before: (u64, Transform),
+}
+
 /// The last accepted poses with their device times.
 #[derive(Default)]
 pub(super) struct History(VecDeque<(u64, Transform)>);
@@ -115,6 +136,10 @@ impl History {
             self.0.pop_front();
         }
         self.0.push_back((time, pose));
+    }
+
+    fn forget_after(&mut self, ms: u64) {
+        self.0.retain(|(t, _)| *t <= ms);
     }
 
     fn interval(&self) -> Option<u64> {
@@ -724,6 +749,56 @@ impl Tracker {
     /// Whether the object was out of sight for longer, or is somewhere else at `pose` than before.
     pub(super) fn long_lost(&self, pose: &Transform) -> bool {
         self.last_accepted.zip(self.frame_time_ms).is_some_and(|((ms, last), now)| now.saturating_sub(ms) > STALE_POSE_MS || large_pose_step(&last, pose))
+    }
+
+    /// Starts, continues or ends the [`Doubt`] about the place this frame is about to get.
+    pub(super) fn judge_fit(&mut self, pose: &Transform, rmse: f32, returned: bool) {
+        if !self.object_only {
+            return;
+        }
+        if self.doubt.is_none() {
+            let (Some(usual_mm), Some((ms, last))) = (self.returns.fits.median(), self.last_accepted) else { return };
+            if returned || rmse <= DOUBT_FIT * usual_mm || last.rotation.angle_between(pose.rotation) <= DOUBT_TURN {
+                return;
+            }
+            self.doubt = Some(Doubt { usual_mm, fits: Vec::new(), frames: 0, before: (ms, last) });
+        }
+        let Some(doubt) = &mut self.doubt else { return };
+        if returned {
+            // Found anew: judged from the start, against the same usual fit.
+            (doubt.frames, doubt.fits) = (1, Vec::new());
+        }
+        doubt.fits.push(rmse);
+        let n = doubt.fits.len();
+        if n >= SETTLED_FRAMES {
+            let mut last: Vec<f32> = doubt.fits[n - SETTLED_FRAMES..].to_vec();
+            let median = *last.select_nth_unstable_by(SETTLED_FRAMES / 2, f32::total_cmp).1;
+            if median <= SETTLED_FIT * doubt.usual_mm {
+                self.doubt = None;
+            }
+        }
+    }
+
+    /// A place that stayed doubtful too long is given up: this frame is searched like the first one
+    /// after a loss that began at the last sure place.
+    pub(super) fn end_long_doubt(&mut self) {
+        let Some(doubt) = &mut self.doubt else { return };
+        doubt.frames += 1;
+        if doubt.frames <= DOUBT_FRAMES {
+            return;
+        }
+        let (ms, pose) = doubt.before;
+        self.doubt = None;
+        self.unconfirmed = None;
+        self.returns.clear_pending();
+        self.recent.forget_after(ms);
+        self.last_accepted = Some((ms, pose));
+        self.current_pose = pose;
+        self.imu_at_pose = None;
+        self.velocity = Transform::default();
+        self.lost_frames = self.lost_frames.max(1);
+        self.state = TrackingState::Lost;
+        log::info!("place given up time={:?}: it never fitted as usual", self.frame_time_ms);
     }
 
     /// Notes how much of the known print the frame just placed shows.
@@ -2124,6 +2199,15 @@ struct Usual(VecDeque<(f32, usize)>);
 impl Usual {
     fn known(&self) -> bool {
         self.0.len() >= MIN_SUPPORT_HISTORY
+    }
+
+    fn median(&self) -> Option<f32> {
+        if !self.known() {
+            return None;
+        }
+        let mut values: Vec<f32> = self.0.iter().map(|x| x.0).collect();
+        let mid = values.len() / 2;
+        Some(*values.select_nth_unstable_by(mid, f32::total_cmp).1)
     }
 
     // A three-sigma upper fence using robust historical scatter.

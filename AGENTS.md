@@ -1449,3 +1449,7 @@ driver 71 + revopoint 213, app 1013 passed, Windows cross-check exit 0. No Windo
   85 % of the pictures were searched twice (the pool used the ordinary threshold, a small object needs the halved one).
   The pool now searches with the settings the last picture left behind: 61 -> 50 ms per picture, about 40 % / 20 % more
   pictures placed in the two recordings. Found on the way: a wrong place after a loss is sometimes kept (open-issues 4.19).
+- 2026-12-27 (`agent/combined-1227`) — **Hand-turned: a slip in a fast turn no longer leaves a second surface.** Wrong places
+  came from a slip in normal tracking (17-25 degrees within three pictures, twice the usual residual), not from the return
+  after a loss. `recovery.rs::Doubt`: such a place is followed, not stored, until the object fits as before; given up after
+  20 pictures. Color live, 8 runs each: wrong pictures kept 21 -> 0. Report `2026-12-27-hand-turned-slip.md`.

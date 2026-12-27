@@ -819,6 +819,8 @@ pub struct Tracker {
     print_shares: std::collections::VecDeque<f32>,
     /// See [`Tracker::on_trial`]: so many more frames.
     trial: u8,
+    /// See [`recovery::Doubt`].
+    doubt: Option<recovery::Doubt>,
     confirmed_relocation: bool,
     recovery_log: Option<String>,
     /// The relative support limit had expired when the frame being registered started: whatever
@@ -915,6 +917,7 @@ impl Tracker {
             known_print: None,
             print_shares: Default::default(),
             trial: 0,
+            doubt: None,
             confirmed_relocation: false,
             recovery_log: None,
             limit_was_expired: false,
@@ -1193,6 +1196,7 @@ impl Tracker {
             self.weak_origin = None;
             self.slide_hold_ms = None;
             self.last_accepted = None;
+            self.doubt = None;
             self.returns = recovery::Returns::default();
             self.forget_turn();
         } else if self.clock_ms.is_some_and(|ms| device_ms < ms) {
@@ -1256,10 +1260,11 @@ impl Tracker {
         self.beside_object = beside;
     }
 
-    /// The object alone was just found again after a longer loss. The pose is followed, but its first
-    /// frames are neither stored nor fused: a wrong place is lost again after a few of them.
+    /// The object alone was just found again after a longer loss, or suddenly fits much worse
+    /// ([`recovery::Doubt`]). The pose is followed, but these frames are neither stored nor fused: a
+    /// wrong place is lost again after a few of them.
     pub fn on_trial(&self) -> bool {
-        self.trial > 0
+        self.trial > 0 || self.doubt.is_some()
     }
 
     /// The printed points of the sides seen so far, against those of the next frame. A side with the
@@ -1293,6 +1298,7 @@ impl Tracker {
     fn clear_support(&mut self) {
         self.returns = recovery::Returns::default();
         self.recent = recovery::History::default();
+        self.doubt = None;
         self.rebuilding_support = false;
         self.weak_origin = None;
         self.slide_hold_ms = None;
@@ -1566,6 +1572,7 @@ impl Tracker {
         self.turn_axes = None;
         self.turn_axes_done = false;
         self.last_accepted = None;
+        self.doubt = None;
         if let Some(seed) = self.seed.take() {
             for &(p, n) in &seed.points {
                 self.registration_model_insert_seed(p, n);
@@ -1909,6 +1916,7 @@ impl Tracker {
         self.registration_limit = 0;
         self.limit_was_expired = self.relative_limit_expired();
         self.confirmed_relocation = false;
+        self.end_long_doubt();
         let _s = scancraft_core::prof::span("slam.from_points");
         let oriented: Vec<(Vec3, Vec3)> = frame
             .points
@@ -2433,13 +2441,15 @@ impl Tracker {
             return self.status(result.inliers, result.rmse_mm, conflict, None, true);
         }
 
-        if self.object_only && (returning || confirming) && self.long_lost(&result.pose) {
+        let returned = self.object_only && (returning || confirming) && self.long_lost(&result.pose);
+        if returned {
             self.trial = recovery::TRIAL_FRAMES + 1;
         }
+        self.judge_fit(&result.pose, result.rmse_mm, returned);
         if stale_gap {
             self.returns.clear_pending();
         }
-        if (settle || (depth.is_some() && self.colour_object())) && !gap && !confirming && !returning && !self.recovery_only {
+        if (settle || (depth.is_some() && self.colour_object())) && !gap && !confirming && !returning && !self.recovery_only && self.doubt.is_none() {
             self.returns.record(result.rmse_mm, result.inliers);
         }
         let step = compose(&result.pose, &self.current_pose.inverse());

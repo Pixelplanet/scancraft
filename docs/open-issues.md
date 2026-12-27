@@ -1863,12 +1863,11 @@ and holes on dark paint (the dots fill them, fused only). Left open:
   object", and the live AI mask in Hybrid HD, about a quarter of a second behind. The clouds agree with normal passes to
   about 0.1 mm. Not tried with the scanner. Open: round objects drift (only their colour shows the turn); about the last
   half second of a live pass is not used.
-- **Live, by hand, Color: a wrong place after a loss is sometimes kept** (2026-12-27, 36 live runs of two recordings, 231
-  returns after more than half a second). 221 returns were right. Of the 10 wrong ones five were lost again within the
-  six pictures of the trial, as intended, and stored nothing. In 3 of the 36 runs a place 15-27 degrees off was
-  followed and fused (about 160 of 8 200 stored pictures). Two of those began right and slid during the trial. Their
-  residual is 1.4-1.9 times the usual one, but so is that of every tenth right return: a threshold alone halves the
-  wrong pictures and holds back 10-20 % of the right ones. Track Again on the recording has no such place.
+- **Live, by hand: a wrong place was sometimes kept** (2026-12-27) — fixed on `agent/combined-1227`. The cause was not
+  the return after a loss but a slip in a fast turn: within three pictures the object lay 17-25 degrees off, with about
+  twice the usual residual, and was fused there. Such a place is now followed but not stored until the object fits as
+  before, and given up after 20 pictures (`docs/reports/2026-12-27-hand-turned-slip.md`). Open: the pictures held back
+  leave the new side without a model, so a turn to a side never seen can lose the object more easily.
 
 ### 4.20 One tracking mode that uses whatever is in view (user, 2026-12-26) — studied, nothing decided
 

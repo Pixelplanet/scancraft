@@ -1413,6 +1413,54 @@ fn the_first_frames_after_a_longer_loss_are_not_stored() {
     }
 }
 
+/// Turned quickly, a held object may be laid on a wrong place beside the right one, where it fits much
+/// worse. Such a place is followed, but nothing of it is stored until the object fits as before again.
+#[test]
+fn a_place_that_suddenly_fits_worse_is_not_stored() {
+    let scene = post(uneven);
+    for (alone, step, noise, doubtful) in [(true, 7., 0.9, true), (true, 7., 0.3, false), (true, 1., 0.9, false), (false, 7., 0.9, false)] {
+        let what = format!("alone {alone}, step {step}, noise {noise}");
+        let mut pass = Pass::new(false);
+        pass.noise = 0.3;
+        pass.tracker.set_object_only(true);
+        pass.track(&scene, 0, 3000, turning);
+        pass.tracker.set_object_only(alone);
+        let stored = pass.tracker.keyframes().len();
+        let path = |i: u64| turned(29.5 + step + i as f32);
+        pass.noise = noise;
+        for i in 0..5 {
+            let error = pass.see(3000 + 50 * i, &scene, &path(i));
+            assert!(error.is_some_and(|(mm, deg)| mm < 5. && deg < 2.), "{what}, frame {i}: {error:?} {}", pass.reason());
+            assert_eq!(pass.tracker.on_trial(), doubtful, "{what}, frame {i}");
+        }
+        assert_eq!(pass.tracker.keyframes().len() == stored, doubtful, "{what}");
+        pass.noise = 0.3;
+        let settled = (5..20).find(|&i| pass.see(3000 + 50 * i, &scene, &path(i)).is_some() && !pass.tracker.on_trial());
+        assert!(settled.is_some_and(|i| i < 5 + recovery::SETTLED_FRAMES as u64), "{what}: {settled:?}");
+        assert!(pass.tracker.keyframes().len() > stored, "{what}");
+    }
+}
+
+/// A place that never fits as before again is given up. The pass goes on from its last sure place and
+/// has nothing of the doubtful one.
+#[test]
+fn a_place_that_stays_doubtful_is_given_up() {
+    let scene = post(uneven);
+    let mut pass = Pass::new(false);
+    pass.noise = 0.3;
+    pass.tracker.set_object_only(true);
+    pass.track(&scene, 0, 3000, turning);
+    let stored = pass.tracker.keyframes().len();
+    pass.noise = 0.9;
+    let lost = (0..40).find(|&i| pass.see(3000 + 50 * i, &scene, &turned(36.5)).is_none());
+    assert_eq!(lost, Some(recovery::DOUBT_FRAMES as u64 + 1), "{}", pass.reason());
+    assert_eq!(pass.tracker.keyframes().len(), stored);
+    assert!(!pass.tracker.on_trial());
+    pass.noise = 0.3;
+    let found = pass.found(&scene, 5000, 50, 20, |_| turned(25.));
+    assert!(found.is_some_and(|(_, mm, deg)| mm < 5. && deg < 2.), "{found:?} {}", pass.reason());
+}
+
 /// The platter stops while the pass is lost (not paused) after half a turn, then turns on from
 /// where it was: a part with distinct sides comes back on PlaceChecks, while a part with like
 /// sides, an unseen side, or too little arc scanned to detect symmetry stays lost.
