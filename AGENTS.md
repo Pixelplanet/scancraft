@@ -1453,13 +1453,79 @@ driver 71 + revopoint 213, app 1013 passed, Windows cross-check exit 0. No Windo
   came from a slip in normal tracking (17-25 degrees within three pictures, twice the usual residual), not from the return
   after a loss. `recovery.rs::Doubt`: such a place is followed, not stored, until the object fits as before; given up after
   20 pictures. Color live, 8 runs each: wrong pictures kept 21 -> 0. Report `2026-12-27-hand-turned-slip.md`.
+- 2026-12-27 (branch `agent/combined-1227`) — Crash with a pass of more than 5.6 million points fixed: the points of
+  a layer are split over several graphics buffers, and a graphics error no longer ends the app (open-issues 4.22).
+- 2026-12-27 (branch `agent/hybrid-time-gap`) — Handheld Hybrid HD lost pictures although the object was in view: the
+  fringes are about 30 ms older than the dots, so movement shifts them past the matcher's 1.5 px search. The shift is
+  measured per picture (`scancraft-hybrid/src/movement.rs`): 390 -> 164 lost pictures in four recorded passes. Capture
+  setting `hybrid_movement`; report `2026-12-27-hybrid-time-gap.md`, open-issues 4.24.
+- 2026-12-27 (agent pool, branch `agent/j-20261227-095445-d2bd`) — **Cross Lines + Feature: the laser cross without
+  stickers** (`docs/reports/2026-12-27-cross-lines-feature.md`). Same format-7 lines + dots stream and byte-identical
+  depth start as Cross Lines + Color (13 DSP messages; the Wi-Fi white fill always skipped, the RGB stream and
+  pictures follow Record colour on Wi-Fi and are never sent over USB; verified against the request-sequence
+  fixture), tracked on the geometry of the dots alone
+  (`DotsPose::new(lo, hi, false)`). Mode table, USB carry-over, exposure rules, depth window, pills, Check Pass
+  refusal, Track Again (Color recording re-trackable as Feature, back only with pictures), replay all answer for it;
+  live AI mask not possible (no depth image to cut). Mock sends the dot pair; simulator tests: shaped part handheld
+  within the Color variant's own limits (2.80 vs 2.91 deg), round unmarked part wrong-while-claiming identical to
+  Hybrid HD + Feature (115/120 both), 5-frame loss recovers, Stop/Continue resumes. Open: turntable capture on a
+  shaped scene loses most frames, an 11-frame loss does not re-localise, no scanner run yet. `dots_replay` prints
+  both variants' placed/lost and the distance between their paths. The (Cross Lines, Color) / Feature audit also
+  fixed `streams/laser.rs::usb_restart` (design-only, not wired in), which had counted Feature as a plain-stream mode.
+- 2026-12-27 (branch `agent/cross-tracking`) — Cross Lines + Color / Feature on the user's desk recording: the dot tracker no
+  longer starts on unlit pictures and tracks handheld on the dots' whole range (`wide_dots`, recorded per session);
+  `docs/reports/2026-12-27-cross-lines-desk.md`. `dots_replay` now uses the scanner's own laser model.
+- 2026-12-27 (agent pool, branch `agent/j-20261227-053524-0a47`) — **Check Pass judges a gap side by
+  its own view difference** (report `2026-12-26-check-pass-button.md`, section "Gaps and drift"): the
+  first gap-aware version is out; linking, grouping, solving, the main part and `max_set_aside` are the
+  base check's, and only the set-aside verdict changed — fit alone may set a part aside only against
+  right pairs of this pass whose views differ as much, seen-through against their share, and where the
+  pass measured no such pair the part stays. On drift+gap scenes (300-1000 frames, 5-15° drift, 5-15
+  gaps) the base and the new rule repair all nine completely while the first version set up to 391
+  frames aside and left 44-100 % wrong; `hard_passes` seeds 1/9/6111 are bit for bit unchanged; the app
+  gap test leaves good passes whole and sets no good frame aside in 30 counter-cases. Known
+  consequence: a side turned 90° (or 12° across a long gap) can be left not checked when the pass's own
+  right pairs at that view difference fit or see through as poorly.
+- 2026-12-27 (agent pool, branch `agent/j-20261227-095452-6921`) — **Settings window** (open-issues 4.17,
+  `docs/reports/2026-12-27-settings-window.md`): one window (gear in the app bar, its menu "Settings…", Ctrl+comma)
+  with four sections and ten settings — default project folder and form, bundle contents, unpack folder, record raw,
+  scanner IP, marker candidates, marker map folder, export folder and format, AI models status with buttons to the
+  existing card. Every setting says what it is for and resets to its default; changes store at once; a default set
+  here is never overwritten by a single save or export; folder changes never move files (a missing folder is offered
+  to be created, an unwritable one refused); `settings.json` keeps unknown fields, sets a damaged file aside with one
+  message, and merges so two instances never lose each other's change; the settings that would disturb a running scan
+  or job are disabled with the reason. New `Prefs` fields and the merging save in `storage.rs`, window in
+  `ui_settings.rs`, logic in `app_settings.rs`; `--auto` steps `settings[:section]`, `setting:<key>:<value>`,
+  `settingreset:<key>`, `settingsclose`. Not yet clicked through in a real window.
+- 2026-12-27 (same branch, review fixes `f7c99246`..`81e045e0`) — **Settings window review, nine findings fixed**
+  (report `docs/reports/2026-12-27-settings-window.md` section "After the review"): the default export format now
+  applies at start and after a change (`refresh_export_defaults` in `apply_prefs_loaded`, the chosen flag cleared on
+  change and card close); Reset asks `setting_blocked` first (a reset during a map capture no longer drops the capture
+  slot); `save_merging` rewritten (no file or a damaged one writes the whole in-memory settings and says so, an
+  unreadable one refuses the save; object values merge field by field and working-folder roots are reconciled into the
+  past roots, so two instances keep both changes); choosing the folder already shown stores it; Choose… for the unpack
+  folder goes through `apply_folder_path` like typing; folder fields commit only on Enter or a real edit (Esc and window
+  close discard, stable egui field ids); `--connect` keeps only a valid IPv4; the Open dialog starts at the default
+  folder. Each fix has a test seen failing with the fix switched off. The three `check_pass*` colour-picture tests fail
+  intermittently under load, pre-existing at `5d0f8549` and unrelated (they pass alone).
+- 2026-12-27 (agent pool, branch `agent/j-20261227-095445-d2bd`, run 4) — **Review fixes for Cross Lines +
+  Feature** (report `docs/reports/2026-12-27-cross-lines-feature.md`, "After the review"). F1: dot-tracked Cross
+  Lines (Feature and Color) never calibrate laser planes from their own frames or save them — without stored
+  planes they give no line points and say to scan once with Marker tracking first (`LaserPlanesChoice::StoredOnly`
+  / `NoPlanes`, `LaserLineDepth::require_stored_planes`; replay of a plane-less session gives no points, never the
+  local cache). F2: picking Cross Lines chooses Marker, not carried-over Feature (Feature stays on the tracking
+  dropdown). F3 root-caused, not fixed: Continue Pass through the real path places 0 frames — the inner dot tracker
+  is seeded with the sparse outer line model but sees dense dot depth, so it never locates; with a model matching
+  its sensor it places 10-17/20; nothing is fused meanwhile (pinned); the fix needs a dot-depth model persisted
+  with the pass or rebuilt from its recording. F4: the report's "recovery not merged" reason was wrong (it is in
+  the base); the 11-frame Feature-vs-Color difference is measured and open.
 - 2026-12-27 (branch `agent/ai-easy`, part 1) — **AI Object**: one name and icon for "AI Mask" / "AI Segment" on Scan
   and Clean (`ai_object.rs`, `ui-wording.md`), engine words only in a closed `kit::details` fold, AI Models dialog
   reworded. Clean: one click finds the object in all pictures by itself; pictures without it have no vote and are
   counted; everything that goes is red; Cancel, closing, another tool and Undo stop the run between pictures (Undo and
   the tool follow when it ended); starts on the best picture, works on the selected pass, offers the next one. The
   models sit behind `ai_segment::PictureFinder`, tests use a stand-in. Not tried with the real models or in a window.
-  Left out: open-issues 4.22.
+  Left out: open-issues 4.26.
 - 2026-12-27 (branch `agent/ai-easy`, part 2) — **AI Object on Scan**: "Capture: Everything / Only the Object" in Scan
   Setup and in the card, with the reason and one button where the setup cannot do it; the ribbon button is the switch; a
   large colour picture to click the object in (`ui_ai_choose.rs`, `app_only_object.rs`); one state behind dock, card,
@@ -1467,7 +1533,7 @@ driver 71 + revopoint 213, app 1013 passed, Windows cross-check exit 0. No Windo
   project. What is captured did not change. AI Models from both cards, Remove asks first, the app goes on after an
   install, tests can no longer touch installed models. Simulator and stand-ins only, layout looked at off screen; real
   models, scanner and window not tried. Suite 1113 passed, 3 unstable Check Pass tests failed (they pass alone). Report
-  `2026-12-27-ai-object-easy.md`, open-issues 4.22.
+  `2026-12-27-ai-object-easy.md`, open-issues 4.26.
 - 2026-12-27 (branch `agent/ai-easy`, review fixes) — Seven review findings, all real, each fixed with a test seen
   failing without it: Save is grey while AI Object looks for the object (`tool_blocked`; the save was thrown away and
   `saving` stayed set); "Not the Object" ends with the object; the tooltip of Choose Again tells the truth for a lost

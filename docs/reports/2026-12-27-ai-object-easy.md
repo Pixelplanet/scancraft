@@ -2,7 +2,7 @@
 
 The owner's wish: "better integration of the AI object segmentation, especially now that you have tested and
 optimized it a bit; more userfriendly to reach and use". Built on `agent/ai-easy` in two parts: the shared name and
-Clean, then the Scan stage. Texts: `docs/architecture/ui-wording.md`. What was left for later: open-issues 4.22.
+Clean, then the Scan stage. Texts: `docs/architecture/ui-wording.md`. What was left for later: open-issues 4.26.
 
 ## Result
 

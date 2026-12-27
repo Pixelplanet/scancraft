@@ -230,6 +230,7 @@ fn continue_pass_with_pictures(app: &mut ScanCraftApp, id: u32, frames: usize) {
     let before = logged(app, id);
     // The latest device time of the sessions so far: a picture after it belongs to the new one.
     let s0_max = log_rows(app, id).iter().map(|r| r.device_ms).max().unwrap_or(0);
+    let pace = MockPace::start(app);
     app.continue_scan(id);
     pump(app, std::time::Duration::from_secs(60), "the capture to continue", &|a| {
         a.capture == Capture::Running
@@ -239,14 +240,19 @@ fn continue_pass_with_pictures(app: &mut ScanCraftApp, id: u32, frames: usize) {
         std::time::Duration::from_secs(180),
         "frames and a colour picture of the new session",
         &|a| {
-            logged(a, id) >= before + frames
-                && pass(a, id).rgb_keyframes.iter().any(|p| p.timestamp_ms > s0_max)
+            let pictured = pass(a, id).rgb_keyframes.iter().any(|p| p.timestamp_ms > s0_max);
+            let left = (before + frames).saturating_sub(logged(a, id)).max(usize::from(!pictured));
+            if let Some(pace) = &pace {
+                pace.go_on(a, left);
+            }
+            left == 0
         },
     );
     app.stop_scan();
     pump(app, std::time::Duration::from_secs(60), "the capture to stop", &|a| {
         a.capture == Capture::Idle
     });
+    drop(pace);
     settle_capture(app, id);
 }
 

@@ -114,6 +114,8 @@ pub struct MockDevice {
     /// (`with_frame_number_offset`): the numbers restart while the device clock and the scene
     /// carry on, as a real driver's do (it numbers frames from the start of each stream).
     number_offset: Option<Arc<std::sync::atomic::AtomicU64>>,
+    /// Tests: how many frames a scan stream may have sent (`with_pace`).
+    pace: Option<Arc<std::sync::atomic::AtomicU64>>,
     /// Where the stages of stream starts go (`set_progress`).
     progress: crate::events::Progress,
     /// Tests: the scanner buttons, when a test asked for them (`with_keys`); the simulator has none.
@@ -1388,6 +1390,7 @@ impl MockDevice {
             stream_probe: None,
             orbit_frames: None,
             number_offset: None,
+            pace: None,
             progress: crate::events::Progress::default(),
             keys: None,
         }
@@ -1444,6 +1447,14 @@ impl MockDevice {
     /// orbit counter) the whole frame, clock included, starts again instead.
     pub fn with_frame_number_offset(mut self, offset: Arc<std::sync::atomic::AtomicU64>) -> Self {
         self.number_offset = Some(offset);
+        self
+    }
+
+    /// Tests: a scan stream sends its `n`th frame once `pace` is at least `n`, without waiting for the frame
+    /// period. A test that raises it as frames are processed gets the same frames on a busy computer as
+    /// on a free one, where the app would else leave some out. `u64::MAX`: at the frame period, as without.
+    pub fn with_pace(mut self, pace: Arc<std::sync::atomic::AtomicU64>) -> Self {
+        self.pace = Some(pace);
         self
     }
 
@@ -1633,7 +1644,15 @@ impl MockDevice {
         let ts = frame_index * motion.period_ms;
         // An IR pair for marker tracking (the dots are placed in it) and for Hybrid HD, whose
         // depth is matched on the host from the pair: the real scanner sends both images.
-        let stereo = matches!(config.tracking, crate::modes::TrackingMode::Marker | crate::modes::TrackingMode::GlobalMarker)
+        // Cross Lines + Color / Feature stream the laser lines and a dot pattern in one frame
+        // (format 7): the dots are a second IR pair of the same instant, and host stereo runs on
+        // it, so the pair needs its right image too. The mock renders one scene through one rig,
+        // so the dots pair is the same images as the line pair and `dots_to_ir` stays None (the
+        // same frame).
+        let lines_with_dots = config.light == crate::modes::LightSource::CrossLines
+            && matches!(config.tracking, crate::modes::TrackingMode::Color | crate::modes::TrackingMode::Feature);
+        let stereo = lines_with_dots
+            || matches!(config.tracking, crate::modes::TrackingMode::Marker | crate::modes::TrackingMode::GlobalMarker)
             || config.light == crate::modes::LightSource::HybridHd;
         let emit_color = config.color_texture || config.tracking == crate::modes::TrackingMode::Color;
         let (depth, ir, right) = Self::render_depth_ir_at(&rig, &scene, stereo, frame_index);
@@ -1656,6 +1675,9 @@ impl MockDevice {
         frame.depth = Some(depth);
         frame.color = color;
         frame.ir = Some(IrImages { left: ir, right, rectified: true, rig: Some(Arc::new(rig.stereo_rig())) });
+        if lines_with_dots {
+            frame.dots = frame.ir.clone();
+        }
         frame.imu = Some(imu_sample);
         frame
     }
@@ -1697,6 +1719,20 @@ fn put_u64(out: &mut Vec<u8>, v: u64) {
 fn put_f32s(out: &mut Vec<u8>, v: &[f32]) {
     for x in v {
         out.extend_from_slice(&x.to_le_bytes());
+    }
+}
+
+/// Waits until a scan stream that has sent `sent` frames may send the next one ([`MockDevice::with_pace`]).
+async fn next_frame(pace: Option<&std::sync::atomic::AtomicU64>, sent: u64, ticker: &mut tokio::time::Interval) {
+    loop {
+        match pace.map_or(u64::MAX, |p| p.load(Ordering::SeqCst)) {
+            u64::MAX => {
+                ticker.tick().await;
+                return;
+            }
+            allowed if sent < allowed => return,
+            _ => tokio::time::sleep(Duration::from_millis(2)).await,
+        }
     }
 }
 
@@ -2019,8 +2055,10 @@ impl ScannerDevice for MockDevice {
 
         let orbit = self.orbit_frames.clone();
         let number_offset = self.number_offset.clone();
+        let pace = self.pace.clone();
         tokio::spawn(async move {
             let mut ticker = interval(Duration::from_millis(motion.period_ms.max(1)));
+            let mut sent = 0;
             let first = orbit.as_ref().map_or(0, |o| o.load(Ordering::SeqCst));
             let mut frame_idx = first;
             while streaming.load(Ordering::Relaxed) {
@@ -2029,7 +2067,7 @@ impl ScannerDevice for MockDevice {
                 tokio::select! {
                     biased;
                     _ = stop_rx.changed() => break,
-                    _ = ticker.tick() => {}
+                    _ = next_frame(pace.as_deref(), sent, &mut ticker) => {}
                 }
                 frame_idx += 1;
                 if let Some(o) = &orbit {
@@ -2041,6 +2079,9 @@ impl ScannerDevice for MockDevice {
                 }
                 // Paused like the POP 4: nothing is sent or recorded, the scene keeps moving.
                 if paused.load(Ordering::Relaxed) {
+                    if pace.as_ref().is_some_and(|p| p.load(Ordering::SeqCst) != u64::MAX) {
+                        ticker.tick().await;
+                    }
                     continue;
                 }
                 let cfg = config.clone();
@@ -2078,6 +2119,7 @@ impl ScannerDevice for MockDevice {
                     _ = stop_rx.changed() => break,
                     result = tx.send(raw_frame) => if result.is_err() { break; },
                 }
+                sent += 1;
             }
             // The recorders close here: the writer threads flush in the background.
         });

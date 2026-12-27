@@ -330,6 +330,9 @@ fn mesh(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
 
 fn export(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
     let t = Tokens::get();
+    // While no format was chosen for an export in progress, the stage follows the default format
+    // set in Settings (else the automatic one), like the Export card does.
+    app.refresh_export_defaults();
     let format = app.settings.export_format;
     let warning = (!format.needs_mesh()).then(|| app.working_warning()).flatten();
     let source = if format.needs_mesh() {

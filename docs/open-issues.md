@@ -1735,26 +1735,47 @@ never copy or translate their code. The owner sees the most gain in item 1.
   Read in `finish_capture`, not seen ([live-speed](reports/2026-12-22-live-speed.md), Review).
 - **Live speed on the scanner:** only recordings were used so far.
 
-### 4.17 A full Settings window (user, 2026-12-25) — planned, not started
+### 4.17 A full Settings window (user, 2026-12-25) — DONE 2026-12-27
 
-The user wants one place for the app's settings, first of all the **default folder for projects**. Until then the save
-card keeps the folder and form of the last save as the default (`2026-12-25-save-dialog`).
+One Settings window (gear button in the app bar, its menu "Settings…", Ctrl+comma): sections on
+the left (Projects, Scanning, Export, AI models), the settings on the right in a scroll area,
+Close button and Esc. Ten settings, each with a what-it-is-for line and a Reset shown only while
+it differs from its default; changes apply and store at once. Report:
+`docs/reports/2026-12-27-settings-window.md`.
 
-What is there today has no common place, and part of it is forgotten when the app closes:
-
-| Setting | Today |
-|---|---|
-| Default project folder, project folder or bundle | save card, last choice kept |
-| What a bundle holds, folder where bundles are unpacked, record raw streams | save card, kept (`settings.json`, `storage.rs::Prefs`) |
-| Show marker candidates | Display options, kept |
-| Export folder and format, scanner IP address | their cards, forgotten |
-| Marker map library | fixed folder, cannot be chosen |
-| AI models: install, remove, variant, folder | AI Models card |
-
-Rules for the design: a card may still offer a setting where it is used, but it is the same value as in Settings; a
-default set in Settings is not overwritten by a single save elsewhere (the save card's "last choice" then goes away);
-each setting says what it is for and can be set back to its default; switches for tests (`SCANCRAFT_*` variables) stay
-out.
+- Projects: default project folder, default form (folder/bundle), what a bundle holds, unpack
+  folder, record raw streams. Scanning: scanner IP (the same value as the Connect card), show
+  marker candidates (the same switch as Display options), marker map library folder. Export:
+  default folder and format. AI models: status/size/variant/folder rows plus buttons that open
+  the existing AI Models card (install/remove/variant/folder are not duplicated).
+- One value, one place: the cards read and write the same `Prefs` fields. A default set in
+  Settings is never overwritten by a single save or export (`note_card_save_saved` skips the
+  last-choice marks while a default is set; the Save card starts at the default folder and form
+  every time it opens; while none is set the last choice is kept as before).
+- Folder changes never move or delete files; a missing folder is offered to be created, an
+  unwritable one is refused with the reason; the unpack folder applies to the next bundle
+  opened; a changed marker map folder shows its maps at once.
+- `settings.json`: unknown fields kept, a damaged file set aside with one message, written
+  through a temporary file, and a JSON-level three-way merge so two instances never lose each
+  other's change (a reset key is removed from the disk file unless another instance changed it
+  meanwhile). Old files load unchanged.
+- While a scan or job runs, the settings that would disturb it are disabled with the reason
+  (record raw during a capture, unpack folder during a job, marker map folder during a map
+  capture).
+- Script steps for screenshots: `settings[:section]`, `settingsclose`, `setting:<key>:<value>`,
+  `settingreset:<key>`.
+- Review 2026-12-27 (nine findings, all held and fixed in `f7c99246`..`81e045e0`; report section
+  "After the review"): the default export format applies at start, after a change and when a card
+  closes; Reset respects the running-state block (button disabled with the reason); a save never
+  drops settings (no file or a damaged one writes the whole settings and says so, an unreadable
+  one refuses); two instances keep both changes (field-level merge, working-folder roots
+  reconciled into the past roots); choosing the folder already shown stores it as the setting;
+  Choose… for the unpack folder goes through the same checks as typing; folder fields commit only
+  on Enter or a real edit (Esc and window close discard); `--connect` keeps only a valid IP; the
+  Open dialog starts at the default folder after a start.
+- Open: not clicked through in a real window on the owner's PC yet (layout verified by
+  measured-rect tests at 1280x720 and 1920x1080); a reset that meets a newer value another
+  instance wrote meanwhile keeps that newer value.
 
 ### 4.18 Found by the rehearsals of the 2026-12-26 test build (2026-12-25) — partly fixed 2026-12-26
 
@@ -1906,11 +1927,68 @@ Open:
   pictures, every refusal); the nine private real passes of the library report have not been through the
   button, and the card has not been clicked through in a Windows window (screenshots under Xvfb at
   1600×1000 and 1024×700, `docs/design/check-pass/`).
-- **The check itself decides as the library does** (`crates/scancraft-refine/src` unchanged but for plain
-  accessors); its known limits stay the library report's (a 10° jump half-way and a half pass turned by 72°
-  can be left wrong or worse while reported as changed; finding 6 of the third review).
+- **The check judges a part that would be set aside against right pairs of this pass whose views
+  differ as much** (report `2026-12-26-check-pass-button.md`, section "Gaps and drift"): fit alone may
+  set it aside only where the pass measured such pairs, seen-through against their share, and where it
+  measured none the part stays where it is stored. Linking, grouping, solving, the main part and
+  `max_set_aside` are the base check's; no rule looks at gaps. Known limits: a side turned 12° across a
+  long gap, or 90° on the block scenes, can be left not checked when the pass's own right pairs at that
+  view difference fit or see through as poorly (the app gap test and the review matrix count these); a
+  10° jump half-way and a half pass turned by 72° can still be left wrong or worse while reported as
+  changed (finding 6 of the third review).
 
-### 4.22 AI Object: easier to reach and use (owner, 2026-12-27) — Clean and Scan built, window and real models not tried
+### 4.22 Crash with a pass of more than 5.6 million points (user, 2026-12-27) — fixed
+
+The app ended right after a Hybrid HD pass of 5.75 million points was stopped: all points of a layer were in one
+graphics buffer that grows in powers of two, and 335 MB is over wgpu's default limit (256 MB). In every version
+up to 0.4.0. Nothing recorded was lost. Now a layer's points are split over buffers of 4.2 million points, meshes may
+use as large a buffer as the graphics card takes, and a graphics error nobody handles no longer ends the
+app: the scene that caused it is left out until something else is shown, with a message. Tests on the real graphics
+card in `crates/scancraft-render/src/scene.rs` (skipped without one).
+
+Open: a mesh over the graphics card's own limit is not drawn and only the log says so.
+
+### 4.23 Cross Lines without stickers: the user's desk scan (2026-12-27) — two causes fixed, live check open
+
+`docs/reports/2026-12-27-cross-lines-desk.md`. The dot tracker could start on pictures from before the projector was lit (then
+every later picture was lost), and it saw only the scan's distance range. Now a handheld pass tracks on all the dots reach
+and gives up a model of unlit pictures (`PipelineOptions::wide_dots`, recorded per session). Replayed, shape alone places 521 of
+957 pictures (before: none of the lit ones) with one long loss, at a transparent bag.
+
+Open: Color is worse than shape alone where the colour pictures are dark; the time per picture live; a longer turntable pass
+(open issue 1 of `docs/reports/2026-12-27-cross-lines-feature.md`).
+
+### 4.24 Hybrid HD, handheld: pictures lost because the fringes are older than the dots (2026-12-27) — fixed, not tried live
+
+The fringe images are taken about 30 ms before the dots. A moving scanner shifts them against each other by up to 6 px, and
+the matcher looked only 1.5 px around the dots' match, so whole pictures lost their depth. Now the shift is measured
+per picture (`crates/scancraft-hybrid/src/movement.rs`, `docs/reports/2026-12-27-hybrid-time-gap.md`). Four handheld
+passes: 390 lost pictures -> 164, about 12 % more points. New passes record the rule; older ones replay as they ran, and
+Track Again uses it.
+
+Open: the colour picture's own time against the fringes.
+
+### 4.25 Continue Pass cannot locate a dot-tracked Cross Lines pass (review F3, 2026-12-27) — open, root-caused
+
+Through the app's real Continue Pass path (fresh pipeline, tracker rebuilt from the stored keyframes,
+`begin_locating` + `start_locating`) a continued Cross Lines + Feature **or Color** pass places 0 frames and
+stays locating — on the simulator with the stand-in laser lines, resuming on or back over the scanned area.
+Root cause, measured: `DotsPose::locate_in` seeds the inner dot tracker with the OUTER model (the fused laser
+lines, 875 surfels on the simulator) but the inner tracker sees dense dot stereo depth, and dense frames never
+pass the location gates against the sparse line model; a pose-led frame without a fixed pose is skipped by
+design (`scancraft_slam::Tracker::register`), so the outer tracker cannot locate on the lines either. With a
+first-pass model that matches the inner sensor (9 039 surfels of dot stereo depth) the same path locates and
+places 10-17 of 20 frames. Meanwhile nothing is placed, stored or fused while the pass cannot locate (pinned by
+`continue_pass_that_cannot_locate_fuses_nothing` in `crates/scancraft-pipeline/tests/cross_lines_feature.rs`).
+
+Fix direction: a dot-depth model in the pass's frame at Continue time — persisted with the pass (a new optional
+pass file, like `views.bin`) or rebuilt by replaying the pass's raw recording through a fresh `DotsPose`
+(deterministic, as Track Again does). The path is shared with Cross Lines + Color and predates the Feature
+branch. Confirmed on the owner's desk recording (2026-12-27), cut in two and replayed as stopped and continued:
+0 of 479 pictures placed after the cut, with Color and with Feature, although the scan goes on at the same spot. Numbers:
+`docs/reports/2026-12-27-cross-lines-feature.md` "After the review" (F3) and section 5 item 5.
+
+### 4.26 AI Object: easier to reach and use (owner, 2026-12-27) — Clean and Scan built, window and real models not tried
 
 The owner's wish: "better integration of the AI object segmentation … more userfriendly to reach and use". Built on
 `agent/ai-easy`: one name and icon on both stages, one click in Clean instead of three steps (lost pictures have no
@@ -1926,8 +2004,6 @@ Open:
   of the large picture and of the Capture row, whether the live preview keeps up with the larger picture (also over
   Wi-Fi), and the message for a computer without a suitable graphics card.
 - Clean's 3D view while the tool is open (only its pass shown) has no test of its own.
-- Seen on the way, not part of this: the Check Pass tests fail now and then in full runs on the laptop, other ones each
-  time, also on the commit the branch started from (65bf4411: 1 and 5 of 33 in two runs). The three that failed in the last full run passed when run alone.
 
 Decided for later, not in this round:
 

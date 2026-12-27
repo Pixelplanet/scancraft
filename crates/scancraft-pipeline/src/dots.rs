@@ -67,6 +67,8 @@ pub struct DotsDepth {
     /// Frames with fewer points give no geometry (0: every frame counts). Shared with
     /// [`DotsPose`], which lowers it once its tracker has a model.
     min_points: Arc<AtomicUsize>,
+    /// Dot points the last frame gave, before the crop.
+    seen: Arc<AtomicUsize>,
     /// Turntable crop (see [`DotVolume`]); `None` outside turntable capture.
     volume: DotVolume,
     /// The inner tracker's lost/unconfirmed state and the pose to crop with, dead-reckoned
@@ -85,7 +87,7 @@ impl DotsDepth {
 
     fn gated(min_mm: f32, max_mm: f32, min_points: Arc<AtomicUsize>) -> (Self, DotVolume) {
         let volume: DotVolume = Arc::new(std::sync::Mutex::new(None));
-        (Self { stereo: scancraft_stereo::StereoDepth::new(scancraft_stereo::StereoDepthConfig::new(min_mm, max_mm)), min_points, volume: volume.clone(), reckon: crate::turntable::DeadReckonedPose::new() }, volume)
+        (Self { stereo: scancraft_stereo::StereoDepth::new(scancraft_stereo::StereoDepthConfig::new(min_mm, max_mm)), min_points, seen: Arc::default(), volume: volume.clone(), reckon: crate::turntable::DeadReckonedPose::new() }, volume)
     }
 }
 
@@ -145,6 +147,7 @@ impl DepthSource for DotsDepth {
         // at the predicted pose (widened while the inner tracker is lost); the inner colour estimator is handed the same volume by the inner
         // pipeline (`turntable_object_volume` above). The start gate counts the uncropped
         // cloud (`gate_and_crop`).
+        self.seen.store(cloud.len(), Ordering::Relaxed);
         let volume = self.turntable_object_volume();
         gate_and_crop(cloud, depth, self.min_points.load(Ordering::Relaxed), volume)
     }
@@ -170,7 +173,24 @@ pub struct DotsPose {
     region_seen: bool,
     /// The crop handed to the inner depth source each frame (shared with it).
     volume: DotVolume,
+    /// Start again when the model came from frames before the projector was lit
+    /// ([`DotsPose::starting_again`]).
+    start_again: bool,
+    /// Dot points of the last frame ([`DotsDepth`] counts them).
+    seen: Arc<AtomicUsize>,
+    /// Most dot points of a frame this tracker placed.
+    placed_with: usize,
+    /// The outer tracker has a model: its world is this tracker's, which must then stay.
+    outer_started: bool,
+    /// The model came from the outer tracker ([`PoseEstimator::locate_in`]).
+    seeded: bool,
 }
+
+/// How many times more dot points than any placed frame a lost frame must have for the model to
+/// count as started before the projector was lit. On the owner's desk scan (2026-12-27) the unlit
+/// frames gave 4 200-5 700 points, over [`MIN_DOT_POINTS_TO_START`], and the first lit one 34 000: all
+/// 938 lit frames were lost.
+const UNLIT_START_GROWTH: usize = 3;
 
 impl DotsPose {
     /// `color`: also use colour features (Color tracking); otherwise geometry of the dots only.
@@ -178,7 +198,20 @@ impl DotsPose {
         let pose: Option<Box<dyn PoseEstimator>> = if color { Some(Box::new(crate::color::ColorPoseEstimator::new(min_mm, max_mm))) } else { None };
         let min_points = Arc::new(AtomicUsize::new(MIN_DOT_POINTS_TO_START));
         let (depth, volume) = DotsDepth::gated(min_mm, max_mm, min_points.clone());
-        Self { inner: PassPipeline { color_estimate_ms: None, depth: Box::new(depth), pose, color: None, auto: None, exported_rgb_keyframes: 0, withhold_pose: false, pose_leads: false, timing: None, dense_marker: None, pending: Vec::new(), last_fixed: None, previous_fixed: None, deferred_keyframes: Vec::new(), distance_samples_mm: None }, tracker: Tracker::new(), min_points, last_state: None, sensor_region: None, inner_region: None, region_seen: false, volume }
+        let seen = depth.seen.clone();
+        Self { inner: PassPipeline { color_estimate_ms: None, depth: Box::new(depth), pose, color: None, auto: None, exported_rgb_keyframes: 0, withhold_pose: false, pose_leads: false, timing: None, dense_marker: None, pending: Vec::new(), last_fixed: None, previous_fixed: None, deferred_keyframes: Vec::new(), distance_samples_mm: None }, tracker: Tracker::new(), min_points, last_state: None, sensor_region: None, inner_region: None, region_seen: false, volume, start_again: false, seen, placed_with: 0, outer_started: false, seeded: false }
+    }
+
+    /// A model started before the projector was lit is given up for a new one, as long as the
+    /// outer tracker has not placed anything with it ([`crate::PipelineOptions::wide_dots`]).
+    pub fn starting_again(mut self) -> Self {
+        self.start_again = true;
+        self
+    }
+
+    /// Whether the frame just lost shows that the model is one of unlit frames.
+    fn started_unlit(&self) -> bool {
+        self.start_again && !self.outer_started && !self.seeded && self.last_state == Some(TrackingState::Lost) && self.placed_with > 0 && self.seen.load(Ordering::Relaxed) >= UNLIT_START_GROWTH * self.placed_with
     }
 }
 
@@ -238,7 +271,26 @@ impl PoseEstimator for DotsPose {
         if let Ok(mut v) = self.volume.lock() {
             *v = crop;
         }
-        let status = self.inner.process(frame, &mut self.tracker);
+        let mut status = self.inner.process(frame, &mut self.tracker);
+        self.last_state = status.as_ref().map(|s| s.state);
+        if self.started_unlit() {
+            log::info!("dot pattern: the model came from unlit frames ({} points at most, now {}), starting again", self.placed_with, self.seen.load(Ordering::Relaxed));
+            self.tracker = Tracker::new();
+            if let Some(colour) = self.inner.pose.as_mut() {
+                colour.restart();
+            }
+            self.placed_with = 0;
+            self.min_points.store(MIN_DOT_POINTS_TO_START, Ordering::Relaxed);
+            // The new world starts on this frame: the region needs no moving but into the dot pair.
+            self.inner_region = self.sensor_region.map(|r| anchor_dots_region(r, frame.dots_to_ir, &Transform::default()));
+            if let Ok(mut v) = self.volume.lock() {
+                *v = self.inner_region.map(|r| (r, Transform::default()));
+            }
+            status = self.inner.process(frame, &mut self.tracker);
+        }
+        if status.as_ref().is_some_and(|s| s.state != TrackingState::Lost) {
+            self.placed_with = self.placed_with.max(self.seen.load(Ordering::Relaxed));
+        }
         let started = self.tracker.keyframes().iter().any(|k| !k.discarded);
         self.min_points.store(if started { 0 } else { MIN_DOT_POINTS_TO_START }, Ordering::Relaxed);
         self.last_state = status.as_ref().map(|s| s.state);
@@ -255,6 +307,10 @@ impl PoseEstimator for DotsPose {
         true
     }
 
+    fn set_outer_started(&mut self, started: bool) {
+        self.outer_started = started;
+    }
+
     /// The outer tracker locates (Continue Pass, Same Position): the dot tracker is seeded with
     /// its model, so the dot frames are located in the outer world (the two share it: the outer
     /// pose is the dot pose moved by `dots_to_ir`). Until the dot tracker has registered into the
@@ -268,7 +324,8 @@ impl PoseEstimator for DotsPose {
         let points = tracker.model_points();
         // The stored views are `ir` poses; as starting guesses the small rotation to the dot
         // pair's frame does not matter.
-        self.tracker.seed_model(&points, &tracker.model_views())
+        self.seeded = self.tracker.seed_model(&points, &tracker.model_views());
+        self.seeded
     }
 }
 
@@ -401,6 +458,62 @@ mod tests {
             }
         }
         (worst, p.rgb_keyframes().first().expect("an RGB keyframe").sensor_pose)
+    }
+
+    /// The dot depth of a pass whose projector lights up at frame `lit`: before it noise, over the
+    /// start gate, then the scene.
+    struct LateProjector {
+        lit: u64,
+        seen: Arc<AtomicUsize>,
+    }
+    impl DepthSource for LateProjector {
+        fn name(&self) -> &'static str {
+            "late projector"
+        }
+        fn process(&mut self, frame: &SensorFrame) -> Option<FrameGeometry> {
+            let mut cloud = PointCloud::new();
+            if frame.frame_index < self.lit {
+                // A slanted band of noise, 2 000 points.
+                for i in 0..100 {
+                    for j in 0..20 {
+                        let (x, z) = (i as f32 - 50.0, j as f32 * 2.0 + 60.0);
+                        cloud.push(Point3D::new([x, 340.0 + 0.9 * x, z]).with_normal([0.67, -0.74, 0.0]));
+                    }
+                }
+            } else {
+                // Three walls of a corner, 12 000 points, seen by a moving scanner.
+                let from_world = truth(frame.frame_index).inverse();
+                for i in 0..80 {
+                    for j in 0..50 {
+                        let (a, b) = (i as f32 * 2.0 - 80.0, j as f32 * 2.0 - 50.0);
+                        for (p, n) in [([a, 400.0, b], [0.0, -1.0, 0.0]), ([a, 320.0 + b, -50.0], [0.0, 0.0, 1.0]), ([-80.0, 320.0 + b, a * 0.6], [1.0, 0.0, 0.0])] {
+                            cloud.push(Point3D::new(from_world.transform_point3(Vec3::from(p)).to_array()).with_normal(from_world.transform_vector3(Vec3::from(n)).to_array()));
+                        }
+                    }
+                }
+            }
+            self.seen.store(cloud.len(), Ordering::Relaxed);
+            Some(FrameGeometry { cloud, depth: None, depth_cropped: false })
+        }
+    }
+
+    /// Frames 1..=12 of which the dots are lit from the fifth; how many lit ones got a pose.
+    fn lit_frames_placed(again: bool, outer_started: bool) -> usize {
+        let dots = DotsPose::new(200.0, 600.0, false);
+        let mut dots = if again { dots.starting_again() } else { dots };
+        dots.inner.depth = Box::new(LateProjector { lit: 5, seen: dots.seen.clone() });
+        dots.set_outer_started(outer_started);
+        let empty = FrameGeometry { cloud: PointCloud::new(), depth: None, depth_cropped: false };
+        (1..=12).filter(|&i| dots.estimate(&SensorFrame::new(i, i * 50), &empty, &Transform::default()).is_some() && i >= 5).count()
+    }
+
+    /// The owner's desk scan (2026-12-27): the frames before the projector was lit gave enough noise
+    /// to start the model, and every lit frame was lost.
+    #[test]
+    fn a_model_started_before_the_projector_was_lit_is_given_up() {
+        assert_eq!(lit_frames_placed(false, false), 0, "the test scene must show the loss");
+        assert_eq!(lit_frames_placed(true, false), 8);
+        assert_eq!(lit_frames_placed(true, true), 0, "the pass has points in the old world: it stays");
     }
 
     /// Cross Lines + Color: the dot pose is the red (dot pair) camera's, the lines are in the blue

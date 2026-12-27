@@ -315,7 +315,8 @@ impl ScanCraftApp {
     pub fn track_again_fixed_range(&self) -> Option<(f32, f32)> {
         let card = self.track_again.as_ref()?;
         let p = self.passes.iter().find(|p| p.id == card.pass)?;
-        super::scan_window::fixed_range_of(p.meta.scan_config.light, card.options.tracking)
+        let config = card.options.config(&p.meta.scan_config);
+        super::scan_window::fixed_range_of(config.light, config.tracking, config.turntable_mode)
     }
 
     /// The card goes when its pass is gone.

@@ -5,16 +5,19 @@
 //!    agreement term, over the disparity range of the working distance. The speckle resolves the
 //!    fringe period ambiguity (~14 px on the POP 4); the phase term sharpens the winner.
 //! 2. **Fine**: sub-pixel disparity where the right image's wrapped phase equals the left
-//!    pixel's phase, within ±1.5 px of the coarse winner.
+//!    pixel's phase, within ±1.5 px of the coarse winner. The fringes are taken before the speckle
+//!    pair, so a moving scanner shifts the two against each other: [`movement`].
 //! 3. **Filter**: uniqueness, then agreement with the 5x5 median of the disparity map.
 //!
 //! [`match_pair`] (speckle only) is the generic "rectified pair + rig -> depth" boundary; it is
 //! meant to be replaced by the shared matcher (`scancraft-stereo`) once that lands. The phase
 //! refinement in [`hybrid_depth`] only needs a coarse disparity within ±1.5 px.
 
+pub mod movement;
 pub mod phase;
 pub mod stereo;
 
+use movement::Movement;
 use phase::{find_equal_phase, PhaseMap};
 use scancraft_core::{DepthMap, FringeImages, RgbImage, StereoRig};
 use stereo::{score_at, sweep, Normalized, PhaseTerms, SweepInput};
@@ -58,6 +61,9 @@ pub struct HybridParams {
     pub fast_coarse: bool,
     /// Pixels the fringe phase does not place ([`hybrid_depth_filled`] with `fast_coarse` only).
     pub dot_fill: DotFill,
+    /// Look for the phase where the scanner's movement has taken it ([`movement`];
+    /// [`hybrid_depth_moving`] with `fast_coarse` only).
+    pub follow_movement: bool,
 }
 
 impl Default for HybridParams {
@@ -74,6 +80,7 @@ impl Default for HybridParams {
             median_tolerance_px: 1.0,
             fast_coarse: true,
             dot_fill: DotFill::Off,
+            follow_movement: false,
         }
     }
 }
@@ -92,12 +99,22 @@ pub fn hybrid_depth(left: &RgbImage, right: &RgbImage, fringes: Option<&FringeIm
 /// The two are apart because the fill is surface, not a reference: it is several times noisier,
 /// and it adds mostly what is dark and flat (a desk), on which a frame can be laid anywhere.
 pub fn hybrid_depth_filled(left: &RgbImage, right: &RgbImage, fringes: Option<&FringeImages>, rig: &StereoRig, params: &HybridParams) -> (DepthMap, Option<DepthMap>) {
+    let (placed, filled, _) = hybrid_depth_moving(left, right, fringes, rig, params);
+    (placed, filled)
+}
+
+/// [`hybrid_depth_filled`] and, with [`HybridParams::follow_movement`], how far the movement took the
+/// fringes from the speckle. Whoever sees the pictures in order hands both maps to
+/// [`Movement::drop_doubtful`].
+///
+/// Both maps then show the scene at the time of the fringes.
+pub fn hybrid_depth_moving(left: &RgbImage, right: &RgbImage, fringes: Option<&FringeImages>, rig: &StereoRig, params: &HybridParams) -> (DepthMap, Option<DepthMap>, Option<Movement>) {
     if !params.fast_coarse {
-        return (hybrid_depth(left, right, fringes, rig, params), None);
+        return (hybrid_depth(left, right, fringes, rig, params), None, None);
     }
-    let (placed, filled) = fast_disparity(left, right, fringes, rig, params);
+    let (placed, filled, movement) = fast_disparity(left, right, fringes, rig, params);
     let depth = |d: &[f32]| disparity_to_depth(d, left.width, left.height, rig, params);
-    (depth(&placed), filled.map(|d| depth(&d)))
+    (depth(&placed), filled.map(|d| depth(&d)), movement)
 }
 
 /// Speckle-only stereo: rectified pair + rig -> depth. The swap point for `scancraft-stereo`.
@@ -108,7 +125,7 @@ pub fn match_pair(left: &RgbImage, right: &RgbImage, rig: &StereoRig, params: &H
 /// Sub-pixel disparity `x_left - x_right` per left pixel, NaN where invalid.
 pub fn hybrid_disparity(left: &RgbImage, right: &RgbImage, fringes: Option<&FringeImages>, rig: &StereoRig, p: &HybridParams) -> Vec<f32> {
     if p.fast_coarse {
-        let p = HybridParams { dot_fill: DotFill::Off, ..p.clone() };
+        let p = HybridParams { dot_fill: DotFill::Off, follow_movement: false, ..p.clone() };
         return fast_disparity(left, right, fringes, rig, &p).0;
     }
     let (w, h) = (left.width as usize, left.height as usize);
@@ -168,7 +185,7 @@ thread_local! {
 /// within 1.5 px of the speckle match (the fringe period is several pixels, so the speckle match
 /// selects the right fringe); pixels without a usable phase are dropped, as in the sweep path.
 /// The second map has them filled in ([`HybridParams::dot_fill`]).
-fn fast_disparity(left: &RgbImage, right: &RgbImage, fringes: Option<&FringeImages>, rig: &StereoRig, p: &HybridParams) -> (Vec<f32>, Option<Vec<f32>>) {
+fn fast_disparity(left: &RgbImage, right: &RgbImage, fringes: Option<&FringeImages>, rig: &StereoRig, p: &HybridParams) -> (Vec<f32>, Option<Vec<f32>>, Option<Movement>) {
     let _prof = scancraft_core::prof::span("hybrid.fast");
     let (w, h) = (left.width as usize, left.height as usize);
     let d_min = rig.disparity_from_depth(p.max_mm).floor() as i32 - 1;
@@ -187,8 +204,10 @@ fn fast_disparity(left: &RgbImage, right: &RgbImage, fringes: Option<&FringeImag
     let phases = phases.filter(|(pl, _)| pl.width == w && pl.height == h);
     drop(phase);
     let Some((pl, pr)) = &phases else {
-        return (median_filter_check(&prior.data, w, h, p.median_tolerance_px), None);
+        return (median_filter_check(&prior.data, w, h, p.median_tolerance_px), None, None);
     };
+    let movement = p.follow_movement.then(|| Movement::measure(&prior.data, pl, pr, p.min_modulation));
+    let shift = |x: usize, y: usize| movement.as_ref().map_or(0.0, |m| m.at(x, y));
     let mut disparity = vec![f32::NAN; w * h];
     use rayon::prelude::*;
     disparity.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
@@ -201,9 +220,9 @@ fn fast_disparity(left: &RgbImage, right: &RgbImage, fringes: Option<&FringeImag
             if pl.modulation[i] < p.min_modulation {
                 continue;
             }
-            let guess = x as f32 - d;
+            let guess = x as f32 - (d + shift(x, y));
             if let Some(xr) = find_equal_phase(pr, y, pl.phase[i], guess, (guess - 2.0).floor() as isize, (guess + 2.0).ceil() as isize, p.min_modulation)
-                .filter(|xr| (xr - guess).abs() <= 1.5)
+                .filter(|xr| (xr - guess).abs() <= movement::PHASE_REACH_PX)
             {
                 *out = x as f32 - xr;
             }
@@ -211,12 +230,12 @@ fn fast_disparity(left: &RgbImage, right: &RgbImage, fringes: Option<&FringeImag
     });
     let placed = median_filter_check(&disparity, w, h, p.median_tolerance_px);
     let filled = (p.dot_fill == DotFill::WeakFringes).then(|| {
-        disparity.par_iter_mut().zip(&prior.data).zip(&pl.modulation).with_min_len(8192)
-            .filter(|(_, m)| **m < p.min_modulation)
-            .for_each(|((out, d), _)| *out = *d);
+        disparity.par_iter_mut().zip(&prior.data).zip(&pl.modulation).enumerate().with_min_len(8192)
+            .filter(|(_, (_, m))| **m < p.min_modulation)
+            .for_each(|(i, ((out, d), _))| *out = *d + shift(i % w, i / w));
         fit_dots(&median_filter_check(&disparity, w, h, p.median_tolerance_px), &placed, w, h)
     });
-    (placed, filled)
+    (placed, filled, movement)
 }
 
 /// Half width (pixels) of the window a pixel placed by the dots is fitted in: at the working
@@ -292,27 +311,54 @@ fn parabola(input: &SweepInput, x: usize, y: usize, d: i32) -> Option<f32> {
     (denom < 0.0).then(|| d as f32 + (0.5 * (a - c) / denom).clamp(-0.5, 0.5))
 }
 
+// Disparities are finite or missing (NaN). Among n valid values the upper
+// median (index n/2) is in tolerance iff at most n/2 are below the band and
+// fewer than n - n/2 are above. Subtract first as in the original test.
+// Rounding the band endpoints instead can change a decision.
+#[inline]
+fn median_block<const N: usize>(d: &[f32], w: usize, x: usize, y: usize, tol: f32, out: &mut [f32]) {
+    let centres = &d[y * w + x..y * w + x + N];
+    if centres.iter().all(|v| v.is_nan()) { return; }
+    let mut valid = [0u32; N];
+    let mut below = [0u32; N];
+    let mut above = [0u32; N];
+    for yy in y - 2..=y + 2 {
+        let strip = &d[yy * w + x - 2..yy * w + x + N + 2];
+        for dx in 0..5 {
+            for i in 0..N {
+                let v = strip[dx + i];
+                let delta = centres[i] - v;
+                valid[i] += (!v.is_nan()) as u32;
+                below[i] += (delta > tol) as u32;
+                above[i] += (delta < -tol) as u32;
+            }
+        }
+    }
+    for i in 0..N {
+        let n = valid[i];
+        if !centres[i].is_nan() && n >= 9 && below[i] <= n / 2 && above[i] < n - n / 2 {
+            out[i] = centres[i];
+        }
+    }
+}
+
 /// Keeps pixels within `tol` of the median of their valid 5x5 neighbourhood (at least 8 valid
 /// neighbours): removes isolated mismatches and flying pixels.
 fn median_filter_check(d: &[f32], w: usize, h: usize, tol: f32) -> Vec<f32> {
     use rayon::prelude::*;
     let _prof = scancraft_core::prof::span("hybrid.median");
     let mut out = vec![f32::NAN; d.len()];
-    if w < 5 || h < 5 { return out; }
+    if w < 5 || h < 5 || tol.is_nan() || tol < 0.0 { return out; }
     out.par_chunks_mut(w).with_min_len(16).enumerate().for_each(|(y, row)| {
         if y < 2 || y >= h - 2 { return; }
-        let mut window = Vec::with_capacity(25);
-        for x in 2..w - 2 {
-            let v = d[y * w + x];
-            if v.is_nan() { continue; }
-            window.clear();
-            for yy in y - 2..=y + 2 {
-                window.extend(d[yy * w + x - 2..=yy * w + x + 2].iter().copied().filter(|v| !v.is_nan()));
-            }
-            if window.len() < 9 { continue; }
-            let mid = window.len() / 2;
-            let median = *window.select_nth_unstable_by(mid, |a, b| a.total_cmp(b)).1;
-            if (v - median).abs() <= tol { row[x] = v; }
+        let mut x = 2;
+        while x + 8 <= w - 2 {
+            median_block::<8>(d, w, x, y, tol, &mut row[x..x + 8]);
+            x += 8;
+        }
+        while x < w - 2 {
+            median_block::<1>(d, w, x, y, tol, &mut row[x..x + 1]);
+            x += 1;
         }
     });
     out
@@ -356,7 +402,9 @@ fn median_rows_match_scalar_with_holes_and_ties() {
                     match seed % 9 { 0 | 1 => f32::NAN, n => n as f32 * 0.125 }
                 }).collect();
                 let bits = |v: Vec<f32>| v.into_iter().map(f32::to_bits).collect::<Vec<_>>();
-                assert_eq!(bits(median_reference(&data, w, h, 0.25)), bits(median_filter_check(&data, w, h, 0.25)));
+                for tol in [0., 0.25, 0.25 - f32::EPSILON, 0.3, f32::INFINITY, f32::NAN, -1.] {
+                    assert_eq!(bits(median_reference(&data, w, h, tol)), bits(median_filter_check(&data, w, h, tol)));
+                }
             }
         });
     }
@@ -493,6 +541,113 @@ mod tests {
         let rms = (err2 / n as f64).sqrt();
         assert!(n > 2700, "coverage {n}");
         assert!(rms < 0.3, "rms {rms} mm over {n} px");
+    }
+
+    /// A wall that was `fringes_mm` away when the fringes were taken and is `dots_mm` away for the
+    /// speckle pair, looked at with [`HybridParams::follow_movement`] or without.
+    fn moving_wall(fringes_mm: f32, dots_mm: f32, follow_movement: bool) -> (DepthMap, Option<DepthMap>, Option<Movement>) {
+        let rig = StereoRig { height: 160, ..rig() };
+        let (l, r, _) = render(&rig, |_| dots_mm);
+        let (_, _, f) = render(&rig, |_| fringes_mm);
+        hybrid_depth_moving(&l, &r, Some(&f), &rig, &HybridParams { follow_movement, dot_fill: DotFill::WeakFringes, ..HybridParams::default() })
+    }
+
+    #[test]
+    fn a_moving_scanner_keeps_its_depth_and_shows_the_time_of_the_fringes() {
+        let median = |d: &DepthMap| {
+            let mut z: Vec<f32> = (8..152).flat_map(|y| (160..300).filter_map(move |x| d.get_depth_mm(x, y))).collect();
+            z.sort_by(f32::total_cmp);
+            (z.len(), z.get(z.len() / 2).copied().unwrap_or(f32::NAN))
+        };
+        let (still, ..) = moving_wall(300.0, 300.0, true);
+        let (n, _) = median(&still);
+        assert_eq!(still.data, moving_wall(300.0, 300.0, false).0.data, "a still scanner gets the same depth");
+        // 1 mm nearer or farther is about 1 px here, the fringe period about 10 px.
+        for dots_mm in [297.0, 303.5] {
+            let (lost, ..) = moving_wall(300.0, dots_mm, false);
+            assert!(median(&lost).0 < n / 20, "{dots_mm}: {} of {n} px without the rule", median(&lost).0);
+            let (found, filled, movement) = moving_wall(300.0, dots_mm, true);
+            for depth in [&found, filled.as_ref().unwrap()] {
+                let (count, z) = median(depth);
+                assert!(count > n * 9 / 10 && (z - 300.0).abs() < 0.1, "{dots_mm}: {count} of {n} px at {z} mm");
+            }
+            let rig = rig();
+            let expected = rig.disparity_from_depth(300.0) - rig.disparity_from_depth(dots_mm);
+            let shift = movement.unwrap().shift_px().unwrap();
+            assert!((shift - expected).abs() < 0.6, "{dots_mm}: {shift} px, expected {expected}");
+        }
+    }
+
+    /// How many of the pixels of `depth` in columns `from..to` stay after [`Movement::drop_doubtful`], and their
+    /// median depth.
+    fn kept(now: &(DepthMap, Option<DepthMap>, Option<Movement>), before: Option<(&Movement, u64)>, from: u32, to: u32) -> (f32, f32) {
+        let mut depth = now.0.clone();
+        now.2.as_ref().unwrap().drop_doubtful(before, &mut [&mut depth]);
+        let count = |d: &DepthMap| -> Vec<f32> { (8..d.height - 8).flat_map(|y| (from..to).map(move |x| (x, y))).filter_map(|(x, y)| d.get_depth_mm(x, y)).collect() };
+        let mut z = count(&depth);
+        z.sort_by(f32::total_cmp);
+        (z.len() as f32 / count(&now.0).len().max(1) as f32, z.get(z.len() / 2).copied().unwrap_or(f32::NAN))
+    }
+
+    #[test]
+    fn a_shift_of_a_whole_fringe_period_is_told_by_the_picture_before() {
+        // The scanner comes nearer by `step` mm from picture to picture, 47 ms apart; the fringes
+        // are GAP_MS older than their speckle pair.
+        let picture = |z: f32, step: f32| moving_wall(z + step * movement::GAP_MS / 47.0, z, true);
+        for step in [0.0, 1.5, 5.0, 9.0, -9.0, 14.0] {
+            let (before, now) = (picture(300.0 + step, step).2.unwrap(), picture(300.0, step));
+            // Beyond half a period the picture alone reads the wrong turn, and at a whole one no shift at all.
+            let expected = -step * movement::GAP_MS / 47.0;
+            let read = now.2.as_ref().unwrap().shift_px().unwrap();
+            let right = (read - expected).abs() < 2.0;
+            assert_eq!(right, step.abs() < 8.0, "{step} mm: {read} px");
+            let (share, z) = kept(&now, Some((&before, 47)), 160, 300);
+            assert_eq!(share, if right { 1.0 } else { 0.0 }, "{step} mm");
+            assert!(!right || (z - 300.0 + expected).abs() < 0.2, "{step} mm: {z} mm");
+            // With nothing to go by (the first picture, or one long after the last), only what the phase
+            // search finds by itself counts.
+            for alone in [None, Some((&before, 400))] {
+                assert_eq!(kept(&now, alone, 160, 300).0, if read.abs() <= 1.5 { 1.0 } else { 0.0 }, "{step} mm, alone");
+            }
+        }
+    }
+
+    #[test]
+    fn an_object_that_moves_before_a_still_wall_is_followed_or_dropped_by_itself() {
+        let rig = StereoRig { width: 640, height: 256, intrinsics: PinholeIntrinsics { cx: 170.0, ..rig().intrinsics }, ..rig() };
+        let w = rig.width as usize;
+        // Columns from 400 on show an object that comes nearer by `step` mm in 47 ms; it is at 300 mm for the dots.
+        let edge = 400;
+        let at = |z: f32| edge - rig.disparity_from_depth(z).round() as i32;
+        let join = |a: &RgbImage, b: &RgbImage, from: i32| {
+            let data = a.data.iter().zip(&b.data).enumerate().map(|(i, (a, b))| if (i % w) as i32 >= from { *b } else { *a }).collect();
+            RgbImage { data, ..a.clone() }
+        };
+        let wall = render(&rig, |_| 330.0);
+        let picture = |z: f32, step: f32| {
+            let was = z + step * movement::GAP_MS / 47.0;
+            let (near, earlier) = (render(&rig, |_| z), render(&rig, |_| was));
+            let (l, r) = (join(&wall.0, &near.0, edge), join(&wall.1, &near.1, at(z)));
+            let f = FringeImages {
+                left: wall.2.left.iter().zip(&earlier.2.left).map(|(a, b)| join(a, b, edge)).collect(),
+                right: wall.2.right.iter().zip(&earlier.2.right).map(|(a, b)| join(a, b, at(was))).collect(),
+            };
+            hybrid_depth_moving(&l, &r, Some(&f), &rig, &HybridParams { follow_movement: true, ..HybridParams::default() })
+        };
+        for (step, followed) in [(4.5, true), (11.0, false)] {
+            let (before, now) = (picture(300.0 + step, step).2.unwrap(), picture(300.0, step));
+            let (share, z) = kept(&now, Some((&before, 47)), 230, 330);
+            assert!(share == 1.0 && (z - 330.0).abs() < 0.1, "the wall: {share} at {z} mm");
+            let (share, z) = kept(&now, Some((&before, 47)), 480, 620);
+            let was = 300.0 + step * movement::GAP_MS / 47.0;
+            if followed {
+                assert!(share == 1.0 && (z - was).abs() < 0.2, "the object: {share} at {z} mm, was at {was}");
+            } else {
+                // Read a whole period off, it would lie somewhere it never was.
+                let (wrong, z) = kept(&now, None, 480, 620);
+                assert!(share == 0.0, "the object: {share} left (alone: {wrong} at {z} mm, was at {was})");
+            }
+        }
     }
 
     #[test]

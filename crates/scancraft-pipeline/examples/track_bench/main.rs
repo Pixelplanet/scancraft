@@ -22,6 +22,7 @@ mod pass_files;
 #[allow(dead_code)]
 mod passes;
 mod study;
+mod hybrid_speed;
 
 use cases::{CapturedMap, Case, Fault, Group, Motion, RunSettings, Scene, SceneFacts, Track};
 use scancraft_core::SensorFrame;
@@ -138,6 +139,10 @@ fn select(args: &Args) -> Result<Vec<Case>, String> {
 }
 
 fn main() {
+    if std::env::args().nth(1).as_deref() == Some("--hybrid-speed") {
+        hybrid_speed::run();
+        return;
+    }
     let parsed = match parse_args() {
         Ok(Some(Args {
             refine: Some(dir),

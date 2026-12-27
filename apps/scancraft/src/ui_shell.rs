@@ -154,7 +154,19 @@ pub fn app_bar(app: &mut ScanCraftApp, root: &mut egui::Ui) {
             Some(c) => pill.on_hover_text(format!("{} · {}\nSerial {}\nFirmware {}", c.info.model, c.info.active_transport.description(), c.info.serial_number, c.info.firmware_version)),
             None => pill.on_hover_text("Open the Connect tab to find a scanner"),
         };
-        project_tabs(app, ui, r, x + 10.0, pill.rect.left() - 12.0);
+        // Settings: a gear at the right end, left of the connection pill; a click opens the
+        // window, the menu on it offers "Settings…" (Ctrl+comma does the same).
+        let gear = Rect::from_center_size(pos2(pill.rect.left() - 26.0, r.center().y), vec2(32.0, 32.0));
+        let gear_resp = kit::app_bar_button(ui, gear, "settings", "Settings (Ctrl+,)", true);
+        if gear_resp.clicked() {
+            app.open_settings(crate::app_settings::SettingsSection::Projects);
+        }
+        gear_resp.context_menu(|ui| {
+            if kit::menu_item(ui, "Settings…", kit::Button::Normal, true, "") {
+                app.open_settings(crate::app_settings::SettingsSection::Projects);
+            }
+        });
+        project_tabs(app, ui, r, x + 10.0, gear.left() - 8.0);
         crate::ui_history::timeline(app, ui.ctx(), history_anchor);
         if pill.clicked() {
             app.stage = Stage::Connect;
@@ -699,7 +711,14 @@ pub(crate) fn tracking_status_line(app: &ScanCraftApp, t: &Tokens) -> (egui::Col
             scancraft_slam::TrackingState::Idle | scancraft_slam::TrackingState::Tracking | scancraft_slam::TrackingState::Slow if s.laser_calibrating && s.laser_faint => {
                 (t.error, crate::ui_viewport::with_calibration_progress("Laser lines too faint to calibrate", Some(s)))
             }
-            scancraft_slam::TrackingState::Tracking | scancraft_slam::TrackingState::Slow if s.laser_calibrating => (t.warning, crate::ui_viewport::with_calibration_progress("Calibrating the laser lines", Some(s))),
+            scancraft_slam::TrackingState::Tracking | scancraft_slam::TrackingState::Slow if s.laser_calibrating => {
+                // Dot-tracked Cross Lines never calibrate on their own (review F1, 2026-12-27).
+                let c = app.hint_config();
+                let dot_tracked = c.light == scancraft_driver::LightSource::CrossLines
+                    && matches!(c.tracking, scancraft_driver::TrackingMode::Color | scancraft_driver::TrackingMode::Feature);
+                let what = if dot_tracked { crate::ui_viewport::NO_STORED_PLANES } else { "Calibrating the laser lines" };
+                (t.warning, crate::ui_viewport::with_calibration_progress(what, Some(s)))
+            }
             scancraft_slam::TrackingState::Idle | scancraft_slam::TrackingState::Slow if s.too_fast_to_fuse => (t.warning, "Tracking (too fast to add points)".to_string()),
             scancraft_slam::TrackingState::Slow => (t.warning, "Tracking (slow down)".to_string()),
             scancraft_slam::TrackingState::Tracking if crate::ui_viewport::room_light_hint(s, &app.hint_config()) => (t.warning, "Tracking (too much room light)".to_string()),

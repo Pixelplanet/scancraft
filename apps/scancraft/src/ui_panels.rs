@@ -1033,9 +1033,14 @@ fn tool_body(app: &mut ScanCraftApp, ui: &mut egui::Ui, tool: Tool) {
     match tool {
         Tool::ConnectIp => {
             kit::row(ui, "Address", |ui| {
-                ui.add(egui::TextEdit::singleline(&mut s.ip).hint_text("192.168.1.20").desired_width(f32::INFINITY));
+                // One value with the Settings window (Settings > Scanning): both read and write
+                // the stored preference.
+                let mut ip = app.prefs.scanner_ip.clone();
+                if ui.add(egui::TextEdit::singleline(&mut ip).hint_text("192.168.1.20").desired_width(f32::INFINITY)).changed() {
+                    app.set_scanner_ip(&ip);
+                }
             });
-            kit::note(ui, "The scanner joins the network from its own Wi-Fi settings; its address is shown by your router.");
+            kit::note(ui, "The scanner joins the network from its own Wi-Fi settings; its address is shown by your router. The address is kept for the next start (Settings > Scanning).");
         }
         Tool::PlaneCut => plane_cut_form(app, ui),
         Tool::Outliers => {
@@ -1434,7 +1439,7 @@ fn save_project_form(app: &mut ScanCraftApp, ui: &mut egui::Ui) -> bool {
         });
     });
     ui.add_space(t.space_4);
-    kit::note(ui, "Writes one .scancraftz file with the ticked contents (hover an item: what it is needed for). These choices are kept and move to Settings later.");
+    kit::note(ui, "Writes one .scancraftz file with the ticked contents (hover an item: what it is needed for). These choices are kept and are also in Settings.");
     save_now
 }
 
@@ -2893,7 +2898,7 @@ pub fn camera_controls_with(app: &mut ScanCraftApp, ui: &mut egui::Ui, lock_line
                 kit::slider_row(ui, "Far", &mut far, 100.0..=1500.0, 0, "mm").on_disabled_hover_text(why.as_str());
             });
         } else {
-        // Cross Lines + Color: the lines have their fixed range, the window is the dots'.
+        // Cross Lines + Color / Feature on a turntable: the lines have their fixed range, the window is the dots'.
         let dots = laser_light.then(|| app.dots_window_reason());
         ui.add_enabled_ui(!live, |ui| {
             let s = &mut app.settings;

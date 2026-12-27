@@ -23,6 +23,7 @@ mod clean_eval;
 mod capture;
 mod app;
 mod app_clean;
+mod app_settings;
 mod cli;
 mod dev;
 mod distance_histogram;
@@ -66,6 +67,7 @@ mod ui_history;
 mod ui_marker_maps;
 mod ui_orient;
 mod ui_panels;
+mod ui_settings;
 mod ui_setup;
 mod ui_shell;
 mod ui_track_again;
@@ -200,6 +202,14 @@ fn native_options(backends: wgpu::Backends) -> eframe::NativeOptions {
     }
     let mut setup = egui_wgpu::WgpuSetupCreateNew::without_display_handle();
     setup.instance_descriptor.backends = backends;
+    // As large a buffer as the graphics card takes, for meshes (points are split over several):
+    // the default stops at 256 MB.
+    let base = Arc::clone(&setup.device_descriptor);
+    setup.device_descriptor = Arc::new(move |adapter| {
+        let mut wanted = base(adapter);
+        wanted.required_limits.max_buffer_size = wanted.required_limits.max_buffer_size.max(adapter.limits().max_buffer_size);
+        wanted
+    });
     let mut options = eframe::NativeOptions { viewport, depth_buffer: 32, ..Default::default() };
     options.wgpu_options.wgpu_setup = egui_wgpu::WgpuSetup::CreateNew(setup);
     options
@@ -485,9 +495,21 @@ impl ScanCraft {
 
     fn shortcuts(&mut self, ctx: &egui::Context) {
         let app = &mut self.app;
+        // Ctrl+comma opens and closes the Settings window, also while one of its fields has the
+        // keyboard (the guard below would otherwise swallow it).
+        if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Comma)) {
+            if app.settings_window.open {
+                app.close_settings();
+            } else {
+                app.open_settings(crate::app_settings::SettingsSection::Projects);
+            }
+            return;
+        }
         // The Save card and the questions take Esc themselves; nothing else happens behind them
         // (Space started or stopped a capture there, one Esc closed the card and its question).
-        if app.name_field_has_keys() || ctx.egui_wants_keyboard_input() || app.asks_first() {
+        // The Settings window is a modal too: no app shortcut fires behind it (Esc is the
+        // modal's own).
+        if app.name_field_has_keys() || ctx.egui_wants_keyboard_input() || app.asks_first() || app.settings_window.open {
             return;
         }
         if !app.setup_open && ctx.input(|i| i.key_pressed(egui::Key::F2)) {
@@ -571,6 +593,9 @@ impl eframe::App for ScanCraft {
     }
 
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if scancraft_render::take_graphics_error().is_some() {
+            self.app.say(app::Tone::Error, "The graphics card could not draw this scene, so it is hidden · nothing is lost: save the project (details are in the log)");
+        }
         // The title bar follows the active project's given name (save-dialog step 2: everything
         // that shows the project's name follows it). Sent only when it changed.
         let title = self.app.desired_window_title();
@@ -721,6 +746,7 @@ impl eframe::App for ScanCraft {
         ui_panels::save_project_modal(&mut self.app, &ctx);
         ui_panels::rename_pass_modal(&mut self.app, &ctx);
         ui_setup::scan_setup_modal(&mut self.app, &ctx);
+        crate::ui_settings::settings_window(&mut self.app, &ctx);
         // Save All on quit has saved everything: close, once a capture (if any) has ended through
         // its normal stop.
         if std::mem::take(&mut self.app.close_window) {
@@ -902,8 +928,18 @@ fn main() -> eframe::Result<()> {
             app.repaint = Some(cc.egui_ctx.clone());
             app.search_on_start(&cli.start);
             let prefs_path = storage::Prefs::default_path();
-            app.prefs = storage::Prefs::load(&prefs_path);
+            let (prefs, report) = storage::Prefs::load_full(&prefs_path);
+            app.prefs = prefs;
             app.prefs_path = Some(prefs_path);
+            app.apply_prefs_loaded(report);
+            // `--connect <ip>`: a valid address is kept as the one used first, and the connection
+            // starts now that the stored settings are loaded; an invalid one is not stored.
+            if let app::StartConnection::Ip(ip) = &cli.start {
+                app.connect_ip_arg(ip);
+            }
+            if let Some(note) = app.prefs_note.clone() {
+                app.say(app::Tone::Warning, note);
+            }
             // Bundles a crash left open: one question (not in scripted runs).
             if script.is_none() {
                 app.check_leftovers();
@@ -1715,6 +1751,30 @@ impl Window {
         assert_eq!(space(&mut w), "", "nor behind a question");
         w.main.app.close_prompt = None;
         assert_eq!(space(&mut w), "Connect a scanner first");
+    }
+
+    /// Ctrl+comma opens and closes the Settings window, and no app shortcut acts behind it.
+    #[test]
+    fn ctrl_comma_toggles_the_settings_window_and_blocks_other_shortcuts() {
+        let mut w = Window::idle("settings-shortcuts");
+        let ctx = egui::Context::default();
+        // egui takes the modifiers from ModifiersChanged events, not from the key events.
+        let modifiers = |command: bool| egui::Event::ModifiersChanged(egui::Modifiers { command, ..Default::default() });
+        let key = |key: egui::Key| egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() };
+        let run = |w: &mut Window, events: Vec<egui::Event>| {
+            let _ = test_frame::run_ui(&ctx, egui::RawInput { events, ..Default::default() }, |ui| {
+                w.main.shortcuts(&ui.ctx().clone())
+            });
+        };
+        run(&mut w, vec![modifiers(true), key(egui::Key::Comma)]);
+        assert!(w.main.app.settings_window.open, "Ctrl+comma opened the Settings window");
+        w.main.app.status.clear();
+        run(&mut w, vec![modifiers(false), key(egui::Key::Space)]);
+        assert_eq!(w.main.app.status, "", "Space does not act behind the Settings window");
+        run(&mut w, vec![modifiers(true), key(egui::Key::Comma)]);
+        assert!(!w.main.app.settings_window.open, "Ctrl+comma closed it again");
+        run(&mut w, vec![modifiers(false), key(egui::Key::Space)]);
+        assert_eq!(w.main.app.status, "Connect a scanner first", "Space acts again after the close");
     }
 
     /// Review finding 1 (2026-12-25): a waiting Track Again result holds the window's close and a

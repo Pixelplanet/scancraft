@@ -62,8 +62,11 @@ pub fn pop4_modes() -> ModeSupport {
         }
     }
     // Cross Lines + Color runs on the combined lines + dots stream (format 7), as in Revo Scan.
+    // Cross Lines + Feature runs on the same stream and tracks on the geometry of the dots
+    // alone (no colour camera, no stickers); Revo Scan does not offer it, ScanCraft does.
     for object in [General, Dark, Reflective, Outdoor] {
         combinations.push((CrossLines, Color, object));
+        combinations.push((CrossLines, Feature, object));
     }
 
     let mut modes = ModeSupport {
@@ -134,8 +137,8 @@ pub const USB_AWAITING_LIVE_CHECK: &[LightSource] = &[];
 /// - Full-field HD (Y16 640x1024, ~12.5 fps) with every tracking mode it has over Wi-Fi;
 /// - Hybrid HD (Y16 640x2560, ~10.6 fps);
 /// - Cross Lines + Marker / Global Marker (YUY2 1280x1024, the raw IR pair, ~16 fps) and Cross
-///   Lines + Color (Y16 2560x1024, the lines + dots planes, ~14 fps), with the frame time of
-///   [`crate::streams::lines_dots`] for USB;
+///   Lines + Color / Feature (Y16 2560x1024, the lines + dots planes, ~14 fps), with the frame
+///   time of [`crate::streams::lines_dots`] for USB;
 /// - Single Line + Marker / Global Marker.
 ///
 /// The laser modes are live-checked in the app with the shell commands on HID (2026-12-07,
@@ -233,21 +236,23 @@ mod tests {
         }
         assert!(m.can_scan(LightSource::CrossLines, TrackingMode::Marker, ObjectType::General));
         assert!(m.can_scan(LightSource::CrossLines, TrackingMode::Color, ObjectType::General));
+        assert!(m.can_scan(LightSource::CrossLines, TrackingMode::Feature, ObjectType::General));
         // Marker tracking with Full-field HD, General preset only (Revo's table).
         assert!(m.can_scan(LightSource::FullFieldHd, TrackingMode::Marker, ObjectType::General));
         assert!(m.can_scan(LightSource::FullFieldHd, TrackingMode::GlobalMarker, ObjectType::General));
         assert!(!m.can_scan(LightSource::FullFieldHd, TrackingMode::Marker, ObjectType::Dark));
-        // Lasers are never combined with plain geometry tracking on the POP 4.
-        assert!(!m.is_valid_combination(LightSource::CrossLines, TrackingMode::Feature, ObjectType::General));
+        // Single Line has no dot pattern: no plain geometry tracking on it.
+        assert!(!m.is_valid_combination(LightSource::SingleLine, TrackingMode::Feature, ObjectType::General));
         assert!(m.is_valid_combination(LightSource::CrossLines, TrackingMode::Marker, ObjectType::Reflective));
         assert_eq!(m.light(LightSource::ParallelLines), Availability::Unsupported);
         // Shiny / Metallic is a rule of the combination table: it starts with the laser lines
-        // (Marker, Global Marker, Color for Cross Lines) and not with the other scan modes.
+        // (Marker, Global Marker, Color and Feature for Cross Lines) and not with the other scan modes.
         for tracking in [TrackingMode::Marker, TrackingMode::GlobalMarker] {
             assert!(m.can_scan(LightSource::CrossLines, tracking, ObjectType::Reflective));
             assert!(m.can_scan(LightSource::SingleLine, tracking, ObjectType::Reflective));
         }
         assert!(m.can_scan(LightSource::CrossLines, TrackingMode::Color, ObjectType::Reflective));
+        assert!(m.can_scan(LightSource::CrossLines, TrackingMode::Feature, ObjectType::Reflective));
         assert!(!m.can_scan(LightSource::SingleLine, TrackingMode::Color, ObjectType::Reflective));
         for light in [LightSource::FullFieldHd, LightSource::VcselRapid, LightSource::HybridHd] {
             for tracking in TrackingMode::ALL {
@@ -360,6 +365,7 @@ mod tests {
     fn layouts_per_mode() {
         use crate::streams::layout_for;
         assert_eq!(layout_for(LightSource::CrossLines, TrackingMode::Color), Some(FrameLayout::DotsAndLines));
+        assert_eq!(layout_for(LightSource::CrossLines, TrackingMode::Feature), Some(FrameLayout::DotsAndLines));
         assert_eq!(layout_for(LightSource::CrossLines, TrackingMode::Marker), Some(FrameLayout::JpegIrPair));
         assert_eq!(layout_for(LightSource::SingleLine, TrackingMode::GlobalMarker), Some(FrameLayout::JpegIrPair));
         assert_eq!(layout_for(LightSource::FullFieldHd, TrackingMode::GlobalMarker), Some(FrameLayout::DepthIrPair));

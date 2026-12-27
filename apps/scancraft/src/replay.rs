@@ -231,9 +231,9 @@ pub struct PassReplay {
     /// The settings each session was decoded with.
     #[cfg(test)]
     pub decoded_with: Vec<ScanConfig>,
-    /// The settings, the laser line rule and the Hybrid HD dot fill each session was tracked with.
+    /// The settings, the laser line rule and the Hybrid HD rules (dot fill, movement) each session was tracked with.
     #[cfg(test)]
-    pub tracked_with: Vec<(ScanConfig, bool, scancraft_pipeline::hybrid::DotFill)>,
+    pub tracked_with: Vec<(ScanConfig, bool, scancraft_pipeline::hybrid::DotFill, bool)>,
     /// Per-row registration gates and successful second-frame relocations for the audit.
     #[cfg(test)]
     registration_audit: Vec<(usize, bool)>,
@@ -408,12 +408,25 @@ pub(crate) fn session_spans(record: &scancraft_io::capture::CaptureRecord, pass_
     main.into_iter().zip(rgb).collect()
 }
 
+/// Whether a session tracked its Cross Lines dots over their whole range
+/// ([`scancraft_pipeline::PipelineOptions::wide_dots`]); a session from before the rule has no entry
+/// and did not.
+pub(crate) fn session_wide_dots(segment: Option<&scancraft_io::capture::CaptureSegment>) -> bool {
+    segment.and_then(|s| s.settings.get("wide_dots")).and_then(serde_json::Value::as_bool).unwrap_or(false)
+}
+
 /// Whether a recorded session ran the marker detector's line-piece rules: its session settings say
 /// (`marker_line_pieces.enabled`, `scancraft_pipeline::marker_line_pieces_record`); a session
 /// recorded before the rules has no key and replays without them, so its recorded poses are
 /// reproduced. The pipeline then applies `SCANCRAFT_MARKER_LINE_PIECES` over this.
 pub(crate) fn session_line_pieces(segment: Option<&scancraft_io::capture::CaptureSegment>) -> bool {
     segment.is_some_and(|s| scancraft_pipeline::marker_line_pieces_recorded(&s.settings))
+}
+
+/// Whether a recorded Hybrid HD session followed the scanner's movement
+/// (`scancraft_pipeline::PipelineOptions::hybrid_movement`); one from before that did not.
+pub(crate) fn session_hybrid_movement(segment: Option<&scancraft_io::capture::CaptureSegment>) -> bool {
+    segment.and_then(|s| s.settings.get("hybrid_movement")).and_then(serde_json::Value::as_bool).unwrap_or(false)
 }
 
 /// The colour-geometry options a replayed session runs with: its record's
@@ -441,12 +454,25 @@ pub(crate) fn recorded_one_layer(record: &scancraft_io::capture::CaptureRecord) 
 
 /// Where a replayed session's laser planes come from: the ones the live session started with
 /// (kept with the pass's calibration files), else calibrated online like the live run did. Never
-/// the plane cache of the computer replaying, which may hold other planes or none.
-pub(crate) fn laser_choice(segment: Option<&scancraft_io::capture::CaptureSegment>, calibration: &[(String, Vec<u8>)]) -> scancraft_pipeline::LaserPlanesChoice {
+/// the plane cache of the computer replaying, which may hold other planes or none. A dot-tracked
+/// session (Feature / Color on Cross Lines) under today's rules never calibrates on its own: when
+/// its record names no planes it had none and fused no lines, so the replay gives none either
+/// ([`LaserPlanesChoice::NoPlanes`], review F1 2026-12-27).
+pub(crate) fn laser_choice(segment: Option<&scancraft_io::capture::CaptureSegment>, calibration: &[(String, Vec<u8>)], config: &ScanConfig) -> scancraft_pipeline::LaserPlanesChoice {
     let file = segment.and_then(|s| s.laser_planes.get("file")).and_then(|f| f.as_str());
     match file.and_then(|f| calibration.iter().find(|(n, _)| n == f)).and_then(|(_, b)| serde_json::from_slice(b).ok()) {
         Some(planes) => scancraft_pipeline::LaserPlanesChoice::Given(planes),
-        None => scancraft_pipeline::LaserPlanesChoice::Online,
+        None => {
+            let origin = segment.and_then(|s| s.laser_planes.get("origin")).and_then(|o| o.as_str());
+            let dot_tracked = config.light == scancraft_driver::LightSource::CrossLines
+                && matches!(config.tracking, scancraft_driver::TrackingMode::Feature | scancraft_driver::TrackingMode::Color);
+            match origin {
+                // An older record that says the session calibrated online replays that way.
+                Some("online") => scancraft_pipeline::LaserPlanesChoice::Online,
+                _ if dot_tracked => scancraft_pipeline::LaserPlanesChoice::NoPlanes,
+                _ => scancraft_pipeline::LaserPlanesChoice::Online,
+            }
+        }
     }
 }
 
@@ -751,6 +777,9 @@ pub(crate) fn replay_log(
     // Sessions with masks whose live frame numbers cannot be brought together with the recording:
     // no tracking rows and no mask event of that session. Their masks would cut the wrong frames.
     let mut unmappable_mask_sessions: Vec<usize> = Vec::new();
+    // Per session, whether a gate event decided anything but Hold: such a gate names a mask or a
+    // track-only step whose frame the map must place.
+    let mut non_hold_gate: std::collections::HashMap<usize, bool> = std::collections::HashMap::new();
     for ev in &log.live_masks {
         use scancraft_io::live_mask::{decode_mask_rle, LiveMaskEvent};
         let entry = |seg: u32, map: &mut std::collections::HashMap<usize, ReplaySessionMasks>| {
@@ -768,12 +797,10 @@ pub(crate) fn replay_log(
             }
             LiveMaskEvent::Gate { segment, frame_index, decision, mask_seq, erode_px, basis, .. } => {
                 entry(*segment, &mut masks_by_session);
+                *non_hold_gate.entry(*segment as usize).or_insert(false) |= *decision != scancraft_io::live_mask::GateDecision::Hold;
                 let map = frame_maps.entry(*segment as usize).or_insert_with(|| LiveFrameMap::of(log, *segment as usize));
                 // A gate names a live frame number: its device time comes from the map.
                 let Some(ms) = map.device_of(*frame_index) else {
-                    if !unmappable_mask_sessions.contains(&(*segment as usize)) {
-                        unmappable_mask_sessions.push(*segment as usize);
-                    }
                     continue;
                 };
                 if let Some(sm) = masks_by_session.get_mut(&(*segment as usize)) {
@@ -784,11 +811,14 @@ pub(crate) fn replay_log(
             LiveMaskEvent::Prompt { .. } => {}
         }
     }
-    // A session with gates but no way to place them (no tracking rows, no mask event): its masks
-    // would be put on the wrong frames. The run says so and offers only Keep Both.
+    // A session with gates but no way to place them (no tracking rows, no mask event) runs
+    // unmasked and says so, offering only Keep Both — unless every one of its gates is Hold: the
+    // live run held every frame of it, so there is no mask to misplace. Its empty mask record
+    // then defaults every frame to Hold and the frames are skipped as held, not tracked and
+    // fused unmasked (2026-12-27 combined review, finding 2).
     for seg in masks_by_session.keys() {
         let map = frame_maps.entry(*seg).or_insert_with(|| LiveFrameMap::of(log, *seg));
-        if !map.complete() && !unmappable_mask_sessions.contains(seg) {
+        if !map.complete() && non_hold_gate.get(seg).copied().unwrap_or(false) && !unmappable_mask_sessions.contains(seg) {
             unmappable_mask_sessions.push(*seg);
         }
     }
@@ -849,7 +879,7 @@ pub(crate) fn replay_log(
             session_marker_seed(s, previous_map.as_ref(), seeded_pass)
         };
         let mut options = scancraft_pipeline::PipelineOptions {
-            laser: laser_choice(s, &log.calibration),
+            laser: laser_choice(s, &log.calibration, &config),
             laser_metro: metro.clone(),
             global_markers,
             marker_seed,
@@ -865,6 +895,8 @@ pub(crate) fn replay_log(
                 None => session_colour_geometry(s)?,
             },
             hybrid_dots: scancraft_pipeline::hybrid_dots_recorded(s.map_or(&serde_json::Value::Null, |s| &s.settings))?,
+            hybrid_movement: session_hybrid_movement(s),
+            wide_dots: session_wide_dots(s),
             turntable_pass_region: previous_turntable_region.filter(|_| s.is_some_and(|s| s.continued)),
             ..Default::default()
         };
@@ -883,7 +915,7 @@ pub(crate) fn replay_log(
         }
         let mut pipeline = scancraft_pipeline::pipeline_with(&config, min_mm, max_mm, &options)?;
         #[cfg(test)]
-        tracked_with.push((config.clone(), options.marker_line_pieces, options.hybrid_dots));
+        tracked_with.push((config.clone(), options.marker_line_pieces, options.hybrid_dots, options.hybrid_movement));
         // Optional serial-stage benchmark. Preparation still runs on this
         // thread, outside the live worker's processing interval. Report its
         // time separately so this cannot be mistaken for throughput.
@@ -1822,6 +1854,15 @@ mod tests {
     }
 
     #[test]
+    fn a_session_replays_with_the_dot_range_it_ran_with_and_an_old_one_with_the_scans() {
+        let session = |settings: serde_json::Value| scancraft_io::capture::CaptureSegment { settings, ..Default::default() };
+        assert!(session_wide_dots(Some(&session(serde_json::json!({ "wide_dots": true })))));
+        assert!(!session_wide_dots(Some(&session(serde_json::json!({ "wide_dots": false })))));
+        assert!(!session_wide_dots(Some(&session(serde_json::json!({ "min_mm": 200.0 })))));
+        assert!(!session_wide_dots(None));
+    }
+
+    #[test]
     fn a_session_replays_with_the_line_piece_rules_it_ran_with_and_an_old_one_without() {
         use scancraft_driver::{LightSource, ObjectType, ScanConfig, TrackingMode};
         use scancraft_io::capture::CaptureSegment;
@@ -1853,10 +1894,17 @@ mod tests {
         assert!(log.record.calibration.contains(&"laser_planes-0.json".to_string()), "the planes go with the calibration files");
         assert_eq!(log.record.captures[0].laser_planes["origin"], "cache");
         assert!(!log.record.captures[0].laser_planes.to_string().contains("C:/x"), "no local path in the record");
-        assert!(matches!(laser_choice(log.record.captures.first(), &log.calibration), LaserPlanesChoice::Given(p) if p == planes));
-        assert!(matches!(laser_choice(log.record.captures.get(1), &log.calibration), LaserPlanesChoice::Online));
-        // A record without the information (older captures): calibrated online, not the cache.
-        assert!(matches!(laser_choice(None, &[]), LaserPlanesChoice::Online));
+        let marker = ScanConfig { light: scancraft_driver::LightSource::CrossLines, tracking: scancraft_driver::TrackingMode::Marker, ..ScanConfig::default() };
+        let dots = ScanConfig { light: scancraft_driver::LightSource::CrossLines, tracking: scancraft_driver::TrackingMode::Feature, ..ScanConfig::default() };
+        assert!(matches!(laser_choice(log.record.captures.first(), &log.calibration, &dots), LaserPlanesChoice::Given(p) if p == planes));
+        // A record that says the session calibrated online replays that way, whatever the tracking.
+        assert!(matches!(laser_choice(log.record.captures.get(1), &log.calibration, &dots), LaserPlanesChoice::Online));
+        assert!(matches!(laser_choice(log.record.captures.get(1), &log.calibration, &marker), LaserPlanesChoice::Online));
+        // A record without the information (older captures): calibrated online, not the cache —
+        // except a dot-tracked session under today's rules: it names no planes because it had
+        // none and fused no lines, so the replay gives none either.
+        assert!(matches!(laser_choice(None, &[], &marker), LaserPlanesChoice::Online));
+        assert!(matches!(laser_choice(None, &[], &dots), LaserPlanesChoice::NoPlanes));
     }
 
     /// A real POP 4 recording (made with `SCANCRAFT_RECORD_DIR` before capture records existed)

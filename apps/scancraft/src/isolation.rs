@@ -168,13 +168,14 @@ impl ObjectMask {
     }
 
     /// The mask as stored in a project, as one buffer ([`write_to`](Self::write_to) into a Vec).
+    #[cfg(test)]
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut b = Vec::with_capacity(43 + self.object.len().div_ceil(8) + 17 + self.positions.as_deref().map_or(0, |p| p.len() * 6));
         self.write_to(&mut b).expect("writing to a Vec cannot fail");
         b
     }
 
-    /// Reads [`to_bytes`](Self::to_bytes) (version 3, 4 or 5); `None` for anything else (an older or
+    /// Reads [`write_to`](Self::write_to) (version 3, 4 or 5); `None` for anything else (an older or
     /// damaged file is simply computed again).
     pub fn from_bytes(b: &[u8]) -> Option<Self> {
         let u32_at = |s: &[u8], i: usize| s.get(i..i + 4).map(|x| u32::from_le_bytes(x.try_into().unwrap()));

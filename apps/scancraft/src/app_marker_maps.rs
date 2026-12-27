@@ -81,6 +81,12 @@ impl MarkerMaps {
         self.capture.is_some()
     }
 
+    /// Tests: as if a marker map capture were running (the slot a reset must not drop).
+    #[cfg(test)]
+    pub(crate) fn capturing_for_test(&mut self) {
+        self.capture = Some(MarkerSlot::default());
+    }
+
     /// Frames with markers the running marker map capture has kept for the refinement (0 when
     /// none runs).
     pub fn captured_frames(&self) -> usize {

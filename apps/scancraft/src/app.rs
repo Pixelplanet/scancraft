@@ -216,7 +216,6 @@ pub struct Settings {
     /// format once a mesh exists, the project's name) no longer apply.
     pub export_format_chosen: bool,
     pub export_path_chosen: bool,
-    pub ip: String,
     /// The Save card's three values for the active tab (swapped with the parked tabs, see
     /// `app_tabs.rs`): the folder to save in (also the Open dialog's start folder), the name
     /// under which the project folder or bundle file is created inside it, and the form
@@ -276,7 +275,6 @@ impl Default for Settings {
             export_format: ExportFormat::PlyCloud,
             export_format_chosen: false,
             export_path_chosen: false,
-            ip: String::new(),
             save_folder: crate::storage::documents_dir().display().to_string(),
             save_name: String::new(),
             save_bundle: false,
@@ -888,10 +886,20 @@ pub struct ScanCraftApp {
     /// Projects to open (picked in the Open dialog, handed over by a second start, or recovered)
     /// while the app was busy: opened one after another once it is free.
     pending_open: std::collections::VecDeque<crate::storage::OpenRequest>,
-    /// Project-file preferences (working-folder root, bundle contents) and where they are kept
-    /// (`None`: not kept, as in tests).
+    /// Project-file preferences (working-folder root, bundle contents, the Settings window's
+    /// values) and where they are kept (`None`: not kept, as in tests).
     pub prefs: crate::storage::Prefs,
     pub prefs_path: Option<std::path::PathBuf>,
+    /// The preferences as last loaded from disk or written: the baseline the merging save
+    /// compares against, so a second running instance never loses this one's change.
+    pub prefs_baseline: crate::storage::Prefs,
+    /// One message about the settings file at start (a damaged file set aside); shown once.
+    pub prefs_note: Option<String>,
+    /// The marker map library folder when none is set in the preferences (captured once at
+    /// construction, so tests and the window see a stable value).
+    pub default_marker_map_dir: std::path::PathBuf,
+    /// The Settings window's state (`app_settings.rs`, drawn by `ui_settings.rs`).
+    pub settings_window: crate::app_settings::SettingsWindowState,
     /// Working folders a crash left behind, waiting for the Open / Discard / Later question.
     pub recovery: Option<Vec<scancraft_io::workdir::Leftover>>,
     /// For an entry of `recovery` (by its folder): the other working folders of the same bundle,
@@ -1045,6 +1053,9 @@ pub struct ScanCraftApp {
     /// start: `continue_pass` is used up once the capture runs, and the card may show another
     /// mode (`settings_mode`). `None` while no capture runs.
     pub(crate) capture_mode: Option<(scancraft_driver::LightSource, scancraft_driver::TrackingMode)>,
+    /// Tests: lets a capture take the simulator's frames one by one (`MockDevice::with_pace`).
+    #[cfg(test)]
+    pub(crate) mock_pace: Option<Arc<std::sync::atomic::AtomicU64>>,
     /// The Camera View's settings as last changed during the last capture (`app_scan_window.rs`).
     camera_in_capture: Option<scan_window::CameraSettings>,
     /// What the last change of the Scan Setup moved ("Object changed to Everyday object: ...").
@@ -1254,6 +1265,8 @@ impl ScanCraftApp {
         let ai_engine = Arc::new(crate::ai_pack::SharedAiEngine::default());
         let ai_status = crate::ai_pack::inspect_pack(Some(&ai_engine));
         let live_ai = Arc::new(crate::worker::LiveAiState::new(Arc::clone(&ai_engine)));
+        // Captured once: the library folder when none is set, stable for the window and tests.
+        let default_marker_map_dir = marker_map_ops::default_dir();
         let mut app = ScanCraftApp {
             rt,
             registry,
@@ -1347,6 +1360,10 @@ impl ScanCraftApp {
             // The settings a new app starts with, before `main` loads the user's (`prefs_path`).
             prefs: Default::default(),
             prefs_path: None,
+            prefs_baseline: Default::default(),
+            prefs_note: None,
+            default_marker_map_dir: default_marker_map_dir.clone(),
+            settings_window: Default::default(),
             recovery: None,
             recovery_more: Default::default(),
             recovery_bundles: Default::default(),
@@ -1426,6 +1443,8 @@ impl ScanCraftApp {
             paused_flag: Arc::new(AtomicBool::new(false)),
             continue_pass: None,
             capture_mode: None,
+            #[cfg(test)]
+            mock_pace: None,
             camera_in_capture: None,
             setup_notice: None,
             setup_open: false,
@@ -1442,7 +1461,7 @@ impl ScanCraftApp {
             last_capture: None,
             hidden_for_capture: None,
             capture_markers: Vec::new(),
-            marker_maps: marker_map_ops::MarkerMaps::open(marker_map_ops::default_dir()),
+            marker_maps: marker_map_ops::MarkerMaps::open(default_marker_map_dir.clone()),
             marker_use: Default::default(),
             highlight: None,
             relocated_at: None,
@@ -1488,8 +1507,9 @@ impl ScanCraftApp {
             StartConnection::Mock => app.connect_mock(),
             StartConnection::Replay(recording, camparam) => app.connect_replay(recording, camparam),
             StartConnection::Ip(ip) => {
-                app.settings.ip = ip;
-                app.connect_ip();
+                // The address is kept (Settings > Scanning); `main` connects once the user's
+                // settings are loaded, so a stored address does not come back over this one.
+                app.prefs.scanner_ip = ip;
             }
         }
         app
@@ -1595,11 +1615,17 @@ impl ScanCraftApp {
         self.session_note = None;
     }
 
-    /// Keeps the project-file preferences for the next start.
+    /// Keeps the project-file preferences for the next start. The save merges with what is on
+    /// disk (a second running instance never loses this one's change, and neither does this one
+    /// lose the other's); a damaged file on disk is set aside first, not overwritten.
     pub fn save_prefs(&mut self) {
         let Some(path) = self.prefs_path.clone() else { return };
-        if let Err(e) = self.prefs.save(&path) {
-            self.say(Tone::Error, format!("Could not keep the settings in {}: {e}", path.display()));
+        match self.prefs.save_merging(&mut self.prefs_baseline, &path) {
+            Ok(Some(aside)) => {
+                self.say(Tone::Warning, format!("The settings file on disk could not be read; it was set aside as {}", aside.display()));
+            }
+            Ok(None) => {}
+            Err(e) => self.say(Tone::Error, format!("Could not keep the settings in {}: {e}", path.display())),
         }
     }
 
@@ -1933,7 +1959,7 @@ impl ScanCraftApp {
     }
 
     pub fn ip_valid(&self) -> bool {
-        self.settings.ip.trim().parse::<std::net::Ipv4Addr>().is_ok()
+        self.prefs.scanner_ip.trim().parse::<std::net::Ipv4Addr>().is_ok()
     }
 
     pub fn connect_ip(&mut self) {
@@ -1941,9 +1967,23 @@ impl ScanCraftApp {
             self.say(Tone::Error, "Enter an IPv4 address, for example 192.168.1.20");
             return;
         }
-        let ip = self.settings.ip.trim().to_string();
+        let ip = self.prefs.scanner_ip.trim().to_string();
         let transport = DeviceTransport::WiFi { ip: ip.clone(), control_port: 80, data_port: 8871, imu_port: 9999 };
         self.connect_transport("revopoint".into(), transport, ip);
+    }
+
+    /// `--connect <ip>` at start: a valid address is kept as the one used first (stored) and the
+    /// connection starts now that the stored settings are loaded. An address that is not a valid
+    /// IPv4 address is NOT kept: the stored address stays as it was, and the reason is said.
+    pub fn connect_ip_arg(&mut self, ip: &str) {
+        let ip = ip.trim().to_string();
+        if ip.parse::<std::net::Ipv4Addr>().is_err() {
+            self.say(Tone::Error, "Enter an IPv4 address, for example 192.168.1.20");
+            return;
+        }
+        self.prefs.scanner_ip = ip;
+        self.connect_ip();
+        self.save_prefs();
     }
 
     pub fn disconnect(&mut self) {
@@ -3058,6 +3098,8 @@ impl ScanCraftApp {
             colour_geometry_version: self.colour_geometry_version_override,
             one_layer: false,
             hybrid_dots: Default::default(),
+            hybrid_movement: true,
+            wide_dots: false,
             colour_ahead: None,
         }
     }
@@ -3331,6 +3373,7 @@ impl ScanCraftApp {
                     // Hybrid HD: surface that only the dots place needs the averaging of a one-layer
                     // pass; an older pass that is continued goes on without it.
                     config.hybrid_dots = scancraft_pipeline::hybrid_dots_default(self.passes.iter().any(|p| p.id == id && p.meta.one_layer_fusion));
+                    config.wide_dots = scancraft_pipeline::wide_dots_default(&scan_config);
                     let session = if self.marker_maps.capturing() { None } else { self.begin_capture_record(id, &scan_config, &config, &start, verb == "Continuing") };
                     self.active_segment = session.as_ref().map(|(_, seg)| *seg);
                     // The recording describes itself from the start (calibration, stream layout,
@@ -4674,6 +4717,11 @@ impl ScanCraftApp {
             }
         }
         self.end_hand();
+        // A format chosen for one export ends with its card: the next Export view (the dock, the
+        // next card) follows the default format again instead of keeping the last choice.
+        if matches!(self.tool, Some(Tool::Export(_))) {
+            self.settings.export_format_chosen = false;
+        }
         self.tool = None;
         self.picking = None;
         self.object_picking = None;
@@ -4702,9 +4750,12 @@ impl ScanCraftApp {
         format!("{}{}.{}", if stem.is_empty() { "scan" } else { stem }, if format.needs_mesh() { "" } else { " points" }, format.extension())
     }
 
-    /// Where a relative export file name goes: the saved project's folder (next to a bundle),
-    /// else `Documents/ScanCraft`.
+    /// Where a relative export file name goes: the default folder set in Settings, else the saved
+    /// project's folder (next to a bundle), else `Documents/ScanCraft`.
     pub fn export_dir(&self) -> std::path::PathBuf {
+        if let Some(dir) = self.prefs.export_folder.clone().filter(|p| !p.as_os_str().is_empty()) {
+            return dir;
+        }
         match &self.project.path {
             Some(p) if p.is_dir() => p.clone(),
             Some(p) => p.parent().map(std::path::Path::to_path_buf).unwrap_or_else(crate::storage::documents_dir),
@@ -4719,20 +4770,31 @@ impl ScanCraftApp {
         if path.is_absolute() { path.to_path_buf() } else { self.export_dir().join(path) }
     }
 
-    /// Defaults of the Export card while the user has not chosen: once a mesh exists the format
-    /// is a mesh format (STL, for printing), and the file is named after the project.
+    /// Defaults of the Export card while the user has not chosen: the default format set in
+    /// Settings when there is one (a single export never replaces it), else once a mesh exists
+    /// the format is a mesh format (STL, for printing), and the file is named after the project.
     pub fn refresh_export_defaults(&mut self) {
-        if !self.settings.export_format_chosen && !self.settings.export_format.needs_mesh() && self.mesh.is_some() {
-            self.set_export_format(ExportFormat::StlMesh);
-            if self.tool.is_some_and(|t| matches!(t, Tool::Export(_))) {
-                self.tool = Some(Tool::Export(ExportFormat::StlMesh));
+        let stored = if self.settings.export_format_chosen { None } else { self.export_format_default() };
+        if let Some(format) = stored {
+            if self.settings.export_format != format {
+                self.set_export_format(format);
+                if self.tool.is_some_and(|t| matches!(t, Tool::Export(_))) {
+                    self.tool = Some(Tool::Export(format));
+                }
             }
-        }
-        if !self.settings.export_format_chosen && self.settings.export_format.needs_mesh() && self.mesh.is_none() {
-            // The automatic switch to a mesh format is undone when the mesh is gone.
-            self.set_export_format(ExportFormat::PlyCloud);
-            if self.tool.is_some_and(|t| matches!(t, Tool::Export(_))) {
-                self.tool = Some(Tool::Export(ExportFormat::PlyCloud));
+        } else {
+            if !self.settings.export_format_chosen && !self.settings.export_format.needs_mesh() && self.mesh.is_some() {
+                self.set_export_format(ExportFormat::StlMesh);
+                if self.tool.is_some_and(|t| matches!(t, Tool::Export(_))) {
+                    self.tool = Some(Tool::Export(ExportFormat::StlMesh));
+                }
+            }
+            if !self.settings.export_format_chosen && self.settings.export_format.needs_mesh() && self.mesh.is_none() {
+                // The automatic switch to a mesh format is undone when the mesh is gone.
+                self.set_export_format(ExportFormat::PlyCloud);
+                if self.tool.is_some_and(|t| matches!(t, Tool::Export(_))) {
+                    self.tool = Some(Tool::Export(ExportFormat::PlyCloud));
+                }
             }
         }
         if !self.settings.export_path_chosen {
@@ -5736,8 +5798,13 @@ impl ScanCraftApp {
         let hint = match purpose {
             P::ImportScans => self.settings.import_path.clone(),
             P::AddProjects | P::AddProjectFolders => self.settings.add_project_path.clone(),
-            P::OpenProject | P::OpenProjectFolder | P::SaveFolder => self.settings.save_folder.clone(),
+            P::OpenProject | P::OpenProjectFolder => self.open_dialog_folder(),
+            P::SaveFolder => self.settings.save_folder.clone(),
             P::WorkRoot => self.prefs.work_root().display().to_string(),
+            P::SettingsUnpackFolder => self.folder_effective(crate::app_settings::FolderSetting::UnpackFolder).display().to_string(),
+            P::SettingsProjectFolder => self.folder_effective(crate::app_settings::FolderSetting::ProjectFolder).display().to_string(),
+            P::SettingsMarkerMapFolder => self.folder_effective(crate::app_settings::FolderSetting::MarkerMapFolder).display().to_string(),
+            P::SettingsExportFolder => self.folder_effective(crate::app_settings::FolderSetting::ExportFolder).display().to_string(),
             P::AiPackFolder => crate::ai_pack::effective_models_dir().parent().map(|d| d.display().to_string()).unwrap_or_default(),
             // Revo Scan keeps its projects (each with a marker_framework.mkf) under %APPDATA%.
             P::ImportMarkers => std::env::var_os("APPDATA")
@@ -5788,6 +5855,10 @@ impl ScanCraftApp {
                 }
             }
             P::SaveFolder => self.settings.save_folder = first.display().to_string(),
+            P::SettingsProjectFolder => self.apply_folder_path(crate::app_settings::FolderSetting::ProjectFolder, &first.display().to_string()),
+            P::SettingsUnpackFolder => self.apply_folder_path(crate::app_settings::FolderSetting::UnpackFolder, &first.display().to_string()),
+            P::SettingsMarkerMapFolder => self.apply_folder_path(crate::app_settings::FolderSetting::MarkerMapFolder, &first.display().to_string()),
+            P::SettingsExportFolder => self.apply_folder_path(crate::app_settings::FolderSetting::ExportFolder, &first.display().to_string()),
             P::WorkRoot => {
                 // Open bundles keep their working folders under the old root, which crash
                 // recovery goes on checking.
@@ -5971,13 +6042,10 @@ impl ScanCraftApp {
                     // follow the place saved to.
                     self.project.named = true;
                     self.set_save_fields_from(&path);
-                    // The folder and the form of a save from the card become the default for the
-                    // next new project.
-                    if std::mem::take(&mut self.save_from_card) {
-                        self.prefs.last_save_folder = path.parent().map(std::path::Path::to_path_buf);
-                        self.prefs.last_save_bundle = Some(scancraft_io::project::has_extension(&path, scancraft_io::project::BUNDLE_EXTENSION));
-                        self.save_prefs();
-                    }
+                    // The folder and the form of a save from the card become the last-choice
+                    // default for the next new project, unless a default is set in Settings
+                    // (which a single save never overwrites).
+                    self.note_card_save_saved(&path);
                     // Notes typed and changes made while the save ran are not in the file.
                     // (Nor the last frames of a capture that was still being finished: those are
                     // taken first, if they are in by now.)
@@ -6365,11 +6433,17 @@ impl ScanCraftApp {
             settings["colour_geometry_version"] = serde_json::json!(version);
         }
         let pass = self.passes.iter_mut().find(|p| p.id == id)?;
-        // Hybrid HD: how it treats weak fringes, and whether the pass fuses into one layer. A
-        // replay reads both; a session without them ran before the rules.
+        // Hybrid HD: how it treats weak fringes, whether it follows the scanner's movement, and
+        // whether the pass fuses into one layer. A replay reads them; a session without them ran
+        // before the rules.
         if scan_config.light == scancraft_driver::LightSource::HybridHd {
             settings["hybrid_dots"] = scancraft_pipeline::hybrid_dots_record(worker.hybrid_dots).into();
+            settings["hybrid_movement"] = worker.hybrid_movement.into();
             settings["one_layer_fusion"] = pass.meta.one_layer_fusion.into();
+        }
+        // Cross Lines + Color / Feature: how the dot pattern is tracked on.
+        if scancraft_pipeline::wide_dots_default(scan_config) {
+            settings["wide_dots"] = worker.wide_dots.into();
         }
         let tracker = format!("{:?}", project::tracker_config(scan_config, pass.meta.device.as_ref(), pass.meta.dense_marker_fusion, pass.meta.one_layer_fusion));
         let capture = pass.meta.capture.get_or_insert_with(crate::capture::CaptureLog::shared).clone();
@@ -15125,7 +15199,7 @@ pub(crate) mod tests {
         for light in [LightSource::CrossLines, LightSource::SingleLine] {
             caps.camera_control.push((light, CameraControl::Preset { why: why.into() }));
             for tracking in TrackingMode::ALL {
-                let dots = light == LightSource::CrossLines && tracking == TrackingMode::Color;
+                let dots = light == LightSource::CrossLines && matches!(tracking, TrackingMode::Color | TrackingMode::Feature);
                 let when = if dots { CameraControl::NextStart } else { control.clone() };
                 if when == CameraControl::Live {
                     caps.laser_exposure_auto.push((light, tracking));
@@ -15283,7 +15357,13 @@ pub(crate) mod tests {
         let (mut app, sent) = capturing_with(CameraControl::Live);
         pop4_lasers(&mut app, CameraControl::Live);
         app.scan_config.light = LightSource::CrossLines;
+        // The plain laser stream (Marker tracking) keeps its auto exposure on Wi-Fi; the lines +
+        // dots stream (Color / Feature) has none — its exposure applies at the next start.
+        app.scan_config.tracking = scancraft_driver::TrackingMode::Marker;
         assert_eq!(app.step_value_text(crate::scanner_buttons::StepTarget::LaserExposure), "automatic", "the scanner adjusts it until the user does");
+        app.scan_config.tracking = scancraft_driver::TrackingMode::Feature;
+        assert_eq!(app.step_value_text(crate::scanner_buttons::StepTarget::LaserExposure), "0.95 ms", "the lines + dots stream has no auto exposure");
+        app.scan_config.tracking = scancraft_driver::TrackingMode::Marker;
         app.on_scanner_key(button(PLUS, true, 1_000));
         assert_eq!(toast_text(&app), "Scanner button +: Laser exposure 1.20 ms");
         sent_until(&sent, "the laser exposure write", |s| !s.is_empty());
@@ -18312,26 +18392,75 @@ pub(crate) mod tests {
         app.passes.iter().find(|p| p.id == id).and_then(|p| p.meta.capture.as_ref()).map_or(0, |c| c.lock().unwrap().rows.len())
     }
 
+    /// Lets the simulator send its next frame whenever the app has worked through the ones before, so
+    /// a capture holds the same frames however busy the computer is.
+    pub(super) struct MockPace {
+        pace: Arc<std::sync::atomic::AtomicU64>,
+        /// Rows of all passes' logs before the capture.
+        before: usize,
+        /// Frames on their way, more than one where a row is written only once later frames are in; and
+        /// when a row came last.
+        lead: std::cell::Cell<(usize, usize, Instant)>,
+    }
+
+    impl MockPace {
+        fn all_rows(app: &ScanCraftApp) -> usize {
+            app.passes.iter().map(|p| logged(app, p.id)).sum()
+        }
+
+        /// Before the capture starts or continues; free running again when dropped.
+        pub(super) fn start(app: &ScanCraftApp) -> Option<Self> {
+            let pace = app.mock_pace.clone()?;
+            pace.store(1, Ordering::SeqCst);
+            Some(MockPace { pace, before: Self::all_rows(app), lead: std::cell::Cell::new((1, 0, Instant::now())) })
+        }
+
+        /// `left`: how many rows the capture still needs.
+        pub(super) fn go_on(&self, app: &ScanCraftApp, left: usize) {
+            let done = Self::all_rows(app) - self.before;
+            let (mut lead, mut last, mut since) = self.lead.get();
+            if done > last {
+                (last, since) = (done, Instant::now());
+            } else if since.elapsed() > Duration::from_secs(3) {
+                (lead, since) = (lead + 1, Instant::now());
+            }
+            self.lead.set((lead, last, since));
+            self.pace.store((done + left.min(1) + lead - 1) as u64, Ordering::SeqCst);
+        }
+    }
+
+    impl Drop for MockPace {
+        fn drop(&mut self) {
+            self.pace.store(u64::MAX, Ordering::SeqCst);
+        }
+    }
+
     /// One capture of `frames` processed frames with the simulator (`config`'s mode), stopped
     /// cleanly. Returns the pass id.
     pub(super) fn capture_pass(app: &mut ScanCraftApp, config: ScanConfig, frames: usize) -> u32 {
         app.scan_config.turntable_mode = config.turntable_mode;
         app.scan_config.tracking = config.tracking;
         app.scan_config.color_texture = config.color_texture;
+        let pace = MockPace::start(app);
         app.start_scan();
         pump(app, Duration::from_secs(60), "the capture to start", &|a| a.capture == Capture::Running);
         let id = app.active_pass.unwrap();
-        pump(app, Duration::from_secs(120), "frames to be tracked", &|a| logged(a, id) >= frames);
+        pump(app, Duration::from_secs(120), "frames to be tracked", &|a| {
+            let left = frames.saturating_sub(logged(a, id));
+            if let Some(pace) = &pace {
+                pace.go_on(a, left);
+            }
+            left == 0
+        });
         app.stop_scan();
         pump(app, Duration::from_secs(60), "the capture to stop", &|a| a.capture == Capture::Idle);
+        drop(pace);
         settle_capture(app, id);
         id
     }
 
     pub(super) fn simulator(app: &mut ScanCraftApp, motion: scancraft_driver::mock::MockMotion) {
-        let device = scancraft_driver::MockDevice::new(DeviceTransport::Virtual { name: "simulated_scanner_0".into() }).with_motion(motion);
-        app.connect_device(Box::new(device), "mock");
-        pump(app, Duration::from_secs(60), "the simulator", &|a| a.connection.is_some());
+        simulator_device(app, scancraft_driver::MockDevice::new(DeviceTransport::Virtual { name: "simulated_scanner_0".into() }).with_motion(motion));
     }
 
     fn simulator_with_stream_stopping_preview(app: &mut ScanCraftApp) -> Arc<std::sync::atomic::AtomicUsize> {
@@ -19257,11 +19386,19 @@ pub(crate) mod tests {
     /// Continues pass `id` for `frames` more processed frames, stopped cleanly.
     pub(super) fn continue_pass(app: &mut ScanCraftApp, id: u32, frames: usize) {
         let before = logged(app, id);
+        let pace = MockPace::start(app);
         app.continue_scan(id);
         pump(app, Duration::from_secs(60), "the capture to continue", &|a| a.capture == Capture::Running);
-        pump(app, Duration::from_secs(120), "frames to be tracked", &|a| logged(a, id) >= before + frames);
+        pump(app, Duration::from_secs(120), "frames to be tracked", &|a| {
+            let left = (before + frames).saturating_sub(logged(a, id));
+            if let Some(pace) = &pace {
+                pace.go_on(a, left);
+            }
+            left == 0
+        });
         app.stop_scan();
         pump(app, Duration::from_secs(60), "the capture to stop", &|a| a.capture == Capture::Idle);
+        drop(pace);
         settle_capture(app, id);
     }
 
@@ -19515,6 +19652,31 @@ pub(crate) mod tests {
         let other = capture_pass(&mut app, plain, 4);
         let settings = capture_of(&app, other).lock().unwrap().record.captures[0].settings.clone();
         assert!(settings.get("hybrid_dots").is_none() && settings.get("one_layer_fusion").is_none(), "{settings}");
+        release(&mut app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Cross Lines + Feature: the capture record says that the pass tracked on all the dots reach (the
+    /// simulator has no dots, so the range itself is tested in the pipeline).
+    #[test]
+    fn a_cross_lines_feature_pass_records_its_dot_range_and_replays() {
+        let dir = temp_dir("wide-dots");
+        let mut app = recording_app(&dir);
+        app.disconnect();
+        let device = scancraft_driver::MockDevice::new(DeviceTransport::Virtual { name: "simulated_scanner_0".into() })
+            .with_motion(scancraft_driver::mock::MockMotion { period_ms: 90, ..Default::default() })
+            .with_mode_support(scancraft_driver_revopoint::modes::pop4_modes());
+        simulator_device(&mut app, device);
+        app.scan_config.light = scancraft_driver::LightSource::CrossLines;
+        let config = ScanConfig { tracking: scancraft_driver::TrackingMode::Feature, color_texture: false, ..ScanConfig::default() };
+        let id = capture_pass(&mut app, config, 6);
+        recorded(&app, id);
+        assert_eq!(capture_of(&app, id).lock().unwrap().record.captures[0].settings["wide_dots"].as_bool(), Some(true));
+        let folder = dir.join("Dots");
+        app.save_project(folder.clone());
+        wait_for_jobs(&mut app, Duration::from_secs(60));
+        let c = crate::replay::replay_pass(&folder, id, crate::replay::ReplayFrames::Logged).unwrap().comparison.unwrap();
+        assert!(c.frames >= 4 && c.state_differs == 0 && c.max_translation_mm < 0.05, "{c:?}");
         release(&mut app);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -20884,8 +21046,10 @@ pub(crate) mod tests {
     }
 
     pub(super) fn simulator_device(app: &mut ScanCraftApp, device: scancraft_driver::MockDevice) {
-        app.connect_device(Box::new(device), "mock");
+        let pace = Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX));
+        app.connect_device(Box::new(device.with_pace(pace.clone())), "mock");
         pump(app, Duration::from_secs(60), "the simulator", &|a| a.connection.is_some());
+        app.mock_pace = Some(pace);
     }
 
     /// Rows in the pass's `tracking.csv` in its recording folder (no project save needed).

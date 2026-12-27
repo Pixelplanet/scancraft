@@ -249,9 +249,11 @@ fn laser_exposure_auto(control_safe_during_stream: bool) -> Vec<(LightSource, Tr
         .collect()
 }
 
-/// Cross Lines + Color: the lines + dots stream (`streams::kind`), not the plain laser stream.
+/// Cross Lines + Color / Feature: the lines + dots stream (`streams::kind`), not the plain
+/// laser stream. Both run the same stream, so both get its rules (the laser exposure at the
+/// next start, no auto-exposure).
 fn lines_with_dots(light: LightSource, tracking: TrackingMode) -> bool {
-    light == LightSource::CrossLines && tracking == TrackingMode::Color
+    light == LightSource::CrossLines && matches!(tracking, TrackingMode::Color | TrackingMode::Feature)
 }
 
 /// Whether `light` is one of the laser-line modes.
@@ -1218,7 +1220,9 @@ impl ScannerDevice for RevopointDevice {
         let wants_color =
             (config.color_texture && self.capabilities.color_off_reason(config.light, config.tracking).is_none()) || config.tracking == TrackingMode::Color;
         if config.color_texture && !wants_color {
-            log::info!("colour texture off: no RGB stream next to a laser marker stream over USB (2026-12-06 wedge)");
+            // Marker modes: the 2026-12-06 wedge. Feature: it does not use the pictures, and the
+            // lines + dots stream next to RGB over USB is unverified for it.
+            log::info!("colour texture off: this laser mode sends no RGB stream over USB");
         }
         if wants_color && self.calibration.color.is_none() {
             return Err(DriverError::InvalidParameter("colour needs the RGB calibration, which could not be read from the scanner".into()));
@@ -1232,8 +1236,14 @@ impl ScannerDevice for RevopointDevice {
         let color = config.tracking == TrackingMode::Color;
         let hybrid_color = color && config.light == LightSource::HybridHd;
         let usb_hybrid_color = hybrid_color && !wifi;
-        // The Cross Lines LED-on sequence is documented for Wi-Fi. Hybrid Wi-Fi
-        // puts the fill in its projector setup before the gate opens.
+        // The Cross Lines LED-on sequence is documented for Wi-Fi (color.md, "White fill"): it
+        // lights the scene for the colour camera. Cross Lines + Feature keeps it off, as every
+        // Feature path does: the dot projector is armed by the depth stream's own setup
+        // (`0x3001 14`, `0xb1b`, lines_dots.rs), and Cross Lines + Color over USB runs the same
+        // stream without the fill, healthy in every run (capture note 2026-12-04 §7). The depth
+        // start is therefore byte for byte Color's; only the colour camera's parts (the Wi-Fi
+        // fill, the RGB stream, the pictures) are skipped. Hybrid Wi-Fi puts the fill in its
+        // projector setup before the gate opens.
         let setup_fill = usb_hybrid_color || (wifi && color && config.light == LightSource::CrossLines);
         let fill_enabled = hybrid_color || setup_fill;
         let color_sync = wants_color.then(|| Arc::new(crate::color_stream::ColorSync::default()));
@@ -1912,6 +1922,9 @@ pR: !!opencv-matrix
             (LightSource::FullFieldHd, TrackingMode::GlobalMarker, true, false),
             (LightSource::VcselRapid, TrackingMode::Color, false, false),
             (LightSource::CrossLines, TrackingMode::Color, false, true),
+            // Cross Lines + Feature: the same lines + dots stream, but no colour camera, so no
+            // white fill and no RGB stream (one stream, like the marker modes).
+            (LightSource::CrossLines, TrackingMode::Feature, false, false),
             (LightSource::CrossLines, TrackingMode::Marker, true, false),
             (LightSource::CrossLines, TrackingMode::GlobalMarker, true, false),
             (LightSource::SingleLine, TrackingMode::Marker, true, false),
@@ -2071,17 +2084,24 @@ pR: !!opencv-matrix
         let range = LaserSetting::Exposure { min_us: 200, max_us: 4000 };
         let wifi = ScannerCapabilities { laser_settings: laser_settings(true), laser_exposure_auto: laser_exposure_auto(true), ..Default::default() };
         let usb = ScannerCapabilities { laser_settings: laser_settings(false), laser_exposure_auto: laser_exposure_auto(false), ..Default::default() };
-        for light in [LightSource::CrossLines, LightSource::SingleLine] {
-            for tracking in [TrackingMode::Feature, TrackingMode::Marker] {
-                assert_eq!(wifi.laser_settings(light, tracking), vec![(range, CameraControl::Live)], "{light:?} {tracking:?}");
-                assert_eq!(usb.laser_settings(light, tracking), vec![(range, CameraControl::NextStart)], "{light:?} {tracking:?}");
-                assert_eq!(wifi.laser_exposure_automatic(light, tracking), std::env::var("SCANCRAFT_LASER_AUTO_EXPOSURE").map_or(true, |v| v.trim() != "0"), "{light:?} {tracking:?}");
-                assert!(!usb.laser_exposure_automatic(light, tracking) || std::env::var("SCANCRAFT_LASER_AE_PROBE").is_ok());
-            }
+        // The plain laser stream (Single Line, Cross Lines with Marker): live on Wi-Fi.
+        for (light, tracking) in [
+            (LightSource::SingleLine, TrackingMode::Feature),
+            (LightSource::SingleLine, TrackingMode::Marker),
+            (LightSource::CrossLines, TrackingMode::Marker),
+        ] {
+            assert_eq!(wifi.laser_settings(light, tracking), vec![(range, CameraControl::Live)], "{light:?} {tracking:?}");
+            assert_eq!(usb.laser_settings(light, tracking), vec![(range, CameraControl::NextStart)], "{light:?} {tracking:?}");
+            assert_eq!(wifi.laser_exposure_automatic(light, tracking), std::env::var("SCANCRAFT_LASER_AUTO_EXPOSURE").map_or(true, |v| v.trim() != "0"), "{light:?} {tracking:?}");
+            assert!(!usb.laser_exposure_automatic(light, tracking) || std::env::var("SCANCRAFT_LASER_AE_PROBE").is_ok());
         }
-        // Cross Lines + Color (the lines + dots stream): no live 0xb08 and no auto-exposure there.
-        assert_eq!(wifi.laser_settings(LightSource::CrossLines, TrackingMode::Color), vec![(range, CameraControl::NextStart)]);
-        assert!(!wifi.laser_exposure_automatic(LightSource::CrossLines, TrackingMode::Color));
+        // The lines + dots stream (Cross Lines + Color / Feature): no live 0xb08 and no
+        // auto-exposure there, on every link.
+        for tracking in [TrackingMode::Color, TrackingMode::Feature] {
+            assert_eq!(wifi.laser_settings(LightSource::CrossLines, tracking), vec![(range, CameraControl::NextStart)], "{tracking:?}");
+            assert_eq!(usb.laser_settings(LightSource::CrossLines, tracking), vec![(range, CameraControl::NextStart)], "{tracking:?}");
+            assert!(!wifi.laser_exposure_automatic(LightSource::CrossLines, tracking), "{tracking:?}");
+        }
         for light in [LightSource::FullFieldHd, LightSource::VcselRapid, LightSource::HybridHd] {
             assert!(wifi.laser_settings(light, TrackingMode::Feature).is_empty() && usb.laser_settings(light, TrackingMode::Feature).is_empty(), "{light:?}");
             assert!(!wifi.laser_exposure_automatic(light, TrackingMode::Feature));

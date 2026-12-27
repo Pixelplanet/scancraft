@@ -2260,6 +2260,8 @@ mod tests {
         for (light, tracking) in [
             (LightSource::FullFieldHd, TrackingMode::Feature),
             (LightSource::CrossLines, TrackingMode::Marker),
+            (LightSource::CrossLines, TrackingMode::Color),
+            (LightSource::CrossLines, TrackingMode::Feature),
             (LightSource::SingleLine, TrackingMode::Marker),
             (LightSource::VcselRapid, TrackingMode::Feature),
         ] {
@@ -2288,7 +2290,7 @@ mod tests {
             let worker = crate::worker::WorkerConfig {
                 min_mm: 150.0, max_mm: 450.0, point_pitch_mm: config.accuracy.point_pitch_mm(), imu_to_sensor: None, laser_metro: None,
                 live_mask_off: None, transport: None, marker_line_pieces: false, colour_geometry_version: None, one_layer: true,
-                hybrid_dots: scancraft_pipeline::hybrid_dots_default(true),
+                hybrid_dots: scancraft_pipeline::hybrid_dots_default(true), hybrid_movement: true, wide_dots: scancraft_pipeline::wide_dots_default(&config),
                 colour_ahead: None,
             };
             let live = crate::worker::new_tracker(&worker);

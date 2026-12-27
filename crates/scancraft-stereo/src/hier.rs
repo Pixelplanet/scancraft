@@ -71,12 +71,15 @@ impl HierarchicalMatcher {
         };
         let coarse = self.coarse.compute(&self.half_left, &self.half_right, cw, ch);
 
+        let span = scancraft_core::prof::span("stereo.census");
         census_9x7(left, width, height, &mut self.census_left);
         census_9x7(right, width, height, &mut self.census_right);
         texture_mask(left, width, height, params.min_texture, &mut self.textured);
         let (cl, cr, textured) = (&self.census_left, &self.census_right, &self.textured);
         let (d_lo, d_hi) = (params.min_disparity, params.min_disparity + params.num_disparities as i32 - 1);
 
+        drop(span);
+        let span = scancraft_core::prof::span("stereo.fine");
         let mut data = vec![f32::NAN; width * height];
         let margin_y = HALF_H + 2;
         data.par_chunks_mut(width).enumerate().for_each(|(y, out)| {
@@ -128,6 +131,8 @@ impl HierarchicalMatcher {
                 out[x] = (centre - BAND + best as i32) as f32 + sub;
             }
         });
+        drop(span);
+        let span = scancraft_core::prof::span("stereo.clean");
         let mut disp = DisparityImage { width, height, data };
         if params.speckle_window > 0 {
             remove_speckles(&mut disp, params.speckle_window, params.speckle_range);
@@ -135,6 +140,7 @@ impl HierarchicalMatcher {
         if params.max_hole > 0 {
             fill_small_holes(&mut disp, params.max_hole, 2.0 * params.speckle_range.max(0.5));
         }
+        drop(span);
         disp
     }
 }

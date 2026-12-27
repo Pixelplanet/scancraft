@@ -1334,6 +1334,43 @@ fn the_shape_of_a_held_object_corrects_colour_where_it_can() {
     }
 }
 
+/// Continue Pass of a hand-turned Color pass (2026-12-27 combined review, finding 1): while
+/// locating, the object-only rule "never on a round or flat view" must hold too. The stored views
+/// fit a smooth cylinder at any turn, and the new session's colour estimator has no keyframes
+/// yet, so without a colour pose a round view has no place. As Continue Pass of a shape-tracked
+/// pass refuses a smooth round part ("alike"), the colour pass must refuse it here ("ambiguous"),
+/// not lock by shape alone at a wrong turn and fuse there.
+#[test]
+fn a_continued_colour_pass_does_not_lock_a_round_view_by_shape_alone() {
+    let scene = post(|_| 30.); // a smooth cylinder: its shape fits at every turn about its axis
+    // The first session, on the object alone with Color: colour-built views at the truth poses.
+    let mut tracker = Tracker::new();
+    tracker.set_object_only(true);
+    for i in 0..60u64 {
+        let truth = turning(50 * i);
+        let (cloud, depth) = view(&scene, &truth, i + 1, 0.1);
+        tracker.set_frame_context(i + 1, 50 * i, true);
+        let status = tracker.register_with(&cloud, Some(&depth), Some(PoseHint { pose: truth, kind: HintKind::Fixed }));
+        assert_ne!(status.state, TrackingState::Lost, "frame {i}: {}", tracker.last_fit().loss_reason.unwrap_or(""));
+    }
+    assert!(tracker.keyframes().len() >= 2, "stored views: {}", tracker.keyframes().len());
+    // Continue Pass: the scanner was put down and picked up, the object turned in the hand. The
+    // new session's colour estimator has no keyframes yet, so no frame brings a pose hint.
+    assert!(tracker.begin_locating());
+    for (i, deg) in [40f32, 90., 140., 190., 240., 300.].iter().enumerate() {
+        let truth = turned(*deg);
+        let (cloud, depth) = view(&scene, &truth, 100 + i as u64, 0.1);
+        tracker.set_frame_context(100 + i as u64, 3000 + 50 * i as u64, true);
+        let status = tracker.register_with(&cloud, Some(&depth), None);
+        assert!(
+            status.state == TrackingState::Lost && !status.relocalized,
+            "turned {deg} deg: placed {:.0} deg off (reason {})",
+            status.current_pose.rotation.angle_between(truth.rotation).to_degrees(),
+            tracker.last_fit().loss_reason.unwrap_or("")
+        );
+    }
+}
+
 /// The frame fits on a known side, but only half of that side is there: beside the object there is
 /// nothing where the rest would have to be. (No depth beside it: the background is out of range.)
 #[test]

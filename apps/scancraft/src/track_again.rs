@@ -367,6 +367,9 @@ fn session_tracking(c: &ScanConfig, colour: bool) -> Vec<TrackingMode> {
             TrackingMode::Feature | TrackingMode::Color,
         ) => true,
         (LightSource::FullFieldHd, TrackingMode::Marker) => true,
+        // Cross Lines records the dot pattern either way, so a Color pass can be tracked again
+        // on the dot geometry (Feature) and a Feature pass as Color when it holds pictures.
+        (LightSource::CrossLines, TrackingMode::Color | TrackingMode::Feature) => true,
         _ => false,
     };
     let mut out = vec![c.tracking];
@@ -898,7 +901,7 @@ pub struct TrackResult {
     #[cfg(test)]
     pub decoded_with: Vec<ScanConfig>,
     #[cfg(test)]
-    pub tracked_with: Vec<(ScanConfig, bool, scancraft_pipeline::hybrid::DotFill)>,
+    pub tracked_with: Vec<(ScanConfig, bool, scancraft_pipeline::hybrid::DotFill, bool)>,
 }
 
 impl TrackResult {
@@ -1009,6 +1012,8 @@ pub fn run(input: RunInput, progress: &Progress) -> Result<TrackResult, String> 
         o.marker_line_pieces =
             scancraft_pipeline::marker_line_pieces_default(&options.config(&meta.scan_config));
         o.hybrid_dots = scancraft_pipeline::hybrid_dots_default(scancraft_pipeline::one_layer_default(&options.config(&meta.scan_config)));
+        o.hybrid_movement = true;
+        o.wide_dots = scancraft_pipeline::wide_dots_default(&options.config(&meta.scan_config));
     };
     let colour_geometry = scancraft_pipeline::ColourGeometryOptions::for_capture_version(
         crate::worker::COLOUR_GEOMETRY_VERSION_FOR_NEW_PASSES,
@@ -1106,6 +1111,8 @@ pub fn run(input: RunInput, progress: &Progress) -> Result<TrackResult, String> 
     };
     let (mut pictures, mut markers) = (r.pictures, r.markers);
     let mut tracker = r.tracker;
+    // The capture volume the run found, in the run's own frame until the link moves it with the rest.
+    let mut turntable_region = r.turntable_region;
     #[cfg(test)]
     let own_points = tracker.fused_points();
     if let Some(t) = link.transform().filter(|t| *t != Transform::default()) {
@@ -1120,6 +1127,9 @@ pub fn run(input: RunInput, progress: &Progress) -> Result<TrackResult, String> 
         );
         move_pictures(&mut pictures, &t);
         move_markers(&mut markers, &t);
+        // The capture volume goes into the pass's frame with the keyframes and pictures: Continue
+        // Pass reads it there (`PassMeta::turntable_region`, 2026-12-27 combined review, finding 3).
+        turntable_region = turntable_region.map(|region| scancraft_pipeline::turntable::region_in_frame(region, &t));
     }
     // The run asked for each frame's fusion count, which nobody collects from here on.
     tracker.report_fusion_frames(false);
@@ -1206,7 +1216,7 @@ pub fn run(input: RunInput, progress: &Progress) -> Result<TrackResult, String> 
         recordings,
         motion: r.motion,
         found_turntable: !r.auto_switched.is_empty(),
-        turntable_region: r.turntable_region,
+        turntable_region,
         keep_only,
         rows: r.rows,
         #[cfg(test)]

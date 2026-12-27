@@ -2215,6 +2215,8 @@ mod tests {
         let lines = ScanConfig { light: LightSource::CrossLines, tracking: TrackingMode::Color, color_texture: true, ..ScanConfig::default() };
         let mock_caps = scancraft_driver::ScannerCapabilities { has_rgb_camera: true, ..Default::default() };
         assert_eq!(mask_off_reason(Some(&mock_caps), &lines).as_deref(), Some("Cross Lines gives no depth image to cut"));
+        let lines_feature = ScanConfig { tracking: TrackingMode::Feature, ..lines.clone() };
+        assert_eq!(mask_off_reason(Some(&mock_caps), &lines_feature).as_deref(), Some("Cross Lines gives no depth image to cut"));
         let hybrid = |turntable_mode| scancraft_driver::ScanConfig { light: scancraft_driver::LightSource::HybridHd, turntable_mode, ..colour.clone() };
         assert_eq!(no_cut_reason(&hybrid(scancraft_driver::types::TurntableMode::HandheldFreeform)), None);
         assert_eq!(no_cut_reason(&hybrid(scancraft_driver::types::TurntableMode::TurntableContinuous)).as_deref(), Some("Hybrid HD can follow an object only without a turntable"));

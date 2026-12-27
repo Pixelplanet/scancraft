@@ -530,7 +530,7 @@ fn a_pass_that_waits_for_its_marker_map_says_so_in_every_scan_mode() {
 
 #[test]
 fn near_and_far_show_the_fixed_range_of_the_laser_modes() {
-    use scancraft_driver::{LightSource::*, TrackingMode::*};
+    use scancraft_driver::{LightSource::*, TrackingMode::*, TurntableMode};
     let mut app = pop4_app();
     app.stage = Stage::Scan;
     for light in [CrossLines, SingleLine] {
@@ -552,13 +552,20 @@ fn near_and_far_show_the_fixed_range_of_the_laser_modes() {
         assert!(line.contains("Depth window: 150–450 mm (locked during capture)"), "{line}");
         app.capture = Capture::Idle;
     }
-    // Cross Lines + Color uses the window for its dots: the sliders stay and say so.
-    pick_light(&mut app, CrossLines);
-    app.set_mode_choice(Choice { tracking: Color, ..app.mode_choice() });
-    let camera = camera_control_texts(&mut app).into_iter().filter(|t| !t.is_empty()).collect::<Vec<_>>().join(" | ");
-    assert!(camera.contains("Near | 200 mm") && camera.contains("Far | 350 mm"), "{camera}");
-    let why = tooltip(&mut app, "350 mm", |a, ui| crate::ui_panels::camera_controls(a, ui));
-    assert!(why.contains("Limits the dots the scan is tracked by") && why.contains("150–450 mm"), "{why}");
+    // Cross Lines + Color / Feature: by hand all dots count, whatever the window says. On a turntable the
+    // window limits the dots: the sliders stay and say so.
+    for tracking in [Color, Feature] {
+        pick_light(&mut app, CrossLines);
+        app.set_mode_choice(Choice { tracking, ..app.mode_choice() });
+        app.scan_config.turntable_mode = TurntableMode::HandheldFreeform;
+        let camera = camera_control_texts(&mut app).into_iter().filter(|t| !t.is_empty()).collect::<Vec<_>>().join(" | ");
+        assert!(camera.contains("Near | 150 mm") && camera.contains("Far | 450 mm"), "{tracking:?} {camera}");
+        app.scan_config.turntable_mode = TurntableMode::TurntableContinuous;
+        let camera = camera_control_texts(&mut app).into_iter().filter(|t| !t.is_empty()).collect::<Vec<_>>().join(" | ");
+        assert!(camera.contains("Near | 200 mm") && camera.contains("Far | 350 mm"), "{tracking:?} {camera}");
+        let why = tooltip(&mut app, "350 mm", |a, ui| crate::ui_panels::camera_controls(a, ui));
+        assert!(why.contains("Limits the dots the scan is tracked by") && why.contains("150–450 mm"), "{tracking:?} {why}");
+    }
 }
 
 fn fonts_ctx() -> egui::Context {
