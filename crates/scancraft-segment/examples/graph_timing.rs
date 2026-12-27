@@ -27,6 +27,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with_memory_pattern(false)?
         .with_parallel_execution(false)?
         .with_execution_providers([ep::DirectML::default().with_device_id(0).build()])?;
+    if std::env::var_os("FIXED").is_some() {
+        b = b.with_dimension_override("num_points", 1)?;
+    }
     if prof {
         b = b.with_profiling(std::env::temp_dir().join(format!("{variant}-{graph}")))?;
     }
@@ -39,16 +42,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!("in  {} {}", i.name(), d);
         inputs.push((
             i.name().to_string(),
-            i.dtype().tensor_shape().map(|x| x.to_vec()).unwrap_or_default(),
+            // A dynamic size is the number of prompt points: 1 while a mask only follows its object.
+            i.dtype().tensor_shape().map(|x| x.iter().map(|&n| if n < 0 { 1 } else { n }).collect()).unwrap_or_default(),
             d,
         ));
     }
     for o in s.outputs() {
         println!("out {} {:?}", o.name(), o.dtype());
-    }
-    if inputs.iter().any(|(_, d, _)| d.iter().any(|&x| x < 0)) {
-        println!("dynamic shape: not run");
-        return Ok(());
     }
     let sel: Vec<String> = a.get(4).map(|s| s.split(',').map(str::to_string).collect()).unwrap_or_default();
     let opts = if sel.is_empty() {
@@ -62,10 +62,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut ms = Vec::new();
     for _ in 0..40 {
         let mut v: Vec<(String, ort::session::SessionInputValue)> = Vec::new();
-        for (n, d, _) in &inputs {
+        for (n, d, ty) in &inputs {
             let c: i64 = d.iter().product();
-            let data: Vec<f32> = (0..c).map(|k| ((k * 7919 % 1000) as f32) / 500.0 - 1.0).collect();
-            v.push((n.clone(), Tensor::from_array((d.clone(), data))?.into()));
+            v.push((
+                n.clone(),
+                if ty.contains("Bool") {
+                    Tensor::from_array((d.clone(), vec![false; c as usize]))?.into()
+                } else if ty.contains("Int32") {
+                    Tensor::from_array((d.clone(), vec![-1i32; c as usize]))?.into()
+                } else {
+                    let data: Vec<f32> = (0..c).map(|k| ((k * 7919 % 1000) as f32) / 500.0 - 1.0).collect();
+                    Tensor::from_array((d.clone(), data))?.into()
+                },
+            ));
         }
         let t = Instant::now();
         let out = match &opts {
