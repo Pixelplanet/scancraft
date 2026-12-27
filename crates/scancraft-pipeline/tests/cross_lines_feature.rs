@@ -9,11 +9,12 @@
 //!
 //! `cargo test --release -p scancraft-pipeline --test cross_lines_feature -- --nocapture`
 
+use glam::Vec3;
 use scancraft_core::{DepthMap, SensorFrame, Transform};
 use scancraft_driver::mock::{MockDevice, MockMotion};
 use scancraft_driver::{LightSource, ScanConfig, TrackingMode, TurntableMode};
 use scancraft_pipeline::{pipeline_for, pipeline_with, DepthSource, FrameGeometry, PassPipeline, PipelineOptions, TurntableFilter};
-use scancraft_slam::{Tracker, TrackingState};
+use scancraft_slam::{Keyframe, PlaceFrame, Tracker, TrackingState};
 
 const MIN_MM: f32 = 250.0;
 const MAX_MM: f32 = 500.0;
@@ -64,8 +65,11 @@ impl DepthSource for CrossStandIn {
 /// On a turntable the filter around the stand-in is built as `pipeline_with` builds it for
 /// Feature / Color tracking (automatic support, one init frame).
 fn pipeline(config: &ScanConfig) -> PassPipeline {
-    let options = PipelineOptions::default();
-    let mut p = pipeline_with(config, MIN_MM, MAX_MM, &options).expect("Cross Lines pipeline");
+    pipeline_of(config, &PipelineOptions::default())
+}
+
+fn pipeline_of(config: &ScanConfig, options: &PipelineOptions) -> PassPipeline {
+    let mut p = pipeline_with(config, MIN_MM, MAX_MM, options).expect("Cross Lines pipeline");
     match config.turntable_mode {
         TurntableMode::HandheldFreeform | TurntableMode::Auto => {
             assert_eq!(p.depth.name(), "laser lines");
@@ -279,106 +283,127 @@ fn stop_and_continue_goes_on_where_it_was() {
     assert!(resumed > 0, "tracking must resume after Continue");
 }
 
-/// Continue Pass through the app's real path (review F3, 2026-12-27): a fresh pipeline, the
-/// tracker rebuilt from the pass's stored keyframes, `begin_locating` + `start_locating` — not
-/// the same-pipeline `note_pause` pause that `stop_and_continue_goes_on_where_it_was` covers.
-///
-/// What this pins: while the continued pass cannot locate itself, NO frame is placed or fused —
-/// no keyframe is added and no point enters the model — so a Continue Pass that never finds its
-/// place damages nothing (the safety property `continue_pass_that_finds_no_place_fuses_nothing`
-/// pins for Marker passes in the app).
-///
-/// What it documents, measured on this simulator for Feature and Color alike: with the stand-in
-/// laser lines the continued pass NEVER locates (0 of 20 frames placed, resuming on at frame 41
-/// or back over the scanned area at frame 8). Root cause, verified by experiment:
-/// `DotsPose::locate_in` seeds the inner dot tracker with the OUTER model — the fused laser
-/// lines, 875 surfels here — but the inner tracker sees dense dot stereo depth, and aligning
-/// dense dot frames against the sparse line model never passes the location gates, so no fixed
-/// pose ever reaches the outer tracker (a pose-led frame without one is skipped by design,
-/// `scancraft_slam::Tracker::register`). With a first pass whose model matches the inner sensor
-/// (9 039 surfels of dot stereo depth) the same path locates and places 10-17 of 20 frames. The
-/// outer tracker cannot locate on the lines either (pose-led frames too sparse to align are
-/// skipped without a fixed hint). The fix needs a dot-depth model in the pass's frame at
-/// Continue time — rebuilt from the pass's raw recording or persisted with the pass; the path is
-/// shared with Cross Lines + Color and predates this branch. See the report, "After the review".
+/// A pass as the app keeps it between two captures: the stored frames, what its place is found on
+/// (`PassPipeline::keep_place`) and nothing else of the capture.
+fn stopped(mut pipeline: PassPipeline, mut tracker: Tracker) -> Tracker {
+    pipeline.keep_place(&mut tracker);
+    let mut kept = Tracker::from_keyframes(tracker.config.clone(), tracker.keyframes().iter().map(|k| Keyframe::from_data(k.to_data())).collect());
+    kept.set_place_frames(tracker.place_frames());
+    kept
+}
+
+/// One capture of the frames `seen` of `motion` into `pass`, which it continues if it has frames.
+/// Returns the pass and, of the frames that were placed: how many looks it took to the first, and the
+/// worst error against the simulator's truth (the world is that of the pass's first frame, `first`).
+fn capture(config: &ScanConfig, options: &PipelineOptions, mut tracker: Tracker, motion: &MockMotion, seen: std::ops::RangeInclusive<u64>, first: u64) -> (Tracker, Placed) {
+    let mut pipe = pipeline_of(config, options);
+    if !tracker.keyframes().is_empty() {
+        assert!(tracker.begin_locating());
+        pipe.start_locating(&tracker);
+    }
+    let mut placed = Placed::default();
+    let start = MockDevice::scan_truth(config, motion, first);
+    for (look, i) in seen.enumerate() {
+        let frame = MockDevice::scan_frame(config, motion, i);
+        let before = tracker.keyframes().len();
+        let Some(status) = pipe.process(&frame, &mut tracker) else { continue };
+        if !matches!(status.state, TrackingState::Tracking | TrackingState::Slow) {
+            assert_eq!(tracker.keyframes().len(), before, "a frame without a place was stored");
+            continue;
+        }
+        placed.frames += 1;
+        placed.after.get_or_insert(look + 1);
+        let want = compose(&start.inverse(), &MockDevice::scan_truth(config, motion, i));
+        // The scanner looks along +y: the error where the scene is, not at the scanner.
+        let at = Vec3::Y * 350.0;
+        placed.worst_mm = placed.worst_mm.max(want.transform_point3(at).distance(status.current_pose.transform_point3(at)));
+        placed.worst_deg = placed.worst_deg.max(want.rotation.angle_between(status.current_pose.rotation).to_degrees());
+    }
+    (stopped(pipe, tracker), placed)
+}
+
+#[derive(Debug, Default)]
+struct Placed {
+    frames: usize,
+    after: Option<usize>,
+    worst_mm: f32,
+    worst_deg: f32,
+}
+
+/// The rules a new capture runs with (`dot_place`), colour pictures included as in the app's default.
+fn continued(tracking: TrackingMode) -> (ScanConfig, PipelineOptions) {
+    let config = ScanConfig { color_texture: true, ..handheld(tracking) };
+    assert!(scancraft_pipeline::dot_place_default(&config));
+    (config, PipelineOptions { dot_place: true, ..Default::default() })
+}
+
+/// Continue Pass through the app's real path (review F3, 2026-12-27): a fresh pipeline and the pass's
+/// tracker made from what was stored. The scanner's place comes from the pictures of the frames the
+/// dot tracker was placed by: right where the scan stopped, looking back at an earlier part, and,
+/// after the second capture, on what either of them saw.
 #[test]
-fn continue_pass_that_cannot_locate_fuses_nothing() {
-    use scancraft_slam::TrackerConfig;
+fn continue_pass_finds_its_place_in_what_every_capture_saw() {
+    let motion = MockMotion { paper: 1, ..MockMotion::default() };
     for tracking in [TrackingMode::Feature, TrackingMode::Color] {
-        let config = handheld(tracking);
-        let motion = MockMotion::default();
-        let cfg = TrackerConfig::default();
-        let mut first_pipeline = pipeline(&config);
-        let mut first_tracker = Tracker::with_config(cfg.clone());
-        for i in 1..=40u64 {
-            let frame = MockDevice::scan_frame(&config, &motion, i);
-            let _ = first_pipeline.process(&frame, &mut first_tracker);
-        }
-        let stored: Vec<_> = first_tracker.keyframes().iter().map(|k| k.to_data()).collect();
-        assert!(stored.len() >= 20, "{tracking:?}: the first pass stored {} keyframes", stored.len());
-        for start in [41u64, 8] {
-            let mut tracker = Tracker::from_keyframes(cfg.clone(), stored.iter().cloned().map(scancraft_slam::Keyframe::from_data).collect());
-            assert!(tracker.begin_locating());
-            let mut pipe = pipeline(&config);
-            pipe.start_locating(&tracker);
-            let mut placed = 0;
-            for step in 0..20u64 {
-                let frame = MockDevice::scan_frame(&config, &motion, start + step);
-                let Some(status) = pipe.process(&frame, &mut tracker) else { continue };
-                if status.state == TrackingState::Tracking || status.state == TrackingState::Slow {
-                    placed += 1;
-                }
-            }
-            // Measured on this simulator: the inner dot tracker never locates in the sparse line
-            // model (root cause above), so nothing is placed, stored or fused. When Continue
-            // Pass learns to rebuild or persist a dot-depth model, this assertion and the test's
-            // premise change with it.
-            assert_eq!(placed, 0, "{tracking:?} resume at {start}: {placed} frames placed while the pass cannot locate");
-            assert!(tracker.is_locating(), "{tracking:?} resume at {start}: the pass stopped locating without placing a frame");
-            assert_eq!(tracker.keyframes().len(), stored.len(), "{tracking:?} resume at {start}: a frame was stored while locating");
-        }
+        let (config, options) = continued(tracking);
+        // The same way in one go: how far this tracking drifts by itself.
+        let whole = capture(&config, &options, Tracker::new(), &motion, 1..=69, 1).1;
+        println!("{tracking:?}: without a stop {whole:?}");
+        let check = |name: &str, p: Placed| {
+            println!("{tracking:?} {name}: {p:?}");
+            assert!(p.after.is_some_and(|n| n <= 10), "{tracking:?} {name}: {p:?}");
+            assert!(p.worst_mm < whole.worst_mm + 2.0 && p.worst_deg < whole.worst_deg + 1.0, "{tracking:?} {name}: {p:?} against {whole:?}");
+        };
+        let pass = capture(&config, &options, Tracker::new(), &motion, 1..=40, 1).0;
+        let again = |pass: &Tracker, seen| {
+            let mut copy = Tracker::from_keyframes(pass.config.clone(), pass.keyframes().iter().map(|k| Keyframe::from_data(k.to_data())).collect());
+            copy.set_place_frames(pass.place_frames());
+            capture(&config, &options, copy, &motion, seen, 1)
+        };
+        check("looking back", again(&pass, 8..=27).1);
+        let (both, on) = again(&pass, 41..=69);
+        assert!(on.frames >= 20, "{on:?}");
+        check("going on", on);
+        assert!(both.place_frames().len() > pass.place_frames().len());
+        check("back in the first capture", again(&both, 8..=27).1);
+        check("back in the second capture", again(&both, 58..=69).1);
     }
 }
 
-/// The measurement behind the root cause in `continue_pass_that_cannot_locate_fuses_nothing`:
-/// the same real Continue Pass path with a first pass whose model matches what the inner dot
-/// tracker sees (dense dot stereo depth instead of the stand-in lines). It locates and places
-/// frames — the locating machinery works; the sparse line model is what it cannot locate in.
-/// Ignored: a measurement, not a configuration the app can produce.
+/// While a continued pass cannot find its place, NO frame is placed or stored: a scanner that looks at
+/// something never scanned, a pass that kept no place frames (no colour pictures: the app refuses to
+/// continue it), and one captured before `dot_place`, whose place was looked for on the laser lines
+/// (replays run it as it was: the lines are too sparse for the dots, it never located).
 #[test]
-#[ignore]
-fn continue_pass_locates_when_the_model_matches_the_dot_sensor() {
-    use scancraft_slam::TrackerConfig;
+fn continue_pass_that_cannot_locate_fuses_nothing() {
+    let motion = MockMotion { paper: 1, ..MockMotion::default() };
     for tracking in [TrackingMode::Feature, TrackingMode::Color] {
-        let config = handheld(tracking);
-        let motion = MockMotion::default();
-        let cfg = TrackerConfig::default();
-        let mut first_pipeline = pipeline(&config);
-        first_pipeline.depth = Box::new(scancraft_pipeline::dots::DotsDepth::new(MIN_MM, MAX_MM));
-        let mut first_tracker = Tracker::with_config(cfg.clone());
-        for i in 1..=40u64 {
-            let frame = MockDevice::scan_frame(&config, &motion, i);
-            let _ = first_pipeline.process(&frame, &mut first_tracker);
-        }
-        let stored: Vec<_> = first_tracker.keyframes().iter().map(|k| k.to_data()).collect();
-        for start in [41u64, 8] {
-            let mut tracker = Tracker::from_keyframes(cfg.clone(), stored.iter().cloned().map(scancraft_slam::Keyframe::from_data).collect());
-            assert!(tracker.begin_locating());
-            let mut pipe = pipeline(&config);
-            pipe.start_locating(&tracker);
-            let mut placed = 0;
-            for step in 0..20u64 {
-                let frame = MockDevice::scan_frame(&config, &motion, start + step);
-                let Some(status) = pipe.process(&frame, &mut tracker) else { continue };
-                if status.state == TrackingState::Tracking || status.state == TrackingState::Slow {
-                    placed += 1;
-                }
-            }
-            println!("{tracking:?} dense-model resume at {start}: placed {placed}/20, locating={}", tracker.is_locating());
-            assert!(placed > 0, "{tracking:?} resume at {start}: the dense model did not locate either");
-            assert!(!tracker.is_locating(), "{tracking:?} resume at {start}: still locating after {placed} placed frames");
+        let (config, options) = continued(tracking);
+        let (pass, _) = capture(&config, &options, Tracker::new(), &motion, 1..=40, 1);
+        let frames = pass.keyframes().len();
+        assert!(frames >= 20, "{tracking:?}: the first pass stored {frames} frames");
+        let again = |options: &PipelineOptions, place: Vec<PlaceFrame>, motion: &MockMotion, seen| {
+            let mut copy = Tracker::from_keyframes(pass.config.clone(), pass.keyframes().iter().map(|k| Keyframe::from_data(k.to_data())).collect());
+            copy.set_place_frames(place);
+            let (after, placed) = capture(&config, options, copy, motion, seen, 1);
+            assert_eq!(placed.frames, 0, "{tracking:?}: {placed:?}");
+            assert_eq!(after.keyframes().len(), frames);
+            after
+        };
+        assert!(pass.has_place_frames());
+        // The same shapes on another print: they alone do not say that it is the same place.
+        let other = MockMotion { paper: 2, ..motion };
+        let after = again(&options, pass.place_frames(), &other, 41..=60);
+        assert_eq!(after.place_frames().len(), pass.place_frames().len(), "a capture that found no place takes none away");
+        for seen in [41..=60, 8..=27] {
+            again(&options, Vec::new(), &motion, seen.clone());
+            again(&PipelineOptions::default(), pass.place_frames(), &motion, seen);
         }
     }
+    // Without colour pictures there is nothing to find the place on.
+    let (config, options) = continued(TrackingMode::Feature);
+    let (pass, _) = capture(&ScanConfig { color_texture: false, ..config }, &options, Tracker::new(), &motion, 1..=20, 1);
+    assert!(!pass.has_place_frames());
 }
 
 /// Measurement (review F4, 2026-12-27): how long a dot-pattern loss each variant comes back

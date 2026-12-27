@@ -414,7 +414,7 @@ fn run_instrumented(scene: &Scene, v: &Variant, verbose: bool) -> Counts {
         color: Some(scancraft_color::ColorRecorder::default()),
         auto: None, exported_rgb_keyframes: 0,
         withhold_pose: false,
-        pose_leads: false,
+        pose_leads: false, places: None,
         timing: None, dense_marker: None, pending: Vec::new(), last_fixed: None, previous_fixed: None, deferred_keyframes: Vec::new(),
         distance_samples_mm: None,
     };

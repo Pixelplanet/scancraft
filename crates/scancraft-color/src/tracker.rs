@@ -282,11 +282,11 @@ pub fn cropped_low_threshold_config(base: &FeatureConfig) -> FeatureConfig {
 
 /// Features of one frame with their scanner-frame points (where depth exists).
 #[derive(Debug, Clone)]
-struct Observation {
-    features: Vec<Feature>,
+pub(crate) struct Observation {
+    pub(crate) features: Vec<Feature>,
     /// Feature positions at full colour resolution.
-    pixels: Vec<Vec2>,
-    points: Vec<Option<Vec3>>,
+    pub(crate) pixels: Vec<Vec2>,
+    pub(crate) points: Vec<Option<Vec3>>,
 }
 
 #[derive(Debug, Clone)]
@@ -322,18 +322,18 @@ impl Default for ColorTracker {
 
 /// Correspondence between a current feature and a keyframe world point.
 #[derive(Debug, Clone, Copy)]
-struct Corr {
+pub(crate) struct Corr {
     /// Undistorted normalised image coordinates of the current feature.
-    norm: Vec2,
-    sensor: Option<Vec3>,
-    world: Vec3,
+    pub(crate) norm: Vec2,
+    pub(crate) sensor: Option<Vec3>,
+    pub(crate) world: Vec3,
     /// Index of the keyframe the world point came from (for [`ColorTrackCounters::static_consistent_matches`]).
-    kf: usize,
+    pub(crate) kf: usize,
 }
 
 // Require angular support in two directions. A single line of print can
 // cover a wide bounding box but leave rotation about that line ambiguous.
-fn spatial_support(points: &[Vec2]) -> bool {
+pub(crate) fn spatial_support(points: &[Vec2]) -> bool {
     if points.len() < 3 {
         return false;
     }
@@ -397,7 +397,7 @@ impl ColorTracker {
         self.detector_config(true)
     }
 
-    fn observe(&self, color: &ColorFrame, camera: &ColorCamera, depth: Option<&DepthMap>, cropped: bool, prepared: Option<FrameFeatures>) -> Observation {
+    pub(crate) fn observe(&self, color: &ColorFrame, camera: &ColorCamera, depth: Option<&DepthMap>, cropped: bool, prepared: Option<FrameFeatures>) -> Observation {
         let detector = self.detector_config(cropped);
         // Features found ahead are used only when they were found with the settings this frame
         // needs; otherwise they are found here, exactly as without the pool, so the pose is the
@@ -509,20 +509,9 @@ impl ColorTracker {
         if corrs.len() < self.config.min_inliers {
             return None;
         }
-        let with_depth: Vec<(Vec3, Vec3)> = corrs.iter().filter_map(|c| c.sensor.map(|s| (s, c.world))).collect();
-        let ransac = ransac_3d(&with_depth, self.config.ransac_iterations, self.config.inlier_mm);
-        let start = ransac.map(|(p, _)| p).unwrap_or(*predicted);
         let f = camera.intrinsics.fx;
         let px_tol = self.config.inlier_px / f;
-        // Refine on reprojection, re-selecting inliers with a shrinking gate.
-        let mut pose = start;
-        for gate in [px_tol * 4.0, px_tol * 2.0, px_tol] {
-            let inliers: Vec<&Corr> = corrs.iter().filter(|c| reprojection(camera, &pose, c).is_some_and(|r| r.length() < gate)).collect();
-            if inliers.len() < 6 {
-                return None;
-            }
-            pose = refine_pnp(camera, pose, &inliers, gate * 0.5);
-        }
+        let pose = fit_pose(&self.config, corrs, camera, Some(predicted))?;
         let mut locations = Vec::new();
         let mut sum_sq = 0.0;
         for c in corrs {
@@ -816,9 +805,26 @@ impl KnownPrint {
     }
 }
 
+/// The pose most of `corrs` agree on, from their own depth (else from `predicted`): 3D-3D RANSAC,
+/// then refined on the reprojection, re-selecting the inliers with a shrinking gate.
+pub(crate) fn fit_pose(config: &ColorTrackerConfig, corrs: &[Corr], camera: &ColorCamera, predicted: Option<&Transform>) -> Option<Transform> {
+    let with_depth: Vec<(Vec3, Vec3)> = corrs.iter().filter_map(|c| c.sensor.map(|s| (s, c.world))).collect();
+    let ransac = ransac_3d(&with_depth, config.ransac_iterations, config.inlier_mm);
+    let mut pose = ransac.map(|(p, _)| p).or(predicted.copied())?;
+    let px_tol = config.inlier_px / camera.intrinsics.fx;
+    for gate in [px_tol * 4.0, px_tol * 2.0, px_tol] {
+        let inliers: Vec<&Corr> = corrs.iter().filter(|c| reprojection(camera, &pose, c).is_some_and(|r| r.length() < gate)).collect();
+        if inliers.len() < 6 {
+            return None;
+        }
+        pose = refine_pnp(camera, pose, &inliers, gate * 0.5);
+    }
+    Some(pose)
+}
+
 /// Normalised-coordinate reprojection residual of a correspondence under `pose`.
 #[inline]
-fn reprojection(camera: &ColorCamera, pose: &Transform, c: &Corr) -> Option<Vec2> {
+pub(crate) fn reprojection(camera: &ColorCamera, pose: &Transform, c: &Corr) -> Option<Vec2> {
     let sensor = pose.rotation.inverse() * (c.world - pose.translation);
     let p = camera.sensor_to_color(sensor);
     (p.z > 1.0).then(|| Vec2::new(p.x / p.z, p.y / p.z) - c.norm)

@@ -12,6 +12,7 @@
 
 pub mod carve;
 mod fusion;
+mod place;
 mod recovery;
 pub mod icp;
 pub mod kabsch;
@@ -25,6 +26,7 @@ pub use icp::{Icp, IcpConfig, IcpResult};
 use point_to_plane::{align, PlaneTarget};
 use rayon::prelude::*;
 pub use carve::FreeSpaceView;
+pub use place::{poses_key, PictureFeature, PlaceFrame};
 use scancraft_core::{BackProjection, DepthMap, EdgeFilter, ImuSample, PinholeIntrinsics, Point3D, PointCloud, Transform};
 pub use surface::{SurfaceFilter, SurfaceModel, SurfaceUpdate, View, VIEW_ROTATION_MM_PER_RAD};
 pub use voxel_map::{Surfel, VoxelMap};
@@ -266,6 +268,11 @@ impl Keyframe {
 
     /// Everything stored about the frame, as plain data (for saving a pass).
     pub fn to_data(&self) -> KeyframeData {
+        KeyframeData { points: self.points.iter().map(|p| (p.p, p.n)).collect(), ..self.without_points() }
+    }
+
+    /// [`to_data`](Self::to_data) without the points: enough to track against, not to fuse again.
+    pub fn without_points(&self) -> KeyframeData {
         KeyframeData {
             id: self.id,
             pose: self.pose,
@@ -276,7 +283,7 @@ impl Keyframe {
             keyframe: self.keyframe,
             imu: self.imu,
             centroid: self.centroid,
-            points: self.points.iter().map(|p| (p.p, p.n)).collect(),
+            points: Vec::new(),
             view: self.view.clone(),
             registration: self.registration.iter().map(|p| (p.p, p.n)).collect(),
             coarse_voxels: self.coarse_voxels,
@@ -835,6 +842,10 @@ pub struct Tracker {
     /// While locating: the first fixed pose, which the next one must agree with before it ends
     /// locating (there is no earlier pose to judge a first one against).
     locate_fixed: Option<(u64, Transform)>,
+    /// See [`Tracker::set_place_frames`].
+    place_frames: std::sync::Arc<[PlaceFrame]>,
+    /// See [`Tracker::begin_locating_at_hints`].
+    located_by_hints: bool,
     /// Diagnostics of the fit the last registered frame was accepted from (stage S0
     /// instrumentation; reset per frame, never read by the tracking decisions).
     last_fit: FitDiag,
@@ -927,6 +938,8 @@ impl Tracker {
             limit_was_expired: false,
             refused_fixed_jump: None,
             locate_fixed: None,
+            place_frames: std::sync::Arc::new([]),
+            located_by_hints: false,
             last_fit: FitDiag::default(),
         }
     }
@@ -1027,6 +1040,7 @@ impl Tracker {
         self.turn_axes = None;
         self.turn_axes_done = false;
         self.locating = true;
+        self.located_by_hints = false;
         self.locate_candidate = None;
         self.locate_origin = None;
         self.locate_fixed = None;
@@ -2752,6 +2766,10 @@ impl Tracker {
         if self.pose_led {
             return self.lost_while_locating(0, f32::INFINITY, 0.0);
         }
+        if self.located_by_hints {
+            let step = self.locate_at_hint(source, target, depth);
+            return self.take_located(oriented, source, depth, step);
+        }
         // The pose waiting for confirmation and the last pose (stale after a pause: never
         // evidence on their own), the start the candidate was reached from, a prior hint and
         // stored keyframes: by the surface alone all of them, screened with a sample of the frame,
@@ -2814,7 +2832,13 @@ impl Tracker {
             guesses.extend(self.keyframe_guesses(source, self.locate_attempts).into_iter().map(|p| (p, true)));
         }
         self.locate_attempts += 1;
-        let (r, c) = match self.locate_step(source, target, depth, guesses, frames) {
+        let step = self.locate_step(source, target, depth, guesses, frames);
+        self.take_located(oriented, source, depth, step)
+    }
+
+    /// What a locating frame's search came to: the lock, from where the pass goes on, or still lost.
+    fn take_located(&mut self, oriented: &[(Vec3, Vec3)], source: &[(Vec3, Vec3)], depth: Option<(&DepthMap, PinholeIntrinsics)>, step: Located) -> TrackingStatus {
+        let (r, c) = match step {
             Located::Lock(r, c) => (r, c),
             Located::Candidate(r, c) => {
                 self.current_pose = r.pose;
@@ -4966,6 +4990,77 @@ mod tests {
         // No stored view shows quite the same surface: five frames in a row have to fit closely there.
         assert_eq!(locked_at, Some(4), "located on the first frame, sure on the fifth");
         assert!(tracker.fused_points().len() >= fused);
+    }
+
+    /// A pass that keeps its pictures (Cross Lines on the dot pattern) is continued on poses found on
+    /// them. On a scene that repeats itself: by its shape no frame says where it is.
+    #[test]
+    fn a_pass_located_at_hints_takes_two_that_the_shape_bears_out_and_no_other_place() {
+        let scene = periodic_scene();
+        let mut first = Tracker::new();
+        for k in 0..30u32 {
+            first.register_frame(&observe(&scene, &at_x(k as f32 * 3.0), k + 1));
+        }
+        let kept: Vec<PlaceFrame> = first.keyframes().iter().map(|k| PlaceFrame { stored: k.id, frame: k.without_points(), picture: [].into() }).collect();
+        let again = || {
+            let mut t = Tracker::from_keyframes(first.config.clone(), kept.iter().cloned().map(|f| Keyframe::from_data(f.frame)).collect());
+            assert!(t.begin_locating_at_hints());
+            t
+        };
+        let hint = |x: f32| Some(PoseHint { pose: at_x(x), kind: HintKind::Prior });
+        let see = |t: &mut Tracker, x: f32, seed: u32, hint| t.register_with(&observe(&scene, &at_x(x), seed), None, hint);
+
+        // Without a hint nothing is placed, however well the frame fits somewhere.
+        let mut t = again();
+        for k in 0..6 {
+            assert!(see(&mut t, 30.0, 100 + k, None).locating, "frame {k}");
+        }
+        // One hint waits for a second; frames without one in between are followed by the shape.
+        assert!(see(&mut t, 30.0, 110, hint(31.0)).locating);
+        assert!(see(&mut t, 31.0, 111, None).locating);
+        assert_eq!(t.keyframes().len(), kept.len(), "nothing is stored before the lock");
+        let status = see(&mut t, 32.0, 112, hint(31.5));
+        assert!(!status.locating && status.state != TrackingState::Lost, "{status:?}");
+        assert!(status.current_pose.translation.distance(at_x(32.0).translation) < 0.8, "{status:?}");
+
+        // Hints the surface does not bear out, or that contradict each other, place nothing.
+        let mut t = again();
+        for (k, x) in [50.0, 50.0, 50.0, 30.0, 110.0, 30.0, 110.0].into_iter().enumerate() {
+            assert!(see(&mut t, 30.0, 120 + k as u32, hint(x)).locating, "hint {k}");
+        }
+        // An ordinary search afterwards is one again.
+        assert!(t.begin_locating() && !t.located_by_hints);
+    }
+
+    #[test]
+    fn place_frames_follow_what_is_discarded_and_do_not_outlive_the_poses() {
+        let scene = scene();
+        let mut pass = scanned_pass(&scene);
+        let ids: Vec<u64> = pass.keyframes().iter().map(|k| k.id).collect();
+        assert!(ids.len() >= 4);
+        let middle = ids[ids.len() / 2];
+        // (The last one was taken after the pass's last stored frame.)
+        let stored = [ids[0], middle, pass.next_frame_id()];
+        let frame = pass.keyframes()[0].without_points();
+        assert!(!pass.has_place_frames());
+        pass.set_place_frames(stored.iter().map(|&stored| PlaceFrame { stored, frame: frame.clone(), picture: [].into() }).collect());
+        let left = |t: &Tracker| -> Vec<u64> { t.place_frames().iter().map(|f| f.stored).collect() };
+        assert_eq!(left(&pass), stored);
+        let data = |t: &Tracker| -> Vec<KeyframeData> { t.keyframes().iter().map(Keyframe::to_data).collect() };
+        let key = poses_key(&data(&pass));
+        // What an undone or cut-off stretch brought does not count, until it is back.
+        pass.discard_from(middle);
+        assert_eq!(left(&pass), [ids[0]]);
+        assert_eq!(poses_key(&data(&pass)), key, "discarding moves nothing");
+        pass.set_discarded_many(&ids.iter().map(|&id| (id, false)).collect::<Vec<_>>());
+        assert_eq!(left(&pass), stored);
+        // A tracker made anew has other poses, or may have.
+        let mut moved = data(&pass);
+        assert!(!Tracker::from_keyframes(pass.config.clone(), moved.iter().cloned().map(Keyframe::from_data).collect()).has_place_frames());
+        moved[1].pose.translation.x += 0.001;
+        assert_ne!(poses_key(&moved), key);
+        moved.pop();
+        assert_ne!(poses_key(&moved), key);
     }
 
     #[test]

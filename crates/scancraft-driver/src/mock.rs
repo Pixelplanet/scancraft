@@ -292,6 +292,8 @@ struct SceneState {
     view_yaw: f32,
     /// Deterministic depth noise amplitude, mm ([`MockMotion::depth_noise_mm`]).
     depth_noise_mm: f32,
+    /// The print under the objects ([`MockMotion::paper`]).
+    paper: u64,
 }
 
 impl Default for SceneState {
@@ -309,6 +311,7 @@ impl Default for SceneState {
             static_clutter: false,
             view_yaw: 0.0,
             depth_noise_mm: 0.0,
+            paper: 0,
         }
     }
 }
@@ -902,6 +905,8 @@ fn shade_rgb(hit: Option<RayHit>, y: u32, height: u32, scene: &SceneState) -> [u
             light *= ao * ring;
             if h.pos.z < -0.5 {
                 Vec3::new(110.0, 115.0, 124.0)
+            } else if scene.paper != 0 {
+                Vec3::splat(230.0 * paper_at(scene.paper, h.pos))
             } else {
                 Vec3::new(168.0, 173.0, 180.0)
             }
@@ -976,6 +981,14 @@ fn shade_rgb(hit: Option<RayHit>, y: u32, height: u32, scene: &SceneState) -> [u
     ]
 }
 
+/// How bright print `paper` is at `p` (0.2-1): blots of 4 mm, no two spots alike.
+fn paper_at(paper: u64, p: Vec3) -> f32 {
+    let cell = |v: f32| (v / 4.0).floor() as i64 as u64;
+    let hash = cell(p.x).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ cell(p.y).wrapping_mul(0xC2B2_AE3D_27D4_EB4F) ^ paper;
+    let hash = (hash ^ (hash >> 31)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    0.2 + 0.8 * (hash >> 56) as f32 / 255.0
+}
+
 fn shade_ir(hit: Option<RayHit>, scene: &SceneState) -> u8 {
     let Some(h) = hit else {
         return 16;
@@ -989,6 +1002,7 @@ fn shade_ir(hit: Option<RayHit>, scene: &SceneState) -> u8 {
         _ => {}
     }
     let albedo = match h.material {
+        SceneMaterial::Turntable if scene.paper != 0 && h.pos.z > -0.5 => 200.0 * paper_at(scene.paper, h.pos),
         SceneMaterial::Turntable => 145.0,
         SceneMaterial::Vase => 195.0,
         SceneMaterial::Canister => 165.0,
@@ -1166,6 +1180,9 @@ pub struct MockMotion {
     /// at the default distance the object is a small part of the whole frame a NoSupport pass
     /// registers, and the static platter and desk then outvote it in both colour and ICP.
     pub camera_distance_mm: Option<f32>,
+    /// Handheld passes: the objects stand on printed paper (seen by the colour and the IR cameras);
+    /// every value is another print. 0 (default): a plain base.
+    pub paper: u64,
 }
 
 /// How the simulated turntable's turn rate varies from frame to frame
@@ -1303,6 +1320,7 @@ impl Default for MockMotion {
             turn_profile: TurnProfile::Constant,
             depth_noise_mm: 0.0,
             camera_distance_mm: None,
+            paper: 0,
         }
     }
 }
@@ -1591,6 +1609,7 @@ impl MockDevice {
             static_clutter: motion.static_clutter,
             view_yaw,
             depth_noise_mm: motion.depth_noise_mm,
+            paper: motion.paper,
         };
         let (mut rig, scene, turntable) = if !config.turntable_mode.is_turntable() {
             match motion.hand_turn {
@@ -1606,7 +1625,7 @@ impl MockDevice {
                 }
                 None => (
                     CameraRig::looking(640, 512, step * motion.orbit_step_rad, ORBIT_ELEVATION_DEG, motion.camera_distance_mm.unwrap_or(280.0)),
-                    SceneState::default(),
+                    SceneState { paper: motion.paper, ..SceneState::default() },
                     false,
                 ),
             }

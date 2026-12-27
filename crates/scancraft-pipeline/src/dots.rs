@@ -199,13 +199,20 @@ impl DotsPose {
         let min_points = Arc::new(AtomicUsize::new(MIN_DOT_POINTS_TO_START));
         let (depth, volume) = DotsDepth::gated(min_mm, max_mm, min_points.clone());
         let seen = depth.seen.clone();
-        Self { inner: PassPipeline { color_estimate_ms: None, depth: Box::new(depth), pose, color: None, auto: None, exported_rgb_keyframes: 0, withhold_pose: false, pose_leads: false, timing: None, dense_marker: None, pending: Vec::new(), last_fixed: None, previous_fixed: None, deferred_keyframes: Vec::new(), distance_samples_mm: None }, tracker: Tracker::new(), min_points, last_state: None, sensor_region: None, inner_region: None, region_seen: false, volume, start_again: false, seen, placed_with: 0, outer_started: false, seeded: false }
+        Self { inner: PassPipeline { color_estimate_ms: None, depth: Box::new(depth), pose, color: None, auto: None, exported_rgb_keyframes: 0, withhold_pose: false, pose_leads: false, places: None, timing: None, dense_marker: None, pending: Vec::new(), last_fixed: None, previous_fixed: None, deferred_keyframes: Vec::new(), distance_samples_mm: None }, tracker: Tracker::new(), min_points, last_state: None, sensor_region: None, inner_region: None, region_seen: false, volume, start_again: false, seen, placed_with: 0, outer_started: false, seeded: false }
     }
 
     /// A model started before the projector was lit is given up for a new one, as long as the
     /// outer tracker has not placed anything with it ([`crate::PipelineOptions::wide_dots`]).
     pub fn starting_again(mut self) -> Self {
         self.start_again = true;
+        self
+    }
+
+    /// This tracker's frames are kept with the pass, each with its colour picture, and Continue Pass
+    /// finds its place on them instead of on the laser lines ([`crate::PipelineOptions::dot_place`]).
+    pub fn placing_on_pictures(mut self, min_mm: f32, max_mm: f32) -> Self {
+        self.inner.places = Some(Box::new(crate::place::Places::new(min_mm, max_mm)));
         self
     }
 
@@ -279,6 +286,9 @@ impl PoseEstimator for DotsPose {
             if let Some(colour) = self.inner.pose.as_mut() {
                 colour.restart();
             }
+            if let Some(places) = self.inner.places.as_mut() {
+                places.clear();
+            }
             self.placed_with = 0;
             self.min_points.store(MIN_DOT_POINTS_TO_START, Ordering::Relaxed);
             // The new world starts on this frame: the region needs no moving but into the dot pair.
@@ -307,8 +317,16 @@ impl PoseEstimator for DotsPose {
         true
     }
 
-    fn set_outer_started(&mut self, started: bool) {
-        self.outer_started = started;
+    fn set_outer(&mut self, tracker: &Tracker) {
+        self.outer_started = tracker.has_model();
+        if let Some(places) = self.inner.places.as_mut() {
+            places.stored = tracker.next_frame_id();
+        }
+    }
+
+    fn place_frames(&mut self) -> Option<Vec<scancraft_slam::PlaceFrame>> {
+        let places = self.inner.places.as_mut()?;
+        Some(places.frames(&self.tracker))
     }
 
     /// The outer tracker locates (Continue Pass, Same Position): the dot tracker is seeded with
@@ -320,6 +338,15 @@ impl PoseEstimator for DotsPose {
     fn locate_in(&mut self, tracker: &Tracker) -> bool {
         if self.tracker.keyframes().iter().any(|k| !k.discarded) {
             return false;
+        }
+        // Continue Pass (not a new pass put into another one's place). The lines are no model for the
+        // dots: a pass without place frames has no place to find.
+        if let Some(places) = self.inner.places.as_mut().filter(|_| !matches!(tracker.seed_state(), scancraft_slam::SeedState::Pending { .. })) {
+            let frames = tracker.place_frames();
+            places.go_on_from(&frames);
+            self.tracker = Tracker::from_keyframes(self.tracker.config.clone(), frames.into_iter().map(|f| scancraft_slam::Keyframe::from_data(f.frame)).collect());
+            self.seeded = self.tracker.begin_locating_at_hints();
+            return self.seeded;
         }
         let points = tracker.model_points();
         // The stored views are `ir` poses; as starting guesses the small rotation to the dot
@@ -443,7 +470,7 @@ mod tests {
         let mut dots = DotsPose::new(200.0, 600.0, true);
         dots.inner.depth = Box::new(DensePatch);
         dots.inner.pose = Some(Box::new(TruePose));
-        let mut p = PassPipeline { color_estimate_ms: None, depth: Box::new(Lines), pose: Some(Box::new(dots)), color: Some(scancraft_color::ColorRecorder::default()), auto: None, exported_rgb_keyframes: 0, withhold_pose: false, pose_leads: false, timing: None, dense_marker: None, pending: Vec::new(), last_fixed: None, previous_fixed: None, deferred_keyframes: Vec::new(), distance_samples_mm: None };
+        let mut p = PassPipeline { color_estimate_ms: None, depth: Box::new(Lines), pose: Some(Box::new(dots)), color: Some(scancraft_color::ColorRecorder::default()), auto: None, exported_rgb_keyframes: 0, withhold_pose: false, pose_leads: false, places: None, timing: None, dense_marker: None, pending: Vec::new(), last_fixed: None, previous_fixed: None, deferred_keyframes: Vec::new(), distance_samples_mm: None };
         let mut tracker = Tracker::new();
         let mut worst = 0.0f32;
         for i in 1..=8u64 {
@@ -502,7 +529,7 @@ mod tests {
         let dots = DotsPose::new(200.0, 600.0, false);
         let mut dots = if again { dots.starting_again() } else { dots };
         dots.inner.depth = Box::new(LateProjector { lit: 5, seen: dots.seen.clone() });
-        dots.set_outer_started(outer_started);
+        dots.outer_started = outer_started;
         let empty = FrameGeometry { cloud: PointCloud::new(), depth: None, depth_cropped: false };
         (1..=12).filter(|&i| dots.estimate(&SensorFrame::new(i, i * 50), &empty, &Transform::default()).is_some() && i >= 5).count()
     }

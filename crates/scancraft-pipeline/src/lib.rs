@@ -12,6 +12,7 @@ pub mod depth_timing;
 pub mod dots;
 pub mod hybrid;
 pub mod parallel;
+mod place;
 pub mod room_light;
 pub mod turntable;
 
@@ -480,9 +481,8 @@ pub trait PoseEstimator: Send {
     fn marker_tracker(&self) -> Option<&scancraft_markers::MarkerTracker> {
         None
     }
-    /// Whether the tracker the poses go to has a model, in the world they have put it in (told
-    /// before each frame).
-    fn set_outer_started(&mut self, _started: bool) {}
+    /// The tracker the poses go to, as it is before the frame at hand.
+    fn set_outer(&mut self, _tracker: &Tracker) {}
     /// The tracker must first find its place in a model it holds or was seeded with
     /// (`Tracker::is_locating`; [`PassPipeline::start_locating`]). Returns whether this
     /// estimator's poses are in the tracker's frame from now on, so a fixed one may serve as the
@@ -491,6 +491,11 @@ pub trait PoseEstimator: Send {
     /// has located itself, then [`restart`](Self::restart) is called.
     fn locate_in(&mut self, _tracker: &Tracker) -> bool {
         true
+    }
+    /// The frames this estimator places the scanner by, if they are its own and not the pass's:
+    /// kept with the pass, a later capture finds its place on them ([`locate_in`](Self::locate_in)).
+    fn place_frames(&mut self) -> Option<Vec<scancraft_slam::PlaceFrame>> {
+        None
     }
     /// The tracker located itself without this estimator: drop whatever was built in a frame of
     /// its own and start over in the tracker's frame.
@@ -950,6 +955,8 @@ pub struct PassPipeline {
     /// The tracker is locating and the pose estimator places it ([`PoseEstimator::leads_locating`]):
     /// frames without a fixed pose wait (nothing is aligned by geometry until it comes).
     pose_leads: bool,
+    /// The pictures a later capture finds its place on ([`PipelineOptions::dot_place`]).
+    places: Option<Box<place::Places>>,
     /// Marker-placed dense depth: when each depth image was measured ([`depth_timing`]).
     timing: Option<DepthTiming>,
     /// Marker-placed dense depth: the tracker's fusion rules, handed over before the first frame.
@@ -1113,6 +1120,17 @@ impl PassPipeline {
     /// frames stop, live; a replay uses `Given` / `Online` planes, which never write.
     pub fn finish(&mut self) {
         self.depth.finish();
+    }
+
+    /// The capture is over: what a later one needs to find its place in this pass goes to the pass's
+    /// tracker ([`PoseEstimator::place_frames`]). One that never found its place leaves it as it was.
+    pub fn keep_place(&mut self, tracker: &mut Tracker) {
+        if tracker.is_locating() {
+            return;
+        }
+        if let Some(frames) = self.pose.as_mut().and_then(|p| p.place_frames()) {
+            tracker.set_place_frames(frames);
+        }
     }
 
     /// Like [`process`](Self::process), but the pose is found on `frame` as it is (the whole
@@ -1289,11 +1307,16 @@ impl PassPipeline {
             p.set_object_only(object.is_some());
             let pose_prepared = prepared.as_mut().and_then(|pf| pf.pose.take());
             let start = p.is_colour().then(std::time::Instant::now);
-            p.set_outer_started(tracker.has_model());
+            p.set_outer(tracker);
             let result = p.estimate_prepared(frame, &geometry, &tracker.current_pose, pose_prepared);
             self.color_estimate_ms = start.map(|t| t.elapsed().as_secs_f32() * 1000.0);
             result
         });
+        // A pass that keeps its pictures is placed again by them alone.
+        let hint = match self.places.as_mut().filter(|p| p.has_before() && tracker.is_locating()) {
+            Some(places) => places.find(frame, geometry.depth.as_ref()).map(|pose| PoseHint { pose, kind: HintKind::Prior }),
+            None => hint,
+        };
         if fuse && !withheld && self.resolve_motion(tracker, frame.timestamp_ms) {
             return None;
         }
@@ -1409,7 +1432,11 @@ impl PassPipeline {
             }
             tracker.register_with_fusion(&geometry.cloud, geometry.depth.as_ref(), hint, &backfill)
         } else if fuse {
-            tracker.register_with(&geometry.cloud, geometry.depth.as_ref(), hint)
+            let status = tracker.register_with(&geometry.cloud, geometry.depth.as_ref(), hint);
+            if let Some(places) = self.places.as_mut() {
+                places.note(frame, geometry.depth.as_ref(), &status);
+            }
+            status
         } else if recovery_only {
             tracker.register_recovery(&geometry.cloud, geometry.depth.as_ref(), hint)
         } else {
@@ -1731,6 +1758,12 @@ pub struct PipelineOptions {
     /// before the projector was lit is given up. Off by default, as every pass captured before the
     /// rule ran; the capture record keeps it per session (`wide_dots`).
     pub wide_dots: bool,
+    /// Cross Lines + Color / Feature ([`dot_place_default`]): the frames the dot tracker is placed by
+    /// are kept with the pass, each with its colour picture's features, and Continue Pass finds its
+    /// place on them ([`PassPipeline::keep_place`], `docs/architecture/scan-sessions.md`). Off by
+    /// default: a pass captured before the rule looked for its place on the laser lines, where it
+    /// never found one. The capture record keeps it per session (`dot_place`).
+    pub dot_place: bool,
     /// Colour tracking: the picture-only part of the colour observation (greyscale, corners,
     /// descriptors) is found ahead on the frame pool while the frames wait for the live AI mask
     /// (`mask_wait.rs`), instead of on the scan worker's thread when the frame is placed. Off by
@@ -1744,6 +1777,13 @@ pub struct PipelineOptions {
 /// tracks on the dot pattern (`docs/reports/2026-12-27-cross-lines-desk.md`).
 pub fn wide_dots_default(config: &ScanConfig) -> bool {
     config.light == LightSource::CrossLines && matches!(config.tracking, TrackingMode::Color | TrackingMode::Feature)
+}
+
+/// Whether a new capture with `config` finds its place again by [`PipelineOptions::dot_place`]: every
+/// handheld one that tracks on the dot pattern. (With a turntable the desk in the pictures stands
+/// still while the object turns: it would say a wrong place.)
+pub fn dot_place_default(config: &ScanConfig) -> bool {
+    wide_dots_default(config) && !config.turntable_mode.is_turntable()
 }
 
 /// What a Hybrid HD capture does with pixels whose fringes are too weak to read: in a pass that
@@ -2036,7 +2076,8 @@ pub fn pipeline_with(config: &ScanConfig, min_mm: f32, max_mm: f32, options: &Pi
         TrackingMode::Color | TrackingMode::Feature if config.light == LightSource::CrossLines => {
             let (lo, hi) = dots_range(config, min_mm, max_mm, options.wide_dots);
             let dots = dots::DotsPose::new(lo, hi, config.tracking == TrackingMode::Color);
-            Some(Box::new(if options.wide_dots { dots.starting_again() } else { dots }))
+            let dots = if options.wide_dots { dots.starting_again() } else { dots };
+            Some(Box::new(if options.dot_place && dot_place_default(config) { dots.placing_on_pictures(lo, hi) } else { dots }))
         }
         TrackingMode::Feature => None,
         // Marker tracking; Global Marker runs the step `options.global_markers` names.
@@ -2103,6 +2144,7 @@ pub fn pipeline_with(config: &ScanConfig, min_mm: f32, max_mm: f32, options: &Pi
         exported_rgb_keyframes: 0,
         withhold_pose: false,
         pose_leads: false,
+        places: None,
         timing,
         dense_marker,
         pending: Vec::new(),
