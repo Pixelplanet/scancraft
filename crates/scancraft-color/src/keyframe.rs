@@ -35,6 +35,9 @@ pub struct RgbKeyframe {
     pub sharpness: f32,
     /// Index of the depth frame whose pose was used.
     pub depth_frame_index: u64,
+    /// Pass-local id of the depth keyframe kept on this exact input.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub depth_keyframe_id: Option<u64>,
 }
 
 impl RgbKeyframe {
@@ -54,6 +57,7 @@ impl RgbKeyframe {
             sensor_pose,
             sharpness,
             depth_frame_index,
+            depth_keyframe_id: None,
         })
     }
 
@@ -147,6 +151,11 @@ impl KeyframeSelector {
     /// Offers a colour frame with its sensor pose (only frames the tracker accepted). Returns a
     /// keyframe when one is chosen. `sharpness` comes from [`frame_sharpness`].
     pub fn offer(&mut self, frame: &ColorFrame, camera: &Arc<ColorCamera>, sensor_pose: Transform, sharpness: f32, depth_frame_index: u64) -> Option<RgbKeyframe> {
+        self.offer_linked(frame, camera, sensor_pose, sharpness, depth_frame_index, None)
+    }
+
+    pub(crate) fn offer_linked(&mut self, frame: &ColorFrame, camera: &Arc<ColorCamera>, sensor_pose: Transform,
+        sharpness: f32, depth_frame_index: u64, depth_keyframe_id: Option<u64>) -> Option<RgbKeyframe> {
         self.level = Some(match self.level {
             Some(l) => 0.9 * l + 0.1 * sharpness,
             None => sharpness,
@@ -160,7 +169,9 @@ impl KeyframeSelector {
             return None;
         }
         let id = self.next_id;
-        self.candidates.push(RgbKeyframe::new(id, frame, camera.clone(), sensor_pose, sharpness, depth_frame_index)?);
+        let mut candidate = RgbKeyframe::new(id, frame, camera.clone(), sensor_pose, sharpness, depth_frame_index)?;
+        candidate.depth_keyframe_id = depth_keyframe_id;
+        self.candidates.push(candidate);
         let level = self.level.unwrap_or(sharpness);
         let sharp_enough = sharpness >= self.config.blur_ratio * level;
         if self.candidates.len() < self.config.window && !(sharp_enough && self.candidates.len() == 1 && self.last_pose.is_none()) {
@@ -215,9 +226,10 @@ mod tests {
         let first = sel.offer(&frame(0), &cam, at(0.0), 100.0, 1).expect("first sharp frame is kept at once");
         assert_eq!(first.id, 0);
         assert!(sel.offer(&frame(80), &cam, at(1.0), 100.0, 2).is_none(), "not moved enough");
-        assert!(sel.offer(&frame(160), &cam, at(20.0), 40.0, 3).is_none());
-        assert!(sel.offer(&frame(240), &cam, at(21.0), 120.0, 4).is_none());
-        let kf = sel.offer(&frame(320), &cam, at(22.0), 70.0, 5).expect("window complete");
+        assert!(sel.offer_linked(&frame(160), &cam, at(20.0), 40.0, 3, Some(13)).is_none());
+        assert!(sel.offer_linked(&frame(240), &cam, at(21.0), 120.0, 4, Some(14)).is_none());
+        let kf = sel.offer_linked(&frame(320), &cam, at(22.0), 70.0, 5, Some(15)).expect("window complete");
+        assert_eq!(kf.depth_keyframe_id, Some(14));
         assert_eq!((kf.id, kf.timestamp_ms, kf.depth_frame_index), (1, 240, 4));
         // camera_pose = sensor pose + extrinsic: the colour centre is 24 mm to the right.
         assert!((kf.center() - Vec3::new(21.0 + 24.0, 0.0, 0.0)).length() < 1e-4, "{}", kf.center());

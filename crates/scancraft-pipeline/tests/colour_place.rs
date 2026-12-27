@@ -105,7 +105,7 @@ fn store(t: &mut Tracker, f: &SensorFrame, pose: Transform) -> RgbKeyframe {
         }),
     );
     let id = status.keyframe.unwrap();
-    RgbKeyframe::new(
+    let mut picture = RgbKeyframe::new(
         id,
         rgb,
         rgb.camera.clone().unwrap(),
@@ -113,7 +113,9 @@ fn store(t: &mut Tracker, f: &SensorFrame, pose: Transform) -> RgbKeyframe {
         1.,
         f.frame_index,
     )
-    .unwrap()
+    .unwrap();
+    picture.depth_keyframe_id = Some(id);
+    picture
 }
 
 #[derive(PartialEq)]
@@ -232,4 +234,33 @@ fn print_on_the_support_cannot_place_a_moved_part() {
 #[test]
 fn replacing_a_part_on_a_printed_platter_stays_lost() {
     assert!(!run(2, Scene::Platter, 80));
+}
+
+#[test]
+fn only_the_kept_depth_frame_at_its_original_pose_can_back_a_picture() {
+    let mut t = Tracker::new();
+    let f = shaped(1, 0, false, 0);
+    let pic = store(&mut t, &f, at(0.));
+    let rgb = f.color.as_ref().unwrap();
+    let cloud = f.depth.as_ref().unwrap().to_point_cloud(150., 450.);
+    let mut recorder = scancraft_color::ColorRecorder::default();
+    let mut wrong = pic.clone();
+    wrong.sensor_pose = at(6.);
+    recorder.seed_places(vec![wrong]);
+    assert!(recorder.find_place(rgb, &cloud, &t).is_none());
+    let mut unlinked = pic.clone();
+    unlinked.depth_keyframe_id = None;
+    recorder.seed_places(vec![unlinked]);
+    assert!(recorder.find_place(rgb, &cloud, &t).is_none());
+
+    recorder.seed_places(vec![pic]);
+    assert!(recorder.find_place(rgb, &cloud, &t).is_some());
+    let mut replaced = t.keyframes().to_vec();
+    replaced[0].pose = at(15.);
+    let moved = Tracker::from_keyframes(Default::default(), replaced);
+    assert!(recorder.find_place(rgb, &cloud, &moved).is_none());
+    t.discard_from(0);
+    assert!(recorder.find_place(rgb, &cloud, &t).is_none());
+    t.rollback_capture(0);
+    assert!(recorder.find_place(rgb, &cloud, &t).is_none());
 }

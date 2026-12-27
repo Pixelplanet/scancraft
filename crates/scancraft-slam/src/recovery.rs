@@ -494,7 +494,8 @@ impl Tracker {
             return None;
         }
         let sample = search_points(source, SEARCH_FIT_POINTS);
-        let fit = point_to_plane::settled(&sample, target, print.pose, &[2. * gate, gate], self.config.iterations_per_gate);
+        // The picture selects a view. Only its depth pose starts the fit.
+        let fit = point_to_plane::settled(&sample, target, print.stored, &self.config.gates_mm, self.config.iterations_per_gate);
         let fit = self.beside(&sample, target, fit, point_to_plane::huber_scale(gate) as f32);
         let pivot = sample.iter().map(|p| p.0).sum::<Vec3>() / sample.len() as f32;
         let (deg, mm) = pivot_diff(&fit.pose, &print.pose, pivot);

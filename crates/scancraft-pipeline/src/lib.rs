@@ -1279,7 +1279,7 @@ impl PassPipeline {
             // The colour camera is calibrated against the dot pair's frame, the pose is the `ir`
             // frame's (`SensorFrame::dots_to_ir`).
             let pose = frame.dots_to_ir.map_or(status.current_pose, |t| compose(&status.current_pose, &t));
-            c.observe(frame, &pose);
+            c.observe_linked(frame, &pose, status.keyframe);
         }
         Some(status)
     }

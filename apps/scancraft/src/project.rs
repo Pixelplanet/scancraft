@@ -1064,6 +1064,8 @@ struct RgbKeyframeManifestEntry {
     camera_pose: Transform,
     sharpness: f32,
     depth_frame_index: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    depth_keyframe_id: Option<u64>,
 }
 
 /// The number of a colour picture file written by this app (`view-000012.jpg`, `kf-3.jpg`).
@@ -1115,6 +1117,7 @@ fn write_rgb_keyframes(dir: &Path, id: u32, kfs: &[scancraft_color::RgbKeyframe]
             camera_pose: kf.camera_pose,
             sharpness: kf.sharpness,
             depth_frame_index: kf.depth_frame_index,
+            depth_keyframe_id: kf.depth_keyframe_id,
         };
         entries.push(serde_json::to_value(entry).map_err(|e| e.to_string())?);
     }
@@ -1177,6 +1180,7 @@ fn read_rgb_keyframes(dir: &Path, manifest_rel: &str) -> Result<(Vec<scancraft_c
             camera_pose: e.camera_pose,
             sharpness: e.sharpness,
             depth_frame_index: e.depth_frame_index,
+            depth_keyframe_id: e.depth_keyframe_id,
         });
     }
     out.reverse();
@@ -2917,10 +2921,10 @@ mod tests {
         for row in depth.data.chunks_exact_mut(320).skip(55).take(140) {
             row[85..235].fill(27000);
         }
-        let picture = RgbKeyframe::new(1, &rgb, rgb.camera.clone().unwrap(), Transform::default(), 1., 1).unwrap();
+        let mut picture = RgbKeyframe::new(1, &rgb, rgb.camera.clone().unwrap(), Transform::default(), 1., 1).unwrap();
         let cloud = depth.to_point_cloud(150., 450.);
         let mut tracker = Tracker::new();
-        tracker.register_with(&cloud, Some(&depth), None);
+        picture.depth_keyframe_id = tracker.register_with(&cloud, Some(&depth), None).keyframe;
         let keyframes = tracker.keyframes().iter().map(Keyframe::to_data).collect();
         let mut meta = PassMeta::new(ScanConfig::default(), None, PassStart::Moved);
         meta.alignment = AlignState::Reference;

@@ -14,6 +14,7 @@ pub(crate) struct Index {
 
 #[derive(Debug, Default)]
 struct View {
+    id: u64,
     pose: Transform,
     features: Vec<Feature>,
     points: Vec<Vec3>,
@@ -145,6 +146,15 @@ impl View {
     }
 }
 
+fn kept(
+    model: &[scancraft_slam::Keyframe],
+    id: u64,
+    pose: Transform,
+) -> Option<&scancraft_slam::Keyframe> {
+    let k = &model[model.binary_search_by_key(&id, |k| k.id).ok()?];
+    (k.is_keyframe() && !k.discarded && k.pose == pose).then_some(k)
+}
+
 impl Index {
     pub(crate) fn find(
         &mut self,
@@ -175,35 +185,16 @@ impl Index {
                 .par_iter()
                 .chain(stored.par_iter())
                 .filter_map(|k| {
-                    // Texture selection and depth storage have different
-                    // cadences. Project the closest retained dense view into
-                    // this camera. Coarse ICP voxels leave holes here.
-                    let distance = |v: &scancraft_slam::Keyframe| {
-                        v.pose.translation.distance(k.sensor_pose.translation)
-                            + 200. * v.pose.rotation.angle_between(k.sensor_pose.rotation)
-                    };
-                    let depth = model
-                        .iter()
-                        .filter(|v| !v.discarded && v.is_keyframe())
-                        .min_by(|a, b| distance(a).total_cmp(&distance(b)))?;
-                    if depth.pose.rotation.angle_between(k.sensor_pose.rotation) > 0.15
-                        || depth.pose.translation.distance(k.sensor_pose.translation) > 50.
-                    {
-                        return None;
-                    }
+                    let id = k.depth_keyframe_id?;
+                    let depth = kept(model, id, k.sensor_pose)?;
                     let image = decode_jpeg(&k.jpeg)?;
-                    let inv = k.sensor_pose.inverse();
-                    let view = View::project(
+                    let mut view = View::project(
                         &image,
                         &k.camera,
-                        depth.sensor_points().into_iter().map(|(p, n)| {
-                            (
-                                inv.transform_point3(depth.pose.transform_point3(p)),
-                                inv.rotation * depth.pose.rotation * n,
-                            )
-                        }),
-                        k.sensor_pose,
+                        depth.sensor_points().into_iter(),
+                        depth.pose,
                     );
+                    view.id = id;
                     (view.points.len() >= 12).then_some(view)
                 })
                 .collect();
@@ -212,6 +203,7 @@ impl Index {
         let mut hits: Vec<_> = self
             .views
             .par_iter()
+            .filter(|v| kept(model, v.id, v.pose).is_some())
             .filter_map(|v| current.against(v).map(|(n, p, c)| (n, p, c, v.pose)))
             .collect();
         hits.sort_by_key(|h| std::cmp::Reverse(h.0));
