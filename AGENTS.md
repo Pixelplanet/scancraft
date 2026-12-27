@@ -1547,3 +1547,13 @@ driver 71 + revopoint 213, app 1013 passed, Windows cross-check exit 0. No Windo
   `ui_viewport::object_gesture`); clicks correct it, a box voids earlier clicks (`AiPicking::counting_picks`), and very
   little kept after clicks alone warns. Same pass with one box: 456,312 points, the whole controller; the other pass
   422,950. Script steps `aipicture`, `aiclick`, `ainot`, `aibox`, `onlyobject`, `objectpicture`. A real scan is open.
+- 2026-12-27 (agent pool, branch `agent/j-20261227-202525-3ff0`) — **One picture may wait for the live AI mask**
+  (`docs/reports/2026-12-27-one-picture-waits.md`): a slot (mutex + condvar) replaces the jobs channel and holds one
+  picture while the measured pace says the AI keeps up (smoothed AI time per answer vs smoothed picture distance,
+  first 3 answers left out, mean of last 8, enter at 90 %, exit at 100 %, 4 samples each); a newer picture takes a
+  waiting one's place; clicks/boxes/resets unchanged and never wait in the slot; reset/pause/AI-off/pace-turn drop a
+  waiter, and a dropped runner only closes the slot so the helper still runs a handed-over picture once before it
+  exits (a click survives a preview restart — without that, two only_object tests stalled one run in four); the reply
+  channel holds two answers; `frames_waited` (optional) in capture.json. 13 simulator tests with a channel-driven
+  stand-in (48/33 ms at 47 ms: 13 of 40 lost before, 4 during the ramp then none, 14 waited; a 120 ms AI identical to
+  today). No GPU, no scanner, no window.
