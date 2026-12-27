@@ -2789,7 +2789,14 @@ impl ScanCraftApp {
         let crate::storage::Store::Bundle { work, dir } = &self.project.store else { return false };
         let deleted: Vec<String> = self.deleted_passes().into_iter().map(scancraft_io::project::pass_dir).collect();
         let of_deleted = |f: &std::path::Path| f.parent().and_then(|p| p.file_name()).is_some_and(|n| deleted.iter().any(|d| n == d.as_str()));
-        raw_files_in(dir).iter().any(|f| !of_deleted(&f.0)) && work.lock().is_ok_and(|w| !w.held_contents().includes(scancraft_io::bundle::Item::RawRecordings))
+        let raw = match try_raw_files_in(dir) {
+            Ok(files) => files.iter().any(|f| !of_deleted(&f.0)),
+            Err(e) => {
+                log::warn!("could not list the working folder's raw recordings in {}; treating them as present: {e}", dir.display());
+                true
+            }
+        };
+        raw && work.lock().map(|w| !w.held_contents().includes(scancraft_io::bundle::Item::RawRecordings)).unwrap_or(true)
     }
 
     /// "raw scan recordings (1.2 GB in <folder>)" when this tab's staging folder holds some (they
@@ -6166,7 +6173,17 @@ impl ScanCraftApp {
                     self.selection = Some(Node::Merged);
                     self.say(Tone::Success, message);
                 }
-                JobResult::Saved { path, name, message, store } => {
+                JobResult::Saved { path, name, message, store, raw_renames } => {
+                    // Raw recordings that took a free name while staging (rule 8): the open
+                    // tab's pass fields point at the new names too, so the next save names the
+                    // same files (the capture records were pointed at them by the save itself).
+                    for r in &raw_renames {
+                        for p in &mut self.passes {
+                            if p.id == r.pass {
+                                crate::app::project_ops::apply_raw_rename_to_meta(&mut p.meta, r);
+                            }
+                        }
+                    }
                     // Saved somewhere else: the tab moves there; the old place is let go (a
                     // bundle's old working folder removed).
                     if let Some(store) = store {
@@ -6202,15 +6219,8 @@ impl ScanCraftApp {
                     self.unread_replaced();
                     // Staged raw recordings moved into the project: the staging folder goes
                     // (it stays while one of them could not be moved).
-                    if self.project.store.data_dir().is_some() {
-                        if let Some(staging) = self.project.staging.take() {
-                            if crate::app::staging_holds_raw(&staging) {
-                                self.project.staging = Some(staging);
-                            } else {
-                                let _ = std::fs::remove_dir_all(&staging);
-                            }
-                        }
-                    }
+                    let data_dir = self.project.store.data_dir();
+                    crate::app::clear_saved_staging(data_dir.as_deref(), &mut self.project.staging);
                     self.tool = None;
                     // Raw recordings that could not be moved into the project: the tab stays open
                     // (closing it would delete them) and the project counts as unsaved.
@@ -6261,7 +6271,7 @@ impl ScanCraftApp {
                 JobResult::TrackedAgain(done) => self.tracked_again(done),
                 JobResult::Opened(opened) => self.install_project(*opened),
                 JobResult::Imported(scan) => self.install_imported(*scan),
-                JobResult::AddedProject { name, passes } => self.install_added(name, passes),
+                JobResult::AddedProject { name, passes, notice } => self.install_added(name, passes, notice),
                 JobResult::Exported(message) => self.say(Tone::Success, message),
                 JobResult::Failed(message) => {
                     // A failed save must not close the tab it was for, nor quit, nor stay
@@ -6370,22 +6380,73 @@ pub(crate) const REMOVE_WAIT: Duration = Duration::from_secs(30);
 /// The status line while a disconnect still stops the scanner.
 const DISCONNECTING: &str = "Disconnecting…";
 
-/// The raw recordings in the pass folders of `dir` (a staging folder): (path, size).
-pub(crate) fn raw_files_in(dir: &std::path::Path) -> Vec<(std::path::PathBuf, u64)> {
+#[cfg(test)]
+thread_local! {
+    /// One enumeration error on this thread, for the saved-staging cleanup regression.
+    static FAIL_RAW_ENUMERATION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The raw recordings in the pass folders of `dir` (a staging folder): (path, size). Every
+/// enumeration and metadata error is returned: a partial list must never prove that none exist.
+pub(crate) fn try_raw_files_in(dir: &std::path::Path) -> std::io::Result<Vec<(std::path::PathBuf, u64)>> {
+    #[cfg(test)]
+    if FAIL_RAW_ENUMERATION.with(|fail| fail.replace(false)) {
+        return Err(std::io::Error::new(std::io::ErrorKind::Other, "injected raw-folder enumeration error"));
+    }
     let mut files = Vec::new();
-    for pass in std::fs::read_dir(dir).into_iter().flatten().flatten().filter(|e| e.file_name().to_string_lossy().starts_with("pass-")) {
-        for f in std::fs::read_dir(pass.path()).into_iter().flatten().flatten() {
+    for pass in std::fs::read_dir(dir)? {
+        let pass = pass?;
+        if !pass.file_name().to_string_lossy().starts_with("pass-") {
+            continue;
+        }
+        for f in std::fs::read_dir(pass.path())? {
+            let f = f?;
             if f.file_name().to_str().is_some_and(scancraft_io::capture::is_raw_stream_name) {
-                files.push((f.path(), f.metadata().map(|m| m.len()).unwrap_or(0)));
+                files.push((f.path(), f.metadata()?.len()));
             }
         }
     }
-    files
+    Ok(files)
 }
 
-/// Whether a staging folder still holds a raw recording.
+/// The raw recordings for displays and recovery lists. Safety-critical moves and cleanup use
+/// [`try_raw_files_in`] directly, so an error cannot turn into an empty list there.
+pub(crate) fn raw_files_in(dir: &std::path::Path) -> Vec<(std::path::PathBuf, u64)> {
+    try_raw_files_in(dir).unwrap_or_else(|e| {
+        log::warn!("could not list the raw recordings in {}: {e}", dir.display());
+        Vec::new()
+    })
+}
+
+/// Whether a staging folder still holds a raw recording. An enumeration error means "may still
+/// hold one", never "proven empty"; only a missing top-level folder is known to hold nothing.
 pub(crate) fn staging_holds_raw(dir: &std::path::Path) -> bool {
-    !raw_files_in(dir).is_empty()
+    match try_raw_files_in(dir) {
+        Ok(files) => !files.is_empty(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => {
+            log::warn!("could not list the raw recordings in {}; keeping the folder: {e}", dir.display());
+            true
+        }
+    }
+}
+
+/// The staging cleanup after a successful save. A folder that may still hold a recording stays
+/// referenced by the tab, so a later save or close can retry instead of losing the only copy.
+pub(crate) fn clear_saved_staging(data_dir: Option<&std::path::Path>, staging: &mut Option<std::path::PathBuf>) {
+    if data_dir.is_some() {
+        if let Some(dir) = staging.take() {
+            if staging_holds_raw(&dir) {
+                *staging = Some(dir);
+            } else if let Err(e) = std::fs::remove_dir_all(&dir) {
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    return;
+                }
+                log::warn!("could not remove the saved staging folder {}; keeping it for a retry: {e}", dir.display());
+                *staging = Some(dir);
+            }
+        }
+    }
 }
 
 /// Staging folders (`<working-folder root>/captures/<pid>-<ms>`) of ScanCraft processes that are
@@ -6444,6 +6505,12 @@ pub(crate) fn write_capture_files_now(capture: &crate::capture::SharedCapture, i
 /// Removes a closed tab's staging folder (raw streams of a project that was never saved).
 pub(crate) fn remove_staging(dir: Option<std::path::PathBuf>) {
     if let Some(dir) = dir {
+        // Never a folder that may hold data of a save that was interrupted (the user can choose
+        // any folder as a save target, this one included).
+        if scancraft_io::workdir::holds_save_data(&dir) {
+            log::warn!("not removing {}: it holds a save that was interrupted", dir.display());
+            return;
+        }
         if let Err(e) = std::fs::remove_dir_all(&dir) {
             log::warn!("could not remove {}: {e}", dir.display());
         }
@@ -17610,6 +17677,72 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// F3: a leftover working folder that holds an interrupted save used to be read as it lay (a
+    /// mix) or called discardable ("it holds no changes; discard it"), and Discard refused it, so
+    /// the entry could not be removed. Now the recovery settles the save before anything is read
+    /// and never calls such a folder discardable; once the save is settled the entry can go.
+    #[test]
+    fn a_leftover_holding_an_interrupted_save_is_settled_before_it_is_read() {
+        let dir = temp_dir("recovery-save-data");
+        let root = dir.join("work");
+        let mut app = app();
+        app.prefs.work_root = Some(root.clone());
+        add_fixed_pass(&mut app, 1, table_and_block(), Transform::default());
+        let parts = dir.join("parts");
+        std::fs::create_dir_all(&parts).unwrap();
+        let bundle = parts.join("Bracket.scancraftz");
+        app.save_project(bundle.clone());
+        finish_job(&mut app);
+        app.shutdown();
+        let wd = leftover_of(&bundle, &root, None);
+        // The bundle's folder is gone: the folder opens as a recovered copy (recover_as_copy).
+        std::fs::rename(&parts, dir.join("parts-old")).unwrap();
+        // An incomplete folder (the old code would call it discardable) ...
+        let state_path = wd.join(scancraft_io::workdir::STATE_FILE);
+        let mut state: serde_json::Value = serde_json::from_slice(&std::fs::read(&state_path).unwrap()).unwrap();
+        state["complete"] = serde_json::json!(false);
+        std::fs::write(&state_path, serde_json::to_vec(&state).unwrap()).unwrap();
+        // ... that holds a crashed save: record + staged files, nothing swapped yet (rule 3 puts
+        // a held file back at once while the app runs, so only a crash leaves this state).
+        let project = wd.join("Bracket.scancraft");
+        let old = std::fs::read(&project).unwrap();
+        let mut value: serde_json::Value = serde_json::from_slice(&old).unwrap();
+        value["name"] = serde_json::json!("SettledSave");
+        let new = serde_json::to_vec(&value).unwrap();
+        scancraft_io::fsutil::save::interrupted_save_for_test(
+            &wd,
+            "Bracket.scancraft",
+            &[("pass-1/from-save.txt", b"from the interrupted save"), ("Bracket.scancraft", new.as_slice())],
+            &[],
+        );
+        assert!(scancraft_io::workdir::holds_save_data(&wd));
+
+        let mut next = self::app();
+        next.prefs.work_root = Some(root.clone());
+        next.recover_project(wd.clone());
+        finish_job(&mut next);
+        // The save was settled BEFORE the read: the new project file is what was opened (no mix),
+        // and the folder is not called discardable.
+        assert_eq!(next.passes.len(), 1, "{}", next.status);
+        assert!(
+            next.project.name.contains("SettledSave"),
+            "the settled project file was read, not the old one: {}",
+            next.project.name
+        );
+        assert!(next.status.contains("Save asks for a new place"), "{}", next.status);
+        assert!(!next.status.contains("discard it"), "{}", next.status);
+        assert!(!scancraft_io::workdir::holds_save_data(&wd), "the save was settled");
+        assert_eq!(
+            std::fs::read(wd.join("pass-1").join("from-save.txt")).unwrap(),
+            b"from the interrupted save",
+            "the settle finished the save: the staged file is in place"
+        );
+        // Once the save is settled the entry can be removed (F3: it could not be before).
+        scancraft_io::workdir::discard(&wd).unwrap();
+        assert!(!wd.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn a_bundle_whose_drive_is_there_is_never_called_unreachable() {
         use super::project_ops::path_root;
@@ -19385,7 +19518,8 @@ pub(crate) mod tests {
         std::fs::create_dir_all(folder.join("pass-1/raw.bin")).unwrap();
         app.save_project(folder.clone());
         wait_for_jobs(&mut app, Duration::from_secs(60));
-        assert!(app.status.contains("still in"), "the save says the recordings are not in the project: {}", app.status);
+        assert!(app.status.contains("nothing was published"), "the save without its recordings was published: {}", app.status);
+        assert!(app.project.path.is_none(), "a project without its raw recording got a place: {}", app.status);
         assert_eq!(app.project.staging.as_deref(), Some(staging.as_path()));
         assert_eq!(file_len(&staging.join("pass-1/raw.bin")), session0);
         // Closing would delete them: it asks first.
@@ -19394,22 +19528,23 @@ pub(crate) mod tests {
         assert_eq!(app.close_prompt, Some(ClosePrompt::Tab), "the tab closed without asking");
         assert!(app.staged_raw_note().is_some_and(|n| n.contains(&staging.display().to_string())));
         app.close_prompt = None;
-        // Continuing the pass now records into the project, into a file of its own (the first
-        // session's file is still in staging).
+        // No project place was published, so Continue appends to the retained recording in the
+        // current capture folder (staging), rather than writing into the refused target.
         continue_pass(&mut app, id, 6);
         recorded(&app, id);
-        assert!(folder.join("pass-1/raw-1.bin").is_file(), "the continued session has its own file");
-        // The next save that can, moves the first session in; nothing is lost or mixed.
+        let continued_size = file_len(&staging.join("pass-1/raw.bin"));
+        assert!(continued_size > session0, "the continued session did not append to the retained recording");
+        // The next save that can, moves the whole recording in; nothing is lost or mixed.
         std::fs::remove_dir(folder.join("pass-1/raw.bin")).unwrap();
         app.save_project(folder.clone());
         wait_for_jobs(&mut app, Duration::from_secs(60));
         assert!(app.project.staging.is_none() && !staging.exists() && !app.dirty(), "{}", app.status);
-        assert_eq!(file_len(&folder.join("pass-1/raw.bin")), session0);
+        assert_eq!(file_len(&folder.join("pass-1/raw.bin")), continued_size);
         let rows = logged(&app, id);
         release(&mut app);
         let r = crate::replay::replay_pass(&folder, id, crate::replay::ReplayFrames::Logged).unwrap();
         let c = r.comparison.unwrap();
-        println!("two-file replay: {} rows, {} missing; {c:?}", r.rows.len(), r.missing);
+        println!("continued replay: {} rows, {} missing; {c:?}", r.rows.len(), r.missing);
         assert_eq!((r.rows.len(), r.missing), (rows, 0));
         assert!(c.state_differs == 0 && c.max_translation_mm < 0.05, "{c:?}");
         assert!(r.rows.iter().any(|r| r.segment == 1), "the continued session was replayed");
@@ -23126,5 +23261,18 @@ pub(crate) mod tests {
     mod review {
         use super::*;
         include!("review_tests.rs");
+    }
+
+    /// The memory a save needs (open-issues 4.18) and the leftover files of a killed save.
+    mod save_memory {
+        use super::*;
+        include!("save_memory_tests.rs");
+    }
+
+    /// The interrupted-save matrix: a save stopped or failed at every file operation, then
+    /// opened like the app does (open-issues 4.18, review findings 1-2).
+    mod save_recovery {
+        use super::*;
+        include!("save_recovery_tests.rs");
     }
 }

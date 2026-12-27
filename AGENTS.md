@@ -1220,3 +1220,112 @@ scan, save, exact replay); plug/unplug, a moving-scanner scan and the review fin
   `a_platter_stopped_during_an_unpaused_loss_recovers`, the new line passes it — better in that one place,
   worse nowhere). Point 7 written down (open-issues 4.18). Slam suite 196 passed, 9 ignored; pipeline 194
   passed, 24 ignored; app Continue tests 26 passed, 1 ignored. Simulator only, no scanner.
+- 2026-12-26 (agent pool, branch `agent/j-20261225-215824-67b9`) — **Saving a long session no longer
+  holds a second copy of all its pictures** (`docs/reports/2026-12-26-save-memory.md`, open-issues 4.18):
+  a save built full copies of every pass's keyframes, views, clouds, merged model and mesh before
+  writing (measured +207.8 MB over idle at 10 simulated passes, growing with the passes; the tester's
+  15-pass session reached 7.3 GB and was killed on an 8 GB computer). Now `SaveInput` shares the merged
+  model and mesh as `Arc`, and `write_project` loops the passes once, snapshotting one pass's keyframes
+  under its tracker lock and streaming `keyframes.bin`, `views.bin`, the mask, the cleaned counts and
+  the surface PLY record by record (`AtomicFile`, `KeyframesWriter`, `KeyframeViewsWriter`,
+  `save_surface_ply_binary`, `ObjectMask::write_to`); the project file is written last, inside the same
+  all-or-nothing staging. Measured after: +13.8 MB at 10 passes (9 % of idle, target 15 %), flat
+  against the pass count; files byte for byte identical (folders and `.scancraftz`, A/B compared).
+  The first leftover clean-up was found unsafe by independent review and replaced on the next branch;
+  see the following entry. Open: re-measure the tester's real 15-pass case in the app; opening still
+  holds every keyframe once (measured, no second copy there).
+- 2026-12-26 (agent pool, branch `agent/j-20261226-010203-e1ad`) — **Interrupted saves recover before
+  anything is deleted** (same report, open-issues 4.18): the review reproduced deletion of the only old
+  and new copies between the two renames, and deletion of user/nested-project files by the recursive
+  suffix cleanup. A save now writes `.scancraft-save.json` with owner and old/new SHA-256 before its
+  first rename and `.scancraft-save.done` after placement. Open and Save recover first: all old copies
+  go back while the project file is the recorded old one, a first save rolls forward only when every
+  file verifies, and only a completed save's journal-listed hash-proven leftovers are removed. No
+  record means touch nothing; unclear files, third/missing project versions and journals stay, and
+  overlapping active saves keep their guard. Raw recordings are hard-linked or copied before the
+  project file in every folder/bundle save arm, but their staging originals go only after the whole
+  save succeeds; staging errors publish nothing and the next save retries them. A recorder registers
+  before opening its file, an active recorder refuses the save and cannot be unlinked, and raw-folder
+  enumeration errors keep the staging folder. Read-only open writes nothing and content-checks what
+  it read. Stop/fail matrices cover every hooked `fsutil` operation of
+  `project::save_carrying` in both link modes for overwrite, first save, Save As, added/removed files,
+  identical project JSON and repeated saves; the app's ZIP rewrite and raw-copy helper have focused
+  regressions, not their own stop matrices (equivalent per-operation matrices for those two app
+  sequences stay open). A failed first Save as Bundle keeps its already-written working folder and
+  names it in the error, so the ZIP failure cannot remove the only copy of a new scan. The streamed
+  bytes and low-memory test are unchanged.
+  Safe limit: an unrecorded staged file from a failure before the journal exists stays and blocks a
+  retry rather than being truncated; its fate is a manual decision.
+- 2026-12-26 (agent pool, branch `agent/j-20261226-054114-ffea`) — **Saving again after an
+  interrupted save always works** (report `docs/reports/2026-12-26-save-memory.md` rewritten): the
+  reviewed recovery (hash record of all files, `.save.tmp`/`.old.tmp`, rollback, done mark) was
+  refused because a left staged file blocked every later save until the user deleted files by hand
+  (full drive, kill while writing, rollback leftovers); the two fault tests failed on that branch.
+  New design (`crates/scancraft-io/src/fsutil/save.rs`, fsutil.rs 2694 → 800 lines plus save.rs): a save writes
+  the whole new set into its own `.scancraft-save-<id>/` folder, records it in `commit.json`
+  (paths + byte lengths in swap order, project file last, optional flags, removals, owner, SHA-256
+  of the old and new project file only), then swaps it in with replacing renames, project file
+  last; an interrupted swap is only ever **finished**, never undone. Open (with the lock) and every
+  save settle the folders first: a recorded swap whose project file is the recorded old or new one
+  is finished; a third project version or no valid record is set aside as
+  `unfinished-save-<date>-<n>/` (one plain sentence, never blocks, never read as project, not
+  bundled, not mentioned again); a folder of a maybe-running program is left untouched and refuses
+  with one sentence. A save that fails before its record deletes its own folder at once; one that
+  fails mid-swap keeps record and folder and says saving again (or opening) finishes it; a failed
+  removal keeps the record too (the fail matrix caught the lost removal). Read-only open writes
+  nothing. Kept: streamed writing, low memory, byte-identical files, raw recordings linked/copied
+  before the project file (not into the save folder) with originals removed only after success, the
+  recorder registering before open, a failed first Save as Bundle keeping its working folder, the
+  user's files and nested projects never touched. The matrices stop/fail at every hooked operation
+  for six scenarios plus an old app version in between, and after every case require a clean Save
+  to succeed and leave exactly its own files.
+- 2026-12-26 (agent pool, branch `agent/j-20261226-113236-2cf8`) — **The eight reviewed save-recovery flaws fixed** (report `docs/reports/2026-12-26-save-memory.md`, section "Review fixes"): unreadable is not "no record" (four record states, ~2 s retry then one plain sentence; damaged record kept with a "may hold files of two saves" sentence; newer format refuses); a record names the folders it `supersedes` and carries open removals, so an old record never acts after a newer save succeeded; every place's earlier state (length + change time, 2 s tolerance, whole hours equal) plus a first/last-64-KiB fingerprint guards overwrites and removals; a vanished staged file is believed only in order and against its fingerprint; a remote owner counts as gone once this process holds the project lock (registry), the read-only look only while the lock file names them; a recorded-but-not-swapped first save counts as taken for Save As; a bundle working folder with save data is offered for recovery, never auto-discarded (all deletion paths audited); the read-only open verifies instead of calling a mix complete. Two rules written into `save.rs`: nothing is deleted unless certain it belongs to the interrupted save, and no state blocks saving or opening for ever. Matrices extended across two interrupted saves (38.7 s), save speed unchanged (10-pass bench, interleaved A/B), memory target still pinned. Windows GNU cross-check passed; no Windows run, no scanner.
+- 2026-12-26 (same branch, second review pass) — **Follow-up fix in the save library**: a removal
+  whose target's content could not be read as the record was written kept an empty fingerprint and
+  ran on the place stamp alone (reachable on Windows when another program holds the file open);
+  `swap_in` now skips it (rule a: nothing is deleted unless certain). Test failed first, then the
+  fix; scancraft-io 120, driver 289, app 1004+1 passed, Windows cross-check exit 0. Report:
+  `docs/reports/2026-12-26-save-memory.md` "Follow-up review finding".
+- 2026-12-26 (agent pool, branch `agent/j-20261226-113236-2cf8`, run 3) — **Save recovery
+  simplified** (report `docs/reports/2026-12-26-save-memory.md` rewritten): the third review's 14
+  findings are answered by one rule instead of more states — a save that cannot finish goes back
+  at once, so an unfinished swap exists only after a crash or power loss. Record format 2: swap
+  file by file (old file into the save folder's `old/` first, project file last), any error while
+  running puts everything back and says the disk is unchanged, an open or save then finishes
+  (every staged file whole) or puts back (every old file there), finishing preferred, and what
+  fits neither is moved aside as `unfinished-save-<date>-<n>/` with one sentence — never a block.
+  One record at a time (supersedes, carried removals, record order gone); raw recordings: a failed
+  copy removes its partial, an existing destination is judged (same recording → the longer stays;
+  other content → a free name the capture record points at) instead of refusing. `save.rs` 2366 →
+  1535 lines (tests moved to `fsutil/save/tests.rs`); kill/error/second-error matrices and all 14
+  findings pinned by tests; io 122, driver 71 + revopoint 217, app 1009+1 passed, Windows
+  cross-check exit 0. No Windows run, no scanner.
+- 2026-12-26 (same branch, run 4) — **The fourth review's eight findings fixed** (report
+  `docs/reports/2026-12-26-save-memory.md`, section "Fourth review"): whole-content SHA-256
+  instead of 64 KiB-edge fingerprints and "swapped or not" from the staged file's existence (F1);
+  the go-back restores every file it can and reports the one it cannot, the old hash is read with
+  the ~2 s retries and an unreadable place fails the save before the record (F2); Add Project
+  converts to the project root and settles like Open, with a read-only fallback (F3, F4);
+  set-aside retries and always says its sentence, a save never writes a second record beside one
+  that could not be disposed of (F5); a failed first save removes what it staged in the target
+  (F6); one test per previously untested rule, each proven by switching the rule off (F7); the
+  wording documents corrected (F8). Also: a finished swap whose clean-up failed is never put back
+  by a later open, and the rule-8 free-name branch rolls the capture records back on failure and
+  forwards them on success. The final verification round caught two faults of these changes, both
+fixed with tests: the capture-record snapshot locked every pass (now only the records a free name
+points at), and an unreadable removal target was skipped silently while the save claimed success
+(now the save fails before the record, like a file's old content). `save.rs` 1535 → 1701,
+`app_project.rs` 4071 → 4201 lines; 15 new tests, each seen failing without its fix; io 137,
+driver 71 + revopoint 213, app 1013 passed, Windows cross-check exit 0. No Windows run, no scanner.
+- 2026-12-27 (agent pool, branch `agent/j-20261226-113236-2cf8`, run 5) — **The second review's five
+  findings fixed** (report `docs/reports/2026-12-26-save-memory.md`, section "Second review"): A — a
+  failed save whose record is kept keeps the staged/copied recordings the finished project needs;
+  B — the put-back leaves never-swapped files alone and says nothing about them; D — every error
+  after a settle carries its notices (library and both app save arms); C — Add Project finds the
+  root with `OpenTarget::of` like Open (a folder whose project file is not in place is settled, not
+  refused) and takes the read-only look on `ReadOnlyFilesystem` lock failures too; E — staged files
+  are hashed while written and the swap re-reads a place only when its stamp may have changed
+  (record+hash+swap on a 2.93 GiB synthetic project: 3.85 s → 1.8–2.2 s first save, 7.93 s →
+  5.2–6.5 s over existing). Also: the "only after a crash" texts corrected, an unused `mut self`
+  removed, and the `staged_gone &&` condition given its switch-off test. Commits `41685f2b`,
+  `90605245`, `8f6d01b5`, `72cee927`, `10194b7e`, `db9052c7`. No Windows run, no scanner.

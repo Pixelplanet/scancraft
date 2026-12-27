@@ -230,7 +230,16 @@ fn rich_project(v: u32) -> project::StoredProject {
     captured.raw_recording = Some("pass-1/raw.bin".into());
     if full {
         let map = scancraft_markers::MarkerMap::default();
-        captured.marker_map = Some(Arc::new(scancraft_markers::StoredMarkerMap::new(format!("Map {v}"), scancraft_markers::MapOrigin::Captured { frames: 9, rms_before_mm: 0.1, rms_after_mm: 0.1, pruned: 0 }, map)));
+        // A fresh StoredMarkerMap::new id and timestamp would make every call to this fixture a
+        // different byte version. The failure loops compare repeated saves of the same version.
+        captured.marker_map = Some(Arc::new(scancraft_markers::StoredMarkerMap {
+            version: scancraft_markers::library::STORED_MAP_VERSION,
+            id: format!("mm-1700000000000-{v}"),
+            name: format!("Map {v}"),
+            created_unix_s: 1_700_000_000 + u64::from(v),
+            origin: scancraft_markers::MapOrigin::Captured { frames: 9, rms_before_mm: 0.1, rms_after_mm: 0.1, pruned: 0 },
+            map,
+        }));
     }
     let mut log = crate::capture::CaptureLog::default();
     log.record.settings = serde_json::json!({ "version": v });
@@ -309,6 +318,43 @@ fn put_tree(dir: &std::path::Path, files: &std::collections::BTreeMap<String, Ve
     }
 }
 
+/// After an injected failure, an open settles the save folders first: a recorded swap whose
+/// project file is still the recorded old or new one is finished, anything else is set aside.
+/// The regular files must then be exactly one whole reference version (save folders and set-aside
+/// ones are not project files). This is stronger than comparing directory listings: a mixed
+/// project or a changed byte fails.
+fn assert_whole_after_failed_save(
+    folder: &std::path::Path,
+    old: &std::collections::BTreeMap<String, Vec<u8>>,
+    new: &std::collections::BTreeMap<String, Vec<u8>>,
+    new_notes: &str,
+    ctx: &str,
+) {
+    type Tree = std::collections::BTreeMap<String, Vec<u8>>;
+    let regular = |files: &Tree| {
+        files
+            .iter()
+            .filter(|(rel, _)| {
+                let first = rel.split('/').next().unwrap_or(rel.as_str());
+                !first.starts_with(".scancraft-save-") && !first.starts_with("unfinished-save-") && rel.as_str() != ".scancraft.lock"
+            })
+            .map(|(rel, bytes)| (rel.clone(), bytes.clone()))
+            .collect::<Tree>()
+    };
+    // What an open does first (the caller has cleared any injected block).
+    let settled = scancraft_io::fsutil::settle_save_folders(folder);
+    assert!(settled.refused.is_none(), "{ctx}: the open refuses: {:?}", settled.refused);
+    let now = tree(folder);
+    let (now_regular, old_regular, new_regular) = (regular(&now), regular(old), regular(new));
+    let old_match = now_regular == old_regular;
+    let new_match = now_regular == new_regular;
+    assert!(old_match ^ new_match, "{ctx}: not exactly one whole version (old={old_match}, new={new_match}); settled: {settled:?}");
+    let (back, unread) = project::load_readable(folder).unwrap_or_else(|e| panic!("{ctx}: the settled project does not open: {e}"));
+    assert!(unread.is_empty(), "{ctx}: {unread:?}");
+    assert_eq!(back.passes.len(), 2, "{ctx}: every pass is there");
+    assert_eq!(back.notes, if old_match { "version 1" } else { new_notes }, "{ctx}: the readable project is the matched whole version");
+}
+
 #[test]
 fn a_save_that_fails_at_any_byte_leaves_the_project_as_it_was() {
     use scancraft_io::fsutil::fail_writes_after;
@@ -318,6 +364,9 @@ fn a_save_that_fails_at_any_byte_leaves_the_project_as_it_was() {
     std::fs::write(folder.join("pass-1/raw.bin"), b"the recording").unwrap();
     let old = tree(&folder);
     for (version, parts) in [(2, true), (3, false)] {
+        // The reference and every failure start from the same old tree: fields of a later version
+        // that this save preserves can otherwise make version 3's bytes depend on version 2.
+        put_tree(&folder, &old);
         // Once with room: which files the save writes, and how big each is.
         fail_writes_after(Some(u64::MAX));
         project::save(&folder, &rich_project(version)).unwrap();
@@ -334,10 +383,13 @@ fn a_save_that_fails_at_any_byte_leaves_the_project_as_it_was() {
                 let saved = project::save(&folder, &rich_project(version));
                 fail_writes_after(None);
                 assert!(saved.is_err(), "{} at {at}", path.display());
-                assert!(tree(&folder) == old, "a save cut in {} changed the project", path.display());
+                assert_whole_after_failed_save(&folder, &old, &new, &format!("version {version}"), &format!("{} at {at}", path.display()));
             }
             start += size;
         }
+        // The whole-version check above validated the last failure and its retained copies; start
+        // the direct placement walk from the old reference again.
+        put_tree(&folder, &old);
         let (back, unread) = project::load_readable(&folder).unwrap();
         assert!(unread.is_empty() && back.passes.len() == 2 && back.notes == "version 1", "{unread:?}");
 
@@ -1781,14 +1833,20 @@ fn a_save_does_not_put_older_capture_files_over_the_workers() {
     let second = log(1);
     let held = second.lock().unwrap();
     std::thread::scope(|s| {
-        let save = s.spawn(|| input.write("Part".into(), &folder, None));
-        // The save has prepared the files of pass 1 and waits for those of pass 2.
-        let staged = folder.join("pass-1/capture.json.save.tmp");
+        let save = s.spawn(|| input.write("Part".into(), &folder, None, &[]));
+        // The save has prepared the files of pass 1 and waits for those of pass 2: pass 1's
+        // capture record lies staged in the save's own folder (`.scancraft-save-<id>/`).
+        let staged_capture = || {
+            std::fs::read_dir(&folder).ok()?.flatten().map(|e| e.path()).find(|p| {
+                p.file_name().and_then(|n| n.to_str()).is_some_and(scancraft_io::fsutil::is_save_folder_name)
+                    && p.join("pass-1/capture.json").is_file()
+            })
+        };
         let t0 = std::time::Instant::now();
-        while !staged.exists() && t0.elapsed() < Duration::from_secs(20) {
+        while staged_capture().is_none() && t0.elapsed() < Duration::from_secs(20) {
             std::thread::yield_now();
         }
-        assert!(staged.exists(), "the save prepares its files");
+        assert!(staged_capture().is_some(), "the save prepares its files");
         let (first, mut newer) = (log(0), serde_json::json!({ "version": "of the worker" }));
         let mut first = first.lock().unwrap();
         std::mem::swap(&mut first.record.settings, &mut newer);
@@ -1809,7 +1867,8 @@ include!("audit_texts_tests.rs");
 // ------------------------------------------- the independent review of 2026-12-24
 
 /// On Windows a file that another program holds open cannot be replaced. Whichever file of the
-/// save that is, the project stays as it was, also on a drive without hard links.
+/// save that is, the save says so, and the open (which settles the save folders first) finishes
+/// the swap: the project is one whole version, and once the file is free the same save works.
 #[test]
 fn a_save_that_cannot_replace_one_file_leaves_the_project_as_it_was() {
     use scancraft_io::fsutil::{block_replacing, fail_writes_after};
@@ -1819,26 +1878,24 @@ fn a_save_that_cannot_replace_one_file_leaves_the_project_as_it_was() {
     std::fs::write(folder.join("pass-1/raw.bin"), b"the recording").unwrap();
     let old = tree(&folder);
     for version in [2, 3] {
+        // As in the byte-failure test, the reference and every blocked replacement start at old.
+        put_tree(&folder, &old);
         fail_writes_after(Some(u64::MAX));
         project::save(&folder, &rich_project(version)).unwrap();
         let files = fail_writes_after(None);
         let new = tree(&folder);
         assert!(files.len() > 5, "{files:?}");
-        let mut mixed = Vec::new();
-        for no_links in [false, true] {
-            for (path, _) in &files {
-                put_tree(&folder, &old);
-                block_replacing(Some(path), no_links);
-                let saved = project::save(&folder, &rich_project(version));
-                block_replacing(None, false);
-                assert!(saved.is_err(), "{}", path.display());
-                if tree(&folder) != old {
-                    mixed.push(path.strip_prefix(&folder).unwrap().display().to_string());
-                }
-            }
+        for (path, _) in &files {
+            put_tree(&folder, &old);
+            block_replacing(Some(path));
+            let saved = project::save(&folder, &rich_project(version));
+            block_replacing(None);
+            assert!(saved.is_err(), "{}", path.display());
+            assert_whole_after_failed_save(&folder, &old, &new, &format!("version {version}"), &format!("{}", path.display()));
         }
-        assert!(mixed.is_empty(), "{} of {} failed saves changed the project: {mixed:?}", mixed.len(), 2 * files.len());
-        // Once the file is free the same save works, and leaves nothing beside the project's files.
+        // The checks above validated every failure. Once the file is free the same save works
+        // from a clean old reference and leaves nothing beside the project.
+        put_tree(&folder, &old);
         project::save(&folder, &rich_project(version)).unwrap();
         assert!(tree(&folder).keys().eq(new.keys()), "{:?}", tree(&folder).keys());
     }
@@ -2316,9 +2373,9 @@ fn clear_all_with_nothing_unread_says_the_plain_message() {
 /// A save whose late capture record cannot be written (the worker outlasted the wait, then the
 /// write fails) still returns the project as written, with a note: the project is complete on
 /// disk and the next save writes the record again. Before, the error failed the whole save.
-/// The late write runs outside the save's `all_or_nothing`, so its temporary file is
-/// `tracking.csv.tmp` (within the set it is `tracking.csv.save.tmp`): a directory at that path
-/// fails only the late write, as a full disk would.
+/// The late write runs outside the save's set, so its temporary file is `tracking.csv.tmp`
+/// beside the project files (within the set the file would lie in the save's own folder): a
+/// directory at that path fails only the late write, as a full disk would.
 #[test]
 fn a_late_capture_record_that_cannot_be_written_is_a_note_not_a_failed_save() {
     let dir = temp_dir("save8-late-capture");
@@ -2331,10 +2388,10 @@ fn a_late_capture_record_that_cannot_be_written_is_a_note_not_a_failed_save() {
     // after the project is in place.
     app.scan_workers.begin(1);
     // A directory at the late write's temporary path: File::create fails there (EISDIR), while
-    // the save's own staged write (`.save.tmp`) is unaffected.
+    // the save's own staged write (in its own folder) is unaffected.
     std::fs::create_dir_all(target.join("pass-1/tracking.csv.tmp")).unwrap();
     let input = app.save_input();
-    let result = input.write("Part".to_string(), &target, None);
+    let result = input.write("Part".to_string(), &target, None, &[]);
     app.scan_workers.end(1);
     let note = result.expect("the complete project must not be reported as failed");
     let note = note.expect("a note about the capture record that was not written");
@@ -2369,7 +2426,7 @@ fn a_save_names_the_kept_files_that_were_not_brought_along() {
     // The old folder goes away before the save.
     std::fs::remove_dir_all(&old).unwrap();
     let input = app.save_input();
-    let note = input.write("New".to_string(), &target, Some(&old)).expect("the save itself works");
+    let note = input.write("New".to_string(), &target, Some(&old), &[]).expect("the save itself works");
     let note = note.expect("a note about what was not brought along");
     assert!(note.contains("not copied from") && note.contains("outputs/mesh.ply"),
         "the note does not name the missing file and the old place: {note}");
@@ -2391,7 +2448,7 @@ fn a_save_that_brings_every_kept_file_along_has_no_note() {
     let mut app = opened(&folder);
     assert!(!app.project.unread.outputs.is_empty(), "the mesh could not be read: {}", app.status);
     let input = app.save_input();
-    let note = input.write("New".to_string(), &target, Some(&folder)).expect("the save works");
+    let note = input.write("New".to_string(), &target, Some(&folder), &[]).expect("the save works");
     assert!(note.is_none(), "unexpected note although everything was copied: {note:?}");
     assert!(target.join("outputs/mesh.ply").is_file(), "the kept mesh was not copied");
     assert_eq!(std::fs::read(target.join("outputs/mesh.ply")).unwrap(), on_disk);

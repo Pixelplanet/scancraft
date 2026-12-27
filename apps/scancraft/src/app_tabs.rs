@@ -690,7 +690,7 @@ impl ScanCraftApp {
         let label = name.clone();
         self.spawn_undoable(&format!("Adding the passes of {label}"), &format!("Add Passes of {label}"), move || {
             let passes = crate::imports::prepare_added(&name, stored);
-            JobResult::AddedProject { name, passes }
+            JobResult::AddedProject { name, passes, notice: None }
         });
     }
 

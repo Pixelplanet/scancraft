@@ -178,8 +178,12 @@ fn replay_into(project: &Path, id: u32, out: &Path, name: &str, choice: Option<&
     }
     drop(csv);
     if env("FFM_KEYFRAMES").as_deref() == Some("1") {
-        let stored: Vec<_> = r.tracker.keyframes().iter().map(|k| crate::project::to_record(&k.to_data())).collect();
-        scancraft_io::project::write_keyframes(&out.join("keyframes.bin"), &stored).unwrap();
+        let stored = r.tracker.keyframes();
+        let mut file = scancraft_io::project::KeyframesWriter::create(&out.join("keyframes.bin"), stored.len() as u64).unwrap();
+        for k in stored {
+            file.write_record(&crate::project::to_record_ref(&k.to_data())).unwrap();
+        }
+        file.finish().unwrap();
         std::fs::copy(out.join(format!("{name}_replay_rows.csv")), out.join("tracking.csv")).unwrap();
     }
 }

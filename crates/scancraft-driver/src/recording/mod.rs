@@ -40,6 +40,21 @@ fn active_writers() -> std::sync::MutexGuard<'static, Vec<(PathBuf, Arc<RecordSt
     ACTIVE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Pauses one test's append after its file is open and before its final registration step.
+    static OPEN_BEFORE_REGISTER: std::cell::RefCell<Option<(Arc<std::sync::Barrier>, Arc<std::sync::Barrier>)>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn open_before_register_hook() {
+    let gate = OPEN_BEFORE_REGISTER.with(|slot| slot.borrow().clone());
+    if let Some((entered, resume)) = gate {
+        entered.wait();
+        resume.wait();
+    }
+}
+
 /// Counters of one recording, shared between the writer thread and the app.
 #[derive(Debug, Default)]
 pub struct RecordStats {
@@ -248,6 +263,25 @@ struct Shared {
     ready: Condvar,
 }
 
+/// A recorder's place in the active-writer registry while its file is being opened. The entry
+/// exists before the open, so a save cannot unlink the path in between; an error removes it again.
+struct OpeningRecording {
+    key: PathBuf,
+    stats: Arc<RecordStats>,
+    armed: bool,
+}
+
+impl Drop for OpeningRecording {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let mut active = active_writers();
+        active.retain(|(p, s)| p != &self.key || !Arc::ptr_eq(s, &self.stats));
+        self.stats.finished.store(true, Ordering::SeqCst);
+    }
+}
+
 /// Appends records to a file on a writer thread (see the module docs). Dropping it lets the
 /// writer finish the queue, flush and close the file in the background; it never waits.
 pub struct RawRecorder {
@@ -282,7 +316,17 @@ impl RawRecorder {
             std::fs::create_dir_all(dir)?;
         }
         let key = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
-        let earlier: Vec<Arc<RecordStats>> = active_writers().iter().filter(|(p, s)| *p == key && !s.finished.load(Ordering::SeqCst)).map(|(_, s)| s.clone()).collect();
+        let mut registration = OpeningRecording { key: key.clone(), stats: stats.clone(), armed: true };
+        let earlier: Vec<Arc<RecordStats>> = {
+            let mut active = active_writers();
+            active.retain(|(_, s)| !s.finished.load(Ordering::SeqCst));
+            let earlier = active.iter().filter(|(p, s)| *p == key && !s.finished.load(Ordering::SeqCst)).map(|(_, s)| s.clone()).collect();
+            // Register before opening: removal takes this same lock and refuses while this entry
+            // is unfinished, including every error return below (its Drop removes the entry).
+            stats.finished.store(false, Ordering::SeqCst);
+            active.push((key.clone(), stats.clone()));
+            earlier
+        };
         if !earlier.is_empty() && !wait_finished(&earlier, EARLIER_WRITER_WAIT) {
             return Err(std::io::Error::new(std::io::ErrorKind::WouldBlock, format!("{} is still being written by the previous recording", path.display())));
         }
@@ -339,7 +383,6 @@ impl RawRecorder {
             }
         };
         stats.start_offset.store(start_offset, Ordering::Relaxed);
-        stats.finished.store(false, Ordering::SeqCst);
         let shared = Arc::new(Shared {
             state: Mutex::new(State { input: VecDeque::new(), done: BTreeMap::new(), next_seq: 0, next_write: 0, bytes: 0, closed: false }),
             work: Condvar::new(),
@@ -372,11 +415,9 @@ impl RawRecorder {
             shared.work.notify_all();
             return Err(e);
         }
-        {
-            let mut active = active_writers();
-            active.retain(|(_, s)| !s.finished.load(Ordering::SeqCst));
-            active.push((key, stats.clone()));
-        }
+        #[cfg(test)]
+        open_before_register_hook();
+        registration.armed = false;
         stats.chunked.store(chunked, Ordering::Relaxed);
         Ok(Self { shared, stats, limit: queue_bytes.max(1 << 20), path: path.to_path_buf() })
     }
@@ -668,6 +709,32 @@ pub fn wait_finished(stats: &[Arc<RecordStats>], limit: std::time::Duration) -> 
     }
 }
 
+/// Whether this process has a writer of `path` that has not finished and closed its file.
+/// A save uses this before publishing a copy of a staged recording.
+pub fn recording_is_active(path: &Path) -> bool {
+    let key = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    active_writers().iter().any(|(p, s)| *p == key && !s.finished.load(Ordering::SeqCst))
+}
+
+/// Removes `path` only when no writer of it in this process is still active. The registry lock
+/// stays held through the removal, so a new recorder of the same path cannot register meanwhile.
+/// `Ok(false)` means an active writer made the caller keep the file. This is the last step of a
+/// save's raw-file move, after the destination has been verified byte for byte.
+pub fn remove_recording_if_finished(path: &Path) -> std::io::Result<bool> {
+    let key = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut active = active_writers();
+    if active.iter().any(|(p, s)| *p == key && !s.finished.load(Ordering::SeqCst)) {
+        return Ok(false);
+    }
+    match std::fs::remove_file(path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    active.retain(|(p, _)| *p != key);
+    Ok(true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -684,6 +751,54 @@ mod tests {
     fn finish(rec: RawRecorder, stats: &Arc<RecordStats>) {
         drop(rec);
         assert!(wait_finished(&[stats.clone()], std::time::Duration::from_secs(60)));
+    }
+
+    #[test]
+    fn a_raw_source_is_removed_only_when_its_writer_is_finished() {
+        let path = temp("remove-active").join("raw.bin");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, b"the recording").unwrap();
+        let key = std::path::absolute(&path).unwrap();
+        let stats = RecordStats::new();
+        active_writers().push((key.clone(), stats.clone()));
+        assert!(recording_is_active(&path));
+        assert!(!remove_recording_if_finished(&path).unwrap(), "the active source stays");
+        assert_eq!(std::fs::read(&path).unwrap(), b"the recording");
+        stats.finished.store(true, Ordering::SeqCst);
+        assert!(!recording_is_active(&path));
+        assert!(remove_recording_if_finished(&path).unwrap());
+        assert!(!path.exists());
+        assert!(!active_writers().iter().any(|(p, _)| *p == key));
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn an_append_cannot_be_unlinked_between_its_open_and_registration() {
+        let path = temp("append-open-race").join("raw.bin");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, b"old").unwrap();
+        let entered = Arc::new(std::sync::Barrier::new(2));
+        let resume = Arc::new(std::sync::Barrier::new(2));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (thread_entered, thread_resume) = (entered.clone(), resume.clone());
+        let thread_path = path.clone();
+        let thread = std::thread::spawn(move || {
+            OPEN_BEFORE_REGISTER.with(|slot| *slot.borrow_mut() = Some((thread_entered, thread_resume)));
+            let stats = RecordStats::new();
+            let opened = RawRecorder::open_with(&thread_path, true, stats.clone(), 1 << 20, PLAIN);
+            tx.send((opened, stats)).unwrap();
+        });
+        entered.wait();
+        let removed_while_opening = remove_recording_if_finished(&path).unwrap();
+        resume.wait();
+        let (opened, stats) = rx.recv().unwrap();
+        let recorder = opened.unwrap();
+        recorder.push(b"tail".to_vec());
+        finish(recorder, &stats);
+        thread.join().unwrap();
+        assert!(!removed_while_opening, "the append was not registered yet, so its only file was unlinked");
+        assert_eq!(decoded(&path), b"oldtail", "the appended tail reaches the named file");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
     /// The decoded records of `path`.

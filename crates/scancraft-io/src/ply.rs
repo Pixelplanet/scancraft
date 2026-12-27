@@ -1,7 +1,7 @@
 use crate::import::{ImportedScan, NormalSource, ScanFormat};
 use crate::IoError;
 use byteorder::{BigEndian, ByteOrder, LittleEndian, WriteBytesExt};
-use scancraft_core::{Mesh, PointCloud};
+use scancraft_core::{Mesh, Point3D, PointCloud};
 use std::io::Write;
 use std::path::Path;
 
@@ -68,12 +68,25 @@ pub fn save_mesh_ply_binary<P: AsRef<Path>>(mesh: &Mesh, path: P) -> Result<(), 
     crate::fsutil::atomic_write_with(path.as_ref(), |w| write_mesh_ply(mesh, w))
 }
 
-fn write_mesh_ply(mesh: &Mesh, w: &mut impl Write) -> Result<(), IoError> {
+/// A fixed surface (points with normals and colours) as a mesh PLY without faces: the same bytes
+/// [`save_mesh_ply_binary`] writes for `Mesh::from_geometry(points.to_vec(), Vec::new())`, without
+/// copying the points.
+pub fn save_surface_ply_binary<P: AsRef<Path>>(points: &[Point3D], path: P) -> Result<(), IoError> {
+    crate::fsutil::atomic_write_with(path.as_ref(), |w| {
+        write_mesh_header(w, points.len(), 0)?;
+        for v in points {
+            write_mesh_vertex(w, v)?;
+        }
+        w.flush()?;
+        Ok(())
+    })
+}
 
+fn write_mesh_header(w: &mut impl Write, vertices: usize, faces: usize) -> Result<(), IoError> {
     writeln!(w, "ply")?;
     writeln!(w, "format binary_little_endian 1.0")?;
     writeln!(w, "comment ScanCraft Mesh Export")?;
-    writeln!(w, "element vertex {}", mesh.vertices.len())?;
+    writeln!(w, "element vertex {}", vertices)?;
     writeln!(w, "property float x")?;
     writeln!(w, "property float y")?;
     writeln!(w, "property float z")?;
@@ -84,21 +97,31 @@ fn write_mesh_ply(mesh: &Mesh, w: &mut impl Write) -> Result<(), IoError> {
     writeln!(w, "property uchar green")?;
     writeln!(w, "property uchar blue")?;
     writeln!(w, "property uchar alpha")?;
-    writeln!(w, "element face {}", mesh.triangles.len())?;
+    writeln!(w, "element face {}", faces)?;
     writeln!(w, "property list uchar int vertex_indices")?;
     writeln!(w, "end_header")?;
+    Ok(())
+}
+
+fn write_mesh_vertex(w: &mut impl Write, v: &Point3D) -> Result<(), IoError> {
+    w.write_f32::<LittleEndian>(v.position[0])?;
+    w.write_f32::<LittleEndian>(v.position[1])?;
+    w.write_f32::<LittleEndian>(v.position[2])?;
+    w.write_f32::<LittleEndian>(v.normal[0])?;
+    w.write_f32::<LittleEndian>(v.normal[1])?;
+    w.write_f32::<LittleEndian>(v.normal[2])?;
+    w.write_u8(v.color.r)?;
+    w.write_u8(v.color.g)?;
+    w.write_u8(v.color.b)?;
+    w.write_u8(v.color.a)?;
+    Ok(())
+}
+
+fn write_mesh_ply(mesh: &Mesh, w: &mut impl Write) -> Result<(), IoError> {
+    write_mesh_header(w, mesh.vertices.len(), mesh.triangles.len())?;
 
     for v in &mesh.vertices {
-        w.write_f32::<LittleEndian>(v.position[0])?;
-        w.write_f32::<LittleEndian>(v.position[1])?;
-        w.write_f32::<LittleEndian>(v.position[2])?;
-        w.write_f32::<LittleEndian>(v.normal[0])?;
-        w.write_f32::<LittleEndian>(v.normal[1])?;
-        w.write_f32::<LittleEndian>(v.normal[2])?;
-        w.write_u8(v.color.r)?;
-        w.write_u8(v.color.g)?;
-        w.write_u8(v.color.b)?;
-        w.write_u8(v.color.a)?;
+        write_mesh_vertex(w, v)?;
     }
 
     for t in &mesh.triangles {
@@ -657,5 +680,40 @@ property uchar red\nproperty uchar green\nproperty uchar blue\nend_header\n"
         assert!(matches!(parse_ply(&bad_number), Err(IoError::Parse(_))));
         assert!(parse_ply(b"ply\nformat ascii 1.0\nelement vertex 1\nproperty float q\nend_header\n1\n").is_err());
         assert!(parse_ply(b"not a ply").is_err());
+    }
+
+    /// A fixed surface written without copying its points is byte for byte the mesh PLY of the same
+    /// points without faces (what the app wrote before it streamed them).
+    #[test]
+    fn a_surface_ply_is_the_same_bytes_as_the_mesh_ply_without_faces() {
+        use std::fs;
+        let dir = std::env::temp_dir().join(format!("scancraft-ply-surface-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let points: Vec<Point3D> = (0..100)
+            .map(|i| {
+                let mut p = Point3D::new([i as f32 * 0.5, 250.0, -(i as f32)]);
+                p.normal = [0.0, 0.0, 1.0];
+                p.color = scancraft_core::ColorRgba { r: i as u8, g: 2, b: 3, a: 255 };
+                p.confidence = 4.0;
+                p
+            })
+            .collect();
+        let (surface, mesh) = (dir.join("surface.ply"), dir.join("mesh.ply"));
+        save_surface_ply_binary(&points, &surface).unwrap();
+        save_mesh_ply_binary(&Mesh::from_geometry(points.clone(), Vec::new()), &mesh).unwrap();
+        assert_eq!(fs::read(&surface).unwrap(), fs::read(&mesh).unwrap());
+        // (The mesh PLY has no confidence property: position, normal and colour round-trip.)
+        let (cloud, _) = load_ply(&surface).unwrap();
+        assert_eq!(cloud.points.len(), points.len());
+        for (a, b) in cloud.points.iter().zip(&points) {
+            assert_eq!((a.position, a.normal, a.color), (b.position, b.normal, b.color));
+        }
+        // Empty surface, too.
+        let empty = dir.join("empty.ply");
+        save_surface_ply_binary(&[], &empty).unwrap();
+        save_mesh_ply_binary(&Mesh::from_geometry(Vec::new(), Vec::new()), &mesh).unwrap();
+        assert_eq!(fs::read(&empty).unwrap(), fs::read(&mesh).unwrap());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

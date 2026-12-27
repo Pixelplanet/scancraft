@@ -1,230 +1,470 @@
-//! File-system helpers shared by project files, bundles, working folders and locks: atomic
-//! replace, free space, a sorted walk of a folder, time stamps and the host name.
+//! File utilities: atomic writes, the project save ([`save`]), replacing and no-replace renames,
+//! free space, a sorted walk of a folder, time stamps and the host name.
+//!
+//! A project save ([`save::save_set`]) writes the whole new set of files into a folder of its own
+//! inside the project folder, records them in `commit.json`, and only then swaps them in with
+//! replacing renames, the project file last. **A save that cannot finish goes back at once** — an
+//! unfinished swap exists after a crash or a power loss, or when a running save could not put
+//! its files back either; an open or a save that finds a
+//! record either finishes it (every staged file there and whole) or puts it back (every old file
+//! there), finishing preferred, and a save whose project file is verifiably in place is never put
+//! back ([`save::settle_save_folders`]). Anything unresolvable is set aside as
+//! `unfinished-save-<date>-<n>/`, which never blocks a later save. `atomic_write` of a single file
+//! outside a save keeps its own temporary name, as before.
 
 use std::fs::{self, File, Metadata};
-use std::io::{self, BufWriter, Write};
+use std::io::{self, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use sha2::{Digest, Sha256};
+
 use crate::IoError;
+
+pub mod save;
+
+pub use save::{inspect_save_folders_read_only, is_save_folder_name, save_record_may_exist, save_set, settle_save_folders, ReadOnlySave, Settled, SET_ASIDE_PREFIX};
 
 /// Writes `bytes` to `<path>.tmp`, flushes it to disk and renames it over `path`. An interrupted
 /// or failed write leaves the previous `path` untouched (at worst a stray `.tmp` beside it).
-/// Within [`all_or_nothing`] the rename waits until every file of the set is written.
+/// Within a [`save::save_set`] the file is written into the save's own folder instead and put in
+/// place when the set is swapped in.
 pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), IoError> {
     atomic_write_with(path, |w| w.write_all(bytes).map_err(IoError::from))
 }
 
 /// [`atomic_write`] for content produced by a writer function.
 pub fn atomic_write_with(path: &Path, write: impl FnOnce(&mut BufWriter<OutFile>) -> Result<(), IoError>) -> Result<(), IoError> {
-    // (Of its own name in a set: it waits there, and another thread may write the same file, as the
-    // scan worker does with a pass's capture files.)
-    let staged = STAGED.with(|s| s.borrow().is_some());
-    let tmp = if staged {
-        let mut name = path.as_os_str().to_owned();
-        name.push(".save");
-        tmp_path(Path::new(&name))
-    } else {
-        tmp_path(path)
-    };
-    let result = (|| {
-        let mut w = BufWriter::with_capacity(1 << 20, OutFile(File::create(&tmp)?));
-        write(&mut w)?;
-        let f = w.into_inner().map_err(|e| e.into_error())?;
-        f.0.sync_all()?;
-        if FAIL_AFTER.with(|l| l.get()).is_some() {
-            let len = f.0.metadata()?.len();
-            WRITTEN.with(|w| w.borrow_mut().push((path.to_path_buf(), len)));
-        }
-        drop(f);
-        let waits = STAGED.with(|s| match s.borrow_mut().as_mut() {
-            Some(set) => {
-                set.written.retain(|(_, to)| to != path);
-                set.written.push((tmp.clone(), path.to_path_buf()));
-                true
-            }
-            None => false,
-        });
-        if waits {
-            return Ok(());
-        }
-        rename_replace(&tmp, path).map_err(IoError::from)
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&tmp);
-    }
-    result
+    let mut file = AtomicFile::create(path)?;
+    write(file.writer())?;
+    file.finish()
 }
 
-/// [`atomic_write`] of a file the save can do without: within [`all_or_nothing`] a failure to put it
-/// in place is logged and does not fail the set.
-pub fn atomic_write_optional(path: &Path, bytes: &[u8]) -> Result<(), IoError> {
-    atomic_write(path, bytes)?;
-    STAGED.with(|s| s.borrow_mut().as_mut().map(|set| set.optional.push(path.to_path_buf())));
-    Ok(())
-}
-
-/// Whether the running [`all_or_nothing`] has written `path` (it is not in its place yet).
-pub fn is_written(path: &Path) -> bool {
-    STAGED.with(|s| s.borrow().as_ref().is_some_and(|set| set.written.iter().any(|(_, to)| to == path)))
-}
-
-/// Deletes a file or folder that a save no longer needs; within [`all_or_nothing`] only once
-/// every new file is in place. One that is not there, or cannot be deleted, is no error.
-pub fn remove_after(path: &Path) {
-    let waits = STAGED.with(|s| s.borrow_mut().as_mut().map(|set| set.unused.push(path.to_path_buf())).is_some());
-    if !waits {
-        remove_any(path);
-    }
-}
-
-fn remove_any(path: &Path) {
-    let removed = if path.is_dir() { fs::remove_dir_all(path) } else { fs::remove_file(path) };
-    if let Err(e) = removed.or_else(|e| if e.kind() == io::ErrorKind::NotFound { Ok(()) } else { Err(e) }) {
-        log::warn!("{} is no longer used and could not be deleted: {e}", path.display());
-    }
-}
-
-#[derive(Default)]
-struct StagedSet {
-    /// (temporary file, its place), in the order written.
-    written: Vec<(PathBuf, PathBuf)>,
-    unused: Vec<PathBuf>,
-    /// Of `written`: those whose failure does not fail the save.
-    optional: Vec<PathBuf>,
+/// What the test hook does at the armed file operation.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OpHook {
+    /// Stop the process on the spot, as a killed save: no clean-up runs.
+    Stop,
+    /// Fail the operation with an I/O error.
+    Fail,
 }
 
 thread_local! {
-    static STAGED: std::cell::RefCell<Option<StagedSet>> = const { std::cell::RefCell::new(None) };
+    static OP_HOOK: std::cell::Cell<Option<(u64, OpHook)>> = const { std::cell::Cell::new(None) };
+    static OP_COUNT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static FAIL_AFTER: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
     static BLOCKED: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
-    static NO_LINKS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static BLOCKED_REMOVAL: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
     static WRITTEN: std::cell::RefCell<Vec<(PathBuf, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// Test hook: fail once, `after` operation boundaries past the first armed hook's failure
+    /// (the put-back after a first failure). Counted from the first hook's failure.
+    static SECOND_AFTER: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    static SECOND_COUNT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static FIRST_FIRED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Runs `save`, whose [`atomic_write`]s (on this thread) are all written and flushed beside their
-/// places first and only then renamed into them, in the order written, and whose
-/// [`remove_after`]s come last. A save that fails (a full disk, a lost network drive) or is cut
-/// off while writing leaves every file as it was. When a file cannot be put in its place (another
-/// program holds the old one open), those already replaced are put back; the error names any that
-/// could not be. A folder made meanwhile stays.
-pub fn all_or_nothing<T>(save: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
-    // Within another set: part of that one.
-    if STAGED.with(|s| s.borrow().is_some()) {
-        return save();
-    }
-    /// Ends the set on every way out, also a panic: what was not renamed is deleted.
-    struct Clear;
-    impl Drop for Clear {
-        fn drop(&mut self) {
-            if let Some(set) = STAGED.with(|s| s.borrow_mut().take()) {
-                for (tmp, _) in set.written {
-                    let _ = fs::remove_file(tmp);
-                }
+/// The key of a project folder in the per-root lock registry: the canonical path when it can be
+/// resolved, so two spellings of one folder share a lock.
+pub(crate) fn save_root_key(root: &Path) -> PathBuf {
+    fs::canonicalize(root).unwrap_or_else(|_| std::path::absolute(root).unwrap_or_else(|_| root.to_path_buf()))
+}
+
+/// Arms the test hook of this thread: the `at`-th operation boundary after this call (0-based)
+/// stops the process (`stop`, as a save killed at that point: no clean-up runs) or fails. Every
+/// operation has a before and an after boundary. `None` disarms. Used by the interrupted-save
+/// tests (`docs/reports/2026-12-26-save-memory.md`).
+#[doc(hidden)]
+pub fn arm_op_hook(at: Option<u64>, stop: bool) {
+    OP_COUNT.with(|c| c.set(0));
+    OP_HOOK.with(|h| h.set(at.map(|at| (at, if stop { OpHook::Stop } else { OpHook::Fail }))));
+    SECOND_AFTER.with(|h| h.set(None));
+    SECOND_COUNT.with(|c| c.set(0));
+    FIRST_FIRED.with(|f| f.set(false));
+}
+
+/// Arms a second, one-shot failure `after` operation boundaries past the first armed hook's
+/// failure (without resetting the count): the put-back after a first failure. `None` disarms.
+#[doc(hidden)]
+pub fn arm_second_op_hook(after: Option<u64>) {
+    SECOND_AFTER.with(|h| h.set(after));
+    SECOND_COUNT.with(|c| c.set(0));
+}
+
+/// Counts one operation boundary; at the armed one, stops the process or fails the operation.
+pub(crate) fn op_hook() -> io::Result<()> {
+    let n = OP_COUNT.with(|c| {
+        let n = c.get();
+        c.set(n + 1);
+        n
+    });
+    // The second hook: a one-shot failure a number of boundaries past the first hook's failure.
+    if FIRST_FIRED.with(|f| f.get()) {
+        if let Some(after) = SECOND_AFTER.with(|h| h.get()) {
+            let count = SECOND_COUNT.with(|cell| {
+                let n = cell.get() + 1;
+                cell.set(n);
+                n
+            });
+            if count >= after {
+                SECOND_AFTER.with(|h| h.set(None));
+                return Err(op_hook_error());
             }
         }
     }
-    STAGED.with(|s| *s.borrow_mut() = Some(StagedSet::default()));
-    let clear = Clear;
-    let out = save()?;
-    let mut set = STAGED.with(|s| s.borrow_mut().take()).unwrap_or_default();
-    drop(clear);
-    // The last file that has to be put in place (a project file) needs no way back: once it is
-    // there the set is complete. So it is always replaced in one step, whatever the file system.
-    let last = set.written.iter().rposition(|(_, to)| !set.optional.contains(to));
-    let mut replaced: Vec<(PathBuf, Before)> = Vec::new();
-    for i in 0..set.written.len() {
-        let (tmp, to) = &set.written[i];
-        let put = match if last.is_some_and(|l| i < l) { keep_old(to) } else { Ok(Before::NotKept) } {
-            Ok(before) => put_in_place(tmp, to).map_err(|e| (e, before.put_back(to, false).err())).map(|()| before),
-            Err(e) => Err((e, None)),
-        };
-        match put {
-            Ok(before) => replaced.push((to.clone(), before)),
-            Err((e, None)) if set.optional.contains(to) => {
-                log::warn!("{} not written: {e}", to.display());
-                let _ = fs::remove_file(tmp);
+    let Some((at, kind)) = OP_HOOK.with(|h| h.get()) else { return Ok(()) };
+    if n != at {
+        return Ok(());
+    }
+    match kind {
+        OpHook::Stop => std::process::exit(86),
+        OpHook::Fail => {
+            FIRST_FIRED.with(|f| f.set(true));
+            Err(op_hook_error())
+        }
+    }
+}
+
+/// The error of an injected failure, distinguished from a real operation error by its text.
+#[derive(Debug)]
+struct OpHookFailed;
+
+impl std::fmt::Display for OpHookFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("file operation failed (test)")
+    }
+}
+
+impl std::error::Error for OpHookFailed {}
+
+fn op_hook_error() -> io::Error {
+    io::Error::new(io::ErrorKind::Other, OpHookFailed)
+}
+
+/// Runs the after boundary of an operation, whether it succeeded or failed. If the operation
+/// succeeded but this boundary fails, the caller sees an error although the bytes are on disk —
+/// exactly the ambiguous result a network drive can give.
+pub(crate) fn after_op<T>(result: io::Result<T>) -> io::Result<T> {
+    let after = op_hook();
+    match result {
+        Ok(value) => after.map(|()| value),
+        Err(e) => Err(e),
+    }
+}
+
+/// How many file operations the hook has counted on this thread since it was armed (tests).
+#[doc(hidden)]
+pub fn op_count() -> u64 {
+    OP_COUNT.with(|c| c.get())
+}
+
+/// A file written through a temporary file and renamed over `path` when finished: [`atomic_write_with`],
+/// but the writer stays open between writes, so a large file can be streamed in pieces (a save writes
+/// its keyframes one record at a time instead of copying them all first). Outside a save the
+/// temporary file is `<path>.tmp`, renamed over `path` at [`AtomicFile::finish`]. Within a
+/// [`save::save_set`] the file is created in the save's own folder under its relative path and
+/// registered there; the swap puts it in place. Dropping it unfinished removes the temporary
+/// file, as a failed write does.
+pub struct AtomicFile {
+    tmp: PathBuf,
+    path: PathBuf,
+    w: Option<BufWriter<OutFile>>,
+    staged: bool,
+}
+
+impl AtomicFile {
+    /// Creates the temporary file: beside `path` outside a save, in the save's own folder within
+    /// one (parents created there; `create_new`, so a save never truncates a file that is already
+    /// there — its own folder is fresh, so a collision means the save wrote the path twice).
+    pub fn create(path: &Path) -> Result<Self, IoError> {
+        match save::staged_destination(path) {
+            Some(Ok(staged)) => {
+                if let Some(parent) = staged.parent() {
+                    op_hook()?;
+                    after_op(fs::create_dir_all(parent))?;
+                }
+                op_hook()?;
+                let file = after_op(fs::OpenOptions::new().write(true).create_new(true).open(&staged))?;
+                Ok(Self { tmp: staged, path: path.to_path_buf(), w: Some(BufWriter::with_capacity(1 << 20, OutFile(file, Some(Sha256::new())))), staged: true })
             }
-            Err((e, stuck)) => {
-                let mut why = format!("{}: {e}", to.display());
-                let mut stuck: Vec<String> = stuck.map(|e| format!("{} ({e})", to.display())).into_iter().collect();
-                for (to, before) in replaced.iter().rev() {
-                    if let Err(e) = before.put_back(to, true) {
-                        stuck.push(format!("{} ({e})", to.display()));
-                    }
-                }
-                if !stuck.is_empty() {
-                    why.push_str(&format!(". Not put back as before the save: {}", stuck.join(", ")));
-                }
-                for (tmp, _) in set.written.drain(i..) {
-                    let _ = fs::remove_file(tmp);
-                }
-                return Err(why);
+            Some(Err(e)) => Err(e),
+            None => {
+                let tmp = tmp_path(path);
+                op_hook()?;
+                let file = after_op(File::create(&tmp))?;
+                Ok(Self { tmp, path: path.to_path_buf(), w: Some(BufWriter::with_capacity(1 << 20, OutFile(file, None))), staged: false })
             }
         }
     }
-    for (_, before) in &replaced {
-        if let Before::Linked(old) | Before::Moved(old) = before {
-            let _ = remove_waiting(old);
+
+    /// The writer to put the file's content into.
+    pub fn writer(&mut self) -> &mut BufWriter<OutFile> {
+        self.w.as_mut().expect("an AtomicFile's writer is taken only by finish")
+    }
+
+    /// Flushes the file to disk and puts it in place (within a [`save::save_set`]: registers it in
+    /// the save's own folder, renamed when the set is swapped in). An error removes the temporary
+    /// file.
+    pub fn finish(mut self) -> Result<(), IoError> {
+        let result = (|| {
+            let w = self.w.take().expect("finish takes the writer once");
+            // `BufWriter::into_inner` returns an IntoInnerError whose Drop flushes the buffer
+            // again. If the first flush reached the disk but reported an error (a network drive,
+            // or the test hook after a successful write), that would append a second copy. Take
+            // the buffer apart and write it once instead; on every error the plain OutFile drops
+            // without another userspace flush.
+            let (mut f, buffer) = w.into_parts();
+            let buffer = buffer.map_err(|_| io::Error::new(io::ErrorKind::Other, "the streamed writer panicked while flushing"))?;
+            f.write_all(&buffer)?;
+            op_hook()?;
+            after_op(f.0.sync_all())?;
+            let len = after_op(f.0.metadata())?.len();
+            if FAIL_AFTER.with(|l| l.get()).is_some() {
+                WRITTEN.with(|w| w.borrow_mut().push((self.path.clone(), len)));
+            }
+            // Finding E (run 5): the hash of what was written goes to the record with the file.
+            let sha = f.1.take().map(hex_digest);
+            drop(f);
+            if self.staged {
+                save::register_written(&self.path, len, sha);
+                return Ok(());
+            }
+            op_hook()?;
+            after_op(rename_replace(&self.tmp, &self.path)).map_err(IoError::from)
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(&self.tmp);
+        }
+        result
+    }
+}
+
+impl Drop for AtomicFile {
+    fn drop(&mut self) {
+        if self.w.is_some() {
+            // Not finished: as a failed write, the temporary file goes. Discard the userspace
+            // buffer without flushing it: after an ambiguous write error a Drop flush could
+            // append the same bytes again. The file itself is dropped first on Windows.
+            if let Some(w) = self.w.take() {
+                let (_file, _buffer) = w.into_parts();
+            }
+            let _ = fs::remove_file(&self.tmp);
         }
     }
-    for path in &set.unused {
-        // (Not one that was written after all.)
-        if !set.written.iter().any(|(_, to)| to == path) {
-            remove_any(path);
+}
+
+/// [`atomic_write`] of a file the save can do without: within a [`save::save_set`] a failure to
+/// put it in place is logged and does not fail the save.
+pub fn atomic_write_optional(path: &Path, bytes: &[u8]) -> Result<(), IoError> {
+    atomic_write(path, bytes)?;
+    save::mark_optional(path);
+    Ok(())
+}
+
+/// Whether the running [`save::save_set`] has written `path` (it is staged, not in its place yet).
+pub fn is_written(path: &Path) -> bool {
+    save::is_written(path)
+}
+
+/// Creates the folder a file at `path` is written into. Within a [`save::save_set`]: nothing — the
+/// save's own folder gets the parents when the file is created there and when it is swapped in,
+/// so the project itself is not touched before the swap. Outside: the parent of `path`.
+pub fn ensure_parent(path: &Path) -> Result<(), IoError> {
+    if save::in_save() {
+        return Ok(());
+    }
+    if let Some(parent) = path.parent() {
+        op_hook()?;
+        after_op(fs::create_dir_all(parent))?;
+    }
+    Ok(())
+}
+
+/// Deletes a file that a save no longer needs; within a [`save::save_set`] only once every new
+/// file is in place (it is recorded and removed after the swap). One that is not there, or cannot
+/// be deleted, is no error. A save never recursively removes a directory: its caller names the
+/// individual files it owns, so a nested project and the user's own folders stay untouched.
+pub fn remove_after(path: &Path) {
+    if save::in_save() {
+        if fs::symlink_metadata(path).is_ok_and(|m| m.is_dir()) {
+            log::warn!("{} is a directory; a save leaves it and names its own files individually", path.display());
+            return;
+        }
+        save::register_removal(path);
+        return;
+    }
+    remove_any(path);
+}
+
+fn remove_any(path: &Path) -> bool {
+    if let Err(e) = op_hook() {
+        log::warn!("{} is no longer used and was not deleted: {e}", path.display());
+        return false;
+    }
+    let removed = if path.is_dir() { fs::remove_dir_all(path) } else { fs::remove_file(path) };
+    match after_op(removed) {
+        Ok(()) => true,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => true,
+        Err(e) => {
+            log::warn!("{} is no longer used and could not be deleted: {e}", path.display());
+            false
+        }
+    }
+}
+
+fn hex_digest(sha: Sha256) -> String {
+    sha.finalize().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+pub fn sha256_file(path: &Path) -> io::Result<String> {
+    let mut f = File::open(path)?;
+    let mut sha = Sha256::new();
+    let mut buf = [0u8; 65536];
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        sha.update(&buf[..n]);
+    }
+    Ok(hex_digest(sha))
+}
+
+/// A `/`-separated relative path.
+pub fn rel_string(path: &Path) -> String {
+    path.components().map(|c| c.as_os_str().to_string_lossy()).collect::<Vec<_>>().join("/")
+}
+
+/// The wide (verbatim) form of a path for the Windows API: absolute, normalised, and prefixed
+/// with `\\?\` (UNC paths as `\\?\UNC\...`), so paths over 260 characters work (F9). Already
+/// verbatim paths (`\\?\`, `\\.\`) pass through unchanged.
+#[cfg(windows)]
+fn verbatim_wide(path: &Path) -> io::Result<Vec<u16>> {
+    use std::os::windows::ffi::OsStrExt;
+    let absolute = absolutize(path)?;
+    let wide: Vec<u16> = absolute.as_os_str().encode_wide().collect();
+    if wide.iter().any(|&c| c == 0) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("{} contains a NUL byte", path.display())));
+    }
+    let mut wide = to_verbatim_wide(&wide);
+    wide.push(0);
+    Ok(wide)
+}
+
+/// Makes `path` absolute (against the current directory) and removes `.` and `..` textually: the
+/// `\\?\` form does not resolve them itself.
+#[cfg(windows)]
+fn absolutize(path: &Path) -> io::Result<PathBuf> {
+    use std::path::Component;
+    let joined = if path.is_absolute() { path.to_path_buf() } else { std::env::current_dir()?.join(path) };
+    let mut out = PathBuf::new();
+    for c in joined.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
         }
     }
     Ok(out)
 }
 
-/// What was in the place of a file of the set, until the whole set is in place.
-enum Before {
-    /// Nothing.
-    New,
-    /// The old file, under a second name beside it.
-    Linked(PathBuf),
-    /// The old file, renamed (a file system without hard links): its place is empty for a moment.
-    Moved(PathBuf),
-    /// Not looked at: nothing that comes after it can fail the set.
-    NotKept,
+/// The `\\?\` prefix added to an absolute wide path (no trailing NUL): already-verbatim paths
+/// pass through, a UNC path (`\\server\share`) becomes `\\?\UNC\server\share`. Works on the wide
+/// characters alone, so it is testable off Windows.
+#[cfg(any(windows, test))]
+fn to_verbatim_wide(wide: &[u16]) -> Vec<u16> {
+    const BS: u16 = b'\\' as u16;
+    let q = b'?' as u16;
+    let dot = b'.' as u16;
+    if wide.len() >= 4 && wide[0] == BS && wide[1] == BS && (wide[2] == q || wide[2] == dot) && wide[3] == BS {
+        return wide.to_vec();
+    }
+    let unc = wide.len() >= 2 && wide[0] == BS && wide[1] == BS;
+    let mut out = Vec::with_capacity(wide.len() + 8);
+    out.extend_from_slice(&[BS, BS, q, BS]);
+    if unc {
+        out.extend_from_slice(&[b'U' as u16, b'N' as u16, b'C' as u16, BS]);
+        out.extend_from_slice(&wide[2..]);
+    } else {
+        out.extend_from_slice(wide);
+    }
+    out
 }
 
-/// Keeps the file at `to` under a name of its own beside it.
-fn keep_old(to: &Path) -> io::Result<Before> {
-    match fs::symlink_metadata(to) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Before::New),
-        Err(e) => return Err(e),
-        // (A folder is not replaced by a file: the rename says so.)
-        Ok(m) if m.is_dir() => return Ok(Before::NotKept),
-        Ok(_) => {}
-    }
-    let mut name = to.as_os_str().to_owned();
-    name.push(".old");
-    let old = tmp_path(Path::new(&name));
-    // (Left by a crash; the file in its place is newer.)
-    let _ = fs::remove_file(&old);
-    if !NO_LINKS.with(|n| n.get()) && fs::hard_link(to, &old).is_ok() {
-        return Ok(Before::Linked(old));
-    }
-    rename_replace(to, &old)?;
-    Ok(Before::Moved(old))
+/// A no-replace rename: fails rather than replacing an existing destination. Linux has an atomic
+/// no-replace rename; Windows' `MoveFileExW` without `MOVEFILE_REPLACE_EXISTING` has the same
+/// guarantee (`fs::rename` explicitly replaces, so it must not be used here). On other platforms
+/// fail closed: a check followed by Unix `rename` would have a destructive race.
+#[doc(hidden)]
+pub fn rename_noreplace(from: &Path, to: &Path) -> io::Result<()> {
+    op_hook()?;
+    after_op(rename_noreplace_inner(from, to))
 }
 
-impl Before {
-    /// Takes the file at `to` back to what it was; `replaced`: the new one is there already.
-    fn put_back(&self, to: &Path, replaced: bool) -> io::Result<()> {
-        match self {
-            Before::New if replaced => remove_waiting(to),
-            Before::Linked(old) if !replaced => remove_waiting(old),
-            Before::Linked(old) | Before::Moved(old) => rename_replace(old, to),
-            Before::New | Before::NotKept => Ok(()),
-        }
+fn rename_noreplace_inner(from: &Path, to: &Path) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let c = |path: &Path| {
+            std::ffi::CString::new(path.as_os_str().as_bytes())
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, format!("{} contains a NUL byte", path.display())))
+        };
+        let from_c = c(from)?;
+        let to_c = c(to)?;
+        // SAFETY: both C strings are NUL-terminated and live through the call; the flags are
+        // RENAME_NOREPLACE (1), so the kernel never replaces an existing destination.
+        let result = unsafe { libc::renameat2(libc::AT_FDCWD, from_c.as_ptr(), libc::AT_FDCWD, to_c.as_ptr(), 1) };
+        return if result == 0 { Ok(()) } else { Err(io::Error::last_os_error()) };
     }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_WRITE_THROUGH};
+        let from_w = verbatim_wide(from)?;
+        let to_w = verbatim_wide(to)?;
+        // SAFETY: both vectors are NUL-terminated and live through the call. Without
+        // MOVEFILE_REPLACE_EXISTING the API fails rather than replacing an existing destination.
+        let ok = unsafe { MoveFileExW(from_w.as_ptr(), to_w.as_ptr(), MOVEFILE_WRITE_THROUGH) };
+        if ok == 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
+    {
+        let _ = (from, to);
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "this platform has no atomic no-replace rename; the recovery keeps every file",
+        ))
+    }
+}
+
+/// Whether `rel` is a path this project's own save can write: the top folder, `outputs/`, or one
+/// of its `pass-<n>/` folders. Nothing else is ever touched by a save, so another project in a
+/// subfolder and the user's own similarly named files stay untouched.
+#[doc(hidden)]
+pub fn own_save_path(rel: &str) -> bool {
+    if !is_safe_relative(rel) {
+        return false;
+    }
+    if !rel.contains('/') {
+        return true;
+    }
+    let first = rel.split('/').next().unwrap_or_default();
+    first == "outputs" || first.strip_prefix("pass-").is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Whether a save of this thread may not touch `path` because a test holds it open as another
+/// program would on Windows: [`block_replacing`] (no replace, no rename of it) or
+/// [`block_removals`] (no removal). The save's own renames ask this before every move.
+pub(crate) fn held_by_test(path: &Path) -> bool {
+    BLOCKED.with(|b| b.borrow().as_deref() == Some(path)) || BLOCKED_REMOVAL.with(|b| b.borrow().as_deref() == Some(path))
 }
 
 /// `fs::remove_file`, retried for a moment on Windows when another program briefly holds the
 /// file open (the same errors [`rename_replace`] waits on).
-fn remove_waiting(path: &Path) -> io::Result<()> {
+pub(crate) fn remove_waiting(path: &Path) -> io::Result<()> {
+    if BLOCKED_REMOVAL.with(|b| b.borrow().as_deref() == Some(path)) {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "used by another program (test)"));
+    }
     let mut wait = Duration::from_millis(20);
     for attempt in 0.. {
         match fs::remove_file(path) {
@@ -239,39 +479,54 @@ fn remove_waiting(path: &Path) -> io::Result<()> {
     unreachable!()
 }
 
-fn put_in_place(tmp: &Path, to: &Path) -> io::Result<()> {
-    if BLOCKED.with(|b| b.borrow().as_deref() == Some(to)) {
-        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "used by another program (test)"));
-    }
-    rename_replace(tmp, to)
-}
-
-/// For tests of saving: the file `path` cannot be replaced by an [`all_or_nothing`] of this thread,
-/// as one that another program holds open on Windows (`None`: every file can). `no_links`: as on a
-/// file system without hard links.
+/// For tests of saving: the file `path` cannot be replaced by a save of this thread, as one that
+/// another program holds open on Windows (`None`: every file can).
 #[doc(hidden)]
-pub fn block_replacing(path: Option<&Path>, no_links: bool) {
+pub fn block_replacing(path: Option<&Path>) {
     BLOCKED.with(|b| *b.borrow_mut() = path.map(Path::to_path_buf));
-    NO_LINKS.with(|n| n.set(no_links));
 }
 
-/// The file [`atomic_write_with`] writes to.
-pub struct OutFile(File);
+/// For tests of saving: the file `path` cannot be removed by a save of this thread, as one that
+/// another program holds open on Windows (`None`: every file can be removed).
+#[doc(hidden)]
+pub fn block_removals(path: Option<&Path>) {
+    BLOCKED_REMOVAL.with(|b| *b.borrow_mut() = path.map(Path::to_path_buf));
+}
+
+/// The file [`atomic_write_with`] writes to. Within a save it also hashes what it writes
+/// (finding E, run 5), so the save's record does not read the staged file back.
+pub struct OutFile(File, Option<Sha256>);
 
 impl Write for OutFile {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        let room = FAIL_AFTER.with(|f| f.get());
-        let Some(room) = room else { return self.0.write(buf) };
-        if room == 0 && !buf.is_empty() {
-            return Err(io::Error::new(io::ErrorKind::StorageFull, "No space left on device (test)"));
+        op_hook()?;
+        let result = match FAIL_AFTER.with(|f| f.get()) {
+            None => self.0.write(buf),
+            Some(room) => {
+                if room == 0 && !buf.is_empty() {
+                    Err(io::Error::new(io::ErrorKind::StorageFull, "No space left on device (test)"))
+                } else {
+                    match self.0.write(&buf[..buf.len().min(room as usize)]) {
+                        Ok(n) => {
+                            FAIL_AFTER.with(|f| f.set(Some(room - n as u64)));
+                            Ok(n)
+                        }
+                        Err(e) => Err(e),
+                    }
+                }
+            }
+        };
+        // Only the bytes that reached the file are hashed.
+        let n = after_op(result)?;
+        if let Some(sha) = &mut self.1 {
+            sha.update(&buf[..n]);
         }
-        let n = self.0.write(&buf[..buf.len().min(room as usize)])?;
-        FAIL_AFTER.with(|f| f.set(Some(room - n as u64)));
         Ok(n)
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        self.0.flush()
+        op_hook()?;
+        after_op(self.0.flush())
     }
 }
 
@@ -294,7 +549,7 @@ pub fn tmp_path(path: &Path) -> PathBuf {
 /// `fs::rename` that replaces `to`, retried for a moment on Windows when another program (a virus
 /// scanner, the Explorer preview, a sync client) briefly holds the target open. Waits on error 5
 /// (access denied, renaming over a held target), 32 (sharing violation, renaming a held file
-/// itself, as on a drive without hard links) and 33 (lock violation).
+/// itself) and 33 (lock violation).
 pub fn rename_replace(from: &Path, to: &Path) -> io::Result<()> {
     let mut wait = Duration::from_millis(20);
     for attempt in 0.. {
@@ -334,9 +589,8 @@ pub fn free_space(path: &Path) -> io::Result<u64> {
 
 #[cfg(windows)]
 fn free_space_of(path: &Path) -> io::Result<u64> {
-    use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
-    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    let wide = verbatim_wide(path)?;
     let mut free = 0u64;
     // SAFETY: `wide` is NUL-terminated and outlives the call; the out-pointers are valid or null.
     let ok = unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), &mut free, std::ptr::null_mut(), std::ptr::null_mut()) };
@@ -517,79 +771,24 @@ mod tests {
         }
     }
 
+    #[cfg(any(target_os = "linux", windows))]
     #[test]
-    fn a_set_of_files_is_written_whole_or_not_at_all() {
-        let dir = std::env::temp_dir().join(format!("scancraft-fsutil-set-{}", std::process::id()));
+    fn a_no_replace_rename_keeps_an_existing_destination() {
+        let dir = std::env::temp_dir().join(format!("scancraft-fsutil-noreplace-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(dir.join("old")).unwrap();
-        fs::write(dir.join("a"), b"old a").unwrap();
-        fs::write(dir.join("old/x"), b"x").unwrap();
-        let save = || {
-            all_or_nothing(|| {
-                atomic_write(&dir.join("a"), b"new a").map_err(|e| e.to_string())?;
-                remove_after(&dir.join("old"));
-                assert_eq!(fs::read(dir.join("a")).unwrap(), b"old a", "nothing is replaced before all is written");
-                assert!(dir.join("old/x").exists());
-                atomic_write(&dir.join("b"), b"new b").map_err(|e| e.to_string())
-            })
-        };
-        for limit in 0..10 {
-            fail_writes_after(Some(limit));
-            let result = save();
-            fail_writes_after(None);
-            assert!(result.is_err(), "{limit} bytes are not enough");
-            let mut names: Vec<_> = fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name()).collect();
-            names.sort();
-            assert_eq!(names, ["a", "old"], "no temporary file is left");
-            assert_eq!(fs::read(dir.join("a")).unwrap(), b"old a");
-        }
-        save().unwrap();
-        assert_eq!((fs::read(dir.join("a")).unwrap(), fs::read(dir.join("b")).unwrap()), (b"new a".to_vec(), b"new b".to_vec()));
-        assert!(!dir.join("old").exists() && !dir.join("b.tmp").exists());
-        // Outside a set each file is in place at once.
-        atomic_write(&dir.join("a"), b"later").unwrap();
-        assert_eq!(fs::read(dir.join("a")).unwrap(), b"later");
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    /// Another program holds one of the files open: those replaced before it are put back.
-    #[test]
-    fn a_file_that_cannot_be_replaced_takes_the_whole_set_back() {
-        let dir = std::env::temp_dir().join(format!("scancraft-fsutil-back-{}", std::process::id()));
-        for no_links in [false, true] {
-            let _ = fs::remove_dir_all(&dir);
-            fs::create_dir_all(&dir).unwrap();
-            for name in ["a", "c", "d", "gone"] {
-                fs::write(dir.join(name), format!("old {name}")).unwrap();
-            }
-            let state = || {
-                let files = walk_files(&dir).unwrap().into_iter();
-                files.map(|f| (fs::read_to_string(&f.path).unwrap(), f.rel, f.mtime_ns)).collect::<Vec<_>>()
-            };
-            let before = state();
-            let save = || {
-                all_or_nothing(|| {
-                    for name in ["a", "b", "c", "d"] {
-                        atomic_write(&dir.join(name), format!("new {name}").as_bytes()).map_err(|e| e.to_string())?;
-                    }
-                    remove_after(&dir.join("gone"));
-                    Ok(())
-                })
-            };
-            for blocked in ["a", "b", "c", "d"] {
-                block_replacing(Some(&dir.join(blocked)), no_links);
-                let result = save();
-                block_replacing(None, false);
-                let why = result.unwrap_err();
-                assert!(why.contains(blocked) && !why.contains("Not put back"), "{why}");
-                assert_eq!(state(), before, "{blocked} could not be replaced (no links: {no_links})");
-            }
-            block_replacing(None, no_links);
-            save().unwrap();
-            block_replacing(None, false);
-            let now: Vec<_> = state().into_iter().map(|f| f.0).collect();
-            assert_eq!(now, ["new a", "new b", "new c", "new d"], "nothing else is left");
-        }
+        fs::create_dir_all(&dir).unwrap();
+        let from = dir.join("from");
+        let to = dir.join("to");
+        fs::write(&from, b"the new copy").unwrap();
+        fs::write(&to, b"the only old copy").unwrap();
+        arm_op_hook(None, false);
+        assert!(rename_noreplace(&from, &to).is_err());
+        assert_eq!(fs::read(&from).unwrap(), b"the new copy");
+        assert_eq!(fs::read(&to).unwrap(), b"the only old copy");
+        fs::remove_file(&to).unwrap();
+        rename_noreplace(&from, &to).unwrap();
+        assert!(!from.exists());
+        assert_eq!(fs::read(&to).unwrap(), b"the new copy");
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -599,57 +798,137 @@ mod tests {
         assert_eq!(civil_utc(1_795_679_696), (2026, 11, 26, 7, 54, 56));
         assert_eq!(civil_utc(951_782_400), (2000, 2, 29, 0, 0, 0));
         assert!(is_safe_relative("pass-1/keyframes.bin"));
-        for bad in ["", "/etc/passwd", "../x", "a/../b", "a//b", "C:/x", "a\\b", "./a", "a/"] {
+        for bad in ["", "/etc/passwd", "../x", "a/../b", "a//b", "C:/x", "a\\\\b", "./a", "a/"] {
             assert!(!is_safe_relative(bad), "{bad}");
         }
         assert_eq!(format_bytes(1_400_000_000), "1.4 GB");
         assert!(free_space(&std::env::temp_dir().join("does/not/exist")).unwrap() > 0);
     }
 
-    /// The pointer left in an old `project.json` is optional: when it cannot be put in place the
-    /// save has still worked, and everything else is there.
+    /// F9: paths over 260 characters. The hand-made Windows calls (`MoveFileExW`,
+    /// `GetDiskFreeSpaceExW`) go through `verbatim_wide`, which puts the `\\?\` form in front
+    /// (UNC as `\\?\UNC\`); the `std::fs` calls do that themselves. The unit test pins the
+    /// conversion; the round trip walks a path longer than 260 characters through both renames
+    /// and the free-space call.
     #[test]
-    fn a_file_the_save_can_do_without_does_not_fail_it() {
-        let dir = std::env::temp_dir().join(format!("scancraft-fsutil-optional-{}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
-        let (needed, optional, last) = (dir.join("needed"), dir.join("optional"), dir.join("last"));
-        for p in [&needed, &optional] {
-            fs::write(p, b"old").unwrap();
+    fn windows_paths_over_260_characters_use_the_verbatim_form() {
+        let wide = |s: &str| s.encode_utf16().collect::<Vec<u16>>();
+        let back = |w: &[u16]| String::from_utf16(w).unwrap();
+        assert_eq!(back(&to_verbatim_wide(&wide(r"C:\a\b"))), r"\\?\C:\a\b");
+        assert_eq!(back(&to_verbatim_wide(&wide(r"\\server\share\x"))), r"\\?\UNC\server\share\x");
+        assert_eq!(back(&to_verbatim_wide(&wide(r"\\?\C:\already"))), r"\\?\C:\already");
+        assert_eq!(back(&to_verbatim_wide(&wide(r"\\?\UNC\server\share"))), r"\\?\UNC\server\share");
+
+        let root = std::env::temp_dir().join(format!("scancraft-long-path-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let mut deep = root.clone();
+        for i in 0..12 {
+            deep = deep.join(format!("directory-{i:02}-abcdefghijklmnopqrstuvwxyz"));
         }
-        let save = |optional_write: fn(&Path, &[u8]) -> Result<(), IoError>| {
-            all_or_nothing(|| {
-                atomic_write(&needed, b"new").map_err(|e| e.to_string())?;
-                optional_write(&optional, b"new").map_err(|e| e.to_string())?;
-                atomic_write(&last, b"new").map_err(|e| e.to_string())?;
-                assert!(is_written(&needed) && !is_written(&dir));
-                // Something in the way that a rename cannot replace.
-                let _ = fs::remove_file(&optional);
-                fs::create_dir_all(optional.join("in the way")).unwrap();
-                Ok(())
-            })
-        };
-        assert!(save(atomic_write).is_err());
-        save(atomic_write_optional).expect("the project is saved");
-        assert_eq!((fs::read(&needed).unwrap(), fs::read(&last).unwrap()), (b"new".to_vec(), b"new".to_vec()));
-        assert!(!is_written(&needed) && !tmp_path(&optional).exists());
+        fs::create_dir_all(&deep).unwrap();
+        let from = deep.join("raw.bin");
+        let to = deep.join("moved.bin");
+        fs::write(&from, b"recording").unwrap();
+        assert!(from.to_string_lossy().len() > 260, "the path is really long: {}", from.display());
+        rename_noreplace(&from, &to).unwrap();
+        assert_eq!(fs::read(&to).unwrap(), b"recording");
+        rename_replace(&to, &from).unwrap();
+        assert_eq!(fs::read(&from).unwrap(), b"recording");
+        assert!(free_space(&deep).unwrap() > 0);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// A file streamed in pieces ([`AtomicFile`]) is put in place exactly as [`atomic_write`]
+    /// puts one, outside a save and within one.
+    #[test]
+    fn a_streamed_file_is_written_like_a_written_one() {
+        let dir = std::env::temp_dir().join(format!("scancraft-fsutil-stream-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("a"), b"old a").unwrap();
+        // Outside a save: in place when finished, byte for byte what atomic_write writes.
+        let streamed = dir.join("s");
+        let written = dir.join("w");
+        let mut f = AtomicFile::create(&streamed).unwrap();
+        f.writer().write_all(b"new ").unwrap();
+        f.writer().write_all(b"a").unwrap();
+        f.finish().unwrap();
+        atomic_write(&written, b"new a").unwrap();
+        assert_eq!(fs::read(&streamed).unwrap(), fs::read(&written).unwrap());
+        assert!(!tmp_path(&streamed).exists(), "no temporary file is left");
+        // Within a save: the old file stays until the whole set is swapped in.
+        save_set(&dir, || Ok("Part.scancraft".to_string()), || {
+            let mut f = AtomicFile::create(&dir.join("a")).map_err(|e| e.to_string())?;
+            f.writer().write_all(b"new ").map_err(|e| e.to_string())?;
+            f.writer().write_all(b"a").map_err(|e| e.to_string())?;
+            f.finish().map_err(|e| e.to_string())?;
+            atomic_write(&dir.join("Part.scancraft"), b"new project").map_err(|e| e.to_string())?;
+            assert_eq!(fs::read(dir.join("a")).unwrap(), b"old a", "nothing is replaced before the swap");
+            Ok(())
+        })
+        .expect("the save completes");
+        assert_eq!(fs::read(dir.join("a")).unwrap(), b"new a");
+        assert_eq!(fs::read(dir.join("Part.scancraft")).unwrap(), b"new project");
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// A pass's capture files are also written by its scan worker: at any moment of a save.
+    /// A streamed write that fails or is dropped unfinished leaves the old file and no temporary
+    /// file, as a failed [`atomic_write`] does (also when the failure shows only at the flush).
     #[test]
-    fn another_thread_writing_the_same_file_does_not_disturb_a_save() {
-        let dir = std::env::temp_dir().join(format!("scancraft-fsutil-two-{}", std::process::id()));
+    fn an_unfinished_streamed_file_leaves_no_temporary_file() {
+        let dir = std::env::temp_dir().join(format!("scancraft-fsutil-streamfail-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        let (log, project) = (dir.join("log"), dir.join("project"));
-        all_or_nothing(|| {
-            atomic_write(&log, b"of the save").map_err(|e| e.to_string())?;
-            std::thread::scope(|s| s.spawn(|| atomic_write(&log, b"of the worker").unwrap()).join()).unwrap();
-            assert_eq!(fs::read(&log).unwrap(), b"of the worker");
-            atomic_write(&project, b"new").map_err(|e| e.to_string())
-        })
-        .expect("the save works");
-        assert_eq!((fs::read(&log).unwrap(), fs::read(&project).unwrap()), (b"of the save".to_vec(), b"new".to_vec()));
-        assert_eq!(fs::read_dir(&dir).unwrap().count(), 2, "no temporary file is left");
+        let path = dir.join("a");
+        // Dropped unfinished.
+        fs::write(&path, b"old a").unwrap();
+        {
+            let mut f = AtomicFile::create(&path).unwrap();
+            f.writer().write_all(b"half").unwrap();
+        }
+        assert_eq!(fs::read(&path).unwrap(), b"old a");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1, "no temporary file is left");
+        // A full disk mid-stream (the error surfaces from a write or from the finish's flush).
+        for limit in [0u64, 3, 4] {
+            fs::write(&path, b"old a").unwrap();
+            fail_writes_after(Some(limit));
+            let result = (|| -> Result<(), String> {
+                let mut f = AtomicFile::create(&path).map_err(|e| e.to_string())?;
+                f.writer().write_all(b"new ").map_err(|e| e.to_string())?;
+                f.writer().write_all(b"a").map_err(|e| e.to_string())?;
+                f.finish().map_err(|e| e.to_string())
+            })();
+            fail_writes_after(None);
+            assert!(result.is_err(), "{limit} bytes are not enough");
+            assert_eq!(fs::read(&path).unwrap(), b"old a", "limit {limit}");
+            assert_eq!(fs::read_dir(&dir).unwrap().count(), 1, "no temporary file is left (limit {limit})");
+        }
+        // Exactly enough room: the streamed write completes and puts the new file in place.
+        fs::write(&path, b"old a").unwrap();
+        fail_writes_after(Some(5));
+        let result = (|| -> Result<(), String> {
+            let mut f = AtomicFile::create(&path).map_err(|e| e.to_string())?;
+            f.writer().write_all(b"new ").map_err(|e| e.to_string())?;
+            f.writer().write_all(b"a").map_err(|e| e.to_string())?;
+            f.finish().map_err(|e| e.to_string())
+        })();
+        fail_writes_after(None);
+        assert!(result.is_ok(), "5 bytes fit: {result:?}");
+        assert_eq!(fs::read(&path).unwrap(), b"new a");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1, "no temporary file is left");
+        // A piece larger than the buffer writes straight through and fails mid-write.
+        fs::write(&path, b"old a").unwrap();
+        fail_writes_after(Some(1000));
+        let big = vec![7u8; 2 << 20];
+        let result = (|| -> Result<(), String> {
+            let mut f = AtomicFile::create(&path).map_err(|e| e.to_string())?;
+            f.writer().write_all(&big).map_err(|e| e.to_string())?;
+            f.finish().map_err(|e| e.to_string())
+        })();
+        fail_writes_after(None);
+        assert!(result.is_err(), "1000 bytes are not enough for 2 MB");
+        assert_eq!(fs::read(&path).unwrap(), b"old a");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1, "no temporary file is left");
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -176,7 +176,21 @@ impl OpenTarget {
             return Some(OpenTarget::Bundle(std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())));
         }
         // (An older project is also found by its project.json: the Open dialog picks files.)
-        let root = scancraft_io::project::project_root(path).ok()?;
+        // A first save can be interrupted after its record was written but before the project
+        // file was swapped into place. That folder is still an open target: the open must get the
+        // chance to finish the save. Do not override a folder with several project files or
+        // another kind of locate error.
+        let root = match scancraft_io::project::project_root(path) {
+            Ok(root) => root,
+            Err(scancraft_io::IoError::NotAProject(_))
+                if path.is_dir()
+                    && scancraft_io::project::project_files_in(path).ok().is_some_and(|files| files.is_empty())
+                    && scancraft_io::fsutil::save_record_may_exist(path) =>
+            {
+                path.to_path_buf()
+            }
+            Err(_) => return None,
+        };
         Some(OpenTarget::Folder(std::path::absolute(&root).unwrap_or(root)))
     }
 
@@ -250,7 +264,11 @@ pub fn occupied(target: &Path) -> Option<String> {
     let has_file = files::project_files_in(target).is_ok_and(|f| !f.is_empty()) || target.join(files::LEGACY_PROJECT_FILE).is_file();
     let has_files = |p: PathBuf| std::fs::read_dir(p).is_ok_and(|d| d.flatten().any(|f| f.path().is_file()));
     let has_pass = || std::fs::read_dir(target).is_ok_and(|d| d.flatten().any(|e| e.file_name().to_string_lossy().strip_prefix("pass-").is_some_and(|n| n.parse::<u32>().is_ok()) && has_files(e.path())));
-    (has_file || has_pass()).then(|| format!("{} holds the data of another project.", target.display()))
+    // A folder whose first save was recorded but not swapped in yet has no project file and no
+    // pass folders of its own (they are still inside the save folder): it still holds another
+    // project's data, so a save into it asks first and Save Anyway moves it aside.
+    let has_save = scancraft_io::fsutil::save_record_may_exist(target);
+    (has_file || has_pass() || has_save).then(|| format!("{} holds the data of another project.", target.display()))
 }
 
 /// `Documents/ScanCraft`, where exports and projects go unless a folder is given.
@@ -541,6 +559,30 @@ mod tests {
         std::fs::write(&bundle, b"zip").unwrap();
         assert!(occupied(&bundle).is_some());
         assert_eq!(free_sibling(&bundle), dir.join("Part (2).scancraftz"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Point 6: a folder whose first save was recorded but not swapped in yet has no project file
+    /// and no pass folders of its own — it still counts as another project, so a save into it asks
+    /// first and Save Anyway moves it aside. (A save that failed while the program ran went back
+    /// at once and left no record; only a crash leaves one — built here as a crashed save.)
+    #[test]
+    fn a_folder_with_a_recorded_but_not_swapped_first_save_counts_as_taken() {
+        let dir = temp("occupied-save");
+        let folder = dir.join("Part");
+        std::fs::create_dir_all(&folder).unwrap();
+        assert_eq!(occupied(&folder), None);
+        // A first save crashed after its record, before the project file was swapped in: the save
+        // folder with its record is there, the project file is not.
+        let save = folder.join(".scancraft-save-1-2-3");
+        std::fs::create_dir_all(&save).unwrap();
+        std::fs::write(save.join("commit.json"), b"{}").unwrap();
+        std::fs::write(save.join("Part.scancraft"), b"{}").unwrap();
+        assert!(!folder.join("Part.scancraft").exists(), "no project file is in place");
+        assert!(!folder.join("pass-1").exists(), "no pass folders outside the save folder");
+        assert!(occupied(&folder).is_some(), "a recorded first save holds another project's data");
+        assert!(occupied(&folder).unwrap().contains("another project"));
+        assert_ne!(free_sibling(&folder), folder, "the free-name proposal skips it");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -1813,8 +1813,40 @@ Left open:
   round part at high noise and re-open the point-1 wrong locks), the visibility conflict counted over
   the object surfels only (the dominant planar surface excluded from both counts), or the turned
   agreement computed over the object region only.
-- **Memory while saving a long session.** All pictures of all passes are built in memory: 7.3 GB on a 15-pass
-  session. Too much for an 8 GB computer; write them to disk one after the other.
+- ~~**Memory while saving a long session.** All pictures of all passes are built in memory: 7.3 GB on a 15-pass
+  session.~~ — done 2026-12-26 ([report](reports/2026-12-26-save-memory.md), branches
+  `agent/j-20261225-215824-67b9` and `agent/j-20261226-010203-e1ad`): a save now streams each pass's
+  files one keyframe at a time from the data the app holds (shared `Arc`, one pass's snapshot under its
+  tracker lock) instead of building a second copy of every pass's keyframes, views, clouds, merged model
+  and mesh. Measured on simulated projects: the save's peak over idle was +207.8 MB at 10 passes before,
+  +13.8 MB now (9 % of idle; target 15 %), and it no longer grows with the number of passes (+579.0 MB →
+  +35.7 MB on a larger 10-pass project). The files are byte for byte the same (folders and `.scancraftz`
+  bundles, A/B compared).
+- ~~**The first interrupted-save clean-up could delete the only good copy.**~~ — fixed and twice
+  redesigned (`agent/j-20261226-010203-e1ad`, `agent/j-20261226-054114-ffea`,
+  `agent/j-20261226-113236-2cf8`) after independent reviews, because a user must always be able to
+  save again. The design now ([report](reports/2026-12-26-save-memory.md)): a save streams the whole
+  new set into its own folder `.scancraft-save-<id>/` (memory target unchanged), writes the record
+  (`commit.json`, format 2: paths, lengths, whole-content SHA-256 of every staged and old file,
+  place stamps, owner, project file last) and swaps file by file — old file into the save folder's
+  `old/`, then the new one into its place, project file last. **A save that cannot finish while the
+  app runs goes back at once** (held files retried about two seconds) and says the project on disk
+  is unchanged; an unfinished swap exists only after a crash or a power loss. Open (with the lock)
+  and every save settle a found record first: finish when every staged file is whole, put back when
+  every old file is there (finishing preferred); what fits neither is moved aside as
+  `unfinished-save-<date>-<n>/` with one plain sentence — never blocks, never read as project, not
+  bundled, not mentioned again. One record at a time; a folder of a program that may still be
+  running is left untouched and refuses with one sentence; a record of a newer format refuses.
+  Read-only open writes nothing and certifies a whole state or refuses a mix. Raw recordings are
+  linked or copied before the project file, originals removed only after the whole save succeeded;
+  a failed save removes what it staged (the originals stay in staging); a recorder registers before
+  opening its file and a save refuses while one is active; the user's own files and nested projects
+  are never touched. The stop/failure matrices cover every hooked `fsutil` operation of
+  `project::save_carrying` (overwrite/first save/Save As/add/remove/identical project JSON, two
+  interrupted saves in a row, an app version in between), and after every case a clean Save must
+  succeed and leave exactly its own files. **Open:** equivalent per-operation stop/fail matrices for
+  the app's ZIP rewrite and raw-copy sequences, and re-measuring the tester's real 15-pass session
+  in the app.
 
 ### 4.19 Hybrid HD, handheld: what the 2026-12-26 test scans showed (2026-12-26) — open
 
