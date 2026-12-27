@@ -1967,3 +1967,23 @@ passes: 390 lost pictures -> 164, about 12 % more points. New passes record the 
 Track Again uses it.
 
 Open: the colour picture's own time against the fringes.
+
+### 4.25 Continue Pass cannot locate a dot-tracked Cross Lines pass (review F3, 2026-12-27) — open, root-caused
+
+Through the app's real Continue Pass path (fresh pipeline, tracker rebuilt from the stored keyframes,
+`begin_locating` + `start_locating`) a continued Cross Lines + Feature **or Color** pass places 0 frames and
+stays locating — on the simulator with the stand-in laser lines, resuming on or back over the scanned area.
+Root cause, measured: `DotsPose::locate_in` seeds the inner dot tracker with the OUTER model (the fused laser
+lines, 875 surfels on the simulator) but the inner tracker sees dense dot stereo depth, and dense frames never
+pass the location gates against the sparse line model; a pose-led frame without a fixed pose is skipped by
+design (`scancraft_slam::Tracker::register`), so the outer tracker cannot locate on the lines either. With a
+first-pass model that matches the inner sensor (9 039 surfels of dot stereo depth) the same path locates and
+places 10-17 of 20 frames. Meanwhile nothing is placed, stored or fused while the pass cannot locate (pinned by
+`continue_pass_that_cannot_locate_fuses_nothing` in `crates/scancraft-pipeline/tests/cross_lines_feature.rs`).
+
+Fix direction: a dot-depth model in the pass's frame at Continue time — persisted with the pass (a new optional
+pass file, like `views.bin`) or rebuilt by replaying the pass's raw recording through a fresh `DotsPose`
+(deterministic, as Track Again does). The path is shared with Cross Lines + Color and predates the Feature
+branch. Confirmed on the owner's desk recording (2026-12-27), cut in two and replayed as stopped and continued:
+0 of 479 pictures placed after the cut, with Color and with Feature, although the scan goes on at the same spot. Numbers:
+`docs/reports/2026-12-27-cross-lines-feature.md` "After the review" (F3) and section 5 item 5.

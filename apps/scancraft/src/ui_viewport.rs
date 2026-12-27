@@ -2195,6 +2195,10 @@ pub(crate) const WAITING_FOR_MARKERS: &str = "Waiting for markers · aim at four
 
 const CALIBRATING: &str = "Calibrating the laser lines";
 
+/// Dot-tracked Cross Lines (Color / Feature) without stored planes never calibrate on their own:
+/// the pass adds no line points until a Marker pass has calibrated them (review F1, 2026-12-27).
+pub(crate) const NO_STORED_PLANES: &str = "No stored laser planes · scan once with Marker tracking first";
+
 const TOO_FAINT: &str = "Laser lines too faint to calibrate";
 
 /// A calibrating message with the calibration's progress after its first words ("Calibrating the
@@ -2223,6 +2227,11 @@ pub(crate) fn waiting_for(config: &scancraft_driver::ScanConfig, pose_without_po
         return None;
     }
     if laser_calibrating {
+        // Dot-tracked Cross Lines never calibrate on their own: without stored planes they wait
+        // for a Marker pass (review F1, 2026-12-27).
+        if config.light == scancraft_driver::LightSource::CrossLines && matches!(config.tracking, TrackingMode::Color | TrackingMode::Feature) {
+            return Some(NO_STORED_PLANES);
+        }
         return Some("Calibrating the laser lines");
     }
     if pose_without_points {
@@ -2316,10 +2325,10 @@ pub(crate) fn tracking_pill_locating(status: Option<&scancraft_slam::TrackingSta
         TrackingState::Idle | TrackingState::Tracking | TrackingState::Slow if pose_led(config) && status.laser_calibrating && markers && config.light == scancraft_driver::LightSource::CrossLines => {
             Some((Tone::Warning, "Calibrating the laser lines · sweep slowly over the markers"))
         }
-        // Dot-tracked Cross Lines (Color / Feature) have no markers: the planes calibrate from a
-        // still scene, which can give doubtful ones. Say what good planes need first.
+        // Dot-tracked Cross Lines (Color / Feature) have no markers and never calibrate on their
+        // own: without stored planes the pass adds no lines until a Marker pass calibrated them.
         TrackingState::Idle | TrackingState::Tracking | TrackingState::Slow if pose_led(config) && status.laser_calibrating && config.light == scancraft_driver::LightSource::CrossLines && matches!(config.tracking, TrackingMode::Color | TrackingMode::Feature) => {
-            Some((Tone::Warning, "Calibrating the laser lines · for good planes, scan once with Marker tracking over the stickers first"))
+            Some((Tone::Warning, NO_STORED_PLANES))
         }
         TrackingState::Idle | TrackingState::Tracking | TrackingState::Slow if pose_led(config) && status.laser_calibrating => Some((Tone::Warning, "Calibrating the laser lines")),
         TrackingState::Lost if pose_led(config) && markers => Some((Tone::Error, "Tracking lost · aim back at the markers")),
@@ -2603,11 +2612,12 @@ mod tests {
         // Placed before any points, and after the model started (planes dropped by the check).
         for state in [TrackingState::Idle, TrackingState::Tracking] {
             assert_eq!(tracking_pill(Some(&status(state)), &marker), Some((Tone::Warning, "Calibrating the laser lines · sweep slowly over the markers")));
-            // Dot-tracked passes have no markers: the message says what good planes need first.
+            // Dot-tracked passes never calibrate on their own: without stored planes they say
+            // what to do first.
             for dots in [&color, &feature] {
                 assert_eq!(
                     tracking_pill(Some(&status(state)), dots),
-                    Some((Tone::Warning, "Calibrating the laser lines · for good planes, scan once with Marker tracking over the stickers first")),
+                    Some((Tone::Warning, NO_STORED_PLANES)),
                     "{:?}",
                     dots.tracking
                 );
@@ -2615,6 +2625,7 @@ mod tests {
         }
         assert_eq!(tracking_pill(Some(&status(TrackingState::Lost)), &marker), Some((Tone::Error, "Tracking lost · aim back at the markers")));
         assert_eq!(waiting_for(&marker, true, true), Some("Calibrating the laser lines"));
+        assert_eq!(waiting_for(&feature, true, true), Some(NO_STORED_PLANES));
         // Lines too faint to calibrate: says so instead of asking to keep sweeping.
         for state in [TrackingState::Idle, TrackingState::Tracking] {
             let faint = TrackingStatus { laser_faint: true, ..status(state) };

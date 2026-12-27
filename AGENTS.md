@@ -1508,3 +1508,14 @@ driver 71 + revopoint 213, app 1013 passed, Windows cross-check exit 0. No Windo
   close discard, stable egui field ids); `--connect` keeps only a valid IPv4; the Open dialog starts at the default
   folder. Each fix has a test seen failing with the fix switched off. The three `check_pass*` colour-picture tests fail
   intermittently under load, pre-existing at `5d0f8549` and unrelated (they pass alone).
+- 2026-12-27 (agent pool, branch `agent/j-20261227-095445-d2bd`, run 4) — **Review fixes for Cross Lines +
+  Feature** (report `docs/reports/2026-12-27-cross-lines-feature.md`, "After the review"). F1: dot-tracked Cross
+  Lines (Feature and Color) never calibrate laser planes from their own frames or save them — without stored
+  planes they give no line points and say to scan once with Marker tracking first (`LaserPlanesChoice::StoredOnly`
+  / `NoPlanes`, `LaserLineDepth::require_stored_planes`; replay of a plane-less session gives no points, never the
+  local cache). F2: picking Cross Lines chooses Marker, not carried-over Feature (Feature stays on the tracking
+  dropdown). F3 root-caused, not fixed: Continue Pass through the real path places 0 frames — the inner dot tracker
+  is seeded with the sparse outer line model but sees dense dot depth, so it never locates; with a model matching
+  its sensor it places 10-17/20; nothing is fused meanwhile (pinned); the fix needs a dot-depth model persisted
+  with the pass or rebuilt from its recording. F4: the report's "recovery not merged" reason was wrong (it is in
+  the base); the 11-frame Feature-vs-Color difference is measured and open.

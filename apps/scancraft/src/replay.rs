@@ -454,12 +454,25 @@ pub(crate) fn recorded_one_layer(record: &scancraft_io::capture::CaptureRecord) 
 
 /// Where a replayed session's laser planes come from: the ones the live session started with
 /// (kept with the pass's calibration files), else calibrated online like the live run did. Never
-/// the plane cache of the computer replaying, which may hold other planes or none.
-pub(crate) fn laser_choice(segment: Option<&scancraft_io::capture::CaptureSegment>, calibration: &[(String, Vec<u8>)]) -> scancraft_pipeline::LaserPlanesChoice {
+/// the plane cache of the computer replaying, which may hold other planes or none. A dot-tracked
+/// session (Feature / Color on Cross Lines) under today's rules never calibrates on its own: when
+/// its record names no planes it had none and fused no lines, so the replay gives none either
+/// ([`LaserPlanesChoice::NoPlanes`], review F1 2026-12-27).
+pub(crate) fn laser_choice(segment: Option<&scancraft_io::capture::CaptureSegment>, calibration: &[(String, Vec<u8>)], config: &ScanConfig) -> scancraft_pipeline::LaserPlanesChoice {
     let file = segment.and_then(|s| s.laser_planes.get("file")).and_then(|f| f.as_str());
     match file.and_then(|f| calibration.iter().find(|(n, _)| n == f)).and_then(|(_, b)| serde_json::from_slice(b).ok()) {
         Some(planes) => scancraft_pipeline::LaserPlanesChoice::Given(planes),
-        None => scancraft_pipeline::LaserPlanesChoice::Online,
+        None => {
+            let origin = segment.and_then(|s| s.laser_planes.get("origin")).and_then(|o| o.as_str());
+            let dot_tracked = config.light == scancraft_driver::LightSource::CrossLines
+                && matches!(config.tracking, scancraft_driver::TrackingMode::Feature | scancraft_driver::TrackingMode::Color);
+            match origin {
+                // An older record that says the session calibrated online replays that way.
+                Some("online") => scancraft_pipeline::LaserPlanesChoice::Online,
+                _ if dot_tracked => scancraft_pipeline::LaserPlanesChoice::NoPlanes,
+                _ => scancraft_pipeline::LaserPlanesChoice::Online,
+            }
+        }
     }
 }
 
@@ -866,7 +879,7 @@ pub(crate) fn replay_log(
             session_marker_seed(s, previous_map.as_ref(), seeded_pass)
         };
         let mut options = scancraft_pipeline::PipelineOptions {
-            laser: laser_choice(s, &log.calibration),
+            laser: laser_choice(s, &log.calibration, &config),
             laser_metro: metro.clone(),
             global_markers,
             marker_seed,
@@ -1881,10 +1894,17 @@ mod tests {
         assert!(log.record.calibration.contains(&"laser_planes-0.json".to_string()), "the planes go with the calibration files");
         assert_eq!(log.record.captures[0].laser_planes["origin"], "cache");
         assert!(!log.record.captures[0].laser_planes.to_string().contains("C:/x"), "no local path in the record");
-        assert!(matches!(laser_choice(log.record.captures.first(), &log.calibration), LaserPlanesChoice::Given(p) if p == planes));
-        assert!(matches!(laser_choice(log.record.captures.get(1), &log.calibration), LaserPlanesChoice::Online));
-        // A record without the information (older captures): calibrated online, not the cache.
-        assert!(matches!(laser_choice(None, &[]), LaserPlanesChoice::Online));
+        let marker = ScanConfig { light: scancraft_driver::LightSource::CrossLines, tracking: scancraft_driver::TrackingMode::Marker, ..ScanConfig::default() };
+        let dots = ScanConfig { light: scancraft_driver::LightSource::CrossLines, tracking: scancraft_driver::TrackingMode::Feature, ..ScanConfig::default() };
+        assert!(matches!(laser_choice(log.record.captures.first(), &log.calibration, &dots), LaserPlanesChoice::Given(p) if p == planes));
+        // A record that says the session calibrated online replays that way, whatever the tracking.
+        assert!(matches!(laser_choice(log.record.captures.get(1), &log.calibration, &dots), LaserPlanesChoice::Online));
+        assert!(matches!(laser_choice(log.record.captures.get(1), &log.calibration, &marker), LaserPlanesChoice::Online));
+        // A record without the information (older captures): calibrated online, not the cache —
+        // except a dot-tracked session under today's rules: it names no planes because it had
+        // none and fused no lines, so the replay gives none either.
+        assert!(matches!(laser_choice(None, &[], &marker), LaserPlanesChoice::Online));
+        assert!(matches!(laser_choice(None, &[], &dots), LaserPlanesChoice::NoPlanes));
     }
 
     /// A real POP 4 recording (made with `SCANCRAFT_RECORD_DIR` before capture records existed)
