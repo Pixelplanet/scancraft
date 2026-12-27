@@ -2869,7 +2869,7 @@ pub fn camera_controls_with(app: &mut ScanCraftApp, ui: &mut egui::Ui, lock_line
                 kit::slider_row(ui, "Far", &mut far, 100.0..=1500.0, 0, "mm").on_disabled_hover_text(why.as_str());
             });
         } else {
-        // Cross Lines + Color / Feature: the lines have their fixed range, the window is the dots'.
+        // Cross Lines + Color / Feature on a turntable: the lines have their fixed range, the window is the dots'.
         let dots = laser_light.then(|| app.dots_window_reason());
         ui.add_enabled_ui(!live, |ui| {
             let s = &mut app.settings;

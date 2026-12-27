@@ -1948,9 +1948,9 @@ fn laser_depth(pattern: scancraft_laser::Pattern, choice: &LaserPlanesChoice, op
 pub const VCSEL_RANGE_MM: (f32, f32) = (200.0, 600.0);
 
 /// The distances the dot pattern of Cross Lines + Color / Feature is matched over. `wide`: a scanner
-/// moved around a still scene tracks on everything the pattern reaches; the user's distance range
-/// decides only which laser points are kept. With a turntable the range stays: what is behind the
-/// object does not move with it.
+/// moved around a still scene tracks on everything the pattern reaches. With a turntable the user's
+/// distance range stays: what is behind the object does not move with it. (The laser lines have their
+/// own fixed range, whatever the user's is.)
 fn dots_range(config: &ScanConfig, min_mm: f32, max_mm: f32, wide: bool) -> (f32, f32) {
     let (lo, hi) = (min_mm.max(VCSEL_RANGE_MM.0), max_mm.min(VCSEL_RANGE_MM.1));
     if (wide && config.turntable_mode == TurntableMode::HandheldFreeform) || lo + 20.0 > hi { VCSEL_RANGE_MM } else { (lo, hi) }

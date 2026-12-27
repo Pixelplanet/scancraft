@@ -18,8 +18,8 @@ from replaying it. The live pass placed 306 of 628 pictures and kept 10 809 poin
 `PipelineOptions::wide_dots`, on for every new Cross Lines + Color / Feature capture and recorded with the session
 (`wide_dots` in capture.json); a pass without the entry replays as it ran.
 
-- Handheld: the dots are matched over their whole range (200-600 mm). The distance range still decides which laser points are
-  kept. With a turntable the range stays: what is behind the object does not turn with it.
+- Handheld: the dots are matched over their whole range (200-600 mm). Near and Far then change nothing, and the app
+  shows the laser lines' fixed range (150-450 mm) instead. With a turntable the range stays: what is behind the object does not turn with it.
 - A dot model is given up for a new one when a lost picture has at least three times the dot points of any picture
   placed so far, as long as the pass has no points of its own yet.
 

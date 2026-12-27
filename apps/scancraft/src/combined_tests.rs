@@ -497,10 +497,20 @@ fn the_card_shows_the_fixed_range_of_the_laser_modes() {
     app.track_again.as_mut().unwrap().run = None;
     assert!(!card_texts(&mut app).contains("fixed range"));
     app.passes[0].meta.scan_config.light = LightSource::CrossLines;
-    for (tracking, fixed) in [(TrackingMode::Marker, true), (TrackingMode::Color, false), (TrackingMode::Feature, false)] {
+    use TurntableMode::{HandheldFreeform as Hand, TurntableContinuous as Turntable};
+    // Only the dots of a turntable pass keep to the window.
+    for (tracking, motion, fixed) in [
+        (TrackingMode::Marker, Hand, true),
+        (TrackingMode::Marker, Turntable, true),
+        (TrackingMode::Color, Hand, true),
+        (TrackingMode::Feature, Hand, true),
+        (TrackingMode::Color, Turntable, false),
+        (TrackingMode::Feature, Turntable, false),
+    ] {
+        app.passes[0].meta.scan_config.turntable_mode = motion;
         app.track_again.as_mut().unwrap().options.tracking = tracking;
         let card = card_texts(&mut app);
-        assert_eq!(card.contains("fixed range of 150–450 mm"), fixed, "{tracking:?}: {card}");
+        assert_eq!(card.contains("fixed range of 150–450 mm"), fixed, "{tracking:?} {motion:?}: {card}");
     }
 }
 

@@ -1,7 +1,7 @@
 //! The depth window and the camera settings as they follow the scan mode and the pass: each scan
 //! mode's own window, what New Pass, Same Settings starts with, and where the window counts.
 
-use scancraft_driver::{LightSource, ObjectType, TrackingMode};
+use scancraft_driver::{LightSource, ObjectType, TrackingMode, TurntableMode};
 
 use super::{Capture, ScanCraftApp};
 use crate::model::ScanPass;
@@ -96,10 +96,10 @@ impl ScanCraftApp {
 
     /// The depth range of the scan mode (the running capture's) where Near and Far change nothing:
     /// the laser lines are measured over their own fixed range, whatever the window says.
-    /// Cross Lines + Color / Feature use the window, for the dots they are tracked by.
+    /// Cross Lines + Color / Feature on a turntable use the window, for the dots they are tracked by.
     pub(crate) fn fixed_range(&self) -> Option<(f32, f32)> {
         let (light, tracking) = self.settings_mode();
-        fixed_range_of(light, tracking)
+        fixed_range_of(light, tracking, self.capture_config().turntable_mode)
     }
 
     /// Near and Far as they count in the scan mode: the fixed range or the depth window.
@@ -112,7 +112,7 @@ impl ScanCraftApp {
         self.fixed_range().map(fixed_range_text)
     }
 
-    /// What Near and Far do in Cross Lines + Color / Feature.
+    /// What Near and Far do in Cross Lines + Color / Feature on a turntable.
     pub(crate) fn dots_window_reason(&self) -> String {
         let (near, far) = laser_range();
         format!("Limits the dots the scan is tracked by; the laser lines use a fixed range of {near:.0}–{far:.0} mm")
@@ -120,11 +120,14 @@ impl ScanCraftApp {
 }
 
 /// The fixed range of a scan mode in which Near and Far change nothing.
-/// The laser lines are measured over their own fixed range; Cross Lines + Color / Feature are
-/// tracked by the dot pattern, so there the window limits the dots and Near and Far do count.
-pub(crate) fn fixed_range_of(light: LightSource, tracking: TrackingMode) -> Option<(f32, f32)> {
+/// The laser lines are measured over their own fixed range. Cross Lines + Color / Feature are
+/// tracked by the dot pattern: a scanner moved by hand uses all the dots it sees
+/// (`scancraft_pipeline::PipelineOptions::wide_dots`), but with a turntable the window limits them, so
+/// there Near and Far do count.
+pub(crate) fn fixed_range_of(light: LightSource, tracking: TrackingMode, motion: TurntableMode) -> Option<(f32, f32)> {
     let dots_tracked = light == LightSource::CrossLines && matches!(tracking, TrackingMode::Color | TrackingMode::Feature);
-    (crate::scanner_buttons::is_laser_light(light) && !dots_tracked).then(laser_range)
+    let window_counts = dots_tracked && motion != TurntableMode::HandheldFreeform;
+    (crate::scanner_buttons::is_laser_light(light) && !window_counts).then(laser_range)
 }
 
 pub(crate) fn fixed_range_text((near, far): (f32, f32)) -> String {
