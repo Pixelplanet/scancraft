@@ -222,7 +222,10 @@ is fixed on this branch, what does not is written down here.
   made it valid) where the picker used to switch to Marker. Now `reconcile_after_change` moves the
   tracking to Marker on a light or object change onto Cross Lines and says so; Feature stays
   pickable on the tracking dropdown while on Cross Lines; Color is kept as before. Test:
-  `cross_lines_is_not_entered_with_carried_feature_tracking` plus the updated picker tests. The
+  `cross_lines_is_not_entered_with_carried_feature_tracking` plus the updated picker tests —
+  proven to fail without the fix: with both gates neutered, exactly the three F2 tests fail
+  (`cross_lines_is_not_entered_with_carried_feature_tracking`, `picking_shiny_...`,
+  `shiny_is_offered_with_the_laser_lines_only`), 9 others pass; restored, 12/12 green. The
   audit fixture `audit_start_settings.txt` still shows `FullFieldHd -> CrossLines Feature` because
   `start_settings()` sets the choice directly, not through the picker — unchanged by design.
 - **F3 (medium) — the gap is real, root-caused, not fixed in this run.** The old test only called
