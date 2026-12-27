@@ -1106,6 +1106,8 @@ pub fn run(input: RunInput, progress: &Progress) -> Result<TrackResult, String> 
     };
     let (mut pictures, mut markers) = (r.pictures, r.markers);
     let mut tracker = r.tracker;
+    // The capture volume the run found, in the run's own frame until the link moves it with the rest.
+    let mut turntable_region = r.turntable_region;
     #[cfg(test)]
     let own_points = tracker.fused_points();
     if let Some(t) = link.transform().filter(|t| *t != Transform::default()) {
@@ -1120,6 +1122,9 @@ pub fn run(input: RunInput, progress: &Progress) -> Result<TrackResult, String> 
         );
         move_pictures(&mut pictures, &t);
         move_markers(&mut markers, &t);
+        // The capture volume goes into the pass's frame with the keyframes and pictures: Continue
+        // Pass reads it there (`PassMeta::turntable_region`, 2026-12-27 combined review, finding 3).
+        turntable_region = turntable_region.map(|region| scancraft_pipeline::turntable::region_in_frame(region, &t));
     }
     // The run asked for each frame's fusion count, which nobody collects from here on.
     tracker.report_fusion_frames(false);
@@ -1206,7 +1211,7 @@ pub fn run(input: RunInput, progress: &Progress) -> Result<TrackResult, String> 
         recordings,
         motion: r.motion,
         found_turntable: !r.auto_switched.is_empty(),
-        turntable_region: r.turntable_region,
+        turntable_region,
         keep_only,
         rows: r.rows,
         #[cfg(test)]
