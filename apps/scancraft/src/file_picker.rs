@@ -39,6 +39,9 @@ pub enum PickPurpose {
     ImportMarkers,
     /// The default folder for new projects (Settings > Projects).
     SettingsProjectFolder,
+    /// The folder bundles are unpacked into while open (Settings > Projects); its answer goes
+    /// through the same checks as a typed folder ([`crate::app_settings`]).
+    SettingsUnpackFolder,
     /// The marker map library folder (Settings > Scanning).
     SettingsMarkerMapFolder,
     /// The default folder for exports (Settings > Export).
@@ -143,6 +146,7 @@ impl FilePicker {
                 PickPurpose::WorkRoot => dialog.set_title("Folder for Opened Bundles").pick_folder().into_iter().collect(),
                 PickPurpose::AiPackFolder => dialog.set_title("Select AI Models Folder (models or runtime files)").pick_folder().into_iter().collect(),
                 PickPurpose::SettingsProjectFolder => dialog.set_title("Default Folder for Projects").pick_folder().into_iter().collect(),
+                PickPurpose::SettingsUnpackFolder => dialog.set_title("Folder for Opened Bundles").pick_folder().into_iter().collect(),
                 PickPurpose::SettingsMarkerMapFolder => dialog.set_title("Marker Map Library Folder").pick_folder().into_iter().collect(),
                 PickPurpose::SettingsExportFolder => dialog.set_title("Default Folder for Exports").pick_folder().into_iter().collect(),
                 PickPurpose::ExportFile => {

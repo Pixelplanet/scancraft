@@ -1959,6 +1959,20 @@ impl ScanCraftApp {
         self.connect_transport("revopoint".into(), transport, ip);
     }
 
+    /// `--connect <ip>` at start: a valid address is kept as the one used first (stored) and the
+    /// connection starts now that the stored settings are loaded. An address that is not a valid
+    /// IPv4 address is NOT kept: the stored address stays as it was, and the reason is said.
+    pub fn connect_ip_arg(&mut self, ip: &str) {
+        let ip = ip.trim().to_string();
+        if ip.parse::<std::net::Ipv4Addr>().is_err() {
+            self.say(Tone::Error, "Enter an IPv4 address, for example 192.168.1.20");
+            return;
+        }
+        self.prefs.scanner_ip = ip;
+        self.connect_ip();
+        self.save_prefs();
+    }
+
     pub fn disconnect(&mut self) {
         self.end_stream(|_| true, "given up (disconnect)");
         self.overlay = None;
@@ -4681,6 +4695,11 @@ impl ScanCraftApp {
             }
         }
         self.end_hand();
+        // A format chosen for one export ends with its card: the next Export view (the dock, the
+        // next card) follows the default format again instead of keeping the last choice.
+        if matches!(self.tool, Some(Tool::Export(_))) {
+            self.settings.export_format_chosen = false;
+        }
         self.tool = None;
         self.picking = None;
         self.object_picking = None;
@@ -6003,6 +6022,7 @@ impl ScanCraftApp {
             P::AddProjects | P::AddProjectFolders => self.settings.add_project_path.clone(),
             P::OpenProject | P::OpenProjectFolder | P::SaveFolder => self.settings.save_folder.clone(),
             P::WorkRoot => self.prefs.work_root().display().to_string(),
+            P::SettingsUnpackFolder => self.folder_effective(crate::app_settings::FolderSetting::UnpackFolder).display().to_string(),
             P::SettingsProjectFolder => self.folder_effective(crate::app_settings::FolderSetting::ProjectFolder).display().to_string(),
             P::SettingsMarkerMapFolder => self.folder_effective(crate::app_settings::FolderSetting::MarkerMapFolder).display().to_string(),
             P::SettingsExportFolder => self.folder_effective(crate::app_settings::FolderSetting::ExportFolder).display().to_string(),
@@ -6057,6 +6077,7 @@ impl ScanCraftApp {
             }
             P::SaveFolder => self.settings.save_folder = first.display().to_string(),
             P::SettingsProjectFolder => self.apply_folder_path(crate::app_settings::FolderSetting::ProjectFolder, &first.display().to_string()),
+            P::SettingsUnpackFolder => self.apply_folder_path(crate::app_settings::FolderSetting::UnpackFolder, &first.display().to_string()),
             P::SettingsMarkerMapFolder => self.apply_folder_path(crate::app_settings::FolderSetting::MarkerMapFolder, &first.display().to_string()),
             P::SettingsExportFolder => self.apply_folder_path(crate::app_settings::FolderSetting::ExportFolder, &first.display().to_string()),
             P::WorkRoot => {

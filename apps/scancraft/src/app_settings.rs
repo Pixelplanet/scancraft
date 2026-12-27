@@ -133,8 +133,14 @@ impl SettingKey {
         }
     }
 
-    /// Back to the default, stored at once. Never moves or deletes files.
+    /// Back to the default, stored at once. Never moves or deletes files. While the setting is
+    /// disabled (a run it would disturb is going on), the reset is refused with the reason and
+    /// nothing changes — the same rule the controls follow.
     pub fn reset(self, app: &mut ScanCraftApp) {
+        if let Some(why) = app.setting_blocked(self) {
+            app.say(Tone::Warning, why.to_string());
+            return;
+        }
         match self {
             SettingKey::ProjectFolder => app.prefs.default_project_folder = None,
             SettingKey::ProjectForm => app.prefs.default_project_bundle = None,
@@ -281,7 +287,8 @@ impl ScanCraftApp {
         self.settings_window.open = true;
         self.settings_window.section = section;
         self.settings_window.pending_create = None;
-        self.sync_folder_edits();
+        // A field shows its setting, never a text typed into a closed window.
+        self.sync_all_folder_edits();
         if section == SettingsSection::AiModels {
             self.refresh_ai_status();
         }
@@ -290,6 +297,9 @@ impl ScanCraftApp {
     pub fn close_settings(&mut self) {
         self.settings_window.open = false;
         self.settings_window.pending_create = None;
+        // A typed text that was not committed (Enter, a lost keyboard, Choose…) is discarded:
+        // closing the window cancels it, it is not kept as if it were the setting.
+        self.sync_all_folder_edits();
     }
 
     /// The scanner address both the Connect card and the Settings window read and write: one
@@ -308,12 +318,15 @@ impl ScanCraftApp {
     }
 
     /// Sets the default export format (`None`: automatic again). A format chosen for one export
-    /// in the Export card never comes here, so it never replaces this default.
+    /// in the Export card never comes here, so it never replaces this default. A changed default
+    /// takes effect at once — also after a format was chosen for an earlier export in this
+    /// session (that choice ended with its export).
     pub fn set_export_format_default(&mut self, format: Option<ExportFormat>) {
         let name = format.map(export_format_name).map(str::to_string);
         if self.prefs.export_format != name {
             self.prefs.export_format = name;
             self.save_prefs();
+            self.settings.export_format_chosen = false;
             self.refresh_export_defaults();
         }
     }
@@ -394,6 +407,14 @@ impl ScanCraftApp {
         }
     }
 
+    /// Brings every folder field's text in line with its setting, whether or not it was typed
+    /// into (on open and on close: a window that is not open holds no half-typed text).
+    pub fn sync_all_folder_edits(&mut self) {
+        for kind in FolderSetting::ALL {
+            self.sync_folder_edit(kind);
+        }
+    }
+
     /// Brings one folder field's text in line with its setting, whether or not it was typed
     /// into (after a commit, a refusal or a cancelled create offer).
     pub fn sync_folder_edit(&mut self, kind: FolderSetting) {
@@ -442,9 +463,11 @@ impl ScanCraftApp {
             self.sync_folder_edit(kind);
             return;
         }
-        // Typing back what is used anyway sets nothing new (the setting stays unset).
-        if same_path(&path, &self.folder_effective(kind)) {
-            // Typing back what is used anyway sets nothing new (the setting stays unset).
+        // The folder the field already shows: applying it again is a no-op only while it IS the
+        // stored setting. While the setting is unset, the shown folder is only the fallback (the
+        // last save's folder, the project's folder, Documents/ScanCraft) — choosing or typing it
+        // on purpose stores it as the setting, so a later save elsewhere cannot move it.
+        if same_path(&path, &self.folder_effective(kind)) && self.folder_stored(kind).is_some_and(|stored| same_path(&stored, &path)) {
             self.sync_folder_edit(kind);
             return;
         }
@@ -528,6 +551,13 @@ impl ScanCraftApp {
         }
         // The marker map library follows the loaded folder.
         self.reload_marker_library();
+        // The Export card and the Export stage's dock start at the loaded default format (no
+        // format has been chosen for an export yet at start).
+        self.refresh_export_defaults();
+        // The Open dialog starts in the default project folder (while none is set: the last
+        // save's folder, else Documents/ScanCraft). The Save card re-fills its own fields when
+        // it opens.
+        self.settings.save_folder = self.prefs.default_save_folder().display().to_string();
         self.sync_folder_edits();
     }
 }
@@ -734,25 +764,208 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Review finding 1 (2026-12-27): the default export format never applied — nothing applied
+    /// it at start, and the "chosen" flag stuck after the first export, so setting the default
+    /// changed nothing. Now a start applies it, changing it takes effect at once, and a choice
+    /// ends with its card.
     #[test]
-    fn the_export_defaults_apply_and_a_single_export_does_not_replace_them() {
+    fn the_export_default_format_applies_at_start_when_changed_and_after_a_card() {
         let mut app = app();
-        let dir = temp_dir("export");
-        let out = dir.join("Out");
-        std::fs::create_dir_all(&out).unwrap();
-        app.apply_folder_path(FolderSetting::ExportFolder, &out.display().to_string());
-        assert_eq!(app.export_dir(), out, "relative export names go to the default folder");
-        app.set_export_format_default(Some(ExportFormat::StlMesh));
-        app.settings.export_format_chosen = false;
+        // A stored default applies at start (no format has been chosen for an export yet).
+        app.prefs.export_format = Some("stl_mesh".into());
+        app.prefs_baseline = app.prefs.clone();
+        app.apply_prefs_loaded(LoadReport::Read);
+        assert_eq!(app.settings.export_format, ExportFormat::StlMesh, "the stored default applies at start");
+        // Opening the card with a ribbon button is a choice for that export.
+        app.open_tool(crate::model::Tool::Export(ExportFormat::PlyCloud));
+        assert!(app.settings.export_format_chosen);
+        assert_eq!(app.settings.export_format, ExportFormat::PlyCloud);
+        // Closing the card ends the choice: the next Export view follows the default again.
+        app.close_tool();
+        assert!(!app.settings.export_format_chosen, "the choice ended with its card");
         app.refresh_export_defaults();
-        assert_eq!(app.settings.export_format, ExportFormat::StlMesh, "the card starts at the default format");
-        // A format chosen for one export does not replace the default.
-        app.set_export_format(ExportFormat::PlyCloud);
-        app.settings.export_format_chosen = true;
-        assert_eq!(app.export_format_default(), Some(ExportFormat::StlMesh));
-        // Resetting the format returns to automatic (a mesh format once a mesh exists).
+        assert_eq!(app.settings.export_format, ExportFormat::StlMesh, "the default applies again");
+        // Changing the default in Settings takes effect at once, even after an earlier choice.
+        app.open_tool(crate::model::Tool::Export(ExportFormat::ObjMesh));
+        app.set_export_format_default(Some(ExportFormat::PlyMesh));
+        assert_eq!(app.settings.export_format, ExportFormat::PlyMesh, "a changed default applies at once");
+        assert!(!app.settings.export_format_chosen);
+        // A format chosen for one export never replaces the stored default.
+        app.open_tool(crate::model::Tool::Export(ExportFormat::PlyCloud));
+        assert_eq!(app.export_format_default(), Some(ExportFormat::PlyMesh));
+        let on_disk = crate::storage::Prefs::load(app.prefs_path.as_ref().unwrap());
+        assert_eq!(on_disk.export_format.as_deref(), Some("ply_mesh"), "the default is stored, not the single choice");
+        // Resetting the format returns to automatic.
         SettingKey::ExportFormat.reset(&mut app);
         assert_eq!(app.export_format_default(), None);
+    }
+
+    /// Review finding 2 (2026-12-27): Reset ignored the "disabled while running" rule — resetting
+    /// the marker map folder during a map capture replaced the library and dropped the capture
+    /// slot, so the scanner got no stop. Now a reset is refused like any other change.
+    #[test]
+    fn a_reset_is_refused_while_its_run_would_be_disturbed() {
+        let mut app = app();
+        let dir = temp_dir("reset-blocked");
+        // Record raw during a capture.
+        app.prefs.record_raw = false;
+        app.capture = Capture::Running;
+        SettingKey::RecordRaw.reset(&mut app);
+        assert!(!app.prefs.record_raw, "the reset is refused: {}", app.status);
+        assert!(app.status.contains("Stop the capture first"), "{}", app.status);
+        app.capture = Capture::Idle;
+        // The marker map folder during a map capture: the value and the capture slot survive.
+        app.prefs.marker_map_dir = Some(dir.clone());
+        app.marker_maps.capturing_for_test();
+        SettingKey::MarkerMapFolder.reset(&mut app);
+        assert_eq!(app.prefs.marker_map_dir.as_deref(), Some(dir.as_path()), "the reset is refused: {}", app.status);
+        assert!(app.marker_maps.capturing(), "the capture slot is kept");
+        assert!(app.status.contains("Stop the marker map capture"), "{}", app.status);
+        // The unpack folder while a job runs.
+        app.prefs.work_root = Some(dir.clone());
+        app.busy = Some("Saving".into());
+        SettingKey::UnpackFolder.reset(&mut app);
+        assert_eq!(app.prefs.work_root.as_deref(), Some(dir.as_path()), "the reset is refused: {}", app.status);
+        app.busy = None;
+        // Once nothing runs, the resets go through.
+        app.marker_maps.end_capture();
+        SettingKey::MarkerMapFolder.reset(&mut app);
+        assert!(app.prefs.marker_map_dir.is_none(), "now the reset goes through");
+        SettingKey::UnpackFolder.reset(&mut app);
+        assert!(app.prefs.work_root.is_none());
+        SettingKey::RecordRaw.reset(&mut app);
+        assert!(app.prefs.record_raw);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Review finding 5 (2026-12-27): choosing the folder the field already showed stored
+    /// nothing, so the next save elsewhere moved the "default". Now applying the shown folder
+    /// while the setting is unset stores it; applying the stored one is a no-op.
+    #[test]
+    fn choosing_the_folder_already_shown_makes_it_the_setting() {
+        let mut other = app();
+        let mut app = app();
+        let dir = temp_dir("shown");
+        let last = dir.join("Last");
+        std::fs::create_dir_all(&last).unwrap();
+        // No default set: the field shows the last save's folder, but nothing is stored.
+        app.prefs.last_save_folder = Some(last.clone());
+        app.prefs_baseline = app.prefs.clone();
+        assert_eq!(app.folder_effective(FolderSetting::ProjectFolder), last);
+        assert!(app.folder_stored(FolderSetting::ProjectFolder).is_none());
+        // Choosing (or typing and Enter) that folder stores it as the setting.
+        app.apply_folder_path(FolderSetting::ProjectFolder, &last.display().to_string());
+        assert_eq!(app.prefs.default_project_folder.as_deref(), Some(last.as_path()), "the shown folder becomes the setting: {}", app.status);
+        // A later save elsewhere does not move it.
+        app.save_from_card = true;
+        app.note_card_save_saved(&dir.join("Elsewhere").join("Part"));
+        assert_eq!(app.prefs.default_project_folder.as_deref(), Some(last.as_path()), "a single save does not move the default");
+        // Applying the stored folder again is a quiet no-op.
+        app.apply_folder_path(FolderSetting::ProjectFolder, &last.display().to_string());
+        assert_eq!(app.prefs.default_project_folder.as_deref(), Some(last.as_path()));
+        // The same for the export folder: the project's folder, chosen on purpose, is stored.
+        other.project.path = Some(dir.clone());
+        assert_eq!(other.folder_effective(FolderSetting::ExportFolder), dir);
+        other.apply_folder_path(FolderSetting::ExportFolder, &dir.display().to_string());
+        assert_eq!(other.prefs.export_folder.as_deref(), Some(dir.as_path()), "the project's folder becomes the export default: {}", other.status);
+        assert_eq!(other.export_dir(), dir, "relative export names go to the default folder");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Review finding 6 (2026-12-27): the Settings window's Choose… for the unpack folder used
+    /// the old WorkRoot branch — no writable check, no busy check, no message. Now the chosen
+    /// folder goes through the same apply as a typed one.
+    #[test]
+    fn a_chosen_unpack_folder_goes_through_the_same_checks_as_a_typed_one() {
+        let mut app = app();
+        let dir = temp_dir("chosen-unpack");
+        let good = dir.join("Good");
+        std::fs::create_dir_all(&good).unwrap();
+        // While a job runs, a chosen folder is refused with the reason and nothing changes.
+        app.busy = Some("Saving".into());
+        app.picker = crate::file_picker::FilePicker::answered(crate::file_picker::PickPurpose::SettingsUnpackFolder, vec![good.clone()]);
+        app.poll_picker();
+        assert!(app.prefs.work_root.is_none(), "a choice arriving while a job runs is refused: {}", app.status);
+        assert!(app.status.contains("Wait until the job ends"), "{}", app.status);
+        app.busy = None;
+        // A file is refused, like a typed path.
+        let file = dir.join("a.txt");
+        std::fs::write(&file, b"x").unwrap();
+        app.picker = crate::file_picker::FilePicker::answered(crate::file_picker::PickPurpose::SettingsUnpackFolder, vec![file.clone()]);
+        app.poll_picker();
+        assert!(app.prefs.work_root.is_none(), "a file is refused: {}", app.status);
+        assert!(app.status.contains("is a file"), "{}", app.status);
+        // A real folder is applied, stored at once, said, and the field follows.
+        app.picker = crate::file_picker::FilePicker::answered(crate::file_picker::PickPurpose::SettingsUnpackFolder, vec![good.clone()]);
+        app.poll_picker();
+        assert_eq!(app.prefs.work_root.as_deref(), Some(good.as_path()), "the chosen folder is applied: {}", app.status);
+        assert!(app.status.contains("changed to"), "the change is said: {}", app.status);
+        assert_eq!(app.settings_window.folder_text[FolderSetting::UnpackFolder.index()], good.display().to_string(), "the field shows the new folder");
+        let on_disk = crate::storage::Prefs::load(app.prefs_path.as_ref().unwrap());
+        assert_eq!(on_disk.work_root.as_deref(), Some(good.as_path()), "stored at once");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Review finding 7 (2026-12-27): a typed text that was never committed stayed in the field
+    /// after the window was closed and reopened, as if it were the setting. Closing discards it.
+    #[test]
+    fn closing_the_window_discards_an_uncommitted_typed_folder() {
+        let mut app = app();
+        let dir = temp_dir("typed");
+        app.open_settings(SettingsSection::Projects);
+        let shown = app.settings_window.folder_text[FolderSetting::ProjectFolder.index()].clone();
+        app.set_folder_edit(FolderSetting::ProjectFolder, &dir.display().to_string());
+        assert_ne!(app.settings_window.folder_text[FolderSetting::ProjectFolder.index()], shown);
+        app.close_settings();
+        assert_eq!(app.settings_window.folder_text[FolderSetting::ProjectFolder.index()], shown, "the typed text is discarded on close");
+        assert!(app.prefs.default_project_folder.is_none(), "nothing was stored");
+        // Reopening shows the setting, not the stale typed text.
+        app.set_folder_edit(FolderSetting::ProjectFolder, &dir.display().to_string());
+        app.open_settings(SettingsSection::Projects);
+        assert_eq!(app.settings_window.folder_text[FolderSetting::ProjectFolder.index()], shown, "a reopened window shows the setting");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Review finding 8 (2026-12-27): `--connect <ip>` stored the address even when it was not a
+    /// valid IPv4 address (the connect refused it, the save kept it). Now only a valid address
+    /// is kept.
+    #[test]
+    fn a_connect_argument_that_is_not_an_ip_is_not_kept() {
+        let mut app = app();
+        app.prefs.scanner_ip = "192.168.1.20".into();
+        app.save_prefs();
+        app.connect_ip_arg("not-an-ip");
+        assert_eq!(app.prefs.scanner_ip, "192.168.1.20", "the stored address is kept: {}", app.status);
+        assert!(app.status.contains("IPv4"), "the reason is said: {}", app.status);
+        let on_disk = crate::storage::Prefs::load(app.prefs_path.as_ref().unwrap());
+        assert_eq!(on_disk.scanner_ip, "192.168.1.20", "nothing invalid was stored");
+        // A valid address is kept and used, as before.
+        app.connect_ip_arg(" 10.0.0.5 ");
+        assert_eq!(app.prefs.scanner_ip, "10.0.0.5", "trimmed and kept");
+        let on_disk = crate::storage::Prefs::load(app.prefs_path.as_ref().unwrap());
+        assert_eq!(on_disk.scanner_ip, "10.0.0.5", "stored at once");
+    }
+
+    /// Review finding 9 (2026-12-27): the note "the Open dialog starts there" was false after a
+    /// start — loading the settings never moved the dialog's start folder. Now it starts in the
+    /// default project folder (while none is set: the last save's folder).
+    #[test]
+    fn the_open_dialog_starts_in_the_default_project_folder_after_a_start() {
+        let mut other = app();
+        let mut plain = app();
+        let mut app = app();
+        let dir = temp_dir("open-start");
+        app.prefs.default_project_folder = Some(dir.clone());
+        app.prefs_baseline = app.prefs.clone();
+        app.apply_prefs_loaded(LoadReport::Read);
+        assert_eq!(app.settings.save_folder, dir.display().to_string(), "the Open dialog starts in the default folder");
+        // While no default is set, the last save's folder; with neither, Documents/ScanCraft.
+        other.prefs.last_save_folder = Some(dir.clone());
+        other.prefs_baseline = other.prefs.clone();
+        other.apply_prefs_loaded(LoadReport::Read);
+        assert_eq!(other.settings.save_folder, dir.display().to_string(), "the last save's folder while no default is set");
+        plain.apply_prefs_loaded(LoadReport::Read);
+        assert_eq!(plain.settings.save_folder, crate::storage::documents_dir().display().to_string());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

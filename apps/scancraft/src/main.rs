@@ -917,12 +917,10 @@ fn main() -> eframe::Result<()> {
             app.prefs = prefs;
             app.prefs_path = Some(prefs_path);
             app.apply_prefs_loaded(report);
-            // `--connect <ip>`: the address is kept as the one used first, and the connection
-            // starts now that the stored settings are loaded.
+            // `--connect <ip>`: a valid address is kept as the one used first, and the connection
+            // starts now that the stored settings are loaded; an invalid one is not stored.
             if let app::StartConnection::Ip(ip) = &cli.start {
-                app.prefs.scanner_ip = ip.clone();
-                app.connect_ip();
-                app.save_prefs();
+                app.connect_ip_arg(ip);
             }
             if let Some(note) = app.prefs_note.clone() {
                 app.say(app::Tone::Warning, note);
