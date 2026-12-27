@@ -477,6 +477,8 @@ struct Pass<'a> {
     kept: Vec<usize>,
     frames: Vec<Frame<'a>>,
     poses: Vec<Pose>,
+    /// How many time or numbering gaps are before each kept frame, for a constant-time span query.
+    gap_prefix: Vec<usize>,
     s: &'a Settings,
     cancel: &'a AtomicBool,
     reporter: Reporter<'a>,
@@ -521,6 +523,12 @@ impl Pass<'_> {
 
     fn rel(&self, poses: &[Pose], a: usize, b: usize) -> Pose {
         poses[b].inverse().then(&poses[a])
+    }
+
+    /// Whether the stored frames between `a` and `b` contain a gap in time or numbering.
+    fn spans_gap(&self, a: usize, b: usize) -> bool {
+        let (lo, hi) = if a < b { (a, b) } else { (b, a) };
+        self.gap_prefix[hi] > self.gap_prefix[lo]
     }
 
     /// For every frame, the later frames that share surface with it at `poses`. `lo` and `span`
@@ -603,7 +611,14 @@ impl Pass<'_> {
     }
 
     /// Looks at the pairs between two sets of frames: free space and fit, summed up.
-    fn between(&self, poses: &[Pose], a: &[usize], b: &[usize]) -> Evidence {
+    fn between(
+        &self,
+        poses: &[Pose],
+        a: &[usize],
+        b: &[usize],
+        usual: &Usual,
+        view: &ViewExpectation,
+    ) -> Evidence {
         let mut pairs: Vec<(usize, usize)> = Vec::new();
         for &i in a {
             for &j in b {
@@ -626,19 +641,27 @@ impl Pass<'_> {
             })
             .collect();
         shared = spread(&shared, self.s.group_pairs);
-        let looks: Vec<(Look, f64)> = shared
+        let looks: Vec<(Look, f64, f64, f64, bool)> = shared
             .par_iter()
             .map(|&(i, j)| {
-                look(
-                    &self.frames[i],
-                    &self.frames[j],
-                    &self.rel(poses, i, j),
-                    &self.s.pair,
-                )
+                let rel = self.rel(poses, i, j);
+                let (l, q) = look(&self.frames[i], &self.frames[j], &rel, &self.s.pair);
+                let gap = self.spans_gap(i, j);
+                let expected_q = if gap {
+                    view.quality_at(rel.angle_deg(), usual)
+                } else {
+                    usual.quality
+                };
+                let expected_t = if gap {
+                    view.through_at(rel.angle_deg(), usual)
+                } else {
+                    usual.through
+                };
+                (l, q, expected_q, expected_t, gap)
             })
             .collect();
         let mut e = Evidence::default();
-        for (l, quality) in looks {
+        for (l, quality, expected_q, expected_t, gap) in looks {
             let (through, judged) = l.total();
             let fit_judged = l.total_covered();
             e.pairs += 1;
@@ -646,6 +669,12 @@ impl Pass<'_> {
             e.judged += judged;
             e.fit_judged += fit_judged;
             e.fits += quality * fit_judged as f64;
+            if gap {
+                e.gap_fit_judged += fit_judged;
+                e.gap_fits_expected += expected_q * fit_judged as f64;
+                e.gap_judged += judged;
+                e.gap_through_expected += 2.0 * expected_t * judged as f64;
+            }
         }
         e
     }
@@ -712,7 +741,14 @@ impl Pass<'_> {
     /// placed it by surface it did not see. Among the places that do not contradict, the one the
     /// evidence fits best comes first, so a group whose stored place fits best stays where it was
     /// stored instead of being carried off by a far frame's correction.
-    fn places(&self, part: &[usize], main: &[usize], poses: &[Pose], usual: &Usual) -> Vec<Place> {
+    fn places(
+        &self,
+        part: &[usize],
+        main: &[usize],
+        poses: &[Pose],
+        usual: &Usual,
+        view: &ViewExpectation,
+    ) -> Vec<Place> {
         let seen = spread(part, 12);
         let shared: Vec<f64> = main
             .par_iter()
@@ -760,7 +796,7 @@ impl Pass<'_> {
             }
             let mut there = poses.to_vec();
             part.iter().for_each(|&i| there[i] = at(&motion, i));
-            let evidence = self.between(&there, part, main);
+            let evidence = self.between(&there, part, main, usual, view);
             places.push(Place {
                 from,
                 motion,
@@ -782,7 +818,7 @@ impl Pass<'_> {
             };
             for p in &mut places {
                 let e = &p.evidence;
-                let poor = e.quality() < carried_q * usual.quality;
+                let poor = e.quality() < carried_q * e.expected_quality(usual);
                 p.contradicts |= poor && e.pairs >= 4 && e.fit_judged >= min_fit;
             }
         }
@@ -850,6 +886,12 @@ pub(crate) struct Evidence {
     pub judged: usize,
     pub fit_judged: usize,
     pub fits: f64,
+    /// The part of the evidence that spans a gap, and what right views at the same turn
+    /// predict for it. Zero in evidence without a gap keeps the old neighbour reference.
+    pub gap_fit_judged: usize,
+    pub gap_fits_expected: f64,
+    pub gap_judged: usize,
+    pub gap_through_expected: f64,
 }
 
 impl Evidence {
@@ -861,6 +903,26 @@ impl Evidence {
         self.fits / self.fit_judged.max(1) as f64
     }
 
+    /// The fit expected from right views with the same difference, not just from neighbours.
+    fn expected_quality(&self, usual: &Usual) -> f64 {
+        if self.fit_judged == 0 {
+            return usual.quality;
+        }
+        let ordinary = self.fit_judged.saturating_sub(self.gap_fit_judged);
+        (ordinary as f64 * usual.quality + self.gap_fits_expected)
+            / self.fit_judged as f64
+    }
+
+    /// The share seen through that right views at the same difference allow.
+    fn expected_through(&self, usual: &Usual) -> f64 {
+        if self.judged == 0 {
+            return 2.0 * usual.through;
+        }
+        let ordinary = self.judged.saturating_sub(self.gap_judged);
+        (ordinary as f64 * 2.0 * usual.through + self.gap_through_expected)
+            / self.judged as f64
+    }
+
     fn contradicts_by_free_for(&self, group_len: usize, s: &Settings, usual: &Usual) -> bool {
         if group_len <= 2 && self.pairs < 4 {
             return false;
@@ -870,12 +932,12 @@ impl Evidence {
         let through_scale = scale as f64;
         let has_free = self.judged >= min_judged;
         let has_fit = self.fit_judged >= min_judged;
-        let through = self.conflict() - 2.0 * usual.through;
+        let through = self.conflict() - self.expected_through(usual);
         has_free
             && (through > through_scale * s.contradict_through_alone
                 || (has_fit
                     && through > through_scale * s.contradict_through
-                    && self.quality() < s.contradict_quality * usual.quality))
+                    && self.quality() < s.contradict_quality * self.expected_quality(usual)))
     }
 
     fn contradicts_for(&self, group_len: usize, s: &Settings, usual: &Usual) -> bool {
@@ -894,7 +956,7 @@ impl Evidence {
         };
         let has_fit = self.fit_judged >= min_fit;
         self.contradicts_by_free_for(group_len, s, usual)
-            || (has_fit && self.quality() < q_bar * usual.quality)
+            || (has_fit && self.quality() < q_bar * self.expected_quality(usual))
     }
 
     #[cfg(test)]
@@ -1195,6 +1257,54 @@ pub fn refine_pass_with_progress(
     refine_pass_inner(stored, s, cancel, &mut Trace::default(), progress)
 }
 
+/// Marks a kept frame whose predecessor in the pass is separated by a real gap. The median
+/// step of this pass is the reference, so a busy computer's skipped pictures and a new session
+/// count, while ordinary keyframe spacing does not.
+fn gap_marks(stored: &[StoredFrame], kept: &[usize]) -> (Vec<bool>, Vec<usize>) {
+    let n = kept.len();
+    let mut before = vec![false; n];
+    let mut times = Vec::new();
+    let mut numbers = Vec::new();
+    for k in 1..n {
+        let (a, b) = (&stored[kept[k - 1]], &stored[kept[k]]);
+        if a.session == b.session {
+            let dt = b.time_ms.saturating_sub(a.time_ms);
+            let dn = b.number.saturating_sub(a.number);
+            if dt > 0 {
+                times.push(dt);
+            }
+            if dn > 0 {
+                numbers.push(dn);
+            }
+        }
+    }
+    let median = |mut v: Vec<u64>| {
+        v.sort_unstable();
+        if v.is_empty() { 0 } else { v[v.len() / 2] }
+    };
+    let usual_ms = median(times);
+    let usual_n = median(numbers);
+    for k in 1..n {
+        let (a, b) = (&stored[kept[k - 1]], &stored[kept[k]]);
+        if a.session != b.session {
+            before[k] = true;
+            continue;
+        }
+        let dt = b.time_ms.saturating_sub(a.time_ms);
+        let dn = b.number.saturating_sub(a.number);
+        let time_gap = usual_ms > 0 && dt as f64 > 2.5 * usual_ms as f64;
+        let number_gap = usual_n > 0 && dn as f64 > 2.5 * usual_n as f64;
+        before[k] = time_gap || number_gap;
+    }
+    let mut prefix = Vec::with_capacity(n);
+    let mut count = 0usize;
+    for &gap in &before {
+        count += usize::from(gap);
+        prefix.push(count);
+    }
+    (before, prefix)
+}
+
 fn refine_pass_inner(
     stored: &[StoredFrame],
     s: &Settings,
@@ -1235,11 +1345,13 @@ fn refine_pass_inner(
         .iter()
         .map(|&i| Pose::of(&stored[i].data.pose))
         .collect();
+    let (_, gap_prefix) = gap_marks(stored, &kept);
     let pass = Pass {
         stored,
         kept,
         frames,
         poses,
+        gap_prefix,
         s,
         cancel,
         reporter,
@@ -1306,6 +1418,7 @@ fn run(
     let mut links: Vec<Link> = Vec::new();
     let mut parts: Vec<Vec<usize>> = Vec::new();
     let mut usual: Option<Usual> = None;
+    let mut view: Option<ViewExpectation> = None;
     let mut frame_q: Vec<f64> = Vec::new();
     let mut loosened = false;
     // The second round finds the partners the first solution brings together. More follow as long as
@@ -1349,17 +1462,33 @@ fn run(
             }
             u
         });
+        if view.is_none() {
+            view = Some(if strict {
+                ViewExpectation::none()
+            } else {
+                ViewExpectation::of(pass, &pairs, &found, &u)
+            });
+        }
+        let view = view.as_ref().expect("the view reference was just set");
         let limits = u.limits(&s.pair);
         let mut poor_fit = 0usize;
         for (&(a, b), pair) in pairs.iter().zip(&found) {
             let Some(pair) = pair else { continue };
             let q_a = frame_q.get(a).copied().unwrap_or(u.quality);
             let q_b = frame_q.get(b).copied().unwrap_or(u.quality);
-            let pair_limits = Usual {
+            let mut pair_limits = Usual {
                 quality: q_a.min(q_b),
                 ..u
             }
             .limits(&s.pair);
+            if pass.spans_gap(a, b) && !strict {
+                // A gap changes the views, not the rightness of the poses. Judge this pair
+                // against right pairs at the same turn instead of against close neighbours.
+                pair_limits.usual_quality =
+                    view.link_quality_at(pair.rel.angle_deg(), &u);
+                pair_limits.max_through = s.pair.max_through
+                    + 2.0 * view.through_at(pair.rel.angle_deg(), &u);
+            }
             if pair.quality < pair_limits.min_quality * pair_limits.usual_quality {
                 poor_fit += 1;
             }
@@ -1451,7 +1580,7 @@ fn run(
                 if g == largest || parts[largest].len() < 3 {
                     continue;
                 }
-                let places = pass.places(part, &parts[largest], &poses, &usual);
+                let places = pass.places(part, &parts[largest], &poses, &usual, view);
                 if let Some(motion) = places[0].motion {
                     part.iter().for_each(|&i| poses[i] = motion.then(&poses[i]));
                 }
@@ -1516,9 +1645,10 @@ fn run(
         joined = largest;
     }
     let usual = usual.unwrap_or(Usual::NONE);
+    let view = view.unwrap_or_else(ViewExpectation::none);
     trace.say(format!("{usual:?}"));
     Ok((
-        finish(pass, poses, links, parts, last_against, counts, usual, trace)?,
+        finish(pass, poses, links, parts, last_against, counts, usual, &view, trace)?,
         loosened,
     ))
 }
@@ -1624,6 +1754,119 @@ impl Usual {
             max_through: s.max_through + 2.0 * self.through,
             ..s.clone()
         }
+    }
+}
+
+/// What right pairs in this pass look like at a given difference between their views. Only pairs
+/// spanning a gap use this reference; ordinary neighbours keep the old `Usual` limits.
+#[derive(Clone, Debug)]
+struct ViewExpectation {
+    /// Typical right fit for a group judgement, and the fit a link must reach, per 5-degree bin.
+    quality: Vec<f64>,
+    link_quality: Vec<f64>,
+    through: Vec<f64>,
+    known: Vec<bool>,
+}
+
+impl ViewExpectation {
+    const BINS: usize = 11;
+
+    fn none() -> Self {
+        Self {
+            quality: vec![0.0; Self::BINS],
+            link_quality: vec![0.0; Self::BINS],
+            through: vec![0.0; Self::BINS],
+            known: vec![false; Self::BINS],
+        }
+    }
+
+    fn of(
+        pass: &Pass,
+        pairs: &[(usize, usize)],
+        found: &[Option<Pair>],
+        usual: &Usual,
+    ) -> Self {
+        let mut near_q: Vec<Vec<f64>> = (0..Self::BINS).map(|_| Vec::new()).collect();
+        let mut gap_q: Vec<Vec<f64>> = (0..Self::BINS).map(|_| Vec::new()).collect();
+        let mut near_t: Vec<Vec<f64>> = (0..Self::BINS).map(|_| Vec::new()).collect();
+        let s = pass.s;
+        for (&(a, b), pair) in pairs.iter().zip(found) {
+            let Some(p) = pair.as_ref() else { continue };
+            // A pair that is wrong in another way is not a right-view reference.
+            if p.partners < s.pair.min_partners
+                || p.rms_mm > s.pair.max_rms_mm
+                || p.lead < s.pair.clear_lead
+                || p.weak >= 4
+            {
+                continue;
+            }
+            let turn = p.rel.angle_deg();
+            let bin = (turn / 5.0).floor() as isize;
+            if bin < 0 || bin >= Self::BINS as isize {
+                continue;
+            }
+            let bin = bin as usize;
+            if pass.spans_gap(a, b) {
+                gap_q[bin].push(p.quality);
+            } else {
+                near_q[bin].push(p.quality);
+                near_t[bin].push(p.look.conflict());
+            }
+        }
+        let percentile = |v: &Vec<f64>, part: f64| {
+            if v.is_empty() {
+                return None;
+            }
+            let mut v = v.clone();
+            v.sort_by(f64::total_cmp);
+            let at = ((v.len() as f64 * part) as usize).min(v.len() - 1);
+            Some(v[at])
+        };
+        let mut out = Self::none();
+        for bin in 0..Self::BINS {
+            let near = percentile(&near_q[bin], 0.5);
+            let across_high = percentile(&gap_q[bin], 0.8);
+            // Within one side the views are known to be right. Across a gap use the upper
+            // part of the distribution, so a wrong minority cannot lower the reference.
+            let q = match (near, across_high) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b),
+                (None, None) => None,
+            };
+            if let Some(q) = q {
+                out.known[bin] = true;
+                out.quality[bin] = q.min(usual.quality);
+                out.link_quality[bin] = q;
+                // Free space is only relaxed by right pairs within a side, never by a
+                // possibly wrong cross-gap pair.
+                out.through[bin] = percentile(&near_t[bin], 0.8).unwrap_or(usual.through);
+            }
+        }
+        out
+    }
+
+    fn at(values: &[f64], known: &[bool], turn: f64, fallback: f64) -> f64 {
+        if !known.iter().any(|&k| k) {
+            return fallback;
+        }
+        let bin = (turn / 5.0).floor() as isize;
+        let nearest = (0..known.len())
+            .filter(|&i| known[i])
+            .min_by_key(|&i| (i as isize - bin).unsigned_abs());
+        nearest.map(|i| values[i]).unwrap_or(fallback)
+    }
+
+    fn quality_at(&self, turn: f64, usual: &Usual) -> f64 {
+        Self::at(&self.quality, &self.known, turn, usual.quality)
+    }
+
+    fn link_quality_at(&self, turn: f64, usual: &Usual) -> f64 {
+        Self::at(&self.link_quality, &self.known, turn, usual.quality)
+    }
+
+    fn through_at(&self, turn: f64, usual: &Usual) -> f64 {
+        Self::at(&self.through, &self.known, turn, usual.through)
     }
 }
 
@@ -1926,6 +2169,7 @@ fn check_main_place(
     poses: &[Pose],
     partners: &[usize],
     usual: &Usual,
+    view: &ViewExpectation,
 ) -> PlaceProof {
     let s = pass.s;
     if partners.is_empty() {
@@ -1933,16 +2177,24 @@ fn check_main_place(
     }
     let ff = &pass.frames[f];
     let (mut judged, mut through) = (0usize, 0usize);
+    let mut allowed = 0.0;
     for &g in partners {
         let rel = pass.rel(poses, f, g);
         let (look, _) = look(ff, &pass.frames[g], &rel, &s.pair);
-        judged += look.judged[0] + look.judged[1];
+        let pair_judged = look.judged[0] + look.judged[1];
+        judged += pair_judged;
         through += look.through[0] + look.through[1];
+        let expected = if pass.spans_gap(f, g) {
+            view.through_at(rel.angle_deg(), usual)
+        } else {
+            usual.through
+        };
+        allowed += 2.0 * expected * pair_judged as f64;
     }
     if judged < s.min_judged {
         return PlaceProof::NoEvidence;
     }
-    if through as f64 / judged as f64 - 2.0 * usual.through > s.contradict_through_alone {
+    if through as f64 / judged as f64 - allowed / judged as f64 > s.contradict_through_alone {
         PlaceProof::Condemn
     } else {
         PlaceProof::Proven
@@ -1960,6 +2212,7 @@ fn prove_main_places(
     poses: &[Pose],
     set_aside_frame: &[bool],
     usual: &Usual,
+    view: &ViewExpectation,
     trace: &mut Trace,
 ) -> Vec<usize> {
     let s = pass.s;
@@ -2035,7 +2288,7 @@ fn prove_main_places(
                     return (f, PlaceProof::NoEvidence);
                 }
                 let ps = partners_of(f, &snapshot);
-                let proof = check_main_place(pass, f, poses, &ps, usual);
+                let proof = check_main_place(pass, f, poses, &ps, usual, view);
                 let k = rdone.fetch_add(1, Ordering::Relaxed) + 1;
                 pass.reporter
                     .emit("Proving kept places", rlo + 0.02 * k as f64 / rtotal as f64);
@@ -2155,6 +2408,7 @@ fn finish(
     against: Vec<(usize, usize)>,
     counts: LinkCounts,
     usual: Usual,
+    view: &ViewExpectation,
     trace: &mut Trace,
 ) -> Result<Report, Cancelled> {
     let s = pass.s;
@@ -2555,13 +2809,13 @@ fn finish(
             "Placing the parts",
             0.72 + 0.13 * g as f64 / parts.len().max(1) as f64,
         );
-        let mut places = pass.places(part, &main, &poses, &usual);
+        let mut places = pass.places(part, &main, &poses, &usual, view);
         // Poses that could not be proven may still be right: a group that fits them is not
         // condemned for the main part's own drift.
         let excused = !report.moved
             && largest > s.min_move_mm
             && places.iter().all(|p| p.contradicts)
-            && (pass.places(part, &main, &solved, &usual).iter()).any(|p| !p.contradicts);
+            && (pass.places(part, &main, &solved, &usual, view).iter()).any(|p| !p.contradicts);
         for p in &places {
             trace.say(format!(
                 "part at {} ({}), as seen from frame {}: {} pairs, through {:.3} of {}, quality {:.2} of {}{}",
@@ -2594,7 +2848,7 @@ fn finish(
         let e = place.evidence;
         verdicts[g] = if place.contradicts && !excused {
             aside.push(g);
-            let fits = 100.0 * (e.quality() / usual.quality).min(1.0);
+            let fits = 100.0 * (e.quality() / e.expected_quality(&usual)).min(1.0);
             Verdict::SetAside(if e.contradicts_by_free_for(part.len(), s, &usual) {
                 format!(
                     "It lies where the rest of the pass saw empty space ({:.1} % of the compared points), and {fits:.0} % of the shared surface fits.",
@@ -2657,7 +2911,7 @@ fn finish(
     }
     pass.reporter.emit("Proving kept places", 0.86);
     let condemned =
-        prove_main_places(pass, &main, &poses, &set_aside_frame, &usual, trace);
+        prove_main_places(pass, &main, &poses, &set_aside_frame, &usual, view, trace);
     pass.reporter.emit("Proving kept places", 0.95);
     if !condemned.is_empty() {
         for &i in &condemned {
@@ -3020,6 +3274,7 @@ mod tests {
             judged: 0,
             fit_judged: 1000,
             fits: 500.0,
+            ..Evidence::default()
         };
         assert!(e.contradicts(&Settings::default(), &usual));
     }
@@ -3212,6 +3467,7 @@ mod tests {
             judged: 1000,
             fits: 500.0,
             fit_judged: 1000,
+            ..Evidence::default()
         };
         assert!(e.contradicts(&s, &usual));
         assert!(!e.contradicts_by_free(&s, &usual));
@@ -3223,6 +3479,7 @@ mod tests {
             judged: 1000,
             fits: 800.0,
             fit_judged: 1000,
+            ..Evidence::default()
         };
         let clean = Usual {
             quality: 0.9,
@@ -3237,6 +3494,7 @@ mod tests {
             judged: 1000,
             fits: 400.0,
             fit_judged: 1000,
+            ..Evidence::default()
         };
         assert!(clear.contradicts_for(1, &s, &clean));
     }
