@@ -15,6 +15,12 @@ const CORNERS: usize = 256;
 #[derive(Clone, Debug, Default)]
 pub struct PlaceFeatures(Arc<OnceLock<Option<View>>>);
 
+impl PlaceFeatures {
+    pub fn ready(&self) -> bool {
+        self.0.get().is_some()
+    }
+}
+
 type Job = Box<dyn FnOnce() + Send>;
 
 // Never join this thread from the scanner. Queued work holds only weak references.
@@ -319,5 +325,87 @@ impl Index {
             pose: best,
             stored,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::features::blob_texture;
+    use scancraft_core::PinholeIntrinsics;
+
+    fn patch(scale: f32) -> View {
+        let mut v = View::default();
+        for i in 0..36 {
+            v.points.push(Vec3::new(
+                (i % 6) as f32 * scale,
+                270.,
+                (i / 6) as f32 * scale,
+            ));
+            v.features.push(Feature {
+                pos: Vec2::ZERO,
+                angle: 0.,
+                score: 1.,
+                descriptor: [(i as u64).wrapping_mul(0x9e3779b97f4a7c15); 4],
+            });
+        }
+        v
+    }
+
+    #[test]
+    fn print_needs_extent_in_two_directions() {
+        let small = patch(1.5);
+        let large = patch(6.);
+        assert!(large.against(&large).is_some());
+        assert!(small.against(&small).is_none());
+    }
+
+    fn projected(step: usize) -> View {
+        let camera = ColorCamera {
+            width: 320,
+            height: 256,
+            intrinsics: PinholeIntrinsics {
+                fx: 390.,
+                fy: 390.,
+                cx: 160.,
+                cy: 128.,
+            },
+            rotation: Mat3::IDENTITY,
+            translation: Vec3::ZERO,
+            distortion: [0.; 5],
+        };
+        let image = RgbImage {
+            width: 320,
+            height: 256,
+            channels: 1,
+            data: blob_texture(320, 256, 5).data,
+        };
+        let points = (0..160 * 128).map(|i| {
+            let (x, y) = (i % 160, i / 160);
+            let d = if (40..120).contains(&x) && (30..98).contains(&y) && x % step == 0 {
+                270.
+            } else {
+                300.
+            };
+            let uv = Vec2::new(2. * x as f32, 2. * y as f32) + Vec2::splat(0.5);
+            (
+                camera.color_to_sensor(camera.unproject_color(uv, d)),
+                Vec3::NEG_Y,
+            )
+        });
+        View::project(&image, &camera, points, Transform::default())
+    }
+
+    #[test]
+    fn print_ignores_depth_edges() {
+        assert!(projected(1).points.len() >= 20);
+        assert!(projected(2).points.is_empty());
+    }
+
+    #[test]
+    fn print_discards_support_corners_even_beside_a_part() {
+        let view = projected(1);
+        assert!(view.points.len() >= 20);
+        assert!(view.points.iter().all(|p| p.y < 280.));
     }
 }

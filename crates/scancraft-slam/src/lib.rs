@@ -3752,7 +3752,7 @@ mod tests {
     }
 
     /// A bumpy, non-symmetric surface patch ~120 x 120 mm with normals, in world coordinates.
-    fn scene() -> Vec<(Vec3, Vec3)> {
+    pub(super) fn scene() -> Vec<(Vec3, Vec3)> {
         let height = |x: f32, z: f32| {
             8.0 * (x * 0.05).sin() * (z * 0.07).cos() + 15.0 * (-((x - 20.0).powi(2) + (z + 10.0).powi(2)) / 400.0).exp()
                 + 0.04 * x
@@ -3776,7 +3776,7 @@ mod tests {
 
     /// What the sensor sees from `pose` (world <- sensor): the scene in sensor coordinates,
     /// cropped to a 90 mm wide window around the optical axis, with deterministic noise.
-    fn observe(scene: &[(Vec3, Vec3)], pose: &Transform, seed: u32) -> PointCloud {
+    pub(super) fn observe(scene: &[(Vec3, Vec3)], pose: &Transform, seed: u32) -> PointCloud {
         let inv = pose.inverse();
         let mut s = seed.wrapping_mul(2654435761).max(1);
         let mut noise = || {
@@ -4373,7 +4373,7 @@ mod tests {
     }
 
     /// Depth image of a wall at 300 mm, optionally with a 120 x 100 mm box face at 270 mm.
-    fn wall_depth(with_box: bool) -> DepthMap {
+    pub(super) fn wall_depth(with_box: bool) -> DepthMap {
         let k = PinholeIntrinsics { fx: 80.0, fy: 80.0, cx: 32.0, cy: 24.0 };
         let mut data = vec![0u16; 64 * 48];
         for v in 0..48 {

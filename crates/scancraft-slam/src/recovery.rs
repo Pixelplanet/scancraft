@@ -443,12 +443,13 @@ impl RivalCheck {
         let gate = *cfg.gates_mm.last().unwrap();
         let share = |p: &Transform| point_to_plane::agreement(&self.sample, &self.target, p, gate);
         let score = evidence(&AlignResult { inlier_ratio: share(&fit.pose), ..fit }, conflict, cfg.max_rmse_mm);
+        let pivot = self.sample.iter().map(|p| p.0).sum::<Vec3>() / self.sample.len() as f32;
         for &start in &self.starts {
             if cancelled() { return false; }
             let rival = point_to_plane::settled(&self.sample, &self.target, start, &cfg.gates_mm, cfg.iterations_per_gate);
             if rival.inlier_ratio < cfg.min_inlier_ratio.max(cfg.relocalize_min_inlier_ratio) { continue; }
-            let apart = rival.pose.translation.distance(fit.pose.translation) > cfg.slow_translation_mm
-                || rival.pose.rotation.angle_between(fit.pose.rotation) > cfg.slow_rotation_rad;
+            let (deg, mm) = pivot_diff(&rival.pose, &fit.pose, pivot);
+            let apart = deg > 3. || mm > gate;
             // Give the rival full credit even before charging it for residuals.
             if apart && score - share(&rival.pose) <= self.margin { return false; }
         }
@@ -527,7 +528,7 @@ impl Tracker {
         let gate = self.config.gates_mm.last().copied()?;
         let fence = self.stored_fence(map.scale_mm);
         let checks = self.place_checks(source, fence);
-        if !checks.shape.enough() || !print.pose.rotation.is_finite() || !print.pose.translation.is_finite() {
+        if !print.pose.rotation.is_finite() || !print.pose.translation.is_finite() {
             return None;
         }
         let sample = search_points(source, SEARCH_FIT_POINTS);
@@ -541,7 +542,6 @@ impl Tracker {
         if deg > 3. || mm > gate
             || fit.inliers < self.search_support(floor, sample.len(), source.len())
             || !self.enough_support(&fit)
-            || c > self.config.relocalize_max_visibility_conflict.min(self.config.max_visibility_conflict)
             || self.refuses_place(&checks, target, &fit, c).is_some()
             || !self.reachable(&fit.pose)
             || (!self.locating && (self.turn_limit_refuses(&fit.pose) || self.turned_unlike_platter(&fit.pose, now)))
@@ -563,8 +563,11 @@ impl Tracker {
         if run.frames == 0 {
             // The first frame must beat every other place. The live path
             // never waits for the sweep or uses its result as a pose.
+            let mut starts = self.view_starts(source);
+            // Cropping can bias centroid starts at a rival site too.
+            starts.extend(self.keyframes.iter().filter(|k| k.keyframe && !k.discarded).map(|k| k.pose));
             let check = RivalCheck {
-                starts: self.view_starts(source),
+                starts,
                 config: self.config.clone(),
                 surface: if self.alike.is_none() || self.needs_turned_check() {
                     let all = self.registration_model.surfels();
@@ -2686,3 +2689,7 @@ mod tests {
         assert!(!t.returns.pending() && t.platter.is_none());
     }
 }
+
+#[cfg(test)]
+#[path = "print_tests.rs"]
+mod print_tests;

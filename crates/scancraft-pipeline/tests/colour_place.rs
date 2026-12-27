@@ -245,6 +245,8 @@ fn only_the_kept_depth_frame_at_its_original_pose_can_back_a_picture() {
     let rgb = f.color.as_ref().unwrap();
     let cloud = f.depth.as_ref().unwrap().to_point_cloud(150., 450.);
     let mut recorder = scancraft_color::ColorRecorder::default();
+    recorder.seed_places(vec![pic.clone()]);
+    ready(&mut recorder, &t);
     let mut wrong = pic.clone();
     wrong.sensor_pose = at(6.);
     recorder.seed_places(vec![wrong]);
@@ -360,5 +362,61 @@ fn picture_cost() {
             times[6],
             times[11].max(times[0])
         );
+    }
+}
+
+#[test]
+fn repeated_print_cannot_select_a_twin() {
+    let mut t = Tracker::new();
+    let f = shaped(1, 0, false, 0);
+    let first = store(&mut t, &f, at(0.));
+    let twin = store(&mut t, &f, at(400.));
+    let rgb = f.color.as_ref().unwrap();
+    let cloud = f.depth.as_ref().unwrap().to_point_cloud(150., 450.);
+    let mut recorder = scancraft_color::ColorRecorder::default();
+    recorder.seed_places(vec![first.clone()]);
+    ready(&mut recorder, &t);
+    assert!(first.place.ready());
+    assert!(recorder.find_place(rgb, &cloud, &t).is_some());
+    recorder.seed_places(vec![first, twin]);
+    ready(&mut recorder, &t);
+    assert!(recorder.find_place(rgb, &cloud, &t).is_none());
+}
+
+#[test]
+fn old_rules_ignore_even_the_current_sessions_pictures() {
+    let mut t = Tracker::new();
+    let f = shaped(1, 0, false, 0);
+    let pic = store(&mut t, &f, at(0.));
+    let rgb = f.color.as_ref().unwrap();
+    let cloud = f.depth.as_ref().unwrap().to_point_cloud(150., 450.);
+    let mut c = scancraft_color::ColorRecorder::default();
+    c.observe_linked(&f, &at(0.), pic.depth_keyframe_id);
+    ready(&mut c, &t);
+    assert!(c.find_place(rgb, &cloud, &t).is_some());
+    c.disable_placement();
+    assert!(c.find_place(rgb, &cloud, &t).is_none());
+    assert_eq!(c.keyframes().len(), 1);
+}
+
+#[test]
+fn blank_and_damaged_pictures_cannot_offer_a_place() {
+    let mut t = Tracker::new();
+    let f = shaped(1, 0, false, 0);
+    let mut pic = store(&mut t, &f, at(0.));
+    let mut rgb = f.color.clone().unwrap();
+    let cloud = f.depth.as_ref().unwrap().to_point_cloud(150., 450.);
+    let mut c = scancraft_color::ColorRecorder::default();
+    pic.jpeg = std::sync::Arc::new(vec![0xff, 0xd8]);
+    c.seed_places(vec![pic]);
+    ready(&mut c, &t);
+    assert!(c.find_place(&rgb, &cloud, &t).is_none());
+    let pic = store(&mut t, &f, at(400.));
+    c.seed_places(vec![pic]);
+    ready(&mut c, &t);
+    assert!(c.find_place(&rgb, &cloud, &t).is_some());
+    for level in [0, 130] {
+        rgb.image.data.fill(level);
+        assert!(c.find_place(&rgb, &cloud, &t).is_none());
     }
 }

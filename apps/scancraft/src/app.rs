@@ -18968,6 +18968,59 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn live_continue_indexes_the_previous_sessions_picture() {
+        let dir = temp_dir("picture-live");
+        let mut live = recording_app(&dir);
+        let id = capture_pass(&mut live, ScanConfig { color_texture: true, ..Default::default() }, 8);
+        // As on reopen, the JPEG is present but its features are gone.
+        let first = &mut live.passes[0].rgb_keyframes[0];
+        assert!(first.depth_keyframe_id.is_some());
+        first.place = Default::default();
+        let cache = first.place.clone();
+        continue_pass(&mut live, id, 8);
+        pump(&mut live, Duration::from_secs(10), "the previous session's picture", &|_| cache.ready());
+        release(&mut live);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn replay_seeds_pictures_only_in_sessions_that_used_them() {
+        use crate::replay::{replay_pass_tuned, ReplayFrames, ReplayTuning};
+        let dir = temp_dir("picture-replay");
+        let folder = dir.join("Project");
+        let mut live = recording_app(&dir);
+        let id = capture_pass(&mut live, ScanConfig { color_texture: true, ..Default::default() }, 8);
+        continue_pass(&mut live, id, 8);
+        continue_pass(&mut live, id, 8);
+        recorded(&live, id);
+        live.save_project(folder.clone());
+        wait_for_jobs(&mut live, Duration::from_secs(60));
+        release(&mut live);
+
+        let path = folder.join(format!("pass-{id}/capture.json"));
+        let mut capture: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let sessions = capture["captures"].as_array_mut().unwrap();
+        assert_eq!(sessions.len(), 3);
+        assert!(sessions.iter().all(|s| s["settings"]["colour_place_version"] == 1));
+        sessions[1]["settings"].as_object_mut().unwrap().remove("colour_place_version");
+        std::fs::write(&path, serde_json::to_vec(&capture).unwrap()).unwrap();
+
+        let seen = std::cell::RefCell::new(Vec::new());
+        let inspect = |p: &scancraft_pipeline::PassPipeline| {
+            let archive = p.color.as_ref().unwrap().place_archive();
+            seen.borrow_mut().push(archive.map(|views| views.iter().filter(|v| v.depth_keyframe_id.is_some()).count()));
+        };
+        let tuning = ReplayTuning { pipeline_made: Some(&inspect), ..Default::default() };
+        let replay = replay_pass_tuned(&folder, id, ReplayFrames::Logged, &tuning).unwrap();
+        let counts = seen.into_inner();
+        assert_eq!(counts[0], Some(0));
+        assert_eq!(counts[1], None);
+        assert!(counts[2].is_some_and(|n| n >= 2), "{counts:?}");
+        assert_eq!(replay.comparison.unwrap().state_differs, 0);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn review_continued_colour_preserves_each_image_and_pose() {
         let dir = temp_dir("continued-rgb");
         let mut live = app();
