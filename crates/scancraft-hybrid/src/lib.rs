@@ -311,27 +311,54 @@ fn parabola(input: &SweepInput, x: usize, y: usize, d: i32) -> Option<f32> {
     (denom < 0.0).then(|| d as f32 + (0.5 * (a - c) / denom).clamp(-0.5, 0.5))
 }
 
+// Disparities are finite or missing (NaN). Among n valid values the upper
+// median (index n/2) is in tolerance iff at most n/2 are below the band and
+// fewer than n - n/2 are above. Subtract first as in the original test.
+// Rounding the band endpoints instead can change a decision.
+#[inline]
+fn median_block<const N: usize>(d: &[f32], w: usize, x: usize, y: usize, tol: f32, out: &mut [f32]) {
+    let centres = &d[y * w + x..y * w + x + N];
+    if centres.iter().all(|v| v.is_nan()) { return; }
+    let mut valid = [0u32; N];
+    let mut below = [0u32; N];
+    let mut above = [0u32; N];
+    for yy in y - 2..=y + 2 {
+        let strip = &d[yy * w + x - 2..yy * w + x + N + 2];
+        for dx in 0..5 {
+            for i in 0..N {
+                let v = strip[dx + i];
+                let delta = centres[i] - v;
+                valid[i] += (!v.is_nan()) as u32;
+                below[i] += (delta > tol) as u32;
+                above[i] += (delta < -tol) as u32;
+            }
+        }
+    }
+    for i in 0..N {
+        let n = valid[i];
+        if !centres[i].is_nan() && n >= 9 && below[i] <= n / 2 && above[i] < n - n / 2 {
+            out[i] = centres[i];
+        }
+    }
+}
+
 /// Keeps pixels within `tol` of the median of their valid 5x5 neighbourhood (at least 8 valid
 /// neighbours): removes isolated mismatches and flying pixels.
 fn median_filter_check(d: &[f32], w: usize, h: usize, tol: f32) -> Vec<f32> {
     use rayon::prelude::*;
     let _prof = scancraft_core::prof::span("hybrid.median");
     let mut out = vec![f32::NAN; d.len()];
-    if w < 5 || h < 5 { return out; }
+    if w < 5 || h < 5 || tol.is_nan() || tol < 0.0 { return out; }
     out.par_chunks_mut(w).with_min_len(16).enumerate().for_each(|(y, row)| {
         if y < 2 || y >= h - 2 { return; }
-        let mut window = Vec::with_capacity(25);
-        for x in 2..w - 2 {
-            let v = d[y * w + x];
-            if v.is_nan() { continue; }
-            window.clear();
-            for yy in y - 2..=y + 2 {
-                window.extend(d[yy * w + x - 2..=yy * w + x + 2].iter().copied().filter(|v| !v.is_nan()));
-            }
-            if window.len() < 9 { continue; }
-            let mid = window.len() / 2;
-            let median = *window.select_nth_unstable_by(mid, |a, b| a.total_cmp(b)).1;
-            if (v - median).abs() <= tol { row[x] = v; }
+        let mut x = 2;
+        while x + 8 <= w - 2 {
+            median_block::<8>(d, w, x, y, tol, &mut row[x..x + 8]);
+            x += 8;
+        }
+        while x < w - 2 {
+            median_block::<1>(d, w, x, y, tol, &mut row[x..x + 1]);
+            x += 1;
         }
     });
     out
@@ -375,7 +402,9 @@ fn median_rows_match_scalar_with_holes_and_ties() {
                     match seed % 9 { 0 | 1 => f32::NAN, n => n as f32 * 0.125 }
                 }).collect();
                 let bits = |v: Vec<f32>| v.into_iter().map(f32::to_bits).collect::<Vec<_>>();
-                assert_eq!(bits(median_reference(&data, w, h, 0.25)), bits(median_filter_check(&data, w, h, 0.25)));
+                for tol in [0., 0.25, 0.25 - f32::EPSILON, 0.3, f32::INFINITY, f32::NAN, -1.] {
+                    assert_eq!(bits(median_reference(&data, w, h, tol)), bits(median_filter_check(&data, w, h, tol)));
+                }
             }
         });
     }

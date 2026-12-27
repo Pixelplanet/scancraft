@@ -1,7 +1,8 @@
 //! Sparse voxel hash of oriented points: averages every observation that falls in a voxel.
 
 use glam::Vec3;
-use std::collections::HashMap;
+use crate::voxel_index::CellMap;
+use std::collections::hash_map::Entry;
 
 #[derive(Debug, Clone, Copy)]
 pub struct Surfel {
@@ -10,11 +11,53 @@ pub struct Surfel {
     pub count: u32,
 }
 
+fn key(p: Vec3, voxel_mm: f32) -> [i32; 3] {
+    let k = (p / voxel_mm).floor();
+    [k.x as i32, k.y as i32, k.z as i32]
+}
+
+fn average(p: &mut Vec3, n: &mut Vec3, count: u32, position: Vec3, normal: Vec3) {
+    let w = 1.0 / count as f32;
+    *p += (position - *p) * w;
+    let next = if normal.dot(*n) < 0.0 { -normal } else { normal };
+    *n = (*n + (next - *n) * w).normalize_or(*n);
+}
+
+/// A single view never needs carving or view counts. Keep its hash
+/// buckets between frames and accumulate directly in first-visit order.
+#[derive(Default)]
+pub(crate) struct FrameSampler {
+    cells: CellMap<(usize, u32)>,
+}
+
+impl FrameSampler {
+    pub fn sample(&mut self, voxel_mm: f32, points: &[(Vec3, Vec3)]) -> Vec<(Vec3, Vec3)> {
+        let voxel_mm = voxel_mm.max(1e-3);
+        let mut out: Vec<(Vec3, Vec3)> = Vec::with_capacity(self.cells.len().min(points.len()));
+        self.cells.clear();
+        for &(position, normal) in points {
+            match self.cells.entry(key(position, voxel_mm)) {
+                Entry::Vacant(slot) => {
+                    slot.insert((out.len(), 1));
+                    out.push((position, normal));
+                }
+                Entry::Occupied(mut slot) => {
+                    let (i, count) = slot.get_mut();
+                    *count += 1;
+                    let (p, n) = &mut out[*i];
+                    average(p, n, *count, position, normal);
+                }
+            }
+        }
+        out
+    }
+}
+
 /// Points binned on a regular grid; each occupied voxel keeps the mean position and normal.
 #[derive(Debug, Clone)]
 pub struct VoxelMap {
     voxel_mm: f32,
-    cells: HashMap<[i32; 3], usize>,
+    cells: CellMap<usize>,
     surfels: Vec<Surfel>,
     /// Per surfel: how often a later view saw through it (see [`carve`](Self::carve)). Shorter
     /// than `surfels` when the newest surfels have never been carved at.
@@ -29,7 +72,7 @@ pub struct VoxelMap {
 
 impl VoxelMap {
     pub fn new(voxel_mm: f32) -> Self {
-        Self { voxel_mm: voxel_mm.max(1e-3), cells: HashMap::new(), surfels: Vec::new(), misses: Vec::new(), views: Vec::new(), view: 0 }
+        Self { voxel_mm: voxel_mm.max(1e-3), cells: CellMap::default(), surfels: Vec::new(), misses: Vec::new(), views: Vec::new(), view: 0 }
     }
 
     pub fn voxel_mm(&self) -> f32 {
@@ -92,8 +135,7 @@ impl VoxelMap {
     }
 
     fn key(&self, p: Vec3) -> [i32; 3] {
-        let k = (p / self.voxel_mm).floor();
-        [k.x as i32, k.y as i32, k.z as i32]
+        key(p, self.voxel_mm)
     }
 
     /// Adds one observation. Returns the surfel index if the voxel was empty before.
@@ -147,10 +189,7 @@ impl VoxelMap {
         self.count_view(i);
         let s = &mut self.surfels[i];
         s.count += 1;
-        let w = 1.0 / s.count as f32;
-        s.position += (position - s.position) * w;
-        let n = if normal.dot(s.normal) < 0.0 { -normal } else { normal };
-        s.normal = (s.normal + (n - s.normal) * w).normalize_or(s.normal);
+        average(&mut s.position, &mut s.normal, s.count, position, normal);
     }
 
     /// Free-space carving: each surfel for which `seen_through` holds (a view measured surface
@@ -205,6 +244,24 @@ impl VoxelMap {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reused_sampler_is_a_fresh_map_at_every_pitch() {
+        let mut sampler = FrameSampler::default();
+        let data: Vec<_> = (0..10000).map(|i| {
+            let p = Vec3::new((i % 41) as f32 - 20., (i % 19) as f32, (i % 7) as f32) * 0.1;
+            (p, (p + Vec3::X).normalize_or_zero() * if i % 2 == 0 { -1. } else { 1. })
+        }).collect();
+        for (pitch, n) in [(0.5, 8000), (3., 2500), (0., 0), (0.3, 10000)] {
+            let fresh = VoxelMap::from_points(pitch, data[..n].iter().copied());
+            let actual = sampler.sample(pitch, &data[..n]);
+            assert_eq!(actual.len(), fresh.len());
+            let bits = |v: Vec3| v.to_array().map(f32::to_bits);
+            for ((p, normal), s) in actual.into_iter().zip(fresh.surfels()) {
+                assert_eq!((bits(p), bits(normal)), (bits(s.position), bits(s.normal)));
+            }
+        }
+    }
 
     #[test]
     fn averages_observations_per_voxel() {

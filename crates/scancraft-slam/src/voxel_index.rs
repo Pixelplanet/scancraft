@@ -82,25 +82,50 @@ impl VoxelIndex {
         }
     }
 
+    #[inline]
+    fn block(&self, key: [i32; 3]) -> &[u32; BLOCK] {
+        self.blocks.get(&key).map_or(&[EMPTY; BLOCK], |&b| &self.slots[b as usize])
+    }
+
+    /// Centre, +x, -x, +y, -y, +z, -z in that order. Only neighbours
+    /// across a block face need a second hash lookup.
+    #[inline]
+    pub fn cross(&self, key: [i32; 3]) -> [Option<u32>; 7] {
+        let (block, at) = split(key);
+        let slots = self.block(block);
+        let lookup = |axis: usize, delta: i32| {
+            let mut k = key;
+            k[axis] = k[axis].wrapping_add(delta);
+            let (other, pos) = split(k);
+            if other[axis] == block[axis] { slots[pos] } else { self.block(other)[pos] }
+        };
+        let out = [slots[at], lookup(0, 1), lookup(0, -1), lookup(1, 1), lookup(1, -1), lookup(2, 1), lookup(2, -1)];
+        out.map(|v| (v != EMPTY).then_some(v))
+    }
+
     /// The entries of the 3 x 3 x 3 voxels around `key`, in x, y, z order.
+    /// Each axis reaches at most two blocks. Fetch each block once and
+    /// use the low bits to address its slots, keeping the scan order for ties.
     pub fn around(&self, key: [i32; 3]) -> [Option<u32>; 27] {
-        let mut out = [None; 27];
-        // The block looked up last: neighbours along z mostly share it.
-        let mut last: Option<([i32; 3], Option<&[u32; BLOCK]>)> = None;
-        for (n, slot) in out.iter_mut().enumerate() {
-            let n = n as i32;
-            let (block, at) = split([key[0] + n / 9 - 1, key[1] + n / 3 % 3 - 1, key[2] + n % 3 - 1]);
-            let voxels = match last {
-                Some((b, voxels)) if b == block => voxels,
-                _ => {
-                    let voxels = self.blocks.get(&block).map(|&b| &self.slots[b as usize]);
-                    last = Some((block, voxels));
-                    voxels
+        let lo = key.map(|v| v.wrapping_sub(1));
+        let base = lo.map(|v| v >> EDGE_BITS);
+        let hi = key.map(|v| v.wrapping_add(1) >> EDGE_BITS);
+        let mut blocks = [&[EMPTY; BLOCK]; 8];
+        let keys = [base, hi];
+        for x in 0..=usize::from(hi[0] != base[0]) {
+            for y in 0..=usize::from(hi[1] != base[1]) {
+                for z in 0..=usize::from(hi[2] != base[2]) {
+                    blocks[4 * x + 2 * y + z] = self.block([keys[x][0], keys[y][1], keys[z][2]]);
                 }
-            };
-            *slot = voxels.map(|v| v[at]).filter(|&v| v != EMPTY);
+            }
         }
-        out
+        let [x, y, z] = lo.map(|v| (v & 3) as usize);
+        std::array::from_fn(|i| {
+            let (a, b, c) = (x + i / 9, y + i / 3 % 3, z + i % 3);
+            let block = 4 * (a >> 2) + 2 * (b >> 2) + (c >> 2);
+            let v = blocks[block][16 * (a & 3) + 4 * (b & 3) + (c & 3)];
+            (v != EMPTY).then_some(v)
+        })
     }
 }
 
@@ -141,6 +166,7 @@ mod tests {
                 }
             }
             assert_eq!(index.around(probe).to_vec(), expected);
+            assert_eq!(index.cross(probe), [13, 22, 4, 16, 10, 14, 12].map(|i| expected[i]));
         }
     }
 
