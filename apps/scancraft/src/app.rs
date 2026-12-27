@@ -31,6 +31,8 @@ pub(crate) use orient_ops::with_real_normals;
 pub(crate) mod place_ops;
 #[path = "app_track_again.rs"]
 pub(crate) mod track_again_ops;
+#[path = "app_check_pass.rs"]
+pub(crate) mod check_pass_ops;
 #[path = "app_project.rs"]
 pub(crate) mod project_ops;
 #[path = "app_tabs.rs"]
@@ -53,8 +55,8 @@ pub use view_ops::ViewFollow;
 pub use orient_ops::{DatumKind, DatumPicking, OrientPreview, ScalePicking};
 pub use place_ops::{HandPlacing, HandResult, HandStart};
 pub use project_ops::MarkerUse;
-use track_again_ops::TRACK_AGAIN_FIRST;
 pub use track_again_ops::{DETAILS, TrackAgainCard, TrackAgainDone, TrackView};
+pub use check_pass_ops::{CheckPassCard, CheckPassDone, CheckView};
 pub use tab_ops::{ClosePrompt, ProjectTab, TabRename};
 
 /// Live capture state.
@@ -911,6 +913,8 @@ pub struct ScanCraftApp {
     hand_token: u64,
     /// The open Track Again card, its job and its waiting result (`app_track_again.rs`).
     pub track_again: Option<TrackAgainCard>,
+    /// The open Check Pass card, its job and its waiting result (`app_check_pass.rs`).
+    pub check_pass: Option<CheckPassCard>,
     /// Recordings a crash left, being made into passes.
     pub recovering: Option<track_again_ops::Recovery>,
     track_files: std::cell::RefCell<Option<track_again_ops::FilesSeen>>,
@@ -1352,6 +1356,7 @@ impl ScanCraftApp {
             hand: None,
             hand_token: 0,
             track_again: None,
+            check_pass: None,
             recovering: None,
             track_files: Default::default(),
             poses_preview: None,
@@ -2302,8 +2307,8 @@ impl ScanCraftApp {
         if self.busy.is_some() {
             return Some("Another operation is running".into());
         }
-        if self.track_again_waits() {
-            return Some(TRACK_AGAIN_FIRST.into());
+        if let Some(why) = self.result_first() {
+            return Some(why.into());
         }
         // Hybrid HD follows the object or the whole view for a whole pass (`worker.rs`).
         if self.live_ai.frames_wait(&pass.meta.scan_config) {
@@ -3050,6 +3055,19 @@ impl ScanCraftApp {
         for p in &mut self.passes {
             p.layer.poll_colour();
         }
+        // A proposal's preview layer colours itself in the background like a pass's does; without
+        // this its New view would stay uncoloured (Track Again's had the same gap).
+        if let Some(prop) = self.track_again.as_mut().and_then(|c| c.proposal.as_mut()) {
+            prop.layer.poll_colour();
+        }
+        if let Some(layer) = self
+            .check_pass
+            .as_mut()
+            .and_then(|c| c.proposal.as_mut())
+            .and_then(|p| p.layer.as_mut())
+        {
+            layer.poll_colour();
+        }
         self.poll_stream_notes();
         if !self.pending_final.is_empty() {
             self.refresh_pending_final(None);
@@ -3654,7 +3672,10 @@ impl ScanCraftApp {
         if self.upload_pending() {
             return Some(ANIMATION_FRAME);
         }
-        if self.passes.iter().any(|p| p.layer.pending_colour.is_some()) || self.stream_start.is_some() || self.preview_starting || self.connecting || self.discovering || self.busy.is_some() || self.view_follow.easing() {
+        if self.passes.iter().any(|p| p.layer.pending_colour.is_some())
+            || self.track_again.as_ref().is_some_and(|c| c.proposal.as_ref().is_some_and(|p| p.layer.pending_colour.is_some()))
+            || self.check_pass.as_ref().is_some_and(|c| c.proposal.as_ref().is_some_and(|p| p.layer.as_ref().is_some_and(|l| l.pending_colour.is_some())))
+            || self.stream_start.is_some() || self.preview_starting || self.connecting || self.discovering || self.busy.is_some() || self.view_follow.easing() {
             return Some(ANIMATION_FRAME);
         }
         if self.capture != Capture::Idle || self.previewing || self.stops.running() {
@@ -4134,7 +4155,7 @@ impl ScanCraftApp {
     }
 
     pub fn can_edit(&self) -> bool {
-        self.capture == Capture::Idle && self.busy.is_none() && !self.track_again_waits()
+        self.capture == Capture::Idle && self.busy.is_none() && !self.result_waits()
     }
 
     /// Why editing the project is blocked right now (for a disabled button's tooltip).
@@ -4143,8 +4164,8 @@ impl ScanCraftApp {
             Some("Another operation is running")
         } else if self.capture != Capture::Idle {
             Some("Stop the capture first")
-        } else if self.track_again_waits() {
-            Some(TRACK_AGAIN_FIRST)
+        } else if let Some(why) = self.result_first() {
+            Some(why)
         } else {
             None
         }
@@ -4152,7 +4173,7 @@ impl ScanCraftApp {
 
     /// Frames can be discarded while idle or paused (the worker is not registering then).
     pub fn can_edit_frames(&self) -> bool {
-        matches!(self.capture, Capture::Idle | Capture::Paused) && self.busy.is_none() && !self.track_again_waits()
+        matches!(self.capture, Capture::Idle | Capture::Paused) && self.busy.is_none() && !self.result_waits()
     }
 
     /// Run `op` on a pass's tracker off the UI thread, then take its rebuilt model.
@@ -4468,8 +4489,10 @@ impl ScanCraftApp {
             return Some("Another operation is running");
         }
         // The old project can be saved and exported while a new result waits, not changed.
-        if self.track_again_waits() && !tool.is_file() {
-            return Some(TRACK_AGAIN_FIRST);
+        if !tool.is_file() {
+            if let Some(why) = self.result_first() {
+                return Some(why);
+            }
         }
         match tool {
             Tool::ConnectIp => {
@@ -6256,9 +6279,9 @@ impl ScanCraftApp {
                         self.say(Tone::Success, message);
                     }
                     if std::mem::take(&mut self.pending_close) {
-                        // Saving does not keep a waiting Track Again result: ask again instead of
-                        // closing the tab and dropping it.
-                        if self.track_again_waits() {
+                        // Saving does not keep a waiting result: ask again instead of closing
+                        // the tab and dropping it.
+                        if self.result_waits() {
                             self.close_prompt = Some(ClosePrompt::Tab);
                         } else {
                             self.close_active_tab();
@@ -6269,6 +6292,7 @@ impl ScanCraftApp {
                     }
                 }
                 JobResult::TrackedAgain(done) => self.tracked_again(done),
+                JobResult::CheckedPass(done) => self.checked_pass(done),
                 JobResult::Opened(opened) => self.install_project(*opened),
                 JobResult::Imported(scan) => self.install_imported(*scan),
                 JobResult::AddedProject { name, passes, notice } => self.install_added(name, passes, notice),
@@ -6334,6 +6358,11 @@ impl ScanCraftApp {
     pub fn begin_shutdown(&mut self, step: Arc<std::sync::Mutex<&'static str>>) -> Option<tokio::task::JoinHandle<()>> {
         // A running Track Again reads the working folders that go now.
         if let Some(run) = self.track_again_run() {
+            run.cancel.store(true, Ordering::Relaxed);
+        }
+        // A running Check Pass works on copies in memory, but its result must not land in a tab
+        // that is going away: ask it to stop, as with Track Again.
+        if let Some(run) = self.check_pass_run() {
             run.cancel.store(true, Ordering::Relaxed);
         }
         // A recovery ends here, with its folder as it is: the next start offers it again. The app
@@ -6997,6 +7026,14 @@ fn download_result_message(status: &crate::ai_pack::AiPackStatus) -> (bool, Stri
 #[cfg(test)]
 #[path = "track_again_tests.rs"]
 mod track_again_tests;
+
+#[cfg(test)]
+#[path = "check_pass_tests.rs"]
+mod check_pass_tests;
+
+#[cfg(test)]
+#[path = "check_pass_fix_tests.rs"]
+mod check_pass_fix_tests;
 
 #[cfg(test)]
 pub(crate) mod tests {

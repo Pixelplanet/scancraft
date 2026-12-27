@@ -26,6 +26,7 @@ mod cli;
 mod dev;
 mod distance_histogram;
 mod file_picker;
+mod check_pass;
 mod imports;
 mod isolation;
 mod live_ai;
@@ -57,6 +58,7 @@ mod storage;
 mod stream_status;
 mod track_again;
 mod ui_ai;
+mod ui_check_pass;
 mod ui_dock;
 mod ui_history;
 mod ui_marker_maps;
@@ -308,8 +310,8 @@ impl ScanCraft {
     /// The app's state as Windows' session messages need it.
     fn session_state(&self) -> session_close::AppState {
         session_close::AppState {
-            // A waiting Track Again result is unsaved work too: a session end holds for it.
-            dirty: self.app.any_dirty() || self.app.any_track_again_waits(),
+            // A waiting result is unsaved work too: a session end holds for it.
+            dirty: self.app.any_dirty() || self.app.any_result_waits(),
             capture: self.app.capture != Capture::Idle,
             streaming: self.app.previewing || self.app.preview_starting || self.app.stops.running(),
             busy: self.app.busy.is_some(),
@@ -326,7 +328,7 @@ impl ScanCraft {
         if self.app.quit_confirmed {
             return true;
         }
-        let action = close_action(self.app.any_dirty() || self.app.any_track_again_waits(), self.app.capture, !from_window);
+        let action = close_action(self.app.any_dirty() || self.app.any_result_waits(), self.app.capture, !from_window);
         if from_window && action != CloseAction::Close {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
         }
@@ -764,6 +766,42 @@ impl eframe::App for ScanCraft {
         self.keep_awake.set(false);
     }
 }
+
+/// Test-only counting allocator: the Check Pass memory test (check_pass_fix_tests, round 2
+/// finding 4) measures what a check run allocates and what its answer keeps. It counts, it does
+/// not limit: every allocation goes to the system allocator unchanged. Test builds only.
+#[cfg(test)]
+pub(crate) mod mem_count {
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// Bytes currently allocated through the global allocator.
+    pub static ALLOCATED: AtomicUsize = AtomicUsize::new(0);
+    /// High-water mark of ALLOCATED, in bytes.
+    pub static PEAK: AtomicUsize = AtomicUsize::new(0);
+
+    pub struct Counting;
+
+    unsafe impl GlobalAlloc for Counting {
+        unsafe fn alloc(&self, l: Layout) -> *mut u8 {
+            let p = System.alloc(l);
+            if !p.is_null() {
+                let n = ALLOCATED.fetch_add(l.size(), Ordering::Relaxed) + l.size();
+                PEAK.fetch_max(n, Ordering::Relaxed);
+            }
+            p
+        }
+
+        unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
+            ALLOCATED.fetch_sub(l.size(), Ordering::Relaxed);
+            System.dealloc(p, l)
+        }
+    }
+}
+
+#[cfg(test)]
+#[global_allocator]
+static MEM_COUNT_ALLOCATOR: mem_count::Counting = mem_count::Counting;
 
 fn main() -> eframe::Result<()> {
     logfile::init();
@@ -1706,6 +1744,59 @@ impl Window {
         assert!(w.main.app.track_again.is_some(), "{}", w.main.app.status);
         w.main.app.run_track_again();
         w.until("the Track Again result", 120, |w| w.main.app.track_again_waits());
+        assert!(!w.main.app.dirty(), "a waiting result is not an unsaved change");
+
+        // (a) The window's close asks and stays: the question must not be dropped as stale.
+        w.user_close();
+        w.frames(Duration::from_millis(400));
+        assert!(!w.closed, "the window closed and dropped the waiting result");
+        assert_eq!(w.main.app.close_prompt, Some(app::ClosePrompt::Quit), "the quit question is open: {}", w.main.app.status);
+
+        // (b) A Windows session end holds the way unsaved work does.
+        assert!(w.main.session_state().dirty, "a waiting result counts as unsaved for Windows");
+        assert!(!w.main.session_close.on_query_end_session(0x10, session_close::ENDSESSION_CLOSEAPP), "the installer's query is refused");
+
+        // The question's "Discard Result" gives up the result and quits (nothing else is unsaved).
+        w.main.app.discard_results_and_quit();
+        w.until("the end", 30, |w| w.closed);
+        w.assert_all_ended();
+    }
+
+    /// Review finding 8, rule 8 (2026-12-26): a waiting Check Pass result holds the window's
+    /// close and a Windows session end the way unsaved work does, instead of being dropped
+    /// silently. The Track Again test above does the same for its result.
+    #[test]
+    fn a_waiting_check_pass_result_holds_the_window_and_the_session() {
+        let mut w = Window::idle("check-ways-out");
+        w.main.app.no_auto_preview = true;
+        w.main.app.record_simulator = true;
+        w.main.app.connect_device(
+            Box::new(
+                scancraft_driver::MockDevice::new(scancraft_driver::DeviceTransport::Virtual { name: "simulated_scanner_0".into() })
+                    .with_motion(scancraft_driver::mock::MockMotion { period_ms: 40, ..Default::default() }),
+            ),
+            "mock",
+        );
+        w.until("the simulator", 30, |w| w.main.app.connection.is_some());
+        w.main.app.scan_config.tracking = scancraft_driver::TrackingMode::Feature;
+        w.main.app.scan_config.turntable_mode = scancraft_driver::TurntableMode::HandheldFreeform;
+        w.main.app.scan_config.color_texture = false;
+        w.main.app.start_scan();
+        w.until("frames captured", 60, |w| w.main.app.passes.iter().any(|p| p.frames >= 70));
+        w.main.app.stop_scan();
+        w.until("the capture stopped", 60, |w| w.main.app.capture == Capture::Idle && !w.main.app.stops.running());
+        w.frames(Duration::from_millis(500));
+        let id = w.main.app.passes.first().map(|p| p.id).expect("a pass");
+        // A fault for the check to find: the last third of the stored frames turned.
+        w.main.app.dev_turn_last_third(id, 6.0);
+        // Save so the project is not dirty: only the waiting result should hold the close.
+        w.main.app.save_project(w.dir.join("Bracket"));
+        w.until("the project saved", 60, |w| w.main.app.busy.is_none() && !w.main.app.dirty());
+        w.main.app.open_check_pass(id);
+        assert!(w.main.app.check_pass.is_some(), "{}", w.main.app.status);
+        assert_eq!(w.main.app.check_pass_refusal(id), None, "{}", w.main.app.status);
+        w.main.app.run_check_pass();
+        w.until("the Check Pass result", 180, |w| w.main.app.check_pass_waits());
         assert!(!w.main.app.dirty(), "a waiting result is not an unsaved change");
 
         // (a) The window's close asks and stays: the question must not be dropped as stale.

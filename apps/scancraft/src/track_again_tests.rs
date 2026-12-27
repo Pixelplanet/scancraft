@@ -6,6 +6,7 @@ use glam::Vec3;
 use scancraft_core::Transform;
 
 use super::tests::*;
+use super::track_again_ops::TRACK_AGAIN_FIRST;
 use super::*;
 use crate::replay::{ReplayFrames, ReplayTuning};
 use crate::track_again::{self as again, Counts, Link, Options, Progress, RunInput};
@@ -68,7 +69,7 @@ fn moved(rows: &[TrackRow], t: &Transform, error: impl Fn(usize) -> Transform) -
 }
 
 fn link(old: &[TrackRow], new: &[TrackRow], on_map: bool) -> Link {
-    again::frame_link(&CaptureRecord::default(), old, new, Vec3::ZERO, on_map)
+    again::frame_link(&CaptureRecord::default(), old, new, Vec3::ZERO, on_map, &std::collections::HashMap::new())
 }
 
 fn differ(a: &Transform, b: &Transform) -> (f32, f32) {
@@ -181,7 +182,7 @@ fn track_again_link_leaves_out_the_frames_before_the_auto_switch() {
             Transform::default()
         }
     });
-    let Link::Held { t: got, report } = again::frame_link(&record, &old, &new, Vec3::ZERO, false)
+    let Link::Held { t: got, report } = again::frame_link(&record, &old, &new, Vec3::ZERO, false, &std::collections::HashMap::new())
     else {
         panic!("no link")
     };
@@ -474,7 +475,7 @@ fn link_measured(name: &str, i: RunInput) -> (again::TrackResult, f32, f32) {
     )
     .unwrap();
     let centre = old.iter().fold(Vec3::ZERO, |a, p| a + *p) / old.len() as f32;
-    let floor = match again::frame_link(&log.record, &log.rows, &logged.rows, centre, false) {
+    let floor = match again::frame_link(&log.record, &log.rows, &logged.rows, centre, false, &std::collections::HashMap::new()) {
         Link::Held { t, .. } => without(
             &old,
             &positions(&logged.tracker.fused_points())
@@ -3511,7 +3512,7 @@ fn track_again_recovers_the_real_recordings() {
         .iter()
         .fold(Vec3::ZERO, |a, p| a + Vec3::from(p.position))
         / points.len().max(1) as f32;
-    let floor = again::frame_link(&log.record, &log.rows, &logged.rows, centre, false);
+    let floor = again::frame_link(&log.record, &log.rows, &logged.rows, centre, false, &std::collections::HashMap::new());
     let t = floor
         .transform()
         .expect("the logged frames replay to the live poses");
@@ -4114,4 +4115,71 @@ fn track_again_object_on_a_recording() {
     crate::ff_vs_laser::write_ply(&out.join("object.ply"), &surfels);
     release(&mut app);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// After Check Pass moved a pass, Track Again's frame link takes the old side from the poses
+/// the pass holds now — but only from rows whose stored frame the pass holds and did not set
+/// aside (fault 4): an unstored row's log pose is where the pass WAS, and in real passes those
+/// rows are the majority (812 tracked, 186 stored), so they used to outvote the moved frames
+/// and link the new result to the old place. The test's pass has more unstored than stored rows
+/// and its larger part moved 5 mm. On `0689e5ef` the link follows the unstored majority instead.
+#[test]
+fn frame_link_after_a_check_rests_only_on_the_rows_whose_stored_frame_the_pass_holds() {
+    // 52 tracked rows, every fourth stored: the unstored rows are the majority (39 of 52).
+    let mut old = made_up(52);
+    let shift = Transform::from_rotation_translation(glam::Quat::IDENTITY, Vec3::new(5.0, 0.0, 0.0));
+    let pose_of_row = |r: &TrackRow| {
+        Transform::from_rotation_translation(glam::Quat::from_array(r.rotation), Vec3::from(r.translation))
+    };
+    let mut current = std::collections::HashMap::new();
+    let mut shifted_keys: Vec<u64> = Vec::new();
+    for (i, r) in old.iter_mut().enumerate() {
+        if i % 4 == 0 {
+            let k = 1000 + i as u64;
+            r.keyframe = Some(k);
+            // The larger part of the stored frames moved 5 mm (the check repaired them); the
+            // rest the pass still holds where they were.
+            let pose = if i < 40 { shifted_keys.push(k); compose(&shift, &pose_of_row(r)) } else { pose_of_row(r) };
+            current.insert(k, pose);
+        }
+    }
+    // The new run reproduces the live log's poses.
+    let new: Vec<TrackRow> = old.iter().map(|r| pose_row(r.device_ms, pose_of_row(r))).collect();
+    // The larger part of the stored frames moved 5 mm: the link must follow the poses the pass
+    // holds now, not the unstored majority's old log poses.
+    let link = again::frame_link(&CaptureRecord::default(), &old, &new, Vec3::ZERO, false, &current);
+    let Link::Held { t, report } = link else {
+        panic!("the link holds on the stored rows: {link:?}")
+    };
+    let (mm, deg) = differ(&t, &shift);
+    assert!(
+        mm < 0.5 && deg < 0.5,
+        "the link follows the poses the pass holds now ({mm} mm {deg} deg from the 5 mm shift), report {report:?}"
+    );
+    // Rows whose stored frame the pass set aside are not used either: only the shifted keys
+    // remain in current (the unmoved held frames were set aside).
+    let held: std::collections::HashMap<u64, Transform> = shifted_keys
+        .iter()
+        .map(|k| (*k, current[k]))
+        .collect();
+    let link = again::frame_link(&CaptureRecord::default(), &old, &new, Vec3::ZERO, false, &held);
+    let Link::Held { t, .. } = link else {
+        panic!("the link still holds on the rows the pass holds: {link:?}")
+    };
+    let (mm, deg) = differ(&t, &shift);
+    assert!(
+        mm < 0.5 && deg < 0.5,
+        "set-aside rows are not used ({mm} mm {deg} deg from the shift)"
+    );
+    // Too few rows whose stored frame the pass holds: the missing-link rule applies.
+    let few: std::collections::HashMap<u64, Transform> = shifted_keys
+        .iter()
+        .take(5)
+        .map(|k| (*k, current[k]))
+        .collect();
+    let link = again::frame_link(&CaptureRecord::default(), &old, &new, Vec3::ZERO, false, &few);
+    assert!(
+        matches!(link, Link::None { .. }),
+        "too few stored rows for a safe link: {link:?}"
+    );
 }

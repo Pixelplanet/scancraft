@@ -1,0 +1,20 @@
+[package]
+name = "scancraft-refine"
+description = "Checks a finished Feature or Color pass and refines the poses of its stored frames"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[dependencies]
+scancraft-core.workspace = true
+scancraft-slam.workspace = true
+glam.workspace = true
+rayon.workspace = true
+
+[dev-dependencies]
+# examples/refine_pass.rs and the made-up parts of examples/other_objects.rs.
+scancraft-align.workspace = true
+scancraft-io.workspace = true
+serde_json.workspace = true
+scancraft-synth = { path = "../scancraft-synth" }

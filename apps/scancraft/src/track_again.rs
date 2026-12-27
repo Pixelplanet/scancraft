@@ -108,13 +108,16 @@ fn angle_deg(a: Quat, b: Quat) -> f32 {
 
 /// The motion old <- new that most frames agree on. `centre`: the middle of the old surface (old
 /// frame), where distances are measured. `on_map`: the pass was tracked against a stored marker map.
-/// `new` holds no frames the new run threw away at an Auto switch of its own.
+/// `new` holds no frames the new run threw away at an Auto switch of its own. `current`: the poses
+/// the pass holds now, by keyframe id — for a pass Check Pass moved, the old side is where the pass
+/// is now, not where the live log recorded the frames (empty: the log's poses, as recorded).
 pub fn frame_link(
     record: &CaptureRecord,
     old: &[TrackRow],
     new: &[TrackRow],
     centre: Vec3,
     on_map: bool,
+    current: &HashMap<u64, Transform>,
 ) -> Link {
     let by_key: HashMap<(u32, u64), &TrackRow> = old
         .iter()
@@ -125,9 +128,19 @@ pub fn frame_link(
         .iter()
         .filter(|r| tracked(r))
         .filter_map(|r| {
-            by_key
-                .get(&(r.segment, r.device_ms))
-                .map(|l| scancraft_align::compose(&pose_of(l), &pose_of(r).inverse()))
+            by_key.get(&(r.segment, r.device_ms)).and_then(|l| {
+                let old_pose = if current.is_empty() {
+                    pose_of(l)
+                } else {
+                    // The pass was checked and holds its frames at new poses: the old side is
+                    // where the pass is NOW, but only for rows whose stored frame the pass holds
+                    // (and did not set aside) — an unstored row's log pose is where the pass WAS,
+                    // and in real passes those rows are the majority, so they would outvote the
+                    // moved frames and link the new result to the old place.
+                    current.get(&l.keyframe?).copied()?
+                };
+                Some(scancraft_align::compose(&old_pose, &pose_of(r).inverse()))
+            })
         })
         .collect();
     link_of(&motions, centre, on_map)
@@ -769,6 +782,8 @@ pub struct RunInput {
     pub unlinked: bool,
     /// The AI that finds [`Options::object`].
     pub ai: Option<std::sync::Arc<dyn LiveBackend>>,
+    /// The poses the pass holds now, by keyframe id (a pass Check Pass moved; empty otherwise).
+    pub current_poses: HashMap<u64, Transform>,
 }
 
 /// Frames of a run, live or new.
@@ -874,8 +889,8 @@ pub struct TrackResult {
     pub sessions: u32,
     /// Why the old pass cannot be replaced by this (empty: it can).
     pub keep_only: Vec<String>,
-    /// The new run's own log, in its own frame.
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// The new run's own log, in its own frame: which stored frame each of its rows became
+    /// (kept with the pass as [`TrackedAgain::row_frames`], to translate the live log it keeps).
     pub rows: Vec<TrackRow>,
     /// The run's points before they were moved by the link.
     #[cfg(test)]
@@ -919,6 +934,8 @@ impl TrackResult {
             marker_line_pieces: fresh.marker_line_pieces,
             table_cut: None,
             object_set: false,
+            // A run from the recording supersedes what Check Pass did to the frames.
+            pass_checked: None,
             // (Values a later version wrote: not in place of those of this run.)
             kept_config: old
                 .kept_config
@@ -951,6 +968,7 @@ pub fn run(input: RunInput, progress: &Progress) -> Result<TrackResult, String> 
         old,
         unlinked,
         ai,
+        current_poses,
     } = input;
     let configs = session_configs(&log.record);
     // Sessions captured in modes that no single one can stand in for keep their own.
@@ -1064,7 +1082,27 @@ pub fn run(input: RunInput, progress: &Progress) -> Result<TrackResult, String> 
             report: LinkReport::default(),
         }
     } else {
-        frame_link(record, &log.rows, &kept, centre, on_map)
+        // The live log's rows name the live frames; a pass Track Again made holds the new run's
+        // (their own id space). Translate them to the ids the pass holds now, so the link's old
+        // side looks up the poses the pass holds by the right frame.
+        let translated: Vec<TrackRow>;
+        let old_rows = match meta.tracked_again.as_ref() {
+            Some(ta) => {
+                translated = log
+                    .rows
+                    .iter()
+                    .map(|row| {
+                        let keyframe = ta.row_keyframe(row);
+                        let mut row = row.clone();
+                        row.keyframe = keyframe;
+                        row
+                    })
+                    .collect();
+                &translated
+            }
+            None => &log.rows,
+        };
+        frame_link(record, old_rows, &kept, centre, on_map, &current_poses)
     };
     let (mut pictures, mut markers) = (r.pictures, r.markers);
     let mut tracker = r.tracker;
@@ -1256,6 +1294,14 @@ pub struct TrackedAgain {
     pub object: Option<ObjectPick>,
     pub found: u64,
     pub pictures: u64,
+    /// The new run's stored frames by (session, device time): the live log this pass keeps names
+    /// the live frames, whose ids are not this pass's any more (both count from 0). Empty in a
+    /// project saved before this was kept — then the log's ids are not trusted
+    /// ([`TrackedAgain::row_keyframe`]).
+    pub row_frames: Vec<(u32, u64, u64)>,
+    /// The latest device time the run's rows cover; a row after it was continued live after the
+    /// run and already names a current frame.
+    pub covered_until_ms: u64,
 }
 
 /// The part of an alignment's quality that tells whether it is still the one measured before (an RMS
@@ -1265,6 +1311,26 @@ pub fn quality_mark(q: &scancraft_align::Quality) -> (Option<f32>, f32) {
 }
 
 impl TrackedAgain {
+    /// The keyframe id a live-log row names for the pass as it is now. The pass keeps the live
+    /// log, but its frames are the new run's (their own id space, counting from 0 like the live
+    /// one's, so the ids collide without meaning the same frame): a row the run covered maps to
+    /// the frame the run stored for it (none: the run did not store that frame), a row after
+    /// `covered_until_ms` was continued live after the run and already names a current frame.
+    /// Without the map (a project saved before it was kept) the log's ids are not this pass's
+    /// and are not trusted: `None`.
+    pub fn row_keyframe(&self, row: &scancraft_io::capture::TrackRow) -> Option<u64> {
+        if self.row_frames.is_empty() && self.covered_until_ms == 0 {
+            return None;
+        }
+        if row.device_ms > self.covered_until_ms {
+            return row.keyframe;
+        }
+        self.row_frames
+            .iter()
+            .find(|&(s, ms, _)| *s == row.segment && *ms == row.device_ms)
+            .map(|&(_, _, kf)| kf)
+    }
+
     /// The pass's alignment quality is still the one measured on the old surface (a new alignment
     /// measures another).
     pub fn quality_is_old(&self, q: Option<scancraft_align::Quality>) -> bool {

@@ -135,6 +135,8 @@ impl ScanCraftApp {
     /// The frames of pass `id` are about to change (after the undo snapshot): what was made from
     /// them goes, and so does an object accepted for the whole pass. One message names both.
     pub(crate) fn frames_change(&mut self, id: u32) {
+        // A check answer (or run) made on this pass's old frames goes with them.
+        self.drop_stale_check_card(id);
         let accepted = self.passes.iter().any(|p| p.id == id && p.meta.object_set && p.edit.is_none());
         self.take_back_whole_pass_object(id);
         let taken_back = accepted.then(|| self.current_toast().map(str::to_owned)).flatten();

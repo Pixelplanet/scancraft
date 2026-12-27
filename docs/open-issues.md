@@ -1880,3 +1880,27 @@ stickers on the block and on the desk accepted 60 wrong poses. Proposed order:
    back. The first step that needs code, offline only.
 3. Cross Lines: try the existing stream that also projects dots before tracking on the raw infrared picture. Single Line
    stays on markers.
+
+### 4.21 Check Pass… in the app (2026-12-26) — built on the simulator; real passes and the Windows window open
+
+The pass check (`scancraft-refine`, reports `2026-12-24-pass-check-real.md`) has its button: "Check Pass…"
+in the pass menu beside "Track Again…", disabled with the library's own refusal as its tooltip. The run is
+a background job on a copy of the stored frames with the library's progress and Cancel; the answer says in
+plain words whether the pass was found good, could not be judged, was only partly checked, or what changed (frames moved and how far,
+set aside, not checked, the library's warnings), with New / Before / Both and Use the Result / Reject. Using
+it is one undo step named "Check Pass" on a new tracker built from `report.apply(frames)`; the pass keeps its
+coordinates, cleaning and the table cut go with "clean it again", colour pictures move with their frames, and
+the pass remembers the check in the optional project-file field `checked_pass`. Design and the table of every
+place a pose is stored twice: `docs/architecture/scan-sessions.md` "Check Pass", report
+`docs/reports/2026-12-26-check-pass-button.md`, pictures `docs/design/check-pass/`.
+
+Open:
+
+- **Not tried on real passes or with a real scanner.** The app tests run on the simulator (a turned group of
+  frames repaired, undo/redo bit for bit, save/reopen/bundle, Continue Pass, Track Again after, colour
+  pictures, every refusal); the nine private real passes of the library report have not been through the
+  button, and the card has not been clicked through in a Windows window (screenshots under Xvfb at
+  1600×1000 and 1024×700, `docs/design/check-pass/`).
+- **The check itself decides as the library does** (`crates/scancraft-refine/src` unchanged but for plain
+  accessors); its known limits stay the library report's (a 10° jump half-way and a half pass turned by 72°
+  can be left wrong or worse while reported as changed; finding 6 of the third review).

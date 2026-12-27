@@ -1329,3 +1329,107 @@ driver 71 + revopoint 213, app 1013 passed, Windows cross-check exit 0. No Windo
   5.2–6.5 s over existing). Also: the "only after a crash" texts corrected, an unused `mut self`
   removed, and the `staged_gone &&` condition given its switch-off test. Commits `41685f2b`,
   `90605245`, `8f6d01b5`, `72cee927`, `10194b7e`, `db9052c7`. No Windows run, no scanner.
+- 2026-12-23 (agent pool, branch `agent/j-20261222-212535-cbdf`, simulator only) — **Check and refine a finished
+  Feature or Color pass** (`docs/reports/2026-12-23-pass-refine-dense.md`): new crate `scancraft-refine`, not used by the
+  app yet. Stored frames are registered to each other directly; groups that contradict the rest are set aside, drift is
+  taken out, new poses are kept only if they predict hidden frames better. Wrong points in the bad benchmark passes
+  27-38 % -> 0-1.4 % on six seeds (4 to 6 held out), no good pass worse, 8 s for 249 frames; round and flat parts are refused.
+  Reworked on 2026-12-24 after a review (report section 10; `hard_passes` makes the review's passes).
+  `track_bench --passes / --refine / --study`; `refine_pass PASS_FOLDER` checks a saved pass. Next: run it on real passes.
+- 2026-12-24 (branch `agent/pass-check-real`) — **Pass check tested and fixed on nine private real passes** (`docs/reports/2026-12-24-pass-check-real.md`): sparse free-space coverage fallback, local quality adaptation, flat-face slide separation, honest weak-direction/unchecked summaries, exact block-sparse SSOR-PCG + caching (48.7–50.5 s for 1,182–1,206 frames on 8 threads, byte-exact 1 vs 8 threads), and pass-wide usual quality for unlinked groups. Controllers and boxes reach 0.0 % wrong with 0–1 unchecked frames; smooth jars drop to 0.0 % far with honest warnings; 0 right frames set aside across all nine passes; table-top handheld passes stay refused after an off-plane retry regressed against dot truth. All 194 tests pass (`--skip discovery`); held-out seeds 7 and 8 pass all "must" rules.
+- 2026-12-25 (branch `agent/pass-check-fix`) — **Review of the pass check** (section "Review" of
+  `docs/reports/2026-12-24-pass-check-real.md`): sparse views judged by the measured surface too, the refusal counts
+  every link again, a second try without the loosened limits, a test per rule. Nine private passes unchanged but for one
+  (6.8 -> 7.0 % wrong); simulator identical except one case worse and two better. Still open: a 10° jump half-way and a
+  half pass turned by 72° can be left wrong or worse while reported as changed. No button in the app yet.
+- 2026-12-25 (agent pool, branch `agent/j-20261225-140804-aea0`) — **Pass-check independent review fixes A–F** (section
+  "Independent review fixes" of `docs/reports/2026-12-24-pass-check-real.md`): unclosed measured-surface free-space guard
+  for thin walls (0 right aside on fins/heatsink), self-contradiction check and split on `main` (sparse `sym`/`driftturn`
+  all 9 seeds to 0.0 % wrong, 0 right aside), refusal on unproved `few` moves + strict-retry margin (0/180 good short and
+  0/12 `probe5` passes changed), no carrying unchecked groups across a jump (`half-way 10` 216 passes 31.2 -> 0.3 %),
+  truthful summaries with flat-surface 90°/180° warning, and stronger evidence for 1–2 frame set-asides + midpoint
+  flat-slide test. `scancraft-refine`: 61/61 tests pass (233 s). Private real passes and UI not tested here.
+- 2026-12-26 (agent pool, branch `agent/j-20261226-000319-4400`) — **Third pass-check review fixes** (section
+  "Third review fixes" of `docs/reports/2026-12-24-pass-check-real.md`): kept places proven against the settled
+  frames (`brick fifthturn` wrong 20.5/19.8 % -> 0.0 %), whole-pass moves refused within pair-fit noise
+  (fault-free small/far passes left bit-for-bit as stored), flat-turn warning only on passes the check changed,
+  summaries rewritten in plain words, and a progress callback beside the cancel flag (cancel measured
+  0.00-0.02 s). Finding 6 (unchecked frame carried further off) measured three ways and left as it was —
+  staying makes gap passes more wrong, setting aside drops 14 right frames per gap case. One target miss,
+  stated with numbers in the report: 7 of 741 `hard_passes` passes (`block gap N first 3 half`, seeds
+  4411/5522/6633) the old code repaired are now honestly refused (one frame left at 3.0°/13.3 mm, inside the
+  10°/40 mm target). `scancraft-refine` 21 + 45 tests pass. Private real passes and UI not tested here.
+- 2026-12-26 (agent pool, branch `agent/j-20261226-000319-4400`, run 2) — **Third pass-check review,
+  finding 6 fixed** (`7a2411b1`): an unchecked group's candidate places are now ordered by evidence
+  (non-contradicted first, best fit first, stable sort) in `refine.rs::places()`, so a frame whose stored
+  place fits the settled frames best stays bit for bit and the summary says so ("N left where they were
+  stored"), instead of being carried off by a far frame's correction; silent ties keep the listed order, so
+  the gap repairs are unchanged. The review's case (`bracket long 600 drift 3`, seed 4411) goes from worst
+  2.00°/8.9 mm -> 2.67°/12.0 mm to -> 0.16°/0.64 mm, wrong 33.0 -> 0.0 %; in 741 `hard_passes` passes exactly
+  that one pass changes, everything else bit-identical; review matrices (known + fresh seeds 6111/7222/8333)
+  unchanged. New test fails on the old code. Report: "Third review fixes, run 2" in
+  `docs/reports/2026-12-24-pass-check-real.md`. `scancraft-refine` 21 + 46 tests pass. Private real passes
+  and UI not tested here.
+- 2026-12-26 (agent pool, branch `agent/j-20261226-084456-bd32`) — **Check Pass… in the app**
+  (`docs/reports/2026-12-26-check-pass-button.md`): the pass check has its button beside Track Again…,
+  disabled with the library's own refusal (`refusal_facts`) as its tooltip, asked on every frame with
+  counts and flags only. The run is a background job on a copy of the stored frames (frame times from
+  the tracking log as `refine_pass.rs` reads them), with the library's progress and Cancel; a panic is
+  a failed job. The answer says in plain words whether the pass was found good (`Report::found_good`)
+  or could not be judged (`Report::judged`), or what changed (moved median/largest mm at each frame's
+  centroid, set aside, not checked, the library's warnings), with New / Before / Both and Use the
+  Result / Reject. One shared "a result waits" mechanism (`result_waits` / `result_first`) replaced the
+  Track-Again-only copies. Use the Result is one undo step named "Check Pass" on a new tracker built
+  from `report.apply(frames)` by the reopen rebuild; set-aside frames marked discarded; colour pictures
+  move with their frames; the pass keeps its coordinates, cleaning and the table cut go with "clean it
+  again"; the optional `checked_pass` field (date, build, counts, mm) is saved with the project. Track
+  Again's frame link compares against the poses the pass holds now (`RunInput::current_poses`). Script
+  steps `checkpass[:id]`, `checkrun`, `checkcancel`, `checkview:new|before|both`, `usecheck`,
+  `checkreject`/`rejectcheck`, the screenshot aid `checkfault:<deg>`. Library accessors only in
+  `scancraft-refine` (`refusal_facts`, `judged`, `found_good`, `partly_judged`); merge repairs
+  `1cf19a8e`, `2fd09fc9`. Looking at the Xvfb screenshots fixed three faults (`c33942ae`): the
+  cut-off move row (now Median/Largest move), proposal layers never polled for their background
+  colour, and the renderer not re-uploading them (colour_upload folded into the generation, Track
+  Again's New view had the same gap). Pictures `docs/design/check-pass/` (271 KB). App suite 989
+  passed, refine 25+46, slam 185, pipeline pass_refine 1; real passes and a Windows window not
+  tried. Design: `docs/architecture/scan-sessions.md` "Check Pass", open-issues §4.21.
+- 2026-12-26 (agent pool, branch `agent/j-20261226-084456-bd32`, run 3, commits `c6bf97a0`..`4bd30e4b`)
+  — **Check Pass read-through: five faults fixed**, one commit each, each with a test that fails on
+  `0689e5ef` and passes now (report `docs/reports/2026-12-26-check-pass-button.md` "Fixes after the
+  read-through"). (1) A colour picture is matched among ALL log rows with its frame number by the
+  place it was taken from (sensor pose vs stored pose, 0.05 mm/0.05°) with time as second hint —
+  continued passes share frame numbers between sessions (`0b381b78`, on `c6bf97a0` mock frame-number
+  offset). (2) Pictures of tracked-but-unstored frames move by the nearest stored frame in time in
+  their session (3 median gaps, 250 ms..10 s); far ones are left out when their session moved
+  (`b15f4e88`). (3) Pictures of set-aside frames leave the pass with them; set-aside frames are
+  never neighbours; bringing a frame back singly does not bring its picture back (`b388dccc`; the
+  test tips a third of the pass about a horizontal axis — an upright turn leaves the table in its
+  own plane and the check still fits the frames on it). (4) Track Again's frame link uses only rows
+  whose stored frame the pass holds and did not set aside (`f2578c7d`). (5) Move numbers measure
+  each frame's own surface from 0.05 mm on, with the largest turn from 0.5°, in card, toast, record
+  (`max_deg`), tooltip and log (`4bd30e4b`; the 6°-turn scenario reads 24 moved / median 16.57 mm /
+  largest 16.80 mm / 6.0° where the centroid measure said largest 2.30 mm). Every reader of a stored
+  frame's or picture's pose in `apps/scancraft/src` listed in the report; only `frame_link` mixed
+  log and present poses. Fail-on-`0689e5ef` batch: all five tests fail there (outputs in the
+  report), pass now; full app suite, refine, color and the Windows cross check re-run green.
+- 2026-12-27 (agent pool, branch `agent/j-20261226-084456-bd32`, run 4, commits `19e199de`..`f2cfce8c`)
+  — **Check Pass round 2: the independent review's nine findings fixed** (report
+  `docs/reports/2026-12-26-check-pass-button.md`, section "Round 2"). (1) A picture is matched by
+  pose against all stored frames first — no log needed — and the log only breaks ties (exact tie =
+  no agreement); (2) Track Again keeps a row→frame map (`TrackedAgain::row_frames`) so the frame
+  link survives Track Again after a check; (3) the card's sentences are built from the app's own
+  gated numbers (one set, not the library's 69 vs the app's 24); (4) the run moves frames instead
+  of cloning and applies only when something changed (measured at 762 frames: peak 2.27 → 1.45
+  copies, the answer holds 1.13 → 0); (5) Marker / Global Marker passes are refused by tracking
+  mode; (6) an answer is dropped when the pass's frames change (count compared every frame);
+  (7) the library's share is scaled into the first 90 % and the app names its own building stage,
+  with cancel honoured in the late phase (enforced in-run and at delivery); (8) thirteen tests pin
+  the rules no test noticed, each proven by breaking the rule in a scratch copy (16 single
+  mutations all noticed; the late cancel noticed as a pair because it is enforced twice); one
+  test was rewritten after its first version missed a mutation (clean project → unsaved project);
+  (9) the continued-pass picture test waits for what it needs (5/5 stable runs). Every fix has a
+  test that fails on `b5023ac0` (failing outputs quoted in the report). Final verification on the
+  clean tree: app suite 1011 passed / 0 failed (exit 0), refine 25 + 46, color 16, Windows cross
+  check exit 0. Found on the way: restoring mutated files with preserved mtimes made cargo reuse
+  the mutated build for later runs — one suite run was invalidated this way and re-run clean
+  after touching the sources.

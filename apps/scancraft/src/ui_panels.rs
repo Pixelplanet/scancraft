@@ -399,6 +399,10 @@ fn tree(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
                     if kit::menu_item(ui, "Track Again…", Button::Normal, refusal.is_none(), refusal.as_deref().unwrap_or("")) {
                         actions.push(BrowserAction::TrackAgain(p.id));
                     }
+                    let refusal = app.check_pass_refusal(p.id);
+                    if kit::menu_item(ui, "Check Pass…", Button::Normal, refusal.is_none(), refusal.as_deref().unwrap_or("")) {
+                        actions.push(BrowserAction::CheckPass(p.id));
+                    }
                     let reset_why = if !p.has_cleaning_to_reset() { "Not cleaned" } else { app.edit_blocked().unwrap_or("") };
                     if kit::menu_item(ui, "Reset Cleaning", Button::Normal, app.can_edit() && p.has_cleaning_to_reset(), reset_why) {
                         actions.push(BrowserAction::ResetCleaning(p.id));
@@ -557,6 +561,7 @@ fn tree(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
                     app.folds.insert(key, open);
                 }
                 BrowserAction::TrackAgain(id) => app.open_track_again(id),
+                BrowserAction::CheckPass(id) => app.open_check_pass(id),
                 BrowserAction::ResetCleaning(id) => app.reset_cleaning_of(&[id]),
                 BrowserAction::Continue(id) => {
                     app.stage = Stage::Scan;
@@ -703,6 +708,7 @@ enum BrowserAction {
     Fold(String, bool),
     Continue(u32),
     TrackAgain(u32),
+    CheckPass(u32),
     ResetCleaning(u32),
     DeletePass(u32),
     Discard(u32, u64, bool),
@@ -738,11 +744,15 @@ pub fn properties(app: &mut ScanCraftApp, ctx: &egui::Context, bounds: Rect) -> 
     }
     // Track Again's card stands in for the others until it is decided (also on another stage).
     app.sync_track_again();
+    app.sync_check_pass();
     if app.recovering.is_some() {
         return crate::ui_track_again::recovery_card(app, ctx, bounds);
     }
     if app.track_again.is_some() && !app.tool.is_some_and(Tool::is_file) {
         return crate::ui_track_again::card(app, ctx, bounds);
+    }
+    if app.check_pass.is_some() && !app.tool.is_some_and(Tool::is_file) {
+        return crate::ui_check_pass::card(app, ctx, bounds);
     }
     let t = Tokens::get();
     let x = bounds.right() - PROPERTIES_WIDTH;
@@ -2640,6 +2650,10 @@ fn selection_section(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
                 if let Some(again) = &p.meta.tracked_again {
                     let text = format!("{} frames, {} before", thousands(again.frames as usize), thousands(again.frames_before as usize));
                     kit::row(ui, "Tracked again", |ui| kit::value_text(ui, &text, false)).on_hover_text(again.words());
+                }
+                if let Some(checked) = &p.meta.pass_checked {
+                    let text = format!("{} moved, {} set aside", thousands(checked.moved as usize), thousands(checked.set_aside as usize));
+                    kit::row(ui, "Checked", |ui| kit::value_text(ui, &text, false)).on_hover_text(checked.words());
                 }
             }
             let t = Tokens::get();

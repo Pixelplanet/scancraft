@@ -2,6 +2,7 @@
 //! Reject). The run and the comparison are `crate::track_again`; the card is drawn by
 //! `ui_track_again.rs`.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -201,17 +202,22 @@ impl ScanCraftApp {
             .is_some_and(|c| c.proposal.is_some())
     }
 
-    /// Why no capture can start: a run is reading the recordings, or its result waits.
+    /// Why no capture can start: a run is reading the recordings, or its result waits. A Check
+    /// Pass run or result holds a capture too (the shared mechanism, `result_first`).
     pub fn track_again_holds_capture(&self) -> Option<&'static str> {
         if self.recovering.is_some() {
             return Some("Recordings are being recovered: wait for it, or cancel it");
         }
-        let card = self.track_again.as_ref()?;
-        if card.run.is_some() {
-            Some("Track Again is running: wait for it, or cancel it")
-        } else {
-            card.proposal.as_ref().map(|_| TRACK_AGAIN_FIRST)
+        if self.check_pass.as_ref().is_some_and(|c| c.run.is_some()) {
+            return Some("Check Pass is running: wait for it, or cancel it");
         }
+        if let Some(why) = self.result_first() {
+            return Some(why);
+        }
+        let card = self.track_again.as_ref()?;
+        card.run
+            .is_some()
+            .then_some("Track Again is running: wait for it, or cancel it")
     }
 
     /// Why Track Again cannot run on pass `id` now. Looks at the disk at most every two seconds.
@@ -286,6 +292,9 @@ impl ScanCraftApp {
             );
             return;
         };
+        // One card at a time: opening Track Again closes a Check Pass card that waits for
+        // nothing (a waiting check result refuses above, through `edit_blocked`).
+        self.check_pass = None;
         self.track_again = Some(card);
         self.selection = Some(Node::Pass(id));
         self.say(Tone::Normal, "Choose what to change, then Track Again");
@@ -545,7 +554,10 @@ impl ScanCraftApp {
         let card = self.track_again.as_ref()?;
         let prop = card.proposal.as_ref()?;
         let old = self.passes.iter().find(|p| p.id == card.pass)?;
-        let layer = |l: &CloudLayer| (l.generation, Arc::clone(&l.gpu));
+        // The colour_upload bit in the generation (the pass loop's convention in ui_viewport):
+        // the renderer re-uploads only when the generation changes, and a layer whose colour
+        // arrives in the background keeps its generation.
+        let layer = |l: &CloudLayer| (l.generation | ((l.colour_upload as u64) << 58), Arc::clone(&l.gpu));
         Some((
             card.pass,
             match (prop.view, &prop.both) {
@@ -767,10 +779,10 @@ impl ScanCraftApp {
 /// Said when a run without marker tracking leaves the pass its markers.
 const OLD_MARKERS: &str = " · its markers are those of the old result";
 
-const OLD_COLOUR: [u8; 3] = [226, 140, 60];
-const NEW_COLOUR: [u8; 3] = [70, 150, 225];
+pub(crate) const OLD_COLOUR: [u8; 3] = [226, 140, 60];
+pub(crate) const NEW_COLOUR: [u8; 3] = [70, 150, 225];
 
-fn fresh_mask(tracker: &scancraft_slam::Tracker, meta: &PassMeta) -> crate::isolation::MaskCache {
+pub(crate) fn fresh_mask(tracker: &scancraft_slam::Tracker, meta: &PassMeta) -> crate::isolation::MaskCache {
     let pitch = meta.scan_config.accuracy.point_pitch_mm();
     let key = (!tracker.keyframes().is_empty())
         .then(|| isolation::tracker_identity(tracker, None, pitch));
@@ -780,6 +792,16 @@ fn fresh_mask(tracker: &scancraft_slam::Tracker, meta: &PassMeta) -> crate::isol
 fn note(r: &TrackResult, kept_markers: bool) -> TrackedAgain {
     let report = r.link.report();
     let build = crate::capture::app_build();
+    // The new run's stored frames by (session, device time), for translating the live log this
+    // pass keeps: its rows name the live frames, whose ids are not the new run's.
+    let ids: std::collections::HashSet<u64> = r.tracker.keyframes().iter().map(|k| k.id).collect();
+    let row_frames: Vec<(u32, u64, u64)> = r
+        .rows
+        .iter()
+        .filter_map(|row| row.keyframe.map(|kf| (row.segment, row.device_ms, kf)))
+        .filter(|&(_, _, kf)| ids.contains(&kf))
+        .collect();
+    let covered_until_ms = r.rows.iter().map(|row| row.device_ms).max().unwrap_or(0);
     TrackedAgain {
         date: scancraft_io::fsutil::format_utc(
             std::time::SystemTime::now()
@@ -810,12 +832,33 @@ fn note(r: &TrackResult, kept_markers: bool) -> TrackedAgain {
         object: r.options.object,
         found: r.object_found.map_or(0, |(n, _)| n as u64),
         pictures: r.object_found.map_or(0, |(_, n)| n as u64),
+        row_frames,
+        covered_until_ms,
     }
 }
 
 /// What a run on `p` starts from: its log as it is now (a copy), never changed.
 pub(super) fn run_input(p: &ScanPass, root: &Path, options: Options) -> Option<RunInput> {
     let log = p.meta.capture.as_ref()?.lock().ok()?.clone();
+    // A pass Check Pass moved holds its frames at new poses: the frame link's old side must be
+    // where the pass is now, not where the live log recorded them — and only the frames the pass
+    // holds, not the ones the check set aside, whose place is known to be wrong. Unchecked passes
+    // keep the log's poses exactly as recorded.
+    let current_poses = if p.meta.pass_checked.is_some() {
+        p.tracker
+            .lock()
+            .ok()
+            .map(|t| {
+                t.keyframes()
+                    .iter()
+                    .filter(|k| !k.discarded)
+                    .map(|k| (k.id, k.pose))
+                    .collect()
+            })
+            .unwrap_or_default()
+    } else {
+        HashMap::new()
+    };
     Some(RunInput {
         id: p.id,
         log,
@@ -825,6 +868,7 @@ pub(super) fn run_input(p: &ScanPass, root: &Path, options: Options) -> Option<R
         old: p.source(),
         unlinked: p.meta.tracked_again.as_ref().is_some_and(|t| t.unlinked),
         ai: None,
+        current_poses,
     })
 }
 
@@ -1358,6 +1402,7 @@ fn left_pass(root: &Path, id: u32) -> Result<RunInput, String> {
         old: PassSource::Fixed(Arc::new(PointCloud::new())),
         unlinked: false,
         ai: None,
+        current_poses: HashMap::new(),
     })
 }
 
