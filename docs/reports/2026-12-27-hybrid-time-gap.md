@@ -47,7 +47,7 @@ Replayed twice with everything else the same. The recordings are private.
 | Pass | Pictures | Lost before | Lost now | Points |
 |---|---|---|---|---|
 | handheld, Color 1 | 1267 | 55 | 12 | 1.88 -> 2.18 M |
-| handheld, Color 2 | 2012 | 133 | 30 | POINTS_C2 |
+| handheld, Color 2 | 2012 | 133 | 30 | 1.69 -> 1.87 M |
 | handheld, Feature 1 | 1475 | 139 | 70 | 1.49 -> 1.76 M |
 | handheld, Feature 2 | 1073 | 63 | 28 | 1.57 -> 1.72 M |
 
@@ -56,7 +56,10 @@ Replayed twice with everything else the same. The recordings are private.
   that only the rule places agree within 0.30 to 0.33 mm, against 0.28 mm for those placed before too, and neither has an
   offset (within 0.013 mm). 18 to 23 % more pixels are placed.
 - The points' distance to the model while tracking is unchanged (0.36 to 0.42 mm).
-TURNTABLE
+- **Slow turntable passes** (nothing was lost before): compared with a steady turn about one axis, as a check only, Feature
+  stays the same (0.5 degrees rms). Color goes 6.3 -> 5.6, 2.5 -> 2.3, 2.1 -> 2.3 and 0.83 -> 0.85 degrees rms in four passes, which is
+  within the scatter of Color; a fifth, which had gone 33 degrees rms wrong, comes to 1.7.
+- **Time**: 1 to 2 ms more per picture (median 44.9 -> 45.9 ms for the stereo on the development laptop).
 
 ## 5. Tests
 
