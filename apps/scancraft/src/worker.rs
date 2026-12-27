@@ -780,6 +780,9 @@ pub async fn scan_worker_in(
     let mut carried_basis: Option<TrackBasis> = None;
     let mut reported_turntable_region: Option<scancraft_pipeline::TurntableRegion> = markers.turntable_region;
     let mut carried_turntable_region: Option<scancraft_pipeline::TurntableRegion> = None;
+    // Set when the capture record gained its laser planes: the app writes the capture files at
+    // once (carried over an update the interface could not take yet, like the fields above).
+    let mut carried_capture_dirty = false;
     let mut last_cut_replaces: Option<bool> = None;
     let mut detector = SceneDetector::new(
         if !scan_config.turntable_mode.is_turntable() { TrackBasis::Scene } else { TrackBasis::Object },
@@ -1221,6 +1224,11 @@ pub async fn scan_worker_in(
                         planes_logged = true;
                         if let Ok(mut log) = c.lock() {
                             log.set_laser_planes(*seg, origin, start);
+                            // The capture files were written at the start, before the planes were
+                            // known: have the app write them again now, so a crash before the next
+                            // periodic write does not leave the record naming no planes (a replay
+                            // of a dot-tracked session would then give no line points).
+                            carried_capture_dirty = true;
                         }
                     }
                 }
@@ -1312,6 +1320,7 @@ pub async fn scan_worker_in(
             rates,
             track_basis: carried_basis.take(),
             turntable_region: carried_turntable_region.take(),
+            capture_files_dirty: std::mem::take(&mut carried_capture_dirty),
         };
         match ui.try_send(update) {
             Ok(()) => {}
@@ -1319,6 +1328,7 @@ pub async fn scan_worker_in(
                 carried_switch = update.auto_turntable;
                 carried_basis = update.track_basis;
                 carried_turntable_region = update.turntable_region;
+                carried_capture_dirty = carried_capture_dirty || update.capture_files_dirty;
                 carried_points = update.new_points;
                 carried_keyframes = update.keyframes;
                 carried_rgb_keyframes = update.rgb_keyframes;
@@ -1721,6 +1731,7 @@ pub async fn preview_worker(mut frames: mpsc::Receiver<PreviewFrame>, ui: mpsc::
             rates: None,
             track_basis: None,
             turntable_region: None,
+            capture_files_dirty: false,
         };
         match ui.try_send(update) {
             Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => {}
