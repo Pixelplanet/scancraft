@@ -1365,3 +1365,118 @@ fn f7h_a_save_refuses_while_a_recorder_is_still_active() {
     app.shutdown();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// ------------------------------------------------------- Review finding A (run 5)
+// Finding A: a failed save whose record is kept (the swap failed AND the put-back failed too)
+// must not remove the recordings it staged into the target: a later open finishes that swap,
+// and the finished project names those files. On the unfixed code the raw recording was
+// removed, and the open that finished the swap published a project pointing at a file that no
+// longer existed.
+
+/// Finding A: the kept record keeps the staged raw recording, and the open that finishes the
+/// swap finds it in place. Unix only: the hold is a folder without search permission, which is
+/// how another program holding every file of a folder open looks on Windows (there the app
+/// tests use the injected hooks instead; this timing scenario needs a real filesystem hold).
+#[cfg(unix)]
+#[test]
+fn a_a_failed_save_with_a_kept_record_keeps_its_staged_raw_recording() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = temp_dir("a-kept-record-keeps-raw");
+    let mut app = app();
+    app.prefs.work_root = Some(dir.join("work"));
+    // Pass 1 carries the raw recording and a large surface: its surface.ply is written first and
+    // re-verified (read and hashed) at the swap, which opens a wide window between the record and
+    // the first rename. Pass 2 is small and holds nothing but its own files.
+    let points: Vec<Point3D> = (0..6_000_000u32)
+        .map(|i| Point3D::new([(i % 1000) as f32 * 0.1, (i / 1000) as f32 * 0.1, 1.0]).with_normal([0.0, 0.0, 1.0]))
+        .collect();
+    add_fixed_pass(&mut app, 1, points, Transform::default());
+    add_fixed_pass(&mut app, 2, table_and_block(), Transform::default());
+    app.passes[0].meta.raw_recording = Some("pass-1/raw.bin".to_string());
+    let staging = dir.join("work/captures/1-1");
+    std::fs::create_dir_all(staging.join("pass-1")).unwrap();
+    std::fs::write(staging.join("pass-1/raw.bin"), b"the only recording").unwrap();
+    app.project.staging = Some(staging.clone());
+    let target = dir.join("Part");
+    std::fs::create_dir_all(target.join("pass-2")).unwrap();
+    // Once the record is written, take every search permission on pass-2 away: the swap fails
+    // when it reaches pass-2's files, and the put-back cannot look at their places either, so
+    // the record is kept — exactly the state finding A is about. Pass-1 (the recording) stays
+    // writable throughout, so the removal finding A is about can really happen on the unfixed
+    // code. (Before the record the places are read, so the hold must come after it; the
+    // re-verification read of the large staged surface.ply keeps the window wide.)
+    let watcher = {
+        let target = target.clone();
+        std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+            loop {
+                let record = std::fs::read_dir(&target)
+                    .ok()
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .map(|e| e.path())
+                    .find(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with(".scancraft-save-")))
+                    .map(|d| d.join("commit.json"));
+                if record.is_some_and(|p| p.exists()) {
+                    let mut perms = std::fs::metadata(target.join("pass-2")).unwrap().permissions();
+                    perms.set_mode(0o000);
+                    std::fs::set_permissions(target.join("pass-2"), perms).unwrap();
+                    return true;
+                }
+                if std::time::Instant::now() > deadline {
+                    return false;
+                }
+                std::thread::yield_now();
+            }
+        })
+    };
+    app.save_project(target.clone());
+    finish_job(&mut app);
+    assert!(watcher.join().unwrap(), "the save never wrote its record: {}", app.status);
+    assert!(app.status.contains("Could not save"), "the hold must fail the save: {}", app.status);
+    assert!(
+        app.status.contains("the record of this save is kept"),
+        "the swap and the put-back both fail, so the record is kept: {}",
+        app.status
+    );
+    assert!(scancraft_io::fsutil::save_record_may_exist(&target), "the record is still there");
+    // The way back is open again.
+    let mut perms = std::fs::metadata(target.join("pass-2")).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(target.join("pass-2"), perms).unwrap();
+    // Finding A: the staged recording stays — the swap a later open finishes names it. (On the
+    // unfixed code the failed save removed it again, and the open that finished the swap
+    // published a project pointing at a file that no longer existed.)
+    assert_eq!(
+        std::fs::read(target.join("pass-1/raw.bin")).ok().as_deref(),
+        Some(b"the only recording".as_slice()),
+        "the kept record's raw recording was removed: {}",
+        app.status
+    );
+    assert_eq!(
+        std::fs::read(staging.join("pass-1/raw.bin")).ok().as_deref(),
+        Some(b"the only recording".as_slice()),
+        "the staging original stays"
+    );
+    app.project.staging = None; // nothing may remove the staging folder behind the test's back
+    release(&mut app);
+    let mut opened = open_like_app(&target);
+    assert!(!opened.status.contains("Could not open"), "{}", opened.status);
+    assert_eq!(opened.passes.len(), 2, "the finished project is read: {}", opened.status);
+    assert_eq!(opened.passes[0].meta.raw_recording.as_deref(), Some("pass-1/raw.bin"));
+    assert_eq!(
+        std::fs::read(target.join("pass-1/raw.bin")).ok().as_deref(),
+        Some(b"the only recording".as_slice()),
+        "the finished project's raw recording is gone: {}",
+        opened.status
+    );
+    assert!(!scancraft_io::fsutil::save_record_may_exist(&target), "the finished save's folder is gone");
+    assert!(
+        !std::fs::read_dir(&target).unwrap().flatten().any(|e| e.file_name().to_string_lossy().starts_with("unfinished-save-")),
+        "the swap was finished, not set aside: {}",
+        opened.status
+    );
+    opened.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}

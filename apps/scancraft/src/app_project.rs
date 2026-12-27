@@ -806,6 +806,20 @@ fn recover_save(dir: &std::path::Path) -> Result<Option<String>, String> {
     Ok(message)
 }
 
+/// Finding A (run 5): on a failed write, what this attempt staged into the project stays when a
+/// save record is still there — a later open or save finishes that swap, and the finished
+/// project names those files. Only when no record survives are they removed again (finding 6: a
+/// failed save leaves nothing of its own behind). A save settles older records first, so a
+/// record found now is this save's own.
+fn remove_staged_unless_record_kept(staged: &RawStaged, copied: &[PathBuf], root: &std::path::Path) {
+    if scancraft_io::fsutil::save_record_may_exist(root) {
+        log::info!("a save record is still in {}: what the failed save staged stays for the swap it may finish", root.display());
+        return;
+    }
+    staged.remove_created();
+    workdir::remove_copies(copied);
+}
+
 /// Content of every project-owned file a read-only open can read, before and after that read.
 /// Raw stream recordings are not read by `load_readable` (and can be gigabytes), and save folders
 /// and set-aside ones are not project files (own_save_path excludes them); everything else is
@@ -2708,9 +2722,10 @@ impl ScanCraftApp {
                         let write_note = match input.write(name.clone(), &dir, None, &staged_raw.renames) {
                             Ok(n) => join_notice(recovery, n),
                             Err(e) => {
-                                // Finding 6: a failed save leaves none of this attempt's
-                                // recordings behind; the originals stay in staging.
-                                staged_raw.remove_created();
+                                // Findings 6 and A: a failed save leaves none of this attempt's
+                                // recordings behind — unless its record is kept, whose swap a
+                                // later open may finish (the originals stay in staging either way).
+                                remove_staged_unless_record_kept(&staged_raw, &[], &dir);
                                 return Err(e);
                             }
                         };
@@ -2759,9 +2774,10 @@ impl ScanCraftApp {
                         let write_note = match input.write(name.clone(), work.dir(), old_dir.as_deref(), &staged_raw.renames) {
                             Ok(n) => n,
                             Err(e) => {
-                                // Finding 6: a failed save leaves none of this attempt's
-                                // recordings behind; the originals stay in staging.
-                                staged_raw.remove_created();
+                                // Findings 6 and A: a failed save leaves none of this attempt's
+                                // recordings behind — unless its record is kept, whose swap a
+                                // later open may finish (the originals stay in staging either way).
+                                remove_staged_unless_record_kept(&staged_raw, &[], work.dir());
                                 return Err(e);
                             }
                         };
@@ -2952,11 +2968,11 @@ impl ScanCraftApp {
                 let write_note = match input.write(name.clone(), &target, old_dir.as_deref(), &staged_raw.renames) {
                     Ok(n) => join_notice(recovery, n),
                     Err(e) => {
-                        // Finding 6: a failed save leaves nothing of this attempt behind (the
+                        // Findings 6 and A: a failed save leaves nothing of this attempt behind —
+                        // unless its record is kept, whose swap a later open may finish (the
                         // originals stay in staging; the live capture record is put back by
                         // SaveInput::write).
-                        staged_raw.remove_created();
-                        workdir::remove_copies(&copied);
+                        remove_staged_unless_record_kept(&staged_raw, &copied, &target);
                         return Err(e);
                     }
                 };
