@@ -2512,9 +2512,10 @@ impl ScanCraftApp {
     }
 
     /// The target a direct save of a named, never-saved project writes: the default folder under
-    /// the project's name, in the preferences' last form.
+    /// the project's name, in the default form set in Settings, else the last save's form.
     pub(crate) fn default_save_target(&self) -> PathBuf {
-        crate::storage::save_target(&self.default_save_folder().display().to_string(), &self.project.name, self.prefs.last_save_bundle.unwrap_or(false))
+        let form = self.prefs.default_project_bundle.or(self.prefs.last_save_bundle).unwrap_or(false);
+        crate::storage::save_target(&self.default_save_folder().display().to_string(), &self.project.name, form)
     }
 
     /// The app bar's Save button: a project with a place saves there at once, a named project
@@ -2547,9 +2548,25 @@ impl ScanCraftApp {
             None => {
                 self.settings.save_folder = self.default_save_folder().display().to_string();
                 self.settings.save_name = self.project.name.clone();
-                self.settings.save_bundle = self.prefs.last_save_bundle.unwrap_or(false);
+                self.settings.save_bundle = self.prefs.default_project_bundle.or(self.prefs.last_save_bundle).unwrap_or(false);
             }
         }
+    }
+
+    /// The folder and form of a save from the card become the last-choice default for the next
+    /// new project — unless a default is set in Settings, which a single save never overwrites
+    /// (while none is set, the last choice is kept as before).
+    pub(crate) fn note_card_save_saved(&mut self, path: &std::path::Path) {
+        if !std::mem::take(&mut self.save_from_card) {
+            return;
+        }
+        if self.prefs.default_project_folder.is_none() {
+            self.prefs.last_save_folder = path.parent().map(std::path::Path::to_path_buf);
+        }
+        if self.prefs.default_project_bundle.is_none() {
+            self.prefs.last_save_bundle = Some(scancraft_io::project::has_extension(path, scancraft_io::project::BUNDLE_EXTENSION));
+        }
+        self.save_prefs();
     }
 
     /// Fills the Save card's three fields from a place (a project folder or a bundle file): its

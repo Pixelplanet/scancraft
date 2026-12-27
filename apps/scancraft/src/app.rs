@@ -214,7 +214,6 @@ pub struct Settings {
     /// format once a mesh exists, the project's name) no longer apply.
     pub export_format_chosen: bool,
     pub export_path_chosen: bool,
-    pub ip: String,
     /// The Save card's three values for the active tab (swapped with the parked tabs, see
     /// `app_tabs.rs`): the folder to save in (also the Open dialog's start folder), the name
     /// under which the project folder or bundle file is created inside it, and the form
@@ -274,7 +273,6 @@ impl Default for Settings {
             export_format: ExportFormat::PlyCloud,
             export_format_chosen: false,
             export_path_chosen: false,
-            ip: String::new(),
             save_folder: crate::storage::documents_dir().display().to_string(),
             save_name: String::new(),
             save_bundle: false,
@@ -883,10 +881,20 @@ pub struct ScanCraftApp {
     /// Projects to open (picked in the Open dialog, handed over by a second start, or recovered)
     /// while the app was busy: opened one after another once it is free.
     pending_open: std::collections::VecDeque<crate::storage::OpenRequest>,
-    /// Project-file preferences (working-folder root, bundle contents) and where they are kept
-    /// (`None`: not kept, as in tests).
+    /// Project-file preferences (working-folder root, bundle contents, the Settings window's
+    /// values) and where they are kept (`None`: not kept, as in tests).
     pub prefs: crate::storage::Prefs,
     pub prefs_path: Option<std::path::PathBuf>,
+    /// The preferences as last loaded from disk or written: the baseline the merging save
+    /// compares against, so a second running instance never loses this one's change.
+    pub prefs_baseline: crate::storage::Prefs,
+    /// One message about the settings file at start (a damaged file set aside); shown once.
+    pub prefs_note: Option<String>,
+    /// The marker map library folder when none is set in the preferences (captured once at
+    /// construction, so tests and the window see a stable value).
+    pub default_marker_map_dir: std::path::PathBuf,
+    /// The Settings window's state (`app_settings.rs`, drawn by `ui_settings.rs`).
+    pub settings_window: crate::app_settings::SettingsWindowState,
     /// Working folders a crash left behind, waiting for the Open / Discard / Later question.
     pub recovery: Option<Vec<scancraft_io::workdir::Leftover>>,
     /// For an entry of `recovery` (by its folder): the other working folders of the same bundle,
@@ -1251,6 +1259,8 @@ impl ScanCraftApp {
         let ai_engine = Arc::new(crate::ai_pack::SharedAiEngine::default());
         let ai_status = crate::ai_pack::inspect_pack(Some(&ai_engine));
         let live_ai = Arc::new(crate::worker::LiveAiState::new(Arc::clone(&ai_engine)));
+        // Captured once: the library folder when none is set, stable for the window and tests.
+        let default_marker_map_dir = marker_map_ops::default_dir();
         let mut app = ScanCraftApp {
             rt,
             registry,
@@ -1344,6 +1354,10 @@ impl ScanCraftApp {
             // The settings a new app starts with, before `main` loads the user's (`prefs_path`).
             prefs: Default::default(),
             prefs_path: None,
+            prefs_baseline: Default::default(),
+            prefs_note: None,
+            default_marker_map_dir: default_marker_map_dir.clone(),
+            settings_window: Default::default(),
             recovery: None,
             recovery_more: Default::default(),
             recovery_bundles: Default::default(),
@@ -1440,7 +1454,7 @@ impl ScanCraftApp {
             last_capture: None,
             hidden_for_capture: None,
             capture_markers: Vec::new(),
-            marker_maps: marker_map_ops::MarkerMaps::open(marker_map_ops::default_dir()),
+            marker_maps: marker_map_ops::MarkerMaps::open(default_marker_map_dir.clone()),
             marker_use: Default::default(),
             highlight: None,
             relocated_at: None,
@@ -1486,8 +1500,9 @@ impl ScanCraftApp {
             StartConnection::Mock => app.connect_mock(),
             StartConnection::Replay(recording, camparam) => app.connect_replay(recording, camparam),
             StartConnection::Ip(ip) => {
-                app.settings.ip = ip;
-                app.connect_ip();
+                // The address is kept (Settings > Scanning); `main` connects once the user's
+                // settings are loaded, so a stored address does not come back over this one.
+                app.prefs.scanner_ip = ip;
             }
         }
         app
@@ -1593,11 +1608,17 @@ impl ScanCraftApp {
         self.session_note = None;
     }
 
-    /// Keeps the project-file preferences for the next start.
+    /// Keeps the project-file preferences for the next start. The save merges with what is on
+    /// disk (a second running instance never loses this one's change, and neither does this one
+    /// lose the other's); a damaged file on disk is set aside first, not overwritten.
     pub fn save_prefs(&mut self) {
         let Some(path) = self.prefs_path.clone() else { return };
-        if let Err(e) = self.prefs.save(&path) {
-            self.say(Tone::Error, format!("Could not keep the settings in {}: {e}", path.display()));
+        match self.prefs.save_merging(&mut self.prefs_baseline, &path) {
+            Ok(Some(aside)) => {
+                self.say(Tone::Warning, format!("The settings file on disk could not be read; it was set aside as {}", aside.display()));
+            }
+            Ok(None) => {}
+            Err(e) => self.say(Tone::Error, format!("Could not keep the settings in {}: {e}", path.display())),
         }
     }
 
@@ -1930,7 +1951,7 @@ impl ScanCraftApp {
     }
 
     pub fn ip_valid(&self) -> bool {
-        self.settings.ip.trim().parse::<std::net::Ipv4Addr>().is_ok()
+        self.prefs.scanner_ip.trim().parse::<std::net::Ipv4Addr>().is_ok()
     }
 
     pub fn connect_ip(&mut self) {
@@ -1938,9 +1959,23 @@ impl ScanCraftApp {
             self.say(Tone::Error, "Enter an IPv4 address, for example 192.168.1.20");
             return;
         }
-        let ip = self.settings.ip.trim().to_string();
+        let ip = self.prefs.scanner_ip.trim().to_string();
         let transport = DeviceTransport::WiFi { ip: ip.clone(), control_port: 80, data_port: 8871, imu_port: 9999 };
         self.connect_transport("revopoint".into(), transport, ip);
+    }
+
+    /// `--connect <ip>` at start: a valid address is kept as the one used first (stored) and the
+    /// connection starts now that the stored settings are loaded. An address that is not a valid
+    /// IPv4 address is NOT kept: the stored address stays as it was, and the reason is said.
+    pub fn connect_ip_arg(&mut self, ip: &str) {
+        let ip = ip.trim().to_string();
+        if ip.parse::<std::net::Ipv4Addr>().is_err() {
+            self.say(Tone::Error, "Enter an IPv4 address, for example 192.168.1.20");
+            return;
+        }
+        self.prefs.scanner_ip = ip;
+        self.connect_ip();
+        self.save_prefs();
     }
 
     pub fn disconnect(&mut self) {
@@ -4668,6 +4703,11 @@ impl ScanCraftApp {
             }
         }
         self.end_hand();
+        // A format chosen for one export ends with its card: the next Export view (the dock, the
+        // next card) follows the default format again instead of keeping the last choice.
+        if matches!(self.tool, Some(Tool::Export(_))) {
+            self.settings.export_format_chosen = false;
+        }
         self.tool = None;
         self.picking = None;
         self.object_picking = None;
@@ -4698,9 +4738,12 @@ impl ScanCraftApp {
         format!("{}{}.{}", if stem.is_empty() { "scan" } else { stem }, if format.needs_mesh() { "" } else { " points" }, format.extension())
     }
 
-    /// Where a relative export file name goes: the saved project's folder (next to a bundle),
-    /// else `Documents/ScanCraft`.
+    /// Where a relative export file name goes: the default folder set in Settings, else the saved
+    /// project's folder (next to a bundle), else `Documents/ScanCraft`.
     pub fn export_dir(&self) -> std::path::PathBuf {
+        if let Some(dir) = self.prefs.export_folder.clone().filter(|p| !p.as_os_str().is_empty()) {
+            return dir;
+        }
         match &self.project.path {
             Some(p) if p.is_dir() => p.clone(),
             Some(p) => p.parent().map(std::path::Path::to_path_buf).unwrap_or_else(crate::storage::documents_dir),
@@ -4715,20 +4758,31 @@ impl ScanCraftApp {
         if path.is_absolute() { path.to_path_buf() } else { self.export_dir().join(path) }
     }
 
-    /// Defaults of the Export card while the user has not chosen: once a mesh exists the format
-    /// is a mesh format (STL, for printing), and the file is named after the project.
+    /// Defaults of the Export card while the user has not chosen: the default format set in
+    /// Settings when there is one (a single export never replaces it), else once a mesh exists
+    /// the format is a mesh format (STL, for printing), and the file is named after the project.
     pub fn refresh_export_defaults(&mut self) {
-        if !self.settings.export_format_chosen && !self.settings.export_format.needs_mesh() && self.mesh.is_some() {
-            self.set_export_format(ExportFormat::StlMesh);
-            if self.tool.is_some_and(|t| matches!(t, Tool::Export(_))) {
-                self.tool = Some(Tool::Export(ExportFormat::StlMesh));
+        let stored = if self.settings.export_format_chosen { None } else { self.export_format_default() };
+        if let Some(format) = stored {
+            if self.settings.export_format != format {
+                self.set_export_format(format);
+                if self.tool.is_some_and(|t| matches!(t, Tool::Export(_))) {
+                    self.tool = Some(Tool::Export(format));
+                }
             }
-        }
-        if !self.settings.export_format_chosen && self.settings.export_format.needs_mesh() && self.mesh.is_none() {
-            // The automatic switch to a mesh format is undone when the mesh is gone.
-            self.set_export_format(ExportFormat::PlyCloud);
-            if self.tool.is_some_and(|t| matches!(t, Tool::Export(_))) {
-                self.tool = Some(Tool::Export(ExportFormat::PlyCloud));
+        } else {
+            if !self.settings.export_format_chosen && !self.settings.export_format.needs_mesh() && self.mesh.is_some() {
+                self.set_export_format(ExportFormat::StlMesh);
+                if self.tool.is_some_and(|t| matches!(t, Tool::Export(_))) {
+                    self.tool = Some(Tool::Export(ExportFormat::StlMesh));
+                }
+            }
+            if !self.settings.export_format_chosen && self.settings.export_format.needs_mesh() && self.mesh.is_none() {
+                // The automatic switch to a mesh format is undone when the mesh is gone.
+                self.set_export_format(ExportFormat::PlyCloud);
+                if self.tool.is_some_and(|t| matches!(t, Tool::Export(_))) {
+                    self.tool = Some(Tool::Export(ExportFormat::PlyCloud));
+                }
             }
         }
         if !self.settings.export_path_chosen {
@@ -5974,8 +6028,13 @@ impl ScanCraftApp {
         let hint = match purpose {
             P::ImportScans => self.settings.import_path.clone(),
             P::AddProjects | P::AddProjectFolders => self.settings.add_project_path.clone(),
-            P::OpenProject | P::OpenProjectFolder | P::SaveFolder => self.settings.save_folder.clone(),
+            P::OpenProject | P::OpenProjectFolder => self.open_dialog_folder(),
+            P::SaveFolder => self.settings.save_folder.clone(),
             P::WorkRoot => self.prefs.work_root().display().to_string(),
+            P::SettingsUnpackFolder => self.folder_effective(crate::app_settings::FolderSetting::UnpackFolder).display().to_string(),
+            P::SettingsProjectFolder => self.folder_effective(crate::app_settings::FolderSetting::ProjectFolder).display().to_string(),
+            P::SettingsMarkerMapFolder => self.folder_effective(crate::app_settings::FolderSetting::MarkerMapFolder).display().to_string(),
+            P::SettingsExportFolder => self.folder_effective(crate::app_settings::FolderSetting::ExportFolder).display().to_string(),
             P::AiPackFolder => crate::ai_pack::effective_models_dir().parent().map(|d| d.display().to_string()).unwrap_or_default(),
             // Revo Scan keeps its projects (each with a marker_framework.mkf) under %APPDATA%.
             P::ImportMarkers => std::env::var_os("APPDATA")
@@ -6026,6 +6085,10 @@ impl ScanCraftApp {
                 }
             }
             P::SaveFolder => self.settings.save_folder = first.display().to_string(),
+            P::SettingsProjectFolder => self.apply_folder_path(crate::app_settings::FolderSetting::ProjectFolder, &first.display().to_string()),
+            P::SettingsUnpackFolder => self.apply_folder_path(crate::app_settings::FolderSetting::UnpackFolder, &first.display().to_string()),
+            P::SettingsMarkerMapFolder => self.apply_folder_path(crate::app_settings::FolderSetting::MarkerMapFolder, &first.display().to_string()),
+            P::SettingsExportFolder => self.apply_folder_path(crate::app_settings::FolderSetting::ExportFolder, &first.display().to_string()),
             P::WorkRoot => {
                 // Open bundles keep their working folders under the old root, which crash
                 // recovery goes on checking.
@@ -6227,13 +6290,10 @@ impl ScanCraftApp {
                     // follow the place saved to.
                     self.project.named = true;
                     self.set_save_fields_from(&path);
-                    // The folder and the form of a save from the card become the default for the
-                    // next new project.
-                    if std::mem::take(&mut self.save_from_card) {
-                        self.prefs.last_save_folder = path.parent().map(std::path::Path::to_path_buf);
-                        self.prefs.last_save_bundle = Some(scancraft_io::project::has_extension(&path, scancraft_io::project::BUNDLE_EXTENSION));
-                        self.save_prefs();
-                    }
+                    // The folder and the form of a save from the card become the last-choice
+                    // default for the next new project, unless a default is set in Settings
+                    // (which a single save never overwrites).
+                    self.note_card_save_saved(&path);
                     // Notes typed and changes made while the save ran are not in the file.
                     // (Nor the last frames of a capture that was still being finished: those are
                     // taken first, if they are in by now.)

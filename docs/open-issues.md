@@ -1735,26 +1735,47 @@ never copy or translate their code. The owner sees the most gain in item 1.
   Read in `finish_capture`, not seen ([live-speed](reports/2026-12-22-live-speed.md), Review).
 - **Live speed on the scanner:** only recordings were used so far.
 
-### 4.17 A full Settings window (user, 2026-12-25) — planned, not started
+### 4.17 A full Settings window (user, 2026-12-25) — DONE 2026-12-27
 
-The user wants one place for the app's settings, first of all the **default folder for projects**. Until then the save
-card keeps the folder and form of the last save as the default (`2026-12-25-save-dialog`).
+One Settings window (gear button in the app bar, its menu "Settings…", Ctrl+comma): sections on
+the left (Projects, Scanning, Export, AI models), the settings on the right in a scroll area,
+Close button and Esc. Ten settings, each with a what-it-is-for line and a Reset shown only while
+it differs from its default; changes apply and store at once. Report:
+`docs/reports/2026-12-27-settings-window.md`.
 
-What is there today has no common place, and part of it is forgotten when the app closes:
-
-| Setting | Today |
-|---|---|
-| Default project folder, project folder or bundle | save card, last choice kept |
-| What a bundle holds, folder where bundles are unpacked, record raw streams | save card, kept (`settings.json`, `storage.rs::Prefs`) |
-| Show marker candidates | Display options, kept |
-| Export folder and format, scanner IP address | their cards, forgotten |
-| Marker map library | fixed folder, cannot be chosen |
-| AI models: install, remove, variant, folder | AI Models card |
-
-Rules for the design: a card may still offer a setting where it is used, but it is the same value as in Settings; a
-default set in Settings is not overwritten by a single save elsewhere (the save card's "last choice" then goes away);
-each setting says what it is for and can be set back to its default; switches for tests (`SCANCRAFT_*` variables) stay
-out.
+- Projects: default project folder, default form (folder/bundle), what a bundle holds, unpack
+  folder, record raw streams. Scanning: scanner IP (the same value as the Connect card), show
+  marker candidates (the same switch as Display options), marker map library folder. Export:
+  default folder and format. AI models: status/size/variant/folder rows plus buttons that open
+  the existing AI Models card (install/remove/variant/folder are not duplicated).
+- One value, one place: the cards read and write the same `Prefs` fields. A default set in
+  Settings is never overwritten by a single save or export (`note_card_save_saved` skips the
+  last-choice marks while a default is set; the Save card starts at the default folder and form
+  every time it opens; while none is set the last choice is kept as before).
+- Folder changes never move or delete files; a missing folder is offered to be created, an
+  unwritable one is refused with the reason; the unpack folder applies to the next bundle
+  opened; a changed marker map folder shows its maps at once.
+- `settings.json`: unknown fields kept, a damaged file set aside with one message, written
+  through a temporary file, and a JSON-level three-way merge so two instances never lose each
+  other's change (a reset key is removed from the disk file unless another instance changed it
+  meanwhile). Old files load unchanged.
+- While a scan or job runs, the settings that would disturb it are disabled with the reason
+  (record raw during a capture, unpack folder during a job, marker map folder during a map
+  capture).
+- Script steps for screenshots: `settings[:section]`, `settingsclose`, `setting:<key>:<value>`,
+  `settingreset:<key>`.
+- Review 2026-12-27 (nine findings, all held and fixed in `f7c99246`..`81e045e0`; report section
+  "After the review"): the default export format applies at start, after a change and when a card
+  closes; Reset respects the running-state block (button disabled with the reason); a save never
+  drops settings (no file or a damaged one writes the whole settings and says so, an unreadable
+  one refuses); two instances keep both changes (field-level merge, working-folder roots
+  reconciled into the past roots); choosing the folder already shown stores it as the setting;
+  Choose… for the unpack folder goes through the same checks as typing; folder fields commit only
+  on Enter or a real edit (Esc and window close discard); `--connect` keeps only a valid IP; the
+  Open dialog starts at the default folder after a start.
+- Open: not clicked through in a real window on the owner's PC yet (layout verified by
+  measured-rect tests at 1280x720 and 1920x1080); a reset that meets a newer value another
+  instance wrote meanwhile keeps that newer value.
 
 ### 4.18 Found by the rehearsals of the 2026-12-26 test build (2026-12-25) — partly fixed 2026-12-26
 

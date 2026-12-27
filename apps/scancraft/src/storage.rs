@@ -10,9 +10,10 @@
 //! another computer has open can also be opened read-only: the tab is then a copy with no place
 //! on disk ([`Store::ReadOnly`]).
 //!
-//! The preferences (working-folder root, what a bundle holds) are kept in
-//! `<local app data>/ScanCraft/settings.json`. The app has no Settings window yet: they are edited
-//! in the Save Project card when saving as a bundle.
+//! The preferences (working-folder root, what a bundle holds, the defaults the Settings window
+//! offers) are kept in `<local app data>/ScanCraft/settings.json`. Every setting has one stored
+//! value here; the cards that offer the same setting read and write this same value, except the
+//! defaults: a single save or export elsewhere never overwrites a default set in Settings.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -444,6 +445,32 @@ pub struct Prefs {
     /// are noise. Only the drawing depends on it (counts, legend, capture files do not).
     #[serde(default)]
     pub show_marker_candidates: bool,
+    /// The default folder new projects are proposed in (Settings, Projects); `None`: the last
+    /// save's folder while its drive is there, else `Documents/ScanCraft`
+    /// ([`Prefs::default_save_folder`]). A save from the card never replaces it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_project_folder: Option<PathBuf>,
+    /// The default form a new project is saved in (`true`: a bundle file); `None`: the form of
+    /// the last save from the card.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_project_bundle: Option<bool>,
+    /// The scanner address the Connect card and the Settings window offer first. Empty: none
+    /// typed yet. One value: both read and write this field.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub scanner_ip: String,
+    /// The marker map library folder (Settings, Scanning); `None`: the default folder
+    /// (`crate::app_marker_maps::default_dir`). Changing it never moves or deletes maps.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub marker_map_dir: Option<PathBuf>,
+    /// The folder a relative export file name goes into (Settings, Export); `None`: the saved
+    /// project's folder, else `Documents/ScanCraft`. One export elsewhere never replaces it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub export_folder: Option<PathBuf>,
+    /// The default export format (Settings, Export) as its stable name (`ply_cloud`, `ply_mesh`,
+    /// `obj_mesh`, `stl_mesh`); `None` or an unknown name: automatic (a mesh format once a mesh
+    /// exists). A format chosen for one export never replaces it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub export_format: Option<String>,
     /// Settings of later versions, kept as they are.
     #[serde(flatten)]
     pub other: serde_json::Map<String, serde_json::Value>,
@@ -459,6 +486,12 @@ impl Default for Prefs {
             last_save_folder: None,
             last_save_bundle: None,
             show_marker_candidates: false,
+            default_project_folder: None,
+            default_project_bundle: None,
+            scanner_ip: String::new(),
+            marker_map_dir: None,
+            export_folder: None,
+            export_format: None,
             other: Default::default(),
         }
     }
@@ -470,23 +503,128 @@ impl Prefs {
         scancraft_io::fsutil::local_data_dir().join("ScanCraft").join("settings.json")
     }
 
-    /// The preferences in `path`; the defaults when it does not exist or cannot be read.
+    /// The preferences in `path`; the defaults when it does not exist or cannot be read. A
+    /// damaged file is set aside (renamed, not overwritten); [`Prefs::load_full`] reports it.
+    /// Only the tests read settings without the report; the app always uses [`Prefs::load_full`].
+    #[cfg(test)]
     pub fn load(path: &Path) -> Prefs {
+        Self::load_full(path).0
+    }
+
+    /// [`Prefs::load`] with what happened to the file.
+    pub fn load_full(path: &Path) -> (Prefs, LoadReport) {
         match std::fs::read(path) {
-            Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|e| {
-                log::warn!("{} cannot be read ({e}); using the default settings", path.display());
-                Prefs::default()
-            }),
-            Err(_) => Prefs::default(),
+            Ok(bytes) => match serde_json::from_slice(&bytes) {
+                Ok(prefs) => (prefs, LoadReport::Read),
+                Err(e) => {
+                    log::warn!("{} cannot be read ({e}); set aside, using the default settings", path.display());
+                    let aside = set_aside(path);
+                    (Prefs::default(), LoadReport::SetAside(aside))
+                }
+            },
+            Err(_) => (Prefs::default(), LoadReport::Missing),
         }
     }
 
-    pub fn save(&self, path: &Path) -> Result<(), String> {
-        let json = serde_json::to_vec_pretty(self).map_err(|e| e.to_string())?;
+    /// Writes the settings to `path` through a temporary file, merged with what is on disk so
+    /// that a second running instance never loses the other's change: the merge starts from the
+    /// disk's file, and every field whose value here differs from `baseline` (the value as last
+    /// loaded or written by this instance) is taken from here; fields this instance did not
+    /// change keep the disk's newer value, and fields of a later version on disk are kept whole.
+    /// An object value changed on both sides (what a bundle holds) is merged field by field, and
+    /// a working-folder root the disk had is remembered in the past roots when this save moves
+    /// the root elsewhere ([`reconcile_work_roots`]).
+    ///
+    /// A file that cannot be read is never overwritten silently and never costs a setting: a
+    /// damaged one (also valid JSON with a field of the wrong type) is set aside first and this
+    /// instance's WHOLE settings are written (a merge from an empty file would drop every value
+    /// this instance did not just change); an unreadable one (an I/O error) refuses the save;
+    /// with no file at all, this instance's whole settings are written. On success `self` and
+    /// `baseline` hold the merged values; the returned path is the file a damaged disk file was
+    /// set aside as (`None`: nothing was set aside).
+    pub fn save_merging(&mut self, baseline: &mut Prefs, path: &Path) -> Result<Option<PathBuf>, String> {
+        let our_json = serde_json::to_value(&*self).map_err(|e| e.to_string())?;
+        let base_json = serde_json::to_value(&*baseline).map_err(|e| e.to_string())?;
+        /// What the disk holds at the settings path.
+        enum Disk {
+            /// No file there.
+            Missing,
+            /// A readable settings file: its JSON and its parsed values.
+            Read(serde_json::Value, Prefs),
+            /// A file that cannot be read as settings, set aside to this path (`None`: the
+            /// rename failed and the file is still there).
+            Damaged(Option<PathBuf>),
+        }
+        let disk = match std::fs::read(path) {
+            Ok(bytes) => match serde_json::from_slice::<serde_json::Value>(&bytes) {
+                Ok(v @ serde_json::Value::Object(_)) => match serde_json::from_value::<Prefs>(v.clone()) {
+                    Ok(prefs) => Disk::Read(v, prefs),
+                    Err(e) => {
+                        // Valid JSON that is not settings this version reads (a field of the
+                        // wrong type): as damaged — set aside, not overwritten silently.
+                        log::warn!("{} holds no settings this version reads ({e}); set aside", path.display());
+                        Disk::Damaged(set_aside(path))
+                    }
+                },
+                Ok(_) | Err(_) => {
+                    log::warn!("{} on disk cannot be read; set aside", path.display());
+                    Disk::Damaged(set_aside(path))
+                }
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Disk::Missing,
+            Err(e) => return Err(format!("{} cannot be read: {e}; the settings are not saved", path.display())),
+        };
+        let (merged_json, disk_prefs, set_aside_path) = match disk {
+            // No readable disk values to merge with: write this instance's whole settings, so
+            // nothing it holds is dropped.
+            Disk::Missing => (our_json.clone(), None, None),
+            Disk::Damaged(aside) => {
+                let Some(aside) = aside else {
+                    return Err(format!(
+                        "{} cannot be read and could not be set aside: move the damaged file away, then save again",
+                        path.display()
+                    ));
+                };
+                log::warn!("{} set aside as {}", path.display(), aside.display());
+                (our_json.clone(), None, Some(aside))
+            }
+            Disk::Read(v, prefs) => {
+                let mut into = v;
+                if let (serde_json::Value::Object(ours), serde_json::Value::Object(base), serde_json::Value::Object(into)) = (&our_json, &base_json, &mut into) {
+                    merge_object(base, ours, into);
+                }
+                (into, Some(prefs), None)
+            }
+        };
+        let merged_items = merged_json.get("bundle_contents").cloned();
+        let mut merged = match serde_json::from_value::<Prefs>(merged_json) {
+            Ok(prefs) => prefs,
+            Err(e) => {
+                // Both sides were readable settings, so this cannot happen; if it ever does,
+                // this instance's own values go out whole rather than a file that does not read back.
+                log::warn!("the merged settings do not read back ({e}); writing this instance's values");
+                self.clone()
+            }
+        };
+        if let Some(disk_prefs) = &disk_prefs {
+            reconcile_work_roots(&mut merged, self, baseline, disk_prefs);
+        }
+        let mut out = serde_json::to_value(&merged).map_err(|e| e.to_string())?;
+        // What a bundle holds may have items this version does not know: kept as on the disk
+        // (unknown settings at the top level are kept by `Prefs` itself).
+        if let (Some(serde_json::Value::Object(known)), Some(serde_json::Value::Object(all))) = (out.get_mut("bundle_contents"), merged_items) {
+            for (item, on) in all {
+                known.entry(item).or_insert(on);
+            }
+        }
+        let json = serde_json::to_vec_pretty(&out).map_err(|e| e.to_string())?;
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
         }
-        scancraft_io::fsutil::atomic_write(path, &json).map_err(|e| e.to_string())
+        scancraft_io::fsutil::atomic_write(path, &json).map_err(|e| e.to_string())?;
+        *self = merged.clone();
+        *baseline = merged;
+        Ok(set_aside_path)
     }
 
     /// The working-folder root in use.
@@ -494,12 +632,13 @@ impl Prefs {
         self.work_root.clone().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(workdir::default_root)
     }
 
-    /// The folder a new project is proposed in: the last save's folder while its drive is there,
-    /// else `Documents/ScanCraft`.
+    /// The folder a new project is proposed in: the default set in Settings while its drive is
+    /// there, else the last save's folder while its drive is there, else `Documents/ScanCraft`.
     pub fn default_save_folder(&self) -> PathBuf {
-        self.last_save_folder
+        self.default_project_folder
             .clone()
             .filter(|p| !p.as_os_str().is_empty() && !drive_missing(p))
+            .or_else(|| self.last_save_folder.clone().filter(|p| !p.as_os_str().is_empty() && !drive_missing(p)))
             .unwrap_or_else(documents_dir)
     }
 
@@ -514,6 +653,19 @@ impl Prefs {
         self.work_root = Some(root);
     }
 
+    /// Back to the default working-folder root (`None`): the one in use so far is remembered like
+    /// [`Prefs::set_work_root`] remembers it, so open bundles keep their working folders and
+    /// crash recovery goes on checking it.
+    pub fn reset_work_root(&mut self) {
+        let old = self.work_root();
+        let default = workdir::default_root();
+        if !same_path(&old, &default) && !self.past_work_roots.iter().any(|p| same_path(p, &old)) {
+            self.past_work_roots.push(old);
+        }
+        self.past_work_roots.retain(|p| !same_path(p, &default));
+        self.work_root = None;
+    }
+
     /// Every root that may hold working folders: the one in use first, then the earlier ones.
     pub fn work_roots(&self) -> Vec<PathBuf> {
         let mut roots = vec![self.work_root()];
@@ -524,6 +676,113 @@ impl Prefs {
         }
         roots
     }
+}
+
+/// The three-way merge of one JSON object level: `into` starts as the disk's file; every key
+/// whose value in `ours` differs from `base` (this instance changed it) is written from `ours`;
+/// keys this instance did not change keep the disk's newer value; a key only `base` has (reset
+/// to its default, hence not written) is removed unless the disk changed it meanwhile. An object
+/// value changed on BOTH sides is merged key by key (recursively), so two instances editing
+/// different fields of one setting — the items of what a bundle holds — keep both changes.
+fn merge_object(base: &serde_json::Map<String, serde_json::Value>, ours: &serde_json::Map<String, serde_json::Value>, into: &mut serde_json::Map<String, serde_json::Value>) {
+    for (k, v) in ours {
+        if base.get(k) == Some(v) {
+            continue;
+        }
+        let both_changed_object = match (base.get(k), into.get(k)) {
+            (Some(b), Some(d)) => b != d && b.is_object() && v.is_object() && d.is_object(),
+            _ => false,
+        };
+        if both_changed_object {
+            merge_object(base.get(k).and_then(|b| b.as_object()).expect("checked"), v.as_object().expect("checked"), into.get_mut(k).and_then(|d| d.as_object_mut()).expect("checked"));
+        } else {
+            into.insert(k.clone(), v.clone());
+        }
+    }
+    for k in base.keys() {
+        if !ours.contains_key(k) && into.get(k) == base.get(k) {
+            into.remove(k);
+        }
+    }
+}
+
+/// Working-folder roots a merge must not forget. When the merged root differs from the disk's,
+/// the disk's root goes into the past roots: another instance may still hold working folders
+/// there (open bundles keep their working folder when the root changes), and crash recovery
+/// looks in every remembered root. When both instances changed the past-roots list, their union
+/// is kept — a root may hold working folders, and nothing is ever saved into a past one, so
+/// remembering one too many is safe and forgetting one is not. Roots are compared by
+/// [`same_path`]; the merged root itself is never listed as a past one.
+fn reconcile_work_roots(merged: &mut Prefs, ours: &Prefs, base: &Prefs, disk: &Prefs) {
+    let merged_root = merged.work_root();
+    let mut past = std::mem::take(&mut merged.past_work_roots);
+    let remember = |root: &PathBuf, past: &mut Vec<PathBuf>| {
+        if !same_path(root, &merged_root) && !past.iter().any(|p| same_path(p, root)) {
+            past.push(root.clone());
+        }
+    };
+    let disk_root = disk.work_root();
+    if !same_path(&disk_root, &merged_root) {
+        remember(&disk_root, &mut past);
+    }
+    let changed = |a: &[PathBuf], b: &[PathBuf]| a.len() != b.len() || !a.iter().zip(b.iter()).all(|(x, y)| same_path(x, y));
+    if changed(&ours.past_work_roots, &base.past_work_roots) && changed(&disk.past_work_roots, &base.past_work_roots) {
+        for root in ours.past_work_roots.iter().chain(disk.past_work_roots.iter()) {
+            remember(root, &mut past);
+        }
+    }
+    merged.past_work_roots = past;
+}
+
+/// What [`Prefs::load_full`] found at the settings path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LoadReport {
+    /// No file there (or none readable): the defaults, nothing set aside.
+    Missing,
+    /// The file was read normally.
+    Read,
+    /// The file existed but could not be parsed. It was renamed aside to this path (not
+    /// overwritten) and the defaults are in use — say so once. `None`: the rename failed, the
+    /// damaged file is still there and a save refuses until it is moved away.
+    SetAside(Option<PathBuf>),
+}
+
+/// Renames a damaged settings file aside, next to it: `<name>-broken-<secs>-<n>.json` (the first
+/// free n). `None` when no rename succeeded (the file stays where it is).
+fn set_aside(path: &Path) -> Option<PathBuf> {
+    let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "settings".into());
+    let ext = path.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
+    let secs = scancraft_io::fsutil::unix_now();
+    let dir = path.parent().unwrap_or_else(|| Path::new("."));
+    for n in 1..100u32 {
+        let aside = dir.join(format!("{stem}-broken-{secs}-{n}{ext}"));
+        if !aside.exists() && std::fs::rename(path, &aside).is_ok() {
+            return Some(aside);
+        }
+    }
+    None
+}
+
+/// Whether `dir` exists as a folder and can be written: a probe file is created in it and
+/// removed again. Nothing else in the folder is touched, and no file is moved or deleted.
+pub fn folder_writable(dir: &Path) -> Result<(), String> {
+    if !dir.is_dir() {
+        return Err(format!("{} is not a folder", dir.display()));
+    }
+    let probe = dir.join(format!(".scancraft-write-test-{}-{}", std::process::id(), scancraft_io::fsutil::unix_now()));
+    match std::fs::write(&probe, b"") {
+        Ok(()) => {
+            let _ = std::fs::remove_file(&probe);
+            Ok(())
+        }
+        Err(e) => Err(format!("{} cannot be written: {e}", dir.display())),
+    }
+}
+
+/// Creates `dir` and the folders above it. Used only after the user agreed to create a folder
+/// that does not exist yet.
+pub fn create_folder(dir: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(dir).map_err(|e| format!("{} cannot be created: {e}", dir.display()))
 }
 
 #[cfg(test)]
@@ -593,16 +852,273 @@ mod tests {
         assert_eq!(Prefs::load(&path), Prefs::default(), "missing file: defaults");
         std::fs::write(&path, br#"{"bundle_contents":{"raw_recordings":true},"future":{"x":1}}"#).unwrap();
         let mut prefs = Prefs::load(&path);
+        let mut base = prefs.clone();
         assert!(prefs.bundle_contents.raw_recordings && prefs.bundle_contents.keyframes, "missing fields keep their defaults");
         prefs.work_root = Some(dir.join("work"));
-        prefs.save(&path).unwrap();
+        prefs.save_merging(&mut base, &path).unwrap();
         let back = Prefs::load(&path);
         assert_eq!(back, prefs);
         assert_eq!(back.other.get("future"), Some(&serde_json::json!({"x": 1})), "a later version's settings are kept");
         assert_eq!(back.work_root(), dir.join("work"));
+        // A damaged file is set aside, not overwritten silently, and the defaults are in use.
         std::fs::write(&path, b"{ broken").unwrap();
-        assert_eq!(Prefs::load(&path), Prefs::default());
+        let (prefs, report) = Prefs::load_full(&path);
+        assert_eq!(prefs, Prefs::default());
+        let Some(aside) = (match report {
+            LoadReport::SetAside(aside) => aside,
+            other => panic!("a damaged file is reported: {other:?}"),
+        }) else {
+            panic!("the damaged file was set aside");
+        };
+        assert!(!path.exists(), "the damaged file is not left at the settings path");
+        assert_eq!(std::fs::read(&aside).unwrap(), b"{ broken", "the damaged file is kept whole beside it");
+        assert!(aside.file_name().unwrap().to_string_lossy().starts_with("settings-broken-"));
+        assert_eq!(Prefs::load(&path), Prefs::default(), "no file at the path now: defaults");
         assert_eq!(Prefs { work_root: Some(PathBuf::new()), ..Prefs::default() }.work_root(), workdir::default_root());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Point 6 of the brief: two running instances never lose each other's change. The merge
+    /// starts from the disk's file; a field an instance did not change since its baseline takes
+    /// the disk's newer value, a changed field is written, unknown fields are kept whole.
+    #[test]
+    fn a_save_merges_with_what_another_instance_wrote() {
+        let dir = temp("merge");
+        let path = dir.join("settings.json");
+        // Two instances start from the same file.
+        std::fs::write(&path, br#"{"record_raw":true,"future":{"x":1}}"#).unwrap();
+        let (mut a, _) = Prefs::load_full(&path);
+        let (mut b, _) = Prefs::load_full(&path);
+        let (mut base_a, mut base_b) = (a.clone(), b.clone());
+        // A changes the marker candidates, B changes the scanner address; B saves first.
+        a.show_marker_candidates = true;
+        b.scanner_ip = "192.168.1.20".into();
+        b.save_merging(&mut base_b, &path).unwrap();
+        // A saves after: its own change is written, B's address is adopted, the unknown field stays.
+        a.save_merging(&mut base_a, &path).unwrap();
+        assert!(a.show_marker_candidates, "A's own change is kept");
+        assert_eq!(a.scanner_ip, "192.168.1.20", "B's change reaches A's memory");
+        let on_disk = Prefs::load(&path);
+        assert!(on_disk.show_marker_candidates && on_disk.scanner_ip == "192.168.1.20", "both changes are on disk: {on_disk:?}");
+        assert_eq!(on_disk.other.get("future"), Some(&serde_json::json!({"x": 1})), "the later version's field is kept");
+        // The other way round too: B saves a second change after A's save and keeps A's switch.
+        b.show_marker_candidates = false; // back to the baseline value: not a change
+        b.record_raw = false;
+        b.save_merging(&mut base_b, &path).unwrap();
+        let on_disk = Prefs::load(&path);
+        assert!(on_disk.show_marker_candidates, "A's change survives B's later save");
+        assert!(!on_disk.record_raw && on_disk.scanner_ip == "192.168.1.20");
+        // A damaged file on disk is set aside before the write, not overwritten.
+        std::fs::write(&path, b"{ broken").unwrap();
+        let mut c = Prefs::default();
+        let mut base_c = c.clone();
+        c.record_raw = false;
+        let aside = c.save_merging(&mut base_c, &path).unwrap().expect("the damaged file is set aside");
+        assert_eq!(std::fs::read(&aside).unwrap(), b"{ broken", "the damaged file is kept whole");
+        assert!(!Prefs::load(&path).record_raw, "the new file is written");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A reset to the default takes the key out of the disk file (fields at their default are
+    /// not written), while a key another instance changed after this instance's baseline keeps
+    /// its newer value.
+    #[test]
+    fn a_reset_removes_its_key_from_the_disk_file() {
+        let dir = temp("reset");
+        let path = dir.join("settings.json");
+        std::fs::write(&path, br#"{"scanner_ip":"192.168.1.20","export_format":"stl_mesh","future":{"x":1}}"#).unwrap();
+        let (mut a, _) = Prefs::load_full(&path);
+        let mut base_a = a.clone();
+        a.scanner_ip = String::new();
+        a.export_format = None;
+        a.save_merging(&mut base_a, &path).unwrap();
+        assert!(a.scanner_ip.is_empty() && a.export_format.is_none(), "the reset holds in memory: {a:?}");
+        let on_disk = Prefs::load(&path);
+        assert!(on_disk.scanner_ip.is_empty() && on_disk.export_format.is_none(), "the old values are gone from disk: {on_disk:?}");
+        assert_eq!(on_disk.other.get("future"), Some(&serde_json::json!({"x": 1})), "unknown fields are kept");
+        // A reset that meets a newer value another instance wrote meanwhile keeps that value.
+        std::fs::write(&path, br#"{"scanner_ip":"192.168.1.20"}"#).unwrap();
+        let (mut c, _) = Prefs::load_full(&path);
+        let mut base_c = c.clone();
+        let (mut b, _) = Prefs::load_full(&path);
+        let mut base_b = b.clone();
+        b.scanner_ip = "10.0.0.5".into();
+        b.save_merging(&mut base_b, &path).unwrap();
+        c.scanner_ip = String::new();
+        c.save_merging(&mut base_c, &path).unwrap();
+        assert_eq!(c.scanner_ip, "10.0.0.5", "the newer value on disk wins over the reset");
+        assert_eq!(Prefs::load(&path).scanner_ip, "10.0.0.5");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Review finding 3 (2026-12-27): a save that found no readable disk file merged from an
+    /// empty object and wrote only the fields just changed, so every other setting fell back to
+    /// its default in the file and in memory. Now the whole in-memory settings are written, a
+    /// damaged file (also valid JSON with a wrong-typed field) is set aside first, and an
+    /// unreadable file refuses the save.
+    #[test]
+    fn a_save_without_a_readable_disk_file_writes_the_whole_settings() {
+        let dir = temp("whole");
+        let path = dir.join("settings.json");
+        let full = |ip: &str| Prefs {
+            record_raw: false,
+            default_project_folder: Some(dir.join("Projects")),
+            work_root: Some(dir.join("Work")),
+            past_work_roots: vec![dir.join("OldWork")],
+            export_folder: Some(dir.join("Out")),
+            scanner_ip: ip.to_string(),
+            ..Prefs::default()
+        };
+        // No file at all: changing one field writes every field this instance holds.
+        let mut a = full("");
+        let mut base_a = a.clone();
+        a.scanner_ip = "192.168.1.20".into();
+        assert_eq!(a.save_merging(&mut base_a, &path).unwrap(), None, "nothing was set aside");
+        let on_disk = Prefs::load(&path);
+        assert_eq!(on_disk, a, "the whole settings are on disk, not only the changed field");
+        assert!(!on_disk.record_raw && on_disk.default_project_folder.is_some() && on_disk.work_root.is_some() && on_disk.past_work_roots.len() == 1 && on_disk.export_folder.is_some());
+        // A damaged file: set aside, and the whole settings written (not only the change).
+        std::fs::write(&path, b"{ broken").unwrap();
+        let mut b = full("10.0.0.5");
+        let mut base_b = b.clone();
+        b.scanner_ip = "10.0.0.6".into();
+        let aside = b.save_merging(&mut base_b, &path).unwrap().expect("the damaged file is set aside");
+        assert_eq!(std::fs::read(&aside).unwrap(), b"{ broken", "the damaged file is kept whole");
+        assert_eq!(Prefs::load(&path), b, "the whole settings are on disk");
+        assert!(!b.record_raw && b.default_project_folder.is_some(), "memory keeps every value too");
+        // Valid JSON with a field of the wrong type: also set aside, not overwritten silently.
+        std::fs::write(&path, br#"{"record_raw":"yes","future":{"x":1}}"#).unwrap();
+        let mut c = full("10.0.0.7");
+        let mut base_c = c.clone();
+        c.scanner_ip = "10.0.0.8".into();
+        let aside = c.save_merging(&mut base_c, &path).unwrap().expect("the wrong-typed file is set aside");
+        assert_eq!(std::fs::read(&aside).unwrap(), br#"{"record_raw":"yes","future":{"x":1}}"#, "the wrong-typed file is kept whole");
+        let on_disk = Prefs::load(&path);
+        assert_eq!(on_disk, c, "the whole settings are on disk");
+        assert!(!on_disk.record_raw, "the wrong-typed value did not survive into the new file");
+        // An unreadable file (an I/O error, not "not found"): the save refuses and writes nothing.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::write(&path, br#"{"record_raw":false}"#).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+            let mut d = full("10.0.0.9");
+            let mut base_d = d.clone();
+            d.scanner_ip = "10.0.0.10".into();
+            let err = d.save_merging(&mut base_d, &path).unwrap_err();
+            assert!(err.contains("cannot be read"), "{err}");
+            assert_eq!(d.scanner_ip, "10.0.0.10", "memory is untouched");
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+            assert_eq!(std::fs::read(&path).unwrap(), br#"{"record_raw":false}"#, "the unreadable file is not overwritten");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Review finding 4 (2026-12-27), first probe: two instances edited different items of one
+    /// setting (what a bundle holds); the whole top-level key was replaced, so the first
+    /// instance's tick was lost. Object values changed on both sides now merge field by field.
+    #[test]
+    fn two_instances_editing_different_items_of_one_setting_keep_both() {
+        let dir = temp("subkeys");
+        let path = dir.join("settings.json");
+        std::fs::write(&path, b"{}").unwrap();
+        let (mut a, _) = Prefs::load_full(&path);
+        let (mut b, _) = Prefs::load_full(&path);
+        let (mut base_a, mut base_b) = (a.clone(), b.clone());
+        // A ticks the raw recordings, B unticks the keyframes; B saves first, then A.
+        a.bundle_contents.set(scancraft_io::bundle::Item::RawRecordings, true);
+        b.bundle_contents.set(scancraft_io::bundle::Item::Keyframes, false);
+        b.save_merging(&mut base_b, &path).unwrap();
+        a.save_merging(&mut base_a, &path).unwrap();
+        let on_disk = Prefs::load(&path);
+        assert!(on_disk.bundle_contents.includes(scancraft_io::bundle::Item::RawRecordings), "A's tick survives B's save: {on_disk:?}");
+        assert!(!on_disk.bundle_contents.includes(scancraft_io::bundle::Item::Keyframes), "B's untick survives A's save: {on_disk:?}");
+        assert!(a.bundle_contents.includes(scancraft_io::bundle::Item::RawRecordings) && !a.bundle_contents.includes(scancraft_io::bundle::Item::Keyframes), "A adopts both in memory");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Review finding 4, second probe: A set the unpack folder X and saved; B (whose baseline
+    /// predates that) set Y and saved — X was in neither `work_root` nor `past_work_roots`
+    /// any more, so crash recovery no longer looked there. A root the disk had is now remembered
+    /// in the past roots when this save moves the root elsewhere.
+    #[test]
+    fn a_root_another_instance_set_is_remembered_when_this_save_moves_it() {
+        let dir = temp("roots");
+        let path = dir.join("settings.json");
+        std::fs::write(&path, b"{}").unwrap();
+        let (mut a, _) = Prefs::load_full(&path);
+        let (mut b, _) = Prefs::load_full(&path);
+        let (mut base_a, mut base_b) = (a.clone(), b.clone());
+        let (x, y) = (dir.join("X"), dir.join("Y"));
+        // A sets the root X and saves; B, started before that, sets Y and saves after.
+        a.set_work_root(x.clone());
+        a.save_merging(&mut base_a, &path).unwrap();
+        b.set_work_root(y.clone());
+        b.save_merging(&mut base_b, &path).unwrap();
+        let on_disk = Prefs::load(&path);
+        assert_eq!(on_disk.work_root(), y, "the later save's root is the one in use");
+        assert!(on_disk.work_roots().iter().any(|r| same_path(r, &x)), "X is still looked in by crash recovery: {:?}", on_disk.work_roots());
+        assert!(b.work_roots().iter().any(|r| same_path(r, &x)), "B remembers X in memory too: {:?}", b.work_roots());
+        // And the other way round: A saves again (changing nothing about roots) and keeps Y.
+        a.save_merging(&mut base_a, &path).unwrap();
+        let on_disk = Prefs::load(&path);
+        assert_eq!(on_disk.work_root(), y, "A adopts the root B set");
+        assert!(on_disk.work_roots().iter().any(|r| same_path(r, &x)), "X is still remembered: {:?}", on_disk.work_roots());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The new settings load from an older file unchanged (all defaults) and round trip.
+    #[test]
+    fn the_settings_window_fields_load_from_older_files_and_round_trip() {
+        let dir = temp("newfields");
+        let path = dir.join("settings.json");
+        std::fs::write(&path, br#"{"record_raw":false,"last_save_folder":"/tmp/x","last_save_bundle":true}"#).unwrap();
+        let prefs = Prefs::load(&path);
+        assert!(prefs.default_project_folder.is_none() && prefs.default_project_bundle.is_none());
+        assert!(prefs.scanner_ip.is_empty() && prefs.marker_map_dir.is_none() && prefs.export_folder.is_none() && prefs.export_format.is_none());
+        assert!(!prefs.record_raw && prefs.last_save_bundle == Some(true), "the older fields keep their meaning");
+        let mut prefs = prefs;
+        let mut base = prefs.clone();
+        prefs.default_project_folder = Some(dir.join("Projects"));
+        prefs.default_project_bundle = Some(true);
+        prefs.scanner_ip = "10.0.0.5".into();
+        prefs.marker_map_dir = Some(dir.join("maps"));
+        prefs.export_folder = Some(dir.join("Out"));
+        prefs.export_format = Some("stl_mesh".into());
+        prefs.save_merging(&mut base, &path).unwrap();
+        let back = Prefs::load(&path);
+        assert_eq!(back, prefs);
+        assert!(!back.record_raw, "the older fields survive the round trip");
+        // An item of the bundle contents from a later version survives a save, a changed one too.
+        std::fs::write(&path, br#"{"bundle_contents":{"thumbnails":true,"results":false}}"#).unwrap();
+        let mut prefs = Prefs::load(&path);
+        let mut base = prefs.clone();
+        prefs.scanner_ip = "10.0.0.6".into();
+        prefs.bundle_contents.raw_recordings = true;
+        prefs.save_merging(&mut base, &path).unwrap();
+        let disk: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(disk["bundle_contents"]["thumbnails"], serde_json::json!(true), "{disk}");
+        assert_eq!(disk["bundle_contents"]["results"], serde_json::json!(false), "{disk}");
+        assert_eq!(disk["bundle_contents"]["raw_recordings"], serde_json::json!(true), "{disk}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_folder_is_checked_for_writing_without_touching_its_files() {
+        let dir = temp("writable");
+        let inside = dir.join("inside");
+        std::fs::create_dir_all(&inside).unwrap();
+        std::fs::write(inside.join("keep.txt"), b"x").unwrap();
+        assert_eq!(folder_writable(&inside), Ok(()));
+        assert!(inside.join("keep.txt").is_file(), "nothing else is touched");
+        let left: Vec<_> = std::fs::read_dir(&inside).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        assert_eq!(left, ["keep.txt"], "the probe file is removed again: {left:?}");
+        assert!(folder_writable(&dir.join("missing")).is_err(), "a folder that does not exist");
+        let file = dir.join("a.txt");
+        std::fs::write(&file, b"x").unwrap();
+        assert!(folder_writable(&file).is_err(), "a file is not a folder");
+        assert_eq!(create_folder(&dir.join("new/deep")), Ok(()));
+        assert!(dir.join("new/deep").is_dir());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -613,8 +1129,9 @@ mod tests {
         std::fs::write(&path, br#"{"record_raw":false}"#).unwrap();
         assert!(!Prefs::load(&path).show_marker_candidates, "a settings file from before the switch: off");
         let mut prefs = Prefs::load(&path);
+        let mut base = prefs.clone();
         prefs.show_marker_candidates = true;
-        prefs.save(&path).unwrap();
+        prefs.save_merging(&mut base, &path).unwrap();
         let back = Prefs::load(&path);
         assert!(back.show_marker_candidates && !back.record_raw, "the switch is saved with the other settings");
         assert!(!back.other.contains_key("show_marker_candidates"), "a known field, not one of a later version");
@@ -731,12 +1248,22 @@ mod tests {
         assert!(!drive_missing(Path::new("relative")), "a relative path is not a gone drive");
         let mut prefs = Prefs::default();
         assert_eq!(prefs.default_save_folder(), documents_dir());
-        prefs.last_save_folder = Some(gone);
+        prefs.last_save_folder = Some(gone.clone());
         assert_eq!(prefs.default_save_folder(), documents_dir(), "the drive is gone: Documents/ScanCraft again");
         prefs.last_save_folder = Some(std::env::temp_dir());
         assert_eq!(prefs.default_save_folder(), std::env::temp_dir(), "the last folder while its drive is there");
         prefs.last_save_folder = Some(PathBuf::new());
         assert_eq!(prefs.default_save_folder(), documents_dir(), "an empty folder is no folder");
+        // A default set in Settings wins over the last save's folder; a gone drive falls back.
+        let dir = temp("defaultfolder");
+        prefs.last_save_folder = Some(std::env::temp_dir());
+        prefs.default_project_folder = Some(dir.join("Projects"));
+        assert_eq!(prefs.default_save_folder(), dir.join("Projects"), "the default set in Settings");
+        prefs.default_project_folder = Some(gone);
+        assert_eq!(prefs.default_save_folder(), std::env::temp_dir(), "its drive is gone: the last save's folder");
+        prefs.default_project_folder = Some(PathBuf::new());
+        assert_eq!(prefs.default_save_folder(), std::env::temp_dir(), "an empty default is no default");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -747,9 +1274,10 @@ mod tests {
         let prefs = Prefs::load(&path);
         assert!(prefs.last_save_folder.is_none() && prefs.last_save_bundle.is_none(), "a settings file from before: no last save");
         let mut prefs = prefs;
+        let mut base = prefs.clone();
         prefs.last_save_folder = Some(dir.join("Scans"));
         prefs.last_save_bundle = Some(true);
-        prefs.save(&path).unwrap();
+        prefs.save_merging(&mut base, &path).unwrap();
         let back = Prefs::load(&path);
         assert_eq!(back.last_save_folder.as_deref(), Some(dir.join("Scans").as_path()));
         assert_eq!(back.last_save_bundle, Some(true));
