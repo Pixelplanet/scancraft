@@ -851,8 +851,8 @@ fn after_stop_the_status_and_the_strip_say_what_was_left_out_and_why() {
     let segment = capture_of(&app, id).lock().unwrap().record.captures[0].clone();
     let reasons = segment.live_ai_summary.clone().unwrap().held_by_reason;
     assert!(app.status.starts_with("Capture stopped · ") && app.status.contains(&format!("{} frames left out: ", segment.frames.ai_held)), "{}", app.status);
-    assert!(app.status.contains(&format!("{} while the object was lost", reasons.lost)), "{reasons:?}: {}", app.status);
-    assert!(app.status.contains(&format!("{} before the object was found", reasons.needs_click)), "{reasons:?}: {}", app.status);
+    assert!(app.status.contains(&format!("{} while the object was lost", crate::app::only_object::frames_word(reasons.lost))), "{reasons:?}: {}", app.status);
+    assert!(app.status.contains(&format!("{} before the object was found", crate::app::only_object::frames_word(reasons.needs_click))), "{reasons:?}: {}", app.status);
     let ctx = window();
     let strip = words(&frame(&ctx, (400.0, 900.0), vec![], &mut |ui| crate::ui_setup::pass_strip(&mut app, ui)));
     assert!(strip.contains(&format!("AI Object: {} frames left out", segment.frames.ai_held)) && strip.contains("while the object was lost"), "{strip}");
