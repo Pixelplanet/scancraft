@@ -104,8 +104,8 @@ pub fn hybrid_depth_filled(left: &RgbImage, right: &RgbImage, fringes: Option<&F
 }
 
 /// [`hybrid_depth_filled`] and, with [`HybridParams::follow_movement`], how far the movement took the
-/// fringes from the speckle. Whoever sees the pictures in order asks [`Movement::believable`]: if it
-/// is not, both maps are to be dropped.
+/// fringes from the speckle. Whoever sees the pictures in order hands both maps to
+/// [`Movement::drop_doubtful`].
 ///
 /// Both maps then show the scene at the time of the fringes.
 pub fn hybrid_depth_moving(left: &RgbImage, right: &RgbImage, fringes: Option<&FringeImages>, rig: &StereoRig, params: &HybridParams) -> (DepthMap, Option<DepthMap>, Option<Movement>) {
@@ -222,7 +222,7 @@ fn fast_disparity(left: &RgbImage, right: &RgbImage, fringes: Option<&FringeImag
             }
             let guess = x as f32 - (d + shift(x, y));
             if let Some(xr) = find_equal_phase(pr, y, pl.phase[i], guess, (guess - 2.0).floor() as isize, (guess + 2.0).ceil() as isize, p.min_modulation)
-                .filter(|xr| (xr - guess).abs() <= 1.5)
+                .filter(|xr| (xr - guess).abs() <= movement::PHASE_REACH_PX)
             {
                 *out = x as f32 - xr;
             }
@@ -549,45 +549,75 @@ mod tests {
         }
     }
 
+    /// How many of the pixels of `depth` in columns `from..to` stay after [`Movement::drop_doubtful`], and their
+    /// median depth.
+    fn kept(now: &(DepthMap, Option<DepthMap>, Option<Movement>), before: Option<(&Movement, u64)>, from: u32, to: u32) -> (f32, f32) {
+        let mut depth = now.0.clone();
+        now.2.as_ref().unwrap().drop_doubtful(before, &mut [&mut depth]);
+        let count = |d: &DepthMap| -> Vec<f32> { (8..d.height - 8).flat_map(|y| (from..to).map(move |x| (x, y))).filter_map(|(x, y)| d.get_depth_mm(x, y)).collect() };
+        let mut z = count(&depth);
+        z.sort_by(f32::total_cmp);
+        (z.len() as f32 / count(&now.0).len().max(1) as f32, z.get(z.len() / 2).copied().unwrap_or(f32::NAN))
+    }
+
     #[test]
     fn a_shift_of_a_whole_fringe_period_is_told_by_the_picture_before() {
         // The scanner comes nearer by `step` mm from picture to picture, 47 ms apart; the fringes
         // are GAP_MS older than their speckle pair.
-        let picture = |z: f32, step: f32| moving_wall(z + step * movement::GAP_MS / 47.0, z, true).2.unwrap();
-        for step in [0.0, 1.5, 5.0, 9.0, -9.0] {
-            let (before, now) = (picture(300.0 + step, step), picture(300.0, step));
-            // Beyond half a period the picture alone reads the wrong turn.
-            let right = now.shift_px().unwrap() * step <= 0.0;
-            assert_eq!(right, step.abs() < 8.0, "{step} mm: {:?} px", now.shift_px());
-            assert_eq!(now.believable(Some((&before, 47))), right, "{step} mm");
-            // With nothing to go by (the first picture, or one long after the last) only a slow movement counts.
-            assert_eq!(now.believable(None), step.abs() < 3.0, "{step} mm, alone");
-            assert_eq!(now.believable(Some((&before, 400))), step.abs() < 3.0, "{step} mm, long after");
+        let picture = |z: f32, step: f32| moving_wall(z + step * movement::GAP_MS / 47.0, z, true);
+        for step in [0.0, 1.5, 5.0, 9.0, -9.0, 14.0] {
+            let (before, now) = (picture(300.0 + step, step).2.unwrap(), picture(300.0, step));
+            // Beyond half a period the picture alone reads the wrong turn, and at a whole one no shift at all.
+            let expected = -step * movement::GAP_MS / 47.0;
+            let read = now.2.as_ref().unwrap().shift_px().unwrap();
+            let right = (read - expected).abs() < 2.0;
+            assert_eq!(right, step.abs() < 8.0, "{step} mm: {read} px");
+            let (share, z) = kept(&now, Some((&before, 47)), 160, 300);
+            assert_eq!(share, if right { 1.0 } else { 0.0 }, "{step} mm");
+            assert!(!right || (z - 300.0 + expected).abs() < 0.2, "{step} mm: {z} mm");
+            // With nothing to go by (the first picture, or one long after the last), only what the phase
+            // search finds by itself counts.
+            for alone in [None, Some((&before, 400))] {
+                assert_eq!(kept(&now, alone, 160, 300).0, if read.abs() <= 1.5 { 1.0 } else { 0.0 }, "{step} mm, alone");
+            }
         }
     }
 
     #[test]
-    fn an_object_that_moves_before_a_still_wall_is_followed_by_itself() {
+    fn an_object_that_moves_before_a_still_wall_is_followed_or_dropped_by_itself() {
         let rig = StereoRig { width: 640, height: 256, intrinsics: PinholeIntrinsics { cx: 170.0, ..rig().intrinsics }, ..rig() };
-        // Columns from 400 on show an object 3 mm nearer to the scanner than when the fringes were taken.
-        let edge = 400;
-        let (wall, near, was) = (render(&rig, |_| 330.0), render(&rig, |_| 300.0), render(&rig, |_| 303.0));
         let w = rig.width as usize;
+        // Columns from 400 on show an object that comes nearer by `step` mm in 47 ms; it is at 300 mm for the dots.
+        let edge = 400;
+        let at = |z: f32| edge - rig.disparity_from_depth(z).round() as i32;
         let join = |a: &RgbImage, b: &RgbImage, from: i32| {
             let data = a.data.iter().zip(&b.data).enumerate().map(|(i, (a, b))| if (i % w) as i32 >= from { *b } else { *a }).collect();
             RgbImage { data, ..a.clone() }
         };
-        let at = |z: f32| edge - rig.disparity_from_depth(z).round() as i32;
-        let (l, r) = (join(&wall.0, &near.0, edge), join(&wall.1, &near.1, at(300.0)));
-        let f = FringeImages {
-            left: wall.2.left.iter().zip(&was.2.left).map(|(a, b)| join(a, b, edge)).collect(),
-            right: wall.2.right.iter().zip(&was.2.right).map(|(a, b)| join(a, b, at(303.0))).collect(),
+        let wall = render(&rig, |_| 330.0);
+        let picture = |z: f32, step: f32| {
+            let was = z + step * movement::GAP_MS / 47.0;
+            let (near, earlier) = (render(&rig, |_| z), render(&rig, |_| was));
+            let (l, r) = (join(&wall.0, &near.0, edge), join(&wall.1, &near.1, at(z)));
+            let f = FringeImages {
+                left: wall.2.left.iter().zip(&earlier.2.left).map(|(a, b)| join(a, b, edge)).collect(),
+                right: wall.2.right.iter().zip(&earlier.2.right).map(|(a, b)| join(a, b, at(was))).collect(),
+            };
+            hybrid_depth_moving(&l, &r, Some(&f), &rig, &HybridParams { follow_movement: true, ..HybridParams::default() })
         };
-        let (depth, ..) = hybrid_depth_moving(&l, &r, Some(&f), &rig, &HybridParams { follow_movement: true, ..HybridParams::default() });
-        for (from, to, z) in [(230, 340, 330.0), (460, 620, 303.0)] {
-            let found: Vec<f32> = (20..236).flat_map(|y| (from..to).map(move |x| (x, y))).filter_map(|(x, y)| depth.get_depth_mm(x, y)).collect();
-            let good = found.iter().filter(|d| (*d - z).abs() < 0.2).count();
-            assert!(good * 10 > (to - from) as usize * 216 * 8, "{z} mm: {good} good of {} found in columns {from}..{to}", found.len());
+        for (step, followed) in [(4.5, true), (11.0, false)] {
+            let (before, now) = (picture(300.0 + step, step).2.unwrap(), picture(300.0, step));
+            let (share, z) = kept(&now, Some((&before, 47)), 230, 330);
+            assert!(share == 1.0 && (z - 330.0).abs() < 0.1, "the wall: {share} at {z} mm");
+            let (share, z) = kept(&now, Some((&before, 47)), 480, 620);
+            let was = 300.0 + step * movement::GAP_MS / 47.0;
+            if followed {
+                assert!(share == 1.0 && (z - was).abs() < 0.2, "the object: {share} at {z} mm, was at {was}");
+            } else {
+                // Read a whole period off, it would lie somewhere it never was.
+                let (wrong, z) = kept(&now, None, 480, 620);
+                assert!(share == 0.0, "the object: {share} left (alone: {wrong} at {z} mm, was at {was})");
+            }
         }
     }
 

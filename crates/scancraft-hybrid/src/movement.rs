@@ -8,17 +8,20 @@
 //! there.
 //!
 //! The phase repeats every ~13 px, so a picture alone cannot tell a disagreement of 9 px from one
-//! of -4 px. The picture before can: the speckle's change since then says which way the scanner
-//! goes ([`Movement::believable`]).
+//! of -4 px. The picture before can: the speckle's change since then says which way the surface
+//! goes ([`Movement::drop_doubtful`]).
 
 use crate::phase::{wrap, PhaseMap};
+use scancraft_core::DepthMap;
 use std::f32::consts::TAU;
 
 /// The fringe images (their middle) are about this much older than the speckle pair. Measured on the
 /// POP 4 by the movement itself (`docs/reports/2026-12-27-hybrid-time-gap.md`).
 pub const GAP_MS: f32 = 30.0;
 /// A picture this much later says nothing about how the scanner moves now.
-const LONGEST_STEP_MS: u64 = 300;
+const LONGEST_STEP_MS: u64 = 150;
+/// The phase is looked for this far to either side of where it is expected, px.
+pub(crate) const PHASE_REACH_PX: f32 = 1.5;
 
 /// Side of the tiles the disagreement is measured in, px: small enough for an object in front of
 /// its background, large enough to hold fringes on a patchy surface.
@@ -123,7 +126,9 @@ impl Movement {
         };
         let ((x0, x1, fx), (y0, y1, fy)) = (place(x, cols), place(y, rows));
         let v = |x: usize, y: usize| self.filled[y * cols + x];
-        (v(x0, y0) * (1.0 - fx) + v(x1, y0) * fx) * (1.0 - fy) + (v(x0, y1) * (1.0 - fx) + v(x1, y1) * fx) * fy
+        // (A part of 0 counts for nothing, also of an infinite value.)
+        let mix = |a: f32, b: f32, part: f32| if part == 0.0 { a } else { a * (1.0 - part) + b * part };
+        mix(mix(v(x0, y0), v(x1, y0), fx), mix(v(x0, y1), v(x1, y1), fx), fy)
     }
 
     /// The picture's disagreement as a whole, px; `None` if no part of it could be measured.
@@ -131,40 +136,58 @@ impl Movement {
         median(&mut self.measured.iter().copied().filter(|v| v.is_finite()).collect::<Vec<_>>())
     }
 
-    /// The disagreement the speckle's change since `before`, `ms` earlier, lets expect, against the
-    /// measured one: the median over the tiles, px, and how many tiles say so.
-    fn against(&self, before: &Self, ms: u64) -> Option<f32> {
-        if (before.width, before.height) != (self.width, self.height) || ms == 0 {
-            return None;
-        }
+    /// Per tile: how far the measured disagreement is from the one that the speckle's change since
+    /// `before`, `ms` earlier, lets expect, px; NaN where one of the two is not known.
+    pub fn misfit(&self, before: &Self, ms: u64) -> Vec<f32> {
         let (w, h) = (self.width.div_ceil(KEPT), self.height.div_ceil(KEPT));
         let (cols, side) = (tiles(self.width), TILE / KEPT);
-        let mut off: Vec<f32> = self.measured.iter().enumerate().filter(|(_, m)| m.is_finite()).filter_map(|(t, m)| {
+        self.measured.iter().enumerate().map(|(t, m)| {
+            if m.is_nan() {
+                return f32::NAN;
+            }
             let (x0, y0) = (t % cols * side, t / cols * side);
             let mut change: Vec<f32> = (y0..(y0 + side).min(h))
                 .flat_map(|y| (x0..(x0 + side).min(w)).map(move |x| y * w + x))
                 .map(|i| self.speckle[i] - before.speckle[i])
                 .filter(|v| v.is_finite())
                 .collect();
-            let change = (change.len() >= side).then(|| median(&mut change)).flatten()?;
-            Some(m + change * GAP_MS / ms as f32)
-        }).collect();
-        median(&mut off)
+            let change = (change.len() >= side).then(|| median(&mut change)).flatten();
+            change.map_or(f32::NAN, |c| m + c * GAP_MS / ms as f32)
+        }).collect()
     }
 
-    /// Whether the measured disagreement is the real one and not a whole fringe period away from it.
-    /// `before` is the picture processed before and how many ms ago that was.
-    pub fn believable(&self, before: Option<(&Self, u64)>) -> bool {
-        let Some(shift) = self.shift_px() else { return true };
-        match before.filter(|(_, ms)| *ms <= LONGEST_STEP_MS).and_then(|(b, ms)| self.against(b, ms)) {
-            Some(off) => off.abs() <= self.period / 2.0,
-            // Nothing says how the scanner moves: only what a slow movement gives.
-            None => shift.abs() <= self.period / 4.0,
+    /// Empties `maps` where the disagreement may be a whole fringe period away from the measured one:
+    /// where it does not fit the way the surface moved since the picture `before` (and how many ms ago
+    /// that was), or, with nothing to go by, where it is more than the phase search allows for anyway.
+    /// Judged tile by tile, so an object that moves before a still wall stands for itself. Returns
+    /// whether anything was emptied.
+    pub fn drop_doubtful(&self, before: Option<(&Self, u64)>, maps: &mut [&mut DepthMap]) -> bool {
+        let before = before.filter(|(b, ms)| (1..=LONGEST_STEP_MS).contains(ms) && (b.width, b.height) == (self.width, self.height));
+        let misfit = before.map_or_else(|| vec![f32::NAN; self.measured.len()], |(b, ms)| self.misfit(b, ms));
+        let mut kept = self.measured.clone();
+        for (m, off) in kept.iter_mut().zip(misfit).filter(|(m, _)| m.is_finite()) {
+            let fits = if off.is_nan() { m.abs() <= PHASE_REACH_PX } else { off.abs() <= self.period / 4.0 };
+            if !fits {
+                *m = f32::INFINITY;
+            }
         }
+        if !kept.iter().any(|m| m.is_infinite()) {
+            return false;
+        }
+        // Infinite wherever a doubtful tile has a say, also through a filled one.
+        let kept = Self { filled: fill(&kept, tiles(self.width), tiles(self.height)), measured: Vec::new(), speckle: Vec::new(), ..*self };
+        for map in maps {
+            for (i, v) in map.data.iter_mut().enumerate().filter(|(_, v)| **v != 0) {
+                if !kept.at(i % self.width, i / self.width).is_finite() {
+                    *v = 0;
+                }
+            }
+        }
+        true
     }
 }
 
-/// Gives every tile without a value the mean of its neighbours that have one, from the measured
+/// Gives every tile without a value (NaN) the mean of its neighbours that have one, from the measured
 /// tiles outwards.
 fn fill(measured: &[f32], cols: usize, rows: usize) -> Vec<f32> {
     let mut v = measured.to_vec();
@@ -173,7 +196,7 @@ fn fill(measured: &[f32], cols: usize, rows: usize) -> Vec<f32> {
         for t in (0..v.len()).filter(|&t| known[t].is_nan()) {
             let (x, y) = (t % cols, t / cols);
             let near = (y.saturating_sub(1)..(y + 2).min(rows)).flat_map(|y| (x.saturating_sub(1)..(x + 2).min(cols)).map(move |x| y * cols + x));
-            let (sum, n) = near.map(|i| known[i]).filter(|v| v.is_finite()).fold((0.0, 0), |(s, n), v| (s + v, n + 1));
+            let (sum, n) = near.map(|i| known[i]).filter(|v| !v.is_nan()).fold((0.0, 0), |(s, n), v| (s + v, n + 1));
             if n > 0 {
                 v[t] = sum / n as f32;
             }

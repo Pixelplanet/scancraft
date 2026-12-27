@@ -34,8 +34,9 @@ movement stood out.
 - The phase search starts from the dots' disparity plus that disagreement. The search width stays 1.5 px.
 - Pixels that only the dots place get the same shift. Both depth images then show the moment of the fringes.
 - The phase repeats every 10 to 15 px, so a fast movement could be read a whole period wrong. The change of the dots since the
-  picture before says which reading is right. A picture whose reading does not fit is dropped, never guessed. Without a
-  picture in the last 300 ms only a slow movement (a quarter of a period) is accepted.
+  picture before says which reading is right, **tile by tile**: where the two differ by more than a quarter of a period, that part
+  of the picture gives no depth (nor does what its neighbours filled in from it). So an object that moves before a still wall
+  is judged by itself. Without a picture in the last 150 ms only what the search finds without any shift counts (1.5 px).
 
 A new pass runs with the rule and records it (`hybrid_movement` in its capture settings). A pass from before it replays
 as it ran. Track Again uses the rule on any pass.
@@ -64,7 +65,8 @@ Replayed twice with everything else the same. The recordings are private.
 ## 5. Tests
 
 `scancraft-hybrid`: a wall that moves between the fringes and the dots; a still one gives the same depth image bit for
-bit; a reading that is a whole period off is refused; an object that moves before a still wall. `scancraft-pipeline`: a
+bit; a reading that is a whole period off, or half a period with nothing to compare it with, is refused; an object that
+moves before a still wall is followed, or dropped alone while the wall stays. `scancraft-pipeline`: a
 fast approach is followed from the second picture on, directly and through the frame pool. App: the setting is recorded,
 replayed, and absent from older records.
 
@@ -73,3 +75,7 @@ replayed, and absent from older records.
 - Not tried live.
 - The colour picture's own time against the fringes is not measured.
 - Astride a depth step inside one tile, the tile takes the larger part's movement.
+- When the raw recording is missing a picture (a slow disk), a replay judges the next one against an older picture and may keep or
+  drop other parts than the live pass did.
+- On a scanner that stands still the pixels that only the dots place still move by the measured disagreement, which is only noise
+  there (its size was not measured).

@@ -12,7 +12,7 @@ pub struct HybridStereoDepth {
     fill: PointCloud,
     /// The last frame's depth image with that surface in it ([`DepthSource::object_geometry`]).
     filled: Option<DepthMap>,
-    /// When the last frame was taken and how it moved ([`Movement::believable`]).
+    /// When the last frame was taken and how it moved ([`Movement::drop_doubtful`]).
     before: Option<(u64, Movement)>,
 }
 
@@ -37,20 +37,35 @@ impl HybridStereoDepth {
         self
     }
 
-    /// The frame's geometry once its movement fits the frame before; keeps what goes with it.
-    fn keep(&mut self, frame: &SensorFrame, (geometry, fill, filled, movement): HybridGeometry) -> Option<FrameGeometry> {
+    /// The frame's geometry without the parts whose movement does not fit the frame before; keeps
+    /// what goes with it.
+    fn keep(&mut self, frame: &SensorFrame, geometry: HybridGeometry) -> Option<FrameGeometry> {
+        (self.fill, self.filled) = (PointCloud::new(), None);
+        let (mut geometry, mut fill, mut filled, movement) = geometry;
         if let Some(movement) = movement {
             let before = self.before.as_ref().and_then(|(ms, m)| Some((m, frame.timestamp_ms.checked_sub(*ms)?)));
-            let believable = movement.believable(before);
+            let mut maps: Vec<&mut DepthMap> = geometry.depth.iter_mut().chain(&mut filled).collect();
+            let dropped = movement.drop_doubtful(before, &mut maps);
             self.before = Some((frame.timestamp_ms, movement));
-            if !believable {
-                (self.fill, self.filled) = (PointCloud::new(), None);
-                return None;
+            if dropped {
+                (geometry, fill) = clouds(geometry.depth.take()?, filled.as_ref(), &self.params)?;
             }
         }
         (self.fill, self.filled) = (fill, filled);
         Some(geometry)
     }
+}
+
+/// The points of what the fringes place, and of what only the dots place.
+fn clouds(depth: DepthMap, filled: Option<&DepthMap>, params: &HybridParams) -> Option<(FrameGeometry, PointCloud)> {
+    let cloud = depth.to_point_cloud(params.min_mm, params.max_mm);
+    if cloud.is_empty() {
+        return None;
+    }
+    let fill = filled.map_or_else(PointCloud::new, |f| {
+        f.to_point_cloud_of(&BackProjection::new(params.min_mm, params.max_mm), |i| depth.data[i] == 0)
+    });
+    Some((FrameGeometry { cloud, depth: Some(depth), depth_cropped: false }, fill))
 }
 
 fn geometry(frame: &SensorFrame, params: &HybridParams) -> Option<HybridGeometry> {
@@ -60,14 +75,8 @@ fn geometry(frame: &SensorFrame, params: &HybridParams) -> Option<HybridGeometry
     let (depth, filled, movement) = hybrid_depth_moving(&ir.left, right, frame.fringes.as_ref(), rig, params);
     drop(stereo);
     let _cloud = scancraft_core::prof::span("hybrid.cloud");
-    let cloud = depth.to_point_cloud(params.min_mm, params.max_mm);
-    if cloud.is_empty() {
-        return None;
-    }
-    let fill = filled.as_ref().map_or_else(PointCloud::new, |f| {
-        f.to_point_cloud_of(&BackProjection::new(params.min_mm, params.max_mm), |i| depth.data[i] == 0)
-    });
-    Some((FrameGeometry { cloud, depth: Some(depth), depth_cropped: false }, fill, filled, movement))
+    let (geometry, fill) = clouds(depth, filled.as_ref(), params)?;
+    Some((geometry, fill, filled, movement))
 }
 
 struct HybridPrepare(HybridParams);
