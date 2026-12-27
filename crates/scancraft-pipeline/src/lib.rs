@@ -70,7 +70,7 @@ pub enum PreparedGeometry {
     Stereo(Option<FrameGeometry>),
     /// As `Stereo`, with the frame's [`DepthSource::take_fill`] surface and the depth image that
     /// holds both (`None`: there is no fill).
-    StereoFilled(Option<(FrameGeometry, PointCloud, Option<DepthMap>)>),
+    StereoFilled(Option<hybrid::HybridGeometry>),
 }
 
 /// What a [`PosePreparer`] extracted from a frame.
@@ -1709,6 +1709,10 @@ pub struct PipelineOptions {
     /// ([`hybrid_dots_default`]). `Off` (the default) drops them, as every pass captured before
     /// the rule did. The capture record keeps it per session (`hybrid_dots`).
     pub hybrid_dots: hybrid::DotFill,
+    /// Hybrid HD: look for the fringes where the scanner's movement took them since the dots
+    /// ([`scancraft_hybrid::movement`]). Off (the default) as every pass captured before it did; the
+    /// capture record keeps it per session (`hybrid_movement`).
+    pub hybrid_movement: bool,
     /// Colour tracking: the picture-only part of the colour observation (greyscale, corners,
     /// descriptors) is found ahead on the frame pool while the frames wait for the live AI mask
     /// (`mask_wait.rs`), instead of on the scan worker's thread when the frame is placed. Off by
@@ -1941,7 +1945,7 @@ pub fn pipeline_with(config: &ScanConfig, min_mm: f32, max_mm: f32, options: &Pi
             let (lo, hi) = if lo + 20.0 <= hi { (lo, hi) } else { VCSEL_RANGE_MM };
             Box::new(StereoMatchDepth::new(lo, hi))
         }
-        LightSource::HybridHd => Box::new(hybrid::HybridStereoDepth::new(min_mm, max_mm).with_dot_fill(options.hybrid_dots)),
+        LightSource::HybridHd => Box::new(hybrid::HybridStereoDepth::new(min_mm, max_mm).with_dot_fill(options.hybrid_dots).with_movement(options.hybrid_movement)),
         other => return Err(format!("no depth source for {} yet", other.label())),
     };
     let mut depth = depth;

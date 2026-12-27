@@ -97,6 +97,9 @@ same convention.
    disparity.
 3. **Fine match**: in the same rectified row of the right image, find the sub-pixel position
    whose wrapped phase equals the left pixel's phase, within ±1.5 px of the coarse winner.
+   **The fringe images are about 30 ms older than the speckle pair** [C, from the movement in four handheld recordings], so
+   with a moving scanner the two disagree by up to 6 px all over the picture. `movement.rs` measures that per picture and
+   starts the search there (`docs/reports/2026-12-27-hybrid-time-gap.md`).
 4. **Filters**:
    - local speckle contrast, winner score and uniqueness margin against the best non-adjacent
      disparity

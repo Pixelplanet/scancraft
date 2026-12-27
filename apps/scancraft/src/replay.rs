@@ -231,9 +231,9 @@ pub struct PassReplay {
     /// The settings each session was decoded with.
     #[cfg(test)]
     pub decoded_with: Vec<ScanConfig>,
-    /// The settings, the laser line rule and the Hybrid HD dot fill each session was tracked with.
+    /// The settings, the laser line rule and the Hybrid HD rules (dot fill, movement) each session was tracked with.
     #[cfg(test)]
-    pub tracked_with: Vec<(ScanConfig, bool, scancraft_pipeline::hybrid::DotFill)>,
+    pub tracked_with: Vec<(ScanConfig, bool, scancraft_pipeline::hybrid::DotFill, bool)>,
     /// Per-row registration gates and successful second-frame relocations for the audit.
     #[cfg(test)]
     registration_audit: Vec<(usize, bool)>,
@@ -414,6 +414,12 @@ pub(crate) fn session_spans(record: &scancraft_io::capture::CaptureRecord, pass_
 /// reproduced. The pipeline then applies `SCANCRAFT_MARKER_LINE_PIECES` over this.
 pub(crate) fn session_line_pieces(segment: Option<&scancraft_io::capture::CaptureSegment>) -> bool {
     segment.is_some_and(|s| scancraft_pipeline::marker_line_pieces_recorded(&s.settings))
+}
+
+/// Whether a recorded Hybrid HD session followed the scanner's movement
+/// (`scancraft_pipeline::PipelineOptions::hybrid_movement`); one from before that did not.
+pub(crate) fn session_hybrid_movement(segment: Option<&scancraft_io::capture::CaptureSegment>) -> bool {
+    segment.and_then(|s| s.settings.get("hybrid_movement")).and_then(serde_json::Value::as_bool).unwrap_or(false)
 }
 
 /// The colour-geometry options a replayed session runs with: its record's
@@ -869,6 +875,7 @@ pub(crate) fn replay_log(
                 None => session_colour_geometry(s)?,
             },
             hybrid_dots: scancraft_pipeline::hybrid_dots_recorded(s.map_or(&serde_json::Value::Null, |s| &s.settings))?,
+            hybrid_movement: session_hybrid_movement(s),
             turntable_pass_region: previous_turntable_region.filter(|_| s.is_some_and(|s| s.continued)),
             ..Default::default()
         };
@@ -887,7 +894,7 @@ pub(crate) fn replay_log(
         }
         let mut pipeline = scancraft_pipeline::pipeline_with(&config, min_mm, max_mm, &options)?;
         #[cfg(test)]
-        tracked_with.push((config.clone(), options.marker_line_pieces, options.hybrid_dots));
+        tracked_with.push((config.clone(), options.marker_line_pieces, options.hybrid_dots, options.hybrid_movement));
         // Optional serial-stage benchmark. Preparation still runs on this
         // thread, outside the live worker's processing interval. Report its
         // time separately so this cannot be mistaken for throughput.

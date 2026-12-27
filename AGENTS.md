@@ -1455,3 +1455,7 @@ driver 71 + revopoint 213, app 1013 passed, Windows cross-check exit 0. No Windo
   20 pictures. Color live, 8 runs each: wrong pictures kept 21 -> 0. Report `2026-12-27-hand-turned-slip.md`.
 - 2026-12-27 (branch `agent/combined-1227`) — Crash with a pass of more than 5.6 million points fixed: the points of
   a layer are split over several graphics buffers, and a graphics error no longer ends the app (open-issues 4.22).
+- 2026-12-27 (branch `agent/hybrid-time-gap`) — Handheld Hybrid HD lost pictures although the object was in view: the
+  fringes are about 30 ms older than the dots, so movement shifts them past the matcher's 1.5 px search. The shift is
+  measured per picture (`scancraft-hybrid/src/movement.rs`): 390 -> 140 lost pictures in four recorded passes. Capture
+  setting `hybrid_movement`; report `2026-12-27-hybrid-time-gap.md`, open-issues 4.24.

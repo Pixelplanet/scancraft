@@ -1920,3 +1920,13 @@ app: the scene that caused it is left out until something else is shown, with a 
 card in `crates/scancraft-render/src/scene.rs` (skipped without one).
 
 Open: a mesh over the graphics card's own limit is not drawn and only the log says so.
+
+### 4.24 Hybrid HD, handheld: pictures lost because the fringes are older than the dots (2026-12-27) — fixed, not tried live
+
+The fringe images are taken about 30 ms before the dots. A moving scanner shifts them against each other by up to 6 px, and
+the matcher looked only 1.5 px around the dots' match, so whole pictures lost their depth. Now the shift is measured
+per picture (`crates/scancraft-hybrid/src/movement.rs`, `docs/reports/2026-12-27-hybrid-time-gap.md`). Four handheld
+passes: 390 lost pictures -> 140, about 15 % more points. New passes record the rule; older ones replay as they ran, and
+Track Again uses it.
+
+Open: the colour picture's own time against the fringes.
