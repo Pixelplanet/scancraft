@@ -2193,6 +2193,11 @@ impl Window {
 
     /// Presses a key for one pass, as eframe delivers it.
     fn key(w: &mut Window, key: egui::Key, modifiers: egui::Modifiers) {
+        // egui reads the modifiers from ModifiersChanged events, not from the key event, so a
+        // shortcut test must deliver them the way a keyboard does.
+        if modifiers != egui::Modifiers::NONE {
+            w.pending.events.push(egui::Event::ModifiersChanged(modifiers));
+        }
         w.pending.events.push(egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers });
         w.frame();
     }
