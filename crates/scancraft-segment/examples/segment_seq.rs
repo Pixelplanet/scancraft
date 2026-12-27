@@ -248,9 +248,11 @@ fn main() -> Result<()> {
     let models = ModelFiles::for_variant(args.variant, &args.model_dir);
     let runtime_files = RuntimeFiles::ort_1244_dml_from_dir(&args.runtime_dir);
 
+    // Keeping no encoded pictures is how the live mask runs.
+    let config = PostprocessConfig { run_as_chain: args.vision_cache == Some(0), ..PostprocessConfig::default() };
     let load_t0 = std::time::Instant::now();
     let runtime = OrtRuntime::init(&runtime_files)?;
-    let (mut segmenter, self_test) = Sam2VideoSegmenter::load(&runtime, &models, args.backend, PostprocessConfig::default())?;
+    let (mut segmenter, self_test) = Sam2VideoSegmenter::load(&runtime, &models, args.backend, config)?;
     let load_ms = load_t0.elapsed().as_secs_f32() * 1000.0;
 
     println!("Variant: {} ({})", args.variant.display_name(), args.model_dir.display());

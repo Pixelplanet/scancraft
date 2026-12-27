@@ -72,23 +72,23 @@ impl Sam2Graphs {
     /// Verifies `models` SHA-256 digests and loads all four ONNX graphs onto `provider`.
     pub fn load(runtime: &OrtRuntime, models: &ModelFiles, provider: ActiveProvider) -> Result<Self> {
         models.verify_all()?;
-        Ok(Self::load_preverified(runtime, models, provider)?.0)
+        Ok(Self::load_preverified(runtime, models, provider, false)?.0)
     }
 
     /// Loads all four ONNX graphs onto `provider` assuming `models` have already been verified, and on a graphics card
-    /// the chain that runs them without pauses (`None` if the card cannot do it).
-    pub(crate) fn load_preverified(runtime: &OrtRuntime, models: &ModelFiles, provider: ActiveProvider) -> Result<(Self, Option<GpuChain>)> {
+    /// the chain that runs them without pauses if `with_chain` asks for it (`None` if the card cannot do it).
+    pub(crate) fn load_preverified(runtime: &OrtRuntime, models: &ModelFiles, provider: ActiveProvider, with_chain: bool) -> Result<(Self, Option<GpuChain>)> {
         let constants = ModelConstants::from_file(&models.constants_json.path)?;
         let opt = GraphOptimizationLevel::Level3;
 
         // On a card, all graphs share one queue, so that they can work as a chain (`GpuChain`).
         let queue = match &provider {
-            ActiveProvider::DirectMl { device_id, .. } => runtime
+            ActiveProvider::DirectMl { device_id, .. } if with_chain => runtime
                 .dml_queue(*device_id)
                 .and_then(|q| runtime.dml_builder(&q, opt).map(|_| q))
                 .map_err(|e| log::warn!("AI graphs run one by one, no shared queue on {provider}: {e}"))
                 .ok(),
-            ActiveProvider::Cpu => None,
+            _ => None,
         };
         let open = |path: &std::path::Path| match &queue {
             Some(q) => Ok(runtime.dml_builder(q, opt)?.commit_from_file(path)?),

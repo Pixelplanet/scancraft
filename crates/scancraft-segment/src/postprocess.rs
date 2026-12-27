@@ -24,6 +24,10 @@ pub struct PostprocessConfig {
     /// (`tools/sam2/validate_sam2_video.py`) validates that behaviour, so the default is `false`.
     /// Prompted frames are always written.
     pub skip_low_quality_memory: bool,
+    /// Prepares the graphs to run as one chain on a graphics card, without waiting in between (live mask). It is used
+    /// while no encoded pictures are kept (`Sam2VideoSegmenter::set_vision_cache_capacity(0)`); preparing it takes
+    /// time and memory on the card, so AI Segment leaves it off.
+    pub run_as_chain: bool,
 }
 
 impl Default for PostprocessConfig {
@@ -36,6 +40,7 @@ impl Default for PostprocessConfig {
             min_object_score: 0.0,
             min_foreground_pixels: 16,
             skip_low_quality_memory: false,
+            run_as_chain: false,
         }
     }
 }
@@ -76,6 +81,8 @@ pub struct FrameTimings {
     pub memory_encoder_ms: f32,
     pub postprocess_ms: f32,
     pub total_ms: f32,
+    /// The graphs ran as a chain: the first three stages have the meaning above.
+    pub chained: bool,
 }
 
 /// Binary 2D segmentation mask (`0` = background, `255` = foreground).

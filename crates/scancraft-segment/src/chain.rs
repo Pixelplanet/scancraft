@@ -41,15 +41,27 @@ pub(crate) struct GpuChain {
     decoder: (Session, IoBinding),
     memory: IoBinding,
     no_wait: RunOptions<NoSelectedOutputs>,
+    #[cfg(test)]
+    pub(crate) fault: Option<MemoryFault>,
+}
+
+/// What a test lets the memory step do wrong.
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum MemoryFault {
+    Fails,
+    WrongValues,
 }
 
 impl GpuChain {
     /// The chain for `graphs`, whose sessions must have been created on `queue`.
     pub(crate) fn new(runtime: &OrtRuntime, queue: &DmlQueue, models: &ModelFiles, graphs: &Sam2Graphs) -> Result<Self> {
-        let ActiveProvider::DirectMl { device_id, .. } = &graphs.provider else {
+        if !matches!(graphs.provider, ActiveProvider::DirectMl { .. }) {
             return Err(SegmentError::InvalidInput("the chain needs a graphics card".into()));
-        };
-        let on_card = MemoryInfo::new(AllocationDevice::DIRECTML, *device_id, AllocatorType::Device, MemoryType::Default)?;
+        }
+        // DirectML calls its memory device 0 whichever card it runs on. With the number of a second card here, no
+        // allocator is found and every run fails.
+        let on_card = MemoryInfo::new(AllocationDevice::DIRECTML, 0, AllocatorType::Device, MemoryType::Default)?;
         let in_main_memory = MemoryInfo::new(AllocationDevice::CPU, 0, AllocatorType::Device, MemoryType::CPUOutput)?;
         let bound = |session: &Session, outputs: &[&str], place: &MemoryInfo<'_>| -> Result<IoBinding> {
             let mut binding = session.create_binding()?;
@@ -80,6 +92,8 @@ impl GpuChain {
             to_map: { let b = bound(&to_map, &["out"], &on_card)?; (to_map, b) },
             decoder: { let b = bound(&decoder, &["high_res_masks", "iou_scores", "object_pointer", "object_score_logits"], &in_main_memory)?; (decoder, b) },
             no_wait,
+            #[cfg(test)]
+            fault: None,
         })
     }
 
@@ -136,6 +150,12 @@ impl GpuChain {
         self.memory.bind_input("is_mask_from_pts", &Tensor::from_array(([1usize], vec![false]))?)?;
         let outputs = graphs.memory_encoder.run_binding(&self.memory)?;
         let values = |name: &str| -> Result<Vec<f32>> { Ok(outputs[name].try_extract_tensor::<f32>()?.1.to_vec()) };
+        #[cfg(test)]
+        match self.fault {
+            Some(MemoryFault::Fails) => return Err(SegmentError::InvalidInput("test fault".into())),
+            Some(MemoryFault::WrongValues) => return Ok((values("memory_tokens")?.iter().map(|v| 5.0 - 8.0 * v).collect(), values("memory_pos_enc")?)),
+            None => {}
+        }
         Ok((values("memory_tokens")?, values("memory_pos_enc")?))
     }
 }

@@ -44,6 +44,9 @@ fn fast_rgb_fingerprint(data: &[u8]) -> u64 {
 /// Minimum DirectML-vs-CPU IoU required by the adapter self-test.
 pub const SELF_TEST_MIN_IOU: f32 = 0.98;
 
+/// Raised whenever the graphs run differently enough that a stored timing no longer holds (2: as a chain on a card).
+pub const ENGINE_REVISION: u32 = 2;
+
 /// Per-variant evaluation entry emitted by [`Sam2VideoSegmenter::load_fastest_variant`].
 #[derive(Debug, Clone)]
 pub struct VariantBenchmark {
@@ -161,7 +164,7 @@ impl Sam2VideoSegmenter {
 
         match preference {
             ExecutionPreference::Cpu => {
-                let graphs = Sam2Graphs::load_preverified(runtime, models, ActiveProvider::Cpu)?;
+                let graphs = Sam2Graphs::load_preverified(runtime, models, ActiveProvider::Cpu, false)?;
                 Ok((Self::from_graphs(graphs, config), None))
             }
             ExecutionPreference::DirectMl { device_id } => {
@@ -172,7 +175,8 @@ impl Sam2VideoSegmenter {
                     .find(|a| a.device_id == id)
                     .map(|a| a.name.clone())
                     .unwrap_or_else(|| format!("DXGI adapter {id}"));
-                let graphs = Sam2Graphs::load_preverified(runtime, models, ActiveProvider::DirectMl { device_id: id, adapter_name })?;
+                let provider = ActiveProvider::DirectMl { device_id: id, adapter_name };
+                let graphs = Sam2Graphs::load_preverified(runtime, models, provider, config.run_as_chain)?;
                 let mut seg = Self::from_graphs(graphs, config);
                 if seg.chain.is_some() {
                     let one_by_one = run_self_test_clip(&mut seg)?;
@@ -185,7 +189,7 @@ impl Sam2VideoSegmenter {
                 let adapters = enumerate_dxgi_adapters();
                 let mut last_report = None;
                 if !adapters.is_empty() {
-                    let mut cpu_ref = Self::from_graphs(Sam2Graphs::load_preverified(runtime, models, ActiveProvider::Cpu)?, config.clone());
+                    let mut cpu_ref = Self::from_graphs(Sam2Graphs::load_preverified(runtime, models, ActiveProvider::Cpu, false)?, config.clone());
                     let cpu_clip = run_self_test_clip(&mut cpu_ref)?;
 
                     for adapter in adapters {
@@ -193,14 +197,14 @@ impl Sam2VideoSegmenter {
                             device_id: adapter.device_id,
                             adapter_name: adapter.name.clone(),
                         };
-                        match Sam2Graphs::load_preverified(runtime, models, provider.clone()) {
+                        match Sam2Graphs::load_preverified(runtime, models, provider.clone(), config.run_as_chain) {
                             Ok(graphs) => {
                                 let mut cand = Self::from_graphs(graphs, config.clone());
                                 match run_self_test_clip(&mut cand) {
                                     Ok(cand_clip) => {
                                         let report = compare_self_test(provider.clone(), &cpu_clip, &cand_clip);
                                         if report.passed {
-                                            cand.check_chain(&cpu_clip);
+                                            cand.check_chain(&cand_clip);
                                             cand.reset();
                                             return Ok((cand, Some(report)));
                                         }
@@ -238,7 +242,7 @@ impl Sam2VideoSegmenter {
                     return Ok((cpu_ref, last_report));
                 }
 
-                let cpu = Self::from_graphs(Sam2Graphs::load_preverified(runtime, models, ActiveProvider::Cpu)?, config);
+                let cpu = Self::from_graphs(Sam2Graphs::load_preverified(runtime, models, ActiveProvider::Cpu, false)?, config);
                 Ok((cpu, None))
             }
         }
@@ -256,16 +260,24 @@ impl Sam2VideoSegmenter {
         }
     }
 
-    /// Keeps the chain only if its masks agree with `reference`: some drivers may not cope with it.
-    fn check_chain(&mut self, reference: &ClipOutput) {
+    /// Keeps the chain only if its masks agree with the graphs run one by one: some drivers may not cope with it.
+    /// `one_by_one` is the self-test clip this segmenter has just done that way; its memory is still in the bank. A
+    /// third picture follows here, the first one that reads the memory the chain itself has written.
+    fn check_chain(&mut self, one_by_one: &ClipOutput) {
         if self.chain.is_none() {
             return;
         }
         let provider = self.provider().clone();
-        let outcome = self.without_vision_cache(run_self_test_clip).map(|clip| compare_self_test(provider.clone(), reference, &clip));
+        let third = synthetic_test_frame(76, 64);
+        let outcome = self.propagate(2, &third).and_then(|expected| {
+            let (clip, chained) = self.without_vision_cache(|seg| Ok::<_, SegmentError>((run_self_test_clip(seg)?, seg.propagate(2, &third)?)))?;
+            Ok((compare_self_test(provider.clone(), one_by_one, &clip), expected.mask.iou(&chained.mask)))
+        });
         match outcome {
-            Ok(report) if report.passed => return,
-            Ok(report) => log::warn!("AI graphs run one by one on {provider}: the chain's self-test {}", report.message),
+            Ok((report, third_iou)) if report.passed && third_iou >= SELF_TEST_MIN_IOU => return,
+            Ok((report, third_iou)) => {
+                log::warn!("AI graphs run one by one on {provider}: the chain's self-test {}, third picture IoU={third_iou:.4}", report.message)
+            }
             Err(e) => log::warn!("AI graphs run one by one on {provider}: {e}"),
         }
         self.chain = None;
@@ -292,6 +304,8 @@ impl Sam2VideoSegmenter {
         if candidates.is_empty() {
             return Err(SegmentError::InvalidInput("no model variants supplied".into()));
         }
+        // Timed as the live mask runs, whoever asks: the result is kept and shown for it.
+        let config = PostprocessConfig { run_as_chain: true, ..config };
         let mut benchmarks = Vec::with_capacity(candidates.len());
         let mut best_gpu: Option<(f32, ModelVariant, Self)> = None;
         let mut best_cpu: Option<(f32, ModelVariant, Self)> = None;
@@ -432,17 +446,20 @@ impl Sam2VideoSegmenter {
         let model_size = self.graphs.constants.image_size;
 
         if prompt.is_none() && self.vision_cache.cap == 0 && self.chain.is_some() {
-            match self.follow_on_card(frame_index, image) {
-                Ok((tf, preprocess_ms, step)) => {
-                    let timings = FrameTimings {
-                        preprocess_ms,
-                        vision_encoder_ms: step.submit_vision_ms,
-                        memory_attention_ms: step.submit_attention_ms,
-                        mask_decoder_ms: step.decode_and_wait_ms,
-                        ..FrameTimings::default()
-                    };
-                    return self.finish_step(frame_index, total_t0, tf, Features::Card(step.feats2), step.decoded, timings, false, store_in_memory);
-                }
+            // The bank only changes once everything has worked, so after an error the same picture is done one by one.
+            let chained = self.follow_on_card(frame_index, image).and_then(|(tf, preprocess_ms, step)| {
+                let timings = FrameTimings {
+                    preprocess_ms,
+                    vision_encoder_ms: step.submit_vision_ms,
+                    memory_attention_ms: step.submit_attention_ms,
+                    mask_decoder_ms: step.decode_and_wait_ms,
+                    chained: true,
+                    ..FrameTimings::default()
+                };
+                self.finish_step(frame_index, total_t0, tf, Features::Card(step.feats2), step.decoded, timings, false, store_in_memory)
+            });
+            match chained {
+                Ok(mask) => return Ok(mask),
                 Err(e) => {
                     log::warn!("AI graphs run one by one from now on: {e}");
                     self.chain = None;
@@ -717,6 +734,44 @@ mod tests {
         assert_eq!(cache.len(), 0);
         cache.push(key(9), tf(), feats());
         assert_eq!(cache.len(), 0);
+    }
+
+    /// With the real model (`#[ignore]`): a memory step that fails on the card costs no picture, and one that writes
+    /// wrong values is found by the check at loading.
+    #[test]
+    #[ignore]
+    fn a_broken_memory_step_on_the_card_ends_the_chain_not_the_mask() {
+        use crate::chain::MemoryFault;
+        use crate::manifest::RuntimeFiles;
+        // Loading a model checks its files, which another test counts.
+        let _guard = crate::manifest::tests::HASH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let ai = std::path::PathBuf::from(std::env::var("LOCALAPPDATA").unwrap()).join("ScanCraft/ai");
+        let runtime = OrtRuntime::init(&RuntimeFiles::ort_1244_dml_from_dir(ai.join("runtime/ort-1.24.4-dml"))).unwrap();
+        let files = ModelFiles::for_variant(ModelVariant::Sam21Tiny512Mem2Fp16, ai.join("models").join(ModelVariant::Sam21Tiny512Mem2Fp16.dir_name()));
+        let config = PostprocessConfig { run_as_chain: true, ..PostprocessConfig::default() };
+        let load = || Sam2VideoSegmenter::load(&runtime, &files, ExecutionPreference::DirectMl { device_id: None }, config.clone()).unwrap().0;
+        let run = |seg: &mut Sam2VideoSegmenter| {
+            let clip = run_self_test_clip(seg).unwrap();
+            (clip.f1, seg.propagate(2, &synthetic_test_frame(76, 64)).unwrap())
+        };
+
+        let mut seg = load();
+        let (_, expected) = run(&mut seg);
+        assert!(!expected.timings.chained, "encoded pictures are kept: one by one");
+        seg.set_vision_cache_capacity(0);
+        let (_, chained) = run(&mut seg);
+        assert!(chained.timings.chained && chained.mask.iou(&expected.mask) >= 0.999);
+
+        seg.chain.as_mut().expect("the chain works on this card").fault = Some(MemoryFault::Fails);
+        let (first, after) = run(&mut seg);
+        assert!(seg.chain.is_none() && !first.timings.chained && !after.timings.chained);
+        assert!(after.mask.iou(&expected.mask) >= 0.999, "IoU {}", after.mask.iou(&expected.mask));
+
+        let mut seg = load();
+        seg.chain.as_mut().expect("the chain works on this card").fault = Some(MemoryFault::WrongValues);
+        let one_by_one = run_self_test_clip(&mut seg).unwrap();
+        seg.check_chain(&one_by_one);
+        assert!(seg.chain.is_none(), "wrong memory values must be noticed");
     }
 
     #[test]

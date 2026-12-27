@@ -145,7 +145,8 @@ fn chained_graphs_give_the_same_masks_as_one_by_one() {
         let files = ModelFiles::for_variant(variant, &dir);
         let run = |cache: usize| {
             let preference = ExecutionPreference::DirectMl { device_id: None };
-            let (mut seg, _) = Sam2VideoSegmenter::load(&runtime, &files, preference, PostprocessConfig::default()).expect("load");
+            let config = PostprocessConfig { run_as_chain: cache == 0, ..PostprocessConfig::default() };
+            let (mut seg, _) = Sam2VideoSegmenter::load(&runtime, &files, preference, config).expect("load");
             seg.set_vision_cache_capacity(cache);
             let at = |i: u64| 80 + 6 * i as usize;
             (0..12u64)
@@ -164,6 +165,7 @@ fn chained_graphs_give_the_same_masks_as_one_by_one() {
         let (one_by_one, chained) = (run(8), run(0));
         for (a, b) in one_by_one.iter().zip(&chained) {
             let iou = a.mask.iou(&b.mask);
+            assert_eq!((a.timings.chained, b.timings.chained), (false, !matches!(a.frame_index, 0 | 7)), "frame {}", a.frame_index);
             assert!(iou >= 0.999, "{} frame {}: IoU {iou}", variant.dir_name(), a.frame_index);
             assert!((a.iou_score - b.iou_score).abs() < 0.01 && a.status == b.status);
         }

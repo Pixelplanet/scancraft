@@ -220,6 +220,9 @@ pub struct LiveAiSummary {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub provider: Option<String>,
     pub frames_segmented: u64,
+    /// Pictures whose graphs ran as one chain on a graphics card. For these the vision and memory attention times are
+    /// only the time to submit, and the decoder time holds the wait for all three. 0 in older records.
+    pub frames_chained: u64,
     pub frames_skipped_busy: u64,
     pub sam_mean_ms: f32,
     pub sam_preprocess_mean_ms: f32,
@@ -784,6 +787,7 @@ mod tests {
             variant: Some("sam21-tiny-512-mem2-fp16".into()),
             provider: Some("DirectML (GPU 0)".into()),
             frames_segmented: 12,
+            frames_chained: 11,
             frames_skipped_busy: 3,
             sam_mean_ms: 108.2,
             sam_preprocess_mean_ms: 4.1,
