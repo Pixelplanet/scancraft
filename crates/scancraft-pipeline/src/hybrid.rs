@@ -4,7 +4,7 @@
 use crate::{DepthSource, FrameGeometry};
 use scancraft_core::{BackProjection, DepthMap, PointCloud, SensorFrame};
 pub use scancraft_hybrid::DotFill;
-use scancraft_hybrid::{hybrid_depth_filled, HybridParams};
+use scancraft_hybrid::{hybrid_depth_moving, movement::Movement, HybridParams};
 
 pub struct HybridStereoDepth {
     pub params: HybridParams,
@@ -12,11 +12,17 @@ pub struct HybridStereoDepth {
     fill: PointCloud,
     /// The last frame's depth image with that surface in it ([`DepthSource::object_geometry`]).
     filled: Option<DepthMap>,
+    /// When the last frame was taken and how it moved ([`Movement::believable`]).
+    before: Option<(u64, Movement)>,
 }
+
+/// A frame's geometry for tracking and fusion (pixels the fringes place), the surface that only the
+/// dots place, which is fused but not tracked on, the depth image of both, and how it moved.
+pub(crate) type HybridGeometry = (FrameGeometry, PointCloud, Option<DepthMap>, Option<Movement>);
 
 impl HybridStereoDepth {
     pub fn new(min_mm: f32, max_mm: f32) -> Self {
-        Self { params: HybridParams { min_mm, max_mm, ..HybridParams::default() }, fill: PointCloud::new(), filled: None }
+        Self { params: HybridParams { min_mm, max_mm, ..HybridParams::default() }, fill: PointCloud::new(), filled: None, before: None }
     }
 
     /// What pixels without a usable fringe phase give ([`crate::PipelineOptions::hybrid_dots`]).
@@ -24,15 +30,34 @@ impl HybridStereoDepth {
         self.params.dot_fill = dot_fill;
         self
     }
+
+    /// Whether the fringes are looked for where the movement took them ([`crate::PipelineOptions::hybrid_movement`]).
+    pub fn with_movement(mut self, follow: bool) -> Self {
+        self.params.follow_movement = follow;
+        self
+    }
+
+    /// The frame's geometry once its movement fits the frame before; keeps what goes with it.
+    fn keep(&mut self, frame: &SensorFrame, (geometry, fill, filled, movement): HybridGeometry) -> Option<FrameGeometry> {
+        if let Some(movement) = movement {
+            let before = self.before.as_ref().and_then(|(ms, m)| Some((m, frame.timestamp_ms.checked_sub(*ms)?)));
+            let believable = movement.believable(before);
+            self.before = Some((frame.timestamp_ms, movement));
+            if !believable {
+                (self.fill, self.filled) = (PointCloud::new(), None);
+                return None;
+            }
+        }
+        (self.fill, self.filled) = (fill, filled);
+        Some(geometry)
+    }
 }
 
-/// The frame's geometry for tracking and fusion (pixels the fringes place) and the surface that
-/// only the dots place, which is fused but not tracked on, with the depth image of both.
-fn geometry(frame: &SensorFrame, params: &HybridParams) -> Option<(FrameGeometry, PointCloud, Option<DepthMap>)> {
+fn geometry(frame: &SensorFrame, params: &HybridParams) -> Option<HybridGeometry> {
     let ir = frame.ir.as_ref().filter(|ir| ir.rectified)?;
     let (right, rig) = (ir.right.as_ref()?, ir.rig.as_ref()?);
     let stereo = scancraft_core::prof::span("hybrid.stereo");
-    let (depth, filled) = hybrid_depth_filled(&ir.left, right, frame.fringes.as_ref(), rig, params);
+    let (depth, filled, movement) = hybrid_depth_moving(&ir.left, right, frame.fringes.as_ref(), rig, params);
     drop(stereo);
     let _cloud = scancraft_core::prof::span("hybrid.cloud");
     let cloud = depth.to_point_cloud(params.min_mm, params.max_mm);
@@ -42,7 +67,7 @@ fn geometry(frame: &SensorFrame, params: &HybridParams) -> Option<(FrameGeometry
     let fill = filled.as_ref().map_or_else(PointCloud::new, |f| {
         f.to_point_cloud_of(&BackProjection::new(params.min_mm, params.max_mm), |i| depth.data[i] == 0)
     });
-    Some((FrameGeometry { cloud, depth: Some(depth), depth_cropped: false }, fill, filled))
+    Some((FrameGeometry { cloud, depth: Some(depth), depth_cropped: false }, fill, filled, movement))
 }
 
 struct HybridPrepare(HybridParams);
@@ -65,11 +90,7 @@ impl DepthSource for HybridStereoDepth {
 
     fn process_prepared(&mut self, frame: &SensorFrame, work: crate::PreparedGeometry) -> Option<FrameGeometry> {
         match work {
-            crate::PreparedGeometry::StereoFilled(geometry) => {
-                let (geometry, fill, filled) = geometry?;
-                (self.fill, self.filled) = (fill, filled);
-                Some(geometry)
-            }
+            crate::PreparedGeometry::StereoFilled(geometry) => self.keep(frame, geometry?),
             _ => self.process(frame),
         }
     }
@@ -90,9 +111,7 @@ impl DepthSource for HybridStereoDepth {
     }
 
     fn process(&mut self, frame: &SensorFrame) -> Option<FrameGeometry> {
-        let (geometry, fill, filled) = geometry(frame, &self.params)?;
-        (self.fill, self.filled) = (fill, filled);
-        Some(geometry)
+        self.keep(frame, geometry(frame, &self.params)?)
     }
 }
 
@@ -363,6 +382,39 @@ mod tests {
             }
         }
         (left, right, FringeImages { left: fl, right: fr }, truth)
+    }
+
+    #[test]
+    fn a_fast_approach_is_followed_from_the_second_picture_on() {
+        // 5 mm nearer every 47 ms; the fringes are older than the dots, so they see the wall farther away.
+        let rig = Arc::new(hybrid_rig());
+        let z = |i: u64| 320.0 - 5.0 * i as f32;
+        let picture = |i: u64| {
+            let (left, right, ..) = render_slide(&rig, 0.0, &|_| z(i), &|_| false);
+            let (.., fringes, _) = render_slide(&rig, 0.0, &|_| z(i) + 5.0 * scancraft_hybrid::movement::GAP_MS / 47.0, &|_| false);
+            let mut f = SensorFrame::new(i, 1000 + 47 * i);
+            f.ir = Some(IrImages { left, right: Some(right), rectified: true, rig: Some(rig.clone()) });
+            f.fringes = Some(fringes);
+            f
+        };
+        for pooled in [false, true] {
+            let mut source = super::HybridStereoDepth::new(200.0, 450.0).with_dot_fill(DotFill::WeakFringes).with_movement(true);
+            let preparer = source.preparer(false).unwrap();
+            let mut run = |f: &SensorFrame| if pooled { let work = preparer.prepare(f).unwrap(); source.process_prepared(f, work) } else { source.process(f) };
+            assert!(run(&picture(0)).is_none(), "nothing says yet which way the scanner goes");
+            for i in 1..4 {
+                let g = run(&picture(i)).unwrap_or_else(|| panic!("picture {i} is dropped"));
+                let depth = g.depth.unwrap();
+                let mut seen: Vec<f32> = (8..112).flat_map(|y| (160..300).map(move |x| (x, y))).filter_map(|(x, y)| depth.get_depth_mm(x, y)).collect();
+                seen.sort_by(f32::total_cmp);
+                let (n, mid) = (seen.len(), seen[seen.len() / 2]);
+                assert!(n > 10_000 && (mid - z(i) - 3.2).abs() < 0.2, "picture {i}: {n} px at {mid} mm, the fringes saw {}", z(i) + 3.2);
+            }
+            // After a long pause the picture stands alone again.
+            let mut late = picture(4);
+            late.timestamp_ms += 2000;
+            assert!(run(&late).is_none());
+        }
     }
 
     /// One end-to-end Hybrid HD pass over a synthetic IR pair with a dark patch: the dots fill

@@ -3048,6 +3048,7 @@ impl ScanCraftApp {
             colour_geometry_version: self.colour_geometry_version_override,
             one_layer: false,
             hybrid_dots: Default::default(),
+            hybrid_movement: true,
             colour_ahead: None,
         }
     }
@@ -6609,10 +6610,12 @@ impl ScanCraftApp {
             settings["colour_geometry_version"] = serde_json::json!(version);
         }
         let pass = self.passes.iter_mut().find(|p| p.id == id)?;
-        // Hybrid HD: how it treats weak fringes, and whether the pass fuses into one layer. A
-        // replay reads both; a session without them ran before the rules.
+        // Hybrid HD: how it treats weak fringes, whether it follows the scanner's movement, and
+        // whether the pass fuses into one layer. A replay reads them; a session without them ran
+        // before the rules.
         if scan_config.light == scancraft_driver::LightSource::HybridHd {
             settings["hybrid_dots"] = scancraft_pipeline::hybrid_dots_record(worker.hybrid_dots).into();
+            settings["hybrid_movement"] = worker.hybrid_movement.into();
             settings["one_layer_fusion"] = pass.meta.one_layer_fusion.into();
         }
         let tracker = format!("{:?}", project::tracker_config(scan_config, pass.meta.device.as_ref(), pass.meta.dense_marker_fusion, pass.meta.one_layer_fusion));

@@ -3778,12 +3778,13 @@ fn align_pass_refuses_while_a_track_again_result_waits_and_replace_closes_a_stal
 
 // ------------------------------------------------------------------ Hybrid HD rules
 
-/// A capture record from before the Hybrid HD rules: no `hybrid_dots` / `one_layer_fusion`
-/// entries, so a replay runs without them.
+/// A capture record from before the Hybrid HD rules: no `hybrid_dots` / `hybrid_movement` /
+/// `one_layer_fusion` entries, so a replay runs without them.
 fn strip_hybrid_rules(record: &mut CaptureRecord) {
     let strip = |s: &mut serde_json::Value| {
         if let Some(o) = s.as_object_mut() {
             o.remove("hybrid_dots");
+            o.remove("hybrid_movement");
             o.remove("one_layer_fusion");
         }
     };
@@ -3827,6 +3828,7 @@ fn track_again_on_an_old_hybrid_pass_uses_todays_rules_and_says_so_in_the_pass()
         let said = &log.record.captures[0].settings;
         assert_eq!(said["hybrid_dots"].as_str(), Some("weak_fringes"));
         assert_eq!(said["one_layer_fusion"].as_bool(), Some(true));
+        assert_eq!(said["hybrid_movement"].as_bool(), Some(true));
     }
     // ... and the pass is made one from before them: no entries, no flag.
     let mut i = input(&app, id, as_recorded(&app, id));
@@ -3853,6 +3855,7 @@ fn track_again_on_an_old_hybrid_pass_uses_todays_rules_and_says_so_in_the_pass()
         DotFill::WeakFringes,
         "the dot fill a new Hybrid HD pass runs with"
     );
+    assert!(r.tracked_with[0].3, "a new Hybrid HD pass follows the scanner's movement");
     // And the pass it proposes says so.
     assert!(!old_meta.one_layer_fusion);
     assert!(
@@ -3896,6 +3899,7 @@ fn a_replay_uses_the_hybrid_rules_its_record_names_and_one_without_them_does_not
         DotFill::WeakFringes,
         "the recorded dot fill"
     );
+    assert!(r.tracked_with[0].3, "the recorded movement rule");
     // The same recording without the entries (a pass from before the rules): without them.
     let mut old = i.log.clone();
     strip_hybrid_rules(&mut old.record);
@@ -3917,6 +3921,7 @@ fn a_replay_uses_the_hybrid_rules_its_record_names_and_one_without_them_does_not
         DotFill::Off,
         "no dot fill recorded"
     );
+    assert!(!r.tracked_with[0].3, "no movement rule recorded");
     release(&mut app);
     let _ = std::fs::remove_dir_all(&dir);
 }
