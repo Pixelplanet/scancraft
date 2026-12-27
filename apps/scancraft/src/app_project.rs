@@ -797,7 +797,9 @@ fn recover_save(dir: &std::path::Path) -> Result<Option<String>, String> {
         log::info!("save recovery in {}: {n}", dir.display());
     }
     if let Some(refused) = settled.refused {
-        return Err(refused);
+        // Finding D (run 5): what was settled before the refusal is not lost either.
+        let notices = (!settled.notices.is_empty()).then(|| settled.notices.join(" · "));
+        return Err(with_recovery(refused, &notices));
     }
     let mut message: Option<String> = None;
     for n in settled.notices {
@@ -818,6 +820,15 @@ fn remove_staged_unless_record_kept(staged: &RawStaged, copied: &[PathBuf], root
     }
     staged.remove_created();
     workdir::remove_copies(copied);
+}
+
+/// Finding D (run 5): the sentences of a settle that ran before a failed step are not lost — the
+/// error carries them.
+fn with_recovery(error: String, recovery: &Option<String>) -> String {
+    match recovery {
+        Some(r) => format!("{error} · {r}"),
+        None => error,
+    }
 }
 
 /// Content of every project-owned file a read-only open can read, before and after that read.
@@ -2718,7 +2729,10 @@ impl ScanCraftApp {
                         // An interrupted save is settled first (the working folder is this tab's
                         // own): a recorded swap is finished, anything else is set aside.
                         let recovery = recover_save(&dir)?;
-                        let staged_raw = require_raw_staged(staging.as_deref(), &dir)?;
+                        let staged_raw = match require_raw_staged(staging.as_deref(), &dir) {
+                            Ok(r) => r,
+                            Err(e) => return Err(with_recovery(e, &recovery)),
+                        };
                         let write_note = match input.write(name.clone(), &dir, None, &staged_raw.renames) {
                             Ok(n) => join_notice(recovery, n),
                             Err(e) => {
@@ -2726,7 +2740,7 @@ impl ScanCraftApp {
                                 // recordings behind — unless its record is kept, whose swap a
                                 // later open may finish (the originals stay in staging either way).
                                 remove_staged_unless_record_kept(&staged_raw, &[], &dir);
-                                return Err(e);
+                                return Err(with_recovery(e, &recovery));
                             }
                         };
                         let mut work = work.lock().map_err(|_| "the working folder is unavailable".to_string())?;
@@ -2938,7 +2952,7 @@ impl ScanCraftApp {
                                 log::warn!("the never-saved pass folders of {} were not copied to {}: {e}", old.display(), target.display());
                                 note = Some(format!(" · the never-saved scans were not copied from {} ({e}); they stay there", old.display()));
                             }
-                            Err(e) => return Err(e.to_string()),
+                            Err(e) => return Err(with_recovery(e.to_string(), &recovery)),
                         }
                         match workdir::copy_item_files(old, &target, Item::RawRecordings) {
                             Ok(mut c) => {
@@ -2950,7 +2964,7 @@ impl ScanCraftApp {
                                 let msg = format!(" · the raw recordings were not copied from {} ({e}); they stay there", old.display());
                                 (all, Some(note.map_or(msg.clone(), |n| format!("{n}{msg}"))))
                             }
-                            Err(e) => return Err(e.to_string()),
+                            Err(e) => return Err(with_recovery(e.to_string(), &recovery)),
                         }
                     }
                     _ => (Vec::new(), None),
@@ -2962,7 +2976,7 @@ impl ScanCraftApp {
                     Ok(r) => r,
                     Err(e) => {
                         workdir::remove_copies(&copied);
-                        return Err(e);
+                        return Err(with_recovery(e, &recovery));
                     }
                 };
                 let write_note = match input.write(name.clone(), &target, old_dir.as_deref(), &staged_raw.renames) {
@@ -2973,7 +2987,7 @@ impl ScanCraftApp {
                         // originals stay in staging; the live capture record is put back by
                         // SaveInput::write).
                         remove_staged_unless_record_kept(&staged_raw, &copied, &target);
-                        return Err(e);
+                        return Err(with_recovery(e, &recovery));
                     }
                 };
                 // The project is complete only now: identical destinations let the sources go.

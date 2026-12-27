@@ -352,6 +352,16 @@ fn held_sentence(path: &Path) -> String {
 /// failure before the record deletes this save's own folder; a failure during the swap puts
 /// everything back at once (rule 3) and says the project on disk is unchanged; only when putting
 /// back fails too does the record stay (the state after a crash).
+/// Finding D (run 5): what settling an earlier interrupted save did is never lost — every error
+/// after the settle carries its sentences as well, so the user reads both.
+fn with_settled_notices(error: String, notices: &[String]) -> String {
+    if notices.is_empty() {
+        error
+    } else {
+        format!("{error} · {}", notices.join(" · "))
+    }
+}
+
 pub fn save_set<T>(
     root: &Path,
     project_rel: impl FnOnce() -> Result<String, String>,
@@ -366,14 +376,20 @@ pub fn save_set<T>(
     let Some(_guard) = try_root(root) else { return Err(busy_sentence()) };
     let settled = settle_locked(root, true);
     if let Some(refused) = settled.refused {
-        return Err(refused);
+        return Err(with_settled_notices(refused, &settled.notices));
     }
-    let project_rel = project_rel()?;
+    let project_rel = project_rel().map_err(|e| with_settled_notices(e, &settled.notices))?;
     if !record_path_ok(&project_rel) {
-        return Err(format!("{project_rel} is not a project file inside the project folder"));
+        return Err(with_settled_notices(
+            format!("{project_rel} is not a project file inside the project folder"),
+            &settled.notices,
+        ));
     }
-    let (dir, owner) = create_save_folder(root)?;
-    let (out, mut notices) = run_save(root, &dir, &owner, &project_rel, save)?;
+    let (dir, owner) = create_save_folder(root).map_err(|e| with_settled_notices(e, &settled.notices))?;
+    let (out, mut notices) = match run_save(root, &dir, &owner, &project_rel, save) {
+        Ok(ok) => ok,
+        Err(e) => return Err(with_settled_notices(e, &settled.notices)),
+    };
     let mut all = settled.notices;
     all.append(&mut notices);
     Ok((out, all))

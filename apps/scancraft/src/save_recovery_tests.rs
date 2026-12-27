@@ -1480,3 +1480,94 @@ fn a_a_failed_save_with_a_kept_record_keeps_its_staged_raw_recording() {
     opened.shutdown();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Finding D (run 5), app side, folder arm: a save that fails after settling an earlier
+/// interrupted save says what the settle did as well. The tab's own folder holds an
+/// unresolvable record (set aside: "may hold files of two saves"), and the save then fails on
+/// an obstacle. On the unfixed code only the save's own error was shown.
+#[test]
+fn d_a_failed_save_says_what_the_settle_did() {
+    let dir = temp_dir("d-failed-save-says-settle");
+    let mut app = app();
+    add_fixed_pass(&mut app, 1, table_and_block(), Transform::default());
+    let target = dir.join("Part");
+    app.save_project(target.clone());
+    finish_job(&mut app);
+    assert!(app.status.starts_with("Saved"), "{}", app.status);
+    let project_file = std::fs::read_dir(&target)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .find(|n| n.ends_with(".scancraft"))
+        .expect("the project file");
+    // An interrupted save in the tab's own folder that can neither be finished nor put back: a
+    // staged file is lost and its place was written by somebody else.
+    let staged: Vec<(&str, &[u8])> = vec![(project_file.as_str(), b"new project file"), ("pass-1/views.bin", b"new views!!")];
+    let save_folder = scancraft_io::fsutil::save::interrupted_save_for_test(&target, &project_file, &staged, &[]);
+    std::fs::remove_file(save_folder.join("pass-1/views.bin")).unwrap();
+    std::fs::write(target.join("pass-1/views.bin"), b"foreign views!").unwrap();
+    // A second pass whose keyframes cannot be put in place: a directory sits where they go.
+    add_fixed_pass(&mut app, 2, table_and_block(), Transform::default());
+    std::fs::create_dir_all(target.join("pass-2/keyframes.bin")).unwrap();
+    app.save_project(target.clone());
+    finish_job(&mut app);
+    assert!(app.status.contains("Could not save"), "{}", app.status);
+    assert!(
+        app.status.contains("may hold files of two saves"),
+        "the settle's sentence survives the failed save: {}",
+        app.status
+    );
+    assert!(
+        std::fs::read_dir(&target).unwrap().flatten().any(|e| e.file_name().to_string_lossy().starts_with("unfinished-save-")),
+        "the set-aside folder is kept: {}",
+        app.status
+    );
+    // The obstacle gone, the next save works.
+    std::fs::remove_dir_all(target.join("pass-2/keyframes.bin")).unwrap();
+    app.save_project(target.clone());
+    finish_job(&mut app);
+    assert!(app.status.starts_with("Saved"), "the next save works: {}", app.status);
+    app.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Finding D (run 5), app side, bundle arm: the same in a bundle tab's working folder, which is
+/// the tab's own and never asked about.
+#[test]
+fn d_a_failed_bundle_save_says_what_the_settle_did() {
+    let dir = temp_dir("d-failed-bundle-save-says-settle");
+    let mut app = app();
+    app.prefs.work_root = Some(dir.join("work"));
+    add_fixed_pass(&mut app, 1, table_and_block(), Transform::default());
+    let bundle = dir.join("A.scancraftz");
+    app.save_project(bundle.clone());
+    finish_job(&mut app);
+    assert!(app.status.starts_with("Saved"), "{}", app.status);
+    let work = app.project.store.work_dir().expect("the bundle working folder");
+    let project_file = std::fs::read_dir(&work)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .find(|n| n.ends_with(".scancraft"))
+        .expect("the project file");
+    let staged: Vec<(&str, &[u8])> = vec![(project_file.as_str(), b"new project file"), ("pass-1/views.bin", b"new views!!")];
+    let save_folder = scancraft_io::fsutil::save::interrupted_save_for_test(&work, &project_file, &staged, &[]);
+    std::fs::remove_file(save_folder.join("pass-1/views.bin")).unwrap();
+    std::fs::write(work.join("pass-1/views.bin"), b"foreign views!").unwrap();
+    add_fixed_pass(&mut app, 2, table_and_block(), Transform::default());
+    std::fs::create_dir_all(work.join("pass-2/keyframes.bin")).unwrap();
+    app.save_project(bundle.clone());
+    finish_job(&mut app);
+    assert!(app.status.contains("Could not save"), "{}", app.status);
+    assert!(
+        app.status.contains("may hold files of two saves"),
+        "the settle's sentence survives the failed save: {}",
+        app.status
+    );
+    std::fs::remove_dir_all(work.join("pass-2/keyframes.bin")).unwrap();
+    app.save_project(bundle.clone());
+    finish_job(&mut app);
+    assert!(app.status.starts_with("Saved"), "the next save works: {}", app.status);
+    app.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
