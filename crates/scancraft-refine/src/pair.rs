@@ -110,23 +110,6 @@ impl Look {
             .fold(0.0, f64::max)
     }
 
-    /// Per-pair conflict and the sample weight that may be pooled with other pairs. Directions
-    /// with fewer than 30 judged points get no weight, so many tiny samples cannot add up to a
-    /// contradiction that no single pair supports. The weighted mean of these conflicts is the
-    /// aggregate rule used by group evidence and single-frame proof.
-    pub fn evidence(&self) -> (f64, usize) {
-        let weight = (0..2)
-            .map(|k| {
-                if self.judged[k] >= 30 {
-                    self.judged[k]
-                } else {
-                    0
-                }
-            })
-            .sum();
-        (self.conflict(), weight)
-    }
-
     pub fn total(&self) -> (usize, usize) {
         (
             self.through[0] + self.through[1],
@@ -669,13 +652,7 @@ mod tests {
             covered: [judged, 0],
         };
         assert_eq!(look(29, 10).conflict(), 0.0, "too few points judged");
-        assert_eq!(
-            look(29, 10).evidence(),
-            (0.0, 0),
-            "tiny samples do not pool"
-        );
         assert_eq!(look(100, 1).conflict(), 0.0, "one point seen through");
         assert_eq!(look(100, 2).conflict(), 0.02);
-        assert_eq!(look(100, 2).evidence(), (0.02, 100));
     }
 }
