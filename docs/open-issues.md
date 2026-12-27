@@ -1910,13 +1910,24 @@ Open:
   accessors); its known limits stay the library report's (a 10° jump half-way and a half pass turned by 72°
   can be left wrong or worse while reported as changed; finding 6 of the third review).
 
-### 4.22 AI Object: easier to reach and use (owner, 2026-12-27) — Clean and the names built, Scan stage next
+### 4.22 AI Object: easier to reach and use (owner, 2026-12-27) — Clean and Scan built, window and real models not tried
 
 The owner's wish: "better integration of the AI object segmentation … more userfriendly to reach and use". Built on
 `agent/ai-easy`: one name and icon on both stages, one click in Clean instead of three steps (lost pictures have no
 vote, everything that goes is red and counted, every way out stops the run), the engine's figures in a closed Details
-fold. Names and texts: `docs/architecture/ui-wording.md` (AI Object, Picture, AI models, Details). Checked with a
-stand-in for the models only: the real models, a graphics card and the window have not been tried.
+fold. On Scan: Capture Everything / Only the Object in Scan Setup and in the card, a large colour picture to click the
+object in, one state behind every message, what was left out and why after Stop, the object forgotten with the scanner
+and the project. Report: [2026-12-27-ai-object-easy](reports/2026-12-27-ai-object-easy.md). Names and texts:
+`docs/architecture/ui-wording.md` (AI Object, Picture, AI models, Details, Capture, Choose the Object).
+
+Open:
+
+- **Try it in the window with the real models and the scanner** (all tests use stand-ins and the simulator): the look
+  of the large picture and of the Capture row, whether the live preview keeps up with the larger picture (also over
+  Wi-Fi), and the message for a computer without a suitable graphics card.
+- Clean's 3D view while the tool is open (only its pass shown) has no test of its own.
+- Seen on the way, not part of this: the Check Pass tests fail now and then in full runs on the laptop, other ones each
+  time, also on the commit the branch started from (65bf4411: 1 and 5 of 33 in two runs). The three that failed in the last full run passed when run alone.
 
 Decided for later, not in this round:
 

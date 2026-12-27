@@ -1460,3 +1460,11 @@ driver 71 + revopoint 213, app 1013 passed, Windows cross-check exit 0. No Windo
   the tool follow when it ended); starts on the best picture, works on the selected pass, offers the next one. The
   models sit behind `ai_segment::PictureFinder`, tests use a stand-in. Not tried with the real models or in a window.
   Left out: open-issues 4.22.
+- 2026-12-27 (branch `agent/ai-easy`, part 2) — **AI Object on Scan**: "Capture: Everything / Only the Object" in Scan
+  Setup and in the card, with the reason and one button where the setup cannot do it; the ribbon button is the switch; a
+  large colour picture to click the object in (`ui_ai_choose.rs`, `app_only_object.rs`); one state behind dock, card,
+  caption and alert; after Stop how many frames were left out and why; the choice ends with the scanner, the tab and the
+  project. What is captured did not change. AI Models from both cards, Remove asks first, the app goes on after an
+  install, tests can no longer touch installed models. Simulator and stand-ins only, layout looked at off screen; real
+  models, scanner and window not tried. Suite 1113 passed, 3 unstable Check Pass tests failed (they pass alone). Report
+  `2026-12-27-ai-object-easy.md`, open-issues 4.22.
