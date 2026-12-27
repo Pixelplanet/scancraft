@@ -720,13 +720,15 @@ impl ScanCraftApp {
                 self.say(Tone::Error, "A pass's tracker is unavailable");
                 return;
             };
+            let (keyframes, places) = crate::project::tracker_frames(&t);
             stored.push(crate::project::StoredPass {
                 id: p.id,
                 name: p.name.clone(),
                 frames: p.frames,
                 visible: true,
                 meta: p.meta.clone(),
-                keyframes: t.keyframes().iter().map(scancraft_slam::Keyframe::to_data).collect(),
+                keyframes,
+                places,
                 surface: p.surface.clone(),
                 edit: p.edit.clone(),
                 rgb_keyframes: p.rgb_keyframes.clone(),

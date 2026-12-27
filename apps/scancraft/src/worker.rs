@@ -200,6 +200,8 @@ pub struct WorkerConfig {
     pub hybrid_movement: bool,
     /// Cross Lines + Color / Feature: `scancraft_pipeline::PipelineOptions::wide_dots`.
     pub wide_dots: bool,
+    /// Cross Lines + Color / Feature: `scancraft_pipeline::PipelineOptions::dot_place`.
+    pub dot_place: bool,
     /// Tests: override whether the colour feature search runs ahead on the frame pool in a pass
     /// whose frames wait for the live AI mask (`None`: on, as the live app runs it; `Some(false)`
     /// measures every frame in place, to compare both ways).
@@ -717,6 +719,7 @@ pub async fn scan_worker_in(
         hybrid_dots: config.hybrid_dots,
         hybrid_movement: config.hybrid_movement,
         wide_dots: config.wide_dots,
+        dot_place: config.dot_place,
         turntable_pass_region: markers.turntable_region,
         // The colour feature search runs ahead on the frame pool while the frames wait for the
         // live AI mask (`mask_wait.rs`); a test can turn it off to compare both ways.
@@ -1343,6 +1346,7 @@ pub async fn scan_worker_in(
             }
         }
         t.report_fusion_frames(false);
+        pipeline.keep_place(&mut t);
     }
     pipeline.finish();
     if let Some((c, seg)) = capture.as_ref() {
@@ -2221,6 +2225,7 @@ mod tests {
             one_layer: new_rules && scancraft_pipeline::one_layer_default(&config),
             hybrid_dots: scancraft_pipeline::hybrid_dots_default(new_rules && scancraft_pipeline::one_layer_default(&config)),
             wide_dots: new_rules && scancraft_pipeline::wide_dots_default(&config),
+            dot_place: new_rules && scancraft_pipeline::dot_place_default(&config),
             ..worker_config()
         };
         let tracker = new_tracker(&worker);
@@ -2259,7 +2264,7 @@ mod tests {
     }
 
     fn worker_config() -> WorkerConfig {
-        WorkerConfig { min_mm: 150.0, max_mm: 420.0, point_pitch_mm: 1.0, imu_to_sensor: None, laser_metro: None, live_mask_off: None, transport: None, marker_line_pieces: false, colour_geometry_version: None, one_layer: false, hybrid_dots: Default::default(), hybrid_movement: false, wide_dots: false, colour_ahead: None }
+        WorkerConfig { min_mm: 150.0, max_mm: 420.0, point_pitch_mm: 1.0, imu_to_sensor: None, laser_metro: None, live_mask_off: None, transport: None, marker_line_pieces: false, colour_geometry_version: None, one_layer: false, hybrid_dots: Default::default(), hybrid_movement: false, wide_dots: false, dot_place: false, colour_ahead: None }
     }
 
     #[test]
@@ -3204,6 +3209,39 @@ mod tests {
         assert!(comparison.max_translation_mm < 0.01);
         assert_eq!(replay.tracker.fused_points().len(), tracker.lock().unwrap().fused_points().len());
         std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    /// Cross Lines on the dot pattern: when the capture ends, what a later one finds its place on is with
+    /// the pass; with the rule off (as before it) nothing is. (The simulator draws no laser lines: a
+    /// frame stored before stands for what the pass would fuse.)
+    #[test]
+    fn a_dot_pass_keeps_its_place_frames_when_the_capture_ends() {
+        let config = scancraft_driver::ScanConfig {
+            light: scancraft_driver::LightSource::CrossLines,
+            tracking: scancraft_driver::TrackingMode::Feature,
+            color_texture: true,
+            ..Default::default()
+        };
+        let motion = MockMotion { paper: 1, ..Default::default() };
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        for dot_place in [true, false] {
+            let mut tracker = Tracker::new();
+            tracker.register_frame(&MockDevice::scan_frame(&config, &motion, 1).depth.unwrap().to_point_cloud(150.0, 420.0));
+            assert_eq!(tracker.keyframes().len(), 1);
+            let tracker = Arc::new(std::sync::Mutex::new(tracker));
+            let worker = WorkerConfig { wide_dots: true, dot_place, ..worker_config() };
+            let (send, frames) = mpsc::channel(8);
+            let (ui, mut updates) = mpsc::channel(8);
+            let task = rt.spawn(scan_worker(frames, ui, worker, config.clone(), tracker.clone(), Arc::new(AtomicBool::new(false)),
+                Arc::new(LiveAiState::with_backend(Arc::new(BrokenBackend))), None, MarkerPlan::default()));
+            rt.spawn(async move { while updates.recv().await.is_some() {} });
+            for i in 1..=6 {
+                send.blocking_send(MockDevice::scan_frame(&config, &motion, i)).unwrap();
+            }
+            drop(send);
+            rt.block_on(task).unwrap();
+            assert_eq!(tracker.lock().unwrap().has_place_frames(), dot_place);
+        }
     }
 
     #[test]

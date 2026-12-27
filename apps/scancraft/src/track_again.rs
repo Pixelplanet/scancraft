@@ -264,6 +264,15 @@ pub fn moved_keyframes(tracker: &Tracker, t: &Transform) -> Vec<Keyframe> {
         .collect()
 }
 
+/// What Continue Pass finds its place on, moved with the frames.
+pub fn moved_places(tracker: &Tracker, t: &Transform) -> Vec<scancraft_slam::PlaceFrame> {
+    let mut places = tracker.place_frames();
+    for p in &mut places {
+        p.frame.pose = scancraft_align::compose(t, &p.frame.pose);
+    }
+    places
+}
+
 pub fn move_pictures(pictures: &mut [scancraft_color::RgbKeyframe], t: &Transform) {
     for p in pictures {
         p.sensor_pose = scancraft_align::compose(t, &p.sensor_pose);
@@ -1014,6 +1023,7 @@ pub fn run(input: RunInput, progress: &Progress) -> Result<TrackResult, String> 
         o.hybrid_dots = scancraft_pipeline::hybrid_dots_default(scancraft_pipeline::one_layer_default(&options.config(&meta.scan_config)));
         o.hybrid_movement = true;
         o.wide_dots = scancraft_pipeline::wide_dots_default(&options.config(&meta.scan_config));
+        o.dot_place = scancraft_pipeline::dot_place_default(&options.config(&meta.scan_config));
     };
     let colour_geometry = scancraft_pipeline::ColourGeometryOptions::for_capture_version(
         crate::worker::COLOUR_GEOMETRY_VERSION_FOR_NEW_PASSES,
@@ -1117,6 +1127,7 @@ pub fn run(input: RunInput, progress: &Progress) -> Result<TrackResult, String> 
     let own_points = tracker.fused_points();
     if let Some(t) = link.transform().filter(|t| *t != Transform::default()) {
         let keyframes = moved_keyframes(&tracker, &t);
+        let places = moved_places(&tracker, &t);
         // The run's own model is not needed any more: not both at once in memory.
         drop(tracker);
         let config = options.config(&meta.scan_config);
@@ -1125,6 +1136,7 @@ pub fn run(input: RunInput, progress: &Progress) -> Result<TrackResult, String> 
             crate::project::tracker_config(&config, meta.device.as_ref(), fresh.dense_marker_fusion, fresh.one_layer_fusion),
             keyframes,
         );
+        tracker.set_place_frames(places);
         move_pictures(&mut pictures, &t);
         move_markers(&mut markers, &t);
         // The capture volume goes into the pass's frame with the keyframes and pictures: Continue

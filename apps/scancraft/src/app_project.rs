@@ -332,13 +332,13 @@ impl SaveInput {
         let mut trackers: Vec<(u32, SharedTracker)> = Vec::with_capacity(passes.len());
         for (id, pass_name, frames, visible, meta, tracker, surface, edit, rgb_keyframes, mask, markers) in passes {
             trackers.push((id, tracker));
-            stored.push(StoredPass { id, name: pass_name, frames, visible, meta, keyframes: Vec::new(), surface, edit, rgb_keyframes, mask, markers });
+            stored.push(StoredPass { id, name: pass_name, frames, visible, meta, keyframes: Vec::new(), surface, edit, rgb_keyframes, mask, markers, places: Vec::new() });
         }
         let project = StoredProject { name, reference, next_pass_id, passes: stored, merged: None, merged_table_cut, cleaned: None, mesh: None, settings, notes };
-        let mut keyframes_of = |id: u32| -> Result<Vec<scancraft_slam::KeyframeData>, String> {
+        let mut keyframes_of = |id: u32| -> Result<project::TrackerFrames, String> {
             let tracker = trackers.iter().find(|(i, _)| *i == id).map(|(_, t)| t).ok_or_else(|| format!("pass {id} has no tracker"))?;
             let t = tracker.lock().map_err(|_| "A pass's tracker is unavailable".to_string())?;
-            Ok(t.keyframes().iter().map(scancraft_slam::Keyframe::to_data).collect())
+            Ok(project::tracker_frames(&t))
         };
         let (not_brought, notices) = project::save_keeping_with(
             dir,

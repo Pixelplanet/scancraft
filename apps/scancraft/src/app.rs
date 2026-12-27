@@ -3090,6 +3090,7 @@ impl ScanCraftApp {
             hybrid_dots: Default::default(),
             hybrid_movement: true,
             wide_dots: false,
+            dot_place: false,
             colour_ahead: None,
         }
     }
@@ -3364,6 +3365,7 @@ impl ScanCraftApp {
                     // pass; an older pass that is continued goes on without it.
                     config.hybrid_dots = scancraft_pipeline::hybrid_dots_default(self.passes.iter().any(|p| p.id == id && p.meta.one_layer_fusion));
                     config.wide_dots = scancraft_pipeline::wide_dots_default(&scan_config);
+                    config.dot_place = scancraft_pipeline::dot_place_default(&scan_config);
                     let session = if self.marker_maps.capturing() { None } else { self.begin_capture_record(id, &scan_config, &config, &start, verb == "Continuing") };
                     self.active_segment = session.as_ref().map(|(_, seg)| *seg);
                     // The recording describes itself from the start (calibration, stream layout,
@@ -6685,9 +6687,11 @@ impl ScanCraftApp {
             settings["hybrid_movement"] = worker.hybrid_movement.into();
             settings["one_layer_fusion"] = pass.meta.one_layer_fusion.into();
         }
-        // Cross Lines + Color / Feature: how the dot pattern is tracked on.
+        // Cross Lines + Color / Feature: how the dot pattern is tracked on, and what a continued
+        // pass finds its place on.
         if scancraft_pipeline::wide_dots_default(scan_config) {
             settings["wide_dots"] = worker.wide_dots.into();
+            settings["dot_place"] = worker.dot_place.into();
         }
         let tracker = format!("{:?}", project::tracker_config(scan_config, pass.meta.device.as_ref(), pass.meta.dense_marker_fusion, pass.meta.one_layer_fusion));
         let capture = pass.meta.capture.get_or_insert_with(crate::capture::CaptureLog::shared).clone();
@@ -16372,6 +16376,7 @@ pub(crate) mod tests {
             rgb_keyframes: kfs,
             mask: None,
             markers: Vec::new(),
+            places: Vec::new(),
         };
         let stored = crate::project::StoredProject {
             name: "desk-scene".into(),
@@ -16444,6 +16449,7 @@ pub(crate) mod tests {
             rgb_keyframes: kfs,
             mask: None,
             markers: Vec::new(),
+            places: Vec::new(),
         };
         crate::project::save(
             &dir,
@@ -19909,7 +19915,9 @@ pub(crate) mod tests {
         let config = ScanConfig { tracking: scancraft_driver::TrackingMode::Feature, color_texture: false, ..ScanConfig::default() };
         let id = capture_pass(&mut app, config, 6);
         recorded(&app, id);
-        assert_eq!(capture_of(&app, id).lock().unwrap().record.captures[0].settings["wide_dots"].as_bool(), Some(true));
+        for rule in ["wide_dots", "dot_place"] {
+            assert_eq!(capture_of(&app, id).lock().unwrap().record.captures[0].settings[rule].as_bool(), Some(true), "{rule}");
+        }
         let folder = dir.join("Dots");
         app.save_project(folder.clone());
         wait_for_jobs(&mut app, Duration::from_secs(60));
@@ -23239,6 +23247,77 @@ pub(crate) mod tests {
         assert!(app.passes.iter().find(|p| p.id == id).unwrap().meta.alignment.is_placed());
         assert_eq!(app.start_blocked(), None);
         assert_eq!(app.start_blocked_for_new_pass(id), None, "judged on the pass's own settings");
+    }
+
+    /// Cross Lines tracked on the dot pattern: a pass that kept nothing to find its place on (one from
+    /// before, one without colour pictures, a checked one) is refused with what to do instead; one that
+    /// did can be continued, also after it was saved, opened, or added to another project.
+    #[test]
+    fn a_dot_pass_is_continued_only_with_what_its_place_is_found_on() {
+        use scancraft_driver::{LightSource, TrackingMode};
+        let dir = temp_dir("dot-place");
+        let mut app = pop4_app();
+        app.prefs.work_root = Some(dir.join("work"));
+        let id = capture_pass(&mut app, ScanConfig { color_texture: false, ..ScanConfig::default() }, 6);
+        let places = |app: &ScanCraftApp| app.passes.last().unwrap().tracker.lock().unwrap().place_frames().len();
+        for tracking in [TrackingMode::Color, TrackingMode::Feature] {
+            let p = app.passes.iter_mut().find(|p| p.id == id).unwrap();
+            p.meta.scan_config.light = LightSource::CrossLines;
+            p.meta.scan_config.tracking = tracking;
+            let why = app.continue_refusal(id).expect("nothing to find the place on");
+            assert!(why.contains("find its place") && why.contains("start a new pass"), "{why}");
+            app.continue_scan(id);
+            assert!(app.status.starts_with("Cannot continue") && app.capture == Capture::Idle && app.continue_pass.is_none(), "{}", app.status);
+        }
+        {
+            let mut t = app.passes[0].tracker.lock().unwrap();
+            let frames = t.keyframes().iter().map(|k| scancraft_slam::PlaceFrame { stored: k.id, frame: k.without_points(), picture: [].into() }).collect();
+            t.set_place_frames(frames);
+        }
+        let kept = places(&app);
+        assert!(kept > 0);
+        assert_eq!(app.continue_refusal(id), None);
+        // With a turntable the place is not looked for in the pictures: as it was.
+        app.passes[0].meta.scan_config.turntable_mode = scancraft_driver::TurntableMode::TurntableContinuous;
+        app.passes[0].tracker.lock().unwrap().set_place_frames(Vec::new());
+        assert_eq!(app.locate_blocked(Some(id)), None);
+        app.passes[0].meta.scan_config.turntable_mode = scancraft_driver::TurntableMode::HandheldFreeform;
+        let frames = app.passes[0].keyframes.len();
+        {
+            let mut t = app.passes[0].tracker.lock().unwrap();
+            let frames = t.keyframes().iter().map(|k| scancraft_slam::PlaceFrame { stored: k.id, frame: k.without_points(), picture: [].into() }).collect();
+            t.set_place_frames(frames);
+        }
+        // Discarded frames take theirs along; Undo brings them back.
+        let first = app.passes[0].keyframes[0].id;
+        app.discard_frames_from(id, first);
+        wait_for_jobs(&mut app, JOB_LIMIT);
+        assert_eq!((places(&app), app.passes[0].keyframes.len()), (0, frames));
+        assert!(app.continue_refusal(id).is_some());
+        app.undo();
+        wait_for_jobs(&mut app, JOB_LIMIT);
+        assert_eq!(places(&app), kept);
+
+        let targets = [dir.join("Desk"), dir.join("Desk.scancraftz")];
+        for target in &targets {
+            app.save_project(target.clone());
+            wait_for_jobs(&mut app, Duration::from_secs(60));
+        }
+        release(&mut app);
+        for target in targets {
+            let mut other = self::app();
+            other.prefs.work_root = Some(dir.join("other"));
+            other.open_project(target.clone());
+            wait_for_jobs(&mut other, Duration::from_secs(60));
+            assert_eq!(places(&other), kept, "{}: {}", target.display(), other.status);
+            assert_eq!(other.locate_blocked(Some(id)), None);
+            other.new_tab();
+            other.add_tab_passes(0);
+            wait_for_jobs(&mut other, Duration::from_secs(60));
+            assert_eq!((other.passes.len(), places(&other)), (1, kept), "{}", other.status);
+            release(&mut other);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

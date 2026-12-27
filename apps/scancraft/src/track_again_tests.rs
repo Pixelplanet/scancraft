@@ -588,6 +588,26 @@ fn elsewhere(app: &ScanCraftApp, id: u32, options: Options, s: &Transform) -> Ru
     i
 }
 
+/// The result is moved into the frame of the pass it replaces, and what Continue Pass finds its place
+/// on goes along (the new tracker starts without any).
+#[test]
+fn place_frames_move_with_the_frames_they_belong_to() {
+    let dir = temp_dir("again-places");
+    let mut app = recording_app(&dir);
+    let id = capture_pass(&mut app, plain(TrackingMode::Feature, TurntableMode::HandheldFreeform), 6);
+    let p = app.passes.iter().find(|p| p.id == id).unwrap();
+    let mut t = p.tracker.lock().unwrap();
+    let frames = t.keyframes().iter().map(|k| scancraft_slam::PlaceFrame { stored: k.id, frame: k.without_points(), picture: [].into() }).collect();
+    t.set_place_frames(frames);
+    let s = Transform::from_rotation_translation(glam::Quat::from_rotation_z(0.3), Vec3::new(5.0, -7.0, 11.0));
+    let (moved, places) = (again::moved_keyframes(&t, &s), again::moved_places(&t, &s));
+    assert!(!places.is_empty() && places.len() == moved.len());
+    assert!(places.iter().zip(&moved).all(|(p, k)| p.stored == k.id && p.frame.pose == k.pose && p.frame.pose != t.keyframes()[0].pose));
+    drop(t);
+    release(&mut app);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 fn plain(tracking: TrackingMode, turntable_mode: TurntableMode) -> ScanConfig {
     ScanConfig {
         tracking,

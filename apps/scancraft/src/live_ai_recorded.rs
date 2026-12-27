@@ -215,6 +215,7 @@ fn recorded_hand_turned_live() {
         hybrid_dots: DotFill::WeakFringes,
         hybrid_movement: true,
         wide_dots: false,
+        dot_place: false,
         colour_ahead: None,
     };
     let tracker = new_tracker(&worker);

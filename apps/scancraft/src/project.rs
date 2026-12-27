@@ -10,7 +10,7 @@ use scancraft_align::{FaceDoubt, PassCloud, Quality, View};
 use scancraft_core::{Mesh, Point3D, PointCloud, Transform};
 use scancraft_driver::{DeviceInfo, LightSource, ScanConfig};
 use scancraft_io::project::{self as files, AlignmentRecord, KeyframeRecord, MarkerRecord, OutputRecord, PassRecord, ProjectFile};
-use scancraft_slam::{Keyframe, KeyframeData, NoiseConfig, SurfaceFilter, Tracker, TrackerConfig, POSE_LED_MIN_VIEW_SPREAD_MM};
+use scancraft_slam::{poses_key, Keyframe, KeyframeData, NoiseConfig, PictureFeature, PlaceFrame, SurfaceFilter, Tracker, TrackerConfig, POSE_LED_MIN_VIEW_SPREAD_MM};
 
 use crate::model::{AlignCheck, KeyframeInfo, SharedTracker};
 use crate::app::results::MeshSource;
@@ -877,6 +877,15 @@ pub struct StoredPass {
     pub mask: Option<Arc<crate::isolation::ObjectMask>>,
     /// Its marker map (empty: none).
     pub markers: Vec<PassMarker>,
+    /// What Continue Pass finds the scanner's place on, besides the keyframes (empty: nothing).
+    pub places: Vec<PlaceFrame>,
+}
+
+/// What a pass's tracker holds that is saved.
+pub type TrackerFrames = (Vec<KeyframeData>, Vec<PlaceFrame>);
+
+pub fn tracker_frames(t: &Tracker) -> TrackerFrames {
+    (t.keyframes().iter().map(Keyframe::to_data).collect(), t.place_frames())
 }
 
 /// What a project folder holds.
@@ -966,6 +975,44 @@ fn apply_views(keyframes: &mut [KeyframeData], views: Vec<files::KeyframeViewRec
         });
         kf.registration = rec.registration;
         kf.coarse_voxels = rec.coarse_voxels;
+    }
+}
+
+fn to_place_ref(p: &PlaceFrame) -> files::PlaceFrameRef<'_> {
+    files::PlaceFrameRef {
+        stored: p.stored,
+        frame: to_record_ref(&p.frame),
+        view: to_view_record_ref(&p.frame).unwrap_or(files::KeyframeViewRecordRef { keyframe_id: p.frame.id, view: None, registration: &[], coarse_voxels: None }),
+        picture: p.picture.iter().map(|f| (f.pixel, f.point.to_array(), f.descriptor)).collect(),
+    }
+}
+
+/// The place frames of a saved pass with these keyframes. None if the file is not there, cannot be read
+/// or was written for other poses (an older version changed the pass): the pass then has to do without,
+/// which is only that it cannot be continued.
+fn read_places(dir: &Path, id: u32, keyframes: &[KeyframeData]) -> Vec<PlaceFrame> {
+    let path = dir.join(files::places_path(id));
+    if !path.is_file() {
+        return Vec::new();
+    }
+    match files::read_places(&path) {
+        Ok((key, _)) if key != poses_key(keyframes) => {
+            log::warn!("{} belongs to other frames than the pass has: not used", path.display());
+            Vec::new()
+        }
+        Ok((_, records)) => records
+            .into_iter()
+            .map(|r| {
+                let mut frame = [from_record(r.frame)];
+                apply_views(&mut frame, vec![r.view]);
+                let [frame] = frame;
+                PlaceFrame { stored: r.stored, frame, picture: r.picture.into_iter().map(|(pixel, point, descriptor)| PictureFeature { pixel, point: point.into(), descriptor }).collect() }
+            })
+            .collect(),
+        Err(e) => {
+            log::warn!("{} not read: {e}", path.display());
+            Vec::new()
+        }
     }
 }
 
@@ -1386,7 +1433,7 @@ pub fn save_keeping(dir: &Path, project: &StoredProject, previous: Option<&Path>
         project,
         previous,
         unread,
-        &mut |id| Ok(project.passes.iter().find(|p| p.id == id).map(|p| p.keyframes.clone()).unwrap_or_default()),
+        &mut |id| Ok(project.passes.iter().find(|p| p.id == id).map(|p| (p.keyframes.clone(), p.places.clone())).unwrap_or_default()),
         project.merged.as_ref().map(|(cloud, from)| (cloud, from.as_slice())),
         project.mesh.as_ref(),
     )
@@ -1408,7 +1455,7 @@ pub fn save_keeping_with(
     project: &StoredProject,
     previous: Option<&Path>,
     unread: &Unread,
-    keyframes_of: &mut dyn FnMut(u32) -> Result<Vec<KeyframeData>, String>,
+    keyframes_of: &mut dyn FnMut(u32) -> Result<TrackerFrames, String>,
     merged: Option<(&PointCloud, &[u32])>,
     mesh: Option<&Mesh>,
 ) -> Result<(Vec<String>, Vec<String>), String> {
@@ -1431,7 +1478,7 @@ fn write_project(
     project: &StoredProject,
     previous: Option<&Path>,
     unread: &Unread,
-    keyframes_of: &mut dyn FnMut(u32) -> Result<Vec<KeyframeData>, String>,
+    keyframes_of: &mut dyn FnMut(u32) -> Result<TrackerFrames, String>,
     merged: Option<(&PointCloud, &[u32])>,
     mesh: Option<&Mesh>,
 ) -> Result<Vec<String>, String> {
@@ -1440,7 +1487,7 @@ fn write_project(
     for p in &project.passes {
         // One snapshot of the pass's keyframes, for its record and its two files: copied out of a
         // live tracker one pass at a time, so a save never holds all passes' keyframes at once.
-        let kfs = keyframes_of(p.id)?;
+        let (kfs, places) = keyframes_of(p.id)?;
         let missing = |part: Part| p.meta.unread_part(part).is_some();
         passes.push(PassRecord {
             id: p.id,
@@ -1519,6 +1566,13 @@ fn write_project(
                 writer.write_record(&to_view_record_ref(k).expect("only keyframes with view data are written")).map_err(|e| e.to_string())?;
             }
             writer.finish().map_err(|e| e.to_string())?;
+        }
+        let places_file = dir.join(files::places_path(p.id));
+        if places.is_empty() {
+            fsutil::remove_after(&places_file);
+        } else {
+            let records: Vec<files::PlaceFrameRef> = places.iter().map(to_place_ref).collect();
+            files::write_places(&places_file, poses_key(&kfs), &records).map_err(|e| e.to_string())?;
         }
         match &p.mask {
             Some(mask) => {
@@ -1720,7 +1774,12 @@ pub fn load_readable(path: &Path) -> Result<(StoredProject, Unread), String> {
             parts.push(unread.part(&record.name, Part::Views, vec![files::views_path(record.id)], &e));
             Vec::new()
         });
-        let whole_basis_now = whole_pass_basis(record.frames, kfs.iter().filter(|k| !k.discarded).count(), surface.as_ref().map_or(0, |s| s.points.len()));
+        let keyframes = {
+            let mut kf: Vec<KeyframeData> = kfs.into_iter().map(from_record).collect();
+            apply_views(&mut kf, views);
+            kf
+        };
+        let whole_basis_now = whole_pass_basis(record.frames, keyframes.iter().filter(|k| !k.discarded).count(), surface.as_ref().map_or(0, |s| s.points.len()));
         passes.push(StoredPass {
             id: record.id,
             name: record.name.clone(),
@@ -1761,11 +1820,8 @@ pub fn load_readable(path: &Path) -> Result<(StoredProject, Unread), String> {
                 unread: parts,
                 kept_config,
             },
-            keyframes: {
-                let mut kf: Vec<KeyframeData> = kfs.into_iter().map(from_record).collect();
-                apply_views(&mut kf, views);
-                kf
-            },
+            places: read_places(dir, record.id, &keyframes),
+            keyframes,
             surface,
             edit,
             rgb_keyframes,
@@ -2192,7 +2248,8 @@ pub struct LoadedPass {
 pub fn rebuild(mut stored: StoredPass) -> LoadedPass {
     let config = tracker_config(&stored.meta.scan_config, stored.meta.device.as_ref(), stored.meta.dense_marker_fusion, stored.meta.one_layer_fusion);
     let kfs = std::mem::take(&mut stored.keyframes).into_iter().map(Keyframe::from_data).collect();
-    let tracker = Tracker::from_keyframes(config, kfs);
+    let mut tracker = Tracker::from_keyframes(config, kfs);
+    tracker.set_place_frames(std::mem::take(&mut stored.places));
     let own = match (&stored.edit, &stored.surface) {
         (Some(edit), _) => edit.points.clone(),
         (None, Some(surface)) => surface.points.clone(),
@@ -2290,7 +2347,7 @@ mod tests {
             let worker = crate::worker::WorkerConfig {
                 min_mm: 150.0, max_mm: 450.0, point_pitch_mm: config.accuracy.point_pitch_mm(), imu_to_sensor: None, laser_metro: None,
                 live_mask_off: None, transport: None, marker_line_pieces: false, colour_geometry_version: None, one_layer: true,
-                hybrid_dots: scancraft_pipeline::hybrid_dots_default(true), hybrid_movement: true, wide_dots: scancraft_pipeline::wide_dots_default(&config),
+                hybrid_dots: scancraft_pipeline::hybrid_dots_default(true), hybrid_movement: true, wide_dots: scancraft_pipeline::wide_dots_default(&config), dot_place: false,
                 colour_ahead: None,
             };
             let live = crate::worker::new_tracker(&worker);
@@ -2359,8 +2416,8 @@ mod tests {
             reference: Some(1),
             next_pass_id: 3,
             passes: vec![
-                StoredPass { id: 1, name: "Pass 1".into(), frames: 10, visible: true, meta: reference, keyframes: keyframes.clone(), surface: None, edit: None, rgb_keyframes: Vec::new(), mask: None, markers: Vec::new() },
-                StoredPass { id: 2, name: "Flipped".into(), frames: 20, visible: false, meta: aligned.clone(), keyframes: keyframes.clone(), surface: None, edit: None, rgb_keyframes: Vec::new(), mask: None, markers: Vec::new() },
+                StoredPass { id: 1, name: "Pass 1".into(), frames: 10, visible: true, meta: reference, keyframes: keyframes.clone(), surface: None, edit: None, rgb_keyframes: Vec::new(), mask: None, markers: Vec::new(), places: Vec::new() },
+                StoredPass { id: 2, name: "Flipped".into(), frames: 20, visible: false, meta: aligned.clone(), keyframes: keyframes.clone(), surface: None, edit: None, rgb_keyframes: Vec::new(), mask: None, markers: Vec::new(), places: Vec::new() },
             ],
             merged: Some((merged, vec![1])),
             merged_table_cut: None,
@@ -2421,8 +2478,8 @@ mod tests {
             reference: Some(1),
             next_pass_id: 3,
             passes: vec![
-                StoredPass { id: 1, name: "Pass 1".into(), frames: 4, visible: true, meta: reference, keyframes: keyframes.clone(), surface: None, edit: None, rgb_keyframes: Vec::new(), mask: None, markers: Vec::new() },
-                StoredPass { id: 2, name: "shell.ply".into(), frames: 0, visible: true, meta: imported.clone(), keyframes: Vec::new(), surface: Some(Arc::clone(&s)), edit: None, rgb_keyframes: Vec::new(), mask: None, markers: Vec::new() },
+                StoredPass { id: 1, name: "Pass 1".into(), frames: 4, visible: true, meta: reference, keyframes: keyframes.clone(), surface: None, edit: None, rgb_keyframes: Vec::new(), mask: None, markers: Vec::new(), places: Vec::new() },
+                StoredPass { id: 2, name: "shell.ply".into(), frames: 0, visible: true, meta: imported.clone(), keyframes: Vec::new(), surface: Some(Arc::clone(&s)), edit: None, rgb_keyframes: Vec::new(), mask: None, markers: Vec::new(), places: Vec::new() },
             ],
             merged: None,
             merged_table_cut: None,
@@ -2476,7 +2533,7 @@ mod tests {
             name: "Cleaned".into(),
             reference: Some(1),
             next_pass_id: 2,
-            passes: vec![StoredPass { id: 1, name: "shell.ply".into(), frames: 0, visible: true, meta, keyframes: Vec::new(), surface: Some(Arc::clone(&s)), edit: Some(Arc::clone(&edit)), rgb_keyframes: Vec::new(), mask: None, markers: Vec::new() }],
+            passes: vec![StoredPass { id: 1, name: "shell.ply".into(), frames: 0, visible: true, meta, keyframes: Vec::new(), surface: Some(Arc::clone(&s)), edit: Some(Arc::clone(&edit)), rgb_keyframes: Vec::new(), mask: None, markers: Vec::new(), places: Vec::new() }],
             merged: None,
             merged_table_cut: None,
             cleaned: None,
@@ -2514,7 +2571,7 @@ mod tests {
         through.transform = Transform { rotation: Quat::from_rotation_x(3.0), translation: Vec3::new(10.0, 20.0, -5.0), scale: Vec3::ONE };
         through.alignment = AlignState::Aligned { method: AlignMethod::Auto, quality: None, doubt: Some(weak), check: None, wall: Some(wall) };
         let s = surface();
-        let pass = |id: u32, meta: PassMeta| StoredPass { id, name: format!("p{id}"), frames: 0, visible: true, meta, keyframes: Vec::new(), surface: Some(Arc::clone(&s)), edit: None, rgb_keyframes: Vec::new(), mask: None, markers: Vec::new() };
+        let pass = |id: u32, meta: PassMeta| StoredPass { id, name: format!("p{id}"), frames: 0, visible: true, meta, keyframes: Vec::new(), surface: Some(Arc::clone(&s)), edit: None, rgb_keyframes: Vec::new(), mask: None, markers: Vec::new(), places: Vec::new() };
         let project = StoredProject {
             name: "Wall".into(),
             reference: Some(1),
@@ -2598,6 +2655,7 @@ mod tests {
             rgb_keyframes: Vec::new(),
             mask: None,
             markers: Vec::new(),
+            places: Vec::new(),
         };
         let mut project = StoredProject {
             name: "Doubt".into(),
@@ -2650,7 +2708,7 @@ mod tests {
             let mut meta = PassMeta::imported(format!("{id}.ply"));
             meta.dense_marker_fusion = flag;
             meta.one_layer_fusion = flag;
-            StoredPass { id, name: format!("p{id}"), frames: 0, visible: true, meta, keyframes: Vec::new(), surface: Some(Arc::clone(&s)), edit: None, rgb_keyframes: Vec::new(), mask: None, markers: Vec::new() }
+            StoredPass { id, name: format!("p{id}"), frames: 0, visible: true, meta, keyframes: Vec::new(), surface: Some(Arc::clone(&s)), edit: None, rgb_keyframes: Vec::new(), mask: None, markers: Vec::new(), places: Vec::new() }
         };
         let project = StoredProject {
             name: "Dense".into(),
@@ -2690,7 +2748,7 @@ mod tests {
         let pass = |id: u32, flag: bool| {
             let mut meta = PassMeta::imported(format!("{id}.ply"));
             meta.marker_line_pieces = flag;
-            StoredPass { id, name: format!("p{id}"), frames: 0, visible: true, meta, keyframes: Vec::new(), surface: Some(Arc::clone(&s)), edit: None, rgb_keyframes: Vec::new(), mask: None, markers: Vec::new() }
+            StoredPass { id, name: format!("p{id}"), frames: 0, visible: true, meta, keyframes: Vec::new(), surface: Some(Arc::clone(&s)), edit: None, rgb_keyframes: Vec::new(), mask: None, markers: Vec::new(), places: Vec::new() }
         };
         let project = StoredProject {
             name: "LinePieces".into(),
@@ -2750,7 +2808,7 @@ mod tests {
         let pass = |id: u32, r: Option<scancraft_pipeline::TurntableRegion>| {
             let mut meta = PassMeta::imported(format!("{id}.ply"));
             meta.turntable_region = r;
-            StoredPass { id, name: format!("p{id}"), frames: 0, visible: true, meta, keyframes: Vec::new(), surface: Some(Arc::clone(&s)), edit: None, rgb_keyframes: Vec::new(), mask: None, markers: Vec::new() }
+            StoredPass { id, name: format!("p{id}"), frames: 0, visible: true, meta, keyframes: Vec::new(), surface: Some(Arc::clone(&s)), edit: None, rgb_keyframes: Vec::new(), mask: None, markers: Vec::new(), places: Vec::new() }
         };
         let project = StoredProject {
             name: "TurntableRegion".into(),
@@ -2791,7 +2849,7 @@ mod tests {
         let pass = |id: u32, basis: Option<TrackBasis>| {
             let mut meta = PassMeta::imported(format!("{id}.ply"));
             meta.track_basis = basis;
-            StoredPass { id, name: format!("p{id}"), frames: 0, visible: true, meta, keyframes: Vec::new(), surface: Some(Arc::clone(&s)), edit: None, rgb_keyframes: Vec::new(), mask: None, markers: Vec::new() }
+            StoredPass { id, name: format!("p{id}"), frames: 0, visible: true, meta, keyframes: Vec::new(), surface: Some(Arc::clone(&s)), edit: None, rgb_keyframes: Vec::new(), mask: None, markers: Vec::new(), places: Vec::new() }
         };
         let project = StoredProject {
             name: "Basis".into(),
@@ -2876,6 +2934,7 @@ mod tests {
             rgb_keyframes: Vec::new(),
             mask,
             markers: Vec::new(),
+            places: Vec::new(),
         };
         let project = StoredProject {
             name: "Quality".into(),
@@ -2924,6 +2983,7 @@ mod tests {
             rgb_keyframes: Vec::new(),
             mask: None,
             markers,
+            places: Vec::new(),
         };
         let mut project = StoredProject {
             name: "Markers".into(),
@@ -3019,7 +3079,7 @@ mod tests {
             name: "Old".into(),
             reference: Some(1),
             next_pass_id: 2,
-            passes: vec![StoredPass { id: 1, name: "Pass 1".into(), frames: 1, visible: true, meta, keyframes: Vec::new(), surface: None, edit: None, rgb_keyframes: Vec::new(), mask: None, markers: Vec::new() }],
+            passes: vec![StoredPass { id: 1, name: "Pass 1".into(), frames: 1, visible: true, meta, keyframes: Vec::new(), surface: None, edit: None, rgb_keyframes: Vec::new(), mask: None, markers: Vec::new(), places: Vec::new() }],
             merged: None,
             merged_table_cut: None,
             cleaned: None,
@@ -3074,6 +3134,7 @@ mod tests {
                 rgb_keyframes: vec![kf],
                 mask: None,
                 markers: Vec::new(),
+                places: Vec::new(),
             }],
             merged: None,
             merged_table_cut: None,
@@ -3097,6 +3158,58 @@ mod tests {
         let back = &loaded.passes[0].rgb_keyframes[0];
         assert_eq!((back.id, back.timestamp_ms, back.width, back.height, back.depth_frame_index), (3, 120, 32, 24, 9));
         assert_eq!(&back.jpeg[..2], &[0xff, 0xd8]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// What Continue Pass finds its place on is saved with the pass, and used again only for the very
+    /// poses it was found at.
+    #[test]
+    fn place_frames_are_saved_and_dropped_when_the_poses_are_not_theirs() {
+        let dir = std::env::temp_dir().join(format!("scancraft-app-places-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut tracker = tracker_for(&synthetic::ring(Vec3::ZERO, 0.6, 0.0, 0.5, 5, 260.0));
+        let feature = |i: u16| PictureFeature { pixel: [i, 7], point: Vec3::new(i as f32, 300.0, -0.5), descriptor: [i as u64, 1, 2, u64::MAX] };
+        let place = |k: &Keyframe| {
+            let intrinsics = scancraft_core::PinholeIntrinsics { fx: 500.0, fy: 500.0, cx: 8.0, cy: 6.0 };
+            let view = scancraft_slam::FreeSpaceView::from_u16(16, 12, intrinsics, 1.0, vec![300 + k.id as u16; 16 * 12]);
+            let frame = KeyframeData { view, registration: vec![([k.id as f32, 0.5, 300.0], [0, 127, 0]); 4], coarse_voxels: Some(4), ..k.without_points() };
+            PlaceFrame { stored: k.id, frame, picture: (0..5).map(feature).collect() }
+        };
+        let frames = tracker.keyframes().iter().map(place).collect();
+        tracker.set_place_frames(frames);
+        let (keyframes, places) = tracker_frames(&tracker);
+        assert!(places.len() == 5 && places[0].frame.view.is_some());
+        let pass = StoredPass { id: 1, name: "Pass 1".into(), frames: 5, visible: true, meta: PassMeta::new(ScanConfig::default(), None, PassStart::Moved), keyframes, surface: None, edit: None, rgb_keyframes: Vec::new(), mask: None, markers: Vec::new(), places };
+        let mut project = StoredProject { name: "Desk".into(), reference: None, next_pass_id: 2, passes: vec![pass], merged: None, merged_table_cut: None, cleaned: None, mesh: None, settings: serde_json::json!({}), notes: String::new() };
+        let again = || rebuild(load(&dir).unwrap().passes.remove(0)).tracker;
+        save(&dir, &project).unwrap();
+        let back = again().place_frames();
+        assert_eq!(back.len(), 5);
+        for (a, b) in back.iter().zip(&project.passes[0].places) {
+            assert!(a.stored == b.stored && a.frame == b.frame && a.picture == b.picture);
+        }
+        let file = dir.join(files::places_path(1));
+        let written = std::fs::read(&file).unwrap();
+
+        // An older version changed the pass and left the file it does not know.
+        project.passes[0].keyframes[2].pose.translation.x += 0.01;
+        save(&dir, &project).unwrap();
+        assert!(again().has_place_frames(), "saved with these poses");
+        std::fs::write(&file, &written).unwrap();
+        assert!(!again().has_place_frames(), "the file is of other poses");
+        // Damaged, or not there (a project from before it): the pass opens without.
+        for broken in [&written[..written.len() / 2], b"SC"] {
+            std::fs::write(&file, broken).unwrap();
+            let tracker = again();
+            assert!(!tracker.has_place_frames() && tracker.keyframes().len() == 5);
+        }
+        std::fs::remove_file(&file).unwrap();
+        assert!(!again().has_place_frames());
+        // A pass that lost them loses the file with the next save.
+        std::fs::write(&file, &written).unwrap();
+        project.passes[0].places.clear();
+        save(&dir, &project).unwrap();
+        assert!(!file.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3125,6 +3238,7 @@ mod tests {
                 rgb_keyframes: Vec::new(),
                 mask: None,
                 markers: Vec::new(),
+                places: Vec::new(),
             }],
             merged: None,
             merged_table_cut: None,

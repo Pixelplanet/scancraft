@@ -267,6 +267,7 @@ fn rich_project(v: u32) -> project::StoredProject {
                 rgb_keyframes: if full { (0..v as u64 + 1).map(|k| picture(v, k)).collect() } else { Vec::new() },
                 mask: full.then(|| Arc::new(isolation::ObjectMask::everything(v as u64, 100))),
                 markers: if full { vec![marker(1.0), marker(2.0)] } else { Vec::new() },
+                places: Vec::new(),
             },
             project::StoredPass {
                 id: 2,
@@ -280,6 +281,7 @@ fn rich_project(v: u32) -> project::StoredProject {
                 rgb_keyframes: Vec::new(),
                 mask: None,
                 markers: Vec::new(),
+                places: Vec::new(),
             },
         ],
         merged: full.then(|| (cloud(v as f32, 300), vec![1, 2])),

@@ -116,6 +116,7 @@ fn version_project(version: u32, passes: u32, merged: bool) -> project::StoredPr
                 rgb_keyframes: Vec::new(),
                 mask: None,
                 markers: Vec::new(),
+                places: Vec::new(),
             }
         })
         .collect();

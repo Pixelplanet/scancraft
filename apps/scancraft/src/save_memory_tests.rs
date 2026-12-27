@@ -125,6 +125,7 @@ fn synthetic_project(passes: u32, keyframes: usize, points: usize) -> project::S
                 rgb_keyframes: (0..3).map(|k| picture(id, k)).collect(),
                 mask: None,
                 markers: Vec::new(),
+                places: Vec::new(),
             }
         })
         .collect();

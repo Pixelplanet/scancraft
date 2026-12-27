@@ -387,11 +387,12 @@ pub(crate) fn marker_seed(markers: impl IntoIterator<Item = (Vec3, Option<f32>)>
 }
 
 impl ScanCraftApp {
-    /// Whether a capture that has to find its place by markers lacks the markers to do it:
-    /// laser lines with Marker tracking (or Global Marker without a stored map) are placed by
-    /// markers only. `continue_pass`: the pass to continue, judged on the settings it is captured
-    /// with (`continued_config`: the pass's own scan mode and tracking, not the card's); `None`: a
-    /// new pass with the card's settings (a new pass is a fresh scan: it never has to locate).
+    /// Whether a capture that has to find its place lacks what it finds it by: laser lines with
+    /// Marker tracking (or Global Marker without a stored map) are placed by markers only, those
+    /// tracked on the dot pattern by the frames the pass kept (`Tracker::place_frames`).
+    /// `continue_pass`: the pass to continue, judged on the settings it is captured with
+    /// (`continued_config`: the pass's own scan mode and tracking, not the card's); `None`: a new
+    /// pass with the card's settings (a new pass is a fresh scan: it never has to locate).
     pub(crate) fn locate_blocked(&self, continue_pass: Option<u32>) -> Option<String> {
         let config = match continue_pass {
             Some(id) => super::continued_config(&self.passes.iter().find(|p| p.id == id)?.meta.scan_config, &self.scan_config),
@@ -402,6 +403,17 @@ impl ScanCraftApp {
 
     /// `locate_blocked` for a capture that starts with `config`.
     pub(crate) fn locate_blocked_with(&self, config: &ScanConfig, continue_pass: Option<u32>) -> Option<String> {
+        // Laser lines placed by the dot pattern: on what the pass has kept of it.
+        if let Some(id) = continue_pass.filter(|_| scancraft_pipeline::dot_place_default(config)) {
+            let p = self.passes.iter().find(|p| p.id == id)?;
+            return match p.tracker.try_lock() {
+                // (The last capture leaves it behind when it ends.)
+                Ok(t) if !self.unfinished(id) => {
+                    (!t.has_place_frames()).then(|| format!("{} does not have what the scanner needs to find its place again: start a new pass instead.", p.name))
+                }
+                _ => Some(super::history_ops::STILL_FINISHING.into()),
+            };
+        }
         let stored_map = match continue_pass {
             Some(id) => self.passes.iter().find(|p| p.id == id).is_some_and(|p| p.meta.marker_map.is_some()),
             None => self.marker_map_for_capture(config).is_some(),

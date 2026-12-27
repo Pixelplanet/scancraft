@@ -415,6 +415,13 @@ pub(crate) fn session_wide_dots(segment: Option<&scancraft_io::capture::CaptureS
     segment.and_then(|s| s.settings.get("wide_dots")).and_then(serde_json::Value::as_bool).unwrap_or(false)
 }
 
+/// Whether a session kept what its place is found on and, if it continued the pass, found it there
+/// ([`scancraft_pipeline::PipelineOptions::dot_place`]); a session from before the rule has no entry and
+/// did not.
+pub(crate) fn session_dot_place(segment: Option<&scancraft_io::capture::CaptureSegment>) -> bool {
+    segment.and_then(|s| s.settings.get("dot_place")).and_then(serde_json::Value::as_bool).unwrap_or(false)
+}
+
 /// Whether a recorded session ran the marker detector's line-piece rules: its session settings say
 /// (`marker_line_pieces.enabled`, `scancraft_pipeline::marker_line_pieces_record`); a session
 /// recorded before the rules has no key and replays without them, so its recorded poses are
@@ -897,6 +904,7 @@ pub(crate) fn replay_log(
             hybrid_dots: scancraft_pipeline::hybrid_dots_recorded(s.map_or(&serde_json::Value::Null, |s| &s.settings))?,
             hybrid_movement: session_hybrid_movement(s),
             wide_dots: session_wide_dots(s),
+            dot_place: session_dot_place(s),
             turntable_pass_region: previous_turntable_region.filter(|_| s.is_some_and(|s| s.continued)),
             ..Default::default()
         };
@@ -1316,6 +1324,7 @@ pub(crate) fn replay_log(
         crate::capture::put_frame_fusion(&mut rows, seg as u32, &completed);
         let _ = tracker.take_new_points();
         if pipeline.depth.registration_subsets() > 0 { eprintln!("Registration subsets: {}", pipeline.depth.registration_subsets()); }
+        pipeline.keep_place(&mut tracker);
         pipeline.finish();
         if let Some(overlay) = pipeline.overlay().filter(|o| !o.map.is_empty()) {
             markers = crate::project::PassMarker::merged(&markers, &overlay.map);
@@ -1860,6 +1869,8 @@ mod tests {
         assert!(!session_wide_dots(Some(&session(serde_json::json!({ "wide_dots": false })))));
         assert!(!session_wide_dots(Some(&session(serde_json::json!({ "min_mm": 200.0 })))));
         assert!(!session_wide_dots(None));
+        assert!(session_dot_place(Some(&session(serde_json::json!({ "wide_dots": true, "dot_place": true })))));
+        assert!(!session_dot_place(Some(&session(serde_json::json!({ "wide_dots": true })))));
     }
 
     #[test]

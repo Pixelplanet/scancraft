@@ -320,6 +320,12 @@ fn check_repairs_a_turned_group_and_undo_and_redo_are_bit_for_bit() {
     let turned: HashSet<u64> = turn_frames(&mut app, id, n * 2 / 3..n, 6.0, false).into_iter().collect();
     let good: HashSet<u64> = all.difference(&turned).copied().collect();
     let corrupted = pose_errors(&app, id, &motion, &good);
+    let places = |app: &ScanCraftApp| pass(app, id).tracker.lock().unwrap().place_frames().len();
+    {
+        let mut t = pass(&app, id).tracker.lock().unwrap();
+        let frame = t.keyframes()[0].without_points();
+        t.set_place_frames(vec![scancraft_slam::PlaceFrame { stored: frame.id, frame, picture: [].into() }]);
+    }
     let (mm1, deg1) = worst(&corrupted, &turned);
     println!("turned group: worst {mm1:.2} mm / {deg1:.2} deg against the truth");
     assert!(deg1 > 3.0, "the fault is visible against the truth: {deg1} deg");
@@ -358,6 +364,7 @@ fn check_repairs_a_turned_group_and_undo_and_redo_are_bit_for_bit() {
         assert_eq!(checked.set_aside, set_aside as u64);
         assert!(checked.median_mm > 0.0);
     }
+    assert_eq!(places(&app), 0, "what Continue Pass finds its place on was found at the old poses");
     let new_data = keyframe_data(&app, id);
     assert_eq!(
         new_data.iter().filter(|d| d.discarded).count(),
@@ -380,6 +387,7 @@ fn check_repairs_a_turned_group_and_undo_and_redo_are_bit_for_bit() {
     let new_points = layer_points(&app, id);
     app.undo();
     assert_eq!(keyframe_data(&app, id), old_data, "undo restores the old frames bit for bit");
+    assert_eq!(places(&app), 1);
     assert_eq!(layer_points(&app, id), old_points, "undo restores the old surface bit for bit");
     assert_eq!(state(&app), old_state, "undo restores everything bit for bit");
     assert!(pass(&app, id).meta.pass_checked.is_none(), "undo takes the record back");
