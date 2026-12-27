@@ -150,6 +150,10 @@ pub struct AiPackStatus {
     /// Why the optional mem4 models are missing after the last download of them. Not a problem
     /// for live tracking (mem2 runs): shown as a note, never as the live warning.
     pub optional_models_error: Option<String>,
+    /// The AI is known to run on the processor in Clean / while scanning: no graphics card it can
+    /// use. False while that is not known yet.
+    pub clean_on_processor: bool,
+    pub live_on_processor: bool,
 }
 
 impl AiPackStatus {
@@ -335,6 +339,16 @@ pub struct LiveEngineMeta {
 impl SharedAiEngine {
     pub fn provider_summary(&self) -> Option<String> {
         self.inner.peek(|loaded| format_provider(loaded.segmenter.provider(), loaded.report.as_ref()))
+    }
+
+    /// Whether the loaded models run on the processor; `None` when none are loaded or they are busy.
+    pub fn clean_on_processor(&self) -> Option<bool> {
+        self.inner.peek(|loaded| matches!(loaded.segmenter.provider(), ActiveProvider::Cpu))
+    }
+
+    /// The same for the models that follow the object while scanning.
+    pub fn live_on_processor(&self) -> Option<bool> {
+        self.live.peek_current(&self.live_epoch, |loaded| matches!(loaded.segmenter.provider(), ActiveProvider::Cpu))
     }
 
     pub fn live_summary(&self) -> Option<String> {
@@ -1133,6 +1147,10 @@ pub fn inspect_pack_in(models_dir: &Path, runtime_dir: &Path, engine: Option<&Sh
             }
         });
 
+    let on_processor = |cached: Option<&CachedProvider>| ready && (!directml_present || matches!(cached, Some(CachedProvider::Cpu)));
+    let clean_on_processor = engine.and_then(SharedAiEngine::clean_on_processor).unwrap_or_else(|| on_processor(cache.as_ref().and_then(|c| c.post_scan_provider.as_ref())));
+    let live_on_processor = engine.and_then(SharedAiEngine::live_on_processor).unwrap_or_else(|| on_processor(cache.as_ref().and_then(|c| c.auto_provider.as_ref())));
+
     AiPackStatus {
         models_dir: models_dir.to_path_buf(),
         runtime_dir: runtime_dir.to_path_buf(),
@@ -1156,6 +1174,8 @@ pub fn inspect_pack_in(models_dir: &Path, runtime_dir: &Path, engine: Option<&Sh
         live_warming_up,
         live_models_error: None,
         optional_models_error: None,
+        clean_on_processor,
+        live_on_processor,
     }
 }
 
@@ -1290,6 +1310,7 @@ pub fn install_from_folder_into(source: &Path, models_dir: &Path, runtime_dir: &
 }
 
 pub fn install_from_folder(source: &Path) -> Result<AiPackStatus, String> {
+    installed_models_may_change()?;
     install_from_folder_into(source, &effective_models_dir(), &effective_runtime_dir())
 }
 
@@ -1549,6 +1570,7 @@ fn run_pack_download(
 /// why in [`AiPackStatus::live_models_error`]. Only a missing 1024 px model or runtime fails the
 /// call.
 pub fn download_pack() -> Result<AiPackStatus, String> {
+    installed_models_may_change()?;
     let models_dir = effective_models_dir();
     let runtime_dir = effective_runtime_dir();
     let live_root = live_models_root(&models_dir);
@@ -1591,6 +1613,7 @@ fn finish_pack_download(
 }
 
 fn download_live_variants(variants: &[ModelVariant], optional: bool) -> Result<AiPackStatus, String> {
+    installed_models_may_change()?;
     download_live_variants_with(&NetworkFetcher, variants, optional, &effective_models_dir(), &effective_runtime_dir(), &release_base_url())
 }
 
@@ -1686,8 +1709,15 @@ fn run_tar_extract(archive: &Path, dest_dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Tests press the buttons that install and remove the models. The models of the PC they run on
+/// must never be touched by that.
+fn installed_models_may_change() -> Result<(), String> {
+    if cfg!(test) { Err("tests never change the installed AI models".into()) } else { Ok(()) }
+}
+
 /// Removes the downloaded AI models and runtime binaries from disk.
 pub fn remove_pack(engine: &SharedAiEngine) -> Result<AiPackStatus, String> {
+    installed_models_may_change()?;
     engine.unload();
     let models_dir = effective_models_dir();
     let runtime_dir = effective_runtime_dir();
