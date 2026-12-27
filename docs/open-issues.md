@@ -1984,5 +1984,7 @@ Open:
 - A plain surface close up has few corners: some places need 10-50 pictures or are not found (nothing is added then).
 - Cross Lines + Color takes the scanner's projected light for features of the scene; its poses drift by up to 36 mm
   from those of Feature on this recording, with and without a stop.
+- A continued Color capture that loses its place does not come back by the pictures of the captures before (they are
+  used only at its start): 99 of 214 pictures placed when going on at an early part.
 - Turntable passes in this mode are not covered: they are continued as before, on the laser lines, and most likely
   stay locating (not measured). The desk in their pictures stands still while the object turns.

@@ -336,7 +336,8 @@ The capture record names the rule per session (`dot_place`); a session without i
   (Feature), 67.6 % against 67.8 % (Color): no second surface.
 - The first cut of this recording took the colour file apart by its share, not by its time: session 1 had no colour for its
   first 24 pictures and then found nothing before the unseen part. Cut at the same moment in both files it is
-  the table above; the build before the change still places none of the 479 there. A capture whose pictures show nothing known stays locating and adds nothing.
+  the table above; the build before the change still places none of the 479 there. A capture whose pictures show
+  nothing known stays locating and adds nothing.
 - Records from before (`dot_place` absent) replay bit for bit as they did: 957 rows, same cloud.
 - Color's large differences are Color's own: its uncut run is up to 36 mm off the Feature run before the cut,
   misled by the projected light in the pictures (below).
@@ -355,6 +356,10 @@ Open:
 - Some places need many pictures or are not found (few corners: a plain surface close up). Library runs on the same
   recording: most cuts at the 2nd picture, one after 11, one after 51, one not within 120.
 - Color takes the scanner's projected light for features of the scene.
+- **Color after a loss.** The colour tracker of a continued capture starts without the colour pictures of the captures before.
+  Finding the place does not need them, coming back after a loss does: going on at picture 190 the capture is lost after 99
+  pictures and stays lost, where the uncut run is lost after 153 and comes back three times (61 pictures more). The kept
+  pictures are used only until the place is found; using them after a loss too would be the next step.
 - The simulator draws no laser lines, so no automatic test replays a continued pass of this kind through the app; the
   pipeline tests use stand-in lines, the replay was checked on the recording.
 - Turntable passes in this mode are continued as before, on the laser lines, and most likely stay locating (not measured).
