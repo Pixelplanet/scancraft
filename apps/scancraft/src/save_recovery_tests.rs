@@ -1571,3 +1571,57 @@ fn d_a_failed_bundle_save_says_what_the_settle_did() {
     app.shutdown();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Finding C (run 5): Add Project… accepts what Open accepts. A folder whose project file is not
+/// in place — a crash between its two renames, or an interrupted first save — is settled first,
+/// not refused as holding no project. On the unfixed code both adds refuse before any settle.
+#[test]
+fn c_add_project_settles_a_folder_whose_project_file_is_not_in_place() {
+    let root = temp_dir("c-add-project-no-project-file");
+    let refs = build_refs(&root, "overwrite");
+    // (a) A crash between the project file's two renames: every pass file is swapped (old copies
+    // aside in the save folder), the old project file is aside too and the new one still staged.
+    let target = root.join("case/Part");
+    app_style_save(&target, &base_project("overwrite"), None).expect("the old state saves");
+    let staged: Vec<(&str, &[u8])> = refs.b.iter().map(|(rel, bytes)| (rel.as_str(), bytes.as_slice())).collect();
+    let folder = scancraft_io::fsutil::save::interrupted_save_for_test(&target, "Part.scancraft", &staged, &[]);
+    for (rel, _) in refs.b.iter().filter(|(rel, _)| rel != "Part.scancraft") {
+        let old = folder.join("old").join(rel);
+        std::fs::create_dir_all(old.parent().expect("a parent")).unwrap();
+        std::fs::rename(target.join(rel), &old).expect("the old file aside");
+        std::fs::rename(folder.join(rel), target.join(rel)).expect("the new file in place");
+    }
+    let oldp = folder.join("old").join("Part.scancraft");
+    std::fs::create_dir_all(oldp.parent().unwrap()).unwrap();
+    std::fs::rename(target.join("Part.scancraft"), &oldp).unwrap();
+    assert!(!target.join("Part.scancraft").exists(), "no project file in place");
+    let mut first_app = app();
+    first_app.add_project(target.clone());
+    finish_job(&mut first_app);
+    assert_eq!(first_app.passes.len(), refs.b_passes, "the settled project is imported: {}", first_app.status);
+    assert!(target.join("Part.scancraft").is_file(), "the settle finished the swap: {}", first_app.status);
+    assert!(!scancraft_io::fsutil::save_record_may_exist(&target), "the interrupted save was settled");
+    first_app.shutdown();
+    // (b) An interrupted first save: the folder holds only the save folder with its staged files.
+    let first = root.join("case/First");
+    std::fs::create_dir_all(&first).unwrap();
+    let staged: Vec<(&str, &[u8])> = refs.b.iter().map(|(rel, bytes)| (rel.as_str(), bytes.as_slice())).collect();
+    scancraft_io::fsutil::save::interrupted_save_for_test(&first, "Part.scancraft", &staged, &[]);
+    let mut second_app = app();
+    second_app.add_project(first.clone());
+    finish_job(&mut second_app);
+    assert_eq!(second_app.passes.len(), refs.b_passes, "the finished first save is imported: {}", second_app.status);
+    assert!(first.join("Part.scancraft").is_file(), "the settle finished the first save: {}", second_app.status);
+    second_app.shutdown();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Finding C (run 5): a lock failure on a read-only filesystem (write-protected media) takes the
+/// read-only look like a permission error does, not a refusal. (The end-to-end case on a real
+/// read-only mount was verified by hand on Linux; a committed test cannot mount.)
+#[test]
+fn c_a_read_only_filesystem_lock_failure_takes_the_read_only_look() {
+    assert!(crate::app::project_ops::lock_read_only(&std::io::Error::from(std::io::ErrorKind::PermissionDenied)));
+    assert!(crate::app::project_ops::lock_read_only(&std::io::Error::from(std::io::ErrorKind::ReadOnlyFilesystem)));
+    assert!(!crate::app::project_ops::lock_read_only(&std::io::Error::from(std::io::ErrorKind::Other)));
+}

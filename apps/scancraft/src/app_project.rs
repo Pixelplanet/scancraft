@@ -831,6 +831,12 @@ fn with_recovery(error: String, recovery: &Option<String>) -> String {
     }
 }
 
+/// Whether a lock failure means the place is read-only (finding C, run 5): no permission, or a
+/// read-only filesystem (write-protected media). Both take the read-only look, not a refusal.
+pub(crate) fn lock_read_only(e: &std::io::Error) -> bool {
+    matches!(e.kind(), std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem)
+}
+
 /// Content of every project-owned file a read-only open can read, before and after that read.
 /// Raw stream recordings are not read by `load_readable` (and can be gigabytes), and save folders
 /// and set-aside ones are not project files (own_save_path excludes them); everything else is
@@ -3773,13 +3779,20 @@ impl ScanCraftApp {
             });
             return;
         }
-        // The project root first (finding 3): the dialog gives a folder, its .scancraft file or an
-        // older project.json — the lock, the settle and the read all work on the folder, so a
-        // partly swapped project is never imported as a mix whatever form was picked.
-        let root = match scancraft_io::project::project_root(&dir) {
-            Ok(r) => r,
-            Err(e) => {
-                self.say(Tone::Error, e.to_string());
+        // The project root first (findings 3 and C): exactly what Open accepts — the dialog gives
+        // a folder, its .scancraft file, an older project.json, or a folder whose project file is
+        // not in place (a crash between its two renames, an interrupted first save). The lock, the
+        // settle and the read all work on the folder, so a partly swapped project is never
+        // imported as a mix whatever form was picked.
+        let root = match OpenTarget::of(&dir) {
+            Some(OpenTarget::Folder(root)) => root,
+            Some(OpenTarget::Bundle(b)) => {
+                self.say(Tone::Error, format!("Could not add the project: {} is a bundle", b.display()));
+                return;
+            }
+            None => {
+                let why = scancraft_io::project::locate(&dir).err().map(|e| e.to_string()).unwrap_or_else(|| format!("{} is not a ScanCraft project", dir.display()));
+                self.say(Tone::Error, format!("Could not add the project: {why}"));
                 return;
             }
         };
@@ -3794,7 +3807,7 @@ impl ScanCraftApp {
             let lock = match scancraft_io::lock::LockFile::lock_project(&root) {
                 Ok(l) => Some(l),
                 Err(scancraft_io::IoError::Locked { owner: Some(o), .. }) if o.is_this_process() => None,
-                Err(scancraft_io::IoError::Io(e)) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                Err(scancraft_io::IoError::Io(e)) if lock_read_only(&e) => {
                     match scancraft_io::fsutil::inspect_save_folders_read_only(&root) {
                         scancraft_io::fsutil::ReadOnlySave::Open => None,
                         scancraft_io::fsutil::ReadOnlySave::OpenWithNotice(n) => {
