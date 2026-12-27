@@ -1606,10 +1606,9 @@ mod tests {
         };
         let before = render(&mut app);
         assert!(app.setup_notice.is_none());
-        // Switching to Cross Lines with the Face preset triggers reconciliation (the preset moves;
-        // Feature tracking stays, the laser lines run on the dot pattern), setup_notice,
-        // Adjusted heading tag, and handheld-untested caption.
-        app.choose_mode(Field::Light, Choice { light: LightSource::CrossLines, tracking: TrackingMode::Feature, object: ObjectType::Face });
+        // Switching to Cross Lines triggers reconciliation (Feature -> Marker, review F2
+        // 2026-12-27), setup_notice, Adjusted heading tag, and handheld-untested caption.
+        app.choose_mode(Field::Light, Choice { light: LightSource::CrossLines, tracking: TrackingMode::Feature, object: ObjectType::General });
         assert!(app.setup_notice.is_some());
         let after = render(&mut app);
         assert!(

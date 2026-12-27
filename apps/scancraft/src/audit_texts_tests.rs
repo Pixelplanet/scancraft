@@ -529,9 +529,6 @@ fn near_and_far_show_the_fixed_range_of_the_laser_modes() {
     app.stage = Stage::Scan;
     for light in [CrossLines, SingleLine] {
         app.setup_notice = None;
-        // Cross Lines now also runs with Feature (a light change keeps it); this test is about
-        // the marker-tracked laser modes and their fixed range, so pick Marker first.
-        app.set_mode_choice(Choice { tracking: Marker, ..app.mode_choice() });
         pick_light(&mut app, light);
         assert_eq!(app.scan_config.tracking, Marker);
         assert_eq!(window(&app), (200.0, 350.0), "the settings themselves are as before");

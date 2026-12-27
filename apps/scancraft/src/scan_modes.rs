@@ -351,8 +351,15 @@ pub struct Reconciled {
 /// Keep the field the user just changed; keep as many of the other two as possible; among ties
 /// keep the tracking, then the scan mode, and move the object first; then the list order of
 /// Revo Scan's table. Pitch, motion and the extras are not part of the choice and never move.
+///
+/// One exception (review F2, 2026-12-27): Cross Lines + Feature is picked on the tracking
+/// dropdown, not carried over. When a light or object change lands on Cross Lines with Feature
+/// tracking, the established laser workflow — Marker, stickers — is chosen instead, and the
+/// notice says the tracking moved. Color is kept as before; Feature stays one click away on the
+/// tracking dropdown.
 pub fn reconcile_after_change(m: &ModeSupport, c: Choice, changed: Field) -> Reconciled {
-    if m.can_scan(c.light, c.tracking, c.object) {
+    let feature_carried_to_cross = changed == Field::Light && c.light == LightSource::CrossLines && c.tracking == TrackingMode::Feature;
+    if !feature_carried_to_cross && m.can_scan(c.light, c.tracking, c.object) {
         return Reconciled { choice: c, notice: None };
     }
     let mut best: Option<((usize, bool, bool), Choice)> = None;
@@ -366,6 +373,11 @@ pub fn reconcile_after_change(m: &ModeSupport, c: Choice, changed: Field) -> Rec
                     Field::Object => object == c.object,
                 };
                 if !keeps_changed || !m.can_scan(light, tracking, object) {
+                    continue;
+                }
+                // Feature tracking is not carried onto Cross Lines by a change the user made
+                // elsewhere (review F2, 2026-12-27); picked on the tracking dropdown it stays.
+                if changed != Field::Tracking && c.tracking == TrackingMode::Feature && light == LightSource::CrossLines && tracking == TrackingMode::Feature {
                     continue;
                 }
                 let (kl, kt, ko) = (light == c.light, tracking == c.tracking, object == c.object);
@@ -550,13 +562,37 @@ mod tests {
         let r = reconcile_after_change(&m, ch(LightSource::FullFieldHd, TrackingMode::Marker, ObjectType::Reflective), Field::Object);
         assert_eq!(r.choice, ch(LightSource::CrossLines, TrackingMode::Marker, ObjectType::Reflective));
         assert!(r.notice.unwrap().starts_with("Scan mode changed to Cross Lines"));
-        // Feature tracking is kept too: the laser lines run with it on the dot pattern.
+        // Feature tracking is not carried onto the laser lines by an object change: the
+        // established laser workflow is Marker (review F2, 2026-12-27).
         let r = reconcile_after_change(&m, ch(LightSource::FullFieldHd, TrackingMode::Feature, ObjectType::Reflective), Field::Object);
-        assert_eq!(r.choice, ch(LightSource::CrossLines, TrackingMode::Feature, ObjectType::Reflective));
+        assert_eq!(r.choice, ch(LightSource::CrossLines, TrackingMode::Marker, ObjectType::Reflective));
         // Colour tracking is kept when the laser lines run with it.
         let r = reconcile_after_change(&m, ch(LightSource::FullFieldHd, TrackingMode::Color, ObjectType::Reflective), Field::Object);
         assert_eq!(r.choice, ch(LightSource::CrossLines, TrackingMode::Color, ObjectType::Reflective));
         assert!(m.can_scan(r.choice.light, r.choice.tracking, r.choice.object));
+    }
+
+    /// Review F2 (2026-12-27): picking Cross Lines does not carry Feature tracking over — the
+    /// laser workflow with stickers (Marker) is chosen and said so — while Feature stays
+    /// pickable on the tracking dropdown.
+    #[test]
+    fn cross_lines_is_not_entered_with_carried_feature_tracking() {
+        let m = pop4_modes();
+        // A light change to Cross Lines with Feature tracking moves the tracking to Marker.
+        let r = reconcile_after_change(&m, ch(LightSource::CrossLines, TrackingMode::Feature, ObjectType::General), Field::Light);
+        assert_eq!(r.choice, ch(LightSource::CrossLines, TrackingMode::Marker, ObjectType::General));
+        assert!(r.notice.as_ref().is_some_and(|n| n.contains("Marker")), "{r:?}");
+        // Picked on the tracking dropdown while on Cross Lines, Feature stays.
+        let on_cross = ch(LightSource::CrossLines, TrackingMode::Marker, ObjectType::General);
+        let r = reconcile_after_change(&m, Choice { tracking: TrackingMode::Feature, ..on_cross }, Field::Tracking);
+        assert_eq!(r.choice, ch(LightSource::CrossLines, TrackingMode::Feature, ObjectType::General));
+        assert_eq!(r.notice, None);
+        // Already on Cross Lines + Feature, an object change that fits keeps the choice.
+        let r = reconcile_after_change(&m, ch(LightSource::CrossLines, TrackingMode::Feature, ObjectType::Dark), Field::Object);
+        assert_eq!(r.choice, ch(LightSource::CrossLines, TrackingMode::Feature, ObjectType::Dark));
+        // Color is kept across the light change, as before.
+        let r = reconcile_after_change(&m, ch(LightSource::CrossLines, TrackingMode::Color, ObjectType::General), Field::Light);
+        assert_eq!(r.choice, ch(LightSource::CrossLines, TrackingMode::Color, ObjectType::General));
     }
 
     /// Step 0, F10 / R4: Shiny is selectable where the lasers are, greyed elsewhere with the rule.
@@ -569,8 +605,9 @@ mod tests {
         let with_full = options(Some(&m), ch(LightSource::FullFieldHd, TrackingMode::Feature, ObjectType::General));
         let shiny = find(&with_full.objects, ObjectType::Reflective).unwrap();
         assert_eq!(shiny.disabled.as_deref(), Some("Needs Cross Lines or Single Line"));
-        // Feature tracking is kept: the laser lines run with it on the dot pattern.
-        assert_eq!(shiny.fix.as_deref(), Some("Switch scan mode to Cross Lines"));
+        // Feature tracking is not carried onto the laser lines: the fix names the Marker move
+        // (review F2, 2026-12-27).
+        assert_eq!(shiny.fix.as_deref(), Some("Switch scan mode to Cross Lines and tracking to Marker"));
     }
 
     /// R1 / R3: tracking tiles are judged by availability; scan modes by the tracking; presets by
