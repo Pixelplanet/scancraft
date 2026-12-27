@@ -102,7 +102,7 @@ The new tests, and the seams they needed (all additive, test code only):
 - **6a `MIN_SHAPE_HOLD` = 0.5 (scancraft-slam).** The gate `hold >= MIN_SHAPE_HOLD` only differs from 0.08 for
   a shape holding between the two. Measured with a temporary probe (since reverted): plane 0.0, two-plane
   corner 0.0, three-plane corner 0.409, cylinder 0.0, sphere 0.0, plane with a bump 0.036; the hand-turned
-  report's real recordings give the vase 0.02-0.06 and the controller 0.12-0.55. No simulated object holds in
+  report's real recordings give the vase 0.02-0.06 and the recorded part 0.12-0.55. No simulated object holds in
   [0.08, 0.5), so no scene can show the difference; a corner-like object would.
 - **6c the record of usual fits for Color (scancraft-slam).** Colour-object frames record only through the
   `colour_object()` disjunct (with a colour pose `geometry_motion()` is false, so `settle` never records for
