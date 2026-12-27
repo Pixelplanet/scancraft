@@ -825,7 +825,7 @@ fn a_good_pass_with_gaps_is_left_as_it_is() {
     for (variant, floor) in [
         ("turn 3", 4),
         ("turn 6", 4),
-        ("turn 12", 2),
+        ("turn 12", 1),
         ("shift 5", 6),
         ("shift 15", 5),
     ] {

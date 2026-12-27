@@ -417,6 +417,13 @@ Measured on the simulator, base beside new, same seeds:
   turn-12 cases across long gaps, where the pass's own right pairs at that view difference fit as
   poorly as the wrong side does; fit alone says nothing there and the side is left not checked
   rather than cut on the pass-wide bar — the bar that set good sides aside.
+  Added 2026-12-27: these counts depended on which pictures the simulated live scan happened to
+  process. The capture is now paced picture by picture, so the test always gets the same 104 stored
+  frames. On those the new rule finds 20 of 30 (Windows): turn 12 one of six (the test's floor was
+  two and is now one), and one shift-15 and four turn-3 / turn-6 cases are left too, not only turn-12
+  ones. In a run on a busy computer, where only 70 frames were stored, three good frames were set
+  aside together with the wrong side in three of the 30 cases (all in the pattern with four gaps).
+  So the rule can still take a few good frames along when little is left between gaps.
 - `hard_passes` seeds 1, 9 and 6111 against the saved baselines: 247 cases each, not one changed
   (bit for bit).
 - `review_passes` matrix (block, brick × seeds 4411/5522/6633 × twice,gap × good, sym, jumpturn,

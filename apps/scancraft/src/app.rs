@@ -1039,6 +1039,9 @@ pub struct ScanCraftApp {
     /// start: `continue_pass` is used up once the capture runs, and the card may show another
     /// mode (`settings_mode`). `None` while no capture runs.
     pub(crate) capture_mode: Option<(scancraft_driver::LightSource, scancraft_driver::TrackingMode)>,
+    /// Tests: lets a capture take the simulator's frames one by one (`MockDevice::with_pace`).
+    #[cfg(test)]
+    pub(crate) mock_pace: Option<Arc<std::sync::atomic::AtomicU64>>,
     /// The Camera View's settings as last changed during the last capture (`app_scan_window.rs`).
     camera_in_capture: Option<scan_window::CameraSettings>,
     /// What the last change of the Scan Setup moved ("Object changed to Everyday object: ...").
@@ -1419,6 +1422,8 @@ impl ScanCraftApp {
             paused_flag: Arc::new(AtomicBool::new(false)),
             continue_pass: None,
             capture_mode: None,
+            #[cfg(test)]
+            mock_pace: None,
             camera_in_capture: None,
             setup_notice: None,
             setup_open: false,
@@ -18565,26 +18570,75 @@ pub(crate) mod tests {
         app.passes.iter().find(|p| p.id == id).and_then(|p| p.meta.capture.as_ref()).map_or(0, |c| c.lock().unwrap().rows.len())
     }
 
+    /// Lets the simulator send its next frame whenever the app has worked through the ones before, so
+    /// a capture holds the same frames however busy the computer is.
+    pub(super) struct MockPace {
+        pace: Arc<std::sync::atomic::AtomicU64>,
+        /// Rows of all passes' logs before the capture.
+        before: usize,
+        /// Frames on their way, more than one where a row is written only once later frames are in; and
+        /// when a row came last.
+        lead: std::cell::Cell<(usize, usize, Instant)>,
+    }
+
+    impl MockPace {
+        fn all_rows(app: &ScanCraftApp) -> usize {
+            app.passes.iter().map(|p| logged(app, p.id)).sum()
+        }
+
+        /// Before the capture starts or continues; free running again when dropped.
+        pub(super) fn start(app: &ScanCraftApp) -> Option<Self> {
+            let pace = app.mock_pace.clone()?;
+            pace.store(1, Ordering::SeqCst);
+            Some(MockPace { pace, before: Self::all_rows(app), lead: std::cell::Cell::new((1, 0, Instant::now())) })
+        }
+
+        /// `left`: how many rows the capture still needs.
+        pub(super) fn go_on(&self, app: &ScanCraftApp, left: usize) {
+            let done = Self::all_rows(app) - self.before;
+            let (mut lead, mut last, mut since) = self.lead.get();
+            if done > last {
+                (last, since) = (done, Instant::now());
+            } else if since.elapsed() > Duration::from_secs(3) {
+                (lead, since) = (lead + 1, Instant::now());
+            }
+            self.lead.set((lead, last, since));
+            self.pace.store((done + left.min(1) + lead - 1) as u64, Ordering::SeqCst);
+        }
+    }
+
+    impl Drop for MockPace {
+        fn drop(&mut self) {
+            self.pace.store(u64::MAX, Ordering::SeqCst);
+        }
+    }
+
     /// One capture of `frames` processed frames with the simulator (`config`'s mode), stopped
     /// cleanly. Returns the pass id.
     pub(super) fn capture_pass(app: &mut ScanCraftApp, config: ScanConfig, frames: usize) -> u32 {
         app.scan_config.turntable_mode = config.turntable_mode;
         app.scan_config.tracking = config.tracking;
         app.scan_config.color_texture = config.color_texture;
+        let pace = MockPace::start(app);
         app.start_scan();
         pump(app, Duration::from_secs(60), "the capture to start", &|a| a.capture == Capture::Running);
         let id = app.active_pass.unwrap();
-        pump(app, Duration::from_secs(120), "frames to be tracked", &|a| logged(a, id) >= frames);
+        pump(app, Duration::from_secs(120), "frames to be tracked", &|a| {
+            let left = frames.saturating_sub(logged(a, id));
+            if let Some(pace) = &pace {
+                pace.go_on(a, left);
+            }
+            left == 0
+        });
         app.stop_scan();
         pump(app, Duration::from_secs(60), "the capture to stop", &|a| a.capture == Capture::Idle);
+        drop(pace);
         settle_capture(app, id);
         id
     }
 
     pub(super) fn simulator(app: &mut ScanCraftApp, motion: scancraft_driver::mock::MockMotion) {
-        let device = scancraft_driver::MockDevice::new(DeviceTransport::Virtual { name: "simulated_scanner_0".into() }).with_motion(motion);
-        app.connect_device(Box::new(device), "mock");
-        pump(app, Duration::from_secs(60), "the simulator", &|a| a.connection.is_some());
+        simulator_device(app, scancraft_driver::MockDevice::new(DeviceTransport::Virtual { name: "simulated_scanner_0".into() }).with_motion(motion));
     }
 
     fn simulator_with_stream_stopping_preview(app: &mut ScanCraftApp) -> Arc<std::sync::atomic::AtomicUsize> {
@@ -19510,11 +19564,19 @@ pub(crate) mod tests {
     /// Continues pass `id` for `frames` more processed frames, stopped cleanly.
     pub(super) fn continue_pass(app: &mut ScanCraftApp, id: u32, frames: usize) {
         let before = logged(app, id);
+        let pace = MockPace::start(app);
         app.continue_scan(id);
         pump(app, Duration::from_secs(60), "the capture to continue", &|a| a.capture == Capture::Running);
-        pump(app, Duration::from_secs(120), "frames to be tracked", &|a| logged(a, id) >= before + frames);
+        pump(app, Duration::from_secs(120), "frames to be tracked", &|a| {
+            let left = (before + frames).saturating_sub(logged(a, id));
+            if let Some(pace) = &pace {
+                pace.go_on(a, left);
+            }
+            left == 0
+        });
         app.stop_scan();
         pump(app, Duration::from_secs(60), "the capture to stop", &|a| a.capture == Capture::Idle);
+        drop(pace);
         settle_capture(app, id);
     }
 
@@ -21162,8 +21224,10 @@ pub(crate) mod tests {
     }
 
     pub(super) fn simulator_device(app: &mut ScanCraftApp, device: scancraft_driver::MockDevice) {
-        app.connect_device(Box::new(device), "mock");
+        let pace = Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX));
+        app.connect_device(Box::new(device.with_pace(pace.clone())), "mock");
         pump(app, Duration::from_secs(60), "the simulator", &|a| a.connection.is_some());
+        app.mock_pace = Some(pace);
     }
 
     /// Rows in the pass's `tracking.csv` in its recording folder (no project save needed).
