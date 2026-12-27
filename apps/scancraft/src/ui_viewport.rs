@@ -463,8 +463,8 @@ pub fn central(app: &mut ScanCraftApp, root: &mut egui::Ui) {
         }
         toast(app, ctx, pos2(view.center().x, toast_top));
 
-        // Empty view hint.
-        if !app.has_geometry() && app.capture == Capture::Idle {
+        // Empty view hint (the large picture to choose the object in says what to do itself).
+        if !app.has_geometry() && app.capture == Capture::Idle && !app.object_picture_open() {
             let c = view.center() + vec2(0.0, 30.0);
             let (title, hint) = match &app.connection {
                 None => ("No scan data", "Connect a scanner on the Connect tab, or use the simulated scanner"),
@@ -1956,8 +1956,9 @@ fn camera_inset(app: &mut ScanCraftApp, ctx: &egui::Context, pos: egui::Pos2, ma
     app.feeds_shown.set(crate::app::FeedSet::of(&shown_views));
     let rect = shown.response.rect;
     // Resize grip in the top-right corner: drag up / right to enlarge (not in Capture Focus,
-    // whose size follows the window).
-    if focus.is_none() {
+    // whose size follows the window, nor under the large picture to choose the object in, which
+    // covers this corner in a narrow window).
+    if focus.is_none() && !app.object_picture_open() {
         let grip = Rect::from_min_size(pos2(rect.right() - 18.0, rect.top() + 2.0), vec2(16.0, 16.0));
         egui::Area::new(egui::Id::new("camera_inset_grip_area")).fixed_pos(grip.min).order(egui::Order::Foreground).show(ctx, |ui| {
             let (r, response) = ui.allocate_exact_size(grip.size(), Sense::drag());

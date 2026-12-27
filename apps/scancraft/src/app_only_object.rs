@@ -278,6 +278,9 @@ impl ScanCraftApp {
 
     /// One dim line under the choice: what is captured.
     pub fn capture_choice_hint(&self) -> &'static str {
+        if self.settings.live_ai_segment && self.live_mask_off_reason().is_some() {
+            return "Every surface in the depth range is captured.";
+        }
         let by_hand = self.live_mask_follows_object();
         match (self.settings.live_ai_segment, by_hand) {
             (false, false) => "Every surface in the depth range is captured.",

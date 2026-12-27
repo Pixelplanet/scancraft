@@ -734,6 +734,12 @@ fn empty_row_at(ui: &mut egui::Ui, depth: usize, text: &str) {
     ui.painter().text(pos2(x, rect.center().y), egui::Align2::LEFT_CENTER, text, egui::FontId::proportional(t.font_body), t.text_dim);
 }
 
+/// Icon and title of the Scan stage's card. The Pass finished strip comes first in the card, so its
+/// title; × dismisses that part first, then AI Object.
+pub(crate) fn scan_card_title(app: &ScanCraftApp) -> (&'static str, &'static str) {
+    if app.ai_mask_open && !scan_strip_visible(app) { (crate::ai_object::ICON, crate::ai_object::NAME) } else { ("capture", "Pass finished") }
+}
+
 /// The properties card: the open tool's parameters, else the stage's settings, then the
 /// selection's facts.
 pub fn properties(app: &mut ScanCraftApp, ctx: &egui::Context, bounds: Rect) -> Rect {
@@ -772,8 +778,10 @@ pub fn properties(app: &mut ScanCraftApp, ctx: &egui::Context, bounds: Rect) -> 
         Some(tool) => (tool.icon(), tool.title().to_string()),
         None => match app.stage {
             Stage::Connect => ("drive", "Scanner".to_string()),
-            // The strip comes first in the card, so its title; × dismisses that part first, then AI Object.
-            Stage::Scan => ("capture", if app.ai_mask_open && !scan_strip_visible(app) { crate::ai_object::NAME.to_string() } else { "Pass finished".to_string() }),
+            Stage::Scan => {
+                let (icon, title) = scan_card_title(app);
+                (icon, title.to_string())
+            }
             Stage::Align => ("align", "Alignment".to_string()),
             Stage::Clean => ("filter", "Cleaning".to_string()),
             Stage::Mesh => ("mesh_body", "Mesh".to_string()),

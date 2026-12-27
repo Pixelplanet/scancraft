@@ -884,7 +884,8 @@ fn more_settings_drawer(app: &mut ScanCraftApp, ui: &mut egui::Ui, locked: bool)
     let t = Tokens::get();
     let accuracies = [AccuracyPreset::HighDetail, AccuracyPreset::Standard, AccuracyPreset::FastPreview];
     let colour = app.record_colour();
-    let ai_off = app.live_mask_line();
+    // What else keeps AI Object off is said in the Capture row above.
+    let ai_off = app.live_mask_line().filter(|_| !colour.on);
     let colour_forced_off = !colour.on && colour.fixed.is_some() && app.connection.is_some();
     let warning_active = colour_forced_off || ai_off.is_some();
 

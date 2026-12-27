@@ -377,6 +377,26 @@ fn the_setup_says_what_is_captured_and_when_the_object_may_be_turned() {
     // Not where it will not apply.
     app.scan_config.turntable_mode = TurntableMode::TurntableContinuous;
     assert!(!app.setup_summary().contains("only the object"));
+    let text = hint(&mut app);
+    assert!(text.contains("The next pass is captured whole") && text.contains("Every surface in the depth range is captured."), "{text}");
+    assert!(!text.contains("Only the object you click is captured"), "both at once: {text}");
+    // The dialog says it once: More settings speaks up only for its own Record colour.
+    let dialog = |app: &mut ScanCraftApp| {
+        app.setup_open = true;
+        let ctx = window();
+        let mut text = String::new();
+        for _ in 0..30 {
+            text = words(&frame(&ctx, (1400.0, 1400.0), vec![], &mut |ui| crate::ui_setup::scan_setup_modal(app, &ui.ctx().clone())));
+        }
+        app.setup_open = false;
+        text
+    };
+    let text = dialog(&mut app);
+    assert!(text.contains("The next pass is captured whole") && !text.contains("AI Object is off"), "{text}");
+    app.scan_config.turntable_mode = TurntableMode::HandheldFreeform;
+    app.set_record_colour(false);
+    assert!(dialog(&mut app).contains("AI Object is off: colour is off for this scan"));
+    app.set_record_colour(true);
     // Locked while a capture runs.
     app.capture = Capture::Running;
     click(&mut app, "Everything", setup_row);
@@ -490,6 +510,15 @@ fn a_click_in_the_large_picture_chooses_the_object_and_done_closes_it() {
 }
 
 #[test]
+fn the_card_has_the_ribbons_icon() {
+    let mut app = scanner();
+    app.ai_mask_open = true;
+    assert_eq!(crate::ui_panels::scan_card_title(&app), (crate::ai_object::ICON, crate::ai_object::NAME));
+    assert_eq!(Tool::AiSegment.icon(), crate::ai_object::ICON, "the same on Clean");
+    app.shutdown();
+}
+
+#[test]
 fn start_closes_the_large_picture_and_the_capture_keeps_the_object() {
     let mut app = scanner();
     app.choose_only_object(true);
@@ -536,6 +565,10 @@ fn the_large_picture_leaves_the_controls_free_at_every_window_size() {
                     let card = ctx.memory(|m| m.area_rect(egui::Id::new("properties_card"))).unwrap();
                     assert!(shown.right() <= card.left() + 0.5, "beside the card {card:?}: {at}");
                 }
+                // Nothing of the view shows through or lies on top.
+                let grip = |ctx: &egui::Context| ctx.memory(|m| m.areas().visible_last_frame(&egui::LayerId::new(egui::Order::Foreground, egui::Id::new("camera_inset_grip_area"))));
+                assert!(!grip(&ctx), "the Camera View's grip lies on the picture: {at}");
+                assert!(!text.contains("No scan data"), "behind the picture: {at}");
                 assert_eq!(app.viewport_alert.is_some(), capturing, "{at}");
                 if let Some(alert) = &app.viewport_alert {
                     assert!(shown.top() >= alert.rect.bottom(), "under the alert {:?}: {at}", alert.rect);
@@ -545,6 +578,11 @@ fn the_large_picture_leaves_the_controls_free_at_every_window_size() {
                 for label in if capturing { ["Done", "Choose Again"] } else { ["Not the Object", "Capture Everything Instead"] } {
                     assert!(capturing && !app.object_chosen() || text.contains(label), "{label}: {text}");
                 }
+                app.close_object_picture();
+                let text = view(&mut app, &ctx, w, h);
+                // (Capture Focus sets the size itself while capturing.)
+                assert_eq!(grip(&ctx), !capturing, "back with the picture closed: {at}");
+                assert_eq!(text.contains("No scan data"), !capturing, "{at}");
                 app.capture = Capture::Idle;
                 app.shutdown();
             }
