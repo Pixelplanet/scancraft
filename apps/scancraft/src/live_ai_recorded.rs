@@ -213,6 +213,7 @@ fn recorded_hand_turned_live() {
         colour_geometry_version: None,
         one_layer: true,
         hybrid_dots: DotFill::WeakFringes,
+        colour_ahead: None,
     };
     let tracker = new_tracker(&worker);
     let capture = crate::capture::CaptureLog::shared();

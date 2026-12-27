@@ -2096,6 +2096,7 @@ mod tests {
                 min_mm: 150.0, max_mm: 450.0, point_pitch_mm: config.accuracy.point_pitch_mm(), imu_to_sensor: None, laser_metro: None,
                 live_mask_off: None, transport: None, marker_line_pieces: false, colour_geometry_version: None, one_layer: true,
                 hybrid_dots: scancraft_pipeline::hybrid_dots_default(true),
+                colour_ahead: None,
             };
             let live = crate::worker::new_tracker(&worker);
             assert_eq!(format!("{:?}", live.lock().unwrap().config()), format!("{:?}", tracker_config(&config, None, false, true)));

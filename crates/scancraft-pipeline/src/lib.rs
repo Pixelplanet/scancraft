@@ -78,6 +78,12 @@ pub enum PreparedPose {
     /// Marker dots found in both images and triangulated. The pose still needs the previous
     /// pose, so it is solved on the sequential stage.
     Markers(scancraft_markers::FrameDetection),
+    /// Colour features found in the frame's colour picture (greyscale, corners, descriptors) —
+    /// the picture-only part of the colour observation, found while the frame waits for the live
+    /// AI mask. The pose still needs depth, mask and poses, so it is solved on the sequential
+    /// stage; the features are used only when they were found with the detector settings the
+    /// frame needs ([`scancraft_color::FrameFeatures::config`]).
+    Colour(scancraft_color::FrameFeatures),
 }
 
 /// Stateless frame preparation that worker threads may run for several frames at once.
@@ -554,7 +560,9 @@ impl PoseEstimator for scancraft_markers::MarkerTracker {
     fn repeats_previous_prepared(&self, frame: &SensorFrame, prepared: Option<&PreparedPose>) -> bool {
         match prepared {
             Some(PreparedPose::Markers(detection)) => self.is_repeated_fingerprint(detection.fingerprint),
-            None => self.is_repeated_ir(frame),
+            // A colour result never reaches the marker estimator (its own preparer makes the
+            // prepared pose); ignore it like no prepared pose at all.
+            Some(PreparedPose::Colour(_)) | None => self.is_repeated_ir(frame),
         }
     }
 
@@ -625,7 +633,8 @@ impl PoseEstimator for scancraft_markers::MarkerTracker {
     ) -> Option<PoseHint> {
         match prepared {
             Some(PreparedPose::Markers(detection)) => scancraft_markers::MarkerTracker::estimate_detected(self, frame, detection, last_pose),
-            None => scancraft_markers::MarkerTracker::estimate(self, frame, last_pose),
+            // As above: a colour result is not this estimator's, so estimate in place.
+            Some(PreparedPose::Colour(_)) | None => scancraft_markers::MarkerTracker::estimate(self, frame, last_pose),
         }
     }
 }
@@ -1668,6 +1677,13 @@ pub struct PipelineOptions {
     /// ([`hybrid_dots_default`]). `Off` (the default) drops them, as every pass captured before
     /// the rule did. The capture record keeps it per session (`hybrid_dots`).
     pub hybrid_dots: hybrid::DotFill,
+    /// Colour tracking: the picture-only part of the colour observation (greyscale, corners,
+    /// descriptors) is found ahead on the frame pool while the frames wait for the live AI mask
+    /// (`mask_wait.rs`), instead of on the scan worker's thread when the frame is placed. Off by
+    /// default; the live worker turns it on for a pass whose frames wait. The result is the same
+    /// either way (the tracker uses prepared features only when they match the detector settings
+    /// the frame needs), so a replay never names it.
+    pub colour_ahead: bool,
 }
 
 /// What a Hybrid HD capture does with pixels whose fringes are too weak to read: in a pass that
@@ -1962,7 +1978,9 @@ pub fn pipeline_with(config: &ScanConfig, min_mm: f32, max_mm: f32, options: &Pi
             if cg.edge_reject {
                 tracker_config.apply_edge();
             }
-            Some(Box::new(color::ColorPoseEstimator::with_config(min_mm, max_mm, tracker_config)))
+            let mut estimator = color::ColorPoseEstimator::with_config(min_mm, max_mm, tracker_config);
+            estimator.colour_ahead = options.colour_ahead;
+            Some(Box::new(estimator))
         }
     };
     // Color tracking implies colour recording (docs/architecture/scan-sessions.md section 4).

@@ -12,8 +12,8 @@
 //! point. Keyframes keep only such points, so matches — and the pose — follow the object, not
 //! the static desk that fills most of the image. Handheld passes get no volume and are unchanged.
 
-use crate::{FrameGeometry, PoseEstimator};
-use scancraft_color::{ColorTracker, ColorTrackerConfig};
+use crate::{FrameGeometry, PoseEstimator, PosePreparer, PreparedPose};
+use scancraft_color::{ColorTracker, ColorTrackerConfig, FrameFeatures};
 use scancraft_core::{SensorFrame, Transform};
 use scancraft_slam::{HintKind, PoseHint, TrackingState, TrackingStatus};
 
@@ -121,6 +121,9 @@ pub struct ColorPoseEstimator {
     first_step: bool,
     /// What the last estimate did with its frame (S0 diagnostics, [`PoseEstimator::colour_record`]).
     last_record: Option<ColourFrameRecord>,
+    /// The picture-only part of the observation (greyscale, corners, descriptors) is found ahead
+    /// on the frame pool while the frames wait for the live AI mask ([`PipelineOptions::colour_ahead`]).
+    pub colour_ahead: bool,
 }
 
 impl ColorPoseEstimator {
@@ -145,36 +148,15 @@ impl ColorPoseEstimator {
             stats: ColourEstimatorStats::default(),
             first_step: true,
             last_record: None,
-        }
-    }
-}
-
-impl PoseEstimator for ColorPoseEstimator {
-    fn name(&self) -> &'static str {
-        "colour features"
-    }
-
-    fn is_colour(&self) -> bool {
-        true
-    }
-
-    fn set_turntable_volume(&mut self, volume: Option<(crate::TurntableRegion, Transform)>) {
-        self.volume = volume;
-    }
-
-    fn set_object_only(&mut self, on: bool) {
-        self.object_only = on;
-        if on {
-            self.tracker.keep_print();
+            colour_ahead: false,
         }
     }
 
-    fn known_print(&self) -> Option<scancraft_slam::KnownPrint> {
-        let print = self.tracker.known_print().filter(|_| self.object_only)?;
-        Some(std::sync::Arc::new(move |pose| print.at(pose)))
-    }
-
-    fn estimate(&mut self, frame: &SensorFrame, geometry: &FrameGeometry, last_pose: &Transform) -> Option<PoseHint> {
+    /// The estimate with the picture-only part of the observation already found (`prepared`, by
+    /// the frame pool while the frame waited for the live AI mask); `None` finds it here, exactly
+    /// as without the pool. The tracker uses prepared features only when they were found with the
+    /// detector settings the frame needs, so the pose is bit-for-bit the in-place one either way.
+    fn estimate_with(&mut self, frame: &SensorFrame, geometry: &FrameGeometry, last_pose: &Transform, prepared: Option<FrameFeatures>) -> Option<PoseHint> {
         self.last_record = None;
         // Review finding F4: the colour-geometry switches act on NoSupport passes only. The
         // volume is set before every estimate (lib.rs), so this picks the config for this frame:
@@ -195,7 +177,7 @@ impl PoseEstimator for ColorPoseEstimator {
             }
             (d, _) => d,
         };
-        let pose = self.tracker.estimate_masked(color, depth, last_pose, self.volume.is_some() || self.object_only);
+        let pose = self.tracker.estimate_masked_prepared(color, depth, last_pose, self.volume.is_some() || self.object_only, prepared);
         let s = self.tracker.last_stats;
         log::trace!("colour tracking: {s:?}");
         // S0 diagnostics: the frame's record starts here; observe() fills in the accept event.
@@ -251,6 +233,53 @@ impl PoseEstimator for ColorPoseEstimator {
         }
         Some(PoseHint { pose, kind })
     }
+}
+
+impl PoseEstimator for ColorPoseEstimator {
+    fn name(&self) -> &'static str {
+        "colour features"
+    }
+
+    fn is_colour(&self) -> bool {
+        true
+    }
+
+    fn set_turntable_volume(&mut self, volume: Option<(crate::TurntableRegion, Transform)>) {
+        self.volume = volume;
+    }
+
+    fn set_object_only(&mut self, on: bool) {
+        self.object_only = on;
+        if on {
+            self.tracker.keep_print();
+        }
+    }
+
+    fn known_print(&self) -> Option<scancraft_slam::KnownPrint> {
+        let print = self.tracker.known_print().filter(|_| self.object_only)?;
+        Some(std::sync::Arc::new(move |pose| print.at(pose)))
+    }
+
+    fn estimate(&mut self, frame: &SensorFrame, geometry: &FrameGeometry, last_pose: &Transform) -> Option<PoseHint> {
+        self.estimate_with(frame, geometry, last_pose, None)
+    }
+
+    fn estimate_prepared(&mut self, frame: &SensorFrame, geometry: &FrameGeometry, last_pose: &Transform, prepared: Option<PreparedPose>) -> Option<PoseHint> {
+        match prepared {
+            Some(PreparedPose::Colour(features)) => self.estimate_with(frame, geometry, last_pose, Some(features)),
+            _ => self.estimate(frame, geometry, last_pose),
+        }
+    }
+
+    /// The colour feature search on the frame pool, for a pass whose frames wait for the live AI
+    /// mask ([`PipelineOptions::colour_ahead`]): the picture-only part of the observation is found
+    /// while the frame waits, off the scan worker's thread. A waited frame is tracked on the
+    /// object alone, so its features are found with the cropped settings
+    /// ([`scancraft_color::cropped_features_config`]); the tracker uses them only when they match
+    /// the settings the frame needs and finds them in place otherwise.
+    fn preparer(&self, _split_sides: bool) -> Option<Box<dyn PosePreparer>> {
+        self.colour_ahead.then(|| Box::new(ColourPreparer { config: scancraft_color::cropped_features_config(&self.cg_config.features) }) as Box<dyn PosePreparer>)
+    }
 
     fn colour_stats(&self) -> Option<ColourEstimatorStats> {
         Some(self.stats)
@@ -288,6 +317,21 @@ impl PoseEstimator for ColorPoseEstimator {
     fn restart(&mut self) {
         self.tracker.reset();
         self.first_step = true;
+    }
+}
+
+/// The colour feature search on the frame pool, with the detector settings a waited frame needs.
+/// The tracker uses a result only when its settings match the ones the frame needs
+/// ([`FrameFeatures::config`]); a frame whose settings differ is measured in place, as without
+/// the pool.
+struct ColourPreparer {
+    config: scancraft_color::FeatureConfig,
+}
+
+impl PosePreparer for ColourPreparer {
+    fn prepare(&self, frame: &SensorFrame) -> Option<PreparedPose> {
+        let color = frame.color.as_ref()?;
+        Some(PreparedPose::Colour(FrameFeatures::of(color, &self.config)))
     }
 }
 
