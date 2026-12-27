@@ -214,6 +214,21 @@ impl<T> Default for Slot<T> {
 }
 
 impl<T> Slot<T> {
+    /// The slot's lock, recovered from a panic while it was held: the value is dropped (a
+    /// panicking run may have left it half-changed, so the next use loads it again) and the lock
+    /// works on, instead of every later use failing with a poisoned lock.
+    fn lock_recovering(&self) -> std::sync::MutexGuard<'_, Option<(u64, T)>> {
+        match self.cell.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => {
+                let mut guard = poisoned.into_inner();
+                *guard = None;
+                self.cell.clear_poison();
+                guard
+            }
+        }
+    }
+
     /// Runs `op` on the loaded value, loading it first when there is none, when it was loaded for
     /// an older `epoch` or when `stale` says its files moved.
     fn with<R>(
@@ -223,7 +238,7 @@ impl<T> Slot<T> {
         load: impl FnOnce() -> Result<T, String>,
         op: impl FnOnce(&mut T) -> Result<R, String>,
     ) -> Result<R, String> {
-        let mut guard = self.cell.lock().map_err(|_| "AI engine lock poisoned".to_string())?;
+        let mut guard = self.lock_recovering();
         // Read after taking the lock and before loading: a change made while this load runs is
         // seen as newer than what is stored and reloads on the next use.
         let now = epoch.load(Ordering::SeqCst);
@@ -278,9 +293,7 @@ impl<T> Slot<T> {
     }
 
     fn drop_value(&self) {
-        if let Ok(mut guard) = self.cell.lock() {
-            *guard = None;
-        }
+        *self.lock_recovering() = None;
     }
 }
 
@@ -1997,6 +2010,51 @@ mod tests {
         engine.invalidate_live();
         assert_eq!(engine.live_epoch.load(Ordering::SeqCst), before + 1);
         assert!(!engine.is_live_loaded());
+    }
+
+    /// A panic inside the model (in `load` or `op`) must not leave the slot unusable: the next
+    /// use loads again and runs, or says in plain words why it cannot.
+    #[test]
+    fn a_panic_while_the_slot_is_held_leaves_it_usable_again() {
+        let slot: Slot<u32> = Slot::default();
+        let epoch = AtomicU64::new(1);
+        let loads = std::sync::atomic::AtomicUsize::new(0);
+        let mut load = || {
+            loads.fetch_add(1, Ordering::SeqCst);
+            Ok(11u32)
+        };
+        // A first use loads the value and runs on it.
+        assert_eq!(slot.with(&epoch, |_| false, &mut load, |v| {
+            *v += 1;
+            Ok(*v)
+        }), Ok(12));
+        assert_eq!(loads.load(Ordering::SeqCst), 1);
+        // The model panics while the slot is held.
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = slot.with(&epoch, |_| false, &mut load, |_| -> Result<(), String> { panic!("the model crashed") });
+        }));
+        assert!(panicked.is_err(), "the panic happens for real");
+        // The next use works again: the half-updated value is dropped and loaded anew.
+        assert_eq!(slot.with(&epoch, |_| false, &mut load, |v| Ok(*v)), Ok(11), "the next use reloads and runs");
+        assert_eq!(loads.load(Ordering::SeqCst), 2, "one new load after the panic");
+        assert_eq!(slot.peek(|v| *v), Some(11), "status readers see the value again");
+        assert_eq!(slot.peek_current(&epoch, |v| *v), Some(11));
+        assert!(slot_loaded_or_busy(&slot, &epoch), "no warm-up runs beside a loaded slot");
+        // A second use does not reload, and dropping the value works again.
+        assert_eq!(slot.with(&epoch, |_| false, &mut load, |v| Ok(*v)), Ok(11));
+        assert_eq!(loads.load(Ordering::SeqCst), 2, "no reload while the value is current");
+        slot.drop_value();
+        assert_eq!(slot.peek(|v| *v), None);
+        // A panic inside the load itself is recovered the same way, and a failing load says why.
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = slot.with(&epoch, |_| false, || -> Result<u32, String> { panic!("the runtime crashed") }, |_| Ok(()));
+        }));
+        assert!(panicked.is_err());
+        assert_eq!(slot.with(&epoch, |_| false, &mut load, |v| Ok(*v)), Ok(11), "usable again after a panicking load");
+        // A load that fails says why in plain words (the slot is empty, so the load runs).
+        slot.drop_value();
+        let failing = || -> Result<u32, String> { Err("the models are not installed".to_string()) };
+        assert_eq!(slot.with(&epoch, |_| false, failing, |v| Ok(*v)), Err("the models are not installed".to_string()), "a failed load says why in plain words");
     }
 
     // ----- memory gate -----------------------------------------------------------------------
