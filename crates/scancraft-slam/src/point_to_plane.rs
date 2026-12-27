@@ -77,16 +77,23 @@ impl PlaneTarget {
         // kiddo's immutable tree panics when many points share one coordinate on an axis (e.g. a
         // perfectly flat, axis-aligned surface). Break exact ties with a deterministic jitter of
         // about a micrometre, far below sensor precision; lookups still return the true points.
-        let jittered: Vec<[f32; 3]> = points
-            .iter()
-            .enumerate()
-            .map(|(i, p)| {
-                let h = (i as u32).wrapping_mul(2654435761);
-                let j = |shift: u32| ((h >> shift) & 0xff) as f32 * 4e-6;
-                [p[0] + j(0), p[1] + j(8), p[2] + j(16)]
-            })
-            .collect();
-        let tree = ImmutableKdTree::new_from_slice(&jittered);
+        //
+        // Far from the origin that is below what an f32 can tell apart. A few points stay tied by chance,
+        // and with a large model that still ends in the panic now and then: about one of 140 000 points
+        // in a thousand (2026-12-27, a continued Cross Lines pass). It is then built with another jitter.
+        let tree = |jitter: u32| {
+            let jittered: Vec<[f32; 3]> = points
+                .iter()
+                .enumerate()
+                .map(|(i, p)| {
+                    let h = (i as u32).wrapping_mul(2654435761).rotate_left(jitter);
+                    let j = |shift: u32| ((h >> shift) & 0xff) as f32 * 4e-6;
+                    [p[0] + j(0), p[1] + j(8), p[2] + j(16)]
+                })
+                .collect();
+            ImmutableKdTree::new_from_slice(&jittered)
+        };
+        let tree = (0..8).find_map(|jitter| std::panic::catch_unwind(|| tree(jitter)).ok()).unwrap_or_else(|| tree(8));
         Self { points, normals, tree }
     }
 
@@ -472,6 +479,25 @@ fn a_round_or_flat_surface_does_not_hold_its_place_and_a_box_corner_does() {
         .collect();
     assert!(hold(&plane) < 0.01 && hold(&round) < 0.01, "{} {}", hold(&plane), hold(&round));
     assert!(hold(&corner) > 0.2, "{}", hold(&corner));
+}
+
+#[test]
+fn a_model_with_points_tied_by_chance_still_gets_its_index() {
+    // 4 m out, where an f32 has steps of a quarter micrometre: ties are common. kiddo's builder ends in
+    // a panic on these three.
+    for seed in [104_u64, 118, 159] {
+        let mut s = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 1;
+        let mut random = || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            4000.0 + (s >> 40) as f32 / (1_u64 << 24) as f32 * 20.0
+        };
+        let points: Vec<Vec3> = (0..140_789).map(|_| Vec3::new(random(), random(), random())).collect();
+        let target = PlaneTarget::new(points.clone(), vec![Vec3::Z; points.len()]);
+        let (d, i) = target.nearest(points[17]);
+        assert!(d < 1e-4 && points[i].distance(points[17]) < 0.01);
+    }
 }
 
 #[test]
