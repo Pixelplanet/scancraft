@@ -1909,3 +1909,14 @@ Open:
 - **The check itself decides as the library does** (`crates/scancraft-refine/src` unchanged but for plain
   accessors); its known limits stay the library report's (a 10° jump half-way and a half pass turned by 72°
   can be left wrong or worse while reported as changed; finding 6 of the third review).
+
+### 4.22 Crash with a pass of more than 5.6 million points (user, 2026-12-27) — fixed
+
+The app ended right after a Hybrid HD pass of 5.75 million points was stopped: all points of a layer were in one
+graphics buffer that grows in powers of two, and 335 MB is over wgpu's default limit (256 MB). In every version
+up to 0.4.0. Nothing recorded was lost. Now a layer's points are split over buffers of 4.2 million points, meshes may
+use as large a buffer as the graphics card takes, and a graphics error nobody handles no longer ends the
+app: the scene that caused it is left out until something else is shown, with a message. Tests on the real graphics
+card in `crates/scancraft-render/src/scene.rs` (skipped without one).
+
+Open: a mesh over the graphics card's own limit is not drawn and only the log says so.

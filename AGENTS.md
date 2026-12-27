@@ -1453,3 +1453,5 @@ driver 71 + revopoint 213, app 1013 passed, Windows cross-check exit 0. No Windo
   came from a slip in normal tracking (17-25 degrees within three pictures, twice the usual residual), not from the return
   after a loss. `recovery.rs::Doubt`: such a place is followed, not stored, until the object fits as before; given up after
   20 pictures. Color live, 8 runs each: wrong pictures kept 21 -> 0. Report `2026-12-27-hand-turned-slip.md`.
+- 2026-12-27 (branch `agent/combined-1227`) — Crash with a pass of more than 5.6 million points fixed: the points of
+  a layer are split over several graphics buffers, and a graphics error no longer ends the app (open-issues 4.22).

@@ -319,11 +319,28 @@ impl SceneFrame {
     }
 }
 
+/// The most points one GPU buffer holds (80 MB). A layer is drawn from as many buffers as it needs:
+/// in one buffer, growing in powers of two, a pass of 5.6 million points went over wgpu's limit for
+/// a buffer (256 MB by default), which ended the app.
+const CHUNK_POINTS: usize = 1 << 22;
+
+/// How many points a buffer for `count` points (at most [`CHUNK_POINTS`]) is made for: room to
+/// grow, since a live layer gets longer with every frame.
+fn chunk_capacity(count: usize) -> usize {
+    (count.max(4096) * 3 / 2).next_power_of_two().min(CHUNK_POINTS)
+}
+
+/// The points `lo..hi` of a layer of `len` points that its buffer `chunk` holds.
+fn chunk_range(chunk: usize, len: usize) -> std::ops::Range<usize> {
+    let lo = chunk * CHUNK_POINTS;
+    lo.min(len)..(lo + CHUNK_POINTS).min(len)
+}
+
 struct PointSlot {
     generation: u64,
     len: usize,
-    capacity: usize,
-    buffer: Option<wgpu::Buffer>,
+    /// The layer's points in order, [`CHUNK_POINTS`] in each but the last, and what each was made for.
+    chunks: Vec<(wgpu::Buffer, usize)>,
     /// Some point of the layer carries a removal mark (the marks pass skips the others).
     has_marks: bool,
 }
@@ -337,37 +354,89 @@ fn any_marked(points: &[GpuPoint]) -> bool {
 
 impl PointSlot {
     fn new() -> Self {
-        PointSlot { generation: u64::MAX, len: 0, capacity: 0, buffer: None, has_marks: false }
+        PointSlot { generation: u64::MAX, len: 0, chunks: Vec::new(), has_marks: false }
     }
 
     fn sync(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, layer: &PointLayer) {
         let size = std::mem::size_of::<GpuPoint>();
         let n = layer.points.len();
-        let incremental = layer.generation == self.generation && n >= self.len && n <= self.capacity && self.buffer.is_some();
-        if incremental {
-            self.has_marks |= any_marked(&layer.points[self.len.min(n)..n]);
-            if n > self.len {
-                queue.write_buffer(self.buffer.as_ref().unwrap(), (self.len * size) as u64, bytemuck::cast_slice(&layer.points[self.len..n]));
-            }
-        } else {
-            self.has_marks = any_marked(&layer.points);
-            let capacity = (n.max(4096) * 3 / 2).next_power_of_two();
-            if capacity > self.capacity || self.buffer.is_none() || capacity < self.capacity / 4 {
-                self.buffer = Some(device.create_buffer(&wgpu::BufferDescriptor {
+        // The same layer grown longer: what is on the GPU stays, only the rest is sent.
+        let kept = if layer.generation == self.generation && n >= self.len { self.len } else { 0 };
+        self.has_marks = (kept > 0 && self.has_marks) || any_marked(&layer.points[kept..]);
+        let chunks = n.div_ceil(CHUNK_POINTS);
+        self.chunks.truncate(chunks);
+        for c in 0..chunks {
+            let range = chunk_range(c, n);
+            let wanted = chunk_capacity(range.len());
+            let have = self.chunks.get(c).map(|(_, capacity)| *capacity);
+            let mut from = range.start.max(kept).min(range.end);
+            if have.is_none_or(|have| have < range.len() || (kept == 0 && wanted < have / 4)) {
+                let buffer = device.create_buffer(&wgpu::BufferDescriptor {
                     label: Some("scancraft_points"),
-                    size: (capacity * size) as u64,
+                    size: (wanted * size) as u64,
                     usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
                     mapped_at_creation: false,
-                }));
-                self.capacity = capacity;
+                });
+                match self.chunks.get_mut(c) {
+                    Some(chunk) => *chunk = (buffer, wanted),
+                    None => self.chunks.push((buffer, wanted)),
+                }
+                from = range.start;
             }
-            if n > 0 {
-                queue.write_buffer(self.buffer.as_ref().unwrap(), 0, bytemuck::cast_slice(&layer.points[..]));
+            if from < range.end {
+                queue.write_buffer(&self.chunks[c].0, ((from - range.start) * size) as u64, bytemuck::cast_slice(&layer.points[from..range.end]));
             }
         }
         self.generation = layer.generation;
         self.len = n;
     }
+
+    /// Draws all points of the layer with the pipeline that is set.
+    fn draw(&self, render_pass: &mut wgpu::RenderPass<'static>) {
+        for (c, (buffer, _)) in self.chunks.iter().enumerate() {
+            let count = chunk_range(c, self.len).len();
+            render_pass.set_vertex_buffer(0, buffer.slice(..(count * std::mem::size_of::<GpuPoint>()) as u64));
+            render_pass.draw(0..6, 0..count as u32);
+        }
+    }
+}
+
+/// `bytes` as a buffer, or none (with a line in the log) if there is nothing or the graphics card
+/// takes no buffer of that size: the mesh is then not drawn, and the app goes on.
+fn mesh_buffer(device: &wgpu::Device, label: &str, bytes: &[u8], usage: wgpu::BufferUsages) -> Option<wgpu::Buffer> {
+    use wgpu::util::DeviceExt;
+    let most = device.limits().max_buffer_size;
+    if bytes.len() as u64 > most {
+        log::error!("{label}: {} bytes, but this graphics card takes {most} in a buffer: not drawn", bytes.len());
+        return None;
+    }
+    (!bytes.is_empty()).then(|| device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some(label), contents: bytes, usage }))
+}
+
+/// Set by a graphics error nobody handled: the renderer then stops drawing what it was drawing.
+static DRAWING_FAILED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The first such error since the app last asked ([`take_graphics_error`]).
+static GRAPHICS_ERROR: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// wgpu ends the program on an error nobody handles. Nothing drawn is worth an unsaved scan: the
+/// error is logged, the scene that caused it is left out, and the app goes on.
+fn note_graphics_error(message: String) {
+    DRAWING_FAILED.store(true, std::sync::atomic::Ordering::SeqCst);
+    let mut first = GRAPHICS_ERROR.lock().unwrap_or_else(|e| e.into_inner());
+    if first.is_none() {
+        log::error!("graphics: {message}");
+        *first = Some(message);
+    }
+}
+
+/// A graphics error since the last call, for the app to tell the user.
+pub fn take_graphics_error() -> Option<String> {
+    GRAPHICS_ERROR.lock().unwrap_or_else(|e| e.into_inner()).take()
+}
+
+/// The layers and mesh of a frame, to tell whether it still shows what failed.
+fn shown(frame: &SceneFrame) -> Vec<u64> {
+    frame.points.iter().map(|l| l.generation).chain(frame.mesh.iter().map(|m| m.generation)).collect()
 }
 
 /// GPU state kept in egui-wgpu's callback resources.
@@ -399,6 +468,8 @@ pub struct SceneRenderer {
     draw_grid: bool,
     /// Draw the marks-only pass (a removal colour is set).
     draw_marks: bool,
+    /// What was shown when drawing failed ([`shown`]): left out until something else is shown.
+    refused: Option<Vec<u64>>,
 }
 
 impl SceneRenderer {
@@ -509,6 +580,7 @@ impl SceneRenderer {
             draw_edges: false,
             draw_grid: false,
             draw_marks: false,
+            refused: None,
         }
     }
 
@@ -516,12 +588,21 @@ impl SceneRenderer {
         let uniforms = frame_uniforms(frame);
         queue.write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
 
+        if DRAWING_FAILED.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            self.refused = Some(shown(frame));
+            self.point_slots.clear();
+            (self.mesh_vertices, self.mesh_indices, self.mesh_edges, self.mesh_generation) = (None, None, None, u64::MAX);
+        }
+        if self.refused.as_ref().is_some_and(|r| *r != shown(frame)) {
+            self.refused = None;
+        }
+        let refused = self.refused.is_some();
         while self.point_slots.len() < frame.points.len() {
             self.point_slots.push(PointSlot::new());
         }
         self.draw_points.clear();
         self.draw_marks = marks_pass_wanted(frame);
-        for (i, layer) in frame.points.iter().enumerate() {
+        for (i, layer) in frame.points.iter().enumerate().filter(|_| !refused) {
             self.point_slots[i].sync(device, queue, layer);
             if self.point_slots[i].len > 0 {
                 self.draw_points.push((i, layer.overlay));
@@ -530,25 +611,13 @@ impl SceneRenderer {
 
         self.draw_faces = false;
         self.draw_edges = false;
-        if let Some(layer) = &frame.mesh {
+        if let Some(layer) = frame.mesh.as_ref().filter(|_| !refused) {
             if layer.generation != self.mesh_generation {
-                use wgpu::util::DeviceExt;
                 let m = &layer.mesh;
-                self.mesh_vertices = (!m.vertices.is_empty()).then(|| {
-                    device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("scancraft_mesh_vertices"), contents: bytemuck::cast_slice(&m.vertices), usage: wgpu::BufferUsages::VERTEX })
-                });
-                self.mesh_indices = (!m.indices.is_empty()).then(|| {
-                    (
-                        device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("scancraft_mesh_indices"), contents: bytemuck::cast_slice(&m.indices), usage: wgpu::BufferUsages::INDEX }),
-                        m.indices.len() as u32,
-                    )
-                });
-                self.mesh_edges = (!m.edges.is_empty()).then(|| {
-                    (
-                        device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("scancraft_mesh_edges"), contents: bytemuck::cast_slice(&m.edges), usage: wgpu::BufferUsages::INDEX }),
-                        m.edges.len() as u32,
-                    )
-                });
+                let index = |label, v: &[u32]| mesh_buffer(device, label, bytemuck::cast_slice(v), wgpu::BufferUsages::INDEX).map(|b| (b, v.len() as u32));
+                self.mesh_vertices = mesh_buffer(device, "scancraft_mesh_vertices", bytemuck::cast_slice(&m.vertices), wgpu::BufferUsages::VERTEX);
+                self.mesh_indices = index("scancraft_mesh_indices", &m.indices);
+                self.mesh_edges = index("scancraft_mesh_edges", &m.edges);
                 self.mesh_generation = layer.generation;
             }
             self.draw_faces = layer.faces && self.mesh_vertices.is_some() && self.mesh_indices.is_some();
@@ -608,11 +677,8 @@ impl SceneRenderer {
         let order = self.draw_points.iter().filter(|(_, o)| !o).chain(self.draw_points.iter().filter(|(_, o)| *o));
         for &(i, overlay) in order {
             let slot = &self.point_slots[i];
-            if let Some(buffer) = &slot.buffer {
-                render_pass.set_pipeline(if overlay { &self.overlay_pipeline } else { &self.points_pipeline });
-                render_pass.set_vertex_buffer(0, buffer.slice(..(slot.len * std::mem::size_of::<GpuPoint>()) as u64));
-                render_pass.draw(0..6, 0..slot.len as u32);
-            }
+            render_pass.set_pipeline(if overlay { &self.overlay_pipeline } else { &self.points_pipeline });
+            slot.draw(render_pass);
         }
         // A Clean preview's marked points again, over the surface they may hide behind (the
         // shader drops the unmarked ones).
@@ -620,9 +686,8 @@ impl SceneRenderer {
             render_pass.set_pipeline(&self.marked_pipeline);
             for &(i, _) in self.draw_points.iter().filter(|(_, o)| !o) {
                 let slot = &self.point_slots[i];
-                if let (Some(buffer), true) = (&slot.buffer, slot.has_marks) {
-                    render_pass.set_vertex_buffer(0, buffer.slice(..(slot.len * std::mem::size_of::<GpuPoint>()) as u64));
-                    render_pass.draw(0..6, 0..slot.len as u32);
+                if slot.has_marks {
+                    slot.draw(render_pass);
                 }
             }
         }
@@ -693,6 +758,7 @@ impl egui_wgpu::CallbackTrait for SceneFrame {
 
 /// Install the renderer into egui-wgpu's callback resources.
 pub fn install(render_state: &egui_wgpu::RenderState, depth_format: Option<wgpu::TextureFormat>, msaa_samples: u32) {
+    render_state.device.on_uncaptured_error(std::sync::Arc::new(|e: wgpu::Error| note_graphics_error(e.to_string())));
     let renderer = SceneRenderer::new(&render_state.device, render_state.target_format, depth_format, msaa_samples);
     render_state.renderer.write().callback_resources.insert(renderer);
 }
@@ -701,6 +767,157 @@ pub fn install(render_state: &egui_wgpu::RenderState, depth_format: Option<wgpu:
 mod tests {
     use super::*;
     use scancraft_core::{Point3D, Triangle};
+
+    /// Renders frames on the real graphics card with wgpu's default limits; `None` without one.
+    struct Gpu {
+        device: wgpu::Device,
+        queue: wgpu::Queue,
+        scene: SceneRenderer,
+        target: wgpu::Texture,
+        /// One test at a time (dropped last): two devices opened at once crash some drivers, and the
+        /// error flags are the program's.
+        _turn: std::sync::MutexGuard<'static, ()>,
+    }
+
+    static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    const TARGET_PX: u32 = 64;
+
+    impl Gpu {
+        fn open() -> Option<Self> {
+            let turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+            let (device, queue) = block_on(Box::pin(async {
+                let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+                let adapter = instance.request_adapter(&wgpu::RequestAdapterOptions::default()).await.ok()?;
+                (adapter.get_info().device_type != wgpu::DeviceType::Cpu).then_some(())?;
+                adapter.request_device(&wgpu::DeviceDescriptor::default()).await.ok()
+            }))?;
+            let format = wgpu::TextureFormat::Rgba8Unorm;
+            let scene = SceneRenderer::new(&device, format, None, 1);
+            let target = device.create_texture(&wgpu::TextureDescriptor {
+                label: None,
+                size: wgpu::Extent3d { width: TARGET_PX, height: TARGET_PX, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            });
+            Some(Gpu { device, queue, scene, target, _turn: turn })
+        }
+
+        /// Draws `frame` and returns the colour in the middle of the picture.
+        fn middle_of(&mut self, frame: &SceneFrame) -> [u8; 4] {
+            self.scene.prepare_frame(&self.device, &self.queue, frame);
+            let mut encoder = self.device.create_command_encoder(&Default::default());
+            let view = self.target.create_view(&Default::default());
+            {
+                let mut pass = encoder
+                    .begin_render_pass(&wgpu::RenderPassDescriptor {
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: &view,
+                            depth_slice: None,
+                            resolve_target: None,
+                            ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
+                        })],
+                        ..Default::default()
+                    })
+                    .forget_lifetime();
+                self.scene.paint_frame(&mut pass);
+            }
+            let row = TARGET_PX * 4; // 256: what a copy to a buffer needs
+            let out = self.device.create_buffer(&wgpu::BufferDescriptor { label: None, size: (row * TARGET_PX) as u64, usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false });
+            encoder.copy_texture_to_buffer(
+                self.target.as_image_copy(),
+                wgpu::TexelCopyBufferInfo { buffer: &out, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: None } },
+                self.target.size(),
+            );
+            self.queue.submit([encoder.finish()]);
+            out.slice(..).map_async(wgpu::MapMode::Read, |r| r.unwrap());
+            self.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+            let at = (row * TARGET_PX / 2 + row / 2) as usize;
+            let bytes = out.slice(..).get_mapped_range().unwrap();
+            bytes[at..at + 4].try_into().unwrap()
+        }
+    }
+
+    fn block_on<T>(mut f: std::pin::Pin<Box<dyn std::future::Future<Output = T>>>) -> T {
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        loop {
+            if let std::task::Poll::Ready(v) = f.as_mut().poll(&mut cx) {
+                return v;
+            }
+            std::thread::yield_now();
+        }
+    }
+
+    /// `n` points far outside the picture, the last one in its middle, red.
+    fn far_points_and_one_red(n: usize) -> PointLayer {
+        let far = GpuPoint { position: [1.0e6, 0.0, 0.0], normal: [0, 0, 127, 0], color: [0, 255, 0, 255] };
+        let mut points = vec![far; n];
+        points[n - 1] = GpuPoint { position: [0.0; 3], color: [255, 0, 0, 255], ..far };
+        PointLayer { generation: 1, points: Arc::new(points), overlay: false }
+    }
+
+    fn red_frame(layer: PointLayer) -> SceneFrame {
+        let camera = Camera { eye: Vec3::new(0.0, -100.0, 0.0), target: Vec3::ZERO, ..Camera::default() };
+        let mut frame = SceneFrame::new(&camera, [TARGET_PX as f32; 2]);
+        frame.point_size_px = 20.0;
+        frame.point_shading = PointShading::Vertex;
+        frame.points = vec![layer];
+        frame
+    }
+
+    /// The owner's desk scan (5.75 million points) ended the app: one buffer for all its points went
+    /// over wgpu's 256 MB.
+    #[test]
+    fn a_pass_of_more_points_than_one_buffer_holds_is_drawn_to_its_last_point() {
+        let Some(mut gpu) = Gpu::open() else { return eprintln!("skipped: no graphics card") };
+        let red = |c: [u8; 4]| c[0] > 100 && c[1] < 100;
+        assert!(red(gpu.middle_of(&red_frame(far_points_and_one_red(6_000_000)))));
+        assert_eq!(gpu.scene.point_slots[0].chunks.len(), 2);
+        // The layer grows (a live pass): only the new points are sent, into a third buffer.
+        let grown = far_points_and_one_red(2 * CHUNK_POINTS + 1);
+        assert!(red(gpu.middle_of(&red_frame(grown))));
+        assert_eq!(gpu.scene.point_slots[0].chunks.len(), 3);
+        // Another, small layer: the large buffers go.
+        let small = PointLayer { generation: 2, ..far_points_and_one_red(10) };
+        assert!(red(gpu.middle_of(&red_frame(small))));
+        assert_eq!(gpu.scene.point_slots[0].chunks.iter().map(|(_, c)| *c).collect::<Vec<_>>(), [chunk_capacity(10)]);
+    }
+
+    #[test]
+    fn the_buffers_of_a_layer_hold_every_point_once_and_none_is_over_the_limit() {
+        for n in [0, 1, 4096, CHUNK_POINTS - 1, CHUNK_POINTS, CHUNK_POINTS + 1, 5_743_056, 40_000_000] {
+            let ranges: Vec<_> = (0..n.div_ceil(CHUNK_POINTS)).map(|c| chunk_range(c, n)).collect();
+            assert_eq!(ranges.first().map_or(0, |r| r.start), 0);
+            assert!(ranges.windows(2).all(|w| w[0].end == w[1].start), "{n}");
+            assert_eq!(ranges.last().map_or(0, |r| r.end), n);
+            for r in ranges {
+                let capacity = chunk_capacity(r.len());
+                assert!(capacity >= r.len() && capacity * std::mem::size_of::<GpuPoint>() <= 256 << 20, "{n}: {capacity}");
+            }
+        }
+    }
+
+    /// What failed to draw is left out until something else is shown; the rest of the window goes on.
+    #[test]
+    fn after_a_graphics_error_the_scene_is_left_out_until_another_one_is_shown() {
+        let Some(mut gpu) = Gpu::open() else { return eprintln!("skipped: no graphics card") };
+        let frame = red_frame(far_points_and_one_red(10));
+        assert_eq!(gpu.middle_of(&frame)[0], 255);
+        gpu.device.on_uncaptured_error(Arc::new(|e: wgpu::Error| note_graphics_error(e.to_string())));
+        // A buffer over the limit, as the desk scan asked for.
+        let size = gpu.device.limits().max_buffer_size + 4;
+        let _ = gpu.device.create_buffer(&wgpu::BufferDescriptor { label: Some("too large"), size, usage: wgpu::BufferUsages::VERTEX, mapped_at_creation: false });
+        assert!(take_graphics_error().is_some_and(|e| e.contains("too large")), "told to the app");
+        assert_eq!(take_graphics_error(), None, "once");
+        assert_eq!(gpu.middle_of(&frame)[0], 0, "left out");
+        assert_eq!(gpu.middle_of(&frame)[0], 0, "and stays so");
+        let other = PointLayer { generation: 2, ..far_points_and_one_red(10) };
+        assert_eq!(gpu.middle_of(&red_frame(other))[0], 255);
+    }
 
     #[test]
     fn nice_steps_are_1_2_5() {

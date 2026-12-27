@@ -198,6 +198,14 @@ fn native_options(backends: wgpu::Backends) -> eframe::NativeOptions {
     }
     let mut setup = egui_wgpu::WgpuSetupCreateNew::without_display_handle();
     setup.instance_descriptor.backends = backends;
+    // As large a buffer as the graphics card takes, for meshes (points are split over several):
+    // the default stops at 256 MB.
+    let base = Arc::clone(&setup.device_descriptor);
+    setup.device_descriptor = Arc::new(move |adapter| {
+        let mut wanted = base(adapter);
+        wanted.required_limits.max_buffer_size = wanted.required_limits.max_buffer_size.max(adapter.limits().max_buffer_size);
+        wanted
+    });
     let mut options = eframe::NativeOptions { viewport, depth_buffer: 32, ..Default::default() };
     options.wgpu_options.wgpu_setup = egui_wgpu::WgpuSetup::CreateNew(setup);
     options
@@ -567,6 +575,9 @@ impl eframe::App for ScanCraft {
     }
 
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if scancraft_render::take_graphics_error().is_some() {
+            self.app.say(app::Tone::Error, "The graphics card could not draw this scene, so it is hidden · nothing is lost: save the project (details are in the log)");
+        }
         // The title bar follows the active project's given name (save-dialog step 2: everything
         // that shows the project's name follows it). Sent only when it changed.
         let title = self.app.desired_window_title();
