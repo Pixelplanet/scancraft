@@ -1896,11 +1896,14 @@ impl LiveAiRunner {
 
 impl Drop for LiveAiRunner {
     fn drop(&mut self) {
-        // The stream is over: the helper must not wait for a picture that never comes, and a picture
-        // still waiting is dropped with it (not counted: the summary is taken before this).
+        // The stream is over: the helper must not wait for a picture that never comes. A picture
+        // already handed over stays in the slot: the helper takes a waiting picture before it
+        // looks at `closed`, so it still runs this one and then exits (its answer dies with this
+        // runner). Dropping the picture here instead could lose a click: a preview that restarts
+        // (the large picture does) drops its runner right after handing the click over, and the
+        // next runner would never see it.
         let mut st = lock(&self.slot.state);
         st.closed = true;
-        st.waiting = None;
         self.slot.cv.notify_all();
     }
 }

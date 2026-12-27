@@ -553,21 +553,74 @@ fn a_panic_in_the_model_leaves_no_waiting_picture_and_never_hangs() {
     }
 }
 
-/// 4 (Stop): dropping the runner (the stream ends) closes the slot, drops a waiting picture and
-/// lets the helper exit.
+/// 4 (Stop): dropping the runner (the stream ends) closes the slot and lets the helper exit. A
+/// picture already handed over is still run once by the helper before it exits (its answer dies
+/// with the runner): destroying it here could lose a click when a preview restarts and drops its
+/// runner right after handing the click over.
 #[test]
-fn stopping_the_stream_leaves_no_waiting_picture_and_the_helper_exits() {
+fn stopping_the_stream_lets_the_helper_run_the_handed_over_picture_and_exit() {
     let mut sim = Sim::build(&[48.0, 33.0], false, true);
     for i in 1..=14 {
         sim.picture(i, (i - 1) * 47);
     }
     assert_eq!(sim.runner.waiting_device_index(), Some(14));
     let slot = sim.runner.slot_handle();
+    let backend = Arc::clone(&sim.backend);
     let exit = sim.exit.take().unwrap();
-    // Stop: the runner is dropped (dropping the release sender lets the stand-in call return).
+    // Stop: the runner is dropped (dropping the release sender lets every stand-in call return).
     drop(sim);
     exit.recv_timeout(std::time::Duration::from_secs(60)).expect("the helper did not exit");
     assert!(slot.closed_and_empty(), "a waiting picture was left behind after Stop");
+    // The handed-over picture was not destroyed with the runner: the helper ran it once.
+    assert!(lock(&backend.log).contains(&14), "the handed-over picture never reached the AI");
+}
+
+/// A click handed to a runner that is dropped right after still reaches the AI. This is what
+/// happens when the large picture opens: the preview restarts, the old runner is dropped right
+/// after handing the click to its helper, and the next runner must still get masks from the lock
+/// the click made (the session and the memo are shared). Before the fix, dropping the runner
+/// destroyed the waiting click and the next runner's pictures all came back without a mask.
+#[test]
+fn a_click_handed_over_survives_its_runner_being_dropped() {
+    let (event_tx, events) = channel::<HelperEvent>();
+    let (release_tx, release_rx) = channel::<()>();
+    let (exit_tx, exit_rx) = channel::<()>();
+    let backend = ControlledBackend::new(&[48.0, 33.0], event_tx.clone(), release_rx);
+    let state = Arc::new(LiveAiState::with_backend(backend.clone()));
+    state.set_enabled(true);
+    state.set_idle_signal(event_tx.clone());
+    state.set_exit_signal(exit_tx);
+    let next = |events: &Receiver<HelperEvent>| events.recv_timeout(std::time::Duration::from_secs(60)).expect("the helper did not report");
+    let mut first = LiveAiRunner::new(Arc::clone(&state));
+    // The first runner's helper waits for a picture.
+    assert!(matches!(next(&events), HelperEvent::Idle));
+    // The click on the first picture: handed over while the helper waits.
+    state.act(LiveAction::Include { nx: 0.5, ny: 0.5 });
+    first.step(1, 0, Some(&rgb()));
+    // The preview restarts at once: the runner is dropped before its helper may take the click.
+    drop(first);
+    // The helper still runs the click (one release lets its call return) and then exits.
+    let _ = release_tx.send(());
+    exit_rx.recv_timeout(std::time::Duration::from_secs(60)).expect("the helper did not exit");
+    assert_eq!(lock(&backend.prompts).as_slice(), &[1u64], "the click never reached the AI");
+    while events.try_recv().is_ok() {}
+    // The next runner's pictures get masks from the lock the click made.
+    state.set_idle_signal(event_tx);
+    let mut second = LiveAiRunner::new(Arc::clone(&state));
+    assert!(matches!(next(&events), HelperEvent::Idle));
+    second.step(2, 47, Some(&rgb()));
+    match next(&events) {
+        HelperEvent::Busy { device_index, .. } => assert_eq!(device_index, 2, "the AI worked on the wrong picture"),
+        other => panic!("expected the AI to work on the second runner's picture, got {other:?}"),
+    }
+    let _ = release_tx.send(());
+    // The helper answers and waits again; its answer is in the second runner's channel by now.
+    assert!(matches!(next(&events), HelperEvent::Idle));
+    second.step(3, 94, Some(&rgb()));
+    assert!(second.latest().is_some(), "the second runner got no mask from the lock the click made");
+    // Leave nothing blocked behind.
+    drop(second);
+    let _ = release_tx.send(());
 }
 
 /// 4 (pause) and the stream end use the same drop as AI Object off: `drop_waiting` counts the
