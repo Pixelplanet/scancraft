@@ -2115,10 +2115,31 @@ fn track_again_offers_the_tracking_modes_the_recording_allows() {
         offered(of(FullFieldHd, Marker), false, true),
         [Marker, Feature]
     );
+    // Cross Lines records the dot pattern with Color and with Feature: each can be tracked again
+    // as the other, Color only when the recording holds pictures and the colour calibration.
+    assert_eq!(
+        offered(of(CrossLines, Color), true, true),
+        [Color, Feature]
+    );
+    assert_eq!(
+        offered(of(CrossLines, Color), false, true),
+        [Color, Feature]
+    );
+    assert_eq!(
+        offered(of(CrossLines, Feature), true, true),
+        [Feature, Color]
+    );
+    for (colour, calibrated) in [(false, true), (true, false)] {
+        let (modes, why) = again::offered_tracking(&[of(CrossLines, Feature)], colour, calibrated);
+        assert!(
+            modes == [Feature] && why.is_some_and(|w| w.starts_with("Color tracking needs")),
+            "{modes:?} {why:?}"
+        );
+    }
     for (light, tracking) in [
         (FullFieldHd, GlobalMarker),
         (CrossLines, Marker),
-        (CrossLines, Color),
+        (CrossLines, GlobalMarker),
         (SingleLine, Marker),
         (ParallelLines, Marker),
         (VcselRapid, Marker),

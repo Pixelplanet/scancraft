@@ -1921,6 +1921,16 @@ card in `crates/scancraft-render/src/scene.rs` (skipped without one).
 
 Open: a mesh over the graphics card's own limit is not drawn and only the log says so.
 
+### 4.23 Cross Lines without stickers: the user's desk scan (2026-12-27) — two causes fixed, live check open
+
+`docs/reports/2026-12-27-cross-lines-desk.md`. The dot tracker could start on pictures from before the projector was lit (then
+every later picture was lost), and it saw only the scan's distance range. Now a handheld pass tracks on all the dots reach
+and gives up a model of unlit pictures (`PipelineOptions::wide_dots`, recorded per session). Replayed, shape alone places 521 of
+957 pictures (before: none of the lit ones) with one long loss, at a transparent bag.
+
+Open: Color is worse than shape alone where the colour pictures are dark; the time per picture live; a longer turntable pass
+(open issue 1 of `docs/reports/2026-12-27-cross-lines-feature.md`).
+
 ### 4.24 Hybrid HD, handheld: pictures lost because the fringes are older than the dots (2026-12-27) — fixed, not tried live
 
 The fringe images are taken about 30 ms before the dots. A moving scanner shifts them against each other by up to 6 px, and

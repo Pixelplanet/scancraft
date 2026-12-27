@@ -74,8 +74,9 @@ enum Kind {
     FullField,
     /// Full-field HD with Marker / Global Marker tracking.
     Marker,
-    /// Cross Lines with Color tracking: the combined lines + dots stream (as in Revo Scan);
-    /// colour features need dense depth, which the lines alone do not give.
+    /// Cross Lines with Color or Feature tracking: the combined lines + dots stream (as in
+    /// Revo Scan for Color); the pose comes from the dots, which need dense depth the lines
+    /// alone do not give. Feature tracks on the geometry of the dots alone (no colour camera).
     LinesWithDots,
     Laser,
     Vcsel,
@@ -86,7 +87,7 @@ fn kind(light: LightSource, tracking: TrackingMode) -> Option<Kind> {
     Some(match (light, tracking) {
         (LightSource::FullFieldHd, TrackingMode::Marker | TrackingMode::GlobalMarker) => Kind::Marker,
         (LightSource::FullFieldHd, _) => Kind::FullField,
-        (LightSource::CrossLines, TrackingMode::Color) => Kind::LinesWithDots,
+        (LightSource::CrossLines, TrackingMode::Color | TrackingMode::Feature) => Kind::LinesWithDots,
         (LightSource::CrossLines | LightSource::SingleLine, _) => Kind::Laser,
         (LightSource::VcselRapid, _) => Kind::Vcsel,
         (LightSource::HybridHd, _) => Kind::Hybrid,

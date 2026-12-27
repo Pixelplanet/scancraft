@@ -2230,7 +2230,9 @@ pub(crate) fn waiting_for(config: &scancraft_driver::ScanConfig, pose_without_po
     }
     Some(match config.tracking {
         TrackingMode::Marker | TrackingMode::GlobalMarker => "Waiting for markers",
+        // Cross Lines + Color / Feature are placed by the dot pattern.
         TrackingMode::Color => "Waiting for the dot pattern",
+        TrackingMode::Feature if config.light == scancraft_driver::LightSource::CrossLines => "Waiting for the dot pattern",
         TrackingMode::Feature => "Waiting for a pose",
     })
 }
@@ -2314,6 +2316,11 @@ pub(crate) fn tracking_pill_locating(status: Option<&scancraft_slam::TrackingSta
         TrackingState::Idle | TrackingState::Tracking | TrackingState::Slow if pose_led(config) && status.laser_calibrating && markers && config.light == scancraft_driver::LightSource::CrossLines => {
             Some((Tone::Warning, "Calibrating the laser lines · sweep slowly over the markers"))
         }
+        // Dot-tracked Cross Lines (Color / Feature) have no markers: the planes calibrate from a
+        // still scene, which can give doubtful ones. Say what good planes need first.
+        TrackingState::Idle | TrackingState::Tracking | TrackingState::Slow if pose_led(config) && status.laser_calibrating && config.light == scancraft_driver::LightSource::CrossLines && matches!(config.tracking, TrackingMode::Color | TrackingMode::Feature) => {
+            Some((Tone::Warning, "Calibrating the laser lines · for good planes, scan once with Marker tracking over the stickers first"))
+        }
         TrackingState::Idle | TrackingState::Tracking | TrackingState::Slow if pose_led(config) && status.laser_calibrating => Some((Tone::Warning, "Calibrating the laser lines")),
         TrackingState::Lost if pose_led(config) && markers => Some((Tone::Error, "Tracking lost · aim back at the markers")),
         TrackingState::Lost if status.only_flat => Some((Tone::Error, LOST_ON_FLAT)),
@@ -2327,7 +2334,8 @@ pub(crate) fn tracking_pill_locating(status: Option<&scancraft_slam::TrackingSta
             Some((Tone::Warning, "No laser line points yet · aim the lines at the object"))
         }
         TrackingState::Idle if pose_led(config) && markers => Some((Tone::Warning, WAITING_FOR_MARKERS)),
-        TrackingState::Idle if pose_led(config) && config.tracking == TrackingMode::Color => {
+        // Cross Lines + Color / Feature wait for the dot pattern to place the frame.
+        TrackingState::Idle if pose_led(config) && matches!(config.tracking, TrackingMode::Color | TrackingMode::Feature) && config.light == scancraft_driver::LightSource::CrossLines => {
             Some((Tone::Warning, "Waiting for the dot pattern · aim at the object"))
         }
         _ => None,
@@ -2520,6 +2528,9 @@ mod tests {
         let cross_color = mode(LightSource::CrossLines, TrackingMode::Color);
         assert_eq!(pill(TrackingState::Idle, &cross_color).map(|p| p.0), Some(Tone::Warning));
         assert_eq!(waiting_for(&cross_color, false, false), Some("Waiting for the dot pattern"));
+        let cross_feature = mode(LightSource::CrossLines, TrackingMode::Feature);
+        assert_eq!(pill(TrackingState::Idle, &cross_feature).map(|p| p.0), Some(Tone::Warning));
+        assert_eq!(waiting_for(&cross_feature, false, false), Some("Waiting for the dot pattern"));
         // Modes that start on the first frame with geometry keep the plain line.
         let full_marker = mode(LightSource::FullFieldHd, TrackingMode::Marker);
         assert_eq!(pill(TrackingState::Idle, &full_marker), None);
@@ -2554,7 +2565,7 @@ mod tests {
             locating: false,
             sides_alike: false,
         };
-        for tracking in [TrackingMode::Marker, TrackingMode::GlobalMarker, TrackingMode::Color] {
+        for tracking in [TrackingMode::Marker, TrackingMode::GlobalMarker, TrackingMode::Color, TrackingMode::Feature] {
             let config = ScanConfig { light: LightSource::CrossLines, tracking, ..ScanConfig::default() };
             assert_eq!(tracking_pill(Some(&status), &config), Some((Tone::Warning, "No laser line points yet · aim the lines at the object")), "{tracking:?}");
             assert_eq!(waiting_for(&config, true, false), Some("Waiting for laser line points"), "{tracking:?}");
@@ -2588,10 +2599,19 @@ mod tests {
         };
         let marker = ScanConfig { light: LightSource::CrossLines, tracking: TrackingMode::Marker, ..ScanConfig::default() };
         let color = ScanConfig { light: LightSource::CrossLines, tracking: TrackingMode::Color, ..ScanConfig::default() };
+        let feature = ScanConfig { light: LightSource::CrossLines, tracking: TrackingMode::Feature, ..ScanConfig::default() };
         // Placed before any points, and after the model started (planes dropped by the check).
         for state in [TrackingState::Idle, TrackingState::Tracking] {
             assert_eq!(tracking_pill(Some(&status(state)), &marker), Some((Tone::Warning, "Calibrating the laser lines · sweep slowly over the markers")));
-            assert_eq!(tracking_pill(Some(&status(state)), &color), Some((Tone::Warning, "Calibrating the laser lines")));
+            // Dot-tracked passes have no markers: the message says what good planes need first.
+            for dots in [&color, &feature] {
+                assert_eq!(
+                    tracking_pill(Some(&status(state)), dots),
+                    Some((Tone::Warning, "Calibrating the laser lines · for good planes, scan once with Marker tracking over the stickers first")),
+                    "{:?}",
+                    dots.tracking
+                );
+            }
         }
         assert_eq!(tracking_pill(Some(&status(TrackingState::Lost)), &marker), Some((Tone::Error, "Tracking lost · aim back at the markers")));
         assert_eq!(waiting_for(&marker, true, true), Some("Calibrating the laser lines"));

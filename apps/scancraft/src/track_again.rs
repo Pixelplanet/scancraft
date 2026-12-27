@@ -367,6 +367,9 @@ fn session_tracking(c: &ScanConfig, colour: bool) -> Vec<TrackingMode> {
             TrackingMode::Feature | TrackingMode::Color,
         ) => true,
         (LightSource::FullFieldHd, TrackingMode::Marker) => true,
+        // Cross Lines records the dot pattern either way, so a Color pass can be tracked again
+        // on the dot geometry (Feature) and a Feature pass as Color when it holds pictures.
+        (LightSource::CrossLines, TrackingMode::Color | TrackingMode::Feature) => true,
         _ => false,
     };
     let mut out = vec![c.tracking];
@@ -1010,6 +1013,7 @@ pub fn run(input: RunInput, progress: &Progress) -> Result<TrackResult, String> 
             scancraft_pipeline::marker_line_pieces_default(&options.config(&meta.scan_config));
         o.hybrid_dots = scancraft_pipeline::hybrid_dots_default(scancraft_pipeline::one_layer_default(&options.config(&meta.scan_config)));
         o.hybrid_movement = true;
+        o.wide_dots = scancraft_pipeline::wide_dots_default(&options.config(&meta.scan_config));
     };
     let colour_geometry = scancraft_pipeline::ColourGeometryOptions::for_capture_version(
         crate::worker::COLOUR_GEOMETRY_VERSION_FOR_NEW_PASSES,

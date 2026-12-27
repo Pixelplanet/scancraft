@@ -529,6 +529,9 @@ fn near_and_far_show_the_fixed_range_of_the_laser_modes() {
     app.stage = Stage::Scan;
     for light in [CrossLines, SingleLine] {
         app.setup_notice = None;
+        // Cross Lines now also runs with Feature (a light change keeps it); this test is about
+        // the marker-tracked laser modes and their fixed range, so pick Marker first.
+        app.set_mode_choice(Choice { tracking: Marker, ..app.mode_choice() });
         pick_light(&mut app, light);
         assert_eq!(app.scan_config.tracking, Marker);
         assert_eq!(window(&app), (200.0, 350.0), "the settings themselves are as before");
@@ -546,13 +549,15 @@ fn near_and_far_show_the_fixed_range_of_the_laser_modes() {
         assert!(line.contains("Depth window: 150–450 mm (locked during capture)"), "{line}");
         app.capture = Capture::Idle;
     }
-    // Cross Lines + Color uses the window for its dots: the sliders stay and say so.
-    pick_light(&mut app, CrossLines);
-    app.set_mode_choice(Choice { tracking: Color, ..app.mode_choice() });
-    let camera = camera_control_texts(&mut app).into_iter().filter(|t| !t.is_empty()).collect::<Vec<_>>().join(" | ");
-    assert!(camera.contains("Near | 200 mm") && camera.contains("Far | 350 mm"), "{camera}");
-    let why = tooltip(&mut app, "350 mm", |a, ui| crate::ui_panels::camera_controls(a, ui));
-    assert!(why.contains("Limits the dots the scan is tracked by") && why.contains("150–450 mm"), "{why}");
+    // Cross Lines + Color / Feature use the window for their dots: the sliders stay and say so.
+    for tracking in [Color, Feature] {
+        pick_light(&mut app, CrossLines);
+        app.set_mode_choice(Choice { tracking, ..app.mode_choice() });
+        let camera = camera_control_texts(&mut app).into_iter().filter(|t| !t.is_empty()).collect::<Vec<_>>().join(" | ");
+        assert!(camera.contains("Near | 200 mm") && camera.contains("Far | 350 mm"), "{tracking:?} {camera}");
+        let why = tooltip(&mut app, "350 mm", |a, ui| crate::ui_panels::camera_controls(a, ui));
+        assert!(why.contains("Limits the dots the scan is tracked by") && why.contains("150–450 mm"), "{tracking:?} {why}");
+    }
 }
 
 fn fonts_ctx() -> egui::Context {

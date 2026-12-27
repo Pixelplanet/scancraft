@@ -3049,6 +3049,7 @@ impl ScanCraftApp {
             one_layer: false,
             hybrid_dots: Default::default(),
             hybrid_movement: true,
+            wide_dots: false,
             colour_ahead: None,
         }
     }
@@ -3322,6 +3323,7 @@ impl ScanCraftApp {
                     // Hybrid HD: surface that only the dots place needs the averaging of a one-layer
                     // pass; an older pass that is continued goes on without it.
                     config.hybrid_dots = scancraft_pipeline::hybrid_dots_default(self.passes.iter().any(|p| p.id == id && p.meta.one_layer_fusion));
+                    config.wide_dots = scancraft_pipeline::wide_dots_default(&scan_config);
                     let session = if self.marker_maps.capturing() { None } else { self.begin_capture_record(id, &scan_config, &config, &start, verb == "Continuing") };
                     self.active_segment = session.as_ref().map(|(_, seg)| *seg);
                     // The recording describes itself from the start (calibration, stream layout,
@@ -6617,6 +6619,10 @@ impl ScanCraftApp {
             settings["hybrid_dots"] = scancraft_pipeline::hybrid_dots_record(worker.hybrid_dots).into();
             settings["hybrid_movement"] = worker.hybrid_movement.into();
             settings["one_layer_fusion"] = pass.meta.one_layer_fusion.into();
+        }
+        // Cross Lines + Color / Feature: how the dot pattern is tracked on.
+        if scancraft_pipeline::wide_dots_default(scan_config) {
+            settings["wide_dots"] = worker.wide_dots.into();
         }
         let tracker = format!("{:?}", project::tracker_config(scan_config, pass.meta.device.as_ref(), pass.meta.dense_marker_fusion, pass.meta.one_layer_fusion));
         let capture = pass.meta.capture.get_or_insert_with(crate::capture::CaptureLog::shared).clone();
@@ -15363,7 +15369,7 @@ pub(crate) mod tests {
         for light in [LightSource::CrossLines, LightSource::SingleLine] {
             caps.camera_control.push((light, CameraControl::Preset { why: why.into() }));
             for tracking in TrackingMode::ALL {
-                let dots = light == LightSource::CrossLines && tracking == TrackingMode::Color;
+                let dots = light == LightSource::CrossLines && matches!(tracking, TrackingMode::Color | TrackingMode::Feature);
                 let when = if dots { CameraControl::NextStart } else { control.clone() };
                 if when == CameraControl::Live {
                     caps.laser_exposure_auto.push((light, tracking));
@@ -15521,7 +15527,13 @@ pub(crate) mod tests {
         let (mut app, sent) = capturing_with(CameraControl::Live);
         pop4_lasers(&mut app, CameraControl::Live);
         app.scan_config.light = LightSource::CrossLines;
+        // The plain laser stream (Marker tracking) keeps its auto exposure on Wi-Fi; the lines +
+        // dots stream (Color / Feature) has none — its exposure applies at the next start.
+        app.scan_config.tracking = scancraft_driver::TrackingMode::Marker;
         assert_eq!(app.step_value_text(crate::scanner_buttons::StepTarget::LaserExposure), "automatic", "the scanner adjusts it until the user does");
+        app.scan_config.tracking = scancraft_driver::TrackingMode::Feature;
+        assert_eq!(app.step_value_text(crate::scanner_buttons::StepTarget::LaserExposure), "0.95 ms", "the lines + dots stream has no auto exposure");
+        app.scan_config.tracking = scancraft_driver::TrackingMode::Marker;
         app.on_scanner_key(button(PLUS, true, 1_000));
         assert_eq!(toast_text(&app), "Scanner button +: Laser exposure 1.20 ms");
         sent_until(&sent, "the laser exposure write", |s| !s.is_empty());
@@ -19756,6 +19768,31 @@ pub(crate) mod tests {
         let other = capture_pass(&mut app, plain, 4);
         let settings = capture_of(&app, other).lock().unwrap().record.captures[0].settings.clone();
         assert!(settings.get("hybrid_dots").is_none() && settings.get("one_layer_fusion").is_none(), "{settings}");
+        release(&mut app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Cross Lines + Feature: the capture record says that the pass tracked on all the dots reach (the
+    /// simulator has no dots, so the range itself is tested in the pipeline).
+    #[test]
+    fn a_cross_lines_feature_pass_records_its_dot_range_and_replays() {
+        let dir = temp_dir("wide-dots");
+        let mut app = recording_app(&dir);
+        app.disconnect();
+        let device = scancraft_driver::MockDevice::new(DeviceTransport::Virtual { name: "simulated_scanner_0".into() })
+            .with_motion(scancraft_driver::mock::MockMotion { period_ms: 90, ..Default::default() })
+            .with_mode_support(scancraft_driver_revopoint::modes::pop4_modes());
+        simulator_device(&mut app, device);
+        app.scan_config.light = scancraft_driver::LightSource::CrossLines;
+        let config = ScanConfig { tracking: scancraft_driver::TrackingMode::Feature, color_texture: false, ..ScanConfig::default() };
+        let id = capture_pass(&mut app, config, 6);
+        recorded(&app, id);
+        assert_eq!(capture_of(&app, id).lock().unwrap().record.captures[0].settings["wide_dots"].as_bool(), Some(true));
+        let folder = dir.join("Dots");
+        app.save_project(folder.clone());
+        wait_for_jobs(&mut app, Duration::from_secs(60));
+        let c = crate::replay::replay_pass(&folder, id, crate::replay::ReplayFrames::Logged).unwrap().comparison.unwrap();
+        assert!(c.frames >= 4 && c.state_differs == 0 && c.max_translation_mm < 0.05, "{c:?}");
         release(&mut app);
         let _ = std::fs::remove_dir_all(&dir);
     }

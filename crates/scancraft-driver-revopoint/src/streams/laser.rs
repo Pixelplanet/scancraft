@@ -603,9 +603,9 @@ pub fn usb_keep_open_switch() -> bool {
 
 /// Whether the next start may resume the open laser stream as Revo does ([`UsbRestart::KeepOpen`])
 /// instead of closing and reopening it: only on USB (`!safe_during_stream`), with the switch, for
-/// the same plain laser stream (Cross Lines / Single Line with Marker, Global Marker or Feature
-/// tracking: the lines + dots stream of Cross Lines + Color is another format) with the same
-/// stream spec. Revo also switches Cross -> Single on the open stream (`0x3001 9`, 18:4x); that
+/// the same plain laser stream (Cross Lines / Single Line with Marker or Global Marker tracking;
+/// Color **and Feature** run on the lines + dots stream, format 7, which always gets a full
+/// restart) with the same stream spec. Revo also switches Cross -> Single on the open stream (`0x3001 9`, 18:4x); that
 /// is left out until the plain resume has run live.
 pub fn usb_restart(
     safe_during_stream: bool,
@@ -621,7 +621,11 @@ pub fn usb_restart(
         return UsbRestart::Full("SCANCRAFT_USB_LASER_KEEP_OPEN is off");
     }
     let Some((light, tracking, spec)) = open else { return UsbRestart::Full("no stream is open") };
-    let plain = |l: LightSource, t: TrackingMode| matches!(l, LightSource::CrossLines | LightSource::SingleLine) && t != TrackingMode::Color;
+    // The plain laser stream is the IR pair of the marker modes; Color and Feature both run on
+    // the lines + dots stream (format 7), which is never kept open.
+    let plain = |l: LightSource, t: TrackingMode| {
+        matches!(l, LightSource::CrossLines | LightSource::SingleLine) && !matches!(t, TrackingMode::Color | TrackingMode::Feature)
+    };
     if !plain(light, tracking) || !plain(next.0, next.1) {
         return UsbRestart::Full("not the plain laser stream");
     }
@@ -655,6 +659,10 @@ mod usb_restart_tests {
         assert!(matches!(usb_restart(false, true, None, (LightSource::CrossLines, TrackingMode::Marker, &cross)), UsbRestart::Full(_)));
         assert!(matches!(usb_restart(false, true, open, (LightSource::SingleLine, TrackingMode::Marker, &single)), UsbRestart::Full(_)), "pattern change");
         assert!(matches!(usb_restart(false, true, open, (LightSource::CrossLines, TrackingMode::Color, &cross)), UsbRestart::Full(_)), "lines + dots");
+        // Feature runs on the same lines + dots stream as Color, so it is never kept open either.
+        assert!(matches!(usb_restart(false, true, open, (LightSource::CrossLines, TrackingMode::Feature, &cross)), UsbRestart::Full(_)), "lines + dots, Feature");
+        let feature_open = Some((LightSource::CrossLines, TrackingMode::Feature, &cross));
+        assert!(matches!(usb_restart(false, true, feature_open, (LightSource::CrossLines, TrackingMode::Feature, &cross)), UsbRestart::Full(_)), "Feature to Feature");
         let ff = StreamSpec { width: 640, height: 512, ..cross.clone() };
         assert!(matches!(usb_restart(false, true, open, (LightSource::CrossLines, TrackingMode::Marker, &ff)), UsbRestart::Full(_)), "format change");
     }

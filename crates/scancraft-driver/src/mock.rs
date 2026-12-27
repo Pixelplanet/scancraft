@@ -1633,7 +1633,15 @@ impl MockDevice {
         let ts = frame_index * motion.period_ms;
         // An IR pair for marker tracking (the dots are placed in it) and for Hybrid HD, whose
         // depth is matched on the host from the pair: the real scanner sends both images.
-        let stereo = matches!(config.tracking, crate::modes::TrackingMode::Marker | crate::modes::TrackingMode::GlobalMarker)
+        // Cross Lines + Color / Feature stream the laser lines and a dot pattern in one frame
+        // (format 7): the dots are a second IR pair of the same instant, and host stereo runs on
+        // it, so the pair needs its right image too. The mock renders one scene through one rig,
+        // so the dots pair is the same images as the line pair and `dots_to_ir` stays None (the
+        // same frame).
+        let lines_with_dots = config.light == crate::modes::LightSource::CrossLines
+            && matches!(config.tracking, crate::modes::TrackingMode::Color | crate::modes::TrackingMode::Feature);
+        let stereo = lines_with_dots
+            || matches!(config.tracking, crate::modes::TrackingMode::Marker | crate::modes::TrackingMode::GlobalMarker)
             || config.light == crate::modes::LightSource::HybridHd;
         let emit_color = config.color_texture || config.tracking == crate::modes::TrackingMode::Color;
         let (depth, ir, right) = Self::render_depth_ir_at(&rig, &scene, stereo, frame_index);
@@ -1656,6 +1664,9 @@ impl MockDevice {
         frame.depth = Some(depth);
         frame.color = color;
         frame.ir = Some(IrImages { left: ir, right, rectified: true, rig: Some(Arc::new(rig.stereo_rig())) });
+        if lines_with_dots {
+            frame.dots = frame.ir.clone();
+        }
         frame.imu = Some(imu_sample);
         frame
     }
