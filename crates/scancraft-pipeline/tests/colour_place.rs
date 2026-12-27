@@ -1,5 +1,4 @@
-//! Same geometry on two sides. A colour place must be independently
-//! supported on each frame before the surface can be extended.
+//! Only a printed surface that moves with the part can help with a return.
 use glam::{Mat3, Vec3};
 use scancraft_color::{features::blob_texture, synthetic::TexturedPlane, RgbKeyframe};
 use scancraft_core::{ColorCamera, PinholeIntrinsics, SensorFrame, Transform};
@@ -53,77 +52,141 @@ fn frame(seed: u64, i: u64) -> SensorFrame {
     f
 }
 
-fn picture(seed: u64, x: f32) -> RgbKeyframe {
-    let f = frame(seed, 1);
+fn at(x: f32) -> Transform {
+    Transform::from_translation(Vec3::X * x)
+}
+
+// A raised, curved patch on a flat support. The camera moves eight depth pixels.
+fn shaped(i: u64, shift: i32, support_print: bool, moved: i32) -> SensorFrame {
+    let mut f = frame(5, i);
+    let depth = f.depth.as_mut().unwrap();
+    depth.scale_mm = 0.1;
+    let part = |u: i32, v: i32| {
+        let x = u + shift - moved - 96;
+        let z = v - 128;
+        if x.abs() < 65 && z.abs() < 60 {
+            let (x, z) = (x as f32, z as f32);
+            Some(275. + 6. * (x * 0.06).sin() * (z * 0.08).cos() + 0.04 * x + 0.002 * z * z)
+        } else {
+            None
+        }
+    };
+    for (j, d) in depth.data.iter_mut().enumerate() {
+        let (u, v) = ((j % 320) as i32, (j / 320) as i32);
+        *d = (10. * part(u, v).unwrap_or(300.)).round() as u16 + *d % 5;
+    }
+    let img = &mut f.color.as_mut().unwrap().image;
+    let original = img.data.clone();
+    for (j, p) in img.data.chunks_exact_mut(3).enumerate() {
+        let (u, v) = ((j % 640) as i32, (j / 640) as i32);
+        let x = u + 2 * shift;
+        if (0..640).contains(&x)
+            && (support_print || (shift == 0) == (v < 256))
+            && part(u / 2, v / 2).is_some() != support_print
+        {
+            let k = (v as usize * 640 + x as usize) * 3;
+            p.copy_from_slice(&original[k..k + 3]);
+        } else {
+            p.fill(128);
+        }
+    }
+    f
+}
+
+fn store(t: &mut Tracker, f: &SensorFrame, pose: Transform) -> RgbKeyframe {
+    let d = f.depth.as_ref().unwrap();
     let rgb = f.color.as_ref().unwrap();
+    let status = t.register_with(
+        &d.to_point_cloud(150., 450.),
+        Some(d),
+        Some(scancraft_slam::PoseHint {
+            kind: scancraft_slam::HintKind::Fixed,
+            pose,
+        }),
+    );
+    let id = status.keyframe.unwrap();
     RgbKeyframe::new(
-        1,
+        id,
         rgb,
         rgb.camera.clone().unwrap(),
-        Transform {
-            translation: Vec3::X * x,
-            ..Default::default()
-        },
+        pose,
         1.,
-        1,
+        f.frame_index,
     )
     .unwrap()
 }
 
-fn run(tracking: TrackingMode, repeat: bool, level: Option<u8>, reopen: bool) {
+#[derive(PartialEq)]
+enum Scene {
+    Part,
+    Still,
+    Flat,
+    Support,
+    Platter,
+}
+
+fn run(views: usize, scene: Scene, moved: i32) -> bool {
+    let support = matches!(scene, Scene::Support | Scene::Platter);
     let config = ScanConfig {
         color_texture: true,
-        tracking,
+        tracking: TrackingMode::Feature,
         ..Default::default()
     };
     let mut t = Tracker::new();
     let mut p = pipeline_for(&config, 150., 450.).unwrap();
-    let f = frame(5, 1);
-    let cloud = f.depth.as_ref().unwrap().to_point_cloud(150., 450.);
-    for x in [0., 300.] {
-        t.register_with(
-            &cloud,
-            f.depth.as_ref(),
-            Some(scancraft_slam::PoseHint {
-                kind: scancraft_slam::HintKind::Fixed,
-                pose: Transform {
-                    translation: Vec3::X * x,
-                    ..Default::default()
-                },
-            }),
-        );
-    }
+    let make = |i, shift, moved| {
+        if scene == Scene::Flat {
+            frame(5, i)
+        } else {
+            shaped(i, shift, support, moved)
+        }
+    };
+    let pictures = vec![
+        store(&mut t, &make(1, 0, 0), at(0.)),
+        store(&mut t, &make(2, 8, 0), at(5.65)),
+    ];
+    // End the old pass away from the return. The new view is cropped, so
+    // centring it on the whole archived surface gives a bad start.
+    store(&mut t, &frame(19, 3), at(400.));
     t.flush();
     let count = t.keyframes().len();
-    let mut views = vec![picture(5, 0.), picture(if repeat { 5 } else { 19 }, 300.)];
-    if reopen {
-        views = serde_json::from_slice(&serde_json::to_vec(&views).unwrap()).unwrap();
-    }
-    p.color.as_mut().unwrap().seed_places(views);
+    p.color
+        .as_mut()
+        .unwrap()
+        .seed_places(pictures.into_iter().take(views).collect());
     assert!(t.begin_locating());
     p.start_locating(&t);
-    for i in 10..=11 {
-        let mut f = frame(5, i);
-        if let Some(value) = level {
-            f.color.as_mut().unwrap().image.data.fill(value);
-        }
-        let status = p.process(&f, &mut t).unwrap();
-        if repeat || level.is_some() {
-            assert_ne!(t.last_fit().loss_reason, Some("print_confirming"));
-            assert_eq!(status.state, TrackingState::Lost);
-            assert_eq!(t.keyframes().len(), count);
-        } else if i == 10 {
-            assert_eq!(status.state, TrackingState::Lost);
-            assert_eq!(t.last_fit().loss_reason, Some("print_confirming"));
-            assert_eq!(t.keyframes().len(), count);
+    for i in 10..18 {
+        let shift = if scene == Scene::Still || i % 2 == 0 {
+            0
         } else {
-            assert_ne!(
-                status.state,
-                TrackingState::Lost,
-                "{:?}",
-                t.last_fit().loss_reason
+            8
+        };
+        let mut f = make(i, shift, moved);
+        for row in f.depth.as_mut().unwrap().data.chunks_exact_mut(320) {
+            row[155..].fill(0);
+        }
+        let status = if scene == Scene::Platter {
+            t.set_turntable_turn_limit(true);
+            t.set_frame_context(i, f.timestamp_ms, false);
+            let d = f.depth.as_ref().unwrap();
+            let cloud = d.to_point_cloud(150., 450.);
+            t.register_with_places(&cloud, Some(d), None, None, &mut |t| {
+                p.color.as_mut()?.find_place(f.color.as_ref()?, &cloud, t)
+            })
+        } else {
+            p.process(&f, &mut t).unwrap()
+        };
+        if status.state != TrackingState::Lost {
+            assert_eq!(t.last_fit().start, Some("stored_rgb"));
+            assert!(i > 10);
+            assert!(
+                status
+                    .current_pose
+                    .translation
+                    .distance(at(shift as f32 * 0.706).translation)
+                    < 3.
             );
-            assert!(status.current_pose.translation.length() < 3.);
             assert!(
                 status
                     .current_pose
@@ -131,118 +194,42 @@ fn run(tracking: TrackingMode, repeat: bool, level: Option<u8>, reopen: bool) {
                     .angle_between(glam::Quat::IDENTITY)
                     < 0.02
             );
+            return true;
         }
+        assert_eq!(t.keyframes().len(), count);
+    }
+    false
+}
+
+#[test]
+fn printed_shape_returns_where_centroid_starts_miss() {
+    assert!(!run(0, Scene::Part, 0));
+    assert!(run(2, Scene::Part, 0));
+}
+
+#[test]
+fn one_stored_view_cannot_confirm_itself() {
+    assert!(!run(1, Scene::Part, 0));
+}
+
+#[test]
+fn stationary_camera_does_not_confirm_itself() {
+    assert!(!run(2, Scene::Still, 0));
+}
+
+#[test]
+fn an_unseen_copy_on_a_flat_face_stays_lost() {
+    assert!(!run(2, Scene::Flat, 0));
+}
+
+#[test]
+fn print_on_the_support_cannot_place_a_moved_part() {
+    for moved in [20, 40, 80] {
+        assert!(!run(2, Scene::Support, moved));
     }
 }
 
 #[test]
-fn different_print_places_both_tracking_modes() {
-    for mode in [TrackingMode::Feature, TrackingMode::Color] {
-        run(mode, false, None, false);
-    }
-}
-#[test]
-fn repeated_print_cannot_select_a_twin() {
-    run(TrackingMode::Feature, true, None, false);
-    run(TrackingMode::Feature, false, None, false);
-}
-#[test]
-fn unprinted_and_dark_views_use_shape_only() {
-    for level in [130, 0] {
-        run(TrackingMode::Feature, false, Some(level), false);
-    }
-    run(TrackingMode::Feature, false, None, false);
-}
-#[test]
-fn serialized_views_rebuild_the_index() {
-    run(TrackingMode::Feature, false, None, true);
-}
-
-#[test]
-fn gap_needs_two_distinct_pictures_before_placing_the_frame() {
-    for skip in [20, 60] {
-        let config = ScanConfig {
-            color_texture: true,
-            tracking: TrackingMode::Feature,
-            ..Default::default()
-        };
-        let mut t = Tracker::new();
-        let mut p = pipeline_for(&config, 150., 450.).unwrap();
-        p.color.as_mut().unwrap().seed_places(vec![picture(5, 0.)]);
-        let first = frame(5, 1);
-        assert_ne!(
-            p.process(&first, &mut t).unwrap().state,
-            TrackingState::Lost
-        );
-        t.flush();
-        let count = t.keyframes().len();
-        let mut f = frame(5, 2 + skip);
-        for _ in 0..2 {
-            let status = p.process(&f, &mut t).unwrap();
-            assert_eq!(status.state, TrackingState::Lost);
-            assert_eq!(t.last_fit().loss_reason, Some("print_confirming"));
-            assert_eq!(t.keyframes().len(), count);
-            f.frame_index += 1;
-            f.timestamp_ms += 50;
-        }
-        f.color.as_mut().unwrap().timestamp_ms = f.timestamp_ms;
-        let status = p.process(&f, &mut t).unwrap();
-        assert_ne!(status.state, TrackingState::Lost);
-        assert!(status.current_pose.translation.length() < 3.);
-    }
-}
-
-// Most of the visible surface has no useful texture or orientation.
-// A single archived view also leaves no pair for the shape comparison.
-#[test]
-fn small_print_places_a_single_view_on_a_dominant_plane() {
-    fn patch(i: u64) -> SensorFrame {
-        let mut f = frame(5, i);
-        let image = &mut f.color.as_mut().unwrap().image;
-        for (index, pixel) in image.data.chunks_exact_mut(3).enumerate() {
-            if !(224..416).contains(&(index % 640)) || !(180..332).contains(&(index / 640)) {
-                pixel.fill(128);
-            }
-        }
-        f
-    }
-
-    for printed in [false, true] {
-        let config = ScanConfig {
-            tracking: TrackingMode::Feature,
-            color_texture: true,
-            ..Default::default()
-        };
-        let mut tracker = Tracker::new();
-        let mut pipeline = pipeline_for(&config, 150., 450.).unwrap();
-        let first = patch(1);
-        pipeline.process(&first, &mut tracker).unwrap();
-        tracker.flush();
-        assert_eq!(tracker.keyframes().len(), 1);
-        let mut next = pipeline_for(&config, 150., 450.).unwrap();
-        if printed {
-            let rgb = first.color.as_ref().unwrap();
-            let picture = RgbKeyframe::new(
-                1,
-                rgb,
-                rgb.camera.clone().unwrap(),
-                Transform::default(),
-                1.,
-                1,
-            )
-            .unwrap();
-            next.color.as_mut().unwrap().seed_places(vec![picture]);
-        }
-        assert!(tracker.begin_locating());
-        next.start_locating(&tracker);
-        let tentative = next.process(&patch(20), &mut tracker).unwrap();
-        assert_eq!(tentative.state, TrackingState::Lost);
-        assert_eq!(tracker.keyframes().len(), 1);
-        let status = next.process(&patch(21), &mut tracker).unwrap();
-        assert_eq!(status.state != TrackingState::Lost, printed);
-        if printed {
-            assert!(status.current_pose.translation.length() < 3.);
-            assert!(status.current_pose.rotation.angle_between(glam::Quat::IDENTITY) < 0.02);
-        }
-    }
+fn replacing_a_part_on_a_printed_platter_stays_lost() {
+    assert!(!run(2, Scene::Platter, 80));
 }

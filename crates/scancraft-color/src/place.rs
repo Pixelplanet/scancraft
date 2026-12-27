@@ -14,6 +14,7 @@ pub(crate) struct Index {
 
 #[derive(Debug, Default)]
 struct View {
+    pose: Transform,
     features: Vec<Feature>,
     points: Vec<Vec3>,
 }
@@ -24,7 +25,7 @@ impl View {
     fn project(
         image: &RgbImage,
         camera: &ColorCamera,
-        points: impl Iterator<Item = Vec3>,
+        points: impl Iterator<Item = (Vec3, Vec3)>,
         pose: Transform,
     ) -> Self {
         let gray = downsample2(&to_gray(image));
@@ -34,7 +35,13 @@ impl View {
             return out;
         }
         let mut z = vec![f32::INFINITY; w * h];
-        for p in points {
+        out.pose = pose;
+        let mut sample = Vec::new();
+        let stride = points.size_hint().0.div_ceil(1000).max(1);
+        for (i, (p, n)) in points.enumerate() {
+            if i % stride == 0 && n.length_squared() > 0.5 {
+                sample.push((p, n));
+            }
             let Some((uv, d)) = camera.project_sensor(p) else {
                 continue;
             };
@@ -45,6 +52,10 @@ impl View {
                 *v = v.min(d);
             }
         }
+        // The support can carry the strongest print in the entire image.
+        let Some((origin, normal)) = scancraft_slam::largest_plane(&sample, 4.) else {
+            return out;
+        };
         let cfg = FeatureConfig {
             fast_threshold: 7,
             max_features: 8000,
@@ -69,6 +80,9 @@ impl View {
             }
             let q = camera
                 .color_to_sensor(camera.unproject_color(f.pos * 2. + Vec2::splat(0.5), nearest));
+            if normal.dot(q - origin).abs() <= 4. {
+                continue;
+            }
             out.points.push(pose.transform_point3(q));
             out.features.push(f);
             if out.features.len() == 600 {
@@ -139,7 +153,7 @@ impl Index {
         frame: &ColorFrame,
         cloud: &PointCloud,
         model: &[scancraft_slam::Keyframe],
-    ) -> Option<Transform> {
+    ) -> Option<scancraft_slam::PrintMatch> {
         let count = archive.len() + stored.len();
         if count == 0 {
             return None;
@@ -147,7 +161,10 @@ impl Index {
         let current = View::project(
             &frame.image,
             frame.camera.as_deref()?,
-            cloud.points.iter().map(|p| Vec3::from(p.position)),
+            cloud
+                .points
+                .iter()
+                .map(|p| (p.position.into(), p.normal.into())),
             Transform::default(),
         );
         if current.points.len() < 20 {
@@ -179,10 +196,12 @@ impl Index {
                     let view = View::project(
                         &image,
                         &k.camera,
-                        depth
-                            .sensor_points()
-                            .into_iter()
-                            .map(|(p, _)| inv.transform_point3(depth.pose.transform_point3(p))),
+                        depth.sensor_points().into_iter().map(|(p, n)| {
+                            (
+                                inv.transform_point3(depth.pose.transform_point3(p)),
+                                inv.rotation * depth.pose.rotation * n,
+                            )
+                        }),
                         k.sensor_pose,
                     );
                     (view.points.len() >= 12).then_some(view)
@@ -193,13 +212,13 @@ impl Index {
         let mut hits: Vec<_> = self
             .views
             .par_iter()
-            .filter_map(|v| current.against(v))
+            .filter_map(|v| current.against(v).map(|(n, p, c)| (n, p, c, v.pose)))
             .collect();
         hits.sort_by_key(|h| std::cmp::Reverse(h.0));
-        let &(n, best, centre) = hits.first()?;
+        let &(n, best, centre, stored) = hits.first()?;
         // Never allow more pictures of one side to outvote another side.
         if n < 20
-            || hits.iter().any(|&(_, p, _)| {
+            || hits.iter().any(|&(_, p, ..)| {
                 p.rotation.angle_between(best.rotation) > 0.14
                     || p.transform_point3(centre)
                         .distance(best.transform_point3(centre))
@@ -208,6 +227,10 @@ impl Index {
         {
             return None;
         }
-        Some(best)
+        Some(scancraft_slam::PrintMatch {
+            rgb_ms: frame.timestamp_ms,
+            pose: best,
+            stored,
+        })
     }
 }

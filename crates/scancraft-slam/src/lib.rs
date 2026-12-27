@@ -13,6 +13,7 @@
 pub mod carve;
 mod fusion;
 mod recovery;
+pub use recovery::largest_plane;
 pub mod icp;
 pub mod kabsch;
 pub mod point_to_plane;
@@ -334,6 +335,14 @@ pub enum SeedState {
     Registered,
     /// No frame could be located in time; the seed was dropped and the pass has its own frame.
     Abandoned,
+}
+
+/// A match to a stored camera view. Neither pose is a tracking hint.
+#[derive(Clone, Copy, Debug)]
+pub struct PrintMatch {
+    pub rgb_ms: u64,
+    pub pose: Transform,
+    pub stored: Transform,
 }
 
 /// One locating frame's result ([`Tracker::locate_step`]): `(fit, visibility conflict)`.
@@ -740,7 +749,7 @@ pub struct Tracker {
     /// While locating (or locating in a seed): a pose that passed the strict gates on the last
     /// frame and waits for the next frame to confirm it. Nothing is fused before.
     locate_candidate: Option<Transform>,
-    pending_print: Option<(u64, u64, Transform)>,
+    pending_print: Option<recovery::PrintRun>,
     /// The independent starting pose (a keyframe or seed view, a prior hint) the candidate was
     /// first reached from: tried again on the next frame, so a still scanner can confirm it
     /// without the candidate confirming itself.
@@ -1132,7 +1141,7 @@ impl Tracker {
 
     /// Device time and pose source of the frame about to be registered.
     pub fn set_frame_context(&mut self, frame_index: u64, device_ms: u64, colour_pose: bool) {
-        if self.pending_print.is_some_and(|(t, ..)| Some(t) != self.clock_ms || device_ms <= t) {
+        if self.pending_print.as_ref().is_some_and(|p| Some(p.time) != self.clock_ms || device_ms <= p.time) {
             self.pending_print = None;
         }
         self.search_fits.store(0, std::sync::atomic::Ordering::Relaxed);
@@ -1476,6 +1485,7 @@ impl Tracker {
     /// [`model_revision`](Self::model_revision) increases; callers should replace their copy of the
     /// model with [`fused_points`](Self::fused_points) (or use [`take_update`](Self::take_update)).
     fn rebuild(&mut self) {
+        self.pending_print = None;
         self.registration_model.clear();
         self.clear_support();
         self.forget_turn();
@@ -1658,7 +1668,7 @@ impl Tracker {
 
     /// Ask for an archived match only after ordinary registration failed.
     pub fn register_with_places(&mut self, frame: &PointCloud, depth: Option<&DepthMap>, hint: Option<PoseHint>,
-        fuse: Option<&PointCloud>, find: &mut dyn FnMut(&Tracker) -> Option<(u64, Transform)>) -> TrackingStatus {
+        fuse: Option<&PointCloud>, find: &mut dyn FnMut(&Tracker) -> Option<PrintMatch>) -> TrackingStatus {
         if let Some(fuse) = fuse {
             let points: Vec<(Vec3, Vec3)> =
                 fuse.points.iter().map(|p| (Vec3::from(p.position), Vec3::from(p.normal))).filter(|(_, n)| n.length_squared() > 0.5).collect();
@@ -1833,7 +1843,7 @@ impl Tracker {
     }
 
     fn register_dense(&mut self, frame: &PointCloud, depth: Option<(&DepthMap, PinholeIntrinsics)>,
-        find: &mut dyn FnMut(&Tracker) -> Option<(u64, Transform)>) -> TrackingStatus {
+        find: &mut dyn FnMut(&Tracker) -> Option<PrintMatch>) -> TrackingStatus {
         self.recovery_log = None;
         self.last_fit = FitDiag::default();
         let _reg = scancraft_core::prof::span("slam.register");
@@ -4865,7 +4875,7 @@ mod tests {
                     assert_eq!(a.state, TrackingState::Lost);
                     assert!(!a.relocalized);
                     asked += 1;
-                    Some((now, at_x(400.)))
+                    Some(PrintMatch { rgb_ms: now, pose: at_x(400.), stored: Transform::default() })
                 });
                 let bits = |p: Transform| (p.translation.to_array().map(f32::to_bits), p.rotation.to_array().map(f32::to_bits));
                 assert_eq!(bits(a.current_pose), bits(b.current_pose), "{interval} ms, frame {i}");

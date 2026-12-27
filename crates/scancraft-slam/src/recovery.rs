@@ -246,7 +246,7 @@ impl OffPlane {
 
 /// The largest flat piece of a frame: a point on it and its normal. `band` is the distance from the
 /// plane that still counts as part of it.
-fn largest_plane(source: &[(Vec3, Vec3)], band: f32) -> Option<(Vec3, Vec3)> {
+pub fn largest_plane(source: &[(Vec3, Vec3)], band: f32) -> Option<(Vec3, Vec3)> {
     // Every candidate plane is a measured point with its normal. 200 of them spread over the
     // frame, judged on 800 points, find any plane worth the name.
     let step = source.len().div_ceil(200).max(1);
@@ -415,6 +415,25 @@ impl Search {
     }
 }
 
+/// Private to the fallback. No prediction or crop uses this pose.
+pub(super) struct PrintRun {
+    pub time: u64,
+    rgb: u64,
+    first: Transform,
+    last: Transform,
+    stored: Transform,
+    frames: usize,
+}
+
+impl PrintRun {
+    fn independent(&self, stored: Transform) -> bool {
+        let moved = |a: Transform, b: Transform| {
+            a.translation.distance(b.translation) >= 5. || a.rotation.angle_between(b.rotation).to_degrees() >= 2.
+        };
+        moved(self.first, self.last) && moved(self.stored, stored)
+    }
+}
+
 impl Tracker {
     /// How much of the view at a place may contradict the pass, `elapsed` ms after its last pose.
     /// Elsewhere hardly anything: there a contradiction is what tells a wrong place from the right
@@ -460,78 +479,79 @@ impl Tracker {
 
     pub(super) fn fit_print(
         &mut self,
-        (rgb, proposal): (u64, Transform),
+        print: PrintMatch,
         source: &[(Vec3, Vec3)],
         target: &PlaneTarget,
         depth: Option<(&DepthMap, PinholeIntrinsics)>,
     ) -> Option<(AlignResult, f32)> {
         let previous = self.pending_print.take();
-        if !proposal.rotation.is_finite() || !proposal.translation.is_finite() { return None; }
         let (map, k) = depth?;
         let now = self.frame_time_ms?;
         let gate = self.config.gates_mm.last().copied()?;
-        let pivot = source.iter().map(|p| p.0).sum::<Vec3>() / source.len().max(1) as f32;
-        // A print can identify the right side yet be several degrees off
-        // along a weak direction. Search the local surface independently
-        // from the closest depth views and require the best fit to agree.
-        let mut starts = vec![proposal];
-        if self.locating && self.turn_history.is_some() {
-            let mut views = self.keyframes.iter()
-                .filter(|k| k.keyframe && !k.discarded)
-                .map(|k| k.pose)
-                .collect::<Vec<_>>();
-            let cost = |p: &Transform| {
-                let (angle, distance) = pivot_diff(p, &proposal, pivot);
-                angle + distance
-            };
-            views.sort_by(|a,b| cost(a).total_cmp(&cost(b)));
-            starts.extend(views.into_iter().take(4));
-            starts.push(self.current_pose);
-        }
-        let fine = [2. * gate, gate];
-        let score = |r: &AlignResult| evidence(r, 0., point_to_plane::huber_scale(gate) as f32);
-        use rayon::prelude::*;
-        let fits: Vec<_> = starts.par_iter().enumerate().map(|(i, p)| {
-            self.count_search_fit();
-            let gates = if i == 0 { &fine[..] } else { &self.config.gates_mm };
-            point_to_plane::settled(source, target, *p, gates, self.config.iterations_per_gate)
-        }).collect();
-        let best = fits.into_iter().filter(|f| f.rmse_mm.is_finite())
-            .max_by(|a,b| score(a).total_cmp(&score(b)))?;
-        let fit = if self.locating { self.beside(source, target, best, point_to_plane::huber_scale(gate) as f32) } else { best };
-        let (deg, mm) = pivot_diff(&fit.pose, &proposal, pivot);
-        let c = self.visibility_conflict(&fit.pose, map, k);
-        // Print can resolve a plane or two identical shapes. It cannot
-        // explain missing surface, free-space contradiction or a bad fit.
         let fence = self.stored_fence(map.scale_mm);
         let checks = self.place_checks(source, fence);
-        if (self.locating && self.turn_history.is_some() && matches!(self.looks_known(source, target, &fit.pose, fence), Look::Worse))
-            || deg > 3.
-            || mm > gate
-            || fit.inliers < self.registration_limit.max(self.reference_limit())
-            || fit.inlier_ratio
-                < self
-                    .config
-                    .relocalize_min_inlier_ratio
-                    .max(self.config.min_inlier_ratio)
-            || fit.rmse_mm > checks.max_rmse
-            || c > self
-                .config
-                .relocalize_max_visibility_conflict
-                .min(self.config.max_visibility_conflict)
+        if !checks.shape.enough() || !print.pose.rotation.is_finite() || !print.pose.translation.is_finite() {
+            return None;
+        }
+        let sample = search_points(source, SEARCH_FIT_POINTS);
+        let fit = point_to_plane::settled(&sample, target, print.pose, &[2. * gate, gate], self.config.iterations_per_gate);
+        let fit = self.beside(&sample, target, fit, point_to_plane::huber_scale(gate) as f32);
+        let pivot = sample.iter().map(|p| p.0).sum::<Vec3>() / sample.len() as f32;
+        let (deg, mm) = pivot_diff(&fit.pose, &print.pose, pivot);
+        let c = self.visibility_conflict(&fit.pose, map, k);
+        let floor = self.registration_limit.max(self.reference_limit());
+        if deg > 3. || mm > gate
+            || fit.inliers < self.search_support(floor, sample.len(), source.len())
+            || !self.enough_support(&fit)
+            || c > self.config.relocalize_max_visibility_conflict.min(self.config.max_visibility_conflict)
+            || self.refuses_place(&checks, target, &fit, c).is_some()
             || !self.colour_consistent(&fit.pose)
-            || (!self.locating
-                && (self.quick_jump(&fit.pose) || self.turn_limit_refuses(&fit.pose)))
-            || seen_through(&checks.sample, &fit.pose, &checks.views, 4. * gate)
-                > self.return_conflict_limit(2 * STALE_POSE_MS, checks.sample.len(), false)
+            || (!self.locating && (self.quick_jump(&fit.pose) || self.turn_limit_refuses(&fit.pose)))
         {
             return None;
         }
-        if !previous.is_some_and(|(t, stamp, p)| {
-            now > t && now - t <= STALE_POSE_MS && rgb > stamp && self.confirms(&fit.pose, &p)
-        }) {
-            self.pending_print = Some((now, rgb, fit.pose));
+        let required = match self.looks_known(&sample, target, &fit.pose, fence) {
+            Look::Worse => return None,
+            Look::Same => 2,
+            Look::Close => AWAY_FRAMES,
+        };
+        let mut run = previous.filter(|p| self.same_fit(&fit.pose, &p.first) && now > p.time && now - p.time <= STALE_POSE_MS
+            && print.rgb_ms > p.rgb && self.confirms(&fit.pose, &p.last))
+            .unwrap_or(PrintRun { first: fit.pose, stored: print.stored, last: fit.pose, time: now, rgb: print.rgb_ms, frames: 0 });
+
+        // Check a group of other places on every frame. A tie ends the run.
+        let starts = self.view_starts(source);
+        let group = 4;
+        let groups = starts.len().div_ceil(group).max(1);
+        let first = (run.frames % groups) * group;
+        let rivals = self.screen(source, target, depth, &starts[first..(first + group).min(starts.len())], 0);
+        let share = |p: &Transform| point_to_plane::agreement(&sample, target, p, gate);
+        let score = evidence(&AlignResult { inlier_ratio: share(&fit.pose), ..fit }, c, self.config.max_rmse_mm);
+        for rival in rivals {
+            // Give the rival full credit even before charging it for residuals.
+            if !self.same_fit(&rival, &fit.pose) && score - share(&rival) <= clear_margin(source.len()) {
+                return None;
+            }
+        }
+        run.frames += 1;
+        run.time = now;
+        run.rgb = print.rgb_ms;
+        run.last = fit.pose;
+        if run.frames < required.max(groups) || !run.independent(print.stored) {
+            self.pending_print = Some(run);
             return None;
+        }
+        // A pair verdict against the part, or one still under way, never clears it.
+        if self.alike == Some(true) || self.alike_check.is_some() {
+            return None;
+        }
+        if self.alike.is_none() || self.needs_turned_check() {
+            let axes = TurnAxes::of(self)?;
+            if self.fits_turned(&sample, target, &fit.pose, &axes, &TURN_LOCAL_DEG, true).alike
+                || (self.alike.is_none() && self.fits_turned(&sample, target, &fit.pose, &axes, &TURN_SIDES_DEG, false).alike)
+            {
+                return None;
+            }
         }
         Some((fit, c))
     }

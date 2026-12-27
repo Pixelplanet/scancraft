@@ -1238,7 +1238,7 @@ impl PassPipeline {
             });
             tracker.register_with_places(&geometry.cloud, geometry.depth.as_ref(), hint, separate, &mut |t| {
                 let rgb = frame.color.as_ref()?;
-                Some((rgb.timestamp_ms, self.color.as_mut()?.find_place(rgb, &geometry.cloud, t)?))
+                self.color.as_mut()?.find_place(rgb, &geometry.cloud, t)
             })
         } else if recovery_only {
             tracker.register_recovery(&geometry.cloud, geometry.depth.as_ref(), hint)

@@ -2912,8 +2912,11 @@ mod tests {
             rotation: glam::Mat3::IDENTITY, translation: Vec3::ZERO, distortion: [0.; 5],
         };
         let plane = TexturedPlane { texture: blob_texture(512, 416, 5), distance_mm: 300., texels_per_mm: 2., depth_noise_mm: 0.1 };
-        let (rgb, depth) = plane.render(&Transform::default(), &camera,
+        let (rgb, mut depth) = plane.render(&Transform::default(), &camera,
             scancraft_core::PinholeIntrinsics { fx: 390., fy: 390., cx: 160., cy: 128. }, (320, 256), 1);
+        for row in depth.data.chunks_exact_mut(320).skip(55).take(140) {
+            row[85..235].fill(27000);
+        }
         let picture = RgbKeyframe::new(1, &rgb, rgb.camera.clone().unwrap(), Transform::default(), 1., 1).unwrap();
         let cloud = depth.to_point_cloud(150., 450.);
         let mut tracker = Tracker::new();
@@ -2950,7 +2953,7 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
         let mut recorder = scancraft_color::ColorRecorder::default();
         recorder.seed_places(pass.stored.rgb_keyframes);
-        let pose = recorder.find_place(&rgb, &cloud, &pass.tracker).expect("saved view");
+        let pose = recorder.find_place(&rgb, &cloud, &pass.tracker).expect("saved view").pose;
         assert!(pose.translation.length() < 3.);
         assert!(recorder.keyframes().is_empty(), "old views must not be exported twice");
     }

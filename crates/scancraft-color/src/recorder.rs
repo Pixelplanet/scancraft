@@ -30,7 +30,7 @@ impl ColorRecorder {
     }
 
     /// Build the index only when locating, from the pass's own supported surface.
-    pub fn find_place(&mut self, frame: &ColorFrame, cloud: &scancraft_core::PointCloud, tracker: &scancraft_slam::Tracker) -> Option<Transform> {
+    pub fn find_place(&mut self, frame: &ColorFrame, cloud: &scancraft_core::PointCloud, tracker: &scancraft_slam::Tracker) -> Option<scancraft_slam::PrintMatch> {
         self.places.find(&self.archived, &self.keyframes, frame, cloud, tracker.keyframes())
     }
 
