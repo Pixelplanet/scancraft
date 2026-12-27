@@ -101,6 +101,7 @@ impl SgmMatcher {
         assert_eq!(left.len(), width * height, "left image size");
         assert_eq!(right.len(), width * height, "right image size");
         let d = self.params.num_disparities.max(1);
+        let span = scancraft_core::prof::span("stereo.cost");
         let t0 = std::time::Instant::now();
         census_9x7(left, width, height, &mut self.census_left);
         census_9x7(right, width, height, &mut self.census_right);
@@ -118,13 +119,21 @@ impl SgmMatcher {
             p1: self.params.p1,
             p2: self.params.p2.max(self.params.p1 + 1),
         };
+        drop(span);
+        let span = scancraft_core::prof::span("stereo.horizontal");
         let t1 = std::time::Instant::now();
         horizontal_pass(&ctx, &mut self.sum);
+        drop(span);
+        let span = scancraft_core::prof::span("stereo.vertical");
         let t2 = std::time::Instant::now();
         vertical_passes(&ctx, &mut self.sum, self.params.diagonal_paths);
+        drop(span);
+        let span = scancraft_core::prof::span("stereo.select");
         let t3 = std::time::Instant::now();
 
         let mut disp = select_disparities(&ctx, &self.sum, &self.params);
+        drop(span);
+        let span = scancraft_core::prof::span("stereo.filter");
         let t4 = std::time::Instant::now();
         for (v, &ok) in disp.data.iter_mut().zip(&self.textured) {
             if !ok {
@@ -146,6 +155,7 @@ impl SgmMatcher {
             ms(t3, t4),
             ms(t4, std::time::Instant::now())
         );
+        drop(span);
         disp
     }
 }
