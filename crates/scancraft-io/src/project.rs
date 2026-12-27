@@ -67,6 +67,9 @@ const KEYFRAMES_MAGIC: &[u8; 4] = b"SCKF";
 const KEYFRAMES_VERSION: u32 = 1;
 const VIEWS_MAGIC: &[u8; 4] = b"SCVW";
 const VIEWS_VERSION: u32 = 1;
+/// Magic of `places.bin` and its version.
+const PLACES_MAGIC: &[u8; 4] = b"SCPL";
+const PLACES_VERSION: u32 = 1;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ProjectFile {
@@ -352,6 +355,13 @@ pub fn views_path(id: u32) -> String {
     format!("{}/views.bin", pass_dir(id))
 }
 
+/// What Continue Pass finds the scanner's place on in a pass whose own frames cannot say it, relative to
+/// the project folder. Optional: only a Cross Lines pass tracked on the dot pattern has it, and versions
+/// that do not know it ignore it.
+pub fn places_path(id: u32) -> String {
+    format!("{}/places.bin", pass_dir(id))
+}
+
 /// A pass's marker map file, relative to the project folder. Optional: a pass without markers has
 /// none, and versions that do not know it ignore it.
 pub fn markers_path(id: u32) -> String {
@@ -551,37 +561,42 @@ pub fn read_keyframes(path: &Path) -> Result<Vec<KeyframeRecord>, IoError> {
     }
     let count = r.read_u64::<LittleEndian>()?;
     let mut out = Vec::with_capacity(count.min(1 << 20) as usize);
-    let f = |r: &mut BufReader<File>, n: usize| -> Result<Vec<f32>, IoError> { (0..n).map(|_| r.read_f32::<LittleEndian>().map_err(IoError::from)).collect() };
     for _ in 0..count {
-        let id = r.read_u64::<LittleEndian>()?;
-        let pose = f(&mut r, 7)?;
-        let rmse_mm = r.read_f32::<LittleEndian>()?;
-        let visibility_conflict = r.read_f32::<LittleEndian>()?;
-        let new_points = r.read_u64::<LittleEndian>()?;
-        let flags = r.read_u8()?;
-        let rest = f(&mut r, 7)?;
-        let n = r.read_u64::<LittleEndian>()? as usize;
-        let mut points = Vec::with_capacity(n.min(1 << 24));
-        for _ in 0..n {
-            let p = [r.read_f32::<LittleEndian>()?, r.read_f32::<LittleEndian>()?, r.read_f32::<LittleEndian>()?];
-            let q = [r.read_i8()?, r.read_i8()?, r.read_i8()?];
-            points.push((p, q));
-        }
-        out.push(KeyframeRecord {
-            id,
-            rotation: [pose[0], pose[1], pose[2], pose[3]],
-            translation: [pose[4], pose[5], pose[6]],
-            rmse_mm,
-            visibility_conflict,
-            new_points,
-            discarded: flags & 1 != 0,
-            keyframe: flags & 4 == 0,
-            imu: (flags & 2 != 0).then(|| [rest[0], rest[1], rest[2], rest[3]]),
-            centroid: [rest[4], rest[5], rest[6]],
-            points,
-        });
+        out.push(read_keyframe_record(&mut r)?);
     }
     Ok(out)
+}
+
+/// One record as [`write_keyframe_record`] writes it.
+fn read_keyframe_record(r: &mut BufReader<File>) -> Result<KeyframeRecord, IoError> {
+    let f = |r: &mut BufReader<File>, n: usize| -> Result<Vec<f32>, IoError> { (0..n).map(|_| r.read_f32::<LittleEndian>().map_err(IoError::from)).collect() };
+    let id = r.read_u64::<LittleEndian>()?;
+    let pose = f(r, 7)?;
+    let rmse_mm = r.read_f32::<LittleEndian>()?;
+    let visibility_conflict = r.read_f32::<LittleEndian>()?;
+    let new_points = r.read_u64::<LittleEndian>()?;
+    let flags = r.read_u8()?;
+    let rest = f(r, 7)?;
+    let n = r.read_u64::<LittleEndian>()? as usize;
+    let mut points = Vec::with_capacity(n.min(1 << 24));
+    for _ in 0..n {
+        let p = [r.read_f32::<LittleEndian>()?, r.read_f32::<LittleEndian>()?, r.read_f32::<LittleEndian>()?];
+        let q = [r.read_i8()?, r.read_i8()?, r.read_i8()?];
+        points.push((p, q));
+    }
+    Ok(KeyframeRecord {
+        id,
+        rotation: [pose[0], pose[1], pose[2], pose[3]],
+        translation: [pose[4], pose[5], pose[6]],
+        rmse_mm,
+        visibility_conflict,
+        new_points,
+        discarded: flags & 1 != 0,
+        keyframe: flags & 4 == 0,
+        imu: (flags & 2 != 0).then(|| [rest[0], rest[1], rest[2], rest[3]]),
+        centroid: [rest[4], rest[5], rest[6]],
+        points,
+    })
 }
 
 /// The keyframe file of a pass without keyframes (what a bundle stores when its keyframes were
@@ -684,9 +699,6 @@ pub fn read_keyframe_views(path: &Path) -> Result<Vec<KeyframeViewRecord>, IoErr
     let file = File::open(path)?;
     let total = file.metadata()?.len();
     let mut r = BufReader::new(file);
-    // Bytes of the file not read yet.
-    let left = |r: &mut BufReader<File>| -> u64 { total.saturating_sub(r.stream_position().unwrap_or(total)) };
-    let too_big = |what: &str, n: u64, need: u64, have: u64| IoError::Truncated(format!("{what} {n} needs {need} bytes, the file has {have} left"));
     let mut magic = [0u8; 4];
     r.read_exact(&mut magic)?;
     if &magic != VIEWS_MAGIC {
@@ -701,53 +713,150 @@ pub fn read_keyframe_views(path: &Path) -> Result<Vec<KeyframeViewRecord>, IoErr
         return Err(IoError::Parse(format!("implausible view record count {count}")));
     }
     // Smallest record: id (8), no view (1), no registration (8), coarse width (4).
-    if count.saturating_mul(21) > left(&mut r) {
-        return Err(too_big("view record count", count, count.saturating_mul(21), left(&mut r)));
-    }
+    check_left(&mut r, total, "view record count", count, 21)?;
     let mut out = Vec::with_capacity(count as usize);
     for _ in 0..count {
-        let keyframe_id = r.read_u64::<LittleEndian>()?;
-        let has_view = r.read_u8()?;
-        let view = match has_view {
-            0 => None,
-            1 => {
-                let width = r.read_u32::<LittleEndian>()?;
-                let height = r.read_u32::<LittleEndian>()?;
-                let cells = (width as usize).checked_mul(height as usize).filter(|&c| c <= 16_000_000).ok_or_else(|| IoError::Parse("implausible free-space view dimensions".into()))?;
-                let fx = r.read_f32::<LittleEndian>()?;
-                let fy = r.read_f32::<LittleEndian>()?;
-                let cx = r.read_f32::<LittleEndian>()?;
-                let cy = r.read_f32::<LittleEndian>()?;
-                let scale_mm = r.read_f32::<LittleEndian>()?;
-                if (cells as u64) * 2 > left(&mut r) {
-                    return Err(too_big("free-space view cells", cells as u64, cells as u64 * 2, left(&mut r)));
-                }
-                let mut near_u16 = Vec::with_capacity(cells);
-                for _ in 0..cells {
-                    near_u16.push(r.read_u16::<LittleEndian>()?);
-                }
-                Some(FreeSpaceViewRecord { width, height, fx, fy, cx, cy, scale_mm, near_u16 })
-            }
-            other => return Err(IoError::Parse(format!("invalid free-space view flag {other}"))),
-        };
-        let reg_n = r.read_u64::<LittleEndian>()?;
-        if reg_n > 16_000_000 {
-            return Err(IoError::Parse(format!("implausible registration sample size {reg_n}")));
-        }
-        if reg_n * 15 > left(&mut r) {
-            return Err(too_big("registration sample size", reg_n, reg_n * 15, left(&mut r)));
-        }
-        let mut registration = Vec::with_capacity(reg_n as usize);
-        for _ in 0..reg_n {
-            let p = [r.read_f32::<LittleEndian>()?, r.read_f32::<LittleEndian>()?, r.read_f32::<LittleEndian>()?];
-            let n = [r.read_i8()?, r.read_i8()?, r.read_i8()?];
-            registration.push((p, n));
-        }
-        let cv = r.read_i32::<LittleEndian>()?;
-        let coarse_voxels = (cv > 0).then(|| cv.min(MAX_COARSE_VOXELS));
-        out.push(KeyframeViewRecord { keyframe_id, view, registration, coarse_voxels });
+        out.push(read_keyframe_view_record(&mut r, total)?);
     }
     Ok(out)
+}
+
+/// Refuses a count read from a file of `total` bytes when its entries of `size` bytes cannot be left in it.
+fn check_left(r: &mut BufReader<File>, total: u64, what: &str, n: u64, size: u64) -> Result<(), IoError> {
+    let (need, have) = (n.saturating_mul(size), total.saturating_sub(r.stream_position().unwrap_or(total)));
+    if need > have { Err(IoError::Truncated(format!("{what} {n} needs {need} bytes, the file has {have} left"))) } else { Ok(()) }
+}
+
+/// One entry as [`write_keyframe_view_record`] writes it, from a file of `total` bytes.
+fn read_keyframe_view_record(r: &mut BufReader<File>, total: u64) -> Result<KeyframeViewRecord, IoError> {
+    let keyframe_id = r.read_u64::<LittleEndian>()?;
+    let has_view = r.read_u8()?;
+    let view = match has_view {
+        0 => None,
+        1 => {
+            let width = r.read_u32::<LittleEndian>()?;
+            let height = r.read_u32::<LittleEndian>()?;
+            let cells = (width as usize).checked_mul(height as usize).filter(|&c| c <= 16_000_000).ok_or_else(|| IoError::Parse("implausible free-space view dimensions".into()))?;
+            let fx = r.read_f32::<LittleEndian>()?;
+            let fy = r.read_f32::<LittleEndian>()?;
+            let cx = r.read_f32::<LittleEndian>()?;
+            let cy = r.read_f32::<LittleEndian>()?;
+            let scale_mm = r.read_f32::<LittleEndian>()?;
+            check_left(r, total, "free-space view cells", cells as u64, 2)?;
+            let mut near_u16 = Vec::with_capacity(cells);
+            for _ in 0..cells {
+                near_u16.push(r.read_u16::<LittleEndian>()?);
+            }
+            Some(FreeSpaceViewRecord { width, height, fx, fy, cx, cy, scale_mm, near_u16 })
+        }
+        other => return Err(IoError::Parse(format!("invalid free-space view flag {other}"))),
+    };
+    let reg_n = r.read_u64::<LittleEndian>()?;
+    if reg_n > 16_000_000 {
+        return Err(IoError::Parse(format!("implausible registration sample size {reg_n}")));
+    }
+    check_left(r, total, "registration sample size", reg_n, 15)?;
+    let mut registration = Vec::with_capacity(reg_n as usize);
+    for _ in 0..reg_n {
+        let p = [r.read_f32::<LittleEndian>()?, r.read_f32::<LittleEndian>()?, r.read_f32::<LittleEndian>()?];
+        let n = [r.read_i8()?, r.read_i8()?, r.read_i8()?];
+        registration.push((p, n));
+    }
+    let cv = r.read_i32::<LittleEndian>()?;
+    let coarse_voxels = (cv > 0).then(|| cv.min(MAX_COARSE_VOXELS));
+    Ok(KeyframeViewRecord { keyframe_id, view, registration, coarse_voxels })
+}
+
+/// A feature of a place frame's colour picture: pixel, point (mm, in the frame's own), descriptor.
+pub type PlaceFeatureRecord = ([u16; 2], [f32; 3], [u64; 4]);
+
+/// One frame Continue Pass finds its place on (`pass-<id>/places.bin`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlaceFrameRecord {
+    /// The pass's stored frame it goes with.
+    pub stored: u64,
+    /// The frame, in the pass's frame, without points.
+    pub frame: KeyframeRecord,
+    pub view: KeyframeViewRecord,
+    pub picture: Vec<PlaceFeatureRecord>,
+}
+
+/// [`PlaceFrameRecord`] to write, without copying the frame.
+pub struct PlaceFrameRef<'a> {
+    pub stored: u64,
+    pub frame: KeyframeRecordRef<'a>,
+    pub view: KeyframeViewRecordRef<'a>,
+    pub picture: Vec<PlaceFeatureRecord>,
+}
+
+/// Writes `pass-<id>/places.bin`. `key` says for which stored frames the places hold: a reader that finds
+/// others in `keyframes.bin` (an older version, which does not know this file, has moved the pass or added to
+/// it) must not use them.
+pub fn write_places(path: &Path, key: u64, places: &[PlaceFrameRef<'_>]) -> Result<(), IoError> {
+    fsutil::atomic_write_with(path, |w| {
+        w.write_all(PLACES_MAGIC)?;
+        w.write_u32::<LittleEndian>(PLACES_VERSION)?;
+        w.write_u64::<LittleEndian>(key)?;
+        w.write_u64::<LittleEndian>(places.len() as u64)?;
+        for p in places {
+            w.write_u64::<LittleEndian>(p.stored)?;
+            write_keyframe_record(w, &p.frame)?;
+            write_keyframe_view_record(w, &p.view)?;
+            w.write_u32::<LittleEndian>(p.picture.len() as u32)?;
+            for (pixel, point, descriptor) in &p.picture {
+                for v in pixel {
+                    w.write_u16::<LittleEndian>(*v)?;
+                }
+                for v in point {
+                    w.write_f32::<LittleEndian>(*v)?;
+                }
+                for v in descriptor {
+                    w.write_u64::<LittleEndian>(*v)?;
+                }
+            }
+        }
+        Ok(())
+    })
+}
+
+/// Reads `pass-<id>/places.bin`: its key and frames ([`write_places`]).
+pub fn read_places(path: &Path) -> Result<(u64, Vec<PlaceFrameRecord>), IoError> {
+    let file = File::open(path)?;
+    let total = file.metadata()?.len();
+    let mut r = BufReader::new(file);
+    let mut magic = [0u8; 4];
+    r.read_exact(&mut magic)?;
+    if &magic != PLACES_MAGIC {
+        return Err(IoError::Parse(format!("{} is not a place file", path.display())));
+    }
+    let version = r.read_u32::<LittleEndian>()?;
+    if version != PLACES_VERSION {
+        return Err(IoError::Parse(format!("unsupported place file version {version}")));
+    }
+    let key = r.read_u64::<LittleEndian>()?;
+    let count = r.read_u64::<LittleEndian>()?;
+    // Smallest record: id (8), frame without points (93), view (21), no features (4).
+    check_left(&mut r, total, "place count", count, 126)?;
+    let mut out = Vec::with_capacity(count as usize);
+    for _ in 0..count {
+        let stored = r.read_u64::<LittleEndian>()?;
+        let frame = read_keyframe_record(&mut r)?;
+        let view = read_keyframe_view_record(&mut r, total)?;
+        let n = r.read_u32::<LittleEndian>()?;
+        check_left(&mut r, total, "feature count", n as u64, 48)?;
+        let mut picture = Vec::with_capacity(n as usize);
+        for _ in 0..n {
+            let pixel = [r.read_u16::<LittleEndian>()?, r.read_u16::<LittleEndian>()?];
+            let point = [r.read_f32::<LittleEndian>()?, r.read_f32::<LittleEndian>()?, r.read_f32::<LittleEndian>()?];
+            let mut descriptor = [0u64; 4];
+            for v in &mut descriptor {
+                *v = r.read_u64::<LittleEndian>()?;
+            }
+            picture.push((pixel, point, descriptor));
+        }
+        out.push(PlaceFrameRecord { stored, frame, view, picture });
+    }
+    Ok((key, out))
 }
 
 /// Where a project's description lives ([`locate`]).
@@ -1361,6 +1470,31 @@ mod tests {
         ];
         write_keyframe_views(&path, &records).unwrap();
         assert_eq!(read_keyframe_views(&path).unwrap(), records);
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn places_round_trip_and_a_damaged_file_is_refused() {
+        let path = std::env::temp_dir().join(format!("scancraft-places-{}.bin", std::process::id()));
+        let place = |id: u64, n: usize| PlaceFrameRecord {
+            stored: id + 100,
+            frame: keyframe(id, 0),
+            view: KeyframeViewRecord { keyframe_id: id, view: None, registration: vec![([1.0, 2.0, 3.0], [0, 0, 127]); n], coarse_voxels: Some(4) },
+            picture: (0..n).map(|i| ([i as u16, 9], [i as f32, 0.5, 300.0], [i as u64, 1, 2, u64::MAX])).collect(),
+        };
+        let places = vec![place(3, 5), place(7, 0)];
+        let refs: Vec<PlaceFrameRef> = places.iter().map(|p| PlaceFrameRef { stored: p.stored, frame: (&p.frame).into(), view: (&p.view).into(), picture: p.picture.clone() }).collect();
+        write_places(&path, 42, &refs).unwrap();
+        assert_eq!(read_places(&path).unwrap(), (42, places));
+        let whole = fs::read(&path).unwrap();
+        for cut in [3, 20, 30, 150, whole.len() - 1] {
+            fs::write(&path, &whole[..cut]).unwrap();
+            assert!(read_places(&path).is_err(), "cut at {cut}");
+        }
+        let mut absurd = whole;
+        absurd[16..24].copy_from_slice(&u64::MAX.to_le_bytes());
+        fs::write(&path, &absurd).unwrap();
+        assert!(matches!(read_places(&path), Err(IoError::Truncated(_))));
         let _ = fs::remove_file(path);
     }
 

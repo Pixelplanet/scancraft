@@ -206,7 +206,7 @@ pub fn classify(rel: &str, raw_recordings: &[String]) -> Option<Item> {
     if let Some((first, rest)) = rel.split_once('/') {
         if pass_id(first).is_some() {
             return Some(match rest {
-                "keyframes.bin" | "views.bin" => Item::Keyframes,
+                "keyframes.bin" | "views.bin" | "places.bin" => Item::Keyframes,
                 "markers.json" => Item::MarkerMaps,
                 "live_mask.bin" => Item::Core,
                 r if !r.contains('/') && crate::capture::is_raw_stream_name(r) => Item::RawRecordings,
@@ -635,8 +635,8 @@ fn leave_out(item: Item, rel: &str, present: &HashSet<&str>) -> Leave {
         (Item::Keyframes, Some(id)) => {
             if present.contains(project::surface_path(id).as_str()) || present.contains(project::cleaned_path(id).as_str()) {
                 // The pass's points are in the surface, so its keyframes can be left out. views.bin
-                // holds a view per keyframe: without them it means nothing, and the keyframes'
-                // placeholder would corrupt it (on open it is read as views).
+                // holds a view per keyframe and places.bin belongs to them: without them they mean
+                // nothing, and the keyframes' placeholder would corrupt them (views.bin is read as views).
                 if rel == project::keyframes_path(id) {
                     Leave::Placeholder(project::empty_keyframes())
                 } else {
@@ -1064,17 +1064,21 @@ pub(crate) mod tests {
         }];
         project::write_keyframe_views(&project.join(project::views_path(1)), &views).unwrap();
         project::write_keyframe_views(&project.join(project::views_path(2)), &views).unwrap();
+        for id in [1, 2] {
+            project::write_places(&project.join(project::places_path(id)), 7, &[]).unwrap();
+        }
         let dest = dir.join("Small.scancraftz");
         let contents = BundleContents { keyframes: false, colour_keyframes: false, results: false, marker_maps: false, raw_recordings: true };
         let report = write_bundle(&project.join("Bracket.scancraft"), &dest, &contents).unwrap();
         // Pass 1 has a stored surface: its keyframes become an empty placeholder and its views are
         // dropped with them. Pass 2's keyframes are its only surface: kept, with their views.
         assert_eq!(report.placeholders, vec!["pass-1/keyframes.bin".to_string(), "pass-1/rgb/keyframes.json".to_string()]);
-        assert_eq!(report.kept, vec!["pass-2/keyframes.bin".to_string(), "pass-2/views.bin".to_string()]);
+        assert_eq!(report.kept, vec!["pass-2/keyframes.bin".to_string(), "pass-2/places.bin".to_string(), "pass-2/views.bin".to_string()]);
         let mut bundle = Bundle::open(&dest).unwrap();
         let listed = names(&bundle);
         assert!(!listed.iter().any(|n| n == "pass-1/views.bin"), "pass-1/views.bin must not be in the bundle: {listed:?}");
         assert!(listed.iter().any(|n| n == "pass-2/views.bin"), "pass-2/views.bin stays with its kept keyframes");
+        assert!(!listed.iter().any(|n| n == "pass-1/places.bin") && listed.iter().any(|n| n == "pass-2/places.bin"), "{listed:?}");
         // No views file carries keyframe bytes: read as views on open they would be unread and
         // block Track Again.
         for name in listed.iter().filter(|n| n.ends_with("views.bin")) {
