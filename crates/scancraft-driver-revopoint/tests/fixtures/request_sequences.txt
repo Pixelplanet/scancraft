@@ -1,4 +1,4 @@
-# What the driver sends (see src/request_sequence_tests.rs): ms since the request before it, [media streams open], request; "=" like an earlier section. Recorded anew on 2026-12-27 for the Cross Lines + Feature cases (branch agent/j-20261227-095445-d2bd); every older section is unchanged but for its times.
+# What the driver sends (see src/request_sequence_tests.rs): ms since the request before it, [media streams open], request; "=" like an earlier section. Recorded anew on 2026-12-27 for the Cross Lines + Feature cases (branch agent/j-20261227-095445-d2bd); every older section is unchanged but for its times. Cross Lines + Feature with colour over USB: since 2026-12-27 the requests recorded for Cross Lines + Color.
 ## Wi-Fi · Full-field HD · Feature · colour off · preview
    31 [0] close_stream_all
    29 [0] cam_type=mipi&set_display_reso=1&&set_display_width=640&&set_display_height=512&&set_display_type=4
@@ -2244,37 +2244,82 @@
 ## USB · Cross Lines · Feature · colour on · stop preview
 = USB · Full-field HD · Feature · colour off · stop preview
 ## USB · Cross Lines · Feature · colour on · scan
-   27 [0] close_stream_all
+   39 [0] close_stream_all
     0 [0] cam_type=mipi&set_display_reso=1&&set_display_width=1280&&set_display_height=1024&&set_display_type=4
     0 [0] cam_type=mipi&set_depth_output_fmt=7
-  603 [0] cam_type=mipi&get_depth_output_fmt
-  301 [0] cam_type=mipi&get_depth_output_fmt
+  601 [0] cam_type=mipi&get_depth_output_fmt
   301 [0] cam_type=mipi&get_depth_output_fmt
   302 [0] cam_type=mipi&get_depth_output_fmt
+  301 [0] cam_type=mipi&get_depth_output_fmt
+    0 [0] cam_type=mipi&get_display_reso
+    1 [1] MEDIA OPEN camera_id=33&type_id=22
+  601 [1] cam_type=mipi&set_trigger_mode=0
+    0 [1] system_cmd=echo s 0x707 200 600 > /dev/rk_preisp
+    2 [1] system_cmd=echo s 0x3001 14 > /dev/rk_preisp
+    1 [1] system_cmd=echo s 0x488 0 > /dev/rk_preisp
+    1 [1] system_cmd=echo s 0x903 0x10 > /dev/rk_preisp
+    1 [1] system_cmd=echo s 0xb11 6000 > /dev/rk_preisp
+    1 [1] system_cmd=echo s 0xb01 0 > /dev/rk_preisp
+    1 [1] system_cmd=echo s 0x910 33000 > /dev/rk_preisp
+    1 [1] system_cmd=echo s 0x911 300 > /dev/rk_preisp
+    2 [1] system_cmd=echo s 0xb1b 170 > /dev/rk_preisp
+    1 [1] system_cmd=echo s 0x48d 255 1 > /dev/rk_preisp
+    1 [1] system_cmd=echo s 0xb08 950 > /dev/rk_preisp
+    2 [1] system_cmd=echo s 0xb1c 50000 > /dev/rk_preisp
+    1 [1] system_cmd=echo s 0xb04 1 > /dev/rk_preisp
+    2 [1] cam_type=usb&set_resolution=1&width=1280&height=1024
+    0 [1] cam_type=usb&set_aa_mode=1
+    0 [1] cam_type=usb&set_aeMaxExp=9
+    0 [1] cam_type=usb&set_whitebalance_mode=1
+    0 [2] MEDIA OPEN camera_id=50&type_id=20
+## USB · Cross Lines · Feature · colour on · stop scan
+    0 [2] system_cmd=echo s 0x483 > /dev/rk_preisp
+    1 [2] system_cmd=echo s 0xb04 0 > /dev/rk_preisp
+    1 [2] system_cmd=echo s 0xb01 0 > /dev/rk_preisp
+    2 [2] system_cmd=echo s 0xb03 0 > /dev/rk_preisp
+    1 [2] close_stream_all
+    0 [1] MEDIA CLOSED BY HOST camera_id=33&type_id=22
+    0 [0] MEDIA CLOSED BY HOST camera_id=50&type_id=20
+## USB · Cross Lines · Feature · colour on · preview again
+= USB · Full-field HD · Feature · colour off · preview
+## USB · Cross Lines · Feature · colour on · scan over the preview
+    1 [2] system_cmd=echo s 0x483 > /dev/rk_preisp
+    1 [2] system_cmd=echo s 0xb04 0 > /dev/rk_preisp
+    1 [2] system_cmd=echo s 0xb01 0 > /dev/rk_preisp
+    1 [2] system_cmd=echo s 0xb03 0 > /dev/rk_preisp
+    1 [2] close_stream_all
+    0 [1] MEDIA CLOSED BY HOST camera_id=21
+    0 [0] MEDIA CLOSED BY HOST camera_id=50&type_id=20
+    1 [0] close_stream_all
+    0 [0] cam_type=mipi&set_display_reso=1&&set_display_width=1280&&set_display_height=1024&&set_display_type=4
+    0 [0] cam_type=mipi&set_depth_output_fmt=7
+  601 [0] cam_type=mipi&get_depth_output_fmt
+  301 [0] cam_type=mipi&get_depth_output_fmt
+  302 [0] cam_type=mipi&get_depth_output_fmt
+  301 [0] cam_type=mipi&get_depth_output_fmt
     0 [0] cam_type=mipi&get_display_reso
     1 [1] MEDIA OPEN camera_id=33&type_id=22
   600 [1] cam_type=mipi&set_trigger_mode=0
     0 [1] system_cmd=echo s 0x707 200 600 > /dev/rk_preisp
     1 [1] system_cmd=echo s 0x3001 14 > /dev/rk_preisp
     2 [1] system_cmd=echo s 0x488 0 > /dev/rk_preisp
-    1 [1] system_cmd=echo s 0x903 0x10 > /dev/rk_preisp
+    0 [1] system_cmd=echo s 0x903 0x10 > /dev/rk_preisp
     1 [1] system_cmd=echo s 0xb11 6000 > /dev/rk_preisp
     1 [1] system_cmd=echo s 0xb01 0 > /dev/rk_preisp
     1 [1] system_cmd=echo s 0x910 33000 > /dev/rk_preisp
     1 [1] system_cmd=echo s 0x911 300 > /dev/rk_preisp
     1 [1] system_cmd=echo s 0xb1b 170 > /dev/rk_preisp
-    1 [1] system_cmd=echo s 0x48d 255 1 > /dev/rk_preisp
+    2 [1] system_cmd=echo s 0x48d 255 1 > /dev/rk_preisp
     1 [1] system_cmd=echo s 0xb08 950 > /dev/rk_preisp
-    2 [1] system_cmd=echo s 0xb1c 50000 > /dev/rk_preisp
+    1 [1] system_cmd=echo s 0xb1c 50000 > /dev/rk_preisp
     2 [1] system_cmd=echo s 0xb04 1 > /dev/rk_preisp
-## USB · Cross Lines · Feature · colour on · stop scan
-= USB · Cross Lines · Feature · colour off · stop scan
-## USB · Cross Lines · Feature · colour on · preview again
-= USB · Full-field HD · Feature · colour off · preview
-## USB · Cross Lines · Feature · colour on · scan over the preview
-= USB · Cross Lines · Feature · colour off · scan over the preview
+    1 [1] cam_type=usb&set_resolution=1&width=1280&height=1024
+    0 [1] cam_type=usb&set_aa_mode=1
+    1 [1] cam_type=usb&set_aeMaxExp=9
+    0 [1] cam_type=usb&set_whitebalance_mode=1
+    1 [2] MEDIA OPEN camera_id=50&type_id=20
 ## USB · Cross Lines · Feature · colour on · stop scan again
-= USB · Cross Lines · Feature · colour off · stop scan
+= USB · Cross Lines · Feature · colour on · stop scan
 ## USB · Cross Lines · Marker · colour off · preview
 = USB · Full-field HD · Marker · colour off · preview
 ## USB · Cross Lines · Marker · colour off · stop preview
@@ -2396,123 +2441,29 @@
 ## USB · Cross Lines · Color · colour off · stop preview
 = USB · Full-field HD · Feature · colour off · stop preview
 ## USB · Cross Lines · Color · colour off · scan
-   19 [0] close_stream_all
-    0 [0] cam_type=mipi&set_display_reso=1&&set_display_width=1280&&set_display_height=1024&&set_display_type=4
-    0 [0] cam_type=mipi&set_depth_output_fmt=7
-  601 [0] cam_type=mipi&get_depth_output_fmt
-  301 [0] cam_type=mipi&get_depth_output_fmt
-  301 [0] cam_type=mipi&get_depth_output_fmt
-  301 [0] cam_type=mipi&get_depth_output_fmt
-    0 [0] cam_type=mipi&get_display_reso
-    1 [1] MEDIA OPEN camera_id=33&type_id=22
-  600 [1] cam_type=mipi&set_trigger_mode=0
-    0 [1] system_cmd=echo s 0x707 200 600 > /dev/rk_preisp
-    1 [1] system_cmd=echo s 0x3001 14 > /dev/rk_preisp
-    1 [1] system_cmd=echo s 0x488 0 > /dev/rk_preisp
-    1 [1] system_cmd=echo s 0x903 0x10 > /dev/rk_preisp
-    1 [1] system_cmd=echo s 0xb11 6000 > /dev/rk_preisp
-    2 [1] system_cmd=echo s 0xb01 0 > /dev/rk_preisp
-    1 [1] system_cmd=echo s 0x910 33000 > /dev/rk_preisp
-    1 [1] system_cmd=echo s 0x911 300 > /dev/rk_preisp
-    1 [1] system_cmd=echo s 0xb1b 170 > /dev/rk_preisp
-    1 [1] system_cmd=echo s 0x48d 255 1 > /dev/rk_preisp
-    2 [1] system_cmd=echo s 0xb08 950 > /dev/rk_preisp
-    1 [1] system_cmd=echo s 0xb1c 50000 > /dev/rk_preisp
-    2 [1] system_cmd=echo s 0xb04 1 > /dev/rk_preisp
-    1 [1] cam_type=usb&set_resolution=1&width=1280&height=1024
-    0 [1] cam_type=usb&set_aa_mode=1
-    0 [1] cam_type=usb&set_aeMaxExp=9
-    0 [1] cam_type=usb&set_whitebalance_mode=1
-    1 [2] MEDIA OPEN camera_id=50&type_id=20
+= USB · Cross Lines · Feature · colour on · scan
 ## USB · Cross Lines · Color · colour off · stop scan
-    0 [2] system_cmd=echo s 0x483 > /dev/rk_preisp
-    1 [2] system_cmd=echo s 0xb04 0 > /dev/rk_preisp
-    1 [2] system_cmd=echo s 0xb01 0 > /dev/rk_preisp
-    2 [2] system_cmd=echo s 0xb03 0 > /dev/rk_preisp
-    1 [2] close_stream_all
-    0 [1] MEDIA CLOSED BY HOST camera_id=33&type_id=22
-    0 [0] MEDIA CLOSED BY HOST camera_id=50&type_id=20
+= USB · Cross Lines · Feature · colour on · stop scan
 ## USB · Cross Lines · Color · colour off · preview again
 = USB · Full-field HD · Feature · colour off · preview
 ## USB · Cross Lines · Color · colour off · scan over the preview
-    1 [2] system_cmd=echo s 0x483 > /dev/rk_preisp
-    1 [2] system_cmd=echo s 0xb04 0 > /dev/rk_preisp
-    1 [2] system_cmd=echo s 0xb01 0 > /dev/rk_preisp
-    1 [2] system_cmd=echo s 0xb03 0 > /dev/rk_preisp
-    1 [2] close_stream_all
-    0 [1] MEDIA CLOSED BY HOST camera_id=21
-    0 [0] MEDIA CLOSED BY HOST camera_id=50&type_id=20
-    1 [0] close_stream_all
-    0 [0] cam_type=mipi&set_display_reso=1&&set_display_width=1280&&set_display_height=1024&&set_display_type=4
-    0 [0] cam_type=mipi&set_depth_output_fmt=7
-  601 [0] cam_type=mipi&get_depth_output_fmt
-  301 [0] cam_type=mipi&get_depth_output_fmt
-  302 [0] cam_type=mipi&get_depth_output_fmt
-  301 [0] cam_type=mipi&get_depth_output_fmt
-    0 [0] cam_type=mipi&get_display_reso
-    1 [1] MEDIA OPEN camera_id=33&type_id=22
-  600 [1] cam_type=mipi&set_trigger_mode=0
-    0 [1] system_cmd=echo s 0x707 200 600 > /dev/rk_preisp
-    1 [1] system_cmd=echo s 0x3001 14 > /dev/rk_preisp
-    2 [1] system_cmd=echo s 0x488 0 > /dev/rk_preisp
-    0 [1] system_cmd=echo s 0x903 0x10 > /dev/rk_preisp
-    1 [1] system_cmd=echo s 0xb11 6000 > /dev/rk_preisp
-    1 [1] system_cmd=echo s 0xb01 0 > /dev/rk_preisp
-    1 [1] system_cmd=echo s 0x910 33000 > /dev/rk_preisp
-    1 [1] system_cmd=echo s 0x911 300 > /dev/rk_preisp
-    1 [1] system_cmd=echo s 0xb1b 170 > /dev/rk_preisp
-    2 [1] system_cmd=echo s 0x48d 255 1 > /dev/rk_preisp
-    1 [1] system_cmd=echo s 0xb08 950 > /dev/rk_preisp
-    1 [1] system_cmd=echo s 0xb1c 50000 > /dev/rk_preisp
-    2 [1] system_cmd=echo s 0xb04 1 > /dev/rk_preisp
-    1 [1] cam_type=usb&set_resolution=1&width=1280&height=1024
-    0 [1] cam_type=usb&set_aa_mode=1
-    1 [1] cam_type=usb&set_aeMaxExp=9
-    0 [1] cam_type=usb&set_whitebalance_mode=1
-    1 [2] MEDIA OPEN camera_id=50&type_id=20
+= USB · Cross Lines · Feature · colour on · scan over the preview
 ## USB · Cross Lines · Color · colour off · stop scan again
-= USB · Cross Lines · Color · colour off · stop scan
+= USB · Cross Lines · Feature · colour on · stop scan
 ## USB · Cross Lines · Color · colour on · preview
 = USB · Full-field HD · Feature · colour off · preview
 ## USB · Cross Lines · Color · colour on · stop preview
 = USB · Full-field HD · Feature · colour off · stop preview
 ## USB · Cross Lines · Color · colour on · scan
-   39 [0] close_stream_all
-    0 [0] cam_type=mipi&set_display_reso=1&&set_display_width=1280&&set_display_height=1024&&set_display_type=4
-    0 [0] cam_type=mipi&set_depth_output_fmt=7
-  601 [0] cam_type=mipi&get_depth_output_fmt
-  301 [0] cam_type=mipi&get_depth_output_fmt
-  302 [0] cam_type=mipi&get_depth_output_fmt
-  301 [0] cam_type=mipi&get_depth_output_fmt
-    0 [0] cam_type=mipi&get_display_reso
-    1 [1] MEDIA OPEN camera_id=33&type_id=22
-  601 [1] cam_type=mipi&set_trigger_mode=0
-    0 [1] system_cmd=echo s 0x707 200 600 > /dev/rk_preisp
-    2 [1] system_cmd=echo s 0x3001 14 > /dev/rk_preisp
-    1 [1] system_cmd=echo s 0x488 0 > /dev/rk_preisp
-    1 [1] system_cmd=echo s 0x903 0x10 > /dev/rk_preisp
-    1 [1] system_cmd=echo s 0xb11 6000 > /dev/rk_preisp
-    1 [1] system_cmd=echo s 0xb01 0 > /dev/rk_preisp
-    1 [1] system_cmd=echo s 0x910 33000 > /dev/rk_preisp
-    1 [1] system_cmd=echo s 0x911 300 > /dev/rk_preisp
-    2 [1] system_cmd=echo s 0xb1b 170 > /dev/rk_preisp
-    1 [1] system_cmd=echo s 0x48d 255 1 > /dev/rk_preisp
-    1 [1] system_cmd=echo s 0xb08 950 > /dev/rk_preisp
-    2 [1] system_cmd=echo s 0xb1c 50000 > /dev/rk_preisp
-    1 [1] system_cmd=echo s 0xb04 1 > /dev/rk_preisp
-    2 [1] cam_type=usb&set_resolution=1&width=1280&height=1024
-    0 [1] cam_type=usb&set_aa_mode=1
-    0 [1] cam_type=usb&set_aeMaxExp=9
-    0 [1] cam_type=usb&set_whitebalance_mode=1
-    0 [2] MEDIA OPEN camera_id=50&type_id=20
+= USB · Cross Lines · Feature · colour on · scan
 ## USB · Cross Lines · Color · colour on · stop scan
-= USB · Cross Lines · Color · colour off · stop scan
+= USB · Cross Lines · Feature · colour on · stop scan
 ## USB · Cross Lines · Color · colour on · preview again
 = USB · Full-field HD · Feature · colour off · preview
 ## USB · Cross Lines · Color · colour on · scan over the preview
-= USB · Cross Lines · Color · colour off · scan over the preview
+= USB · Cross Lines · Feature · colour on · scan over the preview
 ## USB · Cross Lines · Color · colour on · stop scan again
-= USB · Cross Lines · Color · colour off · stop scan
+= USB · Cross Lines · Feature · colour on · stop scan
 ## USB · Single Line · Marker · colour off · preview
 = USB · Full-field HD · Feature · colour off · preview
 ## USB · Single Line · Marker · colour off · stop preview

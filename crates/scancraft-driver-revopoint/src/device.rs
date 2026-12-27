@@ -1220,8 +1220,7 @@ impl ScannerDevice for RevopointDevice {
         let wants_color =
             (config.color_texture && self.capabilities.color_off_reason(config.light, config.tracking).is_none()) || config.tracking == TrackingMode::Color;
         if config.color_texture && !wants_color {
-            // Marker modes: the 2026-12-06 wedge. Feature: it does not use the pictures, and the
-            // lines + dots stream next to RGB over USB is unverified for it.
+            // Marker modes: the 2026-12-06 wedge.
             log::info!("colour texture off: this laser mode sends no RGB stream over USB");
         }
         if wants_color && self.calibration.color.is_none() {
@@ -1241,8 +1240,8 @@ impl ScannerDevice for RevopointDevice {
         // Feature path does: the dot projector is armed by the depth stream's own setup
         // (`0x3001 14`, `0xb1b`, lines_dots.rs), and Cross Lines + Color over USB runs the same
         // stream without the fill, healthy in every run (capture note 2026-12-04 §7). The depth
-        // start is therefore byte for byte Color's; only the colour camera's parts (the Wi-Fi
-        // fill, the RGB stream, the pictures) are skipped. Hybrid Wi-Fi puts the fill in its
+        // start is therefore byte for byte Color's; only the Wi-Fi fill is skipped, and without
+        // Record colour the RGB stream and its pictures. Hybrid Wi-Fi puts the fill in its
         // projector setup before the gate opens.
         let setup_fill = usb_hybrid_color || (wifi && color && config.light == LightSource::CrossLines);
         let fill_enabled = hybrid_color || setup_fill;
@@ -1512,10 +1511,11 @@ fn latest(rx: &mut broadcast::Receiver<ImuSample>) -> Option<ImuSample> {
 /// stream, YUY2 1280x1024) run without the RGB stream. The first app run that opened the RGB
 /// stream next to it (2026-12-06, Cross Lines + Marker) stalled right after the laser setup and the
 /// extension unit went dead until a power cycle; every earlier USB run of these modes had no RGB
-/// stream. Cross Lines + Color (its own lines + dots stream, Color tracking) keeps it: healthy in
-/// every USB run (capture note §7).
+/// stream. The lines + dots stream keeps it: healthy next to it in every USB run of Cross Lines +
+/// Color (capture note §7), and Cross Lines + Feature sends the scanner the same requests
+/// (`request_sequence_tests.rs`). It needs the pictures too: Continue Pass finds its place on them.
 fn laser_texture_off_over_usb(config: &ScanConfig, safe_during_stream: bool) -> bool {
-    !safe_during_stream && matches!(config.light, LightSource::CrossLines | LightSource::SingleLine) && config.tracking != TrackingMode::Color
+    !safe_during_stream && is_laser(config.light) && !lines_with_dots(config.light, config.tracking)
 }
 
 /// The light source + tracking pairs that scan without colour on this link
@@ -2347,8 +2347,11 @@ pR: !!opencv-matrix
                 assert!(!laser_texture_off_over_usb(&c, true), "{light:?} {tracking:?} over Wi-Fi");
             }
         }
-        let color = ScanConfig { light: LightSource::CrossLines, tracking: TrackingMode::Color, color_texture: true, ..Default::default() };
-        assert!(!laser_texture_off_over_usb(&color, false));
+        // The lines + dots stream: Continue Pass finds its place on the pictures, with both trackings.
+        for tracking in [TrackingMode::Color, TrackingMode::Feature] {
+            let dots = ScanConfig { light: LightSource::CrossLines, tracking, color_texture: true, ..Default::default() };
+            assert!(!laser_texture_off_over_usb(&dots, false), "{tracking:?}");
+        }
         let ff = ScanConfig { light: LightSource::FullFieldHd, tracking: TrackingMode::Marker, color_texture: true, ..Default::default() };
         assert!(!laser_texture_off_over_usb(&ff, false));
     }
