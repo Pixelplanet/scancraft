@@ -951,6 +951,19 @@ fn goback_files(root: &Path, dir: &Path, record: &CommitRecord) -> Result<(), St
 /// renames gets its old file back.
 fn goback_one(root: &Path, dir: &Path, f: &CommitFile) -> Result<(), Stop> {
     let dest = root.join(&f.path);
+    // Finding B (run 5): while the staged copy is still there and whole, the new content never
+    // left the save folder — this save never replaced the place. Leave the place as it is and
+    // say nothing about it: a held or foreign-written place is not this save's doing, and
+    // reporting it as a failed put-back kept the record and let a later open publish (or warn
+    // about) a save that was reported failed. Only an empty place means the old file was moved
+    // aside between the two renames and must be restored. A place that cannot be looked at keeps
+    // the record (the safe side: it cannot be proven untouched).
+    if matches!(classify_staged(dir, f)?, FileState::Whole) {
+        match place_now(&dest)? {
+            PlaceNow::Absent => {}
+            PlaceNow::File(_) | PlaceNow::Other => return Ok(()),
+        }
+    }
     let d = classify_dest(root, dir, f)?;
     match d {
         // Old and new content identical: the place already holds both, so putting back means

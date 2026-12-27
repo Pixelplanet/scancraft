@@ -1325,3 +1325,94 @@
         }
         let _ = fs::remove_dir_all(&root);
     }
+
+    // ------------------------------------------------------- Review findings B and D (run 5)
+    // Finding B: the put-back reported failure for files it never swapped (their staged copy is
+    // still there), which kept the record and let a later open publish — or warn about — a save
+    // that was reported failed. Finding D: a save that fails after settling an earlier interrupted
+    // save lost the settle's sentences.
+
+    /// Finding B, held place: a file whose staged copy is still there and whole was never
+    /// swapped — the put-back leaves its place alone and says nothing, even when the place
+    /// cannot be read (another program holds it open). On the unfixed code the unreadable place
+    /// failed the whole put-back and kept the record. Unix only: the hold is a file without read
+    /// permission, whose metadata (and modification time) stays readable.
+    #[cfg(unix)]
+    #[test]
+    fn b_goback_leaves_a_never_swapped_file_alone_even_when_its_place_cannot_be_read() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = temp("b-goback-held-place");
+        write_files(&root, &old_files());
+        let dir = crashed_save(&root);
+        let record = match read_commit(&dir) {
+            RecordState::Valid(r) => r,
+            _ => panic!("no valid record"),
+        };
+        let place = root.join("pass-1/keyframes.bin");
+        let mut perms = fs::metadata(&place).unwrap().permissions();
+        perms.set_mode(0o000);
+        fs::set_permissions(&place, perms).unwrap();
+        let result = goback_files(&root, &dir, &record);
+        let mut perms = fs::metadata(&place).unwrap().permissions();
+        perms.set_mode(0o644);
+        fs::set_permissions(&place, perms).unwrap();
+        if let Err(e) = &result {
+            panic!("a never-swapped file's unreadable place says nothing: {e}");
+        }
+        assert_eq!(fs::read(&place).unwrap(), b"old keyframes", "the place is untouched");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Finding B, foreign write: somebody wrote the place of a file this save never swapped (its
+    /// staged copy is still there). The put-back leaves the foreign bytes alone and says nothing
+    /// — on the unfixed code it reported the put-back as failed and kept the record, so the next
+    /// open warned about two saves over a save that was reported failed.
+    #[test]
+    fn b_goback_leaves_a_foreign_written_place_of_a_never_swapped_file_alone() {
+        let root = temp("b-goback-foreign-place");
+        write_files(&root, &old_files());
+        let dir = crashed_save(&root);
+        let record = match read_commit(&dir) {
+            RecordState::Valid(r) => r,
+            _ => panic!("no valid record"),
+        };
+        // Somebody rewrites the place: same length, within the 2 s stamp tolerance, other bytes.
+        fs::write(root.join("pass-1/keyframes.bin"), b"foreign keys!").unwrap();
+        let result = goback_files(&root, &dir, &record);
+        if let Err(e) = &result {
+            panic!("a never-swapped file's foreign place says nothing: {e}");
+        }
+        assert_eq!(fs::read(root.join("pass-1/keyframes.bin")).unwrap(), b"foreign keys!", "the foreign bytes are untouched");
+        assert!(dir.join("pass-1/keyframes.bin").exists(), "the staged file stays");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Finding D: when a save fails after settling an earlier interrupted save, the error carries
+    /// the settle's sentences too — the user must not lose what the settle did (here: a folder
+    /// was set aside as possibly holding files of two saves). On the unfixed code only the
+    /// save's own error was returned.
+    #[test]
+    fn d_a_failed_save_carries_the_settle_notices() {
+        let root = temp("d-failed-save-carries-notices");
+        write_files(&root, &old_files());
+        // An interrupted save that can neither be finished nor put back: a staged file is lost
+        // and its place was written by somebody else.
+        let dir = crashed_save(&root);
+        fs::remove_file(dir.join("pass-1/views.bin")).unwrap();
+        fs::write(root.join("pass-1/views.bin"), b"foreign views!").unwrap();
+        // The save settles that record (set aside, rule 5) and then fails on a full drive.
+        crate::fsutil::fail_writes_after(Some(0));
+        let result = save_new(&root);
+        crate::fsutil::fail_writes_after(None);
+        let err = result.expect_err("the save fails on the full drive");
+        assert!(err.contains("may hold files of two saves"), "the settle's sentence is in the error: {err}");
+        assert!(err.contains("No space left"), "the save's own error is there too: {err}");
+        // The set-aside folder is kept, and the next save works.
+        assert!(
+            save_folder_entries(&root).iter().any(|n| n.starts_with("unfinished-save-")),
+            "the set-aside folder is kept: {:?}",
+            save_folder_entries(&root)
+        );
+        save_new(&root).expect("the next save works");
+        let _ = fs::remove_dir_all(&root);
+    }
