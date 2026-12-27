@@ -34,7 +34,7 @@ two choices to a combination the scanner can scan, and a notice says what moved
 then tracking, scan mode, object in that order). The texts on the tiles come from the driver
 (`ModeInfo`, `scancraft-driver/src/mode_info.rs`; the POP 4's in `mode_texts.rs`), not from the app.
 **Shiny / metal is selectable** for Cross Lines and Single Line with Marker or Global Marker (and
-Cross Lines with Color), because `pop4_modes()` marks `Reflective` available and the combination
+Cross Lines with Color or Feature), because `pop4_modes()` marks `Reflective` available and the combination
 table restricts it; Full-field HD, VCSEL and Hybrid refuse it with a reason. Laser-line tiles
 print no frame rate (it is being raised, `SCANCRAFT_LASER_FRAME_US`). Modes not scanned with a
 moving scanner yet carry a "Handheld untested" badge.
@@ -46,7 +46,7 @@ moving scanner yet carry a "Handheld untested" badge.
 | **Full-field HD** | yes | on the scanner | 3 / 4, `camera_id=21`, 640x512 | default: fine structured light, best detail, 250–500 mm |
 | **VCSEL Rapid** | yes | on the PC (stereo on the dot pattern) | 1 / 2 at 640x1024, `camera_id=33&type_id=20` | fast capture, larger range (200–600 mm, up to 800), dark objects, outdoors |
 | **Hybrid HD** | yes: it *is* the combination of both projectors | on the PC (dots + stripes) | 5 / 10, `camera_id=33&type_id=21` | Full-field detail with the dot projector's robustness, 200–600 mm |
-| **Cross Lines** | needs Marker, Global Marker or Color tracking | on the PC (line triangulation) | with Marker / Global Marker: 1 / 2 at 1280x1024, `camera_id=33&type_id=20` (raw IR pair); only with Color, v5.3.99: 7 / 4 at 1280x1024, `type_id=22` (lines + dots) | shiny metal, dark surfaces |
+| **Cross Lines** | needs Marker, Global Marker, Color or Feature tracking | on the PC (line triangulation) | with Marker / Global Marker: 1 / 2 at 1280x1024, `camera_id=33&type_id=20` (raw IR pair); with Color or Feature, v5.3.99: 7 / 4 at 1280x1024, `type_id=22` (lines + dots) | shiny metal, dark surfaces |
 | **Single Line** | needs Marker or Global Marker tracking | on the PC | 1 / 2 at 1280x1024 | deep holes, grooves |
 | Parallel Lines | — | — | — | not on the POP 4 |
 | Auto Turntable | — | — | — | Full-field driven by the Bluetooth turntable; not implemented |
@@ -64,14 +64,15 @@ the dots can carry tracking while the lines carry the surface).
 ## 3. Valid combinations and their state
 
 ✔ = works end to end on the device (frames, geometry, static tracking). ◐ = the scanner side
-works (lines lit, line geometry per frame); host-side tracking is not reliable yet. — = not a valid combination on the POP 4.
+works (lines lit, line geometry per frame); host-side tracking is not reliable yet. sim = built
+and tested on the simulator only, not yet run on the scanner. — = not a valid combination on the POP 4.
 
 | Light ↓ / Tracking → | Feature | Marker | Global Marker | Color |
 | --- | --- | --- | --- | --- |
 | Full-field HD | ✔ | ✔ (Normal only) | ✔ (Normal only) | ✔ |
 | VCSEL Rapid | ✔ | — | — | ✔ |
 | Hybrid HD | ✔ | — | — | ✔ |
-| Cross Lines | — | ✔ | ✔ | ✔ (lines + dots stream) |
+| Cross Lines | sim (lines + dots stream, [report](../reports/2026-12-27-cross-lines-feature.md)) | ✔ | ✔ | ✔ (lines + dots stream) |
 | Single Line | — | ✔ | ✔ | — |
 
 Object presets: Full-field Normal / Dark / Face; VCSEL Normal / Dark / Face / Outdoor; Hybrid
@@ -106,6 +107,7 @@ turning, from the dated reports:
 | Cross Lines + Marker | six-pass real scan 2026-12-12, hand-held and on a turntable ([report](../reports/2026-12-12-codex-feedback.md)); fixes since are checked by replays |
 | Hybrid HD + Color | **hand-held over USB 2026-12-26**: works, comes back after a loss; clouds rough, dark paint missing, both worked on since ([report](../reports/2026-12-26-hybrid-quality.md)). The object turned by hand: [report](../reports/2026-12-26-hand-turned-ai-mask.md) |
 | Hybrid HD + Feature | **hand-held over USB 2026-12-26**: as with Color |
+| Cross Lines + Feature | simulator only (2026-12-27, [report](../reports/2026-12-27-cross-lines-feature.md)); not run on the scanner |
 | all others (VCSEL Rapid, Single Line, Cross Lines + Color, Full-field + Color, Global Marker with a real map) | not scanned with a moving scanner; "Handheld untested" in Scan Setup |
 
 ### Wi-Fi regression check (2026-12-07, branch `agent/usb-modes`, USB cable unplugged)
@@ -188,8 +190,9 @@ laser stream wedged the scanner, §6). Not measured over USB: Dark / Reflective 
 of the laser modes, Full-field and Hybrid Dark / Face, Color / Feature tracking with a moving
 scanner (the turntable runs move only the object).
 
-Not yet verified with a moving scanner: VCSEL, Single Line, Cross Lines + Color, Full-field +
-Color and Full-field + Feature on v5.3.99 (see "With a moving scanner" above); the Face / Outdoor presets are untested.
+Not yet verified with a moving scanner: VCSEL, Single Line, Cross Lines + Color, Cross Lines +
+Feature (simulator only so far), Full-field + Color and Full-field + Feature on v5.3.99 (see
+"With a moving scanner" above); the Face / Outdoor presets are untested.
 
 ## 4. What is still open
 
@@ -202,7 +205,10 @@ Color and Full-field + Feature on v5.3.99 (see "With a moving scanner" above); t
    (decoded 2026-12-10) pairs the lines by default without any calibration (checked on replays,
    not yet live; `SCANCRAFT_LASER_PAIRING=planes` switches back,
    `docs/protocol/laser.md` §4). Cross Lines + Color runs on the combined lines + dots stream (format 7)
-   since 2026-11-10: tracking on the dots, model from the lines (86/86 static frames). `docs/protocol/laser.md`.
+   since 2026-11-10: tracking on the dots, model from the lines (86/86 static frames). Cross Lines +
+   Feature (2026-12-27) runs the same stream and start sequence without the colour camera, tracking
+   on the geometry of the dots alone — simulator-tested, not yet run on the scanner
+   ([report](../reports/2026-12-27-cross-lines-feature.md)). `docs/protocol/laser.md`.
 2. ~~Stereo speed~~ improved 2026-11-10 with a coarse-to-fine matcher (`scancraft-stereo/src/hier.rs`:
    SGM at half resolution, then a +-3 px search at full resolution). VCSEL: 148 ms -> 24 ms per
    frame, same agreement with the device's Full-field depth (MAD 0.28 mm, 96 % within 1 mm),
@@ -219,12 +225,13 @@ Color and Full-field + Feature on v5.3.99 (see "With a moving scanner" above); t
    Marker captures track against the chosen map and share its frame without Align
    (`docs/reports/2026-12-09-global-marker-workflow.md`). The **Auto Turntable** light source is
    not built.
-6. **Handheld tests** of VCSEL, Single Line, Cross Lines + Color, Full-field + Color and
+6. **Handheld tests** of VCSEL, Single Line, Cross Lines + Color, Cross Lines + Feature,
+   Full-field + Color and
    Full-field + Feature on v5.3.99; Hybrid HD + Feature and + Color need a retest after the
    2026-12-15 tracking gates (§3 "With a moving scanner").
 
 The scanner's **+ / −** buttons step the setting **M** chose, by default what captures the points
-(the laser exposure `0xb08` in the laser modes: live on Wi-Fi except Cross Lines + Color, at the next start over USB; the
+(the laser exposure `0xb08` in the laser modes: live on Wi-Fi except Cross Lines + Color / Feature, at the next start over USB; the
 exposure in the others). The exposure steps in every mode whose exposure the Camera View
 can change (Full-field HD over USB at the next start; Full-field HD, VCSEL and Hybrid HD on Wi-Fi
 during a capture, measured only in Full-field HD); in the modes that keep their preset (over USB

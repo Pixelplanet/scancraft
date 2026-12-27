@@ -569,7 +569,8 @@ mod tests {
         let with_full = options(Some(&m), ch(LightSource::FullFieldHd, TrackingMode::Feature, ObjectType::General));
         let shiny = find(&with_full.objects, ObjectType::Reflective).unwrap();
         assert_eq!(shiny.disabled.as_deref(), Some("Needs Cross Lines or Single Line"));
-        assert_eq!(shiny.fix.as_deref(), Some("Switch scan mode to Cross Lines and tracking to Marker"));
+        // Feature tracking is kept: the laser lines run with it on the dot pattern.
+        assert_eq!(shiny.fix.as_deref(), Some("Switch scan mode to Cross Lines"));
     }
 
     /// R1 / R3: tracking tiles are judged by availability; scan modes by the tracking; presets by

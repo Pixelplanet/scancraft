@@ -1,6 +1,8 @@
 //! Replays a Cross Lines + Color recording (dots + lines, and its colour stream) through the app's
 //! pipeline, and next to it through the dot-pattern tracker alone, with and without colour, to
-//! see where tracking is lost. Prints one line per frame and a summary.
+//! see where tracking is lost. Prints one line per frame and a summary: placed and lost frames of
+//! each variant, and how far apart the two paths' poses are (the colour path against the
+//! geometry-only path, the Cross Lines + Feature candidate).
 //!
 //! `cargo run --release -p scancraft-driver-revopoint --example dots_replay -- <rec.bin> <calibration dir> [rec_rgb.bin] [frames]`
 //!
@@ -64,6 +66,11 @@ fn main() {
     let mut dots = DotsDepth::new(lo, hi);
     let empty = FrameGeometry { cloud: PointCloud::new(), depth: None, depth_cropped: false };
     let mut tally: BTreeMap<String, usize> = BTreeMap::new();
+    // Placed / lost per variant, and how far apart the two paths' poses are when both place.
+    let mut placed = [0usize; 2];
+    let mut lost = [0usize; 2];
+    let mut apart_mm: Vec<f32> = Vec::new();
+    let mut apart_deg: Vec<f32> = Vec::new();
     let mut n = 0usize;
     scancraft_driver_revopoint::offline::decode_recording(&config, Arc::new(calibration), main, rgb, |frame| {
         n += 1;
@@ -72,8 +79,22 @@ fn main() {
             let cov = g.depth.as_ref().map_or(0.0, |d| d.valid_pixel_count() as f32 / d.data.len().max(1) as f32);
             (g.cloud.len(), cov)
         });
-        with_colour.estimate(&frame, &empty, &Transform::default());
-        geometry_only.estimate(&frame, &empty, &Transform::default());
+        let hint_colour = with_colour.estimate(&frame, &empty, &Transform::default());
+        let hint_geo = geometry_only.estimate(&frame, &empty, &Transform::default());
+        for (i, gives_pose, state) in [
+            (0, hint_colour.is_some(), with_colour.last_state),
+            (1, hint_geo.is_some(), geometry_only.last_state),
+        ] {
+            if gives_pose {
+                placed[i] += 1;
+            } else if state == Some(TrackingState::Lost) {
+                lost[i] += 1;
+            }
+        }
+        if let (Some(a), Some(b)) = (&hint_colour, &hint_geo) {
+            apart_mm.push((a.pose.translation - b.pose.translation).length());
+            apart_deg.push(a.pose.rotation.angle_between(b.pose.rotation).to_degrees());
+        }
         let outer = pipeline.process(&frame, &mut tracker);
         // "Idle+P": placed by the dot pose, but too few line points to start the model
         // (`TrackingStatus::pose_without_points`).
@@ -101,4 +122,23 @@ fn main() {
     for (line, count) in tally {
         println!("{count:5}  {line}");
     }
+    // The summary the owner compares on a real recording: placed and lost frames of each variant,
+    // and how far apart the two paths are where both place a frame.
+    let mut mm = apart_mm.clone();
+    let mut deg = apart_deg.clone();
+    mm.sort_by(f32::total_cmp);
+    deg.sort_by(f32::total_cmp);
+    let median = |v: &[f32]| v.get(v.len() / 2).copied().unwrap_or(f32::NAN);
+    println!(
+        "dots+colour: {}/{} placed, {} lost | dots only (Feature): {}/{} placed, {} lost",
+        placed[0], n, lost[0], placed[1], n, lost[1]
+    );
+    println!(
+        "paths apart where both placed ({} frames): mm median {:.2} max {:.2} | deg median {:.2} max {:.2}",
+        apart_mm.len(),
+        median(&mm),
+        mm.last().copied().unwrap_or(f32::NAN),
+        median(&deg),
+        deg.last().copied().unwrap_or(f32::NAN),
+    );
 }

@@ -1449,3 +1449,14 @@ driver 71 + revopoint 213, app 1013 passed, Windows cross-check exit 0. No Windo
   85 % of the pictures were searched twice (the pool used the ordinary threshold, a small object needs the halved one).
   The pool now searches with the settings the last picture left behind: 61 -> 50 ms per picture, about 40 % / 20 % more
   pictures placed in the two recordings. Found on the way: a wrong place after a loss is sometimes kept (open-issues 4.19).
+- 2026-12-27 (agent pool, branch `agent/j-20261227-095445-d2bd`) — **Cross Lines + Feature: the laser cross without
+  stickers** (`docs/reports/2026-12-27-cross-lines-feature.md`). Same format-7 lines + dots stream and byte-identical
+  depth start as Cross Lines + Color (only the colour-camera parts skipped: Wi-Fi white fill, RGB stream, pictures;
+  verified against the request-sequence fixture), tracked on the geometry of the dots alone
+  (`DotsPose::new(lo, hi, false)`). Mode table, USB carry-over, exposure rules, depth window, pills, Check Pass
+  refusal, Track Again (Color recording re-trackable as Feature, back only with pictures), replay all answer for it;
+  live AI mask not possible (no depth image to cut). Mock sends the dot pair; simulator tests: shaped part handheld
+  within the Color variant's own limits (2.80 vs 2.91 deg), round unmarked part wrong-while-claiming identical to
+  Hybrid HD + Feature (115/120 both), 5-frame loss recovers, Stop/Continue resumes. Open: turntable capture on a
+  shaped scene loses most frames, an 11-frame loss does not re-localise, no scanner run yet. `dots_replay` prints
+  both variants' placed/lost and the distance between their paths.
