@@ -7954,13 +7954,14 @@ pub(crate) mod tests {
     #[test]
     fn the_laser_rows_fit_beside_the_image_at_the_small_window_sizes() {
         use scancraft_driver::TrackingMode::{Color, Marker};
-        // Near and Far are live with Color only; with Marker they are grey, at the fixed range.
+        // Near and Far are live with Color on a turntable only; with Marker they are grey, at the fixed range.
         for ((w, h), (tracking, sliders)) in [(1440.0, 900.0), (1280.0, 720.0), (1100.0, 680.0)].into_iter().flat_map(|size| [(size, (Marker, 3)), (size, (Color, 5))]) {
             let (mut app, ctx) = camera_view_app();
             app.stage = Stage::Scan;
             app.show_inset = true;
             app.scan_config.light = scancraft_driver::LightSource::CrossLines;
             app.scan_config.tracking = tracking;
+            app.scan_config.turntable_mode = scancraft_driver::TurntableMode::TurntableContinuous;
             let rows = app.laser_settings();
             assert!(!rows.is_empty(), "the simulator offers laser settings in Cross Lines");
             for id in 1..=8 {
@@ -15411,6 +15412,7 @@ pub(crate) mod tests {
         app.scan_config.light = LightSource::CrossLines;
         // The laser mode in which Near and Far are live (grey sliders are not found by colour).
         app.scan_config.tracking = scancraft_driver::TrackingMode::Color;
+        app.scan_config.turntable_mode = scancraft_driver::TurntableMode::TurntableContinuous;
         let shown = camera_control_texts(&mut app);
         assert!(shown.iter().any(|t| t == "Power"), "{shown:?}");
         assert_eq!(crate::ui_panels::laser_summary(&app).as_deref(), Some("power 5"));
