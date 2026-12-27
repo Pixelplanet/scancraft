@@ -2028,17 +2028,24 @@ impl Tracker {
             return self.apply_fixed_pose(&oriented, &source, depth, true);
         }
 
-        if self.locating {
-            return self.locate_frame(&oriented, &source, depth, &target);
-        }
-
         // The object alone, tracked by colour: a round or flat view fits anywhere along itself, so
-        // only colour can say where it is. Without a colour pose the frame is not placed.
+        // only colour can say where it is. Without a colour pose the frame is not placed. This
+        // holds while locating (Continue Pass) too: the stored views fit a round part at any
+        // turn, and the new session's colour estimator has no keyframes yet to say where it is.
+        // As a shape-tracked pass refuses a smooth round part there ("alike"), this one refuses
+        // it here, instead of locking by shape alone at a wrong turn and fusing there.
         let colour_object = self.colour_object();
         let shape_holds = !colour_object || point_to_plane::hold(&source) >= MIN_SHAPE_HOLD;
         if !shape_holds && self.hint.is_none() {
             self.last_fit.loss_reason = Some("ambiguous");
+            if self.locating {
+                return self.lost_while_locating(0, f32::INFINITY, 0.0);
+            }
             return self.reject_registration(0, f32::INFINITY, 0.0);
+        }
+
+        if self.locating {
+            return self.locate_frame(&oriented, &source, depth, &target);
         }
 
         let iterations = if self.recovery_only {
