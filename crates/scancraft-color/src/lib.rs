@@ -23,5 +23,6 @@ pub use colorize::{colorize_from_view, colorize_points, ColorizeConfig, Colorize
 pub use image_ops::{decode_jpeg, sharpness, to_gray, Gray};
 pub use keyframe::{frame_sharpness, interpolate_pose, KeyframeSelector, RgbKeyframe, SelectorConfig};
 pub use recorder::ColorRecorder;
+pub use place::PlaceFeatures;
 pub use registration::DepthInColor;
 pub use tracker::{AcceptEvent, AcceptKind, ColorTrackCounters, ColorTrackStats, ColorTracker, ColorTrackerConfig, KeyframeAnchor};

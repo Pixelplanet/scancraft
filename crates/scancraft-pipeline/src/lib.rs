@@ -943,6 +943,7 @@ impl PassPipeline {
         if !tracker.is_locating() {
             return;
         }
+        if let Some(c) = &mut self.color { c.prepare_places(tracker); }
         self.depth.prepare_locating(tracker);
         if let Some(p) = self.pose.as_mut() {
             self.withhold_pose = !p.locate_in(tracker);
@@ -1279,7 +1280,11 @@ impl PassPipeline {
             // The colour camera is calibrated against the dot pair's frame, the pose is the `ir`
             // frame's (`SensorFrame::dots_to_ir`).
             let pose = frame.dots_to_ir.map_or(status.current_pose, |t| compose(&status.current_pose, &t));
+            let previous = c.keyframes().len();
             c.observe_linked(frame, &pose, status.keyframe);
+            if c.keyframes().len() > previous && !pose_led && (self.pose.is_none() || colour_pose) {
+                c.prepare_places(tracker);
+            }
         }
         Some(status)
     }

@@ -29,7 +29,12 @@ impl ColorRecorder {
         self.places = Default::default();
     }
 
-    /// Build the index only when locating, from the pass's own supported surface.
+    /// Schedule missing features without waiting. False while any eligible view is pending.
+    pub fn prepare_places(&mut self, tracker: &scancraft_slam::Tracker) -> bool {
+        self.places.prepare(&self.archived, &self.keyframes, tracker.keyframes())
+    }
+
+    /// No match until the archive can also veto repeats.
     pub fn find_place(&mut self, frame: &ColorFrame, cloud: &scancraft_core::PointCloud, tracker: &scancraft_slam::Tracker) -> Option<scancraft_slam::PrintMatch> {
         self.places.find(&self.archived, &self.keyframes, frame, cloud, tracker.keyframes())
     }
@@ -71,6 +76,7 @@ impl ColorRecorder {
     }
 
     pub fn take_keyframes(&mut self) -> Vec<RgbKeyframe> {
+        self.places = Default::default();
         std::mem::take(&mut self.keyframes)
     }
 

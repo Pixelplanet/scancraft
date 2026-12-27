@@ -156,6 +156,7 @@ fn run(views: usize, scene: Scene, moved: i32) -> bool {
         .as_mut()
         .unwrap()
         .seed_places(pictures.into_iter().take(views).collect());
+    ready(p.color.as_mut().unwrap(), &t);
     assert!(t.begin_locating());
     p.start_locating(&t);
     for i in 10..18 {
@@ -254,6 +255,7 @@ fn only_the_kept_depth_frame_at_its_original_pose_can_back_a_picture() {
     assert!(recorder.find_place(rgb, &cloud, &t).is_none());
 
     recorder.seed_places(vec![pic]);
+    ready(&mut recorder, &t);
     assert!(recorder.find_place(rgb, &cloud, &t).is_some());
     let mut replaced = t.keyframes().to_vec();
     replaced[0].pose = at(15.);
@@ -263,4 +265,100 @@ fn only_the_kept_depth_frame_at_its_original_pose_can_back_a_picture() {
     assert!(recorder.find_place(rgb, &cloud, &t).is_none());
     t.rollback_capture(0);
     assert!(recorder.find_place(rgb, &cloud, &t).is_none());
+}
+
+fn ready(recorder: &mut scancraft_color::ColorRecorder, t: &Tracker) {
+    let start = std::time::Instant::now();
+    while !recorder.prepare_places(t) {
+        assert!(start.elapsed().as_secs() < 60);
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
+
+#[test]
+#[ignore = "timing probe, run alone on four cores"]
+fn picture_cost() {
+    use scancraft_color::ColorRecorder;
+
+    use std::time::Instant;
+
+    let camera = ColorCamera {
+        width: 1280,
+        height: 1024,
+        intrinsics: PinholeIntrinsics {
+            fx: 1560.,
+            fy: 1560.,
+            cx: 640.,
+            cy: 512.,
+        },
+        rotation: Mat3::IDENTITY,
+        translation: Vec3::ZERO,
+        distortion: [0.; 5],
+    };
+    let plane = TexturedPlane {
+        texture: blob_texture(1024, 832, 5),
+        distance_mm: 300.,
+        texels_per_mm: 4.,
+        depth_noise_mm: 0.1,
+    };
+    let (rgb, mut depth) = plane.render(
+        &Transform::default(),
+        &camera,
+        PinholeIntrinsics {
+            fx: 390.,
+            fy: 390.,
+            cx: 160.,
+            cy: 128.,
+        },
+        (320, 256),
+        50,
+    );
+    for row in depth.data.chunks_exact_mut(320).skip(55).take(140) {
+        for d in &mut row[85..235] {
+            *d -= 3000;
+        }
+    }
+    let cloud = depth.to_point_cloud(150., 450.);
+    let mut t = Tracker::new();
+    t.register_with(&cloud, Some(&depth), None);
+    t.flush();
+    let mut pic = RgbKeyframe::new(
+        1,
+        &rgb,
+        rgb.camera.clone().unwrap(),
+        Transform::default(),
+        1.,
+        1,
+    )
+    .unwrap();
+    pic.depth_keyframe_id = Some(0);
+    for n in [1, 4, 25, 100, 200, 400] {
+        let mut c = ColorRecorder::default();
+        c.seed_places(
+            (0..n)
+                .map(|_| RgbKeyframe {
+                    place: Default::default(),
+                    ..pic.clone()
+                })
+                .collect(),
+        );
+        let start = Instant::now();
+        assert!(c.find_place(&rgb, &cloud, &t).is_none());
+        let first = start.elapsed().as_secs_f64() * 1000.;
+        ready(&mut c, &t);
+        let built = start.elapsed().as_secs_f64() * 1000.;
+        let mut times = vec![];
+        for _ in 0..12 {
+            let start = Instant::now();
+            let pose = c.find_place(&rgb, &cloud, &t);
+            times.push(start.elapsed().as_secs_f64() * 1000.);
+            assert_eq!(pose.is_some(), n <= 4);
+        }
+        times[1..].sort_by(f64::total_cmp);
+        println!(
+            "{n} views, first {first:.3} ms, ready {built:.2} ms, median {:.2} ms, max {:.2} ms",
+            times[6],
+            times[11].max(times[0])
+        );
+    }
 }

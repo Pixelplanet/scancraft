@@ -208,6 +208,7 @@ mod tests {
             sensor_pose,
             sharpness: 1.0,
             depth_keyframe_id: None,
+            place: Default::default(),
             depth_frame_index: 0,
         };
         // Scanner frame: +Y forward. A wall at y = 300 facing the camera; one point hidden behind

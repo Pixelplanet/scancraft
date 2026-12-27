@@ -1,4 +1,4 @@
-//! Locating from archived RGB views. Built lazily, never updated by tentative poses.
+//! Locating from archived RGB views. One feature set per picture.
 use crate::features::{detect, match_features, Feature, FeatureConfig};
 use crate::image_ops::{decode_jpeg, downsample2, to_gray};
 use crate::RgbKeyframe;
@@ -6,16 +6,44 @@ use glam::{Mat3, Quat, Vec2, Vec3};
 use rayon::prelude::*;
 use scancraft_core::{ColorCamera, ColorFrame, PointCloud, RgbImage, Transform};
 
+use std::sync::{mpsc, Arc, OnceLock};
+
+const VIEWS: usize = 512;
+const MATCHES: usize = 4;
+const CORNERS: usize = 256;
+
+#[derive(Clone, Debug, Default)]
+pub struct PlaceFeatures(Arc<OnceLock<Option<View>>>);
+
+type Job = Box<dyn FnOnce() + Send>;
+
+// Never join this thread from the scanner. Queued work holds only weak references.
+fn submit(job: Job) -> bool {
+    static QUEUE: OnceLock<mpsc::SyncSender<Job>> = OnceLock::new();
+    let queue = QUEUE.get_or_init(|| {
+        let (tx, rx) = mpsc::sync_channel::<Job>(VIEWS);
+        let _ = std::thread::Builder::new()
+            .name("picture-index".into())
+            .spawn(move || {
+                for job in rx {
+                    job();
+                }
+            });
+        tx
+    });
+    queue.try_send(job).is_ok()
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct Index {
-    views: Vec<View>,
-    count: usize,
+    scheduled: usize,
 }
 
 #[derive(Debug, Default)]
 struct View {
     id: u64,
     pose: Transform,
+    signature: [u64; 32],
     features: Vec<Feature>,
     points: Vec<Vec3>,
 }
@@ -30,6 +58,11 @@ impl View {
         pose: Transform,
     ) -> Self {
         let gray = downsample2(&to_gray(image));
+        let (gray, step) = if gray.width > 400 {
+            (downsample2(&gray), 4.)
+        } else {
+            (gray, 2.)
+        };
         let (w, h) = (gray.width, gray.height);
         let mut out = Self::default();
         if w < 48 || h < 48 || image.width != camera.width || image.height != camera.height {
@@ -46,8 +79,8 @@ impl View {
             let Some((uv, d)) = camera.project_sensor(p) else {
                 continue;
             };
-            let x = (uv.x * 0.5).floor() as i32;
-            let y = (uv.y * 0.5).floor() as i32;
+            let x = (uv.x / step).floor() as i32;
+            let y = (uv.y / step).floor() as i32;
             if x >= 0 && y >= 0 && x < w as i32 && y < h as i32 {
                 let v = &mut z[y as usize * w + x as usize];
                 *v = v.min(d);
@@ -59,7 +92,7 @@ impl View {
         };
         let cfg = FeatureConfig {
             fast_threshold: 7,
-            max_features: 8000,
+            max_features: 600,
             ..Default::default()
         };
         for f in detect(&gray, &cfg) {
@@ -79,14 +112,19 @@ impl View {
             if n < 3 || far - nearest > 4. {
                 continue;
             }
-            let q = camera
-                .color_to_sensor(camera.unproject_color(f.pos * 2. + Vec2::splat(0.5), nearest));
+            let q = camera.color_to_sensor(
+                camera.unproject_color(f.pos * step + Vec2::splat((step - 1.) * 0.5), nearest),
+            );
             if normal.dot(q - origin).abs() <= 4. {
                 continue;
             }
             out.points.push(pose.transform_point3(q));
+            for word in f.descriptor {
+                let bit = word as usize & 2047;
+                out.signature[bit / 64] |= 1 << (bit % 64);
+            }
             out.features.push(f);
-            if out.features.len() == 600 {
+            if out.features.len() == CORNERS {
                 break;
             }
         }
@@ -156,6 +194,55 @@ fn kept(
 }
 
 impl Index {
+    pub(crate) fn prepare(
+        &mut self,
+        archive: &[RgbKeyframe],
+        stored: &[RgbKeyframe],
+        model: &[scancraft_slam::Keyframe],
+    ) -> bool {
+        if archive.len() + stored.len() > VIEWS {
+            return false;
+        }
+        let pictures = || archive.iter().chain(stored);
+        for k in pictures().skip(self.scheduled) {
+            if let Some(depth) = k
+                .depth_keyframe_id
+                .and_then(|id| kept(model, id, k.sensor_pose))
+            {
+                if k.place.0.get().is_none() {
+                    let points = depth.deferred_points();
+                    let (id, pose) = (depth.id, depth.pose);
+                    let jpeg = Arc::downgrade(&k.jpeg);
+                    let camera = Arc::downgrade(&k.camera);
+                    let slot = Arc::downgrade(&k.place.0);
+                    if !submit(Box::new(move || {
+                        let Some(slot) = slot.upgrade() else { return };
+                        slot.get_or_init(|| {
+                            let image = decode_jpeg(jpeg.upgrade()?.as_slice())?;
+                            let mut view = View::project(
+                                &image,
+                                camera.upgrade()?.as_ref(),
+                                points()?.into_iter(),
+                                pose,
+                            );
+                            view.id = id;
+                            Some(view)
+                        });
+                    })) {
+                        return false;
+                    }
+                }
+            }
+            self.scheduled += 1;
+        }
+        pictures().all(|k| {
+            k.place.0.get().is_some()
+                || k.depth_keyframe_id
+                    .and_then(|id| kept(model, id, k.sensor_pose))
+                    .is_none()
+        })
+    }
+
     pub(crate) fn find(
         &mut self,
         archive: &[RgbKeyframe],
@@ -164,8 +251,23 @@ impl Index {
         cloud: &PointCloud,
         model: &[scancraft_slam::Keyframe],
     ) -> Option<scancraft_slam::PrintMatch> {
-        let count = archive.len() + stored.len();
-        if count == 0 {
+        if !self.prepare(archive, stored, model) {
+            return None;
+        }
+        let mut views = Vec::new();
+        for k in archive.iter().chain(stored) {
+            let Some(id) = k.depth_keyframe_id else {
+                continue;
+            };
+            if kept(model, id, k.sensor_pose).is_none() {
+                continue;
+            }
+            let v = k.place.0.get()?.as_ref()?;
+            if v.id == id && v.pose == k.sensor_pose && v.points.len() >= 12 {
+                views.push(v);
+            }
+        }
+        if views.is_empty() {
             return None;
         }
         let current = View::project(
@@ -180,30 +282,23 @@ impl Index {
         if current.points.len() < 20 {
             return None;
         }
-        if self.count != count {
-            self.views = archive
-                .par_iter()
-                .chain(stored.par_iter())
-                .filter_map(|k| {
-                    let id = k.depth_keyframe_id?;
-                    let depth = kept(model, id, k.sensor_pose)?;
-                    let image = decode_jpeg(&k.jpeg)?;
-                    let mut view = View::project(
-                        &image,
-                        &k.camera,
-                        depth.sensor_points().into_iter(),
-                        depth.pose,
-                    );
-                    view.id = id;
-                    (view.points.len() >= 12).then_some(view)
-                })
-                .collect();
-            self.count = count;
+        // A cheap descriptor histogram ranks views. A crowded shortlist
+        // cannot rule out a repeat, even if its first match looks strong.
+        let overlap = |v: &View| {
+            current
+                .signature
+                .iter()
+                .zip(v.signature)
+                .map(|(a, b)| (a & b).count_ones())
+                .sum::<u32>()
+        };
+        views.sort_by_cached_key(|v| std::cmp::Reverse(overlap(v)));
+        if views.len() > MATCHES && overlap(views[MATCHES]) * 10 >= overlap(views[0]) * 9 {
+            return None;
         }
-        let mut hits: Vec<_> = self
-            .views
+        views.truncate(MATCHES);
+        let mut hits: Vec<_> = views
             .par_iter()
-            .filter(|v| kept(model, v.id, v.pose).is_some())
             .filter_map(|v| current.against(v).map(|(n, p, c)| (n, p, c, v.pose)))
             .collect();
         hits.sort_by_key(|h| std::cmp::Reverse(h.0));

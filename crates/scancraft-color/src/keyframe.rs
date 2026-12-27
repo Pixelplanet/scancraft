@@ -38,6 +38,9 @@ pub struct RgbKeyframe {
     /// Pass-local id of the depth keyframe kept on this exact input.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub depth_keyframe_id: Option<u64>,
+    /// Shared by live capture and Continue. Rebuilt on reopen.
+    #[serde(skip)]
+    pub place: crate::PlaceFeatures,
 }
 
 impl RgbKeyframe {
@@ -58,6 +61,7 @@ impl RgbKeyframe {
             sharpness,
             depth_frame_index,
             depth_keyframe_id: None,
+            place: Default::default(),
         })
     }
 

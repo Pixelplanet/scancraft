@@ -176,7 +176,7 @@ pub struct Keyframe {
     pub keyframe: bool,
     imu: Option<Quat>,
     centroid: Vec3,
-    points: Vec<PackedPoint>,
+    points: std::sync::Arc<Vec<PackedPoint>>,
     /// Coarser registration sample at capture time (sensor frame), so rebuild matches live tracking.
     registration: Vec<PackedPoint>,
     /// Free space this frame observed, so a rebuild carves exactly as live fusion did.
@@ -233,6 +233,12 @@ impl Keyframe {
         self.oriented().collect()
     }
 
+    /// Read points later without pinning a discarded frame in a work queue.
+    pub fn deferred_points(&self) -> impl FnOnce() -> Option<Vec<(Vec3, Vec3)>> + Send + 'static {
+        let points = std::sync::Arc::downgrade(&self.points);
+        move || Some(points.upgrade()?.iter().map(PackedPoint::unpack).collect())
+    }
+
     /// Mean of the frame's registration sample, sensor frame.
     pub fn centroid(&self) -> Vec3 {
         self.centroid
@@ -285,7 +291,7 @@ impl Keyframe {
             keyframe: d.keyframe,
             imu: d.imu,
             centroid: d.centroid,
-            points: d.points.into_iter().map(|(p, n)| PackedPoint { p, n }).collect(),
+            points: std::sync::Arc::new(d.points.into_iter().map(|(p, n)| PackedPoint { p, n }).collect()),
             registration: d.registration.into_iter().map(|(p, n)| PackedPoint { p, n }).collect(),
             view: d.view,
             coarse_voxels: d.coarse_voxels,
@@ -1974,7 +1980,7 @@ impl Tracker {
             && !self.has_locate_candidate() && !self.has_pending_return() && self.needs_print()
         {
             if let Some(print) = find(self) {
-                if let Some((r, c)) = self.fit_print(print, &source, &target, depth) {
+                if let Some((r, c)) = self.fit_print(print, &source, target, depth) {
                     self.last_fit = FitDiag { start: Some("stored_rgb"), ..Default::default() };
                     self.returns.forget_places();
                     return self.lock_place(&oriented, &source, depth, r, c);
@@ -3229,7 +3235,7 @@ impl Tracker {
             keyframe,
             imu: self.latest_imu.map(|s| s.orientation.normalize()),
             centroid,
-            points: packed,
+            points: std::sync::Arc::new(packed),
             registration: packed_reg,
             view,
             coarse_voxels: Some(self.config.noise.surface.coarse_voxels),

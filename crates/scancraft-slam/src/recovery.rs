@@ -4,6 +4,7 @@
 use super::*;
 use point_to_plane::AlignResult;
 use std::collections::VecDeque;
+use std::sync::{Arc, OnceLock};
 
 /// Residual a return after more than [`STALE_POSE_MS`] may have over the pass's own fence
 /// ([`Returns::limit`]). Consecutive frames share their viewing direction and with it most of
@@ -417,12 +418,46 @@ impl Search {
 
 /// Private to the fallback. No prediction or crop uses this pose.
 pub(super) struct PrintRun {
+    clear: Arc<OnceLock<bool>>,
     pub time: u64,
     rgb: u64,
     first: Transform,
     last: Transform,
     stored: Transform,
     frames: usize,
+}
+
+struct RivalCheck {
+    starts: Vec<Transform>,
+    config: TrackerConfig,
+    surface: Vec<Surfel>,
+    sides: bool,
+    margin: f32,
+    sample: Vec<(Vec3, Vec3)>,
+    target: PlaneTarget,
+}
+
+impl RivalCheck {
+    fn clear(&self, fit: AlignResult, conflict: f32, cancelled: impl Fn() -> bool) -> bool {
+        let cfg = &self.config;
+        let gate = *cfg.gates_mm.last().unwrap();
+        let share = |p: &Transform| point_to_plane::agreement(&self.sample, &self.target, p, gate);
+        let score = evidence(&AlignResult { inlier_ratio: share(&fit.pose), ..fit }, conflict, cfg.max_rmse_mm);
+        for &start in &self.starts {
+            if cancelled() { return false; }
+            let rival = point_to_plane::settled(&self.sample, &self.target, start, &cfg.gates_mm, cfg.iterations_per_gate);
+            if rival.inlier_ratio < cfg.min_inlier_ratio.max(cfg.relocalize_min_inlier_ratio) { continue; }
+            let apart = rival.pose.translation.distance(fit.pose.translation) > cfg.slow_translation_mm
+                || rival.pose.rotation.angle_between(fit.pose.rotation) > cfg.slow_rotation_rad;
+            // Give the rival full credit even before charging it for residuals.
+            if apart && score - share(&rival.pose) <= self.margin { return false; }
+        }
+        if self.surface.is_empty() { return true; }
+        let Some(axes) = TurnAxes::from_surface(&self.surface, 1) else { return false };
+        let turned = |angles: &[f32], local| cancelled() ||
+            cfg.turned_fit(&self.sample, &self.target, &fit.pose, &axes, angles, local).alike;
+        !turned(&TURN_LOCAL_DEG, true) && (!self.sides || !turned(&TURN_SIDES_DEG, false))
+    }
 }
 
 impl PrintRun {
@@ -481,9 +516,11 @@ impl Tracker {
         &mut self,
         print: PrintMatch,
         source: &[(Vec3, Vec3)],
-        target: &PlaneTarget,
+        target: PlaneTarget,
         depth: Option<(&DepthMap, PinholeIntrinsics)>,
     ) -> Option<(AlignResult, f32)> {
+        let target_owned = target;
+        let target = &target_owned;
         let previous = self.pending_print.take();
         let (map, k) = depth?;
         let now = self.frame_time_ms?;
@@ -506,8 +543,8 @@ impl Tracker {
             || !self.enough_support(&fit)
             || c > self.config.relocalize_max_visibility_conflict.min(self.config.max_visibility_conflict)
             || self.refuses_place(&checks, target, &fit, c).is_some()
-            || !self.colour_consistent(&fit.pose)
-            || (!self.locating && (self.quick_jump(&fit.pose) || self.turn_limit_refuses(&fit.pose)))
+            || !self.reachable(&fit.pose)
+            || (!self.locating && (self.turn_limit_refuses(&fit.pose) || self.turned_unlike_platter(&fit.pose, now)))
         {
             return None;
         }
@@ -516,45 +553,55 @@ impl Tracker {
             Look::Same => 2,
             Look::Close => AWAY_FRAMES,
         };
+        if self.alike == Some(true) || self.alike_check.is_some() {
+            return None;
+        }
         let mut run = previous.filter(|p| self.same_fit(&fit.pose, &p.first) && now > p.time && now - p.time <= STALE_POSE_MS
             && print.rgb_ms > p.rgb && self.confirms(&fit.pose, &p.last))
-            .unwrap_or(PrintRun { first: fit.pose, stored: print.stored, last: fit.pose, time: now, rgb: print.rgb_ms, frames: 0 });
+            .unwrap_or(PrintRun { clear: Arc::default(), first: fit.pose, stored: print.stored, last: fit.pose, time: now, rgb: print.rgb_ms, frames: 0 });
 
-        // Check a group of other places on every frame. A tie ends the run.
-        let starts = self.view_starts(source);
-        let group = 4;
-        let groups = starts.len().div_ceil(group).max(1);
-        let first = (run.frames % groups) * group;
-        let rivals = self.screen(source, target, depth, &starts[first..(first + group).min(starts.len())], 0);
-        let share = |p: &Transform| point_to_plane::agreement(&sample, target, p, gate);
-        let score = evidence(&AlignResult { inlier_ratio: share(&fit.pose), ..fit }, c, self.config.max_rmse_mm);
-        for rival in rivals {
-            // Give the rival full credit even before charging it for residuals.
-            if !self.same_fit(&rival, &fit.pose) && score - share(&rival) <= clear_margin(source.len()) {
-                return None;
-            }
+        if run.frames == 0 {
+            // The first frame must beat every other place. The live path
+            // never waits for the sweep or uses its result as a pose.
+            let check = RivalCheck {
+                starts: self.view_starts(source),
+                config: self.config.clone(),
+                surface: if self.alike.is_none() || self.needs_turned_check() {
+                    let all = self.registration_model.surfels();
+                    all.iter().step_by((all.len() / 20_000).max(1)).copied().collect()
+                } else { Vec::new() },
+                sides: self.alike.is_none(),
+                margin: clear_margin(source.len()),
+                sample,
+                target: target_owned,
+            };
+            let answer = Arc::downgrade(&run.clear);
+            type Work = Box<dyn FnOnce() + Send>;
+            static JOBS: OnceLock<std::sync::mpsc::SyncSender<Work>> = OnceLock::new();
+            let jobs = JOBS.get_or_init(|| {
+                let (tx, rx) = std::sync::mpsc::sync_channel::<Work>(1);
+                let _ = std::thread::Builder::new().name("check-picture".into()).spawn(move || {
+                    for run in rx { run(); }
+                });
+                tx
+            });
+            jobs.try_send(Box::new(move || {
+                let clear = check.clear(fit, c, || answer.strong_count() == 0);
+                if let Some(slot) = answer.upgrade() { let _ = slot.set(clear); }
+            })).ok()?;
         }
         run.frames += 1;
         run.time = now;
         run.rgb = print.rgb_ms;
         run.last = fit.pose;
-        if run.frames < required.max(groups) || !run.independent(print.stored) {
-            self.pending_print = Some(run);
-            return None;
-        }
-        // A pair verdict against the part, or one still under way, never clears it.
-        if self.alike == Some(true) || self.alike_check.is_some() {
-            return None;
-        }
-        if self.alike.is_none() || self.needs_turned_check() {
-            let axes = TurnAxes::of(self)?;
-            if self.fits_turned(&sample, target, &fit.pose, &axes, &TURN_LOCAL_DEG, true).alike
-                || (self.alike.is_none() && self.fits_turned(&sample, target, &fit.pose, &axes, &TURN_SIDES_DEG, false).alike)
-            {
-                return None;
+        match run.clear.get() {
+            Some(false) => None,
+            Some(true) if run.frames >= required && run.independent(print.stored) => Some((fit, c)),
+            _ => {
+                self.pending_print = Some(run);
+                None
             }
         }
-        Some((fit, c))
     }
 
     pub(super) fn geometry_motion(&self) -> bool {
@@ -1481,6 +1528,10 @@ impl TurnAxes {
     pub(super) fn of(tracker: &Tracker) -> Option<Self> {
         let surfels = tracker.registration_model.surfels();
         let step = (surfels.len() / 20_000).max(1);
+        Self::from_surface(surfels, step)
+    }
+
+    fn from_surface(surfels: &[Surfel], step: usize) -> Option<Self> {
         let (mut n, mut mean) = (0usize, Vec3::ZERO);
         let mut ncov = [[0f64; 3]; 3];
         for s in surfels.iter().step_by(step) {
@@ -1793,15 +1844,30 @@ impl Tracker {
         angles: &[f32],
         local: bool,
     ) -> TurnedFit {
+        self.search_fits.fetch_add(angles.len() * axes.len, std::sync::atomic::Ordering::Relaxed);
+        self.config.turned_fit(source, target, pose, axes, angles, local)
+    }
+}
+
+impl TrackerConfig {
+    fn turned_fit(
+        &self,
+        source: &[(Vec3, Vec3)],
+        target: &PlaneTarget,
+        pose: &Transform,
+        axes: &TurnAxes,
+        angles: &[f32],
+        local: bool,
+    ) -> TurnedFit {
         let margin = if local { TURN_LOCAL_MARGIN } else { TURN_SHARE_MARGIN };
-        let gates = &self.config.gates_mm;
-        let iterations = self.config.iterations_per_gate;
+        let gates = &self.gates_mm;
+        let iterations = self.iterations_per_gate;
         // Small turns displace a point little, so they are judged at the finest gate itself; only
         // a quarter or half turn needs the wider gate, because the estimated axis and centre put
         // its start a few millimetres off even on a perfectly round part.
         let gate = gates.last().copied().unwrap_or(1.0) * if local { 1.0 } else { TURN_GATE_SCALE };
         let cand_share = point_to_plane::agreement(source, target, pose, gate);
-        let min_share = self.config.relocalize_min_inlier_ratio.max(self.config.min_inlier_ratio);
+        let min_share = self.relocalize_min_inlier_ratio.max(self.min_inlier_ratio);
         let (mut best_apart, mut alike) = (None, false);
         for &deg in angles {
             for &(axis, center) in &axes.axes[..axes.len] {
@@ -1811,7 +1877,6 @@ impl Tracker {
                     translation: rotation * (pose.translation - center) + center,
                     scale: Vec3::ONE,
                 };
-                self.count_search_fit();
                 let fit = point_to_plane::settled(source, target, start, gates, iterations);
                 let apart = fit.pose.rotation.angle_between(pose.rotation).to_degrees();
                 let min_apart = if local { deg.abs() * 0.5 } else { SIDES_APART_DEG };
@@ -1820,7 +1885,7 @@ impl Tracker {
                 }
                 let share = point_to_plane::agreement(source, target, &fit.pose, gate);
                 best_apart = Some(best_apart.map_or(share, |b: f32| b.max(share)));
-                let ok = share >= min_share && fit.rmse_mm <= self.config.max_rmse_mm && share >= cand_share - margin;
+                let ok = share >= min_share && fit.rmse_mm <= self.max_rmse_mm && share >= cand_share - margin;
                 alike |= ok;
             }
         }

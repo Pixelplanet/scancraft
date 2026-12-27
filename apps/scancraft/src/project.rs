@@ -1181,6 +1181,7 @@ fn read_rgb_keyframes(dir: &Path, manifest_rel: &str) -> Result<(Vec<scancraft_c
             sharpness: e.sharpness,
             depth_frame_index: e.depth_frame_index,
             depth_keyframe_id: e.depth_keyframe_id,
+            place: Default::default(),
         });
     }
     out.reverse();
@@ -2957,6 +2958,11 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
         let mut recorder = scancraft_color::ColorRecorder::default();
         recorder.seed_places(pass.stored.rgb_keyframes);
+        let start = std::time::Instant::now();
+        while !recorder.prepare_places(&pass.tracker) {
+            assert!(start.elapsed().as_secs() < 10);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
         let pose = recorder.find_place(&rgb, &cloud, &pass.tracker).expect("saved view").pose;
         assert!(pose.translation.length() < 3.);
         assert!(recorder.keyframes().is_empty(), "old views must not be exported twice");
