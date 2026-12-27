@@ -508,8 +508,11 @@ mod tests {
         }
         let c = Choice { light: LightSource::FullFieldHd, tracking: TrackingMode::Feature, object: ObjectType::General };
         let o = options(Some(&m), c);
-        let cross = find(&o.lights, LightSource::CrossLines).unwrap();
-        assert_eq!(cross.disabled.as_deref(), Some("Cross Lines needs Marker, Global Marker or Color tracking"));
+        // Cross Lines runs with Feature now (on the dot pattern, no stickers); Single Line still
+        // needs the markers.
+        assert!(find(&o.lights, LightSource::CrossLines).unwrap().enabled());
+        let single = find(&o.lights, LightSource::SingleLine).unwrap();
+        assert_eq!(single.disabled.as_deref(), Some("Single Line needs Marker or Global Marker tracking"));
     }
 
     #[test]
@@ -547,9 +550,9 @@ mod tests {
         let r = reconcile_after_change(&m, ch(LightSource::FullFieldHd, TrackingMode::Marker, ObjectType::Reflective), Field::Object);
         assert_eq!(r.choice, ch(LightSource::CrossLines, TrackingMode::Marker, ObjectType::Reflective));
         assert!(r.notice.unwrap().starts_with("Scan mode changed to Cross Lines"));
-        // Feature tracking: both move (laser lines do not run with it).
+        // Feature tracking is kept too: the laser lines run with it on the dot pattern.
         let r = reconcile_after_change(&m, ch(LightSource::FullFieldHd, TrackingMode::Feature, ObjectType::Reflective), Field::Object);
-        assert_eq!(r.choice, ch(LightSource::CrossLines, TrackingMode::Marker, ObjectType::Reflective));
+        assert_eq!(r.choice, ch(LightSource::CrossLines, TrackingMode::Feature, ObjectType::Reflective));
         // Colour tracking is kept when the laser lines run with it.
         let r = reconcile_after_change(&m, ch(LightSource::FullFieldHd, TrackingMode::Color, ObjectType::Reflective), Field::Object);
         assert_eq!(r.choice, ch(LightSource::CrossLines, TrackingMode::Color, ObjectType::Reflective));
@@ -662,17 +665,14 @@ mod tests {
                 let avail = m.light(l.value).is_available();
                 assert_eq!(l.enabled(), avail, "{:?} should match availability", l.value);
             }
-            // In Cross Lines (when available), Feature is dimmed with a fix; Marker/GlobalMarker/Color are enabled.
+            // In Cross Lines (when available), every tracking runs: Marker/GlobalMarker on the
+            // stickers, Color and Feature on the dot pattern.
             if m.light(LightSource::CrossLines).is_available() {
                 let c_laser = ch(LightSource::CrossLines, TrackingMode::Marker, ObjectType::General);
                 let o_laser = options_scan_first(Some(&m), c_laser);
-                let feat = find(&o_laser.tracking, TrackingMode::Feature).unwrap();
-                assert!(!feat.enabled());
-                assert_eq!(feat.disabled.as_deref(), Some("Not with Cross Lines"));
-                assert!(feat.fix.as_deref().is_some_and(|f| f.contains("Full-field HD")), "{:?}", feat.fix);
-                assert!(find(&o_laser.tracking, TrackingMode::Marker).unwrap().enabled());
-                assert!(find(&o_laser.tracking, TrackingMode::GlobalMarker).unwrap().enabled());
-                assert!(find(&o_laser.tracking, TrackingMode::Color).unwrap().enabled());
+                for t in TRACKING {
+                    assert!(find(&o_laser.tracking, t).unwrap().enabled(), "{t:?} with Cross Lines");
+                }
                 // Shiny / metal is enabled with Cross Lines; Face is dimmed with a fix.
                 assert!(find(&o_laser.objects, ObjectType::Reflective).unwrap().enabled());
                 let face = find(&o_laser.objects, ObjectType::Face).unwrap();

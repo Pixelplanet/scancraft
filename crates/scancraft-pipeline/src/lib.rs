@@ -1981,6 +1981,13 @@ pub fn pipeline_with(config: &ScanConfig, min_mm: f32, max_mm: f32, options: &Pi
             let (lo, hi) = if lo + 20.0 <= hi { (lo, hi) } else { VCSEL_RANGE_MM };
             Some(Box::new(dots::DotsPose::new(lo, hi, true)))
         }
+        // Cross Lines + Feature: the same lines + dots stream, tracked on the geometry of the
+        // dots alone (no colour camera, no stickers); the model is fused from the lines.
+        TrackingMode::Feature if config.light == LightSource::CrossLines => {
+            let (lo, hi) = (min_mm.max(VCSEL_RANGE_MM.0), max_mm.min(VCSEL_RANGE_MM.1));
+            let (lo, hi) = if lo + 20.0 <= hi { (lo, hi) } else { VCSEL_RANGE_MM };
+            Some(Box::new(dots::DotsPose::new(lo, hi, false)))
+        }
         TrackingMode::Feature => None,
         // Marker tracking; Global Marker runs the step `options.global_markers` names.
         TrackingMode::Marker => Some(Box::new(turntable_split(seeded(scancraft_markers::MarkerTracker::new(marker_config(config.light, config.object, marker_line_pieces_effective(config, options.marker_line_pieces))), &options.marker_seed), config))),
@@ -2296,13 +2303,45 @@ mod tests {
 
         let unsupported = ScanConfig { light: LightSource::ParallelLines, ..ScanConfig::default() };
         assert!(pipeline_for(&unsupported, 150.0, 400.0).is_err());
-        // Laser lines have a depth source; their tracking (markers) comes from another module.
+        // Laser lines have a depth source; their tracking comes from another module (markers,
+        // or the dot pattern for Color / Feature).
         let laser = ScanConfig { light: LightSource::CrossLines, ..ScanConfig::default() };
         assert_eq!(pipeline_for(&laser, 150.0, 400.0).unwrap().depth.name(), "laser lines");
         for tracking in [TrackingMode::Marker, TrackingMode::GlobalMarker] {
             let marker = ScanConfig { tracking, ..ScanConfig::default() };
             assert_eq!(pipeline_for(&marker, 150.0, 400.0).unwrap().pose.unwrap().name(), "markers");
         }
+    }
+
+    /// Cross Lines + Feature: the lines + dots stream, the pose from the geometry of the dots
+    /// alone (`DotsPose` without colour), the model fused from the lines. Everything that asks
+    /// "placed by markers / by colour" must answer no for it.
+    #[test]
+    fn cross_lines_feature_tracks_on_the_dot_geometry() {
+        let config = ScanConfig { light: LightSource::CrossLines, tracking: TrackingMode::Feature, ..ScanConfig::default() };
+        let p = pipeline_for(&config, 150.0, 450.0).expect("Cross Lines + Feature has a pipeline");
+        assert_eq!(p.depth.name(), "laser lines", "the model is fused from the lines");
+        assert!(p.depth.pose_led(), "a frame without a pose is lost, not aligned on the lines");
+        let pose = p.pose.as_ref().expect("the dots place the frames");
+        assert_eq!(pose.name(), "dot pattern");
+        assert!(pose.pose_required(), "no dot pose: the frame adds nothing");
+        assert!(!pose.is_colour(), "Feature on the dots is not colour tracking");
+        assert!(pose.marker_tracker().is_none(), "no markers place it");
+        assert!(p.color.is_none(), "no colour pictures are recorded unless asked");
+        // The same stream with Color tracking: colour features on the dots, pictures recorded.
+        let color = ScanConfig { tracking: TrackingMode::Color, ..config.clone() };
+        let pc = pipeline_for(&color, 150.0, 450.0).expect("Cross Lines + Color has a pipeline");
+        assert!(pc.pose.as_ref().is_some_and(|p| p.is_colour()));
+        assert!(pc.color.is_some());
+        // Colour texture on request records pictures with Feature too.
+        let textured = ScanConfig { color_texture: true, ..config.clone() };
+        assert!(pipeline_for(&textured, 150.0, 450.0).unwrap().color.is_some());
+        // The live AI mask cannot cut this mode (no depth image to cut): the app is told so.
+        assert!(!live_mask_can_cut(&config));
+        assert!(!can_follow_object(&config));
+        // Single Line has no dot pattern: Feature stays without a pipeline pose there.
+        let single = ScanConfig { light: LightSource::SingleLine, tracking: TrackingMode::Feature, ..ScanConfig::default() };
+        assert!(pipeline_for(&single, 150.0, 450.0).unwrap().pose.is_none());
     }
 
     #[test]

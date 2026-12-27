@@ -15360,7 +15360,7 @@ pub(crate) mod tests {
         for light in [LightSource::CrossLines, LightSource::SingleLine] {
             caps.camera_control.push((light, CameraControl::Preset { why: why.into() }));
             for tracking in TrackingMode::ALL {
-                let dots = light == LightSource::CrossLines && tracking == TrackingMode::Color;
+                let dots = light == LightSource::CrossLines && matches!(tracking, TrackingMode::Color | TrackingMode::Feature);
                 let when = if dots { CameraControl::NextStart } else { control.clone() };
                 if when == CameraControl::Live {
                     caps.laser_exposure_auto.push((light, tracking));

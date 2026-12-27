@@ -527,7 +527,11 @@ impl TurntableFilter {
         self.pass_region_known = true;
     }
 
-    pub(crate) fn require_visible_support(mut self) -> Self {
+    /// Feature / Color tracking: the region must keep visible support (the static surround) in
+    /// view, so the filter does not follow the object off the table. Public so a test can build
+    /// the same filter around a stand-in depth source as [`crate::pipeline_with`] builds around
+    /// the real one.
+    pub fn require_visible_support(mut self) -> Self {
         self.require_support = true;
         self
     }
