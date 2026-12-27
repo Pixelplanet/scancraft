@@ -359,18 +359,22 @@ fn select_disparities(ctx: &Ctx, sum: &[u16], params: &SgmParams) -> DisparityIm
                 continue;
             }
             let s = &srow[x * d..(x + 1) * d];
-            let mut best = lo;
-            for k in lo..hi {
-                if s[k] < s[best] {
-                    best = k;
-                }
-                let xr = (x as i64 - dmin - k as i64) as usize;
-                if s[k] < right_cost[xr] {
-                    right_cost[xr] = s[k];
-                    right_disp[xr] = k;
-                }
+            // Keep the first minimum on both sides. A run of disparities
+            // maps to a contiguous reversed run on the right, with no
+            // dependencies between updates for this left pixel.
+            let end = (x as i64 - dmin - lo as i64 + 1) as usize;
+            let start = end - (hi - lo);
+            let costs = &mut right_cost[start..end];
+            let winners = &mut right_disp[start..end];
+            for (j, &v) in s[lo..hi].iter().rev().enumerate() {
+                winners[j] = if v < costs[j] { hi - 1 - j } else { winners[j] };
+                costs[j] = costs[j].min(v);
             }
-            let second = (lo..hi).filter(|&k| k + 1 < best || k > best + 1).map(|k| s[k]).min();
+            let min = s[lo..hi].iter().copied().min().unwrap();
+            let best = lo + s[lo..hi].iter().position(|&v| v == min).unwrap();
+            let left = s[lo..best.saturating_sub(1).max(lo)].iter().copied().min();
+            let right = s[(best + 2).min(hi)..hi].iter().copied().min();
+            let second = left.into_iter().chain(right).min();
             if let Some(second) = second {
                 // `>=` so that ties (e.g. no texture: all costs equal) are rejected.
                 if params.uniqueness < 1.0 && s[best] as f32 >= params.uniqueness * second as f32 {
@@ -409,6 +413,44 @@ fn select_disparities(ctx: &Ctx, sum: &[u16], params: &SgmParams) -> DisparityIm
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn clipped_and_tied_winners_match_a_search_from_each_side() {
+        let w = 67;
+        for (dmin, d) in [(-50, 80), (-3, 5), (0, 1), (10, 48)] {
+            let ctx = Ctx { cost: &[], w, h: 1, d, dmin, p1: 0, p2: 0 };
+            // Deliberate ties, including right pixels claimed by several left pixels.
+            let sum: Vec<_> = (0..w * d).map(|i| ((i * 13 + i / 3 + i / 97) % 17) as u16).collect();
+            for uniqueness in [0.95, 1.0] {
+                let params = SgmParams { uniqueness, ..Default::default() };
+                let out = select_disparities(&ctx, &sum, &params);
+                for x in 0..w {
+                    let s = &sum[x * d..(x + 1) * d];
+                    let right = |k: usize| (x as i32 - dmin - k as i32) as usize;
+                    let ks = (0..d).filter(|&k| right(k) < w);
+                    let best = ks.clone().min_by_key(|&k| s[k]);
+                    let expected = best.and_then(|k| {
+                        if uniqueness < 1. && ks.filter(|&j| j.abs_diff(k) > 1).any(|j| s[k] as f32 >= uniqueness * s[j] as f32) {
+                            return None;
+                        }
+                        let left = |j: usize| (right(k) as i32 + dmin + j as i32) as usize;
+                        let other = (0..d).filter(|&j| left(j) < w).min_by_key(|&j| sum[left(j) * d + j]).unwrap();
+                        if k.abs_diff(other) > 1 { return None; }
+                        let mut v = (dmin + k as i32) as f32;
+                        if k > 0 && k + 1 < d {
+                            let (a, b, c) = (s[k - 1] as f32, s[k] as f32, s[k + 1] as f32);
+                            let denom = a - 2. * b + c;
+                            if denom > 0. {
+                                v += (0.5 * (a - c) / denom).clamp(-0.5, 0.5);
+                            }
+                        }
+                        Some(v)
+                    });
+                    assert_eq!(out.data[x].to_bits(), expected.unwrap_or(f32::NAN).to_bits());
+                }
+            }
+        }
+    }
 
     /// Deterministic speckle-like texture.
     pub(crate) fn texture(w: usize, h: usize, seed: u32) -> Vec<u8> {
