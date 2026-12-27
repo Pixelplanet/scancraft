@@ -23,6 +23,8 @@ pub enum Part {
     Markers,
     /// The depth views of its frames (what a rebuild uses to remove points seen through).
     Views,
+    /// What Continue Pass finds the scanner's place on (`places.bin`).
+    Places,
     /// The stored marker map it was tracked against.
     MarkerMap,
     /// The capture record (settings, events, tracking log).
@@ -38,6 +40,7 @@ impl Part {
             Part::Colour => "colour pictures",
             Part::Markers => "the markers",
             Part::Views => "the depth views",
+            Part::Places => "the stored places",
             Part::MarkerMap => "the marker map",
             Part::Capture => "the capture record",
             Part::CaptureFiles => "the calibration or live mask",
@@ -165,7 +168,7 @@ impl ScanCraftApp {
                 Part::MarkerMap => p.meta.marker_map.is_some(),
                 Part::Capture => p.meta.capture.is_some(),
                 // (Their list is kept, and nothing makes new ones for a pass without them.)
-                Part::Colour | Part::Views | Part::CaptureFiles => false,
+                Part::Colour | Part::Views | Part::Places | Part::CaptureFiles => false,
             };
             let done: Vec<Part> = p.meta.unread.iter().map(|u| u.part).filter(|part| new(*part)).collect();
             if !done.is_empty() {

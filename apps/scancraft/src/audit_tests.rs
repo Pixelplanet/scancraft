@@ -205,7 +205,7 @@ fn stored_keyframes(z: f32) -> Vec<scancraft_slam::KeyframeData> {
 }
 
 /// Picture `k` of version `v`: its content and its place both say which version.
-fn picture(v: u32, k: u64) -> scancraft_color::RgbKeyframe {
+pub(crate) fn picture(v: u32, k: u64) -> scancraft_color::RgbKeyframe {
     let camera = Arc::new(scancraft_core::ColorCamera {
         width: 8,
         height: 8,
@@ -261,13 +261,13 @@ fn rich_project(v: u32) -> project::StoredProject {
                 frames: 10 + v as u64,
                 visible: true,
                 meta: captured,
+                places: if full { stored_keyframes(v as f32).into_iter().map(|frame| scancraft_slam::PlaceFrame { stored: frame.id, frame, picture: [].into() }).collect() } else { Vec::new() },
                 keyframes: stored_keyframes(v as f32),
                 surface: None,
                 edit: None,
                 rgb_keyframes: if full { (0..v as u64 + 1).map(|k| picture(v, k)).collect() } else { Vec::new() },
                 mask: full.then(|| Arc::new(isolation::ObjectMask::everything(v as u64, 100))),
                 markers: if full { vec![marker(1.0), marker(2.0)] } else { Vec::new() },
-                places: Vec::new(),
             },
             project::StoredPass {
                 id: 2,
@@ -425,7 +425,8 @@ fn contents(app: &ScanCraftApp) -> String {
             let edit = p.edit.as_ref().map(|e| e.points.len());
             let map = p.meta.marker_map.as_ref().map(|m| m.name.clone());
             let version = p.meta.capture.as_ref().map(|c| c.lock().unwrap().record.settings["version"].clone());
-            format!("{} {}: {} points, cleaned {edit:?}, {} pictures, {} markers, {map:?}, {version:?}", p.id, p.name, p.layer.cloud.points.len(), p.rgb_keyframes.len(), p.markers.len())
+            let places = p.tracker.lock().unwrap().place_frames().len();
+            format!("{} {}: {} points, cleaned {edit:?}, {} pictures, {} markers, {map:?}, {version:?}, {places} places", p.id, p.name, p.layer.cloud.points.len(), p.rgb_keyframes.len(), p.markers.len())
         })
         .collect();
     let (merged, mesh) = (app.merged.as_ref().map(|m| m.layer.cloud.points.len()), app.mesh.as_ref().map(|m| m.mesh.triangles.len()));
@@ -461,6 +462,7 @@ fn a_file_that_cannot_be_read_costs_only_its_part_and_a_save_keeps_it() {
         ("pass-1/markers.json", "the markers of Captured 1", 2),
         ("pass-1/marker_map.json", "the marker map of Captured 1", 2),
         ("pass-1/views.bin", "the depth views of Captured 1", 2),
+        ("pass-1/places.bin", "the stored places of Captured 1", 2),
         ("pass-1/capture.json", "the capture record of Captured 1", 2),
         ("pass-1/rgb/keyframes.json", "colour pictures of Captured 1", 2),
         (picture.as_str(), "colour pictures of Captured 1", 2),
@@ -479,7 +481,7 @@ fn a_file_that_cannot_be_read_costs_only_its_part_and_a_save_keeps_it() {
             let mut app = opened(&folder);
             assert_eq!(app.passes.len(), passes, "{rel}: {}", app.status);
             // The project file does not name these: without the file the pass has none.
-            let silent = ["markers.json", "marker_map.json", "capture.json", "views.bin"].iter().any(|n| rel.ends_with(n)) && damaged.is_none();
+            let silent = ["markers.json", "marker_map.json", "capture.json", "views.bin", "places.bin"].iter().any(|n| rel.ends_with(n)) && damaged.is_none();
             assert_eq!(app.status.contains("Could not read") && app.status.contains(named), !silent, "{rel}: {}", app.status);
             if rel == "pass-2/cleaned.ply" {
                 // It would not fit the scaled points when it comes back.
@@ -1430,11 +1432,13 @@ fn a_pass_with_an_unreadable_record_is_not_continued_over_it() {
         let mut app = opened(&folder);
         assert!(app.status.contains("Could not read"), "{}", app.status);
         let why = app.continue_refusal(1).unwrap_or_default();
+        // Track Again makes the places anew: it needs none of the old ones.
+        assert_eq!(app.passes[0].track_again_unread().is_none(), rel.ends_with("places.bin"), "{rel}");
         release(&mut app);
         std::fs::remove_dir_all(&folder).unwrap();
         why
     };
-    for rel in ["pass-1/capture.json", "pass-1/rgb/keyframes.json", "pass-1/markers.json", "pass-1/marker_map.json", "pass-1/views.bin"] {
+    for rel in ["pass-1/capture.json", "pass-1/rgb/keyframes.json", "pass-1/markers.json", "pass-1/marker_map.json", "pass-1/views.bin", "pass-1/places.bin"] {
         let why = refused(rel);
         assert!(why.contains("ould not be read"), "Continue would replace {rel}: {why:?}");
     }

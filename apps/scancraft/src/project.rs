@@ -987,33 +987,26 @@ fn to_place_ref(p: &PlaceFrame) -> files::PlaceFrameRef<'_> {
     }
 }
 
-/// The place frames of a saved pass with these keyframes. None if the file is not there, cannot be read
-/// or was written for other poses (an older version changed the pass): the pass then has to do without,
-/// which is only that it cannot be continued.
-fn read_places(dir: &Path, id: u32, keyframes: &[KeyframeData]) -> Vec<PlaceFrame> {
+/// The place frames of a saved pass with these keyframes. None if the file is not there or was written
+/// for other poses (an older version changed the pass): the pass then has to do without, which is only
+/// that it cannot be continued.
+fn read_places(dir: &Path, id: u32, keyframes: &[KeyframeData]) -> Result<Vec<PlaceFrame>, String> {
     let path = dir.join(files::places_path(id));
     if !path.is_file() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
-    match files::read_places(&path) {
-        Ok((key, _)) if key != poses_key(keyframes) => {
-            log::warn!("{} belongs to other frames than the pass has: not used", path.display());
-            Vec::new()
-        }
-        Ok((_, records)) => records
-            .into_iter()
-            .map(|r| {
-                let mut frame = [from_record(r.frame)];
-                apply_views(&mut frame, vec![r.view]);
-                let [frame] = frame;
-                PlaceFrame { stored: r.stored, frame, picture: r.picture.into_iter().map(|(pixel, point, descriptor)| PictureFeature { pixel, point: point.into(), descriptor }).collect() }
-            })
-            .collect(),
-        Err(e) => {
-            log::warn!("{} not read: {e}", path.display());
-            Vec::new()
-        }
+    let (key, records) = files::read_places(&path).map_err(|e| e.to_string())?;
+    if key != poses_key(keyframes) {
+        log::warn!("{} belongs to other frames than the pass has: not used", path.display());
+        return Ok(Vec::new());
     }
+    let place = |r: files::PlaceFrameRecord| {
+        let mut frame = [from_record(r.frame)];
+        apply_views(&mut frame, vec![r.view]);
+        let [frame] = frame;
+        PlaceFrame { stored: r.stored, frame, picture: r.picture.into_iter().map(|(pixel, point, descriptor)| PictureFeature { pixel, point: point.into(), descriptor }).collect() }
+    };
+    Ok(records.into_iter().map(place).collect())
 }
 
 fn alignment_record(a: AlignState) -> AlignmentRecord {
@@ -1568,7 +1561,9 @@ fn write_project(
             writer.finish().map_err(|e| e.to_string())?;
         }
         let places_file = dir.join(files::places_path(p.id));
-        if places.is_empty() {
+        if places.is_empty() && missing(Part::Places) {
+            // Left as it is, like the views above.
+        } else if places.is_empty() {
             fsutil::remove_after(&places_file);
         } else {
             let records: Vec<files::PlaceFrameRef> = places.iter().map(to_place_ref).collect();
@@ -1779,6 +1774,10 @@ pub fn load_readable(path: &Path) -> Result<(StoredProject, Unread), String> {
             apply_views(&mut kf, views);
             kf
         };
+        let places = read_places(dir, record.id, &keyframes).unwrap_or_else(|e| {
+            parts.push(unread.part(&record.name, Part::Places, vec![files::places_path(record.id)], &e));
+            Vec::new()
+        });
         let whole_basis_now = whole_pass_basis(record.frames, keyframes.iter().filter(|k| !k.discarded).count(), surface.as_ref().map_or(0, |s| s.points.len()));
         passes.push(StoredPass {
             id: record.id,
@@ -1820,7 +1819,7 @@ pub fn load_readable(path: &Path) -> Result<(StoredProject, Unread), String> {
                 unread: parts,
                 kept_config,
             },
-            places: read_places(dir, record.id, &keyframes),
+            places,
             keyframes,
             surface,
             edit,

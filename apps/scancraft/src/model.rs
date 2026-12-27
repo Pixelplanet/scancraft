@@ -431,9 +431,10 @@ impl ScanPass {
     }
 
     /// Why the pass cannot be tracked again: that makes all of it anew, so a part that could not
-    /// be read would be missing in the run, or be put back over the new result by a save.
+    /// be read would be missing in the run, or be put back over the new result by a save. (The stored
+    /// places belong to the old result only: the new one takes none of them over.)
     pub fn track_again_unread(&self) -> Option<String> {
-        self.meta.unread.first().map(|u| {
+        self.meta.unread.iter().find(|u| u.part != crate::app::unread::Part::Places).map(|u| {
             let what = if u.entries.is_empty() { u.part.title() } else { "Some colour pictures".into() };
             format!("{what} could not be read: open the project again before tracking this pass again")
         })

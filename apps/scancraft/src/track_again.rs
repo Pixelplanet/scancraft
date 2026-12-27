@@ -948,6 +948,8 @@ impl TrackResult {
             object_set: false,
             // A run from the recording supersedes what Check Pass did to the frames.
             pass_checked: None,
+            // (Those of the old poses.)
+            unread: old.unread.iter().filter(|u| u.part != crate::app::unread::Part::Places).cloned().collect(),
             // (Values a later version wrote: not in place of those of this run.)
             kept_config: old
                 .kept_config
