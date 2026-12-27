@@ -193,6 +193,12 @@ pub fn section<R>(ui: &mut Ui, id: impl egui::AsIdSalt, title: &str, default_ope
     open.then(|| ui.push_id(id, |ui| add(ui)).inner)
 }
 
+/// The closed "Details" fold, the same in every card and dialog: figures, engine names and raw
+/// error texts that only help when something is wrong. What the user needs stays outside it.
+pub fn details<R>(ui: &mut Ui, id: impl egui::AsIdSalt, add: impl FnOnce(&mut Ui) -> R) -> Option<R> {
+    section(ui, id, "Details", false, add)
+}
+
 /// Equal-width segments in one control (`segmented`); `enabled` may be shorter than `options`
 /// (missing entries are enabled). `reasons` give disabled segments their tooltip.
 pub fn segmented(ui: &mut Ui, selected: &mut usize, options: &[&str], enabled: &[bool], reasons: &[Option<&str>]) -> bool {
@@ -731,6 +737,28 @@ mod tests {
             out = Some((row, add(ui)));
         });
         out.unwrap()
+    }
+
+    #[test]
+    fn details_start_closed_and_open_with_a_click() {
+        let ctx = egui::Context::default();
+        fonts::install(&ctx);
+        let mut title = None;
+        let mut frame = |events: Vec<egui::Event>| {
+            let input = egui::RawInput { events, ..Default::default() };
+            let mut shown = false;
+            let _ = crate::test_frame::run_ui(&ctx, input, |ui| {
+                title.get_or_insert(ui.cursor().min + vec2(30.0, 14.0));
+                shown = details(ui, "engine", |ui| note(ui, "IoU 0.97")).is_some();
+            });
+            (shown, title.unwrap())
+        };
+        let (shown, at) = frame(Vec::new());
+        assert!(!shown, "figures are out of sight until asked for");
+        let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        frame(vec![egui::Event::PointerMoved(at), button(true)]);
+        frame(vec![button(false)]);
+        assert!(frame(Vec::new()).0, "a click on the title opens them");
     }
 
     #[test]
