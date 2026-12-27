@@ -1966,7 +1966,15 @@ per picture (`crates/scancraft-hybrid/src/movement.rs`, `docs/reports/2026-12-27
 passes: 390 lost pictures -> 164, about 12 % more points. New passes record the rule; older ones replay as they ran, and
 Track Again uses it.
 
-Open: the colour picture's own time against the fringes.
+Measured since (`docs/reports/2026-12-27-hybrid-instant.md`, by GPT Astra, no code): the colour picture is taken 1 to 5 ms before the
+fringes, not 30, so colour lies where it belongs. The four fringe pictures span 20 ms; movement leaves a ripple of about 0.07 mm at
+50 mm/s and 0.17 mm at 170 mm/s in one picture, below its noise (0.28 to 0.36 mm). Correcting either changed the scatter of the
+four finished handheld clouds by less than 1 % on average, so both were dropped. Neither is the reason for rough clouds.
+
+**Open, found on the way: turntable passes stand on a knife's edge.** The same slow recordings, with depth changes far below the
+noise: one pass (Feature, nothing lost) came out up to 11 degrees elsewhere, another (Color) lost 183 instead of 34 pictures.
+As recorded, the four Color passes lie 1.7 to 5.6 degrees rms from a steady turn and one of three Feature passes 3.4 (a check
+only, never a pose).
 
 ### 4.25 Continue Pass cannot locate a dot-tracked Cross Lines pass (review F3, 2026-12-27) — open, root-caused
 
