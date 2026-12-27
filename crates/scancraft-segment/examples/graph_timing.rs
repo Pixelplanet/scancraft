@@ -3,7 +3,8 @@
 //! `graph_timing <variant> <graph> [prof|no] [pause ms] [outputs]`, for example
 //! `graph_timing sam21-tiny-512-mem2-fp16 vision_encoder no 0 feats0,feats1,feats2,pos2`.
 //! `prof` writes ONNX Runtime's profile (which nodes run where) to the temp folder; `pause` waits between the runs, as
-//! a live scan does; `outputs` fetches only these.
+//! a live scan does; `outputs` fetches only these. With the environment variable `FIXED` set, the decoder is compiled for
+//! exactly one point, as the live chain does.
 use ort::{
     ep,
     session::{Session, builder::GraphOptimizationLevel},
