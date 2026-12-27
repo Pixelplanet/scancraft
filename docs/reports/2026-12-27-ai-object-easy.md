@@ -57,6 +57,25 @@ large picture); the changes in the large files are calls into these two.
 - `ai_pack.rs` now refuses every download, installation and removal in a test build: a test that presses these buttons
   can no longer reach the models installed on the PC it runs on.
 
+## Review fixes
+
+An independent review of the branch had seven findings. All seven were real and are fixed; each fix has a test that
+fails without it.
+
+| Finding | Now |
+| --- | --- |
+| **Save during a run of AI Object was thrown away without a word** (Save was no longer grey, the save found the job slot taken, and the project counted as "saving" from then on) | Save is grey while the run goes on, as during any other job, and a save asked for another way says "Not saved: another operation is running". Other tools still stop the run |
+| "Not the Object" stayed switched on when new models made the app forget the object: every click in the large picture was ignored | Whatever forgets the object also sets the switch back to Object |
+| On a lost object the tooltip of Choose Again said that nothing is captured until the next click | The behaviour stays as decided (a lost object is looked for until the next click); the tooltip says so |
+| Choose Again did nothing on a lost object while the large picture was open | The picture does not offer it then, and the card's button is grey with the reason |
+| After an install started from Scan the warning about missing faster models was replaced by "AI models installed" | The warning is said, also when an installed folder did not hold them, and the card on Scan keeps saying it |
+| "Same object as the last pass" stayed after that pass was deleted | Only while the pass is in the project; Undo brings both back |
+| Without the models and in a setup that cannot use them, the card said "captured whole" and "nothing is captured" at once | What happens to the pass comes first: "captured whole", and that the models are not installed |
+
+Whole app suite after these fixes: 1120 passed, 2 failed, 41 ignored (Windows, 12 threads, 904 s). The two are Check
+Pass tests (`continued_pass_pictures_move_with_their_own_sessions_frames`, `colour_pictures_move_with_their_frames`),
+code this branch does not touch; run alone (2 threads) both passed three times out of three.
+
 ## Open
 
 - **Never used in the app window.** The still pictures above show neither movement nor how clicking and dragging in the

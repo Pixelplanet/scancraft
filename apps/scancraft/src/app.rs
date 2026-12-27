@@ -4497,8 +4497,9 @@ impl ScanCraftApp {
 
     /// Why a tool cannot run now, or `None` when it can.
     pub fn tool_blocked(&self, tool: Tool) -> Option<&'static str> {
-        // Another tool may open during AI Object's run: it stops it first (`open_tool`).
-        if self.busy.is_some() && (tool == Tool::AiSegment || !self.ai_job_running()) {
+        // Another tool may open during AI Object's run: it stops it first (`open_tool`). Not a save,
+        // which starts its job at once and would be lost.
+        if self.busy.is_some() && (tool == Tool::AiSegment || tool.is_file() || !self.ai_job_running()) {
             return Some("Another operation is running");
         }
         // The old project can be saved and exported while a new result waits, not changed.
@@ -5159,6 +5160,7 @@ impl ScanCraftApp {
     fn drop_live_lock_for_engine_change(&mut self) {
         if self.live_ai.is_enabled() {
             self.live_ai.reset();
+            self.ai_object.scan.click_excludes = false;
         }
     }
 
@@ -5440,6 +5442,7 @@ impl ScanCraftApp {
     /// Forgets the locked object (Reset mask): nothing is recorded until the next click.
     pub fn reset_live_ai_mask(&mut self) {
         self.live_ai.reset();
+        self.ai_object.scan.click_excludes = false;
         self.live_ai_status = None;
         self.ai_mask_texture = None;
         self.live_color_frame_index = None;
@@ -5931,7 +5934,7 @@ impl ScanCraftApp {
                 JobResult::AiPackUpdated { status, message, ok } => {
                     self.ai_status = status;
                     let for_installer = std::mem::take(&mut self.ai_startup_download);
-                    if !self.go_on_with_ai_models(for_installer) {
+                    if !self.go_on_with_ai_models(for_installer, ok, &message) {
                         self.say(if ok { Tone::Success } else { Tone::Warning }, message);
                     }
                 }

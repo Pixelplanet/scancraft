@@ -1468,3 +1468,9 @@ driver 71 + revopoint 213, app 1013 passed, Windows cross-check exit 0. No Windo
   install, tests can no longer touch installed models. Simulator and stand-ins only, layout looked at off screen; real
   models, scanner and window not tried. Suite 1113 passed, 3 unstable Check Pass tests failed (they pass alone). Report
   `2026-12-27-ai-object-easy.md`, open-issues 4.22.
+- 2026-12-27 (branch `agent/ai-easy`, review fixes) — Seven review findings, all real, each fixed with a test seen
+  failing without it: Save is grey while AI Object looks for the object (`tool_blocked`; the save was thrown away and
+  `saving` stayed set); "Not the Object" ends with the object; the tooltip of Choose Again tells the truth for a lost
+  object, and the button is not offered where it does nothing; missing faster models are still said after an install
+  from Scan and in the card; "Same object as the last pass" needs that pass; "captured whole" comes before "models not
+  installed". Suite 1120 passed, 2 unstable Check Pass tests failed (they pass alone). Nothing tried in the window.

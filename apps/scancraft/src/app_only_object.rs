@@ -16,7 +16,8 @@ use scancraft_io::capture::{CaptureSegment, LiveAiHeldReasons};
 #[derive(Default)]
 pub struct OnlyObject {
     picture: Picture,
-    /// In the large picture a plain click means "not the object".
+    /// In the large picture a plain click means "not the object". Only while an object is chosen:
+    /// whatever forgets the object takes it back.
     pub click_excludes: bool,
     /// Chosen in the Scan Setup dialog: the live preview starts when the dialog closes.
     preview_after_setup: bool,
@@ -131,9 +132,10 @@ impl ScanCraftApp {
         self.ai_object.scan.forget_after.is_none() && self.live_ai.holds_lock()
     }
 
-    /// Whether the object was chosen for an earlier pass of this project.
+    /// Whether the object was chosen for the last captured pass, and that pass is still there.
     pub fn same_object_as_last_pass(&self) -> bool {
-        self.ai_object.scan.same_object && self.object_chosen()
+        let scan = &self.ai_object.scan;
+        scan.same_object && self.object_chosen() && scan.last.as_ref().is_some_and(|l| self.passes.iter().any(|p| p.id == l.pass))
     }
 
     // --------------------------------------------------------------- Everything / Only the Object
@@ -422,6 +424,15 @@ impl ScanCraftApp {
         }
     }
 
+    /// What Choose Again does, for its tooltip.
+    pub fn choose_again_tip(&self) -> &'static str {
+        if self.object_state() == ObjectState::Lost {
+            "Open the colour picture and click the object again, or another one. Until you click, the lost object is captured again if it comes back."
+        } else {
+            "Open the colour picture and click another object. Nothing is captured until then."
+        }
+    }
+
     /// The button beside the viewport's alert while a capture waits for the object.
     pub fn object_alert_action(&self) -> Option<&'static str> {
         if self.capture != Capture::Running || self.object_picture_open() || self.live_ai_message().is_none() {
@@ -440,19 +451,23 @@ impl ScanCraftApp {
         if !self.settings.live_ai_segment {
             return ObjectState::Off;
         }
+        let connected = self.connection.is_some();
+        let phase = self.live_ai.hud().phase;
+        let capturing = matches!(self.capture, Capture::Running | Capture::Paused);
+        // Before the missing models: a pass that cannot be cut is captured whole without them too.
+        if connected {
+            if let (true, LivePhase::PassOff(why)) = (capturing, &phase) {
+                return ObjectState::Whole(why.clone());
+            }
+            if let Some(why) = self.live_mask_off_reason() {
+                return ObjectState::Whole(why);
+            }
+        }
         if !self.ai_status.ready {
             return ObjectState::NoModels;
         }
-        if self.connection.is_none() {
+        if !connected {
             return ObjectState::NoScanner;
-        }
-        let phase = self.live_ai.hud().phase;
-        let capturing = matches!(self.capture, Capture::Running | Capture::Paused);
-        if let (true, LivePhase::PassOff(why)) = (capturing, &phase) {
-            return ObjectState::Whole(why.clone());
-        }
-        if let Some(why) = self.live_mask_off_reason() {
-            return ObjectState::Whole(why);
         }
         let chosen = self.object_chosen();
         // The last word of a stream that has ended says nothing about now.
@@ -637,8 +652,9 @@ impl ScanCraftApp {
     }
 
     /// The models were installed: goes on with what the user wanted, if they are still there. The
-    /// download the installer asked for wants nothing. Whether it said something of its own.
-    pub(crate) fn go_on_with_ai_models(&mut self, for_installer: bool) -> bool {
+    /// download the installer asked for wants nothing. `ok` and `message` are the job's result: a
+    /// warning in it is still said. Whether it said something of its own.
+    pub(crate) fn go_on_with_ai_models(&mut self, for_installer: bool, ok: bool, message: &str) -> bool {
         if !self.ai_status.ready {
             return false;
         }
@@ -648,7 +664,14 @@ impl ScanCraftApp {
                 self.close_ai_models();
                 self.ai_mask_open = true;
                 self.choose_only_object(true);
-                self.say(Tone::Success, "AI models installed · click the object in the picture");
+                // The large picture asks for the click itself.
+                if !ok || self.ai_status.live_models_error.is_some() {
+                    self.say(Tone::Warning, message);
+                } else if !self.ai_status.live_models_ready {
+                    self.say(Tone::Warning, format!("AI models installed · click the object in the picture · {FASTER_MODELS_MISSING}"));
+                } else {
+                    self.say(Tone::Success, "AI models installed · click the object in the picture");
+                }
                 true
             }
             // The tool opens by itself (`step_ai_object`): only the dialog is in its way.
@@ -660,6 +683,9 @@ impl ScanCraftApp {
         }
     }
 }
+
+/// Said wherever only the object is to be captured without the small models.
+pub const FASTER_MODELS_MISSING: &str = "The faster models are missing: a scan of only the object would lag";
 
 const CAPTURE_STOPPED: &str = "Capture stopped · ";
 const NOTHING_CAPTURED: &str = "nothing captured";

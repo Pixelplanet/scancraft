@@ -12,7 +12,7 @@ use crate::ai_pack::{
 };
 use crate::ai_object::NOTHING_THERE;
 use crate::ai_segment::{AiPicking, AiState, ImagePick, RunEnd};
-use crate::app::only_object::{ObjectState, Wanted};
+use crate::app::only_object::{FASTER_MODELS_MISSING, ObjectState, Wanted};
 use crate::app::{Capture, ScanCraftApp};
 use crate::file_picker::PickPurpose;
 use crate::model::thousands;
@@ -92,7 +92,7 @@ pub fn ai_pack_modal(app: &mut ScanCraftApp, ctx: &egui::Context) {
                         kit::status_line(ui, &msg, if status.ready { t.agent_ok } else { t.warning });
                     });
                     if status.ready && !status.live_models_ready {
-                        kit::status_line(ui, "The faster models are missing: a scan of only the object would lag", t.warning);
+                        kit::status_line(ui, FASTER_MODELS_MISSING, t.warning);
                     }
                     if job_error.is_some() {
                         kit::status_line(ui, "The last download or installation failed: the reason is under Details", t.error);
@@ -549,6 +549,8 @@ pub fn scan_live_ai_controls(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
     }
     if app.live_ai_on_processor() {
         kit::status_line(ui, NO_GRAPHICS_CARD_SCAN, t.warning);
+    } else if !matches!(state, ObjectState::Off | ObjectState::Whole(_)) && !app.ai_status.live_models_ready {
+        kit::status_line(ui, FASTER_MODELS_MISSING, t.warning);
     }
     ui.add_space(t.space_4);
     models_button(app, ui);
@@ -614,8 +616,15 @@ fn object_state_rows(app: &mut ScanCraftApp, ui: &mut egui::Ui, state: &ObjectSt
     if app.capture != Capture::Idle && held > 0 {
         kit::row(ui, "Left out", |ui| kit::value_text(ui, &format!("{} frame{}", thousands(held as usize), if held == 1 { "" } else { "s" }), true)).on_hover_text("Frames of this capture without the object");
     }
-    if again && kit::wide_button(ui, "Choose Again", Button::Normal, true).on_hover_text("Open the colour picture and click another object. Nothing is captured until then.").clicked() {
-        app.choose_object_again();
+    if again {
+        // A lost object is not forgotten before the next click: with the picture open the button
+        // would do nothing.
+        let open = *state == ObjectState::Lost && app.object_picture_open();
+        let r = kit::wide_button(ui, "Choose Again", Button::Normal, !open);
+        let r = if open { grey_because(r, "Click it in the picture beside this card") } else { r.on_hover_text(app.choose_again_tip()) };
+        if r.clicked() {
+            app.choose_object_again();
+        }
     }
     if !matches!(state, ObjectState::Whole(_)) {
         if app.live_mask_follows_object() {

@@ -213,7 +213,8 @@ fn footer(app: &mut ScanCraftApp, ui: &mut egui::Ui, state: &ObjectState) -> Opt
         if kit::button(ui, "Done", Button::Primary, true).on_hover_text("Close the picture; the object stays chosen").clicked() {
             act = Some(Act::Close);
         }
-        if kit::button(ui, "Choose Again", Button::Normal, true).on_hover_text("Forget this object and click another one").clicked() {
+        // A lost object: the headline asks for the click, and nothing is forgotten before it.
+        if *state != ObjectState::Lost && kit::button(ui, "Choose Again", Button::Normal, true).on_hover_text("Forget this object and click another one").clicked() {
             act = Some(Act::Again);
         }
     } else {

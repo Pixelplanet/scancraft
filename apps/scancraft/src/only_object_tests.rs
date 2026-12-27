@@ -97,6 +97,15 @@ fn click(app: &mut ScanCraftApp, label: &str, draw: fn(&mut ScanCraftApp, &mut e
     frame(&ctx, size, vec![press(at, egui::PointerButton::Primary, false)], &mut |ui| draw(app, ui));
 }
 
+/// Whether the control with this accessibility label is disabled.
+fn is_grey(app: &mut ScanCraftApp, label: &str, draw: fn(&mut ScanCraftApp, &mut egui::Ui)) -> bool {
+    let ctx = window();
+    ctx.enable_accesskit();
+    let out = frame(&ctx, (700.0, 1600.0), vec![], &mut |ui| draw(app, ui));
+    let update = out.platform_output.accesskit_update.expect("AccessKit is on");
+    update.nodes.iter().find(|(_, n)| n.label() == Some(label)).unwrap_or_else(|| panic!("no {label:?}")).1.is_disabled()
+}
+
 fn card(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
     ui.set_width(256.0);
     scancraft_ui::kit::scope(ui, |ui| crate::ui_ai::scan_live_ai_controls(app, ui));
@@ -509,6 +518,39 @@ fn a_click_in_the_large_picture_chooses_the_object_and_done_closes_it() {
     app.shutdown();
 }
 
+/// New models forget the object: a click names one again, whatever the switch said before.
+#[test]
+fn not_the_object_ends_with_the_object() {
+    let mut app = scanner();
+    app.choose_only_object(true);
+    previewing(&mut app);
+    app.trigger_live_ai(CLICK);
+    pump(&mut app, LIMIT, "the object to be found", &|a| a.live_ai.hud().phase == LivePhase::Tracking);
+    app.ai_object.scan.click_excludes = true;
+    app.run_ai_model_job(installed);
+    finish_job(&mut app);
+    previewing(&mut app);
+    assert!(app.object_picture_open() && !app.object_chosen());
+    assert!(!app.ai_object.scan.click_excludes);
+    let ctx = window();
+    let t0 = std::time::Instant::now();
+    while app.color_texture.is_none() || !view(&mut app, &ctx, 1440.0, 900.0).contains("drag a box round it") {
+        assert!(t0.elapsed() < LIMIT);
+        app.poll_updates(&ctx);
+        app.poll_jobs();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let at = picture(&ctx).center();
+    view_frame(&mut app, &ctx, 1440.0, 900.0, vec![egui::Event::PointerMoved(at), press(at, egui::PointerButton::Primary, true)]);
+    view_frame(&mut app, &ctx, 1440.0, 900.0, vec![press(at, egui::PointerButton::Primary, false)]);
+    pump(&mut app, LIMIT, "the clicked object", &|a| a.live_ai.hud().phase == LivePhase::Tracking && a.object_chosen());
+    // Forgotten any other way: the same.
+    app.ai_object.scan.click_excludes = true;
+    app.reset_live_ai_mask();
+    assert!(!app.ai_object.scan.click_excludes);
+    app.shutdown();
+}
+
 #[test]
 fn the_card_has_the_ribbons_icon() {
     let mut app = scanner();
@@ -692,6 +734,61 @@ fn the_alert_opens_the_picture_and_a_lost_object_is_still_looked_for() {
     app.shutdown();
 }
 
+/// Choose Again on a lost object only opens the picture: it says so, and is not offered where it
+/// would do nothing.
+#[test]
+fn choose_again_says_what_it_does_and_is_not_offered_where_it_does_nothing() {
+    let mut app = scanner();
+    asks_for_the_object(&mut app);
+    app.previewing = false;
+    app.capture = Capture::Running;
+    app.live_ai.act(CLICK);
+    app.live_ai.publish_for_test(LivePhase::Tracking);
+    assert!(app.choose_again_tip().contains("Nothing is captured until then"));
+    app.live_ai.publish_for_test(LivePhase::Lost);
+    let tip = app.choose_again_tip();
+    assert!(!tip.contains("Nothing is captured") && tip.contains("the lost object is captured again if it comes back"), "{tip}");
+
+    assert!(!is_grey(&mut app, "Choose Again", card));
+    click(&mut app, "Choose Again", card);
+    assert!(app.object_picture_open() && app.object_chosen());
+    assert!(is_grey(&mut app, "Choose Again", card), "the picture is open already");
+    let ctx = window();
+    app.color_texture = Some(ctx.load_texture("colour", egui::ColorImage::filled([640, 512], egui::Color32::GRAY), TextureOptions::LINEAR));
+    let text = view(&mut app, &ctx, 1440.0, 900.0);
+    assert!(text.contains("Object lost: click it again") && text.contains("Done") && !text.contains("Choose Again"), "{text}");
+    // Found again: now it forgets the object.
+    app.live_ai.publish_for_test(LivePhase::Tracking);
+    assert!(view(&mut app, &ctx, 1440.0, 900.0).contains("Choose Again") && !is_grey(&mut app, "Choose Again", card));
+    click(&mut app, "Choose Again", card);
+    assert!(!app.object_chosen());
+    app.capture = Capture::Idle;
+    app.shutdown();
+}
+
+/// Without the models too, a setup that cannot cut to the object captures everything.
+#[test]
+fn a_pass_that_is_captured_whole_says_so_also_without_the_models() {
+    let mut app = scanner();
+    app.ai_status = ai_not_installed();
+    app.settings.live_ai_segment = true;
+    app.sync_live_ai_setting();
+    let said = |app: &mut ScanCraftApp| (card_text(app), dock_text(app));
+    assert_eq!(app.object_state(), ObjectState::NoModels);
+    let (card, dock) = said(&mut app);
+    assert!(card.contains("Nothing is captured until the AI models are installed") && dock.contains("nothing is captured"), "{card} / {dock}");
+    app.scan_config.color_texture = false;
+    assert!(matches!(app.object_state(), ObjectState::Whole(_)));
+    let (card, dock) = said(&mut app);
+    assert!(card.contains("The next pass is captured whole · colour is off for this scan"), "{card}");
+    assert!(dock.contains("AI Object will be off for this pass"), "{dock}");
+    assert!(card.contains("The AI models are not installed"), "still said: {card}");
+    for text in [card, dock] {
+        assert!(!text.to_lowercase().contains("nothing is captured"), "{text}");
+    }
+    app.shutdown();
+}
+
 #[test]
 fn the_scene_is_asked_only_where_the_object_may_be_turned_by_hand() {
     let mut app = pop4();
@@ -767,6 +864,32 @@ fn after_stop_the_status_and_the_strip_say_what_was_left_out_and_why() {
     app.say(Tone::Normal, "Deleted the mesh");
     app.poll_jobs();
     assert_eq!(app.status, "Deleted the mesh");
+    app.shutdown();
+}
+
+#[test]
+fn the_same_object_as_the_last_pass_needs_that_pass() {
+    let mut app = scanner();
+    app.choose_only_object(true);
+    previewing(&mut app);
+    app.trigger_live_ai(CLICK);
+    app.start_scan();
+    pump(&mut app, LIMIT, "the capture", &|a| a.capture == Capture::Running);
+    let id = app.active_pass.unwrap();
+    pump(&mut app, LIMIT, "frames", &|a| logged(a, id) >= 3);
+    stop(&mut app, id);
+    assert!(app.same_object_as_last_pass());
+    let ways: [(&str, fn(&mut ScanCraftApp, u32)); 2] = [("Clear All", |app, _| app.clear_session()), ("Delete", |app, id| app.delete_pass(id))];
+    for (way, remove) in ways {
+        remove(&mut app, id);
+        assert!(app.passes.is_empty(), "{way}: {}", app.status);
+        assert!(app.object_chosen() && !app.same_object_as_last_pass(), "{way}");
+        pump(&mut app, LIMIT, "the object in the preview", &|a| a.object_state() == ObjectState::Chosen);
+        let (card, dock) = (card_text(&mut app), dock_text(&mut app));
+        assert!(card.contains("Object chosen: press Start") && !dock.contains("the last pass"), "{way}: {card} / {dock}");
+        app.undo();
+        assert!(app.same_object_as_last_pass(), "{way}: undo brings the pass back");
+    }
     app.shutdown();
 }
 
@@ -882,6 +1005,36 @@ fn after_an_install_scan_goes_on_with_the_click_and_clean_with_its_tool() {
         assert!(!app.settings.live_ai_segment, "{case}");
         assert!(app.status.contains("AI models installed"), "{case}: {}", app.status);
         app.close_ai_models();
+    }
+    app.shutdown();
+}
+
+/// The faster models are what a scan of only the object needs: their failure is not hidden behind
+/// the good news.
+#[test]
+fn after_an_install_for_scan_missing_faster_models_are_still_said() {
+    let mut app = scanner();
+    for (what, error, faster, said) in [
+        ("failed", Some("exit 6".to_string()), false, "the faster ones could not be downloaded"),
+        ("not in the folder", None, false, "The faster models are missing"),
+        ("all there", None, true, "AI models installed · click the object in the picture"),
+    ] {
+        app.choose_only_object(false);
+        app.ai_mask_open = false;
+        app.ai_status = ai_not_installed();
+        app.press_ai_object();
+        assert!(app.ai_pack_modal, "{what}");
+        let status = crate::ai_pack::AiPackStatus { live_models_error: error, live_models_ready: faster, ..ai_ready() };
+        let (ok, message) = download_result_message(&status);
+        app.spawn_engine_job("Downloading AI models", move || JobResult::AiPackUpdated { ok, message, status });
+        finish_job(&mut app);
+        assert!(app.settings.live_ai_segment && !app.ai_pack_modal, "{what}: it goes on: {}", app.status);
+        assert!(app.status.contains(said), "{what}: {}", app.status);
+        assert_eq!(app.tone == Tone::Warning, !faster, "{what}");
+        // The preview starts without hiding it, and the card keeps saying it.
+        previewing(&mut app);
+        assert!(app.status.contains(said), "{what}: {}", app.status);
+        assert_eq!(card_text(&mut app).contains("The faster models are missing"), !faster, "{what}");
     }
     app.shutdown();
 }

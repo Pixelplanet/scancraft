@@ -373,6 +373,37 @@ fn cancel_closing_and_changing_the_tool_or_the_stage_and_undo_stop_the_run() {
     }
 }
 
+/// A save needs the one job slot the run holds: it is refused with a word, never started and lost.
+#[test]
+fn a_save_during_the_run_is_refused_and_leaves_nothing_saving() {
+    let (mut app, finder) = clean_app(&[true; 6]);
+    let dir = temp_dir("ai-object-save");
+    app.save_project(dir.join("Part"));
+    finish_job(&mut app);
+    assert!(!app.dirty(), "{}", app.status);
+    app.rename_pass(1, "Renamed");
+    app.open_tool(Tool::AiSegment);
+    app.add_ai_pick(on_object());
+    all_pictures_begin(&mut app, &finder);
+    assert_eq!(app.tool_blocked(Tool::SaveProject), Some("Another operation is running"), "Save is grey");
+    let ways: [(&str, fn(&mut ScanCraftApp)); 2] = [("save", |app| app.save_button()), ("save and close", |app| app.save_then_close())];
+    for (way, save) in ways {
+        save(&mut app);
+        assert!(app.status.starts_with("Not saved"), "{way}: {}", app.status);
+        assert!(!app.save_running() && !app.pending_close, "{way}: nothing waits for a save that never ran");
+        assert!(app.ai_job_running() && app.ai_picking.is_some(), "{way}: the search goes on");
+    }
+    finder.hold.store(false, Ordering::SeqCst);
+    finish_job(&mut app);
+    assert_eq!(state(&app), AiState::Found);
+    assert!(app.dirty());
+    app.save_button();
+    finish_job(&mut app);
+    assert!(!app.dirty() && !app.save_running(), "{}", app.status);
+    drop(app);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn a_failed_run_says_so_in_plain_words_and_can_be_tried_again() {
     let (mut app, finder) = clean_app(&[true, true]);
