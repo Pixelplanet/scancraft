@@ -1616,7 +1616,10 @@ impl MockDevice {
     pub fn scan_frame(config: &ScanConfig, motion: &MockMotion, frame_index: u64) -> SensorFrame {
         let (rig, scene, turntable) = Self::scan_view(config, motion, frame_index);
         let ts = frame_index * motion.period_ms;
-        let stereo = matches!(config.tracking, crate::modes::TrackingMode::Marker | crate::modes::TrackingMode::GlobalMarker);
+        // An IR pair for marker tracking (the dots are placed in it) and for Hybrid HD, whose
+        // depth is matched on the host from the pair: the real scanner sends both images.
+        let stereo = matches!(config.tracking, crate::modes::TrackingMode::Marker | crate::modes::TrackingMode::GlobalMarker)
+            || config.light == crate::modes::LightSource::HybridHd;
         let emit_color = config.color_texture || config.tracking == crate::modes::TrackingMode::Color;
         let (depth, ir, right) = Self::render_depth_ir_at(&rig, &scene, stereo, frame_index);
         let color = emit_color.then(|| Self::render_color_at(&rig, &scene, ts));

@@ -1639,4 +1639,165 @@ mod tests {
         // The carved space can be observed again.
         assert!(m.insert(Vec3::new(1.0, 100.0, 1.0), -Vec3::Y, 1.0).is_some());
     }
+
+    /// One test per rule of the one-layer surface (`SurfaceFilter::one_layer`), each on a shape
+    /// where the rule decides what is surface and what is not.
+
+    #[test]
+    fn one_layer_finds_a_column_where_its_mean_has_drifted() {
+        // A column of observations that walks 1.9 mm ahead of its own running mean every frame
+        // (the mean follows by 1.9/k): after two dozen frames it has moved ten voxels from where
+        // it was first filed. Filed there it would not be found any more and every few frames
+        // would start a new surfel; re-filed under its mean, every observation still joins it.
+        let mut m = SurfaceModel::new(0.5, SurfaceFilter::default().one_layer());
+        let mut finals = Vec::new();
+        for x in [0.0f32, 0.6] {
+            let mut mean = 100.0f32;
+            for k in 1..=24u32 {
+                let y = if k == 1 { mean } else { mean + 1.9 };
+                m.insert(Vec3::new(x, y, 0.0), Vec3::Y, 1.0);
+                mean += (y - mean) / k as f32;
+            }
+            finals.push(mean);
+        }
+        println!("the columns drifted to {:?}, filed at 100.0", finals);
+        assert_eq!(m.stored(), 2, "two columns, not a new surfel every few frames");
+        for (x, mean) in [0.0f32, 0.6].into_iter().zip(&finals) {
+            m.insert(Vec3::new(x, *mean, 0.0), Vec3::Y, 1.0);
+        }
+        assert_eq!(m.stored(), 2, "an observation where the mean is still joins its column");
+        assert_consistent(&mut m);
+    }
+
+    #[test]
+    fn one_layer_absorbs_two_columns_that_meet_in_one_voxel() {
+        // Two columns of one surface, 2.5 mm apart along the normal (beyond the merge distance):
+        // separate surfels. Observations between them pull the upper one down (the search walks
+        // against the normal first, so ties go to the upper one); once its mean enters the lower
+        // one's voxel they have measured the same spot, and the lighter is absorbed.
+        let mut m = SurfaceModel::new(0.5, SurfaceFilter::default().one_layer());
+        let down = -Vec3::Y;
+        m.insert(Vec3::new(0.0, 100.0, 0.0), down, 1.0);
+        m.insert(Vec3::new(0.0, 102.5, 0.0), down, 1.0);
+        assert_eq!(m.stored(), 2, "out of reach along the normal: two columns");
+        for _ in 0..6 {
+            m.insert(Vec3::new(0.0, 101.5, 0.0), down, 1.0);
+        }
+        for _ in 0..30 {
+            m.insert(Vec3::new(0.0, 100.2, 0.0), down, 1.0);
+        }
+        let alive: Vec<usize> = m.info.iter().enumerate().filter(|(_, i)| !i.carved).map(|(i, _)| i).collect();
+        println!("alive surfels: {:?} at {:?}", alive, alive.iter().map(|&i| m.surfels[i].position).collect::<Vec<_>>());
+        assert_eq!(alive.len(), 1, "the two columns met in one voxel and became one");
+        assert_eq!(m.surfels[alive[0]].count, 38, "every observation is in the survivor");
+        assert_consistent(&mut m);
+    }
+
+    #[test]
+    fn one_layer_dominance_looks_along_the_better_surfels_normal() {
+        // A fill-only stray above a well-observed patch, its own normal tilted 70 degrees away:
+        // its observations never merge into the patch (normals more than 60 degrees apart), and
+        // a walk along its own normal misses the patch below. The patch is found along the
+        // patch's own normal instead, because a stray's normal is unreliable.
+        let mut m = SurfaceModel::new(0.3, SurfaceFilter::default().one_layer());
+        let down = -Vec3::Y;
+        for _ in 0..20 {
+            for i in -2..=2 {
+                for j in -2..=2 {
+                    m.insert(Vec3::new(i as f32 * 0.6, 100.0, j as f32 * 0.6), down, 1.0);
+                }
+            }
+        }
+        let tilted = Vec3::new(70.0f32.to_radians().sin(), -70.0f32.to_radians().cos(), 0.0);
+        let stray = Vec3::new(0.0, 101.5, 0.0);
+        for _ in 0..8 {
+            m.insert_fill(&[(stray, tilted, 1.0)], None);
+        }
+        m.refresh();
+        let near = |m: &SurfaceModel, p: Vec3| m.output_surfels().iter().filter(|s| (s.position - p).length() < 0.3).count();
+        assert_eq!(near(&m, stray), 0, "the stray is dominated by the patch below it");
+        assert!(m.output_surfels().len() >= 25, "the patch is surface");
+        assert_consistent(&mut m);
+    }
+
+    #[test]
+    fn one_layer_re_evaluates_two_cells_away_when_a_column_changes() {
+        // A stray S in one coarse cell and a heavy column M in the next cell over (M makes the
+        // neighbourhood known better but is not in S's column). Then a heavy column H two cells
+        // away, in S's column along the normal: who is dominated depends on surfels up to two
+        // cells away, so H's arrival must re-evaluate S's cell.
+        let mut m = SurfaceModel::new(0.3, SurfaceFilter::default().one_layer());
+        let down = -Vec3::Y;
+        let (s, h) = (Vec3::new(0.0, 100.79, 0.0), Vec3::new(0.35, 102.01, 0.0));
+        for _ in 0..3 {
+            m.insert(s, down, 1.0);
+        }
+        for _ in 0..30 {
+            m.insert(Vec3::new(1.0, 101.4, 0.0), down, 1.0);
+        }
+        m.refresh();
+        let near = |m: &SurfaceModel, p: Vec3| m.output_surfels().iter().filter(|s| (s.position - p).length() < 0.3).count();
+        assert_eq!(near(&m, s), 1, "S is surface while nothing better is in its column");
+        for _ in 0..20 {
+            m.insert(h, down, 1.0);
+        }
+        m.refresh();
+        assert_eq!(near(&m, s), 0, "H dominates S from two cells away");
+        assert_eq!(near(&m, h), 1, "H itself is surface");
+        assert_consistent(&mut m);
+    }
+
+    #[test]
+    fn one_layer_fill_needs_more_observations_than_surface() {
+        // Beside a well-observed patch, a patch seen only as fill: surface needs min_observations
+        // (3 here), fill needs FILL_OBSERVATIONS times that (9 here), both lowered by what the
+        // neighbourhood has seen.
+        let mut m = SurfaceModel::new(0.3, SurfaceFilter::default().one_layer());
+        let down = -Vec3::Y;
+        for _ in 0..40 {
+            for i in -2..=2 {
+                for j in -2..=2 {
+                    m.insert(Vec3::new(i as f32 * 0.6, 100.0, j as f32 * 0.6), down, 1.0);
+                }
+            }
+        }
+        let fill_at = Vec3::new(2.0, 100.0, 0.0);
+        for _ in 0..3 {
+            m.insert_fill(&[(fill_at, down, 1.0)], None);
+        }
+        m.refresh();
+        let near = |m: &SurfaceModel, p: Vec3| m.output_surfels().iter().filter(|s| (s.position - p).length() < 0.3).count();
+        assert_eq!(near(&m, fill_at), 0, "three fill observations are not surface yet");
+        for _ in 0..6 {
+            m.insert_fill(&[(fill_at, down, 1.0)], None);
+        }
+        m.refresh();
+        assert_eq!(near(&m, fill_at), 1, "nine fill observations are");
+        assert_consistent(&mut m);
+    }
+
+    #[test]
+    fn one_layer_fill_gives_way_sooner_in_its_column() {
+        // A fill-only stray and a normally observed surfel in one column, 0.35 mm across (no
+        // merge, within the dominance reach): the stray gives way once the other has more than
+        // FILL_DOMINANCE times the column dominance of the stray's weight (3.0 against 4.0
+        // here); without the fill rule it would need 5.0 and the stray would stay.
+        let mut m = SurfaceModel::new(0.3, SurfaceFilter::default().one_layer());
+        let down = -Vec3::Y;
+        let (stray, other) = (Vec3::new(0.0, 100.0, 0.0), Vec3::new(0.35, 100.0, 0.0));
+        for _ in 0..10 {
+            m.insert_fill(&[(stray, down, 1.0)], None);
+        }
+        for _ in 0..4 {
+            m.insert(other, down, 1.0);
+        }
+        for _ in 0..40 {
+            m.insert(Vec3::new(2.0, 100.0, 0.0), down, 1.0);
+        }
+        m.refresh();
+        let near = |m: &SurfaceModel, p: Vec3| m.output_surfels().iter().filter(|s| (s.position - p).length() < 0.2).count();
+        assert_eq!(near(&m, other), 1, "the normally observed surfel is surface");
+        assert_eq!(near(&m, stray), 0, "the fill stray gives way to it");
+        assert_consistent(&mut m);
+    }
 }

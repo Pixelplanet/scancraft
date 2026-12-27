@@ -229,9 +229,9 @@ pub struct PassReplay {
     /// The settings each session was decoded with.
     #[cfg(test)]
     pub decoded_with: Vec<ScanConfig>,
-    /// The settings and the laser line rule each session was tracked with.
+    /// The settings, the laser line rule and the Hybrid HD dot fill each session was tracked with.
     #[cfg(test)]
-    pub tracked_with: Vec<(ScanConfig, bool)>,
+    pub tracked_with: Vec<(ScanConfig, bool, scancraft_pipeline::hybrid::DotFill)>,
     /// Per-row registration gates and successful second-frame relocations for the audit.
     #[cfg(test)]
     registration_audit: Vec<(usize, bool)>,
@@ -879,7 +879,7 @@ pub(crate) fn replay_log(
         }
         let mut pipeline = scancraft_pipeline::pipeline_with(&config, min_mm, max_mm, &options)?;
         #[cfg(test)]
-        tracked_with.push((config.clone(), options.marker_line_pieces));
+        tracked_with.push((config.clone(), options.marker_line_pieces, options.hybrid_dots));
         // Optional serial-stage benchmark. Preparation still runs on this
         // thread, outside the live worker's processing interval. Report its
         // time separately so this cannot be mistaken for throughput.

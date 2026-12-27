@@ -25,12 +25,14 @@ alone many strays stayed.
 **Dots fill the holes** (`DotFill::WeakFringes`, capture setting `hybrid_dots`). Where the fringes are too weak, the
 speckle match gives the depth, with four limits:
 
-1. It never takes part in finding a pose, in the visibility check or in the registration model
-   (`DepthSource::take_fill`, `Tracker::set_frame_fill`). See section 4.
+1. It never takes part in finding a pose while scanning, in the visibility check or in the registration model
+   (`DepthSource::take_fill`, `Tracker::set_frame_fill`). The points are part of the pass's cloud, so alignment
+   between passes does use them. See section 4.
 2. Each such pixel takes the value of a plane fitted to its 9 x 9 neighbourhood, in which fringe pixels count 8
    times (`fit_dots`).
-3. In the model it counts a tenth of a fringe observation, needs three times the observations to be shown and gives
-   way sooner to better surface.
+3. In the model it counts a tenth of a fringe observation in the average of position and normal and in dominance,
+   but in full for the number of observations and so for confidence; it needs three times the observations to be
+   shown and gives way sooner to better surface.
 4. One stored frame in three keeps it.
 
 A fill point is stored with a normal of half the length. The files keep their form; an older version reads it as an

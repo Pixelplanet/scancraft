@@ -4944,12 +4944,22 @@ mod tests {
             c
         };
         let s = scene();
+        // A frame's fill: its own surface 0.4 mm behind where it was measured (overlapping the
+        // measured surface), and a patch far behind the scanner, where nothing else is.
         let run = |config: TrackerConfig, fill: bool| {
             let mut t = Tracker::with_config(config);
-            for k in 0..4 {
-                let patch = (0..if fill { 1600 } else { 0 }).map(|i| Point3D::new([(i % 40) as f32, 900.0, (i / 40) as f32]).with_normal([0.0, -1.0, 0.0])).collect();
-                t.set_frame_fill(&PointCloud::from_points(patch));
-                t.register_frame(&observe(&s, &pose_at(k * 2), k as u32 + 1));
+            for k in 0..7 {
+                let frame = observe(&s, &pose_at(k * 2), k as u32 + 1);
+                if fill {
+                    let mut patch: Vec<Point3D> = frame
+                        .points
+                        .iter()
+                        .map(|p| Point3D::new([p.position[0], p.position[1] + 0.4, p.position[2]]).with_normal(p.normal))
+                        .collect();
+                    patch.extend((0..1600).map(|i| Point3D::new([(i % 40) as f32, 900.0, (i / 40) as f32]).with_normal([0.0, -1.0, 0.0])));
+                    t.set_frame_fill(&PointCloud::from_points(patch));
+                }
+                t.register_frame(&frame);
             }
             t.flush();
             t
@@ -4964,14 +4974,86 @@ mod tests {
         assert!(far(&with) > 1000 && far(&without) == 0, "{} points of the fill", far(&with));
         assert_eq!(with.current_pose, without.current_pose);
         assert_eq!(registration(&with), registration(&without), "nothing registers against the fill");
-        let saved = |views: bool| -> Vec<Keyframe> {
-            let data = with.keyframes().iter().map(Keyframe::to_data);
+
+        // One stored frame in three keeps its fill (FILL_EVERY = 3): exactly those keyframes
+        // carry fill points, stored apart from the surface (PackedPoint::fill).
+        let ids: Vec<u64> = with.keyframes().iter().map(|k| k.id).collect();
+        let fill_ids: Vec<u64> = with.keyframes().iter().filter(|k| k.points.iter().any(|p| p.is_fill())).map(|k| k.id).collect();
+        assert!(ids.len() >= 4, "the run stores several keyframes: {ids:?}");
+        assert_eq!(
+            fill_ids,
+            ids.iter().copied().filter(|id| id % 3 == 0).collect::<Vec<_>>(),
+            "keyframes carrying the fill: {fill_ids:?} of {ids:?}"
+        );
+
+        // Where the fill overlaps the measured surface it may hardly move it. Measured as the
+        // distance from each measured point to its nearest neighbour in the filled model (the
+        // same surfel, within 0.3 mm), over the inner region: a fill fused at full weight pulls
+        // the surface off by its whole share of the observations instead of a tenth.
+        let inner = |p: &Point3D| p.position[0].abs() < 30.0 && p.position[2].abs() < 30.0 && p.position[1] < 700.0;
+        let pull = |base: &Tracker, filled: &Tracker| -> (f32, f32) {
+            let base: Vec<Vec3> = base.fused_points().iter().filter(|p| inner(p)).map(|p| Vec3::from(p.position)).collect();
+            let filled: Vec<Vec3> = filled.fused_points().iter().filter(|p| inner(p)).map(|p| Vec3::from(p.position)).collect();
+            assert!(base.len() > 5000, "{} measured points in the overlap", base.len());
+            let mut grid: std::collections::HashMap<(i32, i32, i32), Vec<Vec3>> = std::collections::HashMap::new();
+            for &p in &filled {
+                grid.entry((p.x.floor() as i32, p.y.floor() as i32, p.z.floor() as i32)).or_default().push(p);
+            }
+            let mut dists: Vec<f32> = Vec::new();
+            for &p in &base {
+                let (cx, cy, cz) = (p.x.floor() as i32, p.y.floor() as i32, p.z.floor() as i32);
+                let mut best = f32::INFINITY;
+                for dx in -1..=1 {
+                    for dy in -1..=1 {
+                        for dz in -1..=1 {
+                            if let Some(cell) = grid.get(&(cx + dx, cy + dy, cz + dz)) {
+                                for &q in cell {
+                                    best = best.min(p.distance_squared(q));
+                                }
+                            }
+                        }
+                    }
+                }
+                if best < 0.09 {
+                    dists.push(best.sqrt());
+                }
+            }
+            dists.sort_by(f32::total_cmp);
+            let share = dists.len() as f32 / base.len() as f32;
+            let p99 = dists[((dists.len() as f32 * 0.99) as usize).min(dists.len() - 1)];
+            (share, p99)
+        };
+        let (share, p99) = pull(&without, &with);
+        assert!(share > 0.9, "only {share} of the measured points keep their place");
+        // The same fill at full weight (what a broken fusion does) must pull visibly more.
+        let mut heavy_rules = one_layer();
+        heavy_rules.noise.surface.fill_weight = 1.0;
+        let heavy = run(heavy_rules, true);
+        let (heavy_share, heavy_p99) = pull(&without, &heavy);
+        println!("fill pull on the measured surface: p99 {p99:.4} mm (share {share:.3}), at full weight p99 {heavy_p99:.4} mm (share {heavy_share:.3})");
+        assert!(p99 < 0.08, "the fill moved the measured surface by {p99:.4} mm");
+        assert!(heavy_p99 > 3.0 * p99, "full weight pulls {heavy_p99:.4} mm, a tenth only {p99:.4} mm");
+
+        // Live, rebuilt from the stored keyframes, and rebuilt after a discard round-trip are
+        // bit for bit the same.
+        let live_bits = bits(&with);
+        let saved = |t: &Tracker, views: bool| -> Vec<Keyframe> {
+            let data = t.keyframes().iter().map(Keyframe::to_data);
             data.map(|d| Keyframe::from_data(if views { d } else { KeyframeData { registration: Vec::new(), ..d } })).collect()
         };
-        let restored = Tracker::from_keyframes(one_layer(), saved(true));
-        assert_eq!(bits(&restored), bits(&with));
+        let restored = Tracker::from_keyframes(one_layer(), saved(&with, true));
+        assert_eq!(bits(&restored), live_bits);
         assert_eq!(registration(&restored), registration(&with));
-        assert!(registration(&Tracker::from_keyframes(one_layer(), saved(false))).iter().all(|p| p.y < 700.0));
+        assert!(registration(&Tracker::from_keyframes(one_layer(), saved(&with, false))).iter().all(|p| p.y < 700.0));
+        let mut live = with;
+        let id = live.keyframes()[3].id;
+        assert!(live.set_discarded(id, true));
+        let discarded = bits(&live);
+        assert_ne!(discarded, live_bits, "discarding a keyframe changes the model");
+        let reloaded = Tracker::from_keyframes(one_layer(), live.keyframes().iter().map(Keyframe::to_data).map(Keyframe::from_data).collect());
+        assert_eq!(bits(&reloaded), discarded, "a rebuild of the discarded state matches it live");
+        assert!(live.set_discarded(id, false));
+        assert_eq!(bits(&live), live_bits, "restoring the keyframe brings the model back");
         // Without the one-layer rules there is no such surface.
         assert_eq!(bits(&run(TrackerConfig::default(), true)), bits(&run(TrackerConfig::default(), false)));
     }

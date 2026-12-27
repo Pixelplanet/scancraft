@@ -1158,7 +1158,7 @@ scan, save, exact replay); plug/unplug, a moving-scanner scan and the review fin
   `one_layer_fusion`): scatter on a painted part 0.48 -> 0.16 mm. Pixels whose fringes are too weak take the speckle
   match (`DotFill::WeakFringes`, capture setting `hybrid_dots`), plane-fitted in the picture, fused with a tenth of the
   weight from one stored frame in three, and never used for a pose: in the tracked depth they let frames slide along
-  the dark desk. Holes on the part 300 -> 94 mm2. Older passes keep their rules; Track Again applies the new ones.
+  the dark desk. Holes on the part 300 -> 89 mm2. Older passes keep their rules; Track Again applies the new ones.
   Four private replays keep the live poses to 0.0001 mm.
 - 2026-12-26 (branch `agent/hand-turned`, on `agent/hybrid-quality`) — **Object turned by hand, tried with the AI mask**
   (`docs/reports/2026-12-26-hand-turned-ai-mask.md`). On two private Hybrid HD recordings SAM 2.1 follows the part in every
