@@ -2783,6 +2783,20 @@ mod tests {
 /// right click marks background, a drag draws a box round the object. With `exclude` a plain
 /// click marks background too.
 pub(crate) fn live_mask_gestures(app: &mut ScanCraftApp, ui: &egui::Ui, resp: &egui::Response, image: Rect, exclude: bool) -> Option<crate::live_ai::LiveAction> {
+    let action = object_gesture(ui, resp, image, exclude);
+    if let Some(a) = action {
+        app.trigger_live_ai(a);
+    }
+    resp.clone().on_hover_text(OBJECT_GESTURES);
+    action
+}
+
+/// How the object is chosen in a colour picture, on Scan and on Clean. The box comes first: a click
+/// alone often finds only one part of an object with several colours.
+pub(crate) const OBJECT_GESTURES: &str = "Drag a box round the object · Click: the part under the pointer · Shift or right click: not the object";
+
+/// A click or a drawn box on the picture at `image`; draws the box while it is dragged.
+pub(crate) fn object_gesture(ui: &egui::Ui, resp: &egui::Response, image: Rect, exclude: bool) -> Option<crate::live_ai::LiveAction> {
     use crate::live_ai::action_from_gesture;
     let shift = exclude || ui.input(|i| i.modifiers.shift);
     let id = resp.id.with("live-mask-drag");
@@ -2795,7 +2809,7 @@ pub(crate) fn live_mask_gestures(app: &mut ScanCraftApp, ui: &egui::Ui, resp: &e
     if let (true, Some(from), Some(now)) = (resp.dragged_by(egui::PointerButton::Primary), drag_from, resp.interact_pointer_pos()) {
         ui.painter().rect_stroke(Rect::from_two_pos(from, now).intersect(image), 0.0, egui::Stroke::new(1.5, Tokens::get().agent_ok), egui::StrokeKind::Inside);
     }
-    let action = if resp.drag_stopped_by(egui::PointerButton::Primary) {
+    if resp.drag_stopped_by(egui::PointerButton::Primary) {
         match (drag_from, resp.interact_pointer_pos().or_else(|| ui.input(|i| i.pointer.latest_pos()))) {
             (Some(s), Some(e)) => action_from_gesture(image, s, e, shift, false),
             _ => None,
@@ -2804,12 +2818,7 @@ pub(crate) fn live_mask_gestures(app: &mut ScanCraftApp, ui: &egui::Ui, resp: &e
         resp.interact_pointer_pos().and_then(|p| action_from_gesture(image, p, p, shift, resp.secondary_clicked()))
     } else {
         None
-    };
-    if let Some(a) = action {
-        app.trigger_live_ai(a);
     }
-    resp.clone().on_hover_text("Click the object · Shift or right click: not the object · drag: box round the object");
-    action
 }
 
 /// What AI Object needs from the user, over the colour image: wrapped to the image's width
@@ -2817,7 +2826,7 @@ pub(crate) fn live_mask_gestures(app: &mut ScanCraftApp, ui: &egui::Ui, resp: &e
 fn live_mask_caption(app: &ScanCraftApp, ui: &egui::Ui, image: Rect) -> Option<Rect> {
     let t = Tokens::get();
     let phase = app.live_ai.hud().phase;
-    let text = match phase.message() {
+    let text = match app.object_phase_message(&phase) {
         Some(m) => m,
         None if !app.live_ai.is_enabled() => return None,
         // Switched on in a running stream: nothing is known about the object yet.

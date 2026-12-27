@@ -386,7 +386,7 @@ fn ai_models_section(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
     ui.add_space(t.space_4);
     kit::note(
         ui,
-        "AI segmentation picks the object to keep with one click in Clean, and can show a live mask of the object while scanning. The buttons open the AI Models card, where install, remove, the model variant and the folder are.",
+        "AI segmentation finds the object to keep in Clean from one box drawn round it, and can show a live mask of the object while scanning. The buttons open the AI Models card, where install, remove, the model variant and the folder are.",
     );
 }
 

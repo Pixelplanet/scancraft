@@ -155,8 +155,8 @@ data or hardware: the real-scan alignment tests (`real_data`, `real_data_trim`, 
 ### 1.9 AI
 
 - SAM 2.1 segmentation on ONNX Runtime + DirectML (fast 512 px variant for iGPUs), AI Object on
-  Clean (one click, all pictures, Keep Object) and on Scan (Capture: Everything / Only the Object, the
-  object clicked in a large colour picture; "live AI mask" in older notes), model install with consent.
+  Clean (one box, all pictures, Keep Object) and on Scan (Capture: Everything / Only the Object, the
+  object marked in a large colour picture; "live AI mask" in older notes), model install with consent.
   The easier use of both was tested with stand-ins and the simulator only
   ([reports/2026-12-27-ai-object-easy.md](reports/2026-12-27-ai-object-easy.md)).
   The live mask tracks on the whole scene and fuses only the object (the turntable filter sees the

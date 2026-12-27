@@ -24,8 +24,8 @@ in 0.4.0 (tested on the simulator and on replays; a live check is open). See
   and can be replayed without the scanner.
 - **Clean:** Plane Cut (the table), Isolate Object, Remove Strays / Outliers, Crop Box, and AI
   Object (see below).
-- **AI Object:** click the object in a colour picture. On Clean one click finds it in all pictures
-  of the pass and Keep Object deletes the rest; on Scan choose Only the Object, click it in the
+- **AI Object:** drag a box round the object in a colour picture. On Clean one box finds it in all
+  pictures of the pass and Keep Object deletes the rest; on Scan choose Only the Object, mark it in the
   large picture, and nothing else is captured (experimental).
   It runs on your own PC (SAM 2.1) and needs an optional download of about 600 MB, offered where it
   is used, and a scan with colour.

@@ -15,6 +15,7 @@ use crate::ai_segment::{AiPicking, AiState, ImagePick, RunEnd};
 use crate::app::only_object::{FASTER_MODELS_MISSING, ObjectState, Wanted};
 use crate::app::{Capture, ScanCraftApp};
 use crate::file_picker::PickPurpose;
+use crate::live_ai::LiveAction;
 use crate::model::thousands;
 use crate::ui_panels::grey_because;
 
@@ -328,23 +329,16 @@ pub fn ai_segment_panes(
             Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
             egui::Color32::WHITE,
         );
-        let resp = left_ui.allocate_rect(img_rect, Sense::click()).on_hover_cursor(egui::CursorIcon::Crosshair);
-        let positive = if resp.clicked() {
-            Some(!left_ui.input(|i| i.modifiers.shift))
-        } else if resp.secondary_clicked() {
-            Some(false)
-        } else {
-            None
-        };
-        if let (Some(pos), Some(pointer)) = (positive, resp.interact_pointer_pos()) {
-            let rel_x = ((pointer.x - img_rect.min.x) / img_rect.width().max(1.0)) * iw;
-            let rel_y = ((pointer.y - img_rect.min.y) / img_rect.height().max(1.0)) * ih;
-            click_pick = Some(ImagePick {
-                x: rel_x.clamp(0.0, iw - 1.0),
-                y: rel_y.clamp(0.0, ih - 1.0),
-                positive: pos,
-            });
-        }
+        let resp = left_ui.allocate_rect(img_rect, Sense::click_and_drag()).on_hover_cursor(egui::CursorIcon::Crosshair);
+        let at = |nx: f32, ny: f32| ((nx * iw).clamp(0.0, iw - 1.0), (ny * ih).clamp(0.0, ih - 1.0));
+        click_pick = crate::ui_viewport::object_gesture(&left_ui, &resp, img_rect, false).map(|action| {
+            let ((x, y), positive, corner) = match action {
+                LiveAction::Include { nx, ny } => (at(nx, ny), true, None),
+                LiveAction::Exclude { nx, ny } => (at(nx, ny), false, None),
+                LiveAction::Box { nx0, ny0, nx1, ny1 } => (at(nx0, ny0), true, Some(at(nx1, ny1).into())),
+            };
+            ImagePick { x, y, positive, corner }
+        });
     }
 
     if let Some(pick) = click_pick {
@@ -361,7 +355,7 @@ fn picture_caption(ai: &AiPicking) -> String {
     if ai.found.is_some() && ai.current_mask().is_none_or(|m| m.status.is_lost()) {
         return format!("{which} · object not found here, so this picture is not used");
     }
-    format!("{which} · Click the object · Shift or right click: not the object")
+    format!("{which} · {}", crate::ui_viewport::OBJECT_GESTURES)
 }
 
 /// Install AI Models…, grey with the reason during a capture and for `busy`. Whether it was clicked.
@@ -410,7 +404,7 @@ pub fn ai_segment_form(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
     }
     let state = ai.state();
     match &state {
-        AiState::NeedsClick if !ai.nothing_there => kit::status_line(ui, "Click the object in the picture", t.text),
+        AiState::NeedsClick if !ai.nothing_there => kit::status_line(ui, "Drag a box round the object in the picture", t.text),
         AiState::NeedsClick => {}
         AiState::Looking => kit::status_line(ui, "Looking for the object…", t.agent_busy),
         AiState::Checking { done, total } => kit::status_line(ui, &format!("Checking all pictures: {done} of {total}"), t.agent_busy),
@@ -438,8 +432,8 @@ pub fn ai_segment_form(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
     ui.add_space(t.space_4);
     kit::note_with_tip(
         ui,
-        "Click the object; Shift or right click what does not belong to it.",
-        "One click is enough: the object is then found in all pictures of the pass. If a part is missing or too much is kept, click again in any picture. Nothing is deleted before Keep Object.",
+        "Drag a box round the whole object. Then click a part that is missing, or Shift or right click what does not belong to it.",
+        "One box is enough: the object is then found in all pictures of the pass. A click alone works for an object of one colour; of one with several colours it often finds only a part. Boxes and clicks can be made in any picture. Nothing is deleted before Keep Object.",
     );
 
     let mut fast = ai.fast_512 && fast_ready;
@@ -585,7 +579,7 @@ fn object_state_rows(app: &mut ScanCraftApp, ui: &mut egui::Ui, state: &ObjectSt
             } else {
                 let why = app.preview_for_choosing_blocked();
                 let r = kit::wide_button(ui, "Start Live Preview", Button::Primary, why.is_none());
-                let r = why.map_or_else(|| r.clone().on_hover_text("Show the colour picture to click the object in"), |why| grey_because(r.clone(), why));
+                let r = why.map_or_else(|| r.clone().on_hover_text("Show the colour picture to choose the object in"), |why| grey_because(r.clone(), why));
                 if r.clicked() {
                     app.open_object_picture();
                 }

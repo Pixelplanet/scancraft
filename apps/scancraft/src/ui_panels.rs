@@ -1630,7 +1630,7 @@ fn isolate_form(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
         let r = kit::wide_button(ui, "Use AI Object", Button::Normal, why.is_none());
         let r = match why {
             Some(why) => grey_because(r, why),
-            None => r.on_hover_text("Close this tool and click the object in a colour picture instead"),
+            None => r.on_hover_text("Close this tool and choose the object in a colour picture instead"),
         };
         if r.clicked() {
             app.open_tool(Tool::AiSegment);

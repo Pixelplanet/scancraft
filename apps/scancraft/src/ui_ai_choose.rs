@@ -145,7 +145,7 @@ pub fn object_picture(app: &mut ScanCraftApp, ctx: &egui::Context, room: Rect) -
         kit::paint_text(ui.painter(), title, &text, fonts::semibold(t.font_label), colour);
         let resp = ui.interact(title, ui.id().with("headline"), Sense::hover());
         resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, &text));
-        resp.on_hover_text("Click = object · drag = box round it · Shift or right click = not the object");
+        resp.on_hover_text(crate::ui_viewport::OBJECT_GESTURES);
 
         // The picture, with the object in green.
         let slot = Rect::from_min_size(pos2(rect.center().x - image.x / 2.0, rect.top() + header_h + PAD), image);
@@ -200,7 +200,7 @@ fn headline(app: &ScanCraftApp, state: &ObjectState) -> (String, egui::Color32) 
         ObjectState::Capturing => ("Object found: only the green part is captured".into(), t.agent_ok),
         ObjectState::Lost => ("Object lost: click it again".into(), t.warning),
         ObjectState::Held(why) => (why.clone(), t.warning),
-        _ => ("Click the object, or drag a box round it".into(), t.form_ink),
+        _ => ("Drag a box round the object, or click it".into(), t.form_ink),
     }
 }
 

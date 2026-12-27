@@ -2,7 +2,7 @@
 //! pass's colour pictures, and Keep Object. The pictures and the votes are in `ai_segment.rs`, the
 //! card in `ui_ai.rs`.
 //!
-//! One click is enough: the clicked picture is looked at, then all pictures are checked and the
+//! One box or click is enough: that picture is looked at, then all pictures are checked and the
 //! points marked. A click in the middle starts again with all clicks. Only Keep Object changes the
 //! pass.
 
@@ -16,6 +16,9 @@ use crate::model::{thousands, JobResult, Node, Stage, Tool};
 /// The feature's name on Scan and on Clean, and its icon.
 pub const NAME: &str = "AI Object";
 pub const ICON: &str = "ai_object";
+
+/// Less than one point in this many kept after clicks alone: probably only a part of the object.
+const PART_ONLY_SHARE: usize = 50;
 
 pub(crate) const BUSY: &str = "Another operation is running";
 
@@ -79,9 +82,9 @@ impl ScanCraftApp {
         if !self.ai_status.ready {
             return Some("Install the AI models first");
         }
-        let Some(ai) = &self.ai_picking else { return self.ai_object_blocked().or(Some("Click the object in the picture first")) };
+        let Some(ai) = &self.ai_picking else { return self.ai_object_blocked().or(Some("Choose the object in the picture first")) };
         match ai.state() {
-            AiState::NeedsClick => Some("Click the object in the picture first"),
+            AiState::NeedsClick => Some("Choose the object in the picture first"),
             AiState::Looking | AiState::Checking { .. } | AiState::Marking => Some("Wait until all pictures are checked"),
             AiState::Stopping | AiState::Stopped(_) => Some("Press Try Again first: the pictures are not all checked"),
             AiState::Found => match &ai.found {
@@ -94,7 +97,12 @@ impl ScanCraftApp {
 
     /// What the user should know before pressing Keep Object.
     pub fn keep_object_warning(&self) -> Option<String> {
-        let found = self.ai_picking.as_ref()?.found.as_ref()?;
+        let ai = self.ai_picking.as_ref()?;
+        let found = ai.found.as_ref()?;
+        // A click on an object with several colours often finds one colour field only.
+        if !ai.any_box() && found.kept > 0 && found.kept * PART_ONLY_SHARE < found.labels.len() {
+            return Some("Very little is kept: if this is only a part of the object, drag a box round the whole object".to_string());
+        }
         (found.mostly_lost() && found.found_in > 0)
             .then(|| format!("The object was found in only {} of {} pictures: check the red points before Keep Object", found.found_in, found.pictures))
     }
@@ -155,7 +163,7 @@ impl ScanCraftApp {
                     Arc::clone(&self.ai_object.finder).warm_up(fast);
                 }
                 self.step_ai_object();
-                self.say(Tone::Normal, if from_scan { "Started with the object chosen while scanning" } else { "Click the object in the picture" });
+                self.say(Tone::Normal, if from_scan { "Started with the object chosen while scanning" } else { "Drag a box round the object in the picture" });
                 true
             }
             Err(e) => {

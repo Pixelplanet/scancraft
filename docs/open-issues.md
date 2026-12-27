@@ -2007,8 +2007,34 @@ Open:
 
 Decided for later, not in this round:
 
+- **A better answer to a single click.** Asking again with a box round the first answer, up to four times, found the
+  whole object for 57 instead of 28 of 100 clicks (small models, Python test); a box drawn by the user is still far better.
 - **Clicking the object in the 3D view** instead of in a picture.
 - **A proposed object without a click** (what stands in the middle, or on the table).
 - **Taking the object over to the next aligned pass**, so that only the first pass needs a click.
 - **The download with progress and Cancel in a slot of its own**, so that other work goes on meanwhile.
 - **Try Again on the processor** when the graphics card fails.
+- **Exclude Area while scanning** (from an older, never merged branch of November): the reverse of Only the Object. The
+  clicked thing (a hand, a holder) is cut out and everything else is captured.
+
+### 4.27 GenCAD and GenCAD-3D: from a scan to an editable CAD model? (user, 2026-12-27) — idea, to be looked into later
+
+The user wants to know whether these two AI models could do something for us. A first look at the papers and project
+pages, nothing tried:
+
+- **GenCAD-3D** (geometry to CAD) is the one that fits: it takes a point cloud (4,096 points in training), one with
+  normals, or a mesh of 2,000-4,000 vertices, and writes a CAD program. Its authors also tested it on 51 printed and laser-scanned
+  parts; the paper reports about 59 % command accuracy and 16 % invalid programs there (numbers from a summary of
+  the paper, to be checked). Code under the MIT licence, weights on Hugging Face (their licence not checked).
+  [Page](https://gencad3d.github.io), [paper](https://arxiv.org/abs/2509.15246), [code](https://github.com/yunomi-git/GenCAD-3D).
+- **GenCAD** (one picture to CAD) was not tested on photos of real objects, and its code states no licence, so none
+  of it may be copied. [Page](https://gencad.github.io), [paper](https://arxiv.org/abs/2409.16294).
+- Both know only sketches of lines, arcs and circles that are extruded, up to 60 commands (stated for GenCAD-3D): no
+  revolves, no fillets. That suits brackets, plates and housings, not free-form parts like a controller or a bent shell.
+
+What would have to be found out: the licence of the weights and the training data; the time per part on a normal graphics
+card (trained on an 80 GB one); what comes out for our own scans of a simple bracket, and how far its surfaces
+are from the scan. A cheap first test needs no change in ScanCraft: export a cleaned mesh, reduce it, run their code on
+a PC with a strong graphics card. Useful at best as a proposal that ScanCraft then fits to the
+scan and measures (planes, cylinders and axes already come from `scancraft-align::fit`), never as the result itself. Related:
+the scan-to-CAD line in `docs/architecture/merge-and-ai.md`.

@@ -23,6 +23,8 @@ pub struct ImagePick {
     pub x: f32,
     pub y: f32,
     pub positive: bool,
+    /// The opposite corner, where a box round the object was drawn instead of a click.
+    pub corner: Option<[f32; 2]>,
 }
 
 /// Decoded RGB keyframe ready for display and SAM 2.1 inference.
@@ -388,6 +390,11 @@ impl AiPicking {
         self.masks.get(self.selected).and_then(|m| m.as_ref())
     }
 
+    /// Whether a box was drawn round the object (a click alone may find only a part of it).
+    pub fn any_box(&self) -> bool {
+        self.prompts.iter().flatten().any(|p| p.corner.is_some())
+    }
+
     pub fn any_prompts(&self) -> bool {
         self.prompts.iter().any(|p| !p.is_empty())
     }
@@ -397,13 +404,14 @@ impl AiPicking {
         if picks.is_empty() {
             return None;
         }
+        // A box names the object anew: only what was clicked after it counts.
+        let from = picks.iter().rposition(|p| p.corner.is_some()).unwrap_or(0);
         let mut fp = FramePrompt::default();
-        for p in picks {
-            fp.points.push(PointPrompt {
-                x: p.x,
-                y: p.y,
-                positive: p.positive,
-            });
+        for p in &picks[from..] {
+            match p.corner {
+                Some([x, y]) => fp = fp.with_box(p.x, p.y, x, y),
+                None => fp.points.push(PointPrompt { x: p.x, y: p.y, positive: p.positive }),
+            }
         }
         Some(fp)
     }
@@ -429,10 +437,10 @@ impl AiPicking {
         if !pick.positive && !self.prompts[at].iter().any(|p| p.positive) {
             let object = self.masks[at].as_ref().filter(|m| !m.status.is_lost()).map(|m| &m.mask);
             let Some((x, y)) = object.and_then(crate::live_ai::mask_anchor) else {
-                return Err("Click the object in this picture first, then what does not belong to it");
+                return Err("Choose the object in this picture first, then what does not belong to it");
             };
             let (w, h) = self.current_dimensions();
-            self.prompts[at].push(ImagePick { x: x * w.saturating_sub(1) as f32, y: y * h.saturating_sub(1) as f32, positive: true });
+            self.prompts[at].push(ImagePick { x: x * w.saturating_sub(1) as f32, y: y * h.saturating_sub(1) as f32, positive: true, corner: None });
             added = 2;
         }
         self.prompts[at].push(pick);
@@ -674,7 +682,8 @@ pub fn seed_prompts_from_live_masks(
     if raw_kfs.is_empty() || events.is_empty() {
         return None;
     }
-    let mut norm_picks: Vec<(f32, f32, bool)> = Vec::new();
+    // (x, y, belongs to the object, opposite corner of a box), as fractions of the picture.
+    let mut norm_picks: Vec<(f32, f32, bool, Option<[f32; 2]>)> = Vec::new();
     let mut anchor_frame = 0u64;
     let mut anchor_ts = 0u64;
     for ev in events {
@@ -683,18 +692,18 @@ pub fn seed_prompts_from_live_masks(
                 PromptKind::Reset => norm_picks.clear(),
                 PromptKind::Include => {
                     norm_picks.clear();
-                    norm_picks.push((coords[0], coords[1], true));
+                    norm_picks.push((coords[0], coords[1], true, None));
                     anchor_frame = *frame_index;
                     anchor_ts = *timestamp_ms;
                 }
                 PromptKind::Exclude if !norm_picks.is_empty() => {
-                    norm_picks.push((coords[0], coords[1], false));
+                    norm_picks.push((coords[0], coords[1], false, None));
                     anchor_frame = *frame_index;
                     anchor_ts = *timestamp_ms;
                 }
                 PromptKind::Box => {
                     norm_picks.clear();
-                    norm_picks.push(((coords[0] + coords[2]) * 0.5, (coords[1] + coords[3]) * 0.5, true));
+                    norm_picks.push((coords[0], coords[1], true, Some([coords[2], coords[3]])));
                     anchor_frame = *frame_index;
                     anchor_ts = *timestamp_ms;
                 }
@@ -721,10 +730,11 @@ pub fn seed_prompts_from_live_masks(
     let (w, h) = (cam.width.saturating_sub(1).max(1) as f32, cam.height.saturating_sub(1).max(1) as f32);
     let picks = norm_picks
         .into_iter()
-        .map(|(nx, ny, positive)| ImagePick {
+        .map(|(nx, ny, positive, corner)| ImagePick {
             x: (nx * w).clamp(0.0, w),
             y: (ny * h).clamp(0.0, h),
             positive,
+            corner: corner.map(|[x, y]| [(x * w).clamp(0.0, w), (y * h).clamp(0.0, h)]),
         })
         .collect();
     Some((best_idx, picks))
@@ -765,6 +775,10 @@ pub fn build_overlay_image(rgb: &RgbImage, mask: &Mask2D, picks: &[ImagePick]) -
         }
     }
     for pick in picks {
+        if let Some([x, y]) = pick.corner {
+            draw_box(&mut pixels, w, h, [pick.x, pick.y, x, y], Color32::from_rgb(40, 235, 110));
+            continue;
+        }
         let color = if pick.positive { Color32::from_rgb(40, 235, 110) } else { Color32::from_rgb(245, 75, 75) };
         draw_crosshair(&mut pixels, w, h, pick.x.round() as i32, pick.y.round() as i32, color);
     }
@@ -772,6 +786,19 @@ pub fn build_overlay_image(rgb: &RgbImage, mask: &Mask2D, picks: &[ImagePick]) -
         size: [w, h],
         source_size: egui::vec2(w as f32, h as f32),
         pixels,
+    }
+}
+
+/// The outline of a box drawn round the object, three pixels wide.
+fn draw_box(pixels: &mut [Color32], w: usize, h: usize, [x0, y0, x1, y1]: [f32; 4], color: Color32) {
+    let at = |v: f32, size: usize| (v.round().max(0.0) as usize).min(size.saturating_sub(1));
+    let (x0, x1, y0, y1) = (at(x0.min(x1), w), at(x0.max(x1), w), at(y0.min(y1), h), at(y0.max(y1), h));
+    for y in y0..=y1 {
+        for x in x0..=x1 {
+            if x < x0 + 3 || x + 3 > x1 || y < y0 + 3 || y + 3 > y1 {
+                pixels[y * w + x] = color;
+            }
+        }
     }
 }
 
@@ -995,7 +1022,7 @@ mod tests {
         let mut data = vec![0u8; 16 * 16];
         data[0] = 255;
         let mask = Mask2D { width: 16, height: 16, data };
-        let overlay = build_overlay_image(&rgb, &mask, &[ImagePick { x: 8.0, y: 8.0, positive: true }]);
+        let overlay = build_overlay_image(&rgb, &mask, &[ImagePick { x: 8.0, y: 8.0, positive: true, corner: None }]);
         assert_eq!(overlay.size, [16, 16]);
         // Masked pixel receives greenish boost while unmasked pixel is dimmed.
         assert!(overlay.pixels[0].g() > overlay.pixels[1].g());

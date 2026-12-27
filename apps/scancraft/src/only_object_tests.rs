@@ -656,12 +656,14 @@ fn dock_card_caption_and_pill_say_the_same_in_every_state() {
     app.show_inset = true;
     asks_for_the_object(&mut app);
     // (phase, capture, object chosen, state, dock, card, colour picture, pill or alert)
-    let cases: [(LivePhase, Capture, bool, ObjectState, &str, &str, &str, Option<&str>); 6] = [
-        (LivePhase::NeedsClick, Capture::Idle, false, ObjectState::NotChosen, "not chosen yet: nothing is captured until you click it", "Choose the object", "Click the object in the colour view to start", None),
+    let cases: [(LivePhase, Capture, bool, ObjectState, &str, &str, &str, Option<&str>); 7] = [
+        (LivePhase::NeedsClick, Capture::Idle, false, ObjectState::NotChosen, "not chosen yet: nothing is captured until you click it", "Choose the object", "Drag a box round the object in the colour view to start", None),
         (LivePhase::Tracking, Capture::Idle, true, ObjectState::Chosen, "Only the object · chosen", "Object chosen: press Start", "Object chosen", Some("Live preview")),
         (LivePhase::Tracking, Capture::Running, true, ObjectState::Capturing, "Only the object · found", "Object found: only it is captured", "Capturing only the object", None),
         (LivePhase::Lost, Capture::Running, true, ObjectState::Lost, "Object lost · nothing is captured", "Object lost: nothing is captured", "Object lost · show it to the camera or choose it again", Some("Object lost · show it to the camera or choose it again")),
-        (LivePhase::NeedsClick, Capture::Running, false, ObjectState::NotChosen, "nothing is captured until you click it", "Choose the object", "Click the object in the colour view to start", Some("Click the object in the colour view to start")),
+        (LivePhase::NeedsClick, Capture::Running, false, ObjectState::NotChosen, "nothing is captured until you click it", "Choose the object", "Drag a box round the object in the colour view to start", Some("Drag a box round the object in the colour view to start")),
+        // Clicked, and the worker has not answered a picture yet: no second click is asked for.
+        (LivePhase::NeedsClick, Capture::Running, true, ObjectState::Finding, "looking for it", "Looking for", "Looking for the object…", Some("Looking for the object…")),
         (LivePhase::Off, Capture::Running, false, ObjectState::GettingReady, "getting the AI ready", "Getting the AI ready…", "Starting AI Object…", None),
     ];
     for (phase, capture, chosen, state, dock, in_card, caption, pill) in cases {
@@ -985,7 +987,7 @@ fn after_an_install_scan_goes_on_with_the_click_and_clean_with_its_tool() {
     finish_job(&mut app);
     assert!(app.settings.live_ai_segment && app.ai_mask_open && !app.ai_pack_modal, "{}", app.status);
     assert!(app.preview_starting || app.previewing);
-    assert!(app.status.contains("click the object in the picture"), "{}", app.status);
+    assert!(app.status.contains("choose the object in the picture"), "{}", app.status);
     previewing(&mut app);
     assert!(app.object_picture_open());
     app.choose_only_object(false);
@@ -1017,7 +1019,7 @@ fn after_an_install_for_scan_missing_faster_models_are_still_said() {
     for (what, error, faster, said) in [
         ("failed", Some("exit 6".to_string()), false, "the faster ones could not be downloaded"),
         ("not in the folder", None, false, "The faster models are missing"),
-        ("all there", None, true, "AI models installed · click the object in the picture"),
+        ("all there", None, true, "AI models installed · choose the object in the picture"),
     ] {
         app.choose_only_object(false);
         app.ai_mask_open = false;

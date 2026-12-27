@@ -427,7 +427,7 @@ impl ScanCraftApp {
     /// What Choose Again does, for its tooltip.
     pub fn choose_again_tip(&self) -> &'static str {
         if self.object_state() == ObjectState::Lost {
-            "Open the colour picture and click the object again, or another one. Until you click, the lost object is captured again if it comes back."
+            "Open the colour picture and choose the object again, or another one. Until you click, the lost object is captured again if it comes back."
         } else {
             "Open the colour picture and click another object. Nothing is captured until then."
         }
@@ -440,12 +440,22 @@ impl ScanCraftApp {
         }
         match self.live_ai.hud().phase {
             LivePhase::Lost => Some("Choose Again"),
-            LivePhase::NeedsClick => Some("Choose the Object"),
+            LivePhase::NeedsClick if !self.object_chosen() => Some("Choose the Object"),
             _ => None,
         }
     }
 
     // ------------------------------------------------------------------- what is known and said
+
+    /// What the camera picture and the notice say in `phase`. After the click the AI may still be loading for
+    /// some seconds, in which the worker's phase is the old one: nobody is asked to click again.
+    pub fn object_phase_message(&self, phase: &LivePhase) -> Option<String> {
+        match phase {
+            LivePhase::NeedsClick if self.object_chosen() && self.ai_engine.is_live_warming_up() => Some("Getting the AI ready…".into()),
+            LivePhase::NeedsClick if self.object_chosen() => LivePhase::Locking.message(),
+            phase => phase.message(),
+        }
+    }
 
     pub fn object_state(&self) -> ObjectState {
         if !self.settings.live_ai_segment {
@@ -668,9 +678,9 @@ impl ScanCraftApp {
                 if !ok || self.ai_status.live_models_error.is_some() {
                     self.say(Tone::Warning, message);
                 } else if !self.ai_status.live_models_ready {
-                    self.say(Tone::Warning, format!("AI models installed · click the object in the picture · {FASTER_MODELS_MISSING}"));
+                    self.say(Tone::Warning, format!("AI models installed · choose the object in the picture · {FASTER_MODELS_MISSING}"));
                 } else {
-                    self.say(Tone::Success, "AI models installed · click the object in the picture");
+                    self.say(Tone::Success, "AI models installed · choose the object in the picture");
                 }
                 true
             }

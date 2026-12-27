@@ -223,7 +223,7 @@ impl LivePhase {
     pub fn message(&self) -> Option<String> {
         Some(match self {
             Self::Off | Self::Tracking => return None,
-            Self::NeedsClick => "Click the object in the colour view to start".to_string(),
+            Self::NeedsClick => "Drag a box round the object in the colour view to start".to_string(),
             Self::Locking => "Looking for the object…".to_string(),
             Self::Lost => "Object lost · show it to the camera or choose it again".to_string(),
             Self::Lagging => "Waiting for the AI · nothing captured".to_string(),
@@ -2031,7 +2031,7 @@ mod tests {
 
     #[test]
     fn every_hold_says_what_the_user_has_to_do() {
-        assert_eq!(LivePhase::NeedsClick.message().as_deref(), Some("Click the object in the colour view to start"));
+        assert_eq!(LivePhase::NeedsClick.message().as_deref(), Some("Drag a box round the object in the colour view to start"));
         assert_eq!(LivePhase::Lost.message().as_deref(), Some("Object lost · show it to the camera or choose it again"));
         for p in [LivePhase::Locking, LivePhase::Lagging, LivePhase::NoColour, LivePhase::NoDepth, LivePhase::Unavailable("x".into())] {
             assert!(p.message().is_some(), "{p:?}");

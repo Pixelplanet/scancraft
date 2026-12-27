@@ -5419,7 +5419,7 @@ impl ScanCraftApp {
                 self.ai_engine.warm_up_live();
                 self.refresh_ai_status();
                 let name = variant.map_or("Auto (fastest)".to_string(), |v| v.display_name().to_string());
-                let hint = if had_lock { " · click the object again" } else { "" };
+                let hint = if had_lock { " · choose the object again" } else { "" };
                 self.say(Tone::Normal, format!("AI model for scanning set to {name}{hint}"));
             }
             Err(e) => self.say(Tone::Error, format!("The AI model for scanning could not be saved: {e}")),
@@ -5497,7 +5497,7 @@ impl ScanCraftApp {
         // (the Scan card and the status line say why the mask is off).
         match self.live_ai.hud().phase {
             crate::live_ai::LivePhase::PassOff(_) => None,
-            phase => phase.message(),
+            phase => self.object_phase_message(&phase),
         }
     }
 
@@ -16030,7 +16030,7 @@ pub(crate) mod tests {
         app.passes[0].rgb_keyframes = kfs;
         app.open_tool(Tool::AiSegment);
         assert_eq!(app.tool, Some(Tool::AiSegment));
-        app.add_ai_pick(crate::ai_segment::ImagePick { x: 64.0, y: 64.0, positive: true });
+        app.add_ai_pick(crate::ai_segment::ImagePick { x: 64.0, y: 64.0, positive: true, corner: None });
         finish_job(&mut app);
         assert!(app.ai_picking.as_ref().unwrap().current_mask().is_some());
         let kept_preview = app.ai_picking.as_ref().unwrap().found.as_ref().expect("a result").kept;
@@ -16088,7 +16088,7 @@ pub(crate) mod tests {
         }
         // Opening started the look at that picture, so the app is busy: a click waits, it is not dropped.
         assert!(app.busy.is_some());
-        app.add_ai_pick(crate::ai_segment::ImagePick { x: 10.0, y: 10.0, positive: false });
+        app.add_ai_pick(crate::ai_segment::ImagePick { x: 10.0, y: 10.0, positive: false, corner: None });
         let ai = app.ai_picking.as_mut().unwrap();
         assert_eq!(ai.prompts[1].len(), 2, "click while busy must be recorded, not dropped");
         assert_eq!(ai.next, Some(crate::ai_segment::Step::Look(1)));
@@ -16237,7 +16237,7 @@ pub(crate) mod tests {
         let total = app.passes[0].layer.len();
         let (px, _) = app.passes[0].rgb_keyframes[0].project_world(Vec3::new(0.0, -30.0, 55.0)).unwrap();
         app.open_tool(Tool::AiSegment);
-        app.add_ai_pick(crate::ai_segment::ImagePick { x: px.x, y: px.y, positive: true });
+        app.add_ai_pick(crate::ai_segment::ImagePick { x: px.x, y: px.y, positive: true, corner: None });
         finish_job(&mut app);
         app.run_tool(Tool::AiSegment);
 
@@ -18866,7 +18866,7 @@ pub(crate) mod tests {
     fn a_scan_with_the_live_mask_on_and_no_colour_frames_tracks_and_fuses_instead_of_hanging() {
         // The scanner says this mode scans without colour on its link (as the POP 4 does for
         // Cross Lines + Marker over USB): with the mask on, the pass used to hold every frame on
-        // "Click the object in the colour view to start". It is captured whole now, the user is
+        // "Drag a box round the object in the colour view to start". It is captured whole now, the user is
         // told why before and at the start, and the setting stays on.
         let why = "Full-field HD + Feature over this link sends no colour";
         let mut app = app();
@@ -22524,7 +22524,7 @@ pub(crate) mod tests {
         app.live_ai.publish_for_test(crate::live_ai::LivePhase::NeedsClick);
         let text = live_ai_texts(&mut app, &ctx);
         assert!(text.contains("Choose the object") && text.contains("Choose the Object"), "{text}");
-        assert_eq!(app.live_ai_message().as_deref(), Some("Click the object in the colour view to start"));
+        assert_eq!(app.live_ai_message().as_deref(), Some("Drag a box round the object in the colour view to start"));
         app.live_ai.publish_for_test(crate::live_ai::LivePhase::Lost);
         assert_eq!(app.live_ai_message().as_deref(), Some("Object lost · show it to the camera or choose it again"));
         app.live_ai.publish_for_test(crate::live_ai::LivePhase::Tracking);
@@ -22564,7 +22564,7 @@ pub(crate) mod tests {
         pump(&mut app, Duration::from_secs(120), "frames to be held", &|a| held(a) >= 5);
         assert_eq!(logged(&app, id), 0, "a frame was tracked before the first click");
         assert_eq!(app.passes.iter().find(|p| p.id == id).unwrap().layer.cloud.len(), 0, "points were recorded before the first click");
-        assert_eq!(app.live_ai_message().as_deref(), Some("Click the object in the colour view to start"));
+        assert_eq!(app.live_ai_message().as_deref(), Some("Drag a box round the object in the colour view to start"));
         // The click in the colour view: from here on frames are tracked and fused.
         app.trigger_live_ai(crate::live_ai::LiveAction::Include { nx: 0.5, ny: 0.5 });
         pump(&mut app, Duration::from_secs(120), "frames to be tracked", &|a| logged(a, id) >= 4);
