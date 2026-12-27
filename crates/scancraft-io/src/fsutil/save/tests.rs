@@ -1416,3 +1416,68 @@
         save_new(&root).expect("the next save works");
         let _ = fs::remove_dir_all(&root);
     }
+
+    /// Finding E (run 5): the swap re-reads a place's old content only when its stamp may have
+    /// changed since the record. On a file system with sub-second time stamps an exactly
+    /// unchanged stamp (same length, same modification time) proves the content is unchanged, so
+    /// a place whose content cannot be read (held by another program) does not stop the swap. On
+    /// a coarse file system (whole-second stamps, where a same-slot write leaves the stamp
+    /// unchanged) the safe side re-reads, and the held file stops it. Switching the gate off
+    /// (always re-read) fails the fine-timestamp half.
+    #[cfg(unix)]
+    #[test]
+    fn e_the_swap_rereads_a_place_only_when_its_stamp_may_have_changed() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = temp("e-stamp-gate");
+        write_files(&root, &old_files());
+        let dir = interrupted_save_for_test(&root, PROJECT, &new_files(), &[]);
+        let record = match read_commit(&dir) {
+            RecordState::Valid(r) => r,
+            _ => panic!("no valid record"),
+        };
+        let place = root.join("pass-1/keyframes.bin");
+        let stamp = mtime_ns(&fs::metadata(&place).unwrap());
+        let fine = stamp % 1_000_000_000 != 0;
+        // The place's content is held (unreadable); its metadata and time stamp are unchanged.
+        let mut perms = fs::metadata(&place).unwrap().permissions();
+        perms.set_mode(0o000);
+        fs::set_permissions(&place, perms).unwrap();
+        let result = swap_forward(&root, &dir, &record);
+        let mut perms = fs::metadata(&place).unwrap().permissions();
+        perms.set_mode(0o644);
+        fs::set_permissions(&place, perms).unwrap();
+        if fine {
+            // Sub-second stamps: the unchanged stamp proves the content; no re-read is needed.
+            if let Err(e) = &result {
+                panic!("an exactly unchanged stamp needs no re-read: {e}");
+            }
+            assert_eq!(fs::read(&place).unwrap(), b"new keyframes!!", "the new file is in place");
+        } else {
+            // Coarse stamps: the safe side re-reads, and the held file stops the swap.
+            assert!(matches!(result, Err(Stop::Unreadable(_))), "a coarse stamp re-reads the content");
+            assert_eq!(fs::read(&place).unwrap(), b"old keyframes", "nothing was placed");
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Finding E (run 5), companion: a place whose stamp changed since the record IS re-read —
+    /// and when the content is still the recorded old one the swap goes on. (Rewriting the same
+    /// bytes updates the modification time; the hash then matches the recorded old content.)
+    #[test]
+    fn e_a_place_whose_stamp_changed_is_reread_and_accepted_when_the_content_is_old() {
+        let root = temp("e-stamp-changed");
+        write_files(&root, &old_files());
+        let dir = interrupted_save_for_test(&root, PROJECT, &new_files(), &[]);
+        let record = match read_commit(&dir) {
+            RecordState::Valid(r) => r,
+            _ => panic!("no valid record"),
+        };
+        // Somebody rewrote the place with the SAME bytes: the stamp changed, the content did not.
+        fs::write(root.join("pass-1/keyframes.bin"), b"old keyframes").unwrap();
+        let result = swap_forward(&root, &dir, &record);
+        if let Err(e) = &result {
+            panic!("the same old content passes the re-read: {e}");
+        }
+        assert_eq!(fs::read(root.join("pass-1/keyframes.bin")).unwrap(), b"new keyframes!!", "the new file is in place");
+        let _ = fs::remove_dir_all(&root);
+    }

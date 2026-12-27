@@ -111,6 +111,15 @@ fn place_stamp_of(meta: &Metadata) -> PlaceStamp {
     PlaceStamp { len: meta.len(), mtime_ns: mtime_ns(meta) }
 }
 
+/// Whether a place's stamp proves its content is unchanged since the record (finding E, run 5):
+/// the same length, exactly the same modification time, and a time stamp fine enough to show a
+/// write at all (a sub-second component). A whole-second stamp may come from a coarse file system
+/// (FAT rounds to 2 s, some network drives to 1 s), where a same-length write inside one slot
+/// leaves the stamp unchanged — there the safe side re-reads the content instead of skipping it.
+fn stamp_proves_unchanged(recorded: Option<PlaceStamp>, current: PlaceStamp) -> bool {
+    recorded.is_some_and(|p| p.len == current.len && p.mtime_ns == current.mtime_ns && p.mtime_ns % 1_000_000_000 != 0)
+}
+
 /// One file of a save's record: its path relative to the project folder, the byte length and a
 /// short fingerprint of the staged (new) content, whether the save can do without it, what its
 /// place held when the record was written, and a fingerprint of that old content (empty when there
@@ -172,8 +181,8 @@ pub struct CommitRecord {
 struct Set {
     root: PathBuf,
     dir: PathBuf,
-    /// (relative path, byte length, optional) in write order.
-    files: Vec<(String, u64, bool)>,
+    /// (relative path, byte length, optional, hash of what was written) in write order.
+    files: Vec<(String, u64, bool, Option<String>)>,
     removals: Vec<String>,
 }
 
@@ -204,12 +213,13 @@ fn rel_of(root: &Path, path: &Path) -> Option<String> {
     path.strip_prefix(root).ok().map(rel_string)
 }
 
-/// Registers a finished staged file (its final path and byte length).
-pub(crate) fn register_written(path: &Path, len: u64) {
+/// Registers a finished staged file (its final path, byte length and the hash of what was
+/// written, when the writer hashed it — finding E, run 5).
+pub(crate) fn register_written(path: &Path, len: u64, sha: Option<String>) {
     SET.with(|s| {
         if let Some(set) = s.borrow_mut().as_mut() {
             match rel_of(&set.root, path) {
-                Some(rel) => set.files.push((rel, len, false)),
+                Some(rel) => set.files.push((rel, len, false, sha)),
                 None => log::warn!("{} is outside the project folder; not recorded", path.display()),
             }
         }
@@ -221,7 +231,7 @@ pub(crate) fn mark_optional(path: &Path) {
     SET.with(|s| {
         if let Some(set) = s.borrow_mut().as_mut() {
             if let Some(rel) = rel_of(&set.root, path) {
-                if let Some(last) = set.files.iter_mut().rev().find(|(r, _, _)| *r == rel) {
+                if let Some(last) = set.files.iter_mut().rev().find(|(r, _, _, _)| *r == rel) {
                     last.2 = true;
                 }
             }
@@ -231,7 +241,7 @@ pub(crate) fn mark_optional(path: &Path) {
 
 /// Whether the running save has written `path` (it is staged, not in its place yet).
 pub(crate) fn is_written(path: &Path) -> bool {
-    SET.with(|s| s.borrow().as_ref().is_some_and(|set| rel_of(&set.root, path).is_some_and(|rel| set.files.iter().any(|(r, _, _)| *r == rel))))
+    SET.with(|s| s.borrow().as_ref().is_some_and(|set| rel_of(&set.root, path).is_some_and(|rel| set.files.iter().any(|(r, _, _, _)| *r == rel))))
 }
 
 /// Registers a file the save removes once its own files are in place.
@@ -869,10 +879,16 @@ fn swap_forward(root: &Path, dir: &Path, record: &CommitRecord) -> Result<(), St
             PlaceNow::Absent if f.place.is_none() => {}
             PlaceNow::Absent => return Err(Stop::OldLost { file: f.path.clone() }),
             PlaceNow::File(stamp) if f.place.is_some_and(|p| places_equal(Some(p), Some(stamp))) => {
-                match sha256_waiting(&dest) {
-                    Ok(Some(h)) if !f.old_sha.is_empty() && h == f.old_sha => {}
-                    Ok(_) => return Err(Stop::Changed { file: f.path.clone() }),
-                    Err(_) => return Err(Stop::Unreadable(unreadable_sentence(&dest))),
+                // Finding E (run 5): the old content is re-read only when the place may have
+                // changed since the record — an exactly unchanged, fine-grained stamp proves it
+                // did not (stamp_proves_unchanged). A deliberate utimes forgery is not noticed;
+                // the put-back's old-copy hash then refuses loudly instead of losing data.
+                if !stamp_proves_unchanged(f.place, stamp) {
+                    match sha256_waiting(&dest) {
+                        Ok(Some(h)) if !f.old_sha.is_empty() && h == f.old_sha => {}
+                        Ok(_) => return Err(Stop::Changed { file: f.path.clone() }),
+                        Err(_) => return Err(Stop::Unreadable(unreadable_sentence(&dest))),
+                    }
                 }
             }
             _ => return Err(Stop::Changed { file: f.path.clone() }),
@@ -1183,16 +1199,16 @@ fn place_stamp_now(path: &Path) -> Result<Option<PlaceStamp>, String> {
 /// content; the removals (not one that was written after all) with their place states; and the
 /// hashes of the one small file — the project file before and after.
 fn build_record(root: &Path, dir: &Path, owner: &Owner, project_rel: &str, set: &Set) -> Result<CommitRecord, String> {
-    if set.files.iter().any(|(rel, _, _)| !record_path_ok(rel)) || set.removals.iter().any(|rel| !record_path_ok(rel)) {
+    if set.files.iter().any(|(rel, _, _, _)| !record_path_ok(rel)) || set.removals.iter().any(|rel| !record_path_ok(rel)) {
         return Err("the save named a file that is not this project's own; nothing was replaced".to_string());
     }
-    let mut files: Vec<(String, u64, bool)> = set.files.clone();
-    let Some(pos) = files.iter().position(|(rel, _, _)| rel == project_rel) else {
+    let mut files: Vec<(String, u64, bool, Option<String>)> = set.files.clone();
+    let Some(pos) = files.iter().position(|(rel, _, _, _)| rel == project_rel) else {
         return Err(format!("the save did not write its project file {project_rel}; nothing was replaced"));
     };
     let project = files.remove(pos);
     files.push(project);
-    let written: std::collections::HashSet<&str> = files.iter().map(|(rel, _, _)| rel.as_str()).collect();
+    let written: std::collections::HashSet<&str> = files.iter().map(|(rel, _, _, _)| rel.as_str()).collect();
     let removals: Vec<String> = set.removals.iter().filter(|rel| !written.contains(rel.as_str())).cloned().collect();
     make_record(root, dir, owner, project_rel, &files, &removals)
 }
@@ -1204,13 +1220,18 @@ fn make_record(
     dir: &Path,
     owner: &Owner,
     project_rel: &str,
-    files: &[(String, u64, bool)],
+    files: &[(String, u64, bool, Option<String>)],
     removals: &[String],
 ) -> Result<CommitRecord, String> {
     let mut recorded: Vec<CommitFile> = Vec::with_capacity(files.len());
-    for (path, len, optional) in files {
+    for (path, len, optional, written_sha) in files {
         let staged = dir.join(path);
-        let sha = sha256_file(&staged).map_err(|e| format!("the staged file {path} could not be read: {e}"))?;
+        // Finding E (run 5): a file this save wrote carries the hash of its writing; only one
+        // without it (a test-built record) is read back here.
+        let sha = match written_sha {
+            Some(h) => h.clone(),
+            None => sha256_file(&staged).map_err(|e| format!("the staged file {path} could not be read: {e}"))?,
+        };
         let place_path = root.join(path);
         let place = place_stamp_now(&place_path)?;
         // The hash of the old content, read with the same retries as the project file. If it
@@ -1251,10 +1272,15 @@ fn make_record(
         Ok(h) => h,
         Err(_) => return Err(unreadable_sentence(&project_path)),
     };
-    let project_new_sha256 = match sha256_waiting(&dir.join(project_rel)) {
-        Ok(Some(h)) => h,
-        Ok(None) => return Err(format!("the staged project file {project_rel} is gone; nothing was replaced")),
-        Err(_) => return Err(unreadable_sentence(&dir.join(project_rel))),
+    // Finding E (run 5): the staged project file's hash is the one its writing produced (the
+    // entry above); only a record without it reads the file back.
+    let project_new_sha256 = match recorded.iter().find(|f| f.path == project_rel) {
+        Some(f) if !f.sha.is_empty() => f.sha.clone(),
+        _ => match sha256_waiting(&dir.join(project_rel)) {
+            Ok(Some(h)) => h,
+            Ok(None) => return Err(format!("the staged project file {project_rel} is gone; nothing was replaced")),
+            Err(_) => return Err(unreadable_sentence(&dir.join(project_rel))),
+        },
     };
     Ok(CommitRecord {
         format: COMMIT_FORMAT,
@@ -1709,15 +1735,15 @@ pub fn interrupted_save_for_test(root: &Path, project_rel: &str, staged: &[(&str
     let dir = root.join(format!("{SAVE_FOLDER_PREFIX}{}", owner.token));
     fs::create_dir_all(&dir).expect("the save folder");
     fs::write(dir.join(OWNER_FILE), serde_json::to_vec(&owner).unwrap()).unwrap();
-    let mut files: Vec<(String, u64, bool)> = Vec::new();
+    let mut files: Vec<(String, u64, bool, Option<String>)> = Vec::new();
     for (rel, bytes) in staged {
         let path = dir.join(rel);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(&path, bytes).unwrap();
-        files.push((rel.to_string(), bytes.len() as u64, false));
+        files.push((rel.to_string(), bytes.len() as u64, false, None));
     }
     // The project file last, as a real record has it.
-    if let Some(pos) = files.iter().position(|(rel, _, _)| rel == project_rel) {
+    if let Some(pos) = files.iter().position(|(rel, _, _, _)| rel == project_rel) {
         let project = files.remove(pos);
         files.push(project);
     }

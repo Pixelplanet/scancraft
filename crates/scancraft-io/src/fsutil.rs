@@ -183,14 +183,14 @@ impl AtomicFile {
                 }
                 op_hook()?;
                 let file = after_op(fs::OpenOptions::new().write(true).create_new(true).open(&staged))?;
-                Ok(Self { tmp: staged, path: path.to_path_buf(), w: Some(BufWriter::with_capacity(1 << 20, OutFile(file))), staged: true })
+                Ok(Self { tmp: staged, path: path.to_path_buf(), w: Some(BufWriter::with_capacity(1 << 20, OutFile(file, Some(Sha256::new())))), staged: true })
             }
             Some(Err(e)) => Err(e),
             None => {
                 let tmp = tmp_path(path);
                 op_hook()?;
                 let file = after_op(File::create(&tmp))?;
-                Ok(Self { tmp, path: path.to_path_buf(), w: Some(BufWriter::with_capacity(1 << 20, OutFile(file))), staged: false })
+                Ok(Self { tmp, path: path.to_path_buf(), w: Some(BufWriter::with_capacity(1 << 20, OutFile(file, None))), staged: false })
             }
         }
     }
@@ -220,9 +220,11 @@ impl AtomicFile {
             if FAIL_AFTER.with(|l| l.get()).is_some() {
                 WRITTEN.with(|w| w.borrow_mut().push((self.path.clone(), len)));
             }
+            // Finding E (run 5): the hash of what was written goes to the record with the file.
+            let sha = f.1.take().map(hex_digest);
             drop(f);
             if self.staged {
-                save::register_written(&self.path, len);
+                save::register_written(&self.path, len, sha);
                 return Ok(());
             }
             op_hook()?;
@@ -308,6 +310,10 @@ fn remove_any(path: &Path) -> bool {
     }
 }
 
+fn hex_digest(sha: Sha256) -> String {
+    sha.finalize().iter().map(|b| format!("{b:02x}")).collect()
+}
+
 pub fn sha256_file(path: &Path) -> io::Result<String> {
     let mut f = File::open(path)?;
     let mut sha = Sha256::new();
@@ -319,7 +325,7 @@ pub fn sha256_file(path: &Path) -> io::Result<String> {
         }
         sha.update(&buf[..n]);
     }
-    Ok(sha.finalize().iter().map(|b| format!("{b:02x}")).collect())
+    Ok(hex_digest(sha))
 }
 
 /// A `/`-separated relative path.
@@ -486,8 +492,9 @@ pub fn block_removals(path: Option<&Path>) {
     BLOCKED_REMOVAL.with(|b| *b.borrow_mut() = path.map(Path::to_path_buf));
 }
 
-/// The file [`atomic_write_with`] writes to.
-pub struct OutFile(File);
+/// The file [`atomic_write_with`] writes to. Within a save it also hashes what it writes
+/// (finding E, run 5), so the save's record does not read the staged file back.
+pub struct OutFile(File, Option<Sha256>);
 
 impl Write for OutFile {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
@@ -508,7 +515,12 @@ impl Write for OutFile {
                 }
             }
         };
-        after_op(result)
+        // Only the bytes that reached the file are hashed.
+        let n = after_op(result)?;
+        if let Some(sha) = &mut self.1 {
+            sha.update(&buf[..n]);
+        }
+        Ok(n)
     }
 
     fn flush(&mut self) -> io::Result<()> {
