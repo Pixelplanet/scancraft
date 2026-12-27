@@ -138,7 +138,22 @@ variants (with colour / geometry only) and how far apart their poses are where b
 4. Live AI mask and Check Pass are refused by design (section 2); laser planes without a stored
    set need one Marker pass first (the pill says so).
 
-## 6. Scanner test plan (POP 4, firmware v5.3.99)
+## 6. Verification (this branch)
+
+- `scancraft-driver-revopoint`: 213 passed, 0 failed (`-- --skip discovery`); examples compile.
+- `scancraft-driver`: 71 + 1 passed. `scancraft-pipeline`: 211 passed, 0 failed, including the
+  new `cross_lines_feature` tests (4/4).
+- App (`-p scancraft`, full suite): 1075 passed / 2 failed under full-suite parallel load. Both
+  failures are load flakes, not regressions: `round2_waiting_result_survives_every_way_out`
+  passes in isolation, and `continued_pass_pictures_move_with_their_own_sessions_frames` was
+  measured head-to-head against the base commit (ada6d73a, separate worktree): 6/6 passes on the
+  base and 6/6 passes on this branch under identical quiet conditions, while both fail under
+  full-suite load (the test has a documented load-flake history, check-pass button report round 2
+  finding 9). A hunk-by-hunk review of the branch diff finds no path from these changes to that
+  test (it captures Full-field HD + Feature, which the branch does not touch).
+- `cargo check --target x86_64-pc-windows-gnu -p scancraft --tests`: exit 0.
+
+## 7. Scanner test plan (POP 4, firmware v5.3.99)
 
 1. **Static scene, Wi-Fi:** Cross Lines + Feature, General preset, a part with clear shape (the
    shell part or a mug with a handle). Expect the same start as Cross Lines + Color (the DSP log
