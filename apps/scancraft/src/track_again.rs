@@ -1012,6 +1012,7 @@ pub fn run(input: RunInput, progress: &Progress) -> Result<TrackResult, String> 
         o.marker_line_pieces =
             scancraft_pipeline::marker_line_pieces_default(&options.config(&meta.scan_config));
         o.hybrid_dots = scancraft_pipeline::hybrid_dots_default(scancraft_pipeline::one_layer_default(&options.config(&meta.scan_config)));
+        o.wide_dots = scancraft_pipeline::wide_dots_default(&options.config(&meta.scan_config));
     };
     let colour_geometry = scancraft_pipeline::ColourGeometryOptions::for_capture_version(
         crate::worker::COLOUR_GEOMETRY_VERSION_FOR_NEW_PASSES,

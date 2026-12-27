@@ -408,6 +408,13 @@ pub(crate) fn session_spans(record: &scancraft_io::capture::CaptureRecord, pass_
     main.into_iter().zip(rgb).collect()
 }
 
+/// Whether a session tracked its Cross Lines dots over their whole range
+/// ([`scancraft_pipeline::PipelineOptions::wide_dots`]); a session from before the rule has no entry
+/// and did not.
+pub(crate) fn session_wide_dots(segment: Option<&scancraft_io::capture::CaptureSegment>) -> bool {
+    segment.and_then(|s| s.settings.get("wide_dots")).and_then(serde_json::Value::as_bool).unwrap_or(false)
+}
+
 /// Whether a recorded session ran the marker detector's line-piece rules: its session settings say
 /// (`marker_line_pieces.enabled`, `scancraft_pipeline::marker_line_pieces_record`); a session
 /// recorded before the rules has no key and replays without them, so its recorded poses are
@@ -865,6 +872,7 @@ pub(crate) fn replay_log(
                 None => session_colour_geometry(s)?,
             },
             hybrid_dots: scancraft_pipeline::hybrid_dots_recorded(s.map_or(&serde_json::Value::Null, |s| &s.settings))?,
+            wide_dots: session_wide_dots(s),
             turntable_pass_region: previous_turntable_region.filter(|_| s.is_some_and(|s| s.continued)),
             ..Default::default()
         };
@@ -1819,6 +1827,15 @@ mod tests {
             scancraft_pipeline::ColourGeometryOptions::recommended()
         );
         assert!(session_colour_geometry(Some(&record(Some(7)))).is_err(), "an unknown version fails the replay, not silently off");
+    }
+
+    #[test]
+    fn a_session_replays_with_the_dot_range_it_ran_with_and_an_old_one_with_the_scans() {
+        let session = |settings: serde_json::Value| scancraft_io::capture::CaptureSegment { settings, ..Default::default() };
+        assert!(session_wide_dots(Some(&session(serde_json::json!({ "wide_dots": true })))));
+        assert!(!session_wide_dots(Some(&session(serde_json::json!({ "wide_dots": false })))));
+        assert!(!session_wide_dots(Some(&session(serde_json::json!({ "min_mm": 200.0 })))));
+        assert!(!session_wide_dots(None));
     }
 
     #[test]

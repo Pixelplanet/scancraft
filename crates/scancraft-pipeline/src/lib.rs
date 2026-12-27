@@ -471,6 +471,9 @@ pub trait PoseEstimator: Send {
     fn marker_tracker(&self) -> Option<&scancraft_markers::MarkerTracker> {
         None
     }
+    /// Whether the tracker the poses go to has a model, in the world they have put it in (told
+    /// before each frame).
+    fn set_outer_started(&mut self, _started: bool) {}
     /// The tracker must first find its place in a model it holds or was seeded with
     /// (`Tracker::is_locating`; [`PassPipeline::start_locating`]). Returns whether this
     /// estimator's poses are in the tracker's frame from now on, so a fixed one may serve as the
@@ -1277,6 +1280,7 @@ impl PassPipeline {
             p.set_object_only(object.is_some());
             let pose_prepared = prepared.as_mut().and_then(|pf| pf.pose.take());
             let start = p.is_colour().then(std::time::Instant::now);
+            p.set_outer_started(tracker.has_model());
             let result = p.estimate_prepared(frame, &geometry, &tracker.current_pose, pose_prepared);
             self.color_estimate_ms = start.map(|t| t.elapsed().as_secs_f32() * 1000.0);
             result
@@ -1709,6 +1713,11 @@ pub struct PipelineOptions {
     /// ([`hybrid_dots_default`]). `Off` (the default) drops them, as every pass captured before
     /// the rule did. The capture record keeps it per session (`hybrid_dots`).
     pub hybrid_dots: hybrid::DotFill,
+    /// Cross Lines + Color / Feature ([`wide_dots_default`]): a handheld pass tracks on the dot
+    /// pattern over its whole range, not only the scan's distance range, and a dot model started
+    /// before the projector was lit is given up. Off by default, as every pass captured before the
+    /// rule ran; the capture record keeps it per session (`wide_dots`).
+    pub wide_dots: bool,
     /// Colour tracking: the picture-only part of the colour observation (greyscale, corners,
     /// descriptors) is found ahead on the frame pool while the frames wait for the live AI mask
     /// (`mask_wait.rs`), instead of on the scan worker's thread when the frame is placed. Off by
@@ -1716,6 +1725,12 @@ pub struct PipelineOptions {
     /// either way (the tracker uses prepared features only when they match the detector settings
     /// the frame needs), so a replay never names it.
     pub colour_ahead: bool,
+}
+
+/// Whether a new capture with `config` tracks by [`PipelineOptions::wide_dots`]: every one that
+/// tracks on the dot pattern (`docs/reports/2026-12-27-cross-lines-desk.md`).
+pub fn wide_dots_default(config: &ScanConfig) -> bool {
+    config.light == LightSource::CrossLines && matches!(config.tracking, TrackingMode::Color | TrackingMode::Feature)
 }
 
 /// What a Hybrid HD capture does with pixels whose fringes are too weak to read: in a pass that
@@ -1928,6 +1943,15 @@ fn laser_depth(pattern: scancraft_laser::Pattern, choice: &LaserPlanesChoice, op
 /// VCSEL Rapid working range, mm: Revo Scan 6 sends `0x707 200 600` for it (capture 2026-11-01).
 pub const VCSEL_RANGE_MM: (f32, f32) = (200.0, 600.0);
 
+/// The distances the dot pattern of Cross Lines + Color / Feature is matched over. `wide`: a scanner
+/// moved around a still scene tracks on everything the pattern reaches; the user's distance range
+/// decides only which laser points are kept. With a turntable the range stays: what is behind the
+/// object does not move with it.
+fn dots_range(config: &ScanConfig, min_mm: f32, max_mm: f32, wide: bool) -> (f32, f32) {
+    let (lo, hi) = (min_mm.max(VCSEL_RANGE_MM.0), max_mm.min(VCSEL_RANGE_MM.1));
+    if (wide && config.turntable_mode == TurntableMode::HandheldFreeform) || lo + 20.0 > hi { VCSEL_RANGE_MM } else { (lo, hi) }
+}
+
 /// [`pipeline_for`] with explicit options.
 pub fn pipeline_with(config: &ScanConfig, min_mm: f32, max_mm: f32, options: &PipelineOptions) -> Result<PassPipeline, String> {
     let depth: Box<dyn DepthSource> = match config.light {
@@ -1974,19 +1998,12 @@ pub fn pipeline_with(config: &ScanConfig, min_mm: f32, max_mm: f32, options: &Pi
         }
     };
     let pose: Option<Box<dyn PoseEstimator>> = match config.tracking {
-        // Cross Lines + Color: the driver streams lines + dots; tracking (colour features and
-        // geometry) runs on the dots, the model is fused from the lines (`dots.rs`).
-        TrackingMode::Color if config.light == LightSource::CrossLines => {
-            let (lo, hi) = (min_mm.max(VCSEL_RANGE_MM.0), max_mm.min(VCSEL_RANGE_MM.1));
-            let (lo, hi) = if lo + 20.0 <= hi { (lo, hi) } else { VCSEL_RANGE_MM };
-            Some(Box::new(dots::DotsPose::new(lo, hi, true)))
-        }
-        // Cross Lines + Feature: the same lines + dots stream, tracked on the geometry of the
-        // dots alone (no colour camera, no stickers); the model is fused from the lines.
-        TrackingMode::Feature if config.light == LightSource::CrossLines => {
-            let (lo, hi) = (min_mm.max(VCSEL_RANGE_MM.0), max_mm.min(VCSEL_RANGE_MM.1));
-            let (lo, hi) = if lo + 20.0 <= hi { (lo, hi) } else { VCSEL_RANGE_MM };
-            Some(Box::new(dots::DotsPose::new(lo, hi, false)))
+        // Cross Lines + Color / Feature: the driver streams lines + dots; tracking (geometry, with
+        // Color also colour features) runs on the dots, the model is fused from the lines (`dots.rs`).
+        TrackingMode::Color | TrackingMode::Feature if config.light == LightSource::CrossLines => {
+            let (lo, hi) = dots_range(config, min_mm, max_mm, options.wide_dots);
+            let dots = dots::DotsPose::new(lo, hi, config.tracking == TrackingMode::Color);
+            Some(Box::new(if options.wide_dots { dots.starting_again() } else { dots }))
         }
         TrackingMode::Feature => None,
         // Marker tracking; Global Marker runs the step `options.global_markers` names.
@@ -2310,6 +2327,27 @@ mod tests {
         for tracking in [TrackingMode::Marker, TrackingMode::GlobalMarker] {
             let marker = ScanConfig { tracking, ..ScanConfig::default() };
             assert_eq!(pipeline_for(&marker, 150.0, 400.0).unwrap().pose.unwrap().name(), "markers");
+        }
+    }
+
+    /// A scanner moved by hand tracks on all the dots reach; the turntable keeps the range (what is
+    /// behind the object stands still), and so does every pass from before the rule.
+    #[test]
+    fn a_handheld_cross_lines_pass_tracks_on_the_whole_dot_range() {
+        let config = ScanConfig { light: LightSource::CrossLines, tracking: TrackingMode::Feature, ..ScanConfig::default() };
+        assert_eq!(dots_range(&config, 200.0, 350.0, true), VCSEL_RANGE_MM);
+        assert_eq!(dots_range(&config, 200.0, 350.0, false), (200.0, 350.0));
+        assert_eq!(dots_range(&config, 700.0, 900.0, false), VCSEL_RANGE_MM);
+        let turntable = ScanConfig { turntable_mode: TurntableMode::TurntableContinuous, ..config.clone() };
+        assert_eq!(dots_range(&turntable, 150.0, 350.0, true), (200.0, 350.0));
+        assert!(!PipelineOptions::default().wide_dots);
+        for (light, tracking, wide) in [
+            (LightSource::CrossLines, TrackingMode::Color, true),
+            (LightSource::CrossLines, TrackingMode::Feature, true),
+            (LightSource::CrossLines, TrackingMode::Marker, false),
+            (LightSource::HybridHd, TrackingMode::Feature, false),
+        ] {
+            assert_eq!(wide_dots_default(&ScanConfig { light, tracking, ..ScanConfig::default() }), wide, "{light:?} {tracking:?}");
         }
     }
 

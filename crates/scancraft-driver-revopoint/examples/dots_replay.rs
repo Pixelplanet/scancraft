@@ -54,14 +54,19 @@ fn main() {
     let limit: usize = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(usize::MAX);
     let config = ScanConfig { light: LightSource::CrossLines, tracking: TrackingMode::Color, ..ScanConfig::default() };
 
-    // The app's default depth window; the dot tracker inside the pipeline clips it to the VCSEL
-    // range, and the side trackers below use the same window.
-    let (min_mm, max_mm) = (150.0, 450.0);
-    let mut pipeline = scancraft_pipeline::pipeline_for(&config, min_mm, max_mm).expect("pipeline");
+    // As the app runs a new handheld pass at its default distance range: the scanner's own laser
+    // model, tracking on everything the dots reach. The side trackers below do the same.
+    let options = scancraft_pipeline::PipelineOptions {
+        laser: scancraft_pipeline::LaserPlanesChoice::Online,
+        laser_metro: calibration.blue.as_ref().and_then(|b| scancraft_laser::metro::MetroModel::parse(&b.metro_extra).ok()),
+        wide_dots: true,
+        ..Default::default()
+    };
+    let mut pipeline = scancraft_pipeline::pipeline_with(&config, 150.0, 450.0, &options).expect("pipeline");
     let mut tracker = Tracker::new();
-    let (lo, hi) = (f32::max(min_mm, VCSEL_RANGE_MM.0), f32::min(max_mm, VCSEL_RANGE_MM.1));
-    let mut with_colour = DotsPose::new(lo, hi, true);
-    let mut geometry_only = DotsPose::new(lo, hi, false);
+    let (lo, hi) = VCSEL_RANGE_MM;
+    let mut with_colour = DotsPose::new(lo, hi, true).starting_again();
+    let mut geometry_only = DotsPose::new(lo, hi, false).starting_again();
     // Ungated: the raw dot-depth point count of every frame.
     let mut dots = DotsDepth::new(lo, hi);
     let empty = FrameGeometry { cloud: PointCloud::new(), depth: None, depth_cropped: false };
