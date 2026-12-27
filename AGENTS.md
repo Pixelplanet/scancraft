@@ -1433,3 +1433,14 @@ driver 71 + revopoint 213, app 1013 passed, Windows cross-check exit 0. No Windo
   check exit 0. Found on the way: restoring mutated files with preserved mtimes made cargo reuse
   the mutated build for later runs — one suite run was invalidated this way and re-run clean
   after touching the sources.
+- 2026-12-27 (agent pool, branch `agent/j-20261227-053524-0a47`) — **Check Pass judges a gap side by
+  its own view difference** (report `2026-12-26-check-pass-button.md`, section "Gaps and drift"): the
+  first gap-aware version is out; linking, grouping, solving, the main part and `max_set_aside` are the
+  base check's, and only the set-aside verdict changed — fit alone may set a part aside only against
+  right pairs of this pass whose views differ as much, seen-through against their share, and where the
+  pass measured no such pair the part stays. On drift+gap scenes (300-1000 frames, 5-15° drift, 5-15
+  gaps) the base and the new rule repair all nine completely while the first version set up to 391
+  frames aside and left 44-100 % wrong; `hard_passes` seeds 1/9/6111 are bit for bit unchanged; the app
+  gap test leaves good passes whole and sets no good frame aside in 30 counter-cases. Known
+  consequence: a side turned 90° (or 12° across a long gap) can be left not checked when the pass's own
+  right pairs at that view difference fit or see through as poorly.

@@ -1901,6 +1901,12 @@ Open:
   pictures, every refusal); the nine private real passes of the library report have not been through the
   button, and the card has not been clicked through in a Windows window (screenshots under Xvfb at
   1600×1000 and 1024×700, `docs/design/check-pass/`).
-- **The check itself decides as the library does** (`crates/scancraft-refine/src` unchanged but for plain
-  accessors); its known limits stay the library report's (a 10° jump half-way and a half pass turned by 72°
-  can be left wrong or worse while reported as changed; finding 6 of the third review).
+- **The check judges a part that would be set aside against right pairs of this pass whose views
+  differ as much** (report `2026-12-26-check-pass-button.md`, section "Gaps and drift"): fit alone may
+  set it aside only where the pass measured such pairs, seen-through against their share, and where it
+  measured none the part stays where it is stored. Linking, grouping, solving, the main part and
+  `max_set_aside` are the base check's; no rule looks at gaps. Known limits: a side turned 12° across a
+  long gap, or 90° on the block scenes, can be left not checked when the pass's own right pairs at that
+  view difference fit or see through as poorly (the app gap test and the review matrix count these); a
+  10° jump half-way and a half pass turned by 72° can still be left wrong or worse while reported as
+  changed (finding 6 of the third review).
