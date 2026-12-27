@@ -257,7 +257,9 @@ is fixed on this branch, what does not is written down here.
   the repair-quality assert instead of fixing it. The real fix is making these tests' data
   independent of wall-clock load (the simulator drops frames when the worker cannot keep up) —
   open, not attempted here. `round2_discard_result_closes_the_tab` captures Full-field HD +
-  Feature and touches no code this diff changes.
+  Feature and touches no code this diff changes; in the second suite run (exact pushed tree) it
+  passed while the first flake failed at its original assert — the failure set moves with load,
+  not with this diff.
 
 Not re-verified here (reviewer's own notes, not counted as findings): one old fixture section
 (USB · Hybrid HD · Color · colour off) changed order despite the "unchanged" claim; the turntable
@@ -269,10 +271,15 @@ Verification of the fixes (this run):
 - `cargo test --release -j4 -p scancraft-laser -p scancraft-pipeline -p scancraft-driver -p scancraft-driver-revopoint -- --skip discovery`: exit 0, every suite ok — including the new
   `stored_only.rs` (1), `stored_planes.rs` (1) and `cross_lines_feature` (5 passed, 2 ignored
   measurements, both also run green with `--ignored`).
-- App suite `cargo test --release -j4 --no-fail-fast -p scancraft -- --skip discovery`: 1076
-  passed, 2 failed — both the load flakes named above, both green in isolation; every test this
-  diff touches (scan_modes, ui_setup, audit_texts, ui_viewport, ui_shell, replay) passed.
-- `cargo check --target x86_64-pc-windows-gnu -p scancraft --tests`: see the line added after the
-  run.
+- App suite `cargo test --release -j4 --no-fail-fast -p scancraft -- --skip discovery`, run twice:
+  first 1076 passed / 2 failed (both load flakes named above; the helper change was still in that
+  tree), then on the exact pushed tree 1077 passed / 1 failed — only
+  `continued_pass_pictures_move_with_their_own_sessions_frames`, at its original assert (line 288,
+  "the second session stored frames: 1"), while `round2_discard_result_closes_the_tab` passed,
+  so the failure set moves with load, not with this diff. Both flakes green in isolation (re-run
+  three times across the runs); every test in the modules this diff touches (scan_modes, ui_setup,
+  audit_texts, ui_viewport, ui_shell, replay) passed in both runs.
+- `cargo check --target x86_64-pc-windows-gnu -p scancraft --tests`: exit 0 (re-checked
+  scancraft-laser, scancraft-pipeline and the app with these changes).
 
 CROSS FEATURE DONE: works on the simulator (handheld tracking within the Color variant's own limits, round part no worse than Hybrid HD + Feature, loss/return and Stop/Continue pass); review F1/F2 fixed (stored-planes rule, picker keeps Marker), F3 root-caused and pinned (Continue Pass cannot locate in the line model, fuses nothing), F4 corrected; not yet run on the scanner, turntable capture, long-loss re-localisation and Continue Pass locating open
