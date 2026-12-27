@@ -377,13 +377,75 @@ the retaken pictures read "201 frames moved (median 0.09 mm, largest 33.68 mm, l
 turn 1.7°)" at 1024×700, where the longer toast wraps the status bar to two lines and the card
 body scrolls one row earlier; every answer the card shows is the library's own.
 
+## Gaps and drift: the verdict about a part (2026-12-27)
+
+Real passes are hand-held or on a turntable, have many small gaps (skipped pictures) and stored
+poses that drift by a few degrees. A first gap-aware version of the check cut such passes at every
+gap and judged the pieces against the first piece; on real passes it set good frames aside (952 of
+1181 on one pass). That version is taken out again. The check is the base one plus one change, in
+`crates/scancraft-refine/src/refine.rs`:
+
+- Linking, grouping, solving, the choice of the main part and `max_set_aside` are exactly the
+  base's. No rule looks at gaps; every part is judged the same way, with or without one.
+- Fit alone may set a part aside only where the pass itself measured right pairs whose views
+  differ as much as the compared pairs (`ViewExpectation`: registered pairs whose fit confirms the
+  stored poses, binned by the turn between the views; the expected fit and seen-through share are
+  their median and 80th percentile, clamped to the pass-wide usual limits). Where the pass measured
+  no such pair, fit alone says nothing: the part is not checked and stays where it is stored.
+- Seen-through surface may still set a part aside alone, as in the base, but against the share of
+  right views that differ as much (the base limit where none exists).
+- Another place that fits clearly better still repairs the part, as in the base.
+
+A pass whose frames all hold together in one group never reaches this verdict, so it gives the
+base's result bit for bit. A pass that splits into parts without gaps (look-alike views,
+see-through) is judged by the new rule too; that is the one place a gap-less pass can differ from
+the base, and it is the intended change.
+
+Measured on the simulator, base beside new, same seeds:
+
+- Drift scenes (`gap_passes --drift yes`: nine bracket passes of 300-1000 frames, 5-15° smooth
+  drift, 5-15 gaps of 3-12 frames at random places, two with a 10° jump in the middle). The first
+  gap-aware version (cdb9a53a) sets 0-391 frames aside per scene and leaves 44-100 % wrong — the
+  same failure as on the real passes, so the scenes are a fair copy. The base repairs all nine
+  completely (0 set aside, 0 % wrong after); the new rule does the same (0 set aside, 0 % wrong,
+  worst 0.20° / 1.6 mm).
+- App test `a_good_pass_with_gaps_is_left_as_it_is`: six gap patterns on a 105-frame simulator
+  pass, started from the exact poses. The base changes five of six (it sets the smaller side aside
+  on a 60-68 % fit); the new rule leaves all six unchanged. Thirty counter-cases (the smaller side
+  turned 3/6/12° or shifted 5/15 mm) are counted without a fixed frame of reference: the base finds
+  24, the new rule 21, and neither sets a good frame aside. The three the new rule leaves are
+  turn-12 cases across long gaps, where the pass's own right pairs at that view difference fit as
+  poorly as the wrong side does; fit alone says nothing there and the side is left not checked
+  rather than cut on the pass-wide bar — the bar that set good sides aside.
+- `hard_passes` seeds 1, 9 and 6111 against the saved baselines: 247 cases each, not one changed
+  (bit for bit).
+- `review_passes` matrix (block, brick × seeds 4411/5522/6633 × twice,gap × good, sym, jumpturn,
+  driftturn, fifthturn): 48 of 60 cases identical. The 12 that differ are all block sym/jumpturn
+  (a 90° fault): the base sets the turned half aside (60 or 100 frames, no good frame among them,
+  wrong after 0 %), the new rule leaves it not checked (wrong stays 30-50 %) because the pass's own
+  right pairs at that view difference see through as much (2.5 %) as the turned half does. Brick
+  and the 72° fifthturn cases are unchanged (both cut). No case sets aside more frames than the
+  base, and no good frame is set aside in either.
+- Gap table (`gap_passes`, lengths 4/8/16/32/48 at a third, half and two thirds, bracket, block,
+  brick): good cases preserved 45/45 in both. Most fault cells are identical; the differences are
+  at block's long gaps, where the base cuts a side (in some cells the good side — the main part is
+  chosen by point count, as in the base, and the see-through there is 34 %, condemnable under any
+  limit) and the new rule refuses some of those cuts (block gap 32 at half, shift 15: base sets 37
+  good frames aside, new sets none) and matches others. No cell sets aside more in the new rule.
+- Three library tests in `crates/scancraft-refine/tests/checks.rs` pinned the old verdict and now
+  pin this rule instead: a 180°-turned side is still set aside where the pass's own right pairs at
+  its view turns fit well, a 90°-turned side on the sparse block scenes stays not checked (no right
+  frame set aside, the wrong share not rising, the pass says it was left as stored), and
+  `max_set_aside` still refuses when the condemned parts hold too much of the pass.
+
 ## What is left
 
 - Not tried on real passes or with a real scanner: the app tests run on the simulator; the nine
   private real passes of `2026-12-24-pass-check-real.md` have not been through the button, and the
   card has not been clicked through in a Windows window (screenshots under Xvfb only).
-- The check itself decides as the library does (`crates/scancraft-refine/src` unchanged but for
-  the plain accessors `refusal_facts`, `Report::judged`, `Report::found_good`,
-  `Report::partly_judged`); its known limits stay the library report's.
+- The check judges a part that would be set aside against right pairs of this pass whose views
+  differ as much (section "Gaps and drift" above); its other known limits stay the library report's.
+  Known consequence: a side turned 90° can be left not checked when the pass's own right pairs at
+  that view difference see through as much (the review matrix's block sym/jumpturn cases).
 - Building the new surface at the end of the run cannot be interrupted: Cancel during it drops the
   result when it lands.

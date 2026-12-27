@@ -602,8 +602,16 @@ impl Pass<'_> {
         Ok(found)
     }
 
-    /// Looks at the pairs between two sets of frames: free space and fit, summed up.
-    fn between(&self, poses: &[Pose], a: &[usize], b: &[usize]) -> Evidence {
+    /// Looks at the pairs between two sets of frames: free space and fit, summed up. With a
+/// [`ViewExpectation`], each compared pair also carries what right pairs of this pass show at its
+    /// own difference between the views.
+    fn between(
+        &self,
+        poses: &[Pose],
+        a: &[usize],
+        b: &[usize],
+        view: Option<&ViewExpectation>,
+    ) -> Evidence {
         let mut pairs: Vec<(usize, usize)> = Vec::new();
         for &i in a {
             for &j in b {
@@ -626,19 +634,16 @@ impl Pass<'_> {
             })
             .collect();
         shared = spread(&shared, self.s.group_pairs);
-        let looks: Vec<(Look, f64)> = shared
+        let looks: Vec<(Look, f64, f64)> = shared
             .par_iter()
             .map(|&(i, j)| {
-                look(
-                    &self.frames[i],
-                    &self.frames[j],
-                    &self.rel(poses, i, j),
-                    &self.s.pair,
-                )
+                let rel = self.rel(poses, i, j);
+                let (l, q) = look(&self.frames[i], &self.frames[j], &rel, &self.s.pair);
+                (l, q, rel.angle_deg())
             })
             .collect();
         let mut e = Evidence::default();
-        for (l, quality) in looks {
+        for (l, quality, turn) in looks {
             let (through, judged) = l.total();
             let fit_judged = l.total_covered();
             e.pairs += 1;
@@ -646,6 +651,18 @@ impl Pass<'_> {
             e.judged += judged;
             e.fit_judged += fit_judged;
             e.fits += quality * fit_judged as f64;
+            if let Some(view) = view {
+                e.has_view = true;
+                if let Some((expected_q, expected_t)) = view.at(turn) {
+                    e.ref_pairs += 1;
+                    e.ref_judged += judged;
+                    e.ref_through += through;
+                    e.ref_expected_through += expected_t * judged as f64;
+                    e.ref_fit_judged += fit_judged;
+                    e.ref_fits += quality * fit_judged as f64;
+                    e.ref_expected_fits += expected_q * fit_judged as f64;
+                }
+            }
         }
         e
     }
@@ -712,7 +729,14 @@ impl Pass<'_> {
     /// placed it by surface it did not see. Among the places that do not contradict, the one the
     /// evidence fits best comes first, so a group whose stored place fits best stays where it was
     /// stored instead of being carried off by a far frame's correction.
-    fn places(&self, part: &[usize], main: &[usize], poses: &[Pose], usual: &Usual) -> Vec<Place> {
+    fn places(
+        &self,
+        part: &[usize],
+        main: &[usize],
+        poses: &[Pose],
+        usual: &Usual,
+        view: Option<&ViewExpectation>,
+    ) -> Vec<Place> {
         let seen = spread(part, 12);
         let shared: Vec<f64> = main
             .par_iter()
@@ -760,7 +784,7 @@ impl Pass<'_> {
             }
             let mut there = poses.to_vec();
             part.iter().for_each(|&i| there[i] = at(&motion, i));
-            let evidence = self.between(&there, part, main);
+            let evidence = self.between(&there, part, main, view);
             places.push(Place {
                 from,
                 motion,
@@ -850,6 +874,20 @@ pub(crate) struct Evidence {
     pub judged: usize,
     pub fit_judged: usize,
     pub fits: f64,
+    /// Set when the pairs were summed with a [`ViewExpectation`]: the verdict then judges fit and
+    /// empty space against right pairs of this pass at the same difference between the views,
+    /// not against neighbours alone. Without it the verdicts are exactly the base ones.
+    has_view: bool,
+    /// Compared pairs with a right-view reference at their own turn, and their sums: actual and
+    /// expected seen-through (weighted by judged points) and actual and expected fit (weighted by
+    /// covered points). Pairs without a reference keep the pass's usual limits.
+    ref_pairs: usize,
+    ref_judged: usize,
+    ref_through: usize,
+    ref_expected_through: f64,
+    ref_fit_judged: usize,
+    ref_fits: f64,
+    ref_expected_fits: f64,
 }
 
 impl Evidence {
@@ -861,6 +899,16 @@ impl Evidence {
         self.fits / self.fit_judged.max(1) as f64
     }
 
+    /// The fit of the referenced pairs and the fit right pairs show at the same view difference.
+    fn referenced_quality(&self) -> Option<(f64, f64)> {
+        (self.ref_fit_judged > 0).then(|| {
+            (
+                self.ref_fits / self.ref_fit_judged as f64,
+                self.ref_expected_fits / self.ref_fit_judged as f64,
+            )
+        })
+    }
+
     fn contradicts_by_free_for(&self, group_len: usize, s: &Settings, usual: &Usual) -> bool {
         if group_len <= 2 && self.pairs < 4 {
             return false;
@@ -869,13 +917,29 @@ impl Evidence {
         let min_judged = scale * s.min_judged;
         let through_scale = scale as f64;
         let has_free = self.judged >= min_judged;
-        let has_fit = self.fit_judged >= min_judged;
-        let through = self.conflict() - 2.0 * usual.through;
+        if !self.has_view {
+            let has_fit = self.fit_judged >= min_judged;
+            let through = self.conflict() - 2.0 * usual.through;
+            return has_free
+                && (through > through_scale * s.contradict_through_alone
+                    || (has_fit
+                        && through > through_scale * s.contradict_through
+                        && self.quality() < s.contradict_quality * usual.quality));
+        }
+        // Seen-through may still condemn alone, as in the base, but the share it is measured
+        // against is that of right pairs whose views differ as much; where the pass measured no
+        // such pair, the usual share stays the limit.
+        let expected = (self.ref_expected_through
+            + (self.judged - self.ref_judged) as f64 * usual.through)
+            / self.judged.max(1) as f64;
+        let through = self.conflict() - 2.0 * expected;
+        let fit = self
+            .referenced_quality()
+            .filter(|_| self.ref_fit_judged >= min_judged)
+            .is_some_and(|(q, expected_q)| q < s.contradict_quality * expected_q);
         has_free
             && (through > through_scale * s.contradict_through_alone
-                || (has_fit
-                    && through > through_scale * s.contradict_through
-                    && self.quality() < s.contradict_quality * usual.quality))
+                || (fit && through > through_scale * s.contradict_through))
     }
 
     fn contradicts_for(&self, group_len: usize, s: &Settings, usual: &Usual) -> bool {
@@ -892,9 +956,19 @@ impl Evidence {
         } else {
             s.contradict_quality_alone
         };
-        let has_fit = self.fit_judged >= min_fit;
-        self.contradicts_by_free_for(group_len, s, usual)
-            || (has_fit && self.quality() < q_bar * usual.quality)
+        if !self.has_view {
+            let has_fit = self.fit_judged >= min_fit;
+            return self.contradicts_by_free_for(group_len, s, usual)
+                || (has_fit && self.quality() < q_bar * usual.quality);
+        }
+        // Fit alone may set a part aside only where the pass measured right pairs whose views
+        // differ as much, and only when it is clearly worse than they are. Where it measured no
+        // such pair, fit alone says nothing: the part is not checked and stays where it is stored.
+        let fit_alone = self
+            .referenced_quality()
+            .filter(|_| self.ref_fit_judged >= min_fit)
+            .is_some_and(|(q, expected_q)| q < q_bar * expected_q);
+        self.contradicts_by_free_for(group_len, s, usual) || fit_alone
     }
 
     #[cfg(test)]
@@ -1306,6 +1380,7 @@ fn run(
     let mut links: Vec<Link> = Vec::new();
     let mut parts: Vec<Vec<usize>> = Vec::new();
     let mut usual: Option<Usual> = None;
+    let mut view: Option<ViewExpectation> = None;
     let mut frame_q: Vec<f64> = Vec::new();
     let mut loosened = false;
     // The second round finds the partners the first solution brings together. More follow as long as
@@ -1349,6 +1424,7 @@ fn run(
             }
             u
         });
+        view.get_or_insert_with(|| ViewExpectation::of(pass, &pairs, &found, &u));
         let limits = u.limits(&s.pair);
         let mut poor_fit = 0usize;
         for (&(a, b), pair) in pairs.iter().zip(&found) {
@@ -1451,7 +1527,7 @@ fn run(
                 if g == largest || parts[largest].len() < 3 {
                     continue;
                 }
-                let places = pass.places(part, &parts[largest], &poses, &usual);
+                let places = pass.places(part, &parts[largest], &poses, &usual, None);
                 if let Some(motion) = places[0].motion {
                     part.iter().for_each(|&i| poses[i] = motion.then(&poses[i]));
                 }
@@ -1518,7 +1594,17 @@ fn run(
     let usual = usual.unwrap_or(Usual::NONE);
     trace.say(format!("{usual:?}"));
     Ok((
-        finish(pass, poses, links, parts, last_against, counts, usual, trace)?,
+        finish(
+            pass,
+            poses,
+            links,
+            parts,
+            last_against,
+            counts,
+            usual,
+            view.unwrap_or_else(ViewExpectation::none),
+            trace,
+        )?,
         loosened,
     ))
 }
@@ -1624,6 +1710,101 @@ impl Usual {
             max_through: s.max_through + 2.0 * self.through,
             ..s.clone()
         }
+    }
+}
+
+/// What right pairs of this pass look like at each difference between the views: the fit quality
+/// and the share seen through, binned by the turn between the views. Measured on the registered
+/// pairs whose fit confirms the stored relative pose (it did not have to move to another place),
+/// so a wrong part never sets the bar for judging itself, and no gap detector is needed to tell
+/// right pairs from wrong ones. The limits never tighten against the base ones: the expected fit
+/// is at most the usual one and the expected seen-through share at least the usual one. A bin
+/// with too few pairs is unknown; where the pass measured no right pair near the judged
+/// difference between the views, fit says nothing.
+struct ViewExpectation {
+    quality: Vec<f64>,
+    through: Vec<f64>,
+    known: Vec<bool>,
+}
+
+impl ViewExpectation {
+    /// 5-degree bins over the turns the check compares (max_turn_deg is 50).
+    const BINS: usize = 11;
+    const BIN_DEG: f64 = 5.0;
+    /// A reference bin may be this many bins away from the judged turn.
+    const MAX_BIN_DISTANCE: usize = 1;
+    const MIN_PAIRS: usize = 2;
+
+    fn none() -> Self {
+        Self {
+            quality: vec![0.0; Self::BINS],
+            through: vec![0.0; Self::BINS],
+            known: vec![false; Self::BINS],
+        }
+    }
+
+    fn of(pass: &Pass, pairs: &[(usize, usize)], found: &[Option<Pair>], usual: &Usual) -> Self {
+        let s = &pass.s.pair;
+        let mut qualities: Vec<Vec<f64>> = (0..Self::BINS).map(|_| Vec::new()).collect();
+        let mut throughs: Vec<Vec<f64>> = (0..Self::BINS).map(|_| Vec::new()).collect();
+        for (&(a, b), pair) in pairs.iter().zip(found) {
+            let Some(p) = pair.as_ref() else { continue };
+            if p.partners < s.min_partners
+                || p.rms_mm > s.max_rms_mm
+                || p.lead < s.clear_lead
+                || p.weak >= 4
+            {
+                continue;
+            }
+            // The fit must confirm the stored relative pose, in the directions the surface holds:
+            // a pair whose registration moved to another place is evidence against a wrong part,
+            // not a right reference (the same test `weak_link` uses for a tracker jump).
+            let stored = pass.rel(&pass.poses, a, b);
+            let x = p.on_surface(&stored.then(&p.rel.inverse()));
+            let held = p.directions[p.weak..]
+                .iter()
+                .map(|(d, _)| dot(d, &x).powi(2));
+            if held.sum::<f64>().sqrt() > s.different_mm {
+                continue;
+            }
+            let bin = (p.rel.angle_deg() / Self::BIN_DEG).floor() as isize;
+            if bin < 0 || bin >= Self::BINS as isize {
+                continue;
+            }
+            qualities[bin as usize].push(p.quality);
+            throughs[bin as usize].push(p.look.conflict());
+        }
+        let percentile = |v: &Vec<f64>, part: f64| -> Option<f64> {
+            if v.len() < Self::MIN_PAIRS {
+                return None;
+            }
+            let mut v = v.clone();
+            v.sort_by(f64::total_cmp);
+            Some(v[((v.len() as f64 * part) as usize).min(v.len() - 1)])
+        };
+        let mut out = Self::none();
+        for bin in 0..Self::BINS {
+            if let Some(q) = percentile(&qualities[bin], 0.5) {
+                out.known[bin] = true;
+                out.quality[bin] = q.min(usual.quality);
+                out.through[bin] = percentile(&throughs[bin], 0.8)
+                    .unwrap_or(usual.through)
+                    .max(usual.through);
+            }
+        }
+        out
+    }
+
+    /// The right-view reference at a difference between the views, if the pass measured one near
+    /// it: (expected fit quality, expected share seen through).
+    fn at(&self, turn: f64) -> Option<(f64, f64)> {
+        let bin = (turn / Self::BIN_DEG).floor() as isize;
+        (0..self.known.len())
+            .filter(|&i| {
+                self.known[i] && (i as isize - bin).unsigned_abs() <= Self::MAX_BIN_DISTANCE
+            })
+            .min_by_key(|&i| (i as isize - bin).unsigned_abs())
+            .map(|i| (self.quality[i], self.through[i]))
     }
 }
 
@@ -2155,6 +2336,7 @@ fn finish(
     against: Vec<(usize, usize)>,
     counts: LinkCounts,
     usual: Usual,
+    view: ViewExpectation,
     trace: &mut Trace,
 ) -> Result<Report, Cancelled> {
     let s = pass.s;
@@ -2555,13 +2737,13 @@ fn finish(
             "Placing the parts",
             0.72 + 0.13 * g as f64 / parts.len().max(1) as f64,
         );
-        let mut places = pass.places(part, &main, &poses, &usual);
+        let mut places = pass.places(part, &main, &poses, &usual, Some(&view));
         // Poses that could not be proven may still be right: a group that fits them is not
         // condemned for the main part's own drift.
         let excused = !report.moved
             && largest > s.min_move_mm
             && places.iter().all(|p| p.contradicts)
-            && (pass.places(part, &main, &solved, &usual).iter()).any(|p| !p.contradicts);
+            && (pass.places(part, &main, &solved, &usual, Some(&view)).iter()).any(|p| !p.contradicts);
         for p in &places {
             trace.say(format!(
                 "part at {} ({}), as seen from frame {}: {} pairs, through {:.3} of {}, quality {:.2} of {}{}",
@@ -3020,6 +3202,7 @@ mod tests {
             judged: 0,
             fit_judged: 1000,
             fits: 500.0,
+            ..Default::default()
         };
         assert!(e.contradicts(&Settings::default(), &usual));
     }
@@ -3212,6 +3395,7 @@ mod tests {
             judged: 1000,
             fits: 500.0,
             fit_judged: 1000,
+            ..Default::default()
         };
         assert!(e.contradicts(&s, &usual));
         assert!(!e.contradicts_by_free(&s, &usual));
@@ -3223,6 +3407,7 @@ mod tests {
             judged: 1000,
             fits: 800.0,
             fit_judged: 1000,
+            ..Default::default()
         };
         let clean = Usual {
             quality: 0.9,
@@ -3237,8 +3422,114 @@ mod tests {
             judged: 1000,
             fits: 400.0,
             fit_judged: 1000,
+            ..Default::default()
         };
         assert!(clear.contradicts_for(1, &s, &clean));
+    }
+
+    #[test]
+    fn fit_alone_needs_right_pairs_of_this_pass_whose_views_differ_as_much() {
+        let s = Settings::default();
+        let usual = Usual {
+            quality: 0.9,
+            through: 0.003,
+        };
+        // The base condemns this fit alone (0.30 against the 0.63 bar).
+        let poor = Evidence {
+            pairs: 6,
+            fits: 300.0,
+            fit_judged: 1000,
+            ..Default::default()
+        };
+        assert!(poor.contradicts(&s, &usual));
+        // With a view expectation but no right pair measured near the judged turn, fit alone says
+        // nothing: the part is not checked and stays where it is stored.
+        let no_reference = Evidence {
+            has_view: true,
+            ..poor
+        };
+        assert!(!no_reference.contradicts(&s, &usual));
+        // Right pairs at the judged turn fit at 0.90: a clearly worse fit still condemns …
+        let referenced = Evidence {
+            pairs: 6,
+            has_view: true,
+            fits: 300.0,
+            fit_judged: 1000,
+            ref_fits: 300.0,
+            ref_fit_judged: 1000,
+            ref_expected_fits: 900.0,
+            ..Default::default()
+        };
+        assert!(referenced.contradicts(&s, &usual));
+        // … a fit as good as theirs does not, even though it is poor against the pass-wide usual.
+        let as_good = Evidence {
+            ref_fits: 850.0,
+            ..referenced
+        };
+        assert!(!as_good.contradicts(&s, &usual));
+        // Too few referenced pairs to judge the fit by: fit alone says nothing again.
+        let few = Evidence {
+            ref_fits: 30.0,
+            ref_fit_judged: s.min_judged - 1,
+            ..as_good
+        };
+        assert!(!few.contradicts(&s, &usual));
+    }
+
+    #[test]
+    fn seen_through_is_measured_against_right_views_that_differ_as_much() {
+        let s = Settings::default();
+        let usual = Usual {
+            quality: 0.9,
+            through: 0.003,
+        };
+        // 1.2 % seen through. The base measure (conflict - 2 * usual.through = 0.006) is over the
+        // alone limit 0.005 and condemns …
+        let e = Evidence {
+            pairs: 6,
+            through: 12,
+            judged: 1000,
+            ..Default::default()
+        };
+        assert!(e.contradicts_by_free(&s, &usual));
+        // … but right pairs whose views differ as much see through 1.0 % themselves, so the
+        // excess (-0.008) is within it and the part stays.
+        let referenced = Evidence {
+            has_view: true,
+            ref_judged: 1000,
+            ref_expected_through: 10.0,
+            ..e
+        };
+        assert!(!referenced.contradicts_by_free(&s, &usual));
+        // A clearly larger share (3 %) still condemns against that reference.
+        let clear = Evidence {
+            through: 30,
+            ..referenced
+        };
+        assert!(clear.contradicts_by_free(&s, &usual));
+        // Where the pass measured no right pair at this turn, the usual share stays the limit.
+        let no_reference = Evidence {
+            has_view: true,
+            through: 12,
+            judged: 1000,
+            ..Default::default()
+        };
+        assert!(no_reference.contradicts_by_free(&s, &usual));
+    }
+
+    #[test]
+    fn view_expectation_looks_only_near_the_judged_turn() {
+        let mut v = ViewExpectation::none();
+        assert_eq!(v.at(12.0), None);
+        v.known[2] = true; // the 10-15 degree bin
+        v.quality[2] = 0.8;
+        v.through[2] = 0.004;
+        assert_eq!(v.at(12.0), Some((0.8, 0.004)));
+        assert_eq!(v.at(7.0), Some((0.8, 0.004)), "one bin away");
+        assert_eq!(v.at(17.0), Some((0.8, 0.004)), "one bin away");
+        assert_eq!(v.at(2.0), None, "two bins away");
+        assert_eq!(v.at(22.0), None, "two bins away");
+        assert_eq!(v.at(60.0), None, "beyond the compared turns");
     }
 
     #[test]
