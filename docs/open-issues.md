@@ -1966,7 +1966,15 @@ per picture (`crates/scancraft-hybrid/src/movement.rs`, `docs/reports/2026-12-27
 passes: 390 lost pictures -> 164, about 12 % more points. New passes record the rule; older ones replay as they ran, and
 Track Again uses it.
 
-Open: the colour picture's own time against the fringes.
+Measured since (`docs/reports/2026-12-27-hybrid-instant.md`, by GPT Astra, no code): the colour picture is taken 1 to 5 ms before the
+fringes, not 30, so colour lies where it belongs. The four fringe pictures span 20 ms; movement leaves a ripple of about 0.07 mm at
+50 mm/s and 0.17 mm at 170 mm/s in one picture, below its noise (0.28 to 0.36 mm). Correcting either changed the scatter of the
+four finished handheld clouds by less than 1 % on average, so both were dropped. Neither is the reason for rough clouds.
+
+**Open, found on the way: turntable passes stand on a knife's edge.** The same slow recordings, with depth changes far below the
+noise: one pass (Feature, nothing lost) came out up to 11 degrees elsewhere, another (Color) lost 183 instead of 34 pictures.
+As recorded, the four Color passes lie 1.7 to 5.6 degrees rms from a steady turn and one of three Feature passes 3.4 (a check
+only, never a pose).
 
 ### 4.25 Continue Pass cannot locate a dot-tracked Cross Lines pass (review F3, 2026-12-27) — fixed, not tried live
 
@@ -1994,3 +2002,55 @@ Open:
   used only at its start): 99 of 214 pictures placed when going on at an early part.
 - Turntable passes in this mode cannot be continued: on the laser lines they never find their place (simulator, 0 pictures
   in 32 runs), and the desk in their pictures stands still while the object turns.
+
+### 4.26 AI Object: easier to reach and use (owner, 2026-12-27) — built, tried with the real models and the simulator, real scan open
+
+The owner's wish: "better integration of the AI object segmentation … more userfriendly to reach and use". Built on
+`agent/ai-easy`: one name and icon on both stages, one box round the object in Clean instead of three steps (lost pictures have no
+vote, everything that goes is red and counted, every way out stops the run), the engine's figures in a closed Details
+fold. On Scan: Capture Everything / Only the Object in Scan Setup and in the card, a large colour picture to mark the
+object in, one state behind every message, what was left out and why after Stop, the object forgotten with the scanner
+and the project. Report: [2026-12-27-ai-object-easy](reports/2026-12-27-ai-object-easy.md). Names and texts:
+`docs/architecture/ui-wording.md` (AI Object, Picture, AI models, Details, Capture, Choose the Object).
+
+Open:
+
+- **Try it with the scanner**: whether the live preview keeps up with the larger picture (also over Wi-Fi), how much of a
+  neighbour comes along while the mask is late, and the message for a computer without a suitable graphics card.
+- **"Not the Object" while scanning** names the object by one point of what was found, so it may shrink to a part; Clean
+  uses the box of what was found.
+- Clean's 3D view while the tool is open (only its pass shown) has no test of its own.
+
+Decided for later, not in this round:
+
+- **A better answer to a single click.** Asking again with a box round the first answer, up to four times, found the
+  whole object for 57 instead of 28 of 100 clicks (small models, Python test); a box drawn by the user is still far better.
+- **Clicking the object in the 3D view** instead of in a picture.
+- **A proposed object without a click** (what stands in the middle, or on the table).
+- **Taking the object over to the next aligned pass**, so that only the first pass needs a click.
+- **The download with progress and Cancel in a slot of its own**, so that other work goes on meanwhile.
+- **Try Again on the processor** when the graphics card fails.
+- **Exclude Area while scanning** (from an older, never merged branch of November): the reverse of Only the Object. The
+  clicked thing (a hand, a holder) is cut out and everything else is captured.
+
+### 4.27 GenCAD and GenCAD-3D: from a scan to an editable CAD model? (user, 2026-12-27) — idea, to be looked into later
+
+The user wants to know whether these two AI models could do something for us. A first look at the papers and project
+pages, nothing tried:
+
+- **GenCAD-3D** (geometry to CAD) is the one that fits: it takes a point cloud (4,096 points in training), one with
+  normals, or a mesh of 2,000-4,000 vertices, and writes a CAD program. Its authors also tested it on 51 printed and laser-scanned
+  parts; the paper reports about 59 % command accuracy and 16 % invalid programs there (numbers from a summary of
+  the paper, to be checked). Code under the MIT licence, weights on Hugging Face (their licence not checked).
+  [Page](https://gencad3d.github.io), [paper](https://arxiv.org/abs/2509.15246), [code](https://github.com/yunomi-git/GenCAD-3D).
+- **GenCAD** (one picture to CAD) was not tested on photos of real objects, and its code states no licence, so none
+  of it may be copied. [Page](https://gencad.github.io), [paper](https://arxiv.org/abs/2409.16294).
+- Both know only sketches of lines, arcs and circles that are extruded, up to 60 commands (stated for GenCAD-3D): no
+  revolves, no fillets. That suits brackets, plates and housings, not free-form parts like a controller or a bent shell.
+
+What would have to be found out: the licence of the weights and the training data; the time per part on a normal graphics
+card (trained on an 80 GB one); what comes out for our own scans of a simple bracket, and how far its surfaces
+are from the scan. A cheap first test needs no change in ScanCraft: export a cleaned mesh, reduce it, run their code on
+a PC with a strong graphics card. Useful at best as a proposal that ScanCraft then fits to the
+scan and measures (planes, cylinders and axes already come from `scancraft-align::fit`), never as the result itself. Related:
+the scan-to-CAD line in `docs/architecture/merge-and-ai.md`.

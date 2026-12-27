@@ -27,7 +27,7 @@ pub fn app_bar(app: &mut ScanCraftApp, root: &mut egui::Ui) {
             None => "Redo (Ctrl+Y)".to_string(),
         };
         let undo = Rect::from_center_size(pos2(x, r.center().y), vec2(32.0, 32.0));
-        if kit::app_bar_button(ui, undo, "undo", &undo_tip, app.history.can_undo() && app.can_edit()).clicked() {
+        if kit::app_bar_button(ui, undo, "undo", &undo_tip, app.undo_ready()).clicked() {
             app.undo();
         }
         x += 32.0;
@@ -995,11 +995,11 @@ fn ribbon_groups_plain(app: &ScanCraftApp) -> Vec<RibbonGroup<'static>> {
                     ),
                     rb(
                         "ai_mask",
-                        "filter",
-                        "AI Mask",
-                        None,
-                        app.ai_mask_open || app.settings.live_ai_segment,
-                        "Live AI mask (experimental): capture only the object you click in the colour view; the AI models are installed from here",
+                        crate::ai_object::ICON,
+                        crate::ai_object::NAME,
+                        app.ai_object_button_blocked(),
+                        app.settings.live_ai_segment,
+                        "Capture only the object you mark in the colour picture (experimental). Press again to show its card, and once more to capture everything",
                     ),
                 ],
             },
@@ -1115,24 +1115,16 @@ fn ribbon_groups_plain(app: &ScanCraftApp) -> Vec<RibbonGroup<'static>> {
                         pressed(Tool::IsolateObject),
                         "Keep the object: the table, marker blocks and loose fragments go. Click a cluster to keep it, Shift+click to leave one out",
                     ),
-                    // Always visible and clickable: without the AI models it opens the install
-                    // dialog instead of doing nothing (the tool card offers it too).
+                    // Without the AI models its card offers to install them, but only for a pass it
+                    // can work on: why it cannot comes first.
                     rb(
                         "ai_segment",
-                        "filter",
-                        "AI Segment",
-                        if app.ai_status.ready {
-                            app.tool_blocked(Tool::AiSegment).filter(|_| !pressed(Tool::AiSegment))
-                        } else if app.busy.is_some() {
-                            Some("Another operation is running")
-                        } else if app.capture != Capture::Idle {
-                            Some("Stop the capture first")
-                        } else {
-                            None
-                        },
+                        crate::ai_object::ICON,
+                        crate::ai_object::NAME,
+                        app.tool_blocked(Tool::AiSegment).filter(|_| !pressed(Tool::AiSegment)),
                         pressed(Tool::AiSegment),
                         if app.ai_status.ready {
-                            "Click an RGB keyframe to pick the object to keep across all keyframes with SAM 2.1"
+                            "Keep the object you mark in a colour picture of the pass; everything else is deleted"
                         } else {
                             crate::ai_pack::INSTALL_TOOLTIP
                         },
@@ -1238,7 +1230,7 @@ pub fn ribbon(app: &mut ScanCraftApp, ui: &mut egui::Ui, rect: Rect) {
             }
         }
         "inset" => app.show_inset = !app.show_inset,
-        "ai_mask" => app.ai_mask_open = !app.ai_mask_open,
+        "ai_mask" => app.press_ai_object(),
         "clear" => app.clear_session(),
         "import_scan" => app.pick(&ui.ctx().clone(), PickPurpose::ImportScans),
         "add_project" => app.pick(&ui.ctx().clone(), PickPurpose::AddProjects),

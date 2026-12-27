@@ -1519,6 +1519,34 @@ driver 71 + revopoint 213, app 1013 passed, Windows cross-check exit 0. No Windo
   its sensor it places 10-17/20; nothing is fused meanwhile (pinned); the fix needs a dot-depth model persisted
   with the pass or rebuilt from its recording. F4: the report's "recovery not merged" reason was wrong (it is in
   the base); the 11-frame Feature-vs-Color difference is measured and open.
+- 2026-12-27 (branch `agent/ai-easy`, part 1) — **AI Object**: one name and icon for "AI Mask" / "AI Segment" on Scan
+  and Clean (`ai_object.rs`, `ui-wording.md`), engine words only in a closed `kit::details` fold, AI Models dialog
+  reworded. Clean: one click finds the object in all pictures by itself; pictures without it have no vote and are
+  counted; everything that goes is red; Cancel, closing, another tool and Undo stop the run between pictures (Undo and
+  the tool follow when it ended); starts on the best picture, works on the selected pass, offers the next one. The
+  models sit behind `ai_segment::PictureFinder`, tests use a stand-in. Not tried with the real models or in a window.
+  Left out: open-issues 4.26.
+- 2026-12-27 (branch `agent/ai-easy`, part 2) — **AI Object on Scan**: "Capture: Everything / Only the Object" in Scan
+  Setup and in the card, with the reason and one button where the setup cannot do it; the ribbon button is the switch; a
+  large colour picture to click the object in (`ui_ai_choose.rs`, `app_only_object.rs`); one state behind dock, card,
+  caption and alert; after Stop how many frames were left out and why; the choice ends with the scanner, the tab and the
+  project. What is captured did not change. AI Models from both cards, Remove asks first, the app goes on after an
+  install, tests can no longer touch installed models. Simulator and stand-ins only, layout looked at off screen; real
+  models, scanner and window not tried. Suite 1113 passed, 3 unstable Check Pass tests failed (they pass alone). Report
+  `2026-12-27-ai-object-easy.md`, open-issues 4.26.
+- 2026-12-27 (branch `agent/ai-easy`, review fixes) — Seven review findings, all real, each fixed with a test seen
+  failing without it: Save is grey while AI Object looks for the object (`tool_blocked`; the save was thrown away and
+  `saving` stayed set); "Not the Object" ends with the object; the tooltip of Choose Again tells the truth for a lost
+  object, and the button is not offered where it does nothing; missing faster models are still said after an install
+  from Scan and in the card; "Same object as the last pass" needs that pass; "captured whole" comes before "models not
+  installed". Suite 1120 passed, 2 unstable Check Pass tests failed (they pass alone). Nothing tried in the window.
+- 2026-12-27 (branch `agent/ai-easy`, tried with the real models) — In the app window on a handheld controller scan
+  (Radeon 890M, 512 px models) one click kept 1,580 of 1,878,598 points: one field of the camouflage pattern. Measured on
+  11 views: a click finds the whole object in 28 % (512 px) / 60 % (1024 px), a box in all of them, and the AI's score
+  does not tell the two apart. So the **box comes first** in Clean and Scan and in every text (`ImagePick::corner`,
+  `ui_viewport::object_gesture`); clicks correct it, a box voids earlier clicks (`AiPicking::counting_picks`), and very
+  little kept after clicks alone warns. Same pass with one box: 456,312 points, the whole controller; the other pass
+  422,950. Script steps `aipicture`, `aiclick`, `ainot`, `aibox`, `onlyobject`, `objectpicture`. A real scan is open.
 - 2026-12-27 (branch `agent/combined-1227`) — **Continue Pass for Cross Lines on the dot pattern** (open-issues 4.25;
   report `docs/reports/2026-12-27-cross-lines-feature.md`, last section). The dot model's shape alone does not find the
   place on a desk, so the pass keeps the corners of its colour pictures (`scancraft-slam/src/place.rs`,

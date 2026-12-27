@@ -3562,12 +3562,14 @@ impl ScanCraftApp {
             self.say(Tone::Warning, format!("{} opens when possible: {why}", opened.path.display()));
             return;
         }
+        // An object chosen for the empty project is not the opened one's.
+        self.forget_chosen_object();
         // An empty tab's own folder or bundle (nothing unsaved in it) is let go.
         std::mem::take(&mut self.project.store).close();
         self.clear_previews();
         self.picking = None;
         self.object_picking = None;
-        self.ai_picking = None;
+        self.drop_ai_picking();
         self.plane_cut = None;
         self.highlight = None;
         self.passes.clear();

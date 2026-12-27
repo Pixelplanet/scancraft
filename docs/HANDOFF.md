@@ -109,8 +109,8 @@ What is new since the 2026-12-02 note:
   grid), hole-by-hole picking in Fill Holes, and Make Solid's **Close tunnels** option (handle
   surgery, off by default because it can also close real holes scanned from one side: genus
   10 → 4 on the real shell in 5-7 s).
-- **AI:** the AI-model installer task and the AI Segment / live-mask entry points
-  ([report](reports/2026-12-02-ai-entry.md)); the MCP tool catalogue is a design with measured
+- **AI:** the AI-model installer task and AI Object on Clean and Scan (named AI Segment / live AI mask
+  until 2026-12-27; [report](reports/2026-12-02-ai-entry.md)); the MCP tool catalogue is a design with measured
   use cases ([architecture/ai-agent-tools.md](architecture/ai-agent-tools.md)).
 - **Scanner guide:** a manual and conformance kit for bringing up another scanner
   ([guides/adding-a-scanner.md](guides/adding-a-scanner.md)); no third-party driver has been

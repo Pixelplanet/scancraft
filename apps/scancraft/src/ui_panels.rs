@@ -734,6 +734,12 @@ fn empty_row_at(ui: &mut egui::Ui, depth: usize, text: &str) {
     ui.painter().text(pos2(x, rect.center().y), egui::Align2::LEFT_CENTER, text, egui::FontId::proportional(t.font_body), t.text_dim);
 }
 
+/// Icon and title of the Scan stage's card. The Pass finished strip comes first in the card, so its
+/// title; × dismisses that part first, then AI Object.
+pub(crate) fn scan_card_title(app: &ScanCraftApp) -> (&'static str, &'static str) {
+    if app.ai_mask_open && !scan_strip_visible(app) { (crate::ai_object::ICON, crate::ai_object::NAME) } else { ("capture", "Pass finished") }
+}
+
 /// The properties card: the open tool's parameters, else the stage's settings, then the
 /// selection's facts.
 pub fn properties(app: &mut ScanCraftApp, ctx: &egui::Context, bounds: Rect) -> Rect {
@@ -759,7 +765,7 @@ pub fn properties(app: &mut ScanCraftApp, ctx: &egui::Context, bounds: Rect) -> 
     let max_h = bounds.height().max(80.0);
     let tool = app.tool;
     // The card exists only while it has something to say: a tool, a proposal waiting for a
-    // decision, the Scan stage's Pass finished / AI Mask card, the Connect stage's scanner card.
+    // decision, the Scan stage's Pass finished / AI Object card, the Connect stage's scanner card.
     // (A selected pass or frame is the inspector's, `inspector`.)
     let pending = app.align_preview.is_some() || app.poses_preview.is_some() || app.orient_preview.is_some();
     let scan_card = tool.is_none() && app.stage == Stage::Scan && (app.ai_mask_open || scan_strip_visible(app));
@@ -772,8 +778,10 @@ pub fn properties(app: &mut ScanCraftApp, ctx: &egui::Context, bounds: Rect) -> 
         Some(tool) => (tool.icon(), tool.title().to_string()),
         None => match app.stage {
             Stage::Connect => ("drive", "Scanner".to_string()),
-            // The strip comes first in the card, so its title; × dismisses that part first, then the AI Mask.
-            Stage::Scan => ("capture", if app.ai_mask_open && !scan_strip_visible(app) { "AI Mask".to_string() } else { "Pass finished".to_string() }),
+            Stage::Scan => {
+                let (icon, title) = scan_card_title(app);
+                (icon, title.to_string())
+            }
             Stage::Align => ("align", "Alignment".to_string()),
             Stage::Clean => ("filter", "Cleaning".to_string()),
             Stage::Mesh => ("mesh_body", "Mesh".to_string()),
@@ -813,25 +821,27 @@ pub fn properties(app: &mut ScanCraftApp, ctx: &egui::Context, bounds: Rect) -> 
                 } else {
                     None
                 };
+                let ai_warning = if tool == Some(Tool::AiSegment) { app.keep_object_warning() } else { None };
                 let datum_why = if tool == Some(Tool::Datums) { app.datum_apply_blocked() } else { None };
                 let actions = if let Some(tool) = tool {
                     let blocked = app.tool_blocked(tool);
                     let bad_ip = tool == Tool::ConnectIp && !app.ip_valid();
                     let few_pairs = matches!(tool, Tool::PointPairs(_)) && app.picked_pairs().len() < 3;
                     let scale_why = if matches!(tool, Tool::Scale(_)) { app.scale_apply_blocked() } else { None };
-                    let no_ai_object = tool == Tool::AiSegment && app.ai_picking.as_ref().is_none_or(|a| a.kept_count() == 0);
+                    let ai_why = if tool == Tool::AiSegment { app.keep_object_blocked() } else { None };
                     let plane_why = if tool == Tool::PlaneCut { app.plane_apply_blocked() } else { None };
                     let proposal_why = app.proposal_apply_blocked(tool).or(app.hand_apply_blocked());
                     let label = match tool {
                         Tool::ConnectIp => "Connect",
                         Tool::Export(_) => "Export",
                         Tool::PointPairs(_) => "Align",
-                        Tool::AiSegment => "Keep object",
+                        Tool::AiSegment => "Keep Object",
                         _ => "Apply",
                     };
                     kit::Actions {
-                        primary: Some((label, blocked.is_none() && !bad_ip && !few_pairs && !no_ai_object && pairs_err.is_none() && datum_why.is_none() && scale_why.is_none() && plane_why.is_none() && proposal_why.is_none())),
-                        primary_tip: blocked
+                        primary: Some((label, blocked.is_none() && !bad_ip && !few_pairs && ai_why.is_none() && pairs_err.is_none() && datum_why.is_none() && scale_why.is_none() && plane_why.is_none() && proposal_why.is_none())),
+                        primary_tip: ai_why
+                            .or(blocked)
                             .or(bad_ip.then_some("Enter a valid address"))
                             .or(few_pairs.then_some("Pick at least 3 pairs"))
                             .or(pairs_err.as_deref())
@@ -839,7 +849,7 @@ pub fn properties(app: &mut ScanCraftApp, ctx: &egui::Context, bounds: Rect) -> 
                             .or(scale_why)
                             .or(plane_why)
                             .or(proposal_why)
-                            .or(no_ai_object.then_some("Click a keyframe and run Propagate all first")),
+                            .or(ai_warning.as_deref()),
                         cancel: Some("Cancel"),
                         ..Default::default()
                     }
@@ -884,7 +894,7 @@ pub fn properties(app: &mut ScanCraftApp, ctx: &egui::Context, bounds: Rect) -> 
 }
 
 /// The × of the Scan stage's right card: one part per press, the one the title names. Closing
-/// the AI Mask must not drop the Pass finished choices (Continue, New Pass), and the other way
+/// AI Object must not drop the Pass finished choices (Continue, New Pass), and the other way
 /// round; the mask itself is a setting and stays on (the dock says so).
 pub(crate) fn close_scan_card(app: &mut ScanCraftApp) {
     if scan_strip_visible(app) {
@@ -1613,6 +1623,20 @@ fn isolate_form(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
     kit::row(ui, "Table", |ui| kit::value_text(ui, &table, !o.current()));
     ui.add_space(t.space_4);
     kit::note(ui, "Red points are deleted: the table and what is left out. Click a cluster in the view to keep it; Shift+click one to leave it out.");
+    if app.ai_object_may_help() {
+        ui.add_space(t.space_4);
+        kit::status_line(ui, "The shape does not say clearly what the object is. AI Object finds it in the colour pictures.", t.warning);
+        let why = app.tool_blocked(Tool::AiSegment);
+        let r = kit::wide_button(ui, "Use AI Object", Button::Normal, why.is_none());
+        let r = match why {
+            Some(why) => grey_because(r, why),
+            None => r.on_hover_text("Close this tool and choose the object in a colour picture instead"),
+        };
+        if r.clicked() {
+            app.open_tool(Tool::AiSegment);
+            return;
+        }
+    }
     ui.add_space(t.space_6);
     let mut remove = None;
     if o.picks.is_empty() {
@@ -1953,7 +1977,7 @@ fn export_form(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
 }
 
 /// The tool card's body when no tool is open: the Connect stage's scanner card, the Scan stage's
-/// Pass finished card (and the AI Mask section when its ribbon button is on), or an Align
+/// Pass finished card (and AI Object's section when its ribbon button is on), or an Align
 /// proposal waiting for a decision. Everything else the stage says is in the context dock.
 fn stage_body(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
     match app.stage {

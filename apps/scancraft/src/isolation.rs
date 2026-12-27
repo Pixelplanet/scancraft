@@ -15,7 +15,7 @@
 //! the "Object" row, a Keep Whole Pass button) before Merge uses the mask.
 //!
 //! A pass whose object the user has set in Clean (Plane Cut with its isolation, Isolate Object,
-//! AI Segment, Crop: [`MaskSlot::object_set`]) is not isolated again: every surfel is the object,
+//! AI Object, Crop: [`MaskSlot::object_set`]) is not isolated again: every surfel is the object,
 //! so Align, Merge and Make Solid take the pass as the user left it.
 
 use std::collections::HashMap;

@@ -154,8 +154,11 @@ data or hardware: the real-scan alignment tests (`real_data`, `real_data_trim`, 
 
 ### 1.9 AI
 
-- SAM 2.1 segmentation on ONNX Runtime + DirectML (fast 512 px variant for iGPUs), post-scan AI
-  Segment tool, live AI mask in the Scan stage with gating, model install with consent.
+- SAM 2.1 segmentation on ONNX Runtime + DirectML (fast 512 px variant for iGPUs), AI Object on
+  Clean (one box, all pictures, Keep Object) and on Scan (Capture: Everything / Only the Object, the
+  object marked in a large colour picture; "live AI mask" in older notes), model install with consent.
+  The easier use of both was tested with stand-ins and the simulator only
+  ([reports/2026-12-27-ai-object-easy.md](reports/2026-12-27-ai-object-easy.md)).
   The live mask tracks on the whole scene and fuses only the object (the turntable filter sees the
   whole frame; a "Scene" choice, automatic by default); simulator truth masks measure it without a GPU
   ([reports/2026-12-07-ai-mask-tracking.md](reports/2026-12-07-ai-mask-tracking.md)).

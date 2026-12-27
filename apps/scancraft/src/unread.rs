@@ -43,7 +43,7 @@ impl Part {
             Part::Places => "the stored places",
             Part::MarkerMap => "the marker map",
             Part::Capture => "the capture record",
-            Part::CaptureFiles => "the calibration or live mask",
+            Part::CaptureFiles => "the calibration or the AI Object record",
         }
     }
 

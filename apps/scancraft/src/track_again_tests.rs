@@ -1298,7 +1298,7 @@ fn track_again_holds_and_leaves_out_what_the_live_scan_did_and_reads_what_a_bad_
     i.log.record.captures[0].live_ai = true;
     let r = again::run(i, &quiet).unwrap();
     assert!(
-        r.keep_only.iter().any(|w| w.contains("live object mask")),
+        r.keep_only.iter().any(|w| w.contains("AI Object")),
         "{:?}",
         r.keep_only
     );
@@ -1555,7 +1555,7 @@ fn track_again_finds_masks_by_device_time_when_live_and_replay_frame_numbers_dif
     ];
     let r = again::run(i, &quiet).unwrap();
     assert!(
-        r.keep_only.iter().any(|w| w.contains("cannot be brought together")),
+        r.keep_only.iter().any(|w| w.contains("does not fit the frames of the recording")),
         "{:?}",
         r.keep_only
     );

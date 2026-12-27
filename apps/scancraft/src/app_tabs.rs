@@ -213,6 +213,8 @@ impl ScanCraftApp {
     /// Parks the active project in its slot (`tabs[active_tab]`, which holds an empty
     /// placeholder while the project is active), remembering whether it had unsaved changes.
     fn park_active(&mut self) {
+        // The object chosen while scanning belongs to the project.
+        self.forget_chosen_object();
         let dirty = self.dirty();
         let i = self.active_tab;
         let mut slot = std::mem::replace(&mut self.tabs[i], ProjectTab::empty(String::new()));

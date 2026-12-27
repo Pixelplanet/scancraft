@@ -31,7 +31,7 @@ ranked in §4.
 | --- | --- | --- | --- |
 | **Plane Cut** (new) | Deletes everything below a plane (up to a margin above it). The plane starts on the table found in the shown passes. Then Isolate Object runs on what stood on it. | Red tint, amber for kept points within 1 mm above the margin, exact count | §3.4 |
 | **Isolate Object** | Splits the pass into object, support and other; a click picks or excludes a piece. After a Plane Cut it works on the pieces that stood on the cut table (`segment_on_table`), otherwise it searches the table itself (`segment_object`). | Green / grey / red | One shown pass at a time. Without a cut a plate lying on the table is never the object, and a 6 mm join pulls in clutter (§2.5 problem 1). |
-| **AI Segment** | SAM 2.1 on the RGB keyframes, voted into 3D. | Split view | Needs RGB keyframes (imported passes have none). |
+| **AI Object** (`Tool::AiSegment`; was "AI Segment") | One box round the object in a colour picture (clicks correct it): SAM 2.1 follows it through all pictures of the pass and their masks are voted onto the points; pictures it was not found in have no vote. | Red tint, counts (also of the points in no picture), beside the picture | Needs colour pictures (imported passes have none). Works on one pass at a time (the selected one). |
 | **Remove Outliers** | Statistical filter, 16 neighbours, 1.2 σ (12 / 3 σ since P8). Unlike Merge's step it also takes faces scanned more sparsely than the rest (open-issues §2.11). | None | Drops 7.6-11.1 % of true part points, 85-99 % of the points on open edges and hole rims, but only 3-16 % of the strays. |
 | **Crop Box** | Keeps a numeric box (project frame). | None (the box is not drawn) | Hard to use without seeing the box. |
 | **Downsample** | 0.8 mm voxel average. | None | Coarser than the merge pitch (0.5 mm) and the meshers' spacing: it only flattens relief. |
@@ -207,7 +207,7 @@ From the read-only audit of 2026-11-28 (`E:\Claude\eval\clean-plane\audit\`). Ev
 uses P0's preview.
 
 **P1. The object choice is the user's, and visible** (small, 1 day; build first). Once a tool that
-decides the object (Plane Cut, Isolate Object, AI Segment, Crop, a brush) has cleaned a pass, mark
+decides the object (Plane Cut, Isolate Object, AI Object, Crop, a brush) has cleaned a pass, mark
 it "object set by you" and skip automatic isolation for it at Align, Merge and Make Solid. Show
 the automatic mask of the other passes in Clean as a red proposal ("Merge will leave these out").
 Today `mask_for` cuts clean passes: on passes holding only the part it keeps 12.6 % of

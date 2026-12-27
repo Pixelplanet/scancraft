@@ -1,4 +1,4 @@
-//! Live SAM 2.1 object masking during Live Preview and capture (Scan -> AI Mask).
+//! Live SAM 2.1 object masking during Live Preview and capture (Scan -> AI Object).
 //!
 //! The guarantee of this module: **while AI masking is on, no depth frame reaches the tracker
 //! (and so the pass) unless it was cut to the locked object.** Before the first click, while the
@@ -29,6 +29,9 @@ use crate::ai_pack::{LiveEngineMeta, SharedAiEngine};
 /// held as lagging until the AI catches up.
 pub const MAX_MASK_LAG_MS: u64 = 800;
 
+/// Width of the live preview's colour picture while the object is chosen in the large picture.
+pub const LARGE_PICTURE_W: usize = 960;
+
 /// Fallback frame-count lag limit when device timestamps are unavailable (`0`).
 pub const MAX_MASK_LAG_FRAMES: u64 = 12;
 
@@ -56,7 +59,7 @@ impl LiveAction {
     }
 }
 
-/// What the tracker registers while the live mask is on ("Scene" in the AI Mask section).
+/// What the tracker registers while the live mask is on ("Scene" in AI Object's section).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum SceneChoice {
     /// The scanner moves in a static scene (the usual handheld scan): the tracker aligns the
@@ -189,6 +192,7 @@ pub enum LivePhase {
     /// The mode delivers no on-device depth to cut.
     NoDepth,
     /// The AI cannot run (models or runtime missing, a failed frame).
+    /// The text is for the card's Details.
     Unavailable(String),
     /// The running pass cannot be masked (no colour frames, no depth image to cut) and is captured
     /// whole; the setting stays on for the next pass. The text says why (it follows a "·").
@@ -219,14 +223,14 @@ impl LivePhase {
     pub fn message(&self) -> Option<String> {
         Some(match self {
             Self::Off | Self::Tracking => return None,
-            Self::NeedsClick => "Click the object in the colour view to start".to_string(),
-            Self::Locking => "Locking onto the object…".to_string(),
-            Self::Lost => "Mask lost · click the object again".to_string(),
+            Self::NeedsClick => "Drag a box round the object in the colour view to start".to_string(),
+            Self::Locking => "Looking for the object…".to_string(),
+            Self::Lost => "Object lost · show it to the camera or choose it again".to_string(),
             Self::Lagging => "Waiting for the AI · nothing captured".to_string(),
-            Self::NoColour => "No colour image for the live AI mask · nothing is captured".to_string(),
-            Self::NoDepth => "Live AI mask needs the scanner's own depth in this mode · nothing is captured".to_string(),
-            Self::Unavailable(e) => format!("Live AI mask unavailable · nothing is captured ({e})"),
-            Self::PassOff(why) => format!("Live mask off for this pass · {why}"),
+            Self::NoColour => "AI Object gets no colour picture · nothing is captured".to_string(),
+            Self::NoDepth => "AI Object needs the scanner's own depth in this mode · nothing is captured".to_string(),
+            Self::Unavailable(_) => "AI Object cannot run · nothing is captured".to_string(),
+            Self::PassOff(why) => format!("AI Object is off for this pass · {why}"),
         })
     }
 }
@@ -326,6 +330,8 @@ pub struct LiveAiState {
     /// or capture that dispatched them recorded them. A capture that continues the lock writes
     /// them as its own first events, so the post-scan tool can seed from them.
     lock_prompts: Mutex<Vec<LockPrompt>>,
+    /// The large picture to choose the object in is shown: the live preview sends wider pictures.
+    large_picture: AtomicBool,
     /// Tests: the AI answers this many frames late (see [`LiveAiRunner`]).
     #[cfg(test)]
     sim_lag_frames: AtomicU64,
@@ -361,6 +367,7 @@ impl LiveAiState {
             index_floor: AtomicU64::new(0),
             choice: AtomicU8::new(SceneChoice::Automatic.to_u8()),
             lock_prompts: Mutex::new(Vec::new()),
+            large_picture: AtomicBool::new(false),
             #[cfg(test)]
             sim_lag_frames: AtomicU64::new(0),
             #[cfg(test)]
@@ -401,6 +408,16 @@ impl LiveAiState {
 
     pub fn is_enabled(&self) -> bool {
         self.enabled.load(Ordering::Relaxed)
+    }
+
+    pub fn set_large_picture(&self, on: bool) {
+        self.large_picture.store(on, Ordering::Relaxed);
+    }
+
+    /// The widest picture the live preview sends the window: `small` for the Camera View. Only
+    /// what is shown: the AI always gets the camera's own picture.
+    pub fn preview_width(&self, small: usize) -> usize {
+        if self.large_picture.load(Ordering::Relaxed) { LARGE_PICTURE_W } else { small }
     }
 
     pub fn is_erode_enabled(&self) -> bool {
@@ -630,7 +647,7 @@ fn run_job(seg: &mut dyn LiveSession, meta: &LiveBackendMeta, job: &Job, memo: &
 }
 
 /// A foreground pixel nearest the centroid of the mask, as image fractions.
-fn mask_anchor(mask: &Mask2D) -> Option<(f32, f32)> {
+pub(crate) fn mask_anchor(mask: &Mask2D) -> Option<(f32, f32)> {
     let (w, h) = (mask.width as usize, mask.height as usize);
     let (mut sx, mut sy, mut n) = (0.0f64, 0.0f64, 0u64);
     for y in 0..h {
@@ -680,6 +697,7 @@ struct LiveStats {
     variant: Option<String>,
     provider: Option<String>,
     frames_segmented: u64,
+    frames_chained: u64,
     frames_skipped_busy: u64,
     sam_sum_ms: f64,
     sam_preprocess_sum_ms: f64,
@@ -710,6 +728,7 @@ impl LiveStats {
             variant: self.variant.clone(),
             provider: self.provider.clone(),
             frames_segmented: self.frames_segmented,
+            frames_chained: self.frames_chained,
             frames_skipped_busy: self.frames_skipped_busy,
             sam_mean_ms: mean_seg(self.sam_sum_ms),
             sam_preprocess_mean_ms: mean_seg(self.sam_preprocess_sum_ms),
@@ -891,6 +910,7 @@ impl LiveAiRunner {
                 self.stats.provider = Some(out.provider_name.clone());
             }
             self.stats.frames_segmented += 1;
+            self.stats.frames_chained += u64::from(out.timings.chained);
             self.stats.sam_sum_ms += out.timings.total_ms as f64;
             self.stats.sam_preprocess_sum_ms += out.timings.preprocess_ms as f64;
             self.stats.sam_vision_sum_ms += out.timings.vision_encoder_ms as f64;
@@ -1832,13 +1852,15 @@ pub fn build_live_inset_overlay(
 }
 
 /// The click, Shift/right click or drag on the colour view as an action. `rect` is where the
-/// image is drawn; `shift` / `secondary` mark an exclusion; a drag of at least 8 points is a box.
+/// image is drawn; `shift` / `secondary` mark an exclusion; a drag of at least
+/// 16 points that is no thin line is a box (a click that slipped is not).
 pub fn action_from_gesture(rect: eframe::egui::Rect, start: eframe::egui::Pos2, end: eframe::egui::Pos2, shift: bool, secondary: bool) -> Option<LiveAction> {
     if !rect.contains(start) {
         return None;
     }
     let n = |p: eframe::egui::Pos2| ((p.x - rect.min.x) / rect.width().max(1.0), (p.y - rect.min.y) / rect.height().max(1.0));
-    if (end - start).length() >= 8.0 && !shift && !secondary {
+    let d = (end - start).abs();
+    if d.length() >= 16.0 && d.min_elem() >= 6.0 && !shift && !secondary {
         let (nx0, ny0) = n(start);
         let (nx1, ny1) = n(end);
         return Some(LiveAction::Box { nx0, ny0, nx1, ny1 }.clamped());
@@ -2006,13 +2028,16 @@ mod tests {
         }
         // A wobble under 8 points is still a click; a gesture that starts off the image is nothing.
         assert!(matches!(c(action_from_gesture(rect, pos2(200.0, 150.0), pos2(203.0, 152.0), false, false)), LiveAction::Include { .. }));
+        for slip in [pos2(209.0, 157.0), pos2(240.0, 153.0)] {
+            assert!(matches!(c(action_from_gesture(rect, pos2(200.0, 150.0), slip, false, false)), LiveAction::Include { .. }), "a click that slipped");
+        }
         assert!(action_from_gesture(rect, pos2(50.0, 150.0), pos2(200.0, 150.0), false, false).is_none());
     }
 
     #[test]
     fn every_hold_says_what_the_user_has_to_do() {
-        assert_eq!(LivePhase::NeedsClick.message().as_deref(), Some("Click the object in the colour view to start"));
-        assert_eq!(LivePhase::Lost.message().as_deref(), Some("Mask lost · click the object again"));
+        assert_eq!(LivePhase::NeedsClick.message().as_deref(), Some("Drag a box round the object in the colour view to start"));
+        assert_eq!(LivePhase::Lost.message().as_deref(), Some("Object lost · show it to the camera or choose it again"));
         for p in [LivePhase::Locking, LivePhase::Lagging, LivePhase::NoColour, LivePhase::NoDepth, LivePhase::Unavailable("x".into())] {
             assert!(p.message().is_some(), "{p:?}");
             assert!(!p.is_recording());
@@ -2205,7 +2230,7 @@ mod tests {
         assert_eq!(no_cut_reason(&hybrid(scancraft_driver::types::TurntableMode::TurntableContinuous)).as_deref(), Some("Hybrid HD can follow an object only without a turntable"));
         assert_eq!(
             LivePhase::PassOff("Cross Lines gives no depth image to cut".into()).message().as_deref(),
-            Some("Live mask off for this pass · Cross Lines gives no depth image to cut")
+            Some("AI Object is off for this pass · Cross Lines gives no depth image to cut")
         );
         assert!(!LivePhase::PassOff(String::new()).is_recording());
     }

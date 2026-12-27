@@ -59,7 +59,10 @@
 //!   `markermap:import:<mkf file>` (Import Revo Markers), `markermap:delete` (asks to delete the
 //!   chosen map), `markermap:reload` (reads the library folder again);
 //!   Layout cards: `inspector[:off]` (the selected pass's inspector), `aimask[:off]` (the Scan
-//!   stage's AI Mask card), `scannerdetails[:off]` (the Connect stage's scanner card);
+//!   stage's AI Object card), `onlyobject[:off]` (Capture Only the Object / Everything),
+//!   `objectpicture[:off]` (the large picture to click it in), `aipicture:<n>` / `aiclick:<x>,<y>` /
+//!   `ainot:<x>,<y>` / `aibox:<x0>,<y0>,<x1>,<y1>` (Clean's AI Object: the picture shown, a click or box as fractions of its size;
+//!   `apply` is Keep Object), `scannerdetails[:off]` (the Connect stage's scanner card);
 //!   Scan Setup (`ui_setup.rs`): `scansetup` (opens the dialog), `closesetup`, `setupscroll:<px>`,
 //!   `setuptile:<tracking|light|object>:<name>` (as a click on the tile: the choice is reconciled
 //!   and the notice shown; a greyed tile is refused), `setupfix:<row>:<name>` (the same through the
@@ -213,7 +216,7 @@ impl Script {
         let mut list: Vec<String> = Vec::new();
         for part in steps.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
             match list.last_mut() {
-                Some(last) if (last.starts_with("drag:") || last.starts_with("livebox:")) && last.matches(',').count() < 3 => {
+                Some(last) if (last.starts_with("drag:") || last.starts_with("livebox:") || last.starts_with("aibox:")) && last.matches(',').count() < 3 => {
                     last.push(',');
                     last.push_str(&part);
                 }
@@ -224,7 +227,9 @@ impl Script {
                         || last.starts_with("planetilt:")
                         || last.starts_with("wallrange:")
                         || last.starts_with("liveclick:")
-                        || last.starts_with("liveexclude:"))
+                        || last.starts_with("liveexclude:")
+                        || last.starts_with("aiclick:")
+                        || last.starts_with("ainot:"))
                         && !last.contains(',') =>
                 {
                     last.push(',');
@@ -604,6 +609,30 @@ impl Script {
                 app.stage = Stage::Clean;
                 app.open_tool(Tool::AiSegment);
             }
+            // Clean's AI Object: the picture shown (from 0), and a click in it as fractions of its size.
+            "aipicture" => app.select_ai_picture(arg.trim().parse().unwrap_or(0)),
+            "aiclick" | "ainot" => {
+                let v: Vec<f32> = arg.split(',').filter_map(|n| n.trim().parse().ok()).collect();
+                if let (&[nx, ny], Some((w, h))) = (&v[..], app.ai_picking.as_ref().map(|ai| ai.current_dimensions())) {
+                    app.add_ai_pick(crate::ai_segment::ImagePick { x: nx * w as f32, y: ny * h as f32, positive: cmd == "aiclick", corner: None });
+                }
+            }
+            "aibox" => {
+                let v: Vec<f32> = arg.split(',').filter_map(|n| n.trim().parse().ok()).collect();
+                if let (&[x0, y0, x1, y1], Some((w, h))) = (&v[..], app.ai_picking.as_ref().map(|ai| ai.current_dimensions())) {
+                    let (w, h) = (w as f32, h as f32);
+                    app.add_ai_pick(crate::ai_segment::ImagePick { x: x0 * w, y: y0 * h, positive: true, corner: Some([x1 * w, y1 * h]) });
+                }
+            }
+            // Scan's AI Object: Capture Only the Object / Everything, and the large picture.
+            "onlyobject" => app.choose_only_object(!matches!(arg, "off" | "0" | "false")),
+            "objectpicture" => {
+                if arg == "off" {
+                    app.close_object_picture();
+                } else {
+                    app.open_object_picture();
+                }
+            }
             "liveai" => {
                 app.settings.live_ai_segment = !matches!(arg, "off" | "0" | "false");
                 app.sync_live_ai_setting();
@@ -871,7 +900,7 @@ impl Script {
             }
             "history" => app.show_history = !app.show_history,
             // The inspector card for the selected pass / Merged model / frame (`inspector:off`
-            // closes it); the Scan stage's AI Mask card; the Connect stage's scanner details.
+            // closes it); the Scan stage's AI Object card; the Connect stage's scanner details.
             "inspector" => app.inspector_open = arg != "off",
             "aimask" => app.ai_mask_open = arg != "off",
             "scannerdetails" => app.scanner_card_open = arg != "off",
@@ -1120,7 +1149,7 @@ fn step_gate_holds(app: &mut ScanCraftApp, input_pending: bool, capturing: bool,
         || app.proposal_pending()
         || app.device_op_pending()
         || (next == "shotdistance" && (!(app.previewing || capturing) || !app.distance_histogram.as_ref().is_some_and(|h| h.has_samples())))
-        || (capturing && !matches!(next, "wait" | "shot" | "shotdistance" | "stop" | "drag" | "liveai" | "liveclick" | "liveexclude" | "livebox" | "livereset" | "scansetup" | "closesetup" | "setupscroll" | "hover" | "cameraview" | "candidates" | "tracking" | "turntable" | "peek" | "second" | "settings" | "settingsclose" | "setting" | "settingreset"))
+        || (capturing && !matches!(next, "wait" | "shot" | "shotdistance" | "stop" | "drag" | "liveai" | "onlyobject" | "objectpicture" | "liveclick" | "liveexclude" | "livebox" | "livereset" | "scansetup" | "closesetup" | "setupscroll" | "hover" | "cameraview" | "candidates" | "tracking" | "turntable" | "peek" | "second" | "settings" | "settingsclose" | "setting" | "settingreset"))
 }
 
 #[cfg(test)]

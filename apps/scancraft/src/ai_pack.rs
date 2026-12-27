@@ -55,10 +55,10 @@ fn ensure_hash_cache() {
     });
 }
 
-/// What the models are for, in plain words: the consent dialog, the AI Segment button's tooltip
+/// What the models are for, in plain words: the consent dialog, the AI Object button's tooltip
 /// and the installer's task all say this.
 pub const PURPOSE_SENTENCE: &str =
-    "AI segmentation lets you pick the object to keep with one click in Clean, and can show a live mask of the object while scanning.";
+    "AI Object finds the object you mark in a colour picture: in Clean everything else is deleted, and while scanning only the object is captured.";
 /// What installing them means for the user: said wherever they are offered. The download and the
 /// segmentation run locally; the bundled Microsoft DirectML component has its own licence and
 /// diagnostics notice, which the consent dialog shows in full (do not claim "nothing is sent"
@@ -69,10 +69,10 @@ pub const DOWNLOAD_SENTENCE: &str =
 /// The label of the download job (the status line shows it while it runs).
 pub const DOWNLOAD_JOB_LABEL: &str = "Downloading AI models";
 
-/// The AI Segment ribbon button's tooltip before the models are installed (one static string:
+/// Clean's AI Object ribbon button's tooltip before the models are installed (one static string:
 /// ribbon tooltips are `&'static str`).
 pub const INSTALL_TOOLTIP: &str =
-    "AI segmentation picks the object to keep with one click in Clean. The AI models are not installed: click to install them (about 600 MB once, runs on this PC; your scans and images are not uploaded. The Microsoft DirectML component has its own licence and diagnostics notice).";
+    "Keep the object you mark in a colour picture. The AI models are not installed: click to install them (about 600 MB once, runs on this PC; your scans and images are not uploaded. The Microsoft DirectML component has its own licence and diagnostics notice).";
 
 /// The marker file the Windows installer writes when "Download the AI models (about 600 MB) on
 /// first start" was ticked (see `packaging/windows/scancraft.iss`). The app takes it away when it
@@ -150,6 +150,10 @@ pub struct AiPackStatus {
     /// Why the optional mem4 models are missing after the last download of them. Not a problem
     /// for live tracking (mem2 runs): shown as a note, never as the live warning.
     pub optional_models_error: Option<String>,
+    /// The AI is known to run on the processor in Clean / while scanning: no graphics card it can
+    /// use. False while that is not known yet.
+    pub clean_on_processor: bool,
+    pub live_on_processor: bool,
 }
 
 impl AiPackStatus {
@@ -159,18 +163,18 @@ impl AiPackStatus {
 }
 
 /// What a fast 512 px segmenter instance is for. Each kind has its own loaded segmenter (and so its
-/// own SAM memory): a click in AI Segment must never reset the memory the live mask follows.
+/// own SAM memory): a click in Clean's AI Object must never reset the memory the live mask follows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FastSlotKind {
     /// The live mask on the scan streams.
     Live,
-    /// Post-scan AI Segment in its fast 512 px mode.
+    /// AI Object on Clean in its fast 512 px mode.
     PostScan,
 }
 
 impl FastSlotKind {
     /// How many encoded frames the segmenter keeps. The live mask never sees a frame twice, so a
-    /// cache would only cost memory (about 160 MB at 512 px); AI Segment re-clicks the same
+    /// cache would only cost memory (about 160 MB at 512 px); AI Object re-clicks the same
     /// keyframe and profits from it.
     pub fn vision_cache_capacity(self) -> usize {
         match self {
@@ -286,7 +290,7 @@ fn slot_loaded_or_busy<T>(slot: &Slot<T>, epoch: &AtomicU64) -> bool {
 }
 
 /// Shared lazy holder for the loaded ONNX Runtime + verified SAM 2.1 segmenters: 1024 px
-/// post-scan, and the fast 512 px segmenters for live capture and for AI Segment's fast mode
+/// post-scan, and the fast 512 px segmenters for live capture and for AI Object's fast mode on Clean
 /// (separate instances, see [`FastSlotKind`]).
 #[derive(Default)]
 pub struct SharedAiEngine {
@@ -335,6 +339,16 @@ pub struct LiveEngineMeta {
 impl SharedAiEngine {
     pub fn provider_summary(&self) -> Option<String> {
         self.inner.peek(|loaded| format_provider(loaded.segmenter.provider(), loaded.report.as_ref()))
+    }
+
+    /// Whether the loaded models run on the processor; `None` when none are loaded or they are busy.
+    pub fn clean_on_processor(&self) -> Option<bool> {
+        self.inner.peek(|loaded| matches!(loaded.segmenter.provider(), ActiveProvider::Cpu))
+    }
+
+    /// The same for the models that follow the object while scanning.
+    pub fn live_on_processor(&self) -> Option<bool> {
+        self.live.peek_current(&self.live_epoch, |loaded| matches!(loaded.segmenter.provider(), ActiveProvider::Cpu))
     }
 
     pub fn live_summary(&self) -> Option<String> {
@@ -510,7 +524,7 @@ impl SharedAiEngine {
         self.with_fast_segmenter_meta(FastSlotKind::Live, op)
     }
 
-    /// Runs `op` with AI Segment's own fast 512 px segmenter: a second instance of the same
+    /// Runs `op` with Clean's own fast 512 px segmenter: a second instance of the same
     /// variant, so a click there never touches the live mask's SAM memory.
     pub fn with_post_scan_fast_segmenter_meta<T>(&self, op: impl FnOnce(&mut Sam2VideoSegmenter, &LiveEngineMeta) -> Result<T, String>) -> Result<T, String> {
         self.with_fast_segmenter_meta(FastSlotKind::PostScan, op)
@@ -645,6 +659,9 @@ struct CachedVariantBench {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct SelectionCacheKey {
     app_version: String,
+    /// How the graphs are run (`scancraft_segment::ENGINE_REVISION`); 0 in files from before it was stored.
+    #[serde(default)]
+    engine: u32,
     ort_version: String,
     dml_version: String,
     adapters: Vec<CachedAdapter>,
@@ -700,6 +717,7 @@ fn build_cache_key(candidates: &[(ModelVariant, ModelFiles)], adapters: &[Cached
     installed.sort();
     SelectionCacheKey {
         app_version: env!("CARGO_PKG_VERSION").to_string(),
+        engine: scancraft_segment::ENGINE_REVISION,
         ort_version: ORT_VERSION_PIN.to_string(),
         dml_version: DIRECTML_VERSION_PIN.to_string(),
         adapters: adapters.to_vec(),
@@ -813,7 +831,11 @@ fn resolve_cached_live_choice(
 /// The post-processing settings a slot loads with (the benchmarks use the same function, so what
 /// they measure is what the app runs).
 pub(crate) fn postprocess_config(kind: FastSlotKind) -> PostprocessConfig {
-    PostprocessConfig { skip_low_quality_memory: kind.skips_low_quality_memory(), ..PostprocessConfig::default() }
+    PostprocessConfig {
+        skip_low_quality_memory: kind.skips_low_quality_memory(),
+        run_as_chain: kind.vision_cache_capacity() == 0,
+        ..PostprocessConfig::default()
+    }
 }
 
 fn load_live_engine(models_dir: &Path, models_root: &Path, runtime_dir: &Path, kind: FastSlotKind) -> Result<LoadedLiveEngine, String> {
@@ -1133,6 +1155,10 @@ pub fn inspect_pack_in(models_dir: &Path, runtime_dir: &Path, engine: Option<&Sh
             }
         });
 
+    let on_processor = |cached: Option<&CachedProvider>| ready && (!directml_present || matches!(cached, Some(CachedProvider::Cpu)));
+    let clean_on_processor = engine.and_then(SharedAiEngine::clean_on_processor).unwrap_or_else(|| on_processor(cache.as_ref().and_then(|c| c.post_scan_provider.as_ref())));
+    let live_on_processor = engine.and_then(SharedAiEngine::live_on_processor).unwrap_or_else(|| on_processor(cache.as_ref().and_then(|c| c.auto_provider.as_ref())));
+
     AiPackStatus {
         models_dir: models_dir.to_path_buf(),
         runtime_dir: runtime_dir.to_path_buf(),
@@ -1156,6 +1182,8 @@ pub fn inspect_pack_in(models_dir: &Path, runtime_dir: &Path, engine: Option<&Sh
         live_warming_up,
         live_models_error: None,
         optional_models_error: None,
+        clean_on_processor,
+        live_on_processor,
     }
 }
 
@@ -1290,6 +1318,7 @@ pub fn install_from_folder_into(source: &Path, models_dir: &Path, runtime_dir: &
 }
 
 pub fn install_from_folder(source: &Path) -> Result<AiPackStatus, String> {
+    installed_models_may_change()?;
     install_from_folder_into(source, &effective_models_dir(), &effective_runtime_dir())
 }
 
@@ -1549,6 +1578,7 @@ fn run_pack_download(
 /// why in [`AiPackStatus::live_models_error`]. Only a missing 1024 px model or runtime fails the
 /// call.
 pub fn download_pack() -> Result<AiPackStatus, String> {
+    installed_models_may_change()?;
     let models_dir = effective_models_dir();
     let runtime_dir = effective_runtime_dir();
     let live_root = live_models_root(&models_dir);
@@ -1591,6 +1621,7 @@ fn finish_pack_download(
 }
 
 fn download_live_variants(variants: &[ModelVariant], optional: bool) -> Result<AiPackStatus, String> {
+    installed_models_may_change()?;
     download_live_variants_with(&NetworkFetcher, variants, optional, &effective_models_dir(), &effective_runtime_dir(), &release_base_url())
 }
 
@@ -1617,7 +1648,10 @@ fn download_live_variants_with(
     let mut status = inspect_pack_in(models_dir, runtime_dir, None);
     if let Some(msg) = report.live_message() {
         if report.live.len() == variants.len() {
-            return Err(msg);
+            // This text is the status line: which models it was goes into the log only.
+            log::warn!("{msg}");
+            let what = if optional { "The AI models with longer memory" } else { "The faster AI models" };
+            return Err(format!("{what} could not be downloaded ({})", report.live[0].1));
         }
         if optional {
             status.optional_models_error = Some(msg);
@@ -1683,8 +1717,15 @@ fn run_tar_extract(archive: &Path, dest_dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Tests press the buttons that install and remove the models. The models of the PC they run on
+/// must never be touched by that.
+fn installed_models_may_change() -> Result<(), String> {
+    if cfg!(test) { Err("tests never change the installed AI models".into()) } else { Ok(()) }
+}
+
 /// Removes the downloaded AI models and runtime binaries from disk.
 pub fn remove_pack(engine: &SharedAiEngine) -> Result<AiPackStatus, String> {
+    installed_models_may_change()?;
     engine.unload();
     let models_dir = effective_models_dir();
     let runtime_dir = effective_runtime_dir();
@@ -1845,6 +1886,14 @@ mod tests {
         let (v, _, ms) = resolve_cached_live_choice(&cache, &key_v1, &cands_2).expect("cache hit");
         assert_eq!(v, ModelVariant::Sam21Tiny512Mem2Fp16);
         assert_eq!(ms, Some(123.0));
+
+        // Measured by a version that ran the graphs one by one (its file has no engine number): measured again.
+        let mut older = serde_json::to_value(&cache).unwrap();
+        older["key"].as_object_mut().unwrap().remove("engine").expect("stored in the key");
+        let older: SelectionCache = serde_json::from_value(older).unwrap();
+        assert!(older.key.is_some() && resolve_cached_live_choice(&older, &key_v1, &cands_2).is_none());
+        // Only the live mask pays for the chain.
+        assert!(postprocess_config(FastSlotKind::Live).run_as_chain && !postprocess_config(FastSlotKind::PostScan).run_as_chain);
 
         // Driver version change or installed variant change invalidates.
         assert!(resolve_cached_live_choice(&cache, &key_v2, &cands_2).is_none());
@@ -2266,10 +2315,10 @@ mod tests {
         let engine = SharedAiEngine::default();
         let live = engine.fast_slot(FastSlotKind::Live) as *const Slot<LoadedLiveEngine>;
         let post = engine.fast_slot(FastSlotKind::PostScan) as *const Slot<LoadedLiveEngine>;
-        assert_ne!(live, post, "AI Segment's clicks must not reset the live mask's SAM memory");
+        assert_ne!(live, post, "Clean's clicks must not reset the live mask's SAM memory");
         assert_eq!(live, &engine.live as *const _);
 
-        // Holding the live mask's segmenter (a stream running) does not make AI Segment wait.
+        // Holding the live mask's segmenter (a stream running) does not make Clean's AI Object wait.
         // The loader fails at once, so the check does not depend on models installed on this PC
         // (with them, a real load and self-test can take longer than the timeout).
         let engine = Arc::new(engine);
@@ -2440,6 +2489,7 @@ mod tests {
         let both = StubFetcher::new(&ALL_GITHUB, true, true);
         let err = download_live_variants_with(&both, &DEFAULT_LIVE_VARIANTS, false, &models, &root.join("rt"), "https://x").unwrap_err();
         assert!(err.contains("exit code: 6"), "{err}");
+        assert!(err.starts_with("The faster AI models could not be downloaded") && !err.contains("512"), "this is the status line: {err}");
         assert!(both.called("github:sam21-tiny-512-mem2-fp32"), "the second variant is still tried");
         // One fails: the call succeeds and the status names what is missing.
         let one = StubFetcher::new(&[ModelVariant::Sam21Tiny512Mem2Fp16], true, true);

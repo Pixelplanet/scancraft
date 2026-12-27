@@ -87,7 +87,7 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 Name: "assoc"; Description: "Open .scancraft projects and .scancraftz bundles with ScanCraft"; GroupDescription: "File types:"
 ; Nothing is downloaded by Setup itself: it leaves a marker file and the app runs its own verified
 ; download on its next start (see WriteAiDownloadRequest below).
-Name: "aidownload"; Description: "Download the AI models (about 600 MB) on first start"; GroupDescription: "AI object segmentation: pick the object to keep with one click in Clean. The models run on this PC; your scans and images are not uploaded. Uses Microsoft DirectML, which has its own licence and diagnostics notice."; Flags: unchecked
+Name: "aidownload"; Description: "Download the AI models (about 600 MB) on first start"; GroupDescription: "AI Object: mark the object in a colour picture to keep only it, in Clean or while scanning. The models run on this PC; your scans and images are not uploaded. Uses Microsoft DirectML, which has its own licence and diagnostics notice."; Flags: unchecked
 
 [Files]
 Source: "{#StageDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs

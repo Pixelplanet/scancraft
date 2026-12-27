@@ -687,7 +687,7 @@ pub async fn scan_worker_in(
     let can_wait = !map_capture && live_ai.frames_wait(&scan_config);
     let mask_waits = can_wait && live_ai.is_enabled();
     if can_wait && !mask_waits {
-        mask_off.get_or_insert_with(|| "it began without the mask".into());
+        mask_off.get_or_insert_with(|| "it began without AI Object".into());
     }
     // Whether the HUD says so (again after the mask was turned off and on), and whether the record does.
     let (mut mask_off_said, mut mask_off_recorded) = (false, false);
@@ -783,6 +783,9 @@ pub async fn scan_worker_in(
     let mut carried_basis: Option<TrackBasis> = None;
     let mut reported_turntable_region: Option<scancraft_pipeline::TurntableRegion> = markers.turntable_region;
     let mut carried_turntable_region: Option<scancraft_pipeline::TurntableRegion> = None;
+    // Set when the capture record gained its laser planes: the app writes the capture files at
+    // once (carried over an update the interface could not take yet, like the fields above).
+    let mut carried_capture_dirty = false;
     let mut last_cut_replaces: Option<bool> = None;
     let mut detector = SceneDetector::new(
         if !scan_config.turntable_mode.is_turntable() { TrackBasis::Scene } else { TrackBasis::Object },
@@ -1224,6 +1227,11 @@ pub async fn scan_worker_in(
                         planes_logged = true;
                         if let Ok(mut log) = c.lock() {
                             log.set_laser_planes(*seg, origin, start);
+                            // The capture files were written at the start, before the planes were
+                            // known: have the app write them again now, so a crash before the next
+                            // periodic write does not leave the record naming no planes (a replay
+                            // of a dot-tracked session would then give no line points).
+                            carried_capture_dirty = true;
                         }
                     }
                 }
@@ -1315,6 +1323,7 @@ pub async fn scan_worker_in(
             rates,
             track_basis: carried_basis.take(),
             turntable_region: carried_turntable_region.take(),
+            capture_files_dirty: std::mem::take(&mut carried_capture_dirty),
         };
         match ui.try_send(update) {
             Ok(()) => {}
@@ -1322,6 +1331,7 @@ pub async fn scan_worker_in(
                 carried_switch = update.auto_turntable;
                 carried_basis = update.track_basis;
                 carried_turntable_region = update.turntable_region;
+                carried_capture_dirty = carried_capture_dirty || update.capture_files_dirty;
                 carried_points = update.new_points;
                 carried_keyframes = update.keyframes;
                 carried_rgb_keyframes = update.rgb_keyframes;
@@ -1684,7 +1694,7 @@ pub async fn preview_worker(mut frames: mpsc::Receiver<PreviewFrame>, ui: mpsc::
                 let overlay = if last_overlay_key != Some(key) {
                     last_overlay_key = Some(key);
                     let t0 = std::time::Instant::now();
-                    let ov = crate::live_ai::build_live_inset_overlay(rgb, None, None, &m.mask, None, 480);
+                    let ov = crate::live_ai::build_live_inset_overlay(rgb, None, None, &m.mask, None, live_ai.preview_width(480));
                     overlay_ms_to_record = Some(t0.elapsed().as_secs_f32() * 1000.0);
                     Some(ov)
                 } else {
@@ -1702,7 +1712,7 @@ pub async fn preview_worker(mut frames: mpsc::Receiver<PreviewFrame>, ui: mpsc::
             ai.record_overlay_ms(ms);
         }
         let ir_image = frame.ir_image.as_ref().or(frame.rgb_image.as_ref()).and_then(|img| ir_preview(img, 320));
-        let color_image = frame.rgb_image.as_ref().and_then(|img| rgb_preview(img, 320));
+        let color_image = frame.rgb_image.as_ref().and_then(|img| rgb_preview(img, live_ai.preview_width(320)));
         let update = ScanUpdate {
             ai_held: false,
             auto_turntable: false,
@@ -1725,6 +1735,7 @@ pub async fn preview_worker(mut frames: mpsc::Receiver<PreviewFrame>, ui: mpsc::
             rates: None,
             track_basis: None,
             turntable_region: None,
+            capture_files_dirty: false,
         };
         match ui.try_send(update) {
             Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => {}
@@ -2532,7 +2543,7 @@ mod tests {
         assert_eq!(h.fused(), fused_before, "the model changed while the mask was lost");
         assert_eq!(h.tracker.lock().unwrap().keyframes().len(), keyframes_before, "a held frame became a keyframe");
         assert_eq!(h.live.hud().phase, LivePhase::Lost);
-        assert_eq!(LivePhase::Lost.message().as_deref(), Some("Mask lost · click the object again"));
+        assert_eq!(LivePhase::Lost.message().as_deref(), Some("Object lost · show it to the camera or choose it again"));
         assert_eq!(h.live.hud().held_frames, 3);
         // Even though the AI would follow again at frame 6, the next frames stay what the AI
         // says: tracked again with a good IoU resumes fusion by itself ...
@@ -2674,6 +2685,38 @@ mod tests {
     }
 
     #[test]
+    fn the_preview_sends_the_cameras_full_picture_only_for_the_large_view() {
+        for (large, chosen) in [(false, false), (true, false), (false, true), (true, true)] {
+            let live = Arc::new(LiveAiState::with_backend(FakeBackend::new(OBJECT)));
+            live.set_lockstep(true);
+            live.set_enabled(true);
+            live.set_large_picture(large);
+            if chosen {
+                live.act(LiveAction::Include { nx: 0.5, ny: 0.5 });
+            }
+            let rt = tokio::runtime::Runtime::new().unwrap();
+            let (ptx, prx) = mpsc::channel(4);
+            let (utx, mut urx) = mpsc::channel(16);
+            rt.spawn(preview_worker(prx, utx, live));
+            let cfg = scancraft_driver::ScanConfig { color_texture: true, ..Default::default() };
+            let f = MockDevice::scan_frame(&cfg, &MockMotion::default(), 1);
+            let camera = f.color.as_ref().unwrap().image.width as usize;
+            assert!(camera >= 640, "{camera}");
+            let shown = rt.block_on(async {
+                let frame = PreviewFrame { frame_index: 1, timestamp_ms: f.timestamp_ms, ir_image: None, rgb_image: f.color.map(|c| c.image), average_distance_mm: None, distance_samples_mm: Vec::new(), imu: None };
+                ptx.send(frame).await.unwrap();
+                urx.recv().await.unwrap()
+            });
+            let colour = shown.color_image.expect("the colour picture").size[0];
+            assert_eq!(colour, if large { camera } else { 320 }, "large {large}");
+            assert_eq!(shown.ai_mask_overlay.is_some(), chosen);
+            if let (true, Some(overlay)) = (large, shown.ai_mask_overlay) {
+                assert_eq!(overlay.size[0], camera, "the green picture is as sharp");
+            }
+        }
+    }
+
+    #[test]
     fn the_lock_made_in_live_preview_carries_into_the_capture() {
         let backend = FakeBackend::new(OBJECT);
         let live = Arc::new(LiveAiState::with_backend(backend));
@@ -2743,7 +2786,7 @@ mod tests {
         assert!(h.fused() > 0, "the unmasked pass fuses");
         let phase = h.live.hud().phase;
         assert_eq!(phase, LivePhase::PassOff("no colour images arrive".into()));
-        assert_eq!(phase.message().as_deref(), Some("Live mask off for this pass · no colour images arrive"));
+        assert_eq!(phase.message().as_deref(), Some("AI Object is off for this pass · no colour images arrive"));
         assert!(h.live.is_enabled(), "the setting stays on for the next pass");
     }
 
