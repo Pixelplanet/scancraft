@@ -285,6 +285,14 @@ impl Index {
                 .map(|p| (p.position.into(), p.normal.into())),
             Transform::default(),
         );
+        Self::choose(&current, views, frame.timestamp_ms)
+    }
+
+    fn choose(
+        current: &View,
+        mut views: Vec<&View>,
+        rgb_ms: u64,
+    ) -> Option<scancraft_slam::PrintMatch> {
         if current.points.len() < 20 {
             return None;
         }
@@ -321,7 +329,7 @@ impl Index {
             return None;
         }
         Some(scancraft_slam::PrintMatch {
-            rgb_ms: frame.timestamp_ms,
+            rgb_ms,
             pose: best,
             stored,
         })
@@ -358,6 +366,41 @@ mod tests {
         let large = patch(6.);
         assert!(large.against(&large).is_some());
         assert!(small.against(&small).is_none());
+    }
+
+    #[test]
+    fn twelve_pairs_can_veto_but_twenty_are_needed_to_propose() {
+        let current = patch(10.);
+        let mut stored = patch(10.);
+        for n in [20, 19, 12, 11] {
+            stored.features.truncate(n);
+            stored.points.truncate(n);
+            assert_eq!(current.against(&stored).is_some(), n >= 12);
+            assert_eq!(Index::choose(&current, vec![&stored], 1).is_some(), n >= 20);
+        }
+    }
+
+    #[test]
+    fn a_minority_of_matching_points_cannot_move_a_view() {
+        let current = patch(10.);
+        let mut stored = patch(10.);
+        for i in 0..19 {
+            stored.points[i].y += 100. * (i + 1) as f32;
+            if i == 17 {
+                assert!(current.against(&stored).is_some());
+            }
+        }
+        assert!(current.against(&stored).is_none());
+    }
+
+    #[test]
+    fn a_fifth_plausible_picture_blocks_the_shortlist() {
+        let mut v = patch(10.);
+        v.signature[0] = 1023;
+        let mut fifth = patch(10.);
+        fifth.signature[0] = 511;
+        assert!(Index::choose(&v, vec![&v; 4], 1).is_some());
+        assert!(Index::choose(&v, vec![&v, &v, &v, &v, &fifth], 1).is_none());
     }
 
     fn projected(step: usize) -> View {
