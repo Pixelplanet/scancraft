@@ -452,27 +452,10 @@ impl Tracker {
             .collect()
     }
 
-    /// Only ask for archived features during a search. Device time spans
-    /// periods when no frames arrived at all.
-    pub fn needs_print(&self) -> bool {
-        !self.external_tracking
-            && self.config.dense_marker.is_none()
-            // Preserve the existing handheld colour estimator after a
-            // gap. Its trajectory can diverge from archived RGB-D poses.
+    pub(super) fn needs_print(&self) -> bool {
+        !self.external_tracking && self.config.dense_marker.is_none()
             && (self.locating || self.turn_history.is_some() || !self.colour_pose)
-            && (self.locating
-                || self.lost_frames > 0
-                || self
-                    .last_accepted
-                    .zip(self.frame_time_ms)
-                    .is_some_and(|((ms, _), now)| now.saturating_sub(ms) > 500))
-    }
-
-    /// A proposal for this input only, in the pass coordinate frame.
-    pub fn offer_print(&mut self, rgb_ms: u64, pose: Transform) {
-        if self.needs_print() && pose.rotation.is_finite() && pose.translation.is_finite() {
-            self.printed = Some((rgb_ms, pose));
-        }
+            && (self.locating || self.lost_frames > 0)
     }
 
     pub(super) fn fit_print(
@@ -483,7 +466,7 @@ impl Tracker {
         depth: Option<(&DepthMap, PinholeIntrinsics)>,
     ) -> Option<(AlignResult, f32)> {
         let previous = self.pending_print.take();
-        self.last_fit.loss_reason = Some("print_conflict");
+        if !proposal.rotation.is_finite() || !proposal.translation.is_finite() { return None; }
         let (map, k) = depth?;
         let now = self.frame_time_ms?;
         let gate = self.config.gates_mm.last().copied()?;
@@ -548,10 +531,8 @@ impl Tracker {
             now > t && now - t <= STALE_POSE_MS && rgb > stamp && self.confirms(&fit.pose, &p)
         }) {
             self.pending_print = Some((now, rgb, fit.pose));
-            self.last_fit.loss_reason = Some("print_confirming");
             return None;
         }
-        self.last_fit.loss_reason = None;
         Some((fit, c))
     }
 

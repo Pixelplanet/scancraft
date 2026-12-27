@@ -740,8 +740,6 @@ pub struct Tracker {
     /// While locating (or locating in a seed): a pose that passed the strict gates on the last
     /// frame and waits for the next frame to confirm it. Nothing is fused before.
     locate_candidate: Option<Transform>,
-    // Independent RGB-D registrations. Never fed back into the archived matcher.
-    printed: Option<(u64, Transform)>,
     pending_print: Option<(u64, u64, Transform)>,
     /// The independent starting pose (a keyframe or seed view, a prior hint) the candidate was
     /// first reached from: tried again on the next frame, so a still scanner can confirm it
@@ -850,7 +848,6 @@ impl Tracker {
             turn_axes: None,
             turn_axes_done: false,
             locate_candidate: None,
-            printed: None,
             pending_print: None,
             locate_origin: None,
             locate_attempts: 0,
@@ -978,7 +975,6 @@ impl Tracker {
         self.turn_axes = None;
         self.turn_axes_done = false;
         self.locating = true;
-        self.printed = None;
         self.pending_print = None;
         self.locate_candidate = None;
         self.locate_origin = None;
@@ -1017,13 +1013,13 @@ impl Tracker {
     /// depth source that crops at the predicted pose must use that pose (not dead reckoning
     /// from before the loss) and keep the crop widened, not dropped, for this frame.
     pub fn has_unconfirmed(&self) -> bool {
-        self.unconfirmed.is_some() || self.pending_print.is_some()
+        self.unconfirmed.is_some()
     }
 
     /// True while locating ([`is_locating`](Self::is_locating)) and at least one candidate place
     /// is currently being confirmed.
     pub fn has_locate_candidate(&self) -> bool {
-        self.locate_candidate.is_some() || !self.returns.located.is_empty() || self.pending_print.is_some()
+        self.locate_candidate.is_some() || !self.returns.located.is_empty()
     }
 
     /// The stored keyframes the locating search starts from: one per place the coarsest gate does
@@ -1136,10 +1132,7 @@ impl Tracker {
 
     /// Device time and pose source of the frame about to be registered.
     pub fn set_frame_context(&mut self, frame_index: u64, device_ms: u64, colour_pose: bool) {
-        if self.printed.take().is_none() {
-            self.pending_print = None;
-        }
-        if self.clock_ms.is_some_and(|last| device_ms <= last) {
+        if self.pending_print.is_some_and(|(t, ..)| Some(t) != self.clock_ms || device_ms <= t) {
             self.pending_print = None;
         }
         self.search_fits.store(0, std::sync::atomic::Ordering::Relaxed);
@@ -1660,14 +1653,24 @@ impl Tracker {
     /// the desk and wall as well as the object) and fuse only the object. An empty `fuse` fuses
     /// nothing from the frame but still tracks and keeps the keyframe.
     pub fn register_with_fusion(&mut self, frame: &PointCloud, depth: Option<&DepthMap>, hint: Option<PoseHint>, fuse: &PointCloud) -> TrackingStatus {
-        let points: Vec<(Vec3, Vec3)> =
-            fuse.points.iter().map(|p| (Vec3::from(p.position), Vec3::from(p.normal))).filter(|(_, n)| n.length_squared() > 0.5).collect();
-        // Sensor frame: +Y is the depth along the optical axis.
-        let mut depths: Vec<f32> = points.iter().map(|(p, _)| p.y).filter(|&d| d > 0.0).collect();
-        let mid = depths.len() / 2;
-        self.fusion_depth_mm = (!depths.is_empty()).then(|| *depths.select_nth_unstable_by(mid, f32::total_cmp).1);
-        self.fusion_points = Some(points);
-        let status = self.register_with(frame, depth, hint);
+        self.register_with_places(frame, depth, hint, Some(fuse), &mut |_| None)
+    }
+
+    /// Ask for an archived match only after ordinary registration failed.
+    pub fn register_with_places(&mut self, frame: &PointCloud, depth: Option<&DepthMap>, hint: Option<PoseHint>,
+        fuse: Option<&PointCloud>, find: &mut dyn FnMut(&Tracker) -> Option<(u64, Transform)>) -> TrackingStatus {
+        if let Some(fuse) = fuse {
+            let points: Vec<(Vec3, Vec3)> =
+                fuse.points.iter().map(|p| (Vec3::from(p.position), Vec3::from(p.normal))).filter(|(_, n)| n.length_squared() > 0.5).collect();
+            // Sensor frame: +Y is the depth along the optical axis.
+            let mut depths: Vec<f32> = points.iter().map(|(p, _)| p.y).filter(|&d| d > 0.0).collect();
+            let mid = depths.len() / 2;
+            self.fusion_depth_mm = (!depths.is_empty()).then(|| *depths.select_nth_unstable_by(mid, f32::total_cmp).1);
+            self.fusion_points = Some(points);
+        }
+        self.hint = hint;
+        let status = self.register_dense(frame, depth.and_then(|d| d.intrinsics.map(|k| (d, k))), find);
+        self.hint = None;
         self.fusion_points = None;
         self.fusion_depth_mm = None;
         status
@@ -1826,6 +1829,11 @@ impl Tracker {
     }
 
     fn register(&mut self, frame: &PointCloud, depth: Option<(&DepthMap, PinholeIntrinsics)>) -> TrackingStatus {
+        self.register_dense(frame, depth, &mut |_| None)
+    }
+
+    fn register_dense(&mut self, frame: &PointCloud, depth: Option<(&DepthMap, PinholeIntrinsics)>,
+        find: &mut dyn FnMut(&Tracker) -> Option<(u64, Transform)>) -> TrackingStatus {
         self.recovery_log = None;
         self.last_fit = FitDiag::default();
         let _reg = scancraft_core::prof::span("slam.register");
@@ -1951,8 +1959,25 @@ impl Tracker {
             return self.apply_fixed_pose(&oriented, &source, depth, true);
         }
 
+        let status = self.register_shape(&oriented, &source, depth, &target);
+        if status.state == TrackingState::Lost && !status.relocalized && depth.is_some()
+            && !self.has_locate_candidate() && !self.has_pending_return() && self.needs_print()
+        {
+            if let Some(print) = find(self) {
+                if let Some((r, c)) = self.fit_print(print, &source, &target, depth) {
+                    self.last_fit = FitDiag { start: Some("stored_rgb"), ..Default::default() };
+                    self.returns.forget_places();
+                    return self.lock_place(&oriented, &source, depth, r, c);
+                }
+            }
+        }
+        status
+    }
+
+    fn register_shape(&mut self, oriented: &[(Vec3, Vec3)], source: &[(Vec3, Vec3)],
+        depth: Option<(&DepthMap, PinholeIntrinsics)>, target: &PlaneTarget) -> TrackingStatus {
         if self.locating {
-            return self.locate_frame(&oriented, &source, depth, &target);
+            return self.locate_frame(oriented, source, depth, &target);
         }
 
         let iterations = if self.recovery_only {
@@ -1988,22 +2013,14 @@ impl Tracker {
         let mut accepted: Option<(point_to_plane::AlignResult, f32, bool, &str)> = None;
         let confirming = self.unconfirmed.is_some();
         let gap_depth = depth.filter(|_| self.missed_input());
-        let gap = gap_depth.is_some() || self.printed.is_some();
+        let gap = gap_depth.is_some();
         let mut turned_by_hand = false;
         let stale_gap = gap && self.last_accepted.zip(self.frame_time_ms)
             .is_some_and(|((ms,_),now)| now.saturating_sub(ms)>STALE_POSE_MS);
         if !stale_gap { self.returns.clear_pending(); }
-        if let Some(print) = self.printed {
-            let Some((r, c)) = self.fit_print(print, &source, &target, depth) else {
-                let mut status = self.reject_registration(0, f32::INFINITY, 0.);
-                status.relocalized = self.pending_print.is_some();
-                return status;
-            };
-            accepted = Some((r, c, false, "stored_rgb"));
-            guesses.clear();
-        } else if let Some(view) = gap_depth {
+        if let Some(view) = gap_depth {
             let mut alike_check = self.alike_check.take();
-            let mut search = self.recover_gap(&source, &target, view, &mut alike_check);
+            let mut search = self.recover_gap(source, target, view, &mut alike_check);
             self.alike_check = alike_check;
             let found = if stale_gap {
                 self.choose_return(&mut search)
@@ -2041,7 +2058,7 @@ impl Tracker {
         };
         // A strong RGB pose can preserve tangential motion ICP cannot see. Score it at that
         // pose before falling back to ICP, which may use the same estimate as a starting guess.
-        let fixed_fit = colour_hint.filter(|_| self.printed.is_none()).map(|h| (align(&source, &target, h.pose, &self.config.gates_mm, 0), true, "fixed"));
+        let fixed_fit = colour_hint.map(|h| (align(source, target, h.pose, &self.config.gates_mm, 0), true, "fixed"));
         let mut jump_candidate: Option<(point_to_plane::AlignResult, f32, &str)> = None;
         // Support (inliers, RMSE) of the best fit that passed the geometry gates but jumped.
         // The last field: the fit started at a strong colour pose (separate evidence).
@@ -2062,7 +2079,7 @@ impl Tracker {
         let local_fit = if settle { point_to_plane::settled } else { align };
         let fits = fixed_fit
             .into_iter()
-            .chain(guesses.into_iter().map(|(g, colour, start)| (local_fit(&source, &target, g, &self.config.gates_mm, iterations), colour, start)));
+            .chain(guesses.into_iter().map(|(g, colour, start)| (local_fit(source, target, g, &self.config.gates_mm, iterations), colour, start)));
         for (r, colour_start, start) in fits {
             let c = depth.map_or(0.0, |(d, k)| self.visibility_conflict(&r.pose, d, k));
             let quick_jump = self.quick_jump(&r.pose);
@@ -2180,7 +2197,7 @@ impl Tracker {
                     .chain(self.relocalization_guesses(&source).into_iter().map(|(g, imu, id)| (g, imu, false, Some(id))));
                 for (guess, imu_predicted, colour_start, id) in guesses {
                     let start = if colour_start { "colour" } else if imu_predicted { "keyframe+imu" } else { "keyframe" };
-                    let r = align(&source, &target, guess, &self.config.gates_mm, iterations);
+                    let r = align(source, target, guess, &self.config.gates_mm, iterations);
                     let c = depth.map_or(0.0, |(d, k)| self.visibility_conflict(&r.pose, d, k));
                     let rotation_ok = !imu_predicted
                         || r.pose.rotation.angle_between(guess.rotation) <= self.config.relocalize_max_rotation_error_rad;
@@ -2240,7 +2257,7 @@ impl Tracker {
         // The fit seeded by a tentative pose can reproduce the same false minimum.
         // Challenge it from the saved pre-loss pose, even without colour or an IMU.
         if let Some((before, _)) = self.unconfirmed.filter(|_| !gap) {
-            let near = align(&source, &target, before, &self.config.gates_mm, iterations);
+            let near = align(source, target, before, &self.config.gates_mm, iterations);
             let near_conflict = depth.map_or(0.0, |(d, k)| self.visibility_conflict(&near.pose, d, k));
             let credible = near.rmse_mm <= self.config.max_rmse_mm && near_conflict <= relock_conflict
                 && near.inlier_ratio >= relock_ratio && self.imu_consistent(&near.pose);
@@ -2288,7 +2305,7 @@ impl Tracker {
                     if Some(id) == self.tentative_keyframe {
                         return false;
                     }
-                    let fit = align(&source, &target, guess, &self.config.gates_mm, iterations);
+                    let fit = align(source, target, guess, &self.config.gates_mm, iterations);
                     fit.inliers >= floor && fit.inlier_ratio >= relock_ratio && fit.rmse_mm <= self.config.max_rmse_mm
                         && (!imu || fit.pose.rotation.angle_between(guess.rotation) <= self.config.relocalize_max_rotation_error_rad)
                         && self.same_fit(&fit.pose, &result.pose) && self.colour_consistent(&fit.pose)
@@ -2392,7 +2409,7 @@ impl Tracker {
         let hold = !self.pose_led && self.weak_origin.is_some() && result.inliers < reference_limit;
         let is_keyframe = !self.track_only && !hold && self.is_new_keyframe();
         let stored = (!self.track_only && !hold && (is_keyframe || self.pose_led))
-            .then(|| self.store_frame(&oriented, &source, result.rmse_mm, conflict, depth.map(|(d, _)| d), is_keyframe));
+            .then(|| self.store_frame(oriented, source, result.rmse_mm, conflict, depth.map(|(d, _)| d), is_keyframe));
         self.status(result.inliers, result.rmse_mm, conflict, stored.filter(|_| is_keyframe), false)
     }
 
@@ -2647,18 +2664,6 @@ impl Tracker {
         if self.pose_led {
             return self.lost_while_locating(0, f32::INFINITY, 0.0);
         }
-        if let Some(print) = self.printed {
-            if let Some((r,c)) = self.fit_print(print, source, target, depth) {
-                return self.lock_place(oriented, source, depth, r, c);
-            }
-            if self.pending_print.is_some() {
-                let mut status = self.lost_while_locating(0, f32::INFINITY, 0.);
-                status.relocalized = true;
-                return status;
-            }
-            // Keep the independent shape search alive. A lock below must
-            // also agree with the colour registration on this surface.
-        }
         // The pose waiting for confirmation and the last pose (stale after a pause: never
         // evidence on their own), the start the candidate was reached from, a prior hint and
         // stored keyframes: by the surface alone all of them, screened with a sample of the frame,
@@ -2735,14 +2740,6 @@ impl Tracker {
                 return self.lost_while_locating(inliers, rmse, conflict);
             }
         };
-        if let Some((_, print)) = self.printed {
-            let pivot = source.iter().map(|p| p.0).sum::<Vec3>() / source.len().max(1) as f32;
-            let (deg, mm) = pivot_diff(&r.pose, &print, pivot);
-            if deg > 3. || mm > self.config.gates_mm.last().copied().unwrap_or(1.) {
-                self.last_fit.loss_reason = Some("print_conflict");
-                return self.lost_while_locating(r.inliers, r.rmse_mm, c);
-            }
-        }
         self.lock_place(oriented, source, depth, r, c)
     }
 
@@ -4841,6 +4838,45 @@ mod tests {
         // No stored view shows quite the same surface: five frames in a row have to fit closely there.
         assert_eq!(locked_at, Some(4), "located on the first frame, sure on the fifth");
         assert!(tracker.fused_points().len() >= fused);
+    }
+
+    #[test]
+    fn refused_pictures_leave_every_shape_frame_unchanged() {
+        let surface = scene();
+        let cloud = observe(&surface, &Transform::default(), 11);
+        let away = observe(&surface, &at_x(0.), 7);
+        let mut missing = away.clone();
+        for p in &mut missing.points { p.position[1] += 400.; }
+        let mut depth = wall_depth(false);
+        depth.data.fill(0);
+        for interval in [50, 150, 450, 550, 800] {
+            let (mut plain, mut printed) = (Tracker::new(), Tracker::new());
+            let mut asked = 0;
+            for i in 0..22 {
+                if i == 15 {
+                    assert!(plain.begin_locating() && printed.begin_locating());
+                }
+                let now = i * interval + if i >= 5 { 700 } else { 0 };
+                let input = if (8..11).contains(&i) || i == 15 { &missing } else { &cloud };
+                plain.set_frame_context(i, now, false);
+                printed.set_frame_context(i, now, false);
+                let a = plain.register_with(input, Some(&depth), None);
+                let b = printed.register_with_places(input, Some(&depth), None, None, &mut |_| {
+                    assert_eq!(a.state, TrackingState::Lost);
+                    assert!(!a.relocalized);
+                    asked += 1;
+                    Some((now, at_x(400.)))
+                });
+                let bits = |p: Transform| (p.translation.to_array().map(f32::to_bits), p.rotation.to_array().map(f32::to_bits));
+                assert_eq!(bits(a.current_pose), bits(b.current_pose), "{interval} ms, frame {i}");
+                assert_eq!((a.state, a.locating, a.relocalized, a.keyframe), (b.state, b.locating, b.relocalized, b.keyframe));
+                assert_eq!(plain.last_fit().loss_reason, printed.last_fit().loss_reason);
+                assert_eq!(plain.has_locate_candidate(), printed.has_locate_candidate());
+                assert_eq!(plain.has_unconfirmed(), printed.has_unconfirmed());
+            }
+            assert!(asked >= 2, "{interval} ms");
+            assert!(!printed.is_locating());
+        }
     }
 
     #[test]

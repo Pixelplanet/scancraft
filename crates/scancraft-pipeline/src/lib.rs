@@ -1217,13 +1217,6 @@ impl PassPipeline {
         tracker.set_external_tracking(pose_led || (self.pose.is_some() && !colour_pose));
         tracker.set_frame_context(frame.frame_index, frame.timestamp_ms, colour_pose);
         let was_locating = tracker.is_locating();
-        if tracker.needs_print() && !waits_for_map && !pose_led && geometry.depth.is_some() {
-            if let (Some(recorder), Some(rgb)) = (&mut self.color, frame.color.as_ref()) {
-                if let Some(pose) = recorder.find_place(rgb, &geometry.cloud, tracker) {
-                    tracker.offer_print(rgb.timestamp_ms, pose);
-                }
-            }
-        }
         let status = if deferred_fixed {
             self.register_deferred(frame, geometry, hint.expect("a fixed hint"), tracker)
         } else if waits_for_map {
@@ -1234,17 +1227,19 @@ impl PassPipeline {
             tracker.skip_frame_as_lost()
         } else if pose_led {
             tracker.register_pose_led(&geometry.cloud, geometry.depth.as_ref(), hint, fuse)
-        } else if let Some(cloud) = fuse.then(|| fuse_depth.and_then(|d| self.depth.cloud_of_depth(d))).flatten() {
-            tracker.register_with_fusion(&geometry.cloud, geometry.depth.as_ref(), hint, &cloud)
-        } else if let Some(full) = full_cloud.as_ref().filter(|_| fuse) {
-            tracker.register_with_fusion(&geometry.cloud, geometry.depth.as_ref(), hint, full)
-        } else if carries_backfill {
-            for &point in &geometry.cloud.points {
-                backfill.push(point);
-            }
-            tracker.register_with_fusion(&geometry.cloud, geometry.depth.as_ref(), hint, &backfill)
         } else if fuse {
-            tracker.register_with(&geometry.cloud, geometry.depth.as_ref(), hint)
+            let cut = fuse_depth.and_then(|d| self.depth.cloud_of_depth(d));
+            let separate = cut.as_ref().or(full_cloud.as_ref()).or_else(|| {
+                if !carries_backfill { return None; }
+                for &point in &geometry.cloud.points {
+                    backfill.push(point);
+                }
+                Some(&backfill)
+            });
+            tracker.register_with_places(&geometry.cloud, geometry.depth.as_ref(), hint, separate, &mut |t| {
+                let rgb = frame.color.as_ref()?;
+                Some((rgb.timestamp_ms, self.color.as_mut()?.find_place(rgb, &geometry.cloud, t)?))
+            })
         } else if recovery_only {
             tracker.register_recovery(&geometry.cloud, geometry.depth.as_ref(), hint)
         } else {
