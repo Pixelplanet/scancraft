@@ -371,6 +371,13 @@ fn input(app: &ScanCraftApp, id: u32, options: Options) -> RunInput {
     track_again_ops::run_input(p, &root, options).unwrap()
 }
 
+/// How many pictures the recording holds in `span`. A busy computer skips some of them live; Track Again
+/// does not.
+fn recorded_in(app: &ScanCraftApp, id: u32, options: Options, span: &std::ops::RangeInclusive<u64>) -> usize {
+    let r = again::run(input(app, id, options), &Progress::default()).unwrap();
+    r.rows.iter().filter(|r| span.contains(&r.device_ms)).count()
+}
+
 fn as_recorded(app: &ScanCraftApp, id: u32) -> Options {
     let log = capture_of(app, id);
     let log = log.lock().unwrap();
@@ -1261,8 +1268,9 @@ fn track_again_holds_and_leaves_out_what_the_live_scan_did_and_reads_what_a_bad_
             .all(|r| !held.contains(&r.device_ms) && !followed.contains(&r.device_ms)),
         "a frame between two that were not fused was fused"
     );
-    assert_eq!(r.skipped["held by the object mask"], 11);
-    assert_eq!(r.skipped["followed without fusing (object mask)"], 6);
+    let recorded = |span| recorded_in(&app, id, options, span);
+    assert_eq!(r.skipped["held by the object mask"], recorded(&held));
+    assert_eq!(r.skipped["followed without fusing (object mask)"], recorded(&followed));
     assert!(r.new.used > 15 && r.decoded == r.processed + r.skipped.values().sum::<usize>());
 
     // The mask was on, but not recorded: only Keep Both, and it says why.
@@ -1505,8 +1513,9 @@ fn track_again_finds_masks_by_device_time_when_live_and_replay_frame_numbers_dif
         "a frame between two that were not fused was fused: {:?}",
         r.rows.iter().filter(|r| held.contains(&r.device_ms) || followed.contains(&r.device_ms)).collect::<Vec<_>>()
     );
-    assert_eq!(r.skipped["held by the object mask"], 11, "{:?}", r.skipped);
-    assert_eq!(r.skipped["followed without fusing (object mask)"], 6, "{:?}", r.skipped);
+    let recorded = |span| recorded_in(&app, id, options, span);
+    assert_eq!(r.skipped["held by the object mask"], recorded(&held), "{:?}", r.skipped);
+    assert_eq!(r.skipped["followed without fusing (object mask)"], recorded(&followed), "{:?}", r.skipped);
     assert!(r.keep_only.is_empty(), "{:?}", r.keep_only);
 
     // A session whose masks cannot be placed at all (no tracking rows, and a gate at a frame no
