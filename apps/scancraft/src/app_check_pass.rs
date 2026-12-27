@@ -115,6 +115,15 @@ impl ScanCraftApp {
         ) {
             return Some("This pass is placed by markers, not by shape: the check cannot judge it".into());
         }
+        // A laser pass stores line points placed by the dots or the markers, not depth frames
+        // placed by their own shape; the check compares shapes, so it cannot judge these passes
+        // either (the stored frames refuse below too; this answers by the pass's mode alone).
+        if matches!(
+            p.meta.scan_config.light,
+            scancraft_driver::LightSource::CrossLines | scancraft_driver::LightSource::SingleLine
+        ) {
+            return Some("This pass is laser lines placed by the dots or the markers, not by shape: the check cannot judge it".into());
+        }
         if p.keyframes.is_empty() {
             return Some("This pass has no stored frames to check".into());
         }

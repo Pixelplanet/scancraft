@@ -2260,6 +2260,8 @@ mod tests {
         for (light, tracking) in [
             (LightSource::FullFieldHd, TrackingMode::Feature),
             (LightSource::CrossLines, TrackingMode::Marker),
+            (LightSource::CrossLines, TrackingMode::Color),
+            (LightSource::CrossLines, TrackingMode::Feature),
             (LightSource::SingleLine, TrackingMode::Marker),
             (LightSource::VcselRapid, TrackingMode::Feature),
         ] {

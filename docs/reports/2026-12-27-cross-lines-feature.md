@@ -1,0 +1,161 @@
+# Cross Lines + Feature: scanning with the laser cross without stickers
+
+2026-12-27, agent pool branch `agent/j-20261227-095445-d2bd` (base `agent/combined-1227`).
+Cross Lines + Feature scans with the laser cross and no stickers: the same lines + dots stream
+(format 7) as Cross Lines + Color, tracked on the **geometry of the dot pattern alone**
+(`DotsPose::new(lo, hi, false)`), without the colour camera. Revo Scan does not offer this
+combination; ScanCraft does.
+
+## 1. Driver: the mode, the stream, the start sequence
+
+- `pop4_modes()` offers Cross Lines + Feature with the General, Dark, Reflective and Outdoor
+  presets (the same presets as Cross Lines + Color); over USB the combinations carry over
+  (`pop4_modes_usb_for` derives from `pop4_modes`), with the laser modes still gated on the HID
+  command route as before.
+- `streams::kind()` maps (Cross Lines, Feature) to `LinesWithDots`, the same format-7 stream as
+  Color; `layout_for` gives `DotsAndLines`. The USB stream check follows the table
+  (`usb_refusal` opens the layout for the new combination).
+- **Start sequence finding.** The depth start of Cross Lines + Feature is **byte for byte the
+  start of Cross Lines + Color**: the format switch and all 13 DSP messages (including
+  `0x3001 14`, `0xb1b 170`, `0xb08 950`, `0xb04 1`) are identical — verified by regenerating the
+  request-sequence fixture (`tests/fixtures/request_sequences.txt`, 28 new Feature sections) and
+  diffing it against the Color sections. The only difference in the start is the Wi-Fi white fill
+  (`0xb03 1` / `0xb02 0` / `0xb12 255`), which Feature always skips: it lights the scene for the
+  colour camera, and Cross Lines + Color over USB already runs the same stream without it
+  (healthy in every run, capture note 2026-12-04 §7), so the depth start does not depend on the
+  colour stream. No new command was needed or invented. The RGB stream and the pictures follow
+  the Record colour setting exactly as in Color: over Wi-Fi they are recorded when the user asks
+  for them (on by default, without the fill); over USB this mode sends no colour at all (the
+  colour-off rule keys on tracking != Color; for Feature the pictures are not needed and the
+  lines + dots stream next to RGB over USB is unverified). Stop is the same close sequence as
+  Color.
+- Exposure: `lines_with_dots()` in `device.rs` now covers Color **and** Feature, so the laser
+  exposure applies at the next start (not live) and there is no auto-exposure — the same rules as
+  Color, because it is the same stream.
+- Auditing every (Cross Lines, Color) and Feature match found one pre-existing design-only helper
+  that counted Feature as a plain-stream mode: `streams/laser.rs::usb_restart` (the
+  `SCANCRAFT_USB_LASER_KEEP_OPEN` switch, not wired into the device yet). It now excludes Feature
+  like Color — both run on the lines + dots stream, which always gets a full restart — with test
+  assertions for both directions.
+
+## 2. Pipeline: the Feature arm and every "how is this pass placed" answer
+
+- `pipeline_with` builds the Feature arm of Cross Lines as `DotsPose::new(lo, hi, false)` — the
+  dot pair tracked by geometry alone, the model fused from the laser lines, the dot window
+  clipped to the VCSEL range exactly as the Color arm. `DotsPose::is_colour()` is false for it,
+  so every colour-only path stays off automatically.
+- Fusion of the lines: unchanged pose-led fusion (`register_pose_led`); a frame that is not
+  placed adds nothing (tested: the gap frames fuse nothing).
+- Lost frames: a frame without a dot pose reports Lost, not "Tracking" (`skip_frame_as_lost`).
+- Turntable / Handheld / Auto motion: `update_motion` defaults Feature to handheld (Auto is
+  marker-only), the user can pick Turntable; the turntable filter is built for Feature exactly as
+  for Color (`init_frames = 1`, `require_visible_support`). See open issues for what the
+  simulator shows on a turntable.
+- Continue Pass: the pass re-locates on its own stored model like any pose-led pass; simulator
+  test below.
+- Track Again: `session_tracking` offers (Cross Lines, Color | Feature) as changeable — a Color
+  recording can be tracked again as Feature, a Feature recording as Color **only when it holds
+  pictures and the colour calibration** (the existing `colour` / `colour_calibration` gates);
+  tested in `track_again_offers_the_tracking_modes_the_recording_allows`.
+- Replay of a recorded pass: `decode_recording` takes the stream from `streams::for_config`, so a
+  Feature recording decodes as lines + dots; the pipeline is the same one as live.
+- **Live AI mask: not possible for Cross Lines** (either tracking) — the laser lines give no
+  depth image to cut. The generic refusal answers it ("Cross Lines gives no depth image to cut"),
+  now also tested for Feature (`live_ai.rs`); Track Again's "Track only the object" is refused the
+  same way (`can_follow_object`).
+- Check Pass: refused for laser passes by mode in the app (`check_pass_refusal`: "This pass is
+  laser lines placed by the dots or the markers, not by shape: the check cannot judge it"), and
+  independently by the library's stored-frame rule (pose-led frames are not keyframes).
+- Laser plane calibration: stored planes are used automatically (`LaserPlanesChoice::Live`). Without
+  them the online calibration from a still scene can give doubtful planes, so the pill says what
+  good planes need first: "Calibrating the laser lines · for good planes, scan once with Marker
+  tracking over the stickers first" (dot-tracked Cross Lines only; marker passes keep their own
+  message).
+- Depth window: dot-tracked modes (Cross Lines + Color **and** Feature) are **not** fixed-range —
+  the window limits the dots — while marker-tracked laser modes keep their fixed 150–450 mm
+  (`app_scan_window.rs::fixed_range_of`).
+- Distance pill: enabled by light source (Cross Lines / Single Line), so Feature gets the
+  triangulated line samples like Color.
+- Messages: "Waiting for the dot pattern" (Idle, dot-tracked Cross Lines), the calibrating pill
+  above, "No laser line points yet · aim the lines at the object" now also for Feature; the mode
+  texts (`mode_texts.rs`) carry the hint "No stickers for Feature or Color tracking (Feature needs
+  a part with clear shape)" and a status that says simulator-only.
+
+## 3. App
+
+- The mode picker offers Cross Lines with every tracking mode (Feature included); picking Shiny /
+  metal with Feature tracking now moves to Cross Lines + Feature (keeping the tracking) instead of
+  forcing Marker. Tests updated in `scan_modes.rs`, `ui_setup.rs`.
+- Saved passes and capture records carry the combination as the plain `scan_config` (light +
+  tracking); nothing new was added to the format, so older versions' files load as before and an
+  older app simply sees an unknown combination.
+- Scanner buttons: the test helper that mirrors the driver's laser capabilities now treats Feature
+  like Color (next-start exposure, no auto-exposure).
+
+## 4. Simulator tests (`crates/scancraft-pipeline/tests/cross_lines_feature.rs`)
+
+The mock now sends the format-7-like frame for Cross Lines + Color / Feature: the dot pair in
+`frame.dots` (a rectified stereo pair with its rig; the mock renders one scene through one rig, so
+`dots_to_ir` stays None). The laser lines are a stand-in (two thin diagonal lines sampled from the
+depth image, pose-led), as in `laser_pose_led.rs` and `turntable_table_markers.rs` — the mock
+cannot draw laser lines. Run: `cargo test --release -p scancraft-pipeline --test cross_lines_feature -- --nocapture`.
+
+Measured (release, this branch):
+
+- **A part with shape, handheld orbit (60 frames):** Feature 60/60 tracked, 0 lost, 0 wrong,
+  max error 2.80 deg / 10.4 mm against the truth. The same frames with **Color**: 2.91 deg /
+  11.0 mm. Feature is within the limits Color meets on the same frames (the test asserts exactly
+  that); the dot path's own envelope on this simulator is a little wider than the 2.5 deg / 8 mm
+  of the on-device-depth tests in `mock_turntable.rs` — for both variants equally.
+- **A round, unmarked part (smooth symmetric vase, turntable, 120 frames):** Cross Lines +
+  Feature and Hybrid HD + Feature slide identically — 115 of 120 frames placed wrongly while
+  claiming success in **both**, max error 119.02 vs 119.01 deg. The test asserts Cross Lines +
+  Feature is not wrong-while-claiming more often than Hybrid HD + Feature; geometry alone cannot
+  see the turn of a symmetric part in either mode, and neither claims success more often than the
+  other.
+- **Sudden loss and return (dot pair blacked out for frames 25-29):** the 5 gap frames read Lost
+  and fuse nothing, the other 55 track, max error 2.78 deg / 10.3 mm, 0 wrong.
+- **Stop / Continue (`note_pause`, clock +12 s):** tracking resumes on the first frame after the
+  pause and stays inside the same envelope.
+
+`examples/dots_replay.rs` now prints, for a real recording, placed and lost frames of both dot
+variants (with colour / geometry only) and how far apart their poses are where both place a frame
+(median and max, mm and deg), so the owner can compare the two paths on real recordings.
+
+## 5. Open issues found (honest limits)
+
+1. **Turntable capture on a shaped scene loses most frames.** Cross Lines + Feature with
+   `TurntableContinuous` on the simulator's three-object scene tracked only 17 of 91 frames (2 deg
+   per frame) and 28 of 120 (1 deg per frame), against 60/60 handheld. The round single-vase scene
+   tracks 120/120 (and slides, as expected). The interaction of the turntable crop with the dot
+   pose estimator needs work before turntable use; handheld is the tested path.
+2. **A longer loss does not re-localise.** With the dot pair gone for 11 frames the inner dot
+   tracker gave no pose for the rest of the pass (60 frames); a 5-frame gap recovers. On this base
+   the Feature recovery-after-loss work is not merged (branches `agent/tracking-recovery-3`); the
+   dot path inherits that limit.
+3. **Not run on the scanner.** No live Wi-Fi or USB run yet; the start sequence is verified byte
+   for byte against Color's fixture, not against hardware. The scanner test plan is below.
+4. Live AI mask and Check Pass are refused by design (section 2); laser planes without a stored
+   set need one Marker pass first (the pill says so).
+
+## 6. Scanner test plan (POP 4, firmware v5.3.99)
+
+1. **Static scene, Wi-Fi:** Cross Lines + Feature, General preset, a part with clear shape (the
+   shell part or a mug with a handle). Expect the same start as Cross Lines + Color (the DSP log
+   shows the same messages minus the fill), frames placed by the dots, lines fused; watch the
+   "Waiting for the dot pattern" pill go away and the point count grow. Then the same over USB
+   (HID route).
+2. **Handheld orbit around the part:** 30-60 s slow orbit. Look at tracked share, lost frames and
+   the fused cloud (lines only, no dots surface); compare against a Cross Lines + Color pass of
+   the same motion (Track Again can re-track the Color recording as Feature for a direct A/B).
+3. **A round part (a plain cylinder or bottle), no stickers:** the mode must lose or say Slow, not
+   place frames far off while claiming success — compare with Hybrid HD + Feature on the same part
+   (the simulator says they behave alike).
+4. **Loss and return:** cover the scanner (or switch off the dot projector by covering the lens)
+   for ~2 s mid-pass, uncover; expect Lost during the cover and a re-lock after (a short cover; a
+   long one may not re-lock, open issue 2).
+5. **Stop / Continue and a saved pass:** Stop mid-pass, Continue, then save, close, reopen and
+   replay (`--replay-pass`); the poses must match live, and Track Again must offer Feature on a
+   Color recording and Color on a Feature recording only when pictures exist.
+
+CROSS FEATURE DONE: works on the simulator (handheld tracking within the Color variant's own limits, round part no worse than Hybrid HD + Feature, loss/return and Stop/Continue pass); not yet run on the scanner, turntable capture and long-loss re-localisation open, 3958f626

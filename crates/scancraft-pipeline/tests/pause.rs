@@ -64,6 +64,8 @@ fn the_tracker_knows_what_places_the_frames() {
         (LightSource::FullFieldHd, TrackingMode::Color, false),
         (LightSource::FullFieldHd, TrackingMode::Marker, true),
         (LightSource::CrossLines, TrackingMode::Marker, true),
+        (LightSource::CrossLines, TrackingMode::Color, true),
+        (LightSource::CrossLines, TrackingMode::Feature, true),
     ] {
         let config = ScanConfig { light, tracking, ..ScanConfig::default() };
         let mut pipeline = pipeline_for(&config, 150.0, 450.0).unwrap();

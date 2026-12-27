@@ -15360,7 +15360,7 @@ pub(crate) mod tests {
         for light in [LightSource::CrossLines, LightSource::SingleLine] {
             caps.camera_control.push((light, CameraControl::Preset { why: why.into() }));
             for tracking in TrackingMode::ALL {
-                let dots = light == LightSource::CrossLines && tracking == TrackingMode::Color;
+                let dots = light == LightSource::CrossLines && matches!(tracking, TrackingMode::Color | TrackingMode::Feature);
                 let when = if dots { CameraControl::NextStart } else { control.clone() };
                 if when == CameraControl::Live {
                     caps.laser_exposure_auto.push((light, tracking));
@@ -15518,7 +15518,13 @@ pub(crate) mod tests {
         let (mut app, sent) = capturing_with(CameraControl::Live);
         pop4_lasers(&mut app, CameraControl::Live);
         app.scan_config.light = LightSource::CrossLines;
+        // The plain laser stream (Marker tracking) keeps its auto exposure on Wi-Fi; the lines +
+        // dots stream (Color / Feature) has none — its exposure applies at the next start.
+        app.scan_config.tracking = scancraft_driver::TrackingMode::Marker;
         assert_eq!(app.step_value_text(crate::scanner_buttons::StepTarget::LaserExposure), "automatic", "the scanner adjusts it until the user does");
+        app.scan_config.tracking = scancraft_driver::TrackingMode::Feature;
+        assert_eq!(app.step_value_text(crate::scanner_buttons::StepTarget::LaserExposure), "0.95 ms", "the lines + dots stream has no auto exposure");
+        app.scan_config.tracking = scancraft_driver::TrackingMode::Marker;
         app.on_scanner_key(button(PLUS, true, 1_000));
         assert_eq!(toast_text(&app), "Scanner button +: Laser exposure 1.20 ms");
         sent_until(&sent, "the laser exposure write", |s| !s.is_empty());

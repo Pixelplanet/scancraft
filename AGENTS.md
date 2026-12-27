@@ -1455,3 +1455,19 @@ driver 71 + revopoint 213, app 1013 passed, Windows cross-check exit 0. No Windo
   20 pictures. Color live, 8 runs each: wrong pictures kept 21 -> 0. Report `2026-12-27-hand-turned-slip.md`.
 - 2026-12-27 (branch `agent/combined-1227`) — Crash with a pass of more than 5.6 million points fixed: the points of
   a layer are split over several graphics buffers, and a graphics error no longer ends the app (open-issues 4.22).
+- 2026-12-27 (agent pool, branch `agent/j-20261227-095445-d2bd`) — **Cross Lines + Feature: the laser cross without
+  stickers** (`docs/reports/2026-12-27-cross-lines-feature.md`). Same format-7 lines + dots stream and byte-identical
+  depth start as Cross Lines + Color (13 DSP messages; the Wi-Fi white fill always skipped, the RGB stream and
+  pictures follow Record colour on Wi-Fi and are never sent over USB; verified against the request-sequence
+  fixture), tracked on the geometry of the dots alone
+  (`DotsPose::new(lo, hi, false)`). Mode table, USB carry-over, exposure rules, depth window, pills, Check Pass
+  refusal, Track Again (Color recording re-trackable as Feature, back only with pictures), replay all answer for it;
+  live AI mask not possible (no depth image to cut). Mock sends the dot pair; simulator tests: shaped part handheld
+  within the Color variant's own limits (2.80 vs 2.91 deg), round unmarked part wrong-while-claiming identical to
+  Hybrid HD + Feature (115/120 both), 5-frame loss recovers, Stop/Continue resumes. Open: turntable capture on a
+  shaped scene loses most frames, an 11-frame loss does not re-localise, no scanner run yet. `dots_replay` prints
+  both variants' placed/lost and the distance between their paths. The (Cross Lines, Color) / Feature audit also
+  fixed `streams/laser.rs::usb_restart` (design-only, not wired in), which had counted Feature as a plain-stream mode.
+- 2026-12-27 (branch `agent/cross-tracking`) — Cross Lines + Color / Feature on the user's desk recording: the dot tracker no
+  longer starts on unlit pictures and tracks handheld on the dots' whole range (`wide_dots`, recorded per session);
+  `docs/reports/2026-12-27-cross-lines-desk.md`. `dots_replay` now uses the scanner's own laser model.

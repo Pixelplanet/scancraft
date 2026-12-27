@@ -1,6 +1,7 @@
 //! The requests of a normal start and stop, for every mode over Wi-Fi and the (fake) USB link,
-//! against `tests/fixtures/request_sequences.txt`, recorded with the driver of commit `46057e8`.
-//! Their order, content and spacing were found by hard work on the real device
+//! against `tests/fixtures/request_sequences.txt` (recorded with the driver of commit `46057e8`;
+//! the Cross Lines + Feature cases were added on 2026-12-27, every older section unchanged but
+//! for its times). Their order, content and spacing were found by hard work on the real device
 //! (`docs/protocol/device-internals.md` §3): a change here needs a live check, not a new recording.
 //!
 //! `SCANCRAFT_SEQUENCES=<file>` writes what this driver sends to `<file>` instead of comparing;

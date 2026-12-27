@@ -497,7 +497,7 @@ fn the_card_shows_the_fixed_range_of_the_laser_modes() {
     app.track_again.as_mut().unwrap().run = None;
     assert!(!card_texts(&mut app).contains("fixed range"));
     app.passes[0].meta.scan_config.light = LightSource::CrossLines;
-    for (tracking, fixed) in [(TrackingMode::Marker, true), (TrackingMode::Color, false)] {
+    for (tracking, fixed) in [(TrackingMode::Marker, true), (TrackingMode::Color, false), (TrackingMode::Feature, false)] {
         app.track_again.as_mut().unwrap().options.tracking = tracking;
         let card = card_texts(&mut app);
         assert_eq!(card.contains("fixed range of 150–450 mm"), fixed, "{tracking:?}: {card}");

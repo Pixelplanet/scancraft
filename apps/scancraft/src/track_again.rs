@@ -367,6 +367,9 @@ fn session_tracking(c: &ScanConfig, colour: bool) -> Vec<TrackingMode> {
             TrackingMode::Feature | TrackingMode::Color,
         ) => true,
         (LightSource::FullFieldHd, TrackingMode::Marker) => true,
+        // Cross Lines records the dot pattern either way, so a Color pass can be tracked again
+        // on the dot geometry (Feature) and a Feature pass as Color when it holds pictures.
+        (LightSource::CrossLines, TrackingMode::Color | TrackingMode::Feature) => true,
         _ => false,
     };
     let mut out = vec![c.tracking];
