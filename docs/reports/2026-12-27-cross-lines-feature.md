@@ -16,20 +16,27 @@ combination; ScanCraft does.
   Color; `layout_for` gives `DotsAndLines`. The USB stream check follows the table
   (`usb_refusal` opens the layout for the new combination).
 - **Start sequence finding.** The depth start of Cross Lines + Feature is **byte for byte the
-  start of Cross Lines + Color**: the format switch and all 14 DSP messages (including
+  start of Cross Lines + Color**: the format switch and all 13 DSP messages (including
   `0x3001 14`, `0xb1b 170`, `0xb08 950`, `0xb04 1`) are identical — verified by regenerating the
   request-sequence fixture (`tests/fixtures/request_sequences.txt`, 28 new Feature sections) and
-  diffing it against the Color sections. What Feature skips is only the colour-camera part: the
-  Wi-Fi white fill (`0xb03 1` / `0xb02 0` / `0xb12 255`), the RGB stream and the pictures. The
-  dot projector is armed by the depth stream's own setup, so no new command was needed or
-  invented. This matches what is known: Cross Lines + Color over USB already runs the same
-  stream without the fill (healthy every run, capture note 2026-12-04 §7), and `color.md`
-  documents that texture-only paths keep the white fill off. Over USB, Feature gets no colour at
-  all (the colour-off rule keys on tracking != Color, wedge avoidance); over Wi-Fi `color_texture`
-  may still be recorded if the user asks for it. Stop is the same close sequence as Color.
+  diffing it against the Color sections. The only difference in the start is the Wi-Fi white fill
+  (`0xb03 1` / `0xb02 0` / `0xb12 255`), which Feature always skips: it lights the scene for the
+  colour camera, and Cross Lines + Color over USB already runs the same stream without it
+  (healthy in every run, capture note 2026-12-04 §7), so the depth start does not depend on the
+  colour stream. No new command was needed or invented. The RGB stream and the pictures follow
+  the Record colour setting exactly as in Color: over Wi-Fi they are recorded when the user asks
+  for them (on by default, without the fill); over USB this mode sends no colour at all (the
+  colour-off rule keys on tracking != Color; for Feature the pictures are not needed and the
+  lines + dots stream next to RGB over USB is unverified). Stop is the same close sequence as
+  Color.
 - Exposure: `lines_with_dots()` in `device.rs` now covers Color **and** Feature, so the laser
   exposure applies at the next start (not live) and there is no auto-exposure — the same rules as
   Color, because it is the same stream.
+- Auditing every (Cross Lines, Color) and Feature match found one pre-existing design-only helper
+  that counted Feature as a plain-stream mode: `streams/laser.rs::usb_restart` (the
+  `SCANCRAFT_USB_LASER_KEEP_OPEN` switch, not wired into the device yet). It now excludes Feature
+  like Color — both run on the lines + dots stream, which always gets a full restart — with test
+  assertions for both directions.
 
 ## 2. Pipeline: the Feature arm and every "how is this pass placed" answer
 

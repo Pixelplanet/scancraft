@@ -1220,7 +1220,9 @@ impl ScannerDevice for RevopointDevice {
         let wants_color =
             (config.color_texture && self.capabilities.color_off_reason(config.light, config.tracking).is_none()) || config.tracking == TrackingMode::Color;
         if config.color_texture && !wants_color {
-            log::info!("colour texture off: no RGB stream next to a laser marker stream over USB (2026-12-06 wedge)");
+            // Marker modes: the 2026-12-06 wedge. Feature: it does not use the pictures, and the
+            // lines + dots stream next to RGB over USB is unverified for it.
+            log::info!("colour texture off: this laser mode sends no RGB stream over USB");
         }
         if wants_color && self.calibration.color.is_none() {
             return Err(DriverError::InvalidParameter("colour needs the RGB calibration, which could not be read from the scanner".into()));
