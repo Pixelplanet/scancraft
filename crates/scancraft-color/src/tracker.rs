@@ -390,6 +390,13 @@ impl ColorTracker {
         }
     }
 
+    /// The detector settings the next frame cropped to the object is found with, as things stand
+    /// now. What a frame pool should search ahead with; a frame that turns out to need others is
+    /// searched on its turn.
+    pub fn next_cropped_config(&self) -> FeatureConfig {
+        self.detector_config(true)
+    }
+
     fn observe(&self, color: &ColorFrame, camera: &ColorCamera, depth: Option<&DepthMap>, cropped: bool, prepared: Option<FrameFeatures>) -> Observation {
         let detector = self.detector_config(cropped);
         // Features found ahead are used only when they were found with the settings this frame

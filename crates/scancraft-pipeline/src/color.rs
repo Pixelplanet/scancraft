@@ -124,6 +124,10 @@ pub struct ColorPoseEstimator {
     /// The picture-only part of the observation (greyscale, corners, descriptors) is found ahead
     /// on the frame pool while the frames wait for the live AI mask ([`PipelineOptions::colour_ahead`]).
     pub colour_ahead: bool,
+    /// The detector settings the pool searches with: those the last picture left behind. On a small
+    /// object most pictures are short of inliers and need the lowered threshold; searched ahead with
+    /// the ordinary one, 85 % of them were searched again on their turn (recorded pass, 2026-12-27).
+    ahead_config: std::sync::Arc<std::sync::Mutex<scancraft_color::FeatureConfig>>,
 }
 
 impl ColorPoseEstimator {
@@ -136,6 +140,7 @@ impl ColorPoseEstimator {
     /// over the config's own.
     pub fn with_config(min_mm: f32, max_mm: f32, config: ColorTrackerConfig) -> Self {
         let cg_config = ColorTrackerConfig { min_depth_mm: min_mm, max_depth_mm: max_mm, ..config };
+        let ahead_config = std::sync::Arc::new(std::sync::Mutex::new(scancraft_color::cropped_features_config(&cg_config.features)));
         let legacy_config = ColorTrackerConfig { min_depth_mm: min_mm, max_depth_mm: max_mm, ..ColorTrackerConfig::default() };
         Self {
             tracker: ColorTracker::new(cg_config.clone()),
@@ -149,6 +154,7 @@ impl ColorPoseEstimator {
             first_step: true,
             last_record: None,
             colour_ahead: false,
+            ahead_config,
         }
     }
 
@@ -178,6 +184,9 @@ impl ColorPoseEstimator {
             (d, _) => d,
         };
         let pose = self.tracker.estimate_masked_prepared(color, depth, last_pose, self.volume.is_some() || self.object_only, prepared);
+        if self.colour_ahead {
+            *self.ahead_config.lock().unwrap_or_else(|e| e.into_inner()) = self.tracker.next_cropped_config();
+        }
         let s = self.tracker.last_stats;
         log::trace!("colour tracking: {s:?}");
         // S0 diagnostics: the frame's record starts here; observe() fills in the accept event.
@@ -275,10 +284,10 @@ impl PoseEstimator for ColorPoseEstimator {
     /// mask ([`PipelineOptions::colour_ahead`]): the picture-only part of the observation is found
     /// while the frame waits, off the scan worker's thread. A waited frame is tracked on the
     /// object alone, so its features are found with the cropped settings
-    /// ([`scancraft_color::cropped_features_config`]); the tracker uses them only when they match
-    /// the settings the frame needs and finds them in place otherwise.
+    /// ([`ColorTracker::next_cropped_config`], as the last picture left them); the tracker uses
+    /// them only when they match the settings the frame needs and finds them in place otherwise.
     fn preparer(&self, _split_sides: bool) -> Option<Box<dyn PosePreparer>> {
-        self.colour_ahead.then(|| Box::new(ColourPreparer { config: scancraft_color::cropped_features_config(&self.cg_config.features) }) as Box<dyn PosePreparer>)
+        self.colour_ahead.then(|| Box::new(ColourPreparer { config: self.ahead_config.clone() }) as Box<dyn PosePreparer>)
     }
 
     fn colour_stats(&self) -> Option<ColourEstimatorStats> {
@@ -325,13 +334,14 @@ impl PoseEstimator for ColorPoseEstimator {
 /// ([`FrameFeatures::config`]); a frame whose settings differ is measured in place, as without
 /// the pool.
 struct ColourPreparer {
-    config: scancraft_color::FeatureConfig,
+    config: std::sync::Arc<std::sync::Mutex<scancraft_color::FeatureConfig>>,
 }
 
 impl PosePreparer for ColourPreparer {
     fn prepare(&self, frame: &SensorFrame) -> Option<PreparedPose> {
         let color = frame.color.as_ref()?;
-        Some(PreparedPose::Colour(FrameFeatures::of(color, &self.config)))
+        let config = self.config.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        Some(PreparedPose::Colour(FrameFeatures::of(color, &config)))
     }
 }
 

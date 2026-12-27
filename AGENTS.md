@@ -1445,3 +1445,7 @@ driver 71 + revopoint 213, app 1013 passed, Windows cross-check exit 0. No Windo
   corrected (no put-back runs on a successful swap). Commits `855fcb23`, `38d59063`. io 146
   passed, app save_recovery 28 + save_memory 4 passed, Windows cross-check exit 0. No Windows run,
   no scanner.
+- 2026-12-27 (`agent/combined-1227`) — **Color ahead, measured on recorded hand-turned passes:** no gain as merged,
+  85 % of the pictures were searched twice (the pool used the ordinary threshold, a small object needs the halved one).
+  The pool now searches with the settings the last picture left behind: 61 -> 50 ms per picture, about 40 % / 20 % more
+  pictures placed in the two recordings. Found on the way: a wrong place after a loss is sometimes kept (open-issues 4.19).

@@ -201,3 +201,36 @@ removing it restored exit 0; the file was restored byte-for-byte from a backup.
 
 - Preparing the halved-threshold variant too (see above) if the pool ever has headroom.
 - No measurement on the scanner or the owner's laptop; the simulator numbers are this sandbox's.
+
+## Follow-up on the owner's laptop (2026-12-27, branch `agent/combined-1227`)
+
+Two recorded passes of an object turned by hand, played at scanner speed through the live AI mask
+(DirectML, integrated GPU), Color tracking.
+
+**As merged there was no gain.** The profile shows why: 530 of 621 pictures were still searched on
+their turn. The pool searched with the ordinary threshold, but on a small object most pictures are
+short of inliers and need the halved one ("~2.7 % in good tracking" above holds for the simulator
+only). Every picture was then searched twice.
+
+**Fix:** the pool searches with the settings the last picture left behind
+(`ColorTracker::next_cropped_config`, shared through `ColorPoseEstimator::ahead_config`). A result
+with other settings than the picture needs is still ignored, so the poses do not change. Test:
+`a_small_object_is_searched_ahead_with_the_settings_it_needs` (5 of 40 pictures searched on their
+turn; 39 of 40 without the fix).
+
+Four runs each, off and on in turn:
+
+| Recording | | ms per picture (median) | pictures placed | pictures left out |
+|---|---|---|---|---|
+| 1 | off | 62, 61, 61, 65 | 286, 273, 290, 222 | 303, 321, 300, 319 |
+| 1 | on | 49, 54, 50, 48 | 402, 318, 396, 407 | 243, 269, 246, 235 |
+| 2 | off | 56, 63, 56, 57 | 427, 311, 501, 477 | 387, 470, 393, 406 |
+| 2 | on | 44, 52, 48, 51 | 634, 413, 544, 448 | 276, 370, 343, 355 |
+
+Searched on their turn: 85-93 % of the pictures before, 7-14 % after.
+
+**Still open:** the scanner sends a picture every 47 ms, so some are still left out. What remains is
+mostly the search for the place after a gap (`slam.gap`, about 40 ms each time). Places more than
+8 degrees or 10 mm off the reference: "off" 137 pictures in one run (up to 20 degrees / 20 mm, kept
+over long stretches), 0-3 in the other seven; "on" 19, 4, 2 and five times 0. Tracking that stays
+15-20 degrees off is a fault of its own, not of this change.
