@@ -293,4 +293,79 @@ Verification of the fixes (this run):
 - `cargo check --target x86_64-pc-windows-gnu -p scancraft --tests`: exit 0 (re-checked
   scancraft-laser, scancraft-pipeline and the app with these changes).
 
-CROSS FEATURE DONE: works on the simulator (handheld tracking within the Color variant's own limits, round part no worse than Hybrid HD + Feature, loss/return and Stop/Continue pass); review F1/F2 fixed (stored-planes rule, picker keeps Marker), F3 root-caused and pinned (Continue Pass cannot locate in the line model, fuses nothing), F4 corrected; not yet run on the scanner, turntable capture, long-loss re-localisation and Continue Pass locating open
+## After the second review (run 6, 2026-12-27)
+
+A second independent review of `54cd260a..1a541221` raised three findings. Each was checked in the
+code; the two that hold are fixed on this branch (`2e1f5d85`), each with a test seen failing with
+its fix neutered and passing restored.
+
+- **F3 (medium) — held, fixed.** Continue Pass was offered for a dot-tracked Cross Lines pass it
+  cannot continue: `locate_blocked_with` returned None for Feature and Color, so the button stayed
+  enabled and the capture would stay "Locating" forever, fusing nothing. Now a continue whose
+  settings are Cross Lines + Feature/Color is refused with the reason "Cross Lines placed by the
+  dots cannot find its place again yet: start a new pass and align it"; a new pass with the same
+  settings stays allowed (a fresh scan does not locate), Marker tracking on the same light is still
+  judged by its marker count, and surface modes are unaffected. Test
+  `continue_is_refused_for_dot_tracked_cross_lines` (app): with the rule neutered it fails at its
+  first expect (no refusal); restored, it passes. The root cause (open issue 5) and the fix
+  direction (a dot-depth model kept with the pass) are unchanged.
+- **New low (from the F1 fix) — held, fixed.** The capture files are written at the start, before
+  the laser planes are known, and next only after 30 s (`CAPTURE_FILES_EVERY`); `set_laser_planes`
+  updated only the in-memory record, so a crash in that window left the record on disk naming no
+  planes and `laser_choice` picked `NoPlanes` for a dot-tracked session although the live run had
+  fused lines from stored planes. Now the worker flags the update that logs the planes
+  (`ScanUpdate::capture_files_dirty`, carried over a full UI queue like the neighbouring fields)
+  and the app writes the capture files at once. Test
+  `capture_files_are_written_again_as_soon_as_the_laser_planes_are_known` (app, Cross Lines +
+  Marker on the simulator — its planes are known from the first frame whatever the machine's cache
+  holds, so the test needs no environment): with the handler neutered it times out after 15 s
+  waiting for the planes on disk (well under the 30 s tick); restored, it passes.
+- **F4 (low) — unchanged, re-measured, documented open.** No tracking code changed. The ignored
+  measurement test `a_longer_loss_measured_for_both_variants` re-run on this head reproduces the
+  report's numbers exactly: a 5-frame gap — both variants 85 tracked / 5 lost; an 11-frame gap —
+  Feature 24 tracked / 66 lost where Color 79 / 11; a 21-frame gap — both 24 / 66. The
+  Feature-vs-Color return difference stays not root-caused (open issue 2); fixing it is algorithm
+  work, not a review fix.
+- **Known consequence of the F1 rule** (the second reviewer's note, explicitly not counted as a
+  finding): Track Again on a recording made without planes gives no line points even after a later
+  Marker pass has calibrated them — the replay uses the session's own recorded planes, never the
+  later cache. Intended under the stored-planes rule; recorded here so it is not re-reported.
+- **The report's wording corrected** (in `2e1f5d85`): section 4's Stop/Continue bullet now says
+  plainly that only the same-pipeline pause is meant, section 2 and open issue 5 say the continue
+  is refused, and the last line no longer lists Stop/Continue among what works.
+- **The app tests that fail under full-suite load, re-checked on this head.** Full suite on
+  `2e1f5d85` (`cargo test --release -j4 --no-fail-fast -p scancraft-driver -p
+  scancraft-driver-revopoint -p scancraft-pipeline -p scancraft-laser -p scancraft -- --skip
+  discovery`): every target ok except the app bin suite — 1077 passed / 3 failed / 41 ignored
+  (779.6 s): `continued_pass_pictures_move_with_their_own_sessions_frames`
+  (check_pass_fix_tests.rs:288), `round2_card_sentences_use_the_apps_own_numbers` (:1350) and
+  `results_do_not_outlive_a_change_of_their_passes_frames` (audit_tests.rs:1155). All three pass
+  in isolation on this head (`--test-threads=1`: 3 passed in 29 s), and the two run-5 flakes
+  (`round2_card_goes_with_its_pass`, `reject_and_cancel_leave_the_pass_bit_for_bit`) passed inside
+  this full-suite run. `continued_pass_pictures` was proven pre-existing by a head-to-head: the
+  base commit `1a541221` fails the same assert family under the same 5-test/3-thread command on
+  this machine (27.46 mm / 6.0000043 deg) where the branch passes 3/3 alone (27.20 mm / 6.000005
+  deg under load). The other two have no path from this diff: all three captures are Full-field
+  HD, the F3 refusal fires only for Cross Lines, and `capture_files_dirty` is set only when laser
+  planes are logged, which never happens in these captures. The failure set moves with load, not
+  with the diff (documented since run 4; run 5 measured two different failure sets on one tree). A
+  second full app-suite run on the same tree `2e1f5d85` gave 1077 passed / 3 failed again with a
+  different set (`checked_pass_survives_save_reopen_bundle_continue_and_track_again` in place of
+  `round2_card_sentences_use_the_apps_own_numbers`); all four distinct names across the two runs
+  pass in isolation (4 passed in 41 s, `--test-threads=1`).
+
+Verification of the fixes (this run):
+
+- New app tests: 2 passed with the fixes; both seen FAILED with their fix neutered (`if false &&`
+  on the rule / on the handler), restored and re-run green.
+- F4 measurement: `cargo test --release -p scancraft-pipeline --test cross_lines_feature --
+  --ignored`: 2 passed (81 s), numbers above.
+- Full suites on the pushed tree `2e1f5d85`: see the bullet above — 36 `test result: ok` targets
+  (driver 71, driver-revopoint 213, the pipeline, laser, e2e and other suites), app bin 1077
+  passed / 3 failed in each of two runs (different failure sets, all green in isolation, one
+  proven to fail on the base too).
+- Windows cross check `cargo check --target x86_64-pc-windows-gnu -p scancraft --tests`: exit 0;
+  the `test-bin-scancraft` unit (all 81 app sources, including the four files this fix touches and
+  the cfg(test) modules with the new tests) was recompiled for the target in this run.
+
+CROSS FEATURE DONE: works on the simulator (handheld tracking within the Color variant's own limits, round part no worse than Hybrid HD + Feature, a 5-frame loss recovers in both variants, the same-pipeline pause works; Continue Pass now refused for dot-tracked Cross Lines with the reason), second-review F3 and the crash-window capture write fixed on top of the first review's F1/F2, F4 re-measured and documented open, app-suite load flakes pre-existing (proven on base); not yet run on the scanner, turntable capture, 11-frame-loss re-localisation for Feature and Continue Pass locating open, 2e1f5d85

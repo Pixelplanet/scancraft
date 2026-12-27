@@ -1473,3 +1473,15 @@ driver 71 + revopoint 213, app 1013 passed, Windows cross-check exit 0. No Windo
   its sensor it places 10-17/20; nothing is fused meanwhile (pinned); the fix needs a dot-depth model persisted
   with the pass or rebuilt from its recording. F4: the report's "recovery not merged" reason was wrong (it is in
   the base); the 11-frame Feature-vs-Color difference is measured and open.
+- 2026-12-27 (agent pool, branch `agent/j-20261227-095445-d2bd`, run 6) — **Second-review fixes for
+  Cross Lines + Feature** (`2e1f5d85`, report `docs/reports/2026-12-27-cross-lines-feature.md`,
+  "After the second review"). F3: Continue Pass is now refused for dot-tracked Cross Lines (Feature
+  and Color) with the reason — the dot tracker cannot locate in the fused line model (root cause
+  open, open issue 5); a new pass with the same settings stays allowed. New low from the F1 fix: the
+  capture files are written again as soon as the worker logs the laser planes
+  (`ScanUpdate::capture_files_dirty`), so an early crash no longer leaves the record naming no planes
+  (a dot-tracked replay would have given no line points). Both fixes have tests seen failing with
+  the fix neutered. F4 re-measured (11-frame gap: Feature 24/66, Color 79/11 — unchanged, open).
+  The load-flaky app tests were re-checked: all three full-suite failures pass in isolation, and a
+  head-to-head showed the base commit failing the same assert under the same load — pre-existing,
+  not a regression. Report wording corrected (only the same-pipeline pause works).
