@@ -19,8 +19,9 @@ pub mod synthetic;
 pub mod tracker;
 
 pub use colorize::{colorize_from_view, colorize_points, ColorizeConfig, ColorizeStats};
+pub use features::FeatureConfig;
 pub use image_ops::{decode_jpeg, sharpness, to_gray, Gray};
 pub use keyframe::{frame_sharpness, interpolate_pose, KeyframeSelector, ObjectArea, RgbKeyframe, SelectorConfig};
 pub use recorder::ColorRecorder;
 pub use registration::DepthInColor;
-pub use tracker::{AcceptEvent, AcceptKind, ColorTrackCounters, ColorTrackStats, ColorTracker, ColorTrackerConfig, KeyframeAnchor};
+pub use tracker::{cropped_features_config, cropped_low_threshold_config, AcceptEvent, AcceptKind, ColorTrackCounters, ColorTrackStats, ColorTracker, ColorTrackerConfig, FrameFeatures, KeyframeAnchor};

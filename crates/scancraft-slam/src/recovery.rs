@@ -728,6 +728,7 @@ impl Tracker {
 
     /// Notes how much of the known print the frame just placed shows.
     pub(super) fn record_print(&mut self) {
+        let _s = scancraft_core::prof::span("slam.record_print");
         let Some((expected, found)) = self.known_print.as_ref().map(|p| p(&self.current_pose)) else { return };
         if expected >= PRINT_POINTS {
             if self.print_shares.len() == PRINT_FRAMES {

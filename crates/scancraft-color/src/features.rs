@@ -14,7 +14,7 @@ pub struct Feature {
     pub descriptor: [u64; 4],
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct FeatureConfig {
     pub fast_threshold: u8,
     pub max_features: usize,

@@ -234,6 +234,52 @@ pub enum AcceptKind {
     Restart,
 }
 
+/// The picture-only part of a frame's colour observation: corners and descriptors found in the
+/// half-resolution greyscale of the colour picture. Nothing but the picture and the detector
+/// settings goes in, so a frame pool can find them ahead of the frame's turn
+/// ([`ColorTracker::estimate_masked_prepared`]). The tracker uses them only when they were found
+/// with the settings the frame needs ([`FrameFeatures::config`]); the part that needs depth, mask
+/// and poses always happens on the frame's turn.
+#[derive(Debug, Clone)]
+pub struct FrameFeatures {
+    pub features: Vec<Feature>,
+    /// Feature positions at full colour resolution.
+    pub pixels: Vec<Vec2>,
+    /// Size of the half-resolution grey image the features were found in.
+    pub gray_size: (usize, usize),
+    /// The detector settings the features were found with.
+    pub config: FeatureConfig,
+}
+
+impl FrameFeatures {
+    /// Finds the features of `color`'s picture with `config`: greyscale, half resolution,
+    /// corners, descriptors.
+    pub fn of(color: &ColorFrame, config: &FeatureConfig) -> Self {
+        let gray = downsample2(&to_gray(&color.image));
+        let features = detect(&gray, config);
+        // Half-resolution pixel x covers full-resolution pixels 2x and 2x + 1.
+        let pixels = features.iter().map(|f| f.pos * 2.0 + Vec2::splat(0.5)).collect();
+        Self { features, pixels, gray_size: (gray.width, gray.height), config: config.clone() }
+    }
+}
+
+/// The detector settings a frame whose depth is cropped to the object is found with: twice the
+/// features — cropping removes background queries, so more distinct features are sought on the
+/// remaining surface without lowering the vote floor. This is before the state-dependent
+/// threshold ([`cropped_low_threshold_config`]); the frame pool finds features ahead with these
+/// settings ([`FrameFeatures`]), and the tracker uses them only when they match the settings the
+/// frame needs ([`ColorTracker::detector_config`]).
+pub fn cropped_features_config(base: &FeatureConfig) -> FeatureConfig {
+    FeatureConfig { max_features: base.max_features.saturating_mul(2), ..base.clone() }
+}
+
+/// [`cropped_features_config`] with the halved threshold a frame short of inliers runs with
+/// ([`ColorTracker::detector_config`]): the corners are sought more sensitively while the
+/// tracking is weak.
+pub fn cropped_low_threshold_config(base: &FeatureConfig) -> FeatureConfig {
+    FeatureConfig { fast_threshold: (base.fast_threshold / 2).max(1), ..cropped_features_config(base) }
+}
+
 /// Features of one frame with their scanner-frame points (where depth exists).
 #[derive(Debug, Clone)]
 struct Observation {
@@ -330,23 +376,39 @@ impl ColorTracker {
         self.keyframes.len()
     }
 
-    fn observe(&self, color: &ColorFrame, camera: &ColorCamera, depth: Option<&DepthMap>, cropped: bool) -> Observation {
-        let gray = downsample2(&to_gray(&color.image));
-        // Cropping removes background queries. Seek more distinct features
-        // on the remaining surface without lowering the vote floor.
-        let mut detector = self.config.features.clone();
-        if cropped {
-            detector.max_features = detector.max_features.saturating_mul(2);
-            if self.last_stats.inliers < self.config.keyframe_min_inliers && !self.keyframes.is_empty() {
-                detector.fast_threshold = (detector.fast_threshold / 2).max(1);
-            }
+    /// The detector settings a frame's features are found with: the pass's own, widened when the
+    /// depth is cropped to the object ([`cropped_features_config`]), with the lowered threshold
+    /// ([`cropped_low_threshold_config`]) while a frame is short of inliers.
+    fn detector_config(&self, cropped: bool) -> FeatureConfig {
+        if !cropped {
+            return self.config.features.clone();
         }
-        let features = detect(&gray, &detector);
-        // Half-resolution pixel x covers full-resolution pixels 2x and 2x + 1.
-        let pixels: Vec<Vec2> = features.iter().map(|f| f.pos * 2.0 + Vec2::splat(0.5)).collect();
+        if self.last_stats.inliers < self.config.keyframe_min_inliers && !self.keyframes.is_empty() {
+            cropped_low_threshold_config(&self.config.features)
+        } else {
+            cropped_features_config(&self.config.features)
+        }
+    }
+
+    fn observe(&self, color: &ColorFrame, camera: &ColorCamera, depth: Option<&DepthMap>, cropped: bool, prepared: Option<FrameFeatures>) -> Observation {
+        let detector = self.detector_config(cropped);
+        // Features found ahead are used only when they were found with the settings this frame
+        // needs; otherwise they are found here, exactly as without the pool, so the pose is the
+        // in-place one either way.
+        let found = match prepared {
+            Some(p) if p.config == detector => p,
+            // Found here, on the frame's own turn: without the pool, or because the prepared
+            // features were found with other settings. The span names the in-place searches, so
+            // a profile shows how many frames the pool covered.
+            _ => {
+                let _in_place = scancraft_core::prof::span("color.detect_in_place");
+                FrameFeatures::of(color, &detector)
+            }
+        };
+        let FrameFeatures { features, pixels, gray_size: (gray_w, gray_h), .. } = found;
         let points = match depth {
             Some(d) if d.intrinsics.is_some() => {
-                let reg = DepthInColor::new(d, &camera.scaled(gray.width as u32, gray.height as u32), self.config.min_depth_mm, self.config.max_depth_mm, 2);
+                let reg = DepthInColor::new(d, &camera.scaled(gray_w as u32, gray_h as u32), self.config.min_depth_mm, self.config.max_depth_mm, 2);
                 // The point on the feature's own ray at the registered depth (the nearest depth
                 // sample itself can be half a depth pixel to the side). With `edge_reject_mm`, a
                 // feature on a depth discontinuity (its 3x3 neighbourhood spans more than that)
@@ -381,13 +443,21 @@ impl ColorTracker {
 
     /// With a cropped capture volume, a query without depth may belong to the desk.
     pub fn estimate_masked(&mut self, color: &ColorFrame, depth: Option<&DepthMap>, predicted: &Transform, require_depth: bool) -> Option<Transform> {
+        self.estimate_masked_prepared(color, depth, predicted, require_depth, None)
+    }
+
+    /// [`estimate_masked`](Self::estimate_masked) with the picture-only part of the observation
+    /// already found (`prepared`, by a frame pool ahead of the frame's turn). It is used only when
+    /// it was found with the detector settings this frame needs ([`FrameFeatures::config`]);
+    /// otherwise the features are found here, so the pose is bit-for-bit the in-place one.
+    pub fn estimate_masked_prepared(&mut self, color: &ColorFrame, depth: Option<&DepthMap>, predicted: &Transform, require_depth: bool, prepared: Option<FrameFeatures>) -> Option<Transform> {
         let camera = color.camera.as_deref()?;
         let camera = if (camera.width, camera.height) == (color.image.width, color.image.height) {
             camera.clone()
         } else {
             camera.scaled(color.image.width, color.image.height)
         };
-        let obs = self.observe(color, &camera, depth, require_depth);
+        let obs = self.observe(color, &camera, depth, require_depth, prepared);
         self.camera = self.print.is_some().then(|| camera.clone());
         let mut stats = ColorTrackStats {
             features: obs.features.len(),
@@ -657,6 +727,7 @@ impl ColorTracker {
     /// What was printed where on the sides seen so far, and what the frame of the last estimate
     /// shows.
     pub fn known_print(&self) -> Option<KnownPrint> {
+        let _s = scancraft_core::prof::span("color.known_print");
         let (views, obs) = (self.print.as_ref().filter(|v| !v.is_empty())?, self.pending.as_ref()?);
         let camera = self.camera.clone()?;
         let mut cells = std::collections::HashMap::<_, Vec<_>>::new();
@@ -925,6 +996,85 @@ mod tests {
         let err_r = est.rotation.angle_between(truth.rotation).to_degrees();
         assert!(err_t < 0.5 && err_r < 0.2, "error {err_t:.3} mm / {err_r:.3} deg, {s:?}");
         assert!(s.inliers > 100, "{s:?}");
+    }
+
+    /// Features found ahead (as the frame pool finds them while a frame waits) must give exactly
+    /// the pose found in place: the same picture and detector settings give the same features
+    /// (`detect` is deterministic), and the tracker uses prepared features only when their
+    /// settings match the ones the frame needs — a mismatched result is ignored and the features
+    /// are found in place, so the pose is the in-place one either way.
+    #[test]
+    fn features_found_ahead_give_the_same_pose_as_found_in_place() {
+        let cam = camera();
+        let texture = crate::features::blob_texture(900, 700, 3);
+        // A slide-and-turn sequence over the textured plane; frame 4 is forced to need the
+        // lowered-threshold settings (few inliers, keyframes exist), as after a loss.
+        let poses: Vec<Transform> = (0..8)
+            .map(|i| Transform::from_rotation_translation(Quat::from_rotation_z(0.03 * i as f32), Vec3::new(9.0 * i as f32, 4.0, -6.0)))
+            .collect();
+        let frames: Vec<(ColorFrame, DepthMap)> = poses.iter().map(|p| render_plane(p, &texture, &cam)).collect();
+        let base = crate::features::FeatureConfig::default();
+        // Settings no frame needs (no threshold a frame runs with), to check a mismatched
+        // prepared result is not used.
+        let wrong = crate::features::FeatureConfig { fast_threshold: base.fast_threshold + 1, ..base.clone() };
+        // The wrong settings must find other features, or the mismatch check below is vacuous.
+        let (c0, _) = &frames[0];
+        assert_ne!(FrameFeatures::of(c0, &base).features, FrameFeatures::of(c0, &wrong).features);
+        assert_ne!(
+            FrameFeatures::of(c0, &cropped_features_config(&base)).features,
+            FrameFeatures::of(c0, &wrong).features
+        );
+
+        for cropped in [false, true] {
+            let run = |mode: u8| {
+                let mut tracker = ColorTracker::default();
+                let mut out = Vec::new();
+                let mut last = Transform::default();
+                for (i, (c, d)) in frames.iter().enumerate() {
+                    if i == 4 {
+                        tracker.last_stats.inliers = 0; // force the lowered-threshold settings
+                    }
+                    let needed = tracker.detector_config(cropped);
+                    let prepared = match mode {
+                        1 => Some(FrameFeatures::of(c, &needed)),
+                        2 => Some(FrameFeatures::of(c, &wrong)),
+                        // Right settings, half the features: used only if the tag matches, and
+                        // then the frame's feature count is the halved one.
+                        3 => {
+                            let mut f = FrameFeatures::of(c, &needed);
+                            f.features.truncate(f.features.len() / 2);
+                            f.pixels.truncate(f.pixels.len() / 2);
+                            Some(f)
+                        }
+                        _ => None,
+                    };
+                    let pose = tracker.estimate_masked_prepared(c, Some(d), &last, cropped, prepared);
+                    out.push((pose, tracker.last_stats));
+                    if let Some(p) = pose {
+                        tracker.accept(&p);
+                        last = p;
+                    } else if tracker.keyframe_count() == 0 {
+                        // The first frame seeds the first keyframe at its predicted pose, as the
+                        // pipeline's first accepted frame does.
+                        tracker.accept(&last);
+                    } else {
+                        tracker.reject();
+                    }
+                }
+                out
+            };
+            let in_place = run(0);
+            assert!(in_place.iter().any(|(p, _)| p.is_some()), "cropped={cropped}: the sequence tracked nothing");
+            assert_eq!(in_place, run(1), "cropped={cropped}: features found ahead changed the pose");
+            assert_eq!(in_place, run(2), "cropped={cropped}: features with other settings were used");
+            // And the prepared features are really used when the settings match: halved, they
+            // halve the frame's feature count.
+            let halved = run(3);
+            assert!(
+                halved.iter().zip(&in_place).any(|((_, a), (_, b))| a.features != b.features),
+                "cropped={cropped}: prepared features were not used"
+            );
+        }
     }
 
     #[test]
@@ -1241,10 +1391,10 @@ mod tests {
         let mut plain = ColorTrackerConfig::default();
         plain.min_depth_mm = 100.0;
         plain.max_depth_mm = 800.0;
-        let obs_keep = ColorTracker::new(plain.clone()).observe(&color, &cam, Some(&depth), false);
+        let obs_keep = ColorTracker::new(plain.clone()).observe(&color, &cam, Some(&depth), false, None);
         let mut rejecting = plain;
         rejecting.edge_reject_mm = Some(8.0);
-        let obs_drop = ColorTracker::new(rejecting).observe(&color, &cam, Some(&depth), false);
+        let obs_drop = ColorTracker::new(rejecting).observe(&color, &cam, Some(&depth), false, None);
 
         let mut edge_features = 0usize;
         let mut far_kept = 0usize;

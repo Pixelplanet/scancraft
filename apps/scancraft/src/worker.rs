@@ -196,6 +196,10 @@ pub struct WorkerConfig {
     pub one_layer: bool,
     /// Hybrid HD: `scancraft_pipeline::PipelineOptions::hybrid_dots`.
     pub hybrid_dots: scancraft_pipeline::hybrid::DotFill,
+    /// Tests: override whether the colour feature search runs ahead on the frame pool in a pass
+    /// whose frames wait for the live AI mask (`None`: on, as the live app runs it; `Some(false)`
+    /// measures every frame in place, to compare both ways).
+    pub colour_ahead: Option<bool>,
 }
 
 /// A pass with the live AI mask on whose frames cannot be masked from its start (no colour image
@@ -708,6 +712,9 @@ pub async fn scan_worker_in(
         colour_geometry,
         hybrid_dots: config.hybrid_dots,
         turntable_pass_region: markers.turntable_region,
+        // The colour feature search runs ahead on the frame pool while the frames wait for the
+        // live AI mask (`mask_wait.rs`); a test can turn it off to compare both ways.
+        colour_ahead: mask_waits && config.colour_ahead != Some(false),
         ..Default::default()
     };
     let mut pipeline = match scancraft_pipeline::pipeline_with(&scan_config, config.min_mm, config.max_mm, &options) {
@@ -2245,7 +2252,7 @@ mod tests {
     }
 
     fn worker_config() -> WorkerConfig {
-        WorkerConfig { min_mm: 150.0, max_mm: 420.0, point_pitch_mm: 1.0, imu_to_sensor: None, laser_metro: None, live_mask_off: None, transport: None, marker_line_pieces: false, colour_geometry_version: None, one_layer: false, hybrid_dots: Default::default() }
+        WorkerConfig { min_mm: 150.0, max_mm: 420.0, point_pitch_mm: 1.0, imu_to_sensor: None, laser_metro: None, live_mask_off: None, transport: None, marker_line_pieces: false, colour_geometry_version: None, one_layer: false, hybrid_dots: Default::default(), colour_ahead: None }
     }
 
     #[test]

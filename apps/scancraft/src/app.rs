@@ -3048,6 +3048,7 @@ impl ScanCraftApp {
             colour_geometry_version: self.colour_geometry_version_override,
             one_layer: false,
             hybrid_dots: Default::default(),
+            colour_ahead: None,
         }
     }
 

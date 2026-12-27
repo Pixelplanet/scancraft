@@ -279,6 +279,9 @@ pub struct RunSpec {
     pub mask_at: Option<(u64, bool)>,
     /// The frames `a..b` are fed while the capture is paused (the user paused the scan).
     pub pause: Option<(u64, u64)>,
+    /// Tests: whether the colour feature search runs ahead on the frame pool (`None`: as the
+    /// live app runs it; `Some(false)`: every frame measured in place, to compare both ways).
+    pub colour_ahead: Option<bool>,
 }
 
 /// Continue Pass in a simulated scan.
@@ -304,7 +307,7 @@ pub enum ContinueBasis {
 
 impl RunSpec {
     pub fn new(scene: &Arc<SimScene>, object: MockObject, choice: SceneChoice, lag: u64, dilate_px: u32) -> Self {
-        Self { scene: Arc::clone(scene), object, choice, lag, dilate_px, click_frame: 1, lost_frames: None, switch_at: None, switch_then: None, ai_off: false, no_erosion: false, continue_at: None, waits: false, mask_at: None, pause: None }
+        Self { scene: Arc::clone(scene), object, choice, lag, dilate_px, click_frame: 1, lost_frames: None, switch_at: None, switch_then: None, ai_off: false, no_erosion: false, continue_at: None, waits: false, mask_at: None, pause: None, colour_ahead: None }
     }
 }
 
@@ -418,7 +421,7 @@ pub fn run_full(spec: &RunSpec) -> Finished {
     state.set_enabled(!spec.ai_off);
     let (nx, ny) = scene.click_on(spec.object, spec.click_frame).expect("the object is in view on the click frame");
 
-    let worker_cfg = WorkerConfig { point_pitch_mm: scene.config.accuracy.point_pitch_mm(), min_mm: 150.0, max_mm: 600.0, imu_to_sensor: None, laser_metro: None, live_mask_off: None, transport: None, marker_line_pieces: false, colour_geometry_version: None, one_layer: false, hybrid_dots: Default::default() };
+    let worker_cfg = WorkerConfig { point_pitch_mm: scene.config.accuracy.point_pitch_mm(), min_mm: 150.0, max_mm: 600.0, imu_to_sensor: None, laser_metro: None, live_mask_off: None, transport: None, marker_line_pieces: false, colour_geometry_version: None, one_layer: false, hybrid_dots: Default::default(), colour_ahead: spec.colour_ahead };
     let tracker = new_tracker(&worker_cfg);
     let capture = CaptureLog::shared();
     capture.lock().unwrap().begin(SessionStart {
@@ -801,6 +804,84 @@ mod tests {
             assert!(r.rot_max_deg < 5.0 && r.off_pct() < 0.5, "{name}: {r:?}");
             assert_eq!(f.reported_basis, Some(TrackBasis::Object));
             assert_eq!(log.record.captures[0].live_ai_summary.as_ref().unwrap().mask_age_max_frames, 4);
+        }
+    }
+
+    /// The colour feature search runs ahead on the frame pool while the frames wait for the AI
+    /// (`mask_wait.rs`): the pass must come out bit-for-bit the one with every frame measured in
+    /// place (`WorkerConfig::colour_ahead`). Compared are the recorded rows' deterministic fields
+    /// (not their wall-clock timings) and the fused points as a set.
+    #[test]
+    fn colour_features_found_ahead_give_the_same_pass_as_found_in_place() {
+        let config = ScanConfig { tracking: scancraft_driver::TrackingMode::Color, turntable_mode: TurntableMode::HandheldFreeform, ..ScanConfig::default() };
+        let scene = SimScene::new("turned by hand", config, turned_by_hand(), 60);
+        let mut spec = RunSpec::new(&scene, MockObject::Vase, SceneChoice::ObjectMoves, 5, 0);
+        spec.waits = true;
+        for (name, lost) in [("waits", None), ("waits-lost", Some((22, 30)))] {
+            spec.lost_frames = lost;
+            spec.colour_ahead = None; // ahead on the pool, as the live app runs it
+            let ahead = run_full(&spec);
+            spec.colour_ahead = Some(false); // every frame measured in place
+            let in_place = run_full(&spec);
+            let rows = |f: &Finished| {
+                let log = f.capture.lock().unwrap();
+                log.rows
+                    .iter()
+                    .map(|r| {
+                        (
+                            r.segment,
+                            r.frame,
+                            r.device_ms,
+                            r.state.clone(),
+                            r.relocalized,
+                            r.inliers,
+                            r.rmse_mm.to_bits(),
+                            r.conflict.to_bits(),
+                            r.keyframe,
+                            r.rotation.map(f32::to_bits),
+                            r.translation.map(f32::to_bits),
+                            r.imu.map(|q| q.map(f32::to_bits)),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            };
+            assert!(rows(&ahead).len() > 15, "{name}: only {} frames were processed", rows(&ahead).len());
+            assert_eq!(rows(&ahead), rows(&in_place), "{name}: the recorded rows differ");
+            let points = |f: &Finished| {
+                let t = f.tracker.lock().unwrap();
+                t.flush();
+                let mut ps: Vec<[f32; 3]> = t.fused_points().iter().map(|p| p.position).collect();
+                // Fusion order is not part of the result; the set is.
+                ps.sort_by(|a, b| a[0].total_cmp(&b[0]).then(a[1].total_cmp(&b[1])).then(a[2].total_cmp(&b[2])));
+                ps
+            };
+            assert_eq!(points(&ahead), points(&in_place), "{name}: the fused points differ");
+        }
+    }
+
+    /// The per-picture prof table of a simulated Color pass whose frames wait for the AI, with
+    /// every frame measured in place and with the colour feature search ahead on the pool.
+    /// Run: `cargo test --release -p scancraft colour_ahead_profile_table -- --ignored --nocapture --test-threads=1`
+    #[test]
+    #[ignore]
+    fn colour_ahead_profile_table() {
+        let config = ScanConfig { tracking: scancraft_driver::TrackingMode::Color, turntable_mode: TurntableMode::HandheldFreeform, ..ScanConfig::default() };
+        let scene = SimScene::new("turned by hand", config, turned_by_hand(), 60);
+        let mut spec = RunSpec::new(&scene, MockObject::Vase, SceneChoice::ObjectMoves, 5, 0);
+        spec.waits = true;
+        for (name, ahead) in [("in place", Some(false)), ("ahead on the pool", None)] {
+            spec.colour_ahead = ahead;
+            scancraft_core::prof::set_enabled(true);
+            scancraft_core::prof::take_report();
+            let f = run_full(&spec);
+            let report = scancraft_core::prof::take_report();
+            scancraft_core::prof::set_enabled(false);
+            let pictures = f.capture.lock().unwrap().rows.len() as f64;
+            println!("== {name}: {pictures} pictures processed");
+            for (span, calls, ms) in report {
+                let per = ms / pictures;
+                println!("{span:<26} {calls:>6} calls {ms:>9.1} ms total {per:>7.3} ms/picture");
+            }
         }
     }
 
