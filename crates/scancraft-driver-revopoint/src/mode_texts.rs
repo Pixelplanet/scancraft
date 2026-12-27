@@ -68,6 +68,10 @@ pub fn describe(m: &ModeSupport) -> ModeInfo {
             format!("{tracking}. {markers}")
         }
     };
+    // Cross Lines runs Feature and Color on the dot pattern without stickers, and Marker /
+    // Global Marker with them: the derived rule (a light with Feature demands no tracker) does
+    // not fit it, so its text says what each tracker needs.
+    let cross_need = "No stickers for Feature or Color tracking (Feature needs a part with clear shape). Marker tracking: marker stickers on or around the object. The laser planes are the scanner's stored ones; without them, scan once with Marker tracking over the markers first".to_string();
 
     let lights = vec![
         light(
@@ -125,16 +129,16 @@ pub fn describe(m: &ModeSupport) -> ModeInfo {
             CrossLines,
             ModeText {
                 use_for: "Shiny metal and dark parts; faster coverage than a single line.".into(),
-                needs: laser_need(CrossLines),
-                avoid_when: "Deep holes and narrow grooves (the lines hide); parts without markers.".into(),
+                needs: cross_need,
+                avoid_when: "Deep holes and narrow grooves (the lines hide); Feature tracking on a round or flat part (the frames look alike and tracking slides).".into(),
                 // The frame rate depends on the link and is being raised: no number.
                 speed: "Fast; the frame rate depends on the link".into(),
                 speed_level: 3,
                 detail: "Medium".into(),
                 detail_level: 2,
                 distance_mm: Some(LASER_WINDOW_MM),
-                status: "Works on static scenes and a rotating turntable. The line geometry was wrong until 2026-12-08 (fixed, live check open). Dark, Shiny and Outdoor not measured over USB.".into(),
-                source: format!("{MODES_DOC} §3, §4"),
+                status: "Works on static scenes and a rotating turntable. Feature tracking (no stickers, on the dot pattern) is tested on the simulator only. The line geometry was wrong until 2026-12-08 (fixed, live check open). Dark, Shiny and Outdoor not measured over USB.".into(),
+                source: format!("{MODES_DOC} §3, §4; docs/reports/2026-12-27-cross-lines-feature.md"),
                 badge: badge_untested(),
                 ..Default::default()
             },
@@ -173,8 +177,8 @@ pub fn describe(m: &ModeSupport) -> ModeInfo {
                 use_for: "Objects with shape: figurines, tools, car parts, rocks. No preparation.".into(),
                 needs: "Visible shape detail; move the scanner slowly.".into(),
                 avoid_when: "Flat plates, plain cylinders and revolving bodies (the frames look alike and tracking slides); large smooth surfaces.".into(),
-                status: "Full-field HD, VCSEL Rapid and Hybrid HD run on static scenes. Handheld: Full-field HD only on scanner version 5.3.94 (Wi-Fi); Hybrid HD once over USB (2026-12-15), not good, not retested. VCSEL Rapid handheld untested.".into(),
-                source: format!("{MODES_DOC} §3"),
+                status: "Full-field HD, VCSEL Rapid and Hybrid HD run on static scenes. Cross Lines with Feature (on the dot pattern, no stickers) is tested on the simulator only. Handheld: Full-field HD only on scanner version 5.3.94 (Wi-Fi); Hybrid HD once over USB (2026-12-15), not good, not retested. VCSEL Rapid handheld untested.".into(),
+                source: format!("{MODES_DOC} §3; docs/reports/2026-12-27-cross-lines-feature.md"),
                 badge: Some(ModeBadge::new("Start here", BadgeKind::Good)),
                 ..Default::default()
             },
@@ -342,7 +346,9 @@ mod tests {
     fn needs_are_derived_from_the_combination_table() {
         let info = pop4_modes().info;
         let cross = info.light(LightSource::CrossLines).unwrap();
-        assert!(cross.needs.starts_with("Marker, Global Marker or Color tracking."), "{}", cross.needs);
+        // Cross Lines runs Feature and Color without stickers, so its text says so per tracker.
+        assert!(cross.needs.starts_with("No stickers for Feature or Color tracking"), "{}", cross.needs);
+        assert!(cross.needs.contains("Marker tracking: marker stickers"), "{}", cross.needs);
         let single = info.light(LightSource::SingleLine).unwrap();
         assert!(single.needs.starts_with("Marker or Global Marker tracking."), "{}", single.needs);
         // Full-field is offered with Feature tracking: no tracker is demanded.
