@@ -927,7 +927,11 @@ impl PassPipeline {
         self.deferred_keyframes.clear();
         self.last_fixed = None;
         self.previous_fixed = None;
-        self.color = self.color.take().map(|_| Default::default());
+        self.color = self.color.take().map(|old| {
+            let mut recorder = scancraft_color::ColorRecorder::default();
+            if old.place_archive().is_none() { recorder.disable_placement(); }
+            recorder
+        });
         self.exported_rgb_keyframes = 0;
         tracker.rollback_capture(start);
         self.start_locating(tracker);
@@ -1555,6 +1559,13 @@ pub struct PipelineOptions {
     pub colour_geometry: ColourGeometryOptions,
 }
 
+/// The stored-picture fallback only runs on dense passes with RGB.
+pub fn is_colour_place_pass(config: &ScanConfig) -> bool {
+    use scancraft_driver::{LightSource, TrackingMode};
+    (config.tracking == TrackingMode::Color || (config.tracking == TrackingMode::Feature && config.color_texture))
+        && !matches!(config.light, LightSource::SingleLine | LightSource::CrossLines | LightSource::ParallelLines)
+}
+
 /// Where the colour-geometry changes apply ([`PipelineOptions::colour_geometry`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ColourGeometryScope {
@@ -1799,7 +1810,11 @@ pub fn pipeline_with(config: &ScanConfig, min_mm: f32, max_mm: f32, options: &Pi
         }
     };
     // Color tracking implies colour recording (docs/architecture/scan-sessions.md section 4).
-    let color = (config.color_texture || config.tracking == TrackingMode::Color).then(scancraft_color::ColorRecorder::default);
+    let color = (config.color_texture || config.tracking == TrackingMode::Color).then(|| {
+        let mut recorder = scancraft_color::ColorRecorder::default();
+        if !is_colour_place_pass(config) { recorder.disable_placement(); }
+        recorder
+    });
     // Marker-placed dense depth (not the marker map capture, which fuses nothing).
     let placed_by_markers = pose.as_ref().is_some_and(|p| p.marker_tracker().is_some()) && options.global_markers != GlobalMarkerStep::CaptureMap;
     let (timing, dense_marker) = match &options.marker_depth {

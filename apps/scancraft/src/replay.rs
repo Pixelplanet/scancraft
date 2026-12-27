@@ -428,6 +428,15 @@ pub(crate) fn session_colour_geometry(
     }
 }
 
+fn session_colour_place(segment: Option<&scancraft_io::capture::CaptureSegment>) -> Result<bool, String> {
+    let Some(value) = segment.and_then(|s| s.settings.get("colour_place_version")) else { return Ok(false) };
+    match value.as_u64() {
+        Some(0) => Ok(false),
+        Some(1) => Ok(true),
+        _ => Err(format!("unknown colour_place_version {value}")),
+    }
+}
+
 /// Where a replayed session's laser planes come from: the ones the live session started with
 /// (kept with the pass's calibration files), else calibrated online like the live run did. Never
 /// the plane cache of the computer replaying, which may hold other planes or none.
@@ -465,6 +474,8 @@ pub struct ReplayTuning<'a> {
     /// `None` replays each session with the options its recorded `colour_geometry_version` maps
     /// to (a record without the field: off).
     pub colour_geometry: Option<scancraft_pipeline::ColourGeometryOptions>,
+    /// Track Again opts into current placement rules for every session.
+    pub current_colour_place: bool,
     /// Changes the scan settings the tracker and the pipelines run with. The recording is still
     /// decoded with the recorded ones: they pick the byte layout.
     pub config: Option<&'a dyn Fn(&mut ScanConfig)>,
@@ -875,18 +886,22 @@ pub(crate) fn replay_log(
         if let Some(ms) = s.and_then(|s| s.settings.get("auto_turntable_ms")).and_then(serde_json::Value::as_u64) {
             pipeline.replay_turntable_at(ms);
         }
-        if let Some(made) = tuning.pipeline_made {
-            made(&pipeline);
+        let use_pictures = tuning.current_colour_place || session_colour_place(s)?;
+        if !use_pictures {
+            if let Some(c) = &mut pipeline.color { c.disable_placement(); }
         }
         // A continued session first finds its place in the pass's model, as live (records from
         // before the fix of 2026-12-10 did not: replayed now, they show what the fix does).
         if s.is_some_and(|s| s.continued) {
-            if let Some(c) = &mut pipeline.color {
+            if let Some(c) = pipeline.color.as_mut().filter(|_| use_pictures) {
                 c.seed_places(place_views.clone());
             }
             tracker.begin_locating();
         }
         pipeline.start_locating(&tracker);
+        if let Some(made) = tuning.pipeline_made {
+            made(&pipeline);
+        }
         // The colour frame each depth frame had live (device time stamp -> pick): the processed
         // frames' rows and the track-only frames of the live AI mask. What was not logged is
         // paired by the driver's rule.
@@ -1739,6 +1754,18 @@ mod tests {
         assert_eq!(session_spans(&old, &dir)[0].0, Some((dir.join("raw.bin"), 0, 1000)));
         assert_eq!(session_spans(&old, &dir)[1].0, None);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn picture_placement_requires_a_known_session_version() {
+        use scancraft_io::capture::CaptureSegment;
+        let mut segment = CaptureSegment::default();
+        assert!(!session_colour_place(None).unwrap());
+        assert!(!session_colour_place(Some(&segment)).unwrap());
+        for (v, expected) in [(0, Some(false)), (1, Some(true)), (257, None)] {
+            segment.settings = serde_json::json!({"colour_place_version": v});
+            assert_eq!(session_colour_place(Some(&segment)).ok(), expected);
+        }
     }
 
     #[test]

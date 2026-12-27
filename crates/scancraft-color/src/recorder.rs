@@ -10,6 +10,7 @@ use scancraft_core::{ColorFrame, Point3D, SensorFrame, Transform};
 pub struct ColorRecorder {
     selector: KeyframeSelector,
     places: crate::place::Index,
+    placement_disabled: bool,
     archived: Vec<RgbKeyframe>,
     keyframes: Vec<RgbKeyframe>,
     /// The latest accepted colour frame and its sensor pose.
@@ -23,19 +24,31 @@ impl ColorRecorder {
         Self { selector: KeyframeSelector::new(config), ..Self::default() }
     }
 
+    /// Old recordings still produce texture pictures.
+    pub fn disable_placement(&mut self) {
+        self.placement_disabled = true;
+        self.archived.clear();
+    }
+
+    pub fn place_archive(&self) -> Option<&[RgbKeyframe]> {
+        (!self.placement_disabled).then_some(&self.archived)
+    }
+
     /// Earlier sessions are searchable, but never emitted again as new texture views.
     pub fn seed_places(&mut self, pictures: Vec<RgbKeyframe>) {
+        if self.placement_disabled { return; }
         self.archived = pictures;
         self.places = Default::default();
     }
 
     /// Schedule missing features without waiting. False while any eligible view is pending.
     pub fn prepare_places(&mut self, tracker: &scancraft_slam::Tracker) -> bool {
-        self.places.prepare(&self.archived, &self.keyframes, tracker.keyframes())
+        !self.placement_disabled && self.places.prepare(&self.archived, &self.keyframes, tracker.keyframes())
     }
 
     /// No match until the archive can also veto repeats.
     pub fn find_place(&mut self, frame: &ColorFrame, cloud: &scancraft_core::PointCloud, tracker: &scancraft_slam::Tracker) -> Option<scancraft_slam::PrintMatch> {
+        if self.placement_disabled { return None; }
         self.places.find(&self.archived, &self.keyframes, frame, cloud, tracker.keyframes())
     }
 

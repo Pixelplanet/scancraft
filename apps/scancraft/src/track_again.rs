@@ -961,6 +961,7 @@ pub fn run(input: RunInput, progress: &Progress) -> Result<TrackResult, String> 
     let tuning = ReplayTuning {
         pipeline: Some(&line_pieces),
         colour_geometry: Some(colour_geometry),
+        current_colour_place: true,
         config: Some(&change),
         window: options.window,
         window_moved: options.window_moved,

@@ -6483,6 +6483,9 @@ impl ScanCraftApp {
             // value of SCANCRAFT_MARKER_LINE_PIECES. A replay of this session reads `enabled`.
             "marker_line_pieces": scancraft_pipeline::marker_line_pieces_record(scan_config, worker.marker_line_pieces),
         });
+        if scancraft_pipeline::is_colour_place_pass(scan_config) {
+            settings["colour_place_version"] = serde_json::json!(1);
+        }
         // The colour-geometry rules this pass ran with (S6): new Color turntable passes record
         // the version they ran with; every other pass records nothing (absent = 0 = off).
         // A replay maps the recorded version back through `for_capture_version`.
