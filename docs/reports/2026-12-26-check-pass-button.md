@@ -432,6 +432,11 @@ Measured on the simulator, base beside new, same seeds:
   chosen by point count, as in the base, and the see-through there is 34 %, condemnable under any
   limit) and the new rule refuses some of those cuts (block gap 32 at half, shift 15: base sets 37
   good frames aside, new sets none) and matches others. No cell sets aside more in the new rule.
+- Three library tests in `crates/scancraft-refine/tests/checks.rs` pinned the old verdict and now
+  pin this rule instead: a 180°-turned side is still set aside where the pass's own right pairs at
+  its view turns fit well, a 90°-turned side on the sparse block scenes stays not checked (no right
+  frame set aside, the wrong share not rising, the pass says it was left as stored), and
+  `max_set_aside` still refuses when the condemned parts hold too much of the pass.
 
 ## What is left
 
