@@ -278,3 +278,127 @@ fn stop_and_continue_goes_on_where_it_was() {
     }
     assert!(resumed > 0, "tracking must resume after Continue");
 }
+
+/// Continue Pass through the app's real path (review F3, 2026-12-27): a fresh pipeline, the
+/// tracker rebuilt from the pass's stored keyframes, `begin_locating` + `start_locating` — not
+/// the same-pipeline `note_pause` pause that `stop_and_continue_goes_on_where_it_was` covers.
+///
+/// What this pins: while the continued pass cannot locate itself, NO frame is placed or fused —
+/// no keyframe is added and no point enters the model — so a Continue Pass that never finds its
+/// place damages nothing (the safety property `continue_pass_that_finds_no_place_fuses_nothing`
+/// pins for Marker passes in the app).
+///
+/// What it documents, measured on this simulator for Feature and Color alike: with the stand-in
+/// laser lines the continued pass NEVER locates (0 of 20 frames placed, resuming on at frame 41
+/// or back over the scanned area at frame 8). Root cause, verified by experiment:
+/// `DotsPose::locate_in` seeds the inner dot tracker with the OUTER model — the fused laser
+/// lines, 875 surfels here — but the inner tracker sees dense dot stereo depth, and aligning
+/// dense dot frames against the sparse line model never passes the location gates, so no fixed
+/// pose ever reaches the outer tracker (a pose-led frame without one is skipped by design,
+/// `scancraft_slam::Tracker::register`). With a first pass whose model matches the inner sensor
+/// (9 039 surfels of dot stereo depth) the same path locates and places 10-17 of 20 frames. The
+/// outer tracker cannot locate on the lines either (pose-led frames too sparse to align are
+/// skipped without a fixed hint). The fix needs a dot-depth model in the pass's frame at
+/// Continue time — rebuilt from the pass's raw recording or persisted with the pass; the path is
+/// shared with Cross Lines + Color and predates this branch. See the report, "After the review".
+#[test]
+fn continue_pass_that_cannot_locate_fuses_nothing() {
+    use scancraft_slam::TrackerConfig;
+    for tracking in [TrackingMode::Feature, TrackingMode::Color] {
+        let config = handheld(tracking);
+        let motion = MockMotion::default();
+        let cfg = TrackerConfig::default();
+        let mut first_pipeline = pipeline(&config);
+        let mut first_tracker = Tracker::with_config(cfg.clone());
+        for i in 1..=40u64 {
+            let frame = MockDevice::scan_frame(&config, &motion, i);
+            let _ = first_pipeline.process(&frame, &mut first_tracker);
+        }
+        let stored: Vec<_> = first_tracker.keyframes().iter().map(|k| k.to_data()).collect();
+        assert!(stored.len() >= 20, "{tracking:?}: the first pass stored {} keyframes", stored.len());
+        for start in [41u64, 8] {
+            let mut tracker = Tracker::from_keyframes(cfg.clone(), stored.iter().cloned().map(scancraft_slam::Keyframe::from_data).collect());
+            assert!(tracker.begin_locating());
+            let mut pipe = pipeline(&config);
+            pipe.start_locating(&tracker);
+            let mut placed = 0;
+            for step in 0..20u64 {
+                let frame = MockDevice::scan_frame(&config, &motion, start + step);
+                let Some(status) = pipe.process(&frame, &mut tracker) else { continue };
+                if status.state == TrackingState::Tracking || status.state == TrackingState::Slow {
+                    placed += 1;
+                }
+            }
+            // Measured on this simulator: the inner dot tracker never locates in the sparse line
+            // model (root cause above), so nothing is placed, stored or fused. When Continue
+            // Pass learns to rebuild or persist a dot-depth model, this assertion and the test's
+            // premise change with it.
+            assert_eq!(placed, 0, "{tracking:?} resume at {start}: {placed} frames placed while the pass cannot locate");
+            assert!(tracker.is_locating(), "{tracking:?} resume at {start}: the pass stopped locating without placing a frame");
+            assert_eq!(tracker.keyframes().len(), stored.len(), "{tracking:?} resume at {start}: a frame was stored while locating");
+        }
+    }
+}
+
+/// The measurement behind the root cause in `continue_pass_that_cannot_locate_fuses_nothing`:
+/// the same real Continue Pass path with a first pass whose model matches what the inner dot
+/// tracker sees (dense dot stereo depth instead of the stand-in lines). It locates and places
+/// frames — the locating machinery works; the sparse line model is what it cannot locate in.
+/// Ignored: a measurement, not a configuration the app can produce.
+#[test]
+#[ignore]
+fn continue_pass_locates_when_the_model_matches_the_dot_sensor() {
+    use scancraft_slam::TrackerConfig;
+    for tracking in [TrackingMode::Feature, TrackingMode::Color] {
+        let config = handheld(tracking);
+        let motion = MockMotion::default();
+        let cfg = TrackerConfig::default();
+        let mut first_pipeline = pipeline(&config);
+        first_pipeline.depth = Box::new(scancraft_pipeline::dots::DotsDepth::new(MIN_MM, MAX_MM));
+        let mut first_tracker = Tracker::with_config(cfg.clone());
+        for i in 1..=40u64 {
+            let frame = MockDevice::scan_frame(&config, &motion, i);
+            let _ = first_pipeline.process(&frame, &mut first_tracker);
+        }
+        let stored: Vec<_> = first_tracker.keyframes().iter().map(|k| k.to_data()).collect();
+        for start in [41u64, 8] {
+            let mut tracker = Tracker::from_keyframes(cfg.clone(), stored.iter().cloned().map(scancraft_slam::Keyframe::from_data).collect());
+            assert!(tracker.begin_locating());
+            let mut pipe = pipeline(&config);
+            pipe.start_locating(&tracker);
+            let mut placed = 0;
+            for step in 0..20u64 {
+                let frame = MockDevice::scan_frame(&config, &motion, start + step);
+                let Some(status) = pipe.process(&frame, &mut tracker) else { continue };
+                if status.state == TrackingState::Tracking || status.state == TrackingState::Slow {
+                    placed += 1;
+                }
+            }
+            println!("{tracking:?} dense-model resume at {start}: placed {placed}/20, locating={}", tracker.is_locating());
+            assert!(placed > 0, "{tracking:?} resume at {start}: the dense model did not locate either");
+            assert!(!tracker.is_locating(), "{tracking:?} resume at {start}: still locating after {placed} placed frames");
+        }
+    }
+}
+
+/// Measurement (review F4, 2026-12-27): how long a dot-pattern loss each variant comes back
+/// from, on a 90-frame handheld orbit with the dot pair blacked out for frames 25..=25+gap-1.
+/// Ignored: prints the numbers; the 5-frame recovery is pinned by
+/// `a_sudden_loss_and_return_recovers`. Measured on this branch: gap 5 both variants track 85
+/// of 90; gap 11 Feature tracks 24 and loses 66 where Color tracks 79 and loses 11; gap 21
+/// both fail. The recovery-after-loss work IS in the base (`scancraft-slam/src/recovery.rs`,
+/// `docs/reports/2026-12-24-recover-after-loss-3.md`) — the geometry-only dot path simply does
+/// not find its place again on these frames where the colour-assisted one does; root-causing
+/// that difference is open (report section 5, item 2).
+#[test]
+#[ignore]
+fn a_longer_loss_measured_for_both_variants() {
+    for gap in [5u64, 11, 21] {
+        for tracking in [TrackingMode::Feature, TrackingMode::Color] {
+            let config = handheld(tracking);
+            let motion = MockMotion::default();
+            let r = run(pipeline(&config), &config, &motion, 90, Some((25, 25 + gap - 1)));
+            println!("gap {gap} {tracking:?}: {} tracked, {} lost, {} wrong, max {:.2} deg / {:.1} mm", r.tracked, r.lost, r.wrong, r.max_rot_deg, r.max_trans_mm);
+        }
+    }
+}
