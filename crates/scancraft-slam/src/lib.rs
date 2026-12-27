@@ -676,6 +676,14 @@ fn trace_length(points: &[(Vec3, Vec3)]) -> f32 {
     (hi - lo).length()
 }
 
+/// How far beside the object (mm) a point (sensor frame) would be seen; 0 on it, or where the picture
+/// does not say.
+pub type BesideObject = std::sync::Arc<dyn Fn(Vec3) -> f32 + Send + Sync>;
+
+/// For a pose: how many printed points of the object would be on the picture, and how many are. None are
+/// expected on a side not seen from there yet.
+pub type KnownPrint = std::sync::Arc<dyn Fn(&Transform) -> (usize, usize) + Send + Sync>;
+
 pub struct Tracker {
     pub config: TrackerConfig,
     pub current_pose: Transform,
@@ -777,6 +785,14 @@ pub struct Tracker {
     test_colour_recovery: bool,
     /// See [`Tracker::set_object_only`].
     object_only: bool,
+    /// See [`Tracker::set_beside_object`].
+    beside_object: Option<BesideObject>,
+    /// See [`Tracker::set_known_print`].
+    known_print: Option<KnownPrint>,
+    /// Shares of the known print found again in the last tracked frames.
+    print_shares: std::collections::VecDeque<f32>,
+    /// See [`Tracker::on_trial`]: so many more frames.
+    trial: u8,
     confirmed_relocation: bool,
     recovery_log: Option<String>,
     /// The relative support limit had expired when the frame being registered started: whatever
@@ -863,6 +879,10 @@ impl Tracker {
             external_tracking: false,
             test_colour_recovery: false,
             object_only: false,
+            beside_object: None,
+            known_print: None,
+            print_shares: Default::default(),
+            trial: 0,
             confirmed_relocation: false,
             recovery_log: None,
             limit_was_expired: false,
@@ -1151,6 +1171,27 @@ impl Tracker {
     /// (`docs/reports/2026-12-26-hand-turned-ai-mask.md` section 7).
     pub fn set_object_only(&mut self, on: bool) {
         self.object_only = on;
+    }
+
+    /// Where the colour picture of the next frame shows that the object is not. The depth image often
+    /// has nothing beside it (background out of range), and then a side that the pass does not know
+    /// was laid on a known one that looks alike, half a turn off, although a quarter of that side would
+    /// have stuck out beside the object. `None` for a frame without an outline.
+    pub fn set_beside_object(&mut self, beside: Option<BesideObject>) {
+        self.beside_object = beside;
+    }
+
+    /// The object alone was just found again after a longer loss. The pose is followed, but its first
+    /// frames are neither stored nor fused: a wrong place is lost again after a few of them.
+    pub fn on_trial(&self) -> bool {
+        self.trial > 0
+    }
+
+    /// The printed points of the sides seen so far, against those of the next frame. A side with the
+    /// shape of another one does not carry its print, and after a loss the part was laid on the wrong one of
+    /// two sides that look alike. `None` without colour.
+    pub fn set_known_print(&mut self, print: Option<KnownPrint>) {
+        self.known_print = print;
     }
 
     /// Offline comparison only. Never enabled by live capture.
@@ -1894,7 +1935,8 @@ impl Tracker {
 
         // The object alone, tracked by colour: a round or flat view fits anywhere along itself, so
         // only colour can say where it is. Without a colour pose the frame is not placed.
-        let shape_holds = !self.colour_object() || point_to_plane::hold(&source) >= MIN_SHAPE_HOLD;
+        let colour_object = self.colour_object();
+        let shape_holds = !colour_object || point_to_plane::hold(&source) >= MIN_SHAPE_HOLD;
         if !shape_holds && self.hint.is_none() {
             self.last_fit.loss_reason = Some("ambiguous");
             return self.reject_registration(0, f32::INFINITY, 0.0);
@@ -1917,7 +1959,10 @@ impl Tracker {
             let translation = self.current_pose.transform_point3(pivot) - rotation * pivot;
             guesses.push((Transform { rotation, translation, scale: Vec3::ONE }, false, "imu"));
         }
-        let settle = depth.is_some() && self.geometry_motion();
+        // Where its shape holds, colour only says where to start: placed by colour alone, the two
+        // sides of a turned part came out 2.4 to 3.9 degrees crooked (by shape 0.3 to 1.2).
+        let shape_leads = colour_object && shape_holds && self.lost_frames == 0 && self.unconfirmed.is_none();
+        let settle = depth.is_some() && (self.geometry_motion() || shape_leads);
         if self.state != TrackingState::Lost {
             let prediction = self.frame_time_ms.filter(|_| settle).and_then(|now| self.recent.predict(now, 2));
             guesses.push((prediction.unwrap_or_else(|| compose(&self.velocity, &self.current_pose)), false, "velocity"));
@@ -1976,7 +2021,7 @@ impl Tracker {
         };
         // A strong RGB pose can preserve tangential motion ICP cannot see. Score it at that
         // pose before falling back to ICP, which may use the same estimate as a starting guess.
-        let fixed_fit = colour_hint.map(|h| (align(&source, &target, h.pose, &self.config.gates_mm, 0), true, "fixed"));
+        let fixed_fit = colour_hint.filter(|_| !shape_leads).map(|h| (align(&source, &target, h.pose, &self.config.gates_mm, 0), true, "fixed"));
         let mut jump_candidate: Option<(point_to_plane::AlignResult, f32, &str)> = None;
         // Support (inliers, RMSE) of the best fit that passed the geometry gates but jumped.
         // The last field: the fit started at a strong colour pose (separate evidence).
@@ -2025,6 +2070,7 @@ impl Tracker {
                     passed: geo_ok,
                 });
             }
+            let geo_ok = geo_ok && !((confirming || returning) && depth.is_some_and(|d| self.picture_refuses(&r.pose, d).is_some()));
             if geo_ok && motion_ok {
                 if (colour_start || confirming_colour) && confirming {
                     colour_candidates.push((r, c, false, start));
@@ -2286,6 +2332,9 @@ impl Tracker {
             return self.status(result.inliers, result.rmse_mm, conflict, None, true);
         }
 
+        if self.object_only && (returning || confirming) && self.long_lost(&result.pose) {
+            self.trial = recovery::TRIAL_FRAMES + 1;
+        }
         if stale_gap {
             self.returns.clear_pending();
         }
@@ -2305,6 +2354,10 @@ impl Tracker {
         self.current_pose = result.pose;
         self.imu_at_pose = self.latest_imu.map(|s| s.orientation.normalize());
         self.lost_frames = 0;
+        self.trial = self.trial.saturating_sub(1);
+        if !self.on_trial() {
+            self.record_print();
+        }
         self.state = if step.translation.length() > self.config.slow_translation_mm
             || step.rotation.angle_between(Quat::IDENTITY) > self.config.slow_rotation_rad
         {
@@ -2324,7 +2377,7 @@ impl Tracker {
         // A marginal re-lock can restore tracking while its small overlap
         // is still unsafe to use as an anchor. Keep the model unchanged
         // until a view reaches the support of the settled reference.
-        let hold = !self.pose_led && self.weak_origin.is_some() && result.inliers < reference_limit;
+        let hold = self.on_trial() || !self.pose_led && self.weak_origin.is_some() && result.inliers < reference_limit;
         let is_keyframe = !self.track_only && !hold && self.is_new_keyframe();
         let stored = (!self.track_only && !hold && (is_keyframe || self.pose_led))
             .then(|| self.store_frame(&oriented, &source, result.rmse_mm, conflict, depth.map(|(d, _)| d), is_keyframe));

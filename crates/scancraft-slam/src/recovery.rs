@@ -42,6 +42,65 @@ const BESIDE_ROUNDS: usize = 3;
 /// another is, before it no longer stands in the way. One poor frame decides nothing.
 const WEAK_FRAMES: usize = 3;
 
+/// Sides of the object one lost frame is started from ([`Tracker::rolled_starts`]), and how far
+/// apart they are at least.
+const ROLLED_SIDES: usize = 12;
+const ROLLED_SIDE_DEG: f32 = 10.;
+
+/// Share of the model's visible side that may lie beside the object's outline at a place found again.
+/// On two recordings 2 % (median) did at 926 right places, at most 12 % at 95 % of them, and 33 %
+/// (median) at 2 732 wrong ones.
+const MAX_BESIDE: f32 = 0.15;
+/// How far beside the outline a point is clearly not on the object (mm): the outline of a frame between
+/// two answers of the live AI is what both have in common, and the cameras see the edge from two sides.
+const OUTSIDE_MM: f32 = 8.;
+/// Model points looked at for that.
+const OUTLINE_POINTS: usize = 2000;
+/// Frames over which the usual share of the known print is taken, the share from which it says anything,
+/// and the printed points that a side needs for that.
+const PRINT_FRAMES: usize = 40;
+const USUAL_PRINT: f32 = 0.06;
+const PRINT_POINTS: usize = 30;
+/// Part of the usual share that a place found again has to show. On a recorded part 22 % was usual;
+/// right places showed 10 % (median), wrong ones 0.2 % and up to 3 %.
+const LEAST_PRINT: f32 = 0.15;
+/// Frames followed without storing them after a longer loss. In eight live runs on two recordings the
+/// places half a turn off that nothing refused lasted one to three.
+pub(super) const TRIAL_FRAMES: u8 = 6;
+
+/// The object as an ellipse in the picture (sensor frame, seen along +Y).
+#[derive(Clone, Copy)]
+struct Outline {
+    centre: Vec3,
+    /// Spread along the long side, the short side and the viewing direction, mm.
+    size: [f32; 3],
+    /// Direction of the long side in the picture; it means something only where one side is `long`.
+    angle: f32,
+    long: bool,
+}
+
+impl Outline {
+    fn of(points: impl Iterator<Item = Vec3> + Clone) -> Option<Self> {
+        let n = points.clone().count();
+        if n < 3 {
+            return None;
+        }
+        let centre = points.clone().sum::<Vec3>() / n as f32;
+        let (mut xx, mut xz, mut zz, mut yy) = (0f32, 0f32, 0f32, 0f32);
+        for d in points.map(|p| p - centre) {
+            (xx, xz, zz, yy) = (xx + d.x * d.x, xz + d.x * d.z, zz + d.z * d.z, yy + d.y * d.y);
+        }
+        let (mean, apart) = ((xx + zz) / 2., ((xx - zz) / 2.).hypot(xz));
+        let size = [mean + apart, mean - apart, yy].map(|v| (v.max(0.) / n as f32).sqrt().max(1.));
+        Some(Self { centre, size, angle: 0.5 * (2. * xz).atan2(xx - zz), long: size[0] > 1.2 * size[1] })
+    }
+
+    /// How differently large two outlines are.
+    fn unlike(&self, other: &Self) -> f32 {
+        self.size.iter().zip(&other.size).map(|(a, b)| (a / b).ln().abs()).sum()
+    }
+}
+
 /// The last accepted poses with their device times.
 #[derive(Default)]
 pub(super) struct History(VecDeque<(u64, Transform)>);
@@ -545,7 +604,53 @@ impl Tracker {
         } else if stale || self.lost_frames != 0 {
             starts.extend(self.relocalization_guesses(source).into_iter().map(|g| g.0));
         }
+        if self.object_only && self.lost_frames != 0 {
+            starts.extend(self.rolled_starts(source));
+        }
         starts
+    }
+
+    /// Starts for an object turned by hand: it comes back rolled in the picture, as no scanner held
+    /// by hand does. From the stored views whose outline has the size of the frame's, turned in the
+    /// picture until the long sides agree, either way round; a view without a long side at every
+    /// 60 degrees. The next group of views on every lost frame.
+    fn rolled_starts(&self, source: &[(Vec3, Vec3)]) -> Vec<Transform> {
+        let Some(frame) = Outline::of(source.iter().map(|(p, _)| *p)) else { return Vec::new() };
+        let mut views: Vec<(f32, &Keyframe, Outline)> = self
+            .keyframes
+            .iter()
+            .filter(|k| k.keyframe && !k.discarded)
+            .filter_map(|k| {
+                let outline = Outline::of(k.points.iter().step_by(1 + k.points.len() / 300).map(|p| p.p.into()))?;
+                Some((outline.unlike(&frame), k, outline))
+            })
+            .collect();
+        views.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut sides: Vec<(&Keyframe, Outline)> = Vec::new();
+        for (_, k, outline) in views {
+            // Rolled views of one side are one side.
+            let looks = |k: &Keyframe| k.pose.rotation * Vec3::Y;
+            if !sides.iter().any(|(s, _)| looks(s).angle_between(looks(k)) < ROLLED_SIDE_DEG.to_radians()) {
+                sides.push((k, outline));
+            }
+        }
+        let groups = sides.len().div_ceil(ROLLED_SIDES).max(1);
+        let turns = std::f32::consts::TAU / 6.;
+        sides
+            .chunks(ROLLED_SIDES)
+            .nth((self.lost_frames - 1) % groups)
+            .into_iter()
+            .flatten()
+            .flat_map(|(k, view)| {
+                let long = frame.long && view.long;
+                let (first, step, n) = if long { (frame.angle - view.angle, std::f32::consts::PI, 2) } else { (0., turns, 6) };
+                (0..n).map(move |i| {
+                    let rotation = k.pose.rotation * Quat::from_rotation_y(first + i as f32 * step);
+                    let translation = k.pose.transform_point3(view.centre) - rotation * frame.centre;
+                    Transform { rotation, translation, scale: Vec3::ONE }
+                })
+            })
+            .collect()
     }
 
     /// The best `most` places among `fits`, best first.
@@ -559,6 +664,73 @@ impl Tracker {
             }
         }
         distinct
+    }
+
+    /// Whether the model at `pose` would stick out beside the object ([`Tracker::set_beside_object`]).
+    /// What something nearer hides (a hand) says nothing.
+    pub(super) fn sticks_out(&self, pose: &Transform, (depth, k): (&DepthMap, PinholeIntrinsics)) -> bool {
+        let Some(beside) = self.beside_object.as_ref() else { return false };
+        let to_sensor = pose.inverse();
+        let surfels = self.registration_model.surfels();
+        let (mut seen, mut out) = (0usize, 0usize);
+        for s in surfels.iter().step_by(surfels.len().div_ceil(OUTLINE_POINTS).max(1)) {
+            let p = to_sensor.transform_point3(s.position);
+            if (to_sensor.rotation * s.normal).dot(p) >= 0. || p.y <= 1. {
+                continue;
+            }
+            let (u, v) = ((k.fx * p.x / p.y + k.cx).round(), (k.fy * -p.z / p.y + k.cy).round());
+            if u < 0. || v < 0. || u >= depth.width as f32 || v >= depth.height as f32 {
+                continue;
+            }
+            let measured = depth.data[v as usize * depth.width as usize + u as usize] as f32 * depth.scale_mm;
+            if measured > 0. && measured < p.y - 8. {
+                continue;
+            }
+            seen += 1;
+            let far = if measured == 0. || measured > p.y + 8. { beside(p) } else { 0. };
+            out += usize::from(far > OUTSIDE_MM);
+        }
+        out as f32 > MAX_BESIDE * seen as f32
+    }
+
+    /// Why the colour picture shows that the object is not at `pose`, a place found again.
+    pub(super) fn picture_refuses(&self, pose: &Transform, depth: (&DepthMap, PinholeIntrinsics)) -> Option<&'static str> {
+        if self.sticks_out(pose, depth) {
+            Some("outline")
+        } else {
+            self.other_print(pose).then_some("print")
+        }
+    }
+
+    /// Whether another print is at `pose` than the one known there ([`Tracker::set_known_print`]). Which
+    /// share of it is found again depends on the object: on a plain one next to nothing, and nothing
+    /// follows. A side that the pass has not seen from there says nothing either.
+    fn other_print(&self, pose: &Transform) -> bool {
+        let Some(print) = self.known_print.as_ref().filter(|_| self.print_shares.len() >= PRINT_FRAMES / 2) else { return false };
+        let mut shares: Vec<f32> = self.print_shares.iter().copied().collect();
+        let mid = shares.len() / 2;
+        let usual = *shares.select_nth_unstable_by(mid, f32::total_cmp).1;
+        if usual < USUAL_PRINT {
+            return false;
+        }
+        let (expected, found) = print(pose);
+        expected >= PRINT_POINTS && (found as f32) < LEAST_PRINT * usual * expected as f32
+    }
+
+    /// Whether the object was out of sight for longer, or is somewhere else at `pose` than before.
+    pub(super) fn long_lost(&self, pose: &Transform) -> bool {
+        self.last_accepted.zip(self.frame_time_ms).is_some_and(|((ms, last), now)| now.saturating_sub(ms) > STALE_POSE_MS || large_pose_step(&last, pose))
+    }
+
+    /// Notes how much of the known print the frame just placed shows.
+    pub(super) fn record_print(&mut self) {
+        let Some((expected, found)) = self.known_print.as_ref().map(|p| p(&self.current_pose)) else { return };
+        if expected >= PRINT_POINTS {
+            if self.print_shares.len() == PRINT_FRAMES {
+                self.print_shares.pop_front();
+            }
+            self.print_shares.push_back(found as f32 / expected as f32);
+        }
     }
 
     /// Whether a fit has the support of a place found again.
@@ -830,7 +1002,11 @@ impl Tracker {
                     let reason = if explains && unlike { "turn" } else { "no_fit" };
                     search.refuse(&fit, conflict, reason);
                 }
-                if fits_here {
+                if let Some(reason) = fits_here.then(|| self.picture_refuses(&fit.pose, depth)).flatten() {
+                    if best_refused {
+                        search.refuse(&fit, conflict_at(&fit.pose), reason);
+                    }
+                } else if fits_here {
                     let contradicted = conflict.max(seen_through(&fit.pose));
                     fits.push((score(&fit, &sample_shape, contradicted), fit));
                 }
@@ -852,6 +1028,7 @@ impl Tracker {
                 self.same_place(place, &fit.pose, now)
                     && (conflict_at(&fit.pose).max(seen_through(&fit.pose)) > conflict_limit(&fit)
                         || !self.reachable(&fit.pose)
+                        || self.picture_refuses(&fit.pose, depth).is_some()
                         || (shape.enough() && only_flat(&fit.pose)))
             })
             .collect();
@@ -892,6 +1069,8 @@ impl Tracker {
                 "residual"
             } else if contradicted > conflict_limit(&fit) {
                 "conflict"
+            } else if let Some(reason) = self.picture_refuses(&fit.pose, depth) {
+                reason
             } else if fit.inliers < floor || !self.enough_support(&fit) {
                 "support"
             } else if stale && !any_turn && self.turned_unlike_platter(&fit.pose, now) {
@@ -1431,7 +1610,7 @@ mod tests {
         tracker.test_colour_recovery(false);
         tracker.set_object_only(true);
         assert!(tracker.missed_input(), "Color finds an object alone by its shape too");
-        assert!(!tracker.geometry_motion(), "but does not track it by shape");
+        assert!(!tracker.geometry_motion(), "but not in every frame");
         tracker.set_object_only(false);
         tracker.colour_pose = false;
         tracker.set_external_tracking(true);

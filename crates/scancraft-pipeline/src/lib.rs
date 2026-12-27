@@ -475,6 +475,10 @@ pub trait PoseEstimator: Send {
     /// The frame's geometry holds only the object to follow ([`PassPipeline::process_object`]):
     /// image features off it must have no say.
     fn set_object_only(&mut self, _on: bool) {}
+    /// [`Tracker::set_known_print`] for the frame last passed to `estimate`.
+    fn known_print(&self) -> Option<scancraft_slam::KnownPrint> {
+        None
+    }
     /// Turntable capture: the capture volume in the tracker (object) frame plus this frame's
     /// predicted pose, given before [`estimate`](Self::estimate) so the estimator can restrict
     /// its features to the object (colour features, the dot pattern). The default ignores it.
@@ -854,6 +858,47 @@ impl DepthSource for StereoMatchDepth {
     }
 }
 
+/// [`Tracker::set_beside_object`] from the object's area on the frame's colour picture.
+fn beside_object(area: &std::sync::Arc<scancraft_color::ObjectArea>, camera: &scancraft_core::ColorCamera) -> Option<scancraft_slam::BesideObject> {
+    let (w, h) = (area.width as usize, area.height as usize);
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let camera = camera.scaled(area.width, area.height);
+    let area = std::sync::Arc::clone(area);
+    // (Asked for only after a loss.)
+    let away = std::sync::OnceLock::new();
+    Some(std::sync::Arc::new(move |p| {
+        let away = away.get_or_init(|| pixels_away(&area.unpack(), w, h));
+        let Some((px, z)) = camera.project_sensor(p) else { return 0.0 };
+        let (x, y) = (px.x.round(), px.y.round());
+        if x < 0.0 || y < 0.0 || x >= w as f32 || y >= h as f32 {
+            return 0.0;
+        }
+        away[y as usize * w + x as usize] * z / camera.intrinsics.fx
+    }))
+}
+
+/// How many pixels each pixel is away from the nearest one inside (steps to the side and across).
+fn pixels_away(inside: &[bool], w: usize, h: usize) -> Vec<f32> {
+    let mut d: Vec<f32> = inside.iter().map(|i| if *i { 0.0 } else { f32::MAX }).collect();
+    let across = std::f32::consts::SQRT_2;
+    let mut pass = |order: &mut dyn Iterator<Item = usize>, sign: i64| {
+        for i in order {
+            let (x, y) = ((i % w) as i64, (i / w) as i64);
+            for (dx, dy, step) in [(-1, 0, 1.0), (0, -1, 1.0), (-1, -1, across), (1, -1, across)] {
+                let (x, y) = (x + sign * dx, y + sign * dy);
+                if x >= 0 && y >= 0 && x < w as i64 && y < h as i64 {
+                    d[i] = d[i].min(d[y as usize * w + x as usize] + step);
+                }
+            }
+        }
+    };
+    pass(&mut (0..w * h), 1);
+    pass(&mut (0..w * h).rev(), -1);
+    d
+}
+
 pub struct PassPipeline {
     /// Time spent estimating a colour pose for this frame, in milliseconds.
     pub color_estimate_ms: Option<f32>,
@@ -1074,9 +1119,12 @@ impl PassPipeline {
         if !self.can_track_object() {
             return None;
         }
+        let camera = frame.color.as_ref().and_then(|c| c.camera.as_ref());
+        tracker.set_beside_object(area.as_ref().zip(camera).and_then(|(area, camera)| beside_object(area, camera)));
         self.show_object(area);
         let status = self.run_with(frame, tracker, fuse, None, prepared, false, Some(cut));
         self.show_object(None);
+        tracker.set_beside_object(None);
         status
     }
 
@@ -1295,6 +1343,7 @@ impl PassPipeline {
         // The absence of a pose hint does not turn a marker or laser pass into Feature.
         tracker.set_external_tracking(pose_led || (self.pose.is_some() && !colour_pose));
         tracker.set_object_only(object.is_some());
+        tracker.set_known_print(self.pose.as_ref().and_then(|p| p.known_print()));
         tracker.set_frame_context(frame.frame_index, frame.timestamp_ms, colour_pose);
         let status = if deferred_fixed {
             self.register_deferred(frame, geometry, hint.expect("a fixed hint"), tracker)
@@ -1345,13 +1394,13 @@ impl PassPipeline {
                 p.restart();
             }
         } else if let Some(p) = self.pose.as_mut().filter(|_| !withheld) {
-            if recovery_only {
+            if recovery_only || tracker.on_trial() {
                 p.observe_recovery(frame, &status);
             } else {
                 p.observe(frame, &status);
             }
         }
-        if let Some(c) = self.color.as_mut().filter(|_| fuse && matches!(status.state, TrackingState::Tracking | TrackingState::Slow)) {
+        if let Some(c) = self.color.as_mut().filter(|_| fuse && !tracker.on_trial() && matches!(status.state, TrackingState::Tracking | TrackingState::Slow)) {
             // The colour camera is calibrated against the dot pair's frame, the pose is the `ir`
             // frame's (`SensorFrame::dots_to_ir`).
             let pose = frame.dots_to_ir.map_or(status.current_pose, |t| compose(&status.current_pose, &t));
@@ -2028,6 +2077,32 @@ pub fn marker_line_pieces_recorded(settings: &serde_json::Value) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_point_is_beside_the_object_only_clearly_outside_its_area() {
+        let camera = scancraft_core::ColorCamera {
+            width: 640,
+            height: 512,
+            intrinsics: scancraft_core::PinholeIntrinsics { fx: 600.0, fy: 600.0, cx: 320.0, cy: 256.0 },
+            distortion: [0.0; 5],
+            rotation: glam::Mat3::IDENTITY,
+            translation: glam::Vec3::new(20.0, 0.0, 0.0),
+        };
+        let inside = |i: usize| (200..440).contains(&(i % 640)) && (100..400).contains(&(i / 640));
+        let mask: Vec<u8> = (0..640 * 512).map(|i| if inside(i) { 255 } else { 0 }).collect();
+        let area = std::sync::Arc::new(scancraft_color::ObjectArea::of(&mask, 640, 512));
+        let beside = beside_object(&area, &camera).unwrap();
+        let at = |x: f32, y: f32, z: f32| 8.0 < beside(camera.color_to_sensor(camera.unproject_color(glam::Vec2::new(x, y), z)));
+        // 8 mm are 16 pixels at 300 mm and 8 pixels at 600 mm.
+        assert!(!at(320.0, 250.0, 300.0) && !at(190.0, 250.0, 300.0) && !at(320.0, 412.0, 300.0));
+        assert!(at(176.0, 250.0, 300.0) && at(320.0, 424.0, 300.0) && at(464.0, 250.0, 300.0) && at(182.0, 82.0, 300.0));
+        assert!(at(186.0, 250.0, 600.0));
+        assert!(!at(-50.0, 250.0, 300.0) && !at(320.0, 600.0, 300.0), "not on the picture");
+        assert!(beside_object(&std::sync::Arc::new(scancraft_color::ObjectArea::of(&[], 0, 0)), &camera).is_none());
+        // Nothing of the object on the picture: all of it is beside.
+        let nothing = std::sync::Arc::new(scancraft_color::ObjectArea::of(&vec![0; 640 * 512], 640, 512));
+        assert!(beside_object(&nothing, &camera).unwrap()(glam::Vec3::new(0.0, 300.0, 0.0)) > 8.0);
+    }
+
     #[test]
     fn colour_geometry_capture_versions_map_back_to_options() {
         use super::{ColourGeometryOptions, ColourGeometryScope};

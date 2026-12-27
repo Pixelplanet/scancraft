@@ -164,6 +164,14 @@ impl PoseEstimator for ColorPoseEstimator {
 
     fn set_object_only(&mut self, on: bool) {
         self.object_only = on;
+        if on {
+            self.tracker.keep_print();
+        }
+    }
+
+    fn known_print(&self) -> Option<scancraft_slam::KnownPrint> {
+        let print = self.tracker.known_print().filter(|_| self.object_only)?;
+        Some(std::sync::Arc::new(move |pose| print.at(pose)))
     }
 
     fn estimate(&mut self, frame: &SensorFrame, geometry: &FrameGeometry, last_pose: &Transform) -> Option<PoseHint> {

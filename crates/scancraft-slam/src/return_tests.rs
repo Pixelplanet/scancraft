@@ -1251,3 +1251,143 @@ fn continue_pass_on_a_platter_in_numbers() {
         println!("{name}, {turntable}, {known}: {} / {} / {}", n[0], n[1], n[2]);
     }
 }
+
+/// An object in the hand: turned by `deg` as on a platter, then rolled in the picture.
+fn held(deg: f32, roll: f32) -> Transform {
+    compose(&turned(deg), &Transform::from_rotation_translation(Quat::from_rotation_y(roll.to_radians()), Vec3::ZERO))
+}
+
+/// Three seconds of a held object that turns by 30 degrees, then nothing for two seconds.
+fn held_pass(scene: &Surface) -> Pass {
+    let mut pass = Pass::new(false);
+    pass.tracker.set_object_only(true);
+    pass.track(scene, 0, 3000, turning);
+    pass
+}
+
+/// No scanner held by hand is rolled about its line of sight, but an object in the hand is: a side
+/// the pass knows is found again whichever way up it is held.
+#[test]
+fn a_held_object_comes_back_rolled_in_the_picture() {
+    let scene = post(uneven);
+    for roll in [0f32, 40., 90., 140., 180., 250.] {
+        for deg in [5f32, 25.] {
+            let mut pass = held_pass(&scene);
+            let found = pass.found(&scene, 5000, 50, 12, |_| held(deg, roll));
+            assert!(found.is_some_and(|(_, mm, deg)| mm < 5. && deg < 1.5), "{deg} rolled {roll}: {found:?} {}", pass.reason());
+        }
+    }
+}
+
+/// An object that looks the same upside down: its shape cannot say which way up it came back.
+#[test]
+fn a_held_object_with_like_ends_is_not_placed_by_a_guess() {
+    let half: Surface = post(uneven).into_iter().filter(|(p, _)| p.z > 0.).collect();
+    let over = Quat::from_rotation_y(std::f32::consts::PI);
+    let scene: Surface = half.iter().map(|&(p, n)| (CENTRE + over * (p - CENTRE), over * n)).chain(half.iter().copied()).collect();
+    for roll in [0f32, 180.] {
+        let mut pass = held_pass(&scene);
+        let found = pass.found(&scene, 5000, 50, 30, |_| held(0., roll));
+        assert!(found.is_none(), "rolled {roll}: {found:?}");
+    }
+}
+
+/// Colour that is off by a little more in every frame. A shape that holds its place corrects it; on
+/// a round one, which fits at every turn, colour stays the one to follow.
+#[test]
+fn the_shape_of_a_held_object_corrects_colour_where_it_can() {
+    for (scene, holds) in [(post(uneven), true), (post(|_| 30.), false)] {
+        let mut tracker = Tracker::new();
+        tracker.set_object_only(true);
+        let mut off = 0.;
+        for i in 0..40u64 {
+            let truth = turning(50 * i);
+            let (cloud, depth) = view(&scene, &truth, i + 1, 0.1);
+            tracker.set_frame_context(i + 1, 50 * i, true);
+            let drifted = PoseHint { pose: turned(0.5 * i as f32 * 1.1), kind: HintKind::Fixed };
+            let status = tracker.register_with(&cloud, Some(&depth), Some(drifted));
+            assert_ne!(status.state, TrackingState::Lost, "frame {i}, holds {holds}");
+            off = status.current_pose.rotation.angle_between(truth.rotation).to_degrees();
+        }
+        assert!(if holds { off < 0.3 } else { off > 1.5 }, "holds {holds}: {off:.2} degrees off");
+    }
+}
+
+/// The frame fits on a known side, but only half of that side is there: beside the object there is
+/// nothing where the rest would have to be. (No depth beside it: the background is out of range.)
+#[test]
+fn a_known_side_that_would_stick_out_beside_the_object_is_no_place() {
+    let whole = post(uneven);
+    let upper: Surface = whole.iter().filter(|(p, _)| p.z > 0.).copied().collect();
+    let ends_at = |z: f32| -> Option<BesideObject> { Some(std::sync::Arc::new(move |p: Vec3| (z + 8. - p.z).max(0.))) };
+    for (scene, outline, placed) in [(&upper, None, true), (&upper, ends_at(-8.), false), (&whole, ends_at(-40.), true)] {
+        let mut pass = held_pass(&whole);
+        pass.tracker.set_beside_object(outline);
+        let mut reasons = Vec::new();
+        let found = (0..20).find_map(|i| {
+            let error = pass.see(5000 + 50 * i, scene, &held(5., 0.));
+            reasons.push(pass.reason());
+            error
+        });
+        assert_eq!(found.is_some(), placed, "{found:?} {reasons:?}");
+        assert_eq!(reasons.contains(&"outline"), !placed, "{reasons:?}");
+        assert!(found.is_none_or(|(mm, deg)| mm < 5. && deg < 1.5), "{found:?}");
+    }
+}
+
+/// The back of an object looks like the front, and the pass knows only the front: turned round
+/// during a loss, the back was laid on it. The print on the front is not there.
+#[test]
+fn a_side_with_another_print_is_no_place() {
+    let scene = post(twin);
+    for (usual, back, print, refused) in [
+        // Without colour the shape decides, wrongly.
+        (30, true, None, false),
+        (30, true, Some(0), true),
+        (30, false, Some(15), false),
+        // A plain object: its few points come and go, and say nothing about its sides.
+        (2, false, Some(0), false),
+    ] {
+        let mut pass = Pass::new(false);
+        pass.tracker.set_object_only(true);
+        let show = |pass: &mut Pass, share: usize| pass.tracker.set_known_print(print.map(|_| -> KnownPrint { std::sync::Arc::new(move |_| (100, share)) }));
+        show(&mut pass, usual);
+        pass.track(&scene, 0, 3000, turning);
+        show(&mut pass, print.unwrap_or(0));
+        let mut reasons = Vec::new();
+        let found = (0..20).any(|i| {
+            let found = pass.see(5000 + 50 * i, &scene, &held(if back { 185. } else { 5. }, 0.)).is_some();
+            reasons.push(pass.reason());
+            found
+        });
+        assert_eq!(found, !refused, "usual {usual}, back {back}, print {print:?}: {reasons:?}");
+        assert_eq!(reasons.contains(&"print"), refused, "{reasons:?}");
+    }
+}
+
+/// After a longer loss the first frames are followed, but nothing of them is stored: a wrong place is
+/// lost again after a few frames, and must not have left anything behind.
+#[test]
+fn the_first_frames_after_a_longer_loss_are_not_stored() {
+    let scene = post(uneven);
+    for (alone, away, trial) in [(true, 3000, true), (true, 300, false), (false, 3000, false)] {
+        let mut pass = Pass::new(false);
+        pass.tracker.set_object_only(alone);
+        pass.track(&scene, 0, 3000, turning);
+        let stored = pass.tracker.keyframes().len();
+        let from = 3000 + away;
+        let (mut followed, mut on_trial) = (0, 0);
+        for i in 0..60 {
+            if pass.see(from + 50 * i, &scene, &turning(2500 - 25 * i)).is_none() {
+                continue;
+            }
+            followed += 1;
+            if pass.tracker.on_trial() {
+                on_trial += 1;
+                assert_eq!(pass.tracker.keyframes().len(), stored, "frame {i}");
+            }
+        }
+        assert!(followed > 40, "alone {alone}, away {away}: {followed}");
+        assert_eq!(on_trial, if trial { recovery::TRIAL_FRAMES as usize } else { 0 }, "alone {alone}, away {away}");
+    }
+}

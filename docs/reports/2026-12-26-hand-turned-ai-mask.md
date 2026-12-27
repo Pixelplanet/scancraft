@@ -95,33 +95,51 @@ The user draws a box round the object on one recorded picture; the AI follows it
 
 | Recording | Live, as scanned | Track Again, Feature | Color, first version | Color, final |
 |---|---|---|---|---|
-| Color, 1 062 pictures | 187 placed | 948 | 612 | 926 |
-| Feature, 763 pictures | 350 | 689 | 504, the part twice | 614 |
+| Color, 1 062 pictures | 187 placed | 996 | 612 | 981 |
+| Feature, 763 pictures | 350 | 689 | 504, the part twice | 692 |
 
 The live numbers are mostly frames placed on the background. The object was found in every picture. A run takes 3 to 5
-minutes. Against the normal handheld passes, along the normal: 95 % within 1 mm, median 0.08-0.13 mm (Color
-recording, both runs); 83-95 %, 0.10-0.15 mm (Feature recording, which does not show one grip from all sides).
+minutes. Against the normal handheld passes, along the normal: 95-96 % within 1 mm, median 0.08-0.13 mm (Color
+recording, both runs); 84-94 %, 0.11-0.15 mm (Feature recording, which does not show one grip from all sides). Feature
+and Color put each picture in the same place to 0.1-1 degree and 0.1-1.5 mm (median of 40 pictures), but for a few
+seconds of the Feature recording (up to 3.6 degrees).
 
-Four things were needed beyond section 5:
+Seven things were needed beyond section 5:
 
 - **The strip the colour camera does not see.** It sits beside the depth camera, so a mask of its picture says nothing
   about background hidden behind the object's edge; 3.8 % of the points of a simulated vase came from there.
   `cut_to_object` drops what lies more than 15 mm behind what the colour camera sees at that pixel: none left.
 - **The way back after a loss with Color.** Recovery by shape (`recovery.rs`) was for Feature only; Color came back
   after 15 s, or at a wrong place, and drew the part twice. With only the object in the frame Color now finds its place
-  by shape after a loss (`Tracker::set_object_only`), and goes on by colour. A first version fitted every frame by shape:
-  good on this part, but the round vase drifted 6.3 degrees in 44 instead of 1.5.
+  by shape after a loss (`Tracker::set_object_only`).
 - **A round object after a loss.** Its shape fits at every turn. After 9 unseen frames colour had no pose for the next
   one, and the shape placed it 7 degrees off (before these changes too), which spoiled the colour map: 20 degrees a second
   later. Now a view whose shape does not hold its place (`point_to_plane::hold` under 0.08: vase 0.02 to 0.06,
   this part 0.12 to 0.55) is placed by colour or not at all: at most 1.8 degrees off, and the pass waits until the
   object is turned back to a side that colour knows.
-
+- **Front and back crooked with Color.** Placed by colour alone, the two sides of the turned part stood 2.4 to 3.9
+  degrees crooked against the same part tracked by shape (which agrees with itself across recordings to 0.3-1.2). Now
+  colour gives the start and the shape the place, where the shape holds one (the same measure, 0.08): 0.4 to 1.0 degree.
+  On the round vase colour still decides; fitted by shape in every frame, it drifted 6.3 degrees in 44 instead of 1.5.
 - **Half a second thrown away after each fast turn.** The guard against sliding (`slide_risk`) refused every frame for
   500 ms after a large move that followed a weak return. By hand every turn is a large move. With the object alone only
   the suspicious frame itself is refused: 481 to 614 placed (Feature recording, Color), and the clouds stay as exact.
+- **A known side held differently.** In the hand an object comes back rolled in the picture, which no handheld scanner
+  does. The search after a loss tried stored views only as they had been seen. It now also turns them in the picture
+  until the long sides of the outline agree, both ways round (`Tracker::rolled_starts`). With the object hidden for 1.5 s
+  of every 5 s, eight runs on the two recordings: 2 712 to 3 147 pictures placed, and no wrong return (two before, 145 and
+  173 degrees off). An object that looks the same upside down is not placed by a guess: it waits.
+- **A wrong return in live runs.** Live, half the pictures are missing, and Color then came back up to 175 degrees off in
+  some runs and drew the part twice; Feature did so once for three pictures. A wrong place confirms itself after a few
+  pictures, because its own points join the model. So the colour picture is asked at the return: no more than 15 % of the
+  known surface may stick out beside the object's outline, and the printed points known for that side have to be there
+  (Color only). After a loss of more than a second, or a large step, the first six pictures are followed but not fused.
+  Exact repeats of the pictures of live runs, without and with this: Color, eight runs, 3 176 and 2 964 placed, over
+  8 degrees or 10 mm off 172 and 30, half a turn off 47 and 3 (those 3 within the six that are not fused); Feature, six
+  runs, 2 578 and 2 654 placed, 42 and 10 off, by up to 144 and 9 degrees.
 
-What is still lost are the fastest turns (0.5 to 3 s each), until the object shows a side the model has.
+What is still lost are the fastest turns (0.5 to 3 s each), until the object shows a side the model has. A side that was
+never seen is not guessed: the object has to be turned back to one that was.
 
 Passes that track the whole view are unchanged. A round object shows its turn only by colour: a simulated printed vase
 follows a 59 degree turn with 4 to 7 % drift.
@@ -136,19 +154,23 @@ each frame, so a replay gives the same poses.
 `recorded_hand_turned_live`, the recordings at scanner speed on the development laptop (Radeon 890M, 165-190 ms per
 answer while tracking runs, a picture every 47 ms):
 
-| Recording, tracking | Placed | Lost | Not processed |
-|---|---|---|---|
-| Feature, as scanned | 350 | 211 | 242 |
-| Feature, first version | 449 | 153 | 154 |
-| Feature, final | 513 | 178 | 59 |
-| Color, as scanned | 187 | 330 | 599 |
-| Color, first version | 595 | 155 | 306 |
-| Color, final | 785 | 104 | 164 |
+| Recording, tracking | Sent | As scanned | First version | Final, five runs |
+|---|---|---|---|---|
+| Feature recording, Feature | 803 | 350 | 449 | 338, 365, 377, 399, 525 |
+| Feature recording, Color | 803 | - | - | 155, 202, 214, 236, 273 |
+| Color recording, Color | 1 116 | 187 | 595 | 165, 278, 303, 395, 406 |
+
+The numbers are placed pictures. They swing by a third or more between runs with the same program: what decides a run is
+whether the object is found again after its first fast turn, and that depends on which pictures were dropped just then.
+Track Again on the same recordings places nine in ten (section 7), so a live pass that lost much can be tracked again.
+Against Track Again, none of the 15 runs came back half a turn off. What is left: while the part shows little surface
+(two thirds of the usual points) the pose can slide, at most 18 degrees and 31 mm for 26 pictures in one run, and comes
+back by itself.
 
 - The driver keeps only its newest frame, and two were in work at most: a round of the worker that took longer than 47 ms
   cost one. The worker now fetches frames between its steps and has up to 8 in work while they wait for the AI.
-- Color needs 40-45 ms for a frame of the 47 there are, so it still drops some.
-- In the Color recording live tracking loses the part where Track Again does. In the Feature recording it does not come
-  back after the fast turn at frame 693, Track Again does after 2 s.
+- Feature needs 35 ms for a tracked frame of the 47 there are. Color needs 53-62 (2-4 of them for the place by shape of
+  section 7), so it drops about four pictures in ten. 11 ms are the search for points in the colour picture, which could
+  be done ahead on another core. Taking the colour start as good enough at once saved nothing measurable.
 - At the end of a pass the frames that still wait are not used, about half a second.
 - Not tried with the scanner. When these recordings were made the screen showed no working tracking to go by.

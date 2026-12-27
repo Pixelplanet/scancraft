@@ -1801,14 +1801,19 @@ and holes on dark paint (the dots fill them, fused only). Left open:
   about 0.1 mm. Not tried with the scanner. Open: round objects drift (only their colour shows the turn); about the last
   half second of a live pass is not used.
 
-### 4.20 One tracking mode that uses whatever is in view (user, 2026-12-26) — being researched
+### 4.20 One tracking mode that uses whatever is in view (user, 2026-12-26) — studied, nothing decided
 
 The user's question: now that several tracking modes work, could one "universal" mode track whatever it finds, sometimes
 markers, sometimes shape or colour, sometimes a mix? Could a laser pass be tracked by features, and which other
-combinations make sense? Fixed modes are easier, with one logic per pass, but a combination may be worth it.
+combinations make sense?
 
-What a design has to settle: which cues each light source really delivers and when; how cues are weighed and when one is
-left out, so that a wrong cue never wins (a frame that cannot be placed is dropped, not guessed); that everything used in
-one pose belongs to the same rigid thing (table and turning object never mixed); what the user still chooses. A first
-joint solve of colour and shape is on its own branch and not merged. The study goes to
-`docs/reports/2026-12-26-universal-tracking.md`; nothing is decided or built before it is read.
+Study: `docs/reports/2026-12-26-universal-tracking.md` on `agent/j-20261226-191549-aaff` (simulator only, no app
+change). Its answer: use several clues on the same part, but keep the tracking choices. In 1 152 simulated frames the
+combination placed 645 and none wrong; the best fixed choice, known only afterwards, kept 900. A growing marker map with
+stickers on the block and on the desk accepted 60 wrong poses. Proposed order:
+
+1. The preview suggests a mode and says why; the user still says what moves.
+2. Full-field HD with markers: bridge short gaps in a recorded pass by shape, with a second check when the stickers come
+   back. The first step that needs code, offline only.
+3. Cross Lines: try the existing stream that also projects dots before tracking on the raw infrared picture. Single Line
+   stays on markers.

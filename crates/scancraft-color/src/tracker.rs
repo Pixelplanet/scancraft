@@ -253,6 +253,9 @@ struct TrackKeyframe {
 pub struct ColorTracker {
     pub config: ColorTrackerConfig,
     keyframes: VecDeque<TrackKeyframe>,
+    /// See [`keep_print`](Self::keep_print).
+    print: Option<Vec<std::sync::Arc<TrackKeyframe>>>,
+    camera: Option<ColorCamera>,
     pending: Option<Observation>,
     /// Whether the pending frame's pose came from colour (only those may become keyframes).
     proposal: Option<Transform>,
@@ -307,6 +310,8 @@ impl ColorTracker {
         Self {
             config,
             keyframes: VecDeque::new(),
+            print: None,
+            camera: None,
             pending: None,
             proposal: None,
             failures: 0,
@@ -383,6 +388,7 @@ impl ColorTracker {
             camera.scaled(color.image.width, color.image.height)
         };
         let obs = self.observe(color, &camera, depth, require_depth);
+        self.camera = self.print.is_some().then(|| camera.clone());
         let mut stats = ColorTrackStats {
             features: obs.features.len(),
             features_with_depth: obs.points.iter().flatten().count(),
@@ -492,6 +498,7 @@ impl ColorTracker {
             self.last_accept = AcceptEvent { kind: AcceptKind::NoPending, dev_deg: f32::NAN, dev_mm: f32::NAN };
             return;
         };
+        self.remember_print(&obs, pose);
         // S0 diagnostics: how far the final pose sits from the colour proposal, about the
         // pending observation's pivot (NaN without a proposal).
         let dev = match (self.proposal, Self::pending_pivot(&obs)) {
@@ -628,6 +635,37 @@ impl ColorTracker {
         })
     }
 
+    /// From now on keeps the printed points of every side of the object that is seen, however long
+    /// ago ([`KnownPrint`]). The keyframes above are only the last few, and go after a loss.
+    pub fn keep_print(&mut self) {
+        self.print.get_or_insert_default();
+    }
+
+    fn remember_print(&mut self, obs: &Observation, pose: &Transform) {
+        let Some(print) = self.print.as_mut().filter(|p| p.len() < PRINT_VIEWS) else { return };
+        let known = |v: &std::sync::Arc<TrackKeyframe>| {
+            v.pose.translation.distance(pose.translation) < PRINT_STEP.1 && v.pose.rotation.angle_between(pose.rotation) < PRINT_STEP.0
+        };
+        if print.iter().any(known) {
+            return;
+        }
+        let (features, world): (Vec<Feature>, Vec<Vec3>) =
+            obs.features.iter().zip(&obs.points).filter_map(|(f, p)| p.map(|p| (*f, pose.transform_point3(p)))).unzip();
+        print.push(std::sync::Arc::new(TrackKeyframe { pose: *pose, features, world }));
+    }
+
+    /// What was printed where on the sides seen so far, and what the frame of the last estimate
+    /// shows.
+    pub fn known_print(&self) -> Option<KnownPrint> {
+        let (views, obs) = (self.print.as_ref().filter(|v| !v.is_empty())?, self.pending.as_ref()?);
+        let camera = self.camera.clone()?;
+        let mut cells = std::collections::HashMap::<_, Vec<_>>::new();
+        for ((f, px), _) in obs.features.iter().zip(&obs.pixels).zip(&obs.points).filter(|(_, p)| p.is_some()) {
+            cells.entry(print_cell(*px)).or_default().push((*px, f.descriptor));
+        }
+        Some(KnownPrint { views: views.clone(), camera, cells })
+    }
+
     /// Drops the frame of the last estimate (it was not accepted).
     pub fn reject(&mut self) {
         self.pending = None;
@@ -635,10 +673,68 @@ impl ColorTracker {
 
     pub fn reset(&mut self) {
         self.keyframes.clear();
+        if let Some(print) = &mut self.print {
+            print.clear();
+        }
         self.proposal = None;
         self.failures = 0;
         self.last_stats = ColorTrackStats::default();
         self.pending = None;
+    }
+}
+
+/// Views kept by [`ColorTracker::keep_print`], and how far they are apart (radians, mm).
+const PRINT_VIEWS: usize = 400;
+const PRINT_STEP: (f32, f32) = (0.14, 25.0);
+/// How far from its place on the picture a printed point is looked for (full-resolution pixels).
+const PRINT_PX: f32 = 12.0;
+/// Bits (of 256) by which it may look different there. By chance, 0.2 % of the points find one that near;
+/// at 64 bits it was 2.5 %.
+const PRINT_HAMMING: u32 = 40;
+/// Views that say what is printed on the side in view: at most this many, and at most 12 degrees off
+/// (cosine). From further away even the right print was found too seldom.
+const PRINT_NEAR: (usize, f32) = (3, 0.978);
+
+fn print_cell(px: Vec2) -> (i32, i32) {
+    ((px.x / PRINT_PX).floor() as i32, (px.y / PRINT_PX).floor() as i32)
+}
+
+/// Tells a place on the object from one that has the same shape but another print.
+#[derive(Clone)]
+pub struct KnownPrint {
+    views: Vec<std::sync::Arc<TrackKeyframe>>,
+    camera: ColorCamera,
+    /// The frame's features on the object.
+    cells: std::collections::HashMap<(i32, i32), Vec<(Vec2, [u64; 4])>>,
+}
+
+impl KnownPrint {
+    /// How many printed points of this side would be on the picture if the scanner were at `pose`,
+    /// and how many of them are there. None are expected on a side not seen from there yet.
+    pub fn at(&self, pose: &Transform) -> (usize, usize) {
+        let ahead = pose.rotation * Vec3::Y;
+        let mut near: Vec<_> = self.views.iter().map(|v| (ahead.dot(v.pose.rotation * Vec3::Y), v)).filter(|(c, _)| *c > PRINT_NEAR.1).collect();
+        near.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let to_sensor = pose.inverse();
+        let (mut expected, mut found) = (0, 0);
+        for (_, view) in near.into_iter().take(PRINT_NEAR.0) {
+            for (f, world) in view.features.iter().zip(&view.world) {
+                let Some((px, _)) = self.camera.project_sensor(to_sensor.transform_point3(*world)) else { continue };
+                if px.x < 0.0 || px.y < 0.0 || px.x >= self.camera.width as f32 || px.y >= self.camera.height as f32 {
+                    continue;
+                }
+                expected += 1;
+                let (cx, cy) = print_cell(px);
+                found += usize::from(
+                    (-1..=1)
+                        .flat_map(|dy| (-1..=1).map(move |dx| (cx + dx, cy + dy)))
+                        .filter_map(|c| self.cells.get(&c))
+                        .flatten()
+                        .any(|(p, d)| p.distance(px) <= PRINT_PX && crate::features::hamming(d, &f.descriptor) <= PRINT_HAMMING),
+                );
+            }
+        }
+        (expected, found)
     }
 }
 
@@ -829,6 +925,39 @@ mod tests {
         let err_r = est.rotation.angle_between(truth.rotation).to_degrees();
         assert!(err_t < 0.5 && err_r < 0.2, "error {err_t:.3} mm / {err_r:.3} deg, {s:?}");
         assert!(s.inliers > 100, "{s:?}");
+    }
+
+    #[test]
+    fn the_known_print_tells_a_place_from_another_one() {
+        let cam = camera();
+        let picture = |pose: &Transform, seed: u64| render_plane(pose, &crate::features::blob_texture(900, 700, seed), &cam);
+        let at = |roll: f32, x: f32| Transform::from_rotation_translation(Quat::from_rotation_y(roll), Vec3::new(x, 0.0, 0.0));
+        let mut tracker = ColorTracker::default();
+        let (c, d) = picture(&at(0.0, 0.0), 3);
+        tracker.estimate(&c, Some(&d), &at(0.0, 0.0));
+        assert!(tracker.known_print().is_none(), "kept only on request");
+        tracker.keep_print();
+        assert!(tracker.known_print().is_none(), "nothing known yet");
+        tracker.accept(&at(0.0, 0.0));
+        // Long after its keyframes are gone.
+        tracker.keyframes.clear();
+        let share = |tracker: &mut ColorTracker, truth: Transform, seed: u64, pose: Transform| {
+            let (c, d) = picture(&truth, seed);
+            tracker.estimate(&c, Some(&d), &truth);
+            let (expected, found) = tracker.known_print().unwrap().at(&pose);
+            (expected, found as f32 / expected.max(1) as f32)
+        };
+        let (n, right) = share(&mut tracker, at(2.0, 12.0), 3, at(2.0, 12.0));
+        assert!(n >= 100 && right > 0.3, "{n} {right}");
+        let (n, beside) = share(&mut tracker, at(2.0, 12.0), 3, at(2.0, 32.0));
+        assert!(n >= 100 && beside < 0.03, "{n} {beside}");
+        let (n, other) = share(&mut tracker, at(2.0, 12.0), 4, at(2.0, 12.0));
+        assert!(n >= 100 && other < 0.03, "{n} {other}");
+        // From another direction the side counts as unknown.
+        let side = Transform::from_rotation_translation(Quat::from_rotation_z(0.4), Vec3::ZERO);
+        assert_eq!(tracker.known_print().unwrap().at(&side), (0, 0));
+        tracker.reset();
+        assert!(tracker.known_print().is_none());
     }
 
     #[test]

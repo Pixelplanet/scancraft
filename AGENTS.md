@@ -1169,6 +1169,10 @@ scan, save, exact replay); plug/unplug, a moving-scanner scan and the review fin
   Track Again has "Track only the object" (a box on one recorded picture, the AI follows it through all). The live mask
   works in Hybrid HD, handheld, Feature or Color: each frame waits for the AI's answers before and after it
   (`mask_wait.rs`), the record keeps one mask per frame and replays exactly. Tracker, for the object alone
-  (`Tracker::set_object_only`): Color finds its place by shape after a loss, but never on a round or flat view
-  (`point_to_plane::hold`); the guard against sliding refuses one frame instead of half a second. Not tried with the
-  scanner. No change for passes that track the whole view.
+  (`Tracker::set_object_only`): Color starts from colour and is placed by shape, after a loss too, but never on a round
+  or flat view (`point_to_plane::hold`); a known side is found again however it is held (`rolled_starts`), one that fits
+  both ways round waits; a place that sticks out beside the object's outline or shows other print is refused, and the
+  first six pictures after a longer loss are not fused; the guard against sliding refuses one frame instead of half a
+  second. Track Again on the two recordings: 981-996 of 1 062 and 689-692 of 763 pictures, Feature and Color alike. Live
+  far fewer (a third to a half), best with Feature. Not tried with the scanner. No
+  change for passes that track the whole view.
