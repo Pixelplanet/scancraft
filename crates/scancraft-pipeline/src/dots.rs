@@ -342,9 +342,8 @@ impl PoseEstimator for DotsPose {
         // Continue Pass (not a new pass put into another one's place). The lines are no model for the
         // dots: a pass without place frames has no place to find.
         if let Some(places) = self.inner.places.as_mut().filter(|_| !matches!(tracker.seed_state(), scancraft_slam::SeedState::Pending { .. })) {
-            let frames = tracker.place_frames();
-            places.go_on_from(&frames);
-            self.tracker = Tracker::from_keyframes(self.tracker.config.clone(), frames.into_iter().map(|f| scancraft_slam::Keyframe::from_data(f.frame)).collect());
+            let frames = places.go_on_from(tracker);
+            self.tracker = Tracker::from_keyframes(self.tracker.config.clone(), frames.into_iter().map(scancraft_slam::Keyframe::from_data).collect());
             self.seeded = self.tracker.begin_locating_at_hints();
             return self.seeded;
         }

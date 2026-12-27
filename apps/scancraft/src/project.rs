@@ -885,7 +885,7 @@ pub struct StoredPass {
 pub type TrackerFrames = (Vec<KeyframeData>, Vec<PlaceFrame>);
 
 pub fn tracker_frames(t: &Tracker) -> TrackerFrames {
-    (t.keyframes().iter().map(Keyframe::to_data).collect(), t.place_frames())
+    (t.keyframes().iter().map(Keyframe::to_data).collect(), t.place_frames().to_vec())
 }
 
 /// What a project folder holds.
@@ -3183,7 +3183,7 @@ mod tests {
         let mut project = StoredProject { name: "Desk".into(), reference: None, next_pass_id: 2, passes: vec![pass], merged: None, merged_table_cut: None, cleaned: None, mesh: None, settings: serde_json::json!({}), notes: String::new() };
         let again = || rebuild(load(&dir).unwrap().passes.remove(0)).tracker;
         save(&dir, &project).unwrap();
-        let back = again().place_frames();
+        let back = again().place_frames().to_vec();
         assert_eq!(back.len(), 5);
         for (a, b) in back.iter().zip(&project.passes[0].places) {
             assert!(a.stored == b.stored && a.frame == b.frame && a.picture == b.picture);

@@ -5044,13 +5044,13 @@ mod tests {
         let frame = pass.keyframes()[0].without_points();
         assert!(!pass.has_place_frames());
         pass.set_place_frames(stored.iter().map(|&stored| PlaceFrame { stored, frame: frame.clone(), picture: [].into() }).collect());
-        let left = |t: &Tracker| -> Vec<u64> { t.place_frames().iter().map(|f| f.stored).collect() };
+        let left = |t: &Tracker| -> Vec<u64> { t.place_frames().iter().filter(|f| t.is_place(f)).map(|f| f.stored).collect() };
         assert_eq!(left(&pass), stored);
         let data = |t: &Tracker| -> Vec<KeyframeData> { t.keyframes().iter().map(Keyframe::to_data).collect() };
         let key = poses_key(&data(&pass));
         // What an undone or cut-off stretch brought does not count, until it is back.
         pass.discard_from(middle);
-        assert_eq!(left(&pass), [ids[0]]);
+        assert_eq!((left(&pass), pass.place_frames().len()), (vec![ids[0]], 3), "kept, for when the stretch comes back");
         assert_eq!(poses_key(&data(&pass)), key, "discarding moves nothing");
         pass.set_discarded_many(&ids.iter().map(|&id| (id, false)).collect::<Vec<_>>());
         assert_eq!(left(&pass), stored);

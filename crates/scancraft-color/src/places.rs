@@ -6,6 +6,11 @@
 //! the picture taken next was placed. And matches that stand still in the picture are left out: they
 //! are the scanner's own light on the desk, which moves with it and says "not moved" 20 to 120 mm away
 //! from the place (up to 60 of them agreed on that; docs/reports/2026-12-27-cross-lines-feature.md).
+//!
+//! What this cannot know: a print that repeats (a second label of the same kind, wallpaper, a woven
+//! mat) looks the same at both copies. When the pass has seen both, no picture is placed there
+//! ([`RIVAL_SHARE`]). When it has seen only one and the scanner looks at the other, the place found is off
+//! by the distance between them, and the surface check does not notice if the shape repeats too.
 
 use crate::features::{match_features, Feature};
 use crate::tracker::{fit_pose, reprojection, spatial_support, ColorTracker, ColorTrackerConfig, Corr};

@@ -288,7 +288,7 @@ fn stop_and_continue_goes_on_where_it_was() {
 fn stopped(mut pipeline: PassPipeline, mut tracker: Tracker) -> Tracker {
     pipeline.keep_place(&mut tracker);
     let mut kept = Tracker::from_keyframes(tracker.config.clone(), tracker.keyframes().iter().map(|k| Keyframe::from_data(k.to_data())).collect());
-    kept.set_place_frames(tracker.place_frames());
+    kept.set_place_frames(tracker.place_frames().to_vec());
     kept
 }
 
@@ -357,7 +357,7 @@ fn continue_pass_finds_its_place_in_what_every_capture_saw() {
         let pass = capture(&config, &options, Tracker::new(), &motion, 1..=40, 1).0;
         let again = |pass: &Tracker, seen| {
             let mut copy = Tracker::from_keyframes(pass.config.clone(), pass.keyframes().iter().map(|k| Keyframe::from_data(k.to_data())).collect());
-            copy.set_place_frames(pass.place_frames());
+            copy.set_place_frames(pass.place_frames().to_vec());
             capture(&config, &options, copy, &motion, seen, 1)
         };
         check("looking back", again(&pass, 8..=27).1);
@@ -367,6 +367,52 @@ fn continue_pass_finds_its_place_in_what_every_capture_saw() {
         assert!(both.place_frames().len() > pass.place_frames().len());
         check("back in the first capture", again(&both, 8..=27).1);
         check("back in the second capture", again(&both, 58..=69).1);
+    }
+}
+
+/// Review finding 7 (2026-12-27): a stretch the user discarded gives no place, but it stays with the
+/// pass through the next capture. Undo brings its frames back, and the scanner is placed by them again.
+#[test]
+fn a_discarded_stretch_that_comes_back_gives_places_again() {
+    let motion = MockMotion { paper: 1, ..MockMotion::default() };
+    let (config, options) = continued(TrackingMode::Color);
+    let mut pass = capture(&config, &options, Tracker::new(), &motion, 1..=60, 1).0;
+    let kept: Vec<PlaceFrame> = pass.place_frames().to_vec();
+    let stretch: Vec<u64> = pass.keyframes().iter().map(|k| k.id).filter(|&id| id >= 25).collect();
+    let flags = |discarded| stretch.iter().map(|&id| (id, discarded)).collect::<Vec<_>>();
+    let places = |t: &Tracker| t.place_frames().iter().filter(|f| t.is_place(f)).count();
+    pass.set_discarded_many(&flags(true));
+    let left = places(&pass);
+    assert!(left >= 2 && left < kept.len(), "{left} of {}", kept.len());
+
+    let (mut pass, placed) = capture(&config, &options, pass, &motion, 8..=20, 1);
+    assert!(placed.frames >= 5, "{placed:?}");
+    assert_eq!(places(&pass), pass.place_frames().len() - (kept.len() - left), "the discarded ones do not count");
+    pass.set_discarded_many(&flags(false));
+    assert_eq!(places(&pass), pass.place_frames().len());
+    for k in &kept {
+        assert!(pass.place_frames().iter().any(|f| f.stored == k.stored && f.frame.pose == k.frame.pose && f.picture == k.picture), "{} is gone", k.stored);
+    }
+    let (pass, back) = capture(&config, &options, pass, &motion, 48..=60, 1);
+    println!("in the stretch that came back: {back:?}");
+    assert!(back.after.is_some_and(|n| n <= 10) && back.worst_mm < 5.0 && back.worst_deg < 2.0, "{back:?}");
+    assert!(kept.iter().all(|k| pass.place_frames().iter().any(|f| f.stored == k.stored && f.picture == k.picture)));
+}
+
+/// A turntable pass on the dots looks for its place on the laser lines (the desk in its pictures stands
+/// still while the object turns), and never finds it: the app refuses to continue one
+/// (`locate_blocked_with`). Two scenes, two prints, 1 and 3 degrees a picture, going on and looking back,
+/// both trackings: 0 pictures placed (review finding 3, 2026-12-27). One of them is kept here.
+#[test]
+fn a_continued_turntable_pass_finds_no_place() {
+    let motion = MockMotion { turntable_step_rad: 3.0f32.to_radians(), smooth_textured_vase: true, paper: 1, ..MockMotion::default() };
+    for tracking in [TrackingMode::Feature, TrackingMode::Color] {
+        let config = ScanConfig { color_texture: true, ..turntable(tracking) };
+        assert!(!scancraft_pipeline::dot_place_default(&config));
+        let (pass, first) = capture(&config, &PipelineOptions::default(), Tracker::new(), &motion, 1..=30, 1);
+        assert_eq!(first.frames, 30, "{tracking:?}");
+        let (pass, on) = capture(&config, &PipelineOptions::default(), pass, &motion, 31..=60, 1);
+        assert_eq!((on.frames, pass.place_frames().len()), (0, 0), "{tracking:?}: one that is placed could be continued");
     }
 }
 
@@ -393,11 +439,11 @@ fn continue_pass_that_cannot_locate_fuses_nothing() {
         assert!(pass.has_place_frames());
         // The same shapes on another print: they alone do not say that it is the same place.
         let other = MockMotion { paper: 2, ..motion };
-        let after = again(&options, pass.place_frames(), &other, 41..=60);
+        let after = again(&options, pass.place_frames().to_vec(), &other, 41..=60);
         assert_eq!(after.place_frames().len(), pass.place_frames().len(), "a capture that found no place takes none away");
         for seen in [41..=60, 8..=27] {
             again(&options, Vec::new(), &motion, seen.clone());
-            again(&PipelineOptions::default(), pass.place_frames(), &motion, seen);
+            again(&PipelineOptions::default(), pass.place_frames().to_vec(), &motion, seen);
         }
     }
     // Without colour pictures there is nothing to find the place on.

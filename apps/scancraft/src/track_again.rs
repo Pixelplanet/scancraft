@@ -266,7 +266,7 @@ pub fn moved_keyframes(tracker: &Tracker, t: &Transform) -> Vec<Keyframe> {
 
 /// What Continue Pass finds its place on, moved with the frames.
 pub fn moved_places(tracker: &Tracker, t: &Transform) -> Vec<scancraft_slam::PlaceFrame> {
-    let mut places = tracker.place_frames();
+    let mut places = tracker.place_frames().to_vec();
     for p in &mut places {
         p.frame.pose = scancraft_align::compose(t, &p.frame.pose);
     }

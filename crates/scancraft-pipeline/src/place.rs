@@ -5,7 +5,7 @@
 use scancraft_color::places::{picture_features, MIN_PLACE_FEATURES};
 use scancraft_color::PictureMap;
 use scancraft_core::{DepthMap, SensorFrame, Transform};
-use scancraft_slam::{Keyframe, PictureFeature, PlaceFrame, Tracker, TrackingStatus};
+use scancraft_slam::{Keyframe, KeyframeData, PictureFeature, PlaceFrame, Tracker, TrackingStatus};
 use std::sync::{mpsc, Arc};
 
 /// Two frames closer than this (mm, radians) show the same: one of them is kept.
@@ -17,6 +17,9 @@ pub(crate) struct Places {
     min_mm: f32,
     max_mm: f32,
     kept: Vec<Kept>,
+    /// Those of a stretch that was discarded before this capture: no place is found on them, and they
+    /// stay with the pass, whose frames may come back (Undo).
+    discarded: Vec<PlaceFrame>,
     /// The pictures of the captures before, to find the place on.
     map: PictureMap,
     /// See [`PlaceFrame::stored`], for the frame at hand.
@@ -35,7 +38,7 @@ struct Kept {
 
 impl Places {
     pub(crate) fn new(min_mm: f32, max_mm: f32) -> Self {
-        Self { min_mm, max_mm, kept: Vec::new(), map: PictureMap::new(min_mm, max_mm), stored: 0 }
+        Self { min_mm, max_mm, kept: Vec::new(), discarded: Vec::new(), map: PictureMap::new(min_mm, max_mm), stored: 0 }
     }
 
     /// Forgets everything (the tracker started a new world).
@@ -43,12 +46,19 @@ impl Places {
         *self = Self::new(self.min_mm, self.max_mm);
     }
 
-    /// The captures before this one.
-    pub(crate) fn go_on_from(&mut self, frames: &[PlaceFrame]) {
-        for f in frames {
+    /// Takes over what `pass` kept of its captures before. Returns the frames to place the scanner by.
+    pub(crate) fn go_on_from(&mut self, pass: &Tracker) -> Vec<KeyframeData> {
+        let (frames, discarded) = pass.place_frames().iter().cloned().partition::<Vec<_>, _>(|f| pass.is_place(f));
+        self.discarded = discarded;
+        let mut keyframes = Vec::with_capacity(frames.len());
+        for (id, mut f) in frames.into_iter().enumerate() {
+            // Numbered anew: a stretch that came back has the numbers of the capture that ran without it.
+            f.frame.id = id as u64;
             self.map.push(f.frame.pose, &f.picture);
-            self.kept.push(Kept { keyframe: f.frame.id, stored: f.stored, pose: f.frame.pose, picture: f.picture.clone(), coming: None });
+            self.kept.push(Kept { keyframe: f.frame.id, stored: f.stored, pose: f.frame.pose, picture: f.picture, coming: None });
+            keyframes.push(f.frame);
         }
+        keyframes
     }
 
     /// Whether an earlier capture left pictures to find the place on.
@@ -77,10 +87,11 @@ impl Places {
         self.kept.push(Kept { keyframe, stored: self.stored, pose, picture: Arc::new([]), coming: Some(coming) });
     }
 
-    /// The kept frames of `tracker` (the one whose frames were noted) that a place can be found on.
+    /// The kept frames of `tracker` (the one whose frames were noted) that a place can be found on, and
+    /// those of the discarded stretches, in the order of the pass's stored frames.
     pub(crate) fn frames(&mut self, tracker: &Tracker) -> Vec<PlaceFrame> {
         let stored: std::collections::HashMap<u64, &Keyframe> = tracker.keyframes().iter().filter(|k| !k.discarded).map(|k| (k.id, k)).collect();
-        let mut frames = Vec::new();
+        let mut frames = self.discarded.clone();
         for kept in &mut self.kept {
             if let Some(coming) = kept.coming.take() {
                 kept.picture = coming.recv().unwrap_or_default().into();
@@ -89,6 +100,7 @@ impl Places {
                 frames.push(PlaceFrame { stored: kept.stored, frame: k.without_points(), picture: kept.picture.clone() });
             }
         }
+        frames.sort_by_key(|f| f.stored);
         frames
     }
 }

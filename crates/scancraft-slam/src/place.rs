@@ -66,18 +66,20 @@ impl Tracker {
         self.place_frames = frames.into();
     }
 
-    /// The place frames that still count: those of a stretch the user has discarded since do not (an
-    /// undone capture of a moved object, a slide).
-    pub fn place_frames(&self) -> Vec<PlaceFrame> {
-        self.place_frames.iter().filter(|f| self.is_place(f)).cloned().collect()
+    /// All that are kept, also those that do not count at the moment ([`is_place`](Self::is_place)):
+    /// what a save writes and what the next capture hands on, because a discarded stretch can come back.
+    pub fn place_frames(&self) -> &[PlaceFrame] {
+        &self.place_frames
     }
 
-    /// Whether [`place_frames`](Self::place_frames) has any.
+    /// Whether the scanner can be placed by any of them.
     pub fn has_place_frames(&self) -> bool {
         self.place_frames.iter().any(|f| self.is_place(f))
     }
 
-    fn is_place(&self, frame: &PlaceFrame) -> bool {
+    /// Whether the scanner may be placed by this one: not while its stretch is discarded (an undone
+    /// capture of a moved object, a slide).
+    pub fn is_place(&self, frame: &PlaceFrame) -> bool {
         // (Stored in the order of their ids.)
         let next = self.keyframes.partition_point(|k| k.id < frame.stored);
         self.keyframes.get(next).or(self.keyframes.last()).is_some_and(|k| !k.discarded)
