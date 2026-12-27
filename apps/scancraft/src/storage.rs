@@ -505,6 +505,8 @@ impl Prefs {
 
     /// The preferences in `path`; the defaults when it does not exist or cannot be read. A
     /// damaged file is set aside (renamed, not overwritten); [`Prefs::load_full`] reports it.
+    /// Only the tests read settings without the report; the app always uses [`Prefs::load_full`].
+    #[cfg(test)]
     pub fn load(path: &Path) -> Prefs {
         Self::load_full(path).0
     }
@@ -522,14 +524,6 @@ impl Prefs {
             },
             Err(_) => (Prefs::default(), LoadReport::Missing),
         }
-    }
-
-    pub fn save(&self, path: &Path) -> Result<(), String> {
-        let json = serde_json::to_vec_pretty(self).map_err(|e| e.to_string())?;
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-        }
-        scancraft_io::fsutil::atomic_write(path, &json).map_err(|e| e.to_string())
     }
 
     /// Writes the settings to `path` through a temporary file, merged with what is on disk so
@@ -567,10 +561,18 @@ impl Prefs {
             },
             Err(_) => serde_json::Value::Object(serde_json::Map::new()),
         };
-        if let (serde_json::Value::Object(ours), serde_json::Value::Object(into)) = (&our_json, &mut merged) {
+        if let (serde_json::Value::Object(ours), serde_json::Value::Object(base), serde_json::Value::Object(into)) = (&our_json, &base_json, &mut merged) {
             for (k, v) in ours {
-                if base_json.get(k) != Some(v) {
+                if base.get(k) != Some(v) {
                     into.insert(k.clone(), v.clone());
+                }
+            }
+            // A key this instance had and no longer has was reset to its default (fields at
+            // their default are not written): take it out of the disk file as well, unless
+            // another instance changed that key meanwhile (their change is kept).
+            for k in base.keys() {
+                if !ours.contains_key(k) && into.get(k) == base.get(k) {
+                    into.remove(k);
                 }
             }
         }
@@ -620,6 +622,19 @@ impl Prefs {
         }
         self.past_work_roots.retain(|p| !same_path(p, &root));
         self.work_root = Some(root);
+    }
+
+    /// Back to the default working-folder root (`None`): the one in use so far is remembered like
+    /// [`Prefs::set_work_root`] remembers it, so open bundles keep their working folders and
+    /// crash recovery goes on checking it.
+    pub fn reset_work_root(&mut self) {
+        let old = self.work_root();
+        let default = workdir::default_root();
+        if !same_path(&old, &default) && !self.past_work_roots.iter().any(|p| same_path(p, &old)) {
+            self.past_work_roots.push(old);
+        }
+        self.past_work_roots.retain(|p| !same_path(p, &default));
+        self.work_root = None;
     }
 
     /// Every root that may hold working folders: the one in use first, then the earlier ones.
@@ -752,9 +767,10 @@ mod tests {
         assert_eq!(Prefs::load(&path), Prefs::default(), "missing file: defaults");
         std::fs::write(&path, br#"{"bundle_contents":{"raw_recordings":true},"future":{"x":1}}"#).unwrap();
         let mut prefs = Prefs::load(&path);
+        let mut base = prefs.clone();
         assert!(prefs.bundle_contents.raw_recordings && prefs.bundle_contents.keyframes, "missing fields keep their defaults");
         prefs.work_root = Some(dir.join("work"));
-        prefs.save(&path).unwrap();
+        prefs.save_merging(&mut base, &path).unwrap();
         let back = Prefs::load(&path);
         assert_eq!(back, prefs);
         assert_eq!(back.other.get("future"), Some(&serde_json::json!({"x": 1})), "a later version's settings are kept");
@@ -818,6 +834,38 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A reset to the default takes the key out of the disk file (fields at their default are
+    /// not written), while a key another instance changed after this instance's baseline keeps
+    /// its newer value.
+    #[test]
+    fn a_reset_removes_its_key_from_the_disk_file() {
+        let dir = temp("reset");
+        let path = dir.join("settings.json");
+        std::fs::write(&path, br#"{"scanner_ip":"192.168.1.20","export_format":"stl_mesh","future":{"x":1}}"#).unwrap();
+        let (mut a, _) = Prefs::load_full(&path);
+        let mut base_a = a.clone();
+        a.scanner_ip = String::new();
+        a.export_format = None;
+        a.save_merging(&mut base_a, &path).unwrap();
+        assert!(a.scanner_ip.is_empty() && a.export_format.is_none(), "the reset holds in memory: {a:?}");
+        let on_disk = Prefs::load(&path);
+        assert!(on_disk.scanner_ip.is_empty() && on_disk.export_format.is_none(), "the old values are gone from disk: {on_disk:?}");
+        assert_eq!(on_disk.other.get("future"), Some(&serde_json::json!({"x": 1})), "unknown fields are kept");
+        // A reset that meets a newer value another instance wrote meanwhile keeps that value.
+        std::fs::write(&path, br#"{"scanner_ip":"192.168.1.20"}"#).unwrap();
+        let (mut c, _) = Prefs::load_full(&path);
+        let mut base_c = c.clone();
+        let (mut b, _) = Prefs::load_full(&path);
+        let mut base_b = b.clone();
+        b.scanner_ip = "10.0.0.5".into();
+        b.save_merging(&mut base_b, &path).unwrap();
+        c.scanner_ip = String::new();
+        c.save_merging(&mut base_c, &path).unwrap();
+        assert_eq!(c.scanner_ip, "10.0.0.5", "the newer value on disk wins over the reset");
+        assert_eq!(Prefs::load(&path).scanner_ip, "10.0.0.5");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// The new settings load from an older file unchanged (all defaults) and round trip.
     #[test]
     fn the_settings_window_fields_load_from_older_files_and_round_trip() {
@@ -829,13 +877,14 @@ mod tests {
         assert!(prefs.scanner_ip.is_empty() && prefs.marker_map_dir.is_none() && prefs.export_folder.is_none() && prefs.export_format.is_none());
         assert!(!prefs.record_raw && prefs.last_save_bundle == Some(true), "the older fields keep their meaning");
         let mut prefs = prefs;
+        let mut base = prefs.clone();
         prefs.default_project_folder = Some(dir.join("Projects"));
         prefs.default_project_bundle = Some(true);
         prefs.scanner_ip = "10.0.0.5".into();
         prefs.marker_map_dir = Some(dir.join("maps"));
         prefs.export_folder = Some(dir.join("Out"));
         prefs.export_format = Some("stl_mesh".into());
-        prefs.save(&path).unwrap();
+        prefs.save_merging(&mut base, &path).unwrap();
         let back = Prefs::load(&path);
         assert_eq!(back, prefs);
         assert!(!back.record_raw, "the older fields survive the round trip");
@@ -868,8 +917,9 @@ mod tests {
         std::fs::write(&path, br#"{"record_raw":false}"#).unwrap();
         assert!(!Prefs::load(&path).show_marker_candidates, "a settings file from before the switch: off");
         let mut prefs = Prefs::load(&path);
+        let mut base = prefs.clone();
         prefs.show_marker_candidates = true;
-        prefs.save(&path).unwrap();
+        prefs.save_merging(&mut base, &path).unwrap();
         let back = Prefs::load(&path);
         assert!(back.show_marker_candidates && !back.record_raw, "the switch is saved with the other settings");
         assert!(!back.other.contains_key("show_marker_candidates"), "a known field, not one of a later version");
@@ -1012,9 +1062,10 @@ mod tests {
         let prefs = Prefs::load(&path);
         assert!(prefs.last_save_folder.is_none() && prefs.last_save_bundle.is_none(), "a settings file from before: no last save");
         let mut prefs = prefs;
+        let mut base = prefs.clone();
         prefs.last_save_folder = Some(dir.join("Scans"));
         prefs.last_save_bundle = Some(true);
-        prefs.save(&path).unwrap();
+        prefs.save_merging(&mut base, &path).unwrap();
         let back = Prefs::load(&path);
         assert_eq!(back.last_save_folder.as_deref(), Some(dir.join("Scans").as_path()));
         assert_eq!(back.last_save_bundle, Some(true));

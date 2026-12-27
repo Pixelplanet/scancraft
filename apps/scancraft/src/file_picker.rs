@@ -37,6 +37,12 @@ pub enum PickPurpose {
     AiPackFolder,
     /// Revo Scan's marker file (`marker_framework.mkf`), imported as a marker map.
     ImportMarkers,
+    /// The default folder for new projects (Settings > Projects).
+    SettingsProjectFolder,
+    /// The marker map library folder (Settings > Scanning).
+    SettingsMarkerMapFolder,
+    /// The default folder for exports (Settings > Export).
+    SettingsExportFolder,
 }
 
 /// A dialog's answer: the purpose and the chosen paths (empty when cancelled).
@@ -136,6 +142,9 @@ impl FilePicker {
                 PickPurpose::SaveFolder => dialog.set_title("Save Project into Folder").pick_folder().into_iter().collect(),
                 PickPurpose::WorkRoot => dialog.set_title("Folder for Opened Bundles").pick_folder().into_iter().collect(),
                 PickPurpose::AiPackFolder => dialog.set_title("Select AI Models Folder (models or runtime files)").pick_folder().into_iter().collect(),
+                PickPurpose::SettingsProjectFolder => dialog.set_title("Default Folder for Projects").pick_folder().into_iter().collect(),
+                PickPurpose::SettingsMarkerMapFolder => dialog.set_title("Marker Map Library Folder").pick_folder().into_iter().collect(),
+                PickPurpose::SettingsExportFolder => dialog.set_title("Default Folder for Exports").pick_folder().into_iter().collect(),
                 PickPurpose::ExportFile => {
                     let (label, ext) = export_filter(&extension);
                     let mut dialog = dialog.set_title("Export").add_filter(label, ext);

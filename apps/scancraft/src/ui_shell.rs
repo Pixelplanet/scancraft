@@ -154,7 +154,19 @@ pub fn app_bar(app: &mut ScanCraftApp, root: &mut egui::Ui) {
             Some(c) => pill.on_hover_text(format!("{} · {}\nSerial {}\nFirmware {}", c.info.model, c.info.active_transport.description(), c.info.serial_number, c.info.firmware_version)),
             None => pill.on_hover_text("Open the Connect tab to find a scanner"),
         };
-        project_tabs(app, ui, r, x + 10.0, pill.rect.left() - 12.0);
+        // Settings: a gear at the right end, left of the connection pill; a click opens the
+        // window, the menu on it offers "Settings…" (Ctrl+comma does the same).
+        let gear = Rect::from_center_size(pos2(pill.rect.left() - 26.0, r.center().y), vec2(32.0, 32.0));
+        let gear_resp = kit::app_bar_button(ui, gear, "settings", "Settings (Ctrl+,)", true);
+        if gear_resp.clicked() {
+            app.open_settings(crate::app_settings::SettingsSection::Projects);
+        }
+        gear_resp.context_menu(|ui| {
+            if kit::menu_item(ui, "Settings…", kit::Button::Normal, true, "") {
+                app.open_settings(crate::app_settings::SettingsSection::Projects);
+            }
+        });
+        project_tabs(app, ui, r, x + 10.0, gear.left() - 8.0);
         crate::ui_history::timeline(app, ui.ctx(), history_anchor);
         if pill.clicked() {
             app.stage = Stage::Connect;

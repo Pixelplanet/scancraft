@@ -83,6 +83,11 @@
 //!   (Use the Result), `checkreject` (also `rejectcheck`), `checkfault:<deg>` (development aid
 //!   for screenshots: turns the last third of the last pass's stored frames by <deg>, in the
 //!   tracker and the log, so the check has a wrong group to find).
+//!   Settings window (`ui_settings.rs`): `settings[:<section>]` (sections: projects, scanning,
+//!   export, ai), `settingsclose`, `setting:<key>:<value>` and `settingreset:<key>` (keys:
+//!   project_folder, project_form, bundle_contents, unpack_folder, record_raw, scanner_ip,
+//!   marker_candidates, marker_map_dir, export_folder, export_format; a folder value goes
+//!   through the same validation and create offer as the window's field).
 
 use std::collections::VecDeque;
 use std::path::Path;
@@ -627,6 +632,29 @@ impl Script {
                 app.ai_pack_modal = true;
             }
             "closeaipack" => app.ai_pack_modal = false,
+            // The Settings window (`ui_settings.rs`): `settings[:<section>]` opens it (sections:
+            // projects, scanning, export, ai), `settingsclose` closes it, `setting:<key>:<value>`
+            // sets one setting as the window does (keys: project_folder, project_form,
+            // bundle_contents, unpack_folder, record_raw, scanner_ip, marker_candidates,
+            // marker_map_dir, export_folder, export_format; values: a folder path, on/off,
+            // folder/bundle, a format name like stl_mesh, or for bundle_contents
+            // `<item>:on|off` with the item's enum name), `settingreset:<key>` resets one.
+            "settings" => {
+                let section = crate::app_settings::SettingsSection::from_name(arg).unwrap_or(crate::app_settings::SettingsSection::Projects);
+                app.open_settings(section);
+            }
+            "settingsclose" => app.close_settings(),
+            "setting" => {
+                let (key, value) = arg.split_once(':').unwrap_or((arg, ""));
+                match crate::app_settings::SettingKey::from_name(key) {
+                    Some(k) => set_setting_step(app, k, value),
+                    None => eprintln!("auto: unknown setting {key}"),
+                }
+            }
+            "settingreset" => match crate::app_settings::SettingKey::from_name(arg) {
+                Some(k) => k.reset(app),
+                None => eprintln!("auto: unknown setting {arg}"),
+            },
             "keep" => app.run_tool(Tool::IsolateObject),
             "pairs" => {
                 if let Some(id) = app.align_target() {
@@ -1010,6 +1038,44 @@ impl Script {
     }
 }
 
+/// `set_setting_step`: sets one Settings window value from a script step, as the window's
+/// control does (a folder path goes through the same validation and create offer).
+fn set_setting_step(app: &mut ScanCraftApp, key: crate::app_settings::SettingKey, value: &str) {
+    use crate::app_settings::{export_format_from_name, FolderSetting, SettingKey};
+    // Show the section the setting is in, so a screenshot step sees it.
+    if app.settings_window.open {
+        app.settings_window.section = key.section();
+    }
+    let on = !matches!(value.trim(), "off" | "0" | "false" | "no");
+    match key {
+        SettingKey::ProjectFolder => app.apply_folder_path(FolderSetting::ProjectFolder, value),
+        SettingKey::UnpackFolder => app.apply_folder_path(FolderSetting::UnpackFolder, value),
+        SettingKey::MarkerMapFolder => app.apply_folder_path(FolderSetting::MarkerMapFolder, value),
+        SettingKey::ExportFolder => app.apply_folder_path(FolderSetting::ExportFolder, value),
+        SettingKey::ProjectForm => {
+            app.prefs.default_project_bundle = match value.trim() {
+                "bundle" => Some(true),
+                "folder" => Some(false),
+                _ => None,
+            };
+            app.save_prefs();
+        }
+        SettingKey::RecordRaw => app.set_record_raw(on),
+        SettingKey::ScannerIp => app.set_scanner_ip(value),
+        SettingKey::MarkerCandidates => app.set_show_marker_candidates(on),
+        SettingKey::ExportFormat => app.set_export_format_default(export_format_from_name(value)),
+        SettingKey::BundleContents => {
+            let (item, on) = value.split_once(':').unwrap_or((value, "on"));
+            let name = item.trim();
+            let item = scancraft_io::bundle::Item::ALL.into_iter().find(|i| format!("{i:?}").eq_ignore_ascii_case(name));
+            match item {
+                Some(item) => app.set_bundle_item(item, !matches!(on.trim(), "off" | "0" | "false")),
+                None => eprintln!("auto: unknown bundle item {name}"),
+            }
+        }
+    }
+}
+
 /// `setuptile` / `setupfix`: pick the option of the Scan Setup named `name` (an enum name, any
 /// case) in row `field`, as a click on its tile does. A greyed tile is refused unless `fix`
 /// (the "→ Switch ..." link of the tile), which needs the tile to offer one.
@@ -1054,7 +1120,7 @@ fn step_gate_holds(app: &mut ScanCraftApp, input_pending: bool, capturing: bool,
         || app.proposal_pending()
         || app.device_op_pending()
         || (next == "shotdistance" && (!(app.previewing || capturing) || !app.distance_histogram.as_ref().is_some_and(|h| h.has_samples())))
-        || (capturing && !matches!(next, "wait" | "shot" | "shotdistance" | "stop" | "drag" | "liveai" | "liveclick" | "liveexclude" | "livebox" | "livereset" | "scansetup" | "closesetup" | "setupscroll" | "hover" | "cameraview" | "candidates" | "tracking" | "turntable" | "peek" | "second"))
+        || (capturing && !matches!(next, "wait" | "shot" | "shotdistance" | "stop" | "drag" | "liveai" | "liveclick" | "liveexclude" | "livebox" | "livereset" | "scansetup" | "closesetup" | "setupscroll" | "hover" | "cameraview" | "candidates" | "tracking" | "turntable" | "peek" | "second" | "settings" | "settingsclose" | "setting" | "settingreset"))
 }
 
 #[cfg(test)]
@@ -1152,5 +1218,30 @@ mod tests {
             script.tick(&mut app, &ctx);
         }
         assert!(!app.prefs.show_marker_candidates);
+    }
+
+    #[test]
+    fn settings_steps_open_the_window_set_values_and_reset() {
+        let mut app = crate::app::ScanCraftApp::new(std::sync::Arc::new(tokio::runtime::Runtime::new().unwrap()), crate::app::StartConnection::None, None);
+        static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("scancraft-dev-settings-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        app.prefs_path = Some(dir.join("settings.json"));
+        app.prefs_baseline = app.prefs.clone();
+        let ctx = eframe::egui::Context::default();
+        let mut script = Script::new("settings:scanning,setting:scanner_ip:192.168.1.20,setting:record_raw:off,settingreset:record_raw,settingsclose");
+        while script.active() {
+            script.cooldown = 0;
+            script.tick(&mut app, &ctx);
+        }
+        assert!(!app.settings_window.open, "settingsclose closed the window");
+        assert_eq!(app.prefs.scanner_ip, "192.168.1.20");
+        assert!(app.prefs.record_raw, "the reset brought the default back");
+        let on_disk = crate::storage::Prefs::load(app.prefs_path.as_ref().unwrap());
+        assert_eq!(on_disk.scanner_ip, "192.168.1.20", "stored at once");
+        assert!(on_disk.record_raw);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
