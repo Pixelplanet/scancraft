@@ -2525,7 +2525,8 @@ impl ScanCraftApp {
     // A previous pass fixes its motion only for Continue. A new pass starts
     // with the card's request, including Auto after either detection outcome.
     fn new_pass_config(&self, pass: &ScanPass) -> ScanConfig {
-        ScanConfig { turntable_mode: self.scan_config.turntable_mode, ..continued_config(&pass.meta.scan_config, &self.scan_config) }
+        let own = &pass.meta.scan_config;
+        ScanConfig { turntable_mode: self.scan_config.turntable_mode, color_texture: own.color_texture, ..continued_config(own, &self.scan_config) }
     }
 
     /// Why a new pass with pass `id`'s settings cannot start now, if it cannot.
@@ -7049,7 +7050,9 @@ pub fn continued_config(pass: &ScanConfig, current: &ScanConfig) -> ScanConfig {
         light: pass.light,
         tracking: pass.tracking,
         object: pass.object,
-        color_texture: pass.color_texture,
+        // (Tracked on the dot pattern, its place is found by the colour pictures: Track Again makes Feature
+        // passes from Color ones, which have them without this setting.)
+        color_texture: pass.color_texture || (pass.tracking == scancraft_driver::TrackingMode::Feature && scancraft_pipeline::dot_place_default(pass)),
         // Legacy unswitched Auto passes already have scene-frame geometry.
         turntable_mode: match pass.turntable_mode {
             scancraft_driver::TurntableMode::Auto => scancraft_driver::TurntableMode::HandheldFreeform,
@@ -23250,7 +23253,7 @@ pub(crate) mod tests {
     }
 
     /// Cross Lines tracked on the dot pattern: a pass that kept nothing to find its place on (one from
-    /// before, one without colour pictures, a checked one) is refused with what to do instead; one that
+    /// before, one without colour pictures) is refused with the reason and what to do instead; one that
     /// did can be continued, also after it was saved, opened, or added to another project.
     #[test]
     fn a_dot_pass_is_continued_only_with_what_its_place_is_found_on() {
@@ -23259,13 +23262,17 @@ pub(crate) mod tests {
         let mut app = pop4_app();
         app.prefs.work_root = Some(dir.join("work"));
         let id = capture_pass(&mut app, ScanConfig { color_texture: false, ..ScanConfig::default() }, 6);
-        let places = |app: &ScanCraftApp| app.passes.last().unwrap().tracker.lock().unwrap().place_frames().len();
+        let places = |app: &ScanCraftApp| {
+            let t = app.passes.last().unwrap().tracker.lock().unwrap();
+            t.place_frames().iter().filter(|f| t.is_place(f)).count()
+        };
         for tracking in [TrackingMode::Color, TrackingMode::Feature] {
             let p = app.passes.iter_mut().find(|p| p.id == id).unwrap();
             p.meta.scan_config.light = LightSource::CrossLines;
             p.meta.scan_config.tracking = tracking;
+            // Without colour pictures the next pass would end here too: what to change is said.
             let why = app.continue_refusal(id).expect("nothing to find the place on");
-            assert!(why.contains("find its place") && why.contains("start a new pass"), "{why}");
+            assert!(why.contains("scanned without colour pictures") && why.contains("start a new pass with Record colour on"), "{why}");
             app.continue_scan(id);
             assert!(app.status.starts_with("Cannot continue") && app.capture == Capture::Idle && app.continue_pass.is_none(), "{}", app.status);
         }
@@ -23277,10 +23284,25 @@ pub(crate) mod tests {
         let kept = places(&app);
         assert!(kept > 0);
         assert_eq!(app.continue_refusal(id), None);
-        // With a turntable the place is not looked for in the pictures: as it was.
-        app.passes[0].meta.scan_config.turntable_mode = scancraft_driver::TurntableMode::TurntableContinuous;
+        // Feature tracking does not ask for colour by itself: the continued capture gets it all the same,
+        // a new pass with these settings follows them.
+        assert!(!app.passes[0].meta.scan_config.color_texture && continued_config(&app.passes[0].meta.scan_config, &app.scan_config).color_texture);
+        assert!(!app.new_pass_config(&app.passes[0]).color_texture);
+        // A scanner or link that sends no pictures in this mode: a new pass there has none either.
+        app.connection.as_mut().unwrap().capabilities.has_rgb_camera = false;
+        let why = app.continue_refusal(id).expect("no pictures to find the place by");
+        assert!(why.contains("this scanner has no colour camera") && !why.contains("Record colour"), "{why}");
+        app.connection.as_mut().unwrap().capabilities.has_rgb_camera = true;
+        // With pictures and no place frames (captured before they were kept).
         app.passes[0].tracker.lock().unwrap().set_place_frames(Vec::new());
-        assert_eq!(app.locate_blocked(Some(id)), None);
+        app.passes[0].rgb_keyframes = vec![audit::picture(1, 0)];
+        let why = app.continue_refusal(id).expect("nothing to find the place on");
+        assert!(why.contains("does not have what the scanner needs to find its place again") && why.contains("start a new pass"), "{why}");
+        app.passes[0].rgb_keyframes.clear();
+        // With a turntable no place is ever found (`scancraft-pipeline/tests/cross_lines_feature.rs`).
+        app.passes[0].meta.scan_config.turntable_mode = scancraft_driver::TurntableMode::TurntableContinuous;
+        let why = app.continue_refusal(id).expect("it would locate for ever");
+        assert!(why.contains("turntable") && why.contains("start a new pass"), "{why}");
         app.passes[0].meta.scan_config.turntable_mode = scancraft_driver::TurntableMode::HandheldFreeform;
         let frames = app.passes[0].keyframes.len();
         {
@@ -23318,6 +23340,26 @@ pub(crate) mod tests {
             release(&mut other);
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Before the capture, not only when it is to be continued: a pass tracked on the dot pattern without
+    /// colour cannot be added to later.
+    #[test]
+    fn the_setup_says_that_a_dot_pass_without_colour_cannot_be_continued() {
+        use scancraft_driver::{LightSource, TrackingMode, TurntableMode};
+        let mut app = pop4_app();
+        app.scan_config = ScanConfig { light: LightSource::CrossLines, tracking: TrackingMode::Feature, color_texture: true, turntable_mode: TurntableMode::HandheldFreeform, ..ScanConfig::default() };
+        assert_eq!(app.not_continuable(), None);
+        app.set_record_colour(false);
+        assert!(app.not_continuable().is_some_and(|w| w.contains("Continue Pass will not work")));
+        // Color tracking always has the pictures; the other modes do not need them.
+        app.scan_config.tracking = TrackingMode::Color;
+        assert_eq!(app.not_continuable(), None);
+        for (light, tracking) in [(LightSource::CrossLines, TrackingMode::Marker), (LightSource::FullFieldHd, TrackingMode::Feature)] {
+            app.scan_config = ScanConfig { light, tracking, ..app.scan_config.clone() };
+            assert!(!app.record_colour().on);
+            assert_eq!(app.not_continuable(), None, "{light:?} {tracking:?}");
+        }
     }
 
     #[test]

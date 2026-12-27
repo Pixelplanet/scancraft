@@ -401,17 +401,41 @@ impl ScanCraftApp {
         self.locate_blocked_with(&config, continue_pass)
     }
 
+    /// Why the connected scanner sends no colour pictures in a pass with `config`, with Record colour on.
+    fn no_colour(&self, config: &ScanConfig) -> Option<String> {
+        self.connection.as_ref()?.capabilities.scan_color_refusal(&ScanConfig { color_texture: true, ..config.clone() })
+    }
+
+    /// What the setup says before a pass that nothing could be added to later: the place in one tracked
+    /// on the dot pattern is found by its colour pictures, and it will have none.
+    pub(crate) fn not_continuable(&self) -> Option<&'static str> {
+        let without = scancraft_pipeline::dot_place_default(&self.scan_config) && !self.record_colour().on;
+        without.then_some("Without colour, Continue Pass will not work for this pass: the scanner finds its place again by the colour pictures.")
+    }
+
     /// `locate_blocked` for a capture that starts with `config`.
     pub(crate) fn locate_blocked_with(&self, config: &ScanConfig, continue_pass: Option<u32>) -> Option<String> {
         // Laser lines placed by the dot pattern: on what the pass has kept of it.
-        if let Some(id) = continue_pass.filter(|_| scancraft_pipeline::dot_place_default(config)) {
+        if let Some(id) = continue_pass.filter(|_| scancraft_pipeline::wide_dots_default(config)) {
             let p = self.passes.iter().find(|p| p.id == id)?;
-            return match p.tracker.try_lock() {
+            // The desk in the pictures stands still while the object turns, and the laser lines are too
+            // few for the dots: such a pass was never placed again (measured on the simulator).
+            if config.turntable_mode.is_turntable() {
+                return Some(format!("The scanner cannot find its place again in {}, a turntable pass with {} and {} tracking: start a new pass instead.", p.name, config.light.label(), config.tracking.label()));
+            }
+            let kept = match p.tracker.try_lock() {
                 // (The last capture leaves it behind when it ends.)
-                Ok(t) if !self.unfinished(id) => {
-                    (!t.has_place_frames()).then(|| format!("{} does not have what the scanner needs to find its place again: start a new pass instead.", p.name))
-                }
-                _ => Some(super::history_ops::STILL_FINISHING.into()),
+                Ok(t) if !self.unfinished(id) => t.has_place_frames(),
+                _ => return Some(super::history_ops::STILL_FINISHING.into()),
+            };
+            // Without colour pictures the new pass could not be continued either: say so.
+            if let Some(why) = self.no_colour(config) {
+                return Some(format!("The scanner finds its place again in {} by colour pictures, but {why}: start a new pass instead.", p.name));
+            }
+            return match (kept, p.rgb_keyframes.is_empty()) {
+                (true, _) => None,
+                (false, true) => Some(format!("{} was scanned without colour pictures, by which the scanner finds its place again: start a new pass with Record colour on.", p.name)),
+                (false, false) => Some(format!("{} does not have what the scanner needs to find its place again: start a new pass instead.", p.name)),
             };
         }
         let stored_map = match continue_pass {

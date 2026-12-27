@@ -159,6 +159,9 @@ fn scan(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
             reason(ui, &format!("Colour off: {why}"), t.text_dim);
         }
     }
+    if let Some(note) = app.not_continuable().filter(|_| app.connection.is_some()) {
+        reason(ui, note, t.text_dim);
+    }
 }
 
 /// What the live AI mask means for the next pass: the setting persists, so a mask left on says

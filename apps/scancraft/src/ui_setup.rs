@@ -953,6 +953,9 @@ fn more_settings_drawer(app: &mut ScanCraftApp, ui: &mut egui::Ui, locked: bool)
                         }
                         None => dim(ui, "Records the colour image for surface texture."),
                     }
+                    if let Some(note) = app.not_continuable() {
+                        ui.label(egui::RichText::new(note).size(t.font_small).color(t.warning));
+                    }
                     if let Some(why) = &ai_off {
                         ui.label(egui::RichText::new(format!("Live AI mask will be off for this pass: {why}")).size(t.font_small).color(t.warning));
                     }
