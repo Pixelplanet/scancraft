@@ -1,9 +1,8 @@
 # Steady tests: app tests that fail only when the computer is busy (2026-12-28)
 
 Job j-20261227-214851-4cdb. Branch `agent/j-20261227-214851-4cdb` (base `agent/ai-easy`).
-Machine: 4 cores, 7 GiB RAM, Linux. Build: `CARGO_INCREMENTAL=0`, `--release`, `-j 4`,
-tests with `-- --skip discovery`. Busy = 4 busy loops (one per core) plus
-`--test-threads 8` (twice the cores).
+Machine: 4 cores, 8 GiB RAM, no swap, Linux. Build: `CARGO_INCREMENTAL=0`, `--release`, `-j 4`,
+tests with `-- --skip discovery`.
 
 Checklist (a line is ticked only when done, tested, committed and pushed):
 
@@ -18,14 +17,86 @@ Checklist (a line is ticked only when done, tested, committed and pushed):
   `cargo check --target x86_64-pc-windows-gnu -p scancraft --tests`.
 - [ ] 7. AGENTS.md session line; report committed and pushed.
 
+## 0. Method and machine notes (measured, not assumed)
+
+- Quiet full app suite on the base tree (`35fb1d06` + report skeleton), 4 test threads:
+  **1162 passed, 0 failed, 41 ignored, 1217 s** (20.3 min), plus the e2e test (0.7 s).
+  Log: kept outside the repo; per-test times measured with `--report-time`.
+- `--test-threads 8` (twice the cores, the brief's example) **OOM-kills the test binary** on this
+  8 GiB sandbox: `dmesg` shows `Out of memory: Killed process ... (scancraft-cf9fb)
+  total-vm:6374936kB, anon-rss:5213268kB`. All busy runs here therefore use 4 test threads;
+  the machine is kept busy with dedicated busy loops instead (they cost no memory).
+- `apps/scancraft/build.rs` tracks `.git/HEAD`, so every commit invalidates the app build
+  (~5-7 min). No commits were made during a test phase; the suite runs execute the already
+  built test binary directly (same tests as `cargo test -p scancraft`), so report commits do
+  not disturb them.
+- `RUSTC_BOOTSTRAP=1` on a cargo invocation invalidates every fingerprint (full recompile);
+  it is only used when running the test binary directly, to unlock `--report-time`.
+
 ## 1. The busy runs (fill in)
 
+Busy setups tried on the base tree (all with `--skip discovery`):
+
+| Run | Setup | Result |
+| --- | --- | --- |
+| quiet-1 | 4 threads, no loops | 1162 passed / 0 failed, 1217 s |
+| attempt 1 | 8 threads + 4 loops | OOM-killed after 7 min; 5 FAILED in the first ~120 tests (names below) — memory thrash, not a fair busy run |
+| 2 x 3 threads + 4 loops | two suites concurrently | aborted for calibration; 0 failures in ~150 tests each; known-flaky tests passed |
+| group-1 | check_pass group (34 tests), 6 threads + 8 loops + targeted loop (load ~30) | 33 passed / 0 failed before abort; the known-flaky tests all passed |
+| targeted | 9 suspect tests, 1 thread, repeated rounds under 4-16 loops | 36 runs, 0 genuine failures (2 FAIL lines are the operator's own kills) |
+| busy-1..6 | 4 threads + 4 loops, sequential | (running) |
+
+The 5 failures of attempt 1 (OOM-thrash run, messages lost when the run was killed):
+`check_pass_fix_tests::honest_move_numbers_measure_the_frames_own_surface`,
+`check_pass_fix_tests::pictures_of_set_aside_frames_leave_the_pass`,
+`check_pass_fix_tests::continued_pass_pictures_move_with_their_own_sessions_frames`,
+`check_pass_fix_tests::pictures_on_a_track_again_pass_move_with_their_frames`,
+`only_object_tests::the_same_object_as_the_last_pass_needs_that_pass`.
+
 ## 2. Causes (fill in)
+
+Code analysis so far (confirmed by reading, reproduction on this sandbox pending):
+
+- The simulator is deterministic (device time = frame index x period). The app's scan worker
+  drops older waiting frames for a newer one when it cannot keep up (correct for a live
+  scanner). The test harness paces the simulator (`MockPace`), but its lead ratchets up by one
+  every 3 s without a new log row and never comes down; a busy computer then lets the simulator
+  run two or more frames ahead and the worker drops frames, so captures differ from quiet runs.
+  Pacing on log rows can also stall on frames the live AI mask holds back (they write no row);
+  `FrameCounts::received` counts every drained frame and is the right signal.
+- Fixed waiting limits in the capture helpers (60/120/180 s pumps, 300 s job wait) bind on a
+  slow machine.
+- Wall-clock limits inside the app (live-mask lag 800 ms) hold frames back on a starved worker.
 
 ## 3. Fixes (fill in)
 
 ## 4. Proof (fill in)
 
 ## 5. Timing (fill in)
+
+Quiet baseline, 4 threads, base tree: full suite 1217 s. The 20 longest tests (quiet, base tree):
+
+| Test | Seconds |
+| --- | --- |
+| app::check_pass_tests::a_good_pass_with_gaps_is_left_as_it_is | 520.4 |
+| app::tests::save_recovery::two_interrupted_saves_in_a_row_stay_one_whole_version | 203.2 |
+| app::check_pass_fix_tests::round2_answer_keeps_no_copy_of_frames | 185.9 |
+| app::tests::turntable_passes_with_feature_and_marker_tracking_record_their_region_replay_and_align_with_a_handheld_pass | 123.4 |
+| app::track_again_tests::combined::reconstruct_says_how_far_it_averages_a_rough_scan | 86.0 |
+| app::track_again_tests::track_again_link_case_handheld_feature_first_frames_skipped_and_seeded | 77.8 |
+| app::track_again_tests::track_again_holds_and_leaves_out_what_the_live_scan_did_and_reads_what_a_bad_recording_has | 77.5 |
+| app::track_again_tests::track_again_link_case_marker_turntable_with_an_auto_switch | 67.9 |
+| app::track_again_tests::combined::a_replaced_pass_takes_only_the_results_made_from_it | 67.7 |
+| alignment::tests::align_all_places_inside_and_outside_scans_of_a_shell | 67.2 |
+| live_ai_truth::tests::a_pass_that_switches_its_basis_replays_exactly_and_records_what_each_frame_used | 64.3 |
+| app::place_ops::tests::a_fit_that_moves_nothing_keeps_the_doubt_of_an_ambiguous_placement | 61.6 |
+| app::track_again_tests::track_again_keeps_the_motion_the_run_ended_with | 60.2 |
+| app::tests::continue_pass_locates_a_feature_pass_on_its_surface_before_it_fuses | 59.4 |
+| app::place_ops::tests::two_sides_places_the_other_face_and_a_wrong_thickness_is_a_guess | 57.7 |
+| alignment::tests::a_poor_member_is_left_out_of_the_other_passes_unions_in_align_all | 53.9 |
+| app::place_ops::tests::a_measured_wall_thickness_places_the_pass_again_and_is_saved_with_it | 53.4 |
+| alignment::tests::a_rim_slid_placement_is_flagged_and_re_fitted_by_align_all | 53.2 |
+| app::check_pass_tests::checked_pass_survives_save_reopen_bundle_continue_and_track_again | 52.2 |
+| app::check_pass_fix_tests::continued_pass_pictures_move_with_their_own_sessions_frames | 51.8 |
 
 ## 6. Final checks (fill in)
