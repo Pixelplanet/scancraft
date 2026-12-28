@@ -1323,8 +1323,8 @@ pub struct TrackedAgain {
     /// project saved before this was kept — then the log's ids are not trusted
     /// ([`TrackedAgain::row_keyframe`]).
     pub row_frames: Vec<(u32, u64, u64)>,
-    /// The latest device time the run's rows cover; a row after it was continued live after the
-    /// run and already names a current frame.
+    /// The latest device time the run's rows cover. Kept for older readers; which rows were
+    /// continued live is decided by the session, not by this time ([`TrackedAgain::row_keyframe`]).
     pub covered_until_ms: u64,
 }
 
@@ -1337,16 +1337,18 @@ pub fn quality_mark(q: &scancraft_align::Quality) -> (Option<f32>, f32) {
 impl TrackedAgain {
     /// The keyframe id a live-log row names for the pass as it is now. The pass keeps the live
     /// log, but its frames are the new run's (their own id space, counting from 0 like the live
-    /// one's, so the ids collide without meaning the same frame): a row the run covered maps to
-    /// the frame the run stored for it (none: the run did not store that frame), a row after
-    /// `covered_until_ms` was continued live after the run and already names a current frame.
-    /// Without the map (a project saved before it was kept) the log's ids are not this pass's
-    /// and are not trusted: `None`.
+    /// one's, so the ids collide without meaning the same frame): a row of a session the run
+    /// covered maps to the frame the run stored for it (none: the run did not store that frame),
+    /// a row of a later session was continued live after the run and already names a current
+    /// frame. The SESSION decides, not the device clock: a continued session's clock can start
+    /// again at zero, and an old row past the run's last covered time names a live id that is not
+    /// this pass's any more. Without the map (a project saved before it was kept) the log's ids
+    /// are not this pass's and are not trusted: `None`.
     pub fn row_keyframe(&self, row: &scancraft_io::capture::TrackRow) -> Option<u64> {
         if self.row_frames.is_empty() && self.covered_until_ms == 0 {
             return None;
         }
-        if row.device_ms > self.covered_until_ms {
+        if row.segment >= self.sessions {
             return row.keyframe;
         }
         self.row_frames

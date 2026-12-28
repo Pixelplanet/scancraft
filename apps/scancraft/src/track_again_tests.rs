@@ -4344,3 +4344,32 @@ fn frame_link_after_a_check_rests_only_on_the_rows_whose_stored_frame_the_pass_h
         "too few stored rows for a safe link: {link:?}"
     );
 }
+
+/// The row-to-frame map decides by SESSION, not by the scanner's clock: a continued session's
+/// clock can start again at zero, and an old row past the run's coverage names a live id that is
+/// not the pass's any more. (Review finding: `row_keyframe` compared `device_ms` across sessions.)
+#[test]
+fn tracked_again_row_keyframe_decides_by_session_not_by_the_device_clock() {
+    let ta = again::TrackedAgain {
+        sessions: 1,
+        row_frames: vec![(0, 100, 0), (0, 5000, 1)],
+        covered_until_ms: 5000,
+        ..Default::default()
+    };
+    // A row of the covered session maps to the frame the run stored for it (not to the live id).
+    let covered = TrackRow { segment: 0, frame: 0, device_ms: 100, keyframe: Some(77), ..Default::default() };
+    assert_eq!(ta.row_keyframe(&covered), Some(0));
+    // A covered-session row the run did not store maps to nothing.
+    let not_stored = TrackRow { segment: 0, frame: 9, device_ms: 200, keyframe: Some(77), ..Default::default() };
+    assert_eq!(ta.row_keyframe(&not_stored), None);
+    // A continued session (its clock started again at zero) already names a current frame.
+    let continued = TrackRow { segment: 1, frame: 0, device_ms: 100, keyframe: Some(2), ..Default::default() };
+    assert_eq!(ta.row_keyframe(&continued), Some(2), "a continued session's row keeps its own keyframe id");
+    // An old live tail row past the run's coverage is not mapped to its stale live id.
+    let tail = TrackRow { segment: 0, frame: 99, device_ms: 6000, keyframe: Some(1), ..Default::default() };
+    assert_eq!(ta.row_keyframe(&tail), None, "an old tail row names no frame of this pass");
+    // A project saved before the map was kept trusts no id.
+    let old = again::TrackedAgain::default();
+    assert_eq!(old.row_keyframe(&covered), None);
+    assert_eq!(old.row_keyframe(&continued), None);
+}
