@@ -272,8 +272,8 @@ clears `plane_cut_started`, so the per-frame follow searches again on the curren
 the total comparison (accepted, theoretical); every `passes_changed` path is still covered by the
 helper's flag.
 
-Tests (app.rs, both seen failing on the old code with "the table is looked for again: Table
-found: …", i.e. no job started):
+Tests (app.rs; the first two seen failing on the old code with "the table is looked for again:
+Table found: …", i.e. no job started; the third without the freshness check):
 - `plane_cut_looks_for_the_table_again_when_a_shown_pass_loses_points` — the job runs again,
   Apply waits while it runs, and the count follows the new points afterwards.
 - `plane_cut_keeps_a_placed_plane_when_a_shown_pass_loses_points` — the must-keep: a plane the
