@@ -148,10 +148,14 @@ picture before it looks at the closed flag, so it still runs the handed-over pic
 exits, its answer dying with the runner — the same semantics the rendezvous channel had. Explicit
 drops (pause, reset, AI Object off, before the summary) are unchanged. Two tests pin it:
 `stopping_the_stream_lets_the_helper_run_the_handed_over_picture_and_exit` (the handed-over picture
-is run once after the drop; fails without the fix) and
-`a_click_handed_over_survives_its_runner_being_dropped` (two runners share one state; the first is
-dropped right after handing a click over; the click must still reach the AI and the second runner
-must get masks).
+is run once after the drop) and `a_click_handed_over_survives_its_runner_being_dropped` (two runners
+share one state; the first is dropped right after handing a click over; the click must still reach
+the AI and the second runner must get masks).
+
+Checked against the old code (Drop hunk reverted, rebuilt): the first test **fails** — "the
+handed-over picture never reached the AI". The second passes there too: in the tight test loop the
+helper wins the handover race before the drop, so it does not discriminate; its evidence is the
+app-level stall rate below and the traced root cause, not a red test.
 
 After the fix: 20 of 20 and 10 of 10 standalone runs of the two tests pass (before: about 3 of 4),
 the `only_object` module passes 32 of 32, and `live_ai_wait` passes 13 of 13.
