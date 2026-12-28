@@ -43,8 +43,20 @@ Busy setups tried on the base tree (all with `--skip discovery`):
 | attempt 1 | 8 threads + 4 loops | OOM-killed after 7 min; 5 FAILED in the first ~120 tests (names below) — memory thrash, not a fair busy run |
 | 2 x 3 threads + 4 loops | two suites concurrently | aborted for calibration; 0 failures in ~150 tests each; known-flaky tests passed |
 | group-1 | check_pass group (34 tests), 6 threads + 8 loops + targeted loop (load ~30) | 33 passed / 0 failed before abort; the known-flaky tests all passed |
-| targeted | 9 suspect tests, 1 thread, repeated rounds under 4-16 loops | 36 runs, 0 genuine failures (2 FAIL lines are the operator's own kills) |
-| busy-1..6 | 4 threads + 4 loops, sequential | (running) |
+| targeted | 9 suspect tests, 1 thread, repeated rounds under 4-16 loops | 54 runs (6 rounds x 9 tests), 0 genuine failures (2 FAIL lines are the operator's own kills) |
+| busy-1 | 4 threads + 4 loops, full suite | **1161 passed / 1 failed**, 2185 s (36.4 min); failure below |
+| busy-2.. | 4 threads + 4 loops, sequential | (running) |
+
+The one failure of busy-1:
+
+- `app::check_pass_fix_tests::round2_answer_keeps_no_copy_of_frames` — panicked at
+  `check_pass_fix_tests.rs:1547` with "the child measurement ran": the test spawns a child
+  process of the test binary (a counting-allocator measurement of the check run's memory) and
+  the child exited nonzero. The parent prints only the child's stdout, so the child's own
+  message is not in the log (a diagnosability gap, fixed with the causes). The child captures
+  ~760 frames whose points alone are 582 MiB per copy; next to a suite process holding 3-5 GiB
+  on this 8 GiB machine that is a memory-contention risk. `dmesg` shows no OOM kill during
+  busy-1, so the child panicked or aborted on its own; its message is being captured separately.
 
 The 5 failures of attempt 1 (OOM-thrash run, messages lost when the run was killed):
 `check_pass_fix_tests::honest_move_numbers_measure_the_frames_own_surface`,
@@ -62,8 +74,9 @@ Code analysis so far (confirmed by reading, reproduction on this sandbox pending
   scanner). The test harness paces the simulator (`MockPace`), but its lead ratchets up by one
   every 3 s without a new log row and never comes down; a busy computer then lets the simulator
   run two or more frames ahead and the worker drops frames, so captures differ from quiet runs.
-  Pacing on log rows can also stall on frames the live AI mask holds back (they write no row);
-  `FrameCounts::received` counts every drained frame and is the right signal.
+  The ratchet needs a >3 s gap between rows to fire, which is why plain CPU load on this sandbox
+  (frames stretch ~2x, still under 3 s) does not reproduce the Windows flakes, while memory
+  thrash (attempt 1) does.
 - Fixed waiting limits in the capture helpers (60/120/180 s pumps, 300 s job wait) bind on a
   slow machine.
 - Wall-clock limits inside the app (live-mask lag 800 ms) hold frames back on a starved worker.
