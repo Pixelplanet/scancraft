@@ -20,7 +20,7 @@ pub use parallel::{ParallelFrames, PreparedInput};
 
 use scancraft_core::{BackProjection, DepthMap, EdgeFilter, Point3D, PointCloud, SensorFrame, Transform};
 use scancraft_driver::{LightSource, ScanConfig, TrackingMode, TurntableMode};
-use scancraft_slam::{HintKind, PoseHint, Tracker, TrackingState, TrackingStatus};
+use scancraft_slam::{HintKind, JointVerdict, PoseHint, Tracker, TrackingState, TrackingStatus};
 pub use turntable::{RegionBase, TurntableConfig, TurntableFilter, TurntableRegion, TurntableState};
 
 fn sample_point_distances(cloud: &PointCloud) -> Vec<f32> {
@@ -468,6 +468,19 @@ pub trait PoseEstimator: Send {
     fn is_colour(&self) -> bool {
         false
     }
+    fn joint_enabled(&self, _turntable: bool) -> bool { false }
+
+    /// The frame's colour matches for the joint fit (stage S3): `Some` when the last estimate
+    /// handed over matches (with or without a pose). Default: none.
+    fn colour_constraints(&self) -> Option<scancraft_slam::ColourConstraints> {
+        None
+    }
+    /// Before [`observe`](Self::observe): whether the joint colour + geometry fit's evidence
+    /// decided this frame's pose (`None`: the joint fit was not armed).
+    fn set_joint_decided(&mut self, _decided: Option<bool>) {}
+    /// Before [`observe`](Self::observe): the surface of a frame the joint fit decided
+    /// ([`Tracker::decided_surface`]; empty otherwise).
+    fn set_decided_surface(&mut self, _surface: &[(glam::Vec3, glam::Vec3)]) {}
     /// Markers found in the frame last passed to `estimate`: centre in the rectified left image
     /// and depth (empty for estimators without markers).
     fn marker_hints(&self) -> Vec<scancraft_laser::MarkerHint> {
@@ -963,6 +976,7 @@ pub struct PassPipeline {
     /// ([`take_deferred_keyframes`](Self::take_deferred_keyframes)).
     deferred_keyframes: Vec<(u64, u64)>,
     distance_samples_mm: Option<Vec<f32>>,
+
 }
 
 struct AutoMotion {
@@ -1383,6 +1397,18 @@ impl PassPipeline {
         tracker.set_known_print(self.pose.as_ref().and_then(|p| p.known_print()));
         tracker.set_frame_context(frame.frame_index, frame.timestamp_ms, colour_pose);
         let was_locating = tracker.is_locating();
+        // Stage S3/S4: arm the joint colour+geometry fit for this frame. The scoping mirrors the
+        // S1 switches (review F4): the options act only on plain Color passes without a capture
+        // volume, so supported/cropped passes and every other mode stay bit-identical. Scope
+        // Turntable needs the turntable state (the plan's rule); scope All reaches handheld
+        // Color passes too.
+        let joint_now = colour_pose && !was_locating && object.is_none()
+            && self.depth.turntable_object_volume().is_none()
+            && self.pose.as_ref().is_some_and(|p| p.joint_enabled(self.turntable_state().is_some()));
+        tracker.set_joint_colour(joint_now);
+        if joint_now {
+            tracker.set_colour_constraints(self.pose.as_ref().and_then(|p| p.colour_constraints()));
+        }
         let status = if deferred_fixed {
             self.register_deferred(frame, geometry, hint.expect("a fixed hint"), tracker)
         } else if waits_for_map {
@@ -1442,6 +1468,8 @@ impl PassPipeline {
             if recovery_only || tracker.on_trial() {
                 p.observe_recovery(frame, &status);
             } else {
+                p.set_joint_decided(tracker.last_fit().verdict.filter(|_| joint_now).map(|v| v == JointVerdict::Decided));
+                p.set_decided_surface(if joint_now { tracker.decided_surface() } else { &[] });
                 p.observe(frame, &status);
             }
         }
@@ -1810,6 +1838,12 @@ pub struct ColourGeometryOptions {
     pub anchor_at_proposal: bool,
     /// S1: drop colour features on depth edges (silhouettes) from the 3D correspondences.
     pub edge_reject: bool,
+    /// S3/S4: the joint colour+geometry fit in steady tracking (the frame's colour matches
+    /// enter the ICP normal equations; acceptance is validated against colour).
+    pub joint: bool,
+    /// For comparisons: the joint fit takes every colour landmark's stored depth as given, without
+    /// the landmark depths of [`scancraft_slam::landmark_depth`]. Handheld passes always do.
+    pub given_depths: bool,
 }
 
 impl ColourGeometryOptions {
@@ -1818,15 +1852,18 @@ impl ColourGeometryOptions {
         Self::default()
     }
 
-    /// The stages built so far, on turntable Color passes (S1: anchor + edge reject). Later
-    /// stages extend this when they land.
+    /// The stages built so far, on turntable Color passes (S1: anchor + edge reject). The joint
+    /// fit (S3/S4) is deliberately NOT in here: capture version 1 maps to this set, and stage-1
+    /// recordings named version 1 must replay bit-identically - the joint set is reachable
+    /// through [`parse`](Self::parse) (`anchor,edge,joint`). Later stages extend this when they
+    /// land.
     pub fn recommended() -> Self {
-        Self { scope: ColourGeometryScope::Turntable, anchor_at_proposal: true, edge_reject: true }
+        Self { scope: ColourGeometryScope::Turntable, anchor_at_proposal: true, edge_reject: true, ..Self::off() }
     }
 
-    /// Parses a comma list: `anchor`, `edge`, `all-scope`, `off`. The scope is Turntable when any
-    /// option is on, unless `all-scope` is given. Tokens of stages not built yet (`guard`,
-    /// `joint`, `veto`, `cgate`, `db`) are refused: silently ignoring one would run a pass with
+    /// Parses a comma list: `anchor`, `edge`, `joint`, `given-depths`, `all-scope`, `off`. The scope is
+    /// Turntable when any option is on, unless `all-scope` is given. Tokens of stages not built
+    /// yet (`guard`, `cgate`, `db`) are refused: silently ignoring one would run a pass with
     /// less than its name says.
     pub fn parse(spec: &str) -> Result<Self, String> {
         let mut out = Self::off();
@@ -1841,6 +1878,12 @@ impl ColourGeometryOptions {
                     out.edge_reject = true;
                     any = true;
                 }
+                "joint" => {
+                    out.joint = true;
+                    any = true;
+                }
+                "given-depths" => out.given_depths = true,
+                "veto" => return Err("'veto' is gone: a pose the colour matches contradict is always refused with 'joint'".to_owned()),
                 "all-scope" => {
                     out.scope = ColourGeometryScope::All;
                     any = true;
@@ -1848,7 +1891,7 @@ impl ColourGeometryOptions {
                 "off" => return Ok(Self::off()),
                 other => {
                     return Err(format!(
-                        "unknown colour-geometry option '{other}' (built: anchor, edge, all-scope, off; not built yet: guard, joint, veto, cgate, db)"
+                        "unknown colour-geometry option '{other}' (built: anchor, edge, joint, all-scope, off; not built yet: guard, cgate, db)"
                     ))
                 }
             }
@@ -1977,6 +2020,7 @@ fn dots_range(config: &ScanConfig, min_mm: f32, max_mm: f32, wide: bool) -> (f32
 
 /// [`pipeline_for`] with explicit options.
 pub fn pipeline_with(config: &ScanConfig, min_mm: f32, max_mm: f32, options: &PipelineOptions) -> Result<PassPipeline, String> {
+    let cg = colour_geometry_for(config, options);
     let depth: Box<dyn DepthSource> = match config.light {
         LightSource::FullFieldHd => Box::new(OnDeviceDepth::new(min_mm, max_mm)),
         LightSource::CrossLines => {
@@ -2058,11 +2102,9 @@ pub fn pipeline_with(config: &ScanConfig, min_mm: f32, max_mm: f32, options: &Pi
         ))),
         TrackingMode::Color => {
             // The colour-geometry stages act here only (the Cross Lines + Color dots above always
-            // build their inner estimator with the legacy config). The two S1 switches map
-            // independently; both on is `ColorTrackerConfig::colour_geometry()`.
-            let cg = colour_geometry_for(config, options);
-            // The two S1 switches map independently through the config's own apply_* methods;
-            // both on is `ColorTrackerConfig::colour_geometry()`.
+            // build their inner estimator with the legacy config). The switches map independently
+            // through the config's own apply_* methods; both on is
+            // `ColorTrackerConfig::colour_geometry()`.
             let mut tracker_config = scancraft_color::ColorTrackerConfig::default();
             if cg.anchor_at_proposal {
                 tracker_config.apply_anchor();
@@ -2070,7 +2112,14 @@ pub fn pipeline_with(config: &ScanConfig, min_mm: f32, max_mm: f32, options: &Pi
             if cg.edge_reject {
                 tracker_config.apply_edge();
             }
+            if cg.joint {
+                tracker_config.apply_joint();
+                // Handheld the rule was never shown to help, and its first version went on at a wrong
+                // pose where the plain fit loses the pass (report section 8).
+                tracker_config.landmark_depths = !cg.given_depths && config.turntable_mode.is_turntable();
+            }
             let mut estimator = color::ColorPoseEstimator::with_config(min_mm, max_mm, tracker_config);
+            estimator.set_joint_export(cg.joint, cg.scope == ColourGeometryScope::All);
             estimator.colour_ahead = options.colour_ahead;
             Some(Box::new(estimator))
         }
@@ -2237,6 +2286,23 @@ mod tests {
         assert!(!is_colour_geometry_pass(&ScanConfig { tracking: TrackingMode::Feature, ..color_tt }), "a Feature pass records nothing new");
         assert!(!is_colour_geometry_pass(&ScanConfig { tracking: TrackingMode::Marker, ..color_tt }));
         assert!(!is_colour_geometry_pass(&ScanConfig { turntable_mode: TurntableMode::HandheldFreeform, ..color_tt }), "handheld Color is not a turntable pass");
+    }
+
+    /// The landmark depths go with the joint fit on the turntable. Handheld they stay off, also with
+    /// `all-scope`.
+    #[test]
+    fn landmark_depths_are_for_the_turntable() {
+        use scancraft_driver::{ScanConfig, TrackingMode, TurntableMode};
+        let on = |spec: &str, turntable_mode| {
+            let config = ScanConfig { tracking: TrackingMode::Color, turntable_mode, ..ScanConfig::default() };
+            let options = super::PipelineOptions { colour_geometry: super::ColourGeometryOptions::parse(spec).unwrap(), ..Default::default() };
+            let pipeline = super::pipeline_with(&config, 150.0, 450.0, &options).unwrap();
+            pipeline.pose.as_ref().unwrap().colour_tracker_config().unwrap().landmark_depths
+        };
+        assert!(on("anchor,edge,joint", TurntableMode::TurntableContinuous));
+        assert!(!on("anchor,edge,joint,given-depths", TurntableMode::TurntableContinuous));
+        assert!(!on("anchor,edge", TurntableMode::TurntableContinuous));
+        assert!(!on("anchor,edge,joint,all-scope", TurntableMode::HandheldFreeform));
     }
 
     #[test]

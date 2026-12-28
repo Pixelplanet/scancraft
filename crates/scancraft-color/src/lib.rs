@@ -13,6 +13,7 @@ pub mod colorize;
 pub mod features;
 pub mod image_ops;
 pub mod keyframe;
+mod landmarks;
 pub mod recorder;
 pub mod registration;
 pub mod synthetic;
