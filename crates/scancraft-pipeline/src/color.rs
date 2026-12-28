@@ -137,6 +137,11 @@ pub struct ColorPoseEstimator {
     /// Export the matches at all (the pipeline arms this when the joint stage is on).
     joint_export: bool,
     joint_all: bool,
+    pub(crate) shape_fallback: bool,
+    use_shape: bool,
+    print_established: bool,
+    previous_anchor: bool,
+    locating: bool,
     /// Whether the joint fit's evidence decided the pose of the frame about to be observed;
     /// `None` when the joint fit was not armed for it.
     joint_decided: Option<bool>,
@@ -172,6 +177,11 @@ impl ColorPoseEstimator {
             last_constraints: None,
             joint_export: false,
             joint_all: false,
+            shape_fallback: false,
+            use_shape: false,
+            print_established: false,
+            previous_anchor: false,
+            locating: false,
             joint_decided: None,
             surface: Vec::new(),
         }
@@ -183,11 +193,19 @@ impl ColorPoseEstimator {
         self.joint_export = on;
     }
 
+    fn anchor_quality(&self) -> bool {
+        self.last_record.is_some_and(|r| {
+            r.pose.is_some() && r.inliers as usize >= self.tracker.config.anchor_min_inliers
+                && r.rms_px <= self.tracker.config.anchor_max_rms_px
+        })
+    }
+
     /// The estimate with the picture-only part of the observation already found (`prepared`, by
     /// the frame pool while the frame waited for the live AI mask); `None` finds it here, exactly
     /// as without the pool. The tracker uses prepared features only when they were found with the
     /// detector settings the frame needs, so the pose is bit-for-bit the in-place one either way.
     fn estimate_with(&mut self, frame: &SensorFrame, geometry: &FrameGeometry, last_pose: &Transform, prepared: Option<FrameFeatures>) -> Option<PoseHint> {
+        self.use_shape = self.shape_fallback && !self.locating && self.volume.is_none() && !self.object_only;
         self.last_record = None;
         self.last_constraints = None;
         // Review finding F4: the colour-geometry switches act on NoSupport passes only. The
@@ -231,6 +249,21 @@ impl ColorPoseEstimator {
         // fit is not armed there either - review F4 scoping).
         if self.joint_export && self.volume.is_none() {
             self.last_constraints = self.tracker.last_constraints();
+        }
+        if self.use_shape {
+            // A colour reference at the map origin needs no relock. After
+            // tracking by shape, require an anchor-quality proposal
+            // confirmed by another supported estimate. A lone proposal can come from noise in a dark view.
+            let seed = s.features_with_depth >= self.tracker.config.min_inliers;
+            let evidence = if self.print_established {
+                self.last_constraints.is_some()
+            } else {
+                self.previous_anchor && pose.is_some()
+            };
+            self.use_shape = !seed || !(self.first_step || evidence);
+            if self.use_shape {
+                return None;
+            }
         }
         let pose = pose?;
         self.stats.estimates += 1;
@@ -324,8 +357,20 @@ impl PoseEstimator for ColorPoseEstimator {
         self.colour_ahead.then(|| Box::new(ColourPreparer { config: self.ahead_config.clone() }) as Box<dyn PosePreparer>)
     }
 
+    fn set_locating_for_colour(&mut self, locating: bool) { self.locating = locating; }
+
+    fn shape_only(&self) -> bool {
+        self.use_shape
+    }
+
     fn joint_enabled(&self, turntable: bool) -> bool {
-        self.joint_export && (turntable || self.joint_all) && !self.object_only
+        if self.use_shape || !self.joint_export || !(turntable || self.joint_all) || self.object_only {
+            return false;
+        }
+        // The first pose defines the map. A late camera must still be able to seed
+        // colour at a subsequent shape-tracked pose. Once seeded, missing RGB is
+        // a dropout and the usual proof of placement still applies.
+        self.first_step || !self.tracker.needs_colour_seed(self.last_record.is_some())
     }
 
     fn colour_constraints(&self) -> Option<ColourConstraints> {
@@ -358,6 +403,10 @@ impl PoseEstimator for ColorPoseEstimator {
 
     fn observe(&mut self, _frame: &SensorFrame, status: &TrackingStatus) {
         if matches!(status.state, TrackingState::Tracking | TrackingState::Slow) {
+            if self.shape_fallback {
+                self.print_established = self.joint_decided.is_some() && !self.use_shape;
+                self.previous_anchor = self.anchor_quality();
+            }
             match self.joint_decided {
                 Some(true) => self.tracker.accept_joint(&status.current_pose, &self.surface),
                 // Followed, but nothing measured pins the pose: it must not anchor colour either.
@@ -370,6 +419,7 @@ impl PoseEstimator for ColorPoseEstimator {
             // The first accepted step spends the first-step allowance (see the field).
             self.first_step = false;
         } else {
+            self.previous_anchor = false;
             self.tracker.reject();
         }
     }
@@ -379,6 +429,8 @@ impl PoseEstimator for ColorPoseEstimator {
     }
 
     fn restart(&mut self) {
+        self.previous_anchor = false;
+        self.print_established = false;
         self.tracker.reset();
         self.first_step = true;
         self.last_constraints = None;

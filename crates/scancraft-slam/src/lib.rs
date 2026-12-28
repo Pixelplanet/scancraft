@@ -2200,8 +2200,10 @@ impl Tracker {
         // re-locate a pass it could not place for a few frames, and what it finds needs the same
         // evidence (`joint_vouches`).
         let joint = self.joint_colour && self.colour_pose && !self.recovery_only;
+        let mut joint_misfit = None;
         if joint {
-            if let Some((r, c, label)) = self.joint_frame(&source, &target, depth) {
+            if let Some((r, c, label, misfit)) = self.joint_frame(&source, &target, depth) {
+                joint_misfit = Some(misfit);
                 self.unconfirmed = None;
                 accepted = Some((r, c, false, label));
             } else if self.lost_frames < JOINT_RELOCATE_AFTER {
@@ -2413,8 +2415,11 @@ impl Tracker {
             let (inliers, rmse, conflict) = best.map_or((0, f32::INFINITY, 0.0), |(r, c)| (r.inliers, r.rmse_mm, c));
             return self.reject_registration(inliers, rmse, conflict);
         };
-        if joint && !start.starts_with("joint") && !self.joint_vouches(&source, &target, depth, &result.pose) {
-            return self.reject_registration(result.inliers, result.rmse_mm, conflict);
+        if joint && !start.starts_with("joint") {
+            joint_misfit = self.joint_vouches(&source, &target, depth, &result.pose);
+            if joint_misfit.is_none() {
+                return self.reject_registration(result.inliers, result.rmse_mm, conflict);
+            }
         }
 
         // The fit seeded by a tentative pose can reproduce the same false minimum.
@@ -2486,6 +2491,9 @@ impl Tracker {
         if (relocalized || confirming || self.lost_frames != 0) && !turned_by_hand && self.turn_limit_refuses(&result.pose) {
             log::info!("recovery refused time={:?}: turns faster than the turntable", self.frame_time_ms);
             return self.reject_registration(result.inliers, result.rmse_mm, conflict);
+        }
+        if let Some(misfit) = joint_misfit {
+            self.commit_joint(result.pose, misfit);
         }
         // Diagnostics (S0): which start won, and how far the accepted pose sits from the
         // colour hint about the registration sample's centroid (the pivot), not the world
@@ -6857,6 +6865,25 @@ mod joint_s4_tests {
     }
 
     /// A strong colour pose whose matches no fitted pose explains: dropped, nothing fused.
+    #[test]
+    fn refused_joint_turn_does_not_change_the_motion_history() {
+        let scene = cylinder();
+        let mut tracker = tracker_with_model(&scene);
+        let cam = camera();
+        let turn = spin(3.0);
+        let obs = landmarks(&scene, &turn, &cam, 60, 0.0);
+        tracker.set_frame_context(1, 100, true);
+        tracker.set_colour_constraints(Some(constraints(&cam, obs, Some(turn), 60, 1.0)));
+        let target = tracker.registration_model.target();
+        let sensor = turn.inverse();
+        let source: Vec<_> = scene.iter().map(|&(p, n)| (sensor.transform_point3(p), sensor.rotation * n)).collect();
+        let fit = tracker.joint_frame(&source, &target, None).expect("supported joint fit");
+        assert_eq!(tracker.last_fit().verdict, Some(JointVerdict::Decided));
+        // A later registration gate refuses this otherwise supported fit.
+        tracker.reject_registration(fit.0.inliers, fit.0.rmse_mm, fit.1);
+        assert_eq!(tracker.joint.last.map(|(ms, _)| ms), Some(0));
+    }
+
     #[test]
     fn a_pose_the_colour_contradicts_is_dropped() {
         let scene = cylinder();

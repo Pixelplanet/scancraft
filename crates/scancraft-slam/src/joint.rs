@@ -170,7 +170,7 @@ impl JointColourConfig {
 #[derive(Debug, Clone, Default)]
 pub(crate) struct JointHistory {
     /// The last decided pose and its device time.
-    last: Option<(u64, Transform)>,
+    pub(super) last: Option<(u64, Transform)>,
     /// The motion between the last two decided poses and the time it took: a start for the next
     /// fit and the reference an undecided pose is checked against, never a pose by itself.
     step: Option<(Transform, u64)>,
@@ -246,7 +246,7 @@ impl Tracker {
         source: &[(Vec3, Vec3)],
         target: &PlaneTarget,
         depth: Option<(&DepthMap, PinholeIntrinsics)>,
-    ) -> Option<(AlignResult, f32, &'static str)> {
+    ) -> Option<(AlignResult, f32, &'static str, f64)> {
         let _span = scancraft_core::prof::span("cg.joint");
         self.joint.surface.clear();
         let cfg = self.config.joint_colour.clone();
@@ -341,14 +341,9 @@ impl Tracker {
         self.last_fit.joint = Some(best.fit.diag);
         self.last_fit.colour_disagreed = contradicted;
         let best_misfit = best.fit.misfit_mm2;
-        let accepted = (best.fit.geometry, best.conflict, best.label);
-        match verdict {
-            JointVerdict::Decided => {
-                self.joint.surface = moved_points(source, unmoved);
-                self.note_decided(pose, best_misfit, all.as_ref());
-            }
-            JointVerdict::Followed => self.joint.followed += 1,
-            JointVerdict::Dropped => {}
+        let accepted = (best.fit.geometry, best.conflict, best.label, best_misfit);
+        if verdict == JointVerdict::Decided {
+            self.joint.surface = moved_points(source, unmoved);
         }
         self.colour_constraints = all;
         (verdict != JointVerdict::Dropped).then_some(accepted)
@@ -376,7 +371,7 @@ impl Tracker {
         target: &PlaneTarget,
         depth: Option<(&DepthMap, PinholeIntrinsics)>,
         pose: &Transform,
-    ) -> bool {
+    ) -> Option<f64> {
         let cfg = self.config.joint_colour.clone();
         let all = self.colour_constraints.take();
         let unmoved = self.unmoved_points(source, depth);
@@ -390,10 +385,9 @@ impl Tracker {
         self.last_fit.verdict = Some(if ok { JointVerdict::Decided } else { JointVerdict::Dropped });
         if ok {
             self.joint.surface = moved_points(source, unmoved.as_deref());
-            self.note_decided(*pose, fit.misfit_mm2, all.as_ref());
         }
         self.colour_constraints = all;
-        ok
+        ok.then_some(fit.misfit_mm2)
     }
 
     /// [`Self::counted_rows`], with the colour pose that explains more of them as the proposal: the
@@ -591,9 +585,14 @@ impl Tracker {
         Some(Transform::from_rotation_translation(rotation, centre - rotation * pivot))
     }
 
-    fn note_decided(&mut self, pose: Transform, misfit_mm2: f64, all: Option<&ColourConstraints>) {
+    /// Only after registration, slide and turn checks have all accepted this pose.
+    pub(super) fn commit_joint(&mut self, pose: Transform, misfit_mm2: f64) {
+        if self.last_fit.verdict == Some(JointVerdict::Followed) {
+            self.joint.followed += 1;
+            return;
+        }
         let gate = self.config.joint_colour.support_gate_px as f32;
-        if let Some(c) = all {
+        if let Some(c) = self.colour_constraints.as_ref() {
             let background = c.obs.iter().filter(|o| o.is_still() && c.residual_px(&pose, o).is_none_or(|r| r.length() > gate)).count();
             remember(&mut self.joint.background, background);
             remember(&mut self.joint.support, c.support(&pose, gate).0);

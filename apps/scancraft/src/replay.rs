@@ -495,6 +495,8 @@ pub fn replay_pass(dir: &std::path::Path, id: u32, which: ReplayFrames) -> Resul
 /// Changes a measurement makes to what a replay would otherwise use (see [`replay_pass_tuned`]).
 #[derive(Default)]
 pub struct ReplayTuning<'a> {
+    #[cfg(test)]
+    pub force_no_support: bool,
     /// Applied to the tracker's settings before the first frame.
     pub tracker: Option<&'a dyn Fn(&mut scancraft_slam::TrackerConfig)>,
     /// Applied to each session's pipeline options before the pipeline is made.
@@ -929,6 +931,10 @@ pub(crate) fn replay_log(
             change(&mut config);
         }
         let mut pipeline = scancraft_pipeline::pipeline_with(&config, min_mm, max_mm, &options)?;
+        #[cfg(test)]
+        if tuning.force_no_support {
+            pipeline.force_turntable_no_support(None);
+        }
         #[cfg(test)]
         tracked_with.push((config.clone(), options.marker_line_pieces, options.hybrid_dots, options.hybrid_movement));
         // Optional serial-stage benchmark. Preparation still runs on this

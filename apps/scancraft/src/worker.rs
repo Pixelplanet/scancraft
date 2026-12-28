@@ -224,13 +224,14 @@ const MASK_STARVED_HOST_TIME: std::time::Duration = std::time::Duration::from_se
 /// The colour-geometry capture version new passes run and record (S6 of the colour-geometry
 /// plan, `docs/reports/2026-12-21-colour-geometry-s1.md`): 0 = off, 1 = S1 (colour keyframes
 /// anchored at the colour proposal, silhouette depth-edge rejection) on turntable Color passes, 2 =
-/// S1 with the joint fit of colour and shape (`docs/reports/2026-12-28-turntable-firm.md`).
+/// S1 with the joint fit of colour and shape (`docs/reports/2026-12-28-turntable-firm.md`), 3 = 2 with
+/// pictures without usable print placed by shape alone, as before the joint fit.
 /// New Color turntable passes apply it through `ColourGeometryOptions::for_capture_version` and
 /// record it in `capture.json` (`colour_geometry_version`); a replay maps the recorded version
 /// back, so passes recorded before this field existed replay bit-identically. Every other pass
-/// records nothing. 2 since 2026-12-28 by the owner's decision, for the next test build: checked on
+/// records nothing. 3 since 2026-12-28 by the owner's decision, for the next test build: checked on
 /// recordings (Hybrid HD), not yet on a live scan. Track Again uses it too.
-pub const COLOUR_GEOMETRY_VERSION_FOR_NEW_PASSES: u8 = 2;
+pub const COLOUR_GEOMETRY_VERSION_FOR_NEW_PASSES: u8 = 3;
 
 /// Grey preview of an 8-bit IR (or RGB) image, at most `max_w` wide.
 pub fn ir_preview(img: &RgbImage, max_w: usize) -> Option<ColorImage> {
@@ -735,6 +736,11 @@ pub async fn scan_worker_in(
             return WorkerEndReason::Failed;
         }
     };
+    // Exercise the uncropped joint solver in the simulator capture-version test.
+    #[cfg(test)]
+    if matches!(config.colour_geometry_version, Some(2 | 3)) && colour_geometry.joint {
+        pipeline.force_turntable_no_support(None);
+    }
     let updates = ui.clone();
     pipeline.cancel_auto_when(move || updates.is_closed());
     if let Some(slot) = &markers.slot {
