@@ -2683,6 +2683,36 @@ mod tests {
         assert_eq!(h.fused(), 0);
     }
 
+    /// A panic inside the model: the helper thread catches it and answers like an error today —
+    /// every frame is held, the card says why in plain words, and a new click tries again (the
+    /// engine slot recovers from the poisoned lock and loads the model anew). Old code: the panic
+    /// ended the helper thread silently, the phase stayed "Looking for the object…" and every
+    /// later click was refused.
+    #[test]
+    fn a_panic_in_the_model_holds_every_frame_says_why_and_a_new_click_tries_again() {
+        let backend = FakeBackend::new(OBJECT);
+        let mut h = Harness::new(backend.clone(), true);
+        click(&h);
+        // The click's own model call panics.
+        backend.script.lock().unwrap().panic_calls.push(0);
+        for _ in 0..3 {
+            let u = h.feed();
+            assert!(u.tracking.is_none() && u.new_points.is_empty(), "fused while the AI had stopped");
+        }
+        match h.live.hud().phase {
+            LivePhase::Unavailable(e) => assert!(e.contains("AI Object stopped"), "{e}"),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(h.fused(), 0);
+        // A new click tries again: the model works and frames are cut to the mask again.
+        backend.script.lock().unwrap().panic_calls.clear();
+        click(&h);
+        let u = h.feed();
+        assert!(u.tracking.is_some(), "the new click did not try again");
+        assert_eq!(h.live.hud().phase, LivePhase::Tracking);
+        assert!(h.fused() > 0, "nothing was fused after the AI worked again");
+    }
+
     #[test]
     fn a_stale_mask_and_a_depth_without_calibration_are_held_not_passed_on() {
         use crate::live_ai::{mask_depth_map, MAX_MASK_LAG_FRAMES};
@@ -2933,9 +2963,16 @@ mod tests {
     /// Preview with a click (or none), then a capture that records into `live_mask.bin`; the
     /// events the capture recorded, as read back from the saved file.
     fn preview_then_capture_events(click_in_preview: bool, reset_before_capture: bool) -> Vec<scancraft_io::live_mask::LiveMaskEvent> {
+        preview_then_capture_events_with(click_in_preview, reset_before_capture, false, 3)
+    }
+
+    /// As [`preview_then_capture_events`], with the model crashing on a follow-up call in the
+    /// preview (`panic_in_preview`) and `capture_frames` frames in the capture — enough for a
+    /// stale inherited lock to show in the record (it is written after 30 frames without a mask).
+    fn preview_then_capture_events_with(click_in_preview: bool, reset_before_capture: bool, panic_in_preview: bool, capture_frames: u64) -> Vec<scancraft_io::live_mask::LiveMaskEvent> {
         use crate::capture::{CaptureLog, SessionStart};
         let backend = FakeBackend::new(OBJECT);
-        let live = Arc::new(LiveAiState::with_backend(backend));
+        let live = Arc::new(LiveAiState::with_backend(backend.clone()));
         live.set_lockstep(true);
         live.set_enabled(true);
         let rt = tokio::runtime::Runtime::new().unwrap();
@@ -2962,6 +2999,15 @@ mod tests {
         if reset_before_capture {
             live.reset();
         }
+        if panic_in_preview {
+            // The model crashes on the follow-up call of the lock the click made: the panic
+            // forgets the lock (and, fixed, its prompts).
+            backend.script.lock().unwrap().panic_next_calls(8);
+            rt.block_on(async {
+                ptx.send(preview(3)).await.unwrap();
+                urx.recv().await.unwrap();
+            });
+        }
         drop(ptx);
         let capture = CaptureLog::shared();
         capture.lock().unwrap().begin(SessionStart {
@@ -2983,12 +3029,12 @@ mod tests {
         let (utx, mut urx) = mpsc::channel(16);
         rt.spawn(scan_worker(frx, utx, worker_config(), cfg.clone(), tracker, Arc::new(AtomicBool::new(false)), live, Some((capture.clone(), 0)), MarkerPlan::default()));
         rt.block_on(async {
-            for i in 1..=3 {
+            for i in 1..=capture_frames {
                 ftx.send(MockDevice::scan_frame(&cfg, &motion, i)).await.unwrap();
                 urx.recv().await.unwrap();
             }
         });
-        let dir = std::env::temp_dir().join(format!("scancraft-preview-lock-{}-{click_in_preview}-{reset_before_capture}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("scancraft-preview-lock-{}-{click_in_preview}-{reset_before_capture}-{panic_in_preview}-{capture_frames}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         crate::capture::write(&dir, 1, &mut capture.lock().unwrap()).unwrap();
         let events = scancraft_io::live_mask::read_live_masks(&dir.join(scancraft_io::project::live_mask_path(1))).unwrap();
@@ -3021,6 +3067,23 @@ mod tests {
             let events = preview_then_capture_events(click, reset);
             assert!(!events.iter().any(|e| matches!(e, LiveMaskEvent::Prompt { kind, .. } if *kind != scancraft_io::live_mask::PromptKind::Reset)), "click {click} reset {reset}: {events:?}");
         }
+    }
+
+    /// A crash in the model forgets the lock and its prompts (the second review's minor point):
+    /// the next capture must not inherit the forgotten click and record it as its own — the
+    /// post-scan tool seeds from these prompts. Old code (the panic arm reset the memo only): the
+    /// capture inherited the stale prompts and, after 30 frames without a mask, wrote them into
+    /// its record as they were made.
+    #[test]
+    fn a_capture_after_a_crash_inherits_no_prompt_of_the_forgotten_lock() {
+        use scancraft_io::live_mask::LiveMaskEvent;
+        let events = preview_then_capture_events_with(true, false, true, 40);
+        assert!(
+            !events.iter().any(|e| matches!(e, LiveMaskEvent::Prompt { kind, .. } if *kind != scancraft_io::live_mask::PromptKind::Reset)),
+            "the forgotten click was recorded: {events:?}"
+        );
+        // The crash did happen: no mask came from the forgotten lock either.
+        assert!(!events.iter().any(|e| matches!(e, LiveMaskEvent::Mask { .. })), "a mask came from the forgotten lock: {events:?}");
     }
 
     #[test]

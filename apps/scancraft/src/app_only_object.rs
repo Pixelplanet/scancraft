@@ -561,6 +561,13 @@ impl ScanCraftApp {
     /// Every frame: forgets an object whose last capture has ended meanwhile, and says what the
     /// last capture left out.
     pub(crate) fn step_only_object(&mut self) {
+        // The helper forgets the lock on its own when the model panics (`live_ai.rs`): whatever
+        // forgets the object takes the click mode back with it, or the large picture would keep
+        // turning every click and box into an exclusion that nothing is locked to exclude from
+        // (`run_job` drops them unheard, while the switch shows "Object").
+        if self.ai_object.scan.click_excludes && !self.live_ai.holds_lock() {
+            self.ai_object.scan.click_excludes = false;
+        }
         let over = self.ai_object.scan.forget_after.as_ref().is_some_and(|(workers, id)| workers.running(*id) == 0 || self.capture == Capture::Starting);
         if over {
             self.ai_object.scan.forget_after = None;

@@ -576,6 +576,85 @@ fn not_the_object_ends_with_the_object() {
     app.shutdown();
 }
 
+/// A panic in the model while "Not the Object" is on (the second review's finding): the crash
+/// forgets the lock, and whatever forgets the object takes the click mode back with it — the
+/// large picture must not keep turning every click and box into an exclusion that nothing is
+/// locked to exclude from. Old code: the mode stayed set, a box on the picture reached the AI as
+/// an exclusion and `run_job` dropped it unheard (`Reply::Idle`) while the switch showed
+/// "Object" — nothing happened, and nothing said why.
+#[test]
+fn a_panic_in_not_the_object_mode_takes_the_click_mode_back_and_the_picture_chooses_again() {
+    let (mut app, ai) = on_scan(None);
+    app.choose_only_object(true);
+    previewing(&mut app);
+    app.trigger_live_ai(CLICK);
+    pump(&mut app, LIMIT, "the object to be found", &|a| a.live_ai.hud().phase == LivePhase::Tracking && a.object_chosen());
+    // "Not the Object": a plain click or box means that now.
+    app.ai_object.scan.click_excludes = true;
+    // The model crashes on the next call (a follow-up of the lock).
+    ai.script.lock().unwrap().panic_next_calls(64);
+    pump(&mut app, LIMIT, "the crash to forget the lock", &|a| !a.object_chosen() && matches!(a.live_ai.hud().phase, LivePhase::Unavailable(_)));
+    // The next app frame: whatever forgets the object takes the click mode back with it.
+    app.poll_jobs();
+    assert!(!app.ai_object.scan.click_excludes, "the crash left the click mode set: the picture would keep excluding");
+    // The model works again; a box drawn on the large picture chooses the object anew.
+    ai.script.lock().unwrap().panic_calls.clear();
+    let ctx = window();
+    let prompts = ai.script.lock().unwrap().prompts.len();
+    let t0 = std::time::Instant::now();
+    loop {
+        app.poll_updates(&ctx);
+        let text = view(&mut app, &ctx, 1440.0, 900.0);
+        if app.color_texture.is_some() && ctx.memory(|m| m.area_rect(egui::Id::new("object_picture"))).is_some() {
+            break;
+        }
+        assert!(t0.elapsed() < LIMIT, "the picture never came back: {text}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let pic = picture(&ctx);
+    let (from, to) = (pic.center() - pic.size() * 0.15, pic.center() + pic.size() * 0.15);
+    view_frame(&mut app, &ctx, 1440.0, 900.0, vec![egui::Event::PointerMoved(from), press(from, egui::PointerButton::Primary, true)]);
+    view_frame(&mut app, &ctx, 1440.0, 900.0, vec![egui::Event::PointerMoved(from + (to - from) * 0.5)]);
+    view_frame(&mut app, &ctx, 1440.0, 900.0, vec![egui::Event::PointerMoved(to)]);
+    view_frame(&mut app, &ctx, 1440.0, 900.0, vec![press(to, egui::PointerButton::Primary, false)]);
+    pump(&mut app, LIMIT, "the boxed object to be found", &|a| a.object_chosen() && a.live_ai.hud().phase == LivePhase::Tracking);
+    assert!(ai.script.lock().unwrap().prompts.len() > prompts, "the box never reached the AI: it was turned into an exclusion and dropped");
+    app.shutdown();
+}
+
+/// The large picture asks for the object whenever none is chosen, in the same frame that forgot
+/// the last one (the second review's finding): the gesture follows what the switch shows
+/// ("Object"), not a click mode left set. Old code (`ui_ai_choose` passed the mode through
+/// ungated): with the mode set and no lock, a click became an exclusion that `run_job` dropped
+/// unheard — the picture ignored every click and box. No app frame runs between setting the
+/// state and the click here, so only the picture's own gate can turn the click into a choice.
+#[test]
+fn the_picture_chooses_the_object_while_none_is_chosen_whatever_the_click_mode_says() {
+    let (mut app, ai) = on_scan(None);
+    app.choose_only_object(true);
+    previewing(&mut app);
+    // The state a crash leaves behind until the next app frame: the click mode still set, no lock.
+    app.ai_object.scan.click_excludes = true;
+    assert!(!app.object_chosen());
+    let ctx = window();
+    let t0 = std::time::Instant::now();
+    loop {
+        app.poll_updates(&ctx);
+        let text = view(&mut app, &ctx, 1440.0, 900.0);
+        if app.color_texture.is_some() && text.contains("Drag a box round the object, or click it") {
+            break;
+        }
+        assert!(t0.elapsed() < LIMIT, "the picture never came up: {text}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let mid = picture(&ctx).center();
+    view_frame(&mut app, &ctx, 1440.0, 900.0, vec![egui::Event::PointerMoved(mid), press(mid, egui::PointerButton::Primary, true)]);
+    view_frame(&mut app, &ctx, 1440.0, 900.0, vec![press(mid, egui::PointerButton::Primary, false)]);
+    pump(&mut app, LIMIT, "the clicked object", &|a| a.object_chosen() && a.live_ai.hud().phase == LivePhase::Tracking);
+    assert_eq!(ai.script.lock().unwrap().prompts.len(), 1, "the click did not reach the AI as a choice");
+    app.shutdown();
+}
+
 #[test]
 fn the_card_has_the_ribbons_icon() {
     let mut app = scanner();
@@ -779,6 +858,33 @@ fn a_warm_up_that_panicked_is_said_until_a_new_one_runs() {
     assert_eq!(app.object_state(), ObjectState::GettingReady);
     assert_eq!(app.object_phase_message(&LivePhase::NeedsClick).as_deref(), Some("Getting the AI ready…"));
     assert!(card_text(&mut app).contains("Getting the AI ready"));
+    app.capture = Capture::Idle;
+    app.shutdown();
+}
+
+/// Fault 1 of `docs/reports/2026-12-28-ai-panics.md`: after the panicking warm-up the worker's
+/// helper loads the model itself (`with_live_segmenter_meta`); from then on the card, the dock
+/// and the picture must not show the old failure although the AI works.
+#[test]
+fn a_load_by_the_worker_after_a_panicking_warm_up_clears_the_said_failure() {
+    let mut app = scanner();
+    app.show_inset = true;
+    asks_for_the_object(&mut app);
+    // Chosen, and the worker waits for the AI's first answer.
+    app.previewing = false;
+    app.capture = Capture::Running;
+    app.live_ai.act(CLICK);
+    app.live_ai.publish_for_test(LivePhase::NeedsClick);
+    let why = "AI Object could not be started: the model crashed".to_string();
+    app.ai_engine.set_warm_up_state_for_tests(false, Some(why.clone()));
+    assert_eq!(app.object_state(), ObjectState::Held(why.clone()), "the panicking warm-up is said");
+    // The worker's helper loads the model itself: the note is gone, and the card says what it
+    // said before the warm-up ever panicked.
+    app.ai_engine.load_live_slot_ok_for_tests();
+    assert_eq!(app.ai_engine.live_warm_up_failure(), None, "the note survived the helper's load");
+    assert_eq!(app.object_state(), ObjectState::Finding, "the stale failure is still shown");
+    assert_eq!(app.object_phase_message(&LivePhase::NeedsClick).as_deref(), Some("Looking for the object…"));
+    assert!(!dock_text(&mut app).contains("could not be started"), "dock still shows the old failure");
     app.capture = Capture::Idle;
     app.shutdown();
 }
