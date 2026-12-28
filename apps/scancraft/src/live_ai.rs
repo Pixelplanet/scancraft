@@ -526,6 +526,12 @@ impl LiveAiState {
         self.lockstep.store(on, Ordering::SeqCst);
     }
 
+    /// Tests: how many prompts of the current lock are kept for a later stream to inherit.
+    #[cfg(test)]
+    pub fn lock_prompts_len(&self) -> usize {
+        lock(&self.lock_prompts).len()
+    }
+
     fn set_hud(&self, f: impl FnOnce(&mut LiveHud)) {
         f(&mut lock(&self.hud));
     }
@@ -1065,6 +1071,11 @@ impl LiveAiRunner {
                         // internal error, an exclusion would start a new lock from the old anchor
                         // point, and the card would keep treating the object as chosen.
                         *lock(&helper_state.memo) = Memo::default();
+                        // The prompts describe the lock the memo reset just forgot (`reset()`
+                        // clears them for the same reason): a later stream would inherit them
+                        // (`step`) and write them into its record (`resolve_inherited_lock`), and
+                        // the post-scan tool would seed from a click whose object is forgotten.
+                        lock(&helper_state.lock_prompts).clear();
                         Reply::Failed(format!("AI Object stopped: {why}"))
                     }
                 };
@@ -2358,6 +2369,12 @@ pub mod fake {
             let n = self.calls;
             self.calls += 1;
             self.panic_calls.contains(&n)
+        }
+
+        /// Scripts the next `n` model calls to panic — a crash while following. The tests clear
+        /// `panic_calls` again to let the next click work.
+        pub fn panic_next_calls(&mut self, n: usize) {
+            self.panic_calls.extend(self.calls..self.calls + n);
         }
     }
 

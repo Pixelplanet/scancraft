@@ -154,7 +154,10 @@ pub fn object_picture(app: &mut ScanCraftApp, ctx: &egui::Context, room: Rect) -
             Some((id, _)) => {
                 ui.painter().image(id, slot, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), egui::Color32::WHITE);
                 let resp = ui.interact(slot, ui.id().with("picture"), Sense::click_and_drag()).on_hover_cursor(egui::CursorIcon::Crosshair);
-                let exclude = app.ai_object.scan.click_excludes;
+                // Only while an object is chosen: whatever forgets it takes the mode back
+                // (`step_only_object`), and until that next app frame a click must choose anew,
+                // as the switch shows.
+                let exclude = app.ai_object.scan.click_excludes && app.object_chosen();
                 crate::ui_viewport::live_mask_gestures(app, ui, &resp, slot, exclude);
                 drawn = Some(slot);
             }

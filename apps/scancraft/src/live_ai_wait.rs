@@ -786,6 +786,10 @@ fn a_panic_while_following_forgets_the_lock_and_keeps_the_reason() {
     assert!(why.contains("AI Object stopped"), "not plain words: {why}");
     // The model reloaded with an empty memory: the lock is gone with it.
     assert!(!state.holds_lock(), "the card still treats the object as chosen");
+    // The prompts that made the forgotten lock are gone with it: a later stream must not
+    // inherit them and record a click whose object the AI has forgotten (the second review's
+    // minor point). Old code (the panic arm reset the memo only): they stayed.
+    assert_eq!(state.lock_prompts_len(), 0, "the forgotten lock's prompts stayed for a later stream to inherit");
     // Plain pictures do not reach the model and do not replace the reason with an internal error.
     let calls = *lock(&backend.calls);
     for i in 3..=4u64 {
