@@ -3054,7 +3054,9 @@ impl ScanCraftApp {
     /// process id another program has taken since) is taken over, and the status says so. A bundle is unpacked
     /// into a working folder (under the working-folder root) and the tab works there.
     pub fn open_project(&mut self, path: PathBuf) {
-        if !self.can_edit() {
+        // A waiting result does not hold the tabs: the project gets a tab of its own and the
+        // result stays with its tab. A job, a capture, a dialog or a question still does.
+        if self.tabs_held().is_some() {
             return;
         }
         let Some(target) = OpenTarget::of(&path) else {
@@ -3184,7 +3186,7 @@ impl ScanCraftApp {
             return;
         }
         let Some(p) = self.lock_prompt.take() else { return };
-        if !self.can_edit() {
+        if self.tabs_held().is_some() {
             return;
         }
         match LockFile::take_over_from(&LockFile::path_for(p.target.path()), &p.owner) {
@@ -3199,7 +3201,7 @@ impl ScanCraftApp {
     /// a new place and brings the raw recordings and the fields of later versions along.
     pub fn open_read_only(&mut self) {
         let Some(p) = self.lock_prompt.take() else { return };
-        if !self.can_edit() {
+        if self.tabs_held().is_some() {
             return;
         }
         match p.target {
@@ -3275,7 +3277,7 @@ impl ScanCraftApp {
     /// which nothing writes into and which Save puts in a new place; the folder itself stays
     /// (listed again at the next start, where it can be discarded once saved elsewhere).
     pub fn recover_project(&mut self, dir: PathBuf) {
-        if !self.can_edit() {
+        if self.tabs_held().is_some() {
             return;
         }
         self.spawn_job("Recovering unsaved work", move || {
@@ -3350,7 +3352,10 @@ impl ScanCraftApp {
         // A project opened (or asked to open) while Save All waits ends the quit: the user did
         // something else. It says nothing and the tabs stay as they are.
         self.end_save_all();
-        if self.can_edit() && self.tabs_held().is_none() && self.pending_open.is_empty() {
+        // The condition the Open button is enabled under: nothing holds the tabs, and no import
+        // waits ahead of this open (files held back for this tab would land in the newly opened
+        // one). A waiting result does not hold the tabs: the project gets a tab of its own.
+        if self.tabs_held().is_none() && self.pending_imports.is_empty() && self.pending_open.is_empty() {
             match request {
                 OpenRequest::Path(p) => self.open_project(p),
                 OpenRequest::Recover(d) => self.recover_project(d),
@@ -3360,7 +3365,14 @@ impl ScanCraftApp {
                 OpenRequest::Path(p) | OpenRequest::Recover(p) => p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(),
             };
             self.pending_open.push_back(request);
-            self.say(Tone::Normal, format!("{name} opens when the running operation has finished"));
+            // Name what the open waits for: the operation or question holding the tabs, or the
+            // imports queued ahead of it — which wait for a decision themselves when one waits.
+            let why = self
+                .tabs_held()
+                .map(str::to_owned)
+                .or_else(|| (!self.pending_imports.is_empty()).then(|| self.result_first().unwrap_or("Wait for the imports to finish").to_string()))
+                .unwrap_or_else(|| "Wait for the open ahead of it".to_string());
+            self.say(Tone::Normal, format!("{name} opens later: {why}"));
         }
     }
 

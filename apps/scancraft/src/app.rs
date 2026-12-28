@@ -5938,7 +5938,9 @@ impl ScanCraftApp {
             let _ = ai.drain_decoded();
         }
         self.next_import();
-        if self.tabs_held().is_none() {
+        // An open waits for the imports queued ahead of it: files held back for this tab would
+        // land in the newly opened one.
+        if self.tabs_held().is_none() && self.pending_imports.is_empty() {
             match self.pending_open.pop_front() {
                 Some(crate::storage::OpenRequest::Path(p)) => self.open_project(p),
                 Some(crate::storage::OpenRequest::Recover(d)) => self.recover_project(d),

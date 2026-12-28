@@ -55,7 +55,7 @@ pub fn app_bar(app: &mut ScanCraftApp, root: &mut egui::Ui) {
         }
         x += 32.0;
         let open = Rect::from_center_size(pos2(x, r.center().y), vec2(32.0, 32.0));
-        let open_resp = kit::app_bar_button(ui, open, "open", app.edit_blocked().unwrap_or("Open Project… (.scancraft project or .scancraftz bundle; right-click: Open Project Folder…)"), app.can_edit());
+        let open_resp = kit::app_bar_button(ui, open, "open", app.tabs_blocked().unwrap_or("Open Project… (.scancraft project or .scancraftz bundle; right-click: Open Project Folder…)"), app.tabs_blocked().is_none());
         if open_resp.clicked() {
             app.pick(&ui.ctx().clone(), PickPurpose::OpenProject);
         }

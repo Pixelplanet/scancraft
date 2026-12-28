@@ -12,8 +12,8 @@ Checklist (a line is ticked only when done, tested, committed and pushed):
 - [x] B2 (F7): `restore` closes Point Pairs and the Check Pass card on undo/redo/history jump — commit `aef06606`
 - [x] B3 (F11): `passes_changed` closes the tools that hold copies of a changed pass's points — commit `d716789e`
 - [x] B4 (F13): connection pill / workspace card close the tool properly; undo with an empty
-  history does not stop the AI run — commit ` pending`
-- [ ] B5 (F5): a project to open is not lost while a result waits
+  history does not stop the AI run — commit `fc0fd6a4`
+- [x] B5 (F5): a project to open is not lost while a result waits — commit ` pending`
 - [ ] B6 (F12): imports held back by a waiting result say so
 - [ ] B7 (N2): Add Passes refuses while the source tab's capture is still finishing
 - [ ] B8 (N3): Align and Scale are blocked while a result waits
@@ -122,3 +122,35 @@ undo with an empty history stops the run: Stopping AI Object…
 
 The must-keep `cancel_closing_and_changing_the_tool_or_the_stage_and_undo_stop_the_run` stays
 green with the fix.
+
+## B5 (F5) — a project to open is not lost while a result waits
+
+Fault: `request_open` queued the request because `can_edit()` is false while a result waits; on
+the next frame `poll_jobs` took it from the queue because `tabs_held()` is none, and
+`open_project` returned silently because `can_edit()` is still false. The request was gone. The
+same held for recovery.
+
+Fix: the four open functions (`open_project`, `recover_project`, `take_over_and_open`,
+`open_read_only`) test `tabs_held().is_some()` instead of `can_edit()` — a waiting result does
+not hold the tabs, because that tab counts as used and the project gets a tab of its own
+(`install_project` → `add_empty_tab`, which also only asks `tabs_held()`). `take_over_and_open`
+and `open_read_only` keep taking `lock_prompt` before the test. `request_open` opens at once
+under `tabs_held().is_none() && pending_imports.is_empty() && pending_open.is_empty()` (the
+imports condition keeps files held back for this tab out of the newly opened one), and so does
+the queue in `poll_jobs`; the Open button is enabled under the same condition (`tabs_blocked()`,
+like the New button beside it). A queued open's status names what it waits for: the
+`tabs_held()` text, or — when imports wait ahead of it — `result_first()`'s text (the decision),
+else the imports text, else the open ahead of it.
+
+Test: `a_project_picked_while_a_result_waits_opens_in_its_own_tab` (app.rs tests). Fails on the
+old code:
+
+```
+the project opened in its own tab: left: 1, right: 2
+```
+
+Must-keeps re-run green: `a_project_picked_while_busy_opens_once_the_app_is_free` (nothing opens
+while a job runs) and the lock question in both answers
+(`a_bundle_open_on_another_pc_opens_read_only_or_taken_over`,
+`a_scancraft_of_another_user_on_this_pc_keeps_its_lock_and_asks_without_take_over`,
+`a_lock_whose_process_id_a_service_has_taken_is_taken_over_without_a_question`).
