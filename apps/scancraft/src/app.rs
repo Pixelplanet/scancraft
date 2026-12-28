@@ -5816,6 +5816,13 @@ impl ScanCraftApp {
     pub fn queue_imports(&mut self, paths: Vec<std::path::PathBuf>) {
         self.pending_imports.extend(paths);
         self.next_import();
+        // Held back by a waiting decision: say when the files come in, not nothing at all.
+        if !self.pending_imports.is_empty() {
+            if let Some(why) = self.result_first() {
+                let n = self.pending_imports.len();
+                self.say(Tone::Normal, format!("{} file{} come{} in after the decision · {why}", n, if n == 1 { "" } else { "s" }, if n == 1 { "s" } else { "" }));
+            }
+        }
     }
 
     /// Opens a native file / folder dialog; its answer is handled by `poll_picker`.

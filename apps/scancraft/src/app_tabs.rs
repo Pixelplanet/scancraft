@@ -241,7 +241,18 @@ impl ScanCraftApp {
 
     /// Why tabs cannot be switched, opened or closed now (by the user).
     pub fn tabs_blocked(&self) -> Option<&'static str> {
-        self.tabs_held().or_else(|| (!self.pending_imports.is_empty() || !self.pending_open.is_empty()).then_some("Wait for the imports to finish"))
+        self.tabs_held().or_else(|| {
+            if self.pending_imports.is_empty() && self.pending_open.is_empty() {
+                return None;
+            }
+            // Imports held back by a waiting decision name the decision, not the queue.
+            if !self.pending_imports.is_empty() {
+                if let Some(why) = self.result_first() {
+                    return Some(why);
+                }
+            }
+            Some("Wait for the imports to finish")
+        })
     }
 
     /// Why the app itself cannot switch or add a tab now. Queued opens and imports do not hold

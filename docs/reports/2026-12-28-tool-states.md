@@ -13,8 +13,8 @@ Checklist (a line is ticked only when done, tested, committed and pushed):
 - [x] B3 (F11): `passes_changed` closes the tools that hold copies of a changed pass's points — commit `d716789e`
 - [x] B4 (F13): connection pill / workspace card close the tool properly; undo with an empty
   history does not stop the AI run — commit `fc0fd6a4`
-- [x] B5 (F5): a project to open is not lost while a result waits — commit ` pending`
-- [ ] B6 (F12): imports held back by a waiting result say so
+- [x] B5 (F5): a project to open is not lost while a result waits — commit `b1d5e782`
+- [x] B6 (F12): imports held back by a waiting result say so — commit ` pending`
 - [ ] B7 (N2): Add Passes refuses while the source tab's capture is still finishing
 - [ ] B8 (N3): Align and Scale are blocked while a result waits
 - [ ] Final checks: full app suite, `cargo check --target x86_64-pc-windows-gnu -p scancraft --tests`,
@@ -154,3 +154,28 @@ while a job runs) and the lock question in both answers
 (`a_bundle_open_on_another_pc_opens_read_only_or_taken_over`,
 `a_scancraft_of_another_user_on_this_pc_keeps_its_lock_and_asks_without_take_over`,
 `a_lock_whose_process_id_a_service_has_taken_is_taken_over_without_a_question`).
+
+## B6 (F12) — imports held back by a waiting result say so
+
+Fault: files dropped on the window while a result waits were queued and not imported, and
+nothing said why; switching tabs then said "Wait for the imports to finish" although nothing
+was being imported.
+
+Fix: `import_blocked` also returns `result_first()` (after the busy and capture tests), so the
+queued files wait for the decision and then come into the same tab; `tabs_blocked` returns
+`result_first()` instead of the imports text when imports are held back by a waiting result;
+`queue_imports` says "N file(s) come in after the decision · <result_first text>" when the files
+stay queued behind a decision. Accepted side effect (the brief prescribes the `import_blocked`
+change): `import_scan`, `add_project` and `add_tab_passes` refuse while a result waits too.
+
+Test: `imports_held_back_by_a_waiting_result_name_the_decision` (app.rs tests). Fails on the old
+code:
+
+```
+nothing is imported while the result waits: Importing part.ply…
+```
+
+Must-keeps re-run green: `a_project_picked_while_a_result_waits_opens_in_its_own_tab`,
+`a_project_picked_while_busy_opens_once_the_app_is_free`,
+`passes_of_another_open_tab_can_be_added_without_changing_it`; the B6 test itself pins that the
+queued file is imported into the same tab after Reject.

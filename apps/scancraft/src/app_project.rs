@@ -3774,6 +3774,10 @@ impl ScanCraftApp {
         if self.capture != super::Capture::Idle {
             return Some("Stop the capture first");
         }
+        // A waiting result decides first: the files come in after the decision, into this tab.
+        if let Some(why) = self.result_first() {
+            return Some(why);
+        }
         None
     }
 
