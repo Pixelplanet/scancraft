@@ -1097,6 +1097,7 @@ fn tool_body(app: &mut ScanCraftApp, ui: &mut egui::Ui, tool: Tool) {
             proposal_rows(app, ui, tool);
             kit::note_with_tip(ui, "Drag the dots on the box faces; red points are outside and are deleted.", "The box starts at the bounds of the shown points (project frame). Crop decides the object: Merge, Align and Make Solid then take the pass as it is.");
         }
+        Tool::SelectPoints => select_form(app, ui, tool),
         Tool::Reconstruct => {
             let shown = format!("{source} · {input} points");
             kit::row(ui, "Input", |ui| kit::value_field(ui, &shown, true)).on_hover_text(&shown);
@@ -1665,8 +1666,82 @@ fn isolate_form(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
 }
 
 /// The Plane Cut card: where the plane starts, how it is moved and turned, what it deletes.
-fn plane_cut_form(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
-    use crate::plane_cut::{OFFSET_LIMIT_MM, TILT_LIMIT_DEG};
+/// The Select Points card: how to mark, what goes, the mark buttons and the shared preview count.
+fn select_form(app: &mut ScanCraftApp, ui: &mut egui::Ui, tool: Tool) {
+    let t = Tokens::get();
+    let shown = format!("{} · {} points", app.clean_targets_label(), thousands(app.clean_len()));
+    kit::row(ui, "Input", |ui| kit::value_field(ui, &shown, true));
+    if let Some(why) = app.select_waiting_reason() {
+        kit::status_line(ui, why, t.form_dim);
+    }
+    if let Some(error) = app.select.as_ref().and_then(|s| s.error.clone()) {
+        kit::status_line(ui, &error, t.warning);
+    }
+    // How to mark.
+    let mut mode = app.select.as_ref().map_or(0, |s| crate::app_select::MarkMode::ALL.iter().position(|m| *m == s.mode).unwrap_or(0));
+    let mode_names: Vec<&str> = crate::app_select::MarkMode::ALL.iter().map(|m| m.name()).collect();
+    if kit::segmented(ui, &mut mode, &mode_names, &[], &[]) {
+        if let Some(s) = app.select.as_mut() {
+            s.mode = crate::app_select::MarkMode::ALL[mode.min(3)];
+        }
+    }
+    let mode_now = app.select.as_ref().map(|s| s.mode);
+    if mode_now == Some(crate::app_select::MarkMode::Brush) {
+        let mut brush = app.select.as_ref().map_or(20.0, |s| s.brush_px);
+        if kit::slider_row(ui, "Size", &mut brush, 4.0..=100.0, 0, "px").changed() {
+            if let Some(s) = app.select.as_mut() {
+                s.brush_px = brush;
+            }
+        }
+    }
+    let mut front_only = app.select.as_ref().map_or(true, |s| s.front_only);
+    if kit::checkbox(ui, "Front only", &mut front_only)
+        .on_hover_text("On: a stroke marks a point only when nothing shown lies clearly in front of it in the picture, so the back side does not shine through. Off (Through): hidden points are marked too. Piece always marks the whole connected piece.")
+        .changed()
+    {
+        if let Some(s) = app.select.as_mut() {
+            s.front_only = front_only;
+        }
+    }
+    // What goes.
+    let goes = app.select.as_ref().map(|s| s.goes);
+    let mut goes_index = if goes == Some(crate::removal::Goes::EverythingElse) { 1 } else { 0 };
+    if kit::segmented(ui, &mut goes_index, &["The marked points", "Everything else"], &[], &[]) {
+        if let Some(s) = app.select.as_mut() {
+            s.goes = if goes_index == 1 { crate::removal::Goes::EverythingElse } else { crate::removal::Goes::Marked };
+        }
+    }
+    let marked = app.select.as_ref().map_or(0, |s| s.marked());
+    kit::row(ui, "Marked", |ui| kit::value_field(ui, &format!("{} points", thousands(marked)), true));
+    // The mark buttons.
+    ui.horizontal(|ui| {
+        if kit::button(ui, "Grow", kit::Button::Normal, marked > 0).clicked() {
+            app.select_grow();
+        }
+        if kit::button(ui, "Shrink", kit::Button::Normal, marked > 0).clicked() {
+            app.select_shrink();
+        }
+        if kit::button(ui, "Invert", kit::Button::Normal, true).clicked() {
+            app.select_invert();
+        }
+        if kit::button(ui, "Clear", kit::Button::Normal, marked > 0).clicked() {
+            app.select_clear();
+        }
+    });
+    let strokes = app.select.as_ref().map_or(0, |s| s.strokes.len());
+    if kit::button(ui, "Undo last stroke", kit::Button::Normal, strokes > 0).on_hover_text("Ctrl+Z takes back the last stroke while this tool is open; after that Undo works as before.").clicked() {
+        app.select_undo_stroke();
+    }
+    proposal_rows(app, ui, tool);
+    kit::note(ui, "Drag marks · Shift+drag erases · Ctrl+drag turns the view · right drag pans · wheel zooms.");
+    kit::note_with_tip(
+        ui,
+        "Red points are deleted. Leaving the tool drops the marks; they also go when the shown passes change.",
+        "Only Everything else sets the passes' object (object set by you); deleting a few specks leaves the automatic isolation on. Piece marks the connected piece under the click, points linked within 1.5 mm, without the table.",
+    );
+}
+
+fn plane_cut_form(app: &mut ScanCraftApp, ui: &mut egui::Ui) {    use crate::plane_cut::{OFFSET_LIMIT_MM, TILT_LIMIT_DEG};
     let t = Tokens::get();
     let scope = app.plane_targets();
     let scope_points: usize = scope.iter().map(|t| app.target_cloud(*t).map_or(0, |c| c.len())).sum();

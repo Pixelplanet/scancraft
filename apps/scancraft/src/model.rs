@@ -59,6 +59,8 @@ pub enum Tool {
     Strays,
     Downsample,
     Crop,
+    /// Mark points by hand (brush, lasso, rectangle, connected piece) and delete them.
+    SelectPoints,
     /// Keep the object: click a cluster to keep it, shift-click one to leave it out.
     IsolateObject,
     /// Segment the object with SAM 2.1 video segmentation on colour keyframes.
@@ -113,6 +115,7 @@ impl Tool {
             Tool::Strays => "Remove Strays",
             Tool::Downsample => "Downsample",
             Tool::Crop => "Crop Box",
+            Tool::SelectPoints => "Select Points",
             Tool::IsolateObject => "Isolate Object",
             Tool::AiSegment => crate::ai_object::NAME,
             Tool::Reconstruct => "Reconstruct Surface",
@@ -134,6 +137,7 @@ impl Tool {
             Tool::Strays => "section",
             Tool::Downsample => "snap",
             Tool::Crop => "box",
+            Tool::SelectPoints => "select_parts",
             Tool::IsolateObject => "body",
             Tool::AiSegment => crate::ai_object::ICON,
             Tool::Reconstruct => "mesh_body",
@@ -156,7 +160,7 @@ impl Tool {
         match self {
             Tool::ConnectIp | Tool::SaveProject => Stage::Connect,
             Tool::PointPairs(_) | Tool::Flip(_) | Tool::MoveTurn(_) | Tool::TwoSides(_) | Tool::Datums | Tool::Scale(_) => Stage::Align,
-            Tool::PlaneCut | Tool::Outliers | Tool::Strays | Tool::Downsample | Tool::Crop | Tool::IsolateObject | Tool::AiSegment => Stage::Clean,
+            Tool::PlaneCut | Tool::Outliers | Tool::Strays | Tool::Downsample | Tool::Crop | Tool::SelectPoints | Tool::IsolateObject | Tool::AiSegment => Stage::Clean,
             Tool::Reconstruct | Tool::Smooth | Tool::Decimate | Tool::FillHoles | Tool::MakeSolid => Stage::Mesh,
             Tool::Export(_) => Stage::Export,
         }

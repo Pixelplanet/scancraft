@@ -11,7 +11,7 @@ use scancraft_driver::LightSource;
 use crate::app::{Capture, ScanCraftApp, Tone};
 use crate::isolation;
 use crate::model::{CleanTarget, JobResult, Node, Stage, Tool};
-use crate::removal::{self, Input, Proposal, Source, Spec};
+use crate::removal::{self, Goes, Input, Proposal, Source, Spec};
 
 /// Light sources that draw laser lines (their passes can carry strays behind the surface).
 pub fn draws_laser_lines(light: LightSource) -> bool {
@@ -33,6 +33,7 @@ impl ScanCraftApp {
             Tool::Strays => Some(Spec::Strays),
             Tool::Crop => Some(Spec::Crop { min: s.crop_min, max: s.crop_max }),
             Tool::Downsample => Some(Spec::Downsample { voxel_mm: s.voxel_mm }),
+            Tool::SelectPoints => self.select.as_ref().map(|s| s.spec()),
             _ => None,
         }
     }
@@ -198,11 +199,23 @@ impl ScanCraftApp {
     /// counted: Apply then computes it itself).
     pub fn proposal_apply_blocked(&self, tool: Tool) -> Option<&'static str> {
         let spec = self.tool_spec(tool)?;
+        // Select Points: no marks means nothing to delete (or, with Everything else, nothing to
+        // keep) — said whether or not the preview is counted yet.
+        if let Spec::Select { marks } = &spec {
+            let any = marks.entries.iter().any(|(_, bits)| bits.iter().any(|b| *b != 0));
+            if !any {
+                return Some(match marks.goes {
+                    Goes::Marked => "No points marked",
+                    Goes::EverythingElse => "Nothing marked to keep: mark the points that stay",
+                });
+            }
+        }
         let p = self.current_proposal(&spec)?;
         (!p.parts.iter().any(|part| part.changes())).then_some(match spec {
             Spec::Downsample { .. } => "Nothing to merge at this voxel size",
             Spec::Crop { .. } => "Nothing is outside the box",
             Spec::Strays => "No strays found",
+            Spec::Select { .. } => "No points marked",
             _ => "Nothing to delete at these settings",
         })
     }
@@ -210,7 +223,8 @@ impl ScanCraftApp {
     /// Apply for a proposal tool: puts in place exactly what the preview shows (computing it in
     /// the job when it is not in yet), as one undo step.
     pub(crate) fn apply_proposal(&mut self, spec: Spec) {
-        self.apply_proposal_inner(spec, None, spec.decides_object());
+        let decides_object = spec.decides_object();
+        self.apply_proposal_inner(spec, None, decides_object);
     }
 
     /// [`apply_proposal`] for one target (`only`) and whether the result decides the object.

@@ -950,6 +950,8 @@ pub struct ScanCraftApp {
     pub solid_picking: Option<crate::model::SolidPicking>,
     /// The Plane Cut tool's plane while its card is open (`None` while the table is searched).
     pub plane_cut: Option<crate::plane_cut::PlaneCutState>,
+    /// The Select Points tool's marks and view cache while its card is open.
+    pub select: Option<crate::app_select::SelectState>,
     /// The shown targets the last "Finding the table" job was started for.
     pub plane_cut_started: Option<Vec<CleanTarget>>,
     /// What the last restore showed for want of anything shown (the merged model, or these
@@ -1392,6 +1394,7 @@ impl ScanCraftApp {
             solid_keep: Vec::new(),
             solid_picking: None,
             plane_cut: None,
+            select: None,
             plane_cut_started: None,
             revealed_by_undo: (false, Vec::new()),
             proposal: None,
@@ -4077,13 +4080,14 @@ impl ScanCraftApp {
         self.datum_picking = None;
         self.scale_picking = None;
         self.plane_cut = None;
+        self.select = None;
         self.solid_picking = None;
         self.solid_offsets = None;
         // The kept-open places belong to the restored state (an orientation step moves them
         // with the frame).
         self.solid_keep = s.solid_keep;
         self.project.unread.outputs = s.unread_outputs;
-        if matches!(self.tool, Some(Tool::IsolateObject | Tool::AiSegment | Tool::Datums | Tool::Scale(_) | Tool::PlaneCut)) {
+        if matches!(self.tool, Some(Tool::IsolateObject | Tool::AiSegment | Tool::Datums | Tool::Scale(_) | Tool::PlaneCut | Tool::SelectPoints)) {
             self.tool = None;
         }
         let merged_visible = self.merged.as_ref().is_none_or(|m| m.layer.visible);
@@ -4575,11 +4579,11 @@ impl ScanCraftApp {
             }
             _ if self.capture != Capture::Idle => Some("Stop the capture first"),
             // Their last frames would be missing from the result, unseen.
-            Tool::Strays | Tool::PlaneCut | Tool::Outliers | Tool::Downsample | Tool::Crop | Tool::IsolateObject | Tool::AiSegment if self.passes.iter().any(|p| p.layer.visible && self.unfinished(p.id)) => {
+            Tool::Strays | Tool::PlaneCut | Tool::Outliers | Tool::Downsample | Tool::Crop | Tool::SelectPoints | Tool::IsolateObject | Tool::AiSegment if self.passes.iter().any(|p| p.layer.visible && self.unfinished(p.id)) => {
                 Some(history_ops::STILL_FINISHING)
             }
             Tool::Strays => self.strays_blocked(),
-            Tool::PlaneCut | Tool::Outliers | Tool::Downsample | Tool::Crop => {
+            Tool::PlaneCut | Tool::Outliers | Tool::Downsample | Tool::Crop | Tool::SelectPoints => {
                 if !self.has_geometry() {
                     Some("No points to work on: scan or import first")
                 } else if self.clean_len() == 0 {
@@ -4670,6 +4674,9 @@ impl ScanCraftApp {
         if tool == Tool::PlaneCut && !self.start_plane_cut() {
             return;
         }
+        if tool == Tool::SelectPoints {
+            self.start_select();
+        }
         if tool == Tool::AiSegment && !self.start_ai_picking() {
             return;
         }
@@ -4695,6 +4702,10 @@ impl ScanCraftApp {
         }
         if tool != Tool::PlaneCut && !tool.is_file() {
             self.plane_cut = None;
+        }
+        if tool != Tool::SelectPoints && !tool.is_file() {
+            // Leaving the tool drops the marks without touching a point.
+            self.select = None;
         }
         if !matches!(tool, Tool::Scale(_)) && !tool.is_file() {
             self.scale_picking = None;
@@ -4741,6 +4752,7 @@ impl ScanCraftApp {
         self.datum_picking = None;
         self.scale_picking = None;
         self.plane_cut = None;
+        self.select = None;
     }
 
     pub fn set_export_format(&mut self, format: ExportFormat) {
@@ -5630,6 +5642,9 @@ impl ScanCraftApp {
                 if let Some(spec) = self.tool_spec(tool) {
                     self.apply_proposal(spec);
                 }
+            }
+            Tool::SelectPoints => {
+                self.apply_select();
             }
             Tool::Reconstruct => {
                 let input = self.working_cloud();

@@ -16,6 +16,7 @@ mod ai_object;
 mod ai_pack;
 mod ai_segment;
 mod alignment;
+mod app_select;
 #[cfg(test)]
 mod build_info;
 #[cfg(test)]
@@ -54,6 +55,9 @@ mod scan_modes;
 mod scene_basis;
 mod scanner_buttons;
 mod scanner_wifi;
+mod select;
+#[cfg(test)]
+mod select_tests;
 mod session_close;
 mod single_instance;
 mod storage;
@@ -529,7 +533,7 @@ impl ScanCraft {
             )
         });
         if undo {
-            app.undo();
+            app.undo_or_stroke();
         }
         if redo {
             app.redo();

@@ -32,6 +32,12 @@
 //!   (moves one face as its handle does), `resetcleaning` (the shown passes), `strays` (Remove
 //!   Strays on the shown passes, in one step), `keepwhole:<pass id>` (Keep Whole Pass of an
 //!   automatic isolation that is not sure);
+//!   Select Points (`tool:select` first; the marking steps wait until the view cache is ready):
+//!   `selmode:<brush|lasso|rectangle|piece>`, `selbrush:<px>`, `selfront:<on|off>`,
+//!   `selgoes:<marked|else>`, `seldrag:<x>,<y>,<dx>,<dy>[:shift]` (a brush drag; with the
+//!   rectangle mode, the rectangle), `sellaso:<x>,<y>,<r>[:shift]` (a circular lasso),
+//!   `selclick:<x>,<y>[:shift]` (a dab, or the piece under the cursor), `selgrow`, `selshrink`,
+//!   `selinvert`, `selclear`, `selundo` (the last stroke), `selapply` (also `toolapply`);
 //!   `shotdistance:<path>` waits for live distance samples and saves a screenshot of the Scan stage;
 //!   `cameraview:<ir|depth|color>` switches the Camera View tab;
 //!   `candidates[:<on|off>]` shows / hides the grey marker candidate circles in the Camera View
@@ -216,7 +222,15 @@ impl Script {
         let mut list: Vec<String> = Vec::new();
         for part in steps.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
             match list.last_mut() {
-                Some(last) if (last.starts_with("drag:") || last.starts_with("livebox:") || last.starts_with("aibox:")) && last.matches(',').count() < 3 => {
+                Some(last) if (last.starts_with("drag:") || last.starts_with("livebox:") || last.starts_with("aibox:") || last.starts_with("seldrag:")) && last.matches(',').count() < 3 => {
+                    last.push(',');
+                    last.push_str(&part);
+                }
+                Some(last) if last.starts_with("sellaso:") && last.matches(',').count() < 2 => {
+                    last.push(',');
+                    last.push_str(&part);
+                }
+                Some(last) if last.starts_with("selclick:") && last.matches(',').count() < 1 => {
                     last.push(',');
                     last.push_str(&part);
                 }
@@ -383,6 +397,7 @@ impl Script {
                     "outliers" => Some(Tool::Outliers),
                     "strays" => Some(Tool::Strays),
                     "crop" => Some(Tool::Crop),
+                    "select" => Some(Tool::SelectPoints),
                     "downsample" => Some(Tool::Downsample),
                     "isolate" => Some(Tool::IsolateObject),
                     "reconstruct" => Some(Tool::Reconstruct),
@@ -1047,6 +1062,73 @@ impl Script {
                     app.keep_whole_pass(id);
                 }
             }
+            // Select Points: marking and applying (the steps wait until the view cache is ready).
+            "selmode" => {
+                if let Some(s) = app.select.as_mut() {
+                    s.mode = match arg {
+                        "lasso" => crate::app_select::MarkMode::Lasso,
+                        "rectangle" => crate::app_select::MarkMode::Rectangle,
+                        "piece" => crate::app_select::MarkMode::Piece,
+                        _ => crate::app_select::MarkMode::Brush,
+                    };
+                }
+            }
+            "selbrush" => {
+                if let Ok(px) = arg.parse::<f32>() {
+                    if let Some(s) = app.select.as_mut() {
+                        s.brush_px = px.clamp(4.0, 100.0);
+                    }
+                }
+            }
+            "selfront" => {
+                if let Some(s) = app.select.as_mut() {
+                    s.front_only = arg != "off";
+                }
+            }
+            "selgoes" => {
+                if let Some(s) = app.select.as_mut() {
+                    s.goes = if arg == "else" { crate::removal::Goes::EverythingElse } else { crate::removal::Goes::Marked };
+                }
+            }
+            "seldrag" => {
+                let (arg, erase) = arg.strip_suffix(":shift").map_or((arg, false), |a| (a, true));
+                let v: Vec<f32> = arg.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+                if let [x, y, dx, dy] = v[..] {
+                    app.select_begin_drag([x, y], erase);
+                    for i in 1..=12 {
+                        let t = i as f32 / 12.0;
+                        app.select_drag_to([x + dx * t, y + dy * t]);
+                    }
+                    app.select_end_drag();
+                }
+            }
+            "sellaso" => {
+                let (arg, erase) = arg.strip_suffix(":shift").map_or((arg, false), |a| (a, true));
+                let v: Vec<f32> = arg.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+                if let [x, y, r] = v[..] {
+                    app.select_begin_drag([x + r, y], erase);
+                    for i in 1..=16 {
+                        let a = i as f32 / 16.0 * std::f32::consts::TAU;
+                        app.select_drag_to([x + r * a.cos(), y + r * a.sin()]);
+                    }
+                    app.select_end_drag();
+                }
+            }
+            "selclick" => {
+                let (arg, erase) = arg.strip_suffix(":shift").map_or((arg, false), |a| (a, true));
+                let v: Vec<f32> = arg.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+                if let [x, y] = v[..] {
+                    app.select_click([x, y], erase);
+                }
+            }
+            "selgrow" => app.select_grow(),
+            "selshrink" => app.select_shrink(),
+            "selinvert" => app.select_invert(),
+            "selclear" => app.select_clear(),
+            "selundo" => {
+                app.select_undo_stroke();
+            }
+            "selapply" => app.apply_select(),
             "tab" => {
                 if let Ok(i) = arg.parse() {
                     app.switch_tab(i);
@@ -1148,6 +1230,12 @@ fn step_gate_holds(app: &mut ScanCraftApp, input_pending: bool, capturing: bool,
                 || (app.check_pass_run().is_some() && matches!(next, "checkcancel" | "wait" | "shot"))))
         || app.proposal_pending()
         || app.device_op_pending()
+        // Select Points: a stroke job holds every step (a screenshot shows its result); the
+        // marking steps wait until the view cache is ready for the current camera.
+        || (app.tool == Some(crate::model::Tool::SelectPoints) && app.select.as_ref().is_some_and(|s| s.stroke_job.is_some()))
+        || (app.tool == Some(crate::model::Tool::SelectPoints)
+            && matches!(next, "seldrag" | "sellaso" | "selclick" | "selgrow" | "selshrink" | "selundo")
+            && !app.select_ready())
         || (next == "shotdistance" && (!(app.previewing || capturing) || !app.distance_histogram.as_ref().is_some_and(|h| h.has_samples())))
         || (capturing && !matches!(next, "wait" | "shot" | "shotdistance" | "stop" | "drag" | "liveai" | "onlyobject" | "objectpicture" | "liveclick" | "liveexclude" | "livebox" | "livereset" | "scansetup" | "closesetup" | "setupscroll" | "hover" | "cameraview" | "candidates" | "tracking" | "turntable" | "peek" | "second" | "settings" | "settingsclose" | "setting" | "settingreset"))
 }
