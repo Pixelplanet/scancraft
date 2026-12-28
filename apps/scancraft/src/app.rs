@@ -4082,11 +4082,14 @@ impl ScanCraftApp {
         self.plane_cut = None;
         self.solid_picking = None;
         self.solid_offsets = None;
+        // A check answer made on the old frames goes with them (no run or waiting result can
+        // exist here: the jump needs can_edit).
+        self.check_pass = None;
         // The kept-open places belong to the restored state (an orientation step moves them
         // with the frame).
         self.solid_keep = s.solid_keep;
         self.project.unread.outputs = s.unread_outputs;
-        if matches!(self.tool, Some(Tool::IsolateObject | Tool::AiSegment | Tool::Datums | Tool::Scale(_) | Tool::PlaneCut)) {
+        if matches!(self.tool, Some(Tool::IsolateObject | Tool::AiSegment | Tool::Datums | Tool::Scale(_) | Tool::PlaneCut | Tool::PointPairs(_))) {
             self.tool = None;
         }
         let merged_visible = self.merged.as_ref().is_none_or(|m| m.layer.visible);

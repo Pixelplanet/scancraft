@@ -8,8 +8,8 @@ Builder A works on the capture functions, the event arms and the Rebuilt/Resynce
 
 Checklist (a line is ticked only when done, tested, committed and pushed):
 
-- [x] B1 (F6 a): `open_tool` drops an idle Check Pass card so the new tool's card is not hidden — commit ` pending`
-- [ ] B2 (F7): `restore` closes Point Pairs and the Check Pass card on undo/redo/history jump
+- [x] B1 (F6 a): `open_tool` drops an idle Check Pass card so the new tool's card is not hidden — commit `77387ae7`
+- [x] B2 (F7): `restore` closes Point Pairs and the Check Pass card on undo/redo/history jump — commit ` pending`
 - [ ] B3 (F11): `passes_changed` closes the tools that hold copies of a changed pass's points
 - [ ] B4 (F13): connection pill / workspace card close the tool properly; undo with an empty
   history does not stop the AI run
@@ -46,3 +46,22 @@ an idle check card must not hide the tool opened next: Check the pass's frames a
 
 The same test also pins that a waiting result and a running check stay, and that Save keeps
 the card.
+
+## B2 (F7) — `restore` closes Point Pairs and the Check Pass card
+
+Fault: undo, redo and a history jump restore passes, but Point Pairs kept its tool open (its
+picks were already dropped) and a Check Pass card kept the answer it gave for the old frames.
+
+Fix: in `restore`, add `Tool::PointPairs(_)` to the tools closed there and set
+`check_pass = None` with the other drops. No run or waiting result can exist at that point
+(the jump needs `can_edit`). Make Solid stays open and its places move with the project frame
+(`kept_open_places_move_with_the_project_frame_and_come_back_on_undo`, re-run green); the
+Track Again card's options are untouched.
+
+Tests: `undo_closes_point_pairs_with_its_picks` (app.rs tests) and
+`undo_closes_the_check_card_with_its_answer` (check_pass_tests.rs). Fail on the old code:
+
+```
+undo closes the Point Pairs tool: Undid Rename Pass
+undo closes the check card and its answer: Undid Rename Pass
+```
