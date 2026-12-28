@@ -1904,13 +1904,15 @@ impl ColourGeometryOptions {
 
     /// The options a capture record's `colour_geometry_version` stands for (S6 of the plan):
     /// 0 — or a record without the field — is off; 1 is S1 on turntable Color passes
-    /// (`recommended()`). An unknown version is an error, not off: replaying a pass with
+    /// (`recommended()`). Version 2 adds joint registration with landmark depths and weight 8.
+    /// An unknown version is an error, not off: replaying a pass with
     /// different rules than it ran with would silently give different poses.
     pub fn for_capture_version(version: u8) -> Result<Self, String> {
         match version {
             0 => Ok(Self::off()),
             1 => Ok(Self::recommended()),
-            v => Err(format!("unknown colour_geometry_version {v} (this build knows 0 and 1)")),
+            2 => Self::parse("anchor,edge,joint"),
+            v => Err(format!("unknown colour_geometry_version {v} (this build knows 0, 1 and 2)")),
         }
     }
 }
@@ -2270,6 +2272,10 @@ mod tests {
         assert_eq!(v1, ColourGeometryOptions::recommended());
         assert_eq!(v1.scope, ColourGeometryScope::Turntable);
         assert!(v1.anchor_at_proposal && v1.edge_reject);
+        assert!(!v1.joint);
+        let v2 = ColourGeometryOptions::for_capture_version(2).unwrap();
+        assert_eq!(v2, ColourGeometryOptions { joint: true, ..v1 });
+        assert_eq!(scancraft_slam::TrackerConfig::default().joint_colour.fit_weight, 8.0);
         assert!(ColourGeometryOptions::for_capture_version(7).is_err(), "an unknown version must not replay as off");
     }
 
