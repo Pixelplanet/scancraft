@@ -180,6 +180,8 @@ impl ScanCraftApp {
         swap(&mut self.scale_picking, &mut tab.scale_picking);
         swap(&mut self.object_picking, &mut tab.object_picking);
         swap(&mut self.plane_cut, &mut tab.plane_cut);
+        // Pass ids repeat between tabs: the other tab's search says nothing about this one's plane.
+        self.plane_cut_started = None;
         swap(&mut self.ai_picking, &mut tab.ai_picking);
         swap(&mut self.highlight, &mut tab.highlight);
         swap(&mut self.selection, &mut tab.selection);

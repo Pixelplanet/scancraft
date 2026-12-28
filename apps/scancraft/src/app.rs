@@ -5988,11 +5988,17 @@ impl ScanCraftApp {
     pub fn queue_imports(&mut self, paths: Vec<std::path::PathBuf>) {
         self.pending_imports.extend(paths);
         self.next_import();
-        // Held back by a waiting decision: say when the files come in, not nothing at all.
+        // Held back by a waiting decision: say when the files come in, not nothing at all. An
+        // operation that runs holds them first (a project that opens then gets them).
         if !self.pending_imports.is_empty() {
             if let Some(why) = self.result_first() {
                 let n = self.pending_imports.len();
-                self.say(Tone::Normal, format!("{} file{} come{} in after the decision · {why}", n, if n == 1 { "" } else { "s" }, if n == 1 { "s" } else { "" }));
+                let (files, s) = if n == 1 { ("file", "s") } else { ("files", "") };
+                let text = match self.busy.is_some() {
+                    true => format!("{n} {files} wait{s} for the running operation"),
+                    false => format!("{n} {files} come{s} in after the decision · {why}"),
+                };
+                self.say(Tone::Normal, text);
             }
         }
     }
@@ -11545,7 +11551,13 @@ pub(crate) mod tests {
         let dir = temp_dir("import-held-by-result");
         let (mut app, _id) = app_with_waiting_track_again(&dir);
         let file = write_scan(&dir);
+        // While an operation runs (a project that opens gets the file then) the decision is not what
+        // it waits for.
+        app.busy = Some("Opening the project".into());
         app.queue_imports(vec![file]);
+        assert!(app.status.contains("for the running operation") && !app.status.contains("decision"), "{}", app.status);
+        app.busy = None;
+        app.queue_imports(Vec::new());
         // Nothing is imported while the decision waits, and the status says when it comes in.
         assert!(app.busy.is_none() && app.passes.len() == 1, "nothing is imported while the result waits: {}", app.status);
         assert!(
@@ -14993,6 +15005,55 @@ pub(crate) mod tests {
         assert!(app.status.starts_with("Table found"), "{}", app.status);
         let (removed, total, _) = app.plane_counts().unwrap();
         assert!(removed > total / 2, "there the cut does delete most of the object: {removed} of {total}");
+    }
+
+    /// Find Table put the plane on a face the safety net refuses. After a discarded frame the table
+    /// is looked for again, and the plane stays on the face the user asked for: it went back to the
+    /// grid.
+    #[test]
+    fn find_tables_plane_on_a_refused_face_stays_when_a_frame_is_discarded() {
+        let mut app = app();
+        add_fixed_pass(&mut app, 1, tapered_table_less_object(), Transform::default());
+        app.settings.plane_isolate = false;
+        open_plane_cut(&mut app);
+        assert!(app.plane_cut.as_ref().unwrap().face_refused);
+        app.plane_find_table();
+        finish_job(&mut app);
+        let kept: Vec<Point3D> = app.passes[0].layer.cloud.points.iter().enumerate().filter(|(i, _)| i % 50 != 0).map(|(_, p)| *p).collect();
+        app.passes[0].layer = CloudLayer::new(PointCloud::from_points(kept.clone()), app.generation());
+        app.passes_changed(&[1], "Discarded frame 3");
+        app.poll_jobs();
+        assert!(app.busy.is_some(), "the table is looked for again: {}", app.status);
+        finish_job(&mut app);
+        let s = app.plane_cut.as_ref().unwrap();
+        assert_eq!((s.source, s.total), (crate::plane_cut::PlaneSource::Table, kept.len()), "{}", app.status);
+        assert!((-s.plane().1 - 60.0).abs() < 0.5, "on the face at z = 60: {:.1}", -s.plane().1);
+    }
+
+    /// Two tabs with Plane Cut open. In the first the points changed while its pass was hidden, so
+    /// the table must be looked for again once it is shown. The second tab's search was taken for
+    /// that one (pass ids repeat between tabs), and Apply waited for good.
+    #[test]
+    fn plane_cut_looks_for_the_table_again_although_another_tab_has_done_so() {
+        let mut app = app();
+        add_fixed_pass(&mut app, 1, plate_with_clutter(4.0), Transform::default());
+        app.settings.plane_isolate = false;
+        open_plane_cut(&mut app);
+        let kept: Vec<Point3D> = app.passes[0].layer.cloud.points.iter().filter(|p| p.position[2] < 2.5).cloned().collect();
+        app.passes[0].layer = CloudLayer::new(PointCloud::from_points(kept.clone()), app.generation());
+        app.passes[0].layer.visible = false;
+        app.passes_changed(&[1], "Discarded frame 3");
+        app.poll_jobs();
+        assert!(app.busy.is_none(), "nothing is shown: {}", app.status);
+        app.new_tab();
+        add_fixed_pass(&mut app, 1, plate_with_clutter(4.0), Transform::default());
+        open_plane_cut(&mut app);
+        app.switch_tab(0);
+        app.passes[0].layer.visible = true;
+        app.poll_jobs();
+        finish_job(&mut app);
+        assert_eq!(app.plane_apply_blocked(), None, "{}", app.status);
+        assert_eq!(app.plane_counts().unwrap().1, kept.len());
     }
 
     /// The safety net does not refuse a table that holds most of the scan: the margin deletes

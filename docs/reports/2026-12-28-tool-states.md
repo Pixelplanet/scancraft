@@ -377,3 +377,16 @@ flaky-under-load Check Pass colour-picture tests passed), scancraft-io 147 passe
 passed, exit 0. Windows cross-check: `cargo check --target x86_64-pc-windows-gnu -p scancraft
 --tests` exit 0. No scanner, no GPU, no Windows window here; the effect on real tracking speed
 is not measured (the reviewer's simulator measurement stands: up to 69 → 2 searches per run).
+
+## After the join (branch `agent/next-1229`)
+
+Joined with the version that has the start / stop fixes of captures, then read once more, the second-review fix included.
+Three low findings, each with a test seen failing first:
+
+- **Find Table's plane went back to the grid after a discarded frame**, when the safety net refuses that face on its own.
+  The search now remembers that the user asked for the face (`trust_face`).
+- **Apply could wait on "Finding the table…" for good**: `plane_cut_started` was shared by all tabs, and pass ids repeat
+  between them. A tab switch clears it.
+- **A file dropped while a project opens beside a waiting result** was promised "after the decision" and then went into the
+  project that opened. The status now says that it waits for the running operation. The files still go to the tab that is
+  shown when it ends: there is one queue for the whole app.

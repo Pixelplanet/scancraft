@@ -132,6 +132,8 @@ pub struct PlaneStart {
     /// the scan's own body below the plane ([`cut_deletes_its_body`]): the plane starts at the
     /// grid instead.
     pub face_refused: bool,
+    /// Find Table asked for the face, so the safety net was skipped.
+    pub trust_face: bool,
     pub fit_rms_mm: Option<f32>,
     /// The shown points (project frame), at most [`SAMPLE_POINTS`].
     pub sample: Arc<Vec<Vec3>>,
@@ -151,6 +153,8 @@ pub struct PlaneCutState {
     pub source: PlaneSource,
     /// See [`PlaneStart::face_refused`].
     pub face_refused: bool,
+    /// See [`PlaneStart::trust_face`].
+    pub trust_face: bool,
     pub fit_rms_mm: Option<f32>,
     /// Along the kept-side normal; + deletes more.
     pub offset_mm: f32,
@@ -187,6 +191,7 @@ impl PlaneCutState {
             base: start.base,
             source: start.source,
             face_refused: start.face_refused,
+            trust_face: start.trust_face,
             fit_rms_mm: start.fit_rms_mm,
             offset_mm: 0.0,
             tilt_x_deg: 0.0,
@@ -461,6 +466,7 @@ pub fn start(targets: Vec<(CleanTarget, Arc<PointCloud>)>, grid_z: f32, pickable
         base: Basis::new(origin, plane.normal),
         source,
         face_refused,
+        trust_face,
         fit_rms_mm: fit.map(|f| f.rms_mm),
         sample: Arc::new(sample),
         total,
@@ -605,7 +611,10 @@ impl ScanCraftApp {
         }
         let shown = self.plane_targets();
         if !shown.is_empty() && self.plane_cut_started.as_ref() != Some(&shown) {
-            self.start_plane_cut();
+            // The same passes with other points: a face the user asked for with Find Table is still
+            // the one they asked for.
+            let trust_face = self.plane_cut.as_ref().is_some_and(|s| s.trust_face && s.shown == shown);
+            self.start_plane_cut_with(trust_face);
         }
     }
 
@@ -963,6 +972,7 @@ mod tests {
             base: Basis::new(origin, normal),
             source: PlaneSource::Table,
             face_refused: false,
+            trust_face: false,
             fit_rms_mm: None,
             sample: Arc::new(sample),
             total: n,

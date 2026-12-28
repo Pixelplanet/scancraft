@@ -1654,3 +1654,6 @@ driver 71 + revopoint 213, app 1013 passed, Windows cross-check exit 0. No Windo
   (two seen failing on the old code, one pinning the switch's pairing, seen failing without it).
   App suite 1220 passed, 0 failed, 41 ignored; Windows cross-check exit 0. No scanner, no GPU,
   no Windows window.
+- 2026-12-28 (original PC, branch `agent/next-1229`) — Tool-state fixes joined with the capture start / stop fixes and read
+  once more: three low findings fixed with tests (Find Table's plane after a discarded frame, Plane Cut's search marker shared
+  by all tabs, the text for files dropped while a project opens). `docs/reports/2026-12-28-tool-states.md`, last section.
