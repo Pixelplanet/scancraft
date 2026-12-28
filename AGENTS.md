@@ -1547,3 +1547,16 @@ driver 71 + revopoint 213, app 1013 passed, Windows cross-check exit 0. No Windo
   `ui_viewport::object_gesture`); clicks correct it, a box voids earlier clicks (`AiPicking::counting_picks`), and very
   little kept after clicks alone warns. Same pass with one box: 456,312 points, the whole controller; the other pass
   422,950. Script steps `aipicture`, `aiclick`, `ainot`, `aibox`, `onlyobject`, `objectpicture`. A real scan is open.
+- 2026-12-28 (agent pool, branch `agent/j-20261227-220039-4565`) — **Select Points, a Clean tool to mark points by hand and
+  delete them** (`docs/reports/2026-12-28-select-points.md`, open-issues §4.14 item 4, clean-step.md P6): Brush / Lasso /
+  Rectangle / Piece (a click marks the connected piece, links within 1.5 mm, without the table), a drag adds and Shift+drag
+  takes away, Grow / Shrink / Invert / Clear, Ctrl+Z takes back the last stroke; Front only (a shared depth-buffer front test
+  over all shown targets, splat discs grown from the local spacing so the back does not shine through the sampling gaps, also
+  zoomed in far; "clearly in front" carries a ~0.6 mm margin by design) or Through; the marked points or everything else go red
+  through the shared removal preview with the count, Apply is one undo step, and only Everything else sets
+  `PassMeta::object_set`. Geometry egui-free in `apps/scancraft/src/select.rs`, tested on synth scenes (specks before a wall,
+  cup back, no shine-through at view heights down to 0.6 mm, Piece on a marker block at 6 and 3 mm gaps); speed measured
+  (brush dab 1.8 ms on 2 M points, lasso 13 ms on 5 M, marks index-correct past 5.6 M); Xvfb screenshots at 1600x1000 and
+  1024x700 in `docs/design/select-points/`. Not tried on a real scanner. Also on the way: the Clean preview's Per pass row
+  wraps instead of ellipsizing, the Select card's Input row names the targets only, and a `cardscroll:<px>` script step
+  scrolls the properties card's body (same pattern as `setupscroll`). App suite 1172 passed, Windows cross-check exit 0.

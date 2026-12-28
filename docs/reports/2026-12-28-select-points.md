@@ -1,6 +1,6 @@
 # Select Points: a Clean tool to mark points by hand and delete them (2026-12-28)
 
-Status: implemented, tested and screenshotted; the full-suite and Windows cross-check runs are the last open line (branch `agent/j-20261227-220039-4565`).
+Status: complete — all checklist lines done, tested, committed and pushed (branch `agent/j-20261227-220039-4565`).
 
 The owner: *"when cleanup or meshing does not work I want tools to fix the points myself"*
 (`docs/open-issues.md` §4.14 item 4, `docs/architecture/clean-step.md` P6). Loose specks beside
@@ -42,7 +42,7 @@ delete it in one undo step.
   (small PNG).
 - [x] 10. Docs: `clean-step.md` (table of tools, P6), `ui-wording.md`, open-issues §4.14 item 4
   (done, still open).
-- [ ] Final checks: all app tests (`cargo test --release -p scancraft -- --skip discovery`), the
+- [x] Final checks: all app tests (`cargo test --release -p scancraft -- --skip discovery`), the
   tests of every other crate touched, `cargo check --target x86_64-pc-windows-gnu -p scancraft
   --tests`; AGENTS.md session line; result.md; everything committed and pushed.
 
@@ -128,8 +128,11 @@ from the tests in `select_tests.rs`:
   buttons into its More menu and the card body scrolls (the scroll clamps at its maximum, so a
   sliver of the row above "Undo last stroke" stays cut at the card's top edge). Finals (pngquant)
   in `docs/design/select-points/`: `select-points-{card,brush,lasso,result}-{1600,1024}.png`.
-- **Full app suite and Windows cross-check**: see the final checklist line; results are recorded
-  there and in `result.md`.
+- **Full app suite** (`cargo test --release -p scancraft -- --skip discovery`, release,
+  `CARGO_INCREMENTAL=0`, -j 4): **1172 passed, 0 failed, 42 ignored** in the app binary plus the
+  e2e pipeline test (1 passed), exit 0. No crate outside `apps/scancraft` was touched, so no
+  other crate's tests were due. **Windows cross-check**
+  (`cargo check --target x86_64-pc-windows-gnu -p scancraft --tests`): exit 0, no errors.
 
 ## Open issues
 
