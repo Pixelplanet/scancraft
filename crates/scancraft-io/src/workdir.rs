@@ -128,11 +128,21 @@ fn stamp(path: &Path) -> Option<(u64, u64)> {
 }
 
 /// Files of `dir` that differ from `entries`: changed, new or deleted (sorted). A file with the
-/// recorded size but another time stamp is hashed.
+/// recorded size but another time stamp is hashed. The files of a pass deleted from the project
+/// are not a change: they stay in the folder (Undo), the bundle leaves them out, and a clean save
+/// must leave nothing to recover.
 pub fn changed_files(dir: &Path, entries: &[EntryState]) -> Result<Vec<String>, IoError> {
     let mut changed = Vec::new();
     let mut seen = std::collections::HashSet::new();
     let recorded: std::collections::HashMap<&str, &EntryState> = entries.iter().map(|e| (e.path.as_str(), e)).collect();
+    // The passes deleted from the project (`deleted_passes` in its project file). An unreadable
+    // project file: no filter.
+    let deleted: std::collections::HashSet<u32> = project::locate(dir)
+        .ok()
+        .and_then(|l| project::read_project_file(&l.file).ok())
+        .map(|f| f.deleted_passes().into_iter().collect())
+        .unwrap_or_default();
+    let of_deleted_pass = |rel: &str| rel.split_once('/').and_then(|(first, _)| bundle::pass_id(first)).is_some_and(|id| deleted.contains(&id));
     for f in fsutil::walk_files(dir)? {
         if bundle::classify(&f.rel, &[]).is_none() {
             continue;
@@ -144,11 +154,11 @@ pub fn changed_files(dir: &Path, entries: &[EntryState]) -> Result<Vec<String>, 
             Some(e) => sha256_of(&f.path)? == e.sha256,
             None => false,
         };
-        if !same {
+        if !same && !of_deleted_pass(&f.rel) {
             changed.push(f.rel);
         }
     }
-    changed.extend(entries.iter().filter(|e| !seen.contains(&e.path)).map(|e| e.path.clone()));
+    changed.extend(entries.iter().filter(|e| !seen.contains(&e.path) && !of_deleted_pass(&e.path)).map(|e| e.path.clone()));
     changed.sort();
     Ok(changed)
 }
@@ -1398,6 +1408,49 @@ mod tests {
         let work = WorkFolder::recover(&wd).unwrap();
         assert!(!work.state().closing, "recovered: not being removed any more");
         drop(work);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Review finding: a pass deleted from a bundle project is not an unsaved change. Its files
+    /// stay in the working folder (Undo), the bundle leaves them out, and a clean save must leave
+    /// nothing to recover — the old code walked every file without filtering `deleted_passes`, so
+    /// the next start offered to recover unsaved changes from a cleanly saved bundle. Real changes
+    /// are still found, also when a pass was deleted.
+    #[test]
+    fn a_deleted_pass_in_a_bundle_working_folder_is_not_an_unsaved_change() {
+        let dir = temp("deleted-pass");
+        let bundle_path = sample_bundle(&dir);
+        let root = dir.join("root");
+        let mut work = WorkFolder::open(&bundle_path, &root).unwrap();
+
+        // Delete pass 2 as the app does: out of the project, its id in `deleted_passes`, its
+        // files left in the working folder.
+        let (mut project, mut kfs) = project::load_project(work.dir()).unwrap();
+        assert!(project.passes.iter().any(|p| p.id == 2), "the sample has two passes");
+        project.passes.retain(|p| p.id != 2);
+        project.other.insert(project::DELETED_PASSES_FIELD.into(), serde_json::json!([2]));
+        kfs.retain(|(id, _)| *id != 2);
+        project::save_project(work.dir(), &project, &kfs).unwrap();
+        work.save(&BundleContents::default()).unwrap();
+
+        // The clean save leaves nothing to recover: the deleted pass's files are not a change.
+        let changed = work.changed_files().unwrap();
+        assert!(changed.is_empty(), "a deleted pass is not an unsaved change: {changed:?}");
+
+        // A real change is still found, also with a deleted pass.
+        fs::write(work.dir().join("pass-1/notes.txt"), b"unsaved").unwrap();
+        assert_eq!(work.changed_files().unwrap(), vec!["pass-1/notes.txt".to_string()]);
+        fs::remove_file(work.dir().join("pass-1/notes.txt")).unwrap();
+        assert!(work.changed_files().unwrap().is_empty());
+
+        // After a crash, the leftover is offered as having nothing to recover.
+        let _wd = orphan(work);
+        let found = leftovers(&root);
+        assert!(
+            matches!(&found[0].status, LeftoverStatus::Orphaned { changed, bundle_changed: false } if changed.is_empty()),
+            "{:?}",
+            found[0].status
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }
