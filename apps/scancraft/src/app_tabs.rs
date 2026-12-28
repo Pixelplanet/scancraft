@@ -47,6 +47,9 @@ pub struct ProjectTab {
     scale_picking: Option<ScalePicking>,
     object_picking: Option<ObjectPicking>,
     plane_cut: Option<crate::plane_cut::PlaneCutState>,
+    /// The Select Points tool's marks belong to the project, like the tool itself: swapped with
+    /// it, so a tab switch never leaves a card whose state belongs to the other project.
+    select: Option<crate::app_select::SelectState>,
     ai_picking: Option<AiPicking>,
     highlight: Option<Highlight>,
     selection: Option<Node>,
@@ -99,6 +102,7 @@ impl ProjectTab {
             scale_picking: None,
             object_picking: None,
             plane_cut: None,
+            select: None,
             ai_picking: None,
             highlight: None,
             selection: None,
@@ -180,6 +184,7 @@ impl ScanCraftApp {
         swap(&mut self.scale_picking, &mut tab.scale_picking);
         swap(&mut self.object_picking, &mut tab.object_picking);
         swap(&mut self.plane_cut, &mut tab.plane_cut);
+        swap(&mut self.select, &mut tab.select);
         swap(&mut self.ai_picking, &mut tab.ai_picking);
         swap(&mut self.highlight, &mut tab.highlight);
         swap(&mut self.selection, &mut tab.selection);
