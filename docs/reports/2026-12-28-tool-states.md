@@ -9,8 +9,8 @@ Builder A works on the capture functions, the event arms and the Rebuilt/Resynce
 Checklist (a line is ticked only when done, tested, committed and pushed):
 
 - [x] B1 (F6 a): `open_tool` drops an idle Check Pass card so the new tool's card is not hidden — commit `77387ae7`
-- [x] B2 (F7): `restore` closes Point Pairs and the Check Pass card on undo/redo/history jump — commit ` pending`
-- [ ] B3 (F11): `passes_changed` closes the tools that hold copies of a changed pass's points
+- [x] B2 (F7): `restore` closes Point Pairs and the Check Pass card on undo/redo/history jump — commit `aef06606`
+- [x] B3 (F11): `passes_changed` closes the tools that hold copies of a changed pass's points — commit ` pending`
 - [ ] B4 (F13): connection pill / workspace card close the tool properly; undo with an empty
   history does not stop the AI run
 - [ ] B5 (F5): a project to open is not lost while a result waits
@@ -65,3 +65,36 @@ Tests: `undo_closes_point_pairs_with_its_picks` (app.rs tests) and
 undo closes the Point Pairs tool: Undid Rename Pass
 undo closes the check card and its answer: Undid Rename Pass
 ```
+
+## B3 (F11) — `passes_changed` closes the tools that hold copies of a changed pass's points
+
+Fault: discarding or restoring a frame, Check Pass or Track Again changes a pass's points while
+a tool is open on a copy of the old ones; the worst case is AI Object or Isolate Object, whose
+Keep writes the old copy back. Pick tools and alignment previews refer to the old surface too.
+
+Fix: a new private helper `close_tools_on_changed_passes` in `app_results.rs`, called by
+`passes_changed` before `drop_results` (not inside `drop_results`: Include in Merge and weight
+changes go through that and must close nothing). It closes AI Object and Isolate Object when
+their pass is in `ids`, Datums and Make Solid's picks, Point Pairs when its pass is in `ids` or
+a changed pass is placed, Plane Cut's start state when one of its targets is in `ids`, the hand
+tools and the alignment preview by the rule `delete_pass` uses, and drops `poses_preview` and
+`orient_preview`. A change to another pass leaves AI Object and Isolate Object open; a plane the
+user placed is kept in Plane Cut; the return value and the toast of `passes_changed` are
+unchanged.
+
+Known limit (stated, not fixed here): `start_plane_cut_with` (plane_cut.rs, not a file of this
+brief) early-returns when `plane_cut.shown == shown`, so clearing `plane_cut_started` alone may
+not re-search the table when a plane state for the same targets exists. The brief's bullet is
+implemented as written; Builder A resets the start state once more when the rebuilt points
+arrive.
+
+Tests (ai_object_tests.rs): `discarding_a_frame_closes_the_ai_object_tool_on_that_pass` and
+`discarding_a_frame_closes_the_isolate_object_tool_on_that_pass` fail on the old code:
+
+```
+the tool is closed: Discarding frame 3 of Block; 12 frames left
+```
+
+The guard `discarding_a_frame_of_another_pass_leaves_the_tool_open` passes on both (it pins a
+must-keep), and the must-keep `cancel_closing_and_changing_the_tool_or_the_stage_and_undo_stop_the_run`
+stays green with the fix.

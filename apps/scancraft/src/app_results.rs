@@ -5,6 +5,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::app::ScanCraftApp;
+use crate::model::{CleanTarget, Tool};
 
 /// How the input of a mesh was chosen.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -129,7 +130,62 @@ impl ScanCraftApp {
 
     /// The passes `ids` have other points now, or are gone.
     pub(crate) fn passes_changed(&mut self, ids: &[u32], reason: &str) -> bool {
+        self.close_tools_on_changed_passes(ids);
         self.drop_results(reason, |passes, _| ids.iter().any(|id| passes.contains(id)))
+    }
+
+    /// The tools that hold a copy of a changed pass's points close before the results go: their
+    /// picks and previews were made on the old points, and applying them would write the old
+    /// points back. Not in `drop_results`: Include in Merge and weight changes go through it
+    /// and must close nothing.
+    fn close_tools_on_changed_passes(&mut self, ids: &[u32]) {
+        let placed_changed = ids.iter().any(|id| self.passes.iter().any(|p| p.id == *id && p.meta.alignment.is_placed()));
+        // AI Object: the found object and its marks are a copy of the pass's old points.
+        if self.ai_picking.as_ref().is_some_and(|a| ids.contains(&a.pass)) {
+            self.drop_ai_picking();
+            if self.tool == Some(Tool::AiSegment) {
+                self.tool = None;
+            }
+        }
+        // Isolate Object: the same for its target pass.
+        if self.object_picking.as_ref().is_some_and(|o| matches!(o.target, CleanTarget::Pass(id) if ids.contains(&id))) {
+            self.object_picking = None;
+            if self.tool == Some(Tool::IsolateObject) {
+                self.tool = None;
+            }
+        }
+        // Datums: the picked plane, axis or point belonged to the old points.
+        self.datum_picking = None;
+        if self.tool == Some(Tool::Datums) {
+            self.tool = None;
+        }
+        // Point Pairs: the pass and the model it is placed against are copies of the old points.
+        if self.picking.as_ref().is_some_and(|p| ids.contains(&p.pass) || placed_changed) {
+            self.picking = None;
+            if matches!(self.tool, Some(Tool::PointPairs(_))) {
+                self.tool = None;
+            }
+        }
+        // Make Solid: the card stays open and reads the points again on the next click.
+        self.solid_picking = None;
+        // Plane Cut: the plane is looked for again when the job is done.
+        if self
+            .plane_cut_started
+            .as_ref()
+            .is_some_and(|targets| targets.iter().any(|t| matches!(t, CleanTarget::Pass(id) if ids.contains(id))))
+        {
+            self.plane_cut_started = None;
+        }
+        // The hand tools and the alignment preview: the rule `delete_pass` uses.
+        if self.hand.as_ref().is_some_and(|h| ids.contains(&h.pass) || h.onto.is_some_and(|o| ids.contains(&o)) || placed_changed) {
+            self.end_hand();
+        }
+        if self.align_preview.as_ref().is_some_and(|a| ids.contains(&a.pass) || placed_changed) {
+            self.align_preview = None;
+        }
+        // A proposal for several passes is no longer complete.
+        self.poses_preview = None;
+        self.orient_preview = None;
     }
 
     /// The frames of pass `id` are about to change (after the undo snapshot): what was made from
