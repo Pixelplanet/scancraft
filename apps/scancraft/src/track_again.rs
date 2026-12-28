@@ -796,6 +796,10 @@ pub struct RunInput {
     pub ai: Option<std::sync::Arc<dyn LiveBackend>>,
     /// The poses the pass holds now, by keyframe id (a pass Check Pass moved; empty otherwise).
     pub current_poses: HashMap<u64, Transform>,
+    /// Tests: take the turntable's support away, so that the pass's colour rules act on the
+    /// simulator's scene.
+    #[cfg(test)]
+    pub hide_platter: bool,
 }
 
 /// Frames of a run, live or new.
@@ -983,6 +987,8 @@ pub fn run(input: RunInput, progress: &Progress) -> Result<TrackResult, String> 
         unlinked,
         ai,
         current_poses,
+        #[cfg(test)]
+        hide_platter,
     } = input;
     let configs = session_configs(&log.record);
     // Sessions captured in modes that no single one can stand in for keep their own.
@@ -1039,6 +1045,8 @@ pub fn run(input: RunInput, progress: &Progress) -> Result<TrackResult, String> 
         gaps.action(&f)
     };
     let tuning = ReplayTuning {
+        #[cfg(test)]
+        force_no_support: hide_platter,
         pipeline: Some(&line_pieces),
         colour_geometry: Some(colour_geometry),
         one_layer: Some(scancraft_pipeline::one_layer_default(&options.config(&meta.scan_config))),

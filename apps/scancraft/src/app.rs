@@ -18824,6 +18824,11 @@ pub(crate) mod tests {
         check_colour_version(Some(3));
     }
 
+    #[test]
+    fn joint_capture_with_colour_in_the_lead_replays_the_recorded_fit() {
+        check_colour_version(Some(4));
+    }
+
     /// The owner's decision of 2026-12-28: without being told, a new turntable pass in Color runs the
     /// joint fit of colour and shape.
     #[test]
@@ -18833,7 +18838,7 @@ pub(crate) mod tests {
 
     /// `selected`: the version the pass is told to run with (`None`: what a new pass runs with).
     fn check_colour_version(selected: Option<u8>) {
-        let version = selected.unwrap_or(3);
+        let version = selected.unwrap_or(4);
         // Only a version chosen here also hides the platter, so that the joint fit really runs.
         let joint = selected.is_some_and(|v| v >= 2);
         let dir = temp_dir(&format!("colour-geometry-version-{selected:?}"));
@@ -18848,7 +18853,7 @@ pub(crate) mod tests {
             .with_motion(scancraft_driver::mock::MockMotion {
                 period_ms: 66,
                 turntable_step_rad: 0.5f32.to_radians(),
-                smooth_textured_vase: joint,
+                smooth_textured_vase: joint || selected.is_none(),
                 ..Default::default()
             })
             .with_mode_support(scancraft_driver_revopoint::modes::pop4_modes());
@@ -18884,6 +18889,15 @@ pub(crate) mod tests {
                 c.max_translation_mm < 0.0001 && c.max_rotation_deg < 0.0001 && c.state_differs == 0,
                 "attempt {attempt}: {c:?}"
             );
+        }
+        // Unasked, the live pass saw the platter, where the joint fit does not act. With the platter
+        // hidden in a replay, the rules the pass recorded must run it.
+        if selected.is_none() {
+            let diag = dir.join("fit-hidden.csv");
+            let tuning = crate::replay::ReplayTuning { colour_diag: Some(&diag), force_no_support: true, ..Default::default() };
+            crate::replay::replay_pass_tuned(&folder, id, crate::replay::ReplayFrames::Logged, &tuning).unwrap();
+            let rows = std::fs::read_to_string(diag).unwrap();
+            assert!(rows.lines().skip(1).any(|line| line.split(',').nth(18).is_some_and(|s| s.starts_with("joint"))), "no joint fit ran");
         }
         // A Feature pass records nothing new and is not affected by the version.
         app.colour_geometry_version_override = selected;

@@ -870,6 +870,8 @@ pub(super) fn run_input(p: &ScanPass, root: &Path, options: Options) -> Option<R
         unlinked: p.meta.tracked_again.as_ref().is_some_and(|t| t.unlinked),
         ai: None,
         current_poses,
+        #[cfg(test)]
+        hide_platter: false,
     })
 }
 
@@ -1404,6 +1406,8 @@ fn left_pass(root: &Path, id: u32) -> Result<RunInput, String> {
         unlinked: false,
         ai: None,
         current_poses: HashMap::new(),
+        #[cfg(test)]
+        hide_platter: false,
     })
 }
 
