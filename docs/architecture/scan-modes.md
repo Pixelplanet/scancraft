@@ -263,21 +263,25 @@ decides (Auto). Source: [turntable-markers](../reports/2026-12-12-turntable-mark
 - **Feature and Color tracking** on a turntable crop in the object's frame and match colour
   features only on the object, also when the scanner is held by hand; with no confident support
   plane the pass keeps the whole scene ([hybrid-color](../reports/2026-12-15-hybrid-color.md)).
-- **Colour-geometry switch (stage S1, off by default)**: on plain Color turntable passes,
+- **Colour-geometry switch (version 4 for new passes since 2026-12-28)**: on plain Color turntable passes,
   `PipelineOptions::colour_geometry` can anchor the colour tracker's keyframes at the colour
   proposal instead of the final ICP pose (with forced keyframes below the inlier floor spaced by
   a minimum step) and drop colour features on depth edges — `ColorTrackerConfig::colour_geometry()`.
   New Color turntable passes record the version they ran with (`capture.json` settings
-  `colour_geometry_version`, currently always 0 = off; the owner flips
-  `worker::COLOUR_GEOMETRY_VERSION_FOR_NEW_PASSES` after local validation), and a replay maps the
-  recorded version back to the same options, so old passes replay bit-identically;
+  `colour_geometry_version`: 0 or absent = off, 1 = the two rules above, 2 = these and the joint fit of
+  colour and shape, 3 = 2 with pictures without usable print placed by shape alone, 4 = 3 with that ending once colour has led the pass, unless the part's shape holds its turn (a jar: dropped, a controller: goes on), and two
+  agreeing pictures bringing the joint fit back where no motion is known; new passes and Track Again use 4: `worker::COLOUR_GEOMETRY_VERSION_FOR_NEW_PASSES`;
+  the joint fit is on by the owner's decision, version 4 follows a review and was checked on the simulator and on ten recorded turntable passes, not yet on the scanner), and a replay maps the recorded version back to the same options, so old passes replay bit-identically;
   `--replay-pass ... --colour-geometry <spec> --colour-diag <csv>` overrides both. Feature,
   marker, laser and DotsPose (Cross Lines + Color) passes never see it. State: simulator
   ([colour-geometry-s1](../reports/2026-12-21-colour-geometry-s1.md)) and, on 2026-12-22, replays
   of ten live turntable passes. Off: identical to the code before it on all ten. On: no Color pass
   loses a frame, and the median object error against the true platter angle falls or stays on all
-  five (26.2 -> 4.7, 14.8 -> 3.9, 7.4 -> 2.4, 3.4 -> 2.8, 2.1 -> 2.1 mm; report section 13). Not yet
-  scanned live with it switched on.
+  five (26.2 -> 4.7, 14.8 -> 3.9, 7.4 -> 2.4, 3.4 -> 2.8, 2.1 -> 2.1 mm; report section 13). Versions 2 and 3
+  on the five Color passes: 95 % position error 4-65 mm -> 0.6-2.3 mm against the stickers, no picture lost
+  ([turntable-firm](../reports/2026-12-28-turntable-firm.md)). Five passes without usable colour (recorded in Feature,
+  white light off): version 2 loses nearly every picture, version 3 none, as evenly as Feature. Only Hybrid HD was measured on recordings; not yet
+  scanned live with either.
 - **State:** simulator and replays of the six-pass scan of 2026-12-12 (hand-held and turntable);
   the turntable-markers report used no scanner. A live check with markers on both turntable and
   table is open (report §6).

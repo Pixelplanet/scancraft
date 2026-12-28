@@ -68,7 +68,20 @@ pub struct PlaneTarget {
     tree: ImmutableKdTree<f32, 3>,
 }
 
+impl std::fmt::Debug for PlaneTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "PlaneTarget({} points)", self.len())
+    }
+}
+
 impl PlaneTarget {
+    /// Whether `w` lies on the target: near a point of it (4 mm) and within `mm` of its surface.
+    pub(crate) fn explains(&self, w: Vec3, mm: f32) -> bool {
+        let (d_sq, i) = self.nearest(w);
+        d_sq <= 16.0 && self.normals[i].dot(w - Vec3::from_array(self.points[i])).abs() <= mm
+    }
+
+
     pub fn new(points: Vec<Vec3>, normals: Vec<Vec3>) -> Self {
         Self::build(points.iter().map(|p| p.to_array()).collect(), normals)
     }
@@ -441,7 +454,7 @@ fn softest(matched: &[(DVec3, DVec3)]) -> Option<(Motion, f64)> {
 }
 
 /// Solves the symmetric 6x6 system by Gaussian elimination with partial pivoting.
-fn solve6(mut a: [[f64; 6]; 6], mut b: [f64; 6]) -> Option<[f64; 6]> {
+pub(crate) fn solve6(mut a: [[f64; 6]; 6], mut b: [f64; 6]) -> Option<[f64; 6]> {
     for col in 0..6 {
         let pivot = (col..6).max_by(|&i, &j| a[i][col].abs().total_cmp(&a[j][col].abs()))?;
         if a[pivot][col].abs() < 1e-9 {
@@ -526,3 +539,7 @@ fn parallel_scores_keep_the_scalar_sum() {
     assert_eq!(a.inliers, b.inliers);
     assert_eq!(a.rmse_mm.to_bits(), b.rmse_mm.to_bits());
 }
+
+// Keep the default registration and its reduction order independent of the optional joint rows.
+mod joint_fit;
+pub use joint_fit::*;

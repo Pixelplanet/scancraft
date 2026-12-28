@@ -18976,7 +18976,7 @@ pub(crate) mod tests {
         assert_eq!((r.rows.len(), r.missing), (rows, 0));
         assert!(c.frames + 2 >= rows && c.max_translation_mm < 0.05 && c.max_rotation_deg < 0.01 && c.state_differs == 0, "{c:?}");
         // From the bundle, headless, as on the command line.
-        assert_eq!(crate::replay::replay_pass_cli(&bundle, 1, false, Some(&dir.join("replay")), None, None), 0);
+        assert_eq!(crate::replay::replay_pass_cli(&bundle, 1, false, Some(&dir.join("replay")), None, None, None), 0);
         assert!(dir.join("replay/replay-pass-1.csv").is_file() && dir.join("replay/replay-pass-1.ply").is_file());
         // Every recorded frame, as offline re-processing does it.
         let all = crate::replay::replay_pass(&folder, 1, crate::replay::ReplayFrames::All).unwrap();
@@ -18995,16 +18995,51 @@ pub(crate) mod tests {
 
     #[test]
     fn a_colour_turntable_pass_records_its_colour_geometry_version_and_replays_to_the_same_poses() {
-        let dir = temp_dir("colour-geometry-version");
+        check_colour_version(Some(1));
+    }
+
+    #[test]
+    fn joint_turntable_capture_replays_the_recorded_fit() {
+        check_colour_version(Some(2));
+    }
+
+    #[test]
+    fn joint_capture_with_the_shape_fallback_replays_the_recorded_fit() {
+        check_colour_version(Some(3));
+    }
+
+    #[test]
+    fn joint_capture_with_colour_in_the_lead_replays_the_recorded_fit() {
+        check_colour_version(Some(4));
+    }
+
+    /// The owner's decision of 2026-12-28: without being told, a new turntable pass in Color runs the
+    /// joint fit of colour and shape.
+    #[test]
+    fn a_new_colour_turntable_pass_runs_the_joint_fit_unasked() {
+        check_colour_version(None);
+    }
+
+    /// `selected`: the version the pass is told to run with (`None`: what a new pass runs with).
+    fn check_colour_version(selected: Option<u8>) {
+        let version = selected.unwrap_or(4);
+        // Only a version chosen here also hides the platter, so that the joint fit really runs.
+        let joint = selected.is_some_and(|v| v >= 2);
+        let dir = temp_dir(&format!("colour-geometry-version-{selected:?}"));
         let mut app = app();
         app.prefs.work_root = Some(dir.join("work"));
         app.record_simulator = true;
         app.min_free_to_record = (200 << 20, 100 << 20);
-        // Tests run a pass with version 1 without flipping the constant new passes use.
-        app.colour_geometry_version_override = Some(1);
+        // Tests run a pass with the selected version without flipping the constant new passes use.
+        app.colour_geometry_version_override = selected;
         // The POP 4 mode table: the simulator's own table has no Color tracking.
         let device = scancraft_driver::MockDevice::new(DeviceTransport::Virtual { name: "simulated_scanner_0".into() })
-            .with_motion(scancraft_driver::mock::MockMotion { period_ms: 66, turntable_step_rad: 0.5f32.to_radians(), ..Default::default() })
+            .with_motion(scancraft_driver::mock::MockMotion {
+                period_ms: 66,
+                turntable_step_rad: 0.5f32.to_radians(),
+                smooth_textured_vase: joint || selected.is_none(),
+                ..Default::default()
+            })
             .with_mode_support(scancraft_driver_revopoint::modes::pop4_modes());
         simulator_device(&mut app, device);
         let config = ScanConfig {
@@ -19019,19 +19054,37 @@ pub(crate) mod tests {
         // The record names the version the pass ran with.
         let cap: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(folder.join(format!("pass-{id}/capture.json"))).unwrap()).unwrap();
-        assert_eq!(cap["captures"][0]["settings"]["colour_geometry_version"].as_u64(), Some(1), "{cap}");
-        // The replay maps version 1 back to the same options: the live poses, exactly, twice in
+        assert_eq!(cap["captures"][0]["settings"]["colour_geometry_version"].as_u64(), Some(u64::from(version)), "{cap}");
+        // The replay maps the selected version back to the same options: the live poses, exactly, twice in
         // one process (no state may leak from the first replay into the second).
         for attempt in 1..=2 {
-            let r = crate::replay::replay_pass(&folder, id, crate::replay::ReplayFrames::Logged).unwrap();
+            let diag = dir.join(format!("fit-{attempt}.csv"));
+            let tuning = crate::replay::ReplayTuning {
+                colour_diag: Some(&diag),
+                force_no_support: joint,
+                ..Default::default()
+            };
+            let r = crate::replay::replay_pass_tuned(&folder, id, crate::replay::ReplayFrames::Logged, &tuning).unwrap();
+            let rows = std::fs::read_to_string(diag).unwrap();
+            let ran_joint = rows.lines().skip(1).any(|line| line.split(',').nth(18).is_some_and(|s| s.starts_with("joint")));
+            assert_eq!(ran_joint, joint, "a joint fit must run exactly where the platter is hidden and the version has it");
             let c = r.comparison.expect("a comparison against the recorded poses");
             assert!(
                 c.max_translation_mm < 0.0001 && c.max_rotation_deg < 0.0001 && c.state_differs == 0,
                 "attempt {attempt}: {c:?}"
             );
         }
+        // Unasked, the live pass saw the platter, where the joint fit does not act. With the platter
+        // hidden in a replay, the rules the pass recorded must run it.
+        if selected.is_none() {
+            let diag = dir.join("fit-hidden.csv");
+            let tuning = crate::replay::ReplayTuning { colour_diag: Some(&diag), force_no_support: true, ..Default::default() };
+            crate::replay::replay_pass_tuned(&folder, id, crate::replay::ReplayFrames::Logged, &tuning).unwrap();
+            let rows = std::fs::read_to_string(diag).unwrap();
+            assert!(rows.lines().skip(1).any(|line| line.split(',').nth(18).is_some_and(|s| s.starts_with("joint"))), "no joint fit ran");
+        }
         // A Feature pass records nothing new and is not affected by the version.
-        app.colour_geometry_version_override = Some(1);
+        app.colour_geometry_version_override = selected;
         let fid = capture_pass(&mut app, ScanConfig::default(), 20);
         app.save_project(folder.clone());
         wait_for_jobs(&mut app, Duration::from_secs(60));
@@ -19803,7 +19856,7 @@ pub(crate) mod tests {
         assert!(next.orphan_captures[0].1 > 0);
         assert!(next.orphan_captures_message().contains(&orphan.display().to_string()));
         // It can be replayed as it is (no project file).
-        assert_eq!(crate::replay::replay_pass_cli(&orphan, 1, false, None, None, None), 0);
+        assert_eq!(crate::replay::replay_pass_cli(&orphan, 1, false, None, None, None, None), 0);
         next.delete_orphan_captures();
         assert!(!orphan.exists() && next.orphan_captures.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
