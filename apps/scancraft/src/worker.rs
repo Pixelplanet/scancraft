@@ -22,9 +22,11 @@ use crate::model::{DeviceEvent, FrameRates, KeyframeInfo, ScanUpdate, SharedTrac
 /// files are therefore only final once its worker has ended: `wait` holds a save back until then,
 /// and the worker writes the files once more when it ends.
 ///
-/// Keyed by pass id (one registry per app): a save and a capture never run in different tabs
-/// (switching is held while either runs), and a new pass takes the next free id, so a save never
-/// waits for another tab's pass with the same number.
+/// Keyed by pass id, one registry per tab (swapped with the tab in `swap_project`): a save waits
+/// only for the workers of the tab it runs in. Tab switching is NOT held while a worker drains
+/// (only while a capture runs or a job works), so a worker of another tab can end while this tab
+/// captures — pass ids repeat between tabs, and the capture token (`ScanCraftApp::active_capture`)
+/// tells their ended events apart, not the pass id.
 #[derive(Default)]
 pub struct ScanWorkers {
     running: Mutex<std::collections::HashMap<u32, usize>>,
@@ -94,15 +96,17 @@ impl ScanWorkers {
 pub struct WorkerEnded {
     workers: Arc<ScanWorkers>,
     pass: u32,
-    segment: usize,
+    /// The capture start this worker belongs to (`ScanCraftApp::active_capture`): pass ids and
+    /// session numbers repeat between tabs and sessions, the token does not.
+    token: u64,
     tx: mpsc::Sender<DeviceEvent>,
     reason: WorkerEndReason,
 }
 
 impl WorkerEnded {
-    pub fn new(workers: Arc<ScanWorkers>, pass: u32, segment: usize, tx: mpsc::Sender<DeviceEvent>) -> Self {
+    pub fn new(workers: Arc<ScanWorkers>, pass: u32, token: u64, tx: mpsc::Sender<DeviceEvent>) -> Self {
         // A worker that never returns a reason (a panic) did not end because its stream closed.
-        Self { workers, pass, segment, tx, reason: WorkerEndReason::Failed }
+        Self { workers, pass, token, tx, reason: WorkerEndReason::Failed }
     }
 
     /// The worker ended by itself for this reason (its capture files are written first).
@@ -114,7 +118,7 @@ impl WorkerEnded {
 impl Drop for WorkerEnded {
     fn drop(&mut self) {
         self.workers.end(self.pass);
-        let event = DeviceEvent::ScanWorkerEnded { pass: self.pass, segment: self.segment, reason: self.reason };
+        let event = DeviceEvent::ScanWorkerEnded { token: self.token, pass: self.pass, reason: self.reason };
         match self.tx.try_send(event) {
             Ok(()) | Err(mpsc::error::TrySendError::Closed(_)) => {}
             Err(mpsc::error::TrySendError::Full(event)) => {
@@ -2165,7 +2169,7 @@ mod tests {
         let workers = ScanWorkers::new();
         workers.begin(7);
         let (tx, mut rx) = mpsc::channel(4);
-        let guard = WorkerEnded::new(Arc::clone(&workers), 7, 3, tx);
+        let guard = WorkerEnded::new(Arc::clone(&workers), 7, 42, tx);
         let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
             let _guard = guard;
             panic!("a worker panic");
@@ -2173,8 +2177,8 @@ mod tests {
         assert!(panicked.is_err());
         assert!(!workers.any(), "the pass still counts a running worker");
         match rx.try_recv().expect("the app is told the worker ended") {
-            DeviceEvent::ScanWorkerEnded { pass, segment, reason } => {
-                assert_eq!((pass, segment), (7, 3));
+            DeviceEvent::ScanWorkerEnded { token, pass, reason } => {
+                assert_eq!((token, pass), (42, 7));
                 assert_eq!(reason, WorkerEndReason::Failed);
             }
             _ => panic!("the wrong event"),

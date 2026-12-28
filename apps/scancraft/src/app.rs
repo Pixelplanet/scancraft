@@ -842,6 +842,12 @@ pub struct ScanCraftApp {
     /// The capture record session of the running capture (`CaptureLog::begin`): a worker of an
     /// earlier session of the same pass may end after a new one started.
     active_segment: Option<usize>,
+    /// The capture starts so far. App-wide on purpose: `swap_project` does not swap it, so a
+    /// token never repeats between tabs.
+    capture_token: u64,
+    /// The token of the running capture: a worker's ended event ends the capture only when it
+    /// carries this token — pass ids and session numbers repeat between tabs and sessions.
+    active_capture: Option<u64>,
     next_pass_id: u32,
     next_generation: u64,
     /// Generations of preview layers (see `preview_generation`), far above any geometry one.
@@ -1338,6 +1344,8 @@ impl ScanCraftApp {
             passes: Vec::new(),
             active_pass: None,
             active_segment: None,
+            capture_token: 0,
+            active_capture: None,
             next_pass_id: 1,
             next_generation: 1,
             next_preview: 1 << 56,
@@ -3400,12 +3408,17 @@ impl ScanCraftApp {
                     // ended without a stop (a device error).
                     let workers = Arc::clone(&self.scan_workers);
                     let ended_tx = self.dev_tx.clone();
-                    let segment = session.as_ref().map_or(0, |(_, seg)| *seg);
+                    // This capture's token (a marker map capture's too): a worker's ended event
+                    // is matched on it, not on the pass id or session number, which repeat
+                    // between tabs and sessions.
+                    self.capture_token += 1;
+                    let token = self.capture_token;
+                    self.active_capture = Some(token);
                     let capture_for_end = session.map(|(c, _)| c);
                     workers.begin(id);
                     // Freed on every way out of the worker, a panic included: a save waits for
                     // the registry entry and the app shows the capture until the event arrives.
-                    let mut ended = worker::WorkerEnded::new(Arc::clone(&workers), id, segment, ended_tx);
+                    let mut ended = worker::WorkerEnded::new(Arc::clone(&workers), id, token, ended_tx);
                     self.rt.spawn(async move {
                         let reason = worker.await;
                         ended.set_reason(reason);
@@ -3476,21 +3489,17 @@ impl ScanCraftApp {
                     }
                     self.preview_after_stop(stopped_light);
                 }
-                DeviceEvent::ScanWorkerEnded { pass, segment, reason } => {
+                DeviceEvent::ScanWorkerEnded { token, pass, reason } => {
                     // Every worker ends after a stop (that is how a stop ends it); one that ends
                     // while its capture still runs means it did not end because the app stopped
                     // it. The scanner may still be streaming (the last frames can arrive after
                     // the worker left), so tell it to stop too: one client at a time, and a
                     // media session that only closed on the host side is a wedged scanner.
-                    // A worker of an earlier session of the same pass (stopped, continued, its
-                    // event still in the queue) is not the running one.
+                    // A worker of an earlier capture (stopped, continued, another tab's — pass
+                    // ids and session numbers repeat) is told apart by the capture token; a
+                    // marker map capture's worker carries its token like any other.
                     self.refresh_pending_final(Some(pass));
-                    // A marker map capture has no session, so no active segment: its worker's
-                    // ended event carries segment 0. It ends the capture like any other (the
-                    // frames seen become a map, and the scanner gets its stop).
-                    let segment_matches = self.active_segment == Some(segment)
-                        || (self.active_segment.is_none() && segment == 0 && self.marker_maps.capturing());
-                    if self.active_pass == Some(pass) && segment_matches && matches!(self.capture, Capture::Running | Capture::Paused) {
+                    if self.active_pass == Some(pass) && self.active_capture == Some(token) && matches!(self.capture, Capture::Running | Capture::Paused) {
                         let map_capture = self.marker_maps.end_capture();
                         let stopped = self.active_pass;
                         let (points, kept_empty) = self.finish_capture();
@@ -6656,6 +6665,7 @@ impl ScanCraftApp {
         self.tracking = None;
         let finished = self.active_pass.take();
         self.active_segment = None;
+        self.active_capture = None;
         // A marker map capture keeps no pass: the capture adds nothing to the project, so it
         // bumps no project generation either.
         let map_capture = std::mem::take(&mut self.capture_is_map);
@@ -21505,6 +21515,49 @@ pub(crate) mod tests {
         settle_capture(&mut app, id);
         assert_eq!(app.passes.len(), 1);
         assert_eq!(capture_of(&app, id).lock().unwrap().record.captures.len(), 2, "one record, two sessions");
+    }
+
+    /// F1 (2026-12-28): a draining worker of a stopped capture used to end the capture running in
+    /// another tab — pass ids and session numbers start at the same values in every tab, and the
+    /// worker's ended event was matched on them. The capture token tells the workers apart now.
+    #[test]
+    fn a_worker_of_another_tab_does_not_end_the_running_capture() {
+        let mut app = app();
+        simulator(&mut app, scancraft_driver::mock::MockMotion { period_ms: 60, ..Default::default() });
+        app.start_scan();
+        pump(&mut app, Duration::from_secs(60), "the capture to start", &|a| a.capture == Capture::Running && a.active_pass.is_some());
+        let id = app.active_pass.unwrap();
+        pump(&mut app, Duration::from_secs(120), "frames", &|a| logged(a, id) >= 3);
+        // The test holds the pass's tracker lock, so the stopped capture's worker cannot end.
+        let tracker = app.passes.iter().find(|p| p.id == id).unwrap().tracker.clone();
+        let workers_tab1 = Arc::clone(&app.scan_workers);
+        let held = tracker.lock().unwrap();
+        app.stop_scan();
+        pump(&mut app, Duration::from_secs(60), "the stop", &|a| a.capture == Capture::Idle);
+        assert_eq!(workers_tab1.running(id), 1, "the worker is held by the tracker lock");
+        // Tab 2: a capture of its own, with the same pass id and session number.
+        app.new_tab();
+        assert_eq!(app.active_tab, 1, "{}", app.status);
+        app.start_scan();
+        pump(&mut app, Duration::from_secs(60), "the second capture", &|a| a.capture == Capture::Running && a.active_pass.is_some());
+        assert_eq!(app.active_pass, Some(id), "the same pass id in the new tab");
+        // The first worker ends now: the second capture must not feel it.
+        drop(held);
+        let t0 = Instant::now();
+        while workers_tab1.running(id) > 0 && t0.elapsed() < Duration::from_secs(60) {
+            app.poll_device_events();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(workers_tab1.running(id), 0, "the first worker did not end");
+        // Let the ended event reach the handler.
+        for _ in 0..50 {
+            app.poll_device_events();
+            app.poll_updates(&egui::Context::default());
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(app.capture, Capture::Running, "the other tab's worker ended this capture: {}", app.status);
+        app.stop_scan();
+        pump(&mut app, Duration::from_secs(60), "the second stop", &|a| a.capture == Capture::Idle);
     }
 
     /// Starts a capture and waits for it to run; returns the pass it fills.

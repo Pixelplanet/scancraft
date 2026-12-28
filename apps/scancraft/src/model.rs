@@ -729,10 +729,11 @@ pub enum DeviceEvent {
     ScanStarted(scancraft_driver::ScanFrames, ScanConfig, Box<CaptureStart>),
     ScanFailed(String),
     ScanStopped,
-    /// The pass's scan worker of capture session `segment` has ended (after logging every frame
-    /// it processed), and why. A stop's event can arrive after the next capture started: the
-    /// session tells the two apart.
-    ScanWorkerEnded { pass: u32, segment: usize, reason: WorkerEndReason },
+    /// The scan worker of the capture with `token` has ended (after logging every frame it
+    /// processed), and why. A stop's event can arrive after the next capture started — in the
+    /// same tab or another one, where pass ids and session numbers repeat: the capture token
+    /// tells the two apart.
+    ScanWorkerEnded { token: u64, pass: u32, reason: WorkerEndReason },
     Paused(bool),
     ParameterFailed(String),
     Disconnected,
