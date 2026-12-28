@@ -1692,7 +1692,11 @@ items 3 and 4 are useful without any AI.
 Source: `docs/reports/2026-12-16-sirgio-datum-study.md` (branch `agent/j-20261216-081703-ae98`).
 Sirgio Datum is GPL-3.0 (except its MIT `capture/`): implement every item from our own design,
 never copy or translate their code. The owner sees the most gain in item 1.
-1. **GPU TSDF fusion as an optional backend** (high value, high effort): a dense truncated
+1. **Closed on 2026-12-28: not built.** A CPU volume was compared with today's fusion on recordings
+   (`docs/reports/2026-12-28-tsdf-real.md`; code on `agent/tsdf-real`, not merged). It gives fewer
+   stray sheets but loses real surface: 6 points less of a laser-scanned part found, 24 % less
+   surface on four handheld scans of a game controller, at the same median error. The plan was:
+   **GPU TSDF fusion as an optional backend** (high value, high effort): a dense truncated
    signed-distance volume integrated on the GPU (wgpu, any Vulkan / DX12 GPU incl. the Radeon 890M
    iGPU), with a plain CPU implementation as the reference the GPU result is tested against;
    explicit handling of unknown space (no false inner shell); memory budget reported (dense volumes
