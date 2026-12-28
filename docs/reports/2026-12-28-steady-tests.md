@@ -114,31 +114,36 @@ the test name); no cross-process scanner lock for the simulator.
 
 ## 4. Proof (fill in)
 
-## 5. Timing (fill in)
+## 5. Timing
 
-Quiet baseline, 4 threads, base tree: full suite 1217 s. The 20 longest tests (quiet, base tree):
+Full suite, 4 threads, quiet: **1217 s on the base tree, 1101 s on the fixed tree** (the fixed
+tree is not slower; the memory test alone went from 185.9 s to 72.2 s). The 20 longest tests
+(quiet, fixed tree, per-test times from `--report-time`):
 
 | Test | Seconds |
 | --- | --- |
-| app::check_pass_tests::a_good_pass_with_gaps_is_left_as_it_is | 520.4 |
-| app::tests::save_recovery::two_interrupted_saves_in_a_row_stay_one_whole_version | 203.2 |
-| app::check_pass_fix_tests::round2_answer_keeps_no_copy_of_frames | 185.9 |
-| app::tests::turntable_passes_with_feature_and_marker_tracking_record_their_region_replay_and_align_with_a_handheld_pass | 123.4 |
-| app::track_again_tests::combined::reconstruct_says_how_far_it_averages_a_rough_scan | 86.0 |
-| app::track_again_tests::track_again_link_case_handheld_feature_first_frames_skipped_and_seeded | 77.8 |
-| app::track_again_tests::track_again_holds_and_leaves_out_what_the_live_scan_did_and_reads_what_a_bad_recording_has | 77.5 |
-| app::track_again_tests::track_again_link_case_marker_turntable_with_an_auto_switch | 67.9 |
-| app::track_again_tests::combined::a_replaced_pass_takes_only_the_results_made_from_it | 67.7 |
-| alignment::tests::align_all_places_inside_and_outside_scans_of_a_shell | 67.2 |
-| live_ai_truth::tests::a_pass_that_switches_its_basis_replays_exactly_and_records_what_each_frame_used | 64.3 |
-| app::place_ops::tests::a_fit_that_moves_nothing_keeps_the_doubt_of_an_ambiguous_placement | 61.6 |
-| app::track_again_tests::track_again_keeps_the_motion_the_run_ended_with | 60.2 |
-| app::tests::continue_pass_locates_a_feature_pass_on_its_surface_before_it_fuses | 59.4 |
-| app::place_ops::tests::two_sides_places_the_other_face_and_a_wrong_thickness_is_a_guess | 57.7 |
-| alignment::tests::a_poor_member_is_left_out_of_the_other_passes_unions_in_align_all | 53.9 |
-| app::place_ops::tests::a_measured_wall_thickness_places_the_pass_again_and_is_saved_with_it | 53.4 |
-| alignment::tests::a_rim_slid_placement_is_flagged_and_re_fitted_by_align_all | 53.2 |
-| app::check_pass_tests::checked_pass_survives_save_reopen_bundle_continue_and_track_again | 52.2 |
-| app::check_pass_fix_tests::continued_pass_pictures_move_with_their_own_sessions_frames | 51.8 |
+| app::check_pass_tests::a_good_pass_with_gaps_is_left_as_it_is | 403.9 |
+| app::tests::save_recovery::two_interrupted_saves_in_a_row_stay_one_whole_version | 160.4 |
+| app::tests::turntable_passes_with_feature_and_marker_tracking_record_their_region_replay_and_align_with_a_handheld_pass | 83.1 |
+| app::check_pass_fix_tests::round2_answer_keeps_no_copy_of_frames | 72.2 |
+| live_ai_truth::tests::a_pass_that_switches_its_basis_replays_exactly_and_records_what_each_frame_used | 71.1 |
+| alignment::tests::align_all_places_inside_and_outside_scans_of_a_shell | 69.6 |
+| app::track_again_tests::track_again_holds_and_leaves_out_what_the_live_scan_did_and_reads_what_a_bad_recording_has | 68.1 |
+| app::track_again_tests::track_again_link_case_handheld_feature_first_frames_skipped_and_seeded | 67.3 |
+| app::check_pass_fix_tests::continued_pass_pictures_move_with_their_own_sessions_frames | 66.4 |
+| app::track_again_tests::track_again_link_case_marker_turntable_with_an_auto_switch | 60.7 |
+| app::track_again_tests::combined::a_replaced_pass_takes_only_the_results_made_from_it | 59.7 |
+| app::check_pass_tests::a_checked_pass_keeps_its_one_layer_fusion | 58.2 |
+| alignment::tests::a_poor_member_is_left_out_of_the_other_passes_unions_in_align_all | 56.5 |
+| alignment::tests::a_rim_slid_placement_is_flagged_and_re_fitted_by_align_all | 56.5 |
+| app::check_pass_tests::checked_pass_survives_save_reopen_bundle_continue_and_track_again | 52.7 |
+| alignment::tests::pass_qualities_score_each_pass_against_the_others | 52.7 |
+| app::place_ops::tests::a_measured_wall_thickness_places_the_pass_again_and_is_saved_with_it | 52.5 |
+| app::tests::continue_pass_locates_a_feature_pass_on_its_surface_before_it_fuses | 51.1 |
+| app::place_ops::tests::two_sides_places_the_other_face_and_a_wrong_thickness_is_a_guess | 50.8 |
+| app::check_pass_fix_tests::track_again_after_a_check_on_a_tracked_again_pass_keeps_the_link | 49.4 |
+
+No test was made faster that waits for nothing; the only speed-up is the memory test's smaller
+footprint (fix 2).
 
 ## 6. Final checks (fill in)
