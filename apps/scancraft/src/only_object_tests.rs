@@ -142,6 +142,22 @@ fn dock_text(app: &mut ScanCraftApp) -> String {
     }))
 }
 
+/// What `draw` shows once it says `wanted`. While no stream runs a chosen object shows as "chosen",
+/// then as "looking for it" until the new stream's first answer, so one look at the state proves
+/// nothing about the text drawn after it.
+fn once_it_says(app: &mut ScanCraftApp, wanted: &str, draw: fn(&mut ScanCraftApp) -> String) -> String {
+    let t0 = std::time::Instant::now();
+    loop {
+        let text = draw(app);
+        if text.contains(wanted) {
+            return text;
+        }
+        assert!(t0.elapsed() < LIMIT, "never said \"{wanted}\": {text}");
+        let looks = std::cell::Cell::new(0);
+        pump(app, LIMIT, "one more look", &|_| looks.replace(looks.get() + 1) > 0);
+    }
+}
+
 /// The ribbon's AI Object on Scan.
 struct RibbonState {
     pressed: bool,
@@ -915,9 +931,9 @@ fn after_stop_the_status_and_the_strip_say_what_was_left_out_and_why() {
     // The next pass of the project goes on with the object.
     assert!(app.object_chosen() && app.same_object_as_last_pass());
     pump(&mut app, LIMIT, "the object in the preview after it", &|a| a.object_state() == ObjectState::Chosen);
-    let text = card_text(&mut app);
-    assert!(text.contains("Same object as the last pass") && text.contains("Choose Again"), "{text}");
-    assert!(dock_text(&mut app).contains("Only the object · the same as in the last pass"));
+    let text = once_it_says(&mut app, "Same object as the last pass", card_text);
+    assert!(text.contains("Choose Again"), "{text}");
+    once_it_says(&mut app, "Only the object · the same as in the last pass", dock_text);
     // Another status is never touched.
     app.say(Tone::Normal, "Deleted the mesh");
     app.poll_jobs();
@@ -943,8 +959,9 @@ fn the_same_object_as_the_last_pass_needs_that_pass() {
         assert!(app.passes.is_empty(), "{way}: {}", app.status);
         assert!(app.object_chosen() && !app.same_object_as_last_pass(), "{way}");
         pump(&mut app, LIMIT, "the object in the preview", &|a| a.object_state() == ObjectState::Chosen);
-        let (card, dock) = (card_text(&mut app), dock_text(&mut app));
-        assert!(card.contains("Object chosen: press Start") && !dock.contains("the last pass"), "{way}: {card} / {dock}");
+        let card = once_it_says(&mut app, "Object chosen: press Start", card_text);
+        let dock = once_it_says(&mut app, "Only the object · chosen", dock_text);
+        assert!(!card.contains("the last pass") && !dock.contains("the last pass"), "{way}: {card} / {dock}");
         app.undo();
         assert!(app.same_object_as_last_pass(), "{way}: undo brings the pass back");
     }
