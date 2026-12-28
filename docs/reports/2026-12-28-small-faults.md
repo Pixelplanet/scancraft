@@ -282,3 +282,95 @@ reason; all reasons are listed (`take(3)` removed). Passes on the fixed tree.
 
 No GPU (render upload arms CPU-tested only), no scanner, no Windows run (cross-check only), no real
 AI models (the segment live tests are ignored without them), no real window clicked through.
+
+## After the review (run 3, 2026-12-28)
+
+The review of `35fb1d06..d03c1b9a` (run 2, branch `agent/j-20261227-214843-3b2a`, nothing pushed)
+returned `FINDINGS: 1 (high 0, medium 1, low 0)`. Each point was checked in the code; what holds is
+fixed below with a test seen failing without the fix.
+
+### F1 (medium): a panic in the model during warm-up leaves the engine "warming up" until restart — holds, fixed in `bf89b593`
+
+Confirmed in the code: `warm_loop` called `load(self)` with no guard, and `warming_live` is cleared
+only on its two normal exits, so a panicking load skipped both. Every later `warm_up_live_with` saw
+the flag, set `rewarm_requested` and returned; `is_live_warming_up()` stayed true, and with an
+object chosen the Scan card said "Getting the AI ready…" while the phase was NeedsClick or Locking,
+with no word that the warm-up had failed. `34afb974` recovered only the slot's mutex. The slot
+itself is not left "in use" after a panic (`is_busy()` reads a poisoned mutex as not busy,
+`peek_current` as empty), so the flag was the only stuck state.
+
+Fix (`bf89b593`, pushed):
+
+- `warm_loop` wraps the load in `catch_unwind(AssertUnwindSafe)`: on a panic the flag is cleared
+  like on every other exit (mirroring the Err exit), the panic is logged as an error, and the
+  failure is noted in plain words ("AI Object could not be started: <reason>") in the new
+  `SharedAiEngine::warm_up_failure` note (poison-recovering lock, like `Slot::lock_recovering`),
+  cleared when a new attempt starts. A drop guard over the whole loop was considered and rejected:
+  on the re-take exit (`warming_live.swap(true)` returning true) the flag belongs to the new
+  thread, and a guard clearing on drop would clobber it.
+- Said in plain words: `object_state` maps NeedsClick/Locking with a chosen object and a noted
+  failure (no warm-up running) to `ObjectState::Held(why)` — the card, the dock and the colour
+  picture say the reason as a warning; `object_phase_message` says it on the pill/caption. While a
+  new warm-up runs, "Getting the AI ready…" wins again (arm order).
+- Only panics are noted, not Err loads: an Err warm-up cleared the flag already, and the worker's
+  own load attempt says an Err in plain words as `LivePhase::Unavailable` (`live_ai.rs`
+  `hold_reason`/`object_on`); the panic had no reporter — the thread died silently.
+
+Tests, each seen failing on the reversion build (base `d03c1b9a` + the new API surface and tests,
+with the behavioural hunks reverted: `warm_loop` without the catch/record/clear, the old
+`object_state`/`object_phase_message` arms):
+
+```
+ai_pack::tests::a_panic_in_the_warm_up_load_clears_the_flag_and_says_the_failure
+  → "the warm-up loop catches a panic in the model load"   (the panic escaped the loop)
+ai_pack::tests::a_warm_up_after_a_panicking_one_runs_instead_of_being_deflected
+  → "the panicking warm-up ends and clears the flag"       (the review's reproduction)
+app::only_object_tests::a_warm_up_that_panicked_is_said_until_a_new_one_runs
+  → left: Finding, right: Held("AI Object could not be started: the model crashed")
+test result: FAILED. 3 passed; 3 failed   (the 3 failed are the new tests; the 3 pre-existing
+                                            warm-up tests passed on both trees)
+```
+
+On the fixed tree all three pass, and the pre-existing warm-up tests are unchanged.
+
+### The review's side notes (not counted) — checked
+
+- **`session_close.rs:1218` panic in the reviewer's unoptimised build: not a fault.** Line 1218 is
+  the test's own deliberate `panic!("driver")` ("A stop that panics is caught"); the panic location
+  is the closure body, and `SessionClose::stop_scanner` catches it (`catch_unwind`,
+  session_close.rs:749). Run in the dev profile: the test passes (`ok. 1 passed`); the printed
+  panic line is the standard hook output of a caught panic. All 19 `session_close::tests` pass in
+  the dev profile.
+- **Esc closes the pass inspector before the object picture** (older than this change): confirmed
+  in the code — the Esc chain in `main.rs` `shortcuts()` closes the inspector before the object
+  picture, regardless of visual stacking, and the chain does not depend on the window size. Whether
+  that is visible depends on the two rects overlapping; measured with a temporary headless test
+  (both open on one captured pass, since removed): at the app's minimum **1100×680 they overlap**
+  (picture [406,138]–[806,537], inspector [262,131]–[542,353]), at 760×700 they overlap as the
+  reviewer found, and in this state they overlap at 1200×800 too (picture [506,198]–[906,597],
+  inspector [262,131]–[542,454]) — the reviewer's no-overlap at 1200×800 came from a different app
+  state. So the overlap does occur at the minimum size without zoom, and one Esc closes the
+  inspector while the picture stays; the reviewer saw the picture raised over the inspector at
+  760×700. Not changed here: not a finding of this review, and the order predates it. For the
+  owner: swapping the two arms (`inspector_open` before `object_picture_open()` in `shortcuts()`)
+  would make Esc close the topmost window first.
+- **Esc with a drop-down open in a tool card** (older): read-only — `shortcuts()` returns early
+  only for name fields, keyboard-wanting widgets, questions, Settings, Setup and the AI dialog; an
+  open egui ComboBox popup is not among them, so Esc can reach the card's own close as well. Not
+  changed (not a finding; pre-existing).
+- **A backdrop click closes the AI Models card**: intended — the card is an egui `Modal` now, like
+  the other modals, and egui closes a modal on a backdrop click.
+
+### Verification (run 3)
+
+- New tests on the fixed tree: 3 passed, plus the 3 pre-existing warm-up tests unchanged.
+- Touched areas in release: `ai_pack::` 31 passed, `only_object` 36 passed, `ai_object` 21 passed.
+- Full suite (the flow command, `cargo test --release -j4 --no-fail-fast -p scancraft-io -p
+  scancraft -- --skip discovery`): **app 1177 passed, 0 failed, 41 ignored** (1174 + the 3 new
+  tests), scancraft-io 146 passed, e2e 1 passed, exit 0.
+- `cargo check --target x86_64-pc-windows-gnu -p scancraft --tests`: **exit 0**; freshness verified
+  by touching `ai_pack.rs`/`only_object_tests.rs` and re-running (recompiled, exit 0).
+- Reversion proof: see F1 above (3 new tests failed, pre-existing passed, on the reverted tree).
+
+Environment for run 3: no GPU, no scanner, no real AI models, no Windows run, no clicked window
+(headless egui tests only).
