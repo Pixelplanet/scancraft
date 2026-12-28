@@ -294,3 +294,7 @@ The joined version (this branch on top of `agent/combined-1228`), depth as recor
 
 Not covered: an object with little print or colour, uneven turning, a live scan. All five recordings show
 objects with print on a turntable that turns evenly.
+
+**Open, found after the join: do not switch it on yet.** Five turntable passes recorded in Feature, replayed as Color with the
+joint fit, are lost from the second picture to the last (plain Color on the first of them loses none). Their first depth
+picture came before the first colour picture, so the model starts without colour landmarks and every later fit is refused.
