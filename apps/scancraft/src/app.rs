@@ -14608,6 +14608,60 @@ pub(crate) mod tests {
         assert!(app.status.contains("points below the plane removed"), "{}", app.status);
     }
 
+    /// Review fix for B3: the points of a shown pass change while Plane Cut is open (frames
+    /// discarded, a check applied, Undo; `passes_changed` is the one entry point for that). The
+    /// card held the sample, the surface and the counts made on the old points, and
+    /// `start_plane_cut_with` returned early because the shown targets are unchanged, so the
+    /// table was never looked for again and the card claimed to delete more points than exist.
+    /// Now the search runs again and the counts follow the new points.
+    #[test]
+    fn plane_cut_looks_for_the_table_again_when_a_shown_pass_loses_points() {
+        let mut app = app();
+        add_fixed_pass(&mut app, 1, plate_with_clutter(4.0), Transform::default());
+        app.settings.plane_isolate = false;
+        open_plane_cut(&mut app);
+        let (_, total_before, _) = app.plane_counts().unwrap();
+        // The clutter is gone, the table and the plate are still there.
+        let kept: Vec<Point3D> = app.passes[0].layer.cloud.points.iter().filter(|p| p.position[2] < 2.5).cloned().collect();
+        assert!(kept.len() < total_before, "the scene loses points");
+        app.passes[0].layer = CloudLayer::new(PointCloud::from_points(kept.clone()), app.generation());
+        app.passes_changed(&[1], "Discarded frame 3");
+        assert_eq!(app.tool, Some(Tool::PlaneCut), "the tool stays open");
+        // The per-frame follow (at the end of poll_jobs) starts the search again; while it runs,
+        // Apply waits for the fresh counts instead of offering the stale ones.
+        app.poll_jobs();
+        assert!(app.busy.is_some(), "the table is looked for again: {}", app.status);
+        assert_eq!(app.plane_apply_blocked(), Some("Finding the table…"));
+        finish_job(&mut app);
+        let (_, total_after, _) = app.plane_counts().unwrap();
+        assert_eq!(total_after, kept.len(), "the count follows the new points, not the old ones");
+        assert_eq!(app.plane_apply_blocked(), None, "{}", app.status);
+    }
+
+    /// The same change with a plane the user placed: the search runs again on the new points and
+    /// the plane stays where the user put it (the must-keep of B3).
+    #[test]
+    fn plane_cut_keeps_a_placed_plane_when_a_shown_pass_loses_points() {
+        let mut app = app();
+        add_fixed_pass(&mut app, 1, plate_with_clutter(4.0), Transform::default());
+        app.settings.plane_isolate = false;
+        open_plane_cut(&mut app);
+        app.raise_plane(2.0);
+        let placed_offset = app.plane_cut.as_ref().unwrap().offset_mm;
+        assert!(app.plane_cut.as_ref().unwrap().placed_by_user(), "the user moved the plane");
+        let kept: Vec<Point3D> = app.passes[0].layer.cloud.points.iter().filter(|p| p.position[2] < 2.5).cloned().collect();
+        app.passes[0].layer = CloudLayer::new(PointCloud::from_points(kept.clone()), app.generation());
+        app.passes_changed(&[1], "Discarded frame 3");
+        app.poll_jobs();
+        assert!(app.busy.is_some(), "the table is looked for again: {}", app.status);
+        finish_job(&mut app);
+        let s = app.plane_cut.as_ref().unwrap();
+        assert_eq!(s.offset_mm, placed_offset, "the plane stays where the user put it");
+        assert!(app.status.contains("the plane stays where you put it"), "{}", app.status);
+        let (_, total_after, _) = app.plane_counts().unwrap();
+        assert_eq!(total_after, kept.len(), "the count follows the new points");
+    }
+
     /// The safety net: the review's table-less object's flat top passes `find_table`, but the cut
     /// would delete most of the scan and most of that is the object's body below the face. Plane
     /// Cut starts at the grid instead; Find Table, the user's own request, still puts it on the
