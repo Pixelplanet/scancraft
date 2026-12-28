@@ -116,7 +116,8 @@ type LostWindow = Option<(u64, u64)>;
 pub struct TruthBackend {
     scene: Arc<SimScene>,
     dilate_px: u32,
-    lost: LostWindow,
+    /// Frames (inclusive, device indices) in which the object is reported lost.
+    lost: Vec<(u64, u64)>,
     /// Whatever is clicked, the turntable and all on it are taken for the object.
     all_that_turns: bool,
     state: Mutex<TruthState>,
@@ -124,16 +125,21 @@ pub struct TruthBackend {
 
 impl TruthBackend {
     pub fn new(scene: Arc<SimScene>, dilate_px: u32) -> Arc<Self> {
-        Self::with_lost_window(scene, dilate_px, None)
+        Self::with_lost_windows(scene, dilate_px, Vec::new())
     }
 
     /// A backend that reports the object lost (IoU below the limit) for the frames of `lost`.
     pub fn with_lost_window(scene: Arc<SimScene>, dilate_px: u32, lost: LostWindow) -> Arc<Self> {
+        Self::with_lost_windows(scene, dilate_px, lost.into_iter().collect())
+    }
+
+    /// The same with several windows (a loss in the middle and at the end of a pass).
+    pub fn with_lost_windows(scene: Arc<SimScene>, dilate_px: u32, lost: Vec<(u64, u64)>) -> Arc<Self> {
         Arc::new(Self { scene, dilate_px, lost, all_that_turns: false, state: Mutex::new(TruthState { object: None, frame: 1 }) })
     }
 
     pub fn of_all_that_turns(scene: Arc<SimScene>, lost: LostWindow) -> Arc<Self> {
-        Arc::new(Self { scene, dilate_px: 0, lost, all_that_turns: true, state: Mutex::new(TruthState { object: None, frame: 1 }) })
+        Arc::new(Self { scene, dilate_px: 0, lost: lost.into_iter().collect(), all_that_turns: true, state: Mutex::new(TruthState { object: None, frame: 1 }) })
     }
 }
 
@@ -156,7 +162,7 @@ impl LiveBackend for TruthBackend {
             fn mask(&self, idx: u64) -> FrameMask {
                 let st = self.0.state.lock().unwrap();
                 let img = self.0.scene.image(st.frame);
-                let lost = self.0.lost.is_some_and(|(a, b)| (a..=b).contains(&st.frame));
+                let lost = self.0.lost.iter().any(|&(a, b)| (a..=b).contains(&st.frame));
                 match st.object {
                     Some(_) if self.0.all_that_turns => {
                         let all = [MockObject::Turntable, MockObject::Vase, MockObject::Canister, MockObject::Block].map(|o| img.mask_of(o, 0));
@@ -262,6 +268,8 @@ pub struct RunSpec {
     pub click_frame: u64,
     /// Frames in which the AI reports the object lost.
     pub lost_frames: LostWindow,
+    /// Further such windows (a loss in the middle and at the end of a pass).
+    pub lost_windows: Vec<(u64, u64)>,
     /// The user changes the "Scene" choice before this frame.
     pub switch_at: Option<(u64, SceneChoice)>,
     /// ... and again before this frame.
@@ -307,7 +315,7 @@ pub enum ContinueBasis {
 
 impl RunSpec {
     pub fn new(scene: &Arc<SimScene>, object: MockObject, choice: SceneChoice, lag: u64, dilate_px: u32) -> Self {
-        Self { scene: Arc::clone(scene), object, choice, lag, dilate_px, click_frame: 1, lost_frames: None, switch_at: None, switch_then: None, ai_off: false, no_erosion: false, continue_at: None, waits: false, mask_at: None, pause: None, colour_ahead: None }
+        Self { scene: Arc::clone(scene), object, choice, lag, dilate_px, click_frame: 1, lost_frames: None, lost_windows: Vec::new(), switch_at: None, switch_then: None, ai_off: false, no_erosion: false, continue_at: None, waits: false, mask_at: None, pause: None, colour_ahead: None }
     }
 }
 
@@ -409,7 +417,9 @@ pub fn run(spec: &RunSpec) -> RunResult {
 
 pub fn run_full(spec: &RunSpec) -> Finished {
     let scene = &spec.scene;
-    let backend = TruthBackend::with_lost_window(Arc::clone(scene), spec.dilate_px, spec.lost_frames);
+    let mut lost: Vec<(u64, u64)> = spec.lost_frames.into_iter().collect();
+    lost.extend(spec.lost_windows.iter().copied());
+    let backend = TruthBackend::with_lost_windows(Arc::clone(scene), spec.dilate_px, lost);
     let state = Arc::new(LiveAiState::with_backend(backend));
     state.set_lockstep(true);
     state.set_sim_lag_frames(spec.lag);
@@ -1265,5 +1275,67 @@ mod tests {
         // against the object-only model.
         let r = run(ContinueBasis::Nothing).result;
         assert!(r.scene_frames > 10 && (r.aligned < 36 || r.lost > 0), "{r:?}");
+    }
+
+    /// The reviewer's scenarios of 2026-12-28 end to end (findings 1 and 2, report
+    /// `docs/reports/2026-12-28-live-fixes.md`): a pass captured on uneven frame times (the POP
+    /// 4's pairs, +56 ms and +255 ms apart) with the object lost in the middle and at the end,
+    /// then replayed exactly and tracked again. The replay must move the masks as the live run
+    /// did and fuse the same frames: no held frame gets into the cloud. On the old code the
+    /// gates were placed by interpolating milliseconds and the pose history was keyed by device
+    /// time, so both checks fail there.
+    #[test]
+    fn uneven_frames_with_a_lost_object_replay_and_track_again_like_live() {
+        let config = ScanConfig { turntable_mode: TurntableMode::HandheldFreeform, ..ScanConfig::default() };
+        let motion = MockMotion { orbit_step_rad: 0.012, period_ms: 66, uneven_period_ms: Some((56, 255)), ..Default::default() };
+        let scene = SimScene::new("uneven lost", config, motion, 60);
+        let mut spec = RunSpec::new(&scene, MockObject::Vase, SceneChoice::ScannerMoves, 3, 0);
+        spec.click_frame = 3;
+        spec.lost_windows = vec![(20, 26), (52, 60)];
+        let finished = run_full(&spec);
+        let dir = temp("uneven-lost");
+        save_pass(&scene, &finished, &dir, 1);
+        // The gates of the live run and the frames they held or only steered.
+        let log = finished.capture.lock().unwrap();
+        let gates: Vec<(u64, GateDecision)> = log
+            .live_masks
+            .iter()
+            .filter_map(|e| match e {
+                LiveMaskEvent::Gate { frame_index, decision, .. } => Some((*frame_index, *decision)),
+                _ => None,
+            })
+            .collect();
+        let live_ms: std::collections::HashSet<u64> = log.rows.iter().map(|r| r.device_ms).collect();
+        let live_rows = log.rows.len();
+        drop(log);
+        let first_masked = gates.iter().find(|(_, d)| *d == GateDecision::Masked).map(|(l, _)| *l).expect("masked frames");
+        assert!(gates.iter().any(|(l, d)| *l > first_masked && *l < 52 && *d != GateDecision::Masked), "a loss in the middle: {gates:?}");
+        assert!(matches!(gates.last(), Some((_, d)) if *d != GateDecision::Masked), "a loss at the end: {gates:?}");
+        // The simulator stamps every frame with its live number, so a gate names an exact time.
+        let ts_of: std::collections::HashMap<u64, u64> = scene.frames.iter().map(|f| (f.frame_index, f.timestamp_ms)).collect();
+        let held_ts: std::collections::HashSet<u64> = gates.iter().filter(|(_, d)| *d == GateDecision::Hold).filter_map(|(l, _)| ts_of.get(l).copied()).collect();
+        let not_fused_ts: std::collections::HashSet<u64> = gates.iter().filter(|(_, d)| *d != GateDecision::Masked).filter_map(|(l, _)| ts_of.get(l).copied()).collect();
+        assert!(not_fused_ts.len() >= 10, "pre-click, mid and trailing frames not fused live: {}", not_fused_ts.len());
+        // Exact replay: the same frames, moved as live moved them.
+        let r = crate::replay::replay_pass(&dir, 1, crate::replay::ReplayFrames::Logged).unwrap();
+        assert!(r.ai_masked_sessions.is_empty(), "the masks were recorded");
+        let c = r.comparison.expect("a comparison");
+        println!("exact replay against live: {c:?}");
+        assert_eq!((r.rows.len(), r.missing), (live_rows, 0));
+        assert!(c.max_translation_mm < 0.05 && c.max_rotation_deg < 0.01 && c.state_differs == 0, "the replay must move as live did: {c:?}");
+        r.tracker.flush();
+        let live = finished.tracker.lock().unwrap();
+        live.flush();
+        assert_eq!(r.tracker.fused_points().len(), live.fused_points().len(), "the same points fused");
+        drop(live);
+        // Tracked again (what Track Again runs: every frame, the gates filled in): every frame
+        // the live run fused is fused again, and no held or track-only frame gets into the cloud.
+        let again = crate::replay::replay_pass_tuned(&dir, 1, crate::replay::ReplayFrames::All, &crate::replay::ReplayTuning { fill_gates: true, ..Default::default() }).unwrap();
+        let again_ms: std::collections::HashSet<u64> = again.rows.iter().map(|r| r.device_ms).collect();
+        println!("live fused {} frames, tracked again {}; held live {}", live_ms.len(), again_ms.len(), held_ts.len());
+        assert!(live_ms.iter().all(|ms| again_ms.contains(ms)), "every frame the live run fused is fused again: {:?}", again.skipped);
+        assert!(again.rows.iter().all(|r| !not_fused_ts.contains(&r.device_ms)), "no held frame gets into the cloud: {:?}", again.skipped);
+        assert!(again.skipped.get("held by the object mask").copied().unwrap_or(0) >= held_ts.len(), "the held frames are held again: {:?}", again.skipped);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
