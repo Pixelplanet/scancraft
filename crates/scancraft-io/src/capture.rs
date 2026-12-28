@@ -224,6 +224,10 @@ pub struct LiveAiSummary {
     /// only the time to submit, and the decoder time holds the wait for all three. 0 in older records.
     pub frames_chained: u64,
     pub frames_skipped_busy: u64,
+    /// Pictures the AI segmented after they had waited for it (one may wait while it keeps up,
+    /// `live_ai.rs`). Missing in older records; omitted when none waited.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frames_waited: Option<u64>,
     pub sam_mean_ms: f32,
     pub sam_preprocess_mean_ms: f32,
     pub sam_vision_mean_ms: f32,
@@ -789,6 +793,7 @@ mod tests {
             frames_segmented: 12,
             frames_chained: 11,
             frames_skipped_busy: 3,
+            frames_waited: Some(5),
             sam_mean_ms: 108.2,
             sam_preprocess_mean_ms: 4.1,
             sam_vision_mean_ms: 52.0,
@@ -805,7 +810,22 @@ mod tests {
             held_by_reason: LiveAiHeldReasons { needs_click: 4, lost: 1, ..Default::default() },
         });
         let encoded = serde_json::to_value(&seg).unwrap();
-        let decoded: CaptureSegment = serde_json::from_value(encoded).unwrap();
+        let decoded: CaptureSegment = serde_json::from_value(encoded.clone()).unwrap();
         assert_eq!(decoded.live_ai_summary, seg.live_ai_summary);
+        assert_eq!(encoded["live_ai_summary"]["frames_waited"], serde_json::json!(5));
+
+        // A record of an older version (no frames_waited) loads unchanged.
+        let mut old = encoded.clone();
+        old["live_ai_summary"].as_object_mut().unwrap().remove("frames_waited");
+        let decoded: CaptureSegment = serde_json::from_value(old).unwrap();
+        assert_eq!(decoded.live_ai_summary.unwrap().frames_waited, None);
+
+        // None waited: the field is omitted, as older records have it.
+        let mut seg = CaptureSegment::default();
+        seg.live_ai_summary = Some(LiveAiSummary { frames_waited: None, ..Default::default() });
+        let encoded = serde_json::to_value(&seg).unwrap();
+        assert!(encoded["live_ai_summary"].get("frames_waited").is_none(), "{encoded}");
+        let decoded: CaptureSegment = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded.live_ai_summary.unwrap().frames_waited, None);
     }
 }

@@ -1561,3 +1561,19 @@ driver 71 + revopoint 213, app 1013 passed, Windows cross-check exit 0. No Windo
   name missing colour as the reason, turntable passes in this mode are refused (0 pictures placed in 32 simulator runs), an
   unreadable `places.bin` survives a save, and the places of a discarded stretch come back with Undo. Stated limit: a print
   that repeats can place the scanner one period off when only one copy was scanned.
+- 2026-12-27 (agent pool, branch `agent/j-20261227-202525-3ff0`) — **One picture may wait for the live AI mask**
+  (`docs/reports/2026-12-27-one-picture-waits.md`): a slot (mutex + condvar) replaces the jobs channel and holds one
+  picture while the measured pace says the AI keeps up (smoothed AI time per answer vs smoothed picture distance,
+  first 3 answers left out, mean of last 8, enter at 90 %, exit at 100 %, 4 samples each); a newer picture takes a
+  waiting one's place; clicks/boxes/resets unchanged and never wait in the slot; reset/pause/AI-off/pace-turn drop a
+  waiter, and a dropped runner only closes the slot so the helper still runs a handed-over picture once before it
+  exits (a click survives a preview restart — without that, two only_object tests stalled one run in four); the reply
+  channel holds two answers; `frames_waited` (optional) in capture.json. 13 simulator tests with a channel-driven
+  stand-in (48/33 ms at 47 ms: 13 of 40 lost before, 4 during the ramp then none, 14 waited; a 120 ms AI identical to
+  today). No GPU, no scanner, no window.
+- 2026-12-28 (agent pool, branch `agent/j-20261227-202525-3ff0`, run 3) — **Review fixes for one-picture-waits**
+  (`docs/reports/2026-12-27-one-picture-waits.md`, section "After the review"; all five findings held): `drop_waiting`
+  never destroys a handed-over click/box/reset (a pause dropped it in the same worker iteration); a new lock that
+  cannot go through drops the old lock's waiting picture at once; the gap estimate is the median of the window (one
+  long gap no longer makes a slow AI "keep up"); the pace samples total_ms + anchor_ms; tests pin the enter limit,
+  the exit limit and the warm-up. 19 `live_ai_wait` tests, each new one seen failing with its fix reverted.

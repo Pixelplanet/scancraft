@@ -13,8 +13,8 @@
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
-use std::sync::mpsc::{Receiver, SyncSender, TrySendError};
-use std::sync::{Arc, Mutex};
+use std::sync::mpsc::Receiver;
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{Color32, ColorImage};
@@ -337,6 +337,15 @@ pub struct LiveAiState {
     sim_lag_frames: AtomicU64,
     #[cfg(test)]
     always_wait: AtomicBool,
+    /// Tests: never let a picture wait (today's behaviour), to compare against.
+    #[cfg(test)]
+    force_no_wait: AtomicBool,
+    /// Tests: where the helper reports that it waits for a picture (set before [`LiveAiRunner::new`]).
+    #[cfg(test)]
+    idle_signal: Mutex<Option<std::sync::mpsc::Sender<HelperEvent>>>,
+    /// Tests: where the helper reports its exit (set before [`LiveAiRunner::new`]).
+    #[cfg(test)]
+    exit_signal: Mutex<Option<std::sync::mpsc::Sender<()>>>,
 }
 
 /// One prompt of the lock, as it was recorded.
@@ -372,6 +381,12 @@ impl LiveAiState {
             sim_lag_frames: AtomicU64::new(0),
             #[cfg(test)]
             always_wait: AtomicBool::new(false),
+            #[cfg(test)]
+            force_no_wait: AtomicBool::new(false),
+            #[cfg(test)]
+            idle_signal: Mutex::new(None),
+            #[cfg(test)]
+            exit_signal: Mutex::new(None),
         }
     }
 
@@ -397,6 +412,24 @@ impl LiveAiState {
     #[cfg(test)]
     pub fn set_always_wait(&self) {
         self.always_wait.store(true, Ordering::SeqCst);
+    }
+
+    /// Tests: never let a picture wait (today's behaviour), to compare a run against.
+    #[cfg(test)]
+    pub fn set_force_no_wait(&self, on: bool) {
+        self.force_no_wait.store(on, Ordering::SeqCst);
+    }
+
+    /// Tests: the helper reports each time it waits for a picture (must be set before the runner).
+    #[cfg(test)]
+    pub fn set_idle_signal(&self, tx: std::sync::mpsc::Sender<HelperEvent>) {
+        *lock(&self.idle_signal) = Some(tx);
+    }
+
+    /// Tests: the helper reports its exit (must be set before the runner).
+    #[cfg(test)]
+    pub fn set_exit_signal(&self, tx: std::sync::mpsc::Sender<()>) {
+        *lock(&self.exit_signal) = Some(tx);
     }
 
     /// Tests and benchmarks: the AI answers each frame this many frames late and is busy until
@@ -515,6 +548,123 @@ struct Job {
     /// Which lock this frame belongs to: an answer of an older one is dropped.
     epoch: u64,
 }
+
+/// The one picture that may wait for the AI, shared with the helper thread. This replaces the
+/// rendezvous channel (`sync_channel(0)` + `try_send`), which let a picture through only while the
+/// helper waited for one, so a picture that arrived while the AI was busy was lost. Now one
+/// picture can wait — but only while the AI keeps up ([`Pace`]); a queue was removed on purpose
+/// when the AI was slower than the scanner, because it only made every mask older. The helper
+/// takes a waiting picture the moment it is free, without a new call from the scan worker.
+pub(crate) struct JobSlot {
+    state: Mutex<SlotState>,
+    cv: Condvar,
+    /// Tests: where the helper reports each time it waits for a picture.
+    #[cfg(test)]
+    idle_tx: Mutex<Option<std::sync::mpsc::Sender<HelperEvent>>>,
+    /// Tests: where the helper reports its exit.
+    #[cfg(test)]
+    exit_tx: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+}
+
+struct SlotState {
+    /// The picture waiting for the AI, or handed over and not yet taken. Never more than one.
+    waiting: Option<Job>,
+    /// The helper is blocked waiting for a picture.
+    helper_waiting: bool,
+    /// The runner is gone or the helper has died: no picture may be sent.
+    closed: bool,
+}
+
+impl JobSlot {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(SlotState { waiting: None, helper_waiting: false, closed: false }),
+            cv: Condvar::new(),
+            #[cfg(test)]
+            idle_tx: Mutex::new(None),
+            #[cfg(test)]
+            exit_tx: Mutex::new(None),
+        }
+    }
+
+    /// Tests: whether the slot is closed and holds no picture.
+    #[cfg(test)]
+    pub(crate) fn closed_and_empty(&self) -> bool {
+        let st = lock(&self.state);
+        st.closed && st.waiting.is_none()
+    }
+}
+
+/// An answer of the helper, with whether its picture had waited for the AI.
+struct HelperReply {
+    epoch: u64,
+    waited: bool,
+    reply: Reply,
+}
+
+/// Tests: what the helper reports about its state, on one channel shared with the stand-in model.
+#[cfg(test)]
+#[derive(Debug)]
+pub(crate) enum HelperEvent {
+    /// The stand-in model started a call for this device frame (the AI is busy now).
+    Busy { device_index: u64, call: usize },
+    /// The helper is waiting for a picture (the AI is idle).
+    Idle,
+}
+
+/// Where a picture went when the worker offered it to the AI.
+enum Sent {
+    /// Handed to the helper (directly or into the waiting slot).
+    Ok,
+    /// One picture waited already and the newer one took its place; the older one never reaches
+    /// the AI (it has no request of its own to carry on).
+    Replaced,
+    /// The AI is busy and no picture may wait: the picture comes back (today's full channel).
+    Busy(Job),
+    /// The helper is gone.
+    Gone,
+}
+
+/// The measured pace of the AI against the scanner, and whether one picture may wait for it.
+/// Samples come from the answers (the helper's time per picture: the model's total_ms plus the
+/// anchor work around the call) and from the device timestamps (the distance between pictures).
+/// The AI times are smoothed as the mean of the last pictures (one slow answer turns waiting off —
+/// the safe direction), the gaps as their middle value (one long gap must not read as a slower
+/// scanner — see [`LiveAiRunner::pace_gap_estimate`]). Waiting starts only with clear headroom and
+/// stops as soon as the average no longer fits; between the two limits the state stays, so the
+/// decision cannot flap from picture to picture.
+struct Pace {
+    /// Helper times of the last pictures (model total_ms + anchor_ms), ms.
+    ai_ms: VecDeque<f32>,
+    /// Measured distances between the last pictures, ms.
+    gap_ms: VecDeque<f32>,
+    /// AI times still left out: the first pictures after loading are slower (the model warms up).
+    warmup_left: u32,
+    /// Device timestamp of the previous picture (0: none yet).
+    last_ts_ms: u64,
+    /// Whether one picture may wait right now.
+    allowed: bool,
+}
+
+impl Default for Pace {
+    fn default() -> Self {
+        Self { ai_ms: VecDeque::new(), gap_ms: VecDeque::new(), warmup_left: PACE_WARMUP_PICTURES, last_ts_ms: 0, allowed: false }
+    }
+}
+
+/// Pictures of a runner whose AI time is left out of the pace (the model warms up after loading).
+const PACE_WARMUP_PICTURES: u32 = 3;
+/// Pictures in each smoothed window.
+const PACE_WINDOW: usize = 8;
+/// Samples each window needs before waiting may start.
+const PACE_MIN_SAMPLES: usize = 4;
+/// Waiting starts when the smoothed AI time is at most this share of the smoothed picture
+/// distance: 10 % headroom, because a waiting picture's mask comes up to one AI time later and
+/// the average must clearly fit (48/33 ms at one picture every 47 ms has 14 %).
+const PACE_ENTER_SHARE: f32 = 0.9;
+/// Waiting stops when the smoothed AI time reaches the smoothed picture distance: the average no
+/// longer fits, and a waiting picture would make every mask older (why the queue was removed).
+const PACE_EXIT_SHARE: f32 = 1.0;
 
 /// A segmentation result for one frame.
 pub struct LiveMaskOutput {
@@ -699,6 +849,8 @@ struct LiveStats {
     frames_segmented: u64,
     frames_chained: u64,
     frames_skipped_busy: u64,
+    /// Pictures the AI segmented after they had waited for it.
+    frames_waited: u64,
     sam_sum_ms: f64,
     sam_preprocess_sum_ms: f64,
     sam_vision_sum_ms: f64,
@@ -730,6 +882,7 @@ impl LiveStats {
             frames_segmented: self.frames_segmented,
             frames_chained: self.frames_chained,
             frames_skipped_busy: self.frames_skipped_busy,
+            frames_waited: (self.frames_waited > 0).then_some(self.frames_waited),
             sam_mean_ms: mean_seg(self.sam_sum_ms),
             sam_preprocess_mean_ms: mean_seg(self.sam_preprocess_sum_ms),
             sam_vision_mean_ms: mean_seg(self.sam_vision_sum_ms),
@@ -780,8 +933,8 @@ pub enum ObjectOn {
 /// keeps its newest answer, decides what may be fused.
 pub struct LiveAiRunner {
     state: Arc<LiveAiState>,
-    jobs: SyncSender<Job>,
-    replies: Receiver<(u64, Reply)>,
+    slot: Arc<JobSlot>,
+    replies: Receiver<HelperReply>,
     epoch: u64,
     latest: Option<Result<LiveMaskOutput, String>>,
     pending_prompt: bool,
@@ -791,6 +944,8 @@ pub struct LiveAiRunner {
     held: u64,
     masked: u64,
     stats: LiveStats,
+    /// The measured pace of the AI against the scanner ([`Pace`]).
+    pace: Pace,
     recent_rgb: VecDeque<(u64, u64, RgbImage)>,
     /// The newest answers of the current lock, by frame.
     answers: VecDeque<Answer>,
@@ -801,7 +956,7 @@ pub struct LiveAiRunner {
     /// The newest mask a recorded event holds (masks are recorded once, when first used).
     last_recorded_seq: Option<u64>,
     /// Tests: answers held back until their frame is due (`LiveAiState::set_sim_lag_frames`).
-    delayed: VecDeque<(u64, u64, Reply)>,
+    delayed: VecDeque<(u64, u64, bool, Reply)>,
     /// What the tracker sees of the frame being gated (set by the worker before [`Self::gate`]).
     basis: TrackBasis,
     /// The tracker has followed this pass before (its pose history may have been dropped since).
@@ -818,14 +973,66 @@ pub struct LiveAiRunner {
 impl LiveAiRunner {
     pub fn new(state: Arc<LiveAiState>) -> Self {
         let lockstep = state.lockstep.load(Ordering::SeqCst);
-        // No queue: a job is only taken while the helper waits for one, so the AI always starts on
-        // the newest picture. With room for one, every picture first waited out the answer before it
-        // and its mask came a whole answer later than it had to (7.5 pictures old instead of 4.5).
-        let (jobs, job_rx) = std::sync::mpsc::sync_channel::<Job>(0);
-        let (reply_tx, replies) = std::sync::mpsc::sync_channel::<(u64, Reply)>(1);
+        // One picture may wait for the AI, but only while it keeps up (`Pace`): a queue was removed
+        // on purpose when the AI was slower than the scanner, because it only made every mask older.
+        // The slot holds at most one picture; the helper takes it the moment it is free, without a
+        // new call from the scan worker. A picture that arrives while one waits takes its place, so
+        // the AI keeps working on the newest picture, as it always did.
+        let slot = Arc::new(JobSlot::new());
+        #[cfg(test)]
+        {
+            *lock(&slot.idle_tx) = lock(&state.idle_signal).take();
+            *lock(&slot.exit_tx) = lock(&state.exit_signal).take();
+        }
+        // Two answers can pile up between two calls of the scan worker (the picture in work and the
+        // one that waited); the channel holds both, so no answer is dropped any more.
+        let (reply_tx, replies) = std::sync::mpsc::sync_channel::<HelperReply>(2);
+        let helper_slot = Arc::clone(&slot);
         let helper_state = Arc::clone(&state);
         std::thread::spawn(move || {
-            while let Ok(job) = job_rx.recv() {
+            // Closes the slot when the thread exits for any reason (also a panic in the model): a
+            // waiting picture is dropped and the worker's sends fail instead of piling up.
+            struct CloseOnExit(Arc<JobSlot>);
+            impl Drop for CloseOnExit {
+                fn drop(&mut self) {
+                    let mut st = lock(&self.0.state);
+                    st.closed = true;
+                    st.waiting = None;
+                    self.0.cv.notify_all();
+                    #[cfg(test)]
+                    if let Some(tx) = lock(&self.0.exit_tx).take() {
+                        let _ = tx.send(());
+                    }
+                }
+            }
+            let _guard = CloseOnExit(Arc::clone(&helper_slot));
+            // Whether the helper just ran a job: a picture it then takes from the slot has waited.
+            let mut after_job = false;
+            loop {
+                let (job, waited) = {
+                    let mut st = lock(&helper_slot.state);
+                    loop {
+                        if let Some(job) = st.waiting.take() {
+                            st.helper_waiting = false;
+                            helper_slot.cv.notify_all();
+                            break (Some(job), after_job);
+                        }
+                        if st.closed {
+                            st.helper_waiting = false;
+                            break (None, false);
+                        }
+                        if !st.helper_waiting {
+                            st.helper_waiting = true;
+                            after_job = false;
+                            #[cfg(test)]
+                            if let Some(tx) = lock(&helper_slot.idle_tx).as_ref() {
+                                let _ = tx.send(HelperEvent::Idle);
+                            }
+                        }
+                        st = helper_slot.cv.wait(st).unwrap_or_else(|e| e.into_inner());
+                    }
+                };
+                let Some(job) = job else { break };
                 let mut reply = None;
                 let backend = Arc::clone(&helper_state.backend);
                 let session = backend.with_session(&mut |seg, meta| {
@@ -836,17 +1043,18 @@ impl LiveAiRunner {
                     (Err(e), _) => Reply::Failed(e),
                     (Ok(()), None) => Reply::Failed("Live AI session gave no result".to_string()),
                 };
-                // A reply the worker has not taken yet is dropped; the next frame brings a newer one.
-                let reply = (job.epoch, reply);
-                let sent = if lockstep { reply_tx.send(reply).map_err(|_| ()) } else { reply_tx.try_send(reply).map_err(|_| ()) };
+                let msg = HelperReply { epoch: job.epoch, waited, reply };
+                // A reply the worker never takes is dropped, as before.
+                let sent = if lockstep { reply_tx.send(msg).map_err(|_| ()) } else { reply_tx.try_send(msg).map_err(|_| ()) };
                 if sent.is_err() && lockstep {
                     break;
                 }
+                after_job = true;
             }
         });
         Self {
             state,
-            jobs,
+            slot,
             replies,
             epoch: 0,
             latest: None,
@@ -857,6 +1065,7 @@ impl LiveAiRunner {
             held: 0,
             masked: 0,
             stats: LiveStats::default(),
+            pace: Pace::default(),
             recent_rgb: VecDeque::with_capacity(8),
             answers: VecDeque::new(),
             eroded_cache: None,
@@ -896,6 +1105,142 @@ impl LiveAiRunner {
         let mapped = self.index_offset + device_index.saturating_sub(first);
         self.state.index_floor.fetch_max(mapped + 1, Ordering::SeqCst);
         mapped
+    }
+
+    /// Takes one answer of the helper: counts a picture that waited, samples the AI's time for the
+    /// pace, and applies the answer.
+    fn take_helper_reply(&mut self, msg: HelperReply) {
+        if msg.waited && matches!(&msg.reply, Reply::Mask(_)) {
+            self.stats.frames_waited += 1;
+        }
+        if let Reply::Mask(out) = &msg.reply {
+            if out.timings.total_ms > 0.0 {
+                // The model's total_ms leaves out the work run_job does around the call (the mask
+                // anchor, measured in anchor_ms): the helper is busy for both, so the pace counts
+                // both. With total_ms alone, an AI whose real per-picture time exceeds the picture
+                // distance still looks like it keeps up — every picture would wait, the masks
+                // would get older, and the pace would never switch off. (The whole-job wall time
+                // cannot be sampled here: the stand-in tests must control the sampled times, and a
+                // wall clock would make them depend on machine load.)
+                self.pace_ai_answered(out.timings.total_ms + out.anchor_ms);
+            }
+        }
+        self.take_reply(msg.epoch, msg.reply);
+    }
+
+    /// A picture arrived: sample the distance to the previous one and update the wait decision.
+    fn pace_picture_arrived(&mut self, timestamp_ms: u64) {
+        if timestamp_ms > 0 {
+            if self.pace.last_ts_ms > 0 {
+                let gap = timestamp_ms.saturating_sub(self.pace.last_ts_ms);
+                if gap > 0 {
+                    if self.pace.gap_ms.len() == PACE_WINDOW {
+                        self.pace.gap_ms.pop_front();
+                    }
+                    self.pace.gap_ms.push_back(gap as f32);
+                }
+            }
+            self.pace.last_ts_ms = timestamp_ms;
+        }
+        self.pace_update_allowed();
+    }
+
+    /// The AI answered: sample its reported time for this picture.
+    fn pace_ai_answered(&mut self, total_ms: f32) {
+        if total_ms <= 0.0 {
+            return; // not measured (a stand-in reports 0)
+        }
+        if self.pace.warmup_left > 0 {
+            self.pace.warmup_left -= 1;
+            return;
+        }
+        if self.pace.ai_ms.len() == PACE_WINDOW {
+            self.pace.ai_ms.pop_front();
+        }
+        self.pace.ai_ms.push_back(total_ms);
+        self.pace_update_allowed();
+    }
+
+    fn pace_mean(window: &VecDeque<f32>) -> Option<f32> {
+        (!window.is_empty()).then(|| window.iter().sum::<f32>() / window.len() as f32)
+    }
+
+    /// The middle of the gap window (the mean of the two middle values). A single long gap — a
+    /// pause, a hiccup — must not read as "the scanner slowed down": with the mean it would
+    /// inflate the estimate for the next eight pictures, and a slow AI would look like it keeps
+    /// up, so pictures would wait and its masks would get older than today's behaviour (no
+    /// waiting). The AI side keeps the mean on purpose: one slow answer turns waiting off, which
+    /// is the safe direction.
+    fn pace_gap_estimate(window: &VecDeque<f32>) -> Option<f32> {
+        if window.is_empty() {
+            return None;
+        }
+        let mut sorted: Vec<f32> = window.iter().copied().collect();
+        sorted.sort_by(f32::total_cmp);
+        let mid = sorted.len() / 2;
+        Some(if sorted.len() % 2 == 1 { sorted[mid] } else { (sorted[mid - 1] + sorted[mid]) / 2.0 })
+    }
+
+    /// The two limits: waiting starts only with headroom and stops as soon as the average no longer
+    /// fits. Between them the state stays, so a value hovering at the edge cannot flap.
+    fn pace_update_allowed(&mut self) {
+        let (Some(ai), Some(gap)) = (Self::pace_mean(&self.pace.ai_ms), Self::pace_gap_estimate(&self.pace.gap_ms)) else {
+            return;
+        };
+        if self.pace.allowed {
+            if ai >= gap * PACE_EXIT_SHARE {
+                self.pace.allowed = false;
+                // Not keeping up: exactly today's behaviour, and no picture waits.
+                self.drop_waiting();
+            }
+        } else if self.pace.ai_ms.len() >= PACE_MIN_SAMPLES && self.pace.gap_ms.len() >= PACE_MIN_SAMPLES && ai <= gap * PACE_ENTER_SHARE {
+            self.pace.allowed = true;
+        }
+    }
+
+    /// Whether a plain picture may wait for the AI right now.
+    fn pace_allows_wait(&self) -> bool {
+        #[cfg(test)]
+        if self.state.force_no_wait.load(Ordering::SeqCst) {
+            return false;
+        }
+        self.pace.allowed
+    }
+
+    /// Drops the picture waiting for the AI, if any, and counts it as skipped: it arrived while the
+    /// AI was busy and never reaches it. Called when the picture became worthless (a reset, a pause,
+    /// AI Object off, the pace turning). Never more than one picture can be waiting.
+    ///
+    /// A job that carries a user request (a click, box or reset) is never dropped here: it went
+    /// through as `Sent::Ok` and its prompt is already recorded, so destroying it would lose the
+    /// request while the runner believes it is on its way. The worker calls this in the same
+    /// iteration that handed a click over (a pause drops the waiting picture), and the click would
+    /// never reach the AI. Such a job runs when the helper is free; an answer of an older lock is
+    /// dropped by the epoch.
+    pub fn drop_waiting(&mut self) {
+        let mut st = lock(&self.slot.state);
+        if st.waiting.as_ref().is_some_and(|j| j.actions.is_empty() && !j.reset) {
+            st.waiting = None;
+            self.stats.frames_skipped_busy += 1;
+        }
+    }
+
+    /// Tests: the device frame of the picture waiting for the AI, if any.
+    #[cfg(test)]
+    pub fn waiting_device_index(&self) -> Option<u64> {
+        lock(&self.slot.state).waiting.as_ref().map(|j| j.device_index)
+    }
+
+    /// Tests: whether one picture may wait right now.
+    #[cfg(test)]
+    pub fn pace_allowed(&self) -> bool {
+        self.pace.allowed
+    }
+
+    /// Tests: keeps the slot (to check after the runner is gone that it was closed and emptied).
+    #[cfg(test)]
+    pub fn slot_handle(&self) -> Arc<JobSlot> {
+        Arc::clone(&self.slot)
     }
 
     fn take_reply(&mut self, epoch: u64, reply: Reply) {
@@ -965,16 +1310,21 @@ impl LiveAiRunner {
             self.answers.clear();
             self.eroded_cache = None;
             self.delayed.clear();
+            // AI Object is off: no picture waits, and the pace starts over when it comes back on.
+            self.drop_waiting();
+            self.pace.gap_ms.clear();
+            self.pace.last_ts_ms = 0;
+            self.pace.allowed = false;
             return;
         }
         let lockstep = self.state.lockstep.load(Ordering::SeqCst);
-        while let Ok((epoch, reply)) = self.replies.try_recv() {
-            self.take_reply(epoch, reply);
+        while let Ok(msg) = self.replies.try_recv() {
+            self.take_helper_reply(msg);
         }
         // Tests: an answer that is not due yet stays with the helper.
-        while self.delayed.front().is_some_and(|(due, _, _)| *due <= device_index) {
-            if let Some((_, epoch, reply)) = self.delayed.pop_front() {
-                self.take_reply(epoch, reply);
+        while self.delayed.front().is_some_and(|(due, _, _, _)| *due <= device_index) {
+            if let Some((_, epoch, waited, reply)) = self.delayed.pop_front() {
+                self.take_helper_reply(HelperReply { epoch, waited, reply });
             }
         }
         let (actions, reset) = {
@@ -987,6 +1337,8 @@ impl LiveAiRunner {
             self.answers.clear();
             self.pending_prompt = false;
             self.eroded_cache = None;
+            // A picture waiting for the AI belongs to the old lock: it is worthless now.
+            self.drop_waiting();
         }
         if let Some(img) = rgb {
             if self.recent_rgb.back().is_none_or(|(idx, _, _)| *idx != device_index) {
@@ -1003,6 +1355,8 @@ impl LiveAiRunner {
             }
             return;
         };
+        // A picture arrived: measure the distance to the previous one for the wait decision.
+        self.pace_picture_arrived(timestamp_ms);
         #[cfg(test)]
         if self.state.sim_lag_frames.load(Ordering::SeqCst) > 0 && !self.delayed.is_empty() {
             // The simulated AI is still busy with an earlier frame: what was asked waits for it,
@@ -1067,16 +1421,63 @@ impl LiveAiRunner {
         } else {
             None
         };
-        let sent = if lockstep {
-            self.jobs.send(job).map_err(|_| None)
-        } else {
-            self.jobs.try_send(job).map_err(|e| match e {
-                TrySendError::Full(job) => Some(job),
-                TrySendError::Disconnected(_) => None,
-            })
+        // Where the picture goes: to the helper directly, into the one waiting slot, or back.
+        let action_job = job.reset || !job.actions.is_empty();
+        let may_wait = !action_job && self.pace_allows_wait();
+        let sent = {
+            let mut st = lock(&self.slot.state);
+            if st.closed {
+                Sent::Gone
+            } else if lockstep {
+                // Tests: each frame is segmented before it is processed. Hand the picture over and
+                // wait until the helper has taken it (a blocking send, as before).
+                debug_assert!(st.waiting.is_none(), "lockstep hands over one picture at a time");
+                st.waiting = Some(job);
+                self.slot.cv.notify_one();
+                while st.waiting.is_some() && !st.closed {
+                    st = self.slot.cv.wait(st).unwrap_or_else(|e| e.into_inner());
+                }
+                if st.closed {
+                    Sent::Gone
+                } else {
+                    Sent::Ok
+                }
+            } else if action_job {
+                // A click, box or reset goes exactly as before: through only while the helper waits
+                // for a picture, otherwise back to travel with the next one. So a new lock never
+                // finds a waiting picture of the old one (the slot is empty when it gets through).
+                if st.waiting.is_none() && st.helper_waiting {
+                    st.waiting = Some(job);
+                    self.slot.cv.notify_one();
+                    Sent::Ok
+                } else {
+                    Sent::Busy(job)
+                }
+            } else if st.waiting.is_some() {
+                if may_wait && !st.helper_waiting {
+                    // One picture waits already: the newer one takes its place, so the AI keeps
+                    // working on the newest picture; the older one never reaches the AI.
+                    st.waiting = Some(job);
+                    self.slot.cv.notify_one();
+                    Sent::Replaced
+                } else {
+                    Sent::Busy(job)
+                }
+            } else if st.helper_waiting {
+                st.waiting = Some(job);
+                self.slot.cv.notify_one();
+                Sent::Ok
+            } else if may_wait {
+                // The AI is busy but keeps up: this one picture may wait for it.
+                st.waiting = Some(job);
+                self.slot.cv.notify_one();
+                Sent::Ok
+            } else {
+                Sent::Busy(job)
+            }
         };
         match sent {
-            Ok(()) => {
+            Sent::Ok => {
                 if let Some((fidx, ts, is_reset, sent_actions)) = dispatched_prompt {
                     use scancraft_io::live_mask::{LiveMaskEvent, PromptKind};
                     if is_reset {
@@ -1118,31 +1519,41 @@ impl LiveAiRunner {
                     self.pending_prompt = true;
                 }
                 if lockstep {
-                    if let Ok((epoch, reply)) = self.replies.recv_timeout(Duration::from_secs(10)) {
+                    if let Ok(msg) = self.replies.recv_timeout(Duration::from_secs(10)) {
                         #[cfg(test)]
                         let lag = self.state.sim_lag_frames.load(Ordering::SeqCst);
                         #[cfg(not(test))]
                         let lag = 0u64;
                         if lag > 0 {
-                            self.delayed.push_back((device_index + lag, epoch, reply));
+                            self.delayed.push_back((device_index + lag, msg.epoch, msg.waited, msg.reply));
                         } else {
-                            self.take_reply(epoch, reply);
+                            self.take_helper_reply(msg);
                         }
                     }
                 }
             }
+            Sent::Replaced => {
+                // The older waiting picture never reaches the AI: it arrived while the AI was busy.
+                self.stats.frames_skipped_busy += 1;
+            }
             // The AI is still busy with the last frame: the request is not lost, it goes with
             // the next one.
-            Err(Some(job)) => {
+            Sent::Busy(job) => {
                 self.stats.frames_skipped_busy += 1;
                 if wants_prompt {
                     self.epoch -= 1;
+                    // The user chose a new object: a picture waiting for the AI belongs to the old
+                    // one and is worthless now. Dropping it also lets the helper go idle after its
+                    // current call, so the new lock travels with the next picture one AI time
+                    // earlier instead of behind the old lock's picture. (drop_waiting never
+                    // destroys a job that carries a request of its own.)
+                    self.drop_waiting();
                 }
                 if !job.actions.is_empty() || job.reset {
                     lock(&self.state.pending).requeue(job.actions, job.reset);
                 }
             }
-            Err(None) => {}
+            Sent::Gone => {}
         }
     }
 
@@ -1522,6 +1933,20 @@ impl LiveAiRunner {
             h.sam_ms = sam_ms;
             h.erode_px = 0;
         });
+    }
+}
+
+impl Drop for LiveAiRunner {
+    fn drop(&mut self) {
+        // The stream is over: the helper must not wait for a picture that never comes. A picture
+        // already handed over stays in the slot: the helper takes a waiting picture before it
+        // looks at `closed`, so it still runs this one and then exits (its answer dies with this
+        // runner). Dropping the picture here instead could lose a click: a preview that restarts
+        // (the large picture does) drops its runner right after handing the click over, and the
+        // next runner would never see it.
+        let mut st = lock(&self.slot.state);
+        st.closed = true;
+        self.slot.cv.notify_all();
     }
 }
 

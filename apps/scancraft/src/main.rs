@@ -39,6 +39,8 @@ mod live_ai_bench;
 mod live_ai_recorded;
 #[cfg(test)]
 mod live_ai_truth;
+#[cfg(test)]
+mod live_ai_wait;
 mod logfile;
 mod model;
 mod object_masks;
