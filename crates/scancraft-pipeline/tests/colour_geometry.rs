@@ -1382,3 +1382,139 @@ fn a_locating_pass_is_not_placed_by_shape_alone() {
         assert_eq!(shape, [true, false, false], "version {version}");
     }
 }
+
+// The review of going on by shape (report "After the review of going on by shape").
+
+/// One picture of a [`v4_pass`].
+struct Step {
+    i: u64,
+    lost: bool,
+    shape_only: bool,
+    /// Turn error against the first placed picture, degrees (0 when lost).
+    off: f32,
+    keyframe: bool,
+}
+
+/// A version-4 pass without a support; `dark` pictures have a black colour image. `look` may act on
+/// the tracker before each picture.
+fn v4_pass(motion: &MockMotion, near: f32, far: f32, frames: u64, dark: impl Fn(u64) -> bool, mut look: impl FnMut(u64, &mut Tracker)) -> Vec<Step> {
+    let config = color_config(TurntableMode::TurntableContinuous);
+    let options = PipelineOptions { colour_geometry: ColourGeometryOptions::for_capture_version(4).unwrap(), ..off() };
+    let mut pipeline = pipeline_with(&config, near, far, &options).unwrap();
+    pipeline.force_turntable_no_support(None);
+    let mut tracker = Tracker::with_config(TrackerConfig { fusion_voxel_mm: 0.8, imu_to_sensor: Some(Quat::IDENTITY), ..TrackerConfig::default() });
+    let mut to_truth = None;
+    (1..=frames)
+        .map(|i| {
+            look(i, &mut tracker);
+            let mut frame = MockDevice::scan_frame(&config, motion, i);
+            if dark(i) {
+                frame.color.as_mut().unwrap().image.data.fill(0);
+            }
+            let status = pipeline.process(&frame, &mut tracker).unwrap();
+            let lost = status.state == TrackingState::Lost;
+            let shape_only = pipeline.pose.as_ref().unwrap().shape_only();
+            let off = if lost {
+                0.0
+            } else {
+                let truth = MockDevice::scan_truth(&config, motion, i).rotation;
+                let est = status.current_pose.rotation;
+                (*to_truth.get_or_insert_with(|| truth * est.inverse()) * est).angle_between(truth).to_degrees()
+            };
+            Step { i, lost, shape_only, off, keyframe: status.keyframe.is_some() }
+        })
+        .collect()
+}
+
+fn wrong_keyframes(run: &[Step]) -> usize {
+    run.iter().filter(|s| s.keyframe && s.off > 3.0).count()
+}
+
+/// Review F1: a square box looks the same turned by 90 degrees. Seen face-on its surface does not
+/// hold a picture, which is dropped; after that only colour brings the pass back. It came back by
+/// shape on the next face, 90 degrees off, and the colour map was grown there.
+#[test]
+fn a_box_lost_without_print_comes_back_only_by_its_colour() {
+    let _guard = RUN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut motion = sc2_motion(2.0);
+    motion.vase_offset_mm = [0.0, 0.0];
+    motion.vase_box_mm = [28.0, 80.0];
+    motion.camera_distance_mm = Some(170.0);
+    // A full turn, so that the sides colour has seen come round again with their print.
+    let run = v4_pass(&motion, VASE_NEAR_MM, 260.0, 230, |i| (41..100).contains(&i), |_, _| {});
+    let lost_at = run.iter().find(|s| s.lost).expect("seen face-on, the box is not held by its surface").i;
+    let back = run.iter().filter(|s| s.i > lost_at && !s.lost).count();
+    println!("lost at {lost_at}, {back} placed after that, {} wrong keyframes", wrong_keyframes(&run));
+    // The gate on each picture's own surface: without it the face-on pictures follow the velocity.
+    assert!(lost_at < 100, "lost at {lost_at}");
+    assert_eq!(wrong_keyframes(&run), 0);
+    assert!(run.iter().all(|s| s.off <= 3.0), "placed wrongly");
+    assert!(run.iter().all(|s| !(s.i > lost_at && s.shape_only && !s.lost)), "placed by shape after a loss");
+    assert!(back > 20, "colour brings it back: {back} placed");
+}
+
+/// Review F2: noise adds information to the turn a round part does not show, so a roughly measured
+/// jar passed the limit, was placed at "no motion" without print and ended 58 degrees off.
+#[test]
+fn a_noisy_round_part_does_not_count_as_holding_its_turn() {
+    let _guard = RUN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut motion = sc2_motion(1.5);
+    motion.vase_offset_mm = [0.0, 0.0];
+    motion.camera_distance_mm = Some(170.0);
+    motion.depth_noise_mm = 0.8;
+    let mut said_holds = false;
+    let run = v4_pass(&motion, VASE_NEAR_MM, 260.0, 100, |i| (51..81).contains(&i), |i, tracker| {
+        said_holds |= i <= 51 && tracker.shape_holds();
+    });
+    let by_shape = run.iter().filter(|s| s.shape_only).count();
+    let worst = run.iter().map(|s| s.off).fold(0.0, f32::max);
+    println!("{by_shape} by shape, worst {worst:.1} deg");
+    assert!(!said_holds && by_shape == 0, "{by_shape} by shape");
+    // What drifts while the print is in view (3.5 degrees at this noise) is not this rule's.
+    assert!(worst < 6.0, "worst {worst}");
+}
+
+/// A shaped part is not yet known to hold its turn before 30 pictures have said so.
+#[test]
+fn a_part_is_not_known_to_hold_before_thirty_pictures() {
+    let _guard = RUN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let motion = MockMotion { turntable_step_rad: 1.0f32.to_radians(), ..MockMotion::default() };
+    let run = v4_pass(&motion, 150.0, 450.0, 26, |i| i >= 22, |_, _| {});
+    assert!(run.iter().all(|s| !s.shape_only), "{} by shape", run.iter().filter(|s| s.shape_only).count());
+}
+
+/// After Pause nothing is known about the shape any more, also for the first picture, which is
+/// judged before the history is cleared.
+#[test]
+fn after_a_pause_the_shape_is_not_known_to_hold() {
+    let _guard = RUN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let motion = MockMotion { turntable_step_rad: 1.0f32.to_radians(), ..MockMotion::default() };
+    let run = v4_pass(&motion, 150.0, 450.0, 62, |i| i >= 60, |i, tracker| {
+        if i == 60 {
+            assert!(tracker.shape_holds(), "the desk pieces hold their turn");
+            tracker.note_pause();
+            assert!(!tracker.shape_holds());
+        }
+    });
+    assert!(!run[59].shape_only, "placed by shape right after Resume");
+}
+
+/// The same after pictures that were placed by shape: the estimator must give colour a say again,
+/// or the lost pass is never found when the print is back.
+#[test]
+fn a_box_lost_after_going_on_by_shape_is_found_by_its_colour() {
+    let _guard = RUN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut motion = sc2_motion(3.0);
+    motion.vase_offset_mm = [0.0, 0.0];
+    motion.vase_box_mm = [28.0, 80.0];
+    motion.camera_distance_mm = Some(170.0);
+    let run = v4_pass(&motion, VASE_NEAR_MM, 260.0, 160, |i| (41..100).contains(&i), |_, _| {});
+    let by_shape = run.iter().filter(|s| s.shape_only && !s.lost).count();
+    let lost_at = run.iter().find(|s| s.lost).expect("seen face-on, the box is not held by its surface").i;
+    let back = run.iter().filter(|s| s.i > lost_at && !s.lost).count();
+    println!("{by_shape} by shape, lost at {lost_at}, {back} placed after that, {} wrong keyframes", wrong_keyframes(&run));
+    assert!(by_shape > 10, "{by_shape} by shape before the loss");
+    assert_eq!(wrong_keyframes(&run), 0);
+    assert!(run.iter().all(|s| s.off <= 3.0), "placed wrongly");
+    assert!(back > 10, "colour brings it back: {back} placed");
+}

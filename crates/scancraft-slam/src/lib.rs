@@ -880,6 +880,8 @@ pub struct Tracker {
     joint_return: bool,
     /// See [`Tracker::set_shape_must_hold`].
     shape_must_hold: bool,
+    /// See [`Tracker::set_colour_must_return`].
+    colour_must_return: bool,
     /// What the joint fit remembers of earlier frames.
     joint: joint::JointHistory,
 }
@@ -978,6 +980,7 @@ impl Tracker {
             joint_colour: false,
             joint_return: false,
             shape_must_hold: false,
+            colour_must_return: false,
             joint: Default::default(),
         }
     }
@@ -1267,11 +1270,18 @@ impl Tracker {
         self.shape_must_hold = enabled;
     }
 
+    /// Colour has led the pass: once lost, only its matches bring it back. A part that fits its own
+    /// shape turned (a square box) would otherwise return on another side.
+    pub fn set_colour_must_return(&mut self, enabled: bool) {
+        self.colour_must_return = enabled;
+    }
+
     /// Device time and pose source of the frame about to be registered.
     pub fn set_frame_context(&mut self, frame_index: u64, device_ms: u64, colour_pose: bool) {
         self.search_fits.store(0, std::sync::atomic::Ordering::Relaxed);
         self.last_fit = FitDiag::default();
         self.colour_constraints = None;
+        self.joint.agreed = false;
         // A device clock that went back (a new session, a reconnect) makes the last accepted pose
         // and the lost-since time meaningless.
         if self.last_accepted.is_some_and(|(ms, _)| device_ms < ms) {
@@ -2465,6 +2475,9 @@ impl Tracker {
         if self.shape_must_hold && !self.shape_holds_at(&source, &target, &result.pose) {
             return self.reject_registration(result.inliers, result.rmse_mm, conflict);
         }
+        if self.colour_must_return && (self.lost_frames > 0 || self.unconfirmed.is_some()) && !self.colour_supports(&source, depth, &result.pose) {
+            return self.reject_registration(result.inliers, result.rmse_mm, conflict);
+        }
 
         // The fit seeded by a tentative pose can reproduce the same false minimum.
         // Challenge it from the saved pre-loss pose, even without colour or an IMU.
@@ -2537,6 +2550,9 @@ impl Tracker {
             return self.reject_registration(result.inliers, result.rmse_mm, conflict);
         }
         if let Some(misfit) = joint_misfit {
+            if self.joint_return && self.last_fit.verdict == Some(JointVerdict::Decided) {
+                self.try_shape_return(&target, &result.pose);
+            }
             self.commit_joint(result.pose, misfit);
         }
         // Diagnostics (S0): which start won, and how far the accepted pose sits from the
@@ -3651,6 +3667,52 @@ mod continue_probes;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Three faces of a corner at (0, 300, 0): held in every direction.
+    fn corner() -> PointCloud {
+        let mut cloud = PointCloud::new();
+        for i in 0..40 {
+            for j in 0..40 {
+                let (a, b) = (i as f32, j as f32);
+                cloud.push(Point3D::new([a, 300.0, b]).with_normal([0.0, -1.0, 0.0]));
+                cloud.push(Point3D::new([0.0, 300.0 - a, b]).with_normal([1.0, 0.0, 0.0]));
+                cloud.push(Point3D::new([a, 300.0 - b, 0.0]).with_normal([0.0, 0.0, 1.0]));
+            }
+        }
+        cloud
+    }
+
+    /// A picture the shape placed carries only what moved: it does not count towards the support a
+    /// re-location has to reach.
+    #[test]
+    fn a_picture_placed_by_shape_does_not_count_as_usual_support() {
+        for (by_shape, counted) in [(false, 3), (true, 0)] {
+            let mut tracker = Tracker::new();
+            tracker.register_frame(&corner());
+            tracker.set_shape_must_hold(by_shape);
+            for _ in 0..3 {
+                assert_ne!(tracker.register_frame(&corner()).state, TrackingState::Lost);
+            }
+            assert_eq!(tracker.support_history.len(), counted, "by shape {by_shape}");
+        }
+    }
+
+    /// Without print the still background, which the model holds from the first pictures, does not
+    /// contradict a pose.
+    #[test]
+    fn the_still_background_does_not_contradict_a_pose_by_shape() {
+        let k = PinholeIntrinsics { fx: 200.0, fy: 200.0, cx: 80.0, cy: 64.0 };
+        // A wall that comes nearer in its right half.
+        let data = (0..160 * 128).map(|i| if i % 160 < 80 { 3000 } else { 2600 }).collect();
+        let depth = DepthMap { width: 160, height: 128, data, scale_mm: 0.1, intrinsics: Some(k) };
+        let mut tracker = Tracker::new();
+        tracker.register_frame(&depth.to_point_cloud(10.0, 500.0));
+        tracker.joint.references.push_back((Transform::default(), depth.clone()));
+        let aside = Transform::from_translation(Vec3::X * 15.0);
+        assert!(tracker.visibility_conflict(&aside, &depth, k) > 0.05);
+        tracker.set_shape_must_hold(true);
+        assert!(tracker.visibility_conflict(&aside, &depth, k) < 0.01);
+    }
 
     /// A laser cross as a line scanner sees it: 120 points on two 30 mm lines, under
     /// `MIN_ALIGN_SURFELS` registration surfels but over `MIN_FIXED_SURFELS`.

@@ -154,6 +154,8 @@ pub struct ColorPoseEstimator {
     since_colour: u8,
     /// The part's shape holds its turn without print ([`Tracker::shape_holds`]).
     shape_holds: bool,
+    /// The tracker is lost: only colour brings back a pass it has led.
+    lost: bool,
     use_shape: bool,
     print_established: bool,
     previous_anchor: bool,
@@ -199,6 +201,7 @@ impl ColorPoseEstimator {
             led: false,
             since_colour: u8::MAX,
             shape_holds: false,
+            lost: false,
             use_shape: false,
             print_established: false,
             previous_anchor: false,
@@ -237,8 +240,8 @@ impl ColorPoseEstimator {
         // Colour that has led the pass has a map to lose: on a part that looks the same from every
         // side a picture placed by shape alone would be a guess, the guess would be fused, and the
         // colour map would be founded anew on it. The joint fit judges it instead. A part whose
-        // shape holds its turn goes on by shape.
-        let guess = self.shape_must_hold() && !self.shape_holds;
+        // shape holds its turn goes on by shape, until it is lost.
+        let guess = self.shape_must_hold() && (!self.shape_holds || self.lost);
         self.use_shape = self.shape_fallback && !guess && !self.locating && self.volume.is_none() && !self.object_only;
         self.last_record = None;
         self.last_constraints = None;
@@ -411,6 +414,7 @@ impl PoseEstimator for ColorPoseEstimator {
 
     fn set_outer(&mut self, tracker: &Tracker) {
         self.shape_holds = tracker.shape_holds();
+        self.lost = tracker.lost_frames() > 0;
     }
 
     fn joint_enabled(&self, turntable: bool) -> bool {
@@ -574,6 +578,87 @@ mod tests {
         let trusted = tracker.follow_pose(Some(PoseHint { pose: Transform::default(), kind: HintKind::Fixed }));
         estimator.observe(&frame, &trusted);
         assert_eq!(estimator.tracker.keyframe_count(), 1, "fixture supplies a usable colour observation");
+    }
+
+    fn colour_frame(i: u64) -> SensorFrame {
+        use scancraft_driver::mock::{MockDevice, MockMotion};
+        let config = scancraft_driver::ScanConfig {
+            tracking: scancraft_driver::TrackingMode::Color,
+            turntable_mode: scancraft_driver::TurntableMode::TurntableContinuous,
+            ..scancraft_driver::ScanConfig::default()
+        };
+        let motion = MockMotion { turntable_step_rad: 1.0f32.to_radians(), ..MockMotion::default() };
+        MockDevice::scan_frame(&config, &motion, i)
+    }
+
+    fn placed(pose: Transform) -> TrackingStatus {
+        let hint = PoseHint { pose, kind: HintKind::Fixed };
+        TrackingStatus { state: TrackingState::Tracking, ..scancraft_slam::Tracker::new().follow_pose(Some(hint)) }
+    }
+
+    /// A version-4 estimator whose map holds the first picture.
+    fn seeded() -> ColorPoseEstimator {
+        let mut cg = ColorTrackerConfig::default();
+        cg.apply_anchor();
+        cg.apply_edge();
+        cg.apply_joint();
+        let mut e = ColorPoseEstimator::with_config(150.0, 600.0, cg);
+        (e.shape_fallback, e.shape_until_led) = (true, true);
+        e.estimate(&colour_frame(10), &FrameGeometry::default(), &Transform::default());
+        e.observe(&colour_frame(10), &placed(Transform::default()));
+        assert_eq!(e.tracker.keyframe_count(), 1, "fixture supplies a usable colour observation");
+        e
+    }
+
+    fn good_record(e: &ColorPoseEstimator, pose: Option<Transform>) -> ColourFrameRecord {
+        let inliers = e.tracker.config.anchor_min_inliers as u32;
+        ColourFrameRecord { pose, kind: None, withheld: false, matches: inliers, inliers, depth_inliers: inliers, rms_px: 0.5, accept: Default::default() }
+    }
+
+    /// One picture colour placed is not yet colour leading the pass.
+    #[test]
+    fn colour_leads_after_a_second_picture() {
+        let mut e = ColorPoseEstimator::new(150.0, 600.0);
+        (e.shape_fallback, e.shape_until_led) = (true, true);
+        e.last_record = Some(good_record(&e, Some(Transform::default())));
+        e.observe(&colour_frame(10), &placed(Transform::default()));
+        assert!(!e.shape_must_hold());
+        e.last_record = Some(good_record(&e, Some(Transform::default())));
+        e.observe(&colour_frame(11), &placed(Transform::default()));
+        assert!(e.shape_must_hold());
+    }
+
+    /// One anchor-quality estimate goes back to colour only while colour placed one of the last
+    /// pictures.
+    #[test]
+    fn one_estimate_returns_to_colour_only_shortly_after_colour() {
+        for (since, by_shape) in [(COLOUR_WINDOW - 1, false), (COLOUR_WINDOW, true)] {
+            let mut e = seeded();
+            (e.first_step, e.print_established, e.previous_anchor) = (false, false, false);
+            (e.led, e.shape_holds, e.since_colour) = (true, true, since);
+            e.estimate(&colour_frame(10), &FrameGeometry::default(), &Transform::default());
+            assert!(e.anchor_quality(), "the same picture again is a strong estimate");
+            assert_eq!(e.use_shape, by_shape, "{since} pictures since colour");
+        }
+    }
+
+    /// The colour map grows from a picture the shape placed, also when colour has no estimate of
+    /// its own for it: the views would go stale otherwise. Not where its own colour pose disagrees.
+    #[test]
+    fn the_colour_map_grows_from_pictures_the_shape_placed() {
+        for (own, grows) in [(None, true), (Some(Transform::default()), false)] {
+            let mut e = seeded();
+            (e.led, e.shape_holds, e.first_step) = (true, true, false);
+            // Far round: nothing in the map matches.
+            e.estimate(&colour_frame(100), &FrameGeometry::default(), &Transform::default());
+            assert!(e.use_shape);
+            if let Some(r) = e.last_record.as_mut() {
+                r.pose = own;
+            }
+            let pose = Transform::from_translation(Vec3::X * 40.0);
+            e.observe(&colour_frame(100), &placed(pose));
+            assert_eq!(e.tracker.keyframe_count(), if grows { 2 } else { 1 }, "own colour pose {own:?}");
+        }
     }
 
     #[test]

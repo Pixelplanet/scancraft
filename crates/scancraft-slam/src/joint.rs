@@ -198,9 +198,14 @@ pub(crate) struct JointHistory {
     misfit: VecDeque<usize>,
     /// Per decided frame: how well its surface alone holds the pose ([`surface_hold`]), 1e-5.
     hold: VecDeque<usize>,
+    /// Per tried frame: how much of the way to an earlier pose was left after a fit by shape alone
+    /// that started there ([`Tracker::try_shape_return`]), 1e-3.
+    returned: VecDeque<usize>,
+    /// Decided frames since the last of those tries.
+    since_return: usize,
     /// Depth images of a few keyframes and their poses, at least [`REFERENCE_DEG`] or
     /// [`REFERENCE_MM`] apart, newest last.
-    references: VecDeque<(Transform, DepthMap)>,
+    pub(crate) references: VecDeque<(Transform, DepthMap)>,
     /// See [`Tracker::start_next_joint_fit_only_at`].
     only_start: Option<Transform>,
     /// See [`Tracker::decided_surface`].
@@ -208,18 +213,26 @@ pub(crate) struct JointHistory {
     /// A strong pose that nothing but this picture supported, and its device time
     /// ([`Tracker::set_joint_return`]).
     returning: Option<(u64, Transform)>,
+    /// Two pictures agreed on the pose of the present frame ([`Self::returning`]).
+    pub(crate) agreed: bool,
 }
 
 const HISTORY: usize = 50;
-/// Decided frames before [`Tracker::shape_holds`] says yes (a misplaced or half-seen round part looks
-/// better held than it is), and how many it looks back at: a side of a shaped part may be round.
-const HOLD_FRAMES: usize = 30;
+/// How many decided frames [`Tracker::shape_holds`] looks back at: a side of a shaped part may be
+/// round.
 const HOLD_HISTORY: usize = 1000;
 /// What moved is seen against the depth image of a keyframe this far back: against a nearer one a
 /// slow object has not moved enough to tell it from the background.
 const REFERENCE_DEG: f32 = 3.0;
 const REFERENCE_MM: f32 = 5.0;
 const REFERENCES: usize = 4;
+/// Tries of [`Tracker::try_shape_return`] before [`Tracker::shape_holds`] may say yes (30 decided
+/// frames: a misplaced or half-seen round part looks better held than it is), and the share of the
+/// way (1e-3) a shape that holds leaves at most, in the median.
+const RETURN_TRIES: usize = 10;
+/// A try on every this many decided frames: it costs a fit.
+const RETURN_EVERY: usize = 3;
+const RETURN_LEFT: usize = 500;
 
 fn median(h: &VecDeque<usize>) -> usize {
     let mut v: Vec<usize> = h.iter().copied().collect();
@@ -361,6 +374,7 @@ impl Tracker {
                 now.saturating_sub(ms) <= STALE_POSE_MS && !apart(&before, &pose, pivot, cfg.return_deg, cfg.return_mm)
             });
             decided = agreed && self.pinned(&best.fit, &rows, Some(&pose), pivot, &cfg);
+            self.joint.agreed = decided;
             self.joint.returning = now.map(|ms| (ms, pose));
         }
         // Undecided: of the fits that explain the frame as well as the best, the one that agrees
@@ -657,7 +671,53 @@ impl Tracker {
     /// its turn without any print: a game controller does, a jar does not. `false` until enough
     /// pictures have told.
     pub fn shape_holds(&self) -> bool {
-        self.joint.hold.len() >= HOLD_FRAMES && median(&self.joint.hold) as f64 * 1e-5 >= self.config.joint_colour.holding_share
+        // After a Pause the history is not yet cleared ([`Tracker::set_frame_context`] does that).
+        self.pause_from.is_none()
+            && median(&self.joint.hold) as f64 * 1e-5 >= self.config.joint_colour.holding_share
+            && self.joint.returned.len() >= RETURN_TRIES
+            && median(&self.joint.returned) <= RETURN_LEFT
+    }
+
+    /// Whether shape alone finds the way back to `pose`, which colour just decided, from where the
+    /// part stood a few degrees earlier. The information of [`surface_hold`] also counts noise: a
+    /// round part measured roughly seems to hold its turn, but a fit stays where it starts.
+    pub(crate) fn try_shape_return(&mut self, target: &PlaneTarget, pose: &Transform) {
+        self.joint.since_return += 1;
+        if self.joint.since_return < RETURN_EVERY {
+            return;
+        }
+        let pivot = centre(&self.joint.surface);
+        let far = |(at, _): &&(Transform, DepthMap)| apart(at, pose, pivot, REFERENCE_DEG, REFERENCE_MM);
+        let Some(&(from, _)) = self.joint.references.iter().rev().find(far) else { return };
+        let cfg = &self.config.joint_colour;
+        let none = ColourConstraints::none();
+        let gates = [cfg.support_gate_px];
+        let terms = cfg.fit_terms(&none, &gates, None, 1);
+        let _cost = scancraft_core::prof::span("cg.shape_return");
+        let fit = align_joint(&self.joint.surface, target, from, CHALLENGE.gates_mm, self.config.iterations_per_gate, Some(&terms));
+        // How far apart two poses put the frame: 1 degree counts like 1 mm.
+        let way = |a: &Transform, b: &Transform| {
+            let (deg, mm) = crate::pivot_diff(a, b, pivot);
+            deg + mm
+        };
+        let left = way(&fit.geometry.pose, pose) / way(&from, pose).max(1e-3);
+        remember(&mut self.joint.returned, (left.min(10.0) * 1e3) as usize);
+        log::trace!("shape return: {left:.3} of the way left");
+        self.joint.since_return = 0;
+    }
+
+    /// Whether the colour matches of what moved bring a lost pass back at `pose`: more of them than
+    /// chance would support (fewer do where the measured motion says the same), or two pictures
+    /// that agreed. A shaped surface alone fits on several sides of a box, and a handful of wrong
+    /// matches agrees with any of them.
+    pub(crate) fn colour_supports(&self, source: &[(Vec3, Vec3)], depth: Option<(&DepthMap, PinholeIntrinsics)>, pose: &Transform) -> bool {
+        let cfg = &self.config.joint_colour;
+        let unmoved = self.unmoved_points(source, depth);
+        let pivot = centre(source);
+        let rows = self.frame_rows(self.colour_constraints.as_ref(), depth.filter(|_| unmoved.is_some()).map(|(now, k)| (now, k, pivot)));
+        let support = rows.support(pose, cfg.support_gate_px as f32).0;
+        let foreseen = self.expected_pose(pivot).is_some_and(|e| !apart(&e, pose, pivot, cfg.foreseen_deg, cfg.foreseen_mm));
+        self.joint.agreed || support >= cfg.still_min && (foreseen || support as f32 >= cfg.beyond_chance(rows.obs.len()))
     }
 
     /// Whether the surface of this one frame, its `source` points without the still background,

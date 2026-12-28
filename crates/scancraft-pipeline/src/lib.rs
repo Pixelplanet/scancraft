@@ -1442,6 +1442,7 @@ impl PassPipeline {
         tracker.set_joint_colour(joint_now);
         tracker.set_joint_return(joint_now && self.pose.as_ref().is_some_and(|p| p.joint_return()));
         tracker.set_shape_must_hold(shape_only && self.pose.as_ref().is_some_and(|p| p.shape_must_hold()));
+        tracker.set_colour_must_return(colour_pose && !was_locating && self.pose.as_ref().is_some_and(|p| p.shape_must_hold()));
         if joint_now {
             tracker.set_colour_constraints(self.pose.as_ref().and_then(|p| p.colour_constraints()));
         }
