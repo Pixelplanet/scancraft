@@ -1051,3 +1051,53 @@ fn turned_by_hand(unseen: std::ops::Range<u64>) -> ((f32, f32), usize) {
     println!("unseen {unseen:?}: {placed} placed, worst {:.2} mm, {:.2} deg", worst.0, worst.1);
     (worst, placed)
 }
+
+#[test]
+fn joint_round_part_bootstraps_print_after_missing_or_sparse_colour() {
+    let _guard = RUN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut failures = Vec::new();
+    for case in ["normal", "late", "black", "thin", "none"] {
+        let spec = sc3(16);
+        let mut pipeline = pipeline_with(&spec.config, spec.near, spec.far, &only("anchor,edge,joint")).unwrap();
+        pipeline.force_turntable_no_support(None);
+        let mut tracker = Tracker::with_config(TrackerConfig { fusion_voxel_mm: 0.8, ..TrackerConfig::default() });
+        let (mut lost, mut fits, mut tail) = (0, 0, 0);
+        let first = MockDevice::scan_truth(&spec.config, &spec.motion, 1);
+        let mut worst = 0.0f32;
+        for i in 1..=spec.frames {
+            let mut frame = MockDevice::scan_frame(&spec.config, &spec.motion, i);
+            match case {
+                "late" if i <= 2 => frame.color = None,
+                "none" => frame.color = None,
+                "black" if i == 1 => frame.color.as_mut().unwrap().image.data.fill(0),
+                "thin" if i == 1 => {
+                    let img = &mut frame.color.as_mut().unwrap().image;
+                    let h = img.height as usize;
+                    for (y, row) in img.data.chunks_mut(img.width as usize * 3).enumerate() {
+                        if y.abs_diff(h / 2) > 5 {
+                            row.fill(0);
+                        }
+                    }
+                }
+                _ => {}
+            }
+            let status = pipeline.process(&frame, &mut tracker).unwrap();
+            fits += usize::from(tracker.last_fit().joint.is_some());
+            if status.state == TrackingState::Lost {
+                lost += 1;
+                if i > 10 {
+                    tail += 1;
+                }
+            } else {
+                let truth = MockDevice::scan_truth(&spec.config, &spec.motion, i);
+                let angle = (first.rotation * status.current_pose.rotation).angle_between(truth.rotation);
+                worst = worst.max(angle.to_degrees());
+            }
+        }
+        eprintln!("{case} lost={lost} tail={tail} fits={fits} worst={worst:.2}");
+        if tail != 0 || (case != "none" && (fits < 10 || worst > 3.0)) || (case == "none" && lost != 0) {
+            failures.push(case);
+        }
+    }
+    assert!(failures.is_empty(), "{failures:?}");
+}

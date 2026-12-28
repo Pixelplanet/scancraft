@@ -463,6 +463,21 @@ impl ColorTracker {
         self.keyframes.len()
     }
 
+    /// Can geometry bootstrap the first usable colour view? A blank image
+    /// on a round object must still go through the joint ambiguity check.
+    pub fn needs_colour_seed(&self, has_picture: bool) -> bool {
+        if self.keyframes.is_empty() {
+            return !has_picture || self.last_stats.features_with_depth >= self.config.min_inliers;
+        }
+        // A sparse first view can meet the storage minimum but supply too
+        // few matches. Only retry with a better view before a second anchor.
+        self.keyframes.len() == 1
+            && has_picture
+            && self.keyframes[0].features.len() < self.config.keyframe_min_inliers
+            && self.last_stats.features_with_depth >= self.config.keyframe_min_inliers
+            && self.last_stats.matches < self.config.min_inliers
+    }
+
     /// The last estimate's colour matches as joint-fit constraints (stage S3, brief item 1):
     /// `Some` when the estimate matched at least 8 features, with or without a pose - without
     /// a pose the joint fit still gets the rows (its J2 start uses them), with

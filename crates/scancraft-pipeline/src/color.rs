@@ -325,7 +325,13 @@ impl PoseEstimator for ColorPoseEstimator {
     }
 
     fn joint_enabled(&self, turntable: bool) -> bool {
-        self.joint_export && (turntable || self.joint_all) && !self.object_only
+        if !self.joint_export || !(turntable || self.joint_all) || self.object_only {
+            return false;
+        }
+        // The first pose defines the map. A late camera must still be able to seed
+        // colour at a subsequent shape-tracked pose. Once seeded, missing RGB is
+        // a dropout and the usual proof of placement still applies.
+        self.first_step || !self.tracker.needs_colour_seed(self.last_record.is_some())
     }
 
     fn colour_constraints(&self) -> Option<ColourConstraints> {
