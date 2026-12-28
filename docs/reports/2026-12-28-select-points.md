@@ -1,6 +1,6 @@
 # Select Points: a Clean tool to mark points by hand and delete them (2026-12-28)
 
-Status: implemented and tested; screenshots and final checks open (branch `agent/j-20261227-220039-4565`).
+Status: implemented, tested and screenshotted; the full-suite and Windows cross-check runs are the last open line (branch `agent/j-20261227-220039-4565`).
 
 The owner: *"when cleanup or meshing does not work I want tools to fix the points myself"*
 (`docs/open-issues.md` §4.14 item 4, `docs/architecture/clean-step.md` P6). Loose specks beside
@@ -36,7 +36,7 @@ delete it in one undo step.
   tested on scenes from `crates/scancraft-synth` (labels known): a brush over a speck cloud
   before a wall takes the specks and none of the wall behind them at Front only; the back of a
   cup is not marked from the front; Piece takes a marker block and not the part 3 mm beside it.
-- [ ] 9. `--auto` steps for marking and applying; screenshots under Xvfb at 1600x1000 and
+- [x] 9. `--auto` steps for marking and applying; screenshots under Xvfb at 1600x1000 and
   1024x700 (the card, a brush stroke, a lasso, the result); each picture looked at and what is
   cut off, overlaps or reads badly corrected; final ones in `docs/design/select-points/`
   (small PNG).
@@ -110,8 +110,45 @@ from the tests in `select_tests.rs`:
 
 ## Verification
 
-(to be filled in)
+- **Geometry and app tests** (`cargo test --release -p scancraft select_tests:: -- --skip discovery`):
+  10 passed, 0 failed — the four geometry tests on synth scenes (speck cloud before a wall, cup
+  back, no shine-through at four zoom levels, Piece on the marker block at 6 mm and 3 mm gaps),
+  and six app tests (mark and apply deletes exactly the marked; Everything else sets the object;
+  refuses when nothing would be left; Ctrl+Z takes back the last stroke; marks survive a camera
+  turn and go with the shown passes; the lasso marks in a background job). The ignored
+  `experiment_speed` test prints the speed numbers above.
+- **Screenshots** (point 9): eight pictures under Xvfb (software Vulkan/lavapipe), 1600x1000 and
+  1024x700, on the two-pass demo project, driven by the `--auto` steps `selbrush`, `seldrag`,
+  `sellaso`, `selclear`, `selmode`, `selapply` and `cardscroll` (new: scrolls the properties
+  card's body, same pattern as `setupscroll`). Every picture was looked at; what read badly was
+  fixed and re-shot: the Input row ellipsized ("Pass 1, Pass 2 (flipped) · 9…") and now names the
+  targets only, the Per pass row ellipsized ("Pass 2 (flip…") and now wraps like the Preview row,
+  and a stray hover tooltip in the narrow shots was parked away with a `hover` step. Accepted as
+  pre-existing responsive behaviour, noted in the pictures: at 1024x700 the ribbon moves the tool
+  buttons into its More menu and the card body scrolls (the scroll clamps at its maximum, so a
+  sliver of the row above "Undo last stroke" stays cut at the card's top edge). Finals (pngquant)
+  in `docs/design/select-points/`: `select-points-{card,brush,lasso,result}-{1600,1024}.png`.
+- **Full app suite and Windows cross-check**: see the final checklist line; results are recorded
+  there and in `result.md`.
 
 ## Open issues
 
-(to be filled in)
+- **Not tried on a real scanner.** This sandbox has no scanner; the front test, the strokes and
+  Apply are proven on `scancraft-synth` scenes, simulator passes and the demo project. The first
+  live run should watch the front test on a real noisy pass (real normals are noisier than the
+  synth scenes') and the view-cache pause on a large pass.
+- **The "clearly in front" margin is by design**: a point less than ~0.6 mm behind a shown surface
+  (0.3 mm base + the splat disc's tilt term, up to ~0.3 mm more on noisy normals) can still count
+  as visible at Front only. The shine-through test aims past the margin; strays inside it are
+  counted and printed, not asserted away.
+- **The view cache rebuild is the dominant cost** (0.5 s at 2 M points, 2.5 s at 6 M, measured
+  above). It runs in a background job 150 ms after the camera rests; while it is stale, strokes
+  are refused with "Updating the view…". On very large passes a camera turn therefore costs a
+  short pause before marking can continue.
+- **Piece relies on the table exclusion** (`find_table`; points at least 0.5 mm above the table
+  plane link into the piece). With no table found, the piece can flood across the scene (measured:
+  the same click marks 82 038 points including the part, against 1 814 with the exclusion).
+- **One stroke job at a time**; Lasso, Rectangle, Piece, Grow and Shrink run in the background
+  while the view keeps rendering, Brush dabs run synchronously (measured 1.8-4.2 ms per dab).
+- Not in this task (per the brief): flatten, smooth, move points along the normal, fill a gap,
+  painting on a mesh — still open in `docs/open-issues.md` §4.14 item 4.
