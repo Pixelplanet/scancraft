@@ -48,11 +48,65 @@ delete it in one undo step.
 
 ## Design
 
-(to be filled in as built)
+- **One tool, `Tool::SelectPoints`**, on the Clean stage beside Crop Box (`apps/scancraft/src/model.rs`, ribbon in `ui_shell.rs`, card in `ui_panels.rs::select_form`).
+- **The geometry is egui-free** in `apps/scancraft/src/select.rs`: `View` (project / mm-per-point), `front_test` (the visibility flag every stroke reads), `ScreenMask` (circle-free rectangle and even-odd self-closing polygon rasterised on a 2-point cell grid), `apply_circle` / `apply_mask` (the strokes), `nearest_markable` (the Piece click), `connected_piece`, `grow_marks` / `shrink_marks`, and `NeighbourGrid` (flat head/next lists over a uniform grid).
+- **The front test** (`front_test`) works in three phases over ALL shown targets together: (A) project every point, estimate its local spacing from a grid over its own target, and give it a splat disc of `0.75 x spacing / mm-per-point + half the drawn point size` (clamped to 1.5..1024 points) and a tolerance of `0.3 mm + disc radius x the depth gradient of its tangent plane`; (B) splat every disc into one shared depth buffer (per-thread buffers, then min); (C) a point is **visible** when the buffer at its cell is not closer than its own depth minus its tolerance. Hidden passes are not inputs at all, so they neither count nor hide. The disc radius is in world mm (0.75 x the local spacing), so it covers the sampling gaps between front points at any zoom; the 1024-point cap is only reached at view heights under ~0.1 mm, where the points on screen fall as the square of the radius and the splat cost stays bounded.
+- **Marks** are one bit per point of each shown target, in the target's own point order (the order `removal::decide` reads the surface in — the same invariant the other Clean tools rely on). They live in `SelectState` (`app_select.rs`) and survive camera turns; the view cache a stroke reads is keyed by the camera and the shown targets and rebuilds in a background job 150 ms after the camera rests; strokes are refused while it is stale ("Updating the view…").
+- **Strokes**: Brush dabs run synchronously through `apply_circle` (one undo entry per drag); Lasso, Rectangle, Piece, Grow and Shrink run as background jobs returning per-target `StrokeChange`s, applied on the UI thread. One stroke job at a time. The undo stack holds up to 64 strokes (Changes / Invert / Clear); Ctrl+Z (`undo_or_stroke`) takes the last one while the tool is open and has strokes, otherwise the app's own Undo runs.
+- **The camera while the tool is open** (`ui_viewport.rs::select_handles`): left drag marks, Shift+left drag erases, **Ctrl+left drag orbits** (the one way to turn the view), right/middle drag pans, the wheel zooms, double-click fits — everything else keeps its meaning through `camera_input`. A left drag the tool refuses (view still updating) is swallowed, never given to the camera; a release always ends a stroke, whatever the modifiers.
+- **The preview and Apply go through the shared Clean proposal**: `Spec::Select { marks: Arc<SelectMarks> }` in `removal.rs`, so the red tint, the count ("Deletes 12.3 k of 94 k points") and Apply are exactly what the other Clean tools use. The proposal key hashes the marks' version, the What-goes choice and each target's mark count — never the bits themselves. `apply_select` refuses with a plain reason when a target would be left with no points; only **Everything else** sets `PassMeta::object_set` (`decides_object`).
+- **Piece** marks the connected piece of the front-most markable point within 6 points of the click, links within 1.5 mm (`LINK_MM`, as `segment_on_table`), among the points at least 0.5 mm above the target's table (`find_table`; with no table, among all points) — the table itself is never part of a piece.
+- **Script steps** (`dev.rs`): `selmode:<brush|lasso|rectangle|piece>`, `selbrush:<px>`, `selfront:<on|off>`, `selgoes:<marked|else>`, `seldrag:<x>,<y>,<dx>,<dy>[:shift]`, `sellaso:<x>,<y>,<r>[:shift]` (a circular 16-point lasso), `selclick:<x>,<y>[:shift]`, `selgrow`, `selshrink`, `selinvert`, `selclear`, `selundo`, `selapply`. The step gate holds marking steps until the view cache is ready and every step while a stroke job runs.
 
 ## Measurements
 
-(to be filled in)
+Machine: 4-core Intel(R) Xeon(R) Processor (virtual machine), 7 GB RAM, Linux, release build
+(`CARGO_INCREMENTAL=0`, thin LTO), measured with the ignored test `experiment_speed`
+(`apps/scancraft/src/select_tests.rs`) on synthetic wavy sheets seen from 300 mm at 1600x1000.
+
+| Points | front_test (view cache build) | Brush dab (Front only) | Lasso (32-point polygon) | Mark correctness |
+| --- | --- | --- | --- | --- |
+| 2.0 M | 515 ms | **1.8 ms** (limit 30 ms) | 4 ms | 0 points different from the direct projection |
+| 5.0 M | 1476 ms | 4.2 ms | **13 ms** (limit 1 s) | 0 points different |
+| 6.0 M (> 5.6 M, drawn in parts) | 2469 ms | 4.2 ms | 16 ms | 0 points different |
+
+- The brush step and the lasso are far inside the brief's limits (16x and 77x under). Both run
+  over the cached view; the lasso and the other mask strokes run in a background job while the
+  view keeps rendering.
+- The view cache build (front_test) is the dominant cost: 0.5 s at 2 M points, 2.5 s at 6 M. It
+  runs in a background job after the camera rests (150 ms debounce); while it runs, strokes are
+  refused with "Updating the view…". On very large passes a camera turn therefore costs a short
+  pause before marking can continue — recorded as a known limit below.
+- Marks on a pass of more than 5.6 M points (drawn in parts, open-issues 4.22): the marks index
+  the target's own point order, never GPU buffer indices, so the drawing split cannot move them;
+  the 6 M row above checks the mark-to-point mapping index for index against a direct
+  projection (0 wrong).
+
+Geometry measurements on the synth scenes (labels: 0 part, 1 sticker, 2 table/clutter, 3 stray),
+from the tests in `select_tests.rs`:
+
+- **Speck cloud before a wall** (`brush_over_specks_before_a_wall_takes_the_specks_and_not_the_wall`,
+  flat_laser_strays, camera inside the plate looking up at the top face through the stray
+  lattice): a 64-point brush at the densest stray spot marks 2 specks and **0 of the 3 wall
+  points under it** at Front only; Through marks all 3. Every wall point under the brush is
+  hidden behind the specks' discs.
+- **No shine-through, zoomed in far** (`the_back_does_not_shine_through_the_gaps_even_zoomed_in_far`,
+  same scene from above, brush scaled to a fixed 0.3 mm world radius, aimed at the top-face point
+  with the deepest stray behind it): at view heights 33, 6, 1.5 and 0.6 mm, every stray clearly
+  behind the top face (>= 0.6 mm below the aim point) under the brush is hidden and unmarked at
+  Front only, while Through marks them. Strays inside the "clearly in front" margin (0.3 mm base
+  plus the disc's tilt term, up to ~0.3 mm more on noisy normals, so ~0.6 mm) are not hidden by
+  design — "clearly in front" is what the margin means; their count is printed by the test.
+- **Cup** (`the_back_of_a_cup_is_not_marked_from_the_front`, cup_rim_partial, horizontal camera):
+  of the 20 301 back-outer-wall points below the rim, 328 (1.6 %) are visible from the front
+  (through holes of the partial scan) and marked at Front only; Through marks all 20 301. The
+  front wall: 8 442 of 19 683 marked. Front only never marks a hidden point (asserted over every
+  point).
+- **Piece** (`piece_takes_the_marker_block_and_not_the_part_beside_it`, cut_join_table): the
+  piece from a block-top click is 1 814 points, all label 2 (block, foam, stickers), bbox
+  x 5.0..19.1, y -35.1..-25.0, z 0.5..15.8 — no part point across the gap, at the scene's 6 mm
+  and at 3 mm (block and foam moved closer). Without the table exclusion the same click floods
+  82 038 points including the part — why the exclusion exists.
 
 ## Verification
 
