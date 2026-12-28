@@ -1596,3 +1596,7 @@ driver 71 + revopoint 213, app 1013 passed, Windows cross-check exit 0. No Windo
   such a picture (with the still background in, a simulated part followed the table, 29 degrees off), and the colour map keeps
   growing. Normal recordings: 0 lost, version 3's figures. Open: finding the way back to older colour views; the limit rests on
   two parts. No scanner used.
+- 2026-12-28 (agent pool, branch `agent/j-20261228-173647-b8bf`) — **Review of going on by shape fixed** (version 4 only,
+  `docs/reports/2026-12-28-turntable-firm.md`, last section): once lost, only colour brings a led pass back (a square box came
+  back 90 degrees off by shape); besides the 0.02 limit a shape-only fit from an earlier pose must find its way back (a noisy
+  round part passed the limit). Simulator only; the ten recordings have to be replayed again.
