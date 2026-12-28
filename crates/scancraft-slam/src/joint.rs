@@ -388,6 +388,19 @@ impl Tracker {
         (verdict != JointVerdict::Dropped).then_some(accepted)
     }
 
+    /// The pipeline asks before assigning the current frame time.
+    pub fn needs_print_search(&self) -> bool {
+        self.lost_frames() > 0 || self.pause_from.is_some() || self.paused_ms() > 0
+    }
+
+    /// Without a colour start there can be no strong two-frame return.
+    /// Avoid the joint fit and geometric relocation in that case.
+    pub fn missing_print_proposal(&self) -> bool {
+        self.joint.require_confirmation && self.colour_constraints.as_ref().is_none_or(|c| {
+            c.obs.len() < self.config.joint_colour.weak_proposal_inliers || (c.proposal.is_none() && c.moving.is_none())
+        })
+    }
+
     /// Archived print is only a proposal. Require the two-picture return
     /// even if a single frame would otherwise pass on its own.
     pub fn require_print_confirmation(&mut self, on: bool) {

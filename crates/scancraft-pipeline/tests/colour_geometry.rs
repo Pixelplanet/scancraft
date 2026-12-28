@@ -1382,3 +1382,66 @@ fn a_locating_pass_is_not_placed_by_shape_alone() {
         assert_eq!(shape, [true, false, false], "version {version}");
     }
 }
+
+// Two identical copies of the print, half a turn apart. The minimum overlays
+// the two dark dot patterns on the same rotationally symmetric surface.
+fn archived_vase(pause: bool, repeat: bool) {
+    let config = color_config(TurntableMode::TurntableContinuous);
+    let mut motion = sc2_motion(1.5);
+    motion.vase_offset_mm = [0.0, 0.0];
+    motion.texture_cell_mm = 7.0;
+    motion.texture_contrast = 1.0;
+    let options = only("anchor,edge,joint,shape-fallback,shape-until-led,return-confirm,find-again");
+    let mut pipeline = pipeline_with(&config, VASE_NEAR_MM, VASE_FAR_MM, &options).unwrap();
+    pipeline.force_turntable_no_support(None);
+    let mut tracker = Tracker::with_config(TrackerConfig { fusion_voxel_mm: 0.8, ..TrackerConfig::default() });
+    let mut origin = None;
+    let mut placed = 0;
+    let mut returned = 0;
+    let mut worst = 0.0f32;
+    let before = if repeat { 152 } else { 48 };
+    for i in 1..=before + 17 {
+        let after = i > before;
+        if pause && i == before + 1 {
+            tracker.note_pause();
+        }
+        // On return the vase shows a side from early in the scan, far
+        // outside the recent keyframes. Its true angle still comes from the rig.
+        let k = if after { 240 + 8 + i - before } else { i };
+        let mut frame = MockDevice::scan_frame(&config, &motion, k);
+        if repeat {
+            let other = MockDevice::scan_frame(&config, &motion, k + 120);
+            for (p, q) in frame.color.as_mut().unwrap().image.data.iter_mut().zip(&other.color.unwrap().image.data) {
+                *p = (*p).min(*q);
+            }
+        }
+        let dark = after && !pause && i <= before + 3;
+        if dark {
+            frame.color.as_mut().unwrap().image.data.fill(0);
+        }
+        let status = pipeline.process(&frame, &mut tracker).unwrap();
+        if status.state == TrackingState::Lost { continue; }
+        let truth = MockDevice::scan_truth(&config, &motion, k).rotation;
+        let est = status.current_pose.rotation;
+        let error = (*origin.get_or_insert_with(|| truth * est.inverse()) * est).angle_between(truth).to_degrees();
+        worst = worst.max(error);
+        if after {
+            returned += 1;
+        } else {
+            placed += 1;
+        }
+    }
+    println!("pause={pause} repeat={repeat} placed={placed} returned={returned} worst={worst}");
+    assert!(placed >= before - 3);
+    assert!(worst <= 3.0);
+    if !repeat { assert!(returned >= 2); }
+}
+
+#[test]
+fn find_again_after_darkness() { archived_vase(false, false); }
+
+#[test]
+fn find_again_after_pause() { archived_vase(true, false); }
+
+#[test]
+fn find_again_does_not_choose_the_opposite_copy_of_repeated_print() { archived_vase(false, true); }

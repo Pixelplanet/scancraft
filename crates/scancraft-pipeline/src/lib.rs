@@ -1449,7 +1449,7 @@ impl PassPipeline {
         }
         let status = if deferred_fixed {
             self.register_deferred(frame, geometry, hint.expect("a fixed hint"), tracker)
-        } else if waits_for_map {
+        } else if waits_for_map || tracker.missing_print_proposal() {
             tracker.skip_frame_as_lost()
         } else if hint.is_none() && self.pose.as_ref().is_some_and(|p| if withheld { pose_led } else { p.pose_required() }) {
             // (A withheld estimator of a dense pass leaves the frame to the tracker's own locating;

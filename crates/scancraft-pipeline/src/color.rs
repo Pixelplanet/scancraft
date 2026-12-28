@@ -417,7 +417,7 @@ impl PoseEstimator for ColorPoseEstimator {
 
     fn set_outer(&mut self, tracker: &Tracker) {
         if self.find_again && !self.object_only && self.volume.is_none() {
-            self.searching = tracker.lost_frames() > 0 || tracker.paused_ms() > 0;
+            self.searching = tracker.needs_print_search();
             self.tracker.search_print(self.searching);
         }
         self.shape_holds = tracker.shape_holds();

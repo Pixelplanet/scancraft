@@ -382,6 +382,12 @@ impl PrintSearch {
             std::cmp::Reverse(common * 65536 / total.max(1))
         });
         order.truncate(2);
+        // Neighbours can see the same print from a different angle. They
+        // supply independent displaced observations for the return test.
+        let first = order[0];
+        for i in [first.saturating_sub(1), first + 1] {
+            if i < n && !order.contains(&i) { order.push(i); }
+        }
         // Even a poor visual ranking cannot starve the back of the part.
         for _ in 0..n.min(2) {
             let i = self.cursor % n;
@@ -662,14 +668,15 @@ impl ColorTracker {
         let mut best: Vec<Option<(u32, usize, usize)>> = vec![None; obs.features.len()];
         let search = self.search.as_mut().filter(|s| s.active);
         let recovering = search.is_some();
-        let count = if recovering { 2 } else { self.config.match_keyframes };
+        let count = self.config.match_keyframes;
         let mut views: Vec<_> = self.keyframes.iter().rev().take(count).collect();
         if let (Some(search),Some(print)) = (search,self.print.as_ref()) {
-            for i in search.select(&obs.features) { views.push(&print[i]); }
+            let depth_features: Vec<_> = obs.features.iter().zip(&obs.points).filter_map(|(f,p)| p.map(|_| *f)).collect();
+            for i in search.select(&depth_features) { views.push(&print[i]); }
         }
         let mut ambiguous = false;
         for (ki, &kf) in views.iter().enumerate() {
-            let hits = match_features(&obs.features, &kf.features, self.config.max_hamming, self.config.ratio, |_, _| true);
+            let hits = match_features(&obs.features, &kf.features, self.config.max_hamming, self.config.ratio, |qi, _| !recovering || obs.points[qi].is_some());
             let mut conflict = 0;
             let mut shared = 0;
             for (qi, ti, d) in hits {
@@ -682,7 +689,7 @@ impl ColorTracker {
                         }
                     }
                 }
-                if best[qi].is_none_or(|(old, _, _)| d < old + self.config.older_match_margin) {
+                if best[qi].is_none_or(|(old, _, _)| d < old + if recovering { 0 } else { self.config.older_match_margin }) {
                     best[qi] = Some((best[qi].map_or(d, |(o, _, _)| o.min(d)), ti, ki));
                 }
             }
