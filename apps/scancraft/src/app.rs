@@ -18530,6 +18530,14 @@ pub(crate) mod tests {
         app.passes.iter().find(|p| p.id == id).and_then(|p| p.meta.capture.as_ref()).map_or(0, |c| c.lock().unwrap().rows.len())
     }
 
+    /// Frames of the pass's capture the worker has taken from the scanner, held ones included
+    /// (a log row is written only for a processed frame). A paced capture that can hold frames
+    /// for the live AI must count these, not rows: the AI's answer is collected on a later
+    /// picture, so a pace by rows would never send that picture and the capture would stall.
+    pub(super) fn received(app: &ScanCraftApp, id: u32) -> usize {
+        app.passes.iter().find(|p| p.id == id).and_then(|p| p.meta.capture.as_ref()).map_or(0, |c| c.lock().unwrap().record.total_frames().received as usize)
+    }
+
     /// Lets the simulator send its next frame whenever the app has worked through the ones before, so
     /// a capture holds the same frames however busy the computer is. The pace is a pure function of
     /// the rows written: one frame more than are done, never more. An earlier version raised the pace
