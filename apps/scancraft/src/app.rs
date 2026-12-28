@@ -4648,6 +4648,12 @@ impl ScanCraftApp {
         if self.track_again.as_ref().is_some_and(|c| c.run.is_none() && c.proposal.is_none()) {
             self.track_again = None;
         }
+        // An open Check Pass card without a run or a waiting result closes too: properties()
+        // draws it before the tool's own card, so it would hide the tool opened now. Save (a
+        // file tool) is drawn over it; a running check or a waiting result is never dropped.
+        if !tool.is_file() && !self.check_pass_waits() && self.check_pass.as_ref().is_some_and(|c| c.run.is_none()) {
+            self.check_pass = None;
+        }
         if let Tool::Export(format) = tool {
             // A ribbon button or menu entry is a choice of its own.
             self.settings.export_format_chosen = true;

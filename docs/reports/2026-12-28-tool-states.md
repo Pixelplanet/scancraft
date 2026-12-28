@@ -8,7 +8,7 @@ Builder A works on the capture functions, the event arms and the Rebuilt/Resynce
 
 Checklist (a line is ticked only when done, tested, committed and pushed):
 
-- [ ] B1 (F6 a): `open_tool` drops an idle Check Pass card so the new tool's card is not hidden
+- [x] B1 (F6 a): `open_tool` drops an idle Check Pass card so the new tool's card is not hidden — commit ` pending`
 - [ ] B2 (F7): `restore` closes Point Pairs and the Check Pass card on undo/redo/history jump
 - [ ] B3 (F11): `passes_changed` closes the tools that hold copies of a changed pass's points
 - [ ] B4 (F13): connection pill / workspace card close the tool properly; undo with an empty
@@ -20,5 +20,29 @@ Checklist (a line is ticked only when done, tested, committed and pushed):
 - [ ] Final checks: full app suite, `cargo check --target x86_64-pc-windows-gnu -p scancraft --tests`,
   AGENTS.md session line
 
-Every "fails on the old code" below was measured by adding the test without the fix, running it,
-then applying the fix and running it again; the failing output is quoted from those runs.
+## Old-code run (all tests, no fix applied)
+
+`cargo test --release -j4 -p scancraft -- --skip discovery <the twelve filters>`: 11 failed,
+1 passed (the B3 guard, which pins a must-keep and so passes on both). Each failure is quoted
+under its item below. The tests live in the test-first commit `ff06e246`; the fixes follow in
+one commit per item.
+
+## B1 (F6 a) — `open_tool` drops an idle Check Pass card
+
+Fault: `properties()` draws the Check Pass card before a tool's card, and `open_tool` dropped
+an idle Track Again card but not a Check Pass card, so the new tool was active with its card
+hidden.
+
+Fix: in `open_tool`, next to the Track Again line, drop `check_pass` for tools that are not
+file tools when nothing runs in it (`run.is_none()`) and `check_pass_waits()` is false. A
+running check and a waiting result are never dropped; Save (a file tool) keeps the card.
+
+Test: `opening_a_tool_drops_an_idle_check_card_but_never_a_run_or_a_waiting_result`
+(check_pass_tests.rs). Fails on the old code:
+
+```
+an idle check card must not hide the tool opened next: Check the pass's frames against each other; nothing changes until you say so
+```
+
+The same test also pins that a waiting result and a running check stay, and that Save keeps
+the card.
