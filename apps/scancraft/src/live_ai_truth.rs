@@ -455,6 +455,7 @@ pub fn run_full(spec: &RunSpec) -> Finished {
             Some((Arc::clone(&capture), segment)),
             model_basis,
             crate::worker::MarkerPlan::default(),
+            crate::worker::LateHandover::detached(),
         ));
         let mut reported = None;
         rt.block_on(async {

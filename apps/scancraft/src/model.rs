@@ -796,6 +796,29 @@ pub struct ScanUpdate {
     pub capture_files_dirty: bool,
 }
 
+/// What a scan worker could not deliver through the updates channel before it ended. A stop drops
+/// the channel, and the updates still waiting in it — and the worker's last one — would be lost
+/// with it. Points and keyframes have a copy in the tracker (the app takes them from there when
+/// the worker's end is collected), so only what has no copy there is handed over: the colour
+/// pictures and the pass's small meta fields.
+#[derive(Default)]
+pub struct LateUpdate {
+    /// Calibrated RGB keyframes the interface never received.
+    pub rgb_keyframes: Vec<scancraft_color::RgbKeyframe>,
+    /// The basis the tracker's model was last reported on (`PassMeta::track_basis`).
+    pub track_basis: Option<scancraft_io::live_mask::TrackBasis>,
+    /// The pass's platter region (`PassMeta::turntable_region`).
+    pub turntable_region: Option<scancraft_pipeline::TurntableRegion>,
+}
+
+impl LateUpdate {
+    /// The pass-relevant part of an update that could not be delivered.
+    pub fn of(update: ScanUpdate) -> Self {
+        let ScanUpdate { rgb_keyframes, track_basis, turntable_region, .. } = update;
+        Self { rgb_keyframes, track_basis, turntable_region }
+    }
+}
+
 /// Frame rates measured by the scan worker over the last two seconds.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct FrameRates {

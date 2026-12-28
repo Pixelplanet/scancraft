@@ -724,6 +724,10 @@ pub struct ScanCraftApp {
     job_tx: mpsc::Sender<JobResult>,
     job_rx: mpsc::Receiver<JobResult>,
     updates: Option<mpsc::Receiver<ScanUpdate>>,
+    /// The forwarder task of the current updates channel ([`update_channel`](Self::update_channel)).
+    /// A collection of a worker's end waits for it (bounded), so the handover of undelivered
+    /// updates ([`crate::model::LateUpdate`]) is complete before it is read.
+    update_forwarder: Option<tokio::task::JoinHandle<()>>,
     /// The scan workers this app started that have not ended yet, by pass. A capture's worker can
     /// outlive the device's stop by the frame it had queued (at most one), and the capture files
     /// written at the stop can miss that frame's row in the tracking log. The worker writes the
@@ -1276,6 +1280,7 @@ impl ScanCraftApp {
             job_tx,
             job_rx,
             updates: None,
+            update_forwarder: None,
             scan_workers: crate::worker::ScanWorkers::new(),
             pending_final: Default::default(),
             scan_stop_early: None,
@@ -2005,7 +2010,7 @@ impl ScanCraftApp {
             self.disconnecting.retain(|h| !h.is_finished());
             self.disconnecting.push(handle);
         }
-        self.updates = None;
+        self.park_updates();
         self.distance_mm = None;
         self.distance_histogram = None;
         self.tracking = None;
@@ -2107,7 +2112,7 @@ impl ScanCraftApp {
         self.end_stream(|op| *op == StreamOp::Preview, "live preview start given up");
         self.previewing = false;
         self.preview_starting = false;
-        self.updates = None;
+        self.park_updates();
         self.live_color_frame_index = None;
         self.fps.clear();
         true
@@ -3009,7 +3014,8 @@ impl ScanCraftApp {
         // after the stop they would be idle writes the capture never made (`param_sender.rs`).
         self.param_sender.clear();
         self.capture = Capture::Stopping;
-        self.updates = None;
+        // The updates still waiting are handed over, not dropped: they carry the last pictures.
+        self.park_updates();
         if let Some(conn) = &self.connection {
             let device = conn.device.clone();
             let tx = self.dev_tx.clone();
@@ -3185,8 +3191,9 @@ impl ScanCraftApp {
                     }
                     self.previewing = true;
                     self.step_choice = None;
-                    let (tx, urx) = self.update_channel();
+                    let (tx, urx, forwarder) = self.update_channel(None);
                     self.updates = Some(urx);
+                    self.update_forwarder = Some(forwarder);
                     self.fps.clear();
                     self.rt.spawn(worker::preview_worker(rx, tx, Arc::clone(&self.live_ai)));
                     if !auto {
@@ -3382,15 +3389,19 @@ impl ScanCraftApp {
                         let _ = write_capture_files(capture.clone(), id, false);
                     }
                     self.capture_files_written = Some(Instant::now());
-                    let (tx, urx) = self.update_channel();
+                    // The handover for what the window cannot take before the worker ends (a stop
+                    // drops the channel): the pass keeps its last pictures.
+                    let handover = worker::LateHandover::new(Arc::clone(&self.scan_workers), id);
+                    let (tx, urx, forwarder) = self.update_channel(Some(handover.clone()));
                     self.updates = Some(urx);
+                    self.update_forwarder = Some(forwarder);
                     self.fps.clear();
                     let mut markers = self.marker_plan(id, &scan_config);
                     self.locate_by_markers = marker_seed.is_some() && matches!(scan_config.tracking, scancraft_driver::TrackingMode::Marker | scancraft_driver::TrackingMode::GlobalMarker);
                     markers.seed = marker_seed;
                     markers.locate = verb == "Continuing";
                     markers.turntable_region = turntable_region;
-                    let worker = worker::scan_worker_in(rx, tx, config, scan_config, tracker, self.paused_flag.clone(), Arc::clone(&self.live_ai), session.clone(), model_basis, markers);
+                    let worker = worker::scan_worker_in(rx, tx, config, scan_config, tracker, self.paused_flag.clone(), Arc::clone(&self.live_ai), session.clone(), model_basis, markers, handover);
                     // The worker may still log the frame it had queued after the stop wrote the
                     // pass's capture files: write them once more when it ends, and let a save
                     // wait for it (`worker::ScanWorkers`). The event tells the app when a stream
@@ -3640,20 +3651,56 @@ impl ScanCraftApp {
     /// The forwarder holds no update of its own: it reserves a place in the window's queue (one
     /// update deep) before it takes the next from the worker's channel, so the worker's channel
     /// fills, and the worker stops building previews, when the window takes nothing.
-    fn update_channel(&self) -> (mpsc::Sender<ScanUpdate>, mpsc::Receiver<ScanUpdate>) {
-        let Some(ctx) = self.repaint.clone() else { return mpsc::channel(4) };
+    /// `late` is the handover for what cannot be delivered (a capture's; a preview has none): when
+    /// the window drops its end, the forwarder hands over what still waits instead of losing it.
+    /// Returns the channel's ends and the forwarder's task handle.
+    fn update_channel(&self, late: Option<crate::worker::LateHandover>) -> (mpsc::Sender<ScanUpdate>, mpsc::Receiver<ScanUpdate>, tokio::task::JoinHandle<()>) {
+        let Some(ctx) = self.repaint.clone() else {
+            let (tx, rx) = mpsc::channel(4);
+            return (tx, rx, self.rt.spawn(async {}));
+        };
         let (tx, mut raw) = mpsc::channel::<ScanUpdate>(4);
         let (forward, rx) = mpsc::channel::<ScanUpdate>(1);
-        self.rt.spawn(async move {
+        let handle = self.rt.spawn(async move {
             while let Ok(place) = forward.reserve().await {
                 let Some(update) = raw.recv().await else { break };
+                // The window dropped its end (a stop) while this update was in flight: hand it
+                // over instead of losing it.
+                if forward.is_closed() {
+                    if let Some(late) = &late {
+                        late.put(crate::model::LateUpdate::of(update));
+                    }
+                    break;
+                }
                 place.send(update);
                 ctx.request_repaint();
+            }
+            // The window stopped taking updates (a stop drops its end): hand over what still
+            // waits in the worker's channel, so the pass keeps its last pictures.
+            if let Some(late) = &late {
+                while let Ok(update) = raw.try_recv() {
+                    late.put(crate::model::LateUpdate::of(update));
+                }
             }
             // The worker ended: the next frame notices (a disconnected channel is the end).
             ctx.request_repaint();
         });
-        (tx, rx)
+        (tx, rx, handle)
+    }
+
+    /// Drops the updates channel, handing over what still waits in it: a stop must not lose the
+    /// last pictures of a capture ([`crate::model::LateUpdate`]). The channel is closed first, so
+    /// everything sent before the close is still drained, and a send that loses the race fails
+    /// with the update returned to the worker, which hands it over itself.
+    fn park_updates(&mut self) {
+        let Some(mut rx) = self.updates.take() else { return };
+        rx.close();
+        if let Some(id) = self.active_pass {
+            let late = crate::worker::LateHandover::new(Arc::clone(&self.scan_workers), id);
+            while let Ok(update) = rx.try_recv() {
+                late.put(crate::model::LateUpdate::of(update));
+            }
+        }
     }
 
     /// The size of the newest picture of a feed, uploaded or still waiting to be (`None` before
@@ -6523,7 +6570,34 @@ impl ScanCraftApp {
         }
         let mut locked = false;
         let visible_gen = self.next_generation + 1;
+        // What the worker could not deliver through the updates channel before it ended (a stop
+        // drops the channel): the pictures have no copy in the tracker, so the pass takes them
+        // here. The channel's forwarder hands over what it holds when its end is dropped; wait
+        // for it (bounded) so the handover is complete before it is read.
+        let late = if final_snapshot {
+            if let Some(handle) = self.update_forwarder.take() {
+                let t0 = Instant::now();
+                while !handle.is_finished() && t0.elapsed() < Duration::from_millis(250) {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+            self.scan_workers.take_late(id)
+        } else {
+            Vec::new()
+        };
         let Some(pass) = self.passes.iter_mut().find(|p| p.id == id) else { return true };
+        for update in late {
+            for mut view in update.rgb_keyframes {
+                view.id = pass.rgb_keyframes.len() as _;
+                pass.rgb_keyframes.push(view);
+            }
+            if let Some(basis) = update.track_basis {
+                pass.meta.track_basis = Some(basis);
+            }
+            if let Some(region) = update.turntable_region {
+                pass.meta.turntable_region = Some(region);
+            }
+        }
         if let Ok(tracker) = pass.tracker.try_lock() {
             locked = true;
             let points = tracker.fused_points();
@@ -6640,7 +6714,8 @@ impl ScanCraftApp {
         self.object_capture_ends();
         self.capture = Capture::Idle;
         self.capture_mode = None;
-        self.updates = None;
+        // While `active_pass` still names the pass: what waits in the channel is handed over.
+        self.park_updates();
         self.overlay = None;
         self.rates = None;
         // Nothing is matched once the capture is over.
@@ -9050,7 +9125,7 @@ pub(crate) mod tests {
             counter.fetch_add(1, Ordering::SeqCst);
         });
         app.repaint = Some(ctx.clone());
-        let (tx, rx) = app.update_channel();
+        let (tx, rx, _forwarder) = app.update_channel(None);
         app.updates = Some(rx);
         app.capture = Capture::Running;
         settle(&app);
@@ -9068,7 +9143,7 @@ pub(crate) mod tests {
         assert!(app.poll_updates(&ctx), "and is delivered in order");
         // Without a window to wake the channel is the plain one.
         app.repaint = None;
-        let (tx, mut rx) = app.update_channel();
+        let (tx, mut rx, _forwarder) = app.update_channel(None);
         tx.try_send(scan_update(Vec::new())).unwrap();
         assert!(rx.try_recv().is_ok());
     }
@@ -9083,7 +9158,7 @@ pub(crate) mod tests {
         let (mut app, _ctx) = camera_view_app();
         let ctx = egui::Context::default();
         app.repaint = Some(ctx.clone());
-        let (tx, rx) = app.update_channel();
+        let (tx, rx, _forwarder) = app.update_channel(None);
         app.updates = Some(rx);
         app.capture = Capture::Running;
         let drops = Arc::new(scancraft_driver::FrameDropCounters::default());
@@ -9136,7 +9211,7 @@ pub(crate) mod tests {
         let (mut app, _ctx) = camera_view_app();
         let ctx = egui::Context::default();
         app.repaint = Some(ctx.clone());
-        let (tx, rx) = app.update_channel();
+        let (tx, rx, _forwarder) = app.update_channel(None);
         app.updates = Some(rx);
         app.capture = Capture::Running;
         // Filled until the old queue (4) and the one update waiting for the window are taken (the
@@ -15945,6 +16020,52 @@ pub(crate) mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert!(rgb_count > 0, "expected captured RGB keyframes on MockDevice");
+    }
+
+    /// Stop must not lose the colour pictures the worker could not deliver yet (review finding:
+    /// `stop_scan` dropped the updates channel, and the pictures waiting in it and in the worker
+    /// were lost with it). A busy window takes no updates while frames are processed; the pass
+    /// must end with the same pictures as a capture whose updates were taken.
+    #[test]
+    fn stop_keeps_the_pictures_a_busy_window_did_not_take() {
+        // One paced capture of `frames` frames; `take` says whether the window polls updates
+        // while they are processed. Returns the pass's colour picture count.
+        let capture = |take: bool| -> usize {
+            let mut app = app();
+            simulator(&mut app, scancraft_driver::mock::MockMotion { period_ms: 30, ..Default::default() });
+            app.scan_config.color_texture = true;
+            let frames = 12;
+            let pace = MockPace::start(&app);
+            app.start_scan();
+            pump(&mut app, Duration::from_secs(60), "the capture to start", &|a| a.capture == Capture::Running);
+            let id = app.active_pass.unwrap();
+            let t0 = Instant::now();
+            while logged(&app, id) < frames {
+                assert!(t0.elapsed() < Duration::from_secs(120), "timed out waiting for frames: {}", app.status);
+                app.poll_device_events();
+                app.poll_jobs();
+                if take {
+                    app.poll_updates(&egui::Context::default());
+                }
+                let done = logged(&app, id);
+                if let Some(p) = &pace {
+                    p.go_on(done, frames.saturating_sub(done));
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            app.stop_scan();
+            pump(&mut app, Duration::from_secs(60), "the capture to stop", &|a| a.capture == Capture::Idle);
+            drop(pace);
+            settle_capture(&mut app, id);
+            let pass = app.passes.iter().find(|p| p.id == id).unwrap();
+            let pictures = pass.rgb_keyframes.len();
+            release(&mut app);
+            pictures
+        };
+        let polled = capture(true);
+        assert!(polled > 0, "the capture took colour pictures");
+        let busy = capture(false);
+        assert_eq!(busy, polled, "a window that took no updates loses no picture at Stop ({busy} of {polled})");
     }
 
     #[test]

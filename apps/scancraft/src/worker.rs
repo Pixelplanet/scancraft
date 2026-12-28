@@ -29,6 +29,9 @@ use crate::model::{DeviceEvent, FrameRates, KeyframeInfo, ScanUpdate, SharedTrac
 pub struct ScanWorkers {
     running: Mutex<std::collections::HashMap<u32, usize>>,
     done: std::sync::Condvar,
+    /// What workers could not deliver through the updates channel before they ended, by pass
+    /// ([`crate::model::LateUpdate`]); the app collects it when a worker's end is collected.
+    late: Mutex<std::collections::HashMap<u32, Vec<crate::model::LateUpdate>>>,
 }
 
 impl ScanWorkers {
@@ -66,6 +69,18 @@ impl ScanWorkers {
         !self.running.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
     }
 
+    /// Hands over what a worker could not deliver before it ended (a stop drops the updates
+    /// channel): the app takes it with [`take_late`](Self::take_late) when the worker's end is
+    /// collected, so the pass keeps its last pictures.
+    pub fn put_late(&self, pass: u32, update: crate::model::LateUpdate) {
+        self.late.lock().unwrap_or_else(|e| e.into_inner()).entry(pass).or_default().push(update);
+    }
+
+    /// Takes what workers of `pass` could not deliver; empty when there is nothing.
+    pub fn take_late(&self, pass: u32) -> Vec<crate::model::LateUpdate> {
+        self.late.lock().unwrap_or_else(|e| e.into_inner()).remove(&pass).unwrap_or_default()
+    }
+
     /// Waits until no worker of `pass` runs, at most `limit`; whether none does.
     pub fn wait(&self, pass: u32, limit: std::time::Duration) -> bool {
         let deadline = std::time::Instant::now().checked_add(limit).unwrap_or_else(std::time::Instant::now);
@@ -84,6 +99,30 @@ impl ScanWorkers {
                 return false;
             }
         }
+    }
+}
+
+/// Where a scan worker (and the updates channel's forwarder) hands over what could not be
+/// delivered before the worker ended — see [`ScanWorkers::put_late`].
+#[derive(Clone)]
+pub struct LateHandover {
+    workers: Arc<ScanWorkers>,
+    pass: u32,
+}
+
+impl LateHandover {
+    pub fn new(workers: Arc<ScanWorkers>, pass: u32) -> Self {
+        Self { workers, pass }
+    }
+
+    /// A handover that goes nowhere: for tests and benches that drain the updates channel
+    /// themselves and collect nothing.
+    pub fn detached() -> Self {
+        Self { workers: ScanWorkers::new(), pass: 0 }
+    }
+
+    pub(crate) fn put(&self, update: crate::model::LateUpdate) {
+        self.workers.put_late(self.pass, update);
     }
 }
 
@@ -649,7 +688,7 @@ pub async fn scan_worker(
     capture: Option<(crate::capture::SharedCapture, usize)>,
     markers: MarkerPlan,
 ) -> WorkerEndReason {
-    scan_worker_in(frames, ui, config, scan_config, tracker, paused, live_ai, capture, None, markers).await
+    scan_worker_in(frames, ui, config, scan_config, tracker, paused, live_ai, capture, None, markers, LateHandover::detached()).await
 }
 
 /// [`scan_worker`] for a pass whose model was begun earlier (Continue Pass, a reopened project):
@@ -667,6 +706,7 @@ pub async fn scan_worker_in(
     capture: Option<(crate::capture::SharedCapture, usize)>,
     model_basis: Option<TrackBasis>,
     markers: MarkerPlan,
+    late: LateHandover,
 ) -> WorkerEndReason {
     let mut frames = frames.into();
     // The scan mode decides how frames become geometry and poses (docs/architecture/scan-sessions.md).
@@ -1333,7 +1373,12 @@ pub async fn scan_worker_in(
                 carried_keyframes = update.keyframes;
                 carried_rgb_keyframes = update.rgb_keyframes;
             }
-            Err(mpsc::error::TrySendError::Closed(_)) => break WorkerEndReason::Failed,
+            Err(mpsc::error::TrySendError::Closed(update)) => {
+                // The app dropped the channel (a stop): hand over what this update carried that
+                // has no copy in the tracker, so the pass keeps its last pictures.
+                late.put(crate::model::LateUpdate::of(update));
+                break WorkerEndReason::Failed;
+            }
         }
     };
     let unused = waiting.clear();
@@ -1355,6 +1400,19 @@ pub async fn scan_worker_in(
         t.report_fusion_frames(false);
     }
     pipeline.finish();
+    // What the run could not deliver through the updates channel (a stop drops it, and a full
+    // channel carried into an update that never came): hand it over so the pass keeps it.
+    // Points and keyframes are taken from the tracker when the worker's end is collected;
+    // these have no copy there.
+    let mut undelivered = crate::model::LateUpdate {
+        rgb_keyframes: std::mem::take(&mut carried_rgb_keyframes),
+        track_basis: carried_basis.take(),
+        turntable_region: carried_turntable_region.take(),
+    };
+    undelivered.rgb_keyframes.extend(pipeline.take_new_rgb_keyframes());
+    if !undelivered.rgb_keyframes.is_empty() || undelivered.track_basis.is_some() || undelivered.turntable_region.is_some() {
+        late.put(undelivered);
+    }
     if let Some((c, seg)) = capture.as_ref() {
         if let Ok(mut log) = c.lock() {
             log.record_driver_drops(*seg);
