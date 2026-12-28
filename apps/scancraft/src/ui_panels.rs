@@ -1596,7 +1596,8 @@ fn proposal_rows(app: &ScanCraftApp, ui: &mut egui::Ui, tool: Tool) {
     if let Some(p) = app.tool_spec(tool).and_then(|s| app.current_proposal(&s)) {
         if p.parts.len() > 1 {
             let per: Vec<String> = p.parts.iter().map(|part| format!("{} {}", part.name, thousands(part.removed))).collect();
-            kit::row(ui, "Per pass", |ui| kit::value_text(ui, &per.join(" · "), true));
+            // status_row wraps; value_text ellipsized long pass lists ("Pass 2 (flip…") with no tooltip.
+            kit::status_row(ui, "Per pass", &per.join(" · "), t.form_dim);
         }
         if !p.skipped.is_empty() {
             kit::status_line(ui, &format!("Left as it is: {}", p.skipped.join(", ")), t.text_dim);
