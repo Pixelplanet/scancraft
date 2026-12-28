@@ -11,7 +11,7 @@ Pause/Resume entry of `ui_shell.rs`.
 - [x] A4 (F8 + one line for F11): the app is free before all restored passes have arrived — ResyncedAll
 - [x] A5 (F10): a late preview start turns the preview state on again — preview token
 - [x] A6 (F9, N1): the capture uses another marker map than the one it was started with
-- [ ] A7 (F6 b and c): cards and tools stay open into a capture
+- [x] A7 (F6 b and c): cards and tools stay open into a capture
 
 ## A1 (F1): a worker of another tab ends the running capture
 
@@ -146,4 +146,34 @@ Starting capture…" (Play started one).
 
 ## A7 (F6 b, c): tools and cards close when a capture starts
 
-Test: <to be filled in>
+Fix: in `begin_capture`, after the last refusal and before `stop_preview_state`, `track_again`
+and `check_pass` are dropped (neither can be running or waiting for a decision there — waiting
+results refused the start above) and `close_tool()` runs when the open tool is not Save Project
+or Export. Those two cards stay open; the match is explicit because `Tool::is_file` covers only
+Save Project and its other callers depend on that. The live object picture and its choice live
+in `ai_object.scan`, which `close_tool` does not touch, and an AI Object job implies `busy`, so
+it refused the start earlier. A refused start closes nothing.
+
+Test: `a_capture_start_closes_tool_cards_and_idle_result_cards` — with Point Pairs open and,
+in a second case, with an idle Track Again card (no run, no proposal), `start_scan` leaves both
+`None`; a running Track Again card refuses the start and stays (the refusal case uses a running
+card — a waiting proposal is not constructible without a run; waiting-result refusals go through
+the same `track_again_holds_capture` / `result_first` path and are covered by the existing
+track_again tests); the Save Project and Export cards stay open into the capture. Seen failing
+on the old code: "the tool card stayed open into the capture" (and the idle Track Again card
+stayed too).
+
+## Verification
+
+- Every item's test was run against the old code (the item's fix hunks reverse-applied on the
+  pre-item tree) and failed there with the message quoted in its section, then passed with the
+  fix. A5's test was hardened after a load flake (commit `18081c08`): a gated preview start
+  holds the event back deterministically instead of relying on timing; it still fails on the old
+  code and passed 10/10 under CPU load.
+- Full app suite on the final tree (all seven items):
+  `cargo test --release -j4 -p scancraft -- --skip discovery` — **1213 passed, 0 failed,
+  41 ignored** (1476 s), plus `e2e_pipeline_test` 1 passed. No scanner, no Windows window here.
+- `cargo check -p scancraft --tests` and
+  `cargo check --target x86_64-pc-windows-gnu -p scancraft --tests` both exit 0 on the final tree.
+- Commits: `2895b10a` A1, `69215138` A2, `4e08bab3` A3 (WIP `1ccf8b92` verified),
+  `961d3926` A4, `de30bf79` A5, `18081c08` A5 test hardening, `6f75684d` A6, and this A7 commit.

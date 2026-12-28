@@ -2681,6 +2681,15 @@ impl ScanCraftApp {
         // The marker map this capture tracks against is fixed now (F9): ScanStarted takes it from
         // here, so a map chosen, imported or deleted while the start runs changes nothing.
         self.capture_marker_map = self.marker_map_for_capture(&config);
+        // No card or tool stays open into the capture (F6): it would refer to points the capture
+        // changes and cover the capture card. Waiting results refused the start above, so neither
+        // card can be running or waiting for a decision here. The Save and Export cards and the
+        // live object picture with its choice stay.
+        self.track_again = None;
+        self.check_pass = None;
+        if self.tool.is_some_and(|t| !matches!(t, Tool::SaveProject | Tool::Export(_))) {
+            self.close_tool();
+        }
         // What the user waits for, step by step, and in the log with its time since the click.
         let preview_was_on = self.previewing || self.preview_starting;
         let op = match self.continue_pass {
@@ -21950,6 +21959,58 @@ pub(crate) mod tests {
         app.on_scanner_key(button(PLAY, true, 2000));
         assert_eq!(app.capture, Capture::Stopping, "Play did not stop the running capture: {}", app.status);
         pump(&mut app, Duration::from_secs(60), "the stop", &|a| a.capture == Capture::Idle);
+    }
+
+    /// F6 (2026-12-28): an open tool or an idle Track Again / Check Pass card stayed open into a
+    /// capture, referring to points the capture changes and covering the capture card.
+    /// begin_capture closes them now, after the refusals: a refused start closes nothing, and
+    /// the Save and Export cards stay open.
+    #[test]
+    fn a_capture_start_closes_tool_cards_and_idle_result_cards() {
+        let mut app = app();
+        app.no_auto_preview = true;
+        simulator(&mut app, scancraft_driver::mock::MockMotion { period_ms: 60, ..Default::default() });
+        // A tool card open: the start closes it.
+        app.tool = Some(Tool::PointPairs(1));
+        app.start_scan();
+        assert_eq!(app.capture, Capture::Starting);
+        assert!(app.tool.is_none(), "the tool card stayed open into the capture");
+        pump(&mut app, Duration::from_secs(60), "the capture to start", &|a| a.capture == Capture::Running && a.active_pass.is_some());
+        let id = app.active_pass.unwrap();
+        app.stop_scan();
+        pump(&mut app, Duration::from_secs(60), "the stop", &|a| a.capture == Capture::Idle);
+        settle_capture(&mut app, id);
+        // An idle Track Again card (no run, no waiting result): the start closes it.
+        app.fake_track_again_run();
+        app.track_again.as_mut().unwrap().run = None;
+        app.start_scan();
+        assert_eq!(app.capture, Capture::Starting);
+        assert!(app.track_again.is_none(), "the idle Track Again card stayed open into the capture");
+        pump(&mut app, Duration::from_secs(60), "the second capture", &|a| a.capture == Capture::Running && a.active_pass.is_some());
+        let id = app.active_pass.unwrap();
+        app.stop_scan();
+        pump(&mut app, Duration::from_secs(60), "the second stop", &|a| a.capture == Capture::Idle);
+        settle_capture(&mut app, id);
+        // A running Track Again card refuses the start, and the refusal closes nothing.
+        app.fake_track_again_run();
+        app.start_scan();
+        assert_eq!(app.capture, Capture::Idle, "the start was not refused: {}", app.status);
+        assert!(app.track_again.is_some(), "a refused start closed the card");
+        assert!(app.status.contains("Track Again is running"), "{}", app.status);
+        app.track_again = None;
+        // The Save and Export cards stay open into the capture.
+        for tool in [Tool::SaveProject, Tool::Export(ExportFormat::PlyCloud)] {
+            app.tool = Some(tool);
+            app.start_scan();
+            assert_eq!(app.capture, Capture::Starting, "the start was refused with {:?} open: {}", tool, app.status);
+            assert_eq!(app.tool, Some(tool), "the {:?} card was closed by the start", tool);
+            pump(&mut app, Duration::from_secs(60), "the capture to start", &|a| a.capture == Capture::Running && a.active_pass.is_some());
+            let id = app.active_pass.unwrap();
+            app.stop_scan();
+            pump(&mut app, Duration::from_secs(60), "the stop", &|a| a.capture == Capture::Idle);
+            settle_capture(&mut app, id);
+            app.tool = None;
+        }
     }
 
     /// Starts a capture and waits for it to run; returns the pass it fills.
