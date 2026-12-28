@@ -129,14 +129,19 @@ fn stamp(path: &Path) -> Option<(u64, u64)> {
 
 /// Files of `dir` that differ from `entries`: changed, new or deleted (sorted). A file with the
 /// recorded size but another time stamp is hashed. The files of a pass deleted from the project
-/// are not a change: they stay in the folder (Undo), the bundle leaves them out, and a clean save
-/// must leave nothing to recover.
+/// stay in the folder (Undo) and the bundle leaves them out; a save records their state all the
+/// same ([`crate::bundle::save_back`]), so one unchanged since the save is not a change while one
+/// written after it (a continued pass's recording) is — it may be the only copy of that scan. A
+/// file of a deleted pass that is gone is not a change either: nothing of it is left to recover.
+/// (A folder last saved by a version that recorded no such state reads every file of a deleted
+/// pass as new — kept and asked about, never removed unasked.)
 pub fn changed_files(dir: &Path, entries: &[EntryState]) -> Result<Vec<String>, IoError> {
     let mut changed = Vec::new();
     let mut seen = std::collections::HashSet::new();
     let recorded: std::collections::HashMap<&str, &EntryState> = entries.iter().map(|e| (e.path.as_str(), e)).collect();
-    // The passes deleted from the project (`deleted_passes` in its project file). An unreadable
-    // project file: no filter.
+    // The passes deleted from the project (`deleted_passes` in its project file): a recorded file
+    // of one that is gone from the folder is not a change (nothing of it is left to recover). An
+    // unreadable project file: no filter.
     let deleted: std::collections::HashSet<u32> = project::locate(dir)
         .ok()
         .and_then(|l| project::read_project_file(&l.file).ok())
@@ -154,7 +159,7 @@ pub fn changed_files(dir: &Path, entries: &[EntryState]) -> Result<Vec<String>, 
             Some(e) => sha256_of(&f.path)? == e.sha256,
             None => false,
         };
-        if !same && !of_deleted_pass(&f.rel) {
+        if !same {
             changed.push(f.rel);
         }
     }
@@ -1451,6 +1456,150 @@ mod tests {
             "{:?}",
             found[0].status
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Review finding: a file written into a deleted pass's folder AFTER the save that deleted it
+    /// must still count as an unsaved change. The scenario: delete pass 2 and save, Undo, then
+    /// Continue Pass on pass 2 — the recording goes to `pass-2/raw-1.bin` and `capture.json` is
+    /// updated, and the app or PC stops before the next save. The project file on disk still lists
+    /// pass 2 as deleted, and the old filter skipped every file of a deleted pass, so the next
+    /// start read the folder as clean and removed it without asking — the new recording was the
+    /// only copy of that scan. Now a save records the deleted pass's files' state, so an unchanged
+    /// one is not a change while a new or updated one is.
+    #[test]
+    fn a_file_written_into_a_deleted_pass_folder_after_the_save_is_an_unsaved_change() {
+        let dir = temp("deleted-pass-new-file");
+        let bundle_path = sample_bundle(&dir);
+        let root = dir.join("root");
+        let mut work = WorkFolder::open(&bundle_path, &root).unwrap();
+
+        // A file of pass 2 that is already there when the pass is deleted and saved.
+        fs::write(work.dir().join("pass-2/keep.txt"), b"already there").unwrap();
+
+        // Delete pass 2 as the app does and save: its files stay in the folder (Undo), the bundle
+        // leaves them out.
+        let (mut project, mut kfs) = project::load_project(work.dir()).unwrap();
+        project.passes.retain(|p| p.id != 2);
+        project.other.insert(project::DELETED_PASSES_FIELD.into(), serde_json::json!([2]));
+        kfs.retain(|(id, _)| *id != 2);
+        project::save_project(work.dir(), &project, &kfs).unwrap();
+        work.save(&BundleContents::default()).unwrap();
+        assert!(work.changed_files().unwrap().is_empty(), "a clean save leaves nothing to recover: {:?}", work.changed_files().unwrap());
+
+        // Undo, then Continue Pass on pass 2 before the next save: a new recording and an updated
+        // file in the deleted pass's folder. The project file on disk still lists pass 2 as
+        // deleted.
+        fs::write(work.dir().join("pass-2/raw-1.bin"), b"the only copy of a new recording").unwrap();
+        fs::write(work.dir().join("pass-2/keyframes.bin"), b"updated").unwrap();
+
+        let changed = work.changed_files().unwrap();
+        assert!(changed.contains(&"pass-2/raw-1.bin".to_string()), "a new recording in a deleted pass's folder is an unsaved change: {changed:?}");
+        assert!(changed.contains(&"pass-2/keyframes.bin".to_string()), "a file updated after the save counts too: {changed:?}");
+        assert!(!changed.contains(&"pass-2/keep.txt".to_string()), "a file unchanged since the save is not a change: {changed:?}");
+
+        // After a crash the leftover is offered with those files to recover, not removed unasked.
+        let _wd = orphan(work);
+        let found = leftovers(&root);
+        assert!(
+            matches!(&found[0].status, LeftoverStatus::Orphaned { changed, bundle_changed: false } if changed.contains(&"pass-2/raw-1.bin".to_string())),
+            "{:?}",
+            found[0].status
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A bundle hand-built as an older version wrote it: `project_json` as the project file, a
+    /// manifest that says `results`, and no other entries unless `extra` names some.
+    fn hand_bundle(dir: &Path, name: &str, project_json: &[u8], results: bool, extra: &[(&str, &[u8])]) -> PathBuf {
+        use std::io::Write as _;
+        let path = dir.join(format!("{name}.scancraftz"));
+        let mut zw = zip::ZipWriter::new(fs::File::create(&path).unwrap());
+        let options = || zip::write::FileOptions::default().compression_method(zip::CompressionMethod::Stored);
+        let project_entry = format!("{name}.scancraft");
+        zw.start_file(&project_entry, options()).unwrap();
+        zw.write_all(project_json).unwrap();
+        let mut entries = vec![bundle::ManifestEntry { path: project_entry.clone(), size: project_json.len() as u64, sha256: None }];
+        for (entry_name, bytes) in extra {
+            zw.start_file(*entry_name, options()).unwrap();
+            zw.write_all(bytes).unwrap();
+            entries.push(bundle::ManifestEntry { path: entry_name.to_string(), size: bytes.len() as u64, sha256: None });
+        }
+        let manifest = bundle::Manifest {
+            format: bundle::BUNDLE_FORMAT,
+            app: "ScanCraft 0.3.0".into(),
+            created: 0,
+            project: project_entry,
+            contents: bundle::BundleContents { results, ..bundle::BundleContents::default() },
+            entries,
+            left_out: Vec::new(),
+            placeholders: Vec::new(),
+        };
+        zw.start_file(bundle::MANIFEST_ENTRY, options()).unwrap();
+        zw.write_all(&serde_json::to_vec_pretty(&manifest).unwrap()).unwrap();
+        zw.finish().unwrap();
+        path
+    }
+
+    /// Review finding: a bundle an older version saved without the results still carried the
+    /// project file's output records, so every open warned about files that were never in the
+    /// bundle ("open the project again to retry" cannot help) and every save carried the phantom
+    /// entries again. Opening now drops the output records whose files are not in the bundle when
+    /// the manifest says the results were left out. A bundle that means to hold the results keeps
+    /// its records (a file missing there is a real loss and must still warn), and so does a record
+    /// whose file is in the bundle after all.
+    #[test]
+    fn a_bundle_an_older_version_saved_without_results_opens_without_phantom_output_records() {
+        let dir = temp("old-no-results");
+        let project = project::ProjectFile {
+            format: project::FORMAT_VERSION,
+            name: "Old".into(),
+            reference_pass: None,
+            next_pass_id: 1,
+            passes: Vec::new(),
+            outputs: vec![
+                project::OutputRecord { kind: "merged".into(), file: "outputs/merged.ply".into(), points: 10, passes: vec![1] },
+                project::OutputRecord { kind: "mesh".into(), file: "outputs/mesh.ply".into(), points: 5, passes: vec![1] },
+            ],
+            settings: serde_json::json!({}),
+            notes: String::new(),
+            merged_table_cut: None,
+            other: Default::default(),
+        };
+        let json = serde_json::to_vec_pretty(&project).unwrap();
+        let root = dir.join("root");
+
+        // results = false, no outputs entries: the old shape. Opening drops the dangling records.
+        let bundle_path = hand_bundle(&dir, "Old", &json, false, &[]);
+        let mut work = WorkFolder::open(&bundle_path, &root).unwrap();
+        let own = project::read_project_file(&work.project_file().unwrap()).unwrap();
+        assert!(own.outputs.is_empty(), "the dangling output records are dropped on open: {:?}", own.outputs);
+        assert!(work.changed_files().unwrap().is_empty(), "the rewritten project file is not an unsaved change: {:?}", work.changed_files().unwrap());
+
+        // A save with the results included carries no entries for them either.
+        work.save(&BundleContents::default()).unwrap();
+        let mut saved = Bundle::open(&bundle_path).unwrap();
+        let carried = saved.read_project().unwrap();
+        assert!(carried.outputs.is_empty(), "the saved bundle names no results it does not hold: {:?}", carried.outputs);
+        assert!(saved.verify().unwrap().problems.is_empty(), "{:?}", saved.verify().unwrap().problems);
+        drop(work);
+
+        // results = true, no outputs entries: the manifest means to hold them, so the records stay.
+        let full_path = hand_bundle(&dir, "OldFull", &json, true, &[]);
+        let work2 = WorkFolder::open(&full_path, &root).unwrap();
+        let own2 = project::read_project_file(&work2.project_file().unwrap()).unwrap();
+        assert_eq!(own2.outputs.len(), 2, "a bundle that means to hold the results keeps its records: {:?}", own2.outputs);
+        drop(work2);
+
+        // results = false but one file is in the bundle after all: its record stays, the other
+        // (whose file is not in the bundle) goes.
+        let with_path = hand_bundle(&dir, "OldWith", &json, false, &[("outputs/merged.ply", b"ply")]);
+        let work3 = WorkFolder::open(&with_path, &root).unwrap();
+        let own3 = project::read_project_file(&work3.project_file().unwrap()).unwrap();
+        assert_eq!(own3.outputs.len(), 1, "a record whose file is in the bundle stays: {:?}", own3.outputs);
+        assert_eq!(own3.outputs[0].kind, "merged");
+        drop(work3);
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -579,8 +579,41 @@ impl Bundle {
             let mtime_ns = fsutil::mtime_ns(&fs::metadata(&target)?);
             states.push(EntryState { path: entry.name.clone(), size: copied.size, mtime_ns, crc32: copied.crc32, sha256: copied.sha256 });
         }
+        // A bundle that an older version saved without the results carries a project file that
+        // still names them: the records dangle, every open warns about files that will never be in
+        // the bundle and every save carries the names again. Drop the output records whose files
+        // are not in the bundle. A bundle whose manifest means to hold the results (or has none)
+        // keeps them: a file missing there is a real loss and must still warn.
+        if self.manifest.as_ref().is_some_and(|m| !m.contents.results) {
+            let extracted: HashSet<String> = states.iter().map(|s| s.path.clone()).collect();
+            let project_entry = self.project_entry().name.clone();
+            drop_dangling_outputs(dir, &project_entry, &extracted, &mut states)?;
+        }
         Ok(states)
     }
+}
+
+/// Drops the output records of the extracted project file whose files are not in the bundle, and
+/// records the rewritten file's own state in `states` (as [`Source::Stripped`] does on a save, so
+/// a clean open shows no unsaved change). Unreadable project file: left as it is (the callers
+/// check it before extracting).
+fn drop_dangling_outputs(dir: &Path, project_entry: &str, extracted: &HashSet<String>, states: &mut Vec<EntryState>) -> Result<(), IoError> {
+    let path = dir.join(project_entry);
+    let Ok(mut parsed) = project::read_project_file(&path) else { return Ok(()) };
+    let raw_paths = raw_recording_paths(&parsed);
+    let before = parsed.outputs.len();
+    parsed.outputs.retain(|o| !(classify(&o.file, &raw_paths) == Some(Item::Results) && !extracted.contains(&o.file)));
+    if parsed.outputs.len() == before {
+        return Ok(());
+    }
+    let json = serde_json::to_string_pretty(&parsed).map_err(|e| IoError::Parse(e.to_string()))?;
+    fsutil::atomic_write(&path, json.as_bytes())?;
+    let copied = copy_hashing(&mut BufReader::new(File::open(&path)?), &mut io::sink(), u64::MAX).map_err(|e| IoError::Io(e.unwrap_or_else(|e| e)))?;
+    let mtime_ns = fsutil::mtime_ns(&fs::metadata(&path)?);
+    if let Some(s) = states.iter_mut().find(|s| s.path == project_entry) {
+        *s = EntryState { path: project_entry.to_string(), size: copied.size, mtime_ns, crc32: copied.crc32, sha256: copied.sha256 };
+    }
+    Ok(())
 }
 
 /// Writes a bundle of the project at `project` (a project folder, its `.scancraft` file, or an
@@ -594,7 +627,9 @@ pub fn write_bundle(project: &Path, dest: &Path, contents: &BundleContents) -> R
 /// Saves a working folder (`work_dir`, a form-A project extracted from `source`) into the bundle
 /// `dest` (`source` itself for *Save*, another path for *Save as Bundle…*). Unchanged files are
 /// copied raw from `source` (see the module docs); `recorded` is the folder's state from the
-/// extraction or the previous save. Returns the report and the folder's new state.
+/// extraction or the previous save. Returns the report and the folder's new state, which also
+/// records the files of the passes deleted from the project (they go into no bundle but stay in
+/// the folder): one written there after this save must still count as an unsaved change.
 pub fn save_back(work_dir: &Path, source: &Path, recorded: &[EntryState], dest: &Path, contents: &BundleContents) -> Result<(BundleReport, Vec<EntryState>), IoError> {
     let location = project::locate(work_dir)?;
     write(&location.root, &location.file, location.legacy, Some(source), recorded, dest, contents)
@@ -755,6 +790,10 @@ fn write(
         plan_file(project_walked, &project_entry)?
     };
     let mut plan = vec![project_plan];
+    // The files of a deleted pass go into no bundle, so the plan gives them no entry; their state
+    // is recorded all the same: one written there after this save (a continued pass's recording)
+    // must still count as an unsaved change at the next start ([`crate::workdir::changed_files`]).
+    let mut kept = Vec::new();
     for f in &files {
         if f.rel == file_name || (!f.rel.contains('/') && project::has_extension(Path::new(&f.rel), PROJECT_EXTENSION)) {
             continue;
@@ -765,6 +804,7 @@ fn write(
             if !report.deleted_passes.contains(&id) {
                 report.deleted_passes.push(id);
             }
+            kept.push(state_of_left_out_file(f, recorded.get(f.rel.as_str()).copied())?);
             continue;
         }
         if !contents.includes(item) {
@@ -862,7 +902,23 @@ fn write(
     if legacy {
         states.retain(|s| s.path != project_entry);
     }
+    states.extend(kept);
     Ok((report, states))
+}
+
+/// The state of a file the bundle leaves out because its pass was deleted: the recorded one when
+/// the file is unchanged since it was taken (nothing is hashed then), a fresh one otherwise.
+fn state_of_left_out_file(f: &fsutil::WalkedFile, recorded: Option<&EntryState>) -> Result<EntryState, IoError> {
+    if let Some(rec) = recorded {
+        if rec.size == f.size {
+            let same = (rec.mtime_ns == f.mtime_ns && f.mtime_ns != 0) || hash_file(&f.path)? == rec.sha256;
+            if same {
+                return Ok(EntryState { mtime_ns: f.mtime_ns, ..rec.clone() });
+            }
+        }
+    }
+    let copied = copy_hashing(&mut BufReader::new(File::open(&f.path)?), &mut io::sink(), u64::MAX).map_err(|e| IoError::Io(e.unwrap_or_else(|e| e)))?;
+    Ok(EntryState { path: f.rel.clone(), size: copied.size, mtime_ns: f.mtime_ns, crc32: copied.crc32, sha256: copied.sha256 })
 }
 
 #[cfg(test)]
