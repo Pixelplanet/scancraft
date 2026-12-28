@@ -349,11 +349,55 @@ struct TrackKeyframe {
     surface: Option<Arc<PlaneTarget>>,
 }
 
+// A compact descriptor histogram orders the shortlist only. Full mutual
+// descriptor matches and the ordinary pose solver still have to agree.
+#[derive(Default)]
+struct PrintSearch {
+    active: bool,
+    cursor: usize,
+    signatures: Vec<[u16; 256]>,
+}
+
+fn signature(features: &[Feature]) -> [u16; 256] {
+    let mut bins = [0u16; 256];
+    for feature in features {
+        for word in feature.descriptor {
+            let bin = &mut bins[word as u8 as usize];
+            *bin = bin.saturating_add(1);
+        }
+    }
+    bins
+}
+
+impl PrintSearch {
+    fn select(&mut self, features: &[Feature]) -> Vec<usize> {
+        let n = self.signatures.len();
+        if n == 0 || features.is_empty() { return Vec::new(); }
+        let query = signature(features);
+        let mut order: Vec<_> = (0..n).collect();
+        order.sort_by_cached_key(|&i| {
+            let bins = &self.signatures[i];
+            let common: usize = bins.iter().zip(&query).map(|(a,b)| *a.min(b) as usize).sum();
+            let total: usize = bins.iter().chain(&query).map(|&v| v as usize).sum();
+            std::cmp::Reverse(common * 65536 / total.max(1))
+        });
+        order.truncate(2);
+        // Even a poor visual ranking cannot starve the back of the part.
+        for _ in 0..n.min(2) {
+            let i = self.cursor % n;
+            if !order.contains(&i) { order.push(i); }
+            self.cursor = (i + 1) % n;
+        }
+        order
+    }
+}
+
 pub struct ColorTracker {
     pub config: ColorTrackerConfig,
     keyframes: VecDeque<TrackKeyframe>,
     /// See [`keep_print`](Self::keep_print).
     print: Option<Vec<std::sync::Arc<TrackKeyframe>>>,
+    search: Option<PrintSearch>,
     camera: Option<ColorCamera>,
     next_keyframe_id: u32,
     landmarks: Landmarks,
@@ -439,6 +483,7 @@ impl ColorTracker {
             config,
             keyframes: VecDeque::new(),
             print: None,
+            search: None,
             camera: None,
             next_keyframe_id: 0,
             landmarks: Landmarks::default(),
@@ -615,20 +660,42 @@ impl ColorTracker {
         // observation. Prefer the lowest descriptor distance (see `older_match_margin`), newest
         // view on ties.
         let mut best: Vec<Option<(u32, usize, usize)>> = vec![None; obs.features.len()];
-        let first_kf = self.keyframes.len().saturating_sub(self.config.match_keyframes);
-        for ki in (first_kf..self.keyframes.len()).rev() {
-            let kf = &self.keyframes[ki];
-            for (qi, ti, d) in match_features(&obs.features, &kf.features, self.config.max_hamming, self.config.ratio, |_, _| true) {
-                if (!require_depth || obs.points[qi].is_some()) && best[qi].is_none_or(|(old, _, _)| d < old + self.config.older_match_margin) {
+        let search = self.search.as_mut().filter(|s| s.active);
+        let recovering = search.is_some();
+        let count = if recovering { 2 } else { self.config.match_keyframes };
+        let mut views: Vec<_> = self.keyframes.iter().rev().take(count).collect();
+        if let (Some(search),Some(print)) = (search,self.print.as_ref()) {
+            for i in search.select(&obs.features) { views.push(&print[i]); }
+        }
+        let mut ambiguous = false;
+        for (ki, &kf) in views.iter().enumerate() {
+            let hits = match_features(&obs.features, &kf.features, self.config.max_hamming, self.config.ratio, |_, _| true);
+            let mut conflict = 0;
+            let mut shared = 0;
+            for (qi, ti, d) in hits {
+                if require_depth && obs.points[qi].is_none() { continue; }
+                if recovering {
+                    if let Some((old, prev, index)) = best[qi] {
+                        if d.abs_diff(old) <= self.config.older_match_margin {
+                            shared += 1;
+                            conflict += usize::from(views[index].world[prev].distance(kf.world[ti]) > 2.0 * self.config.inlier_mm);
+                        }
+                    }
+                }
+                if best[qi].is_none_or(|(old, _, _)| d < old + self.config.older_match_margin) {
                     best[qi] = Some((best[qi].map_or(d, |(o, _, _)| o.min(d)), ti, ki));
                 }
             }
+            // Repeated motifs can agree in the image while referring to two
+            // different surfaces. Don't let a descriptor tie choose a side.
+            ambiguous |= conflict >= self.config.min_inliers && 2 * conflict >= shared;
         }
+        if ambiguous { best.fill(None); }
         let k = camera.intrinsics;
         let mut corrs = Vec::new();
         for (qi, hit) in best.into_iter().enumerate() {
             let Some((_, ti, ki)) = hit else { continue };
-            let kf = &self.keyframes[ki];
+            let kf = views[ki];
             let surface = kf.world[ti];
             let mut landmark = kf.landmarks.get(ti).copied();
             let (offset, depth_sigma) = landmark.map_or((0.0, 0.0), |l| self.landmarks.belief(&l));
@@ -876,6 +943,7 @@ impl ColorTracker {
             self.last_accept = AcceptEvent::default();
             return;
         };
+        if self.search.is_some() { self.remember_print(&obs, pose); }
         let known = if self.config.landmark_depths { self.read_landmarks(pose, surface, obs.features.len()) } else { Vec::new() };
         let dev = match (self.proposal, Self::pending_pivot(&obs)) {
             (Some(q), Some(p)) => scancraft_slam::pivot_diff(pose, &q, p),
@@ -978,6 +1046,15 @@ impl ColorTracker {
         self.print.get_or_insert_default();
     }
 
+    /// Archive joint decisions for this pass. Only search when the caller
+    /// reports lost tracking. Do not insert retrieved views into the live map.
+    pub fn search_print(&mut self, active: bool) {
+        self.keep_print();
+        let search = self.search.get_or_insert_with(Default::default);
+        search.active = active;
+        if !active { search.cursor = 0; }
+    }
+
     fn remember_print(&mut self, obs: &Observation, pose: &Transform) {
         let Some(print) = self.print.as_mut().filter(|p| p.len() < PRINT_VIEWS) else { return };
         let known = |v: &std::sync::Arc<TrackKeyframe>| {
@@ -988,7 +1065,12 @@ impl ColorTracker {
         }
         let (features, world): (Vec<Feature>, Vec<Vec3>) =
             obs.features.iter().zip(&obs.points).filter_map(|(f, p)| p.map(|p| (*f, pose.transform_point3(p)))).unzip();
-        print.push(std::sync::Arc::new(TrackKeyframe { pose: *pose, features, world, id: 0, image: None, landmarks: Vec::new(), surface: None }));
+        let id = if let Some(search) = &mut self.search {
+            if features.len() < self.config.min_inliers { return; }
+            search.signatures.push(signature(&features));
+            u32::MAX - print.len() as u32
+        } else { 0 };
+        print.push(std::sync::Arc::new(TrackKeyframe { pose: *pose, features, world, id, image: None, landmarks: Vec::new(), surface: None }));
     }
 
     /// What was printed where on the sides seen so far, and what the frame of the last estimate
@@ -1011,6 +1093,7 @@ impl ColorTracker {
 
     pub fn reset(&mut self) {
         self.keyframes.clear();
+        self.search = None;
         if let Some(print) = &mut self.print {
             print.clear();
         }

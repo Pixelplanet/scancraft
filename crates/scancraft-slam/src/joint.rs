@@ -207,6 +207,7 @@ pub(crate) struct JointHistory {
     /// A strong pose that nothing but this picture supported, and its device time
     /// ([`Tracker::set_joint_return`]).
     returning: Option<(u64, Transform)>,
+    require_confirmation: bool,
 }
 
 const HISTORY: usize = 50;
@@ -351,7 +352,8 @@ impl Tracker {
         // needs more matches than one picture may have. A second picture that strongly says the
         // same, within what the platter turns between two pictures, is taken as foreseen. Not on
         // matches that did not move: the still background agrees with itself for ever.
-        let returning = self.joint_return && !decided && !contested && !contradicted && expected.is_none() && only.is_none();
+        if self.joint.require_confirmation { decided = false; }
+        let returning = self.joint_return && !decided && !contested && !contradicted && (expected.is_none() || self.joint.require_confirmation) && only.is_none();
         if returning && strong && !rests(&pose) && rows.support(&pose, gate).0 >= cfg.weak_proposal_inliers {
             let now = self.frame_time_ms;
             let agreed = self.joint.returning.zip(now).is_some_and(|((ms, before), now)| {
@@ -362,7 +364,7 @@ impl Tracker {
         }
         // Undecided: of the fits that explain the frame as well as the best, the one that agrees
         // with the motion so far may be followed for a while.
-        let followed = expected.filter(|_| !decided && !contradicted && self.joint.followed < cfg.follow_frames).and_then(|e| {
+        let followed = expected.filter(|_| !self.joint.require_confirmation && !decided && !contradicted && self.joint.followed < cfg.follow_frames).and_then(|e| {
             found.iter().find(|c| cost(c) - cost(best) < margin && !apart(&e, &c.fit.geometry.pose, pivot, cfg.same_deg, cfg.same_mm))
         });
         let (verdict, best) = match followed {
@@ -381,6 +383,12 @@ impl Tracker {
         }
         self.colour_constraints = all;
         (verdict != JointVerdict::Dropped).then_some(accepted)
+    }
+
+    /// Archived print is only a proposal. Require the two-picture return
+    /// even if a single frame would otherwise pass on its own.
+    pub fn require_print_confirmation(&mut self, on: bool) {
+        self.joint.require_confirmation = on;
     }
 
     /// The surface points (scanner frame, with normals) of the last frame, without the still
@@ -415,7 +423,7 @@ impl Tracker {
         let kept = rows.support(pose, gate).0;
         let strong = rows.proposal.map(|p| rows.support(&p, gate).0).filter(|&n| n >= cfg.weak_proposal_inliers);
         let pivot = centre(source);
-        let ok = self.pinned(&fit, &rows, self.expected_pose(pivot).as_ref(), pivot, &cfg) && strong.is_none_or(|n| kept as f64 >= cfg.keep_share * n as f64);
+        let ok = !self.joint.require_confirmation && self.pinned(&fit, &rows, self.expected_pose(pivot).as_ref(), pivot, &cfg) && strong.is_none_or(|n| kept as f64 >= cfg.keep_share * n as f64);
         self.last_fit.verdict = Some(if ok { JointVerdict::Decided } else { JointVerdict::Dropped });
         self.last_fit.surface_hold = Some(surface_hold(&fit) as f32);
         if ok {

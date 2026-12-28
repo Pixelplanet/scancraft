@@ -148,6 +148,8 @@ pub struct ColorPoseEstimator {
     pub(crate) shape_until_led: bool,
     /// Two agreeing pictures may bring the joint fit back (capture version 4).
     pub(crate) return_confirm: bool,
+    pub(crate) find_again: bool,
+    searching: bool,
     /// Colour has led the pass: a second picture it placed within [`COLOUR_WINDOW`].
     led: bool,
     /// Pictures since the last one colour placed (`u8::MAX`: none, or long ago).
@@ -196,6 +198,8 @@ impl ColorPoseEstimator {
             shape_fallback: false,
             shape_until_led: false,
             return_confirm: false,
+            find_again: false,
+            searching: false,
             led: false,
             since_colour: u8::MAX,
             shape_holds: false,
@@ -401,7 +405,13 @@ impl PoseEstimator for ColorPoseEstimator {
         self.shape_until_led && self.led
     }
 
+    fn searching_print(&self) -> bool { self.searching }
+
     fn set_outer(&mut self, tracker: &Tracker) {
+        if self.find_again && !self.object_only && self.volume.is_none() {
+            self.searching = tracker.lost_frames() > 0 || tracker.paused_ms() > 0;
+            self.tracker.search_print(self.searching);
+        }
         self.shape_holds = tracker.shape_holds();
     }
 

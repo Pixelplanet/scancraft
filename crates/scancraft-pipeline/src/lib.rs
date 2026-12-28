@@ -475,6 +475,7 @@ pub trait PoseEstimator: Send {
     /// Whether two agreeing pictures may bring the joint fit back
     /// ([`Tracker::set_joint_return`]).
     fn joint_return(&self) -> bool { false }
+    fn searching_print(&self) -> bool { false }
     /// A frame placed by shape alone must be held by its own surface
     /// ([`Tracker::set_shape_must_hold`]).
     fn shape_must_hold(&self) -> bool { false }
@@ -1440,6 +1441,7 @@ impl PassPipeline {
             && self.depth.turntable_object_volume().is_none()
             && self.pose.as_ref().is_some_and(|p| p.joint_enabled(self.turntable_state().is_some()));
         tracker.set_joint_colour(joint_now);
+        tracker.require_print_confirmation(joint_now && self.pose.as_ref().is_some_and(|p| p.searching_print()));
         tracker.set_joint_return(joint_now && self.pose.as_ref().is_some_and(|p| p.joint_return()));
         tracker.set_shape_must_hold(shape_only && self.pose.as_ref().is_some_and(|p| p.shape_must_hold()));
         if joint_now {
@@ -1904,6 +1906,8 @@ pub struct ColourGeometryOptions {
     /// Where no motion is known to check a picture against (after a pause or a loss), two
     /// pictures that agree on the pose may bring the joint fit back.
     pub return_confirm: bool,
+    /// Search archived print after loss (offline experiment).
+    pub find_again: bool,
     /// For comparisons: the joint fit takes every colour landmark's stored depth as given, without
     /// the landmark depths of [`scancraft_slam::landmark_depth`]. Handheld passes always do.
     pub given_depths: bool,
@@ -1947,6 +1951,7 @@ impl ColourGeometryOptions {
                 }
                 "shape-fallback" => out.shape_fallback = true,
                 "shape-until-led" => out.shape_until_led = true,
+                "find-again" => out.find_again = true,
                 "return-confirm" => out.return_confirm = true,
                 "given-depths" => out.given_depths = true,
                 "veto" => return Err("'veto' is gone: a pose the colour matches contradict is always refused with 'joint'".to_owned()),
@@ -2196,7 +2201,8 @@ pub fn pipeline_with(config: &ScanConfig, min_mm: f32, max_mm: f32, options: &Pi
             estimator.set_joint_export(cg.joint, cg.scope == ColourGeometryScope::All);
             estimator.shape_fallback = cg.joint && cg.shape_fallback;
             estimator.shape_until_led = cg.shape_until_led;
-            estimator.return_confirm = cg.return_confirm;
+            estimator.find_again = cg.find_again && cg.joint && config.turntable_mode.is_turntable();
+            estimator.return_confirm = cg.return_confirm || estimator.find_again;
             estimator.colour_ahead = options.colour_ahead;
             Some(Box::new(estimator))
         }
