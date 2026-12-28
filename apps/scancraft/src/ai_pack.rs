@@ -625,12 +625,14 @@ impl SharedAiEngine {
         let models_dir = effective_models_dir();
         let models_root = live_models_root(&models_dir);
         let runtime_dir = effective_runtime_dir();
-        self.fast_slot(kind).with(
-            &self.live_epoch,
+        let slot = self.fast_slot(kind);
+        self.with_fast_slot(
+            kind,
+            slot,
             |loaded| loaded.models_root != models_root || loaded.runtime_dir != runtime_dir,
-            || self.load_fast_slot(kind, || load_live_engine(&models_dir, &models_root, &runtime_dir, kind)),
+            || load_live_engine(&models_dir, &models_root, &runtime_dir, kind),
             |loaded| {
-                if self.fast_slot(kind).take_clear_request() {
+                if slot.take_clear_request() {
                     loaded.segmenter.clear_vision_cache();
                 }
                 let load_ms = (!loaded.load_reported).then(|| {
@@ -648,10 +650,29 @@ impl SharedAiEngine {
         )
     }
 
+    /// Runs `op` on a fast slot's value, loading it first when the slot is empty, was loaded for
+    /// an older epoch or is stale. The load goes through [`load_fast_slot`](Self::load_fast_slot):
+    /// a successful load of the **live** slot clears the warm-up failure note — the worker's
+    /// helper loads through this path
+    /// ([`with_fast_segmenter_meta`](Self::with_fast_segmenter_meta)), and once the slot holds an
+    /// engine no warm-up runs any more that could clear the note. Generic over the slot's value
+    /// so a test can drive this wiring with a stand-in slot and loader (the real value needs the
+    /// installed models, which the test sandbox does not have).
+    fn with_fast_slot<V, T>(
+        &self,
+        kind: FastSlotKind,
+        slot: &Slot<V>,
+        stale: impl FnOnce(&V) -> bool,
+        load: impl FnOnce() -> Result<V, String>,
+        op: impl FnOnce(&mut V) -> Result<T, String>,
+    ) -> Result<T, String> {
+        slot.with(&self.live_epoch, stale, || self.load_fast_slot(kind, load), op)
+    }
+
     /// Runs the load of a fast slot's value and, for the live slot, clears the warm-up failure
     /// note when the load succeeds: a loaded live engine means the AI works, so a note a
-    /// panicking warm-up left is stale. The live worker's helper loads through this path too
-    /// ([`with_fast_segmenter_meta`](Self::with_fast_segmenter_meta)), and once the slot holds an
+    /// panicking warm-up left is stale. Every fast-slot load goes through here
+    /// ([`with_fast_slot`](Self::with_fast_slot)), and once the slot holds an
     /// engine [`warm_up_live_with`](Self::warm_up_live_with) returns early and no warm-up runs
     /// any more that could clear the note. A load that fails keeps the note (the AI still does
     /// not run), and the post-scan slot never touches it (it is its own instance).
@@ -664,10 +685,11 @@ impl SharedAiEngine {
     }
 
     /// Tests: a successful load of the live slot by the other path (the worker's helper loading
-    /// through `with_live_segmenter_meta`), without the installed models.
+    /// through `with_live_segmenter_meta` -> `with_fast_slot`), without the installed models.
     #[cfg(test)]
     pub(crate) fn load_live_slot_ok_for_tests(&self) {
-        self.load_fast_slot(FastSlotKind::Live, || Ok(())).expect("the stand-in load succeeds");
+        let slot = Slot::default();
+        self.with_fast_slot(FastSlotKind::Live, &slot, |_| false, || Ok(()), |_| Ok(())).expect("the stand-in load succeeds");
     }
 }
 
@@ -2430,12 +2452,13 @@ mod tests {
         assert!(!engine.warming_live.load(Ordering::SeqCst));
         let why = engine.live_warm_up_failure().expect("the panicking warm-up is noted");
         // The live worker's helper loads the model itself, through the live slot's load
-        // (`with_live_segmenter_meta` -> `with_fast_segmenter_meta`): a successful load clears
-        // the note. Nothing else would: `warm_up_live_with` returns early once the slot is
-        // loaded, so `warm_loop` never runs again. (The real load needs the installed models,
-        // which the test sandbox does not have; the test drives the same load wrapper the
-        // helper's path uses.)
-        engine.load_fast_slot(FastSlotKind::Live, || Ok(())).expect("the helper's load succeeds");
+        // (`with_live_segmenter_meta` -> `with_fast_segmenter_meta` -> `with_fast_slot`): a
+        // successful load clears the note. Nothing else would: `warm_up_live_with` returns early
+        // once the slot is loaded, so `warm_loop` never runs again. (The real load needs the
+        // installed models, which the test sandbox does not have; the test drives the same wiring
+        // the helper's path delegates to, with a stand-in slot and loader.)
+        let live = Slot::default();
+        engine.with_fast_slot(FastSlotKind::Live, &live, |_| false, || Ok(()), |_| Ok(())).expect("the helper's load succeeds");
         assert!(
             engine.live_warm_up_failure().is_none(),
             "the note survived a successful load of the live slot: {why}"
@@ -2443,10 +2466,48 @@ mod tests {
         // A load that fails keeps the note: the AI still does not run.
         engine.warming_live.store(true, Ordering::SeqCst);
         engine.warm_loop(|_| -> Result<(), String> { panic!("the model crashed") });
-        assert!(engine.load_fast_slot(FastSlotKind::Live, || -> Result<(), String> { Err("no models".to_string()) }).is_err());
+        let live2 = Slot::default();
+        assert!(engine.with_fast_slot(FastSlotKind::Live, &live2, |_| false, || -> Result<(), String> { Err("no models".to_string()) }, |_| Ok(())).is_err());
         assert!(engine.live_warm_up_failure().is_some(), "a failed load cleared the note");
         // The post-scan slot is its own instance: its load says nothing about the live one.
-        engine.load_fast_slot(FastSlotKind::PostScan, || Ok(())).expect("the post-scan load succeeds");
+        let post = Slot::default();
+        engine.with_fast_slot(FastSlotKind::PostScan, &post, |_| false, || Ok(()), |_| Ok(())).expect("the post-scan load succeeds");
+        assert!(engine.live_warm_up_failure().is_some(), "the post-scan slot cleared the live note");
+    }
+
+    /// The review's finding 3: the note tests called `load_fast_slot` directly, so removing the
+    /// wrapper from the helper's load path left every test green. They now drive `with_fast_slot`
+    /// — the wiring `with_fast_segmenter_meta` (the helper's path) delegates to — with a stand-in
+    /// slot and loader; removing the wrapper inside `with_fast_slot` fails them.
+    #[test]
+    fn a_load_through_the_helpers_wiring_clears_the_note_and_a_failed_one_keeps_it() {
+        let engine = SharedAiEngine::default();
+        engine.warming_live.store(true, Ordering::SeqCst);
+        engine.warm_loop(|_| -> Result<(), String> { panic!("the model crashed") });
+        assert!(engine.live_warm_up_failure().is_some(), "the panicking warm-up is noted");
+        // The helper's path: `with_live_segmenter_meta` -> `with_fast_segmenter_meta` ->
+        // `with_fast_slot`. Driven here with a stand-in slot and loader.
+        let slot = Slot::default();
+        let out = engine.with_fast_slot(FastSlotKind::Live, &slot, |_| false, || Ok(7u32), |v| Ok(*v + 1));
+        assert_eq!(out.expect("the stand-in load succeeds"), 8, "the loaded value did not reach op");
+        assert!(engine.live_warm_up_failure().is_none(), "the note survived a load through the helper's wiring");
+        // A second run reuses the loaded value (same epoch): no load, and the note stays cleared.
+        let mut loads = 0;
+        let out2 = engine.with_fast_slot(FastSlotKind::Live, &slot, |_| false, || {
+            loads += 1;
+            Ok(7u32)
+        }, |v| Ok(*v));
+        assert_eq!(out2.expect("the loaded value runs"), 7);
+        assert_eq!(loads, 0, "the slot reloaded although nothing changed");
+        // A failed load keeps the note: the AI still does not run.
+        engine.warming_live.store(true, Ordering::SeqCst);
+        engine.warm_loop(|_| -> Result<(), String> { panic!("the model crashed") });
+        let slot2 = Slot::default();
+        assert!(engine.with_fast_slot(FastSlotKind::Live, &slot2, |_| false, || -> Result<u32, String> { Err("no models".to_string()) }, |v| Ok(*v)).is_err());
+        assert!(engine.live_warm_up_failure().is_some(), "a failed load cleared the note");
+        // The post-scan slot never touches the live note.
+        let post = Slot::default();
+        engine.with_fast_slot(FastSlotKind::PostScan, &post, |_| false, || Ok(1u32), |v| Ok(*v)).expect("the post-scan load succeeds");
         assert!(engine.live_warm_up_failure().is_some(), "the post-scan slot cleared the live note");
     }
 
