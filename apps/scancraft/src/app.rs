@@ -9972,6 +9972,23 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn undo_closes_point_pairs_with_its_picks() {
+        let mut app = app();
+        add_fixed_pass(&mut app, 1, table_and_block(), Transform::default());
+        add_fixed_pass(&mut app, 2, table_and_block(), Transform::default());
+        // Point Pairs open on pass 2, with a pick set.
+        app.open_tool(Tool::PointPairs(2));
+        assert!(app.picking.is_some(), "{}", app.status);
+        app.picking.as_mut().expect("picking").pairs.push((Some(Vec3::ZERO), Some(Vec3::ZERO)));
+        // An undoable step that does not touch the points.
+        app.rename_pass(2, "Renamed");
+        app.undo();
+        assert!(app.status.contains("Undid"), "the undo happened: {}", app.status);
+        assert!(app.tool.is_none(), "undo closes the Point Pairs tool: {}", app.status);
+        assert!(app.picking.is_none(), "and its picks are gone");
+    }
+
+    #[test]
     fn a_stale_kept_open_mark_reports_that_it_could_not_cut() {
         let mut app = app();
         add_fixed_pass(&mut app, 1, plate_with_dark_hole(), Transform::default());
@@ -11293,6 +11310,96 @@ pub(crate) mod tests {
         app.switch_tab(1);
         app.undo();
         assert!(app.passes.is_empty());
+    }
+
+    /// An app with a recorded pass whose Track Again result waits for a decision.
+    fn app_with_waiting_track_again(dir: &std::path::Path) -> (ScanCraftApp, u32) {
+        let mut app = recording_app_motion(dir, scancraft_driver::mock::MockMotion::default());
+        let config = scancraft_driver::ScanConfig {
+            tracking: scancraft_driver::TrackingMode::Feature,
+            turntable_mode: scancraft_driver::TurntableMode::HandheldFreeform,
+            color_texture: false,
+            ..scancraft_driver::ScanConfig::default()
+        };
+        let id = capture_pass(&mut app, config, 20);
+        recorded(&app, id);
+        app.open_track_again(id);
+        assert!(app.track_again.is_some(), "{}", app.status);
+        app.run_track_again();
+        wait_for_jobs(&mut app, JOB_LIMIT);
+        assert!(app.track_again_waits(), "{}", app.status);
+        (app, id)
+    }
+
+    #[test]
+    fn a_project_picked_while_a_result_waits_opens_in_its_own_tab() {
+        let dir = temp_dir("pending-open-result");
+        let work = temp_dir("pending-open-result-work");
+        // A project to open, written by a second app that lets its lock go with it.
+        {
+            let mut other = app();
+            add_fixed_pass(&mut other, 1, table_and_block(), Transform::default());
+            other.save_project(dir.clone());
+            finish_job(&mut other);
+            release(&mut other);
+        }
+        let (mut app, _id) = app_with_waiting_track_again(&work);
+        assert_eq!(app.tabs.len(), 1);
+        // The open is not lost while the result waits: it opens into a tab of its own.
+        app.request_open(crate::storage::OpenRequest::Path(dir.clone()));
+        for _ in 0..20 {
+            app.poll_jobs();
+            if app.busy.is_none() && app.pending_open.is_empty() {
+                break;
+            }
+            finish_job(&mut app);
+        }
+        assert_eq!(app.tabs.len(), 2, "the project opened in its own tab: {}", app.status);
+        assert_eq!(app.passes.len(), 1, "the opened project is shown: {}", app.status);
+        // The result stays with its tab.
+        app.switch_tab(0);
+        assert!(app.result_waits(), "the waiting result is still with its tab: {}", app.status);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn imports_held_back_by_a_waiting_result_name_the_decision() {
+        let dir = temp_dir("import-held-by-result");
+        let (mut app, _id) = app_with_waiting_track_again(&dir);
+        let file = write_scan(&dir);
+        app.queue_imports(vec![file]);
+        // Nothing is imported while the decision waits, and the status says when it comes in.
+        assert!(app.busy.is_none() && app.passes.len() == 1, "nothing is imported while the result waits: {}", app.status);
+        assert!(
+            app.status.contains(super::track_again_ops::TRACK_AGAIN_FIRST),
+            "the status names the decision: {}",
+            app.status
+        );
+        assert_eq!(app.tabs_blocked().as_deref(), Some(super::track_again_ops::TRACK_AGAIN_FIRST));
+        // After the decision the file comes into the same tab.
+        app.reject_tracked();
+        app.poll_jobs();
+        finish_job(&mut app);
+        assert_eq!(app.passes.len(), 2, "the queued file is imported after the decision: {}", app.status);
+    }
+
+    #[test]
+    fn add_passes_refuses_while_the_other_tabs_capture_is_finishing() {
+        let mut app = app();
+        add_fixed_pass(&mut app, 1, table_and_block(), Transform::default());
+        // The source tab's worker is still writing the last frames (the same Arc the parked
+        // tab keeps).
+        let workers = app.scan_workers.clone();
+        workers.begin(1);
+        app.new_tab();
+        app.add_tab_passes(0);
+        assert!(app.busy.is_none() && app.passes.is_empty(), "nothing is copied while the worker runs: {}", app.status);
+        assert!(app.status.contains("still being finished"), "the reason is shown: {}", app.status);
+        // As soon as the worker has ended it works, without visiting the other tab.
+        workers.end(1);
+        app.add_tab_passes(0);
+        finish_job(&mut app);
+        assert_eq!(app.passes.len(), 1, "added once the worker ended: {}", app.status);
     }
 
     #[test]
