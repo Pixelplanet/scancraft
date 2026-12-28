@@ -732,18 +732,21 @@ pub enum DeviceEvent {
     DiscoveryFinished(Vec<DiscoveredDevice>),
     Connected { device: SharedDevice, info: DeviceInfo, capabilities: ScannerCapabilities, driver_id: String },
     ConnectFailed(String),
-    PreviewStarted(mpsc::Receiver<scancraft_core::PreviewFrame>),
-    PreviewFailed(String),
+    /// The preview stream of the start with `token` (`ScanCraftApp::preview_token`): an event of
+    /// a start that was stopped or replaced before it arrived is ignored, not turned on again.
+    PreviewStarted { token: u64, rx: mpsc::Receiver<scancraft_core::PreviewFrame> },
+    PreviewFailed { token: u64, error: String },
     /// The preview's stop task has ended (the stop's result is in `stops`): the status line says
     /// an unconfirmed stop, which no other event reports for a preview.
     PreviewStopped,
     ScanStarted(scancraft_driver::ScanFrames, ScanConfig, Box<CaptureStart>),
     ScanFailed(String),
     ScanStopped,
-    /// The pass's scan worker of capture session `segment` has ended (after logging every frame
-    /// it processed), and why. A stop's event can arrive after the next capture started: the
-    /// session tells the two apart.
-    ScanWorkerEnded { pass: u32, segment: usize, reason: WorkerEndReason },
+    /// The scan worker of the capture with `token` has ended (after logging every frame it
+    /// processed), and why. A stop's event can arrive after the next capture started — in the
+    /// same tab or another one, where pass ids and session numbers repeat: the capture token
+    /// tells the two apart.
+    ScanWorkerEnded { token: u64, pass: u32, reason: WorkerEndReason },
     Paused(bool),
     ParameterFailed(String),
     Disconnected,
@@ -931,6 +934,10 @@ pub enum JobResult {
     /// A restored pass whose tracker has the restored frames again; `points`: its surface, when
     /// the restored one was not complete.
     Resynced { pass: u32, points: Option<Vec<Point3D>>, keyframes: Vec<KeyframeInfo>, message: String },
+    /// All the passes of one frames job (`ScanCraftApp::spawn_frames_job`), each with its own
+    /// result, reported together: the app stays busy until every pass is in, so no pass shows
+    /// old points while the app is free. Classified like `Resynced` (no changed geometry).
+    ResyncedAll(Vec<JobResult>),
     /// A candidate alignment for a pass, to preview before accepting.
     /// `placements` are the placements to step through, the shown one first (empty for point pairs).
     Aligned { pass: u32, method: AlignMethod, alignment: scancraft_align::Alignment, check: Option<AlignCheck>, placements: Vec<AlignOption>, message: String },

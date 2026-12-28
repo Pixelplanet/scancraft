@@ -1139,8 +1139,8 @@ fn setup_tile(app: &mut ScanCraftApp, fix: bool, field: &str, name: &str) -> Res
 
 /// Whether the next script step must wait: input pending, a job, a proposal, a capture (only
 /// `wait` / `shot` / `stop` / `drag` / live mask actions and opening / closing the Scan Setup run then), or discovery / connect /
-/// preview start. While Track Again, a recovery or a Check Pass runs, its cancel, `wait` and
-/// `shot` go on.
+/// preview start. `continue` and `strip` also wait while a stopped pass is still being finished.
+/// While Track Again, a recovery or a Check Pass runs, its cancel, `wait` and `shot` go on.
 fn step_gate_holds(app: &mut ScanCraftApp, input_pending: bool, capturing: bool, next: &str) -> bool {
     input_pending
         || (app.busy.is_some()
@@ -1148,6 +1148,7 @@ fn step_gate_holds(app: &mut ScanCraftApp, input_pending: bool, capturing: bool,
                 || (app.check_pass_run().is_some() && matches!(next, "checkcancel" | "wait" | "shot"))))
         || app.proposal_pending()
         || app.device_op_pending()
+        || (!app.pending_final.is_empty() && matches!(next, "continue" | "strip"))
         || (next == "shotdistance" && (!(app.previewing || capturing) || !app.distance_histogram.as_ref().is_some_and(|h| h.has_samples())))
         || (capturing && !matches!(next, "wait" | "shot" | "shotdistance" | "stop" | "drag" | "liveai" | "onlyobject" | "objectpicture" | "liveclick" | "liveexclude" | "livebox" | "livereset" | "scansetup" | "closesetup" | "setupscroll" | "hover" | "cameraview" | "candidates" | "tracking" | "turntable" | "peek" | "second" | "settings" | "settingsclose" | "setting" | "settingreset"))
 }

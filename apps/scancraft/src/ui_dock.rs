@@ -63,7 +63,15 @@ fn capture_controls(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
     ui.horizontal(|ui| {
         let paused = app.capture == Capture::Paused;
         let stopping = (app.capture == Capture::Stopping).then_some("The capture is stopping");
-        let why = if app.capture == Capture::Starting { Some("The capture is still starting") } else { stopping };
+        let why = if app.capture == Capture::Starting {
+            Some("The capture is still starting")
+        } else if stopping.is_some() {
+            stopping
+        } else if paused && app.busy.is_some() {
+            Some("Another operation is running")
+        } else {
+            None
+        };
         let r = kit::button(ui, if paused { "Resume" } else { "Pause" }, kit::Button::Normal, why.is_none());
         if why.into_iter().fold(r, crate::ui_panels::grey_because).clicked() {
             app.toggle_pause();

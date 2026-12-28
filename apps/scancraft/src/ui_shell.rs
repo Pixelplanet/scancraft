@@ -952,7 +952,13 @@ fn ribbon_groups_plain(app: &ScanCraftApp) -> Vec<RibbonGroup<'static>> {
                         "pause",
                         "pause",
                         if app.capture == Capture::Paused { "Resume" } else { "Pause" },
-                        (!matches!(app.capture, Capture::Running | Capture::Paused)).then_some("No capture is running"),
+                        if !matches!(app.capture, Capture::Running | Capture::Paused) {
+                            Some("No capture is running")
+                        } else if app.capture == Capture::Paused && app.busy.is_some() {
+                            Some("Another operation is running")
+                        } else {
+                            None
+                        },
                         app.capture == Capture::Paused,
                         "Pause or resume adding points to this pass",
                     ),

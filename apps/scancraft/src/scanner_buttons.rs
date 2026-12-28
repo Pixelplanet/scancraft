@@ -209,6 +209,11 @@ impl ScanCraftApp {
         if question {
             return Some("answer the question on the screen first");
         }
+        // The Settings window is not a modal, so the mouse could reach Start Capture behind it;
+        // a capture started there would run while its settings may still change (F9/N1).
+        if self.settings_window.open {
+            return Some("Close Settings first");
+        }
         if self.picker.is_open() {
             return Some("close the file dialog first");
         }

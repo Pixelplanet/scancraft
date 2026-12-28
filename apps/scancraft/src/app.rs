@@ -842,6 +842,19 @@ pub struct ScanCraftApp {
     /// The capture record session of the running capture (`CaptureLog::begin`): a worker of an
     /// earlier session of the same pass may end after a new one started.
     active_segment: Option<usize>,
+    /// The capture starts so far. App-wide on purpose: `swap_project` does not swap it, so a
+    /// token never repeats between tabs.
+    capture_token: u64,
+    /// The token of the running capture: a worker's ended event ends the capture only when it
+    /// carries this token — pass ids and session numbers repeat between tabs and sessions.
+    active_capture: Option<u64>,
+    /// The marker map this capture tracks against, fixed when the start was asked
+    /// (`begin_capture`): ScanStarted takes it from here, so a map chosen, imported or deleted while
+    /// the start runs changes nothing. Cleared on ScanFailed and when the capture stops.
+    capture_marker_map: Option<Arc<scancraft_markers::StoredMarkerMap>>,
+    /// A resume was sent and the scanner has not answered yet: no frame edit may start meanwhile
+    /// (`can_edit_frames`), so no job can take the tracker between the click and the event.
+    resume_asked: bool,
     next_pass_id: u32,
     next_generation: u64,
     /// Generations of preview layers (see `preview_generation`), far above any geometry one.
@@ -869,6 +882,9 @@ pub struct ScanCraftApp {
     /// The preview was started by the app (on connect, after a capture stopped), not by the user:
     /// it starts without its "Live preview" message, which would hide what just happened.
     preview_auto: bool,
+    /// The token of the preview start under way (`begin_stream`): a late PreviewStarted /
+    /// PreviewFailed of a start that was stopped or replaced is ignored, not turned on again.
+    preview_token: Option<u64>,
     /// Save All on quit: the tabs still to save, in order; quits when the last save worked.
     pub(crate) save_all_queue: Option<std::collections::VecDeque<usize>>,
     /// The Save card's Name field takes the keyboard with its text selected when the card opens
@@ -1338,6 +1354,10 @@ impl ScanCraftApp {
             passes: Vec::new(),
             active_pass: None,
             active_segment: None,
+            capture_token: 0,
+            active_capture: None,
+            capture_marker_map: None,
+            resume_asked: false,
             next_pass_id: 1,
             next_generation: 1,
             next_preview: 1 << 56,
@@ -1350,6 +1370,7 @@ impl ScanCraftApp {
             quit_confirmed: false,
             quit_after_stop: false,
             preview_auto: false,
+            preview_token: None,
             save_all_queue: None,
             save_name_focus: false,
             save_from_card: false,
@@ -2027,6 +2048,7 @@ impl ScanCraftApp {
         self.distance_histogram = None;
         log::info!("live preview: start asked");
         let token = self.begin_stream(StreamOp::Preview, crate::stream_status::STEP_WAITING, false, false);
+        self.preview_token = Some(token);
         let notes = self.notes_tx.clone();
         let Some(conn) = &self.connection else { return };
         if self.settings.live_ai_segment && self.ai_status.ready && self.ai_status.models_dir.is_dir() && self.ai_status.runtime_dir.is_dir() {
@@ -2051,13 +2073,13 @@ impl ScanCraftApp {
             match dev.start_preview().await {
                 Ok(rx) => {
                     report.done(Ok(()));
-                    let _ = tx.send(DeviceEvent::PreviewStarted(rx)).await;
+                    let _ = tx.send(DeviceEvent::PreviewStarted { token, rx }).await;
                 }
                 Err(e) => {
                     // A start that was called off has nothing to say, and the stop that called
                     // it off comes next.
                     if !cancel.load(Ordering::SeqCst) {
-                        let _ = tx.send(DeviceEvent::PreviewFailed(e.to_string())).await;
+                        let _ = tx.send(DeviceEvent::PreviewFailed { token, error: e.to_string() }).await;
                         // Tries a stop the failed start still owes once more; else sends nothing.
                         report.begin().done(dev.stop_preview().await);
                     }
@@ -2107,6 +2129,7 @@ impl ScanCraftApp {
         self.end_stream(|op| *op == StreamOp::Preview, "live preview start given up");
         self.previewing = false;
         self.preview_starting = false;
+        self.preview_token = None;
         self.updates = None;
         self.live_color_frame_index = None;
         self.fps.clear();
@@ -2358,6 +2381,10 @@ impl ScanCraftApp {
         }
         if let Some(why) = self.result_first() {
             return Some(why.into());
+        }
+        // The worker may still add its last frames; its history step and drop counts are not settled.
+        if self.unfinished(id) {
+            return Some(history_ops::STILL_FINISHING.into());
         }
         // Hybrid HD follows the object or the whole view for a whole pass (`worker.rs`).
         if self.live_ai.frames_wait(&pass.meta.scan_config) {
@@ -2650,6 +2677,18 @@ impl ScanCraftApp {
             self.continue_pass = None;
             self.say(Tone::Warning, why);
             return;
+        }
+        // The marker map this capture tracks against is fixed now (F9): ScanStarted takes it from
+        // here, so a map chosen, imported or deleted while the start runs changes nothing.
+        self.capture_marker_map = self.marker_map_for_capture(&config);
+        // No card or tool stays open into the capture (F6): it would refer to points the capture
+        // changes and cover the capture card. Waiting results refused the start above, so neither
+        // card can be running or waiting for a decision here. The Save and Export cards and the
+        // live object picture with its choice stay.
+        self.track_again = None;
+        self.check_pass = None;
+        if self.tool.is_some_and(|t| !matches!(t, Tool::SaveProject | Tool::Export(_))) {
+            self.close_tool();
         }
         // What the user waits for, step by step, and in the log with its time since the click.
         let preview_was_on = self.previewing || self.preview_starting;
@@ -3015,6 +3054,15 @@ impl ScanCraftApp {
             Capture::Paused => false,
             _ => return,
         };
+        if !pause {
+            // A resume must not wait on the UI thread for a job holding the pass's tracker.
+            if self.busy.is_some() {
+                self.say(Tone::Warning, "Another operation is running: resume when it is done");
+                return;
+            }
+            // Until the scanner answers, no frame edit may start another job.
+            self.resume_asked = true;
+        }
         if pause {
             // Stop registering at once; frames already in flight must not reach the model.
             self.paused_flag.store(true, Ordering::Relaxed);
@@ -3040,6 +3088,8 @@ impl ScanCraftApp {
         if matches!(self.capture, Capture::Idle | Capture::Stopping) {
             return;
         }
+        self.resume_asked = false;
+        self.capture_marker_map = None;
         // A stop pressed while the start is still running: the stop task can reach the scanner
         // before the start task does, so it may find the device idle. The start task stops the
         // stream it just opened when it sees this flag (before it announces the start).
@@ -3222,7 +3272,12 @@ impl ScanCraftApp {
                     self.end_stream(|op| *op == StreamOp::Connect, "connect failed");
                     self.say(Tone::Error, format!("Connection failed: {e}"));
                 }
-                DeviceEvent::PreviewStarted(rx) => {
+                DeviceEvent::PreviewStarted { token, rx } => {
+                    // A start that was stopped or replaced before this event arrived: ignore it,
+                    // before anything of the preview state is touched.
+                    if self.preview_token != Some(token) {
+                        continue;
+                    }
                     self.end_stream(|op| *op == StreamOp::Preview, "live preview running");
                     self.preview_starting = false;
                     let auto = std::mem::take(&mut self.preview_auto);
@@ -3239,11 +3294,14 @@ impl ScanCraftApp {
                         self.say(Tone::Normal, "Live preview");
                     }
                 }
-                DeviceEvent::PreviewFailed(e) => {
+                DeviceEvent::PreviewFailed { token, error } => {
+                    if self.preview_token != Some(token) {
+                        continue;
+                    }
                     self.end_stream(|op| *op == StreamOp::Preview, "live preview failed");
                     self.preview_starting = false;
                     self.preview_auto = false;
-                    self.say(Tone::Error, format!("Preview failed: {e}"));
+                    self.say(Tone::Error, format!("Preview failed: {error}"));
                 }
                 DeviceEvent::PreviewStopped => {
                     // A preview stop has no event of its own that says how it ended; an
@@ -3347,7 +3405,9 @@ impl ScanCraftApp {
                             let first = !self.passes.iter().any(|p| p.meta.alignment.is_placed());
                             // Global Marker step 2: the pass is in the chosen marker map's frame,
                             // so it shares the placement of every pass tracked against that map.
-                            let marker_map = self.marker_map_for_capture(&scan_config);
+                            // The map is the one begin_capture fixed when the start was asked (F9),
+                            // not a fresh look at the library; a continued pass keeps its own.
+                            let marker_map = self.capture_marker_map.take();
                             let same_map = marker_map.as_ref().and_then(|m| self.placed_pass_on_map(&m.id));
                             let mut meta = PassMeta::new(scan_config.clone(), device, PassStart::Moved);
                             meta.marker_map = marker_map;
@@ -3444,12 +3504,17 @@ impl ScanCraftApp {
                     // ended without a stop (a device error).
                     let workers = Arc::clone(&self.scan_workers);
                     let ended_tx = self.dev_tx.clone();
-                    let segment = session.as_ref().map_or(0, |(_, seg)| *seg);
+                    // This capture's token (a marker map capture's too): a worker's ended event
+                    // is matched on it, not on the pass id or session number, which repeat
+                    // between tabs and sessions.
+                    self.capture_token += 1;
+                    let token = self.capture_token;
+                    self.active_capture = Some(token);
                     let capture_for_end = session.map(|(c, _)| c);
                     workers.begin(id);
                     // Freed on every way out of the worker, a panic included: a save waits for
                     // the registry entry and the app shows the capture until the event arrives.
-                    let mut ended = worker::WorkerEnded::new(Arc::clone(&workers), id, segment, ended_tx);
+                    let mut ended = worker::WorkerEnded::new(Arc::clone(&workers), id, token, ended_tx);
                     self.rt.spawn(async move {
                         let reason = worker.await;
                         ended.set_reason(reason);
@@ -3471,6 +3536,8 @@ impl ScanCraftApp {
                     }
                 }
                 DeviceEvent::ScanFailed(e) => {
+                    self.resume_asked = false;
+                    self.capture_marker_map = None;
                     self.end_stream(|op| matches!(op, StreamOp::Capture | StreamOp::Continue(_)), "capture failed");
                     if self.capture == Capture::Starting {
                         self.capture = Capture::Idle;
@@ -3520,21 +3587,17 @@ impl ScanCraftApp {
                     }
                     self.preview_after_stop(stopped_light);
                 }
-                DeviceEvent::ScanWorkerEnded { pass, segment, reason } => {
+                DeviceEvent::ScanWorkerEnded { token, pass, reason } => {
                     // Every worker ends after a stop (that is how a stop ends it); one that ends
                     // while its capture still runs means it did not end because the app stopped
                     // it. The scanner may still be streaming (the last frames can arrive after
                     // the worker left), so tell it to stop too: one client at a time, and a
                     // media session that only closed on the host side is a wedged scanner.
-                    // A worker of an earlier session of the same pass (stopped, continued, its
-                    // event still in the queue) is not the running one.
+                    // A worker of an earlier capture (stopped, continued, another tab's — pass
+                    // ids and session numbers repeat) is told apart by the capture token; a
+                    // marker map capture's worker carries its token like any other.
                     self.refresh_pending_final(Some(pass));
-                    // A marker map capture has no session, so no active segment: its worker's
-                    // ended event carries segment 0. It ends the capture like any other (the
-                    // frames seen become a map, and the scanner gets its stop).
-                    let segment_matches = self.active_segment == Some(segment)
-                        || (self.active_segment.is_none() && segment == 0 && self.marker_maps.capturing());
-                    if self.active_pass == Some(pass) && segment_matches && matches!(self.capture, Capture::Running | Capture::Paused) {
+                    if self.active_pass == Some(pass) && self.active_capture == Some(token) && matches!(self.capture, Capture::Running | Capture::Paused) {
                         let map_capture = self.marker_maps.end_capture();
                         let stopped = self.active_pass;
                         let (points, kept_empty) = self.finish_capture();
@@ -3569,10 +3632,13 @@ impl ScanCraftApp {
                 }
                 DeviceEvent::Paused(paused) => {
                     if matches!(self.capture, Capture::Running | Capture::Paused) {
+                        self.resume_asked = false;
                         self.capture = if paused { Capture::Paused } else { Capture::Running };
                         if !paused {
                             // Before the first frame: the user may have stopped the platter with the
-                            // capture. Nothing holds the tracker while the capture is paused.
+                            // capture. A discard job can hold the tracker while paused: a resume is
+                            // refused while one runs (`toggle_pause`), and `resume_asked` keeps new
+                            // edits from starting between the click and this event.
                             let pass = self.active_pass.and_then(|id| self.passes.iter().find(|p| p.id == id));
                             if let Some(mut tracker) = pass.and_then(|p| p.tracker.lock().ok()) {
                                 tracker.note_pause();
@@ -3779,7 +3845,7 @@ impl ScanCraftApp {
             || self.stream_start.is_some() || self.preview_starting || self.connecting || self.discovering || self.busy.is_some() || self.view_follow.easing() {
             return Some(ANIMATION_FRAME);
         }
-        if self.capture != Capture::Idle || self.previewing || self.stops.running() {
+        if self.capture != Capture::Idle || self.previewing || self.stops.running() || !self.pending_final.is_empty() {
             return Some(STREAM_WATCHDOG);
         }
         None
@@ -4257,12 +4323,68 @@ impl ScanCraftApp {
         let tx = self.job_tx.clone();
         let message = message.to_string();
         self.rt.spawn_blocking(move || {
-            // All rebuilt first, then reported: the first result ends the busy state.
+            // All rebuilt first, then reported as ONE result: the app stays busy until every
+            // pass is in (`poll_jobs`), so no pass shows old points while the app is free.
             let results: Vec<JobResult> = passes.into_iter().map(|p| p.run(message.clone())).collect();
-            for result in results {
-                let _ = tx.blocking_send(result);
-            }
+            let _ = tx.blocking_send(JobResult::ResyncedAll(results));
         });
+    }
+
+    /// One pass's frames brought back in line with its tracker: the body the single-pass
+    /// `Resynced`/`Rebuilt` results and every entry of a `ResyncedAll` batch share. A failed
+    /// tracker says its error and leaves the other entries alone.
+    fn apply_frames_result(&mut self, result: JobResult) {
+        match result {
+            JobResult::Resynced { pass, points: None, keyframes, message } => self.on_resynced(pass, keyframes, message),
+            JobResult::Rebuilt { pass, points, keyframes, message } | JobResult::Resynced { pass, points: Some(points), keyframes, message } => {
+                let g = self.generation();
+                let mut replaced = false;
+                if let Some(p) = self.passes.iter_mut().find(|p| p.id == pass) {
+                    // Object isolation and the tinted copy were made from the old surface; a Plane Cut
+                    // still holds (what it removed stays removed), and so does an object the user set.
+                    if p.edit.is_none() {
+                        let visible = p.layer.visible;
+                        p.layer = CloudLayer::from_capture(points, &p.rgb_keyframes, p.meta.transform, g);
+                        p.layer.visible = visible;
+                        let pitch = p.meta.scan_config.accuracy.point_pitch_mm();
+                        let kf_key = p.tracker.try_lock().ok().filter(|t| !t.keyframes().is_empty()).map(|t| isolation::tracker_identity(&t, p.meta.table_cut.as_ref(), pitch));
+                        p.mask = isolation::cache_with_keys(None, p.meta.table_cut, p.meta.object_set, kf_key, None, pitch);
+                        replaced = true;
+                    }
+                    p.keyframes = keyframes;
+                }
+                if replaced {
+                    // The points changed under a Make Solid card that is open: its click targets
+                    // were read from the old points, so the next run reads them anew.
+                    self.solid_picking = None;
+                }
+                self.say(Tone::Success, message);
+            }
+            JobResult::Failed(message) => self.failed_job_result(message, false, false),
+            _ => {}
+        }
+    }
+
+    /// A job that failed, for `poll_jobs` and for one entry of a frames job (`apply_frames_result`,
+    /// where no AI job or engine replacement can be behind it). A failed save must not close the
+    /// tab it was for, nor quit, nor stay "saving" (that blocked the tab's name edit forever), nor
+    /// keep the card's mark on the preferences (a later direct save would overwrite them).
+    fn failed_job_result(&mut self, message: String, of_ai_object: bool, of_ai_models: bool) {
+        self.pending_close = false;
+        self.project.saving = None;
+        self.save_from_card = false;
+        if self.save_all_queue.take().is_some() {
+            self.quit_confirmed = false;
+        }
+        if of_ai_object {
+            self.ai_job_crashed(&message);
+        }
+        self.ai_startup_download = false;
+        if of_ai_models {
+            self.ai_model_job_failed(message);
+        } else {
+            self.say(Tone::Error, message)
+        }
     }
 
     pub fn can_edit(&self) -> bool {
@@ -4284,7 +4406,7 @@ impl ScanCraftApp {
 
     /// Frames can be discarded while idle or paused (the worker is not registering then).
     pub fn can_edit_frames(&self) -> bool {
-        matches!(self.capture, Capture::Idle | Capture::Paused) && self.busy.is_none() && !self.result_waits()
+        matches!(self.capture, Capture::Idle | Capture::Paused) && self.busy.is_none() && !self.result_waits() && !self.resume_asked
     }
 
     /// Run `op` on a pass's tracker off the UI thread, then take its rebuilt model.
@@ -6021,23 +6143,12 @@ impl ScanCraftApp {
                     self.selection = Some(Node::Mesh);
                     self.say(Tone::Success, message);
                 }
-                JobResult::Resynced { pass, points: None, keyframes, message } => self.on_resynced(pass, keyframes, message),
-                JobResult::Rebuilt { pass, points, keyframes, message } | JobResult::Resynced { pass, points: Some(points), keyframes, message } => {
-                    let g = self.generation();
-                    if let Some(p) = self.passes.iter_mut().find(|p| p.id == pass) {
-                        // Object isolation and the tinted copy were made from the old surface; a Plane Cut
-                        // still holds (what it removed stays removed), and so does an object the user set.
-                        if p.edit.is_none() {
-                            let visible = p.layer.visible;
-                            p.layer = CloudLayer::from_capture(points, &p.rgb_keyframes, p.meta.transform, g);
-                            p.layer.visible = visible;
-                            let pitch = p.meta.scan_config.accuracy.point_pitch_mm();
-                            let kf_key = p.tracker.try_lock().ok().filter(|t| !t.keyframes().is_empty()).map(|t| isolation::tracker_identity(&t, p.meta.table_cut.as_ref(), pitch));
-                            p.mask = isolation::cache_with_keys(None, p.meta.table_cut, p.meta.object_set, kf_key, None, pitch);
-                        }
-                        p.keyframes = keyframes;
+                r @ (JobResult::Resynced { .. } | JobResult::Rebuilt { .. }) => self.apply_frames_result(r),
+                JobResult::ResyncedAll(entries) => {
+                    // One result for the whole job: every entry is in before the app is free.
+                    for entry in entries {
+                        self.apply_frames_result(entry);
                     }
-                    self.say(Tone::Success, message);
                 }
                 JobResult::Aligned { pass, method, alignment, check, placements, message } => self.show_preview(pass, method, alignment, check, placements, message),
                 JobResult::HandAxes { token, axes, onto } => self.hand_axes_ready(token, axes, onto),
@@ -6190,26 +6301,7 @@ impl ScanCraftApp {
                 JobResult::Imported(scan) => self.install_imported(*scan),
                 JobResult::AddedProject { name, passes, notice } => self.install_added(name, passes, notice),
                 JobResult::Exported(message) => self.say(Tone::Success, message),
-                JobResult::Failed(message) => {
-                    // A failed save must not close the tab it was for, nor quit, nor stay
-                    // "saving" (that blocked the tab's name edit forever), nor keep the card's
-                    // mark on the preferences (a later direct save would overwrite them).
-                    self.pending_close = false;
-                    self.project.saving = None;
-                    self.save_from_card = false;
-                    if self.save_all_queue.take().is_some() {
-                        self.quit_confirmed = false;
-                    }
-                    if of_ai_object {
-                        self.ai_job_crashed(&message);
-                    }
-                    self.ai_startup_download = false;
-                    if of_ai_models {
-                        self.ai_model_job_failed(message);
-                    } else {
-                        self.say(Tone::Error, message)
-                    }
-                }
+                JobResult::Failed(message) => self.failed_job_result(message, of_ai_object, of_ai_models),
             }
         }
         self.follow_plane_cut_targets();
@@ -6713,6 +6805,9 @@ impl ScanCraftApp {
         self.tracking = None;
         let finished = self.active_pass.take();
         self.active_segment = None;
+        self.active_capture = None;
+        self.capture_marker_map = None;
+        self.resume_asked = false;
         // A marker map capture keeps no pass: the capture adds nothing to the project, so it
         // bumps no project generation either.
         let map_capture = std::mem::take(&mut self.capture_is_map);
@@ -15226,6 +15321,7 @@ pub(crate) mod tests {
         app.stop_scan();
         pump(&mut app, "the stop", &|a| a.capture == Capture::Idle);
         let id = app.passes[0].id;
+        settle_capture(&mut app, id);
         app.continue_scan(id);
         let name = app.pass_name(id);
         assert_eq!(app.stream_start.as_ref().map(|s| s.line()), Some(format!("Continuing {name} · {STEP_WAITING}…")));
@@ -16106,6 +16202,7 @@ pub(crate) mod tests {
         app.stop_scan();
         wait(&mut app, &|a| a.capture == Capture::Idle, "the first capture to stop");
         let id = app.passes[0].id;
+        settle_capture(&mut app, id);
         // The pass's map as saved (or from the first capture of this session).
         let saved = [[0.0, 0.0, 0.0], [20.0, 0.0, 0.0], [0.0, 20.0, 0.0]];
         app.passes[0].markers = saved.iter().map(|c| PassMarker::tracked(*c, false)).collect();
@@ -21732,7 +21829,8 @@ pub(crate) mod tests {
         assert!(app.status.contains("Wait for the capture to stop"), "{}", app.status);
         pump(&mut app, Duration::from_secs(60), "the stop", &|a| a.capture == Capture::Idle);
         assert_eq!(app.passes.len(), 1, "a refused Continue made no pass");
-        // Once stopped, Continue works and adds a second session to the same pass.
+        // Once stopped and finished, Continue works and adds a second session to the same pass.
+        settle_capture(&mut app, id);
         let before = logged(&app, id);
         app.continue_scan(id);
         pump(&mut app, Duration::from_secs(60), "the continued capture", &|a| a.capture == Capture::Running && a.active_pass == Some(id));
@@ -21742,6 +21840,414 @@ pub(crate) mod tests {
         settle_capture(&mut app, id);
         assert_eq!(app.passes.len(), 1);
         assert_eq!(capture_of(&app, id).lock().unwrap().record.captures.len(), 2, "one record, two sessions");
+    }
+
+    /// F1 (2026-12-28): a draining worker of a stopped capture used to end the capture running in
+    /// another tab — pass ids and session numbers start at the same values in every tab, and the
+    /// worker's ended event was matched on them. The capture token tells the workers apart now.
+    #[test]
+    fn a_worker_of_another_tab_does_not_end_the_running_capture() {
+        let mut app = app();
+        simulator(&mut app, scancraft_driver::mock::MockMotion { period_ms: 60, ..Default::default() });
+        app.start_scan();
+        pump(&mut app, Duration::from_secs(60), "the capture to start", &|a| a.capture == Capture::Running && a.active_pass.is_some());
+        let id = app.active_pass.unwrap();
+        pump(&mut app, Duration::from_secs(120), "frames", &|a| logged(a, id) >= 3);
+        // The test holds the pass's tracker lock, so the stopped capture's worker cannot end.
+        let tracker = app.passes.iter().find(|p| p.id == id).unwrap().tracker.clone();
+        let workers_tab1 = Arc::clone(&app.scan_workers);
+        let held = tracker.lock().unwrap();
+        app.stop_scan();
+        pump(&mut app, Duration::from_secs(60), "the stop", &|a| a.capture == Capture::Idle);
+        assert_eq!(workers_tab1.running(id), 1, "the worker is held by the tracker lock");
+        // Tab 2: a capture of its own, with the same pass id and session number.
+        app.new_tab();
+        assert_eq!(app.active_tab, 1, "{}", app.status);
+        app.start_scan();
+        pump(&mut app, Duration::from_secs(60), "the second capture", &|a| a.capture == Capture::Running && a.active_pass.is_some());
+        assert_eq!(app.active_pass, Some(id), "the same pass id in the new tab");
+        // The first worker ends now: the second capture must not feel it.
+        drop(held);
+        let t0 = Instant::now();
+        while workers_tab1.running(id) > 0 && t0.elapsed() < Duration::from_secs(60) {
+            app.poll_device_events();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(workers_tab1.running(id), 0, "the first worker did not end");
+        // Let the ended event reach the handler.
+        for _ in 0..50 {
+            app.poll_device_events();
+            app.poll_updates(&egui::Context::default());
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(app.capture, Capture::Running, "the other tab's worker ended this capture: {}", app.status);
+        app.stop_scan();
+        pump(&mut app, Duration::from_secs(60), "the second stop", &|a| a.capture == Capture::Idle);
+    }
+
+    /// F2 (2026-12-28): after Stop the state is Idle as soon as the scanner has stopped, but the
+    /// worker can still add its last frames. Continue was accepted then; now it is refused while
+    /// the pass is unfinished, and possible again as soon as the worker has ended.
+    #[test]
+    fn a_continue_is_refused_while_the_pass_is_still_being_finished() {
+        let mut app = app();
+        simulator(&mut app, scancraft_driver::mock::MockMotion { period_ms: 60, ..Default::default() });
+        let id = capture_pass(&mut app, ScanConfig { color_texture: false, ..ScanConfig::default() }, 5);
+        // A worker still finishing the pass, as a stop leaves one.
+        app.scan_workers.begin(id);
+        assert_eq!(app.continue_refusal(id).as_deref(), Some(history_ops::STILL_FINISHING));
+        app.continue_scan(id);
+        assert_eq!(app.capture, Capture::Idle, "a refused Continue started a capture: {}", app.status);
+        app.scan_workers.end(id);
+        assert_eq!(app.continue_refusal(id), None, "the pass is finished: {}", app.status);
+    }
+
+    /// F2 (2026-12-28): while a stopped pass is still being finished the window must keep
+    /// drawing, or nothing would re-enable Continue when the worker ends (no input comes).
+    #[test]
+    fn a_pending_final_keeps_the_window_drawing() {
+        let mut app = app();
+        assert_eq!(app.repaint_after(), None, "a really idle app draws nothing");
+        app.pending_final.insert(1, Default::default());
+        assert!(app.repaint_after().is_some(), "nothing redraws the window while a pass is still being finished");
+    }
+
+    /// F3 (2026-12-28): while a job holds the pass's tracker, Resume must not lock the UI thread
+    /// on it. The resume is refused with a warning; after the job it works.
+    #[test]
+    fn a_resume_waits_for_a_job_holding_the_tracker() {
+        let mut app = app();
+        simulator(&mut app, scancraft_driver::mock::MockMotion { period_ms: 60, ..Default::default() });
+        app.start_scan();
+        pump(&mut app, Duration::from_secs(60), "the capture to start", &|a| a.capture == Capture::Running && a.active_pass.is_some());
+        let id = app.active_pass.unwrap();
+        pump(&mut app, Duration::from_secs(120), "a stored keyframe", &|a| {
+            logged(a, id) >= 3 && a.passes.iter().find(|p| p.id == id).is_some_and(|p| p.tracker.try_lock().is_ok_and(|t| !t.keyframes().is_empty()))
+        });
+        app.toggle_pause();
+        pump(&mut app, Duration::from_secs(60), "the pause", &|a| a.capture == Capture::Paused);
+        // The frame to discard, read from the tracker before the helper takes its lock.
+        let frame = app.passes.iter().find(|p| p.id == id).unwrap().tracker.lock().unwrap().keyframes().first().expect("a stored keyframe").id;
+        // A helper thread holds the tracker, so the discard job cannot finish (no sleep race).
+        let tracker = app.passes.iter().find(|p| p.id == id).unwrap().tracker.clone();
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let helper = std::thread::spawn(move || {
+            let _held = tracker.lock().unwrap();
+            let _ = locked_tx.send(());
+            let _ = release_rx.recv();
+        });
+        locked_rx.recv().unwrap();
+        app.set_frame_discarded(id, frame, true);
+        assert!(app.busy.is_some(), "the discard job runs: {}", app.status);
+        app.toggle_pause();
+        assert_eq!(app.capture, Capture::Paused, "a resume was sent although the job runs");
+        assert!(app.status.contains("Another operation is running"), "no warning: {}", app.status);
+        // Let the job finish, then deliver any event the resume may have sent.
+        release_tx.send(()).unwrap();
+        helper.join().unwrap();
+        wait_for_jobs(&mut app, Duration::from_secs(120));
+        for _ in 0..50 {
+            app.poll_device_events();
+            app.poll_updates(&egui::Context::default());
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(app.capture, Capture::Paused, "the resume went out while the job ran: {}", app.status);
+        app.toggle_pause();
+        pump(&mut app, Duration::from_secs(60), "the resume", &|a| a.capture == Capture::Running);
+        app.stop_scan();
+        pump(&mut app, Duration::from_secs(60), "the stop", &|a| a.capture == Capture::Idle);
+    }
+
+    /// F3 (2026-12-28): between the Resume click and the scanner's answer no frame edit may start.
+    #[test]
+    fn a_resume_asked_blocks_frame_edits_until_the_scanner_answers() {
+        let mut app = app();
+        simulator(&mut app, scancraft_driver::mock::MockMotion { period_ms: 60, ..Default::default() });
+        app.start_scan();
+        pump(&mut app, Duration::from_secs(60), "the capture to start", &|a| a.capture == Capture::Running && a.active_pass.is_some());
+        let id = app.active_pass.unwrap();
+        pump(&mut app, Duration::from_secs(120), "frames", &|a| logged(a, id) >= 3);
+        app.toggle_pause();
+        pump(&mut app, Duration::from_secs(60), "the pause", &|a| a.capture == Capture::Paused);
+        assert!(app.can_edit_frames(), "paused and idle, frames can be edited: {}", app.status);
+        app.toggle_pause();
+        assert!(!app.can_edit_frames(), "an edit can start between the resume click and the event");
+        pump(&mut app, Duration::from_secs(60), "the resume", &|a| a.capture == Capture::Running);
+        app.stop_scan();
+        pump(&mut app, Duration::from_secs(60), "the stop", &|a| a.capture == Capture::Idle);
+    }
+
+    /// F8/F11 (2026-12-28): a frames job sent one result per pass and the first set busy = None,
+    /// so the app was free while the other passes still showed their old points. One result
+    /// carries the whole job now.
+    #[test]
+    fn a_frames_job_reports_all_its_passes_before_the_app_is_free() {
+        let mut app = app();
+        // A job channel that holds ONE result: the job's sender blocks after its first result
+        // until the app takes it, so the old one-result-per-pass code cannot have delivered them
+        // all when the app becomes free. This forces the race window the way a held lock does.
+        let (tx, rx) = mpsc::channel(1);
+        app.job_tx = tx;
+        app.job_rx = rx;
+        // Ten passes with a sentinel surface each and an empty tracker: the job replaces every
+        // surface with the tracker's (empty) one.
+        let mut resync = Vec::new();
+        for id in 1..=10u32 {
+            add_fixed_pass(&mut app, id, vec![Point3D::new([id as f32, 0.0, 0.0]).with_normal([0.0, 0.0, 1.0])], Transform::default());
+            let tracker = app.passes.iter().find(|p| p.id == id).unwrap().tracker.clone();
+            resync.push(history_ops::Resync { pass: id, tracker, flags: Vec::new(), rebuild: true });
+        }
+        app.spawn_frames_job(resync, "Undo");
+        assert!(app.busy.is_some());
+        let t0 = Instant::now();
+        while app.busy.is_some() && t0.elapsed() < Duration::from_secs(60) {
+            app.poll_jobs();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        // The receiver is put away before the asserts: a sender of the old one-result-per-pass
+        // code can still be blocked on it, and a blocked sender would hang the runtime at the
+        // end of the test.
+        let leftover = app.job_rx.try_recv().is_ok();
+        app.job_rx = mpsc::channel(1).1;
+        assert!(app.busy.is_none(), "the frames job did not finish: {}", app.status);
+        // Every pass is in, and no result is left queued that a later poll would apply.
+        assert!(!leftover, "a result was still queued after the app was free");
+        for p in &app.passes {
+            assert_eq!(p.layer.len(), 0, "pass {} still shows its old points", p.id);
+        }
+    }
+
+    /// A simulator whose preview start waits at a gate the test holds: the start's event cannot
+    /// arrive before the test opens the gate, so it is guaranteed to be queued, not yet handled,
+    /// when the preview is stopped (a held lock for this race, as `scan_workers.begin/end` are
+    /// for the worker races).
+    struct GatedPreviewStart {
+        inner: scancraft_driver::MockDevice,
+        gate: Arc<tokio::sync::Mutex<()>>,
+    }
+
+    #[async_trait::async_trait]
+    impl scancraft_driver::ScannerDevice for GatedPreviewStart {
+        fn info(&self) -> &scancraft_driver::DeviceInfo {
+            self.inner.info()
+        }
+        fn capabilities(&self) -> &scancraft_driver::ScannerCapabilities {
+            self.inner.capabilities()
+        }
+        async fn start_preview(&mut self) -> Result<tokio::sync::mpsc::Receiver<scancraft_core::PreviewFrame>, scancraft_driver::DriverError> {
+            let _held = self.gate.lock().await;
+            self.inner.start_preview().await
+        }
+        async fn stop_preview(&mut self) -> Result<(), scancraft_driver::DriverError> {
+            self.inner.stop_preview().await
+        }
+        async fn start_scan(&mut self, c: &ScanConfig) -> Result<scancraft_driver::ScanFrames, scancraft_driver::DriverError> {
+            self.inner.start_scan(c).await
+        }
+        async fn pause_scan(&mut self) -> Result<(), scancraft_driver::DriverError> {
+            self.inner.pause_scan().await
+        }
+        async fn resume_scan(&mut self) -> Result<(), scancraft_driver::DriverError> {
+            self.inner.resume_scan().await
+        }
+        async fn stop_scan(&mut self) -> Result<(), scancraft_driver::DriverError> {
+            self.inner.stop_scan().await
+        }
+        fn imu_stream(&mut self) -> Option<tokio::sync::broadcast::Receiver<scancraft_core::ImuSample>> {
+            self.inner.imu_stream()
+        }
+        async fn set_parameter(&mut self, p: scancraft_driver::DeviceParam) -> Result<(), scancraft_driver::DriverError> {
+            self.inner.set_parameter(p).await
+        }
+        async fn disconnect(&mut self) -> Result<(), scancraft_driver::DriverError> {
+            self.inner.disconnect().await
+        }
+    }
+
+    /// F10 (2026-12-28): a PreviewStarted that was already queued when the user stopped the
+    /// preview turned the preview on again for a stream being stopped, and a moment later the app
+    /// reported "Live preview ended". The event carries its start's token now; a late one is
+    /// ignored before anything of the preview state is touched.
+    #[test]
+    fn a_late_preview_started_event_does_not_turn_the_preview_on_again() {
+        let mut app = app();
+        app.no_auto_preview = true;
+        // The gate is held across the connect: the automatic preview's start cannot send its
+        // event until the test opens it.
+        let gate = Arc::new(tokio::sync::Mutex::new(()));
+        let held = gate.blocking_lock();
+        app.connect_device(
+            Box::new(GatedPreviewStart {
+                inner: scancraft_driver::MockDevice::new(DeviceTransport::Virtual { name: "simulated_scanner_0".into() })
+                    .with_motion(scancraft_driver::mock::MockMotion { period_ms: 20, ..Default::default() }),
+                gate: Arc::clone(&gate),
+            }),
+            "mock",
+        );
+        pump(&mut app, Duration::from_secs(60), "the scanner", &|a| a.connection.is_some());
+        assert!(app.preview_starting, "the connect started no preview: {}", app.status);
+        // Open the gate; the start's event queues up without anyone polling it.
+        drop(held);
+        let t0 = Instant::now();
+        while app.dev_rx.is_empty() && t0.elapsed() < Duration::from_secs(60) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(!app.dev_rx.is_empty(), "the preview start sent no event");
+        // Stopped before the event is handled, as a user can be.
+        app.stop_preview();
+        app.poll_device_events();
+        assert!(!app.previewing, "a late PreviewStarted turned the preview on again: {}", app.status);
+        // The stop still reaches the scanner, and no "Live preview ended" follows.
+        for _ in 0..100 {
+            app.poll_device_events();
+            app.poll_updates(&egui::Context::default());
+            assert!(!app.previewing, "the preview came back: {}", app.status);
+            assert!(!app.status.contains("Live preview ended"), "{}", app.status);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        pump(&mut app, Duration::from_secs(60), "the stop to complete", &|a| {
+            a.preview_stop_completed.load(Ordering::SeqCst) >= a.preview_stop_generation.load(Ordering::SeqCst)
+        });
+    }
+
+    /// An app with two imported marker maps (A chosen) and the simulator connected, ready for a
+    /// Global Marker capture. Returns the app and the ids of map A and map B.
+    fn app_with_two_marker_maps(dir: &std::path::Path) -> (ScanCraftApp, String, String) {
+        let mut app = app();
+        app.no_auto_preview = true;
+        app.marker_maps = marker_map_ops::MarkerMaps::open(dir.join("library"));
+        let centres = [[10.0, 0.0, 0.0], [60.0, 5.0, 1.0], [30.0, 50.0, 0.0], [-20.0, 40.0, 2.0], [-35.0, -10.0, 0.5], [5.0, -45.0, 0.0]];
+        let file_a = dir.join("A").join("marker_framework.mkf");
+        write_mkf(&file_a, &centres);
+        app.import_revo_markers(&file_a);
+        let a = app.marker_maps.maps[0].id.clone();
+        let centres_b: Vec<[f64; 3]> = centres.iter().map(|c| [c[0] + 500.0, c[1] + 500.0, c[2]]).collect();
+        let file_b = dir.join("B").join("marker_framework.mkf");
+        write_mkf(&file_b, &centres_b);
+        app.import_revo_markers(&file_b);
+        let b = app.marker_maps.maps.iter().find(|m| m.id != a).unwrap().id.clone();
+        app.choose_marker_map(Some(a.clone()));
+        simulator_device(&mut app, scancraft_driver::MockDevice::new(DeviceTransport::Virtual { name: "simulated_scanner_0".into() })
+            .with_motion(scancraft_driver::mock::MockMotion::default())
+            .with_continuing_orbit());
+        app.scan_config.turntable_mode = scancraft_driver::TurntableMode::HandheldFreeform;
+        app.scan_config.tracking = scancraft_driver::TrackingMode::GlobalMarker;
+        app.scan_config.color_texture = false;
+        (app, a, b)
+    }
+
+    /// F9 (2026-12-28): ScanStarted read the marker map library again, so a map chosen, imported
+    /// or deleted while the capture was starting could be tracked against another map than the
+    /// start was asked with. begin_capture fixes the map now; ScanStarted takes it from there.
+    #[test]
+    fn a_capture_keeps_the_marker_map_it_was_started_with_when_the_library_folder_changes() {
+        let dir = temp_dir("capture-map-folder");
+        let (mut app, a, _b) = app_with_two_marker_maps(&dir);
+        // The start task waits before it takes the device lock, so the change below happens
+        // while the capture is Starting, without leaving the test to chance.
+        app.start_delay = Some(Duration::from_millis(300));
+        app.start_scan();
+        assert_eq!(app.capture, Capture::Starting);
+        app.marker_maps = marker_map_ops::MarkerMaps::open(dir.join("other-library"));
+        pump(&mut app, Duration::from_secs(60), "the capture to start", &|a| a.capture == Capture::Running && a.active_pass.is_some());
+        let id = app.active_pass.unwrap();
+        let pass = app.passes.iter().find(|p| p.id == id).unwrap();
+        assert_eq!(pass.meta.marker_map.as_ref().map(|m| m.id.as_str()), Some(a.as_str()), "the pass tracks against another map than the start was asked with: {}", app.status);
+        app.stop_scan();
+        pump(&mut app, Duration::from_secs(60), "the stop", &|a| a.capture == Capture::Idle);
+        settle_capture(&mut app, id);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// F9 (2026-12-28), second case: another map is chosen while the capture is starting.
+    #[test]
+    fn a_capture_keeps_the_marker_map_it_was_started_with_when_another_map_is_chosen() {
+        let dir = temp_dir("capture-map-chosen");
+        let (mut app, a, b) = app_with_two_marker_maps(&dir);
+        app.start_delay = Some(Duration::from_millis(300));
+        app.start_scan();
+        assert_eq!(app.capture, Capture::Starting);
+        app.choose_marker_map(Some(b));
+        pump(&mut app, Duration::from_secs(60), "the capture to start", &|a| a.capture == Capture::Running && a.active_pass.is_some());
+        let id = app.active_pass.unwrap();
+        let pass = app.passes.iter().find(|p| p.id == id).unwrap();
+        assert_eq!(pass.meta.marker_map.as_ref().map(|m| m.id.as_str()), Some(a.as_str()), "the pass tracks against the map chosen meanwhile: {}", app.status);
+        app.stop_scan();
+        pump(&mut app, Duration::from_secs(60), "the stop", &|a| a.capture == Capture::Idle);
+        settle_capture(&mut app, id);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// F9/N1 (2026-12-28): the scanner's Play button started a capture behind the open Settings
+    /// window, whose settings may still change under the running capture. Play refuses now with
+    /// its own reason; the stop path does not ask, so Play still stops a running capture.
+    #[test]
+    fn a_scanner_play_behind_the_settings_window_starts_no_capture() {
+        let (mut app, _keys) = previewing_with_buttons();
+        app.setup_seen = true;
+        app.open_settings(crate::app_settings::SettingsSection::Projects);
+        app.on_scanner_key(button(PLAY, true, 1000));
+        assert_eq!(app.capture, Capture::Idle, "a capture started behind the Settings window: {}", app.status);
+        assert!(toast_text(&app).contains("Close Settings first"), "no reason shown: {}", toast_text(&app));
+        // The stop path does not ask play_refusal: Play still stops a running capture.
+        app.start_scan();
+        pump(&mut app, Duration::from_secs(60), "the capture to start", &|a| a.capture == Capture::Running);
+        app.on_scanner_key(button(PLAY, true, 2000));
+        assert_eq!(app.capture, Capture::Stopping, "Play did not stop the running capture: {}", app.status);
+        pump(&mut app, Duration::from_secs(60), "the stop", &|a| a.capture == Capture::Idle);
+    }
+
+    /// F6 (2026-12-28): an open tool or an idle Track Again / Check Pass card stayed open into a
+    /// capture, referring to points the capture changes and covering the capture card.
+    /// begin_capture closes them now, after the refusals: a refused start closes nothing, and
+    /// the Save and Export cards stay open.
+    #[test]
+    fn a_capture_start_closes_tool_cards_and_idle_result_cards() {
+        let mut app = app();
+        app.no_auto_preview = true;
+        simulator(&mut app, scancraft_driver::mock::MockMotion { period_ms: 60, ..Default::default() });
+        // A tool card open: the start closes it.
+        app.tool = Some(Tool::PointPairs(1));
+        app.start_scan();
+        assert_eq!(app.capture, Capture::Starting);
+        assert!(app.tool.is_none(), "the tool card stayed open into the capture");
+        pump(&mut app, Duration::from_secs(60), "the capture to start", &|a| a.capture == Capture::Running && a.active_pass.is_some());
+        let id = app.active_pass.unwrap();
+        app.stop_scan();
+        pump(&mut app, Duration::from_secs(60), "the stop", &|a| a.capture == Capture::Idle);
+        settle_capture(&mut app, id);
+        // An idle Track Again card (no run, no waiting result): the start closes it.
+        app.fake_track_again_run();
+        app.track_again.as_mut().unwrap().run = None;
+        app.start_scan();
+        assert_eq!(app.capture, Capture::Starting);
+        assert!(app.track_again.is_none(), "the idle Track Again card stayed open into the capture");
+        pump(&mut app, Duration::from_secs(60), "the second capture", &|a| a.capture == Capture::Running && a.active_pass.is_some());
+        let id = app.active_pass.unwrap();
+        app.stop_scan();
+        pump(&mut app, Duration::from_secs(60), "the second stop", &|a| a.capture == Capture::Idle);
+        settle_capture(&mut app, id);
+        // A running Track Again card refuses the start, and the refusal closes nothing.
+        app.fake_track_again_run();
+        app.start_scan();
+        assert_eq!(app.capture, Capture::Idle, "the start was not refused: {}", app.status);
+        assert!(app.track_again.is_some(), "a refused start closed the card");
+        assert!(app.status.contains("Track Again is running"), "{}", app.status);
+        app.track_again = None;
+        // The Save and Export cards stay open into the capture.
+        for tool in [Tool::SaveProject, Tool::Export(ExportFormat::PlyCloud)] {
+            app.tool = Some(tool);
+            app.start_scan();
+            assert_eq!(app.capture, Capture::Starting, "the start was refused with {:?} open: {}", tool, app.status);
+            assert_eq!(app.tool, Some(tool), "the {:?} card was closed by the start", tool);
+            pump(&mut app, Duration::from_secs(60), "the capture to start", &|a| a.capture == Capture::Running && a.active_pass.is_some());
+            let id = app.active_pass.unwrap();
+            app.stop_scan();
+            pump(&mut app, Duration::from_secs(60), "the stop", &|a| a.capture == Capture::Idle);
+            settle_capture(&mut app, id);
+            app.tool = None;
+        }
     }
 
     /// Starts a capture and waits for it to run; returns the pass it fills.
