@@ -214,6 +214,21 @@ impl<T> Default for Slot<T> {
 }
 
 impl<T> Slot<T> {
+    /// The slot's lock, recovered from a panic while it was held: the value is dropped (a
+    /// panicking run may have left it half-changed, so the next use loads it again) and the lock
+    /// works on, instead of every later use failing with a poisoned lock.
+    fn lock_recovering(&self) -> std::sync::MutexGuard<'_, Option<(u64, T)>> {
+        match self.cell.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => {
+                let mut guard = poisoned.into_inner();
+                *guard = None;
+                self.cell.clear_poison();
+                guard
+            }
+        }
+    }
+
     /// Runs `op` on the loaded value, loading it first when there is none, when it was loaded for
     /// an older `epoch` or when `stale` says its files moved.
     fn with<R>(
@@ -223,7 +238,7 @@ impl<T> Slot<T> {
         load: impl FnOnce() -> Result<T, String>,
         op: impl FnOnce(&mut T) -> Result<R, String>,
     ) -> Result<R, String> {
-        let mut guard = self.cell.lock().map_err(|_| "AI engine lock poisoned".to_string())?;
+        let mut guard = self.lock_recovering();
         // Read after taking the lock and before loading: a change made while this load runs is
         // seen as newer than what is stored and reloads on the next use.
         let now = epoch.load(Ordering::SeqCst);
@@ -278,15 +293,24 @@ impl<T> Slot<T> {
     }
 
     fn drop_value(&self) {
-        if let Ok(mut guard) = self.cell.lock() {
-            *guard = None;
-        }
+        *self.lock_recovering() = None;
     }
 }
 
 /// True when the slot holds a value of the current epoch, or is in use / loading right now.
 fn slot_loaded_or_busy<T>(slot: &Slot<T>, epoch: &AtomicU64) -> bool {
     slot.peek_current(epoch, |_| ()).is_some() || slot.is_busy()
+}
+
+/// A caught panic's message in plain words, for the note the Scan card shows.
+fn panic_words(panic: &Box<dyn std::any::Any + Send>) -> String {
+    if let Some(s) = panic.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = panic.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "the model crashed".to_string()
+    }
 }
 
 /// Shared lazy holder for the loaded ONNX Runtime + verified SAM 2.1 segmenters: 1024 px
@@ -306,6 +330,11 @@ pub struct SharedAiEngine {
     /// Set when a warm-up was asked for while one was running: it goes round once more.
     rewarm_requested: AtomicBool,
     warm_up_requests: AtomicU64,
+    /// The last background warm-up that failed by a panic in the model, in plain words for the
+    /// Scan card; cleared when a warm-up runs again. A load that returns an error needs no note
+    /// of its own: the worker's own attempt says it (`LivePhase::Unavailable`), and the warm-up
+    /// clears the flag on that path already.
+    warm_up_failure: Mutex<Option<String>>,
 }
 
 struct LoadedAiEngine {
@@ -369,6 +398,25 @@ impl SharedAiEngine {
         self.warming_live.load(Ordering::Relaxed)
     }
 
+    /// The reason the last background warm-up failed by a panic, in plain words (`None` when no
+    /// warm-up has panicked, or a new one runs again). Said on the Scan card while the object is
+    /// chosen and no warm-up runs, instead of "Getting the AI ready…" or "Looking for the object…".
+    pub fn live_warm_up_failure(&self) -> Option<String> {
+        self.lock_warm_up_failure().clone()
+    }
+
+    /// The note's lock, recovered from a panic while it was held (the note is only a string).
+    fn lock_warm_up_failure(&self) -> std::sync::MutexGuard<'_, Option<String>> {
+        match self.warm_up_failure.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => {
+                let guard = poisoned.into_inner();
+                self.warm_up_failure.clear_poison();
+                guard
+            }
+        }
+    }
+
     /// Preloads the live SAM 2.1 engine on a background thread when not yet loaded. When a
     /// warm-up is running already (it may be loading the variant that was just replaced), it is
     /// asked to go round once more instead of being ignored.
@@ -402,7 +450,26 @@ impl SharedAiEngine {
         loop {
             self.rewarm_requested.store(false, Ordering::SeqCst);
             let epoch_before = self.live_epoch.load(Ordering::SeqCst);
-            if let Err(e) = load(self) {
+            // The load runs the model, which can panic. Uncaught, the panic would skip both exits
+            // below and leave `warming_live` set forever: every later warm-up would only leave a
+            // request and return, and the Scan card would say "Getting the AI ready…" until a
+            // restart. Caught here, the flag is cleared like on every other exit and the failure
+            // is said in plain words.
+            let attempt = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| load(self)));
+            // A new attempt clears the last failure: while it runs the card says "Getting the AI
+            // ready…", and a panic below notes the new reason.
+            *self.lock_warm_up_failure() = None;
+            let result = match attempt {
+                Ok(result) => result,
+                Err(panic) => {
+                    let why = panic_words(&panic);
+                    log::error!("live_ai background warm-up panicked: {why}");
+                    *self.lock_warm_up_failure() = Some(format!("AI Object could not be started: {why}"));
+                    self.warming_live.store(false, Ordering::SeqCst);
+                    return;
+                }
+            };
+            if let Err(e) = result {
                 log::debug!("live_ai background warm-up skipped/failed: {e}");
                 // Nothing loadable: going round again would fail the same way.
                 self.warming_live.store(false, Ordering::SeqCst);
@@ -467,6 +534,14 @@ impl SharedAiEngine {
     #[cfg(test)]
     pub(crate) fn live_epoch_for_tests(&self) -> u64 {
         self.live_epoch.load(Ordering::SeqCst)
+    }
+
+    /// Sets the warm-up state a test needs (a panicking warm-up leaves the flag clear and a
+    /// note; a running one has the flag set and no note).
+    #[cfg(test)]
+    pub(crate) fn set_warm_up_state_for_tests(&self, warming: bool, failure: Option<String>) {
+        self.warming_live.store(warming, Ordering::SeqCst);
+        *self.lock_warm_up_failure() = failure;
     }
 
     /// Marks every loaded fast engine out of date: each reloads on its next use.
@@ -1752,6 +1827,7 @@ mod tests {
     #[test]
     fn missing_directories_report_not_ready() {
         let root = std::env::temp_dir().join(format!("scancraft-ai-missing-{}", std::process::id()));
+        crate::app::tests::test_tmp::register(&root);
         let _ = std::fs::remove_dir_all(&root);
         let status = inspect_pack_in(&root.join("models"), &root.join("runtime"), None);
         assert!(!status.ready);
@@ -1764,6 +1840,7 @@ mod tests {
     #[test]
     fn install_from_folder_rejects_empty_and_bad_checksum() {
         let root = std::env::temp_dir().join(format!("scancraft-ai-bad-{}", std::process::id()));
+        crate::app::tests::test_tmp::register(&root);
         let src = root.join("src");
         let dst_m = root.join("dst_m");
         let dst_r = root.join("dst_r");
@@ -1783,6 +1860,7 @@ mod tests {
     #[test]
     fn verify_candidate_checks_exact_digest() {
         let p = std::env::temp_dir().join(format!("scancraft-ai-hash-{}.bin", std::process::id()));
+        crate::app::tests::test_tmp::register(&p);
         std::fs::write(&p, b"scancraft").unwrap();
         let expected = scancraft_segment::sha256_file(&p).unwrap();
         assert!(verify_candidate(&p, &expected).is_ok());
@@ -1793,6 +1871,7 @@ mod tests {
     #[test]
     fn the_installer_marker_is_found_until_the_request_is_cleared() {
         let root = std::env::temp_dir().join(format!("scancraft-ai-flag-{}", std::process::id()));
+        crate::app::tests::test_tmp::register(&root);
         let (user, shared) = (root.join("user"), root.join("shared"));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&user).unwrap();
@@ -1907,6 +1986,7 @@ mod tests {
 
         // Round-trip via JSON file.
         let dir = std::env::temp_dir().join(format!("scancraft-sel-cache-{}", std::process::id()));
+        crate::app::tests::test_tmp::register(&dir);
         let _ = std::fs::remove_dir_all(&dir);
         let path = dir.join("selection-cache.json");
         save_selection_cache(&path, &cache).unwrap();
@@ -1918,6 +1998,7 @@ mod tests {
     #[test]
     fn install_release_archive_rejects_bad_size_without_touching_dest() {
         let dir = std::env::temp_dir().join(format!("scancraft-rel-arch-{}", std::process::id()));
+        crate::app::tests::test_tmp::register(&dir);
         let _ = std::fs::remove_dir_all(&dir);
         let dest = dir.join("models/sam21-tiny-512-mem2-fp16");
         std::fs::create_dir_all(&dest).unwrap();
@@ -1999,6 +2080,51 @@ mod tests {
         assert!(!engine.is_live_loaded());
     }
 
+    /// A panic inside the model (in `load` or `op`) must not leave the slot unusable: the next
+    /// use loads again and runs, or says in plain words why it cannot.
+    #[test]
+    fn a_panic_while_the_slot_is_held_leaves_it_usable_again() {
+        let slot: Slot<u32> = Slot::default();
+        let epoch = AtomicU64::new(1);
+        let loads = std::sync::atomic::AtomicUsize::new(0);
+        let mut load = || {
+            loads.fetch_add(1, Ordering::SeqCst);
+            Ok(11u32)
+        };
+        // A first use loads the value and runs on it.
+        assert_eq!(slot.with(&epoch, |_| false, &mut load, |v| {
+            *v += 1;
+            Ok(*v)
+        }), Ok(12));
+        assert_eq!(loads.load(Ordering::SeqCst), 1);
+        // The model panics while the slot is held.
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = slot.with(&epoch, |_| false, &mut load, |_| -> Result<(), String> { panic!("the model crashed") });
+        }));
+        assert!(panicked.is_err(), "the panic happens for real");
+        // The next use works again: the half-updated value is dropped and loaded anew.
+        assert_eq!(slot.with(&epoch, |_| false, &mut load, |v| Ok(*v)), Ok(11), "the next use reloads and runs");
+        assert_eq!(loads.load(Ordering::SeqCst), 2, "one new load after the panic");
+        assert_eq!(slot.peek(|v| *v), Some(11), "status readers see the value again");
+        assert_eq!(slot.peek_current(&epoch, |v| *v), Some(11));
+        assert!(slot_loaded_or_busy(&slot, &epoch), "no warm-up runs beside a loaded slot");
+        // A second use does not reload, and dropping the value works again.
+        assert_eq!(slot.with(&epoch, |_| false, &mut load, |v| Ok(*v)), Ok(11));
+        assert_eq!(loads.load(Ordering::SeqCst), 2, "no reload while the value is current");
+        slot.drop_value();
+        assert_eq!(slot.peek(|v| *v), None);
+        // A panic inside the load itself is recovered the same way, and a failing load says why.
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = slot.with(&epoch, |_| false, || -> Result<u32, String> { panic!("the runtime crashed") }, |_| Ok(()));
+        }));
+        assert!(panicked.is_err());
+        assert_eq!(slot.with(&epoch, |_| false, &mut load, |v| Ok(*v)), Ok(11), "usable again after a panicking load");
+        // A load that fails says why in plain words (the slot is empty, so the load runs).
+        slot.drop_value();
+        let failing = || -> Result<u32, String> { Err("the models are not installed".to_string()) };
+        assert_eq!(slot.with(&epoch, |_| false, failing, |v| Ok(*v)), Err("the models are not installed".to_string()), "a failed load says why in plain words");
+    }
+
     // ----- memory gate -----------------------------------------------------------------------
 
     #[test]
@@ -2021,6 +2147,7 @@ mod tests {
 
     fn temp_cache_dir(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("scancraft-selcache-{tag}-{}", unique_suffix()));
+        crate::app::tests::test_tmp::register(&dir);
         let _ = std::fs::remove_dir_all(&dir);
         dir
     }
@@ -2193,6 +2320,76 @@ mod tests {
         assert!(!engine.warming_live.load(Ordering::SeqCst));
     }
 
+    #[test]
+    fn a_panic_in_the_warm_up_load_clears_the_flag_and_says_the_failure() {
+        let engine = Arc::new(SharedAiEngine::default());
+        engine.warming_live.store(true, Ordering::SeqCst);
+        // The model panics during the load. The catch here only keeps this test running on the
+        // old code, where the panic escapes the loop and skips both of its exits.
+        let escaped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            engine.warm_loop(|_| -> Result<(), String> { panic!("the model crashed") });
+        }))
+        .is_err();
+        assert!(!escaped, "the warm-up loop catches a panic in the model load");
+        assert!(
+            !engine.warming_live.load(Ordering::SeqCst),
+            "a panicking load must not leave the engine warming up until a restart"
+        );
+        assert!(!engine.is_live_loaded(), "the slot is not left in use either");
+        let why = engine.live_warm_up_failure().expect("the failure is said in plain words");
+        assert!(why.contains("the model crashed"), "the reason is named: {why}");
+        // A later warm-up runs again instead of being deflected, and clears the note.
+        let ran = AtomicU64::new(0);
+        engine.warming_live.store(true, Ordering::SeqCst);
+        engine.warm_loop(|_| {
+            ran.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        });
+        assert_eq!(ran.load(Ordering::SeqCst), 1, "a warm-up runs again after the panic");
+        assert!(!engine.warming_live.load(Ordering::SeqCst));
+        assert!(engine.live_warm_up_failure().is_none(), "a warm-up that runs again clears the last failure");
+    }
+
+    #[test]
+    fn a_warm_up_after_a_panicking_one_runs_instead_of_being_deflected() {
+        // The review's reproduction, through the real entry point: after a panicking load the
+        // flag stayed set, so every later warm-up only set rewarm_requested and returned.
+        let engine = Arc::new(SharedAiEngine::default());
+        let (tx, rx) = mpsc::channel();
+        engine.warm_up_live_with(move |_| {
+            tx.send(()).unwrap();
+            panic!("the model crashed")
+        });
+        rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        // The warm-up thread ends and clears the flag (old code: it never clears, the wait below
+        // runs out and this assertion fails).
+        let mut ended = false;
+        for _ in 0..100 {
+            if !engine.warming_live.load(Ordering::SeqCst) {
+                ended = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(ended, "the panicking warm-up ends and clears the flag");
+        assert!(engine.live_warm_up_failure().is_some(), "the failure is noted");
+        // A second warm-up runs its load instead of being deflected by the stuck flag.
+        let (tx2, rx2) = mpsc::channel();
+        engine.warm_up_live_with(move |_| {
+            tx2.send(()).unwrap();
+            Ok(())
+        });
+        rx2.recv_timeout(Duration::from_secs(10)).expect("a second warm-up runs its load after the panic");
+        for _ in 0..100 {
+            if !engine.warming_live.load(Ordering::SeqCst) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(!engine.warming_live.load(Ordering::SeqCst));
+        assert!(engine.live_warm_up_failure().is_none(), "the running warm-up cleared the note");
+    }
+
     // ----- override on the CPU ---------------------------------------------------------------
 
     #[test]
@@ -2242,6 +2439,7 @@ mod tests {
     #[test]
     fn a_refresh_keeps_the_download_error_until_something_is_installed() {
         let dir = std::env::temp_dir().join(format!("scancraft-carry-err-{}", std::process::id()));
+        crate::app::tests::test_tmp::register(&dir);
         let mut previous = inspect_pack_in(&dir.join("m"), &dir.join("r"), None);
         previous.live_models_error = Some("512 px mem2 FP16 could not be downloaded".into());
         let fresh = inspect_pack_in(&dir.join("m"), &dir.join("r"), None);
@@ -2293,6 +2491,7 @@ mod tests {
     #[test]
     fn changing_the_live_variant_never_waits_for_a_busy_live_slot() {
         let dir = std::env::temp_dir().join(format!("scancraft-override-busy-{}", std::process::id()));
+        crate::app::tests::test_tmp::register(&dir);
         let _ = std::fs::remove_dir_all(&dir);
         let cache_path = dir.join("selection-cache.json");
         let engine = Arc::new(SharedAiEngine::default());

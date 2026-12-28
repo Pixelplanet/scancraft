@@ -324,21 +324,29 @@ impl SceneFrame {
 /// a buffer (256 MB by default), which ended the app.
 const CHUNK_POINTS: usize = 1 << 22;
 
-/// How many points a buffer for `count` points (at most [`CHUNK_POINTS`]) is made for: room to
+/// The points one buffer holds on this graphics card: [`CHUNK_POINTS`], or fewer when the card's
+/// buffer limit is smaller, so a cloud is drawn in parts there too instead of not at all.
+fn chunk_points_for(max_buffer_bytes: u64) -> usize {
+    (max_buffer_bytes / std::mem::size_of::<GpuPoint>() as u64).clamp(1, CHUNK_POINTS as u64) as usize
+}
+
+/// How many points a buffer for `count` points (at most `chunk_points`) is made for: room to
 /// grow, since a live layer gets longer with every frame.
-fn chunk_capacity(count: usize) -> usize {
-    (count.max(4096) * 3 / 2).next_power_of_two().min(CHUNK_POINTS)
+fn chunk_capacity(count: usize, chunk_points: usize) -> usize {
+    (count.max(4096) * 3 / 2).next_power_of_two().min(chunk_points)
 }
 
 /// The points `lo..hi` of a layer of `len` points that its buffer `chunk` holds.
-fn chunk_range(chunk: usize, len: usize) -> std::ops::Range<usize> {
-    let lo = chunk * CHUNK_POINTS;
-    lo.min(len)..(lo + CHUNK_POINTS).min(len)
+fn chunk_range(chunk: usize, len: usize, chunk_points: usize) -> std::ops::Range<usize> {
+    let lo = chunk * chunk_points;
+    lo.min(len)..(lo + chunk_points).min(len)
 }
 
 struct PointSlot {
     generation: u64,
     len: usize,
+    /// The points one buffer of this slot holds (the card's limit, see [`chunk_points_for`]).
+    chunk_points: usize,
     /// The layer's points in order, [`CHUNK_POINTS`] in each but the last, and what each was made for.
     chunks: Vec<(wgpu::Buffer, usize)>,
     /// Some point of the layer carries a removal mark (the marks pass skips the others).
@@ -354,20 +362,27 @@ fn any_marked(points: &[GpuPoint]) -> bool {
 
 impl PointSlot {
     fn new() -> Self {
-        PointSlot { generation: u64::MAX, len: 0, chunks: Vec::new(), has_marks: false }
+        PointSlot { generation: u64::MAX, len: 0, chunk_points: CHUNK_POINTS, chunks: Vec::new(), has_marks: false }
     }
 
-    fn sync(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, layer: &PointLayer) {
+    fn sync(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, layer: &PointLayer, chunk_points: usize) {
         let size = std::mem::size_of::<GpuPoint>();
         let n = layer.points.len();
+        if self.chunk_points != chunk_points {
+            // The card's limit changed (another device): nothing on the GPU is usable.
+            self.chunks.clear();
+            self.len = 0;
+            self.generation = u64::MAX;
+            self.chunk_points = chunk_points;
+        }
         // The same layer grown longer: what is on the GPU stays, only the rest is sent.
         let kept = if layer.generation == self.generation && n >= self.len { self.len } else { 0 };
         self.has_marks = (kept > 0 && self.has_marks) || any_marked(&layer.points[kept..]);
-        let chunks = n.div_ceil(CHUNK_POINTS);
+        let chunks = n.div_ceil(chunk_points);
         self.chunks.truncate(chunks);
         for c in 0..chunks {
-            let range = chunk_range(c, n);
-            let wanted = chunk_capacity(range.len());
+            let range = chunk_range(c, n, chunk_points);
+            let wanted = chunk_capacity(range.len(), chunk_points);
             let have = self.chunks.get(c).map(|(_, capacity)| *capacity);
             let mut from = range.start.max(kept).min(range.end);
             if have.is_none_or(|have| have < range.len() || (kept == 0 && wanted < have / 4)) {
@@ -394,20 +409,22 @@ impl PointSlot {
     /// Draws all points of the layer with the pipeline that is set.
     fn draw(&self, render_pass: &mut wgpu::RenderPass<'static>) {
         for (c, (buffer, _)) in self.chunks.iter().enumerate() {
-            let count = chunk_range(c, self.len).len();
+            let count = chunk_range(c, self.len, self.chunk_points).len();
             render_pass.set_vertex_buffer(0, buffer.slice(..(count * std::mem::size_of::<GpuPoint>()) as u64));
             render_pass.draw(0..6, 0..count as u32);
         }
     }
 }
 
-/// `bytes` as a buffer, or none (with a line in the log) if there is nothing or the graphics card
-/// takes no buffer of that size: the mesh is then not drawn, and the app goes on.
+/// `bytes` as a buffer, or none (with a line in the log and a notice for the app) if there is
+/// nothing or the graphics card takes no buffer of that size: what is not drawn is told, not
+/// only logged.
 fn mesh_buffer(device: &wgpu::Device, label: &str, bytes: &[u8], usage: wgpu::BufferUsages) -> Option<wgpu::Buffer> {
     use wgpu::util::DeviceExt;
     let most = device.limits().max_buffer_size;
     if bytes.len() as u64 > most {
         log::error!("{label}: {} bytes, but this graphics card takes {most} in a buffer: not drawn", bytes.len());
+        note_draw_notice(format!("Part of the mesh is not shown: this graphics card takes no buffer of {} bytes (its limit is {most}). Details are in the log.", bytes.len()));
         return None;
     }
     (!bytes.is_empty()).then(|| device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some(label), contents: bytes, usage }))
@@ -434,9 +451,136 @@ pub fn take_graphics_error() -> Option<String> {
     GRAPHICS_ERROR.lock().unwrap_or_else(|e| e.into_inner()).take()
 }
 
+/// The first thing not drawn since the app last asked ([`take_draw_notice`]): a buffer over the
+/// card's limit is not only logged, the window says so too.
+static DRAW_NOTICE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// Something could not be drawn; the app tells the user in the window.
+fn note_draw_notice(message: String) {
+    let mut first = DRAW_NOTICE.lock().unwrap_or_else(|e| e.into_inner());
+    if first.is_none() {
+        log::warn!("graphics: {message}");
+        *first = Some(message);
+    }
+}
+
+/// A not-drawn notice since the last call, for the app to show in the window.
+pub fn take_draw_notice() -> Option<String> {
+    DRAW_NOTICE.lock().unwrap_or_else(|e| e.into_inner()).take()
+}
+
+/// One part of a mesh drawn in parts: the mesh's vertices it gathered (in the order its own
+/// vertex buffer holds them) and the range of the index list it draws.
+struct PartPlan {
+    vertices: Vec<u32>,
+    range: std::ops::Range<usize>,
+}
+
+/// How a mesh is drawn on a card whose buffers are smaller than the mesh: in one go when they
+/// fit, else in parts, so the view does not stay empty.
+enum MeshPlan {
+    /// Every buffer fits: one vertex buffer, one index buffer per list, as before.
+    Whole,
+    /// The vertices fit; the index lists are drawn in these ranges (whole primitives each).
+    Split {
+        faces: Vec<std::ops::Range<usize>>,
+        edges: Vec<std::ops::Range<usize>>,
+        dropped_faces: usize,
+        dropped_edges: usize,
+    },
+    /// The vertices do not fit either: the primitives are gathered into parts, each with its own
+    /// vertex and index buffers.
+    Parts { faces: Vec<PartPlan>, edges: Vec<PartPlan>, dropped_faces: usize, dropped_edges: usize },
+}
+
+/// The ranges `len` indices are drawn in, each at most `max_indices` long and aligned to whole
+/// primitives of `primitive` indices. Primitives that fit in no range are counted as dropped.
+fn split_ranges(len: usize, primitive: usize, max_indices: usize) -> (Vec<std::ops::Range<usize>>, usize) {
+    let step = max_indices / primitive * primitive;
+    if step == 0 {
+        return (Vec::new(), len / primitive);
+    }
+    let ranges = (0..len.div_ceil(step)).map(|c| {
+        let lo = c * step;
+        lo..(lo + step).min(len)
+    }).collect();
+    (ranges, 0)
+}
+
+/// The primitives of `indices` (each `primitive` indices) gathered into parts whose own buffers
+/// stay under the card's limit: at most `max_vertices` vertices and `max_indices` indices each.
+/// Primitives that fit in no part, not even an empty one, are counted as dropped.
+fn gather_parts(n_vertices: usize, indices: &[u32], primitive: usize, max_vertices: usize, max_indices: usize) -> (Vec<PartPlan>, usize) {
+    let mut parts = Vec::new();
+    let mut dropped = 0;
+    let mut map = vec![u32::MAX; n_vertices];
+    let mut vertices: Vec<u32> = Vec::new();
+    let mut start = 0;
+    let mut i = 0;
+    while i + primitive <= indices.len() {
+        let prim = &indices[i..i + primitive];
+        let valid = prim.iter().all(|&v| (v as usize) < n_vertices);
+        let new = |map: &[u32]| if valid { prim.iter().filter(|&&v| map[v as usize] == u32::MAX).count() } else { 0 };
+        if !valid || vertices.len() + new(&map) > max_vertices || (i - start) + primitive > max_indices {
+            if !vertices.is_empty() {
+                // Close the current part and try this primitive in a fresh one.
+                for &v in &vertices {
+                    map[v as usize] = u32::MAX;
+                }
+                parts.push(PartPlan { vertices: std::mem::take(&mut vertices), range: start..i });
+            }
+            start = i;
+            if !valid || new(&map) > max_vertices || primitive > max_indices {
+                // It fits in no part, not even an empty one: not drawn, and counted.
+                dropped += 1;
+                i += primitive;
+                start = i;
+                continue;
+            }
+        }
+        for &v in prim {
+            if map[v as usize] == u32::MAX {
+                map[v as usize] = vertices.len() as u32;
+                vertices.push(v);
+            }
+        }
+        i += primitive;
+    }
+    if !vertices.is_empty() {
+        parts.push(PartPlan { vertices, range: start..i });
+    }
+    (parts, dropped)
+}
+
+/// How the mesh is drawn on this card. Pure planning, so it is tested without a graphics card.
+fn plan_mesh(n_vertices: usize, indices: &[u32], edges: &[u32], max_bytes: u64) -> MeshPlan {
+    let vertex_bytes = n_vertices as u64 * std::mem::size_of::<GpuVertex>() as u64;
+    let max_vertices = (max_bytes / std::mem::size_of::<GpuVertex>() as u64) as usize;
+    let max_indices = (max_bytes / std::mem::size_of::<u32>() as u64) as usize;
+    let list_fits = |list: &[u32]| list.len() as u64 * std::mem::size_of::<u32>() as u64 <= max_bytes;
+    if vertex_bytes <= max_bytes && list_fits(indices) && list_fits(edges) {
+        return MeshPlan::Whole;
+    }
+    if vertex_bytes <= max_bytes {
+        let (faces, dropped_faces) = split_ranges(indices.len(), 3, max_indices);
+        let (edges, dropped_edges) = split_ranges(edges.len(), 2, max_indices);
+        return MeshPlan::Split { faces, edges, dropped_faces, dropped_edges };
+    }
+    let (faces, dropped_faces) = gather_parts(n_vertices, indices, 3, max_vertices, max_indices);
+    let (edges, dropped_edges) = gather_parts(n_vertices, edges, 2, max_vertices, max_indices);
+    MeshPlan::Parts { faces, edges, dropped_faces, dropped_edges }
+}
+
 /// The layers and mesh of a frame, to tell whether it still shows what failed.
 fn shown(frame: &SceneFrame) -> Vec<u64> {
     frame.points.iter().map(|l| l.generation).chain(frame.mesh.iter().map(|m| m.generation)).collect()
+}
+
+/// One draw of (a part of) the mesh: a vertex buffer, an index buffer and how many indices.
+struct MeshDraw {
+    vertices: wgpu::Buffer,
+    indices: wgpu::Buffer,
+    count: u32,
 }
 
 /// GPU state kept in egui-wgpu's callback resources.
@@ -453,10 +597,13 @@ pub struct SceneRenderer {
     /// Plane Cut's translucent quad (the grid shaders on triangles).
     plane_pipeline: wgpu::RenderPipeline,
     point_slots: Vec<PointSlot>,
+    /// This card's buffer limit and the points one buffer holds on it.
+    max_buffer_bytes: u64,
+    chunk_points: usize,
     mesh_generation: u64,
-    mesh_vertices: Option<wgpu::Buffer>,
-    mesh_indices: Option<(wgpu::Buffer, u32)>,
-    mesh_edges: Option<(wgpu::Buffer, u32)>,
+    /// The mesh's draws, each with its own vertex and index buffer (one each when it fits).
+    mesh_face_draws: Vec<MeshDraw>,
+    mesh_edge_draws: Vec<MeshDraw>,
     grid_spec: Option<GridSpec>,
     grid: Option<(wgpu::Buffer, u32)>,
     /// This frame's cut plane: fill triangles and outline lines.
@@ -474,6 +621,7 @@ pub struct SceneRenderer {
 
 impl SceneRenderer {
     pub fn new(device: &wgpu::Device, target_format: wgpu::TextureFormat, depth_format: Option<wgpu::TextureFormat>, msaa_samples: u32) -> Self {
+        let max_buffer_bytes = device.limits().max_buffer_size;
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("scancraft_scene"),
             source: wgpu::ShaderSource::Wgsl(std::borrow::Cow::Borrowed(include_str!("scene.wgsl"))),
@@ -568,10 +716,11 @@ impl SceneRenderer {
             grid_pipeline,
             plane_pipeline,
             point_slots: Vec::new(),
+            max_buffer_bytes,
+            chunk_points: chunk_points_for(max_buffer_bytes),
             mesh_generation: u64::MAX,
-            mesh_vertices: None,
-            mesh_indices: None,
-            mesh_edges: None,
+            mesh_face_draws: Vec::new(),
+            mesh_edge_draws: Vec::new(),
             grid_spec: None,
             grid: None,
             cut: None,
@@ -591,7 +740,9 @@ impl SceneRenderer {
         if DRAWING_FAILED.swap(false, std::sync::atomic::Ordering::SeqCst) {
             self.refused = Some(shown(frame));
             self.point_slots.clear();
-            (self.mesh_vertices, self.mesh_indices, self.mesh_edges, self.mesh_generation) = (None, None, None, u64::MAX);
+            self.mesh_face_draws.clear();
+            self.mesh_edge_draws.clear();
+            self.mesh_generation = u64::MAX;
         }
         if self.refused.as_ref().is_some_and(|r| *r != shown(frame)) {
             self.refused = None;
@@ -602,8 +753,9 @@ impl SceneRenderer {
         }
         self.draw_points.clear();
         self.draw_marks = marks_pass_wanted(frame);
+        let chunk_points = self.chunk_points;
         for (i, layer) in frame.points.iter().enumerate().filter(|_| !refused) {
-            self.point_slots[i].sync(device, queue, layer);
+            self.point_slots[i].sync(device, queue, layer, chunk_points);
             if self.point_slots[i].len > 0 {
                 self.draw_points.push((i, layer.overlay));
             }
@@ -614,14 +766,84 @@ impl SceneRenderer {
         if let Some(layer) = frame.mesh.as_ref().filter(|_| !refused) {
             if layer.generation != self.mesh_generation {
                 let m = &layer.mesh;
-                let index = |label, v: &[u32]| mesh_buffer(device, label, bytemuck::cast_slice(v), wgpu::BufferUsages::INDEX).map(|b| (b, v.len() as u32));
-                self.mesh_vertices = mesh_buffer(device, "scancraft_mesh_vertices", bytemuck::cast_slice(&m.vertices), wgpu::BufferUsages::VERTEX);
-                self.mesh_indices = index("scancraft_mesh_indices", &m.indices);
-                self.mesh_edges = index("scancraft_mesh_edges", &m.edges);
+                self.mesh_face_draws.clear();
+                self.mesh_edge_draws.clear();
+                let mut dropped = (0usize, 0usize);
+                match plan_mesh(m.vertices.len(), &m.indices, &m.edges, self.max_buffer_bytes) {
+                    MeshPlan::Whole => {
+                        if let Some(vertices) = mesh_buffer(device, "scancraft_mesh_vertices", bytemuck::cast_slice(&m.vertices), wgpu::BufferUsages::VERTEX) {
+                            let index = |label: &str, v: &[u32]| {
+                                mesh_buffer(device, label, bytemuck::cast_slice(v), wgpu::BufferUsages::INDEX)
+                                    .map(|b| MeshDraw { vertices: vertices.clone(), indices: b, count: v.len() as u32 })
+                            };
+                            if let Some(d) = index("scancraft_mesh_indices", &m.indices) {
+                                self.mesh_face_draws.push(d);
+                            }
+                            if let Some(d) = index("scancraft_mesh_edges", &m.edges) {
+                                self.mesh_edge_draws.push(d);
+                            }
+                        }
+                    }
+                    MeshPlan::Split { faces, edges, dropped_faces, dropped_edges } => {
+                        dropped = (dropped_faces, dropped_edges);
+                        if let Some(vertices) = mesh_buffer(device, "scancraft_mesh_vertices", bytemuck::cast_slice(&m.vertices), wgpu::BufferUsages::VERTEX) {
+                            let ranges = |label: &str, list: &[u32], ranges: Vec<std::ops::Range<usize>>| {
+                                ranges.into_iter().filter_map(|r| {
+                                    mesh_buffer(device, label, bytemuck::cast_slice(&list[r.clone()]), wgpu::BufferUsages::INDEX)
+                                        .map(|b| MeshDraw { vertices: vertices.clone(), indices: b, count: (r.end - r.start) as u32 })
+                                }).collect::<Vec<_>>()
+                            };
+                            let want_faces = faces.len();
+                            let want_edges = edges.len();
+                            self.mesh_face_draws = ranges("scancraft_mesh_indices", &m.indices, faces);
+                            self.mesh_edge_draws = ranges("scancraft_mesh_edges", &m.edges, edges);
+                            dropped.0 += want_faces - self.mesh_face_draws.len();
+                            dropped.1 += want_edges - self.mesh_edge_draws.len();
+                        }
+                    }
+                    MeshPlan::Parts { faces, edges, dropped_faces, dropped_edges } => {
+                        dropped = (dropped_faces, dropped_edges);
+                        let mut map = vec![u32::MAX; m.vertices.len()];
+                        let mut build = |list: &[u32], parts: Vec<PartPlan>, label: &str| {
+                            let mut draws = Vec::new();
+                            let mut failed = 0;
+                            for part in parts {
+                                for (new, &old) in part.vertices.iter().enumerate() {
+                                    map[old as usize] = new as u32;
+                                }
+                                let verts: Vec<GpuVertex> = part.vertices.iter().map(|&old| m.vertices[old as usize]).collect();
+                                let idx: Vec<u32> = list[part.range.clone()].iter().map(|&v| map[v as usize]).collect();
+                                for &old in &part.vertices {
+                                    map[old as usize] = u32::MAX;
+                                }
+                                let vb = mesh_buffer(device, "scancraft_mesh_part_vertices", bytemuck::cast_slice(&verts), wgpu::BufferUsages::VERTEX);
+                                let ib = mesh_buffer(device, label, bytemuck::cast_slice(&idx), wgpu::BufferUsages::INDEX);
+                                match (vb, ib) {
+                                    (Some(v), Some(i)) => draws.push(MeshDraw { vertices: v, indices: i, count: idx.len() as u32 }),
+                                    _ => failed += 1,
+                                }
+                            }
+                            (draws, failed)
+                        };
+                        let (face_draws, failed_faces) = build(&m.indices, faces, "scancraft_mesh_part_indices");
+                        let (edge_draws, failed_edges) = build(&m.edges, edges, "scancraft_mesh_part_edges");
+                        self.mesh_face_draws = face_draws;
+                        self.mesh_edge_draws = edge_draws;
+                        dropped.0 += failed_faces;
+                        dropped.1 += failed_edges;
+                    }
+                }
                 self.mesh_generation = layer.generation;
+                if dropped.0 + dropped.1 > 0 {
+                    log::error!("mesh: {} triangles and {} edges not drawn (buffer limit {} bytes)", dropped.0, dropped.1, self.max_buffer_bytes);
+                    note_draw_notice(format!(
+                        "This graphics card's buffers are too small for the whole mesh: {} triangles and {} edges are not shown. The rest is drawn. Details are in the log.",
+                        dropped.0, dropped.1
+                    ));
+                }
             }
-            self.draw_faces = layer.faces && self.mesh_vertices.is_some() && self.mesh_indices.is_some();
-            self.draw_edges = layer.edges && self.mesh_vertices.is_some() && self.mesh_edges.is_some();
+            self.draw_faces = layer.faces && !self.mesh_face_draws.is_empty();
+            self.draw_edges = layer.edges && !self.mesh_edge_draws.is_empty();
         }
 
         self.draw_grid = false;
@@ -658,19 +880,19 @@ impl SceneRenderer {
             }
         }
         if self.draw_faces {
-            if let (Some(v), Some((i, n))) = (&self.mesh_vertices, &self.mesh_indices) {
-                render_pass.set_pipeline(&self.mesh_pipeline);
-                render_pass.set_vertex_buffer(0, v.slice(..));
-                render_pass.set_index_buffer(i.slice(..), wgpu::IndexFormat::Uint32);
-                render_pass.draw_indexed(0..*n, 0, 0..1);
+            render_pass.set_pipeline(&self.mesh_pipeline);
+            for d in &self.mesh_face_draws {
+                render_pass.set_vertex_buffer(0, d.vertices.slice(..));
+                render_pass.set_index_buffer(d.indices.slice(..), wgpu::IndexFormat::Uint32);
+                render_pass.draw_indexed(0..d.count, 0, 0..1);
             }
         }
         if self.draw_edges {
-            if let (Some(v), Some((i, n))) = (&self.mesh_vertices, &self.mesh_edges) {
-                render_pass.set_pipeline(&self.edges_pipeline);
-                render_pass.set_vertex_buffer(0, v.slice(..));
-                render_pass.set_index_buffer(i.slice(..), wgpu::IndexFormat::Uint32);
-                render_pass.draw_indexed(0..*n, 0, 0..1);
+            render_pass.set_pipeline(&self.edges_pipeline);
+            for d in &self.mesh_edge_draws {
+                render_pass.set_vertex_buffer(0, d.vertices.slice(..));
+                render_pass.set_index_buffer(d.indices.slice(..), wgpu::IndexFormat::Uint32);
+                render_pass.draw_indexed(0..d.count, 0, 0..1);
             }
         }
         // Overlays last, so they sit on top of the model.
@@ -884,21 +1106,136 @@ mod tests {
         // Another, small layer: the large buffers go.
         let small = PointLayer { generation: 2, ..far_points_and_one_red(10) };
         assert!(red(gpu.middle_of(&red_frame(small))));
-        assert_eq!(gpu.scene.point_slots[0].chunks.iter().map(|(_, c)| *c).collect::<Vec<_>>(), [chunk_capacity(10)]);
+        assert_eq!(gpu.scene.point_slots[0].chunks.iter().map(|(_, c)| *c).collect::<Vec<_>>(), [chunk_capacity(10, CHUNK_POINTS)]);
     }
 
     #[test]
     fn the_buffers_of_a_layer_hold_every_point_once_and_none_is_over_the_limit() {
         for n in [0, 1, 4096, CHUNK_POINTS - 1, CHUNK_POINTS, CHUNK_POINTS + 1, 5_743_056, 40_000_000] {
-            let ranges: Vec<_> = (0..n.div_ceil(CHUNK_POINTS)).map(|c| chunk_range(c, n)).collect();
+            let ranges: Vec<_> = (0..n.div_ceil(CHUNK_POINTS)).map(|c| chunk_range(c, n, CHUNK_POINTS)).collect();
             assert_eq!(ranges.first().map_or(0, |r| r.start), 0);
             assert!(ranges.windows(2).all(|w| w[0].end == w[1].start), "{n}");
             assert_eq!(ranges.last().map_or(0, |r| r.end), n);
             for r in ranges {
-                let capacity = chunk_capacity(r.len());
+                let capacity = chunk_capacity(r.len(), CHUNK_POINTS);
                 assert!(capacity >= r.len() && capacity * std::mem::size_of::<GpuPoint>() <= 256 << 20, "{n}: {capacity}");
             }
         }
+    }
+
+    /// A card with a smaller buffer limit draws a cloud in more, smaller parts, and every point
+    /// is still drawn exactly once.
+    #[test]
+    fn point_chunks_follow_the_cards_buffer_limit() {
+        assert_eq!(chunk_points_for(256 << 20), CHUNK_POINTS, "the default card: as before");
+        let chunk_points = chunk_points_for(1 << 20);
+        assert!(chunk_points < CHUNK_POINTS && chunk_points > 0);
+        for n in [0, 1, 4096, chunk_points - 1, chunk_points, chunk_points + 1, 1_000_000] {
+            let ranges: Vec<_> = (0..n.div_ceil(chunk_points)).map(|c| chunk_range(c, n, chunk_points)).collect();
+            assert_eq!(ranges.first().map_or(0, |r| r.start), 0);
+            assert!(ranges.windows(2).all(|w| w[0].end == w[1].start), "{n}");
+            assert_eq!(ranges.last().map_or(0, |r| r.end), n);
+            for r in ranges {
+                let capacity = chunk_capacity(r.len(), chunk_points);
+                assert!(capacity >= r.len() && capacity <= chunk_points, "{n}: {capacity}");
+                assert!(capacity * std::mem::size_of::<GpuPoint>() <= 1 << 20, "{n}: over the card's limit");
+            }
+        }
+    }
+
+    #[test]
+    fn a_mesh_that_fits_is_planned_whole() {
+        let indices = [0, 1, 2, 2, 1, 3];
+        let edges = [0, 1, 1, 2];
+        assert!(matches!(plan_mesh(4, &indices, &edges, 256 << 20), MeshPlan::Whole));
+        // Exactly at the limit still fits (each buffer on its own).
+        assert!(matches!(plan_mesh(4, &indices, &edges, 4 * 28), MeshPlan::Whole));
+    }
+
+    #[test]
+    fn a_mesh_whose_vertices_fit_is_drawn_in_index_ranges_covering_every_primitive() {
+        // 100 vertices (2800 B) fit in 4096 B; 3000 indices (12000 B) do not.
+        let indices: Vec<u32> = (0..3000).map(|i| i % 100).collect();
+        let edges: Vec<u32> = vec![0, 1];
+        let MeshPlan::Split { faces, edges: edge_ranges, dropped_faces, dropped_edges } = plan_mesh(100, &indices, &edges, 4096) else {
+            panic!("expected Split");
+        };
+        assert_eq!((dropped_faces, dropped_edges), (0, 0));
+        assert_eq!(edge_ranges.len(), 1, "the edges fit in one range");
+        assert!(faces.len() > 1, "the faces are split");
+        let max_indices = 4096 / 4;
+        let mut at = 0;
+        for r in &faces {
+            assert_eq!(r.start, at, "the ranges are in order and leave no gap");
+            assert_eq!((r.end - r.start) % 3, 0, "whole triangles only");
+            assert!(r.end - r.start <= max_indices, "under the limit");
+            at = r.end;
+        }
+        assert_eq!(at, indices.len(), "every triangle is drawn");
+    }
+
+    #[test]
+    fn a_mesh_whose_vertices_do_not_fit_is_gathered_into_parts_that_all_fit() {
+        // 200 vertices (5600 B) over a 4096 B limit: at most 146 vertices and 1024 indices a part.
+        let n = 200;
+        let mut indices = Vec::new();
+        for t in 0..100u32 {
+            indices.extend_from_slice(&[(t * 3) % n, (t * 3 + 1) % n, (t * 3 + 2) % n]);
+        }
+        let MeshPlan::Parts { faces, edges, dropped_faces, dropped_edges } = plan_mesh(n as usize, &indices, &[], 4096) else {
+            panic!("expected Parts");
+        };
+        assert_eq!((dropped_faces, dropped_edges), (0, 0));
+        assert!(edges.is_empty());
+        assert!(faces.len() > 1, "gathered into parts");
+        let max_vertices = 4096 / 28;
+        let max_indices = 4096 / 4;
+        let mut at = 0;
+        for part in &faces {
+            assert_eq!(part.range.start, at);
+            assert_eq!((part.range.end - part.range.start) % 3, 0);
+            assert!(part.range.end - part.range.start <= max_indices);
+            assert!(part.vertices.len() <= max_vertices, "{} vertices in one part", part.vertices.len());
+            // The part gathers exactly the vertices its triangles name, each once.
+            let mut used = vec![false; n as usize];
+            for &v in &indices[part.range.clone()] {
+                used[v as usize] = true;
+            }
+            let mut gathered = vec![false; n as usize];
+            for &v in &part.vertices {
+                assert!(!gathered[v as usize], "a vertex gathered twice");
+                gathered[v as usize] = true;
+            }
+            assert_eq!(used, gathered);
+            at = part.range.end;
+        }
+        assert_eq!(at, indices.len(), "every triangle is in exactly one part");
+    }
+
+    #[test]
+    fn parts_close_when_the_next_primitive_would_overfill_them() {
+        // Room for 3 vertices a part: the second triangle shares two, so it starts a new part.
+        let indices = [0, 1, 2, 2, 3, 0];
+        let MeshPlan::Parts { faces, dropped_faces, .. } = plan_mesh(4, &indices, &[], 84) else {
+            panic!("expected Parts");
+        };
+        assert_eq!(dropped_faces, 0);
+        assert_eq!(faces.len(), 2);
+        assert_eq!(faces[0].range, 0..3);
+        assert_eq!(faces[0].vertices, vec![0, 1, 2]);
+        assert_eq!(faces[1].range, 3..6);
+        assert_eq!(faces[1].vertices, vec![2, 3, 0]);
+    }
+
+    #[test]
+    fn primitives_that_fit_in_no_part_are_counted_as_not_shown() {
+        // Room for 2 vertices a part: no triangle of three distinct vertices ever fits.
+        let indices = [0, 1, 2, 2, 3, 0];
+        let MeshPlan::Parts { faces, dropped_faces, .. } = plan_mesh(4, &indices, &[], 56) else {
+            panic!("expected Parts");
+        };
+        assert!(faces.is_empty());
+        assert_eq!(dropped_faces, 2, "both triangles are counted, not silently lost");
     }
 
     /// What failed to draw is left out until something else is shown; the rest of the window goes on.

@@ -498,20 +498,21 @@ impl ScanCraft {
     fn shortcuts(&mut self, ctx: &egui::Context) {
         let app = &mut self.app;
         // Ctrl+comma opens and closes the Settings window, also while one of its fields has the
-        // keyboard (the guard below would otherwise swallow it).
+        // keyboard (the guard below would otherwise swallow it). It opens no Settings over the AI
+        // Models dialog or a question: those lie on top, and Esc must reach them first.
         if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Comma)) {
             if app.settings_window.open {
                 app.close_settings();
-            } else {
+            } else if !app.ai_pack_modal && !app.asks_first() {
                 app.open_settings(crate::app_settings::SettingsSection::Projects);
             }
             return;
         }
         // The Save card and the questions take Esc themselves; nothing else happens behind them
         // (Space started or stopped a capture there, one Esc closed the card and its question).
-        // The Settings window is a modal too: no app shortcut fires behind it (Esc is the
-        // modal's own).
-        if app.name_field_has_keys() || ctx.egui_wants_keyboard_input() || app.asks_first() || app.settings_window.open {
+        // The Settings window, Scan Setup and the AI Models dialog are modals too: no app
+        // shortcut fires behind them (Esc is the modal's own).
+        if app.name_field_has_keys() || ctx.egui_wants_keyboard_input() || app.asks_first() || app.settings_window.open || app.setup_open || app.ai_pack_modal {
             return;
         }
         if !app.setup_open && ctx.input(|i| i.key_pressed(egui::Key::F2)) {
@@ -535,10 +536,6 @@ impl ScanCraft {
         }
         if redo {
             app.redo();
-        }
-        // The Scan Setup dialog is a modal: Space never starts a capture behind it.
-        if space && app.setup_open {
-            return;
         }
         if space && app.connection.is_none() {
             app.say(app::Tone::Warning, "Connect a scanner first");
@@ -597,6 +594,9 @@ impl eframe::App for ScanCraft {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         if scancraft_render::take_graphics_error().is_some() {
             self.app.say(app::Tone::Error, "The graphics card could not draw this scene, so it is hidden · nothing is lost: save the project (details are in the log)");
+        }
+        if let Some(message) = scancraft_render::take_draw_notice() {
+            self.app.say(app::Tone::Warning, message);
         }
         // The title bar follows the active project's given name (save-dialog step 2: everything
         // that shows the project's name follows it). Sent only when it changed.
@@ -738,17 +738,24 @@ impl eframe::App for ScanCraft {
             }
         }
         self.quitting_window(&ctx);
+        // The floating windows are shown in the order they can lie over each other: a window
+        // opened from inside another lies on top (Scan Setup, then Settings, then the AI Models
+        // dialog opened from Settings, then the Save card and Rename), and the questions always
+        // open on top of everything. egui's Esc goes to the topmost modal by area order, which
+        // follows this show order; a modal that has just opened is the Esc target from its third
+        // show on (measured: egui registers a new area on the first show and marks it top on the
+        // second), so this order is what makes Esc close the window on top first.
+        ui_setup::scan_setup_modal(&mut self.app, &ctx);
+        crate::ui_settings::settings_window(&mut self.app, &ctx);
         crate::ui_ai::ai_pack_modal(&mut self.app, &ctx);
+        ui_panels::save_project_modal(&mut self.app, &ctx);
+        ui_panels::rename_pass_modal(&mut self.app, &ctx);
         ui_shell::recovery_prompt(&mut self.app, &ctx);
         ui_shell::orphan_captures_prompt(&mut self.app, &ctx);
         ui_shell::lock_prompt(&mut self.app, &ctx);
         ui_shell::conflict_prompt(&mut self.app, &ctx);
         ui_marker_maps::delete_prompt(&mut self.app, &ctx);
         ui_shell::close_prompt(&mut self.app, &ctx);
-        ui_panels::save_project_modal(&mut self.app, &ctx);
-        ui_panels::rename_pass_modal(&mut self.app, &ctx);
-        ui_setup::scan_setup_modal(&mut self.app, &ctx);
-        crate::ui_settings::settings_window(&mut self.app, &ctx);
         // Save All on quit has saved everything: close, once a capture (if any) has ended through
         // its normal stop.
         if std::mem::take(&mut self.app.close_window) {
@@ -2183,6 +2190,93 @@ impl Window {
         w.main.app.quit_confirmed = true;
         w.until("the end", 30, |w| w.closed);
         w.assert_all_ended();
+    }
+
+    // ----- Esc with two floating windows over each other (small faults, point 3) -----------------
+
+    /// Presses a key for one pass, as eframe delivers it.
+    fn key(w: &mut Window, key: egui::Key, modifiers: egui::Modifiers) {
+        // egui reads the modifiers from ModifiersChanged events, not from the key event, so a
+        // shortcut test must deliver them the way a keyboard does.
+        if modifiers != egui::Modifiers::NONE {
+            w.pending.events.push(egui::Event::ModifiersChanged(modifiers));
+        }
+        w.pending.events.push(egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers });
+        w.frame();
+    }
+
+    /// The AI Models dialog opened from the Settings window lies over it: Esc must close the
+    /// dialog first, not the Settings window behind it, and the next Esc closes Settings.
+    /// egui needs two passes before a newly opened modal is the Esc target (its area enters the
+    /// order list on the first show, the top-modal mark follows on the second), so the test gives
+    /// it two frames first — a person cannot press Esc within two frames of the click that opened
+    /// the dialog.
+    #[test]
+    fn esc_closes_the_ai_dialog_over_settings_first() {
+        let mut w = Window::idle("esc-ai-over-settings");
+        w.main.app.open_settings(crate::app_settings::SettingsSection::AiModels);
+        w.frame();
+        w.main.app.open_ai_models(None);
+        w.frame();
+        w.frame();
+        assert!(w.main.app.settings_window.open && w.main.app.ai_pack_modal, "both windows are open");
+        key(&mut w, egui::Key::Escape, egui::Modifiers::NONE);
+        assert!(!w.main.app.ai_pack_modal, "Esc closes the dialog on top: {}", w.main.app.status);
+        assert!(w.main.app.settings_window.open, "Settings behind it stays open");
+        // One frame between the two Esc presses: egui remembers the top modal of the last frame,
+        // so the frame the dialog closed in still names it.
+        w.frame();
+        key(&mut w, egui::Key::Escape, egui::Modifiers::NONE);
+        assert!(!w.main.app.settings_window.open, "the next Esc closes Settings");
+    }
+
+    /// The dialog alone over the app: Esc closes it, and nothing behind it reacts (no tool is
+    /// closed, no card dismissed).
+    #[test]
+    fn esc_closes_the_ai_dialog_and_nothing_behind_it() {
+        let mut w = Window::idle("esc-ai-alone");
+        w.main.app.open_tool(crate::model::Tool::Outliers);
+        w.frame();
+        w.main.app.open_ai_models(None);
+        w.frame();
+        key(&mut w, egui::Key::Escape, egui::Modifiers::NONE);
+        assert!(!w.main.app.ai_pack_modal, "Esc closes the dialog");
+        assert_eq!(w.main.app.tool, Some(crate::model::Tool::Outliers), "the tool behind it is untouched");
+    }
+
+    /// The remove question lies over the dialog: Esc answers the question (Cancel), the dialog
+    /// and the tool behind it stay.
+    #[test]
+    fn esc_answers_the_remove_question_over_the_ai_dialog() {
+        let mut w = Window::idle("esc-ai-remove");
+        w.main.app.open_tool(crate::model::Tool::Outliers);
+        w.main.app.open_ai_models(None);
+        w.frame();
+        w.main.app.ai_object.scan.ask_remove = true;
+        w.frame();
+        key(&mut w, egui::Key::Escape, egui::Modifiers::NONE);
+        assert!(!w.main.app.ai_object.scan.ask_remove, "Esc answers the question");
+        assert!(w.main.app.ai_pack_modal, "the dialog stays open");
+        assert_eq!(w.main.app.tool, Some(crate::model::Tool::Outliers), "the tool behind it is untouched");
+    }
+
+    /// Ctrl+comma does not open Settings over the AI dialog (the dialog is on top and Esc must
+    /// reach it first), and Esc still closes the dialog.
+    #[test]
+    fn settings_do_not_open_over_the_ai_dialog_and_esc_still_closes_it() {
+        // Before: Ctrl+comma opened Settings over the AI dialog and Esc closed Settings
+        // behind it. Now the shortcut is refused while the dialog is up.
+        let mut w = Window::idle("esc-settings-over-ai");
+        w.main.app.open_ai_models(None);
+        w.frame();
+        key(&mut w, egui::Key::Comma, egui::Modifiers::COMMAND);
+        assert!(
+            !w.main.app.settings_window.open,
+            "Ctrl+comma does not open Settings over the AI dialog"
+        );
+        assert!(w.main.app.ai_pack_modal, "the dialog stays open");
+        key(&mut w, egui::Key::Escape, egui::Modifiers::NONE);
+        assert!(!w.main.app.ai_pack_modal, "Esc still closes the dialog");
     }
 }
 

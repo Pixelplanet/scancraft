@@ -452,7 +452,11 @@ impl ScanCraftApp {
     pub fn object_phase_message(&self, phase: &LivePhase) -> Option<String> {
         match phase {
             LivePhase::NeedsClick if self.object_chosen() && self.ai_engine.is_live_warming_up() => Some("Getting the AI ready…".into()),
-            LivePhase::NeedsClick if self.object_chosen() => LivePhase::Locking.message(),
+            // A warm-up that panicked says why, instead of looking for an object that never comes.
+            LivePhase::NeedsClick | LivePhase::Locking if self.object_chosen() => match self.ai_engine.live_warm_up_failure() {
+                Some(why) => Some(why),
+                None => LivePhase::Locking.message(),
+            },
             phase => phase.message(),
         }
     }
@@ -488,6 +492,11 @@ impl ScanCraftApp {
             LivePhase::Off => ObjectState::GettingReady,
             LivePhase::NeedsClick if !chosen => ObjectState::NotChosen,
             LivePhase::NeedsClick | LivePhase::Locking if self.ai_engine.is_live_warming_up() => ObjectState::GettingReady,
+            // A warm-up that panicked says why, instead of "looking for the object" that never comes.
+            LivePhase::NeedsClick | LivePhase::Locking if chosen => match self.ai_engine.live_warm_up_failure() {
+                Some(why) => ObjectState::Held(why),
+                None => ObjectState::Finding,
+            },
             LivePhase::NeedsClick | LivePhase::Locking => ObjectState::Finding,
             LivePhase::Tracking if capturing => ObjectState::Capturing,
             LivePhase::Tracking => ObjectState::Chosen,
@@ -701,6 +710,11 @@ const CAPTURE_STOPPED: &str = "Capture stopped · ";
 const NOTHING_CAPTURED: &str = "nothing captured";
 const LEFT_OUT: &str = " left out";
 
+/// "1 frame" / "N frames": the unit stays with the number, also inside a list of reasons.
+pub(crate) fn frames_word(n: u64) -> String {
+    format!("{} frame{}", thousands(n as usize), if n == 1 { "" } else { "s" })
+}
+
 /// The frames AI Object left out of one or more captures, and why.
 #[derive(Debug, PartialEq)]
 struct LeftOut {
@@ -747,15 +761,105 @@ impl LeftOut {
     }
 
     fn text(&self) -> String {
-        let frames = format!("{} frame{}{LEFT_OUT}", thousands(self.frames as usize), if self.frames == 1 { "" } else { "s" });
+        let frames = format!("{}{LEFT_OUT}", frames_word(self.frames));
         match self.by_size()[..] {
             [] => frames,
             [(_, when, _)] => format!("{frames} {when}"),
-            ref several => format!("{frames}: {}", several.iter().take(3).map(|(n, when, _)| format!("{} {when}", thousands(*n as usize))).collect::<Vec<_>>().join(", ")),
+            ref several => format!(
+                "{frames}: {}",
+                several.iter().map(|(n, when, _)| format!("{} {when}", frames_word(*n))).collect::<Vec<_>>().join(", ")
+            ),
         }
     }
 
     fn why_nothing(&self) -> &'static str {
         self.by_size().first().map_or("the object was not found", |(_, _, why)| why)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The seven reasons in the order `by_size` lists equal counts.
+    const REASONS: [fn(&mut LiveAiHeldReasons, u64); 7] = [
+        |r, n| r.needs_click = n,
+        |r, n| r.lost = n,
+        |r, n| r.locking = n,
+        |r, n| r.lagging = n,
+        |r, n| r.no_colour = n,
+        |r, n| r.no_depth = n,
+        |r, n| r.unavailable = n,
+    ];
+    const WHEN: [&str; 7] = [
+        "before the object was found",
+        "while the object was lost",
+        "while the AI looked for the object",
+        "while the AI was behind",
+        "without a colour picture",
+        "without a depth picture",
+        "because the AI could not run",
+    ];
+    const WHY: [&str; 7] = [
+        "no object was chosen",
+        "the object was lost",
+        "the object was not found in time",
+        "the AI could not keep up",
+        "no colour picture arrived",
+        "no depth picture arrived",
+        "the AI could not run",
+    ];
+
+    fn left_out(frames: u64, counts: &[(usize, u64)]) -> LeftOut {
+        let mut reasons = LiveAiHeldReasons::default();
+        for &(i, n) in counts {
+            REASONS[i](&mut reasons, n);
+        }
+        LeftOut { frames, reasons }
+    }
+
+    #[test]
+    fn one_reason_reads_well_with_one_and_with_many_frames() {
+        assert_eq!(left_out(1, &[(1, 1)]).text(), "1 frame left out while the object was lost");
+        assert_eq!(left_out(1234, &[(1, 1234)]).text(), "1,234 frames left out while the object was lost");
+        assert_eq!(left_out(5, &[]).text(), "5 frames left out", "no reason is named when none was counted");
+    }
+
+    #[test]
+    fn every_pair_of_reasons_reads_well_with_one_and_with_many_frames() {
+        for a in 0..7 {
+            for b in 0..7 {
+                if a == b {
+                    continue;
+                }
+                for (na, nb) in [(1u64, 1u64), (1, 2), (2, 1), (1234, 5)] {
+                    let text = left_out(na + nb, &[(a, na), (b, nb)]).text();
+                    let phrase = |i: usize, n: u64| format!("{} {}", frames_word(n), WHEN[i]);
+                    assert!(text.starts_with(&format!("{} left out: ", frames_word(na + nb))), "{a},{b} {na},{nb}: {text}");
+                    assert!(text.contains(&phrase(a, na)), "{a},{b} {na},{nb}: {:?} missing in {text}", phrase(a, na));
+                    assert!(text.contains(&phrase(b, nb)), "{a},{b} {na},{nb}: {:?} missing in {text}", phrase(b, nb));
+                    // The reason with more frames comes first; equal counts keep the list order.
+                    let (first, second) = if na > nb { (a, b) } else if nb > na { (b, a) } else if a < b { (a, b) } else { (b, a) };
+                    let count_of = |i: usize| if i == a { na } else { nb };
+                    let pos = |i: usize| text.find(&phrase(i, count_of(i))).unwrap();
+                    assert!(pos(first) < pos(second), "{a},{b} {na},{nb}: order in {text}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn every_reason_is_named_and_why_nothing_names_the_largest() {
+        let all: Vec<(usize, u64)> = (0..7).map(|i| (i, (i + 1) as u64)).collect();
+        let text = left_out(28, &all).text();
+        for i in 0..7 {
+            assert!(text.contains(&format!("{} {}", frames_word((i + 1) as u64), WHEN[i])), "reason {i} missing in {text}");
+        }
+        // why_nothing names the largest reason's why, and the fixed word when there is none.
+        for i in 0..7 {
+            assert_eq!(left_out(3, &[(i, 3)]).why_nothing(), WHY[i]);
+        }
+        assert_eq!(left_out(3, &[(0, 1), (1, 2)]).why_nothing(), WHY[1], "the larger count wins");
+        assert_eq!(left_out(0, &[]).why_nothing(), "the object was not found");
     }
 }

@@ -608,6 +608,7 @@ mod tests {
         let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut app = ScanCraftApp::new(Arc::new(tokio::runtime::Runtime::new().unwrap()), StartConnection::None, None);
         let dir = std::env::temp_dir().join(format!("scancraft-settings-test-{}-{n}", std::process::id()));
+        crate::app::tests::test_tmp::register(&dir);
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         app.prefs_path = Some(dir.join("settings.json"));
@@ -623,6 +624,7 @@ mod tests {
         static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!("scancraft-settings-{name}-{}-{n}", std::process::id()));
+        crate::app::tests::test_tmp::register(&dir);
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir

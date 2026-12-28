@@ -711,3 +711,136 @@ fn only_details_and_the_licence_texts_speak_of_the_engine() {
         }
     }
 }
+
+/// The point layers the 3D view would draw now, without a window: the seam `central` builds its
+/// frame from (`ui_viewport::scene_frame`), run inside one egui frame.
+fn view_point_layers(app: &mut ScanCraftApp) -> Vec<Arc<Vec<scancraft_render::GpuPoint>>> {
+    let ctx = egui::Context::default();
+    scancraft_ui::fonts::install(&ctx);
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 800.0));
+    let mut layers = Vec::new();
+    let _ = crate::test_frame::run_ui(&ctx, egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+        let view = ui.max_rect();
+        let scene = crate::ui_viewport::scene_frame(app, &ui.ctx().clone(), view, 1.0);
+        layers = scene.frame.points.into_iter().map(|l| l.points).collect();
+    });
+    layers
+}
+
+/// The ids of the passes whose own points the view draws.
+fn shown_pass_ids(app: &mut ScanCraftApp) -> Vec<u32> {
+    let layers = view_point_layers(app);
+    app.passes.iter().filter(|p| layers.iter().any(|l| Arc::ptr_eq(l, &p.layer.gpu))).map(|p| p.id).collect()
+}
+
+/// The visibility flags of the passes, in order.
+fn visibility(app: &ScanCraftApp) -> Vec<bool> {
+    app.passes.iter().map(|p| p.layer.visible).collect()
+}
+
+/// Three passes on Clean: 1 and 2 shown, 3 hidden; pass 1 selected, so AI Object works on it.
+fn three_pass_app() -> ScanCraftApp {
+    let (mut app, _) = clean_app(&[true, true, true]);
+    add_scene(&mut app, 2, &[true, true, true]);
+    add_scene(&mut app, 3, &[true, true, true]);
+    app.passes[2].layer.visible = false;
+    app.selection = Some(crate::model::Node::Pass(1));
+    app
+}
+
+/// Opens AI Object on pass 1 and finds the object, so the tool is open with a result.
+fn open_ai_object(app: &mut ScanCraftApp) {
+    app.open_tool(Tool::AiSegment);
+    assert_eq!(state(app), AiState::NeedsClick);
+    app.add_ai_pick(on_object());
+    finish_job(app);
+    assert_eq!(state(app), AiState::Found, "{}", app.status);
+}
+
+#[test]
+fn ai_object_shows_only_its_own_pass_while_it_is_open() {
+    // Before anything is found the view draws the pass's own points, and only them.
+    let mut app = three_pass_app();
+    app.open_tool(Tool::AiSegment);
+    assert_eq!(visibility(&app), [true, true, false], "opening the tool changes no visibility");
+    let layers = view_point_layers(&mut app);
+    assert_eq!(layers.len(), 1, "only one pass is drawn, not the other shown one");
+    assert!(Arc::ptr_eq(&layers[0], &app.passes[0].layer.gpu), "it is the AI pass's own points");
+
+    // With a result the view draws what the AI found (red is what goes), still only that pass.
+    let mut app = three_pass_app();
+    open_ai_object(&mut app);
+    assert_eq!(visibility(&app), [true, true, false]);
+    let layers = view_point_layers(&mut app);
+    assert_eq!(layers.len(), 1);
+    let found = &app.ai_picking.as_ref().unwrap().found.as_ref().unwrap().layer;
+    assert!(Arc::ptr_eq(&layers[0], found), "the layer is what the AI found");
+    for p in &app.passes[1..] {
+        assert!(!layers.iter().any(|l| Arc::ptr_eq(l, &p.layer.gpu)), "pass {} is not drawn", p.id);
+    }
+}
+
+#[test]
+fn every_way_out_of_ai_object_leaves_the_passes_as_they_were_shown() {
+    // Keep Object.
+    let mut app = three_pass_app();
+    open_ai_object(&mut app);
+    app.run_tool(Tool::AiSegment);
+    assert!(app.tool.is_none() && app.ai_picking.is_none());
+    assert_eq!(visibility(&app), [true, true, false]);
+    assert_eq!(shown_pass_ids(&mut app), [1, 2], "Keep Object: the shown passes are back, the hidden one stays hidden");
+
+    // Cancel (closing the card).
+    let mut app = three_pass_app();
+    open_ai_object(&mut app);
+    app.close_tool();
+    assert!(app.tool.is_none() && app.ai_picking.is_none());
+    assert_eq!(visibility(&app), [true, true, false]);
+    assert_eq!(shown_pass_ids(&mut app), [1, 2], "Cancel");
+
+    // Another tool.
+    let mut app = three_pass_app();
+    open_ai_object(&mut app);
+    app.open_tool(Tool::Outliers);
+    assert!(matches!(app.tool, Some(Tool::Outliers)));
+    assert!(app.ai_picking.is_none(), "another tool drops the AI picking");
+    assert_eq!(visibility(&app), [true, true, false]);
+    app.close_tool();
+    assert_eq!(shown_pass_ids(&mut app), [1, 2], "another tool");
+
+    // Another stage, as the ribbon does it: the stage changes and a tool of another stage closes.
+    let mut app = three_pass_app();
+    open_ai_object(&mut app);
+    app.stage = Stage::Mesh;
+    if app.tool.is_some_and(|t| t.stage() != app.stage && !t.is_file()) {
+        app.close_tool();
+    }
+    assert!(app.tool.is_none() && app.ai_picking.is_none());
+    assert_eq!(visibility(&app), [true, true, false]);
+    assert_eq!(shown_pass_ids(&mut app), [1, 2], "another stage");
+
+    // Undo, with a step to go back to.
+    let mut app = three_pass_app();
+    app.record_step("Remove Outliers");
+    open_ai_object(&mut app);
+    app.undo();
+    assert!(app.tool.is_none() && app.ai_picking.is_none(), "undo closes the tool");
+    assert_eq!(visibility(&app), [true, true, false]);
+    assert_eq!(shown_pass_ids(&mut app), [1, 2], "undo");
+
+    // A tab change: the tool travels with its project, and each tab shows its own passes.
+    let mut app = three_pass_app();
+    open_ai_object(&mut app);
+    app.new_tab();
+    assert_eq!(app.active_tab, 1);
+    assert!(app.passes.is_empty(), "the new tab is its own project");
+    assert!(view_point_layers(&mut app).is_empty(), "the new tab draws no pass of the other project");
+    app.switch_tab(0);
+    assert_eq!(app.active_tab, 0);
+    assert!(matches!(app.tool, Some(Tool::AiSegment)), "the tool travels with its tab");
+    assert!(app.ai_picking.is_some());
+    assert_eq!(visibility(&app), [true, true, false]);
+    assert_eq!(view_point_layers(&mut app).len(), 1, "back on the tab, only the AI pass is drawn");
+    app.close_tool();
+    assert_eq!(shown_pass_ids(&mut app), [1, 2], "tab change");
+}
