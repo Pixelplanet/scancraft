@@ -400,3 +400,66 @@ pictures all ten recordings are placed completely, with version 3's figures.
 
 Open: the jar comes back only when it again shows one of the newest colour views, so a long stretch
 without print still costs most of the pass.
+
+## After the review of going on by shape
+
+Scenes: the review's square box (56 x 56 x 80 mm, print on it, support taken away, camera at 170 mm)
+and its round vase with white depth noise. The box is in the simulator now (`MockMotion::vase_box_mm`).
+All changes act in version 4 only; versions 0 to 3 take none of the new paths. No new capture version.
+The limits 0.02 and 0.01 are unchanged.
+
+**F1, the box came back 90 degrees off: confirmed** (here 91 and 179 degrees). Once colour has led, a
+lost pass now comes back only through its colour, whatever found the place:
+
+- A lost pass is not placed by shape any more, so the estimator gives colour its say again. Without this a
+  pass lost after shape pictures could never return: no colour pose was ever asked for.
+- Every return needs colour matches of what moved: more than chance would support (the bar the joint fit
+  already uses for a pose it did not foresee), or two pictures that agreed (F3 of the first review).
+  The review's "at least `still_min`" was not enough: after shape pictures the box came back 89 degrees off
+  on 10 matches of 40 (chance bar 21), 32 wrong keyframes.
+
+**F2, a roughly measured round part "held its turn": confirmed** (58 degrees off at 0.8 mm). The 0.02
+limit is right for the noise it was measured at, but it cannot do the job alone: the information it reads
+also counts noise. Added beside it: every third picture the joint fit decides, a fit by shape alone starts
+where the part stood at least 3 degrees or 5 mm earlier and has to find its way back. In the simulator a
+shaped part (box, desk pieces) leaves 0.02 to 0.1 of that way in the median and the round vase 0.99 to 1.07
+at 0, 0.5 and 0.8 mm noise; the limit is half. Ten tries are needed, so 30 decided pictures as before
+(the separate 30-picture count is gone). About 3.4 ms per try, 1 ms per picture on average.
+
+**F3, rules without a test: confirmed.** Each now has one that fails with the rule removed (checked one at
+a time): the per-picture gate, the 30 pictures, the still background in the contradiction check, map growth
+from shape pictures, its agreement check, no usual support from shape pictures, the window for going back
+to colour, two pictures before colour leads.
+
+**Also fixed (the review's side note):** the first picture after Resume was still judged by the shape
+history from before the pause.
+
+**The price.** A shaped part that is lost while its print is away now waits until colour recognises it.
+The box at 2 degrees per picture, dark for 60 pictures, lost 155 to 169 of 230 pictures: it is found
+again when a side the colour map knows comes round. Version 3 follows such a box face-on by velocity and
+loses nothing (measured by the review); version 4 drops the face-on pictures, whose surface does not hold them.
+
+**Replayed on the recordings (2026-12-28, original PC, commit `c239da50`).** The ten turntable recordings: 0 lost
+pictures and the figures of the previous section, unchanged. Colour taken away from picture 150 on ("dark / every"),
+lost pictures and p95 / largest distance to the stickers' pose, before this change and now:
+
+| Recording | dark / every | before | now |
+|---|---|---|---|
+| controller (XC, 1087) | 60 / 400 | 0, 1.71 mm | 0, 1.71 / 2.44 mm |
+| controller | 6 / 250 | 0, 1.82 mm | 0, 1.82 / 2.57 mm |
+| controller | 600 at a stretch | 0, 1.99 mm | 0, 1.99 / 2.82 mm |
+| controller, slow (XCs, 1298) | 60 / 400 | 0, 1.75 mm | 0, 1.75 / 2.09 mm |
+| controller, slow | 6 / 250 | 0, 1.08 mm | 0, 1.08 / 1.89 mm |
+| controller, slow | 600 at a stretch | 4, 3.60 mm | **542**, 0.64 / 0.82 mm |
+| jar (C2, 1211) | 60 / 400 | 1056, 0.42 mm | 1061, 0.41 / 0.53 mm |
+| jar | 6 / 250 | 8, 2.54 mm | 20, 2.56 / 2.97 mm |
+| jar (C3, 859) | 60 / 400 | 704, 0.94 mm | 707, 0.86 / 1.12 mm |
+| jar | 6 / 250 | 9, 2.05 mm | 13, 2.05 / 2.57 mm |
+| jar (C60, 892) | 60 / 400 | 737, 0.33 mm | 737, 0.33 / 1.29 mm |
+| jar | 6 / 250 | 3, 0.70 mm | 3, 0.70 / 1.17 mm |
+
+So the controller passes the return test. The slow controller went on by shape through all 600 dark pictures; when
+colour came back it did not agree with the place reached, the pass was lost and no known side recognised it before the
+recording ended. Before, it went on from there up to 3.7 mm off. The jar's losses in the short gaps are a little longer,
+because it now returns only by colour. One object of each kind; no square box was recorded.
+The review's jar with a flat lug is unchanged.

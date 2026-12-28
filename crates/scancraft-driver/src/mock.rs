@@ -279,6 +279,8 @@ struct SceneState {
     smooth_textured_vase: bool,
     /// The vase's centre offset in the turntable frame ([`MockMotion::vase_offset_mm`]).
     vase_offset_mm: [f32; 2],
+    /// [`MockMotion::vase_box_mm`].
+    vase_box_mm: [f32; 2],
     /// Only the object carries a spin cue: no markers on the platter, no canister/block AO
     /// blotches ([`MockMotion::spin_cue_only_on_object`]).
     spin_cue_only_on_object: bool,
@@ -305,6 +307,7 @@ impl Default for SceneState {
             platter_height_mm: 0.0,
             smooth_textured_vase: false,
             vase_offset_mm: [0.0, 0.0],
+            vase_box_mm: [0.0, 0.0],
             spin_cue_only_on_object: false,
             texture_cell_mm: 7.0,
             texture_contrast: 1.0,
@@ -806,7 +809,13 @@ fn trace_scene_at(orig: Vec3, dir: Vec3, scene: &SceneState) -> Option<RayHit> {
         // The vase stands at its offset: trace it in a frame shifted by the offset and put
         // the hit position back into the turntable frame (texture and AO look up the offset
         // axis themselves).
-        intersect_vase(o - vase_offset, d, scene.smooth_textured_vase).map(|h| RayHit { pos: h.pos + vase_offset, ..h }),
+        if scene.vase_box_mm[0] > 0.0 {
+            let [half, height] = scene.vase_box_mm;
+            let centre = vase_offset + Vec3::Z * (0.5 * height);
+            intersect_obb(o, d, centre, Vec3::new(half, half, 0.5 * height), Vec3::X, Vec3::Y, SceneMaterial::Vase)
+        } else {
+            intersect_vase(o - vase_offset, d, scene.smooth_textured_vase).map(|h| RayHit { pos: h.pos + vase_offset, ..h })
+        },
         // The smooth scene has the vase alone: the canister and block would give geometry
         // their absolute angle as they turn.
         if scene.smooth_textured_vase { None } else { intersect_cylinder_finite(o, d, 66.0, 14.0, 21.0, 0.0, 76.0, SceneMaterial::Canister) },
@@ -1160,6 +1169,10 @@ pub struct MockMotion {
     /// The vase's centre offset in the turntable frame, mm (default [0, 0]: centred on the
     /// platter axis). The vase's texture and its AO halo on the platter follow the offset.
     pub vase_offset_mm: [f32; 2],
+    /// An upright square box in the vase's place, `[half side, height]` mm, with the vase's
+    /// colours and texture: its shape holds a picture, but looks the same turned by 90 degrees.
+    /// `[0, 0]` (default): the vase.
+    pub vase_box_mm: [f32; 2],
     /// Only the object carries a spin cue: no marker stickers on the platter and no
     /// canister/block AO blotches on it (default false). With a smooth vase this makes the
     /// object's own texture the only thing that turns visibly.
@@ -1348,6 +1361,7 @@ impl Default for MockMotion {
             sway: None,
             smooth_textured_vase: false,
             vase_offset_mm: [0.0, 0.0],
+            vase_box_mm: [0.0, 0.0],
             spin_cue_only_on_object: false,
             texture_cell_mm: 7.0,
             texture_contrast: 1.0,
@@ -1638,6 +1652,7 @@ impl MockDevice {
             platter_height_mm: motion.platter_height_mm,
             smooth_textured_vase: motion.smooth_textured_vase,
             vase_offset_mm: motion.vase_offset_mm,
+            vase_box_mm: motion.vase_box_mm,
             spin_cue_only_on_object: motion.spin_cue_only_on_object,
             texture_cell_mm: motion.texture_cell_mm,
             texture_contrast: motion.texture_contrast,
