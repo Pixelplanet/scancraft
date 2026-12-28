@@ -733,6 +733,11 @@ pub async fn scan_worker_in(
             return WorkerEndReason::Failed;
         }
     };
+    // Exercise the uncropped joint solver in the simulator capture-version test.
+    #[cfg(test)]
+    if config.colour_geometry_version == Some(2) && colour_geometry.joint {
+        pipeline.force_turntable_no_support(None);
+    }
     let updates = ui.clone();
     pipeline.cancel_auto_when(move || updates.is_closed());
     if let Some(slot) = &markers.slot {

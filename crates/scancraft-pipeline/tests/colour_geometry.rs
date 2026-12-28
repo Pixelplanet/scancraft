@@ -1101,3 +1101,55 @@ fn joint_round_part_bootstraps_print_after_missing_or_sparse_colour() {
     }
     assert!(failures.is_empty(), "{failures:?}");
 }
+
+#[test]
+fn joint_print_after_a_pause() {
+    let _guard = RUN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut failures = Vec::new();
+    for case in ["pause8", "gap8", "gap30"] {
+        let spec = sc3(55);
+        let mut pipeline = pipeline_with(&spec.config, spec.near, spec.far, &only("anchor,edge,joint")).unwrap();
+        pipeline.force_turntable_no_support(None);
+        let mut tracker = Tracker::with_config(TrackerConfig { fusion_voxel_mm: 0.8, ..TrackerConfig::default() });
+        let (mut lost, mut fits, mut tail) = (0, 0, 0);
+        let first = MockDevice::scan_truth(&spec.config, &spec.motion, 1);
+        let mut worst = 0.0f32;
+        for i in 1..=spec.frames {
+            // After the long gap, show the tracker an already seen side
+            // again without rewinding the capture clock.
+            let mut k = if case == "gap30" && i >= 49 { i - 40 } else { i };
+            if case.starts_with("pause") && i >= 26 {
+                if i == 26 {
+                    tracker.note_pause();
+                }
+                k += 8;
+            }
+            let mut frame = MockDevice::scan_frame(&spec.config, &spec.motion, k);
+            if k < i {
+                frame.frame_index = i;
+                frame.timestamp_ms = i * spec.motion.period_ms;
+                frame.color.as_mut().unwrap().timestamp_ms = frame.timestamp_ms;
+            }
+            if case.starts_with("gap") && (16..if case == "gap8" { 24 } else { 46 }).contains(&i) {
+                frame.color = None;
+            }
+            let status = pipeline.process(&frame, &mut tracker).unwrap();
+            fits += usize::from(tracker.last_fit().joint.is_some());
+            if status.state == TrackingState::Lost {
+                lost += 1;
+                if i > 51 {
+                    tail += 1;
+                }
+            } else {
+                let truth = MockDevice::scan_truth(&spec.config, &spec.motion, k);
+                let angle = (first.rotation * status.current_pose.rotation).angle_between(truth.rotation);
+                worst = worst.max(angle.to_degrees());
+            }
+        }
+        eprintln!("{case} lost={lost} tail={tail} fits={fits} worst={worst:.2}");
+        if tail != 0 || fits < 10 || worst > 3.0 || (case == "pause8" && lost > 1) {
+            failures.push(case);
+        }
+    }
+    assert!(failures.is_empty(), "{failures:?}");
+}

@@ -18754,7 +18754,12 @@ pub(crate) mod tests {
         app.colour_geometry_version_override = Some(version);
         // The POP 4 mode table: the simulator's own table has no Color tracking.
         let device = scancraft_driver::MockDevice::new(DeviceTransport::Virtual { name: "simulated_scanner_0".into() })
-            .with_motion(scancraft_driver::mock::MockMotion { period_ms: 66, turntable_step_rad: 0.5f32.to_radians(), ..Default::default() })
+            .with_motion(scancraft_driver::mock::MockMotion {
+                period_ms: 66,
+                turntable_step_rad: 0.5f32.to_radians(),
+                smooth_textured_vase: version == 2,
+                ..Default::default()
+            })
             .with_mode_support(scancraft_driver_revopoint::modes::pop4_modes());
         simulator_device(&mut app, device);
         let config = ScanConfig {
@@ -18773,7 +18778,16 @@ pub(crate) mod tests {
         // The replay maps the selected version back to the same options: the live poses, exactly, twice in
         // one process (no state may leak from the first replay into the second).
         for attempt in 1..=2 {
-            let r = crate::replay::replay_pass(&folder, id, crate::replay::ReplayFrames::Logged).unwrap();
+            let diag = dir.join(format!("fit-{attempt}.csv"));
+            let tuning = crate::replay::ReplayTuning {
+                colour_diag: Some(&diag),
+                force_no_support: version == 2,
+                ..Default::default()
+            };
+            let r = crate::replay::replay_pass_tuned(&folder, id, crate::replay::ReplayFrames::Logged, &tuning).unwrap();
+            let rows = std::fs::read_to_string(diag).unwrap();
+            let ran_joint = rows.lines().skip(1).any(|line| line.split(',').nth(18).is_some_and(|s| s.starts_with("joint")));
+            assert_eq!(ran_joint, version == 2, "replay must accept a joint fit only for version 2");
             let c = r.comparison.expect("a comparison against the recorded poses");
             assert!(
                 c.max_translation_mm < 0.0001 && c.max_rotation_deg < 0.0001 && c.state_differs == 0,
