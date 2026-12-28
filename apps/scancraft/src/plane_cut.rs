@@ -636,6 +636,15 @@ impl ScanCraftApp {
             },
         };
         let tone = if kept.is_none() && state.source == PlaneSource::Grid { Tone::Warning } else { Tone::Normal };
+        // The job sampled the clouds when it started. If a shown pass's points changed while it
+        // ran (a check result applied mid-job), its sample is old: keep the state stale so the
+        // per-frame follow looks for the table again on the current points.
+        let shown_now = self.plane_targets();
+        let total_now: usize = shown_now.iter().filter_map(|t| self.target_cloud_arc(*t)).map(|c| c.len()).sum();
+        if state.shown == shown_now && total_now != state.total {
+            state.points_stale = true;
+            self.plane_cut_started = None;
+        }
         self.plane_cut = Some(state);
         self.refresh_plane_count();
         self.say(tone, message);
