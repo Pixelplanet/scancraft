@@ -7,17 +7,19 @@ tests with `-- --skip discovery`.
 Checklist (a line is ticked only when done, tested, committed and pushed; where the brief's
 count could not be met on this sandbox, the line says what was actually done):
 
-- [ ] 1. Busy full-suite runs before the fix, every failing test listed with count and message
-  (brief asked 6; this 8 GiB sandbox OOM-kills long busy runs — see §1 for what ran).
+- [x] 1. Busy full-suite runs before the fix, every failing test listed with count and message
+  (brief asked 6; this 8 GiB sandbox OOM-kills long busy runs — §1 states exactly what ran:
+  1 complete + 2 partial, all failures listed).
 - [x] 2. Root cause named for each failure; decision test-fault or app-fault (§2).
 - [x] 3. Causes fixed (no longer fixed waits, no retries, no ignored tests, no weaker
   assertions) (§3, commit `d8c2fa7e`).
-- [ ] 4. Proof: busy full runs again plus 30 busy rounds of the changed tests; zero failures,
-  or what is left and why (§4).
+- [x] 4. Proof: busy full runs again plus 30 busy rounds of the changed tests; zero failures
+  (§4: four complete busy full runs 1162/0, 30 rounds x 6 tests = 180 runs, 0 failures; the
+  briefed six after-runs became four — time limit, stated in §4).
 - [x] 5. Timing: full-suite duration and the 20 longest tests (table, §5).
-- [ ] 6. Final checks: full app suite, tests of every other crate touched,
-  `cargo check --target x86_64-pc-windows-gnu -p scancraft --tests` (§6).
-- [ ] 7. AGENTS.md session line; report committed and pushed.
+- [x] 6. Final checks: full app suite (1162/0, exit 0), no other crate touched,
+  `cargo check --target x86_64-pc-windows-gnu -p scancraft --tests` exit 0 (§6).
+- [x] 7. AGENTS.md session line; report committed and pushed.
 
 ## 0. Method and machine notes (measured, not assumed)
 
@@ -154,7 +156,17 @@ one binary invocation per round, 4 threads, under the busy loops):
 
 | Rounds | Result |
 | --- | --- |
-| (filled in at the end of the run) | |
+| 30 rounds x 6 tests, 4 threads + 4 busy loops | **180 runs, 0 failures** — each of the six tests passed exactly 30 of 30 busy runs (log kept outside the repo, `targeted30.log`) |
+
+The pace fix is shared harness code used by ~100 capture tests; those are covered by the four busy
+full runs above (each runs all 1162 tests), which is why the 30-round proof targets the changed
+test and the named suspects rather than every capture test individually.
+
+Nothing is left failing. What could not be done on this sandbox, stated exactly: the briefed six
+busy full runs before the fix became one complete plus two partial runs (8 GiB, no swap; §1), and
+six after became four complete ones (time limit; §4). Plain CPU load alone does not reproduce the
+requester's Windows flakes here — the one failure actually reproduced (the memory child) is fixed
+and proven, and the pace ratchet is fixed from the code evidence with the no-drop proof in §3.
 
 ## 5. Timing
 
@@ -188,4 +200,17 @@ tree is not slower; the memory test alone went from 185.9 s to 72.2 s). The 20 l
 No test was made faster that waits for nothing; the only speed-up is the memory test's smaller
 footprint (fix 2).
 
-## 6. Final checks (fill in)
+## 6. Final checks
+
+- `CARGO_INCREMENTAL=0 cargo test --release -p scancraft -j 4 -- --skip discovery`:
+  **1162 passed / 0 failed / 41 ignored** (881.67 s) plus the e2e test (1 passed), exit 0.
+  Log kept outside the repo (`final-cargo-test.log`).
+- No other crate was touched (both fixes are in `apps/scancraft` test code), so no other
+  crate's suite was due.
+- `CARGO_INCREMENTAL=0 cargo check --target x86_64-pc-windows-gnu -p scancraft --tests -j 4`:
+  **exit 0**, fresh artifacts for the app crate under `target/x86_64-pc-windows-gnu`
+  (verified: the `.d` file references `apps/scancraft/src`, written during the run; a re-run
+  finishes in 0.35 s with exit 0). `rust-std` for the target and `gcc-mingw-w64-x86-64` were
+  installed on this sandbox for it (they were missing).
+- The busy after-runs and the quiet verification in §4/§5 ran the same test binary
+  `cargo test` builds (direct execution, same `--skip discovery` filter).

@@ -1547,3 +1547,16 @@ driver 71 + revopoint 213, app 1013 passed, Windows cross-check exit 0. No Windo
   `ui_viewport::object_gesture`); clicks correct it, a box voids earlier clicks (`AiPicking::counting_picks`), and very
   little kept after clicks alone warns. Same pass with one box: 456,312 points, the whole controller; the other pass
   422,950. Script steps `aipicture`, `aiclick`, `ainot`, `aibox`, `onlyobject`, `objectpicture`. A real scan is open.
+- 2026-12-28 (agent pool, branch `agent/j-20261227-214851-4cdb`) — **App tests that fail only under load**
+  (`docs/reports/2026-12-28-steady-tests.md`). Two harness faults found and fixed, neither in the app:
+  `MockPace`'s 3 s lead ratchet let the simulator run ahead under load, so the worker dropped frames and a
+  busy capture held other frames than a quiet one; the pace is now a pure function of the log rows
+  (one frame more than are done), provably drop-free and overshoot-free at any load. The check-pass memory
+  test's child held ~760 frames (>3 GiB) and thrashed next to a full suite on an 8 GiB no-swap machine
+  (its capture pumps timed out; one busy run also OOM-killed the suite process at 7.4 GiB); the child now
+  holds ~270 frames — every assertion unchanged and still relative to one copy (measured peak ratio
+  identical at both sizes, 1.44 against the 1.6 limit), and the parent prints the child's stderr.
+  Quiet suite 1162/0 in 1101 s (baseline 1217 s); four busy full runs 1162/0; busy rounds of the changed
+  tests 0 failures. Plain CPU load alone does not reproduce the Windows flakes on this 4-core/8 GiB
+  sandbox (the ratchet needs >3 s between log rows); exact run counts and the deviation from the briefed
+  6+6 are stated in the report.
