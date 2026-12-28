@@ -807,7 +807,11 @@ pub fn properties(app: &mut ScanCraftApp, ctx: &egui::Context, bounds: Rect) -> 
             let footer_h = if tool.is_some() || decision { t.form_footer_height } else { 0.0 };
             // A short card shrinks to its content (footer and all); a body taller than the room
             // left scrolls, which keeps the footer and the card's edge in the window.
-            egui::ScrollArea::vertical().auto_shrink([false, true]).max_height((max_h - t.form_header_height - footer_h - 2.0).max(40.0)).show(ui, |ui| {
+            let mut area = egui::ScrollArea::vertical().id_salt("properties_card_scroll").auto_shrink([false, true]).max_height((max_h - t.form_header_height - footer_h - 2.0).max(40.0));
+            if let Some(y) = app.card_scroll.take() {
+                area = area.vertical_scroll_offset(y);
+            }
+            area.show(ui, |ui| {
                 egui::Frame::NONE.inner_margin(Margin { left: 12, right: 12, top: 8, bottom: 10 }).show(ui, |ui| {
                     kit::scope(ui, |ui| match tool {
                         Some(tool) => tool_body(app, ui, tool),

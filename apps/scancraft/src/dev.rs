@@ -64,7 +64,9 @@
 //!   saves), `markermap:use:<n|none>` (the map to track against: n-th in the list, from 1),
 //!   `markermap:import:<mkf file>` (Import Revo Markers), `markermap:delete` (asks to delete the
 //!   chosen map), `markermap:reload` (reads the library folder again);
-//!   Layout cards: `inspector[:off]` (the selected pass's inspector), `aimask[:off]` (the Scan
+//!   Layout cards: `inspector[:off]` (the selected pass's inspector), `cardscroll:<px>` (scrolls
+//!   the properties card's body on the next frame, for screenshots of a card taller than the
+//!   window), `aimask[:off]` (the Scan
 //!   stage's AI Object card), `onlyobject[:off]` (Capture Only the Object / Everything),
 //!   `objectpicture[:off]` (the large picture to click it in), `aipicture:<n>` / `aiclick:<x>,<y>` /
 //!   `ainot:<x>,<y>` / `aibox:<x0>,<y0>,<x1>,<y1>` (Clean's AI Object: the picture shown, a click or box as fractions of its size;
@@ -769,6 +771,7 @@ impl Script {
             }
             "closesetup" => app.close_setup(),
             "setupscroll" => app.setup_scroll = arg.parse().ok(),
+            "cardscroll" => app.card_scroll = arg.parse().ok(),
             "setuptile" | "setupfix" => {
                 let (field, name) = arg.split_once(':').unwrap_or((arg, ""));
                 if let Err(e) = setup_tile(app, cmd == "setupfix", field, name) {

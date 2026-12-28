@@ -1084,6 +1084,8 @@ pub struct ScanCraftApp {
     pub setup_adjusted_fields: [bool; 3],
     /// Scripted runs: scroll the dialog's body to this offset (points) on the next frame.
     pub setup_scroll: Option<f32>,
+    /// Scripted runs: scroll the properties card's body to this offset (points) on the next frame.
+    pub card_scroll: Option<f32>,
     /// The setup the user has seen (opened the dialog, captured a pass, opened a project with
     /// passes): until then the first capture of a session shows it (R15a).
     pub setup_seen: bool,
@@ -1460,6 +1462,7 @@ impl ScanCraftApp {
             setup_details_open: false,
             setup_adjusted_fields: [false; 3],
             setup_scroll: None,
+            card_scroll: None,
             setup_seen: false,
             last_capture: None,
             hidden_for_capture: None,
