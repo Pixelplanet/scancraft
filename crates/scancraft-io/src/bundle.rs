@@ -174,7 +174,7 @@ impl BundleContents {
     }
 }
 
-fn pass_id(dir: &str) -> Option<u32> {
+pub(crate) fn pass_id(dir: &str) -> Option<u32> {
     dir.strip_prefix("pass-")?.parse().ok()
 }
 
@@ -579,8 +579,46 @@ impl Bundle {
             let mtime_ns = fsutil::mtime_ns(&fs::metadata(&target)?);
             states.push(EntryState { path: entry.name.clone(), size: copied.size, mtime_ns, crc32: copied.crc32, sha256: copied.sha256 });
         }
+        // A bundle that an older version saved without the results carries a project file that
+        // still names them: the records dangle, every open warns about files that will never be in
+        // the bundle and every save carries the names again. The same happens when the old version
+        // saved the bundle again with the results on: the manifest then says `results`, but its
+        // entry list still names no output file (they were not in the folder), so the records
+        // dangle all the same. Drop the output records whose files are neither in the bundle nor
+        // named in the manifest's entry list — a file the manifest names but the bundle does not
+        // hold is damage and keeps its record: a real loss must still warn. A bundle without a
+        // manifest keeps every record (its intent is unknown).
+        if let Some(manifest) = &self.manifest {
+            let extracted: HashSet<String> = states.iter().map(|s| s.path.clone()).collect();
+            let listed: HashSet<&str> = manifest.entries.iter().map(|e| e.path.as_str()).collect();
+            let project_entry = self.project_entry().name.clone();
+            drop_dangling_outputs(dir, &project_entry, &extracted, &listed, &mut states)?;
+        }
         Ok(states)
     }
+}
+
+/// Drops the output records of the extracted project file whose files are neither in the bundle
+/// nor named in the manifest's entry list, and records the rewritten file's own state in `states`
+/// (as [`Source::Stripped`] does on a save, so a clean open shows no unsaved change). Unreadable
+/// project file: left as it is (the callers check it before extracting).
+fn drop_dangling_outputs(dir: &Path, project_entry: &str, extracted: &HashSet<String>, listed: &HashSet<&str>, states: &mut Vec<EntryState>) -> Result<(), IoError> {
+    let path = dir.join(project_entry);
+    let Ok(mut parsed) = project::read_project_file(&path) else { return Ok(()) };
+    let raw_paths = raw_recording_paths(&parsed);
+    let before = parsed.outputs.len();
+    parsed.outputs.retain(|o| !(classify(&o.file, &raw_paths) == Some(Item::Results) && !extracted.contains(&o.file) && !listed.contains(o.file.as_str())));
+    if parsed.outputs.len() == before {
+        return Ok(());
+    }
+    let json = serde_json::to_string_pretty(&parsed).map_err(|e| IoError::Parse(e.to_string()))?;
+    fsutil::atomic_write(&path, json.as_bytes())?;
+    let copied = copy_hashing(&mut BufReader::new(File::open(&path)?), &mut io::sink(), u64::MAX).map_err(|e| IoError::Io(e.unwrap_or_else(|e| e)))?;
+    let mtime_ns = fsutil::mtime_ns(&fs::metadata(&path)?);
+    if let Some(s) = states.iter_mut().find(|s| s.path == project_entry) {
+        *s = EntryState { path: project_entry.to_string(), size: copied.size, mtime_ns, crc32: copied.crc32, sha256: copied.sha256 };
+    }
+    Ok(())
 }
 
 /// Writes a bundle of the project at `project` (a project folder, its `.scancraft` file, or an
@@ -588,21 +626,31 @@ impl Bundle {
 /// ScanCraft has `dest` open.
 pub fn write_bundle(project: &Path, dest: &Path, contents: &BundleContents) -> Result<BundleReport, IoError> {
     let location = project::locate(project)?;
-    write(&location.root, &location.file, location.legacy, None, &[], dest, contents).map(|(report, _)| report)
+    write(&location.root, &location.file, location.legacy, None, &[], &[], dest, contents).map(|(report, _)| report)
 }
 
 /// Saves a working folder (`work_dir`, a form-A project extracted from `source`) into the bundle
 /// `dest` (`source` itself for *Save*, another path for *Save as Bundle…*). Unchanged files are
 /// copied raw from `source` (see the module docs); `recorded` is the folder's state from the
-/// extraction or the previous save. Returns the report and the folder's new state.
-pub fn save_back(work_dir: &Path, source: &Path, recorded: &[EntryState], dest: &Path, contents: &BundleContents) -> Result<(BundleReport, Vec<EntryState>), IoError> {
+/// extraction or the previous save. Returns the report and the folder's new state, which also
+/// records the files of the passes deleted from the project (they go into no bundle but stay in
+/// the folder): one written there after this save must still count as an unsaved change.
+/// `skip_fresh` names files that were already unsaved changes when the folder was opened: they get
+/// no freshly recorded state (see [`state_of_left_out_file`]).
+pub fn save_back(work_dir: &Path, source: &Path, recorded: &[EntryState], skip_fresh: &[String], dest: &Path, contents: &BundleContents) -> Result<(BundleReport, Vec<EntryState>), IoError> {
     let location = project::locate(work_dir)?;
-    write(&location.root, &location.file, location.legacy, Some(source), recorded, dest, contents)
+    write(&location.root, &location.file, location.legacy, Some(source), recorded, skip_fresh, dest, contents)
 }
 
 enum Source {
     File { path: PathBuf, size: u64, mtime_ns: u64 },
     Bytes(Vec<u8>),
+    /// The project file with the entries of files the bundle leaves out removed: the stripped
+    /// bytes go into the bundle, but the state recorded for the working folder is the file's own
+    /// (the folder keeps its full project file), so the project file shows no unsaved change after
+    /// a clean save. Files the contents left out get no state and still read as changes: the
+    /// folder may be their only copy.
+    Stripped { file: PathBuf, size: u64, mtime_ns: u64, bytes: Vec<u8> },
     /// An entry of the source bundle, with the state it matches.
     Raw { entry: BundleEntry, state: EntryState },
 }
@@ -617,6 +665,7 @@ impl Planned {
         match &self.source {
             Source::File { size, .. } => *size,
             Source::Bytes(b) => b.len() as u64,
+            Source::Stripped { bytes, .. } => bytes.len() as u64,
             Source::Raw { entry, .. } => entry.compressed_size,
         }
     }
@@ -684,6 +733,7 @@ fn write(
     legacy: bool,
     source: Option<&Path>,
     recorded: &[EntryState],
+    skip_fresh: &[String],
     dest: &Path,
     contents: &BundleContents,
 ) -> Result<(BundleReport, Vec<EntryState>), IoError> {
@@ -734,7 +784,29 @@ fn write(
     let mut report = BundleReport { path: dest.to_path_buf(), ..Default::default() };
     let mut left_out: BTreeMap<Item, LeftOut> = BTreeMap::new();
     let project_walked = files.iter().find(|f| f.rel == file_name).ok_or_else(|| IoError::Parse(format!("{} is not in {}", file_name, root.display())))?;
-    let mut plan = vec![plan_file(project_walked, &project_entry)?];
+    // A bundle that leaves the results out must not name them either: the project file it carries
+    // lists only what is inside, so opening it warns about nothing that was left out on purpose
+    // and saving it again carries no entries for them. The folder's own project file is not
+    // touched; with the results included every entry stays (a really missing file still warns).
+    let project_plan = if !contents.results && parsed.outputs.iter().any(|o| classify(&o.file, &raw_paths) == Some(Item::Results)) {
+        let mut stripped = parsed.clone();
+        stripped.outputs.retain(|o| classify(&o.file, &raw_paths) != Some(Item::Results));
+        let bytes = serde_json::to_vec_pretty(&stripped).map_err(|e| IoError::Parse(e.to_string()))?;
+        Planned {
+            name: project_entry.clone(),
+            source: Source::Stripped { file: project_walked.path.clone(), size: project_walked.size, mtime_ns: project_walked.mtime_ns, bytes },
+        }
+    } else {
+        plan_file(project_walked, &project_entry)?
+    };
+    let mut plan = vec![project_plan];
+    // The files of a deleted pass go into no bundle, so the plan gives them no entry; their state
+    // is recorded all the same: one written there after this save (a continued pass's recording)
+    // must still count as an unsaved change at the next start ([`crate::workdir::changed_files`]).
+    // One already listed as a change when the folder was opened gets no fresh state: it goes into
+    // no bundle, so recording it would mark it as saved.
+    let skip: HashSet<&str> = skip_fresh.iter().map(|s| s.as_str()).collect();
+    let mut kept = Vec::new();
     for f in &files {
         if f.rel == file_name || (!f.rel.contains('/') && project::has_extension(Path::new(&f.rel), PROJECT_EXTENSION)) {
             continue;
@@ -744,6 +816,9 @@ fn write(
         if let Some(id) = f.rel.split_once('/').and_then(|(first, _)| pass_id(first)).filter(|id| deleted.contains(id)) {
             if !report.deleted_passes.contains(&id) {
                 report.deleted_passes.push(id);
+            }
+            if let Some(state) = state_of_left_out_file(f, recorded.get(f.rel.as_str()).copied(), skip.contains(f.rel.as_str())) {
+                kept.push(state);
             }
             continue;
         }
@@ -793,6 +868,15 @@ fn write(
                     manifest_entries.push(ManifestEntry { path: p.name.clone(), size: bytes.len() as u64, sha256: Some(hex(&Sha256::digest(bytes))) });
                     report.written += 1;
                 }
+                Source::Stripped { file, size, mtime_ns, bytes } => {
+                    zw.start_file(p.name.clone(), zip_options(bytes.len() as u64, *mtime_ns)).map_err(z)?;
+                    zw.write_all(bytes)?;
+                    manifest_entries.push(ManifestEntry { path: p.name.clone(), size: bytes.len() as u64, sha256: Some(hex(&Sha256::digest(bytes))) });
+                    // The state of the working folder's own file, not of the stripped bytes.
+                    let copied = copy_hashing(&mut File::open(file)?, &mut io::sink(), u64::MAX).map_err(|e| IoError::Io(e.unwrap_or_else(|e| e)))?;
+                    states.push(EntryState { path: p.name.clone(), size: *size, mtime_ns: *mtime_ns, crc32: copied.crc32, sha256: copied.sha256 });
+                    report.written += 1;
+                }
                 Source::Raw { entry, state } => {
                     let bundle = old.as_mut().expect("raw entries come from the source bundle");
                     let raw = bundle.archive.by_index_raw(entry.index).map_err(|e| zip_error(&bundle.path, e))?;
@@ -833,7 +917,30 @@ fn write(
     if legacy {
         states.retain(|s| s.path != project_entry);
     }
+    states.extend(kept);
     Ok((report, states))
+}
+
+/// The state of a file the bundle leaves out because its pass was deleted: the recorded one when
+/// the file is unchanged since it was taken (nothing is hashed then). `None` when the file gets no
+/// state: one already listed as an unsaved change when the folder was opened (`skip_fresh` — it
+/// goes into no bundle, so recording its state here would mark it as saved and the next start
+/// would remove it unasked), and one that cannot be read. Both read as changed at the next start,
+/// which is the safe direction: kept and asked about, never removed unasked.
+fn state_of_left_out_file(f: &fsutil::WalkedFile, recorded: Option<&EntryState>, skip_fresh: bool) -> Option<EntryState> {
+    if let Some(rec) = recorded {
+        if rec.size == f.size {
+            let same = (rec.mtime_ns == f.mtime_ns && f.mtime_ns != 0) || hash_file(&f.path).ok()? == rec.sha256;
+            if same {
+                return Some(EntryState { mtime_ns: f.mtime_ns, ..rec.clone() });
+            }
+        }
+    }
+    if skip_fresh {
+        return None;
+    }
+    let copied = copy_hashing(&mut BufReader::new(File::open(&f.path).ok()?), &mut io::sink(), u64::MAX).ok()?;
+    Some(EntryState { path: f.rel.clone(), size: copied.size, mtime_ns: f.mtime_ns, crc32: copied.crc32, sha256: copied.sha256 })
 }
 
 #[cfg(test)]
@@ -1107,7 +1214,7 @@ pub(crate) mod tests {
         let before = names(&Bundle::open(&bundle_path).unwrap());
 
         // Nothing changed: everything is copied raw, and the bundle's entries stay the same.
-        let (report, states) = save_back(&work, &bundle_path, &recorded, &bundle_path, &BundleContents::default()).unwrap();
+        let (report, states) = save_back(&work, &bundle_path, &recorded, &[], &bundle_path, &BundleContents::default()).unwrap();
         assert_eq!((report.written, report.copied_raw), (0, before.len()), "{report:?}");
         assert_eq!(states, recorded);
 
@@ -1117,7 +1224,7 @@ pub(crate) mod tests {
         fs::write(work.join(project::surface_path(1)), [9u8; 3000]).unwrap();
         fs::remove_file(work.join("outputs/merged.ply")).unwrap();
         fs::write(work.join("pass-1/notes.txt"), b"new").unwrap();
-        let (report, states) = save_back(&work, &bundle_path, &states, &bundle_path, &BundleContents::default()).unwrap();
+        let (report, states) = save_back(&work, &bundle_path, &states, &[], &bundle_path, &BundleContents::default()).unwrap();
         assert_eq!((report.written, report.copied_raw), (2, before.len() - 2), "{report:?}");
         let mut bundle = Bundle::open(&bundle_path).unwrap();
         let after = names(&bundle);
@@ -1136,7 +1243,7 @@ pub(crate) mod tests {
         sample_project(&other);
         fs::write(other.join("outputs/mesh.ply"), [4u8; 900]).unwrap();
         write_bundle(&other, &bundle_path, &BundleContents::default()).unwrap();
-        let (_, _) = save_back(&work, &bundle_path, &states, &bundle_path, &BundleContents::default()).unwrap();
+        let (_, _) = save_back(&work, &bundle_path, &states, &[], &bundle_path, &BundleContents::default()).unwrap();
         let mut bundle = Bundle::open(&bundle_path).unwrap();
         let fresh = dir.join("fresh");
         bundle.extract_to(&fresh).unwrap();
@@ -1181,7 +1288,7 @@ pub(crate) mod tests {
         assert_eq!(fs::read(work.join("pass-2/raw.bin")).unwrap(), vec![1u8; 4000]);
         drop(bundle);
         // Save copies them raw (small now, so with plain headers) and the result reads the same.
-        let (report, _) = save_back(&work, &bundle_path, &recorded, &bundle_path, &BundleContents::everything()).unwrap();
+        let (report, _) = save_back(&work, &bundle_path, &recorded, &[], &bundle_path, &BundleContents::everything()).unwrap();
         assert_eq!(report.written, 0, "{report:?}");
         let mut again = Bundle::open(&bundle_path).unwrap();
         assert!(again.verify().unwrap().is_ok());
@@ -1440,6 +1547,53 @@ pub(crate) mod tests {
             });
             assert!(outcome.is_ok(), "panic with byte {at} damaged");
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Review finding: a bundle saved without the results carried the project file verbatim, so
+    /// its `outputs` entries named files the bundle had left out on purpose — opening it warned
+    /// about them as unreadable and every later save carried the phantom entries. Now the bundled
+    /// project file lists only what is inside; the folder's own project file is untouched, and a
+    /// bundle saved WITH the results keeps its entries (a really missing file still warns).
+    #[test]
+    fn a_bundle_without_results_carries_no_entries_for_them() {
+        let dir = temp("no-results");
+        let project_dir = sample_project(&dir.join("Bracket"));
+        // Name the results in the project file (sample_project leaves the list empty).
+        let located = project::locate(&project_dir).unwrap();
+        let mut parsed = project::read_project_file(&located.file).unwrap();
+        parsed.outputs = vec![
+            project::OutputRecord { kind: "merged".into(), file: "outputs/merged.ply".into(), points: 10, passes: vec![1] },
+            project::OutputRecord { kind: "mesh".into(), file: "outputs/mesh.ply".into(), points: 5, passes: vec![1] },
+        ];
+        fs::write(&located.file, serde_json::to_vec_pretty(&parsed).unwrap()).unwrap();
+
+        // Without the results: the bundled project file names none, the folder's own file keeps them.
+        let bundle_path = dir.join("Bracket.scancraftz");
+        let contents = BundleContents { results: false, ..BundleContents::default() };
+        write_bundle(&project_dir, &bundle_path, &contents).unwrap();
+        let carried = Bundle::open(&bundle_path).unwrap().read_project().unwrap();
+        assert!(carried.outputs.is_empty(), "the bundle names no results it does not hold: {:?}", carried.outputs);
+        let on_disk = project::read_project_file(&project::locate(&project_dir).unwrap().file).unwrap();
+        assert_eq!(on_disk.outputs.len(), 2, "the folder keeps its own entries");
+
+        // With the results: the entries stay (a really missing file still warns on open).
+        let full_path = dir.join("Full.scancraftz");
+        write_bundle(&project_dir, &full_path, &BundleContents::default()).unwrap();
+        let carried_full = Bundle::open(&full_path).unwrap().read_project().unwrap();
+        assert_eq!(carried_full.outputs.len(), 2, "a bundle with the results keeps its entries");
+
+        // A save back that leaves the results out strips the entries in the bundle but records the
+        // working folder's own project file state, so the project file shows no unsaved change.
+        let root = dir.join("root");
+        let mut work = crate::workdir::WorkFolder::open(&full_path, &root).unwrap();
+        work.save(&contents).unwrap();
+        let changed = work.changed_files().unwrap();
+        assert!(!changed.iter().any(|c| c.ends_with(".scancraft")), "the project file is not an unsaved change: {changed:?}");
+        let carried2 = Bundle::open(&full_path).unwrap().read_project().unwrap();
+        assert!(carried2.outputs.is_empty(), "the saved bundle names no results: {:?}", carried2.outputs);
+        let own = project::read_project_file(&work.project_file().unwrap()).unwrap();
+        assert_eq!(own.outputs.len(), 2, "the working folder keeps its own project file");
         let _ = fs::remove_dir_all(&dir);
     }
 }

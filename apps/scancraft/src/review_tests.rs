@@ -576,3 +576,58 @@ fn save_all_carries_on_after_the_conflict_question() {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+// ---------------------------------------------------------------- review 2026-12-28, finding 4: a bundle without results
+
+/// Review finding: a bundle saved with the results left out carried the project file verbatim, so
+/// opening it warned about the left-out files as unreadable and every later save carried phantom
+/// entries for them. Now opening it warns about nothing that was left out on purpose, and saving
+/// it again carries no entries for them.
+#[test]
+fn a_bundle_saved_without_results_opens_without_warnings_and_saves_without_phantom_entries() {
+    let dir = temp_dir("review-bundle-no-results");
+    let bundle = dir.join("Part.scancraftz");
+    let copy_dir = dir.join("PartFolder");
+    let mut app = recording_app_motion(&dir, scancraft_driver::mock::MockMotion::default());
+    let pts: Vec<scancraft_core::Point3D> = (0..100)
+        .map(|i| scancraft_core::Point3D::new([(i % 10) as f32, (i / 10) as f32, 0.0]).with_normal([0.0, 0.0, 1.0]))
+        .collect();
+    add_fixed_pass(&mut app, 1, pts.clone(), Transform::default());
+    let g = app.generation();
+    app.merged = Some(crate::model::MergedLayer::new(
+        scancraft_core::PointCloud::from_points(pts.clone()),
+        g,
+        vec![1],
+        "1 pass".into(),
+    ));
+    let mesh = scancraft_core::Mesh::from_geometry(pts, vec![scancraft_core::Triangle { indices: [0, 1, 10] }]);
+    let analysis = scancraft_mesh::Mesher::analyze(&mesh);
+    app.mesh = Some(crate::model::MeshLayer::new(mesh, analysis, g));
+
+    app.prefs.bundle_contents = scancraft_io::bundle::BundleContents { results: false, ..Default::default() };
+    app.save_project(bundle.clone());
+    finish_job(&mut app);
+    assert!(bundle.is_file(), "{}", app.status);
+    app.shutdown();
+    drop(app);
+
+    // Opening the bundle warns about nothing that was left out on purpose.
+    let mut app = recording_app_motion(&dir, scancraft_driver::mock::MockMotion::default());
+    app.open_project(bundle.clone());
+    finish_job(&mut app);
+    assert!(
+        app.project.unread.outputs.is_empty(),
+        "no phantom unread outputs: {:?}",
+        app.project.unread.outputs
+    );
+    assert!(!app.status.contains("Could not read"), "{}", app.status);
+
+    // Saving it again (as a folder) carries no entries for them and copies nothing missing.
+    app.save_project(copy_dir.clone());
+    finish_job(&mut app);
+    assert!(!app.status.contains("not copied from"), "{}", app.status);
+    let saved_file = scancraft_io::project::read_project_file(&scancraft_io::project::locate(&copy_dir).unwrap().file).unwrap();
+    assert!(saved_file.outputs.is_empty(), "no entries carried: {:?}", saved_file.outputs);
+    app.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}

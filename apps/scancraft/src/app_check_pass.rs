@@ -106,6 +106,11 @@ impl ScanCraftApp {
         if p.is_fixed() {
             return Some("An imported scan has no stored frames to check".into());
         }
+        // The check makes the pass's frames anew: a part that could not be read would be missing
+        // in the run, or be put back over the new result by a save (as with Track Again).
+        if let Some(why) = p.check_pass_unread() {
+            return Some(why);
+        }
         // The check compares the frames' shapes against each other; a pass placed by markers is
         // placed by the markers, not by their shape, so the check cannot judge it (its frames
         // can all be keyframes and still say nothing about the markers' places).
@@ -488,6 +493,17 @@ impl ScanCraftApp {
         if let Some(why) = self.use_check_blocked() {
             self.say(Tone::Warning, why);
             return;
+        }
+        // The pass may have changed since the run: a part that could not be read (an Undo to such
+        // a state brings it back) would be missing in the result, or be put back over it by a
+        // save. (Frames changed since the run are already dropped every frame by
+        // `sync_check_pass`.)
+        if let Some(id) = self.check_pass.as_ref().map(|c| c.pass) {
+            if let Some(why) = self.passes.iter().find(|p| p.id == id).and_then(|p| p.check_pass_unread()) {
+                self.check_pass = None;
+                self.say(Tone::Warning, format!("Check Pass: {why}"));
+                return;
+            }
         }
         let Some((id, prop)) = self.take_check_proposal() else {
             return;

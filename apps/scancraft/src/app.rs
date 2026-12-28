@@ -2840,19 +2840,37 @@ impl ScanCraftApp {
         [self.project.store.data_dir(), self.project.staging.clone()].into_iter().flatten().any(|d| std::fs::read_dir(d.join(&name)).is_ok_and(|mut e| e.next().is_some()))
     }
 
-    /// Whether this bundle tab's working folder holds raw recordings its bundle does not.
+    /// Whether this bundle tab's working folder holds raw recordings its bundle does not. A
+    /// deleted pass's recordings are in no bundle whatever the contents say, but only one written
+    /// after the last save counts as unsaved: the leftovers of the deletion itself are not (they
+    /// stay for Undo and go with the folder when the tab closes).
     pub(crate) fn bundle_lacks_recordings(&self) -> bool {
         let crate::storage::Store::Bundle { work, dir } = &self.project.store else { return false };
         let deleted: Vec<String> = self.deleted_passes().into_iter().map(scancraft_io::project::pass_dir).collect();
         let of_deleted = |f: &std::path::Path| f.parent().and_then(|p| p.file_name()).is_some_and(|n| deleted.iter().any(|d| n == d.as_str()));
-        let raw = match try_raw_files_in(dir) {
-            Ok(files) => files.iter().any(|f| !of_deleted(&f.0)),
+        let Ok(work) = work.lock() else { return true };
+        // Files changed since the folder was opened or last saved. On an error the safe direction:
+        // a deleted pass's recording counts as changed (kept and asked about, never removed unasked).
+        let changed = work.changed_files().ok().map(|c| c.into_iter().collect::<std::collections::HashSet<String>>());
+        let held_raw = work.held_contents().includes(scancraft_io::bundle::Item::RawRecordings);
+        drop(work);
+        match try_raw_files_in(dir) {
+            Ok(files) => files.iter().any(|f| {
+                if of_deleted(&f.0) {
+                    let rel = f.0.strip_prefix(dir).ok().map(|p| p.to_string_lossy().replace('\\', "/"));
+                    match &changed {
+                        Some(c) => rel.is_some_and(|r| c.contains(r.as_str())),
+                        None => true,
+                    }
+                } else {
+                    !held_raw
+                }
+            }),
             Err(e) => {
                 log::warn!("could not list the working folder's raw recordings in {}; treating them as present: {e}", dir.display());
                 true
             }
-        };
-        raw && work.lock().map(|w| !w.held_contents().includes(scancraft_io::bundle::Item::RawRecordings)).unwrap_or(true)
+        }
     }
 
     /// "raw scan recordings (1.2 GB in <folder>)" when this tab's staging folder holds some (they
@@ -2872,16 +2890,42 @@ impl ScanCraftApp {
 
     /// Pass folders in the project folder with a recording or capture record of a pass the
     /// project does not have (scanned, never saved). One the project has but could not read is not
-    /// among them.
+    /// among them. A deleted pass's folder is among them too when it holds a recording written
+    /// after the last save: a bundle's working folder is removed when the tab closes and the
+    /// recording is in no bundle, so Recover must be offered to make the pass again.
     pub fn unsaved_pass_folders(&self) -> Vec<u32> {
         let Some(dir) = self.project.store.data_dir() else { return Vec::new() };
+        // A bundle working folder's files changed since it was opened or last saved. None for a
+        // project folder (its files are never removed when a tab closes) or when they cannot be
+        // listed.
+        let changed = match &self.project.store {
+            crate::storage::Store::Bundle { work, .. } => work.lock().ok().and_then(|w| w.changed_files().ok()).map(|c| c.into_iter().collect::<std::collections::HashSet<String>>()),
+            _ => None,
+        };
         let mut ids: Vec<u32> = std::fs::read_dir(&dir)
             .into_iter()
             .flatten()
             .flatten()
             .filter_map(|e| e.file_name().to_str().and_then(|n| n.strip_prefix("pass-")).and_then(|n| n.parse::<u32>().ok()).map(|id| (id, e.path())))
-            .filter(|(id, _)| !self.passes.iter().any(|p| p.id == *id) && !self.project.seen_passes.contains(id) && !self.project.unread.passes.iter().any(|r| r.id == *id))
-            .filter(|(_, path)| std::fs::read_dir(path).into_iter().flatten().flatten().any(|f| f.file_name().to_str().is_some_and(|n| n == "capture.json" || scancraft_io::capture::is_raw_stream_name(n))))
+            .filter(|(id, path)| {
+                if self.passes.iter().any(|p| p.id == *id) || self.project.unread.passes.iter().any(|r| r.id == *id) {
+                    return false;
+                }
+                let holds = |name: &str| name == "capture.json" || scancraft_io::capture::is_raw_stream_name(name);
+                let files: Vec<String> = std::fs::read_dir(path).into_iter().flatten().flatten().filter_map(|f| f.file_name().to_str().map(|n| n.to_string())).collect();
+                if !files.iter().any(|n| holds(n)) {
+                    return false;
+                }
+                if !self.project.seen_passes.contains(id) {
+                    return true;
+                }
+                // A deleted pass: offered only when one of its recordings changed since the last
+                // save (the deletion's own leftovers are not offered).
+                match &changed {
+                    Some(c) => files.iter().any(|n| holds(n) && c.contains(&format!("pass-{id}/{n}"))),
+                    None => false,
+                }
+            })
             .map(|(id, _)| id)
             .collect();
         ids.sort_unstable();
@@ -6110,6 +6154,19 @@ impl ScanCraftApp {
                     }
                     // A Save without the card (the form is remembered) shows nothing else about it.
                     if self.project.raw_not_in_bundle {
+                        // The bundle still lacks raw recordings. A deleted pass's files go into no
+                        // bundle whatever the contents say, so this save cannot keep them: a close
+                        // or quit that waits must not go through — it would delete them unasked.
+                        if self.pending_close || self.save_all_queue.is_some() {
+                            let dir = self.project.store.data_dir().map(|d| d.display().to_string()).unwrap_or_default();
+                            let recover = if self.unsaved_pass_folders().is_empty() { "" } else { " Recover the pass first to keep them" };
+                            self.say(Tone::Warning, format!("{message} · the raw recordings in {dir} are in no bundle: closing the tab would delete them.{recover}"));
+                            self.pending_close = false;
+                            if self.save_all_queue.take().is_some() {
+                                self.quit_confirmed = false;
+                            }
+                            continue;
+                        }
                         self.say(Tone::Warning, format!("{message} · closing the project deletes them: to keep them, tick them in Save As…"));
                     } else {
                         self.say(Tone::Success, message);
@@ -17475,6 +17532,133 @@ pub(crate) mod tests {
         next.check_leftovers();
         assert!(next.recovery.is_none(), "nothing to recover is no question: {:?}", next.recovery_message());
         assert!(!quiet.exists(), "the folder went quietly");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Review finding: after delete-and-save, Undo, Continue Pass and a stop before the next
+    /// save, the recording written into the deleted pass's folder was removed UNASKED at the next
+    /// start — `changed_files` skipped every file of a deleted pass, so the folder read as clean
+    /// and `check_leftovers` discarded it. Now the save records those files' state and only one
+    /// written after the save counts as a change, so the folder is asked about.
+    #[test]
+    fn a_recording_written_into_a_deleted_pass_folder_after_the_save_is_asked_about_at_the_next_start() {
+        let dir = temp_dir("recovery-deleted-pass");
+        let root = dir.join("work");
+        let mut app = app();
+        app.prefs.work_root = Some(root.clone());
+        add_fixed_pass(&mut app, 1, table_and_block(), Transform::default());
+        add_fixed_pass(&mut app, 2, table_and_block(), Transform::default());
+        let bundle = dir.join("Bracket.scancraftz");
+        app.save_project(bundle.clone());
+        finish_job(&mut app);
+        // Delete pass 2 and save: its files stay in the working folder (Undo), the bundle leaves
+        // them out and the project file names it in deleted_passes.
+        app.delete_pass(2);
+        app.save_project(bundle.clone());
+        finish_job(&mut app);
+        assert_eq!(bundle_passes(&bundle), 1, "{}", app.status);
+        let work = app.project.store.work_dir().unwrap();
+        assert!(work.join("pass-2").is_dir(), "the deleted pass's files stay for Undo");
+        // Undo, then Continue Pass on pass 2 before the next save (the app or PC stops there): a
+        // new recording and an updated file in the deleted pass's folder. The project file on
+        // disk still lists pass 2 as deleted.
+        std::fs::write(work.join("pass-2").join("raw-1.bin"), b"the only copy of a new recording").unwrap();
+        let mut surface = std::fs::read(work.join("pass-2").join("surface.ply")).unwrap();
+        surface.push(b' ');
+        std::fs::write(work.join("pass-2").join("surface.ply"), &surface).unwrap();
+        crash(std::mem::take(&mut app.project.store), &work, &bundle);
+
+        // The leftover lists the new recording among its changes…
+        let status = scancraft_io::workdir::leftovers(&root).remove(0).status;
+        assert!(
+            matches!(&status, scancraft_io::workdir::LeftoverStatus::Orphaned { changed, .. } if changed.contains(&"pass-2/raw-1.bin".to_string()) && changed.contains(&"pass-2/surface.ply".to_string())),
+            "{status:?}"
+        );
+        // …and the next start asks about the folder instead of removing it unasked.
+        let mut next = self::app();
+        next.prefs.work_root = Some(root.clone());
+        next.check_leftovers();
+        assert!(work.exists(), "the folder with the new recording is not removed unasked");
+        assert!(next.recovery.is_some(), "a question with the recording to recover: {}", next.recovery_message());
+        assert!(next.recovery_message().contains("Bracket.scancraftz: 2 changed files"), "{}", next.recovery_message());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Review finding (run 5, A): the next start asked about the new recording, but the recovered
+    /// tab neither offered the deleted pass nor counted the recording as unsaved, and its Save
+    /// recorded the recording's state although it goes into no bundle — so the tab counted as clean
+    /// and closing it removed the working folder with the recording, unasked. Now the folder is
+    /// offered for Recover, the tab counts the recording as unsaved across the save, and closing
+    /// asks instead of deleting it.
+    #[test]
+    fn a_recovered_recording_in_a_deleted_pass_folder_is_offered_and_never_closed_away_unasked() {
+        let dir = temp_dir("recovery-deleted-pass-open");
+        let root = dir.join("work");
+        let mut app = recording_app_motion(&dir, scancraft_driver::mock::MockMotion::default());
+        // Pass 1 without a recording, pass 2 captured with one (its folder holds a real capture
+        // record, so Recover can make the pass again).
+        add_fixed_pass(&mut app, 1, table_and_block(), Transform::default());
+        let config = ScanConfig { tracking: scancraft_driver::TrackingMode::Feature, turntable_mode: scancraft_driver::TurntableMode::HandheldFreeform, ..ScanConfig::default() };
+        let second = capture_pass(&mut app, config, 10);
+        assert_eq!(second, 2);
+        let bundle = dir.join("Bracket.scancraftz");
+        app.save_project(bundle.clone());
+        finish_job(&mut app);
+        // Delete pass 2 and save: its files stay in the working folder (Undo), the bundle leaves
+        // them out and the project file names it in deleted_passes.
+        app.delete_pass(second);
+        app.save_project(bundle.clone());
+        finish_job(&mut app);
+        assert_eq!(bundle_passes(&bundle), 1, "{}", app.status);
+        let work = app.project.store.work_dir().unwrap();
+        assert!(work.join("pass-2").is_dir(), "the deleted pass's files stay for Undo");
+        // The crash state: a new recording written into the deleted pass's folder after the save
+        // (Undo, Continue Pass, then the app stops before the next save).
+        let raw = work.join("pass-2").join("raw-1.bin");
+        std::fs::write(&raw, b"the only copy of a new recording").unwrap();
+        crash(std::mem::take(&mut app.project.store), &work, &bundle);
+
+        // The next start asks; Open takes the folder over.
+        let mut next = self::app();
+        next.prefs.work_root = Some(root.clone());
+        next.check_leftovers();
+        assert!(next.recovery.is_some(), "{}", next.recovery_message());
+        next.recover_leftovers();
+        finish_job(&mut next);
+        assert_eq!(next.passes.len(), 1, "{}", next.status);
+        // The deleted pass's folder is offered for Recover: its new recording is in no bundle.
+        assert_eq!(next.unsaved_pass_folders(), vec![second], "the deleted pass's folder is not offered: {}", next.status);
+        // Save: the recording goes into no bundle, so the save must not mark it as saved — the tab
+        // still counts it as unsaved, and the recording is still there.
+        let path = next.project.path.clone().unwrap();
+        next.save_project(path);
+        finish_job(&mut next);
+        assert!(raw.is_file(), "the save removed the recording");
+        assert!(next.dirty(), "the save marked the recording as saved although it is in no bundle: {}", next.status);
+        // Closing asks instead of removing the working folder with the recording.
+        next.request_close_tab(0);
+        assert_eq!(next.close_prompt, Some(ClosePrompt::Tab), "the tab closed without asking: {}", next.status);
+        assert!(raw.is_file() && work.is_dir(), "closing removed the recording unasked");
+        // A close that waits for its save is held as well: the save cannot keep the recording (a
+        // deleted pass's files go into no bundle whatever the contents say), so the tab stays open
+        // with a warning instead of deleting it.
+        next.close_prompt = None;
+        next.save_then_close();
+        finish_job(&mut next);
+        assert!(!next.pending_close && next.passes.len() == 1 && raw.is_file() && work.is_dir(), "the waiting close went through and deleted the recording: {}", next.status);
+        assert!(next.status.contains("are in no bundle"), "the held close said no warning: {}", next.status);
+        // The way out the offer gives: Recover makes the pass again…
+        next.close_prompt = None;
+        next.recover_unsaved_passes();
+        wait_for_jobs(&mut next, JOB_LIMIT);
+        assert_eq!(next.passes.len(), 2, "Recover did not make the pass again: {}", next.status);
+        // …and a save on the way out keeps the recording in the bundle, so the tab closes clean.
+        next.save_then_close();
+        finish_job(&mut next);
+        assert_eq!(bundle_passes(&bundle), 2, "{}", next.status);
+        let mut b = scancraft_io::bundle::Bundle::open(&bundle).unwrap();
+        assert_eq!(b.read("pass-2/raw-1.bin").unwrap(), b"the only copy of a new recording", "the recording is not in the bundle");
+        assert!(!work.exists(), "the working folder is gone once everything is in the bundle");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

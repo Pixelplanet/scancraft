@@ -1611,3 +1611,152 @@
         assert_eq!(count, 1, "the sentence appears exactly once, not once per layer: {err}");
         let _ = fs::remove_dir_all(&root);
     }
+
+    // ------------------------------------------------------------- the first save of an older folder
+
+    /// The project file of an older folder (`project.json`), before and after an edit.
+    fn legacy_project(notes: &str) -> crate::project::ProjectFile {
+        crate::project::ProjectFile {
+            format: crate::project::FORMAT_VERSION,
+            name: "Old".into(),
+            reference_pass: Some(1),
+            next_pass_id: 2,
+            passes: vec![],
+            outputs: vec![],
+            settings: serde_json::json!({}),
+            notes: notes.into(),
+            merged_table_cut: None,
+            other: serde_json::Map::new(),
+        }
+    }
+
+    /// An older folder: `project.json` and one pass's keyframes.
+    fn write_legacy(root: &Path, notes: &str) {
+        fs::write(
+            root.join(crate::project::LEGACY_PROJECT_FILE),
+            serde_json::to_string_pretty(&legacy_project(notes)).unwrap(),
+        )
+        .unwrap();
+        write_files(root, &[("pass-1/keyframes.bin", b"old keyframes")]);
+    }
+
+    /// The FIRST save of an older folder: the pass file, the new `.scancraft` file, and the moved
+    /// stub over `project.json`.
+    fn legacy_first_save(root: &Path) -> Result<(), String> {
+        save_set(root, || Ok("Old.scancraft".to_string()), || {
+            atomic_write(&root.join("pass-1/keyframes.bin"), b"new keyframes").map_err(|e| e.to_string())?;
+            crate::project::save_project_file_carrying(root, &legacy_project("edited"), None).map_err(|e| e.to_string())?;
+            Ok(())
+        })
+        .map(|_| ())
+    }
+
+    /// Child entry of the legacy kill matrix (see `kill_child_entry`): with
+    /// `SCANCRAFT_SAVE_KILL_DIR` and `SCANCRAFT_SAVE_KILL_AT` set, runs the first save of an older
+    /// folder on that folder with the stop hook armed at that operation (the process exits 86
+    /// there, as a killed save). Exits 42 when the save completed, 43 when it failed. Does nothing
+    /// in a normal test run.
+    #[test]
+    fn legacy_kill_child_entry() {
+        let Ok(dir) = std::env::var("SCANCRAFT_SAVE_KILL_DIR") else { return };
+        let at: u64 = std::env::var("SCANCRAFT_SAVE_KILL_AT").expect("SCANCRAFT_SAVE_KILL_AT").parse().expect("a number");
+        let root = PathBuf::from(dir);
+        arm_op_hook(Some(at), true);
+        match legacy_first_save(&root) {
+            Ok(_) => std::process::exit(42),
+            Err(e) => {
+                eprintln!("the save failed instead of being killed at operation {at}: {e}");
+                std::process::exit(43);
+            }
+        }
+    }
+
+    /// How many operation boundaries one clean legacy first save has (the matrix sweeps them all).
+    fn legacy_clean_save_ops() -> u64 {
+        let root = temp("legacy-count");
+        write_legacy(&root, "old notes");
+        arm_op_hook(None, false);
+        legacy_first_save(&root).unwrap();
+        let total = op_count();
+        arm_op_hook(None, false);
+        let _ = fs::remove_dir_all(&root);
+        assert!(total > 20, "a legacy save has many operations, got {total}");
+        total
+    }
+
+    /// The first save of an older `project.json` folder, killed at every operation, then opened
+    /// every way (the folder, its `project.json` file): wholly old or wholly new, never a stub
+    /// naming a project file that is not there. The record, where one exists, swaps the project
+    /// file after every other file but the stub, and the stub last. (Review finding: the record
+    /// moved the project file behind the stub, so a crash between the two renames left a stub
+    /// whose project file did not exist, and neither way of opening found the project.)
+    #[test]
+    fn a_legacy_first_save_killed_at_every_operation_opens_wholly_old_or_wholly_new_every_way() {
+        let total = legacy_clean_save_ops();
+        let exe = std::env::current_exe().unwrap();
+        // The two whole states, from an unkilled save beside an untouched folder.
+        let new_state = {
+            let root = temp("legacy-new");
+            write_legacy(&root, "old notes");
+            legacy_first_save(&root).unwrap();
+            let s = snapshot(&root);
+            let _ = fs::remove_dir_all(&root);
+            s
+        };
+        for at in 0..total {
+            let root = temp(&format!("legacy-kill-{at}"));
+            write_legacy(&root, "old notes");
+            let old_state = snapshot(&root);
+            let status = Command::new(&exe)
+                .args(["--exact", "fsutil::save::tests::legacy_kill_child_entry", "--nocapture", "--test-threads=1"])
+                .env("SCANCRAFT_SAVE_KILL_DIR", &root)
+                .env("SCANCRAFT_SAVE_KILL_AT", at.to_string())
+                .status()
+                .expect("the child runs");
+            match status.code() {
+                Some(86) => {}
+                Some(42) => panic!("operation {at}: the child was not killed (fewer operations than the {total} counted)"),
+                Some(43) => panic!("operation {at}: the child's save failed instead of being killed"),
+                other => panic!("operation {at}: unexpected exit status {other:?}"),
+            }
+            // Opened before any settle, by the folder and — when it is there — by its
+            // project.json file (mid-swap of the stub the file is momentarily absent, moved into
+            // the save folder's old/ area; the folder and the .scancraft file are always there,
+            // and a file that does not exist cannot be picked in the dialog either): a project
+            // must be found every way that exists.
+            crate::project::locate(&root)
+                .unwrap_or_else(|e| panic!("operation {at}: the folder does not open: {e}"));
+            let legacy = root.join(crate::project::LEGACY_PROJECT_FILE);
+            if legacy.is_file() {
+                crate::project::locate(&legacy)
+                    .unwrap_or_else(|e| panic!("operation {at}: {} does not open: {e}", legacy.display()));
+            }
+            // The record, where one exists, orders the project file after every other file but the
+            // stub, and the stub last.
+            for name in save_folder_entries(&root) {
+                if let Ok(bytes) = fs::read(root.join(&name).join(COMMIT_FILE)) {
+                    let record: CommitRecord = serde_json::from_slice(&bytes).expect("the record parses");
+                    let paths: Vec<&str> = record.files.iter().map(|f| f.path.as_str()).collect();
+                    let project_at = paths.iter().position(|p| *p == "Old.scancraft").expect("the project file is recorded");
+                    assert!(
+                        paths[..project_at].iter().all(|p| *p != crate::project::LEGACY_PROJECT_FILE),
+                        "operation {at}: the stub is swapped before the project file: {paths:?}"
+                    );
+                    assert_eq!(
+                        paths.last(),
+                        Some(&crate::project::LEGACY_PROJECT_FILE),
+                        "operation {at}: the stub is not last: {paths:?}"
+                    );
+                }
+            }
+            // The open settles the record: wholly old or wholly new, never mixed, never refused.
+            let settled = settle_save_folders(&root);
+            assert!(settled.refused.is_none(), "operation {at}: the open refused: {:?}", settled.refused);
+            let after = snapshot(&root);
+            assert!(after == old_state || after == new_state, "operation {at}: a mixed project after the open");
+            // Saving works again from then on.
+            legacy_first_save(&root).unwrap_or_else(|e| panic!("operation {at}: the next save failed: {e}"));
+            assert_eq!(snapshot(&root), new_state, "operation {at}: the next save did not give the new state");
+            let _ = fs::remove_dir_all(&root);
+        }
+    }

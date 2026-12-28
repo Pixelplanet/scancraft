@@ -2716,8 +2716,10 @@ impl ScanCraftApp {
         let only_copy = self.project.raw_not_in_bundle;
         let mut old_dir = self.project.store.data_dir();
         // Pass folders on disk the project does not name (scanned, never saved): a save to
-        // another place copies them whole, so the scan keeps the settings to replay it.
-        let unsaved_folders = self.unsaved_pass_folders();
+        // another place copies them whole, so the scan keeps the settings to replay it. A deleted
+        // pass's folder is not copied: its files go into no bundle whatever the contents say.
+        let deleted = self.deleted_passes();
+        let unsaved_folders: Vec<u32> = self.unsaved_pass_folders().into_iter().filter(|id| !deleted.contains(id)).collect();
         // Whether this tab's project lives in a bundle's working folder (removed when the tab
         // closes or moves): there a save must not leave recordings behind without a word.
         let store_kind = if self.project.store.is_bundle() { StoreKind::Bundle } else { StoreKind::Folder };
@@ -3721,19 +3723,27 @@ impl ScanCraftApp {
         // stopped first). Their ids are not used again, and the user is told where they are.
         let unsaved = self.unsaved_pass_folders();
         if let (Some(dir), false) = (self.project.store.data_dir(), unsaved.is_empty()) {
-            let names: Vec<String> = unsaved.iter().map(|id| scancraft_io::project::pass_dir(*id)).collect();
-            let notice = format!(
-                "{} in {} hold{} a recording that is not in the project (scanned, never saved); Recover makes it a pass, and it stays there otherwise",
-                names.join(", "),
-                dir.display(),
-                if names.len() == 1 { "s" } else { "" }
-            );
+            let (deleted, never): (Vec<u32>, Vec<u32>) = unsaved.iter().partition(|id| self.project.seen_passes.contains(id));
+            let names = |ids: &[u32]| ids.iter().map(|id| scancraft_io::project::pass_dir(*id)).collect::<Vec<_>>().join(", ");
+            let mut parts = Vec::new();
+            if !never.is_empty() {
+                parts.push(format!("{} in {} hold{} a recording that is not in the project (scanned, never saved)", names(&never), dir.display(), if never.len() == 1 { "s" } else { "" }));
+            }
+            if !deleted.is_empty() {
+                parts.push(format!("{} in {} hold{} a recording written after the last save, but the pass is deleted", names(&deleted), dir.display(), if deleted.len() == 1 { "s" } else { "" }));
+            }
+            let notice = format!("{}; Recover makes them passes, and the folders stay otherwise", parts.join(" · "));
             log::warn!("{notice}");
             opened.notice = Some(match opened.notice.take() {
                 Some(n) => format!("{n} · {notice}"),
                 None => notice,
             });
-            self.show_choice_toast(format!("{} scanned but never saved", names.join(", ")), ToastAction::RecoverPasses);
+            let toast = match (never.is_empty(), deleted.is_empty()) {
+                (false, true) => format!("{} scanned but never saved", names(&never)),
+                (true, false) => format!("{} deleted, with a recording written after the last save", names(&deleted)),
+                _ => format!("{} with a recording not in the project", names(&unsaved)),
+            };
+            self.show_choice_toast(toast, ToastAction::RecoverPasses);
         }
         self.know_project_marker_maps();
         if opened.recovered {

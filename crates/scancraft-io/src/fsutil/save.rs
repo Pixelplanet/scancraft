@@ -170,7 +170,8 @@ pub struct CommitRecord {
     pub project_old_sha256: Option<String>,
     /// SHA-256 of the project file this save writes.
     pub project_new_sha256: String,
-    /// The new files in the order they are put in place (the project file last).
+    /// The new files in the order they are put in place: the project file after every other file,
+    /// the legacy `project.json` stub (when the save writes one) after the project file.
     pub files: Vec<CommitFile>,
     /// Files already in the folder that this save moves into its folder after its files are in place.
     #[serde(default)]
@@ -473,6 +474,17 @@ enum RecordState {
     Valid(CommitRecord),
 }
 
+/// Whether the record's file order is one this version or the one before wrote: the project file
+/// after every other file, with only the legacy `project.json` stub allowed after it (older
+/// versions swapped the stub before the project file). Every step of a settle classifies each
+/// file on its own, so either order settles; any other order is not a record of either version.
+fn project_swap_order_ok(record: &CommitRecord) -> bool {
+    let Some(pos) = record.files.iter().position(|f| f.path == record.project) else {
+        return false;
+    };
+    record.files[pos + 1..].iter().all(|f| f.path == crate::project::LEGACY_PROJECT_FILE)
+}
+
 /// Reads and validates the record of a save folder.
 fn read_commit(dir: &Path) -> RecordState {
     let path = dir.join(COMMIT_FILE);
@@ -492,7 +504,7 @@ fn read_commit(dir: &Path) -> RecordState {
         || !record_path_ok(&record.project)
         || record.files.iter().any(|f| !record_path_ok(&f.path))
         || record.removals.iter().any(|r| !record_path_ok(&r.path))
-        || record.files.last().map(|f| f.path.as_str()) != Some(record.project.as_str())
+        || !project_swap_order_ok(&record)
         || record.files.iter().any(|f| f.sha.is_empty())
     {
         return RecordState::Damaged;
@@ -761,15 +773,15 @@ enum Decision {
 
 /// Looks at each file of the record and decides: finish when every staged file is there and whole
 /// (and no place was written by somebody else), put back when every old file is there, else set
-/// aside (rule 5). Finishing is preferred. Once the project file — swapped last — verifiably
-/// holds the new content, the swap reached its end: the save is committed (it may have been
-/// reported, with only its clean-up failing) and is never put back by a later open.
+/// aside (rule 5). Finishing is preferred. Once the project file verifiably holds the new
+/// content, the swap reached its commit point: the save is committed (it may have been reported,
+/// with only its clean-up failing) and is never put back by a later open. (The project file is
+/// swapped after every other file but the legacy stub, so "last" is not the test.)
 fn decide(root: &Path, dir: &Path, record: &CommitRecord) -> Result<Decision, Stop> {
     let mut finish_ok = true;
     let mut goback_ok = true;
     let mut committed = false;
-    let last = record.files.len().saturating_sub(1);
-    for (i, f) in record.files.iter().enumerate() {
+    for f in &record.files {
         let d = classify_dest(root, dir, f)?;
         let s = classify_staged(dir, f)?;
         let o = oldcopy_of(dir, f)?;
@@ -792,7 +804,10 @@ fn decide(root: &Path, dir: &Path, record: &CommitRecord) -> Result<Decision, St
         };
         finish_ok &= f_ok;
         goback_ok &= g_ok;
-        if i == last && d == Dest::New {
+        // The project file decides whether the save counts (rule 4): once it verifiably holds the
+        // new content the swap reached its commit point — also when the legacy stub is swapped
+        // after it.
+        if f.path == record.project && d == Dest::New {
             committed = true;
         }
     }
@@ -1203,20 +1218,37 @@ fn place_stamp_now(path: &Path) -> Result<Option<PlaceStamp>, String> {
     }
 }
 
-/// Builds the record from what the save wrote: the files in write order with the project file
-/// moved last, each with what its place held now and fingerprints of the staged and the old
-/// content; the removals (not one that was written after all) with their place states; and the
-/// hashes of the one small file — the project file before and after.
-fn build_record(root: &Path, dir: &Path, owner: &Owner, project_rel: &str, set: &Set) -> Result<CommitRecord, String> {
-    if set.files.iter().any(|(rel, _, _, _)| !record_path_ok(rel)) || set.removals.iter().any(|rel| !record_path_ok(rel)) {
-        return Err("the save named a file that is not this project's own; nothing was replaced".to_string());
-    }
-    let mut files: Vec<(String, u64, bool, Option<String>)> = set.files.clone();
+/// The swap order of a save's staged files: the project file after every other file (a crash
+/// before it leaves the old project whole), and the legacy `project.json` stub — written only as
+/// the pointer to the new project file — after the project file. A crash between the two leaves
+/// the new project file in place and the old `project.json` beside it, which
+/// [`crate::project::locate`] opens; the reverse order would leave a stub naming a file that does
+/// not exist yet.
+fn swap_order(files: &mut Vec<(String, u64, bool, Option<String>)>, project_rel: &str) -> Result<(), String> {
     let Some(pos) = files.iter().position(|(rel, _, _, _)| rel == project_rel) else {
         return Err(format!("the save did not write its project file {project_rel}; nothing was replaced"));
     };
     let project = files.remove(pos);
     files.push(project);
+    if project_rel != crate::project::LEGACY_PROJECT_FILE {
+        if let Some(pos) = files.iter().position(|(rel, _, _, _)| rel == crate::project::LEGACY_PROJECT_FILE) {
+            let stub = files.remove(pos);
+            files.push(stub);
+        }
+    }
+    Ok(())
+}
+
+/// Builds the record from what the save wrote: the files in swap order (see [`swap_order`]), each
+/// with what its place held now and fingerprints of the staged and the old content; the removals
+/// (not one that was written after all) with their place states; and the hashes of the one small
+/// file — the project file before and after.
+fn build_record(root: &Path, dir: &Path, owner: &Owner, project_rel: &str, set: &Set) -> Result<CommitRecord, String> {
+    if set.files.iter().any(|(rel, _, _, _)| !record_path_ok(rel)) || set.removals.iter().any(|rel| !record_path_ok(rel)) {
+        return Err("the save named a file that is not this project's own; nothing was replaced".to_string());
+    }
+    let mut files: Vec<(String, u64, bool, Option<String>)> = set.files.clone();
+    swap_order(&mut files, project_rel)?;
     let written: std::collections::HashSet<&str> = files.iter().map(|(rel, _, _, _)| rel.as_str()).collect();
     let removals: Vec<String> = set.removals.iter().filter(|rel| !written.contains(rel.as_str())).cloned().collect();
     make_record(root, dir, owner, project_rel, &files, &removals)
@@ -1751,11 +1783,9 @@ pub fn interrupted_save_for_test(root: &Path, project_rel: &str, staged: &[(&str
         fs::write(&path, bytes).unwrap();
         files.push((rel.to_string(), bytes.len() as u64, false, None));
     }
-    // The project file last, as a real record has it.
-    if let Some(pos) = files.iter().position(|(rel, _, _, _)| rel == project_rel) {
-        let project = files.remove(pos);
-        files.push(project);
-    }
+    // The swap order of a real record (see `swap_order`): the project file after every other file
+    // but the legacy stub, the stub last.
+    let _ = swap_order(&mut files, project_rel);
     let removals: Vec<String> = removals.iter().map(|r| r.to_string()).collect();
     let record = make_record(root, &dir, &owner, project_rel, &files, &removals).expect("the record");
     fs::write(dir.join(COMMIT_FILE), serde_json::to_vec(&record).unwrap()).unwrap();

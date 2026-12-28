@@ -440,6 +440,17 @@ impl ScanPass {
         })
     }
 
+    /// Why the pass cannot be checked: the check makes its frames anew (a new tracker built from
+    /// the checked frames), so a part that could not be read would be missing in the run, or be
+    /// put back over the new result by a save — as with Track Again. (The stored places belong to
+    /// the old frames only: the checked pass takes none of them over.)
+    pub fn check_pass_unread(&self) -> Option<String> {
+        self.meta.unread.iter().find(|u| u.part != crate::app::unread::Part::Places).map(|u| {
+            let what = if u.entries.is_empty() { u.part.title() } else { "Some colour pictures".into() };
+            format!("{what} could not be read: open the project again before checking this pass")
+        })
+    }
+
     /// Whether Reset Cleaning has something to take back: a cleaned surface, or an object the
     /// user accepted for the whole pass (it has no cleaned surface, because nothing was removed,
     /// but the choice is still theirs to reset).
