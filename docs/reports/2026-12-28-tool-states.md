@@ -14,8 +14,8 @@ Checklist (a line is ticked only when done, tested, committed and pushed):
 - [x] B4 (F13): connection pill / workspace card close the tool properly; undo with an empty
   history does not stop the AI run — commit `fc0fd6a4`
 - [x] B5 (F5): a project to open is not lost while a result waits — commit `b1d5e782`
-- [x] B6 (F12): imports held back by a waiting result say so — commit ` pending`
-- [ ] B7 (N2): Add Passes refuses while the source tab's capture is still finishing
+- [x] B6 (F12): imports held back by a waiting result say so — commit `d710d700`
+- [x] B7 (N2): Add Passes refuses while the source tab's capture is still finishing — commit ` pending`
 - [ ] B8 (N3): Align and Scale are blocked while a result waits
 - [ ] Final checks: full app suite, `cargo check --target x86_64-pc-windows-gnu -p scancraft --tests`,
   AGENTS.md session line
@@ -179,3 +179,25 @@ Must-keeps re-run green: `a_project_picked_while_a_result_waits_opens_in_its_own
 `a_project_picked_while_busy_opens_once_the_app_is_free`,
 `passes_of_another_open_tab_can_be_added_without_changing_it`; the B6 test itself pins that the
 queued file is imported into the same tab after Reject.
+
+## B7 (N2) — Add Passes refuses while the source tab's capture is still finishing
+
+Fault: `add_tab_passes` copies passes from another tab; if that tab's stopped capture is still
+draining, the copy lacks the last frames, and the function locks the tracker on the UI thread,
+so the window waits for the worker.
+
+Fix: in `add_tab_passes`, after the empty-passes check and before any tracker lock, refuse with
+`STILL_FINISHING` when `tab.scan_workers.running(p.id) > 0` for any pass of the source tab. The
+parked tab's `pending_final` is deliberately not tested: it is cleared only when that tab is
+shown again, so the refusal would never go away.
+
+Test: `add_passes_refuses_while_the_other_tabs_capture_is_finishing` (app.rs tests, the worker
+held with `scan_workers.begin`/`end`, never a sleep). Fails on the old code:
+
+```
+nothing is copied while the worker runs: Adding the passes of Untitled project…
+```
+
+Must-keep re-run green: `passes_of_another_open_tab_can_be_added_without_changing_it`, and the
+test itself pins that Add Passes works as soon as the worker has ended, without visiting the
+other tab.

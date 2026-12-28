@@ -728,6 +728,13 @@ impl ScanCraftApp {
             self.say(Tone::Warning, format!("{name} has no passes to add"));
             return;
         }
+        // A pass whose capture is still draining would be copied without its last frames, and
+        // the tracker lock below would wait for the worker on the UI thread. (Not the parked
+        // tab's pending_final: it is cleared only when that tab is shown again.)
+        if tab.passes.iter().any(|p| tab.scan_workers.running(p.id) > 0) {
+            self.say(Tone::Warning, super::history_ops::STILL_FINISHING);
+            return;
+        }
         let mut stored = Vec::with_capacity(tab.passes.len());
         for p in &tab.passes {
             let Ok(t) = p.tracker.lock() else {
