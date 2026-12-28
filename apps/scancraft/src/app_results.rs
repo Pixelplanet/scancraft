@@ -168,23 +168,8 @@ impl ScanCraftApp {
         }
         // Make Solid: the card stays open and reads the points again on the next click.
         self.solid_picking = None;
-        // Plane Cut: the sample, the surface and the counts were made on the old points. The
-        // table is looked for again: `follow_plane_cut_targets` starts the job once
-        // `plane_cut_started` no longer matches, and `points_stale` keeps `start_plane_cut_with`
-        // from returning early while the shown targets are unchanged. Apply waits on "Finding
-        // the table…" until the fresh counts arrive; a plane the user placed is kept by
-        // `plane_cut_ready`.
-        let plane_cut_hit = self
-            .plane_cut_started
-            .as_ref()
-            .is_some_and(|targets| targets.iter().any(|t| matches!(t, CleanTarget::Pass(id) if ids.contains(id))))
-            || self.plane_cut.as_ref().is_some_and(|s| s.shown.iter().any(|t| matches!(t, CleanTarget::Pass(id) if ids.contains(id))));
-        if plane_cut_hit {
-            self.plane_cut_started = None;
-            if let Some(s) = self.plane_cut.as_mut() {
-                s.points_stale = true;
-            }
-        }
+        // Plane Cut holds a copy of a changed pass's points: the table is looked for again.
+        self.plane_cut_points_replaced(ids);
         // The hand tools and the alignment preview: the rule `delete_pass` uses.
         if self.hand.as_ref().is_some_and(|h| ids.contains(&h.pass) || h.onto.is_some_and(|o| ids.contains(&o)) || placed_changed) {
             self.end_hand();
@@ -195,6 +180,30 @@ impl ScanCraftApp {
         // A proposal for several passes is no longer complete.
         self.poses_preview = None;
         self.orient_preview = None;
+    }
+
+    /// Plane Cut holds a copy of a replaced pass's points (the sample, the surface and the
+    /// counts were made on the old ones): the table is looked for again.
+    /// `follow_plane_cut_targets` starts the job once `plane_cut_started` no longer matches,
+    /// and `points_stale` keeps `start_plane_cut_with` from returning early while the shown
+    /// targets are unchanged. Apply waits on "Finding the table…" until the fresh counts
+    /// arrive; a plane the user placed is kept by `plane_cut_ready`. Every wholesale
+    /// replacement of a shown pass's points calls this — `passes_changed`, and the
+    /// auto-turntable switch that restarts a capture without its handheld points. Points only
+    /// *grown* by a running capture append to the layer and invalidate nothing, so a capture
+    /// does not set the searches running back to back (see `plane_cut_ready`).
+    pub(crate) fn plane_cut_points_replaced(&mut self, ids: &[u32]) {
+        let hit = self
+            .plane_cut_started
+            .as_ref()
+            .is_some_and(|targets| targets.iter().any(|t| matches!(t, CleanTarget::Pass(id) if ids.contains(id))))
+            || self.plane_cut.as_ref().is_some_and(|s| s.shown.iter().any(|t| matches!(t, CleanTarget::Pass(id) if ids.contains(id))));
+        if hit {
+            self.plane_cut_started = None;
+            if let Some(s) = self.plane_cut.as_mut() {
+                s.points_stale = true;
+            }
+        }
     }
 
     /// The frames of pass `id` are about to change (after the undo snapshot): what was made from

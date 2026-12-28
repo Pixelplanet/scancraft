@@ -167,9 +167,10 @@ pub struct PlaneCutState {
     pub per_target: Vec<(CleanTarget, Option<SupportPlane>)>,
     /// The targets the sample and counts were made for (`clean_targets` then).
     pub shown: Vec<CleanTarget>,
-    /// The points of a shown target changed since the sample, the surface and the counts were
-    /// made (`passes_changed`): the table is looked for again and Apply waits for the fresh
-    /// counts. A plane the user placed is kept by `plane_cut_ready`.
+    /// The points of a shown target were replaced since the sample, the surface and the counts
+    /// were made (`plane_cut_points_replaced`: `passes_changed`, the auto-turntable switch): the
+    /// table is looked for again and Apply waits for the fresh counts. A plane the user placed
+    /// is kept by `plane_cut_ready`. Points only grown by a running capture do not set this.
     pub points_stale: bool,
     /// Pick Surface is on: the next click in the view puts the plane on that surface.
     pub picking: bool,
@@ -636,14 +637,16 @@ impl ScanCraftApp {
             },
         };
         let tone = if kept.is_none() && state.source == PlaneSource::Grid { Tone::Warning } else { Tone::Normal };
-        // The job sampled the clouds when it started. If a shown pass's points changed while it
-        // ran (a check result applied mid-job), its sample is old: keep the state stale so the
-        // per-frame follow looks for the table again on the current points.
-        let shown_now = self.plane_targets();
-        let total_now: usize = shown_now.iter().filter_map(|t| self.target_cloud_arc(*t)).map(|c| c.len()).sum();
-        if state.shown == shown_now && total_now != state.total {
+        // The job sampled the clouds when it started. If a shown pass's points were replaced
+        // while it ran, its sample is old: keep the state stale so the per-frame follow looks
+        // for the table again on the current points. The signal is `plane_cut_started`: every
+        // replacement goes through `plane_cut_points_replaced` (`passes_changed`, and the
+        // auto-turntable switch that restarts a capture), which clears it. Points only *grown*
+        // by a running capture (`poll_updates` appends to the layer) clear nothing — growth is
+        // not a replacement, and judging by the point total instead would mark every answer
+        // stale mid-capture and set the searches running back to back next to tracking.
+        if state.shown == self.plane_targets() && self.plane_cut_started.is_none() {
             state.points_stale = true;
-            self.plane_cut_started = None;
         }
         self.plane_cut = Some(state);
         self.refresh_plane_count();

@@ -950,7 +950,10 @@ pub struct ScanCraftApp {
     pub solid_picking: Option<crate::model::SolidPicking>,
     /// The Plane Cut tool's plane while its card is open (`None` while the table is searched).
     pub plane_cut: Option<crate::plane_cut::PlaneCutState>,
-    /// The shown targets the last "Finding the table" job was started for.
+    /// The shown targets the last "Finding the table" job was started for. Cleared by
+    /// `plane_cut_points_replaced` when a target's points are replaced (also while its job
+    /// runs): `plane_cut_ready` reads the clearing as "the job's sample is old", and the
+    /// per-frame follow starts the search again. Points grown by a running capture clear nothing.
     pub plane_cut_started: Option<Vec<CleanTarget>>,
     /// What the last restore showed for want of anything shown (the merged model, or these
     /// passes), so that a Redo which brings a mesh back hides it again.
@@ -3630,6 +3633,9 @@ impl ScanCraftApp {
             p.meta.track_basis = Some(scancraft_io::live_mask::TrackBasis::Object);
             p.meta.turntable_region = None;
         }
+        // The pass's points are replaced wholesale (the capture restarts without its handheld
+        // points), not grown: an open Plane Cut looks for the table again, as on `passes_changed`.
+        self.plane_cut_points_replaced(&[id]);
         self.overlay = None;
         self.tracking = None;
         if self.capture == Capture::Running {
