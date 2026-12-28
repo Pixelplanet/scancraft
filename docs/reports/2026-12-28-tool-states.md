@@ -24,6 +24,10 @@ Checklist (a line is ticked only when done, tested, committed and pushed):
   (`PlaneCutState::points_stale`, plus a freshness check in `plane_cut_ready` for points changed
   mid-job) — commits `f36a4781`, `6bf91d43` (tests, each seen failing without its fix) and
   `3ccb9d83`, `c37a1566` (fixes); see "After the review" below
+- [x] Review fix (run 5): second review — Plane Cut no longer searches the table back to back
+  while a capture grows the pass (`plane_cut_ready` judges by `plane_cut_started`, not the point
+  total; `plane_cut_points_replaced` pairs the auto-turntable switch) — commits `af6863a4`
+  (tests) and `25217764` (fix); see "After the second review" below
 
 ## Old-code run (all tests, no fix applied)
 
@@ -305,3 +309,71 @@ Verification (run 3, on `c37a1566`): `CARGO_INCREMENTAL=0 cargo test --release -
 `cargo check --target x86_64-pc-windows-gnu -p scancraft --tests` exit 0. Each of the three new
 tests was seen failing without its fix first (quoted above). No scanner, no GPU, no Windows
 window here.
+
+## After the second review
+
+The second review of `a709492a..c5568ceb` (run 4) confirmed the B3 fix and the B6 note and
+returned one new medium finding, from the B3 review fix `c37a1566`. Run 5 checked it in the
+code; it held and is fixed (commit `af6863a4` tests, `25217764` fix).
+
+**Finding (medium): Plane Cut searches the table back to back during a live capture —
+confirmed, fixed.** `plane_cut_ready` judged a "Finding the table" job's answer stale by
+comparing the job's point total with the current one. A running capture grows its pass through
+`pass.layer.append` in `poll_updates` — normal growth, no `passes_changed` — so every answer
+mid-capture differed in total, was marked `points_stale` and cleared `plane_cut_started`, and
+`follow_plane_cut_targets` (called at the end of the same `poll_jobs`, after `busy` is cleared
+on the result) started the next search at once. The searches ran back to back next to
+tracking, the busy pill hid capture warnings ("Weak projector signal", "Move back", "Slow
+down") and the status line was overwritten each time — the reviewer measured up to 69 searches
+in a 20 s run with 99 % busy frames (2 searches with the check switched off).
+
+**Fix: judge staleness by `plane_cut_started`, not by the point total.** Every wholesale
+replacement of a shown pass's points now goes through one helper, `plane_cut_points_replaced`
+(`app_results.rs`): `passes_changed` (a check result applied, Track Again's Replace, a
+discard, Undo, the capture's settle at Stop) and the auto-turntable switch that restarts a
+capture without its handheld points — the one replacement route that never called
+`passes_changed`, and the one the total comparison caught only by luck. The helper clears
+`plane_cut_started` and marks the open state `points_stale`, exactly what
+`close_tools_on_changed_passes` did inline before; `plane_cut_ready` now reads a cleared
+`plane_cut_started` when the answer arrives as "the job's sample is old" and keeps the state
+stale so the per-frame follow searches again on the current points. Points only *grown* by a
+running capture clear nothing, so growth never starts a search — and a same-count replacement
+is caught, which the total comparison missed (it left the card on the old sample with no
+search ever running again, because `start_plane_cut_with` returned early).
+
+Route check behind the fix (what can change a shown pass's points while the job runs; jobs are
+serialized by `busy`, and undo / reset / scale / cleaning / discard / delete are
+`can_edit`-gated or close Plane Cut outright): live appends (growth — must not invalidate),
+the auto-turntable switch (replacement — must), `use_check_result` and Track Again Replace
+(via `passes_changed`), and the capture-end republishes in `take_tracker_state` /
+`refresh_finished_pass`, each immediately followed by `settle_capture_step`'s
+`passes_changed`. So at Stop the card still refreshes once on the final points; during the
+capture it does not re-search — the pre-existing "counts do not refresh mid-capture" limit the
+review noted as not counted is unchanged.
+
+Tests (app.rs; the helper `wait_for_first_table_answer` polls to the FIRST answer, so what the
+follow does with it is what each test judges):
+- `plane_cut_does_not_search_back_to_back_while_a_capture_grows_the_pass` — seen failing on the
+  old code: "growth alone starts no new search: Finding the table…" (the follow had started the
+  second search in the same poll as the first answer).
+- `plane_cut_re_searches_when_the_points_are_replaced_with_the_same_count_mid_job` — seen
+  failing on the old code: "the table is looked for again on the replaced points: Table found:
+  drag the arrow to move the plane" (no second search; the totals were equal).
+- `plane_cut_re_searches_when_the_auto_turntable_switch_replaces_the_points_mid_job` — pins the
+  switch's pairing: passes on the old code (the totals differed), seen failing without the
+  `accept_auto_turntable` call ("the table is looked for again on the switched points: Table
+  found: drag the arrow to move the plane"), passes with it.
+- The run-3 mid-job test `plane_cut_re_searches_when_the_points_change_while_the_job_runs`
+  still passes (its `passes_changed` clears `plane_cut_started`).
+
+Verification (run 5, on `25217764`): baseline on the unfixed code, `cargo test --release -j4
+-p scancraft plane_cut` — 22 passed, 2 failed (the two fault tests above; the auto-turntable
+guard and all 21 pre-existing plane_cut tests passed). With the new check but the switch's
+pairing removed, the auto-turntable test failed as quoted — the pairing is load-bearing. Full
+fix: the same filter 24 passed, 0 failed. Full suite: `CARGO_INCREMENTAL=0 cargo test
+--release -j4 --no-fail-fast -p scancraft-io -p scancraft -- --skip discovery` — app **1220
+passed, 0 failed, 41 ignored** (1217 before + the 3 new tests, 1308.6 s; the known
+flaky-under-load Check Pass colour-picture tests passed), scancraft-io 147 passed, e2e 1
+passed, exit 0. Windows cross-check: `cargo check --target x86_64-pc-windows-gnu -p scancraft
+--tests` exit 0. No scanner, no GPU, no Windows window here; the effect on real tracking speed
+is not measured (the reviewer's simulator measurement stands: up to 69 → 2 searches per run).

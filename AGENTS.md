@@ -1598,3 +1598,15 @@ driver 71 + revopoint 213, app 1013 passed, Windows cross-check exit 0. No Windo
   fix first; the review's B6 note (imports were never queued, the fix adds the hold) verified and kept as
   the brief prescribed. Report `docs/reports/2026-12-28-tool-states.md` "After the review". No scanner, no
   GPU, no Windows window.
+- 2026-12-28 (agent pool, branch `agent/j-20261228-085945-a4f5`, run 5) — **Second-review fix:
+  Plane Cut no longer searches the table back to back during a live capture**
+  (`docs/reports/2026-12-28-tool-states.md`, "After the second review"): `plane_cut_ready` judged
+  a table job's answer stale by point total, and a running capture's appends changed the total
+  mid-job, so the follow restarted the search in the same poll (the review measured up to 69
+  searches per 20 s run, 99 % busy frames). Staleness now reads `plane_cut_started`, cleared only
+  by the new `plane_cut_points_replaced` — every wholesale replacement of a shown pass's points
+  (`passes_changed`, and the auto-turntable switch, newly paired) — so growth never re-searches,
+  a same-count replacement is caught, and the card still refreshes once at Stop. Three tests
+  (two seen failing on the old code, one pinning the switch's pairing, seen failing without it).
+  App suite 1220 passed, 0 failed, 41 ignored; Windows cross-check exit 0. No scanner, no GPU,
+  no Windows window.
