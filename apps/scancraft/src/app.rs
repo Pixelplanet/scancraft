@@ -5647,7 +5647,12 @@ impl ScanCraftApp {
                 }
             }
             Tool::SelectPoints => {
+                // The card stays open while the apply runs and when it refuses: the refusal asks
+                // the user to adjust the marks or "What goes", which needs the card and its marks
+                // (review finding 6). A successful apply closes it in `poll_jobs`, as the other
+                // Clean tools close on Apply.
                 self.apply_select();
+                return;
             }
             Tool::Reconstruct => {
                 let input = self.working_cloud();
@@ -5975,6 +5980,11 @@ impl ScanCraftApp {
                         self.mark_object_set(&ids);
                     }
                     self.say(Tone::Success, message);
+                    // Select Points keeps its card open while its apply runs (run_tool); a
+                    // successful one closes it here, like the other Clean tools on Apply.
+                    if self.tool == Some(Tool::SelectPoints) {
+                        self.close_tool();
+                    }
                 }
                 JobResult::PlaneCut { cut, isolated, message, choose } => self.finish_plane_cut(cut, isolated, message, choose),
                 JobResult::PlaneCutReady(start) => self.plane_cut_ready(*start),
