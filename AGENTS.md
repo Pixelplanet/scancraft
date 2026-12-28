@@ -1605,3 +1605,17 @@ driver 71 + revopoint 213, app 1013 passed, Windows cross-check exit 0. No Windo
   back 90 degrees off by shape); besides the 0.02 limit a shape-only fit from an earlier pose must find its way back (a noisy
   round part passed the limit). Replayed on the original PC: the ten recordings unchanged with 0 lost, the controller passes
   the return test (0 lost with 60 of every 400 pictures without print; after 600 at a stretch the slow pass is dropped, not misplaced).
+- 2026-12-28 (agent pool, branch `agent/j-20261228-153700-b422`) — **AI Object switched during a pass (F4)**
+  (`docs/reports/2026-12-28-mask-switch.md`): `CaptureSegment::live_mask_switches` records the device time of
+  the first frame processed in each new masking state and whether masking is on from there; the scan worker
+  writes an entry only when `ai_on` changes (nothing for the first frame, marker map captures or Hybrid HD;
+  the safety net's frame gets the "off" entry too, so it and `live_mask_off_from` say the same). The replay
+  judges each frame by the latest switch at or before its device time (before the first switch, the opposite
+  of it; an empty list changes nothing), runs a frame in an "off" stretch without a recorded gate unmasked
+  exactly as after `live_mask_off_from` (a recorded gate always wins), and bounds the fill-in of a gateless
+  frame in an "on" stretch to the masks and gates of its own stretch — held until the first new mask, as the
+  live worker does. Eight tests, each seen failing on the old code (Track Again after switching on without a
+  click had 0 of 49052 points; frames before a switch-on were held, frames after a switch-off cut with the
+  stale mask). Full app suite 1228 passed, 0 failed, 41 ignored; Windows cross-check exit 0 (a deliberately
+  injected error fails it, so it covers the app). Simulator and fake AI in lockstep only; no scanner, GPU or
+  Windows window.

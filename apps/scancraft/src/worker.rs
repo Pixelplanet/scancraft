@@ -706,6 +706,9 @@ pub async fn scan_worker_in(
     // time stamp), how many, and why; and whether any frame of this pass could be masked.
     let mut starved: Option<(std::time::Instant, u64, u32, &'static str)> = None;
     let mut maskable_seen = false;
+    // The live-mask state of the previous frame: a change is recorded in the capture record
+    // (`live_mask_switches`), so a replay knows which frames were masked and which were not.
+    let mut prev_ai_on: Option<bool> = None;
     let seed_markers: Vec<[f32; 4]> =
         markers.seed.as_ref().map(|m| m.markers.iter().map(|mm| [mm.position[0], mm.position[1], mm.position[2], mm.diameter_mm]).collect()).unwrap_or_default();
     // The colour-geometry rules this pass runs with: the version it records (the per-pass override
@@ -912,6 +915,21 @@ pub async fn scan_worker_in(
             }
         }
         let ai_on = (live_ai.is_enabled() || mask_waits) && !map_capture && mask_off.is_none();
+        // AI Object switched during the pass: record the device time of the first frame processed
+        // in the new state and the new state, so a replay knows which frames were masked. Nothing
+        // for the first frame, so a pass without a switch keeps its record as it is; a marker map
+        // capture is never masked and records nothing either. The safety net above fires before
+        // this, so its frame gets the "off" entry as well — both say the same.
+        if prev_ai_on.is_some_and(|was| was != ai_on) {
+            if let Some((c, seg)) = capture.as_ref() {
+                if let Ok(mut log) = c.lock() {
+                    if let Some(s) = log.record.captures.get_mut(*seg) {
+                        s.live_mask_switches.push((frame.timestamp_ms, ai_on));
+                    }
+                }
+            }
+        }
+        prev_ai_on = Some(ai_on);
         match mask_off.as_deref() {
             Some(why) if live_ai.is_enabled() && !map_capture => {
                 if !mask_off_said {
