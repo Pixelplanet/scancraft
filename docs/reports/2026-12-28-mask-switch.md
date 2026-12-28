@@ -20,25 +20,25 @@ Checklist:
 - [x] 2. Worker:  (commit `6786a9f7`) remember `ai_on` of the previous frame, add an entry only when it changes, at
   `frame.timestamp_ms` (the tracking log's `device_ms`); nothing for the first frame, nothing for
   marker map captures; the safety net's `live_mask_off_from` frame also gets an "off" entry
-- [x] 3. Replay: the latest switch  (commit pending) at or before a frame's device time decides its state; before
+- [x] 3. Replay: the latest switch  (commit `4cb0e0b9`) at or before a frame's device time decides its state; before
   the first switch the state is the opposite of that switch; an empty list leaves everything as
   it is today
-- [x] 4. Replay: a frame in an "off" stretch  (commit pending) without a recorded gate gets `session_masks = None`,
+- [x] 4. Replay: a frame in an "off" stretch  (commit `4cb0e0b9`) without a recorded gate gets `session_masks = None`,
   exactly as after `live_mask_off_from` — the normal unmasked path with
   `registers_cut = Some(false)`, so `basis_changed` resets the support history at the same frame;
   a recorded gate always wins over the switch list
-- [ ] 5. Replay: a frame in an "on" stretch without a gate — neither the `in_order` search nor
+- [x] 5. Replay: a frame in an "on" stretch  (this commit) without a gate — neither the `in_order` search nor
   `between_unfused` may use a mask or gate from before the latest switch to on; the frame is held
   if there is no newer mask (the live worker drops its mask when switched off and holds until a
   new one arrives)
-- [x] Test 1:  (commit pending) Everything, >= 5 frames, switch to Only the Object, click, >= 5 more — replay with
+- [x] Test 1:  (commit `4cb0e0b9`) Everything, >= 5 frames, switch to Only the Object, click, >= 5 more — replay with
   `ReplayFrames::Logged` replays all logged rows, 0 missing, poses agree, point count is the live
   pass's
-- [x] Test 2:  (commit pending) Only the Object with a click, then switch to Everything — the same checks; the
+- [x] Test 2:  (commit `4cb0e0b9`) Only the Object with a click, then switch to Everything — the same checks; the
   later frames bring points outside the mask
-- [x] Test 3:  (commit pending) on, off, on again — frames without a gate after the second "on" are held until its
+- [x] Test 3:  (commit `4cb0e0b9`) on, off, on again — frames without a gate after the second "on" are held until its
   first new mask
-- [x] Test 4:  (commit pending) switch to Only the Object without a click, stop, Track Again — the result has the
+- [x] Test 4:  (commit `4cb0e0b9`) switch to Only the Object without a click, stop, Track Again — the result has the
   points from before the switch, not 0
 - [ ] Guard: a pass without a switch writes no `live_mask_switches`; the existing masked replay
   tests pass unchanged
@@ -81,3 +81,15 @@ without the field: the key lands in `CaptureSegment::other` and the replay ignor
   off-stretch frames and the gateless frame in as track-only from the gates before the switch
   (`between_unfused` unbounded).
 
+## Notes on the implementation
+
+- `basis_at` (the basis a synthesized fill-in gate gets) is deliberately NOT bounded by the
+  switch list: the brief bounds only the `in_order` search and `between_unfused`, and the basis
+  of a gate says nothing about which mask may cut the frame. A gateless frame in an "on" stretch
+  still takes the basis of the latest gate at or before it, as before.
+- The uncertain-stretch check (`frame_map.uncertain_lives_at`) is unchanged and still runs first;
+  the switch bounds apply to the fill-in after it.
+- In `ReplayFrames::Logged` a frame the live worker held has no tracking row and is skipped as
+  "not used live" before the mask branch, on old and new code alike; the on-stretch fill-in bounds
+  (item 5) matter in `ReplayFrames::All` (Track Again), which feeds those frames — that is what
+  the two hand-built tests pin.

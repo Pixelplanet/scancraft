@@ -890,11 +890,17 @@ pub(crate) fn replay_log(
 
         /// The gate of a frame at `ms` without one of its own, between two that fused nothing:
         /// the first one's when both only moved the tracker, else held. `None`: one of them fused.
-        fn between_unfused(&self, ms: u64) -> Option<GateRecord> {
+        /// `from` bounds the stretch (the latest switch to on): a gate from before it belongs to a
+        /// stretch the live worker has left — it dropped its mask then — and may not fill this
+        /// frame in.
+        fn between_unfused(&self, ms: u64, from: Option<u64>) -> Option<GateRecord> {
             use scancraft_io::live_mask::GateDecision;
             let i = self.bases.partition_point(|&(f, _)| f <= ms);
             let gate = |i: usize| self.bases.get(i).and_then(|(f, _)| self.gates.get(f)).copied();
             let (before, after) = (gate(i.checked_sub(1)?)?, gate(i)?);
+            if from.is_some_and(|f| self.bases[i - 1].0 < f) {
+                return None;
+            }
             if before.decision == GateDecision::Masked || after.decision == GateDecision::Masked {
                 None
             } else if before.decision == GateDecision::TrackOnly && after.decision == GateDecision::TrackOnly {
@@ -1196,6 +1202,14 @@ pub(crate) fn replay_log(
             } else {
                 Some(mask_switches.iter().rfind(|&&(t, _)| t <= frame.timestamp_ms).map_or(!mask_switches[0].1, |&(_, on)| on))
             };
+            // The start of the current "on" stretch when it began with a switch: masks and gates
+            // from before it belong to a stretch the live worker has left (it dropped its mask
+            // when it switched off and holds until a new one arrives) and may not fill this frame
+            // in. Before the first switch (the session began masked) there is no bound.
+            let on_from: Option<u64> = match switch_on {
+                Some(true) => mask_switches.iter().rfind(|&&(t, _)| t <= frame.timestamp_ms).map(|&(t, _)| t),
+                _ => None,
+            };
             // A frame in an "off" stretch without a recorded gate runs unmasked, exactly as after
             // `live_mask_off_from`: the normal path with `registers_cut = Some(false)`, so
             // `basis_changed` resets the support history at the same frame as live. A recorded
@@ -1289,12 +1303,13 @@ pub(crate) fn replay_log(
                                 return true;
                             }
                         }
-                        if let Some(g) = tuning.fill_gates.then(|| sm.between_unfused(frame.timestamp_ms)).flatten() { g } else {
+                        if let Some(g) = tuning.fill_gates.then(|| sm.between_unfused(frame.timestamp_ms, on_from)).flatten() { g } else {
                             // ReplayFrames::All on a frame skipped as newer live: the latest prior mask,
                             // on the basis the live pass was on at that point (the latest gate at or
                             // before the frame; before the first gate, the first one's) and eroded by
-                            // the mask's age as the live pass did.
-                            match sm.in_order.iter().rfind(|&&(dev, _)| dev <= frame.timestamp_ms) {
+                            // the mask's age as the live pass did. A mask from before the latest
+                            // switch to on (`on_from`) is not used: the live worker dropped it then.
+                            match sm.in_order.iter().rfind(|&&(dev, _)| dev <= frame.timestamp_ms && on_from.is_none_or(|f| dev >= f)) {
                                 Some(&(dev, seq)) => {
                                     let basis = sm.basis_at(frame.timestamp_ms);
                                     // The mask's age in frames: the live numbers of the two frames.
@@ -2911,6 +2926,89 @@ mod live_frame_map_tests {
 
     fn skipped(r: &PassReplay, why: &str) -> usize {
         r.skipped.get(why).copied().unwrap_or(0)
+    }
+
+    /// Injects `live_mask_switches` into the session's record as plain JSON, so these tests also
+    /// run against a build without the field: the key lands in `other` there and the replay
+    /// ignores it — the old behaviour they pin down.
+    fn with_switches(log: &mut crate::capture::CaptureLog, switches: &[(u64, bool)]) {
+        let mut v = serde_json::to_value(&log.record).unwrap();
+        v["captures"][0]["live_mask_switches"] =
+            serde_json::Value::Array(switches.iter().map(|&(t, on)| serde_json::json!([t, on])).collect());
+        log.record = serde_json::from_value(v).unwrap();
+    }
+
+    /// F4 (2026-12-28): AI Object switched during a session. A frame in an "on" stretch without a
+    /// gate of its own may not be cut with a mask from before the latest switch to on — the live
+    /// worker dropped its mask when it switched off and holds until a new one arrives. A frame in
+    /// an "off" stretch without a gate runs unmasked, as live.
+    #[test]
+    fn a_frame_without_a_gate_after_a_switch_to_on_is_held_until_the_first_new_mask() {
+        // 20 frames, even 66 ms from 1000. Masked 1-5 (mask 0), switch off at frame 6, unmasked
+        // 6-10 (rows, no gates), switch on at frame 11, frame 11 never looked at live (no row, no
+        // gate), held 12-15 (Hold gates), mask 1 answers frame 16, masked 16-20.
+        let stamps: Vec<u64> = (1..=20u64).map(|i| 1000 + i * 66).collect();
+        let at = |live: u64| stamps[(live - 1) as usize];
+        let rows: Vec<(u64, u64)> = (1..=20u64).filter(|&l| !(11..=15).contains(&l)).map(|l| (l, at(l))).collect();
+        let gates: Vec<(u64, GateDecision, u64, u64)> = (1..=20u64)
+            .filter(|&l| !(6..=11).contains(&l))
+            .map(|l| {
+                if l <= 5 {
+                    (l, GateDecision::Masked, 0, 1)
+                } else if l <= 15 {
+                    (l, GateDecision::Hold, NO_MASK_SEQ, 0)
+                } else {
+                    (l, GateDecision::Masked, 1, 16)
+                }
+            })
+            .collect();
+        let (dir, mut log) = session("switch-on", &stamps, &rows, &gates, &[(0, 1, at(1)), (1, 16, at(16))]);
+        with_switches(&mut log, &[(at(6), false), (at(11), true)]);
+        let tuning = ReplayTuning { fill_gates: true, ..Default::default() };
+        let run = replay_log(&log, &dir, 1, None, ReplayFrames::All, &tuning).unwrap();
+        // 15 rows: the masked and unmasked stretches. The five frames after the second switch to
+        // on are held until mask 1 arrives — frame 11 among them, though it has no gate of its
+        // own: the mask from before the switch may not be used.
+        assert_eq!(run.rows.len(), 15, "{:?}", run.skipped);
+        assert_eq!(skipped(&run, HELD_BY_MASK), 5, "{:?}", run.skipped);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// F4: the same bound for `between_unfused` — a gateless frame after a switch to on is not
+    /// judged by the gates from before it.
+    #[test]
+    fn a_frame_without_a_gate_after_a_switch_to_on_is_not_judged_by_gates_from_before_it() {
+        // 12 frames, even 66 ms from 1000. Masked 1-3 (mask 0), track-only 4-5 (mask 0, lagging),
+        // switch off at frame 6, unmasked 6-8 (rows, no gates), switch on at frame 9, frame 9
+        // never looked at live (no row, no gate), mask 1 answers frame 10 already lagging:
+        // track-only 10-12.
+        let stamps: Vec<u64> = (1..=12u64).map(|i| 1000 + i * 66).collect();
+        let at = |live: u64| stamps[(live - 1) as usize];
+        let rows: Vec<(u64, u64)> =
+            (1..=12u64).filter(|&l| (1..=3).contains(&l) || (6..=8).contains(&l)).map(|l| (l, at(l))).collect();
+        let gates: Vec<(u64, GateDecision, u64, u64)> = (1..=12u64)
+            .filter(|&l| !(6..=9).contains(&l))
+            .map(|l| {
+                if l <= 3 {
+                    (l, GateDecision::Masked, 0, 1)
+                } else if l <= 5 {
+                    (l, GateDecision::TrackOnly, 0, 1)
+                } else {
+                    (l, GateDecision::TrackOnly, 1, 10)
+                }
+            })
+            .collect();
+        let (dir, mut log) = session("switch-track-only", &stamps, &rows, &gates, &[(0, 1, at(1)), (1, 10, at(10))]);
+        with_switches(&mut log, &[(at(6), false), (at(9), true)]);
+        let tuning = ReplayTuning { fill_gates: true, ..Default::default() };
+        let run = replay_log(&log, &dir, 1, None, ReplayFrames::All, &tuning).unwrap();
+        // Frame 9 has no gate of its own: between the track-only gates of the two stretches the
+        // old code followed it (with the gate from before the switch); now it is held until
+        // mask 1. Followed are the five track-only frames of the two stretches (4-5 and 10-12).
+        assert_eq!(run.rows.len(), 6, "{:?}", run.skipped);
+        assert_eq!(skipped(&run, "followed without fusing (object mask)"), 5, "{:?}", run.skipped);
+        assert_eq!(skipped(&run, HELD_BY_MASK), 1, "{:?}", run.skipped);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
