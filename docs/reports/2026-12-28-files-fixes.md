@@ -13,6 +13,10 @@ Checklist (a line is ticked only when it is done, tested, committed and pushed):
 - [x] 5. A deleted pass in a bundle's working folder is not an unsaved change (commit `433cc6af`)
 - [x] Final check A: `cargo test --release -j 4 -p scancraft-io -p scancraft -- --skip discovery` green (exit 0; app 1208 passed / 0 failed / 41 ignored, e2e 1, io 151)
 - [x] Final check B: `cargo check --target x86_64-pc-windows-gnu -p scancraft --tests` green (exit 0, verified from a cleaned app target)
+- [x] Review finding 1 (HIGH): a new recording in a deleted pass's folder is an unsaved change again, asked about at the next start (commits `1c52f610`, `f2e42617`)
+- [x] Review finding 2 (MEDIUM): bundles already saved without results open without phantom output records and save without them (commit `1c52f610`)
+- [x] Review round final check A: full release run on the final tree, exit 0 (app 1209 passed / 0 failed / 41 ignored, e2e 1, io 153)
+- [x] Review round final check B: `cargo check --target x86_64-pc-windows-gnu -p scancraft --tests` exit 0 on the final tree
 
 ## 1. Check Pass ignores `p.meta.unread`
 
@@ -174,3 +178,85 @@ helpers.
   app bin (`main.rs`, the whole app with the new tests) and the e2e integration test for
   x86_64-pc-windows-gnu, both with `--emit=dep-info,metadata`, plus the build script and every
   dependency crate (scancraft-io among them). No Windows machine here — a cross-check, not a run.
+
+## After the review
+
+An independent review of `90f92a4..e3eaca73` (its branch `agent/j-20261228-065442-a232`, nothing of
+it merged) found two problems. Both hold in the code and both are fixed — finding 1 in `1c52f610`
+with the app test in `f2e42617`, finding 2 in `1c52f610` — each with a test seen failing without
+its fix.
+
+### 1. HIGH: a new recording in a deleted pass's folder was removed unasked at the next start
+
+**Holds.** `workdir::changed_files` skipped every file of a pass named in `deleted_passes`, in the
+walk and in the entries-not-seen extend. After delete-and-save, Undo, Continue Pass (the recording
+goes to `pass-<id>/raw-1.bin`, `capture.json` updated) and a stop before the next save, the project
+file on disk still listed the pass as deleted, so all of its files were ignored, the folder read as
+clean and `check_leftovers` removed it with `discard_quietly` — the new recording was the only copy
+of that scan.
+
+**Fix.**
+- `bundle::write` (save back) records the state of every file of a deleted pass although it goes
+  into no bundle: the recorded entry is reused when the file is unchanged since it was taken
+  (nothing hashed then), hashed fresh otherwise (`state_of_left_out_file`).
+- `workdir::changed_files` compares against that state instead of filtering: unchanged since the
+  save is not a change, new or updated after it is. A recorded file of a deleted pass that is gone
+  from the folder stays filtered (nothing of it is left to recover). A folder last saved by a
+  version that recorded no such state reads every file of a deleted pass as new — kept and asked
+  about, never removed unasked (the safe direction; the old false positive returns only for
+  leftovers older builds left).
+
+**Tests.** `a_file_written_into_a_deleted_pass_folder_after_the_save_is_an_unsaved_change` (io):
+a clean save after deleting pass 2 leaves nothing to recover; a new `pass-2/raw-1.bin` and an
+updated `pass-2/keyframes.bin` written after it are listed (an unchanged `pass-2/keep.txt` is not),
+and the orphaned leftover is offered with them. Seen failing two ways: with only the old filter
+restored it reports `changed: []` (the folder would be discarded unasked — the reviewer's
+scenario); with only the old `save_back` the clean save itself reads as changes. And
+`a_recording_written_into_a_deleted_pass_folder_after_the_save_is_asked_about_at_the_next_start`
+(app, the reviewer's scenario through the app): delete pass 2, save, write a recording and an
+update into `pass-2/`, crash — the next start lists the folder with its changed files and asks.
+Seen failing on the old code with the reviewer's own proof: `Orphaned { changed: [],
+bundle_changed: false }`.
+
+### 2. MEDIUM: bundles already saved without results still warned and still carried the entries
+
+**Holds.** The previous fix was only in the writer; the reader was unchanged. A bundle an older
+version saved with the results off carries a project file whose output records name files that are
+not in the bundle: every open warned ("Could not read the merged model, the mesh … open the project
+again to retry" — retrying cannot help) and every save carried the phantom entries again
+(`unread.kept_outputs`).
+
+**Fix**, at the extraction choke point rather than in the app's reader, so every reader benefits
+(open, Add Project, read-only, replay all unpack through `Bundle::extract_to`): when the manifest
+says `contents.results = false`, `extract_to` drops the output records whose files are not in the
+bundle (`drop_dangling_outputs`) and records the rewritten project file's own state, as
+`Source::Stripped` does on a save, so a clean open shows no unsaved change. A bundle whose manifest
+means to hold the results (or has none) keeps its records — a file missing there is a real loss and
+must still warn — and so does a record whose file is in the bundle after all.
+
+**Test.** `a_bundle_an_older_version_saved_without_results_opens_without_phantom_output_records`
+(io), with a hand-built old-shape bundle (project file names merged + mesh, no outputs entries,
+manifest `results = false`): opening drops the records, the rewritten project file is not an
+unsaved change, a save with the results included carries none and `verify` is clean; the
+`results = true` gate and the file-present case keep their records. Seen failing on the old code
+(the dangling records stay). No app test was added: building the old-shape bundle needs the `zip`
+crate, which the app does not depend on; the app-level warning path is pinned by the existing
+`audit_tests.rs` tests.
+
+### Also
+
+- The review's not-counted note is unchanged and still safe: after a bundle Save without results,
+  `outputs/*.ply` in the working folder read as unsaved changes at the next start (the folder is
+  asked about, not removed unasked). The `Source::Stripped` comment that overclaimed ("a clean save
+  shows no unsaved change") now says so for the project file only (`f2e42617`).
+- Known limit, stated here rather than fixed: a working folder recovered from a crash of an older
+  build whose bundle was saved without results still carries its dangling output records until the
+  next save (fresh opens are fixed); and a folder last saved by an older build reads every file of
+  a deleted pass as an unsaved change (asked about, never removed unasked).
+- Verification of this round (final tree `f2e42617`): `scancraft-io --lib` 153 passed / 0 failed;
+  final check A `cargo test --release -j4 --no-fail-fast -p scancraft-io -p scancraft -- --skip
+  discovery` exit 0 — app bin 1209 passed / 0 failed / 41 ignored (2 discovery tests filtered out;
+  1208 + the new app test), e2e_pipeline_test 1 passed, scancraft-io lib 153 passed / 0 failed,
+  real_scans ignored (needs the published test set); final check B
+  `cargo check --target x86_64-pc-windows-gnu -p scancraft --tests` exit 0. No Windows machine, no
+  window, no scanner here.
