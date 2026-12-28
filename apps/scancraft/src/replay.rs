@@ -1028,6 +1028,10 @@ pub(crate) fn replay_log(
         // found no colour or depth image from the session's start, `worker.rs`): no gate records.
         // `live_mask_off_from` is a live frame number: its device time comes from the map.
         let mask_off_from = s.and_then(|s| s.live_mask_off_from).and_then(|live| frame_map.device_of(live));
+        // `live_mask_switches`: AI Object switched during the session — the device time of the
+        // first frame processed in each new state and whether masking is on from there. Empty (or
+        // the field missing, in older records): every frame is judged as before.
+        let mask_switches: &[(u64, bool)] = s.map_or(&[], |s| s.live_mask_switches.as_slice());
         // The live frames of this session, in order, by device time stamp.
         let logged: Vec<u64> = log.rows.iter().filter(|r| r.segment as usize == seg).map(|r| r.device_ms).collect();
         // Their arrival times, to know which of them came right after a pause.
@@ -1184,7 +1188,22 @@ pub(crate) fn replay_log(
                 *skipped.entry(why).or_default() += 1;
                 return true;
             }
-            let session_masks = all_masks.filter(|_| mask_off_from.is_none_or(|from| frame.timestamp_ms < from));
+            // The state the switch list puts this frame in: the latest switch at or before its
+            // device time decides; before the first switch the state is the opposite of that
+            // switch. `None` with an empty list: everything as before.
+            let switch_on: Option<bool> = if mask_switches.is_empty() {
+                None
+            } else {
+                Some(mask_switches.iter().rfind(|&&(t, _)| t <= frame.timestamp_ms).map_or(!mask_switches[0].1, |&(_, on)| on))
+            };
+            // A frame in an "off" stretch without a recorded gate runs unmasked, exactly as after
+            // `live_mask_off_from`: the normal path with `registers_cut = Some(false)`, so
+            // `basis_changed` resets the support history at the same frame as live. A recorded
+            // gate always wins over the switch list.
+            let recorded_gate_any = all_masks.and_then(|sm| sm.gates.get(&frame.timestamp_ms).copied());
+            let session_masks = all_masks
+                .filter(|_| mask_off_from.is_none_or(|from| frame.timestamp_ms < from))
+                .filter(|_| switch_on != Some(false) || recorded_gate_any.is_some());
             if has_rgb {
                 if pairs.contains_key(&frame.timestamp_ms) {
                     color_logged += 1;

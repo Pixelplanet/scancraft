@@ -1270,6 +1270,118 @@ fn stop_save_replay(app: &mut ScanCraftApp, folder: &std::path::Path, id: u32) -
     (live_rows, live_pts, r)
 }
 
+/// The exact-replay checks every switch test makes: every logged row replayed, none missing,
+/// the poses the live ones, and as many points fused.
+fn check_exact_replay(live_rows: usize, live_pts: usize, r: &crate::replay::PassReplay) {
+    assert!(r.ai_masked_sessions.is_empty(), "live_mask.bin recorded so the replay is masked: {:?}", r.ai_masked_sessions);
+    let c = r.comparison.expect("comparison available");
+    assert_eq!((r.rows.len(), r.missing), (live_rows, 0), "{:?}", r.skipped);
+    assert!(c.max_translation_mm < 0.05 && c.max_rotation_deg < 0.01 && c.state_differs == 0, "{c:?}");
+    assert_eq!(r.tracker.fused_points().len(), live_pts, "the replay fused the live pass's points: {:?}", r.skipped);
+}
+
+#[test]
+fn switching_to_only_the_object_mid_pass_replays_the_frames_before_it_unmasked() {
+    // Everything, then Only the Object with a click: the frames before the switch have no gate
+    // and no earlier mask. They were captured whole and must replay whole.
+    let (dir, folder, mut app) = switching_app("switch-on", false);
+    app.start_scan();
+    pump(&mut app, LIMIT, "capture running", &|a| a.capture == Capture::Running);
+    let id = app.active_pass.unwrap();
+    pump(&mut app, LIMIT, "unmasked frames tracked", &|a| logged(a, id) >= 5);
+    assert_eq!(app.object_choice_fixed(), None, "Full-field HD allows the switch mid-pass");
+    app.choose_only_object(true);
+    pump(&mut app, LIMIT, "frames held for the click", &|a| held(a, id) >= 2);
+    app.trigger_live_ai(CLICK);
+    pump(&mut app, LIMIT, "masked frames tracked", &|a| logged(a, id) >= 10);
+    let (live_rows, live_pts, r) = stop_save_replay(&mut app, &folder, id);
+    check_exact_replay(live_rows, live_pts, &r);
+    let switches = saved_switches(&folder, id);
+    assert_eq!(switches.len(), 1, "one switch recorded: {switches:?}");
+    assert!(switches[0].1, "switched on: {switches:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn switching_back_to_everything_mid_pass_replays_the_frames_after_it_unmasked() {
+    // Only the Object with a click, then Everything: the frames after the switch have no gate but
+    // an earlier mask. They were captured whole and must replay whole, not cut with the old mask.
+    let (dir, folder, mut app) = switching_app("switch-off", true);
+    app.start_scan();
+    pump(&mut app, LIMIT, "capture running", &|a| a.capture == Capture::Running);
+    let id = app.active_pass.unwrap();
+    pump(&mut app, LIMIT, "frames held for the click", &|a| held(a, id) >= 2);
+    app.trigger_live_ai(CLICK);
+    pump(&mut app, LIMIT, "masked frames tracked", &|a| logged(a, id) >= 5);
+    let masked_pts = live_points(&app, id);
+    assert_eq!(app.object_choice_fixed(), None, "Full-field HD allows the switch mid-pass");
+    app.choose_only_object(false);
+    pump(&mut app, LIMIT, "unmasked frames tracked again", &|a| logged(a, id) >= 10);
+    let (live_rows, live_pts, r) = stop_save_replay(&mut app, &folder, id);
+    assert!(live_pts > masked_pts, "the frames after the switch brought points outside the mask: {masked_pts} -> {live_pts}");
+    check_exact_replay(live_rows, live_pts, &r);
+    let switches = saved_switches(&folder, id);
+    assert_eq!(switches.len(), 1, "one switch recorded: {switches:?}");
+    assert!(!switches[0].1, "switched off: {switches:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn switching_off_and_on_again_mid_pass_replays_each_stretch_as_it_was_captured() {
+    // On with a click, off, on again with a new click: the off stretch was captured whole, and
+    // after the second switch to on the live worker dropped its mask and held until the new click.
+    let (dir, folder, mut app) = switching_app("switch-on-off-on", true);
+    app.start_scan();
+    pump(&mut app, LIMIT, "capture running", &|a| a.capture == Capture::Running);
+    let id = app.active_pass.unwrap();
+    pump(&mut app, LIMIT, "frames held for the click", &|a| held(a, id) >= 2);
+    app.trigger_live_ai(CLICK);
+    pump(&mut app, LIMIT, "masked frames tracked", &|a| logged(a, id) >= 4);
+    app.choose_only_object(false);
+    pump(&mut app, LIMIT, "unmasked frames tracked", &|a| logged(a, id) >= 8);
+    app.choose_only_object(true);
+    let held_before = held(&app, id);
+    pump(&mut app, LIMIT, "frames held after the second switch", &|a| held(a, id) >= held_before + 2);
+    app.trigger_live_ai(CLICK);
+    pump(&mut app, LIMIT, "masked frames tracked again", &|a| logged(a, id) >= 12);
+    let (live_rows, live_pts, r) = stop_save_replay(&mut app, &folder, id);
+    check_exact_replay(live_rows, live_pts, &r);
+    let switches = saved_switches(&folder, id);
+    assert_eq!(switches.len(), 2, "two switches recorded: {switches:?}");
+    assert!(!switches[0].1 && switches[1].1, "off, then on: {switches:?}");
+    assert!(switches[0].0 < switches[1].0, "in order: {switches:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn track_again_after_switching_to_only_the_object_without_a_click_keeps_the_earlier_points() {
+    // Everything, then Only the Object with no click before Stop: the live pass holds the later
+    // frames and keeps the earlier points. Track Again must find those points too, not none.
+    let (dir, _folder, mut app) = switching_app("switch-no-click", false);
+    app.start_scan();
+    pump(&mut app, LIMIT, "capture running", &|a| a.capture == Capture::Running);
+    let id = app.active_pass.unwrap();
+    pump(&mut app, LIMIT, "unmasked frames tracked", &|a| logged(a, id) >= 5);
+    let before = live_points(&app, id);
+    assert!(before > 0, "the pass fused points before the switch");
+    assert_eq!(app.object_choice_fixed(), None, "Full-field HD allows the switch mid-pass");
+    app.choose_only_object(true);
+    pump(&mut app, LIMIT, "frames held without a click", &|a| held(a, id) >= 3);
+    app.stop_scan();
+    pump(&mut app, LIMIT, "capture stopped", &|a| a.capture == Capture::Idle);
+    settle_capture(&mut app, id);
+    recorded(&app, id);
+    app.open_track_again(id);
+    assert!(app.track_again.is_some(), "the card opens: {}", app.status);
+    app.run_track_again();
+    wait_for_jobs(&mut app, Duration::from_secs(300));
+    assert!(app.track_again_waits(), "a result waits: {}", app.status);
+    let points = app.track_again.as_ref().unwrap().proposal.as_ref().unwrap().result.points.len();
+    assert!(points >= before, "Track Again found the points from before the switch, not 0: {points} < {before}");
+    app.reject_tracked();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn a_pass_without_a_switch_records_no_live_mask_switches() {
     // Everything throughout, and Only the Object throughout: neither writes the field, so their
