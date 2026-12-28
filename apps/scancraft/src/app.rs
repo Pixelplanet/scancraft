@@ -14662,6 +14662,28 @@ pub(crate) mod tests {
         assert_eq!(total_after, kept.len(), "the count follows the new points");
     }
 
+    /// The points change while the "Finding the table" job runs (a check result applied
+    /// mid-job): the job holds the clouds it started with, so its answer must not be taken as
+    /// fresh — the follow starts the search again on the current points.
+    #[test]
+    fn plane_cut_re_searches_when_the_points_change_while_the_job_runs() {
+        let mut app = app();
+        add_fixed_pass(&mut app, 1, plate_with_clutter(4.0), Transform::default());
+        app.settings.plane_isolate = false;
+        app.open_tool(Tool::PlaneCut);
+        assert!(app.busy.is_some(), "the first search is running");
+        let kept: Vec<Point3D> = app.passes[0].layer.cloud.points.iter().filter(|p| p.position[2] < 2.5).cloned().collect();
+        app.passes[0].layer = CloudLayer::new(PointCloud::from_points(kept.clone()), app.generation());
+        app.passes_changed(&[1], "Discarded frame 3");
+        finish_job(&mut app);
+        assert_eq!(
+            app.plane_cut.as_ref().unwrap().total,
+            kept.len(),
+            "the state was made on the current points, not the ones the first job held"
+        );
+        assert_eq!(app.plane_apply_blocked(), None, "{}", app.status);
+    }
+
     /// The safety net: the review's table-less object's flat top passes `find_table`, but the cut
     /// would delete most of the scan and most of that is the object's body below the face. Plane
     /// Cut starts at the grid instead; Find Table, the user's own request, still puts it on the
