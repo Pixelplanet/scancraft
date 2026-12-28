@@ -1784,14 +1784,14 @@ mod tests {
 
     #[test]
     fn cg_tracker_spec_parses_and_refuses_unknown_keys() {
-        let o = parse_cg_tracker("kappa=2.5,keep_share=0.5,fit_weight=3").unwrap();
+        let o = parse_cg_tracker("kappa=2.5,keep_share=0.5,fit_weight=8").unwrap();
         assert_eq!(o.kappa, Some(2.5));
         assert_eq!(o.keep_share, Some(0.5));
         let mut cfg = scancraft_slam::TrackerConfig::default();
         o.apply(&mut cfg);
         assert_eq!(cfg.joint_colour.kappa, 2.5);
         assert_eq!(cfg.joint_colour.keep_share, 0.5);
-        assert_eq!(cfg.joint_colour.fit_weight, 3.0);
+        assert_eq!(cfg.joint_colour.fit_weight, 8.0);
         // Untouched keys keep their defaults.
         let o = parse_cg_tracker("kappa=1.0").unwrap();
         let mut cfg = scancraft_slam::TrackerConfig::default();

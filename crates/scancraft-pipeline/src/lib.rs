@@ -1904,7 +1904,7 @@ impl ColourGeometryOptions {
 
     /// The options a capture record's `colour_geometry_version` stands for (S6 of the plan):
     /// 0 — or a record without the field — is off; 1 is S1 on turntable Color passes
-    /// (`recommended()`). Version 2 adds joint registration with landmark depths and weight 8.
+    /// (`recommended()`). Version 2 adds joint registration with landmark depths and weight 3.
     /// An unknown version is an error, not off: replaying a pass with
     /// different rules than it ran with would silently give different poses.
     pub fn for_capture_version(version: u8) -> Result<Self, String> {
@@ -2275,7 +2275,7 @@ mod tests {
         assert!(!v1.joint);
         let v2 = ColourGeometryOptions::for_capture_version(2).unwrap();
         assert_eq!(v2, ColourGeometryOptions { joint: true, ..v1 });
-        assert_eq!(scancraft_slam::TrackerConfig::default().joint_colour.fit_weight, 8.0);
+        assert_eq!(scancraft_slam::TrackerConfig::default().joint_colour.fit_weight, 3.0);
         assert!(ColourGeometryOptions::for_capture_version(7).is_err(), "an unknown version must not replay as off");
     }
 

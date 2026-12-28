@@ -106,7 +106,7 @@ impl Default for JointColourConfig {
         Self {
             sigma_geo_mm: 0.5,
             kappa: 4.0,
-            fit_weight: 8.0,
+            fit_weight: 3.0,
             sigma_px_min: 1.0,
             sigma_px_max: 3.0,
             huber_sigmas: 1.5,
