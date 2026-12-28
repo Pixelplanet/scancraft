@@ -1260,8 +1260,9 @@ impl Tracker {
         self.joint_return = enabled;
     }
 
-    /// The frame about to be registered is placed by shape alone in a pass that colour has led: a
-    /// pose its own surface does not hold is dropped.
+    /// The frame about to be registered is placed by shape alone in a pass that colour has led: only
+    /// what moved places it (the still background would hold it at "no motion"), and a pose its own
+    /// surface does not hold is dropped.
     pub fn set_shape_must_hold(&mut self, enabled: bool) {
         self.shape_must_hold = enabled;
     }
@@ -2122,6 +2123,20 @@ impl Tracker {
         }
 
         let target = self.registration_model.target();
+        // Earlier frames counted the background among their inliers: the limits take the share of
+        // it that is left.
+        let (mut whole, mut kept) = (None, 1.0);
+        if self.shape_must_hold {
+            if let Some(unmoved) = self.unmoved_points(&source, depth) {
+                let moved = joint::moved_points(&source, Some(&unmoved));
+                kept = moved.len() as f64 / source.len().max(1) as f64;
+                whole = Some(std::mem::replace(&mut source, moved));
+                self.registration_limit = ((self.registration_limit as f64 * kept) as usize).max(MIN_ALIGN_SURFELS);
+                if source.len() < self.registration_limit {
+                    return self.reject_registration(0, f32::INFINITY, 0.0);
+                }
+            }
+        }
 
         // The object alone, tracked by colour: a round or flat view fits anywhere along itself, so
         // only colour can say where it is. Without a colour pose the frame is not placed. This
@@ -2259,7 +2274,7 @@ impl Tracker {
         let mut independent_best = 0usize;
         // A far re-location needs the share of the last settled support ([`Self::reference_limit`]),
         // however long the tracker has been lost.
-        let reference_limit = self.reference_limit();
+        let reference_limit = (self.reference_limit() as f64 * kept) as usize;
         // The pending re-location rests on the colour estimate alone: every start derived from its
         // pose (the pose itself, the IMU or velocity step from it) only repeats it.
         let confirming_colour = confirming && self.unconfirmed_by_colour;
@@ -2447,7 +2462,7 @@ impl Tracker {
                 return self.reject_registration(result.inliers, result.rmse_mm, conflict);
             }
         }
-        if self.shape_must_hold && !self.shape_holds_at(&source, &target, depth, &result.pose) {
+        if self.shape_must_hold && !self.shape_holds_at(&source, &target, &result.pose) {
             return self.reject_registration(result.inliers, result.rmse_mm, conflict);
         }
 
@@ -2606,7 +2621,7 @@ impl Tracker {
         if confirming {
             self.weak_origin = (result.inliers < reference_limit).then_some(result.pose);
         }
-        self.record_acceptance(Some(result.inliers));
+        self.record_acceptance((!self.shape_must_hold).then_some(result.inliers));
         if self.support_history.len() >= SUPPORT_HISTORY {
             self.weak_origin = None;
         }
@@ -2619,6 +2634,9 @@ impl Tracker {
         let followed = self.last_fit.verdict == Some(JointVerdict::Followed);
         let hold = self.on_trial() || followed || !self.pose_led && self.weak_origin.is_some() && result.inliers < reference_limit;
         let is_keyframe = !self.track_only && !hold && self.is_new_keyframe();
+        if let Some(whole) = whole {
+            source = whole;
+        }
         if is_keyframe {
             self.joint_keyframe(&mut oriented, &mut source, Some(&target), depth);
         }
@@ -3550,6 +3568,9 @@ impl Tracker {
     /// [`TrackingStatus::visibility_conflict`]). Model points behind the measurement are just
     /// occluded and do not count; points without a measurement are skipped.
     fn visibility_conflict(&self, pose: &Transform, depth: &DepthMap, k: PinholeIntrinsics) -> f32 {
+        if self.shape_must_hold {
+            return self.moved_conflict(pose, depth, k);
+        }
         self.visibility_conflict_of(pose, depth, k, |_| true)
     }
 

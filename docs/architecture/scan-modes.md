@@ -269,9 +269,9 @@ decides (Auto). Source: [turntable-markers](../reports/2026-12-12-turntable-mark
   a minimum step) and drop colour features on depth edges — `ColorTrackerConfig::colour_geometry()`.
   New Color turntable passes record the version they ran with (`capture.json` settings
   `colour_geometry_version`: 0 or absent = off, 1 = the two rules above, 2 = these and the joint fit of
-  colour and shape, 3 = 2 with pictures without usable print placed by shape alone, 4 = 3 with that ending once colour has led the pass and two
+  colour and shape, 3 = 2 with pictures without usable print placed by shape alone, 4 = 3 with that ending once colour has led the pass, unless the part's shape holds its turn (a jar: dropped, a controller: goes on), and two
   agreeing pictures bringing the joint fit back where no motion is known; new passes and Track Again use 4: `worker::COLOUR_GEOMETRY_VERSION_FOR_NEW_PASSES`;
-  the joint fit is on by the owner's decision, version 4 follows a review and was checked on the simulator only), and a replay maps the recorded version back to the same options, so old passes replay bit-identically;
+  the joint fit is on by the owner's decision, version 4 follows a review and was checked on the simulator and on ten recorded turntable passes, not yet on the scanner), and a replay maps the recorded version back to the same options, so old passes replay bit-identically;
   `--replay-pass ... --colour-geometry <spec> --colour-diag <csv>` overrides both. Feature,
   marker, laser and DotsPose (Cross Lines + Color) passes never see it. State: simulator
   ([colour-geometry-s1](../reports/2026-12-21-colour-geometry-s1.md)) and, on 2026-12-22, replays

@@ -103,9 +103,10 @@ pub struct JointColourConfig {
     /// further apart than this.
     pub return_deg: f32,
     pub return_mm: f32,
-    /// The part's shape holds its turn ([`Tracker::shape_holds`]) when, over the last pictures the
-    /// matches decided, the direction the surface sees least has more than `holding_share` of the
-    /// information of the best-seen one. A picture placed by that shape alone needs `holds_now` of it.
+    /// The part's shape holds its turn ([`Tracker::shape_holds`]) when, in the median of the pictures
+    /// decided so far, the direction the surface sees least has more than `holding_share` of the
+    /// information of the best-seen one (three recordings of a jar: 0.005 to 0.014, two of a game
+    /// controller: 0.026 to 0.051). A picture placed by that shape alone needs `holds_now` of it.
     pub holding_share: f64,
     pub holds_now: f64,
 }
@@ -140,8 +141,8 @@ impl Default for JointColourConfig {
             still_share: 0.35,
             return_deg: 4.0,
             return_mm: 8.0,
-            holding_share: 0.03,
-            holds_now: 0.02,
+            holding_share: 0.02,
+            holds_now: 0.01,
         }
     }
 }
@@ -211,8 +212,10 @@ pub(crate) struct JointHistory {
 }
 
 const HISTORY: usize = 50;
-/// Decided frames before [`Tracker::shape_holds`] says yes.
-const HOLD_FRAMES: usize = 10;
+/// Decided frames before [`Tracker::shape_holds`] says yes (a misplaced or half-seen round part looks
+/// better held than it is), and how many it looks back at: a side of a shaped part may be round.
+const HOLD_FRAMES: usize = 30;
+const HOLD_HISTORY: usize = 1000;
 /// What moved is seen against the depth image of a keyframe this far back: against a nearer one a
 /// slow object has not moved enough to tell it from the background.
 const REFERENCE_DEG: f32 = 3.0;
@@ -392,7 +395,8 @@ impl Tracker {
     }
 
     /// The surface points (scanner frame, with normals) of the last frame, without the still
-    /// background, when the joint fit decided its pose: the colour tracker reads the depths of its
+    /// background, when the joint fit decided its pose or its shape held it
+    /// ([`Tracker::set_shape_must_hold`]): the colour tracker reads the depths of its
     /// landmarks against the surface of two frames ([`crate::surface_between`]).
     pub fn decided_surface(&self) -> &[(Vec3, Vec3)] {
         &self.joint.surface
@@ -476,7 +480,7 @@ impl Tracker {
 
     /// Per point whether its depth pixel shows the same as at an earlier keyframe; `None` when
     /// hardly any changed (or nothing is known), so that all points count alike.
-    fn unmoved_points(&self, source: &[(Vec3, Vec3)], depth: Option<(&DepthMap, PinholeIntrinsics)>) -> Option<Vec<bool>> {
+    pub(crate) fn unmoved_points(&self, source: &[(Vec3, Vec3)], depth: Option<(&DepthMap, PinholeIntrinsics)>) -> Option<Vec<bool>> {
         let cfg = &self.config.joint_colour;
         let (now, k) = depth?;
         let (_, then) = self.reference(centre(source), now)?;
@@ -497,7 +501,7 @@ impl Tracker {
         target: Option<&PlaneTarget>,
         depth: Option<(&DepthMap, PinholeIntrinsics)>,
     ) {
-        if !self.joint_colour {
+        if !self.joint_colour && !self.shape_must_hold {
             return;
         }
         if let Some((unmoved, target)) = self.unmoved_points(source, depth).zip(target) {
@@ -642,7 +646,10 @@ impl Tracker {
         }
         remember(&mut self.joint.misfit, (misfit_mm2 * 1e3).round() as usize);
         if let Some(hold) = self.last_fit.surface_hold {
-            remember(&mut self.joint.hold, (hold * 1e5).round() as usize);
+            if self.joint.hold.len() == HOLD_HISTORY {
+                self.joint.hold.pop_front();
+            }
+            self.joint.hold.push_back((hold * 1e5).round() as usize);
         }
         self.joint.returning = None;
         let now = self.frame_time_ms;
@@ -661,14 +668,26 @@ impl Tracker {
         self.joint.hold.len() >= HOLD_FRAMES && median(&self.joint.hold) as f64 * 1e-5 >= self.config.joint_colour.holding_share
     }
 
-    /// Whether the surface of this one frame holds it at `pose`, a pose found by shape alone. The
-    /// still background does not count, and a surface that fits worse than its noise says less.
-    pub(crate) fn shape_holds_at(&self, source: &[(Vec3, Vec3)], target: &PlaneTarget, depth: Option<(&DepthMap, PinholeIntrinsics)>, pose: &Transform) -> bool {
+    /// Whether the surface of this one frame, its `source` points without the still background,
+    /// holds it at `pose`, a pose found by shape alone.
+    pub(crate) fn shape_holds_at(&mut self, source: &[(Vec3, Vec3)], target: &PlaneTarget, pose: &Transform) -> bool {
         let cfg = &self.config.joint_colour;
         let none = ColourConstraints::none();
-        let unmoved = self.unmoved_points(source, depth);
-        let fit = align_joint(source, target, *pose, &[2.0], 1, Some(&cfg.fit_terms(&none, &[cfg.support_gate_px], unmoved.as_deref(), 1)));
-        surface_hold(&fit) * (cfg.sigma_geo_mm * cfg.sigma_geo_mm / fit.misfit_mm2.max(1e-9)).min(1.0) >= cfg.holds_now
+        let hold = surface_hold(&align_joint(source, target, *pose, &[2.0], 1, Some(&cfg.fit_terms(&none, &[cfg.support_gate_px], None, 1))));
+        let holds = hold >= cfg.holds_now;
+        self.last_fit.surface_hold = Some(hold as f32);
+        if holds {
+            self.joint.surface = source.to_vec();
+        }
+        holds
+    }
+
+    /// [`Tracker::visibility_conflict_of`] without the still background: the model holds that of the
+    /// first frames, which would turn with the object and hide it.
+    pub(crate) fn moved_conflict(&self, pose: &Transform, depth: &DepthMap, k: PinholeIntrinsics) -> f32 {
+        let then = self.reference(centre(&self.joint.surface), depth);
+        let mm = self.config.joint_colour.moved_mm;
+        self.visibility_conflict_of(pose, depth, k, |w| !then.is_some_and(|(at, then)| background(at, then, depth, k, w, mm)))
     }
 
     /// The first frame of a pass defines the map: its pose is right by definition, and the
@@ -702,7 +721,7 @@ fn surface_hold(fit: &JointResult) -> f64 {
     if values[5] > 0.0 { (values[0] / values[5]).max(0.0) } else { 0.0 }
 }
 
-fn moved_points(source: &[(Vec3, Vec3)], unmoved: Option<&[bool]>) -> Vec<(Vec3, Vec3)> {
+pub(crate) fn moved_points(source: &[(Vec3, Vec3)], unmoved: Option<&[bool]>) -> Vec<(Vec3, Vec3)> {
     source.iter().enumerate().filter(|(i, _)| unmoved.is_none_or(|u| !u[*i])).map(|(_, p)| *p).collect()
 }
 

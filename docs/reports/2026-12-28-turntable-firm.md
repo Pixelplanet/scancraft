@@ -329,9 +329,8 @@ joint fit judges such a picture and places it only where the measurements pin th
 Version 4 has version 2's figures in these scenes. **The price:** a lost picture here does not come back.
 On this faint print, four dark pictures end the pass, where version 3 carried on 9 degrees off. With
 full-contrast print 4 and 5 dark pictures lose 3 and 4 pictures and the pass goes on. A shaped part with
-a blank side, which version 3 may well have placed correctly by shape, is now judged by the joint fit,
-whose test by shape alone is strict (version 2 lost the five dark recordings with it). That cost is
-**not measured**: the simulator has no part with both telling shape and print.
+a blank side was judged by the joint fit too, whose test by shape alone is strict. On recordings that
+cost a game controller most of its pictures; the next section changes it.
 
 **A pass that starts on a blank side is not fixed, and on this part cannot be.** Before the first print
 the pictures are placed at "no motion", and the turn made in that time cannot be seen on a round part.
@@ -362,5 +361,42 @@ the estimator told that the pass is locating). Six rules were removed one at a t
 one test failed. In the app, a new pass is now replayed with the platter hidden and must run a joint fit,
 and Track Again of a version-0 recording must judge by the joint fit.
 
-For the owner: on recordings where every picture has print, version 4 should give version 3's poses,
-and on those with none it should too. This was read from the code, not run on the recordings.
+## Checked on the recordings: a part whose shape holds goes on by shape (still version 4)
+
+The ten turntable recordings were replayed on the original PC. As first built, version 4 gave version
+3's poses on nine of them and lost 7 pictures on F3: one estimate out of a nearly black colour picture
+was enough to go back to colour. Then the print of the five lit recordings was taken away for a while, by
+blackening the colour pictures for the tracker only (60 of every 400 from picture 150 on). The jar (C2,
+C3, C60) is round, the controller (XC, XCs) is not. Lost pictures / 95 % position error against the
+stickers in mm / largest turn error in degrees:
+
+| | Version 3 | Version 4 as first built | Version 4 now |
+|---|---|---|---|
+| C2, jar, 1211 pictures | 0 / 22.5 / 20.3 | 1056 / 0.42 / 0.4 | 1056 / 0.42 / 0.4 |
+| C3, jar, 859 | 0 / 38.4 / 34.8 | 704 / 0.94 / 1.1 | 704 / 0.94 / 1.1 |
+| C60, jar, 892 | 0 / 4.98 / 2.3 | 737 / 0.33 / 0.4 | 737 / 0.33 / 0.4 |
+| XC, controller, 1087 | 0 / 1.93 / 2.2 | 855 / 1.78 / 1.4 | 0 / 1.71 / 1.8 |
+| XCs, controller, 1298 | 0 / 2.75 / 2.1 | 1143 / 0.53 / 0.6 | 0 / 1.75 / 1.7 |
+
+Dropping is right for the jar and wrong for the controller. What changed:
+
+- **Which part may go on by shape.** Every picture the joint fit decides also says how well the surface that
+  moved holds the pose: the information of the direction it sees least, as a share of the best-seen one.
+  In the median of the pictures so far (from the 30th on) that is 0.005 to 0.014 on the jar and 0.026 to
+  0.051 on the controller. Above 0.02 the pass goes on by shape while the print is away. Two parts are few
+  to set a limit from: a part in between is dropped or carried on depending on its first pictures.
+- **Only what moved places such a picture**, and only that counts for its support and for the
+  contradiction check. With the still background in, a simulated part followed the table at "no motion"
+  and ended 29 degrees off. A picture whose own surface does not hold it (below 0.01) is dropped.
+- **The colour map goes on growing** from the pictures its shape placed, unless their own colour pose
+  disagrees by more than 0.75 degrees or 3 mm, and is no longer founded anew. Before, the views went
+  stale: on XC colour found 23 and 24 matches right after the dark stretch, 25 are asked for, and then
+  the part had turned away.
+- **One estimate is enough to go back to colour** (F2) only when colour placed one of the last five pictures.
+
+With 6 dark pictures in every 250 the controller loses none and the jar 8, 9 and 3. With 600 dark pictures
+in a row it loses 0 and 4, at most 2.5 degrees and 3.7 mm off (version 3: none, 3.3 degrees, 3.4 mm). Without blackened
+pictures all ten recordings are placed completely, with version 3's figures.
+
+Open: the jar comes back only when it again shows one of the newest colour views, so a long stretch
+without print still costs most of the pass.

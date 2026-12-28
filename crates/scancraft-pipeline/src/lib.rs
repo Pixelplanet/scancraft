@@ -489,8 +489,8 @@ pub trait PoseEstimator: Send {
     /// Before [`observe`](Self::observe): whether the joint colour + geometry fit's evidence
     /// decided this frame's pose (`None`: the joint fit was not armed).
     fn set_joint_decided(&mut self, _decided: Option<bool>) {}
-    /// Before [`observe`](Self::observe): the surface of a frame the joint fit decided
-    /// ([`Tracker::decided_surface`]; empty otherwise).
+    /// Before [`observe`](Self::observe): the surface of a frame the joint fit decided or its shape
+    /// held ([`Tracker::decided_surface`]; empty otherwise).
     fn set_decided_surface(&mut self, _surface: &[(glam::Vec3, glam::Vec3)]) {}
     /// Markers found in the frame last passed to `estimate`: centre in the rectified left image
     /// and depth (empty for estimators without markers).
@@ -1511,7 +1511,7 @@ impl PassPipeline {
                 p.observe_recovery(frame, &status);
             } else {
                 p.set_joint_decided(tracker.last_fit().verdict.filter(|_| joint_now).map(|v| v == JointVerdict::Decided));
-                p.set_decided_surface(if joint_now { tracker.decided_surface() } else { &[] });
+                p.set_decided_surface(if joint_now || p.shape_only() && p.shape_must_hold() { tracker.decided_surface() } else { &[] });
                 p.observe(frame, &status);
             }
         }
