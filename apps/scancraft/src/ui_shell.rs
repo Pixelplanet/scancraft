@@ -1310,6 +1310,15 @@ pub fn ribbon(app: &mut ScanCraftApp, ui: &mut egui::Ui, rect: Rect) {
         "outliers" => app.open_tool(Tool::Outliers),
         "strays" => app.open_tool(Tool::Strays),
         "crop" => app.open_tool(Tool::Crop),
+        "select" => {
+            // A toggle, like Plane Cut: a second click closes the card instead of reopening the
+            // tool over its own marks (open_tool starts the marks empty again).
+            if app.tool == Some(Tool::SelectPoints) {
+                app.close_tool();
+            } else {
+                app.open_tool(Tool::SelectPoints);
+            }
+        }
         "downsample" => app.open_tool(Tool::Downsample),
         "revert" => app.reset_cleaning(),
         "reconstruct" => app.open_tool(Tool::Reconstruct),
