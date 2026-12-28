@@ -16035,7 +16035,9 @@ pub(crate) mod tests {
         // while they are processed. Returns the pass's colour picture count.
         let capture = |take: bool| -> usize {
             let mut app = app();
-            simulator(&mut app, scancraft_driver::mock::MockMotion { period_ms: 30, ..Default::default() });
+            // A moving scanner (2.9° a frame): most frames store a keyframe, so several pictures
+            // are still in flight when the stop comes, not just one or two.
+            simulator(&mut app, scancraft_driver::mock::MockMotion { period_ms: 30, orbit_step_rad: 0.05, ..Default::default() });
             app.scan_config.color_texture = true;
             let frames = 12;
             let pace = MockPace::start(&app);
@@ -16068,6 +16070,7 @@ pub(crate) mod tests {
         let polled = capture(true);
         assert!(polled > 0, "the capture took colour pictures");
         let busy = capture(false);
+        eprintln!("stop pictures: polled {polled}, busy {busy}");
         assert_eq!(busy, polled, "a window that took no updates loses no picture at Stop ({busy} of {polled})");
     }
 
