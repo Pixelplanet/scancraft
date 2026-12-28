@@ -1264,6 +1264,42 @@ fn print_lost_after_colour_led_is_never_placed_by_a_guess() {
     assert!(run.lost <= 31, "{} lost", run.lost);
 }
 
+/// A part whose shape holds its turn (the desk scene's pieces, off the axis) goes on by that shape
+/// while its print is out of view: judged by the joint fit alone, as a round part is, it was lost for
+/// good (recorded game controller: 855 of 1087 pictures after 60 without print).
+#[test]
+fn a_part_whose_shape_holds_its_turn_goes_on_without_print() {
+    let _guard = RUN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let config = color_config(TurntableMode::TurntableContinuous);
+    let motion = MockMotion { turntable_step_rad: 1.0f32.to_radians(), ..MockMotion::default() };
+    let options = PipelineOptions { colour_geometry: ColourGeometryOptions::for_capture_version(4).unwrap(), ..off() };
+    let mut pipeline = pipeline_with(&config, 150.0, 450.0, &options).unwrap();
+    pipeline.force_turntable_no_support(None);
+    let mut tracker = Tracker::with_config(TrackerConfig { fusion_voxel_mm: 0.8, imu_to_sensor: Some(Quat::IDENTITY), ..TrackerConfig::default() });
+    let (mut to_truth, mut worst, mut lost, mut by_shape) = (None, 0.0f32, 0, 0);
+    for i in 1..=90 {
+        let mut frame = MockDevice::scan_frame(&config, &motion, i);
+        if (40..70).contains(&i) {
+            frame.color.as_mut().unwrap().image.data.fill(0);
+        }
+        let status = pipeline.process(&frame, &mut tracker).unwrap();
+        if i == 39 {
+            println!("shape holds: {} ({:?})", tracker.shape_holds(), tracker.last_fit().surface_hold);
+        }
+        by_shape += usize::from(pipeline.pose.as_ref().unwrap().shape_only());
+        if status.state == TrackingState::Lost {
+            lost += 1;
+            continue;
+        }
+        let truth = MockDevice::scan_truth(&config, &motion, i).rotation;
+        let est = status.current_pose.rotation;
+        worst = worst.max((*to_truth.get_or_insert_with(|| truth * est.inverse()) * est).angle_between(truth).to_degrees());
+    }
+    println!("worst {worst:.2} deg, {lost} lost, {by_shape} by shape");
+    assert!(lost == 0 && worst <= 3.0, "{lost} lost, worst {worst} deg");
+    assert!((29..=34).contains(&by_shape), "{by_shape} by shape");
+}
+
 /// Review F2: print that comes and goes every picture, from the start or later, leaves colour in
 /// the lead. Version 3 never returns to it.
 #[test]

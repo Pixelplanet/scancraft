@@ -214,6 +214,14 @@ impl ColorPoseEstimator {
         self.joint_export = on;
     }
 
+    /// Whether two poses put the surface in the same place, as closely as a colour pose must agree
+    /// with the final one before it may anchor the map.
+    fn agrees(&self, a: &Transform, b: &Transform) -> bool {
+        let pivot = self.surface.iter().map(|(p, _)| *p).sum::<Vec3>() / self.surface.len().max(1) as f32;
+        let (deg, mm) = scancraft_slam::pivot_diff(a, b, pivot);
+        deg <= self.tracker.config.anchor_agree_deg && mm <= self.tracker.config.anchor_agree_mm
+    }
+
     fn anchor_quality(&self) -> bool {
         self.last_record.is_some_and(|r| {
             r.pose.is_some() && r.inliers as usize >= self.tracker.config.anchor_min_inliers
@@ -459,6 +467,16 @@ impl PoseEstimator for ColorPoseEstimator {
                 Some(true) => self.tracker.accept_joint(&status.current_pose, &self.surface),
                 // Followed, but nothing measured pins the pose: it must not anchor colour either.
                 Some(false) => self.tracker.reject(),
+                // Its shape held the picture: the map grows from there and is never founded anew, so
+                // colour can take over from the next picture with print. Where the picture's own
+                // colour pose says something else, that decides once it is strong enough.
+                None if self.use_shape && self.shape_must_hold() => {
+                    if self.last_record.and_then(|r| r.pose).is_none_or(|q| self.agrees(&q, &status.current_pose)) {
+                        self.tracker.accept_joint(&status.current_pose, &self.surface);
+                    } else {
+                        self.tracker.reject();
+                    }
+                }
                 None => self.tracker.accept(&status.current_pose),
             }
             if let Some(r) = self.last_record.as_mut() {
