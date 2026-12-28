@@ -1356,6 +1356,9 @@ impl ScanCraftApp {
         if self.capture != super::Capture::Idle {
             return Some("Stop the capture first");
         }
+        if let Some(why) = self.result_first() {
+            return Some(why);
+        }
         let Some(id) = id else { return Some("Every pass is aligned") };
         let Some(p) = self.passes.iter().find(|p| p.id == id) else { return Some("Select a pass") };
         if p.meta.alignment == AlignState::Reference {

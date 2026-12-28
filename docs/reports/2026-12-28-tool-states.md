@@ -15,8 +15,8 @@ Checklist (a line is ticked only when done, tested, committed and pushed):
   history does not stop the AI run — commit `fc0fd6a4`
 - [x] B5 (F5): a project to open is not lost while a result waits — commit `b1d5e782`
 - [x] B6 (F12): imports held back by a waiting result say so — commit `d710d700`
-- [x] B7 (N2): Add Passes refuses while the source tab's capture is still finishing — commit ` pending`
-- [ ] B8 (N3): Align and Scale are blocked while a result waits
+- [x] B7 (N2): Add Passes refuses while the source tab's capture is still finishing — commit `4dc23407`
+- [x] B8 (N3): Align and Scale are blocked while a result waits — commit ` pending`
 - [ ] Final checks: full app suite, `cargo check --target x86_64-pc-windows-gnu -p scancraft --tests`,
   AGENTS.md session line
 
@@ -201,3 +201,22 @@ nothing is copied while the worker runs: Adding the passes of Untitled project�
 Must-keep re-run green: `passes_of_another_open_tab_can_be_added_without_changing_it`, and the
 test itself pins that Add Passes works as soon as the worker has ended, without visiting the
 other tab.
+
+## B8 (N3) — Align and Scale are blocked while a result waits
+
+Fault: `align_blocked` and `scale_blocked` did not look at a waiting result, so the buttons were
+enabled, the card opened, and Apply was grey.
+
+Fix: both return `result_first()` after the capture test (`align_blocked` in `app_project.rs` —
+used by the hand tools, Point Pairs, the menu and `wall_field.rs` — and `scale_blocked` in
+`app_orient.rs`). With no result waiting nothing changes, so working on an open alignment
+proposal with the hand tools is untouched.
+
+Test: `a_waiting_check_result_blocks_align_and_scale` (check_pass_tests.rs). Fails on the old
+code:
+
+```
+left: None, right: Some("Use or reject the check result first")
+```
+
+The test also pins that both are free again after the decision (Reject).
