@@ -39,6 +39,9 @@ struct ControlledBackend {
     release: Mutex<Receiver<()>>,
     /// Panic after the release of this call (a panic in the model).
     panic_on: Mutex<Option<usize>>,
+    /// Mask size the calls report, when set (else the picture's own): a big mask makes the anchor
+    /// work around the call measurable.
+    mask_size: Mutex<Option<(u32, u32)>>,
 }
 
 impl ControlledBackend {
@@ -52,6 +55,7 @@ impl ControlledBackend {
             events,
             release: Mutex::new(release),
             panic_on: Mutex::new(None),
+            mask_size: Mutex::new(None),
         })
     }
 
@@ -60,6 +64,7 @@ impl ControlledBackend {
     }
 
     fn call(&self, device_index: u64, prompt: bool, w: u32, h: u32) -> Result<FrameMask, String> {
+        let (w, h) = lock(&self.mask_size).unwrap_or((w, h));
         let n = {
             let mut c = lock(&self.calls);
             *c += 1;
@@ -154,6 +159,13 @@ struct Sim {
 impl Sim {
     fn new(times: &[f32], force_no_wait: bool) -> Self {
         Self::build(times, force_no_wait, false)
+    }
+
+    /// Sets the mask size the stand-in reports (a big mask makes the anchor work around the call
+    /// measurable, for the pace test that counts it).
+    fn mask_size(self, w: u32, h: u32) -> Self {
+        *lock(&self.backend.mask_size) = Some((w, h));
+        self
     }
 
     fn build(times: &[f32], force_no_wait: bool, exit_signal: bool) -> Self {
@@ -339,6 +351,42 @@ fn a_slow_ai_behaves_exactly_as_today() {
     println!("120 ms at one picture every 47 ms, {pictures} pictures: lost {} ({:?}), identical with and without the change", dropped(&natural, pictures).len(), dropped(&natural, pictures));
 }
 
+/// 2: one long gap between pictures (a pause, a hiccup) must not make a slow AI look like it keeps
+/// up. The gap estimate is the middle of the window, not the mean, so a single outlier gap cannot
+/// inflate it for the next pictures. Without this, a 120 ms AI at one picture every 47 ms is
+/// allowed to wait after one gap of about a second — for the next eight pictures — and its masks
+/// get older than today's behaviour.
+#[test]
+fn one_long_gap_does_not_make_a_slow_ai_keep_up() {
+    let pictures = 30u64;
+    let period = 47u64;
+    // Pictures every 47 ms, except picture 20, which arrives about one second late.
+    let drive = |sim: &mut Sim| {
+        for i in 1..=pictures {
+            let t = if i < 20 { (i - 1) * period } else { 19 * period + 1000 + (i - 20) * period };
+            sim.picture(i, t);
+        }
+    };
+    let mut natural = Sim::new(&[120.0], false);
+    drive(&mut natural);
+    let natural = natural.finish();
+    let mut forced = Sim::new(&[120.0], true);
+    drive(&mut forced);
+    let forced = forced.finish();
+
+    assert!(
+        natural.allowed_after.iter().all(|a| !a),
+        "one long gap made the slow AI keep up: {:?}",
+        natural.allowed_after
+    );
+    assert!(natural.slot_after.iter().all(|s| s.is_none()), "a picture waited after the gap");
+    // Exactly today's behaviour: the same pictures taken and lost, the same newest masks.
+    assert_eq!(natural.taken, forced.taken);
+    assert_eq!(dropped(&natural, pictures), dropped(&forced, pictures));
+    assert_eq!(natural.latest_after, forced.latest_after, "the masks are older than today");
+    assert_eq!(natural.summary.as_ref().unwrap().frames_waited, None);
+}
+
 /// 2 + 3: a speed that changes from fast to slow and back. Waiting starts in the fast phase,
 /// stops in the slow one (and no picture waits there), starts again at the end; the decision does
 /// not flap. While one picture waits and a second arrives, the newer takes its place (3).
@@ -478,39 +526,44 @@ fn a_reset_makes_a_waiting_picture_worthless() {
     assert_eq!(sim.runner.waiting_device_index(), None);
 }
 
-/// 4 (new lock): a click made while a picture waits does not displace it (a click goes exactly as
-/// before, through only while the helper waits); the waiting picture still runs under the old
-/// lock, but its answer is worthless once the new lock is through: the epoch drops it and the old
-/// masks are cleared. The click itself is applied once, to the picture that carries it.
+/// 4 (new lock): a click made while a picture waits makes that picture worthless at once (brief
+/// point 4). The click cannot go through (the helper is busy), so it travels with the next
+/// picture, and the waiting picture of the old lock is dropped instead of running and cutting
+/// frames to the old object after the user chose a new one. Dropping it also lets the helper go
+/// idle after its current call, so the new lock comes one AI time earlier. The click itself is
+/// applied once, to the picture that carries it.
 #[test]
-fn a_new_lock_makes_the_waiting_pictures_answer_worthless() {
+fn a_new_lock_makes_the_waiting_picture_worthless() {
     let mut sim = Sim::new(&[48.0, 33.0], false);
     for i in 1..=14 {
         sim.picture(i, (i - 1) * 47);
     }
     assert_eq!(sim.runner.waiting_device_index(), Some(14));
+    assert!(sim.busy.is_some());
     // The user clicks a new object while picture 14 waits and the AI is busy.
     sim.state.act(LiveAction::Include { nx: 0.5, ny: 0.5 });
     let skipped_before = sim.runner.summary().unwrap().frames_skipped_busy;
     sim.runner.step(15, 658, Some(&rgb()));
     // The click could not go through (the helper is busy): it travels with the next picture, and
-    // the waiting picture stays (a click never waits in the slot).
+    // the waiting picture of the old lock is dropped. The picture itself and the waiter are each
+    // counted once.
     assert!(sim.state.holds_lock(), "the click was lost");
-    assert_eq!(sim.runner.waiting_device_index(), Some(14));
-    assert_eq!(sim.runner.summary().unwrap().frames_skipped_busy, skipped_before + 1);
-    // The AI finishes its call and takes the waiting picture: it still runs under the old lock.
+    assert_eq!(sim.runner.waiting_device_index(), None, "the old lock's waiting picture survived the new lock");
+    assert_eq!(sim.runner.summary().unwrap().frames_skipped_busy, skipped_before + 2);
+    // The AI finishes its call and finds no waiting picture: the old lock's picture never runs.
     sim.release_call(612);
-    assert!(sim.log.taken.contains(&14));
+    assert!(sim.busy.is_none());
+    assert!(!sim.log.taken.contains(&14), "the old lock's waiting picture reached the AI: {:?}", sim.log.taken);
     // The next picture carries the click: the old masks are cleared, the click runs once.
     sim.picture(16, 705);
     assert_eq!(lock(&sim.backend.prompts).as_slice(), &[1, 16], "the click landed on the wrong picture");
     assert!(sim.runner.latest().is_none(), "the old lock's mask survived the new lock");
-    // Later answers are of the new lock only, and the click is never applied twice.
-    sim.picture(17, 752);
-    sim.release_call(753);
-    sim.picture(18, 799);
-    assert_eq!(sim.runner.latest().map(|m| m.device_index), Some(17));
-    assert_eq!(lock(&sim.backend.prompts).as_slice(), &[1, 16]);
+    // Later pictures belong to the new lock only, and the click is never applied twice.
+    for i in 17..=20u64 {
+        sim.picture(i, 705 + (i - 16) * 47);
+    }
+    assert_eq!(lock(&sim.backend.prompts).as_slice(), &[1, 16], "the click was applied twice");
+    assert!(sim.runner.latest().is_some(), "the new lock produced no mask");
     assert!(sim.log.taken.windows(2).all(|w| w[0] < w[1]), "out of order: {:?}", sim.log.taken);
 }
 
@@ -642,6 +695,64 @@ fn dropping_the_waiting_picture_counts_it_once() {
     assert_eq!(sim.runner.summary().unwrap().frames_skipped_busy, before + 1);
 }
 
+/// 4 (pause, click and reset): a request handed over to an idle helper is never destroyed by
+/// `drop_waiting`, which the worker calls in the same iteration that handed it over (a pause drops
+/// the waiting picture; frames keep arriving while paused). Without this the handover race lost
+/// the request: the step had already recorded the prompt and set "locking", but the job never
+/// ran — a click stayed "Looking for the object…" for ever, a reset left the old object locked.
+///
+/// The handover and the drop race (the helper takes the job the moment the system schedules it),
+/// so the test repeats the pair many times: with the fix every trial passes; without it, a trial
+/// that wins the race loses the request and fails.
+#[test]
+fn a_handed_over_click_or_reset_survives_drop_waiting() {
+    const TRIALS: usize = 60;
+    let wait = std::time::Duration::from_secs(30);
+    for trial in 0..TRIALS {
+        let (event_tx, events) = channel::<HelperEvent>();
+        let (release_tx, release_rx) = channel::<()>();
+        let (exit_tx, exit_rx) = channel::<()>();
+        let backend = ControlledBackend::new(&[48.0], event_tx.clone(), release_rx);
+        let state = Arc::new(LiveAiState::with_backend(backend.clone()));
+        state.set_enabled(true);
+        state.set_idle_signal(event_tx);
+        state.set_exit_signal(exit_tx);
+        let mut runner = LiveAiRunner::new(Arc::clone(&state));
+        // The helper waits for a picture.
+        match events.recv_timeout(wait) {
+            Ok(HelperEvent::Idle) => {}
+            other => panic!("trial {trial}: expected the helper to wait, got {other:?}"),
+        }
+        if trial % 2 == 0 {
+            // A click, handed over while the helper waits, then the pause drop at once.
+            state.act(LiveAction::Include { nx: 0.5, ny: 0.5 });
+            runner.step(1, 0, Some(&rgb()));
+            runner.drop_waiting();
+            // The click must still reach the AI (the step already recorded the prompt).
+            match events.recv_timeout(wait) {
+                Ok(HelperEvent::Busy { device_index, .. }) => assert_eq!(device_index, 1, "trial {trial}: wrong picture"),
+                other => panic!("trial {trial}: the handed-over click never reached the AI: {other:?}"),
+            }
+            assert_eq!(lock(&backend.prompts).as_slice(), &[1u64], "trial {trial}: the click was lost");
+            let _ = release_tx.send(());
+        } else {
+            // A reset, handed over the same way: it must still reach the session. The reset job
+            // makes no model call, so the helper runs it and waits again.
+            state.reset();
+            runner.step(1, 0, Some(&rgb()));
+            runner.drop_waiting();
+            match events.recv_timeout(wait) {
+                Ok(HelperEvent::Idle) => {}
+                other => panic!("trial {trial}: the handed-over reset never ran: {other:?}"),
+            }
+            assert_eq!(*lock(&backend.resets), 1, "trial {trial}: the reset was lost");
+        }
+        // Leave nothing blocked behind: the runner drops, the helper exits.
+        drop(runner);
+        exit_rx.recv_timeout(wait).expect("the helper did not exit");
+    }
+}
+
 /// 5: the record counts the pictures that waited, beside `frames_skipped_busy`.
 #[test]
 fn the_record_counts_the_pictures_that_waited() {
@@ -656,4 +767,85 @@ fn the_record_counts_the_pictures_that_waited() {
     let slow = Sim::new(&[120.0], false).run(30, 47);
     let json = serde_json::to_value(slow.summary.as_ref().unwrap()).unwrap();
     assert!(json.get("frames_waited").is_none(), "the field must be omitted when nothing waited");
+}
+
+/// 2 (AI time): the pace counts the helper's whole per-picture work, not only the model's
+/// total_ms — the anchor run_job does around the call is part of the time the AI is busy. With
+/// total_ms alone, an AI whose real time exceeds the picture distance still looks like it keeps
+/// up: every picture would wait and the masks would get older, and the pace would never switch
+/// off. Here total_ms is 40 against one picture every 47 ms (inside the 90 % headroom of 42.3
+/// alone); a big mask makes the anchor work measurable and pushes the sample over the limit.
+#[test]
+fn the_pace_counts_the_anchor_time_beside_the_model_total() {
+    // Big mask: the anchor work around the call is measurable and counts.
+    let big = Sim::new(&[40.0], false).mask_size(4000, 4000).run(16, 47);
+    let summary = big.summary.as_ref().unwrap();
+    assert!(
+        summary.anchor_mean_ms > 1.0,
+        "the big mask gave no measurable anchor time ({} ms) — the test cannot discriminate",
+        summary.anchor_mean_ms
+    );
+    assert!(
+        big.allowed_after.iter().all(|a| !a),
+        "the pace ignored the anchor time and let a too-slow AI wait: {:?}",
+        big.allowed_after
+    );
+    // The same drive with a small mask (anchor about zero) does start waiting: the drive can
+    // enter, so the big-mask run above discriminates.
+    let small = Sim::new(&[40.0], false).run(16, 47);
+    assert!(
+        small.allowed_after.iter().any(|a| *a),
+        "the small-mask drive never enters waiting — it cannot discriminate: {:?}",
+        small.allowed_after
+    );
+}
+
+/// 2 (limits, exit): between the two limits the decision stays. An AI whose smoothed time sits
+/// between 90 % and 100 % of the picture distance keeps waiting (it entered earlier, at 33 ms);
+/// it must not switch off at 90 % — only at 100 %, where the average no longer fits. With the
+/// exit limit at 90 % this run would switch off.
+#[test]
+fn the_pace_keeps_waiting_between_the_two_limits() {
+    // 8 fast calls (33 ms) to enter, then 45 ms: the mean rises towards 45 and never reaches 47.
+    let mut times = vec![33.0; 8];
+    times.extend([45.0; 40]);
+    let log = Sim::new(&times, false).run(40, 47);
+    let first_allowed = log.allowed_after.iter().position(|a| *a).expect("the pace learns to allow waiting");
+    assert!(
+        log.allowed_after[first_allowed..].iter().all(|a| *a),
+        "the pace switched off between the two limits: {:?}",
+        log.allowed_after
+    );
+}
+
+/// 2 (limits, enter): waiting starts only with 10 % headroom. An AI at 43 ms against one picture
+/// every 47 ms sits between 90 % (42.3) and 100 % (47) and must never start waiting; with the
+/// enter limit at 100 % it would.
+#[test]
+fn the_pace_does_not_start_waiting_without_headroom() {
+    let log = Sim::new(&[43.0], false).run(24, 47);
+    assert!(
+        log.allowed_after.iter().all(|a| !a),
+        "waiting started without the 10 % headroom: {:?}",
+        log.allowed_after
+    );
+    assert_eq!(log.summary.as_ref().unwrap().frames_waited, None);
+}
+
+/// 2 (warm-up): the first answers after loading are left out (the model warms up). Three slow
+/// calls (120 ms) then fast ones (33 ms) at one picture every 47 ms: with the warm-up left out,
+/// waiting starts as soon as four fast answers are in; with the slow answers counted, they sit in
+/// the window and delay the start by several pictures.
+#[test]
+fn the_first_answers_after_loading_are_left_out() {
+    let mut times = vec![120.0; 3];
+    times.extend([33.0; 40]);
+    let log = Sim::new(&times, false).run(24, 47);
+    let first_allowed = log.allowed_after.iter().position(|a| *a).expect("the pace learns to allow waiting");
+    assert!(
+        first_allowed <= 15,
+        "waiting started only at picture {} — the slow warm-up answers were counted: {:?}",
+        first_allowed + 1,
+        log.allowed_after
+    );
 }

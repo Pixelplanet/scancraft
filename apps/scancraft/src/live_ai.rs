@@ -626,12 +626,15 @@ enum Sent {
 }
 
 /// The measured pace of the AI against the scanner, and whether one picture may wait for it.
-/// Samples come from the answers (the reported time per picture) and from the device timestamps
-/// (the distance between pictures); both are smoothed over the last pictures. Waiting starts only
-/// with clear headroom and stops as soon as the average no longer fits; between the two limits the
-/// state stays, so the decision cannot flap from picture to picture.
+/// Samples come from the answers (the helper's time per picture: the model's total_ms plus the
+/// anchor work around the call) and from the device timestamps (the distance between pictures).
+/// The AI times are smoothed as the mean of the last pictures (one slow answer turns waiting off —
+/// the safe direction), the gaps as their middle value (one long gap must not read as a slower
+/// scanner — see [`LiveAiRunner::pace_gap_estimate`]). Waiting starts only with clear headroom and
+/// stops as soon as the average no longer fits; between the two limits the state stays, so the
+/// decision cannot flap from picture to picture.
 struct Pace {
-    /// Reported AI times of the last pictures, ms.
+    /// Helper times of the last pictures (model total_ms + anchor_ms), ms.
     ai_ms: VecDeque<f32>,
     /// Measured distances between the last pictures, ms.
     gap_ms: VecDeque<f32>,
@@ -1111,7 +1114,16 @@ impl LiveAiRunner {
             self.stats.frames_waited += 1;
         }
         if let Reply::Mask(out) = &msg.reply {
-            self.pace_ai_answered(out.timings.total_ms);
+            if out.timings.total_ms > 0.0 {
+                // The model's total_ms leaves out the work run_job does around the call (the mask
+                // anchor, measured in anchor_ms): the helper is busy for both, so the pace counts
+                // both. With total_ms alone, an AI whose real per-picture time exceeds the picture
+                // distance still looks like it keeps up — every picture would wait, the masks
+                // would get older, and the pace would never switch off. (The whole-job wall time
+                // cannot be sampled here: the stand-in tests must control the sampled times, and a
+                // wall clock would make them depend on machine load.)
+                self.pace_ai_answered(out.timings.total_ms + out.anchor_ms);
+            }
         }
         self.take_reply(msg.epoch, msg.reply);
     }
@@ -1153,10 +1165,26 @@ impl LiveAiRunner {
         (!window.is_empty()).then(|| window.iter().sum::<f32>() / window.len() as f32)
     }
 
+    /// The middle of the gap window (the mean of the two middle values). A single long gap — a
+    /// pause, a hiccup — must not read as "the scanner slowed down": with the mean it would
+    /// inflate the estimate for the next eight pictures, and a slow AI would look like it keeps
+    /// up, so pictures would wait and its masks would get older than today's behaviour (no
+    /// waiting). The AI side keeps the mean on purpose: one slow answer turns waiting off, which
+    /// is the safe direction.
+    fn pace_gap_estimate(window: &VecDeque<f32>) -> Option<f32> {
+        if window.is_empty() {
+            return None;
+        }
+        let mut sorted: Vec<f32> = window.iter().copied().collect();
+        sorted.sort_by(f32::total_cmp);
+        let mid = sorted.len() / 2;
+        Some(if sorted.len() % 2 == 1 { sorted[mid] } else { (sorted[mid - 1] + sorted[mid]) / 2.0 })
+    }
+
     /// The two limits: waiting starts only with headroom and stops as soon as the average no longer
     /// fits. Between them the state stays, so a value hovering at the edge cannot flap.
     fn pace_update_allowed(&mut self) {
-        let (Some(ai), Some(gap)) = (Self::pace_mean(&self.pace.ai_ms), Self::pace_mean(&self.pace.gap_ms)) else {
+        let (Some(ai), Some(gap)) = (Self::pace_mean(&self.pace.ai_ms), Self::pace_gap_estimate(&self.pace.gap_ms)) else {
             return;
         };
         if self.pace.allowed {
@@ -1182,9 +1210,17 @@ impl LiveAiRunner {
     /// Drops the picture waiting for the AI, if any, and counts it as skipped: it arrived while the
     /// AI was busy and never reaches it. Called when the picture became worthless (a reset, a pause,
     /// AI Object off, the pace turning). Never more than one picture can be waiting.
+    ///
+    /// A job that carries a user request (a click, box or reset) is never dropped here: it went
+    /// through as `Sent::Ok` and its prompt is already recorded, so destroying it would lose the
+    /// request while the runner believes it is on its way. The worker calls this in the same
+    /// iteration that handed a click over (a pause drops the waiting picture), and the click would
+    /// never reach the AI. Such a job runs when the helper is free; an answer of an older lock is
+    /// dropped by the epoch.
     pub fn drop_waiting(&mut self) {
-        let dropped = lock(&self.slot.state).waiting.take();
-        if dropped.is_some() {
+        let mut st = lock(&self.slot.state);
+        if st.waiting.as_ref().is_some_and(|j| j.actions.is_empty() && !j.reset) {
+            st.waiting = None;
             self.stats.frames_skipped_busy += 1;
         }
     }
@@ -1506,6 +1542,12 @@ impl LiveAiRunner {
                 self.stats.frames_skipped_busy += 1;
                 if wants_prompt {
                     self.epoch -= 1;
+                    // The user chose a new object: a picture waiting for the AI belongs to the old
+                    // one and is worthless now. Dropping it also lets the helper go idle after its
+                    // current call, so the new lock travels with the next picture one AI time
+                    // earlier instead of behind the old lock's picture. (drop_waiting never
+                    // destroys a job that carries a request of its own.)
+                    self.drop_waiting();
                 }
                 if !job.actions.is_empty() || job.reset {
                     lock(&self.state.pending).requeue(job.actions, job.reset);
