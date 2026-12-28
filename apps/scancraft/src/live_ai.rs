@@ -1057,6 +1057,14 @@ impl LiveAiRunner {
                     Err(panic) => {
                         let why = crate::ai_pack::panic_words(&panic);
                         log::error!("live_ai helper: the model panicked: {why}");
+                        // The panic unwound through the engine slot, which holds its lock while
+                        // the model runs: the slot drops the half-changed model and the next
+                        // session loads it fresh, with an empty memory (`Slot::lock_recovering`).
+                        // The lock is gone with it — forget it here, or every later plain picture
+                        // would propagate on the empty model and replace this reason with an
+                        // internal error, an exclusion would start a new lock from the old anchor
+                        // point, and the card would keep treating the object as chosen.
+                        *lock(&helper_state.memo) = Memo::default();
                         Reply::Failed(format!("AI Object stopped: {why}"))
                     }
                 };

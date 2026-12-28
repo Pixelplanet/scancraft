@@ -126,7 +126,10 @@ impl LiveBackend for ControlledBackend {
 /// A stand-in whose model panics on scripted calls and otherwise answers at once (it never
 /// blocks): the panic tests drive the runner in lockstep, so every step waits for its answer.
 /// `panic_sessions` panics in `with_session` before the session runs — a panic while loading the
-/// model; `panic_calls` panics inside the model call itself.
+/// model; `panic_calls` panics inside the model call itself. Like the real engine, a panic costs
+/// the model its memory: the panic unwinds through the engine slot, which drops the half-changed
+/// model, and the next session loads it fresh (`Slot::lock_recovering` in `ai_pack.rs`) — so
+/// `propagate` on a model that never saw a prompt fails with the real error's words.
 #[derive(Default)]
 struct PanicBackend {
     panic_sessions: Mutex<Vec<usize>>,
@@ -137,6 +140,8 @@ struct PanicBackend {
     log: Mutex<Vec<u64>>,
     /// Device frames the prompts (clicks/boxes) were applied to.
     prompts: Mutex<Vec<u64>>,
+    /// The model's memory: set by a prompt, lost when a call or a load panics.
+    prompted: Mutex<bool>,
 }
 
 impl PanicBackend {
@@ -151,7 +156,17 @@ impl PanicBackend {
             lock(&self.prompts).push(device_index);
         }
         if lock(&self.panic_calls).contains(&n) {
+            // The crash costs the model its memory (see the struct's doc).
+            *lock(&self.prompted) = false;
             panic!("the model crashed");
+        }
+        if !prompt && !*lock(&self.prompted) {
+            // A fresh model's memory bank is empty: propagate fails as the real one does
+            // (`SegmentError::NoPrompt`, worded as the `LiveSession` impl words it).
+            return Err("Live AI propagate: Cannot propagate before at least one frame has been prompted".to_string());
+        }
+        if prompt {
+            *lock(&self.prompted) = true;
         }
         Ok(FrameMask {
             frame_index: device_index,
@@ -173,6 +188,8 @@ impl LiveBackend for PanicBackend {
             *s - 1
         };
         if lock(&self.panic_sessions).contains(&n) {
+            // A panicking load leaves no model behind: the next session starts with an empty memory.
+            *lock(&self.prompted) = false;
             panic!("the model crashed while loading");
         }
         struct S<'a> {
@@ -748,6 +765,80 @@ fn a_panic_while_following_is_told_and_the_old_mask_is_dropped() {
     assert!(told(&runner, 4).is_none(), "picture 4 still holds: {:?}", told(&runner, 4));
 }
 
+/// 4 (panic, while following — the review's finding 1): the panic unwound through the engine
+/// slot, which drops the model and loads it fresh on the next session, with an empty memory. The
+/// lock is gone with it: plain pictures must not reach the model (on the fresh model they would
+/// fail with an internal error that replaces the told reason), the card must not keep treating
+/// the object as chosen, and a new click locks again. Old code (no memo reset in the panic arm):
+/// the next picture propagated on the fresh model, failed with "Cannot propagate before at least
+/// one frame has been prompted" and replaced the reason; `holds_lock` stayed true.
+#[test]
+fn a_panic_while_following_forgets_the_lock_and_keeps_the_reason() {
+    let backend = Arc::new(PanicBackend::default());
+    let (state, mut runner) = panic_runner(&backend);
+    state.act(LiveAction::Include { nx: 0.5, ny: 0.5 });
+    runner.step(1, 0, Some(&rgb()));
+    assert!(runner.latest().is_some(), "the click did not lock");
+    // The first follow-up call panics.
+    lock(&backend.panic_calls).push(1);
+    runner.step(2, 47, Some(&rgb()));
+    let why = told(&runner, 2).expect("the scan is told the AI stopped");
+    assert!(why.contains("AI Object stopped"), "not plain words: {why}");
+    // The model reloaded with an empty memory: the lock is gone with it.
+    assert!(!state.holds_lock(), "the card still treats the object as chosen");
+    // Plain pictures do not reach the model and do not replace the reason with an internal error.
+    let calls = *lock(&backend.calls);
+    for i in 3..=4u64 {
+        runner.step(i, (i - 1) * 47, Some(&rgb()));
+        match told(&runner, i) {
+            Some(w) => assert!(w.contains("AI Object stopped"), "the reason was replaced: {w}"),
+            None => panic!("picture {i} lost the reason"),
+        }
+    }
+    assert_eq!(*lock(&backend.calls), calls, "a plain picture reached the model after the panic");
+    // A new click locks again, and the pictures after it are followed.
+    state.act(LiveAction::Include { nx: 0.5, ny: 0.5 });
+    runner.step(5, 188, Some(&rgb()));
+    assert!(runner.latest().is_some(), "the new click did not try again");
+    runner.step(6, 235, Some(&rgb()));
+    assert!(runner.latest().is_some(), "the AI did not follow again");
+    assert!(told(&runner, 6).is_none(), "picture 6 still holds: {:?}", told(&runner, 6));
+}
+
+/// 4 (panic, then "Not the Object" — the review's finding 2): after a panic while following, an
+/// exclusion must not start a new lock from the old anchor point. The model reloaded with an
+/// empty memory, so the old lock is gone and there is nothing to correct; run on the fresh model
+/// with the old anchor as its positive point, the exclusion would segment whatever lies there
+/// and fuse it as the object. Old code (no memo reset): the exclusion reached the model as a new
+/// lock from two points and locked again.
+#[test]
+fn an_exclusion_after_a_panic_does_not_start_a_lock_from_the_old_anchor() {
+    let backend = Arc::new(PanicBackend::default());
+    let (state, mut runner) = panic_runner(&backend);
+    state.act(LiveAction::Include { nx: 0.5, ny: 0.5 });
+    runner.step(1, 0, Some(&rgb()));
+    assert!(runner.latest().is_some(), "the click did not lock");
+    lock(&backend.panic_calls).push(1);
+    runner.step(2, 47, Some(&rgb()));
+    assert!(told(&runner, 2).is_some(), "the scan was not told");
+    // The natural retry after a crash on a click: "Not the Object" (right-click / Shift-click).
+    let prompts = lock(&backend.prompts).len();
+    let calls = *lock(&backend.calls);
+    state.act(LiveAction::Exclude { nx: 0.6, ny: 0.5 });
+    runner.step(3, 94, Some(&rgb()));
+    assert_eq!(lock(&backend.prompts).len(), prompts, "the exclusion reached the model as a new lock");
+    assert_eq!(*lock(&backend.calls), calls, "the exclusion reached the model");
+    assert!(!state.holds_lock(), "the exclusion locked an object the AI has forgotten");
+    match told(&runner, 3) {
+        Some(w) => assert!(w.contains("AI Object stopped"), "the reason was replaced: {w}"),
+        None => panic!("picture 3 lost the reason"),
+    }
+    // A fresh click still locks.
+    state.act(LiveAction::Include { nx: 0.5, ny: 0.5 });
+    runner.step(4, 141, Some(&rgb()));
+    assert!(runner.latest().is_some(), "a fresh click did not lock");
+}
+
 /// 4 (panic, once): a model that panics once works on the next click, and the pictures after it
 /// are followed.
 #[test]
@@ -775,10 +866,12 @@ fn a_model_that_panics_once_works_on_the_next_click() {
 }
 
 /// 4 (panic, with a picture waiting): the panic is caught and answered like an error today — the
-/// scan is told in plain words, the picture waiting in the slot still runs (it is not lost
-/// silently), the next picture is not blocked, and the AI works again after a one-time panic.
-/// Old code: the panic ended the helper thread, the waiting picture was dropped with it and
-/// every later click was refused.
+/// scan is told in plain words and keeps being told, the picture waiting in the slot still runs
+/// (it is not lost silently), and a new click locks again. The panic costs the lock: it unwound
+/// through the engine slot, which drops the model and loads it fresh with an empty memory, so the
+/// waiting picture is answered without a model call. Old code: the panic ended the helper thread,
+/// the waiting picture was dropped with it and every later click was refused; without the memo
+/// reset, the waiting picture reached the model (Busy event) and its answer replaced the reason.
 #[test]
 fn a_panic_in_the_model_is_told_and_the_waiting_picture_still_runs() {
     let wait = std::time::Duration::from_secs(30);
@@ -791,47 +884,53 @@ fn a_panic_in_the_model_is_told_and_the_waiting_picture_still_runs() {
     // The model panics in the call that is running now.
     let (_, call) = sim.busy.expect("the AI is busy");
     *lock(&sim.backend.panic_on) = Some(call);
+    let calls = *lock(&sim.backend.calls);
     let _ = sim.release.send(());
-    // The helper answers the failure and takes the waiting picture at once: it did not die, and
-    // the waiting picture was not lost.
+    // The helper survived the panic and took the waiting picture: with the lock gone it answers
+    // without a model call and waits again. Old code (thread dead): no event, timeout.
     match sim.events.recv_timeout(wait) {
-        Ok(HelperEvent::Busy { device_index, .. }) => assert_eq!(device_index, 14, "the waiting picture was lost"),
+        Ok(HelperEvent::Idle) => {}
         other => panic!("the helper did not take the waiting picture: {other:?}"),
     }
-    // The scan is told in plain words (the failure answer of the panicking call is in the
-    // channel; picture 14's own call is still blocked, so no newer answer overwrites it yet).
+    assert_eq!(*lock(&sim.backend.calls), calls, "a plain picture reached the model after the panic");
+    // The scan is told in plain words and keeps being told: the next picture does not replace the
+    // reason with an internal error, and the card no longer treats the object as chosen.
     sim.runner.step(15, 658, Some(&rgb()));
     match sim.runner.object_on(15) {
         ObjectOn::Hold(LivePhase::Unavailable(why)) => assert!(why.contains("AI Object stopped"), "not plain words: {why}"),
         other => panic!("the scan was not told the AI stopped: {other:?}"),
     }
-    // The next picture is not blocked by the panic: it waits in the slot while the AI is busy.
-    assert_eq!(sim.runner.waiting_device_index(), Some(15));
-    // Picture 14's call finishes; the helper answers it and takes picture 15.
-    let _ = sim.release.send(());
-    match sim.events.recv_timeout(wait) {
-        Ok(HelperEvent::Busy { device_index, .. }) => assert_eq!(device_index, 15, "the next picture did not run"),
-        other => panic!("the helper did not take the next picture: {other:?}"),
-    }
-    let _ = sim.release.send(());
+    assert!(!sim.state.holds_lock(), "the card still treats the object as chosen");
+    // The helper took the next picture at once (it was idle) and waits again.
     match sim.events.recv_timeout(wait) {
         Ok(HelperEvent::Idle) => {}
         other => panic!("the helper did not go idle again: {other:?}"),
     }
-    // The AI works again after the one-time panic: both answers arrived (no picture is sent
-    // here, so the helper stays idle and nothing is left blocked).
-    sim.runner.step(16, 705, None);
+    // A new click tries again and works: the helper is there, and following resumes.
+    sim.state.act(LiveAction::Include { nx: 0.5, ny: 0.5 });
+    sim.runner.step(16, 705, Some(&rgb()));
+    match sim.events.recv_timeout(wait) {
+        Ok(HelperEvent::Busy { device_index, .. }) => assert_eq!(device_index, 16, "the new click landed on the wrong picture"),
+        other => panic!("the new click did not run: {other:?}"),
+    }
+    let _ = sim.release.send(());
+    match sim.events.recv_timeout(wait) {
+        Ok(HelperEvent::Idle) => {}
+        other => panic!("the helper did not go idle after the click: {other:?}"),
+    }
+    sim.runner.step(17, 752, None);
     assert_eq!(
         sim.runner.latest().map(|m| m.device_index),
-        Some(15),
+        Some(16),
         "the AI did not work again after the panic"
     );
 }
 
 /// 4 (panic, Stop / Pause / reset): after a panic the helper is still there, so the worker's
-/// controls work at once — a pause drops the waiting picture, a reset reaches the session, and
-/// Stop (dropping the runner) lets the helper exit. Old code: the slot was closed with the
-/// thread, so a reset was refused and dropped silently.
+/// controls work at once — a new click reaches the model, a pause drops the waiting picture, a
+/// reset reaches the session, and Stop (dropping the runner) lets the helper exit. Old code: the
+/// slot was closed with the thread, so a reset was refused and dropped silently; without the memo
+/// reset, the waiting picture reached the model instead of being answered without a call.
 #[test]
 fn stop_pause_and_reset_work_at_once_after_a_panic() {
     let wait = std::time::Duration::from_secs(30);
@@ -844,15 +943,23 @@ fn stop_pause_and_reset_work_at_once_after_a_panic() {
     let (_, call) = sim.busy.expect("the AI is busy");
     *lock(&sim.backend.panic_on) = Some(call);
     let _ = sim.release.send(());
-    // The helper survived the panic and took the waiting picture.
+    // The helper survived the panic and took the waiting picture (answered without a model call —
+    // the lock is gone), then waits again. Old code (thread dead): no event, timeout.
     match sim.events.recv_timeout(wait) {
-        Ok(HelperEvent::Busy { device_index, .. }) => assert_eq!(device_index, 14),
+        Ok(HelperEvent::Idle) => {}
         other => panic!("the helper did not take the waiting picture: {other:?}"),
     }
-    // Pause (what the worker does on a pause): a picture that arrives now waits, and the pause
-    // drops it, counted once.
+    // A new click reaches the model at once: the helper is there and idle.
+    sim.state.act(LiveAction::Include { nx: 0.5, ny: 0.5 });
     sim.runner.step(15, 658, Some(&rgb()));
-    assert_eq!(sim.runner.waiting_device_index(), Some(15), "the next picture was blocked by the panic");
+    match sim.events.recv_timeout(wait) {
+        Ok(HelperEvent::Busy { device_index, .. }) => assert_eq!(device_index, 15, "the new click did not reach the model"),
+        other => panic!("the new click did not run: {other:?}"),
+    }
+    // Pause (what the worker does on a pause): while the AI is busy with the click, a picture
+    // that arrives now waits, and the pause drops it, counted once.
+    sim.runner.step(16, 705, Some(&rgb()));
+    assert_eq!(sim.runner.waiting_device_index(), Some(16), "the next picture did not wait while the AI was busy");
     let skipped = sim.runner.summary().unwrap().frames_skipped_busy;
     sim.runner.drop_waiting();
     assert_eq!(sim.runner.waiting_device_index(), None, "the pause did not drop the waiting picture");
@@ -860,14 +967,15 @@ fn stop_pause_and_reset_work_at_once_after_a_panic() {
     // A reset goes through at once: the helper is busy, so it travels with the next picture.
     let resets = *lock(&sim.backend.resets);
     sim.state.reset();
-    sim.runner.step(16, 705, Some(&rgb()));
-    // The AI finishes picture 14 and goes idle; the reset rides the next picture into the session.
+    sim.runner.step(17, 752, Some(&rgb()));
+    // The AI finishes the click's call and goes idle; the reset rides the next picture into the
+    // session.
     let _ = sim.release.send(());
     match sim.events.recv_timeout(wait) {
         Ok(HelperEvent::Idle) => {}
         other => panic!("the helper did not go idle: {other:?}"),
     }
-    sim.runner.step(17, 752, Some(&rgb()));
+    sim.runner.step(18, 799, Some(&rgb()));
     // The helper runs the reset (no model call, so no Busy event) and goes idle again.
     match sim.events.recv_timeout(wait) {
         Ok(HelperEvent::Idle) => {}
