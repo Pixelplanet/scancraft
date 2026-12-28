@@ -1694,7 +1694,7 @@ Sirgio Datum is GPL-3.0 (except its MIT `capture/`): implement every item from o
 never copy or translate their code. The owner sees the most gain in item 1.
 1. **Closed on 2026-12-28: not built.** A CPU volume was compared with today's fusion on recordings
    (`docs/reports/2026-12-28-tsdf-real.md`; code on `agent/tsdf-real`, not merged). It gives fewer
-   stray sheets but loses real surface: 6 points less of a laser-scanned part found, 24 % less
+   stray sheets but loses real surface: 6 points less of a laser-scanned part found, 26 % less
    surface on four handheld scans of a game controller, at the same median error. The plan was:
    **GPU TSDF fusion as an optional backend** (high value, high effort): a dense truncated
    signed-distance volume integrated on the GPU (wgpu, any Vulkan / DX12 GPU incl. the Radeon 890M
