@@ -178,17 +178,28 @@ impl OpenTarget {
         }
         // (An older project is also found by its project.json: the Open dialog picks files.)
         // A first save can be interrupted after its record was written but before the project
-        // file was swapped into place. That folder is still an open target: the open must get the
-        // chance to finish the save. Do not override a folder with several project files or
-        // another kind of locate error.
+        // file was swapped into place — for an older project also after the moved stub replaced
+        // project.json, so the folder is found by its project.json file too, not only by the
+        // folder itself. That folder is still an open target: the open must get the chance to
+        // finish the save. Do not override a folder with several project files or another kind of
+        // locate error.
         let root = match scancraft_io::project::project_root(path) {
             Ok(root) => root,
-            Err(scancraft_io::IoError::NotAProject(_))
-                if path.is_dir()
-                    && scancraft_io::project::project_files_in(path).ok().is_some_and(|files| files.is_empty())
-                    && scancraft_io::fsutil::save_record_may_exist(path) =>
-            {
-                path.to_path_buf()
+            Err(scancraft_io::IoError::NotAProject(_)) => {
+                let dir = if path.is_dir() {
+                    path.to_path_buf()
+                } else if path.file_name().is_some_and(|n| n.eq_ignore_ascii_case(scancraft_io::project::LEGACY_PROJECT_FILE)) {
+                    path.parent()?.to_path_buf()
+                } else {
+                    return None;
+                };
+                if scancraft_io::project::project_files_in(&dir).ok().is_some_and(|files| files.is_empty())
+                    && scancraft_io::fsutil::save_record_may_exist(&dir)
+                {
+                    dir
+                } else {
+                    return None;
+                }
             }
             Err(_) => return None,
         };

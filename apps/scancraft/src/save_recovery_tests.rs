@@ -1774,3 +1774,71 @@ fn r6_the_settle_sentence_appears_once_in_a_refused_save() {
     app.shutdown();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Review finding: the first save of an older `project.json` folder could be interrupted after the
+/// moved stub replaced `project.json` but before the new `.scancraft` file was placed — and then
+/// no way of opening found the project (the file dialog, a drop on the window and Add Project all
+/// ask `OpenTarget::of`, which only looked at folders). Now the `project.json` file of a folder
+/// with an interrupted save is an open target too, and the open finishes the save.
+#[test]
+fn opening_project_json_of_an_interrupted_legacy_first_save_finishes_the_save() {
+    let dir = temp_dir("legacy-open");
+    let old = dir.join("Old");
+    std::fs::create_dir_all(&old).unwrap();
+    // The state the old swap order left after a crash between its two renames: the moved stub in
+    // place of project.json, the new project file still staged in the save folder, the record
+    // pending.
+    let project = scancraft_io::project::ProjectFile {
+        format: scancraft_io::project::FORMAT_VERSION,
+        name: "Old".into(),
+        reference_pass: None,
+        next_pass_id: 1,
+        passes: vec![],
+        outputs: vec![],
+        settings: serde_json::json!({}),
+        notes: "old notes".into(),
+        merged_table_cut: None,
+        other: serde_json::Map::new(),
+    };
+    std::fs::write(old.join("project.json"), serde_json::to_vec_pretty(&project).unwrap()).unwrap();
+    let mut updated = project.clone();
+    updated.notes = "edited".into();
+    let new_bytes = serde_json::to_vec_pretty(&updated).unwrap();
+    let stub = serde_json::json!({
+        "format": scancraft_io::project::MOVED_STUB_FORMAT,
+        "name": "Old",
+        "moved_to": "Old.scancraft",
+    });
+    let stub_bytes = serde_json::to_vec_pretty(&stub).unwrap();
+    let save_dir = scancraft_io::fsutil::save::interrupted_save_for_test(
+        &old,
+        "Old.scancraft",
+        &[("Old.scancraft", &new_bytes), ("project.json", &stub_bytes)],
+        &[],
+    );
+    // Place the stub only, as the crash between the two renames left it.
+    std::fs::create_dir_all(save_dir.join("old")).unwrap();
+    std::fs::rename(old.join("project.json"), save_dir.join("old").join("project.json")).unwrap();
+    std::fs::rename(save_dir.join("project.json"), old.join("project.json")).unwrap();
+
+    // Every way in asks OpenTarget::of: the folder, and the project.json file.
+    assert!(matches!(crate::storage::OpenTarget::of(&old), Some(crate::storage::OpenTarget::Folder(_))));
+    assert!(
+        matches!(
+            crate::storage::OpenTarget::of(&old.join("project.json")),
+            Some(crate::storage::OpenTarget::Folder(_))
+        ),
+        "the project.json file of an interrupted first save is an open target"
+    );
+
+    // Opening it finishes the interrupted save: the project opens whole, with the new state.
+    let mut app = app();
+    app.open_project(old.join("project.json"));
+    finish_job(&mut app);
+    assert!(!app.status.contains("Could not open"), "{}", app.status);
+    assert_eq!(app.project.name, "Old");
+    assert_eq!(app.project.notes, "edited", "the finished save's state: {}", app.status);
+    assert!(old.join("Old.scancraft").is_file(), "the staged project file was placed");
+    app.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
