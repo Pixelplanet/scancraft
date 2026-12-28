@@ -263,14 +263,15 @@ decides (Auto). Source: [turntable-markers](../reports/2026-12-12-turntable-mark
 - **Feature and Color tracking** on a turntable crop in the object's frame and match colour
   features only on the object, also when the scanner is held by hand; with no confident support
   plane the pass keeps the whole scene ([hybrid-color](../reports/2026-12-15-hybrid-color.md)).
-- **Colour-geometry switch (version 3 for new passes since 2026-12-28)**: on plain Color turntable passes,
+- **Colour-geometry switch (version 4 for new passes since 2026-12-28)**: on plain Color turntable passes,
   `PipelineOptions::colour_geometry` can anchor the colour tracker's keyframes at the colour
   proposal instead of the final ICP pose (with forced keyframes below the inlier floor spaced by
   a minimum step) and drop colour features on depth edges — `ColorTrackerConfig::colour_geometry()`.
   New Color turntable passes record the version they ran with (`capture.json` settings
   `colour_geometry_version`: 0 or absent = off, 1 = the two rules above, 2 = these and the joint fit of
-  colour and shape, 3 = 2 with pictures without usable print placed by shape alone; new passes and Track Again use 3: `worker::COLOUR_GEOMETRY_VERSION_FOR_NEW_PASSES`,
-  the owner's decision), and a replay maps the recorded version back to the same options, so old passes replay bit-identically;
+  colour and shape, 3 = 2 with pictures without usable print placed by shape alone, 4 = 3 with that ending once colour has led the pass and two
+  agreeing pictures bringing the joint fit back where no motion is known; new passes and Track Again use 4: `worker::COLOUR_GEOMETRY_VERSION_FOR_NEW_PASSES`;
+  the joint fit is on by the owner's decision, version 4 follows a review and was checked on the simulator only), and a replay maps the recorded version back to the same options, so old passes replay bit-identically;
   `--replay-pass ... --colour-geometry <spec> --colour-diag <csv>` overrides both. Feature,
   marker, laser and DotsPose (Cross Lines + Color) passes never see it. State: simulator
   ([colour-geometry-s1](../reports/2026-12-21-colour-geometry-s1.md)) and, on 2026-12-22, replays

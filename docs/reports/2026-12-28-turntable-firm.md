@@ -303,3 +303,64 @@ real Color pass is lit, but a plain part gives as little print. Before this goes
 shape as today. **Fixed in capture version 3** (f86d5a5c, option `shape-fallback`): none of these five loses a picture any more and
 their turn is as even as in Feature (0.47-3.30 degrees rms); the five Color passes give the same poses as before. A lit pass whose first colour picture comes late had a similar fault, found in the simulator; its fix is on
 `agent/joint-everywhere` (20a8a0a9).
+
+## After the review of the switch (capture version 4)
+
+A review of the switch to version 3 found four faults. All four hold. The fixes are capture **version 4**,
+which new passes and Track Again now use. Versions 0 to 3 keep their rules, so recorded passes replay as
+before. **Everything here is from the simulator**: no private recording, scanner or window.
+
+Scene unless said otherwise: a printed vase on the platter's axis, support taken away, 1.5 degrees per
+picture, 300 pictures. Its shape shows no turn at all, so this is a worst case. "Wrong keyframes" are
+stored pictures more than 3 degrees off. Dark stretches start at picture 30.
+
+**F1, print lost: the pose was guessed and fused.** A picture without usable print was placed by shape
+alone, and after five such pictures the colour map was founded anew at that guess. In version 4 this
+ends once colour has led the pass (two placed pictures with an anchor-quality estimate). From then on the
+joint fit judges such a picture and places it only where the measurements pin the pose.
+
+| Dark pictures | Version 3: worst degrees / wrong keyframes / lost | Version 4 |
+|---|---|---|
+| 4 | 9.3 / 262 / 0 | 0.9 / 0 / 226 |
+| 5 | 10.8 / 262 / 0 | 0.9 / 0 / 227 |
+| 30 | 48.3 / 236 / 0 | 0.9 / 0 / 230 |
+| a 150 degree stretch in every turn | 154.9 / 79 / 0 | 0.9 / 0 / 175 |
+
+Version 4 has version 2's figures in these scenes. **The price:** a lost picture here does not come back.
+On this faint print, four dark pictures end the pass, where version 3 carried on 9 degrees off. With
+full-contrast print 4 and 5 dark pictures lose 3 and 4 pictures and the pass goes on. A shaped part with
+a blank side, which version 3 may well have placed correctly by shape, is now judged by the joint fit,
+whose test by shape alone is strict (version 2 lost the five dark recordings with it). That cost is
+**not measured**: the simulator has no part with both telling shape and print.
+
+**A pass that starts on a blank side is not fixed, and on this part cannot be.** Before the first print
+the pictures are placed at "no motion", and the turn made in that time cannot be seen on a round part.
+From the first joint fit on there are no wrong keyframes (version 3 had 30 in one such scene). The review
+proposed dropping shape-only pictures there. Not done: a pass with no print at all (the five Feature
+recordings replayed as Color) is placed by exactly those pictures, and nothing says yet whether print
+will come. The review's other step, keeping shape pictures from founding a new colour map, is left out
+too: it is what kept colour from ever taking over in that scene.
+
+**F2, print that comes and goes.** Every other picture dark: version 3 ran 28 joint fits and ended up to
+180 degrees off. Two changes: the end of shape placing above (the two estimates need not be in a row),
+and, before that, one anchor-quality estimate is enough to go back to colour, since the joint fit still
+has to decide the pose. Version 4: at most 2.6 degrees, no lost picture, also when it flickers from the
+first picture.
+
+**F3, Resume after a turn.** Confirmed with full-contrast print: 47 of 125 matches support the right pose,
+where 51 are needed, and no motion is known to check against. It is so in version 2 as well. Version 4
+takes a second picture that agrees (within 4 degrees and 8 mm, both with a strong colour pose resting on
+matches that moved). With 5 or 8 missed pictures (12 with the vase 40 mm off centre) one picture is lost
+instead of the whole pass. Longer gaps and faint print stay lost. No wrong return in 24 combinations of
+gap (3 to 40), print and position. The same rule acts after any loss that leaves no motion to check
+against. The review's idea of matching more stored keyframes was not tried: the older ones are further
+from the present view.
+
+**F4, tests.** `colour_geometry.rs` has a test with the pose error for each of F1 to F3, and tests for the
+three version-3 rules nothing guarded (two good pictures, the tracker told that a picture is shape-only,
+the estimator told that the pass is locating). Six rules were removed one at a time; each time at least
+one test failed. In the app, a new pass is now replayed with the platter hidden and must run a joint fit,
+and Track Again of a version-0 recording must judge by the joint fit.
+
+For the owner: on recordings where every picture has print, version 4 should give version 3's poses,
+and on those with none it should too. This was read from the code, not run on the recordings.
