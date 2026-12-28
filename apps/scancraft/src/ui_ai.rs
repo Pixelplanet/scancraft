@@ -45,24 +45,17 @@ pub fn ai_pack_modal(app: &mut ScanCraftApp, ctx: &egui::Context) {
     let mut action_rebenchmark = false;
     let mut selected_override: Option<Option<ModelVariant>> = None;
 
-    egui::Area::new(egui::Id::new("ai-pack-backdrop"))
-        .fixed_pos(pos2(0.0, 0.0))
-        .order(egui::Order::Foreground)
+    // A modal like every other dialog: egui stacks modals and Esc closes the top one first.
+    // A Window clamps itself to the screen; a Modal does not, so the width is clamped here:
+    // 580 pt outside as before, less in a small window, or its edges are clipped away.
+    let frame = kit::frame(Surface::Feature).inner_margin(Margin::same(t.space_16 as i8));
+    let margin_x = frame.total_margin().sum().x;
+    let width = (580.0 - margin_x).min((ctx.content_rect().width() - margin_x).max(240.0));
+    let response = egui::Modal::new(egui::Id::new("ai-pack-dialog"))
+        .backdrop_color(egui::Color32::from_black_alpha(150))
+        .frame(frame)
         .show(ctx, |ui| {
-            let screen = ctx.content_rect();
-            ui.allocate_rect(screen, Sense::click());
-            ui.painter().rect_filled(screen, 0.0, egui::Color32::from_black_alpha(150));
-        });
-
-    egui::Window::new("ai-pack-dialog")
-        .title_bar(false)
-        .collapsible(false)
-        .resizable(false)
-        .anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0))
-        .fixed_size(vec2(580.0, 0.0))
-        .order(egui::Order::Foreground)
-        .frame(kit::frame(Surface::Feature).inner_margin(Margin::same(t.space_16 as i8)))
-        .show(ctx, |ui| {
+            ui.set_width(width);
             kit::scope(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(egui::RichText::new("AI Models").size(15.0).strong().color(t.text));
@@ -246,6 +239,9 @@ pub fn ai_pack_modal(app: &mut ScanCraftApp, ctx: &egui::Context) {
                 });
             });
         });
+    if response.should_close() {
+        close = true;
+    }
 
     if close {
         app.close_ai_models();

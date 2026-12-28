@@ -2270,6 +2270,7 @@ mod tests {
     #[test]
     fn an_obsolete_colour_directory_loses_only_its_numbered_pictures() {
         let dir = std::env::temp_dir().join(format!("scancraft-rgb-removal-{}", std::process::id()));
+        crate::app::tests::test_tmp::register(&dir);
         let _ = std::fs::remove_dir_all(&dir);
         let rgb = dir.join("pass-1/rgb");
         std::fs::create_dir_all(rgb.join("nested/pass-1")).unwrap();
@@ -2396,6 +2397,7 @@ mod tests {
     #[test]
     fn project_round_trips_through_a_folder() {
         let dir = std::env::temp_dir().join(format!("scancraft-app-project-{}", std::process::id()));
+        crate::app::tests::test_tmp::register(&dir);
         let _ = std::fs::remove_dir_all(&dir);
         let views = synthetic::ring(Vec3::ZERO, 0.6, 0.0, 0.5, 6, 260.0);
         let mut tracker = tracker_for(&views);
@@ -2462,6 +2464,7 @@ mod tests {
     #[test]
     fn imported_and_added_passes_round_trip() {
         let dir = std::env::temp_dir().join(format!("scancraft-app-imported-{}", std::process::id()));
+        crate::app::tests::test_tmp::register(&dir);
         let _ = std::fs::remove_dir_all(&dir);
         let views = synthetic::ring(Vec3::ZERO, 0.6, 0.0, 0.5, 4, 260.0);
         let keyframes: Vec<KeyframeData> = tracker_for(&views).keyframes().iter().map(Keyframe::to_data).collect();
@@ -2519,6 +2522,7 @@ mod tests {
     #[test]
     fn a_cleaned_pass_round_trips_with_its_observation_counts() {
         let dir = std::env::temp_dir().join(format!("scancraft-app-cleaned-{}", std::process::id()));
+        crate::app::tests::test_tmp::register(&dir);
         let _ = std::fs::remove_dir_all(&dir);
         let mut meta = PassMeta::imported("shell.ply".into());
         meta.alignment = AlignState::Reference;
@@ -2561,6 +2565,7 @@ mod tests {
     #[test]
     fn a_through_wall_placement_round_trips_and_only_counts_at_the_pose_it_was_saved_with() {
         let dir = std::env::temp_dir().join(format!("scancraft-app-wall-{}", std::process::id()));
+        crate::app::tests::test_tmp::register(&dir);
         let _ = std::fs::remove_dir_all(&dir);
         let mut reference = PassMeta::imported("a.ply".into());
         reference.alignment = AlignState::Reference;
@@ -2632,6 +2637,7 @@ mod tests {
     #[test]
     fn a_placement_doubt_round_trips_and_only_counts_at_the_pose_it_was_saved_with() {
         let dir = std::env::temp_dir().join(format!("scancraft-app-doubt-{}", std::process::id()));
+        crate::app::tests::test_tmp::register(&dir);
         let _ = std::fs::remove_dir_all(&dir);
         let mut reference = PassMeta::imported("a.ply".into());
         reference.alignment = AlignState::Reference;
@@ -2701,6 +2707,7 @@ mod tests {
     #[test]
     fn the_dense_marker_fusion_flag_is_saved_and_old_files_have_none() {
         let dir = std::env::temp_dir().join(format!("scancraft-app-dense-marker-{}", std::process::id()));
+        crate::app::tests::test_tmp::register(&dir);
         let _ = std::fs::remove_dir_all(&dir);
         let s = surface();
         let pass = |id: u32, flag: bool| {
@@ -2742,6 +2749,7 @@ mod tests {
     #[test]
     fn the_marker_line_pieces_flag_is_saved_and_old_files_have_none() {
         let dir = std::env::temp_dir().join(format!("scancraft-app-line-pieces-{}", std::process::id()));
+        crate::app::tests::test_tmp::register(&dir);
         let _ = std::fs::remove_dir_all(&dir);
         let s = surface();
         let pass = |id: u32, flag: bool| {
@@ -2793,6 +2801,7 @@ mod tests {
     #[test]
     fn the_turntable_region_is_saved_and_old_files_have_none() {
         let dir = std::env::temp_dir().join(format!("scancraft-app-tt-region-{}", std::process::id()));
+        crate::app::tests::test_tmp::register(&dir);
         let _ = std::fs::remove_dir_all(&dir);
         let s = surface();
         let region = scancraft_pipeline::TurntableRegion {
@@ -2843,6 +2852,7 @@ mod tests {
     fn the_basis_a_pass_was_tracked_on_is_saved_and_old_files_have_none() {
         use scancraft_io::live_mask::{GateDecision, LiveMaskEvent, TrackBasis};
         let dir = std::env::temp_dir().join(format!("scancraft-app-basis-{}", std::process::id()));
+        crate::app::tests::test_tmp::register(&dir);
         let _ = std::fs::remove_dir_all(&dir);
         let s = surface();
         let pass = |id: u32, basis: Option<TrackBasis>| {
@@ -2901,6 +2911,7 @@ mod tests {
     #[test]
     fn alignment_quality_and_object_labels_round_trip() {
         let dir = std::env::temp_dir().join(format!("scancraft-app-quality-{}", std::process::id()));
+        crate::app::tests::test_tmp::register(&dir);
         let _ = std::fs::remove_dir_all(&dir);
         let mut reference = PassMeta::imported("a.ply".into());
         reference.alignment = AlignState::Reference;
@@ -2964,6 +2975,7 @@ mod tests {
     #[test]
     fn marker_maps_round_trip_and_go_with_their_pass() {
         let dir = std::env::temp_dir().join(format!("scancraft-app-markers-{}", std::process::id()));
+        crate::app::tests::test_tmp::register(&dir);
         let _ = std::fs::remove_dir_all(&dir);
         let mut meta = PassMeta::imported("raw_preview.ply".into());
         meta.alignment = AlignState::Reference;
@@ -3071,6 +3083,7 @@ mod tests {
     #[test]
     fn a_project_without_origins_loads_as_captured_passes() {
         let dir = std::env::temp_dir().join(format!("scancraft-app-old-{}", std::process::id()));
+        crate::app::tests::test_tmp::register(&dir);
         let _ = std::fs::remove_dir_all(&dir);
         let mut meta = PassMeta::new(ScanConfig::default(), None, PassStart::Moved);
         meta.alignment = AlignState::Reference;
@@ -3099,6 +3112,7 @@ mod tests {
     #[test]
     fn rgb_keyframes_round_trip_through_a_project_folder() {
         let dir = std::env::temp_dir().join(format!("scancraft-app-rgb-{}", std::process::id()));
+        crate::app::tests::test_tmp::register(&dir);
         let _ = std::fs::remove_dir_all(&dir);
         let mut meta = PassMeta::new(ScanConfig::default(), None, PassStart::Moved);
         meta.alignment = AlignState::Reference;
@@ -3215,6 +3229,7 @@ mod tests {
     #[test]
     fn an_older_project_without_views_bin_still_loads_and_rebuilds() {
         let dir = std::env::temp_dir().join(format!("scancraft-app-no-views-{}", std::process::id()));
+        crate::app::tests::test_tmp::register(&dir);
         let _ = std::fs::remove_dir_all(&dir);
         let views = synthetic::ring(Vec3::ZERO, 0.6, 0.0, 0.5, 5, 260.0);
         let tracker = tracker_for(&views);

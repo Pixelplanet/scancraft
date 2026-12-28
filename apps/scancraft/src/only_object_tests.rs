@@ -724,6 +724,49 @@ fn dock_card_caption_and_pill_say_the_same_in_every_state() {
     app.shutdown();
 }
 
+/// A background warm-up that panicked is said on the card, the dock and the colour picture,
+/// instead of "Getting the AI ready…" (the stuck flag) or "Looking for the object…" (that never
+/// comes); while a new warm-up runs, "Getting the AI ready…" wins again.
+#[test]
+fn a_warm_up_that_panicked_is_said_until_a_new_one_runs() {
+    let mut app = scanner();
+    app.show_inset = true;
+    asks_for_the_object(&mut app);
+    // Chosen, and the worker waits for the AI's first answer (the review's scenario).
+    app.previewing = false;
+    app.capture = Capture::Running;
+    app.live_ai.act(CLICK);
+    app.live_ai.publish_for_test(LivePhase::NeedsClick);
+    assert!(app.object_chosen());
+    assert_eq!(app.object_state(), ObjectState::Finding, "without a failure, as before");
+    // The warm-up panicked: the flag is clear, the failure is noted in plain words.
+    let why = "AI Object could not be started: the model crashed".to_string();
+    app.ai_engine.set_warm_up_state_for_tests(false, Some(why.clone()));
+    assert_eq!(app.object_state(), ObjectState::Held(why.clone()));
+    assert_eq!(app.object_phase_message(&LivePhase::NeedsClick).as_deref(), Some(why.as_str()));
+    let text = dock_text(&mut app);
+    assert!(text.contains("could not be started"), "dock: {text}");
+    let text = card_text(&mut app);
+    assert!(text.contains("could not be started"), "card: {text}");
+    assert!(!text.contains("Getting the AI ready") && !text.contains("Looking for the object"), "card: {text}");
+    let ctx = window();
+    app.color_texture = Some(ctx.load_texture("colour", egui::ColorImage::filled([640, 512], egui::Color32::GRAY), TextureOptions::LINEAR));
+    let text = view(&mut app, &ctx, 1440.0, 900.0);
+    assert!(text.contains("could not be started"), "colour picture: {text}");
+    // The same while the first answer is on its way (Locking).
+    app.live_ai.publish_for_test(LivePhase::Locking);
+    assert_eq!(app.object_state(), ObjectState::Held(why.clone()));
+    assert_eq!(app.object_phase_message(&LivePhase::Locking).as_deref(), Some(why.as_str()));
+    // While a new warm-up runs, the card says "Getting the AI ready…" again.
+    app.ai_engine.set_warm_up_state_for_tests(true, None);
+    app.live_ai.publish_for_test(LivePhase::NeedsClick);
+    assert_eq!(app.object_state(), ObjectState::GettingReady);
+    assert_eq!(app.object_phase_message(&LivePhase::NeedsClick).as_deref(), Some("Getting the AI ready…"));
+    assert!(card_text(&mut app).contains("Getting the AI ready"));
+    app.capture = Capture::Idle;
+    app.shutdown();
+}
+
 #[test]
 fn the_alert_opens_the_picture_and_a_lost_object_is_still_looked_for() {
     let mut app = scanner();
@@ -860,8 +903,8 @@ fn after_stop_the_status_and_the_strip_say_what_was_left_out_and_why() {
     let segment = capture_of(&app, id).lock().unwrap().record.captures[0].clone();
     let reasons = segment.live_ai_summary.clone().unwrap().held_by_reason;
     assert!(app.status.starts_with("Capture stopped · ") && app.status.contains(&format!("{} frames left out: ", segment.frames.ai_held)), "{}", app.status);
-    assert!(app.status.contains(&format!("{} while the object was lost", reasons.lost)), "{reasons:?}: {}", app.status);
-    assert!(app.status.contains(&format!("{} before the object was found", reasons.needs_click)), "{reasons:?}: {}", app.status);
+    assert!(app.status.contains(&format!("{} while the object was lost", crate::app::only_object::frames_word(reasons.lost))), "{reasons:?}: {}", app.status);
+    assert!(app.status.contains(&format!("{} before the object was found", crate::app::only_object::frames_word(reasons.needs_click))), "{reasons:?}: {}", app.status);
     let ctx = window();
     let strip = words(&frame(&ctx, (400.0, 900.0), vec![], &mut |ui| crate::ui_setup::pass_strip(&mut app, ui)));
     assert!(strip.contains(&format!("AI Object: {} frames left out", segment.frames.ai_held)) && strip.contains("while the object was lost"), "{strip}");

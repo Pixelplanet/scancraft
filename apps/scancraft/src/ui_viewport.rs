@@ -97,6 +97,206 @@ fn rgba(c: egui::Color32, a: u8) -> [u8; 4] {
     [c.r(), c.g(), c.b(), a]
 }
 
+/// What the 3D view draws this frame, and the flags the rest of `central` needs.
+/// Extracted from `central` so a test can ask what the view shows without a window.
+pub(crate) struct ViewScene {
+    pub frame: SceneFrame,
+    pub ai_picking: bool,
+    pub isolating: bool,
+    pub datuming: bool,
+    pub scaling: bool,
+    pub plane_tool: bool,
+}
+
+/// Builds the frame the 3D view draws (layers, mesh, grid, cut plane) and the flags
+/// `central` needs afterwards. `view` is the viewport rect, `ppp` the pixels per point.
+pub(crate) fn scene_frame(app: &mut ScanCraftApp, ctx: &egui::Context, view: egui::Rect, ppp: f32) -> ViewScene {
+    let t = Tokens::get();
+    // The scene is centred in the part of the viewport the cards leave free (measured at the
+    // end of the last frame); the split views draw the camera in panes of their own.
+    let split_view = (app.picking.is_some() && matches!(app.tool, Some(crate::model::Tool::PointPairs(_)))) || (app.tool == Some(crate::model::Tool::AiSegment) && app.ai_picking.is_some());
+    app.camera.free = if split_view { FreeView::default() } else { eased_free_view(app, ctx) };
+
+    // The 3D scene.
+    let mut frame = SceneFrame::new(&app.camera, [view.width() * ppp, view.height() * ppp]);
+    frame.point_size_px = app.point_size * ppp;
+    frame.point_shading = app.display_shading();
+    // Align stage: each pass in its colour (light baked in, so drawn in colour mode).
+    let colour_passes = app.stage == crate::model::Stage::Align && app.colour_passes;
+    if colour_passes {
+        frame.point_shading = PointShading::Vertex;
+    }
+    frame.mesh_shading = app.mesh_shading;
+    frame.body = [t.body.r() as f32 / 255.0, t.body.g() as f32 / 255.0, t.body.b() as f32 / 255.0];
+    frame.edge = [t.body_edge.r() as f32 / 255.0, t.body_edge.g() as f32 / 255.0, t.body_edge.b() as f32 / 255.0, 1.0];
+    let bbox = app.data_bbox();
+    // Passes drawn where a proposal would put them instead of where they are.
+    let mut previewed: Vec<u32> = app.align_preview.as_ref().map(|a| a.pass).into_iter().collect();
+    if let Some(pp) = &app.poses_preview {
+        previewed.extend(pp.layers.iter().map(|(id, _)| *id));
+    }
+    // Track Again's result stands in for its pass until it is decided.
+    let tracked_again = app.track_again_layers();
+    previewed.extend(tracked_again.iter().map(|(id, _)| *id));
+    if tracked_again.as_ref().is_some_and(|(_, layers)| layers.len() > 1) {
+        // Old and new in two colours.
+        frame.point_shading = PointShading::Vertex;
+    }
+    // Check Pass's result stands in for its pass the same way.
+    let checked = app.check_pass_layers();
+    previewed.extend(checked.iter().map(|(id, _)| *id));
+    if checked.as_ref().is_some_and(|(_, layers)| layers.len() > 1) {
+        frame.point_shading = PointShading::Vertex;
+    }
+    // Isolate Object and AI Object show only the pass they work on, with what goes in red.
+    let isolating = app.tool == Some(crate::model::Tool::IsolateObject) && app.object_picking.is_some();
+    let ai_picking = app.tool == Some(crate::model::Tool::AiSegment) && app.ai_picking.is_some();
+    // The orientation tools show only what they work on: the proposed orientation, the
+    // datum preview, or the pass being scaled (plus the grid and their pick markers).
+    let datuming = app.tool == Some(crate::model::Tool::Datums) && app.datum_picking.is_some();
+    let scaling = matches!(app.tool, Some(crate::model::Tool::Scale(_))) && app.scale_picking.is_some();
+    let exclusive = app.orient_preview.is_some() || datuming || scaling;
+    // An orientation tool shows its own layer in another frame: the grid and the height
+    // ramp follow it, not the project's (old-frame) data.
+    let shown_bbox = if let Some(o) = &app.orient_preview {
+        Some(o.layer.cloud.bbox)
+    } else if datuming {
+        app.datum_picking.as_ref().map(|d| d.layer.cloud.bbox)
+    } else if scaling {
+        app.scale_picking.as_ref().map(|s| s.layer.cloud.bbox)
+    } else {
+        bbox
+    };
+    if let Some(b) = &shown_bbox {
+        frame.height_range = [b.min.z, b.max.z.max(b.min.z + 1.0)];
+    }
+    if let Some(o) = &app.orient_preview {
+        // Lit like the model normally is, so the proposal can be judged.
+        frame.point_shading = app.point_shading;
+        frame.points.push(PointLayer { generation: o.layer.generation, points: Arc::clone(&o.layer.gpu), overlay: false });
+    } else if datuming {
+        // The datum tints bake light into the colours, so they keep their own colours.
+        frame.point_shading = PointShading::Vertex;
+        if let Some(d) = &app.datum_picking {
+            frame.points.push(PointLayer { generation: d.layer.generation, points: Arc::clone(&d.layer.gpu), overlay: false });
+        }
+    } else if scaling {
+        frame.point_shading = app.point_shading;
+        if let Some(s) = &app.scale_picking {
+            frame.points.push(PointLayer { generation: s.layer.generation, points: Arc::clone(&s.layer.gpu), overlay: false });
+        }
+    } else if isolating {
+        // What goes is tinted red over the normal colours, as in every Clean preview.
+        if let Some(o) = &app.object_picking {
+            frame.points.push(PointLayer { generation: o.generation | 1 << 60, points: Arc::clone(&o.layer), overlay: false });
+        }
+    } else if let Some(ai) = app.ai_picking.as_ref().filter(|_| ai_picking) {
+        let layer = match &ai.found {
+            Some(f) => Some((f.generation | 1 << 60, Arc::clone(&f.layer))),
+            None => app.passes.iter().find(|p| p.id == ai.pass).map(|p| (p.layer.generation | ((p.layer.colour_upload as u64) << 58), Arc::clone(&p.layer.gpu))),
+        };
+        frame.points.extend(layer.map(|(generation, points)| PointLayer { generation, points, overlay: false }));
+    } else if colour_passes {
+        let colours: Vec<[u8; 3]> = app.passes.iter().map(|p| app.pass_colour(p.id)).collect();
+        for (p, colour) in app.passes.iter_mut().zip(colours) {
+            if !p.layer.visible || p.layer.len() == 0 || previewed.contains(&p.id) {
+                continue;
+            }
+            let fresh = p.tinted.as_ref().is_some_and(|(g, n, _)| *g == p.layer.generation && *n == p.layer.len());
+            if !fresh {
+                p.tinted = Some((p.layer.generation, p.layer.len(), Arc::new(crate::model::tinted_points(&p.layer.cloud, colour))));
+            }
+            if let Some((g, _, gpu)) = &p.tinted {
+                // A generation of its own, so the renderer re-uploads when switching.
+                frame.points.push(PointLayer { generation: *g | 1 << 62, points: Arc::clone(gpu), overlay: false });
+            }
+        }
+    } else {
+        // A Clean tool's removal preview (or the automatic isolation's) replaces the passes it
+        // was made for.
+        app.refresh_proposal();
+        // Plane Cut on passes that share no frame works on one: the others stay out of the view.
+        let plane_scope = (app.tool == Some(crate::model::Tool::PlaneCut)).then(|| app.plane_targets());
+        for p in app.passes.iter().filter(|p| p.layer.visible && p.layer.len() > 0 && !previewed.contains(&p.id) && plane_scope.as_ref().is_none_or(|s| s.contains(&crate::model::CleanTarget::Pass(p.id)))) {
+            let (generation, points) = app.proposal_layer(crate::model::CleanTarget::Pass(p.id), p.layer.generation).unwrap_or_else(|| (p.layer.generation | ((p.layer.colour_upload as u64) << 58), Arc::clone(&p.layer.gpu)));
+            frame.points.push(PointLayer { generation, points, overlay: false });
+        }
+    }
+    let proposing = !isolating && !ai_picking && !colour_passes && !exclusive && app.shown_proposal().is_some_and(|p| p.removed() > 0 || !p.parts.is_empty());
+    if proposing || isolating || ai_picking {
+        let c = t.error;
+        frame.removal_colour = Some([c.r() as f32 / 255.0, c.g() as f32 / 255.0, c.b() as f32 / 255.0]);
+        // Only Remove Strays marks points that lie behind the visible surface; every other
+        // preview (Isolate Object's table under a thin part, Crop, Downsample, Outliers) is
+        // a plain tint with normal depth, or a thin part would be painted over by its table.
+        let strays = proposing && app.shown_proposal().is_some_and(|p| matches!(p.spec, crate::removal::Spec::Strays));
+        frame.removal_see_through_mm = if strays { scancraft_render::REMOVAL_SEE_THROUGH_MM } else { 0.0 };
+    }
+    if !isolating && !ai_picking && !exclusive {
+        for (generation, points) in tracked_again.into_iter().flat_map(|(_, layers)| layers) {
+            frame.points.push(PointLayer { generation, points, overlay: false });
+        }
+        for (generation, points) in checked.into_iter().flat_map(|(_, layers)| layers) {
+            frame.points.push(PointLayer { generation, points, overlay: false });
+        }
+        if let Some(a) = &app.align_preview {
+            frame.points.push(PointLayer { generation: a.layer.generation, points: Arc::clone(&a.layer.gpu), overlay: false });
+        }
+        for (_, layer) in app.poses_preview.iter().flat_map(|pp| pp.layers.iter()) {
+            frame.points.push(PointLayer { generation: layer.generation, points: Arc::clone(&layer.gpu), overlay: false });
+        }
+        if let Some(m) = app.merged.as_ref().filter(|m| m.layer.visible && m.layer.len() > 0) {
+            let (generation, points) = if colour_passes {
+                (m.layer.generation | 1 << 62, Arc::clone(&m.tinted))
+            } else {
+                app.proposal_layer(crate::model::CleanTarget::Merged, m.layer.generation).unwrap_or_else(|| (m.layer.generation, Arc::clone(&m.layer.gpu)))
+            };
+            frame.points.push(PointLayer { generation, points, overlay: false });
+        }
+    }
+    // Fill Holes: the hole outlines, over everything.
+    if app.tool == Some(crate::model::Tool::FillHoles) {
+        app.refresh_holes();
+        if let Some((_, layer)) = app.holes.as_ref().and_then(|h| h.outline.as_ref()) {
+            frame.points.push(PointLayer { generation: layer.generation, points: Arc::clone(&layer.gpu), overlay: true });
+        }
+    }
+    // The selected keyframe, over everything.
+    app.update_highlight([t.sel_edge.r(), t.sel_edge.g(), t.sel_edge.b()], [t.warning.r(), t.warning.g(), t.warning.b()]);
+    if let Some(h) = app.highlight.as_ref().filter(|h| h.layer.len() > 0) {
+        frame.points.push(PointLayer { generation: h.layer.generation, points: Arc::clone(&h.layer.gpu), overlay: true });
+    }
+    // The marker map of the pass being captured, or of the selected pass.
+    if let Some((generation, points)) = marker_map_layer(app, &t) {
+        frame.points.push(PointLayer { generation, points, overlay: true });
+    }
+    // Plane Cut: the plane over the points, and what it deletes tinted (it goes stale on
+    // Apply, so the mesh is not shown meanwhile).
+    let plane_tool = app.tool == Some(crate::model::Tool::PlaneCut);
+    if let Some(s) = app.plane_cut.as_ref().filter(|_| plane_tool) {
+        let (n, d) = s.plane();
+        let c = |c: egui::Color32| [c.r() as f32 / 255.0, c.g() as f32 / 255.0, c.b() as f32 / 255.0];
+        frame.cut = Some(CutView {
+            normal: n.to_array(),
+            d,
+            margin: app.settings.plane_margin_mm,
+            near_band: crate::plane_cut::NEAR_BAND_MM,
+            delete_colour: c(t.error),
+            near_colour: c(t.warning),
+            quad: s.quad().map(|p| p.to_array()),
+            fill: rgba(t.accent, 46),
+            outline: rgba(t.accent, 210),
+        });
+    }
+    if let Some(m) = app.mesh.as_ref().filter(|m| m.visible && !isolating && !ai_picking && !exclusive && !plane_tool) {
+        frame.mesh = Some(GpuMeshLayer { generation: m.generation, mesh: Arc::clone(&m.gpu), faces: true, edges: app.show_edges });
+    }
+    if app.show_grid {
+        frame.grid = Some(GridSpec::around(shown_bbox.as_ref(), rgba(t.grid, 255), rgba(t.grid_major, 255), rgba(t.axis_x.gamma_multiply(0.7), 255), rgba(t.axis_y.gamma_multiply(0.7), 255)));
+    }
+    ViewScene { frame, ai_picking, isolating, datuming, scaling, plane_tool }
+}
+
 pub fn central(app: &mut ScanCraftApp, root: &mut egui::Ui) {
     let t = Tokens::get();
     egui::CentralPanel::default().frame(egui::Frame::NONE.fill(t.viewport_top)).show(root, |ui| {
@@ -105,188 +305,7 @@ pub fn central(app: &mut ScanCraftApp, root: &mut egui::Ui) {
         let response = ui.interact(view, ui.id().with("viewport"), Sense::click_and_drag());
         let ppp = ctx.pixels_per_point();
         app.camera.aspect_ratio = (view.width() / view.height().max(1.0)).max(0.1);
-        // The scene is centred in the part of the viewport the cards leave free (measured at the
-        // end of the last frame); the split views draw the camera in panes of their own.
-        let split_view = (app.picking.is_some() && matches!(app.tool, Some(crate::model::Tool::PointPairs(_)))) || (app.tool == Some(crate::model::Tool::AiSegment) && app.ai_picking.is_some());
-        app.camera.free = if split_view { FreeView::default() } else { eased_free_view(app, ctx) };
-
-        // The 3D scene.
-        let mut frame = SceneFrame::new(&app.camera, [view.width() * ppp, view.height() * ppp]);
-        frame.point_size_px = app.point_size * ppp;
-        frame.point_shading = app.display_shading();
-        // Align stage: each pass in its colour (light baked in, so drawn in colour mode).
-        let colour_passes = app.stage == crate::model::Stage::Align && app.colour_passes;
-        if colour_passes {
-            frame.point_shading = PointShading::Vertex;
-        }
-        frame.mesh_shading = app.mesh_shading;
-        frame.body = [t.body.r() as f32 / 255.0, t.body.g() as f32 / 255.0, t.body.b() as f32 / 255.0];
-        frame.edge = [t.body_edge.r() as f32 / 255.0, t.body_edge.g() as f32 / 255.0, t.body_edge.b() as f32 / 255.0, 1.0];
-        let bbox = app.data_bbox();
-        // Passes drawn where a proposal would put them instead of where they are.
-        let mut previewed: Vec<u32> = app.align_preview.as_ref().map(|a| a.pass).into_iter().collect();
-        if let Some(pp) = &app.poses_preview {
-            previewed.extend(pp.layers.iter().map(|(id, _)| *id));
-        }
-        // Track Again's result stands in for its pass until it is decided.
-        let tracked_again = app.track_again_layers();
-        previewed.extend(tracked_again.iter().map(|(id, _)| *id));
-        if tracked_again.as_ref().is_some_and(|(_, layers)| layers.len() > 1) {
-            // Old and new in two colours.
-            frame.point_shading = PointShading::Vertex;
-        }
-        // Check Pass's result stands in for its pass the same way.
-        let checked = app.check_pass_layers();
-        previewed.extend(checked.iter().map(|(id, _)| *id));
-        if checked.as_ref().is_some_and(|(_, layers)| layers.len() > 1) {
-            frame.point_shading = PointShading::Vertex;
-        }
-        // Isolate Object and AI Object show only the pass they work on, with what goes in red.
-        let isolating = app.tool == Some(crate::model::Tool::IsolateObject) && app.object_picking.is_some();
-        let ai_picking = app.tool == Some(crate::model::Tool::AiSegment) && app.ai_picking.is_some();
-        // The orientation tools show only what they work on: the proposed orientation, the
-        // datum preview, or the pass being scaled (plus the grid and their pick markers).
-        let datuming = app.tool == Some(crate::model::Tool::Datums) && app.datum_picking.is_some();
-        let scaling = matches!(app.tool, Some(crate::model::Tool::Scale(_))) && app.scale_picking.is_some();
-        let exclusive = app.orient_preview.is_some() || datuming || scaling;
-        // An orientation tool shows its own layer in another frame: the grid and the height
-        // ramp follow it, not the project's (old-frame) data.
-        let shown_bbox = if let Some(o) = &app.orient_preview {
-            Some(o.layer.cloud.bbox)
-        } else if datuming {
-            app.datum_picking.as_ref().map(|d| d.layer.cloud.bbox)
-        } else if scaling {
-            app.scale_picking.as_ref().map(|s| s.layer.cloud.bbox)
-        } else {
-            bbox
-        };
-        if let Some(b) = &shown_bbox {
-            frame.height_range = [b.min.z, b.max.z.max(b.min.z + 1.0)];
-        }
-        if let Some(o) = &app.orient_preview {
-            // Lit like the model normally is, so the proposal can be judged.
-            frame.point_shading = app.point_shading;
-            frame.points.push(PointLayer { generation: o.layer.generation, points: Arc::clone(&o.layer.gpu), overlay: false });
-        } else if datuming {
-            // The datum tints bake light into the colours, so they keep their own colours.
-            frame.point_shading = PointShading::Vertex;
-            if let Some(d) = &app.datum_picking {
-                frame.points.push(PointLayer { generation: d.layer.generation, points: Arc::clone(&d.layer.gpu), overlay: false });
-            }
-        } else if scaling {
-            frame.point_shading = app.point_shading;
-            if let Some(s) = &app.scale_picking {
-                frame.points.push(PointLayer { generation: s.layer.generation, points: Arc::clone(&s.layer.gpu), overlay: false });
-            }
-        } else if isolating {
-            // What goes is tinted red over the normal colours, as in every Clean preview.
-            if let Some(o) = &app.object_picking {
-                frame.points.push(PointLayer { generation: o.generation | 1 << 60, points: Arc::clone(&o.layer), overlay: false });
-            }
-        } else if let Some(ai) = app.ai_picking.as_ref().filter(|_| ai_picking) {
-            let layer = match &ai.found {
-                Some(f) => Some((f.generation | 1 << 60, Arc::clone(&f.layer))),
-                None => app.passes.iter().find(|p| p.id == ai.pass).map(|p| (p.layer.generation | ((p.layer.colour_upload as u64) << 58), Arc::clone(&p.layer.gpu))),
-            };
-            frame.points.extend(layer.map(|(generation, points)| PointLayer { generation, points, overlay: false }));
-        } else if colour_passes {
-            let colours: Vec<[u8; 3]> = app.passes.iter().map(|p| app.pass_colour(p.id)).collect();
-            for (p, colour) in app.passes.iter_mut().zip(colours) {
-                if !p.layer.visible || p.layer.len() == 0 || previewed.contains(&p.id) {
-                    continue;
-                }
-                let fresh = p.tinted.as_ref().is_some_and(|(g, n, _)| *g == p.layer.generation && *n == p.layer.len());
-                if !fresh {
-                    p.tinted = Some((p.layer.generation, p.layer.len(), Arc::new(crate::model::tinted_points(&p.layer.cloud, colour))));
-                }
-                if let Some((g, _, gpu)) = &p.tinted {
-                    // A generation of its own, so the renderer re-uploads when switching.
-                    frame.points.push(PointLayer { generation: *g | 1 << 62, points: Arc::clone(gpu), overlay: false });
-                }
-            }
-        } else {
-            // A Clean tool's removal preview (or the automatic isolation's) replaces the passes it
-            // was made for.
-            app.refresh_proposal();
-            // Plane Cut on passes that share no frame works on one: the others stay out of the view.
-            let plane_scope = (app.tool == Some(crate::model::Tool::PlaneCut)).then(|| app.plane_targets());
-            for p in app.passes.iter().filter(|p| p.layer.visible && p.layer.len() > 0 && !previewed.contains(&p.id) && plane_scope.as_ref().is_none_or(|s| s.contains(&crate::model::CleanTarget::Pass(p.id)))) {
-                let (generation, points) = app.proposal_layer(crate::model::CleanTarget::Pass(p.id), p.layer.generation).unwrap_or_else(|| (p.layer.generation | ((p.layer.colour_upload as u64) << 58), Arc::clone(&p.layer.gpu)));
-                frame.points.push(PointLayer { generation, points, overlay: false });
-            }
-        }
-        let proposing = !isolating && !ai_picking && !colour_passes && !exclusive && app.shown_proposal().is_some_and(|p| p.removed() > 0 || !p.parts.is_empty());
-        if proposing || isolating || ai_picking {
-            let c = t.error;
-            frame.removal_colour = Some([c.r() as f32 / 255.0, c.g() as f32 / 255.0, c.b() as f32 / 255.0]);
-            // Only Remove Strays marks points that lie behind the visible surface; every other
-            // preview (Isolate Object's table under a thin part, Crop, Downsample, Outliers) is
-            // a plain tint with normal depth, or a thin part would be painted over by its table.
-            let strays = proposing && app.shown_proposal().is_some_and(|p| matches!(p.spec, crate::removal::Spec::Strays));
-            frame.removal_see_through_mm = if strays { scancraft_render::REMOVAL_SEE_THROUGH_MM } else { 0.0 };
-        }
-        if !isolating && !ai_picking && !exclusive {
-            for (generation, points) in tracked_again.into_iter().flat_map(|(_, layers)| layers) {
-                frame.points.push(PointLayer { generation, points, overlay: false });
-            }
-            for (generation, points) in checked.into_iter().flat_map(|(_, layers)| layers) {
-                frame.points.push(PointLayer { generation, points, overlay: false });
-            }
-            if let Some(a) = &app.align_preview {
-                frame.points.push(PointLayer { generation: a.layer.generation, points: Arc::clone(&a.layer.gpu), overlay: false });
-            }
-            for (_, layer) in app.poses_preview.iter().flat_map(|pp| pp.layers.iter()) {
-                frame.points.push(PointLayer { generation: layer.generation, points: Arc::clone(&layer.gpu), overlay: false });
-            }
-            if let Some(m) = app.merged.as_ref().filter(|m| m.layer.visible && m.layer.len() > 0) {
-                let (generation, points) = if colour_passes {
-                    (m.layer.generation | 1 << 62, Arc::clone(&m.tinted))
-                } else {
-                    app.proposal_layer(crate::model::CleanTarget::Merged, m.layer.generation).unwrap_or_else(|| (m.layer.generation, Arc::clone(&m.layer.gpu)))
-                };
-                frame.points.push(PointLayer { generation, points, overlay: false });
-            }
-        }
-        // Fill Holes: the hole outlines, over everything.
-        if app.tool == Some(crate::model::Tool::FillHoles) {
-            app.refresh_holes();
-            if let Some((_, layer)) = app.holes.as_ref().and_then(|h| h.outline.as_ref()) {
-                frame.points.push(PointLayer { generation: layer.generation, points: Arc::clone(&layer.gpu), overlay: true });
-            }
-        }
-        // The selected keyframe, over everything.
-        app.update_highlight([t.sel_edge.r(), t.sel_edge.g(), t.sel_edge.b()], [t.warning.r(), t.warning.g(), t.warning.b()]);
-        if let Some(h) = app.highlight.as_ref().filter(|h| h.layer.len() > 0) {
-            frame.points.push(PointLayer { generation: h.layer.generation, points: Arc::clone(&h.layer.gpu), overlay: true });
-        }
-        // The marker map of the pass being captured, or of the selected pass.
-        if let Some((generation, points)) = marker_map_layer(app, &t) {
-            frame.points.push(PointLayer { generation, points, overlay: true });
-        }
-        // Plane Cut: the plane over the points, and what it deletes tinted (it goes stale on
-        // Apply, so the mesh is not shown meanwhile).
-        let plane_tool = app.tool == Some(crate::model::Tool::PlaneCut);
-        if let Some(s) = app.plane_cut.as_ref().filter(|_| plane_tool) {
-            let (n, d) = s.plane();
-            let c = |c: egui::Color32| [c.r() as f32 / 255.0, c.g() as f32 / 255.0, c.b() as f32 / 255.0];
-            frame.cut = Some(CutView {
-                normal: n.to_array(),
-                d,
-                margin: app.settings.plane_margin_mm,
-                near_band: crate::plane_cut::NEAR_BAND_MM,
-                delete_colour: c(t.error),
-                near_colour: c(t.warning),
-                quad: s.quad().map(|p| p.to_array()),
-                fill: rgba(t.accent, 46),
-                outline: rgba(t.accent, 210),
-            });
-        }
-        if let Some(m) = app.mesh.as_ref().filter(|m| m.visible && !isolating && !ai_picking && !exclusive && !plane_tool) {
-            frame.mesh = Some(GpuMeshLayer { generation: m.generation, mesh: Arc::clone(&m.gpu), faces: true, edges: app.show_edges });
-        }
-        if app.show_grid {
-            frame.grid = Some(GridSpec::around(shown_bbox.as_ref(), rgba(t.grid, 255), rgba(t.grid_major, 255), rgba(t.axis_x.gamma_multiply(0.7), 255), rgba(t.axis_y.gamma_multiply(0.7), 255)));
-        }
+        let ViewScene { frame, ai_picking, isolating, datuming, scaling, plane_tool } = scene_frame(app, ctx, view, ppp);
         let cards = Cards::new(view);
         let picking = app.picking.is_some() && matches!(app.tool, Some(crate::model::Tool::PointPairs(_)));
         if picking {

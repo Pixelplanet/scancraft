@@ -7712,6 +7712,7 @@ pub(crate) mod tests {
     #[test]
     fn display_options_marker_candidates_switch_is_kept_for_the_next_start() {
         let dir = std::env::temp_dir().join(format!("scancraft-candidates-{}", std::process::id()));
+        test_tmp::register(&dir);
         let _ = std::fs::remove_dir_all(&dir);
         let path = dir.join("settings.json");
         let mut app = app();
@@ -10460,6 +10461,7 @@ pub(crate) mod tests {
     #[test]
     fn a_relative_export_file_goes_to_the_project_folder_and_is_named_after_the_project() {
         let dir = std::env::temp_dir().join(format!("scancraft-export-{}", std::process::id()));
+        test_tmp::register(&dir);
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let mut app = with_results();
@@ -10687,6 +10689,40 @@ pub(crate) mod tests {
         assert_eq!(app.passes[1].meta.transform, Transform::default());
     }
 
+    /// Test folders register here and go when the test's thread ends, also when it panics: every
+    /// test runs on its own thread, and a thread-local's Drop runs at the thread's end either
+    /// way. A folder a test removes itself is gone already; removing it again does nothing.
+    pub(crate) mod test_tmp {
+        use std::cell::RefCell;
+        use std::path::{Path, PathBuf};
+
+        #[derive(Default)]
+        struct Registered(RefCell<Vec<PathBuf>>);
+
+        impl Drop for Registered {
+            fn drop(&mut self) {
+                for path in self.0.get_mut().drain(..) {
+                    let _ = std::fs::remove_dir_all(&path);
+                    let _ = std::fs::remove_file(&path);
+                }
+            }
+        }
+
+        thread_local! {
+            static DIRS: Registered = Registered::default();
+        }
+
+        /// Records a test folder (or file) so it is removed when the test's thread ends.
+        pub(crate) fn register(path: &Path) {
+            DIRS.with(|dirs| {
+                let mut dirs = dirs.0.borrow_mut();
+                if !dirs.iter().any(|d| d == path) {
+                    dirs.push(path.to_path_buf());
+                }
+            });
+        }
+    }
+
     /// A temporary folder for one test.
     pub(crate) fn temp_dir(name: &str) -> std::path::PathBuf {
         // The running test's name goes into the folder too: two tests that pick the same `name`
@@ -10697,7 +10733,46 @@ pub(crate) mod tests {
         let dir = std::env::temp_dir().join(format!("scancraft-app-{name}-{}-{tag:016x}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
+        test_tmp::register(&dir);
         dir
+    }
+
+    /// A test folder must go when the test ends, not only when its body reaches its last line:
+    /// every test runs on its own thread, so the folder goes when that thread ends.
+    #[test]
+    fn a_test_folder_goes_when_its_thread_ends() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (go_tx, go_rx) = std::sync::mpsc::channel();
+        let child = std::thread::spawn(move || {
+            let dir = temp_dir("thread-end");
+            tx.send(dir).unwrap();
+            // Stay alive until the parent has looked: the folder must still be there then.
+            go_rx.recv().unwrap();
+        });
+        let dir = rx.recv().unwrap();
+        assert!(dir.is_dir(), "the child made its folder");
+        go_tx.send(()).unwrap();
+        child.join().unwrap();
+        assert!(!dir.exists(), "the folder is gone when the test's thread ends: {}", dir.display());
+    }
+
+    /// The same when the test fails: a panic before the last line must not leave the folder
+    /// behind (hundreds of `scancraft-app-*` folders per run came from exactly that).
+    #[test]
+    fn a_test_folder_goes_when_its_thread_panics() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (go_tx, go_rx) = std::sync::mpsc::channel();
+        let child = std::thread::spawn(move || {
+            let dir = temp_dir("thread-panic");
+            tx.send(dir).unwrap();
+            go_rx.recv().unwrap();
+            panic!("a test that fails before its last line");
+        });
+        let dir = rx.recv().unwrap();
+        assert!(dir.is_dir(), "the child made its folder");
+        go_tx.send(()).unwrap();
+        assert!(child.join().is_err(), "the child panicked");
+        assert!(!dir.exists(), "the folder is gone even when the test panicked: {}", dir.display());
     }
 
     /// A PLY file of a 0.2 x 0.2 grid with normals (a scan saved in metres).
@@ -22733,6 +22808,7 @@ pub(crate) mod tests {
         let mut app = app();
         app.ai_status = ai_not_installed();
         let root = std::env::temp_dir().join(format!("scancraft-ai-start-{}", std::process::id()));
+        test_tmp::register(&root);
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let dirs = vec![root.clone()];
@@ -22757,6 +22833,7 @@ pub(crate) mod tests {
         let mut app = app();
         app.ai_status = ai_not_installed();
         let root = std::env::temp_dir().join(format!("scancraft-ai-keep-{}", std::process::id()));
+        test_tmp::register(&root);
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let dirs = vec![root.clone()];
@@ -22791,6 +22868,7 @@ pub(crate) mod tests {
         let mut app = app();
         app.ai_status = ai_ready();
         let root = std::env::temp_dir().join(format!("scancraft-ai-ready-{}", std::process::id()));
+        test_tmp::register(&root);
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let dirs = vec![root.clone()];

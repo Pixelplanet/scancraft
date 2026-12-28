@@ -401,6 +401,7 @@ mod tests {
         let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut app = ScanCraftApp::new(Arc::new(tokio::runtime::Runtime::new().unwrap()), StartConnection::None, None);
         let dir = std::env::temp_dir().join(format!("scancraft-settings-ui-{}-{n}", std::process::id()));
+        crate::app::tests::test_tmp::register(&dir);
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         app.prefs_path = Some(dir.join("settings.json"));
@@ -541,6 +542,7 @@ mod tests {
         let mut app = app();
         let ctx = ctx();
         let dir = std::env::temp_dir().join(format!("scancraft-settings-ui-keys-{}", std::process::id()));
+        crate::app::tests::test_tmp::register(&dir);
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let missing = dir.join("New");
@@ -596,6 +598,7 @@ mod tests {
         let mut app = app();
         let ctx = ctx();
         let dir = std::env::temp_dir().join(format!("scancraft-settings-ui-leave-{}", std::process::id()));
+        crate::app::tests::test_tmp::register(&dir);
         let _ = std::fs::remove_dir_all(&dir);
         let (old, typed, missing) = (dir.join("Old"), dir.join("Typed"), dir.join("Missing"));
         std::fs::create_dir_all(&old).unwrap();

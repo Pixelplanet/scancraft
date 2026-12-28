@@ -422,6 +422,7 @@ impl ScanCraftApp {
             || self.lock_prompt.is_some()
             || self.recovery.is_some()
             || !self.orphan_captures.is_empty()
+            || self.marker_maps.confirm_delete.is_some()
     }
 
     /// A name for a new project that no open tab uses: "Untitled project", "Untitled project 2", …
