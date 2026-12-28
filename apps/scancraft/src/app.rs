@@ -4244,12 +4244,68 @@ impl ScanCraftApp {
         let tx = self.job_tx.clone();
         let message = message.to_string();
         self.rt.spawn_blocking(move || {
-            // All rebuilt first, then reported: the first result ends the busy state.
+            // All rebuilt first, then reported as ONE result: the app stays busy until every
+            // pass is in (`poll_jobs`), so no pass shows old points while the app is free.
             let results: Vec<JobResult> = passes.into_iter().map(|p| p.run(message.clone())).collect();
-            for result in results {
-                let _ = tx.blocking_send(result);
-            }
+            let _ = tx.blocking_send(JobResult::ResyncedAll(results));
         });
+    }
+
+    /// One pass's frames brought back in line with its tracker: the body the single-pass
+    /// `Resynced`/`Rebuilt` results and every entry of a `ResyncedAll` batch share. A failed
+    /// tracker says its error and leaves the other entries alone.
+    fn apply_frames_result(&mut self, result: JobResult) {
+        match result {
+            JobResult::Resynced { pass, points: None, keyframes, message } => self.on_resynced(pass, keyframes, message),
+            JobResult::Rebuilt { pass, points, keyframes, message } | JobResult::Resynced { pass, points: Some(points), keyframes, message } => {
+                let g = self.generation();
+                let mut replaced = false;
+                if let Some(p) = self.passes.iter_mut().find(|p| p.id == pass) {
+                    // Object isolation and the tinted copy were made from the old surface; a Plane Cut
+                    // still holds (what it removed stays removed), and so does an object the user set.
+                    if p.edit.is_none() {
+                        let visible = p.layer.visible;
+                        p.layer = CloudLayer::from_capture(points, &p.rgb_keyframes, p.meta.transform, g);
+                        p.layer.visible = visible;
+                        let pitch = p.meta.scan_config.accuracy.point_pitch_mm();
+                        let kf_key = p.tracker.try_lock().ok().filter(|t| !t.keyframes().is_empty()).map(|t| isolation::tracker_identity(&t, p.meta.table_cut.as_ref(), pitch));
+                        p.mask = isolation::cache_with_keys(None, p.meta.table_cut, p.meta.object_set, kf_key, None, pitch);
+                        replaced = true;
+                    }
+                    p.keyframes = keyframes;
+                }
+                if replaced {
+                    // The points changed under a Make Solid card that is open: its click targets
+                    // were read from the old points, so the next run reads them anew.
+                    self.solid_picking = None;
+                }
+                self.say(Tone::Success, message);
+            }
+            JobResult::Failed(message) => self.failed_job_result(message, false, false),
+            _ => {}
+        }
+    }
+
+    /// A job that failed, for `poll_jobs` and for one entry of a frames job (`apply_frames_result`,
+    /// where no AI job or engine replacement can be behind it). A failed save must not close the
+    /// tab it was for, nor quit, nor stay "saving" (that blocked the tab's name edit forever), nor
+    /// keep the card's mark on the preferences (a later direct save would overwrite them).
+    fn failed_job_result(&mut self, message: String, of_ai_object: bool, of_ai_models: bool) {
+        self.pending_close = false;
+        self.project.saving = None;
+        self.save_from_card = false;
+        if self.save_all_queue.take().is_some() {
+            self.quit_confirmed = false;
+        }
+        if of_ai_object {
+            self.ai_job_crashed(&message);
+        }
+        self.ai_startup_download = false;
+        if of_ai_models {
+            self.ai_model_job_failed(message);
+        } else {
+            self.say(Tone::Error, message)
+        }
     }
 
     pub fn can_edit(&self) -> bool {
@@ -6008,23 +6064,12 @@ impl ScanCraftApp {
                     self.selection = Some(Node::Mesh);
                     self.say(Tone::Success, message);
                 }
-                JobResult::Resynced { pass, points: None, keyframes, message } => self.on_resynced(pass, keyframes, message),
-                JobResult::Rebuilt { pass, points, keyframes, message } | JobResult::Resynced { pass, points: Some(points), keyframes, message } => {
-                    let g = self.generation();
-                    if let Some(p) = self.passes.iter_mut().find(|p| p.id == pass) {
-                        // Object isolation and the tinted copy were made from the old surface; a Plane Cut
-                        // still holds (what it removed stays removed), and so does an object the user set.
-                        if p.edit.is_none() {
-                            let visible = p.layer.visible;
-                            p.layer = CloudLayer::from_capture(points, &p.rgb_keyframes, p.meta.transform, g);
-                            p.layer.visible = visible;
-                            let pitch = p.meta.scan_config.accuracy.point_pitch_mm();
-                            let kf_key = p.tracker.try_lock().ok().filter(|t| !t.keyframes().is_empty()).map(|t| isolation::tracker_identity(&t, p.meta.table_cut.as_ref(), pitch));
-                            p.mask = isolation::cache_with_keys(None, p.meta.table_cut, p.meta.object_set, kf_key, None, pitch);
-                        }
-                        p.keyframes = keyframes;
+                r @ (JobResult::Resynced { .. } | JobResult::Rebuilt { .. }) => self.apply_frames_result(r),
+                JobResult::ResyncedAll(entries) => {
+                    // One result for the whole job: every entry is in before the app is free.
+                    for entry in entries {
+                        self.apply_frames_result(entry);
                     }
-                    self.say(Tone::Success, message);
                 }
                 JobResult::Aligned { pass, method, alignment, check, placements, message } => self.show_preview(pass, method, alignment, check, placements, message),
                 JobResult::HandAxes { token, axes, onto } => self.hand_axes_ready(token, axes, onto),
@@ -6164,26 +6209,7 @@ impl ScanCraftApp {
                 JobResult::Imported(scan) => self.install_imported(*scan),
                 JobResult::AddedProject { name, passes, notice } => self.install_added(name, passes, notice),
                 JobResult::Exported(message) => self.say(Tone::Success, message),
-                JobResult::Failed(message) => {
-                    // A failed save must not close the tab it was for, nor quit, nor stay
-                    // "saving" (that blocked the tab's name edit forever), nor keep the card's
-                    // mark on the preferences (a later direct save would overwrite them).
-                    self.pending_close = false;
-                    self.project.saving = None;
-                    self.save_from_card = false;
-                    if self.save_all_queue.take().is_some() {
-                        self.quit_confirmed = false;
-                    }
-                    if of_ai_object {
-                        self.ai_job_crashed(&message);
-                    }
-                    self.ai_startup_download = false;
-                    if of_ai_models {
-                        self.ai_model_job_failed(message);
-                    } else {
-                        self.say(Tone::Error, message)
-                    }
-                }
+                JobResult::Failed(message) => self.failed_job_result(message, of_ai_object, of_ai_models),
             }
         }
         self.follow_plane_cut_targets();
@@ -21677,6 +21703,46 @@ pub(crate) mod tests {
         pump(&mut app, Duration::from_secs(60), "the resume", &|a| a.capture == Capture::Running);
         app.stop_scan();
         pump(&mut app, Duration::from_secs(60), "the stop", &|a| a.capture == Capture::Idle);
+    }
+
+    /// F8/F11 (2026-12-28): a frames job sent one result per pass and the first set busy = None,
+    /// so the app was free while the other passes still showed their old points. One result
+    /// carries the whole job now.
+    #[test]
+    fn a_frames_job_reports_all_its_passes_before_the_app_is_free() {
+        let mut app = app();
+        // A job channel that holds ONE result: the job's sender blocks after its first result
+        // until the app takes it, so the old one-result-per-pass code cannot have delivered them
+        // all when the app becomes free. This forces the race window the way a held lock does.
+        let (tx, rx) = mpsc::channel(1);
+        app.job_tx = tx;
+        app.job_rx = rx;
+        // Ten passes with a sentinel surface each and an empty tracker: the job replaces every
+        // surface with the tracker's (empty) one.
+        let mut resync = Vec::new();
+        for id in 1..=10u32 {
+            add_fixed_pass(&mut app, id, vec![Point3D::new([id as f32, 0.0, 0.0]).with_normal([0.0, 0.0, 1.0])], Transform::default());
+            let tracker = app.passes.iter().find(|p| p.id == id).unwrap().tracker.clone();
+            resync.push(history_ops::Resync { pass: id, tracker, flags: Vec::new(), rebuild: true });
+        }
+        app.spawn_frames_job(resync, "Undo");
+        assert!(app.busy.is_some());
+        let t0 = Instant::now();
+        while app.busy.is_some() && t0.elapsed() < Duration::from_secs(60) {
+            app.poll_jobs();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        // The receiver is put away before the asserts: a sender of the old one-result-per-pass
+        // code can still be blocked on it, and a blocked sender would hang the runtime at the
+        // end of the test.
+        let leftover = app.job_rx.try_recv().is_ok();
+        app.job_rx = mpsc::channel(1).1;
+        assert!(app.busy.is_none(), "the frames job did not finish: {}", app.status);
+        // Every pass is in, and no result is left queued that a later poll would apply.
+        assert!(!leftover, "a result was still queued after the app was free");
+        for p in &app.passes {
+            assert_eq!(p.layer.len(), 0, "pass {} still shows its old points", p.id);
+        }
     }
 
     /// Starts a capture and waits for it to run; returns the pass it fills.

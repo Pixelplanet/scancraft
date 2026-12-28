@@ -921,6 +921,10 @@ pub enum JobResult {
     /// A restored pass whose tracker has the restored frames again; `points`: its surface, when
     /// the restored one was not complete.
     Resynced { pass: u32, points: Option<Vec<Point3D>>, keyframes: Vec<KeyframeInfo>, message: String },
+    /// All the passes of one frames job (`ScanCraftApp::spawn_frames_job`), each with its own
+    /// result, reported together: the app stays busy until every pass is in, so no pass shows
+    /// old points while the app is free. Classified like `Resynced` (no changed geometry).
+    ResyncedAll(Vec<JobResult>),
     /// A candidate alignment for a pass, to preview before accepting.
     /// `placements` are the placements to step through, the shown one first (empty for point pairs).
     Aligned { pass: u32, method: AlignMethod, alignment: scancraft_align::Alignment, check: Option<AlignCheck>, placements: Vec<AlignOption>, message: String },

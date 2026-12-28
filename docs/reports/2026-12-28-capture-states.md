@@ -8,7 +8,7 @@ Pause/Resume entry of `ui_shell.rs`.
 - [x] A1 (F1): a worker of another tab ends the running capture — capture token
 - [x] A2 (F2): Continue Pass starts while the old worker still finishes the pass — STILL_FINISHING
 - [x] A3 (F3): the window freezes on Resume while frames are rebuilt — resume_asked
-- [ ] A4 (F8 + one line for F11): the app is free before all restored passes have arrived — ResyncedAll
+- [x] A4 (F8 + one line for F11): the app is free before all restored passes have arrived — ResyncedAll
 - [ ] A5 (F10): a late preview start turns the preview state on again — preview token
 - [ ] A6 (F9, N1): the capture uses another marker map than the one it was started with
 - [ ] A7 (F6 b and c): cards and tools stay open into a capture
@@ -76,7 +76,28 @@ start between the resume click and the event".
 
 ## A4 (F8, F11): one result for all restored passes
 
-Test: <to be filled in>
+Fix: `spawn_frames_job` sends one `JobResult::ResyncedAll(Vec<JobResult>)` instead of one result
+per pass, so `poll_jobs` sets `busy = None` only when every pass is in. The old
+Resynced/Rebuilt/Failed handling moved into `apply_frames_result`, which is called for the
+single-pass results and for every entry of the batch; a failed tracker says its error and leaves
+the other entries alone. Its Failed case goes through `failed_job_result`, the body of
+`poll_jobs`' own Failed arm (moved out unchanged), so a failed entry behaves exactly as it did
+when it arrived on its own. `ResyncedAll` is classified like `Resynced`: `changes_geometry`'s
+positive list does not count it, so no undo snapshot is taken. When a pass's points were
+replaced, `solid_picking` is cleared too (F11): a Make Solid click during the job read the old
+points, and the reset happens before the job. The status message after undo and redo,
+`on_resynced` for passes without new points and the single-pass `Rebuilt` job are unchanged.
+
+Test: `a_frames_job_reports_all_its_passes_before_the_app_is_free` — ten passes with a sentinel
+surface and an empty tracker each, one frames job over all of them; poll until `busy` is None,
+then no result may be queued and all ten passes must show the tracker's (empty) surface. The
+job channel is swapped for one that holds a single result first: the job's sender then blocks
+after its first result until the app takes it, which forces the race window the way a held lock
+does (with the production channel of 8 the old code failed only 6 of 10 runs, the drain
+outrunning the blocked sender's wake-up). Seen failing on the old code 10 of 10 runs: "a result
+was still queued after the app was free" (the first result had set `busy = None` while nine
+were still unsent). The receiver is put away before the asserts so a sender still blocked on
+the old code cannot hang the runtime at the end of the test. On the new code 10 of 10 runs pass.
 
 ## A5 (F10): a late PreviewStarted turns the preview on again
 
