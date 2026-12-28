@@ -295,6 +295,10 @@ The joined version (this branch on top of `agent/combined-1228`), depth as recor
 Not covered: an object with little print or colour, uneven turning, a live scan. All five recordings show
 objects with print on a turntable that turns evenly.
 
-**Open, found after the join: do not switch it on yet.** Five turntable passes recorded in Feature, replayed as Color with the
-joint fit, are lost from the second picture to the last (plain Color on the first of them loses none). Their first depth
-picture came before the first colour picture, so the model starts without colour landmarks and every later fit is refused.
+**Open, found after the join: a pass without usable print is lost.** Five turntable passes recorded in Feature, replayed as
+Color with the joint fit, are lost almost from the first picture to the last (plain Color loses none of them). The driver
+switches the white light on in Color and off in Feature, so the colour pictures of these five are nearly black (mean
+brightness 6-8 of 255, against 66 and 71 in two of the Color passes): no print to match, and shape alone does not pass the joint fit's check. A
+real Color pass is lit, but a plain part gives as little print. Before this goes into a build, such a pass has to be tracked by
+shape as today. A lit pass whose first colour picture comes late had a similar fault, found in the simulator; its fix is on
+`agent/joint-everywhere` (20a8a0a9).
