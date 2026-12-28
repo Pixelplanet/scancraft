@@ -4360,9 +4360,11 @@ impl ScanCraftApp {
     }
 
     pub fn undo(&mut self) {
-        if !self.undo_stops_ai_object() {
-            self.jump_history(-1);
+        // Only a step that can be undone is a reason to stop the run.
+        if self.history.can_undo() && self.undo_stops_ai_object() {
+            return;
         }
+        self.jump_history(-1);
     }
 
     pub fn redo(&mut self) {

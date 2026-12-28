@@ -10,9 +10,9 @@ Checklist (a line is ticked only when done, tested, committed and pushed):
 
 - [x] B1 (F6 a): `open_tool` drops an idle Check Pass card so the new tool's card is not hidden — commit `77387ae7`
 - [x] B2 (F7): `restore` closes Point Pairs and the Check Pass card on undo/redo/history jump — commit `aef06606`
-- [x] B3 (F11): `passes_changed` closes the tools that hold copies of a changed pass's points — commit ` pending`
-- [ ] B4 (F13): connection pill / workspace card close the tool properly; undo with an empty
-  history does not stop the AI run
+- [x] B3 (F11): `passes_changed` closes the tools that hold copies of a changed pass's points — commit `d716789e`
+- [x] B4 (F13): connection pill / workspace card close the tool properly; undo with an empty
+  history does not stop the AI run — commit ` pending`
 - [ ] B5 (F5): a project to open is not lost while a result waits
 - [ ] B6 (F12): imports held back by a waiting result say so
 - [ ] B7 (N2): Add Passes refuses while the source tab's capture is still finishing
@@ -98,3 +98,27 @@ the tool is closed: Discarding frame 3 of Block; 12 frames left
 The guard `discarding_a_frame_of_another_pass_leaves_the_tool_open` passes on both (it pins a
 must-keep), and the must-keep `cancel_closing_and_changing_the_tool_or_the_stage_and_undo_stop_the_run`
 stays green with the fix.
+
+## B4 (F13) — two ways out of AI Object that do not clean up
+
+Fault: (a) the connection pill and the workspace card set `app.tool = None` directly, so the AI
+run went on with its picks kept and the other passes hidden; (b) undo with nothing to undo still
+stopped the AI run.
+
+Fix: (a) the pill and `workspace_card` in `ui_shell.rs` call `app.close_tool()` (the stage and
+selection lines stay); (b) `undo` in `app.rs` calls `undo_stops_ai_object()` only when
+`history.can_undo()` — with an empty history `jump_history(-1)` is a no-op (and during a run
+`can_edit()` is false, so it returns at once) and the run goes on. Undo with a real step still
+stops the run and undoes it afterwards (`AfterRun::Undo`).
+
+Tests (ai_object_tests.rs): `the_connection_pill_closes_the_ai_object_tool_properly` (a real
+click on the pill through the app bar) and `undo_with_nothing_to_undo_leaves_the_ai_run_going`.
+Fail on the old code:
+
+```
+the pill closes the tool and its picks: Finding the object in all pictures…
+undo with an empty history stops the run: Stopping AI Object…
+```
+
+The must-keep `cancel_closing_and_changing_the_tool_or_the_stage_and_undo_stop_the_run` stays
+green with the fix.

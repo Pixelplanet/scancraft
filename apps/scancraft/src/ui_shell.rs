@@ -170,7 +170,7 @@ pub fn app_bar(app: &mut ScanCraftApp, root: &mut egui::Ui) {
         crate::ui_history::timeline(app, ui.ctx(), history_anchor);
         if pill.clicked() {
             app.stage = Stage::Connect;
-            app.tool = None;
+            app.close_tool();
         }
     });
 }
@@ -822,7 +822,7 @@ pub fn workspace_card(app: &mut ScanCraftApp, ui: &mut egui::Ui, rect: Rect) {
     };
     if kit::workspace_card(ui, rect, "camera", &title, &caption, &tip).clicked() {
         app.stage = Stage::Connect;
-        app.tool = None;
+        app.close_tool();
         app.selection = Some(Node::Device);
     }
 }
