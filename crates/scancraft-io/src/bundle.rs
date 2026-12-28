@@ -581,28 +581,33 @@ impl Bundle {
         }
         // A bundle that an older version saved without the results carries a project file that
         // still names them: the records dangle, every open warns about files that will never be in
-        // the bundle and every save carries the names again. Drop the output records whose files
-        // are not in the bundle. A bundle whose manifest means to hold the results (or has none)
-        // keeps them: a file missing there is a real loss and must still warn.
-        if self.manifest.as_ref().is_some_and(|m| !m.contents.results) {
+        // the bundle and every save carries the names again. The same happens when the old version
+        // saved the bundle again with the results on: the manifest then says `results`, but its
+        // entry list still names no output file (they were not in the folder), so the records
+        // dangle all the same. Drop the output records whose files are neither in the bundle nor
+        // named in the manifest's entry list — a file the manifest names but the bundle does not
+        // hold is damage and keeps its record: a real loss must still warn. A bundle without a
+        // manifest keeps every record (its intent is unknown).
+        if let Some(manifest) = &self.manifest {
             let extracted: HashSet<String> = states.iter().map(|s| s.path.clone()).collect();
+            let listed: HashSet<&str> = manifest.entries.iter().map(|e| e.path.as_str()).collect();
             let project_entry = self.project_entry().name.clone();
-            drop_dangling_outputs(dir, &project_entry, &extracted, &mut states)?;
+            drop_dangling_outputs(dir, &project_entry, &extracted, &listed, &mut states)?;
         }
         Ok(states)
     }
 }
 
-/// Drops the output records of the extracted project file whose files are not in the bundle, and
-/// records the rewritten file's own state in `states` (as [`Source::Stripped`] does on a save, so
-/// a clean open shows no unsaved change). Unreadable project file: left as it is (the callers
-/// check it before extracting).
-fn drop_dangling_outputs(dir: &Path, project_entry: &str, extracted: &HashSet<String>, states: &mut Vec<EntryState>) -> Result<(), IoError> {
+/// Drops the output records of the extracted project file whose files are neither in the bundle
+/// nor named in the manifest's entry list, and records the rewritten file's own state in `states`
+/// (as [`Source::Stripped`] does on a save, so a clean open shows no unsaved change). Unreadable
+/// project file: left as it is (the callers check it before extracting).
+fn drop_dangling_outputs(dir: &Path, project_entry: &str, extracted: &HashSet<String>, listed: &HashSet<&str>, states: &mut Vec<EntryState>) -> Result<(), IoError> {
     let path = dir.join(project_entry);
     let Ok(mut parsed) = project::read_project_file(&path) else { return Ok(()) };
     let raw_paths = raw_recording_paths(&parsed);
     let before = parsed.outputs.len();
-    parsed.outputs.retain(|o| !(classify(&o.file, &raw_paths) == Some(Item::Results) && !extracted.contains(&o.file)));
+    parsed.outputs.retain(|o| !(classify(&o.file, &raw_paths) == Some(Item::Results) && !extracted.contains(&o.file) && !listed.contains(o.file.as_str())));
     if parsed.outputs.len() == before {
         return Ok(());
     }
@@ -621,7 +626,7 @@ fn drop_dangling_outputs(dir: &Path, project_entry: &str, extracted: &HashSet<St
 /// ScanCraft has `dest` open.
 pub fn write_bundle(project: &Path, dest: &Path, contents: &BundleContents) -> Result<BundleReport, IoError> {
     let location = project::locate(project)?;
-    write(&location.root, &location.file, location.legacy, None, &[], dest, contents).map(|(report, _)| report)
+    write(&location.root, &location.file, location.legacy, None, &[], &[], dest, contents).map(|(report, _)| report)
 }
 
 /// Saves a working folder (`work_dir`, a form-A project extracted from `source`) into the bundle
@@ -630,9 +635,11 @@ pub fn write_bundle(project: &Path, dest: &Path, contents: &BundleContents) -> R
 /// extraction or the previous save. Returns the report and the folder's new state, which also
 /// records the files of the passes deleted from the project (they go into no bundle but stay in
 /// the folder): one written there after this save must still count as an unsaved change.
-pub fn save_back(work_dir: &Path, source: &Path, recorded: &[EntryState], dest: &Path, contents: &BundleContents) -> Result<(BundleReport, Vec<EntryState>), IoError> {
+/// `skip_fresh` names files that were already unsaved changes when the folder was opened: they get
+/// no freshly recorded state (see [`state_of_left_out_file`]).
+pub fn save_back(work_dir: &Path, source: &Path, recorded: &[EntryState], skip_fresh: &[String], dest: &Path, contents: &BundleContents) -> Result<(BundleReport, Vec<EntryState>), IoError> {
     let location = project::locate(work_dir)?;
-    write(&location.root, &location.file, location.legacy, Some(source), recorded, dest, contents)
+    write(&location.root, &location.file, location.legacy, Some(source), recorded, skip_fresh, dest, contents)
 }
 
 enum Source {
@@ -726,6 +733,7 @@ fn write(
     legacy: bool,
     source: Option<&Path>,
     recorded: &[EntryState],
+    skip_fresh: &[String],
     dest: &Path,
     contents: &BundleContents,
 ) -> Result<(BundleReport, Vec<EntryState>), IoError> {
@@ -795,6 +803,9 @@ fn write(
     // The files of a deleted pass go into no bundle, so the plan gives them no entry; their state
     // is recorded all the same: one written there after this save (a continued pass's recording)
     // must still count as an unsaved change at the next start ([`crate::workdir::changed_files`]).
+    // One already listed as a change when the folder was opened gets no fresh state: it goes into
+    // no bundle, so recording it would mark it as saved.
+    let skip: HashSet<&str> = skip_fresh.iter().map(|s| s.as_str()).collect();
     let mut kept = Vec::new();
     for f in &files {
         if f.rel == file_name || (!f.rel.contains('/') && project::has_extension(Path::new(&f.rel), PROJECT_EXTENSION)) {
@@ -806,7 +817,9 @@ fn write(
             if !report.deleted_passes.contains(&id) {
                 report.deleted_passes.push(id);
             }
-            kept.push(state_of_left_out_file(f, recorded.get(f.rel.as_str()).copied())?);
+            if let Some(state) = state_of_left_out_file(f, recorded.get(f.rel.as_str()).copied(), skip.contains(f.rel.as_str())) {
+                kept.push(state);
+            }
             continue;
         }
         if !contents.includes(item) {
@@ -909,18 +922,25 @@ fn write(
 }
 
 /// The state of a file the bundle leaves out because its pass was deleted: the recorded one when
-/// the file is unchanged since it was taken (nothing is hashed then), a fresh one otherwise.
-fn state_of_left_out_file(f: &fsutil::WalkedFile, recorded: Option<&EntryState>) -> Result<EntryState, IoError> {
+/// the file is unchanged since it was taken (nothing is hashed then). `None` when the file gets no
+/// state: one already listed as an unsaved change when the folder was opened (`skip_fresh` — it
+/// goes into no bundle, so recording its state here would mark it as saved and the next start
+/// would remove it unasked), and one that cannot be read. Both read as changed at the next start,
+/// which is the safe direction: kept and asked about, never removed unasked.
+fn state_of_left_out_file(f: &fsutil::WalkedFile, recorded: Option<&EntryState>, skip_fresh: bool) -> Option<EntryState> {
     if let Some(rec) = recorded {
         if rec.size == f.size {
-            let same = (rec.mtime_ns == f.mtime_ns && f.mtime_ns != 0) || hash_file(&f.path)? == rec.sha256;
+            let same = (rec.mtime_ns == f.mtime_ns && f.mtime_ns != 0) || hash_file(&f.path).ok()? == rec.sha256;
             if same {
-                return Ok(EntryState { mtime_ns: f.mtime_ns, ..rec.clone() });
+                return Some(EntryState { mtime_ns: f.mtime_ns, ..rec.clone() });
             }
         }
     }
-    let copied = copy_hashing(&mut BufReader::new(File::open(&f.path)?), &mut io::sink(), u64::MAX).map_err(|e| IoError::Io(e.unwrap_or_else(|e| e)))?;
-    Ok(EntryState { path: f.rel.clone(), size: copied.size, mtime_ns: f.mtime_ns, crc32: copied.crc32, sha256: copied.sha256 })
+    if skip_fresh {
+        return None;
+    }
+    let copied = copy_hashing(&mut BufReader::new(File::open(&f.path).ok()?), &mut io::sink(), u64::MAX).ok()?;
+    Some(EntryState { path: f.rel.clone(), size: copied.size, mtime_ns: f.mtime_ns, crc32: copied.crc32, sha256: copied.sha256 })
 }
 
 #[cfg(test)]
@@ -1194,7 +1214,7 @@ pub(crate) mod tests {
         let before = names(&Bundle::open(&bundle_path).unwrap());
 
         // Nothing changed: everything is copied raw, and the bundle's entries stay the same.
-        let (report, states) = save_back(&work, &bundle_path, &recorded, &bundle_path, &BundleContents::default()).unwrap();
+        let (report, states) = save_back(&work, &bundle_path, &recorded, &[], &bundle_path, &BundleContents::default()).unwrap();
         assert_eq!((report.written, report.copied_raw), (0, before.len()), "{report:?}");
         assert_eq!(states, recorded);
 
@@ -1204,7 +1224,7 @@ pub(crate) mod tests {
         fs::write(work.join(project::surface_path(1)), [9u8; 3000]).unwrap();
         fs::remove_file(work.join("outputs/merged.ply")).unwrap();
         fs::write(work.join("pass-1/notes.txt"), b"new").unwrap();
-        let (report, states) = save_back(&work, &bundle_path, &states, &bundle_path, &BundleContents::default()).unwrap();
+        let (report, states) = save_back(&work, &bundle_path, &states, &[], &bundle_path, &BundleContents::default()).unwrap();
         assert_eq!((report.written, report.copied_raw), (2, before.len() - 2), "{report:?}");
         let mut bundle = Bundle::open(&bundle_path).unwrap();
         let after = names(&bundle);
@@ -1223,7 +1243,7 @@ pub(crate) mod tests {
         sample_project(&other);
         fs::write(other.join("outputs/mesh.ply"), [4u8; 900]).unwrap();
         write_bundle(&other, &bundle_path, &BundleContents::default()).unwrap();
-        let (_, _) = save_back(&work, &bundle_path, &states, &bundle_path, &BundleContents::default()).unwrap();
+        let (_, _) = save_back(&work, &bundle_path, &states, &[], &bundle_path, &BundleContents::default()).unwrap();
         let mut bundle = Bundle::open(&bundle_path).unwrap();
         let fresh = dir.join("fresh");
         bundle.extract_to(&fresh).unwrap();
@@ -1268,7 +1288,7 @@ pub(crate) mod tests {
         assert_eq!(fs::read(work.join("pass-2/raw.bin")).unwrap(), vec![1u8; 4000]);
         drop(bundle);
         // Save copies them raw (small now, so with plain headers) and the result reads the same.
-        let (report, _) = save_back(&work, &bundle_path, &recorded, &bundle_path, &BundleContents::everything()).unwrap();
+        let (report, _) = save_back(&work, &bundle_path, &recorded, &[], &bundle_path, &BundleContents::everything()).unwrap();
         assert_eq!(report.written, 0, "{report:?}");
         let mut again = Bundle::open(&bundle_path).unwrap();
         assert!(again.verify().unwrap().is_ok());
