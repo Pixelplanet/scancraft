@@ -1669,7 +1669,8 @@ fn isolate_form(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
 /// The Select Points card: how to mark, what goes, the mark buttons and the shared preview count.
 fn select_form(app: &mut ScanCraftApp, ui: &mut egui::Ui, tool: Tool) {
     let t = Tokens::get();
-    let shown = format!("{} · {} points", app.clean_targets_label(), thousands(app.clean_len()));
+    // Names only: with the point count the row ellipsizes, and the count is in the Preview row.
+    let shown = app.clean_targets_label();
     kit::row(ui, "Input", |ui| kit::value_field(ui, &shown, true));
     if let Some(why) = app.select_waiting_reason() {
         kit::status_line(ui, why, t.form_dim);
