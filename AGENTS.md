@@ -1590,3 +1590,11 @@ driver 71 + revopoint 213, app 1013 passed, Windows cross-check exit 0. No Windo
   tab's capture is still draining (`scan_workers.running`, not the parked tab's `pending_final`) (B7); Align and
   Scale return `result_first()` while a result waits (B8). Full app suite 1214 passed, 0 failed, 41 ignored;
   Windows cross-check exit 0 (needed `mingw-w64` for `zstd-sys`). No scanner, no GPU, no Windows window.
+- 2026-12-28 (agent pool, branch `agent/j-20261228-085945-a4f5`, run 3) — **Review fix for Part B's B3**:
+  Plane Cut looks for the table again when a shown pass's points change while the tool is open
+  (`PlaneCutState::points_stale`, plus a freshness check in `plane_cut_ready` for points changed while the
+  job runs; the early return in `start_plane_cut_with` and the exact-count cache had kept the card on the
+  old points forever, claiming to delete more points than exist). Three tests seen failing without their
+  fix first; the review's B6 note (imports were never queued, the fix adds the hold) verified and kept as
+  the brief prescribed. Report `docs/reports/2026-12-28-tool-states.md` "After the review". No scanner, no
+  GPU, no Windows window.

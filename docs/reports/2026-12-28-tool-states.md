@@ -20,6 +20,10 @@ Checklist (a line is ticked only when done, tested, committed and pushed):
 - [x] Final checks: full app suite 1214 passed, 0 failed, 41 ignored (+ e2e 1 passed);
   `cargo check --target x86_64-pc-windows-gnu -p scancraft --tests` exit 0 (after installing
   `mingw-w64` for `zstd-sys`); AGENTS.md session line — commit `d5f9757d`
+- [x] Review fix (run 3): B3 — Plane Cut re-searches the table when a shown pass's points change
+  (`PlaneCutState::points_stale`, plus a freshness check in `plane_cut_ready` for points changed
+  mid-job) — commits `f36a4781`, `6bf91d43` (tests, each seen failing without its fix) and
+  `3ccb9d83`, `c37a1566` (fixes); see "After the review" below
 
 ## Old-code run (all tests, no fix applied)
 
@@ -83,11 +87,10 @@ tools and the alignment preview by the rule `delete_pass` uses, and drops `poses
 user placed is kept in Plane Cut; the return value and the toast of `passes_changed` are
 unchanged.
 
-Known limit (stated, not fixed here): `start_plane_cut_with` (plane_cut.rs, not a file of this
-brief) early-returns when `plane_cut.shown == shown`, so clearing `plane_cut_started` alone may
-not re-search the table when a plane state for the same targets exists. The brief's bullet is
-implemented as written; Builder A resets the start state once more when the rebuilt points
-arrive.
+Resolved after the review (run 3, see "After the review" below): `start_plane_cut_with` did
+early-return when `plane_cut.shown == shown`, so clearing `plane_cut_started` alone never
+re-searched the table when only a pass's points changed. Fixed with `PlaneCutState::points_stale`
+(commits `f36a4781` tests, `3ccb9d83` fix).
 
 Tests (ai_object_tests.rs): `discarding_a_frame_closes_the_ai_object_tool_on_that_pass` and
 `discarding_a_frame_closes_the_isolate_object_tool_on_that_pass` fail on the old code:
@@ -233,3 +236,72 @@ The test also pins that both are free again after the decision (Reject).
 - Every item's test was seen failing on the old code before its fix (quotes under each item);
   the tests were committed up front in `ff06e246` because several items' tests share files as
   contiguous hunks, and each fix commit contains only that item's fix.
+
+## After the review
+
+The review of `a709492a..5bb5173e` (run 2) returned one medium finding and one note. Run 3
+checked both in the code; the finding held and is fixed (commits `f36a4781` and `6bf91d43` tests,
+`3ccb9d83` and `c37a1566` fixes).
+
+**Finding (medium): B3, Plane Cut never searches the table again — confirmed, fixed.**
+`passes_changed` cleared `plane_cut_started`, but `start_plane_cut_with` returns early while the
+open state's `shown` targets match — and they do match when only a pass's *points* changed
+(frames discarded, a check applied, Undo), not its shown targets. So no "Finding the table" job
+ever started, `plane_cut_started` stayed `None` while `follow_plane_cut_targets` called every
+frame, and the card kept the sample, surface and counts made on the old points (the reviewer
+measured "Deletes 48630 of 88599" with only 41521 points shown). The "known limit" note under B3
+above was this bug.
+
+Fix: `PlaneCutState` gains `points_stale` (`plane_cut.rs`), set by `close_tools_on_changed_passes`
+whenever a Plane Cut target is in the changed ids (looked up in `plane_cut_started` and in the
+open state's `shown`). While it is set: `start_plane_cut_with` does not return early, so the
+per-frame follow starts the job again on the current points; `plane_apply_blocked` answers
+"Finding the table…" (Apply cannot run on stale counts); `exact()` returns `None`, so the card
+shows the sample's estimate marked "≈" instead of the stale exact count until the job lands.
+`plane_cut_ready` keeps a plane the user placed and says "The points changed: the plane stays
+where you put it" (the old "Shown passes changed" message would have been false here; the
+shown-targets-changed flow keeps its old message, pinned by `the_card_follows_the_shown_passes`).
+
+One more path could leave the card stale the same way: the points change *while* the "Finding the
+table" job runs (a check result applied mid-job — `use_check_result` is not busy-gated, and Plane
+Cut can be open while a result waits). The job holds the clouds it started with, so its answer
+must not be taken as fresh: `plane_cut_ready` now compares the job's point total with the current
+one and, when they differ and the shown targets are unchanged, keeps the state `points_stale` and
+clears `plane_cut_started`, so the per-frame follow searches again on the current points
+(commits `6bf91d43` test, `c37a1566` fix). Same-count-different-points mid-job is not detectable by
+the total comparison (accepted, theoretical); every `passes_changed` path is still covered by the
+helper's flag.
+
+Tests (app.rs, both seen failing on the old code with "the table is looked for again: Table
+found: …", i.e. no job started):
+- `plane_cut_looks_for_the_table_again_when_a_shown_pass_loses_points` — the job runs again,
+  Apply waits while it runs, and the count follows the new points afterwards.
+- `plane_cut_keeps_a_placed_plane_when_a_shown_pass_loses_points` — the must-keep: a plane the
+  user moved stays where it is, with the new message, and the count still refreshes.
+- `plane_cut_re_searches_when_the_points_change_while_the_job_runs` — the points change while the
+  job runs; seen failing without the freshness check ("the state was made on the current points,
+  not the ones the first job held": left 53655, right 39415).
+
+Scope note: the fix touches `plane_cut.rs` and adds tests in `app.rs`, outside the Part B file
+list — the early return and the count cache live in `plane_cut.rs`, so the finding could not be
+fixed inside `app_results.rs` alone. No other builder works on these files in this run.
+
+Known limit (stated, not fixed): if the "Finding the table" job itself fails, the card keeps
+`points_stale` and Apply stays on "Finding the table…" until Find Table is pressed (the failed
+job says its error) — the same recovery as other failed jobs.
+
+**Note (not counted): the B6 premise was wrong — verified, kept as the brief prescribed.**
+On the old code `import_blocked` tested only busy and capture, so files dropped while a result
+waited were imported at once, not queued. The B6 change makes `import_blocked` also return
+`result_first()`, so dropped files now wait for the decision and Import Scan, Add Project and
+Add Passes are grey until it (all four go through `import_blocked`). That is a new restriction,
+but it matches the app's rule that nothing edits the project while a decision waits (`can_edit`
+is false then; B7 and B8 block the other edit paths the same way), and the brief prescribed the
+line explicitly. Kept; the B6 test pins it.
+
+Verification (run 3, on `c37a1566`): `CARGO_INCREMENTAL=0 cargo test --release -j4 --no-fail-fast
+-p scancraft-io -p scancraft -- --skip discovery` — app **1217 passed, 0 failed, 41 ignored**
+(1214 before + the 3 new tests), scancraft-io 147 passed, e2e 1 passed;
+`cargo check --target x86_64-pc-windows-gnu -p scancraft --tests` exit 0. Each of the three new
+tests was seen failing without its fix first (quoted above). No scanner, no GPU, no Windows
+window here.
