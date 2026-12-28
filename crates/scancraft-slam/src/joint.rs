@@ -103,6 +103,11 @@ pub struct JointColourConfig {
     /// further apart than this.
     pub return_deg: f32,
     pub return_mm: f32,
+    /// The part's shape holds its turn ([`Tracker::shape_holds`]) when, over the last pictures the
+    /// matches decided, the direction the surface sees least has more than `holding_share` of the
+    /// information of the best-seen one. A picture placed by that shape alone needs `holds_now` of it.
+    pub holding_share: f64,
+    pub holds_now: f64,
 }
 
 impl Default for JointColourConfig {
@@ -135,6 +140,8 @@ impl Default for JointColourConfig {
             still_share: 0.35,
             return_deg: 4.0,
             return_mm: 8.0,
+            holding_share: 0.03,
+            holds_now: 0.02,
         }
     }
 }
@@ -188,6 +195,8 @@ pub(crate) struct JointHistory {
     background: VecDeque<usize>,
     /// Per decided frame: its surface misfit, 1/1000 mm^2.
     misfit: VecDeque<usize>,
+    /// Per decided frame: how well its surface alone holds the pose ([`surface_hold`]), 1e-5.
+    hold: VecDeque<usize>,
     /// Depth images of a few keyframes and their poses, at least [`REFERENCE_DEG`] or
     /// [`REFERENCE_MM`] apart, newest last.
     references: VecDeque<(Transform, DepthMap)>,
@@ -201,6 +210,8 @@ pub(crate) struct JointHistory {
 }
 
 const HISTORY: usize = 50;
+/// Decided frames before [`Tracker::shape_holds`] says yes.
+const HOLD_FRAMES: usize = 10;
 /// What moved is seen against the depth image of a keyframe this far back: against a nearer one a
 /// slow object has not moved enough to tell it from the background.
 const REFERENCE_DEG: f32 = 3.0;
@@ -361,6 +372,7 @@ impl Tracker {
         };
         self.last_fit.verdict = Some(verdict);
         self.last_fit.joint = Some(best.fit.diag);
+        self.last_fit.surface_hold = Some(surface_hold(&best.fit) as f32);
         self.last_fit.colour_disagreed = contradicted;
         let best_misfit = best.fit.misfit_mm2;
         let accepted = (best.fit.geometry, best.conflict, best.label, best_misfit);
@@ -405,6 +417,7 @@ impl Tracker {
         let pivot = centre(source);
         let ok = self.pinned(&fit, &rows, self.expected_pose(pivot).as_ref(), pivot, &cfg) && strong.is_none_or(|n| kept as f64 >= cfg.keep_share * n as f64);
         self.last_fit.verdict = Some(if ok { JointVerdict::Decided } else { JointVerdict::Dropped });
+        self.last_fit.surface_hold = Some(surface_hold(&fit) as f32);
         if ok {
             self.joint.surface = moved_points(source, unmoved.as_deref());
         }
@@ -620,6 +633,9 @@ impl Tracker {
             remember(&mut self.joint.support, c.support(&pose, gate).0);
         }
         remember(&mut self.joint.misfit, (misfit_mm2 * 1e3).round() as usize);
+        if let Some(hold) = self.last_fit.surface_hold {
+            remember(&mut self.joint.hold, (hold * 1e5).round() as usize);
+        }
         self.joint.returning = None;
         let now = self.frame_time_ms;
         self.joint.step = now.zip(self.joint.last).and_then(|(now, (then, last))| {
@@ -628,6 +644,23 @@ impl Tracker {
         });
         self.joint.last = now.map(|ms| (ms, pose));
         self.joint.followed = 0;
+    }
+
+    /// Whether the shape of the part, as the pictures placed by colour have shown it so far, holds
+    /// its turn without any print: a game controller does, a jar does not. `false` until enough
+    /// pictures have told.
+    pub fn shape_holds(&self) -> bool {
+        self.joint.hold.len() >= HOLD_FRAMES && median(&self.joint.hold) as f64 * 1e-5 >= self.config.joint_colour.holding_share
+    }
+
+    /// Whether the surface of this one frame holds it at `pose`, a pose found by shape alone. The
+    /// still background does not count, and a surface that fits worse than its noise says less.
+    pub(crate) fn shape_holds_at(&self, source: &[(Vec3, Vec3)], target: &PlaneTarget, depth: Option<(&DepthMap, PinholeIntrinsics)>, pose: &Transform) -> bool {
+        let cfg = &self.config.joint_colour;
+        let none = ColourConstraints::none();
+        let unmoved = self.unmoved_points(source, depth);
+        let fit = align_joint(source, target, *pose, &[2.0], 1, Some(&cfg.fit_terms(&none, &[cfg.support_gate_px], unmoved.as_deref(), 1)));
+        surface_hold(&fit) * (cfg.sigma_geo_mm * cfg.sigma_geo_mm / fit.misfit_mm2.max(1e-9)).min(1.0) >= cfg.holds_now
     }
 
     /// The first frame of a pass defines the map: its pose is right by definition, and the
@@ -652,6 +685,13 @@ fn held_by(fit: &JointResult, surface_floor: f64, colour: f64) -> Mat6 {
         }
     }
     info
+}
+
+/// The information the moved surface has in the direction it sees least, as a share of the best-seen
+/// direction's: about 0 for a round or flat part.
+fn surface_hold(fit: &JointResult) -> f64 {
+    let values = jacobi6(&fit.surface_info).0;
+    if values[5] > 0.0 { (values[0] / values[5]).max(0.0) } else { 0.0 }
 }
 
 fn moved_points(source: &[(Vec3, Vec3)], unmoved: Option<&[bool]>) -> Vec<(Vec3, Vec3)> {

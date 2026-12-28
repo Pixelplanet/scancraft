@@ -564,25 +564,27 @@ fn colour_diag_row(
     // Stage S4 joint-fit diagnostics, appended after `state` so every existing column keeps its
     // index: the best joint fit's colour support and RMS, the Hessian weakness ratios, whether it
     // contradicts a strong colour pose, and what the frame's evidence said (`Decided`: may be
-    // fused, `Followed`: tracked but not fused, `Dropped`; empty without the joint fit).
+    // fused, `Followed`: tracked but not fused, `Dropped`; empty without the joint fit). Last, how
+    // well the surface alone holds that fit (`Tracker::shape_holds`).
     let (j_support, j_rms, j_weak, j_spin) = fit.joint.map_or((0, f32::NAN, f32::NAN, f32::NAN), |j| (j.colour_support, j.colour_rms_px, j.weak_ratio, j.spin_dir_info_share));
     let q = pose.rotation.to_array();
     let t = pose.translation.to_array();
     format!(
-        "{frame},{device_ms},{turntable},{:.6},{:.6},{:.6},{:.6},{:.4},{:.4},{:.4},{kind},{withheld},{inliers},{depth_inliers},{rms_px:.4},{accept},{dev_deg:.4},{dev_mm:.4},{},{f_in},{f_lim},{f_ratio:.4},{f_rmse:.4},{f_conf:.4},{f_passed},{:.4},{:.4},{:.6},{:.6},{:.6},{:.6},{:.4},{:.4},{:.4},{state},{j_support},{j_rms:.4},{j_weak:.6},{j_spin:.4},{},{verdict}",
+        "{frame},{device_ms},{turntable},{:.6},{:.6},{:.6},{:.6},{:.4},{:.4},{:.4},{kind},{withheld},{inliers},{depth_inliers},{rms_px:.4},{accept},{dev_deg:.4},{dev_mm:.4},{},{f_in},{f_lim},{f_ratio:.4},{f_rmse:.4},{f_conf:.4},{f_passed},{:.4},{:.4},{:.6},{:.6},{:.6},{:.6},{:.4},{:.4},{:.4},{state},{j_support},{j_rms:.4},{j_weak:.6},{j_spin:.4},{},{verdict},{:.5}",
         cq[0], cq[1], cq[2], cq[3], ct[0], ct[1], ct[2],
         fit.start.unwrap_or(""),
         fit.colour_diff_deg.unwrap_or(f32::NAN),
         fit.colour_diff_mm.unwrap_or(f32::NAN),
         q[0], q[1], q[2], q[3], t[0], t[1], t[2],
         fit.colour_disagreed,
+        fit.surface_hold.unwrap_or(f32::NAN),
         verdict = fit.verdict.map_or(String::new(), |v| format!("{v:?}")),
         turntable = turntable.map_or(String::new(), |t| format!("{t:?}")),
     )
 }
 
 /// The `colour_diag.csv` header (see [`colour_diag_row`]).
-const COLOUR_DIAG_HEADER: &str = "frame,device_ms,turntable_state,colour_qx,colour_qy,colour_qz,colour_qw,colour_tx,colour_ty,colour_tz,kind,withheld,inliers,depth_inliers,rms_px,accept_kind,dev_deg,dev_mm,fit_start,fixed_inliers,fixed_limit,fixed_ratio,fixed_rmse_mm,fixed_conflict,fixed_passed,colour_diff_deg,colour_diff_mm,final_qx,final_qy,final_qz,final_qw,final_tx,final_ty,final_tz,state,joint_colour_support,joint_colour_rms_px,joint_weak_ratio,joint_spin_dir_info_share,colour_disagreed,joint_verdict";
+const COLOUR_DIAG_HEADER: &str = "frame,device_ms,turntable_state,colour_qx,colour_qy,colour_qz,colour_qw,colour_tx,colour_ty,colour_tz,kind,withheld,inliers,depth_inliers,rms_px,accept_kind,dev_deg,dev_mm,fit_start,fixed_inliers,fixed_limit,fixed_ratio,fixed_rmse_mm,fixed_conflict,fixed_passed,colour_diff_deg,colour_diff_mm,final_qx,final_qy,final_qz,final_qw,final_tx,final_ty,final_tz,state,joint_colour_support,joint_colour_rms_px,joint_weak_ratio,joint_spin_dir_info_share,colour_disagreed,joint_verdict,surface_hold";
 
 /// The window a session recorded at `recorded` runs with: the `moved` limits (near, far) of `window`,
 /// the others its own. With neither moved, all of `window`.

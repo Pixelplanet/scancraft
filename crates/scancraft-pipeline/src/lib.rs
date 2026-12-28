@@ -475,6 +475,9 @@ pub trait PoseEstimator: Send {
     /// Whether two agreeing pictures may bring the joint fit back
     /// ([`Tracker::set_joint_return`]).
     fn joint_return(&self) -> bool { false }
+    /// A frame placed by shape alone must be held by its own surface
+    /// ([`Tracker::set_shape_must_hold`]).
+    fn shape_must_hold(&self) -> bool { false }
     fn joint_enabled(&self, _turntable: bool) -> bool { false }
 
     /// The frame's colour matches for the joint fit (stage S3): `Some` when the last estimate
@@ -1438,6 +1441,7 @@ impl PassPipeline {
             && self.pose.as_ref().is_some_and(|p| p.joint_enabled(self.turntable_state().is_some()));
         tracker.set_joint_colour(joint_now);
         tracker.set_joint_return(joint_now && self.pose.as_ref().is_some_and(|p| p.joint_return()));
+        tracker.set_shape_must_hold(shape_only && self.pose.as_ref().is_some_and(|p| p.shape_must_hold()));
         if joint_now {
             tracker.set_colour_constraints(self.pose.as_ref().and_then(|p| p.colour_constraints()));
         }
@@ -1893,8 +1897,9 @@ pub struct ColourGeometryOptions {
     /// Use the ordinary shape path when the picture lacks enough depth-backed print.
     pub shape_fallback: bool,
     /// The shape path of [`shape_fallback`](Self::shape_fallback) ends once colour has led the
-    /// pass: afterwards a picture without usable print is judged by the joint fit, which places
-    /// it only where the measurements pin the pose.
+    /// pass, unless the part's shape holds its turn ([`Tracker::shape_holds`]): afterwards a picture
+    /// of a round part without usable print is judged by the joint fit, which places it only where
+    /// the measurements pin the pose.
     pub shape_until_led: bool,
     /// Where no motion is known to check a picture against (after a pause or a loss), two
     /// pictures that agree on the pose may bring the joint fit back.
@@ -1967,8 +1972,8 @@ impl ColourGeometryOptions {
     /// 0 — or a record without the field — is off; 1 is S1 on turntable Color passes
     /// (`recommended()`). Version 2 adds joint registration with landmark depths and weight 8.
     /// Version 3 adds the transition to shape tracking when print is weak.
-    /// Version 4 ends that transition once colour has led the pass, and lets two agreeing pictures
-    /// bring the joint fit back where no motion is known.
+    /// Version 4 ends that transition once colour has led the pass of a part whose shape does not
+    /// hold its turn, and lets two agreeing pictures bring the joint fit back where no motion is known.
     /// An unknown version is an error, not off: replaying a pass with
     /// different rules than it ran with would silently give different poses.
     pub fn for_capture_version(version: u8) -> Result<Self, String> {

@@ -158,6 +158,8 @@ pub struct FitDiag {
     pub verdict: Option<JointVerdict>,
     /// The best joint fit gives up too many of a strong colour pose's matches: dropped.
     pub colour_disagreed: bool,
+    /// How well the surface alone holds that fit ([`Tracker::shape_holds`]).
+    pub surface_hold: Option<f32>,
 }
 
 /// The difference of two poses about a sensor-frame pivot `p_s`, not about the world origin:
@@ -876,6 +878,8 @@ pub struct Tracker {
     joint_colour: bool,
     /// See [`Tracker::set_joint_return`].
     joint_return: bool,
+    /// See [`Tracker::set_shape_must_hold`].
+    shape_must_hold: bool,
     /// What the joint fit remembers of earlier frames.
     joint: joint::JointHistory,
 }
@@ -973,6 +977,7 @@ impl Tracker {
             colour_constraints: None,
             joint_colour: false,
             joint_return: false,
+            shape_must_hold: false,
             joint: Default::default(),
         }
     }
@@ -1253,6 +1258,12 @@ impl Tracker {
     /// one picture against (after a pause or a loss).
     pub fn set_joint_return(&mut self, enabled: bool) {
         self.joint_return = enabled;
+    }
+
+    /// The frame about to be registered is placed by shape alone in a pass that colour has led: a
+    /// pose its own surface does not hold is dropped.
+    pub fn set_shape_must_hold(&mut self, enabled: bool) {
+        self.shape_must_hold = enabled;
     }
 
     /// Device time and pose source of the frame about to be registered.
@@ -2435,6 +2446,9 @@ impl Tracker {
             if joint_misfit.is_none() {
                 return self.reject_registration(result.inliers, result.rmse_mm, conflict);
             }
+        }
+        if self.shape_must_hold && !self.shape_holds_at(&source, &target, depth, &result.pose) {
+            return self.reject_registration(result.inliers, result.rmse_mm, conflict);
         }
 
         // The fit seeded by a tentative pose can reproduce the same false minimum.
