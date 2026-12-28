@@ -6,10 +6,14 @@
 //! The front test ("Front only"): a point counts when nothing shown lies clearly in front of it
 //! in the picture. Every shown point is splatted into one depth buffer over the viewport, each
 //! with a disc whose radius follows its own spacing on screen, so the back side cannot shine
-//! through the gaps between the front points, also zoomed in far. A point is hidden when the
-//! buffer in front of it is closer by more than its tolerance: a base depth plus the depth its
-//! own surface spans across its disc (measured from its normal), so a slanted face does not
-//! hide itself. Hidden passes are never inputs, so they neither count nor hide anything.
+//! through the gaps between the front points, also zoomed in far; a point just outside the
+//! viewport splats too when its disc reaches in. A point is hidden when the buffer in front of it
+//! is closer by more than its tolerance: a base depth plus the depth its own surface spans across
+//! its disc (measured from its normal), so a slanted face does not hide itself — except
+//! back-facing (the surface turns away behind the point) and nearly edge-on, where that span
+//! would swallow any real occluder and the tolerance is the base depth only
+//! ([`front_tolerance`]). Hidden passes are never inputs, so they neither count nor hide
+//! anything.
 
 use glam::{Mat4, Vec3};
 use rayon::prelude::*;
@@ -18,6 +22,10 @@ use rayon::prelude::*;
 pub const CELL_PX: f32 = 2.0;
 /// "Clearly in front": this much closer (mm) than the point itself, plus its own surface's span.
 pub const FRONT_BASE_MM: f32 = 0.3;
+/// The steepest surface (from face-on) that still gets the self-occlusion margin: past
+/// atan(GRAZE_TAN) ≈ 80° the surface is nearly edge-on to the view and the margin drops to the
+/// base depth (see [`front_tolerance`]).
+pub const GRAZE_TAN: f32 = 5.67;
 /// A splat disc is at least this many points in radius.
 pub const R_MIN_PX: f32 = 1.5;
 /// ... and at most this many. Zoomed far in the radius grows without bound in points (the world
@@ -35,6 +43,8 @@ pub const LINK_MM: f32 = 1.5;
 pub struct View {
     /// World -> clip (the camera's view_projection).
     pub vp: Mat4,
+    /// The camera's eye (world mm), for the facing test in [`front_tolerance`].
+    pub eye: Vec3,
     /// The viewport in points: left, top, width, height.
     pub rect: [f32; 4],
     /// World mm per screen point, per mm of view depth: mm_per_px(d) = d * scale.
@@ -278,7 +288,34 @@ fn depth_gradient(view: &View, p: Vec3, n: Vec3, spacing: f32) -> f32 {
     }
     let gx = (da * by - db * ay) / det;
     let gy = (ax * db - bx * da) / det;
-    gx.hypot(gy).min(50.0)
+    gx.hypot(gy)
+}
+
+/// A point's "clearly in front" margin: the base depth plus the depth its own surface spans
+/// across its splat disc (measured from its normal), so a slanted face does not hide itself.
+/// Two cases get the base depth only (review finding 2 — hidden surfaces were marked, and Apply
+/// deleted, points the user never saw red):
+/// - **Back-facing** (the normal points away from the camera): the surface turns away behind the
+///   point, so its own closer neighbours are no reason to excuse it — a hidden face of a closed
+///   solid is back-facing at any tilt, and the margin used to mark its front sliver (a box seen
+///   head-on kept 5-8 % of its four hidden side faces at 100 mm even with the graze guard alone).
+///   What lies in front of a back-facing point hides it. A back-facing point with nothing in
+///   front of it (through a hole, or a one-sided sheet seen from behind) still counts.
+/// - **Nearly edge-on** (past [`GRAZE_TAN`]): the span grows without bound and would swallow any
+///   real occluder; a visible edge-on sliver marks just its front edge.
+fn front_tolerance(view: &View, p: Vec3, n: Vec3, spacing: f32, r_px: f32, depth: f32) -> f32 {
+    let nl = n.length();
+    if nl >= 0.5 && (n / nl).dot(view.eye - p) <= 0.0 {
+        return FRONT_BASE_MM;
+    }
+    let g = depth_gradient(view, p, n, spacing);
+    // The gradient is mm of view depth per screen point; divided by the mm per point at this
+    // depth it is the tangent of the angle between the surface and the view ray (0 face-on).
+    if g / view.mm_per_px(depth) > GRAZE_TAN {
+        FRONT_BASE_MM
+    } else {
+        FRONT_BASE_MM + r_px * g
+    }
 }
 
 /// One target's points as the front test reads them (placed, project frame).
@@ -330,14 +367,13 @@ pub fn front_test(inputs: &[FrontInput], view: &View, point_radius_px: f32) -> V
             let n = inp.points.len();
             let mut prep = vec![Prep { r_px: R_MIN_PX, tol: FRONT_BASE_MM, ..Default::default() }; n];
             par_each(&mut prep, |i, p| {
+                // Points outside the viewport keep their projection: their splat discs can reach
+                // into the view and hide what lies behind them there (review finding 8). They
+                // stay unmarkable (phase C).
                 if let Some((x, y, d)) = view.project(inp.points[i]) {
-                    if view.inside(x, y) {
-                        p.x = x;
-                        p.y = y;
-                        p.depth = d;
-                    } else {
-                        p.depth = f32::NAN;
-                    }
+                    p.x = x;
+                    p.y = y;
+                    p.depth = d;
                 } else {
                     p.depth = f32::NAN;
                 }
@@ -353,9 +389,18 @@ pub fn front_test(inputs: &[FrontInput], view: &View, point_radius_px: f32) -> V
                     p.x = f32::NAN;
                     return;
                 }
+                // A point whose disc cannot reach the viewport is neither splatted nor markable;
+                // the bound uses the spacing cap, an upper bound of every local spacing, so no
+                // disc that could reach in is skipped.
+                let reach = (0.75 * cap / view.mm_per_px(p.depth) + point_radius_px).min(R_MAX_PX);
+                if p.x < rect[0] - reach || p.x > rect[0] + rect[2] + reach || p.y < rect[1] - reach || p.y > rect[1] + rect[3] + reach {
+                    p.depth = f32::NAN;
+                    p.x = f32::NAN;
+                    return;
+                }
                 let s = local_spacing(inp.points, &grid, i, cap);
                 p.r_px = (0.75 * s / view.mm_per_px(p.depth) + point_radius_px).clamp(R_MIN_PX, R_MAX_PX);
-                p.tol = FRONT_BASE_MM + p.r_px * depth_gradient(view, inp.points[i], inp.normals[i], s);
+                p.tol = front_tolerance(view, inp.points[i], inp.normals[i], s, p.r_px, p.depth);
             });
             prep
         })
@@ -415,6 +460,14 @@ pub fn front_test(inputs: &[FrontInput], view: &View, point_radius_px: f32) -> V
         .map(|mut prep| {
             par_each(&mut prep, |_i, p| {
                 if p.depth.is_nan() {
+                    return;
+                }
+                if !view.inside(p.x, p.y) {
+                    // Splatted (its disc reached in), but never markable: strokes work on what is
+                    // on screen.
+                    p.x = f32::NAN;
+                    p.y = f32::NAN;
+                    p.tol = 0.0;
                     return;
                 }
                 let cx = (((p.x - rect[0]) / CELL_PX) as usize).min(cols - 1);

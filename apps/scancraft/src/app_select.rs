@@ -243,7 +243,7 @@ impl ScanCraftApp {
 
     /// The camera as the geometry reads it, over `rect`.
     pub fn select_view(&self, rect: [f32; 4]) -> View {
-        View { vp: self.camera.view_projection(), rect, scale: 2.0 * (self.camera.fov_y_rad * 0.5).tan() / rect[3].max(1.0) }
+        View { vp: self.camera.view_projection(), eye: self.camera.eye, rect, scale: 2.0 * (self.camera.fov_y_rad * 0.5).tan() / rect[3].max(1.0) }
     }
 
     /// Keeps the tool's state in step with the camera and the shown targets, and finishes
@@ -290,13 +290,18 @@ impl ScanCraftApp {
 
         let Some(s) = self.select.as_mut() else { return };
         s.rect = rect;
-        if s.targets_key != targets_key {
+        let targets_changed = s.targets_key != targets_key;
+        if targets_changed {
             // The shown passes changed: the marks go (the card says so), the cache is rebuilt.
+            // A stroke job still running read the old targets' points, so its indices belong to
+            // them: drop it rather than apply it to the new marks (it could panic on the length
+            // or mark the wrong points — review finding 4).
             s.marks = lens.iter().map(|(t, n)| TargetMarks { target: *t, marks: Arc::new(vec![0; *n]) }).collect();
             s.strokes.clear();
             s.drag = None;
             s.cache = None;
             s.cache_job = None;
+            s.stroke_job = None;
             s.targets_key = targets_key;
             s.marks_version += 1;
         }
@@ -317,7 +322,9 @@ impl ScanCraftApp {
         if s.stroke_job.is_some() && stroke_result.is_some() {
             s.stroke_job = None;
         }
-        if let Some(r) = stroke_result {
+        // A result read in the same frame the targets changed belongs to the old targets (see
+        // above): never apply it to the new marks.
+        if let Some(r) = stroke_result.filter(|_| !targets_changed) {
             match r {
                 Ok(changes) => s.apply_changes(changes),
                 Err(e) => s.error = Some(e),
@@ -737,10 +744,20 @@ impl ScanCraftApp {
     }
 
     /// Ctrl+Z while the tool is open takes back the last stroke; otherwise Undo works as before.
+    /// While a stroke job runs or a drag is in progress the marks are in flight: Ctrl+Z does
+    /// nothing then, rather than undoing a project step under the running stroke (review
+    /// finding 5).
     pub fn undo_or_stroke(&mut self) {
-        if self.tool == Some(Tool::SelectPoints) && self.select.as_ref().is_some_and(|s| !s.strokes.is_empty()) {
-            self.select_undo_stroke();
-            return;
+        if self.tool == Some(Tool::SelectPoints) {
+            if let Some(s) = self.select.as_ref() {
+                if s.stroke_job.is_some() || s.drag.is_some() {
+                    return;
+                }
+                if !s.strokes.is_empty() {
+                    self.select_undo_stroke();
+                    return;
+                }
+            }
         }
         self.undo();
     }
