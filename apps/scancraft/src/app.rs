@@ -18811,22 +18811,31 @@ pub(crate) mod tests {
 
     #[test]
     fn a_colour_turntable_pass_records_its_colour_geometry_version_and_replays_to_the_same_poses() {
-        check_colour_version(1);
+        check_colour_version(Some(1));
     }
 
     #[test]
     fn joint_turntable_capture_replays_the_recorded_fit() {
-        check_colour_version(2);
+        check_colour_version(Some(2));
     }
 
-    fn check_colour_version(version: u8) {
-        let dir = temp_dir(&format!("colour-geometry-version-{version}"));
+    /// The owner's decision of 2026-12-28: without being told, a new turntable pass in Color runs the
+    /// joint fit of colour and shape.
+    #[test]
+    fn a_new_colour_turntable_pass_runs_the_joint_fit_unasked() {
+        check_colour_version(None);
+    }
+
+    /// `selected`: the version the pass is told to run with (`None`: what a new pass runs with).
+    fn check_colour_version(selected: Option<u8>) {
+        let version = selected.unwrap_or(2);
+        let dir = temp_dir(&format!("colour-geometry-version-{selected:?}"));
         let mut app = app();
         app.prefs.work_root = Some(dir.join("work"));
         app.record_simulator = true;
         app.min_free_to_record = (200 << 20, 100 << 20);
         // Tests run a pass with the selected version without flipping the constant new passes use.
-        app.colour_geometry_version_override = Some(version);
+        app.colour_geometry_version_override = selected;
         // The POP 4 mode table: the simulator's own table has no Color tracking.
         let device = scancraft_driver::MockDevice::new(DeviceTransport::Virtual { name: "simulated_scanner_0".into() })
             .with_motion(scancraft_driver::mock::MockMotion { period_ms: 66, turntable_step_rad: 0.5f32.to_radians(), ..Default::default() })
@@ -18856,7 +18865,7 @@ pub(crate) mod tests {
             );
         }
         // A Feature pass records nothing new and is not affected by the version.
-        app.colour_geometry_version_override = Some(version);
+        app.colour_geometry_version_override = selected;
         let fid = capture_pass(&mut app, ScanConfig::default(), 20);
         app.save_project(folder.clone());
         wait_for_jobs(&mut app, Duration::from_secs(60));

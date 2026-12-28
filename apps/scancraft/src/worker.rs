@@ -223,12 +223,14 @@ const MASK_STARVED_HOST_TIME: std::time::Duration = std::time::Duration::from_se
 
 /// The colour-geometry capture version new passes run and record (S6 of the colour-geometry
 /// plan, `docs/reports/2026-12-21-colour-geometry-s1.md`): 0 = off, 1 = S1 (colour keyframes
-/// anchored at the colour proposal, silhouette depth-edge rejection) on turntable Color passes.
+/// anchored at the colour proposal, silhouette depth-edge rejection) on turntable Color passes, 2 =
+/// S1 with the joint fit of colour and shape (`docs/reports/2026-12-28-turntable-firm.md`).
 /// New Color turntable passes apply it through `ColourGeometryOptions::for_capture_version` and
 /// record it in `capture.json` (`colour_geometry_version`); a replay maps the recorded version
 /// back, so passes recorded before this field existed replay bit-identically. Every other pass
-/// records nothing. THE OWNER FLIPS THIS TO 1 AFTER VALIDATING S1 ON LOCAL REPLAYS.
-pub const COLOUR_GEOMETRY_VERSION_FOR_NEW_PASSES: u8 = 0;
+/// records nothing. 2 since 2026-12-28 by the owner's decision, for the next test build: checked on
+/// recordings (Hybrid HD), not yet on a live scan. Track Again uses it too.
+pub const COLOUR_GEOMETRY_VERSION_FOR_NEW_PASSES: u8 = 2;
 
 /// Grey preview of an 8-bit IR (or RGB) image, at most `max_w` wide.
 pub fn ir_preview(img: &RgbImage, max_w: usize) -> Option<ColorImage> {
