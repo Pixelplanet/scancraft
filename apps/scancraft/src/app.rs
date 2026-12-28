@@ -17478,6 +17478,55 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Review finding: after delete-and-save, Undo, Continue Pass and a stop before the next
+    /// save, the recording written into the deleted pass's folder was removed UNASKED at the next
+    /// start — `changed_files` skipped every file of a deleted pass, so the folder read as clean
+    /// and `check_leftovers` discarded it. Now the save records those files' state and only one
+    /// written after the save counts as a change, so the folder is asked about.
+    #[test]
+    fn a_recording_written_into_a_deleted_pass_folder_after_the_save_is_asked_about_at_the_next_start() {
+        let dir = temp_dir("recovery-deleted-pass");
+        let root = dir.join("work");
+        let mut app = app();
+        app.prefs.work_root = Some(root.clone());
+        add_fixed_pass(&mut app, 1, table_and_block(), Transform::default());
+        add_fixed_pass(&mut app, 2, table_and_block(), Transform::default());
+        let bundle = dir.join("Bracket.scancraftz");
+        app.save_project(bundle.clone());
+        finish_job(&mut app);
+        // Delete pass 2 and save: its files stay in the working folder (Undo), the bundle leaves
+        // them out and the project file names it in deleted_passes.
+        app.delete_pass(2);
+        app.save_project(bundle.clone());
+        finish_job(&mut app);
+        assert_eq!(bundle_passes(&bundle), 1, "{}", app.status);
+        let work = app.project.store.work_dir().unwrap();
+        assert!(work.join("pass-2").is_dir(), "the deleted pass's files stay for Undo");
+        // Undo, then Continue Pass on pass 2 before the next save (the app or PC stops there): a
+        // new recording and an updated file in the deleted pass's folder. The project file on
+        // disk still lists pass 2 as deleted.
+        std::fs::write(work.join("pass-2").join("raw-1.bin"), b"the only copy of a new recording").unwrap();
+        let mut surface = std::fs::read(work.join("pass-2").join("surface.ply")).unwrap();
+        surface.push(b' ');
+        std::fs::write(work.join("pass-2").join("surface.ply"), &surface).unwrap();
+        crash(std::mem::take(&mut app.project.store), &work, &bundle);
+
+        // The leftover lists the new recording among its changes…
+        let status = scancraft_io::workdir::leftovers(&root).remove(0).status;
+        assert!(
+            matches!(&status, scancraft_io::workdir::LeftoverStatus::Orphaned { changed, .. } if changed.contains(&"pass-2/raw-1.bin".to_string()) && changed.contains(&"pass-2/surface.ply".to_string())),
+            "{status:?}"
+        );
+        // …and the next start asks about the folder instead of removing it unasked.
+        let mut next = self::app();
+        next.prefs.work_root = Some(root.clone());
+        next.check_leftovers();
+        assert!(work.exists(), "the folder with the new recording is not removed unasked");
+        assert!(next.recovery.is_some(), "a question with the recording to recover: {}", next.recovery_message());
+        assert!(next.recovery_message().contains("Bracket.scancraftz: 2 changed files"), "{}", next.recovery_message());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn several_leftovers_of_one_bundle_are_one_entry_in_the_recovery_question() {
         let dir = temp_dir("recovery-grouped");

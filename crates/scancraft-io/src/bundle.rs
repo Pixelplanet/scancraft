@@ -640,7 +640,9 @@ enum Source {
     Bytes(Vec<u8>),
     /// The project file with the entries of files the bundle leaves out removed: the stripped
     /// bytes go into the bundle, but the state recorded for the working folder is the file's own
-    /// (the folder keeps its full project file), so a clean save shows no unsaved change.
+    /// (the folder keeps its full project file), so the project file shows no unsaved change after
+    /// a clean save. Files the contents left out get no state and still read as changes: the
+    /// folder may be their only copy.
     Stripped { file: PathBuf, size: u64, mtime_ns: u64, bytes: Vec<u8> },
     /// An entry of the source bundle, with the state it matches.
     Raw { entry: BundleEntry, state: EntryState },
