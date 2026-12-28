@@ -1557,3 +1557,9 @@ driver 71 + revopoint 213, app 1013 passed, Windows cross-check exit 0. No Windo
   channel holds two answers; `frames_waited` (optional) in capture.json. 13 simulator tests with a channel-driven
   stand-in (48/33 ms at 47 ms: 13 of 40 lost before, 4 during the ramp then none, 14 waited; a 120 ms AI identical to
   today). No GPU, no scanner, no window.
+- 2026-12-28 (agent pool, branch `agent/j-20261227-202525-3ff0`, run 3) — **Review fixes for one-picture-waits**
+  (`docs/reports/2026-12-27-one-picture-waits.md`, section "After the review"; all five findings held): `drop_waiting`
+  never destroys a handed-over click/box/reset (a pause dropped it in the same worker iteration); a new lock that
+  cannot go through drops the old lock's waiting picture at once; the gap estimate is the median of the window (one
+  long gap no longer makes a slow AI "keep up"); the pace samples total_ms + anchor_ms; tests pin the enter limit,
+  the exit limit and the warm-up. 19 `live_ai_wait` tests, each new one seen failing with its fix reverted.
