@@ -19,7 +19,7 @@ Checklist (a line is ticked only when done, tested, committed and pushed):
 - [x] B8 (N3): Align and Scale are blocked while a result waits — commit `71098454`
 - [x] Final checks: full app suite 1214 passed, 0 failed, 41 ignored (+ e2e 1 passed);
   `cargo check --target x86_64-pc-windows-gnu -p scancraft --tests` exit 0 (after installing
-  `mingw-w64` for `zstd-sys`); AGENTS.md session line — commit ` pending`
+  `mingw-w64` for `zstd-sys`); AGENTS.md session line — commit `d5f9757d`
 
 ## Old-code run (all tests, no fix applied)
 
