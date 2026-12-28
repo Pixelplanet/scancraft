@@ -111,12 +111,15 @@ capture started over a starting preview still works, and the automatic preview a
 still starts.
 
 Test: `a_late_preview_started_event_does_not_turn_the_preview_on_again` — the connect's
-automatic preview start is left unpolled until its `PreviewStarted` is queued (`dev_rx` fills
-while nobody polls), then the preview is stopped and the queue is polled: `previewing` stays
-false, no "Live preview ended" appears over the following polls, and the stop completes
-(`preview_stop_completed` reaches `preview_stop_generation`). Seen failing on the old code:
-"a late PreviewStarted turned the preview on again" (the queued event set `previewing` again
-for the stream being stopped).
+automatic preview start is held at a gate (`GatedPreviewStart`, a wrapper whose `start_preview`
+waits on a lock the test holds across the connect), so its `PreviewStarted` cannot arrive before
+the test opens the gate; the event then queues up while nobody polls (`dev_rx` fills), the
+preview is stopped, and the queue is polled: `previewing` stays false, no "Live preview ended"
+appears over the following polls, and the stop completes (`preview_stop_completed` reaches
+`preview_stop_generation`). The gate is the held lock for this race: without it the start could
+deliver its event in the same drain as the Connected event under load, and the test flaked
+1 in 17 runs (fixed in `18081c08`). Seen failing on the old code: "a late PreviewStarted turned
+the preview on again" (the queued event set `previewing` again for the stream being stopped).
 
 ## A6 (F9, N1): the capture's marker map is fixed at the start
 
