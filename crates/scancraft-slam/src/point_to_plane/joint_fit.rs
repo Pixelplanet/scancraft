@@ -1,7 +1,5 @@
 //! Optional joint solver from the colour-landmarks branch, using the same target as geometry.
-#[cfg(test)]
-use super::align;
-use super::{ solve6, AlignResult, PlaneTarget};
+use super::{align, solve6, AlignResult, PlaneTarget};
 use glam::{DMat3, DQuat, DVec2, DVec3, Quat, Vec2, Vec3};
 use scancraft_core::{ColorCamera, Transform};
 use crate::colour_constraints::ColourConstraints;
@@ -95,8 +93,24 @@ const UNMOVED_REACH_MM: f64 = 1.0;
 pub const MISFIT_REACH_MM: f32 = 8.0;
 pub const MISFIT_CAP_MM: f64 = 2.0;
 
+impl JointResult {
+    fn geometry_only(geometry: AlignResult, diag: JointDiag) -> Self {
+        Self {
+            geometry,
+            diag,
+            misfit_mm2: f64::INFINITY,
+            comparable: 0,
+            surface_info: [[0.0; 6]; 6],
+            colour_info: [[0.0; 6]; 6],
+            surface_pull: [0.0; 6],
+            centre: Vec3::ZERO,
+            radius: 1.0,
+        }
+    }
+}
+
 /// [`align`] with colour rows: the pose is decided by geometry and colour together. With
-/// `colour = None` the result is bit-identical to [`align`].
+/// `colour = None` the geometry is bit-identical to [`align`] and joint diagnostics are unavailable.
 pub fn align_joint(
     source: &[(Vec3, Vec3)],
     target: &PlaneTarget,
@@ -105,6 +119,10 @@ pub fn align_joint(
     iterations: usize,
     colour: Option<&ColourTerms>,
 ) -> JointResult {
+    if colour.is_none() {
+        // Keep the exact legacy arithmetic, including its rounding on nearly flat surfaces.
+        return JointResult::geometry_only(align(source, target, guess, gates_mm, iterations), JointDiag::default());
+    }
     align_impl(source, target, guess, gates_mm, iterations, colour)
 }
 
@@ -252,24 +270,16 @@ fn align_impl(
     let _al = scancraft_core::prof::span("x.align");
     let mut rot = guess.rotation.as_dquat();
     let mut trans = guess.translation.as_dvec3();
-    let empty = |diag: JointDiag| JointResult {
-        geometry: AlignResult { pose: guess, inliers: 0, rmse_mm: f32::INFINITY, inlier_ratio: 0.0 },
+    let empty = |diag| JointResult::geometry_only(
+        AlignResult { pose: guess, inliers: 0, rmse_mm: f32::INFINITY, inlier_ratio: 0.0 },
         diag,
-        misfit_mm2: f64::INFINITY,
-        comparable: 0,
-        surface_info: [[0.0; 6]; 6],
-        colour_info: [[0.0; 6]; 6],
-        surface_pull: [0.0; 6],
-        centre: Vec3::ZERO,
-        radius: 1.0,
-    };
+    );
     if source.is_empty() || target.is_empty() {
         return empty(JointDiag::default());
     }
     let unmoved = colour.and_then(|c| c.unmoved);
     let mut colour_rows = colour.map(ColourRows::new);
-    // The re-centred solve parametrisation, only when colour rows take part (with None the
-    // code below runs the exact original float operations, so `align` stays bit-identical).
+    // Re-centre the solve when colour rows take part.
     let recentre = colour.map(|_| {
         let (c, radius) = centre_and_radius(source, unmoved, rot, trans);
         recentre_matrix(c, radius)
