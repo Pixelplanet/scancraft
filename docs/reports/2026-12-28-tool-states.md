@@ -16,9 +16,10 @@ Checklist (a line is ticked only when done, tested, committed and pushed):
 - [x] B5 (F5): a project to open is not lost while a result waits — commit `b1d5e782`
 - [x] B6 (F12): imports held back by a waiting result say so — commit `d710d700`
 - [x] B7 (N2): Add Passes refuses while the source tab's capture is still finishing — commit `4dc23407`
-- [x] B8 (N3): Align and Scale are blocked while a result waits — commit ` pending`
-- [ ] Final checks: full app suite, `cargo check --target x86_64-pc-windows-gnu -p scancraft --tests`,
-  AGENTS.md session line
+- [x] B8 (N3): Align and Scale are blocked while a result waits — commit `71098454`
+- [x] Final checks: full app suite 1214 passed, 0 failed, 41 ignored (+ e2e 1 passed);
+  `cargo check --target x86_64-pc-windows-gnu -p scancraft --tests` exit 0 (after installing
+  `mingw-w64` for `zstd-sys`); AGENTS.md session line — commit ` pending`
 
 ## Old-code run (all tests, no fix applied)
 
@@ -220,3 +221,15 @@ left: None, right: Some("Use or reject the check result first")
 ```
 
 The test also pins that both are free again after the decision (Reject).
+
+## Final checks
+
+- Full app suite: `CARGO_INCREMENTAL=0 cargo test --release -j4 -p scancraft -- --skip discovery` —
+  **1214 passed, 0 failed, 41 ignored** (1571 s), plus `e2e_pipeline_test` 1 passed. The known
+  intermittently flaky Check Pass colour-picture tests passed in this run.
+- Windows cross-check: `cargo check --target x86_64-pc-windows-gnu -p scancraft --tests` — exit 0.
+  The first attempt failed in `zstd-sys`'s build script (`x86_64-w64-mingw32-gcc` missing);
+  after `apt-get install -y mingw-w64` it passed. No Windows run, no scanner, no GPU here.
+- Every item's test was seen failing on the old code before its fix (quotes under each item);
+  the tests were committed up front in `ff06e246` because several items' tests share files as
+  contiguous hunks, and each fix commit contains only that item's fix.
