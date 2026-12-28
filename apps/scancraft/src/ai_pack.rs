@@ -302,6 +302,17 @@ fn slot_loaded_or_busy<T>(slot: &Slot<T>, epoch: &AtomicU64) -> bool {
     slot.peek_current(epoch, |_| ()).is_some() || slot.is_busy()
 }
 
+/// A caught panic's message in plain words, for the note the Scan card shows.
+fn panic_words(panic: &Box<dyn std::any::Any + Send>) -> String {
+    if let Some(s) = panic.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = panic.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "the model crashed".to_string()
+    }
+}
+
 /// Shared lazy holder for the loaded ONNX Runtime + verified SAM 2.1 segmenters: 1024 px
 /// post-scan, and the fast 512 px segmenters for live capture and for AI Object's fast mode on Clean
 /// (separate instances, see [`FastSlotKind`]).
@@ -319,6 +330,11 @@ pub struct SharedAiEngine {
     /// Set when a warm-up was asked for while one was running: it goes round once more.
     rewarm_requested: AtomicBool,
     warm_up_requests: AtomicU64,
+    /// The last background warm-up that failed by a panic in the model, in plain words for the
+    /// Scan card; cleared when a warm-up runs again. A load that returns an error needs no note
+    /// of its own: the worker's own attempt says it (`LivePhase::Unavailable`), and the warm-up
+    /// clears the flag on that path already.
+    warm_up_failure: Mutex<Option<String>>,
 }
 
 struct LoadedAiEngine {
@@ -382,6 +398,25 @@ impl SharedAiEngine {
         self.warming_live.load(Ordering::Relaxed)
     }
 
+    /// The reason the last background warm-up failed by a panic, in plain words (`None` when no
+    /// warm-up has panicked, or a new one runs again). Said on the Scan card while the object is
+    /// chosen and no warm-up runs, instead of "Getting the AI ready…" or "Looking for the object…".
+    pub fn live_warm_up_failure(&self) -> Option<String> {
+        self.lock_warm_up_failure().clone()
+    }
+
+    /// The note's lock, recovered from a panic while it was held (the note is only a string).
+    fn lock_warm_up_failure(&self) -> std::sync::MutexGuard<'_, Option<String>> {
+        match self.warm_up_failure.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => {
+                let guard = poisoned.into_inner();
+                self.warm_up_failure.clear_poison();
+                guard
+            }
+        }
+    }
+
     /// Preloads the live SAM 2.1 engine on a background thread when not yet loaded. When a
     /// warm-up is running already (it may be loading the variant that was just replaced), it is
     /// asked to go round once more instead of being ignored.
@@ -415,7 +450,26 @@ impl SharedAiEngine {
         loop {
             self.rewarm_requested.store(false, Ordering::SeqCst);
             let epoch_before = self.live_epoch.load(Ordering::SeqCst);
-            if let Err(e) = load(self) {
+            // The load runs the model, which can panic. Uncaught, the panic would skip both exits
+            // below and leave `warming_live` set forever: every later warm-up would only leave a
+            // request and return, and the Scan card would say "Getting the AI ready…" until a
+            // restart. Caught here, the flag is cleared like on every other exit and the failure
+            // is said in plain words.
+            let attempt = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| load(self)));
+            // A new attempt clears the last failure: while it runs the card says "Getting the AI
+            // ready…", and a panic below notes the new reason.
+            *self.lock_warm_up_failure() = None;
+            let result = match attempt {
+                Ok(result) => result,
+                Err(panic) => {
+                    let why = panic_words(&panic);
+                    log::error!("live_ai background warm-up panicked: {why}");
+                    *self.lock_warm_up_failure() = Some(format!("AI Object could not be started: {why}"));
+                    self.warming_live.store(false, Ordering::SeqCst);
+                    return;
+                }
+            };
+            if let Err(e) = result {
                 log::debug!("live_ai background warm-up skipped/failed: {e}");
                 // Nothing loadable: going round again would fail the same way.
                 self.warming_live.store(false, Ordering::SeqCst);
@@ -480,6 +534,14 @@ impl SharedAiEngine {
     #[cfg(test)]
     pub(crate) fn live_epoch_for_tests(&self) -> u64 {
         self.live_epoch.load(Ordering::SeqCst)
+    }
+
+    /// Sets the warm-up state a test needs (a panicking warm-up leaves the flag clear and a
+    /// note; a running one has the flag set and no note).
+    #[cfg(test)]
+    pub(crate) fn set_warm_up_state_for_tests(&self, warming: bool, failure: Option<String>) {
+        self.warming_live.store(warming, Ordering::SeqCst);
+        *self.lock_warm_up_failure() = failure;
     }
 
     /// Marks every loaded fast engine out of date: each reloads on its next use.
@@ -2256,6 +2318,76 @@ mod tests {
             std::thread::sleep(Duration::from_millis(50));
         }
         assert!(!engine.warming_live.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn a_panic_in_the_warm_up_load_clears_the_flag_and_says_the_failure() {
+        let engine = Arc::new(SharedAiEngine::default());
+        engine.warming_live.store(true, Ordering::SeqCst);
+        // The model panics during the load. The catch here only keeps this test running on the
+        // old code, where the panic escapes the loop and skips both of its exits.
+        let escaped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            engine.warm_loop(|_| -> Result<(), String> { panic!("the model crashed") });
+        }))
+        .is_err();
+        assert!(!escaped, "the warm-up loop catches a panic in the model load");
+        assert!(
+            !engine.warming_live.load(Ordering::SeqCst),
+            "a panicking load must not leave the engine warming up until a restart"
+        );
+        assert!(!engine.is_live_loaded(), "the slot is not left in use either");
+        let why = engine.live_warm_up_failure().expect("the failure is said in plain words");
+        assert!(why.contains("the model crashed"), "the reason is named: {why}");
+        // A later warm-up runs again instead of being deflected, and clears the note.
+        let ran = AtomicU64::new(0);
+        engine.warming_live.store(true, Ordering::SeqCst);
+        engine.warm_loop(|_| {
+            ran.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        });
+        assert_eq!(ran.load(Ordering::SeqCst), 1, "a warm-up runs again after the panic");
+        assert!(!engine.warming_live.load(Ordering::SeqCst));
+        assert!(engine.live_warm_up_failure().is_none(), "a warm-up that runs again clears the last failure");
+    }
+
+    #[test]
+    fn a_warm_up_after_a_panicking_one_runs_instead_of_being_deflected() {
+        // The review's reproduction, through the real entry point: after a panicking load the
+        // flag stayed set, so every later warm-up only set rewarm_requested and returned.
+        let engine = Arc::new(SharedAiEngine::default());
+        let (tx, rx) = mpsc::channel();
+        engine.warm_up_live_with(move |_| {
+            tx.send(()).unwrap();
+            panic!("the model crashed")
+        });
+        rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        // The warm-up thread ends and clears the flag (old code: it never clears, the wait below
+        // runs out and this assertion fails).
+        let mut ended = false;
+        for _ in 0..100 {
+            if !engine.warming_live.load(Ordering::SeqCst) {
+                ended = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(ended, "the panicking warm-up ends and clears the flag");
+        assert!(engine.live_warm_up_failure().is_some(), "the failure is noted");
+        // A second warm-up runs its load instead of being deflected by the stuck flag.
+        let (tx2, rx2) = mpsc::channel();
+        engine.warm_up_live_with(move |_| {
+            tx2.send(()).unwrap();
+            Ok(())
+        });
+        rx2.recv_timeout(Duration::from_secs(10)).expect("a second warm-up runs its load after the panic");
+        for _ in 0..100 {
+            if !engine.warming_live.load(Ordering::SeqCst) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(!engine.warming_live.load(Ordering::SeqCst));
+        assert!(engine.live_warm_up_failure().is_none(), "the running warm-up cleared the note");
     }
 
     // ----- override on the CPU ---------------------------------------------------------------

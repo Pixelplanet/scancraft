@@ -452,7 +452,11 @@ impl ScanCraftApp {
     pub fn object_phase_message(&self, phase: &LivePhase) -> Option<String> {
         match phase {
             LivePhase::NeedsClick if self.object_chosen() && self.ai_engine.is_live_warming_up() => Some("Getting the AI ready…".into()),
-            LivePhase::NeedsClick if self.object_chosen() => LivePhase::Locking.message(),
+            // A warm-up that panicked says why, instead of looking for an object that never comes.
+            LivePhase::NeedsClick | LivePhase::Locking if self.object_chosen() => match self.ai_engine.live_warm_up_failure() {
+                Some(why) => Some(why),
+                None => LivePhase::Locking.message(),
+            },
             phase => phase.message(),
         }
     }
@@ -488,6 +492,11 @@ impl ScanCraftApp {
             LivePhase::Off => ObjectState::GettingReady,
             LivePhase::NeedsClick if !chosen => ObjectState::NotChosen,
             LivePhase::NeedsClick | LivePhase::Locking if self.ai_engine.is_live_warming_up() => ObjectState::GettingReady,
+            // A warm-up that panicked says why, instead of "looking for the object" that never comes.
+            LivePhase::NeedsClick | LivePhase::Locking if chosen => match self.ai_engine.live_warm_up_failure() {
+                Some(why) => ObjectState::Held(why),
+                None => ObjectState::Finding,
+            },
             LivePhase::NeedsClick | LivePhase::Locking => ObjectState::Finding,
             LivePhase::Tracking if capturing => ObjectState::Capturing,
             LivePhase::Tracking => ObjectState::Chosen,
