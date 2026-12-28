@@ -767,6 +767,33 @@ fn a_warm_up_that_panicked_is_said_until_a_new_one_runs() {
     app.shutdown();
 }
 
+/// Fault 1 of `docs/reports/2026-12-28-ai-panics.md`: after the panicking warm-up the worker's
+/// helper loads the model itself (`with_live_segmenter_meta`); from then on the card, the dock
+/// and the picture must not show the old failure although the AI works.
+#[test]
+fn a_load_by_the_worker_after_a_panicking_warm_up_clears_the_said_failure() {
+    let mut app = scanner();
+    app.show_inset = true;
+    asks_for_the_object(&mut app);
+    // Chosen, and the worker waits for the AI's first answer.
+    app.previewing = false;
+    app.capture = Capture::Running;
+    app.live_ai.act(CLICK);
+    app.live_ai.publish_for_test(LivePhase::NeedsClick);
+    let why = "AI Object could not be started: the model crashed".to_string();
+    app.ai_engine.set_warm_up_state_for_tests(false, Some(why.clone()));
+    assert_eq!(app.object_state(), ObjectState::Held(why.clone()), "the panicking warm-up is said");
+    // The worker's helper loads the model itself: the note is gone, and the card says what it
+    // said before the warm-up ever panicked.
+    app.ai_engine.load_live_slot_ok_for_tests();
+    assert_eq!(app.ai_engine.live_warm_up_failure(), None, "the note survived the helper's load");
+    assert_eq!(app.object_state(), ObjectState::Finding, "the stale failure is still shown");
+    assert_eq!(app.object_phase_message(&LivePhase::NeedsClick).as_deref(), Some("Looking for the object…"));
+    assert!(!dock_text(&mut app).contains("could not be started"), "dock still shows the old failure");
+    app.capture = Capture::Idle;
+    app.shutdown();
+}
+
 #[test]
 fn the_alert_opens_the_picture_and_a_lost_object_is_still_looked_for() {
     let mut app = scanner();

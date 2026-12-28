@@ -2671,6 +2671,36 @@ mod tests {
         assert_eq!(h.fused(), 0);
     }
 
+    /// A panic inside the model: the helper thread catches it and answers like an error today —
+    /// every frame is held, the card says why in plain words, and a new click tries again (the
+    /// engine slot recovers from the poisoned lock and loads the model anew). Old code: the panic
+    /// ended the helper thread silently, the phase stayed "Looking for the object…" and every
+    /// later click was refused.
+    #[test]
+    fn a_panic_in_the_model_holds_every_frame_says_why_and_a_new_click_tries_again() {
+        let backend = FakeBackend::new(OBJECT);
+        let mut h = Harness::new(backend.clone(), true);
+        click(&h);
+        // The click's own model call panics.
+        backend.script.lock().unwrap().panic_calls.push(0);
+        for _ in 0..3 {
+            let u = h.feed();
+            assert!(u.tracking.is_none() && u.new_points.is_empty(), "fused while the AI had stopped");
+        }
+        match h.live.hud().phase {
+            LivePhase::Unavailable(e) => assert!(e.contains("AI Object stopped"), "{e}"),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(h.fused(), 0);
+        // A new click tries again: the model works and frames are cut to the mask again.
+        backend.script.lock().unwrap().panic_calls.clear();
+        click(&h);
+        let u = h.feed();
+        assert!(u.tracking.is_some(), "the new click did not try again");
+        assert_eq!(h.live.hud().phase, LivePhase::Tracking);
+        assert!(h.fused() > 0, "nothing was fused after the AI worked again");
+    }
+
     #[test]
     fn a_stale_mask_and_a_depth_without_calibration_are_held_not_passed_on() {
         use crate::live_ai::{mask_depth_map, MAX_MASK_LAG_FRAMES};

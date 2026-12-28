@@ -990,8 +990,9 @@ impl LiveAiRunner {
         let helper_slot = Arc::clone(&slot);
         let helper_state = Arc::clone(&state);
         std::thread::spawn(move || {
-            // Closes the slot when the thread exits for any reason (also a panic in the model): a
-            // waiting picture is dropped and the worker's sends fail instead of piling up.
+            // Closes the slot when the thread exits (the runner is gone): a waiting picture is
+            // dropped and the worker's sends fail instead of piling up. A panic in the model no
+            // longer ends the thread — it is caught below and answered like an error.
             struct CloseOnExit(Arc<JobSlot>);
             impl Drop for CloseOnExit {
                 fn drop(&mut self) {
@@ -1035,13 +1036,29 @@ impl LiveAiRunner {
                 let Some(job) = job else { break };
                 let mut reply = None;
                 let backend = Arc::clone(&helper_state.backend);
-                let session = backend.with_session(&mut |seg, meta| {
-                    reply = Some(run_job(seg, meta, &job, &helper_state.memo));
-                });
-                let reply = match (session, reply) {
-                    (Ok(()), Some(r)) => r,
-                    (Err(e), _) => Reply::Failed(e),
-                    (Ok(()), None) => Reply::Failed("Live AI session gave no result".to_string()),
+                // The model runs on this thread and can panic. Uncaught, the panic ends the
+                // thread: the slot closes, a waiting picture is dropped silently, every later
+                // click is refused and the scan keeps "Looking for the object…" (or falls
+                // behind) with no word why. Caught here, the panic is answered exactly like an
+                // error today: the scan is told in plain words, pictures are held as they are
+                // when the AI fails, and the loop goes on, so a new click or box tries again
+                // (the engine slot recovers from the poisoned lock and loads the model anew).
+                let attempt = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    backend.with_session(&mut |seg, meta| {
+                        reply = Some(run_job(seg, meta, &job, &helper_state.memo));
+                    })
+                }));
+                let reply = match attempt {
+                    Ok(Ok(())) => match reply {
+                        Some(r) => r,
+                        None => Reply::Failed("Live AI session gave no result".to_string()),
+                    },
+                    Ok(Err(e)) => Reply::Failed(e),
+                    Err(panic) => {
+                        let why = crate::ai_pack::panic_words(&panic);
+                        log::error!("live_ai helper: the model panicked: {why}");
+                        Reply::Failed(format!("AI Object stopped: {why}"))
+                    }
                 };
                 let msg = HelperReply { epoch: job.epoch, waited, reply };
                 // A reply the worker never takes is dropped, as before.
@@ -2319,6 +2336,21 @@ pub mod fake {
         pub prompts: Vec<FramePrompt>,
         pub resets: u32,
         pub fail_with: Option<String>,
+        /// Model calls (`add_prompt` and `propagate` together, counted from 0) that panic instead
+        /// of answering — for the tests of a panic inside the model.
+        pub panic_calls: Vec<usize>,
+        /// How many model calls have run (panic-scripted ones count too).
+        calls: usize,
+    }
+
+    impl Script {
+        /// Counts one model call and says whether it is scripted to panic. The caller drops the
+        /// lock before panicking, so the script stays usable for the next try.
+        fn count_call(&mut self) -> bool {
+            let n = self.calls;
+            self.calls += 1;
+            self.panic_calls.contains(&n)
+        }
     }
 
     pub struct FakeBackend {
@@ -2327,7 +2359,7 @@ pub mod fake {
 
     impl FakeBackend {
         pub fn new(object: [f32; 4]) -> Arc<Self> {
-            Arc::new(Self { script: Mutex::new(Script { object, verdicts: Vec::new(), propagated: 0, prompts: Vec::new(), resets: 0, fail_with: None }) })
+            Arc::new(Self { script: Mutex::new(Script { object, verdicts: Vec::new(), propagated: 0, prompts: Vec::new(), resets: 0, fail_with: None, panic_calls: Vec::new(), calls: 0 }) })
         }
     }
 
@@ -2372,6 +2404,10 @@ pub mod fake {
                     if let Some(e) = s.fail_with.clone() {
                         return Err(e);
                     }
+                    if s.count_call() {
+                        drop(s);
+                        panic!("the model crashed");
+                    }
                     s.prompts.push(prompt.clone());
                     s.propagated = 0;
                     let (w, h) = (rgb.width, rgb.height);
@@ -2394,6 +2430,10 @@ pub mod fake {
                     let mut s = lock(self.0);
                     if let Some(e) = s.fail_with.clone() {
                         return Err(e);
+                    }
+                    if s.count_call() {
+                        drop(s);
+                        panic!("the model crashed");
                     }
                     s.propagated += 1;
                     let n = s.propagated;

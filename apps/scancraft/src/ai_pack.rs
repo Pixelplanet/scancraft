@@ -303,7 +303,7 @@ fn slot_loaded_or_busy<T>(slot: &Slot<T>, epoch: &AtomicU64) -> bool {
 }
 
 /// A caught panic's message in plain words, for the note the Scan card shows.
-fn panic_words(panic: &Box<dyn std::any::Any + Send>) -> String {
+pub(crate) fn panic_words(panic: &Box<dyn std::any::Any + Send>) -> String {
     if let Some(s) = panic.downcast_ref::<&str>() {
         (*s).to_string()
     } else if let Some(s) = panic.downcast_ref::<String>() {
@@ -434,7 +434,15 @@ impl SharedAiEngine {
                 return;
             }
         }
-        if self.is_live_loaded() || self.warming_live.swap(true, Ordering::SeqCst) {
+        if self.is_live_loaded() {
+            // The live engine is loaded, or the worker's helper is loading or running it right
+            // now: the AI works (or its own attempt says otherwise), so a note a panicking
+            // warm-up left is stale — and no warm-up runs from here that could clear it
+            // (`warm_loop` clears only on its own attempts).
+            *self.lock_warm_up_failure() = None;
+            return;
+        }
+        if self.warming_live.swap(true, Ordering::SeqCst) {
             return;
         }
         let engine = Arc::clone(self);
@@ -620,7 +628,7 @@ impl SharedAiEngine {
         self.fast_slot(kind).with(
             &self.live_epoch,
             |loaded| loaded.models_root != models_root || loaded.runtime_dir != runtime_dir,
-            || load_live_engine(&models_dir, &models_root, &runtime_dir, kind),
+            || self.load_fast_slot(kind, || load_live_engine(&models_dir, &models_root, &runtime_dir, kind)),
             |loaded| {
                 if self.fast_slot(kind).take_clear_request() {
                     loaded.segmenter.clear_vision_cache();
@@ -638,6 +646,28 @@ impl SharedAiEngine {
                 op(&mut loaded.segmenter, &meta)
             },
         )
+    }
+
+    /// Runs the load of a fast slot's value and, for the live slot, clears the warm-up failure
+    /// note when the load succeeds: a loaded live engine means the AI works, so a note a
+    /// panicking warm-up left is stale. The live worker's helper loads through this path too
+    /// ([`with_fast_segmenter_meta`](Self::with_fast_segmenter_meta)), and once the slot holds an
+    /// engine [`warm_up_live_with`](Self::warm_up_live_with) returns early and no warm-up runs
+    /// any more that could clear the note. A load that fails keeps the note (the AI still does
+    /// not run), and the post-scan slot never touches it (it is its own instance).
+    fn load_fast_slot<T>(&self, kind: FastSlotKind, load: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+        let value = load()?;
+        if kind == FastSlotKind::Live {
+            *self.lock_warm_up_failure() = None;
+        }
+        Ok(value)
+    }
+
+    /// Tests: a successful load of the live slot by the other path (the worker's helper loading
+    /// through `with_live_segmenter_meta`), without the installed models.
+    #[cfg(test)]
+    pub(crate) fn load_live_slot_ok_for_tests(&self) {
+        self.load_fast_slot(FastSlotKind::Live, || Ok(())).expect("the stand-in load succeeds");
     }
 }
 
@@ -2388,6 +2418,64 @@ mod tests {
         }
         assert!(!engine.warming_live.load(Ordering::SeqCst));
         assert!(engine.live_warm_up_failure().is_none(), "the running warm-up cleared the note");
+    }
+
+    #[test]
+    fn a_successful_load_of_the_live_slot_clears_the_warm_up_note() {
+        let engine = Arc::new(SharedAiEngine::default());
+        // A background warm-up panics in the model: the note is set, the flag cleared (the F1 fix
+        // of the small-faults report).
+        engine.warming_live.store(true, Ordering::SeqCst);
+        engine.warm_loop(|_| -> Result<(), String> { panic!("the model crashed") });
+        assert!(!engine.warming_live.load(Ordering::SeqCst));
+        let why = engine.live_warm_up_failure().expect("the panicking warm-up is noted");
+        // The live worker's helper loads the model itself, through the live slot's load
+        // (`with_live_segmenter_meta` -> `with_fast_segmenter_meta`): a successful load clears
+        // the note. Nothing else would: `warm_up_live_with` returns early once the slot is
+        // loaded, so `warm_loop` never runs again. (The real load needs the installed models,
+        // which the test sandbox does not have; the test drives the same load wrapper the
+        // helper's path uses.)
+        engine.load_fast_slot(FastSlotKind::Live, || Ok(())).expect("the helper's load succeeds");
+        assert!(
+            engine.live_warm_up_failure().is_none(),
+            "the note survived a successful load of the live slot: {why}"
+        );
+        // A load that fails keeps the note: the AI still does not run.
+        engine.warming_live.store(true, Ordering::SeqCst);
+        engine.warm_loop(|_| -> Result<(), String> { panic!("the model crashed") });
+        assert!(engine.load_fast_slot(FastSlotKind::Live, || -> Result<(), String> { Err("no models".to_string()) }).is_err());
+        assert!(engine.live_warm_up_failure().is_some(), "a failed load cleared the note");
+        // The post-scan slot is its own instance: its load says nothing about the live one.
+        engine.load_fast_slot(FastSlotKind::PostScan, || Ok(())).expect("the post-scan load succeeds");
+        assert!(engine.live_warm_up_failure().is_some(), "the post-scan slot cleared the live note");
+    }
+
+    #[test]
+    fn a_warm_up_request_that_finds_the_engine_loaded_clears_the_stale_note() {
+        let engine = Arc::new(SharedAiEngine::default());
+        // A background warm-up panics: the note is set.
+        engine.warming_live.store(true, Ordering::SeqCst);
+        engine.warm_loop(|_| -> Result<(), String> { panic!("the model crashed") });
+        assert!(engine.live_warm_up_failure().is_some());
+        // The worker's helper is loading the model now: it holds the live slot's lock for the
+        // whole load (`Slot::with`), which is what `is_live_loaded` sees as busy.
+        let loading = engine.live.cell.lock().unwrap();
+        let ran = Arc::new(AtomicBool::new(false));
+        let ran2 = Arc::clone(&ran);
+        engine.warm_up_live_with(move |_| {
+            ran2.store(true, Ordering::SeqCst);
+            Ok(())
+        });
+        // No warm-up thread started (the engine is loaded or loading), and the stale note is
+        // gone — old code returned early here and kept the note, so every later NeedsClick or
+        // Locking showed the old failure although the AI works.
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(!ran.load(Ordering::SeqCst), "a warm-up ran although the engine is loaded");
+        assert!(
+            engine.live_warm_up_failure().is_none(),
+            "the stale note survived a warm-up request that found the engine loaded"
+        );
+        drop(loading);
     }
 
     // ----- override on the CPU ---------------------------------------------------------------
