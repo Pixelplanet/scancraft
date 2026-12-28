@@ -472,6 +472,9 @@ pub trait PoseEstimator: Send {
     fn set_locating_for_colour(&mut self, _locating: bool) {}
     fn shape_only(&self) -> bool { false }
 
+    /// Whether two agreeing pictures may bring the joint fit back
+    /// ([`Tracker::set_joint_return`]).
+    fn joint_return(&self) -> bool { false }
     fn joint_enabled(&self, _turntable: bool) -> bool { false }
 
     /// The frame's colour matches for the joint fit (stage S3): `Some` when the last estimate
@@ -1434,6 +1437,7 @@ impl PassPipeline {
             && self.depth.turntable_object_volume().is_none()
             && self.pose.as_ref().is_some_and(|p| p.joint_enabled(self.turntable_state().is_some()));
         tracker.set_joint_colour(joint_now);
+        tracker.set_joint_return(joint_now && self.pose.as_ref().is_some_and(|p| p.joint_return()));
         if joint_now {
             tracker.set_colour_constraints(self.pose.as_ref().and_then(|p| p.colour_constraints()));
         }
@@ -1888,6 +1892,13 @@ pub struct ColourGeometryOptions {
     pub joint: bool,
     /// Use the ordinary shape path when the picture lacks enough depth-backed print.
     pub shape_fallback: bool,
+    /// The shape path of [`shape_fallback`](Self::shape_fallback) ends once colour has led the
+    /// pass: afterwards a picture without usable print is judged by the joint fit, which places
+    /// it only where the measurements pin the pose.
+    pub shape_until_led: bool,
+    /// Where no motion is known to check a picture against (after a pause or a loss), two
+    /// pictures that agree on the pose may bring the joint fit back.
+    pub return_confirm: bool,
     /// For comparisons: the joint fit takes every colour landmark's stored depth as given, without
     /// the landmark depths of [`scancraft_slam::landmark_depth`]. Handheld passes always do.
     pub given_depths: bool,
@@ -1930,6 +1941,8 @@ impl ColourGeometryOptions {
                     any = true;
                 }
                 "shape-fallback" => out.shape_fallback = true,
+                "shape-until-led" => out.shape_until_led = true,
+                "return-confirm" => out.return_confirm = true,
                 "given-depths" => out.given_depths = true,
                 "veto" => return Err("'veto' is gone: a pose the colour matches contradict is always refused with 'joint'".to_owned()),
                 "all-scope" => {
@@ -1939,7 +1952,7 @@ impl ColourGeometryOptions {
                 "off" => return Ok(Self::off()),
                 other => {
                     return Err(format!(
-                        "unknown colour-geometry option '{other}' (built: anchor, edge, joint, shape-fallback, all-scope, off; not built yet: guard, cgate, db)"
+                        "unknown colour-geometry option '{other}' (built: anchor, edge, joint, shape-fallback, shape-until-led, return-confirm, all-scope, off; not built yet: guard, cgate, db)"
                     ))
                 }
             }
@@ -1954,6 +1967,8 @@ impl ColourGeometryOptions {
     /// 0 — or a record without the field — is off; 1 is S1 on turntable Color passes
     /// (`recommended()`). Version 2 adds joint registration with landmark depths and weight 8.
     /// Version 3 adds the transition to shape tracking when print is weak.
+    /// Version 4 ends that transition once colour has led the pass, and lets two agreeing pictures
+    /// bring the joint fit back where no motion is known.
     /// An unknown version is an error, not off: replaying a pass with
     /// different rules than it ran with would silently give different poses.
     pub fn for_capture_version(version: u8) -> Result<Self, String> {
@@ -1962,7 +1977,8 @@ impl ColourGeometryOptions {
             1 => Ok(Self::recommended()),
             2 => Self::parse("anchor,edge,joint"),
             3 => Self::parse("anchor,edge,joint,shape-fallback"),
-            v => Err(format!("unknown colour_geometry_version {v} (this build knows 0, 1, 2 and 3)")),
+            4 => Self::parse("anchor,edge,joint,shape-fallback,shape-until-led,return-confirm"),
+            v => Err(format!("unknown colour_geometry_version {v} (this build knows 0, 1, 2, 3 and 4)")),
         }
     }
 }
@@ -2174,6 +2190,8 @@ pub fn pipeline_with(config: &ScanConfig, min_mm: f32, max_mm: f32, options: &Pi
             let mut estimator = color::ColorPoseEstimator::with_config(min_mm, max_mm, tracker_config);
             estimator.set_joint_export(cg.joint, cg.scope == ColourGeometryScope::All);
             estimator.shape_fallback = cg.joint && cg.shape_fallback;
+            estimator.shape_until_led = cg.shape_until_led;
+            estimator.return_confirm = cg.return_confirm;
             estimator.colour_ahead = options.colour_ahead;
             Some(Box::new(estimator))
         }
@@ -2329,7 +2347,9 @@ mod tests {
         let v2 = ColourGeometryOptions::for_capture_version(2).unwrap();
         assert_eq!(v2, ColourGeometryOptions { joint: true, ..v1 });
         assert!(!v2.shape_fallback);
-        assert_eq!(ColourGeometryOptions::for_capture_version(3).unwrap(), ColourGeometryOptions { shape_fallback: true, ..v2 });
+        let v3 = ColourGeometryOptions::for_capture_version(3).unwrap();
+        assert_eq!(v3, ColourGeometryOptions { shape_fallback: true, ..v2 });
+        assert_eq!(ColourGeometryOptions::for_capture_version(4).unwrap(), ColourGeometryOptions { shape_until_led: true, return_confirm: true, ..v3 });
         assert_eq!(scancraft_slam::TrackerConfig::default().joint_colour.fit_weight, 8.0);
         assert!(ColourGeometryOptions::for_capture_version(7).is_err(), "an unknown version must not replay as off");
     }

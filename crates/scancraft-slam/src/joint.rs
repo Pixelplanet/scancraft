@@ -99,6 +99,10 @@ pub struct JointColourConfig {
     /// `still_share` of the pass's usual support if that is more: then the object stands still.
     pub still_min: usize,
     pub still_share: f32,
+    /// Two pictures agree on a return ([`Tracker::set_joint_return`]) when their poses are no
+    /// further apart than this.
+    pub return_deg: f32,
+    pub return_mm: f32,
 }
 
 impl Default for JointColourConfig {
@@ -129,6 +133,8 @@ impl Default for JointColourConfig {
             follow_frames: 5,
             still_min: 8,
             still_share: 0.35,
+            return_deg: 4.0,
+            return_mm: 8.0,
         }
     }
 }
@@ -189,6 +195,9 @@ pub(crate) struct JointHistory {
     only_start: Option<Transform>,
     /// See [`Tracker::decided_surface`].
     surface: Vec<(Vec3, Vec3)>,
+    /// A strong pose that nothing but this picture supported, and its device time
+    /// ([`Tracker::set_joint_return`]).
+    returning: Option<(u64, Transform)>,
 }
 
 const HISTORY: usize = 50;
@@ -326,7 +335,20 @@ impl Tracker {
         let margin = cfg.margin_matches * lambda * cfg.support_gate_px * cfg.support_gate_px;
         let contested = found[1..].iter().any(|r| apart(&r.fit.geometry.pose, &pose, pivot, cfg.same_deg, cfg.same_mm) && cost(r) - cost(best) < margin);
         let contradicted = strong && contradicts(best, &rows, proposal, &cfg);
-        let decided = !contested && !contradicted && self.pinned(&best.fit, &rows, expected.as_ref(), pivot, &cfg);
+        let mut decided = !contested && !contradicted && self.pinned(&best.fit, &rows, expected.as_ref(), pivot, &cfg);
+        // No motion to check against, after a pause or a loss: a round part that was turned on
+        // needs more matches than one picture may have. A second picture that strongly says the
+        // same, within what the platter turns between two pictures, is taken as foreseen. Not on
+        // matches that did not move: the still background agrees with itself for ever.
+        let returning = self.joint_return && !decided && !contested && !contradicted && expected.is_none() && only.is_none();
+        if returning && strong && !rests(&pose) && rows.support(&pose, gate).0 >= cfg.weak_proposal_inliers {
+            let now = self.frame_time_ms;
+            let agreed = self.joint.returning.zip(now).is_some_and(|((ms, before), now)| {
+                now.saturating_sub(ms) <= STALE_POSE_MS && !apart(&before, &pose, pivot, cfg.return_deg, cfg.return_mm)
+            });
+            decided = agreed && self.pinned(&best.fit, &rows, Some(&pose), pivot, &cfg);
+            self.joint.returning = now.map(|ms| (ms, pose));
+        }
         // Undecided: of the fits that explain the frame as well as the best, the one that agrees
         // with the motion so far may be followed for a while.
         let followed = expected.filter(|_| !decided && !contradicted && self.joint.followed < cfg.follow_frames).and_then(|e| {
@@ -598,6 +620,7 @@ impl Tracker {
             remember(&mut self.joint.support, c.support(&pose, gate).0);
         }
         remember(&mut self.joint.misfit, (misfit_mm2 * 1e3).round() as usize);
+        self.joint.returning = None;
         let now = self.frame_time_ms;
         self.joint.step = now.zip(self.joint.last).and_then(|(now, (then, last))| {
             let ms = now.checked_sub(then).filter(|&ms| ms > 0)?;

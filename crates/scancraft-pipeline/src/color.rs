@@ -95,6 +95,10 @@ pub fn turntable_colour_gate(pose: &Transform, predicted: &Transform, last_pose:
     angle.to_degrees() < TURNTABLE_AXIS_MIN_STEP_DEG || axis.dot(region.normal).abs() >= TURNTABLE_AXIS_MIN_COS
 }
 
+/// Placed pictures with an anchor-quality colour estimate after which colour has led a pass. One
+/// alone can come from noise in a dark view.
+const LED_PICTURES: u8 = 2;
+
 pub struct ColorPoseEstimator {
     pub tracker: ColorTracker,
     /// Estimates with at least this many inliers ...
@@ -138,6 +142,12 @@ pub struct ColorPoseEstimator {
     joint_export: bool,
     joint_all: bool,
     pub(crate) shape_fallback: bool,
+    /// The shape path ends once colour has led the pass (capture version 4).
+    pub(crate) shape_until_led: bool,
+    /// Two agreeing pictures may bring the joint fit back (capture version 4).
+    pub(crate) return_confirm: bool,
+    /// Placed pictures with an anchor-quality estimate, counted up to [`LED_PICTURES`].
+    led: u8,
     use_shape: bool,
     print_established: bool,
     previous_anchor: bool,
@@ -178,6 +188,9 @@ impl ColorPoseEstimator {
             joint_export: false,
             joint_all: false,
             shape_fallback: false,
+            shape_until_led: false,
+            return_confirm: false,
+            led: 0,
             use_shape: false,
             print_established: false,
             previous_anchor: false,
@@ -205,7 +218,11 @@ impl ColorPoseEstimator {
     /// as without the pool. The tracker uses prepared features only when they were found with the
     /// detector settings the frame needs, so the pose is bit-for-bit the in-place one either way.
     fn estimate_with(&mut self, frame: &SensorFrame, geometry: &FrameGeometry, last_pose: &Transform, prepared: Option<FrameFeatures>) -> Option<PoseHint> {
-        self.use_shape = self.shape_fallback && !self.locating && self.volume.is_none() && !self.object_only;
+        // Colour that has led the pass has a map to lose: a picture placed by shape alone would
+        // be a guess on a part that looks the same from every side, the guess would be fused,
+        // and the colour map would be founded anew on it. The joint fit judges it instead.
+        let led = self.shape_until_led && self.led >= LED_PICTURES;
+        self.use_shape = self.shape_fallback && !led && !self.locating && self.volume.is_none() && !self.object_only;
         self.last_record = None;
         self.last_constraints = None;
         // Review finding F4: the colour-geometry switches act on NoSupport passes only. The
@@ -258,7 +275,10 @@ impl ColorPoseEstimator {
             let evidence = if self.print_established {
                 self.last_constraints.is_some()
             } else {
-                self.previous_anchor && pose.is_some()
+                // Print that comes and goes never gives two estimates in a row. With the shape
+                // path ending at colour's lead, this picture's own estimate is enough when it is
+                // strong enough to anchor the map: the joint fit still has to decide the pose.
+                self.previous_anchor && pose.is_some() || self.shape_until_led && self.anchor_quality()
             };
             self.use_shape = !seed || !(self.first_step || evidence);
             if self.use_shape {
@@ -363,6 +383,10 @@ impl PoseEstimator for ColorPoseEstimator {
         self.use_shape
     }
 
+    fn joint_return(&self) -> bool {
+        self.return_confirm
+    }
+
     fn joint_enabled(&self, turntable: bool) -> bool {
         if self.use_shape || !self.joint_export || !(turntable || self.joint_all) || self.object_only {
             return false;
@@ -406,6 +430,8 @@ impl PoseEstimator for ColorPoseEstimator {
             if self.shape_fallback {
                 self.print_established = self.joint_decided.is_some() && !self.use_shape;
                 self.previous_anchor = self.anchor_quality();
+                // Not only pictures in a row count: print that comes and goes must too.
+                self.led = self.led.saturating_add(u8::from(self.previous_anchor)).min(LED_PICTURES);
             }
             match self.joint_decided {
                 Some(true) => self.tracker.accept_joint(&status.current_pose, &self.surface),
@@ -431,6 +457,7 @@ impl PoseEstimator for ColorPoseEstimator {
     fn restart(&mut self) {
         self.previous_anchor = false;
         self.print_established = false;
+        self.led = 0;
         self.tracker.reset();
         self.first_step = true;
         self.last_constraints = None;

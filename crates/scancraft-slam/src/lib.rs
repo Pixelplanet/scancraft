@@ -874,6 +874,8 @@ pub struct Tracker {
     colour_constraints: Option<ColourConstraints>,
     /// Armed per frame by the pipeline: the pose comes from the joint colour + geometry fit.
     joint_colour: bool,
+    /// See [`Tracker::set_joint_return`].
+    joint_return: bool,
     /// What the joint fit remembers of earlier frames.
     joint: joint::JointHistory,
 }
@@ -970,6 +972,7 @@ impl Tracker {
             last_fit: FitDiag::default(),
             colour_constraints: None,
             joint_colour: false,
+            joint_return: false,
             joint: Default::default(),
         }
     }
@@ -1246,6 +1249,12 @@ impl Tracker {
         self.joint_colour = enabled;
     }
 
+    /// Lets two pictures that agree bring the joint fit back where no motion is known to check
+    /// one picture against (after a pause or a loss).
+    pub fn set_joint_return(&mut self, enabled: bool) {
+        self.joint_return = enabled;
+    }
+
     /// Device time and pose source of the frame about to be registered.
     pub fn set_frame_context(&mut self, frame_index: u64, device_ms: u64, colour_pose: bool) {
         self.search_fits.store(0, std::sync::atomic::Ordering::Relaxed);
@@ -1279,6 +1288,12 @@ impl Tracker {
     /// Its time is no clock that went back, and a pause noted meanwhile is not over with it.
     pub fn set_waiting_frame_context(&mut self, frame_index: u64, device_ms: u64) {
         self.context(frame_index, device_ms, false);
+    }
+
+    /// Whether the current frame's context says that colour may give its pose.
+    #[doc(hidden)]
+    pub fn frame_has_colour_pose(&self) -> bool {
+        self.colour_pose
     }
 
     fn context(&mut self, frame_index: u64, device_ms: u64, colour_pose: bool) {

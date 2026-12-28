@@ -1185,3 +1185,164 @@ fn weak_print_uses_shape_and_good_print_can_return() {
     }
     assert!(joint_before > 0 && joint_after > 0, "accepted joint fits {joint_before} / {joint_after}");
 }
+
+// The review of the switch (report "After the review of the switch"): what capture version 4
+// changes, and the version-3 rules nothing else guards. The scene is a printed vase on the
+// platter's axis without a support: its shape shows no turn at all, so only print can.
+
+struct VaseRun {
+    /// Largest turn error of a placed picture against the first one, degrees.
+    worst: f32,
+    /// Keyframes stored more than 3 degrees off.
+    wrong_keyframes: usize,
+    lost: usize,
+    /// Pictures lost since the last placed one.
+    tail: usize,
+    joint: usize,
+}
+
+/// `rich`: print with full contrast, so that colour matches can bridge a few missed pictures.
+/// `dark`: the colour picture is black. `pause`: the capture is paused before this picture while
+/// the platter turns on by so many pictures.
+fn vase_pass(version: u8, rich: bool, frames: u64, dark: impl Fn(u64) -> bool, pause: Option<(u64, u64)>) -> VaseRun {
+    let config = color_config(TurntableMode::TurntableContinuous);
+    let mut motion = sc2_motion(1.5);
+    motion.vase_offset_mm = [0.0, 0.0];
+    if rich {
+        motion.texture_cell_mm = 7.0;
+        motion.texture_contrast = 1.0;
+    }
+    let options = PipelineOptions { colour_geometry: ColourGeometryOptions::for_capture_version(version).unwrap(), ..off() };
+    let mut pipeline = pipeline_with(&config, VASE_NEAR_MM, VASE_FAR_MM, &options).unwrap();
+    pipeline.force_turntable_no_support(None);
+    let mut tracker = Tracker::with_config(TrackerConfig { fusion_voxel_mm: 0.8, imu_to_sensor: Some(Quat::IDENTITY), ..TrackerConfig::default() });
+    let mut run = VaseRun { worst: 0.0, wrong_keyframes: 0, lost: 0, tail: 0, joint: 0 };
+    let mut to_truth = None;
+    for i in 1..=frames {
+        let mut k = i;
+        if let Some((at, missed)) = pause {
+            if i == at {
+                tracker.note_pause();
+            }
+            if i >= at {
+                k += missed;
+            }
+        }
+        let mut frame = MockDevice::scan_frame(&config, &motion, k);
+        if dark(i) {
+            frame.color.as_mut().unwrap().image.data.fill(0);
+        }
+        let status = pipeline.process(&frame, &mut tracker).unwrap();
+        run.joint += usize::from(tracker.last_fit().joint.is_some());
+        if status.state == TrackingState::Lost {
+            run.lost += 1;
+            run.tail += 1;
+            continue;
+        }
+        run.tail = 0;
+        let truth = MockDevice::scan_truth(&config, &motion, k).rotation;
+        let est = status.current_pose.rotation;
+        let off = (*to_truth.get_or_insert_with(|| truth * est.inverse()) * est).angle_between(truth).to_degrees();
+        run.worst = run.worst.max(off);
+        run.wrong_keyframes += usize::from(off > 3.0 && status.keyframe.is_some());
+    }
+    println!(
+        "v{version} rich={rich}: worst {:.2} deg, {} wrong keyframes, {} lost ({} at the end), {} joint",
+        run.worst, run.wrong_keyframes, run.lost, run.tail, run.joint
+    );
+    run
+}
+
+/// Review F1: once colour has led, pictures without print are not placed by shape alone. Version 3
+/// follows them at "no motion", founds the colour map anew there and fuses 9 degrees off.
+#[test]
+fn print_lost_after_colour_led_is_never_placed_by_a_guess() {
+    let _guard = RUN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let run = vase_pass(4, false, 60, |i| (30..35).contains(&i), None);
+    assert!(run.worst <= 3.0 && run.wrong_keyframes == 0, "worst {} deg, {} wrong keyframes", run.worst, run.wrong_keyframes);
+    // The pictures before the dark ones stay placed.
+    assert!(run.lost <= 31, "{} lost", run.lost);
+}
+
+/// Review F2: print that comes and goes every picture, from the start or later, leaves colour in
+/// the lead. Version 3 never returns to it.
+#[test]
+fn print_that_comes_and_goes_every_picture_keeps_colour_leading() {
+    let _guard = RUN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    for from in [2, 30] {
+        let run = vase_pass(4, false, 60, |i| i >= from && i % 2 == 0, None);
+        assert!(run.worst <= 3.0 && run.wrong_keyframes == 0, "from {from}: worst {} deg", run.worst);
+        assert!(run.lost <= 2 && run.joint >= 50, "from {from}: {} lost, {} joint", run.lost, run.joint);
+    }
+}
+
+/// Review F3: after Resume the platter has turned on and one picture has too few matches to be
+/// taken alone. A second one that agrees brings the pass back; version 3 stays lost.
+#[test]
+fn two_agreeing_pictures_bring_the_pass_back_after_resume() {
+    let _guard = RUN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let run = vase_pass(4, true, 55, |_| false, Some((40, 5)));
+    assert!(run.worst <= 3.0 && run.wrong_keyframes == 0, "worst {} deg", run.worst);
+    // At least one: the first picture after Resume is not taken on its own.
+    assert!((1..=2).contains(&run.lost) && run.tail == 0, "{} lost, {} at the end", run.lost, run.tail);
+}
+
+/// The vase pass of version `version` up to picture `frames`, for the rules looked at picture by
+/// picture: `look` sees the pipeline and tracker after each one.
+fn vase_rules(version: u8, frames: u64, dark: impl Fn(u64) -> bool, mut look: impl FnMut(u64, &mut scancraft_pipeline::PassPipeline, &mut Tracker)) {
+    let config = color_config(TurntableMode::TurntableContinuous);
+    let mut motion = sc2_motion(0.75);
+    motion.vase_offset_mm = [0.0, 0.0];
+    let options = PipelineOptions { colour_geometry: ColourGeometryOptions::for_capture_version(version).unwrap(), ..off() };
+    let mut pipeline = pipeline_with(&config, VASE_NEAR_MM, VASE_FAR_MM, &options).unwrap();
+    pipeline.force_turntable_no_support(None);
+    let mut tracker = Tracker::with_config(TrackerConfig { fusion_voxel_mm: 0.8, ..TrackerConfig::default() });
+    for i in 1..=frames {
+        let mut frame = MockDevice::scan_frame(&config, &motion, i);
+        if dark(i) {
+            frame.color.as_mut().unwrap().image.data.fill(0);
+        }
+        pipeline.process(&frame, &mut tracker).unwrap();
+        look(i, &mut pipeline, &mut tracker);
+    }
+}
+
+/// Version 3's rules that passes already recorded with it replay by, and that no other test would
+/// miss: one good picture after a dark one does not yet return to colour, and the tracker is told
+/// that a picture placed by shape carries no colour pose. Version 4 has seen colour lead by then.
+#[test]
+fn version_3_returns_to_colour_after_two_good_pictures_and_version_4_stays() {
+    let _guard = RUN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    for version in [3, 4] {
+        let mut seen = Vec::new();
+        vase_rules(version, 12, |i| i == 9, |i, pipeline, tracker| {
+            if i >= 8 {
+                seen.push((pipeline.pose.as_ref().unwrap().shape_only(), tracker.frame_has_colour_pose()));
+            }
+        });
+        let shape: &[bool] = if version == 3 { &[false, true, true, false, false] } else { &[false; 5] };
+        assert_eq!(seen.iter().map(|s| s.0).collect::<Vec<_>>(), shape, "version {version}");
+        assert_eq!(seen.iter().map(|s| !s.1).collect::<Vec<_>>(), shape, "version {version}");
+    }
+}
+
+/// A pass that is finding its place (Continue Pass) is never placed by shape alone: the estimator
+/// is told that the tracker is locating.
+#[test]
+fn a_locating_pass_is_not_placed_by_shape_alone() {
+    let _guard = RUN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    for version in [3, 4] {
+        // Dark from the start, so that version 4 has not seen colour lead either.
+        let mut shape = Vec::new();
+        vase_rules(version, 8, |_| true, |i, pipeline, tracker| {
+            if i == 6 {
+                assert!(tracker.begin_locating(), "the pass has a model to be found in");
+            }
+            if i >= 6 {
+                shape.push(pipeline.pose.as_ref().unwrap().shape_only());
+            }
+        });
+        // Picture 6 itself was judged before; 7 and 8 while locating.
+        assert_eq!(shape, [true, false, false], "version {version}");
+    }
+}

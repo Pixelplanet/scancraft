@@ -225,13 +225,17 @@ const MASK_STARVED_HOST_TIME: std::time::Duration = std::time::Duration::from_se
 /// plan, `docs/reports/2026-12-21-colour-geometry-s1.md`): 0 = off, 1 = S1 (colour keyframes
 /// anchored at the colour proposal, silhouette depth-edge rejection) on turntable Color passes, 2 =
 /// S1 with the joint fit of colour and shape (`docs/reports/2026-12-28-turntable-firm.md`), 3 = 2 with
-/// pictures without usable print placed by shape alone, as before the joint fit.
+/// pictures without usable print placed by shape alone, as before the joint fit, 4 = 3 with that
+/// shape path ending once colour has led the pass, and two agreeing pictures bringing the joint fit back
+/// where no motion is known (`docs/reports/2026-12-28-turntable-firm.md`, "After the review of the
+/// switch").
 /// New Color turntable passes apply it through `ColourGeometryOptions::for_capture_version` and
 /// record it in `capture.json` (`colour_geometry_version`); a replay maps the recorded version
 /// back, so passes recorded before this field existed replay bit-identically. Every other pass
 /// records nothing. 3 since 2026-12-28 by the owner's decision, for the next test build: checked on
-/// recordings (Hybrid HD), not yet on a live scan. Track Again uses it too.
-pub const COLOUR_GEOMETRY_VERSION_FOR_NEW_PASSES: u8 = 3;
+/// recordings (Hybrid HD), not yet on a live scan. 4 since the review of that switch the same day:
+/// checked on the simulator only. Track Again uses it too.
+pub const COLOUR_GEOMETRY_VERSION_FOR_NEW_PASSES: u8 = 4;
 
 /// Grey preview of an 8-bit IR (or RGB) image, at most `max_w` wide.
 pub fn ir_preview(img: &RgbImage, max_w: usize) -> Option<ColorImage> {
@@ -738,7 +742,7 @@ pub async fn scan_worker_in(
     };
     // Exercise the uncropped joint solver in the simulator capture-version test.
     #[cfg(test)]
-    if matches!(config.colour_geometry_version, Some(2 | 3)) && colour_geometry.joint {
+    if matches!(config.colour_geometry_version, Some(2..)) && colour_geometry.joint {
         pipeline.force_turntable_no_support(None);
     }
     let updates = ui.clone();
