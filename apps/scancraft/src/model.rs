@@ -721,8 +721,10 @@ pub enum DeviceEvent {
     DiscoveryFinished(Vec<DiscoveredDevice>),
     Connected { device: SharedDevice, info: DeviceInfo, capabilities: ScannerCapabilities, driver_id: String },
     ConnectFailed(String),
-    PreviewStarted(mpsc::Receiver<scancraft_core::PreviewFrame>),
-    PreviewFailed(String),
+    /// The preview stream of the start with `token` (`ScanCraftApp::preview_token`): an event of
+    /// a start that was stopped or replaced before it arrived is ignored, not turned on again.
+    PreviewStarted { token: u64, rx: mpsc::Receiver<scancraft_core::PreviewFrame> },
+    PreviewFailed { token: u64, error: String },
     /// The preview's stop task has ended (the stop's result is in `stops`): the status line says
     /// an unconfirmed stop, which no other event reports for a preview.
     PreviewStopped,

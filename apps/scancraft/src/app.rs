@@ -878,6 +878,9 @@ pub struct ScanCraftApp {
     /// The preview was started by the app (on connect, after a capture stopped), not by the user:
     /// it starts without its "Live preview" message, which would hide what just happened.
     preview_auto: bool,
+    /// The token of the preview start under way (`begin_stream`): a late PreviewStarted /
+    /// PreviewFailed of a start that was stopped or replaced is ignored, not turned on again.
+    preview_token: Option<u64>,
     /// Save All on quit: the tabs still to save, in order; quits when the last save worked.
     pub(crate) save_all_queue: Option<std::collections::VecDeque<usize>>,
     /// The Save card's Name field takes the keyboard with its text selected when the card opens
@@ -1362,6 +1365,7 @@ impl ScanCraftApp {
             quit_confirmed: false,
             quit_after_stop: false,
             preview_auto: false,
+            preview_token: None,
             save_all_queue: None,
             save_name_focus: false,
             save_from_card: false,
@@ -2039,6 +2043,7 @@ impl ScanCraftApp {
         self.distance_histogram = None;
         log::info!("live preview: start asked");
         let token = self.begin_stream(StreamOp::Preview, crate::stream_status::STEP_WAITING, false, false);
+        self.preview_token = Some(token);
         let notes = self.notes_tx.clone();
         let Some(conn) = &self.connection else { return };
         if self.settings.live_ai_segment && self.ai_status.ready && self.ai_status.models_dir.is_dir() && self.ai_status.runtime_dir.is_dir() {
@@ -2063,13 +2068,13 @@ impl ScanCraftApp {
             match dev.start_preview().await {
                 Ok(rx) => {
                     report.done(Ok(()));
-                    let _ = tx.send(DeviceEvent::PreviewStarted(rx)).await;
+                    let _ = tx.send(DeviceEvent::PreviewStarted { token, rx }).await;
                 }
                 Err(e) => {
                     // A start that was called off has nothing to say, and the stop that called
                     // it off comes next.
                     if !cancel.load(Ordering::SeqCst) {
-                        let _ = tx.send(DeviceEvent::PreviewFailed(e.to_string())).await;
+                        let _ = tx.send(DeviceEvent::PreviewFailed { token, error: e.to_string() }).await;
                         // Tries a stop the failed start still owes once more; else sends nothing.
                         report.begin().done(dev.stop_preview().await);
                     }
@@ -2119,6 +2124,7 @@ impl ScanCraftApp {
         self.end_stream(|op| *op == StreamOp::Preview, "live preview start given up");
         self.previewing = false;
         self.preview_starting = false;
+        self.preview_token = None;
         self.updates = None;
         self.live_color_frame_index = None;
         self.fps.clear();
@@ -3204,7 +3210,12 @@ impl ScanCraftApp {
                     self.end_stream(|op| *op == StreamOp::Connect, "connect failed");
                     self.say(Tone::Error, format!("Connection failed: {e}"));
                 }
-                DeviceEvent::PreviewStarted(rx) => {
+                DeviceEvent::PreviewStarted { token, rx } => {
+                    // A start that was stopped or replaced before this event arrived: ignore it,
+                    // before anything of the preview state is touched.
+                    if self.preview_token != Some(token) {
+                        continue;
+                    }
                     self.end_stream(|op| *op == StreamOp::Preview, "live preview running");
                     self.preview_starting = false;
                     let auto = std::mem::take(&mut self.preview_auto);
@@ -3221,11 +3232,14 @@ impl ScanCraftApp {
                         self.say(Tone::Normal, "Live preview");
                     }
                 }
-                DeviceEvent::PreviewFailed(e) => {
+                DeviceEvent::PreviewFailed { token, error } => {
+                    if self.preview_token != Some(token) {
+                        continue;
+                    }
                     self.end_stream(|op| *op == StreamOp::Preview, "live preview failed");
                     self.preview_starting = false;
                     self.preview_auto = false;
-                    self.say(Tone::Error, format!("Preview failed: {e}"));
+                    self.say(Tone::Error, format!("Preview failed: {error}"));
                 }
                 DeviceEvent::PreviewStopped => {
                     // A preview stop has no event of its own that says how it ended; an
@@ -21743,6 +21757,42 @@ pub(crate) mod tests {
         for p in &app.passes {
             assert_eq!(p.layer.len(), 0, "pass {} still shows its old points", p.id);
         }
+    }
+
+    /// F10 (2026-12-28): a PreviewStarted that was already queued when the user stopped the
+    /// preview turned the preview on again for a stream being stopped, and a moment later the app
+    /// reported "Live preview ended". The event carries its start's token now; a late one is
+    /// ignored before anything of the preview state is touched.
+    #[test]
+    fn a_late_preview_started_event_does_not_turn_the_preview_on_again() {
+        let mut app = app();
+        app.no_auto_preview = true;
+        simulator(&mut app, scancraft_driver::mock::MockMotion { period_ms: 20, ..Default::default() });
+        // The connect starts a preview of its own. pump() leaves as soon as the connection is
+        // there, so its PreviewStarted is still on its way or queued, not handled.
+        pump(&mut app, Duration::from_secs(60), "the scanner", &|a| a.connection.is_some());
+        assert!(app.preview_starting, "the connect started no preview: {}", app.status);
+        // The start's event queues up without anyone polling it.
+        let t0 = Instant::now();
+        while app.dev_rx.is_empty() && t0.elapsed() < Duration::from_secs(60) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(!app.dev_rx.is_empty(), "the preview start sent no event");
+        // Stopped before the event is handled, as a user can be.
+        app.stop_preview();
+        app.poll_device_events();
+        assert!(!app.previewing, "a late PreviewStarted turned the preview on again: {}", app.status);
+        // The stop still reaches the scanner, and no "Live preview ended" follows.
+        for _ in 0..100 {
+            app.poll_device_events();
+            app.poll_updates(&egui::Context::default());
+            assert!(!app.previewing, "the preview came back: {}", app.status);
+            assert!(!app.status.contains("Live preview ended"), "{}", app.status);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        pump(&mut app, Duration::from_secs(60), "the stop to complete", &|a| {
+            a.preview_stop_completed.load(Ordering::SeqCst) >= a.preview_stop_generation.load(Ordering::SeqCst)
+        });
     }
 
     /// Starts a capture and waits for it to run; returns the pass it fills.

@@ -9,7 +9,7 @@ Pause/Resume entry of `ui_shell.rs`.
 - [x] A2 (F2): Continue Pass starts while the old worker still finishes the pass — STILL_FINISHING
 - [x] A3 (F3): the window freezes on Resume while frames are rebuilt — resume_asked
 - [x] A4 (F8 + one line for F11): the app is free before all restored passes have arrived — ResyncedAll
-- [ ] A5 (F10): a late preview start turns the preview state on again — preview token
+- [x] A5 (F10): a late preview start turns the preview state on again — preview token
 - [ ] A6 (F9, N1): the capture uses another marker map than the one it was started with
 - [ ] A7 (F6 b and c): cards and tools stay open into a capture
 
@@ -101,7 +101,22 @@ the old code cannot hang the runtime at the end of the test. On the new code 10 
 
 ## A5 (F10): a late PreviewStarted turns the preview on again
 
-Test: <to be filled in>
+Fix: `PreviewStarted` / `PreviewFailed` carry the token `begin_stream` returned, and
+`preview_token` is set in `start_preview` and cleared in `stop_preview_state`. Both arms of
+`poll_device_events` ignore an event with another token as their very first step — before
+`end_stream`, before `preview_starting = false` and before `preview_auto` is taken — so a start
+that was stopped or replaced before its event arrived changes nothing. The pending stop still
+reaches the scanner (the stop task is spawned by `stop_preview` regardless of the event), a
+capture started over a starting preview still works, and the automatic preview after a connect
+still starts.
+
+Test: `a_late_preview_started_event_does_not_turn_the_preview_on_again` — the connect's
+automatic preview start is left unpolled until its `PreviewStarted` is queued (`dev_rx` fills
+while nobody polls), then the preview is stopped and the queue is polled: `previewing` stays
+false, no "Live preview ended" appears over the following polls, and the stop completes
+(`preview_stop_completed` reaches `preview_stop_generation`). Seen failing on the old code:
+"a late PreviewStarted turned the preview on again" (the queued event set `previewing` again
+for the stream being stopped).
 
 ## A6 (F9, N1): the capture's marker map is fixed at the start
 
