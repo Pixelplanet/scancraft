@@ -1338,4 +1338,118 @@ mod tests {
         assert!(again.skipped.get("held by the object mask").copied().unwrap_or(0) >= held_ts.len(), "the held frames are held again: {:?}", again.skipped);
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    /// Builds a pass in which the live worker processed only every `step`-th frame (the computer
+    /// skipped the others while the AI was on): the recording holds every frame, but only the
+    /// processed ones have a tracking row, a gate and a mask event. Each mask is the exact
+    /// silhouette of `object` in the frame it answers (no AI lag). `drop_record`: a skipped
+    /// frame whose record the disk lost (the recording holds one frame fewer than the live
+    /// numbers count, so the stretch around it cannot be counted onto live numbers). What Track
+    /// Again then does with the frames in between is what the test measures.
+    fn pass_with_skipped_frames(name: &str, scene: &Arc<SimScene>, object: MockObject, step: u64, basis: TrackBasis, drop_record: Option<u64>) -> std::path::PathBuf {
+        use scancraft_driver::mock::{encode_main_record, encode_rgb_record, MOCK_CALIBRATION_FILE, MOCK_STREAM_FORMAT};
+        use scancraft_io::capture::{CaptureSegment, TrackRow};
+        use scancraft_io::live_mask::encode_mask_rle;
+        let dir = temp(name);
+        let pass = dir.join(scancraft_io::project::pass_dir(1));
+        std::fs::create_dir_all(&pass).unwrap();
+        let kept = |f: &&SensorFrame| Some(f.frame_index) != drop_record;
+        let main: Vec<u8> = scene.frames.iter().filter(kept).flat_map(encode_main_record).collect();
+        let rgb: Vec<u8> = scene.frames.iter().filter(kept).filter_map(|f| f.color.as_ref()).flat_map(encode_rgb_record).collect();
+        std::fs::write(pass.join("raw.bin"), &main).unwrap();
+        std::fs::write(pass.join("raw_rgb.bin"), &rgb).unwrap();
+        let mut log = CaptureLog::default();
+        log.calibration = vec![(MOCK_CALIBRATION_FILE.into(), serde_json::to_vec_pretty(&MockDevice::calibration()).unwrap())];
+        log.record.calibration = vec![MOCK_CALIBRATION_FILE.into()];
+        log.record.raw_main = Some("raw.bin".into());
+        log.record.raw_rgb = Some("raw_rgb.bin".into());
+        log.record.scan_config = serde_json::to_value(&scene.config).unwrap();
+        log.record.settings = serde_json::json!({ "live_ai_segment": true, "min_mm": 150.0, "max_mm": 600.0 });
+        log.record.captures.push(CaptureSegment {
+            recorded: Some(true),
+            rgb_recorded: Some(true),
+            live_ai: true,
+            scan_config: log.record.scan_config.clone(),
+            settings: log.record.settings.clone(),
+            stream: serde_json::json!({ "format": MOCK_STREAM_FORMAT }),
+            ..Default::default()
+        });
+        for f in &scene.frames {
+            if (f.frame_index - 1) % step != 0 {
+                continue; // the live worker never looked at this frame: no row, no gate, no mask
+            }
+            let img = scene.image(f.frame_index);
+            log.rows.push(TrackRow {
+                segment: 0,
+                frame: f.frame_index,
+                device_ms: f.timestamp_ms,
+                host_ms: f.timestamp_ms,
+                state: "tracking".into(),
+                ..Default::default()
+            });
+            log.live_masks.push(LiveMaskEvent::Mask {
+                segment: 0,
+                seq: f.frame_index,
+                device_index: f.frame_index,
+                timestamp_ms: f.timestamp_ms,
+                tracking: true,
+                iou: 0.95,
+                width: img.width,
+                height: img.height,
+                mask_rle: encode_mask_rle(&img.mask_of(object, 0)),
+            });
+            log.live_masks.push(LiveMaskEvent::Gate {
+                segment: 0,
+                frame_index: f.frame_index,
+                decision: GateDecision::Masked,
+                mask_device_index: f.frame_index,
+                mask_seq: f.frame_index,
+                erode_px: crate::live_ai::age_erode_radius(0, false, img.width) as u8,
+                basis,
+            });
+        }
+        crate::capture::write(&dir, 1, &mut log).unwrap();
+        dir
+    }
+
+    /// Review of 2026-12-28 (second run), HIGH finding: Track Again filled in the frames the
+    /// live worker skipped with a neighbour's mask laid UNMOVED on the new picture — a skipped
+    /// frame has no live frame number (no row, no gate, and no gate needed counting), so the
+    /// pose warp was None and the age 0 — and fused whatever the old mask happened to cover.
+    /// The mask must be MOVED onto the skipped frame (and its age counted): by its counted live
+    /// number where the recording counts onto the live numbers, and by device time from a
+    /// fallback pose history where it does not (a dropped record, the trailing frames).
+    ///
+    /// Without the fix every scenario scores off_object 3341 (2009 of them on the neighbouring
+    /// objects) of ~1.62 M fused points; with it a few hundred boundary points remain.
+    #[test]
+    fn track_again_moves_a_neighbours_mask_onto_the_frames_the_live_worker_skipped() {
+        for (name, motion, drop_record) in [
+            ("even", MockMotion { orbit_step_rad: 0.02, period_ms: 66, ..Default::default() }, None),
+            ("uneven", MockMotion { orbit_step_rad: 0.02, period_ms: 66, uneven_period_ms: Some((56, 255)), ..Default::default() }, None),
+            // A skipped frame's record lost: the stretch around it cannot be counted onto live
+            // numbers, so its frames fall back to the device-time warp (all gates are Masked,
+            // so they are filled in, not held).
+            ("dropped record", MockMotion { orbit_step_rad: 0.02, period_ms: 66, ..Default::default() }, Some(30)),
+        ] {
+            let config = ScanConfig { turntable_mode: TurntableMode::HandheldFreeform, ..ScanConfig::default() };
+            let scene = SimScene::new("skipped frames", config, motion, 60);
+            let dir = pass_with_skipped_frames(&format!("skipped-{name}"), &scene, MockObject::Vase, 4, TrackBasis::Scene, drop_record);
+            let r = crate::replay::replay_pass_tuned(&dir, 1, crate::replay::ReplayFrames::All, &crate::replay::ReplayTuning { fill_gates: true, ..Default::default() }).unwrap();
+            // The skipped frames were filled in (fused), not held: 45 of the 60 frames have no row.
+            let fused_ms: std::collections::HashSet<u64> = r.rows.iter().map(|row| row.device_ms).collect();
+            let skipped: Vec<&SensorFrame> = scene.frames.iter().filter(|f| (f.frame_index - 1) % 4 != 0 && Some(f.frame_index) != drop_record).collect();
+            let fused_skipped = skipped.iter().filter(|f| fused_ms.contains(&f.timestamp_ms)).count();
+            println!("{name}: {fused_skipped} of {} skipped frames fused, {:?}", skipped.len(), r.skipped);
+            assert_eq!(fused_skipped, skipped.len(), "{name}: every skipped frame is filled in: {:?}", r.skipped);
+            let mut out = RunResult { frames: scene.frames.len(), ..Default::default() };
+            score_tracking(&scene.config, &scene.motion, MockObject::Vase, &r.rows, &r.tracker, &mut out);
+            println!("{name}: tracked again {out:?}");
+            assert!(out.aligned > 40, "{name}: the pass tracked: {out:?}");
+            // The mask moved onto each skipped frame: only boundary points lie off the object.
+            // Unmoved (the fault), a third of the skipped frames' points land off it.
+            assert!(out.off_object < 1000 && out.on_other_objects < 400, "{name}: the old mask lay unmoved on the skipped frames: {out:?}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
 }
