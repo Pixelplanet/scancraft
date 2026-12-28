@@ -14579,6 +14579,21 @@ pub(crate) mod tests {
         assert!(app.plane_cut.is_some(), "{}", app.status);
     }
 
+    /// Polls until the running table search's FIRST answer is in (the card state appears), as
+    /// the app's own poll loop does. Unlike `finish_job` it stops at that answer: what the
+    /// per-frame follow does with it (start the next search or not) is what the test judges.
+    fn wait_for_first_table_answer(app: &mut ScanCraftApp) {
+        let t0 = Instant::now();
+        while app.plane_cut.is_none() && t0.elapsed() < JOB_LIMIT {
+            app.poll_jobs();
+            if app.busy.is_none() && app.plane_cut.is_none() {
+                break; // the job ended without an answer (a failure)
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(app.plane_cut.is_some(), "the first search did not answer: {}", app.status);
+    }
+
     #[test]
     fn plane_cut_starts_on_the_table() {
         let mut app = app();
@@ -14681,6 +14696,109 @@ pub(crate) mod tests {
             kept.len(),
             "the state was made on the current points, not the ones the first job held"
         );
+        assert_eq!(app.plane_apply_blocked(), None, "{}", app.status);
+    }
+
+    /// Second review of Part B, the one finding: with Plane Cut open during a live capture,
+    /// every frame grows the pass (`poll_updates` appends the fused points; no `passes_changed`),
+    /// and `plane_cut_ready` judged a job's answer stale by comparing point totals — so each
+    /// answer cleared `plane_cut_started` and the follow started the next search in the same
+    /// poll. The searches ran back to back next to tracking and the busy pill hid capture
+    /// warnings. Growth alone must not invalidate an answer: only a replacement of the points
+    /// (`plane_cut_points_replaced`) does. Fails on the totals check: the follow starts the
+    /// second search in the same poll that takes the first answer.
+    #[test]
+    fn plane_cut_does_not_search_back_to_back_while_a_capture_grows_the_pass() {
+        let mut app = app();
+        add_fixed_pass(&mut app, 1, plate_with_clutter(4.0), Transform::default());
+        app.settings.plane_isolate = false;
+        app.open_tool(Tool::PlaneCut);
+        assert!(app.busy.is_some(), "the first search is running");
+        // Live growth while the job runs, the way poll_updates appends a capture's new points:
+        // more table, no passes_changed.
+        let growth: Vec<Point3D> = (0..50).map(|i| Point3D::new([-149.0 + 2.0 * i as f32, -119.0, 0.0]).with_normal(Vec3::Z.to_array())).collect();
+        app.passes[0].layer.append(growth.clone());
+        wait_for_first_table_answer(&mut app);
+        assert!(app.busy.is_none(), "growth alone starts no new search: {}", app.status);
+        assert!(!app.plane_cut.as_ref().unwrap().points_stale, "the answer is taken as fresh");
+        // More growth, more polls: still no search, and nothing stale.
+        app.passes[0].layer.append(growth);
+        for _ in 0..5 {
+            app.poll_jobs();
+        }
+        assert!(app.busy.is_none(), "no back-to-back search while the pass grows: {}", app.status);
+        assert!(!app.plane_cut.as_ref().unwrap().points_stale);
+    }
+
+    /// The mid-job change with the points replaced by a different cloud of the SAME count (a
+    /// check result applied while the job runs can coincide in count): comparing totals misses
+    /// it — the answer looks fresh and `start_plane_cut_with` returns early, so no search ever
+    /// runs again and the card keeps the sample of points that no longer exist. The
+    /// `plane_cut_started` signal catches it. Fails on the totals check: no second search starts.
+    #[test]
+    fn plane_cut_re_searches_when_the_points_are_replaced_with_the_same_count_mid_job() {
+        let mut app = app();
+        add_fixed_pass(&mut app, 1, plate_with_clutter(4.0), Transform::default());
+        app.settings.plane_isolate = false;
+        app.open_tool(Tool::PlaneCut);
+        assert!(app.busy.is_some(), "the first search is running");
+        // A different cloud of the same length, 1000 mm to the side.
+        let moved: Vec<Point3D> = app.passes[0]
+            .layer
+            .cloud
+            .points
+            .iter()
+            .map(|p| Point3D::new([p.position[0] + 1000.0, p.position[1], p.position[2]]).with_normal(p.normal))
+            .collect();
+        let count = moved.len();
+        app.passes[0].layer = CloudLayer::new(PointCloud::from_points(moved), app.generation());
+        app.passes_changed(&[1], "Discarded frame 3");
+        wait_for_first_table_answer(&mut app);
+        assert!(app.busy.is_some(), "the table is looked for again on the replaced points: {}", app.status);
+        finish_job(&mut app);
+        let s = app.plane_cut.as_ref().unwrap();
+        assert!(!s.points_stale);
+        assert_eq!(s.total, count);
+        assert!(s.sample.iter().all(|p| p.x > 500.0), "the state was sampled on the replaced points, not the ones the first job held");
+        assert_eq!(app.plane_apply_blocked(), None, "{}", app.status);
+    }
+
+    /// The auto-turntable switch replaces the pass's points wholesale mid-capture (the capture
+    /// restarts without its handheld points) without a `passes_changed`: an open Plane Cut must
+    /// look for the table again all the same, so the switch calls `plane_cut_points_replaced`
+    /// like `passes_changed` does. Growth alone (the finding above) must not. Without the
+    /// switch's call the first answer is taken as fresh on the pre-switch points and no second
+    /// search starts.
+    #[test]
+    fn plane_cut_re_searches_when_the_auto_turntable_switch_replaces_the_points_mid_job() {
+        let mut app = app();
+        add_fixed_pass(&mut app, 1, plate_with_clutter(4.0), Transform::default());
+        app.settings.plane_isolate = false;
+        app.open_tool(Tool::PlaneCut);
+        assert!(app.busy.is_some(), "the first search is running");
+        // The switch's replacement layer: the scene 1000 mm to the side, without its left table
+        // strip (the restart brings fewer points than the handheld pass had).
+        let moved: Vec<Point3D> = app.passes[0]
+            .layer
+            .cloud
+            .points
+            .iter()
+            .filter(|p| p.position[0] > -100.0)
+            .map(|p| Point3D::new([p.position[0] + 1000.0, p.position[1], p.position[2]]).with_normal(p.normal))
+            .collect();
+        let count = moved.len();
+        assert!(count < app.passes[0].layer.len(), "the switch brings fewer points");
+        let g = app.generation();
+        app.auto_start = Some((1, CloudLayer::new(PointCloud::from_points(moved), g), 0, 0));
+        app.accept_auto_turntable(1);
+        assert_eq!(app.passes[0].layer.len(), count, "the switch replaced the points");
+        wait_for_first_table_answer(&mut app);
+        assert!(app.busy.is_some(), "the table is looked for again on the switched points: {}", app.status);
+        finish_job(&mut app);
+        let s = app.plane_cut.as_ref().unwrap();
+        assert!(!s.points_stale);
+        assert_eq!(s.total, count);
+        assert!(s.sample.iter().all(|p| p.x > 500.0), "the state was sampled on the switched points, not the ones the first job held");
         assert_eq!(app.plane_apply_blocked(), None, "{}", app.status);
     }
 
