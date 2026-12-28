@@ -17639,6 +17639,14 @@ pub(crate) mod tests {
         next.request_close_tab(0);
         assert_eq!(next.close_prompt, Some(ClosePrompt::Tab), "the tab closed without asking: {}", next.status);
         assert!(raw.is_file() && work.is_dir(), "closing removed the recording unasked");
+        // A close that waits for its save is held as well: the save cannot keep the recording (a
+        // deleted pass's files go into no bundle whatever the contents say), so the tab stays open
+        // with a warning instead of deleting it.
+        next.close_prompt = None;
+        next.save_then_close();
+        finish_job(&mut next);
+        assert!(!next.pending_close && next.passes.len() == 1 && raw.is_file() && work.is_dir(), "the waiting close went through and deleted the recording: {}", next.status);
+        assert!(next.status.contains("are in no bundle"), "the held close said no warning: {}", next.status);
         // The way out the offer gives: Recover makes the pass again…
         next.close_prompt = None;
         next.recover_unsaved_passes();
