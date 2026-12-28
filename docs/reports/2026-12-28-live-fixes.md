@@ -65,10 +65,13 @@ Tests (apps/scancraft/src/replay.rs, `live_frame_map_tests`):
 
 ### 1c. Frames the live scan never looked at
 
-Unchanged on purpose: a frame with a live number but no gate (a newer frame was already in the
-worker's slot) is still filled in by Track Again from a neighbour's mask, as today. Pinned by
-`a_frame_the_live_scan_never_looked_at_is_filled_in_as_before` (passes on old and new code; it
-guards the behaviour, it is not a fault fix).
+A frame with a live number but no gate (a newer frame was already in the worker's slot) is still
+filled in by Track Again from a neighbour's mask, as today. **Corrected after the review (see
+"After the review" below):** the fill-in is not *unchanged* — the review found that the
+live-number keying of section 2 had stopped the mask being *moved* onto such a frame, and the fix
+below restores the move (and counts the mask's age). Pinned by
+`a_frame_the_live_scan_never_looked_at_is_filled_in_as_before` (the frame is fused) and by
+`track_again_moves_a_neighbours_mask_onto_the_frames_the_live_worker_skipped` (the mask is moved).
 
 ### 1d. Hybrid HD
 
@@ -155,7 +158,89 @@ before the driver numbers it; a real recording with dropped records is the case 
 `reading_a_recordings_frame_times_is_cheap` (printed with `--nocapture`): the frame times of a
 200-frame mock recording, 196.6 MB of records, read in **184 ms** — about 1 GB/s, headers over the
 record container, no picture decoded. This is the mock path, which reads the file and then peeks
-each record header; the POP 4 path (`scancraft-driver-revopoint::offline::recorded_frame_times`)
-walks the chunk headers of the compressed container and skips the payloads by seeking, so it does
-not even read the picture bytes. It runs once per session that has gates no tracking row places,
-and only for passes with live-AI gates at all.
+each record header. **Corrected after the review:** the POP 4 path
+(`scancraft-driver-revopoint::offline::recorded_frame_times`) does *not* skip the payloads by
+seeking — it reads the whole stream through the record container and unpacks what the in-band
+header needs (QuickLZ blocks included), so on a POP 4 recording the read costs a full pass over
+the file. It runs once per session that has gates no tracking row places, and — since the fix
+below — once per masked session of an all-frames replay (Track Again), which already decodes
+every frame anyway.
+
+## After the review
+
+The independent review of `90f92a4c..48991da7` found one HIGH finding, confirmed here by running
+base and head and fixed with a test that fails without the fix. Two report errors corrected above
+(1c, the frame-time measurement); the review's remaining notes are answered at the end.
+
+### The finding: Track Again cut live-skipped pictures with an old mask that was no longer moved
+
+Confirmed in `apps/scancraft/src/replay.rs`. An all-frames replay (Track Again, Recover) fills in
+the frames the live worker skipped — numbered but never processed, so no tracking row and no gate.
+Such a frame has no live number: every gate can be an anchor, so `LiveFrameMap::count` was never
+called for the session, and a frame dropped before numbering cannot be counted at all. Without a
+live number the fill-in computed `rel = None` (the mask lay **unmoved** on the new picture), `age
+= 0` (the smallest, 2 px, erosion), and the frame added nothing to the pose history — then fused
+the result. The branch's tests missed it: `a_frame_the_live_scan_never_looked_at...` uses a
+full-picture mask (moving it changes nothing) and asserts only that the frame is fused, and the
+end-to-end test's live run skips no frames.
+
+### The fix (three parts, `replay.rs`)
+
+1. **Count for every masked session of an all-frames replay**, not only when a gate is unplaced.
+   A numbered-but-skipped frame then gets its exact live number (the recorded frames between two
+   anchors count onto the live numbers exactly while no record was dropped), so its mask warp and
+   age are what the live worker would have computed. Exact replay (`ReplayFrames::Logged`) is
+   untouched: every frame it processes has a live number already.
+2. **A device-time fallback pose history** (`history_ms`, observed alongside the live-keyed one)
+   for the frames that still have no live number — dropped before numbering, uncertain stretches,
+   the trailing frames past the last gate. Their mask is moved by device time, as before the
+   live-number keying. A frame *with* a live number keeps the live-keyed prediction exactly, so an
+   exact replay still moves as the live run did.
+3. **The mask's age** for a frame without a live number is the count of recorded frames between
+   the mask and it (`LiveFrameMap::recorded_between`, exact while no record was dropped) instead
+   of 0.
+
+### The test, and the numbers
+
+`track_again_moves_a_neighbours_mask_onto_the_frames_the_live_worker_skipped`
+(`live_ai_truth.rs`): a hand-built pass of 60 simulator pictures on an orbit, the live worker
+having seen only every 4th (rows, gates and silhouette masks on those alone; the recording holds
+every frame), then Track Again with `fill_gates`, scored against the simulator's truth. Three
+scenarios: even stamps, the POP 4's +56/+255 ms pairs, and one skipped frame's record lost (the
+stretch around it cannot be counted, so its frames take the device-time fallback).
+
+| scenario | off-object points, head (48991da7) | with the fix | of them on neighbouring objects, head → fix |
+| --- | --- | --- | --- |
+| even stamps | 3341 | 583 | 2009 → 131 |
+| uneven (+56/+255 ms) | 3341 | 652 | 2009 → 200 |
+| dropped record | not separately measured (the head run fails at the first scenario; same unmoved-mask path) | 584 | 132 |
+
+Of ~1.62 M fused points; tracking itself is unchanged (60/60 frames aligned, worst pose
+0.07–0.10 mm from the truth in every scenario). The head numbers reproduce the review's proof
+exactly. **The test fails without the fix** (verified by stashing the `replay.rs` change and
+re-running: the even scenario panics with `off_object 3341, on_other_objects 2009`) and passes
+with it; the remaining few hundred points are mask-boundary bleed, the same order as the
+pre-keying code measured (471).
+
+### Verification
+
+- Focused suites (`replay::`, `live_ai_truth::`, `live_ai_wait::`, `mask_wait::`): 67 passed, 0
+  failed, 12 ignored — including `uneven_frames_with_a_lost_object_replay_and_track_again_like_live`
+  (exact replay still matches live; Track Again fuses the same frames), `held_and_track_only_gates_
+  are_placed_by_counting_not_by_interpolating`, `a_dropped_record_holds_the_whole_uncertain_
+  stretch`, `hybrid_hd_fuses_only_frames_with_their_own_mask`, `counting_places_every_live_number_
+  exactly_and_marks_disagreement_uncertain`.
+- `cargo check --target x86_64-pc-windows-gnu -p scancraft --tests` — clean.
+- Full suite `cargo test --release -j4 --no-fail-fast -p scancraft-io -p scancraft -- --skip
+  discovery` (run 3, on the fixed tree): app **1212 passed, 0 failed, 41 ignored** (1211 before +
+  the new test), scancraft-io 147 passed, exit 0.
+
+### The review's notes (not counted as findings)
+
+- The report's "skips the payloads by seeking" claim about the POP 4 frame-time read was wrong —
+  corrected in the measurement section above. Only the mock path was measured; Cancel is not
+  checked during the read (unchanged).
+- "Stop and Pause during the wait work" (section 3) still has no new test covering them; the
+  taken-over-lock tests cover reset and a new box during the wait.
+- How often a real pass has skipped pictures was not measured here either; the fix covers both
+  kinds (numbered-but-skipped and dropped-before-numbering) by construction.
