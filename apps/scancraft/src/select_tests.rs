@@ -14,6 +14,7 @@ fn view(eye: Vec3, target: Vec3, up: Vec3, rect: [f32; 4], fov_y_deg: f32) -> Vi
     let proj = Mat4::perspective_rh(fov_y_deg.to_radians(), rect[2] / rect[3], 1.0, 10000.0);
     View {
         vp: proj * Mat4::look_at_rh(eye, target, up),
+        eye,
         rect,
         scale: 2.0 * (fov_y_deg.to_radians() * 0.5).tan() / rect[3],
     }
@@ -441,6 +442,51 @@ fn select_refuses_when_nothing_would_be_left() {
     assert!(app.passes[0].layer.len() > 0, "the pass is untouched");
 }
 
+/// Clicks the real ribbon button headlessly: draws the ribbon, reads the button's rect from
+/// egui's widget memory, then sends press and release over it.
+fn click_ribbon_button(app: &mut ScanCraftApp, ctx: &egui::Context, id: &str) {
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 1000.0));
+    let card = egui::Rect::from_min_size(egui::pos2(100.0, 4.0), egui::vec2(1400.0, 120.0));
+    let mut base = egui::Id::new("unset");
+    let frame = |app: &mut ScanCraftApp, events: Vec<egui::Event>, base: &mut egui::Id| {
+        let input = egui::RawInput { screen_rect: Some(screen), events, ..Default::default() };
+        let _ = crate::test_frame::run_ui(ctx, input, |ui| {
+            *base = ui.id();
+            crate::ui_shell::ribbon(app, ui, card);
+        });
+    };
+    frame(app, Vec::new(), &mut base);
+    let at = ctx
+        .read_response(base.with(("ribbon_cmd", id)))
+        .map(|r| r.rect.center())
+        .unwrap_or_else(|| panic!("the ribbon button {id} is drawn"));
+    let click = |pressed: bool| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+    frame(app, vec![egui::Event::PointerMoved(at), click(true)], &mut base);
+    frame(app, vec![click(false)], &mut base);
+}
+
+#[test]
+fn the_ribbon_button_opens_the_tool_and_a_second_click_closes_it() {
+    // Review finding 1: the ribbon added the "select" button, but the command match in `ribbon`
+    // had no arm for its id, so the click fell through to `_ => {}` and did nothing. The fix is
+    // a toggle arm (like Plane Cut's); this clicks the real button, not `open_tool`.
+    let (mut app, _p) = app_with_scene("cut_join_table");
+    let ctx = egui::Context::default();
+    scancraft_ui::fonts::install(&ctx);
+    assert_eq!(app.tool, None);
+    click_ribbon_button(&mut app, &ctx, "select");
+    assert_eq!(app.tool, Some(Tool::SelectPoints), "the ribbon button opens Select Points");
+    assert!(app.select.is_some(), "the tool's state exists");
+    // A second click closes the card (a toggle). Reopening over open marks would start them
+    // empty again, which is why the arm toggles instead of calling open_tool unconditionally.
+    click_ribbon_button(&mut app, &ctx, "select");
+    assert_eq!(app.tool, None, "the second click closes the card");
+    assert!(app.select.is_none(), "closing drops the marks, as leaving the tool does");
+    // Control: another Clean button still works through the same path.
+    click_ribbon_button(&mut app, &ctx, "crop");
+    assert_eq!(app.tool, Some(Tool::Crop), "the Crop Box button opens its tool");
+}
+
 #[test]
 fn select_undo_stroke_takes_back_the_last_stroke() {
     let (mut app, p) = app_with_scene("cut_join_table");
@@ -570,4 +616,336 @@ fn experiment_speed() {
         eprintln!("   correctness at n={n}: {wrong} points marked differently than the direct projection (Through)");
         assert_eq!(wrong, 0, "the marks land on the right points at n={n}");
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Review findings (docs/reports/2026-12-28-select-points.md, "After the review").
+
+/// A flat plate of points in the XZ plane at `y`, facing -Y (towards a camera on the -Y side),
+/// sampled on `pitch` over x in [x0, x1], z in [z0, z1].
+fn plate(x0: f32, x1: f32, z0: f32, z1: f32, y: f32, pitch: f32) -> (Vec<Vec3>, Vec<Vec3>) {
+    let mut pts = Vec::new();
+    let mut nrm = Vec::new();
+    let nx = ((x1 - x0) / pitch).ceil() as usize + 1;
+    let nz = ((z1 - z0) / pitch).ceil() as usize + 1;
+    for iz in 0..nz {
+        for ix in 0..nx {
+            pts.push(Vec3::new(x0 + ix as f32 * pitch, y, z0 + iz as f32 * pitch));
+            nrm.push(Vec3::new(0.0, -1.0, 0.0));
+        }
+    }
+    (pts, nrm)
+}
+
+/// A closed box centred at the origin, `w` (x) × `d` (y) × `h` (z) mm, each face sampled on
+/// `pitch` with its outward normal.
+fn box_cloud(w: f32, d: f32, h: f32, pitch: f32) -> (Vec<Vec3>, Vec<Vec3>) {
+    let (x, y, z) = (w / 2.0, d / 2.0, h / 2.0);
+    let mut pts = Vec::new();
+    let mut nrm = Vec::new();
+    let mut face = |n: Vec3, f: &dyn Fn(f32, f32) -> Vec3, a0: f32, a1: f32, b0: f32, b1: f32| {
+        let na = ((a1 - a0) / pitch).ceil() as usize + 1;
+        let nb = ((b1 - b0) / pitch).ceil() as usize + 1;
+        for ib in 0..nb {
+            for ia in 0..na {
+                pts.push(f(a0 + ia as f32 * pitch, b0 + ib as f32 * pitch));
+                nrm.push(n);
+            }
+        }
+    };
+    face(Vec3::new(0.0, -1.0, 0.0), &|a, b| Vec3::new(a, -y, b), -x, x, -z, z);
+    face(Vec3::new(0.0, 1.0, 0.0), &|a, b| Vec3::new(a, y, b), -x, x, -z, z);
+    face(Vec3::new(-1.0, 0.0, 0.0), &|a, b| Vec3::new(-x, a, b), -y, y, -z, z);
+    face(Vec3::new(1.0, 0.0, 0.0), &|a, b| Vec3::new(x, a, b), -y, y, -z, z);
+    face(Vec3::new(0.0, 0.0, -1.0), &|a, b| Vec3::new(a, b, -z), -x, x, -y, y);
+    face(Vec3::new(0.0, 0.0, 1.0), &|a, b| Vec3::new(a, b, z), -x, x, -y, y);
+    (pts, nrm)
+}
+
+#[test]
+fn select_front_only_does_not_mark_the_hidden_sides_of_a_box_seen_head_on() {
+    // Review finding 2: the tolerance's gradient term was capped only at 50 mm per screen point,
+    // so a face seen nearly edge-on got a margin of many millimetres to centimetres and nothing in
+    // front of it ever hid it — the review marked 7 / 29 / 93 % of a closed box's four hidden side
+    // faces at 100 / 250 / 500 mm, invisibly red. Now a back-facing point (a hidden face of a
+    // closed solid is back-facing at any tilt) and a nearly edge-on surface get the base margin
+    // only. What remains marked of the side faces is their front edge row, which the front face
+    // shares — genuinely on the silhouette, within the by-design ~0.3 mm margin.
+    let (pts, nrm) = box_cloud(40.0, 30.0, 40.0, 0.5);
+    let inputs = [FrontInput { points: &pts, normals: &nrm }];
+    for dist in [100.0f32, 250.0, 500.0] {
+        // Nearly head-on at the front face (y = -15): slightly off axis so no face is exactly
+        // edge-on (an exactly edge-on face measures a zero gradient by construction). The eye
+        // stays inside the box's x and z slabs, so all four side faces are back-facing.
+        let eye = Vec3::new(5.0, -15.0 - dist, 3.0);
+        let v = view(eye, Vec3::ZERO, Vec3::Z, [0.0, 0.0, 800.0, 600.0], 45.0);
+        let tv = &front_test(&inputs, &v, 1.0)[0];
+        let mut vis = [0usize; 3]; // front (normal -Y), back (+Y), sides (edge-on)
+        let mut tot = [0usize; 3];
+        for (i, n) in nrm.iter().enumerate() {
+            let c = if n.y < -0.5 { 0 } else if n.y > 0.5 { 1 } else { 2 };
+            tot[c] += 1;
+            if tv.points[i].visible {
+                vis[c] += 1;
+            }
+        }
+        eprintln!("box at {dist} mm: front {}/{}, back {}/{}, sides {}/{}", vis[0], tot[0], vis[1], tot[1], vis[2], tot[2]);
+        assert!(vis[0] > 100, "the front face is visible at {dist} mm ({} of {})", vis[0], tot[0]);
+        assert_eq!(vis[1], 0, "the back face is hidden at {dist} mm (of {})", tot[1]);
+        assert!(
+            vis[2] * 20 <= tot[2],
+            "at most 5 % of the hidden edge-on side faces count as front at {dist} mm ({} of {})",
+            vis[2],
+            tot[2]
+        );
+    }
+}
+
+#[test]
+fn select_front_only_does_not_mark_a_fin_behind_a_plate() {
+    // Review finding 2, second shape: a rib behind a plate, its faces nearly edge-on to the view.
+    let (mut pts, mut nrm) = plate(-30.0, 30.0, -30.0, 30.0, 0.0, 0.5);
+    let plate_n = pts.len();
+    // The fin: the plane x = 0 behind the plate (y 5..15), normal -X.
+    let (fin_pts, fin_nrm) = {
+        let mut p = Vec::new();
+        let mut n = Vec::new();
+        let mut y = 5.0;
+        while y <= 15.0 {
+            let mut z = -10.0;
+            while z <= 10.0 {
+                p.push(Vec3::new(0.0, y, z));
+                n.push(Vec3::new(-1.0, 0.0, 0.0));
+                z += 0.5;
+            }
+            y += 0.5;
+        }
+        (p, n)
+    };
+    pts.extend(fin_pts);
+    nrm.extend(fin_nrm);
+    let inputs = [FrontInput { points: &pts, normals: &nrm }];
+    // Slightly off axis, so the fin's faces are nearly (not exactly) edge-on.
+    let eye = Vec3::new(7.0, -100.0, 4.0);
+    let v = view(eye, Vec3::ZERO, Vec3::Z, [0.0, 0.0, 800.0, 600.0], 45.0);
+    let tv = &front_test(&inputs, &v, 1.0)[0];
+    let fin_visible = (plate_n..pts.len()).filter(|&i| tv.points[i].visible).count();
+    let plate_visible = (0..plate_n).filter(|&i| tv.points[i].visible).count();
+    assert!(plate_visible > 100, "the plate in front is visible ({plate_visible} of {plate_n})");
+    assert_eq!(fin_visible, 0, "no fin point behind the plate counts as front (of {})", pts.len() - plate_n);
+}
+
+#[test]
+fn select_front_only_keeps_the_back_plate_hidden_at_the_viewport_border() {
+    // Review finding 8: points whose centre is off screen were not splatted, although their discs
+    // reach into the view — zoomed in, the back's points near the border saw no occluder (the
+    // front's points that would hide them sit just outside) and counted as front, invisibly red.
+    // Off-screen points now splat when their disc reaches in (and stay unmarkable).
+    //
+    // Deterministic construction, so the old code fails regardless of grid phase: a front cluster
+    // entirely OFF screen to the left (screen x -55..-5 at depth 7.25 mm, 0.5 mm spacing, so its
+    // discs reach ~15 px into the view) and one back point ON screen at (10, 150) at depth
+    // 17.25 mm, inside the cluster's discs. Old code: the cluster is never splatted, the back
+    // point sees only itself and counts as front. New code: the cluster's splat (7.25 mm) lies
+    // clearly in front of it (17.25 mm) and hides it.
+    let eye = Vec3::new(0.0, -7.25, 0.0);
+    let v = view(eye, Vec3::ZERO, Vec3::Z, [0.0, 0.0, 400.0, 300.0], 45.0);
+    // Screen x of a world x at view depth d (eye on the axis, looking at the origin):
+    // 200 + x * 200 / (d * tan(fov_x/2)), tan(fov_x/2) = tan(22.5°) * 400/300.
+    let screen_x = |x: f32, d: f32| 200.0 + x * 200.0 / (d * 0.4142135 * (400.0 / 300.0));
+    // The front cluster: x -5.1, -4.6, -4.1 (all off screen: screen x < 0), z -0.5, 0, 0.5, y = 0.
+    let mut front_pts = Vec::new();
+    let mut front_nrm = Vec::new();
+    for x in [-5.1f32, -4.6, -4.1] {
+        for z in [-0.5f32, 0.0, 0.5] {
+            assert!(screen_x(x, 7.25) < 0.0, "cluster point at screen x {}", screen_x(x, 7.25));
+            front_pts.push(Vec3::new(x, 0.0, z));
+            front_nrm.push(Vec3::new(0.0, -1.0, 0.0));
+        }
+    }
+    // The back point: on screen at x ~10 px, y = 10 (depth 17.25), z = 0 (screen y 150).
+    let bx = (10.0f32 - 200.0) * (17.25 * 0.4142135 * (400.0 / 300.0)) / 200.0;
+    let back_pts = [Vec3::new(bx, 10.0, 0.0)];
+    let back_nrm = [Vec3::new(0.0, -1.0, 0.0)];
+    assert!(screen_x(bx, 17.25) > 0.0 && screen_x(bx, 17.25) < 400.0, "back point on screen at {}", screen_x(bx, 17.25));
+    let inputs = [
+        FrontInput { points: &front_pts, normals: &front_nrm },
+        FrontInput { points: &back_pts, normals: &back_nrm },
+    ];
+    let tvs = front_test(&inputs, &v, 1.0);
+    let back = &tvs[1].points[0];
+    assert!(!back.x.is_nan(), "the back point is on screen (x {})", back.x);
+    assert!(
+        !back.visible,
+        "the off-screen cluster's discs reach in and hide the back point (visible {}, depth {})",
+        back.visible, back.depth
+    );
+    // Control: with the cluster removed, the same back point counts as front (nothing in front).
+    let inputs2 = [FrontInput { points: &back_pts, normals: &back_nrm }];
+    let tvs2 = front_test(&inputs2, &v, 1.0);
+    assert!(tvs2[0].points[0].visible, "without the cluster the back point is front (control)");
+}
+
+#[test]
+fn select_marks_follow_their_project_tab() {
+    // Review finding 3: `tool` was swapped per tab but `select` was not, so after New Project and
+    // opening/closing any tool there, going back left the Select Points card open over a None
+    // state: strokes did nothing and left drag was swallowed.
+    let (mut app, p) = app_with_scene("cut_join_table");
+    open_select(&mut app, Vec3::new(0.0, -260.0, 120.0), Vec3::new(0.0, 0.0, 10.0));
+    let at = screen_of_pass(&app, &p, Vec3::new(0.0, 0.0, 30.0));
+    app.select_begin_drag(at, false);
+    app.select_end_drag();
+    let marked = app.select.as_ref().unwrap().marked();
+    assert!(marked > 0, "points are marked in the first tab");
+    app.new_tab();
+    assert_eq!(app.tool, None, "the new tab has no tool open");
+    assert!(app.select.is_none(), "the new tab has no select state");
+    app.open_tool(Tool::Crop);
+    app.close_tool();
+    app.switch_tab(0);
+    assert_eq!(app.tool, Some(Tool::SelectPoints), "the first tab's tool comes back");
+    let s = app.select.as_ref().expect("the first tab's select state comes back with it");
+    assert_eq!(s.marked(), marked, "the marks are the first tab's own");
+    assert!(app.wait_for_select_cache(RECT, Duration::from_secs(30)), "the card is alive: the view cache is current");
+}
+
+#[test]
+fn select_a_late_stroke_job_is_dropped_when_the_shown_targets_change() {
+    // Review finding 4: when the shown targets changed, the reset dropped the marks but not a
+    // running stroke job; its result then landed on the new marks with the old indices (a panic
+    // on the length, or wrong points), and hiding a pass brought just-cleared marks back.
+    let (mut app, p) = app_with_scene("cut_join_table");
+    open_select(&mut app, Vec3::new(0.0, -260.0, 120.0), Vec3::new(0.0, 0.0, 10.0));
+    {
+        let s = app.select.as_mut().unwrap();
+        s.mode = crate::app_select::MarkMode::Piece;
+    }
+    let at = screen_of_pass(&app, &p, Vec3::new(0.0, 0.0, 30.0));
+    app.select_click(at, false);
+    assert!(app.select.as_ref().unwrap().stroke_job.is_some(), "the piece runs as a background job");
+    // Hide the pass before the job lands: the targets change under it.
+    app.passes[0].layer.visible = false;
+    app.update_select(RECT);
+    assert!(app.select.as_ref().unwrap().stroke_job.is_none(), "the running job is dropped with the old targets");
+    assert_eq!(app.select.as_ref().unwrap().marked(), 0, "the marks went with the targets");
+    // Show it again and let anything pending finish: no late result may land on the new marks.
+    app.passes[0].layer.visible = true;
+    app.update_select(RECT);
+    assert!(app.wait_for_select_stroke(RECT, Duration::from_secs(60)), "nothing is pending");
+    std::thread::sleep(Duration::from_millis(300));
+    app.update_select(RECT);
+    assert_eq!(app.select.as_ref().unwrap().marked(), 0, "no late stroke result lands on the new marks");
+}
+
+#[test]
+fn select_ctrl_z_during_a_stroke_job_or_drag_does_not_undo_the_project() {
+    // Review finding 5: undo_or_stroke looked only at finished strokes, so Ctrl+Z while a piece
+    // job ran (no earlier stroke) undid a project step under it — the points came back and the
+    // tool closed.
+    let (mut app, p) = app_with_scene("cut_join_table");
+    open_select(&mut app, Vec3::new(0.0, -260.0, 120.0), Vec3::new(0.0, 0.0, 10.0));
+    // A project step to undo: delete a few marked points.
+    let at = screen_of_pass(&app, &p, Vec3::new(36.5, 0.0, 2.5));
+    {
+        let s = app.select.as_mut().unwrap();
+        s.brush_px = 12.0;
+    }
+    app.select_begin_drag(at, false);
+    app.select_end_drag();
+    assert!(app.select.as_ref().unwrap().marked() > 0, "points are marked");
+    app.apply_select();
+    run_jobs(&mut app);
+    let after_apply = app.passes[0].layer.len();
+    // Reopen the tool (fresh marks, no strokes) and start a piece job.
+    app.open_tool(Tool::SelectPoints);
+    assert!(app.wait_for_select_cache(RECT, Duration::from_secs(60)), "the cache builds");
+    {
+        let s = app.select.as_mut().unwrap();
+        s.mode = crate::app_select::MarkMode::Piece;
+    }
+    let at2 = screen_of_pass(&app, &p, Vec3::new(0.0, 0.0, 30.0));
+    app.select_click(at2, false);
+    assert!(app.select.as_ref().unwrap().stroke_job.is_some(), "the piece job runs");
+    assert!(app.select.as_ref().unwrap().strokes.is_empty(), "no finished stroke yet");
+    app.undo_or_stroke();
+    assert_eq!(app.passes[0].layer.len(), after_apply, "Ctrl+Z did not undo the project step");
+    assert_eq!(app.tool, Some(Tool::SelectPoints), "the tool stays open");
+    assert!(app.wait_for_select_stroke(RECT, Duration::from_secs(60)), "the job finishes");
+    assert!(app.select.as_ref().unwrap().marked() > 0, "the piece marked points");
+    // The same while a brush drag is in progress (fresh state, no finished stroke).
+    app.open_tool(Tool::SelectPoints);
+    assert!(app.wait_for_select_cache(RECT, Duration::from_secs(60)), "the cache builds again");
+    {
+        let s = app.select.as_mut().unwrap();
+        s.mode = crate::app_select::MarkMode::Brush;
+    }
+    app.select_begin_drag(at2, false);
+    assert!(app.select_dragging(), "a drag is in progress");
+    assert!(app.select.as_ref().unwrap().strokes.is_empty(), "still no finished stroke");
+    app.undo_or_stroke();
+    assert_eq!(app.passes[0].layer.len(), after_apply, "Ctrl+Z did not undo the project during the drag");
+    assert_eq!(app.tool, Some(Tool::SelectPoints), "the tool stays open during the drag");
+    app.select_end_drag();
+}
+
+#[test]
+fn select_a_refused_apply_keeps_the_card_and_the_marks() {
+    // Review finding 6: run_tool closed the card as soon as the apply job was spawned, so a
+    // refusal ("Nothing would be left ...") left the user no way to adjust the marks it asked
+    // for, and reopening started them empty.
+    let (mut app, p) = app_with_scene("cut_join_table");
+    open_select(&mut app, Vec3::new(0.0, -260.0, 120.0), Vec3::new(0.0, 0.0, 10.0));
+    app.select_invert(); // mark every point: nothing would be left
+    let marked = app.select.as_ref().unwrap().marked();
+    assert!(marked > 0);
+    app.run_tool(Tool::SelectPoints);
+    run_jobs(&mut app);
+    assert!(app.status.contains("Nothing would be left"), "refused with a plain reason: {}", app.status);
+    assert_eq!(app.tool, Some(Tool::SelectPoints), "the card stays open after a refusal");
+    assert_eq!(app.select.as_ref().unwrap().marked(), marked, "the marks are still there to adjust");
+    // Adjust and apply again: this time it goes through, and the card closes like the other
+    // Clean tools do on Apply.
+    app.select_clear();
+    {
+        let s = app.select.as_mut().unwrap();
+        s.brush_px = 12.0;
+    }
+    let at = screen_of_pass(&app, &p, Vec3::new(36.5, 0.0, 2.5));
+    app.select_begin_drag(at, false);
+    app.select_end_drag();
+    let marked2 = app.select.as_ref().unwrap().marked();
+    assert!(marked2 > 0 && marked2 < marked, "a few points marked instead ({marked2})");
+    let before = app.passes[0].layer.len();
+    app.run_tool(Tool::SelectPoints);
+    run_jobs(&mut app);
+    assert_eq!(app.passes[0].layer.len(), before - marked2, "the marked points went");
+    assert_eq!(app.tool, None, "a successful apply closes the card");
+}
+
+#[test]
+fn select_double_click_still_fits_the_view() {
+    // Review finding 7: select_handles returned true on response.clicked(), which egui also sets
+    // on the second click of a double-click, so camera_input never saw the double-click and the
+    // view never fitted (and the second click dabbed again).
+    let (mut app, _p) = app_with_scene("cut_join_table");
+    open_select(&mut app, Vec3::new(0.0, -260.0, 120.0), Vec3::new(0.0, 0.0, 10.0));
+    let ctx = egui::Context::default();
+    scancraft_ui::fonts::install(&ctx);
+    // Move the camera far away, so a fit visibly changes it.
+    app.camera.eye = Vec3::new(0.0, -2000.0, 900.0);
+    let before = app.camera.eye;
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 1000.0));
+    let at = egui::pos2(800.0, 500.0);
+    let click = |pressed: bool| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+    let frame = |app: &mut ScanCraftApp, events: Vec<egui::Event>, time: f64| {
+        let input = egui::RawInput { screen_rect: Some(screen), events, time: Some(time), ..Default::default() };
+        let _ = crate::test_frame::run_ui(&ctx, input, |ui| crate::ui_viewport::central(app, ui));
+    };
+    // Two clicks at the same spot 0.1 s apart (egui's double-click window is 0.3 s).
+    frame(&mut app, vec![egui::Event::PointerMoved(at), click(true)], 1.00);
+    frame(&mut app, vec![click(false)], 1.05);
+    frame(&mut app, vec![click(true)], 1.10);
+    frame(&mut app, vec![click(false)], 1.15);
+    assert!(app.camera.eye != before, "the double-click fitted the view (eye {:?} -> {:?})", before, app.camera.eye);
 }

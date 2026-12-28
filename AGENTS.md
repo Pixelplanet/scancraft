@@ -1560,3 +1560,15 @@ driver 71 + revopoint 213, app 1013 passed, Windows cross-check exit 0. No Windo
   1024x700 in `docs/design/select-points/`. Not tried on a real scanner. Also on the way: the Clean preview's Per pass row
   wraps instead of ellipsizing, the Select card's Input row names the targets only, and a `cardscroll:<px>` script step
   scrolls the properties card's body (same pattern as `setupscroll`). App suite 1172 passed, Windows cross-check exit 0.
+- 2026-12-28 (agent pool, branch `agent/j-20261227-220039-4565`, run 3) — **Select Points: the eight
+  review findings fixed** (`docs/reports/2026-12-28-select-points.md` "After the review"): all eight
+  held. The ribbon button opens the tool (a toggle); Front only gives back-facing and near-edge-on
+  (>80°) points the base 0.3 mm margin only — a box's hidden side faces 10.5 % -> 1.6 % marked (the
+  shared front edge), the cup's back wall 328 -> 25 visible; trade-off: a visible surface steeper
+  than ~80° marks only its front edge (cup front wall 8 442 -> 6 261 of 19 683); the marks follow
+  their project tab; a late stroke job is dropped when the shown targets change; Ctrl+Z during a
+  stroke does not undo the project; a refused Apply keeps the card and the marks (a successful one
+  closes it); double-click fits the view again (its first click still dabs); off-screen points splat
+  when their disc reaches into the viewport. Nine new tests, **all nine seen failing on the unfixed
+  source**. App suite 1181 passed, Windows cross-check exit 0. Not tried in a window or on a real
+  scanner.
