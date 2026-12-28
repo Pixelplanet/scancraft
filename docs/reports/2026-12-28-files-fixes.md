@@ -11,8 +11,8 @@ Checklist (a line is ticked only when it is done, tested, committed and pushed):
 - [x] 3. `TrackedAgain::row_keyframe` decides by session, not by the scanner's clock (commit `8bffd4aa`)
 - [x] 4. A bundle saved without results opens without false warnings and saves without phantom entries (commit `1161759e`)
 - [x] 5. A deleted pass in a bundle's working folder is not an unsaved change (commit `433cc6af`)
-- [ ] Final check A: `cargo test --release -j 4 -p scancraft-io -p scancraft -- --skip discovery` green
-- [ ] Final check B: `cargo check --target x86_64-pc-windows-gnu -p scancraft --tests` green
+- [x] Final check A: `cargo test --release -j 4 -p scancraft-io -p scancraft -- --skip discovery` green (exit 0; app 1208 passed / 0 failed / 41 ignored, e2e 1, io 151)
+- [x] Final check B: `cargo check --target x86_64-pc-windows-gnu -p scancraft --tests` green (exit 0, verified from a cleaned app target)
 
 ## 1. Check Pass ignores `p.meta.unread`
 
@@ -160,8 +160,17 @@ helpers.
 
 ## Verification
 
-- Every new test was first run against the old code and failed for the reviewer's reason (phase 1
-  logs); the Track Again use-time test was additionally seen failing with only its fix reverted.
+- Every new test was first run against the old code and failed for the reviewer's reason (phase 1);
+  the Track Again use-time test was additionally seen failing with only its fix reverted (Replace
+  went through and said "Replaced …").
 - Targeted runs on the fixed code: the six new app tests pass; `scancraft-io --lib` 151 passed,
   0 failed (includes the legacy kill matrix, 86 operation boundaries).
-- Final gates: see the checklist above (ticked when green).
+- Final check A: `cargo test --release -j 4 -p scancraft-io -p scancraft -- --skip discovery`
+  exit 0 — app lib 1208 passed / 0 failed / 41 ignored (2 discovery tests filtered out),
+  e2e_pipeline_test 1 passed, scancraft-io lib 151 passed / 0 failed, real_scans ignored (needs
+  the published test set).
+- Final check B: `cargo check --target x86_64-pc-windows-gnu -p scancraft --tests` exit 0. Verified
+  from a cleaned app target (`cargo clean -p scancraft --target …`): it type-checks the app bin
+  (`main.rs`, the whole app with the new tests), the lib and the e2e integration test for
+  x86_64-pc-windows-gnu, all with `--emit=dep-info,metadata`, plus every dependency crate
+  (scancraft-io among them). No Windows machine here — a cross-check, not a run.
