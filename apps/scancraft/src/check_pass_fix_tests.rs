@@ -241,9 +241,10 @@ fn continue_pass_with_pictures(app: &mut ScanCraftApp, id: u32, frames: usize) {
         "frames and a colour picture of the new session",
         &|a| {
             let pictured = pass(a, id).rgb_keyframes.iter().any(|p| p.timestamp_ms > s0_max);
-            let left = (before + frames).saturating_sub(logged(a, id)).max(usize::from(!pictured));
+            let done = logged(a, id).saturating_sub(before);
+            let left = frames.saturating_sub(done).max(usize::from(!pictured));
             if let Some(pace) = &pace {
-                pace.go_on(a, left);
+                pace.go_on(done, left);
             }
             left == 0
         },

@@ -18413,25 +18413,21 @@ pub(crate) mod tests {
     /// so a busy capture held other frames than a quiet one.
     pub(super) struct MockPace {
         pace: Arc<std::sync::atomic::AtomicU64>,
-        /// Rows of all passes' logs before the capture.
-        before: usize,
     }
 
     impl MockPace {
-        fn all_rows(app: &ScanCraftApp) -> usize {
-            app.passes.iter().map(|p| logged(app, p.id)).sum()
-        }
-
         /// Before the capture starts or continues; free running again when dropped.
         pub(super) fn start(app: &ScanCraftApp) -> Option<Self> {
             let pace = app.mock_pace.clone()?;
             pace.store(1, Ordering::SeqCst);
-            Some(MockPace { pace, before: Self::all_rows(app) })
+            Some(MockPace { pace })
         }
 
-        /// `left`: how many rows the capture still needs.
-        pub(super) fn go_on(&self, app: &ScanCraftApp, left: usize) {
-            let done = Self::all_rows(app) - self.before;
+        /// `done`: rows written since the capture (re)started, `left`: rows it still needs — both
+        /// from ONE read of the log by the caller. An earlier version re-read the rows here, and a
+        /// row written between the caller's read and this one let the pace overshoot the target by
+        /// one frame (the capture then held one frame more than asked for, depending on timing).
+        pub(super) fn go_on(&self, done: usize, left: usize) {
             self.pace.store((done + left.min(1)) as u64, Ordering::SeqCst);
         }
     }
@@ -18453,9 +18449,10 @@ pub(crate) mod tests {
         pump(app, Duration::from_secs(60), "the capture to start", &|a| a.capture == Capture::Running);
         let id = app.active_pass.unwrap();
         pump(app, Duration::from_secs(120), "frames to be tracked", &|a| {
-            let left = frames.saturating_sub(logged(a, id));
+            let done = logged(a, id);
+            let left = frames.saturating_sub(done);
             if let Some(pace) = &pace {
-                pace.go_on(a, left);
+                pace.go_on(done, left);
             }
             left == 0
         });
@@ -19397,9 +19394,10 @@ pub(crate) mod tests {
         app.continue_scan(id);
         pump(app, Duration::from_secs(60), "the capture to continue", &|a| a.capture == Capture::Running);
         pump(app, Duration::from_secs(120), "frames to be tracked", &|a| {
-            let left = (before + frames).saturating_sub(logged(a, id));
+            let done = logged(a, id).saturating_sub(before);
+            let left = frames.saturating_sub(done);
             if let Some(pace) = &pace {
-                pace.go_on(a, left);
+                pace.go_on(done, left);
             }
             left == 0
         });
