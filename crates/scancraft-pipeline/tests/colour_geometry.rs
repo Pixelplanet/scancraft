@@ -401,7 +401,7 @@ fn force_no_support_holds_no_support_from_frame_one() {
 }
 
 #[test]
-fn parse_spec_accepts_s1_tokens_and_refuses_later_stages() {
+fn parse_spec_accepts_joint_and_refuses_unavailable_stages() {
     let o = ColourGeometryOptions::parse("anchor,edge").unwrap();
     assert!(o.anchor_at_proposal && o.edge_reject);
     assert_eq!(o.scope, scancraft_pipeline::ColourGeometryScope::Turntable);
@@ -410,8 +410,10 @@ fn parse_spec_accepts_s1_tokens_and_refuses_later_stages() {
     assert!(!o.edge_reject);
     assert_eq!(ColourGeometryOptions::parse("off").unwrap(), ColourGeometryOptions::off());
     assert_eq!(ColourGeometryOptions::parse("").unwrap(), ColourGeometryOptions::off());
-    // Later stages are not built yet: their tokens are refused, not silently ignored.
-    for token in ["guard", "joint", "veto", "cgate", "db"] {
+    let joint = ColourGeometryOptions::parse("anchor,edge,joint").unwrap();
+    assert!(joint.anchor_at_proposal && joint.edge_reject && joint.joint && !joint.given_depths);
+    assert_eq!(joint, ColourGeometryOptions::for_capture_version(2).unwrap());
+    for token in ["guard", "veto", "cgate", "db"] {
         assert!(ColourGeometryOptions::parse(token).is_err(), "{token} must be refused");
     }
     assert!(ColourGeometryOptions::parse("nonsense").is_err());

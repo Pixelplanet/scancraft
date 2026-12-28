@@ -14,8 +14,9 @@
 
 use crate::{FrameGeometry, PoseEstimator, PosePreparer, PreparedPose};
 use scancraft_color::{ColorTracker, ColorTrackerConfig, FrameFeatures};
+use glam::Vec3;
 use scancraft_core::{SensorFrame, Transform};
-use scancraft_slam::{HintKind, PoseHint, TrackingState, TrackingStatus};
+use scancraft_slam::{ColourConstraints, HintKind, PoseHint, TrackingState, TrackingStatus};
 
 /// What the colour estimator did, for tests and diagnostics: how many estimates it produced,
 /// how many it handed to the tracker (as fixed or as priors) and how many it withheld.
@@ -45,6 +46,8 @@ pub struct ColourFrameRecord {
     pub kind: Option<HintKind>,
     /// The turntable gate withheld the pose from the tracker.
     pub withheld: bool,
+    /// All deduplicated matches of the estimate (the joint fit's rows; stage S3).
+    pub matches: u32,
     pub inliers: u32,
     pub depth_inliers: u32,
     pub rms_px: f32,
@@ -128,6 +131,17 @@ pub struct ColorPoseEstimator {
     /// object most pictures are short of inliers and need the lowered threshold; searched ahead with
     /// the ordinary one, 85 % of them were searched again on their turn (recorded pass, 2026-12-27).
     ahead_config: std::sync::Arc<std::sync::Mutex<scancraft_color::FeatureConfig>>,
+    /// The last estimate's colour matches for the joint fit (stage S3), exported only when the
+    /// joint stage is armed and the estimate was handed over (not withheld).
+    last_constraints: Option<ColourConstraints>,
+    /// Export the matches at all (the pipeline arms this when the joint stage is on).
+    joint_export: bool,
+    joint_all: bool,
+    /// Whether the joint fit's evidence decided the pose of the frame about to be observed;
+    /// `None` when the joint fit was not armed for it.
+    joint_decided: Option<bool>,
+    /// The surface of that frame.
+    surface: Vec<(Vec3, Vec3)>,
 }
 
 impl ColorPoseEstimator {
@@ -155,7 +169,18 @@ impl ColorPoseEstimator {
             last_record: None,
             colour_ahead: false,
             ahead_config,
+            last_constraints: None,
+            joint_export: false,
+            joint_all: false,
+            joint_decided: None,
+            surface: Vec::new(),
         }
+    }
+
+    /// Arm the export of the frame's colour matches for the joint fit (stage S3).
+    pub fn set_joint_export(&mut self, on: bool, all: bool) {
+        self.joint_all = all;
+        self.joint_export = on;
     }
 
     /// The estimate with the picture-only part of the observation already found (`prepared`, by
@@ -164,6 +189,7 @@ impl ColorPoseEstimator {
     /// detector settings the frame needs, so the pose is bit-for-bit the in-place one either way.
     fn estimate_with(&mut self, frame: &SensorFrame, geometry: &FrameGeometry, last_pose: &Transform, prepared: Option<FrameFeatures>) -> Option<PoseHint> {
         self.last_record = None;
+        self.last_constraints = None;
         // Review finding F4: the colour-geometry switches act on NoSupport passes only. The
         // volume is set before every estimate (lib.rs), so this picks the config for this frame:
         // cropped/supported passes run the legacy config exactly (bit-identical to before S1).
@@ -194,11 +220,18 @@ impl ColorPoseEstimator {
             pose,
             kind: None,
             withheld: false,
+            matches: s.matches as u32,
             inliers: s.inliers as u32,
             depth_inliers: s.depth_inliers as u32,
             rms_px: s.rms_px,
             accept: scancraft_color::AcceptEvent::default(),
         });
+        // Stage S3 (brief item 1): the frame's matches reach the joint fit with or without a
+        // pose, as long as there are >= 8 of them. Not on a capture-volume pass (the joint
+        // fit is not armed there either - review F4 scoping).
+        if self.joint_export && self.volume.is_none() {
+            self.last_constraints = self.tracker.last_constraints();
+        }
         let pose = pose?;
         self.stats.estimates += 1;
         self.stats.last_inliers = s.inliers;
@@ -229,6 +262,7 @@ impl ColorPoseEstimator {
                     r.withheld = true;
                 }
                 self.tracker.reject();
+                self.last_constraints = None;
                 return None;
             }
         }
@@ -290,6 +324,22 @@ impl PoseEstimator for ColorPoseEstimator {
         self.colour_ahead.then(|| Box::new(ColourPreparer { config: self.ahead_config.clone() }) as Box<dyn PosePreparer>)
     }
 
+    fn joint_enabled(&self, turntable: bool) -> bool {
+        self.joint_export && (turntable || self.joint_all) && !self.object_only
+    }
+
+    fn colour_constraints(&self) -> Option<ColourConstraints> {
+        self.last_constraints.clone()
+    }
+
+    fn set_joint_decided(&mut self, decided: Option<bool>) {
+        self.joint_decided = decided;
+    }
+
+    fn set_decided_surface(&mut self, surface: &[(Vec3, Vec3)]) {
+        self.surface = surface.to_vec();
+    }
+
     fn colour_stats(&self) -> Option<ColourEstimatorStats> {
         Some(self.stats)
     }
@@ -308,7 +358,12 @@ impl PoseEstimator for ColorPoseEstimator {
 
     fn observe(&mut self, _frame: &SensorFrame, status: &TrackingStatus) {
         if matches!(status.state, TrackingState::Tracking | TrackingState::Slow) {
-            self.tracker.accept(&status.current_pose);
+            match self.joint_decided {
+                Some(true) => self.tracker.accept_joint(&status.current_pose, &self.surface),
+                // Followed, but nothing measured pins the pose: it must not anchor colour either.
+                Some(false) => self.tracker.reject(),
+                None => self.tracker.accept(&status.current_pose),
+            }
             if let Some(r) = self.last_record.as_mut() {
                 r.accept = self.tracker.last_accept;
             }
@@ -326,6 +381,7 @@ impl PoseEstimator for ColorPoseEstimator {
     fn restart(&mut self) {
         self.tracker.reset();
         self.first_step = true;
+        self.last_constraints = None;
     }
 }
 
@@ -352,7 +408,7 @@ fn depth_supported(depth: usize, total: usize, minimum: usize) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use glam::{Quat, Vec3};
+    use glam::Quat;
 
     #[test]
     fn fixed_requires_current_depth_consensus() {

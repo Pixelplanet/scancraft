@@ -98,7 +98,7 @@ impl PictureMap {
                 .map(|(q, t, _)| {
                     let px = seen.pixels[q];
                     let (x, y) = camera.undistort((px.x - k.cx) / k.fx, (px.y - k.cy) / k.fy);
-                    Corr { norm: Vec2::new(x, y), sensor: seen.points[q], world: stored.pose.transform_point3(stored.points[t]), kf: 0 }
+                    Corr::plain(Vec2::new(x, y), seen.points[q], stored.pose.transform_point3(stored.points[t]))
                 })
                 .collect();
             if corrs.len() < config.min_inliers {

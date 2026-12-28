@@ -1577,3 +1577,10 @@ driver 71 + revopoint 213, app 1013 passed, Windows cross-check exit 0. No Windo
   cannot go through drops the old lock's waiting picture at once; the gap estimate is the median of the window (one
   long gap no longer makes a slow AI "keep up"); the pace samples total_ms + anchor_ms; tests pin the enter limit,
   the exit limit and the warm-up. 19 `live_ai_wait` tests, each new one seen failing with its fix reverted.
+- 2026-12-28 (branch `agent/joint-color`) — **Joint colour and shape fit for turntable Color passes, joined, off for new
+  passes** (`docs/reports/2026-12-28-turntable-firm.md`): the study's branch merged onto `agent/combined-1228`; the place
+  search of Continue Pass keeps the shared `fit_pose`. Capture version 2 now means weight 8 instead of 3: against the
+  marker stickers on the turntable (five recordings, four depth seeds) the mean 95 % position error is 26.2 mm for plain
+  Color, 2.1 mm at weight 3 and 1.8 mm at weight 8, with no lost picture. Plain Color is unchanged to the last digit.
+  Windows: scancraft-slam, -color, -pipeline all pass, app 1186 passed, 0 failed, 41 ignored. No scanner used; whether it
+  becomes the default is the owner's decision.
