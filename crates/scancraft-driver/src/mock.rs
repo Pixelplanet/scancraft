@@ -1120,6 +1120,12 @@ pub struct MockMotion {
     pub turntable_step_rad: f32,
     /// Time between frames, ms.
     pub period_ms: u64,
+    /// Tests: uneven device times, as the POP 4 sends them (frames in pairs, +56 ms and
+    /// +255 ms apart): the gap before frame `i` (from 2 on) alternates between the two
+    /// values, even `i` the first, odd `i` the second; frame 1 is stamped with the first.
+    /// `None` (default): every frame `period_ms` after the previous one. The pacing of the
+    /// stream stays `period_ms`; only the stamps the frames carry are uneven.
+    pub uneven_period_ms: Option<(u64, u64)>,
     /// Tests: in these frames (inclusive) the scanner is knocked 90 mm sideways, which the IMU
     /// does not see: the tracker must refuse those frames. It returns to its normal path after
     /// them (the scene is still the same, so it can lock onto it again).
@@ -1247,6 +1253,34 @@ impl TurnProfile {
     }
 }
 
+/// The device time stamp of `frame_index` under `motion`: `period_ms` a frame, or the
+/// alternating gaps of [`MockMotion::uneven_period_ms`] when set (frame 1 carries the first
+/// value, the gap before frame `i` from 2 on is the first value for even `i`, the second for
+/// odd `i`).
+pub fn frame_timestamp_ms(motion: &MockMotion, frame_index: u64) -> u64 {
+    match motion.uneven_period_ms {
+        None => frame_index * motion.period_ms,
+        Some((a, b)) => {
+            let i = frame_index.max(1);
+            a + (i / 2) * a + (i.saturating_sub(1) / 2) * b
+        }
+    }
+}
+
+/// The gap before `frame_index`, ms: what the IMU rate divides by.
+fn frame_gap_ms(motion: &MockMotion, frame_index: u64) -> u64 {
+    match motion.uneven_period_ms {
+        None => motion.period_ms,
+        Some((a, b)) => {
+            if frame_index <= 1 || frame_index % 2 == 0 {
+                a
+            } else {
+                b
+            }
+        }
+    }
+}
+
 /// The cumulative turntable angle after `step` frames (0-based steps): `turntable_step_rad`
 /// times the sum of the per-frame rates before it. With [`TurnProfile::Constant`] this is
 /// the original cumulative angle, bit for bit.
@@ -1304,6 +1338,7 @@ impl Default for MockMotion {
             orbit_step_rad: ORBIT_STEP_RAD,
             turntable_step_rad: 1.2f32.to_radians(),
             period_ms: 66,
+            uneven_period_ms: None,
             disturb_frames: None,
             late_color_every: None,
             hand_turn: None,
@@ -1660,7 +1695,7 @@ impl MockDevice {
     /// Everything the simulator sends for scan frame `frame_index` (from 1) under `config`.
     pub fn scan_frame(config: &ScanConfig, motion: &MockMotion, frame_index: u64) -> SensorFrame {
         let (rig, scene, turntable) = Self::scan_view(config, motion, frame_index);
-        let ts = frame_index * motion.period_ms;
+        let ts = frame_timestamp_ms(motion, frame_index);
         // An IR pair for marker tracking (the dots are placed in it) and for Hybrid HD, whose
         // depth is matched on the host from the pair: the real scanner sends both images.
         // Cross Lines + Color / Feature stream the laser lines and a dot pattern in one frame
@@ -1681,8 +1716,8 @@ impl MockDevice {
         let (rate, yaw) = if let (true, Some(sway)) = (turntable, motion.sway) {
             let step = frame_index.saturating_sub(1) as f32;
             let (y0, y1) = (sway.view(step).0, sway.view(step + 1.0).0);
-            ((y1 - y0) * 1000.0 / motion.period_ms as f32, y0)
-        } else if turntable { (0.0, 0.0) } else { (motion.orbit_step_rad * 1000.0 / motion.period_ms as f32, step_angle(frame_index, motion.orbit_step_rad)) };
+            ((y1 - y0) * 1000.0 / frame_gap_ms(motion, frame_index).max(1) as f32, y0)
+        } else if turntable { (0.0, 0.0) } else { (motion.orbit_step_rad * 1000.0 / frame_gap_ms(motion, frame_index).max(1) as f32, step_angle(frame_index, motion.orbit_step_rad)) };
         let imu_sample = ImuSample {
             timestamp_ms: ts,
             orientation: rig.sensor_pose.rotation,
@@ -1952,6 +1987,32 @@ pub fn decode_recording_paired(
         }
     }
     Ok(n)
+}
+
+/// The device time stamps of a recorded main stream, in recorded order, without decoding the
+/// frames: the stamp in every record's header. A record a full decode would skip (a wrong
+/// version, a payload shorter than its own planes claim) is left out, so the list holds
+/// exactly the frames [`decode_recording_paired`] would give. `main` is the whole stream (a
+/// compressed recording is unpacked first, as the decode does).
+pub fn recorded_frame_times(main: &[u8]) -> Result<Vec<u64>, String> {
+    let main = crate::recording::container::unpack(main).map_err(|e| format!("the main recording: {e}"))?;
+    let mut out = Vec::new();
+    for payload in (Records { bytes: main.as_ref(), at: 0, magic: MAIN_MAGIC }) {
+        // The header of `encode_main_record`: version, frame index, stamp, w, h, scale, flags.
+        if payload.len() < 30 || payload[0] != RECORD_VERSION {
+            continue;
+        }
+        let ts = u64::from_le_bytes(payload[9..17].try_into().unwrap());
+        let (w, h) = (u32::from_le_bytes(payload[17..21].try_into().unwrap()), u32::from_le_bytes(payload[21..25].try_into().unwrap()));
+        let flags = payload[29];
+        let n = w as u64 * h as u64;
+        let need = 30u64 + n * 2 + if flags & 1 != 0 { n } else { 0 } + if flags & 2 != 0 { n } else { 0 } + if flags & 4 != 0 { 60 } else { 0 };
+        if need > payload.len() as u64 {
+            continue;
+        }
+        out.push(ts);
+    }
+    Ok(out)
 }
 
 fn open_recorder(path: &std::path::Path, append: bool, stats: &Arc<crate::recording::RecordStats>, queue: usize) -> Option<crate::recording::RawRecorder> {
@@ -2884,5 +2945,60 @@ mod colour_geometry_scene_tests {
         let std = (samples.iter().map(|s| (s - mean).powi(2)).sum::<f32>() / samples.len() as f32).sqrt();
         println!("depth noise: mean {mean:.3} mm, std {std:.3} mm (amplitude 0.8)");
         assert!(mean.abs() < 0.1 && (std - 0.8).abs() < 0.15, "noise must be zero-mean with the set amplitude");
+    }
+}
+
+#[cfg(test)]
+mod uneven_time_tests {
+    use super::*;
+
+    #[test]
+    fn uneven_stamps_alternate_like_the_scanner_pairs() {
+        let mut motion = MockMotion::default();
+        motion.period_ms = 47;
+        // Even cadence: one period a frame, as before.
+        assert_eq!(frame_timestamp_ms(&motion, 1), 47);
+        assert_eq!(frame_timestamp_ms(&motion, 4), 188);
+        // Uneven: frame 1 carries the first gap, then the gaps alternate (even frame the first).
+        motion.uneven_period_ms = Some((56, 255));
+        let stamps: Vec<u64> = (1..=6).map(|i| frame_timestamp_ms(&motion, i)).collect();
+        assert_eq!(stamps, [56, 112, 367, 423, 678, 734]);
+        let gaps: Vec<u64> = stamps.windows(2).map(|w| w[1] - w[0]).collect();
+        assert_eq!(gaps, [56, 255, 56, 255, 56]);
+        // The frames a scan renders carry these stamps.
+        let config = ScanConfig::default();
+        for (i, want) in (1..=6u64).zip(stamps) {
+            assert_eq!(MockDevice::scan_frame(&config, &motion, i).timestamp_ms, want, "frame {i}");
+        }
+    }
+
+    #[test]
+    fn recorded_frame_times_match_the_decoded_frames() {
+        let config = ScanConfig::default();
+        let mut motion = MockMotion::default();
+        motion.uneven_period_ms = Some((56, 255));
+        let cal = serde_json::to_vec(&MockDevice::calibration()).unwrap();
+        let mut main = Vec::new();
+        for i in 1..=8u64 {
+            main.extend(encode_main_record(&MockDevice::scan_frame(&config, &motion, i)));
+        }
+        // A broken record (a payload shorter than its planes claim) is left out by both.
+        let broken = encode_main_record(&MockDevice::scan_frame(&config, &motion, 9));
+        main.extend(&broken[..broken.len() / 2]);
+        let mut decoded = Vec::new();
+        decode_recording_paired(&cal, &main, None, &|_| crate::ColorPick::Rule, |f| {
+            decoded.push(f.timestamp_ms);
+            true
+        })
+        .unwrap();
+        assert_eq!(decoded.len(), 8, "the broken record is not decoded");
+        assert_eq!(recorded_frame_times(&main).unwrap(), decoded, "the cheap read sees exactly the decoded frames");
+        // A compressed recording reads the same (the container is unpacked first).
+        let mut ctx = None;
+        let enc = crate::recording::container::encode(main.clone(), true, &mut ctx);
+        let mut packed = crate::recording::container::MAGIC.to_vec();
+        packed.extend(enc.header());
+        packed.extend(enc.payload);
+        assert_eq!(recorded_frame_times(&packed).unwrap(), decoded);
     }
 }

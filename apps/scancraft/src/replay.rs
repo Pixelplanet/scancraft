@@ -281,6 +281,26 @@ fn segment_reader(path: &std::path::Path, offset: u64, len: u64) -> Result<Box<d
     Ok(r)
 }
 
+/// The device times of a session's recorded frames, read without decoding the pictures: the
+/// stamp in every record's header (the simulator) or the in-band header of every packet (the
+/// POP 4, which reads only the JPEG trailer or the first bytes of a QuickLZ block). `None` when
+/// the session was not recorded, its format is unknown, or the times cannot be read — the replay
+/// then treats every stretch between two anchors as uncertain rather than guessing.
+fn recorded_frame_times_of(record: &scancraft_io::capture::CaptureRecord, spans: &[(Span, Span)], seg: usize) -> Option<Vec<u64>> {
+    let (path, start, end) = spans.get(seg)?.0.as_ref()?;
+    let s = record.captures.get(seg);
+    let format = s.and_then(|s| s.stream.get("format")).and_then(|f| f.as_str()).unwrap_or(scancraft_driver_revopoint::offline::STREAM_FORMAT);
+    let reader = segment_reader(path, *start, end - start).ok()?;
+    match format {
+        scancraft_driver::mock::MOCK_STREAM_FORMAT => {
+            let (bytes, _) = read_all(reader, false).ok()?;
+            scancraft_driver::mock::recorded_frame_times(&bytes).ok()
+        }
+        scancraft_driver_revopoint::offline::STREAM_FORMAT => scancraft_driver_revopoint::offline::recorded_frame_times(reader).ok(),
+        _ => None,
+    }
+}
+
 /// The whole stream; with `keep`, the readable part of a damaged one and what is wrong with it.
 fn read_all(mut r: Box<dyn std::io::Read>, keep: bool) -> Result<(Vec<u8>, Option<String>), String> {
     let mut v = Vec::new();
@@ -612,6 +632,173 @@ pub fn replay_pass_tuned(dir: &std::path::Path, id: u32, which: ReplayFrames, tu
     replay_log(&log, &pass_dir, id, marker_map.as_ref(), which, tuning)
 }
 
+//
+// A gate names only a live frame number, and a frame without a tracking row or a mask event
+// (held, track-only) has no device time of its own in the log. The map between live numbers
+// and device times is built from the pairs both sides name (tracking rows and mask events)
+// and, between two such pairs, by COUNTING the recorded frames: when their number fills the
+// gap exactly, the n-th recorded frame after a pair is the n-th live number after it. Where
+// the counts do not agree (records dropped by a slow disk, frames replaced before they got a
+// number) nothing is certain: the stretch is remembered as uncertain and no gate is guessed
+// onto its frames. Adding a frame count to milliseconds, or interpolating between uneven
+// distances, would place gates on the wrong frames (this scanner sends pairs 56 ms and
+// 255 ms apart).
+/// Live frame number ↔ device time of one session.
+struct LiveFrameMap {
+    /// Live frame number → device time (anchors: tracking rows and mask events).
+    by_live: std::collections::HashMap<u64, u64>,
+    /// Device time → live frame number (the same anchors, the other way).
+    by_device: std::collections::HashMap<u64, u64>,
+    /// Live numbers placed by counting, with their device times (both ways).
+    counted_live: std::collections::HashMap<u64, u64>,
+    counted_device: std::collections::HashMap<u64, u64>,
+    /// Stretches whose recorded frames could not be counted onto live numbers:
+    /// (first device ms, last device ms, first live number, last live number), all included.
+    uncertain: Vec<(u64, u64, u64, u64)>,
+    /// Two anchors disagree (one live number with two device times, or the device times do
+    /// not rise with the live numbers): no counting is safe.
+    contradictory: bool,
+    /// The recorded frames' device times as `count` read them (None: unread or not rising):
+    /// for estimating a frame distance — a mask's age — where live numbers are unknown.
+    times: Option<Vec<u64>>,
+}
+impl LiveFrameMap {
+    fn of(log: &crate::capture::CaptureLog, segment: usize) -> Self {
+        let mut m = LiveFrameMap {
+            by_live: Default::default(),
+            by_device: Default::default(),
+            counted_live: Default::default(),
+            counted_device: Default::default(),
+            uncertain: Vec::new(),
+            contradictory: false,
+            times: None,
+        };
+        let anchor = |m: &mut Self, live: u64, ms: u64| {
+            if m.by_live.get(&live).is_some_and(|&old| old != ms) || m.by_device.get(&ms).is_some_and(|&old| old != live) {
+                m.contradictory = true;
+            }
+            m.by_live.insert(live, ms);
+            m.by_device.insert(ms, live);
+        };
+        for r in log.rows.iter().filter(|r| r.segment as usize == segment) {
+            anchor(&mut m, r.frame, r.device_ms);
+        }
+        for ev in &log.live_masks {
+            if let scancraft_io::live_mask::LiveMaskEvent::Mask { segment: seg, device_index, timestamp_ms, .. } = ev {
+                if *seg as usize == segment {
+                    anchor(&mut m, *device_index, *timestamp_ms);
+                }
+            }
+        }
+        m
+    }
+
+    /// The device time of a live frame number: an anchor's or a counted one. `None` inside an
+    /// uncertain stretch — a gate there is never placed by guessing a time.
+    fn device_of(&self, live: u64) -> Option<u64> {
+        self.by_live.get(&live).copied().or_else(|| self.counted_live.get(&live).copied())
+    }
+
+    /// The live frame number of a recorded frame (for the pose and depth history, which the
+    /// live worker keys by its own frame number).
+    fn live_of(&self, device_ms: u64) -> Option<u64> {
+        self.by_device.get(&device_ms).copied().or_else(|| self.counted_device.get(&device_ms).copied())
+    }
+
+    /// The live-number range of the uncertain stretch a device time falls in, if any.
+    fn uncertain_lives_at(&self, ms: u64) -> Option<(u64, u64)> {
+        self.uncertain.iter().find(|&&(lo, hi, _, _)| ms >= lo && ms <= hi).map(|&(_, _, l0, l1)| (l0, l1))
+    }
+
+    /// Recorded frames after `after_ms` up to and including `up_to_ms`: the best estimate of
+    /// their frame distance where live numbers are unknown (exact while no record was dropped).
+    fn recorded_between(&self, after_ms: u64, up_to_ms: u64) -> Option<u64> {
+        let t = self.times.as_deref()?;
+        let a = t.partition_point(|&x| x <= after_ms);
+        let b = t.partition_point(|&x| x <= up_to_ms);
+        Some(b.saturating_sub(a) as u64)
+    }
+
+    /// Whether the map has anchors to count from at all.
+    fn complete(&self) -> bool {
+        !self.by_live.is_empty()
+    }
+
+    /// Counts the recorded frame times onto the live numbers between the anchors. `times` are
+    /// the device times of every recorded frame of the session in recording order (`None`:
+    /// they could not be read); `gate_live` the live numbers the session's gates name, which
+    /// bound the two ends of the recording. Where the counts agree, every live number of the
+    /// stretch is placed exactly; where they do not, the stretch is remembered as uncertain.
+    /// Every numbered frame was recorded and keeps its order, so equal counts mean the
+    /// recorded frames of a stretch are exactly its live numbers, in order.
+    fn count(&mut self, times: Option<&[u64]>, gate_live: &[u64]) {
+        // Kept for `recorded_between` (a mask's age where live numbers are unknown): the raw
+        // times, while they rise (partition_point needs them sorted).
+        self.times = times.filter(|t| t.windows(2).all(|w| w[1] >= w[0])).map(<[u64]>::to_vec);
+        let mut anchors: Vec<(u64, u64)> = self.by_live.iter().map(|(&live, &ms)| (ms, live)).collect();
+        anchors.sort_unstable();
+        if anchors.is_empty() {
+            return;
+        }
+        // Counting is safe only when the anchors agree with a rising clock. Otherwise every
+        // stretch stays uncertain (an empty `times` makes every count disagree; a stretch
+        // with no live numbers between its anchors has nothing to place either way).
+        let safe = !self.contradictory
+            && anchors.windows(2).all(|w| w[1].0 > w[0].0 && w[1].1 > w[0].1)
+            && times.is_none_or(|t| t.windows(2).all(|w| w[1] >= w[0]));
+        let times: &[u64] = if safe { times.unwrap_or(&[]) } else { &[] };
+        let (first_ms, first_live) = anchors[0];
+        let (last_ms, last_live) = anchors[anchors.len() - 1];
+        let lo = gate_live.iter().min().copied().unwrap_or(first_live).min(first_live);
+        let hi = gate_live.iter().max().copied().unwrap_or(last_live).max(last_live);
+        let place = |m: &mut Self, live: u64, ms: u64| {
+            m.counted_live.insert(live, ms);
+            m.counted_device.insert(ms, live);
+        };
+        // Before the first anchor: the recorded frames before it must be exactly the live
+        // numbers from the first known one on.
+        if lo < first_live {
+            let c = times.partition_point(|&t| t < first_ms);
+            if c as u64 == first_live - lo {
+                for i in 0..c {
+                    place(self, lo + i as u64, times[i]);
+                }
+            } else {
+                self.uncertain.push((0, first_ms.saturating_sub(1), lo, first_live - 1));
+            }
+        }
+        // Between each pair of anchors.
+        for w in anchors.windows(2) {
+            let ((ms0, l0), (ms1, l1)) = (w[0], w[1]);
+            if l1 <= l0 + 1 {
+                // No live numbers between them: nothing to place, and any recorded frames
+                // there were never processed live (filled in as before).
+                continue;
+            }
+            let a = times.partition_point(|&t| t <= ms0);
+            let b = times.partition_point(|&t| t < ms1);
+            if (b - a) as u64 == l1 - l0 - 1 {
+                for i in a..b {
+                    place(self, l0 + 1 + (i - a) as u64, times[i]);
+                }
+            } else {
+                self.uncertain.push((ms0.saturating_add(1), ms1.saturating_sub(1), l0 + 1, l1 - 1));
+            }
+        }
+        // After the last anchor.
+        if hi > last_live {
+            let a = times.partition_point(|&t| t <= last_ms);
+            if (times.len() - a) as u64 == hi - last_live {
+                for i in a..times.len() {
+                    place(self, last_live + 1 + (i - a) as u64, times[i]);
+                }
+            } else {
+                self.uncertain.push((last_ms.saturating_add(1), u64::MAX, last_live + 1, hi));
+            }
+        }
+    }
+}
+
 /// [`replay_pass_tuned`] with the capture log in hand (a pass of an open project, saved or not),
 /// the folder its recordings are in and the stored marker map it was tracked against.
 pub(crate) fn replay_log(
@@ -676,77 +863,22 @@ pub(crate) fn replay_log(
     // Optional per-session recorded live masks from `pass-<id>/live_mask.bin`. The events are
     // read in the order they were recorded: a mask is found by its number (two masks may answer
     // the same device frame), a gate names the mask it used and what the tracker saw.
-    //
-    // All lookups are by device time (`timestamp_ms`), never by a counted frame number: the live
-    // driver numbers only the frames its decode thread took from the newest-frame slot (frames
-    // replaced while the scanner was being set up never got a number), while the replay counts
-    // every decoded packet. The two counts differ by a constant on a real scanner's recording.
-    // tracking.csv holds both numbers of every processed frame (`frame` and `device_ms`), and a
-    // mask event carries its own device time, so the map between them is built from there.
-    /// Live frame number ↔ device time of one session, from its tracking rows and mask events.
-    struct LiveFrameMap {
-        /// Live frame number → device time (from tracking rows and mask events).
-        by_live: std::collections::HashMap<u64, u64>,
-        /// Device time → live frame number (from tracking rows; mask events only give one way).
-        by_device: std::collections::HashMap<u64, u64>,
-    }
-    impl LiveFrameMap {
-        fn of(log: &crate::capture::CaptureLog, segment: usize) -> Self {
-            let mut m = LiveFrameMap { by_live: Default::default(), by_device: Default::default() };
-            for r in log.rows.iter().filter(|r| r.segment as usize == segment) {
-                m.by_live.insert(r.frame, r.device_ms);
-                m.by_device.insert(r.device_ms, r.frame);
-            }
-            for ev in &log.live_masks {
-                if let scancraft_io::live_mask::LiveMaskEvent::Mask { segment: seg, device_index, timestamp_ms, .. } = ev {
-                    if *seg as usize == segment {
-                        m.by_live.entry(*device_index).or_insert(*timestamp_ms);
-                    }
-                }
-            }
-            m
-        }
-
-        /// The device time of a live frame number; a number without a row or mask event is
-        /// mapped by the constant offset of the frames around it (frames the live scan never
-        /// processed keep the numbering of their neighbours).
-        fn device_of(&self, live: u64) -> Option<u64> {
-            if let Some(&ms) = self.by_live.get(&live) {
-                return Some(ms);
-            }
-            // Interpolate from the nearest known frames: the offset is constant over a session.
-            let before = self.by_live.iter().filter(|&(f, _)| *f < live).max_by_key(|&(f, _)| *f);
-            let after = self.by_live.iter().filter(|&(f, _)| *f > live).min_by_key(|&(f, _)| *f);
-            match (before, after) {
-                (Some((&f0, &ms0)), Some((&f1, &ms1))) if f1 > f0 => {
-                    Some(ms0 + (live - f0) * (ms1 - ms0) / (f1 - f0))
-                }
-                (Some((&f0, &ms0)), Some((&f1, &ms1))) => Some(ms0 + (live - f0) * (ms1 - ms0) / (f1 - f0).max(1)),
-                (Some((&f0, &ms0)), None) => Some(ms0 + (live - f0)),
-                (None, Some((&f1, &ms1))) => Some(ms1.saturating_sub(f1 - live)),
-                (None, None) => None,
-            }
-        }
-
-        /// The live frame number of a device time (for the pose and depth history, which the
-        /// live worker keys by its own frame number).
-        fn live_of(&self, device_ms: u64) -> Option<u64> {
-            self.by_device.get(&device_ms).copied()
-        }
-
-        /// Whether the map can place every gate and mask of the session.
-        fn complete(&self) -> bool {
-            !self.by_live.is_empty()
-        }
-    }
-
     struct ReplaySessionMasks {
         masks: std::collections::HashMap<u64, std::sync::Arc<scancraft_segment::Mask2D>>,
         /// `(device time, mask number)` of the masks in recording order.
         in_order: Vec<(u64, u64)>,
+        /// The live frame number each mask answers (its mask event's `device_index`).
+        mask_live: std::collections::HashMap<u64, u64>,
+        /// The device time each mask answers (its mask event's `timestamp_ms`): the key of the
+        /// device-time fallback history for a frame without a live number.
+        mask_ms: std::collections::HashMap<u64, u64>,
         /// Gates by device time.
         gates: std::collections::HashMap<u64, GateRecord>,
-        /// The basis of every gate in recording order (`(device time, basis)`), for a frame without one.
+        /// Every gate with the live frame number it names, in live order: what a frame in an
+        /// uncertain stretch could belong to.
+        gate_list: Vec<(u64, GateRecord)>,
+        /// The basis of every placed gate in device-time order (`(device time, basis)`), for a
+        /// frame without one.
         bases: Vec<(u64, scancraft_io::live_mask::TrackBasis)>,
     }
     impl ReplaySessionMasks {
@@ -787,35 +919,71 @@ pub(crate) fn replay_log(
     // Per session, whether a gate event decided anything but Hold: such a gate names a mask or a
     // track-only step whose frame the map must place.
     let mut non_hold_gate: std::collections::HashMap<usize, bool> = std::collections::HashMap::new();
+    // The gates of each session by the live frame number they name; their device times are
+    // placed below, once the map has counted the recorded frames.
+    let mut gates_by_session: std::collections::HashMap<usize, Vec<(u64, GateRecord)>> = std::collections::HashMap::new();
     for ev in &log.live_masks {
         use scancraft_io::live_mask::{decode_mask_rle, LiveMaskEvent};
         let entry = |seg: u32, map: &mut std::collections::HashMap<usize, ReplaySessionMasks>| {
-            let _ = map.entry(seg as usize).or_insert_with(|| ReplaySessionMasks { masks: Default::default(), in_order: Vec::new(), gates: Default::default(), bases: Vec::new() });
+            let _ = map.entry(seg as usize).or_insert_with(|| ReplaySessionMasks {
+                masks: Default::default(),
+                in_order: Vec::new(),
+                mask_live: Default::default(),
+                mask_ms: Default::default(),
+                gates: Default::default(),
+                gate_list: Vec::new(),
+                bases: Vec::new(),
+            });
         };
         match ev {
-            LiveMaskEvent::Mask { segment, seq, device_index: _, timestamp_ms, width, height, mask_rle, .. } => {
+            LiveMaskEvent::Mask { segment, seq, device_index, timestamp_ms, width, height, mask_rle, .. } => {
                 entry(*segment, &mut masks_by_session);
                 frame_maps.entry(*segment as usize).or_insert_with(|| LiveFrameMap::of(log, *segment as usize));
                 if let (Ok(data), Some(sm)) = (decode_mask_rle(mask_rle, (*width as usize) * (*height as usize)), masks_by_session.get_mut(&(*segment as usize))) {
                     sm.masks.insert(*seq, std::sync::Arc::new(scancraft_segment::Mask2D { width: *width, height: *height, data }));
-                    // A mask carries its own device time: keyed by it, not by the live frame number.
+                    // A mask carries its own device time and the live frame number it answers.
                     sm.in_order.push((*timestamp_ms, *seq));
+                    sm.mask_live.insert(*seq, *device_index);
+                    sm.mask_ms.insert(*seq, *timestamp_ms);
                 }
             }
             LiveMaskEvent::Gate { segment, frame_index, decision, mask_seq, erode_px, basis, .. } => {
                 entry(*segment, &mut masks_by_session);
                 *non_hold_gate.entry(*segment as usize).or_insert(false) |= *decision != scancraft_io::live_mask::GateDecision::Hold;
-                let map = frame_maps.entry(*segment as usize).or_insert_with(|| LiveFrameMap::of(log, *segment as usize));
-                // A gate names a live frame number: its device time comes from the map.
-                let Some(ms) = map.device_of(*frame_index) else {
-                    continue;
-                };
-                if let Some(sm) = masks_by_session.get_mut(&(*segment as usize)) {
-                    sm.gates.insert(ms, GateRecord { decision: *decision, mask_seq: *mask_seq, erode_px: *erode_px, basis: *basis });
-                    sm.bases.push((ms, *basis));
-                }
+                gates_by_session.entry(*segment as usize).or_default().push((
+                    *frame_index,
+                    GateRecord { decision: *decision, mask_seq: *mask_seq, erode_px: *erode_px, basis: *basis },
+                ));
             }
             LiveMaskEvent::Prompt { .. } => {}
+        }
+    }
+    // Place the gates. A gate whose live number is no anchor is placed by counting the recorded
+    // frames between the anchors; the recording's frame times are read once per session that
+    // needs them, without decoding the pictures. Where the counts do not agree the stretch stays
+    // uncertain and its gates are never guessed onto a frame.
+    for (seg, gates) in gates_by_session.iter_mut() {
+        gates.sort_by_key(|&(live, _)| live);
+        let gate_live: Vec<u64> = gates.iter().map(|&(live, _)| live).collect();
+        let map = frame_maps.entry(*seg).or_insert_with(|| LiveFrameMap::of(log, *seg));
+        // An all-frames replay (Track Again) also feeds the frames the live worker skipped — no
+        // row, no gate — and the fill-in below moves a neighbour's mask onto them by their live
+        // number. Without counting they have none (every gate can be an anchor), so count for
+        // every masked session of an all-frames replay, not only when a gate is unplaced
+        // (review 2026-12-28, HIGH finding).
+        let fill_in = which == ReplayFrames::All && tuning.object.is_none() && masks_by_session.contains_key(seg) && map.complete();
+        if fill_in || gate_live.iter().any(|live| map.device_of(*live).is_none()) {
+            map.count(recorded_frame_times_of(record, &spans, *seg).as_deref(), &gate_live);
+        }
+        if let Some(sm) = masks_by_session.get_mut(seg) {
+            for &(live, g) in gates.iter() {
+                sm.gate_list.push((live, g));
+                if let Some(ms) = map.device_of(live) {
+                    sm.gates.insert(ms, g);
+                    sm.bases.push((ms, g.basis));
+                }
+            }
+            sm.bases.sort_by_key(|&(ms, _)| ms);
         }
     }
     // A session with gates but no way to place them (no tracking rows, no mask event) runs
@@ -965,6 +1133,10 @@ pub(crate) fn replay_log(
         let mut resumes = s.map(|s| resumes(&s.events, &logged, &arrived)).unwrap_or_default();
         let t0 = std::time::Instant::now();
         let mut history = crate::worker::PoseHistory::new();
+        // The same poses keyed by device time: the fallback for the frames an all-frames replay
+        // fills in without a live number (the live worker skipped them), whose mask warp the
+        // live-keyed history cannot predict (review 2026-12-28, HIGH finding).
+        let mut history_ms = crate::worker::PoseHistory::new();
         let mut depth_history: std::collections::VecDeque<(u64, scancraft_core::DepthMap)> = std::collections::VecDeque::with_capacity(24);
         let mut eroded_cache: Option<(u64, u8, std::sync::Arc<scancraft_segment::Mask2D>)> = None;
         let mut last_cut_replaces: Option<bool> = None;
@@ -976,6 +1148,21 @@ pub(crate) fn replay_log(
         let mut seen = 0u64;
         let simulator = format == scancraft_driver::mock::MOCK_STREAM_FORMAT;
         let mut stopped = false;
+        // Takes a frame's result into the pose history, keyed as the live worker keys it: by the
+        // live frame number when the session has masks (the replay must predict the same warps as
+        // the live run did), by the device time otherwise (the history is never read then). A
+        // frame without a live number adds nothing to the live-keyed history rather than a wrong
+        // key, but always to the device-time one, which the fill-in below falls back to.
+        let observe = |history: &mut crate::worker::PoseHistory, history_ms: &mut crate::worker::PoseHistory, ms: u64, status: Option<&scancraft_slam::TrackingStatus>| {
+            if has_live_mask {
+                history_ms.observe(ms, status);
+                if let Some(live) = frame_map.live_of(ms) {
+                    history.observe(live, status);
+                }
+            } else {
+                history.observe(ms, status);
+            }
+        };
 
         let mut each = |mut frame: SensorFrame| -> bool {
             use scancraft_io::live_mask::GateDecision;
@@ -1013,11 +1200,14 @@ pub(crate) fn replay_log(
                 }
             }
             if has_live_mask {
-                if let Some(d) = frame.depth.as_ref() {
+                // As live: the depth history is keyed by the live frame number, so a mask finds
+                // the depth of the frame it was made on. A frame without a live number (in an
+                // uncertain stretch) adds nothing rather than a wrong key.
+                if let (Some(d), Some(live)) = (frame.depth.as_ref(), frame_map.live_of(frame.timestamp_ms)) {
                     if depth_history.len() == 24 {
                         depth_history.pop_front();
                     }
-                    depth_history.push_back((frame.timestamp_ms, d.clone()));
+                    depth_history.push_back((live, d.clone()));
                 }
             }
             let recorded_gate = session_masks.and_then(|sm| sm.gates.get(&frame.timestamp_ms).copied());
@@ -1067,23 +1257,49 @@ pub(crate) fn replay_log(
             } else if let Some(sm) = session_masks {
                 let gate = match recorded_gate {
                     Some(g) => g,
-                    None => if let Some(g) = tuning.fill_gates.then(|| sm.between_unfused(frame.timestamp_ms)).flatten() { g } else {
-                        // ReplayFrames::All on a frame skipped as newer live: the latest prior mask,
-                        // on the basis the live pass was on at that point (the latest gate at or
-                        // before the frame; before the first gate, the first one's) and eroded by
-                        // the mask's age as the live pass did. All by device time.
-                        match sm.in_order.iter().rfind(|&&(dev, _)| dev <= frame.timestamp_ms) {
-                            Some(&(dev, seq)) => {
-                                let basis = sm.basis_at(frame.timestamp_ms);
-                                // The mask's age in frames: the live numbers of the two device times.
-                                let age = frame_map.live_of(frame.timestamp_ms).zip(frame_map.live_of(dev)).map_or(0, |(a, b)| a.saturating_sub(b));
-                                // Whether the live pass could warp this mask is only known from the
-                                // pose history, below: the unwarped radius is the larger, safe one.
-                                let warped = history.predict_rel(dev, frame.timestamp_ms).is_some();
-                                let erode_px = crate::live_ai::age_erode_radius(age, warped, sm.masks.get(&seq).map_or(640, |m| m.width)).min(u8::MAX as usize) as u8;
-                                GateRecord { decision: GateDecision::Masked, mask_seq: seq, erode_px, basis }
+                    None => {
+                        // A frame in a stretch whose recorded frames could not be counted onto live
+                        // numbers may belong to any gate of that stretch: it is fused only when every
+                        // one of them allows it, and held otherwise. With no gate in the stretch the
+                        // live run never looked at these frames: they are filled in as before.
+                        if let Some((live_lo, live_hi)) = frame_map.uncertain_lives_at(frame.timestamp_ms) {
+                            let lo = sm.gate_list.partition_point(|&(l, _)| l < live_lo);
+                            let hi = sm.gate_list.partition_point(|&(l, _)| l <= live_hi);
+                            if sm.gate_list[lo..hi].iter().any(|(_, g)| g.decision != GateDecision::Masked) {
+                                *skipped.entry(HELD_BY_MASK).or_default() += 1;
+                                return true;
                             }
-                            None => GateRecord { decision: GateDecision::Hold, mask_seq: scancraft_io::live_mask::NO_MASK_SEQ, erode_px: 0, basis: sm.basis_at(frame.timestamp_ms) },
+                        }
+                        if let Some(g) = tuning.fill_gates.then(|| sm.between_unfused(frame.timestamp_ms)).flatten() { g } else {
+                            // ReplayFrames::All on a frame skipped as newer live: the latest prior mask,
+                            // on the basis the live pass was on at that point (the latest gate at or
+                            // before the frame; before the first gate, the first one's) and eroded by
+                            // the mask's age as the live pass did.
+                            match sm.in_order.iter().rfind(|&&(dev, _)| dev <= frame.timestamp_ms) {
+                                Some(&(dev, seq)) => {
+                                    let basis = sm.basis_at(frame.timestamp_ms);
+                                    // The mask's age in frames: the live numbers of the two frames.
+                                    // A frame without a live number (an all-frames replay fills in
+                                    // frames the live worker skipped) takes the count of the
+                                    // recorded frames between the two instead — exact while no
+                                    // record was dropped.
+                                    let age = frame_map
+                                        .live_of(frame.timestamp_ms)
+                                        .zip(frame_map.live_of(dev))
+                                        .map_or_else(|| frame_map.recorded_between(dev, frame.timestamp_ms).unwrap_or(0), |(a, b)| a.saturating_sub(b));
+                                    // Whether the live pass could warp this mask is only known from the
+                                    // pose history, below: the unwarped radius is the larger, safe one.
+                                    // The history is keyed by live frame number, as the live worker keys it;
+                                    // a frame without one falls back to the device-time history.
+                                    let warped = match (frame_map.live_of(frame.timestamp_ms), sm.mask_live.get(&seq).copied()) {
+                                        (Some(f), Some(m)) => history.predict_rel(m, f).is_some(),
+                                        _ => history_ms.predict_rel(dev, frame.timestamp_ms).is_some(),
+                                    };
+                                    let erode_px = crate::live_ai::age_erode_radius(age, warped, sm.masks.get(&seq).map_or(640, |m| m.width)).min(u8::MAX as usize) as u8;
+                                    GateRecord { decision: GateDecision::Masked, mask_seq: seq, erode_px, basis }
+                                }
+                                None => GateRecord { decision: GateDecision::Hold, mask_seq: scancraft_io::live_mask::NO_MASK_SEQ, erode_px: 0, basis: sm.basis_at(frame.timestamp_ms) },
+                            }
                         }
                     }
                 };
@@ -1096,7 +1312,10 @@ pub(crate) fn replay_log(
                     *skipped.entry(HELD_BY_MASK).or_default() += 1;
                     return true;
                 };
-                let mask_dev = sm.in_order.iter().rfind(|&&(_, seq)| seq == gate.mask_seq).map_or(frame.timestamp_ms, |&(dev, _)| dev);
+                // The mask's own live frame number: the pose and depth histories are keyed by live
+                // numbers, as the live worker keys them, so the warp is the one the live run made.
+                let mask_live = sm.mask_live.get(&gate.mask_seq).copied();
+                let frame_live = frame_map.live_of(frame.timestamp_ms);
                 let erode_px = gate.erode_px;
                 let eff_mask = if erode_px > 0 {
                     if eroded_cache.as_ref().is_some_and(|&(seq, e, _)| seq == gate.mask_seq && e == erode_px) {
@@ -1109,8 +1328,23 @@ pub(crate) fn replay_log(
                 } else {
                     raw_mask.clone()
                 };
-                let rel = (mask_dev != frame.timestamp_ms).then(|| history.predict_rel(mask_dev, frame.timestamp_ms)).flatten();
-                let md = depth_history.iter().rfind(|&&(idx, _)| idx == mask_dev).map(|(_, d)| d);
+                // A frame without a live number (an all-frames replay fills in frames the live
+                // worker skipped) gets the mask moved by device time from the fallback history,
+                // as before the live-number keying: laid unmoved, the old mask would cut
+                // whatever it happened to cover on the new picture (review 2026-12-28, HIGH
+                // finding). A frame with a live number keeps the live-keyed prediction exactly,
+                // so an exact replay still moves as the live run did.
+                let rel = match (mask_live, frame_live) {
+                    (Some(m), Some(f)) if m != f => history.predict_rel(m, f),
+                    (Some(_), Some(_)) => None,
+                    _ => sm
+                        .mask_ms
+                        .get(&gate.mask_seq)
+                        .copied()
+                        .filter(|&mm| mm != frame.timestamp_ms)
+                        .and_then(|mm| history_ms.predict_rel(mm, frame.timestamp_ms)),
+                };
+                let md = mask_live.and_then(|m| depth_history.iter().rfind(|&&(idx, _)| idx == m).map(|(_, d)| d));
                 let (Some(d), Some(cam)) = (frame.depth.as_ref(), frame.color.as_ref().and_then(|c| c.camera.as_deref())) else {
                     *skipped.entry("no colour picture for the object mask").or_default() += 1;
                     return true;
@@ -1157,7 +1391,7 @@ pub(crate) fn replay_log(
             if is_track_only {
                 *skipped.entry("followed without fusing (object mask)").or_default() += 1;
                 let status = pipeline.track_only(&frame, &mut tracker);
-                history.observe(frame.timestamp_ms, status.as_ref());
+                observe(&mut history, &mut history_ms, frame.timestamp_ms, status.as_ref());
                 if tuning.colour_diag.is_some() {
                     let pose = status.as_ref().map_or(tracker.current_pose, |s| s.current_pose);
                     diag_rows.push(colour_diag_row(
@@ -1190,10 +1424,11 @@ pub(crate) fn replay_log(
                     None => pipeline.process(&frame, &mut tracker),
                 },
             };
-            history.observe(frame.timestamp_ms, status.as_ref());
+            observe(&mut history, &mut history_ms, frame.timestamp_ms, status.as_ref());
             if config.turntable_mode == scancraft_driver::TurntableMode::Auto && !was_volume && pipeline.selects_volume() {
                 eprintln!("Auto selected Turntable at device time {} ms", frame.timestamp_ms);
                 history = crate::worker::PoseHistory::new();
+                history_ms = crate::worker::PoseHistory::new();
                 depth_history.clear();
                 pictures.truncate(pictures_before);
                 auto_switched.push((seg as u32, frame.timestamp_ms));
@@ -2555,5 +2790,309 @@ mod expectation_tests {
             assert!(result.fused > 20, "{orbit_step_rad}: {} fused", result.fused);
             assert_eq!(result.problems, Vec::<String>::new(), "{orbit_step_rad}");
         }
+    }
+}
+
+#[cfg(test)]
+mod live_frame_map_tests {
+    //! The reviewer's proof of 2026-12-28 (finding 1), turned round: these assertions FAIL on
+    //! the old code, which placed a gate by adding its live frame number to milliseconds or by
+    //! interpolating between uneven distances, and pass now that gates are placed by counting
+    //! the recorded frames between the anchors.
+
+    use super::*;
+    use scancraft_driver::mock::{encode_main_record, encode_rgb_record, MockDevice, MockMotion, MOCK_CALIBRATION_FILE, MOCK_STREAM_FORMAT};
+    use scancraft_driver::{LightSource, TrackingMode, TurntableMode};
+    use scancraft_io::capture::{CaptureSegment, TrackRow};
+    use scancraft_io::live_mask::{encode_mask_rle, GateDecision, LiveMaskEvent, TrackBasis, NO_MASK_SEQ};
+
+    /// One recorded session on disk with its capture log: `stamps` are the recorded frames'
+    /// device times in order, `rows` the live numbers with a tracking row, `gates` every live
+    /// frame's decision (with the mask it used), `masks` the mask events as (seq, live, ms).
+    fn session(name: &str, stamps: &[u64], rows: &[(u64, u64)], gates: &[(u64, GateDecision, u64, u64)], masks: &[(u64, u64, u64)]) -> (std::path::PathBuf, crate::capture::CaptureLog) {
+        let config = ScanConfig {
+            light: LightSource::FullFieldHd,
+            tracking: TrackingMode::Feature,
+            turntable_mode: TurntableMode::HandheldFreeform,
+            color_texture: true,
+            ..ScanConfig::default()
+        };
+        let motion = MockMotion::default();
+        let dir = std::env::temp_dir().join(format!("scancraft-lfm-{}-{}", name, std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (mut raw, mut rgb) = (Vec::new(), Vec::new());
+        let mut mask_px = (0, 0);
+        for (i, &ts) in stamps.iter().enumerate() {
+            let mut f = MockDevice::scan_frame(&config, &motion, i as u64 + 1);
+            f.frame_index = i as u64 + 1;
+            f.timestamp_ms = ts;
+            if let Some(c) = f.color.as_mut() {
+                c.timestamp_ms = ts;
+                mask_px = (c.image.width, c.image.height);
+                rgb.extend(encode_rgb_record(c));
+            }
+            raw.extend(encode_main_record(&f));
+        }
+        assert!(mask_px.0 > 0, "the simulator sends colour frames");
+        std::fs::write(dir.join("raw.bin"), &raw).unwrap();
+        std::fs::write(dir.join("rgb.bin"), &rgb).unwrap();
+        let mut log = crate::capture::CaptureLog::default();
+        log.calibration = vec![(MOCK_CALIBRATION_FILE.into(), serde_json::to_vec(&MockDevice::calibration()).unwrap())];
+        log.record.raw_main = Some("raw.bin".into());
+        log.record.raw_rgb = Some("rgb.bin".into());
+        log.record.scan_config = serde_json::to_value(&config).unwrap();
+        log.record.settings = serde_json::json!({ "min_mm": 150.0, "max_mm": 450.0 });
+        log.record.captures.push(CaptureSegment {
+            recorded: Some(true),
+            rgb_recorded: Some(true),
+            scan_config: log.record.scan_config.clone(),
+            stream: serde_json::json!({ "format": MOCK_STREAM_FORMAT }),
+            ..Default::default()
+        });
+        log.rows = rows
+            .iter()
+            .map(|&(live, ms)| TrackRow {
+                segment: 0,
+                frame: live,
+                device_ms: ms,
+                host_ms: ms,
+                state: "tracking".into(),
+                ..Default::default()
+            })
+            .collect();
+        let (mw, mh) = mask_px;
+        let full = encode_mask_rle(&vec![255u8; (mw * mh) as usize]);
+        for &(seq, live, ms) in masks {
+            log.live_masks.push(LiveMaskEvent::Mask {
+                segment: 0,
+                seq,
+                device_index: live,
+                timestamp_ms: ms,
+                tracking: true,
+                iou: 0.95,
+                width: mw,
+                height: mh,
+                mask_rle: full.clone(),
+            });
+        }
+        for &(live, decision, mask_seq, mask_dev) in gates {
+            log.live_masks.push(LiveMaskEvent::Gate {
+                segment: 0,
+                frame_index: live,
+                decision,
+                mask_device_index: mask_dev,
+                mask_seq,
+                erode_px: 0,
+                basis: TrackBasis::Object,
+            });
+        }
+        (dir, log)
+    }
+
+    fn skipped(r: &PassReplay, why: &str) -> usize {
+        r.skipped.get(why).copied().unwrap_or(0)
+    }
+
+    #[test]
+    fn held_and_track_only_gates_are_placed_by_counting_not_by_interpolating() {
+        // Part A: frames 1..=15 tracked (rows), 16..=25 held before Stop (no rows), even 66 ms.
+        // Track Again must fuse the 15 tracked frames and hold the 10 held ones.
+        let stamps_a: Vec<u64> = (1..=25u64).map(|i| i * 66).collect();
+        let rows_a: Vec<(u64, u64)> = (1..=15u64).map(|l| (l, l * 66)).collect();
+        let gates_a: Vec<(u64, GateDecision, u64, u64)> = (1..=25u64)
+            .map(|i| {
+                if i <= 15 {
+                    (i, GateDecision::Masked, 0, 15)
+                } else {
+                    (i, GateDecision::Hold, NO_MASK_SEQ, 0)
+                }
+            })
+            .collect();
+        let (dir_a, log_a) = session("a", &stamps_a, &rows_a, &gates_a, &[(0, 15, 15 * 66)]);
+        let tuning = ReplayTuning { fill_gates: true, ..Default::default() };
+        let run_a = replay_log(&log_a, &dir_a, 1, None, ReplayFrames::All, &tuning).unwrap();
+        assert_eq!(run_a.rows.len(), 15, "only the tracked frames are fused: {:?}", run_a.skipped);
+        assert_eq!(skipped(&run_a, HELD_BY_MASK), 10, "the ten held frames are held: {:?}", run_a.skipped);
+        let _ = std::fs::remove_dir_all(&dir_a);
+
+        // Part B: mid-pass TrackOnly (frame 6) and Hold (frame 11) on the POP 4's +56/+255 ms
+        // pairs. Exact replay follows the track-only step and skips the held frame; Track Again
+        // fuses the 18 masked frames, follows one and holds one.
+        let mut ts = 1000u64;
+        let mut stamps_b = Vec::new();
+        for i in 1..=20u64 {
+            if i > 1 {
+                ts += if i % 2 == 0 { 56 } else { 255 };
+            }
+            stamps_b.push(ts);
+        }
+        let rows_b: Vec<(u64, u64)> = (1..=20u64).filter(|&i| i != 6 && i != 11).map(|l| (l, stamps_b[(l - 1) as usize])).collect();
+        let gates_b: Vec<(u64, GateDecision, u64, u64)> = (1..=20u64)
+            .map(|i| match i {
+                6 => (i, GateDecision::TrackOnly, 0, 1),
+                11 => (i, GateDecision::Hold, NO_MASK_SEQ, 0),
+                _ => (i, GateDecision::Masked, 0, 1),
+            })
+            .collect();
+        let (dir_b, log_b) = session("b", &stamps_b, &rows_b, &gates_b, &[(0, 1, stamps_b[0])]);
+        let logged = replay_log(&log_b, &dir_b, 1, None, ReplayFrames::Logged, &ReplayTuning::default()).unwrap();
+        assert_eq!(skipped(&logged, "followed without fusing (object mask)"), 1, "the track-only step is replayed: {:?}", logged.skipped);
+        assert_eq!(skipped(&logged, "not used live"), 1, "the held frame is not used live: {:?}", logged.skipped);
+        assert_eq!(logged.rows.len(), 18, "{:?}", logged.skipped);
+        let all = replay_log(&log_b, &dir_b, 1, None, ReplayFrames::All, &tuning).unwrap();
+        assert_eq!(all.rows.len(), 18, "the held and track-only frames are not fused: {:?}", all.skipped);
+        assert_eq!(skipped(&all, HELD_BY_MASK), 1, "{:?}", all.skipped);
+        assert_eq!(skipped(&all, "followed without fusing (object mask)"), 1, "{:?}", all.skipped);
+        let _ = std::fs::remove_dir_all(&dir_b);
+    }
+
+    /// Hybrid HD (point 1d of the brief): each frame waits for its own answer, so a frame is
+    /// fused only with its own recorded mask — there is no fill-in from a neighbour's mask.
+    /// Checked against the same cases as above: a mid-pass loss and a trailing loss on uneven
+    /// stamps, exact replay and Track Again.
+    #[test]
+    fn hybrid_hd_fuses_only_frames_with_their_own_mask() {
+        // 20 frames on the POP 4's +56/+255 ms pairs; frames 1-5 and 7-15 masked (14, each with
+        // its own mask and a tracking row), frame 6 and frames 16-20 held (6, the object lost).
+        let mut ts = 1000u64;
+        let mut stamps = Vec::new();
+        for i in 1..=20u64 {
+            if i > 1 {
+                ts += if i % 2 == 0 { 56 } else { 255 };
+            }
+            stamps.push(ts);
+        }
+        let masked: Vec<u64> = (1..=20u64).filter(|&i| i != 6 && i < 16).collect();
+        let gates: Vec<(u64, GateDecision, u64, u64)> = (1..=20u64)
+            .map(|i| {
+                if masked.contains(&i) {
+                    (i, GateDecision::Masked, i, i)
+                } else {
+                    (i, GateDecision::Hold, NO_MASK_SEQ, 0)
+                }
+            })
+            .collect();
+        let masks: Vec<(u64, u64, u64)> = masked.iter().map(|&i| (i, i, stamps[(i - 1) as usize])).collect();
+        let rows: Vec<(u64, u64)> = masked.iter().map(|&l| (l, stamps[(l - 1) as usize])).collect();
+        let (dir, mut log) = session("hybrid", &stamps, &rows, &gates, &masks);
+        log.record.captures[0].settings = serde_json::json!({ crate::mask_wait::MASK_WAITS: true });
+        let tuning = ReplayTuning { fill_gates: true, ..Default::default() };
+        let logged = replay_log(&log, &dir, 1, None, ReplayFrames::Logged, &ReplayTuning::default()).unwrap();
+        // 14 masked frames (1-5 and 7-15) come back; the mid-pass held frame is not used live,
+        // and the trailing held frames lie after the last logged row, where the exact replay stops.
+        assert_eq!(logged.rows.len(), 14, "{:?}", logged.skipped);
+        assert_eq!(skipped(&logged, "not used live"), 1, "{:?}", logged.skipped);
+        let all = replay_log(&log, &dir, 1, None, ReplayFrames::All, &tuning).unwrap();
+        assert_eq!(all.rows.len(), 14, "only frames with their own mask are fused: {:?}", all.skipped);
+        assert_eq!(skipped(&all, HELD_BY_MASK), 6, "frame 6 and frames 16-20 are held: {:?}", all.skipped);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Point 1c of the brief: a frame the live scan never looked at (a newer one was already in
+    /// the worker's slot) lying between two masked frames has a live number but no gate of its
+    /// own. Track Again still fills it in from a neighbour's mask, as it always did.
+    #[test]
+    fn a_frame_the_live_scan_never_looked_at_is_filled_in_as_before() {
+        // 12 frames on uneven stamps; live number 7 was never processed: no row, no gate.
+        let mut ts = 1000u64;
+        let mut stamps = Vec::new();
+        for i in 1..=12u64 {
+            if i > 1 {
+                ts += if i % 2 == 0 { 56 } else { 255 };
+            }
+            stamps.push(ts);
+        }
+        let rows: Vec<(u64, u64)> = (1..=12u64).filter(|&l| l != 7).map(|l| (l, stamps[(l - 1) as usize])).collect();
+        let gates: Vec<(u64, GateDecision, u64, u64)> = (1..=12u64).filter(|&l| l != 7).map(|l| (l, GateDecision::Masked, 0, 1)).collect();
+        let (dir, log) = session("unlooked", &stamps, &rows, &gates, &[(0, 1, stamps[0])]);
+        let tuning = ReplayTuning { fill_gates: true, ..Default::default() };
+        let run = replay_log(&log, &dir, 1, None, ReplayFrames::All, &tuning).unwrap();
+        assert_eq!(run.rows.len(), 12, "the unlooked frame is filled in like the others: {:?}", run.skipped);
+        assert_eq!(skipped(&run, HELD_BY_MASK), 0, "{:?}", run.skipped);
+        assert!(run.rows.iter().any(|r| r.device_ms == stamps[6]), "the frame at live number 7 is fused");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Point 1b of the brief, the uncertain case: a slow disk dropped one frame's record, so
+    /// between two tracked frames the recorded frames no longer count onto the live numbers.
+    /// Nothing is guessed: a frame of that stretch may belong to any of its gates, and with a
+    /// held gate among them it is held, not fused with a stale mask.
+    #[test]
+    fn a_dropped_record_holds_the_whole_uncertain_stretch() {
+        // Lives 1..=6 and 9..=12 tracked (rows); lives 7 and 8 held (gates, no rows). The record
+        // of live 8 never reached the disk: the recording holds 11 frames. The old interpolation
+        // put the held gates at 1366 and 1733 ms, away from the recorded frame at 1056 ms, which
+        // then fell through to the fill-in and was fused with a stale mask.
+        let stamps_all: Vec<u64> = vec![700, 800, 900, 950, 980, 1000, 1056, 2000, 2100, 2156, 2411, 2467];
+        let stamps: Vec<u64> = stamps_all.iter().enumerate().filter(|(i, _)| *i != 7).map(|(_, &t)| t).collect();
+        let rows: Vec<(u64, u64)> = (1..=12u64).filter(|&l| !(7..=8).contains(&l)).map(|l| (l, stamps_all[(l - 1) as usize])).collect();
+        let gates: Vec<(u64, GateDecision, u64, u64)> = (1..=12u64)
+            .map(|l| {
+                if (7..=8).contains(&l) {
+                    (l, GateDecision::Hold, NO_MASK_SEQ, 0)
+                } else {
+                    (l, GateDecision::Masked, 0, 1)
+                }
+            })
+            .collect();
+        let (dir, log) = session("dropped", &stamps, &rows, &gates, &[(0, 1, stamps_all[0])]);
+        let tuning = ReplayTuning { fill_gates: true, ..Default::default() };
+        let run = replay_log(&log, &dir, 1, None, ReplayFrames::All, &tuning).unwrap();
+        assert!(!run.rows.iter().any(|r| r.device_ms == 1056), "the uncertain frame is not fused: {:?}", run.skipped);
+        assert_eq!(run.rows.len(), 10, "only the ten tracked frames with their own record are fused: {:?}", run.skipped);
+        assert_eq!(skipped(&run, HELD_BY_MASK), 1, "{:?}", run.skipped);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn counting_places_every_live_number_exactly_and_marks_disagreement_uncertain() {
+        // Anchors at lives 1, 2, 3 on uneven stamps; gates ask for lives 1..=5.
+        let mut log = crate::capture::CaptureLog::default();
+        log.rows = vec![
+            TrackRow { segment: 0, frame: 1, device_ms: 1000, ..Default::default() },
+            TrackRow { segment: 0, frame: 2, device_ms: 1056, ..Default::default() },
+            TrackRow { segment: 0, frame: 3, device_ms: 1311, ..Default::default() },
+        ];
+        let mut map = LiveFrameMap::of(&log, 0);
+        let gates = [1u64, 2, 3, 4, 5];
+        // The recording holds five frames: the counts agree, so lives 4 and 5 are exact.
+        map.count(Some(&[1000, 1056, 1311, 1367, 1622]), &gates);
+        assert_eq!(map.device_of(4), Some(1367));
+        assert_eq!(map.device_of(5), Some(1622));
+        assert_eq!(map.live_of(1367), Some(4));
+        assert!(map.uncertain.is_empty(), "{:?}", map.uncertain);
+        // One recorded frame dropped by a slow disk: the counts disagree, nothing is guessed.
+        let mut map = LiveFrameMap::of(&log, 0);
+        map.count(Some(&[1000, 1056, 1311, 1622]), &gates);
+        assert_eq!(map.device_of(4), None, "a gate in a uncertain stretch is never placed");
+        assert_eq!(map.device_of(5), None);
+        assert_eq!(map.uncertain_lives_at(1400), Some((4, 5)), "{:?}", map.uncertain);
+        assert_eq!(map.uncertain_lives_at(1056), None, "an anchor's own frame is not uncertain");
+        // Times that cannot be read at all: every stretch between anchors is uncertain.
+        let mut map = LiveFrameMap::of(&log, 0);
+        map.count(None, &gates);
+        assert_eq!(map.device_of(4), None);
+        assert_eq!(map.uncertain_lives_at(1400), Some((4, 5)));
+    }
+    /// What reading a recording's frame times costs (point 1b of the brief: once per session
+    /// that has gates no anchor places, headers only, no pictures decoded). Printed for the
+    /// report; the limit is generous — the point is that it is not a decode.
+    #[test]
+    fn reading_a_recordings_frame_times_is_cheap() {
+        let n = 200u64;
+        let stamps: Vec<u64> = (1..=n).map(|i| i * 66).collect();
+        let rows: Vec<(u64, u64)> = (1..=n).map(|l| (l, stamps[(l - 1) as usize])).collect();
+        let gates: Vec<(u64, GateDecision, u64, u64)> = (1..=n).map(|l| (l, GateDecision::Masked, 0, 1)).collect();
+        let (dir, log) = session("times", &stamps, &rows, &gates, &[(0, 1, stamps[0])]);
+        let mb = std::fs::metadata(dir.join("raw.bin")).unwrap().len() as f64 / 1e6;
+        let spans = session_spans(&log.record, &dir);
+        let t0 = std::time::Instant::now();
+        let times = recorded_frame_times_of(&log.record, &spans, 0).expect("the frame times");
+        let ms = t0.elapsed().as_secs_f64() * 1000.0;
+        println!("frame times of {n} frames ({mb:.1} MB of records): {ms:.1} ms for {} times", times.len());
+        assert_eq!(times, stamps);
+        assert!(ms < 5000.0, "headers only, not the pictures: {ms:.1} ms");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -172,6 +172,38 @@ pub fn decode_recording_paired<R: Read, C: Read>(
     Ok(index as usize)
 }
 
+/// The device time stamps of a recorded main stream, in recorded order, without decoding the
+/// pictures: the in-band header of every packet ([`crate::media::peek_header`] reads the JPEG
+/// trailer or the first bytes of a QuickLZ block only). A packet without a readable header is
+/// left out, so the list can be shorter than the frames a full decode gives (a damaged packet,
+/// a warm-up frame the mode refuses); where that matters the replay treats the count as
+/// uncertain rather than guessing.
+pub fn recorded_frame_times<R: Read>(main: R) -> Result<Vec<u64>, String> {
+    let mut main = RecordReader::new(main).map_err(|e| format!("reading the recording: {e}"))?;
+    let mut parser = PacketParser::default();
+    let mut qlz = crate::quicklz::QuickLzDecompressor::new();
+    let mut out = Vec::new();
+    let mut buf = vec![0u8; CHUNK];
+    let mut ended = false;
+    loop {
+        let Some(packet) = parser.next_packet() else {
+            if ended {
+                break;
+            }
+            match main.read(&mut buf) {
+                Ok(0) => ended = true,
+                Ok(n) => parser.push(&buf[..n]),
+                Err(e) => return Err(format!("reading the recording: {e}")),
+            }
+            continue;
+        };
+        if let Some(h) = crate::media::peek_header(&packet, &mut qlz) {
+            out.push(h.counter as u64);
+        }
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -215,6 +247,44 @@ mod tests {
         assert_eq!(logged, [Some(1005), None, Some(1105), Some(1305)]);
         // A colour frame the recording does not hold (dropped while recording) is no colour.
         assert_eq!(stamp(track().take(1000, ColorPick::Frame(1007))), None);
+    }
+
+    /// One JPEG picture with the in-band header behind it, as the scanner sends a depth packet.
+    fn depth_stream(counters: &[u32]) -> Vec<u8> {
+        let img = image::GrayImage::from_fn(16, 8, |x, y| image::Luma([(x * 7 + y * 3) as u8]));
+        let mut jpeg = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 90).encode_image(&img).unwrap();
+        let mut out = Vec::new();
+        for c in counters {
+            let mut payload = jpeg.clone();
+            let mut header = vec![0u8; 102];
+            header[..4].copy_from_slice(b"abcd");
+            header[20..24].copy_from_slice(&c.to_le_bytes());
+            payload.extend_from_slice(&header);
+            out.extend_from_slice(&crate::media::PACKET_MAGIC);
+            out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            out.extend_from_slice(&payload);
+        }
+        out
+    }
+
+    #[test]
+    fn recorded_frame_times_reads_the_headers_without_decoding() {
+        let mut all = depth_stream(&[1000, 1056, 1311]);
+        // A packet without a readable header (no end marker, no trailer) is left out.
+        let payload = [0xff, 0xd8, 0xff, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        all.extend_from_slice(&crate::media::PACKET_MAGIC);
+        all.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        all.extend_from_slice(&payload);
+        all.extend(depth_stream(&[1367]));
+        assert_eq!(recorded_frame_times(&all[..]).unwrap(), [1000, 1056, 1311, 1367]);
+        // A chunked (compressed) recording reads the same.
+        let mut ctx = None;
+        let enc = scancraft_driver::recording::container::encode(all.clone(), true, &mut ctx);
+        let mut packed = scancraft_driver::recording::container::MAGIC.to_vec();
+        packed.extend(enc.header());
+        packed.extend(enc.payload);
+        assert_eq!(recorded_frame_times(&packed[..]).unwrap(), [1000, 1056, 1311, 1367]);
     }
 
     #[test]

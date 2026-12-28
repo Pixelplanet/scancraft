@@ -968,6 +968,9 @@ pub struct LiveAiRunner {
     /// The prompts of that lock, until the runner has a mask of its own to place them with
     /// ([`Self::resolve_inherited_lock`]), and the frames waited so far.
     inherited_lock: Option<(Vec<LockPrompt>, u32)>,
+    /// A lock taken over from the preview or the last pass waits for its first answer: frames
+    /// before that answer wait for the AI instead of being dropped as "choose an object".
+    wait_inherited: bool,
 }
 
 impl LiveAiRunner {
@@ -1052,13 +1055,16 @@ impl LiveAiRunner {
                 after_job = true;
             }
         });
-        Self {
+    // A lock taken over from the live preview or the last pass: until its first answer arrives
+    // the state is "waiting for the AI", not "choose an object".
+    let holds_lock = state.holds_lock();
+    Self {
             state,
             slot,
             replies,
             epoch: 0,
             latest: None,
-            pending_prompt: false,
+            pending_prompt: holds_lock,
             first_index: None,
             index_offset: 0,
             min_iou: PostprocessConfig::default().min_iou,
@@ -1078,6 +1084,7 @@ impl LiveAiRunner {
             basis_auto: false,
             lock_inherited: false,
             inherited_lock: None,
+            wait_inherited: holds_lock,
         }
     }
 
@@ -1336,6 +1343,7 @@ impl LiveAiRunner {
             self.latest = None;
             self.answers.clear();
             self.pending_prompt = false;
+            self.wait_inherited = false;
             self.eroded_cache = None;
             // A picture waiting for the AI belongs to the old lock: it is worthless now.
             self.drop_waiting();
@@ -1386,6 +1394,7 @@ impl LiveAiRunner {
         if wants_prompt || reset {
             // A lock of this stream's own replaces the inherited one.
             self.inherited_lock = None;
+            self.wait_inherited = false;
         }
         if wants_prompt {
             // A new lock: the old object's masks are no longer valid for the frames to come.
@@ -1807,8 +1816,10 @@ impl LiveAiRunner {
             return if next.good { ObjectOn::Mask(Arc::clone(&next.mask), next.iou, 0) } else { ObjectOn::Hold(LivePhase::Lost) };
         }
         let Some(before) = after.checked_sub(1).map(|i| &self.answers[i]) else {
-            // Before the object was chosen.
-            return ObjectOn::Hold(LivePhase::NeedsClick);
+            // Before the first answer of this run. With a lock taken over from the preview or
+            // the last pass the object was chosen long ago: the frame waits for the AI (and is
+            // dropped as lagging when the wait grows too long), not as "choose an object".
+            return if self.wait_inherited { ObjectOn::Wait } else { ObjectOn::Hold(LivePhase::NeedsClick) };
         };
         if is_lagging(next.device_index, next.timestamp_ms, before.device_index, before.timestamp_ms) {
             return ObjectOn::Hold(LivePhase::Lagging);

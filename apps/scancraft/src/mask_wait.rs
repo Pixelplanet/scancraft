@@ -152,4 +152,109 @@ mod tests {
         assert!(drains.iter().any(|&d| d > 1), "no arrival took more than one frame out: {drains:?}");
         assert!(out.iter().all(|o| o.1.is_ok()) && gates.iter().all(|g| g.1 == GateDecision::Masked), "{out:?} {gates:?}");
     }
+
+    /// The reviewer's proof of 2026-12-28 (finding 3), turned round: a lock taken over from the
+    /// preview used to show "choose an object" and drop the capture's first frames as NeedsClick
+    /// while its first answer was still on its way. These assertions fail on that code. All
+    /// answers are delayed by whole frames (lockstep), never by real time.
+    #[test]
+    fn a_lock_taken_over_from_the_preview_waits_for_its_first_answer() {
+        use crate::live_ai::fake::FakeBackend;
+        let scene = SimScene::new("inherited-lock", Default::default(), MockMotion { period_ms: 47, ..Default::default() }, 12);
+        let backend = FakeBackend::new([0.3, 0.3, 0.7, 0.7]);
+        let state = Arc::new(LiveAiState::with_backend(backend.clone()));
+        state.set_lockstep(true);
+        state.set_enabled(true);
+        // The preview: one click locks the object (lockstep takes the answer at once).
+        {
+            let mut preview = LiveAiRunner::new(Arc::clone(&state));
+            state.act(LiveAction::Include { nx: 0.5, ny: 0.5 });
+            let f = &scene.frames[0];
+            preview.step(f.frame_index, f.timestamp_ms, f.color.as_ref().map(|c| &c.image));
+            assert!(preview.latest().is_some(), "the preview locked the object");
+        }
+        assert!(state.holds_lock(), "the lock persists into the capture");
+        // The capture: the AI answers two frames late.
+        state.set_sim_lag_frames(2);
+        let mut ai = LiveAiRunner::new(Arc::clone(&state));
+        let mut line = MaskWait::default();
+        let step = |ai: &mut LiveAiRunner, line: &mut MaskWait, frame: &SensorFrame| {
+            ai.step(frame.frame_index, frame.timestamp_ms, frame.color.as_ref().map(|c| &c.image));
+            ai.publish_preview(frame.frame_index, frame.timestamp_ms);
+            line.push(Waiting { frame: frame.clone(), prepared: None, host_ms: None });
+            line.next(ai)
+        };
+        // Frame 2 arrives: its answer is still on its way.
+        let popped = step(&mut ai, &mut line, &scene.frames[1]);
+        assert_eq!(state.hud().phase, LivePhase::Locking, "the card waits for the AI, it does not ask for a box");
+        assert!(matches!(ai.object_on(scene.frames[1].frame_index), ObjectOn::Wait), "the frame waits, it is not dropped as NeedsClick");
+        assert!(popped.is_none(), "no picture is dropped while the first answer is on its way");
+        // Frame 3: the AI is still busy with frame 2 (the simulated lag), so it waits again.
+        assert!(step(&mut ai, &mut line, &scene.frames[2]).is_none());
+        assert_eq!(state.hud().phase, LivePhase::Locking);
+        // Frame 4: the answer for frame 2 arrives and is good: the waited frame gets its mask.
+        let popped = step(&mut ai, &mut line, &scene.frames[3]);
+        let Some((w, object)) = popped else { panic!("the waited frame is used once its answer arrived") };
+        assert_eq!(w.frame.frame_index, scene.frames[1].frame_index, "the oldest waiting frame goes first");
+        assert!(object.is_ok(), "the taken-over lock found the object: {object:?}");
+        // A reset during such a wait works: the card asks for an object again.
+        state.reset();
+        let f = &scene.frames[4];
+        ai.step(f.frame_index, f.timestamp_ms, f.color.as_ref().map(|c| &c.image));
+        ai.publish_preview(f.frame_index, f.timestamp_ms);
+        assert_eq!(state.hud().phase, LivePhase::NeedsClick, "after a reset the card asks for an object again");
+        assert!(matches!(ai.object_on(f.frame_index), ObjectOn::Hold(LivePhase::NeedsClick)));
+        // A new box during the wait works: it is sent and its answer is waited for.
+        state.act(LiveAction::Box { nx0: 0.2, ny0: 0.2, nx1: 0.8, ny1: 0.8 });
+        let f = &scene.frames[5];
+        ai.step(f.frame_index, f.timestamp_ms, f.color.as_ref().map(|c| &c.image));
+        ai.publish_preview(f.frame_index, f.timestamp_ms);
+        assert_eq!(state.hud().phase, LivePhase::Locking, "a new box is waited for, not refused");
+        assert!(matches!(ai.object_on(f.frame_index), ObjectOn::Wait));
+    }
+
+    /// A taken-over lock whose first answer does not find the object says so, as today, instead
+    /// of waiting for ever.
+    #[test]
+    fn a_taken_over_lock_that_finds_nothing_says_so() {
+        use crate::live_ai::fake::{FakeBackend, Verdict};
+        let scene = SimScene::new("inherited-lost", Default::default(), MockMotion { period_ms: 47, ..Default::default() }, 12);
+        let backend = FakeBackend::new([0.3, 0.3, 0.7, 0.7]);
+        let state = Arc::new(LiveAiState::with_backend(backend.clone()));
+        state.set_lockstep(true);
+        state.set_enabled(true);
+        {
+            let mut preview = LiveAiRunner::new(Arc::clone(&state));
+            state.act(LiveAction::Include { nx: 0.5, ny: 0.5 });
+            let f = &scene.frames[0];
+            preview.step(f.frame_index, f.timestamp_ms, f.color.as_ref().map(|c| &c.image));
+            assert!(preview.latest().is_some());
+        }
+        assert!(state.holds_lock());
+        // The first answer of the capture does not find the object.
+        backend.script.lock().unwrap().verdicts = vec![(1, Verdict::Lost)];
+        state.set_sim_lag_frames(2);
+        let mut ai = LiveAiRunner::new(Arc::clone(&state));
+        let mut line = MaskWait::default();
+        // Frames 2 and 3 arrive while the first answer is on its way: they wait, they are not
+        // dropped as "choose an object".
+        for frame in &scene.frames[1..=2] {
+            ai.step(frame.frame_index, frame.timestamp_ms, frame.color.as_ref().map(|c| &c.image));
+            ai.publish_preview(frame.frame_index, frame.timestamp_ms);
+            line.push(Waiting { frame: frame.clone(), prepared: None, host_ms: None });
+            assert!(line.next(&mut ai).is_none(), "the frame waits for the first answer");
+        }
+        // Frame 4 takes the (lost) answer for frame 2: the state says so and the waiting frame is
+        // dropped as lost, not held as "choose an object" and not waited for ever.
+        let f = &scene.frames[3];
+        ai.step(f.frame_index, f.timestamp_ms, f.color.as_ref().map(|c| &c.image));
+        ai.publish_preview(f.frame_index, f.timestamp_ms);
+        line.push(Waiting { frame: f.clone(), prepared: None, host_ms: None });
+        assert_eq!(state.hud().phase, LivePhase::Lost, "the card says the object is lost");
+        let popped = line.next(&mut ai);
+        let Some((w, object)) = popped else { panic!("a lost answer ends the wait") };
+        assert_eq!(w.frame.frame_index, scene.frames[1].frame_index);
+        assert!(matches!(object, Err(LivePhase::Lost)), "the frame is dropped as lost: {object:?}");
+    }
+
 }
