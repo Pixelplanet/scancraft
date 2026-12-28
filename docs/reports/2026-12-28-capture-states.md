@@ -6,7 +6,7 @@ each with a test seen failing on the old code first. Scope: `worker.rs`, `model.
 Pause/Resume entry of `ui_shell.rs`.
 
 - [x] A1 (F1): a worker of another tab ends the running capture — capture token
-- [ ] A2 (F2): Continue Pass starts while the old worker still finishes the pass — STILL_FINISHING
+- [x] A2 (F2): Continue Pass starts while the old worker still finishes the pass — STILL_FINISHING
 - [ ] A3 (F3): the window freezes on Resume while frames are rebuilt — resume_asked
 - [ ] A4 (F8 + one line for F11): the app is free before all restored passes have arrived — ResyncedAll
 - [ ] A5 (F10): a late preview start turns the preview state on again — preview token
@@ -34,7 +34,23 @@ dies by itself still ends its capture, marker map captures included, and sends t
 
 ## A2 (F2): Continue Pass while the old worker still finishes
 
-Test: <to be filled in>
+Fix: `continue_refusal` returns `STILL_FINISHING` ("The last capture is still being finished: try
+again in a moment") right after the `result_first` check when `unfinished(id)`; `repaint_after`
+returns `STREAM_WATCHDOG` while `pending_final` is not empty, so the window keeps drawing and
+Continue re-enables itself without input; `step_gate_holds` lets the script steps `continue` and
+`strip` wait while `pending_final` is not empty. New Pass after Stop, saving through
+`ScanWorkers::wait` and the "Wait for the capture to stop" text while Stopping are unchanged;
+`repaint_after` is still `None` in a really idle app.
+
+Tests: `a_continue_is_refused_while_the_pass_is_still_being_finished` — after a finished capture
+`scan_workers.begin(id)` makes `continue_refusal(id)` return STILL_FINISHING and `continue_scan`
+leave the capture Idle; after `scan_workers.end(id)` the refusal is `None`. On the old code the
+refusal was `None` and Continue started. `a_pending_final_keeps_the_window_drawing` — an entry in
+`pending_final` makes `repaint_after()` return Some; on the old code it was `None`. Three tests
+that continued right after Idle now call `settle_capture` first:
+`stream_starts_show_what_the_scanner_is_being_prepared_for`,
+`continue_pass_merges_the_capture_map_into_the_pass_marker_list` and
+`a_continue_pressed_while_the_capture_is_stopping_is_refused_with_a_clear_reason`; all pass.
 
 ## A3 (F3): window freeze on Resume while frames are rebuilt
 

@@ -2367,6 +2367,10 @@ impl ScanCraftApp {
         if let Some(why) = self.result_first() {
             return Some(why.into());
         }
+        // The worker may still add its last frames; its history step and drop counts are not settled.
+        if self.unfinished(id) {
+            return Some(history_ops::STILL_FINISHING.into());
+        }
         // Hybrid HD follows the object or the whole view for a whole pass (`worker.rs`).
         if self.live_ai.frames_wait(&pass.meta.scan_config) {
             let object = pass.meta.model_basis() == Some(scancraft_io::live_mask::TrackBasis::Object);
@@ -3744,7 +3748,7 @@ impl ScanCraftApp {
             || self.stream_start.is_some() || self.preview_starting || self.connecting || self.discovering || self.busy.is_some() || self.view_follow.easing() {
             return Some(ANIMATION_FRAME);
         }
-        if self.capture != Capture::Idle || self.previewing || self.stops.running() {
+        if self.capture != Capture::Idle || self.previewing || self.stops.running() || !self.pending_final.is_empty() {
             return Some(STREAM_WATCHDOG);
         }
         None
@@ -15179,6 +15183,7 @@ pub(crate) mod tests {
         app.stop_scan();
         pump(&mut app, "the stop", &|a| a.capture == Capture::Idle);
         let id = app.passes[0].id;
+        settle_capture(&mut app, id);
         app.continue_scan(id);
         let name = app.pass_name(id);
         assert_eq!(app.stream_start.as_ref().map(|s| s.line()), Some(format!("Continuing {name} · {STEP_WAITING}…")));
@@ -16059,6 +16064,7 @@ pub(crate) mod tests {
         app.stop_scan();
         wait(&mut app, &|a| a.capture == Capture::Idle, "the first capture to stop");
         let id = app.passes[0].id;
+        settle_capture(&mut app, id);
         // The pass's map as saved (or from the first capture of this session).
         let saved = [[0.0, 0.0, 0.0], [20.0, 0.0, 0.0], [0.0, 20.0, 0.0]];
         app.passes[0].markers = saved.iter().map(|c| PassMarker::tracked(*c, false)).collect();
@@ -21505,7 +21511,8 @@ pub(crate) mod tests {
         assert!(app.status.contains("Wait for the capture to stop"), "{}", app.status);
         pump(&mut app, Duration::from_secs(60), "the stop", &|a| a.capture == Capture::Idle);
         assert_eq!(app.passes.len(), 1, "a refused Continue made no pass");
-        // Once stopped, Continue works and adds a second session to the same pass.
+        // Once stopped and finished, Continue works and adds a second session to the same pass.
+        settle_capture(&mut app, id);
         let before = logged(&app, id);
         app.continue_scan(id);
         pump(&mut app, Duration::from_secs(60), "the continued capture", &|a| a.capture == Capture::Running && a.active_pass == Some(id));
@@ -21558,6 +21565,33 @@ pub(crate) mod tests {
         assert_eq!(app.capture, Capture::Running, "the other tab's worker ended this capture: {}", app.status);
         app.stop_scan();
         pump(&mut app, Duration::from_secs(60), "the second stop", &|a| a.capture == Capture::Idle);
+    }
+
+    /// F2 (2026-12-28): after Stop the state is Idle as soon as the scanner has stopped, but the
+    /// worker can still add its last frames. Continue was accepted then; now it is refused while
+    /// the pass is unfinished, and possible again as soon as the worker has ended.
+    #[test]
+    fn a_continue_is_refused_while_the_pass_is_still_being_finished() {
+        let mut app = app();
+        simulator(&mut app, scancraft_driver::mock::MockMotion { period_ms: 60, ..Default::default() });
+        let id = capture_pass(&mut app, ScanConfig { color_texture: false, ..ScanConfig::default() }, 5);
+        // A worker still finishing the pass, as a stop leaves one.
+        app.scan_workers.begin(id);
+        assert_eq!(app.continue_refusal(id).as_deref(), Some(history_ops::STILL_FINISHING));
+        app.continue_scan(id);
+        assert_eq!(app.capture, Capture::Idle, "a refused Continue started a capture: {}", app.status);
+        app.scan_workers.end(id);
+        assert_eq!(app.continue_refusal(id), None, "the pass is finished: {}", app.status);
+    }
+
+    /// F2 (2026-12-28): while a stopped pass is still being finished the window must keep
+    /// drawing, or nothing would re-enable Continue when the worker ends (no input comes).
+    #[test]
+    fn a_pending_final_keeps_the_window_drawing() {
+        let mut app = app();
+        assert_eq!(app.repaint_after(), None, "a really idle app draws nothing");
+        app.pending_final.insert(1, Default::default());
+        assert!(app.repaint_after().is_some(), "nothing redraws the window while a pass is still being finished");
     }
 
     /// Starts a capture and waits for it to run; returns the pass it fills.
