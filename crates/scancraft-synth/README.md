@@ -243,7 +243,7 @@ app is a binary crate with a GPU interface, so the pipeline is copied on library
 4. an alignment check: the app's Auto Align (`align_robust`) of every further pass against pass
    1, compared with the true pose (`--no-align` skips it);
 5. (own_* scenes: with `app_settings` instead of the numbers here) Merge (pitch 0.5 mm, outliers 12 / 3.0), Reconstruct (listed markers on the surface, prepare,
-   cell 0.7, detail 3, smoother 4 / 0.7, marker fairing), Make Solid (cell 0.4, markers removed).
+   cell 0.7, detail 3, smoother 4 / 0.7, marker fairing; override with `--cell MM` and `--detail X`), Make Solid (cell 0.4, markers removed).
 
 Each scene runs in a child process (its own peak memory). `--jobs N` runs N scenes at once
 (`--jobs auto` chooses from the CPUs and the free memory); results, lines, `results.json` and
@@ -304,6 +304,40 @@ cut-out sticker, a plate with laser strays); `known_failure_*` tests (ignored) a
 where the pipeline falls short now; `synth_catalogue` (ignored) runs the whole catalogue from
 `SCANCRAFT_SYNTH_DATA` and fails when a scene fails more features or passes fewer probes than on
 2026-11-28, or Make Solid is not watertight.
+
+## Surfels against the TSDF (`synth_tsdf`)
+
+`synth_tsdf` compares the fusion the app uses today with the volume of `scancraft-tsdf`, on single
+depth frames instead of finished passes:
+
+- **Frames** (`src/depth_frames.rs`): rays cast from 40 to 170 viewpoints, then depth noise, pose
+  error, drift, badly placed frames, mixed pixels at edges and a background, each set by the case.
+- **Arms** (`src/tsdf_compare.rs`): the app's tracker with marker poses plus Reconstruct (at the app's
+  defaults, High Detail, a finer cell, and without the marker fusion rules), and the TSDF meshed
+  directly or through Reconstruct. Every arm gets the same frames; the TSDF fuses exactly those the
+  tracker stored. Surfel arms are scored with the better of the two confidences a cloud can carry.
+- **Score** (`src/outer.rs`): only where at least three frames saw the true surface, in pixels the edge
+  filter keeps (`in_view` in the results counts the surface without that filter). Distance of the
+  outermost mesh surface, coverage, open edges, false surface outside and inside, doubled layers.
+- **Rule** (`src/tsdf_verdict.rs`): paired differences per seed. Every bound must hold against two
+  surfel arms, the one with the best coverage (per level, chosen apart for dense and few-frame cases)
+  and the app's default. "Better" also needs a gain on the thin parts at level N, against both. A bound
+  or gain its standard error leaves open asks for more seeds, up to 24. `verdict.json` says `Incomplete`
+  while cases of the plan are missing, and the report shows the outcome with each surfel arm alone: if
+  they differ, the answer hangs on that choice.
+
+```bash
+# Seeds 1-8 are for calibration, a gate starts at 201. Finished runs are skipped. The code must be
+# committed, and one folder takes results of one state of the code only (--any-code for trials).
+cargo run --release -p scancraft-synth --example synth_tsdf -- --out <dir> --cases 2,3,12 --seeds 1
+cargo run --release -p scancraft-synth --example synth_tsdf -- --out <dir> --gate
+```
+
+The simulated tracker refuses a frame only if it contradicts the model by more than 8 mm, as in the
+app, so most of the frames placed 1.5 and 4.7 mm off (cases 7 and 8) reach every arm, but not all of them:
+in case 8 with seed 1 it refused one of the six and three good ones. With a far background (case 24) it
+refused 18 to 19 good frames of 120. The TSDF gets the stored frames either way; `tsdf_all_frames` shows
+what the refused ones would have changed, and the report has the counts.
 
 ## Plane Cut check (`synth_plane_cut`)
 

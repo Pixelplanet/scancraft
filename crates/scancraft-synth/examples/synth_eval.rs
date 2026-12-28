@@ -3,13 +3,14 @@
 //! Reconstruct, Make Solid) and measures both meshes against the truth.
 //!
 //! ```text
-//! cargo run --release -p scancraft-synth --example synth_eval -- <data dir> <out dir> [filter[,filter...]] [--no-align] [--no-solid] [--whole-scene] [--truth-isolation] [--drop-strays] [--fault-free] [--clean-input] [--detail X] [--jobs N|auto]
+//! cargo run --release -p scancraft-synth --example synth_eval -- <data dir> <out dir> [filter[,filter...]] [--no-align] [--no-solid] [--whole-scene] [--truth-isolation] [--drop-strays] [--fault-free] [--clean-input] [--detail X] [--cell MM] [--jobs N|auto]
 //! ```
 //!
 //! Not the app (to measure the meshers alone): `--truth-isolation` drops the table and clutter by
 //! the generator's labels, `--drop-strays` also the laser strays, `--fault-free` scans the scene
 //! again in memory without its pass faults (depth bias, offset, pose error), `--clean-input` is
-//! all three; `--detail X` sets Reconstruct's support radius in point spacings (app: 3).
+//! all three; `--detail X` sets Reconstruct's support radius in point spacings (app: 3),
+//! `--cell MM` its cell size (app: 0.7).
 //!
 //! `--jobs N` runs N scenes at once (each still in its own child process); `--jobs auto` (see
 //! [`auto_jobs`]) sizes N from the CPUs and the free memory. Results, printed lines, `results.json`
@@ -91,11 +92,11 @@ fn main() {
         one(Path::new(dir), Path::new(out), &options);
         return;
     }
-    // `--detail` and `--jobs` take a value.
-    const VALUE_FLAGS: [&str; 2] = ["--detail", "--jobs"];
+    // These take a value.
+    const VALUE_FLAGS: [&str; 3] = ["--detail", "--cell", "--jobs"];
     let positional: Vec<&String> = args.iter().enumerate().filter(|(i, a)| !a.starts_with("--") && (*i == 0 || !VALUE_FLAGS.contains(&args[*i - 1].as_str()))).map(|(_, a)| a).collect();
     let (Some(data), Some(out)) = (positional.first(), positional.get(1)) else {
-        eprintln!("usage: synth_eval <data dir> <out dir> [filter[,filter...]] [--no-align] [--no-solid] [--whole-scene] [--truth-isolation] [--drop-strays] [--fault-free] [--clean-input] [--detail X] [--jobs N|auto]");
+        eprintln!("usage: synth_eval <data dir> <out dir> [filter[,filter...]] [--no-align] [--no-solid] [--whole-scene] [--truth-isolation] [--drop-strays] [--fault-free] [--clean-input] [--detail X] [--cell MM] [--jobs N|auto]");
         std::process::exit(2);
     };
     let jobs = job_count(&args);

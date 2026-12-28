@@ -22,6 +22,7 @@ members = [
     "crates/scancraft-hybrid",
     "crates/scancraft-segment",
     "crates/scancraft-synth",
+    "crates/scancraft-tsdf",
     "apps/scancraft"
 ]
 
@@ -54,6 +55,7 @@ scancraft-laser = { path = "crates/scancraft-laser" }
 scancraft-stereo = { path = "crates/scancraft-stereo" }
 scancraft-hybrid = { path = "crates/scancraft-hybrid" }
 scancraft-segment = { path = "crates/scancraft-segment" }
+scancraft-tsdf = { path = "crates/scancraft-tsdf" }
 
 # Common foundational dependencies
 glam = { version = "0.29", features = ["serde"] }
@@ -109,6 +111,8 @@ opt-level = 3
 opt-level = 3
 # Synthetic test scenes: ray casting millions of rays, also in its unit tests.
 [profile.dev.package.scancraft-synth]
+opt-level = 3
+[profile.dev.package.scancraft-tsdf]
 opt-level = 3
 [profile.dev.package.scancraft-markers]
 [profile.dev.package.scancraft-hybrid]

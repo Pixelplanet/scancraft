@@ -7264,8 +7264,23 @@ dependencies = [
  "scancraft-fusion",
  "scancraft-io",
  "scancraft-mesh",
+ "scancraft-slam",
+ "scancraft-tsdf",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "scancraft-tsdf"
+version = "0.4.0"
+dependencies = [
+ "bytemuck",
+ "glam 0.29.3",
+ "rayon",
+ "scancraft-core",
+ "scancraft-mesh",
+ "serde",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

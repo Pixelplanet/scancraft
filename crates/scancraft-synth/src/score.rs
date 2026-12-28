@@ -165,6 +165,11 @@ impl MeshIndex {
         out.sort_by(f64::total_cmp);
         out
     }
+
+    /// The triangles' corners, in the mesh's order.
+    pub fn triangles(&self) -> &[[DVec3; 3]] {
+        &self.tris
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
