@@ -3676,8 +3676,11 @@ impl ScanCraftApp {
                 ctx.request_repaint();
             }
             // The window stopped taking updates (a stop drops its end): hand over what still
-            // waits in the worker's channel, so the pass keeps its last pictures.
+            // waits in the worker's channel, so the pass keeps its last pictures. Close first:
+            // everything sent before the close is still drained, and a send that loses the race
+            // fails with the update returned to the worker, which hands it over itself.
             if let Some(late) = &late {
+                raw.close();
                 while let Ok(update) = raw.try_recv() {
                     late.put(crate::model::LateUpdate::of(update));
                 }
