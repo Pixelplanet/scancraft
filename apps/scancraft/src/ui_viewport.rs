@@ -784,6 +784,12 @@ fn select_handles(app: &mut ScanCraftApp, ui: &egui::Ui, response: &egui::Respon
     if primary_down && response.dragged() {
         return true;
     }
+    // A double-click keeps its meaning through `camera_input` (fit the view): egui reports the
+    // second click of a double-click as clicked() too, so it must not dab again or swallow the
+    // double-click (review finding 7). The first click dabbed once, as any click does.
+    if response.double_clicked() {
+        return false;
+    }
     if response.clicked() {
         if let Some(p) = response.interact_pointer_pos() {
             app.select_click([p.x, p.y], shift);
