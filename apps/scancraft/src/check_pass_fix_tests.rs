@@ -1543,8 +1543,9 @@ fn round2_answer_keeps_no_copy_of_frames() {
         .output()
         .expect("the child measurement run");
     let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
     println!("child output:\n{stdout}");
-    assert!(out.status.success(), "the child measurement ran");
+    assert!(out.status.success(), "the child measurement ran:\n{stdout}\n{stderr}");
     let line = stdout
         .lines()
         .find(|l| l.starts_with("MEMRES "))
@@ -1570,7 +1571,7 @@ fn round2_answer_keeps_no_copy_of_frames() {
     );
 }
 
-/// The measurement itself, run in the child process (see the test above): ~700 stored frames,
+/// The measurement itself, run in the child process (see the test above): ~270 stored frames,
 /// the check run on a copy of them, the counters read around it.
 fn memory_measurement_child() {
     use std::sync::atomic::Ordering as AtomicOrdering;
@@ -1578,8 +1579,12 @@ fn memory_measurement_child() {
     let mut app = recording_app_motion(&dir, motion());
     let config = plain(TrackingMode::Feature, TurntableMode::HandheldFreeform, false);
     let id = capture_pass(&mut app, config, 70);
-    // ~700 frames: continue the pass until it has that many stored frames.
-    while pass(&app, id).keyframes.len() < 700 {
+    // ~270 frames: continue the pass until it has that many stored frames. The child holds every
+    // frame's points, a tracker built from them and the run's peak, several times one copy; at
+    // 700 frames that was over 3 GiB, which does not fit next to a full suite on an 8 GiB
+    // machine (under load the child thrashed and its capture pumps timed out). The assertions
+    // below are relative to one copy, and one copy stays well above the 100 MiB floor.
+    while pass(&app, id).keyframes.len() < 200 {
         continue_pass(&mut app, id, 100);
     }
     let data = keyframe_data(&app, id);

@@ -18407,14 +18407,14 @@ pub(crate) mod tests {
     }
 
     /// Lets the simulator send its next frame whenever the app has worked through the ones before, so
-    /// a capture holds the same frames however busy the computer is.
+    /// a capture holds the same frames however busy the computer is. The pace is a pure function of
+    /// the rows written: one frame more than are done, never more. An earlier version raised the pace
+    /// while no row came for 3 s; under load that sent frames the worker then dropped for newer ones,
+    /// so a busy capture held other frames than a quiet one.
     pub(super) struct MockPace {
         pace: Arc<std::sync::atomic::AtomicU64>,
         /// Rows of all passes' logs before the capture.
         before: usize,
-        /// Frames on their way, more than one where a row is written only once later frames are in; and
-        /// when a row came last.
-        lead: std::cell::Cell<(usize, usize, Instant)>,
     }
 
     impl MockPace {
@@ -18426,20 +18426,13 @@ pub(crate) mod tests {
         pub(super) fn start(app: &ScanCraftApp) -> Option<Self> {
             let pace = app.mock_pace.clone()?;
             pace.store(1, Ordering::SeqCst);
-            Some(MockPace { pace, before: Self::all_rows(app), lead: std::cell::Cell::new((1, 0, Instant::now())) })
+            Some(MockPace { pace, before: Self::all_rows(app) })
         }
 
         /// `left`: how many rows the capture still needs.
         pub(super) fn go_on(&self, app: &ScanCraftApp, left: usize) {
             let done = Self::all_rows(app) - self.before;
-            let (mut lead, mut last, mut since) = self.lead.get();
-            if done > last {
-                (last, since) = (done, Instant::now());
-            } else if since.elapsed() > Duration::from_secs(3) {
-                (lead, since) = (lead + 1, Instant::now());
-            }
-            self.lead.set((lead, last, since));
-            self.pace.store((done + left.min(1) + lead - 1) as u64, Ordering::SeqCst);
+            self.pace.store((done + left.min(1)) as u64, Ordering::SeqCst);
         }
     }
 

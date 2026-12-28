@@ -65,23 +65,52 @@ The 5 failures of attempt 1 (OOM-thrash run, messages lost when the run was kill
 `check_pass_fix_tests::pictures_on_a_track_again_pass_move_with_their_frames`,
 `only_object_tests::the_same_object_as_the_last_pass_needs_that_pass`.
 
-## 2. Causes (fill in)
+## 2. Causes
 
-Code analysis so far (confirmed by reading, reproduction on this sandbox pending):
+Two causes found, both in the test harness, neither in the app:
 
-- The simulator is deterministic (device time = frame index x period). The app's scan worker
-  drops older waiting frames for a newer one when it cannot keep up (correct for a live
-  scanner). The test harness paces the simulator (`MockPace`), but its lead ratchets up by one
-  every 3 s without a new log row and never comes down; a busy computer then lets the simulator
-  run two or more frames ahead and the worker drops frames, so captures differ from quiet runs.
-  The ratchet needs a >3 s gap between rows to fire, which is why plain CPU load on this sandbox
-  (frames stretch ~2x, still under 3 s) does not reproduce the Windows flakes, while memory
-  thrash (attempt 1) does.
-- Fixed waiting limits in the capture helpers (60/120/180 s pumps, 300 s job wait) bind on a
-  slow machine.
-- Wall-clock limits inside the app (live-mask lag 800 ms) hold frames back on a starved worker.
+1. **The simulator pace ratchet (`MockPace`, apps/scancraft/src/app.rs).** The simulator is
+   deterministic (device time = frame index x period). The app's scan worker drops older waiting
+   frames for a newer one when it cannot keep up (correct for a live scanner). The test harness
+   paces the simulator, but its lead ratcheted up by one every 3 s without a new log row and
+   never came down; a busy computer then let the simulator run two or more frames ahead and the
+   worker dropped frames, so a busy capture held other frames than a quiet one (stored-frame and
+   colour-picture count mismatches, the reported messages). The ratchet needs a >3 s gap between
+   rows to fire, which is why plain CPU load on this sandbox (frames stretch ~2x, still under
+   3 s) does not reproduce the Windows flakes, while memory thrash (attempt 1) does.
+   Test-fault: the harness, not the app, made captures load-dependent.
+2. **The memory-measurement child's footprint (`round2_answer_keeps_no_copy_of_frames`).** The
+   test spawns a child process that holds every stored frame's points, a tracker built from them
+   and the check run's peak — over 3 GiB at ~760 frames (one copy of the points alone is
+   582 MiB). Next to a full-suite process holding 3-5 GiB on this 8 GiB machine without swap,
+   the child thrashed and its capture pumps timed out (busy-1: the child died in its capture
+   phase, before printing its frame count; no OOM kill in `dmesg`), and in busy-2 the suite
+   process itself was OOM-killed at 7.4 GiB (exit 137). Measured standalone under the same busy
+   loops the child passes (245.8 s, peak growth 1.44 copies against the 1.6 limit, retained 0),
+   so the app's memory behaviour is correct; the test's footprint is what does not fit.
+   Test-fault: the measurement demands more memory than the machine has when run inside a suite.
 
-## 3. Fixes (fill in)
+Not found as causes (checked, no evidence): the fixed pump/job limits (60/120/180 s pumps,
+300 s job waits) never bound in any run here; the app's wall-clock limits (live-mask lag
+800 ms) did not fire; no shared files between tests (`temp_dir` includes the process id and
+the test name); no cross-process scanner lock for the simulator.
+
+## 3. Fixes
+
+1. `MockPace` (apps/scancraft/src/app.rs, test module): the 3 s ratchet is removed. The pace is
+   now a pure function of the log rows — one frame more than are done, never more
+   (`done + left.min(1)`). Proven against the worker's feed code: sent <= rows+1 <= received+1,
+   so the channel never holds two frames at a drain (no drops in the sequential path); the frame
+   pool's in-flight count stays <= 1 while its window is >= 2 by construction and its limit
+   >= 2 when set, so the pool path cannot drop either; rows <= processed <= sent <= target, so a
+   capture can neither lose nor overshoot frames. Quiet behaviour is unchanged (the old quiet
+   lead was already 1); only the load-dependent part is gone.
+2. `round2_answer_keeps_no_copy_of_frames` (apps/scancraft/src/check_pass_fix_tests.rs): the
+   child now continues to ~270 stored frames instead of ~760. Every assertion is unchanged
+   (one copy > 100 MiB, peak < 1.6 copies, retained < 0.5 copies, pass found good) — they are
+   relative to one copy, and one copy stays ~206 MiB, above the test's own floor. The parent
+   also prints the child's stderr in its failure message (it printed only stdout before, which
+   hid the child's own panic).
 
 ## 4. Proof (fill in)
 
