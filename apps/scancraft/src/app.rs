@@ -21772,6 +21772,53 @@ pub(crate) mod tests {
         }
     }
 
+    /// A simulator whose preview start waits at a gate the test holds: the start's event cannot
+    /// arrive before the test opens the gate, so it is guaranteed to be queued, not yet handled,
+    /// when the preview is stopped (a held lock for this race, as `scan_workers.begin/end` are
+    /// for the worker races).
+    struct GatedPreviewStart {
+        inner: scancraft_driver::MockDevice,
+        gate: Arc<tokio::sync::Mutex<()>>,
+    }
+
+    #[async_trait::async_trait]
+    impl scancraft_driver::ScannerDevice for GatedPreviewStart {
+        fn info(&self) -> &scancraft_driver::DeviceInfo {
+            self.inner.info()
+        }
+        fn capabilities(&self) -> &scancraft_driver::ScannerCapabilities {
+            self.inner.capabilities()
+        }
+        async fn start_preview(&mut self) -> Result<tokio::sync::mpsc::Receiver<scancraft_core::PreviewFrame>, scancraft_driver::DriverError> {
+            let _held = self.gate.lock().await;
+            self.inner.start_preview().await
+        }
+        async fn stop_preview(&mut self) -> Result<(), scancraft_driver::DriverError> {
+            self.inner.stop_preview().await
+        }
+        async fn start_scan(&mut self, c: &ScanConfig) -> Result<scancraft_driver::ScanFrames, scancraft_driver::DriverError> {
+            self.inner.start_scan(c).await
+        }
+        async fn pause_scan(&mut self) -> Result<(), scancraft_driver::DriverError> {
+            self.inner.pause_scan().await
+        }
+        async fn resume_scan(&mut self) -> Result<(), scancraft_driver::DriverError> {
+            self.inner.resume_scan().await
+        }
+        async fn stop_scan(&mut self) -> Result<(), scancraft_driver::DriverError> {
+            self.inner.stop_scan().await
+        }
+        fn imu_stream(&mut self) -> Option<tokio::sync::broadcast::Receiver<scancraft_core::ImuSample>> {
+            self.inner.imu_stream()
+        }
+        async fn set_parameter(&mut self, p: scancraft_driver::DeviceParam) -> Result<(), scancraft_driver::DriverError> {
+            self.inner.set_parameter(p).await
+        }
+        async fn disconnect(&mut self) -> Result<(), scancraft_driver::DriverError> {
+            self.inner.disconnect().await
+        }
+    }
+
     /// F10 (2026-12-28): a PreviewStarted that was already queued when the user stopped the
     /// preview turned the preview on again for a stream being stopped, and a moment later the app
     /// reported "Live preview ended". The event carries its start's token now; a late one is
@@ -21780,12 +21827,22 @@ pub(crate) mod tests {
     fn a_late_preview_started_event_does_not_turn_the_preview_on_again() {
         let mut app = app();
         app.no_auto_preview = true;
-        simulator(&mut app, scancraft_driver::mock::MockMotion { period_ms: 20, ..Default::default() });
-        // The connect starts a preview of its own. pump() leaves as soon as the connection is
-        // there, so its PreviewStarted is still on its way or queued, not handled.
+        // The gate is held across the connect: the automatic preview's start cannot send its
+        // event until the test opens it.
+        let gate = Arc::new(tokio::sync::Mutex::new(()));
+        let held = gate.blocking_lock();
+        app.connect_device(
+            Box::new(GatedPreviewStart {
+                inner: scancraft_driver::MockDevice::new(DeviceTransport::Virtual { name: "simulated_scanner_0".into() })
+                    .with_motion(scancraft_driver::mock::MockMotion { period_ms: 20, ..Default::default() }),
+                gate: Arc::clone(&gate),
+            }),
+            "mock",
+        );
         pump(&mut app, Duration::from_secs(60), "the scanner", &|a| a.connection.is_some());
         assert!(app.preview_starting, "the connect started no preview: {}", app.status);
-        // The start's event queues up without anyone polling it.
+        // Open the gate; the start's event queues up without anyone polling it.
+        drop(held);
         let t0 = Instant::now();
         while app.dev_rx.is_empty() && t0.elapsed() < Duration::from_secs(60) {
             std::thread::sleep(Duration::from_millis(1));
