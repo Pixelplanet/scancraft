@@ -479,3 +479,23 @@ Open, both low, by reading only:
   version 3 does. A square box that is lost in that time can come back 90 degrees off.
 - A part that shows a shaped side and then a long round one without print keeps "its shape holds": pictures placed by shape
   alone add nothing to that history. Only the check on each picture's own surface stops it.
+
+### The five turntable recordings of 2026-12-15
+
+They were replayed because their capture records name a turntable region. In the replay no platter is found either (the log
+shows the joint fit at work), so **the case above is checked on the simulator only**. The table was turning in all five, which
+the colour pictures show, but the depth range of that build cut the object away and the white light was off: most of the
+depth is the still background. A placed picture counts as wrong below when its pose has turned less than 10 degrees after the
+table must have turned 20 (a cautious rate read off the pictures: 3 degrees per second for the boxes, 1.5 for the jar).
+
+| 3 075 pictures | placed | wrong at least |
+| --- | --- | --- |
+| before (options off) | 3 075 | 2 242 |
+| version 3 | 2 607 | 1 322 |
+| version 4 | 1 909 | 1 045 |
+
+Version 4 loses more pictures here than version 3 (a1, a2, b1), and that is no fault: hardly any pose is right in any
+version. The jar of a4 is the exception, with 177 against 51 pictures standing still. The platter fix changes no pose in the
+five.
+
+Still open: when the object is outside the depth range and a wall is inside it, a Color turntable pass is placed on the wall.

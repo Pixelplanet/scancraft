@@ -2078,3 +2078,9 @@ the turntable switch set to different frames:
 - Open: take the region from several frames, or drop what does not turn with the part. Not looked at:
   whether the region varies as much on real turntable recordings.
 
+### 4.29 Turntable + Color: with the object outside the depth range the pass follows the still background (2026-12-29) — open
+
+Seen in the five recordings of 2026-12-15 (range 250-500 mm, box nearer than that): the pass says "tracking" and the poses
+stand still while the colour pictures turn. Numbers in `docs/reports/2026-12-28-turntable-firm.md`, last section. The range is
+200-600 mm since then, so it needs an object nearer or farther than that and something still within it. Idea: colour matches
+that move steadily while the shape stands still should end as lost, with a hint about the distance.
