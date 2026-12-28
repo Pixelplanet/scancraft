@@ -20,8 +20,10 @@ pub const CELL_PX: f32 = 2.0;
 pub const FRONT_BASE_MM: f32 = 0.3;
 /// A splat disc is at least this many points in radius.
 pub const R_MIN_PX: f32 = 1.5;
-/// ... and at most this many (only reached zoomed far in, where few points are on screen).
-pub const R_MAX_PX: f32 = 128.0;
+/// ... and at most this many. Zoomed far in the radius grows without bound in points (the world
+/// radius stays 0.75 x the spacing), and the points on screen fall as the square of the radius,
+/// so the splat cost stays bounded; the cap only guards a pathological spacing estimate.
+pub const R_MAX_PX: f32 = 1024.0;
 /// A point's spacing for its disc radius is capped at this multiple of its target's median, so
 /// one loose point does not splat a huge disc.
 pub const SPACING_CAP: f32 = 8.0;

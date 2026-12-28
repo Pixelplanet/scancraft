@@ -34,182 +34,248 @@ fn normals(p: &PassData) -> Vec<Vec3> {
 }
 
 #[test]
-#[ignore]
-fn experiment2() {
-    // The speck-cloud-before-a-wall setup on flat_laser_strays: the strays (label 3) lie
-    // 0.35-1.14 mm below the plate top (label 0, z ~ 0). A camera under the strays looking up
-    // sees the strays in front of the top face.
+fn brush_over_specks_before_a_wall_takes_the_specks_and_not_the_wall() {
+    // flat_laser_strays: the laser strays (label 3) lie 0.35-1.14 mm below the plate's top face
+    // (label 0, z ~ 0). A camera inside the plate — between the table top (z ~ -4) and the
+    // strays, so the table and the bottom face are behind it — looks up: the strays are the
+    // speck cloud in front, the top face is the wall behind them.
     let p = pass("flat_laser_strays");
     let labels = p.labels.as_ref().expect("labels");
     let pts = positions(&p);
     let nrm = normals(&p);
-    // A stray point near the window centre (the one nearest to x=y=0).
-    let seed = (0..pts.len()).filter(|&i| labels[i] == 3).min_by(|&a, &b| (pts[a].x * pts[a].x + pts[a].y * pts[a].y).total_cmp(&(pts[b].x * pts[b].x + pts[b].y * pts[b].y))).expect("a stray");
+    // The densest stray spot: the stray with the most neighbours within 1 mm.
+    let grid = NeighbourGrid::new(&pts, 1.0);
+    let seed = (0..pts.len())
+        .filter(|&i| labels[i] == 3)
+        .max_by_key(|&i| {
+            let mut n = 0;
+            grid.for_each_within(&pts, pts[i], 1.0, |_| n += 1);
+            n
+        })
+        .expect("a stray");
     let sp = pts[seed];
-    eprintln!("seed stray at {sp:?} (index {seed})");
-    // The stray points near the seed: their spread across the line.
-    let near: Vec<Vec3> = (0..pts.len()).filter(|&i| labels[i] == 3 && pts[i].distance(sp) < 3.0).map(|i| pts[i]).collect();
-    eprintln!("{} strays within 3 mm of the seed", near.len());
-    if !near.is_empty() {
-        let (mut lo, mut hi) = (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY));
-        for q in &near {
-            lo = lo.min(*q);
-            hi = hi.max(*q);
-        }
-        eprintln!("   their bbox {lo:?} .. {hi:?}");
-    }
-    // The top-face points under the seed (the wall behind).
-    let wall: Vec<usize> = (0..pts.len()).filter(|&i| labels[i] == 0 && (pts[i].x - sp.x).abs() < 2.0 && (pts[i].y - sp.y).abs() < 2.0 && pts[i].z > -0.3).collect();
-    eprintln!("{} top-face points within 2 mm of the seed's x,y (the wall behind)", wall.len());
-    // The stray spacing near the seed (nearest-neighbour distances).
-    {
-        let grid = NeighbourGrid::new(&pts, 2.0);
-        let mut ds: Vec<f32> = (0..pts.len()).filter(|&i| labels[i] == 3 && pts[i].distance(sp) < 4.0).filter_map(|i| grid.nearest_other(&pts, pts[i], 4.0, i).map(|(d, _)| d)).collect();
-        ds.sort_by(f32::total_cmp);
-        eprintln!("stray nearest-neighbour distances near the seed: n={} min {:.3} med {:.3} max {:.3}", ds.len(), ds[0], ds[ds.len() / 2], ds[ds.len() - 1]);
-    }
-
-    // The camera must sit between the table top (z ~ -4) and the strays (z -1.14..-0.35):
-    // below the table, the table top itself would hide everything; above the strays, they are
-    // behind the camera. Looking up from z = -2.5, the strays are in front of the plate's top
-    // face (z ~ 0) and the bottom face and table are behind the camera.
-    for (eye_z, rect, fov) in [(-2.5f32, [0.0, 0.0, 400.0, 300.0], 45.0f32), (-2.5, [0.0, 0.0, 800.0, 600.0], 45.0), (-3.5, [0.0, 0.0, 400.0, 300.0], 30.0)] {
-        let eye = Vec3::new(sp.x, sp.y, eye_z);
-        let target = Vec3::new(sp.x, sp.y, sp.z + 10.0);
-        let v = view(eye, target, Vec3::Y, rect, fov);
-        let inputs = [FrontInput { points: &pts, normals: &nrm }];
-        let t0 = std::time::Instant::now();
-        let tvs = front_test(&inputs, &v, 1.0);
-        let build_ms = t0.elapsed().as_secs_f64() * 1000.0;
-        let tv = &tvs[0];
-        let (sx, sy, _) = v.project(sp).expect("the seed projects");
-        let d = (sp - eye).length();
-        eprintln!("eye_z {eye_z} rect {:?} fov {fov}: front_test {:.0} ms, seed at screen ({sx:.1}, {sy:.1}), mm/px {:.4}, view height {:.2} mm", rect, build_ms, v.mm_per_px(d), 2.0 * d * (fov * 0.5 * std::f32::consts::PI / 180.0).tan());
-        // How many wall (top-face) points fall under each brush, and how many of them are visible.
-        for brush in [2.0f32, 4.0, 8.0] {
-            let wall_under: Vec<usize> = wall.iter().copied().filter(|&i| {
-                let pv = tv.points[i];
-                !pv.x.is_nan() && (pv.x - sx).powi(2) + (pv.y - sy).powi(2) <= brush * brush
-            }).collect();
-            let wall_visible = wall_under.iter().filter(|&&i| tv.points[i].visible).count();
-            for front_only in [true, false] {
-                let mut marks = vec![0u8; pts.len()];
-                let ch = apply_circle(tv, sx, sy, brush, &mut marks, front_only, true);
-                let mut by_label = [0usize; 4];
-                for (i, m) in marks.iter().enumerate() {
-                    if *m != 0 {
-                        by_label[labels[i] as usize] += 1;
-                    }
+    let eye = Vec3::new(sp.x, sp.y, -2.5);
+    let v = view(eye, Vec3::new(sp.x, sp.y, sp.z + 10.0), Vec3::Y, [0.0, 0.0, 400.0, 300.0], 45.0);
+    let inputs = [FrontInput { points: &pts, normals: &nrm }];
+    let tvs = front_test(&inputs, &v, 1.0);
+    let tv = &tvs[0];
+    let (sx, sy, _) = v.project(sp).expect("the seed projects");
+    for brush in [32.0f32, 64.0] {
+        // The wall behind: top-face points under the brush.
+        let wall_under: Vec<usize> = (0..pts.len())
+            .filter(|&i| {
+                labels[i] == 0 && {
+                    let pv = tv.points[i];
+                    !pv.x.is_nan() && (pv.x - sx).powi(2) + (pv.y - sy).powi(2) <= brush * brush
                 }
-                eprintln!("   brush {brush}px front_only={front_only}: marked {} (part {} sticker {} table {} stray {}); wall under {} visible {wall_visible}", ch.marked.len(), by_label[0], by_label[1], by_label[2], by_label[3], wall_under.len());
-            }
+            })
+            .collect();
+        if wall_under.is_empty() {
+            eprintln!("brush {brush}px: no wall point under it at this seed, skipped");
+            continue;
         }
+        assert!(
+            wall_under.iter().all(|&i| !tv.points[i].visible),
+            "every wall point under the brush is hidden behind the specks (brush {brush}px, {} under)",
+            wall_under.len()
+        );
+        let mut marks = vec![0u8; pts.len()];
+        apply_circle(tv, sx, sy, brush, &mut marks, true, true);
+        let stray_marked = (0..pts.len()).filter(|&i| marks[i] != 0 && labels[i] == 3).count();
+        let wall_marked = wall_under.iter().filter(|&&i| marks[i] != 0).count();
+        assert!(stray_marked >= 1, "the brush takes the specks (brush {brush}px)");
+        assert_eq!(wall_marked, 0, "none of the wall behind them is marked at Front only (brush {brush}px)");
+        // Control: Through marks the wall behind them too.
+        let mut marks2 = vec![0u8; pts.len()];
+        apply_circle(tv, sx, sy, brush, &mut marks2, false, true);
+        let wall_through = wall_under.iter().filter(|&&i| marks2[i] != 0).count();
+        assert!(wall_through >= 1, "Through marks the wall behind them (brush {brush}px)");
+        eprintln!("brush {brush}px: {} specks marked, {wall_marked} of {} wall points under it marked at Front only, {wall_through} at Through", stray_marked, wall_under.len());
     }
 }
 
 #[test]
-#[ignore]
-fn experiment3() {
-    // The cup: from the front, is every visible point front-facing? And the piece on the marker
-    // block of cut_join_table.
+fn the_back_does_not_shine_through_the_gaps_even_zoomed_in_far() {
+    // The same scene from above: the plate's top face (label 0) is the continuous front surface
+    // and the strays (label 3) lie 0.35-1.14 mm behind it. The front test grows each front
+    // point's disc over its sampling gaps (0.75 x the local spacing in world mm, whatever the
+    // zoom), so no stray behind shows through — also zoomed far in.
+    let p = pass("flat_laser_strays");
+    let labels = p.labels.as_ref().expect("labels");
+    let pts = positions(&p);
+    let nrm = normals(&p);
+    // Aim at the top-face point with the DEEPEST stray behind it (within 0.25 mm in x, y). The
+    // stray must lie clearly beyond the "clearly in front" margin (FRONT_BASE_MM 0.3 mm plus the
+    // disc's tilt term, up to ~0.3 mm more on noisy normals): strays inside that margin are not
+    // hidden by design, so the test aims past it.
+    let grid = NeighbourGrid::new(&pts, 0.6);
+    let mut best: Option<(f32, usize)> = None; // (depth below the top point, top point index)
+    for j in 0..pts.len() {
+        if labels[j] != 3 {
+            continue;
+        }
+        // The query radius must cover the z separation (the top face is above the stray); the
+        // x, y proximity is filtered in the closure.
+        grid.for_each_within(&pts, pts[j], 1.3, |i| {
+            if labels[i] == 0 && pts[i].z > -0.2 && (pts[i].x - pts[j].x).abs() < 0.25 && (pts[i].y - pts[j].y).abs() < 0.25 {
+                let below = pts[i].z - pts[j].z;
+                if below > 0.7 && best.is_none_or(|(b, _)| below > b) {
+                    best = Some((below, i));
+                }
+            }
+        });
+    }
+    let a = pts[best.expect("a top-face point with a stray clearly behind it").1];
+    let inputs = [FrontInput { points: &pts, normals: &nrm }];
+    // View heights at the plate top: ~33, 6, 1.5 and 0.6 mm (fov 45, 300 px high).
+    for eye_z in [40.0f32, 7.25, 1.8, 0.72] {
+        let eye = Vec3::new(a.x, a.y, eye_z);
+        let v = view(eye, Vec3::new(a.x, a.y, 0.0), Vec3::Y, [0.0, 0.0, 400.0, 300.0], 45.0);
+        let tvs = front_test(&inputs, &v, 1.0);
+        let tv = &tvs[0];
+        let (sx, sy, _) = v.project(a).expect("the aim point projects");
+        // The brush covers a fixed world radius (0.3 mm) at every zoom.
+        let brush = (0.3 / v.mm_per_px((a - eye).length())).clamp(2.0, 150.0);
+        let under = |j: usize| {
+            let pv = tv.points[j];
+            !pv.x.is_nan() && (pv.x - sx).powi(2) + (pv.y - sy).powi(2) <= brush * brush
+        };
+        // The strays clearly behind the aim point under the brush (at least 0.5 mm below it).
+        let strays_under: Vec<usize> = (0..pts.len()).filter(|&j| labels[j] == 3 && pts[j].z <= a.z - 0.6 && under(j)).collect();
+        assert!(!strays_under.is_empty(), "strays clearly behind the aim point at eye_z {eye_z}");
+        assert!(
+            strays_under.iter().all(|&j| !tv.points[j].visible),
+            "no stray clearly behind shines through at eye_z {eye_z} ({} under the brush)",
+            strays_under.len()
+        );
+        let mut marks = vec![0u8; pts.len()];
+        apply_circle(tv, sx, sy, brush, &mut marks, true, true);
+        assert_eq!(
+            strays_under.iter().filter(|&&j| marks[j] != 0).count(),
+            0,
+            "Front only marks no stray clearly behind at eye_z {eye_z}"
+        );
+        let front_marked = (0..pts.len()).filter(|&i| marks[i] != 0 && labels[i] == 0).count();
+        assert!(front_marked >= 1, "the front surface itself is marked at eye_z {eye_z}");
+        // Control: Through marks the strays behind.
+        let mut marks2 = vec![0u8; pts.len()];
+        apply_circle(tv, sx, sy, brush, &mut marks2, false, true);
+        assert!(
+            strays_under.iter().any(|&j| marks2[j] != 0),
+            "Through marks the strays behind at eye_z {eye_z}"
+        );
+        // Strays under the brush inside the "clearly in front" margin (less than 0.6 mm below the
+        // aim point) are not hidden by design; their count is recorded, not asserted.
+        let in_margin = (0..pts.len()).filter(|&j| labels[j] == 3 && pts[j].z > a.z - 0.6 && under(j)).count();
+        eprintln!(
+            "eye_z {eye_z} (view height {:.1} mm, brush {brush:.0} px): {} strays clearly behind under the brush, 0 marked at Front only, front points marked {front_marked}; {in_margin} strays inside the margin",
+            2.0 * eye_z * 0.4142,
+            strays_under.len()
+        );
+    }
+}
+
+#[test]
+fn the_back_of_a_cup_is_not_marked_from_the_front() {
+    // cup_rim_partial from a horizontal camera at mid height: the outer back wall is behind the
+    // front wall. Front only marks no hidden point and almost none of the back wall (what is
+    // marked shows through holes of the partial scan); Through marks all of it.
     let p = pass("cup_rim_partial");
     let labels = p.labels.as_ref().expect("labels");
     let pts = positions(&p);
     let nrm = normals(&p);
-    // The cup from a horizontal camera at mid height: the outer back wall is behind the front
-    // wall, and the inside is not visible at all.
     let eye = Vec3::new(0.0, -150.0, 15.0);
-    let target = Vec3::new(0.0, 0.0, 15.0);
-    let rect = [0.0, 0.0, 800.0, 600.0];
-    let v = view(eye, target, Vec3::Z, rect, 45.0);
+    let v = view(eye, Vec3::new(0.0, 0.0, 15.0), Vec3::Z, [0.0, 0.0, 800.0, 600.0], 45.0);
     let inputs = [FrontInput { points: &pts, normals: &nrm }];
     let tvs = front_test(&inputs, &v, 1.0);
     let tv = &tvs[0];
-    // A rectangle over the whole viewport.
     let mut mask = ScreenMask::new(&v);
     mask.rectangle(0.0, 0.0, 800.0, 600.0);
-    for front_only in [true, false] {
-        let mut marks = vec![0u8; pts.len()];
-        let ch = apply_mask(tv, &mask, &mut marks, front_only, true);
-        let mut back_facing = 0usize;
-        let mut by_label = [0usize; 4];
-        let mut back_half = [0usize; 4]; // marked points with y > 10 (the cup's back half)
-        for (i, m) in marks.iter().enumerate() {
-            if *m == 0 {
-                continue;
-            }
-            by_label[labels[i] as usize] += 1;
-            if pts[i].y > 10.0 {
-                back_half[labels[i] as usize] += 1;
-            }
-            let to_eye = (eye - pts[i]).normalize_or_zero();
-            if nrm[i].normalize_or_zero().dot(to_eye) < -0.1 {
-                back_facing += 1;
-            }
-        }
-        eprintln!("cup front_only={front_only}: marked {} (part {} sticker {} table {}), back-facing {}, back-half (y>10) {:?}", ch.marked.len(), by_label[0], by_label[1], by_label[2], back_facing, back_half);
-        // How many cup (label 0) points with y > 10 exist at all (the occluded back wall).
-        let back_total = (0..pts.len()).filter(|&i| labels[i] == 0 && pts[i].y > 10.0).count();
-        eprintln!("   cup points with y>10 in the pass: {back_total}");
-    }
-
-    // The piece on the marker block of cut_join_table.
-    let p2 = pass("cut_join_table");
-    let labels2 = p2.labels.as_ref().expect("labels");
-    let pts2 = positions(&p2);
-    let nrm2 = normals(&p2);
-    // A block-top point (the block spans x 6..18, y -34..-26, z 3..15).
-    let seed2 = (0..pts2.len()).find(|&i| labels2[i] == 2 && (pts2[i] - Vec3::new(12.0, -30.0, 15.0)).length() < 2.0).expect("a block-top point");
-    eprintln!("block seed at {:?} (index {seed2})", pts2[seed2]);
-    let table = scancraft_fusion::find_table(&pts2, Some(&nrm2), &scancraft_fusion::SegmentConfig::default(), Some(Vec3::Z));
-    eprintln!("table found: {}", table.is_some());
-    let member: Vec<bool> = match &table {
-        Some(t) => pts2.iter().map(|q| t.plane.height_of(*q) >= 0.5).collect(),
-        None => vec![true; pts2.len()],
-    };
-    eprintln!("member points: {} of {}", member.iter().filter(|m| **m).count(), member.len());
-    let grid = NeighbourGrid::new(&pts2, LINK_MM);
-    let t0 = std::time::Instant::now();
-    let piece = connected_piece(&pts2, &member, seed2, LINK_MM, &grid);
-    eprintln!("piece: {} points in {:.0} ms", piece.len(), t0.elapsed().as_secs_f64() * 1000.0);
-    let mut by_label = [0usize; 4];
-    let (mut lo, mut hi) = (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY));
-    for &i in &piece {
-        by_label[labels2[i as usize] as usize] += 1;
-        lo = lo.min(pts2[i as usize]);
-        hi = hi.max(pts2[i as usize]);
-    }
-    eprintln!("   labels part {} sticker {} table {} stray {}; bbox {lo:?} .. {hi:?}", by_label[0], by_label[1], by_label[2], by_label[3]);
-    // The same click with ALL points as members (no table exclusion): does it flood?
-    let all = vec![true; pts2.len()];
-    let piece_all = connected_piece(&pts2, &all, seed2, LINK_MM, &grid);
-    let mut by_label_all = [0usize; 4];
-    for &i in &piece_all {
-        by_label_all[labels2[i as usize] as usize] += 1;
-    }
-    eprintln!("piece with all members: {} points, labels {:?}", piece_all.len(), by_label_all);
+    // The back outer wall below the rim, and the front outer wall (the control).
+    let back: Vec<usize> = (0..pts.len()).filter(|&i| labels[i] == 0 && pts[i].y > 10.0 && pts[i].z < 25.0).collect();
+    let front: Vec<usize> = (0..pts.len()).filter(|&i| labels[i] == 0 && pts[i].y < -10.0 && pts[i].z < 25.0).collect();
+    assert!(back.len() > 15000 && front.len() > 15000, "both walls are scanned (back {}, front {})", back.len(), front.len());
+    let back_visible = back.iter().filter(|&&i| tv.points[i].visible).count();
+    assert!(back_visible * 50 < back.len(), "at most 2 % of the back wall is visible from the front ({back_visible} of {})", back.len());
+    let mut marks = vec![0u8; pts.len()];
+    apply_mask(tv, &mask, &mut marks, true, true);
+    assert!(
+        (0..pts.len()).all(|i| marks[i] == 0 || tv.points[i].visible),
+        "Front only never marks a hidden point"
+    );
+    let back_marked = back.iter().filter(|&&i| marks[i] != 0).count();
+    assert!(back_marked * 50 < back.len(), "almost none of the back wall is marked at Front only ({back_marked} of {})", back.len());
+    let front_marked = front.iter().filter(|&&i| marks[i] != 0).count();
+    assert!(front_marked >= 1000, "the front wall is marked ({front_marked} of {})", front.len());
+    // Control: Through marks the whole back wall.
+    let mut marks2 = vec![0u8; pts.len()];
+    apply_mask(tv, &mask, &mut marks2, false, true);
+    assert_eq!(
+        back.iter().filter(|&&i| marks2[i] != 0).count(),
+        back.len(),
+        "Through marks the whole back wall"
+    );
+    eprintln!("cup: back wall {} points, {back_visible} visible, {back_marked} marked at Front only, all {} at Through; front wall {front_marked} of {} marked", back.len(), back.len(), front.len());
 }
 
 #[test]
-#[ignore]
-fn experiment() {
-    for name in ["flat_laser_strays", "cut_join_table", "cut_join_shell", "cup_rim_partial", "ball_r15_markers"] {
-        let p = pass(name);
+fn piece_takes_the_marker_block_and_not_the_part_beside_it() {
+    // cut_join_table: a marker block on the table beside the part. Piece (links within 1.5 mm,
+    // the table itself excluded) takes the block and not the part across the gap — at the
+    // scene's own 6 mm and at 3 mm (the block moved closer), and without the table exclusion it
+    // would flood the whole scene.
+    for gap_mm in [6.0f64, 3.0] {
+        let mut scene = scenes::build("cut_join_table", &Options::default()).expect("the scene");
+        if gap_mm < 6.0 {
+            // Move the marker block and its foam pad closer to the part (their centres sit at
+            // x = 12, y = -30): towards the part's wall at y = -20, so the gap becomes 3 mm.
+            let dy = 6.0 - gap_mm;
+            let mut moved = 0;
+            if let Some(scancraft_synth::sdf::Shape::Union { parts }) = scene.passes[0].table.as_mut() {
+                for part in parts.iter_mut() {
+                    if let scancraft_synth::sdf::Shape::Box { center, .. } = part {
+                        if (center[0] - 12.0).abs() < 0.01 && (center[1] + 30.0).abs() < 0.01 {
+                            center[1] += dy;
+                            moved += 1;
+                        }
+                    }
+                }
+            }
+            assert_eq!(moved, 2, "the foam pad and the block move (gap {gap_mm} mm)");
+        }
+        let p = app_pipeline::scan_in_memory(&scene).into_iter().next().expect("a pass");
         let labels = p.labels.as_ref().expect("labels");
         let pts = positions(&p);
-        eprintln!("== {name}: {} points", pts.len());
-        for label in 0..4u8 {
-            let idx: Vec<usize> = (0..pts.len()).filter(|&i| labels[i] == label).collect();
-            if idx.is_empty() {
-                continue;
-            }
-            let (mut lo, mut hi) = (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY));
-            for &i in &idx {
-                lo = lo.min(pts[i]);
-                hi = hi.max(pts[i]);
-            }
-            eprintln!("   label {label}: {} points, bbox {:?} .. {:?}", idx.len(), lo, hi);
+        let nrm = normals(&p);
+        // A block-top point (the block spans x 6..18, y -34..-26 at gap 6, z 3..15).
+        let seed = (0..pts.len())
+            .find(|&i| labels[i] == 2 && pts[i].z > 14.0 && pts[i].x > 6.0 && pts[i].x < 18.0 && pts[i].y < -22.0 && pts[i].y > -36.0)
+            .expect("a block-top point");
+        let table = scancraft_fusion::find_table(&pts, Some(&nrm), &scancraft_fusion::SegmentConfig::default(), Some(Vec3::Z));
+        assert!(table.is_some(), "the table is found (gap {gap_mm} mm)");
+        let member: Vec<bool> = match &table {
+            Some(t) => pts.iter().map(|q| t.plane.height_of(*q) >= 0.5).collect(),
+            None => vec![true; pts.len()],
+        };
+        let grid = NeighbourGrid::new(&pts, LINK_MM);
+        let piece = connected_piece(&pts, &member, seed, LINK_MM, &grid);
+        assert!(piece.len() >= 200, "the piece has points (gap {gap_mm} mm: {})", piece.len());
+        assert!(
+            piece.iter().all(|&i| labels[i as usize] == 2),
+            "the piece is all block and table clutter, no part point (gap {gap_mm} mm)"
+        );
+        // The part beside it (label 0) is not taken, and the piece stays in the block's region.
+        let (mut lo, mut hi) = (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY));
+        for &i in &piece {
+            lo = lo.min(pts[i as usize]);
+            hi = hi.max(pts[i as usize]);
         }
+        assert!(lo.x > 3.0 && hi.x < 21.0 && lo.y > -37.0 && hi.y < -21.0 && lo.z > -0.5 && hi.z < 17.0, "the piece stays at the block (gap {gap_mm} mm): {lo:?} .. {hi:?}");
+        // Without the table exclusion the same click floods the scene (why the exclusion exists).
+        let all = vec![true; pts.len()];
+        let flooded = connected_piece(&pts, &all, seed, LINK_MM, &grid);
+        assert!(flooded.len() > 50000 && flooded.iter().any(|&i| labels[i as usize] == 0), "without the table exclusion the piece floods (gap {gap_mm} mm: {} points)", flooded.len());
+        eprintln!("gap {gap_mm} mm: piece {} points (all label 2), bbox {lo:?} .. {hi:?}; without the table exclusion {} points", piece.len(), flooded.len());
     }
 }
 
@@ -434,4 +500,74 @@ fn select_lasso_marks_in_a_background_job() {
     assert_eq!(app.select.as_ref().unwrap().strokes.len(), 1, "one undo step");
     assert!(app.select_undo_stroke(), "the stroke comes back");
     assert_eq!(app.select.as_ref().unwrap().marked(), 0, "undo takes the lasso back");
+}
+
+/// A wavy sheet of `n` points (~even spacing), for the speed measurements.
+fn sheet(n: usize) -> (Vec<Vec3>, Vec<Vec3>) {
+    let nx = (n as f32 * 4.0 / 3.0).sqrt() as usize;
+    let ny = n / nx;
+    let mut pts = Vec::with_capacity(nx * ny);
+    let mut nrm = Vec::with_capacity(nx * ny);
+    for j in 0..ny {
+        for i in 0..nx {
+            let x = -200.0 + 400.0 * i as f32 / nx.max(1) as f32;
+            let y = -150.0 + 300.0 * j as f32 / ny.max(1) as f32;
+            let z = 5.0 * (x / 50.0).sin() * (y / 40.0).cos();
+            // The normal of z = 5 sin(x/50) cos(y/40).
+            let dzdx = 5.0 / 50.0 * (x / 50.0).cos() * (y / 40.0).cos();
+            let dzdy = -5.0 / 40.0 * (x / 50.0).sin() * (y / 40.0).sin();
+            pts.push(Vec3::new(x, y, z));
+            nrm.push(Vec3::new(-dzdx, -dzdy, 1.0).normalize());
+        }
+    }
+    (pts, nrm)
+}
+
+#[test]
+#[ignore]
+fn experiment_speed() {
+    // Speed and mark correctness on synthetic sheets; the machine is named in the report.
+    let rect = [0.0, 0.0, 1600.0, 1000.0];
+    let v = view(Vec3::new(0.0, -300.0, 200.0), Vec3::ZERO, Vec3::Z, rect, 45.0);
+    for n in [2_000_000usize, 5_000_000, 6_000_000] {
+        let (pts, nrm) = sheet(n);
+        let n = pts.len();
+        let inputs = [FrontInput { points: &pts, normals: &nrm }];
+        let t0 = Instant::now();
+        let tvs = front_test(&inputs, &v, 1.0);
+        let build_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let tv = &tvs[0];
+        // A brush dab at the centre (front only, as the tool defaults).
+        let mut marks = vec![0u8; n];
+        let t0 = Instant::now();
+        let ch = apply_circle(tv, 800.0, 500.0, 20.0, &mut marks, true, true);
+        let dab_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        // A lasso: a 32-point polygon round the centre.
+        let path: Vec<[f32; 2]> = (0..32).map(|i| {
+            let a = i as f32 / 32.0 * std::f32::consts::TAU;
+            [800.0 + 300.0 * a.cos(), 500.0 + 300.0 * a.sin()]
+        }).collect();
+        let mut mask = ScreenMask::new(&v);
+        mask.polygon(&path);
+        let mut marks2 = vec![0u8; n];
+        let t0 = Instant::now();
+        let ch2 = apply_mask(tv, &mask, &mut marks2, true, true);
+        let lasso_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        eprintln!("n={n}: front_test {build_ms:.0} ms, brush dab {dab_ms:.1} ms (marked {}), lasso {lasso_ms:.0} ms (marked {})", ch.marked.len(), ch2.marked.len());
+        // Mark correctness at this size (Through, so only the projection decides): the dab marks
+        // exactly the points whose projection falls in the circle, index for index.
+        let mut expected = vec![0u8; n];
+        for (i, p) in pts.iter().enumerate() {
+            if let Some((x, y, _)) = v.project(*p) {
+                if v.inside(x, y) && (x - 800.0).powi(2) + (y - 500.0).powi(2) <= 20.0 * 20.0 {
+                    expected[i] = 1;
+                }
+            }
+        }
+        let mut marks3 = vec![0u8; n];
+        apply_circle(tv, 800.0, 500.0, 20.0, &mut marks3, false, true);
+        let wrong = marks3.iter().zip(&expected).filter(|(a, b)| *a != *b).count();
+        eprintln!("   correctness at n={n}: {wrong} points marked differently than the direct projection (Through)");
+        assert_eq!(wrong, 0, "the marks land on the right points at n={n}");
+    }
 }
