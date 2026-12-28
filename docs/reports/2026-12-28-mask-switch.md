@@ -27,7 +27,7 @@ Checklist:
   exactly as after `live_mask_off_from` — the normal unmasked path with
   `registers_cut = Some(false)`, so `basis_changed` resets the support history at the same frame;
   a recorded gate always wins over the switch list
-- [x] 5. Replay: a frame in an "on" stretch  (this commit) without a gate — neither the `in_order` search nor
+- [x] 5. Replay: a frame in an "on" stretch  (commit `d9198c5a`) without a gate — neither the `in_order` search nor
   `between_unfused` may use a mask or gate from before the latest switch to on; the frame is held
   if there is no newer mask (the live worker drops its mask when switched off and holds until a
   new one arrives)
@@ -40,15 +40,28 @@ Checklist:
   first new mask
 - [x] Test 4:  (commit `4cb0e0b9`) switch to Only the Object without a click, stop, Track Again — the result has the
   points from before the switch, not 0
-- [ ] Guard: a pass without a switch writes no `live_mask_switches`; the existing masked replay
-  tests pass unchanged
-- [ ] Must keep working: recordings without the field replay exactly as before; `live_mask_off_from`
+- [x] Guard: a pass without a switch writes no `live_mask_switches`; the existing masked replay
+  tests pass unchanged  (commit `6786a9f7`) — `a_pass_without_a_switch_records_no_live_mask_switches`
+  pins the record (no key written, exact replay unchanged; it passes on the old code too, by design);
+  every existing masked replay test passes in the full-suite run below
+- [x] Must keep working: recordings without the field replay exactly as before; `live_mask_off_from`
   and the switch list say the same when the safety net fires; Hybrid HD (`object_choice_fixed`)
   records no switch; Track Again with a newly chosen object (`tuning.object`) ignores the recorded
   masks; sessions of a continued pass are judged separately; crash leftovers stop at the same
   moment; switching during a pass stays allowed
-- [ ] `cargo test --release -j4 -p scancraft -- --skip discovery` — whole app suite
-- [ ] `cargo check --target x86_64-pc-windows-gnu -p scancraft --tests`
+  Verified: the guard test (no switch, plain and masked) and the whole existing suite replay records
+  without the field unchanged; the safety-net test (`a_masked_pass_that_never_got_colour_replays_its_
+  unmasked_frames`) passes with both mechanisms in the record; `a_marker_map_capture_ignores_the_live_ai_
+  mask` and `turning_the_mask_off_records_everything_again` pass; Hybrid HD records no switch (`ai_on` is
+  constant there — `mask_waits` keeps it on, `mask_off` keeps it off — and `object_choice_fixed` blocks the
+  choice); Track Again with a chosen object still ignores the recorded masks (`tuning.object` filters
+  `all_masks` as before); each session of a continued pass has its own list and its own worker run;
+  switching mid-pass is untouched (the tests assert `object_choice_fixed() == None` before switching).
+- [x] `cargo test --release -j4 -p scancraft -- --skip discovery` — whole app suite: 1228 passed, 0 failed, 41 ignored
+- [x] `cargo check --target x86_64-pc-windows-gnu -p scancraft --tests` — exit 0 on the committed
+  tree (the sandbox needed `gcc-mingw-w64-x86-64` and `rustup target add x86_64-pc-windows-gnu`
+  first); a deliberate type error injected into `replay.rs` fails the check (E0308), so it genuinely
+  covers the app crate and its test targets
 
 ## How each test failed before
 
