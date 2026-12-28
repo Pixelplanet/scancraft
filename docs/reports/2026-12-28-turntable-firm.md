@@ -463,3 +463,19 @@ colour came back it did not agree with the place reached, the pass was lost and 
 recording ended. Before, it went on from there up to 3.7 mm off. The jar's losses in the short gaps are a little longer,
 because it now returns only by colour. One object of each kind; no square box was recorded.
 The review's jar with a flat lug is unchanged.
+
+## A pass with a found platter: a loss ended it
+
+A second review of `c239da50` found, and a test confirmed, that "only colour brings a led pass back" also acted where the
+tracker gets no colour matches: with a found platter (`Cropped`) the joint fit is not used. On the simulator none of the
+27 pictures after a loss was placed; versions 1 to 3 place all 27. None of the replays above could show it: on all ten
+recordings no platter was found.
+
+The rule now acts only where the joint fit does. `a_loss_does_not_end_a_pass_with_a_found_platter` fails on the old code
+and asks for more: on such a pass version 4 places every picture exactly as version 3 does (strong and weak print).
+
+Open, both low, by reading only:
+- Continue Pass starts with an empty colour map, so until colour has led again (two pictures) version 4 goes on by shape as
+  version 3 does. A square box that is lost in that time can come back 90 degrees off.
+- A part that shows a shaped side and then a long round one without print keeps "its shape holds": pictures placed by shape
+  alone add nothing to that history. Only the check on each picture's own surface stops it.

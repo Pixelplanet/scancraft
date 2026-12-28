@@ -1453,6 +1453,49 @@ fn a_box_lost_without_print_comes_back_only_by_its_colour() {
     assert!(back > 20, "colour brings it back: {back} placed");
 }
 
+/// A pass with a found platter: every pose, none for a lost picture. Pictures 21 to 23 show something
+/// else: no colour, and 25 mm waves for a surface.
+fn platter_pass_with_a_loss(version: u8, spec: &SceneSpec) -> Vec<Option<Transform>> {
+    let options = PipelineOptions { colour_geometry: ColourGeometryOptions::for_capture_version(version).unwrap(), ..off() };
+    let mut pipeline = pipeline_with(&spec.config, spec.near, spec.far, &options).unwrap();
+    let mut tracker = Tracker::with_config(TrackerConfig { fusion_voxel_mm: 0.8, imu_to_sensor: Some(Quat::IDENTITY), ..TrackerConfig::default() });
+    let placed = (1..=spec.frames)
+        .map(|i| {
+            let mut frame = MockDevice::scan_frame(&spec.config, &spec.motion, i);
+            if (21..=23).contains(&i) {
+                frame.color.as_mut().unwrap().image.data.fill(0);
+                let depth = frame.depth.as_mut().unwrap();
+                for (n, v) in depth.data.iter_mut().enumerate().filter(|(_, v)| **v > 0) {
+                    let wave = ((n as u32 % depth.width) as f32 * 0.2).sin() * ((n as u32 / depth.width) as f32 * 0.2).cos();
+                    *v = (*v as f32 + wave * 25.0 / depth.scale_mm) as u16;
+                }
+            }
+            let status = pipeline.process(&frame, &mut tracker).unwrap();
+            assert!(version != 4 || i != 20 || pipeline.pose.as_ref().unwrap().shape_must_hold(), "{}: colour has led this pass", spec.name);
+            (status.state != TrackingState::Lost).then_some(status.current_pose)
+        })
+        .collect();
+    assert_eq!(pipeline.turntable_state(), Some(TurntableState::Cropped), "{}", spec.name);
+    placed
+}
+
+/// Review of the fix: with a found platter the joint fit is not used, so no colour matches reach the
+/// tracker. The rule that only colour brings a pass back must not act there: after one lost picture
+/// none of the rest of the pass was placed. Version 4 is version 3 on such a pass.
+#[test]
+fn a_loss_does_not_end_a_pass_with_a_found_platter() {
+    let _guard = RUN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut weak = scs(35);
+    weak.motion.turntable_step_rad = 1f32.to_radians();
+    for spec in [sxc(35), weak] {
+        let run = platter_pass_with_a_loss(4, &spec);
+        let placed: Vec<bool> = run.iter().map(Option::is_some).collect();
+        assert!(placed[..20].iter().all(|p| *p) && placed[20..23].iter().all(|p| !p), "{}: {placed:?}", spec.name);
+        assert!(placed[23..].iter().filter(|p| **p).count() >= 10, "{}: it comes back: {placed:?}", spec.name);
+        assert!(run == platter_pass_with_a_loss(3, &spec), "{}: not placed as version 3 places it", spec.name);
+    }
+}
+
 /// Review F2: noise adds information to the turn a round part does not show, so a roughly measured
 /// jar passed the limit, was placed at "no motion" without print and ended 58 degrees off.
 #[test]

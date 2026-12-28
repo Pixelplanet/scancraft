@@ -1436,13 +1436,15 @@ impl PassPipeline {
         // volume, so supported/cropped passes and every other mode stay bit-identical. Scope
         // Turntable needs the turntable state (the plan's rule); scope All reaches handheld
         // Color passes too.
-        let joint_now = colour_pose && !was_locating && object.is_none()
-            && self.depth.turntable_object_volume().is_none()
+        let joint_reaches = colour_pose && !was_locating && object.is_none() && self.depth.turntable_object_volume().is_none();
+        let joint_now = joint_reaches
             && self.pose.as_ref().is_some_and(|p| p.joint_enabled(self.turntable_state().is_some()));
         tracker.set_joint_colour(joint_now);
         tracker.set_joint_return(joint_now && self.pose.as_ref().is_some_and(|p| p.joint_return()));
         tracker.set_shape_must_hold(shape_only && self.pose.as_ref().is_some_and(|p| p.shape_must_hold()));
-        tracker.set_colour_must_return(colour_pose && !was_locating && self.pose.as_ref().is_some_and(|p| p.shape_must_hold()));
+        // Only where the colour matches reach the tracker: elsewhere it could never say yes, and one
+        // lost picture would lose the rest of the pass.
+        tracker.set_colour_must_return(joint_reaches && self.pose.as_ref().is_some_and(|p| p.shape_must_hold()));
         if joint_now {
             tracker.set_colour_constraints(self.pose.as_ref().and_then(|p| p.colour_constraints()));
         }
