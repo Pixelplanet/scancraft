@@ -848,6 +848,9 @@ pub struct ScanCraftApp {
     /// The token of the running capture: a worker's ended event ends the capture only when it
     /// carries this token — pass ids and session numbers repeat between tabs and sessions.
     active_capture: Option<u64>,
+    /// A resume was sent and the scanner has not answered yet: no frame edit may start meanwhile
+    /// (`can_edit_frames`), so no job can take the tracker between the click and the event.
+    resume_asked: bool,
     next_pass_id: u32,
     next_generation: u64,
     /// Generations of preview layers (see `preview_generation`), far above any geometry one.
@@ -1346,6 +1349,7 @@ impl ScanCraftApp {
             active_segment: None,
             capture_token: 0,
             active_capture: None,
+            resume_asked: false,
             next_pass_id: 1,
             next_generation: 1,
             next_preview: 1 << 56,
@@ -2983,6 +2987,15 @@ impl ScanCraftApp {
             Capture::Paused => false,
             _ => return,
         };
+        if !pause {
+            // A resume must not wait on the UI thread for a job holding the pass's tracker.
+            if self.busy.is_some() {
+                self.say(Tone::Warning, "Another operation is running: resume when it is done");
+                return;
+            }
+            // Until the scanner answers, no frame edit may start another job.
+            self.resume_asked = true;
+        }
         if pause {
             // Stop registering at once; frames already in flight must not reach the model.
             self.paused_flag.store(true, Ordering::Relaxed);
@@ -3008,6 +3021,7 @@ impl ScanCraftApp {
         if matches!(self.capture, Capture::Idle | Capture::Stopping) {
             return;
         }
+        self.resume_asked = false;
         // A stop pressed while the start is still running: the stop task can reach the scanner
         // before the start task does, so it may find the device idle. The start task stops the
         // stream it just opened when it sees this flag (before it announces the start).
@@ -3444,6 +3458,7 @@ impl ScanCraftApp {
                     }
                 }
                 DeviceEvent::ScanFailed(e) => {
+                    self.resume_asked = false;
                     self.end_stream(|op| matches!(op, StreamOp::Capture | StreamOp::Continue(_)), "capture failed");
                     if self.capture == Capture::Starting {
                         self.capture = Capture::Idle;
@@ -3538,10 +3553,13 @@ impl ScanCraftApp {
                 }
                 DeviceEvent::Paused(paused) => {
                     if matches!(self.capture, Capture::Running | Capture::Paused) {
+                        self.resume_asked = false;
                         self.capture = if paused { Capture::Paused } else { Capture::Running };
                         if !paused {
                             // Before the first frame: the user may have stopped the platter with the
-                            // capture. Nothing holds the tracker while the capture is paused.
+                            // capture. A discard job can hold the tracker while paused: a resume is
+                            // refused while one runs (`toggle_pause`), and `resume_asked` keeps new
+                            // edits from starting between the click and this event.
                             let pass = self.active_pass.and_then(|id| self.passes.iter().find(|p| p.id == id));
                             if let Some(mut tracker) = pass.and_then(|p| p.tracker.lock().ok()) {
                                 tracker.note_pause();
@@ -4253,7 +4271,7 @@ impl ScanCraftApp {
 
     /// Frames can be discarded while idle or paused (the worker is not registering then).
     pub fn can_edit_frames(&self) -> bool {
-        matches!(self.capture, Capture::Idle | Capture::Paused) && self.busy.is_none() && !self.result_waits()
+        matches!(self.capture, Capture::Idle | Capture::Paused) && self.busy.is_none() && !self.result_waits() && !self.resume_asked
     }
 
     /// Run `op` on a pass's tracker off the UI thread, then take its rebuilt model.
@@ -6670,6 +6688,7 @@ impl ScanCraftApp {
         let finished = self.active_pass.take();
         self.active_segment = None;
         self.active_capture = None;
+        self.resume_asked = false;
         // A marker map capture keeps no pass: the capture adds nothing to the project, so it
         // bumps no project generation either.
         let map_capture = std::mem::take(&mut self.capture_is_map);
@@ -21592,6 +21611,72 @@ pub(crate) mod tests {
         assert_eq!(app.repaint_after(), None, "a really idle app draws nothing");
         app.pending_final.insert(1, Default::default());
         assert!(app.repaint_after().is_some(), "nothing redraws the window while a pass is still being finished");
+    }
+
+    /// F3 (2026-12-28): while a job holds the pass's tracker, Resume must not lock the UI thread
+    /// on it. The resume is refused with a warning; after the job it works.
+    #[test]
+    fn a_resume_waits_for_a_job_holding_the_tracker() {
+        let mut app = app();
+        simulator(&mut app, scancraft_driver::mock::MockMotion { period_ms: 60, ..Default::default() });
+        app.start_scan();
+        pump(&mut app, Duration::from_secs(60), "the capture to start", &|a| a.capture == Capture::Running && a.active_pass.is_some());
+        let id = app.active_pass.unwrap();
+        pump(&mut app, Duration::from_secs(120), "a stored keyframe", &|a| {
+            logged(a, id) >= 3 && a.passes.iter().find(|p| p.id == id).is_some_and(|p| p.tracker.try_lock().is_ok_and(|t| !t.keyframes().is_empty()))
+        });
+        app.toggle_pause();
+        pump(&mut app, Duration::from_secs(60), "the pause", &|a| a.capture == Capture::Paused);
+        // The frame to discard, read from the tracker before the helper takes its lock.
+        let frame = app.passes.iter().find(|p| p.id == id).unwrap().tracker.lock().unwrap().keyframes().first().expect("a stored keyframe").id;
+        // A helper thread holds the tracker, so the discard job cannot finish (no sleep race).
+        let tracker = app.passes.iter().find(|p| p.id == id).unwrap().tracker.clone();
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let helper = std::thread::spawn(move || {
+            let _held = tracker.lock().unwrap();
+            let _ = locked_tx.send(());
+            let _ = release_rx.recv();
+        });
+        locked_rx.recv().unwrap();
+        app.set_frame_discarded(id, frame, true);
+        assert!(app.busy.is_some(), "the discard job runs: {}", app.status);
+        app.toggle_pause();
+        assert_eq!(app.capture, Capture::Paused, "a resume was sent although the job runs");
+        assert!(app.status.contains("Another operation is running"), "no warning: {}", app.status);
+        // Let the job finish, then deliver any event the resume may have sent.
+        release_tx.send(()).unwrap();
+        helper.join().unwrap();
+        wait_for_jobs(&mut app, Duration::from_secs(120));
+        for _ in 0..50 {
+            app.poll_device_events();
+            app.poll_updates(&egui::Context::default());
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(app.capture, Capture::Paused, "the resume went out while the job ran: {}", app.status);
+        app.toggle_pause();
+        pump(&mut app, Duration::from_secs(60), "the resume", &|a| a.capture == Capture::Running);
+        app.stop_scan();
+        pump(&mut app, Duration::from_secs(60), "the stop", &|a| a.capture == Capture::Idle);
+    }
+
+    /// F3 (2026-12-28): between the Resume click and the scanner's answer no frame edit may start.
+    #[test]
+    fn a_resume_asked_blocks_frame_edits_until_the_scanner_answers() {
+        let mut app = app();
+        simulator(&mut app, scancraft_driver::mock::MockMotion { period_ms: 60, ..Default::default() });
+        app.start_scan();
+        pump(&mut app, Duration::from_secs(60), "the capture to start", &|a| a.capture == Capture::Running && a.active_pass.is_some());
+        let id = app.active_pass.unwrap();
+        pump(&mut app, Duration::from_secs(120), "frames", &|a| logged(a, id) >= 3);
+        app.toggle_pause();
+        pump(&mut app, Duration::from_secs(60), "the pause", &|a| a.capture == Capture::Paused);
+        assert!(app.can_edit_frames(), "paused and idle, frames can be edited: {}", app.status);
+        app.toggle_pause();
+        assert!(!app.can_edit_frames(), "an edit can start between the resume click and the event");
+        pump(&mut app, Duration::from_secs(60), "the resume", &|a| a.capture == Capture::Running);
+        app.stop_scan();
+        pump(&mut app, Duration::from_secs(60), "the stop", &|a| a.capture == Capture::Idle);
     }
 
     /// Starts a capture and waits for it to run; returns the pass it fills.
