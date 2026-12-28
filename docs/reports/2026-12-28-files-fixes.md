@@ -170,7 +170,7 @@ helpers.
   e2e_pipeline_test 1 passed, scancraft-io lib 151 passed / 0 failed, real_scans ignored (needs
   the published test set).
 - Final check B: `cargo check --target x86_64-pc-windows-gnu -p scancraft --tests` exit 0. Verified
-  from a cleaned app target (`cargo clean -p scancraft --target …`): it type-checks the app bin
-  (`main.rs`, the whole app with the new tests), the lib and the e2e integration test for
-  x86_64-pc-windows-gnu, all with `--emit=dep-info,metadata`, plus every dependency crate
-  (scancraft-io among them). No Windows machine here — a cross-check, not a run.
+  from a cleaned app target (`cargo clean -p scancraft --target …`, verbose): it type-checks the
+  app bin (`main.rs`, the whole app with the new tests) and the e2e integration test for
+  x86_64-pc-windows-gnu, both with `--emit=dep-info,metadata`, plus the build script and every
+  dependency crate (scancraft-io among them). No Windows machine here — a cross-check, not a run.
