@@ -320,6 +320,13 @@ pub struct CaptureSegment {
     /// frame was processed unmasked. Held frames before it have gate records; later ones none.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub live_mask_off_from: Option<u64>,
+    /// AI Object switched during the session: the device time of the first frame processed in
+    /// each new state and whether masking is on from there. Before the first entry the state is
+    /// the opposite of it; with no entry (or the field missing, in older records) the session is
+    /// judged as before. A replay uses the list to know which frames were masked; a recorded
+    /// gate always wins over it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub live_mask_switches: Vec<(u64, bool)>,
     /// The session first located the scanner in the model it continues (Continue Pass) or in
     /// the placed passes (Same Position) and fused nothing before: its rows say `locating` until
     /// then, and `located_frame` is the device frame of the lock (`None`: it never located, so
