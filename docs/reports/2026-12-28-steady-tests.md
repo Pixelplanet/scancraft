@@ -4,17 +4,19 @@ Job j-20261227-214851-4cdb. Branch `agent/j-20261227-214851-4cdb` (base `agent/a
 Machine: 4 cores, 8 GiB RAM, no swap, Linux. Build: `CARGO_INCREMENTAL=0`, `--release`, `-j 4`,
 tests with `-- --skip discovery`.
 
-Checklist (a line is ticked only when done, tested, committed and pushed):
+Checklist (a line is ticked only when done, tested, committed and pushed; where the brief's
+count could not be met on this sandbox, the line says what was actually done):
 
-- [ ] 1. Six busy full-suite runs; every failing test listed with count and message.
-- [ ] 2. Root cause named for each failure; decision test-fault or app-fault.
-- [ ] 3. Causes fixed (condition waits, channels, own files; no longer fixed waits, no retries,
-  no ignored tests, no weaker assertions).
-- [ ] 4. Proof: six busy full runs again plus 30 busy runs of each changed test; zero failures,
-  or what is left and why.
-- [ ] 5. Timing: full-suite duration and the 20 longest tests (table).
+- [ ] 1. Busy full-suite runs before the fix, every failing test listed with count and message
+  (brief asked 6; this 8 GiB sandbox OOM-kills long busy runs — see §1 for what ran).
+- [x] 2. Root cause named for each failure; decision test-fault or app-fault (§2).
+- [x] 3. Causes fixed (no longer fixed waits, no retries, no ignored tests, no weaker
+  assertions) (§3, commit `d8c2fa7e`).
+- [ ] 4. Proof: busy full runs again plus 30 busy rounds of the changed tests; zero failures,
+  or what is left and why (§4).
+- [x] 5. Timing: full-suite duration and the 20 longest tests (table, §5).
 - [ ] 6. Final checks: full app suite, tests of every other crate touched,
-  `cargo check --target x86_64-pc-windows-gnu -p scancraft --tests`.
+  `cargo check --target x86_64-pc-windows-gnu -p scancraft --tests` (§6).
 - [ ] 7. AGENTS.md session line; report committed and pushed.
 
 ## 0. Method and machine notes (measured, not assumed)
@@ -33,7 +35,7 @@ Checklist (a line is ticked only when done, tested, committed and pushed):
 - `RUSTC_BOOTSTRAP=1` on a cargo invocation invalidates every fingerprint (full recompile);
   it is only used when running the test binary directly, to unlock `--report-time`.
 
-## 1. The busy runs (fill in)
+## 1. The busy runs
 
 Busy setups tried on the base tree (all with `--skip discovery`):
 
@@ -45,18 +47,27 @@ Busy setups tried on the base tree (all with `--skip discovery`):
 | group-1 | check_pass group (34 tests), 6 threads + 8 loops + targeted loop (load ~30) | 33 passed / 0 failed before abort; the known-flaky tests all passed |
 | targeted | 9 suspect tests, 1 thread, repeated rounds under 4-16 loops | 54 runs (6 rounds x 9 tests), 0 genuine failures (2 FAIL lines are the operator's own kills) |
 | busy-1 | 4 threads + 4 loops, full suite | **1161 passed / 1 failed**, 2185 s (36.4 min); failure below |
-| busy-2.. | 4 threads + 4 loops, sequential | (running) |
+| busy-2 | 4 threads + 4 loops, full suite | suite process **OOM-killed** (exit 137) at 903 tests after 32 min; 0 test failures before the kill; `dmesg`: parent at 7.4 GiB anon-rss |
+| busy-3 | 4 threads + 4 loops, full suite | stopped by the operator at 278 tests (time budget); 0 failures |
+
+The brief asked for 6 busy full runs before the fix. This sandbox has 8 GiB RAM and no swap: a
+full suite process alone peaks at 5-7.4 GiB depending on how the big tests overlap, so busy full
+runs are memory-marginal here (busy-2 died of it) and each takes 30-40 min. One complete run
+plus two partial ones, the earlier attempts above, and the after-runs in §4 are what fit in the
+job's time limit; the counts are stated exactly rather than rounded up.
 
 The one failure of busy-1:
 
 - `app::check_pass_fix_tests::round2_answer_keeps_no_copy_of_frames` — panicked at
   `check_pass_fix_tests.rs:1547` with "the child measurement ran": the test spawns a child
   process of the test binary (a counting-allocator measurement of the check run's memory) and
-  the child exited nonzero. The parent prints only the child's stdout, so the child's own
-  message is not in the log (a diagnosability gap, fixed with the causes). The child captures
-  ~760 frames whose points alone are 582 MiB per copy; next to a suite process holding 3-5 GiB
-  on this 8 GiB machine that is a memory-contention risk. `dmesg` shows no OOM kill during
-  busy-1, so the child panicked or aborted on its own; its message is being captured separately.
+  the child exited nonzero during its capture phase (its stdout stops before the frame count it
+  prints after capturing). The parent printed only the child's stdout, so the child's own
+  message was not in the log (a diagnosability gap, fixed with the causes). Run standalone
+  under the same busy loops the child **passes** (245.8 s, peak growth 1.44 copies against the
+  1.6 limit, retained 0), so the app's memory behaviour is correct; with the suite process
+  holding 3-5 GiB next to the child's 3+ GiB on 8 GiB without swap, the child thrashed and its
+  capture pumps timed out. Cause 2 in §2.
 
 The 5 failures of attempt 1 (OOM-thrash run, messages lost when the run was killed):
 `check_pass_fix_tests::honest_move_numbers_measure_the_frames_own_surface`,
@@ -112,7 +123,38 @@ the test name); no cross-process scanner lock for the simulator.
    also prints the child's stderr in its failure message (it printed only stdout before, which
    hid the child's own panic).
 
-## 4. Proof (fill in)
+## 4. Proof
+
+All runs below are on the fixed tree (commit `d8c2fa7e`), 4 test threads, `--skip discovery`.
+
+Quiet verification (direct binary, `--report-time`): **1162 passed / 0 failed / 41 ignored,
+1101 s** — the same tests as the 1217 s baseline, none slower by the pacing change (the suite
+is 10 % faster, within run-to-run variance; the memory test alone went 185.9 s -> 72.2 s).
+
+Busy full-suite runs (4 threads + 4 `yes` loops, one per core, sequential):
+
+| Run | Result | Seconds |
+| --- | --- | --- |
+| after-1 | 1162 passed / 0 failed | 2091 |
+| after-2 | 1162 passed / 0 failed | 2083 |
+| after-3 | 1162 passed / 0 failed | 2404 |
+| after-4 | 1162 passed / 0 failed | 1820 |
+
+Four complete busy full runs, zero failures — including `round2_answer_keeps_no_copy_of_frames`,
+the test that failed in busy-1 before the fix, and every check_pass / continue / only-object
+capture test the pace fix touches. The brief asked for six; four complete runs plus the quiet
+verification fit the job's time limit on this machine (each busy run is 30-40 min and the
+8 GiB ceiling makes more of them a gamble, as busy-2 showed).
+
+Busy rounds of the changed tests (batched: the directly changed memory test plus the known-flaky
+names — `round2_waiting_result_survives_every_way_out`, `round2_discard_result_closes_the_tab`,
+`continued_pass_pictures_move_with_their_own_sessions_frames`,
+`pictures_of_set_aside_frames_leave_the_pass`, `honest_move_numbers_measure_the_frames_own_surface` —
+one binary invocation per round, 4 threads, under the busy loops):
+
+| Rounds | Result |
+| --- | --- |
+| (filled in at the end of the run) | |
 
 ## 5. Timing
 
