@@ -167,6 +167,10 @@ pub struct PlaneCutState {
     pub per_target: Vec<(CleanTarget, Option<SupportPlane>)>,
     /// The targets the sample and counts were made for (`clean_targets` then).
     pub shown: Vec<CleanTarget>,
+    /// The points of a shown target changed since the sample, the surface and the counts were
+    /// made (`passes_changed`): the table is looked for again and Apply waits for the fresh
+    /// counts. A plane the user placed is kept by `plane_cut_ready`.
+    pub points_stale: bool,
     /// Pick Surface is on: the next click in the view puts the plane on that surface.
     pub picking: bool,
     /// The handle being dragged.
@@ -193,6 +197,7 @@ impl PlaneCutState {
             targets: start.targets,
             per_target: start.per_target,
             shown: start.shown,
+            points_stale: false,
             picking: false,
             drag: None,
             exact: None,
@@ -347,7 +352,11 @@ impl PlaneCutState {
     }
 
     /// The exact count when one was made for the plane as it is now and the targets `shown`.
+    /// None while `points_stale`: the count was made on points the pass no longer has.
     pub fn exact(&self, margin: f32, shown: &[CleanTarget]) -> Option<(usize, usize)> {
+        if self.points_stale {
+            return None;
+        }
         self.exact.as_ref().filter(|(k, for_shown, ..)| *k == self.key(margin) && for_shown == shown).map(|(_, _, r, t)| (*r, *t))
     }
 
@@ -526,7 +535,7 @@ impl ScanCraftApp {
     /// face it finds even when the cut would take the object's body with it.
     fn start_plane_cut_with(&mut self, trust_face: bool) -> bool {
         let shown = self.plane_targets();
-        if self.plane_cut.as_ref().is_some_and(|s| s.shown == shown) {
+        if self.plane_cut.as_ref().is_some_and(|s| s.shown == shown && !s.points_stale) {
             return true;
         }
         let targets: Vec<(CleanTarget, Arc<PointCloud>)> = shown.iter().filter_map(|&t| self.target_cloud_arc(t).map(|c| (t, c))).collect();
@@ -611,7 +620,11 @@ impl ScanCraftApp {
             Some(old) => {
                 (state.base, state.source, state.fit_rms_mm) = (old.base, old.source, old.fit_rms_mm);
                 (state.offset_mm, state.tilt_x_deg, state.tilt_y_deg, state.flipped) = (old.offset_mm, old.tilt_x_deg, old.tilt_y_deg, old.flipped);
-                "Shown passes changed: the plane stays where you put it".to_string()
+                if old.points_stale {
+                    "The points changed: the plane stays where you put it".to_string()
+                } else {
+                    "Shown passes changed: the plane stays where you put it".to_string()
+                }
             }
             None => match state.source {
                 PlaneSource::Grid if state.face_refused => {
@@ -715,7 +728,7 @@ impl ScanCraftApp {
             return Some("Nothing shown: show the passes to work on");
         }
         let Some(state) = self.plane_cut.as_ref() else { return Some("Finding the table…") };
-        if state.shown != shown {
+        if state.shown != shown || state.points_stale {
             return Some("Finding the table…");
         }
         let (removed, total, _) = self.plane_counts()?;

@@ -168,13 +168,22 @@ impl ScanCraftApp {
         }
         // Make Solid: the card stays open and reads the points again on the next click.
         self.solid_picking = None;
-        // Plane Cut: the plane is looked for again when the job is done.
-        if self
+        // Plane Cut: the sample, the surface and the counts were made on the old points. The
+        // table is looked for again: `follow_plane_cut_targets` starts the job once
+        // `plane_cut_started` no longer matches, and `points_stale` keeps `start_plane_cut_with`
+        // from returning early while the shown targets are unchanged. Apply waits on "Finding
+        // the table…" until the fresh counts arrive; a plane the user placed is kept by
+        // `plane_cut_ready`.
+        let plane_cut_hit = self
             .plane_cut_started
             .as_ref()
             .is_some_and(|targets| targets.iter().any(|t| matches!(t, CleanTarget::Pass(id) if ids.contains(id))))
-        {
+            || self.plane_cut.as_ref().is_some_and(|s| s.shown.iter().any(|t| matches!(t, CleanTarget::Pass(id) if ids.contains(id))));
+        if plane_cut_hit {
             self.plane_cut_started = None;
+            if let Some(s) = self.plane_cut.as_mut() {
+                s.points_stale = true;
+            }
         }
         // The hand tools and the alignment preview: the rule `delete_pass` uses.
         if self.hand.as_ref().is_some_and(|h| ids.contains(&h.pass) || h.onto.is_some_and(|o| ids.contains(&o)) || placed_changed) {
