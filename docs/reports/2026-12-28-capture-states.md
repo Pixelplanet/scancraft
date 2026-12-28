@@ -10,7 +10,7 @@ Pause/Resume entry of `ui_shell.rs`.
 - [x] A3 (F3): the window freezes on Resume while frames are rebuilt — resume_asked
 - [x] A4 (F8 + one line for F11): the app is free before all restored passes have arrived — ResyncedAll
 - [x] A5 (F10): a late preview start turns the preview state on again — preview token
-- [ ] A6 (F9, N1): the capture uses another marker map than the one it was started with
+- [x] A6 (F9, N1): the capture uses another marker map than the one it was started with
 - [ ] A7 (F6 b and c): cards and tools stay open into a capture
 
 ## A1 (F1): a worker of another tab ends the running capture
@@ -120,7 +120,26 @@ for the stream being stopped).
 
 ## A6 (F9, N1): the capture's marker map is fixed at the start
 
-Test: <to be filled in>
+Fix: `begin_capture` stores `marker_map_for_capture(&config)` in `capture_marker_map` after the
+last refusal, and the new-pass branch of ScanStarted takes it from there instead of reading the
+library again. The field is cleared on ScanFailed, in `stop_scan` and in `finish_capture`. A
+continued pass keeps `pass.meta.marker_map`, and a marker map capture gets none
+(`marker_map_for_capture` returns None while capturing). `question_open` (scanner_buttons.rs)
+returns "Close Settings first" when the Settings window is open — it is not a modal, so the mouse
+could reach Start Capture behind it — so the scanner's Play starts no capture there; the stop
+path does not ask `play_refusal`, so Play still stops a running capture while Settings is open.
+
+Tests: `a_capture_keeps_the_marker_map_it_was_started_with_when_the_library_folder_changes` and
+`a_capture_keeps_the_marker_map_it_was_started_with_when_another_map_is_chosen` — a Global
+Marker capture with map A chosen, the start task held 300 ms (`start_delay`, so the change
+happens while the capture is Starting without leaving the test to chance), then the library
+folder swapped for an empty one / map B chosen; the pass has map A in both.
+`a_scanner_play_behind_the_settings_window_starts_no_capture` — Settings open, Play pressed: no
+capture starts and the toast says "Close Settings first"; a capture started directly is still
+stopped by Play. Seen failing on the old code: "the pass tracks against another map than the
+start was asked with" (the pass got no map after the folder swap), "the pass tracks against the
+map chosen meanwhile" (it got map B), and "a capture started behind the Settings window:
+Starting capture…" (Play started one).
 
 ## A7 (F6 b, c): tools and cards close when a capture starts
 

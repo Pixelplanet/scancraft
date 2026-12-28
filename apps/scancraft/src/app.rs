@@ -848,6 +848,10 @@ pub struct ScanCraftApp {
     /// The token of the running capture: a worker's ended event ends the capture only when it
     /// carries this token — pass ids and session numbers repeat between tabs and sessions.
     active_capture: Option<u64>,
+    /// The marker map this capture tracks against, fixed when the start was asked
+    /// (`begin_capture`): ScanStarted takes it from here, so a map chosen, imported or deleted while
+    /// the start runs changes nothing. Cleared on ScanFailed and when the capture stops.
+    capture_marker_map: Option<Arc<scancraft_markers::StoredMarkerMap>>,
     /// A resume was sent and the scanner has not answered yet: no frame edit may start meanwhile
     /// (`can_edit_frames`), so no job can take the tracker between the click and the event.
     resume_asked: bool,
@@ -1352,6 +1356,7 @@ impl ScanCraftApp {
             active_segment: None,
             capture_token: 0,
             active_capture: None,
+            capture_marker_map: None,
             resume_asked: false,
             next_pass_id: 1,
             next_generation: 1,
@@ -2673,6 +2678,9 @@ impl ScanCraftApp {
             self.say(Tone::Warning, why);
             return;
         }
+        // The marker map this capture tracks against is fixed now (F9): ScanStarted takes it from
+        // here, so a map chosen, imported or deleted while the start runs changes nothing.
+        self.capture_marker_map = self.marker_map_for_capture(&config);
         // What the user waits for, step by step, and in the log with its time since the click.
         let preview_was_on = self.previewing || self.preview_starting;
         let op = match self.continue_pass {
@@ -3028,6 +3036,7 @@ impl ScanCraftApp {
             return;
         }
         self.resume_asked = false;
+        self.capture_marker_map = None;
         // A stop pressed while the start is still running: the stop task can reach the scanner
         // before the start task does, so it may find the device idle. The start task stops the
         // stream it just opened when it sees this flag (before it announces the start).
@@ -3343,7 +3352,9 @@ impl ScanCraftApp {
                             let first = !self.passes.iter().any(|p| p.meta.alignment.is_placed());
                             // Global Marker step 2: the pass is in the chosen marker map's frame,
                             // so it shares the placement of every pass tracked against that map.
-                            let marker_map = self.marker_map_for_capture(&scan_config);
+                            // The map is the one begin_capture fixed when the start was asked (F9),
+                            // not a fresh look at the library; a continued pass keeps its own.
+                            let marker_map = self.capture_marker_map.take();
                             let same_map = marker_map.as_ref().and_then(|m| self.placed_pass_on_map(&m.id));
                             let mut meta = PassMeta::new(scan_config.clone(), device, PassStart::Moved);
                             meta.marker_map = marker_map;
@@ -3473,6 +3484,7 @@ impl ScanCraftApp {
                 }
                 DeviceEvent::ScanFailed(e) => {
                     self.resume_asked = false;
+                    self.capture_marker_map = None;
                     self.end_stream(|op| matches!(op, StreamOp::Capture | StreamOp::Continue(_)), "capture failed");
                     if self.capture == Capture::Starting {
                         self.capture = Capture::Idle;
@@ -6728,6 +6740,7 @@ impl ScanCraftApp {
         let finished = self.active_pass.take();
         self.active_segment = None;
         self.active_capture = None;
+        self.capture_marker_map = None;
         self.resume_asked = false;
         // A marker map capture keeps no pass: the capture adds nothing to the project, so it
         // bumps no project generation either.
@@ -21793,6 +21806,93 @@ pub(crate) mod tests {
         pump(&mut app, Duration::from_secs(60), "the stop to complete", &|a| {
             a.preview_stop_completed.load(Ordering::SeqCst) >= a.preview_stop_generation.load(Ordering::SeqCst)
         });
+    }
+
+    /// An app with two imported marker maps (A chosen) and the simulator connected, ready for a
+    /// Global Marker capture. Returns the app and the ids of map A and map B.
+    fn app_with_two_marker_maps(dir: &std::path::Path) -> (ScanCraftApp, String, String) {
+        let mut app = app();
+        app.no_auto_preview = true;
+        app.marker_maps = marker_map_ops::MarkerMaps::open(dir.join("library"));
+        let centres = [[10.0, 0.0, 0.0], [60.0, 5.0, 1.0], [30.0, 50.0, 0.0], [-20.0, 40.0, 2.0], [-35.0, -10.0, 0.5], [5.0, -45.0, 0.0]];
+        let file_a = dir.join("A").join("marker_framework.mkf");
+        write_mkf(&file_a, &centres);
+        app.import_revo_markers(&file_a);
+        let a = app.marker_maps.maps[0].id.clone();
+        let centres_b: Vec<[f64; 3]> = centres.iter().map(|c| [c[0] + 500.0, c[1] + 500.0, c[2]]).collect();
+        let file_b = dir.join("B").join("marker_framework.mkf");
+        write_mkf(&file_b, &centres_b);
+        app.import_revo_markers(&file_b);
+        let b = app.marker_maps.maps.iter().find(|m| m.id != a).unwrap().id.clone();
+        app.choose_marker_map(Some(a.clone()));
+        simulator_device(&mut app, scancraft_driver::MockDevice::new(DeviceTransport::Virtual { name: "simulated_scanner_0".into() })
+            .with_motion(scancraft_driver::mock::MockMotion::default())
+            .with_continuing_orbit());
+        app.scan_config.turntable_mode = scancraft_driver::TurntableMode::HandheldFreeform;
+        app.scan_config.tracking = scancraft_driver::TrackingMode::GlobalMarker;
+        app.scan_config.color_texture = false;
+        (app, a, b)
+    }
+
+    /// F9 (2026-12-28): ScanStarted read the marker map library again, so a map chosen, imported
+    /// or deleted while the capture was starting could be tracked against another map than the
+    /// start was asked with. begin_capture fixes the map now; ScanStarted takes it from there.
+    #[test]
+    fn a_capture_keeps_the_marker_map_it_was_started_with_when_the_library_folder_changes() {
+        let dir = temp_dir("capture-map-folder");
+        let (mut app, a, _b) = app_with_two_marker_maps(&dir);
+        // The start task waits before it takes the device lock, so the change below happens
+        // while the capture is Starting, without leaving the test to chance.
+        app.start_delay = Some(Duration::from_millis(300));
+        app.start_scan();
+        assert_eq!(app.capture, Capture::Starting);
+        app.marker_maps = marker_map_ops::MarkerMaps::open(dir.join("other-library"));
+        pump(&mut app, Duration::from_secs(60), "the capture to start", &|a| a.capture == Capture::Running && a.active_pass.is_some());
+        let id = app.active_pass.unwrap();
+        let pass = app.passes.iter().find(|p| p.id == id).unwrap();
+        assert_eq!(pass.meta.marker_map.as_ref().map(|m| m.id.as_str()), Some(a.as_str()), "the pass tracks against another map than the start was asked with: {}", app.status);
+        app.stop_scan();
+        pump(&mut app, Duration::from_secs(60), "the stop", &|a| a.capture == Capture::Idle);
+        settle_capture(&mut app, id);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// F9 (2026-12-28), second case: another map is chosen while the capture is starting.
+    #[test]
+    fn a_capture_keeps_the_marker_map_it_was_started_with_when_another_map_is_chosen() {
+        let dir = temp_dir("capture-map-chosen");
+        let (mut app, a, b) = app_with_two_marker_maps(&dir);
+        app.start_delay = Some(Duration::from_millis(300));
+        app.start_scan();
+        assert_eq!(app.capture, Capture::Starting);
+        app.choose_marker_map(Some(b));
+        pump(&mut app, Duration::from_secs(60), "the capture to start", &|a| a.capture == Capture::Running && a.active_pass.is_some());
+        let id = app.active_pass.unwrap();
+        let pass = app.passes.iter().find(|p| p.id == id).unwrap();
+        assert_eq!(pass.meta.marker_map.as_ref().map(|m| m.id.as_str()), Some(a.as_str()), "the pass tracks against the map chosen meanwhile: {}", app.status);
+        app.stop_scan();
+        pump(&mut app, Duration::from_secs(60), "the stop", &|a| a.capture == Capture::Idle);
+        settle_capture(&mut app, id);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// F9/N1 (2026-12-28): the scanner's Play button started a capture behind the open Settings
+    /// window, whose settings may still change under the running capture. Play refuses now with
+    /// its own reason; the stop path does not ask, so Play still stops a running capture.
+    #[test]
+    fn a_scanner_play_behind_the_settings_window_starts_no_capture() {
+        let (mut app, _keys) = previewing_with_buttons();
+        app.setup_seen = true;
+        app.open_settings(crate::app_settings::SettingsSection::Projects);
+        app.on_scanner_key(button(PLAY, true, 1000));
+        assert_eq!(app.capture, Capture::Idle, "a capture started behind the Settings window: {}", app.status);
+        assert!(toast_text(&app).contains("Close Settings first"), "no reason shown: {}", toast_text(&app));
+        // The stop path does not ask play_refusal: Play still stops a running capture.
+        app.start_scan();
+        pump(&mut app, Duration::from_secs(60), "the capture to start", &|a| a.capture == Capture::Running);
+        app.on_scanner_key(button(PLAY, true, 2000));
+        assert_eq!(app.capture, Capture::Stopping, "Play did not stop the running capture: {}", app.status);
+        pump(&mut app, Duration::from_secs(60), "the stop", &|a| a.capture == Capture::Idle);
     }
 
     /// Starts a capture and waits for it to run; returns the pass it fills.
