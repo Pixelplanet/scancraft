@@ -7,7 +7,7 @@ Pause/Resume entry of `ui_shell.rs`.
 
 - [x] A1 (F1): a worker of another tab ends the running capture — capture token
 - [x] A2 (F2): Continue Pass starts while the old worker still finishes the pass — STILL_FINISHING
-- [ ] A3 (F3): the window freezes on Resume while frames are rebuilt — resume_asked
+- [x] A3 (F3): the window freezes on Resume while frames are rebuilt — resume_asked
 - [ ] A4 (F8 + one line for F11): the app is free before all restored passes have arrived — ResyncedAll
 - [ ] A5 (F10): a late preview start turns the preview state on again — preview token
 - [ ] A6 (F9, N1): the capture uses another marker map than the one it was started with
@@ -54,7 +54,25 @@ that continued right after Idle now call `settle_capture` first:
 
 ## A3 (F3): window freeze on Resume while frames are rebuilt
 
-Test: <to be filled in>
+Fix (commit `1ccf8b92`, verified and documented here): `toggle_pause` refuses a resume while
+`busy` is set — a job holds the pass's tracker then, and the Paused arm's `tracker.lock()` would
+stand the window still until the job ends — with the warning "Another operation is running:
+resume when it is done". A resume that goes out sets `resume_asked`; `can_edit_frames` is false
+while it is set, so no discard job can take the tracker between the click and the scanner's
+answer. `resume_asked` clears in the Paused arm, the ScanFailed arm, `stop_scan` and
+`finish_capture`. Both Resume buttons (the ribbon entry in `ui_shell.rs`, `capture_controls` in
+`ui_dock.rs`) are greyed with "Another operation is running" while a job runs; Pause and Stop
+stay enabled, and the scanner's Play and Space still stop a paused capture (both call
+`stop_scan`, not `toggle_pause`, so the job refuses nothing). The Paused arm's comment no longer
+says nothing holds the tracker while paused, and `note_pause` still runs on every resume.
+
+Tests: `a_resume_waits_for_a_job_holding_the_tracker` — paused, a helper thread holds the
+tracker, `set_frame_discarded` starts the job, `toggle_pause` says the warning and stays Paused;
+after the job ends, `toggle_pause` resumes. `a_resume_asked_blocks_frame_edits_until_the_scanner_answers` —
+paused, `toggle_pause` without polling makes `can_edit_frames()` false until the Paused event
+arrives. Both seen failing on the old code (the fix hunks of `1ccf8b92` reverse-applied, tests
+kept): "no warning: Discarding frame…" (the resume went out while the job ran) and "an edit can
+start between the resume click and the event".
 
 ## A4 (F8, F11): one result for all restored passes
 
