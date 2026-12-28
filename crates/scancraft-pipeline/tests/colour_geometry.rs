@@ -1153,3 +1153,35 @@ fn joint_print_after_a_pause() {
     }
     assert!(failures.is_empty(), "{failures:?}");
 }
+
+#[test]
+fn weak_print_uses_shape_and_good_print_can_return() {
+    let _guard = RUN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let spec = sc3(40);
+    let options = PipelineOptions { colour_geometry: ColourGeometryOptions::for_capture_version(3).unwrap(), ..off() };
+    let mut pipeline = pipeline_with(&spec.config, spec.near, spec.far, &options).unwrap();
+    pipeline.force_turntable_no_support(None);
+    let mut tracker = Tracker::with_config(TrackerConfig { fusion_voxel_mm: 0.8, ..TrackerConfig::default() });
+    let mut joint_before = 0;
+    let mut joint_after = 0;
+    for i in 1..=spec.frames {
+        let mut frame = MockDevice::scan_frame(&spec.config, &spec.motion, i);
+        let blank = i <= 4 || (17..=24).contains(&i);
+        if blank {
+            frame.color.as_mut().unwrap().image.data.fill(0);
+        }
+        let status = pipeline.process(&frame, &mut tracker).unwrap();
+        let joint = tracker.last_fit().joint.is_some();
+        if blank {
+            assert_ne!(status.state, TrackingState::Lost, "blank frame {i}");
+            assert!(!joint, "colour without measurements at {i}");
+        } else if joint && status.state != TrackingState::Lost {
+            if i < 17 {
+                joint_before += 1;
+            } else {
+                joint_after += 1;
+            }
+        }
+    }
+    assert!(joint_before > 0 && joint_after > 0, "accepted joint fits {joint_before} / {joint_after}");
+}
