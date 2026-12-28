@@ -17,6 +17,11 @@ Checklist (a line is ticked only when it is done, tested, committed and pushed):
 - [x] Review finding 2 (MEDIUM): bundles already saved without results open without phantom output records and save without them (commit `1c52f610`)
 - [x] Review round final check A: full release run on the final tree, exit 0 (app 1209 passed / 0 failed / 41 ignored, e2e 1, io 153)
 - [x] Review round final check B: `cargo check --target x86_64-pc-windows-gnu -p scancraft --tests` exit 0 on the final tree
+- [x] Second review finding A (MEDIUM): Open, Save, close deleted a recovered recording in a deleted pass's folder unasked — offered for Recover, kept unsaved across the save, a waiting close held (commits `b5a31030`, `6f2b0695`, `f8b049aa`)
+- [x] Second review finding B (LOW): a bundle the old code saved twice warned on every open — dangling output records dropped when the file is neither extracted nor named in the manifest's entry list (commit `b5a31030`)
+- [x] Second review finding C (LOW): an unreadable file of a deleted pass failed the save — it gets no recorded state instead (commit `b5a31030`)
+- [x] Second review final check A: `cargo test --release -j 4 --no-fail-fast -p scancraft-io -p scancraft -- --skip discovery` exit 0 on the final tree (app 1210 passed / 0 failed / 41 ignored, e2e 1, io 155)
+- [x] Second review final check B: `cargo check --target x86_64-pc-windows-gnu -p scancraft --tests` exit 0 on the final tree
 
 ## 1. Check Pass ignores `p.meta.unread`
 
@@ -260,3 +265,112 @@ crate, which the app does not depend on; the app-level warning path is pinned by
   real_scans ignored (needs the published test set); final check B
   `cargo check --target x86_64-pc-windows-gnu -p scancraft --tests` exit 0. No Windows machine, no
   window, no scanner here.
+
+## Second review (run 5): three findings, all fixed
+
+An independent second review of `90f92a4..65a61c97` found three problems (its branch
+`agent/j-20261228-065443-1da5`, nothing of it merged). All three hold in the code; all three
+are fixed, each with a test seen failing on the old code (`65a61c97`) and passing on the fixed
+tree. Finding A's origin is older than this range (the base code does the same — the reviewer
+ran it); it is the same recording finding 1 of the first review was about, one step later.
+
+### A. MEDIUM: Open, then Save, then close still deleted the new recording without asking
+
+**Holds.** The reviewer's trace, confirmed by test on the old code: the recovered tab did not
+offer the deleted pass (`unsaved_pass_folders` skipped `seen_passes`), its Save recorded the
+new recording's state although the file goes into no bundle (`state_of_left_out_file` hashed
+it fresh), so the tab counted as saved and closed without a question, removing the working
+folder with the recording. `bundle_lacks_recordings` also skipped deleted passes.
+
+**Fix, two halves.**
+- io (`bundle.rs`, `workdir.rs`): a file that already read as an unsaved change when the
+  working folder was opened (`WorkFolder::open_changed`, computed in `marked()` from
+  `changed_files`) gets no freshly recorded state on a later save (`skip_fresh`, plumbed
+  through `save_back`). It goes into no bundle, so recording its state would mark it as saved
+  and the next start would remove it unasked; with no state it keeps reading as a change —
+  kept and asked about, never removed unasked. The recorded state is still reused when the
+  file matches it (checked first), so a clean save still shows no unsaved change, and the io
+  test that pins a file written *between* open and save (`keep.txt`) is unchanged.
+- app (`app.rs`, `app_project.rs`): `unsaved_pass_folders` offers a deleted pass's folder for
+  Recover (bundle tabs only) when one of its recording/capture files changed since the folder
+  was opened or last saved — the deletion's own leftovers are not offered;
+  `bundle_lacks_recordings` counts a deleted pass's raw file only when it reads as changed
+  (live passes keep the old rule; on a lock or enumeration error the safe direction); the
+  save-completion path holds a close or quit that waits for the save when the bundle still
+  lacks raw recordings, with a warning ("the raw recordings in <dir> are in no bundle: closing
+  the tab would delete them. Recover the pass first to keep them") instead of closing and
+  deleting them. A close-save forces `RawRecordings` into the contents (`app_project.rs`), so
+  the guard fires only when recordings genuinely go into no bundle — the deleted-pass case;
+  the live-pass flow is unchanged (pinned by the existing audit tests, re-run green). A save
+  to another place no longer tries to copy a deleted pass's folder; the open notice and toast
+  distinguish never-saved folders from deleted passes with a new recording.
+
+**Tests.** io `a_change_flagged_when_the_folder_was_opened_is_not_marked_as_saved_by_a_later_
+save` — seen failing on the old code (the save laundered the recording: `changed: []`) — and
+app `a_recovered_recording_in_a_deleted_pass_folder_is_offered_and_never_closed_away_unasked`,
+the reviewer's scenario through the app: capture, save as bundle, delete the pass, save, a new
+recording in its folder, crash; the next start offers the folder, the save leaves the tab
+unsaved, closing asks, a close that waits for its save is held with a warning, Recover makes
+the pass again and a save on the way out keeps the recording in the bundle. Seen failing on
+the old code at its first app-level assertion (the folder is not offered: `[]` vs `[2]`).
+
+### B. LOW: a bundle the old code saved twice warned on every open, for good
+
+**Holds.** The cleanup ran only when the manifest said `results = false`. The old code's plain
+re-save wrote `results = true` (its settings) while its entry list still named no output file
+(they were never in the folder), so the records dangled all the same and every open warned
+("open the project again to retry" cannot help).
+
+**Fix.** `bundle.rs::extract_to` drops a Results-classified output record whenever its file is
+neither extracted nor named in the manifest's entry list — not only when the manifest says
+`results = false`. A file the manifest names but the bundle does not hold is damage: its
+record stays and warns (a real loss must still warn). A bundle without a manifest keeps every
+record (its intent is unknown).
+
+**Test.** The existing io test `a_bundle_an_older_version_saved_without_results_opens_without_
+phantom_output_records` re-pinned: its `results = true` case now expects the dangling records
+dropped (the old gate was the bug — the reviewer's run showed the old code's re-save producing
+exactly that shape), a new damage case (the manifest names `outputs/merged.ply`, the bundle
+lacks it) keeps that one record, and the file-present case is unchanged. Seen failing on the
+old code (the records stay). The old `results = true` expectation pinned the buggy gate; it
+was updated with this justification, not weakened.
+
+### C. LOW: an unreadable file of a deleted pass made Save fail
+
+**Holds.** Save hashed the deleted passes' files that have no recorded state (a raw recording
+the bundle leaves out), and the `?` turned any read error into a failed save — although the
+bundle leaves those files out anyway. Before these commits the files were never opened.
+
+**Fix.** `state_of_left_out_file` returns no state when the file cannot be read (open or hash
+fails). No state reads as changed at the next start — the safe direction: kept and asked
+about, never removed unasked — and the save goes through.
+
+**Test.** io `an_unreadable_file_of_a_deleted_pass_does_not_stop_the_save` (unix; chmod 000 on
+`pass-2/raw-1.bin`): the save succeeds and the file still reads as an unsaved change. Seen
+failing on the old code (`Permission denied` failed the save). A Windows file lock was not
+tried (no Windows here); the chmod case is the Linux stand-in for it.
+
+### Also
+
+- The reviewer's not-counted note (in a project with no merged model or mesh, `delete_pass`
+  leaves the tab marked saved, so closing would not ask and the deletion would be lost) is
+  pre-existing, outside this range, and was not addressed here — worth a separate look, as the
+  reviewer said.
+- Known limit, unchanged from the base: a file written into a deleted pass's folder between
+  the folder's open and a save in the same live session (e.g. Undo, Continue Pass, re-delete)
+  still gets a fresh recorded state — `open_changed` covers only what was already flagged at
+  open. The next start after a crash still asks (finding 1's fix); only the laundering across
+  a save within one session remains as it was.
+- Verification of this round: every new test was first run against the old code (`65a61c97`)
+  and failed for the reviewer's reason — the three io tests in a detached worktree (recording
+  laundered / save errors `Permission denied` / dangling records kept) and the app test in the
+  repo with the four pre-fix files restored (the deleted pass's folder not offered). On the
+  fixed tree: `scancraft-io --lib` 155 passed / 0 failed; the new app test passes; targeted
+  dev-profile subsets over the touched areas (save 160, close 58, quit 20, raw 29, recording
+  35, recover 41, bundle 28, deleted 7, leftover 4, staging 2, audit 85, dirty 1) all green.
+  Final check A on the final tree (`f8b049aa` + this report): `cargo test --release -j 4
+  --no-fail-fast -p scancraft-io -p scancraft -- --skip discovery` exit 0 — app 1210 passed /
+  0 failed / 41 ignored (2 discovery tests filtered out), e2e 1 passed, scancraft-io lib 155
+  passed / 0 failed, real_scans ignored (needs the published test set). Final check B:
+  `cargo check --target x86_64-pc-windows-gnu -p scancraft --tests` exit 0. No Windows
+  machine, window or scanner here.
