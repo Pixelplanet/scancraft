@@ -1163,3 +1163,86 @@ fn every_refusal_has_its_text() {
         Some("The pass was saved without the empty space its frames saw through, so contradictions cannot be found.")
     );
 }
+
+/// Review finding: Check Pass ignored `p.meta.unread`. A pass whose cleaned surface or colour
+/// pictures could not be read on open must be refused like Track Again refuses it: the check
+/// makes the pass's frames anew, and a save would put the old file back over the new result.
+#[test]
+fn check_pass_refuses_a_pass_with_a_part_that_could_not_be_read() {
+    let dir = temp_dir("check-unread");
+    let folder = dir.join("Bracket");
+    let (mut app, motion, id) = pass_app(&dir, true);
+    assert!(!pass(&app, id).rgb_keyframes.is_empty(), "need colour keyframes");
+    // A cleaned surface and colour pictures saved, then made unread on disk.
+    let stale_cleaned = scancraft_core::PointCloud::from_points(
+        (0..5)
+            .map(|i| scancraft_core::Point3D::new([10.0 + i as f32, 0.0, 0.0]).with_normal([0.0, 0.0, 1.0]))
+            .collect(),
+    );
+    let n = keyframe_data(&app, id).len();
+    turn_frames(&mut app, id, (n * 2 / 3)..n, 18.0, true);
+    app.passes.iter_mut().find(|p| p.id == id).unwrap().edit = Some(Arc::new(stale_cleaned));
+    app.save_project(folder.clone());
+    wait_for_jobs(&mut app, JOB);
+    assert!(!app.dirty(), "{}", app.status);
+    release(&mut app);
+    drop(app);
+
+    let cleaned_file = folder.join(format!("pass-{id}/cleaned.ply"));
+    std::fs::write(&cleaned_file, b"corrupt-temporary").unwrap();
+    let rgb_dir = folder.join(format!("pass-{id}/rgb"));
+    let manifest_path = rgb_dir.join("keyframes.json");
+    let manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(&manifest_path).unwrap()).unwrap();
+    let last_entry = manifest.as_array().unwrap().last().unwrap().clone();
+    std::fs::remove_file(rgb_dir.join(last_entry["jpeg_file"].as_str().unwrap())).unwrap();
+
+    let mut app = recording_app_motion(&dir, motion);
+    app.open_project(folder.clone());
+    wait_for_jobs(&mut app, JOB);
+    let p = pass(&app, id);
+    assert!(p.edit.is_none(), "the unread cleaned surface is not loaded");
+    assert!(p.meta.unread.iter().any(|u| u.part == crate::app::unread::Part::Cleaned));
+    assert!(p.meta.unread.iter().any(|u| u.part == crate::app::unread::Part::Colour));
+    assert!(p.track_again_unread().is_some(), "Track Again refuses");
+
+    // Check Pass refuses too, with the reason and what to do.
+    let why = app.check_pass_refusal(id).expect("Check Pass must refuse a part that could not be read");
+    assert!(why.contains("could not be read") && why.contains("open the project again"), "{why}");
+    app.open_check_pass(id);
+    assert!(app.check_pass.is_none(), "the card does not open: {}", app.status);
+    release(&mut app);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Review finding, second half: Use the Result must refuse when the state changed meanwhile —
+/// here a part that could not be read appeared after the run started (an Undo to such a state
+/// would bring it back). The waiting result is dropped and the pass stays untouched.
+#[test]
+fn use_check_result_refuses_when_an_unread_part_appeared_meanwhile() {
+    let dir = temp_dir("check-unread-meanwhile");
+    let (mut app, _motion, id) = pass_app(&dir, false);
+    let n = keyframe_data(&app, id).len();
+    turn_frames(&mut app, id, (n * 2 / 3)..n, 18.0, true);
+    run_check(&mut app, id);
+    assert!(app.check_pass_waits(), "{}", app.status);
+    let before = state(&app);
+    // The state changed meanwhile: a part of the pass could not be read.
+    app.passes
+        .iter_mut()
+        .find(|p| p.id == id)
+        .unwrap()
+        .meta
+        .unread
+        .push(crate::app::unread::UnreadPart {
+            part: crate::app::unread::Part::Cleaned,
+            files: vec![format!("pass-{id}/cleaned.ply")],
+            entry: None,
+            entries: Vec::new(),
+        });
+    app.use_check_result();
+    assert!(app.status.contains("could not be read"), "{}", app.status);
+    assert_eq!(state(&app), before, "the pass is untouched");
+    assert!(!app.check_pass_waits(), "the waiting result is dropped");
+    release(&mut app);
+    let _ = std::fs::remove_dir_all(&dir);
+}

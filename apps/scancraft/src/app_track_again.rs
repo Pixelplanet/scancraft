@@ -607,6 +607,16 @@ impl ScanCraftApp {
             self.say(Tone::Warning, why);
             return;
         }
+        // The pass may have changed since the run: a part that could not be read (an Undo to such
+        // a state brings it back) would be missing in the result, or be put back over it by a
+        // save — the new settings carry the unread entries over (`RunResult::meta`).
+        if let Some(id) = self.track_again.as_ref().map(|c| c.pass) {
+            if let Some(why) = self.passes.iter().find(|p| p.id == id).and_then(|p| p.track_again_unread()) {
+                self.track_again = None;
+                self.say(Tone::Warning, format!("Track Again: {why}"));
+                return;
+            }
+        }
         let loses_place = self.loses_place();
         let Some((id, prop)) = self.take_proposal() else {
             return;
@@ -670,6 +680,16 @@ impl ScanCraftApp {
         if let Some(why) = self.keep_both_blocked() {
             self.say(Tone::Warning, why);
             return;
+        }
+        // The pass may have changed since the run: a part that could not be read (an Undo to such
+        // a state brings it back) would be missing in the result, or be put back over it by a
+        // save — the new settings carry the unread entries over (`RunResult::meta`).
+        if let Some(id) = self.track_again.as_ref().map(|c| c.pass) {
+            if let Some(why) = self.passes.iter().find(|p| p.id == id).and_then(|p| p.track_again_unread()) {
+                self.track_again = None;
+                self.say(Tone::Warning, format!("Track Again: {why}"));
+                return;
+            }
         }
         let Some((id, prop)) = self.take_proposal() else {
             return;

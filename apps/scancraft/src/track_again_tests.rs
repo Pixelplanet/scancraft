@@ -4373,3 +4373,36 @@ fn tracked_again_row_keyframe_decides_by_session_not_by_the_device_clock() {
     assert_eq!(old.row_keyframe(&covered), None);
     assert_eq!(old.row_keyframe(&continued), None);
 }
+
+/// Same gap as Check Pass's Use the Result (review follow-up): Replace refuses when the state
+/// changed meanwhile — a part that could not be read appeared after the run started (an Undo to
+/// such a state brings it back, and the new settings carry the unread entries over). The waiting
+/// result is dropped and the pass stays untouched.
+#[test]
+fn replace_with_tracked_refuses_when_an_unread_part_appeared_meanwhile() {
+    let dir = temp_dir("again-unread-meanwhile");
+    let mut app = recording_app_motion(&dir, MockMotion::default());
+    let id = capture_pass(&mut app, plain(TrackingMode::Feature, TurntableMode::HandheldFreeform), 30);
+    track(&mut app, id);
+    let before: Vec<Transform> = poses(app.passes.iter().find(|p| p.id == id).unwrap());
+    // The state changed meanwhile: a part of the pass could not be read.
+    app.passes
+        .iter_mut()
+        .find(|p| p.id == id)
+        .unwrap()
+        .meta
+        .unread
+        .push(crate::app::unread::UnreadPart {
+            part: crate::app::unread::Part::Cleaned,
+            files: vec![format!("pass-{id}/cleaned.ply")],
+            entry: None,
+            entries: Vec::new(),
+        });
+    app.replace_with_tracked();
+    assert!(app.status.contains("could not be read"), "{}", app.status);
+    assert!(!app.track_again_waits(), "the waiting result is dropped");
+    let after: Vec<Transform> = poses(app.passes.iter().find(|p| p.id == id).unwrap());
+    assert_eq!(after, before, "the pass is untouched");
+    release(&mut app);
+    let _ = std::fs::remove_dir_all(&dir);
+}
