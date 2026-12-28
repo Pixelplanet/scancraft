@@ -174,7 +174,7 @@ impl BundleContents {
     }
 }
 
-fn pass_id(dir: &str) -> Option<u32> {
+pub(crate) fn pass_id(dir: &str) -> Option<u32> {
     dir.strip_prefix("pass-")?.parse().ok()
 }
 
@@ -603,6 +603,10 @@ pub fn save_back(work_dir: &Path, source: &Path, recorded: &[EntryState], dest: 
 enum Source {
     File { path: PathBuf, size: u64, mtime_ns: u64 },
     Bytes(Vec<u8>),
+    /// The project file with the entries of files the bundle leaves out removed: the stripped
+    /// bytes go into the bundle, but the state recorded for the working folder is the file's own
+    /// (the folder keeps its full project file), so a clean save shows no unsaved change.
+    Stripped { file: PathBuf, size: u64, mtime_ns: u64, bytes: Vec<u8> },
     /// An entry of the source bundle, with the state it matches.
     Raw { entry: BundleEntry, state: EntryState },
 }
@@ -617,6 +621,7 @@ impl Planned {
         match &self.source {
             Source::File { size, .. } => *size,
             Source::Bytes(b) => b.len() as u64,
+            Source::Stripped { bytes, .. } => bytes.len() as u64,
             Source::Raw { entry, .. } => entry.compressed_size,
         }
     }
@@ -734,7 +739,22 @@ fn write(
     let mut report = BundleReport { path: dest.to_path_buf(), ..Default::default() };
     let mut left_out: BTreeMap<Item, LeftOut> = BTreeMap::new();
     let project_walked = files.iter().find(|f| f.rel == file_name).ok_or_else(|| IoError::Parse(format!("{} is not in {}", file_name, root.display())))?;
-    let mut plan = vec![plan_file(project_walked, &project_entry)?];
+    // A bundle that leaves the results out must not name them either: the project file it carries
+    // lists only what is inside, so opening it warns about nothing that was left out on purpose
+    // and saving it again carries no entries for them. The folder's own project file is not
+    // touched; with the results included every entry stays (a really missing file still warns).
+    let project_plan = if !contents.results && parsed.outputs.iter().any(|o| classify(&o.file, &raw_paths) == Some(Item::Results)) {
+        let mut stripped = parsed.clone();
+        stripped.outputs.retain(|o| classify(&o.file, &raw_paths) != Some(Item::Results));
+        let bytes = serde_json::to_vec_pretty(&stripped).map_err(|e| IoError::Parse(e.to_string()))?;
+        Planned {
+            name: project_entry.clone(),
+            source: Source::Stripped { file: project_walked.path.clone(), size: project_walked.size, mtime_ns: project_walked.mtime_ns, bytes },
+        }
+    } else {
+        plan_file(project_walked, &project_entry)?
+    };
+    let mut plan = vec![project_plan];
     for f in &files {
         if f.rel == file_name || (!f.rel.contains('/') && project::has_extension(Path::new(&f.rel), PROJECT_EXTENSION)) {
             continue;
@@ -791,6 +811,15 @@ fn write(
                     zw.start_file(p.name.clone(), zip_options(bytes.len() as u64, fsutil::system_ns(std::time::SystemTime::now()))).map_err(z)?;
                     zw.write_all(bytes)?;
                     manifest_entries.push(ManifestEntry { path: p.name.clone(), size: bytes.len() as u64, sha256: Some(hex(&Sha256::digest(bytes))) });
+                    report.written += 1;
+                }
+                Source::Stripped { file, size, mtime_ns, bytes } => {
+                    zw.start_file(p.name.clone(), zip_options(bytes.len() as u64, *mtime_ns)).map_err(z)?;
+                    zw.write_all(bytes)?;
+                    manifest_entries.push(ManifestEntry { path: p.name.clone(), size: bytes.len() as u64, sha256: Some(hex(&Sha256::digest(bytes))) });
+                    // The state of the working folder's own file, not of the stripped bytes.
+                    let copied = copy_hashing(&mut File::open(file)?, &mut io::sink(), u64::MAX).map_err(|e| IoError::Io(e.unwrap_or_else(|e| e)))?;
+                    states.push(EntryState { path: p.name.clone(), size: *size, mtime_ns: *mtime_ns, crc32: copied.crc32, sha256: copied.sha256 });
                     report.written += 1;
                 }
                 Source::Raw { entry, state } => {
@@ -1440,6 +1469,53 @@ pub(crate) mod tests {
             });
             assert!(outcome.is_ok(), "panic with byte {at} damaged");
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Review finding: a bundle saved without the results carried the project file verbatim, so
+    /// its `outputs` entries named files the bundle had left out on purpose — opening it warned
+    /// about them as unreadable and every later save carried the phantom entries. Now the bundled
+    /// project file lists only what is inside; the folder's own project file is untouched, and a
+    /// bundle saved WITH the results keeps its entries (a really missing file still warns).
+    #[test]
+    fn a_bundle_without_results_carries_no_entries_for_them() {
+        let dir = temp("no-results");
+        let project_dir = sample_project(&dir.join("Bracket"));
+        // Name the results in the project file (sample_project leaves the list empty).
+        let located = project::locate(&project_dir).unwrap();
+        let mut parsed = project::read_project_file(&located.file).unwrap();
+        parsed.outputs = vec![
+            project::OutputRecord { kind: "merged".into(), file: "outputs/merged.ply".into(), points: 10, passes: vec![1] },
+            project::OutputRecord { kind: "mesh".into(), file: "outputs/mesh.ply".into(), points: 5, passes: vec![1] },
+        ];
+        fs::write(&located.file, serde_json::to_vec_pretty(&parsed).unwrap()).unwrap();
+
+        // Without the results: the bundled project file names none, the folder's own file keeps them.
+        let bundle_path = dir.join("Bracket.scancraftz");
+        let contents = BundleContents { results: false, ..BundleContents::default() };
+        write_bundle(&project_dir, &bundle_path, &contents).unwrap();
+        let carried = Bundle::open(&bundle_path).unwrap().read_project().unwrap();
+        assert!(carried.outputs.is_empty(), "the bundle names no results it does not hold: {:?}", carried.outputs);
+        let on_disk = project::read_project_file(&project::locate(&project_dir).unwrap().file).unwrap();
+        assert_eq!(on_disk.outputs.len(), 2, "the folder keeps its own entries");
+
+        // With the results: the entries stay (a really missing file still warns on open).
+        let full_path = dir.join("Full.scancraftz");
+        write_bundle(&project_dir, &full_path, &BundleContents::default()).unwrap();
+        let carried_full = Bundle::open(&full_path).unwrap().read_project().unwrap();
+        assert_eq!(carried_full.outputs.len(), 2, "a bundle with the results keeps its entries");
+
+        // A save back that leaves the results out strips the entries in the bundle but records the
+        // working folder's own project file state, so the project file shows no unsaved change.
+        let root = dir.join("root");
+        let mut work = crate::workdir::WorkFolder::open(&full_path, &root).unwrap();
+        work.save(&contents).unwrap();
+        let changed = work.changed_files().unwrap();
+        assert!(!changed.iter().any(|c| c.ends_with(".scancraft")), "the project file is not an unsaved change: {changed:?}");
+        let carried2 = Bundle::open(&full_path).unwrap().read_project().unwrap();
+        assert!(carried2.outputs.is_empty(), "the saved bundle names no results: {:?}", carried2.outputs);
+        let own = project::read_project_file(&work.project_file().unwrap()).unwrap();
+        assert_eq!(own.outputs.len(), 2, "the working folder keeps its own project file");
         let _ = fs::remove_dir_all(&dir);
     }
 }
