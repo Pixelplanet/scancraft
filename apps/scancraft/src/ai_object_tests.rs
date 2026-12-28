@@ -479,6 +479,99 @@ fn cancel_closing_and_changing_the_tool_or_the_stage_and_undo_stop_the_run() {
     }
 }
 
+/// A frame of the pass discarded while the tool holds a found object: the tool held a copy of
+/// the old points, and Keep Object would write them back. The tool closes instead.
+#[test]
+fn discarding_a_frame_closes_the_ai_object_tool_on_that_pass() {
+    let (mut app, _finder) = clean_app(&[true, true, true]);
+    app.open_tool(Tool::AiSegment);
+    app.add_ai_pick(on_object());
+    finish_job(&mut app);
+    assert_eq!(state(&app), AiState::Found, "{}", app.status);
+    app.set_frame_discarded(1, 1, true);
+    assert!(app.tool.is_none() && app.ai_picking.is_none(), "the tool is closed: {}", app.status);
+    assert!(app.keep_object_blocked().is_some(), "no kept result can be applied: {}", app.status);
+    finish_job(&mut app);
+}
+
+#[test]
+fn discarding_a_frame_closes_the_isolate_object_tool_on_that_pass() {
+    let (mut app, _finder) = clean_app(&[true, true, true]);
+    app.open_tool(Tool::IsolateObject);
+    finish_job(&mut app);
+    assert!(app.object_picking.is_some() && app.tool == Some(Tool::IsolateObject), "{}", app.status);
+    app.set_frame_discarded(1, 1, true);
+    assert!(app.tool.is_none() && app.object_picking.is_none(), "the tool is closed: {}", app.status);
+    finish_job(&mut app);
+}
+
+/// Guard: a discard in another pass changes nothing the open tool holds.
+#[test]
+fn discarding_a_frame_of_another_pass_leaves_the_tool_open() {
+    let (mut app, _finder) = clean_app(&[true, true, true]);
+    add_scene(&mut app, 2, &[true, true]);
+    app.selection = Some(Node::Pass(1));
+    app.open_tool(Tool::AiSegment);
+    app.add_ai_pick(on_object());
+    finish_job(&mut app);
+    assert_eq!(state(&app), AiState::Found, "{}", app.status);
+    app.set_frame_discarded(2, 1, true);
+    assert!(app.tool == Some(Tool::AiSegment) && app.ai_picking.is_some(), "the tool stays open: {}", app.status);
+    assert_eq!(state(&app), AiState::Found);
+    finish_job(&mut app);
+}
+
+/// The connection pill went around close_tool: the run went on with its picks kept.
+#[test]
+fn the_connection_pill_closes_the_ai_object_tool_properly() {
+    let (mut app, finder) = clean_app(&[true, true, true]);
+    app.open_tool(Tool::AiSegment);
+    app.add_ai_pick(on_object());
+    all_pictures_begin(&mut app, &finder);
+    assert!(app.ai_job_running(), "the run is going");
+    let visible: Vec<bool> = app.passes.iter().map(|p| p.layer.visible).collect();
+    // A click on the connection pill, where it is drawn in the app bar.
+    let ctx = egui::Context::default();
+    scancraft_ui::fonts::install(&ctx);
+    let width = 1440.0;
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 900.0));
+    let at = egui::pos2(width - 20.0, scancraft_ui::kit::APP_BAR_HEIGHT / 2.0);
+    let run = |app: &mut ScanCraftApp, events: Vec<egui::Event>| {
+        let input = egui::RawInput { screen_rect: Some(screen), events, ..Default::default() };
+        let _ = crate::test_frame::run_ui(&ctx, input, |ui| crate::ui_shell::app_bar(app, ui));
+    };
+    run(&mut app, vec![]);
+    run(&mut app, vec![
+        egui::Event::PointerMoved(at),
+        egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() },
+    ]);
+    run(&mut app, vec![egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() }]);
+    assert_eq!(app.stage, Stage::Connect, "the pill opens Connect");
+    assert!(app.tool.is_none() && app.ai_picking.is_none(), "the pill closes the tool and its picks: {}", app.status);
+    assert_eq!(app.passes.iter().map(|p| p.layer.visible).collect::<Vec<_>>(), visible, "the passes are shown as before");
+    finder.hold.store(false, Ordering::SeqCst);
+    finish_job(&mut app);
+}
+
+/// Undo with an empty history had no step to undo, so it had no reason to stop the run.
+#[test]
+fn undo_with_nothing_to_undo_leaves_the_ai_run_going() {
+    let (mut app, finder) = clean_app(&[true; 20]);
+    assert!(!app.history.can_undo(), "the history is empty");
+    app.open_tool(Tool::AiSegment);
+    app.add_ai_pick(on_object());
+    all_pictures_begin(&mut app, &finder);
+    assert!(app.ai_job_running(), "the run is going");
+    app.undo();
+    assert!(
+        app.ai_job_running() && app.ai_picking.is_some() && app.tool == Some(Tool::AiSegment),
+        "undo with an empty history stops the run: {}",
+        app.status
+    );
+    finder.hold.store(false, Ordering::SeqCst);
+    finish_job(&mut app);
+}
+
 /// A save needs the one job slot the run holds: it is refused with a word, never started and lost.
 #[test]
 fn a_save_during_the_run_is_refused_and_leaves_nothing_saving() {

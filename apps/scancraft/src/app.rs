@@ -966,7 +966,10 @@ pub struct ScanCraftApp {
     pub solid_picking: Option<crate::model::SolidPicking>,
     /// The Plane Cut tool's plane while its card is open (`None` while the table is searched).
     pub plane_cut: Option<crate::plane_cut::PlaneCutState>,
-    /// The shown targets the last "Finding the table" job was started for.
+    /// The shown targets the last "Finding the table" job was started for. Cleared by
+    /// `plane_cut_points_replaced` when a target's points are replaced (also while its job
+    /// runs): `plane_cut_ready` reads the clearing as "the job's sample is old", and the
+    /// per-frame follow starts the search again. Points grown by a running capture clear nothing.
     pub plane_cut_started: Option<Vec<CleanTarget>>,
     /// What the last restore showed for want of anything shown (the merged model, or these
     /// passes), so that a Redo which brings a mesh back hides it again.
@@ -3740,6 +3743,9 @@ impl ScanCraftApp {
             p.meta.track_basis = Some(scancraft_io::live_mask::TrackBasis::Object);
             p.meta.turntable_region = None;
         }
+        // The pass's points are replaced wholesale (the capture restarts without its handheld
+        // points), not grown: an open Plane Cut looks for the table again, as on `passes_changed`.
+        self.plane_cut_points_replaced(&[id]);
         self.overlay = None;
         self.tracking = None;
         if self.capture == Capture::Running {
@@ -4192,11 +4198,14 @@ impl ScanCraftApp {
         self.plane_cut = None;
         self.solid_picking = None;
         self.solid_offsets = None;
+        // A check answer made on the old frames goes with them (no run or waiting result can
+        // exist here: the jump needs can_edit).
+        self.check_pass = None;
         // The kept-open places belong to the restored state (an orientation step moves them
         // with the frame).
         self.solid_keep = s.solid_keep;
         self.project.unread.outputs = s.unread_outputs;
-        if matches!(self.tool, Some(Tool::IsolateObject | Tool::AiSegment | Tool::Datums | Tool::Scale(_) | Tool::PlaneCut)) {
+        if matches!(self.tool, Some(Tool::IsolateObject | Tool::AiSegment | Tool::Datums | Tool::Scale(_) | Tool::PlaneCut | Tool::PointPairs(_))) {
             self.tool = None;
         }
         let merged_visible = self.merged.as_ref().is_none_or(|m| m.layer.visible);
@@ -4523,9 +4532,11 @@ impl ScanCraftApp {
     }
 
     pub fn undo(&mut self) {
-        if !self.undo_stops_ai_object() {
-            self.jump_history(-1);
+        // Only a step that can be undone is a reason to stop the run.
+        if self.history.can_undo() && self.undo_stops_ai_object() {
+            return;
         }
+        self.jump_history(-1);
     }
 
     pub fn redo(&mut self) {
@@ -4813,6 +4824,12 @@ impl ScanCraftApp {
         // An open Track Again card without a run or a result closes too.
         if self.track_again.as_ref().is_some_and(|c| c.run.is_none() && c.proposal.is_none()) {
             self.track_again = None;
+        }
+        // An open Check Pass card without a run or a waiting result closes too: properties()
+        // draws it before the tool's own card, so it would hide the tool opened now. Save (a
+        // file tool) is drawn over it; a running check or a waiting result is never dropped.
+        if !tool.is_file() && !self.check_pass_waits() && self.check_pass.as_ref().is_some_and(|c| c.run.is_none()) {
+            self.check_pass = None;
         }
         if let Tool::Export(format) = tool {
             // A ribbon button or menu entry is a choice of its own.
@@ -5971,6 +5988,13 @@ impl ScanCraftApp {
     pub fn queue_imports(&mut self, paths: Vec<std::path::PathBuf>) {
         self.pending_imports.extend(paths);
         self.next_import();
+        // Held back by a waiting decision: say when the files come in, not nothing at all.
+        if !self.pending_imports.is_empty() {
+            if let Some(why) = self.result_first() {
+                let n = self.pending_imports.len();
+                self.say(Tone::Normal, format!("{} file{} come{} in after the decision · {why}", n, if n == 1 { "" } else { "s" }, if n == 1 { "s" } else { "" }));
+            }
+        }
     }
 
     /// Opens a native file / folder dialog; its answer is handled by `poll_picker`.
@@ -6093,7 +6117,9 @@ impl ScanCraftApp {
             let _ = ai.drain_decoded();
         }
         self.next_import();
-        if self.tabs_held().is_none() {
+        // An open waits for the imports queued ahead of it: files held back for this tab would
+        // land in the newly opened one.
+        if self.tabs_held().is_none() && self.pending_imports.is_empty() {
             match self.pending_open.pop_front() {
                 Some(crate::storage::OpenRequest::Path(p)) => self.open_project(p),
                 Some(crate::storage::OpenRequest::Recover(d)) => self.recover_project(d),
@@ -10124,6 +10150,23 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn undo_closes_point_pairs_with_its_picks() {
+        let mut app = app();
+        add_fixed_pass(&mut app, 1, table_and_block(), Transform::default());
+        add_fixed_pass(&mut app, 2, table_and_block(), Transform::default());
+        // Point Pairs open on pass 2, with a pick set.
+        app.open_tool(Tool::PointPairs(2));
+        assert!(app.picking.is_some(), "{}", app.status);
+        app.picking.as_mut().expect("picking").pairs.push((Some(Vec3::ZERO), Some(Vec3::ZERO)));
+        // An undoable step that does not touch the points.
+        app.rename_pass(2, "Renamed");
+        app.undo();
+        assert!(app.status.contains("Undid"), "the undo happened: {}", app.status);
+        assert!(app.tool.is_none(), "undo closes the Point Pairs tool: {}", app.status);
+        assert!(app.picking.is_none(), "and its picks are gone");
+    }
+
+    #[test]
     fn a_stale_kept_open_mark_reports_that_it_could_not_cut() {
         let mut app = app();
         add_fixed_pass(&mut app, 1, plate_with_dark_hole(), Transform::default());
@@ -11445,6 +11488,96 @@ pub(crate) mod tests {
         app.switch_tab(1);
         app.undo();
         assert!(app.passes.is_empty());
+    }
+
+    /// An app with a recorded pass whose Track Again result waits for a decision.
+    fn app_with_waiting_track_again(dir: &std::path::Path) -> (ScanCraftApp, u32) {
+        let mut app = recording_app_motion(dir, scancraft_driver::mock::MockMotion::default());
+        let config = scancraft_driver::ScanConfig {
+            tracking: scancraft_driver::TrackingMode::Feature,
+            turntable_mode: scancraft_driver::TurntableMode::HandheldFreeform,
+            color_texture: false,
+            ..scancraft_driver::ScanConfig::default()
+        };
+        let id = capture_pass(&mut app, config, 20);
+        recorded(&app, id);
+        app.open_track_again(id);
+        assert!(app.track_again.is_some(), "{}", app.status);
+        app.run_track_again();
+        wait_for_jobs(&mut app, JOB_LIMIT);
+        assert!(app.track_again_waits(), "{}", app.status);
+        (app, id)
+    }
+
+    #[test]
+    fn a_project_picked_while_a_result_waits_opens_in_its_own_tab() {
+        let dir = temp_dir("pending-open-result");
+        let work = temp_dir("pending-open-result-work");
+        // A project to open, written by a second app that lets its lock go with it.
+        {
+            let mut other = app();
+            add_fixed_pass(&mut other, 1, table_and_block(), Transform::default());
+            other.save_project(dir.clone());
+            finish_job(&mut other);
+            release(&mut other);
+        }
+        let (mut app, _id) = app_with_waiting_track_again(&work);
+        assert_eq!(app.tabs.len(), 1);
+        // The open is not lost while the result waits: it opens into a tab of its own.
+        app.request_open(crate::storage::OpenRequest::Path(dir.clone()));
+        for _ in 0..20 {
+            app.poll_jobs();
+            if app.busy.is_none() && app.pending_open.is_empty() {
+                break;
+            }
+            finish_job(&mut app);
+        }
+        assert_eq!(app.tabs.len(), 2, "the project opened in its own tab: {}", app.status);
+        assert_eq!(app.passes.len(), 1, "the opened project is shown: {}", app.status);
+        // The result stays with its tab.
+        app.switch_tab(0);
+        assert!(app.result_waits(), "the waiting result is still with its tab: {}", app.status);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn imports_held_back_by_a_waiting_result_name_the_decision() {
+        let dir = temp_dir("import-held-by-result");
+        let (mut app, _id) = app_with_waiting_track_again(&dir);
+        let file = write_scan(&dir);
+        app.queue_imports(vec![file]);
+        // Nothing is imported while the decision waits, and the status says when it comes in.
+        assert!(app.busy.is_none() && app.passes.len() == 1, "nothing is imported while the result waits: {}", app.status);
+        assert!(
+            app.status.contains(super::track_again_ops::TRACK_AGAIN_FIRST),
+            "the status names the decision: {}",
+            app.status
+        );
+        assert_eq!(app.tabs_blocked().as_deref(), Some(super::track_again_ops::TRACK_AGAIN_FIRST));
+        // After the decision the file comes into the same tab.
+        app.reject_tracked();
+        app.poll_jobs();
+        finish_job(&mut app);
+        assert_eq!(app.passes.len(), 2, "the queued file is imported after the decision: {}", app.status);
+    }
+
+    #[test]
+    fn add_passes_refuses_while_the_other_tabs_capture_is_finishing() {
+        let mut app = app();
+        add_fixed_pass(&mut app, 1, table_and_block(), Transform::default());
+        // The source tab's worker is still writing the last frames (the same Arc the parked
+        // tab keeps).
+        let workers = app.scan_workers.clone();
+        workers.begin(1);
+        app.new_tab();
+        app.add_tab_passes(0);
+        assert!(app.busy.is_none() && app.passes.is_empty(), "nothing is copied while the worker runs: {}", app.status);
+        assert!(app.status.contains("still being finished"), "the reason is shown: {}", app.status);
+        // As soon as the worker has ended it works, without visiting the other tab.
+        workers.end(1);
+        app.add_tab_passes(0);
+        finish_job(&mut app);
+        assert_eq!(app.passes.len(), 1, "added once the worker ended: {}", app.status);
     }
 
     #[test]
@@ -14604,6 +14737,21 @@ pub(crate) mod tests {
         assert!(app.plane_cut.is_some(), "{}", app.status);
     }
 
+    /// Polls until the running table search's FIRST answer is in (the card state appears), as
+    /// the app's own poll loop does. Unlike `finish_job` it stops at that answer: what the
+    /// per-frame follow does with it (start the next search or not) is what the test judges.
+    fn wait_for_first_table_answer(app: &mut ScanCraftApp) {
+        let t0 = Instant::now();
+        while app.plane_cut.is_none() && t0.elapsed() < JOB_LIMIT {
+            app.poll_jobs();
+            if app.busy.is_none() && app.plane_cut.is_none() {
+                break; // the job ended without an answer (a failure)
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(app.plane_cut.is_some(), "the first search did not answer: {}", app.status);
+    }
+
     #[test]
     fn plane_cut_starts_on_the_table() {
         let mut app = app();
@@ -14631,6 +14779,185 @@ pub(crate) mod tests {
         assert!(app.passes[0].meta.table_cut.is_some_and(|t| t.margin_mm == 0.5 && t.plane.normal.dot(Vec3::Z) > 0.9999));
         assert!(app.plane_cut.is_none() && app.tool.is_none());
         assert!(app.status.contains("points below the plane removed"), "{}", app.status);
+    }
+
+    /// Review fix for B3: the points of a shown pass change while Plane Cut is open (frames
+    /// discarded, a check applied, Undo; `passes_changed` is the one entry point for that). The
+    /// card held the sample, the surface and the counts made on the old points, and
+    /// `start_plane_cut_with` returned early because the shown targets are unchanged, so the
+    /// table was never looked for again and the card claimed to delete more points than exist.
+    /// Now the search runs again and the counts follow the new points.
+    #[test]
+    fn plane_cut_looks_for_the_table_again_when_a_shown_pass_loses_points() {
+        let mut app = app();
+        add_fixed_pass(&mut app, 1, plate_with_clutter(4.0), Transform::default());
+        app.settings.plane_isolate = false;
+        open_plane_cut(&mut app);
+        let (_, total_before, _) = app.plane_counts().unwrap();
+        // The clutter is gone, the table and the plate are still there.
+        let kept: Vec<Point3D> = app.passes[0].layer.cloud.points.iter().filter(|p| p.position[2] < 2.5).cloned().collect();
+        assert!(kept.len() < total_before, "the scene loses points");
+        app.passes[0].layer = CloudLayer::new(PointCloud::from_points(kept.clone()), app.generation());
+        app.passes_changed(&[1], "Discarded frame 3");
+        assert_eq!(app.tool, Some(Tool::PlaneCut), "the tool stays open");
+        // The per-frame follow (at the end of poll_jobs) starts the search again; while it runs,
+        // Apply waits for the fresh counts instead of offering the stale ones.
+        app.poll_jobs();
+        assert!(app.busy.is_some(), "the table is looked for again: {}", app.status);
+        assert_eq!(app.plane_apply_blocked(), Some("Finding the table…"));
+        finish_job(&mut app);
+        let (_, total_after, _) = app.plane_counts().unwrap();
+        assert_eq!(total_after, kept.len(), "the count follows the new points, not the old ones");
+        assert_eq!(app.plane_apply_blocked(), None, "{}", app.status);
+    }
+
+    /// The same change with a plane the user placed: the search runs again on the new points and
+    /// the plane stays where the user put it (the must-keep of B3).
+    #[test]
+    fn plane_cut_keeps_a_placed_plane_when_a_shown_pass_loses_points() {
+        let mut app = app();
+        add_fixed_pass(&mut app, 1, plate_with_clutter(4.0), Transform::default());
+        app.settings.plane_isolate = false;
+        open_plane_cut(&mut app);
+        app.raise_plane(2.0);
+        let placed_offset = app.plane_cut.as_ref().unwrap().offset_mm;
+        assert!(app.plane_cut.as_ref().unwrap().placed_by_user(), "the user moved the plane");
+        let kept: Vec<Point3D> = app.passes[0].layer.cloud.points.iter().filter(|p| p.position[2] < 2.5).cloned().collect();
+        app.passes[0].layer = CloudLayer::new(PointCloud::from_points(kept.clone()), app.generation());
+        app.passes_changed(&[1], "Discarded frame 3");
+        app.poll_jobs();
+        assert!(app.busy.is_some(), "the table is looked for again: {}", app.status);
+        finish_job(&mut app);
+        let s = app.plane_cut.as_ref().unwrap();
+        assert_eq!(s.offset_mm, placed_offset, "the plane stays where the user put it");
+        assert!(app.status.contains("the plane stays where you put it"), "{}", app.status);
+        let (_, total_after, _) = app.plane_counts().unwrap();
+        assert_eq!(total_after, kept.len(), "the count follows the new points");
+    }
+
+    /// The points change while the "Finding the table" job runs (a check result applied
+    /// mid-job): the job holds the clouds it started with, so its answer must not be taken as
+    /// fresh — the follow starts the search again on the current points.
+    #[test]
+    fn plane_cut_re_searches_when_the_points_change_while_the_job_runs() {
+        let mut app = app();
+        add_fixed_pass(&mut app, 1, plate_with_clutter(4.0), Transform::default());
+        app.settings.plane_isolate = false;
+        app.open_tool(Tool::PlaneCut);
+        assert!(app.busy.is_some(), "the first search is running");
+        let kept: Vec<Point3D> = app.passes[0].layer.cloud.points.iter().filter(|p| p.position[2] < 2.5).cloned().collect();
+        app.passes[0].layer = CloudLayer::new(PointCloud::from_points(kept.clone()), app.generation());
+        app.passes_changed(&[1], "Discarded frame 3");
+        finish_job(&mut app);
+        assert_eq!(
+            app.plane_cut.as_ref().unwrap().total,
+            kept.len(),
+            "the state was made on the current points, not the ones the first job held"
+        );
+        assert_eq!(app.plane_apply_blocked(), None, "{}", app.status);
+    }
+
+    /// Second review of Part B, the one finding: with Plane Cut open during a live capture,
+    /// every frame grows the pass (`poll_updates` appends the fused points; no `passes_changed`),
+    /// and `plane_cut_ready` judged a job's answer stale by comparing point totals — so each
+    /// answer cleared `plane_cut_started` and the follow started the next search in the same
+    /// poll. The searches ran back to back next to tracking and the busy pill hid capture
+    /// warnings. Growth alone must not invalidate an answer: only a replacement of the points
+    /// (`plane_cut_points_replaced`) does. Fails on the totals check: the follow starts the
+    /// second search in the same poll that takes the first answer.
+    #[test]
+    fn plane_cut_does_not_search_back_to_back_while_a_capture_grows_the_pass() {
+        let mut app = app();
+        add_fixed_pass(&mut app, 1, plate_with_clutter(4.0), Transform::default());
+        app.settings.plane_isolate = false;
+        app.open_tool(Tool::PlaneCut);
+        assert!(app.busy.is_some(), "the first search is running");
+        // Live growth while the job runs, the way poll_updates appends a capture's new points:
+        // more table, no passes_changed.
+        let growth: Vec<Point3D> = (0..50).map(|i| Point3D::new([-149.0 + 2.0 * i as f32, -119.0, 0.0]).with_normal(Vec3::Z.to_array())).collect();
+        app.passes[0].layer.append(growth.clone());
+        wait_for_first_table_answer(&mut app);
+        assert!(app.busy.is_none(), "growth alone starts no new search: {}", app.status);
+        assert!(!app.plane_cut.as_ref().unwrap().points_stale, "the answer is taken as fresh");
+        // More growth, more polls: still no search, and nothing stale.
+        app.passes[0].layer.append(growth);
+        for _ in 0..5 {
+            app.poll_jobs();
+        }
+        assert!(app.busy.is_none(), "no back-to-back search while the pass grows: {}", app.status);
+        assert!(!app.plane_cut.as_ref().unwrap().points_stale);
+    }
+
+    /// The mid-job change with the points replaced by a different cloud of the SAME count (a
+    /// check result applied while the job runs can coincide in count): comparing totals misses
+    /// it — the answer looks fresh and `start_plane_cut_with` returns early, so no search ever
+    /// runs again and the card keeps the sample of points that no longer exist. The
+    /// `plane_cut_started` signal catches it. Fails on the totals check: no second search starts.
+    #[test]
+    fn plane_cut_re_searches_when_the_points_are_replaced_with_the_same_count_mid_job() {
+        let mut app = app();
+        add_fixed_pass(&mut app, 1, plate_with_clutter(4.0), Transform::default());
+        app.settings.plane_isolate = false;
+        app.open_tool(Tool::PlaneCut);
+        assert!(app.busy.is_some(), "the first search is running");
+        // A different cloud of the same length, 1000 mm to the side.
+        let moved: Vec<Point3D> = app.passes[0]
+            .layer
+            .cloud
+            .points
+            .iter()
+            .map(|p| Point3D::new([p.position[0] + 1000.0, p.position[1], p.position[2]]).with_normal(p.normal))
+            .collect();
+        let count = moved.len();
+        app.passes[0].layer = CloudLayer::new(PointCloud::from_points(moved), app.generation());
+        app.passes_changed(&[1], "Discarded frame 3");
+        wait_for_first_table_answer(&mut app);
+        assert!(app.busy.is_some(), "the table is looked for again on the replaced points: {}", app.status);
+        finish_job(&mut app);
+        let s = app.plane_cut.as_ref().unwrap();
+        assert!(!s.points_stale);
+        assert_eq!(s.total, count);
+        assert!(s.sample.iter().all(|p| p.x > 500.0), "the state was sampled on the replaced points, not the ones the first job held");
+        assert_eq!(app.plane_apply_blocked(), None, "{}", app.status);
+    }
+
+    /// The auto-turntable switch replaces the pass's points wholesale mid-capture (the capture
+    /// restarts without its handheld points) without a `passes_changed`: an open Plane Cut must
+    /// look for the table again all the same, so the switch calls `plane_cut_points_replaced`
+    /// like `passes_changed` does. Growth alone (the finding above) must not. Without the
+    /// switch's call the first answer is taken as fresh on the pre-switch points and no second
+    /// search starts.
+    #[test]
+    fn plane_cut_re_searches_when_the_auto_turntable_switch_replaces_the_points_mid_job() {
+        let mut app = app();
+        add_fixed_pass(&mut app, 1, plate_with_clutter(4.0), Transform::default());
+        app.settings.plane_isolate = false;
+        app.open_tool(Tool::PlaneCut);
+        assert!(app.busy.is_some(), "the first search is running");
+        // The switch's replacement layer: the scene 1000 mm to the side, without its left table
+        // strip (the restart brings fewer points than the handheld pass had).
+        let moved: Vec<Point3D> = app.passes[0]
+            .layer
+            .cloud
+            .points
+            .iter()
+            .filter(|p| p.position[0] > -100.0)
+            .map(|p| Point3D::new([p.position[0] + 1000.0, p.position[1], p.position[2]]).with_normal(p.normal))
+            .collect();
+        let count = moved.len();
+        assert!(count < app.passes[0].layer.len(), "the switch brings fewer points");
+        let g = app.generation();
+        app.auto_start = Some((1, CloudLayer::new(PointCloud::from_points(moved), g), 0, 0));
+        app.accept_auto_turntable(1);
+        assert_eq!(app.passes[0].layer.len(), count, "the switch replaced the points");
+        wait_for_first_table_answer(&mut app);
+        assert!(app.busy.is_some(), "the table is looked for again on the switched points: {}", app.status);
+        finish_job(&mut app);
+        let s = app.plane_cut.as_ref().unwrap();
+        assert!(!s.points_stale);
+        assert_eq!(s.total, count);
+        assert!(s.sample.iter().all(|p| p.x > 500.0), "the state was sampled on the switched points, not the ones the first job held");
+        assert_eq!(app.plane_apply_blocked(), None, "{}", app.status);
     }
 
     /// The safety net: the review's table-less object's flat top passes `find_table`, but the cut

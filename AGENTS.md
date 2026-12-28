@@ -1623,3 +1623,34 @@ driver 71 + revopoint 213, app 1013 passed, Windows cross-check exit 0. No Windo
   back" also acted on passes with a found platter, where no colour matches reach the tracker, so one lost picture lost the
   rest (0 of 27 pictures, versions 1 to 3 all 27). It now acts only where the joint fit does; there version 4 places every
   picture as version 3. Last section of `docs/reports/2026-12-28-turntable-firm.md`, with two low points left open.
+- 2026-12-28 (agent pool, branch `agent/j-20261228-085945-a4f5`) — **Part B: tool states, windows and guards**
+  (`docs/reports/2026-12-28-tool-states.md`): eight reviewed faults fixed, each with a test seen failing on the old
+  code first — `open_tool` drops an idle Check Pass card so a new tool's card is not hidden (B1); undo/redo and a
+  history jump close Point Pairs and the Check Pass card (B2); `passes_changed` closes the tools that hold copies of
+  a changed pass's points, before `drop_results` (B3); the connection pill and the workspace card close the tool
+  through `close_tool`, and undo with an empty history leaves the AI run going (B4); a project picked while a result
+  waits opens in its own tab instead of being dropped between `request_open` and `poll_jobs` (B5); imports held back
+  by a waiting result name the decision in the status and in `tabs_blocked` (B6); Add Passes refuses while the source
+  tab's capture is still draining (`scan_workers.running`, not the parked tab's `pending_final`) (B7); Align and
+  Scale return `result_first()` while a result waits (B8). Full app suite 1214 passed, 0 failed, 41 ignored;
+  Windows cross-check exit 0 (needed `mingw-w64` for `zstd-sys`). No scanner, no GPU, no Windows window.
+- 2026-12-28 (agent pool, branch `agent/j-20261228-085945-a4f5`, run 3) — **Review fix for Part B's B3**:
+  Plane Cut looks for the table again when a shown pass's points change while the tool is open
+  (`PlaneCutState::points_stale`, plus a freshness check in `plane_cut_ready` for points changed while the
+  job runs; the early return in `start_plane_cut_with` and the exact-count cache had kept the card on the
+  old points forever, claiming to delete more points than exist). Three tests seen failing without their
+  fix first; the review's B6 note (imports were never queued, the fix adds the hold) verified and kept as
+  the brief prescribed. Report `docs/reports/2026-12-28-tool-states.md` "After the review". No scanner, no
+  GPU, no Windows window.
+- 2026-12-28 (agent pool, branch `agent/j-20261228-085945-a4f5`, run 5) — **Second-review fix:
+  Plane Cut no longer searches the table back to back during a live capture**
+  (`docs/reports/2026-12-28-tool-states.md`, "After the second review"): `plane_cut_ready` judged
+  a table job's answer stale by point total, and a running capture's appends changed the total
+  mid-job, so the follow restarted the search in the same poll (the review measured up to 69
+  searches per 20 s run, 99 % busy frames). Staleness now reads `plane_cut_started`, cleared only
+  by the new `plane_cut_points_replaced` — every wholesale replacement of a shown pass's points
+  (`passes_changed`, and the auto-turntable switch, newly paired) — so growth never re-searches,
+  a same-count replacement is caught, and the card still refreshes once at Stop. Three tests
+  (two seen failing on the old code, one pinning the switch's pairing, seen failing without it).
+  App suite 1220 passed, 0 failed, 41 ignored; Windows cross-check exit 0. No scanner, no GPU,
+  no Windows window.

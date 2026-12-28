@@ -995,6 +995,95 @@ fn a_waiting_result_blocks_what_track_agains_blocks() {
 }
 
 #[test]
+fn opening_a_tool_drops_an_idle_check_card_but_never_a_run_or_a_waiting_result() {
+    let dir = temp_dir("check-tool-card");
+    let (mut app, _motion, id) = pass_app(&dir, false);
+
+    // The open card alone hides the tool opened next: properties() draws it before the tool's
+    // own card. An idle card (nothing run, nothing answered) closes instead.
+    app.open_check_pass(id);
+    assert!(app.check_pass.is_some(), "{}", app.status);
+    app.open_tool(Tool::Outliers);
+    assert_eq!(app.tool, Some(Tool::Outliers));
+    assert!(
+        app.check_pass.is_none(),
+        "an idle check card must not hide the tool opened next: {}",
+        app.status
+    );
+
+    // A finished answer that waits for a decision is never dropped.
+    let n = keyframe_data(&app, id).len();
+    turn_frames(&mut app, id, n * 2 / 3..n, 6.0, false);
+    run_check(&mut app, id);
+    assert!(app.check_pass_waits());
+    app.open_tool(Tool::Outliers);
+    assert!(
+        app.check_pass.is_some() && app.check_pass_waits(),
+        "a waiting result stays when a tool opens: {}",
+        app.status
+    );
+    app.reject_check();
+    assert!(app.check_pass.is_none());
+
+    // A running check is never dropped either.
+    app.open_check_pass(id);
+    app.run_check_pass();
+    assert!(app.check_pass.as_ref().is_some_and(|c| c.run.is_some()), "{}", app.status);
+    app.open_tool(Tool::Outliers);
+    assert!(
+        app.check_pass.as_ref().is_some_and(|c| c.run.is_some()),
+        "a running check stays when a tool opens"
+    );
+    app.cancel_check_pass();
+    wait_for_jobs(&mut app, JOB);
+    if app.check_pass.is_some() {
+        app.reject_check();
+    }
+
+    // Save is a file tool, drawn over the card: the card and its answer survive it.
+    app.open_check_pass(id);
+    assert!(app.check_pass.is_some(), "{}", app.status);
+    app.open_tool(Tool::SaveProject);
+    assert!(app.check_pass.is_some(), "Save keeps the check card: {}", app.status);
+    app.close_tool();
+}
+
+#[test]
+fn undo_closes_the_check_card_with_its_answer() {
+    let dir = temp_dir("check-undo-card");
+    let (mut app, _motion, id) = pass_app(&dir, false);
+    // A good pass: the answer is read, it waits for nothing, so Undo can move.
+    run_check(&mut app, id);
+    assert!(app.check_pass.is_some() && !app.check_pass_waits(), "{}", app.status);
+    assert!(app.can_edit(), "{}", app.status);
+    // An undoable step that does not touch the frames.
+    app.rename_pass(id, "Renamed");
+    app.undo();
+    assert!(app.status.contains("Undid"), "the undo happened: {}", app.status);
+    assert!(app.check_pass.is_none(), "undo closes the check card and its answer: {}", app.status);
+}
+
+#[test]
+fn a_waiting_check_result_blocks_align_and_scale() {
+    let dir = temp_dir("check-blocks-align-scale");
+    let (mut app, _motion, id) = pass_app(&dir, false);
+    // An imported pass to scale (only an imported pass can be scaled).
+    let points: Vec<scancraft_core::Point3D> = (0..300).map(|i| scancraft_core::Point3D::new([i as f32, (i % 7) as f32, 0.0])).collect();
+    add_fixed_pass(&mut app, 90, points, Transform::default());
+    let n = keyframe_data(&app, id).len();
+    turn_frames(&mut app, id, n * 2 / 3..n, 6.0, false);
+    run_check(&mut app, id);
+    assert!(app.check_pass_waits());
+    // While the result waits, both name the decision.
+    assert_eq!(app.align_blocked(Some(90)).as_deref(), Some(CHECK_PASS_FIRST), "{}", app.status);
+    assert_eq!(app.scale_blocked(Some(90)).as_deref(), Some(CHECK_PASS_FIRST), "{}", app.status);
+    // After the decision both are free again.
+    app.reject_check();
+    assert_ne!(app.align_blocked(Some(90)).as_deref(), Some(CHECK_PASS_FIRST), "align is free after the decision: {}", app.status);
+    assert_ne!(app.scale_blocked(Some(90)).as_deref(), Some(CHECK_PASS_FIRST), "scale is free after the decision: {}", app.status);
+}
+
+#[test]
 fn colour_pictures_move_with_their_frames() {
     let dir = temp_dir("check-colour");
     let (mut app, _motion, id) = pass_app(&dir, true);
