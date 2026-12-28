@@ -875,11 +875,21 @@ fn the_same_object_as_the_last_pass_needs_that_pass() {
     app.choose_only_object(true);
     previewing(&mut app);
     app.trigger_live_ai(CLICK);
+    // Paced like `capture_pass` (review finding): unpaced, the simulator free-runs and what the
+    // worker stores depends on the load — this test failed in a busy run with its message lost.
+    let pace = MockPace::start(&app);
     app.start_scan();
     pump(&mut app, LIMIT, "the capture", &|a| a.capture == Capture::Running);
     let id = app.active_pass.unwrap();
-    pump(&mut app, LIMIT, "frames", &|a| logged(a, id) >= 3);
+    pump(&mut app, LIMIT, "frames", &|a| {
+        let done = logged(a, id);
+        if let Some(p) = &pace {
+            p.go_on(done, 3usize.saturating_sub(done));
+        }
+        done >= 3
+    });
     stop(&mut app, id);
+    drop(pace);
     assert!(app.same_object_as_last_pass());
     let ways: [(&str, fn(&mut ScanCraftApp, u32)); 2] = [("Clear All", |app, _| app.clear_session()), ("Delete", |app, id| app.delete_pass(id))];
     for (way, remove) in ways {
