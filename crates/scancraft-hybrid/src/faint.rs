@@ -27,12 +27,16 @@ const RADIUS: usize = 4;
 /// starts from: half of what a pixel needs that tracking may use.
 pub(crate) const MIN_TEXTURE: f32 = 1.0;
 
-/// How well the fringes of a window must agree (0 to 1) to move a speckle-matched pixel. Noise
-/// alone gives 0.1 to 0.2.
-const AGREE: f32 = 0.3;
+/// How many times what the same signals with random phases give the sum of a window must be to tell
+/// anything, however few pixels of it count (a small dark spot, a thin line). At this value its angle is
+/// good to about 0.2 radians, a third of a pixel: with less, the dots know better.
+const NOISE: f32 = 4.0;
 /// How far (pixels) they may move it: less than half a fringe, more than the speckle match errs.
 const REACH_PX: f32 = 4.0;
 const REACH_FRINGES: f32 = 0.4;
+/// Fringe amplitude, times what a pixel needs to read its phase, from which on one has no say in a window of
+/// faint ones. Where bright meets dark, the value between two pixels has the phase of the bright one.
+const BRIGHT: f32 = 1.5;
 /// Fringe phase (radians) the second correction may still find.
 const SETTLED: f32 = 0.5;
 
@@ -40,8 +44,7 @@ const SETTLED: f32 = 0.5;
 const ROUNDS: usize = 12;
 /// Nodes with a value a node needs around it (of 25) to be continued to.
 const LEAST_NODES: usize = 9;
-/// As [`AGREE`] and [`REACH_PX`], for a pixel the speckle match did not find.
-const CONTINUED_AGREE: f32 = 0.7;
+/// As [`REACH_PX`], for a pixel the speckle match did not find.
 const CONTINUED_REACH_PX: f32 = 1.0;
 /// Half width of the window the speckle is compared in there, the correlation it must reach, and
 /// by how much it must beat the one a fringe further on either side.
@@ -133,6 +136,8 @@ struct Pair<'a> {
     right: &'a Signal,
     pitch: &'a Pitch,
     speckle: (&'a RgbImage, &'a RgbImage),
+    /// Squared length of a signal that is too bright to have a say.
+    bright: f32,
     w: usize,
     h: usize,
 }
@@ -150,44 +155,68 @@ impl Pair<'_> {
         self.period(x, y, plane).map_or(0.0, |p| REACH_PX.min(REACH_FRINGES * p))
     }
 
-    /// Moves `plane` to where the fringes of the two pictures agree. Returns how far (pixels) and
-    /// how well they agree there (0 to 1). `None` without fringes.
-    /// Only the pixels `of` are looked at.
-    fn settle(&self, x: usize, y: usize, plane: &mut Plane, of: impl Fn(usize) -> bool) -> Option<(f32, f32)> {
+    /// Moves `plane` to where the fringes of the two pictures agree. Returns how far (pixels); `None`
+    /// without fringes, or where they hardly say more than noise.
+    fn settle(&self, x: usize, y: usize, plane: &mut Plane) -> Option<f32> {
         let per_px = self.pitch.at(lands(plane, x, 0.0, 0.0), y);
         self.period(x, y, plane)?;
         let (start, last) = (plane[0], (self.w - 1) as f32);
-        let (mut agree, mut off) = (0.0, 0.0f32);
+        let (mut clear, mut off) = (0.0, 0.0f32);
         for _ in 0..2 {
-            let (mut re, mut im, mut el, mut er) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+            let (mut re, mut im, mut noise) = (0.0f32, 0.0f32, 0.0f32);
             for yy in y.saturating_sub(RADIUS)..(y + RADIUS + 1).min(self.h) {
                 let (row, dy) = (yy * self.w, yy as f32 - y as f32);
                 for xx in x.saturating_sub(RADIUS)..(x + RADIUS + 1).min(self.w) {
                     let xr = lands(plane, x, xx as f32 - x as f32, dy);
-                    if xr < 0.0 || xr >= last || !of(row + xx) {
+                    if xr < 0.0 || xr >= last {
                         continue;
                     }
                     let (i, f) = (row + xr as usize, xr.fract());
                     let (l, a, b) = (self.left.0[row + xx], self.right.0[i], self.right.0[i + 1]);
+                    if [l, a, b].iter().any(|s| s[0] * s[0] + s[1] * s[1] > self.bright) {
+                        continue;
+                    }
                     let r = [a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f];
                     re += l[0] * r[0] + l[1] * r[1];
                     im += l[1] * r[0] - l[0] * r[1];
-                    el += l[0] * l[0] + l[1] * l[1];
-                    er += r[0] * r[0] + r[1] * r[1];
+                    noise += (l[0] * l[0] + l[1] * l[1]) * (r[0] * r[0] + r[1] * r[1]);
                 }
             }
-            if el * er <= 0.0 {
+            if noise <= 0.0 {
                 return None;
             }
-            agree = (re * re + im * im).sqrt() / (el * er).sqrt();
+            clear = ((re * re + im * im) / noise).sqrt();
             off = im.atan2(re);
             plane[0] -= off / per_px;
         }
         // Still far off after the first correction: that is not the pitch here.
-        if off.abs() > SETTLED {
+        if off.abs() > SETTLED || clear < NOISE {
             return None;
         }
-        Some((plane[0] - start, agree))
+        Some(plane[0] - start)
+    }
+
+    /// The plane `dots` of the speckle match, moved to where the fringes agree; as it is where they do not
+    /// tell, and [`NONE`] where they lie too far off for one of the two to be right.
+    fn corrected(&self, x: usize, y: usize, dots: Plane) -> Plane {
+        let mut plane = dots;
+        match self.settle(x, y, &mut plane) {
+            None => dots,
+            Some(moved) if moved.abs() <= self.reach(x, y, &plane) => plane,
+            Some(_) => NONE,
+        }
+    }
+
+    /// `plane`, continued from known surface to a place the speckle match left empty, if the fringes agree there
+    /// and the speckle clearly says that it is not the next fringe (at the pixels `new`).
+    /// `back` is how far the speckle was from the fringes when it was taken.
+    fn continued(&self, x: usize, y: usize, mut plane: Plane, back: f32, new: impl Fn(usize) -> bool) -> Option<Plane> {
+        self.settle(x, y, &mut plane).filter(|moved| moved.abs() <= CONTINUED_REACH_PX)?;
+        let period = self.period(x, y, &plane)?;
+        // (No answer for one of the three is no.)
+        let at = |by: f32| self.speckle_match(x, y, &plane, back + by, &new);
+        let own = at(0.0)?;
+        (own >= SPECKLE_MATCH && own >= at(period)? + SPECKLE_MARGIN && own >= at(-period)? + SPECKLE_MARGIN).then_some(plane)
     }
 
     /// How well the speckle pictures match on `plane` moved by `by` pixels, at the pixels `of` around `x`, `y`:
@@ -273,7 +302,8 @@ pub(crate) fn fill(known: &Known, speckle: (&RgbImage, &RgbImage), fringes: &Fri
         return None;
     }
     let pitch = Pitch::new(&right, w, h);
-    let pair = Pair { left: &left, right: &right, pitch: &pitch, speckle, w, h };
+    // (A signal is twice as long as the amplitude.)
+    let pair = Pair { left: &left, right: &right, pitch: &pitch, speckle, bright: (2.0 * BRIGHT * known.min_modulation).powi(2), w, h };
     let faint = |i: usize| known.modulation[i] < known.min_modulation;
 
     // The planes at every STEP-th pixel.
@@ -284,7 +314,7 @@ pub(crate) fn fill(known: &Known, speckle: (&RgbImage, &RgbImage), fringes: &Fri
         if !known.placed[i].is_nan() {
             return [known.placed[i], 0.0, 0.0];
         }
-        if !faint(i) || known.disparity[i].is_nan() {
+        if known.disparity[i].is_nan() {
             return NONE;
         }
         let samples = (y.saturating_sub(RADIUS)..(y + RADIUS + 1).min(h)).flat_map(|yy| (x.saturating_sub(RADIUS)..(x + RADIUS + 1).min(w)).map(move |xx| {
@@ -293,14 +323,7 @@ pub(crate) fn fill(known: &Known, speckle: (&RgbImage, &RgbImage), fringes: &Fri
             (xx as f32 - x as f32, yy as f32 - y as f32, known.disparity[i], weight)
         }));
         let Some(dots) = fit(samples, known.disparity[i], [(1.5, 16), (0.75, 24)]) else { return NONE };
-        let mut plane = dots;
-        match pair.settle(x, y, &mut plane, faint) {
-            // No fringes to go by: the speckle alone, averaged by the plane.
-            None => dots,
-            Some((_, agree)) if agree < AGREE => dots,
-            Some((moved, _)) if moved.abs() <= pair.reach(x, y, &plane) => plane,
-            Some(_) => NONE,
-        }
+        pair.corrected(x, y, dots)
     }).collect();
 
     // Continued into what the speckle match left empty.
@@ -310,11 +333,11 @@ pub(crate) fn fill(known: &Known, speckle: (&RgbImage, &RgbImage), fringes: &Fri
             .filter(move |&(c, r)| c >= 0 && r >= 0 && c < nw as isize && r < nh as isize)
             .map(move |(c, r)| r as usize * nw + c as usize)
     };
-    let open = |nodes: &[Plane], n: usize| nodes[n][0].is_nan() && {
+    let empty = |nodes: &[Plane], n: usize| nodes[n][0].is_nan() && {
         let i = n / nw * STEP * w + n % nw * STEP;
         faint(i) && known.disparity[i].is_nan()
     };
-    let mut edge: Vec<usize> = (0..nw * nh).into_par_iter().with_min_len(4096).filter(|&n| open(&nodes, n) && near(n).any(|m| !nodes[m][0].is_nan())).collect();
+    let mut edge: Vec<usize> = (0..nw * nh).into_par_iter().with_min_len(4096).filter(|&n| empty(&nodes, n) && near(n).any(|m| !nodes[m][0].is_nan())).collect();
     for _ in 0..ROUNDS {
         let added: Vec<(usize, Plane)> = edge.par_iter().with_min_len(32).filter_map(|&n| {
             let (c, r) = (n % nw, n / nw);
@@ -325,20 +348,12 @@ pub(crate) fn fill(known: &Known, speckle: (&RgbImage, &RgbImage), fringes: &Fri
                 ((cc as f32 - c as f32) * STEP as f32, (rr as f32 - r as f32) * STEP as f32, nodes[rr * nw + cc][0], 1.0)
             }));
             let start = near(n).map(|m| nodes[m][0]).find(|d| !d.is_nan())?;
-            let mut plane = fit(samples, start, [(2.0, LEAST_NODES), (1.0, LEAST_NODES)])?;
-            let (moved, agree) = pair.settle(x, y, &mut plane, faint)?;
-            if agree < CONTINUED_AGREE || moved.abs() > CONTINUED_REACH_PX {
-                return None;
-            }
+            let plane = fit(samples, start, [(2.0, LEAST_NODES), (1.0, LEAST_NODES)])?;
             // The new ground has to show the speckle itself: at an edge, the known side matches only too well.
             let new = |i: usize| faint(i) && nodes[i / w / STEP * nw + i % w / STEP][0].is_nan();
             let around = || (y.saturating_sub(SPECKLE_RADIUS)..(y + SPECKLE_RADIUS + 1).min(h)).flat_map(|yy| (x.saturating_sub(SPECKLE_RADIUS)..(x + SPECKLE_RADIUS + 1).min(w)).map(move |xx| yy * w + xx));
             let enough = around().filter(|&i| new(i)).count() >= SPECKLE_LEAST;
-            let (back, period) = (-shift(x, y), pair.period(x, y, &plane)?);
-            let at = |by: f32| pair.speckle_match(x, y, &plane, back + by, |i| if enough { new(i) } else { faint(i) });
-            let own = at(0.0)?;
-            let sure = own >= SPECKLE_MATCH && own >= at(period)? + SPECKLE_MARGIN && own >= at(-period)? + SPECKLE_MARGIN;
-            sure.then_some((n, plane))
+            Some((n, pair.continued(x, y, plane, -shift(x, y), |i| if enough { new(i) } else { faint(i) })?))
         }).collect();
         if added.is_empty() {
             break;
@@ -346,7 +361,7 @@ pub(crate) fn fill(known: &Known, speckle: (&RgbImage, &RgbImage), fringes: &Fri
         for &(n, plane) in &added {
             nodes[n] = plane;
         }
-        edge = added.iter().flat_map(|&(n, _)| near(n)).filter(|&n| open(&nodes, n)).collect();
+        edge = added.iter().flat_map(|&(n, _)| near(n)).filter(|&n| empty(&nodes, n)).collect();
         edge.sort_unstable();
         edge.dedup();
     }
@@ -356,18 +371,21 @@ pub(crate) fn fill(known: &Known, speckle: (&RgbImage, &RgbImage), fringes: &Fri
     let mut out = known.placed.to_vec();
     out.par_chunks_mut(w).with_min_len(16).enumerate().for_each(|(y, row)| {
         for (x, out) in row.iter_mut().enumerate() {
-            if !out.is_nan() || !faint(y * w + x) {
+            if !out.is_nan() || !faint(y * w + x) && known.disparity[y * w + x].is_nan() {
                 continue;
             }
             let (mut first, mut sum, mut n, mut all) = (f32::NAN, 0.0, 0.0, true);
             for r in y / STEP..=y.div_ceil(STEP).min(nh - 1) {
                 for c in x / STEP..=x.div_ceil(STEP).min(nw - 1) {
                     let p = nodes[r * nw + c];
+                    if p[0].is_nan() {
+                        all = false;
+                        continue;
+                    }
                     let d = p[0] + p[1] * (x as f32 - (c * STEP) as f32) + p[2] * (y as f32 - (r * STEP) as f32);
                     if first.is_nan() {
                         first = d;
                     }
-                    all &= !d.is_nan();
                     if (d - first).abs() <= 1.0 {
                         sum += d;
                         n += 1.0;
@@ -486,10 +504,35 @@ mod tests {
             // (The windows of the speckle match reach over the edge by three rows themselves.)
             assert!(beside.2 < 0.65 && beyond.2 < 0.001, "{name}: carried on over the edge: {beside:?} {beyond:?}");
         }
+        // Half a fringe further on the stripes themselves say no, once the bright side has no say in them.
+        let z = at(0.5);
+        let q = quality(&run(&near, z, 0.008, 0.03, 0.4, DotFill::FaintFringes), 300..560, 80..83, |_| z);
+        assert!(q.2 < 0.05, "{q:?}");
         // Behind the edge nothing at all: no light comes back.
         let nothing = run(&near, 300.0, 0.0, 0.0, 0.0, DotFill::FaintFringes);
         let q = quality(&nothing, 300..560, 83..98, |_| 300.0);
         assert!(q.0 == 0.0, "surface in empty air: {q:?}");
+    }
+
+    #[test]
+    fn nothing_hangs_between_two_dark_surfaces() {
+        let rig = wide();
+        let dark = |z: f32| painted(&render(&rig, |_| z), &rig, z, -400..1000, 0.06, 0.03, 0.4);
+        let (near, far) = (300.0, rig.depth_from_disparity(rig.disparity_from_depth(300.0) - 6.0).unwrap());
+        // Steps every 20 rows.
+        let (a, b) = (dark(near), dark(far));
+        let rows = |a: &RgbImage, b: &RgbImage| RgbImage { data: (0..W * H).map(|i| if i / W / 20 % 2 == 0 { a.data[i] } else { b.data[i] }).collect(), ..a.clone() };
+        let all = |a: &[RgbImage], b: &[RgbImage]| a.iter().zip(b).map(|(a, b)| rows(a, b)).collect();
+        let f = FringeImages { left: all(&a.2.left, &b.2.left), right: all(&a.2.right, &b.2.right) };
+        let (l, r) = (rows(&a.0, &b.0), rows(&a.1, &b.1));
+        let between = |fill| {
+            let d = hybrid_depth_filled(&l, &r, Some(&f), &rig, &params(fill)).1.unwrap();
+            let z: Vec<f32> = (12..148).flat_map(|y| (300..560).map(move |x| (x, y))).filter_map(|(x, y)| d.get_depth_mm(x, y)).collect();
+            (z.iter().filter(|z| **z > near + 1.0 && **z < far - 1.0).count(), z.len())
+        };
+        let (before, now) = (between(DotFill::WeakFringes), between(DotFill::FaintFringes));
+        println!("between {near} and {far}: {before:?} -> {now:?}");
+        assert!(now.1 > 25_000 && now.0 * 200 < now.1, "{now:?}");
     }
 
     #[test]
@@ -567,10 +610,10 @@ mod tests {
         let (right, left) = (fringes(-0.9), signal(W, H, |_, _| 3.0, |x, _| -0.9 * (x as f32 - 100.0)));
         let settled = |measured: f32| {
             let pitch = Pitch::new(&fringes(measured), W, H);
-            let pair = Pair { left: &left, right: &right, pitch: &pitch, speckle: (&a, &a), w: W, h: H };
-            pair.settle(300, 80, &mut [101.0, 0.0, 0.0], |_| true)
+            let pair = Pair { left: &left, right: &right, pitch: &pitch, speckle: (&a, &a), bright: 1e9, w: W, h: H };
+            pair.settle(300, 80, &mut [101.0, 0.0, 0.0])
         };
-        assert!(settled(-0.9).is_some_and(|(moved, agree)| (moved + 1.0).abs() < 0.05 && agree > 0.9));
+        assert!(settled(-0.9).is_some_and(|moved| (moved + 1.0).abs() < 0.05));
         assert!(settled(-0.35).is_none());
     }
 
@@ -588,7 +631,7 @@ mod tests {
         let right = signal(W, H, |_, _| 3.0, |x, _| per_px * x as f32);
         let left = signal(W, H, |_, _| 3.0, |x, _| per_px * (x as f32 - disparity));
         let pitch = Pitch::new(&right, W, H);
-        run(&Pair { left: &left, right: &right, pitch: &pitch, speckle, w: W, h: H })
+        run(&Pair { left: &left, right: &right, pitch: &pitch, speckle, bright: 1e9, w: W, h: H })
     }
 
     #[test]
@@ -630,16 +673,96 @@ mod tests {
     }
 
     #[test]
-    fn narrow_fringes_do_not_pull_a_plane_onto_the_next_one() {
-        // 7 pixels from one to the next; the dots are 3.6 pixels off, more than half of that.
+    fn the_fringes_move_the_plane_of_the_dots_only_where_they_can_be_right() {
         let a = speckle(5, 100, 40);
-        let (moved, reach) = with_pair((&a, &a), -0.9, 100.0, |p| {
-            let mut plane = [103.6, 0.0, 0.0];
-            let (moved, _) = p.settle(300, 80, &mut plane, |_| true).unwrap();
-            (moved, p.reach(300, 80, &plane))
-        });
-        assert!(moved > 3.0 && moved < REACH_PX, "it goes to the wrong one: {moved}");
-        assert!(moved > reach, "{moved} is let through ({reach})");
+        // The dots are 3.6 pixels off: nearer to the right fringe where one is 10.5 pixels wide, to the next where it is 7.
+        let corrected = |per_px: f32, dots: f32| with_pair((&a, &a), per_px, 100.0, |p| p.corrected(300, 80, [dots, 0.0, 0.0])[0]);
+        assert!((corrected(-0.6, 103.6) - 100.0).abs() < 0.05);
+        assert!(corrected(-0.9, 103.6).is_nan(), "moved to the wrong fringe: {}", corrected(-0.9, 103.6));
+        // Noise moves nothing, however few pixels of the window count: few agree with anything.
+        let mut seed = 3u32;
+        let mut random = || { seed = seed.wrapping_mul(1664525).wrapping_add(1013904223); (seed >> 16) as f32 / 32768.0 - 1.0 };
+        let pitch = Pitch::new(&signal(W, H, |_, _| 3.0, |x, _| -0.6 * x as f32), W, H);
+        for size in [1, 2, 4, 9] {
+            // One window beside the other, noise in a corner of each.
+            let mut noise = || Signal((0..W * H).map(|i| { let v = [random(), random()]; if (i % W) % 9 < size && (i / W) % 9 < size { v } else { [0.0; 2] } }).collect());
+            let (left, right) = (noise(), noise());
+            let pair = Pair { left: &left, right: &right, pitch: &pitch, speckle: (&a, &a), bright: 1e9, w: W, h: H };
+            let moved = (0..700).filter(|i| pair.corrected(148 + i % 50 * 9, 13 + i / 50 * 9, [99.0, 0.0, 0.0])[0] != 99.0).count();
+            assert!(moved < 3, "{moved} of 700 windows with {size} x {size} pixels of noise moved");
+        }
+    }
+
+    #[test]
+    fn the_surface_is_continued_only_where_the_dots_say_which_fringe_it_is() {
+        let (a, b) = (speckle(5, 100, 40), speckle(77, 100, 40));
+        let on = |s: (&RgbImage, &RgbImage), x: usize, plane: f32, back: f32| with_pair(s, -0.6, 100.0, |p| p.continued(x, 80, [plane, 0.0, 0.0], back, |_| true).map(|p| p[0]));
+        // The dots of the right picture are those of the left, 100 pixels on.
+        let right = RgbImage { data: (0..W * H).map(|i| a.data[i - i % W + (i % W + 100).min(W - 1)]).collect(), ..a.clone() };
+        assert!((on((&a, &right), 300, 100.4, 0.0).unwrap() - 100.0).abs() < 0.05);
+        assert!(on((&a, &b), 300, 100.4, 0.0).is_none(), "other dots");
+        assert!(on((&a, &right), 300, 100.0 + TAU / 0.6, 0.0).is_none(), "the next fringe");
+        assert!(on((&a, &right), 300, 101.5, 0.0).is_none(), "further than a step may go");
+        assert!(on((&a, &right), 300, 100.0, 3.0).is_none(), "dots from elsewhere");
+        // At the side of the right picture the next fringe cannot be compared.
+        assert!(on((&a, &right), 107, 100.0, 0.0).is_none());
+    }
+
+    /// `ground` with the pixels `on` of the left picture (and what the right camera sees there, `disparity` on) from `spots`.
+    fn with_spots(ground: &Scene, spots: &Scene, disparity: f32, on: impl Fn(i32, i32) -> bool) -> Scene {
+        let d = disparity.round() as i32;
+        let mix = |a: &RgbImage, b: &RgbImage, shift: i32| RgbImage { data: (0..W * H).map(|i| if on((i % W) as i32 + shift, (i / W) as i32) { b.data[i] } else { a.data[i] }).collect(), ..a.clone() };
+        let all = |a: &[RgbImage], b: &[RgbImage], shift| a.iter().zip(b).map(|(a, b)| mix(a, b, shift)).collect();
+        (mix(&ground.0, &spots.0, 0), mix(&ground.1, &spots.1, d), FringeImages { left: all(&ground.2.left, &spots.2.left, 0), right: all(&ground.2.right, &spots.2.right, d) })
+    }
+
+    #[test]
+    fn small_dark_spots_and_thin_lines_lie_in_the_surface_around_them() {
+        let rig = wide();
+        let bright = render(&rig, |_| 300.0);
+        let d = rig.disparity_from_depth(300.0);
+        for (name, stripes) in [("no stripes", 0.0), ("weak stripes", 0.02)] {
+            let dark = painted(&bright, &rig, 300.0, -400..1000, 0.5, stripes, 1.0);
+            for (w, h) in [(1, 1), (4, 4), (6, 6), (3, 1000)] {
+                let on = |x: i32, y: i32| x.rem_euclid(24) < w && y.rem_euclid(24) < h.min(24);
+                let scene = with_spots(&bright, &dark, d, on);
+                let off = |fill| {
+                    let map = hybrid_depth_filled(&scene.0, &scene.1, Some(&scene.2), &rig, &params(fill)).1.unwrap();
+                    let mut e: Vec<f32> = (12..148).flat_map(|y| (300..560).map(move |x| (x, y))).filter(|&(x, y)| on(x, y)).map(|(x, y)| map.get_depth_mm(x as u32, y as u32).map_or(f32::INFINITY, |z| (z - 300.0).abs())).collect();
+                    e.sort_by(f32::total_cmp);
+                    (e[e.len() * 95 / 100], e[e.len() * 995 / 1000])
+                };
+                let (before, now) = (off(DotFill::WeakFringes), off(DotFill::FaintFringes));
+                println!("{name}, {w} x {h}: 95 % and 99.5 % within {before:?} -> {now:?} mm");
+                // (A third of a pixel is what weak stripes may be off by, see NOISE.)
+                let weak = if stripes > 0.0 { 0.3 } else { 0.0 };
+                assert!(now.0 < before.0 + 0.05 + weak && now.1 < before.1 + 0.05 + 1.5 * weak, "{name}, {w} x {h}: {before:?} -> {now:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn what_the_dots_alone_filled_before_is_filled_still() {
+        let rig = wide();
+        // (A whole number of pixels apart, so that a line is as wide in both pictures.)
+        let z = rig.depth_from_disparity(rig.disparity_from_depth(300.0).round()).unwrap();
+        let scene = render(&rig, |_| z);
+        let share = |scene: &Scene, fill, on: &dyn Fn(i32, i32) -> bool| {
+            let map = hybrid_depth_filled(&scene.0, &scene.1, Some(&scene.2), &rig, &params(fill)).1.unwrap();
+            let of: Vec<bool> = (12..148).flat_map(|y| (300..560).map(move |x| (x, y))).filter(|&(x, y)| on(x, y)).map(|(x, y)| map.get_depth_mm(x as u32, y as u32).is_some_and(|v| (v - z).abs() < 1.0)).collect();
+            of.iter().filter(|b| **b).count() as f32 / of.len() as f32
+        };
+        // Paint at the limit: many pixels can read their phase, but so badly that they are at odds with each other.
+        let limit = painted(&scene, &rig, z, -400..1000, 0.07, 0.07, 1.0);
+        // And lines that can, too thin to hold their own against the paint around them, which cannot.
+        let dark = painted(&scene, &rig, z, -400..1000, 0.07, 0.03, 0.4);
+        let line = |x: i32, _: i32| x.rem_euclid(24) < 2;
+        let lines = with_spots(&dark, &scene, rig.disparity_from_depth(z), line);
+        for (name, scene, on) in [("at the limit", &limit, &(|_: i32, _: i32| true) as &dyn Fn(i32, i32) -> bool), ("lines", &lines, &line)] {
+            let (before, now) = (share(scene, DotFill::WeakFringes, on), share(scene, DotFill::FaintFringes, on));
+            println!("{name}: within 1 mm {before} -> {now}");
+            assert!(before > 0.3 && now > 0.9 * before, "{name}: {before} -> {now}");
+        }
     }
 
     #[test]
@@ -682,9 +805,9 @@ mod tests {
         let right = signal(w, h, |_, _| 3.0, |x, _| phase(x as f32));
         let left = signal(w, h, |_, _| 3.0, |x, _| phase(x as f32 - D));
         let (pitch, empty) = (Pitch::new(&right, w, h), RgbImage { width: w as u32, height: h as u32, channels: 1, data: vec![0; w * h] });
-        let pair = Pair { left: &left, right: &right, pitch: &pitch, speckle: (&empty, &empty), w, h };
+        let pair = Pair { left: &left, right: &right, pitch: &pitch, speckle: (&empty, &empty), bright: 1e9, w, h };
         let mut plane = [D + 1.5, 0.0, 0.0];
-        let (moved, agree) = pair.settle(430, 32, &mut plane, |_| true).expect("even fringes settle");
-        assert!((plane[0] - D).abs() < 0.05 && agree > 0.95, "moved {moved}, now {}, agreement {agree}", plane[0]);
+        let moved = pair.settle(430, 32, &mut plane).expect("even fringes settle");
+        assert!((plane[0] - D).abs() < 0.05, "moved {moved}, now {}", plane[0]);
     }
 }
