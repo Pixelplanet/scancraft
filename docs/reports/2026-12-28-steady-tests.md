@@ -20,6 +20,12 @@ count could not be met on this sandbox, the line says what was actually done):
 - [x] 6. Final checks: full app suite (1162/0, exit 0), no other crate touched,
   `cargo check --target x86_64-pc-windows-gnu -p scancraft --tests` exit 0 (§6).
 - [x] 7. AGENTS.md session line; report committed and pushed.
+- [x] 8. Review round (run 3): the review's three findings checked in the code, all held, each
+  fixed with a test that fails without it where one can be built (§7; commits `0da91bf7`,
+  `7d6c2843`, `3f14be11`, `b98c0e14`, `32bb5044`, `58919a8a`).
+- [x] 9. Review-round verification: targeted runs + rule-off proof + full app suite (1163/0) +
+  scancraft-io (146/0) + Windows cross check exit 0 + 10 busy rounds x 5 changed tests, 0
+  failures (§7).
 
 ## 0. Method and machine notes (measured, not assumed)
 
@@ -214,3 +220,96 @@ footprint (fix 2).
   installed on this sandbox for it (they were missing).
 - The busy after-runs and the quiet verification in §4/§5 ran the same test binary
   `cargo test` builds (direct execution, same `--skip discovery` filter).
+
+## 7. After the review (run 3, 2026-12-28/29)
+
+The independent review of `35fb1d06..5e32b627` returned three findings. Each was checked in the
+code; all three held, and each was fixed with a test that fails without the fix where one can be
+built. Commits: `0da91bf7` (finding 3), `7d6c2843` + `3f14be11` (finding 2), `b98c0e14` +
+`32bb5044` (finding 1), `58919a8a` (test strengthening).
+
+### Finding 1 (high): a named load flake neither fixed nor mentioned — holds, fixed
+
+- `results_do_not_outlive_a_change_of_their_passes_frames` (named as a load flake in
+  `2026-12-27-combined-fixes.md`, missing from this report): its last Continue ran with a
+  free-running simulator and waited on keyframe counts, so on a slow computer the worker dropped
+  frames and what is stored depended on the load; the pace fix could not reach it. Now paced under
+  `MockPace` like `continue_pass` (`b98c0e14`).
+- `the_same_object_as_the_last_pass_needs_that_pass` also captured unpaced and failed in the
+  builder's busy run with its message lost. Paced in `b98c0e14` — and that first pacing
+  **deadlocked**, reproduced twice (120 s pump timeout, "timed out waiting for frames: Capturing
+  pass 1"): a frame the live AI holds writes no log row until the AI has answered a *later*
+  picture, and the worker collects that answer in `ai.step` on the later frame, so a pace by log
+  rows never allowed the picture that would release the held frame. This is exactly the reviewer's
+  open assumption ("a paced capture whose rows are written only after later frames would now time
+  out") — it does happen; no suite run had caught it because the test was still unpaced. Fixed in
+  `32bb5044`: this capture paces by the frames the worker has **taken** from the scanner
+  (`record.total_frames().received`, written when `feed.next` takes a frame), one more than are
+  taken. Held frames do not stall it, and with at most one frame in flight none is dropped for a
+  newer one at any load. What is fused versus held still follows the AI's answer timing, as in a
+  real capture; no frame is lost to load. Rule-off evidence: paced by rows it failed 2 of 2 runs
+  (120 s timeout each); paced by frames taken it passed 7 of 7 runs (0.6-0.8 s each).
+- The ratchet explanation was never reproduced, and the report says so plainly (§2, §4): plain CPU
+  load on this sandbox never reproduced the Windows flakes (the ratchet needed a >3 s gap between
+  log rows), the ratchet is gone from the code, and the fix rests on the code evidence plus the
+  no-drop proof. The original busy-run failure messages were lost by the earlier run; the mechanism
+  (unpaced capture) is what is fixed, the exact original failures are not reproduced.
+- Other captures in `only_object_tests.rs` still run unpaced (free-running simulator); they were
+  not named in the finding and their assertions are count thresholds, not exact frames. Listed here
+  so this report does not overclaim.
+
+### Finding 2 (medium): Stop can lose colour pictures — holds, fixed
+
+- Traced and confirmed: pictures reach a pass only through `ScanUpdate.rgb_keyframes`; `stop_scan`
+  dropped the updates channel at once; the worker writes the tracking-log row before `try_send`;
+  pictures held in `carried_rgb_keyframes` after a full channel had no other copy. Points and
+  keyframes survive Stop (the app takes them from the tracker at collection); pictures had no copy
+  anywhere.
+- Fix (`7d6c2843`, hardened in `3f14be11`): a `LateUpdate` handover. The worker hands over the
+  update a closed channel returns, plus its carried state and the pipeline's not-yet-exported
+  pictures, when it ends; the channel forwarder hands over what still waits when the window drops
+  its end (close-then-drain: everything sent before the close is still drained, and a send that
+  loses the race fails with the update returned to the worker, which hands it over itself); the app
+  parks the channel (close, then drain) at every place that dropped it (stop, finish, disconnect,
+  preview stop); `take_tracker_state` collects the handover on the final snapshot, waiting bounded
+  (250 ms) for the forwarder first.
+- Test `stop_keeps_the_pictures_a_busy_window_did_not_take` (`7d6c2843`, strengthened in
+  `58919a8a` to a moving scanner so several pictures are in flight at Stop): two paced 12-frame
+  colour captures, one whose window polls updates and one whose window takes none; the pass must
+  end with the same picture count. Rule-off proof on the committed test: with
+  `ScanWorkers::put_late` switched to a no-op (every handover path dead — what the pre-fix code
+  did, dropping a closed channel's update), the test fails: "a window that took no updates loses no
+  picture at Stop (0 of 3)", left 0 right 3. With the fix it passes, polled 3 = busy 3,
+  deterministic over repeated runs. The rule-off state was never committed.
+- Known limits, stated: between the forwarder's `is_closed` check and its `place.send` there is a
+  nanosecond window in which one in-flight update can still be dropped (tokio's `Permit::send`
+  cannot return the value); every other path is closed by close-then-drain. A marker-map capture's
+  handover entries are never collected (map captures keep no pass) — bounded and tiny.
+- Note for the merge: this fix touches `apps/scancraft/src/worker.rs`, which the original brief
+  asked not to touch. It cannot be fixed app-side only — the worker's carried pictures and the
+  update a closed channel returns are loss paths that exist only in the worker. The changes are
+  additive and confined to those drop paths.
+
+### Finding 3 (low): the pace can still overshoot — holds, fixed
+
+- Confirmed by reading: the caller computed `left` from one read of the rows and `go_on` re-read
+  them for `done`; a row written between the two reads gave pace = target + 1. Fixed by
+  construction (`0da91bf7`): `go_on(done, left)` takes both numbers from the caller's single read;
+  all three call sites updated.
+- The microsecond race is not deterministically reproducible; the invariant it violated is pinned
+  by the paced captures logging exactly their target rows (the Stop test's `while logged < frames`
+  loop exits at exactly 12, and `capture_pass`'s `left == 0` exit across the suite runs below).
+
+### Verification of this run
+
+All runs on the final tree (`58919a8a`), release binary executed directly, `--skip discovery`:
+
+| Check | Result |
+| --- | --- |
+| `stop_keeps_the_pictures_a_busy_window_did_not_take` | 5/5 green (polled 3 = busy 3 every run); rule-off (`put_late` no-op): fails "0 of 3" |
+| `the_same_object_as_the_last_pass_needs_that_pass` | 7/7 green, 0.6-0.8 s (rows-paced version: 2/2 deadlocked at 120 s) |
+| `results_do_not_outlive_a_change_of_their_passes_frames` | 5/5 green, ~4 s |
+| Picture / forwarder regression tests (7: `mock_capture_with_color_populates_rgb_keyframes_by_default`, `review_continued_colour_preserves_each_image_and_pose`, `the_wake_forwarder_keeps_the_workers_backpressure`, `continued_pass_pictures_move_with_their_own_sessions_frames`, `pictures_of_set_aside_frames_leave_the_pass`, `pictures_without_a_log_move_with_their_frames_by_pose`, `pictures_on_a_track_again_pass_move_with_their_frames`) | 7/7 green |
+| `cargo check --target x86_64-pc-windows-gnu -p scancraft --tests` | exit 0, no errors; fresh artifacts reference `apps/scancraft/src/{app,worker,audit_tests,only_object_tests,mask_wait}.rs` |
+| Full app suite + scancraft-io | app **1163 passed / 0 failed / 41 ignored** (1278 s, exit 0; 1163 = the 1162 of §4 plus the new Stop test), scancraft-io **146 passed / 0 failed** (exit 0) |
+| Busy rounds of the changed tests | 10 rounds x 5 tests under 4 `yes` loops (one per core), one binary invocation per test per round: **50 runs, 0 failures** — each of the five tests passed exactly 10 of 10 busy runs (log kept outside the repo, `run3-busy.log`) |
