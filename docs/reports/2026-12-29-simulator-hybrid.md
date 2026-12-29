@@ -52,7 +52,8 @@ scanner, between the two cameras (baseline/2, the cameras' intrinsics):
 - **Brightness.** Black level 17 grey; ambient `albedo * (0.05 + 0.15 * key)` with the same
   world-fixed key light `shade_ir` uses; dot peak 160 grey scaled by albedo and incidence;
   stripe swing `48 * (albedo/255)^1.15 * cos_incidence` capped at 48; light noise +/-0.2 grey
-  from one mixed hash per pixel, an 11-bit window per image, fixed per frame number. Where the
+  from one mixed hash per pixel, an 11-bit window per image, fixed per frame number —
+  deliberately small, and goal (a) depends on it (measured in "After the review"). Where the
   projector does not reach (behind another surface, outside its picture, facing away), no
   pattern — only ambient and noise. Marker stickers stay flat bright (250) in the dot and all
   stripe pictures, as in the other modes.
@@ -156,8 +157,9 @@ the projector's shadow.
   in [16.5, 17.5] (old code: 16.0); same frame number renders identical bytes; the next frame
   of a static scene differs in IR (noise) but not in depth.
 - `a_recording_keeps_the_stripes_and_older_recordings_still_open` — version 2 round trip keeps
-  every stripe byte and the frame times; a version 1 record written the old way (no stripes, no
-  right image) still opens.
+  every stripe byte and the frame times; a version 1 record written the old way (no stripes;
+  both dot images and the IMU sample, as the old code wrote them — "After the review") still
+  opens, with and without a right dot image.
 - `the_stripe_phase_is_the_projector_column_phase` — feeds the four left stripe images to the
   real `PhaseMap::from_images` and compares per pixel against the projector column of the traced
   hit: 295 866 of 295 866 judged pixels within 0.2 rad (worst 0.102), modulation within
@@ -224,3 +226,71 @@ unchanged — no test was modified:
   (`MockSway` distance), not a pattern change.
 - The pinned hashes are Linux measurements; on Windows the hash tests are ignored, as the
   existing `scene_hash_tests` are.
+
+## After the review
+
+Run 3 of the job, on the reviewed head 999076f1. The review found one low finding and three
+notes; each was checked in the code and re-measured here.
+
+**Finding 1 (low): goal (a) depends on noise that is practically absent, and the report did not
+say so — holds, now stated.** `NOISE_GREY = 0.2` (`mock_hybrid.rs:42`). Re-measured on the
+committed code: on a static scene, frame 1 against frame 2 changes 4.64 % of the dot-picture
+pixels and 5.74-5.86 % of the stripe-picture pixels (left camera), every change exactly one grey
+of rounding, and 0 of the 180 123 background pixels; the same frame number renders identical
+bytes. The reviewer's 4.6 / 5.8 % and "none of the 180 123 background pixels" reproduce exactly.
+Goal (a) re-measured with the pipeline's own depth-quality test (3 frames per scene, asserts
+disabled in a scratch copy so all scenes print), within 0.6 mm / within 0.15 mm / median / p95:
+
+| Noise | Turntable | Handheld | Desk |
+| --- | --- | --- | --- |
+| +/-0.2 (committed) | 98.7 / 66.2 / 0.100 / 0.400 | 100 / 93.0 / 0.050 / 0.170 | 97.6 / 60.9 / 0.110 / 0.470 |
+| +/-0.35 | 97.9 / 61.5 / 0.110 / 0.460 | 100 / 90.2 / 0.050 / 0.190 | 96.6 / 56.5 / 0.130 / 0.530 |
+| +/-0.5 | 96.6 / 55.9 / 0.130 / 0.530 | 99.9 / 86.6 / 0.060 / 0.220 | **94.8** / 51.2 / 0.150 / **0.610** |
+| +/-1.0 | **88.2** / 39.6 / 0.200 / 0.840 | 99.4 / 71.4 / 0.090 / 0.340 | **84.7** / 35.7 / 0.230 / 0.950 |
+
+Targets: >= 85 % filled, median <= 0.15 mm, >= 50 % within 0.15 mm, p95 <= 0.6 mm, >= 95 %
+within 0.6 mm. Bold fails a target. The committed row reproduces section 3a exactly. The
+reviewer's wider harness measured the same direction at +/-1 (87.1 / 99.2 / 84.7 % within
+0.6 mm). At +/-1.0 the full-turn test (goal b) still passes; the gap test's noise-floor
+threshold (mean abs byte difference < 0.15) fails because the floor itself rises.
+
+Resolution, the reviewer's first option: the dependency is now stated here, in section 2 and in
+the `NOISE_GREY` comment. The noise was **not** raised: the real scanner's noise level is not
+recorded anywhere (`docs/protocol/hybrid.md` section 3 gives the ~17 grey modulation, no noise
+measurement), and every amplitude at or above +/-0.5 grey already breaks goal (a) on the desk
+scene, so "realistic noise" would first need the depth pipeline to become more accurate —
+outside this change (the build brief also forbade adjusting `scancraft-hybrid` to make the
+simulator look good). No test can fail without a documentation fix; the table above is the
+evidence. Consequence to keep in mind: simulator depth is cleaner than the real pictures would
+give, so a depth or tracking test on it can pass too easily — worth a real-scanner noise
+measurement (from a recorded Hybrid HD pass) before trusting simulator-only accuracy numbers.
+
+**Note: the old-recording test's input was inaccurate — held, fixed.** The base code (1e6d8602)
+rendered the IR pair for Hybrid HD (`stereo = true`) and `encode_main_record` wrote both images
+(flags 0x07 = left | right | IMU), so a real old Hybrid HD recording had both dot images; the
+test removed the right image and claimed old recordings had none (the same wrong claim stood in
+the test module's doc comment; both are corrected). The test now builds the real
+old layout (a stripe-less frame encodes as version byte 1, flags 0x07), asserts the right dot
+image and the IMU sample round-trip, and also covers a stripe-less frame without a right image
+(the non-stereo modes' layout). Mutation proof: with the decoder made to consume but drop the
+right image, the old test passed and the new one fails.
+
+**Note: record size and replay memory — held, measured, left as is.** One Hybrid HD frame
+records as 3 932 259 B (3.75 MiB, version 2) against 1 310 818 B (1.25 MiB, version 1); 1000
+frames are about 3.7 GiB against 1.2 GiB. The simulator replay reads the whole main stream into
+memory before decoding (`apps/scancraft/src/replay.rs`, `read_all` before
+`decode_recording_paired`), so Track Again on a long simulated Hybrid HD pass needs that much
+RAM; the POP 4 path streams (its decoder takes the reader). Streaming the simulator replay is a
+separate change, not made here.
+
+**Note: Hybrid HD stickers lost the old 3x3 edge smoothing — checked, no valid mode affected.**
+The Hybrid HD renderer draws stickers flat (250 / 12 + noise) where the other modes' `ir_pixel`
+anti-aliases them with 3x3 samples. The POP 4 mode table has no Hybrid HD + Marker / Global
+Marker combination (`docs/architecture/scan-modes.md` section 3: "—"), and no simulator test
+scans that combination (only config-level assertions). Left unchanged; if a Hybrid HD marker
+mode ever becomes valid, the stickers need the same anti-aliasing.
+
+Verification of this run: `scancraft-driver` 81 lib + 1 integration passed, 0 failed;
+`scancraft-pipeline --test mock_hybrid` 5 passed, 0 failed;
+`cargo check --target x86_64-pc-windows-gnu -p scancraft --tests` exit 0. No rendering
+behaviour changed (comment and test only), so the pinned per-mode hashes are untouched.

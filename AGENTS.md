@@ -1734,3 +1734,13 @@ driver 71 + revopoint 213, app 1013 passed, Windows cross-check exit 0. No Windo
   `crates/scancraft-pipeline/tests/mock_hybrid.rs`, the public-API ones verified to fail on the old pictures in a base worktree; all
   existing Hybrid HD app/pipeline tests pass unchanged. Deviation from the brief, with numbers in the report: the stripe swing is tuned
   to the real pictures' ~17 grey, not the brief's ~6 grey (6 grey leaves 0.28 mm median depth error, above the 0.15 mm target).
+- 2026-12-29 (agent pool, branch `agent/j-20261229-091822-14a4`, run 3) — Review fixes for the simulator Hybrid HD pictures
+  (`docs/reports/2026-12-29-simulator-hybrid.md`, section "After the review"). The low finding held and is now stated: goal (a) depends
+  on the near-absent +/-0.2 grey light noise (`NOISE_GREY`), re-measured — a static scene's next frame changes only ~5 % of pixels, each
+  by one grey of rounding, and the accuracy targets already fail on the desk scene at +/-0.5 grey and on turntable and desk at +/-1, so
+  the noise was not raised (the real scanner's noise level is not recorded anywhere); the dependency is in the report and the
+  `NOISE_GREY` comment. The old-recording test now builds the real version-1 layout (both dot images + IMU, flags 0x07, as the base code
+  wrote) and catches a dropped right dot image where the old test was blind (mutation proof in the report). The record-size/replay-memory
+  note (3.75 MiB per Hybrid HD frame, whole-session read in the simulator replay) and the sticker-smoothing note (no valid Hybrid HD +
+  Marker mode) are checked and documented, not changed. Driver 81+1, pipeline mock_hybrid 5 passed, Windows cross-check exit 0; no
+  rendering behaviour changed.
