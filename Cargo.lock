@@ -7159,10 +7159,12 @@ dependencies = [
  "glam 0.29.3",
  "rayon",
  "scancraft-align",
+ "scancraft-color",
  "scancraft-core",
  "scancraft-io",
  "scancraft-slam",
  "scancraft-synth",
+ "serde",
  "serde_json",
 ]
 

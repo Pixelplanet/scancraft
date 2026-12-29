@@ -205,7 +205,6 @@ pub struct PassReplay {
     pub color_by_rule: usize,
     /// Stored frames (`Tracker::keyframes`) the tracker held at the end of each session: the
     /// frames of session `n` are `session_frames[n - 1]..session_frames[n]`.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub session_frames: Vec<usize>,
     /// The markers of the run's own marker map, in its own frame (empty without marker tracking).
     pub markers: Vec<crate::project::PassMarker>,
@@ -234,6 +233,11 @@ pub struct PassReplay {
     /// The settings, the laser line rule and the Hybrid HD rules (dot fill, movement) each session was tracked with.
     #[cfg(test)]
     pub tracked_with: Vec<(ScanConfig, bool, scancraft_pipeline::hybrid::DotFill, bool)>,
+    /// Capture session for each retained picture, in replay order.
+    picture_sessions: Vec<u32>,
+    /// Tracker configuration the replay ran with, for rebuilding the cloud with
+    /// `Tracker::from_keyframes`.
+    pub tracker_config: scancraft_slam::TrackerConfig,
     /// Per-row registration gates and successful second-frame relocations for the audit.
     #[cfg(test)]
     registration_audit: Vec<(usize, bool)>,
@@ -846,6 +850,7 @@ pub(crate) fn replay_log(
     if let Some(tune) = tuning.tracker {
         tune(&mut tracker_settings);
     }
+    let tracker_config = tracker_settings.clone();
     let mut tracker = Tracker::with_config(tracker_settings);
     tracker.report_fusion_frames(true);
     #[cfg(test)]
@@ -1032,6 +1037,7 @@ pub(crate) fn replay_log(
     // a frame of its own and the recorded seed markers (project frame) are not used.
     let seeded_pass = record.captures.first().is_some_and(|c| c.seeded);
     let mut session_frames: Vec<usize> = Vec::new();
+    let mut picture_sessions = Vec::new();
     let mut diag_rows: Vec<String> = Vec::new();
     for (seg, (main_span, rgb_span)) in spans.iter().enumerate() {
         let s = record.captures.get(seg);
@@ -1480,6 +1486,7 @@ pub(crate) fn replay_log(
                 history_ms = crate::worker::PoseHistory::new();
                 depth_history.clear();
                 pictures.truncate(pictures_before);
+                picture_sessions.truncate(pictures_before);
                 auto_switched.push((seg as u32, frame.timestamp_ms));
                 for row in rows.iter_mut().filter(|r| r.segment == seg as u32) {
                     row.keyframe = None;
@@ -1493,6 +1500,7 @@ pub(crate) fn replay_log(
                 for mut picture in pipeline.take_new_rgb_keyframes() {
                     picture.id = pictures.len() as _;
                     pictures.push(picture);
+                    picture_sessions.push(seg as u32);
                 }
             }
             if let Some(line) = tracker.recovery_log() {
@@ -1650,6 +1658,7 @@ pub(crate) fn replay_log(
         decoded_with,
         #[cfg(test)]
         tracked_with,
+        picture_sessions, tracker_config,
         #[cfg(test)]
         registration_audit,
         #[cfg(test)]
@@ -1760,9 +1769,12 @@ fn parse_cg_tracker(spec: &str) -> Result<CgTrackerOverrides, String> {
     Ok(o)
 }
 
-/// `scancraft --replay-pass <project> <pass id> [--all-frames] [--out <folder>]`: replays the pass
-/// headless and prints how its poses compare with the live run; with `--out`, writes the replay's
-/// tracking log and fused points there. Returns the process exit code.
+/// `scancraft --replay-pass <project> <pass id> [--all-frames] [--out <folder>] [--after-pass]`:
+/// replays the pass headless and prints how its poses compare with the live run; with `--out`,
+/// writes the replay's tracking log and fused points there; with `after_pass` (`--after-pass`),
+/// also runs after-stop loop closure (`scancraft_refine::close_pass`). Returns the process exit
+/// code.
+#[allow(clippy::too_many_arguments)]
 pub fn replay_pass_cli(
     project: &std::path::Path,
     id: u32,
@@ -1771,6 +1783,7 @@ pub fn replay_pass_cli(
     colour_geometry: Option<&str>,
     colour_diag: Option<&std::path::Path>,
     cg_tracker: Option<&str>,
+    after_pass: bool,
 ) -> i32 {
     // --colour-geometry overrides the recorded version for every session of the pass.
     let cg = match colour_geometry {
@@ -1802,6 +1815,7 @@ pub fn replay_pass_cli(
     let tuning = ReplayTuning {
         colour_diag,
         colour_geometry: cg,
+        keep_pictures: after_pass,
         tracker: if cg_tracker.is_some() { Some(&apply_cg_tracker as &dyn Fn(&mut scancraft_slam::TrackerConfig)) } else { None },
         ..Default::default()
     };
@@ -1836,7 +1850,7 @@ pub fn replay_pass_cli(
     let which = if all { ReplayFrames::All } else { ReplayFrames::Logged };
     let t0 = std::time::Instant::now();
     // No override: the plain replay path, exactly as before the switches existed.
-    let r = match if cg.is_none() && colour_diag.is_none() {
+    let r = match if cg.is_none() && colour_diag.is_none() && cg_tracker.is_none() {
         replay_pass(&dir, id, which)
     } else {
         replay_pass_tuned(&dir, id, which, &tuning)
@@ -1900,7 +1914,112 @@ pub fn replay_pass_cli(
             }
         }
     }
+    if after_pass {
+        if let Err(e) = run_after_pass_cli(&r, id, out) {
+            eprintln!("after-pass on pass {id}: {e}");
+            return 1;
+        }
+    }
     0
+}
+
+/// Runs [`scancraft_refine::close_pass`] on a completed replay and writes the closed poses CSV,
+/// rebuilt cloud PLY (`Tracker::from_keyframes`), and `after-pass.json` when `out` is given.
+fn run_after_pass_cli(r: &PassReplay, id: u32, out: Option<&std::path::Path>) -> Result<(), String> {
+    let kf_data: Vec<scancraft_slam::KeyframeData> = r.tracker.keyframes().iter().map(scancraft_slam::Keyframe::to_data).collect();
+    let row_by_kf: std::collections::HashMap<u64, (u32, u64, u64)> = r
+        .rows
+        .iter()
+        .filter_map(|row| row.keyframe.map(|k| (k, (row.segment, row.frame, row.device_ms))))
+        .collect();
+    let session_of = |idx: usize| -> u32 {
+        r.session_frames.iter().position(|&end| idx < end).unwrap_or(0) as u32
+    };
+    let stored: Vec<scancraft_refine::StoredFrame> = kf_data
+        .iter()
+        .enumerate()
+        .map(|(i, data)| {
+            let (session, number, time_ms) = row_by_kf.get(&data.id).copied().unwrap_or((session_of(i), data.id, 0));
+            scancraft_refine::StoredFrame { data, session, number, time_ms }
+        })
+        .collect();
+    let pictures: Vec<scancraft_refine::Picture> = r
+        .picture_sessions
+        .iter()
+        .zip(&r.pictures)
+        .map(|(session, rgb)| scancraft_refine::Picture { rgb, session: *session })
+        .collect();
+    let t0 = std::time::Instant::now();
+    let closure = scancraft_refine::close_pass(
+        &stored,
+        &pictures,
+        &scancraft_refine::ClosureSettings::default(),
+        &AtomicBool::new(false),
+        &|_| {},
+    )
+    .map_err(|_| "cancelled".to_string())?;
+    println!(
+        "  after-pass: {:?}, {} views, {} loops, gap {:.3} -> {:.3} mm, max move {:.2} mm ({:.1} s)",
+        closure.outcome,
+        closure.proof.views,
+        closure.loops,
+        closure.gap_before_mm,
+        closure.gap_after_mm,
+        closure.moved_max_mm,
+        t0.elapsed().as_secs_f32()
+    );
+    if let Some(out) = out {
+        std::fs::create_dir_all(out).map_err(|e| e.to_string())?;
+        let csv_after = out.join(format!("replay-pass-{id}-after.csv"));
+        let ply_after = out.join(format!("replay-pass-{id}-after.ply"));
+        let json_path = out.join("after-pass.json");
+        let after_rows = if closure.outcome == scancraft_refine::Outcome::Corrected {
+            let kf_pos_by_id: std::collections::HashMap<u64, scancraft_core::Transform> = kf_data
+                .iter()
+                .zip(&closure.frames)
+                .map(|(k, &p)| (k.id, p))
+                .collect();
+            r.rows
+                .iter()
+                .map(|row| {
+                    let mut out_row = row.clone();
+                    if let Some(pose) = row.keyframe.and_then(|k| kf_pos_by_id.get(&k).copied()) {
+                        out_row.rotation = pose.rotation.to_array();
+                        out_row.translation = pose.translation.to_array();
+                    } else if row.has_pose() {
+                        let live = scancraft_core::Transform {
+                            rotation: glam::Quat::from_array(row.rotation),
+                            translation: glam::Vec3::from(row.translation),
+                            scale: glam::Vec3::ONE,
+                        };
+                        let updated = closure.apply_to_row_pose(&stored, row.segment, row.device_ms, live);
+                        out_row.rotation = updated.rotation.to_array();
+                        out_row.translation = updated.translation.to_array();
+                    }
+                    out_row
+                })
+                .collect()
+        } else {
+            r.rows.clone()
+        };
+        scancraft_io::capture::write_tracking_log(&csv_after, &after_rows).map_err(|e| e.to_string())?;
+        let rebuilt = Tracker::from_keyframes(
+            r.tracker_config.clone(),
+            closure.apply_to_keyframes(&kf_data).into_iter().map(scancraft_slam::Keyframe::from_data).collect(),
+        );
+        scancraft_io::save_ply_binary(&scancraft_core::PointCloud::from_points(rebuilt.fused_points()), &ply_after)
+            .map_err(|e| e.to_string())?;
+        let json = serde_json::to_string_pretty(&closure.report()).map_err(|e| e.to_string())?;
+        std::fs::write(&json_path, json).map_err(|e| e.to_string())?;
+        println!(
+            "  wrote {}, {} ({} points), and {}",
+            csv_after.display(),
+            ply_after.display(),
+            rebuilt.fused_points().len(),
+            json_path.display()
+        );
+    }
+    Ok(())
 }
 
 /// Distance from each of `points` to the nearest of `to` within `reach` mm (grid search);
@@ -2457,7 +2576,7 @@ fn replay_local_recording() {
     let diag = std::env::var("SCANCRAFT_REPLAY_COLOUR_DIAG").ok().map(std::path::PathBuf::from);
     let cg_tracker = std::env::var("SCANCRAFT_REPLAY_CG_TRACKER").ok();
     scancraft_core::prof::set_enabled(std::env::var_os("SCANCRAFT_PROFILE").is_some());
-    assert_eq!(replay_pass_cli(&dir, id, false, Some(&out), cg.as_deref(), diag.as_deref(), cg_tracker.as_deref()), 0);
+    assert_eq!(replay_pass_cli(&dir, id, false, Some(&out), cg.as_deref(), diag.as_deref(), cg_tracker.as_deref(), false), 0);
     for (n, c, ms) in scancraft_core::prof::take_report() {
         eprintln!("PROF {n} calls {c} total {ms:.0} ms mean {:.2}", ms / c as f64);
     }
@@ -2932,6 +3051,173 @@ mod expectation_tests {
             assert!(result.fused > 20, "{orbit_step_rad}: {} fused", result.fused);
             assert_eq!(result.problems, Vec::<String>::new(), "{orbit_step_rad}");
         }
+    }
+
+    #[test]
+    fn replay_pass_after_pass_writes_second_csv_ply_and_json() {
+        use scancraft_driver::mock::{encode_main_record, encode_rgb_record, MockDevice, MockMotion, MOCK_CALIBRATION_FILE, MOCK_STREAM_FORMAT};
+        use scancraft_driver::{LightSource, ScanConfig, TrackingMode, TurntableMode};
+        let config = ScanConfig {
+            light: LightSource::FullFieldHd,
+            tracking: TrackingMode::Color,
+            turntable_mode: TurntableMode::TurntableContinuous,
+            color_texture: true,
+            ..ScanConfig::default()
+        };
+        let motion = MockMotion { orbit_step_rad: 5.0f32.to_radians(), period_ms: 200, ..MockMotion::default() };
+        let root = std::env::temp_dir().join(format!("scancraft-after-pass-cli-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let proj = root.join("proj");
+        let pass_dir = proj.join(scancraft_io::project::pass_dir(1));
+        std::fs::create_dir_all(&pass_dir).unwrap();
+        let mut raw_main = Vec::new();
+        let mut raw_rgb = Vec::new();
+        for i in 1..=20u64 {
+            let f = MockDevice::scan_frame(&config, &motion, i);
+            raw_main.extend(encode_main_record(&f));
+            if let Some(c) = &f.color {
+                raw_rgb.extend(encode_rgb_record(c));
+            }
+        }
+        std::fs::write(pass_dir.join("raw.bin"), &raw_main).unwrap();
+        std::fs::write(pass_dir.join("raw_rgb.bin"), &raw_rgb).unwrap();
+        let cal = MockDevice::calibration();
+        let mut log = crate::capture::CaptureLog::default();
+        log.record.raw_main = Some("raw.bin".into());
+        log.record.raw_rgb = Some("raw_rgb.bin".into());
+        log.record.calibration = vec![MOCK_CALIBRATION_FILE.into()];
+        log.calibration = vec![(MOCK_CALIBRATION_FILE.into(), serde_json::to_vec(&cal).unwrap())];
+        log.record.scan_config = serde_json::to_value(&config).unwrap();
+        log.record.settings = serde_json::json!({"min_mm": 150.0, "max_mm": 450.0});
+        log.record.captures.push(scancraft_io::capture::CaptureSegment {
+            recorded: Some(true),
+            rgb_recorded: Some(true),
+            stream: serde_json::json!({"format": MOCK_STREAM_FORMAT}),
+            scan_config: log.record.scan_config.clone(),
+            ..Default::default()
+        });
+        crate::capture::write(&proj, 1, &mut log).unwrap();
+
+        let out_no = root.join("out_no");
+        let code_no = replay_pass_cli(&proj, 1, true, Some(&out_no), None, None, None, false);
+        assert_eq!(code_no, 0, "replay_pass_cli without --after-pass failed");
+        assert!(!out_no.join("after-pass.json").exists(), "after-pass.json must not be written when after_pass=false");
+
+        let out = root.join("out");
+        let code = replay_pass_cli(&proj, 1, true, Some(&out), None, None, None, true);
+        assert_eq!(code, 0, "replay_pass_cli --after-pass failed");
+
+        let csv1 = std::fs::read_to_string(out.join("replay-pass-1.csv")).unwrap();
+        let csv2 = std::fs::read_to_string(out.join("replay-pass-1-after.csv")).unwrap();
+        assert_eq!(csv1.lines().next(), csv2.lines().next(), "second CSV must have identical columns");
+        assert_eq!(csv1.lines().count(), csv2.lines().count(), "second CSV must have identical row count");
+
+        let (cloud, _) = scancraft_io::load_ply(&out.join("replay-pass-1-after.ply")).unwrap();
+        assert!(!cloud.is_empty(), "rebuilt PLY must contain points");
+
+        let report: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(out.join("after-pass.json")).unwrap()).unwrap();
+        assert_eq!(report["outcome"], "Unchanged");
+        assert!(report["pictures"].as_u64().unwrap() > 0, "replay must collect rgb_keyframes");
+        assert!(report["proof"].is_object());
+        assert!(report["loop_reports"].is_array());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn replay_pass_after_pass_corrects_full_turn_and_updates_outputs() {
+        use scancraft_driver::mock::{
+            encode_main_record, encode_rgb_record, MockDevice, MockMotion, MockPart, MockShape,
+            MOCK_CALIBRATION_FILE, MOCK_STREAM_FORMAT,
+        };
+        use scancraft_driver::{LightSource, ScanConfig, TrackingMode, TurntableMode};
+        let config = ScanConfig {
+            light: LightSource::FullFieldHd,
+            tracking: TrackingMode::Color,
+            turntable_mode: TurntableMode::TurntableContinuous,
+            color_texture: true,
+            ..ScanConfig::default()
+        };
+        let dist = 200.0f32;
+        let motion = MockMotion {
+            turntable_step_rad: 3.0f32.to_radians(),
+            turn_every: 1,
+            period_ms: 250,
+            smooth_textured_vase: true,
+            vase_offset_mm: [40.0, 0.0],
+            spin_cue_only_on_object: true,
+            texture_cell_mm: 9.0,
+            texture_contrast: 0.45,
+            static_clutter: true,
+            depth_noise_mm: 0.25,
+            camera_distance_mm: Some(dist),
+            part: MockPart {
+                shape: MockShape::Box,
+                scale: 1.0,
+                printed_deg: 360.0,
+                repeats_around_only: false,
+                desk_print: 0.0,
+            },
+            ..MockMotion::default()
+        };
+        let root = std::env::temp_dir().join(format!("scancraft-after-pass-corrected-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let proj = root.join("proj");
+        let pass_dir = proj.join(scancraft_io::project::pass_dir(1));
+        std::fs::create_dir_all(&pass_dir).unwrap();
+        let mut raw_main = Vec::new();
+        let mut raw_rgb = Vec::new();
+        for i in 1..=145u64 {
+            let f = MockDevice::scan_frame(&config, &motion, i);
+            raw_main.extend(encode_main_record(&f));
+            if let Some(c) = &f.color {
+                raw_rgb.extend(encode_rgb_record(c));
+            }
+        }
+        std::fs::write(pass_dir.join("raw.bin"), &raw_main).unwrap();
+        std::fs::write(pass_dir.join("raw_rgb.bin"), &raw_rgb).unwrap();
+        let cal = MockDevice::calibration();
+        let mut log = crate::capture::CaptureLog::default();
+        log.record.raw_main = Some("raw.bin".into());
+        log.record.raw_rgb = Some("raw_rgb.bin".into());
+        log.record.calibration = vec![MOCK_CALIBRATION_FILE.into()];
+        log.calibration = vec![(MOCK_CALIBRATION_FILE.into(), serde_json::to_vec(&cal).unwrap())];
+        log.record.scan_config = serde_json::to_value(&config).unwrap();
+        log.record.settings = serde_json::json!({"min_mm": 100.0, "max_mm": 320.0});
+        log.record.captures.push(scancraft_io::capture::CaptureSegment {
+            recorded: Some(true),
+            rgb_recorded: Some(true),
+            stream: serde_json::json!({"format": MOCK_STREAM_FORMAT}),
+            scan_config: log.record.scan_config.clone(),
+            ..Default::default()
+        });
+        crate::capture::write(&proj, 1, &mut log).unwrap();
+
+        let out = root.join("out");
+        let code = replay_pass_cli(
+            &proj,
+            1,
+            true,
+            Some(&out),
+            Some("anchor,edge,joint"),
+            None,
+            Some("fit_weight=3.0"),
+            true,
+        );
+        assert_eq!(code, 0, "replay_pass_cli --after-pass failed");
+
+        let csv1 = std::fs::read_to_string(out.join("replay-pass-1.csv")).unwrap();
+        let csv2 = std::fs::read_to_string(out.join("replay-pass-1-after.csv")).unwrap();
+        assert_eq!(csv1.lines().next(), csv2.lines().next(), "second CSV must have identical columns");
+        assert_eq!(csv1.lines().count(), csv2.lines().count(), "second CSV must have identical row count");
+        let report: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(out.join("after-pass.json")).unwrap()).unwrap();
+        assert_eq!(report["outcome"], "Corrected", "full-turn box replay must reach Corrected, got {report}");
+        assert_ne!(csv1, csv2, "Corrected pass must update poses in -after.csv");
+        assert!(report["loops"].as_u64().unwrap() >= 3);
+        let (cloud, _) = scancraft_io::load_ply(&out.join("replay-pass-1-after.ply")).unwrap();
+        assert!(!cloud.is_empty());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
 
