@@ -6664,7 +6664,6 @@ impl ScanCraftApp {
         log.drops = start.drops.clone();
         log.pictures_before = pass.rgb_keyframes.len();
         log.pictures_left = None;
-        log.pictures_taken = false;
         // The recording, as the project file names it (relative when inside the project).
         if let Some(raw) = log.record.raw_main.clone() {
             pass.meta.raw_recording = Some(if scancraft_io::fsutil::is_safe_relative(&raw) { format!("{}/{raw}", scancraft_io::project::pass_dir(id)) } else { raw });
@@ -6715,9 +6714,13 @@ impl ScanCraftApp {
         let Some(pass) = self.passes.iter_mut().find(|p| p.id == id) else { return true };
         if final_snapshot {
             // The worker has ended: the pictures of updates that Stop dropped are still missing.
-            if let Some(mut log) = pass.meta.capture.as_ref().and_then(|c| c.lock().ok()).filter(|l| !l.pictures_taken) {
-                log.add_pictures_left(&mut pass.rgb_keyframes);
-                log.pictures_taken = log.pictures_left.is_some();
+            let left = pass.meta.capture.as_ref().and_then(|c| c.lock().ok()).and_then(|mut l| Some((l.pictures_before, l.pictures_left.take()?)));
+            if let Some((before, all)) = left {
+                let have = pass.rgb_keyframes.len().saturating_sub(before);
+                for mut view in all.into_iter().skip(have) {
+                    view.id = pass.rgb_keyframes.len() as _;
+                    pass.rgb_keyframes.push(view);
+                }
             }
         }
         if let Ok(tracker) = pass.tracker.try_lock() {
@@ -20279,8 +20282,8 @@ pub(crate) mod tests {
         }
     }
 
-    /// A save right after Stop is collected before the worker has ended: it waits for the worker
-    /// and writes the pictures that Stop dropped as well.
+    /// A save right after Stop is collected before the worker has ended. The app saves once more by
+    /// itself when the last frame is in, and that save holds the pictures that Stop dropped.
     #[test]
     fn a_save_right_after_a_stop_holds_the_colour_pictures_still_on_their_way() {
         let dir = temp_dir("save-last-pictures");
