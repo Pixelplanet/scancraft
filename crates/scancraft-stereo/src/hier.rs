@@ -29,6 +29,7 @@ pub struct HierarchicalMatcher {
     census_left: Vec<u64>,
     census_right: Vec<u64>,
     textured: Vec<bool>,
+    fainter: Vec<bool>,
 }
 
 impl Default for HierarchicalMatcher {
@@ -46,12 +47,19 @@ impl HierarchicalMatcher {
             census_left: Vec::new(),
             census_right: Vec::new(),
             textured: Vec::new(),
+            fainter: Vec::new(),
         }
     }
 
     /// Matches a rectified 8-bit pair. `params` are the full-resolution settings (disparity
     /// window, filters); the coarse pass derives its own from them.
     pub fn compute(&mut self, left: &[u8], right: &[u8], width: usize, height: usize, params: &SgmParams) -> DisparityImage {
+        self.compute_both(left, right, width, height, params, None).0
+    }
+
+    /// As [`compute`](Self::compute), and once more with `min_texture` lowered to `fainter`. The first
+    /// map is exactly what `compute` gives; the matching itself is done once for both.
+    pub fn compute_both(&mut self, left: &[u8], right: &[u8], width: usize, height: usize, params: &SgmParams, fainter: Option<f32>) -> (DisparityImage, Option<DisparityImage>) {
         assert_eq!(left.len(), width * height, "left image size");
         assert_eq!(right.len(), width * height, "right image size");
         let (cw, ch) = (width / 2, height / 2);
@@ -69,79 +77,97 @@ impl HierarchicalMatcher {
             max_hole: params.max_hole / 4,
             ..params.clone()
         };
-        let coarse = self.coarse.compute(&self.half_left, &self.half_right, cw, ch);
+        let (coarse, coarse_fainter) = self.coarse.compute_both(&self.half_left, &self.half_right, cw, ch, fainter);
 
         let span = scancraft_core::prof::span("stereo.census");
         census_9x7(left, width, height, &mut self.census_left);
         census_9x7(right, width, height, &mut self.census_right);
         texture_mask(left, width, height, params.min_texture, &mut self.textured);
-        let (cl, cr, textured) = (&self.census_left, &self.census_right, &self.textured);
+        if let Some(fainter) = fainter {
+            texture_mask(left, width, height, fainter, &mut self.fainter);
+        }
+        let (cl, cr) = (&self.census_left, &self.census_right);
         let (d_lo, d_hi) = (params.min_disparity, params.min_disparity + params.num_disparities as i32 - 1);
 
         drop(span);
         let span = scancraft_core::prof::span("stereo.fine");
-        let mut data = vec![f32::NAN; width * height];
         let margin_y = HALF_H + 2;
-        data.par_chunks_mut(width).enumerate().for_each(|(y, out)| {
-            if y < margin_y || y + margin_y >= height || y / 2 >= ch {
-                return;
+        let fine = |x: usize, y: usize, c: f32| -> f32 {
+            let centre = (2.0 * c).round() as i32;
+            let mut costs = [u32::MAX; (2 * BAND + 1) as usize];
+            let (mut best, mut best_cost) = (usize::MAX, u32::MAX);
+            for (i, cost) in costs.iter_mut().enumerate() {
+                let d = centre - BAND + i as i32;
+                if d < d_lo || d > d_hi {
+                    continue;
+                }
+                let xr = x as i32 - d;
+                if xr < (HALF_W + 2) as i32 || xr + (HALF_W + 2) as i32 >= width as i32 {
+                    continue;
+                }
+                let mut sum = 0;
+                for (dx, dy) in TAPS {
+                    let row = (y as i32 + dy) as usize * width;
+                    sum += (cl[row + (x as i32 + dx) as usize] ^ cr[row + (xr + dx) as usize]).count_ones();
+                }
+                *cost = sum;
+                if sum < best_cost {
+                    (best, best_cost) = (i, sum);
+                }
             }
-            let crow = &coarse.data[(y / 2) * cw..(y / 2 + 1) * cw];
-            for x in (HALF_W + 2)..width.saturating_sub(HALF_W + 2) {
-                if !textured[y * width + x] || x / 2 >= cw {
-                    continue;
+            if best == usize::MAX || best_cost > MAX_MEAN_COST * TAPS.len() as u32 {
+                return f32::NAN;
+            }
+            let mut sub = 0.0;
+            if best > 0 && best + 1 < costs.len() && costs[best - 1] != u32::MAX && costs[best + 1] != u32::MAX {
+                let (a, b, c) = (costs[best - 1] as f32, costs[best] as f32, costs[best + 1] as f32);
+                let denom = a - 2.0 * b + c;
+                if denom > 0.0 {
+                    sub = (0.5 * (a - c) / denom).clamp(-0.5, 0.5);
                 }
-                let c = crow[x / 2];
-                if c.is_nan() {
-                    continue;
+            }
+            (centre - BAND + best as i32) as f32 + sub
+        };
+        // `known`: a map made before and the coarse values it came from; equal ones are not searched again.
+        let refine = |coarse: &DisparityImage, textured: &[bool], known: Option<(&[f32], &DisparityImage)>| {
+            let mut data = vec![f32::NAN; width * height];
+            data.par_chunks_mut(width).enumerate().for_each(|(y, out)| {
+                if y < margin_y || y + margin_y >= height || y / 2 >= ch {
+                    return;
                 }
-                let centre = (2.0 * c).round() as i32;
-                let mut costs = [u32::MAX; (2 * BAND + 1) as usize];
-                let (mut best, mut best_cost) = (usize::MAX, u32::MAX);
-                for (i, cost) in costs.iter_mut().enumerate() {
-                    let d = centre - BAND + i as i32;
-                    if d < d_lo || d > d_hi {
+                for x in (HALF_W + 2)..width.saturating_sub(HALF_W + 2) {
+                    if !textured[y * width + x] || x / 2 >= cw {
                         continue;
                     }
-                    let xr = x as i32 - d;
-                    if xr < (HALF_W + 2) as i32 || xr + (HALF_W + 2) as i32 >= width as i32 {
+                    let k = y / 2 * cw + x / 2;
+                    let c = coarse.data[k];
+                    if c.is_nan() {
                         continue;
                     }
-                    let mut sum = 0;
-                    for (dx, dy) in TAPS {
-                        let row = (y as i32 + dy) as usize * width;
-                        sum += (cl[row + (x as i32 + dx) as usize] ^ cr[row + (xr + dx) as usize]).count_ones();
-                    }
-                    *cost = sum;
-                    if sum < best_cost {
-                        (best, best_cost) = (i, sum);
-                    }
+                    out[x] = match known {
+                        Some((data, from)) if from.data[k] == c => data[y * width + x],
+                        _ => fine(x, y, c),
+                    };
                 }
-                if best == usize::MAX || best_cost > MAX_MEAN_COST * TAPS.len() as u32 {
-                    continue;
-                }
-                let mut sub = 0.0;
-                if best > 0 && best + 1 < costs.len() && costs[best - 1] != u32::MAX && costs[best + 1] != u32::MAX {
-                    let (a, b, c) = (costs[best - 1] as f32, costs[best] as f32, costs[best + 1] as f32);
-                    let denom = a - 2.0 * b + c;
-                    if denom > 0.0 {
-                        sub = (0.5 * (a - c) / denom).clamp(-0.5, 0.5);
-                    }
-                }
-                out[x] = (centre - BAND + best as i32) as f32 + sub;
+            });
+            data
+        };
+        // (The fainter mask holds every pixel of the other.)
+        let more = coarse_fainter.map(|c| (refine(&c, &self.fainter, None), c));
+        let data = refine(&coarse, &self.textured, more.as_ref().map(|(d, c)| (d.as_slice(), c)));
+        drop(span);
+        let _span = scancraft_core::prof::span("stereo.clean");
+        let clean = |data: Vec<f32>| {
+            let mut disp = DisparityImage { width, height, data };
+            if params.speckle_window > 0 {
+                remove_speckles(&mut disp, params.speckle_window, params.speckle_range);
             }
-        });
-        drop(span);
-        let span = scancraft_core::prof::span("stereo.clean");
-        let mut disp = DisparityImage { width, height, data };
-        if params.speckle_window > 0 {
-            remove_speckles(&mut disp, params.speckle_window, params.speckle_range);
-        }
-        if params.max_hole > 0 {
-            fill_small_holes(&mut disp, params.max_hole, 2.0 * params.speckle_range.max(0.5));
-        }
-        drop(span);
-        disp
+            if params.max_hole > 0 {
+                fill_small_holes(&mut disp, params.max_hole, 2.0 * params.speckle_range.max(0.5));
+            }
+            disp
+        };
+        rayon::join(|| clean(data), || more.map(|(d, _)| clean(d)))
     }
 }
 
@@ -185,5 +211,22 @@ mod tests {
         errors.sort_by(f32::total_cmp);
         assert!(errors[errors.len() / 2] < 0.25, "median error {}", errors[errors.len() / 2]);
         assert!(errors[errors.len() * 95 / 100] < 1.0, "p95 error {}", errors[errors.len() * 95 / 100]);
+    }
+
+    #[test]
+    fn the_two_maps_of_one_matching_are_those_of_a_run_of_their_own() {
+        let (w, h) = (320usize, 128usize);
+        // Contrast falling from full to almost none towards the right.
+        let fade = |v: Vec<u8>| -> Vec<u8> { v.iter().enumerate().map(|(i, v)| (100.0 + (*v as f32 - 100.0) * (0.1f32).powf((i % w) as f32 / 120.0)).round() as u8).collect() };
+        let full = texture(w, h, 11);
+        let (left, right) = (fade(full.clone()), fade(render_right(&full, w, h, |_, _| 20.0)));
+        let params = SgmParams { min_disparity: 8, num_disparities: 48, min_texture: 2.0, ..SgmParams::default() };
+        let alone = |min_texture| HierarchicalMatcher::new().compute(&left, &right, w, h, &SgmParams { min_texture, ..params.clone() });
+        let (clear, fainter) = HierarchicalMatcher::new().compute_both(&left, &right, w, h, &params, Some(1.0));
+        let bits = |d: &DisparityImage| d.data.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+        let found = |d: &DisparityImage| d.data.iter().filter(|v| !v.is_nan()).count();
+        let fainter = fainter.unwrap();
+        assert!(found(&clear) > 5000 && found(&fainter) > found(&clear) + 1000, "{} and {}", found(&clear), found(&fainter));
+        assert!(bits(&clear) == bits(&alone(2.0)) && bits(&fainter) == bits(&alone(1.0)));
     }
 }

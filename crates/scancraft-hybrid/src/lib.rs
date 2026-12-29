@@ -199,11 +199,13 @@ fn fast_disparity(left: &RgbImage, right: &RgbImage, fringes: Option<&FringeImag
     let params = scancraft_stereo::SgmParams {
         min_disparity: d_min,
         num_disparities: ((d_max - d_min + 1).max(16) as usize).div_ceil(16) * 16,
-        min_texture: if faint { p.min_texture.min(faint::MIN_TEXTURE) } else { p.min_texture },
+        min_texture: p.min_texture,
         ..Default::default()
     };
     let matching = scancraft_core::prof::span("hybrid.coarse");
-    let prior = MATCHER.with(|m| m.borrow_mut().compute(&left.data, &right.data, w, h, &params));
+    // The fainter speckle is for the fill alone: what tracking uses does not change by it.
+    let fainter = faint.then(|| p.min_texture.min(faint::MIN_TEXTURE));
+    let (prior, fainter) = MATCHER.with(|m| m.borrow_mut().compute_both(&left.data, &right.data, w, h, &params, fainter));
     drop(matching);
     let phase = scancraft_core::prof::span("hybrid.phase");
     let phases = fringes.and_then(|f| Some((PhaseMap::from_images(&f.left)?, PhaseMap::from_images(&f.right)?)));
@@ -214,11 +216,6 @@ fn fast_disparity(left: &RgbImage, right: &RgbImage, fringes: Option<&FringeImag
     };
     let movement = p.follow_movement.then(|| Movement::measure(&prior.data, pl, pr, p.min_modulation));
     let shift = |x: usize, y: usize| movement.as_ref().map_or(0.0, |m| m.at(x, y));
-    // The fainter speckle is for the fill alone: what tracking uses needs the same contrast as ever.
-    let mut clear = Vec::new();
-    if faint {
-        scancraft_stereo::census::texture_mask(&left.data, w, h, p.min_texture, &mut clear);
-    }
     let mut disparity = vec![f32::NAN; w * h];
     use rayon::prelude::*;
     disparity.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
@@ -228,7 +225,7 @@ fn fast_disparity(left: &RgbImage, right: &RgbImage, fringes: Option<&FringeImag
             if d.is_nan() {
                 continue;
             }
-            if pl.modulation[i] < p.min_modulation || clear.get(i) == Some(&false) {
+            if pl.modulation[i] < p.min_modulation {
                 continue;
             }
             let guess = x as f32 - (d + shift(x, y));
@@ -241,7 +238,7 @@ fn fast_disparity(left: &RgbImage, right: &RgbImage, fringes: Option<&FringeImag
     });
     let placed = median_filter_check(&disparity, w, h, p.median_tolerance_px);
     let filled = (p.dot_fill != DotFill::Off).then(|| {
-        disparity.par_iter_mut().zip(&prior.data).zip(&pl.modulation).enumerate().with_min_len(8192)
+        disparity.par_iter_mut().zip(&fainter.as_ref().unwrap_or(&prior).data).zip(&pl.modulation).enumerate().with_min_len(8192)
             .filter(|(_, (_, m))| **m < p.min_modulation)
             .for_each(|(i, ((out, d), _))| *out = *d + shift(i % w, i / w));
         let checked = median_filter_check(&disparity, w, h, p.median_tolerance_px);
