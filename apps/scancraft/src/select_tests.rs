@@ -1069,8 +1069,8 @@ fn select_a_refused_apply_keeps_the_card_and_the_marks() {
     assert!(app.status.contains("Nothing would be left"), "refused with a plain reason: {}", app.status);
     assert_eq!(app.tool, Some(Tool::SelectPoints), "the card stays open after a refusal");
     assert_eq!(app.select.as_ref().unwrap().marked(), marked, "the marks are still there to adjust");
-    // Adjust and apply again: this time it goes through, and the card closes like the other
-    // Clean tools do on Apply.
+    // Adjust and apply again: this time it goes through, and the card stays open with an empty
+    // selection (the owner's request: repair several spots in one visit).
     app.select_clear();
     {
         let s = app.select.as_mut().unwrap();
@@ -1085,7 +1085,31 @@ fn select_a_refused_apply_keeps_the_card_and_the_marks() {
     app.run_tool(Tool::SelectPoints);
     run_jobs(&mut app);
     assert_eq!(app.passes[0].layer.len(), before - marked2, "the marked points went");
-    assert_eq!(app.tool, None, "a successful apply closes the card");
+    assert_eq!(app.tool, Some(Tool::SelectPoints), "a successful apply keeps the card open");
+    assert_eq!(app.select.as_ref().unwrap().marked(), 0, "with an empty selection");
+    assert_eq!(app.select.as_ref().unwrap().goes, crate::removal::Goes::Marked, "What goes returns to The marked points");
+    // The marks were rebuilt for the surface as it is now, and marking goes on.
+    assert_eq!(app.select.as_ref().unwrap().marks[0].marks.len(), app.passes[0].layer.len(), "the marks fit the new surface");
+    assert!(app.wait_for_select_cache(RECT, Duration::from_secs(60)), "the view cache rebuilds");
+    let top = screen_of_pass(&app, &p, Vec3::new(0.0, 0.0, 30.0));
+    app.select_begin_drag(top, false);
+    app.select_end_drag();
+    assert!(app.select.as_ref().unwrap().marked() > 0, "marking goes on after the apply");
+}
+
+#[test]
+fn select_the_brush_size_is_kept_for_the_session() {
+    // The owner's fault: the brush size was forgotten when the tool closed.
+    let (mut app, p) = app_with_scene("cut_join_table");
+    open_select(&mut app, Vec3::new(0.0, -260.0, 120.0), Vec3::new(0.0, 0.0, 10.0));
+    app.set_select_brush_px(42.0);
+    assert_eq!(app.select.as_ref().unwrap().brush_px, 42.0);
+    app.close_tool();
+    assert_eq!(app.tool, None);
+    // Reopening the tool (also in another tab) starts with the session's size.
+    open_select(&mut app, Vec3::new(0.0, -260.0, 120.0), Vec3::new(0.0, 0.0, 10.0));
+    assert_eq!(app.select.as_ref().unwrap().brush_px, 42.0, "the size survives closing the tool");
+    let _ = p;
 }
 
 #[test]

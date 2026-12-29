@@ -1078,9 +1078,7 @@ impl Script {
             }
             "selbrush" => {
                 if let Ok(px) = arg.parse::<f32>() {
-                    if let Some(s) = app.select.as_mut() {
-                        s.brush_px = px.clamp(4.0, 100.0);
-                    }
+                    app.set_select_brush_px(px);
                 }
             }
             "selfront" => {

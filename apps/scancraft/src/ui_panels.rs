@@ -1693,11 +1693,9 @@ fn select_form(app: &mut ScanCraftApp, ui: &mut egui::Ui, tool: Tool) {
     }
     let mode_now = app.select.as_ref().map(|s| s.mode);
     if mode_now == Some(crate::app_select::MarkMode::Brush) {
-        let mut brush = app.select.as_ref().map_or(20.0, |s| s.brush_px);
+        let mut brush = app.select.as_ref().map_or(app.select_brush_px, |s| s.brush_px);
         if kit::slider_row(ui, "Size", &mut brush, 4.0..=100.0, 0, "px").changed() {
-            if let Some(s) = app.select.as_mut() {
-                s.brush_px = brush;
-            }
+            app.set_select_brush_px(brush);
         }
     }
     let mut front_only = app.select.as_ref().map_or(true, |s| s.front_only);

@@ -140,10 +140,10 @@ const PIECE_MARGIN_MM: f32 = 0.5;
 const MAX_STROKES: usize = 64;
 
 impl SelectState {
-    fn new(targets: &[(CleanTarget, usize)], targets_key: u64, key: CacheKey) -> Self {
+    fn new(targets: &[(CleanTarget, usize)], targets_key: u64, key: CacheKey, brush_px: f32) -> Self {
         SelectState {
             mode: MarkMode::Brush,
-            brush_px: 20.0,
+            brush_px,
             front_only: true,
             depth_mm: select::LAYER_MM,
             goes: Goes::Marked,
@@ -210,13 +210,14 @@ impl SelectState {
 }
 
 impl ScanCraftApp {
-    /// Opens the tool: the marks start empty, one entry per shown target.
+    /// Opens the tool: the marks start empty, one entry per shown target. The brush size is the
+    /// session's (`ScanCraftApp::select_brush_px`), not reset with the tool.
     pub fn start_select(&mut self) {
         let targets = self.clean_targets();
         let lens = self.select_targets();
         let targets_key = self.select_targets_key(&targets, &lens);
         let key = self.select_cache_key(&targets, [0.0; 4]);
-        self.select = Some(SelectState::new(&lens, targets_key, key));
+        self.select = Some(SelectState::new(&lens, targets_key, key, self.select_brush_px));
     }
 
     /// The shown targets and their point counts.
@@ -785,6 +786,35 @@ impl ScanCraftApp {
             Some(Drag::Rectangle { from, to, .. }) => Some((MarkMode::Rectangle, vec![*from, *to])),
             _ => None,
         }
+    }
+
+    /// Sets the brush size (points) in the tool and in the session's memory of it.
+    pub fn set_select_brush_px(&mut self, px: f32) {
+        self.select_brush_px = px.clamp(4.0, 100.0);
+        if let Some(s) = self.select.as_mut() {
+            s.brush_px = self.select_brush_px;
+        }
+    }
+
+    /// After a successful Apply: the tool stays open with an empty selection (the brief), the
+    /// marks rebuilt for the surfaces as they are now. "What goes" returns to The marked points:
+    /// with Everything else and no marks the next preview would paint every point red.
+    pub fn select_applied(&mut self) {
+        let targets = self.clean_targets();
+        let lens = self.select_targets();
+        let targets_key = self.select_targets_key(&targets, &lens);
+        let key = self.select_cache_key(&targets, [0.0; 4]);
+        let Some(s) = self.select.as_mut() else { return };
+        s.marks = lens.iter().map(|(t, n)| TargetMarks { target: *t, marks: Arc::new(vec![0; *n]) }).collect();
+        s.strokes.clear();
+        s.drag = None;
+        s.cache = None;
+        s.cache_job = None;
+        s.stroke_job = None;
+        s.targets_key = targets_key;
+        s.last_key = key;
+        s.goes = Goes::Marked;
+        s.marks_version += 1;
     }
 
     /// Apply: deletes what the preview shows, as one undo step. Refused when a target would be

@@ -199,17 +199,36 @@ pub fn details<R>(ui: &mut Ui, id: impl egui::AsIdSalt, add: impl FnOnce(&mut Ui
     section(ui, id, "Details", false, add)
 }
 
-/// Equal-width segments in one control (`segmented`); `enabled` may be shorter than `options`
-/// (missing entries are enabled). `reasons` give disabled segments their tooltip.
+/// Segments in one control (`segmented`); `enabled` may be shorter than `options` (missing
+/// entries are enabled). `reasons` give disabled segments their tooltip. The shares are equal
+/// unless a label does not fit its equal share (measured in the semibold the selected segment
+/// uses, the widest a label gets): then the width follows the labels, so a long word like
+/// "Rectangle" is not cut off at the card's normal width.
 pub fn segmented(ui: &mut Ui, selected: &mut usize, options: &[&str], enabled: &[bool], reasons: &[Option<&str>]) -> bool {
     let t = Tokens::get();
     let font_size = t.font_label;
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), t.control_height), Sense::hover());
     ui.painter().rect_filled(rect, t.control_radius, t.control_fill);
-    let width = rect.width() / options.len().max(1) as f32;
+    let n = options.len().max(1);
+    let equal = rect.width() / n as f32;
+    // What a segment needs for its label to show in full: the semibold galley plus the margin
+    // `text_rect` keeps (`segment.width() - t.space_8`).
+    let needed: Vec<f32> = options
+        .iter()
+        .map(|text| ui.painter().layout_no_wrap((*text).to_string(), fonts::semibold(font_size), t.form_ink).size().x + t.space_8)
+        .collect();
+    let shares: Vec<f32> = if options.is_empty() || needed.iter().all(|w| *w <= equal) {
+        vec![equal; options.len()]
+    } else {
+        let sum: f32 = needed.iter().sum();
+        if sum > 0.0 { needed.iter().map(|w| rect.width() * w / sum).collect() } else { vec![equal; options.len()] }
+    };
     let mut clicked = false;
+    let mut left = rect.left();
     for (index, text) in options.iter().enumerate() {
-        let segment = Rect::from_min_size(pos2(rect.left() + index as f32 * width, rect.top()), vec2(width, rect.height()));
+        let width = shares.get(index).copied().unwrap_or(equal);
+        let segment = Rect::from_min_size(pos2(left, rect.top()), vec2(width, rect.height()));
+        left += width;
         let segment_enabled = ui.is_enabled() && enabled.get(index).copied().unwrap_or(true);
         let id = ui.make_persistent_id(("segment", index, *text));
         let response = ui.interact(segment, id, if segment_enabled { Sense::click() } else { Sense::hover() });
@@ -737,6 +756,57 @@ mod tests {
             out = Some((row, add(ui)));
         });
         out.unwrap()
+    }
+
+    #[test]
+    fn segmented_gives_a_long_label_its_width_instead_of_cutting_it_off() {
+        // The Select Points mode row at the card's normal width (240 pt): "Rectangle" used to be
+        // ellipsized in its equal quarter. Now every label's segment is wide enough for the label
+        // in the font the segment is painted with, and short labels keep equal shares.
+        let ctx = egui::Context::default();
+        fonts::install(&ctx);
+        let t = Tokens::get();
+        let run_row = |options: &[&str], selected: usize| -> (Vec<f32>, Vec<String>) {
+            let mut sel = selected;
+            let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(240.0, 800.0))), ..Default::default() };
+            let out = crate::test_frame::run_ui(&ctx, input, |ui| {
+                segmented(ui, &mut sel, options, &[], &[]);
+            });
+            let mut seps: Vec<f32> = Vec::new();
+            let mut texts: Vec<String> = Vec::new();
+            fn walk(shape: &egui::Shape, seps: &mut Vec<f32>, texts: &mut Vec<String>) {
+                match shape {
+                    egui::Shape::LineSegment { points, .. } if (points[0].x - points[1].x).abs() < 0.01 => seps.push(points[0].x),
+                    egui::Shape::Text(x) => texts.push(x.galley.text().to_string()),
+                    egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, seps, texts)),
+                    _ => {}
+                }
+            }
+            for c in &out.shapes {
+                walk(&c.shape, &mut seps, &mut texts);
+            }
+            (seps, texts)
+        };
+        // Short labels: equal shares (the one separator sits at the middle).
+        let (seps, _) = run_row(&["On", "Off"], 0);
+        assert_eq!(seps.len(), 1, "{seps:?}");
+        assert!((seps[0] - 120.0).abs() < 0.5, "equal shares kept: {seps:?}");
+        // The four mode names and the four action names: each label fits its segment in full.
+        for options in [&["Brush", "Lasso", "Rectangle", "Piece"][..], &["Delete", "Flatten", "Smooth", "Fill Gap"][..]] {
+            let selected = 2;
+            let (seps, texts) = run_row(options, selected);
+            let mut bounds: Vec<f32> = vec![0.0];
+            bounds.extend(seps.iter().copied());
+            bounds.push(240.0);
+            assert_eq!(texts.len(), options.len(), "{options:?}: {texts:?}");
+            for (i, text) in texts.iter().enumerate() {
+                assert_eq!(text, options[i], "label order {options:?}");
+                let font = if i == selected { fonts::semibold(t.font_label) } else { egui::FontId::proportional(t.font_label) };
+                let need = ctx.fonts_mut(|f| f.layout_no_wrap(text.clone(), font, egui::Color32::WHITE).size().x);
+                let seg_w = bounds[i + 1] - bounds[i];
+                assert!(need <= seg_w - t.space_8 + 0.5, "{text:?} needs {need:.1} pt, its segment has {seg_w:.1} pt ({options:?}, bounds {bounds:?})");
+            }
+        }
     }
 
     #[test]
