@@ -32,6 +32,8 @@ pub(crate) const MIN_TEXTURE: f32 = 1.0;
 const AGREE: f32 = 0.3;
 /// How far (pixels) they may move it: less than half a fringe, more than the speckle match errs.
 const REACH_PX: f32 = 4.0;
+/// Fringe phase (radians) the second correction may still find.
+const SETTLED: f32 = 0.5;
 
 /// Rounds of continuing the surface, [`STEP`] pixels each.
 const ROUNDS: usize = 12;
@@ -63,7 +65,8 @@ impl Signal {
     }
 }
 
-/// How much the fringe phase of the right picture grows from one pixel to the next, by tile.
+/// How much the fringe phase of the right picture grows from one pixel to the next, by tile of
+/// that picture.
 struct Pitch {
     cols: usize,
     per_px: Vec<f32>,
@@ -76,25 +79,30 @@ impl Pitch {
 
     fn new(s: &Signal, w: usize, h: usize) -> Self {
         let (cols, rows) = (w.div_ceil(Self::TILE), h.div_ceil(Self::TILE));
-        let mut sums = vec![[0.0f32; 2]; cols * rows];
+        let mut sums = vec![[0.0f32; 3]; cols * rows];
         sums.par_chunks_mut(cols).enumerate().for_each(|(r, sums)| {
             for y in r * Self::TILE..((r + 1) * Self::TILE).min(h) {
                 let row = &s.0[y * w..(y + 1) * w];
                 for (x, (a, b)) in row.iter().zip(&row[Self::LAG.min(w)..]).enumerate() {
                     let sum = &mut sums[x / Self::TILE];
-                    sum[0] += b[0] * a[0] + b[1] * a[1];
-                    sum[1] += b[1] * a[0] - b[0] * a[1];
+                    let (re, im) = (b[0] * a[0] + b[1] * a[1], b[1] * a[0] - b[0] * a[1]);
+                    sum[0] += re;
+                    sum[1] += im;
+                    sum[2] += (re * re + im * im).sqrt();
                 }
             }
         });
-        // Together with the tiles around it, so that a dark one leans on brighter ones.
+        // Together with the tiles around it. Each counts by how evenly its fringes run, not by how
+        // bright they are: one marker sticker is brighter than all the dark paint around it.
         let around = |i: usize, n: usize| i.saturating_sub(1)..(i + 2).min(n);
         let of = |t: usize| {
             let mut sum = [0.0f32; 2];
             for r in around(t / cols, rows) {
                 for c in around(t % cols, cols) {
                     let s = sums[r * cols + c];
-                    sum = [sum[0] + s[0], sum[1] + s[1]];
+                    if s[2] > 0.0 {
+                        sum = [sum[0] + s[0] / s[2], sum[1] + s[1] / s[2]];
+                    }
                 }
             }
             sum[1].atan2(sum[0]) / Self::LAG as f32
@@ -102,8 +110,9 @@ impl Pitch {
         Self { cols, per_px: (0..cols * rows).map(of).collect() }
     }
 
-    fn at(&self, x: usize, y: usize) -> f32 {
-        self.per_px[y / Self::TILE * self.cols + x / Self::TILE]
+    /// `x`, `y`: a place in the right picture (`x` beyond its sides counts as at the side).
+    fn at(&self, x: f32, y: usize) -> f32 {
+        self.per_px[y / Self::TILE * self.cols + (x.max(0.0) as usize / Self::TILE).min(self.cols - 1)]
     }
 }
 
@@ -129,13 +138,13 @@ impl Pair<'_> {
     /// Moves `plane` to where the fringes of the two pictures agree. Returns how far (pixels) and
     /// how well they agree there (0 to 1). `None` without fringes.
     fn settle(&self, x: usize, y: usize, plane: &mut Plane) -> Option<(f32, f32)> {
-        let per_px = self.pitch.at(x, y);
+        let per_px = self.pitch.at(lands(plane, x, 0.0, 0.0), y);
         // (A fringe of more than 30 pixels: no fringes, only a slow change of brightness.)
         if per_px.abs() < 0.2 {
             return None;
         }
         let (start, last) = (plane[0], (self.w - 1) as f32);
-        let mut agree = 0.0;
+        let (mut agree, mut off) = (0.0, 0.0f32);
         for _ in 0..2 {
             let (mut re, mut im, mut el, mut er) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
             for yy in y.saturating_sub(RADIUS)..(y + RADIUS + 1).min(self.h) {
@@ -158,7 +167,12 @@ impl Pair<'_> {
                 return None;
             }
             agree = (re * re + im * im).sqrt() / (el * er).sqrt();
-            plane[0] -= im.atan2(re) / per_px;
+            off = im.atan2(re);
+            plane[0] -= off / per_px;
+        }
+        // Still far off after the first correction: that is not the pitch here.
+        if off.abs() > SETTLED {
+            return None;
         }
         Some((plane[0] - start, agree))
     }
@@ -300,7 +314,7 @@ pub(crate) fn fill(known: &Known, speckle: (&RgbImage, &RgbImage), fringes: &Fri
             if agree < CONTINUED_AGREE || moved.abs() > CONTINUED_REACH_PX {
                 return None;
             }
-            let (back, period) = (-shift(x, y), TAU / pitch.at(x, y).abs());
+            let (back, period) = (-shift(x, y), TAU / pitch.at(lands(&plane, x, 0.0, 0.0), y).abs());
             let own = pair.speckle_match(x, y, &plane, back);
             let sure = own >= SPECKLE_MATCH && [period, -period].iter().all(|p| own >= pair.speckle_match(x, y, &plane, back + p) + SPECKLE_MARGIN);
             sure.then_some((n, plane))
@@ -419,7 +433,7 @@ mod tests {
         let rig = wide();
         let near = render(&rig, |_| 300.0);
         // One fringe (about 10 pixels) further back: to the fringes alone it looks the same.
-        let period = TAU / Pitch::new(&Signal::new(&near.2.right).unwrap(), W, H).at(300, 80).abs();
+        let period = TAU / Pitch::new(&Signal::new(&near.2.right).unwrap(), W, H).at(300.0, 80).abs();
         let back = rig.depth_from_disparity(rig.disparity_from_depth(300.0) - period).unwrap();
         let far = render(&rig, |_| back);
         // Dark from row 80 on, where the surface goes on or lies a fringe further back. (Side by side the
@@ -453,5 +467,38 @@ mod tests {
             let (placed, filled) = hybrid_depth_filled(&image(w, h), &image(w, h), Some(&f), &rig, &params(DotFill::FaintFringes));
             assert!(placed.data.iter().chain(&filled.unwrap().data).all(|d| *d == 0), "{w} x {h}");
         }
+    }
+
+    /// Fringes of amplitude `amp(x, y)` whose phase at `x` is `phase(x)`.
+    fn signal(w: usize, h: usize, amp: impl Fn(usize, usize) -> f32, phase: impl Fn(usize, usize) -> f32) -> Signal {
+        Signal((0..w * h).map(|i| (i % w, i / w)).map(|(x, y)| [amp(x, y) * phase(x, y).cos(), amp(x, y) * phase(x, y).sin()]).collect())
+    }
+
+    #[test]
+    fn a_bright_marker_sticker_does_not_set_the_fringe_pitch_of_the_dark_paint_around_it() {
+        // One sticker of 14 pixels, 40 times as bright as the paint, over which the scanner moved: its phase runs anyhow.
+        let on = |x: usize, y: usize| (105..119).contains(&x) && (105..119).contains(&y);
+        let s = signal(320, 224, |x, y| if on(x, y) { 60.0 } else { 1.5 }, |x, y| if on(x, y) { (x * x * 7 + y * 3) as f32 } else { -0.55 * x as f32 });
+        let pitch = Pitch::new(&s, 320, 224);
+        for y in (0..224).step_by(32) {
+            for x in (0..320).step_by(32) {
+                assert!((pitch.at(x as f32, y) + 0.55).abs() < 0.03, "{} at {x}, {y}", pitch.at(x as f32, y));
+            }
+        }
+    }
+
+    #[test]
+    fn the_fringe_pitch_is_the_one_where_the_plane_lands_in_the_right_picture() {
+        // Fringes twice as fine in the right half of the right picture; everything 200 pixels further left there.
+        const D: f32 = 200.0;
+        let (w, h) = (640, 64);
+        let phase = |x: f32| -0.45 * x - 0.45 * (x - 320.0).max(0.0);
+        let right = signal(w, h, |_, _| 3.0, |x, _| phase(x as f32));
+        let left = signal(w, h, |_, _| 3.0, |x, _| phase(x as f32 - D));
+        let (pitch, empty) = (Pitch::new(&right, w, h), RgbImage { width: w as u32, height: h as u32, channels: 1, data: vec![0; w * h] });
+        let pair = Pair { left: &left, right: &right, pitch: &pitch, speckle: (&empty, &empty), w, h };
+        let mut plane = [D + 1.5, 0.0, 0.0];
+        let (moved, agree) = pair.settle(430, 32, &mut plane).expect("even fringes settle");
+        assert!((plane[0] - D).abs() < 0.05 && agree > 0.95, "moved {moved}, now {}, agreement {agree}", plane[0]);
     }
 }
