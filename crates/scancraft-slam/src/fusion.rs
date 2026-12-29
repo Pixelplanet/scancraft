@@ -44,10 +44,10 @@ pub(crate) fn fuse_into(model: &mut SurfaceModel, job: &FuseJob) -> usize {
 /// A frame's fill as it is stored and merged: thinned to the fusion pitch, each point with whether
 /// everything around it was seen (thinned points could not tell).
 pub(crate) fn thinned_fill(fill: &PointCloud, voxel_mm: f32, mut seen: Option<SeenPixels>) -> Vec<PackedPoint> {
-    if let Some(seen) = &mut seen {
-        fill.points.iter().for_each(|p| seen.add(p.position.into()));
-    }
     let all: Vec<_> = fill.points.iter().map(|p| (Vec3::from(p.position), Vec3::from(p.normal))).filter(|(_, n)| n.length_squared() > 0.5).collect();
+    if let Some(seen) = &mut seen {
+        all.iter().for_each(|(p, _)| seen.add(*p));
+    }
     let thinned = FrameSampler::default().sample(voxel_mm, &all);
     thinned.iter().map(|&(p, n)| PackedPoint::fill(p, n, seen.as_ref().is_some_and(|s| s.all_around(p)))).collect()
 }
@@ -426,13 +426,14 @@ mod tests {
             }
             cloud
         };
+        let view = FreeSpaceView::from_depth(&nothing, 4);
         wrong_mm.iter().enumerate().map(|(j, &wrong)| FuseJob {
             frame: None,
             pose: Transform { translation: Vec3::new(j as f32 * 2.0, wrong, 0.0), ..Default::default() },
             points: Vec::new(),
-            fill: thinned_fill(&table(300.0), pitch, SeenPixels::measured(&nothing, 4)),
+            fill: thinned_fill(&table(300.0), pitch, view.as_ref().map(|v| SeenPixels::of(v, 4, &[]))),
             later: None,
-            view: FreeSpaceView::from_depth(&nothing, 4),
+            view: view.clone(),
             carve_margin_mm: 3.0,
             carve_margin_per_mm: 0.005,
         }).collect()
@@ -440,7 +441,11 @@ mod tests {
 
     /// How much surface (points) lies within 2 mm of each distance, in the part every frame sees.
     fn at_distances<const N: usize>(jobs: &[FuseJob], pitch: f32, y: [f32; N]) -> [usize; N] {
-        let mut model = SurfaceModel::new(pitch, SurfaceFilter::default().one_layer());
+        with_rules(SurfaceFilter::default().one_layer(), jobs, pitch, y)
+    }
+
+    fn with_rules<const N: usize>(rules: SurfaceFilter, jobs: &[FuseJob], pitch: f32, y: [f32; N]) -> [usize; N] {
+        let mut model = SurfaceModel::new(pitch, rules);
         jobs.iter().for_each(|job| { fuse_into(&mut model, job); });
         let shown = model.points();
         y.map(|y| shown.iter().filter(|p| (p.position[1] - y).abs() < 2.0 && (-15.0..25.0).contains(&p.position[0]) && p.position[2].abs() < 25.0).count())
@@ -463,6 +468,70 @@ mod tests {
             for wrong in [[0.0, 0.0, 10.0, 0.0, 0.0, 0.0], [10.0, 0.0, 0.0, 0.0, 0.0, 0.0]] {
                 let [now] = at_distances(&dark_table(&wrong, pitch, all), pitch, [300.0]);
                 assert!(now > table * 8 / 10, "{pitch} mm, one too far {wrong:?}: {now} of {table} left");
+            }
+        }
+    }
+
+    #[test]
+    fn a_fill_placed_too_near_does_not_hang_over_what_was_measured_either() {
+        // The table is measured well but for a dark strip at the side. In the last frame all of it is dark.
+        let mut jobs = dark_table(&[0.0, 0.0, 0.0, 0.0, 0.0, -10.0], 0.5, |_, _| false);
+        let (w, k) = (60, jobs[0].view.as_ref().unwrap().intrinsics());
+        for job in &mut jobs[..5] {
+            let strip = |p: &PackedPoint| p.p[0] < -30.0;
+            job.points = job.fill.iter().filter(|p| !strip(p)).map(PackedPoint::unpack).map(|(p, n)| (p, n.normalize())).collect();
+            job.fill.retain(strip);
+            let measured = |c: usize| (c % w) as f32 > k.cx - 30.0 * k.fx / 300.0 + 1.5;
+            job.view = FreeSpaceView::from_u16(w, 48, k, 0.1, (0..w * 48).map(|c| if measured(c) { 3000 } else { 0 }).collect());
+        }
+        let [table, sheet] = at_distances(&jobs, 0.5, [300.0, 290.0]);
+        assert!(sheet == 0 && table > 2000, "{sheet} points float over {table}");
+    }
+
+    #[test]
+    fn fills_can_be_taken_away_with_any_weight() {
+        let rules = SurfaceFilter { fill_weight: 1.0, ..SurfaceFilter::default().one_layer() };
+        let [table, sheet] = with_rules(rules, &dark_table(&[-10.0, 0.0, 0.0, 0.0, 0.0, 0.0], 0.5, |_, _| false), 0.5, [300.0, 290.0]);
+        assert!(sheet == 0 && table > 2000, "{sheet} points float over {table}");
+    }
+
+    #[test]
+    fn a_view_with_fill_says_nothing_at_its_border_or_beside_an_empty_cell() {
+        let job = &dark_table(&[0.0], 0.5, |_, _| false)[0];
+        let (view, k) = (job.view.as_ref().unwrap(), job.view.as_ref().unwrap().intrinsics());
+        let at = |c: usize, z: f32| Vec3::new(((c % 60) as f32 - k.cx) / k.fx * z, z, (k.cy - (c / 60) as f32) / k.fy * z);
+        // Every cell has a point that claims everything around it was seen, but for one cell without any.
+        let gap = 20 * 60 + 30;
+        let own = FreeSpaceView::with_fill(view, (0..60 * 48).filter(|&c| c != gap).map(|c| (at(c, 300.0), true)));
+        for c in 0..60 * 48 {
+            let (x, y): (usize, usize) = (c % 60, c / 60);
+            let known = (1..59).contains(&x) && (1..47).contains(&y) && (x.abs_diff(30) > 1 || y.abs_diff(20) > 1);
+            assert_eq!(own.sees_through(at(c, 280.0), 4.4), known, "cell {x}, {y}");
+        }
+    }
+
+    #[test]
+    fn measured_and_filled_pixels_together_show_that_everything_was_seen() {
+        let (w, k) = (240, PinholeIntrinsics { fx: 742.0, fy: 742.0, cx: 119.5, cy: 95.5 });
+        let view = FreeSpaceView::from_depth(&scancraft_core::DepthMap::new(w, 192, 0.1, vec![0; 240 * 192]).with_intrinsics(k), 4).unwrap();
+        // Every third pixel is measured, the others are filled.
+        let at = |i: u32| Vec3::new(((i % w) as f32 - k.cx) / k.fx * 300.0, 300.0, (k.cy - (i / w) as f32) / k.fy * 300.0);
+        let measured: Vec<_> = (0..w * 192).filter(|i| i % 3 == 0).map(|i| (at(i), -Vec3::Y)).collect();
+        let mut fill = PointCloud::new();
+        (0..w * 192).filter(|i| i % 3 != 0).for_each(|i| fill.push(Point3D::new(at(i).into()).with_normal([0.0, -1.0, 0.0])));
+        let marked = |measured: &[(Vec3, Vec3)]| {
+            let points = thinned_fill(&fill, 0.5, Some(SeenPixels::of(&view, 4, measured)));
+            points.iter().filter(|p| p.all_around()).count() as f32 / points.len() as f32
+        };
+        assert!(marked(&measured) > 0.85 && marked(&[]) == 0.0, "{} {}", marked(&measured), marked(&[]));
+    }
+
+    #[test]
+    fn the_mark_of_a_fill_does_not_depend_on_the_length_of_its_normal() {
+        for length in [0.75, 1.0, 1.25, 1.6] {
+            for all_around in [false, true] {
+                let p = PackedPoint::fill(Vec3::Y * 300.0, Vec3::new(0.36, -0.8, 0.48) * length, all_around);
+                assert!(p.is_fill() && p.all_around() == all_around, "{length} {all_around}");
             }
         }
     }

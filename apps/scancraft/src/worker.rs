@@ -1450,9 +1450,8 @@ fn flush_late_fusion(
     tracker: &mut scancraft_slam::Tracker,
     capture: Option<&(crate::capture::SharedCapture, usize)>,
 ) -> (Vec<scancraft_core::Point3D>, Vec<KeyframeInfo>) {
-    if !pipeline.flush_deferred(tracker) {
-        return (Vec::new(), Vec::new());
-    }
+    pipeline.flush_deferred(tracker);
+    // Also without such a frame: the merging may still have been behind when the scan was paused.
     let mut points = tracker.take_new_points();
     pipeline.colorize(&mut points);
     if let Some((c, seg)) = capture {
@@ -1956,6 +1955,17 @@ mod tests {
             }
         }
         assert_eq!((pool_size(12, false, true, None), pool_size(24, false, true, None)), ((10, 12), (12, 14)), "the laser modes as before");
+    }
+
+    #[test]
+    fn what_is_merged_only_after_a_pause_is_shown_during_it() {
+        let config = ScanConfig::default();
+        let mut pipeline = scancraft_pipeline::pipeline_for(&config, 150.0, 450.0).unwrap();
+        let mut tracker = scancraft_slam::Tracker::new();
+        let frame = scancraft_driver::mock::MockDevice::scan_frame(&config, &Default::default(), 1);
+        tracker.register_frame(&frame.depth.unwrap().to_point_cloud(150.0, 420.0));
+        tracker.flush();
+        assert!(!flush_late_fusion(&mut pipeline, &mut tracker, None).0.is_empty());
     }
 
     #[test]

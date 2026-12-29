@@ -223,7 +223,7 @@ impl PackedPoint {
     /// the length: saved keyframes keep their form, and older versions read it as any other point.
     /// A little longer with everything around it seen ([`carve::SeenPixels::all_around`]).
     fn fill(p: Vec3, n: Vec3, all_around: bool) -> Self {
-        Self::new(p, n * if all_around { 0.65 } else { 0.5 })
+        Self::new(p, n.normalize_or_zero() * if all_around { 0.65 } else { 0.5 })
     }
 
     fn length2(&self) -> i32 {
@@ -3483,7 +3483,7 @@ impl Tracker {
             }
             let points = Arc::new(OnceLock::new());
             let done = points.clone();
-            let seen = depth.filter(|_| self.config.noise.carve).and_then(|d| carve::SeenPixels::measured(d, self.config.noise.carve_block_px));
+            let seen = view.as_ref().map(|v| carve::SeenPixels::of(v, self.config.noise.carve_block_px, dense));
             fusion::on_a_fill_thread(move || {
                 let _s = scancraft_core::prof::span("slam.fill");
                 // Whatever happens here, there is a fill in the end: merging, saving and closing wait for it.
@@ -5633,20 +5633,17 @@ mod tests {
     #[test]
     fn a_run_that_outruns_its_fills_waits_for_them() {
         let (s, mut t, token) = (scene(), Tracker::with_config(one_layer_rules()), Arc::new(()));
-        // The fills take their time until the run has had some to outrun them.
-        let full = Arc::new(OnceLock::<std::time::Instant>::new());
+        // The fills take their time until the run has had some to outrun them (and give up in the end).
+        let (start, full) = (std::time::Instant::now(), Arc::new(OnceLock::<std::time::Instant>::new()));
         let mut most = 0;
         for k in 0..50 {
-            let (held, full) = (token.clone(), full.clone());
-            t.set_frame_fill(Some(Box::new({
-                let full = full.clone();
-                move || {
-                    while full.get().is_none_or(|t| t.elapsed().as_secs_f32() < 2.0) {
-                        std::thread::sleep(std::time::Duration::from_millis(5));
-                    }
-                    drop(held);
-                    PointCloud::new()
+            let (held, since) = (token.clone(), full.clone());
+            t.set_frame_fill(Some(Box::new(move || {
+                while since.get().is_none_or(|t| t.elapsed().as_secs() < 2) && start.elapsed().as_secs() < 60 {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
                 }
+                drop(held);
+                PointCloud::new()
             })));
             // To and fro over the scene.
             t.register_frame(&observe(&s, &pose_at(2 * (k % 12).min(12 - k % 12)), k as u32 + 1));

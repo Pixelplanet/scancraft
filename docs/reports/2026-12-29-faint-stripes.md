@@ -90,6 +90,8 @@ Four reviews on the server, on made-up scenes. All points are fixed.
 - Beside a single missing pixel on a steep surface the slope was taken as level (1.2 pixels off).
 - The second dot map could ask for more contrast than the first where a caller had lowered that limit.
 
+The fifth to seventh review were about what came after the matching, see "A second table over the first".
+
 Two agreement limits (0.3 and 0.7) and two masks did nothing any more and are gone. The rules were switched
 off one by one to see a test fail; the only one without a test is the outlier check after the fill, which
 on the real pictures takes the share over 2 mm off from 0.83 to 0.77 %.
@@ -104,40 +106,86 @@ Handheld, whole cloud and the controller alone ("places" are cells of 1.5 mm tha
 
 | Pass | Surface, whole cloud | Scatter, whole cloud | Controller: new places | gone | Scatter, controller |
 | --- | --- | --- | --- | --- | --- |
-| Color 1 | +18 % | 0.206 -> 0.141 mm | 9.7 % | 1.4 % | 0.181 -> 0.170 mm |
-| Color 2 | +23 % | 0.176 -> 0.108 mm | 3.4 % | 1.9 % | 0.160 -> 0.138 mm |
-| Feature 1 | +34 % | 0.224 -> 0.129 mm | 16.6 % | 2.7 % | 0.161 -> 0.112 mm |
-| Feature 2 | +20 % | 0.228 -> 0.126 mm | 8.7 % | 2.2 % | 0.216 -> 0.191 mm |
+| Color 1 | +18 % | 0.206 -> 0.144 mm | 9.1 % | 1.5 % | 0.181 -> 0.174 mm |
+| Color 2 | +23 % | 0.176 -> 0.109 mm | 2.9 % | 2.1 % | 0.160 -> 0.143 mm |
+| Feature 1 | +24 % | 0.224 -> 0.133 mm | 11.1 % | 6.1 % | 0.161 -> 0.117 mm |
+| Feature 2 | +20 % | 0.228 -> 0.133 mm | 8.5 % | 2.3 % | 0.216 -> 0.192 mm |
 
-**Most of the gain is the dark table, not the controller.** On the controller 3-17 % is new. A good part of
-what is gone are places with one or two points beside the surface: of places with three points or more
-0.4-0.7 % are gone.
+**Most of the gain is the dark table, not the controller.** On the controller 3-11 % is new. What is gone there
+are places with one or two points beside the surface; of places with three points or more 0.4-0.5 % are gone, in
+Feature 1 2.7 %. Those 406 places were seen by one other picture (median) and looked through by 108, and hung
+5 mm beside the surface: they were wrong before as well.
 
-On the turntable the gain is small: +2 to +5 % surface, 1-3 % new places on the controller, scatter as
-before. There every spot is seen from many sides, and the scatter comes from the poses.
+On the turntable the gain is small: +1 to +5 % surface, 1-3 % new places on the controller, scatter as before.
+There every spot is seen from many sides, and the scatter comes from the poses. Within 120 mm of the object at
+most 0.5 % of the old surface is gone, farther out more (background that only a few pictures saw).
+
+## A second table over the first
+
+In Feature 1 a piece of the table, 164 cm², hung about 10 mm over the real one. One picture just after a loss was
+placed wrong. Measured surface like that is carved away by the pictures after it, but a carving view needs measured
+depth in every pixel of a cell, and dark paint has none: nothing contradicted the fill. The old rule filled too
+little there to show it.
+
+Now a fill has to hold against the other fills (`scancraft-slam`: `fusion.rs::believable_fill`, `carve.rs::SeenPixels`):
+
+- A point of a new fill is dropped if at least two of the last eight fills look through it by more than the
+  margin of the carving (3 mm + 0.5 % of the distance).
+- A fill takes away surface in front of it, but only surface that nothing but fills ever saw. What was measured
+  even once stays.
+- A fill can say "empty in front of me" only where every pixel around was measured or filled, as for measured depth.
+  This is found before the points are thinned and stored in the length of the point's normal (0.65 or 0.5; measured
+  points have 1), so files keep their form and a rebuild gives the same surface.
+
+| Cells of 1 mm that float where other pictures look through | Before | Now |
+| --- | --- | --- |
+| Feature 1, 0.3 mm spacing | 16 412 | 1 158 |
+| Feature 1, 0.5 mm (the default) | 12 947 | 903 |
+| Color 1, 0.3 mm | 3 125 | 3 025 |
+| Feature 2, 0.3 mm | 768 | 744 |
+| Color 2, 0.3 mm | 324 | 207 |
+
+What is left in Color 1 is one wedge of table, 5-6 mm too high, from the last seconds of the pass: too few pictures
+come after it. It does not touch the controller.
+
+The sixth review found that the first cure counted thinned points: at the default spacing it did nothing closer than
+about 250 mm, and it could look past a thin dark thing that left only a gap. It also let fills carve measured surface
+and counted one picture twice. All four are fixed, each with a test that fails without it. At the fast preview's
+1 mm spacing the check gets weak below 200 mm, where the scanner measures nothing.
+
+A seventh review found that the check then ignored what earlier pictures had *measured* well, that a cell without any
+point beside it was passed over, and that points merged during a pause stayed invisible until the scan went on. These are
+fixed as well. On the recordings it changes next to nothing: no point of Feature 1 moved, 19 of 1.3 million in Color 1.
 
 ## Time
 
-Measured on the owner's laptop (Ryzen AI 9 HX 370), which is the slowest machine this has to run on:
-500 recorded pictures of a pass fed at the scanner's own pace (one every 47 ms), nothing else running.
+Measured on the owner's laptop (Ryzen AI 9 HX 370), which is the slowest machine this has to run on: whole
+recordings fed at the scanner's own pace (one picture every 47 ms), no window, no scanner attached.
 
-| Pass | Pictures used | Tracking per picture, median | 95 % | Merging behind at the end |
+| Pass (pictures) | Pictures used | Tracking per picture, median | 95 % | Merging behind at the end |
 | --- | --- | --- | --- | --- |
-| Color handheld 1, before -> now | 500 -> 500 | 19.8 -> 22.4 ms | 29.1 -> 34.5 ms | 0.10 -> 0.14 s |
-| Color handheld 2 | 500 -> 500 | 18.6 -> 20.4 ms | 23.3 -> 26.6 ms | 0.13 -> 0.25 s |
-| Feature handheld 1 | 500 -> 500 | 9.0 -> 9.7 ms | 14.3 -> 16.0 ms | 0.04 -> 0.04 s |
-| Color turntable, controller | 500 -> 500 | 20.5 -> 21.8 ms | 25.3 -> 26.9 ms | 0.11 -> 0.13 s |
-| Color turntable, jar | 500 -> 500 | 18.3 -> 19.0 ms | 22.3 -> 23.9 ms | 0.09 -> 0.10 s |
+| Color handheld 1 (1421), before -> now | 1407 -> 1407 | 21.7 -> 23.2 ms | 31.1 -> 35.4 ms | 0.04 -> 0.04 s |
+| Color handheld 2 (2044) | 2039 -> 2002 | 17.5 -> 26.0 ms | 31.6 -> 36.6 ms | 0.1 -> 0.3 s |
+| Feature handheld 1 (1531) | 1519 -> 1517 | 14.9 -> 16.3 ms | 29.8 -> 31.5 ms | 0.5 -> 7.1 s |
+| Color turntable, controller (1660) | 1660 -> 1659 | 30.9 -> 31.2 ms | 37.4 -> 36.9 ms | 0.2 -> 0.2 s |
+| Color turntable, jar (1652) | 1651 -> 1652 | 26.4 -> 27.5 ms | 33.8 -> 34.3 ms | 0.1 -> 0.1 s |
 
-Matching runs beside the tracking (two pictures at a time) and takes 28-33 ms per picture instead of 24-26.
+**The laptop itself is not always equally fast.** In the evening the same program took a third longer, with nothing
+else to be seen in the task list. Color handheld 1 then used 1376-1395 pictures before and 1358-1373 now (97 and
+96 %), 30-32 and 34 ms per picture, and the merging was 6 s behind at the end. So on a slow evening about one
+picture in a hundred more is left out, and the last seconds of surface appear late. The finished surface does not
+depend on it.
+
+Matching runs beside the tracking (two pictures at a time) and takes 33-35 ms per picture instead of 28-30.
 
 The first version did not manage this: 462 of 500 pictures, and the model fell 4-5 s behind in 24 s. What
 changed, none of it in the result except the second point:
 
 - Only one stored picture in three keeps its fill, but it was made for every picture. It is now made for
   those alone, on two threads of its own; the tracking does not wait for it, the merge does.
-- What is shown is worked out every fourth picture while merges lag behind. The model is the same; points
-  appear up to three pictures later then, and `new_points` in tracking.csv is booked to a later picture.
+- What is shown is worked out only every 4 to 16 pictures while merges lag behind, the more behind the rarer (a fixed
+  four left Color handheld 1 up to 13 s behind). The model is the same; points appear later then, and
+  `new_points` in tracking.csv is booked to a later picture. Points merged during a pause are now shown in it.
 - Merging looks for the surface along the normal of each point, 105 voxels, most of them empty. It now
   remembers the blocks it looked at and passes over empty groups: the whole merge takes 25 % less, with
   byte-identical output.
@@ -146,7 +194,7 @@ changed, none of it in the result except the second point:
 
 - Very dark surfaces (under about half a grey level of stripes) still stay empty.
 - Shown on one object and its table. Glossy black has not been tried.
-- Timed with nothing else running, by feeding recorded pictures. With the window open and the scanner's
+- Timed by feeding recorded pictures. With the window open and the scanner's
   own stream to decode, there is less room; not tried yet.
 - The fill keeps a tenth of the weight in the fusion although its noise is now close to that of
   stripe-placed pixels. A higher weight has not been tried.

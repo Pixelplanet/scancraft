@@ -27,6 +27,19 @@ fn of_cells(k: PinholeIntrinsics, b: usize) -> PinholeIntrinsics {
     PinholeIntrinsics { fx: k.fx * s, fy: k.fy * s, cx: (k.cx + 0.5) * s - 0.5, cy: (k.cy + 0.5) * s - 0.5 }
 }
 
+/// The nearest depth of each cell and the eight around it; 0 (not known) at the border and where
+/// one of them is not known.
+fn nearest_around(w: usize, h: usize, cells: &[f32]) -> Vec<f32> {
+    let mut near = vec![0f32; w * h];
+    for y in 1..h - 1 {
+        for x in 1..w - 1 {
+            // (0 is the nearest of all.)
+            near[y * w + x] = (0..9).map(|i| cells[(y + i / 3 - 1) * w + x + i % 3 - 1]).fold(f32::MAX, f32::min);
+        }
+    }
+    near
+}
+
 /// The cell that `p` (sensor frame) falls into.
 fn cell_of(k: &PinholeIntrinsics, w: usize, h: usize, p: Vec3) -> Option<usize> {
     if p.y <= 1.0 {
@@ -46,13 +59,11 @@ pub(crate) struct SeenPixels {
 }
 
 impl SeenPixels {
-    /// The pixels with depth, for the grid of [`FreeSpaceView::from_depth`].
-    pub fn measured(depth: &DepthMap, block: u32) -> Option<Self> {
-        let (b, fw) = (block.max(1) as usize, depth.width as usize);
-        let (w, h) = (fw / b, depth.height as usize / b);
-        let k = of_cells(depth.intrinsics?, b);
-        let count = |c: usize| (0..b * b).filter(|i| depth.data[(c / w * b + i / b) * fw + c % w * b + i % b] != 0).count();
-        Some(Self { w, h, k, all: b * b, seen: (0..w * h).map(count).collect() })
+    /// The pixels of a frame's points (sensor frame, one per pixel), on the grid of its view.
+    pub fn of(view: &FreeSpaceView, block: u32, points: &[(Vec3, Vec3)]) -> Self {
+        let mut seen = Self { w: view.width, h: view.height, k: view.k, all: block.max(1).pow(2) as usize, seen: vec![0; view.near.len()] };
+        points.iter().for_each(|(p, _)| seen.add(*p));
+        seen
     }
 
     /// One more pixel, by its point (sensor frame).
@@ -101,23 +112,7 @@ impl FreeSpaceView {
                 blocks[by * w + bx] = m;
             }
         }
-        let mut near_mm = vec![0f32; w * h];
-        for y in 1..h - 1 {
-            for x in 1..w - 1 {
-                let mut m = f32::MAX;
-                for dy in 0..3 {
-                    for dx in 0..3 {
-                        let d = blocks[(y + dy - 1) * w + x + dx - 1];
-                        if d == 0.0 {
-                            m = 0.0;
-                        }
-                        m = m.min(d);
-                    }
-                }
-                near_mm[y * w + x] = m;
-            }
-        }
-        Some(Self::quantised(w, h, of_cells(k, b), near_mm))
+        Some(Self::quantised(w, h, of_cells(k, b), nearest_around(w, h, &blocks)))
     }
 
     fn quantised(width: usize, height: usize, k: PinholeIntrinsics, near_mm: Vec<f32>) -> Self {
@@ -132,19 +127,26 @@ impl FreeSpaceView {
     }
 
     /// What the same frame saw with its fill, on the grid of `measured`: `points` are its thinned
-    /// points (sensor frame), each with what [`SeenPixels::all_around`] says of it. Only cells with
-    /// one that has everything around it seen can be used.
+    /// points (sensor frame), each with what [`SeenPixels::all_around`] says of it. A cell can be
+    /// used if it could be without the fill, or with one point that has everything around it seen.
     pub(crate) fn with_fill(measured: &Self, points: impl Iterator<Item = (Vec3, bool)>) -> Self {
         let (w, h, k) = (measured.width, measured.height, measured.k);
-        let (mut cells, mut usable) = (vec![f32::MAX; w * h], vec![false; w * h]);
+        let (mut cells, mut usable) = (vec![0f32; w * h], vec![false; w * h]);
         for (p, all_around) in points {
             if let Some(c) = cell_of(&k, w, h, p) {
-                cells[c] = cells[c].min(p.y);
+                cells[c] = if cells[c] == 0.0 { p.y } else { cells[c].min(p.y) };
                 usable[c] |= all_around;
             }
         }
-        let nearest = |c: usize| (0..9).map(|i| cells[c + (i / 3) * w + i % 3 - w - 1]).fold(f32::MAX, f32::min);
-        Self::quantised(w, h, k, (0..w * h).map(|c| if usable[c] { nearest(c) } else { 0.0 }).collect())
+        let mut near_mm = nearest_around(w, h, &cells);
+        for (c, near) in near_mm.iter_mut().enumerate() {
+            if measured.near[c] > 0 {
+                *near = measured.near[c] as f32 * measured.scale_mm;
+            } else if !usable[c] {
+                *near = 0.0;
+            }
+        }
+        Self::quantised(w, h, k, near_mm)
     }
 
     /// Reconstructs a saved free-space view from its quantised `u16` buffer (`0` = invalid cell).
