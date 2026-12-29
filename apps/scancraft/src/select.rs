@@ -52,6 +52,9 @@ const EDGE_ON: f32 = 0.17;
 const AROUND: f32 = 1.5;
 /// The share of those places that must show a surface facing as the point does.
 const AROUND_SHARE: f32 = 0.35;
+/// What covers the point itself may lie this much (mm) over the layer: a loose speck does, a wall or a
+/// pin in front of the point does not (the surface beside it lies in the hidden one's plane, too).
+const OVER_LAYER: f32 = 1.0;
 
 /// Points are linked within this distance for Piece, Grow and Shrink (`segment_on_table`'s link).
 pub const LINK_MM: f32 = 1.5;
@@ -470,10 +473,12 @@ pub fn front_test(inputs: &[FrontInput], view: &View, point_radius_px: f32, laye
     // Whether the hidden point `p` belongs to the layer of the surface shown around it: enough of it
     // faces as `p` does, looks at the eye, and lies no more than `layer_mm` over `p` (the median, along
     // the mean normal). The closest point alone is no judge on a real scan: it is often a loose speck
-    // over the surface, and its normal can point anywhere.
+    // over the surface, and its normal can point anywhere. But it must be no more than that: close
+    // over the layer, and small, so that the places right beside it show the layer again.
     let in_shown_layer = |cx: usize, cy: usize, p: Vec3, normal: Vec3, r_px: f32| {
         let step = (AROUND * r_px / CELL_PX).round().max(1.0) as isize;
         let (mut shown, mut alike, mut at, mut mean) = (0usize, 0usize, [Vec3::ZERO; 25], Vec3::ZERO);
+        let (mut beside, mut beside_alike) = (0usize, 0usize);
         for row in -2..=2isize {
             for col in -2..=2isize {
                 let (x, y) = (cx as isize + col * step, cy as isize + row * step);
@@ -485,19 +490,26 @@ pub fn front_test(inputs: &[FrontInput], view: &View, point_radius_px: f32, laye
                     continue;
                 }
                 let (t, i) = owner(c);
+                let next = usize::from(row.abs() <= 1 && col.abs() <= 1);
                 shown += 1;
+                beside += next;
                 if inputs[t].normals[i].dot(normal) >= LAYER_FACING {
+                    beside_alike += next;
                     at[alike] = inputs[t].points[i];
                     mean += inputs[t].normals[i];
                     alike += 1;
                 }
             }
         }
-        if alike == 0 || (alike as f32) < AROUND_SHARE * shown as f32 {
+        if alike == 0 || (alike as f32) < AROUND_SHARE * shown as f32 || (beside_alike as f32) < AROUND_SHARE * beside as f32 {
             return false;
         }
         let mean = mean.normalize_or_zero();
         if mean.dot(eye - p) < EDGE_ON * p.distance(eye) {
+            return false;
+        }
+        let (t, i) = owner(&buf[cy * cols + cx]);
+        if (inputs[t].points[i] - p).dot(mean) > layer_mm + OVER_LAYER {
             return false;
         }
         let mut over = at.map(|q| (q - p).dot(mean));

@@ -749,17 +749,23 @@ impl ScanCraftApp {
                 return;
             };
             let (keyframes, places) = crate::project::tracker_frames(&t);
+            // What the scan worker left when it ended: the parked tab takes it when it is shown again.
+            let (mut meta, mut rgb_keyframes) = (p.meta.clone(), p.rgb_keyframes.clone());
+            let left = p.meta.capture.as_ref().and_then(|c| c.lock().ok()).and_then(|l| Some((l.pictures_before, l.left.clone()?)));
+            if let Some((before, left)) = left {
+                left.give(before, &mut rgb_keyframes, &mut meta);
+            }
             stored.push(crate::project::StoredPass {
                 id: p.id,
                 name: p.name.clone(),
                 frames: p.frames,
                 visible: true,
-                meta: p.meta.clone(),
+                meta,
                 keyframes,
                 places,
                 surface: p.surface.clone(),
                 edit: p.edit.clone(),
-                rgb_keyframes: p.rgb_keyframes.clone(),
+                rgb_keyframes,
                 mask: crate::isolation::cached(&p.mask),
                 markers: p.markers.clone(),
             });

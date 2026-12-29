@@ -415,3 +415,28 @@ lies no more than Depth over the point. The older rule stays beside it.
 
 New test `select_front_only_takes_the_layer_under_loose_specks`. Not covered: clouds without normals (only the closest layer of
 0.3 mm, as before).
+
+### Review of that rule: the deck behind a pin (2026-12-29)
+
+An independent review found that the rule marked what a thin thing hides: behind a 2 mm pin or a 1-2 mm wall the same deck
+shows on both sides, lies in the hidden points' plane, and fills the 35 %. A loose speck is different in two ways, and both
+are now asked for: what covers the point lies no more than Depth + 1 mm over the layer, and of the 3 x 3 places right beside
+the point 35 % show the layer again.
+
+Hidden deck points marked (mean of 18 views from 150-600 mm, 25-65 degrees up; exact truth from the geometry):
+
+| | closest point only | first version | now |
+|---|---|---|---|
+| Pin 2 x 2 x 10 mm | 1.3 % | 69 % | 5.5 % |
+| Wall 1 x 8 mm | 1.7 % | 30 % | 2.4 % |
+| Wall 2 x 8 mm | 0.8 % | 22 % | 0.5 % |
+| Box 10 mm | 0.8 % | 11 % | 0.6 % |
+| Rib 2 x 3 mm (no higher than Depth) | 17 % | 98 % | 39 % |
+| The same with 3 layers and noise: pin / walls / box | 7.8 / 7.3, 3.9 / 1.0 % | 56 / 21, 13 / 6 % | 6.2 / 8.1, 4.1 / 0.7 % |
+
+The price on the real scan: brushed surface left after 1 / 2 / 3 strokes 14.1 / 8.2 / 5.6 % (first version 11.4 / 6.8 / 4.4,
+closest point only 18.7 / 10.0 / 6.5). The layer under the test's specks is marked to 89-93 % (first version 97-99 %, closest
+point only 67-74 %). From the back of the same scan, one stroke still takes 291,000 points where the closest point alone took
+15,000. A rib that is no higher than Depth still lets the deck behind it be marked in part: a smaller Depth avoids it.
+
+New test `select_front_only_leaves_the_deck_behind_pins_and_walls`; the speck test's limit went from 95 to 85 %.

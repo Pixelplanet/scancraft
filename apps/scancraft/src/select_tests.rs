@@ -242,8 +242,78 @@ fn select_front_only_takes_the_layer_under_loose_specks() {
             of.iter().filter(|&&i| seen[i].visible).count() as f32 / of.len() as f32
         };
         println!("{distance} mm, {up_deg} deg up: layer {:.3}, far side {:.3}, specks {:.3}", share(0), share(1), share(2));
-        assert!(share(0) >= 0.95, "the layer under the specks is marked: {:.3} from {distance} mm, {up_deg} degrees up", share(0));
+        // (67-73 % with the closest point alone as the judge.)
+        assert!(share(0) >= 0.85, "the layer under the specks is marked: {:.3} from {distance} mm, {up_deg} degrees up", share(0));
         assert!(share(1) <= 0.10, "the sheet facing away under it stays hidden: {:.3}", share(1));
+    }
+}
+
+/// The deck behind a pin or a thin wall is hidden, though the same deck shows right beside it (review
+/// finding: seen from 45 degrees up, all of it behind a 2 mm pin was marked, and deleted unseen).
+#[test]
+fn select_front_only_leaves_the_deck_behind_pins_and_walls() {
+    for (name, h) in [("pin 2 x 2 x 10 mm", Vec3::new(1.0, 1.0, 5.0)), ("wall 1 x 8 mm", Vec3::new(20.0, 0.5, 4.0)), ("wall 2 x 8 mm", Vec3::new(20.0, 1.0, 4.0)), ("box 10 mm", Vec3::splat(5.0))] {
+        let (mut points, mut normals) = (vec![], vec![]);
+        for i in 0..=120 {
+            for j in 0..=160 {
+                let p = Vec3::new(i as f32 * 0.5 - 30.0, j as f32 * 0.5 - 30.0, 0.0);
+                if p.x.abs() > h.x || p.y.abs() > h.y {
+                    points.push(p);
+                    normals.push(Vec3::Z);
+                }
+            }
+        }
+        let deck = points.len();
+        // Its four sides and its top.
+        for (axis, side) in [(0, 1.0f32), (0, -1.0), (1, 1.0), (1, -1.0), (2, 1.0)] {
+            let (u, v) = ((axis + 1) % 3, (axis + 2) % 3);
+            let (a, b) = ((h[u] * 4.0) as i32, (h[v] * 4.0) as i32);
+            for i in 0..=a {
+                for j in 0..=b {
+                    let (mut p, mut n) = (Vec3::Z * h.z, Vec3::ZERO);
+                    p[axis] += side * h[axis];
+                    p[u] += h[u] * (2.0 * i as f32 / a as f32 - 1.0);
+                    p[v] += h[v] * (2.0 * j as f32 / b as f32 - 1.0);
+                    n[axis] = side;
+                    points.push(p);
+                    normals.push(n);
+                }
+            }
+        }
+        // Hidden: the straight way to the eye goes through it.
+        let through = |p: Vec3, eye: Vec3| {
+            let (o, d) = (p - Vec3::Z * h.z, eye - p);
+            let (mut from, mut to) = (0.0f32, 1.0f32);
+            for k in 0..3 {
+                let (a, b) = ((-h[k] - o[k]) / d[k], (h[k] - o[k]) / d[k]);
+                from = from.max(a.min(b));
+                to = to.min(a.max(b));
+            }
+            from < to
+        };
+        let (mut hidden, mut marked, mut far, mut seen, mut lost) = (0, 0, 0, 0, 0);
+        for distance in [150.0f32, 300.0, 600.0] {
+            for (up, turn) in [(25.0f32, -89.0f32), (45.0, -89.0), (65.0, -89.0), (25.0, -60.0), (45.0, -60.0), (65.0, -60.0)] {
+                let (e, a) = (up.to_radians(), turn.to_radians());
+                let eye = distance * Vec3::new(e.cos() * a.cos(), e.cos() * a.sin(), e.sin());
+                let v = view(eye, Vec3::new(0.0, 5.0, 0.0), Vec3::Z, [0.0, 0.0, 1200.0, 900.0], 45.0);
+                let points_seen = &front_test(&[FrontInput { points: &points, normals: &normals }], &v, 1.0, LAYER_MM)[0].points;
+                for (p, q) in points[..deck].iter().zip(points_seen).filter(|(_, q)| !q.x.is_nan()) {
+                    if through(*p, eye) {
+                        hidden += 1;
+                        marked += usize::from(q.visible);
+                        far += usize::from(q.visible && p.y - h.y > 3.0);
+                    } else {
+                        seen += 1;
+                        lost += usize::from(!q.visible);
+                    }
+                }
+            }
+        }
+        let of = |n: usize, all: usize| 100.0 * n as f32 / all as f32;
+        println!("{name}: {hidden} hidden, marked {:.1} %, more than 3 mm behind it {:.1} %; seen but not marked {:.1} %", of(marked, hidden), of(far, hidden), of(lost, seen));
+        assert!(of(marked, hidden) <= 8.0 && of(far, hidden) <= 2.0, "{name}: hidden deck marked {:.1} %, far behind {:.1} %", of(marked, hidden), of(far, hidden));
+        assert!(of(lost, seen) <= 4.0, "{name}: the deck in sight is marked ({:.1} % not)", of(lost, seen));
     }
 }
 

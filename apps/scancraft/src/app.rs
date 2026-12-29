@@ -6744,13 +6744,7 @@ impl ScanCraftApp {
             // The worker has ended: what only the updates that Stop dropped had is still missing.
             let left = pass.meta.capture.as_ref().and_then(|c| c.lock().ok()).and_then(|mut l| Some((l.pictures_before, l.left.take()?)));
             if let Some((before, left)) = left {
-                pass.meta.track_basis = left.track_basis.or(pass.meta.track_basis);
-                pass.meta.turntable_region = left.turntable_region.or(pass.meta.turntable_region);
-                let have = pass.rgb_keyframes.len().saturating_sub(before);
-                for mut view in left.pictures.into_iter().skip(have) {
-                    view.id = pass.rgb_keyframes.len() as _;
-                    pass.rgb_keyframes.push(view);
-                }
+                left.give(before, &mut pass.rgb_keyframes, &mut pass.meta);
             }
         }
         if let Ok(tracker) = pass.tracker.try_lock() {
@@ -20305,6 +20299,47 @@ pub(crate) mod tests {
         for d in [dir, dir2] {
             let _ = std::fs::remove_dir_all(&d);
         }
+    }
+
+    /// Add Passes copies a pass of another tab whose worker ended after that tab was left: the tab
+    /// itself takes what the worker left only when it is shown again.
+    #[test]
+    fn passes_copied_from_a_tab_left_right_after_stop_have_their_last_pictures() {
+        let dir = temp_dir("copy-last-pictures");
+        // (The barrier blocks a runtime thread.)
+        let rt = Arc::new(tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build().unwrap());
+        let mut app = recording_app_motion_on_runtime(&dir, scancraft_driver::mock::MockMotion::default(), rt);
+        let barrier = Arc::new(crate::capture::TestFrameLogBarrier::default());
+        let release_barrier = barrier.release_on_drop();
+        let id = unseen_frames(&mut app, scancraft_driver::TurntableMode::HandheldFreeform, 40, None, &|a, id| {
+            capture_of(a, id).lock().unwrap().test_frame_log_barrier = Some(barrier.clone());
+            barrier.wait_until_paused(Duration::from_millis(100))
+        });
+        app.stop_scan();
+        let t0 = Instant::now();
+        while app.capture != Capture::Idle {
+            assert!(t0.elapsed() < Duration::from_secs(60), "the capture did not stop: {}", app.status);
+            app.poll_device_events();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let workers = app.scan_workers.clone();
+        assert!(workers.running(id) > 0 && app.passes[0].rgb_keyframes.is_empty(), "the worker still holds the last frame");
+        app.new_tab();
+        assert!(app.passes.is_empty(), "the other tab is left: {}", app.status);
+        drop(release_barrier);
+        assert!(workers.wait(id, Duration::from_secs(60)), "the worker ends");
+        app.add_tab_passes(0);
+        wait_for_jobs(&mut app, Duration::from_secs(120));
+        assert_eq!(app.passes.len(), 1, "{}", app.status);
+        let pictures = |app: &ScanCraftApp| app.passes[0].rgb_keyframes.iter().map(|k| (k.id, k.depth_frame_index)).collect::<Vec<_>>();
+        let copied = pictures(&app);
+        app.switch_tab(0);
+        settle_capture(&mut app, id);
+        let own = pictures(&app);
+        assert!(own.len() >= 2, "the pass has its pictures: {own:?}");
+        assert_eq!(copied, own, "the copy has the same");
+        release(&mut app);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The turntable's region came only with the updates too; Continue Pass starts on it.

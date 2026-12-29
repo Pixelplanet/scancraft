@@ -1718,3 +1718,6 @@ driver 71 + revopoint 213, app 1013 passed, Windows cross-check exit 0. No Windo
   Steadier tests of `agent/j-20261227-214851-4cdb` joined (`docs/reports/2026-12-28-steady-tests.md`): `MockPace` lets one frame
   more through than are done, never more; count frames taken, not log rows, when the live AI can hold frames. Its own fix for
   the pictures lost at Stop is not in; `capture::LeftByWorker` does it, now also for the turntable region and tracking basis.
+  Review of these changes, fixed: the surface-around rule marked the deck hidden behind pins and thin walls (what covers the
+  point must now lie close over the layer and be small); Add Passes from a tab left right after Stop missed the last colour
+  pictures; the paced pause test could wait for a frame that was dropped as paused.

@@ -83,6 +83,19 @@ pub struct LeftByWorker {
     pub turntable_region: Option<scancraft_pipeline::TurntableRegion>,
 }
 
+impl LeftByWorker {
+    /// Gives the pass what it has not taken yet. `before`: the pictures it had when the session began.
+    pub fn give(self, before: usize, pictures: &mut Vec<scancraft_color::RgbKeyframe>, meta: &mut crate::project::PassMeta) {
+        meta.track_basis = self.track_basis.or(meta.track_basis);
+        meta.turntable_region = self.turntable_region.or(meta.turntable_region);
+        let have = pictures.len().saturating_sub(before);
+        for mut view in self.pictures.into_iter().skip(have) {
+            view.id = pictures.len() as _;
+            pictures.push(view);
+        }
+    }
+}
+
 /// A pass's capture record, tracking log and calibration files (see the module docs).
 #[derive(Debug, Default, Clone)]
 pub struct CaptureLog {

@@ -1171,11 +1171,15 @@ fn results_do_not_outlive_a_change_of_their_passes_frames() {
     let pace = MockPace::start(&app);
     app.continue_scan(id);
     pump(&mut app, Duration::from_secs(60), "the capture to continue", &|a| a.capture == Capture::Running);
+    // (No frame is let through into the pause or before the capture runs again: a frame dropped as
+    // paused writes no row, and the pace would wait for it for good.)
     pump(&mut app, Duration::from_secs(120), "frames", &|a| {
+        let done = logged(a, id).saturating_sub(rows0);
+        let reached = more(2)(a);
         if let Some(p) = &pace {
-            p.go_on(logged(a, id).saturating_sub(rows0), 1);
+            p.go_on(done, usize::from(!reached));
         }
-        more(2)(a)
+        reached
     });
     app.toggle_pause();
     pump(&mut app, Duration::from_secs(60), "the pause", &|a| a.capture == Capture::Paused);
@@ -1183,7 +1187,7 @@ fn results_do_not_outlive_a_change_of_their_passes_frames() {
     wait_for_jobs(&mut app, Duration::from_secs(60));
     app.toggle_pause();
     pump(&mut app, Duration::from_secs(120), "later frames", &|a| {
-        if let Some(p) = &pace {
+        if let Some(p) = pace.as_ref().filter(|_| a.capture == Capture::Running) {
             p.go_on(logged(a, id).saturating_sub(rows0), 1);
         }
         more(4)(a)
