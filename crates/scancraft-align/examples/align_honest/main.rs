@@ -1,0 +1,109 @@
+//! Seeded alignment sweep. Run with "work" or "held" and an optional range of case IDs.
+//! Each line is one moving pass. Times exclude generation and diagnostic measurements.
+#[allow(dead_code)]
+#[path = "../merge_ply.rs"]
+mod merge_ply;
+mod scene;
+
+use scancraft_align::{
+    align_robust, global::rival_ratio, outline::silhouette_match, pass_qualities, probe, Agreement, Candidate, RobustConfig, Verdict,
+};
+use scene::Scene;
+use serde_json::{json, Value};
+use std::time::Instant;
+
+fn pair(s: &Scene) -> Value {
+    let (src, tgt) = (&s.passes[1], &s.passes[0]);
+    let start = Instant::now();
+    let result = align_robust(src, tgt, &RobustConfig::default());
+    let seconds = start.elapsed().as_secs_f32();
+    let Ok(r) = result else { return json!({"seconds":seconds}) };
+    let points = probe(&src.points, 1000);
+    let best = r.transform();
+    let e = s.error(1, &best);
+    let distinct = |c: &&Candidate| !Agreement::between(&best, &c.alignment.transform, &points).within(3., 5.);
+    let mut rivals: Vec<_> = r
+        .candidates
+        .iter()
+        .chain(&r.alternatives)
+        .filter(distinct)
+        .filter(|c| c.verdict() != Verdict::Poor)
+        .collect();
+    rivals.sort_by(|a, b| b.score().total_cmp(&a.score()));
+    let measure = |c: &Candidate| {
+        let a = &c.alignment;
+        let q = a.quality;
+        let sil = silhouette_match(&src.points, &tgt.points, &a.transform);
+        let error = s.error(1, &a.transform);
+        json!({"deg":error.rotation_deg,"mm":error.offset_mm,"score":c.score(),
+            "overlap":q.overlap,"reverse":c.reverse.overlap,"rmse":q.rmse_mm,"slide":q.slide_mm,
+            "fine":c.fine.conflict,"back":c.reverse_fine.conflict,"noise":c.fine.noise_mm,
+            "free":q.visibility_conflict,"coverage":sil.coverage,"outline":sil.contradicting_mm2,
+            "verdict":c.verdict().label(),"detail":c.agrees_in_detail()})
+    };
+    json!({"seconds":seconds,"deg":e.rotation_deg,"mm":e.offset_mm,
+        "good":r.verdict()==Verdict::Good && (r.agreement.is_none() || r.consistent) && !r.ambiguous(),
+        "ambiguous":r.ambiguous(),"confirmation":format!("{:?}",r.consistency),"votes":r.agreeing,
+        "best":measure(&r.best),"next":rivals.first().map(|c| measure(c)),
+        "ratio":rivals.iter().map(|c| rival_ratio(&r.best,c)).fold(0.,f32::max),
+        "right_rival":rivals.iter().any(|c| s.error(1,&c.alignment.transform).within(1.,1.5))})
+}
+
+fn triple(s: &Scene) -> Vec<Value> {
+    // Same Align All, joint refinement and weak-placement check as real_data_scraper.
+    let scans: Vec<_> = s
+        .passes
+        .iter()
+        .enumerate()
+        .map(|(k, p)| merge_ply::Scan {
+            name: k.to_string(),
+            path: Default::default(),
+            pass: p.clone(),
+            file_points: 0,
+            import_s: 0.,
+            segment_s: 0.,
+        })
+        .collect();
+    let o = merge_ply::align_scans(&scans, &Default::default());
+    let g = &o.graph;
+    let scored: Vec<_> = s.passes.iter().enumerate().map(|(k, p)| (k as u32, p, o.poses[k])).collect();
+    let qualities = pass_qualities(&scored, 1.5);
+    (1..3)
+        .map(|k| {
+            let Some(pose) = o.poses[k] else {
+                return json!({"seconds":o.align_s/2.});
+            };
+            let q = qualities.iter().find(|(id, _)| *id == k as u32).unwrap().1;
+            let e = s.error(k, &pose);
+            let parent = g.parents[k].unwrap();
+            let edge = g.edge(k, parent).unwrap();
+            let guess = g.is_ambiguous(k) || g.is_uncertain(k) || g.is_contested(k) || o.weak[k].is_some();
+            json!({"seconds":o.align_s/2.,"deg":e.rotation_deg,"mm":e.offset_mm,
+            "good":q.verdict()==Verdict::Good && !guess,"ambiguous":g.is_ambiguous(k),
+            "parent":parent,"confirmation":format!("{:?}",edge.consistency),
+            "cycle":g.cycles.first().map(|c|c.closed),"score":edge.score,"overlap":edge.quality.overlap})
+        })
+        .collect()
+}
+
+fn main() {
+    let mut args = std::env::args().skip(1);
+    let held = match args.next().as_deref() {
+        Some("work") => false,
+        Some("held") => true,
+        _ => panic!("work|held [start [end]]"),
+    };
+    let start = args.next().map(|a| a.parse().unwrap()).unwrap_or(0);
+    let end = args.next().map(|a| a.parse().unwrap()).unwrap_or(240);
+    for id in start..end {
+        let s = Scene::new(id, held);
+        let rows = if s.passes.len() == 2 { vec![pair(&s)] } else { triple(&s) };
+        for (i, result) in rows.into_iter().enumerate() {
+            println!(
+                "{}",
+                json!({"id":id,"k":i+1,"part":s.part,"scans":s.passes.len(),"noise":s.noise,
+                "table":s.table,"views":s.views,"crop":s.crop,"result":result})
+            );
+        }
+    }
+}
