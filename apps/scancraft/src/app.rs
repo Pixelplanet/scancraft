@@ -20203,6 +20203,71 @@ pub(crate) mod tests {
         assert_eq!(app.scan_workers.running(id), 0, "a scan worker did not end");
     }
 
+    /// Stop drops the updates that are still on their way to the window, and colour pictures came
+    /// only with those: a pass lost the last ones, or all of them when the window was busy.
+    #[test]
+    fn stop_keeps_the_colour_pictures_still_on_their_way() {
+        let config = ScanConfig { color_texture: true, tracking: scancraft_driver::TrackingMode::Feature, turntable_mode: scancraft_driver::TurntableMode::HandheldFreeform, ..ScanConfig::default() };
+        // One capture (or its continuation) in which the window takes no update.
+        fn unseen(app: &mut ScanCraftApp, frames: usize, continued: Option<u32>) -> u32 {
+            let before = continued.map_or(0, |id| logged(app, id));
+            let pace = MockPace::start(app);
+            match continued {
+                Some(id) => app.continue_scan(id),
+                None => app.start_scan(),
+            }
+            let t0 = Instant::now();
+            loop {
+                assert!(t0.elapsed() < Duration::from_secs(180), "no frames: {}", app.status);
+                app.poll_device_events();
+                let left = app.active_pass.map_or(frames, |id| (before + frames).saturating_sub(logged(app, id)));
+                if let Some(pace) = &pace {
+                    pace.go_on(app, left);
+                }
+                if left == 0 {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(3));
+            }
+            let id = app.active_pass.unwrap();
+            app.stop_scan();
+            pump(app, Duration::from_secs(60), "the capture to stop", &|a| a.capture == Capture::Idle);
+            drop(pace);
+            settle_capture(app, id);
+            id
+        }
+        let pictures = |app: &ScanCraftApp| app.passes[0].rgb_keyframes.iter().map(|k| (k.depth_frame_index, k.timestamp_ms)).collect::<Vec<_>>();
+        let last_row = |app: &ScanCraftApp| app.passes[0].meta.capture.as_ref().unwrap().lock().unwrap().rows.last().unwrap().frame;
+
+        let dir = temp_dir("last-pictures-seen");
+        let mut seen = recording_app_motion(&dir, scancraft_driver::mock::MockMotion::default());
+        capture_pass(&mut seen, config.clone(), 60);
+        let dir2 = temp_dir("last-pictures");
+        let mut app = recording_app_motion(&dir2, scancraft_driver::mock::MockMotion::default());
+        app.scan_config.turntable_mode = config.turntable_mode;
+        app.scan_config.tracking = config.tracking;
+        app.scan_config.color_texture = true;
+        let id = unseen(&mut app, 60, None);
+        let until = last_row(&seen).min(last_row(&app));
+        let frames = |app: &ScanCraftApp| pictures(app).iter().map(|p| p.0).filter(|f| *f <= until).collect::<Vec<_>>();
+        assert!(frames(&seen).len() >= 2, "the scene gives several pictures: {:?}", pictures(&seen));
+        assert_eq!(frames(&app), frames(&seen), "the same pictures whether the window took the updates or not");
+
+        // Continued: the pictures of the first session stay, the new ones come behind them once.
+        let first = pictures(&app);
+        unseen(&mut app, 60, Some(id));
+        let all = pictures(&app);
+        assert!(all.len() > first.len() && all[..first.len()] == first[..], "{first:?} then {all:?}");
+        let mut unique = all.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(unique.len(), all.len(), "no picture twice: {all:?}");
+        assert!(app.passes[0].rgb_keyframes.iter().enumerate().all(|(i, k)| k.id == i as u64), "numbered in order");
+        for d in [dir, dir2] {
+            let _ = std::fs::remove_dir_all(&d);
+        }
+    }
+
     /// Continues pass `id` for `frames` more processed frames, stopped cleanly.
     pub(super) fn continue_pass(app: &mut ScanCraftApp, id: u32, frames: usize) {
         let before = logged(app, id);
