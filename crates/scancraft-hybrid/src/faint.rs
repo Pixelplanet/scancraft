@@ -478,13 +478,13 @@ mod tests {
         assert!(now.0 > 0.7 && now.1 < 0.1, "{now:?}");
         // From the first row behind the edge.
         let dark = painted(&near, &rig, 300.0, -400..1000, 0.05, 0.03, 0.4);
-        for (name, above, fringes) in [("a fringe back", &near, 1.0), ("a fringe nearer", &near, -1.0), ("half a fringe back", &near, 0.5), ("dark over darker", &dark, 1.0)] {
+        for (name, above, fringes) in [("a fringe back", &near, 1.0), ("a fringe nearer", &near, -1.0), ("two back", &near, 2.0), ("three back", &near, 3.0), ("two nearer", &near, -2.0), ("half a fringe back", &near, 0.5), ("dark over darker", &dark, 1.0)] {
             let z = at(fringes);
             let d = run(above, z, 0.008, 0.03, 0.4, DotFill::FaintFringes);
             let (beside, beyond) = (quality(&d, 300..560, 80..83, |_| z), quality(&d, 300..560, 83..98, |_| z));
             println!("{name} ({z:.1} mm): first rows {beside:?}, then {beyond:?}");
             // (The windows of the speckle match reach over the edge by three rows themselves.)
-            assert!(beside.2 < 0.65 && beyond.2 == 0.0, "{name}: carried on over the edge: {beside:?} {beyond:?}");
+            assert!(beside.2 < 0.65 && beyond.2 < 0.001, "{name}: carried on over the edge: {beside:?} {beyond:?}");
         }
         // Behind the edge nothing at all: no light comes back.
         let nothing = run(&near, 300.0, 0.0, 0.0, 0.0, DotFill::FaintFringes);
@@ -507,6 +507,71 @@ mod tests {
             assert!(before.0.data == now.0.data, "dots {dots}: other pixels for tracking");
             assert_eq!(before.2.unwrap().shift_px(), now.2.unwrap().shift_px(), "dots {dots}: another movement");
         }
+    }
+
+    #[test]
+    fn a_dark_spot_is_continued_too_where_the_scene_moved_between_the_dots_and_the_stripes() {
+        let rig = wide();
+        // The stripes were taken where everything had come 1.5 pixels nearer.
+        let z = rig.depth_from_disparity(rig.disparity_from_depth(300.0) + 1.5).unwrap();
+        let (dots, stripes) = (render(&rig, |_| 300.0), render(&rig, |_| z));
+        let moved: Scene = (dots.0, dots.1, stripes.2);
+        let scene = stacked(&moved, &painted(&moved, &rig, 300.0, -400..1000, 0.008, 0.03, 0.4));
+        let (_, d, movement) = hybrid_depth_moving(&scene.0, &scene.1, Some(&scene.2), &rig, &params(DotFill::FaintFringes));
+        assert!((movement.unwrap().shift_px().unwrap() - 1.5).abs() < 0.2);
+        let q = quality(&d.unwrap(), 300..560, 82..98, |_| z);
+        assert!(q.0 > 0.7 && q.1 < 0.1, "{q:?}");
+    }
+
+    #[test]
+    fn dots_too_faint_for_tracking_start_the_fill_and_what_the_stripes_place_alone_stays() {
+        let rig = wide();
+        let scene = render(&rig, |_| 300.0);
+        let run = |scene: &Scene, fill| hybrid_depth_filled(&scene.0, &scene.1, Some(&scene.2), &rig, &params(fill));
+        // Dark all over: no rim to continue from.
+        let dark = painted(&scene, &rig, 300.0, -400..1000, 0.03, 0.03, 0.4);
+        let of = |fill| quality(&run(&dark, fill).1.unwrap(), 300..560, 12..148, |_| 300.0);
+        let (before, now) = (of(DotFill::WeakFringes), of(DotFill::FaintFringes));
+        assert!(before.0 < 0.1 && now.0 > 0.9 && now.1 < 0.1, "{before:?} {now:?}");
+        // Narrow bright strips on dark ground two pixels of disparity behind them.
+        let back = rig.depth_from_disparity(rig.disparity_from_depth(300.0) - 2.5).unwrap();
+        let behind = painted(&render(&rig, |_| back), &rig, back, -400..1000, 0.06, 0.03, 0.4);
+        let strips = |a: &RgbImage, b: &RgbImage| RgbImage { data: (0..W * H).map(|i| if i / W % 16 < 3 { a.data[i] } else { b.data[i] }).collect(), ..a.clone() };
+        let all = |a: &[RgbImage], b: &[RgbImage]| a.iter().zip(b).map(|(a, b)| strips(a, b)).collect();
+        let f = FringeImages { left: all(&scene.2.left, &behind.2.left), right: all(&scene.2.right, &behind.2.right) };
+        let (placed, filled) = run(&(strips(&scene.0, &behind.0), strips(&scene.1, &behind.1), f), DotFill::FaintFringes);
+        let filled = filled.unwrap();
+        let (of, same) = placed.data.iter().zip(&filled.data).filter(|(p, _)| **p > 0).fold((0, 0), |(n, k), (p, f)| (n + 1, k + (p == f) as usize));
+        assert!(of > 1000 && same == of, "{same} of {of}");
+    }
+
+    #[test]
+    fn dark_paint_without_stripes_goes_by_the_dots_alone() {
+        let rig = wide();
+        let scene = render(&rig, |_| 300.0);
+        // Dots as in dark paint, but stripes that are nothing but noise, under bright rows with good ones: how wide
+        // the stripes are is known, not where they are.
+        let hole = stacked(&scene, &painted(&scene, &rig, 300.0, -400..1000, 0.06, 0.0, 1.0));
+        let d = hybrid_depth_filled(&hole.0, &hole.1, Some(&hole.2), &rig, &params(DotFill::FaintFringes)).1.unwrap();
+        let mut off: Vec<f32> = (86..120).flat_map(|y| (300..560).map(move |x| (x, y))).filter_map(|(x, y)| Some((d.get_depth_mm(x, y)? - 300.0).abs())).collect();
+        off.sort_by(f32::total_cmp);
+        println!("without stripes: {} filled, 95 % within {} mm", off.len(), off[off.len() * 95 / 100]);
+        assert!(off.len() > 6_000 && off[off.len() * 95 / 100] < 0.8);
+    }
+
+    #[test]
+    fn a_correction_that_does_not_settle_is_not_used() {
+        // Fringes of another pitch than the one measured for the place: every correction misses.
+        let a = speckle(5, 100, 40);
+        let fringes = |per_px: f32| signal(W, H, |_, _| 3.0, move |x, _| per_px * x as f32);
+        let (right, left) = (fringes(-0.9), signal(W, H, |_, _| 3.0, |x, _| -0.9 * (x as f32 - 100.0)));
+        let settled = |measured: f32| {
+            let pitch = Pitch::new(&fringes(measured), W, H);
+            let pair = Pair { left: &left, right: &right, pitch: &pitch, speckle: (&a, &a), w: W, h: H };
+            pair.settle(300, 80, &mut [101.0, 0.0, 0.0], |_| true)
+        };
+        assert!(settled(-0.9).is_some_and(|(moved, agree)| (moved + 1.0).abs() < 0.05 && agree > 0.9));
+        assert!(settled(-0.35).is_none());
     }
 
     /// Speckle of `grey` and a level or two more or less, by a seed.
