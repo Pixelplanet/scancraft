@@ -71,6 +71,18 @@ pub struct LiveRecording {
     pub rgb_on: bool,
 }
 
+/// What a session's scan worker leaves when it ends. It all reaches the pass with the worker's
+/// updates, and Stop drops the updates still on their way.
+#[derive(Debug, Default, Clone)]
+pub struct LeftByWorker {
+    /// Every colour picture of the session.
+    pub pictures: Vec<scancraft_color::RgbKeyframe>,
+    /// What the pass's model was made on (`PassMeta::track_basis`).
+    pub track_basis: Option<scancraft_io::live_mask::TrackBasis>,
+    /// `PassMeta::turntable_region`.
+    pub turntable_region: Option<scancraft_pipeline::TurntableRegion>,
+}
+
 /// A pass's capture record, tracking log and calibration files (see the module docs).
 #[derive(Debug, Default, Clone)]
 pub struct CaptureLog {
@@ -88,9 +100,8 @@ pub struct CaptureLog {
     pub drops: Option<Arc<scancraft_driver::FrameDropCounters>>,
     /// Colour pictures the pass had when the running or last session began.
     pub pictures_before: usize,
-    /// Every colour picture of the session, left by its scan worker when it ends. They reach the
-    /// pass with the worker's updates, and Stop drops the updates still on their way.
-    pub pictures_left: Option<Vec<scancraft_color::RgbKeyframe>>,
+    /// What the session's scan worker left when it ended.
+    pub left: Option<LeftByWorker>,
     /// When the running session started (host clock), for row and event times.
     session_start: Option<Instant>,
     /// App tests can hold a processed frame immediately before its tracking row is appended.
@@ -563,7 +574,7 @@ pub fn read_noting(dir: &Path, id: u32) -> Option<(CaptureLog, Vec<String>)> {
         record_root: None,
         drops: None,
         pictures_before: 0,
-        pictures_left: None,
+        left: None,
         session_start: None,
         #[cfg(test)]
         test_frame_log_barrier: None,

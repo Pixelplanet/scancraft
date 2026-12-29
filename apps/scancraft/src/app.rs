@@ -6691,7 +6691,7 @@ impl ScanCraftApp {
         });
         log.drops = start.drops.clone();
         log.pictures_before = pass.rgb_keyframes.len();
-        log.pictures_left = None;
+        log.left = None;
         // The recording, as the project file names it (relative when inside the project).
         if let Some(raw) = log.record.raw_main.clone() {
             pass.meta.raw_recording = Some(if scancraft_io::fsutil::is_safe_relative(&raw) { format!("{}/{raw}", scancraft_io::project::pass_dir(id)) } else { raw });
@@ -6741,11 +6741,13 @@ impl ScanCraftApp {
         let visible_gen = self.next_generation + 1;
         let Some(pass) = self.passes.iter_mut().find(|p| p.id == id) else { return true };
         if final_snapshot {
-            // The worker has ended: the pictures of updates that Stop dropped are still missing.
-            let left = pass.meta.capture.as_ref().and_then(|c| c.lock().ok()).and_then(|mut l| Some((l.pictures_before, l.pictures_left.take()?)));
-            if let Some((before, all)) = left {
+            // The worker has ended: what only the updates that Stop dropped had is still missing.
+            let left = pass.meta.capture.as_ref().and_then(|c| c.lock().ok()).and_then(|mut l| Some((l.pictures_before, l.left.take()?)));
+            if let Some((before, left)) = left {
+                pass.meta.track_basis = left.track_basis.or(pass.meta.track_basis);
+                pass.meta.turntable_region = left.turntable_region.or(pass.meta.turntable_region);
                 let have = pass.rgb_keyframes.len().saturating_sub(before);
-                for mut view in all.into_iter().skip(have) {
+                for mut view in left.pictures.into_iter().skip(have) {
                     view.id = pass.rgb_keyframes.len() as _;
                     pass.rgb_keyframes.push(view);
                 }
@@ -19200,40 +19202,34 @@ pub(crate) mod tests {
         app.passes.iter().find(|p| p.id == id).and_then(|p| p.meta.capture.as_ref()).map_or(0, |c| c.lock().unwrap().rows.len())
     }
 
+    /// Frames of the pass's capture the worker has taken from the scanner, held ones included (a log
+    /// row is written only for a processed frame). A paced capture that can hold frames for the live
+    /// AI must count these, not rows: the AI's answer is collected on a later picture, so a pace by
+    /// rows would never send that picture and the capture would stall.
+    pub(super) fn received(app: &ScanCraftApp, id: u32) -> usize {
+        app.passes.iter().find(|p| p.id == id).and_then(|p| p.meta.capture.as_ref()).map_or(0, |c| c.lock().unwrap().record.total_frames().received as usize)
+    }
+
     /// Lets the simulator send its next frame whenever the app has worked through the ones before, so
-    /// a capture holds the same frames however busy the computer is.
+    /// a capture holds the same frames however busy the computer is: one frame more than are done,
+    /// never more. (Raising the pace while no row came for 3 s sent frames, on a busy computer, that
+    /// the worker then dropped for newer ones.)
     pub(super) struct MockPace {
         pace: Arc<std::sync::atomic::AtomicU64>,
-        /// Rows of all passes' logs before the capture.
-        before: usize,
-        /// Frames on their way, more than one where a row is written only once later frames are in; and
-        /// when a row came last.
-        lead: std::cell::Cell<(usize, usize, Instant)>,
     }
 
     impl MockPace {
-        fn all_rows(app: &ScanCraftApp) -> usize {
-            app.passes.iter().map(|p| logged(app, p.id)).sum()
-        }
-
         /// Before the capture starts or continues; free running again when dropped.
         pub(super) fn start(app: &ScanCraftApp) -> Option<Self> {
             let pace = app.mock_pace.clone()?;
             pace.store(1, Ordering::SeqCst);
-            Some(MockPace { pace, before: Self::all_rows(app), lead: std::cell::Cell::new((1, 0, Instant::now())) })
+            Some(MockPace { pace })
         }
 
-        /// `left`: how many rows the capture still needs.
-        pub(super) fn go_on(&self, app: &ScanCraftApp, left: usize) {
-            let done = Self::all_rows(app) - self.before;
-            let (mut lead, mut last, mut since) = self.lead.get();
-            if done > last {
-                (last, since) = (done, Instant::now());
-            } else if since.elapsed() > Duration::from_secs(3) {
-                (lead, since) = (lead + 1, Instant::now());
-            }
-            self.lead.set((lead, last, since));
-            self.pace.store((done + left.min(1) + lead - 1) as u64, Ordering::SeqCst);
+        /// `done`: rows written since the capture (re)started, `left`: rows it still needs, both from
+        /// one read of the log (a row written between two reads let one frame too many through).
+        pub(super) fn go_on(&self, done: usize, left: usize) {
+            self.pace.store((done + left.min(1)) as u64, Ordering::SeqCst);
         }
     }
 
@@ -19254,9 +19250,10 @@ pub(crate) mod tests {
         pump(app, Duration::from_secs(60), "the capture to start", &|a| a.capture == Capture::Running);
         let id = app.active_pass.unwrap();
         pump(app, Duration::from_secs(120), "frames to be tracked", &|a| {
-            let left = frames.saturating_sub(logged(a, id));
+            let done = logged(a, id);
+            let left = frames.saturating_sub(done);
             if let Some(pace) = &pace {
-                pace.go_on(a, left);
+                pace.go_on(done, left);
             }
             left == 0
         });
@@ -20244,10 +20241,10 @@ pub(crate) mod tests {
         assert_eq!(app.scan_workers.running(id), 0, "a scan worker did not end");
     }
 
-    /// A handheld Feature capture with colour pictures (or its continuation) of which the window
-    /// takes no update, until `frames` frames are logged and `then` agrees. Still running.
-    fn unseen_frames(app: &mut ScanCraftApp, frames: usize, continued: Option<u32>, then: &dyn Fn(&ScanCraftApp, u32) -> bool) -> u32 {
-        app.scan_config.turntable_mode = scancraft_driver::TurntableMode::HandheldFreeform;
+    /// A Feature capture with colour pictures (or its continuation) of which the window takes no
+    /// update, until `frames` frames are logged and `then` agrees. Still running.
+    fn unseen_frames(app: &mut ScanCraftApp, turntable: scancraft_driver::TurntableMode, frames: usize, continued: Option<u32>, then: &dyn Fn(&ScanCraftApp, u32) -> bool) -> u32 {
+        app.scan_config.turntable_mode = turntable;
         app.scan_config.tracking = scancraft_driver::TrackingMode::Feature;
         app.scan_config.color_texture = true;
         let before = continued.map_or(0, |id| logged(app, id));
@@ -20260,12 +20257,12 @@ pub(crate) mod tests {
         loop {
             assert!(t0.elapsed() < Duration::from_secs(180), "no frames: {}", app.status);
             app.poll_device_events();
-            let left = app.active_pass.map_or(frames, |id| (before + frames).saturating_sub(logged(app, id)));
-            if left == 0 && then(app, app.active_pass.unwrap()) {
+            let done = app.active_pass.map_or(0, |id| logged(app, id).saturating_sub(before));
+            if done >= frames && then(app, app.active_pass.unwrap()) {
                 return app.active_pass.unwrap();
             }
             if let Some(pace) = &pace {
-                pace.go_on(app, left.max(1));
+                pace.go_on(done, 1);
             }
             std::thread::sleep(Duration::from_millis(3));
         }
@@ -20277,7 +20274,7 @@ pub(crate) mod tests {
     fn stop_keeps_the_colour_pictures_still_on_their_way() {
         let config = ScanConfig { color_texture: true, tracking: scancraft_driver::TrackingMode::Feature, turntable_mode: scancraft_driver::TurntableMode::HandheldFreeform, ..ScanConfig::default() };
         let unseen = |app: &mut ScanCraftApp, continued: Option<u32>| {
-            let id = unseen_frames(app, 60, continued, &|_, _| true);
+            let id = unseen_frames(app, scancraft_driver::TurntableMode::HandheldFreeform, 60, continued, &|_, _| true);
             app.stop_scan();
             pump(app, Duration::from_secs(60), "the capture to stop", &|a| a.capture == Capture::Idle);
             settle_capture(app, id);
@@ -20310,6 +20307,22 @@ pub(crate) mod tests {
         }
     }
 
+    /// The turntable's region came only with the updates too; Continue Pass starts on it.
+    #[test]
+    fn stop_keeps_the_turntable_region_still_on_its_way() {
+        let dir = temp_dir("last-region");
+        let mut app = recording_app_motion(&dir, scancraft_driver::mock::MockMotion::default());
+        let id = unseen_frames(&mut app, scancraft_driver::TurntableMode::TurntableContinuous, 20, None, &|_, _| true);
+        assert!(app.passes[0].meta.turntable_region.is_none(), "the window has taken nothing yet");
+        app.stop_scan();
+        pump(&mut app, Duration::from_secs(60), "the capture to stop", &|a| a.capture == Capture::Idle);
+        settle_capture(&mut app, id);
+        let logged = capture_of(&app, id).lock().unwrap().record.clone();
+        assert!(app.passes[0].meta.turntable_region.is_some(), "the pass has its region: {}", serde_json::to_string(&logged).unwrap());
+        release(&mut app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A save right after Stop is collected before the worker has ended. The app saves once more by
     /// itself when the last frame is in, and that save holds the pictures that Stop dropped.
     #[test]
@@ -20320,7 +20333,7 @@ pub(crate) mod tests {
         let mut app = recording_app_motion_on_runtime(&dir, scancraft_driver::mock::MockMotion::default(), rt);
         let barrier = Arc::new(crate::capture::TestFrameLogBarrier::default());
         let release_barrier = barrier.release_on_drop();
-        let id = unseen_frames(&mut app, 40, None, &|a, id| {
+        let id = unseen_frames(&mut app, scancraft_driver::TurntableMode::HandheldFreeform, 40, None, &|a, id| {
             capture_of(a, id).lock().unwrap().test_frame_log_barrier = Some(barrier.clone());
             barrier.wait_until_paused(Duration::from_millis(100))
         });
@@ -20353,9 +20366,10 @@ pub(crate) mod tests {
         app.continue_scan(id);
         pump(app, Duration::from_secs(60), "the capture to continue", &|a| a.capture == Capture::Running);
         pump(app, Duration::from_secs(120), "frames to be tracked", &|a| {
-            let left = (before + frames).saturating_sub(logged(a, id));
+            let done = logged(a, id).saturating_sub(before);
+            let left = frames.saturating_sub(done);
             if let Some(pace) = &pace {
-                pace.go_on(a, left);
+                pace.go_on(done, left);
             }
             left == 0
         });

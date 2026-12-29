@@ -1162,19 +1162,35 @@ fn results_do_not_outlive_a_change_of_their_passes_frames() {
     wait_for_jobs(&mut app, Duration::from_secs(60));
     assert_eq!(results(&app), (true, true), "undoing Continue Pass brings them back");
 
-    // Continued, a frame discarded in a pause, and on.
+    // Continued, a frame discarded in a pause, and on. Paced like `continue_pass` (review
+    // finding): unpaced, the simulator free-runs and a busy computer lets the worker drop frames,
+    // so what is stored here would depend on the load.
     let had = app.passes[0].tracker.lock().unwrap().keyframes().len();
     let more = move |n: usize| move |a: &ScanCraftApp| a.passes[0].tracker.lock().unwrap().keyframes().len() >= had + n;
+    let rows0 = logged(&app, id);
+    let pace = MockPace::start(&app);
     app.continue_scan(id);
-    pump(&mut app, Duration::from_secs(120), "frames", &more(2));
+    pump(&mut app, Duration::from_secs(60), "the capture to continue", &|a| a.capture == Capture::Running);
+    pump(&mut app, Duration::from_secs(120), "frames", &|a| {
+        if let Some(p) = &pace {
+            p.go_on(logged(a, id).saturating_sub(rows0), 1);
+        }
+        more(2)(a)
+    });
     app.toggle_pause();
     pump(&mut app, Duration::from_secs(60), "the pause", &|a| a.capture == Capture::Paused);
     app.set_frame_discarded(id, frame, true);
     wait_for_jobs(&mut app, Duration::from_secs(60));
     app.toggle_pause();
-    pump(&mut app, Duration::from_secs(120), "later frames", &more(4));
+    pump(&mut app, Duration::from_secs(120), "later frames", &|a| {
+        if let Some(p) = &pace {
+            p.go_on(logged(a, id).saturating_sub(rows0), 1);
+        }
+        more(4)(a)
+    });
     app.stop_scan();
     pump(&mut app, Duration::from_secs(60), "the stop", &|a| a.capture == Capture::Idle);
+    drop(pace);
     settle_capture(&mut app, id);
     assert_eq!(results(&app), (false, false));
     app.undo();

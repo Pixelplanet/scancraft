@@ -1399,7 +1399,11 @@ pub async fn scan_worker_in(
     pipeline.finish();
     if let Some((c, seg)) = capture.as_ref() {
         if let Ok(mut log) = c.lock() {
-            log.pictures_left = pipeline.color.as_mut().map(|c| c.take_keyframes());
+            log.left = Some(crate::capture::LeftByWorker {
+                pictures: pipeline.color.as_mut().map(|c| c.take_keyframes()).unwrap_or_default(),
+                track_basis: reported_basis,
+                turntable_region: reported_turntable_region,
+            });
             log.record_driver_drops(*seg);
         }
     }
