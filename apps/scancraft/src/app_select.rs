@@ -243,7 +243,7 @@ impl ScanCraftApp {
 
     /// The camera as the geometry reads it, over `rect`.
     pub fn select_view(&self, rect: [f32; 4]) -> View {
-        View { vp: self.camera.view_projection(), eye: self.camera.eye, rect, scale: 2.0 * (self.camera.fov_y_rad * 0.5).tan() / rect[3].max(1.0) }
+        View { vp: self.camera.view_projection(), rect, scale: 2.0 * (self.camera.fov_y_rad * 0.5).tan() / rect[3].max(1.0) }
     }
 
     /// Keeps the tool's state in step with the camera and the shown targets, and finishes

@@ -14,7 +14,6 @@ fn view(eye: Vec3, target: Vec3, up: Vec3, rect: [f32; 4], fov_y_deg: f32) -> Vi
     let proj = Mat4::perspective_rh(fov_y_deg.to_radians(), rect[2] / rect[3], 1.0, 10000.0);
     View {
         vp: proj * Mat4::look_at_rh(eye, target, up),
-        eye,
         rect,
         scale: 2.0 * (fov_y_deg.to_radians() * 0.5).tan() / rect[3],
     }
@@ -106,9 +105,9 @@ fn the_back_does_not_shine_through_the_gaps_even_zoomed_in_far() {
     let pts = positions(&p);
     let nrm = normals(&p);
     // Aim at the top-face point with the DEEPEST stray behind it (within 0.25 mm in x, y). The
-    // stray must lie clearly beyond the "clearly in front" margin (FRONT_BASE_MM 0.3 mm plus the
-    // disc's tilt term, up to ~0.3 mm more on noisy normals): strays inside that margin are not
-    // hidden by design, so the test aims past it.
+    // stray must lie clearly beyond the "clearly in front" margin (FRONT_BASE_MM 0.3 mm, measured
+    // on the occluding surface's splat plane at the point's exact screen position): strays inside
+    // that margin are not hidden by design, so the test aims past it.
     let grid = NeighbourGrid::new(&pts, 0.6);
     let mut best: Option<(f32, usize)> = None; // (depth below the top point, top point index)
     for j in 0..pts.len() {
@@ -667,16 +666,19 @@ fn select_front_only_does_not_mark_the_hidden_sides_of_a_box_seen_head_on() {
     // Review finding 2: the tolerance's gradient term was capped only at 50 mm per screen point,
     // so a face seen nearly edge-on got a margin of many millimetres to centimetres and nothing in
     // front of it ever hid it — the review marked 7 / 29 / 93 % of a closed box's four hidden side
-    // faces at 100 / 250 / 500 mm, invisibly red. Now a back-facing point (a hidden face of a
-    // closed solid is back-facing at any tilt) and a nearly edge-on surface get the base margin
-    // only. What remains marked of the side faces is their front edge row, which the front face
-    // shares — genuinely on the silhouette, within the by-design ~0.3 mm margin.
+    // faces at 100 / 250 / 500 mm, invisibly red. The first fix gave back-facing and near-edge-on
+    // points the base margin only; the second review showed that rule makes a tilted one-sided
+    // surface hide itself, so discs now carry their tangent plane and the margin is the flat base
+    // depth for every point (see the second-review tests below). What remains marked of the side
+    // faces is their front edge row, which the front face shares — genuinely on the silhouette,
+    // within the by-design ~0.3 mm margin.
     let (pts, nrm) = box_cloud(40.0, 30.0, 40.0, 0.5);
     let inputs = [FrontInput { points: &pts, normals: &nrm }];
     for dist in [100.0f32, 250.0, 500.0] {
         // Nearly head-on at the front face (y = -15): slightly off axis so no face is exactly
-        // edge-on (an exactly edge-on face measures a zero gradient by construction). The eye
-        // stays inside the box's x and z slabs, so all four side faces are back-facing.
+        // edge-on (an exactly edge-on face measures a zero gradient by construction and falls
+        // back to a constant-depth splat). The eye stays inside the box's x and z slabs, so all
+        // four side faces turn away from it.
         let eye = Vec3::new(5.0, -15.0 - dist, 3.0);
         let v = view(eye, Vec3::ZERO, Vec3::Z, [0.0, 0.0, 800.0, 600.0], 45.0);
         let tv = &front_test(&inputs, &v, 1.0)[0];
@@ -948,4 +950,172 @@ fn select_double_click_still_fits_the_view() {
     frame(&mut app, vec![click(true)], 1.10);
     frame(&mut app, vec![click(false)], 1.15);
     assert!(app.camera.eye != before, "the double-click fitted the view (eye {:?} -> {:?})", before, app.camera.eye);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Second review (docs/reports/2026-12-28-select-points.md, "Second review"): the front test's
+// flat splat discs made a slanted surface hide itself unless a slope margin excused its own
+// span — and that margin then excused real occluders too. Discs now carry their tangent plane
+// and the margin is the flat base depth for every slant.
+
+/// A flat sheet in the z = 0 plane, x, y in [-half, half] on `pitch`, every normal `n`.
+fn flat_sheet(half: f32, pitch: f32, n: Vec3) -> (Vec<Vec3>, Vec<Vec3>) {
+    let mut pts = Vec::new();
+    let mut nrm = Vec::new();
+    let k = (2.0 * half / pitch).round() as usize;
+    for j in 0..=k {
+        for i in 0..=k {
+            pts.push(Vec3::new(-half + i as f32 * pitch, -half + j as f32 * pitch, 0.0));
+            nrm.push(n);
+        }
+    }
+    (pts, nrm)
+}
+
+#[test]
+fn select_front_only_marks_a_one_sided_sheet_seen_from_behind_at_a_tilt() {
+    // Finding A: a back-facing point got the base margin only, so on a tilted one-sided sheet
+    // seen from behind its own neighbours' flat discs lay more than 0.3 mm closer and the sheet
+    // hid itself (144 of 6561 marked at 45° below, 81 at 30°; 339 of 1681 at 60° below from
+    // 300 mm at 1 mm pitch). The disc now splats the sheet's own plane, so the sheet marks from
+    // either side at any slant below the graze guard.
+    for (dist, pitch) in [(150.0f32, 0.5f32), (300.0, 1.0)] {
+        let (pts, nrm) = flat_sheet(20.0, pitch, Vec3::Z);
+        let inputs = [FrontInput { points: &pts, normals: &nrm }];
+        for elev_deg in [60.0f32, 45.0, 30.0] {
+            let e = elev_deg.to_radians();
+            // Below the sheet (the back of a one-sided scan) and, as the control, above it.
+            for above in [false, true] {
+                let (eye, up) = if above {
+                    (Vec3::new(0.0, -dist * e.cos(), dist * e.sin()), Vec3::new(0.0, e.sin(), e.cos()))
+                } else {
+                    (Vec3::new(0.0, -dist * e.cos(), -dist * e.sin()), Vec3::new(0.0, -e.sin(), e.cos()))
+                };
+                let v = view(eye, Vec3::ZERO, up, [0.0, 0.0, 800.0, 600.0], 45.0);
+                let tv = &front_test(&inputs, &v, 1.0)[0];
+                let visible = tv.points.iter().filter(|p| p.visible).count();
+                let side = if above { "above" } else { "below" };
+                eprintln!("{side} {dist} mm pitch {pitch} elev {elev_deg}: {visible} of {}", pts.len());
+                assert!(
+                    visible * 100 >= pts.len() * 99,
+                    "the sheet is marked from {side} at {elev_deg}° elevation, {dist} mm, pitch {pitch} ({visible} of {})",
+                    pts.len()
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn select_front_only_marks_a_tilted_wall_whose_normals_are_flipped() {
+    // Finding A, second half: the same self-hiding happened from the front when the normals
+    // pointed the wrong way (imports guess signs on one-sided surfaces; old merged.ply files
+    // carry placeholders). A flipped normal spans the same tangent plane, so the disc splats the
+    // wall's own slope and the wall marks whichever way its normals point. (A placeholder like
+    // [0, 0, 1] on a vertical wall still describes the wrong plane — a data problem, unchanged.)
+    let (s, c) = (45.0f32.to_radians().sin(), 45.0f32.to_radians().cos());
+    let mut pts = Vec::new();
+    let mut nrm_true = Vec::new();
+    let mut nrm_flipped = Vec::new();
+    let pitch = 0.5;
+    let k = (40.0 / pitch) as usize;
+    for j in 0..=k {
+        for i in 0..=k {
+            let x = -20.0 + i as f32 * pitch;
+            let u = -20.0 + j as f32 * pitch;
+            pts.push(Vec3::new(x, u * c, u * s));
+            nrm_true.push(Vec3::new(0.0, -s, c));
+            nrm_flipped.push(Vec3::new(0.0, s, -c));
+        }
+    }
+    let v = view(Vec3::new(0.0, -150.0, 0.0), Vec3::ZERO, Vec3::Z, [0.0, 0.0, 800.0, 600.0], 45.0);
+    for (nrm, name) in [(&nrm_true, "true"), (&nrm_flipped, "flipped")] {
+        let inputs = [FrontInput { points: &pts, normals: nrm }];
+        let tv = &front_test(&inputs, &v, 1.0)[0];
+        let visible = tv.points.iter().filter(|p| p.visible).count();
+        eprintln!("{name} normals: {visible} of {}", pts.len());
+        assert!(visible * 100 >= pts.len() * 99, "the wall is marked with {name} normals ({visible} of {})", pts.len());
+    }
+}
+
+/// The finding-B scene: a face-on plate at y = 0 (normal -Y) and a front-facing sheet slanted
+/// `slant_deg` from face-on behind it, its nearest row `gap` mm behind the plate. Returns the
+/// points, normals and the index the sheet starts at.
+fn plate_and_steep_sheet(slant_deg: f32, pitch: f32, gap: f32, with_plate: bool) -> (Vec<Vec3>, Vec<Vec3>, usize) {
+    let s = slant_deg.to_radians();
+    let (sn, cs) = (s.sin(), s.cos());
+    let mut pts = Vec::new();
+    let mut nrm = Vec::new();
+    if with_plate {
+        let k = (60.0 / pitch) as usize;
+        for j in 0..=k {
+            for i in 0..=k {
+                pts.push(Vec3::new(-30.0 + i as f32 * pitch, 0.0, -30.0 + j as f32 * pitch));
+                nrm.push(Vec3::new(0.0, -1.0, 0.0));
+            }
+        }
+    }
+    let plate_n = pts.len();
+    // The sheet's normal (0, -cos, sin) faces the camera (-Y side) but is slanted `slant_deg`
+    // from face-on; the sheet runs back along (0, sin, cos) from (0, gap, 0).
+    let n = Vec3::new(0.0, -cs, sn);
+    let kx = (40.0 / pitch) as usize;
+    let ku = (20.0 / pitch) as usize;
+    for j in 0..=ku {
+        for i in 0..=kx {
+            let x = -20.0 + i as f32 * pitch;
+            let u = j as f32 * pitch;
+            pts.push(Vec3::new(x, gap + u * sn, u * cs));
+            nrm.push(n);
+        }
+    }
+    (pts, nrm, plate_n)
+}
+
+#[test]
+fn select_front_only_hides_a_steep_sheet_behind_a_plate() {
+    // Finding B: a front-facing but steeply slanted surface behind an occluder was excused by
+    // its own slope margin (base + the depth its surface spans across the disc), which grows
+    // with pitch and view distance — marked points lay up to 10 mm behind the plate, invisibly
+    // red, and Apply deleted them. The disc now splats the sheet's own plane, so the margin is
+    // the flat base depth at every slant: only sheet points within FRONT_BASE_MM of the plate
+    // stay marked.
+    for (slant, pitch, dist) in [
+        (70.0f32, 0.5f32, 200.0f32),
+        (70.0, 0.5, 500.0),
+        (70.0, 1.0, 800.0),
+        (79.0, 0.5, 200.0),
+        (79.0, 0.5, 500.0),
+        (79.0, 1.0, 800.0),
+    ] {
+        let gap = 0.2;
+        let (pts, nrm, plate_n) = plate_and_steep_sheet(slant, pitch, gap, true);
+        let inputs = [FrontInput { points: &pts, normals: &nrm }];
+        let v = view(Vec3::new(0.0, -dist, 0.0), Vec3::ZERO, Vec3::Z, [0.0, 0.0, 800.0, 600.0], 45.0);
+        let tv = &front_test(&inputs, &v, 1.0)[0];
+        let mut deepest = 0.0f32;
+        let mut visible = 0usize;
+        for i in plate_n..pts.len() {
+            if tv.points[i].visible {
+                visible += 1;
+                deepest = deepest.max(pts[i].y);
+            }
+        }
+        eprintln!("slant {slant} pitch {pitch} dist {dist}: {visible} sheet points marked, deepest {deepest:.2} mm behind the plate");
+        assert!(
+            deepest <= gap + FRONT_BASE_MM + 0.05,
+            "no sheet point beyond the base margin stays marked at slant {slant}, pitch {pitch}, {dist} mm (deepest {deepest:.2} mm)"
+        );
+        // Control: without the plate the same sheet is fully marked (nothing lies in front of
+        // it) — the old flat discs self-hid 14-24 % of it at these slants.
+        let (pts2, nrm2, _) = plate_and_steep_sheet(slant, pitch, gap, false);
+        let inputs2 = [FrontInput { points: &pts2, normals: &nrm2 }];
+        let tv2 = &front_test(&inputs2, &v, 1.0)[0];
+        let visible2 = tv2.points.iter().filter(|p| p.visible).count();
+        assert!(
+            visible2 * 100 >= pts2.len() * 99,
+            "the sheet alone is fully marked at slant {slant}, pitch {pitch}, {dist} mm ({visible2} of {})",
+            pts2.len()
+        );
+    }
 }
