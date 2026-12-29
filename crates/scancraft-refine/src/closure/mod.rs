@@ -706,17 +706,19 @@ fn solve_consensus(
             disputed[l.b] = true;
         }
     }
+    let challenged = |i: usize| {
+        let l = &links[i];
+        i >= loop_offset && first.weights[i] > 0.3 && (disputed[l.a] || disputed[l.b])
+    };
+    if !(loop_offset..links.len()).any(challenged) {
+        return Some(first);
+    }
     let seed_links: Vec<_> = links
         .iter()
         .enumerate()
-        .filter(|(i, l)| {
-            *i < loop_offset || first.weights[*i] <= 0.3 || !(disputed[l.a] || disputed[l.b])
-        })
+        .filter(|(i, _)| !challenged(*i))
         .map(|(_, l)| l.clone())
         .collect();
-    if seed_links.len() == links.len() {
-        return Some(first);
-    }
     // Geman-McClure cost from graph::solve's final weights:
     // c² chi² / (c² + chi²), with c=4 for firm links and 5 otherwise.
     let cost = |fit: &crate::graph::Solved| -> f64 {
@@ -736,7 +738,12 @@ fn solve_consensus(
     }
     Some(
         retry
-            .filter(|fit| cost(fit) < cost(&first))
+            // Keep the original solution if the same returns still agree.
+            // A lower cost alone can just redistribute a real tracking jump.
+            .filter(|fit| {
+                cost(fit) < cost(&first)
+                    && (loop_offset..links.len()).any(|i| challenged(i) && fit.weights[i] <= 0.3)
+            })
             .unwrap_or(first),
     )
 }
