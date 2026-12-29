@@ -953,7 +953,20 @@ the fixes for ScanCraft's own scan noise
   - Full-field scans in Reconstruct: about 30 pits stay on flat faces, and a fringe less than 1.5 mm wide
     at open rims has no points under it (`76 -> 370 mm²` of mesh on one scan). Make Solid shows faint
     outlines on flat faces there; not looked into.
+    **Causes measured 2026-12-29** ([report](reports/2026-12-29-mesh-pits.md)): the pits are
+    `Field::free_space` opening the surface down to small clusters of tilted points 0.5-2.5 mm behind a
+    flat face (on the new `own_ff_flat_fine` 12 such points cause all four pits over 0.4 mm); the fringe
+    is the corner-knownness band (1.5 spacings, twice that on a sparse face) continued past the last
+    points at an open rim. New scenes `own_ff_flat`, `own_ff_flat_quiet`, `own_ff_flat_fine` and the tool
+    `synth_pits` reproduce and count both. No change was made: every guard tried on `free_space`
+    (nearest-normal direction, border distance, wall depth, four points, wall reaching the sheet) either
+    closes real 1.5 mm holes in `perforated_grille` (probes 258 -> 215-251 of 283) or still loses a
+    `flat_vents` probe; trimming the rim strip cuts the fringe by 75 % but costs `0.4-0.9` points of
+    scanned surface and widens the open rims.
   - A Full-field scan with little noise has more small pits than with `dev` (over 0.5 mm²: 17 -> 35).
+    2026-12-29: **not reproduced** — a plain plate with the same little-noise frame model
+    (`own_ff_flat_quiet`) has no pit, so the real scan has something there the simulator does not model;
+    the flat-face pits themselves are reproduced on `own_ff_flat_fine` (17 pits, deepest 2.53 mm).
   - `own_laser_dome_strays`: Make Solid lies 0.03 mm too far in where strays face the way the surface does
     (0.004 mm out without them).
   - `scraper` keeps detached turntable/table scraps beside the part in isolation (`comp 6 / 5`).
