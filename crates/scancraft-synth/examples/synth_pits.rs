@@ -17,9 +17,38 @@ use std::path::{Path, PathBuf};
 
 use glam::DVec3;
 use scancraft_core::Mesh;
+use scancraft_mesh::{FeatureSmoother, Mesher, SurfaceConfig};
 use scancraft_synth::loops::{boundary_loops, PointHash};
 use scancraft_synth::run::{run_scene_dir, RunOptions};
 use scancraft_synth::write::Truth;
+
+/// A mesher configuration for `--raw` runs: a variant of the app's defaults.
+#[derive(Clone)]
+struct Variant {
+    detail: f32,
+    cell_mm: f32,
+    smooth_steps: usize,
+    config: SurfaceConfig,
+    skips: Vec<String>,
+}
+
+impl Variant {
+    fn app() -> Self {
+        Variant { detail: 3.0, cell_mm: 0.7, smooth_steps: 4, config: SurfaceConfig { cell_mm: 0.7, detail: 3.0, ..Default::default() }, skips: Vec::new() }
+    }
+}
+
+fn raw_mesh(cloud: &scancraft_core::PointCloud, v: &Variant) -> (Mesh, scancraft_mesh::SurfaceStats) {
+    let mut config = v.config.clone();
+    config.cell_mm = v.cell_mm;
+    config.detail = v.detail;
+    let (mut mesh, stats) = Mesher::reconstruct_with_stats(cloud, &config);
+    if !mesh.triangles.is_empty() && v.smooth_steps > 0 {
+        let smoother = FeatureSmoother { iterations: v.smooth_steps, sigma_normal: 1.2 + (0.22 - 1.2) * 0.7, ..Default::default() };
+        smoother.smooth(&mut mesh);
+    }
+    (mesh, stats)
+}
 
 const MIN_PIT_AREA_MM2: f64 = 0.5;
 const DEPTHS_MM: [f64; 5] = [0.15, 0.25, 0.4, 0.6, 1.0];
@@ -115,11 +144,52 @@ fn fringe(mesh: &Mesh, merged: &[glam::Vec3], loops: &[Vec<glam::Vec3>]) -> (f64
     (total, at_rim)
 }
 
-fn measure(dir: &Path, options: &RunOptions) -> Result<(), String> {
+fn measure(dir: &Path, options: &RunOptions, variant: Option<&Variant>) -> Result<(), String> {
     let truth = Truth::load(dir).map_err(|e| e.to_string())?;
     let (res, _truth, outputs) = run_scene_dir(dir, options)?;
     let Some(o) = outputs else { return Err("no output".into()) };
-    let mesh = &o.reconstruct;
+    let raw;
+    let mesh = match variant {
+        Some(v) => {
+            let skips: Vec<&str> = v.skips.iter().map(String::as_str).collect();
+            let ((mesh, stats), _) = scancraft_mesh::solid::trace::run(&skips, || raw_mesh(&o.prepared, v));
+            raw = mesh;
+            println!(
+                "{}: detail {:.2} cell {:.2} | spacing {:.3} mm, support {:.3} mm, layer noise {:.3} mm",
+                res.scene, v.detail, v.cell_mm, stats.point_spacing_mm, stats.support_radius_mm, stats.layer_noise_mm
+            );
+            &raw
+        }
+        None => &o.reconstruct,
+    };
+    if std::env::var_os("INSPECT").is_some() {
+        for (tag, cloud) in [("merged", &o.merged), ("prepared", &o.prepared)] {
+            let mut deep = [0usize; 3];
+            let mut deep_side = [0usize; 3];
+            let mut samples = Vec::new();
+            for p in &cloud.points {
+                let q = DVec3::from_array(p.position.map(f64::from));
+                let d = truth.part.sdf(q);
+                let n = glam::Vec3::from_array(p.normal).normalize_or_zero();
+                let tn = truth.part.normal(q).as_vec3();
+                for (k, lim) in [0.5f64, 1.0, 2.0].into_iter().enumerate() {
+                    if d < -lim {
+                        deep[k] += 1;
+                        if n.dot(tn) < 0.5 {
+                            deep_side[k] += 1;
+                            if samples.len() < 8 {
+                                samples.push((q, d, n, tn));
+                            }
+                        }
+                    }
+                }
+            }
+            println!("  [{tag}] {} points; deeper than 0.5/1/2 mm: {deep:?}; of them sideways: {deep_side:?}", cloud.points.len());
+            for (q, d, n, tn) in samples.iter().take(4) {
+                println!("     inside {d:.2} mm at {q:?} n={n:?} true={tn:?}");
+            }
+        }
+    }
     let loops = boundary_loops(mesh);
     let merged: Vec<glam::Vec3> = o.merged.points.iter().map(|p| glam::Vec3::from_array(p.position)).collect();
     let (total_far, rim_far) = fringe(mesh, &merged, &loops);
@@ -152,10 +222,18 @@ fn main() {
         std::process::exit(2);
     }
     let option = |f: &str| args.iter().any(|a| a == f);
-    let free: Vec<&String> = args.iter().filter(|a| !a.starts_with("--") && !a.contains(':')).collect();
+    let value = |f: &str| args.iter().position(|a| a == f).and_then(|i| args.get(i + 1));
+    let num = |f: &str| value(f).and_then(|v| v.parse::<f32>().ok());
+    let takes_value = ["--detail", "--cell", "--smooth", "--relief-kernel", "--outlier-sigma", "--projection", "--refine", "--normal-passes", "--skip"];
+    let free: Vec<&String> = args
+        .iter()
+        .enumerate()
+        .filter(|(i, a)| !a.starts_with("--") && !a.contains(':') && !(*i > 0 && takes_value.contains(&args[i - 1].as_str())))
+        .map(|(_, a)| a)
+        .collect();
     let data = PathBuf::from(free[0]);
     let filter = free.get(1).map_or("own_", |s| s.as_str());
-    let detail = args.iter().position(|a| a == "--detail").and_then(|i| args.get(i + 1)).and_then(|v| v.parse::<f32>().ok());
+    let detail = num("--detail");
     let options = RunOptions {
         align_check: false,
         solid: option("--solid"),
@@ -164,6 +242,57 @@ fn main() {
         detail,
         ..Default::default()
     };
+    let variant = option("--raw").then(|| {
+        let mut v = Variant::app();
+        if let Some(d) = num("--detail") {
+            v.detail = d;
+            v.config.detail = d;
+        }
+        if let Some(c) = num("--cell") {
+            v.cell_mm = c;
+            v.config.cell_mm = c;
+        }
+        if let Some(s) = num("--smooth") {
+            v.smooth_steps = s as usize;
+        }
+        if option("--no-sparse") {
+            v.config.sparse_faces = false;
+        }
+        if option("--no-round") {
+            v.config.round_convex_edges = false;
+        }
+        if option("--no-free") {
+            v.config.free_space = false;
+        }
+        if option("--no-refit") {
+            v.config.refit_normals = false;
+        }
+        if let Some(r) = num("--relief-kernel") {
+            v.config.relief_kernel = r;
+        }
+        if let Some(s) = num("--outlier-sigma") {
+            v.config.outlier_sigma = s;
+        }
+        if let Some(n) = num("--projection") {
+            v.config.projection_steps = n as usize;
+        }
+        if let Some(n) = num("--refine") {
+            v.config.refine_levels = n as usize;
+        }
+        if let Some(n) = num("--normal-passes") {
+            v.config.normal_passes = n as usize;
+        }
+        let mut i = 0;
+        while i < args.len() {
+            if args[i] == "--skip" {
+                if let Some(s) = args.get(i + 1) {
+                    v.skips.push(s.clone());
+                }
+            }
+            i += 1;
+        }
+        v
+    });
     let mut scenes: Vec<PathBuf> = std::fs::read_dir(&data)
         .map_err(|e| e.to_string())
         .expect("data dir")
@@ -173,7 +302,7 @@ fn main() {
         .collect();
     scenes.sort();
     for dir in &scenes {
-        if let Err(e) = measure(dir, &options) {
+        if let Err(e) = measure(dir, &options, variant.as_ref()) {
             println!("{}: ERROR {e}", dir.display());
         }
     }

@@ -400,6 +400,20 @@ impl CaptureSpec {
         }
         c
     }
+
+    /// A Full-field HD pass at Standard (0.5 mm) with little noise: the same model as
+    /// [`full_field_standard`](Self::full_field_standard), every frame error at 0.4 of it (0.10 mm
+    /// white, 0.11 mm locked, 0.04 mm pose). Copies the smooth private Full-field recording of
+    /// 2026-12-23, whose merged cloud lay `|p50| 0.017 / p95 0.082 mm` from a laser scan, but with
+    /// the layering the frame model already gives (the locked depth error of each view).
+    pub fn full_field_quiet() -> Self {
+        let mut c = Self::full_field_standard();
+        for e in [&mut c.frames.translation_mm, &mut c.frames.rotation_deg, &mut c.frames.white_mm, &mut c.frames.locked_mm] {
+            *e *= 0.4;
+        }
+        c
+    }
+
 }
 
 /// One pass: where the scanner looked from and what went wrong in it.
