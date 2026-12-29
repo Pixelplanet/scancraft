@@ -887,6 +887,8 @@ for this test. The markers stayed on the turntable when the part moved.
   is also built. See §4.14 for the other hand tools.
 - **Still open** — A leftover turntable can dominate the fit. Clean the scans first.
   Find Table missed R1's turntable after the table was cut away. Pick Surface found it.
+  Hand tools ([report](reports/2026-12-22-manual-align-tools.md) §12): a drifted Move / Turn fit on a
+  bare perforated plate can still read Good, folds can hide in noise, and Flip is slow on large passes.
 
 **2026-12-25, Align All's tree order and verdicts** ([report](reports/2026-12-25-align-contested.md)):
 the wrong Good has two causes, both now acted on in `scancraft-align`. (a) The tree took an overlap

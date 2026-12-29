@@ -320,7 +320,14 @@ impl Silhouette {
     /// never when either is not [`Silhouette::judged`]. Of two placements that are both contradicted
     /// neither beats the other: something other than the part is on the scans, or neither is right.
     pub fn beats(&self, other: &Silhouette) -> bool {
-        self.judged() && other.judged() && self.contradicting_mm2 < SILHOUETTE_CLEAN_MM2 && other.contradicting_mm2 >= self.contradicting_mm2 + SILHOUETTE_CLEAN_MM2
+        self.judged() && other.judged() && self.keeps_ends_better(other)
+    }
+
+    /// [`Silhouette::beats`] however little `other` shares: it pushes one pass past an end of the part
+    /// that the other pass has seen, and this placement does not. A quarter turn of a flat plate does
+    /// that. A scan that only stops there has no side wall and says nothing.
+    pub fn keeps_ends_better(&self, other: &Silhouette) -> bool {
+        self.contradicting_mm2 < SILHOUETTE_CLEAN_MM2 && other.contradicting_mm2 >= self.contradicting_mm2 + SILHOUETTE_CLEAN_MM2
     }
 }
 
@@ -390,7 +397,7 @@ pub fn silhouette_match(source: &[Oriented], target: &[Oriented], transform: &Tr
     let shared = s.cells.iter().zip(&t.cells).filter(|(a, b)| **a && **b).count();
     let area = |cells: usize| cells as f32 * cell * cell;
     let mut seen = Silhouette { contradicting_mm2: 0.0, unshared_mm2: area(only_s.count() + only_t.count()), coverage: shared as f32 / a.max(b).max(1) as f32, cells: a.min(b) };
-    if seen.judged() && seen.unshared_mm2 >= SILHOUETTE_CLEAN_MM2 {
+    if seen.cells >= 500 && seen.unshared_mm2 >= SILHOUETTE_CLEAN_MM2 {
         let walls = |points: &[Oriented], transform: &Transform| Walls::new(points, transform, n, cell, origin, t.w, t.h);
         let (s_walls, t_walls) = (walls(source, transform), walls(target, &Transform::default()));
         seen.contradicting_mm2 = area(contradicting(&only_s, &s, &s_walls, &t, &t_walls) + contradicting(&only_t, &t, &t_walls, &s, &s_walls));

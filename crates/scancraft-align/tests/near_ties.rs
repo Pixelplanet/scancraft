@@ -185,8 +185,12 @@ fn plate_halves_without_stickers_ask() {
 /// A 120 x 40 x 5 mm bar whose corner at +x +y lacks a 12 x 8 mm rectangle: its top and all of
 /// its side walls.
 fn notched_bar(seed: u64) -> PassCloud {
-    let mut s = Sampler::new(seed, 0.05);
-    let (x, y, z) = (120.0, 40.0, 5.0);
+    notched(seed, Vec3::new(120.0, 40.0, 5.0), 0.05)
+}
+
+fn notched(seed: u64, size: Vec3, noise_mm: f32) -> PassCloud {
+    let mut s = Sampler::new(seed, noise_mm);
+    let (x, y, z) = size.into();
     let at = |px: f32, py: f32, pz: f32| Vec3::new(px - x / 2.0, py - y / 2.0, pz);
     let down = -Vec3::Z * z;
     s.face(at(0.0, 0.0, 0.0), Vec3::X * x, Vec3::Y * y, Vec3::Z, |p| !(p.x > x / 2.0 - 12.0 && p.y > y / 2.0 - 8.0));
@@ -207,6 +211,19 @@ fn a_notched_bar_is_placed_right_and_clear() {
     let o = place("notched bar, same face twice", &notched_bar(71), &notched_bar(72), own);
     assert!(o.right(), "{o:?}");
     assert!(!o.ambiguous, "the notch decides it: {o:?}");
+}
+
+/// Wider plates in noisy scans: a quarter turn lies flat on half of the plate and fits there as well,
+/// but it pushes each scan past an edge that the other has seen.
+#[test]
+fn a_quarter_turn_does_not_unsettle_a_notched_plate() {
+    let own = rigid(Quat::from_rotation_z(2.0) * Quat::from_rotation_x(0.2), Vec3::new(35.0, -20.0, 8.0));
+    for (i, (size, noise)) in [((100.0, 60.0, 5.0), 0.05), ((100.0, 60.0, 5.0), 0.15), ((100.0, 50.0, 4.0), 0.15), ((150.0, 100.0, 5.0), 0.15), ((150.0, 100.0, 5.0), 0.25)].into_iter().enumerate() {
+        let part = |seed| notched(seed, Vec3::from(size), noise);
+        let o = place(&format!("notched plate {size:?} noise {noise}"), &part(171 + 2 * i as u64), &part(172 + 2 * i as u64), own);
+        assert!(o.right(), "{o:?}");
+        assert!(!o.ambiguous, "{o:?}");
+    }
 }
 
 // ---------------------------------------------------------------- case 8: a part turned over

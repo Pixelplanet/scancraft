@@ -410,16 +410,18 @@ fn better_through_wall(candidates: &[Candidate]) -> Option<usize> {
 }
 
 /// Whether the through-opening comparison rules `rival` out as a competitor of `best`: the best
-/// placement matches more through-openings and the rival leaves markedly more opening area
-/// unmatched. With equal matches, one large scan gap can decide a turn by itself.
-/// The area margin is the same one [`better_through_wall`]
-/// demands before it promotes a placement (20 % and 8 mm²): a smaller one would clear the
-/// ambiguity flag on a difference of a few mm² that a scan's own one-sided gaps (an uncovered
-/// patch, a shadow round a sticker) can produce on their own, and both outlines must cover
-/// enough shared area to be judged at all.
-fn openings_rule_out(best: &OutlineMatch, rival: &OutlineMatch) -> bool {
+/// placement matches through-openings and the rival leaves markedly more opening area unmatched.
+/// The area margin is the same one [`better_through_wall`] demands before it promotes a placement
+/// (20 % and 8 mm²): a smaller one would clear the ambiguity flag on a difference of a few mm² that a
+/// scan's own one-sided gaps (an uncovered patch, a shadow round a sticker) can produce on their own,
+/// and both outlines must cover enough shared area to be judged at all.
+/// Between two turns of one face (`unfolds` is false) the best also has to match more openings: with
+/// equal matches one large scan gap could decide the turn. Two faces of a wall against a fold is the
+/// question [`better_through_wall`] answers, by area alone.
+fn openings_rule_out(best: &OutlineMatch, rival: &OutlineMatch, unfolds: bool) -> bool {
     best.comparable >= 500
-        && best.matched > rival.matched
+        && best.matched >= 1
+        && (unfolds || best.matched > rival.matched)
         && rival.comparable >= 500
         && rival.unmatched_mm2 >= best.unmatched_mm2 * 1.2 + 1.0
         && rival.unmatched_mm2 >= best.unmatched_mm2 + 8.0
@@ -856,7 +858,8 @@ fn robust_impl(source: &PassCloud, target: &PassCloud, config: &RobustConfig, pr
     let agrees_in_detail = best.agrees_in_detail();
     let worse_outline = |seen: &Option<Silhouette>| matches!((silhouettes[0], seen), (Some(b), Some(o)) if b.beats(o));
     let ruled_out = |c: &Candidate, seen: &Option<Silhouette>| {
-        let openings = matches!((best.outline, c.outline), (Some(b), Some(o)) if openings_rule_out(&b, &o));
+        let unfolds = best.alignment.quality.wall().is_some() && c.alignment.quality.wall().is_none();
+        let openings = matches!((best.outline, c.outline), (Some(b), Some(o)) if openings_rule_out(&b, &o, unfolds));
         openings || agrees_in_detail && detail_no_worse(&best, c) && worse_outline(seen)
     };
     let ambiguity = if config.symmetry {
@@ -866,11 +869,11 @@ fn robust_impl(source: &PassCloud, target: &PassCloud, config: &RobustConfig, pr
             .filter(|(c, seen)| c.verdict() != Verdict::Poor && !within(&agreement_with(c)) && !ruled_out(c, seen))
             .map(|(c, seen)| (c, rival_ratio(&best, c), seen))
             .max_by(|a, b| a.1.total_cmp(&b.1))
-            // Only the strongest rival. A smaller patch can fit by chance,
-            // especially when the outline contradicts that placement.
+            // Below the ratio only the strongest rival can raise a doubt, and only if it keeps to the
+            // ends of the part that both passes have seen: a smaller patch can fit by chance.
             .filter(|(c, ratio, seen)| {
-                *ratio >= config.ambiguity_ratio
-                    || (*ratio >= SILHOUETTE_DOUBT_RATIO && !worse_outline(seen) && tied_on_shared_surface(&best, c))
+                let past_an_end = matches!((silhouettes[0], seen), (Some(b), Some(o)) if b.keeps_ends_better(o));
+                *ratio >= config.ambiguity_ratio || (*ratio >= SILHOUETTE_DOUBT_RATIO && !past_an_end && tied_on_shared_surface(&best, c))
             })
             .map(|(c, ratio, _)| (c, ratio))
             .or_else(|| doubt.as_ref().map(|c| (c, rival_ratio(&best, c))))
@@ -1280,24 +1283,43 @@ mod tests {
         };
         let best = outline(3, 2.0);
         // 5 and 9 mm² more than the best: within the one-sided-gap noise, the rival stays.
-        assert!(!openings_rule_out(&best, &outline(1, 5.0)));
-        assert!(!openings_rule_out(&best, &outline(1, 9.0)));
+        assert!(!openings_rule_out(&best, &outline(1, 5.0), false));
+        assert!(!openings_rule_out(&best, &outline(1, 9.0), false));
         // The best matching nothing is no evidence that its openings agree.
         let silent = outline(0, 0.0);
-        assert!(!openings_rule_out(&silent, &outline(0, 40.0)));
+        assert!(!openings_rule_out(&silent, &outline(0, 40.0), false));
         // Both turns of a shell match the same number of openings. The size
         // of the remaining gaps alone cannot decide which turn is right.
-        assert!(!openings_rule_out(&outline(2, 368.0), &outline(2, 609.0)));
+        assert!(!openings_rule_out(&outline(2, 368.0), &outline(2, 609.0), false));
+        // Two faces of a wall against a fold is another question: there the area decides, as in the promotion.
+        assert!(openings_rule_out(&outline(2, 20.0), &outline(4, 400.0), true));
+        assert!(!openings_rule_out(&outline(2, 20.0), &outline(4, 400.0), false));
         // The rival must have enough shared area itself.
         let mut small = outline(1, 40.0);
         small.comparable = 200;
-        assert!(!openings_rule_out(&best, &small));
+        assert!(!openings_rule_out(&best, &small, false));
         // 8 mm² more (and >= 20 %) clears it.
-        assert!(openings_rule_out(&best, &outline(1, 10.0)));
+        assert!(openings_rule_out(&best, &outline(1, 10.0), false));
         // A big best needs the relative margin too: 100 -> 115 mm² is not enough, 125 is.
         let big = outline(3, 100.0);
-        assert!(!openings_rule_out(&big, &outline(1, 115.0)));
-        assert!(openings_rule_out(&big, &outline(1, 125.0)));
+        assert!(!openings_rule_out(&big, &outline(1, 115.0), false));
+        assert!(openings_rule_out(&big, &outline(1, 125.0), false));
+    }
+
+    /// The tie on the shared surface: an equal fit over a third of the part asks, a worse fit or a strip does not.
+    #[test]
+    fn a_rival_that_fits_the_shared_surface_as_well_is_a_tie() {
+        // `sharing(1.0)` covers half of the part.
+        let best = sharing(1.8);
+        assert!(tied_on_shared_surface(&best, &sharing(1.0)));
+        assert!(!tied_on_shared_surface(&best, &sharing(0.4)), "a strip");
+        let mut rough = sharing(1.0);
+        rough.reverse.rmse_mm = 1.1 * best.reverse.rmse_mm.max(best.alignment.quality.rmse_mm);
+        assert!(!tied_on_shared_surface(&best, &rough), "a worse fit");
+        let mut detail = sharing(1.0);
+        detail.reverse_fine.conflict = best.fine.conflict.max(best.reverse_fine.conflict) + 0.01;
+        assert!(!tied_on_shared_surface(&best, &detail), "worse in detail");
+        assert!(!tied_on_shared_surface(&sharing(1.4), &sharing(1.0)), "the best itself covers little");
     }
 
     /// A result as good as `share` of a clear one, by its overlap.

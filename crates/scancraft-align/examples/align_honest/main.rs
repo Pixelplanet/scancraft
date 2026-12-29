@@ -49,8 +49,10 @@ fn pair(s: &Scene) -> Value {
             "free":q.visibility_conflict,"coverage":sil.coverage,"outline":sil.contradicting_mm2,
             "verdict":c.verdict().label(),"detail":c.agrees_in_detail()})
     };
+    // The app doubts a placement through a wall whose thickness is open.
+    let wall_guess = r.best.through_wall.is_some_and(|w| !w.settled());
     json!({"seconds":seconds,"deg":e.rotation_deg,"mm":e.offset_mm,
-        "good":r.verdict()==Verdict::Good && (r.agreement.is_none() || r.consistent) && !r.ambiguous(),
+        "good":r.verdict()==Verdict::Good && (r.agreement.is_none() || r.consistent) && !r.ambiguous() && !wall_guess,
         "ambiguous":r.ambiguous(),"confirmation":format!("{:?}",r.consistency),"votes":r.agreeing,
         "best":measure(&r.best),"next":rivals.first().map(|c| measure(c)),
         "ratio":strongest.map_or(0., |c| rival_ratio(&r.best,c)),
@@ -87,7 +89,13 @@ fn triple(s: &Scene) -> Vec<Value> {
             let e = s.error(k, &pose);
             let parent = g.parents[k].unwrap();
             let edge = g.edge(k, parent).unwrap();
-            let guess = g.is_ambiguous(k) || g.is_uncertain(k) || g.is_contested(k) || o.weak[k].is_some();
+            // As in the app, a guess about a wall counts for every pass that hangs on it.
+            let mut chain = std::iter::successors(Some(k), |&c| g.parents[c]).take(3);
+            let wall_guess = chain.any(|c| {
+                let edge = g.parents[c].and_then(|p| g.edge(c, p));
+                edge.and_then(|e| e.through_wall).is_some_and(|w| !w.settled())
+            });
+            let guess = wall_guess || g.is_ambiguous(k) || g.is_uncertain(k) || g.is_contested(k) || o.weak[k].is_some();
             json!({"seconds":o.align_s/2.,"deg":e.rotation_deg,"mm":e.offset_mm,
             "good":q.verdict()==Verdict::Good && !guess,"ambiguous":g.is_ambiguous(k),
             "parent":parent,"confirmation":format!("{:?}",edge.consistency),

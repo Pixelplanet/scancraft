@@ -158,11 +158,6 @@ impl Scene {
                 rng: Rng::new(rng.next_u64()),
             };
             s.part(part, x, y, r, height);
-            // Miss one end, sometimes the opposite end too. Pass three sees across the join.
-            if k == 0 || k == 1 && block.is_multiple_of(2) {
-                let sign = if k == 0 { 1. } else { -1. };
-                s.points.retain(|(p, _)| sign * p.x <= crop * x);
-            }
             if table {
                 let side = if rng.below(2) == 0 { 1. } else { -1. };
                 let offset = x * (rng.unit() - 0.5);
@@ -175,6 +170,13 @@ impl Scene {
             let mut cameras = synthetic::ring(Vec3::Z * 6., 0.48, a, a + arc, 5, 220.);
             cameras.push(synthetic::look_at(Vec3::ZERO, a, 1.3, 220.));
             let mut pass = synthetic::pass(&s.points, &Transform::default(), &cameras, noise, 0.67, rng.next_u64());
+            // Miss one end, sometimes the opposite end too. Pass three sees across the join. The cut
+            // comes after the scan: the cameras must not look through the part that is missing. The
+            // whole part stays whole, a mug's handle included.
+            if crop < 1. && (k == 0 || k == 1 && block.is_multiple_of(2)) {
+                let sign = if k == 0 { 1. } else { -1. };
+                pass.points.retain(|(p, _)| sign * p.x <= crop * x || table && p.y.abs() > y + 0.5);
+            }
             for (_, n) in &mut pass.points {
                 *n = (*n + Vec3::new(rng.normal(), rng.normal(), rng.normal()) * 0.025).normalize();
             }
