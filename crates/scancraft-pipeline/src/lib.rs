@@ -1831,12 +1831,12 @@ pub fn dot_place_default(config: &ScanConfig) -> bool {
 }
 
 /// What a Hybrid HD capture does with pixels whose fringes are too weak to read: in a pass that
-/// fuses into one layer ([`one_layer_default`]) the speckle match, which found them already, gives
-/// surface there. It is fused, and never used to find the pose ([`DepthSource::take_fill`]). It is
-/// several times noisier, so a pass that does not average its frames goes without
-/// (`docs/reports/2026-12-26-hybrid-quality.md`).
+/// fuses into one layer ([`one_layer_default`]) the speckle match and the fringes of a small window
+/// read together give surface there (`docs/reports/2026-12-29-faint-stripes.md`). It is fused, and
+/// never used to find the pose ([`DepthSource::take_fill`]). A pass that does not average its frames
+/// goes without (`docs/reports/2026-12-26-hybrid-quality.md`).
 pub fn hybrid_dots_default(one_layer: bool) -> hybrid::DotFill {
-    if one_layer { hybrid::DotFill::WeakFringes } else { hybrid::DotFill::Off }
+    if one_layer { hybrid::DotFill::FaintFringes } else { hybrid::DotFill::Off }
 }
 
 /// The capture record's `hybrid_dots` entry for a session that ran with `dots`.
@@ -1844,6 +1844,7 @@ pub fn hybrid_dots_record(dots: hybrid::DotFill) -> &'static str {
     match dots {
         hybrid::DotFill::Off => "off",
         hybrid::DotFill::WeakFringes => "weak_fringes",
+        hybrid::DotFill::FaintFringes => "faint_fringes",
     }
 }
 
@@ -1854,7 +1855,7 @@ pub fn hybrid_dots_recorded(settings: &serde_json::Value) -> Result<hybrid::DotF
     use hybrid::DotFill;
     match settings.get("hybrid_dots") {
         None | Some(serde_json::Value::Null) => Ok(DotFill::Off),
-        Some(v) => [DotFill::Off, DotFill::WeakFringes]
+        Some(v) => [DotFill::Off, DotFill::WeakFringes, DotFill::FaintFringes]
             .into_iter()
             .find(|d| v.as_str() == Some(hybrid_dots_record(*d)))
             .ok_or_else(|| format!("unknown hybrid_dots {v}")),
@@ -2398,10 +2399,10 @@ mod tests {
     fn a_session_says_what_it_did_with_weak_fringes_and_an_old_one_dropped_them() {
         use super::hybrid::DotFill;
         use super::{hybrid_dots_default, hybrid_dots_record, hybrid_dots_recorded};
-        for dots in [DotFill::Off, DotFill::WeakFringes] {
+        for dots in [DotFill::Off, DotFill::WeakFringes, DotFill::FaintFringes] {
             assert_eq!(hybrid_dots_recorded(&serde_json::json!({ "hybrid_dots": hybrid_dots_record(dots) })), Ok(dots));
         }
-        assert_eq!((hybrid_dots_default(true), hybrid_dots_default(false)), (DotFill::WeakFringes, DotFill::Off));
+        assert_eq!((hybrid_dots_default(true), hybrid_dots_default(false)), (DotFill::FaintFringes, DotFill::Off));
         assert_eq!(super::PipelineOptions::default().hybrid_dots, DotFill::Off);
         assert_eq!(hybrid_dots_recorded(&serde_json::json!({ "min_mm": 150.0 })), Ok(DotFill::Off), "captured before the rule");
         assert_eq!(hybrid_dots_recorded(&serde_json::Value::Null), Ok(DotFill::Off));

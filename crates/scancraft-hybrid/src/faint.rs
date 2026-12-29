@@ -1,0 +1,457 @@
+//! Depth where the fringes are too faint for one pixel to read, such as dark paint
+//! ([`DotFill::FaintFringes`](crate::DotFill::FaintFringes)).
+//!
+//! A pixel whose fringe amplitude is a grey level or two has no usable phase of its own, but the
+//! fringe images still hold the pattern: over a small window the pattern adds up and the noise does
+//! not. The window lies on a plane through the disparities around the pixel. Multiplying the fringe
+//! signals of the two cameras along that plane and adding up leaves one complex number, whose angle
+//! says how far the plane is off ([`Pair::settle`]). The speckle match only has to say which fringe
+//! it is, so its own scatter (a third of a pixel and more on dark paint) does not reach the result.
+//!
+//! Where the speckle match gave nothing either, the surface is continued from its neighbours a
+//! pixel or two at a time, each step settled on the fringes and checked on the speckle: a step onto
+//! the wrong fringe agrees with the fringes just as well, but not with the speckle.
+//!
+//! The work is done on every second pixel ([`STEP`]) and read off the planes in between.
+
+use crate::{solve3, FRINGE_WEIGHT};
+use rayon::prelude::*;
+use scancraft_core::{FringeImages, RgbImage};
+use std::f32::consts::TAU;
+
+/// Pixels between two nodes, along x and y.
+const STEP: usize = 2;
+/// Half width (pixels) of the window whose fringe signals are added up, and of the one a plane is fitted in.
+const RADIUS: usize = 4;
+/// Contrast (grey-level standard deviation) of the speckle a pixel needs for the match this rule
+/// starts from: half of what a pixel needs that tracking may use.
+pub(crate) const MIN_TEXTURE: f32 = 1.0;
+
+/// How well the fringes of a window must agree (0 to 1) to move a speckle-matched pixel. Noise
+/// alone gives 0.1 to 0.2.
+const AGREE: f32 = 0.3;
+/// How far (pixels) they may move it: less than half a fringe, more than the speckle match errs.
+const REACH_PX: f32 = 4.0;
+
+/// Rounds of continuing the surface, [`STEP`] pixels each.
+const ROUNDS: usize = 12;
+/// Nodes with a value a node needs around it (of 25) to be continued to.
+const LEAST_NODES: usize = 9;
+/// As [`AGREE`] and [`REACH_PX`], for a pixel the speckle match did not find.
+const CONTINUED_AGREE: f32 = 0.7;
+const CONTINUED_REACH_PX: f32 = 1.0;
+/// Half width of the window the speckle is compared in there, the correlation it must reach, and
+/// by how much it must beat the one a fringe further on either side.
+const SPECKLE_RADIUS: usize = 6;
+const SPECKLE_MATCH: f32 = 0.2;
+const SPECKLE_MARGIN: f32 = 0.2;
+
+/// The fringe signal of each pixel as a complex number: its angle is the phase, its length grows
+/// with the amplitude. Unlike a phase map it can be added up.
+struct Signal(Vec<[f32; 2]>);
+
+impl Signal {
+    /// `None` unless the images are four steps of a quarter period.
+    fn new(images: &[RgbImage]) -> Option<Self> {
+        let [a, b, c, d] = images else { return None };
+        let n = a.data.len();
+        if [b, c, d].iter().any(|m| m.data.len() != n) {
+            return None;
+        }
+        let of = |i: usize| [a.data[i] as f32 - c.data[i] as f32, d.data[i] as f32 - b.data[i] as f32];
+        Some(Self((0..n).into_par_iter().with_min_len(16384).map(of).collect()))
+    }
+}
+
+/// How much the fringe phase of the right picture grows from one pixel to the next, by tile.
+struct Pitch {
+    cols: usize,
+    per_px: Vec<f32>,
+}
+
+impl Pitch {
+    const TILE: usize = 32;
+    /// Pixels between the two samples compared: a good part of a fringe, but less than half of one.
+    const LAG: usize = 3;
+
+    fn new(s: &Signal, w: usize, h: usize) -> Self {
+        let (cols, rows) = (w.div_ceil(Self::TILE), h.div_ceil(Self::TILE));
+        let mut sums = vec![[0.0f32; 2]; cols * rows];
+        sums.par_chunks_mut(cols).enumerate().for_each(|(r, sums)| {
+            for y in r * Self::TILE..((r + 1) * Self::TILE).min(h) {
+                let row = &s.0[y * w..(y + 1) * w];
+                for (x, (a, b)) in row.iter().zip(&row[Self::LAG.min(w)..]).enumerate() {
+                    let sum = &mut sums[x / Self::TILE];
+                    sum[0] += b[0] * a[0] + b[1] * a[1];
+                    sum[1] += b[1] * a[0] - b[0] * a[1];
+                }
+            }
+        });
+        // Together with the tiles around it, so that a dark one leans on brighter ones.
+        let around = |i: usize, n: usize| i.saturating_sub(1)..(i + 2).min(n);
+        let of = |t: usize| {
+            let mut sum = [0.0f32; 2];
+            for r in around(t / cols, rows) {
+                for c in around(t % cols, cols) {
+                    let s = sums[r * cols + c];
+                    sum = [sum[0] + s[0], sum[1] + s[1]];
+                }
+            }
+            sum[1].atan2(sum[0]) / Self::LAG as f32
+        };
+        Self { cols, per_px: (0..cols * rows).map(of).collect() }
+    }
+
+    fn at(&self, x: usize, y: usize) -> f32 {
+        self.per_px[y / Self::TILE * self.cols + x / Self::TILE]
+    }
+}
+
+/// Disparity around a pixel: at the pixel, and its change per pixel along x and y.
+type Plane = [f32; 3];
+const NONE: Plane = [f32::NAN; 3];
+
+/// Where a pixel `dx`, `dy` from the middle of `plane` lands in the right picture.
+fn lands(plane: &Plane, x: usize, dx: f32, dy: f32) -> f32 {
+    x as f32 + dx - (plane[0] + plane[1] * dx + plane[2] * dy)
+}
+
+struct Pair<'a> {
+    left: &'a Signal,
+    right: &'a Signal,
+    pitch: &'a Pitch,
+    speckle: (&'a RgbImage, &'a RgbImage),
+    w: usize,
+    h: usize,
+}
+
+impl Pair<'_> {
+    /// Moves `plane` to where the fringes of the two pictures agree. Returns how far (pixels) and
+    /// how well they agree there (0 to 1). `None` without fringes.
+    fn settle(&self, x: usize, y: usize, plane: &mut Plane) -> Option<(f32, f32)> {
+        let per_px = self.pitch.at(x, y);
+        // (A fringe of more than 30 pixels: no fringes, only a slow change of brightness.)
+        if per_px.abs() < 0.2 {
+            return None;
+        }
+        let (start, last) = (plane[0], (self.w - 1) as f32);
+        let mut agree = 0.0;
+        for _ in 0..2 {
+            let (mut re, mut im, mut el, mut er) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+            for yy in y.saturating_sub(RADIUS)..(y + RADIUS + 1).min(self.h) {
+                let (row, dy) = (yy * self.w, yy as f32 - y as f32);
+                for xx in x.saturating_sub(RADIUS)..(x + RADIUS + 1).min(self.w) {
+                    let xr = lands(plane, x, xx as f32 - x as f32, dy);
+                    if xr < 0.0 || xr >= last {
+                        continue;
+                    }
+                    let (i, f) = (row + xr as usize, xr.fract());
+                    let (l, a, b) = (self.left.0[row + xx], self.right.0[i], self.right.0[i + 1]);
+                    let r = [a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f];
+                    re += l[0] * r[0] + l[1] * r[1];
+                    im += l[1] * r[0] - l[0] * r[1];
+                    el += l[0] * l[0] + l[1] * l[1];
+                    er += r[0] * r[0] + r[1] * r[1];
+                }
+            }
+            if el * er <= 0.0 {
+                return None;
+            }
+            agree = (re * re + im * im).sqrt() / (el * er).sqrt();
+            plane[0] -= im.atan2(re) / per_px;
+        }
+        Some((plane[0] - start, agree))
+    }
+
+    /// How well the speckle pictures match on `plane` moved by `by` pixels: their correlation, -1 to 1.
+    fn speckle_match(&self, x: usize, y: usize, plane: &Plane, by: f32) -> f32 {
+        const R: usize = SPECKLE_RADIUS;
+        let (plane, last) = ([plane[0] + by, plane[1], plane[2]], (self.w - 1) as f32);
+        let (mut n, mut l1, mut r1, mut l2, mut r2, mut lr) = (0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32);
+        for yy in y.saturating_sub(R)..(y + R + 1).min(self.h) {
+            let (row, dy) = (yy * self.w, yy as f32 - y as f32);
+            for xx in x.saturating_sub(R)..(x + R + 1).min(self.w) {
+                let xr = lands(&plane, x, xx as f32 - x as f32, dy);
+                if xr < 0.0 || xr >= last {
+                    continue;
+                }
+                let (i, f) = (row + xr as usize, xr.fract());
+                let right = &self.speckle.1.data;
+                let (l, a, b) = (self.speckle.0.data[row + xx] as f32, right[i] as f32, right[i + 1] as f32);
+                let r = a + (b - a) * f;
+                n += 1.0;
+                l1 += l;
+                r1 += r;
+                l2 += l * l;
+                r2 += r * r;
+                lr += l * r;
+            }
+        }
+        let (vl, vr) = (n * l2 - l1 * l1, n * r2 - r1 * r1);
+        if n < 60.0 || vl <= 0.0 || vr <= 0.0 { 0.0 } else { (n * lr - l1 * r1) / (vl * vr).sqrt() }
+    }
+}
+
+/// Least squares for a plane through samples `(dx, dy, disparity, weight)` near `start`: first those
+/// within `gates[0].0` of it, then those near the first plane. `None` with fewer than the number beside the gate.
+fn fit(samples: impl Iterator<Item = (f32, f32, f32, f32)> + Clone, start: f32, gates: [(f32, usize); 2]) -> Option<Plane> {
+    let mut p = [0.0f32; 3];
+    for (gate, least) in gates {
+        let (mut n, mut m, mut v) = (0, [0.0f32; 6], [0.0f32; 3]);
+        for (dx, dy, d, k) in samples.clone() {
+            let d = d - start;
+            // (False for a missing value.)
+            if (d - (p[0] + p[1] * dx + p[2] * dy)).abs() <= gate {
+                n += 1;
+                for (s, t) in m.iter_mut().zip([1.0, dx, dy, dx * dx, dx * dy, dy * dy]) {
+                    *s += k * t;
+                }
+                for (s, t) in v.iter_mut().zip([1.0, dx, dy]) {
+                    *s += k * t * d;
+                }
+            }
+        }
+        if n < least {
+            return None;
+        }
+        p = solve3(m, v)?;
+    }
+    Some([p[0] + start, p[1], p[2]])
+}
+
+/// What [`fill`] goes by.
+pub(crate) struct Known<'a> {
+    /// Disparity by the fringes where a pixel can read them, else by the speckle match (NaN: neither).
+    pub disparity: &'a [f32],
+    /// The part of it the fringes placed.
+    pub placed: &'a [f32],
+    /// Fringe amplitude of the left picture, and what a pixel needs to read its phase.
+    pub modulation: &'a [f32],
+    pub min_modulation: f32,
+    pub width: usize,
+    pub height: usize,
+}
+
+/// `placed` with the pixels added whose fringes are too faint to read alone. `shift` is how far the
+/// movement took the fringes from the speckle at a pixel. `None` if the fringes are not four
+/// quarter-period steps.
+pub(crate) fn fill(known: &Known, speckle: (&RgbImage, &RgbImage), fringes: &FringeImages, shift: impl Fn(usize, usize) -> f32 + Sync) -> Option<Vec<f32>> {
+    let _prof = scancraft_core::prof::span("hybrid.faint");
+    let (w, h) = (known.width, known.height);
+    let (left, right) = (Signal::new(&fringes.left)?, Signal::new(&fringes.right)?);
+    if w <= 2 * RADIUS || h <= 2 * RADIUS || left.0.len() != w * h || right.0.len() != w * h {
+        return None;
+    }
+    let pitch = Pitch::new(&right, w, h);
+    let pair = Pair { left: &left, right: &right, pitch: &pitch, speckle, w, h };
+    let faint = |i: usize| known.modulation[i] < known.min_modulation;
+
+    // The planes at every STEP-th pixel.
+    let (nw, nh) = (w.div_ceil(STEP), h.div_ceil(STEP));
+    let mut nodes: Vec<Plane> = (0..nw * nh).into_par_iter().with_min_len(256).map(|n| {
+        let (x, y) = (n % nw * STEP, n / nw * STEP);
+        let i = y * w + x;
+        if !known.placed[i].is_nan() {
+            return [known.placed[i], 0.0, 0.0];
+        }
+        if !faint(i) || known.disparity[i].is_nan() {
+            return NONE;
+        }
+        let samples = (y.saturating_sub(RADIUS)..(y + RADIUS + 1).min(h)).flat_map(|yy| (x.saturating_sub(RADIUS)..(x + RADIUS + 1).min(w)).map(move |xx| {
+            let i = yy * w + xx;
+            let weight = if known.placed[i].is_nan() { 1.0 } else { FRINGE_WEIGHT };
+            (xx as f32 - x as f32, yy as f32 - y as f32, known.disparity[i], weight)
+        }));
+        let Some(dots) = fit(samples, known.disparity[i], [(1.5, 16), (0.75, 24)]) else { return NONE };
+        let mut plane = dots;
+        match pair.settle(x, y, &mut plane) {
+            // No fringes to go by: the speckle alone, averaged by the plane.
+            None => dots,
+            Some((_, agree)) if agree < AGREE => dots,
+            Some((moved, _)) if moved.abs() <= REACH_PX => plane,
+            Some(_) => NONE,
+        }
+    }).collect();
+
+    // Continued into what the speckle match left empty.
+    let near = |n: usize| {
+        let (c, r) = ((n % nw) as isize, (n / nw) as isize);
+        (-1..=1).flat_map(move |dr| (-1..=1).map(move |dc| (c + dc, r + dr)))
+            .filter(move |&(c, r)| c >= 0 && r >= 0 && c < nw as isize && r < nh as isize)
+            .map(move |(c, r)| r as usize * nw + c as usize)
+    };
+    let open = |nodes: &[Plane], n: usize| nodes[n][0].is_nan() && {
+        let i = n / nw * STEP * w + n % nw * STEP;
+        faint(i) && known.disparity[i].is_nan()
+    };
+    let mut edge: Vec<usize> = (0..nw * nh).into_par_iter().with_min_len(4096).filter(|&n| open(&nodes, n) && near(n).any(|m| !nodes[m][0].is_nan())).collect();
+    for _ in 0..ROUNDS {
+        let added: Vec<(usize, Plane)> = edge.par_iter().with_min_len(32).filter_map(|&n| {
+            let (c, r) = (n % nw, n / nw);
+            let (x, y) = (c * STEP, r * STEP);
+            const R: usize = RADIUS / STEP;
+            let nodes = &nodes;
+            let samples = (r.saturating_sub(R)..(r + R + 1).min(nh)).flat_map(|rr| (c.saturating_sub(R)..(c + R + 1).min(nw)).map(move |cc| {
+                ((cc as f32 - c as f32) * STEP as f32, (rr as f32 - r as f32) * STEP as f32, nodes[rr * nw + cc][0], 1.0)
+            }));
+            let start = near(n).map(|m| nodes[m][0]).find(|d| !d.is_nan())?;
+            let mut plane = fit(samples, start, [(2.0, LEAST_NODES), (1.0, LEAST_NODES)])?;
+            let (moved, agree) = pair.settle(x, y, &mut plane)?;
+            if agree < CONTINUED_AGREE || moved.abs() > CONTINUED_REACH_PX {
+                return None;
+            }
+            let (back, period) = (-shift(x, y), TAU / pitch.at(x, y).abs());
+            let own = pair.speckle_match(x, y, &plane, back);
+            let sure = own >= SPECKLE_MATCH && [period, -period].iter().all(|p| own >= pair.speckle_match(x, y, &plane, back + p) + SPECKLE_MARGIN);
+            sure.then_some((n, plane))
+        }).collect();
+        if added.is_empty() {
+            break;
+        }
+        for &(n, plane) in &added {
+            nodes[n] = plane;
+        }
+        edge = added.iter().flat_map(|&(n, _)| near(n)).filter(|&n| open(&nodes, n)).collect();
+        edge.sort_unstable();
+        edge.dedup();
+    }
+
+    // Each pixel from the nodes around it whose planes agree there.
+    let mut out = known.placed.to_vec();
+    out.par_chunks_mut(w).with_min_len(16).enumerate().for_each(|(y, row)| {
+        for (x, out) in row.iter_mut().enumerate() {
+            if !out.is_nan() || !faint(y * w + x) {
+                continue;
+            }
+            let (mut first, mut sum, mut n) = (f32::NAN, 0.0, 0.0);
+            for r in y / STEP..=y.div_ceil(STEP).min(nh - 1) {
+                for c in x / STEP..=x.div_ceil(STEP).min(nw - 1) {
+                    let p = nodes[r * nw + c];
+                    let d = p[0] + p[1] * (x as f32 - (c * STEP) as f32) + p[2] * (y as f32 - (r * STEP) as f32);
+                    if first.is_nan() {
+                        first = d;
+                    }
+                    if (d - first).abs() <= 1.0 {
+                        sum += d;
+                        n += 1.0;
+                    }
+                }
+            }
+            if n > 0.0 {
+                *out = sum / n;
+            }
+        }
+    });
+    Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::{render, rig};
+    use crate::{hybrid_depth_filled, hybrid_depth_moving, DotFill, HybridParams};
+    use scancraft_core::{DepthMap, PinholeIntrinsics, StereoRig};
+
+    const W: usize = 640;
+    const H: usize = 160;
+
+    fn wide() -> StereoRig {
+        StereoRig { width: W as u32, height: H as u32, intrinsics: PinholeIntrinsics { cx: 170.0, cy: 80.0, ..rig().intrinsics }, ..rig() }
+    }
+
+    type Scene = (RgbImage, RgbImage, FringeImages);
+
+    /// The scene as dark paint shows it: brightness swings of `dots` and `stripes` times the full ones
+    /// for the left columns `dark` and where the right camera sees them (`disparity`), and a camera
+    /// that adds up to `noise` grey levels either way.
+    fn painted(scene: &Scene, rig: &StereoRig, z: f32, dark: std::ops::Range<i32>, dots: f32, stripes: f32, noise: f32) -> Scene {
+        let d = rig.disparity_from_depth(z).round() as i32;
+        let mut seed = 11u32;
+        let mut paint = |image: &RgbImage, by: f32, shift: i32| {
+            let data = image.data.iter().enumerate().map(|(i, v)| {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                let n = ((seed >> 8) as f32 / (1u32 << 24) as f32 * 2.0 - 1.0) * noise;
+                let by = if dark.contains(&((i % W) as i32 + shift)) { by } else { 1.0 };
+                (100.0 + (*v as f32 - 100.0) * by + n).round().clamp(0.0, 255.0) as u8
+            }).collect();
+            RgbImage { data, ..image.clone() }
+        };
+        let (l, r) = (paint(&scene.0, dots, 0), paint(&scene.1, dots, d));
+        let left = scene.2.left.iter().map(|m| paint(m, stripes, 0)).collect();
+        let right = scene.2.right.iter().map(|m| paint(m, stripes, d)).collect();
+        (l, r, FringeImages { left, right })
+    }
+
+    fn params(dot_fill: DotFill) -> HybridParams {
+        HybridParams { min_mm: 250.0, max_mm: 450.0, dot_fill, follow_movement: true, ..HybridParams::default() }
+    }
+
+    /// Share of the pixels of columns `xs` and rows `ys` that have depth, their median error, and the
+    /// share that is about half a fringe off or more.
+    fn quality(depth: &DepthMap, xs: std::ops::Range<u32>, ys: std::ops::Range<u32>, z: impl Fn(u32) -> f32) -> (f32, f32, f32) {
+        let all = xs.len() as f32 * ys.len() as f32;
+        let mut e: Vec<f32> = ys.flat_map(|y| xs.clone().map(move |x| (x, y))).filter_map(|(x, y)| Some((depth.get_depth_mm(x, y)? - z(x)).abs())).collect();
+        e.sort_by(f32::total_cmp);
+        let wrong = e.iter().filter(|e| **e > 4.0).count() as f32;
+        (e.len() as f32 / all, e.get(e.len() / 2).copied().unwrap_or(f32::NAN), wrong / all)
+    }
+
+    #[test]
+    fn faint_fringes_read_together_place_dark_paint_better_than_the_speckle() {
+        let rig = wide();
+        // Turned away: 300 mm at the axis, 0.3 mm nearer or farther per mm.
+        let scene = render(&rig, |s| 300.0 + 0.3 * s);
+        let z = |x: u32| 300.0 / (1.0 - 0.3 * (x as f32 - 170.0) / 742.28);
+        let (l, r, f) = painted(&scene, &rig, 325.0, -400..1000, 0.06, 0.025, 1.0);
+        let run = |fill: DotFill| {
+            let (placed, filled) = hybrid_depth_filled(&l, &r, Some(&f), &rig, &params(fill));
+            assert!(quality(&placed, 300..560, 12..148, z).0 < 0.01, "no pixel can read its own phase");
+            quality(&filled.unwrap(), 300..560, 12..148, z)
+        };
+        let (speckle, together) = (run(DotFill::WeakFringes), run(DotFill::FaintFringes));
+        println!("speckle {speckle:?}, together {together:?}");
+        assert!(speckle.0 > 0.6 && together.0 > 0.95 && together.2 == 0.0, "{together:?}");
+        assert!(together.1 < 0.6 * speckle.1, "{together:?} against {speckle:?}");
+    }
+
+    #[test]
+    fn a_dark_spot_the_speckle_match_leaves_empty_is_continued_from_its_rim_but_never_onto_the_next_fringe() {
+        let rig = wide();
+        let near = render(&rig, |_| 300.0);
+        // One fringe (about 10 pixels) further back: to the fringes alone it looks the same.
+        let period = TAU / Pitch::new(&Signal::new(&near.2.right).unwrap(), W, H).at(300, 80).abs();
+        let back = rig.depth_from_disparity(rig.disparity_from_depth(300.0) - period).unwrap();
+        let far = render(&rig, |_| back);
+        // Dark from row 80 on, where the surface goes on or lies a fringe further back. (Side by side the
+        // strip only one camera sees would keep the two apart; one above the other nothing does.)
+        let with = |below: &Scene, z: f32| {
+            let dark = painted(below, &rig, z, -400..1000, 0.008, 0.03, 0.4);
+            let join = |a: &RgbImage, b: &RgbImage| RgbImage { data: [&a.data[..80 * W], &b.data[80 * W..]].concat(), ..a.clone() };
+            let all = |a: &[RgbImage], b: &[RgbImage]| a.iter().zip(b).map(|(a, b)| join(a, b)).collect();
+            let f = FringeImages { left: all(&near.2.left, &dark.2.left), right: all(&near.2.right, &dark.2.right) };
+            let of = |fill| {
+                let d = hybrid_depth_moving(&join(&near.0, &dark.0), &join(&near.1, &dark.1), Some(&f), &rig, &params(fill)).1.unwrap();
+                quality(&d, 300..560, 86..98, |_| z)
+            };
+            (of(DotFill::WeakFringes), of(DotFill::FaintFringes))
+        };
+        let (goes_on, steps_back) = (with(&near, 300.0), with(&far, back));
+        println!("goes on {goes_on:?}, a fringe back {steps_back:?} ({period} px, {back} mm)");
+        assert!(goes_on.0 .0 < 0.3, "the speckle match leaves it empty: {goes_on:?}");
+        assert!(goes_on.1 .0 > 0.7 && goes_on.1 .1 < 0.1, "{goes_on:?}");
+        assert!(steps_back.1 .2 < 0.01, "carried on over the step: {steps_back:?}");
+    }
+
+    #[test]
+    fn other_fringe_steps_and_tiny_pictures_go_without() {
+        let image = |w: u32, h: u32| RgbImage { width: w, height: h, channels: 1, data: vec![90; (w * h) as usize] };
+        assert!(Signal::new(&[image(8, 8), image(8, 8), image(8, 8)]).is_none());
+        assert!(Signal::new(&[image(8, 8), image(8, 8), image(8, 8), image(8, 7)]).is_none());
+        for (w, h) in [(4, 4), (8, 8), (9, 9), (33, 17)] {
+            let f = FringeImages { left: vec![image(w, h); 4], right: vec![image(w, h); 4] };
+            let rig = StereoRig { width: w, height: h, ..rig() };
+            let (placed, filled) = hybrid_depth_filled(&image(w, h), &image(w, h), Some(&f), &rig, &params(DotFill::FaintFringes));
+            assert!(placed.data.iter().chain(&filled.unwrap().data).all(|d| *d == 0), "{w} x {h}");
+        }
+    }
+}

@@ -3896,7 +3896,7 @@ fn track_again_on_an_old_hybrid_pass_uses_todays_rules_and_says_so_in_the_pass()
         let log = capture_of(&app, id);
         let log = log.lock().unwrap();
         let said = &log.record.captures[0].settings;
-        assert_eq!(said["hybrid_dots"].as_str(), Some("weak_fringes"));
+        assert_eq!(said["hybrid_dots"].as_str(), Some("faint_fringes"));
         assert_eq!(said["one_layer_fusion"].as_bool(), Some(true));
         assert_eq!(said["hybrid_movement"].as_bool(), Some(true));
     }
@@ -3922,7 +3922,7 @@ fn track_again_on_an_old_hybrid_pass_uses_todays_rules_and_says_so_in_the_pass()
     assert_eq!(r.tracked_with.len(), 1);
     assert_eq!(
         r.tracked_with[0].2,
-        DotFill::WeakFringes,
+        DotFill::FaintFringes,
         "the dot fill a new Hybrid HD pass runs with"
     );
     assert!(r.tracked_with[0].3, "a new Hybrid HD pass follows the scanner's movement");
@@ -3966,7 +3966,7 @@ fn a_replay_uses_the_hybrid_rules_its_record_names_and_one_without_them_does_not
     assert_eq!(r.tracked_with.len(), 1);
     assert_eq!(
         r.tracked_with[0].2,
-        DotFill::WeakFringes,
+        DotFill::FaintFringes,
         "the recorded dot fill"
     );
     assert!(r.tracked_with[0].3, "the recorded movement rule");

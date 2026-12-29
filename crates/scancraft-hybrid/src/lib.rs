@@ -13,6 +13,7 @@
 //! meant to be replaced by the shared matcher (`scancraft-stereo`) once that lands. The phase
 //! refinement in [`hybrid_depth`] only needs a coarse disparity within ±1.5 px.
 
+mod faint;
 pub mod movement;
 pub mod phase;
 pub mod stereo;
@@ -34,6 +35,10 @@ pub enum DotFill {
     /// The depth of the speckle match alone where the fringes are too weak to read (dark paint, far
     /// or slanted surface). A pixel with readable fringes that disagree still gives nothing.
     WeakFringes,
+    /// As [`WeakFringes`](Self::WeakFringes), but there the fringes of a small window are read
+    /// together, and the surface is continued into dark spots the speckle match left empty
+    /// (`faint.rs`, `docs/reports/2026-12-29-faint-stripes.md`).
+    FaintFringes,
 }
 
 #[derive(Debug, Clone)]
@@ -188,12 +193,13 @@ thread_local! {
 fn fast_disparity(left: &RgbImage, right: &RgbImage, fringes: Option<&FringeImages>, rig: &StereoRig, p: &HybridParams) -> (Vec<f32>, Option<Vec<f32>>, Option<Movement>) {
     let _prof = scancraft_core::prof::span("hybrid.fast");
     let (w, h) = (left.width as usize, left.height as usize);
+    let faint = p.dot_fill == DotFill::FaintFringes && fringes.is_some();
     let d_min = rig.disparity_from_depth(p.max_mm).floor() as i32 - 1;
     let d_max = rig.disparity_from_depth(p.min_mm).ceil() as i32 + 1;
     let params = scancraft_stereo::SgmParams {
         min_disparity: d_min,
         num_disparities: ((d_max - d_min + 1).max(16) as usize).div_ceil(16) * 16,
-        min_texture: p.min_texture,
+        min_texture: if faint { p.min_texture.min(faint::MIN_TEXTURE) } else { p.min_texture },
         ..Default::default()
     };
     let matching = scancraft_core::prof::span("hybrid.coarse");
@@ -208,6 +214,11 @@ fn fast_disparity(left: &RgbImage, right: &RgbImage, fringes: Option<&FringeImag
     };
     let movement = p.follow_movement.then(|| Movement::measure(&prior.data, pl, pr, p.min_modulation));
     let shift = |x: usize, y: usize| movement.as_ref().map_or(0.0, |m| m.at(x, y));
+    // The fainter speckle is for the fill alone: what tracking uses needs the same contrast as ever.
+    let mut clear = Vec::new();
+    if faint {
+        scancraft_stereo::census::texture_mask(&left.data, w, h, p.min_texture, &mut clear);
+    }
     let mut disparity = vec![f32::NAN; w * h];
     use rayon::prelude::*;
     disparity.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
@@ -217,7 +228,7 @@ fn fast_disparity(left: &RgbImage, right: &RgbImage, fringes: Option<&FringeImag
             if d.is_nan() {
                 continue;
             }
-            if pl.modulation[i] < p.min_modulation {
+            if pl.modulation[i] < p.min_modulation || clear.get(i) == Some(&false) {
                 continue;
             }
             let guess = x as f32 - (d + shift(x, y));
@@ -229,11 +240,23 @@ fn fast_disparity(left: &RgbImage, right: &RgbImage, fringes: Option<&FringeImag
         }
     });
     let placed = median_filter_check(&disparity, w, h, p.median_tolerance_px);
-    let filled = (p.dot_fill == DotFill::WeakFringes).then(|| {
+    let filled = (p.dot_fill != DotFill::Off).then(|| {
         disparity.par_iter_mut().zip(&prior.data).zip(&pl.modulation).enumerate().with_min_len(8192)
             .filter(|(_, (_, m))| **m < p.min_modulation)
             .for_each(|(i, ((out, d), _))| *out = *d + shift(i % w, i / w));
-        fit_dots(&median_filter_check(&disparity, w, h, p.median_tolerance_px), &placed, w, h)
+        let checked = median_filter_check(&disparity, w, h, p.median_tolerance_px);
+        let faint = fringes.filter(|_| faint).and_then(|f| {
+            let known = faint::Known { disparity: &checked, placed: &placed, modulation: &pl.modulation, min_modulation: p.min_modulation, width: w, height: h };
+            faint::fill(&known, (left, right), f, shift)
+        });
+        match faint {
+            Some(d) => {
+                let mut kept = median_filter_check(&d, w, h, p.median_tolerance_px);
+                kept.par_iter_mut().zip(&placed).with_min_len(8192).filter(|(_, p)| !p.is_nan()).for_each(|(k, p)| *k = *p);
+                kept
+            }
+            None => fit_dots(&checked, &placed, w, h),
+        }
     });
     (placed, filled, movement)
 }
@@ -430,7 +453,7 @@ mod tests {
 
     /// Renders a synthetic rectified scene: a plane at depth z(x) seen by a verged rig, with a
     /// random dot texture and 4-step fringes attached to the surface (projector coordinate).
-    fn render(rig: &StereoRig, z_of_x: impl Fn(f32) -> f32) -> (RgbImage, RgbImage, FringeImages) {
+    pub(crate) fn render(rig: &StereoRig, z_of_x: impl Fn(f32) -> f32) -> (RgbImage, RgbImage, FringeImages) {
         let (w, h) = (rig.width as usize, rig.height as usize);
         // Surface coordinate s (mm along x at the surface) -> texture.
         let dots = |s: f32, y: usize| -> f32 {
@@ -476,7 +499,7 @@ mod tests {
         (left, right, FringeImages { left: fl, right: fr })
     }
 
-    fn rig() -> StereoRig {
+    pub(crate) fn rig() -> StereoRig {
         StereoRig {
             width: 320,
             height: 40,

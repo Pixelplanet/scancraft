@@ -108,6 +108,7 @@ fn replay_into(project: &Path, id: u32, out: &Path, name: &str, choice: Option<&
         match env("FFM_DOTS").as_deref() {
             Some("off") => o.hybrid_dots = DotFill::Off,
             Some("weak") => o.hybrid_dots = DotFill::WeakFringes,
+            Some("faint") => o.hybrid_dots = DotFill::FaintFringes,
             _ => {}
         }
     };

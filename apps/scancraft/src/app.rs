@@ -20660,7 +20660,7 @@ pub(crate) mod tests {
         assert!(!rules(&app).merge_by_column);
         let settings: Vec<serde_json::Value> = capture_of(&app, id).lock().unwrap().record.captures.iter().map(|c| c.settings.clone()).collect();
         let said: Vec<_> = settings.iter().map(|s| (s["hybrid_dots"].as_str(), s["one_layer_fusion"].as_bool())).collect();
-        assert_eq!(said, vec![(Some("weak_fringes"), Some(true)), (Some("off"), Some(false))]);
+        assert_eq!(said, vec![(Some("faint_fringes"), Some(true)), (Some("off"), Some(false))]);
         // Any other mode says nothing about it.
         app.scan_config.light = plain.light;
         let other = capture_pass(&mut app, plain, 4);
