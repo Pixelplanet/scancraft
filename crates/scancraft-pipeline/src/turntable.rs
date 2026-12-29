@@ -322,6 +322,12 @@ struct ProbeOccupancy {
     first_turn: f32,
 }
 
+/// Low points outside the disc ([`TurntableFilter::guarded_rim`]).
+fn beyond_rim(region: &TurntableRegion, disc_r: f32, q: Vec3) -> bool {
+    let d = q - region.center;
+    region.height_of(q) < DISC_RIM_GUARD_HEIGHT_UNCERTAIN_MM && (d - region.normal * d.dot(region.normal)).length() > disc_r + DISC_RIM_GUARD_SLACK_MM
+}
+
 #[derive(Clone, Copy)]
 struct MeasuredDisc {
     plane: Plane,
@@ -772,23 +778,23 @@ impl TurntableFilter {
 
     /// Keep a tilted prediction from feeding the static rim into recovery ICP.
     /// The guard also removes low overhangs, so guarded frames never fuse.
-    fn beyond_rim_below_guard(&self, region: &TurntableRegion, q: Vec3) -> bool {
-        let Some(disc_r) = self.disc_radius_mm else { return false };
-        if !self.turntable_recovery_only() {
-            return false;
-        }
-        if region.height_of(q) >= DISC_RIM_GUARD_HEIGHT_UNCERTAIN_MM {
-            return false;
-        }
-        let d = q - region.center;
-        let radial = (d - region.normal * d.dot(region.normal)).length();
-        radial > disc_r + DISC_RIM_GUARD_SLACK_MM
+    /// `None`: this frame needs no guard, else the disc's radius for [`beyond_rim`].
+    fn guarded_rim(&self) -> Option<f32> {
+        self.disc_radius_mm.filter(|_| self.turntable_recovery_only())
     }
 
     fn keeps(&self, region: &TurntableRegion, p: Vec3) -> bool {
+        self.kept(region)(p)
+    }
+
+    /// Which points of this frame the volume keeps.
+    fn kept(&self, region: &TurntableRegion) -> impl Fn(Vec3) -> bool + Send + Sync + 'static {
         let (volume, place) = self.volume_now(region);
-        let q = place.transform_point3(p);
-        volume.contains(q) && !self.beyond_rim_below_guard(&volume, q)
+        let rim = self.guarded_rim();
+        move |p| {
+            let q = place.transform_point3(p);
+            volume.contains(q) && !rim.is_some_and(|r| beyond_rim(&volume, r, q))
+        }
     }
 
     /// The volume that cuts this frame's points, and the transform that takes them into its frame.
@@ -1049,8 +1055,9 @@ impl DepthSource for TurntableFilter {
     fn crop_unplaced_lines(&self, cloud: &PointCloud) -> PointCloud {
         let Some(region) = self.region else { return PointCloud::new() };
         if !self.defer_lines {
+            let keeps = self.kept(&region);
             return PointCloud::from_points(cloud.points.iter().copied()
-                .filter(|p| self.keeps(&region, Vec3::from(p.position))).collect());
+                .filter(|p| keeps(Vec3::from(p.position))).collect());
         }
         let region = self.line_volume(region, false);
         let to_crop = crate::compose(&self.crop_from_table.unwrap_or_default(), &self.motion.unwrap_or_default());
@@ -1087,22 +1094,18 @@ impl DepthSource for TurntableFilter {
     }
 
     /// Cut like the frame's own points ([`Self::filter_geometry`]); it finds no region and grows none.
-    fn take_fill(&mut self) -> PointCloud {
-        let fill = self.inner.take_fill();
-        if fill.is_empty() || self.uncropped {
-            return fill;
+    fn take_fill(&mut self, frame: &SensorFrame) -> Option<crate::FrameFill> {
+        let fill = self.inner.take_fill(frame)?;
+        if self.uncropped {
+            return Some(fill);
         }
-        let mut fill = self.crop_unplaced_lines(&fill);
-        if let Some(disc) = self.measured_disc {
-            fill.points.retain(|p| !disc.contains(Vec3::from(p.position)));
-        }
-        fill
+        let (keeps, disc) = (self.kept(&self.region?), self.measured_disc);
+        Some(crate::filtered(fill, Box::new(move |p| keeps(p) && !disc.is_some_and(|d| d.contains(p)))))
     }
 
-    fn drop_base(&self, cloud: &mut PointCloud) {
-        let Some(region) = self.region.filter(|r| r.base.is_some()) else { return };
-        let (volume, place) = self.volume_now(&region);
-        cloud.points.retain(|p| volume.height_of(place.transform_point3(Vec3::from(p.position))) > volume.plane_margin_mm);
+    fn above_base(&self) -> Option<crate::PointFilter> {
+        let (volume, place) = self.volume_now(&self.region.filter(|r| r.base.is_some())?);
+        Some(Box::new(move |p| volume.height_of(place.transform_point3(p)) > volume.plane_margin_mm))
     }
 
     fn crop_lines(&mut self, cloud: &mut PointCloud, markers: &scancraft_markers::MarkerTracker, pose: scancraft_core::Transform) {
@@ -4038,8 +4041,9 @@ mod tests {
             self.1 = geometry.cloud.clone();
             Some(geometry)
         }
-        fn take_fill(&mut self) -> PointCloud {
-            std::mem::take(&mut self.1)
+        fn take_fill(&mut self, _: &SensorFrame) -> Option<crate::FrameFill> {
+            let cloud = std::mem::take(&mut self.1);
+            (!cloud.is_empty()).then(|| Box::new(move || cloud) as crate::FrameFill)
         }
     }
 
@@ -4051,9 +4055,9 @@ mod tests {
         for i in 0..6 {
             let all = OnDeviceDepth::new(150.0, 600.0).process(&frame(i, 0.0)).unwrap().cloud.len();
             let Some(geometry) = filter.process(&frame(i, 0.0)) else { continue };
-            let fill = filter.take_fill();
+            let fill = filter.take_fill(&frame(i, 0.0)).unwrap()();
             assert_eq!(fill.points, geometry.cloud.points, "frame {i}");
-            assert!(filter.take_fill().is_empty(), "frame {i}: handed out once");
+            assert!(filter.take_fill(&frame(i, 0.0)).is_none(), "frame {i}: handed out once");
             (kept, seen) = (kept + fill.len(), seen + all);
         }
         assert!(filter.region().is_some());

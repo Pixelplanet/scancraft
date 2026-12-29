@@ -60,6 +60,8 @@ impl HierarchicalMatcher {
     /// As [`compute`](Self::compute), and once more with `min_texture` lowered to `fainter`. The first
     /// map is exactly what `compute` gives; the matching itself is done once for both.
     pub fn compute_both(&mut self, left: &[u8], right: &[u8], width: usize, height: usize, params: &SgmParams, fainter: Option<f32>) -> (DisparityImage, Option<DisparityImage>) {
+        // (The second map holds all of the first.)
+        let fainter = fainter.map(|f| f.min(params.min_texture));
         assert_eq!(left.len(), width * height, "left image size");
         assert_eq!(right.len(), width * height, "right image size");
         let (cw, ch) = (width / 2, height / 2);
@@ -228,5 +230,8 @@ mod tests {
         let fainter = fainter.unwrap();
         assert!(found(&clear) > 5000 && found(&fainter) > found(&clear) + 1000, "{} and {}", found(&clear), found(&fainter));
         assert!(bits(&clear) == bits(&alone(2.0)) && bits(&fainter) == bits(&alone(1.0)));
+        // Asked for less, the second map is the first.
+        let (clear, fainter) = HierarchicalMatcher::new().compute_both(&left, &right, w, h, &params, Some(8.0));
+        assert!(bits(&clear) == bits(&alone(2.0)) && bits(&fainter.unwrap()) == bits(&clear));
     }
 }

@@ -21,6 +21,8 @@ pub(crate) struct FuseJob {
     pub points: Vec<(Vec3, Vec3)>,
     /// Surface the frame measured less well ([`SurfaceModel::insert_fill`]), merged after `points`.
     pub fill: Vec<(Vec3, Vec3)>,
+    /// The fill, if it is still being worked out ([`Keyframe`](crate::Keyframe) keeps it as well).
+    pub later: Option<Arc<OnceLock<Vec<crate::PackedPoint>>>>,
     pub view: Option<FreeSpaceView>,
     pub carve_margin_mm: f32,
     pub carve_margin_per_mm: f32,
@@ -59,7 +61,13 @@ fn insert_points(model: &mut SurfaceModel, pose: &Transform, points: &[(Vec3, Ve
 }
 
 /// Free-space carving with the job's view inside `bounds`, then a visibility refresh.
-fn finish(model: &mut SurfaceModel, job: &FuseJob, (lo, hi): (Vec3, Vec3)) {
+fn finish(model: &mut SurfaceModel, job: &FuseJob, bounds: (Vec3, Vec3)) {
+    carve(model, job, bounds);
+    let _refresh = scancraft_core::prof::span("fusion.refresh");
+    model.refresh();
+}
+
+fn carve(model: &mut SurfaceModel, job: &FuseJob, (lo, hi): (Vec3, Vec3)) {
     let pose = job.pose;
     if let Some(view) = &job.view {
         let _carve = scancraft_core::prof::span("fusion.carve");
@@ -74,8 +82,6 @@ fn finish(model: &mut SurfaceModel, job: &FuseJob, (lo, hi): (Vec3, Vec3)) {
             })
         });
     }
-    let _refresh = scancraft_core::prof::span("fusion.refresh");
-    model.refresh();
 }
 
 /// Runs `work` with a few Rayon threads of its own, not the shared ones: a shared thread may be
@@ -86,19 +92,34 @@ pub(crate) fn on_carve_threads<R: Send>(work: impl FnOnce() -> R + Send) -> R {
     if rayon::current_thread_index().is_some() {
         return work();
     }
-    let threads = THREADS.get_or_init(|| {
-        let cores = std::thread::available_parallelism().map_or(2, |n| n.get());
-        rayon::ThreadPoolBuilder::new().num_threads((cores / 2).clamp(1, 4)).thread_name(|i| format!("scancraft-carve-{i}")).build().ok()
-    });
-    match threads {
+    match THREADS.get_or_init(|| threads("carve", 4)) {
         Some(pool) => pool.install(work),
         None => work(),
     }
 }
 
+/// Starts working out a frame's fill and does not wait for it. On threads of its own: on the shared
+/// ones it could wait for a flush that waits for it, on those above it would hold up the merges.
+pub(crate) fn on_a_fill_thread(work: impl FnOnce() + Send + 'static) {
+    static THREADS: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
+    match THREADS.get_or_init(|| threads("fill", 2)) {
+        Some(pool) => pool.spawn(work),
+        None => work(),
+    }
+}
+
+fn threads(name: &'static str, most: usize) -> Option<rayon::ThreadPool> {
+    let cores = std::thread::available_parallelism().map_or(2, |n| n.get());
+    rayon::ThreadPoolBuilder::new().num_threads((cores / 2).clamp(1, most)).thread_name(move |i| format!("scancraft-{name}-{i}")).build().ok()
+}
+
 /// Points merged per lock hold, so readers of the model never wait for a whole keyframe.
 /// A multiple of the lookup block, so a merge in pieces gives the same model as a rebuild's.
 const CHUNK: usize = 4 * crate::surface::LOOKUP_BLOCK;
+
+/// While merging lags behind, what is shown is worked out again only after this many jobs: a third of
+/// the time of a merge goes there, and the model itself does not depend on it.
+const JOBS_PER_REFRESH: usize = 4;
 
 pub(crate) struct Fusion {
     model: Arc<Mutex<SurfaceModel>>,
@@ -135,8 +156,14 @@ impl Fusion {
             std::thread::Builder::new()
                 .name("scancraft-fusion".into())
                 .spawn(move || {
-                    while let Ok(job) = rx.recv() {
+                    // Merged since what is shown was last worked out.
+                    let mut unshown = 0;
+                    while let Ok(mut job) = rx.recv() {
                         let _s = scancraft_core::prof::span("fusion.job");
+                        if let Some(fill) = job.later.take() {
+                            let _wait = scancraft_core::prof::span("fusion.wait_for_fill");
+                            job.fill = fill.wait().iter().map(crate::PackedPoint::unpack).collect();
+                        }
                         let mut bounds = (job.pose.translation, job.pose.translation);
                         let insert = scancraft_core::prof::span("fusion.insert");
                         for (points, fill) in [(&job.points, false), (&job.fill, true)] {
@@ -148,7 +175,13 @@ impl Fusion {
                         {
                             let _finish = scancraft_core::prof::span("fusion.finish");
                             let mut m = model.lock().unwrap();
-                            finish(&mut m, &job, bounds);
+                            unshown += 1;
+                            if unshown < JOBS_PER_REFRESH && *pending.0.lock().unwrap() > 1 {
+                                carve(&mut m, &job, bounds);
+                            } else {
+                                finish(&mut m, &job, bounds);
+                                unshown = 0;
+                            }
                             visible.store(m.len(), Ordering::Relaxed);
                             revision.store(m.revision(), Ordering::Relaxed);
                             let new = m.take_new();
@@ -262,6 +295,7 @@ mod tests {
                 pose: Transform::default(),
                 points,
                 fill: Vec::new(),
+                later: None,
                 view: FreeSpaceView::from_u16(80, 64, k, 0.1, vec![4000; 80 * 64]),
                 carve_margin_mm: 1.0,
                 carve_margin_per_mm: 0.0,
@@ -282,6 +316,39 @@ mod tests {
             let _ = tx.send(fusion.lock().stored());
         });
         assert!(rx.recv_timeout(Duration::from_secs(60)).expect("the merge never ended") > 0);
+    }
+
+    #[test]
+    fn a_fusion_that_lags_behind_shows_the_same_surface_in_the_end() {
+        let k = PinholeIntrinsics { fx: 100.0, fy: 100.0, cx: 40.0, cy: 32.0 };
+        let filter = SurfaceFilter::default().one_layer();
+        let jobs = || (0..11).map(|j| {
+            let at = |i: i32, y: f32| (Vec3::new((i % 200) as f32 * 0.4 - 40.0, y, (i / 200) as f32 * 0.4 - 20.0), -Vec3::Y);
+            FuseJob {
+                frame: Some(j),
+                pose: Transform { translation: Vec3::new(j as f32 * 3.0, 0.0, 0.0), ..Default::default() },
+                // Frame 5 sees a sheet in front that every later one sees through.
+                points: (0..20_000).map(|i| at(i, if j == 5 && i < 4000 { 290.0 } else { 300.0 })).collect(),
+                fill: Vec::new(),
+                later: None,
+                view: FreeSpaceView::from_u16(80, 64, k, 0.1, vec![3000; 80 * 64]),
+                carve_margin_mm: 1.0,
+                carve_margin_per_mm: 0.0,
+            }
+        });
+        let mut alone = SurfaceModel::new(0.5, filter.clone());
+        jobs().for_each(|job| { fuse_into(&mut alone, &job); });
+        let fusion = Fusion::new(SurfaceModel::new(0.5, filter));
+        // All of them wait at once.
+        let held = fusion.model.lock().unwrap();
+        jobs().for_each(|job| fusion.submit(job));
+        drop(held);
+        let bits = |m: &SurfaceModel| m.points().iter().map(|p| p.position.map(f32::to_bits)).collect::<Vec<_>>();
+        assert!(alone.len() > 5_000 && bits(&fusion.lock()) == bits(&alone));
+        assert_eq!(fusion.visible(), alone.len());
+        let counts = fusion.take_frame_counts();
+        assert_eq!(counts.iter().map(|c| c.0).collect::<Vec<_>>(), (0..11).collect::<Vec<_>>(), "every merge is reported");
+        assert_eq!(counts.iter().map(|c| c.1).sum::<usize>(), fusion.take_new().len());
     }
 
     /// The background fusion must keep up with ~12-15 keyframes per second. The yardstick runs on
@@ -308,6 +375,7 @@ mod tests {
                 pose: Transform { translation: shift, ..Default::default() },
                 points,
                 fill: Vec::new(),
+                later: None,
                 view: FreeSpaceView::from_u16(160, 128, k, 0.1, vec![3000; 160 * 128]),
                 carve_margin_mm: 1.0,
                 carve_margin_per_mm: 0.003,

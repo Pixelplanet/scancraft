@@ -267,8 +267,9 @@ impl scancraft_pipeline::DepthSource for Fed {
     fn process(&mut self, _: &SensorFrame) -> Option<scancraft_pipeline::FrameGeometry> {
         self.0.take()
     }
-    fn take_fill(&mut self) -> scancraft_core::PointCloud {
-        std::mem::take(&mut self.1)
+    fn take_fill(&mut self, _: &SensorFrame) -> Option<scancraft_pipeline::FrameFill> {
+        let fill = std::mem::take(&mut self.1);
+        Some(Box::new(|| fill))
     }
 }
 

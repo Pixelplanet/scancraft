@@ -21,7 +21,7 @@
 //! surfel, not over the neighbourhood: real surface next to a stray sheet vouches for itself
 //! only, not for the sheet.
 
-use crate::voxel_index::{CellMap, VoxelIndex};
+use crate::voxel_index::{CellMap, Reader, VoxelIndex};
 use crate::fusion::on_carve_threads;
 use crate::voxel_map::Surfel;
 use glam::Vec3;
@@ -270,8 +270,6 @@ const FILL_DOMINANCE: f32 = 0.6;
 /// neighbourhood has been seen that often.
 const FILL_OBSERVATIONS: u32 = 3;
 
-/// A voxel and the six that share a face with it.
-const CROSS: [[i32; 3]; 7] = [[0, 0, 0], [1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]];
 
 impl SurfaceModel {
     pub fn new(voxel_mm: f32, filter: SurfaceFilter) -> Self {
@@ -436,10 +434,10 @@ impl SurfaceModel {
 
     fn insert_weighted(&mut self, position: Vec3, normal: Vec3, view_cos: f32, view: Option<View>, weight: f32) -> Option<usize> {
         let key = self.key(position);
-        let column = if self.filter.merge_by_column { self.merge_along_normal(position, normal) } else { None };
+        let column = if self.filter.merge_by_column { self.merge_along_normal(&mut self.cells.reader(), position, normal) } else { None };
         let target = column.or_else(|| {
             let mut best: Option<(f32, u32)> = None;
-            for i in self.cells.around(key).into_iter().flatten() {
+            for i in self.cells.reader().around(key).into_iter().flatten() {
                 let d = self.surfels[i as usize].position.distance_squared(position);
                 if best.is_none_or(|(bd, _)| d < bd) {
                     best = Some((d, i));
@@ -448,7 +446,7 @@ impl SurfaceModel {
             match best {
                 Some((d, i)) if d <= self.voxel_mm * self.voxel_mm => Some(i),
                 _ if self.filter.merge_by_column => self.cells.get(key),
-                _ => self.merge_along_normal(position, normal).or_else(|| self.cells.get(key)),
+                _ => self.merge_along_normal(&mut self.cells.reader(), position, normal).or_else(|| self.cells.get(key)),
             }
         });
         if let Some(i) = target {
@@ -524,7 +522,7 @@ impl SurfaceModel {
         for block in points.chunks(LOOKUP_BLOCK) {
             let this = &*self;
             let targets: Vec<Option<u32>> = on_carve_threads(|| {
-                block.par_iter().with_min_len(256).map(|&(position, normal, _)| this.merge_along_normal(position, normal)).collect()
+                block.par_iter().with_min_len(256).map_init(|| this.cells.reader(), |cells, &(position, normal, _)| this.merge_along_normal(cells, position, normal)).collect()
             });
             for (&(position, normal, view_cos), target) in block.iter().zip(targets) {
                 match target {
@@ -545,7 +543,7 @@ impl SurfaceModel {
     /// `across^2 + (along * voxel / distance)^2`. `None` with the rule off or nothing in reach.
     /// Searches the 3 x 3 x 3 voxels around the observation and the 7-voxel crosses around the
     /// points one voxel apart along the observed normal, out to the merge distance.
-    fn merge_along_normal(&self, position: Vec3, normal: Vec3) -> Option<u32> {
+    fn merge_along_normal(&self, cells: &mut Reader, position: Vec3, normal: Vec3) -> Option<u32> {
         let reach = self.filter.merge_along_normal_mm;
         if reach <= 0.0 {
             return None;
@@ -580,13 +578,11 @@ impl SurfaceModel {
         for k in -steps..=steps {
             let key = self.key(position + n * (k as f32 * self.voxel_mm));
             if k == 0 {
-                for i in self.cells.around(key).into_iter().flatten() {
+                for i in cells.around(key).into_iter().flatten() {
                     consider(i, &mut best);
                 }
             } else {
-                for i in self.cells.cross(key).into_iter().flatten() {
-                    consider(i, &mut best);
-                }
+                cells.for_cross(key, |i| consider(i, &mut best));
             }
         }
         best.map(|(_, i)| i)
@@ -602,7 +598,7 @@ impl SurfaceModel {
     /// cells around it. Looked for along the surfel's own normal and, because a stray's normal is
     /// unreliable, along that of the best one; there one that faces another way is left alone (the
     /// wall below a rim), unless only fill made it.
-    fn dominated(&self, i: u32, times: f32, heaviest: (f32, u32)) -> bool {
+    fn dominated(&self, cells: &mut Reader, i: u32, times: f32, heaviest: (f32, u32)) -> bool {
         let s = &self.surfels[i as usize];
         let only_fill = self.only_fill(i as usize);
         let times = if only_fill { times * FILL_DOMINANCE } else { times };
@@ -624,12 +620,11 @@ impl SurfaceModel {
             along.abs() <= reach && d.length_squared() - along * along <= across * across
         };
         let steps = (reach / self.voxel_mm).ceil() as i32;
-        let along = |n: Vec3| {
+        let mut along = |n: Vec3| {
             (0..=2 * steps).any(|k| {
                 // 0, 1, -1, 2, -2, ...: the better surfel is mostly close by.
                 let k = if k % 2 == 0 { -(k / 2) } else { k / 2 + 1 };
-                let [x, y, z] = self.key(s.position + n * (k as f32 * self.voxel_mm));
-                CROSS.iter().any(|[dx, dy, dz]| self.cells.get([x + dx, y + dy, z + dz]).is_some_and(better))
+                cells.cross(self.key(s.position + n * (k as f32 * self.voxel_mm))).into_iter().flatten().any(better)
             })
         };
         let up = self.surfels[heaviest.1 as usize].normal;
@@ -855,7 +850,7 @@ impl SurfaceModel {
         // then made one by one in the order of the cells.
         let this = &*self;
         let evaluated: Vec<(bool, u32, Vec<(u32, bool)>)> =
-            on_carve_threads(|| region.par_iter().with_min_len(64).map(|&c| this.evaluate(c)).collect());
+            on_carve_threads(|| region.par_iter().with_min_len(64).map_init(|| this.cells.reader(), |cells, &c| this.evaluate(cells, c)).collect());
         let mut withdrawn = false;
         for (c, (supported, needed, changes)) in region.into_iter().zip(evaluated) {
             let cell = &mut self.coarse[c as usize];
@@ -889,7 +884,7 @@ impl SurfaceModel {
 
     /// What a refresh finds for coarse cell `c`: whether its neighbourhood has the support, the
     /// observations a member needs, and the members whose visibility changes (with the new one).
-    fn evaluate(&self, c: u32) -> (bool, u32, Vec<(u32, bool)>) {
+    fn evaluate(&self, cells: &mut Reader, c: u32) -> (bool, u32, Vec<(u32, bool)>) {
         let f = &self.filter;
         let cell = &self.coarse[c as usize];
         let (mut support, mut most, mut heaviest) = (0.0, 0, (0.0f32, 0));
@@ -929,7 +924,7 @@ impl SurfaceModel {
                 f.min_view_spread_mm <= 0.0
                     || self.views.as_ref().is_some_and(|views| views[i as usize].spread_mm() >= f.min_view_spread_mm)
             };
-            let dominated = || dominance > 0.0 && self.dominated(i, dominance, heaviest);
+            let mut dominated = || dominance > 0.0 && self.dominated(cells, i, dominance, heaviest);
             let show = !info.carved && (!f.enabled || (observed_ok && (alone_ok || supported) && spread_ok())) && !dominated();
             if show != info.visible {
                 changes.push((i, show));
