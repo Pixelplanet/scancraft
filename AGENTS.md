@@ -1721,3 +1721,9 @@ driver 71 + revopoint 213, app 1013 passed, Windows cross-check exit 0. No Windo
   Review of these changes, fixed: the surface-around rule marked the deck hidden behind pins and thin walls (what covers the
   point must now stand alone, or lie within 1.5 mm over the layer and be small); Add Passes from a tab left right after Stop missed the last colour
   pictures; the paced pause test could wait for a frame that was dropped as paused.
+- 2026-12-29 (branch `agent/faint-stripes`, on `agent/next-1230`) — **Dark paint in Hybrid HD**: stripes too faint for one
+  pixel are added up over a small window along the plane of the dot match, and the surface is continued into spots the dots leave
+  empty, each step checked against the next stripe (`scancraft-hybrid/src/faint.rs`, `DotFill::FaintFringes`, on for new passes).
+  Private controller pictures: dark paint right within 1 mm 65 -> 75 %, on two passes not used while building 42 -> 65 % and
+  25 -> 71 %; bright paint and tracking pixels unchanged. Look a stripe pitch up where the pixel lands in the *right* picture and
+  never weigh it by brightness (marker stickers). Report: `docs/reports/2026-12-29-faint-stripes.md`.
