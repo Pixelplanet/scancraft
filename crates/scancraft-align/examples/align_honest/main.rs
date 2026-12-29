@@ -1,5 +1,6 @@
 //! Seeded alignment sweep. Run with "work" or "held" and an optional range of case IDs.
 //! Each line is one moving pass. Times exclude generation and diagnostic measurements.
+//! Use "report BEFORE.json [AFTER.json]" for counts and changes, one file per split.
 #[allow(dead_code)]
 #[path = "../merge_ply.rs"]
 mod merge_ply;
@@ -31,13 +32,19 @@ fn pair(s: &Scene) -> Value {
         .filter(|c| c.verdict() != Verdict::Poor)
         .collect();
     rivals.sort_by(|a, b| b.score().total_cmp(&a.score()));
+    // Compare by the ambiguity check's ratio as well as the plain score.
+    // Neither diagnostic excludes rivals vetoed later by the outline.
+    let strongest = rivals
+        .iter()
+        .copied()
+        .max_by(|a, b| rival_ratio(&r.best, a).total_cmp(&rival_ratio(&r.best, b)));
     let measure = |c: &Candidate| {
         let a = &c.alignment;
         let q = a.quality;
         let sil = silhouette_match(&src.points, &tgt.points, &a.transform);
         let error = s.error(1, &a.transform);
         json!({"deg":error.rotation_deg,"mm":error.offset_mm,"score":c.score(),
-            "overlap":q.overlap,"reverse":c.reverse.overlap,"rmse":q.rmse_mm,"slide":q.slide_mm,
+            "overlap":q.overlap,"reverse":c.reverse.overlap,"rmse":q.rmse_mm,"reverse_rmse":c.reverse.rmse_mm,"slide":q.slide_mm,
             "fine":c.fine.conflict,"back":c.reverse_fine.conflict,"noise":c.fine.noise_mm,
             "free":q.visibility_conflict,"coverage":sil.coverage,"outline":sil.contradicting_mm2,
             "verdict":c.verdict().label(),"detail":c.agrees_in_detail()})
@@ -46,7 +53,9 @@ fn pair(s: &Scene) -> Value {
         "good":r.verdict()==Verdict::Good && (r.agreement.is_none() || r.consistent) && !r.ambiguous(),
         "ambiguous":r.ambiguous(),"confirmation":format!("{:?}",r.consistency),"votes":r.agreeing,
         "best":measure(&r.best),"next":rivals.first().map(|c| measure(c)),
-        "ratio":rivals.iter().map(|c| rival_ratio(&r.best,c)).fold(0.,f32::max),
+        "ratio":strongest.map_or(0., |c| rival_ratio(&r.best,c)),
+        "strongest":strongest.map(measure),
+        "rival":r.ambiguity.map(|a| measure(&a.rival)),
         "right_rival":rivals.iter().any(|c| s.error(1,&c.alignment.transform).within(1.,1.5))})
 }
 

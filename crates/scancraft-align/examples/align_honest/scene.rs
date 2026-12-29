@@ -159,7 +159,7 @@ impl Scene {
             };
             s.part(part, x, y, r, height);
             // Miss one end, sometimes the opposite end too. Pass three sees across the join.
-            if k == 0 || k == 1 && block % 2 == 0 {
+            if k == 0 || k == 1 && block.is_multiple_of(2) {
                 let sign = if k == 0 { 1. } else { -1. };
                 s.points.retain(|(p, _)| sign * p.x <= crop * x);
             }
