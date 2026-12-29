@@ -133,6 +133,34 @@ fn dock_text(app: &mut ScanCraftApp) -> String {
     }))
 }
 
+/// Renders the Scan card and the dock until they show what `done` asks, polling the app between
+/// renders, at most LIMIT; returns the last texts. Waiting for the rendered text, not for a proxy
+/// state, is what the assertions mean: when a capture stops the app starts the preview on its own,
+/// and under load that can still be under way — the new stream's AI has no answer yet, so the card
+/// honestly says "Looking for the object…" until the remembered prompt is re-run, while a state
+/// check (`object_state()`) can already say Chosen (it does while no stream runs). Rendering right
+/// after such a check caught the card mid-refind in busy runs.
+fn pump_card(app: &mut ScanCraftApp, what: &str, done: &dyn Fn(&str, &str) -> bool) -> (String, String) {
+    let t0 = std::time::Instant::now();
+    loop {
+        let (card, dock) = (card_text(app), dock_text(app));
+        if done(&card, &dock) {
+            return (card, dock);
+        }
+        assert!(
+            t0.elapsed() < LIMIT,
+            "timed out waiting for {what}: {card} / {dock} [state {:?}, phase {:?}, stream {}]",
+            app.object_state(),
+            app.live_ai.hud().phase,
+            app.live_stream_running()
+        );
+        app.poll_device_events();
+        app.poll_updates(&egui::Context::default());
+        app.poll_jobs();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
 /// The ribbon's AI Object on Scan.
 struct RibbonState {
     pressed: bool,
@@ -858,10 +886,11 @@ fn after_stop_the_status_and_the_strip_say_what_was_left_out_and_why() {
     assert!(strip.contains(&format!("AI Object: {} frames left out", segment.frames.ai_held)) && strip.contains("while the object was lost"), "{strip}");
     // The next pass of the project goes on with the object.
     assert!(app.object_chosen() && app.same_object_as_last_pass());
-    pump(&mut app, LIMIT, "the object in the preview after it", &|a| a.object_state() == ObjectState::Chosen);
-    let text = card_text(&mut app);
+    let (text, dock) = pump_card(&mut app, "the card after the capture", &|card, dock| {
+        card.contains("Same object as the last pass") && card.contains("Choose Again") && dock.contains("Only the object · the same as in the last pass")
+    });
     assert!(text.contains("Same object as the last pass") && text.contains("Choose Again"), "{text}");
-    assert!(dock_text(&mut app).contains("Only the object · the same as in the last pass"));
+    assert!(dock.contains("Only the object · the same as in the last pass"));
     // Another status is never touched.
     app.say(Tone::Normal, "Deleted the mesh");
     app.poll_jobs();
@@ -900,8 +929,11 @@ fn the_same_object_as_the_last_pass_needs_that_pass() {
         remove(&mut app, id);
         assert!(app.passes.is_empty(), "{way}: {}", app.status);
         assert!(app.object_chosen() && !app.same_object_as_last_pass(), "{way}");
-        pump(&mut app, LIMIT, "the object in the preview", &|a| a.object_state() == ObjectState::Chosen);
-        let (card, dock) = (card_text(&mut app), dock_text(&mut app));
+        // Wait for the rendered card, not for a proxy state (see pump_card): the auto-started
+        // preview can still be re-finding the object when object_state() says Chosen.
+        let (card, dock) = pump_card(&mut app, "the card after the removal", &|card, dock| {
+            card.contains("Object chosen: press Start") && !dock.contains("the last pass")
+        });
         assert!(card.contains("Object chosen: press Start") && !dock.contains("the last pass"), "{way}: {card} / {dock}");
         app.undo();
         assert!(app.same_object_as_last_pass(), "{way}: undo brings the pass back");
