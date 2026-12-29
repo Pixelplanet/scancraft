@@ -2248,6 +2248,7 @@ mod tests {
     /// Feed a private recording at camera cadence through the real latest-frame
     /// channel, including previews and asynchronous fusion. No device I/O. With the rules of a new
     /// pass; `SCANCRAFT_SPEED_RULES=old` runs without the one-layer fusion and the dot fill.
+    /// `SCANCRAFT_SPEED_DOTS=weak`: dark paint by the dots alone, as before the faint fringes.
     /// `SCANCRAFT_SPEED_FRAMES`: how many frames (default 240).
     #[test]
     #[ignore = "set SCANCRAFT_SPEED_PASS to a recorded Hybrid HD pass"]
@@ -2279,7 +2280,10 @@ mod tests {
             min_mm: meta["settings"]["min_mm"].as_f64().unwrap_or(150.) as f32,
             max_mm: meta["settings"]["max_mm"].as_f64().unwrap_or(450.) as f32,
             one_layer: new_rules && scancraft_pipeline::one_layer_default(&config),
-            hybrid_dots: scancraft_pipeline::hybrid_dots_default(new_rules && scancraft_pipeline::one_layer_default(&config)),
+            hybrid_dots: match std::env::var("SCANCRAFT_SPEED_DOTS").as_deref() {
+                Ok("weak") => scancraft_pipeline::hybrid::DotFill::WeakFringes,
+                _ => scancraft_pipeline::hybrid_dots_default(new_rules && scancraft_pipeline::one_layer_default(&config)),
+            },
             wide_dots: new_rules && scancraft_pipeline::wide_dots_default(&config),
             dot_place: new_rules && scancraft_pipeline::dot_place_default(&config),
             ..worker_config()
