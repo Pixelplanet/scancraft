@@ -685,6 +685,62 @@ fn eval_correction(
     }
 }
 
+/// A very precise return can pull a view so far during annealing that all
+/// adjacent steps saturate. At the final cut IRLS then sees no gradient back
+/// towards the neighbours. Try a second basin without the returns that won
+/// against a live step. Restore *all* evidence before comparing fits, so a
+/// genuine slip supported by multiple returns can still win. At most one
+/// restart per graph, including each independent proof fold.
+fn solve_consensus(
+    live: &[Pose],
+    free: &[bool],
+    links: &[Link],
+    loop_offset: usize,
+    cancel: &AtomicBool,
+) -> Option<crate::graph::Solved> {
+    let first = solve(live, free, links, None, &SOLVE_CUTS, cancel)?;
+    let mut disputed = vec![false; live.len()];
+    for (l, &weight) in links.iter().zip(&first.weights) {
+        if l.firm && weight < 0.3 {
+            disputed[l.a] = true;
+            disputed[l.b] = true;
+        }
+    }
+    let seed_links: Vec<_> = links
+        .iter()
+        .enumerate()
+        .filter(|(i, l)| {
+            *i < loop_offset || first.weights[*i] <= 0.3 || !(disputed[l.a] || disputed[l.b])
+        })
+        .map(|(_, l)| l.clone())
+        .collect();
+    if seed_links.len() == links.len() {
+        return Some(first);
+    }
+    // Geman-McClure cost from graph::solve's final weights:
+    // c² chi² / (c² + chi²), with c=4 for firm links and 5 otherwise.
+    let cost = |fit: &crate::graph::Solved| -> f64 {
+        links
+            .iter()
+            .zip(&fit.weights)
+            .map(|(l, w)| {
+                let c2 = if l.firm { 16.0 } else { 25.0 };
+                c2 * (1.0 - w.sqrt())
+            })
+            .sum()
+    };
+    let retry = solve(live, free, &seed_links, None, &SOLVE_CUTS, cancel)
+        .and_then(|seed| solve(&seed.poses, free, links, None, &SOLVE_CUTS[3..], cancel));
+    if cancel.load(Ordering::Relaxed) {
+        return None;
+    }
+    Some(
+        retry
+            .filter(|fit| cost(fit) < cost(&first))
+            .unwrap_or(first),
+    )
+}
+
 /// Core graph solver + decision + hold-out proof over abstract views and links.
 /// Shared by `close_pass` and the synthetic pose-graph unit tests.
 ///
@@ -744,7 +800,7 @@ pub(crate) fn solve_and_prove(
     if cancel.load(Ordering::Relaxed) {
         return Err(Cancelled);
     }
-    let Some(solved) = solve(live_poses, &free, &all_links, None, &SOLVE_CUTS, cancel) else {
+    let Some(solved) = solve_consensus(live_poses, &free, &all_links, loop_offset, cancel) else {
         if cancel.load(Ordering::Relaxed) {
             return Err(Cancelled);
         }
@@ -812,7 +868,7 @@ pub(crate) fn solve_and_prove(
             if hidden_indices.is_empty() {
                 return Ok((Vec::new(), f64::INFINITY));
             }
-            let Some(sq) = solve(live_poses, &free, &shown_links, None, &SOLVE_CUTS, cancel) else {
+            let Some(sq) = solve_consensus(live_poses, &free, &shown_links, loop_offset, cancel) else {
                 if cancel.load(Ordering::Relaxed) {
                     return Err(Cancelled);
                 }
@@ -1331,6 +1387,41 @@ mod tests {
                 "wrong_frac={wrong_frac}: max angle error {max_deg:.4} deg >= 0.1"
             );
         }
+    }
+
+    #[test]
+    fn one_overconfident_loop_cannot_pull_a_view_off_its_neighbours() {
+        let (truth, live, centres, levers, turns, mut loops) =
+            synthetic_chain(450.0, 6.0, 0.01, 0.0, 0.0);
+        // Only one return at this view. Nearby views independently close the
+        // same turn correctly. Give the bad measurement a very small sigma.
+        let (a, b) = (7, 67);
+        loops.retain(|l| l.a != a && l.b != b);
+        let wrong = Pose::small(&[0., 0., 0.04, 1.8, 0., 0.], centres[b]);
+        let rel = wrong.then(&truth[b].inverse().then(&truth[a]));
+        loops.push(make_link(a, b, rel, centres[b], levers[b], 0.01));
+        let mut proof = Proof::default();
+        let (poses, weights, _, _) = solve_and_prove(
+            &live,
+            &vec![0; live.len()],
+            &centres,
+            &levers,
+            &turns,
+            &loops,
+            &ClosureSettings::default(),
+            &AtomicBool::new(false),
+            &mut proof,
+        )
+        .unwrap()
+        .expect("independent good loops still close this pass");
+        let worst = (0..poses.len())
+            .map(|i| view_moved_mm(&truth[i], &poses[i], centres[i], levers[i]))
+            .fold(0.0, f64::max);
+        assert!(
+            worst < 0.5,
+            "isolated loop moved the surface by {worst:.3} mm"
+        );
+        assert!(*weights.last().unwrap() < 0.1);
     }
 
     /// Brief test: loops all 4 degrees off are refused over 720 degrees by the proof.
