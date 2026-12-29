@@ -966,6 +966,8 @@ pub struct ScanCraftApp {
     pub solid_picking: Option<crate::model::SolidPicking>,
     /// The Plane Cut tool's plane while its card is open (`None` while the table is searched).
     pub plane_cut: Option<crate::plane_cut::PlaneCutState>,
+    /// The Select Points tool's marks and view cache while its card is open.
+    pub select: Option<crate::app_select::SelectState>,
     /// The shown targets the last "Finding the table" job was started for. Cleared by
     /// `plane_cut_points_replaced` when a target's points are replaced (also while its job
     /// runs): `plane_cut_ready` reads the clearing as "the job's sample is old", and the
@@ -1101,6 +1103,8 @@ pub struct ScanCraftApp {
     pub setup_adjusted_fields: [bool; 3],
     /// Scripted runs: scroll the dialog's body to this offset (points) on the next frame.
     pub setup_scroll: Option<f32>,
+    /// Scripted runs: scroll the properties card's body to this offset (points) on the next frame.
+    pub card_scroll: Option<f32>,
     /// The setup the user has seen (opened the dialog, captured a pass, opened a project with
     /// passes): until then the first capture of a session shows it (R15a).
     pub setup_seen: bool,
@@ -1416,6 +1420,7 @@ impl ScanCraftApp {
             solid_keep: Vec::new(),
             solid_picking: None,
             plane_cut: None,
+            select: None,
             plane_cut_started: None,
             revealed_by_undo: (false, Vec::new()),
             proposal: None,
@@ -1481,6 +1486,7 @@ impl ScanCraftApp {
             setup_details_open: false,
             setup_adjusted_fields: [false; 3],
             setup_scroll: None,
+            card_scroll: None,
             setup_seen: false,
             last_capture: None,
             hidden_for_capture: None,
@@ -4196,6 +4202,7 @@ impl ScanCraftApp {
         self.datum_picking = None;
         self.scale_picking = None;
         self.plane_cut = None;
+        self.select = None;
         self.solid_picking = None;
         self.solid_offsets = None;
         // A check answer made on the old frames goes with them (no run or waiting result can
@@ -4205,7 +4212,7 @@ impl ScanCraftApp {
         // with the frame).
         self.solid_keep = s.solid_keep;
         self.project.unread.outputs = s.unread_outputs;
-        if matches!(self.tool, Some(Tool::IsolateObject | Tool::AiSegment | Tool::Datums | Tool::Scale(_) | Tool::PlaneCut | Tool::PointPairs(_))) {
+        if matches!(self.tool, Some(Tool::IsolateObject | Tool::AiSegment | Tool::Datums | Tool::Scale(_) | Tool::PlaneCut | Tool::SelectPoints | Tool::PointPairs(_))) {
             self.tool = None;
         }
         let merged_visible = self.merged.as_ref().is_none_or(|m| m.layer.visible);
@@ -4755,11 +4762,11 @@ impl ScanCraftApp {
             }
             _ if self.capture != Capture::Idle => Some("Stop the capture first"),
             // Their last frames would be missing from the result, unseen.
-            Tool::Strays | Tool::PlaneCut | Tool::Outliers | Tool::Downsample | Tool::Crop | Tool::IsolateObject | Tool::AiSegment if self.passes.iter().any(|p| p.layer.visible && self.unfinished(p.id)) => {
+            Tool::Strays | Tool::PlaneCut | Tool::Outliers | Tool::Downsample | Tool::Crop | Tool::SelectPoints | Tool::IsolateObject | Tool::AiSegment if self.passes.iter().any(|p| p.layer.visible && self.unfinished(p.id)) => {
                 Some(history_ops::STILL_FINISHING)
             }
             Tool::Strays => self.strays_blocked(),
-            Tool::PlaneCut | Tool::Outliers | Tool::Downsample | Tool::Crop => {
+            Tool::PlaneCut | Tool::Outliers | Tool::Downsample | Tool::Crop | Tool::SelectPoints => {
                 if !self.has_geometry() {
                     Some("No points to work on: scan or import first")
                 } else if self.clean_len() == 0 {
@@ -4856,6 +4863,9 @@ impl ScanCraftApp {
         if tool == Tool::PlaneCut && !self.start_plane_cut() {
             return;
         }
+        if tool == Tool::SelectPoints {
+            self.start_select();
+        }
         if tool == Tool::AiSegment && !self.start_ai_picking() {
             return;
         }
@@ -4881,6 +4891,10 @@ impl ScanCraftApp {
         }
         if tool != Tool::PlaneCut && !tool.is_file() {
             self.plane_cut = None;
+        }
+        if tool != Tool::SelectPoints && !tool.is_file() {
+            // Leaving the tool drops the marks without touching a point.
+            self.select = None;
         }
         if !matches!(tool, Tool::Scale(_)) && !tool.is_file() {
             self.scale_picking = None;
@@ -4927,6 +4941,7 @@ impl ScanCraftApp {
         self.datum_picking = None;
         self.scale_picking = None;
         self.plane_cut = None;
+        self.select = None;
     }
 
     pub fn set_export_format(&mut self, format: ExportFormat) {
@@ -5817,6 +5832,14 @@ impl ScanCraftApp {
                     self.apply_proposal(spec);
                 }
             }
+            Tool::SelectPoints => {
+                // The card stays open while the apply runs and when it refuses: the refusal asks
+                // the user to adjust the marks or "What goes", which needs the card and its marks
+                // (review finding 6). A successful apply closes it in `poll_jobs`, as the other
+                // Clean tools close on Apply.
+                self.apply_select();
+                return;
+            }
             Tool::Reconstruct => {
                 let input = self.working_cloud();
                 let source = Some(self.working_mesh_source());
@@ -6158,6 +6181,11 @@ impl ScanCraftApp {
                         self.mark_object_set(&ids);
                     }
                     self.say(Tone::Success, message);
+                    // Select Points keeps its card open while its apply runs (run_tool); a
+                    // successful one closes it here, like the other Clean tools on Apply.
+                    if self.tool == Some(Tool::SelectPoints) {
+                        self.close_tool();
+                    }
                 }
                 JobResult::PlaneCut { cut, isolated, message, choose } => self.finish_plane_cut(cut, isolated, message, choose),
                 JobResult::PlaneCutReady(start) => self.plane_cut_ready(*start),

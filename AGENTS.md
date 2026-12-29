@@ -1657,3 +1657,59 @@ driver 71 + revopoint 213, app 1013 passed, Windows cross-check exit 0. No Windo
 - 2026-12-28 (original PC, branch `agent/next-1229`) — Tool-state fixes joined with the capture start / stop fixes and read
   once more: three low findings fixed with tests (Find Table's plane after a discarded frame, Plane Cut's search marker shared
   by all tabs, the text for files dropped while a project opens). `docs/reports/2026-12-28-tool-states.md`, last section.
+- 2026-12-28 (agent pool, branch `agent/j-20261227-220039-4565`) — **Select Points, a Clean tool to mark points by hand and
+  delete them** (`docs/reports/2026-12-28-select-points.md`, open-issues §4.14 item 4, clean-step.md P6): Brush / Lasso /
+  Rectangle / Piece (a click marks the connected piece, links within 1.5 mm, without the table), a drag adds and Shift+drag
+  takes away, Grow / Shrink / Invert / Clear, Ctrl+Z takes back the last stroke; Front only (a shared depth-buffer front test
+  over all shown targets, splat discs grown from the local spacing so the back does not shine through the sampling gaps, also
+  zoomed in far; "clearly in front" carries a ~0.6 mm margin by design) or Through; the marked points or everything else go red
+  through the shared removal preview with the count, Apply is one undo step, and only Everything else sets
+  `PassMeta::object_set`. Geometry egui-free in `apps/scancraft/src/select.rs`, tested on synth scenes (specks before a wall,
+  cup back, no shine-through at view heights down to 0.6 mm, Piece on a marker block at 6 and 3 mm gaps); speed measured
+  (brush dab 1.8 ms on 2 M points, lasso 13 ms on 5 M, marks index-correct past 5.6 M); Xvfb screenshots at 1600x1000 and
+  1024x700 in `docs/design/select-points/`. Not tried on a real scanner. Also on the way: the Clean preview's Per pass row
+  wraps instead of ellipsizing, the Select card's Input row names the targets only, and a `cardscroll:<px>` script step
+  scrolls the properties card's body (same pattern as `setupscroll`). App suite 1172 passed, Windows cross-check exit 0.
+- 2026-12-28 (agent pool, branch `agent/j-20261227-220039-4565`, run 3) — **Select Points: the eight
+  review findings fixed** (`docs/reports/2026-12-28-select-points.md` "After the review"): all eight
+  held. The ribbon button opens the tool (a toggle); Front only gives back-facing and near-edge-on
+  (>80°) points the base 0.3 mm margin only — a box's hidden side faces 10.5 % -> 1.6 % marked (the
+  shared front edge), the cup's back wall 328 -> 25 visible; trade-off: a visible surface steeper
+  than ~80° marks only its front edge (cup front wall 8 442 -> 6 261 of 19 683); the marks follow
+  their project tab; a late stroke job is dropped when the shown targets change; Ctrl+Z during a
+  stroke does not undo the project; a refused Apply keeps the card and the marks (a successful one
+  closes it); double-click fits the view again (its first click still dabs); off-screen points splat
+  when their disc reaches into the viewport. Nine new tests, **all nine seen failing on the unfixed
+  source**. App suite 1181 passed, Windows cross-check exit 0. Not tried in a window or on a real
+  scanner.
+- 2026-12-29 (agent pool, branch `agent/j-20261227-220039-4565`, run 5) — **Select Points: the second
+  review's two front-test findings fixed at the root** (`docs/reports/2026-12-28-select-points.md`
+  "Second review"): both held, reproduced with a standalone probe of `select.rs`. Finding A (high): a
+  back-facing point got the base 0.3 mm margin only, so a tilted one-sided surface seen from behind hid
+  itself (144 of 6561 marked at 45° below, 81 at 30°; flipped normals 123 of 6561). Finding B (low): a
+  steep front-facing surface behind an occluder was excused by its own slope margin, marked up to 10 mm
+  behind a plate, invisibly red. Root cause: flat splat discs — a slanted surface's own span needs a
+  slope margin, which then excuses real occluders too. Fix: discs carry their **tangent plane** (depth
+  per cell follows the normal's gradient), the buffer keeps the closest splat's plane per cell, and
+  phase C evaluates it at the point's exact screen position — a surface never hides itself, whichever
+  side it is seen from, and the margin is the flat `FRONT_BASE_MM` 0.3 mm for every slant (`front_tolerance`
+  and the facing rule deleted, `View::eye` removed). Nearly edge-on (past `GRAZE_TAN` ~80°) discs still
+  splat a constant depth. Measured: sheet from below now fully marked at every angle (was 41-339 of 1681/
+  6561), flipped normals 6561 of 6561, deepest marked point behind a plate 2.1-10.0 mm -> 0.20 mm (the
+  first row, inside the by-design margin), steep sheet alone fully marked (was 14-87 % self-hidden).
+  Placeholder normals (`[0,0,1]` on a vertical wall) still describe the wrong plane — a data problem,
+  unchanged. Three new tests, all three seen failing on the unfixed source (probe running their exact
+  assertions against the frozen old `select.rs`). App suite 1184 passed, Windows cross-check exit 0. Not
+  tried in a window or on a real scanner.
+- 2026-12-29 (branch `agent/select-layers`) — **Select Points: Front only works on real scans.** The
+  flat 0.3 mm margin marked only the skin of a real surface: 94 % of a brushed surface stayed on a
+  handheld Hybrid HD pass (now 19 %, 7 % after three strokes). A point now counts when the front
+  point of its cell belongs to the same surface: faces alike, within the card's new Depth (0.3-10 mm,
+  default 3) of its plane. Replaces the tilted discs, which also marked hidden points along
+  silhouettes. Report "Third review". Not tried in the app's window.
+- 2026-12-29 (branch `agent/next-1230`) — `agent/next-1229` joined with the last colour pictures at Stop and Select Points
+  (Front only by layer, Depth slider). By hand: the marks' refresh (`update_select`) now sits in `ui_viewport::scene_frame`,
+  a history step closes Select Points and Point Pairs alike. **Simulator limit found:** its Hybrid HD sends plain shaded IR
+  pictures without projected dots and stripes, so host stereo gives poor depth and a turntable pass creeps ~20 % behind and
+  is lost after ~24 pictures (read with the simulator's own depth, the same recording tracks 52 of 52 pictures). Use
+  Full-field HD for turntable checks on the simulator.

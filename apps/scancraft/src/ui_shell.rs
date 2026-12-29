@@ -1138,6 +1138,14 @@ fn ribbon_groups_plain(app: &ScanCraftApp) -> Vec<RibbonGroup<'static>> {
                     rb("outliers", "filter", "Outliers", app.tool_blocked(Tool::Outliers), pressed(Tool::Outliers), "Delete points far from their neighbours. Faces scanned more sparsely than the rest go too; Merge's own test keeps those"),
                     rb("strays", "section", "Remove Strays", app.tool_blocked(Tool::Strays).filter(|_| !pressed(Tool::Strays)), pressed(Tool::Strays), "Delete the laser-line strays just behind the surface, on each shown pass"),
                     rb("crop", "box", "Crop Box", app.tool_blocked(Tool::Crop), pressed(Tool::Crop), "Keep only the points inside a box"),
+                    rb(
+                        "select",
+                        "select_parts",
+                        "Select Points",
+                        app.tool_blocked(Tool::SelectPoints),
+                        pressed(Tool::SelectPoints),
+                        "Mark points by hand (brush, lasso, rectangle or a connected piece) and delete them",
+                    ),
                     rb("downsample", "snap", "Downsample", app.tool_blocked(Tool::Downsample), pressed(Tool::Downsample), "Merge points into a voxel grid"),
                 ],
             },
@@ -1308,6 +1316,15 @@ pub fn ribbon(app: &mut ScanCraftApp, ui: &mut egui::Ui, rect: Rect) {
         "outliers" => app.open_tool(Tool::Outliers),
         "strays" => app.open_tool(Tool::Strays),
         "crop" => app.open_tool(Tool::Crop),
+        "select" => {
+            // A toggle, like Plane Cut: a second click closes the card instead of reopening the
+            // tool over its own marks (open_tool starts the marks empty again).
+            if app.tool == Some(Tool::SelectPoints) {
+                app.close_tool();
+            } else {
+                app.open_tool(Tool::SelectPoints);
+            }
+        }
         "downsample" => app.open_tool(Tool::Downsample),
         "revert" => app.reset_cleaning(),
         "reconstruct" => app.open_tool(Tool::Reconstruct),

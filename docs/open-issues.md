@@ -1683,6 +1683,14 @@ nothing and the owner aligned the passes by hand-made offset clouds.
    or cylinder, smooth, fill a selected gap with a fitted patch, and mark a region "keep" or
    "ignore" for the mesher. Related: §4.7 (brush-painted areas before Make Solid), which is the
    mesh-side half of the same idea.
+   *Done 2026-12-28 (branch `agent/j-20261227-220039-4565`, [report](reports/2026-12-28-select-points.md)):*
+   **Select Points** on Clean marks points by hand (Brush, Lasso, Rectangle, Piece) and deletes
+   the marked ones or everything else, with the shared red preview and count, Front only or
+   Through, Grow / Shrink / Invert / Clear, Ctrl+Z for the last stroke, Apply as one undo step;
+   the points that stay keep position, normal, colour and observation count bit for bit. *Still
+   open:* move along the normal, flatten to a fitted plane or cylinder, smooth, fill a selected
+   gap with a fitted patch, mark a region "keep" or "ignore" for the mesher; Select Points not
+   tried on a real scanner; §4.7 untouched.
 
 All four need the commands to exist as undoable app commands first (`ai-agent-tools.md` §1.2);
 items 3 and 4 are useful without any AI.

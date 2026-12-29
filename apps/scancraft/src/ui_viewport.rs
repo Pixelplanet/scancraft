@@ -116,6 +116,8 @@ pub(crate) fn scene_frame(app: &mut ScanCraftApp, ctx: &egui::Context, view: egu
     // end of the last frame); the split views draw the camera in panes of their own.
     let split_view = (app.picking.is_some() && matches!(app.tool, Some(crate::model::Tool::PointPairs(_)))) || (app.tool == Some(crate::model::Tool::AiSegment) && app.ai_picking.is_some());
     app.camera.free = if split_view { FreeView::default() } else { eased_free_view(app, ctx) };
+    // Select Points: keep its view cache in step with the camera and the shown targets.
+    app.update_select([view.left(), view.top(), view.width(), view.height()]);
 
     // The 3D scene.
     let mut frame = SceneFrame::new(&app.camera, [view.width() * ppp, view.height() * ppp]);
@@ -338,9 +340,13 @@ pub fn central(app: &mut ScanCraftApp, root: &mut egui::Ui) {
             ui.painter().add(frame.into_shape(view));
             // A drag that starts on a Plane Cut or Crop Box handle moves it, not the camera.
             let crop_tool = app.tool == Some(crate::model::Tool::Crop);
-            let handled = (plane_tool && plane_cut_handles(app, ui, &response, view)) || (crop_tool && crop_box_handles(app, ui, &response, view));
+            let select_tool = app.tool == Some(crate::model::Tool::SelectPoints);
+            let handled = (plane_tool && plane_cut_handles(app, ui, &response, view)) || (crop_tool && crop_box_handles(app, ui, &response, view)) || (select_tool && select_handles(app, ui, &response, view));
             if !handled {
                 camera_input(app, ui, &response, view);
+            }
+            if select_tool {
+                select_overlay(app, ui, view);
             }
             if isolating {
                 object_picks(app, ui, &response, view);
@@ -750,6 +756,99 @@ fn camera_input(app: &mut ScanCraftApp, ui: &egui::Ui, response: &egui::Response
             NavTool::Zoom => egui::CursorIcon::ResizeVertical,
         };
         ui.ctx().set_cursor_icon(cursor);
+    }
+}
+
+/// Select Points in the main view: left drag marks (Shift takes away), Ctrl+left drag turns the
+/// view (the one way while the tool is open), a click dabs or marks the piece under the cursor.
+/// Everything else (right / middle drag pans, the wheel zooms, double-click fits) keeps its
+/// meaning through `camera_input`.
+fn select_handles(app: &mut ScanCraftApp, ui: &egui::Ui, response: &egui::Response, _view: Rect) -> bool {
+    let (ctrl, shift, primary_down) = ui.input(|i| (i.modifiers.ctrl, i.modifiers.shift, i.pointer.primary_down()));
+    // A release always ends a stroke in progress, whatever the modifiers (else a release with
+    // Ctrl held would leave the stroke hanging).
+    if response.drag_stopped() && app.select_dragging() {
+        app.select_end_drag();
+        return true;
+    }
+    // Ctrl + left drag orbits, whatever the navigation bar's tool is set to. A stroke already
+    // running ends: the camera moves under it.
+    if ctrl && primary_down && response.dragged() {
+        if app.select_dragging() {
+            app.select_end_drag();
+        }
+        let d = response.drag_delta();
+        app.camera.orbit(-d.x * 0.008, d.y * 0.008);
+        return true;
+    }
+    if ctrl {
+        return false;
+    }
+    if response.drag_started() && primary_down {
+        if let Some(p) = response.interact_pointer_pos() {
+            app.select_begin_drag([p.x, p.y], shift);
+        }
+        return true;
+    }
+    if app.select_dragging() {
+        if primary_down {
+            if let Some(p) = response.interact_pointer_pos() {
+                app.select_drag_to([p.x, p.y]);
+            }
+        }
+        return true;
+    }
+    // A primary drag the tool refused (the view is still updating) is swallowed, not given to
+    // the camera: left drag marks while the tool is open, it never turns the view.
+    if primary_down && response.dragged() {
+        return true;
+    }
+    // A double-click keeps its meaning through `camera_input` (fit the view): egui reports the
+    // second click of a double-click as clicked() too, so it must not dab again or swallow the
+    // double-click (review finding 7). The first click dabbed once, as any click does.
+    if response.double_clicked() {
+        return false;
+    }
+    if response.clicked() {
+        if let Some(p) = response.interact_pointer_pos() {
+            app.select_click([p.x, p.y], shift);
+        }
+        return true;
+    }
+    false
+}
+
+/// Select Points' screen overlay: the brush circle at the pointer, the lasso path or the
+/// rectangle of the drag in progress.
+fn select_overlay(app: &mut ScanCraftApp, ui: &egui::Ui, view: Rect) {
+    let t = Tokens::get();
+    let Some(s) = app.select.as_ref() else { return };
+    let colour = egui::Color32::from_rgba_premultiplied(t.accent.r(), t.accent.g(), t.accent.b(), 220);
+    if let Some((mode, points)) = app.select_drag_shape() {
+        let painter = ui.painter();
+        match mode {
+            crate::app_select::MarkMode::Lasso => {
+                let line: Vec<egui::Pos2> = points.iter().map(|p| egui::pos2(p[0], p[1])).collect();
+                if line.len() >= 2 {
+                    painter.add(egui::Shape::line(line, egui::Stroke::new(1.5, colour)));
+                }
+            }
+            crate::app_select::MarkMode::Rectangle => {
+                if points.len() == 2 {
+                    let rect = egui::Rect::from_two_pos(egui::pos2(points[0][0], points[0][1]), egui::pos2(points[1][0], points[1][1]));
+                    painter.rect_stroke(rect, 0.0, egui::Stroke::new(1.5, colour), egui::StrokeKind::Inside);
+                }
+            }
+            _ => {}
+        }
+        return;
+    }
+    // The brush circle (or the piece pick radius) at the pointer.
+    let radius = if s.mode == crate::app_select::MarkMode::Brush { s.brush_px } else { 6.0 };
+    if let Some(pos) = ui.input(|i| i.pointer.hover_pos()) {
+        if view.contains(pos) {
+            ui.painter().circle_stroke(pos, radius, egui::Stroke::new(1.5, colour));
+        }
     }
 }
 

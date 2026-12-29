@@ -33,7 +33,7 @@ pub const STRAY_MIN_MM: f32 = 0.4;
 pub const STRAY_MAX_MM: f32 = 1.6;
 
 /// What a proposal decides.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Spec {
     /// Statistical outliers: a point goes when its mean distance to its `k` nearest neighbours is
     /// above the mean of that over the surface plus `sigma` standard deviations. (Merge has the same
@@ -48,6 +48,29 @@ pub enum Spec {
     /// The automatic object isolation of passes whose object the user has not set: what Merge,
     /// Align and Make Solid leave out (passes only; nothing is applied).
     AutoIsolation,
+    /// Points marked by hand with Select Points: what goes is the marked points or everything
+    /// else, per target one bit per point in the target's own order.
+    Select { marks: Arc<SelectMarks> },
+}
+
+/// What Select Points deletes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Goes {
+    /// The marked points.
+    Marked,
+    /// Everything except the marked points.
+    EverythingElse,
+}
+
+/// The hand marks a Select Points proposal reads. `version` changes with every stroke; the
+/// proposal's key hashes it (and each target's mark count), never the bits themselves, so the
+/// per-frame key stays cheap however many points are marked.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SelectMarks {
+    pub version: u64,
+    pub goes: Goes,
+    /// One entry per shown target: its marks in the target's own point order.
+    pub entries: Vec<(CleanTarget, Arc<Vec<u8>>)>,
 }
 
 impl Spec {
@@ -64,7 +87,11 @@ impl Spec {
 
     /// Decides what the object is: Apply marks the passes it changed as "object set by you".
     pub fn decides_object(&self) -> bool {
-        matches!(self, Spec::Crop { .. })
+        match self {
+            Spec::Crop { .. } => true,
+            Spec::Select { marks } => marks.goes == Goes::EverythingElse,
+            _ => false,
+        }
     }
 
     /// The status-line label of the job that applies it, its undo label and the noun of the
@@ -76,6 +103,10 @@ impl Spec {
             Spec::Crop { .. } => ("Cropping", "Crop", "cropped"),
             Spec::Downsample { .. } => ("Downsampling", "Downsample", "merged"),
             Spec::AutoIsolation => ("Accepting the object", "Accept Object", "left-out"),
+            Spec::Select { marks } => match marks.goes {
+                Goes::Marked => ("Deleting marked points", "Select Points", "marked"),
+                Goes::EverythingElse => ("Deleting everything else", "Select Points", "unmarked"),
+            },
         }
     }
 
@@ -86,6 +117,12 @@ impl Spec {
             Spec::Strays | Spec::AutoIsolation => {}
             Spec::Crop { min, max } => (min.map(f32::to_bits), max.map(f32::to_bits)).hash(h),
             Spec::Downsample { voxel_mm } => voxel_mm.to_bits().hash(h),
+            Spec::Select { marks } => {
+                (marks.version, marks.goes).hash(h);
+                for (target, bits) in &marks.entries {
+                    (target, bits.len()).hash(h);
+                }
+            }
         }
     }
 }
@@ -317,6 +354,19 @@ fn decide(spec: &Spec, input: &Input) -> Result<Result<Part, &'static str>, Stri
             unsure = m.unsure.is_some();
             Outcome::Remove(m.object.iter().map(|o| !o).collect())
         }
+        Spec::Select { ref marks } => {
+            // The marks are one bit per point in the target's own order (the order `own` is in).
+            let Some((_, bits)) = marks.entries.iter().find(|(t, _)| *t == input.target) else {
+                return Ok(Err("no marks for this target"));
+            };
+            if bits.len() != own.len() {
+                return Ok(Err("the marks belong to an older surface"));
+            }
+            match marks.goes {
+                Goes::Marked => Outcome::Remove(bits.iter().map(|b| *b != 0).collect()),
+                Goes::EverythingElse => Outcome::Remove(bits.iter().map(|b| *b == 0).collect()),
+            }
+        }
     };
     let removed = match &outcome {
         Outcome::Remove(r) => r.iter().filter(|r| **r).count(),
@@ -490,7 +540,7 @@ pub(crate) mod tests {
         let input = Input { target: CleanTarget::Pass(1), name: "Pass 1".into(), source: Source::Pass { source: PassSource::Fixed(Arc::new(cloud.clone())), transform: t, mask: isolation::new_cache() }, generation: 7, len: cloud.len(), skip: None };
         // A box keeping x < 30 in the project frame (x < 20 in the pass frame).
         let crop = Spec::Crop { min: [-100.0, -100.0, -100.0], max: [30.0, 100.0, 100.0] };
-        let p = compute(crop, vec![input.clone()]).expect("proposal");
+        let p = compute(crop.clone(), vec![input.clone()]).expect("proposal");
         let part = p.part(CleanTarget::Pass(1)).expect("the pass");
         let marked = part.layer.iter().filter(|g| g.is_marked()).count();
         assert_eq!(marked, part.removed);

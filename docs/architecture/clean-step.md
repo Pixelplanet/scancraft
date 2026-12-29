@@ -34,6 +34,7 @@ ranked in §4.
 | **AI Object** (`Tool::AiSegment`; was "AI Segment") | One box round the object in a colour picture (clicks correct it): SAM 2.1 follows it through all pictures of the pass and their masks are voted onto the points; pictures it was not found in have no vote. | Red tint, counts (also of the points in no picture), beside the picture | Needs colour pictures (imported passes have none). Works on one pass at a time (the selected one). |
 | **Remove Outliers** | Statistical filter, 16 neighbours, 1.2 σ (12 / 3 σ since P8). Unlike Merge's step it also takes faces scanned more sparsely than the rest (open-issues §2.11). | None | Drops 7.6-11.1 % of true part points, 85-99 % of the points on open edges and hole rims, but only 3-16 % of the strays. |
 | **Crop Box** | Keeps a numeric box (project frame). | None (the box is not drawn) | Hard to use without seeing the box. |
+| **Select Points** (new, 2026-12-28) | Marks points by hand — Brush (round, size on screen), Lasso (free line, closed by itself), Rectangle, Piece (a click marks the connected piece, links within 1.5 mm, without the table) — and deletes the marked points or everything else. A drag adds, Shift+drag takes away; Ctrl+drag turns the view; Grow / Shrink / Invert / Clear; Ctrl+Z takes back the last stroke. Front only (default: nothing shown lies clearly in front; takes the front surface through its layer, Depth 0.3-10 mm, default 3) or Through. | Red tint through the shared preview, exact count ("Deletes 12.3 k of 94 k points") | Marks are per shown target in its own point order and go when the shown passes change. The view cache rebuilds after the camera rests (0.5 s at 2 M points, 2.5 s at 6 M); strokes wait for it. Not tried on a real scanner. |
 | **Downsample** | 0.8 mm voxel average. | None | Coarser than the merge pitch (0.5 mm) and the meshers' spacing: it only flattens relief. |
 | **Reset Cleaning** | Back to the scanned or imported surface; clears the pass's table cut. | – | – |
 
@@ -251,16 +252,14 @@ turn listed markers with no surface into "cut-outs to fill" (Reconstruct leaves 
 cut-outs open). Whether a per-pass fill closes the empty halos better than Reconstruct (17 of 21
 left 29 % open in the median) needs a test.
 
-**P6. Brush and lasso** (medium, 3 days): add to or take from the current proposal, front surface
-only, through, or grow over the same sheet; for the 6-21 % of strays P4 leaves, pen-mark layers
-and clutter touching the part.
+**P6. Brush and lasso** — **done 2026-12-28 as Select Points** (branch `agent/j-20261227-220039-4565`, [report](../reports/2026-12-28-select-points.md)): Brush / Lasso / Rectangle / Piece, a drag adds and Shift+drag takes away, Front only (a shared depth-buffer front test over all shown targets, discs grown from the local spacing so the back does not shine through the sampling gaps, also zoomed in far) or Through, Grow / Shrink / Invert / Clear, Ctrl+Z for the last stroke, Apply as one undo step through the shared removal preview. "Everything else" sets `PassMeta::object_set`; deleting marked specks does not. Open: not tried on a real scanner; the view-cache rebuild pause on very large passes; Piece's table exclusion.
 
 **P7. Point quality map** (medium): observation count (needs the PLY `quality` kept on import
 instead of `FIXED_OBSERVATIONS = 2`), "seen through" by a later view, best viewing angle, normal
 disagreement. A single measure is weak: count <= 1 catches every synthetic stray but also 20-32 %
 of part points.
 
-Order: **P1 -> P0 -> P4 -> P8 -> P5 -> P3 -> P6 -> P7.**
+Order: **P1 -> P0 -> P4 -> P8 -> P5 -> P3 -> P7** (P6 is done, see above).
 
 What Clean cannot fix: holes and slots narrowing in the meshers (Reconstruct closes 93 of 99
 holes of 1.5 mm even with label isolation), relief flattening (19-41 % kept), capped boss pilots,
