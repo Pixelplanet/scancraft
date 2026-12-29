@@ -54,6 +54,7 @@ pub mod overlap;
 pub mod pairs;
 pub mod quality;
 pub mod refine;
+pub mod repair;
 pub mod scale;
 pub mod symmetry;
 pub mod thin_wall;
