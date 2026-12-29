@@ -6995,6 +6995,7 @@ dependencies = [
  "glam 0.29.3",
  "log",
  "scancraft-core",
+ "scancraft-hybrid",
  "serde",
  "serde_json",
  "thiserror 2.0.21",

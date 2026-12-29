@@ -1721,3 +1721,16 @@ driver 71 + revopoint 213, app 1013 passed, Windows cross-check exit 0. No Windo
   Review of these changes, fixed: the surface-around rule marked the deck hidden behind pins and thin walls (what covers the
   point must now stand alone, or lie within 1.5 mm over the layer and be small); Add Passes from a tab left right after Stop missed the last colour
   pictures; the paced pause test could wait for a frame that was dropped as paused.
+- 2026-12-29 (agent pool, branch `agent/j-20261229-091822-14a4`) — **The simulator sends real-looking Hybrid HD pictures**
+  (`docs/reports/2026-12-29-simulator-hybrid.md`): a virtual projector fixed between the mock scanner's cameras throws a fixed random
+  dot pattern and four phase-shifted stripe patterns (`crates/scancraft-driver/src/mock/mock_hybrid.rs`); both cameras see the same dot
+  and stripe on the same point, with the real pictures' black level (17 grey) and lit modulation (~17 grey, `docs/protocol/hybrid.md` §3),
+  deterministic per-frame light noise, and no pattern in the projector's shadow. `MockMotion::hybrid_fringe_gap_ms` lets the stripes show
+  the scene N ms before the dots (off by default). Recordings keep the stripes (record version 2; version 1 still opens). Measured: depth
+  from the pictures vs the simulator's own depth 85.9/89.1/86.4 % filled, median 0.10/0.05/0.11 mm on the turntable/handheld/desk scenes
+  (old pictures 8.7/19.9/5.8 %); a full turntable turn in Hybrid HD tracks 181 of 181 pictures with the turn within 0.03 % of the truth,
+  Feature and Color alike (old: 23 of 181, 158 lost); every other mode bit-identical (pinned per-mode hashes from the base code); draw
+  time 1.02-1.06x the old (limit 1.6x, the two camera passes render concurrently). New tests in `scancraft-driver` and
+  `crates/scancraft-pipeline/tests/mock_hybrid.rs`, the public-API ones verified to fail on the old pictures in a base worktree; all
+  existing Hybrid HD app/pipeline tests pass unchanged. Deviation from the brief, with numbers in the report: the stripe swing is tuned
+  to the real pictures' ~17 grey, not the brief's ~6 grey (6 grey leaves 0.28 mm median depth error, above the 0.15 mm target).
