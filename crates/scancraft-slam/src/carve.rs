@@ -20,8 +20,57 @@ pub struct FreeSpaceView {
     near: Vec<u16>,
 }
 
-/// Half of the 4 x 4 pixels of a cell ([`NoiseConfig::carve_block_px`](crate::NoiseConfig::carve_block_px)).
-const LEAST_POINTS: u32 = 8;
+/// The intrinsics of a grid with `b` x `b` pixels per cell.
+fn of_cells(k: PinholeIntrinsics, b: usize) -> PinholeIntrinsics {
+    let s = 1.0 / b as f32;
+    // Pixel centres: full-res pixel u covers [u - 0.5, u + 0.5]; cell c covers b pixels.
+    PinholeIntrinsics { fx: k.fx * s, fy: k.fy * s, cx: (k.cx + 0.5) * s - 0.5, cy: (k.cy + 0.5) * s - 0.5 }
+}
+
+/// The cell that `p` (sensor frame) falls into.
+fn cell_of(k: &PinholeIntrinsics, w: usize, h: usize, p: Vec3) -> Option<usize> {
+    if p.y <= 1.0 {
+        return None;
+    }
+    let (u, v) = ((k.fx * p.x / p.y + k.cx).round(), (k.fy * -p.z / p.y + k.cy).round());
+    (u >= 0.0 && v >= 0.0 && u < w as f32 && v < h as f32).then(|| v as usize * w + u as usize)
+}
+
+/// How many pixels of each cell of a [`FreeSpaceView`] a frame saw, measured or filled.
+pub(crate) struct SeenPixels {
+    w: usize,
+    h: usize,
+    k: PinholeIntrinsics,
+    all: usize,
+    seen: Vec<usize>,
+}
+
+impl SeenPixels {
+    /// The pixels with depth, for the grid of [`FreeSpaceView::from_depth`].
+    pub fn measured(depth: &DepthMap, block: u32) -> Option<Self> {
+        let (b, fw) = (block.max(1) as usize, depth.width as usize);
+        let (w, h) = (fw / b, depth.height as usize / b);
+        let k = of_cells(depth.intrinsics?, b);
+        let count = |c: usize| (0..b * b).filter(|i| depth.data[(c / w * b + i / b) * fw + c % w * b + i % b] != 0).count();
+        Some(Self { w, h, k, all: b * b, seen: (0..w * h).map(count).collect() })
+    }
+
+    /// One more pixel, by its point (sensor frame).
+    pub fn add(&mut self, p: Vec3) {
+        if let Some(c) = cell_of(&self.k, self.w, self.h, p) {
+            self.seen[c] += 1;
+        }
+    }
+
+    /// Whether every pixel of the point's cell and of those around it was seen: only there may a
+    /// view say that the space in front is empty.
+    pub fn all_around(&self, p: Vec3) -> bool {
+        cell_of(&self.k, self.w, self.h, p).is_some_and(|c| {
+            let (x, y) = (c % self.w, c / self.w);
+            x > 0 && y > 0 && x + 1 < self.w && y + 1 < self.h && (0..9).all(|i| self.seen[(y + i / 3 - 1) * self.w + x + i % 3 - 1] >= self.all)
+        })
+    }
+}
 
 impl FreeSpaceView {
     /// `block` full-resolution pixels per cell along each axis (4 for the POP 4's 640 x 512).
@@ -52,16 +101,7 @@ impl FreeSpaceView {
                 blocks[by * w + bx] = m;
             }
         }
-        let s = 1.0 / b as f32;
-        // Pixel centres: full-res pixel u covers [u - 0.5, u + 0.5]; cell c covers b pixels.
-        let k = PinholeIntrinsics { fx: k.fx * s, fy: k.fy * s, cx: (k.cx + 0.5) * s - 0.5, cy: (k.cy + 0.5) * s - 0.5 };
-        Some(Self::from_blocks(w, h, k, blocks))
-    }
-
-    /// `blocks`: the nearest depth in each cell (mm), 0 where it cannot be used.
-    fn from_blocks(w: usize, h: usize, k: PinholeIntrinsics, blocks: Vec<f32>) -> Self {
         let mut near_mm = vec![0f32; w * h];
-        let mut max_mm = 0.0_f32;
         for y in 1..h - 1 {
             for x in 1..w - 1 {
                 let mut m = f32::MAX;
@@ -74,35 +114,37 @@ impl FreeSpaceView {
                         m = m.min(d);
                     }
                 }
-                if m > 0.0 {
-                    max_mm = max_mm.max(m);
-                }
                 near_mm[y * w + x] = m;
             }
         }
+        Some(Self::quantised(w, h, of_cells(k, b), near_mm))
+    }
+
+    fn quantised(width: usize, height: usize, k: PinholeIntrinsics, near_mm: Vec<f32>) -> Self {
+        let max_mm = near_mm.iter().copied().fold(0.0, f32::max);
         let scale_mm = if max_mm <= 6553.5 { 0.1 } else { (max_mm / u16::MAX as f32) * 1.0001 };
         let inv = 1.0 / scale_mm;
         let near: Vec<u16> = near_mm
             .into_iter()
             .map(|d| if d > 0.0 { (d * inv).round().clamp(1.0, u16::MAX as f32) as u16 } else { 0 })
             .collect();
-        Self { width: w, height: h, k, scale_mm, near }
+        Self { width, height, k, scale_mm, near }
     }
 
-    /// The same for points of that frame (sensor frame, about one per pixel), on the grid of
-    /// `like`: a cell counts with [`LEAST_POINTS`] in it.
-    pub(crate) fn from_points(like: &Self, points: impl Iterator<Item = Vec3>) -> Self {
-        let (w, h, k) = (like.width, like.height, like.k);
-        let mut cells = vec![(f32::MAX, 0u32); w * h];
-        for p in points.filter(|p| p.y > 1.0) {
-            let (u, v) = ((k.fx * p.x / p.y + k.cx).round(), (k.fy * -p.z / p.y + k.cy).round());
-            if u >= 0.0 && v >= 0.0 && u < w as f32 && v < h as f32 {
-                let cell = &mut cells[v as usize * w + u as usize];
-                *cell = (cell.0.min(p.y), cell.1 + 1);
+    /// What the same frame saw with its fill, on the grid of `measured`: `points` are its thinned
+    /// points (sensor frame), each with what [`SeenPixels::all_around`] says of it. Only cells with
+    /// one that has everything around it seen can be used.
+    pub(crate) fn with_fill(measured: &Self, points: impl Iterator<Item = (Vec3, bool)>) -> Self {
+        let (w, h, k) = (measured.width, measured.height, measured.k);
+        let (mut cells, mut usable) = (vec![f32::MAX; w * h], vec![false; w * h]);
+        for (p, all_around) in points {
+            if let Some(c) = cell_of(&k, w, h, p) {
+                cells[c] = cells[c].min(p.y);
+                usable[c] |= all_around;
             }
         }
-        let blocks = cells.into_iter().map(|(near, n)| if n >= LEAST_POINTS { near } else { 0.0 }).collect();
-        Self::from_blocks(w, h, k, blocks)
+        let nearest = |c: usize| (0..9).map(|i| cells[c + (i / 3) * w + i % 3 - w - 1]).fold(f32::MAX, f32::min);
+        Self::quantised(w, h, k, (0..w * h).map(|c| if usable[c] { nearest(c) } else { 0.0 }).collect())
     }
 
     /// Reconstructs a saved free-space view from its quantised `u16` buffer (`0` = invalid cell).
@@ -141,16 +183,7 @@ impl FreeSpaceView {
     /// True if `p` (sensor frame: +X right, +Y forward, +Z up) lies more than `margin_mm` in front
     /// of the surface the sensor measured along its ray.
     pub fn sees_through(&self, p: Vec3, margin_mm: f32) -> bool {
-        if p.y <= 1.0 {
-            return false;
-        }
-        let u = (self.k.fx * p.x / p.y + self.k.cx).round();
-        let v = (self.k.fy * -p.z / p.y + self.k.cy).round();
-        if u < 0.0 || v < 0.0 || u >= self.width as f32 || v >= self.height as f32 {
-            return false;
-        }
-        let raw = self.near[v as usize * self.width + u as usize];
-        raw > 0 && p.y < raw as f32 * self.scale_mm - margin_mm
+        cell_of(&self.k, self.width, self.height, p).is_some_and(|c| self.near[c] > 0 && p.y < self.near[c] as f32 * self.scale_mm - margin_mm)
     }
 
     /// Memory held, bytes (the view is stored with each keyframe so rebuilds carve the same way).

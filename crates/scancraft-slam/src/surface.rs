@@ -596,6 +596,12 @@ impl SurfaceModel {
         self.info[i].weight < 0.5 * self.surfels[i].count as f32
     }
 
+    /// Whether surfel `i` was seen as a frame's fill alone, not once measured.
+    fn never_measured(&self, i: usize) -> bool {
+        let fill = self.filter.fill_weight;
+        self.info[i].weight - fill * (self.surfels[i].count as f32) < 0.5 * (1.0 - fill)
+    }
+
     /// Whether another surfel in the column of surfel `i` has more than `times` its weight
     /// ([`SurfaceFilter::column_dominance`]). `heaviest`: weight and index of the best surfel in the
     /// cells around it. Looked for along the surfel's own normal and, because a stray's normal is
@@ -770,16 +776,12 @@ impl SurfaceModel {
     /// (e.g. the space one view saw). Equivalent to `carve` when nothing outside the box can be
     /// seen through, but costs only the surfels near the view instead of the whole model.
     pub fn carve_within(&mut self, min: Vec3, max: Vec3, seen_through: impl Fn(Vec3) -> bool + Sync) -> usize {
-        self.carve_box(min, max, false, seen_through)
+        self.carve_with_fill(min, max, seen_through, |_| false)
     }
 
-    /// [`carve_within`](Self::carve_within) with what a frame's fill saw: it is worth less than
-    /// what was measured, so it only takes away what nothing but fill saw either.
-    pub fn carve_fill_within(&mut self, min: Vec3, max: Vec3, seen_through: impl Fn(Vec3) -> bool + Sync) -> usize {
-        self.carve_box(min, max, true, seen_through)
-    }
-
-    fn carve_box(&mut self, min: Vec3, max: Vec3, fill: bool, seen_through: impl Fn(Vec3) -> bool + Sync) -> usize {
+    /// [`carve_within`](Self::carve_within) with what the frame's fill saw as well: it is worth less
+    /// than what was measured, so it only takes away what nothing but fill saw either.
+    pub(crate) fn carve_with_fill(&mut self, min: Vec3, max: Vec3, seen_through: impl Fn(Vec3) -> bool + Sync, fill_sees_through: impl Fn(Vec3) -> bool + Sync) -> usize {
         let size = self.voxel_mm * self.filter.coarse_voxels.max(1) as f32;
         let lo = (min / size).floor();
         let hi = (max / size).floor();
@@ -804,10 +806,10 @@ impl SurfaceModel {
             .flat_map_iter(|&(block, whole)| {
                 let start = block * CARVE_BLOCK;
                 let end = (start + CARVE_BLOCK).min(this.info.len());
-                let (inside, seen_through) = (&inside, &seen_through);
+                let (inside, seen_through, fill_sees_through) = (&inside, &seen_through, &fill_sees_through);
                 (start..end).filter(move |&i| {
-                    let info = &this.info[i];
-                    !info.carved && (!fill || this.only_fill(i)) && (whole || inside(&this.coarse_key(info.key))) && seen_through(this.surfels[i].position)
+                    let (info, at) = (&this.info[i], this.surfels[i].position);
+                    !info.carved && (whole || inside(&this.coarse_key(info.key))) && (seen_through(at) || this.never_measured(i) && fill_sees_through(at))
                 })
             })
             .collect();

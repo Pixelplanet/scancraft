@@ -221,13 +221,21 @@ impl PackedPoint {
 
     /// A point of the frame's fill ([`Tracker::set_frame_fill`]) is stored with a normal of half
     /// the length: saved keyframes keep their form, and older versions read it as any other point.
-    fn fill(p: Vec3, n: Vec3) -> Self {
-        Self::new(p, n * 0.5)
+    /// A little longer with everything around it seen ([`carve::SeenPixels::all_around`]).
+    fn fill(p: Vec3, n: Vec3, all_around: bool) -> Self {
+        Self::new(p, n * if all_around { 0.65 } else { 0.5 })
+    }
+
+    fn length2(&self) -> i32 {
+        self.n.iter().map(|&v| (v as i32).pow(2)).sum()
     }
 
     fn is_fill(&self) -> bool {
-        let length2: i32 = self.n.iter().map(|&v| (v as i32).pow(2)).sum();
-        (1..95 * 95).contains(&length2)
+        (1..95 * 95).contains(&self.length2())
+    }
+
+    fn all_around(&self) -> bool {
+        (73 * 73..95 * 95).contains(&self.length2())
     }
 
     fn unpack(&self) -> (Vec3, Vec3) {
@@ -1725,8 +1733,8 @@ impl Tracker {
                 } else {
                     kf.registration.iter().map(PackedPoint::unpack).collect()
                 };
-                let of = |fill: bool| kf.stored_points().filter(|p| (with_fill && p.is_fill()) == fill).map(PackedPoint::unpack).collect();
-                (sample, self.fuse_job(&kf.pose, of(false), of(true), kf.view.clone()))
+                let (fill, points): (Vec<_>, Vec<_>) = kf.stored_points().copied().partition(|p| with_fill && p.is_fill());
+                (sample, self.fuse_job(&kf.pose, points.iter().map(PackedPoint::unpack).collect(), fill, kf.view.clone()))
             })
             .collect();
         // Synchronous, after any pending background merges, so the result is deterministic.
@@ -3475,13 +3483,11 @@ impl Tracker {
             }
             let points = Arc::new(OnceLock::new());
             let done = points.clone();
+            let seen = depth.filter(|_| self.config.noise.carve).and_then(|d| carve::SeenPixels::measured(d, self.config.noise.carve_block_px));
             fusion::on_a_fill_thread(move || {
                 let _s = scancraft_core::prof::span("slam.fill");
                 // Whatever happens here, there is a fill in the end: merging, saving and closing wait for it.
-                let made = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    let all: Vec<_> = fill().points.iter().map(|p| (Vec3::from(p.position), Vec3::from(p.normal))).filter(|(_, n)| n.length_squared() > 0.5).collect();
-                    voxel_map::FrameSampler::default().sample(voxel_mm, &all).iter().map(|&(p, n)| PackedPoint::fill(p, n)).collect::<Vec<_>>()
-                }));
+                let made = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| fusion::thinned_fill(&fill(), voxel_mm, seen)));
                 let _ = done.set(made.unwrap_or_else(|_| {
                     log::error!("working out a frame's fill panicked: the frame goes without");
                     Vec::new()
@@ -3599,7 +3605,7 @@ impl Tracker {
     }
 
     /// The fusion job for a keyframe's fusion-pitch points (sensor frame) at `pose`.
-    fn fuse_job(&self, pose: &Transform, points: Vec<(Vec3, Vec3)>, fill: Vec<(Vec3, Vec3)>, view: Option<FreeSpaceView>) -> fusion::FuseJob {
+    fn fuse_job(&self, pose: &Transform, points: Vec<(Vec3, Vec3)>, fill: Vec<PackedPoint>, view: Option<FreeSpaceView>) -> fusion::FuseJob {
         fusion::FuseJob {
             frame: None,
             pose: *pose,
@@ -5627,22 +5633,32 @@ mod tests {
     #[test]
     fn a_run_that_outruns_its_fills_waits_for_them() {
         let (s, mut t, token) = (scene(), Tracker::with_config(one_layer_rules()), Arc::new(()));
+        // The fills take their time until the run has had some to outrun them.
+        let full = Arc::new(OnceLock::<std::time::Instant>::new());
         let mut most = 0;
         for k in 0..50 {
-            let held = token.clone();
-            t.set_frame_fill(Some(Box::new(move || {
-                std::thread::sleep(std::time::Duration::from_millis(150));
-                drop(held);
-                PointCloud::new()
+            let (held, full) = (token.clone(), full.clone());
+            t.set_frame_fill(Some(Box::new({
+                let full = full.clone();
+                move || {
+                    while full.get().is_none_or(|t| t.elapsed().as_secs_f32() < 2.0) {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    drop(held);
+                    PointCloud::new()
+                }
             })));
             // To and fro over the scene.
             t.register_frame(&observe(&s, &pose_at(2 * (k % 12).min(12 - k % 12)), k as u32 + 1));
             most = most.max(Arc::strong_count(&token) - 1);
+            if most == FILLS_AT_ONCE {
+                full.get_or_init(std::time::Instant::now);
+            }
         }
         t.flush();
         let fills = t.keyframes().iter().filter(|k| k.fill.is_some()).count();
         assert!(fills > FILLS_AT_ONCE + 2, "{fills} fills");
-        assert!((FILLS_AT_ONCE - 2..=FILLS_AT_ONCE).contains(&most), "{most} at once of {fills}");
+        assert_eq!(most, FILLS_AT_ONCE, "at once, of {fills}");
         assert_eq!(Arc::strong_count(&token), 1);
     }
 

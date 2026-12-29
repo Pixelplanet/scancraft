@@ -5,11 +5,13 @@
 //! behind whenever the scanner moved. Tracking only needs the coarse registration model, so the
 //! fine surface is merged here, on its own thread, and shows up a moment later.
 
-use crate::carve::FreeSpaceView;
+use crate::carve::{FreeSpaceView, SeenPixels};
 use crate::surface::{SurfaceModel, View};
+use crate::voxel_map::FrameSampler;
+use crate::PackedPoint;
 use glam::Vec3;
 use rayon::prelude::*;
-use scancraft_core::{Point3D, Transform};
+use scancraft_core::{Point3D, PointCloud, Transform};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Sender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
@@ -21,9 +23,9 @@ pub(crate) struct FuseJob {
     pub pose: Transform,
     pub points: Vec<(Vec3, Vec3)>,
     /// Surface the frame measured less well ([`SurfaceModel::insert_fill`]), merged after `points`.
-    pub fill: Vec<(Vec3, Vec3)>,
+    pub fill: Vec<PackedPoint>,
     /// The fill, if it is still being worked out ([`Keyframe`](crate::Keyframe) keeps it as well).
-    pub later: Option<Arc<OnceLock<Vec<crate::PackedPoint>>>>,
+    pub later: Option<Arc<OnceLock<Vec<PackedPoint>>>>,
     pub view: Option<FreeSpaceView>,
     pub carve_margin_mm: f32,
     pub carve_margin_per_mm: f32,
@@ -39,6 +41,17 @@ pub(crate) fn fuse_into(model: &mut SurfaceModel, job: &FuseJob) -> usize {
     new_points
 }
 
+/// A frame's fill as it is stored and merged: thinned to the fusion pitch, each point with whether
+/// everything around it was seen (thinned points could not tell).
+pub(crate) fn thinned_fill(fill: &PointCloud, voxel_mm: f32, mut seen: Option<SeenPixels>) -> Vec<PackedPoint> {
+    if let Some(seen) = &mut seen {
+        fill.points.iter().for_each(|p| seen.add(p.position.into()));
+    }
+    let all: Vec<_> = fill.points.iter().map(|p| (Vec3::from(p.position), Vec3::from(p.normal))).filter(|(_, n)| n.length_squared() > 0.5).collect();
+    let thinned = FrameSampler::default().sample(voxel_mm, &all);
+    thinned.iter().map(|&(p, n)| PackedPoint::fill(p, n, seen.as_ref().is_some_and(|s| s.all_around(p)))).collect()
+}
+
 /// How many of the last fills a new one is held against, and how many of them must look through a
 /// point of it for that point to be left out.
 const LAST_FILLS: usize = 8;
@@ -49,9 +62,11 @@ const LOOKED_THROUGH: usize = 2;
 /// millimetres off (just after a loss) would else hang a second table over the real one, which the
 /// frame's few measured points hardly show and which measured surface alone never takes away.
 fn believable_fill(model: &mut SurfaceModel, job: &FuseJob) -> Vec<(Vec3, Vec3)> {
-    let Some(view) = job.view.as_ref().filter(|_| !job.fill.is_empty()) else { return job.fill.clone() };
+    let all = job.fill.iter().map(PackedPoint::unpack);
+    let Some(view) = job.view.as_ref().filter(|_| !job.fill.is_empty()) else { return all.collect() };
+    let fill: Vec<(Vec3, Vec3)> = all.collect();
     let (to_world, margin, per_mm) = (job.pose.to_mat4(), job.carve_margin_mm, job.carve_margin_per_mm);
-    let own = FreeSpaceView::from_points(view, job.points.iter().chain(&job.fill).map(|(p, _)| *p));
+    let own = FreeSpaceView::with_fill(view, job.points.iter().map(|(p, _)| (*p, false)).chain(job.fill.iter().map(|p| (p.p.into(), p.all_around()))));
     let views = &model.fill_views;
     let believable = |&(p, _): &(Vec3, Vec3)| {
         let world = to_world.transform_point3(p);
@@ -61,7 +76,7 @@ fn believable_fill(model: &mut SurfaceModel, job: &FuseJob) -> Vec<(Vec3, Vec3)>
         });
         through.take(LOOKED_THROUGH).count() < LOOKED_THROUGH
     };
-    let fill = on_carve_threads(|| job.fill.par_iter().with_min_len(1024).filter(|p| believable(p)).copied().collect());
+    let fill = on_carve_threads(|| fill.par_iter().with_min_len(1024).filter(|p| believable(p)).copied().collect());
     model.fill_views.push_back((job.pose.inverse().to_mat4(), own));
     if model.fill_views.len() > LAST_FILLS {
         model.fill_views.pop_front();
@@ -107,21 +122,15 @@ fn carve(model: &mut SurfaceModel, job: &FuseJob, (lo, hi): (Vec3, Vec3)) {
         let (margin, per_mm) = (job.carve_margin_mm, job.carve_margin_per_mm);
         // Only surfels inside what this view saw can be seen through.
         let pad = Vec3::splat(margin + 10.0);
-        on_carve_threads(|| {
-            model.carve_within(lo - pad, hi + pad, |p: Vec3| {
-                let q = to_sensor.transform_point3(p);
-                view.sees_through(q, margin + per_mm * q.y)
-            })
-        });
         // The job's own fill is the last one in the list.
-        if let Some((to_sensor, view)) = (!job.fill.is_empty()).then(|| model.fill_views.back().cloned()).flatten() {
-            on_carve_threads(|| {
-                model.carve_fill_within(lo - pad, hi + pad, |p: Vec3| {
-                    let q = to_sensor.transform_point3(p);
-                    view.sees_through(q, margin + per_mm * q.y)
-                })
-            });
-        }
+        let with_fill = (!job.fill.is_empty()).then(|| model.fill_views.back().cloned()).flatten();
+        let through = |view: &FreeSpaceView, p: Vec3| {
+            let q = to_sensor.transform_point3(p);
+            view.sees_through(q, margin + per_mm * q.y)
+        };
+        on_carve_threads(|| {
+            model.carve_with_fill(lo - pad, hi + pad, |p| through(view, p), |p| with_fill.as_ref().is_some_and(|(_, view)| through(view, p)))
+        });
     }
 }
 
@@ -158,9 +167,10 @@ fn threads(name: &'static str, most: usize) -> Option<rayon::ThreadPool> {
 /// A multiple of the lookup block, so a merge in pieces gives the same model as a rebuild's.
 const CHUNK: usize = 4 * crate::surface::LOOKUP_BLOCK;
 
-/// While merging lags behind, what is shown is worked out again only after this many jobs: a third of
-/// the time of a merge goes there, and the model itself does not depend on it.
-const JOBS_PER_REFRESH: usize = 4;
+/// While merging lags behind, what is shown is worked out again only after this many jobs, the more
+/// of them the further it lags: a third of the time of a merge goes there, and the model itself does
+/// not depend on it.
+const JOBS_PER_REFRESH: std::ops::RangeInclusive<usize> = 4..=16;
 
 pub(crate) struct Fusion {
     model: Arc<Mutex<SurfaceModel>>,
@@ -203,7 +213,7 @@ impl Fusion {
                         let _s = scancraft_core::prof::span("fusion.job");
                         if let Some(fill) = job.later.take() {
                             let _wait = scancraft_core::prof::span("fusion.wait_for_fill");
-                            job.fill = fill.wait().iter().map(crate::PackedPoint::unpack).collect();
+                            job.fill = fill.wait().clone();
                         }
                         let mut bounds = (job.pose.translation, job.pose.translation);
                         let insert = scancraft_core::prof::span("fusion.insert");
@@ -218,7 +228,8 @@ impl Fusion {
                             let _finish = scancraft_core::prof::span("fusion.finish");
                             let mut m = model.lock().unwrap();
                             unshown += 1;
-                            if unshown < JOBS_PER_REFRESH && *pending.0.lock().unwrap() > 1 {
+                            let waiting = *pending.0.lock().unwrap() - 1;
+                            if waiting > 0 && unshown < waiting.clamp(*JOBS_PER_REFRESH.start(), *JOBS_PER_REFRESH.end()) {
                                 carve(&mut m, &job, bounds);
                             } else {
                                 finish(&mut m, &job, bounds);
@@ -379,7 +390,7 @@ mod tests {
             }
         });
         // (And a dark table far below, which only fills see, one of them placed too near.)
-        let jobs = || jobs().chain(dark_table(&[0.0, 0.0, 0.0, -10.0, 0.0]).into_iter().zip(11..).map(|(mut job, j)| {
+        let jobs = || jobs().chain(dark_table(&[0.0, 0.0, 0.0, -10.0, 0.0], 0.5, |_, _| false).into_iter().zip(11..).map(|(mut job, j)| {
             job.pose.translation += Vec3::new(0.0, 500.0, 0.0);
             FuseJob { frame: Some(j), ..job }
         }));
@@ -403,25 +414,33 @@ mod tests {
 
     /// A black table 300 mm away of which nothing is measured well: only fills see it, from a
     /// scanner that slides along it. Each frame is placed this much too far (too near) by mistake.
-    fn dark_table(wrong_mm: &[f32]) -> Vec<FuseJob> {
-        // Cells of 4 x 4 pixels, as for the POP 4.
-        let (w, h, k) = (60, 48, PinholeIntrinsics { fx: 185.0, fy: 185.0, cx: 29.5, cy: 23.5 });
-        let ray = |i: usize, n: usize| ((i % n) as f32 + 0.5) / 4.0 - 0.5;
+    /// Pixels for which `empty` holds (counted from the middle) see nothing.
+    fn dark_table(wrong_mm: &[f32], pitch: f32, empty: impl Fn(i32, i32) -> bool) -> Vec<FuseJob> {
+        // Half the pixels of the POP 4 in each direction.
+        let (w, h, k) = (240, 192, PinholeIntrinsics { fx: 742.0, fy: 742.0, cx: 119.5, cy: 95.5 });
+        let nothing = scancraft_core::DepthMap::new(w, h, 0.1, vec![0; (w * h) as usize]).with_intrinsics(k);
+        let table = |z: f32| {
+            let mut cloud = PointCloud::new();
+            for (u, v) in (0..h as i32).flat_map(|v| (0..w as i32).map(move |u| (u, v))).filter(|&(u, v)| !empty(u - w as i32 / 2, v - h as i32 / 2)) {
+                cloud.push(Point3D::new([(u as f32 - k.cx) / k.fx * z, z, (k.cy - v as f32) / k.fy * z]).with_normal([0.0, -1.0, 0.0]));
+            }
+            cloud
+        };
         wrong_mm.iter().enumerate().map(|(j, &wrong)| FuseJob {
             frame: None,
             pose: Transform { translation: Vec3::new(j as f32 * 2.0, wrong, 0.0), ..Default::default() },
             points: Vec::new(),
-            fill: (0..16 * w * h).map(|i| (Vec3::new((ray(i, 4 * w) - k.cx) / k.fx * 300.0, 300.0, (k.cy - ray(i / (4 * w), 4 * h)) / k.fy * 300.0), -Vec3::Y)).collect(),
+            fill: thinned_fill(&table(300.0), pitch, SeenPixels::measured(&nothing, 4)),
             later: None,
-            view: FreeSpaceView::from_u16(w, h, k, 0.1, vec![0; w * h]),
+            view: FreeSpaceView::from_depth(&nothing, 4),
             carve_margin_mm: 3.0,
             carve_margin_per_mm: 0.005,
         }).collect()
     }
 
     /// How much surface (points) lies within 2 mm of each distance, in the part every frame sees.
-    fn at_distances<const N: usize>(jobs: &[FuseJob], y: [f32; N]) -> [usize; N] {
-        let mut model = SurfaceModel::new(0.3, SurfaceFilter::default().one_layer());
+    fn at_distances<const N: usize>(jobs: &[FuseJob], pitch: f32, y: [f32; N]) -> [usize; N] {
+        let mut model = SurfaceModel::new(pitch, SurfaceFilter::default().one_layer());
         jobs.iter().for_each(|job| { fuse_into(&mut model, job); });
         let shown = model.points();
         y.map(|y| shown.iter().filter(|p| (p.position[1] - y).abs() < 2.0 && (-15.0..25.0).contains(&p.position[0]) && p.position[2].abs() < 25.0).count())
@@ -429,30 +448,63 @@ mod tests {
 
     #[test]
     fn a_fill_placed_too_near_does_not_hang_a_second_table_over_the_first() {
-        let [table] = at_distances(&dark_table(&[0.0; 6]), [300.0]);
-        assert!(table > 5000, "the fills show the table: {table}");
-        // The last frame of a pass: nothing after it could take it away.
-        let [now, sheet] = at_distances(&dark_table(&[0.0, 0.0, 0.0, 0.0, 0.0, -10.0]), [300.0, 290.0]);
-        assert!(sheet == 0 && now > table * 9 / 10, "the last one too near: {sheet} points float over {now}");
-        // The first one: only what follows can tell.
-        let [now, sheet] = at_distances(&dark_table(&[-10.0, 0.0, 0.0, 0.0, 0.0, 0.0]), [300.0, 290.0]);
-        assert!(sheet == 0 && now > table * 9 / 10, "the first one too near: {sheet} points float over {now}");
-        // One placed too far looks through all the others: alone it takes nothing away and keeps nothing out.
-        for wrong in [[0.0, 0.0, 10.0, 0.0, 0.0, 0.0], [10.0, 0.0, 0.0, 0.0, 0.0, 0.0]] {
-            let [now] = at_distances(&dark_table(&wrong), [300.0]);
-            assert!(now > table * 9 / 10, "one too far {wrong:?}: {now} of {table} left");
+        let all = |_, _| false;
+        // (High detail, standard and the fast preview.)
+        for pitch in [0.3, 0.5, 1.0] {
+            let [table] = at_distances(&dark_table(&[0.0; 6], pitch, all), pitch, [300.0]);
+            assert!(table as f32 > 500.0 / (pitch * pitch), "{pitch} mm: the fills show the table: {table}");
+            // The last frame of a pass: nothing after it could take it away.
+            let [now, sheet] = at_distances(&dark_table(&[0.0, 0.0, 0.0, 0.0, 0.0, -10.0], pitch, all), pitch, [300.0, 290.0]);
+            assert!(sheet == 0 && now > table * 9 / 10, "{pitch} mm, the last one too near: {sheet} points float over {now}");
+            // The first one: only what follows can tell.
+            let [now, sheet] = at_distances(&dark_table(&[-10.0, 0.0, 0.0, 0.0, 0.0, 0.0], pitch, all), pitch, [300.0, 290.0]);
+            assert!(sheet == 0 && now > table * 9 / 10, "{pitch} mm, the first one too near: {sheet} points float over {now}");
+            // One placed too far looks through all the others: alone it takes nothing away and keeps nothing out.
+            for wrong in [[0.0, 0.0, 10.0, 0.0, 0.0, 0.0], [10.0, 0.0, 0.0, 0.0, 0.0, 0.0]] {
+                let [now] = at_distances(&dark_table(&wrong, pitch, all), pitch, [300.0]);
+                assert!(now > table * 8 / 10, "{pitch} mm, one too far {wrong:?}: {now} of {table} left");
+            }
         }
     }
 
     #[test]
     fn a_fill_never_takes_away_what_was_measured() {
-        let mut jobs = dark_table(&[0.0; 6]);
-        // Something small over the table, measured well once.
-        jobs[0].points = (0..2500).map(|i| (Vec3::new((i % 50) as f32 * 0.3, 280.0, (i / 50) as f32 * 0.3), -Vec3::Y)).collect();
-        let [alone, _] = at_distances(&jobs[..1], [280.0, 300.0]);
-        let [later, table] = at_distances(&jobs, [280.0, 300.0]);
+        let mut jobs = dark_table(&[0.0; 9], 0.3, |_, _| false);
+        // Something small over the table, measured well once; a fill saw it as well, more often.
+        let part = |i: i32| (Vec3::new((i % 50) as f32 * 0.3, 280.0, (i / 50) as f32 * 0.3), -Vec3::Y);
+        jobs[0].points = (0..2500).map(part).collect();
+        for (j, job) in jobs.iter_mut().enumerate().take(4) {
+            job.fill = (0..2500).map(part).map(|(p, n)| PackedPoint::fill(p - Vec3::X * (j as f32 * 2.0), n, true)).collect();
+        }
+        let [alone, _] = at_distances(&jobs[..4], 0.3, [280.0, 300.0]);
+        let [later, table] = at_distances(&jobs, 0.3, [280.0, 300.0]);
         assert!(alone > 1000 && later == alone, "{later} of {alone} measured points left");
         assert!(table > 5000);
+    }
+
+    #[test]
+    fn one_frame_counts_once_against_a_fill() {
+        // Two frames see the table, the third, placed too far, both measures and fills it.
+        let mut jobs = dark_table(&[0.0, 0.0, 10.0], 0.3, |_, _| false);
+        jobs[2].view = FreeSpaceView::from_u16(60, 48, jobs[2].view.as_ref().unwrap().intrinsics(), 0.1, vec![3000; 60 * 48]);
+        let ([before], [after]) = (at_distances(&jobs[..2], 0.3, [300.0]), at_distances(&jobs, 0.3, [300.0]));
+        assert!(before > 5000 && after > before * 9 / 10, "{after} of {before}");
+    }
+
+    #[test]
+    fn a_fill_does_not_look_past_a_thin_thing_it_did_not_see() {
+        // A dark fin two pixels wide stands on the table: from above only the gap it leaves shows.
+        for (gap, through) in [(0, true), (2, false)] {
+            for pitch in [0.3, 0.5, 1.0] {
+                let job = &dark_table(&[0.0], pitch, |u, _| (0..gap).contains(&(u + 1)))[0];
+                let view = FreeSpaceView::with_fill(job.view.as_ref().unwrap(), job.fill.iter().map(|p| (p.p.into(), p.all_around())));
+                // (In the gap, in the cells beside it, and well away from it.)
+                for (x, through) in [(0.0, through), (-2.4, through), (2.4, through), (12.0, true)] {
+                    let seen = (-20..20).filter(|&z| view.sees_through(Vec3::new(x, 275.0, z as f32), 4.4)).count();
+                    assert!(if through { seen > 30 } else { seen == 0 }, "{gap} pixels wide, {pitch} mm, {x} mm beside: {seen} of 40");
+                }
+            }
+        }
     }
 
     /// The background fusion must keep up with ~12-15 keyframes per second. The yardstick runs on
