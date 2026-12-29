@@ -1385,13 +1385,14 @@ fn a_locating_pass_is_not_placed_by_shape_alone() {
 
 // Two identical copies of the print, half a turn apart. The minimum overlays
 // the two dark dot patterns on the same rotationally symmetric surface.
-fn archived_vase(pause: bool, repeat: bool) {
+fn archived_vase(pause: bool, repeat: bool, more: bool) {
     let config = color_config(TurntableMode::TurntableContinuous);
     let mut motion = sc2_motion(1.5);
     motion.vase_offset_mm = [0.0, 0.0];
     motion.texture_cell_mm = 7.0;
     motion.texture_contrast = 1.0;
-    let options = only("anchor,edge,joint,shape-fallback,shape-until-led,return-confirm,find-again");
+    let mut options = only("anchor,edge,joint,shape-fallback,shape-until-led,return-confirm,find-again");
+    options.colour_geometry.more_print = more;
     let mut pipeline = pipeline_with(&config, VASE_NEAR_MM, VASE_FAR_MM, &options).unwrap();
     pipeline.force_turntable_no_support(None);
     let mut tracker = Tracker::with_config(TrackerConfig { fusion_voxel_mm: 0.8, ..TrackerConfig::default() });
@@ -1438,10 +1439,63 @@ fn archived_vase(pause: bool, repeat: bool) {
 }
 
 #[test]
-fn find_again_after_darkness() { archived_vase(false, false); }
+fn find_again_after_darkness() { archived_vase(false, false, false); }
 
 #[test]
-fn find_again_after_pause() { archived_vase(true, false); }
+fn find_again_after_pause() { archived_vase(true, false, false); }
 
 #[test]
-fn find_again_does_not_choose_the_opposite_copy_of_repeated_print() { archived_vase(false, true); }
+fn find_again_does_not_choose_the_opposite_copy_of_repeated_print() { archived_vase(false, true, false); }
+
+#[test]
+fn more_print_does_not_choose_the_opposite_copy() {
+    archived_vase(false, true, true);
+}
+
+#[test]
+fn more_print_leaves_handheld_features_unchanged() {
+    let config = color_config(TurntableMode::HandheldFreeform);
+    let frame = MockDevice::scan_frame(&config, &sc2_motion(0.75), 1);
+    let features = |spec| {
+        let mut pipeline = pipeline_with(&config, VASE_NEAR_MM, VASE_FAR_MM, &only(spec)).unwrap();
+        pipeline.process(&frame, &mut Tracker::default()).unwrap();
+        let detector = pipeline.pose.as_ref().unwrap().colour_tracker_config().unwrap().features;
+        scancraft_color::FrameFeatures::of(frame.color.as_ref().unwrap(), &detector).features
+    };
+    let normal = features("anchor,edge,joint");
+    assert!(!normal.is_empty());
+    assert_eq!(features("anchor,edge,joint,more-print"), normal);
+}
+
+#[test]
+fn more_print_increases_vase_support_without_losing_accuracy() {
+    let config = color_config(TurntableMode::TurntableContinuous);
+    let mut motion = sc2_motion(0.75);
+    motion.texture_cell_mm = 7.0;
+    motion.texture_contrast = 1.0;
+    let measure = |spec| {
+        let mut pipeline = pipeline_with(&config, VASE_NEAR_MM, VASE_FAR_MM, &only(spec)).unwrap();
+        pipeline.force_turntable_no_support(None);
+        let mut tracker = Tracker::with_config(TrackerConfig { fusion_voxel_mm: 0.8, ..TrackerConfig::default() });
+        let mut origin = None;
+        let mut support = Vec::new();
+        let mut sum = 0.0;
+        for i in 1..=48 {
+            let frame = MockDevice::scan_frame(&config, &motion, i);
+            let status = pipeline.process(&frame, &mut tracker).unwrap();
+            assert_ne!(status.state, TrackingState::Lost);
+            let truth = MockDevice::scan_truth(&config, &motion, i).rotation;
+            let est = status.current_pose.rotation;
+            let angle = (*origin.get_or_insert_with(|| truth * est.inverse()) * est).angle_between(truth).to_degrees();
+            sum += angle * angle;
+            support.push(tracker.last_fit().joint.as_ref().map_or(0, |j| j.colour_support));
+        }
+        support.sort_unstable();
+        (support[support.len() / 2], (sum / support.len() as f32).sqrt())
+    };
+    let baseline = measure("anchor,edge,joint,shape-fallback,shape-until-led,return-confirm");
+    let more = measure("anchor,edge,joint,shape-fallback,shape-until-led,return-confirm,more-print");
+    println!("median support and RMS degrees: {baseline:?} -> {more:?}");
+    assert!(more.0 > baseline.0);
+    assert!(more.1 <= baseline.1);
+}
