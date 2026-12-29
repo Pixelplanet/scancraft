@@ -412,3 +412,358 @@ pub(super) fn lit_pixels(rig: &CameraRig, scene: &SceneState) -> Vec<bool> {
     }
     out
 }
+
+#[cfg(test)]
+mod tests {
+    //! Tests of the simulated Hybrid HD pictures (`docs/reports/2026-12-29-simulator-hybrid.md`).
+    //! The public-API tests fail on the code before the projector existed (no stripe pairs, no
+    //! right dot image, no light noise, background at 16); the internal ones exercise the
+    //! projector directly and cannot compile there.
+    use super::*;
+    use crate::modes::{LightSource, TrackingMode};
+    use crate::types::TurntableMode;
+    use scancraft_hybrid::phase::PhaseMap;
+
+    fn hybrid_config(turntable: bool) -> ScanConfig {
+        ScanConfig {
+            light: LightSource::HybridHd,
+            tracking: TrackingMode::Feature,
+            turntable_mode: if turntable { TurntableMode::TurntableContinuous } else { TurntableMode::HandheldFreeform },
+            ..Default::default()
+        }
+    }
+
+    /// Mean of the bytes, as f32.
+    fn mean(data: &[u8]) -> f32 {
+        data.iter().map(|&v| v as f32).sum::<f32>() / data.len() as f32
+    }
+
+    /// Indices of the pixels at or above `level`.
+    fn bright(img: &RgbImage, level: u8) -> Vec<usize> {
+        img.data.iter().enumerate().filter(|(_, &v)| v >= level).map(|(i, _)| i).collect()
+    }
+
+    #[test]
+    fn hybrid_frames_carry_a_dot_pair_and_four_stripe_pairs() {
+        for turntable in [false, true] {
+            let config = hybrid_config(turntable);
+            let f = MockDevice::scan_frame(&config, &MockMotion::default(), 1);
+            let ir = f.ir.as_ref().expect("Hybrid HD sends an IR pair");
+            assert!(ir.right.is_some(), "turntable {turntable}: the dot pair has both cameras");
+            assert!(ir.rectified && ir.rig.is_some());
+            let fr = f.fringes.as_ref().expect("Hybrid HD sends stripe pairs");
+            assert_eq!(fr.left.len(), 4, "turntable {turntable}: four stripe steps, left");
+            assert_eq!(fr.right.len(), 4, "turntable {turntable}: four stripe steps, right");
+            for img in fr.left.iter().chain(fr.right.iter()) {
+                assert_eq!((img.width, img.height, img.channels), (640, 512, 1));
+            }
+            assert!(f.depth.is_some(), "the simulator keeps its own depth map as truth");
+        }
+        // Other modes send no stripes.
+        let plain = ScanConfig { light: LightSource::FullFieldHd, ..Default::default() };
+        assert!(MockDevice::scan_frame(&plain, &MockMotion::default(), 1).fringes.is_none());
+    }
+
+    #[test]
+    fn marker_stickers_stay_bright_in_the_dot_and_stripe_pictures() {
+        let config = hybrid_config(true);
+        let motion = MockMotion { table_markers: MOCK_TABLE_MARKERS.len(), ..MockMotion::default() };
+        let f = MockDevice::scan_frame(&config, &motion, 1);
+        let ir = f.ir.as_ref().unwrap();
+        let fr = f.fringes.as_ref().expect("Hybrid HD sends stripes");
+        let dots_bright = bright(&ir.left, 240);
+        assert!(dots_bright.len() > 100, "{} bright pixels in the dot picture", dots_bright.len());
+        // A stripe picture never reaches 240 on an ordinary surface (base + swing stays well
+        // below), so its bright pixels are the retro-reflective stickers, and they must be
+        // bright in the dot picture too, in all four steps alike.
+        let first = bright(&fr.left[0], 240);
+        assert!(first.len() > 100, "{} sticker pixels in the stripe pictures", first.len());
+        for k in 1..4 {
+            assert_eq!(bright(&fr.left[k], 240), first, "stripe step {k} must show the same stickers");
+        }
+        assert!(first.iter().all(|i| dots_bright.contains(i)), "every sticker is bright in the dot picture too");
+        assert!(bright(&fr.right[0], 240).len() > 50, "the right camera sees the stickers too");
+    }
+
+    #[test]
+    fn the_background_sits_at_the_black_level_and_the_noise_is_fixed_per_frame() {
+        let config = hybrid_config(false);
+        // A static scene: no orbit, no turn.
+        let motion = MockMotion { orbit_step_rad: 0.0, turntable_step_rad: 0.0, ..MockMotion::default() };
+        let (f1, f1_again, f2) = (
+            MockDevice::scan_frame(&config, &motion, 1),
+            MockDevice::scan_frame(&config, &motion, 1),
+            MockDevice::scan_frame(&config, &motion, 2),
+        );
+        // Background (no surface): the black level, about 17 grey (the old plain shading sat at 16).
+        let depth = f1.depth.as_ref().unwrap();
+        let bg: Vec<u8> = (0..depth.data.len()).filter(|&i| depth.data[i] == 0).map(|i| f1.ir.as_ref().unwrap().left.data[i]).collect();
+        assert!(bg.len() > 1000, "{} background pixels", bg.len());
+        let level = mean(&bg);
+        println!("background mean {level:.3} grey over {} px", bg.len());
+        assert!((16.5..=17.5).contains(&level), "background at {level} grey, not the black level");
+        // Same frame number: identical bytes (the noise is fixed per frame number and image).
+        assert_eq!(f1.ir.as_ref().unwrap().left.data, f1_again.ir.as_ref().unwrap().left.data);
+        assert_eq!(
+            f1.fringes.as_ref().unwrap().left[0].data,
+            f1_again.fringes.as_ref().unwrap().left[0].data
+        );
+        // The next frame of a static scene: the light noise moves, the geometry does not.
+        assert_ne!(
+            f1.ir.as_ref().unwrap().left.data,
+            f2.ir.as_ref().unwrap().left.data,
+            "the light noise must differ between frame numbers"
+        );
+        assert_eq!(f1.depth.as_ref().unwrap().data, f2.depth.as_ref().unwrap().data, "the depth stays put");
+    }
+
+    #[test]
+    fn a_recording_keeps_the_stripes_and_older_recordings_still_open() {
+        let config = hybrid_config(true);
+        let motion = MockMotion::default();
+        let cal = serde_json::to_vec(&MockDevice::calibration()).unwrap();
+        // New recordings: the stripe pairs survive the round trip byte for byte.
+        let mut main = Vec::new();
+        let mut live = Vec::new();
+        for i in 1..=2u64 {
+            let f = MockDevice::scan_frame(&config, &motion, i);
+            main.extend(encode_main_record(&f));
+            live.push(f);
+        }
+        let times = recorded_frame_times(&main).expect("frame times of a Hybrid HD recording");
+        assert_eq!(times, live.iter().map(|f| f.timestamp_ms).collect::<Vec<_>>());
+        let mut decoded = Vec::new();
+        decode_recording(&cal, &main, None, |f| {
+            decoded.push(f);
+            true
+        })
+        .unwrap();
+        assert_eq!(decoded.len(), 2);
+        for (live, got) in live.iter().zip(decoded.iter()) {
+            let (want, got_fr) = (live.fringes.as_ref().expect("live stripes"), got.fringes.as_ref().expect("the recording keeps the stripes"));
+            assert_eq!(got_fr.left.len(), 4);
+            for k in 0..4 {
+                assert_eq!(got_fr.left[k].data, want.left[k].data, "frame {} stripe {k} left", live.frame_index);
+                assert_eq!(got_fr.right[k].data, want.right[k].data, "frame {} stripe {k} right", live.frame_index);
+            }
+            assert_eq!(got.ir.as_ref().unwrap().left.data, live.ir.as_ref().unwrap().left.data);
+            assert_eq!(got.depth.as_ref().unwrap().data, live.depth.as_ref().unwrap().data);
+        }
+        // An older recording (version 1, as the code before the stripes wrote a Hybrid HD pass:
+        // no stripe pairs, no right dot image) still opens.
+        let mut old_style = live[0].clone();
+        old_style.fringes = None;
+        old_style.ir.as_mut().unwrap().right = None;
+        let old_main = encode_main_record(&old_style);
+        let mut opened = Vec::new();
+        decode_recording(&cal, &old_main, None, |f| {
+            opened.push(f);
+            true
+        })
+        .unwrap();
+        assert_eq!(opened.len(), 1);
+        assert!(opened[0].fringes.is_none());
+        assert!(opened[0].ir.as_ref().unwrap().right.is_none());
+        assert_eq!(opened[0].depth.as_ref().unwrap().data, old_style.depth.as_ref().unwrap().data);
+        assert_eq!(opened[0].ir.as_ref().unwrap().left.data, old_style.ir.as_ref().unwrap().left.data);
+    }
+
+    /// Per-pixel expectations of the left camera's pictures, traced exactly as `render_camera`
+    /// traces them: the hit, whether it is a sticker, and the projector's view of the point.
+    struct Expect {
+        hit: Option<RayHit>,
+        sticker: i8,
+        lit: Option<(f32, f32, f32)>,
+    }
+
+    fn expectations(rig: &CameraRig, scene: &SceneState) -> (Projector, Vec<Expect>) {
+        let proj = Projector::new(rig, scene);
+        let origin = rig.sensor_pose.translation;
+        let mut out = Vec::with_capacity((rig.width * rig.height) as usize);
+        for y in 0..rig.height {
+            for x in 0..rig.width {
+                let dir = rig.ray_dir_f(x as f32, y as f32, 0.0);
+                let hit = trace_scene_at(origin, dir, scene);
+                let (sticker, lit) = match &hit {
+                    Some(h) => {
+                        let s = sticker_at(h, scene);
+                        let lit = if s == 0 { proj.lights(origin + dir * h.t, h.normal) } else { None };
+                        (s, lit)
+                    }
+                    None => (0, None),
+                };
+                out.push(Expect { hit, sticker, lit });
+            }
+        }
+        (proj, out)
+    }
+
+    #[test]
+    fn the_stripe_phase_is_the_projector_column_phase() {
+        // The order and sign `PhaseMap::from_images` expects: I_k = A + B cos(phi + k pi/2), so
+        // the phase it reads must be the stripe phase at the point's projector column,
+        // theta = 2 pi u / PERIOD + PHASE0, and its modulation the brightness model's swing.
+        let config = hybrid_config(true);
+        let motion = MockMotion::default();
+        let (rig, scene, _) = MockDevice::scan_view(&config, &motion, 1);
+        let (_, _, _, fringes) = render(&rig, &scene, 1, None);
+        let map = PhaseMap::from_images(&fringes.left).expect("a phase map of the four steps");
+        let (_, expect) = expectations(&rig, &scene);
+        let (w, h) = (rig.width as usize, rig.height as usize);
+        let (mut judged, mut phase_ok, mut mod_ok) = (0usize, 0usize, 0usize);
+        let (mut worst_phase, mut worst_mod) = (0.0f32, 0.0f32);
+        for y in 0..h {
+            for x in 0..w {
+                let i = y * w + x;
+                let e = &expect[i];
+                if e.sticker != 0 {
+                    continue;
+                }
+                let (Some(hit), Some((u, _, cos))) = (&e.hit, e.lit) else { continue };
+                let a = albedo_of(hit, &scene);
+                let want_mod = (STRIPE_MAX * albedo_factor()[a as u8 as usize] * cos).min(STRIPE_MAX);
+                if want_mod < 6.0 {
+                    continue; // too little swing to read a phase from rounded bytes
+                }
+                judged += 1;
+                let want_phase = TAU * u / STRIPE_PERIOD_PX + STRIPE_PHASE0;
+                let dphase = scancraft_hybrid::phase::wrap(map.phase[i] - want_phase).abs();
+                let dmod = (map.modulation[i] - want_mod).abs();
+                worst_phase = worst_phase.max(dphase);
+                worst_mod = worst_mod.max(dmod);
+                if dphase < 0.2 {
+                    phase_ok += 1;
+                }
+                if dmod <= 1.5f32.max(0.25 * want_mod) {
+                    mod_ok += 1;
+                }
+            }
+        }
+        println!("phase: {phase_ok} of {judged} within 0.2 rad (worst {worst_phase:.3}); modulation: {mod_ok} of {judged} within tolerance (worst {worst_mod:.2} grey)");
+        assert!(judged > 20_000, "only {judged} judged pixels");
+        assert!(phase_ok * 100 >= judged * 97, "only {} % of phases match the projector column", 100 * phase_ok / judged);
+        assert!(mod_ok * 100 >= judged * 95, "only {} % of modulations match the brightness model", 100 * mod_ok / judged);
+    }
+
+    #[test]
+    fn no_pattern_where_the_projector_does_not_reach_and_less_on_dark_and_slanted_surface() {
+        let config = hybrid_config(true);
+        let motion = MockMotion::default();
+        let (rig, scene, _) = MockDevice::scan_view(&config, &motion, 1);
+        let (_, _, _, fringes) = render(&rig, &scene, 1, None);
+        let map = PhaseMap::from_images(&fringes.left).expect("a phase map of the four steps");
+        let (_, expect) = expectations(&rig, &scene);
+        let (w, h) = (rig.width as usize, rig.height as usize);
+        let (mut unlit, mut unlit_sum, mut unlit_max) = (0usize, 0.0f32, 0.0f32);
+        let (mut lit, mut lit_mods) = (0usize, Vec::new());
+        let (mut low_cos, mut high_cos) = (Vec::new(), Vec::new());
+        let (mut bright_mods, mut dark_mods) = (Vec::new(), Vec::new());
+        for y in 0..h {
+            for x in 0..w {
+                let i = y * w + x;
+                let e = &expect[i];
+                if e.sticker != 0 {
+                    continue;
+                }
+                let Some(hit) = &e.hit else { continue };
+                match e.lit {
+                    None => {
+                        // Visible to the camera but the projector does not reach it: no pattern.
+                        unlit += 1;
+                        unlit_sum += map.modulation[i];
+                        unlit_max = unlit_max.max(map.modulation[i]);
+                    }
+                    Some((_, _, cos)) => {
+                        lit += 1;
+                        lit_mods.push(map.modulation[i]);
+                        if cos < 0.3 {
+                            low_cos.push(map.modulation[i]);
+                        } else if cos > 0.7 {
+                            high_cos.push(map.modulation[i]);
+                        }
+                        let a = albedo_of(hit, &scene);
+                        if a >= 190.0 {
+                            bright_mods.push(map.modulation[i]);
+                        } else if a <= 125.0 {
+                            dark_mods.push(map.modulation[i]);
+                        }
+                    }
+                }
+            }
+        }
+        let median = |v: &mut Vec<f32>| {
+            v.sort_by(f32::total_cmp);
+            v[v.len() / 2]
+        };
+        println!(
+            "unlit visible: {unlit} px, mean modulation {:.3}, max {unlit_max:.2}; lit: {lit} px, median modulation {:.2}",
+            unlit_sum / unlit.max(1) as f32,
+            median(&mut lit_mods)
+        );
+        println!(
+            "low cos (<0.3): n {} median {:.2}; high cos (>0.7): n {} median {:.2}; bright albedo: n {} median {:.2}; dark albedo: n {} median {:.2}",
+            low_cos.len(),
+            median(&mut low_cos),
+            high_cos.len(),
+            median(&mut high_cos),
+            bright_mods.len(),
+            median(&mut bright_mods),
+            dark_mods.len(),
+            median(&mut dark_mods)
+        );
+        assert!(unlit > 1000, "only {unlit} visible but unlit pixels");
+        assert!((unlit_sum / unlit as f32) < 1.5, "unlit pixels carry a pattern (mean modulation {})", unlit_sum / unlit as f32);
+        assert!(lit > 20_000, "only {lit} lit pixels");
+        assert!(median(&mut lit_mods) >= 4.0, "lit pixels below the real modulation gate");
+        assert!(low_cos.len() > 500 && high_cos.len() > 500, "cos groups too small: {} / {}", low_cos.len(), high_cos.len());
+        assert!(median(&mut low_cos) < 0.6 * median(&mut high_cos), "slanted surface must get less swing");
+        assert!(bright_mods.len() > 500 && dark_mods.len() > 500, "albedo groups too small: {} / {}", bright_mods.len(), dark_mods.len());
+        assert!(median(&mut bright_mods) > 1.25 * median(&mut dark_mods), "bright surface must get more swing than dark");
+    }
+
+    #[test]
+    fn the_dots_are_a_fixed_pattern_of_small_spots() {
+        // Dot widths at half maximum, over the whole table of one image size.
+        let table = DotTable::new(640, 512);
+        let (tw, th) = (table.width as usize, table.height as usize);
+        let mut widths = Vec::new();
+        let mut seen = vec![false; tw * th];
+        for y in 1..th - 1 {
+            for x in 1..tw - 1 {
+                let i = y * tw + x;
+                if seen[i] || table.data[i] < 0.5 {
+                    continue;
+                }
+                // Flood the spot above half maximum.
+                let mut stack = vec![i];
+                let mut n = 0usize;
+                seen[i] = true;
+                while let Some(j) = stack.pop() {
+                    n += 1;
+                    let (jx, jy) = (j % tw, j / tw);
+                    for (dx, dy) in [(1usize, 0usize), (0, 1), (usize::MAX, 0), (0, usize::MAX)] {
+                        let (nx, ny) = (jx.wrapping_add(dx), jy.wrapping_add(dy));
+                        if nx < tw && ny < th {
+                            let k = ny * tw + nx;
+                            if !seen[k] && table.data[k] >= 0.5 {
+                                seen[k] = true;
+                                stack.push(k);
+                            }
+                        }
+                    }
+                }
+                // Equivalent diameter in projector pixels (the table holds SS samples per pixel).
+                widths.push(2.0 * (n as f32 / std::f32::consts::PI).sqrt() / SS as f32);
+            }
+        }
+        widths.sort_by(f32::total_cmp);
+        let median = widths[widths.len() / 2];
+        println!("dots: {} spots, median half-max diameter {median:.2} px, p5 {:.2}, p95 {:.2}", widths.len(), widths[widths.len() / 20], widths[widths.len() * 19 / 20]);
+        assert!(widths.len() > 5000, "only {} dots", widths.len());
+        assert!((1.5..=4.0).contains(&median), "median dot width {median} px, not about 2-4 px");
+        assert!(widths[widths.len() * 19 / 20] <= 5.0, "p95 dot width {:.2} px, too wide", widths[widths.len() * 19 / 20]);
+        // The pattern is fixed: a second table of the same size is byte-identical.
+        let again = DotTable::new(640, 512);
+        assert_eq!(table.data, again.data);
+    }
+}

@@ -2919,6 +2919,147 @@ mod scene_hash_tests {
 }
 
 #[cfg(test)]
+mod mode_hash_tests {
+    //! Fingerprints of every mode's rendered bytes, pinned on 2026-12-29 on the code before the
+    //! Hybrid HD projector existed (base 1e6d8602; goal c of
+    //! `docs/reports/2026-12-29-simulator-hybrid.md`): that change must leave every other mode
+    //! bit for bit as it was, and Hybrid HD's own depth map and colour pictures untouched (only
+    //! its IR pictures gain the projected patterns). FNV-1a 64 over the depth, left/right IR,
+    //! colour and dots bytes of frames 1-3 under the default motion. Measured on Linux: Windows'
+    //! `sin` / `cos` round some samples differently, so the values hold there only.
+    use super::*;
+    use crate::modes::{LightSource, TrackingMode};
+    use crate::types::TurntableMode;
+
+    fn fnv1a(bytes: &[u8]) -> u64 {
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        for &b in bytes {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        h
+    }
+
+    fn u16_bytes(data: &[u16]) -> &[u8] {
+        unsafe { std::slice::from_raw_parts(data.as_ptr() as *const u8, data.len() * 2) }
+    }
+
+    /// (depth, IR left, IR right, colour, dots) of frames 1, 2, 3 for the modes that must not change.
+    const OTHER_MODES: &[(&str, [[u64; 5]; 3])] = &[
+        ("ff-feature-hand", [
+            [0xa66e4ac14c77fc87, 0x42bc62f1449cb530, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000],
+            [0xe7dfaa5210d1a0f5, 0x751ab7b8e87c3c2b, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000],
+            [0xe227a434e6922062, 0xa8c83f316104020a, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000],
+        ]),
+        ("ff-feature-hand-color", [
+            [0xa66e4ac14c77fc87, 0x42bc62f1449cb530, 0x0000000000000000, 0x597697bf8e38fa5d, 0x0000000000000000],
+            [0xe7dfaa5210d1a0f5, 0x751ab7b8e87c3c2b, 0x0000000000000000, 0x6bfa94614f4fd81e, 0x0000000000000000],
+            [0xe227a434e6922062, 0xa8c83f316104020a, 0x0000000000000000, 0x16c4d2a85adf8b2e, 0x0000000000000000],
+        ]),
+        ("ff-feature-tt", [
+            [0x38afe322e7e55539, 0x24384fc24559275c, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000],
+            [0x28c869bed610cdef, 0x94048e54eef09c08, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000],
+            [0x5e3f5099c9ee0533, 0x3f6ab1ab3334b979, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000],
+        ]),
+        ("ff-marker-tt", [
+            [0x38afe322e7e55539, 0x24384fc24559275c, 0xe9d1581dc60a1d5d, 0x0000000000000000, 0x0000000000000000],
+            [0x28c869bed610cdef, 0x94048e54eef09c08, 0x9544040fb350d747, 0x0000000000000000, 0x0000000000000000],
+            [0x5e3f5099c9ee0533, 0x3f6ab1ab3334b979, 0x70f887c4c832f69f, 0x0000000000000000, 0x0000000000000000],
+        ]),
+        ("ff-color-tt", [
+            [0x38afe322e7e55539, 0x24384fc24559275c, 0x0000000000000000, 0x46a767b4316be5b7, 0x0000000000000000],
+            [0x28c869bed610cdef, 0x94048e54eef09c08, 0x0000000000000000, 0xd85c3c961f1e8d3e, 0x0000000000000000],
+            [0x5e3f5099c9ee0533, 0x3f6ab1ab3334b979, 0x0000000000000000, 0x67c6005f1888dd0b, 0x0000000000000000],
+        ]),
+        ("vcsel-feature-hand", [
+            [0xa66e4ac14c77fc87, 0x42bc62f1449cb530, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000],
+            [0xe7dfaa5210d1a0f5, 0x751ab7b8e87c3c2b, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000],
+            [0xe227a434e6922062, 0xa8c83f316104020a, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000],
+        ]),
+        ("cross-color-hand", [
+            [0xa66e4ac14c77fc87, 0x42bc62f1449cb530, 0x4b49640fb2401cb4, 0x597697bf8e38fa5d, 0x42bc62f1449cb530],
+            [0xe7dfaa5210d1a0f5, 0x751ab7b8e87c3c2b, 0xe7e96286fa7c0f72, 0x6bfa94614f4fd81e, 0x751ab7b8e87c3c2b],
+            [0xe227a434e6922062, 0xa8c83f316104020a, 0x205111a4ead1e7b5, 0x16c4d2a85adf8b2e, 0xa8c83f316104020a],
+        ]),
+        ("cross-feature-hand", [
+            [0xa66e4ac14c77fc87, 0x42bc62f1449cb530, 0x4b49640fb2401cb4, 0x0000000000000000, 0x42bc62f1449cb530],
+            [0xe7dfaa5210d1a0f5, 0x751ab7b8e87c3c2b, 0xe7e96286fa7c0f72, 0x0000000000000000, 0x751ab7b8e87c3c2b],
+            [0xe227a434e6922062, 0xa8c83f316104020a, 0x205111a4ead1e7b5, 0x0000000000000000, 0xa8c83f316104020a],
+        ]),
+        ("cross-marker-tt", [
+            [0x38afe322e7e55539, 0x24384fc24559275c, 0xe9d1581dc60a1d5d, 0x0000000000000000, 0x0000000000000000],
+            [0x28c869bed610cdef, 0x94048e54eef09c08, 0x9544040fb350d747, 0x0000000000000000, 0x0000000000000000],
+            [0x5e3f5099c9ee0533, 0x3f6ab1ab3334b979, 0x70f887c4c832f69f, 0x0000000000000000, 0x0000000000000000],
+        ]),
+        ("single-marker-hand", [
+            [0xa66e4ac14c77fc87, 0x42bc62f1449cb530, 0x4b49640fb2401cb4, 0x0000000000000000, 0x0000000000000000],
+            [0xe7dfaa5210d1a0f5, 0x751ab7b8e87c3c2b, 0xe7e96286fa7c0f72, 0x0000000000000000, 0x0000000000000000],
+            [0xe227a434e6922062, 0xa8c83f316104020a, 0x205111a4ead1e7b5, 0x0000000000000000, 0x0000000000000000],
+        ]),
+    ];
+
+    /// (depth, colour) of frames 1, 2, 3 for Hybrid HD: the projector must not disturb them.
+    const HYBRID_UNCHANGED: &[(&str, [[u64; 2]; 3])] = &[
+        ("hybrid-feature-hand", [
+            [0xa66e4ac14c77fc87, 0x0000000000000000],
+            [0xe7dfaa5210d1a0f5, 0x0000000000000000],
+            [0xe227a434e6922062, 0x0000000000000000],
+        ]),
+        ("hybrid-feature-tt", [
+            [0x38afe322e7e55539, 0x0000000000000000],
+            [0x28c869bed610cdef, 0x0000000000000000],
+            [0x5e3f5099c9ee0533, 0x0000000000000000],
+        ]),
+        ("hybrid-color-tt", [
+            [0x38afe322e7e55539, 0x46a767b4316be5b7],
+            [0x28c869bed610cdef, 0xd85c3c961f1e8d3e],
+            [0x5e3f5099c9ee0533, 0x67c6005f1888dd0b],
+        ]),
+    ];
+
+    fn modes() -> Vec<(&'static str, ScanConfig)> {
+        let turntable = TurntableMode::TurntableContinuous;
+        vec![
+            ("ff-feature-hand", ScanConfig { light: LightSource::FullFieldHd, tracking: TrackingMode::Feature, ..Default::default() }),
+            ("ff-feature-hand-color", ScanConfig { light: LightSource::FullFieldHd, tracking: TrackingMode::Feature, color_texture: true, ..Default::default() }),
+            ("ff-feature-tt", ScanConfig { light: LightSource::FullFieldHd, tracking: TrackingMode::Feature, turntable_mode: turntable, ..Default::default() }),
+            ("ff-marker-tt", ScanConfig { light: LightSource::FullFieldHd, tracking: TrackingMode::Marker, turntable_mode: turntable, ..Default::default() }),
+            ("ff-color-tt", ScanConfig { light: LightSource::FullFieldHd, tracking: TrackingMode::Color, turntable_mode: turntable, ..Default::default() }),
+            ("vcsel-feature-hand", ScanConfig { light: LightSource::VcselRapid, tracking: TrackingMode::Feature, ..Default::default() }),
+            ("cross-color-hand", ScanConfig { light: LightSource::CrossLines, tracking: TrackingMode::Color, ..Default::default() }),
+            ("cross-feature-hand", ScanConfig { light: LightSource::CrossLines, tracking: TrackingMode::Feature, ..Default::default() }),
+            ("cross-marker-tt", ScanConfig { light: LightSource::CrossLines, tracking: TrackingMode::Marker, turntable_mode: turntable, ..Default::default() }),
+            ("single-marker-hand", ScanConfig { light: LightSource::SingleLine, tracking: TrackingMode::Marker, ..Default::default() }),
+            ("hybrid-feature-hand", ScanConfig { light: LightSource::HybridHd, tracking: TrackingMode::Feature, ..Default::default() }),
+            ("hybrid-feature-tt", ScanConfig { light: LightSource::HybridHd, tracking: TrackingMode::Feature, turntable_mode: turntable, ..Default::default() }),
+            ("hybrid-color-tt", ScanConfig { light: LightSource::HybridHd, tracking: TrackingMode::Color, turntable_mode: turntable, ..Default::default() }),
+        ]
+    }
+
+    #[test]
+    #[cfg_attr(not(target_os = "linux"), ignore = "the pinned bytes were measured on Linux")]
+    fn every_other_mode_sends_the_same_bytes_as_before_the_hybrid_projector() {
+        let motion = MockMotion::default();
+        for (name, config) in modes() {
+            for (i, frame_index) in [1u64, 2, 3].into_iter().enumerate() {
+                let f = MockDevice::scan_frame(&config, &motion, frame_index);
+                let depth = f.depth.as_ref().map(|d| fnv1a(u16_bytes(&d.data))).unwrap_or(0);
+                let ir_l = f.ir.as_ref().map(|i| fnv1a(&i.left.data)).unwrap_or(0);
+                let ir_r = f.ir.as_ref().and_then(|i| i.right.as_ref()).map(|r| fnv1a(&r.data)).unwrap_or(0);
+                let color = f.color.as_ref().map(|c| fnv1a(&c.image.data)).unwrap_or(0);
+                let dots = f.dots.as_ref().map(|i| fnv1a(&i.left.data)).unwrap_or(0);
+                if let Some((_, want)) = OTHER_MODES.iter().find(|(n, _)| *n == name) {
+                    assert_eq!([depth, ir_l, ir_r, color, dots], want[i], "{name} frame {frame_index}");
+                } else {
+                    let (_, want) = HYBRID_UNCHANGED.iter().find(|(n, _)| *n == name).expect("every mode is pinned");
+                    assert_eq!([depth, color], want[i], "{name} frame {frame_index} (depth, colour)");
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
 mod colour_geometry_scene_tests {
     //! Tests for the simulator options the colour-geometry scenes use (`MockMotion`'s
     //! `vase_offset_mm`, `static_clutter`, `turn_profile`, `spin_cue_only_on_object`).
