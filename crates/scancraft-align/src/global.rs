@@ -410,15 +410,16 @@ fn better_through_wall(candidates: &[Candidate]) -> Option<usize> {
 }
 
 /// Whether the through-opening comparison rules `rival` out as a competitor of `best`: the best
-/// placement keeps its through-openings agreeing (at least one counterpart) and the rival leaves
-/// markedly more opening area unmatched. The margin is the same one [`better_through_wall`]
+/// placement matches more through-openings and the rival leaves markedly more opening area
+/// unmatched. With equal matches, one large scan gap can decide a turn by itself.
+/// The area margin is the same one [`better_through_wall`]
 /// demands before it promotes a placement (20 % and 8 mm²): a smaller one would clear the
 /// ambiguity flag on a difference of a few mm² that a scan's own one-sided gaps (an uncovered
 /// patch, a shadow round a sticker) can produce on their own, and both outlines must cover
 /// enough shared area to be judged at all.
 fn openings_rule_out(best: &OutlineMatch, rival: &OutlineMatch) -> bool {
     best.comparable >= 500
-        && best.matched >= 1
+        && best.matched > rival.matched
         && rival.comparable >= 500
         && rival.unmatched_mm2 >= best.unmatched_mm2 * 1.2 + 1.0
         && rival.unmatched_mm2 >= best.unmatched_mm2 + 8.0
@@ -1284,6 +1285,9 @@ mod tests {
         // The best matching nothing is no evidence that its openings agree.
         let silent = outline(0, 0.0);
         assert!(!openings_rule_out(&silent, &outline(0, 40.0)));
+        // Both turns of a shell match the same number of openings. The size
+        // of the remaining gaps alone cannot decide which turn is right.
+        assert!(!openings_rule_out(&outline(2, 368.0), &outline(2, 609.0)));
         // The rival must have enough shared area itself.
         let mut small = outline(1, 40.0);
         small.comparable = 200;
