@@ -391,6 +391,7 @@ fn run_capture(spec: &SceneSpec) -> PassCapture {
         meta.push((seg, num, ms));
         truth.push(tr);
     }
+    println!("Capture {}: {} lost of {}", spec.name, lost_frames, render_indices.len());
     let rgb = pipeline.take_new_rgb_keyframes();
     let mut pictures = Vec::with_capacity(rgb.len());
     let mut pic_truth = Vec::with_capacity(rgb.len());
@@ -1839,15 +1840,26 @@ fn read_proc_rss_mb() -> (f64, f64) {
 #[test]
 #[ignore]
 fn ap_perf_600() {
+    measure_closure(600);
+}
+
+#[test]
+#[ignore]
+fn ap_perf_1000() {
+    measure_closure(1000);
+}
+
+fn measure_closure(count: u64) {
     // 600 frames at 1.6 deg/frame (turn_every = 1) -> 600 stored keyframes (~150 RGB pics, >2.5
     // turns, exercising the 260-loop-candidate cap and full 4-fold hold-out proof).
     let mut spec = sc3_spec();
-    spec.name = "PERF_600".into();
+    spec.name = format!("PERF_{count}");
     spec.motion.turn_every = 1;
     spec.motion.turntable_step_rad = 1.6f32.to_radians();
-    spec.schedule = FrameSchedule::Sequential(600);
+    spec.schedule = FrameSchedule::Sequential(count);
     let cap = run_capture(&spec);
     let (stored, pics) = make_stored_and_pics(&cap);
+    println!("Measuring closure for {} stored frames", stored.len());
     let (rss_before, hwm_before) = read_proc_rss_mb();
     let t0 = std::time::Instant::now();
     let cl = close_pass(
@@ -1862,7 +1874,7 @@ fn ap_perf_600() {
     let (rss_after, hwm_after) = read_proc_rss_mb();
     let delta_mb = (hwm_after - hwm_before).max(rss_after - rss_before).max(0.0);
     println!(
-        "PERF_600: stored={} pics={} views={} turns={} loops={} (cands={}) outcome={:?} | time={:.2} s on {} threads | VmRSS {:.1} -> {:.1} MB, VmHWM {:.1} -> {:.1} MB (close_pass delta {:.1} MB)",
+        "PERF_{count}: stored={} pics={} views={} turns={} loops={} (cands={}) outcome={:?} | time={:.2} s on {} threads | VmRSS {:.1} -> {:.1} MB, VmHWM {:.1} -> {:.1} MB (close_pass delta {:.1} MB)",
         stored.len(),
         pics.len(),
         cl.proof.views,
@@ -1878,9 +1890,19 @@ fn ap_perf_600() {
         hwm_after,
         delta_mb
     );
-    assert!(stored.len() >= 590, "expected ~600 stored frames, got {}", stored.len());
-    assert_eq!(cl.outcome, Outcome::Corrected);
-    assert!(elapsed <= 60.0, "600 stored frames took {elapsed:.2} s > 60 s");
+    assert!(stored.len() + 10 >= count as usize, "expected ~{count} stored frames, got {}", stored.len());
+    if count == 600 {
+        assert_eq!(cl.outcome, Outcome::Corrected);
+    } else {
+        // The thousand-frame case exercises the proof even if the hidden
+        // links fail it. A refusal must keep the original poses.
+        assert_eq!(stored.len(), count as usize);
+        assert!(cl.proof.hidden_live_median_mm > 0.0);
+        if matches!(cl.outcome, Outcome::Unchanged(_)) {
+            assert!(cl.frames.iter().zip(&stored).all(|(p, f)| p == &f.data.pose));
+        }
+    }
+    assert!(elapsed <= 60.0, "{count} stored frames took {elapsed:.2} s > 60 s");
     assert!(delta_mb <= 1024.0, "close_pass memory delta {delta_mb:.1} MB > 1024 MB");
 }
 
