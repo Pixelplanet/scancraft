@@ -6664,6 +6664,7 @@ impl ScanCraftApp {
         log.drops = start.drops.clone();
         log.pictures_before = pass.rgb_keyframes.len();
         log.pictures_left = None;
+        log.pictures_taken = false;
         // The recording, as the project file names it (relative when inside the project).
         if let Some(raw) = log.record.raw_main.clone() {
             pass.meta.raw_recording = Some(if scancraft_io::fsutil::is_safe_relative(&raw) { format!("{}/{raw}", scancraft_io::project::pass_dir(id)) } else { raw });
@@ -6714,13 +6715,9 @@ impl ScanCraftApp {
         let Some(pass) = self.passes.iter_mut().find(|p| p.id == id) else { return true };
         if final_snapshot {
             // The worker has ended: the pictures of updates that Stop dropped are still missing.
-            let left = pass.meta.capture.as_ref().and_then(|c| c.lock().ok()).and_then(|mut l| Some((l.pictures_before, l.pictures_left.take()?)));
-            if let Some((before, all)) = left {
-                let have = pass.rgb_keyframes.len().saturating_sub(before);
-                for mut view in all.into_iter().skip(have) {
-                    view.id = pass.rgb_keyframes.len() as _;
-                    pass.rgb_keyframes.push(view);
-                }
+            if let Some(mut log) = pass.meta.capture.as_ref().and_then(|c| c.lock().ok()).filter(|l| !l.pictures_taken) {
+                log.add_pictures_left(&mut pass.rgb_keyframes);
+                log.pictures_taken = log.pictures_left.is_some();
             }
         }
         if let Ok(tracker) = pass.tracker.try_lock() {
@@ -20216,39 +20213,45 @@ pub(crate) mod tests {
         assert_eq!(app.scan_workers.running(id), 0, "a scan worker did not end");
     }
 
+    /// A handheld Feature capture with colour pictures (or its continuation) of which the window
+    /// takes no update, until `frames` frames are logged and `then` agrees. Still running.
+    fn unseen_frames(app: &mut ScanCraftApp, frames: usize, continued: Option<u32>, then: &dyn Fn(&ScanCraftApp, u32) -> bool) -> u32 {
+        app.scan_config.turntable_mode = scancraft_driver::TurntableMode::HandheldFreeform;
+        app.scan_config.tracking = scancraft_driver::TrackingMode::Feature;
+        app.scan_config.color_texture = true;
+        let before = continued.map_or(0, |id| logged(app, id));
+        let pace = MockPace::start(app);
+        match continued {
+            Some(id) => app.continue_scan(id),
+            None => app.start_scan(),
+        }
+        let t0 = Instant::now();
+        loop {
+            assert!(t0.elapsed() < Duration::from_secs(180), "no frames: {}", app.status);
+            app.poll_device_events();
+            let left = app.active_pass.map_or(frames, |id| (before + frames).saturating_sub(logged(app, id)));
+            if left == 0 && then(app, app.active_pass.unwrap()) {
+                return app.active_pass.unwrap();
+            }
+            if let Some(pace) = &pace {
+                pace.go_on(app, left.max(1));
+            }
+            std::thread::sleep(Duration::from_millis(3));
+        }
+    }
+
     /// Stop drops the updates that are still on their way to the window, and colour pictures came
     /// only with those: a pass lost the last ones, or all of them when the window was busy.
     #[test]
     fn stop_keeps_the_colour_pictures_still_on_their_way() {
         let config = ScanConfig { color_texture: true, tracking: scancraft_driver::TrackingMode::Feature, turntable_mode: scancraft_driver::TurntableMode::HandheldFreeform, ..ScanConfig::default() };
-        // One capture (or its continuation) in which the window takes no update.
-        fn unseen(app: &mut ScanCraftApp, frames: usize, continued: Option<u32>) -> u32 {
-            let before = continued.map_or(0, |id| logged(app, id));
-            let pace = MockPace::start(app);
-            match continued {
-                Some(id) => app.continue_scan(id),
-                None => app.start_scan(),
-            }
-            let t0 = Instant::now();
-            loop {
-                assert!(t0.elapsed() < Duration::from_secs(180), "no frames: {}", app.status);
-                app.poll_device_events();
-                let left = app.active_pass.map_or(frames, |id| (before + frames).saturating_sub(logged(app, id)));
-                if let Some(pace) = &pace {
-                    pace.go_on(app, left);
-                }
-                if left == 0 {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(3));
-            }
-            let id = app.active_pass.unwrap();
+        let unseen = |app: &mut ScanCraftApp, continued: Option<u32>| {
+            let id = unseen_frames(app, 60, continued, &|_, _| true);
             app.stop_scan();
             pump(app, Duration::from_secs(60), "the capture to stop", &|a| a.capture == Capture::Idle);
-            drop(pace);
             settle_capture(app, id);
             id
-        }
+        };
         let pictures = |app: &ScanCraftApp| app.passes[0].rgb_keyframes.iter().map(|k| (k.depth_frame_index, k.timestamp_ms)).collect::<Vec<_>>();
         let last_row = |app: &ScanCraftApp| app.passes[0].meta.capture.as_ref().unwrap().lock().unwrap().rows.last().unwrap().frame;
 
@@ -20257,10 +20260,7 @@ pub(crate) mod tests {
         capture_pass(&mut seen, config.clone(), 60);
         let dir2 = temp_dir("last-pictures");
         let mut app = recording_app_motion(&dir2, scancraft_driver::mock::MockMotion::default());
-        app.scan_config.turntable_mode = config.turntable_mode;
-        app.scan_config.tracking = config.tracking;
-        app.scan_config.color_texture = true;
-        let id = unseen(&mut app, 60, None);
+        let id = unseen(&mut app, None);
         let until = last_row(&seen).min(last_row(&app));
         let frames = |app: &ScanCraftApp| pictures(app).iter().map(|p| p.0).filter(|f| *f <= until).collect::<Vec<_>>();
         assert!(frames(&seen).len() >= 2, "the scene gives several pictures: {:?}", pictures(&seen));
@@ -20268,17 +20268,51 @@ pub(crate) mod tests {
 
         // Continued: the pictures of the first session stay, the new ones come behind them once.
         let first = pictures(&app);
-        unseen(&mut app, 60, Some(id));
+        unseen(&mut app, Some(id));
         let all = pictures(&app);
         assert!(all.len() > first.len() && all[..first.len()] == first[..], "{first:?} then {all:?}");
-        let mut unique = all.clone();
-        unique.sort_unstable();
-        unique.dedup();
-        assert_eq!(unique.len(), all.len(), "no picture twice: {all:?}");
+        // (The simulator counts its frames from the start again.)
+        assert!(all[first.len()..].windows(2).all(|p| p[0] < p[1]), "each new picture once, in order: {all:?}");
         assert!(app.passes[0].rgb_keyframes.iter().enumerate().all(|(i, k)| k.id == i as u64), "numbered in order");
         for d in [dir, dir2] {
             let _ = std::fs::remove_dir_all(&d);
         }
+    }
+
+    /// A save right after Stop is collected before the worker has ended: it waits for the worker
+    /// and writes the pictures that Stop dropped as well.
+    #[test]
+    fn a_save_right_after_a_stop_holds_the_colour_pictures_still_on_their_way() {
+        let dir = temp_dir("save-last-pictures");
+        // (The barrier blocks a runtime thread.)
+        let rt = Arc::new(tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build().unwrap());
+        let mut app = recording_app_motion_on_runtime(&dir, scancraft_driver::mock::MockMotion::default(), rt);
+        let barrier = Arc::new(crate::capture::TestFrameLogBarrier::default());
+        let release_barrier = barrier.release_on_drop();
+        let id = unseen_frames(&mut app, 40, None, &|a, id| {
+            capture_of(a, id).lock().unwrap().test_frame_log_barrier = Some(barrier.clone());
+            barrier.wait_until_paused(Duration::from_millis(100))
+        });
+        app.stop_scan();
+        // (Not `pump`: it would take the last update.)
+        let t0 = Instant::now();
+        while app.capture != Capture::Idle {
+            assert!(t0.elapsed() < Duration::from_secs(60), "the capture did not stop: {}", app.status);
+            app.poll_device_events();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(app.unfinished(id) && app.passes[0].rgb_keyframes.is_empty(), "the worker still holds the last frame");
+        let folder = dir.join("Project");
+        app.save_project(folder.clone());
+        drop(release_barrier);
+        wait_for_jobs(&mut app, Duration::from_secs(120));
+        settle_capture(&mut app, id);
+        let own: Vec<_> = app.passes[0].rgb_keyframes.iter().map(|k| (k.id, k.depth_frame_index)).collect();
+        let saved: Vec<_> = crate::project::load(&folder).unwrap().passes[0].rgb_keyframes.iter().map(|k| (k.id, k.depth_frame_index)).collect();
+        assert!(own.len() >= 2, "the pass has its pictures: {own:?}");
+        assert_eq!(saved, own, "the saved project has the same pictures: {}", app.status);
+        release(&mut app);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Continues pass `id` for `frames` more processed frames, stopped cleanly.

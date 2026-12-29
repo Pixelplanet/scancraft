@@ -250,6 +250,8 @@ pub(crate) struct SaveInput {
     notes: String,
     /// What could not be read when the project was opened: kept as it is.
     unread: crate::app::unread::Unread,
+    /// Passes whose worker still had the last frames when this was collected.
+    unfinished: Vec<u32>,
     /// The scan workers of this tab: a save waits for a stop's worker, which can log one more
     /// frame after the stop (`crate::worker::ScanWorkers`).
     scan_workers: Arc<crate::worker::ScanWorkers>,
@@ -324,13 +326,16 @@ impl SaveInput {
         // save puts its own in place: those are then written again as they are now.
         let running = |id: u32| self.scan_workers.running(id) > 0;
         let late: Vec<_> = self.passes.iter().filter(|p| running(p.0)).filter_map(|p| Some((p.0, p.4.capture.clone()?))).collect();
-        let SaveInput { passes, reference, next_pass_id, merged, merged_table_cut, mesh, settings, notes, .. } = self;
+        let SaveInput { passes, reference, next_pass_id, merged, merged_table_cut, mesh, settings, notes, unfinished, .. } = self;
         // The project without its keyframes and results: a save copies the keyframes out of each
         // pass's tracker one pass at a time, while that pass's files are written (never all
         // passes at once), and writes the shared merged model and mesh without copying them.
         let mut stored = Vec::with_capacity(passes.len());
         let mut trackers: Vec<(u32, SharedTracker)> = Vec::with_capacity(passes.len());
-        for (id, pass_name, frames, visible, meta, tracker, surface, edit, rgb_keyframes, mask, markers) in passes {
+        for (id, pass_name, frames, visible, meta, tracker, surface, edit, mut rgb_keyframes, mask, markers) in passes {
+            if let Some(log) = meta.capture.as_ref().filter(|_| unfinished.contains(&id)).and_then(|c| c.lock().ok()) {
+                log.add_pictures_left(&mut rgb_keyframes);
+            }
             trackers.push((id, tracker));
             stored.push(StoredPass { id, name: pass_name, frames, visible, meta, keyframes: Vec::new(), surface, edit, rgb_keyframes, mask, markers, places: Vec::new() });
         }
@@ -2429,6 +2434,7 @@ impl ScanCraftApp {
                 .iter()
                 .map(|p| (p.id, p.name.clone(), p.frames, p.layer.visible, p.meta.clone(), p.tracker.clone(), p.surface.clone(), p.edit.clone(), p.rgb_keyframes.clone(), isolation::cached(&p.mask), p.markers.clone()))
                 .collect(),
+            unfinished: self.passes.iter().map(|p| p.id).filter(|id| self.unfinished(*id)).collect(),
             reference: self.reference_pass(),
             next_pass_id: self.next_pass_id,
             merged: self.merged.as_ref().map(|m| (Arc::clone(&m.layer.cloud), m.passes.clone())),

@@ -89,8 +89,11 @@ pub struct CaptureLog {
     /// Colour pictures the pass had when the running or last session began.
     pub pictures_before: usize,
     /// Every colour picture of the session, left by its scan worker when it ends. They reach the
-    /// pass with the worker's updates, and Stop drops the updates still on their way.
+    /// pass with the worker's updates, and Stop drops the updates still on their way. Kept until
+    /// the next session: a save collected before the pass took them needs them too.
     pub pictures_left: Option<Vec<scancraft_color::RgbKeyframe>>,
+    /// The pass has taken `pictures_left` (its list may be replaced after that).
+    pub pictures_taken: bool,
     /// When the running session started (host clock), for row and event times.
     session_start: Option<Instant>,
     /// App tests can hold a processed frame immediately before its tracking row is appended.
@@ -443,6 +446,15 @@ impl CaptureLog {
         self.record.raw_main.is_some() || self.record.raw_rgb.is_some()
     }
 
+    /// Adds the ended session's colour pictures that `pictures`, the pass's list as it was at
+    /// Stop, does not have yet.
+    pub fn add_pictures_left(&self, pictures: &mut Vec<scancraft_color::RgbKeyframe>) {
+        let have = pictures.len().saturating_sub(self.pictures_before);
+        for view in self.pictures_left.iter().flatten().skip(have) {
+            pictures.push(scancraft_color::RgbKeyframe { id: pictures.len() as _, ..view.clone() });
+        }
+    }
+
     /// The capture record of a pass added from another project: everything but the raw
     /// recordings, which stay in that project (`raw_source` says where).
     pub fn without_raw(&self, project: &str, pass: u32) -> CaptureLog {
@@ -564,6 +576,7 @@ pub fn read_noting(dir: &Path, id: u32) -> Option<(CaptureLog, Vec<String>)> {
         drops: None,
         pictures_before: 0,
         pictures_left: None,
+        pictures_taken: false,
         session_start: None,
         #[cfg(test)]
         test_frame_log_barrier: None,
