@@ -3,6 +3,7 @@
 #[allow(dead_code)]
 #[path = "../merge_ply.rs"]
 mod merge_ply;
+mod report;
 mod scene;
 
 use scancraft_align::{
@@ -89,6 +90,7 @@ fn triple(s: &Scene) -> Vec<Value> {
 fn main() {
     let mut args = std::env::args().skip(1);
     let held = match args.next().as_deref() {
+        Some("report") => return report::compare(&args.next().expect("report BEFORE [AFTER]"), args.next()),
         Some("work") => false,
         Some("held") => true,
         _ => panic!("work|held [start [end]]"),
