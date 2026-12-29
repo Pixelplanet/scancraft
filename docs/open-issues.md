@@ -875,41 +875,18 @@ point; later merges raised it, see the latest report's test counts).
      instant after Stop could miss the last capture-log row (harmless, every later write and save
      sees it).
 
-### 2.10 Align flips one of the scraper scans by 180° (user, 2026-12-08) — measured 2026-12-22, Align itself open
+### 2.10 Align flips one of the scraper scans by 180° (user, 2026-12-08) — fixed on the isolated part
 
-**Measured** ([report](reports/2026-12-22-manual-align-tools.md) §11 and §12,
-`crates/scancraft-align/tests/real_data_flip.rs`). With the part cut out cleanly, Align Pass places R1
-and R2 on R3 (and R3 on either) within 0.03° / 0.03 mm. R1 against R2 comes out 179° wrong about the
-long axis, both ways, and **reads Good**: the front of the scraper lies on its back. The right
-placement is not among the results it found. These two scans share only the edges. The new Flip
-tool puts it right to about 1° / 1 mm (Uncertain, as it should be). Two more things found:
+The scraper was turned over between R1 and R2. They share only the edges. Align used to
+fold the back onto the front, 179° off and Good. R3 sees both faces and gives the reference
+for this test. The markers stayed on the turntable when the part moved.
 
-- **With the turntable still in the scans, Align lines up the turntables**, not the part (R1 to R3: 91°
-  off, Uncertain). Clean first.
-- **Find Table does not find R1's turntable** once the table is cut away; Pick Surface does.
-
-**Open:** Align's own Good for the fold. The rule that now holds Flip back
-(`Quality::faces`, scatter over 0.3 mm, more for noisy scans) does not catch it there: on Align's
-finer grid the wrong placement scatters by 0.29 to 0.30 mm, right at the limit. The markers cannot serve
-as the reference for this set (`testdata/README.md`). Smaller points of the hand tools (a drifted Move / Turn
-fit on a bare perforated plate, folds hidden in noise, slow flips of large passes): report §12, Open.
-
-The original note:
-
-
-On the three Revo scans of the ice scraper (test set `revo-scraper-v1`, R1-R3), after cleaning
-the point clouds, two scans align and the third always lands flipped by 180° and fails to align.
-The user saw this in the app. It is not measured yet: run `align_robust` / Align All on the set
-(cleaned and uncleaned), compare against Revo's markers (`.mkf`, as in `real_data.rs`), and find
-out why the flipped placement scores higher. If the part is close to symmetric under that turn,
-so `RobustAlignment::alternatives` / ambiguity (§2.8) should flag it. Add the set to `real_data`
-style tests once it is understood.
-
-**Requested with it (user): a manual Flip tool** on the Align stage that turns a pass by 180°
-about a chosen axis (and lets alignment refine from there), for exactly this case.
-
-See also §4.14 (2026-12-15): the same request, with manual placement, a "two sides of a wall" pair
-tool, point picking and an AI fallback, grouped as help for when automatic alignment fails.
+- **2026-12-22** — Align now tries the turned-over placement and compares outlines and
+  free space ([report](reports/2026-12-22-align-flip.md)). On the isolated part R2 on R1
+  came within 0.27° and 0.15 mm. The [manual Flip tool](reports/2026-12-22-manual-align-tools.md)
+  is also built. See §4.14 for the other hand tools.
+- **Still open** — A leftover turntable can dominate the fit. Clean the scans first.
+  Find Table missed R1's turntable after the table was cut away. Pick Surface found it.
 
 **2026-12-25, Align All's tree order and verdicts** ([report](reports/2026-12-25-align-contested.md)):
 the wrong Good has two causes, both now acted on in `scancraft-align`. (a) The tree took an overlap
@@ -919,7 +896,7 @@ thin-dome case passes on Linux too (pass 2 at 0.30 deg / 0.84 mm instead of 1.27
 (b) A pass placed through a pair that was not itself Good is a guess, never Good
 (`GraphResult::uncertain`), and a pass contradicted by a Good confirmed pair rejected as a cycle is
 `contested`, never Good, with the sentence "Another pair of scans says this pass lies elsewhere".
-On the scraper `auto all` rows the 179 deg placement still happens (no pair finds the right pose — the
+In that report’s scraper run with the new isolation, the 179 deg placement still happened (no pair finds the right pose — the
 turntable disc makes the flip fit well), but it now reads as a guess instead of Good; on the synthetic
 catalogue the one wrong-and-Good pass (a 180 deg flip) is fixed and no right placement loses its Good.
 Pooled over the catalogue, 40 new dome/tray scenes and the scraper rows, wrong-and-Good falls 11 to 8
@@ -1720,9 +1697,10 @@ never copy or translate their code. The owner sees the most gain in item 1.
 3. **POP 4 exposure study** (medium value, needs the scanner): valid depth and saturation per
    material (white spray, black, shiny metal) over exposure / gain, settings recorded per frame;
    whether bracketed exposures could fill dark and bright areas without motion artefacts.
-4. **Flip / near-tie regression set for alignment** (medium value): cases where two placements fit
-   almost equally and one conflicts with observed free space; the result must be "ask the user"
-   when the margin is weak (related: §2.10 scraper flip, §4.14).
+4. **Flip / near-tie regression set for alignment — built 2026-12-22.**
+   [The tests](reports/2026-12-22-align-flip.md) cover free space, outlines and weak margins
+   in `scancraft-align/tests/near_ties.rs`, `real_data_scraper.rs` and the four scenes of
+   `scancraft-synth`’s `synth_near_ties`. See §2.10 and §4.14.
 5. Later, only with demand: a guided inspection / repair workflow (measurements, primitive fits,
    parametric parts) and a read-only phone status view of a running scan.
 
