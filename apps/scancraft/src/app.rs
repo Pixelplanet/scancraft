@@ -6662,6 +6662,8 @@ impl ScanCraftApp {
             not_recorded: start.not_recorded.clone(),
         });
         log.drops = start.drops.clone();
+        log.pictures_before = pass.rgb_keyframes.len();
+        log.pictures_left = None;
         // The recording, as the project file names it (relative when inside the project).
         if let Some(raw) = log.record.raw_main.clone() {
             pass.meta.raw_recording = Some(if scancraft_io::fsutil::is_safe_relative(&raw) { format!("{}/{raw}", scancraft_io::project::pass_dir(id)) } else { raw });
@@ -6710,6 +6712,17 @@ impl ScanCraftApp {
         let mut locked = false;
         let visible_gen = self.next_generation + 1;
         let Some(pass) = self.passes.iter_mut().find(|p| p.id == id) else { return true };
+        if final_snapshot {
+            // The worker has ended: the pictures of updates that Stop dropped are still missing.
+            let left = pass.meta.capture.as_ref().and_then(|c| c.lock().ok()).and_then(|mut l| Some((l.pictures_before, l.pictures_left.take()?)));
+            if let Some((before, all)) = left {
+                let have = pass.rgb_keyframes.len().saturating_sub(before);
+                for mut view in all.into_iter().skip(have) {
+                    view.id = pass.rgb_keyframes.len() as _;
+                    pass.rgb_keyframes.push(view);
+                }
+            }
+        }
         if let Ok(tracker) = pass.tracker.try_lock() {
             locked = true;
             let points = tracker.fused_points();

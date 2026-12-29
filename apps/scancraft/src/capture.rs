@@ -86,6 +86,11 @@ pub struct CaptureLog {
     pub record_root: Option<PathBuf>,
     /// The driver's dropped-frame counters of the running session (set when the session begins).
     pub drops: Option<Arc<scancraft_driver::FrameDropCounters>>,
+    /// Colour pictures the pass had when the running or last session began.
+    pub pictures_before: usize,
+    /// Every colour picture of the session, left by its scan worker when it ends. They reach the
+    /// pass with the worker's updates, and Stop drops the updates still on their way.
+    pub pictures_left: Option<Vec<scancraft_color::RgbKeyframe>>,
     /// When the running session started (host clock), for row and event times.
     session_start: Option<Instant>,
     /// App tests can hold a processed frame immediately before its tracking row is appended.
@@ -557,6 +562,8 @@ pub fn read_noting(dir: &Path, id: u32) -> Option<(CaptureLog, Vec<String>)> {
         live_masks,
         record_root: None,
         drops: None,
+        pictures_before: 0,
+        pictures_left: None,
         session_start: None,
         #[cfg(test)]
         test_frame_log_barrier: None,

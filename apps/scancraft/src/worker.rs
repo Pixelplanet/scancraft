@@ -1399,6 +1399,7 @@ pub async fn scan_worker_in(
     pipeline.finish();
     if let Some((c, seg)) = capture.as_ref() {
         if let Ok(mut log) = c.lock() {
+            log.pictures_left = pipeline.color.as_mut().map(|c| c.take_keyframes());
             log.record_driver_drops(*seg);
         }
     }
