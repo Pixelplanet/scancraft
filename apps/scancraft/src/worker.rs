@@ -1959,7 +1959,7 @@ mod tests {
 
     #[test]
     fn what_is_merged_only_after_a_pause_is_shown_during_it() {
-        let config = ScanConfig::default();
+        let config = scancraft_driver::ScanConfig::default();
         let mut pipeline = scancraft_pipeline::pipeline_for(&config, 150.0, 450.0).unwrap();
         let mut tracker = scancraft_slam::Tracker::new();
         let frame = scancraft_driver::mock::MockDevice::scan_frame(&config, &Default::default(), 1);
