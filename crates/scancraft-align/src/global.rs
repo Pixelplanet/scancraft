@@ -152,7 +152,8 @@ pub struct RobustConfig {
     /// [`RobustAlignment::ambiguity`].
     pub symmetry: bool,
     /// A distinct placement scoring at least this fraction of the best one's makes the result
-    /// ambiguous.
+    /// ambiguous. A better outline or a tie on the shared surface can also
+    /// raise a doubt below this ratio.
     pub ambiguity_ratio: f32,
     /// When the ordinary search finds no Good, consistent placement, also try the passes as the
     /// two faces of a thin wall that share no surface ([`crate::thin_wall`]). `None`: never.
@@ -852,19 +853,25 @@ fn robust_impl(source: &PassCloud, target: &PassCloud, config: &RobustConfig, pr
     // not may be wrong too, whatever its outline: a plate turned over looks the same in outline as
     // its two faces laid onto each other, and only the stickers disagree there.
     let agrees_in_detail = best.agrees_in_detail();
+    let worse_outline = |seen: &Option<Silhouette>| matches!((silhouettes[0], seen), (Some(b), Some(o)) if b.beats(o));
     let ruled_out = |c: &Candidate, seen: &Option<Silhouette>| {
         let openings = matches!((best.outline, c.outline), (Some(b), Some(o)) if openings_rule_out(&b, &o));
-        openings || agrees_in_detail && detail_no_worse(&best, c) && matches!((silhouettes[0], seen), (Some(b), Some(o)) if b.beats(o))
+        openings || agrees_in_detail && detail_no_worse(&best, c) && worse_outline(seen)
     };
     let ambiguity = if config.symmetry {
         candidates
             .iter()
             .zip(&silhouettes)
             .filter(|(c, seen)| c.verdict() != Verdict::Poor && !within(&agreement_with(c)) && !ruled_out(c, seen))
-            .map(|(c, _)| (c, rival_ratio(&best, c)))
+            .map(|(c, seen)| (c, rival_ratio(&best, c), seen))
             .max_by(|a, b| a.1.total_cmp(&b.1))
-            // Only the strongest rival. Among many small patches one may fit by chance.
-            .filter(|(c, ratio)| *ratio >= config.ambiguity_ratio || (*ratio >= SILHOUETTE_DOUBT_RATIO && tied_on_shared_surface(&best, c)))
+            // Only the strongest rival. A smaller patch can fit by chance,
+            // especially when the outline contradicts that placement.
+            .filter(|(c, ratio, seen)| {
+                *ratio >= config.ambiguity_ratio
+                    || (*ratio >= SILHOUETTE_DOUBT_RATIO && !worse_outline(seen) && tied_on_shared_surface(&best, c))
+            })
+            .map(|(c, ratio, _)| (c, ratio))
             .or_else(|| doubt.as_ref().map(|c| (c, rival_ratio(&best, c))))
             .map(|(c, ratio)| Ambiguity { rival: *c, ratio, agreement: agreement_with(c) })
     } else {

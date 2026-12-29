@@ -32,3 +32,12 @@ fn both_turns_of_a_plain_tray_fit() {
         assert!(s.error(1, &c.alignment.transform).within(1., 1.5));
     }
 }
+
+#[test]
+fn a_partial_fit_against_the_outline_does_not_unsettle_a_box() {
+    let s = Scene::new(102, false);
+    let r = align_robust(&s.passes[1], &s.passes[0], &RobustConfig::default()).unwrap();
+    assert!(s.error(1, &r.transform()).within(1., 1.5));
+    assert_eq!(r.verdict(), scancraft_align::Verdict::Good);
+    assert!(!r.ambiguous());
+}
