@@ -774,6 +774,7 @@ pub struct CaptureStart {
 }
 
 /// One processed frame from the scan worker.
+#[derive(Default)]
 pub struct ScanUpdate {
     /// The object mask held this frame back: it says nothing about the scanner's depth.
     pub ai_held: bool,

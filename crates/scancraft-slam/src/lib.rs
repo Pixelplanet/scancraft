@@ -3467,7 +3467,8 @@ impl Tracker {
         let _store = scancraft_core::prof::span("slam.store_frame");
         let keeps_fill = self.next_keeps_fill();
         let pose = self.current_pose;
-        let dense = self.fusion_points.as_deref().unwrap_or(dense);
+        // What is fused may hold earlier frames' points too: what this one saw is counted from its own.
+        let (own, dense) = (dense, self.fusion_points.as_deref().unwrap_or(dense));
         let view = if self.config.noise.carve { depth.and_then(|d| FreeSpaceView::from_depth(d, self.config.noise.carve_block_px)) } else { None };
         // A pose-led (laser) frame is already sparse along its line (one sample per image row,
         // ~0.2 mm apart at 300 mm): binning it into 0.3 mm cubes in the sensor frame keeps only
@@ -3483,7 +3484,7 @@ impl Tracker {
             }
             let points = Arc::new(OnceLock::new());
             let done = points.clone();
-            let seen = view.as_ref().map(|v| carve::SeenPixels::of(v, self.config.noise.carve_block_px, dense));
+            let seen = view.as_ref().map(|v| carve::SeenPixels::of(v, self.config.noise.carve_block_px, own));
             fusion::on_a_fill_thread(move || {
                 let _s = scancraft_core::prof::span("slam.fill");
                 // Whatever happens here, there is a fill in the end: merging, saving and closing wait for it.
@@ -5657,6 +5658,26 @@ mod tests {
         assert!(fills > FILLS_AT_ONCE + 2, "{fills} fills");
         assert_eq!(most, FILLS_AT_ONCE, "at once, of {fills}");
         assert_eq!(Arc::strong_count(&token), 1);
+    }
+
+    #[test]
+    fn earlier_frames_fused_with_a_frame_do_not_say_what_it_saw() {
+        let k = scancraft_core::PinholeIntrinsics { fx: 742.0, fy: 742.0, cx: 119.5, cy: 95.5 };
+        let depth = DepthMap::new(240, 192, 0.1, vec![3000; 240 * 192]).with_intrinsics(k);
+        // Every second pixel is measured, half of the others are filled.
+        let pixels = |every: u32, from: u32| -> Vec<Point3D> {
+            let at = |i: u32| [((i % 240) as f32 - k.cx) / k.fx * 300.0, 300.0, (k.cy - (i / 240) as f32) / k.fy * 300.0];
+            (from..240 * 192).step_by(every as usize).map(|i| Point3D::new(at(i)).with_normal([0.0, -1.0, 0.0])).collect()
+        };
+        let (measured, fill) = (pixels(2, 0), pixels(4, 1));
+        let mut c = TrackerConfig::default();
+        c.noise.surface = c.noise.surface.clone().one_layer();
+        let mut t = Tracker::with_config(c);
+        t.set_frame_fill(Some(Box::new(move || PointCloud::from_points(fill))));
+        t.register_with_fusion(&PointCloud::from_points(measured.clone()), Some(&depth), None, &PointCloud::from_points(measured.repeat(3)));
+        t.flush();
+        let fills: Vec<bool> = t.keyframes()[0].stored_points().filter(|p| p.is_fill()).map(|p| p.all_around()).collect();
+        assert!(!fills.is_empty() && !fills.contains(&true), "{} of {}", fills.iter().filter(|a| **a).count(), fills.len());
     }
 
     #[test]

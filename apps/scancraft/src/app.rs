@@ -23323,30 +23323,7 @@ pub(crate) mod tests {
     }
 
     fn scan_update(points: Vec<Point3D>) -> ScanUpdate {
-        ScanUpdate {
-            ai_held: false,
-            auto_turntable: false,
-            ir_image: None,
-            depth_image: None,
-            color_image: None,
-            distance_mm: None,
-            distance_samples_mm: Vec::new(),
-            near_hold: false,
-            distance_window_mm: None,
-            turntable_state: None,
-            tracking: None,
-            new_points: points,
-            keyframes: Vec::new(),
-            rgb_keyframes: Vec::new(),
-            ai_mask_overlay: None,
-            ai_status: None,
-            color_frame_index: None,
-            overlay: None,
-            rates: None,
-            track_basis: None,
-            turntable_region: None,
-            capture_files_dirty: false,
-        }
+        ScanUpdate { new_points: points, ..Default::default() }
     }
 
     /// A running capture of a new, empty pass `id` (the others hidden as at a real start),

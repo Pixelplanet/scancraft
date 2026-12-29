@@ -224,6 +224,8 @@ pub struct WorkerConfig {
 const MASK_STARVED_MIN_FRAMES: u32 = 5;
 const MASK_STARVED_TIME: std::time::Duration = std::time::Duration::from_secs(6);
 const MASK_STARVED_HOST_TIME: std::time::Duration = std::time::Duration::from_secs(20);
+/// How often a worker that gets no frames looks whether surface was merged since the scan was paused.
+const PAUSE_LOOK: std::time::Duration = std::time::Duration::from_millis(250);
 
 /// The colour-geometry capture version new passes run and record (S6 of the colour-geometry
 /// plan, `docs/reports/2026-12-21-colour-geometry-s1.md`): 0 = off, 1 = S1 (colour keyframes
@@ -845,7 +847,30 @@ pub async fn scan_worker_in(
         // never ran until the capture ended (dev build 2026-12-20a: nothing shown in a 38 s pass).
         tokio::task::yield_now().await;
         let waited = scancraft_core::prof::span("worker.wait_for_frame");
-        let Some(FeedFrame { mut frame, prepared, host_ms, received }) = feed.next(&mut frames, capture.as_ref()).await else {
+        let next = loop {
+            tokio::select! {
+                biased;
+                next = feed.next(&mut frames, capture.as_ref()) => break next,
+                _ = tokio::time::sleep(PAUSE_LOOK) => {}
+            }
+            // A paused scanner sends no frames: what is still being merged is shown from here.
+            if !paused.load(Ordering::Relaxed) || ui.capacity() == 0 {
+                continue;
+            }
+            let Ok(mut tracker) = tracker.lock() else { continue };
+            let (new_points, keyframes) = flush_late_fusion(&mut pipeline, &mut tracker, capture.as_ref());
+            carried_points.extend(new_points);
+            carried_keyframes.extend(keyframes);
+            if !carried_points.is_empty() || !carried_keyframes.is_empty() {
+                let _ = ui.try_send(ScanUpdate {
+                    turntable_state: pipeline.turntable_state(),
+                    new_points: std::mem::take(&mut carried_points),
+                    keyframes: std::mem::take(&mut carried_keyframes),
+                    ..Default::default()
+                });
+            }
+        };
+        let Some(FeedFrame { mut frame, prepared, host_ms, received }) = next else {
             break WorkerEndReason::StreamEnded;
         };
         drop(waited);
@@ -1958,14 +1983,24 @@ mod tests {
     }
 
     #[test]
-    fn what_is_merged_only_after_a_pause_is_shown_during_it() {
+    fn what_is_merged_only_after_a_pause_is_shown_without_another_frame() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
         let config = scancraft_driver::ScanConfig::default();
-        let mut pipeline = scancraft_pipeline::pipeline_for(&config, 150.0, 450.0).unwrap();
-        let mut tracker = scancraft_slam::Tracker::new();
-        let frame = scancraft_driver::mock::MockDevice::scan_frame(&config, &Default::default(), 1);
-        tracker.register_frame(&frame.depth.unwrap().to_point_cloud(150.0, 420.0));
-        tracker.flush();
-        assert!(!flush_late_fusion(&mut pipeline, &mut tracker, None).0.is_empty());
+        let (tracker, paused) = (new_tracker(&worker_config()), Arc::new(AtomicBool::new(false)));
+        let (send, frames) = mpsc::channel(8);
+        let (ui, mut updates) = mpsc::channel(8);
+        rt.spawn(scan_worker(frames, ui, worker_config(), config.clone(), tracker, paused.clone(),
+            Arc::new(LiveAiState::with_backend(Arc::new(BrokenBackend))), None, MarkerPlan::default()));
+        rt.block_on(async {
+            send.send(MockDevice::scan_frame(&config, &MockMotion::default(), 1)).await.unwrap();
+            // The frame's own update is sent before its surface is merged.
+            let mut shown = updates.recv().await.unwrap().new_points.len();
+            paused.store(true, Ordering::Relaxed);
+            while shown == 0 {
+                let update = tokio::time::timeout(std::time::Duration::from_secs(30), updates.recv()).await;
+                shown = update.expect("shown during the pause").unwrap().new_points.len();
+            }
+        });
     }
 
     #[test]

@@ -90,7 +90,7 @@ Four reviews on the server, on made-up scenes. All points are fixed.
 - Beside a single missing pixel on a steep surface the slope was taken as level (1.2 pixels off).
 - The second dot map could ask for more contrast than the first where a caller had lowered that limit.
 
-The fifth to seventh review were about what came after the matching, see "A second table over the first".
+The fifth to eighth review were about what came after the matching, see "A second table over the first".
 
 Two agreement limits (0.3 and 0.7) and two masks did nothing any more and are gone. The rules were switched
 off one by one to see a test fail; the only one without a test is the outlier check after the fill, which
@@ -156,6 +156,9 @@ and counted one picture twice. All four are fixed, each with a test that fails w
 A seventh review found that the check then ignored what earlier pictures had *measured* well, that a cell without any
 point beside it was passed over, and that points merged during a pause stayed invisible until the scan went on. These are
 fixed as well. On the recordings it changes next to nothing: no point of Feature 1 moved, 19 of 1.3 million in Color 1.
+An eighth review found that a paused scanner sends no pictures, so the points merged late still had to wait for one
+(the worker now looks every 250 ms while paused), and that on a turntable a picture fused together with earlier ones
+counted their pixels as its own. Both are fixed, each with a test that fails without the fix.
 
 ## Time
 
