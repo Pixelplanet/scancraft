@@ -22,10 +22,12 @@ count could not be met on this sandbox, the line says what was actually done):
 - [x] 7. AGENTS.md session line; report committed and pushed.
 - [x] 8. Review round (run 3): the review's three findings checked in the code, all held, each
   fixed with a test that fails without it where one can be built (§7; commits `0da91bf7`,
-  `7d6c2843`, `3f14be11`, `b98c0e14`, `32bb5044`, `58919a8a`).
-- [x] 9. Review-round verification: targeted runs + rule-off proof + full app suite (1163/0) +
-  scancraft-io (146/0) + Windows cross check exit 0 + 10 busy rounds x 5 changed tests, 0
-  failures (§7).
+  `7d6c2843`, `3f14be11`, `b98c0e14`, `32bb5044`, `58919a8a`, `dbba8b39`).
+- [x] 9. Review-round verification: targeted runs + rule-off proof + full app suite twice
+  (1163/0 on `58919a8a` and on the final `dbba8b39`; one intermediate run discarded as
+  environmental — disk full, §7) + scancraft-io (146/0) + Windows cross check exit 0 + busy
+  rounds of the changed tests (50 + 98 + 60 runs; the 2 failures of the second batch diagnosed
+  and fixed in `dbba8b39`) (§7).
 
 ## 0. Method and machine notes (measured, not assumed)
 
@@ -258,6 +260,30 @@ built. Commits: `0da91bf7` (finding 3), `7d6c2843` + `3f14be11` (finding 2), `b9
   not named in the finding and their assertions are count thresholds, not exact frames. Listed here
   so this report does not overclaim.
 
+### The busy-run failure of the only-object test, diagnosed and fixed (`dbba8b39`)
+
+Busy rounds after the fixes above exposed one more flake in
+`the_same_object_as_the_last_pass_needs_that_pass` — the very test the review named as failed in
+the builder's busy run with its message lost. 2 of 20 loaded runs failed: after Clear All / Delete
+the card said "Looking for the object…" where the test expected "Object chosen: press Start".
+State diagnostics captured in the failure message: `state Finding, phase NeedsClick, stream
+running, chosen true, workers 0`.
+
+Cause — a test fault, not an app fault: when a capture stops, the app starts the preview on its own
+(`auto_start_preview` in the ScanStopped handler, app.rs). The new stream's AI runner has no answer
+yet (phase NeedsClick) until the remembered prompt is re-run from the shared lock memo, which keeps
+`object_chosen()` true throughout. The test pumped on `object_state() == Chosen` — which is also
+true while no stream runs — so under load, with the preview start lagging, the pump exited before
+the preview started and the render caught the new stream mid-refind. The app is honest (it
+re-finds within a few frames); the test waited on a proxy state instead of the rendered text. The
+same pattern sat at a second site (`after_stop_the_status_and_the_strip_say_what_was_left_out_and_why`).
+
+Fix: both sites now wait for the rendered card/dock text itself (new `pump_card` helper: render,
+poll, repeat, generous 120 s limit, state diagnostics in the timeout message) — the very condition
+asserted; no assertion weakened. Verification: 30 loaded attempts x both tests = **60 runs, 0
+failures** (before the fix: 2 of 20 on the only-object test alone), Windows cross check exit 0
+again, full suite re-run in the table below.
+
 ### Finding 2 (medium): Stop can lose colour pictures — holds, fixed
 
 - Traced and confirmed: pictures reach a pass only through `ScanUpdate.rgb_keyframes`; `stop_scan`
@@ -313,3 +339,18 @@ All runs on the final tree (`58919a8a`), release binary executed directly, `--sk
 | `cargo check --target x86_64-pc-windows-gnu -p scancraft --tests` | exit 0, no errors; fresh artifacts reference `apps/scancraft/src/{app,worker,audit_tests,only_object_tests,mask_wait}.rs` |
 | Full app suite + scancraft-io | app **1163 passed / 0 failed / 41 ignored** (1278 s, exit 0; 1163 = the 1162 of §4 plus the new Stop test), scancraft-io **146 passed / 0 failed** (exit 0) |
 | Busy rounds of the changed tests | 10 rounds x 5 tests under 4 `yes` loops (one per core), one binary invocation per test per round: **50 runs, 0 failures** — each of the five tests passed exactly 10 of 10 busy runs (log kept outside the repo, `run3-busy.log`) |
+| Second busy batch (found the card-refind flake above) | 20 rounds x 5 tests = 98 runs, 2 failures — both `the_same_object_as_the_last_pass_needs_that_pass` (diagnosed and fixed in `dbba8b39`, see above); log `run3-busy2.log` |
+| Verification of the `dbba8b39` fix | 30 loaded attempts x both changed tests = **60 runs, 0 failures** (log `run3-fix-verify.log`); Windows cross check exit 0 again |
+| Full app suite re-run on the final tree (`dbba8b39`) | app **1163 passed / 0 failed / 41 ignored** (1078 s, exit 0; binary rebuilt at `dbba8b39` — only `only_object_tests.rs` changed since the `58919a8a` run above) — see the discarded-run note below |
+
+### A discarded suite run: the sandbox disk filled (environmental, not a code failure)
+
+The first re-run of the full suite on `dbba8b39` failed across unrelated areas (`check_pass`,
+`place_ops`, bundle tests) within its first minutes. Cause: the sandbox's 20 GB root filesystem
+was at 100 % (72 KB free) — `/tmp` held 11 GB in 994 leftover `scancraft-app-*` test directories
+(the harness never removes its temp dirs; the long save/reopen tests leave up to ~192 MB each),
+accumulated over this run's suite #1 and all busy/verify rounds. Tests that could not write their
+project files failed; the run was killed and its results **discarded as environmental**. After
+cleaning `/tmp` (11 GB free) the same binary was re-run: all green (table above), including the
+exact tests that had failed. Operational note for follow-up runs on this sandbox: clean
+`/tmp/scancraft-*` between full-suite runs.
