@@ -207,6 +207,46 @@ fn select_front_only_takes_a_noisy_surface_through_its_whole_layer() {
     }
 }
 
+/// The closest point of a real scan is often a loose speck over the surface that faces anywhere. It
+/// must not keep the surface under it from being marked (seen on a handheld scan: a stroke left a
+/// fifth of the desk standing), and the sheet that faces away right under the layer stays hidden.
+#[test]
+fn select_front_only_takes_the_layer_under_loose_specks() {
+    let mut r = noise(7);
+    let (mut points, mut normals, mut kind) = (vec![], vec![], vec![]);
+    for i in 0..=80 {
+        for j in 0..=80 {
+            let (x, y) = (i as f32 * 0.5 - 20.0, j as f32 * 0.5 - 20.0);
+            for z in [0.0f32, -1.0, -2.0] {
+                points.push(Vec3::new(x + 0.2 * r(), y + 0.2 * r(), z));
+                normals.push(Vec3::new(0.15 * r(), 0.15 * r(), 1.0).normalize());
+                kind.push(0);
+            }
+            points.push(Vec3::new(x, y, -3.0));
+            normals.push(-Vec3::Z);
+            kind.push(1);
+            if (i * 7 + j * 3) % 33 == 0 {
+                points.push(Vec3::new(x, y, 1.0 + 0.5 * r()));
+                normals.push(Vec3::new(r(), r(), r()).normalize_or(Vec3::X));
+                kind.push(2);
+            }
+        }
+    }
+    for (distance, up_deg) in [(400.0f32, 60.0f32), (400.0, 45.0), (150.0, 45.0)] {
+        let e = up_deg.to_radians();
+        let eye = Vec3::new(0.0, -distance * e.cos(), distance * e.sin());
+        let v = view(eye, Vec3::ZERO, Vec3::Z, [0.0, 0.0, 1200.0, 900.0], 45.0);
+        let seen = &front_test(&[FrontInput { points: &points, normals: &normals }], &v, 1.0, LAYER_MM)[0].points;
+        let share = |k: i32| {
+            let of: Vec<usize> = (0..points.len()).filter(|&i| kind[i] == k && !seen[i].x.is_nan()).collect();
+            of.iter().filter(|&&i| seen[i].visible).count() as f32 / of.len() as f32
+        };
+        println!("{distance} mm, {up_deg} deg up: layer {:.3}, far side {:.3}, specks {:.3}", share(0), share(1), share(2));
+        assert!(share(0) >= 0.95, "the layer under the specks is marked: {:.3} from {distance} mm, {up_deg} degrees up", share(0));
+        assert!(share(1) <= 0.10, "the sheet facing away under it stays hidden: {:.3}", share(1));
+    }
+}
+
 #[test]
 fn the_back_of_a_cup_is_not_marked_from_the_front() {
     // cup_rim_partial from a horizontal camera at mid height: the outer back wall is behind the

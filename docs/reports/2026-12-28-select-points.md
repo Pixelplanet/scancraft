@@ -390,3 +390,28 @@ e2e 1, fusion 56, io 146, render 18, exit 0; the select_tests module alone with 
 thresholds: box sides, fin 0 of 861, cup back wall, shine-through at four zoom levels, border).
 Windows cross-check (`cargo check --target x86_64-pc-windows-gnu -p scancraft --tests`): exit 0.
 Not tried in a window or on a real scanner.
+
+## After the join: loose specks over the surface (2026-12-29, branch `agent/next-1230`)
+
+Looked at in a window on a real handheld scan (1.49 million points, one brush stroke of 40 px over the desk, Apply): the
+stroke still left the desk standing as strewn points. The share left (19 % of the brushed surface in the test before) was
+true, but on a scan this dense it covers the whole area again. What was left lay mostly 0.3-3 mm under the closest point and
+faced the same way, so it belonged to the surface. It was refused because the rule asked only the **closest point** of the
+cell, which on a real scan is often a loose speck over the surface with a normal pointing anywhere.
+
+A hidden point now also counts when the surface **shown around it** takes it in (`in_shown_layer`): 5 x 5 places, 1.5 disc
+radii apart; at least 35 % of them face as the point does (60 degrees), their mean normal looks at the eye, and their median
+lies no more than Depth over the point. The older rule stays beside it.
+
+| | before | now |
+|---|---|---|
+| Real scan, points marked by the stroke in the window | 369,486 | 465,011 |
+| Real scan, brushed surface left after 1 / 2 / 3 strokes | 18.7 / 10.0 / 6.5 % (*) | 11.4 / 6.8 / 4.4 % |
+| Layer 2 mm deep under 3 % loose specks, seen from 60 / 45 / 30 degrees up | 64 / 60 / 48 % marked | 99 / 97 / 92 % |
+| Box and walls 1-2 mm, 105 views: hidden but marked | 0.67 / 0.97 / 0.90 % | the same |
+| Box and walls 1-2 mm: seen but not marked | 4.8 / 4.1 / 4.8 % | 1.2 / 2.1 / 2.7 % |
+
+(*) The brushed surface is counted from the points marked first, so it is slightly larger in the right column.
+
+New test `select_front_only_takes_the_layer_under_loose_specks`. Not covered: clouds without normals (only the closest layer of
+0.3 mm, as before).

@@ -1713,3 +1713,5 @@ driver 71 + revopoint 213, app 1013 passed, Windows cross-check exit 0. No Windo
   pictures without projected dots and stripes, so host stereo gives poor depth and a turntable pass creeps ~20 % behind and
   is lost after ~24 pictures (read with the simulator's own depth, the same recording tracks 52 of 52 pictures). Use
   Full-field HD for turntable checks on the simulator.
+  Select Points looked at in a window on a real scan: a stroke left strewn points, because the closest point of a cell is
+  often a loose speck with a random normal; the rule now also asks the surface shown around the point (`in_shown_layer`).

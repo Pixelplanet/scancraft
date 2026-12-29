@@ -9,9 +9,10 @@
 //! through the gaps between the front points, also zoomed in far; a point just outside the
 //! viewport splats too when its disc reaches in. The buffer keeps the closest point per cell. A
 //! point counts when that one is itself, or no more than [`FRONT_BASE_MM`] closer, or part of the
-//! same surface: facing the same way and within the set depth ([`LAYER_MM`]) of its plane. That
-//! last rule keeps a slanted surface from hiding itself, and takes a real surface, which is a layer
-//! of points and not a skin, through its depth. Hidden passes are never inputs, so they neither
+//! same surface: facing the same way and within the set depth ([`LAYER_MM`]) of its plane, or of
+//! what is shown around it (the closest point of a real scan is often a loose speck facing
+//! anywhere). That last rule keeps a slanted surface from hiding itself, and takes a real surface,
+//! which is a layer of points and not a skin, through its depth. Hidden passes are never inputs, so they neither
 //! count nor hide anything.
 
 use glam::{Mat4, Vec3, Vec4};
@@ -46,6 +47,11 @@ const SAME_FACE: f32 = 0.35;
 /// A surface seen this close to edge-on has no layer under it (the cosine to the view ray, 80
 /// degrees from face-on).
 const EDGE_ON: f32 = 0.17;
+/// How far around a point its surface is looked for: 5 x 5 places this many disc radii apart, so
+/// that one loose speck in front does not fill them all.
+const AROUND: f32 = 1.5;
+/// The share of those places that must show a surface facing as the point does.
+const AROUND_SHARE: f32 = 0.35;
 
 /// Points are linked within this distance for Piece, Grow and Shrink (`segment_on_table`'s link).
 pub const LINK_MM: f32 = 1.5;
@@ -461,6 +467,44 @@ pub fn front_test(inputs: &[FrontInput], view: &View, point_radius_px: f32, laye
     };
 
     let eye = view.eye();
+    // Whether the hidden point `p` belongs to the layer of the surface shown around it: enough of it
+    // faces as `p` does, looks at the eye, and lies no more than `layer_mm` over `p` (the median, along
+    // the mean normal). The closest point alone is no judge on a real scan: it is often a loose speck
+    // over the surface, and its normal can point anywhere.
+    let in_shown_layer = |cx: usize, cy: usize, p: Vec3, normal: Vec3, r_px: f32| {
+        let step = (AROUND * r_px / CELL_PX).round().max(1.0) as isize;
+        let (mut shown, mut alike, mut at, mut mean) = (0usize, 0usize, [Vec3::ZERO; 25], Vec3::ZERO);
+        for row in -2..=2isize {
+            for col in -2..=2isize {
+                let (x, y) = (cx as isize + col * step, cy as isize + row * step);
+                if x < 0 || y < 0 || x >= cols as isize || y >= rows as isize {
+                    continue;
+                }
+                let c = &buf[y as usize * cols + x as usize];
+                if c.point == u32::MAX {
+                    continue;
+                }
+                let (t, i) = owner(c);
+                shown += 1;
+                if inputs[t].normals[i].dot(normal) >= LAYER_FACING {
+                    at[alike] = inputs[t].points[i];
+                    mean += inputs[t].normals[i];
+                    alike += 1;
+                }
+            }
+        }
+        if alike == 0 || (alike as f32) < AROUND_SHARE * shown as f32 {
+            return false;
+        }
+        let mean = mean.normalize_or_zero();
+        if mean.dot(eye - p) < EDGE_ON * p.distance(eye) {
+            return false;
+        }
+        let mut over = at.map(|q| (q - p).dot(mean));
+        let over = &mut over[..alike];
+        over.sort_by(f32::total_cmp);
+        over[alike / 2].abs() <= layer_mm
+    };
 
     // Phase C: the visibility flag per point.
     preps
@@ -487,8 +531,8 @@ pub fn front_test(inputs: &[FrontInput], view: &View, point_radius_px: f32, laye
                     p.vis = true;
                     return;
                 }
-                let (t, front) = owner(c);
-                p.vis = c.d >= p.depth - FRONT_BASE_MM || {
+                p.vis = c.d >= p.depth - FRONT_BASE_MM || in_shown_layer(cx, cy, own.points[i], own.normals[i], p.r_px) || {
+                    let (t, front) = owner(c);
                     let skin = inputs[t].points[front];
                     let n = facing(cx, cy, skin, inputs[t].normals[front]);
                     // (A face seen edge-on would count as its own layer all the way back.)
