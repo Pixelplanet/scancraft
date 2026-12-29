@@ -4531,6 +4531,10 @@ impl ScanCraftApp {
             self.highlight = None;
             return;
         };
+        // The same while its last points are being worked out: the window does not wait for them.
+        if !kf.is_complete() {
+            return;
+        }
         let colour = scancraft_core::ColorRgba::new(colour[0], colour[1], colour[2], 255);
         let points: Vec<_> = project::place(kf.world_points(), &p.meta.transform).into_iter().map(|p| p.with_color(colour)).collect();
         drop(tracker);

@@ -238,6 +238,8 @@ pub struct SurfaceModel {
     /// Per-surfel viewpoint spread, one entry per surfel, allocated only once an observation
     /// carries a [`View`] (pose-led passes). `None` otherwise: dense depth models pay nothing.
     views: Option<Vec<ViewSpread>>,
+    /// What the last fills saw ([`fusion`](crate::fusion)), oldest first: from the world to the sensor, and its view.
+    pub(crate) fill_views: std::collections::VecDeque<(glam::Mat4, crate::FreeSpaceView)>,
     cells: VoxelIndex,
     coarse: Vec<Coarse>,
     coarse_index: CellMap<u32>,
@@ -280,6 +282,7 @@ impl SurfaceModel {
             info: Vec::new(),
             carve_blocks: Vec::new(),
             views: None,
+            fill_views: Default::default(),
             cells: VoxelIndex::default(),
             coarse: Vec::new(),
             coarse_index: CellMap::default(),
@@ -767,6 +770,16 @@ impl SurfaceModel {
     /// (e.g. the space one view saw). Equivalent to `carve` when nothing outside the box can be
     /// seen through, but costs only the surfels near the view instead of the whole model.
     pub fn carve_within(&mut self, min: Vec3, max: Vec3, seen_through: impl Fn(Vec3) -> bool + Sync) -> usize {
+        self.carve_box(min, max, false, seen_through)
+    }
+
+    /// [`carve_within`](Self::carve_within) with what a frame's fill saw: it is worth less than
+    /// what was measured, so it only takes away what nothing but fill saw either.
+    pub fn carve_fill_within(&mut self, min: Vec3, max: Vec3, seen_through: impl Fn(Vec3) -> bool + Sync) -> usize {
+        self.carve_box(min, max, true, seen_through)
+    }
+
+    fn carve_box(&mut self, min: Vec3, max: Vec3, fill: bool, seen_through: impl Fn(Vec3) -> bool + Sync) -> usize {
         let size = self.voxel_mm * self.filter.coarse_voxels.max(1) as f32;
         let lo = (min / size).floor();
         let hi = (max / size).floor();
@@ -794,7 +807,7 @@ impl SurfaceModel {
                 let (inside, seen_through) = (&inside, &seen_through);
                 (start..end).filter(move |&i| {
                     let info = &this.info[i];
-                    !info.carved && (whole || inside(&this.coarse_key(info.key))) && seen_through(this.surfels[i].position)
+                    !info.carved && (!fill || this.only_fill(i)) && (whole || inside(&this.coarse_key(info.key))) && seen_through(this.surfels[i].position)
                 })
             })
             .collect();

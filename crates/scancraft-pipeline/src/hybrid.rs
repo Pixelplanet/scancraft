@@ -67,7 +67,6 @@ impl HybridStereoDepth {
     /// The frame's geometry without the parts whose movement does not fit the frame before; keeps
     /// what goes with it.
     fn keep(&mut self, frame: &SensorFrame, (mut geometry, mut rest, movement): HybridGeometry) -> Option<FrameGeometry> {
-        self.rest = None;
         self.fill_all.store(std::mem::take(&mut self.cut), Ordering::Relaxed);
         if let Some(movement) = movement {
             let before = self.before.as_ref().and_then(|(ms, m)| Some((m, frame.timestamp_ms.checked_sub(*ms)?)));
@@ -123,6 +122,8 @@ impl DepthSource for HybridStereoDepth {
     }
 
     fn process_prepared(&mut self, frame: &SensorFrame, work: crate::PreparedGeometry) -> Option<FrameGeometry> {
+        // (A frame without geometry has no rest either, least of all that of the one before.)
+        self.rest = None;
         match work {
             crate::PreparedGeometry::StereoFilled(geometry) => self.keep(frame, geometry?),
             _ => self.process(frame),
@@ -154,6 +155,7 @@ impl DepthSource for HybridStereoDepth {
     }
 
     fn process(&mut self, frame: &SensorFrame) -> Option<FrameGeometry> {
+        self.rest = None;
         self.keep(frame, geometry(frame, &self.params, false)?)
     }
 }
@@ -204,6 +206,8 @@ mod tests {
     struct Wavy {
         fill: bool,
         masks: bool,
+        /// How often the fill was asked for (it copies the frame's pictures).
+        asked: Arc<std::sync::atomic::AtomicUsize>,
     }
 
     const STEP_MM: f32 = 1.5;
@@ -228,6 +232,7 @@ mod tests {
             Some(FrameGeometry { cloud: wavy(frame, -60..60), ..Default::default() })
         }
         fn take_fill(&mut self, _: &SensorFrame) -> Option<crate::FrameFill> {
+            self.asked.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let mut fill = PointCloud::new();
             for (i, j) in (0..if self.fill { 80 } else { 0 }).flat_map(|i| (0..80).map(move |j| (i, j))) {
                 fill.push(Point3D::new([i as f32 - 40.0, 300.0, j as f32 + 60.0]).with_normal([0.0, -1.0, 0.0]));
@@ -267,17 +272,43 @@ mod tests {
 
     #[test]
     fn what_only_the_dots_place_is_fused_but_never_moves_a_pose() {
-        let (plain, surface, none) = run_wavy(Wavy { fill: false, masks: false });
+        let asked = Arc::<std::sync::atomic::AtomicUsize>::default();
+        let (plain, surface, none) = run_wavy(Wavy { fill: false, masks: false, asked: asked.clone() });
         assert!((plain[7].translation.x - 7.0 * STEP_MM).abs() < 0.3, "the test scene is tracked: {}", plain[7].translation);
         assert_eq!(none, 0);
-        let (poses, same, filled) = run_wavy(Wavy { fill: true, masks: false });
+        let (poses, same, filled) = run_wavy(Wavy { fill: true, masks: false, asked: asked.clone() });
         assert_eq!(poses, plain, "the fill says the scanner stands still, and is not asked");
         assert_eq!(same, surface);
         assert!(filled > 2000, "{filled} points of the fill were fused");
         // The live object mask was not applied to the fill: nothing of it may slip past the mask.
-        let (_, masked, filled) = run_wavy(Wavy { fill: true, masks: true });
+        assert!(asked.swap(0, std::sync::atomic::Ordering::Relaxed) > 0);
+        let (_, masked, filled) = run_wavy(Wavy { fill: true, masks: true, asked: asked.clone() });
         assert!(masked > 0);
-        assert_eq!(filled, 0);
+        assert_eq!((filled, asked.load(std::sync::atomic::Ordering::Relaxed)), (0, 0));
+    }
+
+    #[test]
+    fn a_frame_without_geometry_does_not_get_the_fill_of_the_one_before() {
+        // Four phases of stripes 10 pixels wide, the right camera's shifted like the dots.
+        let striped = |mut f: SensorFrame| {
+            let image = |k: u32, shift: u32| {
+                let grey = |i: u32| 100.0 + 60.0 * (std::f32::consts::TAU * ((i % W + shift) as f32 / 10.0 + k as f32 / 4.0)).cos();
+                RgbImage { width: W, height: H, channels: 1, data: (0..W * H).map(|i| grey(i) as u8).collect() }
+            };
+            let shift = (FX * BASELINE_MM / 300.0).round() as u32;
+            f.fringes = Some(FringeImages { left: (0..4).map(|k| image(k, 0)).collect(), right: (0..4).map(|k| image(k, shift)).collect() });
+            f
+        };
+        for pooled in [false, true] {
+            let mut source = super::HybridStereoDepth::new(200.0, 450.0).with_dot_fill(DotFill::FaintFringes);
+            let preparer = source.preparer(false).unwrap();
+            let mut see = |frame: &SensorFrame| {
+                let seen = if pooled { source.process_prepared(frame, preparer.prepare(frame).unwrap()) } else { source.process(frame) };
+                (seen.is_some(), source.rest.is_some())
+            };
+            assert_eq!(see(&striped(frame(Some(300.0)))), (true, true), "pooled {pooled}: the wall");
+            assert_eq!(see(&frame(None)), (false, false), "pooled {pooled}: nothing in view");
+        }
     }
 
     /// Eight frames of the wall: poses and fused points.

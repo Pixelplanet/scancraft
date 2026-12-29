@@ -20,6 +20,9 @@ pub struct FreeSpaceView {
     near: Vec<u16>,
 }
 
+/// Half of the 4 x 4 pixels of a cell ([`NoiseConfig::carve_block_px`](crate::NoiseConfig::carve_block_px)).
+const LEAST_POINTS: u32 = 8;
+
 impl FreeSpaceView {
     /// `block` full-resolution pixels per cell along each axis (4 for the POP 4's 640 x 512).
     /// `None` without intrinsics.
@@ -49,6 +52,14 @@ impl FreeSpaceView {
                 blocks[by * w + bx] = m;
             }
         }
+        let s = 1.0 / b as f32;
+        // Pixel centres: full-res pixel u covers [u - 0.5, u + 0.5]; cell c covers b pixels.
+        let k = PinholeIntrinsics { fx: k.fx * s, fy: k.fy * s, cx: (k.cx + 0.5) * s - 0.5, cy: (k.cy + 0.5) * s - 0.5 };
+        Some(Self::from_blocks(w, h, k, blocks))
+    }
+
+    /// `blocks`: the nearest depth in each cell (mm), 0 where it cannot be used.
+    fn from_blocks(w: usize, h: usize, k: PinholeIntrinsics, blocks: Vec<f32>) -> Self {
         let mut near_mm = vec![0f32; w * h];
         let mut max_mm = 0.0_f32;
         for y in 1..h - 1 {
@@ -75,10 +86,23 @@ impl FreeSpaceView {
             .into_iter()
             .map(|d| if d > 0.0 { (d * inv).round().clamp(1.0, u16::MAX as f32) as u16 } else { 0 })
             .collect();
-        let s = 1.0 / b as f32;
-        // Pixel centres: full-res pixel u covers [u - 0.5, u + 0.5]; cell c covers b pixels.
-        let k = PinholeIntrinsics { fx: k.fx * s, fy: k.fy * s, cx: (k.cx + 0.5) * s - 0.5, cy: (k.cy + 0.5) * s - 0.5 };
-        Some(Self { width: w, height: h, k, scale_mm, near })
+        Self { width: w, height: h, k, scale_mm, near }
+    }
+
+    /// The same for points of that frame (sensor frame, about one per pixel), on the grid of
+    /// `like`: a cell counts with [`LEAST_POINTS`] in it.
+    pub(crate) fn from_points(like: &Self, points: impl Iterator<Item = Vec3>) -> Self {
+        let (w, h, k) = (like.width, like.height, like.k);
+        let mut cells = vec![(f32::MAX, 0u32); w * h];
+        for p in points.filter(|p| p.y > 1.0) {
+            let (u, v) = ((k.fx * p.x / p.y + k.cx).round(), (k.fy * -p.z / p.y + k.cy).round());
+            if u >= 0.0 && v >= 0.0 && u < w as f32 && v < h as f32 {
+                let cell = &mut cells[v as usize * w + u as usize];
+                *cell = (cell.0.min(p.y), cell.1 + 1);
+            }
+        }
+        let blocks = cells.into_iter().map(|(near, n)| if n >= LEAST_POINTS { near } else { 0.0 }).collect();
+        Self::from_blocks(w, h, k, blocks)
     }
 
     /// Reconstructs a saved free-space view from its quantised `u16` buffer (`0` = invalid cell).

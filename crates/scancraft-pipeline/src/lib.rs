@@ -1288,8 +1288,9 @@ impl PassPipeline {
             Some(p) if p.geometry_prepared => p.geometry.take().and_then(|g| self.depth.process_prepared(frame, g)),
             _ => self.depth.process(frame),
         };
-        // (An object's cut depth image has it already.)
-        let mut fill = (object.is_none() && tracker.next_keeps_fill()).then(|| self.depth.take_fill(frame)).flatten();
+        // (An object's cut depth image has it already. It copies the frame's pictures: only where it can be used.)
+        let fills = object.is_none() && fuse && fuse_depth.is_none() && !pose_led && geometry.is_some();
+        let mut fill = (fills && tracker.next_keeps_fill()).then(|| self.depth.take_fill(frame)).flatten();
         drop(_s);
         if !had_turntable_volume && self.depth.turntable_object_volume().is_some() {
             tracker.reset_support_history();

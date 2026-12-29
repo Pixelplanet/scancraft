@@ -241,6 +241,11 @@ impl Keyframe {
         self.points.len() + self.fill.as_ref().and_then(|fill| fill.get()).map_or(0, Vec::len)
     }
 
+    /// Whether all its points are there: its fill may still be being worked out.
+    pub fn is_complete(&self) -> bool {
+        self.fill.as_ref().is_none_or(|fill| fill.get().is_some())
+    }
+
     /// All points; waits for the fill if it is still being worked out (that never waits for a merge).
     fn stored_points(&self) -> impl Iterator<Item = &PackedPoint> + '_ {
         self.points.iter().chain(self.fill.iter().flat_map(|fill| fill.wait()))
@@ -585,6 +590,9 @@ const MAX_COARSE_VOXELS: i32 = 64;
 pub type FrameFill = Box<dyn FnOnce() -> PointCloud + Send + Sync>;
 /// One stored frame in this many keeps its fill ([`Tracker::set_frame_fill`]).
 const FILL_EVERY: u64 = 3;
+
+/// Fills that may be waiting to be worked out (about 7 MB each).
+const FILLS_AT_ONCE: usize = 12;
 /// Views a seed surfel (surface of an earlier pass) counts as in the registration model.
 const SEED_VIEWS: u32 = 1000;
 /// Fewest registration surfels a frame needs to be aligned by ICP.
@@ -1838,12 +1846,16 @@ impl Tracker {
     /// Flying pixels are dropped as configured in [`NoiseConfig::edge_filter`].
     pub fn register_depth(&mut self, depth: &DepthMap, min_mm: f32, max_mm: f32) -> TrackingStatus {
         let cloud = depth.to_point_cloud_with(&BackProjection { min_mm, max_mm, edge: self.config.noise.edge_filter });
-        self.register(&cloud, depth.intrinsics.map(|k| (depth, k)))
+        let status = self.register(&cloud, depth.intrinsics.map(|k| (depth, k)));
+        self.fill = None;
+        status
     }
 
     /// Registers a sensor-frame point cloud (with normals) without the visibility check.
     pub fn register_frame(&mut self, frame: &PointCloud) -> TrackingStatus {
-        self.register(frame, None)
+        let status = self.register(frame, None);
+        self.fill = None;
+        status
     }
 
     /// General entry point for any depth source: sensor-frame points with normals, the depth image
@@ -1854,6 +1866,7 @@ impl Tracker {
         let status = self.register(frame, depth.and_then(|d| d.intrinsics.map(|k| (d, k))));
         self.hint = None;
         self.colour_constraints = None;
+        self.fill = None;
         status
     }
 
@@ -1884,6 +1897,7 @@ impl Tracker {
     /// trusted for them) but whose motion the tracker should still see, so the pose chain does
     /// not break. Without a model, or while a seed is still being located, it does nothing.
     pub fn register_track_only(&mut self, frame: &PointCloud, depth: Option<&DepthMap>, hint: Option<PoseHint>) -> TrackingStatus {
+        self.fill = None;
         if self.registration_model.is_empty() || self.is_locating() {
             return self.status(0, 0.0, 0.0, None, false);
         }
@@ -1983,6 +1997,7 @@ impl Tracker {
     /// state stays `Idle` (waiting for a first pose) and no lost frame is counted; after that the
     /// frame is lost.
     pub fn skip_frame_as_lost(&mut self) -> TrackingStatus {
+        self.fill = None;
         if self.registration_model.is_empty() {
             self.state = TrackingState::Idle;
             return self.status(0, 0.0, 0.0, None, false);
@@ -3454,12 +3469,23 @@ impl Tracker {
         let fused_points: Vec<(Vec3, Vec3)> = if self.pose_led && !laser_fusion_overrides().1 { dense.to_vec() } else { self.fusion_sampler.sample(voxel_mm, dense) };
         // Worked out beside tracking: a frame that keeps its fill would take longer than the next one to come.
         let fill = self.fill.take().filter(|_| keeps_fill).map(|fill| {
+            // Each holds its frame's pictures: a replay that outruns them waits here.
+            if let Some(earlier) = self.keyframes.iter().rev().filter_map(|k| k.fill.as_ref()).nth(FILLS_AT_ONCE - 1) {
+                earlier.wait();
+            }
             let points = Arc::new(OnceLock::new());
             let done = points.clone();
             fusion::on_a_fill_thread(move || {
                 let _s = scancraft_core::prof::span("slam.fill");
-                let all: Vec<_> = fill().points.iter().map(|p| (Vec3::from(p.position), Vec3::from(p.normal))).filter(|(_, n)| n.length_squared() > 0.5).collect();
-                let _ = done.set(voxel_map::FrameSampler::default().sample(voxel_mm, &all).iter().map(|&(p, n)| PackedPoint::fill(p, n)).collect::<Vec<_>>());
+                // Whatever happens here, there is a fill in the end: merging, saving and closing wait for it.
+                let made = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let all: Vec<_> = fill().points.iter().map(|p| (Vec3::from(p.position), Vec3::from(p.normal))).filter(|(_, n)| n.length_squared() > 0.5).collect();
+                    voxel_map::FrameSampler::default().sample(voxel_mm, &all).iter().map(|&(p, n)| PackedPoint::fill(p, n)).collect::<Vec<_>>()
+                }));
+                let _ = done.set(made.unwrap_or_else(|_| {
+                    log::error!("working out a frame's fill panicked: the frame goes without");
+                    Vec::new()
+                }));
             });
             points
         });
@@ -5549,6 +5575,75 @@ mod tests {
         assert_eq!(widen(Some(6)), 6.max(TrackerConfig::default().noise.surface.coarse_voxels));
         assert_eq!(widen(Some(-5)), TrackerConfig::default().noise.surface.coarse_voxels);
         assert_eq!(widen(None), TrackerConfig::default().noise.surface.coarse_voxels);
+    }
+
+    fn one_layer_rules() -> TrackerConfig {
+        let mut c = TrackerConfig::default();
+        c.noise.surface = c.noise.surface.clone().one_layer();
+        c
+    }
+
+    #[test]
+    fn a_fill_that_fails_leaves_its_frame_without_one() {
+        let (s, mut t) = (scene(), Tracker::with_config(one_layer_rules()));
+        for k in 0..5 {
+            t.set_frame_fill(Some(Box::new(|| panic!("on purpose"))));
+            t.register_frame(&observe(&s, &pose_at(k * 2), k as u32 + 1));
+        }
+        t.flush();
+        assert!(t.keyframes().len() > 3 && t.fused_points().len() > 5000);
+        assert!(t.keyframes().iter().all(|k| k.is_complete() && k.stored_points().all(|p| !p.is_fill())));
+    }
+
+    #[test]
+    fn a_fill_goes_with_its_own_frame_or_with_none() {
+        let (s, mut t, token) = (scene(), Tracker::with_config(one_layer_rules()), Arc::new(()));
+        let fill = || {
+            let token = token.clone();
+            Some(Box::new(move || { drop(token); PointCloud::new() }) as FrameFill)
+        };
+        let kept = || Arc::strong_count(&token) - 1;
+        let at = |k: usize, seed| observe(&s, &pose_at(k), seed);
+        for k in 0..3 {
+            t.register_frame(&at(k * 2, k as u32));
+        }
+        assert!(t.next_keeps_fill(), "{} frames stored", t.keyframes().len());
+        // The scanner did not move: nothing is stored.
+        t.set_frame_fill(fill());
+        t.register_frame(&at(4, 9));
+        assert_eq!((t.keyframes().len(), kept()), (3, 0), "not stored");
+        t.set_frame_fill(fill());
+        t.register_track_only(&at(4, 10), None, None);
+        assert_eq!(kept(), 0, "only followed");
+        let mut empty = Tracker::with_config(one_layer_rules());
+        empty.set_frame_fill(fill());
+        empty.register_track_only(&at(4, 10), None, None);
+        assert_eq!(kept(), 0, "nothing to follow yet");
+        t.set_frame_fill(fill());
+        t.skip_frame_as_lost();
+        assert_eq!(kept(), 0, "lost");
+    }
+
+    #[test]
+    fn a_run_that_outruns_its_fills_waits_for_them() {
+        let (s, mut t, token) = (scene(), Tracker::with_config(one_layer_rules()), Arc::new(()));
+        let mut most = 0;
+        for k in 0..50 {
+            let held = token.clone();
+            t.set_frame_fill(Some(Box::new(move || {
+                std::thread::sleep(std::time::Duration::from_millis(150));
+                drop(held);
+                PointCloud::new()
+            })));
+            // To and fro over the scene.
+            t.register_frame(&observe(&s, &pose_at(2 * (k % 12).min(12 - k % 12)), k as u32 + 1));
+            most = most.max(Arc::strong_count(&token) - 1);
+        }
+        t.flush();
+        let fills = t.keyframes().iter().filter(|k| k.fill.is_some()).count();
+        assert!(fills > FILLS_AT_ONCE + 2, "{fills} fills");
+        assert!((FILLS_AT_ONCE - 2..=FILLS_AT_ONCE).contains(&most), "{most} at once of {fills}");
+        assert_eq!(Arc::strong_count(&token), 1);
     }
 
     #[test]
