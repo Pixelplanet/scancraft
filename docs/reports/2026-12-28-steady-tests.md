@@ -342,6 +342,7 @@ All runs on the final tree (`58919a8a`), release binary executed directly, `--sk
 | Second busy batch (found the card-refind flake above) | 20 rounds x 5 tests = 98 runs, 2 failures — both `the_same_object_as_the_last_pass_needs_that_pass` (diagnosed and fixed in `dbba8b39`, see above); log `run3-busy2.log` |
 | Verification of the `dbba8b39` fix | 30 loaded attempts x both changed tests = **60 runs, 0 failures** (log `run3-fix-verify.log`); Windows cross check exit 0 again |
 | Full app suite re-run on the final tree (`dbba8b39`) | app **1163 passed / 0 failed / 41 ignored** (1078 s, exit 0; binary rebuilt at `dbba8b39` — only `only_object_tests.rs` changed since the `58919a8a` run above) — see the discarded-run note below |
+| Clean-disk re-verification (after the disk-full incident below) | 10 loaded rounds x 3 changed tests (`the_same_object_as_the_last_pass_needs_that_pass`, `after_stop_the_status_and_the_strip_say_what_was_left_out_and_why`, `stop_keeps_the_pictures_a_busy_window_did_not_take`) under 4 `yes` loops = **30 runs, 0 failures**, disk at 41 % throughout (log `run3-verify-clean.log`) |
 
 ### A discarded suite run: the sandbox disk filled (environmental, not a code failure)
 
