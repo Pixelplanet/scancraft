@@ -1908,6 +1908,8 @@ pub struct ColourGeometryOptions {
     pub return_confirm: bool,
     /// Search archived print after loss (offline experiment).
     pub find_again: bool,
+    /// Double the corner budget on uncropped dense turntable colour frames.
+    pub more_print: bool,
     /// For comparisons: the joint fit takes every colour landmark's stored depth as given, without
     /// the landmark depths of [`scancraft_slam::landmark_depth`]. Handheld passes always do.
     pub given_depths: bool,
@@ -1952,6 +1954,7 @@ impl ColourGeometryOptions {
                 "shape-fallback" => out.shape_fallback = true,
                 "shape-until-led" => out.shape_until_led = true,
                 "find-again" => out.find_again = true,
+                "more-print" => out.more_print = true,
                 "return-confirm" => out.return_confirm = true,
                 "given-depths" => out.given_depths = true,
                 "veto" => return Err("'veto' is gone: a pose the colour matches contradict is always refused with 'joint'".to_owned()),
@@ -2201,6 +2204,8 @@ pub fn pipeline_with(config: &ScanConfig, min_mm: f32, max_mm: f32, options: &Pi
             estimator.set_joint_export(cg.joint, cg.scope == ColourGeometryScope::All);
             estimator.shape_fallback = cg.joint && cg.shape_fallback;
             estimator.shape_until_led = cg.shape_until_led;
+            estimator.more_print = cg.more_print && config.turntable_mode.is_turntable()
+                && matches!(config.light, LightSource::FullFieldHd | LightSource::HybridHd | LightSource::VcselRapid);
             estimator.find_again = cg.find_again && cg.joint && config.turntable_mode.is_turntable();
             estimator.return_confirm = cg.return_confirm || estimator.find_again;
             estimator.colour_ahead = options.colour_ahead;

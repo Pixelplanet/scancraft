@@ -149,6 +149,7 @@ pub struct ColorPoseEstimator {
     /// Two agreeing pictures may bring the joint fit back (capture version 4).
     pub(crate) return_confirm: bool,
     pub(crate) find_again: bool,
+    pub(crate) more_print: bool,
     searching: bool,
     /// Colour has led the pass: a second picture it placed within [`COLOUR_WINDOW`].
     led: bool,
@@ -199,6 +200,7 @@ impl ColorPoseEstimator {
             shape_until_led: false,
             return_confirm: false,
             find_again: false,
+            more_print: false,
             searching: false,
             led: false,
             since_colour: u8::MAX,
@@ -250,6 +252,15 @@ impl ColorPoseEstimator {
         // volume is set before every estimate (lib.rs), so this picks the config for this frame:
         // cropped/supported passes run the legacy config exactly (bit-identical to before S1).
         self.tracker.config = if self.volume.is_some() { self.legacy_config.clone() } else { self.cg_config.clone() };
+        // Start from the pass config each time. A support volume or object mask
+        // can appear mid-pass and has its own detector budget. The background
+        // split on NoSupport also sets depth_cropped but has no object mask.
+        if self.more_print && self.volume.is_none() && !self.object_only {
+            self.tracker.config.features.max_features *= 2;
+            // Keep the low-support trigger for refreshing stored views at
+            // the same fraction of the detector budget. Pose gates stay fixed.
+            self.tracker.config.keyframe_min_inliers *= 2;
+        }
         let color = frame.color.as_ref()?;
         let depth = geometry.depth.as_ref().or(frame.depth.as_ref());
         // Turntable: cut the depth to the capture volume at the predicted pose, so features
