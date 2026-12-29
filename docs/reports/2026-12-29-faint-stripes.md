@@ -165,13 +165,13 @@ recordings fed at the scanner's own pace (one picture every 47 ms), no window, n
 | Pass (pictures) | Pictures used | Tracking per picture, median | 95 % | Merging behind at the end |
 | --- | --- | --- | --- | --- |
 | Color handheld 1 (1421), before -> now | 1406 -> 1401 | 23.7 -> 26.4 ms | 34.5 -> 39.2 ms | 0.05 -> 1.5 s |
-| Color handheld 2 (2044) | 2039 -> 2002 | 17.5 -> 26.0 ms | 31.6 -> 36.6 ms | 0.1 -> 0.3 s |
+| Color handheld 2 (2044) | 2019 -> 2020 | 17.6 -> 20.2 ms | 27.4 -> 31.4 ms | 0.1 -> 0.1 s |
 | Feature handheld 1 (1531) | 1529 -> 1526 | 10.5 -> 11.6 ms | 21.8 -> 25.2 ms | 0.2 -> 1.7 s |
-| Color turntable, controller (1660) | 1660 -> 1659 | 30.9 -> 31.2 ms | 37.4 -> 36.9 ms | 0.2 -> 0.2 s |
-| Color turntable, jar (1652) | 1651 -> 1652 | 26.4 -> 27.5 ms | 33.8 -> 34.3 ms | 0.1 -> 0.1 s |
+| Color turntable, controller (1660) | 1660 -> 1660 | 22.0 -> 23.6 ms | 28.4 -> 29.8 ms | 0.1 -> 0.1 s |
+| Color turntable, jar (1652) | 1652 -> 1651 | 19.0 -> 20.2 ms | 25.9 -> 27.3 ms | 0.1 -> 0.1 s |
 
-The two handheld 1 rows are the final version (mean of two runs each, old and new rule in turn); the others were
-measured earlier the same day, with the version before the floating-table check.
+Final version, old and new rule in turn; the two handheld 1 rows are the mean of two runs each. The number of pictures
+used varies by up to 20 of 2044 from run to run.
 
 **The laptop itself is not always equally fast.** For a while the same programs took a third longer, old and new version
 alike. Color handheld 1 then used 1376-1395 pictures before and 1358-1373 now (97 and 96 %), 30-32 and 34 ms per picture,
