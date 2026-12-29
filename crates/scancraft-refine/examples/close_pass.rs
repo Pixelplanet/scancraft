@@ -35,6 +35,8 @@ struct RgbKeyframeManifestEntry {
     camera_pose: Transform,
     sharpness: f32,
     depth_frame_index: u64,
+    #[serde(default)]
+    object: Option<scancraft_color::ObjectArea>,
 }
 
 fn main() {
@@ -230,6 +232,7 @@ fn read_rgb_keyframes(project_root: &Path, pass_id: u32) -> Result<Vec<RgbKeyfra
             camera_pose: e.camera_pose,
             sharpness: e.sharpness,
             depth_frame_index: e.depth_frame_index,
+            object: e.object.map(Arc::new),
         });
     }
     out.reverse();

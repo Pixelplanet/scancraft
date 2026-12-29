@@ -1850,7 +1850,7 @@ pub fn replay_pass_cli(
     let which = if all { ReplayFrames::All } else { ReplayFrames::Logged };
     let t0 = std::time::Instant::now();
     // No override: the plain replay path, exactly as before the switches existed.
-    let r = match if cg.is_none() && colour_diag.is_none() && cg_tracker.is_none() {
+    let r = match if !after_pass && cg.is_none() && colour_diag.is_none() && cg_tracker.is_none() {
         replay_pass(&dir, id, which)
     } else {
         replay_pass_tuned(&dir, id, which, &tuning)
