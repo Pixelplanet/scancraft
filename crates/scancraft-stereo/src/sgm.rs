@@ -98,6 +98,12 @@ impl SgmMatcher {
 
     /// Matches a rectified 8-bit pair (row-major, same size).
     pub fn compute(&mut self, left: &[u8], right: &[u8], width: usize, height: usize) -> DisparityImage {
+        self.compute_both(left, right, width, height, None).0
+    }
+
+    /// As [`compute`](Self::compute), and once more with `min_texture` lowered to `fainter`; the matching is
+    /// done once for both.
+    pub(crate) fn compute_both(&mut self, left: &[u8], right: &[u8], width: usize, height: usize, fainter: Option<f32>) -> (DisparityImage, Option<DisparityImage>) {
         assert_eq!(left.len(), width * height, "left image size");
         assert_eq!(right.len(), width * height, "right image size");
         let d = self.params.num_disparities.max(1);
@@ -131,21 +137,30 @@ impl SgmMatcher {
         let span = scancraft_core::prof::span("stereo.select");
         let t3 = std::time::Instant::now();
 
-        let mut disp = select_disparities(&ctx, &self.sum, &self.params);
+        let all = select_disparities(&ctx, &self.sum, &self.params);
         drop(span);
         let span = scancraft_core::prof::span("stereo.filter");
         let t4 = std::time::Instant::now();
-        for (v, &ok) in disp.data.iter_mut().zip(&self.textured) {
-            if !ok {
-                *v = f32::NAN;
+        let clean = |mut disp: DisparityImage, textured: &[bool]| {
+            for (v, &ok) in disp.data.iter_mut().zip(textured) {
+                if !ok {
+                    *v = f32::NAN;
+                }
             }
-        }
-        if self.params.speckle_window > 0 {
-            remove_speckles(&mut disp, self.params.speckle_window, self.params.speckle_range);
-        }
-        if self.params.max_hole > 0 {
-            fill_small_holes(&mut disp, self.params.max_hole, 2.0 * self.params.speckle_range.max(0.5));
-        }
+            if self.params.speckle_window > 0 {
+                remove_speckles(&mut disp, self.params.speckle_window, self.params.speckle_range);
+            }
+            if self.params.max_hole > 0 {
+                fill_small_holes(&mut disp, self.params.max_hole, 2.0 * self.params.speckle_range.max(0.5));
+            }
+            disp
+        };
+        let more = fainter.map(|fainter| {
+            let mut textured = Vec::new();
+            texture_mask(left, width, height, fainter, &mut textured);
+            clean(all.clone(), &textured)
+        });
+        let disp = clean(all, &self.textured);
         let ms = |a: std::time::Instant, b: std::time::Instant| (b - a).as_secs_f64() * 1e3;
         log::debug!(
             "sgm {width}x{height}x{d}: census {:.1} ms, horizontal {:.1}, vertical {:.1}, select {:.1}, filters {:.1}",
@@ -156,7 +171,7 @@ impl SgmMatcher {
             ms(t4, std::time::Instant::now())
         );
         drop(span);
-        disp
+        (disp, more)
     }
 }
 

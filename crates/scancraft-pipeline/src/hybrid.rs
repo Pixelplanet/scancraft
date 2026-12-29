@@ -1,28 +1,55 @@
 //! Depth source for Hybrid HD: speckle + phase-shifted fringe stereo on the host
 //! (`scancraft-hybrid`, `docs/protocol/hybrid.md`).
 
-use crate::{DepthSource, FrameGeometry};
-use scancraft_core::{BackProjection, DepthMap, PointCloud, SensorFrame};
+use crate::{DepthSource, FrameFill, FrameGeometry};
+use scancraft_core::{BackProjection, DepthMap, FringeImages, RgbImage, SensorFrame, StereoRig};
 pub use scancraft_hybrid::DotFill;
-use scancraft_hybrid::{hybrid_depth_moving, movement::Movement, HybridParams};
+use scancraft_hybrid::{hybrid_depth_pending, movement::{Doubtful, Movement}, HybridParams, PendingFill};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 pub struct HybridStereoDepth {
-    pub params: HybridParams,
-    /// The last frame's surface that only the dots place ([`DepthSource::take_fill`]).
-    fill: PointCloud,
-    /// The last frame's depth image with that surface in it ([`DepthSource::object_geometry`]).
-    filled: Option<DepthMap>,
-    /// When the last frame was taken and how it moved ([`Movement::drop_doubtful`]).
+    params: HybridParams,
+    /// What the last frame's fill is made from ([`DepthSource::take_fill`]).
+    rest: Option<Rest>,
+    /// When the last frame was taken and how it moved ([`Movement::doubtful`]).
     before: Option<(u64, Movement)>,
+    /// The last frame needed its filled depth image ([`DepthSource::object_geometry`]), so the frame pool
+    /// makes the next ones right away.
+    cut: bool,
+    fill_all: Arc<AtomicBool>,
 }
 
-/// A frame's geometry for tracking and fusion (pixels the fringes place), the surface that only the
-/// dots place, which is fused but not tracked on, the depth image of both, and how it moved.
-pub(crate) type HybridGeometry = (FrameGeometry, PointCloud, Option<DepthMap>, Option<Movement>);
+/// A frame's geometry for tracking and fusion (pixels the fringes place), and what else came of it.
+pub(crate) type HybridGeometry = (FrameGeometry, Option<Rest>, Option<Movement>);
+
+/// The pixels too faint for the fringes to place one by one: fused, not tracked on.
+pub struct Rest {
+    pending: PendingFill,
+    /// The depth image with them in it, once it is made.
+    filled: Option<DepthMap>,
+    /// Where the frame's movement is not known well enough: nothing there is used.
+    doubtful: Option<Doubtful>,
+}
+
+impl Rest {
+    fn filled(&mut self, (left, right, fringes, rig): Pictures, params: &HybridParams) -> DepthMap {
+        let mut filled = self.filled.take().unwrap_or_else(|| self.pending.depth(left, right, fringes, rig, params));
+        self.doubtful.iter().for_each(|d| d.drop_from(&mut filled));
+        filled
+    }
+}
+
+type Pictures<'a> = (&'a RgbImage, &'a RgbImage, Option<&'a FringeImages>, &'a StereoRig);
+
+fn pictures(frame: &SensorFrame) -> Option<Pictures<'_>> {
+    let ir = frame.ir.as_ref().filter(|ir| ir.rectified)?;
+    Some((&ir.left, ir.right.as_ref()?, frame.fringes.as_ref(), ir.rig.as_ref()?))
+}
 
 impl HybridStereoDepth {
     pub fn new(min_mm: f32, max_mm: f32) -> Self {
-        Self { params: HybridParams { min_mm, max_mm, ..HybridParams::default() }, fill: PointCloud::new(), filled: None, before: None }
+        Self { params: HybridParams { min_mm, max_mm, ..HybridParams::default() }, rest: None, before: None, cut: false, fill_all: Arc::default() }
     }
 
     /// What pixels without a usable fringe phase give ([`crate::PipelineOptions::hybrid_dots`]).
@@ -39,52 +66,49 @@ impl HybridStereoDepth {
 
     /// The frame's geometry without the parts whose movement does not fit the frame before; keeps
     /// what goes with it.
-    fn keep(&mut self, frame: &SensorFrame, geometry: HybridGeometry) -> Option<FrameGeometry> {
-        (self.fill, self.filled) = (PointCloud::new(), None);
-        let (mut geometry, mut fill, mut filled, movement) = geometry;
+    fn keep(&mut self, frame: &SensorFrame, (mut geometry, mut rest, movement): HybridGeometry) -> Option<FrameGeometry> {
+        self.fill_all.store(std::mem::take(&mut self.cut), Ordering::Relaxed);
         if let Some(movement) = movement {
             let before = self.before.as_ref().and_then(|(ms, m)| Some((m, frame.timestamp_ms.checked_sub(*ms)?)));
-            let mut maps: Vec<&mut DepthMap> = geometry.depth.iter_mut().chain(&mut filled).collect();
-            let dropped = movement.drop_doubtful(before, &mut maps);
+            let doubtful = movement.doubtful(before);
             self.before = Some((frame.timestamp_ms, movement));
-            if dropped {
-                (geometry, fill) = clouds(geometry.depth.take()?, filled.as_ref(), &self.params)?;
+            if let Some(doubtful) = doubtful {
+                let mut depth = geometry.depth.take()?;
+                doubtful.drop_from(&mut depth);
+                geometry = placed(depth, &self.params)?;
+                rest.iter_mut().for_each(|r| r.doubtful = Some(doubtful.clone()));
             }
         }
-        (self.fill, self.filled) = (fill, filled);
+        self.rest = rest;
         Some(geometry)
     }
 }
 
-/// The points of what the fringes place, and of what only the dots place.
-fn clouds(depth: DepthMap, filled: Option<&DepthMap>, params: &HybridParams) -> Option<(FrameGeometry, PointCloud)> {
+fn placed(depth: DepthMap, params: &HybridParams) -> Option<FrameGeometry> {
     let cloud = depth.to_point_cloud(params.min_mm, params.max_mm);
-    if cloud.is_empty() {
-        return None;
-    }
-    let fill = filled.map_or_else(PointCloud::new, |f| {
-        f.to_point_cloud_of(&BackProjection::new(params.min_mm, params.max_mm), |i| depth.data[i] == 0)
-    });
-    Some((FrameGeometry { cloud, depth: Some(depth), depth_cropped: false }, fill))
+    (!cloud.is_empty()).then(|| FrameGeometry { cloud, depth: Some(depth), depth_cropped: false })
 }
 
-fn geometry(frame: &SensorFrame, params: &HybridParams) -> Option<HybridGeometry> {
-    let ir = frame.ir.as_ref().filter(|ir| ir.rectified)?;
-    let (right, rig) = (ir.right.as_ref()?, ir.rig.as_ref()?);
+/// `fill`: make the filled depth image right away.
+fn geometry(frame: &SensorFrame, params: &HybridParams, fill: bool) -> Option<HybridGeometry> {
+    let images = pictures(frame)?;
     let stereo = scancraft_core::prof::span("hybrid.stereo");
-    let (depth, filled, movement) = hybrid_depth_moving(&ir.left, right, frame.fringes.as_ref(), rig, params);
+    let (depth, pending, movement) = hybrid_depth_pending(images.0, images.1, images.2, images.3, params);
+    let rest = pending.map(|pending| {
+        let filled = fill.then(|| pending.depth(images.0, images.1, images.2, images.3, params));
+        Rest { pending, filled, doubtful: None }
+    });
     drop(stereo);
     let _cloud = scancraft_core::prof::span("hybrid.cloud");
-    let (geometry, fill) = clouds(depth, filled.as_ref(), params)?;
-    Some((geometry, fill, filled, movement))
+    Some((placed(depth, params)?, rest, movement))
 }
 
-struct HybridPrepare(HybridParams);
+struct HybridPrepare(HybridParams, Arc<AtomicBool>);
 
 impl crate::GeometryPreparer for HybridPrepare {
     fn prepare(&self, frame: &SensorFrame) -> Option<crate::PreparedGeometry> {
         // The hierarchical matcher already keeps scratch buffers per thread.
-        Some(crate::PreparedGeometry::StereoFilled(geometry(frame, &self.0)))
+        Some(crate::PreparedGeometry::StereoFilled(geometry(frame, &self.0, self.1.load(Ordering::Relaxed))))
     }
 }
 
@@ -94,33 +118,45 @@ impl DepthSource for HybridStereoDepth {
     }
 
     fn preparer(&self, _: bool) -> Option<Box<dyn crate::GeometryPreparer>> {
-        Some(Box::new(HybridPrepare(self.params.clone())))
+        Some(Box::new(HybridPrepare(self.params.clone(), self.fill_all.clone())))
     }
 
     fn process_prepared(&mut self, frame: &SensorFrame, work: crate::PreparedGeometry) -> Option<FrameGeometry> {
+        // (A frame without geometry has no rest either, least of all that of the one before.)
+        self.rest = None;
         match work {
             crate::PreparedGeometry::StereoFilled(geometry) => self.keep(frame, geometry?),
             _ => self.process(frame),
         }
     }
 
-    fn take_fill(&mut self) -> PointCloud {
-        std::mem::take(&mut self.fill)
+    fn take_fill(&mut self, frame: &SensorFrame) -> Option<FrameFill> {
+        let mut rest = self.rest.take()?;
+        let (left, right, fringes, rig) = pictures(frame)?;
+        // (Its own copies: the frame may be gone when it is worked out.)
+        let (left, right, fringes, rig, params) = (left.clone(), right.clone(), fringes.cloned(), rig.clone(), self.params.clone());
+        Some(Box::new(move || {
+            let filled = rest.filled((&left, &right, fringes.as_ref(), &rig), &params);
+            filled.to_point_cloud_of(&BackProjection::new(params.min_mm, params.max_mm), |i| rest.pending.adds(i))
+        }))
     }
 
     fn cuts_objects(&self) -> bool {
         true
     }
 
-    fn object_geometry(&mut self, geometry: FrameGeometry, cut: crate::ObjectCut) -> Option<(FrameGeometry, DepthMap)> {
-        let whole = self.filled.take().or(geometry.depth)?;
-        let depth = cut(&whole)?;
-        let cloud = depth.to_point_cloud(self.params.min_mm, self.params.max_mm);
-        (!cloud.is_empty()).then(|| (FrameGeometry { cloud, depth: Some(depth), depth_cropped: false }, whole))
+    fn object_geometry(&mut self, frame: &SensorFrame, geometry: FrameGeometry, cut: crate::ObjectCut) -> Option<(FrameGeometry, DepthMap)> {
+        self.cut = true;
+        let whole = match (self.rest.take(), pictures(frame)) {
+            (Some(mut rest), Some(images)) => rest.filled(images, &self.params),
+            _ => geometry.depth?,
+        };
+        Some((placed(cut(&whole)?, &self.params)?, whole))
     }
 
     fn process(&mut self, frame: &SensorFrame) -> Option<FrameGeometry> {
-        self.keep(frame, geometry(frame, &self.params)?)
+        self.rest = None;
+        self.keep(frame, geometry(frame, &self.params, false)?)
     }
 }
 
@@ -170,6 +206,8 @@ mod tests {
     struct Wavy {
         fill: bool,
         masks: bool,
+        /// How often the fill was asked for (it copies the frame's pictures).
+        asked: Arc<std::sync::atomic::AtomicUsize>,
     }
 
     const STEP_MM: f32 = 1.5;
@@ -193,12 +231,13 @@ mod tests {
         fn process(&mut self, frame: &SensorFrame) -> Option<FrameGeometry> {
             Some(FrameGeometry { cloud: wavy(frame, -60..60), ..Default::default() })
         }
-        fn take_fill(&mut self) -> PointCloud {
+        fn take_fill(&mut self, _: &SensorFrame) -> Option<crate::FrameFill> {
+            self.asked.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let mut fill = PointCloud::new();
             for (i, j) in (0..if self.fill { 80 } else { 0 }).flat_map(|i| (0..80).map(move |j| (i, j))) {
                 fill.push(Point3D::new([i as f32 - 40.0, 300.0, j as f32 + 60.0]).with_normal([0.0, -1.0, 0.0]));
             }
-            fill
+            Some(Box::new(|| fill))
         }
         fn splits_fusion(&self) -> bool {
             self.masks
@@ -233,17 +272,43 @@ mod tests {
 
     #[test]
     fn what_only_the_dots_place_is_fused_but_never_moves_a_pose() {
-        let (plain, surface, none) = run_wavy(Wavy { fill: false, masks: false });
+        let asked = Arc::<std::sync::atomic::AtomicUsize>::default();
+        let (plain, surface, none) = run_wavy(Wavy { fill: false, masks: false, asked: asked.clone() });
         assert!((plain[7].translation.x - 7.0 * STEP_MM).abs() < 0.3, "the test scene is tracked: {}", plain[7].translation);
         assert_eq!(none, 0);
-        let (poses, same, filled) = run_wavy(Wavy { fill: true, masks: false });
+        let (poses, same, filled) = run_wavy(Wavy { fill: true, masks: false, asked: asked.clone() });
         assert_eq!(poses, plain, "the fill says the scanner stands still, and is not asked");
         assert_eq!(same, surface);
         assert!(filled > 2000, "{filled} points of the fill were fused");
         // The live object mask was not applied to the fill: nothing of it may slip past the mask.
-        let (_, masked, filled) = run_wavy(Wavy { fill: true, masks: true });
+        assert!(asked.swap(0, std::sync::atomic::Ordering::Relaxed) > 0);
+        let (_, masked, filled) = run_wavy(Wavy { fill: true, masks: true, asked: asked.clone() });
         assert!(masked > 0);
-        assert_eq!(filled, 0);
+        assert_eq!((filled, asked.load(std::sync::atomic::Ordering::Relaxed)), (0, 0));
+    }
+
+    #[test]
+    fn a_frame_without_geometry_does_not_get_the_fill_of_the_one_before() {
+        // Four phases of stripes 10 pixels wide, the right camera's shifted like the dots.
+        let striped = |mut f: SensorFrame| {
+            let image = |k: u32, shift: u32| {
+                let grey = |i: u32| 100.0 + 60.0 * (std::f32::consts::TAU * ((i % W + shift) as f32 / 10.0 + k as f32 / 4.0)).cos();
+                RgbImage { width: W, height: H, channels: 1, data: (0..W * H).map(|i| grey(i) as u8).collect() }
+            };
+            let shift = (FX * BASELINE_MM / 300.0).round() as u32;
+            f.fringes = Some(FringeImages { left: (0..4).map(|k| image(k, 0)).collect(), right: (0..4).map(|k| image(k, shift)).collect() });
+            f
+        };
+        for pooled in [false, true] {
+            let mut source = super::HybridStereoDepth::new(200.0, 450.0).with_dot_fill(DotFill::FaintFringes);
+            let preparer = source.preparer(false).unwrap();
+            let mut see = |frame: &SensorFrame| {
+                let seen = if pooled { source.process_prepared(frame, preparer.prepare(frame).unwrap()) } else { source.process(frame) };
+                (seen.is_some(), source.rest.is_some())
+            };
+            assert_eq!(see(&striped(frame(Some(300.0)))), (true, true), "pooled {pooled}: the wall");
+            assert_eq!(see(&frame(None)), (false, false), "pooled {pooled}: nothing in view");
+        }
     }
 
     /// Eight frames of the wall: poses and fused points.
@@ -510,7 +575,21 @@ mod tests {
         let mut pipe = pipeline_with(&config, 200.0, 450.0, &options(DotFill::WeakFringes)).unwrap();
         let (frame, truth) = &frames[2];
         pipe.depth.process(frame).expect("geometry");
-        let fill = pipe.depth.take_fill();
+        let fill = pipe.depth.take_fill(frame).expect("dark paint")();
+        // The same if the filled depth image is made right away, as for a cut-out object.
+        for rule in [DotFill::WeakFringes, DotFill::FaintFringes] {
+            let of = |early: bool| {
+                let mut source = super::HybridStereoDepth::new(200.0, 450.0).with_dot_fill(rule);
+                source.fill_all.store(early, std::sync::atomic::Ordering::Relaxed);
+                let work = source.preparer(false).unwrap().prepare(frame).unwrap();
+                let geometry = source.process_prepared(frame, work).unwrap();
+                assert_eq!(source.rest.as_ref().unwrap().filled.is_some(), early);
+                let fill = source.take_fill(frame).unwrap()();
+                (geometry.depth.unwrap().data, fill.points)
+            };
+            assert!(of(false) == of(true), "{rule:?}");
+            assert!(of(true).1.len() > 500, "{rule:?}");
+        }
         let k = rig.intrinsics;
         let residuals: Vec<f32> = fill
             .points

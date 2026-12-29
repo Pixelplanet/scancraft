@@ -82,31 +82,79 @@ impl VoxelIndex {
         }
     }
 
+    /// For many lookups close to each other.
+    pub fn reader(&self) -> Reader<'_> {
+        // (No block has this key: they are a quarter of a voxel's.)
+        Reader { index: self, seen: [([i32::MIN; 3], &[EMPTY; BLOCK]); SEEN] }
+    }
+}
+
+const SEEN: usize = 64;
+
+/// Reads a [`VoxelIndex`] and remembers the blocks it came across, so that the points of a surface, which
+/// lie in the blocks of the ones before, hash next to nothing.
+pub(crate) struct Reader<'a> {
+    index: &'a VoxelIndex,
+    seen: [([i32; 3], &'a [u32; BLOCK]); SEEN],
+}
+
+impl<'a> Reader<'a> {
     #[inline]
-    fn block(&self, key: [i32; 3]) -> &[u32; BLOCK] {
-        self.blocks.get(&key).map_or(&[EMPTY; BLOCK], |&b| &self.slots[b as usize])
+    fn block(&mut self, key: [i32; 3]) -> &'a [u32; BLOCK] {
+        // Any 4 x 4 x 4 blocks have a place each.
+        let seen = &mut self.seen[((key[0] & 3) << 4 | (key[1] & 3) << 2 | (key[2] & 3)) as usize];
+        if seen.0 != key {
+            *seen = (key, self.index.blocks.get(&key).map_or(&[EMPTY; BLOCK], |&b| &self.index.slots[b as usize]));
+        }
+        seen.1
     }
 
     /// Centre, +x, -x, +y, -y, +z, -z in that order. Only neighbours
-    /// across a block face need a second hash lookup.
+    /// across a block face need a second block.
     #[inline]
-    pub fn cross(&self, key: [i32; 3]) -> [Option<u32>; 7] {
+    pub fn cross(&mut self, key: [i32; 3]) -> [Option<u32>; 7] {
+        self.cross_slots(key).map(|v| (v != EMPTY).then_some(v))
+    }
+
+    /// `f` for every entry of [`cross`](Self::cross), in that order.
+    #[inline]
+    pub fn for_cross(&mut self, key: [i32; 3], mut f: impl FnMut(u32)) {
+        let slots = self.cross_slots(key);
+        // Most of them are empty altogether.
+        if slots.iter().fold(EMPTY, |a, v| a & v) != EMPTY {
+            slots.into_iter().filter(|&v| v != EMPTY).for_each(&mut f);
+        }
+    }
+
+    #[inline]
+    fn cross_slots(&mut self, key: [i32; 3]) -> [u32; 7] {
         let (block, at) = split(key);
         let slots = self.block(block);
-        let lookup = |axis: usize, delta: i32| {
-            let mut k = key;
-            k[axis] = k[axis].wrapping_add(delta);
-            let (other, pos) = split(k);
-            if other[axis] == block[axis] { slots[pos] } else { self.block(other)[pos] }
-        };
-        let out = [slots[at], lookup(0, 1), lookup(0, -1), lookup(1, 1), lookup(1, -1), lookup(2, 1), lookup(2, -1)];
-        out.map(|v| (v != EMPTY).then_some(v))
+        let mut out = [slots[at]; 7];
+        for axis in 0..3 {
+            let step = 1usize << (2 * EDGE_BITS - EDGE_BITS * axis as i32);
+            let low = key[axis] & 3;
+            // One step up or down stays in the block or wraps round to the far side of the next one.
+            let (up, down) = (if low == 3 { at - 3 * step } else { at + step }, if low == 0 { at + 3 * step } else { at - step });
+            let (mut above, mut below) = (slots, slots);
+            if low == 3 {
+                let mut other = block;
+                other[axis] += 1;
+                above = self.block(other);
+            } else if low == 0 {
+                let mut other = block;
+                other[axis] -= 1;
+                below = self.block(other);
+            }
+            (out[1 + 2 * axis], out[2 + 2 * axis]) = (above[up & (BLOCK - 1)], below[down & (BLOCK - 1)]);
+        }
+        out
     }
 
     /// The entries of the 3 x 3 x 3 voxels around `key`, in x, y, z order.
     /// Each axis reaches at most two blocks. Fetch each block once and
     /// use the low bits to address its slots, keeping the scan order for ties.
-    pub fn around(&self, key: [i32; 3]) -> [Option<u32>; 27] {
+    pub fn around(&mut self, key: [i32; 3]) -> [Option<u32>; 27] {
         let lo = key.map(|v| v.wrapping_sub(1));
         let base = lo.map(|v| v >> EDGE_BITS);
         let hi = key.map(|v| v.wrapping_add(1) >> EDGE_BITS);
@@ -165,8 +213,23 @@ mod tests {
                     }
                 }
             }
-            assert_eq!(index.around(probe).to_vec(), expected);
-            assert_eq!(index.cross(probe), [13, 22, 4, 16, 10, 14, 12].map(|i| expected[i]));
+            assert_eq!(index.reader().around(probe).to_vec(), expected);
+            assert_eq!(index.reader().cross(probe), [13, 22, 4, 16, 10, 14, 12].map(|i| expected[i]));
+        }
+    }
+
+    #[test]
+    fn a_reader_answers_the_same_however_many_blocks_it_has_seen() {
+        let mut index = VoxelIndex::default();
+        // Farther apart than the blocks it remembers, so they take each other's places.
+        for i in 0..60_000i32 {
+            index.insert([i * 7 % 101 - 50, i * 13 % 97 - 48, i * 31 % 89 - 44], i as u32);
+        }
+        let mut reader = index.reader();
+        for i in 0..40_000i32 {
+            let key = [i * 3 % 103 - 51, i * 17 % 99 - 49, i * 5 % 91 - 45];
+            assert_eq!(reader.around(key), index.reader().around(key), "{key:?}");
+            assert_eq!(reader.cross(key), index.reader().cross(key), "{key:?}");
         }
     }
 

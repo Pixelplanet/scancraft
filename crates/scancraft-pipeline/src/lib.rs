@@ -21,6 +21,8 @@ pub use parallel::{ParallelFrames, PreparedInput};
 
 use scancraft_core::{BackProjection, DepthMap, EdgeFilter, Point3D, PointCloud, SensorFrame, Transform};
 use scancraft_driver::{LightSource, ScanConfig, TrackingMode, TurntableMode};
+use glam::Vec3;
+pub use scancraft_slam::FrameFill;
 use scancraft_slam::{HintKind, JointVerdict, PoseHint, Tracker, TrackingState, TrackingStatus};
 pub use turntable::{RegionBase, TurntableConfig, TurntableFilter, TurntableRegion, TurntableState};
 
@@ -69,8 +71,7 @@ pub enum PreparedGeometry {
     /// used by visibility checks, colour association and free-space carving. `None`: matched, and
     /// nothing lies in the depth window; the sequential stage must not match the frame again.
     Stereo(Option<FrameGeometry>),
-    /// As `Stereo`, with the frame's [`DepthSource::take_fill`] surface and the depth image that
-    /// holds both (`None`: there is no fill).
+    /// As `Stereo`, with what [`DepthSource::take_fill`] is made from.
     StereoFilled(Option<hybrid::HybridGeometry>),
 }
 
@@ -122,6 +123,18 @@ impl FramePreparer for PipelinePreparer {
 /// ([`PassPipeline::process_object`]).
 pub type ObjectCut<'a> = &'a dyn Fn(&DepthMap) -> Option<DepthMap>;
 
+/// Which points (sensor frame) of the frame just processed to keep.
+pub type PointFilter = Box<dyn Fn(Vec3) -> bool + Send + Sync>;
+
+/// `fill` without the points that `keep` refuses.
+pub(crate) fn filtered(fill: FrameFill, keep: PointFilter) -> FrameFill {
+    Box::new(move || {
+        let mut cloud = fill();
+        cloud.points.retain(|p| keep(Vec3::from(p.position)));
+        cloud
+    })
+}
+
 /// Turns sensor frames into geometry: on-device depth, host stereo, laser-line triangulation.
 pub trait DepthSource: Send {
     fn name(&self) -> &'static str;
@@ -137,14 +150,15 @@ pub trait DepthSource: Send {
     }
     /// Surface of the frame just processed that is fused with it but takes no part in finding its
     /// pose, nor in the visibility check: measured less well than the rest (Hybrid HD: dark paint
-    /// placed by the dots alone). Asked right after the frame's geometry; empty by default.
-    fn take_fill(&mut self) -> PointCloud {
-        PointCloud::new()
+    /// too faint for its fringes). Asked right after the frame's geometry, with the same frame, and only
+    /// where the frame may keep it; the work is left to whoever calls it. `None` by default.
+    fn take_fill(&mut self, _frame: &SensorFrame) -> Option<FrameFill> {
+        None
     }
-    /// The object alone, from the `geometry` of the frame just processed: its cloud with the cut
+    /// The object alone, from the `geometry` of the `frame` just processed: its cloud with the cut
     /// depth image, and the whole depth image they were cut from. `None`: nothing of the object is
     /// there, or this source has no depth image to cut ([`Self::cuts_objects`]).
-    fn object_geometry(&mut self, _geometry: FrameGeometry, _cut: ObjectCut) -> Option<(FrameGeometry, DepthMap)> {
+    fn object_geometry(&mut self, _frame: &SensorFrame, _geometry: FrameGeometry, _cut: ObjectCut) -> Option<(FrameGeometry, DepthMap)> {
         None
     }
     /// Whether [`object_geometry`](Self::object_geometry) works for frames of this source.
@@ -249,10 +263,12 @@ pub trait DepthSource: Send {
     fn pose_led(&self) -> bool {
         false
     }
-    /// Leaves what lies under the plane of the turntable region ([`turntable::RegionBase`]) out of a
-    /// cloud that has to find its own pose: a round disc looks the same at every angle, and a fit
-    /// slides around on it.
-    fn drop_base(&self, _cloud: &mut PointCloud) {}
+    /// What lies above the plane of the turntable region ([`turntable::RegionBase`]). The rest is left out
+    /// of a cloud that has to find its own pose: a round disc looks the same at every angle, and a fit
+    /// slides around on it. `None`: there is no such plane.
+    fn above_base(&self) -> Option<PointFilter> {
+        None
+    }
     /// The markers the pose estimator found in the frame just processed (marker passes). Laser
     /// lines calibrate and check their light planes with them.
     fn observe_markers(&mut self, _markers: &[scancraft_laser::MarkerHint]) {}
@@ -750,7 +766,7 @@ impl DepthSource for OnDeviceDepth {
         true
     }
 
-    fn object_geometry(&mut self, geometry: FrameGeometry, cut: ObjectCut) -> Option<(FrameGeometry, DepthMap)> {
+    fn object_geometry(&mut self, _: &SensorFrame, geometry: FrameGeometry, cut: ObjectCut) -> Option<(FrameGeometry, DepthMap)> {
         let whole = geometry.depth?;
         let depth = cut(&whole)?;
         let cloud = self.cloud_of_depth(&depth)?;
@@ -1272,7 +1288,9 @@ impl PassPipeline {
             Some(p) if p.geometry_prepared => p.geometry.take().and_then(|g| self.depth.process_prepared(frame, g)),
             _ => self.depth.process(frame),
         };
-        let mut fill = self.depth.take_fill();
+        // (An object's cut depth image has it already. It copies the frame's pictures: only where it can be used.)
+        let fills = object.is_none() && fuse && fuse_depth.is_none() && !pose_led && geometry.is_some();
+        let mut fill = (fills && tracker.next_keeps_fill()).then(|| self.depth.take_fill(frame)).flatten();
         drop(_s);
         if !had_turntable_volume && self.depth.turntable_object_volume().is_some() {
             tracker.reset_support_history();
@@ -1315,10 +1333,9 @@ impl PassPipeline {
         // The depth image before the cut, when only the object is tracked.
         let mut whole = None;
         if let Some(cut) = object {
-            let (cut_geometry, uncut) = self.depth.object_geometry(geometry, cut)?;
+            let (cut_geometry, uncut) = self.depth.object_geometry(frame, geometry, cut)?;
             geometry = cut_geometry;
             whole = Some(uncut);
-            fill = PointCloud::new();
         }
         let fuse = fuse && !(near && self.turntable_state() == Some(TurntableState::NoSupport));
         let full_cloud = self.depth.registration_view(&mut geometry);
@@ -1379,8 +1396,10 @@ impl PassPipeline {
         // confirmed yet) or a frame without markers would start a world of its own.
         let fixed = hint.is_some_and(|h| h.kind == HintKind::Fixed);
         if !fixed {
-            self.depth.drop_base(&mut geometry.cloud);
-            self.depth.drop_base(&mut fill);
+            if let Some(keep) = self.depth.above_base() {
+                geometry.cloud.points.retain(|p| keep(Vec3::from(p.position)));
+                fill = fill.map(|f| filtered(f, keep));
+            }
         }
         let waits_for_map = self.tracks_marker_map() && !tracker.has_model() && !fixed;
         // Locating by markers (Continue Pass, Same Position with the set-up's markers): only a
@@ -1406,7 +1425,7 @@ impl PassPipeline {
         let recovery_only = recovery_only || self.depth.turntable_recovery_only();
         let fuse = fuse && !recovery_only;
         let deferred_fixed = defer && fixed && !waits_for_map && fuse;
-        tracker.set_frame_fill(&PointCloud::new());
+        tracker.set_frame_fill(None);
         if defer && !deferred_fixed {
             // No marker pose to place the waiting frames with: they go where the last motion
             // takes them, before this frame is handled as before.
@@ -1421,7 +1440,7 @@ impl PassPipeline {
         let carries_backfill = !backfill.is_empty();
         // (The object mask of a split frame was not applied to the fill.)
         if fuse && fuse_depth.is_none() && !deferred_fixed && !pose_led {
-            tracker.set_frame_fill(&fill);
+            tracker.set_frame_fill(fill);
         }
         let colour_pose = !pose_led && self.pose.as_ref().is_some_and(|p| p.is_colour() && !p.pose_required());
         // The absence of a pose hint does not turn a marker or laser pass into Feature.
@@ -1831,12 +1850,12 @@ pub fn dot_place_default(config: &ScanConfig) -> bool {
 }
 
 /// What a Hybrid HD capture does with pixels whose fringes are too weak to read: in a pass that
-/// fuses into one layer ([`one_layer_default`]) the speckle match, which found them already, gives
-/// surface there. It is fused, and never used to find the pose ([`DepthSource::take_fill`]). It is
-/// several times noisier, so a pass that does not average its frames goes without
-/// (`docs/reports/2026-12-26-hybrid-quality.md`).
+/// fuses into one layer ([`one_layer_default`]) the speckle match and the fringes of a small window
+/// read together give surface there (`docs/reports/2026-12-29-faint-stripes.md`). It is fused, and
+/// never used to find the pose ([`DepthSource::take_fill`]). A pass that does not average its frames
+/// goes without (`docs/reports/2026-12-26-hybrid-quality.md`).
 pub fn hybrid_dots_default(one_layer: bool) -> hybrid::DotFill {
-    if one_layer { hybrid::DotFill::WeakFringes } else { hybrid::DotFill::Off }
+    if one_layer { hybrid::DotFill::FaintFringes } else { hybrid::DotFill::Off }
 }
 
 /// The capture record's `hybrid_dots` entry for a session that ran with `dots`.
@@ -1844,6 +1863,7 @@ pub fn hybrid_dots_record(dots: hybrid::DotFill) -> &'static str {
     match dots {
         hybrid::DotFill::Off => "off",
         hybrid::DotFill::WeakFringes => "weak_fringes",
+        hybrid::DotFill::FaintFringes => "faint_fringes",
     }
 }
 
@@ -1854,7 +1874,7 @@ pub fn hybrid_dots_recorded(settings: &serde_json::Value) -> Result<hybrid::DotF
     use hybrid::DotFill;
     match settings.get("hybrid_dots") {
         None | Some(serde_json::Value::Null) => Ok(DotFill::Off),
-        Some(v) => [DotFill::Off, DotFill::WeakFringes]
+        Some(v) => [DotFill::Off, DotFill::WeakFringes, DotFill::FaintFringes]
             .into_iter()
             .find(|d| v.as_str() == Some(hybrid_dots_record(*d)))
             .ok_or_else(|| format!("unknown hybrid_dots {v}")),
@@ -2398,10 +2418,10 @@ mod tests {
     fn a_session_says_what_it_did_with_weak_fringes_and_an_old_one_dropped_them() {
         use super::hybrid::DotFill;
         use super::{hybrid_dots_default, hybrid_dots_record, hybrid_dots_recorded};
-        for dots in [DotFill::Off, DotFill::WeakFringes] {
+        for dots in [DotFill::Off, DotFill::WeakFringes, DotFill::FaintFringes] {
             assert_eq!(hybrid_dots_recorded(&serde_json::json!({ "hybrid_dots": hybrid_dots_record(dots) })), Ok(dots));
         }
-        assert_eq!((hybrid_dots_default(true), hybrid_dots_default(false)), (DotFill::WeakFringes, DotFill::Off));
+        assert_eq!((hybrid_dots_default(true), hybrid_dots_default(false)), (DotFill::FaintFringes, DotFill::Off));
         assert_eq!(super::PipelineOptions::default().hybrid_dots, DotFill::Off);
         assert_eq!(hybrid_dots_recorded(&serde_json::json!({ "min_mm": 150.0 })), Ok(DotFill::Off), "captured before the rule");
         assert_eq!(hybrid_dots_recorded(&serde_json::Value::Null), Ok(DotFill::Off));

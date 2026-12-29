@@ -4531,6 +4531,10 @@ impl ScanCraftApp {
             self.highlight = None;
             return;
         };
+        // The same while its last points are being worked out: the window does not wait for them.
+        if !kf.is_complete() {
+            return;
+        }
         let colour = scancraft_core::ColorRgba::new(colour[0], colour[1], colour[2], 255);
         let points: Vec<_> = project::place(kf.world_points(), &p.meta.transform).into_iter().map(|p| p.with_color(colour)).collect();
         drop(tracker);
@@ -20660,7 +20664,7 @@ pub(crate) mod tests {
         assert!(!rules(&app).merge_by_column);
         let settings: Vec<serde_json::Value> = capture_of(&app, id).lock().unwrap().record.captures.iter().map(|c| c.settings.clone()).collect();
         let said: Vec<_> = settings.iter().map(|s| (s["hybrid_dots"].as_str(), s["one_layer_fusion"].as_bool())).collect();
-        assert_eq!(said, vec![(Some("weak_fringes"), Some(true)), (Some("off"), Some(false))]);
+        assert_eq!(said, vec![(Some("faint_fringes"), Some(true)), (Some("off"), Some(false))]);
         // Any other mode says nothing about it.
         app.scan_config.light = plain.light;
         let other = capture_pass(&mut app, plain, 4);
@@ -23319,30 +23323,7 @@ pub(crate) mod tests {
     }
 
     fn scan_update(points: Vec<Point3D>) -> ScanUpdate {
-        ScanUpdate {
-            ai_held: false,
-            auto_turntable: false,
-            ir_image: None,
-            depth_image: None,
-            color_image: None,
-            distance_mm: None,
-            distance_samples_mm: Vec::new(),
-            near_hold: false,
-            distance_window_mm: None,
-            turntable_state: None,
-            tracking: None,
-            new_points: points,
-            keyframes: Vec::new(),
-            rgb_keyframes: Vec::new(),
-            ai_mask_overlay: None,
-            ai_status: None,
-            color_frame_index: None,
-            overlay: None,
-            rates: None,
-            track_basis: None,
-            turntable_region: None,
-            capture_files_dirty: false,
-        }
+        ScanUpdate { new_points: points, ..Default::default() }
     }
 
     /// A running capture of a new, empty pass `id` (the others hidden as at a real start),

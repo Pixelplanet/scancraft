@@ -667,7 +667,8 @@ impl Tracker {
             .iter()
             .filter(|k| k.keyframe && !k.discarded)
             .filter_map(|k| {
-                let outline = Outline::of(k.points.iter().step_by(1 + k.points.len() / 300).map(|p| p.p.into()))?;
+                let points: Vec<_> = k.stored_points().collect();
+                let outline = Outline::of(points.iter().step_by(1 + points.len() / 300).map(|p| p.p.into()))?;
                 Some((outline.unlike(&frame), k, outline))
             })
             .collect();

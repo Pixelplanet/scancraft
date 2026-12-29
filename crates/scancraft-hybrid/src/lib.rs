@@ -13,6 +13,7 @@
 //! meant to be replaced by the shared matcher (`scancraft-stereo`) once that lands. The phase
 //! refinement in [`hybrid_depth`] only needs a coarse disparity within ±1.5 px.
 
+mod faint;
 pub mod movement;
 pub mod phase;
 pub mod stereo;
@@ -34,6 +35,10 @@ pub enum DotFill {
     /// The depth of the speckle match alone where the fringes are too weak to read (dark paint, far
     /// or slanted surface). A pixel with readable fringes that disagree still gives nothing.
     WeakFringes,
+    /// As [`WeakFringes`](Self::WeakFringes), but there the fringes of a small window are read
+    /// together, and the surface is continued into dark spots the speckle match left empty
+    /// (`faint.rs`, `docs/reports/2026-12-29-faint-stripes.md`).
+    FaintFringes,
 }
 
 #[derive(Debug, Clone)]
@@ -104,17 +109,65 @@ pub fn hybrid_depth_filled(left: &RgbImage, right: &RgbImage, fringes: Option<&F
 }
 
 /// [`hybrid_depth_filled`] and, with [`HybridParams::follow_movement`], how far the movement took the
-/// fringes from the speckle. Whoever sees the pictures in order hands both maps to
-/// [`Movement::drop_doubtful`].
+/// fringes from the speckle. Whoever sees the pictures in order asks [`Movement::doubtful`] what to
+/// drop from both maps.
 ///
 /// Both maps then show the scene at the time of the fringes.
 pub fn hybrid_depth_moving(left: &RgbImage, right: &RgbImage, fringes: Option<&FringeImages>, rig: &StereoRig, params: &HybridParams) -> (DepthMap, Option<DepthMap>, Option<Movement>) {
+    let (placed, pending, movement) = hybrid_depth_pending(left, right, fringes, rig, params);
+    (placed, pending.map(|f| f.depth(left, right, fringes, rig, params)), movement)
+}
+
+/// [`hybrid_depth_moving`] with the second map still to be worked out: that takes half as long again
+/// as all the rest, and a scan needs it for few of its pictures.
+pub fn hybrid_depth_pending(left: &RgbImage, right: &RgbImage, fringes: Option<&FringeImages>, rig: &StereoRig, params: &HybridParams) -> (DepthMap, Option<PendingFill>, Option<Movement>) {
     if !params.fast_coarse {
         return (hybrid_depth(left, right, fringes, rig, params), None, None);
     }
-    let (placed, filled, movement) = fast_disparity(left, right, fringes, rig, params);
-    let depth = |d: &[f32]| disparity_to_depth(d, left.width, left.height, rig, params);
-    (depth(&placed), filled.map(|d| depth(&d)), movement)
+    let (placed, pending, movement) = fast_disparity(left, right, fringes, rig, params);
+    let depth = disparity_to_depth(pending.as_ref().map_or(&placed, |f| &f.placed), left.width, left.height, rig, params);
+    (depth, pending, movement)
+}
+
+/// The second map of [`hybrid_depth_pending`], before the work.
+pub struct PendingFill {
+    /// Disparity by the fringes where a pixel can read them, else by the speckle match, not checked yet.
+    disparity: Vec<f32>,
+    /// The first map's.
+    placed: Vec<f32>,
+    /// Fringe amplitude of the left picture.
+    modulation: Vec<f32>,
+    movement: Option<Movement>,
+}
+
+impl PendingFill {
+    /// The map, given what [`hybrid_depth_pending`] was given.
+    pub fn depth(&self, left: &RgbImage, right: &RgbImage, fringes: Option<&FringeImages>, rig: &StereoRig, params: &HybridParams) -> DepthMap {
+        disparity_to_depth(&self.disparity((left, right), fringes, params), left.width, left.height, rig, params)
+    }
+
+    /// Whether a pixel of that map is one the first map lacks.
+    pub fn adds(&self, i: usize) -> bool {
+        self.placed[i].is_nan()
+    }
+
+    fn disparity(&self, speckle: (&RgbImage, &RgbImage), fringes: Option<&FringeImages>, p: &HybridParams) -> Vec<f32> {
+        use rayon::prelude::*;
+        let (w, h) = (speckle.0.width as usize, speckle.0.height as usize);
+        let checked = median_filter_check(&self.disparity, w, h, p.median_tolerance_px);
+        let faint = fringes.filter(|_| p.dot_fill == DotFill::FaintFringes).and_then(|f| {
+            let known = faint::Known { disparity: &checked, placed: &self.placed, modulation: &self.modulation, min_modulation: p.min_modulation, width: w, height: h };
+            faint::fill(&known, speckle, f, |x, y| self.movement.as_ref().map_or(0.0, |m| m.at(x, y)))
+        });
+        match faint {
+            Some(d) => {
+                let mut kept = median_filter_check(&d, w, h, p.median_tolerance_px);
+                kept.par_iter_mut().zip(&self.placed).with_min_len(8192).filter(|(_, p)| !p.is_nan()).for_each(|(k, p)| *k = *p);
+                kept
+            }
+            None => fit_dots(&checked, &self.placed, w, h),
+        }
+    }
 }
 
 /// Speckle-only stereo: rectified pair + rig -> depth. The swap point for `scancraft-stereo`.
@@ -184,10 +237,11 @@ thread_local! {
 /// speckle pair. Where fringes are present, each pixel is then placed by its fringe phase, found
 /// within 1.5 px of the speckle match (the fringe period is several pixels, so the speckle match
 /// selects the right fringe); pixels without a usable phase are dropped, as in the sweep path.
-/// The second map has them filled in ([`HybridParams::dot_fill`]).
-fn fast_disparity(left: &RgbImage, right: &RgbImage, fringes: Option<&FringeImages>, rig: &StereoRig, p: &HybridParams) -> (Vec<f32>, Option<Vec<f32>>, Option<Movement>) {
+/// They are left for the fill ([`HybridParams::dot_fill`]), which then holds the first map as well.
+fn fast_disparity(left: &RgbImage, right: &RgbImage, fringes: Option<&FringeImages>, rig: &StereoRig, p: &HybridParams) -> (Vec<f32>, Option<PendingFill>, Option<Movement>) {
     let _prof = scancraft_core::prof::span("hybrid.fast");
     let (w, h) = (left.width as usize, left.height as usize);
+    let faint = p.dot_fill == DotFill::FaintFringes && fringes.is_some();
     let d_min = rig.disparity_from_depth(p.max_mm).floor() as i32 - 1;
     let d_max = rig.disparity_from_depth(p.min_mm).ceil() as i32 + 1;
     let params = scancraft_stereo::SgmParams {
@@ -197,45 +251,55 @@ fn fast_disparity(left: &RgbImage, right: &RgbImage, fringes: Option<&FringeImag
         ..Default::default()
     };
     let matching = scancraft_core::prof::span("hybrid.coarse");
-    let prior = MATCHER.with(|m| m.borrow_mut().compute(&left.data, &right.data, w, h, &params));
+    // The fainter speckle is for the fill alone: what tracking uses does not change by it.
+    let fainter = faint.then(|| p.min_texture.min(faint::MIN_TEXTURE));
+    let (prior, fainter) = MATCHER.with(|m| m.borrow_mut().compute_both(&left.data, &right.data, w, h, &params, fainter));
     drop(matching);
     let phase = scancraft_core::prof::span("hybrid.phase");
     let phases = fringes.and_then(|f| Some((PhaseMap::from_images(&f.left)?, PhaseMap::from_images(&f.right)?)));
     let phases = phases.filter(|(pl, _)| pl.width == w && pl.height == h);
     drop(phase);
-    let Some((pl, pr)) = &phases else {
+    let Some((pl, pr)) = phases else {
         return (median_filter_check(&prior.data, w, h, p.median_tolerance_px), None, None);
     };
-    let movement = p.follow_movement.then(|| Movement::measure(&prior.data, pl, pr, p.min_modulation));
+    let movement = p.follow_movement.then(|| Movement::measure(&prior.data, &pl, &pr, p.min_modulation));
     let shift = |x: usize, y: usize| movement.as_ref().map_or(0.0, |m| m.at(x, y));
+    // Where the fringes put a pixel whose speckle match is `d`, if it can read them.
+    let by_phase = |x: usize, y: usize, d: f32| {
+        let i = y * w + x;
+        if d.is_nan() || pl.modulation[i] < p.min_modulation {
+            return None;
+        }
+        let guess = x as f32 - (d + shift(x, y));
+        find_equal_phase(&pr, y, pl.phase[i], guess, (guess - 2.0).floor() as isize, (guess + 2.0).ceil() as isize, p.min_modulation)
+            .filter(|xr| (xr - guess).abs() <= movement::PHASE_REACH_PX)
+            .map(|xr| x as f32 - xr)
+    };
     let mut disparity = vec![f32::NAN; w * h];
     use rayon::prelude::*;
     disparity.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
         for (x, out) in row.iter_mut().enumerate() {
-            let i = y * w + x;
-            let d = prior.data[i];
-            if d.is_nan() {
-                continue;
-            }
-            if pl.modulation[i] < p.min_modulation {
-                continue;
-            }
-            let guess = x as f32 - (d + shift(x, y));
-            if let Some(xr) = find_equal_phase(pr, y, pl.phase[i], guess, (guess - 2.0).floor() as isize, (guess + 2.0).ceil() as isize, p.min_modulation)
-                .filter(|xr| (xr - guess).abs() <= movement::PHASE_REACH_PX)
-            {
-                *out = x as f32 - xr;
-            }
+            *out = by_phase(x, y, prior.data[y * w + x]).unwrap_or(f32::NAN);
         }
     });
     let placed = median_filter_check(&disparity, w, h, p.median_tolerance_px);
-    let filled = (p.dot_fill == DotFill::WeakFringes).then(|| {
-        disparity.par_iter_mut().zip(&prior.data).zip(&pl.modulation).enumerate().with_min_len(8192)
-            .filter(|(_, (_, m))| **m < p.min_modulation)
-            .for_each(|(i, ((out, d), _))| *out = *d + shift(i % w, i / w));
-        fit_dots(&median_filter_check(&disparity, w, h, p.median_tolerance_px), &placed, w, h)
+    if p.dot_fill == DotFill::Off {
+        return (placed, None, movement);
+    }
+    // For the fill, also what the fainter speckle found: placed by the fringes where they can be read.
+    let more = &fainter.as_ref().unwrap_or(&prior).data;
+    disparity.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
+        for (x, out) in row.iter_mut().enumerate() {
+            let i = y * w + x;
+            if pl.modulation[i] < p.min_modulation {
+                *out = more[i] + shift(x, y);
+            } else if prior.data[i].is_nan() {
+                *out = by_phase(x, y, more[i]).unwrap_or(f32::NAN);
+            }
+        }
     });
-    (placed, filled, movement)
+    let pending = PendingFill { disparity, placed, modulation: pl.modulation, movement: movement.clone() };
+    (Vec::new(), Some(pending), movement)
 }
 
 /// Half width (pixels) of the window a pixel placed by the dots is fitted in: at the working
@@ -430,7 +494,7 @@ mod tests {
 
     /// Renders a synthetic rectified scene: a plane at depth z(x) seen by a verged rig, with a
     /// random dot texture and 4-step fringes attached to the surface (projector coordinate).
-    fn render(rig: &StereoRig, z_of_x: impl Fn(f32) -> f32) -> (RgbImage, RgbImage, FringeImages) {
+    pub(crate) fn render(rig: &StereoRig, z_of_x: impl Fn(f32) -> f32) -> (RgbImage, RgbImage, FringeImages) {
         let (w, h) = (rig.width as usize, rig.height as usize);
         // Surface coordinate s (mm along x at the surface) -> texture.
         let dots = |s: f32, y: usize| -> f32 {
@@ -476,7 +540,7 @@ mod tests {
         (left, right, FringeImages { left: fl, right: fr })
     }
 
-    fn rig() -> StereoRig {
+    pub(crate) fn rig() -> StereoRig {
         StereoRig {
             width: 320,
             height: 40,
@@ -578,11 +642,11 @@ mod tests {
         }
     }
 
-    /// How many of the pixels of `depth` in columns `from..to` stay after [`Movement::drop_doubtful`], and their
+    /// How many of the pixels of `depth` in columns `from..to` stay after [`Movement::doubtful`], and their
     /// median depth.
     fn kept(now: &(DepthMap, Option<DepthMap>, Option<Movement>), before: Option<(&Movement, u64)>, from: u32, to: u32) -> (f32, f32) {
         let mut depth = now.0.clone();
-        now.2.as_ref().unwrap().drop_doubtful(before, &mut [&mut depth]);
+        now.2.as_ref().unwrap().doubtful(before).inspect(|d| d.drop_from(&mut depth));
         let count = |d: &DepthMap| -> Vec<f32> { (8..d.height - 8).flat_map(|y| (from..to).map(move |x| (x, y))).filter_map(|(x, y)| d.get_depth_mm(x, y)).collect() };
         let mut z = count(&depth);
         z.sort_by(f32::total_cmp);

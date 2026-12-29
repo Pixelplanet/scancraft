@@ -224,6 +224,8 @@ pub struct WorkerConfig {
 const MASK_STARVED_MIN_FRAMES: u32 = 5;
 const MASK_STARVED_TIME: std::time::Duration = std::time::Duration::from_secs(6);
 const MASK_STARVED_HOST_TIME: std::time::Duration = std::time::Duration::from_secs(20);
+/// How often a worker that gets no frames looks whether surface was merged since the scan was paused.
+const PAUSE_LOOK: std::time::Duration = std::time::Duration::from_millis(250);
 
 /// The colour-geometry capture version new passes run and record (S6 of the colour-geometry
 /// plan, `docs/reports/2026-12-21-colour-geometry-s1.md`): 0 = off, 1 = S1 (colour keyframes
@@ -845,7 +847,30 @@ pub async fn scan_worker_in(
         // never ran until the capture ended (dev build 2026-12-20a: nothing shown in a 38 s pass).
         tokio::task::yield_now().await;
         let waited = scancraft_core::prof::span("worker.wait_for_frame");
-        let Some(FeedFrame { mut frame, prepared, host_ms, received }) = feed.next(&mut frames, capture.as_ref()).await else {
+        let next = loop {
+            tokio::select! {
+                biased;
+                next = feed.next(&mut frames, capture.as_ref()) => break next,
+                _ = tokio::time::sleep(PAUSE_LOOK) => {}
+            }
+            // A paused scanner sends no frames: what is still being merged is shown from here.
+            if !paused.load(Ordering::Relaxed) || ui.capacity() == 0 {
+                continue;
+            }
+            let Ok(mut tracker) = tracker.lock() else { continue };
+            let (new_points, keyframes) = flush_late_fusion(&mut pipeline, &mut tracker, capture.as_ref());
+            carried_points.extend(new_points);
+            carried_keyframes.extend(keyframes);
+            if !carried_points.is_empty() || !carried_keyframes.is_empty() {
+                let _ = ui.try_send(ScanUpdate {
+                    turntable_state: pipeline.turntable_state(),
+                    new_points: std::mem::take(&mut carried_points),
+                    keyframes: std::mem::take(&mut carried_keyframes),
+                    ..Default::default()
+                });
+            }
+        };
+        let Some(FeedFrame { mut frame, prepared, host_ms, received }) = next else {
             break WorkerEndReason::StreamEnded;
         };
         drop(waited);
@@ -1450,9 +1475,8 @@ fn flush_late_fusion(
     tracker: &mut scancraft_slam::Tracker,
     capture: Option<&(crate::capture::SharedCapture, usize)>,
 ) -> (Vec<scancraft_core::Point3D>, Vec<KeyframeInfo>) {
-    if !pipeline.flush_deferred(tracker) {
-        return (Vec::new(), Vec::new());
-    }
+    pipeline.flush_deferred(tracker);
+    // Also without such a frame: the merging may still have been behind when the scan was paused.
     let mut points = tracker.take_new_points();
     pipeline.colorize(&mut points);
     if let Some((c, seg)) = capture {
@@ -1959,6 +1983,27 @@ mod tests {
     }
 
     #[test]
+    fn what_is_merged_only_after_a_pause_is_shown_without_another_frame() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let config = scancraft_driver::ScanConfig::default();
+        let (tracker, paused) = (new_tracker(&worker_config()), Arc::new(AtomicBool::new(false)));
+        let (send, frames) = mpsc::channel(8);
+        let (ui, mut updates) = mpsc::channel(8);
+        rt.spawn(scan_worker(frames, ui, worker_config(), config.clone(), tracker, paused.clone(),
+            Arc::new(LiveAiState::with_backend(Arc::new(BrokenBackend))), None, MarkerPlan::default()));
+        rt.block_on(async {
+            send.send(MockDevice::scan_frame(&config, &MockMotion::default(), 1)).await.unwrap();
+            // The frame's own update is sent before its surface is merged.
+            let mut shown = updates.recv().await.unwrap().new_points.len();
+            paused.store(true, Ordering::Relaxed);
+            while shown == 0 {
+                let update = tokio::time::timeout(std::time::Duration::from_secs(30), updates.recv()).await;
+                shown = update.expect("shown during the pause").unwrap().new_points.len();
+            }
+        });
+    }
+
+    #[test]
     fn a_paused_feed_passes_frames_on_without_preparing_them() {
         let rt = tokio::runtime::Runtime::new().unwrap();
         let (feed, starts, _capture) = slow_feed(1, 2, 4);
@@ -2248,6 +2293,7 @@ mod tests {
     /// Feed a private recording at camera cadence through the real latest-frame
     /// channel, including previews and asynchronous fusion. No device I/O. With the rules of a new
     /// pass; `SCANCRAFT_SPEED_RULES=old` runs without the one-layer fusion and the dot fill.
+    /// `SCANCRAFT_SPEED_DOTS=weak`: dark paint by the dots alone, as before the faint fringes.
     /// `SCANCRAFT_SPEED_FRAMES`: how many frames (default 240).
     #[test]
     #[ignore = "set SCANCRAFT_SPEED_PASS to a recorded Hybrid HD pass"]
@@ -2279,7 +2325,10 @@ mod tests {
             min_mm: meta["settings"]["min_mm"].as_f64().unwrap_or(150.) as f32,
             max_mm: meta["settings"]["max_mm"].as_f64().unwrap_or(450.) as f32,
             one_layer: new_rules && scancraft_pipeline::one_layer_default(&config),
-            hybrid_dots: scancraft_pipeline::hybrid_dots_default(new_rules && scancraft_pipeline::one_layer_default(&config)),
+            hybrid_dots: match std::env::var("SCANCRAFT_SPEED_DOTS").as_deref() {
+                Ok("weak") => scancraft_pipeline::hybrid::DotFill::WeakFringes,
+                _ => scancraft_pipeline::hybrid_dots_default(new_rules && scancraft_pipeline::one_layer_default(&config)),
+            },
             wide_dots: new_rules && scancraft_pipeline::wide_dots_default(&config),
             dot_place: new_rules && scancraft_pipeline::dot_place_default(&config),
             ..worker_config()

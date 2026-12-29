@@ -9,7 +9,7 @@
 //!
 //! The phase repeats every ~13 px, so a picture alone cannot tell a disagreement of 9 px from one
 //! of -4 px. The picture before can: the speckle's change since then says which way the surface
-//! goes ([`Movement::drop_doubtful`]).
+//! goes ([`Movement::doubtful`]).
 
 use crate::phase::{wrap, PhaseMap};
 use scancraft_core::DepthMap;
@@ -184,28 +184,34 @@ impl Movement {
         }
     }
 
-    /// Empties `maps` where the disagreement may be a whole fringe period away from the measured one,
-    /// judged tile by tile, so an object that moves before a still wall stands for itself. `before` is
-    /// the picture before and how many ms ago it was. Returns whether anything was emptied.
-    pub fn drop_doubtful(&self, before: Option<(&Self, u64)>, maps: &mut [&mut DepthMap]) -> bool {
+    /// Where the disagreement may be a whole fringe period away from the measured one, judged tile by
+    /// tile, so an object that moves before a still wall stands for itself. `before` is the picture before
+    /// and how many ms ago it was. `None`: nowhere.
+    pub fn doubtful(&self, before: Option<(&Self, u64)>) -> Option<Doubtful> {
         let trusted = self.trusted(before);
         let mut kept = self.measured.clone();
         for (m, _) in kept.iter_mut().zip(trusted).filter(|(m, trusted)| m.is_finite() && !trusted) {
             *m = f32::INFINITY;
         }
-        if !kept.iter().any(|m| m.is_infinite()) {
-            return false;
-        }
         // Infinite wherever a doubtful tile has a say, also through a filled one.
-        let kept = Self { filled: fill(&kept, tiles(self.width), tiles(self.height)), measured: Vec::new(), speckle: Vec::new(), ..*self };
-        for map in maps {
-            for (i, v) in map.data.iter_mut().enumerate().filter(|(_, v)| **v != 0) {
-                if !kept.at(i % self.width, i / self.width).is_finite() {
-                    *v = 0;
-                }
+        kept.iter().any(|m| m.is_infinite()).then(|| {
+            Doubtful(Self { filled: fill(&kept, tiles(self.width), tiles(self.height)), measured: Vec::new(), speckle: Vec::new(), ..*self })
+        })
+    }
+}
+
+/// The parts of a picture whose movement is not known well enough ([`Movement::doubtful`]).
+#[derive(Debug, Clone)]
+pub struct Doubtful(Movement);
+
+impl Doubtful {
+    /// Empties `map`, one of that picture, there.
+    pub fn drop_from(&self, map: &mut DepthMap) {
+        for (i, v) in map.data.iter_mut().enumerate().filter(|(_, v)| **v != 0) {
+            if !self.0.at(i % self.0.width, i / self.0.width).is_finite() {
+                *v = 0;
             }
         }
-        true
     }
 }
 

@@ -32,6 +32,7 @@ pub use landmark_depth::{read_depths, DepthReading, DepthSighting, LandmarkDepth
 pub use landmark_depth::surface_between;
 use point_to_plane::{align, PlaneTarget};
 use rayon::prelude::*;
+use std::sync::{Arc, OnceLock};
 pub use carve::FreeSpaceView;
 pub use place::{poses_key, PictureFeature, PlaceFrame};
 pub use point_to_plane::{align_joint, AlignResult, ColourTerms, JointDiag, JointResult};
@@ -193,7 +194,11 @@ pub struct Keyframe {
     pub keyframe: bool,
     imu: Option<Quat>,
     centroid: Vec3,
+    /// (Read back from a file also those of the fill.)
     points: Vec<PackedPoint>,
+    /// The points of the fill of a frame of this session ([`Tracker::set_frame_fill`]), here once they
+    /// are worked out.
+    fill: Option<Arc<OnceLock<Vec<PackedPoint>>>>,
     /// Coarser registration sample at capture time (sensor frame), so rebuild matches live tracking.
     registration: Vec<PackedPoint>,
     /// Free space this frame observed, so a rebuild carves exactly as live fusion did.
@@ -216,13 +221,21 @@ impl PackedPoint {
 
     /// A point of the frame's fill ([`Tracker::set_frame_fill`]) is stored with a normal of half
     /// the length: saved keyframes keep their form, and older versions read it as any other point.
-    fn fill(p: Vec3, n: Vec3) -> Self {
-        Self::new(p, n * 0.5)
+    /// A little longer with everything around it seen ([`carve::SeenPixels::all_around`]).
+    fn fill(p: Vec3, n: Vec3, all_around: bool) -> Self {
+        Self::new(p, n.normalize_or_zero() * if all_around { 0.65 } else { 0.5 })
+    }
+
+    fn length2(&self) -> i32 {
+        self.n.iter().map(|&v| (v as i32).pow(2)).sum()
     }
 
     fn is_fill(&self) -> bool {
-        let length2: i32 = self.n.iter().map(|&v| (v as i32).pow(2)).sum();
-        (1..95 * 95).contains(&length2)
+        (1..95 * 95).contains(&self.length2())
+    }
+
+    fn all_around(&self) -> bool {
+        (73 * 73..95 * 95).contains(&self.length2())
     }
 
     fn unpack(&self) -> (Vec3, Vec3) {
@@ -231,8 +244,19 @@ impl PackedPoint {
 }
 
 impl Keyframe {
+    /// (Without a fill that is still being worked out: asked right after the frame is stored.)
     pub fn point_count(&self) -> usize {
-        self.points.len()
+        self.points.len() + self.fill.as_ref().and_then(|fill| fill.get()).map_or(0, Vec::len)
+    }
+
+    /// Whether all its points are there: its fill may still be being worked out.
+    pub fn is_complete(&self) -> bool {
+        self.fill.as_ref().is_none_or(|fill| fill.get().is_some())
+    }
+
+    /// All points; waits for the fill if it is still being worked out (that never waits for a merge).
+    fn stored_points(&self) -> impl Iterator<Item = &PackedPoint> + '_ {
+        self.points.iter().chain(self.fill.iter().flat_map(|fill| fill.wait()))
     }
 
     /// Whether the tracker also treats this stored frame as a keyframe (re-location, seed views,
@@ -243,17 +267,15 @@ impl Keyframe {
 
     /// The frame's points placed in the world at its pose (e.g. to highlight it).
     pub fn world_points(&self) -> Vec<Point3D> {
-        self.points
-            .iter()
-            .map(|pp| {
-                let (p, n) = pp.unpack();
+        self.oriented()
+            .map(|(p, n)| {
                 Point3D::new(self.pose.transform_point3(p).to_array()).with_normal((self.pose.rotation * n).to_array())
             })
             .collect()
     }
 
     fn oriented(&self) -> impl Iterator<Item = (Vec3, Vec3)> + '_ {
-        self.points.iter().map(PackedPoint::unpack)
+        self.stored_points().map(PackedPoint::unpack)
     }
 
     /// The frame's points and normals in the sensor frame.
@@ -284,7 +306,7 @@ impl Keyframe {
 
     /// Everything stored about the frame, as plain data (for saving a pass).
     pub fn to_data(&self) -> KeyframeData {
-        KeyframeData { points: self.points.iter().map(|p| (p.p, p.n)).collect(), ..self.without_points() }
+        KeyframeData { points: self.stored_points().map(|p| (p.p, p.n)).collect(), ..self.without_points() }
     }
 
     /// [`to_data`](Self::to_data) without the points: enough to track against, not to fuse again.
@@ -319,6 +341,7 @@ impl Keyframe {
             imu: d.imu,
             centroid: d.centroid,
             points: d.points.into_iter().map(|(p, n)| PackedPoint { p, n }).collect(),
+            fill: None,
             registration: d.registration.into_iter().map(|(p, n)| PackedPoint { p, n }).collect(),
             view: d.view,
             coarse_voxels: d.coarse_voxels,
@@ -571,8 +594,13 @@ impl Default for TrackerConfig {
 /// The widest coarse support cell (fusion voxels) a rebuild accepts from stored keyframes (the
 /// default is 4, adapted widths are a few); the project reader limits it the same.
 const MAX_COARSE_VOXELS: i32 = 64;
+/// Works out a frame's fill ([`Tracker::set_frame_fill`]).
+pub type FrameFill = Box<dyn FnOnce() -> PointCloud + Send + Sync>;
 /// One stored frame in this many keeps its fill ([`Tracker::set_frame_fill`]).
 const FILL_EVERY: u64 = 3;
+
+/// Fills that may be waiting to be worked out (about 7 MB each).
+const FILLS_AT_ONCE: usize = 12;
 /// Views a seed surfel (surface of an earlier pass) counts as in the registration model.
 const SEED_VIEWS: u32 = 1000;
 /// Fewest registration surfels a frame needs to be aligned by ICP.
@@ -775,7 +803,7 @@ pub struct Tracker {
     /// cut of the frame (the registered depth image also holds the desk and the wall).
     fusion_depth_mm: Option<f32>,
     /// What [`set_frame_fill`](Self::set_frame_fill) handed over for the frame being registered.
-    fill_points: Vec<(Vec3, Vec3)>,
+    fill: Option<FrameFill>,
     /// Set by [`begin_locating`](Self::begin_locating): the tracker holds a model but does not
     /// know where the scanner is (a continued pass). Cleared on the first confirmed lock.
     locating: bool,
@@ -932,7 +960,7 @@ impl Tracker {
             pose_led: false,
             fusion_points: None,
             fusion_depth_mm: None,
-            fill_points: Vec::new(),
+            fill: None,
             locating: false,
             alike: None,
             alike_check: None,
@@ -1242,8 +1270,15 @@ impl Tracker {
     /// check or in the registration model. One stored frame in three keeps it: averaging needs no
     /// more, and the points cost time and room. Replaces what an earlier frame left. A model that
     /// does not fuse into one layer ([`SurfaceFilter::one_layer`]) ignores it.
-    pub fn set_frame_fill(&mut self, fill: &PointCloud) {
-        self.fill_points = fill.points.iter().map(|p| (Vec3::from(p.position), Vec3::from(p.normal))).filter(|(_, n)| n.length_squared() > 0.5).collect();
+    ///
+    /// Called only if the frame is stored and keeps it ([`next_keeps_fill`](Self::next_keeps_fill)).
+    pub fn set_frame_fill(&mut self, fill: Option<FrameFill>) {
+        self.fill = fill;
+    }
+
+    /// Whether the next frame that is stored keeps its fill ([`set_frame_fill`](Self::set_frame_fill)).
+    pub fn next_keeps_fill(&self) -> bool {
+        self.config.noise.surface.merge_by_column && self.next_keyframe_id % FILL_EVERY == 0
     }
 
     /// The frame's colour matches for the joint fit (stage S3). Cleared like the hint after
@@ -1698,8 +1733,8 @@ impl Tracker {
                 } else {
                     kf.registration.iter().map(PackedPoint::unpack).collect()
                 };
-                let of = |fill: bool| kf.points.iter().filter(|p| (with_fill && p.is_fill()) == fill).map(PackedPoint::unpack).collect();
-                (sample, self.fuse_job(&kf.pose, of(false), of(true), kf.view.clone()))
+                let (fill, points): (Vec<_>, Vec<_>) = kf.stored_points().copied().partition(|p| with_fill && p.is_fill());
+                (sample, self.fuse_job(&kf.pose, points.iter().map(PackedPoint::unpack).collect(), fill, kf.view.clone()))
             })
             .collect();
         // Synchronous, after any pending background merges, so the result is deterministic.
@@ -1819,12 +1854,16 @@ impl Tracker {
     /// Flying pixels are dropped as configured in [`NoiseConfig::edge_filter`].
     pub fn register_depth(&mut self, depth: &DepthMap, min_mm: f32, max_mm: f32) -> TrackingStatus {
         let cloud = depth.to_point_cloud_with(&BackProjection { min_mm, max_mm, edge: self.config.noise.edge_filter });
-        self.register(&cloud, depth.intrinsics.map(|k| (depth, k)))
+        let status = self.register(&cloud, depth.intrinsics.map(|k| (depth, k)));
+        self.fill = None;
+        status
     }
 
     /// Registers a sensor-frame point cloud (with normals) without the visibility check.
     pub fn register_frame(&mut self, frame: &PointCloud) -> TrackingStatus {
-        self.register(frame, None)
+        let status = self.register(frame, None);
+        self.fill = None;
+        status
     }
 
     /// General entry point for any depth source: sensor-frame points with normals, the depth image
@@ -1835,6 +1874,7 @@ impl Tracker {
         let status = self.register(frame, depth.and_then(|d| d.intrinsics.map(|k| (d, k))));
         self.hint = None;
         self.colour_constraints = None;
+        self.fill = None;
         status
     }
 
@@ -1865,6 +1905,7 @@ impl Tracker {
     /// trusted for them) but whose motion the tracker should still see, so the pose chain does
     /// not break. Without a model, or while a seed is still being located, it does nothing.
     pub fn register_track_only(&mut self, frame: &PointCloud, depth: Option<&DepthMap>, hint: Option<PoseHint>) -> TrackingStatus {
+        self.fill = None;
         if self.registration_model.is_empty() || self.is_locating() {
             return self.status(0, 0.0, 0.0, None, false);
         }
@@ -1964,6 +2005,7 @@ impl Tracker {
     /// state stays `Idle` (waiting for a first pose) and no lost frame is counted; after that the
     /// frame is lost.
     pub fn skip_frame_as_lost(&mut self) -> TrackingStatus {
+        self.fill = None;
         if self.registration_model.is_empty() {
             self.state = TrackingState::Idle;
             return self.status(0, 0.0, 0.0, None, false);
@@ -3423,24 +3465,41 @@ impl Tracker {
         keyframe: bool,
     ) -> u64 {
         let _store = scancraft_core::prof::span("slam.store_frame");
+        let keeps_fill = self.next_keeps_fill();
         let pose = self.current_pose;
-        let dense = self.fusion_points.as_deref().unwrap_or(dense);
+        // What is fused may hold earlier frames' points too: what this one saw is counted from its own.
+        let (own, dense) = (dense, self.fusion_points.as_deref().unwrap_or(dense));
         let view = if self.config.noise.carve { depth.and_then(|d| FreeSpaceView::from_depth(d, self.config.noise.carve_block_px)) } else { None };
         // A pose-led (laser) frame is already sparse along its line (one sample per image row,
         // ~0.2 mm apart at 300 mm): binning it into 0.3 mm cubes in the sensor frame keeps only
         // one point per cube and rounds off a 0.2-0.3 mm relief edge. Those frames keep their
         // samples; dense depth modes keep the thinning that merges repeated views.
-        let mut thinned = |points: &[(Vec3, Vec3)]| self.fusion_sampler.sample(self.config.fusion_voxel_mm, points);
-        let fused_points: Vec<(Vec3, Vec3)> = if self.pose_led && !laser_fusion_overrides().1 { dense.to_vec() } else { thinned(dense) };
-        let with_fill = self.config.noise.surface.merge_by_column && self.next_keyframe_id % FILL_EVERY == 0;
-        let fill = if with_fill { thinned(&self.fill_points) } else { Vec::new() };
+        let voxel_mm = self.config.fusion_voxel_mm;
+        let fused_points: Vec<(Vec3, Vec3)> = if self.pose_led && !laser_fusion_overrides().1 { dense.to_vec() } else { self.fusion_sampler.sample(voxel_mm, dense) };
+        // Worked out beside tracking: a frame that keeps its fill would take longer than the next one to come.
+        let fill = self.fill.take().filter(|_| keeps_fill).map(|fill| {
+            // Each holds its frame's pictures: a replay that outruns them waits here.
+            if let Some(earlier) = self.keyframes.iter().rev().filter_map(|k| k.fill.as_ref()).nth(FILLS_AT_ONCE - 1) {
+                earlier.wait();
+            }
+            let points = Arc::new(OnceLock::new());
+            let done = points.clone();
+            let seen = view.as_ref().map(|v| carve::SeenPixels::of(v, self.config.noise.carve_block_px, own));
+            fusion::on_a_fill_thread(move || {
+                let _s = scancraft_core::prof::span("slam.fill");
+                // Whatever happens here, there is a fill in the end: merging, saving and closing wait for it.
+                let made = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| fusion::thinned_fill(&fill(), voxel_mm, seen)));
+                let _ = done.set(made.unwrap_or_else(|_| {
+                    log::error!("working out a frame's fill panicked: the frame goes without");
+                    Vec::new()
+                }));
+            });
+            points
+        });
         // Quantise normals before both live fusion and storage so a rebuilt model gets the exact
         // same inputs (confidence and borderline surface decisions cannot drift on reload).
-        let mut packed: Vec<PackedPoint> = fused_points.iter().map(|&(p, n)| PackedPoint::new(p, n)).collect();
+        let packed: Vec<PackedPoint> = fused_points.iter().map(|&(p, n)| PackedPoint::new(p, n)).collect();
         let points: Vec<(Vec3, Vec3)> = packed.iter().map(PackedPoint::unpack).collect();
-        let packed_fill: Vec<PackedPoint> = fill.iter().map(|&(p, n)| PackedPoint::fill(p, n)).collect();
-        let fill: Vec<(Vec3, Vec3)> = packed_fill.iter().map(PackedPoint::unpack).collect();
-        packed.extend(packed_fill);
         let packed_reg: Vec<PackedPoint> = sample.iter().map(|&(p, n)| PackedPoint::new(p, n)).collect();
         let reg_points: Vec<(Vec3, Vec3)> = packed_reg.iter().map(PackedPoint::unpack).collect();
         // Tracking needs the registration model now; the fine surface is merged in the background.
@@ -3458,8 +3517,9 @@ impl Tracker {
             (new_coarse as f32 * ratio * ratio) as usize
         };
         let _s = scancraft_core::prof::span("slam.fuse_submit");
-        let mut job = self.fuse_job(&pose, points, fill, view.clone());
+        let mut job = self.fuse_job(&pose, points, Vec::new(), view.clone());
         job.frame = self.fusion_frame;
+        job.later = fill.clone();
         self.fused.submit(job);
         drop(_s);
         let id = self.next_keyframe_id;
@@ -3476,6 +3536,7 @@ impl Tracker {
             imu: self.latest_imu.map(|s| s.orientation.normalize()),
             centroid,
             points: packed,
+            fill,
             registration: packed_reg,
             view,
             coarse_voxels: Some(self.config.noise.surface.coarse_voxels),
@@ -3545,12 +3606,13 @@ impl Tracker {
     }
 
     /// The fusion job for a keyframe's fusion-pitch points (sensor frame) at `pose`.
-    fn fuse_job(&self, pose: &Transform, points: Vec<(Vec3, Vec3)>, fill: Vec<(Vec3, Vec3)>, view: Option<FreeSpaceView>) -> fusion::FuseJob {
+    fn fuse_job(&self, pose: &Transform, points: Vec<(Vec3, Vec3)>, fill: Vec<PackedPoint>, view: Option<FreeSpaceView>) -> fusion::FuseJob {
         fusion::FuseJob {
             frame: None,
             pose: *pose,
             points,
             fill,
+            later: None,
             view,
             carve_margin_mm: self.config.noise.carve_margin_mm,
             carve_margin_per_mm: self.config.noise.carve_margin_per_mm,
@@ -5522,6 +5584,102 @@ mod tests {
         assert_eq!(widen(None), TrackerConfig::default().noise.surface.coarse_voxels);
     }
 
+    fn one_layer_rules() -> TrackerConfig {
+        let mut c = TrackerConfig::default();
+        c.noise.surface = c.noise.surface.clone().one_layer();
+        c
+    }
+
+    #[test]
+    fn a_fill_that_fails_leaves_its_frame_without_one() {
+        let (s, mut t) = (scene(), Tracker::with_config(one_layer_rules()));
+        for k in 0..5 {
+            t.set_frame_fill(Some(Box::new(|| panic!("on purpose"))));
+            t.register_frame(&observe(&s, &pose_at(k * 2), k as u32 + 1));
+        }
+        t.flush();
+        assert!(t.keyframes().len() > 3 && t.fused_points().len() > 5000);
+        assert!(t.keyframes().iter().all(|k| k.is_complete() && k.stored_points().all(|p| !p.is_fill())));
+    }
+
+    #[test]
+    fn a_fill_goes_with_its_own_frame_or_with_none() {
+        let (s, mut t, token) = (scene(), Tracker::with_config(one_layer_rules()), Arc::new(()));
+        let fill = || {
+            let token = token.clone();
+            Some(Box::new(move || { drop(token); PointCloud::new() }) as FrameFill)
+        };
+        let kept = || Arc::strong_count(&token) - 1;
+        let at = |k: usize, seed| observe(&s, &pose_at(k), seed);
+        for k in 0..3 {
+            t.register_frame(&at(k * 2, k as u32));
+        }
+        assert!(t.next_keeps_fill(), "{} frames stored", t.keyframes().len());
+        // The scanner did not move: nothing is stored.
+        t.set_frame_fill(fill());
+        t.register_frame(&at(4, 9));
+        assert_eq!((t.keyframes().len(), kept()), (3, 0), "not stored");
+        t.set_frame_fill(fill());
+        t.register_track_only(&at(4, 10), None, None);
+        assert_eq!(kept(), 0, "only followed");
+        let mut empty = Tracker::with_config(one_layer_rules());
+        empty.set_frame_fill(fill());
+        empty.register_track_only(&at(4, 10), None, None);
+        assert_eq!(kept(), 0, "nothing to follow yet");
+        t.set_frame_fill(fill());
+        t.skip_frame_as_lost();
+        assert_eq!(kept(), 0, "lost");
+    }
+
+    #[test]
+    fn a_run_that_outruns_its_fills_waits_for_them() {
+        let (s, mut t, token) = (scene(), Tracker::with_config(one_layer_rules()), Arc::new(()));
+        // The fills take their time until the run has had some to outrun them (and give up in the end).
+        let (start, full) = (std::time::Instant::now(), Arc::new(OnceLock::<std::time::Instant>::new()));
+        let mut most = 0;
+        for k in 0..50 {
+            let (held, since) = (token.clone(), full.clone());
+            t.set_frame_fill(Some(Box::new(move || {
+                while since.get().is_none_or(|t| t.elapsed().as_secs() < 2) && start.elapsed().as_secs() < 60 {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                drop(held);
+                PointCloud::new()
+            })));
+            // To and fro over the scene.
+            t.register_frame(&observe(&s, &pose_at(2 * (k % 12).min(12 - k % 12)), k as u32 + 1));
+            most = most.max(Arc::strong_count(&token) - 1);
+            if most == FILLS_AT_ONCE {
+                full.get_or_init(std::time::Instant::now);
+            }
+        }
+        t.flush();
+        let fills = t.keyframes().iter().filter(|k| k.fill.is_some()).count();
+        assert!(fills > FILLS_AT_ONCE + 2, "{fills} fills");
+        assert_eq!(most, FILLS_AT_ONCE, "at once, of {fills}");
+        assert_eq!(Arc::strong_count(&token), 1);
+    }
+
+    #[test]
+    fn earlier_frames_fused_with_a_frame_do_not_say_what_it_saw() {
+        let k = scancraft_core::PinholeIntrinsics { fx: 742.0, fy: 742.0, cx: 119.5, cy: 95.5 };
+        let depth = DepthMap::new(240, 192, 0.1, vec![3000; 240 * 192]).with_intrinsics(k);
+        // Every second pixel is measured, half of the others are filled.
+        let pixels = |every: u32, from: u32| -> Vec<Point3D> {
+            let at = |i: u32| [((i % 240) as f32 - k.cx) / k.fx * 300.0, 300.0, (k.cy - (i / 240) as f32) / k.fy * 300.0];
+            (from..240 * 192).step_by(every as usize).map(|i| Point3D::new(at(i)).with_normal([0.0, -1.0, 0.0])).collect()
+        };
+        let (measured, fill) = (pixels(2, 0), pixels(4, 1));
+        let mut c = TrackerConfig::default();
+        c.noise.surface = c.noise.surface.clone().one_layer();
+        let mut t = Tracker::with_config(c);
+        t.set_frame_fill(Some(Box::new(move || PointCloud::from_points(fill))));
+        t.register_with_fusion(&PointCloud::from_points(measured.clone()), Some(&depth), None, &PointCloud::from_points(measured.repeat(3)));
+        t.flush();
+        let fills: Vec<bool> = t.keyframes()[0].stored_points().filter(|p| p.is_fill()).map(|p| p.all_around()).collect();
+        assert!(!fills.is_empty() && !fills.contains(&true), "{} of {}", fills.iter().filter(|a| **a).count(), fills.len());
+    }
+
     #[test]
     fn a_frames_fill_is_fused_and_stored_apart_and_a_rebuild_matches() {
         let one_layer = || {
@@ -5532,8 +5690,10 @@ mod tests {
         let s = scene();
         // A frame's fill: its own surface 0.4 mm behind where it was measured (overlapping the
         // measured surface), and a patch far behind the scanner, where nothing else is.
+        let worked_out = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let run = |config: TrackerConfig, fill: bool| {
             let mut t = Tracker::with_config(config);
+            worked_out.store(0, std::sync::atomic::Ordering::Relaxed);
             for k in 0..7 {
                 let frame = observe(&s, &pose_at(k * 2), k as u32 + 1);
                 if fill {
@@ -5543,7 +5703,13 @@ mod tests {
                         .map(|p| Point3D::new([p.position[0], p.position[1] + 0.4, p.position[2]]).with_normal(p.normal))
                         .collect();
                     patch.extend((0..1600).map(|i| Point3D::new([(i % 40) as f32, 900.0, (i / 40) as f32]).with_normal([0.0, -1.0, 0.0])));
-                    t.set_frame_fill(&PointCloud::from_points(patch));
+                    let worked_out = worked_out.clone();
+                    t.set_frame_fill(Some(Box::new(move || {
+                        // (Longer than the frame's own merge: that has to wait for it.)
+                        std::thread::sleep(std::time::Duration::from_millis(30));
+                        worked_out.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        PointCloud::from_points(patch)
+                    })));
                 }
                 t.register_frame(&frame);
             }
@@ -5556,7 +5722,9 @@ mod tests {
         };
         let registration = |t: &Tracker| -> Vec<Vec3> { t.registration_model.surfels().iter().map(|s| s.position).collect() };
         let far = |t: &Tracker| t.fused_points().iter().filter(|p| p.position[1] > 700.0).count();
-        let (with, without) = (run(one_layer(), true), run(one_layer(), false));
+        let with = run(one_layer(), true);
+        let fills = worked_out.load(std::sync::atomic::Ordering::Relaxed);
+        let without = run(one_layer(), false);
         assert!(far(&with) > 1000 && far(&without) == 0, "{} points of the fill", far(&with));
         assert_eq!(with.current_pose, without.current_pose);
         assert_eq!(registration(&with), registration(&without), "nothing registers against the fill");
@@ -5564,13 +5732,14 @@ mod tests {
         // One stored frame in three keeps its fill (FILL_EVERY = 3): exactly those keyframes
         // carry fill points, stored apart from the surface (PackedPoint::fill).
         let ids: Vec<u64> = with.keyframes().iter().map(|k| k.id).collect();
-        let fill_ids: Vec<u64> = with.keyframes().iter().filter(|k| k.points.iter().any(|p| p.is_fill())).map(|k| k.id).collect();
+        let fill_ids: Vec<u64> = with.keyframes().iter().filter(|k| k.stored_points().any(|p| p.is_fill())).map(|k| k.id).collect();
         assert!(ids.len() >= 4, "the run stores several keyframes: {ids:?}");
         assert_eq!(
             fill_ids,
             ids.iter().copied().filter(|id| id % 3 == 0).collect::<Vec<_>>(),
             "keyframes carrying the fill: {fill_ids:?} of {ids:?}"
         );
+        assert_eq!(fills, fill_ids.len(), "worked out for no other frame");
 
         // Where the fill overlaps the measured surface it may hardly move it. Measured as the
         // distance from each measured point to its nearest neighbour in the filled model (the

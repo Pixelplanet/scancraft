@@ -105,6 +105,9 @@ same convention.
      disparity
    - agreement with the 5x5 median of the disparity map (tolerance 1 px)
    - in fringe-covered areas, pixels without a phase match are dropped
+   - dark paint, whose stripes are too faint for one pixel, is placed by the stripes of a small window
+     read together, and continued into spots the dots leave empty (`faint.rs`,
+     `docs/reports/2026-12-29-faint-stripes.md`)
 5. **Speckle-only fallback**: without usable fringes, a parabolic sub-pixel fit is used
    (`match_pair`). This is the swap point for the shared `scancraft-stereo` matcher.
 
