@@ -50,7 +50,7 @@ delete it in one undo step.
 
 - **One tool, `Tool::SelectPoints`**, on the Clean stage beside Crop Box (`apps/scancraft/src/model.rs`, ribbon in `ui_shell.rs`, card in `ui_panels.rs::select_form`).
 - **The geometry is egui-free** in `apps/scancraft/src/select.rs`: `View` (project / mm-per-point), `front_test` (the visibility flag every stroke reads), `ScreenMask` (circle-free rectangle and even-odd self-closing polygon rasterised on a 2-point cell grid), `apply_circle` / `apply_mask` (the strokes), `nearest_markable` (the Piece click), `connected_piece`, `grow_marks` / `shrink_marks`, and `NeighbourGrid` (flat head/next lists over a uniform grid).
-- **The front test** (`front_test`) works in three phases over ALL shown targets together: (A) project every point, estimate its local spacing from a grid over its own target, and give it a splat disc of `0.75 x spacing / mm-per-point + half the drawn point size` (clamped to 1.5..1024 points) and a tolerance of `0.3 mm + disc radius x the depth gradient of its tangent plane`; (B) splat every disc into one shared depth buffer (per-thread buffers, then min); (C) a point is **visible** when the buffer at its cell is not closer than its own depth minus its tolerance. Hidden passes are not inputs at all, so they neither count nor hide. The disc radius is in world mm (0.75 x the local spacing), so it covers the sampling gaps between front points at any zoom; the 1024-point cap is only reached at view heights under ~0.1 mm, where the points on screen fall as the square of the radius and the splat cost stays bounded.
+- **The front test** (`front_test`) works in three phases over ALL shown targets together: (A) project every point, estimate its local spacing from a grid over its own target, and give it a splat disc of `0.75 x spacing / mm-per-point + half the drawn point size` (clamped to 1.5..1024 points) carrying its **tangent plane** (the depth gradient measured from the normal by projecting two small steps in the plane; nearly edge-on past `GRAZE_TAN` ≈ 80° from face-on, or with no usable normal, the disc falls back to a constant depth); (B) splat every disc into one shared depth buffer (per-thread buffers, then min) — the depth written per cell is the plane's depth at the cell centre, and the buffer keeps the closest splat's plane (depth + gradient) per cell; (C) a point is **visible** when that plane, evaluated at the point's **exact screen position**, is not closer than its own depth minus `FRONT_BASE_MM` (0.3 mm) — a flat margin for every slant, with no facing rule and no slope term (a splat from the same surface measures the point's own depth exactly, so a surface never hides itself, whichever side it is seen from). Hidden passes are not inputs at all, so they neither count nor hide. The disc radius is in world mm (0.75 x the local spacing), so it covers the sampling gaps between front points at any zoom; the 1024-point cap is only reached at view heights under ~0.1 mm, where the points on screen fall as the square of the radius and the splat cost stays bounded. (This is the second-review fix; the first review's version used flat discs with a per-point tolerance of `0.3 mm + disc radius x gradient`, base only for back-facing and near-edge-on points — see "Second review" below.)
 - **Marks** are one bit per point of each shown target, in the target's own point order (the order `removal::decide` reads the surface in — the same invariant the other Clean tools rely on). They live in `SelectState` (`app_select.rs`) and survive camera turns; the view cache a stroke reads is keyed by the camera and the shown targets and rebuilds in a background job 150 ms after the camera rests; strokes are refused while it is stale ("Updating the view…").
 - **Strokes**: Brush dabs run synchronously through `apply_circle` (one undo entry per drag); Lasso, Rectangle, Piece, Grow and Shrink run as background jobs returning per-target `StrokeChange`s, applied on the UI thread. One stroke job at a time. The undo stack holds up to 64 strokes (Changes / Invert / Clear); Ctrl+Z (`undo_or_stroke`) takes the last one while the tool is open and has strokes, otherwise the app's own Undo runs.
 - **The camera while the tool is open** (`ui_viewport.rs::select_handles`): left drag marks, Shift+left drag erases, **Ctrl+left drag orbits** (the one way to turn the view), right/middle drag pans, the wheel zooms, double-click fits — everything else keeps its meaning through `camera_input`. A left drag the tool refuses (view still updating) is swallowed, never given to the camera; a release always ends a stroke, whatever the modifiers.
@@ -66,17 +66,19 @@ Machine: 4-core Intel(R) Xeon(R) Processor (virtual machine), 7 GB RAM, Linux, r
 
 | Points | front_test (view cache build) | Brush dab (Front only) | Lasso (32-point polygon) | Mark correctness |
 | --- | --- | --- | --- | --- |
-| 2.0 M | 515 ms | **1.8 ms** (limit 30 ms) | 4 ms | 0 points different from the direct projection |
-| 5.0 M | 1476 ms | 4.2 ms | **13 ms** (limit 1 s) | 0 points different |
-| 6.0 M (> 5.6 M, drawn in parts) | 2469 ms | 4.2 ms | 16 ms | 0 points different |
+| 2.0 M | 581 ms (515 before the second-review fix) | **1.6 ms** (limit 30 ms) | 6 ms | 0 points different from the direct projection |
+| 5.0 M | 1827 ms (1476) | 4.2 ms | **14 ms** (limit 1 s) | 0 points different |
+| 6.0 M (> 5.6 M, drawn in parts) | 3184 ms (2469) | 4.6 ms | 13 ms | 0 points different |
 
-- The brush step and the lasso are far inside the brief's limits (16x and 77x under). Both run
+- The brush step and the lasso are far inside the brief's limits (19x and 71x under). Both run
   over the cached view; the lasso and the other mask strokes run in a background job while the
   view keeps rendering.
-- The view cache build (front_test) is the dominant cost: 0.5 s at 2 M points, 2.5 s at 6 M. It
-  runs in a background job after the camera rests (150 ms debounce); while it runs, strokes are
-  refused with "Updating the view…". On very large passes a camera turn therefore costs a short
-  pause before marking can continue — recorded as a known limit below.
+- The view cache build (front_test) is the dominant cost: 0.6 s at 2 M points, 3.2 s at 6 M. The
+  second-review fix (discs carry their tangent plane, 3 f32 per cell instead of 1) grew it by
+  13-29 % over the first-fix numbers in brackets; it runs in a background job after the camera
+  rests (150 ms debounce), and while it runs strokes are refused with "Updating the view…". On
+  very large passes a camera turn therefore costs a short pause before marking can continue —
+  recorded as a known limit below.
 - Marks on a pass of more than 5.6 M points (drawn in parts, open-issues 4.22): the marks index
   the target's own point order, never GPU buffer indices, so the drawing split cannot move them;
   the 6 M row above checks the mark-to-point mapping index for index against a direct
@@ -94,14 +96,16 @@ from the tests in `select_tests.rs`:
   same scene from above, brush scaled to a fixed 0.3 mm world radius, aimed at the top-face point
   with the deepest stray behind it): at view heights 33, 6, 1.5 and 0.6 mm, every stray clearly
   behind the top face (>= 0.6 mm below the aim point) under the brush is hidden and unmarked at
-  Front only, while Through marks them. Strays inside the "clearly in front" margin (0.3 mm base
-  plus the disc's tilt term, up to ~0.3 mm more on noisy normals, so ~0.6 mm) are not hidden by
-  design — "clearly in front" is what the margin means; their count is printed by the test.
+  Front only, while Through marks them. Strays inside the "clearly in front" margin (0.3 mm,
+  measured on the occluding surface's splat plane at the point's exact screen position) are not
+  hidden by design — "clearly in front" is what the margin means; their count is printed by the
+  test.
 - **Cup** (`the_back_of_a_cup_is_not_marked_from_the_front`, cup_rim_partial, horizontal camera):
-  of the 20 301 back-outer-wall points below the rim, 328 (1.6 %) are visible from the front
+  of the 20 301 back-outer-wall points below the rim, 25 (0.12 %) are visible from the front
   (through holes of the partial scan) and marked at Front only; Through marks all 20 301. The
-  front wall: 8 442 of 19 683 marked. Front only never marks a hidden point (asserted over every
-  point).
+  front wall: 5703 of 19 683 marked (8442 before any review fix, 6261 after the first — the
+  foreshortened flanks, see "Second review"). Front only never marks a hidden point (asserted
+  over every point).
 - **Piece** (`piece_takes_the_marker_block_and_not_the_part_beside_it`, cut_join_table): the
   piece from a block-top click is 1 814 points, all label 2 (block, foam, stickers), bbox
   x 5.0..19.1, y -35.1..-25.0, z 0.5..15.8 — no part point across the gap, at the scene's 6 mm
@@ -133,24 +137,32 @@ from the tests in `select_tests.rs`:
   e2e pipeline test (1 passed), exit 0. No crate outside `apps/scancraft` was touched, so no
   other crate's tests were due. **Windows cross-check**
   (`cargo check --target x86_64-pc-windows-gnu -p scancraft --tests`): exit 0, no errors.
+- **Second review** (findings A and B, the front test's flat discs): fixed at the root and
+  re-verified — see "Second review" below (app binary 1184 passed, 0 failed; module 22 passed;
+  Windows cross-check exit 0).
 
 ## Open issues
 
-- **Front only after the review fixes** (see "After the review"): a visible surface steeper
-  than ~80° from face-on marks only its front edge (its self-occlusion margin is gone), and a
-  point whose normal faces away from the camera gets the base 0.3 mm margin only — with noisy
-  real normals near a silhouette some visible points may flip back-facing and stay unmarkable.
-  Measured on the synth cup: front wall 6 261 of 19 683 marked (was 8 442), back wall visible
-  25 of 20 301 (was 328). Watch this on the first real noisy pass.
+- **Front only after the review fixes** (see "After the review" and "Second review"): a visible
+  surface steeper than ~80° from face-on marks only its front edge (constant-depth fallback past
+  `GRAZE_TAN`), and on a curved wall's foreshortened flanks (~50-70° from face-on) the flat
+  0.3 mm margin no longer excuses the neighbouring turns of the same surface that stack into one
+  cell — measured on a cylinder: 0-50° from face-on identical and complete, 50-60° 3206 of 3388,
+  60-70° 1130 of 3388, past 70° none (both old and new). On the synth cup: front wall 5703 of
+  19 683 marked (8442 originally, 6261 after the first fix), back wall visible 25 of 20 301.
+  There is no facing rule any more, so noisy real normals near a silhouette can no longer flip a
+  point back-facing — but a wrong normal still tilts its disc's plane. Watch this on the first
+  real noisy pass.
 - **Not tried on a real scanner.** This sandbox has no scanner; the front test, the strokes and
   Apply are proven on `scancraft-synth` scenes, simulator passes and the demo project. The first
   live run should watch the front test on a real noisy pass (real normals are noisier than the
   synth scenes') and the view-cache pause on a large pass.
-- **The "clearly in front" margin is by design**: a point less than ~0.6 mm behind a shown surface
-  (0.3 mm base + the splat disc's tilt term, up to ~0.3 mm more on noisy normals) can still count
-  as visible at Front only. The shine-through test aims past the margin; strays inside it are
-  counted and printed, not asserted away.
-- **The view cache rebuild is the dominant cost** (0.5 s at 2 M points, 2.5 s at 6 M, measured
+- **The "clearly in front" margin is by design**: a point less than 0.3 mm (`FRONT_BASE_MM`)
+  behind a shown surface can still count as visible at Front only — measured on the occluding
+  surface's own splat plane at the point's exact screen position, so the margin no longer grows
+  with the slant, the pitch or the view distance (second-review finding B). The shine-through
+  test aims past the margin; strays inside it are counted and printed, not asserted away.
+- **The view cache rebuild is the dominant cost** (0.6 s at 2 M points, 3.2 s at 6 M, measured
   above). It runs in a background job 150 ms after the camera rests; while it is stale, strokes
   are refused with "Updating the view…". On very large passes a camera turn therefore costs a
   short pause before marking can continue.
@@ -158,7 +170,7 @@ from the tests in `select_tests.rs`:
   plane link into the piece). With no table found, the piece can flood across the scene (measured:
   the same click marks 82 038 points including the part, against 1 814 with the exclusion).
 - **One stroke job at a time**; Lasso, Rectangle, Piece, Grow and Shrink run in the background
-  while the view keeps rendering, Brush dabs run synchronously (measured 1.8-4.2 ms per dab).
+  while the view keeps rendering, Brush dabs run synchronously (measured 1.6-4.6 ms per dab).
 - Not in this task (per the brief): flatten, smooth, move points along the normal, fill a gap,
   painting on a mesh — still open in `docs/open-issues.md` §4.14 item 4.
 
@@ -255,3 +267,81 @@ Full suite (the brief's flow command, `cargo test --release -j4 --no-fail-fast -
 **1181 passed, 0 failed, 42 ignored** (1172 before this run + the 9 new tests), e2e 1, fusion 56,
 io 146, render 18, exit 0. Windows cross-check
 (`cargo check --target x86_64-pc-windows-gnu -p scancraft --tests`): exit 0, no errors.
+
+## Second review
+
+The second review (of `35fb1d06..0343643c`) confirmed findings 1, 3-8 fixed and raised two new
+findings in the front test. **Both held**, reproduced here with a probe crate that compiles
+`select.rs` standalone (a frozen copy of the unfixed file beside the fixed one, same synthetic
+scenes, same cameras):
+
+- **A (high) — Front only marked almost nothing on a tilted surface whose normals face away.**
+  A back-facing point got the base 0.3 mm margin only, so on a tilted one-sided sheet seen from
+  behind its own neighbours' flat splat discs lay more than 0.3 mm closer across the disc and
+  the sheet hid itself. Measured (40x40 mm sheet, 0.5 mm pitch, normals +Z, from below at
+  150 mm): **144 of 6561 marked at 45° elevation below, 81 at 30°** (6561 at 60°); at 300 mm and
+  1 mm pitch already **339 of 1681 at 60° below**. The same from the front with flipped normals
+  (a wall turned 45°: **123 of 6561**). Brush, Lasso and Rectangle then marked almost nothing
+  and Piece found no seed.
+- **B (low) — steep hidden surfaces within a few mm were still marked.** A front-facing but
+  steeply slanted surface behind an occluder was excused by its own slope margin (0.3 mm + disc
+  radius x gradient), which grows with pitch and view distance: marked points lay **2.1-10.0 mm
+  behind a plate** at slants 70-79° (0.5-1 mm pitch, 200-800 mm), invisibly red, and Apply
+  deleted them.
+
+**Root cause**: the splat discs were flat (constant depth). A slanted surface's own span across
+its disc then has to be excused by a slope margin — and that same margin excuses real occluders
+too (B), while withdrawing it for back-facing points (the first review's fix) makes tilted
+back-facing surfaces hide themselves (A). No per-point margin can separate the two.
+
+**Fix** (`apps/scancraft/src/select.rs`): a disc now carries its point's **tangent plane** — the
+depth written per cell is the plane's depth at the cell centre (`depth + gradient x offset`, the
+gradient measured from the normal by projecting two small steps in the plane). The buffer keeps
+the closest splat's **plane** per cell (depth + gradient), and phase C evaluates that plane at
+the point's **exact screen position**, not the cell centre. A splat from the same surface then
+measures the point's own depth exactly, whatever the slant and whichever side it is seen from,
+so a surface never hides itself; a genuinely closer surface hides the point when it lies more
+than `FRONT_BASE_MM` (0.3 mm) in front — a **flat margin for every slant**, with no facing rule
+and no slope term (`front_tolerance` deleted; `View::eye` removed, now unused). Nearly edge-on
+(past `GRAZE_TAN`, ~80° from face-on) or normal-less discs still splat a constant depth, where
+the plane's extrapolation across the disc would swing wildly; an edge-on sliver therefore still
+marks only its front edge, as before. The buffer now stores 3 f32 per cell instead of 1
+(transient, per view-cache build).
+
+Measured with the probe (unfixed | fixed), the same constructions as the new tests:
+
+| Case | Unfixed | Fixed |
+| --- | --- | --- |
+| Sheet from below, 150 mm, 0.5 mm pitch, 60°/45°/30° elevation | 6561 / **144** / **81** of 6561 | 6561 / 6561 / 6561 |
+| Sheet from below, 300 mm, 1 mm pitch, 60°/45°/30° | **339** / **70** / **41** of 1681 | 1681 / 1681 / 1681 |
+| Sheet from above (control), 300 mm, 1 mm, 45°/30° | **1653** / **1541** of 1681 | 1681 / 1681 |
+| Wall turned 45° from the front, flipped normals | **123** of 6561 | 6561 |
+| Steep sheet behind a plate, deepest marked point (6 configs) | **2.08-10.02 mm** | **0.20 mm** (the first row, inside the by-design margin) |
+| Steep sheet alone (control), 70-79°, 6 configs | **582-2864** of 861-3321 (14-87 % self-hidden) | all marked |
+
+Three regression tests added to `select_tests.rs`
+(`select_front_only_marks_a_one_sided_sheet_seen_from_behind_at_a_tilt`,
+`select_front_only_marks_a_tilted_wall_whose_normals_are_flipped`,
+`select_front_only_hides_a_steep_sheet_behind_a_plate`). A probe binary running **their exact
+assertions against the frozen unfixed `select.rs` fails all three there and passes all three
+with the fix** (the tables above are its output).
+
+**Trade-off, measured and accepted** (cylinder R 40 mm, 0.5 mm pitch, from 150 mm, visible
+points by angle-from-face-on band, unfixed | fixed): 0-50° identical and complete (3267-3388 of
+3388 per 10° band); 50-60° 3388 | 3206; 60-70° 1936 | 1130; 70-90° 0 | 0 (both). On a curved
+wall's foreshortened flanks the flat 0.3 mm margin no longer excuses the neighbouring turns of
+the same surface that stack into one cell — the region the first review's fix had already
+traded. On the synth cup: back wall visible **25 of 20 301** (unchanged), front wall marked
+**5703 of 19 683** (was 8442 originally, 6261 after the first fix) — the central front region
+is unaffected. Remaining known limit: a placeholder normal like `[0, 0, 1]` on a vertical wall
+still describes the wrong plane (123 of 6561 marked, unchanged) — a data problem (imports, old
+`merged.ply`), not the front test's.
+
+**Verification of the fix** (this run): full flow command `cargo test --release -j4
+--no-fail-fast -p scancraft-io -p scancraft-fusion -p scancraft-render -p scancraft -- --skip
+discovery` — app binary **1184 passed, 0 failed, 42 ignored** (1181 before + the 3 new tests),
+e2e 1, fusion 56, io 146, render 18, exit 0; the select_tests module alone with `--nocapture`:
+**22 passed, 0 failed, 1 ignored** (all pre-existing front-test tests keep their original
+thresholds: box sides, fin 0 of 861, cup back wall, shine-through at four zoom levels, border).
+Windows cross-check (`cargo check --target x86_64-pc-windows-gnu -p scancraft --tests`): exit 0.
+Not tried in a window or on a real scanner.

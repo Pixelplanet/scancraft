@@ -1572,3 +1572,22 @@ driver 71 + revopoint 213, app 1013 passed, Windows cross-check exit 0. No Windo
   when their disc reaches into the viewport. Nine new tests, **all nine seen failing on the unfixed
   source**. App suite 1181 passed, Windows cross-check exit 0. Not tried in a window or on a real
   scanner.
+- 2026-12-29 (agent pool, branch `agent/j-20261227-220039-4565`, run 5) — **Select Points: the second
+  review's two front-test findings fixed at the root** (`docs/reports/2026-12-28-select-points.md`
+  "Second review"): both held, reproduced with a standalone probe of `select.rs`. Finding A (high): a
+  back-facing point got the base 0.3 mm margin only, so a tilted one-sided surface seen from behind hid
+  itself (144 of 6561 marked at 45° below, 81 at 30°; flipped normals 123 of 6561). Finding B (low): a
+  steep front-facing surface behind an occluder was excused by its own slope margin, marked up to 10 mm
+  behind a plate, invisibly red. Root cause: flat splat discs — a slanted surface's own span needs a
+  slope margin, which then excuses real occluders too. Fix: discs carry their **tangent plane** (depth
+  per cell follows the normal's gradient), the buffer keeps the closest splat's plane per cell, and
+  phase C evaluates it at the point's exact screen position — a surface never hides itself, whichever
+  side it is seen from, and the margin is the flat `FRONT_BASE_MM` 0.3 mm for every slant (`front_tolerance`
+  and the facing rule deleted, `View::eye` removed). Nearly edge-on (past `GRAZE_TAN` ~80°) discs still
+  splat a constant depth. Measured: sheet from below now fully marked at every angle (was 41-339 of 1681/
+  6561), flipped normals 6561 of 6561, deepest marked point behind a plate 2.1-10.0 mm -> 0.20 mm (the
+  first row, inside the by-design margin), steep sheet alone fully marked (was 14-87 % self-hidden).
+  Placeholder normals (`[0,0,1]` on a vertical wall) still describe the wrong plane — a data problem,
+  unchanged. Three new tests, all three seen failing on the unfixed source (probe running their exact
+  assertions against the frozen old `select.rs`). App suite 1184 passed, Windows cross-check exit 0. Not
+  tried in a window or on a real scanner.
