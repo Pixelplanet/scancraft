@@ -57,7 +57,8 @@ fn brush_over_specks_before_a_wall_takes_the_specks_and_not_the_wall() {
     let eye = Vec3::new(sp.x, sp.y, -2.5);
     let v = view(eye, Vec3::new(sp.x, sp.y, sp.z + 10.0), Vec3::Y, [0.0, 0.0, 400.0, 300.0], 45.0);
     let inputs = [FrontInput { points: &pts, normals: &nrm }];
-    let tvs = front_test(&inputs, &v, 1.0);
+    // (A small depth: at the default the specks and the wall right behind them are one layer.)
+    let tvs = front_test(&inputs, &v, 1.0, FRONT_BASE_MM);
     let tv = &tvs[0];
     let (sx, sy, _) = v.project(sp).expect("the seed projects");
     for brush in [32.0f32, 64.0] {
@@ -115,7 +116,7 @@ fn the_back_does_not_shine_through_the_gaps_even_zoomed_in_far() {
     // View heights at the sheet: ~33, 6, 1.5 and 0.6 mm (fov 45, 300 px high).
     for eye_z in [40.0f32, 7.25, 1.8, 0.72] {
         let v = view(Vec3::new(a.x, a.y, eye_z), Vec3::new(a.x, a.y, 0.0), Vec3::Y, [0.0, 0.0, 400.0, 300.0], 45.0);
-        let tv = &front_test(&inputs, &v, 1.0)[0];
+        let tv = &front_test(&inputs, &v, 1.0, LAYER_MM)[0];
         // (Away from the sheet's rim, past which the others are in plain view.)
         let shown = |r: std::ops::Range<usize>| {
             let inner: Vec<usize> = r.filter(|&i| pts[i].x.abs() < 10.0 && pts[i].y.abs() < 10.0 && !tv.points[i].x.is_nan()).collect();
@@ -156,7 +157,7 @@ fn select_front_only_keeps_the_hidden_face_beside_a_silhouette() {
     for (up_deg, round_deg) in [(-20.0f32, -20.0f32), (10.0, -20.0), (20.0, -20.0)] {
         let (u, r) = (up_deg.to_radians(), round_deg.to_radians());
         let eye = 1000.0 * Vec3::new(u.cos() * r.cos(), u.cos() * r.sin(), u.sin());
-        let tv = &front_test(&inputs, &view(eye, Vec3::ZERO, Vec3::Z, [0.0, 0.0, 1200.0, 900.0], 45.0), 1.0)[0];
+        let tv = &front_test(&inputs, &view(eye, Vec3::ZERO, Vec3::Z, [0.0, 0.0, 1200.0, 900.0], 45.0), 1.0, LAYER_MM)[0];
         // On a closed body a point is hidden exactly when its face looks away.
         let hidden = |i: &usize| (eye - pts[*i]).dot(nrm[*i]) < -20.0;
         let (all, marked) = (0..pts.len()).filter(hidden).fold((0, 0), |(a, m), i| (a + 1, m + tv.points[i].visible as usize));
@@ -192,7 +193,7 @@ fn select_front_only_takes_a_noisy_surface_through_its_whole_layer() {
         let t = tilt.to_radians();
         let eye = Vec3::new(0.0, -t.sin(), t.cos()) * dist;
         let v = view(eye, Vec3::ZERO, Vec3::Y, [0.0, 0.0, 800.0, 600.0], 45.0);
-        let tv = &front_test(&inputs, &v, 1.0)[0];
+        let tv = &front_test(&inputs, &v, 1.0, LAYER_MM)[0];
         // (Away from the rim, where the far side is in plain view.)
         let share = |r: std::ops::Range<usize>| {
             let inner: Vec<usize> = r.filter(|&i| pts[i].x.abs() < 12.0 && pts[i].y.abs() < 12.0).collect();
@@ -218,7 +219,7 @@ fn the_back_of_a_cup_is_not_marked_from_the_front() {
     let eye = Vec3::new(0.0, -150.0, 15.0);
     let v = view(eye, Vec3::new(0.0, 0.0, 15.0), Vec3::Z, [0.0, 0.0, 800.0, 600.0], 45.0);
     let inputs = [FrontInput { points: &pts, normals: &nrm }];
-    let tvs = front_test(&inputs, &v, 1.0);
+    let tvs = front_test(&inputs, &v, 1.0, LAYER_MM);
     let tv = &tvs[0];
     let mut mask = ScreenMask::new(&v);
     mask.rectangle(0.0, 0.0, 800.0, 600.0);
@@ -553,6 +554,27 @@ fn select_marks_survive_a_camera_turn_and_go_with_the_shown_passes() {
 }
 
 #[test]
+fn select_depth_refreshes_the_view_and_leaves_what_lies_deeper() {
+    // Laser strays 0.35 to 1.14 mm under the plate's top face, seen from above.
+    let (mut app, p) = app_with_scene("flat_laser_strays");
+    open_select(&mut app, Vec3::new(0.0, -20.0, 300.0), Vec3::ZERO);
+    let labels = p.labels.as_ref().expect("labels");
+    let strays = |app: &ScanCraftApp| {
+        let cache = app.select.as_ref().unwrap().cache.clone().expect("a view");
+        let seen = &cache.views[0].1.points;
+        assert_eq!(seen.len(), labels.len(), "the pass's own points, in order");
+        (0..labels.len()).filter(|&i| labels[i] == 3 && seen[i].visible).count()
+    };
+    let default = strays(&app);
+    app.select.as_mut().unwrap().depth_mm = *LAYER_RANGE_MM.start();
+    assert!(!app.select_ready(), "strokes wait for the view at the new depth");
+    assert!(app.wait_for_select_cache(RECT, Duration::from_secs(60)), "the view is rebuilt");
+    let low = strays(&app);
+    eprintln!("strays a stroke takes: {default} at the default depth, {low} at the lowest");
+    assert!(default > 0 && low * 5 < default, "a low depth leaves what lies under the surface: {low} of {default}");
+}
+
+#[test]
 fn select_lasso_marks_in_a_background_job() {
     let (mut app, p) = app_with_scene("cut_join_table");
     open_select(&mut app, Vec3::new(0.0, -260.0, 120.0), Vec3::new(0.0, 0.0, 10.0));
@@ -610,7 +632,7 @@ fn experiment_speed() {
         let n = pts.len();
         let inputs = [FrontInput { points: &pts, normals: &nrm }];
         let t0 = Instant::now();
-        let tvs = front_test(&inputs, &v, 1.0);
+        let tvs = front_test(&inputs, &v, 1.0, LAYER_MM);
         let build_ms = t0.elapsed().as_secs_f64() * 1000.0;
         let tv = &tvs[0];
         // A brush dab at the centre (front only, as the tool defaults).
@@ -712,7 +734,7 @@ fn select_front_only_does_not_mark_the_hidden_sides_of_a_box_seen_head_on() {
         // four side faces turn away from it.
         let eye = Vec3::new(5.0, -15.0 - dist, 3.0);
         let v = view(eye, Vec3::ZERO, Vec3::Z, [0.0, 0.0, 800.0, 600.0], 45.0);
-        let tv = &front_test(&inputs, &v, 1.0)[0];
+        let tv = &front_test(&inputs, &v, 1.0, LAYER_MM)[0];
         let mut vis = [0usize; 3]; // front (normal -Y), back (+Y), sides (edge-on)
         let mut tot = [0usize; 3];
         for (i, n) in nrm.iter().enumerate() {
@@ -761,7 +783,7 @@ fn select_front_only_does_not_mark_a_fin_behind_a_plate() {
     // Slightly off axis, so the fin's faces are nearly (not exactly) edge-on.
     let eye = Vec3::new(7.0, -100.0, 4.0);
     let v = view(eye, Vec3::ZERO, Vec3::Z, [0.0, 0.0, 800.0, 600.0], 45.0);
-    let tv = &front_test(&inputs, &v, 1.0)[0];
+    let tv = &front_test(&inputs, &v, 1.0, LAYER_MM)[0];
     let fin_visible = (plate_n..pts.len()).filter(|&i| tv.points[i].visible).count();
     let plate_visible = (0..plate_n).filter(|&i| tv.points[i].visible).count();
     assert!(plate_visible > 100, "the plate in front is visible ({plate_visible} of {plate_n})");
@@ -805,7 +827,7 @@ fn select_front_only_keeps_the_back_plate_hidden_at_the_viewport_border() {
         FrontInput { points: &front_pts, normals: &front_nrm },
         FrontInput { points: &back_pts, normals: &back_nrm },
     ];
-    let tvs = front_test(&inputs, &v, 1.0);
+    let tvs = front_test(&inputs, &v, 1.0, LAYER_MM);
     let back = &tvs[1].points[0];
     assert!(!back.x.is_nan(), "the back point is on screen (x {})", back.x);
     assert!(
@@ -815,7 +837,7 @@ fn select_front_only_keeps_the_back_plate_hidden_at_the_viewport_border() {
     );
     // Control: with the cluster removed, the same back point counts as front (nothing in front).
     let inputs2 = [FrontInput { points: &back_pts, normals: &back_nrm }];
-    let tvs2 = front_test(&inputs2, &v, 1.0);
+    let tvs2 = front_test(&inputs2, &v, 1.0, LAYER_MM);
     assert!(tvs2[0].points[0].visible, "without the cluster the back point is front (control)");
 }
 
@@ -1023,7 +1045,7 @@ fn select_front_only_marks_a_one_sided_sheet_seen_from_behind_at_a_tilt() {
                     (Vec3::new(0.0, -dist * e.cos(), -dist * e.sin()), Vec3::new(0.0, -e.sin(), e.cos()))
                 };
                 let v = view(eye, Vec3::ZERO, up, [0.0, 0.0, 800.0, 600.0], 45.0);
-                let tv = &front_test(&inputs, &v, 1.0)[0];
+                let tv = &front_test(&inputs, &v, 1.0, LAYER_MM)[0];
                 let visible = tv.points.iter().filter(|p| p.visible).count();
                 let side = if above { "above" } else { "below" };
                 eprintln!("{side} {dist} mm pitch {pitch} elev {elev_deg}: {visible} of {}", pts.len());
@@ -1062,7 +1084,7 @@ fn select_front_only_marks_a_tilted_wall_whose_normals_are_flipped() {
     let v = view(Vec3::new(0.0, -150.0, 0.0), Vec3::ZERO, Vec3::Z, [0.0, 0.0, 800.0, 600.0], 45.0);
     for (nrm, name) in [(&nrm_true, "true"), (&nrm_flipped, "flipped")] {
         let inputs = [FrontInput { points: &pts, normals: nrm }];
-        let tv = &front_test(&inputs, &v, 1.0)[0];
+        let tv = &front_test(&inputs, &v, 1.0, LAYER_MM)[0];
         let visible = tv.points.iter().filter(|p| p.visible).count();
         eprintln!("{name} normals: {visible} of {}", pts.len());
         assert!(visible * 100 >= pts.len() * 99, "the wall is marked with {name} normals ({visible} of {})", pts.len());
@@ -1123,7 +1145,7 @@ fn select_front_only_hides_a_steep_sheet_behind_a_plate() {
         let (pts, nrm, plate_n) = plate_and_steep_sheet(slant, pitch, gap, true);
         let inputs = [FrontInput { points: &pts, normals: &nrm }];
         let v = view(Vec3::new(0.0, -dist, 0.0), Vec3::ZERO, Vec3::Z, [0.0, 0.0, 800.0, 600.0], 45.0);
-        let tv = &front_test(&inputs, &v, 1.0)[0];
+        let tv = &front_test(&inputs, &v, 1.0, LAYER_MM)[0];
         let mut deepest = 0.0f32;
         let mut visible = 0usize;
         for i in plate_n..pts.len() {
@@ -1141,7 +1163,7 @@ fn select_front_only_hides_a_steep_sheet_behind_a_plate() {
         // it) — the old flat discs self-hid 14-24 % of it at these slants.
         let (pts2, nrm2, _) = plate_and_steep_sheet(slant, pitch, gap, false);
         let inputs2 = [FrontInput { points: &pts2, normals: &nrm2 }];
-        let tv2 = &front_test(&inputs2, &v, 1.0)[0];
+        let tv2 = &front_test(&inputs2, &v, 1.0, LAYER_MM)[0];
         let visible2 = tv2.points.iter().filter(|p| p.visible).count();
         assert!(
             visible2 * 100 >= pts2.len() * 99,

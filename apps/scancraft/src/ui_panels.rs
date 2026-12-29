@@ -1709,6 +1709,17 @@ fn select_form(app: &mut ScanCraftApp, ui: &mut egui::Ui, tool: Tool) {
             s.front_only = front_only;
         }
     }
+    if front_only {
+        let mut depth = app.select.as_ref().map_or(crate::select::LAYER_MM, |s| s.depth_mm);
+        if kit::slider_row(ui, "Depth", &mut depth, crate::select::LAYER_RANGE_MM, 1, "mm")
+            .on_hover_text("How deep the front surface is taken. A scanned surface is a layer of points 1 to 3 mm deep. Set it low to take specks that float close to a surface and leave the surface; the far side of a thin wall always stays.")
+            .changed()
+        {
+            if let Some(s) = app.select.as_mut() {
+                s.depth_mm = depth;
+            }
+        }
+    }
     // What goes.
     let goes = app.select.as_ref().map(|s| s.goes);
     let mut goes_index = if goes == Some(crate::removal::Goes::EverythingElse) { 1 } else { 0 };

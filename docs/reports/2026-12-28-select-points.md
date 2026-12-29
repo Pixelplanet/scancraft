@@ -289,15 +289,16 @@ tens of degrees off, not a skin. The synthetic scenes of the first two rounds ha
 **The rule now** (`front_test`): the depth buffer keeps the closest *point* per cell, its disc flat
 again, and a point counts when that front point is no more than `FRONT_BASE_MM` (0.3 mm) closer, or
 when it belongs to the same surface: it faces the same way (within 60 degrees of the normal averaged
-over the 3 x 3 cells around it) and lies within `LAYER_MM` (3 mm) of the front point's plane. That
+over the 3 x 3 cells around it) and lies within the depth (`LAYER_MM`, 3 mm) of the front point's plane. That
 one rule replaces the tilted discs, the slope terms and their fallbacks. A surface seen closer than
 10 degrees to edge-on has no layer (else a box side would mark itself all the way back). Discs are at
 least 1.5 x the median spacing wide, because points of a real scan lie strewn and leave gaps.
 
 **What this gives up:** a second sheet less than 3 mm behind the first *that faces the same way* goes
 with it: strays behind a top face, two passes a millimetre apart, a label on a box. The far side of a
-thin wall faces away and stays. To take the front one of two such sheets alone, look from the side
-or use Through with a lasso.
+thin wall faces away and stays. The card therefore has a **Depth** slider under Front only (0.3 to
+10 mm, default 3; script step `seldepth:<mm>`): a low depth takes specks that float close to a surface
+and leaves the surface (test `brush_over_specks_before_a_wall_takes_the_specks_and_not_the_wall`).
 
 **Still open** (low): a cloud without normals (a PLY loaded without them carries `[0, 0, 1]`
 everywhere) has no usable facing, so its walls fall back to the 0.3 mm margin and are marked in part. Steeper than about 70 degrees from face-on a very noisy surface loses points

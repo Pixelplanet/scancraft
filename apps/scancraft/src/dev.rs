@@ -33,7 +33,7 @@
 //!   Strays on the shown passes, in one step), `keepwhole:<pass id>` (Keep Whole Pass of an
 //!   automatic isolation that is not sure);
 //!   Select Points (`tool:select` first; the marking steps wait until the view cache is ready):
-//!   `selmode:<brush|lasso|rectangle|piece>`, `selbrush:<px>`, `selfront:<on|off>`,
+//!   `selmode:<brush|lasso|rectangle|piece>`, `selbrush:<px>`, `selfront:<on|off>`, `seldepth:<mm>`,
 //!   `selgoes:<marked|else>`, `seldrag:<x>,<y>,<dx>,<dy>[:shift]` (a brush drag; with the
 //!   rectangle mode, the rectangle), `sellaso:<x>,<y>,<r>[:shift]` (a circular lasso),
 //!   `selclick:<x>,<y>[:shift]` (a dab, or the piece under the cursor), `selgrow`, `selshrink`,
@@ -1086,6 +1086,11 @@ impl Script {
             "selfront" => {
                 if let Some(s) = app.select.as_mut() {
                     s.front_only = arg != "off";
+                }
+            }
+            "seldepth" => {
+                if let (Ok(mm), Some(s)) = (arg.parse::<f32>(), app.select.as_mut()) {
+                    s.depth_mm = mm.clamp(*crate::select::LAYER_RANGE_MM.start(), *crate::select::LAYER_RANGE_MM.end());
                 }
             }
             "selgoes" => {

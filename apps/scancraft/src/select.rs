@@ -9,10 +9,10 @@
 //! through the gaps between the front points, also zoomed in far; a point just outside the
 //! viewport splats too when its disc reaches in. The buffer keeps the closest point per cell. A
 //! point counts when that one is itself, or no more than [`FRONT_BASE_MM`] closer, or part of the
-//! same surface: facing the same way and within [`LAYER_MM`] of its plane. That last rule keeps a
-//! slanted surface from hiding itself, and takes a real surface, which is a layer of points and
-//! not a skin, through its depth. Hidden passes are never inputs, so they neither count nor hide
-//! anything.
+//! same surface: facing the same way and within the set depth ([`LAYER_MM`]) of its plane. That
+//! last rule keeps a slanted surface from hiding itself, and takes a real surface, which is a layer
+//! of points and not a skin, through its depth. Hidden passes are never inputs, so they neither
+//! count nor hide anything.
 
 use glam::{Mat4, Vec3, Vec4};
 use rayon::prelude::*;
@@ -30,11 +30,13 @@ pub const R_MAX_PX: f32 = 1024.0;
 /// A point's spacing for its disc radius is capped at this multiple of its target's median, so
 /// one loose point does not splat a huge disc.
 pub const SPACING_CAP: f32 = 8.0;
-/// Front only takes a surface through its whole layer: a point this far (mm) under the surface in
-/// front of it still belongs to that surface when it faces the same way. A real pass is a few
-/// points deep (a handheld Hybrid HD scan: half its points lie 0.6-3 mm under the skin), so a
-/// stroke that took only the skin left most of the surface standing.
+/// How deep Front only takes the front surface (mm), unless the user sets another depth: a point
+/// this far under the surface in front of it still belongs to that surface when it faces the same
+/// way. A real pass is a few points deep (a handheld Hybrid HD scan: half its points lie 0.6-3 mm
+/// under the skin), so a stroke that took only the skin left most of the surface standing.
 pub const LAYER_MM: f32 = 3.0;
+/// The depths the user can set.
+pub const LAYER_RANGE_MM: std::ops::RangeInclusive<f32> = FRONT_BASE_MM..=10.0;
 /// "Faces the same way": the cosine between a point's normal and the surface's in front of it (60
 /// degrees). The far side of a thin wall and the sides of a box do not.
 const LAYER_FACING: f32 = 0.5;
@@ -329,8 +331,9 @@ impl Cell {
 
 /// Projects every point of every target, splats them into one depth buffer (each with its own
 /// disc radius from its local spacing) and flags the points nothing shown lies clearly in front of.
-/// `point_radius_px` is the drawn point size, added to every disc.
-pub fn front_test(inputs: &[FrontInput], view: &View, point_radius_px: f32) -> Vec<TargetView> {
+/// `point_radius_px` is the drawn point size, added to every disc; `layer_mm` is how deep the front
+/// surface is taken.
+pub fn front_test(inputs: &[FrontInput], view: &View, point_radius_px: f32, layer_mm: f32) -> Vec<TargetView> {
     let (cols, rows) = view.grid();
     let n_cells = cols * rows;
     let rect = view.rect;
@@ -490,7 +493,7 @@ pub fn front_test(inputs: &[FrontInput], view: &View, point_radius_px: f32) -> V
                     let n = facing(cx, cy, skin, inputs[t].normals[front]);
                     // (A face seen edge-on would count as its own layer all the way back.)
                     let across = |q: Vec3| (skin - q).dot(n).abs();
-                    n.dot(own.normals[i]) >= LAYER_FACING && across(own.points[i]) <= LAYER_MM && across(eye) >= EDGE_ON * skin.distance(eye)
+                    n.dot(own.normals[i]) >= LAYER_FACING && across(own.points[i]) <= layer_mm && across(eye) >= EDGE_ON * skin.distance(eye)
                 };
             });
             let points = prep

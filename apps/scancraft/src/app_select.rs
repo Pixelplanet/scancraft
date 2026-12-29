@@ -81,6 +81,7 @@ pub struct CacheKey {
     pub vp: [u32; 16],
     pub rect: [u32; 4],
     pub point_px: u32,
+    pub depth_mm: u32,
 }
 
 /// Every shown target's points as one camera sees them (the front test's result).
@@ -102,6 +103,8 @@ pub struct SelectState {
     pub brush_px: f32,
     /// Front only (default) or Through.
     pub front_only: bool,
+    /// Front only: how deep the front surface is taken, mm.
+    pub depth_mm: f32,
     /// What Apply deletes.
     pub goes: Goes,
     /// One entry per shown target, in the target's own point order.
@@ -142,6 +145,7 @@ impl SelectState {
             mode: MarkMode::Brush,
             brush_px: 20.0,
             front_only: true,
+            depth_mm: select::LAYER_MM,
             goes: Goes::Marked,
             marks: targets.iter().map(|(t, n)| TargetMarks { target: *t, marks: Arc::new(vec![0; *n]) }).collect(),
             marks_version: 0,
@@ -238,7 +242,12 @@ impl ScanCraftApp {
     fn select_cache_key(&self, targets: &[CleanTarget], rect: [f32; 4]) -> CacheKey {
         let lens = self.select_targets();
         let vp = self.camera.view_projection().to_cols_array().map(f32::to_bits);
-        CacheKey { targets: self.select_targets_key(targets, &lens), vp, rect: rect.map(f32::to_bits), point_px: self.point_size.to_bits() }
+        CacheKey { targets: self.select_targets_key(targets, &lens), vp, rect: rect.map(f32::to_bits), point_px: self.point_size.to_bits(), depth_mm: self.select_depth().to_bits() }
+    }
+
+    /// How deep Front only takes the front surface, mm.
+    fn select_depth(&self) -> f32 {
+        self.select.as_ref().map_or(select::LAYER_MM, |s| s.depth_mm)
     }
 
     /// The camera as the geometry reads it, over `rect`.
@@ -343,6 +352,7 @@ impl ScanCraftApp {
         }
         let view = self.select_view(rect);
         let point_radius = self.point_size * 0.5;
+        let depth = self.select_depth();
         let (tx, rx) = std::sync::mpsc::channel();
         let Some(s) = self.select.as_mut() else { return };
         s.cache_job = Some((key, rx));
@@ -352,7 +362,7 @@ impl ScanCraftApp {
                 .map(|(_, c)| (c.points.iter().map(|p| Vec3::from(p.position)).collect(), c.points.iter().map(|p| Vec3::from(p.normal)).collect()))
                 .collect();
             let inputs: Vec<FrontInput> = owned.iter().map(|(p, n)| FrontInput { points: p, normals: n }).collect();
-            let views = select::front_test(&inputs, &view, point_radius);
+            let views = select::front_test(&inputs, &view, point_radius, depth);
             let cache = ViewCache { key, views: clouds.iter().zip(views).map(|((t, _), v)| (*t, Arc::new(v))).collect() };
             let _ = tx.send(Ok(Arc::new(cache)));
         });
