@@ -6,13 +6,15 @@ use crate::types::{
 use async_trait::async_trait;
 use glam::{Mat3, Quat, Vec3};
 use scancraft_core::{
-    ColorCamera, ColorFrame, DepthMap, ImuSample, IrImages, PinholeIntrinsics, PreviewFrame,
+    ColorCamera, ColorFrame, DepthMap, FringeImages, ImuSample, IrImages, PinholeIntrinsics, PreviewFrame,
     RgbImage, SensorFrame, Transform,
 };
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio::sync::{broadcast, mpsc, watch};
 use tokio::time::{interval, Duration};
+
+mod mock_hybrid;
 
 /// How far the simulated scanner orbits the desk scene per frame (0.7°: a full turn in ~45 s at
 /// the simulator's ~11 fps). At 1.8° per frame the camera moved ~9 mm between frames and the
@@ -1202,6 +1204,10 @@ pub struct MockMotion {
     /// Handheld passes: the objects stand on printed paper (seen by the colour and the IR cameras);
     /// every value is another print. 0 (default): a plain base.
     pub paper: u64,
+    /// Hybrid HD: the stripe images show the scene this many ms before the dot pair (the real
+    /// scanner: about 30 ms, `docs/reports/2026-12-27-hybrid-time-gap.md`). 0 (default): dots and
+    /// stripes show the same instant.
+    pub hybrid_fringe_gap_ms: u64,
 }
 
 /// How the simulated turntable's turn rate varies from frame to frame
@@ -1305,6 +1311,48 @@ pub fn turned_angle(m: &MockMotion, step: u64) -> f32 {
     sum * m.turntable_step_rad
 }
 
+/// The cumulative turntable angle `step` frames after the first, `step` fractional: within a
+/// frame the angle moves linearly at that frame's rate. At whole steps this is [`turned_angle`]
+/// bit for bit; before the first frame it is 0.
+pub fn turned_angle_at(m: &MockMotion, step: f32) -> f32 {
+    if step < 0.0 {
+        return 0.0;
+    }
+    let whole = step.floor() as u64;
+    let frac = step - whole as f32;
+    let mut sum = 0.0f32;
+    for i in 0..whole {
+        sum += m.turn_profile.rate(i, m.turn_every);
+    }
+    if frac > 0.0 {
+        sum += frac * m.turn_profile.rate(whole, m.turn_every);
+    }
+    sum * m.turntable_step_rad
+}
+
+/// The frame step (frames after the first, fractional) at device time `ts`, inverting
+/// [`frame_timestamp_ms`]. Before the first frame it extrapolates linearly (negative).
+fn step_at_time(motion: &MockMotion, ts: u64) -> f32 {
+    match motion.uneven_period_ms {
+        None => ts as f32 / motion.period_ms.max(1) as f32 - 1.0,
+        Some((a, b)) => {
+            let stamp = |i: u64| a + (i / 2) * a + (i.saturating_sub(1) / 2) * b;
+            if ts < a {
+                return ts as f32 / a.max(1) as f32 - 1.0;
+            }
+            let mut i = ((2 * ts) / (a + b).max(1)).max(1);
+            while i > 1 && stamp(i) > ts {
+                i -= 1;
+            }
+            while stamp(i + 1) <= ts {
+                i += 1;
+            }
+            let frac = (ts - stamp(i)) as f32 / (stamp(i + 1) - stamp(i)).max(1) as f32;
+            (i - 1) as f32 + frac
+        }
+    }
+}
+
 /// The vase's centre in the turntable frame (its offset, [`MockMotion::vase_offset_mm`]).
 pub fn vase_center(m: &MockMotion) -> glam::Vec2 {
     glam::Vec2::new(m.vase_offset_mm[0], m.vase_offset_mm[1])
@@ -1370,6 +1418,7 @@ impl Default for MockMotion {
             depth_noise_mm: 0.0,
             camera_distance_mm: None,
             paper: 0,
+            hybrid_fringe_gap_ms: 0,
         }
     }
 }
@@ -1381,6 +1430,9 @@ pub const MOCK_CALIBRATION_FILE: &str = "mock.json";
 const MAIN_MAGIC: &[u8; 4] = b"SCMK";
 const RGB_MAGIC: &[u8; 4] = b"SCMC";
 const RECORD_VERSION: u8 = 1;
+/// Record version with the Hybrid HD stripe images appended (flag 8): step count u8, then the
+/// left and right stripe images, u8[w*h] each. Version 1 records still decode.
+const RECORD_VERSION_FRINGES: u8 = 2;
 
 /// What the simulator's recorded streams need to be decoded: the depth camera, the IR pair and
 /// the colour camera (as a real scanner's downloaded calibration files would give them).
@@ -1644,7 +1696,14 @@ impl MockDevice {
     /// orbit the static desk scene; turntable passes (`ScanConfig::turntable_mode`) look at the
     /// turntable from a fixed place, with the turntable turning and a static table around it.
     fn scan_view(config: &ScanConfig, motion: &MockMotion, frame_index: u64) -> (CameraRig, SceneState, bool) {
-        let step = frame_index.saturating_sub(1) as f32;
+        Self::scan_view_at(config, motion, frame_index.saturating_sub(1) as f32, frame_index)
+    }
+
+    /// The camera and scene `step` frames after the first under `config` (`step` may be
+    /// fractional: between two frames, for the Hybrid HD stripes that show an earlier instant).
+    /// `frame_index` is the integer frame the instant belongs to (for `disturb_frames`). At whole
+    /// steps this is [`scan_view`](Self::scan_view) bit for bit.
+    fn scan_view_at(config: &ScanConfig, motion: &MockMotion, step: f32, frame_index: u64) -> (CameraRig, SceneState, bool) {
         let scene_of = |angle: f32, view_yaw: f32| SceneState {
             angle,
             static_table: true,
@@ -1664,14 +1723,23 @@ impl MockDevice {
         let (mut rig, scene, turntable) = if !config.turntable_mode.is_turntable() {
             match motion.hand_turn {
                 Some((from, to)) => {
-                    // Every frame after the first is a step of the scanner or, in the window, of the hand.
-                    let hand_steps = (2..=frame_index).filter(|f| (from..=to).contains(f)).count() as u64;
+                    // Hand steps completed by `step`: the whole frames of the window up to the
+                    // current one, plus the fraction of the step being entered.
+                    let k = step.floor() as i64;
+                    let whole = if k >= 1 {
+                        (2..=(k + 1)).filter(|f| *f >= from as i64 && *f <= to as i64).count() as f32
+                    } else {
+                        0.0
+                    };
+                    let frac = step - k as f32;
+                    let entering = k + 2;
+                    let part = if frac > 0.0 && entering >= from as i64 && entering <= to as i64 { frac } else { 0.0 };
+                    let hand_steps = whole + part;
                     // The hand turns by the profile; `turn_every` keeps its turntable meaning only.
-                    let angle = turned_angle(&MockMotion { turn_every: 0, ..*motion }, hand_steps);
-                    let turned = hand_steps as f32;
+                    let angle = turned_angle_at(&MockMotion { turn_every: 0, ..*motion }, hand_steps);
                     let scene = scene_of(angle, 0.0);
                     let dist = motion.camera_distance_mm.unwrap_or(280.0);
-                    (CameraRig::looking(640, 512, (step - turned) * motion.orbit_step_rad, ORBIT_ELEVATION_DEG, dist), scene, false)
+                    (CameraRig::looking(640, 512, (step - hand_steps) * motion.orbit_step_rad, ORBIT_ELEVATION_DEG, dist), scene, false)
                 }
                 None => (
                     CameraRig::looking(640, 512, step * motion.orbit_step_rad, ORBIT_ELEVATION_DEG, motion.camera_distance_mm.unwrap_or(280.0)),
@@ -1680,7 +1748,7 @@ impl MockDevice {
                 ),
             }
         } else {
-            let angle = turned_angle(motion, frame_index.saturating_sub(1));
+            let angle = turned_angle_at(motion, step);
             let (yaw, elevation, distance) = motion.sway.map_or(
                 (0.0, TURNTABLE_ELEVATION_DEG, motion.camera_distance_mm.unwrap_or(TURNTABLE_DISTANCE_MM)),
                 |s| s.view(step),
@@ -1720,11 +1788,26 @@ impl MockDevice {
         // same frame).
         let lines_with_dots = config.light == crate::modes::LightSource::CrossLines
             && matches!(config.tracking, crate::modes::TrackingMode::Color | crate::modes::TrackingMode::Feature);
+        let hybrid = config.light == crate::modes::LightSource::HybridHd;
         let stereo = lines_with_dots
             || matches!(config.tracking, crate::modes::TrackingMode::Marker | crate::modes::TrackingMode::GlobalMarker)
-            || config.light == crate::modes::LightSource::HybridHd;
+            || hybrid;
         let emit_color = config.color_texture || config.tracking == crate::modes::TrackingMode::Color;
-        let (depth, ir, right) = Self::render_depth_ir_at(&rig, &scene, stereo, frame_index);
+        // Hybrid HD sends no on-device depth on the real scanner; the simulator keeps its own
+        // depth map (truth for tests) and fills the dot pair and the stripe pairs from its
+        // virtual projector (`mock_hybrid`).
+        let (depth, ir, right, fringes) = if hybrid {
+            // The stripes may show the scene `hybrid_fringe_gap_ms` before the dots.
+            let earlier = (motion.hybrid_fringe_gap_ms > 0).then(|| {
+                let step = step_at_time(motion, ts.saturating_sub(motion.hybrid_fringe_gap_ms)).max(0.0);
+                Self::scan_view_at(config, motion, step, step.floor() as u64 + 1)
+            });
+            let (depth, left, right, fringes) = mock_hybrid::render(&rig, &scene, frame_index, earlier.as_ref().map(|(r, s, _)| (r, s)));
+            (depth, left, Some(right), Some(fringes))
+        } else {
+            let (depth, ir, right) = Self::render_depth_ir_at(&rig, &scene, stereo, frame_index);
+            (depth, ir, right, None)
+        };
         let color = emit_color.then(|| Self::render_color_at(&rig, &scene, ts));
         // The IMU measures the scanner: it turns with an orbit and stands still on a turntable
         // (unless held: `MockMotion::sway`).
@@ -1744,11 +1827,22 @@ impl MockDevice {
         frame.depth = Some(depth);
         frame.color = color;
         frame.ir = Some(IrImages { left: ir, right, rectified: true, rig: Some(Arc::new(rig.stereo_rig())) });
+        frame.fringes = fringes;
         if lines_with_dots {
             frame.dots = frame.ir.clone();
         }
         frame.imu = Some(imu_sample);
         frame
+    }
+
+    /// Test helper: per left-image pixel of Hybrid HD scan frame `frame_index`, whether the
+    /// surface seen there is lit by the simulated projector and visible from the right camera
+    /// too (the surface the depth quality is judged on). None for other modes.
+    pub fn scan_hybrid_lit(config: &ScanConfig, motion: &MockMotion, frame_index: u64) -> Option<Vec<bool>> {
+        (config.light == crate::modes::LightSource::HybridHd).then(|| {
+            let (rig, scene, _) = Self::scan_view(config, motion, frame_index);
+            mock_hybrid::lit_pixels(&rig, &scene)
+        })
     }
 
     /// Which object the colour camera sees at each pixel of scan frame `frame_index` (from 1):
@@ -1805,13 +1899,17 @@ async fn next_frame(pace: Option<&std::sync::atomic::AtomicU64>, sent: u64, tick
     }
 }
 
-/// One recorded main-stream record (depth, IR pair, IMU) of the simulator's wire format.
+/// One recorded main-stream record (depth, IR pair, IMU, Hybrid HD stripes) of the simulator's
+/// wire format.
 pub fn encode_main_record(frame: &SensorFrame) -> Vec<u8> {
     let depth = frame.depth.as_ref();
     let ir = frame.ir.as_ref();
     let (w, h) = depth.map_or((0, 0), |d| (d.width, d.height));
     let mut payload = Vec::with_capacity((w * h * 4) as usize + 128);
-    payload.push(RECORD_VERSION);
+    let fringes = frame.fringes.as_ref().filter(|f| {
+        !f.left.is_empty() && f.left.len() == f.right.len() && f.left.len() <= 255 && f.left.iter().chain(f.right.iter()).all(|i| i.width == w && i.height == h && i.channels == 1)
+    });
+    payload.push(if fringes.is_some() { RECORD_VERSION_FRINGES } else { RECORD_VERSION });
     put_u64(&mut payload, frame.frame_index);
     put_u64(&mut payload, frame.timestamp_ms);
     put_u32(&mut payload, w);
@@ -1819,7 +1917,7 @@ pub fn encode_main_record(frame: &SensorFrame) -> Vec<u8> {
     put_f32s(&mut payload, &[depth.map_or(0.1, |d| d.scale_mm)]);
     let right = ir.and_then(|i| i.right.as_ref()).filter(|r| r.width == w && r.height == h && r.channels == 1);
     let left = ir.map(|i| &i.left).filter(|l| l.width == w && l.height == h && l.channels == 1);
-    let flags = left.is_some() as u8 | (right.is_some() as u8) << 1 | (frame.imu.is_some() as u8) << 2;
+    let flags = left.is_some() as u8 | (right.is_some() as u8) << 1 | (frame.imu.is_some() as u8) << 2 | (fringes.is_some() as u8) << 3;
     payload.push(flags);
     if let Some(d) = depth {
         for v in &d.data {
@@ -1835,6 +1933,12 @@ pub fn encode_main_record(frame: &SensorFrame) -> Vec<u8> {
         put_f32s(&mut payload, &imu.angular_velocity.to_array());
         put_f32s(&mut payload, &imu.linear_acceleration.to_array());
         put_f32s(&mut payload, &imu.euler_degrees.to_array());
+    }
+    if let Some(f) = fringes {
+        payload.push(f.left.len() as u8);
+        for img in f.left.iter().chain(f.right.iter()) {
+            payload.extend_from_slice(&img.data);
+        }
     }
     frame_record(MAIN_MAGIC, payload)
 }
@@ -1912,7 +2016,8 @@ impl<'a> Reader<'a> {
 
 fn decode_main(payload: &[u8], cal: &MockCalibration) -> Option<SensorFrame> {
     let mut r = Reader { b: payload, at: 0 };
-    if r.u8()? != RECORD_VERSION {
+    let version = r.u8()?;
+    if version != RECORD_VERSION && version != RECORD_VERSION_FRINGES {
         return None;
     }
     let (index, ts, w, h, scale, flags) = (r.u64()?, r.u64()?, r.u32()?, r.u32()?, r.f32()?, r.u8()?);
@@ -1931,6 +2036,19 @@ fn decode_main(payload: &[u8], cal: &MockCalibration) -> Option<SensorFrame> {
     frame.depth = Some(DepthMap::new(w, h, scale, depth).with_intrinsics(cal.depth_intrinsics));
     frame.ir = left.map(|left| IrImages { left, right, rectified: true, rig: Some(Arc::new(cal.stereo.clone())) });
     frame.imu = imu;
+    if version == RECORD_VERSION_FRINGES && flags & 8 != 0 {
+        let steps = r.u8()? as usize;
+        let image = |r: &mut Reader| -> Option<RgbImage> { Some(RgbImage { width: w, height: h, channels: 1, data: r.take(n)?.to_vec() }) };
+        let mut fl = Vec::with_capacity(steps);
+        let mut fr = Vec::with_capacity(steps);
+        for _ in 0..steps {
+            fl.push(image(&mut r)?);
+        }
+        for _ in 0..steps {
+            fr.push(image(&mut r)?);
+        }
+        frame.fringes = Some(FringeImages { left: fl, right: fr });
+    }
     Some(frame)
 }
 
@@ -2014,14 +2132,19 @@ pub fn recorded_frame_times(main: &[u8]) -> Result<Vec<u64>, String> {
     let mut out = Vec::new();
     for payload in (Records { bytes: main.as_ref(), at: 0, magic: MAIN_MAGIC }) {
         // The header of `encode_main_record`: version, frame index, stamp, w, h, scale, flags.
-        if payload.len() < 30 || payload[0] != RECORD_VERSION {
+        if payload.len() < 30 || (payload[0] != RECORD_VERSION && payload[0] != RECORD_VERSION_FRINGES) {
             continue;
         }
         let ts = u64::from_le_bytes(payload[9..17].try_into().unwrap());
         let (w, h) = (u32::from_le_bytes(payload[17..21].try_into().unwrap()), u32::from_le_bytes(payload[21..25].try_into().unwrap()));
         let flags = payload[29];
         let n = w as u64 * h as u64;
-        let need = 30u64 + n * 2 + if flags & 1 != 0 { n } else { 0 } + if flags & 2 != 0 { n } else { 0 } + if flags & 4 != 0 { 60 } else { 0 };
+        let mut need = 30u64 + n * 2 + if flags & 1 != 0 { n } else { 0 } + if flags & 2 != 0 { n } else { 0 } + if flags & 4 != 0 { 60 } else { 0 };
+        if payload[0] == RECORD_VERSION_FRINGES && flags & 8 != 0 {
+            // The stripe step count sits right after the IMU block, then 2 * steps images.
+            let steps = payload.get(need as usize).copied().unwrap_or(0) as u64;
+            need += 1 + 2 * steps * n;
+        }
         if need > payload.len() as u64 {
             continue;
         }
@@ -2313,13 +2436,13 @@ impl ScannerDevice for MockDevice {
         Some(crate::recording::RecordingInfo {
             stream: serde_json::json!({
                 "format": MOCK_STREAM_FORMAT,
-                "main": "records 'SCMK' u32 length, payload: version u8, frame index u64, timestamp ms u64, width u32, height u32, depth scale f32, flags u8 (1 left IR, 2 right IR, 4 IMU), depth u16[w*h], IR u8[w*h] per image, IMU",
+                "main": "records 'SCMK' u32 length, payload: version u8 (1, or 2 with Hybrid HD stripes), frame index u64, timestamp ms u64, width u32, height u32, depth scale f32, flags u8 (1 left IR, 2 right IR, 4 IMU, 8 stripes), depth u16[w*h], IR u8[w*h] per image, IMU, then with flag 8: stripe steps u8 and the left and right stripe images u8[w*h] each",
                 "rgb": "records 'SCMC' u32 length, payload: version u8, timestamp ms u64, width u32, height u32, channels u8, pixels",
                 "width": 640,
                 "height": 512,
                 "turntable": config.turntable_mode.is_turntable(),
                 "stereo_ir": matches!(config.tracking, crate::modes::TrackingMode::Marker | crate::modes::TrackingMode::GlobalMarker),
-                "motion": { "orbit_step_rad": self.motion.orbit_step_rad, "turntable_step_rad": self.motion.turntable_step_rad, "period_ms": self.motion.period_ms, "table_markers": self.motion.table_markers, "turn_every": self.motion.turn_every, "sway": self.motion.sway.is_some(), "vase_offset_mm": self.motion.vase_offset_mm, "spin_cue_only_on_object": self.motion.spin_cue_only_on_object, "texture_cell_mm": self.motion.texture_cell_mm, "texture_contrast": self.motion.texture_contrast, "static_clutter": self.motion.static_clutter, "turn_profile": format!("{:?}", self.motion.turn_profile), "depth_noise_mm": self.motion.depth_noise_mm, "camera_distance_mm": self.motion.camera_distance_mm },
+                "motion": { "orbit_step_rad": self.motion.orbit_step_rad, "turntable_step_rad": self.motion.turntable_step_rad, "period_ms": self.motion.period_ms, "table_markers": self.motion.table_markers, "turn_every": self.motion.turn_every, "sway": self.motion.sway.is_some(), "vase_offset_mm": self.motion.vase_offset_mm, "spin_cue_only_on_object": self.motion.spin_cue_only_on_object, "texture_cell_mm": self.motion.texture_cell_mm, "texture_contrast": self.motion.texture_contrast, "static_clutter": self.motion.static_clutter, "turn_profile": format!("{:?}", self.motion.turn_profile), "depth_noise_mm": self.motion.depth_noise_mm, "camera_distance_mm": self.motion.camera_distance_mm, "hybrid_fringe_gap_ms": self.motion.hybrid_fringe_gap_ms },
                 "commands": [],
             }),
             calibration: vec![(MOCK_CALIBRATION_FILE.to_string(), calibration)],
@@ -2791,6 +2914,147 @@ mod scene_hash_tests {
         for i in 0..3 {
             assert_eq!(turntable_got[i], TURNTABLE_HASHES[i], "turntable frame {}", [1u64, 50, 200][i]);
             assert_eq!(handheld_got[i], HANDHELD_HASHES[i], "handheld frame {}", [1u64, 50, 200][i]);
+        }
+    }
+}
+
+#[cfg(test)]
+mod mode_hash_tests {
+    //! Fingerprints of every mode's rendered bytes, pinned on 2026-12-29 on the code before the
+    //! Hybrid HD projector existed (base 1e6d8602; goal c of
+    //! `docs/reports/2026-12-29-simulator-hybrid.md`): that change must leave every other mode
+    //! bit for bit as it was, and Hybrid HD's own depth map and colour pictures untouched (only
+    //! its IR pictures gain the projected patterns). FNV-1a 64 over the depth, left/right IR,
+    //! colour and dots bytes of frames 1-3 under the default motion. Measured on Linux: Windows'
+    //! `sin` / `cos` round some samples differently, so the values hold there only.
+    use super::*;
+    use crate::modes::{LightSource, TrackingMode};
+    use crate::types::TurntableMode;
+
+    fn fnv1a(bytes: &[u8]) -> u64 {
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        for &b in bytes {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        h
+    }
+
+    fn u16_bytes(data: &[u16]) -> &[u8] {
+        unsafe { std::slice::from_raw_parts(data.as_ptr() as *const u8, data.len() * 2) }
+    }
+
+    /// (depth, IR left, IR right, colour, dots) of frames 1, 2, 3 for the modes that must not change.
+    const OTHER_MODES: &[(&str, [[u64; 5]; 3])] = &[
+        ("ff-feature-hand", [
+            [0xa66e4ac14c77fc87, 0x42bc62f1449cb530, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000],
+            [0xe7dfaa5210d1a0f5, 0x751ab7b8e87c3c2b, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000],
+            [0xe227a434e6922062, 0xa8c83f316104020a, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000],
+        ]),
+        ("ff-feature-hand-color", [
+            [0xa66e4ac14c77fc87, 0x42bc62f1449cb530, 0x0000000000000000, 0x597697bf8e38fa5d, 0x0000000000000000],
+            [0xe7dfaa5210d1a0f5, 0x751ab7b8e87c3c2b, 0x0000000000000000, 0x6bfa94614f4fd81e, 0x0000000000000000],
+            [0xe227a434e6922062, 0xa8c83f316104020a, 0x0000000000000000, 0x16c4d2a85adf8b2e, 0x0000000000000000],
+        ]),
+        ("ff-feature-tt", [
+            [0x38afe322e7e55539, 0x24384fc24559275c, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000],
+            [0x28c869bed610cdef, 0x94048e54eef09c08, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000],
+            [0x5e3f5099c9ee0533, 0x3f6ab1ab3334b979, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000],
+        ]),
+        ("ff-marker-tt", [
+            [0x38afe322e7e55539, 0x24384fc24559275c, 0xe9d1581dc60a1d5d, 0x0000000000000000, 0x0000000000000000],
+            [0x28c869bed610cdef, 0x94048e54eef09c08, 0x9544040fb350d747, 0x0000000000000000, 0x0000000000000000],
+            [0x5e3f5099c9ee0533, 0x3f6ab1ab3334b979, 0x70f887c4c832f69f, 0x0000000000000000, 0x0000000000000000],
+        ]),
+        ("ff-color-tt", [
+            [0x38afe322e7e55539, 0x24384fc24559275c, 0x0000000000000000, 0x46a767b4316be5b7, 0x0000000000000000],
+            [0x28c869bed610cdef, 0x94048e54eef09c08, 0x0000000000000000, 0xd85c3c961f1e8d3e, 0x0000000000000000],
+            [0x5e3f5099c9ee0533, 0x3f6ab1ab3334b979, 0x0000000000000000, 0x67c6005f1888dd0b, 0x0000000000000000],
+        ]),
+        ("vcsel-feature-hand", [
+            [0xa66e4ac14c77fc87, 0x42bc62f1449cb530, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000],
+            [0xe7dfaa5210d1a0f5, 0x751ab7b8e87c3c2b, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000],
+            [0xe227a434e6922062, 0xa8c83f316104020a, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000],
+        ]),
+        ("cross-color-hand", [
+            [0xa66e4ac14c77fc87, 0x42bc62f1449cb530, 0x4b49640fb2401cb4, 0x597697bf8e38fa5d, 0x42bc62f1449cb530],
+            [0xe7dfaa5210d1a0f5, 0x751ab7b8e87c3c2b, 0xe7e96286fa7c0f72, 0x6bfa94614f4fd81e, 0x751ab7b8e87c3c2b],
+            [0xe227a434e6922062, 0xa8c83f316104020a, 0x205111a4ead1e7b5, 0x16c4d2a85adf8b2e, 0xa8c83f316104020a],
+        ]),
+        ("cross-feature-hand", [
+            [0xa66e4ac14c77fc87, 0x42bc62f1449cb530, 0x4b49640fb2401cb4, 0x0000000000000000, 0x42bc62f1449cb530],
+            [0xe7dfaa5210d1a0f5, 0x751ab7b8e87c3c2b, 0xe7e96286fa7c0f72, 0x0000000000000000, 0x751ab7b8e87c3c2b],
+            [0xe227a434e6922062, 0xa8c83f316104020a, 0x205111a4ead1e7b5, 0x0000000000000000, 0xa8c83f316104020a],
+        ]),
+        ("cross-marker-tt", [
+            [0x38afe322e7e55539, 0x24384fc24559275c, 0xe9d1581dc60a1d5d, 0x0000000000000000, 0x0000000000000000],
+            [0x28c869bed610cdef, 0x94048e54eef09c08, 0x9544040fb350d747, 0x0000000000000000, 0x0000000000000000],
+            [0x5e3f5099c9ee0533, 0x3f6ab1ab3334b979, 0x70f887c4c832f69f, 0x0000000000000000, 0x0000000000000000],
+        ]),
+        ("single-marker-hand", [
+            [0xa66e4ac14c77fc87, 0x42bc62f1449cb530, 0x4b49640fb2401cb4, 0x0000000000000000, 0x0000000000000000],
+            [0xe7dfaa5210d1a0f5, 0x751ab7b8e87c3c2b, 0xe7e96286fa7c0f72, 0x0000000000000000, 0x0000000000000000],
+            [0xe227a434e6922062, 0xa8c83f316104020a, 0x205111a4ead1e7b5, 0x0000000000000000, 0x0000000000000000],
+        ]),
+    ];
+
+    /// (depth, colour) of frames 1, 2, 3 for Hybrid HD: the projector must not disturb them.
+    const HYBRID_UNCHANGED: &[(&str, [[u64; 2]; 3])] = &[
+        ("hybrid-feature-hand", [
+            [0xa66e4ac14c77fc87, 0x0000000000000000],
+            [0xe7dfaa5210d1a0f5, 0x0000000000000000],
+            [0xe227a434e6922062, 0x0000000000000000],
+        ]),
+        ("hybrid-feature-tt", [
+            [0x38afe322e7e55539, 0x0000000000000000],
+            [0x28c869bed610cdef, 0x0000000000000000],
+            [0x5e3f5099c9ee0533, 0x0000000000000000],
+        ]),
+        ("hybrid-color-tt", [
+            [0x38afe322e7e55539, 0x46a767b4316be5b7],
+            [0x28c869bed610cdef, 0xd85c3c961f1e8d3e],
+            [0x5e3f5099c9ee0533, 0x67c6005f1888dd0b],
+        ]),
+    ];
+
+    fn modes() -> Vec<(&'static str, ScanConfig)> {
+        let turntable = TurntableMode::TurntableContinuous;
+        vec![
+            ("ff-feature-hand", ScanConfig { light: LightSource::FullFieldHd, tracking: TrackingMode::Feature, ..Default::default() }),
+            ("ff-feature-hand-color", ScanConfig { light: LightSource::FullFieldHd, tracking: TrackingMode::Feature, color_texture: true, ..Default::default() }),
+            ("ff-feature-tt", ScanConfig { light: LightSource::FullFieldHd, tracking: TrackingMode::Feature, turntable_mode: turntable, ..Default::default() }),
+            ("ff-marker-tt", ScanConfig { light: LightSource::FullFieldHd, tracking: TrackingMode::Marker, turntable_mode: turntable, ..Default::default() }),
+            ("ff-color-tt", ScanConfig { light: LightSource::FullFieldHd, tracking: TrackingMode::Color, turntable_mode: turntable, ..Default::default() }),
+            ("vcsel-feature-hand", ScanConfig { light: LightSource::VcselRapid, tracking: TrackingMode::Feature, ..Default::default() }),
+            ("cross-color-hand", ScanConfig { light: LightSource::CrossLines, tracking: TrackingMode::Color, ..Default::default() }),
+            ("cross-feature-hand", ScanConfig { light: LightSource::CrossLines, tracking: TrackingMode::Feature, ..Default::default() }),
+            ("cross-marker-tt", ScanConfig { light: LightSource::CrossLines, tracking: TrackingMode::Marker, turntable_mode: turntable, ..Default::default() }),
+            ("single-marker-hand", ScanConfig { light: LightSource::SingleLine, tracking: TrackingMode::Marker, ..Default::default() }),
+            ("hybrid-feature-hand", ScanConfig { light: LightSource::HybridHd, tracking: TrackingMode::Feature, ..Default::default() }),
+            ("hybrid-feature-tt", ScanConfig { light: LightSource::HybridHd, tracking: TrackingMode::Feature, turntable_mode: turntable, ..Default::default() }),
+            ("hybrid-color-tt", ScanConfig { light: LightSource::HybridHd, tracking: TrackingMode::Color, turntable_mode: turntable, ..Default::default() }),
+        ]
+    }
+
+    #[test]
+    #[cfg_attr(not(target_os = "linux"), ignore = "the pinned bytes were measured on Linux")]
+    fn every_other_mode_sends_the_same_bytes_as_before_the_hybrid_projector() {
+        let motion = MockMotion::default();
+        for (name, config) in modes() {
+            for (i, frame_index) in [1u64, 2, 3].into_iter().enumerate() {
+                let f = MockDevice::scan_frame(&config, &motion, frame_index);
+                let depth = f.depth.as_ref().map(|d| fnv1a(u16_bytes(&d.data))).unwrap_or(0);
+                let ir_l = f.ir.as_ref().map(|i| fnv1a(&i.left.data)).unwrap_or(0);
+                let ir_r = f.ir.as_ref().and_then(|i| i.right.as_ref()).map(|r| fnv1a(&r.data)).unwrap_or(0);
+                let color = f.color.as_ref().map(|c| fnv1a(&c.image.data)).unwrap_or(0);
+                let dots = f.dots.as_ref().map(|i| fnv1a(&i.left.data)).unwrap_or(0);
+                if let Some((_, want)) = OTHER_MODES.iter().find(|(n, _)| *n == name) {
+                    assert_eq!([depth, ir_l, ir_r, color, dots], want[i], "{name} frame {frame_index}");
+                } else {
+                    let (_, want) = HYBRID_UNCHANGED.iter().find(|(n, _)| *n == name).expect("every mode is pinned");
+                    assert_eq!([depth, color], want[i], "{name} frame {frame_index} (depth, colour)");
+                }
+            }
         }
     }
 }

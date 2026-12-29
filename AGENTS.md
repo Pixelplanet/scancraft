@@ -1732,3 +1732,26 @@ driver 71 + revopoint 213, app 1013 passed, Windows cross-check exit 0. No Windo
   dark paint has none: fills are now held against each other (`fusion.rs::believable_fill`, `carve.rs::SeenPixels`; 16 412 ->
   1 158 floating mm² on that pass). The owner's laptop, the slowest machine that counts, uses 98-100 % of the pictures of whole
   recordings with 95 % under 40 of 47 ms. Report: `docs/reports/2026-12-29-faint-stripes.md`.
+- 2026-12-29 (agent pool, branch `agent/j-20261229-091822-14a4`) — **The simulator sends real-looking Hybrid HD pictures**
+  (`docs/reports/2026-12-29-simulator-hybrid.md`): a virtual projector fixed between the mock scanner's cameras throws a fixed random
+  dot pattern and four phase-shifted stripe patterns (`crates/scancraft-driver/src/mock/mock_hybrid.rs`); both cameras see the same dot
+  and stripe on the same point, with the real pictures' black level (17 grey) and lit modulation (~17 grey, `docs/protocol/hybrid.md` §3),
+  deterministic per-frame light noise, and no pattern in the projector's shadow. `MockMotion::hybrid_fringe_gap_ms` lets the stripes show
+  the scene N ms before the dots (off by default). Recordings keep the stripes (record version 2; version 1 still opens). Measured: depth
+  from the pictures vs the simulator's own depth 85.9/89.1/86.4 % filled, median 0.10/0.05/0.11 mm on the turntable/handheld/desk scenes
+  (old pictures 8.7/19.9/5.8 %); a full turntable turn in Hybrid HD tracks 181 of 181 pictures with the turn within 0.03 % of the truth,
+  Feature and Color alike (old: 23 of 181, 158 lost); every other mode bit-identical (pinned per-mode hashes from the base code); draw
+  time 1.02-1.06x the old (limit 1.6x, the two camera passes render concurrently). New tests in `scancraft-driver` and
+  `crates/scancraft-pipeline/tests/mock_hybrid.rs`, the public-API ones verified to fail on the old pictures in a base worktree; all
+  existing Hybrid HD app/pipeline tests pass unchanged. Deviation from the brief, with numbers in the report: the stripe swing is tuned
+  to the real pictures' ~17 grey, not the brief's ~6 grey (6 grey leaves 0.28 mm median depth error, above the 0.15 mm target).
+- 2026-12-29 (agent pool, branch `agent/j-20261229-091822-14a4`, run 3) — Review fixes for the simulator Hybrid HD pictures
+  (`docs/reports/2026-12-29-simulator-hybrid.md`, section "After the review"). The low finding held and is now stated: goal (a) depends
+  on the near-absent +/-0.2 grey light noise (`NOISE_GREY`), re-measured — a static scene's next frame changes only ~5 % of pixels, each
+  by one grey of rounding, and the accuracy targets already fail on the desk scene at +/-0.5 grey and on turntable and desk at +/-1, so
+  the noise was not raised (the real scanner's noise level is not recorded anywhere); the dependency is in the report and the
+  `NOISE_GREY` comment. The old-recording test now builds the real version-1 layout (both dot images + IMU, flags 0x07, as the base code
+  wrote) and catches a dropped right dot image where the old test was blind (mutation proof in the report). The record-size/replay-memory
+  note (3.75 MiB per Hybrid HD frame, whole-session read in the simulator replay) and the sticker-smoothing note (no valid Hybrid HD +
+  Marker mode) are checked and documented, not changed. Driver 81+1, pipeline mock_hybrid 5 passed, Windows cross-check exit 0; no
+  rendering behaviour changed.
