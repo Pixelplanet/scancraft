@@ -440,6 +440,20 @@ fn detail_no_worse(a: &Candidate, b: &Candidate) -> bool {
     conflict(a) <= conflict(b) + DETAIL_SLACK
 }
 
+/// A half turn can line up two cuts at opposite ends of a part. It then wins on
+/// overlap alone. Compare the fit where both scans have data, taking the worse
+/// direction of each measure. A narrow strip cannot challenge a whole surface.
+fn tied_on_shared_surface(best: &Candidate, rival: &Candidate) -> bool {
+    let overlap = |c: &Candidate| c.alignment.quality.overlap.min(c.reverse.overlap);
+    let rms = |c: &Candidate| c.alignment.quality.rmse_mm.max(c.reverse.rmse_mm);
+    let conflict = |c: &Candidate| c.fine.conflict.max(c.reverse_fine.conflict);
+    overlap(best) >= 0.8
+        && overlap(rival) >= 0.3
+        && overlap(rival) < overlap(best)
+        && rms(rival) <= 1.05 * rms(best)
+        && conflict(rival) <= conflict(best) + DETAIL_SLACK
+}
+
 /// What the outer silhouettes say about the best of several results ([`silhouette_says`]).
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum SilhouetteSays {
@@ -848,8 +862,9 @@ fn robust_impl(source: &PassCloud, target: &PassCloud, config: &RobustConfig, pr
             .zip(&silhouettes)
             .filter(|(c, seen)| c.verdict() != Verdict::Poor && !within(&agreement_with(c)) && !ruled_out(c, seen))
             .map(|(c, _)| (c, rival_ratio(&best, c)))
-            .filter(|(_, ratio)| *ratio >= config.ambiguity_ratio)
             .max_by(|a, b| a.1.total_cmp(&b.1))
+            // Only the strongest rival. Among many small patches one may fit by chance.
+            .filter(|(c, ratio)| *ratio >= config.ambiguity_ratio || (*ratio >= SILHOUETTE_DOUBT_RATIO && tied_on_shared_surface(&best, c)))
             .or_else(|| doubt.as_ref().map(|c| (c, rival_ratio(&best, c))))
             .map(|(c, ratio)| Ambiguity { rival: *c, ratio, agreement: agreement_with(c) })
     } else {
