@@ -416,27 +416,42 @@ lies no more than Depth over the point. The older rule stays beside it.
 New test `select_front_only_takes_the_layer_under_loose_specks`. Not covered: clouds without normals (only the closest layer of
 0.3 mm, as before).
 
-### Review of that rule: the deck behind a pin (2026-12-29)
+### Reviews of that rule: the deck behind a pin (2026-12-29)
 
 An independent review found that the rule marked what a thin thing hides: behind a 2 mm pin or a 1-2 mm wall the same deck
-shows on both sides, lies in the hidden points' plane, and fills the 35 %. A loose speck is different in two ways, and both
-are now asked for: what covers the point lies no more than Depth + 1 mm over the layer, and of the 3 x 3 places right beside
-the point 35 % show the layer again.
+shows on both sides, lies in the hidden points' plane, and fills the 35 %. So what covers the point must now be a speck:
 
-Hidden deck points marked (mean of 18 views from 150-600 mm, 25-65 degrees up; exact truth from the geometry):
+- it stands alone (at least twice the usual spacing of its scan), or
+- it lies no more than 1.5 mm over the layer (the median above), and of the 3 x 3 places right beside the point 35 % show
+  the layer again.
 
-| | closest point only | first version | now |
-|---|---|---|---|
-| Pin 2 x 2 x 10 mm | 1.3 % | 69 % | 5.5 % |
-| Wall 1 x 8 mm | 1.7 % | 30 % | 2.4 % |
-| Wall 2 x 8 mm | 0.8 % | 22 % | 0.5 % |
-| Box 10 mm | 0.8 % | 11 % | 0.6 % |
-| Rib 2 x 3 mm (no higher than Depth) | 17 % | 98 % | 39 % |
-| The same with 3 layers and noise: pin / walls / box | 7.8 / 7.3, 3.9 / 1.0 % | 56 / 21, 13 / 6 % | 6.2 / 8.1, 4.1 / 0.7 % |
+(The first fix measured the height from the hidden point, Depth + 1 mm, and had no exception for loose specks. A second review
+found that pins up to 4 mm high still let the deck through and that a lone speck kept a patch under it unmarked again.)
 
-The price on the real scan: brushed surface left after 1 / 2 / 3 strokes 14.1 / 8.2 / 5.6 % (first version 11.4 / 6.8 / 4.4,
-closest point only 18.7 / 10.0 / 6.5). The layer under the test's specks is marked to 89-93 % (first version 97-99 %, closest
-point only 67-74 %). From the back of the same scan, one stroke still takes 291,000 points where the closest point alone took
-15,000. A rib that is no higher than Depth still lets the deck behind it be marked in part: a smaller Depth avoids it.
+Hidden deck points marked (18 views from 150-600 mm, 25-65 degrees up; exact truth from the geometry):
 
-New test `select_front_only_leaves_the_deck_behind_pins_and_walls`; the speck test's limit went from 95 to 85 %.
+| | closest point only | first version | first fix | now |
+|---|---|---|---|---|
+| Pin 2 x 2 x 10 mm | 1.3 % | 69 % | 5.5 % | 0.7 % |
+| Pin 2 x 2 x 4 mm | 5.2 % | - | 40 % | 1.9 % |
+| Wall 1 x 8 / 2 x 8 mm | 1.7 / 0.8 % | 30 / 22 % | 2.4 / 0.5 % | 1.9 / 0.2 % |
+| Rib 2 x 3 / 2 x 4 mm | 17 / 1.3 % | 98 % / - | 39 / 14 % | 23 / 0.4 % |
+| Box 10 mm | 0.8 % | 11 % | 0.6 % | 0.2 % |
+| 3 layers with noise: pin 10 / pin 4 mm | 7.8 / 27 % | 56 % / - | 6.2 / 24 % | 4.5 / 13 % |
+| 3 layers with noise: walls / ribs 3 and 4 mm | 7.3, 3.9 / 24, 12 % | 21, 13 / 55 % | 8.1, 4.1 / 34, 10 % | 7.9, 3.9 / 26, 9 % |
+| Deck in sight but not marked, worst of all scenes | 2.7 % | 1.5 % | 3.0 % | 3.0 % |
+
+| Marked where it should be | closest point only | first version | first fix | now |
+|---|---|---|---|---|
+| Layer under 3 % loose specks, 3 views | 74 / 67 / 73 % | 99 / 97 / 100 % | 92 / 89 / 93 % | 97 / 94 / 98 % |
+| Real scan, one stroke from the front / side / back (1,000 points) | 339 / 368 / 15 | 364 / 409 / 291 | 352 / 396 / 291 | 353 / 398 / 291 |
+
+Looked at in the window with the first fix, on a made-up deck with pins, walls and a box: after one stroke and Apply, exactly
+the strips they hide were still there. On the real scan a stroke leaves strewn dark points where it passed (it took 450,843
+points; first version 465,011).
+
+Left as they are: a rib or pin no higher than Depth lets part of the deck behind it be marked (a smaller Depth avoids it), as
+the closest point alone did. A lone speck some millimetres over the surface hides the patch right under its large disc: a
+second stroke after Apply takes it.
+
+New test `select_front_only_leaves_the_deck_behind_pins_and_walls`; the speck test asks for 92 %.

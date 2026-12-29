@@ -20333,6 +20333,8 @@ pub(crate) mod tests {
         assert_eq!(app.passes.len(), 1, "{}", app.status);
         let pictures = |app: &ScanCraftApp| app.passes[0].rgb_keyframes.iter().map(|k| (k.id, k.depth_frame_index)).collect::<Vec<_>>();
         let copied = pictures(&app);
+        // (Else a second copy would get pictures back that were taken out of this one.)
+        assert!(app.passes[0].meta.capture.as_ref().unwrap().lock().unwrap().left.is_none(), "the copy has taken what was left");
         app.switch_tab(0);
         settle_capture(&mut app, id);
         let own = pictures(&app);

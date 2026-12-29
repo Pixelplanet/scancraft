@@ -52,9 +52,12 @@ const EDGE_ON: f32 = 0.17;
 const AROUND: f32 = 1.5;
 /// The share of those places that must show a surface facing as the point does.
 const AROUND_SHARE: f32 = 0.35;
-/// What covers the point itself may lie this much (mm) over the layer: a loose speck does, a wall or a
-/// pin in front of the point does not (the surface beside it lies in the hidden one's plane, too).
-const OVER_LAYER: f32 = 1.0;
+/// What covers the point itself lies no more than this (mm) over the layer: a wall or a pin in front of
+/// the point is higher (the surface beside it lies in the hidden one's plane, too).
+const OVER_LAYER: f32 = 1.5;
+/// A point is a loose speck at this many times the usual spacing of its scan. One may cover the layer at
+/// any height, and it covers much of it: its disc is large.
+const LOOSE: f32 = 2.0;
 
 /// Points are linked within this distance for Piece, Grow and Shrink (`segment_on_table`'s link).
 pub const LINK_MM: f32 = 1.5;
@@ -322,6 +325,8 @@ struct Prep {
     y: f32,
     depth: f32,
     r_px: f32,
+    /// Stands alone ([`LOOSE`]).
+    loose: bool,
     /// Scratch for the visibility pass.
     vis: bool,
 }
@@ -392,6 +397,7 @@ pub fn front_test(inputs: &[FrontInput], view: &View, point_radius_px: f32, laye
                 }
                 let s = local_spacing(inp.points, &grid, i, cap).max(gaps);
                 p.r_px = (0.75 * s / view.mm_per_px(p.depth) + point_radius_px).clamp(R_MIN_PX, R_MAX_PX);
+                p.loose = s >= LOOSE * gaps;
             });
             prep
         })
@@ -473,8 +479,9 @@ pub fn front_test(inputs: &[FrontInput], view: &View, point_radius_px: f32, laye
     // Whether the hidden point `p` belongs to the layer of the surface shown around it: enough of it
     // faces as `p` does, looks at the eye, and lies no more than `layer_mm` over `p` (the median, along
     // the mean normal). The closest point alone is no judge on a real scan: it is often a loose speck
-    // over the surface, and its normal can point anywhere. But it must be no more than that: close
-    // over the layer, and small, so that the places right beside it show the layer again.
+    // over the surface, and its normal can point anywhere. What is no loose speck must be close over
+    // the layer, and small, so that the places right beside it show the layer again.
+    let loose: Vec<Vec<bool>> = preps.iter().map(|prep| prep.iter().map(|p| p.loose).collect()).collect();
     let in_shown_layer = |cx: usize, cy: usize, p: Vec3, normal: Vec3, r_px: f32| {
         let step = (AROUND * r_px / CELL_PX).round().max(1.0) as isize;
         let (mut shown, mut alike, mut at, mut mean) = (0usize, 0usize, [Vec3::ZERO; 25], Vec3::ZERO);
@@ -501,21 +508,20 @@ pub fn front_test(inputs: &[FrontInput], view: &View, point_radius_px: f32, laye
                 }
             }
         }
-        if alike == 0 || (alike as f32) < AROUND_SHARE * shown as f32 || (beside_alike as f32) < AROUND_SHARE * beside as f32 {
+        if alike == 0 || (alike as f32) < AROUND_SHARE * shown as f32 {
             return false;
         }
         let mean = mean.normalize_or_zero();
         if mean.dot(eye - p) < EDGE_ON * p.distance(eye) {
             return false;
         }
-        let (t, i) = owner(&buf[cy * cols + cx]);
-        if (inputs[t].points[i] - p).dot(mean) > layer_mm + OVER_LAYER {
-            return false;
-        }
         let mut over = at.map(|q| (q - p).dot(mean));
         let over = &mut over[..alike];
         over.sort_by(f32::total_cmp);
-        over[alike / 2].abs() <= layer_mm
+        let layer = over[alike / 2];
+        let (t, i) = owner(&buf[cy * cols + cx]);
+        let speck = loose[t][i] || ((beside_alike as f32) >= AROUND_SHARE * beside as f32 && (inputs[t].points[i] - p).dot(mean) - layer <= OVER_LAYER);
+        speck && layer.abs() <= layer_mm
     };
 
     // Phase C: the visibility flag per point.

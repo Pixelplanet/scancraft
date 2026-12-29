@@ -243,7 +243,7 @@ fn select_front_only_takes_the_layer_under_loose_specks() {
         };
         println!("{distance} mm, {up_deg} deg up: layer {:.3}, far side {:.3}, specks {:.3}", share(0), share(1), share(2));
         // (67-73 % with the closest point alone as the judge.)
-        assert!(share(0) >= 0.85, "the layer under the specks is marked: {:.3} from {distance} mm, {up_deg} degrees up", share(0));
+        assert!(share(0) >= 0.92, "the layer under the specks is marked: {:.3} from {distance} mm, {up_deg} degrees up", share(0));
         assert!(share(1) <= 0.10, "the sheet facing away under it stays hidden: {:.3}", share(1));
     }
 }
@@ -252,7 +252,7 @@ fn select_front_only_takes_the_layer_under_loose_specks() {
 /// finding: seen from 45 degrees up, all of it behind a 2 mm pin was marked, and deleted unseen).
 #[test]
 fn select_front_only_leaves_the_deck_behind_pins_and_walls() {
-    for (name, h) in [("pin 2 x 2 x 10 mm", Vec3::new(1.0, 1.0, 5.0)), ("wall 1 x 8 mm", Vec3::new(20.0, 0.5, 4.0)), ("wall 2 x 8 mm", Vec3::new(20.0, 1.0, 4.0)), ("box 10 mm", Vec3::splat(5.0))] {
+    for (name, h) in [("pin 2 x 2 x 10 mm", Vec3::new(1.0, 1.0, 5.0)), ("pin 2 x 2 x 4 mm", Vec3::new(1.0, 1.0, 2.0)), ("rib 2 x 4 mm", Vec3::new(20.0, 1.0, 2.0)), ("wall 1 x 8 mm", Vec3::new(20.0, 0.5, 4.0)), ("wall 2 x 8 mm", Vec3::new(20.0, 1.0, 4.0)), ("box 10 mm", Vec3::splat(5.0))] {
         let (mut points, mut normals) = (vec![], vec![]);
         for i in 0..=120 {
             for j in 0..=160 {

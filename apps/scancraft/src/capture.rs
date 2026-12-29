@@ -481,6 +481,8 @@ impl CaptureLog {
             (c.raw_file, c.raw_rgb_file) = (None, None);
         }
         log.live.clear();
+        // (Given to the copy already; kept, it could put pictures back that were taken out of it later.)
+        log.left = None;
         log.record_root = None;
         log
     }
