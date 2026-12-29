@@ -7,27 +7,20 @@
 //! in the picture. Every shown point is splatted into one depth buffer over the viewport, each
 //! with a disc whose radius follows its own spacing on screen, so the back side cannot shine
 //! through the gaps between the front points, also zoomed in far; a point just outside the
-//! viewport splats too when its disc reaches in. A disc carries its point's tangent plane — the
-//! depth written per cell follows the normal's slope — so a slanted surface splats its own slope
-//! and never hides itself, whatever side it is seen from; nearly edge-on (past [`GRAZE_TAN`]) or
-//! normal-less discs splat a constant depth. The buffer keeps the closest splat's plane per cell,
-//! and a point is hidden when that plane, evaluated at the point's exact screen position, lies
-//! closer by more than [`FRONT_BASE_MM`] — whatever the slant of either surface. Hidden passes
-//! are never inputs, so they neither count nor hide anything.
+//! viewport splats too when its disc reaches in. The buffer keeps the closest point per cell. A
+//! point counts when that one is itself, or no more than [`FRONT_BASE_MM`] closer, or part of the
+//! same surface: facing the same way and within [`LAYER_MM`] of its plane. That last rule keeps a
+//! slanted surface from hiding itself, and takes a real surface, which is a layer of points and
+//! not a skin, through its depth. Hidden passes are never inputs, so they neither count nor hide
+//! anything.
 
-use glam::{Mat4, Vec3};
+use glam::{Mat4, Vec3, Vec4};
 use rayon::prelude::*;
 
 /// One depth-buffer and mask cell, in screen points.
 pub const CELL_PX: f32 = 2.0;
-/// "Clearly in front": this much closer (mm) than the point itself, measured on the occluding
-/// surface's own splat plane at the point's exact screen position.
+/// "Clearly in front": this much closer (mm) to the eye than the point itself.
 pub const FRONT_BASE_MM: f32 = 0.3;
-/// The steepest surface (from face-on) whose disc still splats its tangent plane: past
-/// atan(GRAZE_TAN) ≈ 80° the plane runs nearly along the view ray and its extrapolation across
-/// the disc turns meaningless, so the disc splats a constant depth (an edge-on sliver then marks
-/// just its front edge, as a flat disc always did).
-pub const GRAZE_TAN: f32 = 5.67;
 /// A splat disc is at least this many points in radius.
 pub const R_MIN_PX: f32 = 1.5;
 /// ... and at most this many. Zoomed far in the radius grows without bound in points (the world
@@ -37,6 +30,21 @@ pub const R_MAX_PX: f32 = 1024.0;
 /// A point's spacing for its disc radius is capped at this multiple of its target's median, so
 /// one loose point does not splat a huge disc.
 pub const SPACING_CAP: f32 = 8.0;
+/// Front only takes a surface through its whole layer: a point this far (mm) under the surface in
+/// front of it still belongs to that surface when it faces the same way. A real pass is a few
+/// points deep (a handheld Hybrid HD scan: half its points lie 0.6-3 mm under the skin), so a
+/// stroke that took only the skin left most of the surface standing.
+pub const LAYER_MM: f32 = 3.0;
+/// "Faces the same way": the cosine between a point's normal and the surface's in front of it (60
+/// degrees). The far side of a thin wall and the sides of a box do not.
+const LAYER_FACING: f32 = 0.5;
+/// Neighbours whose normals are averaged may differ more (70 degrees: both are noisy), but the next
+/// face past an edge is not one of them.
+const SAME_FACE: f32 = 0.35;
+/// A surface seen this close to edge-on has no layer under it (the cosine to the view ray, 80
+/// degrees from face-on).
+const EDGE_ON: f32 = 0.17;
+
 /// Points are linked within this distance for Piece, Grow and Shrink (`segment_on_table`'s link).
 pub const LINK_MM: f32 = 1.5;
 
@@ -53,7 +61,7 @@ pub struct View {
 
 impl View {
     /// Screen position (points, absolute) and view depth (mm) of `p`; `None` behind the camera.
-    /// Points outside the viewport still project (a splat or a gradient may reach in).
+    /// Points outside the viewport still project (a splat may reach in).
     pub fn project(&self, p: Vec3) -> Option<(f32, f32, f32)> {
         let c = self.vp * p.extend(1.0);
         if c.w <= 1e-3 {
@@ -65,6 +73,12 @@ impl View {
             self.rect[1] + (1.0 - n.y) * 0.5 * self.rect[3],
             c.w,
         ))
+    }
+
+    /// Where the camera stands: what every view ray passes through.
+    fn eye(&self) -> Vec3 {
+        let e = self.vp.inverse() * Vec4::Z;
+        e.truncate() / e.w
     }
 
     /// Whether the screen position is inside the viewport.
@@ -266,31 +280,6 @@ fn local_spacing(points: &[Vec3], grid: &NeighbourGrid, i: usize, cap: f32) -> f
     s.clamp(1e-3, cap)
 }
 
-/// The depth gradient of the tangent plane at `p` (normal `n`): (gx, gy), mm of view depth per
-/// screen point in x and y, measured by projecting two small steps in the plane. `(0, 0)` when
-/// the normal is unusable (the disc then splats a constant depth). A flipped normal spans the
-/// same plane, so it yields the same gradient.
-fn depth_gradient(view: &View, p: Vec3, n: Vec3, spacing: f32) -> (f32, f32) {
-    let nl = n.length();
-    if nl < 0.5 {
-        return (0.0, 0.0);
-    }
-    let n = n / nl;
-    let u = n.any_orthonormal_vector();
-    let v = n.cross(u);
-    let eps = (0.05 * spacing).clamp(0.005, 0.5);
-    let (Some((x0, y0, d0)), Some((x1, y1, d1)), Some((x2, y2, d2))) = (view.project(p), view.project(p + u * eps), view.project(p + v * eps)) else {
-        return (0.0, 0.0);
-    };
-    let (ax, ay, bx, by) = (x1 - x0, y1 - y0, x2 - x0, y2 - y0);
-    let (da, db) = (d1 - d0, d2 - d0);
-    let det = ax * by - ay * bx;
-    if det.abs() < 1e-9 {
-        return (0.0, 0.0);
-    }
-    ((da * by - db * ay) / det, (ax * db - bx * da) / det)
-}
-
 /// One target's points as the front test reads them (placed, project frame).
 pub struct FrontInput<'a> {
     pub points: &'a [Vec3],
@@ -322,36 +311,31 @@ struct Prep {
     y: f32,
     depth: f32,
     r_px: f32,
-    /// The tangent plane's depth gradient (mm of view depth per screen point); (0, 0) splats a
-    /// constant depth (nearly edge-on past [`GRAZE_TAN`], or no usable normal).
-    gx: f32,
-    gy: f32,
     /// Scratch for the visibility pass.
     vis: bool,
 }
 
-/// One depth-buffer cell: the closest splat plane's depth at the cell centre, and that plane's
-/// gradient, so the visibility pass can evaluate the occluder at a point's exact screen position.
+/// One depth-buffer cell: the closest point whose disc covers it, and its depth.
 #[derive(Clone, Copy)]
 struct Cell {
     d: f32,
-    gx: f32,
-    gy: f32,
+    /// Counted over all targets.
+    point: u32,
 }
 
 impl Cell {
-    const FAR: Cell = Cell { d: f32::INFINITY, gx: 0.0, gy: 0.0 };
+    const FAR: Cell = Cell { d: f32::INFINITY, point: u32::MAX };
 }
 
 /// Projects every point of every target, splats them into one depth buffer (each with its own
-/// disc radius from its local spacing, carrying its tangent plane) and flags the points nothing
-/// shown lies clearly in front of. `point_radius_px` is the drawn point size, added to every disc.
+/// disc radius from its local spacing) and flags the points nothing shown lies clearly in front of.
+/// `point_radius_px` is the drawn point size, added to every disc.
 pub fn front_test(inputs: &[FrontInput], view: &View, point_radius_px: f32) -> Vec<TargetView> {
     let (cols, rows) = view.grid();
     let n_cells = cols * rows;
     let rect = view.rect;
 
-    // Phase A, per target: project, local spacing, disc radius, tangent-plane gradient.
+    // Phase A, per target: project, local spacing, disc radius.
     let preps: Vec<Vec<Prep>> = inputs
         .iter()
         .map(|inp| {
@@ -375,6 +359,11 @@ pub fn front_test(inputs: &[FrontInput], view: &View, point_radius_px: f32) -> V
             let cell = (2.0 * med).clamp(0.2, 50.0);
             let grid = NeighbourGrid::new(inp.points, cell);
             let cap = (SPACING_CAP * med).max(cell);
+            // Points of a real scan lie strewn, not on a grid: the gaps between them are up to
+            // twice as wide as the way to the nearest one. (Twice hides more of the layer.)
+            let mut sample: Vec<f32> = (0..n).step_by((n / 4096).max(1)).map(|i| local_spacing(inp.points, &grid, i, cap)).collect();
+            sample.sort_by(f32::total_cmp);
+            let gaps = sample.get(sample.len() / 2).map_or(0.0, |s| (1.5 * s).min(cap));
             par_each(&mut prep, |i, p| {
                 if p.depth.is_nan() {
                     p.x = f32::NAN;
@@ -389,20 +378,8 @@ pub fn front_test(inputs: &[FrontInput], view: &View, point_radius_px: f32) -> V
                     p.x = f32::NAN;
                     return;
                 }
-                let s = local_spacing(inp.points, &grid, i, cap);
+                let s = local_spacing(inp.points, &grid, i, cap).max(gaps);
                 p.r_px = (0.75 * s / view.mm_per_px(p.depth) + point_radius_px).clamp(R_MIN_PX, R_MAX_PX);
-                // The tangent plane's slope on screen. Divided by the mm per point at this depth
-                // it is the tangent of the angle between the surface and the view ray (0
-                // face-on); past GRAZE_TAN the plane runs nearly along the ray and extrapolating
-                // it across the disc would swing wildly, so the disc splats a constant depth.
-                let (gx, gy) = depth_gradient(view, inp.points[i], inp.normals[i], s);
-                if gx.hypot(gy) / view.mm_per_px(p.depth) > GRAZE_TAN {
-                    p.gx = 0.0;
-                    p.gy = 0.0;
-                } else {
-                    p.gx = gx;
-                    p.gy = gy;
-                }
             });
             prep
         })
@@ -441,7 +418,7 @@ pub fn front_test(inputs: &[FrontInput], view: &View, point_radius_px: f32) -> V
                         if p.depth.is_nan() {
                             continue;
                         }
-                        splat_disc(buf, cols, rows, rect, p.x, p.y, p.depth, p.gx, p.gy, p.r_px);
+                        splat_disc(buf, cols, rows, rect, p.x, p.y, p.r_px, Cell { d: p.depth, point: gi as u32 });
                     }
                 });
             }
@@ -456,11 +433,38 @@ pub fn front_test(inputs: &[FrontInput], view: &View, point_radius_px: f32) -> V
         }
     }
 
+    // The splatted point behind a cell: its target, its index there.
+    let owner = |c: &Cell| {
+        let t = offsets.partition_point(|&o| o <= c.point as usize) - 1;
+        (t, c.point as usize - offsets[t])
+    };
+    // The normal of the surface shown at a cell, averaged with the cells around it that show the
+    // same face (not the next one, past an edge): a single normal of a real pass is often tens of
+    // degrees off.
+    let facing = |cx: usize, cy: usize, at: Vec3, own: Vec3| {
+        let mut n = Vec3::ZERO;
+        for row in cy.saturating_sub(1)..=(cy + 1).min(rows - 1) {
+            for col in cx.saturating_sub(1)..=(cx + 1).min(cols - 1) {
+                let c = &buf[row * cols + col];
+                if c.point != u32::MAX {
+                    let (t, i) = owner(c);
+                    if inputs[t].points[i].distance(at) <= LAYER_MM && inputs[t].normals[i].dot(own) >= SAME_FACE {
+                        n += inputs[t].normals[i];
+                    }
+                }
+            }
+        }
+        n.normalize_or_zero()
+    };
+
+    let eye = view.eye();
+
     // Phase C: the visibility flag per point.
     preps
         .into_iter()
-        .map(|mut prep| {
-            par_each(&mut prep, |_i, p| {
+        .zip(inputs)
+        .map(|(mut prep, own)| {
+            par_each(&mut prep, |i, p| {
                 if p.depth.is_nan() {
                     return;
                 }
@@ -473,16 +477,21 @@ pub fn front_test(inputs: &[FrontInput], view: &View, point_radius_px: f32) -> V
                 }
                 let cx = (((p.x - rect[0]) / CELL_PX) as usize).min(cols - 1);
                 let cy = (((p.y - rect[1]) / CELL_PX) as usize).min(rows - 1);
-                // The closest splat's plane, evaluated at this point's exact screen position
-                // (not the cell centre). A splat from the same surface measures the point's own
-                // depth exactly, whatever the slant and whatever side it is seen from, so a
-                // surface never hides itself; a genuinely closer surface hides the point when it
-                // lies more than FRONT_BASE_MM in front.
-                let c = buf[cy * cols + cx];
-                let ccx = rect[0] + (cx as f32 + 0.5) * CELL_PX;
-                let ccy = rect[1] + (cy as f32 + 0.5) * CELL_PX;
-                let in_front = c.d + c.gx * (p.x - ccx) + c.gy * (p.y - ccy);
-                p.vis = in_front >= p.depth - FRONT_BASE_MM;
+                // Hidden by a surface more than FRONT_BASE_MM in front, unless the point is part of
+                // that surface's own layer.
+                let c = &buf[cy * cols + cx];
+                if c.point == u32::MAX {
+                    p.vis = true;
+                    return;
+                }
+                let (t, front) = owner(c);
+                p.vis = c.d >= p.depth - FRONT_BASE_MM || {
+                    let skin = inputs[t].points[front];
+                    let n = facing(cx, cy, skin, inputs[t].normals[front]);
+                    // (A face seen edge-on would count as its own layer all the way back.)
+                    let across = |q: Vec3| (skin - q).dot(n).abs();
+                    n.dot(own.normals[i]) >= LAYER_FACING && across(own.points[i]) <= LAYER_MM && across(eye) >= EDGE_ON * skin.distance(eye)
+                };
             });
             let points = prep
                 .into_iter()
@@ -493,12 +502,8 @@ pub fn front_test(inputs: &[FrontInput], view: &View, point_radius_px: f32) -> V
         .collect()
 }
 
-/// Splats one point's disc (radius `r_px`) into the cell buffer. The disc carries the point's
-/// tangent plane: the depth written at a cell is the plane's depth at the cell centre (`depth`
-/// plus the gradient times the offset), so a slanted surface splats its own slope instead of a
-/// flat depth and does not hide itself. A point with no usable gradient (nearly edge-on or no
-/// normal) splats a constant depth, as flat discs always did.
-fn splat_disc(buf: &mut [Cell], cols: usize, rows: usize, rect: [f32; 4], x: f32, y: f32, depth: f32, gx: f32, gy: f32, r_px: f32) {
+/// Splats one point's disc (radius `r_px` around x, y) into the cell buffer.
+fn splat_disc(buf: &mut [Cell], cols: usize, rows: usize, rect: [f32; 4], x: f32, y: f32, r_px: f32, point: Cell) {
     let rc = r_px / CELL_PX;
     let cx = (x - rect[0]) / CELL_PX;
     let cy = (y - rect[1]) / CELL_PX;
@@ -513,9 +518,8 @@ fn splat_disc(buf: &mut [Cell], cols: usize, rows: usize, rect: [f32; 4], x: f32
             let dx = rect[0] + (col as f32 + 0.5) * CELL_PX - x;
             if dx * dx + dy * dy <= r2 {
                 let k = row * cols + col;
-                let d = depth + gx * dx + gy * dy;
-                if d < buf[k].d {
-                    buf[k] = Cell { d, gx, gy };
+                if point.d < buf[k].d {
+                    buf[k] = point;
                 }
             }
         }

@@ -48,6 +48,8 @@ delete it in one undo step.
 
 ## Design
 
+*(The front test described here was replaced on 2026-12-29: see "Third review: real scans".)*
+
 - **One tool, `Tool::SelectPoints`**, on the Clean stage beside Crop Box (`apps/scancraft/src/model.rs`, ribbon in `ui_shell.rs`, card in `ui_panels.rs::select_form`).
 - **The geometry is egui-free** in `apps/scancraft/src/select.rs`: `View` (project / mm-per-point), `front_test` (the visibility flag every stroke reads), `ScreenMask` (circle-free rectangle and even-odd self-closing polygon rasterised on a 2-point cell grid), `apply_circle` / `apply_mask` (the strokes), `nearest_markable` (the Piece click), `connected_piece`, `grow_marks` / `shrink_marks`, and `NeighbourGrid` (flat head/next lists over a uniform grid).
 - **The front test** (`front_test`) works in three phases over ALL shown targets together: (A) project every point, estimate its local spacing from a grid over its own target, and give it a splat disc of `0.75 x spacing / mm-per-point + half the drawn point size` (clamped to 1.5..1024 points) carrying its **tangent plane** (the depth gradient measured from the normal by projecting two small steps in the plane; nearly edge-on past `GRAZE_TAN` ≈ 80° from face-on, or with no usable normal, the disc falls back to a constant depth); (B) splat every disc into one shared depth buffer (per-thread buffers, then min) — the depth written per cell is the plane's depth at the cell centre, and the buffer keeps the closest splat's plane (depth + gradient) per cell; (C) a point is **visible** when that plane, evaluated at the point's **exact screen position**, is not closer than its own depth minus `FRONT_BASE_MM` (0.3 mm) — a flat margin for every slant, with no facing rule and no slope term (a splat from the same surface measures the point's own depth exactly, so a surface never hides itself, whichever side it is seen from). Hidden passes are not inputs at all, so they neither count nor hide. The disc radius is in world mm (0.75 x the local spacing), so it covers the sampling gaps between front points at any zoom; the 1024-point cap is only reached at view heights under ~0.1 mm, where the points on screen fall as the square of the radius and the splat cost stays bounded. (This is the second-review fix; the first review's version used flat discs with a per-point tolerance of `0.3 mm + disc radius x gradient`, base only for back-facing and near-edge-on points — see "Second review" below.)
@@ -268,7 +270,49 @@ Full suite (the brief's flow command, `cargo test --release -j4 --no-fail-fast -
 io 146, render 18, exit 0. Windows cross-check
 (`cargo check --target x86_64-pc-windows-gnu -p scancraft --tests`): exit 0, no errors.
 
+## Third review: real scans
+
+A third review (of `0343643c..e9c72ddf`, read only) and a check on the owner's own scans came to the
+same result: **the flat 0.3 mm margin fails on real data.** On a handheld Hybrid HD pass (1.49 M
+points) Front only marked 7 % of the points in view; after a stroke and Apply 94 % of the brushed
+surface was still there. A real surface is a layer of points 1 to 3 mm deep whose normals are often
+tens of degrees off, not a skin. The synthetic scenes of the first two rounds had neither.
+
+| Finding | Before | Now |
+| --- | --- | --- |
+| **High**: noisy or slanted surfaces stay unmarked (sheet 0.5 mm pitch, points 0.2 mm off, 200 mm, 30 degrees up) | 50 % lost | 0 % |
+| The same with points 1 mm and normals 30 degrees off | 86 % lost | 2.8 % |
+| Owner's pass: brushed surface left after 1 / 2 / 3 strokes with Apply | 94 / 89 / 85 % | 19 / 10 / 7 % |
+| **Medium**: hidden points marked along silhouettes (closed 2 mm wall, 105 views) | 3.6 % | 0.9 % |
+| The same, closed box 30 x 30 x 20 mm | 2.9 % | 0.7 % |
+
+**The rule now** (`front_test`): the depth buffer keeps the closest *point* per cell, its disc flat
+again, and a point counts when that front point is no more than `FRONT_BASE_MM` (0.3 mm) closer, or
+when it belongs to the same surface: it faces the same way (within 60 degrees of the normal averaged
+over the 3 x 3 cells around it) and lies within `LAYER_MM` (3 mm) of the front point's plane. That
+one rule replaces the tilted discs, the slope terms and their fallbacks. A surface seen closer than
+10 degrees to edge-on has no layer (else a box side would mark itself all the way back). Discs are at
+least 1.5 x the median spacing wide, because points of a real scan lie strewn and leave gaps.
+
+**What this gives up:** a second sheet less than 3 mm behind the first *that faces the same way* goes
+with it: strays behind a top face, two passes a millimetre apart, a label on a box. The far side of a
+thin wall faces away and stays. To take the front one of two such sheets alone, look from the side
+or use Through with a lasso.
+
+**Still open** (low): a cloud without normals (a PLY loaded without them carries `[0, 0, 1]`
+everywhere) has no usable facing, so its walls fall back to the 0.3 mm margin and are marked in part. Steeper than about 70 degrees from face-on a very noisy surface loses points
+(18 % at 20 degrees up, 35 % at 15). Checked with a small program on the owner's passes, not in the
+app's window.
+
+Tests: `select_front_only_takes_a_noisy_surface_through_its_whole_layer`,
+`select_front_only_keeps_the_hidden_face_beside_a_silhouette` (both fail on `e9c72ddf`);
+`the_back_does_not_shine_through_the_gaps_even_zoomed_in_far` now looks past a strewn sheet at the
+far side of a 1.5 mm wall and a table 6 mm below (its old scene, strays 0.35 to 1.14 mm behind a face,
+is the same surface under the new rule).
+
 ## Second review
+
+*(Its fix, the tilted discs, was replaced: see "Third review" above.)*
 
 The second review (of `35fb1d06..0343643c`) confirmed findings 1, 3-8 fixed and raised two new
 findings in the front test. **Both held**, reproduced here with a probe crate that compiles

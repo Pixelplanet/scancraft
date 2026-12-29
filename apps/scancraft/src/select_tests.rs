@@ -96,82 +96,113 @@ fn brush_over_specks_before_a_wall_takes_the_specks_and_not_the_wall() {
 
 #[test]
 fn the_back_does_not_shine_through_the_gaps_even_zoomed_in_far() {
-    // The same scene from above: the plate's top face (label 0) is the continuous front surface
-    // and the strays (label 3) lie 0.35-1.14 mm behind it. The front test grows each front
-    // point's disc over its sampling gaps (0.75 x the local spacing in world mm, whatever the
-    // zoom), so no stray behind shows through — also zoomed far in.
-    let p = pass("flat_laser_strays");
-    let labels = p.labels.as_ref().expect("labels");
-    let pts = positions(&p);
-    let nrm = normals(&p);
-    // Aim at the top-face point with the DEEPEST stray behind it (within 0.25 mm in x, y). The
-    // stray must lie clearly beyond the "clearly in front" margin (FRONT_BASE_MM 0.3 mm, measured
-    // on the occluding surface's splat plane at the point's exact screen position): strays inside
-    // that margin are not hidden by design, so the test aims past it.
-    let grid = NeighbourGrid::new(&pts, 0.6);
-    let mut best: Option<(f32, usize)> = None; // (depth below the top point, top point index)
-    for j in 0..pts.len() {
-        if labels[j] != 3 {
-            continue;
+    // The front test grows each front point's disc over its sampling gaps (0.75 x the local
+    // spacing in world mm, whatever the zoom). Behind a sheet of scattered points: the far side
+    // of a 1.5 mm wall (it faces away) and a table 6 mm below (it faces the same way).
+    let mut rnd = noise(7);
+    let (mut pts, mut nrm) = (Vec::new(), Vec::new());
+    let mut from = Vec::new();
+    for (z, n) in [(0.0f32, Vec3::Z), (-1.5, Vec3::NEG_Z), (-6.0, Vec3::Z)] {
+        from.push(pts.len());
+        for k in 0..60 * 60 {
+            let (x, y) = ((k % 60) as f32 * 0.4 - 12.0, (k / 60) as f32 * 0.4 - 12.0);
+            pts.push(Vec3::new(x + 0.12 * rnd(), y + 0.12 * rnd(), z));
+            nrm.push(n);
         }
-        // The query radius must cover the z separation (the top face is above the stray); the
-        // x, y proximity is filtered in the closure.
-        grid.for_each_within(&pts, pts[j], 1.3, |i| {
-            if labels[i] == 0 && pts[i].z > -0.2 && (pts[i].x - pts[j].x).abs() < 0.25 && (pts[i].y - pts[j].y).abs() < 0.25 {
-                let below = pts[i].z - pts[j].z;
-                if below > 0.7 && best.is_none_or(|(b, _)| below > b) {
-                    best = Some((below, i));
+    }
+    let inputs = [FrontInput { points: &pts, normals: &nrm }];
+    let a = pts[30 * 60 + 30];
+    // View heights at the sheet: ~33, 6, 1.5 and 0.6 mm (fov 45, 300 px high).
+    for eye_z in [40.0f32, 7.25, 1.8, 0.72] {
+        let v = view(Vec3::new(a.x, a.y, eye_z), Vec3::new(a.x, a.y, 0.0), Vec3::Y, [0.0, 0.0, 400.0, 300.0], 45.0);
+        let tv = &front_test(&inputs, &v, 1.0)[0];
+        // (Away from the sheet's rim, past which the others are in plain view.)
+        let shown = |r: std::ops::Range<usize>| {
+            let inner: Vec<usize> = r.filter(|&i| pts[i].x.abs() < 10.0 && pts[i].y.abs() < 10.0 && !tv.points[i].x.is_nan()).collect();
+            (inner.len(), inner.iter().filter(|&&i| tv.points[i].visible).count())
+        };
+        let (front, seen) = shown(0..from[1]);
+        assert!(seen > 0 && seen == front, "the sheet itself counts at eye_z {eye_z}: {seen} of {front}");
+        for (what, r) in [("the far side of the wall", from[1]..from[2]), ("the table", from[2]..pts.len())] {
+            let (behind, through) = shown(r);
+            assert!(behind > 0, "{what} is in the view at eye_z {eye_z}");
+            // (A few at the widest gaps between the strewn points.)
+            assert!(through * 200 <= behind, "{what} shines through at eye_z {eye_z}: {through} of {behind}");
+        }
+    }
+}
+
+#[test]
+fn select_front_only_keeps_the_hidden_face_beside_a_silhouette() {
+    // From far away a disc is wider than the point spacing. While discs were tilted along their
+    // surface, the hidden face of a wall reached out in front of the edge that hides it: 531 to 560
+    // points of this closed 40 x 2 x 40 mm wall were marked with nothing to see, and Apply deleted
+    // them.
+    let (mut pts, mut nrm) = (Vec::new(), Vec::new());
+    for s in [1.0f32, -1.0] {
+        for a in -40..=40 {
+            for b in -40..=40 {
+                let (a, b) = (a as f32 * 0.5, b as f32 * 0.5);
+                pts.push(Vec3::new(a, s, b));
+                nrm.push(Vec3::Y * s);
+                if b.abs() <= 1.0 {
+                    pts.extend([Vec3::new(20.0 * s, b, a), Vec3::new(a, b, 20.0 * s)]);
+                    nrm.extend([Vec3::X * s, Vec3::Z * s]);
                 }
             }
-        });
+        }
     }
-    let a = pts[best.expect("a top-face point with a stray clearly behind it").1];
     let inputs = [FrontInput { points: &pts, normals: &nrm }];
-    // View heights at the plate top: ~33, 6, 1.5 and 0.6 mm (fov 45, 300 px high).
-    for eye_z in [40.0f32, 7.25, 1.8, 0.72] {
-        let eye = Vec3::new(a.x, a.y, eye_z);
-        let v = view(eye, Vec3::new(a.x, a.y, 0.0), Vec3::Y, [0.0, 0.0, 400.0, 300.0], 45.0);
-        let tvs = front_test(&inputs, &v, 1.0);
-        let tv = &tvs[0];
-        let (sx, sy, _) = v.project(a).expect("the aim point projects");
-        // The brush covers a fixed world radius (0.3 mm) at every zoom.
-        let brush = (0.3 / v.mm_per_px((a - eye).length())).clamp(2.0, 150.0);
-        let under = |j: usize| {
-            let pv = tv.points[j];
-            !pv.x.is_nan() && (pv.x - sx).powi(2) + (pv.y - sy).powi(2) <= brush * brush
+    for (up_deg, round_deg) in [(-20.0f32, -20.0f32), (10.0, -20.0), (20.0, -20.0)] {
+        let (u, r) = (up_deg.to_radians(), round_deg.to_radians());
+        let eye = 1000.0 * Vec3::new(u.cos() * r.cos(), u.cos() * r.sin(), u.sin());
+        let tv = &front_test(&inputs, &view(eye, Vec3::ZERO, Vec3::Z, [0.0, 0.0, 1200.0, 900.0], 45.0), 1.0)[0];
+        // On a closed body a point is hidden exactly when its face looks away.
+        let hidden = |i: &usize| (eye - pts[*i]).dot(nrm[*i]) < -20.0;
+        let (all, marked) = (0..pts.len()).filter(hidden).fold((0, 0), |(a, m), i| (a + 1, m + tv.points[i].visible as usize));
+        eprintln!("{up_deg} up, {round_deg} round: {marked} of {all} hidden points marked");
+        assert!(marked * 100 <= all, "{marked} of {all} hidden points are marked at {up_deg} up, {round_deg} round");
+    }
+}
+
+/// Values in -1..1, the same ones every run.
+fn noise(seed: u32) -> impl FnMut() -> f32 {
+    let mut state = seed;
+    move || {
+        state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (state >> 8) as f32 / (1u32 << 23) as f32 - 1.0
+    }
+}
+
+#[test]
+fn select_front_only_takes_a_noisy_surface_through_its_whole_layer() {
+    // A real pass is a few points deep: on a handheld Hybrid HD scan the skin alone was 7 % of the
+    // points in view, so a stroke and Apply left the surface standing. Here a wall 5 mm thick, each
+    // side a layer 2.4 mm deep whose normals are up to 35 degrees off.
+    let mut rnd = noise(11);
+    let (mut pts, mut nrm) = (Vec::new(), Vec::new());
+    for side in [1.0f32, -1.0] {
+        for _ in 0..24_000 {
+            pts.push(Vec3::new(20.0 * rnd(), 20.0 * rnd(), side * 2.5 + 0.6 * (rnd() + rnd())));
+            nrm.push((Vec3::Z * side + 0.5 * Vec3::new(rnd(), rnd(), 0.0)).normalize());
+        }
+    }
+    let inputs = [FrontInput { points: &pts, normals: &nrm }];
+    for (tilt, dist) in [(0.0f32, 80.0f32), (40.0, 80.0), (40.0, 200.0), (60.0, 200.0)] {
+        let t = tilt.to_radians();
+        let eye = Vec3::new(0.0, -t.sin(), t.cos()) * dist;
+        let v = view(eye, Vec3::ZERO, Vec3::Y, [0.0, 0.0, 800.0, 600.0], 45.0);
+        let tv = &front_test(&inputs, &v, 1.0)[0];
+        // (Away from the rim, where the far side is in plain view.)
+        let share = |r: std::ops::Range<usize>| {
+            let inner: Vec<usize> = r.filter(|&i| pts[i].x.abs() < 12.0 && pts[i].y.abs() < 12.0).collect();
+            inner.iter().filter(|&&i| tv.points[i].visible).count() as f32 / inner.len() as f32
         };
-        // The strays clearly behind the aim point under the brush (at least 0.5 mm below it).
-        let strays_under: Vec<usize> = (0..pts.len()).filter(|&j| labels[j] == 3 && pts[j].z <= a.z - 0.6 && under(j)).collect();
-        assert!(!strays_under.is_empty(), "strays clearly behind the aim point at eye_z {eye_z}");
-        assert!(
-            strays_under.iter().all(|&j| !tv.points[j].visible),
-            "no stray clearly behind shines through at eye_z {eye_z} ({} under the brush)",
-            strays_under.len()
-        );
-        let mut marks = vec![0u8; pts.len()];
-        apply_circle(tv, sx, sy, brush, &mut marks, true, true);
-        assert_eq!(
-            strays_under.iter().filter(|&&j| marks[j] != 0).count(),
-            0,
-            "Front only marks no stray clearly behind at eye_z {eye_z}"
-        );
-        let front_marked = (0..pts.len()).filter(|&i| marks[i] != 0 && labels[i] == 0).count();
-        assert!(front_marked >= 1, "the front surface itself is marked at eye_z {eye_z}");
-        // Control: Through marks the strays behind.
-        let mut marks2 = vec![0u8; pts.len()];
-        apply_circle(tv, sx, sy, brush, &mut marks2, false, true);
-        assert!(
-            strays_under.iter().any(|&j| marks2[j] != 0),
-            "Through marks the strays behind at eye_z {eye_z}"
-        );
-        // Strays under the brush inside the "clearly in front" margin (less than 0.6 mm below the
-        // aim point) are not hidden by design; their count is recorded, not asserted.
-        let in_margin = (0..pts.len()).filter(|&j| labels[j] == 3 && pts[j].z > a.z - 0.6 && under(j)).count();
-        eprintln!(
-            "eye_z {eye_z} (view height {:.1} mm, brush {brush:.0} px): {} strays clearly behind under the brush, 0 marked at Front only, front points marked {front_marked}; {in_margin} strays inside the margin",
-            2.0 * eye_z * 0.4142,
-            strays_under.len()
-        );
+        let (near, far) = (share(0..24_000), share(24_000..48_000));
+        eprintln!("tilt {tilt}, {dist} mm: near side {:.1} %, far side {:.2} %", near * 100.0, far * 100.0);
+        assert!(near > 0.9, "one stroke takes the near side: {near} at {tilt} degrees, {dist} mm");
+        // (A few show through the gaps of points strewn at random.)
+        assert!(far < 0.005, "the far side stays: {far} at {tilt} degrees, {dist} mm");
     }
 }
 

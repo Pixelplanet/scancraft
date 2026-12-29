@@ -1591,3 +1591,9 @@ driver 71 + revopoint 213, app 1013 passed, Windows cross-check exit 0. No Windo
   unchanged. Three new tests, all three seen failing on the unfixed source (probe running their exact
   assertions against the frozen old `select.rs`). App suite 1184 passed, Windows cross-check exit 0. Not
   tried in a window or on a real scanner.
+- 2026-12-29 (branch `agent/select-layers`) — **Select Points: Front only works on real scans.** The
+  flat 0.3 mm margin marked only the skin of a real surface: 94 % of a brushed surface stayed on a
+  handheld Hybrid HD pass (now 19 %, 7 % after three strokes). A point now counts when the front
+  point of its cell belongs to the same surface: faces alike, within 3 mm of its plane (`LAYER_MM`).
+  Replaces the tilted discs, which also marked hidden points along silhouettes. Report "Third
+  review". Not tried in the app's window.
