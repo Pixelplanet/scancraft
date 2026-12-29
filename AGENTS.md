@@ -1731,4 +1731,4 @@ driver 71 + revopoint 213, app 1013 passed, Windows cross-check exit 0. No Windo
   takes a closure). One frame placed wrong hung a second table over the first, because free-space carving needs measured depth and
   dark paint has none: fills are now held against each other (`fusion.rs::believable_fill`, `carve.rs::SeenPixels`; 16 412 ->
   1 158 floating mm² on that pass). The owner's laptop, the slowest machine that counts, uses 98-100 % of the pictures of whole
-  recordings with 95 % under 37 of 47 ms. Report: `docs/reports/2026-12-29-faint-stripes.md`.
+  recordings with 95 % under 40 of 47 ms. Report: `docs/reports/2026-12-29-faint-stripes.md`.

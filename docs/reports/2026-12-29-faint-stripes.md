@@ -164,17 +164,19 @@ recordings fed at the scanner's own pace (one picture every 47 ms), no window, n
 
 | Pass (pictures) | Pictures used | Tracking per picture, median | 95 % | Merging behind at the end |
 | --- | --- | --- | --- | --- |
-| Color handheld 1 (1421), before -> now | 1407 -> 1407 | 21.7 -> 23.2 ms | 31.1 -> 35.4 ms | 0.04 -> 0.04 s |
+| Color handheld 1 (1421), before -> now | 1406 -> 1401 | 23.7 -> 26.4 ms | 34.5 -> 39.2 ms | 0.05 -> 1.5 s |
 | Color handheld 2 (2044) | 2039 -> 2002 | 17.5 -> 26.0 ms | 31.6 -> 36.6 ms | 0.1 -> 0.3 s |
-| Feature handheld 1 (1531) | 1519 -> 1517 | 14.9 -> 16.3 ms | 29.8 -> 31.5 ms | 0.5 -> 7.1 s |
+| Feature handheld 1 (1531) | 1529 -> 1526 | 10.5 -> 11.6 ms | 21.8 -> 25.2 ms | 0.2 -> 1.7 s |
 | Color turntable, controller (1660) | 1660 -> 1659 | 30.9 -> 31.2 ms | 37.4 -> 36.9 ms | 0.2 -> 0.2 s |
 | Color turntable, jar (1652) | 1651 -> 1652 | 26.4 -> 27.5 ms | 33.8 -> 34.3 ms | 0.1 -> 0.1 s |
 
-**The laptop itself is not always equally fast.** In the evening the same program took a third longer, with nothing
-else to be seen in the task list. Color handheld 1 then used 1376-1395 pictures before and 1358-1373 now (97 and
-96 %), 30-32 and 34 ms per picture, and the merging was 6 s behind at the end. So on a slow evening about one
-picture in a hundred more is left out, and the last seconds of surface appear late. The finished surface does not
-depend on it.
+The two handheld 1 rows are the final version (mean of two runs each, old and new rule in turn); the others were
+measured earlier the same day, with the version before the floating-table check.
+
+**The laptop itself is not always equally fast.** For a while the same programs took a third longer, old and new version
+alike. Color handheld 1 then used 1376-1395 pictures before and 1358-1373 now (97 and 96 %), 30-32 and 34 ms per picture,
+and the merging was 6 s behind at the end. So at such a time about one picture in a hundred more is left out, and the last
+seconds of surface appear late. The finished surface does not depend on it.
 
 Matching runs beside the tracking (two pictures at a time) and takes 33-35 ms per picture instead of 28-30.
 
