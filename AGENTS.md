@@ -1724,6 +1724,9 @@ driver 71 + revopoint 213, app 1013 passed, Windows cross-check exit 0. No Windo
 - 2026-12-29 (branch `agent/faint-stripes`, on `agent/next-1230`) — **Dark paint in Hybrid HD**: stripes too faint for one
   pixel are added up over a small window along the plane of the dot match, and the surface is continued into spots the dots leave
   empty, each step checked against the next stripe (`scancraft-hybrid/src/faint.rs`, `DotFill::FaintFringes`, on for new passes).
-  Private controller pictures: dark paint right within 1 mm 65 -> 75 %, on two passes not used while building 42 -> 65 % and
-  25 -> 71 %; bright paint and tracking pixels unchanged. Look a stripe pitch up where the pixel lands in the *right* picture and
-  never weigh it by brightness (marker stickers). Report: `docs/reports/2026-12-29-faint-stripes.md`.
+  Private controller pictures: dark paint right within 1 mm 65 -> 73 %, on two passes not used while building 42 -> 63 % and
+  25 -> 69 %; bright paint and tracking pixels unchanged. Look a stripe pitch up where the pixel lands in the *right* picture and
+  never weigh it by brightness (marker stickers). 14 recorded passes: same poses, controller alone 3-17 % more surface by hand,
+  1-3 % on the turntable. The fill is made beside the tracking, only for stored frames that keep it (`Tracker::set_frame_fill`
+  takes a closure); merges search 25 % faster with the same bytes; the owner's laptop, the slowest machine that counts, uses
+  500 of 500 pictures with 95 % under 35 of 47 ms. Report: `docs/reports/2026-12-29-faint-stripes.md`.

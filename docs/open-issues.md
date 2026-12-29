@@ -1886,6 +1886,9 @@ Left open:
 Report: `docs/reports/2026-12-26-hybrid-quality.md`. Fixed on `agent/hybrid-quality`: rough clouds (one-layer fusion)
 and holes on dark paint (the dots fill them, fused only). Left open:
 
+- **Dark paint** is read much better on `agent/faint-stripes` (2026-12-29, `docs/reports/2026-12-29-faint-stripes.md`):
+  63-73 % of it is right within 1 mm (before 25-65 %). Not merged, not tried live. Glossy black and a higher weight for
+  the filled points are open.
 - **Dots in tracking.** Dark objects lose tracking because most of their pixels are missing there. Letting the dots
   track needs a guard against flat surroundings on which a frame can slide.
 - **Closer than 200 mm** the part leaves the depth window. The app warns (Too close), but goes on tracking the desk.

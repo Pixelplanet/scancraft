@@ -348,7 +348,10 @@ mod tests {
         assert_eq!(fusion.visible(), alone.len());
         let counts = fusion.take_frame_counts();
         assert_eq!(counts.iter().map(|c| c.0).collect::<Vec<_>>(), (0..11).collect::<Vec<_>>(), "every merge is reported");
-        assert_eq!(counts.iter().map(|c| c.1).sum::<usize>(), fusion.take_new().len());
+        let new = fusion.take_new();
+        assert_eq!(counts.iter().map(|c| c.1).sum::<usize>(), new.len());
+        let behind = new.iter().filter(|p| p.position[1] > 295.0).count();
+        assert!(behind >= alone.len(), "{behind} handed out, {} there", alone.len());
     }
 
     /// The background fusion must keep up with ~12-15 keyframes per second. The yardstick runs on
