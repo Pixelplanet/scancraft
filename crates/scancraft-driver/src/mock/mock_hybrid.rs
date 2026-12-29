@@ -39,6 +39,15 @@ const STRIPE_PHASE0: f32 = 0.7;
 /// Dot pattern cell size, projector pixels; a cell holds at most one dot of 2-4 px diameter.
 const DOT_CELL_PX: f32 = 4.0;
 /// Light noise amplitude, grey levels (uniform +/- this), fixed per frame number and image.
+/// Deliberately small, and the report's goal (a) depends on it: at +/-0.2 grey the next frame
+/// of a static scene changes only about 5 % of the picture pixels, each by one grey of
+/// rounding, and no background pixel at all. Measured with the pipeline's depth-quality test
+/// (report, "After the review"): the accuracy targets still hold at +/-0.35 grey, already fail
+/// on the desk scene at +/-0.5 (94.8 % within 0.6 mm against the required 95 %), and fail on
+/// the turntable and desk scenes at +/-1 (88.2 / 84.7 %). The real scanner's noise level is
+/// not recorded anywhere (`docs/protocol/hybrid.md` gives the modulation, not the noise), so
+/// the amplitude stays where the targets hold; a realistic noise would need the depth pipeline
+/// to become more accurate first.
 const NOISE_GREY: f32 = 0.2;
 /// A point counts as lit when its depth agrees with the projector's own depth map within this
 /// many mm (covers the intersection routines' error on curved surfaces).
@@ -417,8 +426,8 @@ pub(super) fn lit_pixels(rig: &CameraRig, scene: &SceneState) -> Vec<bool> {
 mod tests {
     //! Tests of the simulated Hybrid HD pictures (`docs/reports/2026-12-29-simulator-hybrid.md`).
     //! The public-API tests fail on the code before the projector existed (no stripe pairs, no
-    //! right dot image, no light noise, background at 16); the internal ones exercise the
-    //! projector directly and cannot compile there.
+    //! light noise, background at 16 grey; the old code did send both dot images); the internal
+    //! ones exercise the projector directly and cannot compile there.
     use super::*;
     use crate::modes::{LightSource, TrackingMode};
     use crate::types::TurntableMode;
@@ -549,12 +558,17 @@ mod tests {
             assert_eq!(got.ir.as_ref().unwrap().left.data, live.ir.as_ref().unwrap().left.data);
             assert_eq!(got.depth.as_ref().unwrap().data, live.depth.as_ref().unwrap().data);
         }
-        // An older recording (version 1, as the code before the stripes wrote a Hybrid HD pass:
-        // no stripe pairs, no right dot image) still opens.
+        // An older recording still opens: version 1, as the code before the stripes wrote a
+        // Hybrid HD pass — no stripe pairs, but both dot images and the IMU sample (the old
+        // `scan_frame` rendered the pair and the old `encode_main_record` wrote both, flags
+        // 0x07). A stripe-less frame encodes as exactly that layout.
         let mut old_style = live[0].clone();
         old_style.fringes = None;
-        old_style.ir.as_mut().unwrap().right = None;
         let old_main = encode_main_record(&old_style);
+        // After the 4-byte magic and 4-byte length sit the payload's version byte and, at
+        // payload byte 29, the flags (the offsets `recorded_frame_times` reads too).
+        assert_eq!(old_main[8], 1, "a stripe-less frame records as version 1, the old layout");
+        assert_eq!(old_main[8 + 29] & 0b111, 0b111, "the old layout keeps both dot images and the IMU sample");
         let mut opened = Vec::new();
         decode_recording(&cal, &old_main, None, |f| {
             opened.push(f);
@@ -563,9 +577,27 @@ mod tests {
         .unwrap();
         assert_eq!(opened.len(), 1);
         assert!(opened[0].fringes.is_none());
-        assert!(opened[0].ir.as_ref().unwrap().right.is_none());
+        let got_ir = opened[0].ir.as_ref().unwrap();
+        assert_eq!(got_ir.left.data, old_style.ir.as_ref().unwrap().left.data);
+        assert_eq!(
+            got_ir.right.as_ref().expect("the old recording kept its right dot image").data,
+            old_style.ir.as_ref().unwrap().right.as_ref().unwrap().data
+        );
         assert_eq!(opened[0].depth.as_ref().unwrap().data, old_style.depth.as_ref().unwrap().data);
-        assert_eq!(opened[0].ir.as_ref().unwrap().left.data, old_style.ir.as_ref().unwrap().left.data);
+        assert!(opened[0].imu.is_some(), "the old recording kept its IMU sample");
+        // A stripe-less frame without a right image (as the non-stereo modes wrote) opens too.
+        let mut no_right = old_style.clone();
+        no_right.ir.as_mut().unwrap().right = None;
+        let mut opened_no_right = Vec::new();
+        decode_recording(&cal, &encode_main_record(&no_right), None, |f| {
+            opened_no_right.push(f);
+            true
+        })
+        .unwrap();
+        assert_eq!(opened_no_right.len(), 1);
+        assert!(opened_no_right[0].fringes.is_none());
+        assert!(opened_no_right[0].ir.as_ref().unwrap().right.is_none());
+        assert_eq!(opened_no_right[0].ir.as_ref().unwrap().left.data, no_right.ir.as_ref().unwrap().left.data);
     }
 
     /// Per-pixel expectations of the left camera's pictures, traced exactly as `render_camera`
