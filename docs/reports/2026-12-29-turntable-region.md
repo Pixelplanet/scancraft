@@ -266,6 +266,13 @@ against the shipped rule, `tools/eval/track_compare.py`. Seed 5 (the noise seed 
   desk cropped out, the same interaction that keeps Color gated off (section 2.1). Left for the
   tracking track; listed in section 6.
 - Seed 1: no limit crossed, 33 of 39 identical, the rest improvements (base lost, the rule tracks).
+- Seed 2 (added in extra turn 3, 2026-12-30, full set both rules, clean tree at `0e121314`):
+  **all 39 cases have exactly the same quality numbers, no limit crossed** — at this noise seed
+  the windowed estimate already finds the disc everywhere, so the fallback never fires (the
+  region_probe matrix seed-2 rows are likewise identical base against fix, 6 rows). Base itself
+  has large pre-existing Color faults at seed 2 (`color-held` bad 17 / lost 131, `color-vase`
+  background 73.8 %, `color-step` bad 72; `feature-held-fast` lost 146, `feature-step` bad 61) —
+  those are base's own tracking faults, unchanged by the rule, not regressions.
 
 The always-on first version (section 2.1) was worse on this benchmark: `feature-table-slow` seed 5
 bad 22 -> 41, coverage 98.2 -> 96.7 %, worst pose 46 -> 89 mm. The shipped fallback keeps that
