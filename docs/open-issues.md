@@ -2101,3 +2101,12 @@ Seen in the five recordings of 2026-12-15 (range 250-500 mm, box nearer than tha
 stand still while the colour pictures turn. Numbers in `docs/reports/2026-12-28-turntable-firm.md`, last section. The range is
 200-600 mm since then, so it needs an object nearer or farther than that and something still within it. Idea: colour matches
 that move steadily while the shape stands still should end as lost, with a hint about the distance.
+
+**Second real case (2026-12-30, Hybrid HD + Feature, game controller on the turntable, USB): part too near, still cup behind it.**
+The turntable's axis stood 248 mm from the scanner, so the part (radius 86 mm) came as near as about 169 mm in every turn, below the
+200 mm the mode measures from; a white cup behind it gave 76 % of all points. The pose was right for 25 s, then followed the cup: from
+30 to 57 s every frame counted as tracking while the angle ran 20 to 80 degrees behind the platter, and all of it was fused; 1,127 of
+2,647 frames were lost. The same part with the axis at 318 mm (2026-12-20, cup 49 % of the points) lost none of 1,675. With everything
+beyond 400 mm cut off in a replay the pass is lost almost entirely, so a crop of the background does not save a part that stands
+too near. Open: (1) say it while scanning: once the axis is known, axis distance minus part radius against the near limit ("Move the scanner
+about 7 cm back"); today only frames that are mostly too near are held (184 here). (2) the still-background notice leaves Hybrid HD out.
