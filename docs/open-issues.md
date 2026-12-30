@@ -2089,9 +2089,23 @@ the turntable switch set to different frames:
 - Open: take the region from several frames, or drop what does not turn with the part. Not looked at:
   whether the region varies as much on real turntable recordings.
 
-### 4.29 Turntable + Color: with the object outside the depth range the pass follows the still background (2026-12-29) — open
+### 4.29 Turntable + Color/Feature: with the object outside the depth range the pass follows the still background (2026-12-29) — fixed for Full-field HD, Hybrid HD open
 
 Seen in the five recordings of 2026-12-15 (range 250-500 mm, box nearer than that): the pass says "tracking" and the poses
 stand still while the colour pictures turn. Numbers in `docs/reports/2026-12-28-turntable-firm.md`, last section. The range is
-200-600 mm since then, so it needs an object nearer or farther than that and something still within it. Idea: colour matches
-that move steadily while the shape stands still should end as lost, with a hint about the distance.
+200-600 mm since then, so it needs an object nearer or farther than that and something still within it.
+
+Fixed on `agent/j-20261229-223954-8b0f` (report `docs/reports/2026-12-29-still-background.md`): the still-background notice
+(`crates/scancraft-pipeline/src/still_background.rs`) samples the pass's pictures on device time and alarms when matches move
+steadily, have no depth in the scan's range, and the scanner's pose does not explain the motion (proven only through matches
+with measured in-range depth). The frames end as lost, nothing more is fused, the keyframes fused since the last honest
+interval are discarded (restorable in the Browser), and the user gets one plain sentence with the measured distance when
+known. It runs on turntable Color/Feature **Full-field HD** passes only and is recorded per session in the capture settings,
+so older passes replay as they were made. Simulator: far-box tracked-wrong 419 -> 57 and near-vase 152 -> 22 over 3 seeds;
+25 honest rows and all 39 tracking-benchmark cases identical with the notice off and on; 0.25-0.45 ms/frame honest,
+0.98 ms/frame worst case.
+
+Open limits: Hybrid HD is not covered (its host stereo works inside the same window, so an out-of-range part and a
+textureless part inside it leave identical signatures — measured; any rule that alarms on the first false-alarms on the
+second); one near-vase Color seed of 3 is not noticed (the tracker loses before the evidence accumulates); the notice judges
+only while the pass claims to track; no live scanner check yet.

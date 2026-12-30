@@ -1755,3 +1755,11 @@ driver 71 + revopoint 213, app 1013 passed, Windows cross-check exit 0. No Windo
   note (3.75 MiB per Hybrid HD frame, whole-session read in the simulator replay) and the sticker-smoothing note (no valid Hybrid HD +
   Marker mode) are checked and documented, not changed. Driver 81+1, pipeline mock_hybrid 5 passed, Windows cross-check exit 0; no
   rendering behaviour changed.
+- 2026-12-30 (agent pool, branch `agent/j-20261229-223954-8b0f`) — **Still-background notice for turntable Color/Feature
+  Full-field HD passes** (open-issues 4.29, `docs/reports/2026-12-29-still-background.md`): pictures that change steadily
+  while the moving matches have no depth in the scan's range and the scanner's pose does not explain them (proven only
+  through matches with measured in-range depth) end as lost, nothing more is fused, the keyframes fused since the last
+  honest interval are discarded (restorable in the Browser), and the user gets one plain sentence with the distance when
+  known. Simulator: far-box tracked-wrong 419 -> 57, near-vase 152 -> 22 (3 seeds); 25 honest rows and all 39
+  tracking-benchmark cases identical with the notice off and on; 0.25-0.98 ms/frame. Hybrid HD deliberately not covered
+  (identical signatures, measured); one near-vase Color seed missed; no live scanner check.

@@ -58,7 +58,8 @@ time, and matches its features against the previous sample. Three questions per 
   matches on a still scanner), which reset the evidence on the very passes the notice exists for.
 
 An interval is suspicious from 6 moved, blind matches, at least half of the moved matches blind,
-and 6 of them coherent (neighbours within 64 px moving alike). The alarm needs 3 suspicious
+and 6 of them coherent (each with 3 neighbours including itself within 64 px, cosine above 0.7).
+The alarm needs 3 suspicious
 intervals in one run spanning 350 ms with 30 px of summed flow, and the centroid must not shift
 along the flow (a passer-by crossing the view is not a part turning in place). A flow that
 reverses against the previous interval starts a new run (a hand waving goes back and forth; a
@@ -76,8 +77,17 @@ Everything works on device time and the frames themselves, never on wall time, s
 decides exactly as the live pass did.
 
 Unit tests (false alarms): a passer-by crossing the view, a flicker, a plain part without
-texture, a waving hand, and a handheld scanner whose pose is verified by the measured depths all
-stay quiet.
+texture, a waving hand, a handheld scanner whose pose is verified by the measured depths, and a
+verified scanner motion beside a steadily moving blind group all stay quiet; the alarm holds the
+pass and two samples with depth in range release it. `verified_scanner_motion_overrides_blind_motion`
+fails with the pose proof switched off, and `the_notice_judges_only_while_the_pass_claims_to_track`
+fails with the tracking gate switched off.
+
+Mutation runs on the honest matrix: with the pose proof off, and with the tracking gate off, all
+25 honest rows still stay quiet and the reproduction notices identically. Both rules stay: the
+simulator's wall stands inside the depth window, so no simulated scene exercises a real room's
+out-of-range background behind a hand-moved scanner, or an honest stretch where the tracker has
+lost while the background keeps turning — exactly the cases the two rules guard.
 
 ## 3. The pipeline
 
@@ -106,11 +116,16 @@ in range again.
 
 Wired like `wide_dots`: `WorkerConfig::still_background`, the capture record setting, replay
 (missing = false) and Track Again defaults. The viewport alert and the status line say what to
-do: "Only the background is in range · move the scanner nearer or farther", with the measured
-distance when known ("the part is 150 mm away"). One toast names how many frames were taken out:
-"N frames showed only the background and were taken out. You can restore them under Frames."
-`ScanUpdate` carries the discarded keyframe ids, carried over a full channel like the other
-fields.
+do: "Only the background is in range · move the scanner nearer or farther", and with the
+measured distance when known "move the scanner back (the part is 150 mm away)" (too near) or
+"move the scanner nearer (the part is … mm away)" (too far). One toast names how many frames
+were taken out and where to restore them: "N frames showed only the background and were taken
+out of the pass. Restore them in the Browser (right-click a frame)." `ScanUpdate` carries the
+discarded keyframe ids, carried over a full channel like the other fields. Two app tests pin the
+wiring: `a_session_replays_with_the_still_background_notice_it_ran_with_and_an_old_one_off` (a
+session without the setting replays with the notice off, as it was made) and
+`the_still_background_notice_marks_its_keyframes_discarded_and_says_so` (the update marks exactly
+the notice's keyframes discarded and shows the toast).
 
 ## 5. False alarms and cost
 
@@ -122,6 +137,13 @@ one Hybrid HD row pinning that the gate refuses it). **25 rows, zero alarms, and
 identical with the notice off and on** — no tracked frame lost that was right before. The unit
 tests cover a passer-by, a flicker, a plain part, a waving hand and a pose-verified handheld
 scanner.
+
+Tracking benchmark (`tools/eval/track.sh`, full set, seed 1, 4 jobs, 39 cases, ~9 min a run): the
+notice on (`track.sh` adds `--cfg still_background` on commits that have the option, which sets it
+on every case the gate applies to) against the same code with the option off. **All 39 cases have
+exactly the same quality numbers** (`tools/eval/track_compare.py`: nothing worse, nothing better,
+no limit crossed) — the benchmark's scenes all keep the part inside the depth range, so the notice
+never fires and no tracked frame is lost that was right before.
 
 Cost (`cost_per_frame`, ignored, serial, best of 3, 4 cores, release): the detector averages
 **0.25-0.45 ms per frame** on an honest pass and **0.98 ms per frame** in the busiest case (the
