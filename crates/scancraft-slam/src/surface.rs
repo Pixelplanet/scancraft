@@ -335,21 +335,30 @@ impl SurfaceModel {
         if !leave_out_still {
             self.stands_mixed |= self.still.any();
             self.plain_frames = true;
+            if self.stands_mixed {
+                self.new_limit = None;
+            }
             return;
         }
         let _s = scancraft_core::prof::span("fusion.still");
         let (stand, changed) = self.still.observe(pose, points);
         self.stand = stand;
         self.stands_mixed |= stand != 1 || self.plain_frames;
-        let Some(from) = changed else { return };
+        if self.stands_mixed {
+            self.new_limit = None;
+        }
+        if !changed {
+            return;
+        }
         // (A live view has no stands: it can only be told of a limit that holds for all it shows.)
         self.new_limit = self.still.limit(stand).filter(|_| !self.stands_mixed).cloned();
-        let size = self.voxel_mm * self.filter.coarse_voxels.max(1) as f32;
-        let outside: Vec<u32> = (self.coarse_index.iter())
-            .filter(|(k, _)| self.still.beyond(stand, (Vec3::new(k[0] as f32, k[1] as f32, k[2] as f32) + 0.5) * size, from - 2.0 * size))
-            .map(|(_, &cell)| cell)
-            .collect();
-        outside.into_iter().for_each(|cell| self.mark_dirty(cell));
+        // A new limit is rare, and the axis itself may have shifted or tilted across heights: mark every
+        // coarse cell dirty so no surfel stays hidden after moving inside the new limit.
+        self.mark_all_dirty();
+    }
+
+    pub(crate) fn stands_mixed(&self) -> bool {
+        self.stands_mixed
     }
 
     /// The limit of the part, when it is a new one since the last call and holds for all that was handed out.

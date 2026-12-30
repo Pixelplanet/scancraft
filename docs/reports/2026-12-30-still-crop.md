@@ -11,19 +11,20 @@ changed. Section 1 describes the rule as it is now.
 ## 1. How it works (`crates/scancraft-slam/src/still.rs`)
 
 1. **Axis** from the poses by least squares. No constant speed is assumed.
-2. The last 40 degrees of turn are sorted into **cells** round the axis (5 mm x 5 mm x 5 degrees, in front of the scanner), again every 20
-   degrees. A cell that held a point in 80 % of that turn, where a turning thing would have moved 30 mm, is *steady*. That is
+2. Once a full 40-degree window fills at least 7 of its 8 five-degree bins, the frames of the last 40 degrees are sorted into **cells** round it
+   (5 mm x 5 mm x 5 degrees, in front of the scanner), again every 20 degrees. A cell that held a point in 80 % of those bins, where a turning thing
+   would have moved 30 mm, and whose mean normal turns by at most 8 degrees between the first and second half of the window is *steady*. That is
    not yet *still*: the wall of a round part looks the same.
 3. Steady cells that lie together (one radius and height, 15 mm x 25 mm) are *still* when half of them have a normal that points along the turn by
-   0.2 or more, or when their normals do not turn with the angle (a wall square to the axis), and when they do not go round the axis for 60 degrees or more in one
+   at least `max(0.2, 1.25 * 5 / (r * 0.44))` (~0.32 at 45 mm, ~0.24 at 60 mm, 0.2 from 71 mm on), or when their normals do not turn with the angle (a wall square to the axis), and when they do not go round the axis for 60 degrees or more in one
    piece. Something that turns and yet stays in a cell must be round about the axis there, so it has no such normals; the ribs of a round part have, but go round
-   it. A cell counts only when it was steady in two stretches of 40 degrees that do not overlap: poses that slip make one stretch look like a turn that was not there.
+   it. A cell counts only when it was steady in two stretches of 40 degrees that do not overlap in the part's angle (modulo 360 degrees) and whose mean normals agree within 20 degrees: poses that slip or a pass turning back and forth cannot confirm the same stretch twice.
 4. The nearest still cell less 5 mm limits the part at its height and, where the part was not seen to come within 30 mm of it, 10 mm above and below.
    What was seen passing in front of the axis belongs to the part: it pushes the limit out again, and nothing still can stand nearer than that. So does the doubt about
    the axis. There is no limit before 240 degrees of turn.
-5. Fused points beyond the limit are **hidden, not deleted**. What was fused before the limit was known goes out once, when it is.
+5. Fused points beyond the limit are **hidden, not deleted**. What was fused before the limit was known goes out once, when it is; limits are handed to the live view only after `refresh()`, and consecutive limits between polls are combined with `StillLimit::and()` and applied before appending new points.
    Stored frames keep all their points, so undo, Continue Pass, saving and switching it off work on the full data.
-6. A scanner that is moved starts a new "stand" with its own axis and limit.
+6. A scanner that is moved by more than 8 mm across or along the axis, or tilted by more than 3 degrees, starts a new "stand" with its own axis and limit.
 
 In the app: a check box "Leave out what stands still" under the turntable's Motion (on), and one quiet line, "Turntable · What stands
 still around the part is left out", in place of the warning that no table was found. Each frame range is saved with the project, and each
@@ -101,16 +102,16 @@ on the fusion thread, not in tracking.
 
 ## 5. Left open and not tested
 
-- No live scan with the rule yet; real recordings are in section 6.
+- No live scan with the rule yet; real recordings in section 6 were measured before section 8's fixes and should be re-run against the updated rule.
 - Less than 240 degrees of tracked turn: nothing goes.
 - What is seen only in part of the turn, since the part hides it, and thin things in a pass with few stored frames (one every 4 degrees) often stay.
 - What stands within about 30 mm of the reach of the part, or where something came and went in front of the axis, stays near that height.
-- Once the scanner was moved within a pass, or the switch changed between two sessions, the live view keeps what it showed; Stop shows the pass without it.
+- Once the scanner was moved within a pass, or the switch changed between two sessions, the live view keeps what it showed (and any pending limit is cleared); Stop shows the pass without it.
 - When a region is found late, the frames before it keep the rule and the frames after it do not have it.
 - After 255 stands (a scanner that never rests) points are always shown.
 - The published recordings were not replayed with the rule.
 
-## 6. Real recordings (same day, private)
+## 6. Real recordings (same day, private; measured on commit `d05cc36e` before section 8)
 
 Hybrid HD over USB, the black turntable, no platter found in any of them. "Part" is what lies within 105 mm of the turning axis: the part and the platter's
 stickers. The first version was tried in a headless replay of whole passes, the rule as it is now on every stored frame of the same replays. Tracking is the same to the last digit
@@ -176,3 +177,28 @@ Every safeguard was taken out once, on 200 random passes (2000 to 2199, before t
 nearer than the part was seen" 8 (up to 19.6 %), the doubt about the axis 3 (up to 0.5 %), the normals 1 (0.1 %), none for the others alone. On passes made for them: "not where the part comes within 30 mm" 6 of
 23 with a blade or arm (up to 1.7 %), normals and ribs together up to 90 %, the part's reach together with either of its neighbours 6 to 20 %, and one stretch instead of two 1.6 % (an arm, 28 degrees
 of slip). 26 of these passes are a test (`made_up_passes_lose_nothing_of_the_part`).
+
+## 8. After the second review (same day)
+
+A second review of commit `d05cc36e` with new made-up shapes, motions, live-view stress tests and 5,000-frame benchmarks found nine issues (three high, four medium, two low), plus one slip-window gap exposed by extending `many_made` to 1,000 passes:
+
+| finding | before (`d05cc36e`) | now |
+| --- | --- | --- |
+| 1. Scanner raised or lowered along the axis (`Stand::fits` ignored axial offset) | all-white wide base under high shelf lost **54.6 %** in `judge` and **51.9 %** in full `Tracker` (stayed on stand 1) | `Stand::fits` checks `along.abs() < AXIS_MOVED_MM` (8 mm, same bound as across); **0 %** lost (`a_scanner_raised_or_lowered_along_the_axis_starts_a_new_stand`) |
+| 2. Off-axis black cup (`ALONG_TURN = 0.2` too low for 25-deg 5-deg-bin span; `again` checked occupancy only; sub-40-deg steady inserts) | off-axis black mug (`r=60`, 12 mm off) lost **19.2 %** in `judge` / **17.4 %** in `Tracker`; all-outside-black cylinder (`r=52`, 12 mm off) lost **74.3 %** / **75.5 %** | radius-scaled `max(0.2, 1.25 * 5 / (r * 0.44))`, `again` requires mean normals within 20 deg, no `steady` before a full 40-deg window (`had_full` runs the first one right at 40 deg); **0 %** lost (`an_off_axis_black_cup_loses_nothing`) |
+| 3. Turning flat face (`is_flat()` passed at 540 deg; back-and-forth confirmed the same 40-deg stretch via window end) | black D-cup lost **16.3 %** at 540 deg and **42.0 %** in `judge` / **33.4 %** in `Tracker` back-and-forth | `Steady` keeps its `(lo, hi)` interval and requires disjoint stretches modulo 360 deg; each window rejects cells whose first-half vs second-half mean normal turns > 8 deg (still things measured p99 < 1 deg, turning flat faces 16–24 deg); **0 %** lost across D-cup, double-D cup, and off-axis black square/hex cups over 2–3 turns and back-and-forth (`a_turning_flat_face_loses_nothing`) |
+| 4. Unbounded `Stand::frames` while `axis` is `None` | 5,000 non-rotating frames grew to **5,000 frames / +1.18 GB RSS** | capped at 64 frames before `axis?` (`frames_stay_bounded_without_an_axis`) |
+| 5. Live view under fusion bursts and coalesced limits | skipped `refresh()` published `L1` (90 points missing after widening); coalesced `L1 -> L2` duplicated **15,995** points | `Fusion` takes `new_limit` only after `refresh()`, stores points and limit under one lock, combines limits with `StillLimit::and()`, and retains pending points before appending (`live_view_matches_fused_after_burst_and_coalesced_limits`) |
+| 6. `SurfaceModel::next_frame` dirty radius missed surfels after axis shift | probe surfel stuck hidden at `voxel_mm = 0.2` after axis shift + tilt | marks all coarse cells dirty on the rare limit updates (`a_shifted_axis_never_leaves_surfels_stuck_hidden`) |
+| 7. Stale `Fusion::limit` after Stop -> Continue Pass (`leave_out_still = false`) | `take_still_limit()` returned session 1's limit during session 2 | cleared whenever `stands_mixed` becomes true and when a session ends or snapshots (`stale_limit_is_cleared_when_stands_mix`) |
+| 8. `HashMap` order in `band.line` float sums | randomized SipHash order | `BTreeMap` for `Stand::steady` |
+| 9. Retired stands kept 102.4 KB `came` buffers | **24.9 MB** across 255 stands | `Stand::retired` uses an empty `Vec` (`retired_stands_hold_no_buffers`) |
+| Slip-bridged window (`seen = 3..4` bins during 28-deg slip in extended 1,000-pass run) | 2 of 1,000 extended passes (`50007`, `50883`: off-axis black hex cup + 28-deg slip) lost 15.9 % / 29.5 % | full window requires `seen >= 7` of 8 five-degree bins; **0 of 1,000** lose points |
+
+**Measurements after all fixes:**
+
+- **Simulator (`still_things`, vase 30 mm off-axis, 400 degrees, 2 degrees a frame):** Hybrid HD, Color background `46,029 -> 5,601` (before: `46,100 -> 5,100`), Full-field HD, Color `104,220 -> 31,246` (before: `104,200 -> 33,200`); 0 part points lost, tracking identical to the last digit.
+- **Original random passes (`made_up`, `STILL_ORIG=1`):**
+  - `20000..20500` (500 passes): **0 of 500** lose part points; surroundings gone **33 %** up to 260°, **92 %** up to 350°, **87 %** above (before `d05cc36e`: 33 % / 92 % / 88 %).
+  - `40000..40500` (500 passes): **0 of 500** lose part points; surroundings gone **28 %** up to 260°, **90 %** up to 350°, **81 %** above.
+- **Extended random passes (`made_up_extended`, `50000..51000`, 1,000 passes — adding 5–25 mm off-axis black-outside mugs/cylinders/dishes/square/hex cups, D and double-D cups, 25 % raised/lowered scanner, 25 % back-and-forth):** **0 of 1,000** lose part points; surroundings gone **21 %** up to 260°, **73 %** up to 350°, **79 %** above (lower average because a quarter of passes split the turn into two stands by raising/lowering the scanner).
