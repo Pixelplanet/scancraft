@@ -916,16 +916,21 @@ fn poly_rms(pts: &[(f64, f64, f64)], poly: &Poly, kept: &[bool]) -> f32 {
 
 /// Fill Gap: the gap inside the marks fills with new points that continue the surroundings.
 ///
-/// The marks must face one way (their mean normal is the frame; marks facing over 60° away or
-/// backwards are refused). Gap cells are empty raster cells (cell = the point pitch) inside the
-/// marks' area with marks on both sides on at least 3 of 8 lines through the cell, the two sides
-/// within `widest_mm` of each other — so nothing outside the marks fills. Per connected gap the
-/// marks within 5 mm fit a robust height polynomial (quadric; cubic when the marked band is at
-/// least 3 mm wide and clearly better), refused when the marks bend over 0.15 mm off the fit or
-/// lie on two layers. New points sit every pitch/4, nearest the rim first, accepted at 0.8 x
-/// pitch from every existing point and every accepted one, at most 200 000. They carry the
-/// surface normal (or the placeholder when the cloud's normals are not real), the colour of the
-/// 4 nearest marks, and `confidence == 0.0` — the filled flag.
+/// With real normals the marks must face one way (their mean normal is the frame; marks facing
+/// over 60° away or backwards are refused); with estimated normals, whose signs can be mixed,
+/// the frame comes from the marked points instead. Gap cells are raster cells (cell = the point
+/// pitch) inside the marks' area with no marks, no point of the reference surface near their
+/// centre (one robust quadric over all the marks says what the surface is; a face behind the
+/// gap sits off it and does not block the cell), and marks on both sides on at least 4 of 8
+/// lines through the cell, the two sides within `widest_mm` of each other — so nothing outside
+/// the marks fills. Per connected gap the marks within 5 mm fit a robust height polynomial
+/// (quadric; cubic when the marked band is at least 3 mm wide, clearly better and close to the
+/// quadric over the gap), refused when the marks bend over 0.15 mm off the quadric — a step
+/// across the gap reads as two levels and is refused with its height — or lie on two layers.
+/// New points sit every pitch/4, nearest the rim first, accepted at 0.8 x pitch from every
+/// existing point and every accepted one, at most 200 000. They carry the surface normal (or
+/// the placeholder when the cloud's normals are not real), the colour of the 4 nearest marks,
+/// and `confidence == 0.0` — the filled flag.
 pub fn fill(input: &RepairInput, widest_mm: f32) -> Result<Repair, String> {
     let cloud = input.cloud;
     if input.marks.len() != cloud.points.len() {
@@ -936,36 +941,90 @@ pub fn fill(input: &RepairInput, widest_mm: f32) -> Result<Repair, String> {
         return Err(format!("Mark the points around the gap (at least 60 points; {} marked)", idx.len()));
     }
     let widest = widest_mm.clamp(1.0, 30.0);
-    // The frame: the marks' mean normal.
+    let origin = idx.iter().map(|&i| Vec3::from(cloud.points[i as usize].position)).sum::<Vec3>() / idx.len() as f32;
+    // The frame. With real normals it is their mean, and marks facing backwards or far away are
+    // refused. Estimated normals can carry mixed signs (sign propagation breaks on wavy or
+    // saddle-shaped sheets), so there the frame comes from the marked points — the smallest
+    // eigenvector of their covariance — and the sign checks are left to the height checks below.
     let mut mean = Vec3::ZERO;
     for &i in &idx {
         mean += input.normals[i as usize];
     }
-    if mean.length() < 1e-3 {
-        return Err("The marked points have no usable normals to fill from".to_string());
-    }
-    let n = mean.normalize();
-    let (mut back, mut away) = (0usize, 0usize);
-    for &i in &idx {
-        let d = input.normals[i as usize].dot(n);
-        if d < 0.0 {
-            back += 1;
-        } else if d < 0.5 {
-            away += 1;
+    let n = if input.real_normals {
+        if mean.length() < 1e-3 {
+            return Err("The marked points have no usable normals to fill from".to_string());
         }
-    }
-    if back as f32 > 0.05 * idx.len() as f32 {
-        return Err("Two faces are marked: mark the points around one gap.".to_string());
-    }
-    if away as f32 > 0.05 * idx.len() as f32 {
-        return Err("The marked points face different ways: mark one gap at a time.".to_string());
-    }
+        let n = mean.normalize();
+        let (mut back, mut away) = (0usize, 0usize);
+        for &i in &idx {
+            let d = input.normals[i as usize].dot(n);
+            if d < 0.0 {
+                back += 1;
+            } else if d < 0.5 {
+                away += 1;
+            }
+        }
+        if back as f32 > 0.05 * idx.len() as f32 {
+            return Err("Two faces are marked: mark the points around one gap.".to_string());
+        }
+        if away as f32 > 0.05 * idx.len() as f32 {
+            return Err("The marked points face different ways: mark one gap at a time.".to_string());
+        }
+        n
+    } else {
+        let mut cov = [[0.0f64; 3]; 3];
+        for &i in &idx {
+            let w = (Vec3::from(cloud.points[i as usize].position) - origin).as_dvec3();
+            for a in 0..3 {
+                for b in 0..3 {
+                    cov[a][b] += w[a] * w[b];
+                }
+            }
+        }
+        let (_, vecs) = crate::eigen::eigen3(cov);
+        let mut n = crate::eigen::vec3_of(&vecs, 0);
+        if n == Vec3::ZERO {
+            n = mean.normalize_or_zero();
+        }
+        if n == Vec3::ZERO {
+            n = Vec3::Z;
+        }
+        if n.dot(mean) < 0.0 {
+            n = -n;
+        }
+        n
+    };
     let (u, v) = ortho(n);
-    let origin = idx.iter().map(|&i| Vec3::from(cloud.points[i as usize].position)).sum::<Vec3>() / idx.len() as f32;
     // The near points and the pitch.
     let near = Near::new(cloud, input.marks, widest + 10.0);
     let marked = near.marked_near(input.marks);
     let pitch = estimate_pitch(&near, &marked);
+    // The reference surface: one robust quadric over all the marks (subsampled). A near point
+    // counts as occupying its raster cell only when it lies on this surface (within tol_h), so
+    // a face behind the gap — the back of a plate, a table under the part — projects into the
+    // same cells but sits off the surface and no longer blocks the gap.
+    let mark_pts: Vec<(f64, f64, f64)> = marked
+        .iter()
+        .map(|&ni| {
+            let w = near.pos[ni as usize] - origin;
+            (w.dot(u) as f64, w.dot(v) as f64, w.dot(n) as f64)
+        })
+        .collect();
+    let stride = (mark_pts.len() / 20_000).max(1);
+    let sample: Vec<(f64, f64, f64)> = mark_pts.iter().step_by(stride).copied().collect();
+    let gfit = fit_poly(&sample, 2);
+    let tol_h = gfit.as_ref().map_or(f32::INFINITY, |(g, kept)| (3.0 * poly_rms(&sample, g, kept)).clamp(0.75, 2.0));
+    let on_surface: Vec<bool> = near
+        .pos
+        .iter()
+        .map(|p| {
+            let w = *p - origin;
+            match &gfit {
+                Some((g, _)) => (w.dot(n) as f64 - g.at(w.dot(u) as f64, w.dot(v) as f64)).abs() as f32 <= tol_h,
+                None => true,
+            }
+        })
+        .collect();
     // The 2D raster over the near points, in the (u, v) frame at `origin`.
     let (mut umin, mut umax, mut vmin, mut vmax) = (f32::INFINITY, f32::NEG_INFINITY, f32::INFINITY, f32::NEG_INFINITY);
     for p in &near.pos {
@@ -1005,35 +1064,57 @@ pub fn fill(input: &RepairInput, widest_mm: f32) -> Result<Repair, String> {
         let w = p - origin;
         (w.dot(u), w.dot(v))
     };
-    // Occupied cells (any near point) and the marked points per cell (counting sort).
-    let mut occupied = vec![false; n_cells];
+    // All near points per cell and the marked points per cell (counting sorts), and which cells
+    // hold a point on the reference surface.
+    let mut point_start = vec![0u32; n_cells + 1];
     let mut mark_start = vec![0u32; n_cells + 1];
+    let mut cell_on = vec![false; n_cells];
     for (ni, p) in near.pos.iter().enumerate() {
         let (x, y) = xy_of(*p);
         if let Some(c) = cell_of(x, y) {
-            occupied[c] = true;
+            point_start[c + 1] += 1;
+            if on_surface[ni] {
+                cell_on[c] = true;
+            }
             if input.marks[near.src[ni] as usize] != 0 {
                 mark_start[c + 1] += 1;
             }
         }
     }
     for c in 0..n_cells {
+        point_start[c + 1] += point_start[c];
         mark_start[c + 1] += mark_start[c];
     }
+    let n_pts = point_start[n_cells] as usize;
+    let mut point_order = vec![0u32; n_pts];
     let n_marks = mark_start[n_cells] as usize;
     let mut mark_order = vec![0u32; n_marks];
-    let mut cursor = mark_start[..n_cells].to_vec();
+    let mut cursor = point_start[..n_cells].to_vec();
+    let mut mcursor = mark_start[..n_cells].to_vec();
     for (ni, p) in near.pos.iter().enumerate() {
-        if input.marks[near.src[ni] as usize] == 0 {
-            continue;
-        }
         let (x, y) = xy_of(*p);
         if let Some(c) = cell_of(x, y) {
-            mark_order[cursor[c] as usize] = ni as u32;
+            point_order[cursor[c] as usize] = ni as u32;
             cursor[c] += 1;
+            if input.marks[near.src[ni] as usize] != 0 {
+                mark_order[mcursor[c] as usize] = ni as u32;
+                mcursor[c] += 1;
+            }
         }
     }
+    let points_in = |c: usize| -> &[u32] { &point_order[point_start[c] as usize..point_start[c + 1] as usize] };
     let marks_in = |c: usize| -> &[u32] { &mark_order[mark_start[c] as usize..mark_start[c + 1] as usize] };
+    // The median height of each cell's marks (read when a march hits the cell): the height the
+    // marked surface has there, to compare the two sides of a gap against each other.
+    let mut mark_h = vec![0.0f32; n_cells];
+    for c in 0..n_cells {
+        let m = marks_in(c);
+        if m.is_empty() {
+            continue;
+        }
+        let mut hs: Vec<f32> = m.iter().map(|&ni| (near.pos[ni as usize] - origin).dot(n)).collect();
+        mark_h[c] = median_of(&mut hs);
+    }
     // The marks' cell bounding box (gap cells are searched only inside it, +1 cell).
     let (mut cu0, mut cu1, mut cv0, mut cv1) = (nu, 0usize, nv, 0usize);
     for (ni, p) in near.pos.iter().enumerate() {
@@ -1052,13 +1133,58 @@ pub fn fill(input: &RepairInput, widest_mm: f32) -> Result<Repair, String> {
     if cu1 < cu0 || cv1 < cv0 {
         return Err("No marks to fill from".to_string());
     }
-    // Gap cells: empty, inside the marks' box, with marks on both sides on >= 3 of 8 lines, the
-    // two sides within `widest` of each other.
-    let dirs: Vec<(f32, f32)> = (0..8).map(|k| {
-        let a = k as f32 * std::f32::consts::PI / 8.0;
-        (a.cos(), a.sin())
-    }).collect();
-    let march = |cx: f32, cy: f32, dx: f32, dy: f32| -> Option<f32> {
+    // A cell counts as occupied when a point within occ_r of its centre lies on the reference
+    // surface: the intact surface blocks its cells, a face behind it does not.
+    let occ_r = (1.5 * pitch).max(0.75 * cell2d);
+    let reach = (occ_r / cell2d).ceil() as isize;
+    let occupied = |iu: isize, iv: isize| -> bool {
+        let mut any = false;
+        for dv in -reach..=reach {
+            for du in -reach..=reach {
+                let (ju, jv) = (iu + du, iv + dv);
+                if ju >= 0 && jv >= 0 && (ju as usize) < nu && (jv as usize) < nv && cell_on[jv as usize * nu + ju as usize] {
+                    any = true;
+                }
+            }
+        }
+        if !any {
+            return false;
+        }
+        let cx = umin + (iu as f32 + 0.5) * cell2d;
+        let cy = vmin + (iv as f32 + 0.5) * cell2d;
+        for dv in -reach..=reach {
+            for du in -reach..=reach {
+                let (ju, jv) = (iu + du, iv + dv);
+                if ju < 0 || jv < 0 || ju >= nu as isize || jv >= nv as isize {
+                    continue;
+                }
+                for &ni in points_in(jv as usize * nu + ju as usize) {
+                    if !on_surface[ni as usize] {
+                        continue;
+                    }
+                    let (x, y) = xy_of(near.pos[ni as usize]);
+                    if (x - cx).powi(2) + (y - cy).powi(2) <= occ_r * occ_r {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    };
+    // Gap cells: no marks, not occupied, inside the marks' box, with marks on both sides on
+    // >= 4 of 8 lines, the two sides within `widest` of each other. Four lines keep the empty
+    // quadrant beside an inner corner (three lines reach round it) from filling with air.
+    // The 8 line directions, each oriented into the same half-plane (dx > 0, or dx == 0 with
+    // dy > 0) so the height difference of a line's two sides has a comparable sign on every
+    // line: h(side the direction points to) - h(other side).
+    let dirs: Vec<(f32, f32)> = (0..8)
+        .map(|k| {
+            let a = k as f32 * std::f32::consts::PI / 8.0;
+            let (dx, dy) = (a.cos(), a.sin());
+            if dx < 0.0 || (dx == 0.0 && dy < 0.0) { (-dx, -dy) } else { (dx, dy) }
+        })
+        .collect();
+    let march = |cx: f32, cy: f32, dx: f32, dy: f32| -> Option<(f32, usize)> {
         let steps = (widest / cell2d).ceil() as i32 + 1;
         for s in 1..=steps {
             let t = s as f32 * cell2d;
@@ -1067,30 +1193,40 @@ pub fn fill(input: &RepairInput, widest_mm: f32) -> Result<Repair, String> {
             }
             if let Some(c) = cell_of(cx + dx * t, cy + dy * t) {
                 if !marks_in(c).is_empty() {
-                    return Some(t);
+                    return Some((t, c));
                 }
             }
         }
         None
     };
+    // Height differences between the marks on the two sides of each gap cell, per line:
+    // (gap cell, h(+side) - h(-side) with the line's canonical direction, the same difference
+    // oriented away from the frame's origin). A step across the gap shows the same difference
+    // on every line that crosses it under one of the two orientations; curvature shows mixed
+    // signs around the gap under both.
+    let mut side_dh: Vec<(usize, f32, f32)> = Vec::new();
     let mut gap = vec![false; n_cells];
     for iv in cv0.saturating_sub(1)..=(cv1 + 1).min(nv - 1) {
         for iu in cu0.saturating_sub(1)..=(cu1 + 1).min(nu - 1) {
             let c = iv * nu + iu;
-            if occupied[c] {
+            if !marks_in(c).is_empty() || occupied(iu as isize, iv as isize) {
                 continue;
             }
             let cx = umin + (iu as f32 + 0.5) * cell2d;
             let cy = vmin + (iv as f32 + 0.5) * cell2d;
             let mut lines = 0;
             for (dx, dy) in &dirs {
-                if let (Some(tp), Some(tm)) = (march(cx, cy, *dx, *dy), march(cx, cy, -*dx, -*dy)) {
+                if let (Some((tp, cp)), Some((tm, cm))) = (march(cx, cy, *dx, *dy), march(cx, cy, -*dx, -*dy)) {
                     if tp + tm <= widest {
                         lines += 1;
+                        let dh = mark_h[cp] - mark_h[cm];
+                        // Oriented away from the origin: h(side away) - h(side toward).
+                        let dh_away = if cx * dx + cy * dy >= 0.0 { dh } else { -dh };
+                        side_dh.push((c, dh, dh_away));
                     }
                 }
             }
-            if lines >= 3 {
+            if lines >= 4 {
                 gap[c] = true;
             }
         }
@@ -1162,9 +1298,15 @@ pub fn fill(input: &RepairInput, widest_mm: f32) -> Result<Repair, String> {
         ((p.x / min_d).floor() as i32, (p.y / min_d).floor() as i32, (p.z / min_d).floor() as i32)
     };
     let mut skipped_small = 0usize;
-    for cells in &comps {
+    for (comp_id, cells) in comps.iter().enumerate() {
         if filled.len() >= 200_000 {
             break;
+        }
+        if cells.len() > 200_000 {
+            let area = cells.len() as f32 * cell2d * cell2d;
+            return Err(format!(
+                "The gap inside the marks is too large to check (about {area:.0} mm²): mark a smaller area round the gap."
+            ));
         }
         // The marks within 5 mm (2D) of the component's cells.
         let reach_cells = (5.0 / cell2d).ceil() as isize;
@@ -1221,16 +1363,33 @@ pub fn fill(input: &RepairInput, widest_mm: f32) -> Result<Repair, String> {
         // Two layers: pieces close in 2D at a consistent height offset.
         if pieces.len() >= 2 {
             let h_of = |ni: u32| (near.pos[ni as usize] - origin).dot(n);
+            let reach2 = (2.0 * pitch / cell2d).ceil() as isize;
             for a in 0..pieces.len() {
                 for b in (a + 1)..pieces.len() {
+                    let idb = b as u32;
                     let mut diffs: Vec<f32> = Vec::new();
                     for &na in &pieces[a] {
                         let (xa, ya) = xy_of(near.pos[na as usize]);
-                        for &nb in &pieces[b] {
-                            let (xb, yb) = xy_of(near.pos[nb as usize]);
-                            let d2 = (xa - xb).powi(2) + (ya - yb).powi(2);
-                            if d2 <= (2.0 * pitch).powi(2) {
-                                diffs.push(h_of(na) - h_of(nb));
+                        // Pairs read in 2D (the raster cells around na), not by 3D distance: a
+                        // layer behind pairs by projection, which is what this check looks for.
+                        let ciu = ((xa - umin) / cell2d).floor() as isize;
+                        let civ = ((ya - vmin) / cell2d).floor() as isize;
+                        for dv in -reach2..=reach2 {
+                            for du in -reach2..=reach2 {
+                                let (ju, jv) = (ciu + du, civ + dv);
+                                if ju < 0 || jv < 0 || ju >= nu as isize || jv >= nv as isize {
+                                    continue;
+                                }
+                                for &nb in points_in(jv as usize * nu + ju as usize) {
+                                    if piece_of.get(&nb) != Some(&idb) {
+                                        continue;
+                                    }
+                                    let (xb, yb) = xy_of(near.pos[nb as usize]);
+                                    let d2 = (xa - xb).powi(2) + (ya - yb).powi(2);
+                                    if d2 <= (2.0 * pitch).powi(2) {
+                                        diffs.push(h_of(na) - h_of(nb));
+                                    }
+                                }
                             }
                         }
                     }
@@ -1245,6 +1404,38 @@ pub fn fill(input: &RepairInput, widest_mm: f32) -> Result<Repair, String> {
                             ));
                         }
                     }
+                }
+            }
+        }
+        // The two sides of the gap at different heights: the marks across the gap differ by
+        // about the same amount on every line that crosses it, under one of the two
+        // orientations (a slot reads consistently by direction, a round gap by away-from-
+        // centre), while curvature shows mixed signs around the gap under both. Two levels
+        // are not one surface to continue. Below ~0.3 mm — the scan noise — a step may still
+        // be bridged. (After the overlapping-pieces check above: layers that overlap in 2D
+        // are named first; a single connected ring of marks is one piece and never trips
+        // this.)
+        if pieces.len() >= 2 {
+            for orient in 0..2 {
+                let mut dh: Vec<f32> = side_dh
+                    .iter()
+                    .filter(|(c, _, _)| comp_of[*c] == comp_id as u32)
+                    .map(|(_, a, b)| if orient == 0 { *a } else { *b })
+                    .collect();
+                if dh.len() < 8 {
+                    continue;
+                }
+                let med = median_of(&mut dh);
+                if med.abs() <= 0.3 {
+                    continue;
+                }
+                let clear: Vec<f32> = dh.iter().copied().filter(|d| d.abs() > 0.15).collect();
+                let same = clear.iter().filter(|d| **d * med > 0.0).count();
+                if !clear.is_empty() && same as f32 >= 0.8 * clear.len() as f32 {
+                    return Err(format!(
+                        "The marked points lie on two levels {:.1} mm apart: mark one level's gap at a time.",
+                        med.abs()
+                    ));
                 }
             }
         }
@@ -1273,13 +1464,25 @@ pub fn fill(input: &RepairInput, widest_mm: f32) -> Result<Repair, String> {
         let band_mm = band.get(band.len() * 9 / 10).copied().unwrap_or(0.0);
         // The fit: quadric; cubic when the band is wide enough and clearly better.
         let (quad, qkept) = fit_poly(&pts, 2).ok_or_else(|| "The marks around the gap do not make a surface to continue".to_string())?;
+        let around_cloud_idx: Vec<u32> = around.iter().map(|&ni| near.src[ni as usize]).collect();
+        let qrms = poly_rms(&pts, &quad, &qkept);
+        // The shape error against the quadric first. A step across the gap bends any single
+        // quadric by about half the step; the cubic must not rescue that into a ramp between
+        // two levels — it refines a surface the quadric already holds, never one it does not.
+        let res_q: Vec<f32> = pts.iter().map(|p| (p.2 - quad.at(p.0, p.1)) as f32).collect();
+        let drop_q = 3.0 * qrms.max(0.05);
+        let e_q = shape_error(cloud, &around_cloud_idx, &res_q, drop_q, 1.5, 8);
+        if e_q > 0.15 {
+            return Err(format!(
+                "The marked points do not continue one surface: they bend {e_q:.2} mm off the fit. Mark a smaller area."
+            ));
+        }
         let mut poly = quad;
-        let mut rms = poly_rms(&pts, &poly, &qkept);
+        let mut rms = qrms;
         if band_mm >= 3.0 {
             if let Some((cubic, ckept)) = fit_poly(&pts, 3) {
                 let crms = poly_rms(&pts, &cubic, &ckept);
-                // Accepted only when clearly better and not oscillating inside the gap: its
-                // heights over the gap cells stay near the quadric's.
+                // Accepted only when clearly better and close to the quadric over the gap cells.
                 let mut worst = 0.0f64;
                 for &c in cells {
                     let (iu, iv) = (c % nu, c / nu);
@@ -1287,15 +1490,15 @@ pub fn fill(input: &RepairInput, widest_mm: f32) -> Result<Repair, String> {
                     let cy = (vmin + (iv as f32 + 0.5) * cell2d) as f64;
                     worst = worst.max((cubic.at(cx, cy) - quad.at(cx, cy)).abs());
                 }
-                if crms < 0.8 * rms && worst <= 1.0 + 4.0 * rms as f64 {
+                if crms < 0.8 * rms && worst <= 0.5 + 2.0 * rms as f64 {
                     poly = cubic;
                     rms = crms;
                 }
             }
         }
-        // The shape error over the marks (the robust drop limit around the fit's RMS).
+        // The shape error over the marks against the chosen fit (the robust drop limit around
+        // the fit's RMS).
         let res: Vec<f32> = pts.iter().map(|p| (p.2 - poly.at(p.0, p.1)) as f32).collect();
-        let around_cloud_idx: Vec<u32> = around.iter().map(|&ni| near.src[ni as usize]).collect();
         let drop = 3.0 * rms.max(0.05);
         let e = shape_error(cloud, &around_cloud_idx, &res, drop, 1.5, 8);
         if e > 0.15 {
@@ -1845,6 +2048,268 @@ mod tests {
         let worst = ds.iter().copied().fold(0.0f32, f32::max);
         assert!(rms <= 0.1, "cylinder gap RMS {rms}");
         assert!(worst <= 0.2, "cylinder gap worst {worst}");
+    }
+
+    /// A plate with a round gap in its front face and a full back face `back_mm` behind it.
+    /// The marks are the front ring `band` mm wide around the gap. `jitter` moves every point
+    /// (front and back independently) off the grid, for unevenly sampled clouds.
+    fn plate_with_back(gap: f32, back_mm: f32, band: f32, jitter: f32, seed: u64) -> (PointCloud, Vec<u8>, Vec<Vec3>) {
+        let mut rng = Rng(seed);
+        let pitch = 0.3f32;
+        let n = (20.0 / pitch).floor() as i32;
+        let r = gap / 2.0;
+        let mut points = Vec::new();
+        for iy in -n..=n {
+            for ix in -n..=n {
+                let (x, y) = (ix as f32 * pitch, iy as f32 * pitch);
+                let (jx, jy) = ((rng.next() - 0.5) * 2.0 * jitter, (rng.next() - 0.5) * 2.0 * jitter);
+                if (x * x + y * y).sqrt() > r {
+                    points.push(Point3D::new([x + jx, y + jy, 0.0]).with_normal([0.0, 0.0, 1.0]));
+                }
+                let (jx, jy) = ((rng.next() - 0.5) * 2.0 * jitter, (rng.next() - 0.5) * 2.0 * jitter);
+                points.push(Point3D::new([x + jx, y + jy, -back_mm]).with_normal([0.0, 0.0, -1.0]));
+            }
+        }
+        let cloud = PointCloud::from_points(points);
+        let marks = marks_of(&cloud, |p| {
+            let d = (p.x * p.x + p.y * p.y).sqrt();
+            p.z > -back_mm / 2.0 && d > r && d < r + band
+        });
+        let normals = normals_of(&cloud);
+        (cloud, marks, normals)
+    }
+
+    /// Review finding 1: a surface behind the gap (the back face of a plate, a table under a
+    /// part) must not count as filling the gap. The fill continues the marked front face.
+    #[test]
+    fn fill_ignores_the_surface_behind_the_gap() {
+        for (gap, back, jitter, seed) in [(6.0f32, 3.0f32, 0.0f32, 31u64), (6.0, 1.5, 0.0, 32), (15.0, 3.0, 0.0, 33), (6.0, 3.0, 0.1, 34), (15.0, 1.5, 0.1, 35)] {
+            let (cloud, marks, normals) = plate_with_back(gap, back, 4.0, jitter, seed);
+            let n_before = cloud.points.len();
+            let rep = fill(&input(&cloud, &marks, &normals), 20.0)
+                .unwrap_or_else(|e| panic!("gap {gap} back {back} jitter {jitter}: refused: {e}"));
+            let filled = &rep.cloud.points[n_before..];
+            let r = gap / 2.0;
+            assert!(rep.added > 100, "gap {gap} back {back} jitter {jitter}: only {} points", rep.added);
+            // Every filled point continues the front face (z = 0), inside the gap, not the back.
+            for p in filled {
+                let q = Vec3::from(p.position);
+                assert!(q.z.abs() < 0.2, "gap {gap} back {back}: a filled point off the front face at z {}", q.z);
+                assert!((q.x * q.x + q.y * q.y).sqrt() < r + 0.6, "gap {gap}: a filled point outside the gap");
+            }
+            // Most of the gap is filled (an uneven back face used to block part of it).
+            let want = (r * r * std::f32::consts::PI) / (0.3 * 0.3) * 0.5;
+            assert!(rep.added as f32 > want, "gap {gap} back {back} jitter {jitter}: {} points, want over {want:.0}", rep.added);
+        }
+    }
+
+    /// Review finding 2: on unevenly spaced points the fill stays inside the real gap and takes
+    /// seconds, not minutes (false gap cells inside the intact surface used to join into huge
+    /// components and add points all over the marked area).
+    #[test]
+    fn fill_on_uneven_points_stays_in_the_gap_and_is_fast() {
+        let mut rng = Rng(41);
+        let pitch = 0.3f32;
+        let n = (20.0 / pitch).floor() as i32;
+        let mut points = Vec::new();
+        for iy in -n..=n {
+            for ix in -n..=n {
+                let (x, y) = (ix as f32 * pitch, iy as f32 * pitch);
+                if (x * x + y * y).sqrt() < 5.0 {
+                    continue; // the real gap: a 10 mm round hole
+                }
+                let (jx, jy) = ((rng.next() - 0.5) * 0.24, (rng.next() - 0.5) * 0.24);
+                points.push(Point3D::new([x + jx, y + jy, 0.0]).with_normal([0.0, 0.0, 1.0]));
+            }
+        }
+        let cloud = PointCloud::from_points(points);
+        let marks = marks_of(&cloud, |p| {
+            let d = (p.x * p.x + p.y * p.y).sqrt();
+            d > 5.0 && d < 9.0
+        });
+        let normals = normals_of(&cloud);
+        let n_before = cloud.points.len();
+        let t0 = std::time::Instant::now();
+        let rep = fill(&input(&cloud, &marks, &normals), 20.0).expect("fill runs on uneven points");
+        let elapsed = t0.elapsed();
+        let filled = &rep.cloud.points[n_before..];
+        assert!(rep.added > 200, "only {} points", rep.added);
+        for p in filled {
+            let q = Vec3::from(p.position);
+            assert!((q.x * q.x + q.y * q.y).sqrt() < 5.6, "a filled point outside the real gap at {q:?}");
+            assert!(q.z.abs() < 0.15, "a filled point off the surface at z {}", q.z);
+        }
+        assert!(elapsed.as_secs_f32() < 10.0, "the fill took {elapsed:?}");
+    }
+
+    /// Two half planes at different heights with a gap between them: the marks lie on two
+    /// levels, and the fill must refuse instead of bridging them with a ramp.
+    fn step_scene(gap: f32, step: f32, seed: u64) -> (PointCloud, Vec<u8>, Vec<Vec3>) {
+        let mut cloud = plane_patch(20.0, 0.3, 0.05, seed);
+        let half = gap / 2.0;
+        cloud.points.retain(|p| {
+            let q = Vec3::from(p.position);
+            q.x.abs() > half && q.y.abs() < 10.0
+        });
+        for p in cloud.points.iter_mut() {
+            if p.position[0] > 0.0 {
+                p.position[2] += step;
+            }
+        }
+        cloud.recompute_bbox();
+        let marks = marks_of(&cloud, |p| p.x.abs() < half + 4.0 && p.y.abs() < 10.0);
+        let normals = normals_of(&cloud);
+        (cloud, marks, normals)
+    }
+
+    /// A round step: a raised boss (radius `rb`, at `step`) inside a plate whose inner edge is
+    /// `w` mm outside the boss; the annulus between is the gap. Marks on the boss edge band and
+    /// the plate edge band.
+    fn annulus_step_scene(w: f32, step: f32, seed: u64) -> (PointCloud, Vec<u8>, Vec<Vec3>) {
+        let rb = 5.0;
+        let rp = rb + w;
+        let mut rng = Rng(seed);
+        let pitch = 0.3f32;
+        let n = (20.0 / pitch).floor() as i32;
+        let mut points = Vec::new();
+        for iy in -n..=n {
+            for ix in -n..=n {
+                let (x, y) = (ix as f32 * pitch, iy as f32 * pitch);
+                let r = (x * x + y * y).sqrt();
+                if r <= rb {
+                    points.push(Point3D::new([x, y, step + 0.03 * rng.gauss()]).with_normal([0.0, 0.0, 1.0]));
+                } else if r >= rp {
+                    points.push(Point3D::new([x, y, 0.03 * rng.gauss()]).with_normal([0.0, 0.0, 1.0]));
+                }
+            }
+        }
+        let cloud = PointCloud::from_points(points);
+        let marks = marks_of(&cloud, |p| {
+            let r = (p.x * p.x + p.y * p.y).sqrt();
+            (r > rb - 2.0 && r <= rb) || (r >= rp && r < rp + 4.0)
+        });
+        let normals = normals_of(&cloud);
+        (cloud, marks, normals)
+    }
+
+    /// Review finding 3: marks on two levels across the gap are two layers, not one surface to
+    /// continue — in a slot (marks on each side) and in a round gap (a boss inside a plate).
+    /// (Below about 0.3 mm — the scan noise — a step is indistinguishable from curvature and
+    /// may still be bridged; that limit is documented in the report.)
+    #[test]
+    fn fill_refuses_a_step_across_the_gap() {
+        for (gap, step, widest, seed) in [(6.0f32, 0.5f32, 20.0f32, 51u64), (6.0, 2.0, 20.0, 52), (6.0, 5.0, 20.0, 53), (10.0, 2.0, 30.0, 54), (10.0, 5.0, 30.0, 55)] {
+            let (cloud, marks, normals) = step_scene(gap, step, seed);
+            match fill(&input(&cloud, &marks, &normals), widest) {
+                Err(e) => assert!(e.chars().any(|c| c.is_ascii_digit()), "slot gap {gap} step {step}: no numbers in: {e}"),
+                Ok(rep) => panic!("slot gap {gap} step {step}: bridged with {} points, no refusal", rep.added),
+            }
+        }
+        for (w, step, widest, seed) in [(6.0f32, 2.0f32, 20.0f32, 56u64), (6.0, 5.0, 20.0, 57), (10.0, 5.0, 30.0, 58)] {
+            let (cloud, marks, normals) = annulus_step_scene(w, step, seed);
+            match fill(&input(&cloud, &marks, &normals), widest) {
+                Err(e) => assert!(e.chars().any(|c| c.is_ascii_digit()), "annulus w {w} step {step}: no numbers in: {e}"),
+                Ok(rep) => panic!("annulus w {w} step {step}: bridged with {} points, no refusal", rep.added),
+            }
+        }
+    }
+
+    /// Review finding 5: the empty quadrant beside an inner corner is not a gap — nothing may
+    /// fill there although the marks round the corner have empty cells on both sides.
+    #[test]
+    fn fill_leaves_the_air_beside_an_inner_corner_empty() {
+        let mut cloud = plane_patch(20.0, 0.3, 0.05, 61);
+        // An L-shaped plate: the quadrant x > 0, y > 0 is cut out (an inner corner at the origin).
+        cloud.points.retain(|p| {
+            let q = Vec3::from(p.position);
+            !(q.x > 0.0 && q.y > 0.0)
+        });
+        cloud.recompute_bbox();
+        // The surface round the corner is marked up to 14 mm along both edges; nothing is missing.
+        let marks = marks_of(&cloud, |p| (p.x * p.x + p.y * p.y).sqrt() < 14.0);
+        let normals = normals_of(&cloud);
+        match fill(&input(&cloud, &marks, &normals), 20.0) {
+            Err(_) => {} // "No gap inside the marks" is the right answer here.
+            Ok(rep) => {
+                let n_before = cloud.points.len();
+                for p in &rep.cloud.points[n_before..] {
+                    let q = Vec3::from(p.position);
+                    assert!(!(q.x > 0.3 && q.y > 0.3), "a point filled in the empty quadrant at {q:?}");
+                }
+            }
+        }
+    }
+
+    /// A gentle saddle, exactly a quadric, so the fill can continue it.
+    fn saddle_scene(gap: f32, seed: u64) -> (PointCloud, Vec<u8>) {
+        let mut cloud = patch(20.0, 0.3, 0.03, seed, |x, y| {
+            (
+                Vec3::new(x, y, 0.004 * (x * x - y * y)),
+                Vec3::new(-0.008 * x, 0.008 * y, 1.0).normalize(),
+            )
+        });
+        let r = gap / 2.0;
+        cloud.points.retain(|p| {
+            let q = Vec3::from(p.position);
+            (q.x * q.x + q.y * q.y).sqrt() > r
+        });
+        cloud.recompute_bbox();
+        let marks = marks_of(&cloud, |p| {
+            let d = (p.x * p.x + p.y * p.y).sqrt();
+            d > r && d < r + 4.0
+        });
+        (cloud, marks)
+    }
+
+    /// Review finding 4: on a cloud without real normals the estimated ones can carry mixed
+    /// signs (sign propagation breaks on wavy or saddle-shaped sheets). The fill must not read
+    /// that as two faces; the frame comes from the points, and the height checks still refuse a
+    /// genuinely two-faced marking.
+    #[test]
+    fn fill_works_with_estimated_normals_of_mixed_sign() {
+        let (cloud, marks) = saddle_scene(8.0, 71);
+        // Estimated normals with the sign lost on one half of the sheet.
+        let normals: Vec<Vec3> = cloud
+            .points
+            .iter()
+            .map(|p| {
+                let n = Vec3::from(p.normal);
+                if p.position[0] > 0.0 { -n } else { n }
+            })
+            .collect();
+        let input = RepairInput { cloud: &cloud, marks: &marks, normals: &normals, real_normals: false };
+        let n_before = cloud.points.len();
+        let rep = fill(&input, 20.0).unwrap_or_else(|e| panic!("refused with mixed-sign estimated normals: {e}"));
+        let filled = &rep.cloud.points[n_before..];
+        assert!(rep.added > 100, "only {} points", rep.added);
+        for p in filled {
+            let q = Vec3::from(p.position);
+            let truth = 0.004 * (q.x * q.x - q.y * q.y);
+            assert!((q.z - truth).abs() < 0.1, "a filled point off the saddle at {q:?}");
+        }
+    }
+
+    /// The guard for the finding-4 fix: without real normals a genuinely two-faced marking
+    /// (front and back of the plate marked together) is still refused, by height, not by sign.
+    #[test]
+    fn fill_still_refuses_two_faces_without_real_normals() {
+        // A plate whose front and back faces both have the gap; the user marked both rings.
+        let (front, marks_front, _) = gap_scene(6.0, 4.0, 0.05, 81);
+        let mut points = front.points.clone();
+        let mut marks = marks_front.clone();
+        for (p, m) in front.points.iter().zip(marks_front.iter()) {
+            let mut q = *p;
+            q.position[2] -= 3.0;
+            q.normal = [0.0, 0.0, -1.0];
+            points.push(q);
+            marks.push(*m);
+        }
+        let cloud = PointCloud::from_points(points);
+        // Estimated normals, all pointing the same way (the sign says nothing here).
+        let normals: Vec<Vec3> = cloud.points.iter().map(|_| Vec3::Z).collect();
+        let input = RepairInput { cloud: &cloud, marks: &marks, normals: &normals, real_normals: false };
+        let err = fill(&input, 20.0).unwrap_err();
+        assert!(err.contains("two layers") || err.contains("two levels"), "{err}");
     }
 
     /// The brief's measurement table: distance to the truth before and after, inside and at the
