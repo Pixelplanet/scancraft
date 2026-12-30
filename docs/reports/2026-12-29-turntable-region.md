@@ -81,8 +81,18 @@ the crop still applies to the windowed cloud, and laser modes (no depth image) a
 Behind `PipelineOptions::turntable_region_full_depth` (default off, so every pass captured before
 replays as it ran; the capture record keeps it per session as `turntable_region_full_depth`; new
 passes turn it on via `turntable_region_full_depth_default`, `SCANCRAFT_TURNTABLE_REGION_FULL_DEPTH=0`
-opts out; Track Again runs it). Measured effect (probe, section 3): 4.28 fixed at every switch
-time; Feature seeds 1/3/4 fixed; Marker unchanged; seed 5 and some Color cases not fixed (below).
+opts out; Track Again asks the same default). Measured effect (probe, section 3): 4.28 fixed at
+every switch time; Feature seeds 1/3/4 fixed; Marker unchanged.
+
+**Not for Color tracking** (measured on the tracking benchmark, seed 1, rule forced on for every
+turntable mode): cropping the still desk out of the region takes the static reference Color poses
+lean on, and the pass drifts — `color-table-normal` went from 0 to 129 bad frames (wrong-pose
+share 0 -> 71 %, median position 0.53 -> 16.6 mm) where base tracked its 21 % of frames correctly.
+`feature-table-normal` improved instead (lost 142 -> 0 frames, coverage 58 -> 100 %, bad 0) and no
+marker or Feature case got worse, so the default excludes Color (and handheld, which never builds
+the filter). Color keeps the old region rule; its desk-taken fault (section 1.2) stays open — see
+section 6. The rule stays forceable for diagnosis (`--full-depth`, `PipelineOptions` directly);
+those Color numbers are the diagnostic, not the shipping behaviour.
 
 Test: `turntable::tests::the_region_estimate_sees_the_platter_rim_outside_the_capture_window`
 (sensor 260 mm away, window 250-500 mm cutting the rim at ~200 mm): without the wide pool the
