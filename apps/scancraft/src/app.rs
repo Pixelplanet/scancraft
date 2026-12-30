@@ -3919,7 +3919,7 @@ impl ScanCraftApp {
             return false;
         }
         let fresh = !updates.is_empty();
-        for mut u in updates {
+        for u in updates {
             self.fps.tick();
             self.distance_mm = u.distance_mm;
             self.near_hold = u.near_hold;
