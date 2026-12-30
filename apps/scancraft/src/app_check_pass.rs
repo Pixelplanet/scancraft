@@ -329,6 +329,7 @@ impl ScanCraftApp {
             })
             .unwrap_or_default();
         let input = RunInput {
+            motion: Some(p.meta.scan_config.turntable_mode),
             id,
             tracker: p.tracker.clone(),
             rows,

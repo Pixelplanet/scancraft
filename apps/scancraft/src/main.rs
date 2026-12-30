@@ -856,7 +856,11 @@ fn main() -> eframe::Result<()> {
     for a in &cli.unknown {
         eprintln!("scancraft: ignoring the argument {a}");
     }
-    // Headless: replay a pass of a project from its raw recording, then end.
+    if cli.check_pass.is_some() && cli.replay_pass.is_none() {
+        eprintln!("Check Pass needs --replay-pass <project> <pass id> --out <folder>");
+        std::process::exit(2);
+    }
+    // Headless replay or saved-frame check.
     if let Some((project, id)) = &cli.replay_pass {
         std::process::exit(replay::replay_pass_cli(
             project,
@@ -867,6 +871,7 @@ fn main() -> eframe::Result<()> {
             cli.colour_diag.as_deref(),
             cli.cg_tracker.as_deref(),
             cli.after_pass,
+            cli.check_pass,
         ));
     }
     if let Some(dir) = &cli.demo_project {

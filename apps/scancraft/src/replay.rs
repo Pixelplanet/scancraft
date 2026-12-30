@@ -1777,6 +1777,15 @@ fn parse_cg_tracker(spec: &str) -> Result<CgTrackerOverrides, String> {
     Ok(o)
 }
 
+mod check;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CheckSource {
+    Replay,
+    Stored,
+}
+
+/// Add `--check-pass` to check a replay or `--check-stored` to bypass raw data
+/// and check the saved pass. Both write per-frame decisions to `--out`.
 /// `scancraft --replay-pass <project> <pass id> [--all-frames] [--out <folder>] [--after-pass]`:
 /// replays the pass headless and prints how its poses compare with the live run; with `--out`,
 /// writes the replay's tracking log and fused points there; with `after_pass` (`--after-pass`),
@@ -1792,7 +1801,12 @@ pub fn replay_pass_cli(
     colour_diag: Option<&std::path::Path>,
     cg_tracker: Option<&str>,
     after_pass: bool,
+    check: Option<CheckSource>,
 ) -> i32 {
+    if check.is_some() && (after_pass || out.is_none()) {
+        eprintln!("Check Pass needs --out and cannot be combined with --after-pass");
+        return 2;
+    }
     // --colour-geometry overrides the recorded version for every session of the pass.
     let cg = match colour_geometry {
         Some(spec) => match scancraft_pipeline::ColourGeometryOptions::parse(spec) {
@@ -1823,7 +1837,7 @@ pub fn replay_pass_cli(
     let tuning = ReplayTuning {
         colour_diag,
         colour_geometry: cg,
-        keep_pictures: after_pass,
+        keep_pictures: after_pass || check.is_some(),
         tracker: if cg_tracker.is_some() { Some(&apply_cg_tracker as &dyn Fn(&mut scancraft_slam::TrackerConfig)) } else { None },
         ..Default::default()
     };
@@ -1855,10 +1869,13 @@ pub fn replay_pass_cli(
             }
         }
     };
+    if check == Some(CheckSource::Stored) {
+        return check::finish(check::stored(&dir, id), out.unwrap());
+    }
     let which = if all { ReplayFrames::All } else { ReplayFrames::Logged };
     let t0 = std::time::Instant::now();
     // No override: the plain replay path, exactly as before the switches existed.
-    let r = match if !after_pass && cg.is_none() && colour_diag.is_none() && cg_tracker.is_none() {
+    let r = match if check.is_none() && !after_pass && cg.is_none() && colour_diag.is_none() && cg_tracker.is_none() {
         replay_pass(&dir, id, which)
     } else {
         replay_pass_tuned(&dir, id, which, &tuning)
@@ -1906,6 +1923,9 @@ pub fn replay_pass_cli(
             "  against the live run: {} frames compared, translation max {:.3} mm (median {:.3}), rotation max {:.3} deg, {} frames in another state, {} with another colour frame",
             c.frames, c.max_translation_mm, c.median_translation_mm, c.max_rotation_deg, c.state_differs, c.color_differs
         );
+    }
+    if check == Some(CheckSource::Replay) {
+        return check::finish(Ok(check::replayed(r, id)), out.unwrap());
     }
     if let Some(out) = out {
         let csv = out.join(format!("replay-pass-{id}.csv"));
@@ -2586,7 +2606,7 @@ fn replay_local_recording() {
     let diag = std::env::var("SCANCRAFT_REPLAY_COLOUR_DIAG").ok().map(std::path::PathBuf::from);
     let cg_tracker = std::env::var("SCANCRAFT_REPLAY_CG_TRACKER").ok();
     scancraft_core::prof::set_enabled(std::env::var_os("SCANCRAFT_PROFILE").is_some());
-    assert_eq!(replay_pass_cli(&dir, id, false, Some(&out), cg.as_deref(), diag.as_deref(), cg_tracker.as_deref(), false), 0);
+    assert_eq!(replay_pass_cli(&dir, id, false, Some(&out), cg.as_deref(), diag.as_deref(), cg_tracker.as_deref(), false, None), 0);
     for (n, c, ms) in scancraft_core::prof::take_report() {
         eprintln!("PROF {n} calls {c} total {ms:.0} ms mean {:.2}", ms / c as f64);
     }
@@ -3109,12 +3129,12 @@ mod expectation_tests {
         crate::capture::write(&proj, 1, &mut log).unwrap();
 
         let out_no = root.join("out_no");
-        let code_no = replay_pass_cli(&proj, 1, true, Some(&out_no), None, None, None, false);
+        let code_no = replay_pass_cli(&proj, 1, true, Some(&out_no), None, None, None, false, None);
         assert_eq!(code_no, 0, "replay_pass_cli without --after-pass failed");
         assert!(!out_no.join("after-pass.json").exists(), "after-pass.json must not be written when after_pass=false");
 
         let out = root.join("out");
-        let code = replay_pass_cli(&proj, 1, true, Some(&out), None, None, None, true);
+        let code = replay_pass_cli(&proj, 1, true, Some(&out), None, None, None, true, None);
         assert_eq!(code, 0, "replay_pass_cli --after-pass failed");
 
         let csv1 = std::fs::read_to_string(out.join("replay-pass-1.csv")).unwrap();
@@ -3131,6 +3151,14 @@ mod expectation_tests {
         assert!(report["proof"].is_object());
         assert!(report["loop_reports"].is_array());
 
+        let check = root.join("check");
+        assert_eq!(replay_pass_cli(&proj, 1, true, Some(&check), None, None, None, false, Some(CheckSource::Replay)), 0);
+        let measured: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(check.join("check-pass-1.json")).unwrap(),
+        ).unwrap();
+        assert_eq!(measured["frames"].as_array().unwrap().len() as u64, report["frames"]);
+        assert!(measured["colour"].is_string());
+        assert!(!check.join("replay-pass-1.ply").exists());
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -3213,6 +3241,7 @@ mod expectation_tests {
             None,
             Some("fit_weight=3.0"),
             true,
+            None,
         );
         assert_eq!(code, 0, "replay_pass_cli --after-pass failed");
 

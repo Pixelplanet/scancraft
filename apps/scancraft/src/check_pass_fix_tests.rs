@@ -1611,6 +1611,7 @@ fn memory_measurement_child() {
         data.into_iter().map(scancraft_slam::Keyframe::from_data).collect(),
     );
     let input = crate::check_pass::RunInput {
+        motion: None,
         id,
         tracker: Arc::new(std::sync::Mutex::new(tracker)),
         rows: Vec::new(),

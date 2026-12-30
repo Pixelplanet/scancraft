@@ -465,6 +465,23 @@ fn checked_pass_survives_save_reopen_bundle_continue_and_track_again() {
     };
     assert!(v.is_object(), "the optional field is saved: {v}");
 
+    // The headless check uses the saved frames, including this repair. The
+    // recorded tracking rows still hold the intentionally wrong last third.
+    let out = dir.join("measurement");
+    assert_eq!(
+        crate::replay::replay_pass_cli(&folder, id, false, Some(&out), None, None, None,
+            false, Some(crate::replay::CheckSource::Stored)),
+        0
+    );
+    let bytes = std::fs::read(out.join(format!("check-pass-{id}.json"))).unwrap();
+    let result: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    let frames = result["frames"].as_array().unwrap();
+    assert_eq!(frames.len(), new_data.len());
+    for (row, frame) in frames.iter().zip(&new_data) {
+        assert_eq!(row["id"], frame.id);
+        assert_eq!(serde_json::from_value::<Transform>(row["before"].clone()).unwrap(), frame.pose);
+    }
+
     // As a bundle.
     let bundle = dir.join("Checked.scancraftz");
     app.save_project(bundle.clone());
@@ -951,6 +968,7 @@ fn reject_and_cancel_leave_the_pass_bit_for_bit() {
         )
     };
     let input = RunInput {
+        motion: None,
         id,
         tracker,
         rows: Vec::new(),
