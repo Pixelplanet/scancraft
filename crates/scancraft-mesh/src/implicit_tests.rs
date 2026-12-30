@@ -1164,7 +1164,14 @@ fn skin_that_curls_under_at_an_open_rim_is_cut_off() {
     let under = |t: &[[u32; 3]]| t.iter().filter(|t| normal(t).z < -0.3).count();
     eprintln!("{} of {} triangles stay, {} of {} facing down", kept.len(), t.len(), under(&kept), under(&t));
     assert!(under(&t) > 150 && under(&kept) <= 2, "{} of {} facing down stay", under(&kept), under(&t));
-    let directed: HashSet<(u32, u32)> = kept.iter().flat_map(|t| [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])]).collect();
+    one_clean_rim(&t, &kept);
+}
+
+/// `kept` has one open rim, which touches itself nowhere, and no triangle of `all` that went has two
+/// neighbours that stayed (a nick).
+fn one_clean_rim(all: &[[u32; 3]], kept: &[[u32; 3]]) {
+    let edges = |t: &[u32; 3]| [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])];
+    let directed: HashSet<(u32, u32)> = kept.iter().flat_map(edges).collect();
     let next: Vec<(u32, u32)> = directed.iter().copied().filter(|&(a, b)| !directed.contains(&(b, a))).collect();
     let along: HashMap<u32, u32> = next.iter().copied().collect();
     assert_eq!(along.len(), next.len(), "the rim touches itself");
@@ -1174,22 +1181,159 @@ fn skin_that_curls_under_at_an_open_rim_is_cut_off() {
         steps += 1;
     }
     assert_eq!(steps, next.len(), "more than one rim");
+    let stayed: HashSet<[u32; 3]> = kept.iter().copied().collect();
+    let nicks = all.iter().filter(|t| !stayed.contains(*t) && edges(t).iter().filter(|&&(a, b)| directed.contains(&(b, a))).count() >= 2).count();
+    assert_eq!(nicks, 0, "nicks in the rim");
 }
 
-/// Scanned surface that hangs on curled skin alone is no crumb: here the last strip of the underside, with
-/// points that face down. The loose rest of the skin goes.
+/// A flat sheet of unit squares, two triangles each; the points face the other way on the squares marked `#`.
+/// What stays, and how many squares went as a whole.
+fn cut_flat_sheet(squares: &[&str]) -> (Vec<[u32; 3]>, Vec<[u32; 3]>) {
+    let (w, h) = (squares[0].len() as u32, squares.len() as u32);
+    let v: Vec<Vec3> = (0..(w + 1) * (h + 1)).map(|k| Vec3::new((k % (w + 1)) as f32, (k / (w + 1)) as f32, 0.0)).collect();
+    let (mut t, mut points) = (Vec::new(), Vec::new());
+    for (y, row) in squares.iter().enumerate() {
+        for (x, c) in row.bytes().enumerate() {
+            let a = y as u32 * (w + 1) + x as u32;
+            for tri in [[a, a + 1, a + w + 2], [a, a + w + 2, a + w + 1]] {
+                points.push((tri.iter().map(|&i| v[i as usize]).sum::<Vec3>() / 3.0, if c == b'#' { -Vec3::Z } else { Vec3::Z }, 1.0));
+                t.push(tri);
+            }
+        }
+    }
+    let kept = peel_curled_rims(&v, t.clone(), &PointGrid::new(points, 1.0), 0.2);
+    (t, kept)
+}
+
+/// Two cuts from opposite sides would meet in one vertex: the rim would touch itself there.
 #[test]
-fn a_scanned_piece_behind_curled_skin_stays() {
-    let (v, t) = curled_sheet();
-    let mut points: Vec<(Vec3, Vec3, f32)> = (0..=50 * 25).map(|k| (Vec3::new(0.4 * (k % 51) as f32, 0.4 * (k / 51) as f32, 0.0), Vec3::Z, 1.0)).collect();
-    let end = v[v.len() - 1].x;
-    points.extend((0..=25 * 2).map(|k| (Vec3::new(end + 0.4 * (k / 26) as f32, 0.4 * (k % 26) as f32, -1.0), -Vec3::Z, 1.0)));
-    let (w, kept) = without_curled_rims(v.clone(), t.clone(), &PointGrid::new(points, 1.5), 0.8, 24);
-    let under = kept.iter().filter(|t| t.iter().all(|&i| w[i as usize].z < -0.8 && w[i as usize].x > 13.0)).count();
-    let (alone, _, pieces) = filter_components(w.clone(), kept.clone(), 0, 1.0);
-    eprintln!("{} of {} triangles stay, {under} of them on the underside; {pieces} smaller pieces", kept.len(), t.len());
-    assert!(under >= 60 && kept.len() < t.len() - 60, "{under} on the underside, {} of {}", kept.len(), t.len());
-    assert!(pieces == 1 && alone.len() < w.len(), "{pieces}");
+fn two_cuts_do_not_meet_in_one_vertex() {
+    let (all, kept) = cut_flat_sheet(&[
+        "............", //
+        "######......",
+        "######......",
+        "######......",
+        "......######",
+        "......######",
+        "......######",
+        "............",
+    ]);
+    eprintln!("{} of {} triangles stay", kept.len(), all.len());
+    one_clean_rim(&all, &kept);
+    assert!(kept.len() < all.len() - 40, "{} of {}", kept.len(), all.len());
+}
+
+/// The way from the rim to the patch in the middle is closed again, because a second cut touches it: the
+/// patch would be a hole, and stays.
+#[test]
+fn what_no_longer_hangs_on_the_rim_is_put_back() {
+    let (all, kept) = cut_flat_sheet(&[
+        "..............", //
+        "......####....",
+        ".....#####....",
+        ".....#........",
+        "######........",
+        "......####....",
+        "......####....",
+        "......####....",
+    ]);
+    eprintln!("{} of {} triangles stay", kept.len(), all.len());
+    one_clean_rim(&all, &kept);
+    let above = |t: &[[u32; 3]]| t.iter().filter(|t| t.iter().all(|&i| i < 5 * 15)).count();
+    assert_eq!(above(&kept), above(&all), "a hole in the middle");
+    assert!(kept.len() < all.len() - 10, "{} of {}", kept.len(), all.len());
+}
+
+/// A flat sheet of `w` x `h` mm in steps of 0.5 mm, facing up, and points 1 mm apart where `scanned` says so.
+fn flat_sheet(w: f32, h: f32, scanned: impl Fn(f32, f32) -> bool) -> (Vec<Vec3>, Vec<[u32; 3]>, PointGrid) {
+    let (nx, ny) = ((2.0 * w) as u32, (2.0 * h) as u32);
+    let v = (0..(nx + 1) * (ny + 1)).map(|k| Vec3::new(0.5 * (k % (nx + 1)) as f32, 0.5 * (k / (nx + 1)) as f32, 0.0)).collect();
+    let t = (0..nx * ny).map(|k| k / nx * (nx + 1) + k % nx).flat_map(|a| [[a, a + 1, a + nx + 2], [a, a + nx + 2, a + nx + 1]]).collect();
+    let spots = (0..=(w as u32)).flat_map(|x| (0..=(h as u32)).map(move |y| (x as f32, y as f32)));
+    let points = spots.filter(|&(x, y)| scanned(x, y)).map(|(x, y)| (Vec3::new(x, y, 0.0), Vec3::Z, 1.0)).collect();
+    (v, t, PointGrid::new(points, 2.0))
+}
+
+/// A gap between points of one sheet is no curled skin, though no point lies within two spacings of its
+/// middle. Past the last points the mesh goes back to two spacings.
+#[test]
+fn a_gap_between_points_stays_meshed() {
+    let (v, t, points) = flat_sheet(40.0, 20.0, |x, _| x <= 12.0 || (17.0..=30.0).contains(&x));
+    let kept = peel_curled_rims(&v, t.clone(), &points, 2.0);
+    let up_to = |t: &[[u32; 3]], from: f32, to: f32| t.iter().filter(|t| t.iter().all(|&i| (from..=to).contains(&v[i as usize].x))).count();
+    assert_eq!(up_to(&kept, 0.0, 31.5), up_to(&t, 0.0, 31.5), "scanned sheet or gap cut");
+    assert_eq!(up_to(&kept, 32.5, 40.0), 0);
+    one_clean_rim(&t, &kept);
+}
+
+/// What hung on curled skin alone stays when it was scanned, also under the share of the largest piece at
+/// which loose pieces go before the cut; what a single stray holds goes, however many triangles it has.
+#[test]
+fn small_scanned_pieces_stay_and_crumbs_go() {
+    let (piece, stray) = (|x: f32, y: f32| x == 125.0 && (30.0..=33.0).contains(&y), |x: f32, y: f32| x == 125.0 && y == 80.0);
+    let (v, t, points) = flat_sheet(130.0, 115.0, |x, y| x <= 115.0 || piece(x, y) || stray(x, y));
+    let (w, kept) = without_curled_rims(v, t, &points, 1.0, 24);
+    let at = |y0: f32, y1: f32| kept.iter().filter(|t| t.iter().all(|&i| w[i as usize].x > 120.0 && (y0..y1).contains(&w[i as usize].y))).count();
+    let (near_piece, near_stray) = (at(25.0, 40.0), at(75.0, 85.0));
+    eprintln!("{} triangles stay, {near_piece} of them in the small piece, {near_stray} at the stray", kept.len());
+    assert!(near_piece > 100 && (near_piece as f32) < SurfaceConfig::default().min_component_fraction * kept.len() as f32);
+    assert_eq!(near_stray, 0);
+}
+
+/// A sheet of 20 x 20 mm scanned from above with much noise: its rim curls under.
+fn noisy_sheet() -> PointCloud {
+    use crate::solid::tests_noise::Gauss;
+    let mut rng = Gauss(7);
+    let mut points = Vec::new();
+    for k in 0..67 * 67 {
+        let spot = 0.3 * Vec3::new((k % 67) as f32 + 0.3 * rng.next(), (k / 67) as f32 + 0.3 * rng.next(), 0.0);
+        points.push((spot + 0.25 * rng.next() * Vec3::Z, (Vec3::Z + 0.4 * Vec3::new(rng.next(), rng.next(), rng.next())).normalize()));
+    }
+    cloud_of(&points)
+}
+
+/// How much of the mesh (mm²) faces down, and the points further than 1 mm from every vertex.
+fn facing_down_and_uncovered(mesh: &Mesh, cloud: &PointCloud) -> (f32, usize) {
+    let p: Vec<Vec3> = mesh.vertices.iter().map(|v| Vec3::from(v.position)).collect();
+    let down = mesh.triangles.iter().map(|t| 0.5 * (p[t.indices[1] as usize] - p[t.indices[0] as usize]).cross(p[t.indices[2] as usize] - p[t.indices[0] as usize]));
+    let area = down.filter(|n| n.z < -0.2 * n.length()).map(|n| n.length()).sum();
+    let grid = PointGrid::new(p.iter().map(|&p| (p, Vec3::Z, 1.0)).collect(), 1.0);
+    let covered = |q: Vec3| {
+        let mut any = false;
+        grid.around(q, 1.0, |i| any = any || (grid.p[i] - q).length() < 1.0);
+        any
+    };
+    (area, cloud.points.iter().filter(|q| !covered(Vec3::from(q.position))).count())
+}
+
+/// The step as Reconstruct runs it: less of the mesh faces away from the scan, no scanned spot is lost.
+#[test]
+fn reconstruct_cuts_off_curled_rims() {
+    let cloud = noisy_sheet();
+    let run = |peel_rims| reconstruct(&cloud, &SurfaceConfig { cell_mm: 0.5, peel_rims, ..Default::default() });
+    let ((before, _), (after, stats)) = (run(false), run(true));
+    let ((down_before, lost_before), (down, lost)) = (facing_down_and_uncovered(&before, &cloud), facing_down_and_uncovered(&after, &cloud));
+    eprintln!("facing down {down_before:.1} -> {down:.1} mm², spots lost {lost_before} -> {lost}, {} triangles cut", stats.peeled_triangles);
+    assert!(stats.peeled_triangles > 0 && down < 0.5 * down_before, "{down_before} -> {down}");
+    assert!(lost <= lost_before, "{lost_before} -> {lost}");
+}
+
+/// A cloud read from a file without normals has `[0, 0, 1]` everywhere; its steep walls stay.
+#[test]
+fn placeholder_normals_do_not_cost_the_walls() {
+    let mut cloud = PointCloud::default();
+    for i in 0..=20 {
+        for j in 0..126 {
+            let (z, a) = (0.5 * i as f32, 0.05 * j as f32);
+            let r = 10.0 - 0.1 * z;
+            cloud.points.push(oriented(Vec3::new(r * a.cos(), r * a.sin(), z), Vec3::Z));
+        }
+    }
+    let run = |peel_rims| reconstruct(&cloud, &SurfaceConfig { cell_mm: 0.7, peel_rims, ..Default::default() });
+    let ((before, _), (after, stats)) = (run(false), run(true));
+    eprintln!("walls stay: {} -> {} triangles", before.triangles.len(), after.triangles.len());
+    assert!(before.triangles.len() > 2000, "{}", before.triangles.len());
+    assert_eq!((stats.peeled_triangles, after.triangles.len()), (0, before.triangles.len()));
 }
 
 /// Without an open edge nothing goes, whichever way the points face.

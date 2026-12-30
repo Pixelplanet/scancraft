@@ -1119,7 +1119,7 @@ fn tool_body(app: &mut ScanCraftApp, ui: &mut egui::Ui, tool: Tool) {
             }
             kit::slider_row(ui, "Keep edges", &mut s.smooth_keep_edges, 0.0..=1.0, 2, "").on_hover_text("High keeps edges and ribs sharp; low rounds everything like a plain smoothing filter.");
             kit::checkbox(ui, "Suppress scan artefacts", &mut s.mesh_suppress_artefacts).on_hover_text(
-                "Drops stray points before meshing: the line patterns a cross-line laser leaves just behind a thin wall, and single points off the surface. Turn off for parts with engraving finer than about a millimetre.",
+                "Drops stray points before meshing: the line patterns a cross-line laser leaves just behind a thin wall, and single points off the surface. Also trims mesh that curls under at open rims. Turn off for parts with engraving finer than about a millimetre.",
             );
             if let Some((markers, exact)) = marker_count.filter(|m| m.0 > 0) {
                 let label = if exact { format!("Remove marker stickers ({markers} listed)") } else { format!("Remove marker stickers (up to {markers} listed)") };

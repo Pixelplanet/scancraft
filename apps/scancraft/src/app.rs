@@ -5847,7 +5847,7 @@ impl ScanCraftApp {
             Tool::Reconstruct => {
                 let input = self.working_cloud();
                 let source = Some(self.working_mesh_source());
-                let config = scancraft_mesh::SurfaceConfig { cell_mm: s.mc_cell_mm, detail: s.mesh_smoothness, ..Default::default() };
+                let config = scancraft_mesh::SurfaceConfig { cell_mm: s.mc_cell_mm, detail: s.mesh_smoothness, peel_rims: s.mesh_suppress_artefacts, ..Default::default() };
                 let smoother = (s.mesh_auto_smooth > 0).then(|| smoother(s.mesh_auto_smooth, s.smooth_keep_edges));
                 let prepare = scancraft_mesh::PrepareConfig { suppress_artefacts: s.mesh_suppress_artefacts, remove_markers: s.mesh_remove_markers, ..Default::default() };
                 // The passes' listed markers, found on their surfaces in the job (as Make Solid does).

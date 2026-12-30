@@ -28,7 +28,8 @@
 //! 4. Marching cubes on the known cells, welded by grid edge.
 //! 5. Every vertex is projected onto the implicit surface along its gradient, which removes the
 //!    cell-sized faceting of marching cubes; the vertex normal is the field gradient there.
-//! 6. Tiny disconnected fragments are dropped and the open edges, which follow the voxel grid
+//! 6. Tiny disconnected fragments are dropped. Skin that curls under past the last points of an open
+//!    rim is cut off ([`SurfaceConfig::peel_rims`]), and the open edges, which follow the voxel grid
 //!    in stairs, are rounded.
 //! 7. Edges whose midpoint lies clearly off the surface (relief, fillets, steps: features of a
 //!    cell or two) are split and the new vertices put onto the surface
@@ -68,7 +69,8 @@ pub struct SurfaceConfig {
     pub outlier_sigma: f32,
     /// Connected pieces with fewer triangles than this are discarded.
     pub min_component_triangles: usize,
-    /// Connected pieces smaller than this fraction of the largest are discarded.
+    /// Connected pieces smaller than this fraction of the largest are discarded (before
+    /// [`SurfaceConfig::peel_rims`]: a piece that cut leaves loose may be smaller).
     pub min_component_fraction: f32,
     /// Keep openings whose walls were scanned open: a grid corner the field puts inside a sheet
     /// but that lies in front of the points of a wall standing behind that sheet (a bore, the
@@ -90,7 +92,8 @@ pub struct SurfaceConfig {
     /// angle) lie within 1.5 of their own pitches, at most twice the common limit. A sparse sheet
     /// is thus continued 1.5 of its pitches past its border points, as a dense one is 1.5 of its
     /// spacings; a gap in a dense sheet (borders of scan fragments, holes and slots without a
-    /// scanned wall) is not bridged any further than without the setting.
+    /// scanned wall) is not bridged any further than without the setting. At an open rim
+    /// [`SurfaceConfig::peel_rims`] takes it back to 2 common spacings.
     pub sparse_faces: bool,
     /// Keep relief narrower than the support radius: where the points within `h` that face like
     /// the surface stand in layers spread wider than [`RELIEF_SPREAD_NOISE`] times the surface's own
@@ -123,7 +126,8 @@ pub struct SurfaceConfig {
     /// smoothing: the 0.5 mm fillet's radius 1.13 -> 0.60 mm, the step's bead 0.39 -> 0.04 mm). Flat
     /// and gently curved areas keep their triangles. 0 = off.
     pub refine_levels: usize,
-    /// Cut off the skin that curls under at open rims ([`peel_curled_rims`]).
+    /// Cut off the skin that curls under at open rims ([`peel_curled_rims`]), and what goes on past
+    /// the last points by more than 2 spacings. Not done for a cloud without real normals.
     pub peel_rims: bool,
 }
 
@@ -186,7 +190,7 @@ pub struct SurfaceStats {
     pub known_corners: usize,
     pub dropped_components: usize,
     pub removed_outliers: usize,
-    /// Triangles cut off at open rims because no point faces their way.
+    /// Triangles cut off at open rims because no point faces their way, and the crumbs that left.
     pub peeled_triangles: usize,
     /// How rough the input is (mm; what the layer filter's distances follow, 0 = not measured).
     pub layer_noise_mm: f32,
@@ -1113,6 +1117,8 @@ fn smoothed_from(grid: &PointGrid, normals: &[Vec3], radius: f32) -> Vec<Vec3> {
 const CURLED_REACH: f32 = 2.0;
 /// ... when they face its way within this cosine (about 78°).
 const CURLED_FACING: f32 = 0.2;
+/// Smallest piece the cut may leave, in squared point spacings: less is what one or two strays hold.
+const PIECE_AREA: f32 = 20.0;
 
 /// The oriented points as they came in, for [`peel_curled_rims`]: also those the layer and outlier
 /// filters dropped, with the normals they had before the refit. Both speak for surface the scan has.
@@ -1124,10 +1130,38 @@ fn input_points(cloud: &PointCloud, spacing: f32) -> PointGrid {
     PointGrid::new(cloud.points.par_iter().filter_map(oriented).collect(), CURLED_REACH * spacing)
 }
 
-/// [`peel_curled_rims`], then the crumbs (pieces under `min_triangles`) go. A larger piece that hung on
-/// the curled skin alone is scanned surface: it stays, however small beside the rest.
-fn without_curled_rims(vertices: Vec<Vec3>, tris: Vec<[u32; 3]>, points: &PointGrid, reach: f32, min_triangles: usize) -> (Vec<Vec3>, Vec<[u32; 3]>) {
-    let tris = peel_curled_rims(&vertices, tris, points, reach);
+/// Whether nearly all normals are the `[0, 0, 1]` a file without normals is read with. The refit copes with
+/// that (it needs only the side), but such points cannot say which way a triangle should face.
+fn placeholder_normals(cloud: &PointCloud) -> bool {
+    let up = cloud.points.par_iter().filter(|q| q.normal == [0.0, 0.0, 1.0]).count();
+    up * 20 >= cloud.len() * 19
+}
+
+/// [`peel_curled_rims`], then the crumbs go: pieces under `min_triangles` or [`PIECE_AREA`]. A larger piece
+/// that hung on curled skin alone is scanned surface: it stays, however small beside the rest.
+fn without_curled_rims(vertices: Vec<Vec3>, tris: Vec<[u32; 3]>, points: &PointGrid, spacing: f32, min_triangles: usize) -> (Vec<Vec3>, Vec<[u32; 3]>) {
+    let mut tris = peel_curled_rims(&vertices, tris, points, CURLED_REACH * spacing);
+    let mut parent: Vec<u32> = (0..vertices.len() as u32).collect();
+    fn piece(parent: &mut [u32], mut v: u32) -> u32 {
+        while parent[v as usize] != v {
+            parent[v as usize] = parent[parent[v as usize] as usize];
+            v = parent[v as usize];
+        }
+        v
+    }
+    for t in &tris {
+        for &v in &t[1..] {
+            let (a, b) = (piece(&mut parent, t[0]), piece(&mut parent, v));
+            parent[a.max(b) as usize] = a.min(b);
+        }
+    }
+    let mut area = vec![0.0f32; vertices.len()];
+    for t in &tris {
+        let [a, b, c] = t.map(|i| vertices[i as usize]);
+        area[piece(&mut parent, t[0]) as usize] += 0.5 * (b - a).cross(c - a).length();
+    }
+    let least = area.iter().copied().fold(0.0, f32::max).min(PIECE_AREA * spacing * spacing);
+    tris.retain(|t| area[piece(&mut parent, t[0]) as usize] >= least);
     let (vertices, tris, _) = filter_components(vertices, tris, min_triangles, 0.0);
     (vertices, tris)
 }
@@ -1135,7 +1169,9 @@ fn without_curled_rims(vertices: Vec<Vec3>, tris: Vec<[u32; 3]>, points: &PointG
 /// Cuts off the skin that curls under at open rims. The field goes on for a spacing or two past the
 /// last points of a sheet, and where their normals lean outwards (a rounded edge, noise) its surface
 /// turns round there and runs back under the sheet. No point within `reach` faces the way of such a
-/// triangle. Only those connected to an open edge through others like them go, so nothing is opened
+/// triangle. Where there is no point at all that near, the mesh may as well bridge a gap between points:
+/// it stays when points facing its way lie round it a little further out, not all to one side. Of the
+/// curled triangles only those connected to an open edge through others like them go, so nothing is opened
 /// that was closed (the wall of a pit, the far side of a thin wall), and the cut leaves no nicks.
 fn peel_curled_rims(vertices: &[Vec3], tris: Vec<[u32; 3]>, points: &PointGrid, reach: f32) -> Vec<[u32; 3]> {
     let curled: Vec<u32> = (0..tris.len() as u32)
@@ -1143,9 +1179,26 @@ fn peel_curled_rims(vertices: &[Vec3], tris: Vec<[u32; 3]>, points: &PointGrid, 
         .filter(|&t| {
             let [a, b, c] = tris[t as usize].map(|i| vertices[i as usize]);
             let (n, x) = ((b - a).cross(c - a).normalize_or_zero(), (a + b + c) / 3.0);
-            let mut facing = false;
-            points.around(x, reach, |i| facing = facing || points.n[i].dot(n) > CURLED_FACING && (points.p[i] - x).length_squared() < reach * reach);
-            !facing
+            let (mut near, mut facing) = (false, false);
+            points.around(x, reach, |i| {
+                if (points.p[i] - x).length_squared() < reach * reach {
+                    near = true;
+                    facing = facing || points.n[i].dot(n) > CURLED_FACING;
+                }
+            });
+            if near {
+                return !facing;
+            }
+            let (mut count, mut sum, mut length, wide) = (0, Vec3::ZERO, 0.0, 1.5 * reach);
+            points.around(x, wide, |i| {
+                let d = points.p[i] - x;
+                if points.n[i].dot(n) > CURLED_FACING && d.length_squared() < wide * wide {
+                    count += 1;
+                    sum += d;
+                    length += d.length();
+                }
+            });
+            count < 2 || sum.length() >= 0.7 * length
         })
         .collect();
     let edges = |t: [u32; 3]| [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])];
@@ -1500,9 +1553,9 @@ pub fn reconstruct(cloud: &PointCloud, config: &SurfaceConfig) -> (Mesh, Surface
     // filter_components renumbers vertices; carry the normals through by position order.
     let (mut positions_kept, mut tris, dropped) = filter_components(positions.clone(), tris, config.min_component_triangles, config.min_component_fraction);
     stats.dropped_components = dropped;
-    if config.peel_rims {
+    if config.peel_rims && !placeholder_normals(cloud) {
         let marched = tris.len();
-        (positions_kept, tris) = without_curled_rims(positions_kept, tris, &input_points(cloud, spacing), CURLED_REACH * spacing, config.min_component_triangles);
+        (positions_kept, tris) = without_curled_rims(positions_kept, tris, &input_points(cloud, spacing), spacing, config.min_component_triangles);
         stats.peeled_triangles = marched - tris.len();
     }
     let color = ColorRgba::new(210, 215, 225, 255);
