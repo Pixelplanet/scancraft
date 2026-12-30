@@ -1553,7 +1553,7 @@ pub(crate) fn replay_log(
                 proc_ms: started.elapsed().as_secs_f32() * 1000.0,
                 color: ColorPairing::of(frame.color.as_ref().map(|c| c.timestamp_ms)),
             });
-            let window = tracker.part_window().map(|w| (w, w.verdict(config.min_mm, config.max_mm)));
+            let window = tracker.part_window().map(|w| (w, w.verdict(min_mm, max_mm)));
             if window.map(|(_, v)| v) != window_said {
                 window_said = window.map(|(_, v)| v);
                 if let Some((w, v)) = window {
