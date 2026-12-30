@@ -176,6 +176,13 @@ const CHUNK: usize = 4 * crate::surface::LOOKUP_BLOCK;
 /// not depend on it.
 const JOBS_PER_REFRESH: std::ops::RangeInclusive<usize> = 4..=16;
 
+#[derive(Default)]
+struct Outbox {
+    points: Vec<Point3D>,
+    /// Combined still-things limit(s) since the consumer last polled: applied before appending `points`.
+    limit: Option<StillLimit>,
+}
+
 pub(crate) struct Fusion {
     model: Arc<Mutex<SurfaceModel>>,
     tx: Option<Sender<FuseJob>>,
@@ -185,15 +192,13 @@ pub(crate) struct Fusion {
     visible: Arc<AtomicUsize>,
     /// The same for what stands still beside the part.
     left_out: Arc<AtomicUsize>,
-    /// The part's limit, when there is a new one ([`SurfaceModel::take_new_limit`]).
-    limit: Arc<Mutex<Option<StillLimit>>>,
     /// What the pass says about the depth window, as of the last merged job
     /// ([`SurfaceModel::part_window`]); kept for the worker's hint while the pass runs.
     window: Arc<Mutex<Option<PartWindow>>>,
-    /// Surface that became visible in merged jobs and was not handed out yet. Filled by the
-    /// thread after each job, so taking it never waits for a merge (the model lock is busy
-    /// right after each submit, which is exactly when the tracking thread asks).
-    outbox: Arc<Mutex<Vec<Point3D>>>,
+    /// Surface that became visible in merged jobs and any new still-things limit, taken together so
+    /// the consumer always sees points produced after the limit. Filled by the thread after each
+    /// refresh, so taking it never waits for a merge.
+    outbox: Arc<Mutex<Outbox>>,
     frame_counts: Arc<Mutex<Vec<(u64, usize)>>>,
     /// Model revision (withdrawals) after the last merged job, and the one the last
     /// `take_update` consumer has seen.
@@ -208,15 +213,14 @@ impl Fusion {
         let pending = Arc::new((Mutex::new(0usize), Condvar::new()));
         let visible = Arc::new(AtomicUsize::new(0));
         let left_out = Arc::new(AtomicUsize::new(0));
-        let limit = Arc::new(Mutex::new(None));
         let window = Arc::new(Mutex::new(None));
-        let outbox = Arc::new(Mutex::new(Vec::new()));
+        let outbox = Arc::new(Mutex::new(Outbox::default()));
         let frame_counts = Arc::new(Mutex::new(Vec::new()));
         let revision = Arc::new(AtomicU64::new(model.lock().unwrap().revision()));
         let (tx, rx) = channel::<FuseJob>();
         let thread = {
             let (model, pending, visible) = (model.clone(), pending.clone(), visible.clone());
-            let (left_out, limit) = (left_out.clone(), limit.clone());
+            let left_out = left_out.clone();
             let window = window.clone();
             let (outbox, revision) = (outbox.clone(), revision.clone());
             let frame_counts = frame_counts.clone();
@@ -238,6 +242,9 @@ impl Fusion {
                             let believed = believable_fill(&mut m, &job);
                             m.next_frame(job.leave_out_still, &job.pose, [&job.points, &believed]);
                             *window.lock().unwrap() = m.part_window();
+                            if m.stands_mixed() {
+                                outbox.lock().unwrap().limit = None;
+                            }
                             believed
                         };
                         for (points, fill) in [(&job.points, false), (&believed, true)] {
@@ -251,22 +258,32 @@ impl Fusion {
                             let mut m = model.lock().unwrap();
                             unshown += 1;
                             let waiting = *pending.0.lock().unwrap() - 1;
-                            if waiting > 0 && unshown < waiting.clamp(*JOBS_PER_REFRESH.start(), *JOBS_PER_REFRESH.end()) {
+                            // Hand out a new still-things limit only after `refresh()` has evaluated
+                            // the model with it, so `reported` and `outbox` always agree with the limit.
+                            let (new, new_limit) = if waiting > 0 && unshown < waiting.clamp(*JOBS_PER_REFRESH.start(), *JOBS_PER_REFRESH.end()) {
                                 carve(&mut m, &job, bounds);
+                                (Vec::new(), None)
                             } else {
                                 finish(&mut m, &job, bounds);
                                 unshown = 0;
-                            }
+                                (m.take_new(), m.take_new_limit())
+                            };
                             visible.store(m.len(), Ordering::Relaxed);
                             left_out.store(m.left_out(), Ordering::Relaxed);
                             revision.store(m.revision(), Ordering::Relaxed);
-                            let new = m.take_new();
                             if let Some(frame) = job.frame {
                                 frame_counts.lock().unwrap().push((frame, new.len()));
                             }
-                            outbox.lock().unwrap().extend(new);
-                            if let Some(new) = m.take_new_limit() {
-                                *limit.lock().unwrap() = Some(new);
+                            if new_limit.is_some() || !new.is_empty() {
+                                let mut out = outbox.lock().unwrap();
+                                if let Some(lim) = new_limit {
+                                    out.points.retain(|p| lim.keeps(p.position.into()));
+                                    out.limit = Some(match out.limit.take() {
+                                        Some(prev) => prev.and(lim),
+                                        None => lim,
+                                    });
+                                }
+                                out.points.extend(new);
                             }
                         }
                         let (count, cv) = &*pending;
@@ -278,7 +295,7 @@ impl Fusion {
                 .expect("spawn fusion thread")
         };
         let seen_revision = AtomicU64::new(revision.load(Ordering::Relaxed));
-        Self { model, tx: Some(tx), pending, visible, left_out, limit, window, outbox, frame_counts, revision, seen_revision, thread: Some(thread) }
+        Self { model, tx: Some(tx), pending, visible, left_out, window, outbox, frame_counts, revision, seen_revision, thread: Some(thread) }
     }
 
     pub fn submit(&self, job: FuseJob) {
@@ -314,7 +331,14 @@ impl Fusion {
 
     /// Surface merged since the previous call (never waits for a merge in progress).
     pub fn take_new(&self) -> Vec<Point3D> {
-        std::mem::take(&mut *self.outbox.lock().unwrap())
+        std::mem::take(&mut self.outbox.lock().unwrap().points)
+    }
+
+    /// Surface merged since the previous call together with any new still-things limit, taken
+    /// atomically: apply the limit to existing points first, then append the returned points.
+    pub fn take_new_with_limit(&self) -> (Vec<Point3D>, Option<StillLimit>) {
+        let mut out = self.outbox.lock().unwrap();
+        (std::mem::take(&mut out.points), out.limit.take())
     }
 
     pub fn take_frame_counts(&self) -> Vec<(u64, usize)> {
@@ -330,17 +354,18 @@ impl Fusion {
     /// pending any more.
     pub fn mark_seen(&self, model: &mut SurfaceModel) {
         model.mark_all_reported();
-        self.outbox.lock().unwrap().clear();
         // (A limit of frames that are gone, or one that is in the copy already.)
         model.take_new_limit();
-        self.limit.lock().unwrap().take();
+        let mut out = self.outbox.lock().unwrap();
+        out.points.clear();
+        out.limit = None;
         self.revision.store(model.revision(), Ordering::Relaxed);
         self.seen_revision.store(model.revision(), Ordering::Relaxed);
         self.left_out.store(model.left_out(), Ordering::Relaxed);
     }
 
     pub fn take_new_limit(&self) -> Option<StillLimit> {
-        self.limit.lock().unwrap().take()
+        self.outbox.lock().unwrap().limit.take()
     }
 
     /// What the pass says about the depth window, as of the last merged job (never waits for a

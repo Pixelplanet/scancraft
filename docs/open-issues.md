@@ -956,7 +956,7 @@ the fixes for ScanCraft's own scan noise
     the flat-face pits themselves are reproduced on `own_ff_flat_fine` (17 pits, deepest 2.53 mm).
     The guard of `agent/mesh-pits` changes nothing there (35 -> 34): 26 of the 34 are no pits but skin that curls under at long
     open rims, part of the fringe. Cut off on `agent/mesh-rims`: 34 -> 3.
-  - Fill Holes closes the outer border of a small loose piece by default ("Keep the largest opening" leaves out only
+  - (Done 2026-12-31: the largest opening of every separate piece stays open.) Fill Holes closes the outer border of a small loose piece by default ("Keep the largest opening" leaves out only
     the longest loop of the whole mesh, `HolePreview::size_choice`, `HoleFiller::fill`). Reconstruct leaves more such pieces
     since `agent/mesh-rims` (58 -> 95 on twelve scans). Leave out the longest loop of every piece.
   - `own_laser_dome_strays`: Make Solid lies 0.03 mm too far in where strays face the way the surface does
@@ -2129,7 +2129,8 @@ The turntable's axis stood 248 mm from the scanner, so the part (radius 86 mm) c
 2,647 frames were lost. The same part with the axis at 318 mm (2026-12-20, cup 49 % of the points) lost none of 1,675. With everything
 beyond 315 mm cut off in a replay (cup and cube gone) the first 30 s keep 44 of 583 frames, so a crop of the background does not save a
 part that stands too near. Open: (1) say it while scanning: once the axis is known, axis distance minus part radius against the near limit ("Move the scanner
-about 7 cm back"); today only frames that are mostly too near are held (184 here). (2) **Built 2026-12-31, simulator only**
+about 7 cm back"); today only frames that are mostly too near are held (184 here) — **built 2026-12-31**, see
+`docs/reports/2026-12-31-distance-hint.md`, not tried live. (2) **Built 2026-12-31, simulator only**
 (`agent/l-20261230-203655-22b961fcb305`, `docs/reports/2026-12-31-background-notice-hybrid.md`): the still-background notice covers Hybrid HD
 with Color, and with Feature when colour is recorded. It speaks when the print turns and the poses do not follow it, or when the
 pictures move where nothing is measured and the poses stand still; the wrong frames go out with their pictures, and nothing is fused until

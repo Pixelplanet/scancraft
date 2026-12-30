@@ -32,8 +32,8 @@ fn window_events(app: &ScanCraftApp, id: u32) -> Vec<String> {
 
 #[test]
 fn a_part_too_near_says_how_far_to_move_the_scanner_and_says_it_once() {
-    // The axis about 266 mm from the scanner, the scene reaching 90 mm out: its near side comes
-    // to about 176 mm, below the 250 mm Full-field HD measures from.
+    // The scanner 280 mm away, the scene reaching 90 mm out: its near side comes to about 194 mm,
+    // below the 250 mm Full-field HD measures from.
     let dir = temp_dir("window-near");
     let (mut app, config) = window_app(&dir, 280.0);
     let id = capture_pass(&mut app, config, 120);
@@ -71,7 +71,7 @@ fn a_part_too_far_says_how_far_to_move_the_scanner() {
     let hint = app.window_hint.expect("the pass says something about the depth window");
     println!("too far: {hint:?}");
     match hint {
-        scancraft_slam::WindowVerdict::MoveNearer { cm } => assert!((3..=8).contains(&cm), "move {cm} cm nearer"),
+        scancraft_slam::WindowVerdict::MoveNearer { cm } => assert!((8..=12).contains(&cm), "move {cm} cm nearer"),
         other => panic!("{other:?}"),
     }
     assert_eq!(window_events(&app, id).len(), 1);
@@ -81,9 +81,9 @@ fn a_part_too_far_says_how_far_to_move_the_scanner() {
 
 #[test]
 fn a_part_that_fits_the_window_says_nothing() {
-    // The good recordings' distance: the axis 305-313 mm, the part at most 86 mm out. Nothing
-    // may be said and nothing may change.
-    for camera in [380.0, 400.0] {
+    // Full-field HD measures from 250 to 500 mm; the scene reaches about 90 mm out. Nothing may
+    // be said and nothing may change.
+    for camera in [360.0, 380.0] {
         let dir = temp_dir(&format!("window-silent-{camera:.0}"));
         let (mut app, config) = window_app(&dir, camera);
         let id = capture_pass(&mut app, config, 120);
@@ -98,7 +98,7 @@ fn a_part_that_fits_the_window_says_nothing() {
 #[test]
 fn a_part_off_the_axis_is_judged_by_its_reach_not_its_centre() {
     // A smooth vase standing 40 mm off the axis, about 41 mm across at its widest: its centre
-    // would fit the window, what reaches out (81 mm) does not.
+    // would fit the window (250 mm), what reaches out (81 mm) comes as near as about 210 mm.
     let dir = temp_dir("window-off-axis");
     let mut app = recording_app(&dir);
     app.disconnect();
@@ -110,6 +110,7 @@ fn a_part_off_the_axis_is_judged_by_its_reach_not_its_centre() {
         smooth_textured_vase: true,
         spin_cue_only_on_object: true,
         vase_offset_mm: [40.0, 0.0],
+        camera_distance_mm: Some(300.0),
         ..Default::default()
     };
     simulator_device(&mut app, MockDevice::new(DeviceTransport::Virtual { name: "simulated_scanner_0".into() }).with_motion(motion).with_mode_support(scancraft_driver_revopoint::modes::pop4_modes()));
@@ -118,7 +119,7 @@ fn a_part_off_the_axis_is_judged_by_its_reach_not_its_centre() {
     match app.window_hint {
         Some(scancraft_slam::WindowVerdict::MoveBack { cm }) => {
             println!("off the axis: move {cm} cm back");
-            assert!((1..=5).contains(&cm), "move {cm} cm back");
+            assert!((3..=7).contains(&cm), "move {cm} cm back");
         }
         other => panic!("the reach counts, not the centre: {other:?}"),
     }

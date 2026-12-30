@@ -385,6 +385,139 @@ fn a_still_thing_under_an_overhang() {
     }
 }
 
+#[test]
+fn a_scanner_raised_or_lowered_along_the_axis_starts_a_new_stand() {
+    // Wide base z=0..25 (r=115) under a high still shelf z=35..65 (r=85): lowering the scanner along the
+    // axis must start a new stand, not shift the first stand's height limit down onto the base.
+    let part: Shape = Box::new(|p| tube(p, 115.0, 0.0, 25.0).min(tube(p, 22.0, 25.0, 95.0)));
+    let still = room(140.0);
+    let shelf = |p| slab(p, [10.0, 85.0, 50.0], [50.0, 8.0, 15.0], 0.0);
+    let mut pass = Pass::of(part);
+    pass.still = Box::new(move |p| still(p).min(shelf(p)));
+    pass.elevation_deg = 15.0;
+    pass.turn = turning(280, 2.0);
+    pass.scanner = Box::new(|i| (Vec3::new(0.0, 0.0, if i < 100 { 0.0 } else { -60.0 }), 0.0));
+    pass.judge(&(0..0)).whole("lowered along axis (judge)", 0.5);
+    pass.check("lowered along axis (tracker)").whole("lowered along axis (tracker)", 0.5);
+}
+
+#[test]
+fn an_off_axis_black_cup_loses_nothing() {
+    // A black mug shifted 12 mm off the axis (white inside): lost 19 % in `judge` and 17 % in `check`
+    // before radius-dependent ALONG_TURN, normal agreement on `again`, and full-window steady gating.
+    let mut mug = Pass::of(Box::new(|p| cup(p - Vec3::X * 12.0, 60.0, 70.0)));
+    mug.black = Box::new(white_inside);
+    mug.elevation_deg = 25.0;
+    mug.judge(&(0..0)).whole("off-axis black mug (judge)", 0.65);
+    mug.check("off-axis black mug (tracker)").whole("off-axis black mug (tracker)", 0.65);
+
+    // Also an off-axis hollow cylinder whose entire outside is black (lost 74 % in `judge`, 75 % in `check`).
+    let mut cyl = Pass::of(Box::new(|p| {
+        let q = p - Vec3::X * 12.0;
+        tube(q, 56.0, 0.0, 70.0).max(-tube(q, 52.0, -5.0, 75.0))
+    }));
+    cyl.black = Box::new(|p, n| {
+        let q = p - Vec3::X * 12.0;
+        q.truncate().dot(n.truncate()) > -0.3 * q.truncate().length()
+    });
+    cyl.elevation_deg = 22.0;
+    cyl.judge(&(0..0)).whole("off-axis black cylinder (judge)", 0.65);
+    cyl.check("off-axis black cylinder (tracker)").whole("off-axis black cylinder (tracker)", 0.65);
+}
+
+#[test]
+fn a_turning_flat_face_loses_nothing() {
+    // D-shaped black-outside cup: turning back and forth lost 42 % in `judge` and 33 % in `check`, and
+    // 1.5 turns (540 deg) lost 16 % in `judge`, before mod-360 disjoint windows and half-window normal checks.
+    let d_cup = || -> Shape {
+        Box::new(|p| tube(p, 80.0, 0.0, 60.0).max(p.y - 54.0).max(-(tube(p, 76.0, 4.0, 70.0).max(p.y - 50.0))))
+    };
+    let mut back_forth = Vec::new();
+    for i in 0..=30 { back_forth.push(Some(-30.0 + i as f32 * 2.0)); }
+    for i in 1..=30 { back_forth.push(Some(30.0 - i as f32 * 2.0)); }
+    for i in 1..=150 { back_forth.push(Some(-30.0 + i as f32 * 2.0)); }
+
+    let mut p = Pass::of(d_cup());
+    p.black = Box::new(white_inside);
+    p.elevation_deg = 22.0;
+    p.turn = back_forth.clone();
+    p.judge(&(0..0)).whole("black D-cup back-and-forth (judge)", 0.65);
+    p.check("black D-cup back-and-forth (tracker)").whole("black D-cup back-and-forth (tracker)", 0.65);
+
+    let mut p540 = Pass::of(d_cup());
+    p540.still = Box::new(|_| 1e6);
+    p540.black = Box::new(white_inside);
+    p540.elevation_deg = 22.0;
+    p540.turn = turning(270, 2.0);
+    p540.judge(&(0..0)).whole("black D-cup 540 deg (no still)", 0.0);
+
+    // Double-D cup (two opposite flat faces), off-axis square and hex cups (black outside), 2-3 turns and back-and-forth.
+    let poly_cup = |n: usize, r: f32, off_x: f32| -> Shape {
+        Box::new(move |p| {
+            let q = p - Vec3::X * off_x;
+            let side = |rad: f32| (0..n).map(|k| {
+                let (s, c) = (k as f32 * std::f32::consts::TAU / n as f32).sin_cos();
+                q.x * c + q.y * s - rad
+            }).fold(f32::MIN, f32::max);
+            side(r + 4.0).max(q.z - 60.0).max(-q.z).max(-(side(r).max(4.0 - q.z)))
+        })
+    };
+    let outside_black = |off_x: f32| {
+        Box::new(move |p: Vec3, n: Vec3| {
+            let q = p - Vec3::X * off_x;
+            q.truncate().dot(n.truncate()) > -0.3 * q.truncate().length()
+        }) as Box<dyn Fn(Vec3, Vec3) -> bool + Sync + Send>
+    };
+    let cases: Vec<(&str, Shape, f32, Vec<Option<f32>>)> = vec![
+        ("double-D cup 2 turns", Box::new(|p| tube(p, 80.0, 0.0, 60.0).max(p.y.abs() - 54.0).max(-(tube(p, 76.0, 4.0, 70.0).max(p.y.abs() - 50.0)))), 0.0, turning(240, 3.0)),
+        ("double-D cup back-and-forth", Box::new(|p| tube(p, 80.0, 0.0, 60.0).max(p.y.abs() - 54.0).max(-(tube(p, 76.0, 4.0, 70.0).max(p.y.abs() - 50.0)))), 0.0, back_forth.clone()),
+        ("off-axis black square cup 3 turns", poly_cup(4, 55.0, 12.0), 12.0, turning(360, 3.0)),
+        ("off-axis black hex cup 3 turns", poly_cup(6, 60.0, 15.0), 15.0, turning(360, 3.0)),
+        ("off-axis black square cup back-and-forth", poly_cup(4, 55.0, 12.0), 12.0, back_forth),
+    ];
+    for (name, shape, off_x, turn) in cases {
+        let mut pass = Pass::of(shape);
+        pass.black = outside_black(off_x);
+        pass.elevation_deg = 22.0;
+        pass.turn = turn;
+        pass.judge(&(0..0)).whole(name, 0.6);
+    }
+}
+
+#[test]
+fn frames_stay_bounded_without_an_axis() {
+    // 500 frames that translate without turning 10 deg: axis stays None, `frames` must not grow unboundedly.
+    let mut things = super::StillThings::default();
+    let pts: Vec<_> = (0..1000).map(|i| (Vec3::new(i as f32 * 0.1, 300.0, 0.0), -Vec3::Y)).collect();
+    for i in 0..500usize {
+        let x = if i % 2 == 0 { 0.0 } else { 6.0 };
+        let pose = Transform::from_rotation_translation(Quat::IDENTITY, Vec3::new(x, -300.0, 0.0));
+        things.observe(&pose, [&pts, &[]]);
+    }
+    assert!(things.stands[0].axis.is_none());
+    assert!(things.stands[0].frames.len() <= super::MAX_FRAMES, "kept {} frames", things.stands[0].frames.len());
+}
+
+#[test]
+fn retired_stands_hold_no_buffers() {
+    let mut things = super::StillThings::default();
+    let pts: Vec<_> = (0..200).map(|i| (Vec3::new(i as f32 * 0.5, 300.0, 0.0), -Vec3::Y)).collect();
+    for stand_idx in 0..20usize {
+        for in_stand in 0..10usize {
+            let q = Quat::from_rotation_z(-(in_stand as f32 * 2.0).to_radians());
+            let shift = Vec3::new(stand_idx as f32 * 30.0, 0.0, 0.0);
+            let pose = Transform::from_rotation_translation(q, q * Vec3::new(0.0, -300.0, 0.0) + shift);
+            things.observe(&pose, [&pts, &[]]);
+        }
+    }
+    assert!(things.stands.len() >= 10, "expected >= 10 stands, got {}", things.stands.len());
+    for s in &things.stands[..things.stands.len() - 3] {
+        assert_eq!(s.came.capacity(), 0);
+        assert_eq!(s.frames.capacity(), 0);
+        assert!(s.steady.is_empty());
+    }
+}
+
 /// The shown points, sorted.
 fn shown(t: &Tracker) -> Vec<[i32; 3]> {
     let mut points: Vec<_> = t.fused_points().iter().map(|p| (Vec3::from(p.position) * 100.0).round().as_ivec3().to_array()).collect();
@@ -462,13 +595,14 @@ fn a_live_view_follows_the_limit() {
             let points: Vec<_> = k.points.iter().map(PackedPoint::unpack).collect();
             t.store_frame(&points, &points[..1], 0.1, 0.0, Some(depth), true);
             t.flush();
-            let new: Vec<Vec3> = t.take_new_points().iter().map(|p| p.position.into()).collect();
+            let (new, limit) = t.take_new_points_and_limit();
+            let new: Vec<Vec3> = new.iter().map(|p| p.position.into()).collect();
             back += limits.last().map_or(0, |l| new.iter().filter(|p| !l.keeps(**p)).count());
-            view.extend(new);
-            if let Some(limit) = t.take_still_limit() {
+            if let Some(limit) = limit {
                 view.retain(|p| limit.keeps(*p));
                 limits.push(limit);
             }
+            view.extend(new);
         }
         (t, view, limits, back)
     };
@@ -483,6 +617,247 @@ fn a_live_view_follows_the_limit() {
     // (Right at the limit a point may be handed out on one side of it and end on the other.)
     assert!(missing * 500 < fused.len(), "{missing} points are not in the view");
     assert!(view.len() <= plain, "{} points shown, {plain} without the rule", view.len());
+}
+
+#[test]
+fn live_view_matches_fused_after_burst_and_coalesced_limits() {
+    use crate::fusion::{FuseJob, Fusion};
+    use crate::surface::{SurfaceFilter, SurfaceModel};
+    let pts: Vec<(Vec3, Vec3)> = (0..16_000).map(|i| {
+        let ix = (i % 160) as f32 - 80.0;
+        let iz = (i / 160) as f32 - 50.0;
+        if i < 4000 {
+            let a = ix * 0.02;
+            (Vec3::new(40.0 * a.sin(), 330.0 - 40.0 * a.cos(), iz), Vec3::new(a.sin(), -a.cos(), 0.0))
+        } else {
+            let x = ix * 1.5;
+            let y = 450.0 + x * 0.35;
+            (Vec3::new(x, y, iz), Vec3::new(0.35, -1.0, 0.0).normalize())
+        }
+    }).collect();
+    // Extra ring of surfels in the (L1, L2] annulus (~109.5..112 mm) that L1 hides and L2 widens back over.
+    let mut pts_band = pts.clone();
+    for k in 0..400 {
+        let a = (k as f32 / 400.0) * std::f32::consts::TAU;
+        for &r in &[109.5f32, 110.5, 111.5, 112.0] {
+            pts_band.push((Vec3::new(r * a.cos(), 330.0 + r * a.sin(), 0.0), Vec3::Z));
+        }
+    }
+    let make_job = |i: usize, drift: Vec3, with_band: bool| {
+        let q = Quat::from_rotation_z(-(i as f32 * 2.0).to_radians());
+        let pose = Transform::from_rotation_translation(q, q * Vec3::new(0.0, -330.0, 0.0) + drift);
+        FuseJob {
+            frame: Some(i as u64),
+            pose,
+            points: if with_band { pts_band.clone() } else { pts.clone() },
+            fill: Vec::new(),
+            later: None,
+            view: None,
+            leave_out_still: true,
+            carve_margin_mm: 1.0,
+            carve_margin_per_mm: 0.0,
+        }
+    };
+    let quant = |p: Vec3| (p * 10.0).round().as_ivec3().to_array();
+    let poll = |fusion: &Fusion, view: &mut Vec<Vec3>| -> bool {
+        let (new, lim) = fusion.take_new_with_limit();
+        let had = lim.is_some();
+        if let Some(lim) = lim {
+            view.retain(|p| lim.keeps(*p));
+        }
+        view.extend(new.into_iter().map(|p| Vec3::from(p.position)));
+        had
+    };
+
+    // 1. Burst under backlog (JOBS_PER_REFRESH skips intermediate refreshes): no points lost or duplicated.
+    {
+        let mut filter = SurfaceFilter::default();
+        filter.enabled = false;
+        let fusion = Fusion::new(SurfaceModel::new(1.5, filter));
+        let mut view = Vec::new();
+        for i in 0..122 {
+            fusion.submit(make_job(i, Vec3::ZERO, i == 10));
+            fusion.flush();
+            assert!(!poll(&fusion, &mut view));
+        }
+        for i in 122..138 {
+            let drift = if i > 123 { Vec3::new(5.5, -4.0, 0.0) } else { Vec3::ZERO };
+            fusion.submit(make_job(i, drift, false));
+        }
+        let t0 = std::time::Instant::now();
+        while t0.elapsed() < std::time::Duration::from_millis(250) {
+            poll(&fusion, &mut view);
+            std::thread::yield_now();
+        }
+        fusion.flush();
+        poll(&fusion, &mut view);
+        let fused_pts: Vec<Vec3> = fusion.lock().points().into_iter().map(|p| Vec3::from(p.position)).collect();
+        let mut fused: Vec<_> = fused_pts.iter().map(|&p| quant(p)).collect();
+        let mut got: Vec<_> = view.iter().map(|&p| quant(p)).collect();
+        fused.sort_unstable();
+        got.sort_unstable();
+        let mut uniq = std::collections::HashSet::new();
+        let dupes = got.iter().filter(|&&k| !uniq.insert(k)).count();
+        let mut view_grid = std::collections::HashSet::new();
+        for &p in &view {
+            let k = (p / 1.0).floor().as_ivec3().to_array();
+            for dx in -1..=1 { for dy in -1..=1 { for dz in -1..=1 {
+                view_grid.insert([k[0]+dx, k[1]+dy, k[2]+dz]);
+            }}}
+        }
+        let far_missing: Vec<Vec3> = fused_pts.iter().copied().filter(|&p| !view_grid.contains(&(p / 1.0).floor().as_ivec3().to_array())).collect();
+        // Every point of `pts_band` (at z = 0, r = 109.5..112.0) that is in `fused` MUST be in `view`,
+        // and `view` must have 0 duplicates!
+        let band_fused: Vec<_> = fused_pts.iter().copied().filter(|p| p.z.abs() < 0.01 && (109.0..113.0).contains(&p.truncate().length())).collect();
+        let band_missing = band_fused.iter().filter(|&&p| !view_grid.contains(&(p / 1.0).floor().as_ivec3().to_array())).count();
+        println!("BURST: view={}, fused={}, dupes={dupes}, band_fused={}, band_missing={band_missing}, far_missing={}", got.len(), fused.len(), band_fused.len(), far_missing.len());
+        assert_eq!(dupes, 0, "burst: {dupes} duplicate points in live view");
+        assert!(band_fused.len() > 200, "expected band surfels in (L1, L2], got {}", band_fused.len());
+        assert_eq!(band_missing, 0, "burst: {band_missing} band surfels missing from live view");
+    }
+
+    // 2. Two limits (L1 tight -> refresh -> L2 wide -> refresh) between two polls: zero duplicates, zero band missing!
+    {
+        let mut filter = SurfaceFilter::default();
+        filter.enabled = false;
+        let fusion = Fusion::new(SurfaceModel::new(1.5, filter));
+        let mut view = Vec::new();
+        for i in 0..122 {
+            fusion.submit(make_job(i, Vec3::ZERO, i == 10));
+            fusion.flush();
+            assert!(!poll(&fusion, &mut view));
+        }
+        // Flush each frame (so refresh runs on BOTH L1 and L2) without polling until frame 145!
+        for i in 122..145 {
+            let drift = if i > 125 { Vec3::new(5.5, -4.0, 0.0) } else { Vec3::ZERO };
+            fusion.submit(make_job(i, drift, false));
+            fusion.flush();
+        }
+        assert!(poll(&fusion, &mut view), "expected combined limit");
+        let fused_pts: Vec<Vec3> = fusion.lock().points().into_iter().map(|p| Vec3::from(p.position)).collect();
+        let mut uniq = std::collections::HashSet::new();
+        let dupes = view.iter().filter(|&&p| !uniq.insert(quant(p))).count();
+        let mut view_grid = std::collections::HashSet::new();
+        for &p in &view {
+            let k = (p / 1.0).floor().as_ivec3().to_array();
+            for dx in -1..=1 { for dy in -1..=1 { for dz in -1..=1 {
+                view_grid.insert([k[0]+dx, k[1]+dy, k[2]+dz]);
+            }}}
+        }
+        let band_fused: Vec<_> = fused_pts.iter().copied().filter(|p| p.z.abs() < 0.01 && (109.0..113.0).contains(&p.truncate().length())).collect();
+        let band_missing = band_fused.iter().filter(|&&p| !view_grid.contains(&(p / 1.0).floor().as_ivec3().to_array())).count();
+        println!("COALESCED: view={}, fused={}, dupes={dupes}, band_fused={}, band_missing={band_missing}", view.len(), fused_pts.len(), band_fused.len());
+        assert_eq!(dupes, 0, "coalesced: {dupes} duplicate points in live view");
+        assert!(band_fused.len() > 200, "expected band surfels in (L1, L2], got {}", band_fused.len());
+        assert_eq!(band_missing, 0, "coalesced: {band_missing} band surfels missing from live view");
+    }
+
+    // 3. Drifting full Pass under fusion backlog (previously produced ~16,000 exact duplicate points
+    //    when limits coalesced between polls).
+    {
+        let mut pass = Pass::of(cylinder(45.0, 90.0));
+        pass.turn = turning(270, 2.0);
+        pass.wrong = Box::new(|i| (Vec3::new(12.0, -9.0, 0.0) * (i as f32 / 180.0), 5.0 * i as f32 / 180.0));
+        let frames: Vec<_> = (0..pass.turn.len()).into_par_iter().filter_map(|i| pass.frame(i)).collect();
+        let mut t = Tracker::with_config(TrackerConfig { fusion_voxel_mm: 0.8, ..Default::default() });
+        t.set_leave_out_still(true);
+        let mut view: Vec<Vec3> = Vec::new();
+        for (idx, (k, depth)) in frames.iter().enumerate() {
+            t.current_pose = k.pose;
+            let pts: Vec<_> = k.points.iter().map(PackedPoint::unpack).collect();
+            t.store_frame(&pts, &pts[..1], 0.1, 0.0, Some(depth), true);
+            let (new, lim) = t.take_new_points_and_limit();
+            if let Some(lim) = lim {
+                view.retain(|p| lim.keeps(*p));
+            }
+            view.extend(new.into_iter().map(|p| Vec3::from(p.position)));
+            if idx % 20 == 19 {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+        t.flush();
+        let (new, lim) = t.take_new_points_and_limit();
+        if let Some(lim) = lim {
+            view.retain(|p| lim.keeps(*p));
+        }
+        view.extend(new.into_iter().map(|p| Vec3::from(p.position)));
+        let mut uniq = std::collections::HashSet::new();
+        let dupes = view.iter().filter(|&&p| !uniq.insert((p * 100.0).round().as_ivec3().to_array())).count();
+        println!("DRIFT_BACKLOG: view={}, dupes={dupes}", view.len());
+        // (At most a handful of surfels whose averaged position moved across the limit edge after report.)
+        assert!(dupes < 20, "drift backlog: {dupes} duplicate points in live view");
+    }
+}
+
+#[test]
+fn a_shifted_axis_never_leaves_surfels_stuck_hidden() {
+    use crate::surface::{SurfaceFilter, SurfaceModel};
+    let pts: Vec<(Vec3, Vec3)> = (0..6000).map(|i| {
+        let ix = (i % 100) as f32 - 50.0;
+        let iz = (i / 100) as f32 - 30.0;
+        if i < 2000 {
+            let a = ix * 0.03;
+            (Vec3::new(40.0 * a.sin(), 330.0 - 40.0 * a.cos(), iz * 1.5), Vec3::new(a.sin(), -a.cos(), 0.0))
+        } else {
+            let x = ix * 2.0;
+            let y = 450.0 + x * 0.35;
+            (Vec3::new(x, y, iz * 1.5), Vec3::new(0.35, -1.0, 0.0).normalize())
+        }
+    }).collect();
+    let mut filter = SurfaceFilter::default();
+    filter.enabled = false;
+    let mut model = SurfaceModel::new(0.2, filter);
+    let mut got_l1 = false;
+    for i in 0..400usize {
+        let q = Quat::from_rotation_z(-(i as f32 * 2.0).to_radians());
+        let (tilt, drift) = if got_l1 {
+            (Quat::from_rotation_y(2.5f32.to_radians()), Vec3::new(7.5, 0.0, 0.0))
+        } else {
+            (Quat::IDENTITY, Vec3::ZERO)
+        };
+        let pose = Transform::from_rotation_translation((q * tilt).normalize(), q * Vec3::new(0.0, -330.0, 0.0) + drift);
+        model.next_frame(true, &pose, [&pts, &[]]);
+        if i == 10 {
+            for k in 0..160 {
+                let x = 100.0 + k as f32 * 0.25;
+                model.insert(Vec3::new(x, 0.0, 0.0), Vec3::X, 1.0);
+                model.insert(Vec3::new(x, 0.0, -35.0), Vec3::X, 1.0);
+                model.insert(Vec3::new(x, 0.0, 35.0), Vec3::X, 1.0);
+            }
+        }
+        model.refresh();
+        got_l1 |= model.left_out() > 0;
+    }
+    assert!(got_l1);
+    let (shown_before, left_before) = (model.len(), model.left_out());
+    // Force a full re-evaluation: every coarse cell must already be consistent with the latest limit.
+    model.set_min_view_spread_mm(1e-9);
+    model.set_min_view_spread_mm(0.0);
+    assert_eq!((model.len(), model.left_out()), (shown_before, left_before));
+}
+
+#[test]
+fn stale_limit_is_cleared_when_stands_mix() {
+    let mut pass = Pass::of(cylinder(45.0, 90.0));
+    pass.turn = turning(150, 2.0);
+    let frames: Vec<_> = (0..pass.turn.len()).into_par_iter().filter_map(|i| pass.frame(i)).collect();
+    let mut t = Tracker::with_config(config());
+    t.set_leave_out_still(true);
+    for (k, depth) in &frames[..130] {
+        t.current_pose = k.pose;
+        let pts: Vec<_> = k.points.iter().map(PackedPoint::unpack).collect();
+        t.store_frame(&pts, &pts[..1], 0.1, 0.0, Some(depth), true);
+    }
+    // Leave the pending limit untaken (as when Stop drains via fused_points()), then continue with
+    // the rule switched off: stands_mixed becomes true and must clear the stale limit.
+    let _stopped = t.fused_points();
+    t.set_leave_out_still(false);
+    let (k, depth) = &frames[130];
+    t.current_pose = k.pose;
+    let pts: Vec<_> = k.points.iter().map(PackedPoint::unpack).collect();
+    t.store_frame(&pts, &pts[..1], 0.1, 0.0, Some(depth), true);
+    t.flush();
+    assert!(t.take_still_limit().is_none(), "stale limit must be cleared when stands mix");
 }
 
 /// Parts that a rule for less than a whole turn may take for something that stands there: pieces of a bowl of
@@ -605,12 +980,145 @@ fn made_up(n: u64) -> MadeUp {
     MadeUp { name, pass, off }
 }
 
+/// Like [`made_up`], extended with shapes and motions from the second review: black-outside parts
+/// shifted 5 to 25 mm off the axis, D and double-D shapes, black square/hex cups, a scanner raised
+/// or lowered along the axis, and turning back and forth.
+fn made_up_extended(n: u64) -> MadeUp {
+    let mut state = 0x9E37_79B9_7F4A_7C15 ^ (n + 1).wrapping_mul(0xD1B5_4A32_D192_ED03);
+    let mut dice = |k: usize| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state >> 20) as usize % k
+    };
+    let off_mm = (5 + dice(21)) as f32; // 5 to 25 mm off the axis
+    let outside_black = move |p: Vec3, n: Vec3| {
+        let q = p - Vec3::X * off_mm;
+        q.truncate().dot(n.truncate()) > -0.3 * q.truncate().length()
+    };
+    let mut all = parts();
+    all.extend(risky());
+    all.extend(ribbed());
+    let poly_cup = |sides: usize, r: f32, off_x: f32| -> Shape {
+        Box::new(move |p| {
+            let q = p - Vec3::X * off_x;
+            let side = |rad: f32| (0..sides).map(|k| {
+                let (s, c) = (k as f32 * std::f32::consts::TAU / sides as f32).sin_cos();
+                q.x * c + q.y * s - rad
+            }).fold(f32::MIN, f32::max);
+            side(r + 4.0).max(q.z - 60.0).max(-q.z).max(-(side(r).max(4.0 - q.z)))
+        })
+    };
+    // Add extra hard cases (weighted so roughly half of extended passes exercise the new categories).
+    let extra: Vec<(&'static str, f32, Shape)> = vec![
+        ("black-all off-axis mug", 60.0 + off_mm, Box::new(move |p| cup(p - Vec3::X * off_mm, 60.0, 70.0))),
+        ("black-all off-axis cyl", 56.0 + off_mm, Box::new(move |p| { let q = p - Vec3::X * off_mm; tube(q, 56.0, 0.0, 70.0).max(-tube(q, 52.0, -5.0, 75.0)) })),
+        ("black-all off-axis dish", 105.0 + off_mm, Box::new(move |p| cup(p - Vec3::X * off_mm, 105.0, 35.0))),
+        ("black-all off-axis square cup", 85.0 + off_mm, poly_cup(4, 55.0, off_mm)),
+        ("black-all off-axis hex cup", 75.0 + off_mm, poly_cup(6, 60.0, off_mm)),
+        ("black-all D-cup", 80.0, Box::new(|p| tube(p, 80.0, 0.0, 60.0).max(p.y - 54.0).max(-(tube(p, 76.0, 4.0, 70.0).max(p.y - 50.0))))),
+        ("black-all double-D cup", 80.0, Box::new(|p| tube(p, 80.0, 0.0, 60.0).max(p.y.abs() - 54.0).max(-(tube(p, 76.0, 4.0, 70.0).max(p.y.abs() - 50.0))))),
+        ("black-all off-axis D-cup", 80.0 + off_mm, Box::new(move |p| { let q = p - Vec3::X * off_mm; tube(q, 80.0, 0.0, 60.0).max(q.y - 54.0).max(-(tube(q, 76.0, 4.0, 70.0).max(q.y - 50.0))) })),
+        ("white D-cup", 80.0, Box::new(|p| tube(p, 80.0, 0.0, 60.0).max(p.y - 54.0).max(-(tube(p, 76.0, 4.0, 70.0).max(p.y - 50.0))))),
+        ("white wide base under shelf", 115.0, Box::new(|p| tube(p, 115.0, 0.0, 25.0).min(tube(p, 22.0, 25.0, 95.0)))),
+    ];
+    let (name, reach, part) = if dice(2) == 0 {
+        let mut extra = extra;
+        extra.swap_remove(dice(extra.len()))
+    } else {
+        all.swap_remove(dice(all.len()))
+    };
+    let mut pass = Pass::of(part);
+    if name.starts_with("black-all") {
+        if name.contains("off-axis") {
+            pass.black = Box::new(outside_black);
+        } else {
+            pass.black = Box::new(white_inside);
+        }
+    } else if name.starts_with("black") {
+        pass.black = Box::new(white_inside);
+    } else if dice(6) == 0 {
+        pass.black = Box::new(|p, _| p.y > 0.0);
+    }
+    let clear = [130.0, 145.0, reach + 6.0, reach + 12.0, reach + 30.0][dice(5)].max(reach + 6.0);
+    let (a, b, z) = (dice(100) as f32 / 100.0 - 0.5, dice(100) as f32 / 100.0, dice(40) as f32);
+    let around = dice(7);
+    pass.still = match around {
+        0 | 1 => room(clear),
+        2 => Box::new(move |p| slab(p, [60.0 * a, clear + 12.0, 55.0], [200.0, 6.0, 90.0], 0.0)),
+        3 => Box::new(move |p| tube(p - (clear + 13.0) * Vec3::new(a.sin(), a.cos(), 0.0), 13.0, -8.0, 60.0 + z)),
+        4 => Box::new(move |p| slab(p, [clear * a, clear + 25.0, 20.0 + z], [30.0 + 30.0 * b, 25.0, 20.0 + z], 0.0)),
+        5 if name.contains("under shelf") => {
+            let r = room(clear);
+            Box::new(move |p| r(p).min(slab(p, [10.0, 85.0, 50.0], [50.0, 8.0, 15.0], 0.0)))
+        }
+        _ if reach > 150.0 => Box::new(move |p| slab(p, [80.0 * a, 150.0, 0.0], [70.0, 25.0, 46.0 + 5.0 * b], 0.0)),
+        _ => Box::new(move |p| slab(p, [80.0 * a, clear + 30.0, 0.0], [70.0, 25.0, 40.0 + z], 0.0)),
+    };
+    pass.projector_mm = [0.0, 0.0, 120.0, 60.0][dice(4)];
+    let step = [1.5, 2.0, 3.0, 4.0][dice(4)];
+    let turned = [235.0, 250.0, 270.0, 300.0, 340.0, 380.0, 540.0, 800.0][dice(8)];
+    let start = dice(360) as f32;
+    let back_and_forth = dice(4) == 0;
+    pass.turn = if back_and_forth {
+        // Forward 60 deg, back 60 deg across the same stretch, then forward `turned`.
+        let rev = (60.0 / step) as usize;
+        let fwd = (turned / step) as usize;
+        let mut t = Vec::with_capacity(2 * rev + fwd + 1);
+        for i in 0..=rev { t.push(Some(start + i as f32 * step)); }
+        for i in 1..=rev { t.push(Some(start + (rev - i) as f32 * step)); }
+        for i in 1..=fwd { t.push(Some(start + i as f32 * step)); }
+        t
+    } else {
+        let frames = (turned / step) as usize + 1;
+        (0..frames).map(|i| Some(start + i as f32 * step)).collect()
+    };
+    let frames = pass.turn.len();
+    pass.distance_mm = [330.0, 310.0, 360.0][dice(3)];
+    pass.elevation_deg = [18.0, 30.0, 8.0, 40.0][dice(4)];
+    let lift = dice(4) == 0;
+    let lift_at = frames / 3 + dice((frames / 3).max(1));
+    let lift_dz = if dice(2) == 0 { 1.0 } else { -1.0 } * [30.0, 50.0, 65.0][dice(3)];
+    if lift {
+        pass.scanner = Box::new(move |i| (Vec3::new(0.0, 0.0, if i < lift_at { 0.0 } else { lift_dz }), 0.0));
+    }
+    let error = dice(5);
+    let from = dice(frames);
+    let off = if error == 4 { from..from + (30.0 / step) as usize + dice(10) } else { 0..0 };
+    let slip = off.clone();
+    pass.wrong = Box::new(move |i| {
+        let t = i as f32 * step / 360.0;
+        match error {
+            1 => (Vec3::new(4.0, -3.0, 0.0) * t, 2.0 * t),
+            2 => (Vec3::new(-5.0, 4.0, 1.0) * t, 4.0 * t),
+            3 => (Vec3::new(3.0 * (t * 9.0).sin(), 3.0 * (t * 7.0).cos(), 0.0), 1.5 * (t * 11.0).sin()),
+            4 if slip.contains(&i) => (Vec3::ZERO, 28.0),
+            _ => (Vec3::ZERO, 0.0),
+        }
+    });
+    let name = format!(
+        "{n}: {name} (off {off_mm:.0}); around {around} from {clear:.0}; {turned:.0} deg by {step} from {start}{}; lift {}; err {error}; proj {:.0}",
+        if back_and_forth { " back+forth" } else { "" },
+        if lift { format!("{lift_dz:+.0}@{lift_at}") } else { "0".into() },
+        pass.projector_mm
+    );
+    MadeUp { name, pass, off }
+}
+
 /// Judges the passes with these numbers: (name, turn, what is left).
-fn judged(numbers: impl IntoParallelIterator<Item = u64>) -> Vec<(String, f32, Seen)> {
+fn judged(numbers: impl IntoParallelIterator<Item = u64>, gen: impl Fn(u64) -> MadeUp + Sync) -> Vec<(String, f32, Seen)> {
     let mut all: Vec<_> = numbers.into_par_iter().map(|n| {
-        let made = made_up(n);
-        let turns = made.pass.turn.iter().flatten();
-        (made.pass.judge(&made.off), turns.clone().last().unwrap() - turns.clone().next().unwrap(), made.name)
+        let made = gen(n);
+        let span = {
+            let mut lo = f32::MAX;
+            let mut hi = f32::MIN;
+            for &t in made.pass.turn.iter().flatten() {
+                lo = lo.min(t);
+                hi = hi.max(t);
+            }
+            hi - lo
+        };
+        (made.pass.judge(&made.off), span, made.name)
     }).map(|(n, turned, name)| (name, turned, n)).collect();
     all.sort_by_key(|p| std::cmp::Reverse(p.2.part_lost));
     all
@@ -625,10 +1133,14 @@ fn share_gone(all: &[(String, f32, Seen)], turned: std::ops::Range<f32>) -> f32 
 fn made_up_passes_lose_nothing_of_the_part() {
     // Each of these loses something of the part when one of the rule's safeguards is taken out (or more than one).
     let hard = [18, 31, 40, 76, 79, 180, 324, 333, 423, 444, 445, 470, 522, 1498, 2000, 2038, 2077, 2100, 2136, 2139, 2154, 2155, 2179, 2431, 2736, 2986];
-    let all = judged(hard);
+    let all = judged(hard, made_up);
     all.iter().for_each(|(name, _, seen)| seen.whole(name, 0.0));
     let gone = share_gone(&all, 245.0..1e9);
     assert!(gone > 0.5, "{gone:.2} of what stands around goes");
+    // Extended hard seeds (off-axis black hex cup with 28-deg slip): failed without `seen >= 7` bins.
+    for (name, _, seen) in judged([50007, 50883], made_up_extended) {
+        seen.whole(&name, 0.5);
+    }
 }
 
 /// Hundreds of them (minutes): `STILL_FROM=0 STILL_COUNT=480 cargo test --release -p scancraft-slam -- --ignored --nocapture many_made_up`
@@ -637,11 +1149,17 @@ fn made_up_passes_lose_nothing_of_the_part() {
 fn many_made_up_passes() {
     let get = |k: &str, d: u64| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
     let from = get("STILL_FROM", 1000);
-    let all = judged(from..from + get("STILL_COUNT", 480));
+    let orig = get("STILL_ORIG", 0) != 0;
+    let all = if orig {
+        judged(from..from + get("STILL_COUNT", 480), made_up)
+    } else {
+        judged(from..from + get("STILL_COUNT", 480), made_up_extended)
+    };
     let hurt = all.iter().filter(|p| p.2.part_lost > 0).count();
     all.iter().take(hurt.min(20)).for_each(|(name, _, n)| println!("MANY {:.2} % of the part ({} of {}) gone in {name}", 100.0 * n.part_lost as f32 / n.part as f32, n.part_lost, n.part));
     let share = |from: f32, to: f32| 100.0 * share_gone(&all, from..to);
     println!("MANY {hurt} of {} passes lose points of the part; of what stands around go {:.0} % up to 260 degrees, {:.0} % up to 350, {:.0} % above", all.len(), share(0.0, 260.0), share(260.0, 350.0), share(350.0, 1e9));
+    assert_eq!(hurt, 0, "{hurt} passes lost part points");
 }
 
 /// What the pass says about the depth window, through a whole tracker as a capture runs it

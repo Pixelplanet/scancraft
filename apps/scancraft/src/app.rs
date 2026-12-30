@@ -3928,7 +3928,7 @@ impl ScanCraftApp {
             return false;
         }
         let fresh = !updates.is_empty();
-        for mut u in updates {
+        for u in updates {
             self.fps.tick();
             self.distance_mm = u.distance_mm;
             self.near_hold = u.near_hold;
@@ -4038,14 +4038,14 @@ impl ScanCraftApp {
                     }
                 }
             }
-            // What stands still around the part is known now: it goes out of what was shown so far.
+            // What stands still around the part is known now: drop it from what was shown before
+            // appending `u.new_points` (which were already produced after the limit).
             let capturing = matches!(self.capture, Capture::Running | Capture::Paused);
             if capturing {
                 self.window_hint = u.depth_window_hint;
             }
             if let Some((limit, pass)) = u.still_limit.filter(|_| capturing).zip(self.active_pass.and_then(|id| self.passes.iter_mut().find(|p| p.id == id))) {
                 let to_pass = pass.meta.transform.to_mat4().inverse();
-                pass.layer.append(project::place(std::mem::take(&mut u.new_points), &pass.meta.transform));
                 if pass.layer.retain(|p| limit.keeps(to_pass.transform_point3(p.position.into()))) {
                     self.next_generation += 1;
                     pass.layer.generation = self.next_generation;
@@ -6875,6 +6875,8 @@ impl ScanCraftApp {
         if let Ok(tracker) = pass.tracker.try_lock() {
             locked = true;
             let points = tracker.fused_points();
+            // The full fused copy already reflects any pending still limit.
+            let _ = tracker.take_still_limit();
             pass.keyframes = KeyframeInfo::list(&tracker);
             if !pass.is_fixed() && pass.edit.is_none() {
                 let pitch = pass.meta.scan_config.accuracy.point_pitch_mm();
