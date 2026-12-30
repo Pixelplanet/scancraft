@@ -450,11 +450,11 @@ Again on a replaced pre-notice pass would still say "frames you discarded".
 
 ### Verification (second review)
 
-- Targeted runs on the final tree: the still_background integration file 7 passed / 0 failed (exit
-  0); `the_notice_catches_a_fast_turn_and_a_turn_after_a_still_start` with the tightened
-  near-scene bound exit 0; `honest_scenes_stay_quiet --ignored` exit 0 (25 rows, zero alarms, zero
-  changed, baselines clean 6 / lagging 1 / broken 17); the app test
-  `the_still_background_release_clears_the_passs_colour_keyframes_before_the_new_ones` passed.
+- Targeted runs: the still_background integration file 7 passed / 0 failed (exit 0; re-run on the
+  final binary inside the suite run below); `the_notice_catches_a_fast_turn_and_a_turn_after_a_still_start`
+  with the tightened near-scene bound exit 0 (final binary); `honest_scenes_stay_quiet --ignored` exit 0
+  (final binary; 25 rows, zero alarms, zero changed, baselines clean 6 / lagging 1 / broken 17); the app
+  test `the_still_background_release_clears_the_passs_colour_keyframes_before_the_new_ones` passed.
 - `cargo test --release -j4 --no-fail-fast -p scancraft-pipeline -p scancraft-slam -- --skip discovery`: exit 0 — 23 suites ok, 531 passed / 0 failed, including the still_background integration file on the final binary (7 passed / 0 failed) and the detector's unit tests.
 - Full app suite `cargo test --release -j4 --no-fail-fast -p scancraft -- --skip discovery`: exit 0 — main binary 1316 passed, 0 failed, 42 ignored (includes `the_still_background_release_clears_the_passs_colour_keyframes_before_the_new_ones`).
 - `cargo check --target x86_64-pc-windows-gnu -p scancraft --tests`: exit 0.
