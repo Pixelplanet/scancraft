@@ -366,6 +366,12 @@ pub struct TurntableFilter {
     pool: Vec<Vec3>,
     /// The same frames sampled more densely, for the rim of the disc only.
     rim_pool: Vec<Vec3>,
+    /// The windowed points alone, kept apart from `pool`: the estimate tries these first and
+    /// falls back to `pool` (which also holds the depth the capture window cuts away, 4.28)
+    /// only when they find no disc — so a region the window already finds stays exactly as
+    /// it was, and the fallback sees the same points in the same order as before.
+    windowed_pool: Vec<Vec3>,
+    windowed_rim_pool: Vec<Vec3>,
     /// Set while the markers contradict the region ([`DepthSource::review_region`]).
     review: Option<RegionReview>,
     /// Regions looked for by reviews so far in the pass.
@@ -493,6 +499,8 @@ impl TurntableFilter {
             crop_from_table: None,
             pool: Vec::new(),
             rim_pool: Vec::new(),
+            windowed_pool: Vec::new(),
+            windowed_rim_pool: Vec::new(),
             review: None,
             review_tries: 0,
             pooled_frames: 0,
@@ -1373,14 +1381,19 @@ impl TurntableFilter {
     /// The region of a pass with dense depth placed by markers, from the pooled frames; the newest
     /// one begins at `newest` in the pool and at `newest_rim` in the rim pool.
     fn dense_region(&self, newest: usize, newest_rim: usize) -> Option<RegionEstimate> {
+        self.dense_region_from(&self.pool, &self.rim_pool, newest, newest_rim)
+    }
+
+    /// `dense_region` on given pools, so the estimate can retry with the wide points added.
+    fn dense_region_from(&self, pool: &[Vec3], rim_pool: &[Vec3], newest: usize, newest_rim: usize) -> Option<RegionEstimate> {
         let of = |points: &[Vec3], rim: &[Vec3], how: Search| estimate_region_detailed(points, rim, &self.config, how);
         // Only sparse stripes need all the pooled frames. A scanner held in the hand moves between
         // them, and a plane through three displaced copies of the table and the disc is tilted (up
         // to 2.7 degrees in the simulator). A dense frame stands on its own, and it is the frame
         // the region is anchored in.
-        let mut found = of(&self.pool[newest..], &self.rim_pool[newest_rim..], Search::Dense);
+        let mut found = of(&pool[newest..], &rim_pool[newest_rim..], Search::Dense);
         if newest > 0 && found.as_ref().is_none_or(|e| e.disc_radius_mm.is_none()) {
-            let all = of(&self.pool, &self.rim_pool, Search::Dense);
+            let all = of(pool, rim_pool, Search::Dense);
             if found.is_none() || all.as_ref().is_some_and(|e| e.disc_radius_mm.is_some()) {
                 found = all;
             }
@@ -1389,7 +1402,7 @@ impl TurntableFilter {
         // a part can be as wide as a turntable, and both searches find it (review, 2026-12-23).
         if let Some(f) = found.as_mut().filter(|f| f.disc_radius_mm.is_none()) {
             // Now and then only the strict search of the other passes finds a wide disc.
-            if let Some(mut s) = of(&self.pool, &[], Search::Lines).filter(|e| e.disc_radius_mm.is_some_and(|r| r >= WIDE_DISC_RADIUS_MM)) {
+            if let Some(mut s) = of(pool, &[], Search::Lines).filter(|e| e.disc_radius_mm.is_some_and(|r| r >= WIDE_DISC_RADIUS_MM)) {
                 let depth_mm = f.region.height_of(s.region.center);
                 if depth_mm > s.region.plane_margin_mm {
                     let disc = s.disc_radius_mm.unwrap_or(0.0) + BASE_MARGIN_MM;
@@ -1571,13 +1584,19 @@ impl TurntableFilter {
         if self.region.is_none() && !(retrying && self.using_pass_candidate) {
             let search = self.search();
             let (pooled, pooled_rim) = (self.pool.len(), self.rim_pool.len());
-            self.pool.extend(samples(&geometry.cloud, POOL_POINTS));
+            let (plain, plain_rim) = (self.windowed_pool.len(), self.windowed_rim_pool.len());
+            let cloud: Vec<Vec3> = samples(&geometry.cloud, POOL_POINTS).collect();
+            self.pool.extend(cloud.iter().copied());
+            self.windowed_pool.extend(cloud.iter().copied());
             if search == Search::Dense {
-                self.rim_pool.extend(samples(&geometry.cloud, RIM_POOL_POINTS));
+                let rim: Vec<Vec3> = samples(&geometry.cloud, RIM_POOL_POINTS).collect();
+                self.rim_pool.extend(rim.iter().copied());
+                self.windowed_rim_pool.extend(rim.iter().copied());
             }
-            // The estimate also sees the depth the capture window cuts away: the platter's near
-            // rim can lie nearer than the window's near limit. Only the estimate sees these
-            // points; the crop still applies to the windowed cloud.
+            // The depth the capture window cuts away (the platter's near rim can lie nearer
+            // than the window's near limit, 4.28) goes into `pool` only: the estimate falls
+            // back to it when the windowed points find no disc. Only the estimate ever sees
+            // these points; the crop still applies to the windowed cloud.
             if let (Some(depth), Some((near, far))) = (&geometry.depth, self.config.estimate_window_mm) {
                 let wide = depth.to_point_cloud_with(&BackProjection { min_mm: near, max_mm: far, edge: None });
                 self.pool.extend(samples(&wide, POOL_POINTS));
@@ -1591,11 +1610,22 @@ impl TurntableFilter {
             }
             let estimate = {
                 let _span = scancraft_core::prof::span("turntable.support");
-                if search == Search::Dense {
-                    self.dense_region(pooled, pooled_rim)
+                let windowed = if search == Search::Dense {
+                    self.dense_region_from(&self.windowed_pool, &self.windowed_rim_pool, plain, plain_rim)
                 } else {
-                    estimate_region_detailed(&self.pool, &[], &self.config, search)
-                }
+                    estimate_region_detailed(&self.windowed_pool, &[], &self.config, search)
+                };
+                // The full pool differs only when the depth outside the window was pooled.
+                let full = if self.pool.len() > self.windowed_pool.len() {
+                    if search == Search::Dense {
+                        self.dense_region(pooled, pooled_rim)
+                    } else {
+                        estimate_region_detailed(&self.pool, &[], &self.config, search)
+                    }
+                } else {
+                    None
+                };
+                pick_estimate(windowed, full)
             };
             self.radius_floor_mm = estimate.as_ref().filter(|_| self.config.radius_mm.is_none())
                 .map(|e| (e.extent_mm * self.config.radius_factor + self.config.auto_margin_mm).min(self.config.max_radius_mm));
@@ -1604,6 +1634,8 @@ impl TurntableFilter {
             self.region = estimate.map(|e| e.region);
             self.pool.clear();
             self.rim_pool.clear();
+            self.windowed_pool.clear();
+            self.windowed_rim_pool.clear();
             self.pooled_frames = 0;
             match &self.region {
                 Some(r) => {
@@ -2336,6 +2368,31 @@ struct RegionEstimate {
     /// wall behind a large part and breaks re-location purity there, so the
     /// object-frame crop keeps the tight value and grows from evidence.
     tight_radius_mm: Option<f32>,
+}
+
+/// Which estimate to keep: the one from the windowed points (`windowed`) or the retry that
+/// also sees the depth the capture window cuts away (`full`, [`TurntableFilter`]). The
+/// windowed estimate stays whenever it found a disc: points from outside the window must not
+/// move a region that already works, because a changed region can tip a fragile track
+/// (measured on the tracking benchmark, feature-table-slow seed 5). Without a disc from
+/// either, the full estimate wins only when its plane lies distinctly nearer along the
+/// normal: the platter's near rim, cut off by the window, is what tips the plane from the
+/// table onto the disc top (4.28), and a plane that did not move stays the windowed one.
+fn pick_estimate(windowed: Option<RegionEstimate>, full: Option<RegionEstimate>) -> Option<RegionEstimate> {
+    let (Some(w), Some(f)) = (&windowed, &full) else {
+        return windowed.or(full);
+    };
+    if w.disc_radius_mm.is_some() {
+        return windowed;
+    }
+    if f.disc_radius_mm.is_some() {
+        return full;
+    }
+    let parallel = w.region.normal.dot(f.region.normal) > 3.0f32.to_radians().cos();
+    if parallel && f.region.offset > w.region.offset + 5.0 {
+        return full;
+    }
+    windowed
 }
 
 /// Finds the turntable plane and the object on it in pooled sensor-frame points.
@@ -4952,5 +5009,63 @@ mod tests {
             assert!(!on_disc(&old), "support {support}: the old estimate unexpectedly found the disc: {:?}", seen(&old));
             assert!(on_disc(&wide), "support {support}: the wide estimate missed the disc: {:?}", seen(&wide));
         }
+    }
+
+    /// Each arm of `pick_estimate`, with the numbers measured on the tracking benchmark
+    /// (noise seed 5) and in `the_region_estimate_sees_the_platter_rim_outside_the_capture_window`.
+    #[test]
+    fn the_region_fallback_keeps_a_working_windowed_estimate() {
+        let estimate = |disc: Option<f32>, offset: f32, normal: Vec3| RegionEstimate {
+            region: TurntableRegion {
+                normal,
+                offset,
+                center: Vec3::ZERO,
+                radius_mm: 150.0,
+                height_mm: 100.0,
+                plane_margin_mm: 3.0,
+                base: None,
+            },
+            extent_mm: 100.0,
+            disc_radius_mm: disc,
+            tight_radius_mm: None,
+        };
+        let up = Vec3::Z;
+        // The windowed estimate found a disc: the retry must not move it at all, even when it
+        // found a slightly different disc (marker-table-normal: radius 142.9 vs 144.9 mm).
+        let w = estimate(Some(103.4), -209.05, up);
+        let f = estimate(Some(104.6), -209.01, up);
+        let kept = pick_estimate(Some(w), Some(f)).unwrap();
+        assert_eq!(kept.disc_radius_mm, Some(103.4));
+        assert_eq!(kept.region.offset, -209.05);
+        // No disc from the windowed points, one from the retry: the retry wins
+        // (feature-table-normal: the table plane -217.0 against the disc top -209.1).
+        let w = estimate(None, -217.04, up);
+        let f = estimate(Some(103.3), -209.05, up);
+        assert_eq!(pick_estimate(Some(w), Some(f)).unwrap().disc_radius_mm, Some(103.3));
+        // No disc from either, but the retry's plane lies distinctly nearer along the normal:
+        // the near rim tipped it from the table onto the disc top (support search, plane 15 mm
+        // higher). The retry wins.
+        let w = estimate(None, -184.26, up);
+        let f = estimate(None, -169.25, up);
+        assert_eq!(pick_estimate(Some(w), Some(f)).unwrap().region.offset, -169.25);
+        // No disc from either and the plane did not move: the windowed estimate stays
+        // (feature-table-slow: offsets -216.99 and -217.01, a fragile track that a changed
+        // region tipped into a slide).
+        let w = estimate(None, -216.99, up);
+        let f = estimate(None, -217.01, up);
+        assert_eq!(pick_estimate(Some(w), Some(f)).unwrap().region.offset, -216.99);
+        // A nearer plane that is tilted against the windowed one is not taken: near points
+        // must not turn the plane.
+        let tilted = Vec3::new(0.2, 0.0, 0.98).normalize();
+        let w = estimate(None, -184.26, up);
+        let f = estimate(None, -169.25, tilted);
+        assert_eq!(pick_estimate(Some(w), Some(f)).unwrap().region.offset, -184.26);
+        // No retry (no depth outside the window was pooled): the windowed answer stands, and
+        // a failed windowed estimate takes whatever the retry found.
+        let w = estimate(Some(103.4), -209.05, up);
+        assert_eq!(pick_estimate(Some(w), None).unwrap().disc_radius_mm, Some(103.4));
+        let f = estimate(None, -169.25, up);
+        assert_eq!(pick_estimate(None, Some(f)).unwrap().region.offset, -169.25);
+        assert!(pick_estimate(None, None).is_none());
     }
 }
