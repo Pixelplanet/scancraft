@@ -810,7 +810,7 @@ pub(crate) fn fresh_mask(tracker: &scancraft_slam::Tracker, meta: &PassMeta) -> 
     isolation::cache_with_keys(None, None, false, key, None, pitch)
 }
 
-fn note(r: &TrackResult, kept_markers: bool) -> TrackedAgain {
+pub(crate) fn note(r: &TrackResult, kept_markers: bool) -> TrackedAgain {
     let report = r.link.report();
     let build = crate::capture::app_build();
     // The new run's stored frames by (session, device time), for translating the live log this
@@ -855,6 +855,9 @@ fn note(r: &TrackResult, kept_markers: bool) -> TrackedAgain {
         pictures: r.object_found.map_or(0, |(_, n)| n as u64),
         row_frames,
         covered_until_ms,
+        still_background_frames: r.still_background_frames as u64,
+        still_background_discarded: r.still_background_discarded as u64,
+        still_background_distance_mm: r.still_background_distance_mm,
     }
 }
 
@@ -968,11 +971,26 @@ fn card_for(p: &ScanPass, dir: PathBuf, ai: Arc<dyn crate::live_ai::LiveBackend>
     }
     let discarded = p.keyframes.iter().filter(|k| k.discarded).count();
     if discarded > 0 {
-        notes.push(format!(
-            "{discarded} frame{} you discarded come{} back.",
-            if discarded == 1 { "" } else { "s" },
-            if discarded == 1 { "s" } else { "" }
-        ));
+        // The still-background notice marks the keyframes it took out as discarded too (the live
+        // toast says so), and this pass's record names whether it ran: do not tell the user they
+        // discarded frames the notice took out.
+        let notice_ran = record
+            .captures
+            .iter()
+            .any(|s| crate::replay::session_still_background(Some(s)));
+        if notice_ran {
+            notes.push(format!(
+                "{discarded} frame{} marked discarded come{} back — discarded by you or taken out by the still-background notice, which this pass ran with. The new run runs the notice too and may take them out again.",
+                if discarded == 1 { "" } else { "s" },
+                if discarded == 1 { "s" } else { "" }
+            ));
+        } else {
+            notes.push(format!(
+                "{discarded} frame{} you discarded come{} back.",
+                if discarded == 1 { "" } else { "s" },
+                if discarded == 1 { "s" } else { "" }
+            ));
+        }
     }
     if !p.rgb_keyframes.is_empty() && !recordings.colour {
         notes.push("There is no colour recording: the new result has no colour pictures.".into());

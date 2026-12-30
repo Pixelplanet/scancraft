@@ -1188,6 +1188,100 @@ fn track_again_uses_the_frames_the_live_scan_skipped_and_is_as_accurate() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Review finding 6: Track Again switched the still-background notice on but said nothing about
+/// it — the user saw only more lost frames, and the card called the notice's discarded keyframes
+/// "frames you discarded". The replay now counts the frames the notice held and the keyframes it
+/// took out, the result and the note kept with the pass carry them, and the card says so. A far
+/// box on the turntable (outside the 200-600 mm window) makes the pass follow the still
+/// background; the notice fires live and in the new run.
+#[test]
+fn track_again_says_when_the_still_background_notice_held_the_run() {
+    let dir = temp_dir("again-still-background");
+    let mut app = app();
+    app.prefs.work_root = Some(dir.join("work"));
+    app.record_simulator = true;
+    app.min_free_to_record = (200 << 20, 100 << 20);
+    // The POP 4 mode table: the simulator's own table has no Color tracking. The box stands at
+    // 750 mm, outside the depth window, on the turntable: the pass follows the still background
+    // and the notice must fire.
+    let motion = MockMotion {
+        period_ms: 66,
+        turntable_step_rad: 1.0f32.to_radians(),
+        smooth_textured_vase: true,
+        texture_cell_mm: 10.0,
+        texture_contrast: 0.8,
+        camera_distance_mm: Some(750.0),
+        vase_box_mm: [45.0, 120.0],
+        ..Default::default()
+    };
+    let device = MockDevice::new(DeviceTransport::Virtual { name: "simulated_scanner_0".into() })
+        .with_motion(motion)
+        .with_mode_support(scancraft_driver_revopoint::modes::pop4_modes());
+    simulator_device(&mut app, device);
+    // The depth window of the pipeline's still-background scenes: the box at 750 mm stands
+    // outside it, the desk and wall inside.
+    app.settings.min_mm = 200.0;
+    app.settings.max_mm = 600.0;
+    app.scan_config.turntable_mode = TurntableMode::TurntableContinuous;
+    app.scan_config.tracking = TrackingMode::Color;
+    app.scan_config.color_texture = true;
+    let pace = MockPace::start(&mut app);
+    app.start_scan();
+    pump(&mut app, Duration::from_secs(60), "the capture to start", &|a| {
+        a.capture == Capture::Running && a.active_pass.is_some()
+    });
+    let id = app.active_pass.unwrap();
+    // The notice fires within the first ~30 frames on this scene; wait until the pass marks the
+    // keyframes it took out as discarded (the live toast's doing), then stop.
+    pump(&mut app, Duration::from_secs(180), "the notice to fire", &|a| {
+        let done = logged(a, id);
+        if let Some(pace) = &pace {
+            pace.go_on(done, 200);
+        }
+        a.passes
+            .iter()
+            .find(|p| p.id == id)
+            .is_some_and(|p| p.keyframes.iter().any(|k| k.discarded))
+    });
+    app.stop_scan();
+    pump(&mut app, Duration::from_secs(60), "the capture to stop", &|a| {
+        a.capture == Capture::Idle
+    });
+    drop(pace);
+    settle_capture(&mut app, id);
+    let pass = app.passes.iter().find(|p| p.id == id).unwrap();
+    assert!(
+        pass.keyframes.iter().any(|k| k.discarded),
+        "the notice must have fired live and taken keyframes out (rows: {})",
+        pass.meta.capture.as_ref().unwrap().lock().unwrap().rows.len()
+    );
+
+    // The card no longer calls the notice's keyframes "frames you discarded".
+    app.open_track_again(id);
+    let texts = card_texts(&mut app);
+    assert!(
+        texts.contains("still-background notice"),
+        "the card must name the notice behind the discarded frames: {texts}"
+    );
+
+    // The new run runs the notice too and says what it held.
+    let r = run(&app, id, as_recorded(&app, id));
+    assert!(
+        r.still_background_frames > 0,
+        "the new run must count the frames the notice held as out of range"
+    );
+    assert!(
+        r.still_background_discarded > 0,
+        "the new run must count the keyframes the notice took out"
+    );
+    let words = crate::app::track_again_ops::note(&r, false).words();
+    assert!(
+        words.contains("still-background notice") && words.contains("out of range"),
+        "the note kept with the pass must say what the notice held: {words}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn track_again_holds_and_leaves_out_what_the_live_scan_did_and_reads_what_a_bad_recording_has() {
     let dir = temp_dir("again-gaps");

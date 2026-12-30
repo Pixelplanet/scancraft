@@ -215,6 +215,12 @@ pub struct PassReplay {
     pub skipped: std::collections::BTreeMap<&'static str, usize>,
     /// Sessions whose recording could not be read to its end ([`ReplayTuning::keep_readable`]).
     pub damaged: Vec<(usize, String)>,
+    /// The still-background notice in this run: frames held as out of range, the keyframes it
+    /// took out of the pass, and the distance the last held frame named. Zero in a run without
+    /// the notice (Track Again says so; the live pass told the user in a toast).
+    pub still_background_frames: usize,
+    pub still_background_discarded: usize,
+    pub still_background_distance_mm: Option<f32>,
     /// Sessions with a recorded live mask whose frame numbers cannot be brought together with
     /// the recording (no tracking rows and no mask event): their masks would cut the wrong
     /// frames, so the run offers only Keep Both.
@@ -867,6 +873,8 @@ pub(crate) fn replay_log(
     let mut skipped: std::collections::BTreeMap<&'static str, usize> = std::collections::BTreeMap::new();
     let mut damaged: Vec<(usize, String)> = Vec::new();
     let mut auto_switched: Vec<(u32, u64)> = Vec::new();
+    let (mut still_background_frames, mut still_background_discarded) = (0usize, 0usize);
+    let mut still_background_distance_mm = None;
     let mut motion = None;
     let mut session_decoded = vec![0usize; spans.len()];
     #[cfg(test)]
@@ -1449,6 +1457,13 @@ pub(crate) fn replay_log(
                 *skipped.entry("followed without fusing (object mask)").or_default() += 1;
                 let status = pipeline.track_only(&frame, &mut tracker);
                 observe(&mut history, &mut history_ms, frame.timestamp_ms, status.as_ref());
+                if let Some(o) = status.as_ref().and_then(|s| s.out_of_range.as_ref()) {
+                    still_background_frames += 1;
+                    if o.distance_mm.is_some() {
+                        still_background_distance_mm = o.distance_mm;
+                    }
+                }
+                still_background_discarded += pipeline.take_still_background_discarded().len();
                 if tuning.colour_diag.is_some() {
                     let pose = status.as_ref().map_or(tracker.current_pose, |s| s.current_pose);
                     diag_rows.push(colour_diag_row(
@@ -1482,6 +1497,16 @@ pub(crate) fn replay_log(
                 },
             };
             observe(&mut history, &mut history_ms, frame.timestamp_ms, status.as_ref());
+            // The still-background notice: count the frames it held and drain the keyframes it
+            // took out (the live worker drains these into a toast; the replay counts them for
+            // Track Again's answer).
+            if let Some(o) = status.as_ref().and_then(|s| s.out_of_range.as_ref()) {
+                still_background_frames += 1;
+                if o.distance_mm.is_some() {
+                    still_background_distance_mm = o.distance_mm;
+                }
+            }
+            still_background_discarded += pipeline.take_still_background_discarded().len();
             if config.turntable_mode == scancraft_driver::TurntableMode::Auto && !was_volume && pipeline.selects_volume() {
                 eprintln!("Auto selected Turntable at device time {} ms", frame.timestamp_ms);
                 history = crate::worker::PoseHistory::new();
@@ -1654,6 +1679,9 @@ pub(crate) fn replay_log(
     Ok(PassReplay {
         rows, tracker, decoded, missing, comparison, ai_masked_sessions, color_logged, color_by_rule, session_frames, markers, pictures, skipped, damaged, auto_switched, motion, turntable_region: previous_turntable_region, session_decoded,
         unmappable_mask_sessions,
+        still_background_frames,
+        still_background_discarded,
+        still_background_distance_mm,
         #[cfg(test)]
         decoded_with,
         #[cfg(test)]
