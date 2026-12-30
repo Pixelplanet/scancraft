@@ -215,5 +215,11 @@ Nothing was made to accept more than before.
   pre-existing (pinned pixel hashes differ from this machine's maths; not caused by the join)
   and needs a Windows run.
 
+Test memory: the two new `colour_step_on_a_tracked_again_pass_*` tests peak at about
+5.3 GiB RSS each on the 8 GiB build sandbox (the pre-existing 155-frame colour test
+`colour_return_can_correct_a_pass_that_shape_cannot_judge` peaks at 3.4 GiB). They pass
+alone but are OOM-killed when run in parallel there; slimming their scene (fewer frames)
+is an open option if the suite machine is tight.
+
 The known `handheld_printed_table_corrects_is_deterministic_preserves_surface_and_cancels_fast`
 failure (HH_PRINT factor of two) was left untouched, as briefed.
