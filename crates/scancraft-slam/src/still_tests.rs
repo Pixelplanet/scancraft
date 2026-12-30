@@ -816,6 +816,30 @@ fn a_shifted_axis_never_leaves_surfels_stuck_hidden() {
     assert_eq!((model.len(), model.left_out()), (shown_before, left_before));
 }
 
+#[test]
+fn stale_limit_is_cleared_when_stands_mix() {
+    let mut pass = Pass::of(cylinder(45.0, 90.0));
+    pass.turn = turning(150, 2.0);
+    let frames: Vec<_> = (0..pass.turn.len()).into_par_iter().filter_map(|i| pass.frame(i)).collect();
+    let mut t = Tracker::with_config(config());
+    t.set_leave_out_still(true);
+    for (k, depth) in &frames[..130] {
+        t.current_pose = k.pose;
+        let pts: Vec<_> = k.points.iter().map(PackedPoint::unpack).collect();
+        t.store_frame(&pts, &pts[..1], 0.1, 0.0, Some(depth), true);
+    }
+    // Leave the pending limit untaken (as when Stop drains via fused_points()), then continue with
+    // the rule switched off: stands_mixed becomes true and must clear the stale limit.
+    let _stopped = t.fused_points();
+    t.set_leave_out_still(false);
+    let (k, depth) = &frames[130];
+    t.current_pose = k.pose;
+    let pts: Vec<_> = k.points.iter().map(PackedPoint::unpack).collect();
+    t.store_frame(&pts, &pts[..1], 0.1, 0.0, Some(depth), true);
+    t.flush();
+    assert!(t.take_still_limit().is_none(), "stale limit must be cleared when stands mix");
+}
+
 /// Parts that a rule for less than a whole turn may take for something that stands there: pieces of a bowl of
 /// which only the white inside is seen, and arms.
 fn risky() -> Vec<(&'static str, f32, Shape)> {

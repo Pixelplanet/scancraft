@@ -335,12 +335,18 @@ impl SurfaceModel {
         if !leave_out_still {
             self.stands_mixed |= self.still.any();
             self.plain_frames = true;
+            if self.stands_mixed {
+                self.new_limit = None;
+            }
             return;
         }
         let _s = scancraft_core::prof::span("fusion.still");
         let (stand, changed) = self.still.observe(pose, points);
         self.stand = stand;
         self.stands_mixed |= stand != 1 || self.plain_frames;
+        if self.stands_mixed {
+            self.new_limit = None;
+        }
         if !changed {
             return;
         }
@@ -349,6 +355,10 @@ impl SurfaceModel {
         // A new limit is rare, and the axis itself may have shifted or tilted across heights: mark every
         // coarse cell dirty so no surfel stays hidden after moving inside the new limit.
         self.mark_all_dirty();
+    }
+
+    pub(crate) fn stands_mixed(&self) -> bool {
+        self.stands_mixed
     }
 
     /// The limit of the part, when it is a new one since the last call and holds for all that was handed out.

@@ -6810,6 +6810,8 @@ impl ScanCraftApp {
         if let Ok(tracker) = pass.tracker.try_lock() {
             locked = true;
             let points = tracker.fused_points();
+            // The full fused copy already reflects any pending still limit.
+            let _ = tracker.take_still_limit();
             pass.keyframes = KeyframeInfo::list(&tracker);
             if !pass.is_fixed() && pass.edit.is_none() {
                 let pitch = pass.meta.scan_config.accuracy.point_pitch_mm();

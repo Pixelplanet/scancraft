@@ -236,6 +236,9 @@ impl Fusion {
                             let mut m = model.lock().unwrap();
                             let believed = believable_fill(&mut m, &job);
                             m.next_frame(job.leave_out_still, &job.pose, [&job.points, &believed]);
+                            if m.stands_mixed() {
+                                outbox.lock().unwrap().limit = None;
+                            }
                             believed
                         };
                         for (points, fill) in [(&job.points, false), (&believed, true)] {

@@ -1436,8 +1436,11 @@ pub async fn scan_worker_in(
         // (The app takes the pass's points and keyframes from the tracker at the end; the capture
         // record counts them here.)
         flush_late_fusion(&mut pipeline, &mut t, capture.as_ref());
+        t.flush();
+        // Clear any pending still-things limit from the finished session so Continue Pass does not
+        // apply it to frames of the next session.
+        let _ = t.take_still_limit();
         if let Some((c, seg)) = capture.as_ref() {
-            t.flush();
             if let Ok(mut log) = c.lock() {
                 record_frame_fusion(&mut log, *seg, &t.take_frame_fusion());
             }
