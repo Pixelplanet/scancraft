@@ -350,6 +350,37 @@ the owner can turn the new rule off if a scene disagrees with it.
   4 deg (plane on the table, background 15.8 %, coverage 78.1 % — the retry found nothing better
   within the correction bounds).
 
+### Attempts after the first review round (extra turn, 2026-12-30 05:40-06:20 UTC)
+
+- **The contact-band mitigation was implemented and measured — a negative result.** When the
+  retry adopts a higher plane, `pick_estimate` now gave the adopted region a `base` reaching the
+  crop floor back down by the plane rise (`RegionBase { depth_mm: rise, radius_mm: region.radius_mm }`,
+  only when the adopted estimate had no base), the codebase's own idiom (`review()` does the same:
+  "the body under a disc's top always stays"). Re-measured on all 16 rows the retry changes
+  (std Feature seeds 1/3/4 at 0.5/1/4 deg FF and Hybrid, desk5/20, rim, wall20/60/150): the output
+  is **byte-identical** to the shipped rule — the instrumented run confirms the base is set
+  (`rise=7.97`, radius 144.1) yet the platter share stays 0 % and coverage stays 98.8-99.2 %. The
+  band points are therefore excluded upstream of the region's `contains()`; the exact gate was not
+  isolated in the available time (candidates: the depth-mask copy of the region, the rim guard in
+  `kept()`, or the fill path). The change was reverted; the branch keeps the fully verified state.
+  Side effects any `base`-based fix must handle, mapped while reading: `measure_disc` refuses to
+  measure when `base` is set ("the disc is kept: it may be the part's foot"), recovery-only frames
+  clear `base` deliberately, `above_base` activates only with a base, and `widened()` preserves it.
+- **feature-step (checklist line 5), diagnosed from the existing traces:** base loses the
+  feature-poor stretch (turn 70-110 deg, 86 of 90 frames lost or left out at seed 5) while the
+  corrected region keeps tracking it with a systematic ~1.5 deg / 6-9 mm offset — the compare tool
+  crosses 2 limits at seed 5 (bad 13 -> 72, median position 0.42 -> 0.86 mm) and none at seed 1.
+  The offset is a Feature-acceptance problem with the still desk cropped out, not a cropping fault
+  (coverage 83 -> 99.3 %, background -> 0 %, worst pose 14.3 -> 9.6 mm). The fix belongs to the
+  tracking track: Feature must refuse sliding poses in feature-poor stretches instead of either
+  losing them (base) or accepting them offset (fix).
+- **Color (checklist line 2), diagnosed from the forced-on measurements:** at 1 deg/frame the rule
+  improves Color (bad 8 -> 0 and 23 -> 0, background 5.1/12.1 -> 0/0.2 %); at 4 deg/frame it breaks
+  it (31 lost -> 31 bad, background 0 -> 35.6 %). The faster the turn, the more the pose leans on
+  the still desk. A region-only answer would have to keep a still reference for tracking while
+  cropping it from fusion — the current single-region design cannot express that; it needs the
+  tracking track (a separate tracking volume, or a still-reference term in the pose fit).
+
 ## Appendix A. The full before/after matrix (142 rows)
 
 One row per scene x tracking x light x seed x speed (x switch time for 4.28). Centre (x,y)
