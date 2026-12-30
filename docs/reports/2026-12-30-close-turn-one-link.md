@@ -123,4 +123,14 @@ The existing 1,000 stored frame test took 0.65 s on eight workers (210 colour pi
 
 All seven precommitted criteria passed. Rule 6 compares against 17d52a3c, including its HH_PRINT miss. The closest case was XCs seed 17 at +0.986 mm for one picture, leaving only 0.014 mm margin. All four held-out seeds ran once on each of the three recordings. These are perturbations of existing recordings. They do not measure performance on new objects. The replay queue waited through shared-machine reservations. Timings are local observations.
 
+## Check Pass in the app
+
+Commit 731d62a1 uses the existing manual Check Pass action. It checks shape on the private copy and applies any shape repairs to the frames and their colour pictures there. It then checks returns using those positions, even if shape could make no repair. It keeps marker and laser exclusions. A pass lacking free-space data can now reach the colour check when it has enough pictures and eligible frames. The check never runs on Stop.
+
+The preview shows the median gap where views met, or gives the reason the pictures could not confirm a correction. That gap measures agreement of views, not error against ground truth. Use the Result replaces the frames, recalibrated picture poses and rebuilt points in one undo step. An optional pair of gap measurements in the existing check record supplies the inspector text. Older records default to no gap.
+
+Three simulator tests failed on the previous app and passed with the change. One checks the colour answer after repairing a turned group by shape, including projection of moved points back to the same pixels. Another checks the answer for a short pass. The third uses a printed cylinder, the simulator with the POP 4 mode table and a copy stripped of stored free-space views. In a targeted run it captured 155 frames and 38 pictures, with a reported gap of 6.99 mm falling to 0.06 mm. The workflow covers preview, Reject, Use the Result, Undo, Redo, saving and reopening a project and a bundle, continuing for 20 frames and running Track Again to its proposal. The reopen comparison waits for background colour projection to finish on the live layer. Comparing it prematurely gave a different colour hash. The finished layer, frame poses and picture poses matched on reopen.
+
+The full Windows release app suite with 12 test threads and discovery excluded passed 1,312 unit tests and one integration test, with 42 ignored and two filtered out. No scanner, visible window or installer was used. The recorded-pass tables measure closure on live poses. The combined shape-then-colour app workflow was exercised on the simulator. The separate pipeline HH_PRINT failure documented above remains open.
+
 **Recommendation** — Should we test the combined check as a manual preview on new printed objects before considering a release?
