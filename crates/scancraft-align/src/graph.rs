@@ -108,7 +108,7 @@ pub struct GraphEdge {
     /// show this instead of `agreement` (which holds the unseeded runs) on such an edge.
     pub reverse_check: Option<Agreement>,
     pub consistent: bool,
-    /// Another placement of the pair that explains the data nearly as well as this one
+    /// Another placement of the pair that could be the right one as well
     /// ([`RobustAlignment::ambiguity`]); the edge is then a guess between them.
     pub ambiguity: Option<Ambiguity>,
     /// The pair was placed as the two faces of a thin wall that share no surface

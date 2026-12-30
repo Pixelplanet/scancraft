@@ -1755,3 +1755,9 @@ driver 71 + revopoint 213, app 1013 passed, Windows cross-check exit 0. No Windo
   note (3.75 MiB per Hybrid HD frame, whole-session read in the simulator replay) and the sticker-smoothing note (no valid Hybrid HD +
   Marker mode) are checked and documented, not changed. Driver 81+1, pipeline mock_hybrid 5 passed, Windows cross-check exit 0; no
   rendering behaviour changed.
+- 2026-12-30 (Docker cloud job and original laptop, branch `agent/align-honest`, not merged) — **Align: a half turn that reads
+  Good** (`docs/reports/2026-12-29-align-honest.md`). New sweep `scancraft-align` example `align_honest` (small parts with one
+  end missing per pass, pairs and Align All, compared case by case). A rival that is Good itself and fits the shared surface as
+  closely as the best placement now makes the result ambiguous below the 0.7 ratio; between two turns of one face, openings
+  settle it only by number. 960 cases: wrong and Good 16 -> 10, right and Good 203 -> 201, +0.5 % time; on unseen cases only 1 of
+  9 wrong ones is caught, because the right placement is mostly not among the candidates (open-issues §2.10).
