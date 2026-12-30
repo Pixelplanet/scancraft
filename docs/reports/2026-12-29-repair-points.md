@@ -192,3 +192,22 @@ normals, so this hits old data only.
   `db61c2fd`).
 - M7 the mark-tint floor removed -> `select_repair_preview_paints_the_marks_and_keeps_the_rest`
   fails (marked points keep their own colour).
+
+## Fixes the screenshots exposed (found by looking at the app, not by reading code)
+
+- **A shown pass with too few marks left the whole preview refused.** Front-only marking hits
+  one pass; a pass behind it keeps a few stray marks, and its part hard-refused the proposal
+  ("at least 60 points; 2 marked"), so nothing previewed at all. Now a target below the
+  action's minimum (flatten 30, smooth 12, fill 60) is left as it is — the card lists it under
+  "Left as it is" — and the marked pass previews normally (`decide` returns the soft skip
+  instead of running the library). Test: `select_repair_leaves_a_shown_pass_with_too_few_marks_
+  as_it_is`.
+- **The repair preview's colours were invisible in the default view.** The default point
+  shading (`Lit`) ignores vertex colours — the Delete red shows in every mode because it goes
+  through the shader's removal-mark pass, but the orange/teal tints live in the points' colour
+  bytes. `display_shading` now returns `Vertex` while a Select repair proposal with a repair
+  part is shown, so the marks are visible without switching the view by hand; a Delete preview
+  keeps the user's shading. Test: the shading assertions in
+  `select_repair_leaves_a_shown_pass_with_too_few_marks_as_it_is`.
+- Known limit, stated plainly: a REFUSED repair shows its sentence in the card and the status
+  bar but paints no marks (no layer is produced); the marks appear as soon as a preview holds.

@@ -1606,6 +1606,87 @@ fn select_repair_preview_paints_the_marks_and_keeps_the_rest() {
     }
 }
 
+/// A shown pass with too few marks for the action is left as it is, not a refusal of the
+/// whole preview: front-only marking hits one pass, and a pass behind keeps a few strays.
+#[test]
+fn select_repair_leaves_a_shown_pass_with_too_few_marks_as_it_is() {
+    let pts = noisy_plane(20.0, 0.5, 0.1, 5);
+    let mut app = app_with_cloud("flat", pts.clone());
+    let mut behind = pts.clone();
+    for p in behind.iter_mut() {
+        p.position[2] -= 2.0;
+    }
+    let cloud2 = scancraft_core::PointCloud::from_points(behind);
+    let mut meta2 = PassMeta::imported("flat2.ply".to_string());
+    meta2.alignment = AlignState::Reference;
+    app.passes.push(ScanPass {
+        id: 2,
+        name: "flat2".into(),
+        layer: CloudLayer::new(cloud2.clone(), 1 << 40),
+        frames: 0,
+        tracker: Arc::new(std::sync::Mutex::new(scancraft_slam::Tracker::new())),
+        keyframes: Vec::new(),
+        meta: meta2,
+        tinted: None,
+        mask: isolation::cache_for(None, false),
+        surface: Some(Arc::new(cloud2.clone())),
+        edit: Some(Arc::new(cloud2)),
+        rgb_keyframes: Vec::new(),
+        markers: Vec::new(),
+    });
+    open_select(&mut app, Vec3::new(0.0, 0.0, 120.0), Vec3::Z);
+    let clouds: Vec<Vec<Vec3>> = app
+        .passes
+        .iter()
+        .map(|p| p.source().editable().expect("the surface").points.iter().map(|q| Vec3::from(q.position)).collect())
+        .collect();
+    {
+        let s = app.select.as_mut().unwrap();
+        s.action = SelectAction::Flatten;
+        s.surface = FlatSurface::Plane;
+        assert_eq!(s.marks.len(), 2, "one marks entry per shown pass");
+        for (k, m) in s.marks.iter_mut().enumerate() {
+            let bits: Vec<u8> = clouds[k]
+                .iter()
+                .enumerate()
+                .map(|(i, q)| {
+                    if k == 0 {
+                        // The central square on the first pass.
+                        if q.x.abs() < 10.0 && q.y.abs() < 10.0 { 1 } else { 0 }
+                    } else if i < 2 {
+                        // Two stray marks on the pass behind.
+                        1
+                    } else {
+                        0
+                    }
+                })
+                .collect();
+            m.marks = Arc::new(bits);
+        }
+        s.marks_version += 1;
+    }
+    assert!(app.wait_for_proposal(Duration::from_secs(60)), "the preview is computed");
+    let proposal = app.proposal.as_ref().expect("a proposal");
+    assert_eq!(proposal.parts.len(), 1, "only the marked pass is repaired");
+    assert_eq!(proposal.skipped.len(), 1, "the pass with two strays is left as it is");
+    assert!(proposal.skipped[0].contains("too few marks to flatten"), "{}", proposal.skipped[0]);
+    let summary = app.proposal_summary(Tool::SelectPoints).expect("a summary");
+    assert!(summary.contains("Moves"), "{summary}");
+    // The viewport draws this layer: proposal_layer answers for the pass's current generation.
+    let drawn = app.proposal_layer(crate::model::CleanTarget::Pass(1), app.passes[0].layer.generation);
+    assert!(drawn.is_some(), "the viewport would draw the repair preview layer");
+    // ... and shows its colours: a repair preview forces the vertex shading (the lit shading
+    // ignores vertex colours), while a Delete preview keeps the user's shading (its red comes
+    // through the shader's mark pass in every mode).
+    assert_eq!(app.display_shading(), scancraft_render::PointShading::Vertex, "the repair preview shows its colours");
+    {
+        let s = app.select.as_mut().unwrap();
+        s.action = SelectAction::Delete;
+    }
+    assert!(app.wait_for_proposal(Duration::from_secs(60)), "the delete preview is computed");
+    assert_eq!(app.display_shading(), scancraft_render::PointShading::Lit, "a delete preview keeps the shading");
+}
+
 /// A noisy plane patch like `noisy_plane`, but with normals that vary a little (a captured
 /// pass has real normals; all-[0,0,1] reads as the placeholder pattern and is estimated).
 fn noisy_plane_real_normals(half: f32, pitch: f32, noise_amplitude: f32, seed: u32, hole_strip: bool) -> Vec<Point3D> {

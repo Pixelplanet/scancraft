@@ -522,6 +522,19 @@ fn decide(spec: &Spec, input: &Input) -> Result<Result<Part, &'static str>, Stri
             if bits.len() != own.len() {
                 return Ok(Err("the marks belong to an older surface"));
             }
+            // A shown target with too few marks for the action is left as it is, not a refusal
+            // of the whole preview: front-only marking naturally hits one pass, and a pass
+            // behind it keeps a few stray marks.
+            let marked_here = bits.iter().filter(|b| **b != 0).count();
+            let too_few = match marks.action {
+                SelectAction::Flatten if marked_here < 30 => Some("too few marks to flatten"),
+                SelectAction::Smooth if marked_here < 12 => Some("too few marks to smooth"),
+                SelectAction::Fill if marked_here < 60 => Some("too few marks to fill"),
+                _ => None,
+            };
+            if let Some(why) = too_few {
+                return Ok(Err(why));
+            }
             match marks.action {
                 SelectAction::Delete => match marks.goes {
                     Goes::Marked => Outcome::Remove(bits.iter().map(|b| *b != 0).collect()),
