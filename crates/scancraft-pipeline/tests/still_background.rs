@@ -471,6 +471,28 @@ fn the_notice_runs_only_where_it_should() {
     assert!(!scancraft_pipeline::still_background_default(&laser));
 }
 
+/// The notice judges only while the pass claims to track. The same blind steady motion (the
+/// near-vase scene read with a still pose, as a tracker following the still background reports)
+/// alarms when the pass reports tracking and stays quiet when it reports lost. Without the gate
+/// both alarm.
+#[test]
+fn the_notice_judges_only_while_the_pass_claims_to_track() {
+    let rendered = render_n(LightSource::FullFieldHd, 1.0, 150.0, [0.0, 0.0], FRAMES);
+    let still = rendered.truths[0];
+    for (tracking, want_alarm) in [(true, true), (false, false)] {
+        let mut sb = scancraft_pipeline::StillBackground::new(WINDOW.0, WINDOW.1);
+        let mut alarmed = false;
+        for frame in &rendered.frames {
+            if let scancraft_pipeline::StillBackgroundVerdict::Alarm { .. } =
+                sb.observe_frame(frame, still, frame.depth.as_ref(), tracking)
+            {
+                alarmed = true;
+            }
+        }
+        assert_eq!(alarmed, want_alarm, "tracking={tracking}");
+    }
+}
+
 /// Honest scenes: the part stands inside the window (or the pass honestly loses it). The brief's
 /// list: a turntable still at the start, stopping, changing speed; a plain part without texture;
 /// static clutter and markers around it; the scanner held and swaying; the gain flicker every
@@ -581,34 +603,32 @@ fn honest_scenes_stay_quiet() {
 #[test]
 #[ignore]
 fn cost_per_frame() {
+    // Full-field HD only: the gate refuses the notice everywhere else, so only there does it cost
+    // anything. Serial, best of 3.
     let honest = honest_cases().into_iter().next().unwrap().1;
     for (name, m, still_pose) in [("honest", honest, false), ("alarm", motion(1.0, 150.0, [0.0, 0.0]), true)] {
-        for light in [LightSource::FullFieldHd, LightSource::HybridHd] {
-            let cfg = config(light, TrackingMode::Color);
-            let rendered = render_cfg(&cfg, &m);
-            let mut best = f64::MAX;
-            for _ in 0..3 {
-                let mut sb = scancraft_pipeline::StillBackground::new(WINDOW.0, WINDOW.1);
-                let t0 = std::time::Instant::now();
-                for (k, frame) in rendered.frames.iter().enumerate() {
-                    let pose = if still_pose { rendered.truths[0] } else { rendered.truths[k] };
-                    sb.observe_frame(frame, pose, frame.depth.as_ref(), true);
-                }
-                best = best.min(t0.elapsed().as_secs_f64() * 1000.0 / rendered.frames.len() as f64);
-            }
-            eprintln!("detector {name:7} {light:?}: {best:.3} ms/f");
-        }
-    }
-    for light in [LightSource::FullFieldHd, LightSource::HybridHd] {
-        let cfg = config(light, TrackingMode::Color);
-        let rendered = render_cfg(&cfg, &honest);
-        let (mut off, mut on) = (f64::MAX, f64::MAX);
+        let cfg = config(LightSource::FullFieldHd, TrackingMode::Color);
+        let rendered = render_cfg(&cfg, &m);
+        let mut best = f64::MAX;
         for _ in 0..3 {
-            let a = run_pass_cfg(&cfg, &rendered, 1, false);
-            let b = run_pass_cfg(&cfg, &rendered, 1, true);
-            off = off.min(a.process_ms / a.processed.max(1) as f64);
-            on = on.min(b.process_ms / b.processed.max(1) as f64);
+            let mut sb = scancraft_pipeline::StillBackground::new(WINDOW.0, WINDOW.1);
+            let t0 = std::time::Instant::now();
+            for (k, frame) in rendered.frames.iter().enumerate() {
+                let pose = if still_pose { rendered.truths[0] } else { rendered.truths[k] };
+                sb.observe_frame(frame, pose, frame.depth.as_ref(), true);
+            }
+            best = best.min(t0.elapsed().as_secs_f64() * 1000.0 / rendered.frames.len() as f64);
         }
-        eprintln!("pipeline {light:?}: off {off:.2} ms/f  on {on:.2} ms/f  delta {:.3} ms/f", on - off);
+        eprintln!("detector {name:7}: {best:.3} ms/f");
     }
+    let cfg = config(LightSource::FullFieldHd, TrackingMode::Color);
+    let rendered = render_cfg(&cfg, &honest);
+    let (mut off, mut on) = (f64::MAX, f64::MAX);
+    for _ in 0..3 {
+        let a = run_pass_cfg(&cfg, &rendered, 1, false);
+        let b = run_pass_cfg(&cfg, &rendered, 1, true);
+        off = off.min(a.process_ms / a.processed.max(1) as f64);
+        on = on.min(b.process_ms / b.processed.max(1) as f64);
+    }
+    eprintln!("pipeline FullFieldHd: off {off:.2} ms/f  on {on:.2} ms/f  delta {:.3} ms/f", on - off);
 }

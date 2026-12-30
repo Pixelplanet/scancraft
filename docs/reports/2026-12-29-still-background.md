@@ -20,17 +20,27 @@ end.
 Rebuilt in the simulator (`crates/scancraft-pipeline/tests/still_background.rs`): a textured vase
 or box on the turntable at 150 mm (nearer than the 200-600 mm window) or 750 mm (farther), the
 desk and wall inside the window, Color and Feature tracking, Full-field HD and Hybrid HD, 0.5 /
-1 / 4 degrees a frame, five noise seeds per scene.
+1 / 4 degrees a frame, five noise seeds per scene (`the_case_noticed`, ignored; the reduced
+matrix below is `the_case_summary_today`, 3 seeds, 150 frames a pass).
 
-Quick reproduction (near vase, Color, 1 degree a frame, 60 frames, seed 1):
+Today (notice off), tracked / wrong / lost over 3 seeds, 1 degree a frame:
 
-| Light | Tracked | Wrong | Lost | Notice (rule on) | Held frames |
-| --- | --- | --- | --- | --- | --- |
-| Full-field HD | 15 | 13 | 40 | frame 31 | 30 |
-| Hybrid HD | 15 | 13 | 40 | frame 57 | 4 |
+| Scene | Light | Tracked | Wrong | Lost |
+| --- | --- | --- | --- | --- |
+| far-box | Full-field HD | 422 | 419 | 0 |
+| far-box | Hybrid HD | 422 | 419 | 0 |
+| near-vase | Full-field HD | 157 | 152 | 265 |
+| near-vase | Hybrid HD | 157 | 151 | 265 |
 
-Without the notice, 13 of 15 tracked frames are at a wrong pose (over 1 degree or 5 mm against
-the simulator truth). The pass says "tracking" while it follows the still desk and wall.
+The far case is the brief's case exactly: the pass says "tracking" for every one of the 422
+frames while its poses follow the still desk and wall (419 of them over 1 degree or 5 mm off the
+truth). The near case tracks wrongly until the tracker loses on its own. 4 degrees a frame looks
+the same; 0.5 degrees is slower to accumulate and some seeds track fewer frames.
+
+With the notice on (Full-field HD; Hybrid HD is excluded, section 3): far-box tracked-wrong
+419 -> 57, noticed 3/3 seeds, every frame after the alarm lost and nothing fused; near-vase
+152 -> 22, noticed 2/3 seeds with Color and 3/3 with Feature (one Color seed's tracker loses
+before three intervals accumulate — a stated limit, section 6).
 
 ## 2. The detector
 
@@ -104,14 +114,43 @@ fields.
 
 ## 5. False alarms and cost
 
-(to be measured)
+False alarms, measured on the simulator (`honest_scenes_stay_quiet`, ignored): nine honest
+scenes — turning at 1 and 4 degrees a frame, stop-and-go, uneven speed, still at the start, a
+plain part without texture, background clutter, the scanner swayed by hand, markers on the
+table — each with the notice off and on, Color and Feature, two noise seeds, Full-field HD (plus
+one Hybrid HD row pinning that the gate refuses it). **25 rows, zero alarms, and every count
+identical with the notice off and on** — no tracked frame lost that was right before. The unit
+tests cover a passer-by, a flicker, a plain part, a waving hand and a pose-verified handheld
+scanner.
+
+Cost (`cost_per_frame`, ignored, serial, best of 3, 4 cores, release): the detector averages
+**0.25-0.45 ms per frame** on an honest pass and **0.98 ms per frame** in the busiest case (the
+alarm scene, shortest sampling gap, held stretch) — under the 1 ms budget in both. At pipeline
+level the difference between the notice off and on on an honest pass is unmeasurable noise
+(-0.6 to -1.4 ms/f against a ~31 ms/f pass). The held stretch originally sampled at the shortest
+gap and cost 1.26 ms/f; sampling it at 450 ms brought it under budget.
 
 ## 6. Limits
 
-- Hybrid HD stays held once the alarm fires (no release): its depth comes from host stereo,
-  which the held early return does not run. The user stops the pass and moves the scanner.
-- The IR path (a pass without colour) is implemented but not tested on the simulator: the
+- **Hybrid HD is not covered.** Its host stereo works inside the same depth window, so a part
+  outside the window and a textureless part inside it leave identical signatures (measured
+  interval by interval: moved, blind majority, unexplained, coherent, while tracking). Any rule
+  that alarms on the first false-alarms on the second, so the gate refuses Hybrid HD. A Hybrid
+  HD turntable pass with the part out of range still follows the still background unnoticed.
+- One near-vase Color seed (of 3) is not noticed: its tracker loses before three suspicious
+  intervals accumulate, and the notice judges only while the pass claims to track.
+- The notice judges only while the pass claims to track (Tracking/Slow). A pass that already
+  says Lost gets no notice and no distance hint.
+- A handheld pass whose scanner motion is verified by measured depths reads as honest even if a
+  part also turns outside the range — the pose proof cannot see blind matches. Turntable passes
+  (scanner still) are the case this notice covers.
+- The IR path (a pass without colour) is implemented but not exercised on the simulator: the
   simulator's IR shows no print on the part.
+- The live view during the hold still shows the points fused before the alarm (the layer is
+  append-only); the finished pass takes the rebuilt model without them, and the toast says how
+  many frames were taken out and where to restore them.
 - A smooth part with depth that Feature cannot follow is out of scope (a different problem).
-- The unit tests cover false-alarm scenarios; the alarm itself is covered by the simulator
-  integration test (`the_case_is_noticed`).
+- Found on the way, not fixed (out of scope): two concurrent Hybrid HD passes in one process
+  panic on the host stereo matcher's thread-local (`RefCell already borrowed`,
+  `scancraft-hybrid/src/lib.rs`); the tests serialize Hybrid passes with a lock.
+

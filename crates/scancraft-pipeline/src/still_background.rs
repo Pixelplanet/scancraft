@@ -306,7 +306,9 @@ impl StillBackground {
     pub fn observe_sample(&mut self, sample: Sample) -> Verdict {
         self.last_sample_ms = sample.at_ms;
         if self.held {
-            self.gap_ms = GAP_SHORT_MS;
+            // The release check does not need the shortest gap; the held stretch otherwise
+            // dominates the notice's per-frame cost.
+            self.gap_ms = GAP_RUN_MS;
             return self.observe_held(sample);
         }
         let Some(reference) = self.reference.take() else {
@@ -782,6 +784,118 @@ mod tests {
             !verdicts.iter().any(|v| matches!(v, Verdict::Alarm { .. })),
             "a waving hand must not alarm, got {verdicts:?}"
         );
+    }
+
+    /// A handheld scanner turns (its pose verified by the in-range matches at their measured
+    /// depths) while a blind group moves steadily beside it. The verified motion reads the
+    /// interval as honest; without the pose proof the blind majority would alarm. (The simulator's
+    /// wall stands inside the depth window, so no scene exercises this; a real room's far wall
+    /// does.)
+    #[test]
+    fn verified_scanner_motion_overrides_blind_motion() {
+        let pic = Picture::Ir { intrinsics: intrinsics(), size: (640, 512) };
+        // Group A: in range (400 mm), moving exactly as the scanner's turn predicts.
+        let group_a: Vec<(u64, Vec2)> = (0..15)
+            .map(|i| (300 + i as u64, Vec2::new(200.0 + (i % 4) as f32 * 20.0, 150.0 + (i / 4) as f32 * 20.0)))
+            .collect();
+        // Group B: blind (100 mm), two clusters moving apart, zero net flow (not a passer-by).
+        let left: Vec<(u64, Vec2)> = (0..12)
+            .map(|i| (100 + i as u64, Vec2::new(408.0 + (i % 4) as f32 * 8.0, 292.0 + (i / 4) as f32 * 8.0)))
+            .collect();
+        let right: Vec<(u64, Vec2)> = (0..12)
+            .map(|i| (200 + i as u64, Vec2::new(468.0 + (i % 4) as f32 * 8.0, 292.0 + (i / 4) as f32 * 8.0)))
+            .collect();
+        // A depth map with group A's area in range and the rest blind.
+        let mut depth = depth_map(640, 512, 100.0);
+        for y in 120..240 {
+            for x in 150..500 {
+                depth.data[(y * 640 + x) as usize] = (400.0f32 / 0.1).round() as u16;
+            }
+        }
+        let mut sb = StillBackground::new(200.0, 600.0);
+        let mut pixels_a: Vec<Vec2> = group_a.iter().map(|&(_, px)| px).collect();
+        let mut prev_pose = identity();
+        let mut verdicts = Vec::new();
+        for k in 0..8u64 {
+            let angle = (k as f32 * 2.0).to_radians();
+            let pose = Transform::from_rotation_translation(glam::Quat::from_rotation_z(angle), Vec3::ZERO);
+            if k > 0 {
+                let relative = compose(&prev_pose.inverse(), &pose).inverse();
+                pixels_a = pixels_a
+                    .iter()
+                    .map(|&px| pic.project(relative.transform_point3(pic.unproject(px, 400.0))).unwrap_or(px))
+                    .collect();
+            }
+            let flow = 6.0 * k as f32;
+            let features: Vec<(u64, Vec2)> = group_a
+                .iter()
+                .map(|&(id, _)| id)
+                .zip(pixels_a.iter().cloned())
+                .chain(left.iter().map(|&(id, px)| (id, px - Vec2::new(flow, 0.0))))
+                .chain(right.iter().map(|&(id, px)| (id, px + Vec2::new(flow, 0.0))))
+                .collect();
+            let (f, p): (Vec<Feature>, Vec<Vec2>) = features.iter().map(|&(id, px)| feature(id, px)).unzip();
+            verdicts.push(sb.observe_sample(Sample {
+                features: f,
+                pixels: p,
+                pose,
+                at_ms: k * 200,
+                picture: pic.clone(),
+                depth: Some(Box::leak(Box::new(depth.clone()))),
+            }));
+            prev_pose = pose;
+        }
+        assert!(
+            !verdicts.iter().any(|v| matches!(v, Verdict::Alarm { .. })),
+            "a verified scanner motion must stay quiet, got {verdicts:?}"
+        );
+    }
+
+    /// The alarm holds the pass, and two samples whose moved matches have depth in range again
+    /// release it (the part came back into the window).
+    #[test]
+    fn held_releases_when_the_moving_surface_has_depth_again() {
+        // Two clusters moving apart, zero net flow (not a passer-by), all blind: the alarm fires.
+        let left: Vec<(u64, Vec2)> = (0..12)
+            .map(|i| (100 + i as u64, Vec2::new(408.0 + (i % 4) as f32 * 8.0, 292.0 + (i / 4) as f32 * 8.0)))
+            .collect();
+        let right: Vec<(u64, Vec2)> = (0..12)
+            .map(|i| (200 + i as u64, Vec2::new(468.0 + (i % 4) as f32 * 8.0, 292.0 + (i / 4) as f32 * 8.0)))
+            .collect();
+        let mut sb = StillBackground::new(200.0, 600.0);
+        let mut verdicts = Vec::new();
+        for k in 0..6u64 {
+            let flow = 6.0 * k as f32;
+            let features: Vec<(u64, Vec2)> = left
+                .iter()
+                .map(|&(id, px)| (id, px - Vec2::new(flow, 0.0)))
+                .chain(right.iter().map(|&(id, px)| (id, px + Vec2::new(flow, 0.0))))
+                .collect();
+            verdicts.push(sb.observe_sample(sample(k * 200, &features, identity(), 100.0)));
+        }
+        assert!(
+            verdicts.iter().any(|v| matches!(v, Verdict::Alarm { .. })),
+            "the blind steady motion must alarm, got {verdicts:?}"
+        );
+        assert!(sb.held());
+        // The same motion, now with depth in range everywhere: held, held, release.
+        let mut released = None;
+        for k in 6..10u64 {
+            let flow = 6.0 * k as f32;
+            let features: Vec<(u64, Vec2)> = left
+                .iter()
+                .map(|&(id, px)| (id, px - Vec2::new(flow, 0.0)))
+                .chain(right.iter().map(|&(id, px)| (id, px + Vec2::new(flow, 0.0))))
+                .collect();
+            let v = sb.observe_sample(sample(k * 200, &features, identity(), 400.0));
+            if matches!(v, Verdict::Release) {
+                released = Some(k);
+                break;
+            }
+            assert!(matches!(v, Verdict::Held { .. }), "expected held, got {v:?}");
+        }
+        assert!(released.is_some(), "the pass must release once the moving surface has depth again");
+        assert!(!sb.held());
     }
 
     /// A handheld scanner turns over a still scene inside the depth range: every feature has a
