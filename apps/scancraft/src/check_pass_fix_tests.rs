@@ -1316,8 +1316,9 @@ fn card_texts(app: &mut ScanCraftApp) -> Vec<String> {
 /// The card's sentences use the app's own numbers (round 2, finding 3). The library's summary
 /// counts every pose change, however small, and the app's rows count a frame as moved from
 /// 0.05 mm on: on b5023ac0 the card showed both ("69 frames moved to a better place" above
-/// "Frames moved 24"). Now one sentence, built from the app's numbers. "Could not be checked"
-/// also counted the frames the evidence left where they were stored on proof.
+/// "Frames moved 24"). Now one sentence, built from the app's numbers, and it says "moved"
+/// rather than claiming a better place. "Could not be checked" also counted the frames the
+/// evidence left where they were stored on proof.
 #[test]
 fn round2_card_sentences_use_the_apps_own_numbers() {
     let dir = temp_dir("check-fix-card-numbers");
@@ -1359,13 +1360,19 @@ fn round2_card_sentences_use_the_apps_own_numbers() {
     for t in &texts {
         println!("painted: {t:?}");
     }
-    // One sentence says what moved, and it uses the app's gated count, not the library's.
-    let sentences: Vec<&String> = texts.iter().filter(|t| t.contains("moved to a better place")).collect();
+    // One sentence says what moved, and it uses the app's gated count, not the library's. It
+    // says "moved", not "moved to a better place": a stretch the check could not judge stays
+    // as it was, so the card must not claim every move is an improvement (review 2026-12-30).
+    let sentences: Vec<&String> = texts.iter().filter(|t| t.contains("frames moved")).collect();
     assert_eq!(sentences.len(), 1, "one sentence says what moved: {texts:?}");
     assert!(
-        sentences[0].contains(&format!("{gated} frames moved to a better place")),
+        sentences[0].contains(&format!("Changed. {gated} frames moved")),
         "the sentence uses the app's gated count ({gated}), not the library's ({library}): {:?}",
         sentences[0]
+    );
+    assert!(
+        !texts.iter().any(|t| t.contains("better place")),
+        "the card does not claim the moves are improvements: {texts:?}"
     );
     // "Could not be checked" counts only the frames the evidence says nothing about, not the
     // ones it left where they were stored on proof.

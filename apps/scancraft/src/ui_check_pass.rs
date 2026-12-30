@@ -270,7 +270,9 @@ fn comparison(app: &mut ScanCraftApp, ui: &mut egui::Ui) -> Option<Press> {
     // surface, while the library's summary counts every pose change, however small — the card
     // must not show two different counts of the same thing.
     let mut sentence = if moved > 0 {
-        format!("Changed. {} frames moved to a better place", thousands(moved))
+        // "Moved", not "moved to a better place": the check moves what its evidence condemns,
+        // and a stretch it could not judge (a slip between two frames, say) stays as it was.
+        format!("Changed. {} frames moved", thousands(moved))
     } else {
         "Changed. No kept frame moved 0.05 mm or more".to_string()
     };
@@ -286,8 +288,12 @@ fn comparison(app: &mut ScanCraftApp, ui: &mut egui::Ui) -> Option<Press> {
     sentence.push('.');
     kit::note(ui, &sentence);
     if let Some(check) = outcome.returns {
-        if matches!(report.decision, Decision::Unchanged(_)) {
+        if let Decision::Unchanged(why) = &report.decision {
+            // Shape gave no correction of its own: say why, not only that it gave none. The
+            // colour step does not judge what shape could not judge either, so the reason
+            // stays true after a colour correction.
             kit::note(ui, "Shape alone gave no correction.");
+            kit::note(ui, why);
         }
         kit::note(ui, &check.words());
     }

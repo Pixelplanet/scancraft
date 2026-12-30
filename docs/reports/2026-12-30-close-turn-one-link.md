@@ -134,3 +134,86 @@ Three simulator tests failed on the previous app and passed with the change. One
 The full Windows release app suite with 12 test threads and discovery excluded passed 1,312 unit tests and one integration test, with 42 ignored and two filtered out. No scanner, visible window or installer was used. The recorded-pass tables measure closure on live poses. The combined shape-then-colour app workflow was exercised on the simulator. The separate pipeline HH_PRINT failure documented above remains open.
 
 **Recommendation** — Should we test the combined check as a manual preview on new printed objects before considering a release?
+
+## Review fixes
+
+Two reviews ran on the joined branch: one of the drift correction in `scancraft-refine`
+(`closure/`), one of Check Pass in the app. Every finding was checked in the code. What held
+was fixed with the smallest change, each fix with a test that was run against the old code.
+Nothing was made to accept more than before.
+
+### Drift correction (scancraft-refine, commit afd335d4)
+
+- The synthetic bridge `live_step_links` inserts between two capture sessions is soft now
+  (same-session steps stay firm). It was marked firm, so a continued session that started more
+  than about 5.5 mm off made `solve_consensus` drop the very return that tied the sessions
+  together. `cross_session_bridges_are_soft_and_same_session_steps_are_firm` fails on the old
+  code (it asserts the bridge is not firm); `cross_session_bridge_keeps_the_return_that_ties_the_sessions`
+  pins the safety property and passes on the old code too — a safety pin, said so in its comment.
+- `solve_consensus` no longer jumps from an accurate first fit into a worse basin: a retry is
+  accepted only when no firm step that held in the first fit loses its weight in the retry, and
+  a run of views connected by intact firm steps with two or more disputed views is disputed as
+  a whole, so agreeing wrong returns on consecutive views are challenged together.
+  `agreeing_wrong_returns_on_consecutive_views_are_challenged_as_a_stretch` pins the stretch
+  rule; the proof refuses that construction on the old code as well (safety pin, said so in its
+  comment). The basin-jump invariant itself has no discriminating test: the review's exact
+  reproductions could not be rebuilt in this sandbox.
+- Rejected outlier loops no longer count as a multi-turn cross-check:
+  `has_multi_turn_cross_check` now sees only loops the solve kept (weight above 0.3), so dead
+  loops cannot switch off the `single_overlap_drift` bound.
+  `rejected_outlier_loops_do_not_count_as_a_multi_turn_cross_check` fails on the old code (the
+  outliers let the biased pass through there).
+- A fold solve that fails without a cancel now fails the proof (`NotProven("solve_failed")`)
+  instead of silently dropping that fold's hidden loops. No discriminating test (the path is
+  rare).
+- Left for the owner: the review's cost-weight cases (a bad return elsewhere subsidising the
+  drop of a good one; a single-view glitch) — changing the weights would make the correction
+  accept more; the hold-out proof reading full-solve loop weights and skipping fold-exclusive
+  views — strengthening the proof changes acceptance broadly and needs measurement on real
+  passes; two agreeing wrong returns where the retry is refused outright.
+
+### Check Pass in the app
+
+- On a pass Track Again made, the rows the check matches pictures against now come from the
+  run's own map (`row_frames`: every stored frame by session and device time — the device clock
+  is shared by live and replay) with a sentinel frame number no picture has, so everything
+  matches by device time instead of by frame number. Such a pass keeps the live log, but its
+  frames and pictures are the new run's, numbered by that run; on a real scanner the two counts
+  differ by tens of frames, so a picture could be paired with a frame tens of frames away, and
+  a stored frame the live scan skipped had no row at all (fallback: session 0, own id, time 0,
+  so the colour correction gave it about the first view's correction — nothing — while its
+  neighbours moved).
+- `colour_step_on_a_tracked_again_pass_reaches_frames_the_log_does_not_name` injects a smooth
+  6° drift (frames and pictures together, as real tracking drift moves both) and deletes the
+  log rows of ten drifted frames: it fails on the old code (the deleted frames keep their drift
+  while their neighbours are corrected) and passes now.
+- `colour_step_on_a_tracked_again_pass_matches_pictures_by_time` raises the pictures' frame
+  numbers by 17 with the same injected drift. Honest limit, also stated in the test: it passes
+  on the old code too — the simulator's smooth cylinder is rotationally symmetric, so a picture
+  paired with the wrong frame still sees a consistent surface, and the old code's 150 ms time
+  fallback rescues the rest. It pins the time-pairing path against regressions; demonstrating
+  the wrong-number harm itself needs a real, asymmetric recording.
+- Caveats of the rows change: a colour picture that lags its depth frame by more than 150 ms
+  finds no partner on a tracked-again pass and is skipped (the safe direction), and projects
+  saved before `row_frames` was kept keep the old behaviour.
+- The card says "Changed. N frames moved" (was "moved to a better place" — a stretch the check
+  could not judge stays as it was). The updated
+  `round2_card_sentences_use_the_apps_own_numbers` fails on the old code.
+- When the colour step corrected and shape had refused, the card said only "Shape alone gave no
+  correction" and never named the reason. It now paints the refusal reason next to that line.
+  `card_shows_the_shape_refusal_reason_when_colour_corrected` fails on the old code.
+- Left for the owner: (a) "could not be checked" and "left where they were stored" are still
+  forced to zero when the colour step corrected — no simulator scenario produces shape's
+  NotChecked groups together with a colour correction (whenever shape changes frames the colour
+  proof refuses; whenever shape refuses early the report holds no groups), so the fix could not
+  be given a test that fails without it and was left out; a real pass like the reviewer's is
+  needed. (b) The shape report's `left_why` note stays hidden when colour corrected (same
+  reason, and ambiguous: colour may have moved those frames). (c) Hand-turned / object-only
+  passes are still not excluded from Check Pass (the review did not show harm). (d) The card
+  still does not hint at a live slip between two frames that stays. (e) The Linux failure of
+  `mock::existing_picture_tests::existing_scene_pixels_survive_extra_print_options` is
+  pre-existing (pinned pixel hashes differ from this machine's maths; not caused by the join)
+  and needs a Windows run.
+
+The known `handheld_printed_table_corrects_is_deterministic_preserves_surface_and_cancels_fast`
+failure (HH_PRINT factor of two) was left untouched, as briefed.
