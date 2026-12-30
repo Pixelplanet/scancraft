@@ -1318,13 +1318,14 @@ fn refine_pass_inner(
         cancel,
         reporter,
     };
-    let (report, loosened) = run(&pass, trace, false, 0.05, 0.90)?;
+    let mut initial = None;
+    let (report, loosened) = run(&pass, trace, false, 0.05, 0.90, &mut initial)?;
     // The limits that follow a frame's own neighbours downwards admit links that the pass's usual
     // ones refuse. Where the solution then predicts no hidden link better, try without them: a
     // second try must show a clear margin so noise near the threshold cannot flip a refusal.
     if loosened && !report.moved && report.holdout.is_some() {
         trace.say("no proven gain: again without the loosened limits".into());
-        let (again, _) = run(&pass, trace, true, 0.95, 0.04)?;
+        let (again, _) = run(&pass, trace, true, 0.95, 0.04, &mut initial)?;
         if strict_retry_proven(&again, s) {
             pass.reporter.emit_global("Done", 1.0);
             return Ok(again);
@@ -1362,6 +1363,13 @@ fn strict_retry_proven(report: &Report, s: &Settings) -> bool {
 /// Rounds of looking for links at most.
 const ROUNDS: usize = 5;
 
+// Only the first round starts from the same stored poses on both attempts.
+// Strictness affects the acceptance of the fits, never their calculation.
+struct InitialFits {
+    pairs: Vec<(usize, usize)>,
+    found: Vec<Option<Pair>>,
+}
+
 /// `strict`: every frame is judged by the pass's usual quality, not its neighbours'. Also says
 /// whether a link was admitted that the usual limits refuse.
 fn run(
@@ -1370,6 +1378,7 @@ fn run(
     strict: bool,
     base: f64,
     span: f64,
+    initial: &mut Option<InitialFits>,
 ) -> Result<(Report, bool), Cancelled> {
     pass.reporter.set_scale(base, span);
     let s = pass.s;
@@ -1415,7 +1424,15 @@ fn run(
         });
         pass.cancelled()?;
         trace.say(format!("round {round}: {} pairs chosen", pairs.len()));
-        let found = pass.register(&poses, &pairs, lo + band * 0.15, band * 0.55)?;
+        let cached = if strict && round == 0 {
+            initial.take().filter(|fits| fits.pairs == pairs)
+        } else {
+            None
+        };
+        let found = match cached {
+            Some(fits) => fits.found,
+            None => pass.register(&poses, &pairs, lo + band * 0.15, band * 0.55)?,
+        };
         trace.say(format!("round {round}: registered"));
         let u = *usual.get_or_insert_with(|| {
             let u = Usual::of(&pairs, &found);
@@ -1584,6 +1601,9 @@ fn run(
             agreeing.len(),
             parts.iter().map(|p| (p[0], p.len())).collect::<Vec<_>>()
         ));
+        if !strict && round == 0 {
+            *initial = Some(InitialFits { pairs, found });
+        }
         pass.reporter.emit("Solving places", lo + band);
         let largest = parts.iter().map(Vec::len).max().unwrap_or(0);
         if round > 0 && (largest == n || largest <= joined) {
