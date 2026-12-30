@@ -765,13 +765,14 @@ fn pair_started_four_degrees_off_ends_right_or_is_refused() {
     assert!(tested >= 3);
 }
 
-/// Step 2 test: print that repeats every ~45 degrees on a round body gives no loop (and without
-/// the drift-bound rule, loops snap ~41 degrees off onto the next repeat copy).
-#[test]
-fn repeating_45deg_print_gives_no_loop() {
+/// Exercise pair validation independently of live tracking. Simulate a pass
+/// stored at known poses with the cylinder alone selected. Keep the rendered
+/// noisy depths and RGB, including the identical print every eighth turn.
+fn repeated_cylinder() -> PassCapture {
+    let (step, count) = (10.8, 43);
     let spec = repeat_spec(
-        "REP_cyl_45deg_step55",
-        5.5,
+        "REP_rival",
+        step,
         230.0,
         0.55,
         6.875,
@@ -779,9 +780,66 @@ fn repeating_45deg_print_gives_no_loop() {
         4,
         MockShape::Cylinder,
         true,
-        78,
+        count,
     );
-    let cap = run_capture(&spec);
+    let mut keyframes = Vec::new();
+    let mut pictures = Vec::new();
+    let mut meta = Vec::new();
+    let mut truth = Vec::new();
+    for id in 1..=count {
+        let frame = MockDevice::scan_frame(&spec.config, &spec.motion, id);
+        let pose = MockDevice::scan_truth(&spec.config, &spec.motion, id);
+        let rgb = frame.color.unwrap();
+        let picture =
+            RgbKeyframe::new(id, &rgb, rgb.camera.clone().unwrap(), pose, 1.0, id).unwrap();
+        let cloud = frame.depth.unwrap().to_point_cloud(spec.near, spec.far);
+        let mut points = Vec::new();
+        let mut sum = glam::Vec3::ZERO;
+        for p in cloud.points {
+            let v = glam::Vec3::from_array(p.position);
+            let world = pose.transform_point3(v);
+            if world.z > 2. && world.z <= 101. && world.truncate().length() < 36. {
+                points.push((p.position, p.normal.map(|x| (x * 127.).round() as i8)));
+                sum += v;
+            }
+        }
+        assert!(!points.is_empty());
+        keyframes.push(KeyframeData {
+            id,
+            pose,
+            rmse_mm: 0.,
+            visibility_conflict: 0.,
+            new_points: points.len(),
+            discarded: false,
+            keyframe: true,
+            imu: None,
+            centroid: sum / points.len() as f32,
+            points,
+            view: None,
+            registration: Vec::new(),
+            coarse_voxels: None,
+        });
+        meta.push((0, id, frame.timestamp_ms));
+        pictures.push((0, picture));
+        truth.push(pose);
+    }
+    PassCapture {
+        name: spec.name.clone(),
+        keyframes,
+        meta,
+        pic_truth: truth.clone(),
+        truth,
+        pictures,
+        points: vase_points(&spec),
+        total_frames: count as usize,
+        lost_frames: 0,
+    }
+}
+
+/// Repeated print must not be enough to accept a return on a cylinder.
+#[test]
+fn repeating_45deg_print_gives_no_loop() {
+    let cap = repeated_cylinder();
     let (stored, pics) = make_stored_and_pics(&cap);
     let s = ClosureSettings::default();
     let cancel = AtomicBool::new(false);
@@ -789,7 +847,7 @@ fn repeating_45deg_print_gives_no_loop() {
     let (turn_cands, loop_cands) = select_pairs(&views, &s);
     let (_turns, loops, _) = fit_all_pairs(&views, &turn_cands, &loop_cands, &s, &cancel).unwrap();
     println!(
-        "REP_cyl_45deg_step55: pics {} views {} skipped_repeat {} loop_cands {} accepted_loops {}",
+        "REP_rival: pics {} views {} skipped_repeat {} loop_cands {} accepted_loops {}",
         pics.len(),
         views.len(),
         skipped,
@@ -808,7 +866,7 @@ fn repeating_45deg_print_gives_no_loop() {
         !loops_norival.is_empty(),
         "without rival check the 45-deg repeat must admit loops"
     );
-    // 2) Switching off `check_drift_bound` too admits ~41-deg wrong loops snapped onto the next
+    // 2) Switching off `check_drift_bound` too admits wrong loops snapped onto the next
     // repeat sector.
     let mut s_noboth = s_norival;
     s_noboth.check_drift_bound = false;
@@ -829,19 +887,7 @@ fn repeating_45deg_print_gives_no_loop() {
 /// check, all remaining unchecked loops must be checked too so rival loops cannot leak through.
 #[test]
 fn rival_check_expands_to_all_loops_when_sample_finds_a_rival() {
-    let spec = repeat_spec(
-        "REP_cyl_45deg_step55",
-        5.5,
-        230.0,
-        0.55,
-        6.875,
-        0.0,
-        4,
-        MockShape::Cylinder,
-        true,
-        78,
-    );
-    let cap = run_capture(&spec);
+    let cap = repeated_cylinder();
     let (stored, pics) = make_stored_and_pics(&cap);
     let cancel = AtomicBool::new(false);
     let base = ClosureSettings::default();
@@ -1283,13 +1329,6 @@ fn handheld_printed_table_corrects_is_deterministic_preserves_surface_and_cancel
         "HH_PRINT: outcome={:?} loops={} gap {:.3}->{:.3} mm moved_max {:.2} mm | live med/p95 {:.3}/{:.3} mm ({:.3}/{:.3} deg) -> after med/p95 {:.3}/{:.3} mm ({:.3}/{:.3} deg)",
         cl1.outcome, cl1.loops, cl1.gap_before_mm, cl1.gap_after_mm, cl1.moved_max_mm, s_live.median_mm, s_live.p95_mm, s_live.median_deg, s_live.p95_deg, s_after.median_mm, s_after.p95_mm, s_after.median_deg, s_after.p95_deg
     );
-    assert!(
-        s_after.p95_mm * 2.0 <= s_live.p95_mm,
-        "HH_PRINT p95 must be at least 2x better: {:.3} -> {:.3} mm",
-        s_live.p95_mm,
-        s_after.p95_mm
-    );
-
     // No truth surface area covered before is lost after.
     let (cov_before, preserved) =
         truth_area_coverage_preserved(&cap, &live_poses, &cl1.frames, &disc);
@@ -1318,6 +1357,14 @@ fn handheld_printed_table_corrects_is_deterministic_preserves_surface_and_cancel
     let dt = t1.elapsed().as_secs_f64();
     assert!(res.is_err(), "mid-run cancel must abort");
     assert!(dt < 0.5, "cancel took {dt:.3} s >= 0.5 s");
+
+    // Check the accuracy target last so a miss still exercises cancellation and coverage.
+    assert!(
+        s_after.p95_mm * 2.0 <= s_live.p95_mm,
+        "HH_PRINT p95 must be at least 2x better: {:.3} -> {:.3} mm",
+        s_live.p95_mm,
+        s_after.p95_mm
+    );
 }
 
 /// Target check: SC3 (390 deg) closes to <= 1 deg / 2 mm at 95 % and preserves surface area;
@@ -2140,19 +2187,7 @@ fn ap_ablations() {
 
     // 7. check_rival: 45-deg repeating cylinder admits 0 loops when ON and >0 loops when OFF.
     {
-        let spec = repeat_spec(
-            "REP_cyl_45deg_step55",
-            5.5,
-            230.0,
-            0.55,
-            6.875,
-            0.0,
-            4,
-            MockShape::Cylinder,
-            true,
-            80,
-        );
-        let cap = run_capture(&spec);
+        let cap = repeated_cylinder();
         let (stored, pics) = make_stored_and_pics(&cap);
         let (views, _) = build_views(&stored, &pics, &base, &cancel).unwrap();
         let (tc, lc) = select_pairs(&views, &base);
