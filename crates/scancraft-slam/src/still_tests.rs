@@ -282,6 +282,14 @@ fn poses_that_drift() {
 }
 
 #[test]
+fn poses_that_are_wrong() {
+    // More drift than a good pass has: it may leave more in, but takes nothing of the part.
+    all_parts("strong drift", 0.0, |pass, _| pass.wrong = Box::new(|i| (Vec3::new(10.0, -8.0, 0.0) * (i as f32 / 180.0), 5.0 * i as f32 / 180.0)));
+    // Two frames far off.
+    all_parts("two frames off", 0.6, |pass, _| pass.wrong = Box::new(|i| if i == 50 || i == 110 { (Vec3::new(25.0, 10.0, 0.0), 12.0) } else { (Vec3::ZERO, 0.0) }));
+}
+
+#[test]
 fn uneven_speed_and_stops() {
     all_parts("stop and go", 0.8, |pass, _| {
         let mut at = 0.0;

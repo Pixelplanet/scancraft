@@ -67,6 +67,8 @@ const TOGETHER_MM: f32 = 12.0;
 /// normals so far off the direction to the axis (sine).
 const OUTSIDE_MM: f32 = 10.0;
 const FACES_AXIS: f32 = 0.35;
+/// Not with poses that have the axis so far from their mean (root mean square), mm.
+const MOST_SPREAD_MM: f32 = 3.0;
 /// How uneven a round thing may look: the scanner's cameras and projector stand beside each other, degrees.
 const EVEN_DEG: f32 = 15.0;
 /// In a whole turn what turns with the part comes by at so many of the 36 angles in front of the axis.
@@ -253,9 +255,11 @@ impl StillThings {
     /// Takes the next stored frame. Returns the number of the stand it was made from, and from which
     /// radius on ([`beyond`](Self::beyond)) the answer of [`keeps`](Self::keeps) may have changed.
     pub fn observe(&mut self, pose: &Transform, points: [&[(Vec3, Vec3)]; 2], view: Option<&FreeSpaceView>) -> (u8, Option<f32>) {
-        // The newest stand first; one frame placed wrong must not end it for good.
+        // The newest stand it fits; else one whose axis is not known yet. (So a frame placed wrong starts one
+        // of its own, and the next goes back to where it belongs.)
         let n = self.stands.len();
-        let known = (n.saturating_sub(3)..n).rev().find(|&i| self.stands[i].axis.is_none() || self.stands[i].fits(pose));
+        let newest = |which: &dyn Fn(&Stand) -> bool| (n.saturating_sub(3)..n).rev().find(|&i| which(&self.stands[i]));
+        let known = newest(&|s| s.axis.is_some() && s.fits(pose)).or_else(|| newest(&|s| s.axis.is_none()));
         let i = known.unwrap_or(n);
         // Number 0 is for points that are always shown: also those of a scanner that never stands still.
         let Ok(tag) = u8::try_from(i + 1) else { return (0, None) };
@@ -483,6 +487,13 @@ impl Stand {
 
     /// Works out the limit; says from which radius on it is another one.
     fn set_limit(&mut self, axis: Axis) -> Option<f32> {
+        // The poses are not perfect: neither is the axis they give, nor do they all have it in one place.
+        let axes: Vec<Axis> = self.witnesses.iter().map(|w| axis.moved(&w.pose)).collect();
+        if axes.is_empty() {
+            return None;
+        }
+        let mean = Axis::mean(axes.iter().copied());
+        let spread = (axes.iter().map(|a| mean.place(a.at).0.powi(2)).sum::<f32>() / axes.len() as f32).sqrt();
         let mut still: HashMap<IVec3, usize> = HashMap::new();
         for s in self.steady.values().filter(|s| s.is_still()) {
             *still.entry(block(s.at)).or_default() += 1;
@@ -508,19 +519,13 @@ impl Stand {
             let furthest = (0..RADII).rev().find(|&r| self.came[r * HEIGHTS + h] != 0 && (!self.whole_turn() || at(r).count_ones() >= PASSES));
             furthest.map_or(0.0, |r| (r + 1) as f32 * CELL_MM).max(turning[h])
         }).collect();
-        for at in self.outside(&axis, reach.iter().copied().fold(0.0, f32::max)) {
+        let outside = if spread < MOST_SPREAD_MM { self.outside(&axis, reach.iter().copied().fold(0.0, f32::max)) } else { Vec::new() };
+        for at in outside {
             let (r, h) = axis.place(at);
             if let Some(h) = height_cell(h) {
                 nearest[h] = nearest[h].min(r);
             }
         }
-        // The poses are not perfect: neither is the axis they give, nor do they all have it in one place.
-        let axes: Vec<Axis> = self.witnesses.iter().map(|w| axis.moved(&w.pose)).collect();
-        if axes.is_empty() {
-            return None;
-        }
-        let mean = Axis::mean(axes.iter().copied());
-        let spread = (axes.iter().map(|a| mean.place(a.at).0.powi(2)).sum::<f32>() / axes.len() as f32).sqrt();
         let turned = (self.turned.1 - self.turned.0).min(180.0).to_radians();
         let doubt = spread + 0.5 / (0.5 * turned).sin();
         let radius_mm: Vec<f32> = (0..HEIGHTS)
