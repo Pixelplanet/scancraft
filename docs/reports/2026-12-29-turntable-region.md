@@ -12,7 +12,7 @@ Checklist (a line is ticked only when it is done, tested, committed and pushed):
 - [ ] 2. Table taken for the turntable (4.16 point 1): reproduced with numbers, fixed, measured before/after. Status: the brief's five marker cases no longer reproduce on this base (section 1.2); the fault lives on in Feature/Color. Fixed for Feature (benchmark seed 5: lost 131 -> 0 frames, coverage 62 -> 100 %, background 10 -> 0 %); Color measured with the rule forced on and deliberately left on the old rule — open (sections 2.1, 6).
 - [ ] Owner's rules: a crop never costs part surface; no frame lost to the fix; a pass without a turntable is unchanged; old recordings replay with the rule they were made with. Status: met except the first — the contact-band cost (section 3) drops 1.2-1.6 % of part coverage cells in four std Feature seed-1 rows; root-caused in section 6: the band within the 3 mm plane margin above the adopted plane is excluded by the existing `above_base`/`contains` anti-slide rule, not by the retry, and keeping it would readmit the disc top into the model — an owner trade-off, left open; measured: buying the band back with a smaller plane margin costs 31 of 40 frames at 4 deg/frame Full-field HD (section 6). No row in the 142-row matrix or the benchmark loses frames, a pass without a turntable never builds the filter, and the capture-record switch replays old recordings with their own rule (section 5).
 - [x] 4. Before/after table: region centre, radius, plane height, part/platter/background shares, over the scene matrix — Appendix A, one table, 142 rows: all listed scenes x Marker/Feature/Color, the 4.28 frames at all eight switch times; five seeds, both lights and 0.5/1/4 deg on std; seeds 1+5 at 4 deg (FF HD, Hybrid HD also on rim/wide115) on the other scenes (coverage statement in section 3).
-- [ ] 5. Tracking benchmark (`tests/track_bench.rs`, `examples/track_bench`): no case worse. Status: one mixed case, `feature-step` (section 4) — lost 89 -> 0 frames, coverage 83 -> 99.3 %, worst pose 14.3 -> 9.6 mm, but bad frames 13 -> 72 (base's lower count is survivorship: it lost the feature-poor stretch); the compare tool flags it. Everything else identical or better at seeds 1 and 5.
+- [ ] 5. Tracking benchmark (`tests/track_bench.rs`, `examples/track_bench`): no case worse. Status: one mixed case, `feature-step` (section 4) — lost 89 -> 0 frames, coverage 83 -> 99.3 %, worst pose 14.3 -> 9.6 mm, but bad frames 13 -> 72 (base's lower count is survivorship: it lost the feature-poor stretch); the compare tool flags it. Everything else identical or better at seeds 1, 2, 3 and 5 (seeds 2 and 3: all 39 cases exactly identical, no limit crossed — section 4).
 - [x] 6. Final checks: tests of the touched crates, all app tests, `cargo check --target x86_64-pc-windows-gnu -p scancraft --tests`; this report, the AGENTS.md session-log line and open-issues 4.16/4.28 updated; everything committed and pushed. Done on the final code: app suite 1314 passed / 0 failed / 42 ignored, `scancraft-pipeline --lib --tests` 247 passed / 0 failed / 25 ignored, `scancraft-driver --lib --tests` 81 passed / 0 failed, Windows cross-check exit 0 (all with `--skip discovery`, `CARGO_INCREMENTAL=0`, `--release`, one build at a time).
 
 ## 1. Reproduction (base code, `b6dcdba6`)
@@ -266,13 +266,16 @@ against the shipped rule, `tools/eval/track_compare.py`. Seed 5 (the noise seed 
   desk cropped out, the same interaction that keeps Color gated off (section 2.1). Left for the
   tracking track; listed in section 6.
 - Seed 1: no limit crossed, 33 of 39 identical, the rest improvements (base lost, the rule tracks).
-- Seed 2 (added in extra turn 3, 2026-12-30, full set both rules, clean tree at `0e121314`):
-  **all 39 cases have exactly the same quality numbers, no limit crossed** — at this noise seed
-  the windowed estimate already finds the disc everywhere, so the fallback never fires (the
-  region_probe matrix seed-2 rows are likewise identical base against fix, 6 rows). Base itself
-  has large pre-existing Color faults at seed 2 (`color-held` bad 17 / lost 131, `color-vase`
-  background 73.8 %, `color-step` bad 72; `feature-held-fast` lost 146, `feature-step` bad 61) —
-  those are base's own tracking faults, unchanged by the rule, not regressions.
+- Seeds 2 and 3 (added in extra turn 3, 2026-12-30, full set both rules, clean tree):
+  **all 39 cases have exactly the same quality numbers at both seeds, no limit crossed** — at
+  these noise seeds the windowed estimate already finds the disc in every benchmark scene, so
+  the fallback never fires (the region_probe matrix seed-2 rows are likewise identical base
+  against fix, 6 rows; the env opt-out is proven to reach the benchmark by the seed-5
+  differential above). The benchmark differences live at seeds 1 and 5. Base itself has large
+  pre-existing faults at seeds 2 and 3 (`color-held` bad 17 / lost 131 at seed 2, bad 144 at
+  seed 3; `color-vase` background 73.8 % at seed 2, bad 172 at seed 3; `color-step` bad 72 at
+  both; `feature-step` bad 61 / 76; `feature-held-fast` lost 146 at seed 2) — base's own
+  tracking faults, unchanged by the rule (Color stays gated off), not regressions.
 
 The always-on first version (section 2.1) was worse on this benchmark: `feature-table-slow` seed 5
 bad 22 -> 41, coverage 98.2 -> 96.7 %, worst pose 46 -> 89 mm. The shipped fallback keeps that
