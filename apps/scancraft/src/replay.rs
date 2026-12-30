@@ -2257,6 +2257,15 @@ mod tests {
     }
 
     #[test]
+    fn a_session_replays_with_the_still_background_notice_it_ran_with_and_an_old_one_off() {
+        let session = |settings: serde_json::Value| scancraft_io::capture::CaptureSegment { settings, ..Default::default() };
+        assert!(session_still_background(Some(&session(serde_json::json!({ "still_background": true })))));
+        assert!(!session_still_background(Some(&session(serde_json::json!({ "still_background": false })))));
+        assert!(!session_still_background(Some(&session(serde_json::json!({ "min_mm": 200.0 })))), "captured before the rule");
+        assert!(!session_still_background(None), "no session: off");
+    }
+
+    #[test]
     fn a_session_replays_with_the_line_piece_rules_it_ran_with_and_an_old_one_without() {
         use scancraft_driver::{LightSource, ObjectType, ScanConfig, TrackingMode};
         use scancraft_io::capture::CaptureSegment;

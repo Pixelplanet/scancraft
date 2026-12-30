@@ -23418,6 +23418,37 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn the_still_background_notice_marks_its_keyframes_discarded_and_says_so() {
+        let mut app = app();
+        let tx = start_view_capture(&mut app, 1);
+        {
+            let pass = app.passes.iter_mut().find(|p| p.id == 1).unwrap();
+            pass.keyframes = (1..=3u64)
+                .map(|id| KeyframeInfo {
+                    id,
+                    rmse_mm: 0.0,
+                    visibility_conflict: 0.0,
+                    new_points: 0,
+                    points: 0,
+                    discarded: false,
+                    keyframe: true,
+                    view: true,
+                })
+                .collect();
+        }
+        tx.try_send(ScanUpdate { still_background_discarded: vec![1, 2], ..Default::default() }).unwrap();
+        app.poll_updates(&egui::Context::default());
+        let pass = app.passes.iter().find(|p| p.id == 1).unwrap();
+        let discarded: Vec<u64> = pass.keyframes.iter().filter(|k| k.discarded).map(|k| k.id).collect();
+        assert_eq!(discarded, vec![1, 2], "the notice's keyframes are marked discarded, the rest kept");
+        let toast = app.current_toast().unwrap_or("");
+        assert!(
+            toast.contains("2 frames showed only the background") && toast.contains("Restore them in the Browser"),
+            "one toast says what was taken out and where to restore it: {toast:?}"
+        );
+    }
+
+    #[test]
     fn a_far_stray_or_a_misplaced_frame_does_not_reframe_the_view() {
         let mut app = app();
         let tx = start_view_capture(&mut app, 1);
