@@ -1321,12 +1321,14 @@ fn reconstruct_cuts_off_curled_rims() {
 /// A cloud read from a file without normals has `[0, 0, 1]` everywhere; its steep walls stay.
 #[test]
 fn placeholder_normals_do_not_cost_the_walls() {
+    use crate::solid::tests_noise::Gauss;
+    let mut rng = Gauss(3);
     let mut cloud = PointCloud::default();
     for i in 0..=20 {
         for j in 0..126 {
             let (z, a) = (0.5 * i as f32, 0.05 * j as f32);
-            let r = 10.0 - 0.1 * z;
-            cloud.points.push(oriented(Vec3::new(r * a.cos(), r * a.sin(), z), Vec3::Z));
+            let r = 10.0 - 0.14 * z + 0.05 * rng.next();
+            cloud.points.push(Point3D { normal: [0.0, 0.0, 1.0], ..oriented(Vec3::new(r * a.cos(), r * a.sin(), z), Vec3::Z) });
         }
     }
     let run = |peel_rims| reconstruct(&cloud, &SurfaceConfig { cell_mm: 0.7, peel_rims, ..Default::default() });
