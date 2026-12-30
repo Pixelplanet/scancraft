@@ -66,6 +66,10 @@ const ALONG_TURN: f32 = 0.2;
 const MIN_STEADY_SPAN_RAD: f32 = 0.44;
 /// Mean normals of two stretches of the same steady cell must agree within this, degrees.
 const SAME_NORMAL_DEG: f32 = 20.0;
+/// A cell whose mean normal turns by more than this between the first and second half of a 40-degree
+/// window is turning, not still, degrees. (Measured on still things in the tests: p99 < 1 degree; a
+/// turning flat face turns by ~16 to 24 degrees.)
+const MAX_NORMAL_TURN_DEG: f32 = 8.0;
 /// Steady cells spread over this many degrees (rms), about a quarter of what they cover, show whether they are of a flat
 /// thing: 1 is flat, 0 round.
 const FLAT_FROM_DEG: f32 = 4.0;
@@ -158,8 +162,9 @@ struct Steady {
     /// Mean of its points and of their normals, sensor frame.
     at: Vec3,
     normal: Vec3,
-    /// The turn it was found at, and whether it held one a whole window away from that too.
-    turn_deg: f32,
+    /// The window `(lo, hi)` in `turn_deg` it was found in, and whether it held the same surface in a
+    /// non-overlapping stretch (modulo 360 degrees).
+    window: (f32, f32),
     again: bool,
 }
 
@@ -168,6 +173,9 @@ struct Sum {
     at: Vec3,
     normal: Vec3,
     n: f32,
+    /// Mean normal sums in the lower and upper halves of the window's angular span.
+    first_normal: Vec3,
+    second_normal: Vec3,
 }
 
 /// A stretch of the pass in which the scanner stood in one place.
@@ -355,6 +363,8 @@ impl Stand {
         };
         // Which parts of the turn each cell held a point in, one bit each.
         let start = self.frames.iter().map(|f| f.turn_deg).fold(f32::MAX, f32::min);
+        let end = self.frames.iter().map(|f| f.turn_deg).fold(f32::MIN, f32::max);
+        let mid = 0.5 * (start + end);
         let part = |f: &Frame| 1u16 << (((f.turn_deg - start) / CELL_DEG) as u32).min(15);
         let mut held = vec![0u16; RADII * HEIGHTS * ANGLES];
         let cells: Vec<Vec<u32>> = self.frames.iter().map(|f| f.points.iter().map(|&(p, _)| cell(p).map_or(u32::MAX, |(r, h, a)| ((r * HEIGHTS + h) * ANGLES + a) as u32)).collect()).collect();
@@ -371,6 +381,7 @@ impl Stand {
         let full_window = self.turned.1 - self.turned.0 >= WINDOW_DEG && turned_deg >= WINDOW_DEG - CELL_DEG;
         let mut sums: HashMap<u32, Sum> = HashMap::new();
         for (f, cells) in self.frames.iter().zip(&cells) {
+            let first_half = f.turn_deg < mid;
             for (&(p, normal), &c) in f.points.iter().zip(cells).filter(|(_, c)| **c != u32::MAX) {
                 let (c, r) = (c as usize, c as usize / ANGLES / HEIGHTS);
                 if r >= r_min && steady(c) {
@@ -379,6 +390,11 @@ impl Stand {
                         sum.at += p;
                         sum.normal += normal;
                         sum.n += 1.0;
+                        if first_half {
+                            sum.first_normal += normal;
+                        } else {
+                            sum.second_normal += normal;
+                        }
                     }
                 } else if facing(c) && (r < r_min || !beside(c).any(|c| held[c].count_ones() * 2 >= seen)) {
                     // (The edge of a still thing flickers.)
@@ -389,13 +405,24 @@ impl Stand {
         if !full_window {
             return;
         }
+        // A still thing keeps its normal across the window; a turning flat face turns it by ~20 degrees.
+        let cos_still = MAX_NORMAL_TURN_DEG.to_radians().cos();
+        sums.retain(|&c, sum| {
+            let (a, b) = (sum.first_normal.normalize_or_zero(), sum.second_normal.normalize_or_zero());
+            let ok = a != Vec3::ZERO && b != Vec3::ZERO && a.dot(b) >= cos_still;
+            if !ok && facing(c as usize) {
+                self.came[c as usize / ANGLES] |= 1 << (c as usize % ANGLES - ANGLES / 4);
+            }
+            ok
+        });
         // Poses that slip let a window believe in a turn that was not there: once. The second stretch must
-        // show the same surface, not another flank crossing the same cell with a different normal.
+        // not overlap the first in the part's angle (modulo 360 degrees) and must show the same surface.
+        let win = (start, end);
         let cos_same = SAME_NORMAL_DEG.to_radians().cos();
         let agrees = |s: &Steady, c: usize| {
             sums.get(&(c as u32)).is_some_and(|sum| s.normal.normalize_or_zero().dot(sum.normal.normalize_or_zero()) >= cos_same)
         };
-        for s in self.steady.values_mut().filter(|s| !s.again && (s.turn_deg - self.turn_deg).abs() >= WINDOW_DEG) {
+        for s in self.steady.values_mut().filter(|s| !s.again && disjoint_mod_360(s.window, win)) {
             s.again = cell(s.at).is_some_and(|(r, h, a)| {
                 let c = (r * HEIGHTS + h) * ANGLES + a;
                 agrees(s, c) || beside(c).any(|b| agrees(s, b))
@@ -404,9 +431,9 @@ impl Stand {
         // (In a fixed order: a rebuilt pass must give the same.)
         let mut sums: Vec<_> = sums.into_iter().collect();
         sums.sort_unstable_by_key(|(c, _)| *c);
-        for (_, Sum { at, normal, n }) in sums {
+        for (_, Sum { at, normal, n, .. }) in sums {
             let at = at / n;
-            self.steady.entry((at / CELL_MM).floor().as_ivec3().to_array()).or_insert(Steady { at, normal: normal / n, turn_deg: self.turn_deg, again: false });
+            self.steady.entry((at / CELL_MM).floor().as_ivec3().to_array()).or_insert(Steady { at, normal: normal / n, window: win, again: false });
         }
     }
 
@@ -525,6 +552,13 @@ impl Band {
 /// Minimum share of a normal along the turn for a surface at radius `r` (mm) to count as not round.
 fn along_turn(r: f32) -> f32 {
     ALONG_TURN.max(1.25 * CELL_MM / (r.max(1.0) * MIN_STEADY_SPAN_RAD))
+}
+
+/// Whether two angular intervals `(lo, hi)` (degrees, each at most `WINDOW_DEG` wide) do not overlap
+/// modulo 360 degrees.
+fn disjoint_mod_360(a: (f32, f32), b: (f32, f32)) -> bool {
+    let d = (0.5 * (a.0 + a.1) - 0.5 * (b.0 + b.1)).rem_euclid(360.0);
+    d.min(360.0 - d) + 1e-2 >= 0.5 * ((a.1 - a.0) + (b.1 - b.0))
 }
 
 /// The most bits next to each other, a single missing one between them ignored.

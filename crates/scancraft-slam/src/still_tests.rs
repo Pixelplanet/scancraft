@@ -425,6 +425,65 @@ fn an_off_axis_black_cup_loses_nothing() {
     cyl.check("off-axis black cylinder (tracker)").whole("off-axis black cylinder (tracker)", 0.65);
 }
 
+#[test]
+fn a_turning_flat_face_loses_nothing() {
+    // D-shaped black-outside cup: turning back and forth lost 42 % in `judge` and 33 % in `check`, and
+    // 1.5 turns (540 deg) lost 16 % in `judge`, before mod-360 disjoint windows and half-window normal checks.
+    let d_cup = || -> Shape {
+        Box::new(|p| tube(p, 80.0, 0.0, 60.0).max(p.y - 54.0).max(-(tube(p, 76.0, 4.0, 70.0).max(p.y - 50.0))))
+    };
+    let mut back_forth = Vec::new();
+    for i in 0..=30 { back_forth.push(Some(-30.0 + i as f32 * 2.0)); }
+    for i in 1..=30 { back_forth.push(Some(30.0 - i as f32 * 2.0)); }
+    for i in 1..=150 { back_forth.push(Some(-30.0 + i as f32 * 2.0)); }
+
+    let mut p = Pass::of(d_cup());
+    p.black = Box::new(white_inside);
+    p.elevation_deg = 22.0;
+    p.turn = back_forth.clone();
+    p.judge(&(0..0)).whole("black D-cup back-and-forth (judge)", 0.65);
+    p.check("black D-cup back-and-forth (tracker)").whole("black D-cup back-and-forth (tracker)", 0.65);
+
+    let mut p540 = Pass::of(d_cup());
+    p540.still = Box::new(|_| 1e6);
+    p540.black = Box::new(white_inside);
+    p540.elevation_deg = 22.0;
+    p540.turn = turning(270, 2.0);
+    p540.judge(&(0..0)).whole("black D-cup 540 deg (no still)", 0.0);
+
+    // Double-D cup (two opposite flat faces), off-axis square and hex cups (black outside), 2-3 turns and back-and-forth.
+    let poly_cup = |n: usize, r: f32, off_x: f32| -> Shape {
+        Box::new(move |p| {
+            let q = p - Vec3::X * off_x;
+            let side = |rad: f32| (0..n).map(|k| {
+                let (s, c) = (k as f32 * std::f32::consts::TAU / n as f32).sin_cos();
+                q.x * c + q.y * s - rad
+            }).fold(f32::MIN, f32::max);
+            side(r + 4.0).max(q.z - 60.0).max(-q.z).max(-(side(r).max(4.0 - q.z)))
+        })
+    };
+    let outside_black = |off_x: f32| {
+        Box::new(move |p: Vec3, n: Vec3| {
+            let q = p - Vec3::X * off_x;
+            q.truncate().dot(n.truncate()) > -0.3 * q.truncate().length()
+        }) as Box<dyn Fn(Vec3, Vec3) -> bool + Sync + Send>
+    };
+    let cases: Vec<(&str, Shape, f32, Vec<Option<f32>>)> = vec![
+        ("double-D cup 2 turns", Box::new(|p| tube(p, 80.0, 0.0, 60.0).max(p.y.abs() - 54.0).max(-(tube(p, 76.0, 4.0, 70.0).max(p.y.abs() - 50.0)))), 0.0, turning(240, 3.0)),
+        ("double-D cup back-and-forth", Box::new(|p| tube(p, 80.0, 0.0, 60.0).max(p.y.abs() - 54.0).max(-(tube(p, 76.0, 4.0, 70.0).max(p.y.abs() - 50.0)))), 0.0, back_forth.clone()),
+        ("off-axis black square cup 3 turns", poly_cup(4, 55.0, 12.0), 12.0, turning(360, 3.0)),
+        ("off-axis black hex cup 3 turns", poly_cup(6, 60.0, 15.0), 15.0, turning(360, 3.0)),
+        ("off-axis black square cup back-and-forth", poly_cup(4, 55.0, 12.0), 12.0, back_forth),
+    ];
+    for (name, shape, off_x, turn) in cases {
+        let mut pass = Pass::of(shape);
+        pass.black = outside_black(off_x);
+        pass.elevation_deg = 22.0;
+        pass.turn = turn;
+        pass.judge(&(0..0)).whole(name, 0.6);
+    }
+}
+
 /// The shown points, sorted.
 fn shown(t: &Tracker) -> Vec<[i32; 3]> {
     let mut points: Vec<_> = t.fused_points().iter().map(|p| (Vec3::from(p.position) * 100.0).round().as_ivec3().to_array()).collect();
