@@ -432,7 +432,7 @@ fn corner_known_between_two_sparse_points(na: Vec3, nb: Vec3) -> bool {
     let mut grid = PointGrid::with_tangent_normals(points, 3.0);
     // Limits by position (the grid sorts its points): 2.0 for the two sparse ones, 1.0 for the rest.
     grid.tan = grid.p.iter().map(|p| if p.x.abs() > 1.0 && p.y.abs() < 1.0 { 2.0 } else { 1.0 }).collect();
-    let field = Field { grid: &grid, h: 3.0, sigma_r: 1.5, sigma_n: 0.8, iterations: 3, tangential: 1.0, side_vote: 0.7, free_space_test: false, round_convex: false, fine_h: 0.0, fine_spread: 0.0 };
+    let field = Field { grid: &grid, h: 3.0, sigma_r: 1.5, sigma_n: 0.8, iterations: 3, tangential: 1.0, side_vote: 0.7, free_space_test: false, goes_on_reach: 0.0, round_convex: false, fine_h: 0.0, fine_spread: 0.0 };
     field.eval_within(Vec3::ZERO, true, usize::MAX, 3.0, None).is_some()
 }
 
@@ -996,4 +996,354 @@ fn strays_hanging_off_a_rough_laser_sheet_go() {
         assert!(left * 5 < strays.len(), "{depth} mm behind: {left} of {} strays left", strays.len());
         assert!(lost * 200 < face.len(), "{lost} of {} points of the face lost", face.len());
     }
+}
+
+/// A few tilted points close behind a closed face, as a rough High Detail scan leaves them, are no
+/// wall of a hole: the free-space test must not open the face down to them, two, three or four together.
+#[test]
+fn tilted_points_behind_a_closed_face_do_not_open_it() {
+    use crate::solid::tests_noise::{sheet, Gauss};
+    let config = SurfaceConfig { cell_mm: 0.5, ..Default::default() };
+    for strays in [2, 3, 4] {
+        // Mesh vertices in pits, summed over a few clouds: as it is, without the look at the sheet in
+        // front of the points, and without the free-space test.
+        let mut sums = [0usize; 3];
+        for seed in 61..65 {
+            let mut rng = Gauss(seed);
+            let mut points = sheet(|_, _| 0.0, 40.0, 0.39, 0.2, 1.0, &mut rng);
+            for k in 0..25 {
+                let at = Vec3::new(6.0 + 7.0 * (k % 5) as f32, 6.0 + 7.0 * (k / 5) as f32, 0.0);
+                let a = 2.4 * k as f32;
+                let n = Vec3::new(a.cos(), a.sin(), 0.15).normalize();
+                let side = Vec3::new(-a.sin(), a.cos(), 0.0);
+                for j in 0..strays {
+                    points.push((at + side * (0.7 * (rng.uniform() - 0.5)) + n * (0.1 * rng.uniform()) - Vec3::Z * (0.5 + 0.15 * (j % 3) as f32), n));
+                }
+            }
+            let cloud = cloud_of(&points);
+            let deep = |skip: &[&str], config: &SurfaceConfig| {
+                let ((mesh, _), _) = trace::run(skip, || reconstruct(&cloud, config));
+                mesh.vertices.iter().map(|v| Vec3::from(v.position)).filter(|p| (3.0..37.0).contains(&p.x) && (3.0..37.0).contains(&p.y) && p.z < -0.45).count()
+            };
+            let found = [deep(&[], &config), deep(&["field: closed sheets"], &config), deep(&[], &SurfaceConfig { free_space: false, ..config.clone() })];
+            sums.iter_mut().zip(found).for_each(|(s, f)| *s += f);
+        }
+        let [now, before, without] = sums;
+        eprintln!("{strays} strays a spot: {now} vertices in pits, {before} without the look ahead, {without} without the free-space test");
+        assert!(before > 3 * without.max(1), "{strays}: the cloud does not show the fault: {sums:?}");
+        assert!(now < before / 2, "{strays}: {now} vertices in pits, {before} before");
+    }
+}
+
+/// Bores through a plate, `diameter` wide, that lean by `lean` degrees; the wall has points all round.
+/// How many of four spots in each (0.55 of the radius from its axis at the face) the mesh covers: as it
+/// is, without the look at the sheet in front of the wall, and without the free-space test.
+fn covered_bores(diameter: f32, lean: f32, spacing: f32, seed: u64) -> ([usize; 3], usize) {
+    use crate::solid::tests_noise::{sheet, Gauss};
+    let mut rng = Gauss(seed);
+    let r = 0.5 * diameter;
+    let (sin, cos) = lean.to_radians().sin_cos();
+    let axis = Vec3::new(sin, 0.0, -cos);
+    let pitch = 4.0 + diameter;
+    let count = (36.0 / pitch) as usize;
+    let holes: Vec<Vec3> = (0..count * count).map(|k| Vec3::new(4.0 + r + pitch * (k % count) as f32, 4.0 + r + pitch * (k / count) as f32, 0.0)).collect();
+    // The bore meets the face in an ellipse.
+    let in_a_hole = |p: Vec3| holes.iter().any(|h| (p - *h).cross(axis).length() < r - 0.1);
+    let mut points: Vec<(Vec3, Vec3)> = sheet(|_, _| 0.0, 40.0, spacing, 0.02, 1.0, &mut rng).into_iter().filter(|(p, _)| !in_a_hole(*p)).collect();
+    let round = (std::f32::consts::PI * diameter / spacing).ceil() as usize;
+    for h in &holes {
+        for i in 0..round.max(8) {
+            let a = std::f32::consts::TAU * (i as f32 + 0.5) / round.max(8) as f32;
+            let out = Vec3::new(cos * a.cos(), a.sin(), sin * a.cos());
+            for j in 0..6 {
+                let p = *h + out * r + axis * (0.2 + 0.4 * j as f32 + out.z * r / cos);
+                points.push((p, -out));
+            }
+        }
+    }
+    let cloud = cloud_of(&points);
+    let covered = |skip: &[&str], free_space: bool| {
+        let ((mesh, _), _) = trace::run(skip, || reconstruct(&cloud, &SurfaceConfig { cell_mm: 0.35, free_space, ..Default::default() }));
+        let spots = holes.iter().flat_map(|h| [Vec3::X, -Vec3::X, Vec3::Y, -Vec3::Y].map(|d| *h + d * (0.55 * r)));
+        spots.filter(|s| mesh_crossings(&mesh, *s, Vec3::Z).iter().any(|t| t.abs() < 0.9)).count()
+    };
+    ([covered(&[], true), covered(&["field: closed sheets"], true), covered(&[], false)], 4 * holes.len())
+}
+
+/// Bores that lean, and small ones: the look at the sheet in front of a wall closes none that is wider
+/// than its disk ([`GOES_ON_REACH`]), and covers little more of the ones a little narrower.
+#[test]
+fn leaning_and_small_bores_stay_open() {
+    for (diameter, lean, spacing) in [(3.0, 25.0, 0.65), (2.0, 25.0, 0.65), (1.5, 20.0, 0.65), (1.5, 0.0, 0.65), (1.2, 0.0, 0.65), (1.05, 0.0, 0.65)] {
+        let mut sums = [0usize; 3];
+        let mut spots = 0;
+        for seed in 81..84 {
+            let (c, n) = covered_bores(diameter, lean, spacing, seed);
+            sums.iter_mut().zip(c).for_each(|(s, f)| *s += f);
+            spots += n;
+        }
+        eprintln!("bores {diameter} mm, lean {lean}, spacing {spacing}: {} of {spots} spots covered, {} without the look ahead, {} without the free-space test", sums[0], sums[1], sums[2]);
+        assert!(sums[0] <= sums[1] + spots / 20, "bores {diameter} mm, lean {lean}: {sums:?} of {spots}");
+        if diameter >= 2.2 * spacing {
+            assert!(sums[0] <= sums[1] + spots / 200, "bores {diameter} mm, lean {lean}: {sums:?} of {spots}");
+        }
+    }
+}
+
+/// Holes of 1.5 mm, a little over two point spacings, stay open: the face beyond the hole is not the
+/// sheet carrying on in front of its wall ([`GOES_ON_REACH`]).
+#[test]
+fn small_holes_between_sparse_points_stay_open() {
+    use crate::solid::tests_noise::{sheet, Gauss};
+    let mut rng = Gauss(71);
+    let holes: Vec<Vec3> = (0..36).map(|k| Vec3::new(6.0 + 5.5 * (k % 6) as f32, 6.0 + 5.5 * (k / 6) as f32, 0.0)).collect();
+    let in_a_hole = |p: Vec3| holes.iter().any(|h| (p - *h).truncate().length() < 0.6);
+    let mut points: Vec<(Vec3, Vec3)> = sheet(|_, _| 0.0, 40.0, 0.65, 0.02, 1.0, &mut rng).into_iter().filter(|(p, _)| !in_a_hole(*p)).collect();
+    for h in &holes {
+        for i in 0..8 {
+            for j in 0..5 {
+                let a = std::f32::consts::TAU * (i as f32 + 0.5) / 8.0;
+                let out = Vec3::new(a.cos(), a.sin(), 0.0);
+                points.push((*h + out * 0.75 - Vec3::Z * (0.2 + 0.4 * j as f32), -out));
+            }
+        }
+    }
+    // Four spots in every hole, 0.4 mm from its axis: how many the mesh covers.
+    let covered = |free_space: bool| {
+        let (mesh, _) = reconstruct(&cloud_of(&points), &SurfaceConfig { cell_mm: 0.35, free_space, ..Default::default() });
+        let spots = holes.iter().flat_map(|h| [Vec3::X, -Vec3::X, Vec3::Y, -Vec3::Y].map(|d| *h + d * 0.4));
+        spots.filter(|s| mesh_crossings(&mesh, *s, Vec3::Z).iter().any(|t| t.abs() < 0.9)).count()
+    };
+    let (now, without) = (covered(true), covered(false));
+    eprintln!("{now} of 144 spots covered, {without} without the free-space test");
+    assert!(without > 30, "the holes stay open by themselves: {without}");
+    assert!(now <= 3, "{now} of 144 spots covered");
+}
+
+/// A sheet of 20 x 10 mm that turns round at x = 20 and runs back 2 mm under itself, as the skin does past
+/// the last points of an open rim, with a pit in its middle whose walls no point faces either.
+fn curled_sheet() -> (Vec<Vec3>, Vec<[u32; 3]>) {
+    use crate::solid::tests_noise::Gauss;
+    let mut rng = Gauss(5);
+    let (columns, rows) = (48u32, 21u32);
+    let mut v = Vec::new();
+    for i in 0..columns {
+        for j in 0..rows {
+            let (u, y) = (0.5 * i as f32, 0.5 * j as f32);
+            let bend = ((u - 20.0) / 0.5).clamp(0.0, std::f32::consts::PI);
+            let back = (u - 20.0 - 0.5 * std::f32::consts::PI).max(0.0);
+            let pit = (8.0..=11.0).contains(&u) && (4.0..=6.0).contains(&y);
+            let z = 0.5 * (bend.cos() - 1.0) - if pit { 1.0 } else { 0.0 };
+            let rough = if pit { 0.0 } else { 0.06 };
+            v.push(Vec3::new(u.min(20.0) + 0.5 * bend.sin() - back + rough * rng.next(), y + rough * rng.next(), z + rough * rng.next()));
+        }
+    }
+    let mut t = Vec::new();
+    for i in 0..columns - 1 {
+        for j in 0..rows - 1 {
+            let (a, b, c, d) = (i * rows + j, (i + 1) * rows + j, (i + 1) * rows + j + 1, i * rows + j + 1);
+            t.extend([[a, b, c], [a, c, d]]);
+        }
+    }
+    (v, t)
+}
+
+/// The skin that curls under goes, the scanned sheet and the walls of the pit stay, and the cut is one
+/// clean line: one rim, which touches itself nowhere.
+#[test]
+fn skin_that_curls_under_at_an_open_rim_is_cut_off() {
+    let (v, t) = curled_sheet();
+    let points = (0..=50 * 25).map(|k| (Vec3::new(0.4 * (k % 51) as f32, 0.4 * (k / 51) as f32, 0.0), Vec3::Z, 1.0)).collect();
+    let kept = peel_curled_rims(&v, t.clone(), &PointGrid::new(points, 1.5), 0.8);
+    let normal = |t: &[u32; 3]| {
+        let [a, b, c] = t.map(|i| v[i as usize]);
+        (b - a).cross(c - a).normalize()
+    };
+    let flat = |t: &&[u32; 3]| t.iter().all(|&i| i < 41 * 21);
+    assert_eq!(kept.iter().filter(flat).count(), t.iter().filter(flat).count(), "scanned sheet or pit cut");
+    let under = |t: &[[u32; 3]]| t.iter().filter(|t| normal(t).z < -0.3).count();
+    eprintln!("{} of {} triangles stay, {} of {} facing down", kept.len(), t.len(), under(&kept), under(&t));
+    assert!(under(&t) > 150 && under(&kept) <= 2, "{} of {} facing down stay", under(&kept), under(&t));
+    one_clean_rim(&t, &kept);
+}
+
+/// `kept` has one open rim, which touches itself nowhere, and no triangle of `all` that went has two
+/// neighbours that stayed (a nick).
+fn one_clean_rim(all: &[[u32; 3]], kept: &[[u32; 3]]) {
+    let edges = |t: &[u32; 3]| [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])];
+    let directed: HashSet<(u32, u32)> = kept.iter().flat_map(edges).collect();
+    let next: Vec<(u32, u32)> = directed.iter().copied().filter(|&(a, b)| !directed.contains(&(b, a))).collect();
+    let along: HashMap<u32, u32> = next.iter().copied().collect();
+    assert_eq!(along.len(), next.len(), "the rim touches itself");
+    let (start, mut at, mut steps) = (next[0].0, next[0].1, 1);
+    while at != start {
+        at = along[&at];
+        steps += 1;
+    }
+    assert_eq!(steps, next.len(), "more than one rim");
+    let stayed: HashSet<[u32; 3]> = kept.iter().copied().collect();
+    let nicks = all.iter().filter(|t| !stayed.contains(*t) && edges(t).iter().filter(|&&(a, b)| directed.contains(&(b, a))).count() >= 2).count();
+    assert_eq!(nicks, 0, "nicks in the rim");
+}
+
+/// A flat sheet of unit squares, two triangles each; the points face the other way on the squares marked `#`.
+/// What stays, and how many squares went as a whole.
+fn cut_flat_sheet(squares: &[&str]) -> (Vec<[u32; 3]>, Vec<[u32; 3]>) {
+    let (w, h) = (squares[0].len() as u32, squares.len() as u32);
+    let v: Vec<Vec3> = (0..(w + 1) * (h + 1)).map(|k| Vec3::new((k % (w + 1)) as f32, (k / (w + 1)) as f32, 0.0)).collect();
+    let (mut t, mut points) = (Vec::new(), Vec::new());
+    for (y, row) in squares.iter().enumerate() {
+        for (x, c) in row.bytes().enumerate() {
+            let a = y as u32 * (w + 1) + x as u32;
+            for tri in [[a, a + 1, a + w + 2], [a, a + w + 2, a + w + 1]] {
+                points.push((tri.iter().map(|&i| v[i as usize]).sum::<Vec3>() / 3.0, if c == b'#' { -Vec3::Z } else { Vec3::Z }, 1.0));
+                t.push(tri);
+            }
+        }
+    }
+    let kept = peel_curled_rims(&v, t.clone(), &PointGrid::new(points, 1.0), 0.2);
+    (t, kept)
+}
+
+/// Two cuts from opposite sides would meet in one vertex: the rim would touch itself there.
+#[test]
+fn two_cuts_do_not_meet_in_one_vertex() {
+    let (all, kept) = cut_flat_sheet(&[
+        "............", //
+        "######......",
+        "######......",
+        "######......",
+        "......######",
+        "......######",
+        "......######",
+        "............",
+    ]);
+    eprintln!("{} of {} triangles stay", kept.len(), all.len());
+    one_clean_rim(&all, &kept);
+    assert!(kept.len() < all.len() - 40, "{} of {}", kept.len(), all.len());
+}
+
+/// The way from the rim to the patch in the middle is closed again, because a second cut touches it: the
+/// patch would be a hole, and stays.
+#[test]
+fn what_no_longer_hangs_on_the_rim_is_put_back() {
+    let (all, kept) = cut_flat_sheet(&[
+        "..............", //
+        "......####....",
+        ".....#####....",
+        ".....#........",
+        "######........",
+        "......####....",
+        "......####....",
+        "......####....",
+    ]);
+    eprintln!("{} of {} triangles stay", kept.len(), all.len());
+    one_clean_rim(&all, &kept);
+    let above = |t: &[[u32; 3]]| t.iter().filter(|t| t.iter().all(|&i| i < 5 * 15)).count();
+    assert_eq!(above(&kept), above(&all), "a hole in the middle");
+    assert!(kept.len() < all.len() - 10, "{} of {}", kept.len(), all.len());
+}
+
+/// A flat sheet of `w` x `h` mm in steps of 0.5 mm, facing up, and points 1 mm apart where `scanned` says so.
+fn flat_sheet(w: f32, h: f32, scanned: impl Fn(f32, f32) -> bool) -> (Vec<Vec3>, Vec<[u32; 3]>, PointGrid) {
+    let (nx, ny) = ((2.0 * w) as u32, (2.0 * h) as u32);
+    let v = (0..(nx + 1) * (ny + 1)).map(|k| Vec3::new(0.5 * (k % (nx + 1)) as f32, 0.5 * (k / (nx + 1)) as f32, 0.0)).collect();
+    let t = (0..nx * ny).map(|k| k / nx * (nx + 1) + k % nx).flat_map(|a| [[a, a + 1, a + nx + 2], [a, a + nx + 2, a + nx + 1]]).collect();
+    let spots = (0..=(w as u32)).flat_map(|x| (0..=(h as u32)).map(move |y| (x as f32, y as f32)));
+    let points = spots.filter(|&(x, y)| scanned(x, y)).map(|(x, y)| (Vec3::new(x, y, 0.0), Vec3::Z, 1.0)).collect();
+    (v, t, PointGrid::new(points, 2.0))
+}
+
+/// A gap between points of one sheet is no curled skin, though no point lies within two spacings of its
+/// middle. Past the last points the mesh goes back to two spacings.
+#[test]
+fn a_gap_between_points_stays_meshed() {
+    let (v, t, points) = flat_sheet(40.0, 20.0, |x, _| x <= 12.0 || (17.0..=30.0).contains(&x));
+    let kept = peel_curled_rims(&v, t.clone(), &points, 2.0);
+    let up_to = |t: &[[u32; 3]], from: f32, to: f32| t.iter().filter(|t| t.iter().all(|&i| (from..=to).contains(&v[i as usize].x))).count();
+    assert_eq!(up_to(&kept, 0.0, 31.5), up_to(&t, 0.0, 31.5), "scanned sheet or gap cut");
+    assert_eq!(up_to(&kept, 32.5, 40.0), 0);
+    one_clean_rim(&t, &kept);
+}
+
+/// What hung on curled skin alone stays when it was scanned, also under the share of the largest piece at
+/// which loose pieces go before the cut; what a single stray holds goes, however many triangles it has.
+#[test]
+fn small_scanned_pieces_stay_and_crumbs_go() {
+    let (piece, stray) = (|x: f32, y: f32| x == 125.0 && (30.0..=33.0).contains(&y), |x: f32, y: f32| x == 125.0 && y == 80.0);
+    let (v, t, points) = flat_sheet(130.0, 115.0, |x, y| x <= 115.0 || piece(x, y) || stray(x, y));
+    let (w, kept) = without_curled_rims(v, t, &points, 1.0, 24);
+    let at = |y0: f32, y1: f32| kept.iter().filter(|t| t.iter().all(|&i| w[i as usize].x > 120.0 && (y0..y1).contains(&w[i as usize].y))).count();
+    let (near_piece, near_stray) = (at(25.0, 40.0), at(75.0, 85.0));
+    eprintln!("{} triangles stay, {near_piece} of them in the small piece, {near_stray} at the stray", kept.len());
+    assert!(near_piece > 100 && (near_piece as f32) < SurfaceConfig::default().min_component_fraction * kept.len() as f32);
+    assert_eq!(near_stray, 0);
+}
+
+/// A sheet of 20 x 20 mm scanned from above with much noise: its rim curls under.
+fn noisy_sheet() -> PointCloud {
+    use crate::solid::tests_noise::Gauss;
+    let mut rng = Gauss(7);
+    let mut points = Vec::new();
+    for k in 0..67 * 67 {
+        let spot = 0.3 * Vec3::new((k % 67) as f32 + 0.3 * rng.next(), (k / 67) as f32 + 0.3 * rng.next(), 0.0);
+        points.push((spot + 0.25 * rng.next() * Vec3::Z, (Vec3::Z + 0.4 * Vec3::new(rng.next(), rng.next(), rng.next())).normalize()));
+    }
+    cloud_of(&points)
+}
+
+/// How much of the mesh (mm²) faces down, and the points further than 1 mm from every vertex.
+fn facing_down_and_uncovered(mesh: &Mesh, cloud: &PointCloud) -> (f32, usize) {
+    let p: Vec<Vec3> = mesh.vertices.iter().map(|v| Vec3::from(v.position)).collect();
+    let down = mesh.triangles.iter().map(|t| 0.5 * (p[t.indices[1] as usize] - p[t.indices[0] as usize]).cross(p[t.indices[2] as usize] - p[t.indices[0] as usize]));
+    let area = down.filter(|n| n.z < -0.2 * n.length()).map(|n| n.length()).sum();
+    let grid = PointGrid::new(p.iter().map(|&p| (p, Vec3::Z, 1.0)).collect(), 1.0);
+    let covered = |q: Vec3| {
+        let mut any = false;
+        grid.around(q, 1.0, |i| any = any || (grid.p[i] - q).length() < 1.0);
+        any
+    };
+    (area, cloud.points.iter().filter(|q| !covered(Vec3::from(q.position))).count())
+}
+
+/// The step as Reconstruct runs it: less of the mesh faces away from the scan, no scanned spot is lost.
+#[test]
+fn reconstruct_cuts_off_curled_rims() {
+    let cloud = noisy_sheet();
+    let run = |peel_rims| reconstruct(&cloud, &SurfaceConfig { cell_mm: 0.5, peel_rims, ..Default::default() });
+    let ((before, _), (after, stats)) = (run(false), run(true));
+    let ((down_before, lost_before), (down, lost)) = (facing_down_and_uncovered(&before, &cloud), facing_down_and_uncovered(&after, &cloud));
+    eprintln!("facing down {down_before:.1} -> {down:.1} mm², spots lost {lost_before} -> {lost}, {} triangles cut", stats.peeled_triangles);
+    assert!(stats.peeled_triangles > 0 && down < 0.5 * down_before, "{down_before} -> {down}");
+    assert!(lost <= lost_before, "{lost_before} -> {lost}");
+}
+
+/// A cloud read from a file without normals has `[0, 0, 1]` everywhere; its steep walls stay.
+#[test]
+fn placeholder_normals_do_not_cost_the_walls() {
+    use crate::solid::tests_noise::Gauss;
+    let mut rng = Gauss(3);
+    let mut cloud = PointCloud::default();
+    for i in 0..=20 {
+        for j in 0..126 {
+            let (z, a) = (0.5 * i as f32, 0.05 * j as f32);
+            let r = 10.0 - 0.14 * z + 0.05 * rng.next();
+            cloud.points.push(Point3D { normal: [0.0, 0.0, 1.0], ..oriented(Vec3::new(r * a.cos(), r * a.sin(), z), Vec3::Z) });
+        }
+    }
+    let run = |peel_rims| reconstruct(&cloud, &SurfaceConfig { cell_mm: 0.7, peel_rims, ..Default::default() });
+    let ((before, _), (after, stats)) = (run(false), run(true));
+    eprintln!("walls stay: {} -> {} triangles", before.triangles.len(), after.triangles.len());
+    assert!(before.triangles.len() > 2000, "{}", before.triangles.len());
+    assert_eq!((stats.peeled_triangles, after.triangles.len()), (0, before.triangles.len()));
+}
+
+/// Without an open edge nothing goes, whichever way the points face.
+#[test]
+fn a_closed_skin_is_not_cut() {
+    let v = [Vec3::X, -Vec3::X, Vec3::Y, -Vec3::Y, Vec3::Z, -Vec3::Z];
+    let t = vec![[0, 2, 4], [2, 1, 4], [1, 3, 4], [3, 0, 4], [2, 0, 5], [1, 2, 5], [3, 1, 5], [0, 3, 5]];
+    let grid = PointGrid::new(vec![(Vec3::Z, Vec3::Z, 1.0)], 1.0);
+    assert_eq!(peel_curled_rims(&v, t.clone(), &grid, 3.0), t);
+    assert_eq!(peel_curled_rims(&v, t[1..].to_vec(), &grid, 3.0), t[1..4].to_vec());
 }

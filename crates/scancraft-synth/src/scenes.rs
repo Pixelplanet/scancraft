@@ -97,6 +97,9 @@ const BUILDERS: &[(&str, Builder)] = &[
     ("own_ff_shell", |n| own_scan(shell_two_pass(n), OwnLight::FullField)),
     ("own_ff_dome_fine", |n| own_scan(own_dome(n), OwnLight::FullFieldFine)),
     ("own_ff_box_fine", |n| own_scan(box_edges(n), OwnLight::FullFieldFine)),
+    ("own_ff_flat", |n| own_scan(flat_plate(n), OwnLight::FullField)),
+    ("own_ff_flat_quiet", |n| own_scan(flat_plate(n), OwnLight::FullFieldQuiet)),
+    ("own_ff_flat_fine", |n| own_scan(flat_plate(n), OwnLight::FullFieldFine)),
     ("own_laser_dome_strays", own_laser_dome_strays),
 ];
 
@@ -1840,10 +1843,21 @@ enum OwnLight {
     FullField,
     /// Full-field HD, High Detail (0.3 mm), a quarter rougher.
     FullFieldFine,
+    /// Full-field HD, Standard (0.5 mm), little noise.
+    FullFieldQuiet,
 }
 
 fn own_dome(name: &str) -> Scene {
     dome_base(name, "Dome R 60 (base 90 mm, height 20 mm) with 9 raised stickers, one reaching the rim; one pass from above.", &["rounded", "markers"])
+}
+
+/// The simplest flat face there is: a plain plate, one pass from above, no table, no stickers.
+/// Pits on a flat face show here without a feature in the way.
+fn flat_plate(name: &str) -> Scene {
+    let mut s = new_scene(name, "Flat plate 100 x 70 x 6 mm, one pass from above, no table or stickers.", plate(50.0, 35.0, 6.0), [[-50.0, -35.0, -6.0], [50.0, 35.0, 0.0]], &["flat"]);
+    s.passes.push(PassSpec::new("above", above(DVec3::ZERO)));
+    s.truth_cell_mm = 0.3;
+    s
 }
 
 /// A scene of the catalogue scanned by ScanCraft instead of Revo Scan: the same part, views,
@@ -1855,11 +1869,13 @@ fn own_scan(mut s: Scene, light: OwnLight) -> Scene {
         OwnLight::Laser => (CaptureSpec::laser_high_detail(), "Cross Lines at High Detail (0.3 mm)"),
         OwnLight::FullField => (CaptureSpec::full_field_standard(), "Full-field HD at Standard (0.5 mm)"),
         OwnLight::FullFieldFine => (CaptureSpec::full_field_high_detail(), "Full-field HD at High Detail (0.3 mm) with a quarter more noise"),
+        OwnLight::FullFieldQuiet => (CaptureSpec::full_field_quiet(), "Full-field HD at Standard (0.5 mm) with little noise, every frame error at 0.4"),
     };
     let parts = match s.name.split('_').nth(2) {
         Some("plate") => "Plate with screw holes, bosses and ribs (plate_screws_bosses_ribs)",
         Some("dome") => "Dome R 60 with 9 stickers (dome_r60_markers)",
         Some("box") => "Block with sharp, rounded and chamfered edges (box_edges)",
+        Some("flat") => "Flat plate 100 x 70 x 6 mm",
         _ => "Thin-walled shell (shell_two_pass)",
     };
     let passes = if s.passes.len() == 1 { "one pass".to_string() } else { format!("{} passes at their true poses", s.passes.len()) };

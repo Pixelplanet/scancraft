@@ -1761,3 +1761,23 @@ driver 71 + revopoint 213, app 1013 passed, Windows cross-check exit 0. No Windo
   closely as the best placement now makes the result ambiguous below the 0.7 ratio; between two turns of one face, openings
   settle it only by number. 960 cases: wrong and Good 16 -> 10, right and Good 203 -> 201, +0.5 % time; on unseen cases only 1 of
   9 wrong ones is caught, because the right placement is mostly not among the candidates (open-issues §2.10).
+- 2026-12-30 (Docker cloud job and original laptop, branch `agent/mesh-pits`, not merged) — **Pits on flat faces in Reconstruct**
+  (`docs/reports/2026-12-29-mesh-pits.md`). New plain-plate scenes `own_ff_flat` / `_quiet` / `_fine` with ScanCraft's own
+  Full-field noise and the tool `synth_pits` (counts pits and rim fringe, re-meshes with a step off). Cause of the pits:
+  `Field::free_space` took small clusters of tilted points 0.5-2.5 mm behind a flat face for the wall of a hole. Now such a point
+  does not count when the sheet carries on in front of it (`Field::sheet_goes_on`: three points in a disk of 2.1 spacings, after a
+  review found that a first, shorter version missed half of the strays): `own_ff_flat_fine` 4 -> 0 pits over 0.4 mm,
+  `own_ff_box_fine` 34 -> 7, `perforated_grille` keeps its 258 probes; 20 of 3,213 evaluation numbers worse, most of them a little.
+  Private Full-field scans: two rough ones 31 -> 19 and 32 -> 21 pits, open edges halved; one with little noise 35 -> 34; laser
+  scans almost unchanged. So the pits are partly fixed.
+  Most of what stays is skin that curls under at open rims (26 of 34 on the scan with little noise), not pits.
+  Open: the fringe at open rims (the 1.5-spacing band past the last points; trimming it costs scanned surface) and pits at the
+  foot of steps and bosses.
+- 2026-12-30 (original laptop, branch `agent/mesh-rims` on top of `agent/mesh-pits`, not merged) — **Curled skin at open
+  rims in Reconstruct** (`docs/reports/2026-12-30-mesh-rims.md`). Most of the "pits" left on the Full-field scans were mesh that turns
+  round past the last points of an open rim and runs back under the sheet. `SurfaceConfig::peel_rims`
+  (`implicit.rs::peel_curled_rims`; on, in the app with Suppress scan artefacts) cuts it off from the rim inwards. Twelve
+  real scans: patches facing away from the scan 259 -> 119, scanned surface without mesh 2390 -> 2379 mm², loose pieces 58 -> 95;
+  56 scenes: invented surface 1785 -> 1189 mm², 35 of 3,213 numbers worse, Make Solid unchanged. Learned: ask the points as they
+  came in (filtered points with refitted normals cost scanned surface at holes), and do not drop pieces the cut leaves by their
+  share of the largest. Review: 9 findings, 8 fixed; open: Fill Holes closes the border of loose pieces (open-issues 2.11).
