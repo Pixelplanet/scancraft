@@ -162,3 +162,9 @@ On HC2 the first pair phase of the retry went from 32.97 s to 0.61 s. Even C3 ra
 Release tests excluded discovery. The Windows app suite with 12 test threads passed 1,329 tests, failed eight, ignored 43 and filtered two. Six failures timed out waiting for capture. The other two exposed the handheld regression above. After the fix all eight passed serially with their original assertions and time limits. The app integration test passed separately. I did not repeat the whole parallel suite. No live scanner or interactive UI test ran.
 
 HC1 stored was repeated after the rigid-repair change and caching. All frame records matched the first worker run. Only the colour summary text and elapsed seconds differed.
+
+The refine release suite passed 44 unit and 46 integration tests before caching. All five focused app evidence tests passed on the final code, including the shared rigid repair, partial handheld coverage, sparse turntable evidence and seam checks.
+
+## Recommendation
+
+**Keep the picture judge and strict-retry cache while investigating the three C3 drift refusals separately?** I recommend yes. The judge retained the XC and XCs gains without worsening C3 against reviewed drift. The three earlier corrections still need a separate stability fix that preserves the review protections.
