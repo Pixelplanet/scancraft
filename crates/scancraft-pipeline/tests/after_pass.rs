@@ -818,6 +818,7 @@ fn repeated_cylinder() -> PassCapture {
             view: None,
             registration: Vec::new(),
             coarse_voxels: None,
+            leave_out_still: false,
         });
         meta.push((0, id, frame.timestamp_ms));
         pictures.push((0, picture));

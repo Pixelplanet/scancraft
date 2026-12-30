@@ -1354,7 +1354,10 @@ pub(crate) fn write_cleaned(dir: &Path, id: u32, edit: &PointCloud) -> Result<()
     let path = dir.join(cleaned_counts_path(id));
     fsutil::atomic_write_with(&path, |w| {
         for p in &edit.points {
-            w.write_all(&observations(p).to_le_bytes()).map_err(scancraft_io::IoError::from)?;
+            // A filled point (Select Points' Fill Gap) keeps its flag: 0 observations, which
+            // reads back as confidence 0.0. Every other point clamps to at least 1.
+            let n = if p.confidence == 0.0 { 0 } else { observations(p) };
+            w.write_all(&n.to_le_bytes()).map_err(scancraft_io::IoError::from)?;
         }
         Ok(())
     })

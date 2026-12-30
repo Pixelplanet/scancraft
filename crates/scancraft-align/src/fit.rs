@@ -537,6 +537,179 @@ fn refit_cylinder(ids: &[usize], points: &[Oriented], start: &Cyl) -> Cyl {
     Cyl { q, a, r: th[4].max(1e-3) as f32 }
 }
 
+/// A robust plane fit to a whole point set (not grown from a click): PCA over all points, then
+/// three rounds of dropping the points beyond 3 x max(1.4826 x MAD, 0.05 mm) of the residuals and
+/// refitting. Used by Select Points' Flatten, which fits the marked points as they are.
+#[derive(Debug, Clone)]
+pub struct PlaneFit {
+    pub plane: Plane,
+    /// Per input point: kept by the robust rounds.
+    pub kept: Vec<bool>,
+    /// RMS of the kept points' residuals, mm.
+    pub rms_mm: f32,
+    /// The robust sigma of the kept residuals (1.4826 x MAD, at least 0.05 mm), mm.
+    pub sigma_mm: f32,
+}
+
+/// The median of `v` (sorted in place).
+fn median_of(v: &mut [f32]) -> f32 {
+    if v.is_empty() {
+        return 0.0;
+    }
+    let mid = v.len() / 2;
+    *v.select_nth_unstable_by(mid, f32::total_cmp).1
+}
+
+/// 1.4826 x MAD of `ids`' signed residuals to `pl` (at least 0.05 mm), around their median.
+fn plane_sigma(ids: &[usize], points: &[Oriented], pl: &Plane) -> f32 {
+    let mut res: Vec<f32> = ids.iter().map(|&i| pl.distance(points[i].0)).collect();
+    let med = median_of(&mut res);
+    let mut dev: Vec<f32> = res.iter().map(|r| (r - med).abs()).collect();
+    (1.4826 * median_of(&mut dev)).max(0.05)
+}
+
+/// [`PlaneFit`] for `points`; None for a degenerate set (fewer than 3 points).
+pub fn plane_of(points: &[Oriented]) -> Option<PlaneFit> {
+    if points.len() < 3 {
+        return None;
+    }
+    let mut hint = points.iter().map(|p| p.1).sum::<Vec3>().normalize_or_zero();
+    if hint == Vec3::ZERO {
+        hint = Vec3::Z;
+    }
+    let mut kept = vec![true; points.len()];
+    let mut ids: Vec<usize> = (0..points.len()).collect();
+    let mut pl = pca_plane(&ids, points, hint);
+    let mut sigma: f32;
+    for _ in 0..3 {
+        sigma = plane_sigma(&ids, points, &pl);
+        let limit = 3.0 * sigma;
+        let next: Vec<usize> = ids.iter().copied().filter(|&i| pl.distance(points[i].0).abs() <= limit).collect();
+        if next.len() < 3 {
+            break;
+        }
+        let changed = next.len() != ids.len();
+        for &i in &ids {
+            kept[i] = false;
+        }
+        for &i in &next {
+            kept[i] = true;
+        }
+        ids = next;
+        pl = pca_plane(&ids, points, pl.normal);
+        if !changed {
+            break;
+        }
+    }
+    sigma = plane_sigma(&ids, points, &pl);
+    let rms_mm = (ids.iter().map(|&i| pl.distance(points[i].0).powi(2)).sum::<f32>() / ids.len() as f32).sqrt();
+    Some(PlaneFit { plane: pl, kept, rms_mm, sigma_mm: sigma })
+}
+
+/// A robust cylinder fit to a whole point set. Candidate axes: the smallest-scatter direction of
+/// the normals (when they are usable) plus 12 directions in `plane`'s tangent plane; each gets an
+/// algebraic circle fit of the points projected square to it, the best RMS wins, then a
+/// Gauss-Newton refit and the same robust rounds as [`plane_of`]. None when no candidate fits or
+/// the result is a plane misread as a huge cylinder.
+#[derive(Debug, Clone)]
+pub struct CylinderFit {
+    /// A point on the axis.
+    pub point: Vec3,
+    /// Unit axis direction.
+    pub axis: Vec3,
+    /// Radius, mm.
+    pub radius: f32,
+    /// Per input point: kept by the robust rounds.
+    pub kept: Vec<bool>,
+    /// RMS of the kept points' residuals (distance to the axis minus the radius), mm.
+    pub rms_mm: f32,
+    /// The robust sigma of the kept residuals (1.4826 x MAD, at least 0.05 mm), mm.
+    pub sigma_mm: f32,
+}
+
+/// 1.4826 x MAD of `ids`' signed residuals to `cyl` (at least 0.05 mm), around their median.
+fn cyl_sigma(ids: &[usize], points: &[Oriented], cyl: &Cyl) -> f32 {
+    let mut res: Vec<f32> = ids.iter().map(|&i| cyl.distance(points[i].0) - cyl.r).collect();
+    let med = median_of(&mut res);
+    let mut dev: Vec<f32> = res.iter().map(|r| (r - med).abs()).collect();
+    (1.4826 * median_of(&mut dev)).max(0.05)
+}
+
+/// [`CylinderFit`] for `points`; `plane` is the plane fit of the same points (its tangent plane
+/// seeds the axis candidates). None when no cylinder explains the set.
+pub fn cylinder_of(points: &[Oriented], plane: &Plane) -> Option<CylinderFit> {
+    if points.len() < 6 {
+        return None;
+    }
+    let ids: Vec<usize> = (0..points.len()).collect();
+    let mut candidates: Vec<Vec3> = Vec::new();
+    // The normals' scatter: on a cylinder the normals are radial, so their smallest-scatter
+    // direction is the axis. Skipped when the normals are placeholders (all alike or zero).
+    let usable = points.iter().filter(|p| p.1.length() > 0.5).count();
+    if usable * 2 >= points.len() {
+        let scatter = scatter3(points.iter().map(|p| p.1.normalize_or_zero().as_dvec3()));
+        let (_, vecs) = eigen3(scatter);
+        let a = vec3_of(&vecs, 0);
+        if a != Vec3::ZERO {
+            candidates.push(a.normalize());
+        }
+    }
+    let (u, v) = ortho(plane.normal);
+    for k in 0..12 {
+        let ang = k as f32 / 12.0 * std::f32::consts::TAU;
+        candidates.push((u * ang.cos() + v * ang.sin()).normalize());
+    }
+    let rms_of = |c: &Cyl| (ids.iter().map(|&i| (c.distance(points[i].0) - c.r).powi(2)).sum::<f32>() / ids.len() as f32).sqrt();
+    let mut best: Option<(Cyl, f32)> = None;
+    for a in candidates {
+        let Some((q, r)) = circle_fit_axis(&ids, points, a) else { continue };
+        if !(1e-3..1e5).contains(&r) {
+            continue;
+        }
+        let c = Cyl { q, a, r };
+        let rms = rms_of(&c);
+        if best.map_or(true, |(_, b)| rms < b) {
+            best = Some((c, rms));
+        }
+    }
+    let (mut cyl, _) = best?;
+    // A plane misread as a cylinder: the radius dwarfs the set's extent.
+    let (mut lo, mut hi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
+    for p in points {
+        lo = lo.min(p.0);
+        hi = hi.max(p.0);
+    }
+    if cyl.r > 50.0 * (hi - lo).length() {
+        return None;
+    }
+    let mut kept = vec![true; points.len()];
+    let mut ids = ids;
+    let mut sigma: f32;
+    for _ in 0..3 {
+        sigma = cyl_sigma(&ids, points, &cyl);
+        let limit = 3.0 * sigma;
+        let next: Vec<usize> = ids.iter().copied().filter(|&i| (cyl.distance(points[i].0) - cyl.r).abs() <= limit).collect();
+        if next.len() < 6 {
+            break;
+        }
+        let changed = next.len() != ids.len();
+        for &i in &ids {
+            kept[i] = false;
+        }
+        for &i in &next {
+            kept[i] = true;
+        }
+        ids = next;
+        cyl = refit_cylinder(&ids, points, &cyl);
+        if !changed {
+            break;
+        }
+    }
+    sigma = cyl_sigma(&ids, points, &cyl);
+    let rms_mm = (ids.iter().map(|&i| (cyl.distance(points[i].0) - cyl.r).powi(2)).sum::<f32>() / ids.len() as f32).sqrt();
+    Some(CylinderFit { point: cyl.q, axis: cyl.a, radius: cyl.r, kept, rms_mm, sigma_mm: sigma })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

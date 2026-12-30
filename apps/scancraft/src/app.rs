@@ -974,6 +974,9 @@ pub struct ScanCraftApp {
     pub plane_cut: Option<crate::plane_cut::PlaneCutState>,
     /// The Select Points tool's marks and view cache while its card is open.
     pub select: Option<crate::app_select::SelectState>,
+    /// The Select Points brush size (points), kept for the session: closing the tool does not
+    /// forget it (`SelectState::new` reads it, the card's slider and `selbrush` write it).
+    pub select_brush_px: f32,
     /// The shown targets the last "Finding the table" job was started for. Cleared by
     /// `plane_cut_points_replaced` when a target's points are replaced (also while its job
     /// runs): `plane_cut_ready` reads the clearing as "the job's sample is old", and the
@@ -1428,6 +1431,7 @@ impl ScanCraftApp {
             solid_picking: None,
             plane_cut: None,
             select: None,
+            select_brush_px: 20.0,
             plane_cut_started: None,
             revealed_by_undo: (false, Vec::new()),
             proposal: None,
@@ -1796,6 +1800,26 @@ impl ScanCraftApp {
     // ------------------------------------------------------------------ device
 
     pub fn display_shading(&self) -> PointShading {
+        // A Select preview that paints into the points' colour bytes (repair tints, filled
+        // points teal) needs the vertex shading: the lit shading ignores vertex colours. A
+        // plain Delete preview keeps the user's shading (its red comes through the shader's
+        // mark pass in every mode).
+        if let Some(p) = self.shown_proposal() {
+            if matches!(&p.spec, crate::removal::Spec::Select { .. }) && p.parts.iter().any(|part| part.shows_colours) {
+                return PointShading::Vertex;
+            }
+        }
+        // Filled points the open Select Points tool paints teal outside a preview (after Apply
+        // cleared the marks) need the vertex shading too.
+        if self.tool == Some(crate::model::Tool::SelectPoints)
+            && self.select.as_ref().is_some_and(|s| {
+                s.teal
+                    .iter()
+                    .any(|(t, g, n, l)| l.is_some() && self.target_layer(*t).is_some_and(|layer| layer.generation == *g && layer.len() == *n))
+            })
+        {
+            return PointShading::Vertex;
+        }
         if !self.manual_point_shading && self.point_shading == PointShading::Lit
             && self.capture == Capture::Idle && self.object_picking.is_none() && self.shown_proposal().is_none() {
             let mut shown = self.passes.iter().filter(|p| p.layer.visible && p.layer.len() > 0);
@@ -4114,6 +4138,14 @@ impl ScanCraftApp {
         }
     }
 
+    /// A clean target's shown layer (points and their GPU copy).
+    pub fn target_layer(&self, target: CleanTarget) -> Option<&crate::model::CloudLayer> {
+        match target {
+            CleanTarget::Pass(id) => self.passes.iter().find(|p| p.id == id).map(|p| &p.layer),
+            CleanTarget::Merged => self.merged.as_ref().map(|m| &m.layer),
+        }
+    }
+
     pub fn target_name(&self, target: CleanTarget) -> String {
         match target {
             CleanTarget::Pass(id) => self.pass_name(id),
@@ -5858,8 +5890,8 @@ impl ScanCraftApp {
             Tool::SelectPoints => {
                 // The card stays open while the apply runs and when it refuses: the refusal asks
                 // the user to adjust the marks or "What goes", which needs the card and its marks
-                // (review finding 6). A successful apply closes it in `poll_jobs`, as the other
-                // Clean tools close on Apply.
+                // (review finding 6). A successful apply leaves it open with an empty selection
+                // (select_applied in poll_jobs), so several spots can be repaired in one visit.
                 self.apply_select();
                 return;
             }
@@ -6205,9 +6237,10 @@ impl ScanCraftApp {
                     }
                     self.say(Tone::Success, message);
                     // Select Points keeps its card open while its apply runs (run_tool); a
-                    // successful one closes it here, like the other Clean tools on Apply.
+                    // successful one leaves it open with an empty selection (the owner's request:
+                    // repair several spots in one visit), reset by `select_applied`.
                     if self.tool == Some(Tool::SelectPoints) {
-                        self.close_tool();
+                        self.select_applied();
                     }
                 }
                 JobResult::PlaneCut { cut, isolated, message, choose } => self.finish_plane_cut(cut, isolated, message, choose),

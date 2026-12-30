@@ -1796,3 +1796,26 @@ driver 71 + revopoint 213, app 1013 passed, Windows cross-check exit 0. No Windo
   before. Not tried live.
 - 2026-12-24/25 (agent pool, branch `agent/j-20261224-175000-b1eb`, simulator only) — **After-stop loop closure (`close_pass`) + review fixes** (`docs/reports/2026-12-24-close-turn.md`, review in §9): added `scancraft_refine::closure` (joint print+surface pair poses, per-view still-background stripping, shifted + cross-view rival check expanding to all loops on a sampled rival hit, `graph::solve` with firm consecutive same-session live steps at `live_step_sigma_mm = 0.1` mm, `min(4, loops)` hold-out folds + `single_overlap_drift` bound when no multi-turn cross-check exists, bit-exact 1 vs 6 threads), `--replay-pass --after-pass` (passed via `cli.after_pass`), and `examples/close_pass`. On 24 simulator scenes: `SC3` 0.86 -> 0.25 mm / 1.41° -> 0.27° p95, `HH_PRINT` 1.65 -> 0.55 mm p95 (3.0×), `SC2` and all 11 tracked repeat scenes (68–156 kf) bit-for-bit unchanged, 0/77 loops > 1°/2 mm, 600 stored frames in 0.81 s (+59.0 MB); all 14 rule ablations verified; reviewer's 3 centred printed vases improve 1.5×–2.5× (anchored and best-rigid), `RND_08` stays `AlreadyFits`, repeated `ap_random_20` (9/20 `Corrected`, 0/162 bad loops) and fresh `ap_random_fresh_20` (7/20 `Corrected`, 0/160 bad loops) have 0 regressions. Next: real POP 4 recordings and app UI wiring (`refine_pass` then `close_pass`).
 - 2026-12-30 (agent pool, branch `agent/l-20261230-094943-b559d87c8733`) — **Turntable passes without a found region leave out what stands still** (`crates/scancraft-slam/src/still.rs`, on for new Color/Feature passes in Hybrid HD and Full-field HD, a check box in Scan): only what is fused, shown and saved, tracking is the same to the last digit. Simulator, Color: background 84 -> 15-24 % (Hybrid HD), 94 -> 10-14 % (Full-field HD) while the tracker holds a whole turn, no part point taken. Feature follows the still things in the simulator, so the rule does nothing there. No real recording was used. Report: `docs/reports/2026-12-30-still-crop.md`.
+- 2026-12-29 (agent pool, branch `agent/j-20261229-223939-fded`) — **Select Points repairs: Flatten, Smooth, Fill Gap**
+  (`docs/reports/2026-12-29-repair-points.md`): the marked points move onto a fitted plane or cylinder (Auto suggests; a fit that does
+  not hold is refused with a sentence with numbers), the noise comes out along the normals (one strength; no shrink on a cylinder, no
+  step at the marked area's edge, a real step inside stays), and a gap inside the marks fills with points that continue the surroundings
+  at their spacing, with normals and colour (confidence 0.0, saved with the pass, dropped from the alignment input). Each action is a
+  preview first (marks orange by distance, filled teal; the view switches to vertex colours while such a preview shows), then Apply as
+  one undo step; unmarked points stay bit for bit the same; clouds without normals get them estimated near the marks. Fixed: the brush
+  size is kept for the session, "Rectangle" is not cut off in the mode row, the tool stays open with an empty selection after Apply.
+  Measured on synthetic patches: smooth 0.05→0.017 / 0.15→0.046 mm RMS (border like inside), fill within 0.02 mm of the truth, 200 k
+  marked points preview in under a second on 5 M points. Simulator and synthetic only; not tried on a real scanner. Open: filled points
+  show teal in every preview but not while the tool sits idle with a repair action and no marks.
+- 2026-12-30 (agent pool, branch `agent/j-20261229-223939-fded`, run 3) — **Review fixes for the Select Points repair**
+  (`docs/reports/2026-12-29-repair-points.md`, section "After the review"): all six findings of the independent review held and are
+  fixed, each with a regression test seen failing without the fix. Fill Gap now reads a reference surface (one robust quadric over the
+  marks) for its raster occupancy, so a back face, table or opposite wall behind the gap no longer refuses or cuts the fill, and uneven
+  points no longer join false gap cells into minutes-long components that added points beside the gap; a step across the gap is refused
+  (per-line height differences vote on two levels, and the shape check tries the quadric before the cubic with a tighter guard); the line
+  rule asks 4 of 8 axes so the air beside an inner corner stays empty; clouds without real normals are framed by their marked positions'
+  covariance instead of trusting mixed-sign estimated normals (genuinely two-faced markings are still refused by height); and filled
+  points stay teal while the Select Points tool is open, also right after Apply cleared the marks (`SelectState::teal`, drawn as a
+  fallback beside the proposal layer, vertex shading while it shows). Known limits (steps under ~0.3 mm, slot gaps over ~10 mm at the
+  default widest, walls thinner than the height tolerance) are stated in the report. Full workspace suite and the Windows cross-check
+  green; simulator and synthetic only, no real scanner or window.

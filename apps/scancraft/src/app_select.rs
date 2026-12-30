@@ -107,6 +107,14 @@ pub struct SelectState {
     pub depth_mm: f32,
     /// What Apply deletes.
     pub goes: Goes,
+    /// What Apply does with the marks.
+    pub action: crate::removal::SelectAction,
+    /// Flatten: the surface to fit.
+    pub surface: scancraft_align::repair::FlatSurface,
+    /// Smooth: the strength, 1-6.
+    pub strength: u32,
+    /// Fill: the widest gap to fill, mm.
+    pub widest_mm: f32,
     /// One entry per shown target, in the target's own point order.
     pub marks: Vec<TargetMarks>,
     /// Changes with every stroke; the proposal's key hashes it.
@@ -128,10 +136,18 @@ pub struct SelectState {
     pub stroke_job: Option<Receiver<Result<Vec<(CleanTarget, StrokeChange)>, String>>>,
     /// A background job failed; said once in the card.
     pub error: Option<String>,
+    /// Filled points (confidence 0) painted teal, kept per shown target so they stay visible
+    /// while the tool is open even when no preview shows them (after Apply cleared the marks):
+    /// (target, the layer generation and point count it was built for, the layer, or None when
+    /// the target has no filled points).
+    pub teal: Vec<(CleanTarget, u64, usize, Option<Arc<Vec<scancraft_render::GpuPoint>>>)>,
 }
 
 /// How long the camera must rest before the view cache is rebuilt.
 const REBUILD_DELAY: Duration = Duration::from_millis(150);
+/// The generation flag of a Select Points teal layer (bits 56-62 carry the other layers' flags;
+/// 57 is free), so the renderer re-uploads when the teal layer replaces a target's own.
+const TEAL_GENERATION_BIT: u64 = 1 << 57;
 /// A click picks the piece of the point this close to the cursor (points), the app's pick radius.
 const PICK_PX: f32 = 6.0;
 /// Points within this height of the target's table are the support, not part of a piece (mm).
@@ -140,13 +156,17 @@ const PIECE_MARGIN_MM: f32 = 0.5;
 const MAX_STROKES: usize = 64;
 
 impl SelectState {
-    fn new(targets: &[(CleanTarget, usize)], targets_key: u64, key: CacheKey) -> Self {
+    fn new(targets: &[(CleanTarget, usize)], targets_key: u64, key: CacheKey, brush_px: f32) -> Self {
         SelectState {
             mode: MarkMode::Brush,
-            brush_px: 20.0,
+            brush_px,
             front_only: true,
             depth_mm: select::LAYER_MM,
             goes: Goes::Marked,
+            action: crate::removal::SelectAction::Delete,
+            surface: scancraft_align::repair::FlatSurface::Auto,
+            strength: 3,
+            widest_mm: 20.0,
             marks: targets.iter().map(|(t, n)| TargetMarks { target: *t, marks: Arc::new(vec![0; *n]) }).collect(),
             marks_version: 0,
             strokes: Vec::new(),
@@ -159,6 +179,7 @@ impl SelectState {
             drag: None,
             stroke_job: None,
             error: None,
+            teal: Vec::new(),
         }
     }
 
@@ -168,6 +189,10 @@ impl SelectState {
             marks: Arc::new(SelectMarks {
                 version: self.marks_version,
                 goes: self.goes,
+                action: self.action,
+                surface: self.surface,
+                strength: self.strength,
+                widest_mm: self.widest_mm,
                 entries: self.marks.iter().map(|m| (m.target, Arc::clone(&m.marks))).collect(),
             }),
         }
@@ -210,13 +235,14 @@ impl SelectState {
 }
 
 impl ScanCraftApp {
-    /// Opens the tool: the marks start empty, one entry per shown target.
+    /// Opens the tool: the marks start empty, one entry per shown target. The brush size is the
+    /// session's (`ScanCraftApp::select_brush_px`), not reset with the tool.
     pub fn start_select(&mut self) {
         let targets = self.clean_targets();
         let lens = self.select_targets();
         let targets_key = self.select_targets_key(&targets, &lens);
         let key = self.select_cache_key(&targets, [0.0; 4]);
-        self.select = Some(SelectState::new(&lens, targets_key, key));
+        self.select = Some(SelectState::new(&lens, targets_key, key, self.select_brush_px));
     }
 
     /// The shown targets and their point counts.
@@ -255,6 +281,64 @@ impl ScanCraftApp {
         View { vp: self.camera.view_projection(), rect, scale: 2.0 * (self.camera.fov_y_rad * 0.5).tan() / rect[3].max(1.0) }
     }
 
+    /// Keeps the teal layers of the shown targets in step with their surfaces: a target whose
+    /// generation or point count changed gets its filled points (confidence 0) painted teal, so
+    /// they stay visible while the tool is open even when no preview shows them (after Apply
+    /// cleared the marks). Called every frame from `update_select`; the scan runs only for a
+    /// target whose surface changed.
+    fn refresh_teal_layers(&mut self, lens: &[(CleanTarget, usize)]) {
+        // Collect first: the layers are read here, the state written afterwards.
+        let mut wanted: Vec<(CleanTarget, u64, usize, Arc<PointCloud>, Arc<Vec<scancraft_render::GpuPoint>>)> = Vec::new();
+        for (t, _) in lens {
+            if let Some(l) = self.target_layer(*t) {
+                wanted.push((*t, l.generation, l.len(), Arc::clone(&l.cloud), Arc::clone(&l.gpu)));
+            }
+        }
+        let Some(s) = self.select.as_mut() else { return };
+        s.teal.retain(|(t, ..)| wanted.iter().any(|(w, ..)| w == t));
+        for (t, generation, len, cloud, gpu) in wanted {
+            if s.teal.iter().any(|(et, eg, el, _)| *et == t && *eg == generation && *el == len) {
+                continue;
+            }
+            let layer = if cloud.points.iter().any(|p| p.confidence == 0.0) {
+                // The GPU copy is built from the cloud in its order (a tinted copy too); rebuild
+                // it from the cloud only if a layer ever diverges.
+                let mut v: Vec<scancraft_render::GpuPoint> = if gpu.len() == cloud.points.len() {
+                    gpu.as_ref().clone()
+                } else {
+                    scancraft_render::gpu_points(&cloud)
+                };
+                for (p, g) in cloud.points.iter().zip(v.iter_mut()) {
+                    if p.confidence == 0.0 {
+                        g.color = removal::FILLED_COLOUR;
+                    }
+                }
+                Some(Arc::new(v))
+            } else {
+                None
+            };
+            match s.teal.iter_mut().find(|(et, ..)| *et == t) {
+                Some(e) => *e = (t, generation, len, layer),
+                None => s.teal.push((t, generation, len, layer)),
+            }
+        }
+    }
+
+    /// The layer that draws a shown target's filled points teal while Select Points is open and
+    /// no preview covers the target: (generation, points). None when the tool is closed, the
+    /// target has no filled points, or its surface changed since the layer was built.
+    pub fn select_teal_layer(&self, target: CleanTarget, generation: u64, len: usize) -> Option<(u64, Arc<Vec<scancraft_render::GpuPoint>>)> {
+        if self.tool != Some(Tool::SelectPoints) {
+            return None;
+        }
+        let s = self.select.as_ref()?;
+        let (_, g, n, layer) = s.teal.iter().find(|(t, ..)| *t == target)?;
+        if *g != generation || *n != len {
+            return None;
+        }
+        layer.as_ref().map(|l| (generation | TEAL_GENERATION_BIT, Arc::clone(l)))
+    }
+
     /// Keeps the tool's state in step with the camera and the shown targets, and finishes
     /// background work. Called every frame from the viewport with its rect (points).
     pub fn update_select(&mut self, rect: [f32; 4]) {
@@ -263,6 +347,7 @@ impl ScanCraftApp {
         }
         let targets = self.clean_targets();
         let lens = self.select_targets();
+        self.refresh_teal_layers(&lens);
         let targets_key = self.select_targets_key(&targets, &lens);
         let key = self.select_cache_key(&targets, rect);
         let now = Instant::now();
@@ -787,6 +872,35 @@ impl ScanCraftApp {
         }
     }
 
+    /// Sets the brush size (points) in the tool and in the session's memory of it.
+    pub fn set_select_brush_px(&mut self, px: f32) {
+        self.select_brush_px = px.clamp(4.0, 100.0);
+        if let Some(s) = self.select.as_mut() {
+            s.brush_px = self.select_brush_px;
+        }
+    }
+
+    /// After a successful Apply: the tool stays open with an empty selection (the brief), the
+    /// marks rebuilt for the surfaces as they are now. "What goes" returns to The marked points:
+    /// with Everything else and no marks the next preview would paint every point red.
+    pub fn select_applied(&mut self) {
+        let targets = self.clean_targets();
+        let lens = self.select_targets();
+        let targets_key = self.select_targets_key(&targets, &lens);
+        let key = self.select_cache_key(&targets, [0.0; 4]);
+        let Some(s) = self.select.as_mut() else { return };
+        s.marks = lens.iter().map(|(t, n)| TargetMarks { target: *t, marks: Arc::new(vec![0; *n]) }).collect();
+        s.strokes.clear();
+        s.drag = None;
+        s.cache = None;
+        s.cache_job = None;
+        s.stroke_job = None;
+        s.targets_key = targets_key;
+        s.last_key = key;
+        s.goes = Goes::Marked;
+        s.marks_version += 1;
+    }
+
     /// Apply: deletes what the preview shows, as one undo step. Refused when a target would be
     /// left with no points. Only "Everything else" sets the passes' object (`PassMeta::object_set`).
     pub fn apply_select(&mut self) {
@@ -798,8 +912,8 @@ impl ScanCraftApp {
             self.say(Tone::Warning, "Nothing shown to clean: show the passes to work on");
             return;
         }
-        let goes = match &spec {
-            Spec::Select { marks } => marks.goes,
+        let (goes, action) = match &spec {
+            Spec::Select { marks } => (marks.goes, marks.action),
             _ => return,
         };
         let current = self.current_proposal(&spec);
@@ -819,7 +933,12 @@ impl ScanCraftApp {
                 }
             }
             match removal::apply_result_for(&proposal, None) {
-                Ok((passes, merged, message)) => JobResult::Cleaned { passes, merged, message, decides_object: goes == Goes::EverythingElse },
+                Ok((passes, merged, message)) => JobResult::Cleaned {
+                    passes,
+                    merged,
+                    message,
+                    decides_object: action == crate::removal::SelectAction::Delete && goes == Goes::EverythingElse,
+                },
                 Err(why) => JobResult::NoChange(why),
             }
         });

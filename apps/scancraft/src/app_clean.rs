@@ -199,23 +199,33 @@ impl ScanCraftApp {
     /// counted: Apply then computes it itself).
     pub fn proposal_apply_blocked(&self, tool: Tool) -> Option<&'static str> {
         let spec = self.tool_spec(tool)?;
-        // Select Points: no marks means nothing to delete (or, with Everything else, nothing to
-        // keep) — said whether or not the preview is counted yet.
+        // Select Points: no marks means nothing to work on (or, with Delete + Everything else,
+        // nothing to keep) — said whether or not the preview is counted yet.
         if let Spec::Select { marks } = &spec {
             let any = marks.entries.iter().any(|(_, bits)| bits.iter().any(|b| *b != 0));
             if !any {
-                return Some(match marks.goes {
-                    Goes::Marked => "No points marked",
-                    Goes::EverythingElse => "Nothing marked to keep: mark the points that stay",
+                return Some(if marks.action == crate::removal::SelectAction::Delete && marks.goes == Goes::EverythingElse {
+                    "Nothing marked to keep: mark the points that stay"
+                } else {
+                    "No points marked"
                 });
             }
         }
+        // A refused preview (a repair that does not hold) blocks Apply; the card shows its sentence.
+        let key = removal::key(&spec, &self.proposal_inputs(&spec));
+        if self.proposal_failed.as_ref().is_some_and(|(k, _)| *k == key) {
+            return Some("The preview was refused: see the message in the card");
+        }
         let p = self.current_proposal(&spec)?;
-        (!p.parts.iter().any(|part| part.changes())).then_some(match spec {
+        (!p.parts.iter().any(|part| part.changes())).then_some(match &spec {
             Spec::Downsample { .. } => "Nothing to merge at this voxel size",
             Spec::Crop { .. } => "Nothing is outside the box",
             Spec::Strays => "No strays found",
-            Spec::Select { .. } => "No points marked",
+            Spec::Select { marks } => match marks.action {
+                crate::removal::SelectAction::Delete => "No points marked",
+                crate::removal::SelectAction::Fill => "No gap inside the marks",
+                _ => "Nothing moves at these settings",
+            },
             _ => "Nothing to delete at these settings",
         })
     }

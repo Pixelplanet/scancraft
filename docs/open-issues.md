@@ -1692,10 +1692,25 @@ nothing and the owner aligned the passes by hand-made offset clouds.
    **Select Points** on Clean marks points by hand (Brush, Lasso, Rectangle, Piece) and deletes
    the marked ones or everything else, with the shared red preview and count, Front only or
    Through, Grow / Shrink / Invert / Clear, Ctrl+Z for the last stroke, Apply as one undo step;
-   the points that stay keep position, normal, colour and observation count bit for bit. *Still
-   open:* move along the normal, flatten to a fitted plane or cylinder, smooth, fill a selected
-   gap with a fitted patch, mark a region "keep" or "ignore" for the mesher; Select Points not
-   tried on a real scanner; §4.7 untouched.
+   the points that stay keep position, normal, colour and observation count bit for bit.
+   *Done 2026-12-29 (branch `agent/j-20261229-223939-fded`, [report](reports/2026-12-29-repair-points.md)):*
+   **Flatten, Smooth, Fill Gap** as actions of the same tool: the marked points move onto a fitted
+   plane or cylinder (Auto suggests; a fit that does not hold is refused with a sentence with
+   numbers), the noise comes out along the normals with one strength setting (no shrink on a
+   cylinder, no step at the marked area's edge, a real step inside stays), and a gap inside the
+   marks fills with points that continue the surroundings at their spacing, with normals and
+   colour. Each is a preview first (marked points orange, brighter by how far they move; filled
+   teal), then Apply as one undo step; unmarked points stay bit for bit the same; clouds without
+   normals get them estimated near the marks. Filled points carry confidence 0.0, are saved with
+   the pass (survive save, open, undo) and are dropped from the alignment input. Also fixed: the
+   brush size is kept for the session, long button labels get their width ("Rectangle" is not cut
+   off), and the tool stays open with an empty selection after Apply. Measured on synthetic
+   patches (report): smooth cuts noise 0.05→0.017 / 0.15→0.046 mm RMS, border like inside; fill
+   sits within 0.02 mm of the truth; 200 k marked points preview in under a second on 5 M points.
+   *Still open:* move along the normal, mark a region "keep" or "ignore" for the mesher; filled
+   points show teal in every preview and while the tool sits idle with Delete, but with a repair
+   action and no marks (right after Apply) no preview is up and they render as ordinary points
+   until the next mark; Select Points not tried on a real scanner; §4.7 untouched.
 
 All four need the commands to exist as undoable app commands first (`ai-agent-tools.md` §1.2);
 items 3 and 4 are useful without any AI.
