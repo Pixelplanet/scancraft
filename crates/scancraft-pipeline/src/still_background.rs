@@ -36,20 +36,18 @@ const COHERENT_RADIUS_PX: f32 = 64.0;
 const COHERENT_COS: f32 = 0.7;
 /// The alarm needs this many suspicious intervals in one run.
 const ALARM_INTERVALS: usize = 3;
-/// ... spanning at least this much device time ...
-const ALARM_SPAN_MS: u64 = 800;
+/// ... spanning at least this much device time (three intervals at the short gap span ~400 ms;
+/// a pass that follows the still background often loses on its own after a second, and the
+/// notice judges only while the pass claims to track).
+const ALARM_SPAN_MS: u64 = 350;
 /// ... with at least this much summed flow.
 const ALARM_FLOW_PX: f32 = 30.0;
 /// A run whose centroid shifts along the flow by more than this fraction of the summed mean flow
 /// is a passer-by crossing the view, not a part turning in place.
 const WALKER_SHIFT: f32 = 0.4;
-/// The pose explains a match when the old pixel lies this close to the segment the pose change
-/// sweeps (at least 3 px, or 30 % of the flow).
+/// The pose explains a match with a measured depth when the point carried through the pose
+/// change lands this close to the reference pixel.
 const EXPLAINED_PX: f32 = 3.0;
-const EXPLAINED_FLOW_FRACTION: f32 = 0.3;
-/// The segment is swept between these depths, mm (the scanner's whole working range).
-const SWEEP_NEAR_MM: f32 = 80.0;
-const SWEEP_FAR_MM: f32 = 1500.0;
 /// Sampling gaps, ms of device time. An interval too weak to judge grows the gap (a far or
 /// slowly turning part moves few pixels a frame, so its motion needs a longer baseline to see),
 /// up to this much; too few matches keep it short (fast motion breaks matching, and those
@@ -249,7 +247,14 @@ impl StillBackground {
     /// Feeds one frame. `depth` is the frame's uncropped depth image (Full-field: the device's;
     /// Hybrid HD: the host stereo's, before any crop). Returns [`Verdict::Quiet`] on frames that
     /// are not sampled. While held, only a frame with a depth image can release the pass.
-    pub fn observe_frame(&mut self, frame: &SensorFrame, pose: Transform, depth: Option<&DepthMap>) -> Verdict {
+    pub fn observe_frame(&mut self, frame: &SensorFrame, pose: Transform, depth: Option<&DepthMap>, tracking: bool) -> Verdict {
+        if !self.held && !tracking {
+            // The notice judges a pass that says it tracks. A pass that already says it is lost
+            // needs no notice, and judging there alarms on honest scenes whose tracker lost for
+            // other reasons (a textureless part the host stereo cannot see, say).
+            self.run = Run::default();
+            return Verdict::Quiet;
+        }
         if frame.timestamp_ms < self.last_sample_ms + self.gap_ms {
             return if self.held { Verdict::Held { distance_mm: self.distance_mm } } else { Verdict::Quiet };
         }
@@ -392,7 +397,6 @@ impl StillBackground {
     fn judge(&mut self, reference: &Reference, sample: &Sample) -> Verdict {
         let matches = match_matches(reference, sample);
         self.last_few_matches = matches.len() < GAP_MIN_MATCHES;
-        let n_matches = matches.len();
         let moved: Vec<(Vec2, Vec2, Vec2)> = matches
             .into_iter()
             .filter(|(_, _, flow)| flow.length() >= MOVED_PX)
@@ -409,24 +413,28 @@ impl StillBackground {
         let view = DepthView::new(&sample.picture, depth);
         let relative = compose(&reference.pose.inverse(), &sample.pose);
         let mut blind = 0usize;
-        let mut explained = 0usize;
+        let mut in_range = 0usize;
+        let mut verified = 0usize;
         let mut mbu: Vec<(Vec2, Vec2, Option<f32>)> = Vec::new();
         for &(px, ref_px, flow) in &moved {
             let raw = view.at(px);
-            let is_blind = raw.is_none_or(|d| d < self.min_mm || d > self.max_mm);
-            let expl = is_explained(reference, sample, px, ref_px, flow, &relative);
-            if is_blind {
-                blind += 1;
-            }
-            if expl {
-                explained += 1;
-            }
-            if is_blind && !expl {
-                mbu.push((px, flow, raw));
+            match raw {
+                Some(d) if d >= self.min_mm && d <= self.max_mm => {
+                    in_range += 1;
+                    if pose_explains_at_depth(reference, sample, px, ref_px, d, &relative) {
+                        verified += 1;
+                    }
+                }
+                _ => {
+                    blind += 1;
+                    mbu.push((px, flow, raw));
+                }
             }
         }
-        // The pose explains the picture motion: honest movement of the scanner.
-        if explained >= PROOF_MATCHES {
+        // The pose is proven by the matches whose depth can be checked: the scanner moved, and
+        // the picture motion is what that move predicts at the measured depths. A match without
+        // depth in range cannot prove anything either way.
+        if in_range >= PROOF_MATCHES && verified * 2 >= in_range {
             return Verdict::Honest;
         }
         // The moving surface has depth in range: the part is where the depth is.
@@ -434,10 +442,7 @@ impl StillBackground {
             return Verdict::Honest;
         }
         let coherent = count_coherent(&mbu);
-        let suspicious = mbu.len() >= MIN_SUSPICIOUS
-            && blind * 2 >= moved.len()
-            && explained * 2 < moved.len()
-            && coherent >= MIN_SUSPICIOUS;
+        let suspicious = mbu.len() >= MIN_SUSPICIOUS && coherent >= MIN_SUSPICIOUS;
         if !suspicious {
             self.run.failed += 1;
             if self.run.failed >= MAX_FAILED {
@@ -575,37 +580,22 @@ impl<'a> DepthView<'a> {
     }
 }
 
-/// Whether the pose change from the reference to the sample explains a match: the reference pixel
-/// lies near the segment the current pixel's ray sweeps through the pose change.
-fn is_explained(
+/// Whether the pose change from the reference to the sample explains a match whose depth is
+/// measured: the current pixel's point at its measured depth, carried through the pose change
+/// into the reference frame, lands on the reference pixel.
+fn pose_explains_at_depth(
     reference: &Reference,
     sample: &Sample,
     px: Vec2,
     ref_px: Vec2,
-    flow: Vec2,
+    depth_mm: f32,
     relative: &Transform,
 ) -> bool {
-    let near = sample.picture.unproject(px, SWEEP_NEAR_MM);
-    let far = sample.picture.unproject(px, SWEEP_FAR_MM);
-    let (Some(a), Some(b)) = (
-        reference.picture.project(relative.transform_point3(near)),
-        reference.picture.project(relative.transform_point3(far)),
-    ) else {
+    let p = sample.picture.unproject(px, depth_mm);
+    let Some(a) = reference.picture.project(relative.transform_point3(p)) else {
         return false;
     };
-    let tol = EXPLAINED_PX.max(EXPLAINED_FLOW_FRACTION * flow.length());
-    dist_to_segment(ref_px, a, b) <= tol
-}
-
-/// The distance from `p` to the segment `a`-`b`.
-fn dist_to_segment(p: Vec2, a: Vec2, b: Vec2) -> f32 {
-    let ab = b - a;
-    let len2 = ab.length_squared();
-    if len2 < 1e-6 {
-        return (p - a).length();
-    }
-    let t = ((p - a).dot(ab) / len2).clamp(0.0, 1.0);
-    (p - (a + ab * t)).length()
+    (a - ref_px).length() <= EXPLAINED_PX
 }
 
 /// How many of the moved, blind, unexplained matches have neighbours moving alike.
@@ -794,28 +784,37 @@ mod tests {
         );
     }
 
-    /// Every feature forced blind (no depth anywhere), but the pose explains the motion: a
-    /// handheld scanner over a scene the depth does not reach. The pose proof must keep it quiet.
+    /// A handheld scanner turns over a still scene inside the depth range: every feature has a
+    /// measured depth and moves exactly as the pose change predicts at that depth. The pose proof
+    /// must keep it quiet.
     #[test]
-    fn all_blind_but_pose_explains_is_honest() {
+    fn pose_verified_by_measured_depth_is_honest() {
         let base = grid(40, 20.0);
+        let pic = Picture::Ir { intrinsics: intrinsics(), size: (640, 512) };
+        let mut pixels: Vec<Vec2> = base.iter().map(|&(_, px)| px).collect();
+        let ids: Vec<u64> = base.iter().map(|&(id, _)| id).collect();
         let mut samples = Vec::new();
+        let mut prev_pose = identity();
         for k in 0..12u64 {
-            // The scanner turns; the features move as the pose predicts. No depth anywhere.
             let angle = (k as f32 * 2.0).to_radians();
-            let pose = Transform::from_rotation_translation(
-                glam::Quat::from_rotation_z(angle),
-                Vec3::ZERO,
-            );
-            // Features move left as the scanner turns right (a still world seen from a turning
-            // scanner): the pose change explains the flow.
-            let flow = Vec2::new(-500.0 * angle.tan(), 0.0);
-            samples.push(sample(k * 200, &moved(&base, flow), pose, 0.0));
+            let pose = Transform::from_rotation_translation(glam::Quat::from_rotation_z(angle), Vec3::ZERO);
+            if k > 0 {
+                // Carry the previous pixels through the pose change at their measured depth:
+                // where the same world points appear in this sample's picture.
+                let relative = compose(&prev_pose.inverse(), &pose).inverse();
+                pixels = pixels
+                    .iter()
+                    .map(|&px| pic.project(relative.transform_point3(pic.unproject(px, 400.0))).unwrap_or(px))
+                    .collect();
+            }
+            let features: Vec<(u64, Vec2)> = ids.iter().cloned().zip(pixels.iter().cloned()).collect();
+            samples.push(sample(k * 200, &features, pose, 400.0));
+            prev_pose = pose;
         }
         let verdicts = run(samples);
         assert!(
             !verdicts.iter().any(|v| matches!(v, Verdict::Alarm { .. })),
-            "a pose-explained motion must not alarm even with no depth, got {verdicts:?}"
+            "a pose-verified motion must not alarm, got {verdicts:?}"
         );
     }
 }

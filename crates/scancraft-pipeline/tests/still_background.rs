@@ -58,10 +58,6 @@ struct Rendered {
     truths: Vec<Transform>,
 }
 
-fn render(light: LightSource, step_deg: f32, distance_mm: f32, box_mm: [f32; 2]) -> Rendered {
-    render_n(light, step_deg, distance_mm, box_mm, FRAMES)
-}
-
 /// The same, with this many frames. A far or slowly turning part needs a longer pass for its
 /// motion to accumulate enough flow to notice (real passes run minutes, not seconds).
 fn render_n(light: LightSource, step_deg: f32, distance_mm: f32, box_mm: [f32; 2], frames: u64) -> Rendered {
@@ -408,7 +404,10 @@ fn the_case_reproduces() {
     }
 }
 
-/// With the notice on, the same cases must be noticed and stop tracking wrongly.
+/// With the notice on, the Full-field HD cases must be noticed and stop tracking wrongly.
+/// Hybrid HD is excluded on purpose (see `still_background_default`): its host stereo works
+/// inside the same window, so an out-of-range part and a textureless part inside it leave the
+/// same signature — the gate refuses the notice there, which this pins.
 #[test]
 fn the_case_is_noticed() {
     for (name, dist, box_mm, frames) in [
@@ -416,28 +415,33 @@ fn the_case_is_noticed() {
         ("far-box", 750.0, [45.0, 120.0], FRAMES_FAR),
     ] {
         for light in [LightSource::FullFieldHd, LightSource::HybridHd] {
-        let rendered = render_n(light, 1.0, dist, box_mm, frames);
-        let p = run_pass(light, TrackingMode::Color, &rendered, 1, true);
-        eprintln!(
-            "{name} {light:?}: tracked {} wrong {} lost {} noticed {:?} first_wrong {:?} oor_frames {}",
-            p.tracked, p.wrong, p.lost, p.noticed, p.first_wrong, p.out_of_range_frames
-        );
-        assert!(p.noticed.is_some(), "{name} {light:?}: the notice must fire");
-        if let (Some(noticed), Some(first_wrong)) = (p.noticed, p.first_wrong) {
-            assert!(first_wrong < noticed, "{name} {light:?}: wrong frames only before the notice");
-        }
-        // The hold must keep the notice on every frame after the alarm, not just the alarm frame.
-        assert!(
-            p.out_of_range_frames > 1,
-            "{name} {light:?}: only {} frame(s) carry the notice; the hold is not keeping the pass lost",
-            p.out_of_range_frames
-        );
+            let rendered = render_n(light, 1.0, dist, box_mm, frames);
+            let p = run_pass(light, TrackingMode::Color, &rendered, 1, true);
+            eprintln!(
+                "{name} {light:?}: tracked {} wrong {} lost {} noticed {:?} first_wrong {:?} oor_frames {}",
+                p.tracked, p.wrong, p.lost, p.noticed, p.first_wrong, p.out_of_range_frames
+            );
+            if light == LightSource::HybridHd {
+                assert!(p.noticed.is_none(), "{name} {light:?}: the gate must refuse the notice on Hybrid HD");
+                continue;
+            }
+            assert!(p.noticed.is_some(), "{name} {light:?}: the notice must fire");
+            if let (Some(noticed), Some(first_wrong)) = (p.noticed, p.first_wrong) {
+                assert!(first_wrong < noticed, "{name} {light:?}: wrong frames only before the notice");
+            }
+            // The hold must keep the notice on every frame after the alarm, not just the alarm frame.
+            assert!(
+                p.out_of_range_frames > 1,
+                "{name} {light:?}: only {} frame(s) carry the notice; the hold is not keeping the pass lost",
+                p.out_of_range_frames
+            );
         }
     }
 }
 
-/// The notice runs only where it should: turntable Color / Feature on Full-field HD or Hybrid HD.
-/// Marker modes are unchanged and handheld passes never run it.
+/// The notice runs only where it should: turntable Color / Feature on Full-field HD. Hybrid HD
+/// is refused (host stereo cannot tell an out-of-range part from a textureless one), marker
+/// modes are unchanged and handheld passes never run it.
 #[test]
 fn the_notice_runs_only_where_it_should() {
     use scancraft_driver::TurntableMode;
@@ -446,11 +450,13 @@ fn the_notice_runs_only_where_it_should() {
         color_texture: true,
         ..ScanConfig::default()
     };
-    for light in [LightSource::FullFieldHd, LightSource::HybridHd] {
-        for tracking in [TrackingMode::Color, TrackingMode::Feature] {
-            let cfg = ScanConfig { light, tracking, ..turntable };
-            assert!(scancraft_pipeline::still_background_default(&cfg), "{light:?} {tracking:?}");
-        }
+    for tracking in [TrackingMode::Color, TrackingMode::Feature] {
+        let cfg = ScanConfig { light: LightSource::FullFieldHd, tracking, ..turntable };
+        assert!(scancraft_pipeline::still_background_default(&cfg), "FullFieldHd {tracking:?}");
+    }
+    for tracking in [TrackingMode::Color, TrackingMode::Feature] {
+        let cfg = ScanConfig { light: LightSource::HybridHd, tracking, ..turntable };
+        assert!(!scancraft_pipeline::still_background_default(&cfg), "HybridHd {tracking:?} must be refused");
     }
     for tracking in [TrackingMode::Marker, TrackingMode::GlobalMarker] {
         let cfg = ScanConfig { tracking, ..turntable };
@@ -520,7 +526,12 @@ fn honest_cases() -> Vec<(&'static str, MockMotion)> {
 fn honest_scenes_stay_quiet() {
     let mut failures = 0;
     for (name, m) in honest_cases() {
+        // Full-field HD runs the notice; Hybrid HD is refused by the gate, so one Hybrid row
+        // pins that the counts are identical with the rule on and off (the notice never runs).
         for light in [LightSource::FullFieldHd, LightSource::HybridHd] {
+            if light == LightSource::HybridHd && name != "turn-1" {
+                continue;
+            }
             let rendered = render_cfg(&config(light, TrackingMode::Color), &m);
             for tracking in [TrackingMode::Color, TrackingMode::Feature] {
                 // The detector reads the same pictures whatever the tracking mode; Feature runs
@@ -528,8 +539,14 @@ fn honest_scenes_stay_quiet() {
                 if tracking == TrackingMode::Feature && !matches!(name, "turn-1" | "still-start" | "sway") {
                     continue;
                 }
+                if light == LightSource::HybridHd && tracking == TrackingMode::Feature {
+                    continue;
+                }
                 let cfg = config(light, tracking);
                 for seed in [1u64, 2] {
+                    if light == LightSource::HybridHd && seed == 2 {
+                        continue;
+                    }
                     let off = run_pass_cfg(&cfg, &rendered, seed, false);
                     let on = run_pass_cfg(&cfg, &rendered, seed, true);
                     let same = (off.tracked, off.wrong, off.lost, off.idle, off.skipped)
@@ -575,7 +592,7 @@ fn cost_per_frame() {
                 let t0 = std::time::Instant::now();
                 for (k, frame) in rendered.frames.iter().enumerate() {
                     let pose = if still_pose { rendered.truths[0] } else { rendered.truths[k] };
-                    sb.observe_frame(frame, pose, frame.depth.as_ref());
+                    sb.observe_frame(frame, pose, frame.depth.as_ref(), true);
                 }
                 best = best.min(t0.elapsed().as_secs_f64() * 1000.0 / rendered.frames.len() as f64);
             }

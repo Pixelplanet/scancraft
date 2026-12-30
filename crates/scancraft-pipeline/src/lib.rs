@@ -1280,7 +1280,7 @@ impl PassPipeline {
         if self.still_background.as_ref().is_some_and(|sb| sb.held()) {
             let depth = if self.still_background_frame_depth { frame.depth.as_ref() } else { None };
             let sb = self.still_background.as_mut().unwrap();
-            if sb.observe_frame(frame, tracker.current_pose, depth) != StillBackgroundVerdict::Release {
+            if sb.observe_frame(frame, tracker.current_pose, depth, false) != StillBackgroundVerdict::Release {
                 let mut status = tracker.skip_frame_as_lost();
                 status.state = TrackingState::Lost;
                 status.out_of_range = Some(scancraft_slam::OutOfRange { distance_mm: sb.distance_mm() });
@@ -1592,7 +1592,8 @@ impl PassPipeline {
             if let Some(id) = status.keyframe {
                 sb.note_keyframe(id);
             }
-            if let StillBackgroundVerdict::Alarm { distance_mm } = sb.observe_frame(frame, status.current_pose, depth) {
+            let tracking = matches!(status.state, TrackingState::Tracking | TrackingState::Slow);
+            if let StillBackgroundVerdict::Alarm { distance_mm } = sb.observe_frame(frame, status.current_pose, depth, tracking) {
                 let ids = sb.take_pending_keyframes();
                 if !ids.is_empty() {
                     let flags: Vec<(u64, bool)> = ids.iter().map(|&id| (id, true)).collect();
@@ -1907,13 +1908,19 @@ pub struct PipelineOptions {
 
 /// Whether a new capture with `config` runs the still-background notice
 /// ([`PipelineOptions::still_background`]): every turntable pass that tracks by Color or Feature
-/// on Full-field HD or Hybrid HD, the modes the five recordings of 2026-12-15 were made with.
-/// Marker modes are unchanged, and handheld passes never run it (a scanner moved by hand explains
-/// its pictures' motion by its pose).
+/// on Full-field HD. Marker modes are unchanged, and handheld passes never run it (a scanner
+/// moved by hand explains its pictures' motion by its pose).
+///
+/// Hybrid HD is left out on purpose, measured on the simulator
+/// (`docs/reports/2026-12-29-still-background.md`): its depth comes from host stereo inside the
+/// same depth window, so a part outside the window and a textureless part inside it both leave
+/// the moving matches without depth — the signatures are identical, and any rule that alarms on
+/// one false-alarms on the other. Full-field HD's structured light measures a textureless part
+/// inside the window, so there the signature is sound.
 pub fn still_background_default(config: &ScanConfig) -> bool {
     config.turntable_mode.is_turntable()
         && matches!(config.tracking, TrackingMode::Color | TrackingMode::Feature)
-        && matches!(config.light, LightSource::FullFieldHd | LightSource::HybridHd)
+        && config.light == LightSource::FullFieldHd
 }
 
 /// Whether a new capture with `config` tracks by [`PipelineOptions::wide_dots`]: every one that
@@ -2225,7 +2232,7 @@ pub fn pipeline_with(config: &ScanConfig, min_mm: f32, max_mm: f32, options: &Pi
     if matches!(config.tracking, TrackingMode::Marker | TrackingMode::GlobalMarker) {
         depth.expect_markers();
     }
-    // The still-background notice judges Hybrid HD depth before the turntable crop masks it.
+    // The still-background notice judges the depth before the turntable crop masks it.
     let still_background_on = options.still_background && still_background_default(config);
     // Turntable capture: only the object on the turntable is tracked and fused.
     let mut depth: Box<dyn DepthSource> = match config.turntable_mode {
