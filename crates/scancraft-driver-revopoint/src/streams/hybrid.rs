@@ -176,7 +176,7 @@ impl ModeStream for Hybrid {
 
     fn to_sensor_frame(&mut self, decoded: DecodedFrame, frame_index: u64) -> Option<SensorFrame> {
         let mut stripes = decoded.extra_planes;
-        if stripes.len() != 8 || !signal_present(&stripes, frame_index > 1) {
+        if stripes.len() != 8 || !signal_present(&stripes) {
             return None;
         }
         let right = stripes.split_off(4);
@@ -194,11 +194,12 @@ impl ModeStream for Hybrid {
     }
 }
 
-// Keep the cold-start veto. Once lit, a small part can have clear fringes in
-// both views even when the background pulls the whole-image average below 3.
-fn signal_present(stripes: &[RgbImage], warmed: bool) -> bool {
-    fringe_modulation(&stripes[..4]) >= MIN_FRINGE_MODULATION
-        || (warmed && local_signal(&stripes[..4]) && local_signal(&stripes[4..]))
+// A small part can have clear fringes in both views even when the background pulls the whole-image
+// average below 3, from the first lit frame on. Asking the average of the first frame alone kept a
+// scan of one part on a black table from ever starting (live 2026-12-30: 1776 of 1776 frames refused).
+// The dark warm-up frames have no lit tile in either view (0 in 18 recordings, lit frames 36 and more).
+fn signal_present(stripes: &[RgbImage]) -> bool {
+    fringe_modulation(&stripes[..4]) >= MIN_FRINGE_MODULATION || (local_signal(&stripes[..4]) && local_signal(&stripes[4..]))
 }
 
 fn local_signal(images: &[RgbImage]) -> bool {
@@ -245,14 +246,33 @@ mod tests {
     use crate::streams::test_link::logged;
 
     #[test]
-    fn small_lit_part_requires_both_views_after_warmup() {
+    fn small_lit_part_requires_both_views() {
         let mut stripes = vec![RgbImage { width: 640, height: 512, channels: 1, data: vec![0; 640 * 512] }; 8];
-        assert!(!signal_present(&stripes, true));
+        assert!(!signal_present(&stripes));
         stripes[0].data[..32 * 640].fill(20);
-        assert!(!signal_present(&stripes, true));
+        assert!(!signal_present(&stripes));
         stripes[4].data[..32 * 640].fill(20);
-        assert!(!signal_present(&stripes, false));
-        assert!(signal_present(&stripes, true));
+        assert!(signal_present(&stripes));
+    }
+
+    /// Live 2026-12-30: a game controller on a black table, nothing behind it. The whole-image
+    /// average stayed below the limit, so no frame was ever the first one and the scan never began.
+    #[test]
+    fn a_scan_of_one_part_on_a_black_table_starts() {
+        let mut mode = Hybrid::new(ObjectType::General, crate::streams::test_link::calibration()).unwrap();
+        let image = |v: u8| RgbImage { width: WIDTH, height: HEIGHT, channels: 1, data: vec![v; (WIDTH * HEIGHT) as usize] };
+        let packet = |lit: bool| {
+            let mut stripes = vec![image(8); 8];
+            if lit {
+                // About 40 of 320 tiles, as the controller filled them.
+                for i in [0, 4] {
+                    stripes[i].data[..64 * WIDTH as usize].fill(26);
+                }
+            }
+            DecodedFrame { ir_left: image(8), ir_right: image(8), extra_planes: stripes, device_counter: 1, depth: None, imu: None, slots_rectified: false, key: None }
+        };
+        assert!(mode.to_sensor_frame(packet(false), 1).is_none(), "the projector is still warming up");
+        assert!(mode.to_sensor_frame(packet(true), 1).is_some(), "the first lit frame starts the scan");
     }
 
     fn strs(v: &[&str]) -> Vec<String> {
