@@ -270,3 +270,106 @@ Also taken and looked at, not committed to keep the folder small: `S02_flatten_p
 - Ignored measurements: `repair_table` (scancraft-align) and `select_repair_speed` (app) — the
   numbers in the Measurements and Speed sections above.
 - Screenshots: one `--auto` run, all 12 looked at (section above).
+
+## After the review (2026-12-30)
+
+The independent review of this work found 6 problems (1 high, 2 medium, 3 low; its branch
+`agent/j-20261229-223940-17a6`). All six held in the code. Each is fixed with a regression test
+seen failing on the previous code (fix reverted, test run, fix restored): the library tests in
+`82053da4`, the app test in `592e997e`.
+
+1. **High — a surface behind the gap blocked the fill.** Held: a raster cell counted as
+   occupied when *any* near point projected near it, with no height, facing or layer check, so
+   a back face, a table under the part or an opposite wall refused the fill or cut it short —
+   and the message's advice ("widen Widest gap") made it worse by searching deeper. Fixed:
+   occupancy now reads a reference surface — one robust quadric fitted over all the marks; a
+   near point occupies its cell only within `tol_h` (0.75-2 mm, from the fit's RMS) of that
+   surface, and the exact distance check runs only against on-surface points. A face behind the
+   gap sits off the reference surface and no longer blocks anything. Test:
+   `fill_ignores_the_surface_behind_the_gap` (plate with a back face 1.5/3 mm behind, gaps
+   6/15 mm, even and jittered points: every case refused or half-filled before; now fills
+   inside the gap on the front face, |z| < 0.2 mm).
+
+2. **Medium — minutes-long previews on uneven points, points added where there is no gap.**
+   Held: the same root cause — on unevenly spaced points many cells inside intact surface hold
+   no projecting point and read as "gap", joining into huge components; the per-component loops
+   (cells x neighbourhood, piece pairs, marks x cells) then took minutes (the reviewer measured
+   234 s for 197 k marks) and added points all over the marked area. Fixed by the same occupancy
+   change: intact surface blocks its cells, so no false components exist. (The proposal job
+   still has no cancel of its own; with the false components gone there is no minutes-long job
+   left to cancel.) Test: `fill_on_uneven_points_stays_in_the_gap_and_is_fast` (jittered 0.3 mm
+   grid, 10 mm round hole: every filled point inside the real gap and within 0.15 mm of the
+   surface, under 10 s).
+
+3. **Medium — two layers bridged with a ramp.** Held: the layer check compared only pieces that
+   overlap in the picture, and the cubic fitted an S-shaped ramp between two levels that passed
+   the 0.15 mm shape check. Fixed: (a) for every gap cell the height difference of the marks on
+   each qualifying line is collected in two orientations (the line's canonical direction, and
+   away from the frame's origin); a component whose sides differ by a consistent median over
+   0.3 mm (at least 80 % of the clear samples sharing its sign) is refused — "The marked points
+   lie on two levels X mm apart: mark one level's gap at a time."; (b) the shape error is
+   computed against the quadric first, and the cubic is accepted only when clearly better and
+   within 0.5 + 2 rms of the quadric over the gap cells (was 1.0 + 4 rms), so a ramp can no
+   longer rescue a step. Tests: `fill_refuses_a_step_across_the_gap` (slots of 6/10 mm with
+   0.5-5 mm steps and round boss-in-plate annuli of 6/10 mm with 2-5 mm steps: every case
+   bridged before, all refused with numbers now).
+
+4. **Low — "Two faces are marked" on clouds without normals.** Held: the estimated normals
+   carry mixed signs on open wavy or saddle-shaped sheets and the fill trusted the signs.
+   Fixed: with `real_normals == false` the frame comes from the marked points — the smallest
+   eigenvector of their covariance, oriented by the mean normal — and the sign checks are
+   skipped; the height checks still refuse a genuinely two-faced marking. Tests:
+   `fill_works_with_estimated_normals_of_mixed_sign` (saddle with the sign flipped on one half:
+   refused before, fills on the truth now) and `fill_still_refuses_two_faces_without_real_normals`
+   (front and back rings marked together, all normals the same way: still refused, "two layers" /
+   "two levels").
+
+5. **Low — open air beside an inner corner filled.** Held: 3 of 8 lines was enough, and the
+   empty quadrant beside an inner corner has exactly 3 qualifying axes. Fixed: 4 of 8 lines.
+   Test: `fill_leaves_the_air_beside_an_inner_corner_empty` (L-shaped plate, the surface round
+   the corner marked up to 14 mm along both edges, nothing missing: points in the empty quadrant
+   before, none now).
+
+6. **Low — filled points lose their teal right after Apply.** Held: Apply clears the marks, so
+   no preview is computed and the new points drew in their own colours while the tool sat on
+   Fill Gap with an empty selection. Fixed: the tool keeps a per-target teal layer
+   (`SelectState::teal`, rebuilt only when a target's generation or point count changes) that
+   paints the filled points (confidence 0) teal; the viewport draws it as a fallback beside the
+   proposal layer, for passes and the merged model alike, and `display_shading` takes the vertex
+   shading while it shows (the teal lives in the colour bytes). Test:
+   `select_fill_keeps_the_filled_points_teal_after_apply` — seen failing without the fix
+   ("filled point N is not teal after Apply"), passing with it; after Apply, tool open, no
+   marks: the drawn layer shows every filled point teal and the original points bit for bit
+   their own colours, the shading is Vertex; closing the tool returns the pass's own layer and
+   the user's shading.
+
+**Known limits, kept and stated here so the next review does not re-find them:**
+
+- A step under about 0.3 mm (the scan noise) across the gap can still be bridged — it is
+  indistinguishable from curvature.
+- A slot gap wider than about 10 mm at the default Widest gap (20 mm) can still answer "No gap
+  inside the marks": only 2-3 of the 8 lines find marks on both sides within the widest.
+  Pre-existing line-rule limit, unchanged by this round.
+- A wall thinner than the height tolerance (0.75-2 mm) directly behind the gap can still block
+  cells: it lies within `tol_h` of the reference surface.
+- The two-levels check needs at least 2 mark pieces; a single connected ring of marks around a
+  round gap is one piece and is judged by the shape check alone.
+- The reviewer's real-scan numbers (`revo-shell-v1` S1) and his exact app scenario (3 mm plate,
+  6 mm front gap) were not re-run; the library probes above cover the same mechanisms, and the
+  app reads the same `fill` through `removal::decide`.
+
+**Verification (this round):**
+
+- `cargo test --release -p scancraft-align --lib repair::`: 19 passed, 0 failed, 2 ignored; all
+  six new regression tests seen failing on the pre-fix code with the review's symptoms.
+- App test `select_fill_keeps_the_filled_points_teal_after_apply`: failed without the fix
+  ("filled point 40224 is not teal after Apply", exit 101), passed with it (exit 0).
+- `cargo check --target x86_64-pc-windows-gnu -p scancraft --tests`: exit 0.
+- Ignored speed test `repair::speed_tests::repair_speed` (release, this machine): fill on the
+  1 M-point plane (198 k marked) 192 ms, on the 5 M-point plane 302 ms — the regular-grid speed
+  claim holds with the new occupancy rule.
+- Full suite `cargo test --release -j4 --no-fail-fast -p scancraft-align -p scancraft-io -p scancraft -- --skip discovery`:
+  exit 0, 1696 passed, 0 failed (app 1322 passed / 43 ignored, scancraft-align 142 + 24 + 16 +
+  11 + 19 + 2 + 1 passed, scancraft-io 155 passed; the ignored are the real-data, live-scanner
+  and speed tests).
+- Not tried on a real scanner or in a real window; simulator and synthetic scenes only.

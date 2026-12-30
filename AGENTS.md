@@ -1766,3 +1766,15 @@ driver 71 + revopoint 213, app 1013 passed, Windows cross-check exit 0. No Windo
   Measured on synthetic patches: smooth 0.05→0.017 / 0.15→0.046 mm RMS (border like inside), fill within 0.02 mm of the truth, 200 k
   marked points preview in under a second on 5 M points. Simulator and synthetic only; not tried on a real scanner. Open: filled points
   show teal in every preview but not while the tool sits idle with a repair action and no marks.
+- 2026-12-30 (agent pool, branch `agent/j-20261229-223939-fded`, run 3) — **Review fixes for the Select Points repair**
+  (`docs/reports/2026-12-29-repair-points.md`, section "After the review"): all six findings of the independent review held and are
+  fixed, each with a regression test seen failing without the fix. Fill Gap now reads a reference surface (one robust quadric over the
+  marks) for its raster occupancy, so a back face, table or opposite wall behind the gap no longer refuses or cuts the fill, and uneven
+  points no longer join false gap cells into minutes-long components that added points beside the gap; a step across the gap is refused
+  (per-line height differences vote on two levels, and the shape check tries the quadric before the cubic with a tighter guard); the line
+  rule asks 4 of 8 axes so the air beside an inner corner stays empty; clouds without real normals are framed by their marked positions'
+  covariance instead of trusting mixed-sign estimated normals (genuinely two-faced markings are still refused by height); and filled
+  points stay teal while the Select Points tool is open, also right after Apply cleared the marks (`SelectState::teal`, drawn as a
+  fallback beside the proposal layer, vertex shading while it shows). Known limits (steps under ~0.3 mm, slot gaps over ~10 mm at the
+  default widest, walls thinner than the height tolerance) are stated in the report. Full workspace suite and the Windows cross-check
+  green; simulator and synthetic only, no real scanner or window.
