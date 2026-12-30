@@ -137,6 +137,7 @@ impl CheckOutcome {
 /// The shape report is kept intact even if only the colour pictures can prove a change.
 #[derive(Clone, Copy, Debug)]
 pub struct ReturnCheck {
+    pub too_dark: bool,
     pub outcome: Outcome,
     pub before: f64,
     pub after: f64,
@@ -144,6 +145,9 @@ pub struct ReturnCheck {
 
 impl ReturnCheck {
     pub fn words(self) -> String {
+        if self.too_dark {
+            return "The colour pictures are too dark to check for drift.".into();
+        }
         match self.outcome {
             Outcome::Corrected => format!(
                 "Where the scan came back to the same side, the two views were typically {:.2} mm apart. Now they are {:.2} mm apart.",
@@ -161,6 +165,43 @@ impl ReturnCheck {
                 "The pictures could not confirm a reliable correction for drift.".into(),
         }
     }
+}
+
+// Only explain a failed match. A readable dark print can still prove a correction.
+// Sample across the pass so one covered lens or a black first picture cannot decide it.
+fn too_dark<'a>(len: usize, jpeg: impl Fn(usize) -> &'a [u8]) -> bool {
+    use scancraft_color::image_ops::{decode_jpeg, to_gray};
+    let n = len.min(7);
+    if n < 3 {
+        return false;
+    }
+    let mut decoded = 0;
+    let mut dark = 0;
+    for k in 0..n {
+        if let Some(img) = decode_jpeg(jpeg(k * (len - 1) / (n - 1))) {
+            let gray = to_gray(&img);
+            let sum: u64 = gray.data.iter().map(|&v| u64::from(v)).sum();
+            decoded += 1;
+            if sum < 16 * gray.data.len() as u64 {
+                dark += 1;
+            }
+        }
+    }
+    decoded >= 3 && dark * 2 > decoded
+}
+
+#[test]
+fn dark_pictures_need_a_majority_of_decodable_views() {
+    fn picture(value: u8) -> Vec<u8> {
+        let mut bytes = vec![];
+        image::codecs::jpeg::JpegEncoder::new(&mut bytes)
+            .encode(&[value; 64], 8, 8, image::ExtendedColorType::L8).unwrap();
+        bytes
+    }
+    let (black, normal) = (picture(10), picture(100));
+    assert!(too_dark(9, |i| if i == 0 { &normal } else { &black }));
+    assert!(!too_dark(9, |i| if i == 0 { &black } else { &normal }));
+    assert!(!too_dark(9, |i| if i < 2 { &black } else { &[] }));
 }
 
 fn stored_frames<'a>(
@@ -278,6 +319,10 @@ pub fn run(input: RunInput, progress: &Progress) -> Result<CheckOutcome, String>
         )
         .map_err(|_| crate::replay::CANCELLED.to_string())?;
         returns = Some(ReturnCheck {
+            too_dark: matches!(closure.outcome, Outcome::Unchanged(
+                Reason::TooFewPictures | Reason::NeverCameBack | Reason::LoopsUnclear
+            )) && closure.proof.turn_links == 0
+                && too_dark(pictures.len(), |i| pictures[i].jpeg.as_slice()),
             outcome: closure.outcome,
             before: closure.gap_before_mm,
             after: closure.gap_after_mm,
@@ -731,7 +776,7 @@ impl CheckedPass {
         }
         lines.push(l);
         if let Some([before, after]) = self.return_gap_mm {
-            let check = ReturnCheck { outcome: Outcome::Corrected, before, after };
+            let check = ReturnCheck { too_dark: false, outcome: Outcome::Corrected, before, after };
             lines.push(check.words());
         }
         lines.push(
