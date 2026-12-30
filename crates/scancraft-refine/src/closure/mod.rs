@@ -443,12 +443,16 @@ fn neighbour_loop_agreement(
 }
 
 /// Builds `firm: true` live-step links for every consecutive same-session view pair `(i, i + 1)`
-/// (at `live_step_sigma_mm`), plus a soft bridge (`sigma_mm = 1.5`) across any cross-session step
-/// whose two ends are not already connected by fitted turn links (Union-Find connectivity).
+/// (at `live_step_sigma_mm`), plus a soft bridge (`sigma_mm = 1.5`, NOT firm) across any
+/// cross-session step whose two ends are not already connected by fitted turn links (Union-Find
+/// connectivity).
 ///
 /// Keeping consecutive same-session live steps prevents noisy refitted turn links (especially on
 /// centred smooth round parts) from degrading an accurate live trajectory, while `graph::solve`'s
-/// `FIRM_CUT` drops any live step across a tracker jump.
+/// `FIRM_CUT` drops any live step across a tracker jump. A cross-session bridge is not a live
+/// measurement — the two sessions were placed independently — so it stays soft: marked firm, a
+/// re-localisation offset would break it, mark both boundary views disputed and make
+/// `solve_consensus` challenge the very returns that tie the sessions together.
 fn live_step_links(
     live_poses: &[Pose],
     sessions: &[u32],
@@ -478,7 +482,7 @@ fn live_step_links(
             union(&mut parent, l.a, l.b);
         }
     }
-    let make_firm = |i: usize, sigma_mm: f64| -> Link {
+    let make_step = |i: usize, sigma_mm: f64, firm: bool| -> Link {
         let lever = levers[i + 1].max(10.0);
         let rot_info = (lever / sigma_mm).powi(2);
         let tr_info = 1.0 / (sigma_mm * sigma_mm);
@@ -502,7 +506,7 @@ fn live_step_links(
             info,
             loose_info: info,
             weakest_share: 0.0,
-            firm: true,
+            firm,
         }
     };
     let mut steps = Vec::with_capacity(n.saturating_sub(1));
@@ -510,14 +514,14 @@ fn live_step_links(
     for i in 0..n.saturating_sub(1) {
         if sessions[i] == sessions[i + 1] {
             union(&mut parent, i, i + 1);
-            steps.push(make_firm(i, live_step_sigma_mm));
+            steps.push(make_step(i, live_step_sigma_mm, true));
         }
     }
     // Then add a soft bridge across any remaining disconnected cross-session step.
     for i in 0..n.saturating_sub(1) {
         if sessions[i] != sessions[i + 1] && find(&mut parent, i) != find(&mut parent, i + 1) {
             union(&mut parent, i, i + 1);
-            steps.push(make_firm(i, 1.5));
+            steps.push(make_step(i, 1.5, false));
         }
     }
     steps
@@ -699,12 +703,37 @@ fn solve_consensus(
     cancel: &AtomicBool,
 ) -> Option<crate::graph::Solved> {
     let first = solve(live, free, links, None, &SOLVE_CUTS, cancel)?;
-    let mut disputed = vec![false; live.len()];
+    let n = live.len();
+    let mut disputed = vec![false; n];
     for (l, &weight) in links.iter().zip(&first.weights) {
         if l.firm && weight < 0.3 {
             disputed[l.a] = true;
             disputed[l.b] = true;
         }
+    }
+    // A stretch of views that moved together — its internal live steps intact — with disputed
+    // views at both ends is disputed as a whole: a return touching its middle holds that stretch
+    // off just as much as one touching its ends. Without this, a cluster of agreeing wrong
+    // returns on consecutive views keeps its middle return out of the restart (its own views'
+    // steps stay intact), and the cluster holds the pass off.
+    let mut intact = vec![false; n.saturating_sub(1)];
+    for (l, &weight) in links.iter().zip(&first.weights) {
+        if l.firm && l.b == l.a + 1 && weight > 0.3 {
+            intact[l.a] = true;
+        }
+    }
+    let mut lo = 0usize;
+    while lo < n {
+        let mut hi = lo;
+        while hi + 1 < n && intact[hi] {
+            hi += 1;
+        }
+        if (lo..=hi).filter(|&v| disputed[v]).count() >= 2 {
+            for v in lo..=hi {
+                disputed[v] = true;
+            }
+        }
+        lo = hi + 1;
     }
     let challenged = |i: usize| {
         let l = &links[i];
@@ -743,6 +772,12 @@ fn solve_consensus(
             .filter(|fit| {
                 cost(fit) < cost(&first)
                     && (loop_offset..links.len()).any(|i| challenged(i) && fit.weights[i] <= 0.3)
+                    // The restart may heal the live steps `first` broke, but it must not break
+                    // one `first` kept: that would trade the tracker's own steps for returns
+                    // that lost against them, however much cheaper the global cost looks.
+                    && (0..loop_offset)
+                        .filter(|&i| links[i].firm)
+                        .all(|i| first.weights[i] <= 0.3 || fit.weights[i] > 0.3)
             })
             .unwrap_or(first),
     )
@@ -849,6 +884,9 @@ pub(crate) fn solve_and_prove(
     let l_count = loop_links.len();
     let folds = l_count.min(4);
     let block_of = |k: usize| (k * folds) / l_count.max(1);
+    // A fold whose solve fails proves nothing: failing the proof is honest, silently dropping
+    // that fold's hidden loops is not.
+    let fold_failed = AtomicBool::new(false);
     let round_results: Vec<Result<(Vec<(f64, f64, bool)>, f64), Cancelled>> = (0..folds)
         .into_par_iter()
         .map(|q| {
@@ -875,10 +913,12 @@ pub(crate) fn solve_and_prove(
             if hidden_indices.is_empty() {
                 return Ok((Vec::new(), f64::INFINITY));
             }
-            let Some(sq) = solve_consensus(live_poses, &free, &shown_links, loop_offset, cancel) else {
+            let Some(sq) = solve_consensus(live_poses, &free, &shown_links, loop_offset, cancel)
+            else {
                 if cancel.load(Ordering::Relaxed) {
                     return Err(Cancelled);
                 }
+                fold_failed.store(true, Ordering::Relaxed);
                 return Ok((Vec::new(), f64::INFINITY));
             };
             let preds: Vec<(f64, f64, bool)> = hidden_indices
@@ -919,6 +959,9 @@ pub(crate) fn solve_and_prove(
             }
         }
     }
+    if fold_failed.load(Ordering::Relaxed) {
+        return Ok(Err(Reason::NotProven("solve_failed")));
+    }
     let has_hidden = !all_hidden_live.is_empty() && !agreeing_hidden_pred.is_empty();
     proof.round_p95_mm = round_p95;
     proof.rounds_within_1mm = round_p95[..folds].iter().filter(|&&v| v <= 1.0).count();
@@ -945,7 +988,16 @@ pub(crate) fn solve_and_prove(
     if s.check_proof_rounds && proof.rounds_within_1mm < 3 {
         return Ok(Err(Reason::NotProven("round_stability")));
     }
-    if s.check_proof_single_overlap && !has_multi_turn_cross_check(loop_links) {
+    // Only loops the solve still trusts count as a multi-turn cross-check: a rejected outlier
+    // proves nothing about a constant bias shared by the trusted loops, and counting it would
+    // switch the single-overlap drift bound off exactly where it is needed.
+    let trusted_loops: Vec<Link> = loop_links
+        .iter()
+        .zip(&loop_weights)
+        .filter(|(_, w)| **w > 0.3)
+        .map(|(l, _)| l.clone())
+        .collect();
+    if s.check_proof_single_overlap && !has_multi_turn_cross_check(&trusted_loops) {
         let way = pose_way_prefix(live_poses, centres);
         let ratios: Vec<f64> = loop_links
             .iter()
@@ -1777,4 +1829,221 @@ mod tests {
             "expected round_stability refusal with 3 loops and 1 unstable fold, proof={proof:?}"
         );
     }
+
+    /// The cross-session bridge is not a live measurement: same-session steps are firm, the
+    /// bridge across a session boundary is soft. (Marked firm, a re-localisation offset breaks
+    /// it and marks the boundary views disputed — see the cross-session test below.)
+    #[test]
+    fn cross_session_bridges_are_soft_and_same_session_steps_are_firm() {
+        let poses = vec![Pose::IDENTITY, Pose::IDENTITY, Pose::IDENTITY];
+        let sessions = vec![0u32, 0, 1];
+        let centres = vec![DVec3::ZERO; 3];
+        let levers = vec![50.0; 3];
+        let steps = live_step_links(&poses, &sessions, &centres, &levers, &[], 0.1);
+        assert_eq!(steps.len(), 2, "one step and one bridge: {steps:?}");
+        assert!(steps[0].firm, "the same-session step is a live measurement");
+        assert!(
+            !steps[1].firm,
+            "the cross-session bridge must be soft: it is not a live measurement"
+        );
+    }
+
+    // ---------------------------------------------------- review reproductions (2026-12-30)
+
+    /// Runs `solve_and_prove` and returns (result, worst surface move from truth in mm, proof).
+    fn run_prove(
+        live: &[Pose],
+        truth: &[Pose],
+        sessions: &[u32],
+        centres: &[DVec3],
+        levers: &[f64],
+        turns: &[Link],
+        loops: &[Link],
+    ) -> (Result<Result<(Vec<Pose>, Vec<f64>, f64, f64), Reason>, Cancelled>, f64, Proof) {
+        let mut proof = Proof::default();
+        let res = solve_and_prove(
+            live,
+            sessions,
+            centres,
+            levers,
+            turns,
+            loops,
+            &ClosureSettings::default(),
+            &AtomicBool::new(false),
+            &mut proof,
+        );
+        let worst = match &res {
+            Ok(Ok((poses, _, _, _))) => (0..poses.len())
+                .map(|i| view_moved_mm(&truth[i], &poses[i], centres[i], levers[i]))
+                .fold(0.0f64, f64::max),
+            _ => f64::NAN,
+        };
+        (res, worst, proof)
+    }
+
+    /// The safety property the review asked for: a pass must never be ACCEPTED with its surface
+    /// held further from the truth than live held it. Returns the accepted worst error, or None
+    /// when the pass was refused (refusing is always safe).
+    fn accepted_worst(
+        live: &[Pose],
+        truth: &[Pose],
+        sessions: &[u32],
+        centres: &[DVec3],
+        levers: &[f64],
+        turns: &[Link],
+        loops: &[Link],
+    ) -> Option<f64> {
+        let live_worst = (0..live.len())
+            .map(|i| view_moved_mm(&truth[i], &live[i], centres[i], levers[i]))
+            .fold(0.0f64, f64::max);
+        let (res, worst, proof) = run_prove(live, truth, sessions, centres, levers, turns, loops);
+        println!("live_worst={live_worst:.3} res={res:?} worst={worst:.3} proof={proof:?}");
+        match res {
+            Ok(Ok(_)) => Some(worst),
+            _ => None,
+        }
+    }
+
+    /// Review finding: rejected outlier loops must not count as a multi-turn cross-check and
+    /// switch the single-overlap drift bound off. A 420-degree single overlap whose loops are
+    /// all 4 degrees off is refused; three far-off outlier loops forming a series spanned by a
+    /// longer one used to flip `has_multi_turn_cross_check` and let the biased pass through,
+    /// although the outliers lose all their weight in the solve.
+    #[test]
+    fn rejected_outlier_loops_do_not_count_as_a_multi_turn_cross_check() {
+        let (truth, live, centres, levers, turns, loops) =
+            synthetic_chain(420.0, 6.0, 0.01, 0.0, 4.0);
+        let sessions = vec![0u32; live.len()];
+        let n = live.len();
+        assert!(n > 68, "chain too short for the outliers: {n}");
+        let base = accepted_worst(&live, &truth, &sessions, &centres, &levers, &turns, &loops);
+        assert!(
+            base.is_none(),
+            "the biased single overlap must be refused without outliers, accepted worst {base:?}"
+        );
+        // Three outliers, 40 degrees off, forming a series (2,32) -> (35,65) spanned by (2,68).
+        // They satisfy the cross-check pattern but lose all weight in the solve.
+        let pivot = centres[0];
+        let lever = levers[0];
+        let mut with_outliers = loops.clone();
+        for (a, b) in [(2usize, 32usize), (35, 65), (2, 68)] {
+            let off = Pose::small(&[0.0, 0.0, 40.0f64.to_radians(), 0.0, 0.0, 0.0], pivot);
+            let rel = off.then(&truth[b].inverse().then(&truth[a]));
+            with_outliers.push(make_link(a, b, rel, pivot, lever, 0.15));
+        }
+        let accepted = accepted_worst(
+            &live, &truth, &sessions, &centres, &levers, &turns, &with_outliers,
+        );
+        assert!(
+            accepted.is_none(),
+            "dead outlier loops must not switch the drift bound off: accepted worst {accepted:?}"
+        );
+    }
+
+    /// Review finding: a cross-session bridge is not a live measurement. Marked firm, a
+    /// re-localisation offset breaks it, marks the boundary views disputed and makes
+    /// `solve_consensus` drop the very return that ties the continued session back. Now the
+    /// bridge is soft (pinned by the flag test above). This scenario pins the safety property:
+    /// with a 7-degree re-localisation offset and one ground-truth return tying the sessions,
+    /// the pass is never accepted with the surface held further off than live held it. (This
+    /// construction is refused by the proof on the old code too; the review's accepted case
+    /// needed a larger offset than this scene reaches.)
+    #[test]
+    fn cross_session_bridge_keeps_the_return_that_ties_the_sessions() {
+        let (truth, mut live, centres, levers, mut turns, _loops) =
+            synthetic_chain(450.0, 5.0, 0.002, 0.0, 0.0);
+        let n = live.len();
+        let boundary = 45usize;
+        let mut sessions = vec![0u32; n];
+        for s in &mut sessions[boundary..] {
+            *s = 1;
+        }
+        // No fitted turn link crosses the session boundary: only returns tie session 1 back.
+        turns.retain(|t| !(t.a < boundary && t.b >= boundary));
+        // Session 1 starts 7 degrees off (a re-localisation that landed wrong).
+        let jump = Pose::small(&[0.0, 0.0, 7.0f64.to_radians(), 0.0, 0.0, 0.0], DVec3::ZERO);
+        for p in &mut live[boundary..] {
+            *p = jump.then(p);
+        }
+        // Loops: one disjoint one inside session 0, exactly one ground-truth return tying
+        // session 1 back, ending AT the boundary view (a firm bridge breaks there and marks it
+        // disputed), and one bad return inside session 0, precise enough to win in the first
+        // solve (it gives the restart a reason to run at all).
+        let pivot = centres[0];
+        let lever = levers[0];
+        let mut loops = Vec::new();
+        loops.push(make_link(0, 40, truth[40].inverse().then(&truth[0]), pivot, lever, 0.15));
+        loops.push(make_link(
+            5,
+            boundary,
+            truth[boundary].inverse().then(&truth[5]),
+            pivot,
+            lever,
+            0.15,
+        ));
+        let off = Pose::small(&[0.0, 0.0, 6.0f64.to_radians(), 0.0, 0.0, 0.0], pivot);
+        loops.push(make_link(
+            30,
+            44,
+            off.then(&truth[44].inverse().then(&truth[30])),
+            pivot,
+            lever,
+            0.01,
+        ));
+        let accepted = accepted_worst(&live, &truth, &sessions, &centres, &levers, &turns, &loops);
+        // Safe outcomes: refused, or accepted with session 1 pulled back to the truth. The old
+        // code accepted it with session 1 left at its 7-degree offset.
+        if let Some(worst) = accepted {
+            let live_worst = (boundary..n)
+                .map(|i| view_moved_mm(&truth[i], &live[i], centres[i], levers[i]))
+                .fold(0.0f64, f64::max);
+            assert!(
+                worst < live_worst * 0.5,
+                "accepted with session 1 still off: worst {worst:.3} mm against live {live_worst:.3} mm"
+            );
+        }
+    }
+
+    /// Review finding: a cluster of agreeing wrong returns on consecutive views moves the whole
+    /// stretch together, so its internal live steps stay intact and the middle return is never
+    /// challenged. The stretch rule marks the whole run disputed so the restart can drop the
+    /// cluster. This scenario pins the safety property: three agreeing wrong returns 4.5 degrees
+    /// off never leave an accepted pass further off than live held it. (The proof refuses this
+    /// construction on the old code as well; the review's accepted case used a different mix of
+    /// turn links.)
+    #[test]
+    fn agreeing_wrong_returns_on_consecutive_views_are_challenged_as_a_stretch() {
+        let (truth, live, centres, levers, turns, loops) =
+            synthetic_chain(450.0, 5.0, 0.002, 0.0, 0.0);
+        let n = live.len();
+        let sessions = vec![0u32; n];
+        let pivot = centres[0];
+        let lever = levers[0];
+        // Three agreeing wrong returns on consecutive views (7,67), (8,68), (9,69), all 4.5
+        // degrees off the same way, precise enough to win against the live steps in the first
+        // solve (as a false-positive match on a repeating print would be).
+        let mut with_wrong = loops.clone();
+        for (a, b) in [(7usize, 67usize), (8, 68), (9, 69)] {
+            let off = Pose::small(&[0.0, 0.0, 4.5f64.to_radians(), 0.0, 0.0, 0.0], pivot);
+            with_wrong.push(make_link(
+                a,
+                b,
+                off.then(&truth[b].inverse().then(&truth[a])),
+                pivot,
+                lever,
+                0.01,
+            ));
+        }
+        let accepted = accepted_worst(&live, &truth, &sessions, &centres, &levers, &turns, &with_wrong);
+        if let Some(worst) = accepted {
+            let live_worst = (0..n)
+                .map(|i| view_moved_mm(&truth[i], &live[i], centres[i], levers[i]))
+                .fold(0.0f64, f64::max);
+            assert!(
+                worst < live_worst + 1.0,
+                "accepted with the wrong cluster holding the stretch off: worst {worst:.3} mm against live {live_worst:.3} mm"
+            );
+        }
+    }
 }
+
