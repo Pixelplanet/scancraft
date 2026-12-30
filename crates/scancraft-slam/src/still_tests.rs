@@ -980,12 +980,145 @@ fn made_up(n: u64) -> MadeUp {
     MadeUp { name, pass, off }
 }
 
+/// Like [`made_up`], extended with shapes and motions from the second review: black-outside parts
+/// shifted 5 to 25 mm off the axis, D and double-D shapes, black square/hex cups, a scanner raised
+/// or lowered along the axis, and turning back and forth.
+fn made_up_extended(n: u64) -> MadeUp {
+    let mut state = 0x9E37_79B9_7F4A_7C15 ^ (n + 1).wrapping_mul(0xD1B5_4A32_D192_ED03);
+    let mut dice = |k: usize| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state >> 20) as usize % k
+    };
+    let off_mm = (5 + dice(21)) as f32; // 5 to 25 mm off the axis
+    let outside_black = move |p: Vec3, n: Vec3| {
+        let q = p - Vec3::X * off_mm;
+        q.truncate().dot(n.truncate()) > -0.3 * q.truncate().length()
+    };
+    let mut all = parts();
+    all.extend(risky());
+    all.extend(ribbed());
+    let poly_cup = |sides: usize, r: f32, off_x: f32| -> Shape {
+        Box::new(move |p| {
+            let q = p - Vec3::X * off_x;
+            let side = |rad: f32| (0..sides).map(|k| {
+                let (s, c) = (k as f32 * std::f32::consts::TAU / sides as f32).sin_cos();
+                q.x * c + q.y * s - rad
+            }).fold(f32::MIN, f32::max);
+            side(r + 4.0).max(q.z - 60.0).max(-q.z).max(-(side(r).max(4.0 - q.z)))
+        })
+    };
+    // Add extra hard cases (weighted so roughly half of extended passes exercise the new categories).
+    let extra: Vec<(&'static str, f32, Shape)> = vec![
+        ("black-all off-axis mug", 60.0 + off_mm, Box::new(move |p| cup(p - Vec3::X * off_mm, 60.0, 70.0))),
+        ("black-all off-axis cyl", 56.0 + off_mm, Box::new(move |p| { let q = p - Vec3::X * off_mm; tube(q, 56.0, 0.0, 70.0).max(-tube(q, 52.0, -5.0, 75.0)) })),
+        ("black-all off-axis dish", 105.0 + off_mm, Box::new(move |p| cup(p - Vec3::X * off_mm, 105.0, 35.0))),
+        ("black-all off-axis square cup", 85.0 + off_mm, poly_cup(4, 55.0, off_mm)),
+        ("black-all off-axis hex cup", 75.0 + off_mm, poly_cup(6, 60.0, off_mm)),
+        ("black-all D-cup", 80.0, Box::new(|p| tube(p, 80.0, 0.0, 60.0).max(p.y - 54.0).max(-(tube(p, 76.0, 4.0, 70.0).max(p.y - 50.0))))),
+        ("black-all double-D cup", 80.0, Box::new(|p| tube(p, 80.0, 0.0, 60.0).max(p.y.abs() - 54.0).max(-(tube(p, 76.0, 4.0, 70.0).max(p.y.abs() - 50.0))))),
+        ("black-all off-axis D-cup", 80.0 + off_mm, Box::new(move |p| { let q = p - Vec3::X * off_mm; tube(q, 80.0, 0.0, 60.0).max(q.y - 54.0).max(-(tube(q, 76.0, 4.0, 70.0).max(q.y - 50.0))) })),
+        ("white D-cup", 80.0, Box::new(|p| tube(p, 80.0, 0.0, 60.0).max(p.y - 54.0).max(-(tube(p, 76.0, 4.0, 70.0).max(p.y - 50.0))))),
+        ("white wide base under shelf", 115.0, Box::new(|p| tube(p, 115.0, 0.0, 25.0).min(tube(p, 22.0, 25.0, 95.0)))),
+    ];
+    let (name, reach, part) = if dice(2) == 0 {
+        let mut extra = extra;
+        extra.swap_remove(dice(extra.len()))
+    } else {
+        all.swap_remove(dice(all.len()))
+    };
+    let mut pass = Pass::of(part);
+    if name.starts_with("black-all") {
+        if name.contains("off-axis") {
+            pass.black = Box::new(outside_black);
+        } else {
+            pass.black = Box::new(white_inside);
+        }
+    } else if name.starts_with("black") {
+        pass.black = Box::new(white_inside);
+    } else if dice(6) == 0 {
+        pass.black = Box::new(|p, _| p.y > 0.0);
+    }
+    let clear = [130.0, 145.0, reach + 6.0, reach + 12.0, reach + 30.0][dice(5)].max(reach + 6.0);
+    let (a, b, z) = (dice(100) as f32 / 100.0 - 0.5, dice(100) as f32 / 100.0, dice(40) as f32);
+    let around = dice(7);
+    pass.still = match around {
+        0 | 1 => room(clear),
+        2 => Box::new(move |p| slab(p, [60.0 * a, clear + 12.0, 55.0], [200.0, 6.0, 90.0], 0.0)),
+        3 => Box::new(move |p| tube(p - (clear + 13.0) * Vec3::new(a.sin(), a.cos(), 0.0), 13.0, -8.0, 60.0 + z)),
+        4 => Box::new(move |p| slab(p, [clear * a, clear + 25.0, 20.0 + z], [30.0 + 30.0 * b, 25.0, 20.0 + z], 0.0)),
+        5 if name.contains("under shelf") => {
+            let r = room(clear);
+            Box::new(move |p| r(p).min(slab(p, [10.0, 85.0, 50.0], [50.0, 8.0, 15.0], 0.0)))
+        }
+        _ if reach > 150.0 => Box::new(move |p| slab(p, [80.0 * a, 150.0, 0.0], [70.0, 25.0, 46.0 + 5.0 * b], 0.0)),
+        _ => Box::new(move |p| slab(p, [80.0 * a, clear + 30.0, 0.0], [70.0, 25.0, 40.0 + z], 0.0)),
+    };
+    pass.projector_mm = [0.0, 0.0, 120.0, 60.0][dice(4)];
+    let step = [1.5, 2.0, 3.0, 4.0][dice(4)];
+    let turned = [235.0, 250.0, 270.0, 300.0, 340.0, 380.0, 540.0, 800.0][dice(8)];
+    let start = dice(360) as f32;
+    let back_and_forth = dice(4) == 0;
+    pass.turn = if back_and_forth {
+        // Forward 60 deg, back 60 deg across the same stretch, then forward `turned`.
+        let rev = (60.0 / step) as usize;
+        let fwd = (turned / step) as usize;
+        let mut t = Vec::with_capacity(2 * rev + fwd + 1);
+        for i in 0..=rev { t.push(Some(start + i as f32 * step)); }
+        for i in 1..=rev { t.push(Some(start + (rev - i) as f32 * step)); }
+        for i in 1..=fwd { t.push(Some(start + i as f32 * step)); }
+        t
+    } else {
+        let frames = (turned / step) as usize + 1;
+        (0..frames).map(|i| Some(start + i as f32 * step)).collect()
+    };
+    let frames = pass.turn.len();
+    pass.distance_mm = [330.0, 310.0, 360.0][dice(3)];
+    pass.elevation_deg = [18.0, 30.0, 8.0, 40.0][dice(4)];
+    let lift = dice(4) == 0;
+    let lift_at = frames / 3 + dice((frames / 3).max(1));
+    let lift_dz = if dice(2) == 0 { 1.0 } else { -1.0 } * [30.0, 50.0, 65.0][dice(3)];
+    if lift {
+        pass.scanner = Box::new(move |i| (Vec3::new(0.0, 0.0, if i < lift_at { 0.0 } else { lift_dz }), 0.0));
+    }
+    let error = dice(5);
+    let from = dice(frames);
+    let off = if error == 4 { from..from + (30.0 / step) as usize + dice(10) } else { 0..0 };
+    let slip = off.clone();
+    pass.wrong = Box::new(move |i| {
+        let t = i as f32 * step / 360.0;
+        match error {
+            1 => (Vec3::new(4.0, -3.0, 0.0) * t, 2.0 * t),
+            2 => (Vec3::new(-5.0, 4.0, 1.0) * t, 4.0 * t),
+            3 => (Vec3::new(3.0 * (t * 9.0).sin(), 3.0 * (t * 7.0).cos(), 0.0), 1.5 * (t * 11.0).sin()),
+            4 if slip.contains(&i) => (Vec3::ZERO, 28.0),
+            _ => (Vec3::ZERO, 0.0),
+        }
+    });
+    let name = format!(
+        "{n}: {name} (off {off_mm:.0}); around {around} from {clear:.0}; {turned:.0} deg by {step} from {start}{}; lift {}; err {error}; proj {:.0}",
+        if back_and_forth { " back+forth" } else { "" },
+        if lift { format!("{lift_dz:+.0}@{lift_at}") } else { "0".into() },
+        pass.projector_mm
+    );
+    MadeUp { name, pass, off }
+}
+
 /// Judges the passes with these numbers: (name, turn, what is left).
-fn judged(numbers: impl IntoParallelIterator<Item = u64>) -> Vec<(String, f32, Seen)> {
+fn judged(numbers: impl IntoParallelIterator<Item = u64>, gen: impl Fn(u64) -> MadeUp + Sync) -> Vec<(String, f32, Seen)> {
     let mut all: Vec<_> = numbers.into_par_iter().map(|n| {
-        let made = made_up(n);
-        let turns = made.pass.turn.iter().flatten();
-        (made.pass.judge(&made.off), turns.clone().last().unwrap() - turns.clone().next().unwrap(), made.name)
+        let made = gen(n);
+        let span = {
+            let mut lo = f32::MAX;
+            let mut hi = f32::MIN;
+            for &t in made.pass.turn.iter().flatten() {
+                lo = lo.min(t);
+                hi = hi.max(t);
+            }
+            hi - lo
+        };
+        (made.pass.judge(&made.off), span, made.name)
     }).map(|(n, turned, name)| (name, turned, n)).collect();
     all.sort_by_key(|p| std::cmp::Reverse(p.2.part_lost));
     all
@@ -1000,10 +1133,14 @@ fn share_gone(all: &[(String, f32, Seen)], turned: std::ops::Range<f32>) -> f32 
 fn made_up_passes_lose_nothing_of_the_part() {
     // Each of these loses something of the part when one of the rule's safeguards is taken out (or more than one).
     let hard = [18, 31, 40, 76, 79, 180, 324, 333, 423, 444, 445, 470, 522, 1498, 2000, 2038, 2077, 2100, 2136, 2139, 2154, 2155, 2179, 2431, 2736, 2986];
-    let all = judged(hard);
+    let all = judged(hard, made_up);
     all.iter().for_each(|(name, _, seen)| seen.whole(name, 0.0));
     let gone = share_gone(&all, 245.0..1e9);
     assert!(gone > 0.5, "{gone:.2} of what stands around goes");
+    // Extended hard seeds (off-axis black hex cup with 28-deg slip): failed without `seen >= 7` bins.
+    for (name, _, seen) in judged([50007, 50883], made_up_extended) {
+        seen.whole(&name, 0.5);
+    }
 }
 
 /// Hundreds of them (minutes): `STILL_FROM=0 STILL_COUNT=480 cargo test --release -p scancraft-slam -- --ignored --nocapture many_made_up`
@@ -1012,9 +1149,15 @@ fn made_up_passes_lose_nothing_of_the_part() {
 fn many_made_up_passes() {
     let get = |k: &str, d: u64| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
     let from = get("STILL_FROM", 1000);
-    let all = judged(from..from + get("STILL_COUNT", 480));
+    let orig = get("STILL_ORIG", 0) != 0;
+    let all = if orig {
+        judged(from..from + get("STILL_COUNT", 480), made_up)
+    } else {
+        judged(from..from + get("STILL_COUNT", 480), made_up_extended)
+    };
     let hurt = all.iter().filter(|p| p.2.part_lost > 0).count();
     all.iter().take(hurt.min(20)).for_each(|(name, _, n)| println!("MANY {:.2} % of the part ({} of {}) gone in {name}", 100.0 * n.part_lost as f32 / n.part as f32, n.part_lost, n.part));
     let share = |from: f32, to: f32| 100.0 * share_gone(&all, from..to);
     println!("MANY {hurt} of {} passes lose points of the part; of what stands around go {:.0} % up to 260 degrees, {:.0} % up to 350, {:.0} % above", all.len(), share(0.0, 260.0), share(260.0, 350.0), share(350.0, 1e9));
+    assert_eq!(hurt, 0, "{hurt} passes lost part points");
 }

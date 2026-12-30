@@ -420,7 +420,10 @@ impl Stand {
         // (radius at which a turning thing has moved far enough)
         let r_min = (MOVED_MM / turned_deg.to_radians() / CELL_MM).ceil() as usize;
         let steady = |c: usize| held[c].count_ones() >= enough;
-        let full_window = self.turned.1 - self.turned.0 >= WINDOW_DEG && turned_deg >= WINDOW_DEG - CELL_DEG;
+        // A real 40-degree window fills at least 7 of its 8 five-degree bins: a pose slip or tracking
+        // loss that jumps across half the window must not pose as a full turn.
+        let min_bins = (WINDOW_DEG / CELL_DEG) as u32 - 1;
+        let full_window = self.turned.1 - self.turned.0 >= WINDOW_DEG && turned_deg >= WINDOW_DEG - CELL_DEG && seen >= min_bins;
         let mut sums: HashMap<u32, Sum> = HashMap::new();
         for (f, cells) in self.frames.iter().zip(&cells) {
             let first_half = f.turn_deg < mid;
