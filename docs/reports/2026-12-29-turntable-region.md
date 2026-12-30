@@ -70,7 +70,7 @@ exists tries a *lower* plane (a broad part top outvoting the platter), not a hig
 
 ## 2. What I tried
 
-### 2.1 The region estimate sees the depth outside the capture window (shipped, behind a switch)
+### 2.1 The region estimate sees the depth outside the capture window — as a fallback (shipped, behind a switch)
 
 Root cause of 4.28 (measured, section 1.1): the window's near limit cuts the platter's near rim,
 so the plane fit sees no complete disc. `FrameGeometry` carries the full, unwindowed depth image
@@ -78,11 +78,44 @@ so the plane fit sees no complete disc. `FrameGeometry` carries the full, unwind
 from the full image at half the near limit (same far limit). Only the estimate sees these points;
 the crop still applies to the windowed cloud, and laser modes (no depth image) are untouched.
 
+First version (commits `4287143a`..`53b4e262`): the wide points went into the pool
+unconditionally. That fixed 4.28 and the Feature seed-5 cases, but it also moved regions that
+already worked — and a changed region can tip a fragile track. Measured on the tracking
+benchmark, seed 5, always-on pool against base: `feature-table-slow` got worse on every metric
+(bad 22 -> 41, coverage 98.2 -> 96.7 %, surface p95 1.22 -> 3.02 mm, worst pose 46 -> 89 mm).
+The base and fixed regions there differed by 2 of 93 000 pooled points; the track slid earlier
+and further anyway. Owner's rule "a crop must never cost part surface" forbids that.
+
+Shipped rule (`pick_estimate` in `turntable.rs`): the estimate tries the windowed points first
+and keeps that answer whenever it found a disc — points from outside the window must not move a
+region that already works. The full pool wins only when the windowed points found no disc and
+either the full pool found one, or its plane lies distinctly nearer along the normal (within 3
+degrees, more than 5 mm: the platter's near rim tipping the plane from the table onto the disc
+top). With neither finding a disc and the plane unmoved, the windowed answer stands, so a pass
+whose region already worked is bit-identical to before.
+
+**The retry must be a small correction, or it is refused** (added after the first matrix run,
+section 3): the full pool may take over only when its plane lies within −2..+40 mm of the
+windowed plane along the normal (40 mm is `MAX_DISC_TOP_MM`, the tallest disc top the disc fit
+accepts), its centre moves at most 60 mm in the plane, and its normal agrees within 3 degrees;
+and it is never taken when the windowed estimate found nothing at all (the old behaviour then
+is an uncropped pass, which costs no part surface). Without these bounds the retry latched onto
+the part's own top face on parts wider than the platter and cut them:
+
+| scene (4 deg/frame, FF HD) | base | ungated retry | gated retry |
+| --- | --- | --- | --- |
+| wide95 Marker seed 1 | plane −8, R 228, bg 57.5 %, cov 76.0 % | plane +60 (part top), R 250, bg 97.8 %, cov 3.1 % | base kept |
+| wide95 Marker seed 5 | plane −8, R 222, bg 41.4 %, cov 75.1 % | plane −16.5, tilt 12 deg, R 272, bg 99.4 %, cov 2.1 % | base kept |
+| wide115 Feature Hybrid seed 1 | no region (uncropped), cov 70.8 % | plane +60, R 66, cov 2.2 % | base kept |
+| wide115 Feature Hybrid seed 5 | plane +60, centre x −66, cov 67.1 % | same plane, centre x +63 (129 mm jump), cov 2.2 % | base kept |
+
+Every bound is pinned in `the_region_fallback_keeps_a_working_windowed_estimate` with these
+measured numbers; the test fails with the bounds removed (tried).
+
 Behind `PipelineOptions::turntable_region_full_depth` (default off, so every pass captured before
 replays as it ran; the capture record keeps it per session as `turntable_region_full_depth`; new
 passes turn it on via `turntable_region_full_depth_default`, `SCANCRAFT_TURNTABLE_REGION_FULL_DEPTH=0`
-opts out; Track Again asks the same default). Measured effect (probe, section 3): 4.28 fixed at
-every switch time; Feature seeds 1/3/4 fixed; Marker unchanged.
+opts out; Track Again asks the same default).
 
 **Not for Color tracking** (measured on the tracking benchmark, seed 1, rule forced on for every
 turntable mode): cropping the still desk out of the region takes the static reference Color poses
@@ -94,11 +127,13 @@ the filter). Color keeps the old region rule; its desk-taken fault (section 1.2)
 section 6. The rule stays forceable for diagnosis (`--full-depth`, `PipelineOptions` directly);
 those Color numbers are the diagnostic, not the shipping behaviour.
 
-Test: `turntable::tests::the_region_estimate_sees_the_platter_rim_outside_the_capture_window`
+Tests: `turntable::tests::the_region_estimate_sees_the_platter_rim_outside_the_capture_window`
 (sensor 260 mm away, window 250-500 mm cutting the rim at ~200 mm): without the wide pool the
-estimate lands on the table (plane z = 0, radius 175 mm); with it on the disc top. The test fails
-with the wide pool disabled (tried: plane z = -0.03, radius 174.96) and passes with it, for both
-the marker (dense) and the Feature/Color (support) search.
+estimate lands on the table (plane z = 0, radius 175 mm); with it on the disc top, for both the
+marker (dense) and the Feature/Color (support) search. `the_region_fallback_keeps_a_working_windowed_estimate`
+pins every arm of `pick_estimate` with the measured numbers above. Both tests fail with the rule
+removed (tried: fallback disabled — both fail; the no-perturbation arm removed — the pinning test
+fails).
 
 ### 2.2 Rejected / not taken
 
@@ -119,8 +154,89 @@ the marker (dense) and the Feature/Color (support) search.
 
 ## 4. Tracking benchmark
 
-(Filled in below.)
+`examples/track_bench`, full set (39 cases), base (`SCANCRAFT_TURNTABLE_REGION_FULL_DEPTH=0`)
+against the shipped rule, `tools/eval/track_compare.py`. Seed 5 (the noise seed of 4.16):
+
+- **35 of 39 cases have exactly the same quality numbers** — the fallback refuses itself wherever
+  the windowed region already worked.
+- Better: `feature-table-normal` lost 131 -> 0 frames, coverage 61.9 -> 100 %, background 10.3 ->
+  0 %; `feature-uneven` lost 137 -> 0, coverage -> 100 %; `feature-held` lost 134 -> 0, worst pose
+  127.8 -> 1.5 mm, coverage 60.9 -> 100 %. (These read as "came or went" in the compare tool
+  because base had no valid error numbers at all — the pass was lost.)
+- The one mixed case: `feature-step` (stop-and-go Feature passes). Base seed 5: lost 89 frames,
+  bad 13, coverage 83.0 %, background 1.3 %, worst pose 14.3 mm. With the rule: lost 0, bad 72,
+  coverage 99.3 %, background 0 %, worst pose 9.6 mm. Seed 1: base lost 25, bad 58, worst 98.3 mm,
+  background 6.9 %; with the rule lost 0, bad 72, worst 10.6 mm, background 0 %. The trace shows
+  why: in the feature-poor stretch (turn 70-110 deg) base *loses* the frames (86 of 90 lost or
+  left out at seed 5) while the corrected region keeps tracking them with a systematic ~1.5 deg /
+  6-9 mm offset. Base's lower bad count is survivorship. The region itself is right in both
+  (base had the plane on the table, centre 39 mm off, radius 161-168; the rule puts it on the disc
+  top, on the axis, R 144) — what suffers is Feature tracking on a stop-and-go pass with the still
+  desk cropped out, the same interaction that keeps Color gated off (section 2.1). Left for the
+  tracking track; listed in section 6.
+- Seed 1: no limit crossed, 33 of 39 identical, the rest improvements (base lost, the rule tracks).
+
+The always-on first version (section 2.1) was worse on this benchmark: `feature-table-slow` seed 5
+bad 22 -> 41, coverage 98.2 -> 96.7 %, worst pose 46 -> 89 mm. The shipped fallback keeps that
+case bit-identical to base.
 
 ## 5. Rules and versioning
 
-(Filled in below.)
+**The switch.** `PipelineOptions::turntable_region_full_depth` (default *off*) turns the fallback
+on for a pass. A pass captured before this change has no such key in its capture record, so
+replay and Track Again read *off* and reproduce the old region bit for bit — the same pattern as
+`COLOUR_GEOMETRY_VERSION_FOR_NEW_PASSES` and the other capture settings: the record carries
+`turntable_region_full_depth` per session, `replay.rs` reads it (absent = false), Track Again
+asks the same default as a new capture. New passes turn it on through
+`turntable_region_full_depth_default()` — on for turntable passes with depth, off for Color
+tracking (measured, section 2.1) and for handheld passes (no turntable filter); the env var
+`SCANCRAFT_TURNTABLE_REGION_FULL_DEPTH=0` opts out everywhere, `=1` forces it on for diagnosis.
+Laser modes never pool wide points (no depth image), and a pass without a turntable never builds
+the filter, so both are unchanged by construction.
+
+**Why a switch at all.** The fallback changes the region of a pass only when the windowed points
+find no disc and the full pool does (or finds a distinctly nearer plane). Every other pass keeps
+its old region exactly — measured: 35 of 39 benchmark cases at seed 5 and 33 of 39 at seed 1 have
+identical quality numbers, and every Marker and Color probe row is bit-identical. The switch
+exists so that a recorded pass can always be replayed with the rule it was captured under, and so
+the owner can turn the new rule off if a scene disagrees with it.
+
+**Owner's rules, checked.**
+
+- *A crop must never cost part surface.* The fallback only ever *raises* the plane onto the disc
+  top and tightens the radius onto the disc and the part; section 3 lists every scene where
+  coverage moved. The one systematic cost is the part's contact band: with the plane on the disc
+  top, the crop's 3 mm plane margin also drops the part's lowest 3 mm (pre-existing behaviour of
+  every disc-top estimate, Marker passes included — they re-cover those cells through the fused
+  platter top, Feature passes do not). Scenes where base accidentally kept the band by putting
+  the plane on the table lose ~1 % of cells (std Feature seed 1: 100 -> 98.8 %); scenes where
+  base's wrong plane lost far more gain (std Feature seed 3: 73.1 -> 99.1 %). The wide-part scenes
+  are listed in section 3 with their numbers.
+- *Scenery in the right place is fine, scenery fused in wrong places is not.* The fallback removes
+  the still wall/desk from the region (4.28: background 47-51 % -> 0 %); the platter top itself
+  stays where it is.
+- *Tracking must not lose frames.* Section 4: no case lost more frames with the rule on; the
+  Feature seed-5 cases went from 131/137/134 lost frames to 0.
+- *A pass without a turntable is unchanged.* No filter, no wide points, no switch effect.
+- *Old recordings replay with the rule they were made with.* The switch above; verified by the
+  replay tests (`a record without the key replays with the old region`) and by the benchmark base
+  runs (`SCANCRAFT_TURNTABLE_REGION_FULL_DEPTH=0` reproduces the pre-change numbers exactly).
+
+## 6. Open
+
+- **Color tracking keeps the old region rule** (the gate in section 2.1): its desk-taken fault
+  (section 1.2) is not fixed. Forcing the rule on for Color moved `color-table-normal` from 0 to
+  129 bad frames — cropping the still desk takes the static reference Color poses lean on.
+- **feature-step (stop-and-go Feature passes)** is the one mixed benchmark case (section 4): the
+  corrected region tracks every frame but with a systematic ~1.5 deg / 6-9 mm offset through the
+  feature-poor stretch, where base lost those frames instead. A tracking interaction, not a
+  cropping fault (coverage up, scenery zero, worst error down in both seeds); left for the
+  tracking track.
+- **The planner's still-check design** (classify points still/turned over ~20 deg of turn, limit
+  each height band to inside the nearest still point, remove already-fused scenery once) was not
+  implemented: the window fallback carries the measured gain, and the still-check is a large
+  change (new filter state, a `Tracker::forget_points` path that must not disturb velocity, turn
+  and return history). It remains the answer for scenery that stands *inside* the swept circle.
+- **Not tried:** real scanner recordings (the published `usb-pop4-v1` set has no turntable pass
+  with a wall behind it), the app window, Continue Pass with the new rule, 0.5 deg on every scene
+  (measured on std only).
