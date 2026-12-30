@@ -1544,6 +1544,15 @@ fn select_fill_keeps_the_filled_points_teal_after_apply() {
         }
     }
     assert_eq!(teal, filled, "every filled point is drawn teal");
+    // The pass's colours arrive later, without a new generation: they are drawn too.
+    let layer = &mut app.passes[0].layer;
+    let first = after.points.iter().position(|p| p.confidence > 0.0).unwrap();
+    Arc::make_mut(&mut layer.gpu)[first].color = [1, 2, 3, 255];
+    layer.colour_upload = true;
+    let layers = view_point_layers(&mut app);
+    let drawn = layers.iter().find(|l| l.len() == after.len()).expect("the pass is drawn");
+    assert_eq!(drawn[first].color, [1, 2, 3, 255], "the late colours are drawn");
+    assert!(after.points.iter().zip(drawn.iter()).all(|(p, g)| p.confidence > 0.0 || g.color == crate::removal::FILLED_COLOUR));
     assert_eq!(
         app.display_shading(),
         scancraft_render::PointShading::Vertex,

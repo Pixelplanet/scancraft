@@ -1815,7 +1815,7 @@ impl ScanCraftApp {
             && self.select.as_ref().is_some_and(|s| {
                 s.teal
                     .iter()
-                    .any(|(t, g, n, l)| l.is_some() && self.target_layer(*t).is_some_and(|layer| layer.generation == *g && layer.len() == *n))
+                    .any(|(t, g, n, l)| l.is_some() && self.target_layer(*t).is_some_and(|layer| layer.drawn_generation() == *g && layer.len() == *n))
             })
         {
             return PointShading::Vertex;
@@ -3525,6 +3525,8 @@ impl ScanCraftApp {
                     config.wide_dots = scancraft_pipeline::wide_dots_default(&scan_config);
                     config.dot_place = scancraft_pipeline::dot_place_default(&scan_config);
                     config.leave_out_still = self.settings.leave_out_still && scancraft_pipeline::leave_out_still_default(&scan_config);
+                    // (A pass that is continued may know its limit already, and only a new one is reported.)
+                    self.still_left_out = config.leave_out_still && tracker.lock().is_ok_and(|t| t.still_points_left_out() > 0);
                     let session = if self.marker_maps.capturing() { None } else { self.begin_capture_record(id, &scan_config, &config, &start, verb == "Continuing") };
                     self.active_segment = session.as_ref().map(|(_, seg)| *seg);
                     // The recording describes itself from the start (calibration, stream layout,
@@ -4020,7 +4022,10 @@ impl ScanCraftApp {
             if let Some((limit, pass)) = u.still_limit.filter(|_| capturing).zip(self.active_pass.and_then(|id| self.passes.iter_mut().find(|p| p.id == id))) {
                 let to_pass = pass.meta.transform.to_mat4().inverse();
                 pass.layer.append(project::place(std::mem::take(&mut u.new_points), &pass.meta.transform));
-                pass.layer.retain(|p| limit.keeps(to_pass.transform_point3(p.position.into())));
+                if pass.layer.retain(|p| limit.keeps(to_pass.transform_point3(p.position.into()))) {
+                    self.next_generation += 1;
+                    pass.layer.generation = self.next_generation;
+                }
                 self.still_left_out = true;
             }
             // Whatever the tracker fused belongs in the pass, even if it arrives just after a

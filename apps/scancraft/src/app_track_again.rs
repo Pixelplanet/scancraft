@@ -932,7 +932,7 @@ fn card_for(p: &ScanPass, dir: PathBuf, ai: Arc<dyn crate::live_ai::LiveBackend>
     }
     let placed_by_pictures = configs.iter().any(scancraft_pipeline::is_colour_geometry_pass);
     let pictures_help = recordings.colour
-        && configs.iter().any(|c| scancraft_pipeline::feature_with_pictures(&ScanConfig { tracking: TrackingMode::Feature, ..c.clone() }));
+        && configs.iter().any(|c| scancraft_pipeline::feature_with_pictures(&Options { tracking: TrackingMode::Feature, ..Options::recorded(c) }.config(c)));
     let window = again::recorded_window(record);
     let live = Counts::of(record, &log.rows, p.layer.len());
     let mut notes = Vec::new();

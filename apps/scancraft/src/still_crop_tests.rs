@@ -59,11 +59,20 @@ fn still_things_go_from_the_live_view_the_saved_pass_and_the_next_runs() {
     tracker(&app, id).set_discarded(last, false);
     assert_eq!(counts(&tracker(&app, id)), first);
 
+    // Continue Pass with the rule: the pass knows its limit already, and the view says so at once.
+    continue_pass(&mut app, id, 10);
+    recorded(&app, id);
+    assert!(app.still_left_out, "still left out after Continue Pass");
+    app.undo();
+    pump(&mut app, Duration::from_secs(60), "the continued frames to go", &|a| counts(&tracker(a, id)) == first);
+
     // Continue Pass with the rule switched off: its frames show all they see, the first ones do not.
     app.settings.leave_out_still = false;
     continue_pass(&mut app, id, 40);
     recorded(&app, id);
     assert_eq!(said(&app, id, 1), Some(false));
+    assert!(!app.still_left_out, "this session leaves nothing out");
+    assert_eq!(capture_of(&app, id).lock().unwrap().record.captures[1].events.iter().filter(|e| e.what == crate::model::TURNTABLE_STILL_LEFT_OUT).count(), 0);
     let both = counts(&tracker(&app, id));
     println!("continued without the rule: {both:?}");
     assert!(both.2 == first.2 && both.3 > first.3, "{both:?}");
@@ -133,11 +142,13 @@ fn a_replay_does_as_its_record_says_and_track_again_as_the_setting_says() {
 
 #[test]
 fn the_live_view_drops_what_was_shown_before_the_limit_was_known() {
-    // Points of the view that the pass's limit does not keep go out, in the pass's own frame.
+    // Points of the view that the pass's limit does not keep go out, in the pass's own frame. The others move up:
+    // without a new generation the renderer keeps what it has uploaded and leaves some of them out.
     let dir = temp_dir("still-crop-live");
     let (mut app, config) = turntable_app(&dir);
     app.scan_config = config.clone();
     let most = std::cell::Cell::new(0);
+    let uploaded = std::cell::Cell::new(None);
     let pace = MockPace::start(&app);
     app.start_scan();
     pump(&mut app, Duration::from_secs(60), "the capture to start", &|a| a.capture == Capture::Running);
@@ -148,10 +159,14 @@ fn the_live_view_drops_what_was_shown_before_the_limit_was_known() {
             pace.go_on(done, 250usize.saturating_sub(done));
         }
         most.set(most.get().max(a.passes[0].layer.len()));
+        if !a.still_left_out {
+            uploaded.set(Some(a.passes[0].layer.generation));
+        }
         assert!(done < 250, "nothing went in {done} frames");
         a.still_left_out && a.passes[0].layer.len() + 3000 < most.get()
     });
     println!("live view: {} points at most, then {}", most.get(), app.passes[0].layer.len());
+    assert!(uploaded.get().is_some_and(|g| g != app.passes[0].layer.generation), "the view is uploaded again");
     app.stop_scan();
     pump(&mut app, Duration::from_secs(60), "the capture to stop", &|a| a.capture == Capture::Idle);
     drop(pace);

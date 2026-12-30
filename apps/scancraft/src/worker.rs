@@ -1282,7 +1282,7 @@ pub async fn scan_worker_in(
                 pipeline.colorize(&mut new_points);
                 // (After the points: it says about all of them.)
                 carried_limit = tracker.take_still_limit().or(carried_limit);
-                if !still_said && tracker.still_points_left_out() > 0 {
+                if !still_said && config.leave_out_still && tracker.still_points_left_out() > 0 {
                     still_said = true;
                     if let Some(mut log) = capture.as_ref().and_then(|(c, _)| c.lock().ok()) {
                         log.event(crate::model::TURNTABLE_STILL_LEFT_OUT);

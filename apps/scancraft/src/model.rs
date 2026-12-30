@@ -275,6 +275,11 @@ impl CloudLayer {
         layer
     }
 
+    /// The generation of what is drawn: the colours arrive later than the points, without a new `generation`.
+    pub fn drawn_generation(&self) -> u64 {
+        self.generation | ((self.colour_upload as u64) << 58)
+    }
+
     pub fn poll_colour(&mut self) {
         if let Some(ready) = self.pending_colour.as_ref().and_then(|slot| slot.get()) {
             let visible = self.visible;
@@ -295,17 +300,20 @@ impl CloudLayer {
         }
     }
 
-    /// Keeps only these points (while a capture runs).
-    pub fn retain(&mut self, keep: impl Fn(&Point3D) -> bool + Send + Sync) {
+    /// Keeps only these points (while a capture runs). `true` when some went: the others have moved up,
+    /// so the layer needs a new `generation`, or the renderer keeps drawing what it has uploaded.
+    #[must_use]
+    pub fn retain(&mut self, keep: impl Fn(&Point3D) -> bool + Send + Sync) -> bool {
         use rayon::prelude::*;
         let kept: Vec<bool> = self.cloud.points.par_iter().map(keep).collect();
         if kept.iter().all(|k| *k) {
-            return;
+            return false;
         }
         self.pending_colour = None;
         let (mut points, mut gpu) = (kept.iter(), kept.iter());
         Arc::make_mut(&mut self.cloud).points.retain(|_| *points.next().unwrap());
         Arc::make_mut(&mut self.gpu).retain(|_| *gpu.next().unwrap());
+        true
     }
 
     /// Memory held by the points and their GPU copy (for the history's memory limit).

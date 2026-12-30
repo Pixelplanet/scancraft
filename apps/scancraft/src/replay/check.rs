@@ -48,16 +48,10 @@ pub(super) fn stored(dir: &Path, id: u32) -> Result<RunInput, String> {
         p.meta.dense_marker_fusion,
         p.meta.one_layer_fusion,
     );
-    let mut rows = Vec::new();
-    if let Some(log) = &p.meta.capture {
-        for r in &log.lock().map_err(|_| "Cannot read tracking log")?.rows {
-            let mut item = row(r);
-            if let Some(again) = &p.meta.tracked_again {
-                item.keyframe = again.row_keyframe(r);
-            }
-            rows.push(item);
-        }
-    }
+    let rows = match &p.meta.capture {
+        Some(log) => check_pass::log_rows(&log.lock().map_err(|_| "Cannot read tracking log")?.rows, p.meta.tracked_again.as_ref()),
+        None => Vec::new(),
+    };
     let frames = p.keyframes.into_iter().map(Keyframe::from_data).collect();
     let mut tracker = Tracker::from_keyframes(config.clone(), frames);
     tracker.set_place_frames(p.places);

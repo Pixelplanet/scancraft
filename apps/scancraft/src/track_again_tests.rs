@@ -4461,3 +4461,33 @@ fn replace_with_tracked_refuses_when_an_unread_part_appeared_meanwhile() {
     release(&mut app);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The command line's `--check-stored` and the Check Pass card read the log the same way: on a pass Track Again made
+/// nothing goes by frame number, and every stored frame has its row.
+#[test]
+fn the_rows_of_a_pass_tracked_again_go_by_session_and_device_time() {
+    let row = |segment, frame, device_ms, keyframe| TrackRow { segment, frame, device_ms, keyframe, ..Default::default() };
+    let log = [row(0, 10, 1000, Some(5)), row(0, 11, 1100, None), row(1, 0, 9000, Some(3))];
+    let rows = |again: Option<&again::TrackedAgain>| -> Vec<_> { crate::check_pass::log_rows(&log, again).iter().map(|r| (r.session, r.number, r.device_ms, r.keyframe)).collect() };
+    assert_eq!(rows(None), [(0, 10, 1000, Some(5)), (0, 11, 1100, None), (1, 0, 9000, Some(3))]);
+    // The run stored 1000 and 1050, which the live scan had skipped; session 1 was continued live.
+    let ta = again::TrackedAgain { sessions: 1, row_frames: vec![(0, 1000, 0), (0, 1050, 1)], covered_until_ms: 1100, ..Default::default() };
+    let n = u64::MAX;
+    assert_eq!(rows(Some(&ta)), [(0, n, 1000, Some(0)), (0, n, 1050, Some(1)), (0, n, 1000, None), (0, n, 1100, None), (1, n, 9000, Some(3))]);
+}
+
+/// Color tracking records its pictures even with Record colour off, so Feature can use them.
+#[test]
+fn a_color_pass_tracked_again_as_feature_keeps_its_pictures() {
+    let pass = ScanConfig {
+        tracking: TrackingMode::Color,
+        light: scancraft_driver::LightSource::HybridHd,
+        turntable_mode: scancraft_driver::TurntableMode::TurntableContinuous,
+        color_texture: false,
+        ..Default::default()
+    };
+    let feature = Options { tracking: TrackingMode::Feature, ..Options::recorded(&pass) }.config(&pass);
+    assert!(feature.color_texture && scancraft_pipeline::feature_with_pictures(&feature));
+    let was_feature = ScanConfig { tracking: TrackingMode::Feature, ..pass };
+    assert!(!Options::recorded(&was_feature).config(&was_feature).color_texture, "a Feature pass without colour has none");
+}

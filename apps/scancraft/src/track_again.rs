@@ -335,6 +335,8 @@ impl Options {
         ScanConfig {
             tracking: self.tracking,
             accuracy: self.accuracy,
+            // (Color tracking records its pictures whatever the setting said.)
+            color_texture: pass.color_texture || pass.tracking == TrackingMode::Color,
             // (The object is cut out by its mask, not by a turntable's volume.)
             turntable_mode: if self.object.is_some() { TurntableMode::HandheldFreeform } else { pass.turntable_mode },
             ..pass.clone()
@@ -1030,6 +1032,7 @@ pub fn run(input: RunInput, progress: &Progress) -> Result<TrackResult, String> 
     };
     let change = |c: &mut ScanConfig| {
         if one_for_all {
+            c.color_texture |= c.tracking == TrackingMode::Color;
             c.tracking = options.tracking;
         }
         c.accuracy = options.accuracy;

@@ -282,7 +282,7 @@ impl ScanCraftApp {
     }
 
     /// Keeps the teal layers of the shown targets in step with their surfaces: a target whose
-    /// generation or point count changed gets its filled points (confidence 0) painted teal, so
+    /// points or colours changed gets its filled points (confidence 0) painted teal, so
     /// they stay visible while the tool is open even when no preview shows them (after Apply
     /// cleared the marks). Called every frame from `update_select`; the scan runs only for a
     /// target whose surface changed.
@@ -291,7 +291,7 @@ impl ScanCraftApp {
         let mut wanted: Vec<(CleanTarget, u64, usize, Arc<PointCloud>, Arc<Vec<scancraft_render::GpuPoint>>)> = Vec::new();
         for (t, _) in lens {
             if let Some(l) = self.target_layer(*t) {
-                wanted.push((*t, l.generation, l.len(), Arc::clone(&l.cloud), Arc::clone(&l.gpu)));
+                wanted.push((*t, l.drawn_generation(), l.len(), Arc::clone(&l.cloud), Arc::clone(&l.gpu)));
             }
         }
         let Some(s) = self.select.as_mut() else { return };
@@ -333,10 +333,11 @@ impl ScanCraftApp {
         }
         let s = self.select.as_ref()?;
         let (_, g, n, layer) = s.teal.iter().find(|(t, ..)| *t == target)?;
-        if *g != generation || *n != len {
+        let now = self.target_layer(target).filter(|l| l.generation == generation)?.drawn_generation();
+        if *g != now || *n != len {
             return None;
         }
-        layer.as_ref().map(|l| (generation | TEAL_GENERATION_BIT, Arc::clone(l)))
+        layer.as_ref().map(|l| (now | TEAL_GENERATION_BIT, Arc::clone(l)))
     }
 
     /// Keeps the tool's state in step with the camera and the shown targets, and finishes

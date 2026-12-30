@@ -77,6 +77,29 @@ pub struct LogRow {
     pub keyframe: Option<u64>,
 }
 
+/// The rows of a pass's log, as the card and the command line use them.
+///
+/// The log of a pass Track Again made is still that of the live scan: its frame numbers count other pictures and it has
+/// no row for a stored frame the live scan skipped. The new run's own map names every stored frame by session and
+/// device time, a clock live and replay share, so there nothing goes by number (no picture has `u64::MAX`). The log's
+/// rows still give the times between stored frames and name the frames of sessions that were continued live later.
+pub fn log_rows(rows: &[scancraft_io::capture::TrackRow], again: Option<&crate::track_again::TrackedAgain>) -> Vec<LogRow> {
+    let mapped = again.filter(|a| !a.row_frames.is_empty());
+    let stored = mapped.into_iter().flat_map(|a| &a.row_frames).map(|&(session, device_ms, kf)| LogRow { session, number: u64::MAX, device_ms, keyframe: Some(kf) });
+    let logged = rows.iter().map(|r| LogRow {
+        session: r.segment,
+        number: if mapped.is_some() { u64::MAX } else { r.frame },
+        device_ms: r.device_ms,
+        keyframe: match (mapped, again) {
+            // (Its stored frames are named above, once each.)
+            (Some(a), _) if r.segment < a.sessions => None,
+            (_, Some(a)) => a.row_keyframe(r),
+            _ => r.keyframe,
+        },
+    });
+    stored.chain(logged).collect()
+}
+
 /// What a run starts from. The frames are copied inside the job, under a brief lock; the check
 /// itself never holds the tracker.
 pub struct RunInput {
