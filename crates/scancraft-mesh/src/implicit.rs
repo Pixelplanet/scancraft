@@ -44,7 +44,7 @@ use crate::tables::{EDGE_TABLE, TRI_TABLE};
 use glam::{IVec3, Vec3};
 use rayon::prelude::*;
 use scancraft_core::{ColorRgba, Mesh, Point3D, PointCloud, Triangle};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// Settings of [`reconstruct`].
 #[derive(Debug, Clone)]
@@ -123,6 +123,8 @@ pub struct SurfaceConfig {
     /// smoothing: the 0.5 mm fillet's radius 1.13 -> 0.60 mm, the step's bead 0.39 -> 0.04 mm). Flat
     /// and gently curved areas keep their triangles. 0 = off.
     pub refine_levels: usize,
+    /// Cut off the skin that curls under at open rims ([`peel_curled_rims`]).
+    pub peel_rims: bool,
 }
 
 impl Default for SurfaceConfig {
@@ -142,6 +144,7 @@ impl Default for SurfaceConfig {
             sparse_faces: true,
             relief_kernel: 0.4,
             refine_levels: 2,
+            peel_rims: true,
         }
     }
 }
@@ -183,6 +186,8 @@ pub struct SurfaceStats {
     pub known_corners: usize,
     pub dropped_components: usize,
     pub removed_outliers: usize,
+    /// Triangles cut off at open rims because no point faces their way.
+    pub peeled_triangles: usize,
     /// How rough the input is (mm; what the layer filter's distances follow, 0 = not measured).
     pub layer_noise_mm: f32,
 }
@@ -1104,6 +1109,80 @@ fn smoothed_from(grid: &PointGrid, normals: &[Vec3], radius: f32) -> Vec<Vec3> {
         .collect()
 }
 
+/// [`peel_curled_rims`]: points within this many spacings of a triangle speak for it ...
+const CURLED_REACH: f32 = 3.0;
+/// ... when they face its way within this cosine (about 78°).
+const CURLED_FACING: f32 = 0.2;
+
+/// Cuts off the skin that curls under at open rims. The field goes on for a spacing or two past the
+/// last points of a sheet, and where their normals lean outwards (a rounded edge, noise) its surface
+/// turns round there and runs back under the sheet. No point within `reach` faces the way of such a
+/// triangle. Only those connected to an open edge through others like them go, so nothing is opened
+/// that was closed (the wall of a pit, the far side of a thin wall), and the cut leaves no nicks.
+fn peel_curled_rims(vertices: &[Vec3], tris: Vec<[u32; 3]>, grid: &PointGrid, reach: f32) -> Vec<[u32; 3]> {
+    let curled: Vec<u32> = (0..tris.len() as u32)
+        .into_par_iter()
+        .filter(|&t| {
+            let [a, b, c] = tris[t as usize].map(|i| vertices[i as usize]);
+            let (n, x) = ((b - a).cross(c - a).normalize_or_zero(), (a + b + c) / 3.0);
+            let mut facing = false;
+            grid.around(x, reach, |i| facing = facing || grid.n[i].dot(n) > CURLED_FACING && (grid.p[i] - x).length_squared() < reach * reach);
+            !facing
+        })
+        .collect();
+    let edges = |t: [u32; 3]| [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])];
+    // Which triangle lies across each edge of a curled one.
+    let mut across: HashMap<(u32, u32), Option<u32>> = curled.iter().flat_map(|&t| edges(tris[t as usize])).map(|(a, b)| ((b, a), None)).collect();
+    for (t, tri) in tris.iter().enumerate() {
+        for e in edges(*tri) {
+            if let Some(slot) = across.get_mut(&e) {
+                *slot = Some(t as u32);
+            }
+        }
+    }
+    let neighbours = |t: u32| edges(tris[t as usize]).map(|(a, b)| across.get(&(b, a)).copied().flatten());
+    // What of `set` hangs on an open edge.
+    let from_rim = |set: &HashSet<u32>| -> HashSet<u32> {
+        let mut reached = HashSet::new();
+        let mut queue: Vec<u32> = set.iter().copied().filter(|&t| neighbours(t).contains(&None)).collect();
+        while let Some(t) = queue.pop() {
+            if reached.insert(t) {
+                queue.extend(neighbours(t).into_iter().flatten().filter(|n| set.contains(n) && !reached.contains(n)));
+            }
+        }
+        reached
+    };
+    let mut gone = from_rim(&curled.iter().copied().collect());
+    // The triangles round every vertex the cut can touch.
+    let touched: HashSet<u32> = gone.iter().flat_map(|&t| tris[t as usize]).collect();
+    let ring: Vec<u32> = (0..tris.len() as u32).into_par_iter().filter(|&t| tris[t as usize].iter().any(|v| touched.contains(v))).collect();
+    // No nicks: a triangle two of whose neighbours stay is put back, and so is everything round a vertex
+    // where two rims would touch. What then no longer hangs on the rim would be a hole: put back too.
+    loop {
+        let kept: HashSet<(u32, u32)> = ring.iter().filter(|t| !gone.contains(t)).flat_map(|&t| edges(tris[t as usize])).collect();
+        let mut rims: HashMap<u32, u32> = HashMap::new();
+        for &(a, b) in &kept {
+            if touched.contains(&a) && !kept.contains(&(b, a)) {
+                *rims.entry(a).or_default() += 1;
+            }
+        }
+        let stay: HashSet<u32> = gone
+            .iter()
+            .copied()
+            .filter(|&t| {
+                let beside = neighbours(t).iter().flatten().filter(|n| !gone.contains(n)).count();
+                beside < 2 && !tris[t as usize].iter().any(|v| rims.get(v).is_some_and(|&n| n > 1))
+            })
+            .collect();
+        let next = from_rim(&stay);
+        if next.len() == gone.len() {
+            break;
+        }
+        gone = next;
+    }
+    tris.into_iter().enumerate().filter(|(t, _)| !gone.contains(&(*t as u32))).map(|(_, t)| t).collect()
+}
+
 /// Rounds the open edges. Marching cubes only meshes cells whose corners are all known, so the
 /// rim of an open surface follows the voxel grid in cell-sized stairs, and a small hole is a
 /// square. Every rim vertex is moved towards the middle of its two neighbours along the rim (a
@@ -1400,6 +1479,9 @@ pub fn reconstruct(cloud: &PointCloud, config: &SurfaceConfig) -> (Mesh, Surface
 
     let positions: Vec<Vec3> = projected.iter().map(|p| p.0).collect();
     let normals_by_old: Vec<Vec3> = projected.iter().map(|p| p.1).collect();
+    let marched = tris.len();
+    let tris = if config.peel_rims { peel_curled_rims(&positions, tris, &grid, CURLED_REACH * spacing) } else { tris };
+    stats.peeled_triangles = marched - tris.len();
     // filter_components renumbers vertices; carry the normals through by position order.
     let (positions_kept, tris, dropped) = filter_components(positions.clone(), tris, config.min_component_triangles, config.min_component_fraction);
     stats.dropped_components = dropped;

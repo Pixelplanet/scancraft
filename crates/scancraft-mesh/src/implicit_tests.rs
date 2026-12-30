@@ -1119,3 +1119,69 @@ fn small_holes_between_sparse_points_stay_open() {
     assert!(without > 30, "the holes stay open by themselves: {without}");
     assert!(now <= 3, "{now} of 144 spots covered");
 }
+
+/// A sheet of 20 x 10 mm that turns round at x = 20 and runs back 2 mm under itself, as the skin does past
+/// the last points of an open rim, with a pit in its middle whose walls no point faces either.
+fn curled_sheet() -> (Vec<Vec3>, Vec<[u32; 3]>) {
+    use crate::solid::tests_noise::Gauss;
+    let mut rng = Gauss(5);
+    let (columns, rows) = (48u32, 21u32);
+    let mut v = Vec::new();
+    for i in 0..columns {
+        for j in 0..rows {
+            let (u, y) = (0.5 * i as f32, 0.5 * j as f32);
+            let bend = ((u - 20.0) / 0.5).clamp(0.0, std::f32::consts::PI);
+            let back = (u - 20.0 - 0.5 * std::f32::consts::PI).max(0.0);
+            let pit = (8.0..=11.0).contains(&u) && (4.0..=6.0).contains(&y);
+            let z = 0.5 * (bend.cos() - 1.0) - if pit { 1.0 } else { 0.0 };
+            let rough = if pit { 0.0 } else { 0.06 };
+            v.push(Vec3::new(u.min(20.0) + 0.5 * bend.sin() - back + rough * rng.next(), y + rough * rng.next(), z + rough * rng.next()));
+        }
+    }
+    let mut t = Vec::new();
+    for i in 0..columns - 1 {
+        for j in 0..rows - 1 {
+            let (a, b, c, d) = (i * rows + j, (i + 1) * rows + j, (i + 1) * rows + j + 1, i * rows + j + 1);
+            t.extend([[a, b, c], [a, c, d]]);
+        }
+    }
+    (v, t)
+}
+
+/// The skin that curls under goes, the scanned sheet and the walls of the pit stay, and the cut is one
+/// clean line: one rim, which touches itself nowhere.
+#[test]
+fn skin_that_curls_under_at_an_open_rim_is_cut_off() {
+    let (v, t) = curled_sheet();
+    let points = (0..=50 * 25).map(|k| (Vec3::new(0.4 * (k % 51) as f32, 0.4 * (k / 51) as f32, 0.0), Vec3::Z, 1.0)).collect();
+    let kept = peel_curled_rims(&v, t.clone(), &PointGrid::new(points, 1.5), 1.2);
+    let normal = |t: &[u32; 3]| {
+        let [a, b, c] = t.map(|i| v[i as usize]);
+        (b - a).cross(c - a).normalize()
+    };
+    let flat = |t: &&[u32; 3]| t.iter().all(|&i| i < 41 * 21);
+    assert_eq!(kept.iter().filter(flat).count(), t.iter().filter(flat).count(), "scanned sheet or pit cut");
+    let under = |t: &[[u32; 3]]| t.iter().filter(|t| normal(t).z < -0.3).count();
+    eprintln!("{} of {} triangles stay, {} of {} facing down", kept.len(), t.len(), under(&kept), under(&t));
+    assert!(under(&t) > 150 && under(&kept) <= 2, "{} of {} facing down stay", under(&kept), under(&t));
+    let directed: HashSet<(u32, u32)> = kept.iter().flat_map(|t| [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])]).collect();
+    let next: Vec<(u32, u32)> = directed.iter().copied().filter(|&(a, b)| !directed.contains(&(b, a))).collect();
+    let along: HashMap<u32, u32> = next.iter().copied().collect();
+    assert_eq!(along.len(), next.len(), "the rim touches itself");
+    let (start, mut at, mut steps) = (next[0].0, next[0].1, 1);
+    while at != start {
+        at = along[&at];
+        steps += 1;
+    }
+    assert_eq!(steps, next.len(), "more than one rim");
+}
+
+/// Without an open edge nothing goes, whichever way the points face.
+#[test]
+fn a_closed_skin_is_not_cut() {
+    let v = [Vec3::X, -Vec3::X, Vec3::Y, -Vec3::Y, Vec3::Z, -Vec3::Z];
+    let t = vec![[0, 2, 4], [2, 1, 4], [1, 3, 4], [3, 0, 4], [2, 0, 5], [1, 2, 5], [3, 1, 5], [0, 3, 5]];
+    let grid = PointGrid::new(vec![(Vec3::Z, Vec3::Z, 1.0)], 1.0);
+    assert_eq!(peel_curled_rims(&v, t.clone(), &grid, 3.0), t);
+    assert_eq!(peel_curled_rims(&v, t[1..].to_vec(), &grid, 3.0), t[1..4].to_vec());
+}

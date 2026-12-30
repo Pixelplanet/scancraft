@@ -264,6 +264,9 @@ fn main() {
         if option("--no-free") {
             v.config.free_space = false;
         }
+        if option("--no-peel") {
+            v.config.peel_rims = false;
+        }
         if option("--no-refit") {
             v.config.refit_normals = false;
         }
