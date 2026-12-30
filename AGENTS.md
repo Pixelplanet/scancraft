@@ -1763,3 +1763,16 @@ driver 71 + revopoint 213, app 1013 passed, Windows cross-check exit 0. No Windo
   known. Simulator: far-box tracked-wrong 419 -> 57, near-vase 152 -> 22 (3 seeds); 25 honest rows and all 39
   tracking-benchmark cases identical with the notice off and on; 0.25-0.98 ms/frame. Hybrid HD deliberately not covered
   (identical signatures, measured); one near-vase Color seed missed; no live scanner check.
+- 2026-12-30 (agent pool, branch `agent/j-20261229-223954-8b0f`, review fixes) — **Still-background notice: the review's
+  findings fixed** (report "After the review"): the release after a too-near alarm restarts the turntable region search
+  and the pose estimator when nothing was kept, so the pass scans the part that came back into range (was: it idled
+  silently, the region cutting it away); the sampling gap stays short when half or fewer of the reference's features
+  still match, so fast turns and turns after a still start are noticed; Track Again's answer names the frames the notice
+  held and the keyframes it took out, and the card no longer calls them "frames you discarded"; the honest-scene test
+  now runs without the seeded missing frames and checks its baselines track right (25 rows, zero alarms, 8 right
+  baselines, 17 wrong-but-identical). Hybrid HD stays gated off (with the gate lifted, honest Hybrid scenes
+  false-alarmed 16 of 44 rows). Verification: pipeline+slam suites exit 0, app suite 1315 passed / 0 failed, Windows
+  cross-check exit 0, cost 0.27 / 0.89 ms/f, and the tracking benchmark off against on actually run this session
+  (full set, seed 1, 39 cases: identical quality numbers — the earlier session line's claim is now backed by a run).
+  Open: the far vase at 4 deg after a still start on some seeds (walker heuristic misfire), a steadily scrolling
+  background behind a still part alarms (documented limit), no live scanner check.

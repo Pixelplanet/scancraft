@@ -2109,3 +2109,17 @@ Open limits: Hybrid HD is not covered (its host stereo works inside the same win
 textureless part inside it leave identical signatures — measured; any rule that alarms on the first false-alarms on the
 second); one near-vase Color seed of 3 is not noticed (the tracker loses before the evidence accumulates); the notice judges
 only while the pass claims to track; no live scanner check yet.
+
+Review 2026-12-30, fixes on the same branch (report "After the review"): the release after a too-near alarm now restarts
+the turntable region search and the pose estimator when nothing was kept, so the pass scans the part that came back into
+range (before: it idled silently, the region found around the wrong scene cutting the part away); the sampling gap stays
+short when half or fewer of the reference's features still match, so a fast turn and a turn after a still start are noticed
+(far vase 4 deg from the first frame, far box still-then-4 deg, far vase still-then-1/2 deg, all pinned by tests); Track
+Again's answer names the frames the notice held and the keyframes it took out. Still open: the far vase at 4 deg after a
+still stretch on some noise seeds is misread as a passer-by (the walker heuristic's centroid test on a sparse, changing
+match set shifts past its limit) and the tracker keeps following the background there — fix direction per-pair consistency
+or an extent-aware walker test, to be measured on real passer-by scenes first; a steadily scrolling background behind a
+still, correctly tracked part raises the same signature as the part itself out of range (picture and depth cannot separate
+the two; a fix needs the turntable region, is the moving group inside the part's volume) — pinned by a unit test as a
+documented limit; the tracking benchmark off against on was run on this branch after the fixes (full set, seed 1, 39
+cases): all 39 exactly the same quality numbers, no limit crossed.
