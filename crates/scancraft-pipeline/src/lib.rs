@@ -1853,10 +1853,12 @@ pub fn wide_dots_default(config: &ScanConfig) -> bool {
 /// except Color tracking. `SCANCRAFT_TURNTABLE_REGION_FULL_DEPTH=0` turns the rule off (a
 /// comparison run); any other value leaves the default.
 ///
-/// Color keeps the old rule: with the still desk cropped out of the region it loses the static
-/// reference its poses lean on and drifts (tracking benchmark seed 1, `color-table-normal`:
-/// 0 -> 129 bad frames, wrong-pose share 0 -> 71 %). Feature and the marker modes gain and lose
-/// nothing (same run: `feature-table-normal` lost 142 -> 0 frames, coverage 58 -> 100 %).
+/// Color keeps the old rule: cropping the still desk out of the region takes the static
+/// reference its poses lean on (benchmark seed 1 with the rule forced on for every mode:
+/// `color-table-normal` bad frames 0 -> 129, wrong-pose share 0 -> 71 %). Feature gains
+/// (seed 5: `feature-table-normal` lost frames 131 -> 0, coverage 62 -> 100 %; seed 1: no
+/// limit crossed) and the marker modes are unchanged; the one mixed case is `feature-step`
+/// (docs/reports/2026-12-29-turntable-region.md, section 4).
 pub fn turntable_region_full_depth_default(config: &ScanConfig) -> bool {
     if std::env::var("SCANCRAFT_TURNTABLE_REGION_FULL_DEPTH").as_deref() == Ok("0") {
         return false;

@@ -8,12 +8,12 @@ simulator measurements (`crates/scancraft-pipeline/examples/region_probe`,
 
 Checklist (a line is ticked only when it is done, tested, committed and pushed):
 
-- [ ] 1. The region varies (4.28): reproduced with numbers, fixed, measured before/after.
-- [ ] 2. Table taken for the turntable (4.16 point 1): reproduced with numbers, fixed, measured before/after.
-- [ ] Owner's rules: a crop never costs part surface; no frame lost to the fix; a pass without a turntable is unchanged; old recordings replay with the rule they were made with.
-- [ ] Before/after table: region centre, radius, plane height, part/platter/background shares, over the scene matrix (4.28 frames; vase/cylinder/block; part wider than the platter; flat part; part near the rim; wall 20/60/150 mm behind the disc; desk 5/20/60 mm below it; five noise seeds; Marker/Feature/Color; Hybrid HD and Full-field HD; 0.5/1/4 degrees a frame).
-- [ ] Tracking benchmark (`tests/track_bench.rs`, `examples/track_bench`): no case worse.
-- [ ] Final checks: tests of the touched crates, all app tests, `cargo check --target x86_64-pc-windows-gnu -p scancraft --tests`; this report, the AGENTS.md session-log line and open-issues 4.16/4.28 updated; everything committed and pushed.
+- [x] 1. The region varies (4.28): reproduced with numbers (section 1.1), fixed, measured before/after (section 3, Appendix A).
+- [ ] 2. Table taken for the turntable (4.16 point 1): reproduced with numbers, fixed, measured before/after. Status: the brief's five marker cases no longer reproduce on this base (section 1.2); the fault lives on in Feature/Color. Fixed for Feature (benchmark seed 5: lost 131 -> 0 frames, coverage 62 -> 100 %, background 10 -> 0 %); Color measured with the rule forced on and deliberately left on the old rule — open (sections 2.1, 6).
+- [ ] Owner's rules: a crop never costs part surface; no frame lost to the fix; a pass without a turntable is unchanged; old recordings replay with the rule they were made with. Status: met except the first — the contact-band cost (section 3) drops 1.2-1.6 % of part coverage cells in four std Feature seed-1 rows; no row in the 142-row matrix or the benchmark loses frames, a pass without a turntable never builds the filter, and the capture-record switch replays old recordings with their own rule (section 5).
+- [x] 4. Before/after table: region centre, radius, plane height, part/platter/background shares, over the scene matrix — Appendix A, one table, 142 rows: all listed scenes x Marker/Feature/Color, the 4.28 frames at all eight switch times; five seeds, both lights and 0.5/1/4 deg on std; seeds 1+5 at 4 deg (FF HD, Hybrid HD also on rim/wide115) on the other scenes (coverage statement in section 3).
+- [ ] 5. Tracking benchmark (`tests/track_bench.rs`, `examples/track_bench`): no case worse. Status: one mixed case, `feature-step` (section 4) — lost 89 -> 0 frames, coverage 83 -> 99.3 %, worst pose 14.3 -> 9.6 mm, but bad frames 13 -> 72 (base's lower count is survivorship: it lost the feature-poor stretch); the compare tool flags it. Everything else identical or better at seeds 1 and 5.
+- [ ] 6. Final checks: tests of the touched crates, all app tests, `cargo check --target x86_64-pc-windows-gnu -p scancraft --tests`; this report, the AGENTS.md session-log line and open-issues 4.16/4.28 updated; everything committed and pushed.
 
 ## 1. Reproduction (base code, `b6dcdba6`)
 
@@ -117,15 +117,22 @@ replays as it ran; the capture record keeps it per session as `turntable_region_
 passes turn it on via `turntable_region_full_depth_default`, `SCANCRAFT_TURNTABLE_REGION_FULL_DEPTH=0`
 opts out; Track Again asks the same default).
 
-**Not for Color tracking** (measured on the tracking benchmark, seed 1, rule forced on for every
-turntable mode): cropping the still desk out of the region takes the static reference Color poses
-lean on, and the pass drifts — `color-table-normal` went from 0 to 129 bad frames (wrong-pose
-share 0 -> 71 %, median position 0.53 -> 16.6 mm) where base tracked its 21 % of frames correctly.
-`feature-table-normal` improved instead (lost 142 -> 0 frames, coverage 58 -> 100 %, bad 0) and no
-marker or Feature case got worse, so the default excludes Color (and handheld, which never builds
-the filter). Color keeps the old region rule; its desk-taken fault (section 1.2) stays open — see
-section 6. The rule stays forceable for diagnosis (`--full-depth`, `PipelineOptions` directly);
-those Color numbers are the diagnostic, not the shipping behaviour.
+**Not for Color tracking.** The first measurement (always-on pool, benchmark seed 1, rule forced
+on for every turntable mode): cropping the still desk out of the region takes the static reference
+Color poses lean on, and the pass drifts — `color-table-normal` went from 0 to 129 bad frames
+(wrong-pose share 0 -> 71 %, median position 0.53 -> 16.6 mm) where base tracked its 21 % of
+frames correctly. Re-measured with the shipped fallback (`region_probe --full-depth --modes Color`, std scene):
+seed 1 at 4 deg/frame trades 31 lost frames for 31 bad ones **and** background 0 -> 35.6 %
+(FF HD) / 0.3 -> 23.4 % (Hybrid HD) — the pass tracks every frame but the poses are wrong
+without the still desk, so part points land off the surface (coverage 65.8 -> 76.4 % /
+63.2 -> 78.5 %); at 1 deg/frame it improves (bad 8 -> 0 and 23 -> 0, background 5.1/12.1 ->
+0/0.2 %) at the same ~1 % contact-band coverage cost as Feature (100 -> 99.0 % /
+99.5 -> 98.4 %); seed 5 is unchanged everywhere (the retry refuses itself or the plane is
+already right). Mixed, and the 4 deg case is the common turntable speed, so the default
+excludes Color (and handheld, which never builds the filter). Color keeps the old region rule; its desk-taken
+fault (section 1.2) stays open — see section 6. The rule stays forceable for diagnosis
+(`--full-depth`, `PipelineOptions` directly); those Color numbers are the diagnostic, not the
+shipping behaviour.
 
 Tests: `turntable::tests::the_region_estimate_sees_the_platter_rim_outside_the_capture_window`
 (sensor 260 mm away, window 250-500 mm cutting the rim at ~200 mm): without the wide pool the
@@ -153,9 +160,17 @@ fails).
 `region_probe`, base (`SCANCRAFT_TURNTABLE_REGION_FULL_DEPTH=0`) against the shipped rule
 (`--new-defaults`). Region in the turntable frame: plane z is the height over the disc top
 (−8 = the table under a flush platter, 0 = the disc top), R the radius in mm, bg the background
-share of the fused cloud, cov the part-surface coverage, lost/bad the tracking frames. Every row
-not listed is bit-identical between base and fix (all Color rows, all Marker rows except 4.28,
-all wide-part rows, flat, desk60, wall150).
+share of the fused cloud, cov the part-surface coverage, lost/bad the tracking frames.
+
+**Coverage.** The full matrix is 142 rows and is printed in full in Appendix A: every scene
+below (4.28 with its eight switch times, std = the simulator's vase + cylinder + block, wide95,
+wide115, flat, rim, wall20/60/150, desk5/20/60) × Marker/Feature/Color; std additionally with
+both lights (FF HD and Hybrid HD), five noise seeds and 0.5/1/4 deg a frame; rim and wide115
+also with Hybrid HD; the remaining scenes with FF HD, seeds 1 and 5, at 4 deg a frame. Of the
+142 rows, 118 are bit-identical between base and fix, 20 changed rows improve every metric
+(coverage up, background down, lost and bad frames down), and 4 rows trade part coverage for
+zero background — the contact-band cost below. No row anywhere loses frames, gains background
+or gains bad frames. The tables below list only the rows that changed.
 
 **4.28 (Marker, FF HD, 1 deg/frame, the eight switch times).** Base: R 191-193 with a piece of
 the wall (bg 47.6-50.6 %, cov 94.5-95.0) at 660-780 ms; R 141-149, centre 28-33 mm off (cov
@@ -213,6 +228,17 @@ base). Rows where base's wrong plane lost far more gain overall (seed 3: 73.1 ->
 mitigation (lower the crop floor by the plane rise when the retry raises the plane) is listed in
 section 6, not attempted here.
 
+**The platter top itself drops out of the changed Feature rows.** In all 16 changed Feature rows
+the fused platter share goes from 43-56 % to 0 %: with the plane on the disc top, `contains()`
+crops everything at or below plane + 3 mm unless a base support (the body under the plane,
+`body_under`) covers it, and these estimates carry none, so the disc top — scenery in the right
+place — is cropped along with the contact band. This is not new behaviour: base shows the same
+wherever its plane lands on the disc top (4.28 at 960 ms: platter 0 %, cov 90.4 %; the flat
+scene's Feature and Color rows: platter 0 %), and Marker estimates in these scenes do carry the
+table as a base and keep the platter top (52-60 %). The owner's rules protect part surface, not
+scenery in the right place, so this is allowed; it does change what a Feature pass cloud looks
+like (the disc is no longer fused in these scenes). Listed in section 6.
+
 ## 4. Tracking benchmark
 
 `examples/track_bench`, full set (39 cases), base (`SCANCRAFT_TURNTABLE_REGION_FULL_DEPTH=0`)
@@ -249,9 +275,11 @@ replay and Track Again read *off* and reproduce the old region bit for bit — t
 `COLOUR_GEOMETRY_VERSION_FOR_NEW_PASSES` and the other capture settings: the record carries
 `turntable_region_full_depth` per session, `replay.rs` reads it (absent = false), Track Again
 asks the same default as a new capture. New passes turn it on through
-`turntable_region_full_depth_default()` — on for turntable passes with depth, off for Color
-tracking (measured, section 2.1) and for handheld passes (no turntable filter); the env var
-`SCANCRAFT_TURNTABLE_REGION_FULL_DEPTH=0` opts out everywhere, `=1` forces it on for diagnosis.
+`turntable_region_full_depth_default()` — on for every pass that can build a turntable filter
+(Auto included: the filter is built when the switch fires), off for Color tracking (measured,
+section 2.1) and for handheld passes (no turntable filter); the env var
+`SCANCRAFT_TURNTABLE_REGION_FULL_DEPTH=0` opts out everywhere (any other value leaves the
+default; forcing the rule on for diagnosis is `--full-depth` / `PipelineOptions` directly).
 Laser modes never pool wide points (no depth image), and a pass without a turntable never builds
 the filter, so both are unchanged by construction.
 
@@ -280,8 +308,9 @@ the owner can turn the new rule off if a scene disagrees with it.
   Feature seed-5 cases went from 131/137/134 lost frames to 0.
 - *A pass without a turntable is unchanged.* No filter, no wide points, no switch effect.
 - *Old recordings replay with the rule they were made with.* The switch above; verified by the
-  replay tests (`a record without the key replays with the old region`) and by the benchmark base
-  runs (`SCANCRAFT_TURNTABLE_REGION_FULL_DEPTH=0` reproduces the pre-change numbers exactly).
+  replay test `a_session_replays_with_the_region_rule_it_ran_with_and_an_old_one_without`
+  (`apps/scancraft/src/replay.rs`) and by the benchmark base runs
+  (`SCANCRAFT_TURNTABLE_REGION_FULL_DEPTH=0` reproduces the pre-change numbers exactly).
 
 ## 6. Open
 
@@ -298,16 +327,176 @@ the owner can turn the new rule off if a scene disagrees with it.
   implemented: the window fallback carries the measured gain, and the still-check is a large
   change (new filter state, a `Tracker::forget_points` path that must not disturb velocity, turn
   and return history). It remains the answer for scenery that stands *inside* the swept circle.
-- **Not tried:** real scanner recordings (the published `usb-pop4-v1` set has no turntable pass
-  with a wall behind it), the app window, Continue Pass with the new rule, 0.5 deg on every scene
-  (measured on std only).
+- **Not tried:** real scanner recordings — the published `usb-pop4-v1` set's three passes are
+  Cross Lines + Marker, Single Line + Marker and VCSEL Rapid + Feature (laser and slot modes,
+  which never pool wide points), so no published recording exercises the fallback; the app
+  window; Continue Pass with the new rule; 0.5 deg on every scene (measured on std only).
 - **The contact-band cost** (section 3): when the retry raises the plane onto the disc top, the
   crop's 3 mm margin drops the part's lowest 3 mm where base's lower plane had kept them
   (~1.2-1.6 % of cells in four std Feature rows). Mitigation not attempted: lower the crop floor
   by the plane rise when the retry takes over (keeps the band and the platter top, as base did) —
   needs its own benchmark run because a fused platter top can let Feature poses slide.
+- **The platter top is no longer fused in the changed Feature rows** (section 3): allowed by the
+  owner's rules (scenery in the right place), pre-existing for disc-top planes, but a visible
+  behaviour change — a Feature pass cloud in these scenes shows the part alone, without the disc.
+  The same mitigation as the contact band would restore it.
 - **Pre-existing faults the retry now refuses to touch** (measured, unchanged from base): parts
   wider than the platter (wide115 Marker coverage 3 %, plane on the part's top face; wide95
   Feature background 37-45 %), desk60 (no region found in base either), std Feature seed 5 at
   4 deg (plane on the table, background 15.8 %, coverage 78.1 % — the retry found nothing better
   within the correction bounds).
+
+## Appendix A. The full before/after matrix (142 rows)
+
+One row per scene x tracking x light x seed x speed (x switch time for 4.28). Centre (x,y)
+in mm in the turntable frame, z the plane height over the disc top, R the radius in mm;
+part/platter/bg the shares of the fused cloud on the part, on the disc, elsewhere;
+cov the part-surface coverage in %, lost/bad the tracking frames. **changed** marks the
+24 rows that differ between base and fix; the other 118 are bit-identical.
+
+| case | base centre, z, R | base part/platter/bg % | base cov %, lost/bad | fix centre, z, R | fix part/platter/bg % | fix cov %, lost/bad |
+| --- | --- | --- | --- | --- | --- | --- |
+| 4.28, Marker, FF HD, seed 0, 1 deg, switch 1080 ms **changed** | (30.5,-13.4) z -8 R 141 | 32.2/67.8/0 | 93.5 0/0 | (0,0) z 0 R 148 | 32.6/67.4/0 | 96.6 0/0 |
+| 4.28, Marker, FF HD, seed 0, 1 deg, switch 1200 ms **changed** | (33.1,-12.3) z -8 R 142 | 31.7/68.3/0 | 93.6 0/0 | (0,0) z 0 R 148 | 32.1/67.9/0 | 96.3 0/0 |
+| 4.28, Marker, FF HD, seed 0, 1 deg, switch 660 ms **changed** | (16.2,-15.6) z -8 R 191 | 18/34.4/47.6 | 94.8 0/3 | (0,-0.1) z 0 R 148 | 35/65/0 | 97 0/0 |
+| 4.28, Marker, FF HD, seed 0, 1 deg, switch 720 ms **changed** | (16.7,-15.9) z -8 R 191 | 17.8/34.5/47.7 | 95 0/3 | (0,0) z 0 R 148 | 34.7/65.3/0 | 96.9 0/0 |
+| 4.28, Marker, FF HD, seed 0, 1 deg, switch 780 ms **changed** | (18.2,-15.6) z -8 R 193 | 16.2/33.2/50.6 | 94.5 0/3 | (0,0) z 0 R 147 | 34.3/65.7/0 | 96.7 0/0 |
+| 4.28, Marker, FF HD, seed 0, 1 deg, switch 840 ms **changed** | (28.3,-14.4) z -8 R 149 | 33.5/66.5/0 | 93.7 0/0 | (0,0) z 0 R 148 | 34.1/65.9/0 | 96.6 0/0 |
+| 4.28, Marker, FF HD, seed 0, 1 deg, switch 900 ms **changed** | (28.9,-14.6) z -8 R 146 | 33/67/0 | 93.4 0/0 | (0,0) z 0 R 148 | 33.7/66.3/0 | 96.4 0/0 |
+| 4.28, Marker, FF HD, seed 0, 1 deg, switch 960 ms **changed** | (-14.4,-28) z 0.1 R 117 | 100/0/0 | 90.4 0/0 | (0,0) z 0 R 148 | 33.3/66.7/0 | 96.6 0/0 |
+| 4.28-near150, Marker, FF HD, seed 0, 1 deg, switch 1080 ms | (0,-1.1) z 0.1 R 148 | 39.8/60.2/0 | 97.6 0/0 | (0,-1.1) z 0.1 R 148 | 39.8/60.2/0 | 97.6 0/0 |
+| 4.28-near150, Marker, FF HD, seed 0, 1 deg, switch 1200 ms | (0,-1.1) z 0.1 R 147 | 39.7/60.3/0 | 97.3 0/0 | (0,-1.1) z 0.1 R 147 | 39.7/60.3/0 | 97.3 0/0 |
+| 4.28-near150, Marker, FF HD, seed 0, 1 deg, switch 660 ms | (0,-1) z 0 R 146 | 40.3/59.7/0 | 97.6 0/0 | (0,-1) z 0 R 146 | 40.3/59.7/0 | 97.6 0/0 |
+| 4.28-near150, Marker, FF HD, seed 0, 1 deg, switch 720 ms | (0,-1) z 0 R 146 | 40.4/59.6/0 | 97.5 0/0 | (0,-1) z 0 R 146 | 40.4/59.6/0 | 97.5 0/0 |
+| 4.28-near150, Marker, FF HD, seed 0, 1 deg, switch 780 ms | (0,-1) z 0 R 147 | 40.2/59.8/0 | 97.4 0/0 | (0,-1) z 0 R 147 | 40.2/59.8/0 | 97.4 0/0 |
+| 4.28-near150, Marker, FF HD, seed 0, 1 deg, switch 840 ms | (0,-1.2) z 0 R 147 | 40.4/59.6/0 | 97.4 0/0 | (0,-1.2) z 0 R 147 | 40.4/59.6/0 | 97.4 0/0 |
+| 4.28-near150, Marker, FF HD, seed 0, 1 deg, switch 900 ms | (0,-1.2) z 0 R 147 | 40.2/59.8/0 | 97.5 0/0 | (0,-1.2) z 0 R 147 | 40.2/59.8/0 | 97.5 0/0 |
+| 4.28-near150, Marker, FF HD, seed 0, 1 deg, switch 960 ms | (0,-1.2) z 0 R 147 | 39.9/60.1/0 | 97.6 0/0 | (0,-1.2) z 0 R 147 | 39.9/60.1/0 | 97.6 0/0 |
+| desk20, Color, FF HD, seed 1, 4 deg | (4.1,-38.9) z -20 R 163 | 23.6/39.8/36.6 | 61.1 12/19 | (4.1,-38.9) z -20 R 163 | 23.6/39.8/36.6 | 61.1 12/19 |
+| desk20, Color, FF HD, seed 5, 4 deg | (5.2,-38.5) z -20 R 161 | 32.6/43.9/23.5 | 81.2 12/7 | (5.2,-38.5) z -20 R 161 | 32.6/43.9/23.5 | 81.2 12/7 |
+| desk20, Feature, FF HD, seed 1, 4 deg **changed** | (4.1,-38.9) z -20 R 163 | 45.8/54.2/0 | 65.7 31/0 | (0.2,-3.1) z 0 R 145 | 100/0/0 | 99.1 0/0 |
+| desk20, Feature, FF HD, seed 5, 4 deg **changed** | (5.2,-38.5) z -20 R 161 | 34.3/46.5/19.2 | 80.8 12/7 | (0,-1.5) z 0 R 144 | 100/0/0 | 99.1 2/0 |
+| desk20, Marker, FF HD, seed 1, 4 deg | (0,-2) z 0 R 142 | 47.4/52.6/0 | 100 0/0 | (0,-2) z 0 R 142 | 47.4/52.6/0 | 100 0/0 |
+| desk20, Marker, FF HD, seed 5, 4 deg | (-0.1,-2.2) z 0 R 143 | 47/53/0 | 100 0/0 | (-0.1,-2.2) z 0 R 143 | 47/53/0 | 100 0/0 |
+| desk5, Color, FF HD, seed 1, 4 deg | (3.8,-36.9) z -5 R 167 | 47.1/52.9/0 | 65.7 31/0 | (3.8,-36.9) z -5 R 167 | 47.1/52.9/0 | 65.7 31/0 |
+| desk5, Color, FF HD, seed 5, 4 deg | (5.5,-37.5) z -5 R 167 | 35/44.4/20.6 | 78.7 14/7 | (5.5,-37.5) z -5 R 167 | 35/44.4/20.6 | 78.7 14/7 |
+| desk5, Feature, FF HD, seed 1, 4 deg **changed** | (3.8,-36.9) z -5 R 167 | 46.9/53.1/0 | 65.7 31/0 | (0.2,-2.1) z 0 R 144 | 100/0/0 | 99.1 0/0 |
+| desk5, Feature, FF HD, seed 5, 4 deg **changed** | (5.5,-37.5) z -5 R 167 | 36.5/45.6/17.9 | 78.2 14/7 | (-0.1,-2.6) z 0 R 144 | 100/0/0 | 99.1 2/0 |
+| desk5, Marker, FF HD, seed 1, 4 deg | (-0.1,-1.9) z 0 R 143 | 48.9/51.1/0 | 100 0/0 | (-0.1,-1.9) z 0 R 143 | 48.9/51.1/0 | 100 0/0 |
+| desk5, Marker, FF HD, seed 5, 4 deg | (0.1,-2) z 0 R 143 | 48.5/51.5/0 | 100 0/0 | (0.1,-2) z 0 R 143 | 48.5/51.5/0 | 100 0/0 |
+| desk60, Color, FF HD, seed 1, 4 deg | (nan,nan) z nan R nan | 4.1/14/82 | 37.9 0/39 | (nan,nan) z nan R nan | 4.1/14/82 | 37.9 0/39 |
+| desk60, Color, FF HD, seed 5, 4 deg | (nan,nan) z nan R nan | 4.9/15.5/79.7 | 38.8 0/39 | (nan,nan) z nan R nan | 4.9/15.5/79.7 | 38.8 0/39 |
+| desk60, Feature, FF HD, seed 1, 4 deg | (nan,nan) z nan R nan | 12.2/15/72.7 | 50.4 0/39 | (nan,nan) z nan R nan | 12.2/15/72.7 | 50.4 0/39 |
+| desk60, Feature, FF HD, seed 5, 4 deg | (nan,nan) z nan R nan | 12.2/15.1/72.7 | 50.7 0/39 | (nan,nan) z nan R nan | 12.2/15.1/72.7 | 50.7 0/39 |
+| desk60, Marker, FF HD, seed 1, 4 deg | (5.7,-38.8) z -60 R 178 | 35.2/44.9/19.8 | 99.4 0/0 | (5.7,-38.8) z -60 R 178 | 35.2/44.9/19.8 | 99.4 0/0 |
+| desk60, Marker, FF HD, seed 5, 4 deg | (4.4,-39) z -60 R 166 | 38.5/47.7/13.8 | 99.8 0/0 | (4.4,-39) z -60 R 166 | 38.5/47.7/13.8 | 99.8 0/0 |
+| flat, Color, FF HD, seed 1, 4 deg | (0.1,-3.4) z 0 R 143 | 100/0/0 | 85.1 31/0 | (0.1,-3.4) z 0 R 143 | 100/0/0 | 85.1 31/0 |
+| flat, Color, FF HD, seed 5, 4 deg | (0.4,-3.4) z 0 R 145 | 100/0/0 | 98.9 6/0 | (0.4,-3.4) z 0 R 145 | 100/0/0 | 98.9 6/0 |
+| flat, Feature, FF HD, seed 1, 4 deg | (0.1,-3.4) z 0 R 143 | 100/0/0 | 85 31/0 | (0.1,-3.4) z 0 R 143 | 100/0/0 | 85 31/0 |
+| flat, Feature, FF HD, seed 5, 4 deg | (0.4,-3.4) z 0 R 145 | 85/0/15 | 98.9 0/6 | (0.4,-3.4) z 0 R 145 | 85/0/15 | 98.9 0/6 |
+| flat, Marker, FF HD, seed 1, 4 deg | (0,-1.6) z 0 R 145 | 57.5/42.5/0 | 100 2/0 | (0,-1.6) z 0 R 145 | 57.5/42.5/0 | 100 2/0 |
+| flat, Marker, FF HD, seed 5, 4 deg | (0,-1.9) z 0 R 145 | 57.4/42.6/0 | 100 0/0 | (0,-1.9) z 0 R 145 | 57.4/42.6/0 | 100 0/0 |
+| rim, Color, FF HD, seed 1, 4 deg | (20.2,-41.1) z -8 R 180 | 33.9/66.1/0 | 70 31/0 | (20.2,-41.1) z -8 R 180 | 33.9/66.1/0 | 70 31/0 |
+| rim, Color, FF HD, seed 5, 4 deg | (18.7,-39.9) z -8 R 187 | 26.9/39.7/33.5 | 76.6 25/3 | (18.7,-39.9) z -8 R 187 | 26.9/39.7/33.5 | 76.6 25/3 |
+| rim, Color, Hybrid HD, seed 1, 4 deg | (69.6,-25.8) z 0 R 77 | 99.9/0/0.1 | 44.2 29/10 | (69.6,-25.8) z 0 R 77 | 99.9/0/0.1 | 44.2 29/10 |
+| rim, Color, Hybrid HD, seed 5, 4 deg | (69.7,-26.2) z 0 R 145 | 99.8/0/0.2 | 62.2 14/25 | (69.7,-26.2) z 0 R 145 | 99.8/0/0.2 | 62.2 14/25 |
+| rim, Feature, FF HD, seed 1, 4 deg **changed** | (20.2,-41.1) z -8 R 180 | 33.6/66.4/0 | 70 31/0 | (0,-2) z 0 R 182 | 100/0/0 | 98.8 0/0 |
+| rim, Feature, FF HD, seed 5, 4 deg **changed** | (18.7,-39.9) z -8 R 187 | 25/45.8/29.3 | 75.8 25/2 | (0.1,-2.9) z 0 R 182 | 100/0/0 | 98.9 0/0 |
+| rim, Feature, Hybrid HD, seed 1, 4 deg | (69.6,-25.8) z 0 R 155 | 99.8/0/0.2 | 68.3 11/28 | (69.6,-25.8) z 0 R 155 | 99.8/0/0.2 | 68.3 11/28 |
+| rim, Feature, Hybrid HD, seed 5, 4 deg | (69.7,-26.2) z 0 R 155 | 99.8/0/0.2 | 62.5 14/25 | (69.7,-26.2) z 0 R 155 | 99.8/0/0.2 | 62.5 14/25 |
+| rim, Marker, FF HD, seed 1, 4 deg | (0,-1.6) z 0 R 178 | 29.7/48.5/21.8 | 99.8 2/0 | (0,-1.6) z 0 R 178 | 29.7/48.5/21.8 | 99.8 2/0 |
+| rim, Marker, FF HD, seed 5, 4 deg | (0,-2) z 0 R 179 | 31/51.5/17.5 | 99.6 0/0 | (0,-2) z 0 R 179 | 31/51.5/17.5 | 99.6 0/0 |
+| rim, Marker, Hybrid HD, seed 1, 4 deg | (69.5,-15.5) z -7.7 R 219 | 100/0/0 | 31.1 20/17 | (69.5,-15.5) z -7.7 R 219 | 100/0/0 | 31.1 20/17 |
+| rim, Marker, Hybrid HD, seed 5, 4 deg | (69.9,-15.6) z -7.7 R 219 | 100/0/0 | 30.9 17/20 | (69.9,-15.6) z -7.7 R 219 | 100/0/0 | 30.9 17/20 |
+| std, Color, FF HD, seed 1, 0.5 deg | (4.2,-38.9) z -8 R 161 | 43.9/56.1/0 | 100 0/0 | (4.2,-38.9) z -8 R 161 | 43.9/56.1/0 | 100 0/0 |
+| std, Color, FF HD, seed 1, 1 deg | (4.2,-38.9) z -8 R 161 | 39.7/55.2/5.1 | 100 0/8 | (4.2,-38.9) z -8 R 161 | 39.7/55.2/5.1 | 100 0/8 |
+| std, Color, FF HD, seed 1, 4 deg | (4.2,-38.9) z -8 R 161 | 46.4/53.6/0 | 65.8 31/0 | (4.2,-38.9) z -8 R 161 | 46.4/53.6/0 | 65.8 31/0 |
+| std, Color, FF HD, seed 2, 4 deg | (-0.1,-2.8) z 0 R 145 | 100/0/0 | 85.1 15/3 | (-0.1,-2.8) z 0 R 145 | 100/0/0 | 85.1 15/3 |
+| std, Color, FF HD, seed 3, 4 deg | (3.4,-39) z -8 R 164 | 45.9/53.8/0.3 | 73.1 22/2 | (3.4,-39) z -8 R 164 | 45.9/53.8/0.3 | 73.1 22/2 |
+| std, Color, FF HD, seed 4, 4 deg | (4.3,-39) z -8 R 168 | 34.2/44.5/21.3 | 78.3 13/8 | (4.3,-39) z -8 R 168 | 34.2/44.5/21.3 | 78.3 13/8 |
+| std, Color, FF HD, seed 5, 0.5 deg | (5.4,-38.8) z -8 R 167 | 44/56/0 | 100 0/0 | (5.4,-38.8) z -8 R 167 | 44/56/0 | 100 0/0 |
+| std, Color, FF HD, seed 5, 1 deg | (5.4,-38.8) z -8 R 167 | 39.5/52.1/8.4 | 100 0/16 | (5.4,-38.8) z -8 R 167 | 39.5/52.1/8.4 | 100 0/16 |
+| std, Color, FF HD, seed 5, 4 deg | (5.4,-38.8) z -8 R 167 | 34.7/45.3/20 | 78.6 14/7 | (5.4,-38.8) z -8 R 167 | 34.7/45.3/20 | 78.6 14/7 |
+| std, Color, Hybrid HD, seed 1, 0.5 deg | (4.5,-38.2) z -8 R 170 | 47.5/51.9/0.6 | 99.5 0/0 | (4.5,-38.2) z -8 R 170 | 47.5/51.9/0.6 | 99.5 0/0 |
+| std, Color, Hybrid HD, seed 1, 1 deg | (4.5,-38.2) z -8 R 170 | 43.7/44.2/12.1 | 99.5 0/23 | (4.5,-38.2) z -8 R 170 | 43.7/44.2/12.1 | 99.5 0/23 |
+| std, Color, Hybrid HD, seed 1, 4 deg | (4.5,-38.2) z -8 R 170 | 49.5/50.2/0.3 | 63.2 31/0 | (4.5,-38.2) z -8 R 170 | 49.5/50.2/0.3 | 63.2 31/0 |
+| std, Color, Hybrid HD, seed 2, 4 deg | (3.9,-37.6) z -8 R 161 | 40/45.5/14.5 | 77 15/2 | (3.9,-37.6) z -8 R 161 | 40/45.5/14.5 | 77 15/2 |
+| std, Color, Hybrid HD, seed 3, 4 deg | (0.3,-2.9) z 0 R 144 | 99.7/0/0.3 | 72 22/3 | (0.3,-2.9) z 0 R 144 | 99.7/0/0.3 | 72 22/3 |
+| std, Color, Hybrid HD, seed 4, 4 deg | (0.4,-1.2) z 0 R 144 | 99.7/0/0.3 | 98.7 0/1 | (0.4,-1.2) z 0 R 144 | 99.7/0/0.3 | 98.7 0/1 |
+| std, Color, Hybrid HD, seed 5, 0.5 deg | (0,-1.6) z 0 R 143 | 99.8/0/0.2 | 98.4 0/0 | (0,-1.6) z 0 R 143 | 99.8/0/0.2 | 98.4 0/0 |
+| std, Color, Hybrid HD, seed 5, 1 deg | (0,-1.6) z 0 R 143 | 99.9/0/0.1 | 98.5 0/0 | (0,-1.6) z 0 R 143 | 99.9/0/0.1 | 98.5 0/0 |
+| std, Color, Hybrid HD, seed 5, 4 deg | (0,-1.6) z 0 R 143 | 99.9/0/0.1 | 98.9 0/0 | (0,-1.6) z 0 R 143 | 99.9/0/0.1 | 98.9 0/0 |
+| std, Feature, FF HD, seed 1, 0.5 deg **changed** | (4.2,-38.9) z -8 R 161 | 44/56/0 | 100 0/0 | (0.3,-1.5) z 0 R 144 | 100/0/0 | 98.8 0/0 |
+| std, Feature, FF HD, seed 1, 1 deg **changed** | (4.2,-38.9) z -8 R 161 | 41/54.6/4.3 | 100 0/6 | (0.3,-1.5) z 0 R 144 | 100/0/0 | 98.9 0/0 |
+| std, Feature, FF HD, seed 1, 4 deg **changed** | (4.2,-38.9) z -8 R 161 | 46.2/53.8/0 | 65.7 31/0 | (0.3,-1.5) z 0 R 144 | 100/0/0 | 99.1 0/0 |
+| std, Feature, FF HD, seed 2, 4 deg | (-0.1,-2.8) z 0 R 145 | 100/0/0 | 99.1 0/0 | (-0.1,-2.8) z 0 R 145 | 100/0/0 | 99.1 0/0 |
+| std, Feature, FF HD, seed 3, 4 deg **changed** | (3.4,-39) z -8 R 164 | 43.3/56.7/0 | 73.1 22/0 | (0.3,-2.2) z 0 R 144 | 100/0/0 | 99.1 0/0 |
+| std, Feature, FF HD, seed 4, 4 deg **changed** | (4.3,-39) z -8 R 168 | 37.1/47.5/15.4 | 78 15/6 | (-0.3,-2) z 0 R 144 | 100/0/0 | 99.2 1/0 |
+| std, Feature, FF HD, seed 5, 0.5 deg | (5.4,-38.8) z -8 R 167 | 44/56/0 | 100 0/0 | (5.4,-38.8) z -8 R 167 | 44/56/0 | 100 0/0 |
+| std, Feature, FF HD, seed 5, 1 deg | (5.4,-38.8) z -8 R 167 | 41.2/51.7/7.1 | 100 0/16 | (5.4,-38.8) z -8 R 167 | 41.2/51.7/7.1 | 100 0/16 |
+| std, Feature, FF HD, seed 5, 4 deg | (5.4,-38.8) z -8 R 167 | 36.5/47.7/15.8 | 78.1 14/7 | (5.4,-38.8) z -8 R 167 | 36.5/47.7/15.8 | 78.1 14/7 |
+| std, Feature, Hybrid HD, seed 1, 0.5 deg **changed** | (4.5,-38.2) z -8 R 170 | 46.4/52.9/0.7 | 99.5 0/0 | (0,-1.2) z 0 R 145 | 99.9/0/0.1 | 98.3 0/0 |
+| std, Feature, Hybrid HD, seed 1, 1 deg **changed** | (4.5,-38.2) z -8 R 170 | 45/43/12.1 | 99.4 0/19 | (0,-1.2) z 0 R 145 | 99.8/0/0.2 | 98.4 0/0 |
+| std, Feature, Hybrid HD, seed 1, 4 deg **changed** | (4.5,-38.2) z -8 R 170 | 49.3/50.4/0.3 | 63.3 31/0 | (0,-1.2) z 0 R 145 | 99.8/0/0.2 | 98.9 0/0 |
+| std, Feature, Hybrid HD, seed 2, 4 deg | (3.9,-37.6) z -8 R 161 | 41.4/50.4/8.2 | 76.1 15/2 | (3.9,-37.6) z -8 R 161 | 41.4/50.4/8.2 | 76.1 15/2 |
+| std, Feature, Hybrid HD, seed 3, 4 deg | (0.3,-2.9) z 0 R 144 | 99.8/0/0.2 | 98.9 0/0 | (0.3,-2.9) z 0 R 144 | 99.8/0/0.2 | 98.9 0/0 |
+| std, Feature, Hybrid HD, seed 4, 4 deg | (0.4,-1.2) z 0 R 144 | 99.7/0/0.3 | 98.7 1/0 | (0.4,-1.2) z 0 R 144 | 99.7/0/0.3 | 98.7 1/0 |
+| std, Feature, Hybrid HD, seed 5, 0.5 deg | (0,-1.6) z 0 R 143 | 99.9/0/0.1 | 98.3 0/0 | (0,-1.6) z 0 R 143 | 99.9/0/0.1 | 98.3 0/0 |
+| std, Feature, Hybrid HD, seed 5, 1 deg | (0,-1.6) z 0 R 143 | 99.9/0/0.1 | 98.5 0/0 | (0,-1.6) z 0 R 143 | 99.9/0/0.1 | 98.5 0/0 |
+| std, Feature, Hybrid HD, seed 5, 4 deg | (0,-1.6) z 0 R 143 | 99.9/0/0.1 | 98.9 2/0 | (0,-1.6) z 0 R 143 | 99.9/0/0.1 | 98.9 2/0 |
+| std, Marker, FF HD, seed 1, 0.5 deg | (0,-2.3) z 0 R 143 | 46.7/53.3/0 | 99.9 0/0 | (0,-2.3) z 0 R 143 | 46.7/53.3/0 | 99.9 0/0 |
+| std, Marker, FF HD, seed 1, 1 deg | (0,-2.2) z 0 R 143 | 42.1/57.9/0 | 99.8 0/0 | (0,-2.2) z 0 R 143 | 42.1/57.9/0 | 99.8 0/0 |
+| std, Marker, FF HD, seed 1, 4 deg | (0,-2.2) z 0 R 144 | 47.9/52.1/0 | 100 0/0 | (0,-2.2) z 0 R 144 | 47.9/52.1/0 | 100 0/0 |
+| std, Marker, FF HD, seed 2, 4 deg | (0,-2.2) z 0 R 142 | 47.9/52.1/0 | 100 1/0 | (0,-2.2) z 0 R 142 | 47.9/52.1/0 | 100 1/0 |
+| std, Marker, FF HD, seed 3, 4 deg | (-0.1,-2.2) z 0 R 143 | 47.9/52.1/0 | 100 1/0 | (-0.1,-2.2) z 0 R 143 | 47.9/52.1/0 | 100 1/0 |
+| std, Marker, FF HD, seed 4, 4 deg | (0,-2.1) z 0 R 143 | 45.9/54.1/0 | 99.9 1/0 | (0,-2.1) z 0 R 143 | 45.9/54.1/0 | 99.9 1/0 |
+| std, Marker, FF HD, seed 5, 0.5 deg | (-0.1,-2.3) z 0 R 143 | 45.4/54.6/0 | 99.9 0/0 | (-0.1,-2.3) z 0 R 143 | 45.4/54.6/0 | 99.9 0/0 |
+| std, Marker, FF HD, seed 5, 1 deg | (0.1,-2.4) z 0 R 143 | 42.5/57.5/0 | 99.9 0/0 | (0.1,-2.4) z 0 R 143 | 42.5/57.5/0 | 99.9 0/0 |
+| std, Marker, FF HD, seed 5, 4 deg | (0,-1.9) z 0 R 142 | 47.5/52.5/0 | 100 0/0 | (0,-1.9) z 0 R 142 | 47.5/52.5/0 | 100 0/0 |
+| std, Marker, Hybrid HD, seed 1, 0.5 deg | (0.1,-0.8) z 0.1 R 145 | 52.2/47.5/0.3 | 99.6 2/0 | (0.1,-0.8) z 0.1 R 145 | 52.2/47.5/0.3 | 99.6 2/0 |
+| std, Marker, Hybrid HD, seed 1, 1 deg | (-0.2,-0.8) z 0 R 144 | 43.9/56.1/0 | 68.8 79/0 | (-0.2,-0.8) z 0 R 144 | 43.9/56.1/0 | 68.8 79/0 |
+| std, Marker, Hybrid HD, seed 1, 4 deg | (0,-0.7) z 0 R 144 | 28/54.7/17.2 | 34.8 36/1 | (0,-0.7) z 0 R 144 | 28/54.7/17.2 | 34.8 36/1 |
+| std, Marker, Hybrid HD, seed 2, 4 deg | (-0.1,-0.8) z 0 R 144 | 47.4/37.7/14.9 | 70.7 27/0 | (-0.1,-0.8) z 0 R 144 | 47.4/37.7/14.9 | 70.7 27/0 |
+| std, Marker, Hybrid HD, seed 3, 4 deg | (0,-0.7) z 0 R 143 | 28.3/54.8/17 | 35.5 33/1 | (0,-0.7) z 0 R 143 | 28.3/54.8/17 | 35.5 33/1 |
+| std, Marker, Hybrid HD, seed 4, 4 deg | (-0.2,-0.7) z 0 R 143 | 42.8/37.9/19.3 | 70 29/1 | (-0.2,-0.7) z 0 R 143 | 42.8/37.9/19.3 | 70 29/1 |
+| std, Marker, Hybrid HD, seed 5, 0.5 deg | (0,-0.7) z 0 R 144 | 45.9/39.2/14.9 | 99.5 6/3 | (0,-0.7) z 0 R 144 | 45.9/39.2/14.9 | 99.5 6/3 |
+| std, Marker, Hybrid HD, seed 5, 1 deg | (-0.2,-0.9) z 0 R 145 | 46.8/53.2/0 | 76.2 79/0 | (-0.2,-0.9) z 0 R 145 | 46.8/53.2/0 | 76.2 79/0 |
+| std, Marker, Hybrid HD, seed 5, 4 deg | (-0.1,-0.7) z 0 R 144 | 44.6/55.4/0 | 47.3 37/0 | (-0.1,-0.7) z 0 R 144 | 44.6/55.4/0 | 47.3 37/0 |
+| wall150, Color, FF HD, seed 1, 4 deg | (-0.1,-2.7) z 0 R 145 | 60.1/0/39.9 | 75.3 0/31 | (-0.1,-2.7) z 0 R 145 | 60.1/0/39.9 | 75.3 0/31 |
+| wall150, Color, FF HD, seed 5, 4 deg | (0.1,-4.1) z 0 R 145 | 100/0/0 | 99.1 0/0 | (0.1,-4.1) z 0 R 145 | 100/0/0 | 99.1 0/0 |
+| wall150, Feature, FF HD, seed 1, 4 deg | (-0.1,-2.7) z 0 R 145 | 100/0/0 | 99.1 0/0 | (-0.1,-2.7) z 0 R 145 | 100/0/0 | 99.1 0/0 |
+| wall150, Feature, FF HD, seed 5, 4 deg | (0.1,-4.1) z 0 R 145 | 100/0/0 | 99 2/0 | (0.1,-4.1) z 0 R 145 | 100/0/0 | 99 2/0 |
+| wall150, Marker, FF HD, seed 1, 4 deg | (0,-1.9) z 0 R 142 | 47.9/52.1/0 | 100 0/0 | (0,-1.9) z 0 R 142 | 47.9/52.1/0 | 100 0/0 |
+| wall150, Marker, FF HD, seed 5, 4 deg | (-0.1,-1.8) z 0 R 144 | 47.6/52.4/0 | 100 0/0 | (-0.1,-1.8) z 0 R 144 | 47.6/52.4/0 | 100 0/0 |
+| wall20, Color, FF HD, seed 1, 4 deg | (0.1,-4.1) z 0 R 145 | 63.8/0/36.2 | 76.2 0/31 | (0.1,-4.1) z 0 R 145 | 63.8/0/36.2 | 76.2 0/31 |
+| wall20, Color, FF HD, seed 5, 4 deg | (4.7,-37.9) z -8 R 166 | 26.6/26.8/46.6 | 68 27/8 | (4.7,-37.9) z -8 R 166 | 26.6/26.8/46.6 | 68 27/8 |
+| wall20, Feature, FF HD, seed 1, 4 deg | (0.1,-4.1) z 0 R 145 | 100/0/0 | 99 0/0 | (0.1,-4.1) z 0 R 145 | 100/0/0 | 99 0/0 |
+| wall20, Feature, FF HD, seed 5, 4 deg **changed** | (4.7,-37.9) z -8 R 166 | 28.2/29.1/42.7 | 68 27/5 | (0.2,-2.9) z 0 R 145 | 100/0/0 | 99 6/0 |
+| wall20, Marker, FF HD, seed 1, 4 deg | (-0.1,-2.1) z 0 R 144 | 42.1/50.7/7.2 | 99.3 0/0 | (-0.1,-2.1) z 0 R 144 | 42.1/50.7/7.2 | 99.3 0/0 |
+| wall20, Marker, FF HD, seed 5, 4 deg | (0,-2.2) z 0 R 142 | 43.3/48.9/7.8 | 96.7 0/0 | (0,-2.2) z 0 R 142 | 43.3/48.9/7.8 | 96.7 0/0 |
+| wall60, Color, FF HD, seed 1, 4 deg | (4.6,-38.2) z -8 R 169 | 46.4/53.6/0 | 65.7 31/0 | (4.6,-38.2) z -8 R 169 | 46.4/53.6/0 | 65.7 31/0 |
+| wall60, Color, FF HD, seed 5, 4 deg | (5.1,-38.6) z -8 R 173 | 34.5/44.9/20.6 | 78.6 14/7 | (5.1,-38.6) z -8 R 173 | 34.5/44.9/20.6 | 78.6 14/7 |
+| wall60, Feature, FF HD, seed 1, 4 deg **changed** | (4.6,-38.2) z -8 R 169 | 46.2/53.8/0 | 65.7 31/0 | (0,-1.8) z 0 R 145 | 100/0/0 | 99.1 0/0 |
+| wall60, Feature, FF HD, seed 5, 4 deg | (5.1,-38.6) z -8 R 173 | 37.5/48.6/13.9 | 77.8 15/6 | (5.1,-38.6) z -8 R 173 | 37.5/48.6/13.9 | 77.8 15/6 |
+| wall60, Marker, FF HD, seed 1, 4 deg | (0,-2.1) z 0 R 144 | 47.9/52.1/0 | 100 0/0 | (0,-2.1) z 0 R 144 | 47.9/52.1/0 | 100 0/0 |
+| wall60, Marker, FF HD, seed 5, 4 deg | (0,-1.9) z 0 R 142 | 47.5/52.5/0 | 100 0/0 | (0,-1.9) z 0 R 142 | 47.5/52.5/0 | 100 0/0 |
+| wide115, Color, FF HD, seed 1, 4 deg | (27.8,-44) z -8 R 239 | 30.5/0/69.5 | 79.8 13/26 | (27.8,-44) z -8 R 239 | 30.5/0/69.5 | 79.8 13/26 |
+| wide115, Color, FF HD, seed 5, 4 deg | (24.8,-40.6) z -8 R 241 | 33.3/0/66.7 | 80.1 16/23 | (24.8,-40.6) z -8 R 241 | 33.3/0/66.7 | 80.1 16/23 |
+| wide115, Color, Hybrid HD, seed 1, 4 deg | (nan,nan) z nan R nan | 28.3/0/71.7 | 75.2 24/15 | (nan,nan) z nan R nan | 28.3/0/71.7 | 75.2 24/15 |
+| wide115, Color, Hybrid HD, seed 5, 4 deg | (-65.6,-1.7) z 60 R 63 | 30.7/0/69.3 | 68.3 26/13 | (-65.6,-1.7) z 60 R 63 | 30.7/0/69.3 | 68.3 26/13 |
+| wide115, Feature, FF HD, seed 1, 4 deg | (27.8,-44) z -8 R 239 | 30.7/0/69.2 | 75.1 13/26 | (27.8,-44) z -8 R 239 | 30.7/0/69.2 | 75.1 13/26 |
+| wide115, Feature, FF HD, seed 5, 4 deg | (24.8,-40.6) z -8 R 241 | 38/0/62 | 75.7 7/32 | (24.8,-40.6) z -8 R 241 | 38/0/62 | 75.7 7/32 |
+| wide115, Feature, Hybrid HD, seed 1, 4 deg | (nan,nan) z nan R nan | 32.3/0.1/67.6 | 70.8 26/13 | (nan,nan) z nan R nan | 32.3/0.1/67.6 | 70.8 26/13 |
+| wide115, Feature, Hybrid HD, seed 5, 4 deg | (-65.6,-1.7) z 60 R 63 | 35/0/65 | 67.1 26/13 | (-65.6,-1.7) z 60 R 63 | 35/0/65 | 67.1 26/13 |
+| wide115, Marker, FF HD, seed 1, 4 deg | (-0.8,160) z 60 R 250 | 2.1/0/97.9 | 3 0/37 | (-0.8,160) z 60 R 250 | 2.1/0/97.9 | 3 0/37 |
+| wide115, Marker, FF HD, seed 5, 4 deg | (-0.7,160) z 60 R 250 | 2.1/0/97.9 | 3.1 0/37 | (-0.7,160) z 60 R 250 | 2.1/0/97.9 | 3.1 0/37 |
+| wide115, Marker, Hybrid HD, seed 1, 4 deg | (24.3,160) z 60 R 250 | 1.9/0/98.1 | 2.2 0/37 | (24.3,160) z 60 R 250 | 1.9/0/98.1 | 2.2 0/37 |
+| wide115, Marker, Hybrid HD, seed 5, 4 deg | (24.9,160) z 60 R 250 | 4.3/0/95.7 | 2.7 0/37 | (24.9,160) z 60 R 250 | 4.3/0/95.7 | 2.7 0/37 |
+| wide95, Color, FF HD, seed 1, 4 deg | (-0.7,-57) z -8 R 232 | 45.9/2.5/51.6 | 78 29/10 | (-0.7,-57) z -8 R 232 | 45.9/2.5/51.6 | 78 29/10 |
+| wide95, Color, FF HD, seed 5, 4 deg | (1.9,-63.2) z -8 R 200 | 56.3/4.1/39.7 | 81.6 19/20 | (1.9,-63.2) z -8 R 200 | 56.3/4.1/39.7 | 81.6 19/20 |
+| wide95, Feature, FF HD, seed 1, 4 deg | (-0.7,-57) z -8 R 232 | 52.4/2.5/45.1 | 77.4 32/7 | (-0.7,-57) z -8 R 232 | 52.4/2.5/45.1 | 77.4 32/7 |
+| wide95, Feature, FF HD, seed 5, 4 deg | (1.9,-63.2) z -8 R 200 | 58.4/4.1/37.4 | 81.4 19/20 | (1.9,-63.2) z -8 R 200 | 58.4/4.1/37.4 | 81.4 19/20 |
+| wide95, Marker, FF HD, seed 1, 4 deg | (15.5,-63) z -8 R 228 | 38.4/4.1/57.5 | 76 9/28 | (15.5,-63) z -8 R 228 | 38.4/4.1/57.5 | 76 9/28 |
+| wide95, Marker, FF HD, seed 5, 4 deg | (17.6,-60.9) z -8 R 222 | 55/3.6/41.4 | 75.1 23/14 | (17.6,-60.9) z -8 R 222 | 55/3.6/41.4 | 75.1 23/14 |
+
+142 rows, 118 bit-identical, 24 changed.

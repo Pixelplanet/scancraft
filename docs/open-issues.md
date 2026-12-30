@@ -1728,8 +1728,10 @@ never copy or translate their code. The owner sees the most gain in item 1.
 
 ### 4.16 Found by the tracking benchmark and the live speed review (2026-12-22) — open
 
-- **Table taken for the turntable** (benchmark noise seed 5): fixed for Marker and Feature turntable
-  passes on branch `agent/j-20261229-223947-d4ea` (report `reports/2026-12-29-turntable-region.md`).
+- **Table taken for the turntable** (benchmark noise seed 5): the five Marker cases no longer
+  reproduce on this base (plane on the disc, scenery 1.6-1.8 %); the fault lived on in Feature
+  and Color. Fixed for Feature turntable passes on branch `agent/j-20261229-223947-d4ea`
+  (report `reports/2026-12-29-turntable-region.md`).
   The region estimate retries with the depth the capture window cuts away (the platter's near rim)
   when the windowed points find no disc, kept only as a small correction onto the platter (plane
   within −2..+40 mm along the normal, centre ≤60 mm in-plane, normal within 3°, never when the
