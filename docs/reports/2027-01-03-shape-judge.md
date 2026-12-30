@@ -163,7 +163,7 @@ Release tests excluded discovery. The Windows app suite with 12 test threads pas
 
 HC1 stored was repeated after the rigid-repair change and caching. All frame records matched the first worker run. Only the colour summary text and elapsed seconds differed.
 
-The refine release suite passed 44 unit and 46 integration tests before caching. All five focused app evidence tests passed on the final code, including the shared rigid repair, partial handheld coverage, sparse turntable evidence and seam checks.
+The refine release suite passed 44 unit and 46 integration tests both before and after caching. All five focused app evidence tests passed on the final code, including the shared rigid repair, partial handheld coverage, sparse turntable evidence and seam checks.
 
 ## Recommendation
 
