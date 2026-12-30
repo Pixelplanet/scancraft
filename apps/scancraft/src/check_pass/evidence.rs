@@ -152,6 +152,19 @@ pub(super) fn choose(
         }
         return Ok(false);
     }
+    if !fixed && common_repair(frames, report, &large) {
+        let mut losses: Vec<_> = pairs
+            .iter()
+            .filter(|p| large[p.a] != large[p.b])
+            .map(|p| p.after - p.before)
+            .collect();
+        if !supports(&mut losses) {
+            return Ok(false);
+        }
+        // Keep the entire old trajectory rather than tear the repair apart.
+        retain_supported(report, frames, &vec![false; frames.len()]);
+        return Ok(true);
+    }
     let take = if fixed {
         turntable(frames, report, &pairs)
     } else {
@@ -340,6 +353,37 @@ fn supports(gains: &mut [f64]) -> bool {
     }
     gains.sort_by(f64::total_cmp);
     (gains[(gains.len() - 1) / 2] + gains[gains.len() / 2]) * 0.5 > 0.1
+}
+
+// A block that slipped as a rigid unit can be corrected by one transform.
+// Its internal picture distances are invariant. Only pairs across the slip
+// can contradict the repair. With no such evidence keep the existing shape
+// proof and ordinary drift check. Never do this for a varying correction.
+fn common_repair(frames: &[StoredFrame], report: &Report, large: &[bool]) -> bool {
+    let mut moved = large
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &yes)| yes.then_some(i));
+    let Some(i) = moved.next() else {
+        return false;
+    };
+    if moved.clone().count() < 2 {
+        return false;
+    }
+    let delta = |k: usize| super::frame_delta(&frames[k].data.pose, &report.poses[k]);
+    let first = delta(i);
+    moved.all(|j| {
+        let other = delta(j);
+        scancraft_align::rotation_angle(first.rotation, other.rotation).to_degrees() < 1.
+            && [i, j].iter().all(|&k| {
+                let f = frames[k].data;
+                let c = f.pose.transform_point3(f.centroid);
+                first
+                    .transform_point3(c)
+                    .distance(other.transform_point3(c))
+                    < 1.
+            })
+    })
 }
 
 fn handheld(
@@ -568,6 +612,19 @@ mod tests {
             assert_eq!(r.poses[23], pose(26.));
             assert!(!r.set_aside.contains(&true));
             assert!(r.groups[0].frames.contains(&10));
+        });
+    }
+
+    #[test]
+    fn internal_pairs_cannot_disprove_a_shared_rigid_repair() {
+        example(12, |frames, r| {
+            let large: Vec<_> = (0..12).map(|i| i >= 6).collect();
+            for i in 0..6 {
+                r.poses[i] = frames[i].data.pose;
+            }
+            assert!(common_repair(frames, r, &large));
+            r.poses[9] = pose(20.);
+            assert!(!common_repair(frames, r, &large));
         });
     }
 }
