@@ -446,12 +446,16 @@ fn detail_no_worse(a: &Candidate, b: &Candidate) -> bool {
 
 /// A half turn can line up two cuts at opposite ends of a part. It then wins on
 /// overlap alone. Compare the fit where both scans have data, taking the worse
-/// direction of each measure. A narrow strip cannot challenge a whole surface.
+/// direction of each measure. A narrow strip cannot challenge a whole surface, and
+/// neither can a rival that is not Good itself: a flat patch that could slide along
+/// the other one fits there by chance (a plate half a turn round, a cup with its
+/// handle on the wrong side).
 fn tied_on_shared_surface(best: &Candidate, rival: &Candidate) -> bool {
     let overlap = |c: &Candidate| c.alignment.quality.overlap.min(c.reverse.overlap);
     let rms = |c: &Candidate| c.alignment.quality.rmse_mm.max(c.reverse.rmse_mm);
     let conflict = |c: &Candidate| c.fine.conflict.max(c.reverse_fine.conflict);
-    overlap(best) >= 0.8
+    rival.verdict() == Verdict::Good
+        && overlap(best) >= 0.8
         && overlap(rival) >= 0.3
         && overlap(rival) < overlap(best)
         && rms(rival) <= 1.05 * rms(best)
@@ -1319,6 +1323,9 @@ mod tests {
         let mut detail = sharing(1.0);
         detail.reverse_fine.conflict = best.fine.conflict.max(best.reverse_fine.conflict) + 0.01;
         assert!(!tied_on_shared_surface(&best, &detail), "worse in detail");
+        let mut loose = sharing(1.0);
+        loose.alignment.quality.slide_mm = 20.0;
+        assert!(!tied_on_shared_surface(&best, &loose), "nothing holds it in place");
         assert!(!tied_on_shared_surface(&sharing(1.4), &sharing(1.0)), "the best itself covers little");
     }
 

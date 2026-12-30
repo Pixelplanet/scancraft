@@ -889,6 +889,12 @@ for this test. The markers stayed on the turntable when the part moved.
   Find Table missed R1's turntable after the table was cut away. Pick Surface found it.
   Hand tools ([report](reports/2026-12-22-manual-align-tools.md) §12): a drifted Move / Turn fit on a
   bare perforated plate can still read Good, folds can hide in noise, and Flip is slow on large passes.
+- **Half turns of nearly symmetric parts, 2026-12-30** ([report](reports/2026-12-29-align-honest.md), branch
+  `agent/align-honest`): when each pass misses one end, the part turned by 180 degrees can overlap more than
+  the right placement and read Good. A Good rival that fits the shared surface as closely now makes the
+  result ambiguous. Over 960 simulated cases wrong and Good falls 16 -> 10, right and Good 203 -> 200. On the 480
+  cases the rule had never seen it catches only 1 of 9. **Open:** the search mostly does not find the right
+  placement there: it would have to try the half turn moved along the part by the length of the missing end.
 
 **2026-12-25, Align All's tree order and verdicts** ([report](reports/2026-12-25-align-contested.md)):
 the wrong Good has two causes, both now acted on in `scancraft-align`. (a) The tree took an overlap
