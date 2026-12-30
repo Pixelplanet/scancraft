@@ -90,6 +90,8 @@ struct Pass {
     noticed: Option<u64>,
     /// Frames whose status carried the notice (alarm frame + every held frame).
     out_of_range_frames: usize,
+    /// Median rotation error of the tracked frames against the truth, degrees (0: none tracked).
+    median_err_deg: f32,
     /// Ms per frame in the pipeline (the notice's cost shows here).
     process_ms: f64,
     /// Frames processed (for the cost average).
@@ -206,6 +208,12 @@ fn run_pass(light: LightSource, tracking: TrackingMode, rendered: &Rendered, see
 static HYBRID_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn run_pass_cfg(config: &ScanConfig, rendered: &Rendered, seed: u64, rule: bool) -> Pass {
+    run_pass_cfg_drops(config, rendered, seed, rule, true)
+}
+
+/// One pass; `drops` leaves out the seeded missing frames (the honest matrix runs without them:
+/// a burst of missing frames costs the tracker its lock for reasons the notice is not about).
+fn run_pass_cfg_drops(config: &ScanConfig, rendered: &Rendered, seed: u64, rule: bool, drops: bool) -> Pass {
     let _hybrid = (config.light == LightSource::HybridHd).then(|| HYBRID_LOCK.lock().unwrap());
     let light = config.light;
     let options = scancraft_pipeline::PipelineOptions {
@@ -218,9 +226,10 @@ fn run_pass_cfg(config: &ScanConfig, rendered: &Rendered, seed: u64, rule: bool)
         imu_to_sensor: None,
         ..TrackerConfig::default()
     });
-    let dropped = dropped(seed, rendered.frames.len());
+    let dropped = if drops { dropped(seed, rendered.frames.len()) } else { vec![false; rendered.frames.len()] };
     let mut pass = Pass::default();
     let mut first: Option<(Transform, Transform)> = None;
+    let mut errs: Vec<f32> = Vec::new();
     for k in 0..rendered.frames.len() {
         if dropped[k] {
             continue;
@@ -248,6 +257,7 @@ fn run_pass_cfg(config: &ScanConfig, rendered: &Rendered, seed: u64, rule: bool)
                 let got = compose(&p0.inverse(), &status.current_pose);
                 let rot_err = want.rotation.angle_between(got.rotation).to_degrees();
                 let trans_err = (want.translation - got.translation).length();
+                errs.push(rot_err);
                 if rot_err > 1.0 || trans_err > 5.0 {
                     pass.wrong += 1;
                     pass.first_wrong.get_or_insert(i);
@@ -255,6 +265,8 @@ fn run_pass_cfg(config: &ScanConfig, rendered: &Rendered, seed: u64, rule: bool)
             }
         }
     }
+    errs.sort_by(|a, b| a.total_cmp(b));
+    pass.median_err_deg = errs.get(errs.len() / 2).copied().unwrap_or(0.0);
     pass
 }
 
@@ -449,6 +461,131 @@ fn the_case_is_noticed() {
     }
 }
 
+/// Review finding: after the notice released the pass with nothing kept, the pass must scan the
+/// part that came back into range. The user follows the advice and moves the scanner so the part
+/// stands inside the window from frame 41 on; the crop region found around the wrong scene would
+/// cut it away and the pass would idle silently. The release starts the region search and the
+/// pose estimator over, so the pass tracks and fuses the part again.
+#[test]
+fn the_pass_scans_again_when_the_part_comes_back_into_range() {
+    for (name, out_mm, box_mm) in [("near-box", 150.0, [28.0, 80.0]), ("far-box", 750.0, [45.0, 120.0])] {
+        let cfg = config(LightSource::FullFieldHd, TrackingMode::Color);
+        let m_out = motion(1.0, out_mm, box_mm);
+        let m_in = motion(1.0, 400.0, box_mm);
+        let (switch, total) = (40u64, 140u64);
+        let mut frames = Vec::new();
+        let mut truths = Vec::new();
+        for i in 1..=total {
+            let m = if i <= switch { &m_out } else { &m_in };
+            frames.push(MockDevice::scan_frame(&cfg, m, i));
+            truths.push(MockDevice::scan_truth(&cfg, m, i));
+        }
+        let rendered = Rendered { frames, truths };
+        let options = scancraft_pipeline::PipelineOptions {
+            still_background: true,
+            ..scancraft_pipeline::PipelineOptions::default()
+        };
+        let mut pipeline = scancraft_pipeline::pipeline_with(&cfg, WINDOW.0, WINDOW.1, &options).unwrap();
+        let mut tracker = Tracker::with_config(TrackerConfig {
+            fusion_voxel_mm: 0.8,
+            imu_to_sensor: None,
+            ..TrackerConfig::default()
+        });
+        let dropped = dropped(1, rendered.frames.len());
+        let mut noticed = None;
+        let mut resumed = 0usize;
+        for k in 0..rendered.frames.len() {
+            if dropped[k] {
+                continue;
+            }
+            let i = k as u64 + 1;
+            let frame = noisy(&rendered.frames[k], 1, i, LightSource::FullFieldHd);
+            let Some(status) = pipeline.process(&frame, &mut tracker) else {
+                continue;
+            };
+            if status.out_of_range.is_some() {
+                noticed.get_or_insert(i);
+                continue;
+            }
+            if noticed.is_some() && matches!(status.state, TrackingState::Tracking | TrackingState::Slow) {
+                resumed += 1;
+            }
+        }
+        let points = tracker.fused_points().len();
+        eprintln!("{name}: noticed {noticed:?} resumed {resumed} points {points}");
+        assert!(noticed.is_some(), "{name}: the notice must fire while the part is out of range");
+        assert!(resumed > 20, "{name}: the pass must track again once the part is back in range (resumed {resumed})");
+        assert!(points > 10_000, "{name}: the pass must fuse the part that came back (points {points})");
+    }
+}
+
+/// Review finding: a fast turn (4 degrees a frame) could go unnoticed — the sampling gap grew to
+/// 900 ms over neutral intervals while the still background kept the absolute match count up, and
+/// at that baseline the turning part decorrelates unseen. The gap now shrinks when half or fewer
+/// of the previous sample's features still match. Pinned here: the far vase at 4 degrees from the
+/// first frame (noticed in 0 of 10 passes before), a turn after a 40-frame still stretch on the
+/// far box at 4 degrees and the far vase at 1-2 degrees (never noticed before), and that the near
+/// scenes after a still stretch either are noticed or stop tracking wrong on their own.
+/// Open (report "After the review", finding 3): the far vase at 4 degrees after a still stretch
+/// on some noise seeds — the suspicious run is misread as a passer-by (`is_walker`: the centroid
+/// of the sparse, changing match set shifts along the flow past the walker limit) and the tracker
+/// keeps following the background.
+#[test]
+fn the_notice_catches_a_fast_turn_and_a_turn_after_a_still_start() {
+    static STILL: TurnProfile = TurnProfile::StopGo { run: 0, stop: 1 };
+    static CONSTANT: TurnProfile = TurnProfile::Constant;
+    // The far vase at 4 degrees a frame from the first frame.
+    let rendered = render_n(LightSource::FullFieldHd, 4.0, 750.0, [0.0, 0.0], FRAMES_MATRIX);
+    for tracking in [TrackingMode::Color, TrackingMode::Feature] {
+        let p = run_pass(LightSource::FullFieldHd, tracking, &rendered, 1, true);
+        eprintln!("far-vase 4 deg {tracking:?}: noticed {:?} tracked {} wrong {}", p.noticed, p.tracked, p.wrong);
+        assert!(p.noticed.is_some(), "far-vase 4 deg {tracking:?}: the fast turn must be noticed");
+    }
+    // A turn that starts after a still stretch (40 still frames, then the turn): noticed.
+    for (name, step, dist, box_mm) in [
+        ("far-box", 4.0, 750.0, [45.0, 120.0]),
+        ("far-vase", 1.0, 750.0, [0.0, 0.0]),
+        ("far-vase", 2.0, 750.0, [0.0, 0.0]),
+    ] {
+        for tracking in [TrackingMode::Color, TrackingMode::Feature] {
+            let m = MockMotion {
+                turn_profile: TurnProfile::Switch { at: 40, before: &STILL, after: &CONSTANT },
+                ..motion(step, dist, box_mm)
+            };
+            let rendered = render_cfg_n(&config(LightSource::FullFieldHd, tracking), &m, FRAMES_MATRIX);
+            for seed in 1..=3u64 {
+                let p = run_pass(LightSource::FullFieldHd, tracking, &rendered, seed, true);
+                eprintln!("{name} still-then-{step}deg {tracking:?} s{seed}: noticed {:?} tracked {} wrong {} lost {}", p.noticed, p.tracked, p.wrong, p.lost);
+                assert!(
+                    p.noticed.is_some(),
+                    "{name} still-then-{step}deg {tracking:?} s{seed}: noticed {:?}, tracked {} wrong {}",
+                    p.noticed, p.tracked, p.wrong
+                );
+            }
+        }
+    }
+    // The near scenes after a still stretch: noticed, or the tracker stops following the still
+    // background on its own — the pass may not keep tracking wrong frames either way.
+    for (name, dist, box_mm) in [("near-vase", 150.0, [0.0, 0.0]), ("near-box", 150.0, [28.0, 80.0])] {
+        for tracking in [TrackingMode::Color, TrackingMode::Feature] {
+            let m = MockMotion {
+                turn_profile: TurnProfile::Switch { at: 40, before: &STILL, after: &CONSTANT },
+                ..motion(4.0, dist, box_mm)
+            };
+            let rendered = render_cfg_n(&config(LightSource::FullFieldHd, tracking), &m, FRAMES_MATRIX);
+            for seed in 1..=3u64 {
+                let p = run_pass(LightSource::FullFieldHd, tracking, &rendered, seed, true);
+                eprintln!("{name} still-then-4deg {tracking:?} s{seed}: noticed {:?} tracked {} wrong {} lost {}", p.noticed, p.tracked, p.wrong, p.lost);
+                assert!(
+                    p.noticed.is_some() || p.wrong <= 20,
+                    "{name} still-then-4deg {tracking:?} s{seed}: neither noticed ({:?}) nor self-limited (tracked {} wrong {})",
+                    p.noticed, p.tracked, p.wrong
+                );
+            }
+        }
+    }
+}
+
 /// The notice runs only where it should: turntable Color / Feature on Full-field HD. Hybrid HD
 /// is refused (host stereo cannot tell an out-of-range part from a textureless one), marker
 /// modes are unchanged and handheld passes never run it.
@@ -552,12 +689,23 @@ fn honest_cases() -> Vec<(&'static str, MockMotion)> {
 }
 
 /// Honest scenes with the notice on: no alarm, and every count identical to the same pass with
-/// the notice off — no tracked frame lost that was right before.
+/// the notice off — no tracked frame lost that was right before. The baseline is checked too
+/// (review finding): a row only counts as quiet evidence when its pass tracks right with the
+/// notice off, judged by the median pose error against the truth with one frame of lag allowed
+/// (at `step` degrees a frame a one-frame lag reads as `step` degrees of error). The matrix runs
+/// without the seeded missing frames, which cost the tracker its lock for reasons the notice is
+/// not about. Rows whose baseline tracks wrong anyway (the simulator's tracker follows the still
+/// background on some seeds even with the part in range — the fragility this notice exists for)
+/// are printed and must still show identical counts: the notice never alters a pass it does not
+/// alarm on.
 #[test]
 #[ignore]
 fn honest_scenes_stay_quiet() {
     let mut failures = 0;
+    let mut right_baselines = 0;
+    let mut wrong_baselines = 0;
     for (name, m) in honest_cases() {
+        let step_deg = m.turntable_step_rad.to_degrees();
         // Full-field HD runs the notice; Hybrid HD is refused by the gate, so one Hybrid row
         // pins that the counts are identical with the rule on and off (the notice never runs).
         for light in [LightSource::FullFieldHd, LightSource::HybridHd] {
@@ -579,20 +727,30 @@ fn honest_scenes_stay_quiet() {
                     if light == LightSource::HybridHd && seed == 2 {
                         continue;
                     }
-                    let off = run_pass_cfg(&cfg, &rendered, seed, false);
-                    let on = run_pass_cfg(&cfg, &rendered, seed, true);
+                    let off = run_pass_cfg_drops(&cfg, &rendered, seed, false, false);
+                    let on = run_pass_cfg_drops(&cfg, &rendered, seed, true, false);
                     let same = (off.tracked, off.wrong, off.lost, off.idle, off.skipped)
-                        == (on.tracked, on.wrong, on.lost, on.idle, on.skipped);
+                        == (on.tracked, on.wrong, on.lost, on.idle, on.skipped)
+                        && (off.median_err_deg - on.median_err_deg).abs() < 1e-6;
+                    // The baseline tracks right when the median error is within one frame of lag.
+                    let baseline_right = off.tracked > 0 && off.median_err_deg <= 1.0 + step_deg;
+                    if baseline_right {
+                        right_baselines += 1;
+                    } else {
+                        wrong_baselines += 1;
+                    }
                     eprintln!(
-                        "{name:14} {light:?} {tracking:?} s{seed}: off {:3}/{:3}/{:3}  on {:3}/{:3}/{:3}  noticed {:?}{}",
+                        "{name:14} {light:?} {tracking:?} s{seed}: off {:3}/{:3}/{:3} med {:6.2}  on {:3}/{:3}/{:3}  noticed {:?}{}{}",
                         off.tracked,
                         off.wrong,
                         off.lost,
+                        off.median_err_deg,
                         on.tracked,
                         on.wrong,
                         on.lost,
                         on.noticed,
-                        if same { "" } else { "  CHANGED" }
+                        if same { "" } else { "  CHANGED" },
+                        if baseline_right { "" } else { "  (baseline wrong: tracker fragility)" }
                     );
                     if on.noticed.is_some() || !same {
                         failures += 1;
@@ -601,6 +759,8 @@ fn honest_scenes_stay_quiet() {
             }
         }
     }
+    eprintln!("right baselines {right_baselines}, wrong baselines {wrong_baselines}");
+    assert!(right_baselines >= 6, "only {right_baselines} rows track right with the notice off; the quiet evidence would be vacuous");
     assert_eq!(failures, 0, "{failures} honest passes alarmed or changed");
 }
 

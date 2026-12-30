@@ -159,6 +159,11 @@ pub trait DepthSource: Send {
     fn uncropped_depth(&self) -> Option<&DepthMap> {
         None
     }
+    /// The still-background notice released the pass and nothing was kept: the crop region was
+    /// found around the wrong scene (the still background while the part stood outside the depth
+    /// range) and would cut the part that came back into range away. Search it anew from the next
+    /// frames. Sources without a region ignore this.
+    fn restart_region_search(&mut self) {}
     /// Surface of the frame just processed that is fused with it but takes no part in finding its
     /// pose, nor in the visibility check: measured less well than the rest (Hybrid HD: dark paint
     /// too faint for its fringes). Asked right after the frame's geometry, with the same frame, and only
@@ -1285,6 +1290,18 @@ impl PassPipeline {
                 status.state = TrackingState::Lost;
                 status.out_of_range = Some(scancraft_slam::OutOfRange { distance_mm: sb.distance_mm() });
                 return Some(status);
+            }
+            // Released: the moving surface has depth in range again. Where nothing was kept, the
+            // crop region and the pose estimator were built around the wrong scene (the still
+            // background) and would cut the part that came back away — start them over, so the
+            // pass scans it. With keyframes kept, the region is still the right one and the
+            // tracker re-localises in the kept model as before.
+            if tracker.keyframes().iter().all(|k| k.discarded) {
+                self.depth.restart_region_search();
+                if let Some(p) = self.pose.as_mut() {
+                    p.restart();
+                }
+                log::info!("pipeline: the still-background hold released with nothing kept; the region search starts over");
             }
         }
         if let Some(auto) = &mut self.auto {

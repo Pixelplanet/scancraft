@@ -11,8 +11,11 @@
 //! An interval too weak to judge says nothing: it neither adds to a run nor ends one, and the
 //! next sample waits longer, so a far or slowly turning part (few pixels of motion a frame)
 //! accumulates enough flow to see. Too few matches keep the gap short (fast motion breaks
-//! matching). A flow that reverses against the previous interval starts a new run: a part on the
-//! turntable keeps turning the same way, a hand waving in the background goes back and forth.
+//! matching), and so does an interval where half or fewer of the previous sample's features
+//! still match: the picture changed too much for the baseline, and a still background would
+//! otherwise keep the match count up while the turning part decorrelates unseen. A flow that
+//! reverses against the previous interval starts a new run: a part on the turntable keeps
+//! turning the same way, a hand waving in the background goes back and forth.
 //!
 //! Everything here works on device time and the frames themselves, never on wall time, so a
 //! replay decides exactly as the live pass did.
@@ -180,9 +183,11 @@ pub struct StillBackground {
     last_sample_ms: u64,
     gap_ms: u64,
     /// What the last interval saw, for the next sampling gap: too few matches to judge, or
-    /// matches but too little motion (neutral).
+    /// matches but too little motion (neutral), or so few of the reference's features still
+    /// match that the baseline was too long (fast motion decorrelates the picture).
     last_few_matches: bool,
     last_neutral: bool,
+    last_low_match_rate: bool,
     /// Device time of the last honest interval (sampling slows down after one).
     honest_ms: u64,
     /// Which picture the pass is read from: `Some(true)` colour, `Some(false)` IR, `None` not
@@ -209,6 +214,7 @@ impl StillBackground {
             gap_ms: 0,
             last_few_matches: false,
             last_neutral: false,
+            last_low_match_rate: false,
             honest_ms: 0,
             color: None,
             color_missing: 0,
@@ -331,11 +337,14 @@ impl StillBackground {
                 self.gap_ms = GAP_SHORT_MS;
             }
             Verdict::Quiet => {
-                // Too few matches: look again soon (fast motion breaks matching; those samples are
-                // cheap). Too little motion: wait longer, so a far or slow turn accumulates
-                // enough flow to judge — but not much longer: past ~1 s the matches of a turning
-                // part decorrelate faster than its flow grows. Otherwise keep the gap.
-                self.gap_ms = if self.last_few_matches {
+                // Too few matches, or so few of the reference's features still match that the
+                // baseline was too long (fast motion decorrelates the picture): look again soon,
+                // those samples are cheap and a long baseline would see nothing at all. Too
+                // little motion with the picture still recognised: wait longer, so a far or slow
+                // turn accumulates enough flow to judge — but not much longer: past ~1 s the
+                // matches of a turning part decorrelate faster than its flow grows. Otherwise
+                // keep the gap.
+                self.gap_ms = if self.last_few_matches || self.last_low_match_rate {
                     GAP_SHORT_MS
                 } else if self.last_neutral {
                     (self.gap_ms * 2).clamp(GAP_SHORT_MS, GAP_MAX_MS)
@@ -398,7 +407,13 @@ impl StillBackground {
     /// Judges one interval against the reference (the previous sample).
     fn judge(&mut self, reference: &Reference, sample: &Sample) -> Verdict {
         let matches = match_matches(reference, sample);
+        let n_matches = matches.len();
         self.last_few_matches = matches.len() < GAP_MIN_MATCHES;
+        // Half or fewer of the reference's features still match: the picture changed too much
+        // between the samples (a fast turn decorrelates it), so the baseline was too long and
+        // the next sample must come sooner. A still background keeps matching whatever the
+        // part does, so the absolute match count alone never shows this.
+        self.last_low_match_rate = n_matches * 2 < reference.features.len();
         let moved: Vec<(Vec2, Vec2, Vec2)> = matches
             .into_iter()
             .filter(|(_, _, flow)| flow.length() >= MOVED_PX)
@@ -739,6 +754,84 @@ mod tests {
         );
     }
 
+    /// Review finding 4 (documented limit, report "After the review"): a still, correctly tracked
+    /// part with something moving steadily behind it — a screen out of range whose content
+    /// scrolls — raises the same signature as the part itself standing out of range: moving
+    /// matches with no depth in the window, a pose that does not explain them, and still
+    /// in-range matches that never enter the moved set. Picture and depth alone cannot separate
+    /// the two, so the notice alarms on both once the moving group's matched subset changes (a
+    /// perfect steady translation is caught by the walker heuristic, `walker_does_not_alarm`; a
+    /// real scroll wraps and changes the subset). Pinned: the same stream alarms whether the
+    /// moving group is the part (750 mm) or what is behind it (1500 mm) — the depth value outside
+    /// the window does not matter — and stays quiet with the moving group in range (the depth,
+    /// not the thing, decides).
+    #[test]
+    fn a_scrolling_blind_group_alarms_whether_it_is_the_part_or_what_is_behind_it() {
+        // Depth map split at x = 320: left half `left_mm` (the still part), right half `right_mm`
+        // (the moving group).
+        let split_sample = |at_ms: u64, still: &[(u64, Vec2)], moving: &[(u64, Vec2)], left_mm: f32, right_mm: f32| -> Sample<'static> {
+            let all: Vec<(u64, Vec2)> = still.iter().chain(moving.iter()).copied().collect();
+            let (f, p): (Vec<Feature>, Vec<Vec2>) = all.iter().map(|&(id, px)| feature(id, px)).unzip();
+            let (w, h) = (640u32, 512u32);
+            let mut data = vec![0u16; (w * h) as usize];
+            for y in 0..h {
+                for x in 0..w {
+                    let mm = if x < 320 { left_mm } else { right_mm };
+                    data[(y * w + x) as usize] = if mm <= 0.0 { 0 } else { (mm / 0.1).round() as u16 };
+                }
+            }
+            let depth = DepthMap { width: w, height: h, scale_mm: 0.1, data, intrinsics: Some(intrinsics()) };
+            Sample {
+                features: f,
+                pixels: p,
+                pose: identity(),
+                at_ms,
+                picture: Picture::Ir { intrinsics: intrinsics(), size: (640, 512) },
+                depth: Some(Box::leak(Box::new(depth))),
+            }
+        };
+        // The still group (the part, in range at 400 mm) on the left; the moving group on the right.
+        let still: Vec<(u64, Vec2)> = (1..=20u64).map(|i| (i, Vec2::new(120.0 + (i % 5) as f32 * 20.0, 200.0 + (i / 5) as f32 * 20.0))).collect();
+        let moving0: Vec<(u64, Vec2)> = (101..=120u64)
+            .map(|i| {
+                let j = i - 101;
+                (i, Vec2::new(380.0 + (j % 5) as f32 * 20.0, 200.0 + (j / 5) as f32 * 20.0))
+            })
+            .collect();
+        let stream = |right_mm: f32, wrap: bool| -> Vec<Verdict> {
+            let mut samples = Vec::new();
+            for k in 0..12u64 {
+                let dx = 6.0 * k as f32;
+                let moving: Vec<(u64, Vec2)> = moving0
+                    .iter()
+                    .map(|&(id, px)| {
+                        let mut x = px.x + dx;
+                        if wrap && x > 500.0 {
+                            x -= 160.0; // scrolled off the right, reappears at the left
+                        }
+                        (id, Vec2::new(x, px.y))
+                    })
+                    .collect();
+                samples.push(split_sample(k * 200, &still, &moving, 400.0, right_mm));
+            }
+            run(samples)
+        };
+        let alarms = |v: &[Verdict]| v.iter().filter(|v| matches!(v, Verdict::Alarm { .. })).count();
+        // The scrolling group out of range alarms, whether it is the part or what is behind it.
+        for (name, right_mm) in [("the part itself", 750.0f32), ("a screen behind it", 1500.0)] {
+            let verdicts = stream(right_mm, true);
+            assert_eq!(alarms(&verdicts), 1, "{name} out of range must alarm exactly once, got {verdicts:?}");
+        }
+        // The same scroll with the moving group in range: the depth says the moving surface is
+        // where the depth is, so the pass is honest and nothing alarms.
+        let verdicts = stream(400.0, true);
+        assert_eq!(alarms(&verdicts), 0, "a moving group in range must not alarm, got {verdicts:?}");
+        // A perfect steady translation (nothing wraps, the matched subset never changes) is
+        // caught by the walker heuristic instead.
+        let verdicts = stream(1500.0, false);
+        assert_eq!(alarms(&verdicts), 0, "a perfect translation must not alarm (walker), got {verdicts:?}");
+    }
+
     /// A screen or lamp flickers: the features do not move (same pixels every sample). Neutral.
     #[test]
     fn flicker_does_not_alarm() {
@@ -849,6 +942,28 @@ mod tests {
             !verdicts.iter().any(|v| matches!(v, Verdict::Alarm { .. })),
             "a verified scanner motion must stay quiet, got {verdicts:?}"
         );
+    }
+
+    /// A fast turn decorrelates the picture: half or fewer of the reference's features still
+    /// match, so the next sample must come at the short gap, not after a doubled one — a still
+    /// background keeps the absolute match count up while the turning part decorrelates unseen.
+    /// A recognised still picture still grows the gap (a slow turn needs the longer baseline).
+    #[test]
+    fn a_collapsed_match_rate_keeps_the_gap_short() {
+        let base = grid(40, 20.0);
+        let mut sb = StillBackground::new(200.0, 600.0);
+        sb.observe_sample(sample(0, &base, identity(), 400.0));
+        assert_eq!(sb.gap_ms, GAP_SHORT_MS);
+        // Only a quarter of the features still match, and those barely moved: neutral, but the
+        // baseline was too long for this picture.
+        let few: Vec<(u64, Vec2)> = base.iter().take(10).map(|&(id, px)| (id, px + Vec2::new(1.0, 0.0))).collect();
+        sb.observe_sample(sample(200, &few, identity(), 400.0));
+        assert_eq!(sb.gap_ms, GAP_SHORT_MS, "a collapsed match rate must keep the short gap");
+        // The same neutral interval with the picture still recognised grows the gap.
+        let mut sb2 = StillBackground::new(200.0, 600.0);
+        sb2.observe_sample(sample(0, &base, identity(), 400.0));
+        sb2.observe_sample(sample(200, &base, identity(), 400.0));
+        assert_eq!(sb2.gap_ms, GAP_SHORT_MS * 2, "a recognised still picture grows the gap");
     }
 
     /// The alarm holds the pass, and two samples whose moved matches have depth in range again

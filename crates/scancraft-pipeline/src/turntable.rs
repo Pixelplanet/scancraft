@@ -914,6 +914,34 @@ impl DepthSource for TurntableFilter {
         self.uncropped_depth.as_ref()
     }
 
+    fn restart_region_search(&mut self) {
+        // The region was found around the wrong scene (the still background while the part stood
+        // outside the depth range); search it anew from the next frames. The Continue Pass
+        // candidates and the marker state are left alone.
+        self.region = None;
+        self.object_region = None;
+        self.pool.clear();
+        self.rim_pool.clear();
+        self.pooled_frames = 0;
+        self.uncropped = false;
+        self.retry_frames = 0;
+        self.retry_start_rotation = None;
+        self.retry_stopped = false;
+        self.radius_floor_mm = None;
+        self.disc_radius_mm = None;
+        self.tight_radius_mm = None;
+        self.measured_disc = None;
+        self.growth.clear();
+        self.stationary_probe.clear();
+        self.growth_frame = 0;
+        self.turn_deg = 0.0;
+        self.turn_prev = None;
+        self.backfill_radius_mm = None;
+        self.pending_probe.clear();
+        self.pending_anchor = false;
+        self.volume_drift_mm = 0.0;
+    }
+
     fn set_sensor_motion(&mut self, motion: Option<scancraft_core::Transform>) {
         self.motion = motion;
     }
