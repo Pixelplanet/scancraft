@@ -481,6 +481,15 @@ fn decide(spec: &Spec, input: &Input) -> Result<Result<Part, &'static str>, Stri
     };
     let positions = || own.points.iter().map(|p| Vec3::from(p.position)).collect::<Vec<Vec3>>();
     let mut unsure = false;
+    // The Select marks of this target (one bit per point), for the preview's colouring too.
+    let select_bits: Option<&[u8]> = match *spec {
+        Spec::Select { ref marks } => marks
+            .entries
+            .iter()
+            .find(|(t, _)| *t == input.target)
+            .map(|(_, b)| b.as_slice()),
+        _ => None,
+    };
     let outcome = match *spec {
         // Distances do not depend on the (rigid) placement.
         Spec::Outliers { k, sigma } => Outcome::Remove(outlier_flags(&positions(), k, sigma)),
@@ -507,7 +516,7 @@ fn decide(spec: &Spec, input: &Input) -> Result<Result<Part, &'static str>, Stri
         }
         Spec::Select { ref marks } => {
             // The marks are one bit per point in the target's own order (the order `own` is in).
-            let Some((_, bits)) = marks.entries.iter().find(|(t, _)| *t == input.target) else {
+            let Some(bits) = select_bits else {
                 return Ok(Err("no marks for this target"));
             };
             if bits.len() != own.len() {
@@ -522,7 +531,7 @@ fn decide(spec: &Spec, input: &Input) -> Result<Result<Part, &'static str>, Stri
                     // The normals the repair reads: the cloud's own when they are real, else
                     // estimated near the marks.
                     let (normals, real_normals) = repair_normals(&own, bits);
-                    let repair_input = scancraft_align::repair::RepairInput { cloud: own.as_ref(), marks: bits.as_slice(), normals: &normals, real_normals };
+                    let repair_input = scancraft_align::repair::RepairInput { cloud: own.as_ref(), marks: bits, normals: &normals, real_normals };
                     let repaired = match action {
                         SelectAction::Flatten => scancraft_align::repair::flatten(&repair_input, marks.surface),
                         SelectAction::Smooth => scancraft_align::repair::smooth(&repair_input, marks.strength),
@@ -573,9 +582,10 @@ fn decide(spec: &Spec, input: &Input) -> Result<Result<Part, &'static str>, Stri
             None => scancraft_render::gpu_points(c),
         },
         Outcome::Repair { cloud, moved, .. } => {
-            // Placed into the project frame; filled points teal, moved points shading to orange
-            // by how far they move, the rest their own colours. Without a placement the repaired
-            // cloud is read as it is (no second copy of a large cloud).
+            // Placed into the project frame; filled points teal, every marked point in the move
+            // colour (a floor, so the marked area stays visible even when nothing moves far),
+            // movers shading up by how far they move, the rest their own colours. Without a
+            // placement the repaired cloud is read as it is (no second copy of a large cloud).
             let owned;
             let placed: &PointCloud = match &transform {
                 Some(t) => {
@@ -585,17 +595,25 @@ fn decide(spec: &Spec, input: &Input) -> Result<Result<Part, &'static str>, Stri
                 None => cloud,
             };
             let mut layer: Vec<GpuPoint> = placed.points.par_iter().map(GpuPoint::from_point).collect();
-            for (p, g) in placed.points.iter().zip(layer.iter_mut()) {
-                if p.confidence == 0.0 {
-                    g.color = FILLED_COLOUR;
-                }
-            }
-            for &(i, d) in moved {
-                let k = (d / 0.5).min(1.0);
-                let g = &mut layer[i as usize];
+            let tint = |g: &mut GpuPoint, k: f32| {
                 for c in 0..3 {
                     g.color[c] = (g.color[c] as f32 + (MOVED_COLOUR[c] as f32 - g.color[c] as f32) * k).round() as u8;
                 }
+            };
+            for (i, (p, g)) in placed.points.iter().zip(layer.iter_mut()).enumerate() {
+                if p.confidence == 0.0 {
+                    g.color = FILLED_COLOUR;
+                    continue;
+                }
+                if let Some(bits) = select_bits {
+                    if i < bits.len() && bits[i] != 0 {
+                        tint(g, 0.30);
+                    }
+                }
+            }
+            // On the floor, a second tint by the distance fraction gives 0.30 + 0.70 x k.
+            for &(i, d) in moved {
+                tint(&mut layer[i as usize], (d / 0.5).min(1.0));
             }
             layer
         }

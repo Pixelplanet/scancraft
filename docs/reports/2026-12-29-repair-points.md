@@ -100,9 +100,11 @@ app wires it through the existing Clean proposal path (`removal.rs` `Spec::Selec
   a move). A repair that does not hold returns its sentence from `decide`, which refuses the
   whole proposal: the card's count line shows the sentence (`proposal_failed`) and Apply is
   blocked with "The preview was refused: see the message in the card".
-- **Preview colours**: deleted points red (the existing removal mark), moved points shading to
-  orange by distance (full orange at 0.5 mm), filled points teal (`confidence == 0.0`) in every
-  Select preview, Delete included.
+- **Preview colours**: deleted points red (the existing removal mark), every marked point in the
+  move colour at a floor of 0.30 (so the marked area stays visible even where nothing moves
+  far), movers shading up by distance (full orange at 0.5 mm; the floor and the distance tint
+  compose to 0.30 + 0.70 x k), filled points teal (`confidence == 0.0`) in every Select preview,
+  Delete included.
 - **Filled flag**: a filled point carries `confidence == 0.0` exactly. `project.rs::write_cleaned`
   writes 0 observations for it (the old clamp to ≥1 would lose the flag); `read_cleaned` needs no
   change. `app_project.rs::pass_input` computes the isolation mask on ALL points, applies it, and
@@ -155,3 +157,38 @@ app wires it through the existing Clean proposal path (`removal.rs` `Spec::Selec
   neighbourhood spans both sides and the edge rounds off).
 - **Preview colours** are set directly on the GPU points' colour bytes, so they show in the
   colour view mode (the removal red shows in every mode through the shader's mark).
+
+## Speed (release, 4 cores, otherwise idle machine)
+
+`select_repair_speed` (ignored app test, `cargo test --release -j 4 -p scancraft
+select_repair_speed -- --ignored --nocapture --skip discovery`) marks 200 226 points and times
+the whole app preview (`removal::compute`, normals and GPU layer included) beside the library
+maths alone:
+
+| cloud | marked | Delete | Flatten | Smooth | Fill Gap |
+| --- | --- | --- | --- | --- | --- |
+| 990 990 points | 200 226 | 26 ms | 79 ms | 502 ms | 303 ms |
+| 4 961 726 points | 200 226 | 215 ms | 609 ms | 907 ms | 567 ms |
+
+Library alone on the 5 M cloud: flatten 116 ms, smooth 574 ms, fill 503 ms. Every repair action
+previews 200 k marked points in under one second on 5 M points, as the brief asks. Known limit:
+on a cloud whose normals are all placeholders (`[0,0,1]`, old projects and imports) Smooth
+first estimates normals near the marks and took 3.9 s at 1 M points; new saves carry real
+normals, so this hits old data only.
+
+## Checks (each fix proven by switching it off)
+
+- M1 `write_cleaned` without the filled-flag write -> `select_fill_survives_save_and_open` fails
+  (0 filled points after a reopen instead of 164).
+- M2 `pass_input` without dropping filled points -> `select_fill_adds_points...` fails (40 224
+  points reach alignment, the filled ones included).
+- M3 the repair arm replaced by Delete -> all five repair app tests fail.
+- M4 Smooth's sigma cap removed -> `smooth_keeps_a_step_inside_the_area` still passes: the cap
+  only affects step-adjacent points the test measures clear of by design. Unpinned guard,
+  documented here.
+- M5 Fill's two-layer refusal off -> `fill_refuses_marks_on_two_layers` fails.
+- M6 Fill's both-sides gap-cell guard off -> the old ring test still passed (a test gap); the new
+  `fill_never_fills_outside_the_marks` fails without the guard and passes with it (commit
+  `db61c2fd`).
+- M7 the mark-tint floor removed -> `select_repair_preview_paints_the_marks_and_keeps_the_rest`
+  fails (marked points keep their own colour).

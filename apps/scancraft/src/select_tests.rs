@@ -1555,6 +1555,57 @@ fn select_flatten_refuses_a_bent_patch_with_a_sentence_with_numbers() {
     }
 }
 
+/// The repair preview paints the marks: every marked point takes the move colour (a floor, so
+/// the marked area shows even where the move is tiny), movers shade brighter by distance, the
+/// unmarked points keep their colour bit for bit, and filled points show teal.
+#[test]
+fn select_repair_preview_paints_the_marks_and_keeps_the_rest() {
+    let pts = noisy_plane(20.0, 0.5, 0.1, 5);
+    let mut app = app_with_cloud("flat", pts);
+    open_select(&mut app, Vec3::new(0.0, 0.0, 120.0), Vec3::Z);
+    {
+        let s = app.select.as_mut().unwrap();
+        s.action = SelectAction::Flatten;
+        s.surface = FlatSurface::Plane;
+    }
+    set_marks(&mut app, |p| p.x.abs() < 10.0 && p.y.abs() < 10.0);
+    assert!(app.wait_for_proposal(Duration::from_secs(60)), "the preview is computed");
+    let proposal = app.proposal.as_ref().expect("a proposal");
+    let part = &proposal.parts[0];
+    let own = edit_cloud(&app);
+    assert_eq!(part.layer.len(), own.len(), "flatten adds no points");
+    let distance = |a: [u8; 4], b: [u8; 4]| -> i32 { (0..3).map(|c| (a[c] as i32 - b[c] as i32).abs()).sum() };
+    let m = crate::removal::MOVED_COLOUR;
+    let moved4 = [m[0], m[1], m[2], 255];
+    let (mut marked, mut unmarked) = (0, 0);
+    for (i, p) in own.points.iter().enumerate() {
+        let g = &part.layer[i];
+        let own_c = scancraft_render::GpuPoint::from_point(p).color;
+        if p.position[0].abs() < 10.0 && p.position[1].abs() < 10.0 {
+            assert!(
+                distance(g.color, moved4) < distance(own_c, moved4),
+                "marked point {i} is not tinted: {:?} from {:?}",
+                g.color,
+                own_c
+            );
+            marked += 1;
+        } else {
+            assert_eq!(g.color, own_c, "unmarked point {i} changed colour");
+            unmarked += 1;
+        }
+    }
+    assert!(marked > 100 && unmarked > 100, "marked {marked}, unmarked {unmarked}");
+    // Fill: the new points show teal in the preview, appended after the original ones.
+    let (mut app, n_before) = gap_app(11);
+    assert!(app.wait_for_proposal(Duration::from_secs(60)), "the preview is computed");
+    let proposal = app.proposal.as_ref().expect("a proposal");
+    let part = &proposal.parts[0];
+    assert!(part.layer.len() > n_before, "the preview holds the filled points");
+    for g in &part.layer[n_before..] {
+        assert_eq!(g.color, crate::removal::FILLED_COLOUR, "a filled point is not teal");
+    }
+}
+
 /// A noisy plane patch like `noisy_plane`, but with normals that vary a little (a captured
 /// pass has real normals; all-[0,0,1] reads as the placeholder pattern and is estimated).
 fn noisy_plane_real_normals(half: f32, pitch: f32, noise_amplitude: f32, seed: u32, hole_strip: bool) -> Vec<Point3D> {

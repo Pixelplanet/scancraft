@@ -1803,7 +1803,7 @@ fn select_form(app: &mut ScanCraftApp, ui: &mut egui::Ui, tool: Tool) {
     kit::note(ui, "Drag marks · Shift+drag erases · Ctrl+drag turns the view · right drag pans · wheel zooms.");
     kit::note_with_tip(
         ui,
-        "Red points are deleted · orange moves · teal is filled. Leaving the tool drops the marks; they also go when the shown passes change.",
+        "Red points are deleted · orange marks are repaired, brighter by how far they move · teal is filled. Leaving the tool drops the marks; they also go when the shown passes change.",
         "Delete removes the marked points (or everything else). Flatten moves them onto a fitted plane or cylinder, Smooth takes the noise out along the normals, Fill Gap fills the gap inside the marks with new points. Only Delete with Everything else sets the passes' object (object set by you). Piece marks the connected piece under the click, points linked within 1.5 mm, without the table.",
     );
 }
