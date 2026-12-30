@@ -98,11 +98,14 @@ scanner's media server delivered no data on any stream (`camera_id=21` included,
 - **White fill.** The 2026-12-15 USB SDK log [C] shows Revo Scan 6 sending
   `0xb11 6000`, then `0xb03 1` (enable), `0xb02 0` (manual control) and `0xb12 255`
   (white LED level) around the Hybrid HD + Color start. ScanCraft enables white fill in
-  Hybrid Color and Wi-Fi Cross Lines Color. The latter uses the documented Wi-Fi LED-on
-  settings. Full-field, VCSEL, and texture-only Feature and marker paths keep white fill off.
+  every Hybrid HD scan that records colour (Color tracking, and since 2026-12-30 Feature with Record
+  colour, which starts exactly as Color does) and in Wi-Fi Cross Lines Color. The latter uses the
+  documented Wi-Fi LED-on settings. Full-field, VCSEL, marker modes and Cross Lines + Feature keep
+  white fill off. Without it Feature's pictures were nearly black: brightest channel 6-12 of 255 on a
+  turntable in a dim room, against 82-126 with Color. Not tried on the scanner yet.
   [Laser capture](laser.md#2026-11-10-firmware-v5399)
-- **Trigger and stop.** USB Hybrid Color waits for a decoded RGB frame before repeating the
-  fill and sending `0x481 1 → 0xb04 1`. Wi-Fi Hybrid Color sends the fill once before the
+- **Trigger and stop.** USB Hybrid with colour waits for a decoded RGB frame before repeating the
+  fill and sending `0x481 1 → 0xb04 1`. Wi-Fi Hybrid with colour sends the fill once before the
   projector gate, with no explicit start trigger. The shared stop sends `0x483`,
   `0xb04 0`, `0xb01 0`, `0xb03 0` and then `close_stream_all` with the readers still open.
   [DSP register meanings](device-internals.md) ·

@@ -54,7 +54,8 @@ moving scanner yet carry a "Handheld untested" badge.
 Revo Scan 6's 2026-12-15 USB SDK log shows `0x707 200 600` for every Hybrid HD start with
 Feature or Color tracking. ScanCraft uses that window for the Hybrid device presets, Scan Setup
 and the default host stereo search. The prior 250–500 mm window clipped the owner's box at
-210–260 mm. Hybrid HD + Color also uses the white fill sequence observed in the SDK log.
+210–260 mm. Hybrid HD with colour (Color tracking, or Feature with Record colour since
+2026-12-30) also uses the white fill sequence observed in the SDK log.
 See the [Hybrid HD capture report](../reports/2026-12-15-hybrid-color.md).
 
 "Combined" light sources are therefore two cases: Hybrid HD (dot projector + stripe projector in

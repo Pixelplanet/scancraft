@@ -835,6 +835,7 @@ impl RevopointDevice {
         recorder: Option<scancraft_driver::RawRecorder>,
         fill_enabled: bool,
         usb_hybrid_color: bool,
+        needs_color: bool,
     ) -> Result<(), DriverError> {
         self.progress.report(StartStage::StartingColor);
         // A Stop during the colour stage ends it before the next message and before the colour
@@ -860,7 +861,15 @@ impl RevopointDevice {
                     }
                     self.color_task = Some(task);
                     if usb_hybrid_color {
-                        sync.wait_first_frame().await?;
+                        match sync.wait_first_frame().await {
+                            Err(e) if !needs_color && !cancelled() => {
+                                // Feature tracks without the pictures: the scan goes on. The lamp
+                                // stays on until Stop (no more writes during a USB stream).
+                                log::warn!("{e}");
+                                return Ok(());
+                            }
+                            waited => waited?,
+                        }
                         if cancelled() {
                             return Err(start_cancelled());
                         }
@@ -875,7 +884,7 @@ impl RevopointDevice {
                         self.ctl.preisp("0xb04 1").await?;
                     }
                 }
-                Err(e) if usb_hybrid_color => return Err(e),
+                Err(e) if usb_hybrid_color && needs_color => return Err(e),
                 Err(e) => {
                     log::warn!("RGB stream not started: {e}");
                     if fill_enabled && !cancelled() {
@@ -1164,7 +1173,7 @@ impl ScannerDevice for RevopointDevice {
             // A Stop during the colour stage is not a failed setup: it ends the start, and what
             // did open is closed in order.
             self.start_cancel = cancel.clone();
-            if let Err(e) = self.start_color_stream(sync, None, false, false).await {
+            if let Err(e) = self.start_color_stream(sync, None, false, false, false).await {
                 if cancel.as_ref().is_some_and(|c| c.load(Ordering::SeqCst)) {
                     return Err(self.give_up_start(e).await);
                 }
@@ -1233,12 +1242,14 @@ impl ScannerDevice for RevopointDevice {
         }
         let wifi = self.ctl.safe_during_stream();
         let color = config.tracking == TrackingMode::Color;
-        let hybrid_color = color && config.light == LightSource::HybridHd;
+        // Hybrid HD lights the scene whenever colour pictures are taken, Feature tracking with
+        // Record colour included: its pictures were nearly black on a turntable in a dim room
+        // (recordings of 2026-12-20). It starts exactly as Color does.
+        let hybrid_color = wants_color && config.light == LightSource::HybridHd;
         let usb_hybrid_color = hybrid_color && !wifi;
         // The Cross Lines LED-on sequence is documented for Wi-Fi (color.md, "White fill"): it
-        // lights the scene for the colour camera. Cross Lines + Feature keeps it off, as every
-        // Feature path does: the dot projector is armed by the depth stream's own setup
-        // (`0x3001 14`, `0xb1b`, lines_dots.rs), and Cross Lines + Color over USB runs the same
+        // lights the scene for the colour camera. Cross Lines + Feature keeps it off: the dot
+        // projector is armed by the depth stream's own setup (`0x3001 14`, `0xb1b`, lines_dots.rs), and Cross Lines + Color over USB runs the same
         // stream without the fill, healthy in every run (capture note 2026-12-04 §7). The depth
         // start is therefore byte for byte Color's; only the Wi-Fi fill is skipped, and without
         // Record colour the RGB stream and its pictures. Hybrid Wi-Fi puts the fill in its
@@ -1277,7 +1288,7 @@ impl ScannerDevice for RevopointDevice {
             // A Stop during the colour stage checks the same flag: it ends the start before the
             // next colour message, and what did open is closed in order.
             self.start_cancel = cancel;
-            if let Err(e) = self.start_color_stream(sync, rgb_rec, fill_enabled, usb_hybrid_color).await {
+            if let Err(e) = self.start_color_stream(sync, rgb_rec, fill_enabled, usb_hybrid_color, color).await {
                 // A failed LED or trigger write can leave a partly configured scan, and a Stop
                 // during the colour stage ends the start: run the normal stop while the media
                 // readers are still held, so a stream that did open is closed in order.
@@ -1916,7 +1927,7 @@ pR: !!opencv-matrix
         for (light, tracking, color_texture, light_rgb) in [
             (LightSource::HybridHd, TrackingMode::Color, false, true),
             (LightSource::HybridHd, TrackingMode::Feature, false, false),
-            (LightSource::HybridHd, TrackingMode::Feature, true, false),
+            (LightSource::HybridHd, TrackingMode::Feature, true, true),
             (LightSource::FullFieldHd, TrackingMode::Color, false, false),
             (LightSource::FullFieldHd, TrackingMode::Marker, true, false),
             (LightSource::FullFieldHd, TrackingMode::GlobalMarker, true, false),
@@ -1952,7 +1963,7 @@ pR: !!opencv-matrix
             assert_eq!(trigger.len(), 0, "{start:?}");
             if light == LightSource::HybridHd {
                 assert_eq!(locations("0x707%20200%20600").len(), 1);
-                if tracking == TrackingMode::Color {
+                if light_rgb {
                     assert_eq!(locations("0xb11%206000").len(), 1);
                     assert_eq!(locations("0x911%203000").len(), 1);
                     assert_eq!(locations("0xb1b%2065").len(), 1);
@@ -1990,7 +2001,7 @@ pR: !!opencv-matrix
                 jpeg: None, timestamp_ms: 0, camera: None,
             });
         };
-        let (result, ()) = tokio::join!(dev.start_color_stream(sync.clone(), None, true, true), release_rgb);
+        let (result, ()) = tokio::join!(dev.start_color_stream(sync.clone(), None, true, true, true), release_rgb);
         result.unwrap();
         let queries = log.lock().unwrap().clone();
         assert_eq!(queries.len(), 9);
@@ -1998,6 +2009,25 @@ pR: !!opencv-matrix
             assert!(q.contains(expected), "{queries:?}");
         }
         dev.shut_down_stream().await.unwrap();
+    }
+
+    /// Feature with Record colour over USB: a colour camera that never delivers costs the
+    /// pictures, not the scan; Color tracking cannot run without them.
+    #[tokio::test]
+    async fn usb_hybrid_without_a_colour_frame_ends_only_color_tracking() {
+        let _one_at_a_time = STREAM_TESTS.lock().await;
+        for needs_color in [false, true] {
+            let (addr, _media, _) = fake_scanner_logged(None).await;
+            let mut dev = RevopointDevice::new_wifi(&addr, test_serial(&addr)).await.unwrap();
+            let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+            dev.ctl = Control::with_transport(LoggedControl { queries: log.clone(), safe: false, live_camera: false }, "test");
+            tokio::time::pause();
+            let started = dev.start_color_stream(Arc::default(), None, true, true, needs_color).await;
+            tokio::time::resume();
+            assert_eq!(started.is_err(), needs_color, "{started:?}");
+            assert!(!log.lock().unwrap().iter().any(|q| q.contains("0x481")));
+            dev.shut_down_stream().await.unwrap();
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

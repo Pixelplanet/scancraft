@@ -13,7 +13,7 @@ use crate::control::Control;
 use crate::media::{DecodedFrame, FrameLayout};
 use async_trait::async_trait;
 use scancraft_core::{FringeImages, IrImages, RgbImage, SensorFrame};
-use scancraft_driver::{DriverError, ObjectType, TrackingMode};
+use scancraft_driver::{DriverError, ObjectType};
 use std::sync::Arc;
 
 pub const WIDTH: u32 = 640;
@@ -51,7 +51,7 @@ pub fn wifi_sequence(p: &HybridPreset) -> Vec<String> {
     measured_sequence(p, false, false)
 }
 
-fn measured_sequence(p: &HybridPreset, usb: bool, color: bool) -> Vec<String> {
+fn measured_sequence(p: &HybridPreset, usb: bool, lamp: bool) -> Vec<String> {
     let mut messages = vec![
         format!("0x707 {} {}", p.z_range_mm.0, p.z_range_mm.1),
         "0x48d 80".into(),
@@ -63,7 +63,7 @@ fn measured_sequence(p: &HybridPreset, usb: bool, color: bool) -> Vec<String> {
         "0x910 7000".into(),
         "0xb1c 18000".into(),
     ];
-    if color {
+    if lamp {
         messages.extend(crate::color_stream::WHITE_FILL.map(String::from));
     } else {
         messages.push("0xb03 0".into());
@@ -79,20 +79,21 @@ pub fn usb_revo_switch() -> bool {
     std::env::var_os("SCANCRAFT_USB_HYBRID_REVO").is_some_and(|v| v == "1")
 }
 
-/// Sets up a Hybrid Feature stream, including the USB test switch used by the capture tools.
+/// Sets up a Hybrid stream without colour, including the USB test switch used by the capture tools.
 pub async fn configure_device(ctl: &Control, p: &HybridPreset) -> Result<(), DriverError> {
-    configure_tracking(ctl, p, TrackingMode::Feature).await
+    configure_start(ctl, p, false).await
 }
 
-async fn configure_tracking(ctl: &Control, p: &HybridPreset, tracking: TrackingMode) -> Result<(), DriverError> {
+/// `lamp`: colour pictures are recorded, so the white lamp goes on. Color tracking and Feature with
+/// Record colour then share one start; without the lamp their pictures are black in a dark room.
+async fn configure_start(ctl: &Control, p: &HybridPreset, lamp: bool) -> Result<(), DriverError> {
     let usb = !ctl.safe_during_stream();
-    let color = tracking == TrackingMode::Color;
-    let messages = if usb && color {
-        revo_sequence(p, tracking)
+    let messages = if usb && lamp {
+        revo_sequence(p, true)
     } else if usb && usb_revo_switch() {
         usb_sequence(p)
     } else {
-        measured_sequence(p, usb, color)
+        measured_sequence(p, usb, lamp)
     };
     for m in messages {
         ctl.preisp(&m).await?;
@@ -103,21 +104,20 @@ async fn configure_tracking(ctl: &Control, p: &HybridPreset, tracking: TrackingM
 /// Revo Scan 6 Hybrid Feature start over USB HID (SDK log 2026-12-08 18:35:46..48).
 /// The optional Feature sequence follows the log, which omits General gain.
 pub fn usb_sequence(p: &HybridPreset) -> Vec<String> {
-    revo_sequence(p, TrackingMode::Feature)
+    revo_sequence(p, false)
 }
 
 /// Revo's projector setup and repeated exposure writes (USB SDK logs 2026-12-08 and 2026-12-15).
 /// The device session handles RGB illumination and the scan trigger after the projector setup.
-fn revo_sequence(p: &HybridPreset, tracking: TrackingMode) -> Vec<String> {
-    let color = tracking == TrackingMode::Color;
+fn revo_sequence(p: &HybridPreset, lamp: bool) -> Vec<String> {
     let mut m = vec![format!("0x707 {} {}", p.z_range_mm.0, p.z_range_mm.1), "0x48d 80".into(), "0x488 0".into(), format!("0x911 {}", p.exposure_us)];
-    if color || p.gain > 1 {
+    if lamp || p.gain > 1 {
         m.push(format!("0x903 {:#x}", p.gain as u32 * 0x10));
     }
-    m.extend(["0xb1b 65", if color { "0xb11 6000" } else { "0xb11 11000" }, "0x910 7000"].map(String::from));
+    m.extend(["0xb1b 65", if lamp { "0xb11 6000" } else { "0xb11 11000" }, "0x910 7000"].map(String::from));
     m.push(format!("0x911 {}", p.exposure_us));
     m.extend(["0xb1b 65", "0xb1c 18000", "0xb04 1"].map(String::from));
-    if !color {
+    if !lamp {
         m.extend(["0xb03 0", "0xb04 1"].map(String::from));
     }
     m
@@ -129,7 +129,7 @@ const MIN_FRINGE_MODULATION: f32 = 3.0;
 
 pub struct Hybrid {
     preset: HybridPreset,
-    tracking: TrackingMode,
+    lamp: bool,
     calibration: Arc<DeviceCalibration>,
     maps: Arc<RectifyMaps>,
 }
@@ -144,11 +144,11 @@ impl Hybrid {
         let maps = calibration
             .red_rectify_maps(WIDTH, HEIGHT)
             .ok_or_else(|| DriverError::Protocol("camparam.yaml lacks the raw camera model needed for Hybrid HD".into()))?;
-        Ok(Self { preset, tracking: TrackingMode::Feature, calibration, maps })
+        Ok(Self { preset, lamp: false, calibration, maps })
     }
 
-    pub(crate) fn with_tracking(mut self, tracking: TrackingMode) -> Self {
-        self.tracking = tracking;
+    pub(crate) fn with_lamp(mut self, lamp: bool) -> Self {
+        self.lamp = lamp;
         self
     }
 
@@ -171,7 +171,7 @@ impl ModeStream for Hybrid {
     }
 
     async fn configure(&self, ctl: &Control) -> Result<(), DriverError> {
-        configure_tracking(ctl, &self.preset, self.tracking).await
+        configure_start(ctl, &self.preset, self.lamp).await
     }
 
     fn to_sensor_frame(&mut self, decoded: DecodedFrame, frame_index: u64) -> Option<SensorFrame> {
@@ -259,6 +259,25 @@ mod tests {
         v.iter().map(|s| s.to_string()).collect()
     }
 
+    /// The owner's turntable passes of 2026-12-20: Feature with Record colour left the white lamp
+    /// off and its pictures were nearly black. It must start exactly as Color tracking does.
+    #[tokio::test]
+    async fn feature_with_colour_lights_the_scene_like_color_and_stays_dark_without() {
+        use scancraft_driver::{LightSource, ScanConfig, TrackingMode};
+        let calibration = crate::streams::test_link::calibration();
+        for usb in [false, true] {
+            let mut sent = Vec::new();
+            for (tracking, color_texture) in [(TrackingMode::Color, false), (TrackingMode::Feature, true), (TrackingMode::Feature, false)] {
+                let (ctl, log) = logged(usb);
+                let config = ScanConfig { light: LightSource::HybridHd, tracking, color_texture, ..Default::default() };
+                crate::streams::for_config(&config, &calibration).unwrap().configure(&ctl).await.unwrap();
+                sent.push(log.lock().unwrap().clone());
+            }
+            assert_eq!(sent[0], sent[1], "USB {usb}");
+            assert!(sent[2].iter().any(|q| q == "0xb03 0") && !sent[2].iter().any(|q| q == "0xb03 1"), "USB {usb}: {:?}", sent[2]);
+        }
+    }
+
     #[tokio::test]
     async fn color_projector_setup_is_link_specific_and_resets_general_gain() {
         let general = preset(ObjectType::General).unwrap();
@@ -268,10 +287,10 @@ mod tests {
             (true, strs(&["0x707 200 600", "0x48d 80", "0x488 0", "0x911 3000", "0x903 0x10", "0xb1b 65", "0xb11 6000", "0x910 7000", "0x911 3000", "0xb1b 65", "0xb1c 18000", "0xb04 1"])),
         ] {
             let (ctl, log) = logged(usb);
-            configure_tracking(&ctl, &dark, TrackingMode::Color).await.unwrap();
+            configure_start(&ctl, &dark, true).await.unwrap();
             assert!(log.lock().unwrap().iter().any(|q| q == "0x903 0x40"));
             log.lock().unwrap().clear();
-            configure_tracking(&ctl, &general, TrackingMode::Color).await.unwrap();
+            configure_start(&ctl, &general, true).await.unwrap();
             assert_eq!(*log.lock().unwrap(), expected, "USB {usb}");
         }
     }
