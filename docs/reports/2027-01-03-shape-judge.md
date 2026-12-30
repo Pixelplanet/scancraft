@@ -112,3 +112,26 @@ The following independent picture checks reuse the time-paired exposure matches 
 | 829–832 | 36 | 2.301 | 0.585 | 0.585 |
 
 There is a cost. On 797–798 the original shape proposal reduced 3.818 to 0.644 mm across 29 matches. Reverting the group gives up that improvement.
+
+### Held-out result
+
+The worker matched the selected development trajectory on all three seed-0 replays, including every exported pose and discard flag. Then B ran once on each of the twelve held-out inputs. Timing is worker wall time and excludes replay. Shape is the prior shape-only reference. For every S choice the worker's entire trajectory matched that reference. For every D choice it matched the reviewed drift-only run. The acceptance calculation used unrounded numbers.
+
+| Pass | Reviewed D | Shape | Worker B | Seconds |
+|---|---:|---:|---:|---:|
+| C3-17 | 0.331 / 0.551 / +0.267 | 1.265 / 3.050 / +3.923 | D 0.331 / 0.551 / +0.267 | 53.8 |
+| C3-41 | 1.269 / 2.102 / +0.000 | 1.114 / 2.480 / +3.115 | D 1.269 / 2.102 / +0.000 | 34.2 |
+| C3-7 | 1.272 / 2.078 / +0.000 | 1.136 / 2.561 / +3.158 | D 1.272 / 2.078 / +0.000 | 31.4 |
+| C3-71 | 0.331 / 0.601 / +0.176 | 1.160 / 2.593 / +3.209 | D 0.331 / 0.601 / +0.176 | 52.7 |
+| XC-17 | 0.591 / 1.159 / +0.249 | 0.451 / 0.963 / +0.254 | S 0.451 / 0.963 / +0.254 | 44.8 |
+| XC-41 | 0.614 / 1.147 / +0.343 | 0.448 / 0.958 / +0.215 | S 0.448 / 0.958 / +0.215 | 46.8 |
+| XC-7 | 0.545 / 1.171 / +0.229 | 0.453 / 0.958 / +0.216 | S 0.453 / 0.958 / +0.216 | 46.8 |
+| XC-71 | 0.692 / 1.148 / +0.367 | 0.448 / 0.954 / +0.201 | S 0.448 / 0.954 / +0.201 | 51.9 |
+| XCs-17 | 0.629 / 1.051 / +0.986 | 0.450 / 0.577 / +0.228 | S 0.450 / 0.577 / +0.228 | 26.8 |
+| XCs-41 | 0.559 / 0.791 / +0.435 | 0.445 / 0.578 / +0.340 | S 0.445 / 0.578 / +0.340 | 26.2 |
+| XCs-7 | 0.535 / 0.993 / +0.749 | 0.452 / 0.586 / +0.126 | S 0.452 / 0.586 / +0.126 | 25.8 |
+| XCs-71 | 0.573 / 1.000 / +0.590 | 0.457 / 0.581 / +0.114 | S 0.457 / 0.581 / +0.114 | 28.0 |
+
+**24/24** within both error limits, largest increase 0.4781 mm on XCs-0. All **8/8 XC** and **8/8 XCs** retained the entire median improvement of shape. All eight C3 runs kept D, including the three refusals documented in part 1. This passes the judge comparison against the reviewed solver. It does not repair the three regressions against the earlier solver.
+
+The app uses the original view spacing for passes with more than 300 pictures to avoid taking just the first 300. Shorter passes include the normally thinned pictures for voting. The worker runs used the short-pass path. The CLI and card now say when pictures judged the proposed placements without a subsequent drift fit.
