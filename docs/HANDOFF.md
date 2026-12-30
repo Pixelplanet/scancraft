@@ -506,7 +506,7 @@ view where the mode needs them, slow steady motion around a matte object at 25-3
 What to look at when it goes wrong: the app's status pill (Tracking / Slow down / Tracking lost),
 the frame rates in the status bar, and for marker modes the marker overlay (green = used; the grey
 candidates are hidden unless Display options > Show marker candidates is on). Hybrid HD + Color
-and Hybrid HD + Feature with Record colour (both links; Feature since 2026-12-30, not tried live) and
+and Hybrid HD + Feature with Record colour (both links; Feature since 2026-12-30, tried over USB) and
 Cross Lines + Color over Wi-Fi switch the white LED fill on (`0xb03 1`, `0xb02 0`,
 `0xb12 255`; `color_stream.rs::WHITE_FILL`, `device.rs`); Full-field HD + Color, VCSEL + Color and
 Cross Lines + Color over USB run with the fill off, so light a textured object yourself. A

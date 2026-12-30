@@ -102,7 +102,11 @@ scanner's media server delivered no data on any stream (`camera_id=21` included,
   colour, which starts exactly as Color does) and in Wi-Fi Cross Lines Color. The latter uses the
   documented Wi-Fi LED-on settings. Full-field, VCSEL, marker modes and Cross Lines + Feature keep
   white fill off. Without it Feature's pictures were nearly black: brightest channel 6-12 of 255 on a
-  turntable in a dim room, against 82-126 with Color. Not tried on the scanner yet.
+  turntable in a dim room, against 82-126 with Color. Live over USB on 2026-12-30 (`mode_check`, still scene, daylight, blinds as
+  they were): brightest channel 62 without and 109 with the lamp; IR brightness (25.5 / 27.0), points per frame
+  (51.9 k / 51.7 k) and tracking the same, so the lamp does not reach the IR cameras; also after a preview and
+  with Dark. A start that leaves the lamp alone gets dark pictures (54) after a Stop: Stop switches it off.
+  Wi-Fi not tried.
   [Laser capture](laser.md#2026-11-10-firmware-v5399)
 - **Trigger and stop.** USB Hybrid with colour waits for a decoded RGB frame before repeating the
   fill and sending `0x481 1 → 0xb04 1`. Wi-Fi Hybrid with colour sends the fill once before the
