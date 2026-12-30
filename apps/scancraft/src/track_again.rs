@@ -1051,7 +1051,9 @@ pub fn run(input: RunInput, progress: &Progress) -> Result<TrackResult, String> 
         o.wide_dots = scancraft_pipeline::wide_dots_default(&options.config(&meta.scan_config));
         o.dot_place = scancraft_pipeline::dot_place_default(&options.config(&meta.scan_config));
         o.leave_out_still = options.leave_out_still && scancraft_pipeline::leave_out_still_default(&options.config(&meta.scan_config));
-        o.still_background = scancraft_pipeline::still_background_default(&options.config(&meta.scan_config));
+        // (Who asks for the shape alone does not want the pictures to judge it.)
+        let by_shape = options.shape_alone && options.tracking == TrackingMode::Feature && scancraft_pipeline::feature_with_pictures(&options.config(&meta.scan_config));
+        o.still_background = !by_shape && scancraft_pipeline::still_background_default(&options.config(&meta.scan_config));
     };
     let shape_alone = options.shape_alone && options.tracking == TrackingMode::Feature;
     let colour_geometry = scancraft_pipeline::ColourGeometryOptions::for_capture_version(if shape_alone {
@@ -1439,7 +1441,7 @@ impl TrackedAgain {
         if self.still_background_frames > 0 {
             let distance = self.still_background_distance_mm.map_or(String::new(), |d| format!(", the last at {d:.0} mm"));
             lines.push(format!(
-                "The still-background notice held {} frames as out of range{} and took {} keyframes out of the result (restorable in the Browser)",
+                "The still-background notice held {} frames, out of range or not turning with the part{}, and took {} keyframes out of the result (restorable in the Browser)",
                 self.still_background_frames, distance, self.still_background_discarded
             ));
         }

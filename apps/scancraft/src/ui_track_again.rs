@@ -387,7 +387,7 @@ fn comparison(app: &mut ScanCraftApp, ui: &mut egui::Ui) -> Option<Press> {
             t.warning,
         )
         .on_hover_text(format!(
-            "The still-background notice held these frames in the new run: the pictures changed steadily while the moving surface had no depth in the scan's range, so the pass followed the still background.{distance} {} keyframes were taken out of the new result (restorable in the Browser).",
+            "The still-background notice held these frames in the new run: the pictures changed steadily while the moving surface had no depth in the scan's range, or the poses did not turn with the part, so the pass followed the still background.{distance} {} keyframes were taken out of the new result (restorable in the Browser).",
             thousands(r.still_background_discarded)
         ));
     }

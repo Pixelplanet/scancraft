@@ -452,6 +452,24 @@ pub(crate) fn session_leave_out_still(segment: Option<&scancraft_io::capture::Ca
     segment.and_then(|s| s.settings.get("leave_out_still")).and_then(serde_json::Value::as_bool).unwrap_or(false)
 }
 
+/// Takes out the pictures whose poses the still-background notice took back: all of them when nothing of
+/// the pass was left and its world frame started over.
+fn drop_pictures(pipeline: &mut scancraft_pipeline::PassPipeline, pictures: &mut Vec<scancraft_color::RgbKeyframe>, sessions: &mut Vec<u32>) {
+    let voided = pipeline.take_still_background_rgb_voided();
+    let dropped = pipeline.take_still_background_pictures();
+    if !voided && dropped.is_empty() {
+        return;
+    }
+    let keep: Vec<bool> = pictures.iter().map(|p| !voided && !dropped.contains(&(p.timestamp_ms, p.depth_frame_index))).collect();
+    let mut kept = keep.iter();
+    pictures.retain(|_| *kept.next().unwrap());
+    let mut kept = keep.iter();
+    sessions.retain(|_| *kept.next().unwrap());
+    for (i, p) in pictures.iter_mut().enumerate() {
+        p.id = i as _;
+    }
+}
+
 /// Whether a session ran the still-background notice
 /// ([`scancraft_pipeline::PipelineOptions::still_background`]); a session from before the rule has
 /// no entry and did not.
@@ -1478,11 +1496,7 @@ pub(crate) fn replay_log(
                     }
                 }
                 still_background_discarded += pipeline.take_still_background_discarded().len();
-                if pipeline.take_still_background_rgb_voided() && tuning.keep_pictures {
-                    // The hold released with nothing kept: the world frame started over, and
-                    // every picture taken so far belongs to the ended frame.
-                    pictures.clear();
-                }
+                drop_pictures(&mut pipeline, &mut pictures, &mut picture_sessions);
                 if tuning.colour_diag.is_some() {
                     let pose = status.as_ref().map_or(tracker.current_pose, |s| s.current_pose);
                     diag_rows.push(colour_diag_row(
@@ -1542,13 +1556,8 @@ pub(crate) fn replay_log(
                 merged_frames.retain(|&(s, _)| s != seg as u32);
             }
             let _ = tracker.take_new_points();
-            let rgb_voided = pipeline.take_still_background_rgb_voided();
+            drop_pictures(&mut pipeline, &mut pictures, &mut picture_sessions);
             if tuning.keep_pictures {
-                if rgb_voided {
-                    // The hold released with nothing kept: the world frame started over, and
-                    // every picture taken so far belongs to the ended frame.
-                    pictures.clear();
-                }
                 for mut picture in pipeline.take_new_rgb_keyframes() {
                     picture.id = pictures.len() as _;
                     pictures.push(picture);

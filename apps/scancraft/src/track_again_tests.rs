@@ -4555,3 +4555,61 @@ fn replace_with_tracked_refuses_when_an_unread_part_appeared_meanwhile() {
     release(&mut app);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Hybrid HD + Feature with colour, the way the owner scans: a faint part among things that stand still. The
+/// live pass notices that it does not turn with the part, its session records that the notice ran, and a new
+/// run of the recording notices it too.
+#[test]
+fn a_hybrid_pass_that_follows_something_still_is_noticed_live_and_by_a_new_run() {
+    use scancraft_driver::mock::{MockPart, MockShape, MOCK_STILL_THINGS};
+    let dir = temp_dir("again-still-hybrid");
+    let mut app = app();
+    app.prefs.work_root = Some(dir.join("work"));
+    app.record_simulator = true;
+    app.min_free_to_record = (200 << 20, 100 << 20);
+    let motion = MockMotion {
+        period_ms: 95,
+        turntable_step_rad: 0.4f32.to_radians(),
+        dark_platter: true,
+        smooth_textured_vase: true,
+        texture_cell_mm: 6.0,
+        texture_contrast: 0.4,
+        camera_distance_mm: Some(300.0),
+        depth_noise_mm: 0.15,
+        still_things: MOCK_STILL_THINGS,
+        part: MockPart { shape: MockShape::Vase, scale: 0.7, ..Default::default() },
+        ..Default::default()
+    };
+    let device = MockDevice::new(DeviceTransport::Virtual { name: "simulated_scanner_0".into() })
+        .with_motion(motion)
+        .with_mode_support(scancraft_driver_revopoint::modes::pop4_modes());
+    simulator_device(&mut app, device);
+    app.settings.min_mm = 200.0;
+    app.settings.max_mm = 600.0;
+    app.scan_config.light = scancraft_driver::LightSource::HybridHd;
+    app.scan_config.turntable_mode = TurntableMode::TurntableContinuous;
+    app.scan_config.tracking = TrackingMode::Feature;
+    app.scan_config.color_texture = true;
+    let pace = MockPace::start(&mut app);
+    app.start_scan();
+    pump(&mut app, Duration::from_secs(60), "the capture to start", &|a| a.capture == Capture::Running && a.active_pass.is_some());
+    let id = app.active_pass.unwrap();
+    pump(&mut app, Duration::from_secs(180), "the notice", &|a| {
+        let done = logged(a, id);
+        if let Some(pace) = &pace {
+            pace.go_on(done, 120);
+        }
+        a.still_background_hold().is_some_and(|o| o.follows_still)
+    });
+    app.stop_scan();
+    pump(&mut app, Duration::from_secs(60), "the capture to stop", &|a| a.capture == Capture::Idle);
+    drop(pace);
+    settle_capture(&mut app, id);
+    let settings = app.passes.iter().find(|p| p.id == id).unwrap().meta.capture.as_ref().unwrap().lock().unwrap().record.captures[0].settings.clone();
+    assert_eq!(settings["still_background"], true, "{settings}");
+    let r = run(&app, id, as_recorded(&app, id));
+    assert!(r.still_background_frames > 0, "the new run notices it too");
+    let words = crate::app::track_again_ops::note(&r, false).words();
+    assert!(words.contains("not turning with the part"), "{words}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

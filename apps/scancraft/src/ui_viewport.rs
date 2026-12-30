@@ -647,7 +647,9 @@ pub(crate) fn viewport_notice(app: &ScanCraftApp, t: &Tokens) -> Option<Notice> 
         // The still-background notice: the part is outside the depth range and the pass followed
         // the still background. Say what to do, with the distance when it is known.
         (None, Capture::Running | Capture::Paused) if app.still_background_hold().is_some() => {
-            let text = match app.still_background_hold().unwrap() {
+            let hold = app.still_background_hold().unwrap();
+            let text = match hold.distance_mm {
+                _ if hold.follows_still => "The scan does not turn with the part · take away what stands still beside or behind the turntable, and check the distance".to_string(),
                 Some(d) if d < app.settings.min_mm => format!("Only the background is in range · move the scanner back (the part is {} mm away)", d.round() as i32),
                 Some(d) => format!("Only the background is in range · move the scanner nearer (the part is {} mm away)", d.round() as i32),
                 None => "Only the background is in range · move the scanner nearer or farther".to_string(),

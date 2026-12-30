@@ -819,6 +819,7 @@ pub async fn scan_worker_in(
     // The hold released with nothing kept: the pass's colour keyframes are void (the world
     // frame started over), carried like the fields above.
     let mut carried_rgb_voided = false;
+    let mut carried_rgb_dropped: Vec<(u64, u64)> = Vec::new();
     let mut last_cut_replaces: Option<bool> = None;
     let mut detector = SceneDetector::new(
         if !scan_config.turntable_mode.is_turntable() { TrackBasis::Scene } else { TrackBasis::Object },
@@ -1251,8 +1252,13 @@ pub async fn scan_worker_in(
                 // colour keyframe taken so far is void. Drop the carried ones and tell the app
                 // to clear the pass's list before the new ones arrive.
                 carried_rgb_keyframes.clear();
+                carried_rgb_dropped.clear();
+                carried_points.clear();
                 carried_rgb_voided = true;
             }
+            let dropped = pipeline.take_still_background_pictures();
+            carried_rgb_keyframes.retain(|k| !dropped.contains(&(k.timestamp_ms, k.depth_frame_index)));
+            carried_rgb_dropped.extend(dropped);
             near_hold.0 = too_near && pipeline.turntable_state() == Some(scancraft_pipeline::TurntableState::NoSupport);
             if near_hold.0 && status.is_none() {
                 // No tracking surface even for a pose-only step. Invalidate
@@ -1420,6 +1426,7 @@ pub async fn scan_worker_in(
             capture_files_dirty: std::mem::take(&mut carried_capture_dirty),
             still_background_discarded: std::mem::take(&mut carried_still_background_discarded),
             rgb_keyframes_voided: std::mem::take(&mut carried_rgb_voided),
+            rgb_keyframes_dropped: std::mem::take(&mut carried_rgb_dropped),
         };
         match ui.try_send(update) {
             Ok(()) => {}
@@ -1430,6 +1437,7 @@ pub async fn scan_worker_in(
                 carried_capture_dirty = carried_capture_dirty || update.capture_files_dirty;
                 carried_still_background_discarded = update.still_background_discarded;
                 carried_rgb_voided = carried_rgb_voided || update.rgb_keyframes_voided;
+                carried_rgb_dropped = update.rgb_keyframes_dropped;
                 carried_points = update.new_points;
                 carried_limit = update.still_limit;
                 carried_keyframes = update.keyframes;
@@ -1844,6 +1852,7 @@ pub async fn preview_worker(mut frames: mpsc::Receiver<PreviewFrame>, ui: mpsc::
             capture_files_dirty: false,
             still_background_discarded: Vec::new(),
             rgb_keyframes_voided: false,
+            rgb_keyframes_dropped: Vec::new(),
         };
         match ui.try_send(update) {
             Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => {}

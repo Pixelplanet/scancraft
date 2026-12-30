@@ -837,6 +837,9 @@ pub struct ScanUpdate {
     /// over, so every colour keyframe taken so far belongs to the ended frame. The app clears
     /// the pass's `rgb_keyframes` before pushing this update's new ones.
     pub rgb_keyframes_voided: bool,
+    /// Pictures of the pass that go with keyframes the notice took out ((time, depth frame index)):
+    /// the poses they were taken at were wrong.
+    pub rgb_keyframes_dropped: Vec<(u64, u64)>,
 }
 
 /// Frame rates measured by the scan worker over the last two seconds.
