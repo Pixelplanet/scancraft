@@ -269,7 +269,7 @@ absolute match count up while the turning part decorrelated unseen. The gap now 
 `a_collapsed_match_rate_keeps_the_gap_short`: far vase at 4 deg from the first frame noticed (was
 0 of 10 passes); far box still-then-4 deg noticed in all 6 runs (frames 62-64); far vase
 still-then-1/2 deg noticed in all runs; the near scenes after a still stretch are noticed or stop
-tracking wrong on their own (wrong <= 14 frames). **Not fixed:** the far vase at 4 deg after a
+tracking wrong on their own (the test's bound is wrong <= 20 frames, 14 observed). **Not fixed:** the far vase at 4 deg after a
 still stretch on some noise seeds — the suspicious run is misread as a passer-by (`is_walker`: the
 centroid of the sparse, changing match set shifts 22.0 px along the flow against a 17.9 px limit at
 the would-be alarm) and the tracker keeps following the background there. Fix direction (per-pair
