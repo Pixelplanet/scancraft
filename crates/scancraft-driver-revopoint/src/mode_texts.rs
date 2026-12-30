@@ -119,7 +119,7 @@ pub fn describe(m: &ModeSupport) -> ModeInfo {
                 detail: "High".into(),
                 detail_level: 3,
                 distance_mm: Some(crate::streams::hybrid::WINDOW_MM),
-                status: "Works over Wi-Fi (about 11-12 fps) and USB (about 10 fps) on static scenes. One handheld test over USB (2026-12-15) was not good; not retested. Face not verified.".into(),
+                status: "Works over Wi-Fi (about 11-12 fps) and USB (about 10 fps) also handheld and on a turntable (tried over USB, 2026-12-26 and 2026-12-30). Face not verified.".into(),
                 source: format!("{MODES_DOC} §2, §3"),
                 badge: badge_untested(),
                 ..Default::default()
@@ -177,7 +177,7 @@ pub fn describe(m: &ModeSupport) -> ModeInfo {
                 use_for: "Objects with shape: figurines, tools, car parts, rocks. No preparation.".into(),
                 needs: "Visible shape detail; move the scanner slowly.".into(),
                 avoid_when: "Flat plates, plain cylinders and revolving bodies (the frames look alike and tracking slides); large smooth surfaces.".into(),
-                status: "Full-field HD, VCSEL Rapid and Hybrid HD run on static scenes. Cross Lines with Feature (on the dot pattern, no stickers) is tested on the simulator only. Handheld: Full-field HD only on scanner version 5.3.94 (Wi-Fi); Hybrid HD once over USB (2026-12-15), not good, not retested. VCSEL Rapid handheld untested.".into(),
+                status: "Full-field HD, VCSEL Rapid and Hybrid HD run on static scenes. Cross Lines with Feature (on the dot pattern, no stickers) is tested on the simulator only. Handheld: Full-field HD only on scanner version 5.3.94 (Wi-Fi); Hybrid HD over USB (2026-12-26). VCSEL Rapid handheld untested.".into(),
                 source: format!("{MODES_DOC} §3; docs/reports/2026-12-27-cross-lines-feature.md"),
                 badge: Some(ModeBadge::new("Start here", BadgeKind::Good)),
                 ..Default::default()
@@ -212,7 +212,7 @@ pub fn describe(m: &ModeSupport) -> ModeInfo {
                 use_for: "Objects with clear patterns or colours (printed, painted, textured), where shape alone is not enough.".into(),
                 needs: "The colour camera; a patterned surface and steady light.".into(),
                 avoid_when: "Plain or one-colour objects; dark rooms.".into(),
-                status: "Works on static scenes. Cross Lines with Color on a rotating turntable tracked the static desk, not the object. Hybrid HD with Color was tried handheld over USB (2026-12-15): tracking broke down, not retested. Other combinations with a moving scanner are untested.".into(),
+                status: "Works on static scenes. Cross Lines with Color on a rotating turntable tracked the static desk, not the object. Hybrid HD with Color works handheld (2026-12-26) and on a turntable (2026-12-30), tried over USB. Other combinations with a moving scanner are untested.".into(),
                 source: format!("{MODES_DOC} §3, §4"),
                 badge: badge_untested(),
                 ..Default::default()
