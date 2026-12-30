@@ -10,15 +10,18 @@
 //! nothing is thrown away and tracking knows nothing of it. It reads the stored frames in their order,
 //! so a rebuilt pass gives the same answer as the live one.
 //!
-//! - The **axis** comes from the poses (least squares against the first frame).
+//! - The **axis** comes from the poses (least squares against the first frame). A scanner moved by more than
+//!   8 mm across or along the axis, or tilted by more than 3 degrees, starts a new stand.
 //! - The frames of the last 40 degrees are sorted into **cells** round it, 5 mm x 5 mm x 5 degrees, in front of
-//!   the scanner. A cell that holds a point in four fifths of that turn, where a turning thing would have moved
-//!   30 mm, is **steady**: something stands there, or a round part turns in itself. It must be so in two
-//!   stretches of 40 degrees, since poses that slip may tell of a turn that was none.
+//!   the scanner. Once a full 40-degree window fills at least 7 of its 8 five-degree bins, a cell that holds a
+//!   point in four fifths of them (where a turning thing would have moved 30 mm) and whose mean normal turns by
+//!   at most 8 degrees between the first and second half of the window is **steady**: something stands there, or
+//!   a round part turns in itself. It must be so in two stretches that do not overlap in the part's own angle
+//!   (modulo 360 degrees) and whose mean normals agree within 20 degrees.
 //! - A **round** surface has no normal that points along its turn; a wall, a box or a post has them nearly
-//!   everywhere. So steady cells whose normals do point along the turn stand still, and so do those whose
-//!   normals do not turn with their angle (a wall square to the axis). They must not go round the axis in one
-//!   piece either: the ribs of a round part have such normals too.
+//!   everywhere. So steady cells whose normals point along the turn by at least `max(0.2, 1.25 * 5 / (r * 0.44))`
+//!   stand still, and so do those whose normals do not turn with their angle (a wall square to the axis). They
+//!   must not go round the axis in one piece either: the ribs of a round part have such normals too.
 //! - What is seen turning in front of the axis belongs to the part and pushes the limit out, and nothing still
 //!   can stand nearer to the axis than that.
 //!
@@ -229,6 +232,7 @@ struct Stand {
     /// The angles the poses went through.
     turned: (f32, f32),
     asked_at: f32,
+    had_full: bool,
     frames: Vec<Frame>,
     /// Poses some way apart: where the axis is on the part in each.
     poses: Vec<Transform>,
@@ -303,6 +307,7 @@ impl Stand {
             turn_deg: 0.0,
             turned: (0.0, 0.0),
             asked_at: 0.0,
+            had_full: false,
             frames: Vec::new(),
             poses: Vec::new(),
             steady: BTreeMap::new(),
@@ -355,7 +360,9 @@ impl Stand {
             turns.clone().fold(f32::MIN, f32::max) - turns.fold(f32::MAX, f32::min)
         };
         let turned = span(&self.frames);
-        let next = if self.turned.1 - self.turned.0 < WINDOW_DEG { CELL_DEG } else { NEXT_WINDOW_DEG };
+        // (Run the first full 40-degree window as soon as we reach it instead of waiting another 20 degrees.)
+        let full_turn = self.turned.1 - self.turned.0 >= WINDOW_DEG;
+        let next = if !full_turn { CELL_DEG } else if !self.had_full { 0.0 } else { NEXT_WINDOW_DEG };
         if turned < LEAST_TURN_DEG || (self.turn_deg - self.asked_at).abs() < next {
             return false;
         }
@@ -450,6 +457,7 @@ impl Stand {
         if !full_window {
             return;
         }
+        self.had_full = true;
         // A still thing keeps its normal across the window; a turning flat face turns it by ~20 degrees.
         let cos_still = MAX_NORMAL_TURN_DEG.to_radians().cos();
         sums.retain(|&c, sum| {
