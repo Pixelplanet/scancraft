@@ -956,7 +956,7 @@ the fixes for ScanCraft's own scan noise
     the flat-face pits themselves are reproduced on `own_ff_flat_fine` (17 pits, deepest 2.53 mm).
     The guard of `agent/mesh-pits` changes nothing there (35 -> 34): 26 of the 34 are no pits but skin that curls under at long
     open rims, part of the fringe. Cut off on `agent/mesh-rims`: 34 -> 3.
-  - Fill Holes closes the outer border of a small loose piece by default ("Keep the largest opening" leaves out only
+  - (Done 2026-12-31: the largest opening of every separate piece stays open.) Fill Holes closes the outer border of a small loose piece by default ("Keep the largest opening" leaves out only
     the longest loop of the whole mesh, `HolePreview::size_choice`, `HoleFiller::fill`). Reconstruct leaves more such pieces
     since `agent/mesh-rims` (58 -> 95 on twelve scans). Leave out the longest loop of every piece.
   - `own_laser_dome_strays`: Make Solid lies 0.03 mm too far in where strays face the way the surface does
@@ -2129,7 +2129,8 @@ The turntable's axis stood 248 mm from the scanner, so the part (radius 86 mm) c
 2,647 frames were lost. The same part with the axis at 318 mm (2026-12-20, cup 49 % of the points) lost none of 1,675. With everything
 beyond 315 mm cut off in a replay (cup and cube gone) the first 30 s keep 44 of 583 frames, so a crop of the background does not save a
 part that stands too near. Open: (1) say it while scanning: once the axis is known, axis distance minus part radius against the near limit ("Move the scanner
-about 7 cm back"); today only frames that are mostly too near are held (184 here). (2) the still-background notice leaves Hybrid HD out.
+about 7 cm back"); today only frames that are mostly too near are held (184 here) — **built 2026-12-31**, see
+`docs/reports/2026-12-31-distance-hint.md`, not tried live. (2) the still-background notice leaves Hybrid HD out.
 
 **Third real case (same day, scanner moved back: axis at 322 mm, tilt 20 degrees, cup taken away).** Only a cube of about 4 cm was left
 standing beside the turntable, at 375-400 mm: 18 % of the points. It was enough: 556 of 2,528 frames tracked, the angle ran at 1.9 instead

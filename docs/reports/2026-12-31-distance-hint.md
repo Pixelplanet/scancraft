@@ -1,0 +1,36 @@
+# A turntable scan says when the scanner is too near or too far (2026-12-31)
+
+Open-issues 4.29, second real case: the turntable's axis stood 248 mm from the scanner, the part reaches 86 mm out, and Hybrid HD measures
+from 200 mm on. In every turn the part's near side left the range, after 28 s tracking followed a cup behind it, and the app said nothing.
+
+## What it does
+- `crates/scancraft-slam/src/still.rs`, `PartWindow`: once the axis is known and two windows of the turn were looked at, every height's
+  reach (cells in which something turned past at 12 or more angles of 5 degrees) gives the least and the greatest depth the part comes to
+  in front of the scanner. Depth, not distance: the scanner looks down on the turntable, so high things come nearer than low ones. The
+  near side counts although it was never measured there, because it was seen when it stood beside the axis.
+- More than 8 mm (plus the axis's own doubt) outside the pass's depth range: "Move the scanner about 4 cm back: part of the object is too
+  near to measure", the same for too far, or "The object is too large for the depth window". It shows in the view and the status bar while
+  it is so, and is the reason named when tracking is lost. It goes when the scanner has moved. The capture record gets it once, and again
+  when the move grows. A replay prints it ("Depth window at device time ...").
+- The centimetres are the least move that brings everything into range, not the best place. For Hybrid HD the middle of the turntable is
+  best about 32 cm away.
+- It changes neither tracking nor fusion, and handheld passes never say it.
+
+## Real recordings (private, whole passes, headless replay)
+| Pass | Depth of the part | Says |
+|---|---|---|
+| axis at 248 mm (the bad one) | 180-329 mm | "3 cm back" 15 s into the pass, 4 cm 1.5 s later |
+| axis at 322 mm, cube beside it | 246-401 mm | nothing |
+| ten good passes | 234-261 to 385-400 mm | nothing |
+
+Poses are the same with and without it in all twelve.
+
+## Tests
+Scanner crate (simulated part and scanner): too near, too far, fits (three places), off the axis, too large, and the scanner moved back
+during the pass (said after 22 degrees, gone after the move). App (simulator): the same through a whole capture, the texts, handheld silent.
+
+## Not done
+No live scan with it yet. A part that fills no 12 angles at its widest height (a thin arm) counts with what is next to it.
+
+(Started by GLM-5.3 in a cloud sandbox, which took the distance to the axis instead of the depth and never took the message back; both
+corrected here.)

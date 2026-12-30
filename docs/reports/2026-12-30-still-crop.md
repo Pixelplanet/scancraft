@@ -102,7 +102,7 @@ on the fusion thread, not in tracking.
 
 ## 5. Left open and not tested
 
-- No live scan with the rule yet; real recordings in section 6 were measured before section 8's fixes and should be re-run against the updated rule.
+- No live scan with the rule yet; the real recordings with section 8's fixes are in section 9.
 - Less than 240 degrees of tracked turn: nothing goes.
 - What is seen only in part of the turn, since the part hides it, and thin things in a pass with few stored frames (one every 4 degrees) often stay.
 - What stands within about 30 mm of the reach of the part, or where something came and went in front of the axis, stays near that height.
@@ -202,3 +202,11 @@ A second review of commit `d05cc36e` with new made-up shapes, motions, live-view
   - `20000..20500` (500 passes): **0 of 500** lose part points; surroundings gone **33 %** up to 260°, **92 %** up to 350°, **87 %** above (before `d05cc36e`: 33 % / 92 % / 88 %).
   - `40000..40500` (500 passes): **0 of 500** lose part points; surroundings gone **28 %** up to 260°, **90 %** up to 350°, **81 %** above.
 - **Extended random passes (`made_up_extended`, `50000..51000`, 1,000 passes — adding 5–25 mm off-axis black-outside mugs/cylinders/dishes/square/hex cups, D and double-D cups, 25 % raised/lowered scanner, 25 % back-and-forth):** **0 of 1,000** lose part points; surroundings gone **21 %** up to 260°, **73 %** up to 350°, **79 %** above (lower average because a quarter of passes split the turn into two stands by raising/lowering the scanner).
+
+## 9. Real recordings with the fixes of section 8 (2026-12-31)
+
+The twelve private recordings again (whole passes, headless replay): poses identical in all twelve, no point within 105 mm of the axis gone
+in any. Points left before and after section 8: C2 51,745 / 52,365, C3 60,742 / 60,930, C60 94,854 / 94,829, F2 72,589 / 128,114,
+F75 102,584 / 120,787, F3 787,745 / 795,758, XC 88,998 / 89,006, XCs 78,616 / 78,640, XF 94,070 / 94,089, XFs 86,404 / 86,235, turn2
+103,889 / 117,418, turn1 650,203 both (it never turned far enough). So the stricter proofs leave a little more of the surroundings in three
+passes (F2: 95 instead of 99 % of what is beyond 130 mm goes) and cost nothing else.

@@ -1826,3 +1826,12 @@ driver 71 + revopoint 213, app 1013 passed, Windows cross-check exit 0. No Windo
   turn, or that is flat, in two separate stretches of 40 degrees). It acts from 240 degrees of tracked turn on. 1,000 random made-up passes
   and the real recordings lose no point of the part; most of the surroundings go in all but the badly tracked ones. The live view gets
   points back when the limit widens; Isolate Object's labels know the switch. No live scan with it yet.
+- 2026-12-31 (cloud and pool agents, joined and checked on the laptop, branch `agent/next-0102`) — **A turntable scan says when the
+  scanner is too near or too far** (`docs/reports/2026-12-31-distance-hint.md`): from the axis and the part's reach at every height the
+  tracker works out how near and how far the part comes in front of the scanner (depth is Y in the scanner's frame), and the view, the
+  status bar and the capture record say "Move the scanner about N cm back / nearer"; it goes when the scanner has moved. On the real
+  recordings it speaks 15 s into the one that stood too near and never in the other eleven. **Still-things rule:** the nine findings of
+  its second review fixed (`docs/reports/2026-12-30-still-crop.md`, sections 8 and 9). **Joined review:** five faults fixed (live view
+  not uploaded again after points went, log rows of a tracked-again pass in `--check-stored`, pictures of a Color pass tracked again as
+  Feature, Continue Pass status, late colours in Select Points). Also: Fill Holes keeps the largest opening of every separate piece,
+  Check Pass labels fit, deleting a pass or the mesh is an unsaved change, a click the AI could not use is forgotten. Nothing live yet.
