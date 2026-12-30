@@ -216,6 +216,7 @@ fn recorded_hand_turned_live() {
         hybrid_movement: true,
         wide_dots: false,
         dot_place: false,
+        leave_out_still: false,
         colour_ahead: None,
     };
     let tracker = new_tracker(&worker);

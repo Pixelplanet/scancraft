@@ -512,6 +512,7 @@ fn unstored_pictures_move_with_their_temporal_neighbours() {
         view: None,
         registration: Vec::new(),
         coarse_voxels: None,
+        leave_out_still: false,
     };
     // What the picture matching needs of a frame as it was before the check (round 2, finding 4:
     // the frames are moved into the new ones, so the old side is this lightweight place).

@@ -439,6 +439,13 @@ pub(crate) fn session_wide_dots(segment: Option<&scancraft_io::capture::CaptureS
     segment.and_then(|s| s.settings.get("wide_dots")).and_then(serde_json::Value::as_bool).unwrap_or(false)
 }
 
+/// Whether a session left out what stood still around the part
+/// ([`scancraft_pipeline::PipelineOptions::leave_out_still`]); a session from before the rule has no entry
+/// and did not.
+pub(crate) fn session_leave_out_still(segment: Option<&scancraft_io::capture::CaptureSegment>) -> bool {
+    segment.and_then(|s| s.settings.get("leave_out_still")).and_then(serde_json::Value::as_bool).unwrap_or(false)
+}
+
 /// Whether a session kept what its place is found on and, if it continued the pass, found it there
 /// ([`scancraft_pipeline::PipelineOptions::dot_place`]); a session from before the rule has no entry and
 /// did not.
@@ -1100,6 +1107,7 @@ pub(crate) fn replay_log(
             hybrid_movement: session_hybrid_movement(s),
             wide_dots: session_wide_dots(s),
             dot_place: session_dot_place(s),
+            leave_out_still: session_leave_out_still(s),
             turntable_pass_region: previous_turntable_region.filter(|_| s.is_some_and(|s| s.continued)),
             ..Default::default()
         };
@@ -2365,6 +2373,8 @@ mod tests {
         assert!(!session_wide_dots(None));
         assert!(session_dot_place(Some(&session(serde_json::json!({ "wide_dots": true, "dot_place": true })))));
         assert!(!session_dot_place(Some(&session(serde_json::json!({ "wide_dots": true })))));
+        assert!(session_leave_out_still(Some(&session(serde_json::json!({ "leave_out_still": true })))));
+        assert!(!session_leave_out_still(Some(&session(serde_json::json!({ "min_mm": 200.0 })))));
     }
 
     #[test]

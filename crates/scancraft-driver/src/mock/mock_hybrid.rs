@@ -70,6 +70,7 @@ fn albedo_factor() -> &'static [f32; 256] {
 /// The material albedo of a hit, as `shade_ir` uses it (0-255).
 fn albedo_of(h: &RayHit, scene: &SceneState) -> f32 {
     match h.material {
+        SceneMaterial::Turntable if scene.dark_platter => DARK_ALBEDO,
         SceneMaterial::Turntable if scene.paper != 0 && h.pos.z > -0.5 => 200.0 * paper_at(scene.paper, h.pos),
         SceneMaterial::Turntable => 145.0,
         SceneMaterial::Vase => 195.0,
@@ -300,7 +301,7 @@ fn render_camera(rig: &CameraRig, scene: &SceneState, proj: &Projector, frame_in
             let idx = (y * w + x) as usize;
             let dir = rig.ray_dir_f(x as f32, y as f32, cx_offset);
             let hit = trace_scene_at(origin, dir, scene);
-            if let (Some(data), Some(hit)) = (&mut depth_data, hit) {
+            if let (Some(data), Some(hit)) = (&mut depth_data, hit.filter(|h| !scene.no_depth(h))) {
                 let t = hit.t + depth_noise(scene, x, y, frame_index);
                 data[idx] = (t / 0.1).round().clamp(1000.0, 60000.0) as u16;
             }

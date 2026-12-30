@@ -49,6 +49,7 @@ fn from_record(r: KeyframeRecord) -> KeyframeData {
         view: None,
         registration: Vec::new(),
         coarse_voxels: None,
+        leave_out_still: false,
     }
 }
 

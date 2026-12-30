@@ -295,6 +295,19 @@ impl CloudLayer {
         }
     }
 
+    /// Keeps only these points (while a capture runs).
+    pub fn retain(&mut self, keep: impl Fn(&Point3D) -> bool + Send + Sync) {
+        use rayon::prelude::*;
+        let kept: Vec<bool> = self.cloud.points.par_iter().map(keep).collect();
+        if kept.iter().all(|k| *k) {
+            return;
+        }
+        self.pending_colour = None;
+        let (mut points, mut gpu) = (kept.iter(), kept.iter());
+        Arc::make_mut(&mut self.cloud).points.retain(|_| *points.next().unwrap());
+        Arc::make_mut(&mut self.gpu).retain(|_| *gpu.next().unwrap());
+    }
+
     /// Memory held by the points and their GPU copy (for the history's memory limit).
     pub fn bytes(&self) -> usize {
         self.cloud.len() * std::mem::size_of::<Point3D>() + self.gpu.len() * std::mem::size_of::<GpuPoint>()
@@ -790,6 +803,9 @@ pub struct ScanUpdate {
     pub turntable_state: Option<scancraft_pipeline::TurntableState>,
     pub tracking: Option<TrackingStatus>,
     pub new_points: Vec<Point3D>,
+    /// Turntable: what stands still around the part is known (better) now, in the pass's own frame. The
+    /// points shown so far that it does not keep go out.
+    pub still_limit: Option<scancraft_slam::StillLimit>,
     /// Keyframes stored since the last update the interface received.
     pub keyframes: Vec<KeyframeInfo>,
     /// Calibrated RGB keyframes added since the last update.
@@ -1450,4 +1466,5 @@ mod tests {
     }
 }
 
+pub(crate) const TURNTABLE_STILL_LEFT_OUT: &str = "Turntable · What stands still around the part is left out";
 pub(crate) const TURNTABLE_NO_SUPPORT: &str = "Turntable · No support plane found";

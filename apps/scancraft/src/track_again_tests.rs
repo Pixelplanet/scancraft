@@ -361,7 +361,7 @@ fn track_again_counts_the_frames_of_a_scanner_recording_that_cannot_be_read() {
 // ---------------------------------------------------------------------- on simulator passes
 
 /// Track Again's own view of a pass: its recording, wherever it is now.
-fn input(app: &ScanCraftApp, id: u32, options: Options) -> RunInput {
+pub(super) fn input(app: &ScanCraftApp, id: u32, options: Options) -> RunInput {
     recorded(app, id);
     assert_eq!(app.track_again_refusal(id), None);
     let p = app.passes.iter().find(|p| p.id == id).unwrap();
@@ -2627,6 +2627,7 @@ fn track_again_changes_nothing_until_decided_and_replace_can_be_undone_saved_and
         accuracy: scancraft_driver::AccuracyPreset::FastPreview,
         object: None,
         shape_alone: false,
+        leave_out_still: true,
     };
     app.run_track_again();
     wait_for_jobs(&mut app, JOB);

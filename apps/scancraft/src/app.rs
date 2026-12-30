@@ -237,6 +237,9 @@ pub struct Settings {
     pub live_ai_segment: bool,
     /// Erode live AI masks at the edge: 2 px when fresh, more with age when lagging behind the camera.
     pub live_ai_erode: bool,
+    /// Turntable: leave out what stands still around the part when the table is not found
+    /// (`scancraft_pipeline::PipelineOptions::leave_out_still`).
+    pub leave_out_still: bool,
 }
 
 impl Default for Settings {
@@ -285,6 +288,7 @@ impl Default for Settings {
             add_project_path: String::new(),
             live_ai_segment: false,
             live_ai_erode: true,
+            leave_out_still: true,
         }
     }
 }
@@ -832,6 +836,8 @@ pub struct ScanCraftApp {
     near_hold: bool,
     pub(crate) distance_histogram: Option<crate::distance_histogram::DistanceHistogram>,
     pub(crate) turntable_state: Option<scancraft_pipeline::TurntableState>,
+    /// The running capture leaves out what stands still around the part ([`ScanUpdate::still_limit`]).
+    pub(crate) still_left_out: bool,
     pub tracking: Option<TrackingStatus>,
     pub fps: FpsMeter,
     pub budget_reached: bool,
@@ -1355,6 +1361,7 @@ impl ScanCraftApp {
             near_hold: false,
             distance_histogram: None,
             turntable_state: None,
+            still_left_out: false,
             tracking: None,
             fps: FpsMeter::default(),
             budget_reached: false,
@@ -3206,6 +3213,7 @@ impl ScanCraftApp {
             hybrid_movement: true,
             wide_dots: false,
             dot_place: false,
+            leave_out_still: false,
             colour_ahead: None,
         }
     }
@@ -3330,6 +3338,7 @@ impl ScanCraftApp {
                     self.capture = Capture::Running;
                     self.distance_histogram = None;
                     self.turntable_state = None;
+                    self.still_left_out = false;
                     // The mode that really started (a continued pass's own, not the card's).
                     self.capture_mode = Some((scan_config.light, scan_config.tracking));
                     self.step_choice = None;
@@ -3491,6 +3500,7 @@ impl ScanCraftApp {
                     config.hybrid_dots = scancraft_pipeline::hybrid_dots_default(self.passes.iter().any(|p| p.id == id && p.meta.one_layer_fusion));
                     config.wide_dots = scancraft_pipeline::wide_dots_default(&scan_config);
                     config.dot_place = scancraft_pipeline::dot_place_default(&scan_config);
+                    config.leave_out_still = self.settings.leave_out_still && scancraft_pipeline::leave_out_still_default(&scan_config);
                     let session = if self.marker_maps.capturing() { None } else { self.begin_capture_record(id, &scan_config, &config, &start, verb == "Continuing") };
                     self.active_segment = session.as_ref().map(|(_, seg)| *seg);
                     // The recording describes itself from the start (calibration, stream layout,
@@ -3885,7 +3895,7 @@ impl ScanCraftApp {
             return false;
         }
         let fresh = !updates.is_empty();
-        for u in updates {
+        for mut u in updates {
             self.fps.tick();
             self.distance_mm = u.distance_mm;
             self.near_hold = u.near_hold;
@@ -3980,6 +3990,14 @@ impl ScanCraftApp {
                         self.capture_files_written = Some(Instant::now());
                     }
                 }
+            }
+            // What stands still around the part is known now: it goes out of what was shown so far.
+            let capturing = matches!(self.capture, Capture::Running | Capture::Paused);
+            if let Some((limit, pass)) = u.still_limit.filter(|_| capturing).zip(self.active_pass.and_then(|id| self.passes.iter_mut().find(|p| p.id == id))) {
+                let to_pass = pass.meta.transform.to_mat4().inverse();
+                pass.layer.append(project::place(std::mem::take(&mut u.new_points), &pass.meta.transform));
+                pass.layer.retain(|p| limit.keeps(to_pass.transform_point3(p.position.into())));
+                self.still_left_out = true;
             }
             // Whatever the tracker fused belongs in the pass, even if it arrives just after a
             // pause; the worker stops registering while paused.
@@ -6676,6 +6694,10 @@ impl ScanCraftApp {
             settings["wide_dots"] = worker.wide_dots.into();
             settings["dot_place"] = worker.dot_place.into();
         }
+        // Turntable: whether what stands still around the part is left out.
+        if scancraft_pipeline::leave_out_still_default(scan_config) {
+            settings["leave_out_still"] = worker.leave_out_still.into();
+        }
         let tracker = format!("{:?}", project::tracker_config(scan_config, pass.meta.device.as_ref(), pass.meta.dense_marker_fusion, pass.meta.one_layer_fusion));
         let capture = pass.meta.capture.get_or_insert_with(crate::capture::CaptureLog::shared).clone();
         let mut log = capture.lock().ok()?;
@@ -7103,6 +7125,10 @@ fn download_result_message(status: &crate::ai_pack::AiPackStatus) -> (bool, Stri
 #[cfg(test)]
 #[path = "track_again_tests.rs"]
 mod track_again_tests;
+
+#[cfg(test)]
+#[path = "still_crop_tests.rs"]
+mod still_crop_tests;
 
 #[cfg(test)]
 #[path = "check_pass_tests.rs"]
@@ -8384,6 +8410,13 @@ pub(crate) mod tests {
         assert!(text.starts_with("Slow down"), "{text}");
         // A healthy recording leaves the viewport clean: the dock and the status bar say it.
         assert_eq!(alert(Some(TrackingState::Tracking), false), None);
+        // Without a table the scan is fine once what stands still is left out: a quiet line says it.
+        let (mut app, _) = capturing_app();
+        app.tracking = Some(tracking_status(TrackingState::Tracking));
+        app.turntable_state = Some(scancraft_pipeline::TurntableState::NoSupport);
+        app.still_left_out = true;
+        let notice = crate::ui_viewport::viewport_notice(&app, &scancraft_ui::Tokens::get());
+        assert!(matches!(notice, Some(crate::ui_viewport::Notice::Pill(_, text)) if text == crate::model::TURNTABLE_STILL_LEFT_OUT));
         assert_eq!(alert(None, false), None);
     }
 

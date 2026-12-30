@@ -307,6 +307,8 @@ pub struct Options {
     /// Feature on a pass whose lit pictures would help to follow the turntable
     /// ([`scancraft_pipeline::feature_with_pictures`]): follow the shape alone.
     pub shape_alone: bool,
+    /// The user's setting for `scancraft_pipeline::PipelineOptions::leave_out_still`.
+    pub leave_out_still: bool,
 }
 
 impl Options {
@@ -318,6 +320,7 @@ impl Options {
             accuracy: config.accuracy,
             object: None,
             shape_alone: false,
+            leave_out_still: true,
         }
     }
 
@@ -1042,6 +1045,7 @@ pub fn run(input: RunInput, progress: &Progress) -> Result<TrackResult, String> 
         o.hybrid_movement = true;
         o.wide_dots = scancraft_pipeline::wide_dots_default(&options.config(&meta.scan_config));
         o.dot_place = scancraft_pipeline::dot_place_default(&options.config(&meta.scan_config));
+        o.leave_out_still = options.leave_out_still && scancraft_pipeline::leave_out_still_default(&options.config(&meta.scan_config));
     };
     let shape_alone = options.shape_alone && options.tracking == TrackingMode::Feature;
     let colour_geometry = scancraft_pipeline::ColourGeometryOptions::for_capture_version(if shape_alone {

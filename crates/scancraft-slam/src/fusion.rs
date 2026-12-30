@@ -6,6 +6,7 @@
 //! fine surface is merged here, on its own thread, and shows up a moment later.
 
 use crate::carve::{FreeSpaceView, SeenPixels};
+use crate::still::StillLimit;
 use crate::surface::{SurfaceModel, View};
 use crate::voxel_map::FrameSampler;
 use crate::PackedPoint;
@@ -27,6 +28,8 @@ pub(crate) struct FuseJob {
     /// The fill, if it is still being worked out ([`Keyframe`](crate::Keyframe) keeps it as well).
     pub later: Option<Arc<OnceLock<Vec<PackedPoint>>>>,
     pub view: Option<FreeSpaceView>,
+    /// Of a part on a turntable, without what stands still around it ([`crate::still`]).
+    pub leave_out_still: bool,
     pub carve_margin_mm: f32,
     pub carve_margin_per_mm: f32,
 }
@@ -36,6 +39,7 @@ pub(crate) struct FuseJob {
 pub(crate) fn fuse_into(model: &mut SurfaceModel, job: &FuseJob) -> usize {
     let mut bounds = (job.pose.translation, job.pose.translation);
     let fill = believable_fill(model, job);
+    model.next_frame(job.leave_out_still, &job.pose, [&job.points, &fill], job.view.as_ref());
     let new_points = insert_points(model, &job.pose, &job.points, false, &mut bounds) + insert_points(model, &job.pose, &fill, true, &mut bounds);
     finish(model, job, bounds);
     new_points
@@ -179,6 +183,10 @@ pub(crate) struct Fusion {
     pending: Arc<(Mutex<usize>, Condvar)>,
     /// Output surfels after the last merged job (readable without the lock).
     visible: Arc<AtomicUsize>,
+    /// The same for what stands still beside the part.
+    left_out: Arc<AtomicUsize>,
+    /// The part's limit, when there is a new one ([`SurfaceModel::take_new_limit`]).
+    limit: Arc<Mutex<Option<StillLimit>>>,
     /// Surface that became visible in merged jobs and was not handed out yet. Filled by the
     /// thread after each job, so taking it never waits for a merge (the model lock is busy
     /// right after each submit, which is exactly when the tracking thread asks).
@@ -196,12 +204,15 @@ impl Fusion {
         let model = Arc::new(Mutex::new(model));
         let pending = Arc::new((Mutex::new(0usize), Condvar::new()));
         let visible = Arc::new(AtomicUsize::new(0));
+        let left_out = Arc::new(AtomicUsize::new(0));
+        let limit = Arc::new(Mutex::new(None));
         let outbox = Arc::new(Mutex::new(Vec::new()));
         let frame_counts = Arc::new(Mutex::new(Vec::new()));
         let revision = Arc::new(AtomicU64::new(model.lock().unwrap().revision()));
         let (tx, rx) = channel::<FuseJob>();
         let thread = {
             let (model, pending, visible) = (model.clone(), pending.clone(), visible.clone());
+            let (left_out, limit) = (left_out.clone(), limit.clone());
             let (outbox, revision) = (outbox.clone(), revision.clone());
             let frame_counts = frame_counts.clone();
             std::thread::Builder::new()
@@ -217,7 +228,12 @@ impl Fusion {
                         }
                         let mut bounds = (job.pose.translation, job.pose.translation);
                         let insert = scancraft_core::prof::span("fusion.insert");
-                        let believed = believable_fill(&mut model.lock().unwrap(), &job);
+                        let believed = {
+                            let mut m = model.lock().unwrap();
+                            let believed = believable_fill(&mut m, &job);
+                            m.next_frame(job.leave_out_still, &job.pose, [&job.points, &believed], job.view.as_ref());
+                            believed
+                        };
                         for (points, fill) in [(&job.points, false), (&believed, true)] {
                             for chunk in points.chunks(CHUNK) {
                                 insert_points(&mut model.lock().unwrap(), &job.pose, chunk, fill, &mut bounds);
@@ -236,12 +252,16 @@ impl Fusion {
                                 unshown = 0;
                             }
                             visible.store(m.len(), Ordering::Relaxed);
+                            left_out.store(m.left_out(), Ordering::Relaxed);
                             revision.store(m.revision(), Ordering::Relaxed);
                             let new = m.take_new();
                             if let Some(frame) = job.frame {
                                 frame_counts.lock().unwrap().push((frame, new.len()));
                             }
                             outbox.lock().unwrap().extend(new);
+                            if let Some(new) = m.take_new_limit() {
+                                *limit.lock().unwrap() = Some(new);
+                            }
                         }
                         let (count, cv) = &*pending;
                         let mut n = count.lock().unwrap();
@@ -252,7 +272,7 @@ impl Fusion {
                 .expect("spawn fusion thread")
         };
         let seen_revision = AtomicU64::new(revision.load(Ordering::Relaxed));
-        Self { model, tx: Some(tx), pending, visible, outbox, frame_counts, revision, seen_revision, thread: Some(thread) }
+        Self { model, tx: Some(tx), pending, visible, left_out, limit, outbox, frame_counts, revision, seen_revision, thread: Some(thread) }
     }
 
     pub fn submit(&self, job: FuseJob) {
@@ -307,6 +327,15 @@ impl Fusion {
         self.outbox.lock().unwrap().clear();
         self.revision.store(model.revision(), Ordering::Relaxed);
         self.seen_revision.store(model.revision(), Ordering::Relaxed);
+        self.left_out.store(model.left_out(), Ordering::Relaxed);
+    }
+
+    pub fn take_new_limit(&self) -> Option<StillLimit> {
+        self.limit.lock().unwrap().take()
+    }
+
+    pub fn left_out(&self) -> usize {
+        self.left_out.load(Ordering::Relaxed)
     }
 
     pub fn visible(&self) -> usize {
@@ -352,6 +381,7 @@ mod tests {
                 view: FreeSpaceView::from_u16(80, 64, k, 0.1, vec![4000; 80 * 64]),
                 carve_margin_mm: 1.0,
                 carve_margin_per_mm: 0.0,
+                leave_out_still: false,
             });
             let waiting = AtomicUsize::new(0);
             std::thread::scope(|scope| {
@@ -387,6 +417,7 @@ mod tests {
                 view: FreeSpaceView::from_u16(80, 64, k, 0.1, vec![3000; 80 * 64]),
                 carve_margin_mm: 1.0,
                 carve_margin_per_mm: 0.0,
+                leave_out_still: false,
             }
         });
         // (And a dark table far below, which only fills see, one of them placed too near.)
@@ -436,6 +467,7 @@ mod tests {
             view: view.clone(),
             carve_margin_mm: 3.0,
             carve_margin_per_mm: 0.005,
+            leave_out_still: false,
         }).collect()
     }
 
@@ -604,6 +636,7 @@ mod tests {
                 view: FreeSpaceView::from_u16(160, 128, k, 0.1, vec![3000; 160 * 128]),
                 carve_margin_mm: 1.0,
                 carve_margin_per_mm: 0.003,
+                leave_out_still: false,
             };
             let start = std::time::Instant::now();
             fuse_into(&mut model, &job);

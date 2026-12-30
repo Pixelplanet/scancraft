@@ -15,6 +15,7 @@ pub mod colour_constraints;
 mod fusion;
 mod place;
 mod recovery;
+mod still;
 pub mod icp;
 pub mod joint;
 pub mod kabsch;
@@ -37,6 +38,7 @@ pub use carve::FreeSpaceView;
 pub use place::{poses_key, PictureFeature, PlaceFrame};
 pub use point_to_plane::{align_joint, AlignResult, ColourTerms, JointDiag, JointResult};
 use scancraft_core::{BackProjection, DepthMap, EdgeFilter, ImuSample, PinholeIntrinsics, Point3D, PointCloud, Transform};
+pub use still::StillLimit;
 pub use surface::{SurfaceFilter, SurfaceModel, SurfaceUpdate, View, VIEW_ROTATION_MM_PER_RAD};
 pub use voxel_map::{Surfel, VoxelMap};
 
@@ -205,6 +207,8 @@ pub struct Keyframe {
     view: Option<FreeSpaceView>,
     /// Coarse-cell width (`SurfaceFilter::coarse_voxels`) active when this keyframe was captured.
     coarse_voxels: Option<i32>,
+    /// See [`Tracker::set_leave_out_still`].
+    leave_out_still: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -263,6 +267,11 @@ impl Keyframe {
     /// the keyframe gate). Pose-led passes store fused non-keyframe frames too (see the field).
     pub fn is_keyframe(&self) -> bool {
         self.keyframe
+    }
+
+    /// See [`Tracker::set_leave_out_still`].
+    pub fn leaves_out_still(&self) -> bool {
+        self.leave_out_still
     }
 
     /// The frame's points placed in the world at its pose (e.g. to highlight it).
@@ -325,6 +334,7 @@ impl Keyframe {
             view: self.view.clone(),
             registration: self.registration.iter().map(|p| (p.p, p.n)).collect(),
             coarse_voxels: self.coarse_voxels,
+            leave_out_still: self.leave_out_still,
         }
     }
 
@@ -345,6 +355,7 @@ impl Keyframe {
             registration: d.registration.into_iter().map(|(p, n)| PackedPoint { p, n }).collect(),
             view: d.view,
             coarse_voxels: d.coarse_voxels,
+            leave_out_still: d.leave_out_still,
         }
     }
 }
@@ -368,6 +379,8 @@ pub struct KeyframeData {
     pub view: Option<FreeSpaceView>,
     pub registration: Vec<([f32; 3], [i8; 3])>,
     pub coarse_voxels: Option<i32>,
+    /// See [`Tracker::set_leave_out_still`]; `false` for everything saved before there was the rule.
+    pub leave_out_still: bool,
 }
 
 /// A stored view of an existing model a new pass can start from (see [`Tracker::seed_model`]):
@@ -912,6 +925,8 @@ pub struct Tracker {
     colour_must_return: bool,
     /// What the joint fit remembers of earlier frames.
     joint: joint::JointHistory,
+    /// See [`Tracker::set_leave_out_still`].
+    leave_out_still: bool,
 }
 
 impl Default for Tracker {
@@ -1010,6 +1025,7 @@ impl Tracker {
             shape_must_hold: false,
             colour_must_return: false,
             joint: Default::default(),
+            leave_out_still: false,
         }
     }
 
@@ -1734,7 +1750,8 @@ impl Tracker {
                     kf.registration.iter().map(PackedPoint::unpack).collect()
                 };
                 let (fill, points): (Vec<_>, Vec<_>) = kf.stored_points().copied().partition(|p| with_fill && p.is_fill());
-                (sample, self.fuse_job(&kf.pose, points.iter().map(PackedPoint::unpack).collect(), fill, kf.view.clone()))
+                let job = self.fuse_job(&kf.pose, points.iter().map(PackedPoint::unpack).collect(), fill, kf.view.clone());
+                (sample, fusion::FuseJob { leave_out_still: kf.leave_out_still, ..job })
             })
             .collect();
         // Synchronous, after any pending background merges, so the result is deterministic.
@@ -1794,6 +1811,25 @@ impl Tracker {
     /// filter (confident, or supported by its neighbours, and not carved away).
     pub fn fused_points(&self) -> Vec<Point3D> {
         self.fused.lock().points()
+    }
+
+    /// The frames from now on show a part on a turntable whose surroundings could not be cropped away:
+    /// what stands still in front of the scanner while the part turns is left out of the fused surface
+    /// (`docs/reports/2026-12-30-still-crop.md`). The frames are stored whole and tracking does not
+    /// change; each stored frame remembers the setting, for a rebuild.
+    pub fn set_leave_out_still(&mut self, on: bool) {
+        self.leave_out_still = on;
+    }
+
+    /// The part's limit found that way, when there is a new one since the last call: of the points already
+    /// handed out ([`take_new_points`](Self::take_new_points)), those it does not keep are left out now.
+    pub fn take_still_limit(&self) -> Option<StillLimit> {
+        self.fused.take_new_limit()
+    }
+
+    /// How many points of the fused surface are left out that way (as of the last merge).
+    pub fn still_points_left_out(&self) -> usize {
+        self.fused.left_out()
     }
 
     /// Waits until every keyframe handed to the background fusion is merged into the surface.
@@ -3520,6 +3556,7 @@ impl Tracker {
         let mut job = self.fuse_job(&pose, points, Vec::new(), view.clone());
         job.frame = self.fusion_frame;
         job.later = fill.clone();
+        job.leave_out_still = self.leave_out_still;
         self.fused.submit(job);
         drop(_s);
         let id = self.next_keyframe_id;
@@ -3540,6 +3577,7 @@ impl Tracker {
             registration: packed_reg,
             view,
             coarse_voxels: Some(self.config.noise.surface.coarse_voxels),
+            leave_out_still: self.leave_out_still,
         });
         id
     }
@@ -3614,6 +3652,7 @@ impl Tracker {
             fill,
             later: None,
             view,
+            leave_out_still: false,
             carve_margin_mm: self.config.noise.carve_margin_mm,
             carve_margin_per_mm: self.config.noise.carve_margin_per_mm,
         }

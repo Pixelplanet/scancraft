@@ -400,6 +400,7 @@ impl ScanCraftApp {
         let changed = card.window != card.recorded_window;
         options.window = changed.then_some(card.window);
         options.object = card.object.pick().filter(|_| card.object.on);
+        options.leave_out_still = self.settings.leave_out_still;
         // Only the limit the user moved is overridden, per session; the other keeps each
         // session's recorded value (sessions can be recorded at different limits).
         options.window_moved = (changed && card.window.0 != card.recorded_window.0, changed && card.window.1 != card.recorded_window.1);

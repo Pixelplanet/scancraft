@@ -998,6 +998,8 @@ pub struct PassPipeline {
     pose_leads: bool,
     /// The pictures a later capture finds its place on ([`PipelineOptions::dot_place`]).
     places: Option<Box<place::Places>>,
+    /// [`PipelineOptions::leave_out_still`].
+    leave_out_still: bool,
     /// Marker-placed dense depth: when each depth image was measured ([`depth_timing`]).
     timing: Option<DepthTiming>,
     /// Marker-placed dense depth: the tracker's fusion rules, handed over before the first frame.
@@ -1425,6 +1427,7 @@ impl PassPipeline {
         // The object on a turntable turns slowly about one axis: a recovery that turns faster
         // (a re-location onto a symmetric view) is refused.
         tracker.set_turntable_turn_limit(self.turntable_state().is_some());
+        tracker.set_leave_out_still(self.leave_out_still && self.turntable_state() == Some(TurntableState::NoSupport));
         let recovery_only = recovery_only || self.depth.turntable_recovery_only();
         let fuse = fuse && !recovery_only;
         let deferred_fixed = defer && fixed && !waits_for_map && fuse;
@@ -1830,6 +1833,12 @@ pub struct PipelineOptions {
     /// default: a pass captured before the rule looked for its place on the laser lines, where it
     /// never found one. The capture record keeps it per session (`dot_place`).
     pub dot_place: bool,
+    /// Turntable without a found region ([`TurntableState::NoSupport`]), Hybrid HD or Full-field HD with
+    /// Color or Feature ([`leave_out_still_default`]): what stands still in front of the scanner while the
+    /// part turns is left out of the fused surface (`docs/reports/2026-12-30-still-crop.md`). Tracking is
+    /// the same either way. Off by default, as every pass captured before the rule ran; the capture
+    /// record keeps it per session (`leave_out_still`).
+    pub leave_out_still: bool,
     /// Colour tracking: the picture-only part of the colour observation (greyscale, corners,
     /// descriptors) is found ahead on the frame pool while the frames wait for the live AI mask
     /// (`mask_wait.rs`), instead of on the scan worker's thread when the frame is placed. Off by
@@ -1850,6 +1859,13 @@ pub fn wide_dots_default(config: &ScanConfig) -> bool {
 /// still while the object turns: it would say a wrong place.)
 pub fn dot_place_default(config: &ScanConfig) -> bool {
     wide_dots_default(config) && !config.turntable_mode.is_turntable()
+}
+
+/// Whether [`PipelineOptions::leave_out_still`] is for a capture with `config`.
+pub fn leave_out_still_default(config: &ScanConfig) -> bool {
+    config.turntable_mode.is_turntable()
+        && matches!(config.light, LightSource::HybridHd | LightSource::FullFieldHd)
+        && matches!(config.tracking, TrackingMode::Color | TrackingMode::Feature)
 }
 
 /// What a Hybrid HD capture does with pixels whose fringes are too weak to read: in a pass that
@@ -2279,6 +2295,7 @@ pub fn pipeline_with(config: &ScanConfig, min_mm: f32, max_mm: f32, options: &Pi
         withhold_pose: false,
         pose_leads: false,
         places: None,
+        leave_out_still: options.leave_out_still && leave_out_still_default(config),
         timing,
         dense_marker,
         pending: Vec::new(),
