@@ -150,7 +150,68 @@ fails).
 
 ## 3. Before / after
 
-(Filled in below.)
+`region_probe`, base (`SCANCRAFT_TURNTABLE_REGION_FULL_DEPTH=0`) against the shipped rule
+(`--new-defaults`). Region in the turntable frame: plane z is the height over the disc top
+(−8 = the table under a flush platter, 0 = the disc top), R the radius in mm, bg the background
+share of the fused cloud, cov the part-surface coverage, lost/bad the tracking frames. Every row
+not listed is bit-identical between base and fix (all Color rows, all Marker rows except 4.28,
+all wide-part rows, flat, desk60, wall150).
+
+**4.28 (Marker, FF HD, 1 deg/frame, the eight switch times).** Base: R 191-193 with a piece of
+the wall (bg 47.6-50.6 %, cov 94.5-95.0) at 660-780 ms; R 141-149, centre 28-33 mm off (cov
+93.4-93.7) at 840-1200 ms; R 117 at 960 ms with the platter cropped (cov 90.4). Fix: every switch
+R 147-148, centre on the axis, plane on the disc top, bg 0 %, cov 96.6-97.6 %.
+
+**Scene matrix, 4 deg/frame, FF HD unless noted (seeds 1 and 5; seeds 2-4 and 0.5/1 deg on std in
+the batches below).** Only rows that changed:
+
+| scene | tracking | seed | base z / R / bg / cov / lost | fix z / R / bg / cov / lost |
+| --- | --- | --- | --- | --- |
+| std | Feature | 1 | −8 / 161 / 0 % / 65.7 % / 31 | 0 / 144 / 0 % / 99.1 % / 0 |
+| std | Feature | 5 | −8 / 167 / 15.8 % / 78.1 % / 14 | unchanged (retry refused) |
+| std | Feature Hybrid | 1 | −8 / 170 / 0.3 % / 63.3 % / 31 | 0 / 145 / 0.2 % / 98.9 % / 0 |
+| desk5 | Feature | 1, 5 | −5 / 167 / 0-17.9 % / 65.7-78.2 % / 31-14 | 0 / 144 / 0 % / 99.1 % / 0-2 |
+| desk20 | Feature | 1, 5 | −20 / 161-163 / 0-19.2 % / 65.7-80.8 % / 31-12 | 0 / 144-145 / 0 % / 99.1 % / 0-2 |
+| desk60 | all | 1, 5 | no region in base either | unchanged |
+| rim | Feature | 1, 5 | −8 / 180-187 / 0-29.3 % / 70.0-75.8 % / 31-25 | 0 / 182 / 0 % / 98.8-98.9 % / 0 |
+| wall20 | Feature | 5 | −8 / 166 / 42.7 % / 68.0 % / 27 | 0 / 145 / 0 % / 99.0 % / 6 |
+| wall60 | Feature | 1 | −8 / 169 / 0 % / 65.7 % / 31 | 0 / 145 / 0 % / 99.1 % / 0 |
+| wall150 | all | 1, 5 | region already right | unchanged |
+| wide95, wide115 | all | 1, 5 | see below | unchanged (retry refused) |
+| flat | all | 1, 5 | plane already on the disc top | unchanged |
+
+**Parts wider than the platter (wide95 half-width 95 mm, wide115 115 mm against a 105 mm disc).**
+Base is bad there on its own (wide95 Feature: plane on the table, R 200-232, bg 37-45 %, cov
+77-81 %; wide115 Marker: plane on the part's top face at +60 mm, cov 3 %). The ungated retry made
+it catastrophically worse (section 2.1); the shipped bounds refuse the retry, so these rows are
+bit-identical to base. Their pre-existing faults stay open (section 6).
+
+**Std at 0.5 and 1 deg/frame and seeds 2-4** (batches re-measured with the gate; the gate changed
+none of these rows against the ungated run):
+
+| scene | tracking | seed / speed | base z / R / bg / cov / lost / bad | fix z / R / bg / cov / lost / bad |
+| --- | --- | --- | --- | --- |
+| std | Feature FF | 1 / 0.5 deg | −8 / 161 / 0 % / 100 % / 0 / 0 | 0 / 144 / 0 % / 98.8 % / 0 / 0 |
+| std | Feature FF | 1 / 1 deg | −8 / 161 / 4.3 % / 100 % / 0 / 6 | 0 / 144 / 0 % / 98.9 % / 0 / 0 |
+| std | Feature FF | 3 / 4 deg | −8 / 164 / 0 % / 73.1 % / 22 / 0 | 0 / 144 / 0 % / 99.1 % / 0 / 0 |
+| std | Feature FF | 4 / 4 deg | −8 / 168 / 15.4 % / 78.0 % / 15 / 6 | 0 / 144 / 0 % / 99.2 % / 1 / 0 |
+| std | Feature FF | 2, 5 / all | plane or retry already right / refused | unchanged |
+| std | Feature Hybrid | 1 / 0.5 deg | −8 / 170 / 0.7 % / 99.5 % / 0 / 0 | 0 / 145 / 0.1 % / 98.3 % / 0 / 0 |
+| std | Feature Hybrid | 1 / 1 deg | −8 / 170 / 12.1 % / 99.4 % / 0 / 19 | 0 / 145 / 0.2 % / 98.4 % / 0 / 0 |
+| std | Feature Hybrid | 2-5 | plane already right or retry refused | unchanged |
+| std | Marker, Color | all | — | unchanged (bit-identical) |
+
+**The one systematic cost: the part's contact band.** Where base accidentally kept the part's
+lowest 3 mm by putting the plane on the table (8 mm below the disc top), the corrected plane on
+the disc top lets the crop's 3 mm plane margin drop that band, and Feature's tight crop no longer
+fuses the platter top that used to bridge those cells: std Feature seed 1 loses 1.2-1.6 % of
+coverage cells (100 -> 98.8-98.9 %, 99.5 -> 98.3-98.4 %) while background drops (up to 12.1 ->
+0.2 %) and bad frames drop (up to 19 -> 0). This band cost is pre-existing behaviour of every
+disc-top estimate — Marker passes show it too (their contact cells stay covered through the fused
+platter top, which the Marker crop keeps; the flat 6 mm part already sits at cov 85-98.9 % in
+base). Rows where base's wrong plane lost far more gain overall (seed 3: 73.1 -> 99.1 %). A
+mitigation (lower the crop floor by the plane rise when the retry raises the plane) is listed in
+section 6, not attempted here.
 
 ## 4. Tracking benchmark
 
@@ -240,3 +301,13 @@ the owner can turn the new rule off if a scene disagrees with it.
 - **Not tried:** real scanner recordings (the published `usb-pop4-v1` set has no turntable pass
   with a wall behind it), the app window, Continue Pass with the new rule, 0.5 deg on every scene
   (measured on std only).
+- **The contact-band cost** (section 3): when the retry raises the plane onto the disc top, the
+  crop's 3 mm margin drops the part's lowest 3 mm where base's lower plane had kept them
+  (~1.2-1.6 % of cells in four std Feature rows). Mitigation not attempted: lower the crop floor
+  by the plane rise when the retry takes over (keeps the band and the platter top, as base did) —
+  needs its own benchmark run because a fused platter top can let Feature poses slide.
+- **Pre-existing faults the retry now refuses to touch** (measured, unchanged from base): parts
+  wider than the platter (wide115 Marker coverage 3 %, plane on the part's top face; wide95
+  Feature background 37-45 %), desk60 (no region found in base either), std Feature seed 5 at
+  4 deg (plane on the table, background 15.8 %, coverage 78.1 % — the retry found nothing better
+  within the correction bounds).

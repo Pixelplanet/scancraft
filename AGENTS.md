@@ -1755,3 +1755,16 @@ driver 71 + revopoint 213, app 1013 passed, Windows cross-check exit 0. No Windo
   note (3.75 MiB per Hybrid HD frame, whole-session read in the simulator replay) and the sticker-smoothing note (no valid Hybrid HD +
   Marker mode) are checked and documented, not changed. Driver 81+1, pipeline mock_hybrid 5 passed, Windows cross-check exit 0; no
   rendering behaviour changed.
+- 2026-12-30 (agent pool, branch `agent/j-20261229-223947-d4ea`) — **Turntable capture region must not depend on the frame, fixed**
+  (`docs/reports/2026-12-29-turntable-region.md`, open-issues 4.16/4.28 updated): root cause measured — the capture window's near limit
+  cuts the platter's near rim, so the plane fit saw no complete disc (4.28: R 117-193 depending on the frame, background up to 51 % fused
+  in wrong places). The region estimate now retries with the depth outside the window (half the near limit) when the windowed points find
+  no disc, kept only as a small correction onto the platter (plane −2..+40 mm along the normal, centre ≤60 mm in-plane, normal ≤3°, never
+  when the windowed estimate found nothing — bounds measured on wide parts the ungated retry cut, coverage 76 -> 3 %; after the bounds
+  those rows are bit-identical to base and every win is preserved). Switch `turntable_region_full_depth` (capture-record key, replay reads
+  it, absent = old rule; default on for new turntable passes except Color, which stays gated off — forcing it on gave color-table-normal
+  129 bad frames). 4.28: all eight switch times R 147-148, centre on axis, plane on disc top, background 0 %, coverage 96.6-97.6 %.
+  Benchmark seed 5: feature-table-normal/uneven/held lost 131/137/134 -> 0 frames, coverage -> 100 %; 35 of 39 cases bit-identical to base;
+  seed 1 no limit crossed. Open: Color's desk-taken fault, feature-step's offset in the feature-poor stretch (tracking track), wide-part
+  and desk60 pre-existing faults, the contact-band cost (~1.2-1.6 % of cells in four std Feature rows) and its mitigation idea, no real
+  recording with a wall behind the platter tried.

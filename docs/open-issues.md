@@ -1728,8 +1728,20 @@ never copy or translate their code. The owner sees the most gain in item 1.
 
 ### 4.16 Found by the tracking benchmark and the live speed review (2026-12-22) — open
 
-- **Table taken for the turntable** (benchmark noise seed 5, all five `table-normal` marker cases): the plane lies
-  8 mm below the disc, a quarter of the cloud is background. Code: `turntable.rs`, `estimate_region_detailed`.
+- **Table taken for the turntable** (benchmark noise seed 5): fixed for Marker and Feature turntable
+  passes on branch `agent/j-20261229-223947-d4ea` (report `reports/2026-12-29-turntable-region.md`).
+  The region estimate retries with the depth the capture window cuts away (the platter's near rim)
+  when the windowed points find no disc, kept only as a small correction onto the platter (plane
+  within −2..+40 mm along the normal, centre ≤60 mm in-plane, normal within 3°, never when the
+  windowed estimate found nothing — bounds measured on wide parts the ungated retry cut, coverage
+  76 -> 3 %). Benchmark seed 5: feature-table-normal lost 131 -> 0 frames, coverage 62 -> 100 %,
+  background 10 -> 0 %; feature-uneven/held likewise; 35 of 39 cases bit-identical to base, seed 1
+  no limit crossed. **Color keeps the old rule** (gated off: forcing it on moved color-table-normal
+  from 0 to 129 bad frames — the still desk is the static reference Color poses lean on); its
+  desk-taken fault stays open. feature-step (stop-and-go Feature) is mixed: no lost frames but a
+  systematic ~1.5° / 6-9 mm offset through the feature-poor stretch where base lost the frames
+  (report section 4) — open, tracking track. Parts wider than the platter are unchanged (retry
+  refused); their pre-existing faults (wide115 Marker coverage 3 %) stay open.
 - **Feature after missing frames:** finished and reviewed on branch `agent/tracking-recovery-3`, not merged
   ([part 3](reports/2026-12-24-recover-after-loss-3.md), section Review). By hand no wrong frame is left on two private recordings with marker truth. On 13 unseen
   handheld replays 34 returns after more than a second are right and 3 wrong (`dev` 10 and 19). Open:
@@ -2070,24 +2082,23 @@ a PC with a strong graphics card. Useful at best as a proposal that ScanCraft th
 scan and measures (planes, cylinders and axes already come from `scancraft-align::fit`), never as the result itself. Related:
 the scan-to-CAD line in `docs/architecture/merge-and-ai.md`.
 
-### 4.28 Turntable passes: the capture region depends on the frame it is taken from (2026-12-28) — open, found on the simulator
+### 4.28 Turntable passes: the capture region depends on the frame it is taken from (2026-12-28) — FIXED 2026-12-30, branch `agent/j-20261229-223947-d4ea`
 
-Found while looking into a test that failed on a busy computer
-(`track_again_keeps_the_motion_the_run_ended_with`: it compared with the live pass; it now compares
-with the same recording scanned as if the part stood still). One simulator recording (Marker, Auto
-motion, 1 degree a frame, 26 table stickers, static wall behind the turntable), tracked again with
-the turntable switch set to different frames:
+Root cause measured (report `reports/2026-12-29-turntable-region.md`, section 1.1): the capture
+window's near limit (250 mm) cuts the platter's near rim at the 4.28 camera distance (280 mm), so
+the plane fit saw no complete disc and landed on whatever the pooled frames showed — the table
+with a piece of the wall (R 191-193, background 47-51 % fused in wrong places), the table alone
+(centre 28-33 mm off), or a partial disc (R 117, platter and part bottom cropped, coverage 90.4 %).
+Fix: the estimate retries with the depth outside the window (half the near limit) when the
+windowed points find no disc, gated to a small correction onto the platter (see 4.16). All eight
+switch times now give R 147-148, centre on the axis, plane on the disc top, background 0 %,
+coverage 96.6-97.6 %. Old recordings replay with the old rule (capture-record switch
+`turntable_region_full_depth`, absent = off).
 
-| switch at | region radius | points | what is in it |
-| --- | --- | --- | --- |
-| 660 / 720 / 780 ms | 191-193 mm | 94-97 k | part, platter **and a piece of the static wall** |
-| 840 / 900 / 1080 / 1200 ms | 141-149 mm | 49-54 k | part and platter |
-| 960 ms | 117 mm, plane 7 mm higher (the platter's top) | 22 k | part, without the platter |
-
-- The part (vase, cylinder, block) is there in every case. What comes and goes is scenery: the wall
-  does not turn with the part, so where it gets in it is fused in the wrong place.
-- Open: take the region from several frames, or drop what does not turn with the part. Not looked at:
-  whether the region varies as much on real turntable recordings.
+- Open: whether real turntable recordings vary as much (no real recording with a wall behind the
+  platter was tried); the still-check design (drop what does not turn with the part) is not
+  implemented and remains the answer for scenery inside the swept circle; the contact-band cost
+  (report section 3) and its mitigation idea (section 6).
 
 ### 4.29 Turntable + Color: with the object outside the depth range the pass follows the still background (2026-12-29) — open
 
