@@ -1730,6 +1730,7 @@ never copy or translate their code. The owner sees the most gain in item 1.
 
 - **Table taken for the turntable** (benchmark noise seed 5, all five `table-normal` marker cases): the plane lies
   8 mm below the disc, a quarter of the cloud is background. Code: `turntable.rs`, `estimate_region_detailed`.
+  The rule of 2026-12-30 ([still-crop](reports/2026-12-30-still-crop.md)) does not help here: it is only for passes without a found region.
 - **Feature after missing frames:** finished and reviewed on branch `agent/tracking-recovery-3`, not merged
   ([part 3](reports/2026-12-24-recover-after-loss-3.md), section Review). By hand no wrong frame is left on two private recordings with marker truth. On 13 unseen
   handheld replays 34 returns after more than a second are right and 3 wrong (`dev` 10 and 19). Open:
@@ -2088,6 +2089,9 @@ the turntable switch set to different frames:
   does not turn with the part, so where it gets in it is fused in the wrong place.
 - Open: take the region from several frames, or drop what does not turn with the part. Not looked at:
   whether the region varies as much on real turntable recordings.
+- 2026-12-30: without any region (the real black platter) what does not turn with the part is now left out of the
+  fused cloud ([still-crop](reports/2026-12-30-still-crop.md)). A pass with a found region stays as it was, so the table above still holds.
+  Open: trying it on real recordings; then perhaps the same rule inside a found region.
 
 ### 4.29 Turntable + Color: with the object outside the depth range the pass follows the still background (2026-12-29) — open
 
