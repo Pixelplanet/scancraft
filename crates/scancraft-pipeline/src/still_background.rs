@@ -17,9 +17,16 @@
 //! reverses against the previous interval starts a new run: a part on the turntable keeps
 //! turning the same way, a hand waving in the background goes back and forth.
 //!
+//! Hybrid HD ([`StillBackground::for_hybrid`]) has a second proof, and a stricter first one. The second:
+//! where the print on the part has depth, the pictures give the part's own turn, and poses that stay
+//! behind it follow something else ([`crate::picture_turn`]). The first asks more there, because host stereo leaves
+//! holes at edges and on dark paint: the poses must have stood still while the pictures moved, longer, and a
+//! match beside measured surface is not blind.
+//!
 //! Everything here works on device time and the frames themselves, never on wall time, so a
 //! replay decides exactly as the live pass did.
 
+use crate::picture_turn::{PictureTurn, Said, View};
 use glam::{Vec2, Vec3};
 use scancraft_color::features::{detect, match_features, Feature, FeatureConfig};
 use scancraft_color::image_ops::{downsample2, to_gray};
@@ -72,6 +79,19 @@ const PROOF_MATCHES: usize = 10;
 /// A colour picture missing on this many frames in a row, before any colour sample was taken,
 /// switches the notice to the IR picture (a scanner that sends no colour at all).
 const COLOR_MISSING_LIMIT: u32 = 10;
+/// Hybrid HD: a match without depth this close to measured surface in range says nothing (an edge, a
+/// dark spot of the part).
+const EDGE_PX: f32 = 10.0;
+/// Hybrid HD: the alarm asks for more intervals over a longer time, ...
+const HYBRID_INTERVALS: usize = 4;
+const HYBRID_SPAN_MS: u64 = 1000;
+/// ... and for poses that turned less than this share of the least turn the pictures can show.
+const HYBRID_STILL_SHARE: f32 = 0.4;
+/// A turning part moves in the picture by at most its radius over its distance times the turn: 100 mm at
+/// 200 mm. So a flow of this share of the focal length is at least one radian.
+const FLOW_PER_RADIAN: f32 = 0.5;
+/// ... Once it was raised, poses that turned this far without anything against them follow the part.
+const HYBRID_TURNS_DEG: f32 = 20.0;
 /// The depth view is built from every this-th depth sample, splatted to cover the gaps.
 const DEPTH_STEP: usize = 3;
 
@@ -96,6 +116,13 @@ impl Picture {
                 }
                 Some(Vec2::new(k.cx + k.fx * p.x / p.y, k.cy - k.fy * p.z / p.y))
             }
+        }
+    }
+
+    fn focal_px(&self) -> f32 {
+        match self {
+            Picture::Color(cam) => cam.intrinsics.fx,
+            Picture::Ir { intrinsics, .. } => intrinsics.fx,
         }
     }
 
@@ -140,6 +167,16 @@ pub enum Verdict {
     Release,
     /// Held; stays held. `distance_mm` as at the alarm.
     Held { distance_mm: Option<f32> },
+    /// Hybrid HD: the poses stay this many degrees behind the part's turn in the pictures: they follow
+    /// something that stands still. Until [`Verdict::InStep`] the poses are not to be trusted.
+    Behind { degrees: f32 },
+    /// Hybrid HD: the poses stand still while the pictures move where nothing is measured. As
+    /// [`Verdict::Behind`], for a part out of range or with too little print to give its turn.
+    Stands,
+    /// Hybrid HD, after [`Verdict::Behind`] or [`Verdict::Stands`]: the pictures contradict the poses again.
+    Doubt,
+    /// Hybrid HD, after [`Verdict::Behind`] or [`Verdict::Stands`]: the poses follow the part again.
+    InStep,
 }
 
 struct Reference {
@@ -160,6 +197,25 @@ struct Interval {
     count: usize,
     /// Raw depth (mm, any range) at their pixels, for the distance.
     depths: Vec<f32>,
+    /// How far the poses turned, and the least the pictures show, degrees.
+    turned_deg: f32,
+    least_deg: f32,
+}
+
+/// What Hybrid HD has besides.
+#[derive(Default)]
+struct Hybrid {
+    turn: PictureTurn,
+    /// The poses follow something that stands still.
+    follows: bool,
+    /// ... which only [`Verdict::Stands`] says: the pose since when nothing speaks against it (`None`
+    /// inside: the next one). The pictures did not show the part's own turn, so they may never agree.
+    stands: Option<Option<Transform>>,
+    /// Device time of the last picture looked at (the colour camera's clock and the frame's).
+    picture_ms: Option<u64>,
+    looked_ms: u64,
+    /// Keyframes stored since pictures and poses were last proven to turn alike.
+    unproven: Vec<(u64, u64)>,
 }
 
 #[derive(Default)]
@@ -195,9 +251,10 @@ pub struct StillBackground {
     color: Option<bool>,
     /// Colour frames missing in a row before any colour sample was taken.
     color_missing: u32,
-    /// Keyframe ids stored since the last honest interval; the pipeline fills this after each
+    /// Keyframes (frame, id) stored since the last honest interval; the pipeline fills this after each
     /// frame and takes it on the alarm, to discard what was fused while the part was out of range.
-    pending_keyframes: Vec<u64>,
+    pending_keyframes: Vec<(u64, u64)>,
+    hybrid: Option<Hybrid>,
 }
 
 impl StillBackground {
@@ -219,7 +276,37 @@ impl StillBackground {
             color: None,
             color_missing: 0,
             pending_keyframes: Vec::new(),
+            hybrid: None,
         }
+    }
+
+    /// The notice of a Hybrid HD pass with colour pictures.
+    pub fn for_hybrid(min_mm: f32, max_mm: f32) -> Self {
+        // (Weak print counts too: the colour tracker lowers its threshold as far when it is short of print.)
+        let config = FeatureConfig { max_features: 400, fast_threshold: FeatureConfig::default().fast_threshold / 2, ..FeatureConfig::default() };
+        Self { hybrid: Some(Hybrid::default()), config, ..Self::new(min_mm, max_mm) }
+    }
+
+    /// Hybrid HD: the poses follow something that stands still ([`Verdict::Behind`]).
+    pub fn follows_still(&self) -> bool {
+        self.hybrid.as_ref().is_some_and(|h| h.follows)
+    }
+
+    /// The pass starts over on a new model: nothing before counts.
+    pub fn restart_turn(&mut self) {
+        self.run = Run::default();
+        self.reference = None;
+        if let Some(h) = &mut self.hybrid {
+            h.turn.restart();
+            h.unproven.clear();
+            h.stands = h.stands.map(|_| None);
+        }
+    }
+
+    /// The keyframes stored since pictures and poses were last proven to turn alike.
+    pub fn take_unproven_keyframes(&mut self) -> Vec<(u64, u64)> {
+        self.pending_keyframes.clear();
+        self.hybrid.as_mut().map(|h| std::mem::take(&mut h.unproven)).unwrap_or_default()
     }
 
     /// Whether the pass is held (the alarm fired and has not released).
@@ -232,13 +319,16 @@ impl StillBackground {
         self.distance_mm
     }
 
-    /// A keyframe the pass stored; kept for the alarm's discard.
-    pub fn note_keyframe(&mut self, id: u64) {
-        self.pending_keyframes.push(id);
+    /// A keyframe the pass stored from frame `frame`; kept for the alarm's discard as (frame, id).
+    pub fn note_keyframe(&mut self, frame: u64, id: u64) {
+        self.pending_keyframes.push((frame, id));
+        if let Some(h) = &mut self.hybrid {
+            h.unproven.push((frame, id));
+        }
     }
 
     /// The keyframes stored since the last honest interval, to discard on the alarm.
-    pub fn take_pending_keyframes(&mut self) -> Vec<u64> {
+    pub fn take_pending_keyframes(&mut self) -> Vec<(u64, u64)> {
         std::mem::take(&mut self.pending_keyframes)
     }
 
@@ -254,6 +344,9 @@ impl StillBackground {
     /// Hybrid HD: the host stereo's, before any crop). Returns [`Verdict::Quiet`] on frames that
     /// are not sampled. While held, only a frame with a depth image can release the pass.
     pub fn observe_frame(&mut self, frame: &SensorFrame, pose: Transform, depth: Option<&DepthMap>, tracking: bool) -> Verdict {
+        if self.hybrid.is_some() {
+            return self.observe_hybrid(frame, pose, depth, tracking);
+        }
         if !self.held && !tracking {
             // The notice judges a pass that says it tracks. A pass that already says it is lost
             // needs no notice, and judging there alarms on honest scenes whose tracker lost for
@@ -306,6 +399,72 @@ impl StillBackground {
         }
         let (features, pixels) = Self::features_of(image, &self.config);
         self.observe_sample(Sample { features, pixels, pose, at_ms: frame.timestamp_ms, picture, depth })
+    }
+
+    fn observe_hybrid(&mut self, frame: &SensorFrame, pose: Transform, depth: Option<&DepthMap>, tracking: bool) -> Verdict {
+        if !tracking {
+            // (The turn of the pictures goes on over a short loss: both ends of an interval are tracked frames.)
+            self.run = Run::default();
+            return Verdict::Quiet;
+        }
+        let at_ms = frame.timestamp_ms;
+        let (gap_ms, last_sample_ms) = (self.gap_ms, self.last_sample_ms);
+        let h = self.hybrid.as_mut().expect("a Hybrid HD pass");
+        if let Some(since) = &mut h.stands {
+            if since.get_or_insert(pose).rotation.angle_between(pose.rotation).to_degrees() >= HYBRID_TURNS_DEG {
+                (h.follows, h.stands) = (false, None);
+                return Verdict::InStep;
+            }
+        }
+        // The first proof has a gap of its own, and is not asked while the second has the say.
+        let flow_due = (!h.follows || h.stands.is_some()) && at_ms >= last_sample_ms + gap_ms;
+        if !flow_due && at_ms < h.looked_ms + h.turn.gap_ms {
+            return Verdict::Quiet;
+        }
+        let Some((color, camera)) = frame.color.as_ref().and_then(|c| Some((c, c.camera.as_ref()?))) else { return Verdict::Quiet };
+        let Some(depth) = depth else { return Verdict::Quiet };
+        if h.picture_ms.replace(color.timestamp_ms) == Some(color.timestamp_ms) {
+            // The picture of the frame before: the part is where it was in it.
+            return Verdict::Quiet;
+        }
+        h.looked_ms = at_ms;
+        let (features, pixels) = Self::features_of(&color.image, &self.config);
+        let picture = Picture::Color(camera.clone());
+        let sample = Sample { features, pixels, pose, at_ms, picture, depth: Some(depth) };
+        let view = DepthView::new(&sample.picture, depth);
+        let points = sample.pixels.iter().map(|&px| surface_at(&sample.picture, &view, depth, px, (self.min_mm, self.max_mm))).collect();
+        let now = View { features: sample.features.clone(), pixels: sample.pixels.clone(), points, pose, at_ms, attitude: frame.imu.map(|i| i.orientation) };
+        let said = h.turn.observe(now, |reference, now| {
+            match_features(&now.features, &reference.features, 64, 0.85, |i, j| (now.pixels[i] - reference.pixels[j]).length() <= MATCH_WINDOW_PX)
+                .into_iter()
+                .map(|(i, j, _)| (i, j))
+                .collect()
+        });
+        match said {
+            Said::Behind { degrees } => {
+                (h.follows, h.stands) = (true, None);
+                return Verdict::Behind { degrees };
+            }
+            Said::Doubt if h.follows => return Verdict::Doubt,
+            Said::Agrees { degrees, .. } if h.follows && degrees >= crate::picture_turn::PROVEN_DEG => {
+                (h.follows, h.stands) = (false, None);
+                return Verdict::InStep;
+            }
+            Said::Agrees { proven: true, .. } => h.unproven.clear(),
+            _ => {}
+        }
+        if !flow_due {
+            return Verdict::Quiet;
+        }
+        match self.observe_sample(sample) {
+            Verdict::Alarm { .. } => {
+                (self.held, self.run) = (false, Run::default());
+                let h = self.hybrid.as_mut().expect("a Hybrid HD pass");
+                (h.follows, h.stands) = (true, Some(None));
+                Verdict::Stands
+            }
+            said => said,
+        }
     }
 
     /// The heart of the notice, on one sampled picture. Unit tests drive this directly.
@@ -429,6 +588,15 @@ impl StillBackground {
         };
         let view = DepthView::new(&sample.picture, depth);
         let relative = compose(&reference.pose.inverse(), &sample.pose);
+        let moved: Vec<_> = if self.hybrid.is_some() {
+            let beside_surface = |px: Vec2| view.at(px).is_none() && view.any_near(px, EDGE_PX, self.min_mm, self.max_mm);
+            moved.into_iter().filter(|&(px, ..)| !beside_surface(px)).collect()
+        } else {
+            moved
+        };
+        if moved.len() < MIN_MOVED {
+            return Verdict::Quiet;
+        }
         let mut blind = 0usize;
         let mut in_range = 0usize;
         let mut verified = 0usize;
@@ -496,9 +664,18 @@ impl StillBackground {
             centroid: centroid / n,
             count: mbu.len(),
             depths,
+            turned_deg: relative.rotation.angle_between(glam::Quat::IDENTITY).to_degrees(),
+            least_deg: (flow_abs / n / (FLOW_PER_RADIAN * sample.picture.focal_px())).to_degrees(),
         });
         let intervals = &self.run.intervals;
-        if intervals.len() >= ALARM_INTERVALS {
+        // Hybrid HD: "nothing moves" is what the poses must say, over a longer time.
+        let poses_stand = || {
+            let sum = |of: fn(&Interval) -> f32| intervals.iter().map(of).sum::<f32>();
+            intervals.len() >= HYBRID_INTERVALS
+                && sample.at_ms - intervals[0].at_ms >= HYBRID_SPAN_MS
+                && sum(|i| i.turned_deg) <= HYBRID_STILL_SHARE * sum(|i| i.least_deg)
+        };
+        if intervals.len() >= ALARM_INTERVALS && (self.hybrid.is_none() || poses_stand()) {
             let span = intervals.last().unwrap().at_ms - intervals[0].at_ms;
             let total_flow: f32 = intervals.iter().map(|i| i.flow_abs).sum();
             if span >= ALARM_SPAN_MS && total_flow >= ALARM_FLOW_PX && !is_walker(intervals) {
@@ -577,6 +754,12 @@ impl<'a> DepthView<'a> {
         }
     }
 
+    /// Whether anything within `radius` pixels has depth between `min_mm` and `max_mm`.
+    fn any_near(&self, px: Vec2, radius: f32, min_mm: f32, max_mm: f32) -> bool {
+        let r = radius as i32;
+        (-r..=r).step_by(2).any(|dy| (-r..=r).step_by(2).any(|dx| self.at(px + Vec2::new(dx as f32, dy as f32)).is_some_and(|d| d >= min_mm && d <= max_mm)))
+    }
+
     /// The raw depth (mm, any range) at a picture pixel, if the depth image measures it.
     fn at(&self, px: Vec2) -> Option<f32> {
         if let Some((depth, size)) = &self.direct {
@@ -595,6 +778,34 @@ impl<'a> DepthView<'a> {
         let z = self.z[y as usize * self.width + x as usize];
         z.is_finite().then_some(z)
     }
+}
+
+/// The surface point (scanner frame) a picture's pixel shows, read from the depth image itself; `None` without
+/// depth in range there, and at a step.
+fn surface_at(picture: &Picture, view: &DepthView, depth: &DepthMap, px: Vec2, (min_mm, max_mm): (f32, f32)) -> Option<Vec3> {
+    let k = depth.intrinsics?;
+    let mut p = picture.unproject(px, view.at(px)?);
+    let eye = picture.unproject(px, 0.0);
+    for _ in 0..3 {
+        let (u, v) = ((k.cx + k.fx * p.x / p.y).round() as i64, (k.cy - k.fy * p.z / p.y).round() as i64);
+        let (mut sum, mut n, mut lo, mut hi) = (0.0f32, 0, f32::MAX, 0.0f32);
+        for (x, y) in (-1..=1).flat_map(|dy| (-1..=1).map(move |dx| (u + dx, v + dy))) {
+            if x < 0 || y < 0 || x >= depth.width as i64 || y >= depth.height as i64 {
+                return None;
+            }
+            let raw = depth.data[y as usize * depth.width as usize + x as usize];
+            if raw != 0 {
+                let d = raw as f32 * depth.scale_mm;
+                (sum, n, lo, hi) = (sum + d, n + 1, lo.min(d), hi.max(d));
+            }
+        }
+        if n < 5 || hi - lo > 6.0 {
+            return None;
+        }
+        // Where the pixel's ray has that depth.
+        p = eye + (p - eye) * ((sum / n as f32 - eye.y) / (p.y - eye.y));
+    }
+    (p.is_finite() && p.y >= min_mm && p.y <= max_mm).then_some(p)
 }
 
 /// Whether the pose change from the reference to the sample explains a match whose depth is

@@ -427,9 +427,8 @@ fn the_case_reproduces() {
 }
 
 /// With the notice on, the Full-field HD cases must be noticed and stop tracking wrongly.
-/// Hybrid HD is excluded on purpose (see `still_background_default`): its host stereo works
-/// inside the same window, so an out-of-range part and a textureless part inside it leave the
-/// same signature — the gate refuses the notice there, which this pins.
+/// Hybrid HD asks for more before it speaks (`docs/reports/2026-12-31-background-notice-hybrid.md`): here the
+/// near case is lost by itself within a second, before the notice is sure. More of it in `still_hybrid.rs`.
 #[test]
 fn the_case_is_noticed() {
     for (name, dist, box_mm, frames) in [
@@ -443,8 +442,8 @@ fn the_case_is_noticed() {
                 "{name} {light:?}: tracked {} wrong {} lost {} noticed {:?} first_wrong {:?} oor_frames {}",
                 p.tracked, p.wrong, p.lost, p.noticed, p.first_wrong, p.out_of_range_frames
             );
-            if light == LightSource::HybridHd {
-                assert!(p.noticed.is_none(), "{name} {light:?}: the gate must refuse the notice on Hybrid HD");
+            if light == LightSource::HybridHd && name == "near-vase" {
+                assert!(p.noticed.is_some() || p.lost > 2 * p.tracked, "{name} {light:?}: neither noticed nor lost");
                 continue;
             }
             assert!(p.noticed.is_some(), "{name} {light:?}: the notice must fire");
@@ -681,9 +680,9 @@ fn the_notice_catches_a_fast_turn_and_a_turn_after_a_still_start() {
     }
 }
 
-/// The notice runs only where it should: turntable Color / Feature on Full-field HD. Hybrid HD
-/// is refused (host stereo cannot tell an out-of-range part from a textureless one), marker
-/// modes are unchanged and handheld passes never run it.
+/// The notice runs only where it should: turntable Color / Feature on Full-field HD, and on Hybrid HD
+/// where its colour pictures are lit (Color, and Feature with Record colour). Marker modes are unchanged
+/// and handheld passes never run it.
 #[test]
 fn the_notice_runs_only_where_it_should() {
     use scancraft_driver::TurntableMode;
@@ -698,7 +697,12 @@ fn the_notice_runs_only_where_it_should() {
     }
     for tracking in [TrackingMode::Color, TrackingMode::Feature] {
         let cfg = ScanConfig { light: LightSource::HybridHd, tracking, ..turntable };
-        assert!(!scancraft_pipeline::still_background_default(&cfg), "HybridHd {tracking:?} must be refused");
+        assert!(scancraft_pipeline::still_background_default(&cfg), "HybridHd {tracking:?}");
+        // Feature without colour has no picture of the part to judge by.
+        let dark = ScanConfig { color_texture: false, ..cfg };
+        assert_eq!(scancraft_pipeline::still_background_default(&dark), tracking == TrackingMode::Color, "HybridHd {tracking:?} without colour");
+        let handheld = ScanConfig { turntable_mode: ScanConfig::default().turntable_mode, ..cfg };
+        assert!(!scancraft_pipeline::still_background_default(&handheld));
     }
     for tracking in [TrackingMode::Marker, TrackingMode::GlobalMarker] {
         let cfg = ScanConfig { tracking, ..turntable };
@@ -804,8 +808,7 @@ fn honest_scenes_stay_quiet() {
     let mut broken = 0;
     for (name, m) in honest_cases() {
         let step_deg = m.turntable_step_rad.to_degrees();
-        // Full-field HD runs the notice; Hybrid HD is refused by the gate, so one Hybrid row
-        // pins that the counts are identical with the rule on and off (the notice never runs).
+        // One Hybrid HD row here; its honest passes are in `still_hybrid.rs`, pose by pose.
         for light in [LightSource::FullFieldHd, LightSource::HybridHd] {
             if light == LightSource::HybridHd && name != "turn-1" {
                 continue;
@@ -830,9 +833,7 @@ fn honest_scenes_stay_quiet() {
                     let same = (off.tracked, off.wrong, off.lost, off.idle, off.skipped)
                         == (on.tracked, on.wrong, on.lost, on.idle, on.skipped)
                         && (off.median_err_deg - on.median_err_deg).abs() < 1e-6;
-                    // The baseline's class, judged on the notice-off pass. The gated-off Hybrid
-                    // HD row never runs the notice, so it only pins identical counts and does
-                    // not count toward the classes.
+                    // The baseline's class, judged on the notice-off pass (Full-field HD only).
                     let class = (light == LightSource::FullFieldHd).then(|| {
                         if off.tracked == 0 {
                             "broken"
@@ -885,8 +886,7 @@ fn honest_scenes_stay_quiet() {
 #[test]
 #[ignore]
 fn cost_per_frame() {
-    // Full-field HD only: the gate refuses the notice everywhere else, so only there does it cost
-    // anything. Serial, best of 3.
+    // Full-field HD. Serial, best of 3.
     let honest = honest_cases().into_iter().next().unwrap().1;
     for (name, m, still_pose) in [("honest", honest, false), ("alarm", motion(1.0, 150.0, [0.0, 0.0]), true)] {
         let cfg = config(LightSource::FullFieldHd, TrackingMode::Color);

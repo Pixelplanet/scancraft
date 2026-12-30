@@ -233,7 +233,7 @@ impl KeyframeSelector {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use glam::{Mat3, Quat};
     use scancraft_core::{PinholeIntrinsics, RgbImage};

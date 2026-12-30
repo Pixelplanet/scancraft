@@ -12,6 +12,7 @@ pub mod depth_timing;
 pub mod dots;
 pub mod hybrid;
 pub mod parallel;
+mod picture_turn;
 mod place;
 pub mod room_light;
 pub mod still_background;
@@ -1039,7 +1040,25 @@ pub struct PassPipeline {
     /// Set when the hold released with nothing kept: the world frame started over and every
     /// colour keyframe taken so far is void; the worker takes it ([`take_still_background_rgb_voided`]).
     still_background_rgb_voided: bool,
+    /// Pictures taken at poses the notice took back while the pass keeps others: (time, frame index).
+    still_background_pictures: Vec<(u64, u64)>,
+    /// The poses follow something that stands still ([`StillBackground::follows_still`]) and ...
+    follows: Option<Follows>,
 }
+
+/// What a pass does while its poses are not to be trusted (Hybrid HD, [`StillBackgroundVerdict::Behind`]).
+#[derive(Default)]
+struct Follows {
+    /// ... nothing of the pass was left, so it started over and fuses on trial: the frames (index,
+    /// keyframe) of the new start, dropped as soon as the pictures contradict them. `None`: the pass keeps a
+    /// model and is only followed in it, nothing is fused.
+    trial: Option<Vec<(u64, u64)>>,
+    /// Frames in a row the trial's tracker has been lost for.
+    lost: u32,
+}
+
+/// A trial whose tracker is lost for this many frames starts over.
+const TRIAL_LOST_FRAMES: u32 = 20;
 
 struct AutoMotion {
     cancelled: Option<Box<dyn Fn() -> bool + Send>>,
@@ -1197,6 +1216,44 @@ impl PassPipeline {
         std::mem::take(&mut self.still_background_discarded)
     }
 
+    /// Colour pictures that go with the keyframes taken back last ((time, depth frame index)), when the
+    /// pass keeps its others. The worker takes them out of its copies.
+    pub fn take_still_background_pictures(&mut self) -> Vec<(u64, u64)> {
+        std::mem::take(&mut self.still_background_pictures)
+    }
+
+    /// The pass starts over on a new model: the region search, the pose estimator and the colour recorder
+    /// belong to the scene that ended.
+    fn start_over(&mut self) {
+        self.depth.restart_region_search();
+        if let Some(p) = self.pose.as_mut() {
+            p.restart();
+        }
+        // The tracker's world frame starts over, so every colour keyframe taken so far belongs to the
+        // ended frame: at its old pose it would be projected onto the new model on Stop, and the
+        // selector's last view would skip the first colour frames of the new one. The worker is told to
+        // clear the pass's copies.
+        self.color = self.color.take().map(|_| Default::default());
+        self.exported_rgb_keyframes = 0;
+        self.still_background_rgb_voided = true;
+    }
+
+    /// Takes back what was fused at poses the notice does not believe; returns whether anything of the
+    /// pass is left.
+    fn take_back(&mut self, taken: Vec<(u64, u64)>, tracker: &mut Tracker) -> bool {
+        if !taken.is_empty() {
+            let flags: Vec<(u64, bool)> = taken.iter().map(|&(_, id)| (id, true)).collect();
+            tracker.set_discarded_many(&flags);
+            self.still_background_discarded.extend(taken.iter().map(|&(_, id)| id));
+        }
+        let kept = tracker.keyframes().iter().any(|k| !k.discarded);
+        if let (true, Some(&(first, _)), Some(c)) = (kept, taken.first(), self.color.as_mut()) {
+            self.still_background_pictures.extend(c.forget_from(first));
+            self.exported_rgb_keyframes = self.exported_rgb_keyframes.min(c.keyframes().len());
+        }
+        kept
+    }
+
     /// Whether the still-background hold released with nothing kept in this frame, so the
     /// tracker's world frame started over: every colour keyframe taken so far belongs to the
     /// ended frame and is void ([`Pipeline::rgb_keyframes`] starts over too). The worker takes
@@ -1295,16 +1352,15 @@ impl PassPipeline {
         self.color_estimate_ms = None;
         let _run = scancraft_core::prof::span("pl.run");
         // The still-background notice holds the pass: while the moving surface has no depth in
-        // range, nothing is registered or fused. Only the notice sees the frames (Full-field HD:
-        // to release the pass when the part comes back into range; Hybrid HD has no depth image
-        // of its own here, so it stays held until the pass ends).
+        // range, nothing is registered or fused. Only the notice sees the frames, to release the
+        // pass when the part comes back into range. (Hybrid HD is never held: `Follows`.)
         if self.still_background.as_ref().is_some_and(|sb| sb.held()) {
             let depth = if self.still_background_frame_depth { frame.depth.as_ref() } else { None };
             let sb = self.still_background.as_mut().unwrap();
             if sb.observe_frame(frame, tracker.current_pose, depth, false) != StillBackgroundVerdict::Release {
                 let mut status = tracker.skip_frame_as_lost();
                 status.state = TrackingState::Lost;
-                status.out_of_range = Some(scancraft_slam::OutOfRange { distance_mm: sb.distance_mm() });
+                status.out_of_range = Some(scancraft_slam::OutOfRange { distance_mm: sb.distance_mm(), follows_still: false });
                 return Some(status);
             }
             // Released: the moving surface has depth in range again. Where nothing was kept, the
@@ -1313,21 +1369,12 @@ impl PassPipeline {
             // pass scans it. With keyframes kept, the region is still the right one and the
             // tracker re-localises in the kept model as before.
             if tracker.keyframes().iter().all(|k| k.discarded) {
-                self.depth.restart_region_search();
-                if let Some(p) = self.pose.as_mut() {
-                    p.restart();
-                }
-                // The tracker's world frame starts over on the part that came back, so every
-                // colour keyframe taken so far belongs to the ended frame: at its old pose it
-                // would be projected onto the new model on Stop, and the selector's last view
-                // (the still pose before the alarm) would skip the first in-range colour frames.
-                // Start the recorder over and tell the worker to clear the pass's copies.
-                self.color = self.color.take().map(|_| Default::default());
-                self.exported_rgb_keyframes = 0;
-                self.still_background_rgb_voided = true;
+                self.start_over();
                 log::info!("pipeline: the still-background hold released with nothing kept; the region search and the colour recorder start over");
             }
         }
+        // Poses that follow something still: a pass that keeps a model is followed in it, no more.
+        let fuse = fuse && !self.follows.as_ref().is_some_and(|f| f.trial.is_none());
         if let Some(auto) = &mut self.auto {
             auto.start.get_or_insert_with(|| tracker.keyframes().len());
         }
@@ -1620,35 +1667,89 @@ impl PassPipeline {
             let pose = frame.dots_to_ir.map_or(status.current_pose, |t| compose(&status.current_pose, &t));
             c.observe(frame, &pose);
         }
-        // The still-background notice: pictures that change steadily while the pose does not
-        // explain them and the moving surface has no depth in range mean the part stands outside
-        // the range and the pass follows the still background. Hold the pass and take back what
-        // was fused since the last honest interval (restorable, and said to the user).
-        if self.still_background.is_some() {
-            let depth = if self.still_background_frame_depth {
-                frame.depth.as_ref()
-            } else {
-                self.depth.uncropped_depth()
-            };
-            let sb = self.still_background.as_mut().unwrap();
-            if let Some(id) = status.keyframe {
-                sb.note_keyframe(id);
-            }
-            let tracking = matches!(status.state, TrackingState::Tracking | TrackingState::Slow);
-            if let StillBackgroundVerdict::Alarm { distance_mm } = sb.observe_frame(frame, status.current_pose, depth, tracking) {
-                let ids = sb.take_pending_keyframes();
-                if !ids.is_empty() {
-                    let flags: Vec<(u64, bool)> = ids.iter().map(|&id| (id, true)).collect();
-                    tracker.set_discarded_many(&flags);
-                    self.still_background_discarded = ids;
-                }
-                status.state = TrackingState::Lost;
-                status.keyframe = None;
-                status.out_of_range = Some(scancraft_slam::OutOfRange { distance_mm });
-                log::warn!("pipeline: the moving surface has no depth in range; the pass is held");
-            }
+        if object.is_none() {
+            self.notice_still_background(frame, tracker, &mut status);
         }
         Some(status)
+    }
+
+    /// Drops what the pass fused on trial ([`Follows`]) and starts it over; nothing without a trial.
+    fn drop_trial(&mut self, tracker: &mut Tracker) {
+        let Some(follows) = self.follows.as_mut() else { return };
+        let ids: Vec<u64> = follows.trial.iter_mut().flat_map(std::mem::take).map(|(_, id)| id).collect();
+        if ids.is_empty() {
+            return;
+        }
+        follows.lost = 0;
+        tracker.forget_keyframes(&ids);
+        self.start_over();
+        if let Some(sb) = self.still_background.as_mut() {
+            sb.restart_turn();
+        }
+    }
+
+    /// The still-background notice: pictures that change steadily while the pose does not
+    /// explain them and the moving surface has no depth in range mean the part stands outside
+    /// the range and the pass follows the still background. Hold the pass and take back what
+    /// was fused since the last honest interval (restorable, and said to the user). Hybrid HD also
+    /// notices poses that stay behind the part's turn in the pictures while the part is in range.
+    fn notice_still_background(&mut self, frame: &SensorFrame, tracker: &mut Tracker, status: &mut TrackingStatus) {
+        let depth = if self.still_background_frame_depth { frame.depth.as_ref() } else { self.depth.uncropped_depth() };
+        let Some(sb) = self.still_background.as_mut() else { return };
+        if let Some(id) = status.keyframe {
+            sb.note_keyframe(frame.frame_index, id);
+            if let Some(trial) = self.follows.as_mut().and_then(|f| f.trial.as_mut()) {
+                trial.push((frame.frame_index, id));
+            }
+        }
+        let tracking = matches!(status.state, TrackingState::Tracking | TrackingState::Slow);
+        let verdict = sb.observe_frame(frame, status.current_pose, depth, tracking);
+        match verdict {
+            StillBackgroundVerdict::Alarm { distance_mm } => {
+                let taken = sb.take_pending_keyframes();
+                self.take_back(taken, tracker);
+                status.state = TrackingState::Lost;
+                status.keyframe = None;
+                status.out_of_range = Some(scancraft_slam::OutOfRange { distance_mm, follows_still: false });
+                log::warn!("pipeline: the moving surface has no depth in range; the pass is held");
+                return;
+            }
+            StillBackgroundVerdict::Behind { .. } | StillBackgroundVerdict::Stands if self.follows.is_none() => {
+                let taken = if let StillBackgroundVerdict::Behind { degrees } = verdict {
+                    log::warn!("pipeline: the poses stay {degrees:.0} degrees behind the turn of the part in the pictures; nothing is fused until they follow it");
+                    sb.take_unproven_keyframes()
+                } else {
+                    log::warn!("pipeline: the poses stand still while the pictures move; nothing is fused until they follow");
+                    sb.take_pending_keyframes()
+                };
+                let kept = self.take_back(taken, tracker);
+                if !kept {
+                    self.start_over();
+                } else if let Some(p) = self.pose.as_mut() {
+                    // Its colour map was drawn at the wrong poses too.
+                    p.restart();
+                }
+                self.still_background.as_mut().unwrap().restart_turn();
+                self.follows = Some(Follows { trial: (!kept).then(Vec::new), lost: 0 });
+            }
+            StillBackgroundVerdict::InStep => {
+                log::info!("pipeline: the poses follow the part again");
+                // What the trial fused is proven now: it goes on the log's rows late.
+                let trial = self.follows.take().and_then(|f| f.trial).unwrap_or_default();
+                self.deferred_keyframes.extend(trial.into_iter().filter(|&(_, id)| status.keyframe != Some(id)));
+                return;
+            }
+            _ => {}
+        }
+        let Some(follows) = self.follows.as_mut() else { return };
+        follows.lost = if tracking { 0 } else { follows.lost + 1 };
+        let contradicted = matches!(verdict, StillBackgroundVerdict::Doubt | StillBackgroundVerdict::Behind { .. } | StillBackgroundVerdict::Stands);
+        if contradicted || follows.lost >= TRIAL_LOST_FRAMES {
+            self.drop_trial(tracker);
+        }
+        status.state = TrackingState::Lost;
+        status.keyframe = None;
+        status.out_of_range = Some(scancraft_slam::OutOfRange { distance_mm: None, follows_still: true });
     }
 
     /// A fused frame with a fixed marker pose in a pass with [`DepthTiming`]: the frames waiting
@@ -1733,6 +1834,8 @@ impl PassPipeline {
     /// a frame without a marker pose does it by itself. Afterwards the tracker's pose is put back
     /// to the last frame's. Returns whether anything waited.
     pub fn flush_deferred(&mut self, tracker: &mut Tracker) -> bool {
+        // Frames fused on trial (`Follows`) that nothing has proven yet do not stay in the pass.
+        self.drop_trial(tracker);
         if self.pending.is_empty() {
             return false;
         }
@@ -1858,6 +1961,10 @@ impl PassPipeline {
 
     /// Returns RGB keyframes added since the last call.
     pub fn take_new_rgb_keyframes(&mut self) -> Vec<scancraft_color::RgbKeyframe> {
+        if self.follows.is_some() {
+            // (On trial: they come once the poses are proven.)
+            return Vec::new();
+        }
         let kfs = self.color.as_ref().map_or(&[][..], |c| c.keyframes());
         if self.exported_rgb_keyframes >= kfs.len() {
             return Vec::new();
@@ -1956,19 +2063,19 @@ pub struct PipelineOptions {
 
 /// Whether a new capture with `config` runs the still-background notice
 /// ([`PipelineOptions::still_background`]): every turntable pass that tracks by Color or Feature
-/// on Full-field HD. Marker modes are unchanged, and handheld passes never run it (a scanner
-/// moved by hand explains its pictures' motion by its pose).
+/// on Full-field HD, and on Hybrid HD where its pictures are lit (Color, and Feature with Record
+/// colour: [`feature_with_pictures`]). Marker modes are unchanged, and handheld passes never run it (a
+/// scanner moved by hand explains its pictures' motion by its pose).
 ///
-/// Hybrid HD is left out on purpose, measured on the simulator
-/// (`docs/reports/2026-12-29-still-background.md`): its depth comes from host stereo inside the
-/// same depth window, so a part outside the window and a textureless part inside it both leave
-/// the moving matches without depth — the signatures are identical, and any rule that alarms on
-/// one false-alarms on the other. Full-field HD's structured light measures a textureless part
-/// inside the window, so there the signature is sound.
+/// Hybrid HD runs [`StillBackground::for_hybrid`] (`docs/reports/2026-12-31-background-notice-hybrid.md`).
+/// Its infrared pictures show the projector's dots, which stand still, so without colour there is no proof.
 pub fn still_background_default(config: &ScanConfig) -> bool {
     config.turntable_mode.is_turntable()
-        && matches!(config.tracking, TrackingMode::Color | TrackingMode::Feature)
-        && config.light == LightSource::FullFieldHd
+        && match config.light {
+            LightSource::FullFieldHd => matches!(config.tracking, TrackingMode::Color | TrackingMode::Feature),
+            LightSource::HybridHd => config.tracking == TrackingMode::Color || feature_with_pictures(config),
+            _ => false,
+        }
 }
 
 /// Whether a new capture with `config` tracks by [`PipelineOptions::wide_dots`]: every one that
@@ -2433,10 +2540,15 @@ pub fn pipeline_with(config: &ScanConfig, min_mm: f32, max_mm: f32, options: &Pi
         previous_fixed: None,
         deferred_keyframes: Vec::new(),
         distance_samples_mm: None,
-        still_background: still_background_on.then(|| StillBackground::new(min_mm, max_mm)),
+        still_background: still_background_on.then(|| match config.light {
+            LightSource::HybridHd => StillBackground::for_hybrid(min_mm, max_mm),
+            _ => StillBackground::new(min_mm, max_mm),
+        }),
         still_background_frame_depth: config.light == LightSource::FullFieldHd,
         still_background_discarded: Vec::new(),
         still_background_rgb_voided: false,
+        still_background_pictures: Vec::new(),
+        follows: None,
     })
 }
 

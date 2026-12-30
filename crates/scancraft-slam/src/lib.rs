@@ -118,6 +118,9 @@ pub struct TrackingStatus {
 pub struct OutOfRange {
     /// The measured distance of the moving surface, mm, when the depth image still reaches it.
     pub distance_mm: Option<f32>,
+    /// The part is in range, but the poses followed something that stands still (Hybrid HD): what stands
+    /// beside or behind the turntable has to go.
+    pub follows_still: bool,
 }
 
 /// A pose for the next frame from another source (marker or colour tracking).
@@ -1695,6 +1698,15 @@ impl Tracker {
             }
         }
         if changed {
+            self.rebuild();
+        }
+    }
+
+    /// Removes the frames `ids` for good, as if they had never been stored, then rebuilds.
+    pub fn forget_keyframes(&mut self, ids: &[u64]) {
+        let before = self.keyframes.len();
+        self.keyframes.retain(|k| !ids.contains(&k.id));
+        if self.keyframes.len() != before {
             self.rebuild();
         }
     }
@@ -5103,6 +5115,31 @@ mod tests {
             resumed.registration_model.check_target();
         }
         assert!(!resumed.is_locating());
+    }
+
+    /// Frames forgotten leave no trace: the model is that of a pass that never stored them, and a pass
+    /// that forgets all of them starts anew.
+    #[test]
+    fn forgotten_keyframes_are_as_if_never_stored() {
+        let scene = scene();
+        let mut tracker = Tracker::new();
+        let mut before = 0;
+        for k in 0..12 {
+            if k == 6 {
+                before = tracker.fused_points().len();
+            }
+            tracker.register_frame(&observe(&scene, &pose_at(k * 2), k as u32 + 1));
+        }
+        let ids: Vec<u64> = tracker.keyframes().iter().map(|k| k.id).collect();
+        assert!(ids.len() >= 10 && tracker.fused_points().len() > before);
+        tracker.forget_keyframes(&ids[6..]);
+        assert_eq!(tracker.keyframes().iter().map(|k| k.id).collect::<Vec<_>>(), ids[..6]);
+        let resumed = Tracker::from_keyframes(tracker.config.clone(), tracker.keyframes().to_vec());
+        assert_eq!(tracker.fused_points().len(), resumed.fused_points().len());
+        tracker.forget_keyframes(&ids);
+        assert!(tracker.keyframes().is_empty() && tracker.fused_points().is_empty() && !tracker.has_model());
+        let status = tracker.register_frame(&observe(&scene, &pose_at(3), 50));
+        assert!(status.keyframe.is_some_and(|id| !ids.contains(&id)), "a new start, under a new id: {status:?}");
     }
 
     #[test]
