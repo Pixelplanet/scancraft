@@ -127,9 +127,24 @@ with and without the rule.
 | turn2 | 259 | 1.0 | nothing | 75.8 / 94.7 % | the same | 0 |
 | F3 | 661 | 12.6 | nothing | 0 / 86.7 % | 60.8 / 94.0 % | 0 |
 
-Whole passes replayed with the rule as it is now (points before -> after, poses the same, nothing gone within 130 mm of the axis): C2 1,499,653 -> 51,745, C60 1,870,222 -> 94,854,
-F2 (298 degrees, axis 3.7 mm) 1,385,630 -> 72,589, XCs (379 degrees) 1,368,212 -> 78,616.
+Whole passes replayed with the rule as it is now. The poses are the same as without it, and nothing within 105 mm of the axis goes.
 
+| recording | tracked turn, degrees | points before -> after |
+| --- | --- | --- |
+| C60 | 256 | 1,870,222 -> 94,854 |
+| F2 | 298 | 1,385,630 -> 72,589 |
+| C2 | 316 | 1,499,653 -> 51,745 |
+| F75 | 321 | 2,351,577 -> 102,584 |
+| XCs | 379 | 1,368,212 -> 78,616 |
+| XFs | 379 | 1,435,850 -> 86,404 |
+| C3 | 718 | 1,896,442 -> 60,742 |
+| XF | 896 | 1,932,972 -> 94,070 |
+| XC | 897 | 1,745,502 -> 88,998 |
+| F3 (axis wanders 12.6 mm) | 661 | 2,261,247 -> 787,745 |
+| turn2 (1,202 of 2,528 pictures tracked) | 259 | 151,440 -> 103,889 |
+| turn1 (778 of 2,647 tracked) | - | 650,203, nothing goes |
+
+- In turn2 what goes at 105 to 130 mm lies evenly round the axis over all of the turn: a cube that stood beside the platter.
 - The first version did nearly nothing below 340 degrees (C2, C60, F75, turn2) and nothing with an axis that wanders by more than 3 mm (F2, F3).
 - F3 is a badly tracked pass: the poses put the still things at many places between 105 and 160 mm, inside the limit with its doubt.
 
