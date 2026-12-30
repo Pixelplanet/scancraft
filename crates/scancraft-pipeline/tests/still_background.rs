@@ -377,6 +377,16 @@ fn the_case_summary_noticed() {
     }
 }
 
+/// The full matrix with the notice off (today's behaviour): every scene, both light sources,
+/// 0.5 / 1 / 4 degrees a frame, five noise seeds.
+#[test]
+#[ignore]
+fn the_case_today() {
+    for row in matrix(false) {
+        eprintln!("{row}");
+    }
+}
+
 /// The same matrix with the notice on: every case must end Lost, noticed, with no wrong frame
 /// tracked after the notice fired.
 #[test]
