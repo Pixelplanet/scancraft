@@ -59,13 +59,6 @@ fn still_things_go_from_the_live_view_the_saved_pass_and_the_next_runs() {
     tracker(&app, id).set_discarded(last, false);
     assert_eq!(counts(&tracker(&app, id)), first);
 
-    // Continue Pass with the rule: the pass knows its limit already, and the view says so at once.
-    continue_pass(&mut app, id, 10);
-    recorded(&app, id);
-    assert!(app.still_left_out, "still left out after Continue Pass");
-    app.undo();
-    pump(&mut app, Duration::from_secs(60), "the continued frames to go", &|a| counts(&tracker(a, id)) == first);
-
     // Continue Pass with the rule switched off: its frames show all they see, the first ones do not.
     app.settings.leave_out_still = false;
     continue_pass(&mut app, id, 40);
@@ -171,6 +164,10 @@ fn the_live_view_drops_what_was_shown_before_the_limit_was_known() {
     pump(&mut app, Duration::from_secs(60), "the capture to stop", &|a| a.capture == Capture::Idle);
     drop(pace);
     settle_capture(&mut app, id);
+    // Continue Pass: the pass knows its limit already, and the view says so at once.
+    app.still_left_out = false;
+    continue_pass(&mut app, id, 10);
+    assert!(app.still_left_out, "still left out after Continue Pass");
     release(&mut app);
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -1203,6 +1203,7 @@ pub(crate) fn replay_log(
             }
         };
 
+        let mut window_said = None;
         let mut each = |mut frame: SensorFrame| -> bool {
             use scancraft_io::live_mask::GateDecision;
             let mut action = FrameAction::Process;
@@ -1552,6 +1553,13 @@ pub(crate) fn replay_log(
                 proc_ms: started.elapsed().as_secs_f32() * 1000.0,
                 color: ColorPairing::of(frame.color.as_ref().map(|c| c.timestamp_ms)),
             });
+            let window = tracker.part_window().map(|w| (w, w.verdict(config.min_mm, config.max_mm)));
+            if window.map(|(_, v)| v) != window_said {
+                window_said = window.map(|(_, v)| v);
+                if let Some((w, v)) = window {
+                    eprintln!("Depth window at device time {} ms: the part from {:.0} to {:.0} mm, {v:?}", frame.timestamp_ms, w.near_mm, w.far_mm);
+                }
+            }
             // As live: a keyframe made one frame late goes on its own frame's row.
             crate::capture::put_late_keyframes(&mut rows, seg as u32, &pipeline.take_deferred_keyframes());
             let completed = tracker.take_frame_fusion();
