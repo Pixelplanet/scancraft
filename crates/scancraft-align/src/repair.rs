@@ -920,13 +920,19 @@ fn poly_rms(pts: &[(f64, f64, f64)], poly: &Poly, kept: &[bool]) -> f32 {
 /// over 60° away or backwards are refused); with estimated normals, whose signs can be mixed,
 /// the frame comes from the marked points instead. Gap cells are raster cells (cell = the point
 /// pitch) inside the marks' area with no marks, no point of the reference surface near their
-/// centre (one robust quadric over all the marks says what the surface is; a face behind the
-/// gap sits off it and does not block the cell), and marks on both sides on at least 4 of 8
-/// lines through the cell, the two sides within `widest_mm` of each other — so nothing outside
-/// the marks fills. Per connected gap the marks within 5 mm fit a robust height polynomial
-/// (quadric; cubic when the marked band is at least 3 mm wide, clearly better and close to the
-/// quadric over the gap), refused when the marks bend over 0.15 mm off the quadric — a step
-/// across the gap reads as two levels and is refused with its height — or lie on two layers.
+/// centre (a robust height quadric fitted to the marks around each node of a coarse grid says
+/// what the surface is locally, so a curved marked surface is followed; a face behind the gap
+/// sits off it and does not block the cell), and marks on both sides on at least 5 of 8 lines
+/// through the cell, the two sides within `widest_mm` of each other — so nothing outside the
+/// marks fills, at any rotation of an inner corner. Per connected gap the marks within 5 mm fit
+/// a robust height polynomial (quadric; cubic when the marked band is at least 3 mm wide,
+/// clearly better and close to the quadric over the gap), refused when the marks bend over
+/// 0.15 mm off the quadric, when the two sides of the gap sit at different heights against the
+/// fit (a step reads as two levels and is refused with its height), when a significant minority
+/// of the marks lies systematically off the fit (an asymmetric step the robust fit dropped),
+/// when one connected ring of marks leaves the lines crossing the gap at different heights
+/// against the trend of the marks away from the rim (a step the single fit absorbed into a
+/// ramp), or when they lie on two layers.
 /// New points sit every pitch/4, nearest the rim first, accepted at 0.8 x pitch from every
 /// existing point and every accepted one, at most 200 000. They carry the surface normal (or
 /// the placeholder when the cloud's normals are not real), the colour of the 4 nearest marks,
@@ -999,32 +1005,6 @@ pub fn fill(input: &RepairInput, widest_mm: f32) -> Result<Repair, String> {
     let near = Near::new(cloud, input.marks, widest + 10.0);
     let marked = near.marked_near(input.marks);
     let pitch = estimate_pitch(&near, &marked);
-    // The reference surface: one robust quadric over all the marks (subsampled). A near point
-    // counts as occupying its raster cell only when it lies on this surface (within tol_h), so
-    // a face behind the gap — the back of a plate, a table under the part — projects into the
-    // same cells but sits off the surface and no longer blocks the gap.
-    let mark_pts: Vec<(f64, f64, f64)> = marked
-        .iter()
-        .map(|&ni| {
-            let w = near.pos[ni as usize] - origin;
-            (w.dot(u) as f64, w.dot(v) as f64, w.dot(n) as f64)
-        })
-        .collect();
-    let stride = (mark_pts.len() / 20_000).max(1);
-    let sample: Vec<(f64, f64, f64)> = mark_pts.iter().step_by(stride).copied().collect();
-    let gfit = fit_poly(&sample, 2);
-    let tol_h = gfit.as_ref().map_or(f32::INFINITY, |(g, kept)| (3.0 * poly_rms(&sample, g, kept)).clamp(0.75, 2.0));
-    let on_surface: Vec<bool> = near
-        .pos
-        .iter()
-        .map(|p| {
-            let w = *p - origin;
-            match &gfit {
-                Some((g, _)) => (w.dot(n) as f64 - g.at(w.dot(u) as f64, w.dot(v) as f64)).abs() as f32 <= tol_h,
-                None => true,
-            }
-        })
-        .collect();
     // The 2D raster over the near points, in the (u, v) frame at `origin`.
     let (mut umin, mut umax, mut vmin, mut vmax) = (f32::INFINITY, f32::NEG_INFINITY, f32::INFINITY, f32::NEG_INFINITY);
     for p in &near.pos {
@@ -1064,18 +1044,13 @@ pub fn fill(input: &RepairInput, widest_mm: f32) -> Result<Repair, String> {
         let w = p - origin;
         (w.dot(u), w.dot(v))
     };
-    // All near points per cell and the marked points per cell (counting sorts), and which cells
-    // hold a point on the reference surface.
+    // All near points per cell and the marked points per cell (counting sorts).
     let mut point_start = vec![0u32; n_cells + 1];
     let mut mark_start = vec![0u32; n_cells + 1];
-    let mut cell_on = vec![false; n_cells];
     for (ni, p) in near.pos.iter().enumerate() {
         let (x, y) = xy_of(*p);
         if let Some(c) = cell_of(x, y) {
             point_start[c + 1] += 1;
-            if on_surface[ni] {
-                cell_on[c] = true;
-            }
             if input.marks[near.src[ni] as usize] != 0 {
                 mark_start[c + 1] += 1;
             }
@@ -1133,6 +1108,172 @@ pub fn fill(input: &RepairInput, widest_mm: f32) -> Result<Repair, String> {
     if cu1 < cu0 || cv1 < cv0 {
         return Err("No marks to fill from".to_string());
     }
+    // The reference surface, locally: a robust height quadric fitted to the marks around each
+    // node of a coarse grid over the raster. (One global quadric bends off a curved marked
+    // surface further than its tolerance, which read intact surface as empty and filled it with
+    // spurious points.) A near point counts as occupying its raster cell only when it lies on
+    // the reference near it (within that node's tolerance), so a face behind the gap — the back
+    // of a plate, a table under the part — projects into the same cells but sits off the surface
+    // and no longer blocks the gap. Points too far from any fitted node to judge count as on
+    // the surface: they can only block a cell, never open one.
+    let node_step = ((3.0 / cell2d).ceil() as usize).max(2);
+    let nodes_u = nu.div_ceil(node_step);
+    let nodes_v = nv.div_ceil(node_step);
+    let n_nodes = nodes_u * nodes_v;
+    let node_cell = |k: usize| -> usize {
+        let iu = (k % nodes_u) * node_step;
+        let iv = (k / nodes_u) * node_step;
+        iv.min(nv - 1) * nu + iu.min(nu - 1)
+    };
+    // The distance of each cell to the nearest mark cell (in cells), to skip nodes with no
+    // marks in reach.
+    let r_max = widest + 6.0;
+    let mut dist_mark = vec![u32::MAX; n_cells];
+    {
+        let mut queue: Vec<usize> = Vec::new();
+        for c in 0..n_cells {
+            if !marks_in(c).is_empty() {
+                dist_mark[c] = 0;
+                queue.push(c);
+            }
+        }
+        let mut head = 0;
+        while head < queue.len() {
+            let c = queue[head];
+            head += 1;
+            let (iu, iv) = (c % nu, c / nu);
+            for (du, dv) in [(1isize, 0isize), (-1, 0), (0, 1), (0, -1)] {
+                let (ju, jv) = (iu as isize + du, iv as isize + dv);
+                if ju < 0 || jv < 0 || ju >= nu as isize || jv >= nv as isize {
+                    continue;
+                }
+                let d = jv as usize * nu + ju as usize;
+                if dist_mark[d] == u32::MAX {
+                    dist_mark[d] = dist_mark[c] + 1;
+                    queue.push(d);
+                }
+            }
+        }
+    }
+    // The node fits: (height quadric in the (u, v) frame, tolerance), None where no fit holds.
+    let node_fits: Vec<Option<(Poly, f32)>> = (0..n_nodes)
+        .into_par_iter()
+        .map(|k| {
+            let c = node_cell(k);
+            if dist_mark[c] == u32::MAX || dist_mark[c] as f32 * cell2d > r_max {
+                return None;
+            }
+            let (iu, iv) = (c % nu, c / nu);
+            let cx = umin + (iu as f32 + 0.5) * cell2d;
+            let cy = vmin + (iv as f32 + 0.5) * cell2d;
+            // Gather the marks within a radius that grows until enough are found (kept small
+            // at the start so a node's fit follows its own side of a gap, not both).
+            let mut r = 1.5f32.max(2.0 * cell2d);
+            let mut gathered: Vec<u32> = Vec::new();
+            loop {
+                gathered.clear();
+                let reach = (r / cell2d).ceil() as isize;
+                for dv in -reach..=reach {
+                    for du in -reach..=reach {
+                        let (ju, jv) = (iu as isize + du, iv as isize + dv);
+                        if ju < 0 || jv < 0 || ju >= nu as isize || jv >= nv as isize {
+                            continue;
+                        }
+                        let wx = umin + (ju as f32 + 0.5) * cell2d - cx;
+                        let wy = vmin + (jv as f32 + 0.5) * cell2d - cy;
+                        if wx * wx + wy * wy > r * r {
+                            continue;
+                        }
+                        gathered.extend_from_slice(marks_in(jv as usize * nu + ju as usize));
+                    }
+                }
+                if gathered.len() >= 24 || r >= r_max {
+                    break;
+                }
+                r = (r * 1.6).min(r_max);
+            }
+            if gathered.len() < 8 {
+                return None;
+            }
+            let stride = (gathered.len() / 300).max(1);
+            let pts: Vec<(f64, f64, f64)> = gathered
+                .iter()
+                .step_by(stride)
+                .map(|&ni| {
+                    let w = near.pos[ni as usize] - origin;
+                    (w.dot(u) as f64, w.dot(v) as f64, w.dot(n) as f64)
+                })
+                .collect();
+            let (poly, kept) = fit_poly(&pts, 2)?;
+            if kept.iter().filter(|k| **k).count() < 8 {
+                return None;
+            }
+            let rms = poly_rms(&pts, &poly, &kept);
+            Some((poly, (3.0 * rms).clamp(0.75, 2.0)))
+        })
+        .collect();
+    // Each cell's nearest fitted node (BFS from the fitted nodes, capped so a fit is never
+    // read far from where it was fitted); cells beyond the cap keep no node.
+    let node_cap = (2 * node_step + 2) as u32;
+    let mut nearest_node = vec![u32::MAX; n_cells];
+    {
+        let mut ndist = vec![u32::MAX; n_cells];
+        let mut queue: Vec<usize> = Vec::new();
+        for k in 0..n_nodes {
+            if node_fits[k].is_some() {
+                let c = node_cell(k);
+                if ndist[c] == u32::MAX {
+                    ndist[c] = 0;
+                    nearest_node[c] = k as u32;
+                    queue.push(c);
+                }
+            }
+        }
+        let mut head = 0;
+        while head < queue.len() {
+            let c = queue[head];
+            head += 1;
+            if ndist[c] >= node_cap {
+                continue;
+            }
+            let (iu, iv) = (c % nu, c / nu);
+            for (du, dv) in [(1isize, 0isize), (-1, 0), (0, 1), (0, -1)] {
+                let (ju, jv) = (iu as isize + du, iv as isize + dv);
+                if ju < 0 || jv < 0 || ju >= nu as isize || jv >= nv as isize {
+                    continue;
+                }
+                let d = jv as usize * nu + ju as usize;
+                if ndist[d] == u32::MAX {
+                    ndist[d] = ndist[c] + 1;
+                    nearest_node[d] = nearest_node[c];
+                    queue.push(d);
+                }
+            }
+        }
+    }
+    // Which near points lie on the reference surface near them, and which cells hold one.
+    let on_surface: Vec<bool> = near
+        .pos
+        .iter()
+        .map(|p| {
+            let w = *p - origin;
+            let (x, y) = (w.dot(u), w.dot(v));
+            let Some(c) = cell_of(x, y) else { return true };
+            let k = nearest_node[c] as usize;
+            let Some((poly, tol)) = node_fits.get(k).and_then(|f| f.as_ref()) else { return true };
+            (w.dot(n) as f64 - poly.at(x as f64, y as f64)).abs() as f32 <= *tol
+        })
+        .collect();
+    let mut cell_on = vec![false; n_cells];
+    for (ni, p) in near.pos.iter().enumerate() {
+        if !on_surface[ni] {
+            continue;
+        }
+        let (x, y) = xy_of(*p);
+        if let Some(c) = cell_of(x, y) {
+            cell_on[c] = true;
+        }
+    }
     // A cell counts as occupied when a point within occ_r of its centre lies on the reference
     // surface: the intact surface blocks its cells, a face behind it does not.
     let occ_r = (1.5 * pitch).max(0.75 * cell2d);
@@ -1172,8 +1313,10 @@ pub fn fill(input: &RepairInput, widest_mm: f32) -> Result<Repair, String> {
         false
     };
     // Gap cells: no marks, not occupied, inside the marks' box, with marks on both sides on
-    // >= 4 of 8 lines, the two sides within `widest` of each other. Four lines keep the empty
-    // quadrant beside an inner corner (three lines reach round it) from filling with air.
+    // >= 5 of 8 lines, the two sides within `widest` of each other. Five lines keep the empty
+    // quadrant beside an inner corner from filling with air whatever the corner's rotation:
+    // four fixed lines reach round an axis-aligned corner, and a rotated corner puts four
+    // lines across the empty quadrant — never five (measured over rotations 0-45°).
     // The 8 line directions, each oriented into the same half-plane (dx > 0, or dx == 0 with
     // dy > 0) so the height difference of a line's two sides has a comparable sign on every
     // line: h(side the direction points to) - h(other side).
@@ -1199,12 +1342,11 @@ pub fn fill(input: &RepairInput, widest_mm: f32) -> Result<Repair, String> {
         }
         None
     };
-    // Height differences between the marks on the two sides of each gap cell, per line:
-    // (gap cell, h(+side) - h(-side) with the line's canonical direction, the same difference
-    // oriented away from the frame's origin). A step across the gap shows the same difference
-    // on every line that crosses it under one of the two orientations; curvature shows mixed
-    // signs around the gap under both.
-    let mut side_dh: Vec<(usize, f32, f32)> = Vec::new();
+    // The mark cells a gap cell's lines hit on both sides: (gap cell, +side cell, -side cell,
+    // away sign). The height difference of the two sides is judged later, per component,
+    // against that component's fitted surface (raw heights in the mean-normal frame tilt on a
+    // curved surface with unequal mark bands and read a smooth slope as a step).
+    let mut line_hits: Vec<(u32, u32, u32, f32)> = Vec::new();
     let mut gap = vec![false; n_cells];
     for iv in cv0.saturating_sub(1)..=(cv1 + 1).min(nv - 1) {
         for iu in cu0.saturating_sub(1)..=(cu1 + 1).min(nu - 1) {
@@ -1219,14 +1361,13 @@ pub fn fill(input: &RepairInput, widest_mm: f32) -> Result<Repair, String> {
                 if let (Some((tp, cp)), Some((tm, cm))) = (march(cx, cy, *dx, *dy), march(cx, cy, -*dx, -*dy)) {
                     if tp + tm <= widest {
                         lines += 1;
-                        let dh = mark_h[cp] - mark_h[cm];
                         // Oriented away from the origin: h(side away) - h(side toward).
-                        let dh_away = if cx * dx + cy * dy >= 0.0 { dh } else { -dh };
-                        side_dh.push((c, dh, dh_away));
+                        let s = if cx * dx + cy * dy >= 0.0 { 1.0f32 } else { -1.0f32 };
+                        line_hits.push((c as u32, cp as u32, cm as u32, s));
                     }
                 }
             }
-            if lines >= 4 {
+            if lines >= 5 {
                 gap[c] = true;
             }
         }
@@ -1288,6 +1429,46 @@ pub fn fill(input: &RepairInput, widest_mm: f32) -> Result<Repair, String> {
         }
         comps.push(cells);
     }
+    // Components too small to fill are dropped (the odd cell beside an inner corner that five
+    // lines reach round at some rotations), and the rest remapped, so the "no gap" answer
+    // stays honest.
+    {
+        let mut remap = vec![u32::MAX; comps.len()];
+        let mut kept: Vec<Vec<usize>> = Vec::with_capacity(comps.len());
+        for (i, cells) in comps.drain(..).enumerate() {
+            if cells.len() >= 4 {
+                remap[i] = kept.len() as u32;
+                kept.push(cells);
+            } else {
+                for &c in &cells {
+                    comp_of[c] = u32::MAX;
+                }
+            }
+        }
+        for c in 0..n_cells {
+            let id = comp_of[c];
+            if id != u32::MAX {
+                comp_of[c] = remap[id as usize];
+            }
+        }
+        comps = kept;
+    }
+    if comps.is_empty() {
+        return Err("No gap inside the marks: mark the points around the gap, or widen Widest gap".to_string());
+    }
+    // The line hits of each component's cells, for the two-levels check.
+    let mut comp_lines: Vec<Vec<(u32, u32, u32, f32)>> = vec![Vec::new(); comps.len()];
+    for &(c, cp, cm, s) in &line_hits {
+        let id = comp_of[c as usize];
+        if id != u32::MAX {
+            comp_lines[id as usize].push((c, cp, cm, s));
+        }
+    }
+    // The piece-linking grid and the around-mark stamps are shared by all components (rebuilding
+    // them per component cost a pass over all near points each time).
+    let link = 2.5 * pitch;
+    let link_grid = Grid::new(&near.pos, link.max(0.05));
+    let mut seen = vec![0u32; near.pos.len()];
     // The neighbour grid over the near points, for the distance checks and the colours.
     let near_grid = Grid::new(&near.pos, (0.8 * pitch).max(0.05));
     let min_d = 0.8 * pitch;
@@ -1311,7 +1492,7 @@ pub fn fill(input: &RepairInput, widest_mm: f32) -> Result<Repair, String> {
         // The marks within 5 mm (2D) of the component's cells.
         let reach_cells = (5.0 / cell2d).ceil() as isize;
         let mut around: Vec<u32> = Vec::new();
-        let mut seen = vec![false; near.pos.len()];
+        let stamp = comp_id as u32 + 1;
         for &c in cells {
             let (iu, iv) = (c % nu, c / nu);
             for dv in -reach_cells..=reach_cells {
@@ -1321,8 +1502,8 @@ pub fn fill(input: &RepairInput, widest_mm: f32) -> Result<Repair, String> {
                         continue;
                     }
                     for &ni in marks_in(jv as usize * nu + ju as usize) {
-                        if !seen[ni as usize] {
-                            seen[ni as usize] = true;
+                        if seen[ni as usize] != stamp {
+                            seen[ni as usize] = stamp;
                             around.push(ni);
                         }
                     }
@@ -1334,8 +1515,6 @@ pub fn fill(input: &RepairInput, widest_mm: f32) -> Result<Repair, String> {
             continue;
         }
         // The pieces: connected components of `around` via 3D links within 2.5 pitches.
-        let link = 2.5 * pitch;
-        let link_grid = Grid::new(&near.pos, link.max(0.05));
         let around_set: std::collections::HashSet<u32> = around.iter().copied().collect();
         let mut piece_of: HashMap<u32, u32> = HashMap::new();
         let mut pieces: Vec<Vec<u32>> = Vec::new();
@@ -1407,21 +1586,52 @@ pub fn fill(input: &RepairInput, widest_mm: f32) -> Result<Repair, String> {
                 }
             }
         }
-        // The two sides of the gap at different heights: the marks across the gap differ by
-        // about the same amount on every line that crosses it, under one of the two
-        // orientations (a slot reads consistently by direction, a round gap by away-from-
-        // centre), while curvature shows mixed signs around the gap under both. Two levels
-        // are not one surface to continue. Below ~0.3 mm — the scan noise — a step may still
-        // be bridged. (After the overlapping-pieces check above: layers that overlap in 2D
-        // are named first; a single connected ring of marks is one piece and never trips
-        // this.)
+        // A robust height quadric per piece — the natural sides of the gap — for the
+        // two-levels check below: each side's own trend, extrapolated to the gap centre. (A fit
+        // per small neighbourhood is ill-conditioned in the narrow direction and explodes when
+        // extrapolated; a piece's band is a well-conditioned 2D region.)
+        let mut piece_fit: Vec<Option<Poly>> = Vec::with_capacity(pieces.len());
+        for piece in &pieces {
+            let stride = (piece.len() / 1500).max(1);
+            let ppts: Vec<(f64, f64, f64)> = piece
+                .iter()
+                .step_by(stride)
+                .map(|&ni| {
+                    let w = near.pos[ni as usize] - origin;
+                    (w.dot(u) as f64, w.dot(v) as f64, w.dot(n) as f64)
+                })
+                .collect();
+            piece_fit.push(if ppts.len() >= 8 { fit_poly(&ppts, 2).map(|(p, _)| p) } else { None });
+        }
+        // The two sides of the gap at different heights: each side's own fit extrapolated to
+        // the gap cell's centre must meet the other side's there. A step across the gap leaves
+        // the two apart on every line that crosses it, under one of the two orientations (a
+        // slot reads consistently by direction, a round gap by away-from-centre); a smooth
+        // surface — curved, or tilted in the mean-normal frame by unequal mark bands — lets
+        // both sides meet within the fit error, because each fit carries its own trend instead
+        // of one global frame. Two levels are not one surface to continue. Below ~0.3 mm — the
+        // scan noise — a step may still be bridged. (After the overlapping-pieces check above:
+        // layers that overlap in 2D are named first; a single connected ring of marks is one
+        // piece and never trips this. Lines whose two sides belong to one piece fall back to
+        // the raw height difference, which a frame tilt can only inflate by the tilt over that
+        // short distance.)
         if pieces.len() >= 2 {
+            let piece_of_cell = |c: u32| -> Option<u32> { marks_in(c as usize).first().and_then(|&ni| piece_of.get(&ni).copied()) };
             for orient in 0..2 {
-                let mut dh: Vec<f32> = side_dh
-                    .iter()
-                    .filter(|(c, _, _)| comp_of[*c] == comp_id as u32)
-                    .map(|(_, a, b)| if orient == 0 { *a } else { *b })
-                    .collect();
+                let mut dh: Vec<f32> = Vec::new();
+                for &(c, cp, cm, s) in &comp_lines[comp_id] {
+                    let (iu, iv) = (c as usize % nu, c as usize / nu);
+                    let cx = (umin + (iu as f32 + 0.5) * cell2d) as f64;
+                    let cy = (vmin + (iv as f32 + 0.5) * cell2d) as f64;
+                    let d = match (piece_of_cell(cp), piece_of_cell(cm)) {
+                        (Some(pa), Some(pb)) if pa != pb => match (&piece_fit[pa as usize], &piece_fit[pb as usize]) {
+                            (Some(fa), Some(fb)) => (fa.at(cx, cy) - fb.at(cx, cy)) as f32,
+                            _ => continue,
+                        },
+                        _ => mark_h[cp as usize] - mark_h[cm as usize],
+                    };
+                    dh.push(if orient == 0 { d } else { s * d });
+                }
                 if dh.len() < 8 {
                     continue;
                 }
@@ -1448,20 +1658,91 @@ pub fn fill(input: &RepairInput, widest_mm: f32) -> Result<Repair, String> {
             })
             .collect();
         // The band: the 90th percentile of the marks' 2D distance to the component's cells.
-        let mut band: Vec<f32> = Vec::new();
+        // (Scanned in the 5 mm window round each mark — the nearest component cell is always
+        // in it — instead of over all the component's cells per mark.)
+        let mut band_raw: Vec<f32> = Vec::new();
         for &ni in &around {
             let (x, y) = xy_of(near.pos[ni as usize]);
+            let ciu = ((x - umin) / cell2d).floor() as isize;
+            let civ = ((y - vmin) / cell2d).floor() as isize;
             let mut best = f32::INFINITY;
-            for &c in cells {
-                let (iu, iv) = (c % nu, c / nu);
-                let cx = umin + (iu as f32 + 0.5) * cell2d;
-                let cy = vmin + (iv as f32 + 0.5) * cell2d;
-                best = best.min(((x - cx).powi(2) + (y - cy).powi(2)).sqrt());
+            for dv in -reach_cells..=reach_cells {
+                for du in -reach_cells..=reach_cells {
+                    let (ju, jv) = (ciu + du, civ + dv);
+                    if ju < 0 || jv < 0 || ju >= nu as isize || jv >= nv as isize {
+                        continue;
+                    }
+                    let cc = jv as usize * nu + ju as usize;
+                    if comp_of[cc] != comp_id as u32 {
+                        continue;
+                    }
+                    let cx = umin + (ju as f32 + 0.5) * cell2d;
+                    let cy = vmin + (jv as f32 + 0.5) * cell2d;
+                    best = best.min(((x - cx).powi(2) + (y - cy).powi(2)).sqrt());
+                }
             }
-            band.push(best);
+            band_raw.push(best);
         }
+        let mut band = band_raw.clone();
         band.sort_by(f32::total_cmp);
         let band_mm = band.get(band.len() * 9 / 10).copied().unwrap_or(0.0);
+        // One connected piece of marks round the gap (a ring): the per-piece fits above cannot
+        // separate the two sides — a single robust fit can absorb a minority level into a ramp.
+        // Judge the lines that cross the gap by their raw height difference against the trend
+        // of the marks away from the rim: a frame tilt or curvature moves both ends of a line
+        // together and cancels in the difference, while a step across the gap leaves them
+        // apart by about the step, whatever the fit made of it.
+        if pieces.len() == 1 && !comp_lines[comp_id].is_empty() {
+            let rim_mm = (2.5 * pitch).max(1.5);
+            let outer: Vec<(f64, f64, f64)> = around
+                .iter()
+                .zip(band_raw.iter())
+                .filter(|(_, d)| **d > rim_mm)
+                .map(|(&ni, _)| {
+                    let w = near.pos[ni as usize] - origin;
+                    (w.dot(u) as f64, w.dot(v) as f64, w.dot(n) as f64)
+                })
+                .collect();
+            let opoly = if outer.len() >= 24 && outer.len() + 8 < around.len() {
+                fit_poly(&outer, 2).and_then(|(p, kept)| (poly_rms(&outer, &p, &kept) <= 0.5).then_some(p))
+            } else {
+                None
+            };
+            if let Some(opoly) = opoly {
+                let centre_of = |c: u32| {
+                    let (iu, iv) = (c as usize % nu, c as usize / nu);
+                    (
+                        (umin + (iu as f32 + 0.5) * cell2d) as f64,
+                        (vmin + (iv as f32 + 0.5) * cell2d) as f64,
+                    )
+                };
+                for orient in 0..2 {
+                    let mut dh: Vec<f32> = Vec::new();
+                    for &(_, cp, cm, s) in &comp_lines[comp_id] {
+                        let (xcp, ycp) = centre_of(cp);
+                        let (xcm, ycm) = centre_of(cm);
+                        let d = (mark_h[cp as usize] - mark_h[cm as usize])
+                            - (opoly.at(xcp, ycp) - opoly.at(xcm, ycm)) as f32;
+                        dh.push(if orient == 0 { d } else { s * d });
+                    }
+                    if dh.len() < 8 {
+                        continue;
+                    }
+                    let med = median_of(&mut dh);
+                    if med.abs() <= 0.3 {
+                        continue;
+                    }
+                    let clear: Vec<f32> = dh.iter().copied().filter(|d| d.abs() > 0.15).collect();
+                    let same = clear.iter().filter(|d| **d * med > 0.0).count();
+                    if !clear.is_empty() && same as f32 >= 0.8 * clear.len() as f32 {
+                        return Err(format!(
+                            "The marked points lie on two levels {:.1} mm apart: mark one level's gap at a time.",
+                            med.abs()
+                        ));
+                    }
+                }
+            }
+        }
         // The fit: quadric; cubic when the band is wide enough and clearly better.
         let (quad, qkept) = fit_poly(&pts, 2).ok_or_else(|| "The marks around the gap do not make a surface to continue".to_string())?;
         let around_cloud_idx: Vec<u32> = around.iter().map(|&ni| near.src[ni as usize]).collect();
@@ -1503,6 +1784,23 @@ pub fn fill(input: &RepairInput, widest_mm: f32) -> Result<Repair, String> {
         let e = shape_error(cloud, &around_cloud_idx, &res, drop, 1.5, 8);
         if e > 0.15 {
             return Err(format!("The marked points do not continue one surface: they bend {e:.2} mm off the fit. Mark a smaller area."));
+        }
+        // Marks the fit left out: a minority level the robust fit dropped as outliers (an
+        // asymmetric step across the gap, one connected piece of marks) must not be bridged
+        // with a ramp — the shape error above skips exactly those points. A coherent minority
+        // sitting systematically off a tight fit is a second level, not noise or curvature:
+        // curvature misfit inflates the fit's RMS along with it, a step leaves the majority
+        // tight, so the bar scales with the fit's own RMS.
+        let mut off: Vec<f32> = res.iter().copied().filter(|r| r.abs() > drop).collect();
+        if off.len() >= 8 {
+            let med = median_of(&mut off);
+            let same = off.iter().filter(|r| r.signum() == med.signum()).count();
+            if med.abs() > 0.6_f32.max(6.0 * rms) && same as f32 >= 0.8 * off.len() as f32 {
+                return Err(format!(
+                    "The marked points lie on two levels {:.1} mm apart: mark one level's gap at a time.",
+                    med.abs()
+                ));
+            }
         }
         // Candidates: every pitch/4 in the gap cells, nearest the rim first.
         let mut ordered = cells.clone();
@@ -2376,6 +2674,158 @@ mod tests {
             }
         }
     }
+
+    /// Second review, finding 2: a smooth curved surface with unequal mark bands on the two
+    /// sides of a slot is one surface to continue — the mean-normal frame tilts towards the
+    /// wider band, and raw height differences across the gap read as a step that is not there.
+    /// Each side's own fit carries its trend, so both sides meet at the gap.
+    #[test]
+    fn fill_continues_a_curved_slot_with_uneven_mark_bands() {
+        // A cylinder R = 20 with a 6 mm slot along Y at the crown; marks 3 mm wide on one side
+        // and 7 mm on the other (two pieces, unequal bands — the old raw-height check refused).
+        for (r, w_lo, w_hi, seed) in [(20.0f32, 3.0f32, 7.0f32, 71u64), (15.0, 4.0, 8.0, 72), (30.0, 3.0, 6.0, 73)] {
+            let mut cloud = cylinder_patch(r, 14.0, 0.3, 0.03, seed);
+            cloud.points.retain(|p| {
+                let q = Vec3::from(p.position);
+                let a = r * q.x.atan2(q.z + r);
+                a.abs() >= 3.0 && q.y.abs() <= 10.0
+            });
+            cloud.recompute_bbox();
+            let marks = marks_of(&cloud, |p| {
+                let a = r * p.x.atan2(p.z + r);
+                let d = a.abs();
+                let w = if a < 0.0 { w_lo } else { w_hi };
+                d > 3.0 && d < 3.0 + w && p.y.abs() < 10.0
+            });
+            let normals = normals_of(&cloud);
+            let n_before = cloud.points.len();
+            let rep = fill(&input(&cloud, &marks, &normals), 20.0)
+                .unwrap_or_else(|e| panic!("cylinder R {r} bands {w_lo}/{w_hi}: smooth slot refused: {e}"));
+            assert!(rep.added > 50, "cylinder R {r}: only {} points filled", rep.added);
+            let filled = &rep.cloud.points[n_before..];
+            let ds: Vec<f32> = filled.iter().map(|p| truth("cylinder", r, Vec3::from(p.position))).collect();
+            let rms = (ds.iter().map(|d| d * d).sum::<f32>() / ds.len() as f32).sqrt();
+            assert!(rms <= 0.15, "cylinder R {r} bands {w_lo}/{w_hi}: fill RMS {rms} off the cylinder");
+        }
+    }
+
+    /// Second review, finding 3: the empty quadrant beside an inner corner is not a gap at any
+    /// rotation — the fixed 22.5° line directions must not put enough lines across the open
+    /// quadrant to call it a gap (the axis-aligned case alone was pinned before).
+    #[test]
+    fn fill_leaves_the_air_beside_a_rotated_inner_corner_empty() {
+        for rot_deg in [5.0f32, 15.0, 30.0, 35.0] {
+            let rot = rot_deg.to_radians();
+            let (cz, sz) = (rot.cos(), rot.sin());
+            let mut cloud = plane_patch(20.0, 0.3, 0.03, 81);
+            cloud.points.retain(|p| {
+                let q = Vec3::from(p.position);
+                let xr = cz * q.x + sz * q.y;
+                let yr = -sz * q.x + cz * q.y;
+                !(xr > 0.0 && yr > 0.0)
+            });
+            cloud.recompute_bbox();
+            let marks = marks_of(&cloud, |p| (p.x * p.x + p.y * p.y).sqrt() < 14.0);
+            let normals = normals_of(&cloud);
+            match fill(&input(&cloud, &marks, &normals), 20.0) {
+                Err(_) => {} // "No gap inside the marks" is the right answer here.
+                Ok(rep) => {
+                    let n_before = cloud.points.len();
+                    for p in &rep.cloud.points[n_before..] {
+                        let q = Vec3::from(p.position);
+                        let xr = cz * q.x + sz * q.y;
+                        let yr = -sz * q.x + cz * q.y;
+                        assert!(!(xr > 0.3 && yr > 0.3), "rot {rot_deg}: a point filled in the empty quadrant at {q:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// Second review, finding 4: one connected ring of marks across an asymmetric step (a thin
+    /// band on the high side, a wide one on the low side) is two levels, not a ramp to bridge.
+    /// The robust fit can absorb the minority level into a ramp while the rim marks are in it;
+    /// without them it falls back to the majority level — the fill must not depend on that.
+    #[test]
+    fn fill_refuses_an_asymmetric_step_in_one_connected_ring() {
+        for (step, w_hi, w_lo, seed) in [(2.0f32, 1.0f32, 8.0f32, 91u64), (2.0, 1.5, 10.0, 92), (3.0, 1.0, 8.0, 93)] {
+            // Pitch 1 mm keeps the ring connected across the step (3D link 2.5 pitches).
+            let mut rng = Rng(seed);
+            let pitch = 1.0f32;
+            let n = (20.0f32 / pitch).ceil() as i32;
+            let mut pts = Vec::new();
+            for iy in -n..=n {
+                for ix in -n..=n {
+                    let x = ix as f32 * pitch;
+                    let y = iy as f32 * pitch;
+                    if (x * x + y * y).sqrt() < 3.0 {
+                        continue; // the round gap, straddling the step at x = 0
+                    }
+                    let z = (if x > 0.0 { step } else { 0.0 }) + 0.03 * rng.gauss();
+                    pts.push(Point3D::new([x, y, z]).with_normal([0.0, 0.0, 1.0]));
+                }
+            }
+            let cloud = PointCloud::from_points(pts);
+            let marks = marks_of(&cloud, |p| {
+                let d = (p.x * p.x + p.y * p.y).sqrt();
+                let w = if p.x > 0.0 { w_hi } else { w_lo };
+                d > 3.0 && d < 3.0 + w
+            });
+            let normals = normals_of(&cloud);
+            match fill(&input(&cloud, &marks, &normals), 20.0) {
+                Err(e) => assert!(
+                    e.contains("two levels") || e.contains("two layers"),
+                    "step {step} bands {w_hi}/{w_lo}: refused for another reason: {e}"
+                ),
+                Ok(rep) => panic!("step {step} bands {w_hi}/{w_lo}: bridged with {} points, no refusal", rep.added),
+            }
+        }
+    }
+
+    /// Second review, finding 1: on an intact curved surface the marks' own local shape decides
+    /// what is surface — one global quadric read intact points bending off it as missing and
+    /// filled spurious points on top of them. A ring of marks round an intact inner disc is no
+    /// gap: nothing may be added, and the answer must come fast.
+    #[test]
+    fn fill_adds_nothing_on_an_intact_curved_surface() {
+        for (r, cap_r, m0, m1, seed) in [(60.0f32, 40.0f32, 34.0f32, 39.0f32, 101u64), (80.0, 50.0, 44.0, 49.0, 102)] {
+            // A sphere cap R centred at the origin, sampled on a jittered 0.3 mm grid; the ring
+            // [m0, m1] is marked, the inner disc is intact surface, unmarked.
+            let mut rng = Rng(seed);
+            let pitch = 0.3f32;
+            let n = (cap_r / pitch).ceil() as i32;
+            let mut pts = Vec::new();
+            for iy in -n..=n {
+                for ix in -n..=n {
+                    let x = ix as f32 * pitch + (rng.next() - 0.5) * 0.24;
+                    let y = iy as f32 * pitch + (rng.next() - 0.5) * 0.24;
+                    let d2 = x * x + y * y;
+                    if d2 > cap_r * cap_r {
+                        continue;
+                    }
+                    let z = r - (r * r - d2).max(0.0).sqrt();
+                    let nl = (x * x + y * y + (r - z) * (r - z)).sqrt().max(1e-6);
+                    let nrm = Vec3::new(x / nl, y / nl, (r - z) / nl);
+                    pts.push(Point3D::new([x, y, z + 0.03 * rng.gauss()]).with_normal(nrm.to_array()));
+                }
+            }
+            let cloud = PointCloud::from_points(pts);
+            let marks = marks_of(&cloud, |p| {
+                let d = (p.x * p.x + p.y * p.y).sqrt();
+                d > m0 && d < m1
+            });
+            let normals = normals_of(&cloud);
+            let t0 = std::time::Instant::now();
+            match fill(&input(&cloud, &marks, &normals), 20.0) {
+                Err(_) => {} // "No gap inside the marks" is the right answer here.
+                Ok(rep) => {
+                    assert_eq!(rep.added, 0, "sphere R {r}: {added} spurious points on an intact surface", added = rep.added);
+                }
+            }
+            assert!(t0.elapsed().as_secs_f32() < 10.0, "sphere R {r}: fill took {:?}", t0.elapsed());
+        }
+    }
+
 }
 
 #[cfg(test)]
@@ -2433,4 +2883,5 @@ mod speed_tests {
             eprintln!("  fill    {:?} · {:?}", t0.elapsed(), r.as_ref().map(|r| r.added).map_err(|e| e.clone()));
         }
     }
+
 }

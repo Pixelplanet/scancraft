@@ -373,3 +373,73 @@ seen failing on the previous code (fix reverted, test run, fix restored): the li
   11 + 19 + 2 + 1 passed, scancraft-io 155 passed; the ignored are the real-data, live-scanner
   and speed tests).
 - Not tried on a real scanner or in a real window; simulator and synthetic scenes only.
+
+## After the second review (2026-12-30, run 5)
+
+The second review re-checked `82053da4`..`34a06626` and found 4 points (2 medium, 2 low).
+All four held and are fixed in `crates/scancraft-align/src/repair.rs` (`fill`), each with a
+regression test in `repair::tests`.
+
+**1 (medium) One global quadric for occupancy: false gap cells on curved marks, minutes-long
+runtimes.** Replaced by a local reference field: nodes on a grid over the marks, each a robust
+quadric over the marks around it (adaptive radius, tolerance `clamp(3*rms, 0.75, 2.0) mm`,
+built in parallel); a cell is occupied when its points lie on their nearest node's surface.
+Per-component work hoisted out of the component loop (piece-linking grid, seen-stamps, line
+hits bucketed per component) and the band scan windowed per mark instead of O(marks x cells).
+Measured (release, probe scenes): intact sphere caps R 40-120 and waves (ring or disc marks,
+no gap) now answer "No gap inside the marks" in 0.19-0.69 s with 0 points added; the review
+measured 3.2-56 s and 441-2708 spurious points on his scenes. Honest limit: my synthetic
+intact-curved scenes do not reproduce his spurious fill on the pre-fix code (it refuses them
+too), so the fail-on-old proof for this point is his measurement, not my test; the new test
+`fill_adds_nothing_on_an_intact_curved_surface` pins the behavior (nothing added, < 10 s).
+
+**2 (medium) The raw-height two-levels check false-refused smooth curved parts with unequal
+mark bands.** Cross-piece lines now compare each side's own robust quadric extrapolated to the
+gap cell's centre (the frame tilt and curvature cancel because each fit carries its trend);
+same-piece lines keep the raw fallback. Measured: 28 smooth scenes (cylinders R 15-40, domes
+R 20-40, 6 mm slots and round gaps with a 1 mm ring break, band pairs 3-8 mm unequal) all fill
+in 0.03-0.09 s; the new test `fill_continues_a_curved_slot_with_uneven_mark_bands` fails on
+the pre-fix code with his symptom ("two levels 1.0 mm apart" on a smooth R 20 slot).
+
+**3 (low) Rotated inner corners still filled air.** Gap cells now need 5 of the 8 fixed
+directions (was 4) and components under 4 cells are dropped. Measured: rotations 0-45 deg in
+1 deg steps, mark radii 10/14/18 mm and a tilted plate (n = (0.3, 0.4, 0.866)) all refuse;
+the pre-fix code filled 44-63 points into the open quadrant at rotations 5-35 deg, and the new
+test `fill_leaves_the_air_beside_a_rotated_inner_corner_empty` fails there ("a point filled in
+the empty quadrant", rot 5 deg). Side effect, stated: at the default widest 20 mm a 15 mm slot
+is refused (14 mm fills).
+
+**4 (low) Asymmetric connected steps bridged with a ramp.** Two checks now answer it:
+- a dropped-minority check after the shape check: a coherent minority (>= 8 marks, >= 80 %
+  same sign) sitting off a tight fit by more than `max(0.6, 6*rms)` mm is a second level;
+- for one connected piece of marks (a ring), the lines crossing the gap are judged by their
+  raw cell-median height difference corrected by the trend of the marks away from the rim
+  (an outer robust quadric): tilt and curvature move both ends of a line together and cancel,
+  a step leaves them apart by about the step, whatever the fit made of it.
+Measured: 8 scenes x 8 noise seeds (step 2/3 mm, high band 1/1.5 mm, low band 8/10 mm, pitch
+1/0.6 mm) — all 64 refuse; the 2 mm step with a 1 mm high band reports "two levels 1.9-2.0 mm
+apart" (the true step). The pre-fix code bridged them (18 points, no refusal; the review
+measured 308-340 ramping points), and the new test
+`fill_refuses_an_asymmetric_step_in_one_connected_ring` fails there. An intermediate
+rim-exclusion-stability check (refit without the rim marks, compare predictions) was measured
+and rejected: the robust fit absorbs the step into a compromise ramp and the margin was a
+coin flip (p75 0.49-0.52 mm against a 0.50 mm bar across seeds).
+
+**Verification (this round):**
+
+- `cargo test --release -p scancraft-align --lib`: 146 passed, 0 failed, 2 ignored (138 s).
+- The 4 new tests: 3 seen failing on the pre-fix code `34a06626` with the review's symptoms
+  (false refusal, air fill, step bridge); the intact-surface test passes on both (see point 1).
+- App tests touching the tool: `cargo test --release -p scancraft --bin scancraft -- select
+  fill repair removal`: 54 passed, 0 failed, 2 ignored.
+- Standalone probe (`/tmp/probe`, zero repo edits): 28 smooth curved scenes fill, ~90 intact /
+  corner / step scenes refuse, 0 bridging anywhere; F4 seed sweep 64/64 refused.
+- Not run this round: the full app suite (1322 tests; the previous round's full run was green
+  on `34a06626`), a Windows build, a real window, a real scanner, and the review's
+  `revo-shell-v1` real-scan scenes (test data not fetched in this sandbox).
+
+**Known limits (unchanged or new):** steps under ~0.3 mm (the scan noise) may still bridge; a
+wall thinner than the height tolerance (0.75-2 mm) behind the gap can still block cells; the
+one-piece ring check needs >= 24 marks away from the rim and an outer fit RMS <= 0.5 mm, else
+it is skipped and the shape check alone judges; components under 4 cells are not filled; a
+15 mm slot at the default widest 20 mm is refused.
