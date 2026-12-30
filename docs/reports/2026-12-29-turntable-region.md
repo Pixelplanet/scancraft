@@ -148,6 +148,10 @@ fails).
   average is the same wrong plane.
 - Raising the plane in Feature/Color: withdrawn on 2026-12-22 (wrong poses, cut feet).
 - Keeping only the part's cluster: cuts overhangs.
+- "Looks still" alone as the crop rule, and taking the centre from a partial rim: not tried here —
+  the plan's own analysis rejects both (platter and round parts look still too; a partial rim
+  shrinks the radius before any proof), and the measurements below showed the window fix alone
+  carries the gain without them.
 - The planner's motion-based still-check (classify points still/turned over ~20° of turn, limit
   each height band to inside the nearest still point, remove already-fused scenery once): not
   implemented here — it is a large change (new filter state, a `Tracker::forget_points` path that
