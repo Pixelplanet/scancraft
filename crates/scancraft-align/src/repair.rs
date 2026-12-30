@@ -1747,6 +1747,48 @@ mod tests {
     }
 
     #[test]
+    fn fill_never_fills_outside_the_marks() {
+        // The cloud is only the marked band round the gap: beyond the band there are no points,
+        // so the marks' box has empty corners. Those corners are not the gap — a gap cell needs
+        // marks on both sides — and nothing may fill there.
+        for gap in [6.0f32, 15.0] {
+            let (mut cloud, _, _) = gap_scene(gap, 4.0, 0.05, 17);
+            let r = gap / 2.0;
+            cloud.points.retain(|p| {
+                let q = Vec3::from(p.position);
+                (q.x * q.x + q.y * q.y).sqrt() < r + 4.0
+            });
+            cloud.recompute_bbox();
+            let marks = marks_of(&cloud, |p| {
+                let d = (p.x * p.x + p.y * p.y).sqrt();
+                d > r && d < r + 4.0
+            });
+            let normals = normals_of(&cloud);
+            let n_before = cloud.points.len();
+            let rep = fill(&input(&cloud, &marks, &normals), 20.0).expect("fill runs");
+            let filled = &rep.cloud.points[n_before..];
+            assert!(rep.added > 50, "gap {gap}: only {} points", rep.added);
+            // The gap itself is filled …
+            assert!(
+                filled.iter().any(|p| {
+                    let q = Vec3::from(p.position);
+                    (q.x * q.x + q.y * q.y).sqrt() < r
+                }),
+                "gap {gap}: the gap itself stayed empty"
+            );
+            // … and nothing outside the band (the box's empty corners stay empty).
+            let r_out = r + 4.0 + 0.3;
+            assert!(
+                filled.iter().all(|p| {
+                    let q = Vec3::from(p.position);
+                    (q.x * q.x + q.y * q.y).sqrt() <= r_out
+                }),
+                "gap {gap}: a filled point outside the marks"
+            );
+        }
+    }
+
+    #[test]
     fn fill_refuses_marks_on_two_layers() {
         let (mut cloud, mut marks, mut normals) = gap_scene(6.0, 4.0, 0.05, 19);
         // A second layer 2 mm up over half the ring, with its own marks.
