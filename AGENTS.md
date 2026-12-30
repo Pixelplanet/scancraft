@@ -1776,3 +1776,21 @@ driver 71 + revopoint 213, app 1013 passed, Windows cross-check exit 0. No Windo
   (full set, seed 1, 39 cases: identical quality numbers — the earlier session line's claim is now backed by a run).
   Open: the far vase at 4 deg after a still start on some seeds (walker heuristic misfire), a steadily scrolling
   background behind a still part alarms (documented limit), no live scanner check.
+- 2026-12-30 (agent pool, branch `agent/j-20261229-223954-8b0f`, second-review fixes) — **Still-background notice:
+  the second review's five findings checked, one fixed, the rest answered with measurements** (report "Second
+  review"). Fixed: the release that restarts the world frame now voids the ended frame's colour keyframes (pipeline
+  resets the recorder, worker/app/replay clear the pass's copies; pipeline + app tests, mutation-proven) — before, a
+  stale keyframe skipped the first in-range colour frames and was projected onto the new model on Stop. Test quality:
+  `honest_scenes_stay_quiet` classifies baselines (6 clean / 1 lagging / 17 broken of 24 Full-field HD rows, zero
+  alarms, zero changed; the gated-off Hybrid row no longer counts) and the fast-turn near-scene bound is per-case
+  (noticed / zero wrong / the pinned near-vase seed-1 miss at 14). Answered with measurements, not changed: the Hybrid
+  HD gate stays — the first review answer's defences were wrong (the 2026-12-15 recordings were Hybrid HD; host stereo
+  sees plain parts, ~81 % valid depth pixels) and are corrected, but with the gate lifted the held path passes no depth
+  image for Hybrid HD (no release possible) and the alarming matches are rim/occlusion-edge pixels; ~40 honest Hybrid
+  rows measured, alarms only on already-broken baselines (this corrects the previous entry's "16 of 44 false-alarmed").
+  The turntable-volume fix for the scrolling-background alarm measured unsafe (region probe) and was not implemented; a
+  descriptor-stability gate for the far-vase walker miss was refuted (22/25 and 31/34 chained descriptors) and reverted.
+  Verification: pipeline+slam exit 0 (531 passed), app suite exit 0 (1316 passed / 0 failed), Windows cross-check exit
+  0. Open: Hybrid HD enablement (needs the held path to get the host-stereo depth image + a neighbourhood-aware blind
+  test), the far-vase still-then-4-deg and near-vase seed-1 misses (two distinct causes), the scrolling-background
+  alarm, no live scanner check.
