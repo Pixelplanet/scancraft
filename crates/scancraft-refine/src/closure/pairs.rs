@@ -829,31 +829,14 @@ fn measure_surface_gap(
     (gaps.len(), median, within_05 as f64 / gaps.len() as f64)
 }
 
-/// Fits and validates one pair `(a, b)` starting from the live relative pose (or an explicit
-/// `override_start` for unit tests of pairs started far off).
-pub fn fit_pair_from(
-    views: &[View],
-    a: usize,
-    b: usize,
-    is_loop: bool,
-    way_deg: f64,
-    override_start: Option<Pose>,
+fn picture_matches(
+    va: &View,
+    vb: &View,
+    rel_live: Pose,
+    win_px: f64,
     s: &ClosureSettings,
-) -> Option<FittedPair> {
-    let (va, vb) = (&views[a], &views[b]);
-    let rel_live = override_start.unwrap_or_else(|| vb.pose.inverse().then(&va.pose));
+) -> Vec<Match> {
     let rel_live_deg = rel_live.angle_deg();
-    let win_px = if is_loop {
-        s.loop_window_px
-    } else {
-        s.turn_window_px
-    };
-    let min_matches = if is_loop {
-        s.min_loop_matches
-    } else {
-        s.min_turn_matches
-    };
-
     let pred_b: Vec<Option<DVec2>> = va
         .points
         .iter()
@@ -880,7 +863,63 @@ pub fn fit_pair_from(
         s.match_ratio,
         None,
     );
-    let matches = refine_and_filter_matches(va, vb, &raw, rel_live_deg, s.filter_still_pixels);
+    refine_and_filter_matches(va, vb, &raw, rel_live_deg, s.filter_still_pixels)
+}
+
+pub(super) fn picture_errors(
+    va: &View,
+    vb: &View,
+    proposed: &[scancraft_core::Transform],
+    s: &ClosureSettings,
+) -> Option<[f64; 4]> {
+    let rel = vb.pose.inverse().then(&va.pose);
+    let matches = picture_matches(va, vb, rel, 60., s);
+    if matches.len() < 8 {
+        return None;
+    }
+    let calc = |x: Pose, y: Pose| {
+        let mut e: Vec<_> = matches
+            .iter()
+            .map(|m| x.apply(m.p_a).distance(y.apply(m.p_b)))
+            .collect();
+        let k = e.len() / 2;
+        *e.select_nth_unstable_by(k, f64::total_cmp).1
+    };
+    let before = calc(va.pose, vb.pose);
+    if !before.is_finite() || before >= 8. {
+        return None;
+    }
+    let pose = |v: &View| Pose::of(&proposed[v.stored_idx]).then(&v.frame_to_pic.inverse());
+    let sa = pose(va);
+    let sb = pose(vb);
+    Some([before, calc(sa, sb), calc(sa, vb.pose), calc(va.pose, sb)])
+}
+
+/// Fits and validates one pair `(a, b)` starting from the live relative pose (or an explicit
+/// `override_start` for unit tests of pairs started far off).
+pub fn fit_pair_from(
+    views: &[View],
+    a: usize,
+    b: usize,
+    is_loop: bool,
+    way_deg: f64,
+    override_start: Option<Pose>,
+    s: &ClosureSettings,
+) -> Option<FittedPair> {
+    let (va, vb) = (&views[a], &views[b]);
+    let rel_live = override_start.unwrap_or_else(|| vb.pose.inverse().then(&va.pose));
+    let win_px = if is_loop {
+        s.loop_window_px
+    } else {
+        s.turn_window_px
+    };
+    let min_matches = if is_loop {
+        s.min_loop_matches
+    } else {
+        s.min_turn_matches
+    };
+
+    let matches = picture_matches(va, vb, rel_live, win_px, s);
     let total_matches = matches.len();
     if total_matches < min_matches {
         return None;
@@ -905,7 +944,7 @@ pub fn fit_pair_from(
 
     // Surface samples in picture sensor frame (still desk/walls filtered out).
     let surf_a = sample_surface(views, a, vb, &rel_live, s.surface_points, s.filter_still_surface);
-    let surf_b = sample_surface(views, b, va, &back_live, s.surface_points, s.filter_still_surface);
+    let surf_b = sample_surface(views, b, va, &rel_live.inverse(), s.surface_points, s.filter_still_surface);
 
     // Pivot: mean of matched points in b's frame (fallback to vb.centre).
     let mut pivot = DVec3::ZERO;
