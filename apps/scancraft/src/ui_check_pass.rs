@@ -233,8 +233,8 @@ fn answer(app: &ScanCraftApp, ui: &mut egui::Ui) {
     if let Decision::Unchanged(why) = &report.decision {
         kit::note(ui, why);
     }
-    if let Some(check) = prop.outcome.returns {
-        kit::note(ui, &check.words());
+    if let Some(summary) = prop.outcome.colour_summary() {
+        kit::note(ui, &summary);
     }
     let frames = prop.outcome.frame_count;
     kit::row(ui, "Frames looked at", |ui| {
@@ -287,7 +287,7 @@ fn comparison(app: &mut ScanCraftApp, ui: &mut egui::Ui) -> Option<Press> {
     }
     sentence.push('.');
     kit::note(ui, &sentence);
-    if let Some(check) = outcome.returns {
+    if let Some(summary) = outcome.colour_summary() {
         if let Decision::Unchanged(why) = &report.decision {
             // Shape gave no correction of its own: say why, not only that it gave none. The
             // colour step does not judge what shape could not judge either, so the reason
@@ -295,7 +295,7 @@ fn comparison(app: &mut ScanCraftApp, ui: &mut egui::Ui) -> Option<Press> {
             kit::note(ui, "Shape alone gave no correction.");
             kit::note(ui, why);
         }
-        kit::note(ui, &check.words());
+        kit::note(ui, &summary);
     }
     let turn = (largest_deg >= 0.5)
         .then(|| format!(", largest turn {largest_deg:.1}°"))
