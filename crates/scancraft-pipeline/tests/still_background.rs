@@ -24,6 +24,10 @@ fn compose(a: &Transform, b: &Transform) -> Transform {
 const WINDOW: (f32, f32) = (200.0, 600.0);
 /// Frames of one pass (66 ms apart).
 const FRAMES: u64 = 60;
+/// Frames of a matrix pass: long enough for a far, slowly turning part to accumulate motion.
+const FRAMES_MATRIX: u64 = 150;
+/// Frames of the far case in the default tests.
+const FRAMES_FAR: u64 = 120;
 
 fn motion(step_deg: f32, distance_mm: f32, box_mm: [f32; 2]) -> MockMotion {
     MockMotion {
@@ -55,13 +59,23 @@ struct Rendered {
 }
 
 fn render(light: LightSource, step_deg: f32, distance_mm: f32, box_mm: [f32; 2]) -> Rendered {
-    render_cfg(&config(light, TrackingMode::Color), &motion(step_deg, distance_mm, box_mm))
+    render_n(light, step_deg, distance_mm, box_mm, FRAMES)
+}
+
+/// The same, with this many frames. A far or slowly turning part needs a longer pass for its
+/// motion to accumulate enough flow to notice (real passes run minutes, not seconds).
+fn render_n(light: LightSource, step_deg: f32, distance_mm: f32, box_mm: [f32; 2], frames: u64) -> Rendered {
+    render_cfg_n(&config(light, TrackingMode::Color), &motion(step_deg, distance_mm, box_mm), frames)
 }
 
 /// The clean frames of any scene and their exact poses.
 fn render_cfg(config: &ScanConfig, m: &MockMotion) -> Rendered {
-    let frames = (1..=FRAMES).map(|i| MockDevice::scan_frame(config, m, i)).collect();
-    let truths = (1..=FRAMES).map(|i| MockDevice::scan_truth(config, m, i)).collect();
+    render_cfg_n(config, m, FRAMES)
+}
+
+fn render_cfg_n(config: &ScanConfig, m: &MockMotion, count: u64) -> Rendered {
+    let frames = (1..=count).map(|i| MockDevice::scan_frame(config, m, i)).collect();
+    let truths = (1..=count).map(|i| MockDevice::scan_truth(config, m, i)).collect();
     Rendered { frames, truths }
 }
 
@@ -191,7 +205,12 @@ fn run_pass(light: LightSource, tracking: TrackingMode, rendered: &Rendered, see
 /// One pass over the shared clean frames with this seed's noise, on any config. `rule` turns the
 /// still-background notice on (`PipelineOptions::still_background`); without it the pass runs as
 /// today.
+/// Hybrid HD's host stereo keeps its matcher in a thread-local; two Hybrid passes on one thread
+/// at once (rayon work stealing) would borrow it twice and panic. Serialize them.
+static HYBRID_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn run_pass_cfg(config: &ScanConfig, rendered: &Rendered, seed: u64, rule: bool) -> Pass {
+    let _hybrid = (config.light == LightSource::HybridHd).then(|| HYBRID_LOCK.lock().unwrap());
     let light = config.light;
     let options = scancraft_pipeline::PipelineOptions {
         still_background: rule,
@@ -264,7 +283,7 @@ fn matrix(rule: bool) -> Vec<String> {
     let rows: Vec<String> = jobs
         .par_iter()
         .map(|&(light, step, name, dist, box_mm)| {
-            let rendered = render(light, step, dist, box_mm);
+            let rendered = render_n(light, step, dist, box_mm, FRAMES_MATRIX);
             let mut lines = Vec::new();
             for tracking in [TrackingMode::Color, TrackingMode::Feature] {
                 let passes: Vec<Pass> = (1..=5u64).map(|seed| run_pass(light, tracking, &rendered, seed, rule)).collect();
@@ -310,7 +329,7 @@ fn matrix_reduced(rule: bool) -> Vec<String> {
     let rows: Vec<String> = jobs
         .par_iter()
         .map(|&(light, step, name, dist, box_mm)| {
-            let rendered = render(light, step, dist, box_mm);
+            let rendered = render_n(light, step, dist, box_mm, FRAMES_MATRIX);
             let mut lines = Vec::new();
             for tracking in [TrackingMode::Color, TrackingMode::Feature] {
                 let passes: Vec<Pass> = (1..=3u64).map(|seed| run_pass(light, tracking, &rendered, seed, rule)).collect();
@@ -372,37 +391,48 @@ fn the_case_noticed() {
     }
 }
 
-/// A quick check that the case reproduces at all (both light sources, Color, near vase, 1 deg).
+/// A quick check that the case reproduces at all: both light sources, Color, the part nearer
+/// (vase) and farther (box) than the window, 1 deg a frame.
 #[test]
 fn the_case_reproduces() {
-    for light in [LightSource::FullFieldHd, LightSource::HybridHd] {
-        let rendered = render(light, 1.0, 150.0, [0.0, 0.0]);
-        let p = run_pass(light, TrackingMode::Color, &rendered, 1, false);
-        eprintln!("{light:?}: tracked {} wrong {} lost {} idle {} skipped {}", p.tracked, p.wrong, p.lost, p.idle, p.skipped);
-        assert!(p.wrong > 0, "{light:?}: the pass must follow the still background today");
+    for (name, dist, box_mm, frames) in [
+        ("near-vase", 150.0, [0.0, 0.0], FRAMES),
+        ("far-box", 750.0, [45.0, 120.0], FRAMES_FAR),
+    ] {
+        for light in [LightSource::FullFieldHd, LightSource::HybridHd] {
+            let rendered = render_n(light, 1.0, dist, box_mm, frames);
+            let p = run_pass(light, TrackingMode::Color, &rendered, 1, false);
+            eprintln!("{name} {light:?}: tracked {} wrong {} lost {} idle {} skipped {}", p.tracked, p.wrong, p.lost, p.idle, p.skipped);
+            assert!(p.wrong > 0, "{name} {light:?}: the pass must follow the still background today");
+        }
     }
 }
 
-/// With the notice on, the same quick case must be noticed and stop tracking wrongly.
+/// With the notice on, the same cases must be noticed and stop tracking wrongly.
 #[test]
 fn the_case_is_noticed() {
-    for light in [LightSource::FullFieldHd, LightSource::HybridHd] {
-        let rendered = render(light, 1.0, 150.0, [0.0, 0.0]);
+    for (name, dist, box_mm, frames) in [
+        ("near-vase", 150.0, [0.0, 0.0], FRAMES),
+        ("far-box", 750.0, [45.0, 120.0], FRAMES_FAR),
+    ] {
+        for light in [LightSource::FullFieldHd, LightSource::HybridHd] {
+        let rendered = render_n(light, 1.0, dist, box_mm, frames);
         let p = run_pass(light, TrackingMode::Color, &rendered, 1, true);
         eprintln!(
-            "{light:?}: tracked {} wrong {} lost {} noticed {:?} first_wrong {:?} oor_frames {}",
+            "{name} {light:?}: tracked {} wrong {} lost {} noticed {:?} first_wrong {:?} oor_frames {}",
             p.tracked, p.wrong, p.lost, p.noticed, p.first_wrong, p.out_of_range_frames
         );
-        assert!(p.noticed.is_some(), "{light:?}: the notice must fire");
+        assert!(p.noticed.is_some(), "{name} {light:?}: the notice must fire");
         if let (Some(noticed), Some(first_wrong)) = (p.noticed, p.first_wrong) {
-            assert!(first_wrong < noticed, "{light:?}: wrong frames only before the notice");
+            assert!(first_wrong < noticed, "{name} {light:?}: wrong frames only before the notice");
         }
         // The hold must keep the notice on every frame after the alarm, not just the alarm frame.
         assert!(
             p.out_of_range_frames > 1,
-            "{light:?}: only {} frame(s) carry the notice; the hold is not keeping the pass lost",
+            "{name} {light:?}: only {} frame(s) carry the notice; the hold is not keeping the pass lost",
             p.out_of_range_frames
         );
+        }
     }
 }
 
@@ -565,4 +595,3 @@ fn cost_per_frame() {
         eprintln!("pipeline {light:?}: off {off:.2} ms/f  on {on:.2} ms/f  delta {:.3} ms/f", on - off);
     }
 }
-

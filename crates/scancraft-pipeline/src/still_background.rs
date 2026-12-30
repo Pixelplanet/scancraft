@@ -8,6 +8,12 @@
 //! pose change are the signature: the moving surface is out of range. Steady intervals of them
 //! raise the alarm; matches the pose explains, or that have depth, prove the pass honest.
 //!
+//! An interval too weak to judge says nothing: it neither adds to a run nor ends one, and the
+//! next sample waits longer, so a far or slowly turning part (few pixels of motion a frame)
+//! accumulates enough flow to see. Too few matches keep the gap short (fast motion breaks
+//! matching). A flow that reverses against the previous interval starts a new run: a part on the
+//! turntable keeps turning the same way, a hand waving in the background goes back and forth.
+//!
 //! Everything here works on device time and the frames themselves, never on wall time, so a
 //! replay decides exactly as the live pass did.
 
@@ -17,19 +23,19 @@ use scancraft_color::image_ops::{downsample2, to_gray};
 use scancraft_core::{ColorCamera, DepthMap, PinholeIntrinsics, RgbImage, SensorFrame, Transform};
 
 /// A match has moved when its pixel moved at least this far since the previous sample.
-const MOVED_PX: f32 = 5.0;
+const MOVED_PX: f32 = 4.0;
 /// Matches are searched this far around the previous sample's pixel.
 const MATCH_WINDOW_PX: f32 = 80.0;
 /// Fewer moved matches than this: nothing moves enough to judge (neutral interval).
-const MIN_MOVED: usize = 10;
+const MIN_MOVED: usize = 8;
 /// An interval is suspicious from this many moved, blind, unexplained matches.
-const MIN_SUSPICIOUS: usize = 8;
+const MIN_SUSPICIOUS: usize = 6;
 /// A coherent match has at least this many neighbours (itself counts) moving alike.
 const COHERENT_NEIGHBOURS: usize = 3;
 const COHERENT_RADIUS_PX: f32 = 64.0;
 const COHERENT_COS: f32 = 0.7;
 /// The alarm needs this many suspicious intervals in one run.
-const ALARM_INTERVALS: usize = 6;
+const ALARM_INTERVALS: usize = 3;
 /// ... spanning at least this much device time ...
 const ALARM_SPAN_MS: u64 = 800;
 /// ... with at least this much summed flow.
@@ -44,13 +50,20 @@ const EXPLAINED_FLOW_FRACTION: f32 = 0.3;
 /// The segment is swept between these depths, mm (the scanner's whole working range).
 const SWEEP_NEAR_MM: f32 = 80.0;
 const SWEEP_FAR_MM: f32 = 1500.0;
-/// Sampling gaps, ms of device time: short for a fast turn, long for a slow one.
+/// Sampling gaps, ms of device time. An interval too weak to judge grows the gap (a far or
+/// slowly turning part moves few pixels a frame, so its motion needs a longer baseline to see),
+/// up to this much; too few matches keep it short (fast motion breaks matching, and those
+/// samples are cheap).
 const GAP_SHORT_MS: u64 = 150;
-const GAP_LONG_MS: u64 = 450;
+const GAP_MAX_MS: u64 = 900;
+/// After a suspicious interval the gap shrinks to at most this, so a run accumulates fast.
+const GAP_RUN_MS: u64 = 450;
+/// Fewer matches than this: the gap stays short (look again soon; the samples are cheap).
+const GAP_MIN_MATCHES: usize = 4;
 /// After an honest interval the pass is checked only this often (a sample costs a few ms).
 const GAP_HONEST_MS: u64 = 1000;
-/// Three neutral intervals in a row end a run: nothing moves.
-const MAX_NEUTRAL: usize = 3;
+/// Intervals older than this fall out of a run: the alarm is about recent, steady motion.
+const RUN_WINDOW_MS: u64 = 5000;
 /// Two failed intervals in a row end a run.
 const MAX_FAILED: usize = 2;
 /// The pose is proven by this many moved matches it explains.
@@ -152,7 +165,6 @@ struct Interval {
 struct Run {
     intervals: Vec<Interval>,
     failed: usize,
-    neutral: usize,
     /// Samples in a row whose moving surface has depth again (the release test).
     released: usize,
 }
@@ -169,7 +181,10 @@ pub struct StillBackground {
     /// Device time of the last sample, and the gap to the next.
     last_sample_ms: u64,
     gap_ms: u64,
-    long_gap: bool,
+    /// What the last interval saw, for the next sampling gap: too few matches to judge, or
+    /// matches but too little motion (neutral).
+    last_few_matches: bool,
+    last_neutral: bool,
     /// Device time of the last honest interval (sampling slows down after one).
     honest_ms: u64,
     /// Which picture the pass is read from: `Some(true)` colour, `Some(false)` IR, `None` not
@@ -194,7 +209,8 @@ impl StillBackground {
             distance_mm: None,
             last_sample_ms: 0,
             gap_ms: 0,
-            long_gap: false,
+            last_few_matches: false,
+            last_neutral: false,
             honest_ms: 0,
             color: None,
             color_missing: 0,
@@ -308,8 +324,17 @@ impl StillBackground {
                 self.gap_ms = GAP_SHORT_MS;
             }
             Verdict::Quiet => {
-                self.gap_ms = if self.long_gap { GAP_SHORT_MS } else { GAP_LONG_MS };
-                self.long_gap = !self.long_gap;
+                // Too few matches: look again soon (fast motion breaks matching; those samples are
+                // cheap). Too little motion: wait longer, so a far or slow turn accumulates
+                // enough flow to judge — but not much longer: past ~1 s the matches of a turning
+                // part decorrelate faster than its flow grows. Otherwise keep the gap.
+                self.gap_ms = if self.last_few_matches {
+                    GAP_SHORT_MS
+                } else if self.last_neutral {
+                    (self.gap_ms * 2).clamp(GAP_SHORT_MS, GAP_MAX_MS)
+                } else {
+                    self.gap_ms
+                };
             }
             _ => self.gap_ms = GAP_SHORT_MS,
         }
@@ -331,7 +356,10 @@ impl StillBackground {
             self.set_reference(&sample);
             return Verdict::Held { distance_mm: self.distance_mm };
         };
-        let moved = moved_matches(&reference, &sample);
+        let moved: Vec<(Vec2, Vec2, Vec2)> = match_matches(&reference, &sample)
+            .into_iter()
+            .filter(|(_, _, flow)| flow.length() >= MOVED_PX)
+            .collect();
         self.set_reference(&sample);
         let Some(depth) = sample.depth else {
             return Verdict::Held { distance_mm: self.distance_mm };
@@ -362,15 +390,19 @@ impl StillBackground {
 
     /// Judges one interval against the reference (the previous sample).
     fn judge(&mut self, reference: &Reference, sample: &Sample) -> Verdict {
-        let moved = moved_matches(reference, sample);
-        if moved.len() < MIN_MOVED {
-            self.run.neutral += 1;
-            if self.run.neutral >= MAX_NEUTRAL {
-                self.run = Run::default();
-            }
+        let matches = match_matches(reference, sample);
+        self.last_few_matches = matches.len() < GAP_MIN_MATCHES;
+        let n_matches = matches.len();
+        let moved: Vec<(Vec2, Vec2, Vec2)> = matches
+            .into_iter()
+            .filter(|(_, _, flow)| flow.length() >= MOVED_PX)
+            .collect();
+        self.last_neutral = moved.len() < MIN_MOVED;
+        if self.last_neutral {
+            // Nothing moved enough to judge. This says nothing about the pass either way, so it
+            // neither adds to a run nor ends one; the next sample waits longer to see motion.
             return Verdict::Quiet;
         }
-        self.run.neutral = 0;
         let Some(depth) = sample.depth else {
             return Verdict::Quiet;
         };
@@ -427,6 +459,14 @@ impl StillBackground {
             }
         }
         let n = mbu.len() as f32;
+        // The alarm is about recent, steady motion: intervals older than the window fall out, and
+        // a flow that reverses against the last interval starts a new run (a part on the turntable
+        // keeps turning the same way; a hand waving in the background goes back and forth).
+        self.run.intervals.retain(|i| sample.at_ms.saturating_sub(i.at_ms) <= RUN_WINDOW_MS);
+        if self.run.intervals.last().is_some_and(|last| last.flow_sum.dot(flow_sum) < 0.0) {
+            self.run = Run::default();
+        }
+        self.gap_ms = self.gap_ms.min(GAP_RUN_MS);
         self.run.intervals.push(Interval {
             at_ms: sample.at_ms,
             flow_sum,
@@ -448,15 +488,14 @@ impl StillBackground {
     }
 }
 
-/// The moved matches between the reference and the sample: (current pixel, reference pixel, flow).
-fn moved_matches(reference: &Reference, sample: &Sample) -> Vec<(Vec2, Vec2, Vec2)> {
+/// The matches between the reference and the sample: (current pixel, reference pixel, flow).
+fn match_matches(reference: &Reference, sample: &Sample) -> Vec<(Vec2, Vec2, Vec2)> {
     let matches = match_features(&sample.features, &reference.features, 64, 0.85, |i, j| {
         (sample.pixels[i] - reference.pixels[j]).length() <= MATCH_WINDOW_PX
     });
     matches
         .into_iter()
         .map(|(i, j, _)| (sample.pixels[i], reference.pixels[j], sample.pixels[i] - reference.pixels[j]))
-        .filter(|(_, _, flow)| flow.length() >= MOVED_PX)
         .collect()
 }
 
@@ -734,6 +773,24 @@ mod tests {
         assert!(
             !verdicts.iter().any(|v| matches!(v, Verdict::Alarm { .. })),
             "a plain part must not alarm, got {verdicts:?}"
+        );
+    }
+
+    /// A hand waving in the background, out of the depth range: features move coherently and are
+    /// blind, but the motion reverses again and again instead of steady turning. No alarm.
+    #[test]
+    fn waving_hand_does_not_alarm() {
+        let base = grid(24, 8.0);
+        let mut samples = Vec::new();
+        for k in 0..12u64 {
+            // The hand swings left and right, 20 px each way, reversing every sample.
+            let flow = Vec2::new(if k % 2 == 0 { 20.0 } else { -20.0 }, 0.0);
+            samples.push(sample(k * 200, &moved(&base, flow), identity(), 100.0));
+        }
+        let verdicts = run(samples);
+        assert!(
+            !verdicts.iter().any(|v| matches!(v, Verdict::Alarm { .. })),
+            "a waving hand must not alarm, got {verdicts:?}"
         );
     }
 
