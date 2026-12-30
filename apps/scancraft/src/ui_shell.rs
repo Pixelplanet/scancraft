@@ -706,6 +706,7 @@ pub(crate) fn tracking_status_line(app: &ScanCraftApp, t: &Tokens) -> (egui::Col
         _ if app.weak_signal() => (t.warning, "Weak projector signal".to_string()),
         // As in the viewport: a real near hold outranks what tracking shows (its frames count as lost).
         _ if app.hybrid_too_near() => (t.warning, "Too close · Move back".to_string()),
+        _ if app.still_background_hold().is_some() => (t.warning, "Background only · Move nearer or farther".to_string()),
         _ if app.no_depth() => (t.warning, "No depth".to_string()),
         (Some(s), Capture::Running | Capture::Paused) => match s.state {
             scancraft_slam::TrackingState::Idle | scancraft_slam::TrackingState::Tracking | scancraft_slam::TrackingState::Slow if s.laser_calibrating && s.laser_faint => {

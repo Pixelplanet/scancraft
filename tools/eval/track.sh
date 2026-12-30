@@ -99,6 +99,8 @@ log() { echo "== $*"; }
 CFG=""
 if grep -q 'pub colour_geometry:' crates/scancraft-pipeline/src/lib.rs; then CFG="--cfg colour_geometry"; fi
 if [ -n "$TUNE" ] && [ -z "$CFG" ]; then die "--tune: this commit has no colour + geometry options"; fi
+# The still-background notice on every pass it applies to, to measure its false alarms.
+if grep -q 'pub still_background:' crates/scancraft-pipeline/src/lib.rs; then CFG="$CFG --cfg still_background"; fi
 BUILD_LOG=${OUT:+$OUT/build.txt}
 BUILD_LOG=${BUILD_LOG:-/dev/null}
 [ "$LIST" = "1" ] || log "building track_bench (target $CARGO_TARGET_DIR)"

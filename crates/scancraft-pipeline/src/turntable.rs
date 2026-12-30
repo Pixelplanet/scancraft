@@ -456,6 +456,10 @@ pub struct TurntableFilter {
     /// Small sample of the last raw (uncropped) frame while locating, to check whether the
     /// pass's platter is still present at the locked pose vs really changed.
     last_frame_sample: Vec<Vec3>,
+    /// The still-background notice ([`crate::PipelineOptions::still_background`]): the last
+    /// frame's depth image before this filter masks it, kept when asked.
+    keep_uncropped_depth: bool,
+    uncropped_depth: Option<scancraft_core::DepthMap>,
 }
 
 /// Distance of `p` from the axis of the region's cylinder.
@@ -524,6 +528,8 @@ impl TurntableFilter {
             using_pass_candidate: false,
             candidate_frames: 0,
             last_frame_sample: Vec::new(),
+            keep_uncropped_depth: false,
+            uncropped_depth: None,
         }
     }
 
@@ -898,6 +904,42 @@ impl DepthSource for TurntableFilter {
 
     fn take_uncropped_distances(&mut self) -> Option<Vec<f32>> {
         self.uncropped_distances_mm.as_mut().map(std::mem::take)
+    }
+
+    fn keep_uncropped_depth(&mut self, keep: bool) {
+        self.keep_uncropped_depth = keep;
+    }
+
+    fn uncropped_depth(&self) -> Option<&scancraft_core::DepthMap> {
+        self.uncropped_depth.as_ref()
+    }
+
+    fn restart_region_search(&mut self) {
+        // The region was found around the wrong scene (the still background while the part stood
+        // outside the depth range); search it anew from the next frames. The Continue Pass
+        // candidates and the marker state are left alone.
+        self.region = None;
+        self.object_region = None;
+        self.pool.clear();
+        self.rim_pool.clear();
+        self.pooled_frames = 0;
+        self.uncropped = false;
+        self.retry_frames = 0;
+        self.retry_start_rotation = None;
+        self.retry_stopped = false;
+        self.radius_floor_mm = None;
+        self.disc_radius_mm = None;
+        self.tight_radius_mm = None;
+        self.measured_disc = None;
+        self.growth.clear();
+        self.stationary_probe.clear();
+        self.growth_frame = 0;
+        self.turn_deg = 0.0;
+        self.turn_prev = None;
+        self.backfill_radius_mm = None;
+        self.pending_probe.clear();
+        self.pending_anchor = false;
+        self.volume_drift_mm = 0.0;
     }
 
     fn set_sensor_motion(&mut self, motion: Option<scancraft_core::Transform>) {
@@ -1536,6 +1578,10 @@ impl TurntableFilter {
     fn filter_geometry(&mut self, geometry: FrameGeometry) -> Option<FrameGeometry> {
         let _prof = scancraft_core::prof::span("turntable.filter");
         self.measured_disc = None;
+        // The still-background notice judges this depth before any crop here masks it.
+        if self.keep_uncropped_depth {
+            self.uncropped_depth = geometry.depth.clone();
+        }
         if let Some(samples) = &mut self.uncropped_distances_mm {
             *samples = crate::sample_point_distances(&geometry.cloud);
         }
@@ -4775,6 +4821,10 @@ mod tests {
             pose_leads: false, places: None, leave_out_still: false,
             timing: None, dense_marker: None, pending: Vec::new(), last_fixed: None, previous_fixed: None, deferred_keyframes: Vec::new(),
             distance_samples_mm: None,
+            still_background: None,
+            still_background_frame_depth: false,
+            still_background_discarded: Vec::new(),
+            still_background_rgb_voided: false,
         };
         let mut tracker = Tracker::new();
         let mut first: Option<(usize, Transform)> = None;
@@ -4797,7 +4847,7 @@ mod tests {
 
     #[test]
     fn without_turntable_mode_the_background_wins() {
-        let mut pipeline = crate::PassPipeline { color_estimate_ms: None, depth: Box::new(OnDeviceDepth::new(150.0, 600.0)), pose: None, color: None, auto: None, exported_rgb_keyframes: 0, withhold_pose: false, pose_leads: false, places: None, leave_out_still: false, timing: None, dense_marker: None, pending: Vec::new(), last_fixed: None, previous_fixed: None, deferred_keyframes: Vec::new(), distance_samples_mm: None };
+        let mut pipeline = crate::PassPipeline { color_estimate_ms: None, depth: Box::new(OnDeviceDepth::new(150.0, 600.0)), pose: None, color: None, auto: None, exported_rgb_keyframes: 0, withhold_pose: false, pose_leads: false, places: None, leave_out_still: false, timing: None, dense_marker: None, pending: Vec::new(), last_fixed: None, previous_fixed: None, deferred_keyframes: Vec::new(), distance_samples_mm: None, still_background: None, still_background_frame_depth: false, still_background_discarded: Vec::new(), still_background_rgb_voided: false };
         let mut tracker = Tracker::new();
         let mut poses = Vec::new();
         for i in 0..12usize {
@@ -4858,6 +4908,10 @@ mod tests {
             pose_leads: false, places: None, leave_out_still: false,
             timing: None, dense_marker: None, pending: Vec::new(), last_fixed: None, previous_fixed: None, deferred_keyframes: Vec::new(),
             distance_samples_mm: None,
+            still_background: None,
+            still_background_frame_depth: false,
+            still_background_discarded: Vec::new(),
+            still_background_rgb_voided: false,
         };
         let mut tracker = Tracker::new();
         let mut lost = 0;

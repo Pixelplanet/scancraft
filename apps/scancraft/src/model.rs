@@ -830,6 +830,13 @@ pub struct ScanUpdate {
     /// became known, after the files were first written at the start): the app writes them now,
     /// so a crash before the next periodic write does not leave the record naming no planes.
     pub capture_files_dirty: bool,
+    /// Keyframe ids the still-background notice took out of the pass (restorable under Frames);
+    /// the app says so in one toast.
+    pub still_background_discarded: Vec<u64>,
+    /// The still-background hold released with nothing kept: the tracker's world frame started
+    /// over, so every colour keyframe taken so far belongs to the ended frame. The app clears
+    /// the pass's `rgb_keyframes` before pushing this update's new ones.
+    pub rgb_keyframes_voided: bool,
 }
 
 /// Frame rates measured by the scan worker over the last two seconds.

@@ -923,6 +923,12 @@ fn setup(
         laser: LaserPlanesChoice::Online,
         ..PipelineOptions::default()
     };
+    // The still-background notice on every pass it applies to, so its false alarms show in the
+    // benchmark's numbers (tools/eval/track.sh sets the cfg on commits that have the option).
+    #[cfg(still_background)]
+    {
+        options.still_background = true;
+    }
     if let Some(map) = map {
         options.global_markers = GlobalMarkerStep::Track(map);
     }
