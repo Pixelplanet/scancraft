@@ -136,7 +136,13 @@ impl ScanCraftApp {
             return Some("The pass is still being finished: wait a moment".into());
         }
         if let Some(why) = check::refusal(&p.keyframes) {
-            return Some(why.into());
+            // Shape can lack free-space evidence even when colour gives
+            // enough views to check a return. Keep mode and frame exclusions.
+            let min = scancraft_refine::closure::ClosureSettings::default().min_views;
+            let kept = p.keyframes.iter().filter(|k| !k.discarded);
+            if p.rgb_keyframes.len() < min || kept.clone().any(|k| !k.keyframe) || kept.count() < min {
+                return Some(why.into());
+            }
         }
         None
     }
@@ -358,7 +364,9 @@ impl ScanCraftApp {
             // An answer to read, not a decision: the card shows it with only Close. Never say
             // "good" for a pass that was refused or only partly judged.
             let report = &outcome.report;
-            let heading = if report.found_good() {
+            let heading = if report.found_good() && outcome.returns.is_some() {
+                "the shapes fit together, nothing changed"
+            } else if report.found_good() {
                 "the pass was found good, nothing changed"
             } else if !report.judged() {
                 "the pass could not be judged, nothing changed"
@@ -509,6 +517,7 @@ impl ScanCraftApp {
             return;
         };
         let outcome = prop.outcome;
+        let return_gap_mm = outcome.return_gap();
         let Some(tracker) = outcome.tracker else {
             return;
         };
@@ -543,6 +552,7 @@ impl ScanCraftApp {
             median_mm: outcome.moved.1,
             max_mm: outcome.moved.2,
             max_deg: outcome.moved.4,
+            return_gap_mm,
         });
         // The pass keeps its coordinates: transform and alignment are not touched. The cleaning,
         // the object choice and the table cut were made on the old surface and go, as Track

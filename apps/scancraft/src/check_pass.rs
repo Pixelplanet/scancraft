@@ -12,6 +12,7 @@ use std::sync::Mutex;
 use glam::Vec3;
 use scancraft_core::{Point3D, Transform};
 use scancraft_refine::{refine_pass_with_progress, Decision, Report, Settings, StoredFrame};
+use scancraft_refine::closure::{close_pass, ClosureSettings, Outcome, Picture, Reason};
 use scancraft_slam::{Keyframe, KeyframeData, Tracker, TrackerConfig};
 
 use crate::model::KeyframeInfo;
@@ -90,11 +91,11 @@ pub struct RunInput {
 /// A finished check: the report, and what using it would change.
 pub struct CheckOutcome {
     pub report: Report,
+    pub returns: Option<ReturnCheck>,
     /// How many stored frames the check looked at (a count, not the frames: the answer keeps no
     /// copy of them).
     pub frame_count: usize,
-    /// The new tracker built from [`Report::apply`] (new poses, set-aside frames marked
-    /// discarded), when the check changed anything.
+    /// The rebuilt tracker after both stages, only when either changed the pass.
     pub tracker: Option<Tracker>,
     /// Its fused surface (pass frame), when the check changed anything.
     pub points: Vec<Point3D>,
@@ -119,8 +120,74 @@ pub struct CheckOutcome {
 impl CheckOutcome {
     /// Whether the check changed anything (the decision the card offers to use).
     pub fn changed(&self) -> bool {
-        matches!(self.report.decision, Decision::Changed)
+        self.tracker.is_some()
     }
+
+    pub fn return_gap(&self) -> Option<[f64; 2]> {
+        self.returns
+            .filter(|r| r.outcome == Outcome::Corrected)
+            .map(|r| [r.before, r.after])
+    }
+}
+
+/// The shape report is kept intact even if only the colour pictures can prove a change.
+#[derive(Clone, Copy, Debug)]
+pub struct ReturnCheck {
+    pub outcome: Outcome,
+    pub before: f64,
+    pub after: f64,
+}
+
+impl ReturnCheck {
+    pub fn words(self) -> String {
+        match self.outcome {
+            Outcome::Corrected => format!(
+                "Where the scan came back to the same side, the two views were typically {:.2} mm apart. Now they are {:.2} mm apart.",
+                self.before, self.after
+            ),
+            Outcome::Unchanged(Reason::NeverCameBack) =>
+                "The pictures show no return to the same side, so they cannot confirm drift.".into(),
+            Outcome::Unchanged(Reason::TooFewPictures) =>
+                "Too few usable colour pictures to check for drift.".into(),
+            Outcome::Unchanged(Reason::AlreadyFits) =>
+                "The pictures already line up where the scan came back to the same side.".into(),
+            Outcome::Unchanged(Reason::LoopsUnclear) =>
+                "The pictures did not show enough matching detail to confirm drift.".into(),
+            Outcome::Unchanged(Reason::NotProven(_)) =>
+                "The pictures could not confirm a reliable correction for drift.".into(),
+        }
+    }
+}
+
+fn stored_frames<'a>(
+    frames: &'a [KeyframeData],
+    times: &HashMap<u64, (u32, u64, u64)>,
+) -> Vec<StoredFrame<'a>> {
+    frames
+        .iter()
+        .map(|f| {
+            let (session, number, time_ms) = times.get(&f.id).copied().unwrap_or((0, f.id, 0));
+            StoredFrame {
+                data: f,
+                session,
+                number,
+                time_ms,
+            }
+        })
+        .collect()
+}
+
+// The frame number can restart on Continue. Prefer the corresponding depth
+// row and use device time to distinguish repeated frame numbers.
+fn picture_session(rows: &[LogRow], rgb: &scancraft_color::RgbKeyframe) -> u32 {
+    rows.iter()
+        .min_by_key(|r| {
+            (
+                r.number != rgb.depth_frame_index,
+                r.device_ms.abs_diff(rgb.timestamp_ms),
+            )
+        })
+        .map_or(0, |r| r.session)
 }
 
 /// The check on a copy of the pass's stored frames. `Err(CANCELLED)` when asked to stop; a panic
@@ -150,18 +217,7 @@ pub fn run(input: RunInput, progress: &Progress) -> Result<CheckOutcome, String>
     if progress.cancelled() {
         return Err(crate::replay::CANCELLED.into());
     }
-    let stored: Vec<StoredFrame> = frames
-        .iter()
-        .map(|f| {
-            let (session, number, time_ms) = times.get(&f.id).copied().unwrap_or((0, f.id, 0));
-            StoredFrame {
-                data: f,
-                session,
-                number,
-                time_ms,
-            }
-        })
-        .collect();
+    let stored = stored_frames(&frames, &times);
     let started = std::time::Instant::now();
     let report = refine_pass_with_progress(&stored, &Settings::default(), &progress.cancel, &|p| {
         progress.report(p)
@@ -169,31 +225,74 @@ pub fn run(input: RunInput, progress: &Progress) -> Result<CheckOutcome, String>
     .map_err(|_| crate::replay::CANCELLED.to_string())?;
     drop(stored); // the borrow of `frames` ends here; the frames are moved on below
     let frame_count = frames.len();
-    let changed = matches!(report.decision, Decision::Changed);
-    if changed {
-        progress.building_stage();
+    if progress.cancelled() {
+        return Err(crate::replay::CANCELLED.into());
+    }
+    let shape_changed = matches!(report.decision, Decision::Changed);
+    let old: Vec<OldPlace> = frames
+        .iter()
+        .map(|f| OldPlace {
+            id: f.id,
+            pose: f.pose,
+            discarded: f.discarded,
+        })
+        .collect();
+    let mut new_frames = frames;
+    let mut picture_moves = PictureMoves::default();
+    if shape_changed {
+        new_frames = report.apply_owned(new_frames);
+        picture_moves = move_pictures_with_frames(&mut pictures, &rows, &old, &new_frames);
+    }
+
+    // Both checks see the same pass coordinates. Shape can set frames aside,
+    // so match pictures only after applying that result to the private copy.
+    let mut returns = None;
+    if !pictures.is_empty() {
+        *progress.stage.lock().unwrap_or_else(|e| e.into_inner()) = "Comparing colour pictures";
+        let stored = stored_frames(&new_frames, &times);
+        let pics: Vec<_> = pictures
+            .iter()
+            .map(|rgb| Picture {
+                rgb,
+                session: picture_session(&rows, rgb),
+            })
+            .collect();
+        let closure = close_pass(
+            &stored,
+            &pics,
+            &ClosureSettings::default(),
+            &progress.cancel,
+            &|f| {
+                progress
+                    .done
+                    .fetch_max(900 + (f * 50.) as u32, Ordering::Relaxed);
+            },
+        )
+        .map_err(|_| crate::replay::CANCELLED.to_string())?;
+        returns = Some(ReturnCheck {
+            outcome: closure.outcome,
+            before: closure.gap_before_mm,
+            after: closure.gap_after_mm,
+        });
+        if closure.outcome == Outcome::Corrected {
+            for (frame, pose) in new_frames.iter_mut().zip(closure.frames) {
+                frame.pose = pose;
+            }
+            for (rgb, pose) in pictures.iter_mut().zip(closure.pictures) {
+                rgb.sensor_pose = pose;
+                rgb.camera_pose = rgb.camera.world_from_color(&pose);
+            }
+        }
     }
     if progress.cancelled() {
         return Err(crate::replay::CANCELLED.into());
     }
-    // What using the result changes. Nothing is applied when nothing changed: no second copy of
-    // the frames is made for an answer that changes nothing, and the pictures stay as they are.
+    let corrected = returns.is_some_and(|r| r.outcome == Outcome::Corrected);
+    let changed = shape_changed || corrected;
     let mut moved = (0usize, 0.0f32, 0.0f32, 0.0f32, 0.0f32);
-    let mut picture_moves = PictureMoves::default();
-    let mut new_frames: Vec<KeyframeData> = Vec::new();
     if changed {
-        // What each frame was before, for measuring what moved (id, pose, discarded; its points
-        // are the new frame's — the check never touches them). The frames themselves are moved
-        // into the new ones: their points are not cloned.
-        let old: Vec<OldPlace> = frames
-            .iter()
-            .map(|f| OldPlace {
-                id: f.id,
-                pose: f.pose,
-                discarded: f.discarded,
-            })
-            .collect();
-        new_frames = report.apply_owned(frames);
+        progress.building_stage();
+
         // How far the kept frames moved, measured on each frame's own surface (at the centroid a
         // turn about an axis near it looked like nothing). A frame counts as moved from
         // MOVE_GATE_MM on; the frames below are not mentioned, though their poses are used
@@ -223,7 +322,6 @@ pub fn run(input: RunInput, progress: &Progress) -> Result<CheckOutcome, String>
             median(&mut deg),
             largest(&deg),
         );
-        picture_moves = move_pictures_with_frames(&mut pictures, &rows, &old, &new_frames);
     }
     // The new tracker, built from the new frames (moved, not cloned) — the same rebuild a reopen
     // does: from_keyframes re-fuses the kept frames synchronously.
@@ -252,12 +350,15 @@ pub fn run(input: RunInput, progress: &Progress) -> Result<CheckOutcome, String>
     // second keep their place bit for bit.
     let mut not_checked = 0;
     let mut stayed = 0;
-    for g in &report.groups {
-        if matches!(g.verdict, scancraft_refine::Verdict::NotChecked(_)) {
-            if g.stayed_where_stored() {
-                stayed += g.frames.len();
-            } else {
-                not_checked += g.frames.len();
+    // These are shape-only claims. A later colour correction supersedes them.
+    if !corrected {
+        for g in &report.groups {
+            if matches!(g.verdict, scancraft_refine::Verdict::NotChecked(_)) {
+                if g.stayed_where_stored() {
+                    stayed += g.frames.len();
+                } else {
+                    not_checked += g.frames.len();
+                }
             }
         }
     }
@@ -271,6 +372,7 @@ pub fn run(input: RunInput, progress: &Progress) -> Result<CheckOutcome, String>
     );
     Ok(CheckOutcome {
         report,
+        returns,
         frame_count,
         tracker,
         points,
@@ -600,6 +702,9 @@ pub struct CheckedPass {
     pub max_mm: f32,
     /// The largest turn of a moved frame, degrees (shown from 0.5° on).
     pub max_deg: f32,
+    /// Median return gap before and after the colour correction, in mm.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub return_gap_mm: Option<[f64; 2]>,
 }
 
 impl CheckedPass {
@@ -617,6 +722,10 @@ impl CheckedPass {
             l += &format!(", largest turn {:.1}°", self.max_deg);
         }
         lines.push(l);
+        if let Some([before, after]) = self.return_gap_mm {
+            let check = ReturnCheck { outcome: Outcome::Corrected, before, after };
+            lines.push(check.words());
+        }
         lines.push(
             "In plain words: the millimetres say how far a moved frame's own surface points moved (the largest over its points), not how far the scanner moved; frames that moved less than 0.05 mm are not counted."
                 .to_string(),
