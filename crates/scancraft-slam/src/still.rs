@@ -170,10 +170,6 @@ impl StillLimit {
         self
     }
 
-    fn axis(&self) -> Axis {
-        self.bounds[0].axis
-    }
-
     fn nearest(&self) -> f32 {
         self.bounds.iter().map(Bound::nearest).fold(f32::INFINITY, f32::min)
     }
@@ -250,9 +246,9 @@ pub(crate) struct StillThings {
 }
 
 impl StillThings {
-    /// Takes the next stored frame. Returns the number of the stand it was made from, and from which
-    /// radius on ([`beyond`](Self::beyond)) the answer of [`keeps`](Self::keeps) may have changed.
-    pub fn observe(&mut self, pose: &Transform, points: [&[(Vec3, Vec3)]; 2]) -> (u8, Option<f32>) {
+    /// Takes the next stored frame. Returns the number of the stand it was made from, and whether
+    /// the answer of [`keeps`](Self::keeps) changed.
+    pub fn observe(&mut self, pose: &Transform, points: [&[(Vec3, Vec3)]; 2]) -> (u8, bool) {
         // The newest stand it fits; else one whose axis is not known yet. (So a frame placed wrong starts one
         // of its own, and the next goes back to where it belongs.)
         let n = self.stands.len();
@@ -260,7 +256,7 @@ impl StillThings {
         let known = newest(&|s| s.axis.is_some() && s.fits(pose)).or_else(|| newest(&|s| s.axis.is_none()));
         let i = known.unwrap_or(n);
         // Number 0 is for points that are always shown: also those of a scanner that never stands still.
-        let Ok(tag) = u8::try_from(i + 1) else { return (0, None) };
+        let Ok(tag) = u8::try_from(i + 1) else { return (0, false) };
         if i == n {
             self.stands.push(Stand::new());
             // (Only the limit of the older ones is needed any more.)
@@ -274,11 +270,6 @@ impl StillThings {
 
     pub fn keeps(&self, tag: u8, p: Vec3) -> bool {
         self.limit(tag).is_none_or(|l| l.keeps(p))
-    }
-
-    /// Whether `p` lies further from the axis of stand `tag` than `radius`.
-    pub fn beyond(&self, tag: u8, p: Vec3, radius: f32) -> bool {
-        self.limit(tag).is_some_and(|l| l.axis().place(p).0 > radius)
     }
 
     pub fn any(&self) -> bool {
@@ -325,10 +316,10 @@ impl Stand {
         across < AXIS_MOVED_MM && along.abs() < AXIS_MOVED_MM && now.up.angle_between(axis.up).to_degrees() < AXIS_TILTED_DEG
     }
 
-    fn observe(&mut self, pose: &Transform, points: [&[(Vec3, Vec3)]; 2]) -> Option<f32> {
+    fn observe(&mut self, pose: &Transform, points: [&[(Vec3, Vec3)]; 2]) -> bool {
         let first = *self.first.get_or_insert(*pose);
         if self.frames.last().is_some_and(|f| angle_deg(&f.pose, pose) < FRAME_STEP_DEG && f.pose.translation.distance(pose.translation) < FRAME_STEP_MM) {
-            return None;
+            return false;
         }
         let was_known = self.axis.is_some();
         self.learn_axis(&first, pose);
@@ -350,7 +341,7 @@ impl Stand {
             let excess = self.frames.len() - MAX_FRAMES;
             self.frames.drain(..excess);
         }
-        let axis = self.axis?;
+        let Some(axis) = self.axis else { return false };
         // Only the last window's points are needed again.
         let from = self.frames.iter().rposition(|f| (f.turn_deg - self.turn_deg).abs() > WINDOW_DEG).map_or(0, |i| i + 1);
         self.frames.drain(..from);
@@ -361,13 +352,13 @@ impl Stand {
         let turned = span(&self.frames);
         let next = if self.turned.1 - self.turned.0 < WINDOW_DEG { CELL_DEG } else { NEXT_WINDOW_DEG };
         if turned < LEAST_TURN_DEG || (self.turn_deg - self.asked_at).abs() < next {
-            return None;
+            return false;
         }
         self.asked_at = self.turn_deg;
         // A scanner that is moved while the axis is still being learned gives one that does not hold.
         if !self.frames.iter().all(|f| self.fits(&f.pose)) {
             *self = Stand { limit: self.limit.take(), ..Stand::new() };
-            return None;
+            return false;
         }
         self.window(axis, turned);
         self.set_limit(axis)
@@ -483,14 +474,14 @@ impl Stand {
         }
     }
 
-    /// Works out the limit; says from which radius on it is another one.
+    /// Works out the limit; returns whether it changed.
     ///
     /// Only what the scanner saw in front of itself counts here: poses that drift or slip make a pass worse, but must
     /// not take away a part of it.
-    fn set_limit(&mut self, axis: Axis) -> Option<f32> {
+    fn set_limit(&mut self, axis: Axis) -> bool {
         let turned = self.turned.1 - self.turned.0;
         if turned < LIMIT_FROM_DEG {
-            return None;
+            return false;
         }
         // The poses are not perfect: neither is the axis they give, nor do they all have it in one place.
         let axes: Vec<Axis> = self.poses.iter().map(|w| axis.moved(w)).collect();
@@ -548,12 +539,11 @@ impl Stand {
             .collect();
         let limit = StillLimit::one(mean, radius_mm);
         let before = self.limit.as_ref().map_or(f32::INFINITY, StillLimit::nearest);
-        let from = limit.nearest().min(before);
-        if from == f32::INFINITY || self.limit.as_ref().is_some_and(|l| l.is_like(&limit)) {
-            return None;
+        if limit.nearest().min(before) == f32::INFINITY || self.limit.as_ref().is_some_and(|l| l.is_like(&limit)) {
+            return false;
         }
         self.limit = Some(limit);
-        Some(from)
+        true
     }
 }
 

@@ -769,6 +769,53 @@ fn live_view_matches_fused_after_burst_and_coalesced_limits() {
     }
 }
 
+#[test]
+fn a_shifted_axis_never_leaves_surfels_stuck_hidden() {
+    use crate::surface::{SurfaceFilter, SurfaceModel};
+    let pts: Vec<(Vec3, Vec3)> = (0..6000).map(|i| {
+        let ix = (i % 100) as f32 - 50.0;
+        let iz = (i / 100) as f32 - 30.0;
+        if i < 2000 {
+            let a = ix * 0.03;
+            (Vec3::new(40.0 * a.sin(), 330.0 - 40.0 * a.cos(), iz * 1.5), Vec3::new(a.sin(), -a.cos(), 0.0))
+        } else {
+            let x = ix * 2.0;
+            let y = 450.0 + x * 0.35;
+            (Vec3::new(x, y, iz * 1.5), Vec3::new(0.35, -1.0, 0.0).normalize())
+        }
+    }).collect();
+    let mut filter = SurfaceFilter::default();
+    filter.enabled = false;
+    let mut model = SurfaceModel::new(0.2, filter);
+    let mut got_l1 = false;
+    for i in 0..400usize {
+        let q = Quat::from_rotation_z(-(i as f32 * 2.0).to_radians());
+        let (tilt, drift) = if got_l1 {
+            (Quat::from_rotation_y(2.5f32.to_radians()), Vec3::new(7.5, 0.0, 0.0))
+        } else {
+            (Quat::IDENTITY, Vec3::ZERO)
+        };
+        let pose = Transform::from_rotation_translation((q * tilt).normalize(), q * Vec3::new(0.0, -330.0, 0.0) + drift);
+        model.next_frame(true, &pose, [&pts, &[]]);
+        if i == 10 {
+            for k in 0..160 {
+                let x = 100.0 + k as f32 * 0.25;
+                model.insert(Vec3::new(x, 0.0, 0.0), Vec3::X, 1.0);
+                model.insert(Vec3::new(x, 0.0, -35.0), Vec3::X, 1.0);
+                model.insert(Vec3::new(x, 0.0, 35.0), Vec3::X, 1.0);
+            }
+        }
+        model.refresh();
+        got_l1 |= model.left_out() > 0;
+    }
+    assert!(got_l1);
+    let (shown_before, left_before) = (model.len(), model.left_out());
+    // Force a full re-evaluation: every coarse cell must already be consistent with the latest limit.
+    model.set_min_view_spread_mm(1e-9);
+    model.set_min_view_spread_mm(0.0);
+    assert_eq!((model.len(), model.left_out()), (shown_before, left_before));
+}
+
 /// Parts that a rule for less than a whole turn may take for something that stands there: pieces of a bowl of
 /// which only the white inside is seen, and arms.
 fn risky() -> Vec<(&'static str, f32, Shape)> {
