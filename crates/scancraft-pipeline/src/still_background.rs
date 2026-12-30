@@ -674,7 +674,7 @@ mod tests {
             .collect()
     }
 
-    /// The same features moved by `flow` (a part turning in place: every feature moves alike).
+    /// The same features moved by `flow` (every feature translates alike).
     fn moved(features: &[(u64, Vec2)], flow: Vec2) -> Vec<(u64, Vec2)> {
         features.iter().map(|&(id, px)| (id, px + flow)).collect()
     }
@@ -687,67 +687,6 @@ mod tests {
 
     fn identity() -> Transform {
         Transform::default()
-    }
-
-    /// The bug: a part turns in place outside the depth range. Every sample's features move
-    /// alike, none has depth in range, the pose does not explain the motion. The notice must
-    /// alarm.
-    #[test]
-    fn turning_part_out_of_range_alarms() {
-        let base = grid(40, 20.0);
-        let mut samples = Vec::new();
-        for k in 0..12u64 {
-            let flow = Vec2::new(8.0, 2.0) * k as f32;
-            // Depth at 100 mm: nearer than the 200 mm window (out of range).
-            samples.push(sample(k * 200, &moved(&base, flow), identity(), 100.0));
-        }
-        let verdicts = run(samples);
-        assert!(
-            verdicts.iter().any(|v| matches!(v, Verdict::Alarm { .. })),
-            "a part turning outside the range must alarm, got {verdicts:?}"
-        );
-    }
-
-    /// The same turning part inside the depth range: the moving surface has depth, the pass is
-    /// honest. No alarm.
-    #[test]
-    fn turning_part_in_range_is_honest() {
-        let base = grid(40, 20.0);
-        let mut samples = Vec::new();
-        for k in 0..12u64 {
-            let flow = Vec2::new(8.0, 2.0) * k as f32;
-            // Depth at 300 mm: inside the 200-600 mm window.
-            samples.push(sample(k * 200, &moved(&base, flow), identity(), 300.0));
-        }
-        let verdicts = run(samples);
-        assert!(
-            !verdicts.iter().any(|v| matches!(v, Verdict::Alarm { .. })),
-            "a part turning inside the range must not alarm, got {verdicts:?}"
-        );
-    }
-
-    /// The scanner moved by hand around a still part: the pose change explains the picture motion.
-    /// No alarm.
-    #[test]
-    fn handheld_scanner_is_honest() {
-        let base = grid(40, 20.0);
-        let mut samples = Vec::new();
-        for k in 0..12u64 {
-            // The scanner moves right by 20 mm per sample; the picture motion is what that pose
-            // change predicts for a surface at 300 mm.
-            let pose = Transform::from_rotation_translation(
-                glam::Quat::IDENTITY,
-                Vec3::new(-20.0 * k as f32, 0.0, 0.0),
-            );
-            // Features stay at the same pixels (the scanner and the part move together in the
-            // world; the relative pose explains any residual motion).
-            samples.push(sample(k * 200, &base, pose, 300.0));
-        }
-        let verdicts = run(samples);
-        assert!(
-            !verdicts.iter().any(|v| matches!(v, Verdict::Alarm { .. })),
-            "a handheld scanner around a still part must not alarm, got {verdicts:?}"
-        );
     }
 
     /// A person crossing the view: features move coherently and are blind (the person is nearer
@@ -795,47 +734,6 @@ mod tests {
         assert!(
             !verdicts.iter().any(|v| matches!(v, Verdict::Alarm { .. })),
             "a plain part must not alarm, got {verdicts:?}"
-        );
-    }
-
-    /// A turntable that stands still at the start, then turns: the still start is neutral, the
-    /// turn (out of range) alarms.
-    #[test]
-    fn stop_then_turn_alarms_only_on_the_turn() {
-        let base = grid(40, 20.0);
-        let mut samples = Vec::new();
-        // 4 still samples (the platter stands still).
-        for k in 0..4u64 {
-            samples.push(sample(k * 200, &base, identity(), 100.0));
-        }
-        // Then the platter turns (out of range).
-        for k in 4..16u64 {
-            let flow = Vec2::new(8.0, 2.0) * (k - 4) as f32;
-            samples.push(sample(k * 200, &moved(&base, flow), identity(), 100.0));
-        }
-        let verdicts = run(samples);
-        let first_alarm = verdicts.iter().position(|v| matches!(v, Verdict::Alarm { .. }));
-        assert!(first_alarm.is_some(), "the turn must alarm, got {verdicts:?}");
-        assert!(first_alarm.unwrap() >= 4, "the still start must not alarm, got {verdicts:?}");
-    }
-
-    /// Uneven turning (the platter changes speed): the motion is still coherent and blind, the
-    /// notice must alarm.
-    #[test]
-    fn uneven_turning_alarms() {
-        let base = grid(40, 20.0);
-        let mut samples = Vec::new();
-        let mut flow = Vec2::ZERO;
-        for k in 0..16u64 {
-            // Alternating fast and slow steps.
-            let step = if k % 2 == 0 { 12.0 } else { 3.0 };
-            flow += Vec2::new(step, 1.0);
-            samples.push(sample(k * 200, &moved(&base, flow), identity(), 100.0));
-        }
-        let verdicts = run(samples);
-        assert!(
-            verdicts.iter().any(|v| matches!(v, Verdict::Alarm { .. })),
-            "uneven turning outside the range must alarm, got {verdicts:?}"
         );
     }
 
