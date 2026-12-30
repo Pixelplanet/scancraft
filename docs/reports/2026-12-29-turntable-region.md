@@ -10,7 +10,7 @@ Checklist (a line is ticked only when it is done, tested, committed and pushed):
 
 - [x] 1. The region varies (4.28): reproduced with numbers (section 1.1), fixed, measured before/after (section 3, Appendix A).
 - [ ] 2. Table taken for the turntable (4.16 point 1): reproduced with numbers, fixed, measured before/after. Status: the brief's five marker cases no longer reproduce on this base (section 1.2); the fault lives on in Feature/Color. Fixed for Feature (benchmark seed 5: lost 131 -> 0 frames, coverage 62 -> 100 %, background 10 -> 0 %); Color measured with the rule forced on and deliberately left on the old rule — open (sections 2.1, 6).
-- [ ] Owner's rules: a crop never costs part surface; no frame lost to the fix; a pass without a turntable is unchanged; old recordings replay with the rule they were made with. Status: met except the first — the contact-band cost (section 3) drops 1.2-1.6 % of part coverage cells in four std Feature seed-1 rows; root-caused in section 6: the band within the 3 mm plane margin above the adopted plane is excluded by the existing `above_base`/`contains` anti-slide rule, not by the retry, and keeping it would readmit the disc top into the model — an owner trade-off, left open. No row in the 142-row matrix or the benchmark loses frames, a pass without a turntable never builds the filter, and the capture-record switch replays old recordings with their own rule (section 5).
+- [ ] Owner's rules: a crop never costs part surface; no frame lost to the fix; a pass without a turntable is unchanged; old recordings replay with the rule they were made with. Status: met except the first — the contact-band cost (section 3) drops 1.2-1.6 % of part coverage cells in four std Feature seed-1 rows; root-caused in section 6: the band within the 3 mm plane margin above the adopted plane is excluded by the existing `above_base`/`contains` anti-slide rule, not by the retry, and keeping it would readmit the disc top into the model — an owner trade-off, left open; measured: buying the band back with a smaller plane margin costs 31 of 40 frames at 4 deg/frame Full-field HD (section 6). No row in the 142-row matrix or the benchmark loses frames, a pass without a turntable never builds the filter, and the capture-record switch replays old recordings with their own rule (section 5).
 - [x] 4. Before/after table: region centre, radius, plane height, part/platter/background shares, over the scene matrix — Appendix A, one table, 142 rows: all listed scenes x Marker/Feature/Color, the 4.28 frames at all eight switch times; five seeds, both lights and 0.5/1/4 deg on std; seeds 1+5 at 4 deg (FF HD, Hybrid HD also on rim/wide115) on the other scenes (coverage statement in section 3).
 - [ ] 5. Tracking benchmark (`tests/track_bench.rs`, `examples/track_bench`): no case worse. Status: one mixed case, `feature-step` (section 4) — lost 89 -> 0 frames, coverage 83 -> 99.3 %, worst pose 14.3 -> 9.6 mm, but bad frames 13 -> 72 (base's lower count is survivorship: it lost the feature-poor stretch); the compare tool flags it. Everything else identical or better at seeds 1 and 5.
 - [x] 6. Final checks: tests of the touched crates, all app tests, `cargo check --target x86_64-pc-windows-gnu -p scancraft --tests`; this report, the AGENTS.md session-log line and open-issues 4.16/4.28 updated; everything committed and pushed. Done on the final code: app suite 1314 passed / 0 failed / 42 ignored, `scancraft-pipeline --lib --tests` 247 passed / 0 failed / 25 ignored, `scancraft-driver --lib --tests` 81 passed / 0 failed, Windows cross-check exit 0 (all with `--skip discovery`, `CARGO_INCREMENTAL=0`, `--release`, one build at a time).
@@ -384,6 +384,25 @@ the owner can turn the new rule off if a scene disagrees with it.
   rule prevents. That is an owner trade-off (part foot within 3 mm of the platter vs the
   anti-slide rule), not a change to make unilaterally; any change also needs the full
   verification round, which did not fit the remaining run time.
+- **The band cannot be bought back by shrinking the plane margin (extra turn 2, measured,
+  reverted).** Local experiment: override `plane_margin_mm` 3 -> 2 and 3 -> 1 on the adopted
+  estimate (wrapper around `pick_estimate`, since reverted; the clean binary was rebuilt and
+  re-verified against the Appendix A rows). Six std Feature seed-1 rows, coverage % (lost frames
+  where any):
+
+  | margin | FF 0.5 deg | FF 1 deg | FF 4 deg | Hyb 0.5 deg | Hyb 1 deg | Hyb 4 deg |
+  | --- | --- | --- | --- | --- | --- | --- |
+  | 3 (shipped) | 98.8 | 98.9 | 99.1 | 98.3 | 98.4 | 98.9 |
+  | 2 | 100.0 | 100.0 | 65.7, **31 of 40 lost** | 99.5 | 99.5 | 99.9 |
+  | 1 | 100.0 | 100.0 | 65.7, **31 of 40 lost** | 99.5 | 99.5 | 99.9 |
+
+  Platter and background shares stay 0-0.3 % in every cell. Shrinking the margin recovers the
+  part-foot band at slow turns but poisons registration at 4 deg/frame in Full-field HD — the
+  band/disc-top points let the pose slide, the reviewed failure mode the margin exists for
+  (lib.rs:1407). The owner's two rules conflict here: keeping the foot band costs frames at fast
+  turns. The shipped default (margin 3) keeps frames; a speed-dependent margin would be a design
+  change for the follow-up and was not shipped (no full verification round fit the remaining run
+  time).
 - **feature-step (checklist line 5), diagnosed from the existing traces:** base loses the
   feature-poor stretch (turn 70-110 deg, 86 of 90 frames lost or left out at seed 5) while the
   corrected region keeps tracking it with a systematic ~1.5 deg / 6-9 mm offset — the compare tool
