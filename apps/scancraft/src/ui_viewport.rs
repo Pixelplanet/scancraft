@@ -644,6 +644,18 @@ pub(crate) fn viewport_notice(app: &ScanCraftApp, t: &Tokens) -> Option<Notice> 
         // A real near hold is the cause of what tracking shows meanwhile (its frames without
         // geometry count as lost): the fix is to move back, not to aim at the scanned area.
         (None, Capture::Running) if app.hybrid_too_near() => Some(Notice::Alert(AlertLevel::Warning, "Move back · Object too close to scan".into())),
+        // The still-background notice: the part is outside the depth range and the pass followed
+        // the still background. Say what to do, with the distance when it is known.
+        (None, Capture::Running | Capture::Paused) if app.still_background_hold().is_some() => {
+            let hold = app.still_background_hold().unwrap();
+            let text = match hold.distance_mm {
+                _ if hold.follows_still => "The scan does not turn with the part · take away what stands still beside or behind the turntable, and check the distance".to_string(),
+                Some(d) if d < app.settings.min_mm => format!("Only the background is in range · move the scanner back (the part is {} mm away)", d.round() as i32),
+                Some(d) => format!("Only the background is in range · move the scanner nearer (the part is {} mm away)", d.round() as i32),
+                None => "Only the background is in range · move the scanner nearer or farther".to_string(),
+            };
+            Some(Notice::Alert(AlertLevel::Warning, text))
+        }
         (None, Capture::Running) if app.no_depth() => Some(Notice::Alert(AlertLevel::Warning, "No depth · Bring the object into range".into())),
         // The turntable's axis and the part's reach say part of the object is out of the depth
         // window (open-issues 4.29): while tracking holds this is the one thing to say early, and
@@ -2580,6 +2592,7 @@ mod tests {
             only_flat: false,
             locating: false,
             sides_alike: false,
+            out_of_range: None,
         };
         let overlay = |sets: Option<MarkerSets>, two_groups| ImageOverlay { width: 640, height: 512, points: Vec::new(), map: Vec::new(), stale: false, sets, two_groups };
         let turntable = ScanConfig { tracking: TrackingMode::Marker, turntable_mode: TurntableMode::TurntableContinuous, ..ScanConfig::default() };
@@ -2630,6 +2643,7 @@ mod tests {
             only_flat: false,
             locating: true,
             sides_alike: false,
+            out_of_range: None,
         };
         let cross_marker = ScanConfig { light: LightSource::CrossLines, tracking: TrackingMode::Marker, ..ScanConfig::default() };
         let full = ScanConfig::default();
@@ -2669,6 +2683,7 @@ mod tests {
             only_flat: false,
             locating: false,
             sides_alike: false,
+            out_of_range: None,
         };
         let pill = |state, config: &ScanConfig| tracking_pill(Some(&st(state)), config);
         let cross_marker = mode(LightSource::CrossLines, TrackingMode::Marker);
@@ -2717,6 +2732,7 @@ mod tests {
             only_flat: false,
             locating: false,
             sides_alike: false,
+            out_of_range: None,
         };
         for tracking in [TrackingMode::Marker, TrackingMode::GlobalMarker, TrackingMode::Color, TrackingMode::Feature] {
             let config = ScanConfig { light: LightSource::CrossLines, tracking, ..ScanConfig::default() };
@@ -2749,6 +2765,7 @@ mod tests {
             only_flat: false,
             locating: false,
             sides_alike: false,
+            out_of_range: None,
         };
         let marker = ScanConfig { light: LightSource::CrossLines, tracking: TrackingMode::Marker, ..ScanConfig::default() };
         let color = ScanConfig { light: LightSource::CrossLines, tracking: TrackingMode::Color, ..ScanConfig::default() };
@@ -2810,6 +2827,7 @@ mod tests {
             only_flat: false,
             locating: false,
             sides_alike: false,
+            out_of_range: None,
         };
         for tracking in [TrackingMode::Marker, TrackingMode::Feature] {
             // The General preset's camera, where the room-light test was measured.

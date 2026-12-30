@@ -923,6 +923,11 @@ pub struct TrackResult {
     /// The new run's own log, in its own frame: which stored frame each of its rows became
     /// (kept with the pass as [`TrackedAgain::row_frames`], to translate the live log it keeps).
     pub rows: Vec<TrackRow>,
+    /// The still-background notice in the new run: frames held as out of range, the keyframes it
+    /// took out of the result, and the distance the last held frame named. Zero without the notice.
+    pub still_background_frames: usize,
+    pub still_background_discarded: usize,
+    pub still_background_distance_mm: Option<f32>,
     /// The run's points before they were moved by the link.
     #[cfg(test)]
     pub own_points: Vec<scancraft_core::Point3D>,
@@ -1049,6 +1054,9 @@ pub fn run(input: RunInput, progress: &Progress) -> Result<TrackResult, String> 
         o.wide_dots = scancraft_pipeline::wide_dots_default(&options.config(&meta.scan_config));
         o.dot_place = scancraft_pipeline::dot_place_default(&options.config(&meta.scan_config));
         o.leave_out_still = options.leave_out_still && scancraft_pipeline::leave_out_still_default(&options.config(&meta.scan_config));
+        // (Who asks for the shape alone does not want the pictures to judge it.)
+        let by_shape = options.shape_alone && options.tracking == TrackingMode::Feature && scancraft_pipeline::feature_with_pictures(&options.config(&meta.scan_config));
+        o.still_background = !by_shape && scancraft_pipeline::still_background_default(&options.config(&meta.scan_config));
     };
     let shape_alone = options.shape_alone && options.tracking == TrackingMode::Feature;
     let colour_geometry = scancraft_pipeline::ColourGeometryOptions::for_capture_version(if shape_alone {
@@ -1261,6 +1269,9 @@ pub fn run(input: RunInput, progress: &Progress) -> Result<TrackResult, String> 
         turntable_region,
         keep_only,
         rows: r.rows,
+        still_background_frames: r.still_background_frames,
+        still_background_discarded: r.still_background_discarded,
+        still_background_distance_mm: r.still_background_distance_mm,
         #[cfg(test)]
         own_points,
         #[cfg(test)]
@@ -1354,6 +1365,12 @@ pub struct TrackedAgain {
     /// The latest device time the run's rows cover. Kept for older readers; which rows were
     /// continued live is decided by the session, not by this time ([`TrackedAgain::row_keyframe`]).
     pub covered_until_ms: u64,
+    /// The still-background notice in this run: frames held as out of range, the keyframes it
+    /// took out of the result, and the distance the last held frame named. Zero in a run without
+    /// the notice (and in projects saved before this was kept).
+    pub still_background_frames: u64,
+    pub still_background_discarded: u64,
+    pub still_background_distance_mm: Option<f32>,
 }
 
 /// The part of an alignment's quality that tells whether it is still the one measured before (an RMS
@@ -1423,6 +1440,13 @@ impl TrackedAgain {
         }
         if self.object.is_some() {
             lines.push(format!("Only the object was tracked: the AI found it in {} of {} pictures", self.found, self.pictures));
+        }
+        if self.still_background_frames > 0 {
+            let distance = self.still_background_distance_mm.map_or(String::new(), |d| format!(", the last at {d:.0} mm"));
+            lines.push(format!(
+                "The still-background notice held {} frames, out of range or not turning with the part{}, and took {} keyframes out of the result (restorable in the Browser)",
+                self.still_background_frames, distance, self.still_background_discarded
+            ));
         }
         lines.join("\n")
     }

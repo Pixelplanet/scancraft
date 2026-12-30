@@ -1,0 +1,243 @@
+//! Open-issues 4.29 in Hybrid HD: the part on the turntable is (mostly) in range, but the pass follows
+//! something that stands still beside or behind it: its poses stand, or turn too slowly.
+//! `docs/reports/2026-12-31-background-notice-hybrid.md`.
+//!
+//! `cargo test --release -p scancraft-pipeline --test still_hybrid -- --nocapture`
+
+use rayon::prelude::*;
+use scancraft_core::{SensorFrame, Transform};
+use scancraft_driver::mock::{MockDevice, MockMotion, MockPart, MockShape, TurnProfile, MOCK_STILL_THINGS};
+use scancraft_driver::{LightSource, ScanConfig, TrackingMode, TurntableMode};
+use scancraft_pipeline::{ColourGeometryOptions, FrameGeometry, PassPipeline, PipelineOptions, PoseEstimator};
+use scancraft_slam::{HintKind, PoseHint, Tracker, TrackerConfig, TrackingState};
+
+fn compose(a: &Transform, b: &Transform) -> Transform {
+    Transform::from_rotation_translation((a.rotation * b.rotation).normalize(), a.rotation * b.translation + a.translation)
+}
+
+fn config(tracking: TrackingMode) -> ScanConfig {
+    ScanConfig { light: LightSource::HybridHd, tracking, turntable_mode: TurntableMode::TurntableContinuous, color_texture: true, ..Default::default() }
+}
+
+/// A printed box on a dark platter, 1 degree a frame.
+fn printed_box() -> MockMotion {
+    MockMotion {
+        turntable_step_rad: 1f32.to_radians(),
+        period_ms: 95,
+        dark_platter: true,
+        smooth_textured_vase: true,
+        camera_distance_mm: Some(320.0),
+        depth_noise_mm: 0.15,
+        vase_offset_mm: [15.0, 0.0],
+        texture_cell_mm: 6.0,
+        texture_contrast: 0.6,
+        part: MockPart { shape: MockShape::Box, scale: 1.7, ..Default::default() },
+        ..Default::default()
+    }
+}
+
+/// A small round part whose faint print hardly shows its turn.
+fn faint_vase() -> MockMotion {
+    MockMotion {
+        turntable_step_rad: 0.4f32.to_radians(),
+        camera_distance_mm: Some(300.0),
+        vase_offset_mm: [0.0, 0.0],
+        texture_contrast: 0.4,
+        part: MockPart { shape: MockShape::Vase, scale: 0.7, ..Default::default() },
+        ..printed_box()
+    }
+}
+
+fn render(m: &MockMotion, frames: std::ops::RangeInclusive<u64>) -> Vec<SensorFrame> {
+    frames.into_par_iter().map(|i| MockDevice::scan_frame(&config(TrackingMode::Color), m, i)).collect()
+}
+
+fn truth(m: &MockMotion, i: u64) -> Transform {
+    MockDevice::scan_truth(&config(TrackingMode::Color), m, i)
+}
+
+/// Places the frames exactly, but in `lies` the part turns at `speed` of its turn only.
+struct Lying {
+    motion: MockMotion,
+    lies: std::ops::Range<u64>,
+    speed: f32,
+}
+
+impl PoseEstimator for Lying {
+    fn name(&self) -> &'static str {
+        "lying"
+    }
+    fn estimate(&mut self, frame: &SensorFrame, _: &FrameGeometry, _: &Transform) -> Option<PoseHint> {
+        let i = frame.frame_index;
+        let mut pose = truth(&self.motion, i);
+        if self.lies.contains(&i) {
+            let since = pose.rotation * truth(&self.motion, self.lies.start).rotation.inverse();
+            let back = glam::Quat::IDENTITY.slerp(since.inverse(), 1.0 - self.speed);
+            pose = compose(&Transform::from_rotation_translation(back, glam::Vec3::ZERO), &pose);
+        }
+        Some(PoseHint { pose, kind: HintKind::Fixed })
+    }
+}
+
+fn pipeline(tracking: TrackingMode, notice: bool) -> PassPipeline {
+    let options = PipelineOptions {
+        colour_geometry: ColourGeometryOptions::for_capture_version(4).unwrap(),
+        hybrid_dots: scancraft_pipeline::hybrid_dots_default(true),
+        hybrid_movement: true,
+        leave_out_still: true,
+        still_background: notice,
+        ..Default::default()
+    };
+    scancraft_pipeline::pipeline_with(&config(tracking), 200.0, 600.0, &options).unwrap()
+}
+
+#[derive(Debug, Default, PartialEq)]
+struct Pass {
+    /// First frame the notice spoke up on, and how many carry it.
+    noticed: Option<u64>,
+    told: usize,
+    /// First frame after the last that carries it.
+    again: Option<u64>,
+    poses: Vec<Transform>,
+    /// Frame and pose of every stored frame that is left at the end, ...
+    kept: Vec<(u64, Transform)>,
+    /// ... of the pictures the worker has at the end, ...
+    pictures: Vec<u64>,
+    /// ... and how many stored frames were taken out for the user to restore.
+    taken_out: usize,
+    voided: usize,
+}
+
+/// Runs the frames as the live worker does.
+fn run(mut p: PassPipeline, frames: &[SensorFrame]) -> Pass {
+    let mut t = Tracker::with_config(TrackerConfig { fusion_voxel_mm: 0.8, imu_to_sensor: None, ..Default::default() });
+    let mut pass = Pass::default();
+    let mut stored = std::collections::HashMap::new();
+    for f in frames {
+        let Some(status) = p.process(f, &mut t) else { continue };
+        pass.poses.push(status.current_pose);
+        if let Some(out) = status.out_of_range {
+            assert!(out.follows_still && status.state == TrackingState::Lost && status.keyframe.is_none(), "{status:?}");
+            pass.noticed.get_or_insert(f.frame_index);
+            pass.told += 1;
+            pass.again = None;
+        } else {
+            pass.again.get_or_insert(f.frame_index);
+        }
+        stored.extend(status.keyframe.map(|id| (id, f.frame_index)));
+        stored.extend(p.take_deferred_keyframes().into_iter().map(|(frame, id)| (id, frame)));
+        pass.taken_out += p.take_still_background_discarded().len();
+        if p.take_still_background_rgb_voided() {
+            pass.voided += 1;
+            pass.pictures.clear();
+        }
+        let dropped = p.take_still_background_pictures();
+        pass.pictures.retain(|i| !dropped.iter().any(|d| d.1 == *i));
+        pass.pictures.extend(p.take_new_rgb_keyframes().iter().map(|k| k.depth_frame_index));
+    }
+    p.flush_deferred(&mut t);
+    pass.kept = t.keyframes().iter().filter(|k| !k.discarded).map(|k| (stored[&k.id], k.pose)).collect();
+    pass
+}
+
+/// The largest turn between the kept frames' poses and the truth, degrees: they share one start.
+fn worst(pass: &Pass, m: &MockMotion) -> f32 {
+    let Some(&(first, pose)) = pass.kept.last() else { return 0.0 };
+    let to = compose(&truth(m, first), &pose.inverse());
+    pass.kept.iter().map(|(i, pose)| compose(&to, pose).rotation.angle_between(truth(m, *i).rotation).to_degrees()).fold(0.0, f32::max)
+}
+
+/// Without and with the notice, side by side.
+fn both(pass: impl Fn(bool) -> Pass + Sync) -> [Pass; 2] {
+    std::thread::scope(|s| [false, true].map(|notice| s.spawn({ let pass = &pass; move || pass(notice) })).map(|t| t.join().unwrap()))
+}
+
+fn lying(m: &MockMotion, lies: std::ops::Range<u64>, speed: f32, notice: bool) -> PassPipeline {
+    let mut p = pipeline(TrackingMode::Color, notice);
+    p.pose = Some(Box::new(Lying { motion: *m, lies, speed }));
+    p
+}
+
+/// The pass goes right for 50 degrees, then its poses turn at 45 % (the second real scan) or stand still
+/// (the first), then go right again: the wrong frames go with their pictures, the right ones stay, and
+/// the pass goes on once the poses are proven.
+#[test]
+fn poses_that_fall_behind_the_print_are_noticed_and_taken_back() {
+    let m = printed_box();
+    let frames = render(&m, 1..=110);
+    for speed in [0.45, 0.0] {
+        let [today, pass] = both(|notice| run(lying(&m, 50..80, speed, notice), &frames));
+        // (Poses that stand still store nothing new.)
+        assert!(today.noticed.is_none() && (speed == 0.0 || worst(&today, &m) > 10.0), "the case: wrong frames stay in the pass");
+        eprintln!("speed {speed}: noticed {:?} told {} again {:?} taken out {} kept {:?} worst {:.1} pictures {:?}", pass.noticed, pass.told, pass.again, pass.taken_out, pass.kept.iter().map(|k| k.0).collect::<Vec<_>>(), worst(&pass, &m), pass.pictures);
+        assert!(pass.noticed.is_some_and(|i| (54..=68).contains(&i)), "noticed at {:?}", pass.noticed);
+        assert!(pass.again.is_some_and(|i| (81..=100).contains(&i)), "in step again at {:?}", pass.again);
+        assert!((speed == 0.0 || pass.taken_out > 0) && pass.voided == 0);
+        assert!(worst(&pass, &m) < 1.0, "a frame at a wrong pose stayed: {:.1} degrees", worst(&pass, &m));
+        assert!(pass.kept.iter().any(|k| k.0 < 40) && pass.kept.iter().any(|k| k.0 > 90), "what was right stays, and the pass goes on");
+        assert!(pass.kept.iter().chain(&[]).all(|k| !(50..80).contains(&k.0) || k.0 == 50));
+        assert!(!pass.pictures.is_empty() && pass.pictures.iter().all(|i| !(51..80).contains(i)), "{:?}", pass.pictures);
+    }
+}
+
+/// Wrong from the first frame: nothing of it stays, the pass starts over on its own and keeps what came
+/// once the poses were right, with no toast for frames it only tried.
+#[test]
+fn a_pass_that_starts_wrong_starts_over_until_its_poses_follow_the_part() {
+    let m = printed_box();
+    let frames = render(&m, 1..=90);
+    let pass = run(lying(&m, 0..50, 0.45, true), &frames);
+    eprintln!("noticed {:?} told {} again {:?} taken out {} kept {:?} worst {:.1} voided {} pictures {:?}", pass.noticed, pass.told, pass.again, pass.taken_out, pass.kept.iter().map(|k| k.0).collect::<Vec<_>>(), worst(&pass, &m), pass.voided, pass.pictures);
+    assert!(pass.noticed.is_some_and(|i| i <= 20), "noticed at {:?}", pass.noticed);
+    assert!(pass.again.is_some_and(|i| (51..=75).contains(&i)), "in step at {:?}", pass.again);
+    assert!(worst(&pass, &m) < 1.0 && pass.kept.iter().all(|k| k.0 >= 50) && pass.kept.iter().any(|k| k.0 > 80), "{:?}", pass.kept);
+    assert!(pass.voided > 0 && !pass.pictures.is_empty() && pass.pictures.iter().all(|&i| i >= 50));
+    // Stopped before anything was proven: nothing stays.
+    let stopped = run(lying(&m, 0..200, 0.45, true), &frames[..40]);
+    assert!(stopped.noticed.is_some() && stopped.kept.is_empty(), "{:?}", stopped.kept);
+    assert!(stopped.pictures.is_empty());
+}
+
+/// Without a lying estimator: the pass's own joint fit stays with what stands still around a part whose print
+/// is too faint for it. The poses stand while marks on the platter go round. Once the things are taken
+/// away the pass goes on by itself.
+#[test]
+fn a_faint_part_among_still_things_is_noticed_and_scanned_once_they_are_gone() {
+    let alone = faint_vase();
+    let among = MockMotion { still_things: MOCK_STILL_THINGS, ..alone };
+    let mut frames = render(&among, 1..=50);
+    frames.extend(render(&alone, 51..=150));
+    for tracking in [TrackingMode::Color, TrackingMode::Feature] {
+        let today = run(pipeline(tracking, false), &frames[..50]);
+        let turned = today.poses[0].rotation.angle_between(today.poses[49].rotation).to_degrees();
+        assert!(turned < 2.0 && !today.kept.is_empty(), "{tracking:?}: the case, the poses stand still ({turned:.1} degrees)");
+        let pass = run(pipeline(tracking, true), &frames);
+        eprintln!("{tracking:?}: noticed {:?} told {} again {:?} taken out {} kept {} worst {:.1}", pass.noticed, pass.told, pass.again, pass.taken_out, pass.kept.len(), worst(&pass, &alone));
+        assert!(pass.noticed.is_some_and(|i| i <= 40), "{tracking:?}: noticed at {:?}", pass.noticed);
+        assert!(pass.again.is_some() && !pass.kept.is_empty(), "{tracking:?}: the pass goes on");
+        assert!(pass.kept.iter().all(|k| k.0 > 50) && worst(&pass, &alone) < 3.0, "{tracking:?}: worst {:.1}", worst(&pass, &alone));
+    }
+}
+
+/// Good passes: not a word, and every pose, stored frame and picture as without the notice.
+#[test]
+fn a_good_pass_is_the_same_with_and_without_the_notice() {
+    static STILL: TurnProfile = TurnProfile::StopGo { run: 0, stop: 1 };
+    static TURN: TurnProfile = TurnProfile::Constant;
+    let m = printed_box();
+    for (name, m, n) in [
+        ("box", m, 60),
+        ("stops and goes", MockMotion { turn_profile: TurnProfile::StopGo { run: 12, stop: 12 }, ..m }, 60),
+        ("starts late", MockMotion { turn_profile: TurnProfile::Switch { at: 20, before: &STILL, after: &TURN }, ..m }, 50),
+        ("still things", MockMotion { still_things: MOCK_STILL_THINGS, ..m }, 50),
+        ("faint print", faint_vase(), 70),
+    ] {
+        let frames = render(&m, 1..=n);
+        for tracking in [TrackingMode::Color, TrackingMode::Feature] {
+            let [off, on] = both(|notice| run(pipeline(tracking, notice), &frames));
+            assert_eq!(on.noticed, None, "{name} {tracking:?}: a false alarm");
+            assert!(on == off, "{name} {tracking:?}: the notice changed a good pass");
+            assert!(!on.kept.is_empty() && worst(&on, &m) < 3.0, "{name} {tracking:?}: not a good pass, {:.1}", worst(&on, &m));
+        }
+    }
+}

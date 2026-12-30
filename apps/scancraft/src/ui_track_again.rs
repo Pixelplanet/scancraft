@@ -378,6 +378,19 @@ fn comparison(app: &mut ScanCraftApp, ui: &mut egui::Ui) -> Option<Press> {
         r.new.used < r.old.used && object.is_none(),
     );
     pair(ui, "Lost", r.old.lost, r.new.lost, false);
+    if r.still_background_frames > 0 {
+        let distance = r.still_background_distance_mm.map_or(String::new(), |d| format!(" The last held frame stood {d:.0} mm away."));
+        kit::status_row(
+            ui,
+            "Only background",
+            &format!("{} frames", thousands(r.still_background_frames)),
+            t.warning,
+        )
+        .on_hover_text(format!(
+            "The still-background notice held these frames in the new run: the pictures changed steadily while the moving surface had no depth in the scan's range, or the poses did not turn with the part, so the pass followed the still background.{distance} {} keyframes were taken out of the new result (restorable in the Browser).",
+            thousands(r.still_background_discarded)
+        ));
+    }
     if r.old.waited + r.new.waited > 0 {
         let text = format!("{} → {}", thousands(r.old.waited), thousands(r.new.waited));
         kit::row(ui, "Before start", |ui| kit::value_text(ui, &text, false)).on_hover_text(

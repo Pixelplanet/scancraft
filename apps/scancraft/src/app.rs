@@ -3242,6 +3242,7 @@ impl ScanCraftApp {
             wide_dots: false,
             dot_place: false,
             leave_out_still: false,
+            still_background: false,
             colour_ahead: None,
         }
     }
@@ -3532,6 +3533,7 @@ impl ScanCraftApp {
                     config.leave_out_still = self.settings.leave_out_still && scancraft_pipeline::leave_out_still_default(&scan_config);
                     // (A pass that is continued may know its limit already, and only a new one is reported.)
                     self.still_left_out = config.leave_out_still && tracker.lock().is_ok_and(|t| t.still_points_left_out() > 0);
+                    config.still_background = scancraft_pipeline::still_background_default(&scan_config);
                     let session = if self.marker_maps.capturing() { None } else { self.begin_capture_record(id, &scan_config, &config, &start, verb == "Continuing") };
                     self.active_segment = session.as_ref().map(|(_, seg)| *seg);
                     // The recording describes itself from the start (calibration, stream layout,
@@ -3964,8 +3966,22 @@ impl ScanCraftApp {
                     self.accept_auto_turntable(id);
                 }
             }
-            if !u.rgb_keyframes.is_empty() {
+            if u.rgb_keyframes_voided || !u.rgb_keyframes_dropped.is_empty() || !u.rgb_keyframes.is_empty() {
                 if let Some(pass) = self.active_pass.and_then(|id| self.passes.iter_mut().find(|p| p.id == id)) {
+                    if u.rgb_keyframes_voided {
+                        // The still-background hold released with nothing kept: the world frame
+                        // started over, and every colour keyframe taken so far belongs to the
+                        // ended frame (at its old pose it would be projected onto the new model).
+                        pass.rgb_keyframes.clear();
+                        // Nothing of the pass is left, so nothing of it is shown.
+                        pass.layer.retain(|_| false);
+                    }
+                    if !u.rgb_keyframes_dropped.is_empty() {
+                        pass.rgb_keyframes.retain(|k| !u.rgb_keyframes_dropped.contains(&(k.timestamp_ms, k.depth_frame_index)));
+                        for (i, k) in pass.rgb_keyframes.iter_mut().enumerate() {
+                            k.id = i as _;
+                        }
+                    }
                     for mut view in u.rgb_keyframes {
                         view.id = pass.rgb_keyframes.len() as _;
                         pass.rgb_keyframes.push(view);
@@ -4035,6 +4051,23 @@ impl ScanCraftApp {
                     pass.layer.generation = self.next_generation;
                 }
                 self.still_left_out = true;
+            }
+            if !u.still_background_discarded.is_empty() {
+                // The still-background notice took keyframes out of the pass (restorable in the
+                // Browser, a frame's right-click menu): say so in one toast, and mark them
+                // discarded in the pass's list.
+                let n = u.still_background_discarded.len();
+                if let Some(id) = self.active_pass {
+                    if let Some(pass) = self.passes.iter_mut().find(|p| p.id == id) {
+                        for k in pass.keyframes.iter_mut() {
+                            if u.still_background_discarded.contains(&k.id) {
+                                k.discarded = true;
+                            }
+                        }
+                    }
+                }
+                let why = if self.still_background_hold().is_some_and(|o| o.follows_still) { "did not turn with the part" } else { "showed only the background" };
+                self.show_toast(format!("{n} frames {why} and were taken out of the pass. Restore them in the Browser (right-click a frame)."));
             }
             // Whatever the tracker fused belongs in the pass, even if it arrives just after a
             // pause; the worker stops registering while paused.
@@ -6678,6 +6711,16 @@ impl ScanCraftApp {
             && self.near_hold
     }
 
+    /// The still-background notice holds the pass: the part stands outside the depth range and
+    /// the pass followed the still background (with the measured distance of the moving surface, when
+    /// the depth image still reaches it), or the part is in range and the poses followed something else.
+    pub(crate) fn still_background_hold(&self) -> Option<scancraft_slam::OutOfRange> {
+        if self.capture != Capture::Running && self.capture != Capture::Paused {
+            return None;
+        }
+        self.tracking.as_ref().and_then(|t| t.out_of_range)
+    }
+
     /// A frame of the capture arrived, `usable` or without anything to place it by. (One that waits
     /// for the object mask is usable: the mask's own words say what is missing.)
     fn note_depth(&mut self, usable: bool, now: Instant) {
@@ -6748,6 +6791,10 @@ impl ScanCraftApp {
         // Turntable: whether what stands still around the part is left out.
         if scancraft_pipeline::leave_out_still_default(scan_config) {
             settings["leave_out_still"] = worker.leave_out_still.into();
+        }
+        // Turntable Color / Feature: the still-background notice.
+        if scancraft_pipeline::still_background_default(scan_config) {
+            settings["still_background"] = worker.still_background.into();
         }
         let tracker = format!("{:?}", project::tracker_config(scan_config, pass.meta.device.as_ref(), pass.meta.dense_marker_fusion, pass.meta.one_layer_fusion));
         let capture = pass.meta.capture.get_or_insert_with(crate::capture::CaptureLog::shared).clone();
@@ -8398,6 +8445,7 @@ pub(crate) mod tests {
             only_flat: false,
             locating: false,
             sides_alike: false,
+            out_of_range: None,
         }
     }
 
@@ -23506,6 +23554,104 @@ pub(crate) mod tests {
         let dir = |c: &Camera| (c.eye - c.target).normalize();
         assert!(dir(&app.camera).dot(dir(&before)) > 0.9999, "the view direction is kept");
         assert!(distance(&app.camera) < distance(&before), "zoomed in on a 80 mm object");
+    }
+
+    #[test]
+    fn the_still_background_notice_marks_its_keyframes_discarded_and_says_so() {
+        let mut app = app();
+        let tx = start_view_capture(&mut app, 1);
+        {
+            let pass = app.passes.iter_mut().find(|p| p.id == 1).unwrap();
+            pass.keyframes = (1..=3u64)
+                .map(|id| KeyframeInfo {
+                    id,
+                    rmse_mm: 0.0,
+                    visibility_conflict: 0.0,
+                    new_points: 0,
+                    points: 0,
+                    discarded: false,
+                    keyframe: true,
+                    view: true,
+                })
+                .collect();
+        }
+        tx.try_send(ScanUpdate { still_background_discarded: vec![1, 2], ..Default::default() }).unwrap();
+        app.poll_updates(&egui::Context::default());
+        let pass = app.passes.iter().find(|p| p.id == 1).unwrap();
+        let discarded: Vec<u64> = pass.keyframes.iter().filter(|k| k.discarded).map(|k| k.id).collect();
+        assert_eq!(discarded, vec![1, 2], "the notice's keyframes are marked discarded, the rest kept");
+        let toast = app.current_toast().unwrap_or("");
+        assert!(
+            toast.contains("2 frames showed only the background") && toast.contains("Restore them in the Browser"),
+            "one toast says what was taken out and where to restore it: {toast:?}"
+        );
+    }
+
+    /// Hybrid HD: poses that did not turn with the part. The words name that case, on screen, in the status
+    /// line and in the message, and the pictures taken at those poses go too.
+    #[test]
+    fn a_pass_that_follows_something_still_says_so_and_loses_the_pictures_of_the_wrong_frames() {
+        let mut app = app();
+        let tx = start_view_capture(&mut app, 1);
+        tx.try_send(ScanUpdate { rgb_keyframes: (1..=4).map(|t| audit::picture(1, t)).collect(), ..Default::default() }).unwrap();
+        app.poll_updates(&egui::Context::default());
+        let (gone, stays) = {
+            let of = |k: &scancraft_color::RgbKeyframe| (k.timestamp_ms, k.depth_frame_index);
+            let k = &app.passes.iter().find(|p| p.id == 1).unwrap().rgb_keyframes;
+            (vec![of(&k[2]), of(&k[3])], vec![of(&k[0]), of(&k[1])])
+        };
+        let mut status = tracking_status(scancraft_slam::TrackingState::Lost);
+        status.out_of_range = Some(scancraft_slam::OutOfRange { distance_mm: None, follows_still: true });
+        tx.try_send(ScanUpdate { tracking: Some(status), still_background_discarded: vec![7, 8], rgb_keyframes_dropped: gone, ..Default::default() }).unwrap();
+        app.poll_updates(&egui::Context::default());
+        let k = &app.passes.iter().find(|p| p.id == 1).unwrap().rgb_keyframes;
+        assert_eq!(k.iter().map(|k| (k.timestamp_ms, k.depth_frame_index)).collect::<Vec<_>>(), stays);
+        assert_eq!(k.iter().map(|k| k.id as usize).collect::<Vec<_>>(), [0, 1]);
+        let toast = app.current_toast().unwrap_or("");
+        assert!(toast.contains("2 frames did not turn with the part") && toast.contains("Restore them in the Browser"), "{toast:?}");
+        let tokens = scancraft_ui::Tokens::get();
+        assert_eq!(crate::ui_shell::tracking_status_line(&app, &tokens).1, "Not turning with the part · Clear the table");
+        let Some(crate::ui_viewport::Notice::Alert(_, notice)) = crate::ui_viewport::viewport_notice(&app, &tokens) else { panic!("no alert") };
+        assert!(notice.contains("does not turn with the part"), "{notice}");
+    }
+
+    /// Nothing of a pass that starts over stays in the view either; the points of the new start do.
+    #[test]
+    fn a_pass_that_starts_over_shows_nothing_of_what_it_dropped() {
+        let mut app = app();
+        let tx = start_view_capture(&mut app, 1);
+        feed(&mut app, &tx, cube_points(1000, Vec3::ZERO, 40.0));
+        assert_eq!(app.passes.iter().find(|p| p.id == 1).unwrap().layer.len(), 1000);
+        tx.try_send(ScanUpdate { rgb_keyframes_voided: true, ..scan_update(cube_points(300, Vec3::ZERO, 40.0)) }).unwrap();
+        app.poll_updates(&egui::Context::default());
+        assert_eq!(app.passes.iter().find(|p| p.id == 1).unwrap().layer.len(), 300);
+    }
+
+    #[test]
+    fn the_still_background_release_clears_the_passs_colour_keyframes_before_the_new_ones() {
+        let mut app = app();
+        let tx = start_view_capture(&mut app, 1);
+        // Two colour keyframes taken while the part stood out of range (the ended world frame).
+        tx.try_send(ScanUpdate {
+            rgb_keyframes: vec![audit::picture(1, 1), audit::picture(1, 2)],
+            ..Default::default()
+        })
+        .unwrap();
+        app.poll_updates(&egui::Context::default());
+        assert_eq!(app.passes.iter().find(|p| p.id == 1).unwrap().rgb_keyframes.len(), 2);
+        // The hold releases with nothing kept: the world frame started over. The update voids
+        // the old pictures and carries the first one taken in the new frame.
+        tx.try_send(ScanUpdate {
+            rgb_keyframes_voided: true,
+            rgb_keyframes: vec![audit::picture(2, 3)],
+            ..Default::default()
+        })
+        .unwrap();
+        app.poll_updates(&egui::Context::default());
+        let pass = app.passes.iter().find(|p| p.id == 1).unwrap();
+        assert_eq!(pass.rgb_keyframes.len(), 1, "the voided pictures are cleared before the new one is pushed");
+        assert_eq!(pass.rgb_keyframes[0].id, 0, "ids restart with the cleared list");
+        assert_eq!(pass.rgb_keyframes[0].timestamp_ms, 3, "the new picture is the one the update carried");
     }
 
     #[test]

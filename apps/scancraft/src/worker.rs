@@ -208,6 +208,8 @@ pub struct WorkerConfig {
     pub dot_place: bool,
     /// Turntable: `scancraft_pipeline::PipelineOptions::leave_out_still`.
     pub leave_out_still: bool,
+    /// Turntable Color / Feature: `scancraft_pipeline::PipelineOptions::still_background`.
+    pub still_background: bool,
     /// Tests: override whether the colour feature search runs ahead on the frame pool in a pass
     /// whose frames wait for the live AI mask (`None`: on, as the live app runs it; `Some(false)`
     /// measures every frame in place, to compare both ways).
@@ -752,6 +754,7 @@ pub async fn scan_worker_in(
         wide_dots: config.wide_dots,
         dot_place: config.dot_place,
         leave_out_still: config.leave_out_still,
+        still_background: config.still_background,
         turntable_pass_region: markers.turntable_region,
         // The colour feature search runs ahead on the frame pool while the frames wait for the
         // live AI mask (`mask_wait.rs`); a test can turn it off to compare both ways.
@@ -823,6 +826,12 @@ pub async fn scan_worker_in(
     // Set when the capture record gained its laser planes: the app writes the capture files at
     // once (carried over an update the interface could not take yet, like the fields above).
     let mut carried_capture_dirty = false;
+    // Keyframe ids the still-background notice took out, carried like the fields above.
+    let mut carried_still_background_discarded: Vec<u64> = Vec::new();
+    // The hold released with nothing kept: the pass's colour keyframes are void (the world
+    // frame started over), carried like the fields above.
+    let mut carried_rgb_voided = false;
+    let mut carried_rgb_dropped: Vec<(u64, u64)> = Vec::new();
     let mut last_cut_replaces: Option<bool> = None;
     let mut detector = SceneDetector::new(
         if !scan_config.turntable_mode.is_turntable() { TrackBasis::Scene } else { TrackBasis::Object },
@@ -1250,6 +1259,19 @@ pub async fn scan_worker_in(
                     None => pipeline.process(&frame, &mut tracker),
                 }
             };
+            carried_still_background_discarded.extend(pipeline.take_still_background_discarded());
+            if pipeline.take_still_background_rgb_voided() {
+                // The hold released with nothing kept: the world frame started over, so every
+                // colour keyframe taken so far is void. Drop the carried ones and tell the app
+                // to clear the pass's list before the new ones arrive.
+                carried_rgb_keyframes.clear();
+                carried_rgb_dropped.clear();
+                carried_points.clear();
+                carried_rgb_voided = true;
+            }
+            let dropped = pipeline.take_still_background_pictures();
+            carried_rgb_keyframes.retain(|k| !dropped.contains(&(k.timestamp_ms, k.depth_frame_index)));
+            carried_rgb_dropped.extend(dropped);
             near_hold.0 = too_near && pipeline.turntable_state() == Some(scancraft_pipeline::TurntableState::NoSupport);
             if near_hold.0 && status.is_none() {
                 // No tracking surface even for a pose-only step. Invalidate
@@ -1421,6 +1443,9 @@ pub async fn scan_worker_in(
             track_basis: carried_basis.take(),
             turntable_region: carried_turntable_region.take(),
             capture_files_dirty: std::mem::take(&mut carried_capture_dirty),
+            still_background_discarded: std::mem::take(&mut carried_still_background_discarded),
+            rgb_keyframes_voided: std::mem::take(&mut carried_rgb_voided),
+            rgb_keyframes_dropped: std::mem::take(&mut carried_rgb_dropped),
         };
         match ui.try_send(update) {
             Ok(()) => {
@@ -1442,6 +1467,9 @@ pub async fn scan_worker_in(
                 carried_basis = update.track_basis;
                 carried_turntable_region = update.turntable_region;
                 carried_capture_dirty = carried_capture_dirty || update.capture_files_dirty;
+                carried_still_background_discarded = update.still_background_discarded;
+                carried_rgb_voided = carried_rgb_voided || update.rgb_keyframes_voided;
+                carried_rgb_dropped = update.rgb_keyframes_dropped;
                 carried_points = update.new_points;
                 carried_limit = update.still_limit;
                 carried_keyframes = update.keyframes;
@@ -1855,6 +1883,9 @@ pub async fn preview_worker(mut frames: mpsc::Receiver<PreviewFrame>, ui: mpsc::
             track_basis: None,
             turntable_region: None,
             capture_files_dirty: false,
+            still_background_discarded: Vec::new(),
+            rgb_keyframes_voided: false,
+            rgb_keyframes_dropped: Vec::new(),
         };
         match ui.try_send(update) {
             Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => {}
@@ -2263,6 +2294,7 @@ mod tests {
             only_flat: false,
             locating: false,
             sides_alike: false,
+            out_of_range: None,
         }
     }
 
@@ -2419,7 +2451,7 @@ mod tests {
     }
 
     fn worker_config() -> WorkerConfig {
-        WorkerConfig { min_mm: 150.0, max_mm: 420.0, point_pitch_mm: 1.0, imu_to_sensor: None, laser_metro: None, live_mask_off: None, transport: None, marker_line_pieces: false, colour_geometry_version: None, one_layer: false, hybrid_dots: Default::default(), hybrid_movement: false, wide_dots: false, dot_place: false, leave_out_still: false, colour_ahead: None }
+        WorkerConfig { min_mm: 150.0, max_mm: 420.0, point_pitch_mm: 1.0, imu_to_sensor: None, laser_metro: None, live_mask_off: None, transport: None, marker_line_pieces: false, colour_geometry_version: None, one_layer: false, hybrid_dots: Default::default(), hybrid_movement: false, wide_dots: false, dot_place: false, leave_out_still: false, still_background: false, colour_ahead: None }
     }
 
     #[test]

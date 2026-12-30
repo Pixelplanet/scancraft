@@ -63,6 +63,16 @@ impl ColorRecorder {
         std::mem::take(&mut self.keyframes)
     }
 
+    /// Drops the keyframes of depth frame `first` and later (their poses were wrong), and what was seen since;
+    /// returns them as (picture time, depth frame index).
+    pub fn forget_from(&mut self, first: u64) -> Vec<(u64, u64)> {
+        let (kept, dropped): (Vec<_>, Vec<_>) = std::mem::take(&mut self.keyframes).into_iter().partition(|k| k.depth_frame_index < first);
+        self.keyframes = kept;
+        self.selector.reset();
+        self.last_view = None;
+        dropped.iter().map(|k| (k.timestamp_ms, k.depth_frame_index)).collect()
+    }
+
     /// Fraction of accepted frames that carried a colour frame (pairing health).
     pub fn color_frame_ratio(&self) -> f32 {
         if self.frames_seen == 0 {
@@ -70,5 +80,34 @@ impl ColorRecorder {
         } else {
             self.frames_with_color as f32 / self.frames_seen as f32
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use glam::Vec3;
+    use scancraft_core::RgbImage;
+
+    #[test]
+    fn pictures_at_wrong_poses_are_forgotten_and_the_next_is_taken_at_once() {
+        let camera = crate::keyframe::tests::camera();
+        let mut recorder = ColorRecorder::default();
+        let see = |r: &mut ColorRecorder, i: u64, x: f32| {
+            let image = RgbImage { width: 64, height: 48, channels: 3, data: (0..64 * 48 * 3).map(|k| (k * 37 % 251) as u8).collect() };
+            let color = ColorFrame { image, jpeg: None, timestamp_ms: i * 100, camera: Some(camera.clone()) };
+            r.observe(&SensorFrame { color: Some(color), ..SensorFrame::new(i, i * 100) }, &Transform::from_translation(Vec3::new(x, 0.0, 0.0)));
+        };
+        for i in 0..60 {
+            see(&mut recorder, i, i as f32 * 10.0);
+        }
+        let all: Vec<(u64, u64)> = recorder.keyframes().iter().map(|k| (k.timestamp_ms, k.depth_frame_index)).collect();
+        assert!(all.len() >= 4, "{all:?}");
+        let (kept, wrong) = all.split_at(all.len() / 2);
+        assert_eq!(recorder.forget_from(wrong[0].1), wrong);
+        assert_eq!(recorder.keyframes().iter().map(|k| (k.timestamp_ms, k.depth_frame_index)).collect::<Vec<_>>(), kept);
+        // (Where the last wrong one was: it does not hold back the new one.)
+        see(&mut recorder, 60, 590.0);
+        assert_eq!(recorder.keyframes().last().unwrap().depth_frame_index, 60);
     }
 }

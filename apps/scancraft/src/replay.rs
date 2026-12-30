@@ -214,6 +214,12 @@ pub struct PassReplay {
     pub skipped: std::collections::BTreeMap<&'static str, usize>,
     /// Sessions whose recording could not be read to its end ([`ReplayTuning::keep_readable`]).
     pub damaged: Vec<(usize, String)>,
+    /// The still-background notice in this run: frames held as out of range, the keyframes it
+    /// took out of the pass, and the distance the last held frame named. Zero in a run without
+    /// the notice (Track Again says so; the live pass told the user in a toast).
+    pub still_background_frames: usize,
+    pub still_background_discarded: usize,
+    pub still_background_distance_mm: Option<f32>,
     /// Sessions with a recorded live mask whose frame numbers cannot be brought together with
     /// the recording (no tracking rows and no mask event): their masks would cut the wrong
     /// frames, so the run offers only Keep Both.
@@ -444,6 +450,31 @@ pub(crate) fn session_wide_dots(segment: Option<&scancraft_io::capture::CaptureS
 /// and did not.
 pub(crate) fn session_leave_out_still(segment: Option<&scancraft_io::capture::CaptureSegment>) -> bool {
     segment.and_then(|s| s.settings.get("leave_out_still")).and_then(serde_json::Value::as_bool).unwrap_or(false)
+}
+
+/// Takes out the pictures whose poses the still-background notice took back: all of them when nothing of
+/// the pass was left and its world frame started over.
+fn drop_pictures(pipeline: &mut scancraft_pipeline::PassPipeline, pictures: &mut Vec<scancraft_color::RgbKeyframe>, sessions: &mut Vec<u32>) {
+    let voided = pipeline.take_still_background_rgb_voided();
+    let dropped = pipeline.take_still_background_pictures();
+    if !voided && dropped.is_empty() {
+        return;
+    }
+    let keep: Vec<bool> = pictures.iter().map(|p| !voided && !dropped.contains(&(p.timestamp_ms, p.depth_frame_index))).collect();
+    let mut kept = keep.iter();
+    pictures.retain(|_| *kept.next().unwrap());
+    let mut kept = keep.iter();
+    sessions.retain(|_| *kept.next().unwrap());
+    for (i, p) in pictures.iter_mut().enumerate() {
+        p.id = i as _;
+    }
+}
+
+/// Whether a session ran the still-background notice
+/// ([`scancraft_pipeline::PipelineOptions::still_background`]); a session from before the rule has
+/// no entry and did not.
+pub(crate) fn session_still_background(segment: Option<&scancraft_io::capture::CaptureSegment>) -> bool {
+    segment.and_then(|s| s.settings.get("still_background")).and_then(serde_json::Value::as_bool).unwrap_or(false)
 }
 
 /// Whether a session kept what its place is found on and, if it continued the pass, found it there
@@ -872,6 +903,8 @@ pub(crate) fn replay_log(
     let mut skipped: std::collections::BTreeMap<&'static str, usize> = std::collections::BTreeMap::new();
     let mut damaged: Vec<(usize, String)> = Vec::new();
     let mut auto_switched: Vec<(u32, u64)> = Vec::new();
+    let (mut still_background_frames, mut still_background_discarded) = (0usize, 0usize);
+    let mut still_background_distance_mm = None;
     let mut motion = None;
     let mut session_decoded = vec![0usize; spans.len()];
     #[cfg(test)]
@@ -1108,6 +1141,7 @@ pub(crate) fn replay_log(
             wide_dots: session_wide_dots(s),
             dot_place: session_dot_place(s),
             leave_out_still: session_leave_out_still(s),
+            still_background: session_still_background(s),
             turntable_pass_region: previous_turntable_region.filter(|_| s.is_some_and(|s| s.continued)),
             ..Default::default()
         };
@@ -1456,6 +1490,14 @@ pub(crate) fn replay_log(
                 *skipped.entry("followed without fusing (object mask)").or_default() += 1;
                 let status = pipeline.track_only(&frame, &mut tracker);
                 observe(&mut history, &mut history_ms, frame.timestamp_ms, status.as_ref());
+                if let Some(o) = status.as_ref().and_then(|s| s.out_of_range.as_ref()) {
+                    still_background_frames += 1;
+                    if o.distance_mm.is_some() {
+                        still_background_distance_mm = o.distance_mm;
+                    }
+                }
+                still_background_discarded += pipeline.take_still_background_discarded().len();
+                drop_pictures(&mut pipeline, &mut pictures, &mut picture_sessions);
                 if tuning.colour_diag.is_some() {
                     let pose = status.as_ref().map_or(tracker.current_pose, |s| s.current_pose);
                     diag_rows.push(colour_diag_row(
@@ -1489,6 +1531,16 @@ pub(crate) fn replay_log(
                 },
             };
             observe(&mut history, &mut history_ms, frame.timestamp_ms, status.as_ref());
+            // The still-background notice: count the frames it held and drain the keyframes it
+            // took out (the live worker drains these into a toast; the replay counts them for
+            // Track Again's answer).
+            if let Some(o) = status.as_ref().and_then(|s| s.out_of_range.as_ref()) {
+                still_background_frames += 1;
+                if o.distance_mm.is_some() {
+                    still_background_distance_mm = o.distance_mm;
+                }
+            }
+            still_background_discarded += pipeline.take_still_background_discarded().len();
             if config.turntable_mode == scancraft_driver::TurntableMode::Auto && !was_volume && pipeline.selects_volume() {
                 eprintln!("Auto selected Turntable at device time {} ms", frame.timestamp_ms);
                 history = crate::worker::PoseHistory::new();
@@ -1505,6 +1557,7 @@ pub(crate) fn replay_log(
                 merged_frames.retain(|&(s, _)| s != seg as u32);
             }
             let _ = tracker.take_new_points();
+            drop_pictures(&mut pipeline, &mut pictures, &mut picture_sessions);
             if tuning.keep_pictures {
                 for mut picture in pipeline.take_new_rgb_keyframes() {
                     picture.id = pictures.len() as _;
@@ -1670,6 +1723,9 @@ pub(crate) fn replay_log(
     Ok(PassReplay {
         rows, tracker, decoded, missing, comparison, ai_masked_sessions, color_logged, color_by_rule, session_frames, markers, pictures, skipped, damaged, auto_switched, motion, turntable_region: previous_turntable_region, session_decoded,
         unmappable_mask_sessions,
+        still_background_frames,
+        still_background_discarded,
+        still_background_distance_mm,
         #[cfg(test)]
         decoded_with,
         #[cfg(test)]
@@ -2403,6 +2459,15 @@ mod tests {
         assert!(!session_dot_place(Some(&session(serde_json::json!({ "wide_dots": true })))));
         assert!(session_leave_out_still(Some(&session(serde_json::json!({ "leave_out_still": true })))));
         assert!(!session_leave_out_still(Some(&session(serde_json::json!({ "min_mm": 200.0 })))));
+    }
+
+    #[test]
+    fn a_session_replays_with_the_still_background_notice_it_ran_with_and_an_old_one_off() {
+        let session = |settings: serde_json::Value| scancraft_io::capture::CaptureSegment { settings, ..Default::default() };
+        assert!(session_still_background(Some(&session(serde_json::json!({ "still_background": true })))));
+        assert!(!session_still_background(Some(&session(serde_json::json!({ "still_background": false })))));
+        assert!(!session_still_background(Some(&session(serde_json::json!({ "min_mm": 200.0 })))), "captured before the rule");
+        assert!(!session_still_background(None), "no session: off");
     }
 
     #[test]

@@ -1826,3 +1826,50 @@ driver 71 + revopoint 213, app 1013 passed, Windows cross-check exit 0. No Windo
   turn, or that is flat, in two separate stretches of 40 degrees). It acts from 240 degrees of tracked turn on. 1,000 random made-up passes
   and the real recordings lose no point of the part; most of the surroundings go in all but the badly tracked ones. The live view gets
   points back when the limit widens; Isolate Object's labels know the switch. No live scan with it yet.
+- 2026-12-30 (agent pool, branch `agent/j-20261229-223954-8b0f`) — **Still-background notice for turntable Color/Feature
+  Full-field HD passes** (open-issues 4.29, `docs/reports/2026-12-29-still-background.md`): pictures that change steadily
+  while the moving matches have no depth in the scan's range and the scanner's pose does not explain them (proven only
+  through matches with measured in-range depth) end as lost, nothing more is fused, the keyframes fused since the last
+  honest interval are discarded (restorable in the Browser), and the user gets one plain sentence with the distance when
+  known. Simulator: far-box tracked-wrong 419 -> 57, near-vase 152 -> 22 (3 seeds); 25 honest rows and all 39
+  tracking-benchmark cases identical with the notice off and on; 0.25-0.98 ms/frame. Hybrid HD deliberately not covered
+  (identical signatures, measured); one near-vase Color seed missed; no live scanner check.
+- 2026-12-30 (agent pool, branch `agent/j-20261229-223954-8b0f`, review fixes) — **Still-background notice: the review's
+  findings fixed** (report "After the review"): the release after a too-near alarm restarts the turntable region search
+  and the pose estimator when nothing was kept, so the pass scans the part that came back into range (was: it idled
+  silently, the region cutting it away); the sampling gap stays short when half or fewer of the reference's features
+  still match, so fast turns and turns after a still start are noticed; Track Again's answer names the frames the notice
+  held and the keyframes it took out, and the card no longer calls them "frames you discarded"; the honest-scene test
+  now runs without the seeded missing frames and checks its baselines track right (25 rows, zero alarms, 8 right
+  baselines, 17 wrong-but-identical). Hybrid HD stays gated off (with the gate lifted, honest Hybrid scenes
+  false-alarmed 16 of 44 rows). Verification: pipeline+slam suites exit 0, app suite 1315 passed / 0 failed, Windows
+  cross-check exit 0, cost 0.27 / 0.89 ms/f, and the tracking benchmark off against on actually run this session
+  (full set, seed 1, 39 cases: identical quality numbers — the earlier session line's claim is now backed by a run).
+  Open: the far vase at 4 deg after a still start on some seeds (walker heuristic misfire), a steadily scrolling
+  background behind a still part alarms (documented limit), no live scanner check.
+- 2026-12-30 (agent pool, branch `agent/j-20261229-223954-8b0f`, second-review fixes) — **Still-background notice:
+  the second review's five findings checked, one fixed, the rest answered with measurements** (report "Second
+  review"). Fixed: the release that restarts the world frame now voids the ended frame's colour keyframes (pipeline
+  resets the recorder, worker/app/replay clear the pass's copies; pipeline + app tests, mutation-proven) — before, a
+  stale keyframe skipped the first in-range colour frames and was projected onto the new model on Stop. Test quality:
+  `honest_scenes_stay_quiet` classifies baselines (6 clean / 1 lagging / 17 broken of 24 Full-field HD rows, zero
+  alarms, zero changed; the gated-off Hybrid row no longer counts) and the fast-turn near-scene bound is per-case
+  (noticed / zero wrong / the pinned near-vase seed-1 miss at 14). Answered with measurements, not changed: the Hybrid
+  HD gate stays — the first review answer's defences were wrong (the 2026-12-15 recordings were Hybrid HD; host stereo
+  sees plain parts, ~81 % valid depth pixels) and are corrected, but with the gate lifted the held path passes no depth
+  image for Hybrid HD (no release possible) and the alarming matches are rim/occlusion-edge pixels; ~40 honest Hybrid
+  rows measured, alarms only on already-broken baselines (this corrects the previous entry's "16 of 44 false-alarmed").
+  The turntable-volume fix for the scrolling-background alarm measured unsafe (region probe) and was not implemented; a
+  descriptor-stability gate for the far-vase walker miss was refuted (22/25 and 31/34 chained descriptors) and reverted.
+  Verification: pipeline+slam exit 0 (531 passed), app suite exit 0 (1316 passed / 0 failed), Windows cross-check exit
+  0. Open: Hybrid HD enablement (needs the held path to get the host-stereo depth image + a neighbourhood-aware blind
+  test), the far-vase still-then-4-deg and near-vase seed-1 misses (two distinct causes), the scrolling-background
+  alarm, no live scanner check.
+- 2026-12-31 (agent pool, branch `agent/l-20261230-203655-22b961fcb305`, simulator only) — **The still-background notice covers Hybrid HD**
+  with Color, and with Feature when colour is recorded (`docs/reports/2026-12-31-background-notice-hybrid.md`, open-issues 4.29). Merges
+  `agent/j-20261229-223954-8b0f`. Two proofs: the print on the part turns about one axis and the poses stay behind
+  (`crates/scancraft-pipeline/src/picture_turn.rs`), or the pictures move where nothing is measured while the poses stand still. The frames since
+  the last proof go out with their pictures (restorable); nothing is fused until the poses are proven again; a pass with nothing left starts over
+  on trial by itself (`Follows` in the pipeline). Learned: Hybrid HD must not be *held* like Full-field HD — with faint print a hold never
+  releases, a trial does; any large disagreement during a trial has to drop it, not only poses that lag. Sessions record the notice,
+  older ones replay without it. Open: the two bad controller scans and the ten good ones have to be replayed with it.
