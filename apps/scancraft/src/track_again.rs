@@ -304,6 +304,8 @@ pub struct Options {
     /// Track only this object, found by the AI in every picture: for one that was turned by hand in
     /// front of the scanner. `None`: whatever is in view.
     pub object: Option<ObjectPick>,
+    /// The user's setting for `scancraft_pipeline::PipelineOptions::leave_out_still`.
+    pub leave_out_still: bool,
 }
 
 impl Options {
@@ -314,6 +316,7 @@ impl Options {
             window_moved: (false, false),
             accuracy: config.accuracy,
             object: None,
+            leave_out_still: true,
         }
     }
 
@@ -1032,6 +1035,7 @@ pub fn run(input: RunInput, progress: &Progress) -> Result<TrackResult, String> 
         o.hybrid_movement = true;
         o.wide_dots = scancraft_pipeline::wide_dots_default(&options.config(&meta.scan_config));
         o.dot_place = scancraft_pipeline::dot_place_default(&options.config(&meta.scan_config));
+        o.leave_out_still = options.leave_out_still && scancraft_pipeline::leave_out_still_default(&options.config(&meta.scan_config));
     };
     let colour_geometry = scancraft_pipeline::ColourGeometryOptions::for_capture_version(
         crate::worker::COLOUR_GEOMETRY_VERSION_FOR_NEW_PASSES,

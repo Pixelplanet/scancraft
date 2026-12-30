@@ -200,6 +200,7 @@ fn stored_keyframes(z: f32) -> Vec<scancraft_slam::KeyframeData> {
             view: None,
             registration: vec![([1.0, 2.0, z], [0, 0, 127])],
             coarse_voxels: Some(8),
+            leave_out_still: false,
         })
         .collect()
 }

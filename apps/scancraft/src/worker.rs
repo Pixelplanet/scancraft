@@ -206,6 +206,8 @@ pub struct WorkerConfig {
     pub wide_dots: bool,
     /// Cross Lines + Color / Feature: `scancraft_pipeline::PipelineOptions::dot_place`.
     pub dot_place: bool,
+    /// Turntable: `scancraft_pipeline::PipelineOptions::leave_out_still`.
+    pub leave_out_still: bool,
     /// Tests: override whether the colour feature search runs ahead on the frame pool in a pass
     /// whose frames wait for the live AI mask (`None`: on, as the live app runs it; `Some(false)`
     /// measures every frame in place, to compare both ways).
@@ -736,6 +738,7 @@ pub async fn scan_worker_in(
         hybrid_movement: config.hybrid_movement,
         wide_dots: config.wide_dots,
         dot_place: config.dot_place,
+        leave_out_still: config.leave_out_still,
         turntable_pass_region: markers.turntable_region,
         // The colour feature search runs ahead on the frame pool while the frames wait for the
         // live AI mask (`mask_wait.rs`); a test can turn it off to compare both ways.
@@ -817,6 +820,8 @@ pub async fn scan_worker_in(
     // Points and keyframes are handed over once; an update the interface could not take yet
     // carries them into the next one.
     let mut carried_points: Vec<scancraft_core::Point3D> = Vec::new();
+    let mut carried_limit: Option<scancraft_slam::StillLimit> = None;
+    let mut still_said = false;
     let mut carried_keyframes: Vec<KeyframeInfo> = Vec::new();
     let mut carried_rgb_keyframes: Vec<scancraft_color::RgbKeyframe> = Vec::new();
     let (mut incoming, mut processed, mut marker) = (RateWindow::default(), RateWindow::default(), RateWindow::default());
@@ -1274,6 +1279,14 @@ pub async fn scan_worker_in(
             if let Some(status) = status {
                 new_points = tracker.take_new_points();
                 pipeline.colorize(&mut new_points);
+                // (After the points: it says about all of them.)
+                carried_limit = tracker.take_still_limit().or(carried_limit);
+                if !still_said && tracker.still_points_left_out() > 0 {
+                    still_said = true;
+                    if let Some(mut log) = capture.as_ref().and_then(|(c, _)| c.lock().ok()) {
+                        log.event(crate::model::TURNTABLE_STILL_LEFT_OUT);
+                    }
+                }
                 keyframe = status.keyframe.and_then(|id| tracker.keyframes().iter().find(|k| k.id == id)).map(KeyframeInfo::of);
                 tracking = Some(status);
             }
@@ -1377,6 +1390,7 @@ pub async fn scan_worker_in(
             turntable_state,
             tracking,
             new_points: std::mem::take(&mut carried_points),
+            still_limit: carried_limit.take(),
             keyframes: std::mem::take(&mut carried_keyframes),
             rgb_keyframes: std::mem::take(&mut carried_rgb_keyframes),
             ai_mask_overlay,
@@ -1396,6 +1410,7 @@ pub async fn scan_worker_in(
                 carried_turntable_region = update.turntable_region;
                 carried_capture_dirty = carried_capture_dirty || update.capture_files_dirty;
                 carried_points = update.new_points;
+                carried_limit = update.still_limit;
                 carried_keyframes = update.keyframes;
                 carried_rgb_keyframes = update.rgb_keyframes;
             }
@@ -1795,6 +1810,7 @@ pub async fn preview_worker(mut frames: mpsc::Receiver<PreviewFrame>, ui: mpsc::
             turntable_state: None,
             tracking: None,
             new_points: Vec::new(),
+            still_limit: None,
             keyframes: Vec::new(),
             rgb_keyframes: Vec::new(),
             ai_mask_overlay,
@@ -2369,7 +2385,7 @@ mod tests {
     }
 
     fn worker_config() -> WorkerConfig {
-        WorkerConfig { min_mm: 150.0, max_mm: 420.0, point_pitch_mm: 1.0, imu_to_sensor: None, laser_metro: None, live_mask_off: None, transport: None, marker_line_pieces: false, colour_geometry_version: None, one_layer: false, hybrid_dots: Default::default(), hybrid_movement: false, wide_dots: false, dot_place: false, colour_ahead: None }
+        WorkerConfig { min_mm: 150.0, max_mm: 420.0, point_pitch_mm: 1.0, imu_to_sensor: None, laser_metro: None, live_mask_off: None, transport: None, marker_line_pieces: false, colour_geometry_version: None, one_layer: false, hybrid_dots: Default::default(), hybrid_movement: false, wide_dots: false, dot_place: false, leave_out_still: false, colour_ahead: None }
     }
 
     #[test]

@@ -105,6 +105,7 @@ fn synthetic_project(passes: u32, keyframes: usize, points: usize) -> project::S
                 view: Some(view()),
                 registration: (0..registration).map(|j| ([j as f32 * 0.1, 0.0, 300.0], [0, 127, 0])).collect(),
                 coarse_voxels: Some(4),
+                leave_out_still: false,
             })
             .collect()
     };

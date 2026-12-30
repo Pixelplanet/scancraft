@@ -873,6 +873,14 @@ fn motion_row(app: &mut ScanCraftApp, ui: &mut egui::Ui, locked: bool, handheld_
             ui.add(egui::Label::new(egui::RichText::new(note).size(t.font_small).color(t.form_dim)).wrap()).on_hover_text(tip);
         }
     });
+    if scancraft_pipeline::leave_out_still_default(&app.scan_config) {
+        ui.add_space(t.space_2);
+        ui.add_enabled_ui(!locked, |ui| {
+            kit::checkbox(ui, "Leave out what stands still", &mut app.settings.leave_out_still).on_hover_text(
+                "For a turntable the scanner cannot see, such as a black one: what stands beside or behind it does not turn with the object and is left out of the scan. The frames keep it: Track Again with this off brings it back.",
+            );
+        });
+    }
     if handheld_untested && app.scan_config.turntable_mode == TurntableMode::HandheldFreeform {
         ui.add_space(t.space_2);
         dim(ui, "Handheld use is not tested with this mode.");

@@ -90,6 +90,7 @@ fn version_project(version: u32, passes: u32, merged: bool) -> project::StoredPr
                 view: Some(view()),
                 registration: (0..registration).map(|j| ([j as f32 * 0.1 + version as f32, 0.0, 300.0], [0, 127, 0])).collect(),
                 coarse_voxels: Some(4),
+                leave_out_still: false,
             })
             .collect()
     };

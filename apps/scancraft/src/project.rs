@@ -937,6 +937,7 @@ fn from_record(r: KeyframeRecord) -> KeyframeData {
         view: None,
         registration: Vec::new(),
         coarse_voxels: None,
+        leave_out_still: false,
     }
 }
 
@@ -1515,6 +1516,7 @@ fn write_project(
                 // record lacks is carried over from the file it replaces (`carry_unknown_fields`).
                 other.insert(DENSE_MARKER_FUSION_FIELD.to_string(), p.meta.dense_marker_fusion.into());
                 other.insert(ONE_LAYER_FUSION_FIELD.to_string(), p.meta.one_layer_fusion.into());
+                other.insert(LEAVE_OUT_STILL_FIELD.to_string(), id_ranges(kfs.iter().filter(|k| k.leave_out_still).map(|k| k.id)).into());
                 other.insert(MARKER_LINE_PIECES_FIELD.to_string(), p.meta.marker_line_pieces.into());
                 other.insert(TRACK_BASIS_FIELD.to_string(), p.meta.track_basis.and_then(track_basis_name).into());
                 other.insert(TURNTABLE_REGION_FIELD.to_string(), turntable_region_value(p.meta.turntable_region));
@@ -1772,6 +1774,10 @@ pub fn load_readable(path: &Path) -> Result<(StoredProject, Unread), String> {
         let keyframes = {
             let mut kf: Vec<KeyframeData> = kfs.into_iter().map(from_record).collect();
             apply_views(&mut kf, views);
+            let without_still: Vec<[u64; 2]> = record.other.get(LEAVE_OUT_STILL_FIELD).and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default();
+            for k in &mut kf {
+                k.leave_out_still = without_still.iter().any(|&[first, last]| (first..=last).contains(&k.id));
+            }
             kf
         };
         let places = read_places(dir, record.id, &keyframes).unwrap_or_else(|e| {
@@ -1926,6 +1932,23 @@ pub const DENSE_MARKER_FUSION_FIELD: &str = "dense_marker_fusion";
 /// The pass field that says the pass's frames are fused into one layer
 /// ([`PassMeta::one_layer_fusion`]): `true`. Optional; passes from before the rule have none.
 pub const ONE_LAYER_FUSION_FIELD: &str = "one_layer_fusion";
+
+/// The pass field that names the frames whose surface goes without what stands still around the part
+/// ([`scancraft_slam::Tracker::set_leave_out_still`]): `[[first id, last id], ...]`. Optional; passes from
+/// before the rule have none and are rebuilt whole.
+pub const LEAVE_OUT_STILL_FIELD: &str = "leave_out_still";
+
+/// Rising numbers as `[first, last]` ranges.
+fn id_ranges(ids: impl Iterator<Item = u64>) -> Vec<Vec<u64>> {
+    let mut ranges: Vec<Vec<u64>> = Vec::new();
+    for id in ids {
+        match ranges.last_mut() {
+            Some(r) if r[1] + 1 == id => r[1] = id,
+            _ => ranges.push(vec![id, id]),
+        }
+    }
+    ranges
+}
 
 /// Project file field of a pass whose marker detector runs the short laser-line-piece rules
 /// ([`PassMeta::marker_line_pieces`]): `true`. Optional; passes from before the rules have none and
@@ -2348,7 +2371,7 @@ mod tests {
                 min_mm: 150.0, max_mm: 450.0, point_pitch_mm: config.accuracy.point_pitch_mm(), imu_to_sensor: None, laser_metro: None,
                 live_mask_off: None, transport: None, marker_line_pieces: false, colour_geometry_version: None, one_layer: true,
                 hybrid_dots: scancraft_pipeline::hybrid_dots_default(true), hybrid_movement: true, wide_dots: scancraft_pipeline::wide_dots_default(&config), dot_place: false,
-                colour_ahead: None,
+                leave_out_still: false, colour_ahead: None,
             };
             let live = crate::worker::new_tracker(&worker);
             assert_eq!(format!("{:?}", live.lock().unwrap().config()), format!("{:?}", tracker_config(&config, None, false, true)));
