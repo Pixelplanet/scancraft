@@ -92,8 +92,34 @@ pub(super) fn rests_on_guess(source: &PassCloud, pose: &Transform, wall: Option<
 pub(super) const ON_GUESS: &str = "it hangs on a pass placed through a wall on weak evidence";
 
 /// A pass as alignment sees it, in its own frame: its object only unless `whole_scene`.
-pub(super) fn pass_input(source: &PassSource, mask: &MaskCache, whole_scene: bool) -> Result<PassCloud, String> {
-    Ok(isolation::pass_input(source.pass_cloud()?, mask, whole_scene))
+/// Filled points (Select Points' Fill Gap, confidence 0.0 on an edited surface) do not count:
+/// the isolation mask is computed on ALL points and applied (its labels index the full cloud),
+/// and the filled ones are dropped after, so the labels never shift.
+pub(crate) fn pass_input(source: &PassSource, mask: &MaskCache, whole_scene: bool) -> Result<PassCloud, String> {
+    let cloud = source.pass_cloud()?;
+    let filled: Option<Vec<bool>> = match source {
+        PassSource::Edited { surface, .. } if surface.points.iter().any(|p| p.confidence == 0.0) => {
+            Some(surface.points.iter().map(|p| p.confidence == 0.0).collect())
+        }
+        _ => None,
+    };
+    let Some(filled) = filled else {
+        return Ok(isolation::pass_input(cloud, mask, whole_scene));
+    };
+    if whole_scene {
+        let points = cloud.points.into_iter().zip(filled).filter(|(_, f)| !*f).map(|(p, _)| p).collect();
+        return Ok(PassCloud { points, views: cloud.views, support: cloud.support });
+    }
+    let m = isolation::mask_for(mask, &cloud.points);
+    let points = cloud
+        .points
+        .into_iter()
+        .zip(filled)
+        .zip(m.object.iter())
+        .filter(|((_, f), o)| !*f && **o)
+        .map(|((p, _), _)| p)
+        .collect();
+    Ok(PassCloud { points, views: cloud.views, support: m.support })
 }
 
 /// The union of passes in the project frame, for aligning against. It keeps a table plane only

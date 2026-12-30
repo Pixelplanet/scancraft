@@ -26,6 +26,15 @@ use crate::isolation::{self, MaskCache};
 use crate::model::{thousands, CleanTarget};
 use crate::project::{self, PassSource};
 
+/// The median of `v` (sorted in place), 0 when empty.
+fn median_of(v: &mut [f32]) -> f32 {
+    if v.is_empty() {
+        return 0.0;
+    }
+    let mid = v.len() / 2;
+    *v.select_nth_unstable_by(mid, f32::total_cmp).1
+}
+
 /// Remove Strays: Make Solid's laser-stray test (`scancraft_mesh::solid::behind_strays`) with
 /// Make Solid's numbers: surface searched within 2 mm across, 0.4-1.6 mm in front.
 pub const STRAY_RADIUS_MM: f32 = 2.0;
@@ -62,6 +71,40 @@ pub enum Goes {
     EverythingElse,
 }
 
+/// What Select Points does with the marks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SelectAction {
+    /// Delete the marked points (or everything else).
+    Delete,
+    /// Move the marked points onto a plane or cylinder fitted to them.
+    Flatten,
+    /// Take the noise out of the marked points along their normals.
+    Smooth,
+    /// Fill the gap inside the marks with new points.
+    Fill,
+}
+
+impl SelectAction {
+    /// The button label.
+    pub fn name(self) -> &'static str {
+        match self {
+            SelectAction::Delete => "Delete",
+            SelectAction::Flatten => "Flatten",
+            SelectAction::Smooth => "Smooth",
+            SelectAction::Fill => "Fill Gap",
+        }
+    }
+
+    /// All four, for the card's row.
+    pub const ALL: [SelectAction; 4] = [SelectAction::Delete, SelectAction::Flatten, SelectAction::Smooth, SelectAction::Fill];
+}
+
+/// The preview colour of a filled point (Select Points' Fill Gap): teal.
+pub const FILLED_COLOUR: [u8; 4] = [64, 224, 208, 255];
+
+/// The preview colour a moved point shades to (orange), by how far it moves.
+pub const MOVED_COLOUR: [u8; 3] = [255, 160, 40];
+
 /// The hand marks a Select Points proposal reads. `version` changes with every stroke; the
 /// proposal's key hashes it (and each target's mark count), never the bits themselves, so the
 /// per-frame key stays cheap however many points are marked.
@@ -69,15 +112,26 @@ pub enum Goes {
 pub struct SelectMarks {
     pub version: u64,
     pub goes: Goes,
+    /// What the tool does with the marks.
+    pub action: SelectAction,
+    /// Flatten: the surface to fit.
+    pub surface: scancraft_align::repair::FlatSurface,
+    /// Smooth: the strength, 1-6.
+    pub strength: u32,
+    /// Fill: the widest gap to fill, mm.
+    pub widest_mm: f32,
     /// One entry per shown target: its marks in the target's own point order.
     pub entries: Vec<(CleanTarget, Arc<Vec<u8>>)>,
 }
 
 impl Spec {
     /// Same kind of decision (settings aside): a stale proposal of the same kind may still be
-    /// shown while the new one is computed.
+    /// shown while the new one is computed. Select Points' actions are different kinds.
     pub fn same_kind(&self, other: &Spec) -> bool {
-        std::mem::discriminant(self) == std::mem::discriminant(other)
+        match (self, other) {
+            (Spec::Select { marks: a }, Spec::Select { marks: b }) => a.action == b.action,
+            _ => std::mem::discriminant(self) == std::mem::discriminant(other),
+        }
     }
 
     /// Works on passes only (the merged model is left as it is).
@@ -86,10 +140,11 @@ impl Spec {
     }
 
     /// Decides what the object is: Apply marks the passes it changed as "object set by you".
+    /// Only Select Points' Delete with Everything else does.
     pub fn decides_object(&self) -> bool {
         match self {
             Spec::Crop { .. } => true,
-            Spec::Select { marks } => marks.goes == Goes::EverythingElse,
+            Spec::Select { marks } => marks.action == SelectAction::Delete && marks.goes == Goes::EverythingElse,
             _ => false,
         }
     }
@@ -103,9 +158,14 @@ impl Spec {
             Spec::Crop { .. } => ("Cropping", "Crop", "cropped"),
             Spec::Downsample { .. } => ("Downsampling", "Downsample", "merged"),
             Spec::AutoIsolation => ("Accepting the object", "Accept Object", "left-out"),
-            Spec::Select { marks } => match marks.goes {
-                Goes::Marked => ("Deleting marked points", "Select Points", "marked"),
-                Goes::EverythingElse => ("Deleting everything else", "Select Points", "unmarked"),
+            Spec::Select { marks } => match marks.action {
+                SelectAction::Delete => match marks.goes {
+                    Goes::Marked => ("Deleting marked points", "Select Points", "marked"),
+                    Goes::EverythingElse => ("Deleting everything else", "Select Points", "unmarked"),
+                },
+                SelectAction::Flatten => ("Flattening marked points", "Flatten Points", "marked"),
+                SelectAction::Smooth => ("Smoothing marked points", "Smooth Points", "marked"),
+                SelectAction::Fill => ("Filling the gap", "Fill Gap", "marked"),
             },
         }
     }
@@ -118,7 +178,7 @@ impl Spec {
             Spec::Crop { min, max } => (min.map(f32::to_bits), max.map(f32::to_bits)).hash(h),
             Spec::Downsample { voxel_mm } => voxel_mm.to_bits().hash(h),
             Spec::Select { marks } => {
-                (marks.version, marks.goes).hash(h);
+                (marks.version, marks.goes, marks.action, marks.surface, marks.strength, marks.widest_mm.to_bits()).hash(h);
                 for (target, bits) in &marks.entries {
                     (target, bits.len()).hash(h);
                 }
@@ -176,6 +236,20 @@ pub enum Outcome {
     Remove(Vec<bool>),
     /// The surface replaced by this one (own frame).
     Replace(PointCloud),
+    /// The surface repaired by hand: the original points in their order (moved ones at their new
+    /// places), then the filled points appended.
+    Repair {
+        /// The repaired surface (own frame).
+        cloud: PointCloud,
+        /// (index, mm moved) of every point that moved, for the preview's colouring.
+        moved: Vec<(u32, f32)>,
+        /// Points added (filled).
+        added: usize,
+        /// Marked points left alone (over the move limit or without enough neighbours).
+        left: usize,
+        /// Largest move, mm.
+        largest_mm: f32,
+    },
 }
 
 /// One target's part of a proposal.
@@ -210,6 +284,7 @@ impl Part {
         match &self.outcome {
             Outcome::Remove(_) => self.own.len() - self.removed,
             Outcome::Replace(c) => c.len(),
+            Outcome::Repair { cloud, .. } => cloud.len(),
         }
     }
 
@@ -218,6 +293,7 @@ impl Part {
         match &self.outcome {
             Outcome::Remove(_) => self.removed > 0,
             Outcome::Replace(c) => c.len() != self.own.len(),
+            Outcome::Repair { moved, added, .. } => !moved.is_empty() || *added > 0,
         }
     }
 
@@ -226,6 +302,7 @@ impl Part {
         match &self.outcome {
             Outcome::Remove(remove) => (self.removed > 0).then(|| PointCloud::from_points(self.own.points.iter().zip(remove).filter(|(_, r)| !**r).map(|(p, _)| *p).collect())),
             Outcome::Replace(c) => (c.len() != self.own.len()).then(|| c.clone()),
+            Outcome::Repair { cloud, .. } => self.changes().then(|| cloud.clone()),
         }
     }
 }
@@ -253,13 +330,41 @@ impl Proposal {
     }
 
     /// "Deletes 12.3 k of 94 k points" (summed over the shown targets; for Downsample "94 k → 21 k
-    /// points").
+    /// points"; for the repair actions what moves or comes).
     pub fn summary(&self) -> String {
-        match self.spec {
+        match &self.spec {
             Spec::Downsample { .. } => format!("{} → {} points", thousands(self.before()), thousands(self.after())),
             Spec::AutoIsolation => format!("Leaves out {} of {} points", thousands(self.removed()), thousands(self.before())),
+            Spec::Select { marks } if marks.action != SelectAction::Delete => {
+                let (moved, added, left, largest, median) = self.repair_totals();
+                match marks.action {
+                    SelectAction::Fill => format!("Fills with {} new points", thousands(added)),
+                    _ => format!(
+                        "Moves {} points, median {median:.2}, largest {largest:.2} mm{}",
+                        thousands(moved),
+                        if left > 0 { format!(" · {left} left") } else { String::new() }
+                    ),
+                }
+            }
             _ => format!("Deletes {} of {} points", thousands(self.removed()), thousands(self.before())),
         }
+    }
+
+    /// The repair actions' totals over the parts: (points moved, points added, points left,
+    /// largest move mm, median move mm).
+    fn repair_totals(&self) -> (usize, usize, usize, f32, f32) {
+        let (mut moved, mut added, mut left, mut largest) = (0usize, 0usize, 0usize, 0.0f32);
+        let mut dists: Vec<f32> = Vec::new();
+        for part in &self.parts {
+            if let Outcome::Repair { moved: m, added: a, left: l, largest_mm, .. } = &part.outcome {
+                moved += m.len();
+                added += a;
+                left += l;
+                largest = largest.max(*largest_mm);
+                dists.extend(m.iter().map(|(_, d)| *d));
+            }
+        }
+        (moved, added, left, largest, median_of(&mut dists))
     }
 
     /// The part for `target`, if the proposal covers it.
@@ -310,13 +415,59 @@ pub fn stray_flags(cloud: &PointCloud) -> Vec<bool> {
     flags
 }
 
+/// The normals a repair reads, and whether the cloud's own are real: the orient tools' test on
+/// the whole cloud (`app_orient::with_real_normals`). When they are placeholders, normals are
+/// estimated near the marks only (the marks' box + 30 mm); the rest keep the `[0, 0, 1]`
+/// placeholder, and filled points store it too, so the helper keeps recognising the cloud.
+fn repair_normals(cloud: &PointCloud, marks: &[u8]) -> (Vec<Vec3>, bool) {
+    let missing = cloud.points.iter().filter(|p| p.normal == [0.0, 0.0, 1.0] || p.normal == [0.0; 3]).count();
+    if cloud.points.is_empty() || missing * 20 <= cloud.points.len() * 19 {
+        return (cloud.points.par_iter().map(|p| Vec3::from(p.normal)).collect(), true);
+    }
+    let (mut lo, mut hi) = (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY));
+    for (i, p) in cloud.points.iter().enumerate() {
+        if marks.get(i).copied().unwrap_or(0) == 0 {
+            continue;
+        }
+        let q = Vec3::from(p.position);
+        lo = lo.min(q);
+        hi = hi.max(q);
+    }
+    let mut normals = vec![Vec3::Z; cloud.points.len()];
+    if !lo.is_finite() {
+        return (normals, false);
+    }
+    lo -= Vec3::splat(30.0);
+    hi += Vec3::splat(30.0);
+    let ids: Vec<usize> = (0..cloud.points.len())
+        .filter(|&i| {
+            let q = Vec3::from(cloud.points[i].position);
+            q.x >= lo.x && q.x <= hi.x && q.y >= lo.y && q.y <= hi.y && q.z >= lo.z && q.z <= hi.z
+        })
+        .collect();
+    let positions: Vec<[f32; 3]> = ids.iter().map(|&i| cloud.points[i].position).collect();
+    let estimated = scancraft_io::normals::estimate_normals(&positions, &scancraft_io::NormalEstimation::default());
+    for (k, &i) in ids.iter().enumerate() {
+        normals[i] = Vec3::from(estimated[k]);
+    }
+    (normals, false)
+}
+
 /// Decides one target: its part, or why the tool leaves it alone.
 fn decide(spec: &Spec, input: &Input) -> Result<Result<Part, &'static str>, String> {
     if let Some(why) = input.skip {
         return Ok(Err(why));
     }
     let (own, transform, mask) = match &input.source {
-        Source::Pass { source, transform, mask } => (Arc::new(source.editable()?), Some(*transform), Some(mask)),
+        Source::Pass { source, transform, mask } => {
+            // An edited pass's surface is shared, not cloned (decide only reads it); the other
+            // sources are read through `editable`, which builds or rewrites what they hold.
+            let own = match source {
+                PassSource::Edited { surface, .. } => Arc::clone(surface),
+                _ => Arc::new(source.editable()?),
+            };
+            (own, Some(*transform), Some(mask))
+        }
         Source::Merged(cloud) => {
             if spec.passes_only() {
                 return Ok(Err("passes only"));
@@ -362,29 +513,92 @@ fn decide(spec: &Spec, input: &Input) -> Result<Result<Part, &'static str>, Stri
             if bits.len() != own.len() {
                 return Ok(Err("the marks belong to an older surface"));
             }
-            match marks.goes {
-                Goes::Marked => Outcome::Remove(bits.iter().map(|b| *b != 0).collect()),
-                Goes::EverythingElse => Outcome::Remove(bits.iter().map(|b| *b == 0).collect()),
+            match marks.action {
+                SelectAction::Delete => match marks.goes {
+                    Goes::Marked => Outcome::Remove(bits.iter().map(|b| *b != 0).collect()),
+                    Goes::EverythingElse => Outcome::Remove(bits.iter().map(|b| *b == 0).collect()),
+                },
+                action => {
+                    // The normals the repair reads: the cloud's own when they are real, else
+                    // estimated near the marks.
+                    let (normals, real_normals) = repair_normals(&own, bits);
+                    let repair_input = scancraft_align::repair::RepairInput { cloud: own.as_ref(), marks: bits.as_slice(), normals: &normals, real_normals };
+                    let repaired = match action {
+                        SelectAction::Flatten => scancraft_align::repair::flatten(&repair_input, marks.surface),
+                        SelectAction::Smooth => scancraft_align::repair::smooth(&repair_input, marks.strength),
+                        SelectAction::Fill => scancraft_align::repair::fill(&repair_input, marks.widest_mm),
+                        SelectAction::Delete => unreachable!(),
+                    };
+                    match repaired {
+                        Ok(r) => Outcome::Repair {
+                            cloud: r.cloud,
+                            moved: r.moved,
+                            added: r.added,
+                            left: r.left,
+                            largest_mm: r.largest_mm,
+                        },
+                        // A repair that does not hold refuses the whole proposal with its sentence.
+                        Err(why) => return Err(why),
+                    }
+                }
             }
         }
     };
     let removed = match &outcome {
         Outcome::Remove(r) => r.iter().filter(|r| **r).count(),
         Outcome::Replace(c) => own.len().saturating_sub(c.len()),
+        Outcome::Repair { .. } => 0,
     };
     let layer = match &outcome {
         Outcome::Remove(remove) => {
             let placed = placed();
-            if unsure {
+            let mut layer: Vec<GpuPoint> = if unsure {
                 placed.points.iter().map(GpuPoint::from_point).collect()
             } else {
                 placed.points.iter().zip(remove).map(|(p, r)| GpuPoint::from_point(p).marked(*r)).collect()
+            };
+            // Select Points shows filled points in their own colour in every preview, Delete
+            // included (a filled point marked for deletion stays red).
+            if matches!(spec, Spec::Select { .. }) {
+                for (p, g) in placed.points.iter().zip(layer.iter_mut()) {
+                    if p.confidence == 0.0 && !g.is_marked() {
+                        g.color = FILLED_COLOUR;
+                    }
+                }
             }
+            layer
         }
         Outcome::Replace(c) => match &transform {
             Some(t) => scancraft_render::gpu_points(&PointCloud::from_points(project::place(c.points.clone(), t))),
             None => scancraft_render::gpu_points(c),
         },
+        Outcome::Repair { cloud, moved, .. } => {
+            // Placed into the project frame; filled points teal, moved points shading to orange
+            // by how far they move, the rest their own colours. Without a placement the repaired
+            // cloud is read as it is (no second copy of a large cloud).
+            let owned;
+            let placed: &PointCloud = match &transform {
+                Some(t) => {
+                    owned = PointCloud::from_points(project::place(cloud.points.clone(), t));
+                    &owned
+                }
+                None => cloud,
+            };
+            let mut layer: Vec<GpuPoint> = placed.points.par_iter().map(GpuPoint::from_point).collect();
+            for (p, g) in placed.points.iter().zip(layer.iter_mut()) {
+                if p.confidence == 0.0 {
+                    g.color = FILLED_COLOUR;
+                }
+            }
+            for &(i, d) in moved {
+                let k = (d / 0.5).min(1.0);
+                let g = &mut layer[i as usize];
+                for c in 0..3 {
+                    g.color[c] = (g.color[c] as f32 + (MOVED_COLOUR[c] as f32 - g.color[c] as f32) * k).round() as u8;
+                }
+            }
+            layer
+        }
     };
     Ok(Ok(Part { target: input.target, name: input.name.clone(), own, outcome, removed, layer: Arc::new(layer), unsure, made_for: input.generation, generation: 0 }))
 }
@@ -410,6 +624,11 @@ pub fn compute(spec: Spec, inputs: Vec<Input>) -> Result<Proposal, String> {
 /// object choice: the others stay as they are); `None` applies every part.
 pub fn apply_result_for(p: &Proposal, only: Option<CleanTarget>) -> Result<(Vec<(u32, PointCloud)>, Option<PointCloud>, String), String> {
     let (_, _, noun) = p.spec.labels();
+    // The repair actions say what moved or came, not what was removed.
+    let repair = match &p.spec {
+        Spec::Select { marks } if marks.action != SelectAction::Delete => Some(marks.action),
+        _ => None,
+    };
     let mut passes = Vec::new();
     let mut merged = None;
     let (mut changed, mut unchanged) = (Vec::new(), Vec::new());
@@ -429,18 +648,39 @@ pub fn apply_result_for(p: &Proposal, only: Option<CleanTarget>) -> Result<(Vec<
         }
     }
     if changed.is_empty() {
-        let mut why = if unchanged.is_empty() { format!("Nothing {noun} to remove") } else { format!("Nothing {noun} in {}", unchanged.join(", ")) };
+        let mut why = match repair {
+            Some(SelectAction::Fill) => "No gap inside the marks to fill".to_string(),
+            Some(_) => "Nothing moves at these settings".to_string(),
+            None => {
+                if unchanged.is_empty() {
+                    format!("Nothing {noun} to remove")
+                } else {
+                    format!("Nothing {noun} in {}", unchanged.join(", "))
+                }
+            }
+        };
         if !p.skipped.is_empty() {
             why.push_str(&format!(" · {} left as it is", p.skipped.join(", ")));
         }
         return Err(why);
     }
-    let mut message = if after_total <= before_total {
+    let mut message = if repair.is_some() {
+        let (moved, added, left, largest, median) = p.repair_totals();
+        match repair {
+            Some(SelectAction::Fill) => format!("{}: filled with {} new points", changed.join(", "), thousands(added)),
+            _ => format!(
+                "{}: moved {} points, median {median:.2}, largest {largest:.2} mm{}",
+                changed.join(", "),
+                thousands(moved),
+                if left > 0 { format!(" · {left} left") } else { String::new() }
+            ),
+        }
+    } else if after_total <= before_total {
         format!("{}: {} {noun} points removed ({} → {})", changed.join(", "), thousands(before_total - after_total), thousands(before_total), thousands(after_total))
     } else {
         format!("{}: {} → {} points", changed.join(", "), thousands(before_total), thousands(after_total))
     };
-    if !unchanged.is_empty() {
+    if !unchanged.is_empty() && repair.is_none() {
         message.push_str(&format!(" · nothing {noun} in {}", unchanged.join(", ")));
     }
     if !p.skipped.is_empty() {

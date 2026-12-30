@@ -1306,3 +1306,333 @@ fn select_front_only_hides_a_steep_sheet_behind_a_plate() {
         );
     }
 }
+
+// ------------------------------------------------- The repair actions (Flatten / Smooth / Fill Gap)
+
+use crate::removal::SelectAction;
+use scancraft_align::repair::FlatSurface;
+
+/// An app whose single pass is exactly `points` (imported, identity placement: pass frame =
+/// project frame), on the Clean stage.
+fn app_with_cloud(name: &str, points: Vec<Point3D>) -> ScanCraftApp {
+    let rt = Arc::new(tokio::runtime::Runtime::new().unwrap());
+    let mut app = ScanCraftApp::new(rt, StartConnection::None, None);
+    let mut meta = PassMeta::imported(format!("{name}.ply"));
+    meta.alignment = AlignState::Reference;
+    let cloud = scancraft_core::PointCloud::from_points(points);
+    app.passes.push(ScanPass {
+        id: 1,
+        name: name.into(),
+        layer: CloudLayer::new(cloud.clone(), 1 << 40),
+        frames: 0,
+        tracker: Arc::new(std::sync::Mutex::new(scancraft_slam::Tracker::new())),
+        keyframes: Vec::new(),
+        meta,
+        tinted: None,
+        mask: isolation::cache_for(None, false),
+        surface: Some(Arc::new(cloud.clone())),
+        edit: Some(Arc::new(cloud)),
+        rgb_keyframes: Vec::new(),
+        markers: Vec::new(),
+    });
+    app.stage = Stage::Clean;
+    app
+}
+
+/// A noisy plane patch z = 0: `half` mm half width on a `pitch` mm grid, normals up.
+fn noisy_plane(half: f32, pitch: f32, noise_amplitude: f32, seed: u32) -> Vec<Point3D> {
+    let mut rnd = noise(seed);
+    let n = (2.0 * half / pitch).floor() as i32;
+    let mut pts = Vec::new();
+    for iy in -n..=n {
+        for ix in -n..=n {
+            let (x, y) = (ix as f32 * pitch, iy as f32 * pitch);
+            pts.push(Point3D::new([x, y, noise_amplitude * rnd()]).with_normal([0.0, 0.0, 1.0]));
+        }
+    }
+    pts
+}
+
+/// Sets the open Select Points tool's marks directly (marking itself is tested elsewhere): one
+/// bit per point of the pass's own surface, in its order.
+fn set_marks(app: &mut ScanCraftApp, f: impl Fn(Vec3) -> bool) {
+    let cloud = app.passes[0].source().editable().expect("the surface");
+    let s = app.select.as_mut().expect("the tool is open");
+    for m in s.marks.iter_mut() {
+        let bits: Vec<u8> = cloud.points.iter().map(|p| if f(Vec3::from(p.position)) { 1 } else { 0 }).collect();
+        m.marks = Arc::new(bits);
+    }
+    s.marks_version += 1;
+}
+
+/// The pass's current surface as the Clean tools read it.
+fn edit_cloud(app: &ScanCraftApp) -> scancraft_core::PointCloud {
+    app.passes[0].source().editable().expect("the surface")
+}
+
+/// The RMS of the z heights of the points inside `|x|, |y| < limit`.
+fn z_rms(c: &scancraft_core::PointCloud, limit: f32) -> f32 {
+    let zs: Vec<f32> = c.points.iter().filter(|p| p.position[0].abs() < limit && p.position[1].abs() < limit).map(|p| p.position[2]).collect();
+    (zs.iter().map(|z| z * z).sum::<f32>() / zs.len().max(1) as f32).sqrt()
+}
+
+#[test]
+fn select_flatten_moves_only_the_marked_and_apply_is_one_undo_step() {
+    let pts = noisy_plane(20.0, 0.5, 0.1, 5);
+    let n = pts.len();
+    let mut app = app_with_cloud("flat", pts);
+    open_select(&mut app, Vec3::new(0.0, 0.0, 120.0), Vec3::Z);
+    {
+        let s = app.select.as_mut().unwrap();
+        s.action = SelectAction::Flatten;
+        s.surface = FlatSurface::Plane;
+    }
+    // Mark the central square; the rim stays unmarked.
+    set_marks(&mut app, |p| p.x.abs() < 10.0 && p.y.abs() < 10.0);
+    assert!(app.wait_for_proposal(Duration::from_secs(60)), "the preview is computed");
+    let summary = app.proposal_summary(Tool::SelectPoints).expect("a summary");
+    assert!(summary.contains("Moves"), "{summary}");
+    let before = edit_cloud(&app);
+    app.apply_select();
+    run_jobs(&mut app);
+    let after = edit_cloud(&app);
+    assert_eq!(after.len(), n, "flatten moves points, it adds none");
+    // Unmarked points are bit for bit the same.
+    for (i, p) in before.points.iter().enumerate() {
+        let q = Vec3::from(p.position);
+        if q.x.abs() >= 10.0 || q.y.abs() >= 10.0 {
+            assert_eq!(p, &after.points[i], "unmarked point {i} changed");
+        }
+    }
+    // The marked points lie on one plane now: their z spread is far smaller.
+    assert!(z_rms(&after, 10.0) < 0.2 * z_rms(&before, 10.0), "spread {} -> {}", z_rms(&before, 10.0), z_rms(&after, 10.0));
+    // The tool stays open with an empty selection.
+    assert_eq!(app.tool, Some(Tool::SelectPoints));
+    assert_eq!(app.select.as_ref().unwrap().marked(), 0);
+    // One undo step takes the whole repair back, bit for bit.
+    app.undo();
+    run_jobs(&mut app);
+    let undone = edit_cloud(&app);
+    for (a, b) in before.points.iter().zip(undone.points.iter()) {
+        assert_eq!(a, b, "undo restores the surface bit for bit");
+    }
+}
+
+#[test]
+fn select_smooth_takes_the_noise_out_and_keeps_the_unmarked() {
+    let pts = noisy_plane(20.0, 0.5, 0.15, 7);
+    let mut app = app_with_cloud("noisy", pts);
+    open_select(&mut app, Vec3::new(0.0, 0.0, 120.0), Vec3::Z);
+    {
+        let s = app.select.as_mut().unwrap();
+        s.action = SelectAction::Smooth;
+        s.strength = 3;
+    }
+    set_marks(&mut app, |p| p.x.abs() < 10.0 && p.y.abs() < 10.0);
+    assert!(app.wait_for_proposal(Duration::from_secs(60)), "the preview is computed");
+    let before = edit_cloud(&app);
+    app.apply_select();
+    run_jobs(&mut app);
+    let after = edit_cloud(&app);
+    for (i, p) in before.points.iter().enumerate() {
+        let q = Vec3::from(p.position);
+        if q.x.abs() >= 10.0 || q.y.abs() >= 10.0 {
+            assert_eq!(p, &after.points[i], "unmarked point {i} changed");
+        }
+    }
+    assert!(z_rms(&after, 8.0) < 0.5 * z_rms(&before, 8.0), "RMS {} -> {}", z_rms(&before, 8.0), z_rms(&after, 8.0));
+}
+
+/// A plane with a 6 mm hole at the centre and the marks ringing it; returns (app, points before).
+fn gap_app(seed: u32) -> (ScanCraftApp, usize) {
+    let mut pts = noisy_plane(20.0, 0.4, 0.03, seed);
+    pts.retain(|p| (p.position[0].powi(2) + p.position[1].powi(2)).sqrt() > 3.0);
+    let n_before = pts.len();
+    let mut app = app_with_cloud("gap", pts);
+    open_select(&mut app, Vec3::new(0.0, 0.0, 120.0), Vec3::Z);
+    {
+        let s = app.select.as_mut().unwrap();
+        s.action = SelectAction::Fill;
+        s.widest_mm = 20.0;
+    }
+    set_marks(&mut app, |p| {
+        let d = (p.x * p.x + p.y * p.y).sqrt();
+        d > 3.0 && d < 7.0
+    });
+    (app, n_before)
+}
+
+#[test]
+fn select_fill_adds_points_inside_the_marks_remembered_as_filled() {
+    let (mut app, n_before) = gap_app(11);
+    assert!(app.wait_for_proposal(Duration::from_secs(60)), "the preview is computed");
+    let summary = app.proposal_summary(Tool::SelectPoints).expect("a summary");
+    assert!(summary.contains("Fills with"), "{summary}");
+    let before = edit_cloud(&app);
+    app.apply_select();
+    run_jobs(&mut app);
+    let after = edit_cloud(&app);
+    assert!(after.len() > n_before, "points were added");
+    // The original points are bit for bit the same, in their order.
+    for (i, p) in before.points.iter().enumerate() {
+        assert_eq!(p, &after.points[i], "original point {i} changed");
+    }
+    // The new points carry the filled flag and sit inside the marks.
+    let filled = &after.points[n_before..];
+    assert!(filled.iter().all(|p| p.confidence == 0.0), "a filled point without the flag");
+    assert!(
+        filled.iter().all(|p| (p.position[0].powi(2) + p.position[1].powi(2)).sqrt() < 7.0),
+        "a filled point outside the marks"
+    );
+    // They do not count for alignment: pass_input drops them (whole scene, no mask).
+    let source = app.passes[0].source();
+    let input = crate::app::project_ops::pass_input(&source, &app.passes[0].mask, true).expect("pass input");
+    assert_eq!(input.points.len(), n_before, "pass_input drops the filled points");
+    // One undo step takes the fill back.
+    app.undo();
+    run_jobs(&mut app);
+    assert_eq!(edit_cloud(&app).len(), n_before, "undo removes the filled points");
+}
+
+#[test]
+fn select_fill_survives_save_and_open() {
+    let (mut app, n_before) = gap_app(13);
+    assert!(app.wait_for_proposal(Duration::from_secs(60)), "the preview is computed");
+    app.apply_select();
+    run_jobs(&mut app);
+    let filled = edit_cloud(&app).len() - n_before;
+    assert!(filled > 0, "points were added");
+    // Save to a project folder and open it in a fresh app: the filled flag survives.
+    let dir = crate::app::tests::temp_dir("select-fill-save");
+    let folder = dir.join("gap_project");
+    app.save_project(folder.clone());
+    run_jobs(&mut app);
+    assert_eq!(app.project.path.as_deref(), Some(folder.as_path()), "{}", app.status);
+    // The first app lets go of the project's lock, so the fresh one can open the folder.
+    crate::app::tests::release(&mut app);
+    let rt = Arc::new(tokio::runtime::Runtime::new().unwrap());
+    let mut reopened = ScanCraftApp::new(rt, StartConnection::None, None);
+    reopened.open_project(folder.clone());
+    run_jobs(&mut reopened);
+    let cloud = reopened.passes[0].source().editable().expect("the surface");
+    assert_eq!(cloud.len(), n_before + filled, "the reopened pass has the filled points");
+    assert_eq!(cloud.points.iter().filter(|p| p.confidence == 0.0).count(), filled, "the filled flag survives save and open");
+    // And they still do not count for alignment.
+    let source = reopened.passes[0].source();
+    let input = crate::app::project_ops::pass_input(&source, &reopened.passes[0].mask, true).expect("pass input");
+    assert_eq!(input.points.len(), n_before, "pass_input drops the filled points after a reopen");
+}
+
+#[test]
+fn select_flatten_refuses_a_bent_patch_with_a_sentence_with_numbers() {
+    // A dome: no plane holds over the whole patch.
+    let mut pts = noisy_plane(20.0, 0.5, 0.03, 17);
+    for p in pts.iter_mut() {
+        let (x, y) = (p.position[0], p.position[1]);
+        p.position[2] += 0.02 * (x * x + y * y);
+    }
+    let mut app = app_with_cloud("dome", pts);
+    open_select(&mut app, Vec3::new(0.0, 0.0, 120.0), Vec3::Z);
+    {
+        let s = app.select.as_mut().unwrap();
+        s.action = SelectAction::Flatten;
+        s.surface = FlatSurface::Plane;
+    }
+    set_marks(&mut app, |_| true);
+    assert!(app.wait_for_proposal(Duration::from_secs(60)), "the preview is computed");
+    // The refusal is the card's message, with numbers in it, and Apply is blocked.
+    let summary = app.proposal_summary(Tool::SelectPoints).expect("a summary");
+    assert!(summary.contains("not flat"), "{summary}");
+    assert!(summary.chars().any(|c| c.is_ascii_digit()), "no numbers in: {summary}");
+    assert!(app.proposal_apply_blocked(Tool::SelectPoints).is_some(), "Apply is blocked");
+    let before = edit_cloud(&app);
+    app.apply_select();
+    run_jobs(&mut app);
+    let after = edit_cloud(&app);
+    assert_eq!(after.len(), before.len(), "nothing applied");
+    for (a, b) in before.points.iter().zip(after.points.iter()) {
+        assert_eq!(a, b, "a refused repair changes nothing");
+    }
+}
+
+/// A noisy plane patch like `noisy_plane`, but with normals that vary a little (a captured
+/// pass has real normals; all-[0,0,1] reads as the placeholder pattern and is estimated).
+fn noisy_plane_real_normals(half: f32, pitch: f32, noise_amplitude: f32, seed: u32, hole_strip: bool) -> Vec<Point3D> {
+    let mut rnd = noise(seed);
+    let n = (2.0 * half / pitch).floor() as i32;
+    let mut pts = Vec::new();
+    for iy in -n..=n {
+        for ix in -n..=n {
+            let (x, y) = (ix as f32 * pitch, iy as f32 * pitch);
+            if hole_strip && x.abs() <= 5.0 * pitch {
+                continue; // a real gap: no points in the strip (Fill needs empty cells)
+            }
+            let (nx, ny) = (0.05 * rnd(), 0.05 * rnd());
+            let ln = (nx * nx + ny * ny + 1.0).sqrt();
+            pts.push(Point3D::new([x, y, noise_amplitude * rnd()]).with_normal([nx / ln, ny / ln, 1.0 / ln]));
+        }
+    }
+    pts
+}
+
+/// The brief's speed check: 200 000 marked points preview in under a second (release), and
+/// 5 million points stay usable. Prints the app preview beside the library maths alone, so an
+/// over-budget number says which side it is on. Run with `--ignored --nocapture`.
+#[test]
+#[ignore]
+fn select_repair_speed() {
+    for (half, label) in [(250.0f32, "1 M points"), (558.0, "5 M points")] {
+        let pts = noisy_plane_real_normals(half, 1.0, 0.05, 3, true);
+        let n = pts.len();
+        let mut app = app_with_cloud("speed", pts);
+        open_select(&mut app, Vec3::new(0.0, 0.0, 4000.0), Vec3::Z);
+        // 200 000 marked: a 455 x 455 mm square at 1 mm pitch round a 10 mm strip hole through
+        // the middle (Fill has a real gap to fill; the others see two rectangles).
+        let mark = |p: Vec3| p.x.abs() < 227.0 && p.y.abs() < 227.0 && p.x.abs() > 5.0;
+        for (action, name) in [
+            (SelectAction::Delete, "delete"),
+            (SelectAction::Flatten, "flatten"),
+            (SelectAction::Smooth, "smooth"),
+            (SelectAction::Fill, "fill"),
+        ] {
+            app.select.as_mut().unwrap().action = action;
+            set_marks(&mut app, mark);
+            let marked = app.select.as_ref().unwrap().marked();
+            assert!(marked >= 200_000, "{marked} marked");
+            let t0 = Instant::now();
+            assert!(app.wait_for_proposal(Duration::from_secs(300)), "the preview is computed");
+            let dt = t0.elapsed();
+            let summary = app.proposal_summary(Tool::SelectPoints).unwrap_or_default();
+            eprintln!("app   {name} on {label} ({n} points, {marked} marked): preview {dt:?} · {summary}");
+            if action != SelectAction::Delete {
+                // The brief's target: the repair preview under one second for 200 k marked.
+                assert!(dt.as_secs_f32() < 1.0, "{name} on {label}: preview took {dt:?} for {marked} marked of {n}");
+            }
+        }
+        // The library maths alone on the same cloud and marks (real normals, as read).
+        let cloud = edit_cloud(&app);
+        let bits: Vec<u8> = cloud.points.iter().map(|p| if mark(Vec3::from(p.position)) { 1 } else { 0 }).collect();
+        let normals: Vec<Vec3> = cloud.points.iter().map(|p| Vec3::from(p.normal)).collect();
+        let input = scancraft_align::repair::RepairInput { cloud: &cloud, marks: &bits, normals: &normals, real_normals: true };
+        let t0 = Instant::now();
+        let out = scancraft_align::repair::flatten(&input, FlatSurface::Auto).map(|r| r.moved.len());
+        eprintln!("lib   flatten on {label}: {:?} · {}", t0.elapsed(), out.map(|v| v.to_string()).unwrap_or_else(|e| e));
+        let t0 = Instant::now();
+        let out = scancraft_align::repair::smooth(&input, 3).map(|r| r.moved.len());
+        eprintln!("lib   smooth on {label}: {:?} · {}", t0.elapsed(), out.map(|v| v.to_string()).unwrap_or_else(|e| e));
+        let t0 = Instant::now();
+        let out = scancraft_align::repair::fill(&input, 20.0).map(|r| r.added);
+        eprintln!("lib   fill on {label}: {:?} · {}", t0.elapsed(), out.map(|v| v.to_string()).unwrap_or_else(|e| e));
+        // What estimating normals costs: the same cloud with the placeholder pattern.
+        if n < 2_000_000 {
+            let ph: Vec<Point3D> = cloud.points.iter().map(|p| Point3D::new(p.position).with_normal([0.0, 0.0, 1.0]).with_color(p.color)).collect();
+            let mut app2 = app_with_cloud("speed-ph", ph);
+            open_select(&mut app2, Vec3::new(0.0, 0.0, 4000.0), Vec3::Z);
+            app2.select.as_mut().unwrap().action = SelectAction::Smooth;
+            set_marks(&mut app2, mark);
+            let t0 = Instant::now();
+            assert!(app2.wait_for_proposal(Duration::from_secs(300)), "the preview is computed");
+            eprintln!("app   smooth on {label} with placeholder normals (estimated): {:?}", t0.elapsed());
+        }
+    }
+}

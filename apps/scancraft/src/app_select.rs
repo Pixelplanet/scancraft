@@ -107,6 +107,14 @@ pub struct SelectState {
     pub depth_mm: f32,
     /// What Apply deletes.
     pub goes: Goes,
+    /// What Apply does with the marks.
+    pub action: crate::removal::SelectAction,
+    /// Flatten: the surface to fit.
+    pub surface: scancraft_align::repair::FlatSurface,
+    /// Smooth: the strength, 1-6.
+    pub strength: u32,
+    /// Fill: the widest gap to fill, mm.
+    pub widest_mm: f32,
     /// One entry per shown target, in the target's own point order.
     pub marks: Vec<TargetMarks>,
     /// Changes with every stroke; the proposal's key hashes it.
@@ -147,6 +155,10 @@ impl SelectState {
             front_only: true,
             depth_mm: select::LAYER_MM,
             goes: Goes::Marked,
+            action: crate::removal::SelectAction::Delete,
+            surface: scancraft_align::repair::FlatSurface::Auto,
+            strength: 3,
+            widest_mm: 20.0,
             marks: targets.iter().map(|(t, n)| TargetMarks { target: *t, marks: Arc::new(vec![0; *n]) }).collect(),
             marks_version: 0,
             strokes: Vec::new(),
@@ -168,6 +180,10 @@ impl SelectState {
             marks: Arc::new(SelectMarks {
                 version: self.marks_version,
                 goes: self.goes,
+                action: self.action,
+                surface: self.surface,
+                strength: self.strength,
+                widest_mm: self.widest_mm,
                 entries: self.marks.iter().map(|m| (m.target, Arc::clone(&m.marks))).collect(),
             }),
         }
@@ -828,8 +844,8 @@ impl ScanCraftApp {
             self.say(Tone::Warning, "Nothing shown to clean: show the passes to work on");
             return;
         }
-        let goes = match &spec {
-            Spec::Select { marks } => marks.goes,
+        let (goes, action) = match &spec {
+            Spec::Select { marks } => (marks.goes, marks.action),
             _ => return,
         };
         let current = self.current_proposal(&spec);
@@ -849,7 +865,12 @@ impl ScanCraftApp {
                 }
             }
             match removal::apply_result_for(&proposal, None) {
-                Ok((passes, merged, message)) => JobResult::Cleaned { passes, merged, message, decides_object: goes == Goes::EverythingElse },
+                Ok((passes, merged, message)) => JobResult::Cleaned {
+                    passes,
+                    merged,
+                    message,
+                    decides_object: action == crate::removal::SelectAction::Delete && goes == Goes::EverythingElse,
+                },
                 Err(why) => JobResult::NoChange(why),
             }
         });

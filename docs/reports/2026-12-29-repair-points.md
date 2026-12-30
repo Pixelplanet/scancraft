@@ -1,0 +1,157 @@
+# Repair marked points by hand: Flatten, Smooth, Fill Gap, and three Select Points faults (2026-12-29)
+
+Status: in progress (branch `agent/j-20261229-223939-fded`).
+
+The owner: *"when cleanup or meshing does not work I want tools to fix the points myself"*
+(`docs/open-issues.md` §4.14 item 4). Select Points (`docs/reports/2026-12-28-select-points.md`)
+marks points by hand and can only delete them. This adds three repair actions to the same tool —
+**Flatten** (onto a fitted plane or cylinder), **Smooth** (noise out along the normals) and
+**Fill Gap** (points inside the marks, continuing the surroundings) — each a preview first, then
+Apply as one undo step, and fixes three small faults of the tool.
+
+## Checklist
+
+- [ ] 1. Flatten: the marked points move onto a surface fitted to them, plane or cylinder (the
+  user picks; Auto may suggest). `scancraft-align/src/fit.rs` fits are reused. A fit that does
+  not hold is refused with a plain sentence with numbers in it.
+- [ ] 2. Smooth: the noise comes out of the marked points along their normals, one strength
+  setting. A flat, round or curved patch must not shrink, bulge or get a step at the edge of the
+  marked area; real edges and steps inside the area stay.
+- [ ] 3. Fill Gap: the user marks the points around a gap (or across it); the gap inside is
+  filled with points that continue the surroundings, at their spacing, with normals and colour.
+  Never outside the marked area, never across two separate layers. Filled points are remembered
+  as filled (saved with the pass, survives save, open and undo), shown in their own colour while
+  the tool is open, and do not count for alignment quality.
+- [ ] 4. Each action is a preview first (what moves how far, how many points come), then Apply as
+  ONE undo step. Points that are not marked stay bit for bit the same. Works on clouds without
+  normals too (estimated). 5 million points stay usable: preview under one second for 200 000
+  marked points in release.
+- [ ] 5. Three small faults: the brush size is kept for the session; "Rectangle" is not cut off
+  in the row of four buttons at the normal card width; after Apply the tool stays open with an
+  empty selection.
+- [ ] 6. Every new command also as an `--auto` step, and screenshots of the card in all states
+  with the simulator project, looked at.
+- [ ] 7. Measured on synthetic patches with known truth (plane, cylinder r = 20 mm, a gentle
+  double curve; noise 0.05 and 0.15 mm; a 0.5 mm step inside; a 6 mm and a 15 mm gap): distance
+  to the truth before and after, inside and at the border of the area. Table below.
+- [ ] Final checks: all tests of the crates touched, all app tests
+  (`cargo test --release -p scancraft -- --skip discovery`), `cargo check --target
+  x86_64-pc-windows-gnu -p scancraft --tests`; AGENTS.md session line; open-issues §4.14 up to
+  date; everything committed and pushed.
+
+## Measurements
+
+Synthetic patches with known truth, 0.3 mm pitch, white noise along the normal, marks a square
+in the middle of the patch (so unmarked points surround the marked area). `repair_table`
+(`cargo test --release -j 4 -p scancraft-align repair_table -- --ignored --nocapture`) prints
+this table; RMS / worst are distances to the truth surface in mm, "inside" and "border" are the
+after-RMS of the marked points deeper than 2 mm inside the marked area's edge and in its outer
+2 mm.
+
+| case | before RMS | after RMS | before worst | after worst | inside after RMS | border after RMS |
+| --- | --- | --- | --- | --- | --- | --- |
+| flatten plane noise 0.05 | 0.050 | 0.001 | 0.174 | 0.002 | 0.001 | 0.001 |
+| smooth plane noise 0.05 | 0.050 | 0.017 | 0.174 | 0.059 | 0.017 | 0.016 |
+| flatten cylinder r 20 noise 0.05 | 0.050 | 0.001 | 0.226 | 0.002 | 0.001 | 0.001 |
+| smooth cylinder r 20 noise 0.05 | 0.050 | 0.016 | 0.226 | 0.065 | 0.016 | 0.016 |
+| smooth double curve noise 0.05 | 0.050 | 0.016 | 0.160 | 0.060 | 0.017 | 0.016 |
+| smooth 0.5 mm step noise 0.05 | 0.050 | 0.033 | 0.178 | 0.228 | 0.036 | 0.027 |
+| fill gap 6 mm noise 0.05 (299 points) | - | 0.005 | - | 0.006 | mean 0.005 | - |
+| fill gap 15 mm noise 0.05 (1845 points) | - | 0.002 | - | 0.003 | mean 0.002 | - |
+| flatten plane noise 0.15 | 0.151 | 0.003 | 0.521 | 0.007 | 0.002 | 0.004 |
+| smooth plane noise 0.15 | 0.151 | 0.046 | 0.521 | 0.161 | 0.047 | 0.044 |
+| flatten cylinder r 20 noise 0.15 | 0.150 | 0.003 | 0.677 | 0.006 | 0.002 | 0.003 |
+| smooth cylinder r 20 noise 0.15 | 0.150 | 0.044 | 0.677 | 0.168 | 0.045 | 0.043 |
+| smooth double curve noise 0.15 | 0.151 | 0.044 | 0.480 | 0.151 | 0.045 | 0.043 |
+| smooth 0.5 mm step noise 0.15 | 0.151 | 0.055 | 0.535 | 0.301 | 0.058 | 0.049 |
+| fill gap 6 mm noise 0.15 (242 points) | - | 0.016 | - | 0.019 | mean 0.015 | - |
+| fill gap 15 mm noise 0.15 (1499 points) | - | 0.005 | - | 0.007 | mean 0.005 | - |
+
+Notes:
+
+- Flatten moves the marks exactly onto the fitted surface (RMS to the truth = the fit's own
+  error, ~0.001-0.003 mm on these patches).
+- Smooth cuts the noise to about a third (0.05 → 0.017, 0.15 → 0.046) with the border the same
+  as the inside (no step at the edge of the marked area) and no shrink on the cylinder (the
+  signed radius error stays under 0.01 mm, pinned by `smooth_does_not_shrink_a_cylinder`).
+- The step row's truth is the two-level surface (0 / +0.5 mm); the step height itself is pinned
+  by `smooth_keeps_a_step_inside_the_area`: at least 0.47 mm of the 0.5 mm stays at 0.05 mm
+  noise, at least 0.35 mm at 0.15 mm noise, measured clear of the smoothing radius around the
+  step (within ~r of the edge a neighbourhood spans both sides and the edge rounds off — the
+  planner's correction, confirmed).
+- Fill: the new points sit on the truth within 0.02 mm RMS (target 0.05) and 0.02 mm worst
+  (target 0.1), at the surroundings' spacing (nearest-neighbour median 0.15-0.45 mm against the
+  0.3 mm pitch, pinned), nothing outside the marks, and on the cylinder r 20 within 0.1 mm RMS
+  (`fill_continues_a_cylinder_gap`).
+
+## Design
+
+The maths lives in the new egui-free `crates/scancraft-align/src/repair.rs` (`flatten`, `smooth`,
+`fill`, plus `fit.rs`'s new `plane_of` / `cylinder_of` robust fits over a whole marked set). The
+app wires it through the existing Clean proposal path (`removal.rs` `Spec::Select` → `decide` →
+`JobResult::Cleaned`), so the preview, the one undo step and the save flow are the tool's own.
+
+- **Select Points gains an action row**: Delete / Flatten / Smooth / Fill Gap, then the action's
+  setting (Flatten: Auto / Plane / Cylinder; Smooth: Strength 1-6, default 3; Fill: Widest gap
+  1-30 mm, default 20). "What goes" (marked / everything else) shows for Delete only.
+- **Outcome::Repair** carries the repaired cloud (original points in their order, moved ones at
+  their new places, filled points appended), the moved list with distances, the added count and
+  the median / largest move. `changes()` and `result()` read it (a length comparison cannot see
+  a move). A repair that does not hold returns its sentence from `decide`, which refuses the
+  whole proposal: the card's count line shows the sentence (`proposal_failed`) and Apply is
+  blocked with "The preview was refused: see the message in the card".
+- **Preview colours**: deleted points red (the existing removal mark), moved points shading to
+  orange by distance (full orange at 0.5 mm), filled points teal (`confidence == 0.0`) in every
+  Select preview, Delete included.
+- **Filled flag**: a filled point carries `confidence == 0.0` exactly. `project.rs::write_cleaned`
+  writes 0 observations for it (the old clamp to ≥1 would lose the flag); `read_cleaned` needs no
+  change. `app_project.rs::pass_input` computes the isolation mask on ALL points, applies it, and
+  drops the filled points after (the mask's labels index the full cloud), so filled points do not
+  count for alignment quality. `surfels()` (Merge) is unchanged.
+- **Clouds without normals**: `removal.rs::repair_normals` judges the whole cloud with the orient
+  tools' own test (`app_orient::with_real_normals`): real normals are read as they are; when they
+  are placeholders, normals are estimated near the marks only (marks' box + 30 mm) and filled
+  points store the `[0, 0, 1]` placeholder like their neighbours, so the helper keeps recognising
+  the cloud. Moved points keep their stored normals untouched.
+- **Flatten**: robust plane / cylinder fits over at most 5 000 evenly picked marks (3 rounds
+  dropping beyond 3σ). Auto picks the cylinder when its RMS is clearly smaller (0.975x). Refused
+  when under 80 % of the marks lie on the surface or they bend over 0.15 mm off it (shape error:
+  per 1.5 mm cell the squared mean residual minus variance/n, noise removed). Marks over 2 mm off
+  stay and are counted as left.
+- **Smooth**: per marked point one neighbour gather within r = max((3 + strength) x pitch, 5σ);
+  the frame normal is the neighbours' average over those facing as the point does; a height
+  quadric fits all neighbours facing the same way (weight (1 - d²/r²)², robust in height at
+  4σ / 2.8σ / 2σ with σ capped at 2.5x the noise estimate so a step inside the radius cannot
+  inflate σ and hide itself); the point moves to the quadric's height at its own place. Points
+  with under 12 neighbours or a move over 6σ stay. Pitch = median sqrt(π/12) x 12th-neighbour
+  distance; σ = 1.4826 x MAD of sampled quadric residuals. A flat cell grid (counting sort) and
+  rayon keep 200 k marked points under a second.
+- **Fill Gap**: the frame is the marks' mean normal (marks facing over 60° away or backwards are
+  refused). Gap cells are empty raster cells (cell = pitch) inside the marks' box with marks on
+  both sides on ≥3 of 8 lines through the cell, the two sides within Widest gap — so nothing
+  outside the marks fills. Per connected gap: the marks within 5 mm fit a robust height polynomial
+  (quadric; cubic when the band is ≥3 mm and clearly better, with an anti-oscillation guard);
+  refused when the marks bend over 0.15 mm off the fit or lie on two layers (pieces close in 2D at
+  a consistent height offset). New points every pitch/4, nearest the rim first, accepted at
+  0.8 x pitch from every existing and accepted point (the surroundings' density), at most
+  200 000, with the surface normal, the colour of the 4 nearest marks, and confidence 0.0.
+
+### Deviations from the plan (and why)
+
+- **A refusal refuses the whole proposal**, not one part: the plan had a per-part refusal string.
+  One sentence for the whole action is simpler and honest — the user marked one area across the
+  shown targets; if the fit does not hold there, nothing moves. The card shows the sentence and
+  Apply is blocked.
+- **Fill's layer check** compares pieces close in 2D (≤2 pitches) at a consistent height offset
+  (|median Δh| > 0.5 mm and > 3x MAD) instead of the plan's plain-quadric E thresholds; the E
+  check stays at 0.15 mm flat.
+- **Fill's polynomial** is a quadric, with a cubic only when the marked band is ≥3 mm wide, the
+  cubic's RMS is under 0.8x the quadric's, and its heights over the gap cells stay within
+  max(1 mm, 4x RMS) of the quadric's (anti-oscillation). No quartic.
+- **Smooth averages the frame normal once** per marked point (the plan had two rounds over all
+  near points); the facing test reads the raw normals. Cost, not quality, decided this.
+- **The 0.5 mm step** keeps ≥0.47 mm at 0.05 mm noise and ≥0.35 mm at 0.15 mm, measured clear of
+  the smoothing radius around the step (the planner's correction; within ~r of the edge a
+  neighbourhood spans both sides and the edge rounds off).
+- **Preview colours** are set directly on the GPU points' colour bytes, so they show in the
+  colour view mode (the removal red shows in every mode through the shader's mark).

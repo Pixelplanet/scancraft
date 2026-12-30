@@ -34,7 +34,9 @@
 //!   automatic isolation that is not sure);
 //!   Select Points (`tool:select` first; the marking steps wait until the view cache is ready):
 //!   `selmode:<brush|lasso|rectangle|piece>`, `selbrush:<px>`, `selfront:<on|off>`, `seldepth:<mm>`,
-//!   `selgoes:<marked|else>`, `seldrag:<x>,<y>,<dx>,<dy>[:shift]` (a brush drag; with the
+//!   `selgoes:<marked|else>`, `selaction:<delete|flatten|smooth|fill>`, `selsurface:<auto|plane|cylinder>`,
+//!   `selstrength:<1-6>`, `selwidest:<mm>`,
+//!   `seldrag:<x>,<y>,<dx>,<dy>[:shift]` (a brush drag; with the
 //!   rectangle mode, the rectangle), `sellaso:<x>,<y>,<r>[:shift]` (a circular lasso),
 //!   `selclick:<x>,<y>[:shift]` (a dab, or the piece under the cursor), `selgrow`, `selshrink`,
 //!   `selinvert`, `selclear`, `selundo` (the last stroke), `selapply` (also `toolapply`);
@@ -1094,6 +1096,35 @@ impl Script {
             "selgoes" => {
                 if let Some(s) = app.select.as_mut() {
                     s.goes = if arg == "else" { crate::removal::Goes::EverythingElse } else { crate::removal::Goes::Marked };
+                }
+            }
+            "selaction" => {
+                if let Some(s) = app.select.as_mut() {
+                    s.action = match arg {
+                        "flatten" => crate::removal::SelectAction::Flatten,
+                        "smooth" => crate::removal::SelectAction::Smooth,
+                        "fill" => crate::removal::SelectAction::Fill,
+                        _ => crate::removal::SelectAction::Delete,
+                    };
+                }
+            }
+            "selsurface" => {
+                if let Some(s) = app.select.as_mut() {
+                    s.surface = match arg {
+                        "plane" => scancraft_align::repair::FlatSurface::Plane,
+                        "cylinder" => scancraft_align::repair::FlatSurface::Cylinder,
+                        _ => scancraft_align::repair::FlatSurface::Auto,
+                    };
+                }
+            }
+            "selstrength" => {
+                if let (Ok(n), Some(s)) = (arg.parse::<u32>(), app.select.as_mut()) {
+                    s.strength = n.clamp(1, 6);
+                }
+            }
+            "selwidest" => {
+                if let (Ok(mm), Some(s)) = (arg.parse::<f32>(), app.select.as_mut()) {
+                    s.widest_mm = mm.clamp(1.0, 30.0);
                 }
             }
             "seldrag" => {

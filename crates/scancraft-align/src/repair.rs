@@ -36,7 +36,7 @@ use crate::fit;
 use crate::{Oriented, Plane};
 
 /// What Flatten fits to the marked points.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum FlatSurface {
     /// The better of plane and cylinder (the cylinder when its RMS is clearly smaller).
     Auto,
@@ -291,8 +291,8 @@ fn estimate_pitch(near: &Near, marked: &[u32]) -> f32 {
         let mut ds: Vec<f32> = Vec::new();
         grid.for_each_within(&near.pos, p, reach, |j| ds.push(near.pos[j].distance(p)));
         if ds.len() >= 13 {
-            ds.sort_by(f32::total_cmp);
-            d12.push(ds[12]);
+            // Only the 13th smallest distance is read: select it instead of sorting them all.
+            d12.push(*ds.select_nth_unstable_by(12, f32::total_cmp).1);
         }
     }
     if d12.is_empty() {
@@ -506,7 +506,8 @@ fn solve<const N: usize>(mut a: [[f64; N]; N], mut b: [f64; N]) -> Option<[f64; 
 }
 
 /// The weighted least-squares quadric through `pts` (x, y, z, weight), `active` selecting the
-/// points. None when the system is singular (e.g. all points on a line).
+/// points. None when the system is singular (e.g. all points on a line). Only the upper triangle
+/// of the normal matrix is accumulated (it is symmetric) and mirrored before the solve.
 fn solve_quadric(pts: &[(f64, f64, f64, f64)], active: &[bool]) -> Option<Quadric> {
     let mut ata = [[0.0f64; 6]; 6];
     let mut atb = [0.0f64; 6];
@@ -518,48 +519,71 @@ fn solve_quadric(pts: &[(f64, f64, f64, f64)], active: &[bool]) -> Option<Quadri
         let row = [x * x, y * y, x * y, x, y, 1.0];
         for a in 0..6 {
             atb[a] += w * row[a] * z;
-            for b in 0..6 {
+            for b in a..6 {
                 ata[a][b] += w * row[a] * row[b];
             }
+        }
+    }
+    for a in 0..6 {
+        for b in 0..a {
+            ata[a][b] = ata[b][a];
         }
     }
     let s = solve(ata, atb)?;
     Some(Quadric { a: s[0], b: s[1], c: s[2], d: s[3], e: s[4], f: s[5] })
 }
 
+/// Reused per-thread buffers of the robust fits (a fit runs once per marked point; allocating
+/// its vectors each time cost more than the fit itself).
+#[derive(Default)]
+struct FitScratch {
+    active: Vec<bool>,
+    res: Vec<f64>,
+    dev: Vec<f64>,
+}
+
 /// The robust height quadric through `pts`: three rounds at 4σ, 2.8σ, 2σ dropping the points
 /// beyond kσ of the residuals (σ = 1.4826 x MAD, at least 0.01 mm, capped by `sigma_cap` so a
 /// bimodal neighbourhood — a step inside the radius — does not inflate σ and hide the step) and
 /// refitting. A round that drops nothing still hands over to the next, tighter k.
-fn fit_quadric_robust(pts: &[(f64, f64, f64, f64)], sigma_cap: f64) -> Option<Quadric> {
-    let mut active = vec![true; pts.len()];
-    let mut q = solve_quadric(pts, &active)?;
+fn fit_quadric_robust(pts: &[(f64, f64, f64, f64)], sigma_cap: f64, sc: &mut FitScratch) -> Option<Quadric> {
+    sc.active.clear();
+    sc.active.resize(pts.len(), true);
+    let mut q = solve_quadric(pts, &sc.active)?;
     for k in [4.0f64, 2.8, 2.0] {
-        let mut res: Vec<f64> = pts
-            .iter()
-            .zip(active.iter())
-            .filter(|(_, a)| **a)
-            .map(|(p, _)| p.2 - q.at(p.0, p.1))
-            .collect();
-        if res.len() < 12 {
+        // The active points' residuals, once per round (the drop test reuses them).
+        sc.res.clear();
+        for (i, p) in pts.iter().enumerate() {
+            if sc.active[i] {
+                sc.res.push(p.2 - q.at(p.0, p.1));
+            }
+        }
+        if sc.res.len() < 12 {
             break;
         }
-        let med = median_f64(&mut res);
-        let mut dev: Vec<f64> = res.iter().map(|r| (r - med).abs()).collect();
-        let sigma = (1.4826 * median_f64(&mut dev)).min(sigma_cap).max(0.01);
+        let med = median_f64(&mut sc.res);
+        sc.dev.clear();
+        sc.dev.extend(sc.res.iter().map(|r| (r - med).abs()));
+        let sigma = (1.4826 * median_f64(&mut sc.dev)).min(sigma_cap).max(0.01);
         let limit = k * sigma;
         let mut changed = false;
-        for (i, p) in pts.iter().enumerate() {
-            if active[i] && (p.2 - q.at(p.0, p.1) - med).abs() > limit {
-                active[i] = false;
+        let mut ri = 0;
+        for (i, _) in pts.iter().enumerate() {
+            if !sc.active[i] {
+                continue;
+            }
+            let r = sc.res[ri];
+            ri += 1;
+            if (r - med).abs() > limit {
+                sc.active[i] = false;
                 changed = true;
             }
         }
-        if active.iter().filter(|a| **a).count() < 12 {
+        if sc.active.iter().filter(|a| **a).count() < 12 {
             break;
         }
         if changed {
-            q = solve_quadric(pts, &active)?;
+            q = solve_quadric(pts, &sc.active)?;
         }
     }
     Some(q)
@@ -590,12 +614,13 @@ pub fn smooth(input: &RepairInput, strength: u32) -> Result<Repair, String> {
     let nnorm: Vec<Vec3> = near.src.iter().map(|&ci| input.normals[ci as usize]).collect();
     let pitch = estimate_pitch(&near, &marked);
     let r0 = (3.0 + strength) * pitch;
-    let mut grid = Grid::new(&near.pos, r0.max(0.2));
+    // The grid's cell is half the radius: the gather then scans (2.5 r)³ instead of (3 r)³.
+    let mut grid = Grid::new(&near.pos, (0.5 * r0).max(0.1));
     // The noise level: 1.4826 x MAD of the sampled quadric residuals at r0.
     let sigma = estimate_noise(&near, &marked, &nnorm, &grid, r0);
     let r = r0.max(5.0 * sigma);
     if r > 2.0 * r0 {
-        grid = Grid::new(&near.pos, r);
+        grid = Grid::new(&near.pos, (0.5 * r).max(0.1));
     }
     let r2 = r * r;
     // Per marked point: gather the neighbours once, average the frame normal, fit, move.
@@ -606,63 +631,78 @@ pub fn smooth(input: &RepairInput, strength: u32) -> Result<Repair, String> {
         /// Nothing to move (the quadric's height at the point is ~0).
         Unchanged,
     }
+    // Per-thread scratch: the gather and fit buffers are reused between points (allocating them
+    // per point cost more than the fit itself).
+    struct Scratch {
+        js: Vec<usize>,
+        pts: Vec<(f64, f64, f64, f64)>,
+        fit: FitScratch,
+    }
     let results: Vec<Step> = marked
         .par_iter()
-        .map(|&ni| {
-            let ci = near.src[ni as usize];
-            let p = near.pos[ni as usize];
-            let n_raw = nnorm[ni as usize];
-            if n_raw.length() < 0.5 {
-                return Step::Left;
-            }
-            let n_raw = n_raw.normalize();
-            let mut js: Vec<usize> = Vec::new();
-            grid.for_each_within(&near.pos, p, r, |j| js.push(j));
-            if js.len() < 12 {
-                return Step::Left;
-            }
-            // The frame normal: the neighbours' average over those facing as the point does.
-            let mut acc = Vec3::ZERO;
-            for &j in &js {
-                let nj = nnorm[j];
-                if nj.dot(n_raw) > 0.7 {
-                    acc += nj;
+        .map_init(
+            || Scratch { js: Vec::with_capacity(256), pts: Vec::with_capacity(128), fit: FitScratch::default() },
+            |sc, &ni| {
+                let ci = near.src[ni as usize];
+                let p = near.pos[ni as usize];
+                let n_raw = nnorm[ni as usize];
+                if n_raw.length() < 0.5 {
+                    return Step::Left;
                 }
-            }
-            let n = if acc.length() > 1e-6 { acc.normalize() } else { n_raw };
-            let (u, v) = ortho(n);
-            let mut pts: Vec<(f64, f64, f64, f64)> = Vec::new();
-            for &j in &js {
-                if nnorm[j].dot(n) <= 0.7 {
-                    continue;
+                let n_raw = n_raw.normalize();
+                sc.js.clear();
+                grid.for_each_within(&near.pos, p, r, |j| sc.js.push(j));
+                if sc.js.len() < 12 {
+                    return Step::Left;
                 }
-                let w = near.pos[j] - p;
-                let d2 = w.length_squared();
-                let wt = (1.0 - d2 / r2).max(0.0);
-                let wt = wt * wt;
-                if wt <= 1e-6 {
-                    continue;
+                // The frame normal: the neighbours' average over those facing as the point does.
+                let mut acc = Vec3::ZERO;
+                for &j in sc.js.iter() {
+                    let nj = nnorm[j];
+                    if nj.dot(n_raw) > 0.7 {
+                        acc += nj;
+                    }
                 }
-                pts.push((w.dot(u) as f64, w.dot(v) as f64, w.dot(n) as f64, wt as f64));
-            }
-            if pts.len() < 12 {
-                return Step::Left;
-            }
-            // At most 100 neighbours, by even stride.
-            if pts.len() > 100 {
-                let stride = pts.len().div_ceil(100);
-                pts = pts.into_iter().step_by(stride).collect();
-            }
-            let Some(q) = fit_quadric_robust(&pts, (2.5 * sigma as f64).max(0.05)) else { return Step::Left };
-            let f = q.f;
-            if f.abs() > 6.0 * sigma as f64 {
-                return Step::Left;
-            }
-            if f.abs() < 1e-4 {
-                return Step::Unchanged;
-            }
-            Step::Moved(ci, p + n * f as f32, f.abs() as f32)
-        })
+                let n = if acc.length() > 1e-6 { acc.normalize() } else { n_raw };
+                let (u, v) = ortho(n);
+                sc.pts.clear();
+                for &j in sc.js.iter() {
+                    if nnorm[j].dot(n) <= 0.7 {
+                        continue;
+                    }
+                    let w = near.pos[j] - p;
+                    let d2 = w.length_squared();
+                    let wt = (1.0 - d2 / r2).max(0.0);
+                    let wt = wt * wt;
+                    if wt <= 1e-6 {
+                        continue;
+                    }
+                    sc.pts.push((w.dot(u) as f64, w.dot(v) as f64, w.dot(n) as f64, wt as f64));
+                }
+                if sc.pts.len() < 12 {
+                    return Step::Left;
+                }
+                // At most 100 neighbours, by even stride (compacted in place).
+                if sc.pts.len() > 100 {
+                    let stride = sc.pts.len().div_ceil(100);
+                    let mut k = 0;
+                    for i in (0..sc.pts.len()).step_by(stride) {
+                        sc.pts[k] = sc.pts[i];
+                        k += 1;
+                    }
+                    sc.pts.truncate(k);
+                }
+                let Some(q) = fit_quadric_robust(&sc.pts, (2.5 * sigma as f64).max(0.05), &mut sc.fit) else { return Step::Left };
+                let f = q.f;
+                if f.abs() > 6.0 * sigma as f64 {
+                    return Step::Left;
+                }
+                if f.abs() < 1e-4 {
+                    return Step::Unchanged;
+                }
+                Step::Moved(ci, p + n * f as f32, f.abs() as f32)
+            },
+        )
         .collect();
     let mut points = cloud.points.clone();
     let mut moved: Vec<(u32, f32)> = Vec::new();
@@ -692,6 +732,7 @@ fn estimate_noise(near: &Near, marked: &[u32], nnorm: &[Vec3], grid: &Grid, r0: 
     let stride = (marked.len() / 2000).max(1);
     let r2 = r0 * r0;
     let mut pool: Vec<f64> = Vec::new();
+    let mut scratch = FitScratch::default();
     for &ni in marked.iter().step_by(stride) {
         let p = near.pos[ni as usize];
         let n_raw = nnorm[ni as usize];
@@ -734,7 +775,7 @@ fn estimate_noise(near: &Near, marked: &[u32], nnorm: &[Vec3], grid: &Grid, r0: 
             let stride = pts.len().div_ceil(100);
             pts = pts.into_iter().step_by(stride).collect();
         }
-        let Some(q) = fit_quadric_robust(&pts, f64::INFINITY) else { continue };
+        let Some(q) = fit_quadric_robust(&pts, f64::INFINITY, &mut scratch) else { continue };
         // Up to 32 evenly strided residuals join the pool.
         let stride = pts.len().div_ceil(32).max(1);
         for p in pts.iter().step_by(stride) {
@@ -1826,6 +1867,63 @@ mod tests {
                 let (rms, mean, worst) = stats("plane", 0.0, &rep.cloud, &filled);
                 println!("| fill gap {gap} mm noise {noise} ({} points) | - | {rms:.3} | - | {worst:.3} | mean {mean:.3} | - |", rep.added);
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod speed_tests {
+    //! The brief's speed check at the library level: 200 k marked points of a 1 M and a 5 M
+    //! point cloud (1 mm pitch, real normals). Run with `--ignored --nocapture`.
+    use super::*;
+    use crate::repair::{fill, flatten, smooth, FlatSurface, RepairInput};
+    use scancraft_core::Point3D;
+
+    fn plane(half: f32, hole_strip: bool) -> (scancraft_core::PointCloud, Vec<u8>, Vec<Vec3>) {
+        let n = (2.0 * half).floor() as i32;
+        let mut pts = Vec::new();
+        let mut rnd = 12345u32;
+        let mut noise = move || {
+            rnd = rnd.wrapping_mul(1664525).wrapping_add(1013904223);
+            (rnd >> 8) as f32 / 16777216.0 - 1.0
+        };
+        for iy in -n..=n {
+            for ix in -n..=n {
+                let (x, y) = (ix as f32, iy as f32);
+                if hole_strip && x.abs() <= 5.0 {
+                    continue; // a real gap: no points in the strip
+                }
+                let (nx, ny) = (0.05 * noise(), 0.05 * noise());
+                let ln = (nx * nx + ny * ny + 1.0).sqrt();
+                pts.push(Point3D::new([x, y, 0.05 * noise()]).with_normal([nx / ln, ny / ln, 1.0 / ln]));
+            }
+        }
+        let cloud = scancraft_core::PointCloud::from_points(pts);
+        let marks: Vec<u8> = cloud.points.iter().map(|p| {
+            let (x, y) = (p.position[0], p.position[1]);
+            (x.abs() < 226.0 && y.abs() < 226.0 && x.abs() > 5.0) as u8
+        }).collect();
+        let normals: Vec<Vec3> = cloud.points.iter().map(|p| Vec3::from(p.normal)).collect();
+        (cloud, marks, normals)
+    }
+
+    #[test]
+    #[ignore]
+    fn repair_speed() {
+        for (half, label) in [(250.0f32, "1 M"), (558.0, "5 M")] {
+            let (cloud, marks, normals) = plane(half, true);
+            let marked = marks.iter().filter(|&&m| m != 0).count();
+            let input = RepairInput { cloud: &cloud, marks: &marks, normals: &normals, real_normals: true };
+            eprintln!("{label}: {} points, {marked} marked", cloud.points.len());
+            let t0 = std::time::Instant::now();
+            let r = flatten(&input, FlatSurface::Auto);
+            eprintln!("  flatten {:?} · {:?}", t0.elapsed(), r.as_ref().map(|r| r.moved.len()).map_err(|e| e.clone()));
+            let t0 = std::time::Instant::now();
+            let r = smooth(&input, 3);
+            eprintln!("  smooth  {:?} · {:?}", t0.elapsed(), r.as_ref().map(|r| r.moved.len()).map_err(|e| e.clone()));
+            let t0 = std::time::Instant::now();
+            let r = fill(&input, 20.0);
+            eprintln!("  fill    {:?} · {:?}", t0.elapsed(), r.as_ref().map(|r| r.added).map_err(|e| e.clone()));
         }
     }
 }

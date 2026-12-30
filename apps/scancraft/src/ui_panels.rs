@@ -1718,12 +1718,64 @@ fn select_form(app: &mut ScanCraftApp, ui: &mut egui::Ui, tool: Tool) {
             }
         }
     }
-    // What goes.
-    let goes = app.select.as_ref().map(|s| s.goes);
-    let mut goes_index = if goes == Some(crate::removal::Goes::EverythingElse) { 1 } else { 0 };
-    if kit::segmented(ui, &mut goes_index, &["The marked points", "Everything else"], &[], &[]) {
+    // What the tool does with the marks.
+    let action = app.select.as_ref().map_or(crate::removal::SelectAction::Delete, |s| s.action);
+    let mut action_index = crate::removal::SelectAction::ALL.iter().position(|a| *a == action).unwrap_or(0);
+    let action_names: Vec<&str> = crate::removal::SelectAction::ALL.iter().map(|a| a.name()).collect();
+    if kit::segmented(ui, &mut action_index, &action_names, &[], &[]) {
         if let Some(s) = app.select.as_mut() {
-            s.goes = if goes_index == 1 { crate::removal::Goes::EverythingElse } else { crate::removal::Goes::Marked };
+            s.action = crate::removal::SelectAction::ALL[action_index.min(3)];
+        }
+    }
+    match app.select.as_ref().map(|s| s.action).unwrap_or(crate::removal::SelectAction::Delete) {
+        crate::removal::SelectAction::Delete => {
+            // What goes.
+            let goes = app.select.as_ref().map(|s| s.goes);
+            let mut goes_index = if goes == Some(crate::removal::Goes::EverythingElse) { 1 } else { 0 };
+            if kit::segmented(ui, &mut goes_index, &["The marked points", "Everything else"], &[], &[]) {
+                if let Some(s) = app.select.as_mut() {
+                    s.goes = if goes_index == 1 { crate::removal::Goes::EverythingElse } else { crate::removal::Goes::Marked };
+                }
+            }
+        }
+        crate::removal::SelectAction::Flatten => {
+            let surface = app.select.as_ref().map(|s| s.surface);
+            let mut surf_index = match surface {
+                Some(scancraft_align::repair::FlatSurface::Plane) => 1,
+                Some(scancraft_align::repair::FlatSurface::Cylinder) => 2,
+                _ => 0,
+            };
+            if kit::segmented(ui, &mut surf_index, &["Auto", "Plane", "Cylinder"], &[], &[]) {
+                if let Some(s) = app.select.as_mut() {
+                    s.surface = match surf_index {
+                        1 => scancraft_align::repair::FlatSurface::Plane,
+                        2 => scancraft_align::repair::FlatSurface::Cylinder,
+                        _ => scancraft_align::repair::FlatSurface::Auto,
+                    };
+                }
+            }
+        }
+        crate::removal::SelectAction::Smooth => {
+            let mut strength = app.select.as_ref().map_or(3, |s| s.strength);
+            if kit::slider_row(ui, "Strength", &mut strength, 1..=6, 0, "")
+                .on_hover_text("How wide the neighbourhood each point is smoothed over: higher takes out more noise and rounds real edges more.")
+                .changed()
+            {
+                if let Some(s) = app.select.as_mut() {
+                    s.strength = strength;
+                }
+            }
+        }
+        crate::removal::SelectAction::Fill => {
+            let mut widest = app.select.as_ref().map_or(20.0, |s| s.widest_mm);
+            if kit::slider_row(ui, "Widest gap", &mut widest, 1.0..=30.0, 0, "mm")
+                .on_hover_text("The widest gap between the marks on the two sides of a cell that still fills. Mark all round the gap.")
+                .changed()
+            {
+                if let Some(s) = app.select.as_mut() {
+                    s.widest_mm = widest;
+                }
+            }
         }
     }
     let marked = app.select.as_ref().map_or(0, |s| s.marked());
@@ -1751,8 +1803,8 @@ fn select_form(app: &mut ScanCraftApp, ui: &mut egui::Ui, tool: Tool) {
     kit::note(ui, "Drag marks · Shift+drag erases · Ctrl+drag turns the view · right drag pans · wheel zooms.");
     kit::note_with_tip(
         ui,
-        "Red points are deleted. Leaving the tool drops the marks; they also go when the shown passes change.",
-        "Only Everything else sets the passes' object (object set by you); deleting a few specks leaves the automatic isolation on. Piece marks the connected piece under the click, points linked within 1.5 mm, without the table.",
+        "Red points are deleted · orange moves · teal is filled. Leaving the tool drops the marks; they also go when the shown passes change.",
+        "Delete removes the marked points (or everything else). Flatten moves them onto a fitted plane or cylinder, Smooth takes the noise out along the normals, Fill Gap fills the gap inside the marks with new points. Only Delete with Everything else sets the passes' object (object set by you). Piece marks the connected piece under the click, points linked within 1.5 mm, without the table.",
     );
 }
 
