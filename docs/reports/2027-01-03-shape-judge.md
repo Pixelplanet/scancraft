@@ -62,3 +62,53 @@ The next table gives the number of proof rounds within 1 mm out of four, then me
 | 41 | 2, 1.269 / 2.102 | 4, 0.333 / 0.582 | 4, 0.326 / 0.576 | 4, 0.333 / 0.582 |
 
 The firm-step protection accounts for seed 7, expansion across an intact stretch for 11, and their interaction for 41. No other review change had to be disabled to reproduce the old scores. Keep both safeguards. I would test two independent restart seeds, one excluding endpoint returns and one excluding returns on the whole stretch. Refit both with all links and require the protected steps to survive. Where neither survives, try a fit constrained to those steps and retain the current refusal if its independent folds still disagree. This is a proposal, not a measured fix. The remainder uses the reviewed solver unchanged.
+
+## 2. Judging moves with pictures
+
+D is the reviewed drift check in part 1, including its refusals. S is shape alone. L is the original placement. For the development runs a private probe recorded D, S, and the per-pair distances. The table scores the alternative selections from these records. Each cell gives median / p95 / largest paired increase over live in mm. Scoring follows the earlier order report, including interpolation of corrections at non-stored rows and exclusion of frames set aside. D input and output transforms matched part 1 in the development runs.
+
+Shape uses no texture. Reserve every original turn and loop candidate pair from drift, even rejected pairs. Reuse the image matcher on the remaining pairs with a 60 pixel window around the original placement. No candidate pose is fitted to these matches. For each same-session pair within 32° direct separation, compare the median 3D distance of the same matched points under the original poses, the proposed poses and both mixed placements. Require eight matches and an original median under 8 mm. This is a conservative limit on what can be assessed, and may miss a real large rescue. The pictures share depth and calibration with shape. The hold-out is by pair, not by entire image.
+
+### Development rules and results
+
+- Divide the stored trajectory into eight successive stretches. Near pairs are at most 16 picture positions apart and distant ones at least 30. Omit the middle band. Require at least three near pairs touching each stretch and a median proposed/original distance ratio at most 1.2. A return can close even while local geometry gets worse. On C3-0, in the fourth stretch 77% of distant pairs improved, but the median near ratio was 1.30.
+- **A, direct returns.** Require at least three distant pairs touching the stretch and more than 60% improving.
+- **B, also test the seam.** Where there are fewer than three direct returns, require the same vote on returns spanning the stretch and separately on nearby pairs crossing its boundary. The latter must prefer the proposed poses to restoring that stretch alone. This matters for XCs, where the middle is seen only once. A distant return by itself cannot approve that middle.
+- Link adjacent stretches if switching at their seam could change the measured step by 1° or 1 mm at either observed centre. Recheck mixed placements after withdrawals until the selection stops changing. Never interpolate a replacement pose. If no shape stretch survives, fall back to D on the original input. Never mix a partial turntable fit with discards dependent on the full fit. When the pictures cannot be used, retain the previous guard. When the pictures select placements, do not refit those placements afterwards.
+- The eight letters in a mixed cell run from start to finish. A missed the gain on XCs and even exceeded the error allowance on XCs-0. B advanced alone to the held-out runs. The numerical acceptance limits were unchanged.
+
+| Run | D | S | A | B |
+|---|---|---|---|---|
+| C2-0 | 0.549 / 2.344 / +0.000 | 0.838 / 2.187 / +2.132 | D 0.549 / 2.344 / +0.000 | D 0.549 / 2.344 / +0.000 |
+| C3-0 | 0.353 / 0.588 / +0.201 | 1.177 / 2.566 / +3.126 | D 0.353 / 0.588 / +0.201 | D 0.353 / 0.588 / +0.201 |
+| C3-11 | 1.265 / 2.062 / +0.000 | 1.052 / 2.498 / +2.714 | D 1.265 / 2.062 / +0.000 | D 1.265 / 2.062 / +0.000 |
+| C3-29 | 0.325 / 0.593 / +0.413 | 1.130 / 2.458 / +2.755 | D 0.325 / 0.593 / +0.413 | D 0.325 / 0.593 / +0.413 |
+| C3-53 | 0.326 / 0.553 / +0.304 | 1.279 / 2.850 / +3.694 | D 0.326 / 0.553 / +0.304 | D 0.326 / 0.553 / +0.304 |
+| C60-0 | 0.415 / 0.613 / +0.000 | 0.415 / 0.613 / +0.000 | D 0.415 / 0.613 / +0.000 | D 0.415 / 0.613 / +0.000 |
+| XC-0 | 0.586 / 1.207 / +0.239 | 0.450 / 0.942 / +0.283 | S 0.450 / 0.942 / +0.283 | S 0.450 / 0.942 / +0.283 |
+| XC-11 | 0.614 / 1.102 / +0.352 | 0.448 / 0.955 / +0.277 | S 0.448 / 0.955 / +0.277 | S 0.448 / 0.955 / +0.277 |
+| XC-29 | 0.583 / 1.117 / +0.434 | 0.449 / 0.979 / +0.244 | S 0.449 / 0.979 / +0.244 | S 0.449 / 0.979 / +0.244 |
+| XC-53 | 0.568 / 1.145 / +0.282 | 0.444 / 0.971 / +0.258 | S 0.444 / 0.971 / +0.258 | S 0.444 / 0.971 / +0.258 |
+| XCs-0 | 0.478 / 0.859 / +0.710 | 0.447 / 0.565 / +0.478 | SLLLLLLS 0.623 / 0.961 / +0.320 | S 0.447 / 0.565 / +0.478 |
+| XCs-11 | 0.605 / 0.843 / +0.397 | 0.442 / 0.571 / +0.236 | D 0.605 / 0.843 / +0.397 | S 0.442 / 0.571 / +0.236 |
+| XCs-29 | 0.496 / 0.712 / +0.487 | 0.451 / 0.578 / +0.316 | D 0.496 / 0.712 / +0.487 | S 0.451 / 0.578 / +0.316 |
+| XCs-53 | 0.501 / 1.058 / +0.498 | 0.447 / 0.572 / +0.242 | D 0.501 / 1.058 / +0.498 | S 0.447 / 0.572 / +0.242 |
+
+### Handheld check
+
+Keep the existing isolated-turn rejection. Group the remaining moves at safe seams. For groups moving any surface more than 3 mm, require three pairs, over 60% improving and a median improvement over 0.1 mm. Each large move needs an endpoint within three indices in the same group. Re-evaluate the groups against the actual retained neighbours. A doubtful move reverts to the stored pose. A frame already set aside remains out.
+
+HC1 stored, actual worker, both variants share the handheld rule. The 792–819 group had 18 qualifying pairs but lacked coverage at three large moves. The 821–833 group had six pairs and adequate coverage. The seam at 820–821 changed the step by 0.37 mm at the observed centres. The worker moved 764 frames by at least 0.05 mm, set five aside, and kept the 38.23 mm move on 832. The 17.24° spike at 796 stayed discarded at its original pose. Frames 798–800 stayed exactly at their original poses. The worker took 50.77 s for 834 frames.
+
+The following independent picture checks reuse the time-paired exposure matches from the previous report. The compared transforms for these endpoints are unchanged from the indicated live or shape result. These are median gaps in mm. The matcher did not have saved pictures at every keyframe and never consulted these diagnostic exposures.
+
+| Frames | Matches | Live | Original shape | Selected |
+|---|---:|---:|---:|---:|
+| 796–800 | 36 | 4.184 | 14.979 | 796 excluded |
+| 798–799 | 32 | 1.492 | 5.912 | 1.492 |
+| 798–800 | 34 | 1.879 | 6.642 | 1.879 |
+| 799–800 | 80 | 0.567 | 0.971 | 0.567 |
+| 823–832 | 21 | 9.781 | 0.583 | 0.583 |
+| 829–832 | 36 | 2.301 | 0.585 | 0.585 |
+
+There is a cost. On 797–798 the original shape proposal reduced 3.818 to 0.644 mm across 29 matches. Reverting the group gives up that improvement.
