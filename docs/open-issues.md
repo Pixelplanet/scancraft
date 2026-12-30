@@ -2100,7 +2100,11 @@ coverage 96.6-97.6 %. Old recordings replay with the old rule (capture-record sw
 - Open: whether real turntable recordings vary as much (no real recording with a wall behind the
   platter was tried); the still-check design (drop what does not turn with the part) is not
   implemented and remains the answer for scenery inside the swept circle; the contact-band cost
-  (report section 3) and its mitigation idea (section 6).
+  (report section 3) is root-caused in report section 6 — the 3 mm plane-margin band above the
+  adopted plane is excluded by the existing `above_base`/`contains` anti-slide rule
+  (`crates/scancraft-pipeline/src/lib.rs:1399`), not by the retry; keeping a part's foot band would
+  readmit the disc top into the model, so it is an owner trade-off left open (the base-based
+  mitigation measured byte-identical and was reverted).
 
 ### 4.29 Turntable + Color: with the object outside the depth range the pass follows the still background (2026-12-29) — open
 

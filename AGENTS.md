@@ -1766,5 +1766,7 @@ driver 71 + revopoint 213, app 1013 passed, Windows cross-check exit 0. No Windo
   129 bad frames). 4.28: all eight switch times R 147-148, centre on axis, plane on disc top, background 0 %, coverage 96.6-97.6 %.
   Benchmark seed 5: feature-table-normal/uneven/held lost 131/137/134 -> 0 frames, coverage -> 100 %; 35 of 39 cases bit-identical to base;
   seed 1 no limit crossed. Open: Color's desk-taken fault, feature-step's offset in the feature-poor stretch (tracking track), wide-part
-  and desk60 pre-existing faults, the contact-band cost (~1.2-1.6 % of cells in four std Feature rows) and its mitigation idea, no real
-  recording with a wall behind the platter tried.
+  and desk60 pre-existing faults, no real recording with a wall behind the platter tried. The contact-band cost (~1.2-1.6 % of cells in
+  four std Feature rows) is root-caused (report section 6): the 3 mm plane-margin band above the adopted plane is excluded by the existing
+  `above_base`/`contains` anti-slide rule (`lib.rs:1399`), not by the retry — keeping it would readmit the disc top into the model; the
+  base-based mitigation measured byte-identical and was reverted. Owner trade-off, left open.
