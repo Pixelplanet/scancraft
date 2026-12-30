@@ -225,3 +225,33 @@ normals, so this hits old data only.
   minimum, so no preview is up and filled points render as ordinary points until the next mark —
   with the Delete action they show teal while the tool sits idle. Making filled points teal
   whenever the tool is open, preview or not, is an open point (open-issues §4.14).
+
+## Screenshots (all looked at; the committed ones in `docs/design/repair-points/`)
+
+Taken in one `--auto` run on the simulator demo project (`--demo-project`, its fake RGB keyframes
+stripped in a scratch copy so the vertex shading shows the points' own grey instead of the demo's
+orange ellipse), Xvfb + llvmpipe, 1600x1000 unless noted. The card in its states:
+
+- `S01_flatten_auto.png` — Flatten with **Auto**: the marked disc orange on the grey model,
+  "Moves 424 points, median 0.01, largest 0.09 mm", the pass behind listed under "Left as it is
+  (too few marks to flatten)".
+- `S04_smooth.png` — **Smooth** with Strength 4: "Moves 425 points, median 0.01, largest 0.07 mm".
+- `S05_fill_refusal.png` — **Fill Gap** on marks that span two faces: "The marked points face
+  different ways: mark one gap at a time." in the card and the status bar.
+- `S06_delete.png` — **Delete**: the red band through the shader's mark pass, "Deletes 5,087 of
+  90,014 points" with per-pass counts; the lit shading is kept (this cloud has no filled points).
+- `S07_brush_kept.png` — after closing and reopening the tool: Brush mode, **Size 40 px kept for
+  the session**, the marks dropped.
+- `S08_dome_refusal.png` — Flatten (Plane) on the dome: "The marked points are not flat: they bend
+  3.01 mm off the best plane. Mark a smaller area or choose Cylinder."
+- `S09_after_apply.png` — after Apply: the tool **stays open**, "Marked 0 points", the status bar
+  names the move ("Pass 1: moved 424 points, median 0.01, largest 0.09 mm").
+- `S10_fill_preview.png` — Fill Gap round a hole deleted first: the ring marks orange, the 375 new
+  points **teal** inside, "Fills with 375 new points".
+- `S11_fill_applied.png` — after the fill's Apply, with Delete and no marks: the filled disc still
+  teal while the tool sits idle, "Deletes 0 of 90,023 points" (the pass grew by the 375 points).
+- `S12_narrow.png` — 1100x700 window: "Rectangle" and all four action names fully visible in their
+  rows.
+
+Also taken and looked at, not committed to keep the folder small: `S02_flatten_plane.png` and
+`S03_flatten_cylinder.png` (the Plane / Cylinder rows, both previewing on the flat spot).
