@@ -157,7 +157,7 @@ fn window(light: LightSource) -> (f32, f32) {
     }
 }
 
-fn run(spec: &Spec) -> Outcome {
+fn run(spec: &Spec, full_depth: bool) -> Outcome {
     let motion = MockMotion {
         turntable_step_rad: spec.deg_per_frame.to_radians(),
         ..spec.motion
@@ -174,7 +174,8 @@ fn run(spec: &Spec) -> Outcome {
         ..ScanConfig::default()
     };
     let (lo, hi) = spec.range;
-    let mut pipeline = pipeline_with(&config, lo, hi, &PipelineOptions::default()).unwrap();
+    let options = PipelineOptions { turntable_region_full_depth: full_depth, ..PipelineOptions::default() };
+    let mut pipeline = pipeline_with(&config, lo, hi, &options).unwrap();
     if let Some(ms) = spec.switch_ms {
         pipeline.replay_turntable_at(ms);
     }
@@ -201,13 +202,18 @@ fn run(spec: &Spec) -> Outcome {
         if dropped.as_ref().is_some_and(|d| d[k]) {
             continue;
         }
+        let t_frame = std::time::Instant::now();
         let mut frame = MockDevice::scan_frame(&config, &motion, i);
+        let t_render = t_frame.elapsed();
         if spec.seed > 0 {
             noise::apply(&mut frame, spec.seed, i - 1);
         }
         let Some(status) = pipeline.process(&frame, &mut tracker) else {
             continue;
         };
+        if std::env::var_os("PROBE_TRACE").is_some() {
+            eprintln!("  frame {i}: render {:.0} ms, process {:.0} ms", t_render.as_millis(), t_frame.elapsed().as_millis());
+        }
         if status.state == TrackingState::Lost {
             if i >= anchor_from {
                 lost += 1;
@@ -380,10 +386,20 @@ fn main() {
     let mut seeds = vec![1u64, 2, 3, 4, 5];
     let mut speeds = vec![4.0f32, 1.0, 0.5];
     let mut jobs = 1usize;
+    let mut near_override: Option<f32> = None;
+    let mut frames_override: Option<u64> = None;
+    let mut modes: Option<String> = None;
+    let mut lights: Option<String> = None;
+    let mut full_depth = false;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
             "--only" => only = args.next().unwrap_or_default(),
+            "--near" => near_override = args.next().and_then(|s| s.parse().ok()),
+            "--frames" => frames_override = args.next().and_then(|s| s.parse().ok()),
+            "--modes" => modes = Some(args.next().unwrap_or_default()),
+            "--lights" => lights = Some(args.next().unwrap_or_default()),
+            "--full-depth" => full_depth = true,
             "--seeds" => {
                 seeds = args
                     .next()
@@ -443,9 +459,9 @@ fn main() {
                             continue;
                         }
                         let frames = match deg {
-                            d if d >= 4.0 => 90,
-                            d if d >= 1.0 => 200,
-                            _ => 360,
+                            d if d >= 4.0 => 45,
+                            d if d >= 1.0 => 90,
+                            _ => 120,
                         };
                         specs.push(Spec {
                             name,
@@ -464,6 +480,22 @@ fn main() {
         }
     }
     specs.retain(|s| s.name.contains(&only));
+    if let Some(m) = &modes {
+        specs.retain(|s| m.contains(format!("{:?}", s.tracking).as_str()));
+    }
+    if let Some(l) = &lights {
+        specs.retain(|s| l.contains(format!("{:?}", s.light).as_str()));
+    }
+    if let Some(f) = frames_override {
+        for s in specs.iter_mut() {
+            s.frames = f;
+        }
+    }
+    if let Some(near) = near_override {
+        for s in specs.iter_mut() {
+            s.range.0 = near;
+        }
+    }
     eprintln!("{} runs", specs.len());
     let next = std::sync::atomic::AtomicUsize::new(0);
     let specs = &specs;
@@ -473,7 +505,9 @@ fn main() {
             s.spawn(move || loop {
                 let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let Some(spec) = specs.get(i) else { break };
-                let o = run(spec);
+                let t0 = std::time::Instant::now();
+                let o = run(spec, full_depth);
+                eprintln!("{}|{:?}|{:?}|s{}|{}deg took {:.1}s", spec.name, spec.tracking, spec.light, spec.seed, spec.deg_per_frame, t0.elapsed().as_secs_f64());
                 let (centre, plane_z, tilt, radius) = match &o.region {
                     Some(r) => {
                         let config = ScanConfig {

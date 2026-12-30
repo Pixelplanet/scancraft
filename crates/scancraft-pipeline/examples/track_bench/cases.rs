@@ -923,6 +923,8 @@ fn setup(
         laser: LaserPlanesChoice::Online,
         ..PipelineOptions::default()
     };
+    // The rules a new pass runs with today (the app's defaults for a new capture).
+    options.turntable_region_full_depth = scancraft_pipeline::turntable_region_full_depth_default(&config);
     if let Some(map) = map {
         options.global_markers = GlobalMarkerStep::Track(map);
     }
@@ -1122,6 +1124,7 @@ pub fn capture_map(scene: &Scene, noisy: bool, run: &RunSettings) -> Result<Capt
     };
     let options = PipelineOptions {
         global_markers: GlobalMarkerStep::CaptureMap,
+        turntable_region_full_depth: scancraft_pipeline::turntable_region_full_depth_default(&config),
         ..PipelineOptions::default()
     };
     let window = motion.window();

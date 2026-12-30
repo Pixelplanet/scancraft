@@ -9,7 +9,7 @@
 
 use crate::{DepthSource, FrameGeometry};
 use glam::{Vec2, Vec3};
-use scancraft_core::{PointCloud, SensorFrame};
+use scancraft_core::{BackProjection, PointCloud, SensorFrame};
 use scancraft_fusion::{cell_components, ransac_plane, refine_plane, CellComponents, NormalOrientation, Plane, PlaneSearch};
 use std::collections::{HashMap, VecDeque};
 
@@ -37,6 +37,12 @@ pub struct TurntableConfig {
     /// Tests only: take the no-support path from the first frame and never retry (whole frames
     /// are registered, platter and desk stay in depth), as on a live NoSupport pass.
     pub force_no_support: bool,
+    /// The depth window the region estimate sees, wider than the capture window: the platter's
+    /// near rim can lie nearer than the window's near limit, and without it the plane fits
+    /// whatever the windowed points show (open-issues 4.28). `None` (the default): the estimate
+    /// sees the windowed cloud only, as every pass captured before the rule did. Set by
+    /// `pipeline_with` from `PipelineOptions::turntable_region_full_depth`.
+    pub estimate_window_mm: Option<(f32, f32)>,
 }
 
 impl Default for TurntableConfig {
@@ -51,6 +57,7 @@ impl Default for TurntableConfig {
             max_radius_mm: 250.0,
             min_up: 0.3,
             force_no_support: false,
+            estimate_window_mm: None,
         }
     }
 }
@@ -1567,6 +1574,16 @@ impl TurntableFilter {
             self.pool.extend(samples(&geometry.cloud, POOL_POINTS));
             if search == Search::Dense {
                 self.rim_pool.extend(samples(&geometry.cloud, RIM_POOL_POINTS));
+            }
+            // The estimate also sees the depth the capture window cuts away: the platter's near
+            // rim can lie nearer than the window's near limit. Only the estimate sees these
+            // points; the crop still applies to the windowed cloud.
+            if let (Some(depth), Some((near, far))) = (&geometry.depth, self.config.estimate_window_mm) {
+                let wide = depth.to_point_cloud_with(&BackProjection { min_mm: near, max_mm: far, edge: None });
+                self.pool.extend(samples(&wide, POOL_POINTS));
+                if search == Search::Dense {
+                    self.rim_pool.extend(samples(&wide, RIM_POOL_POINTS));
+                }
             }
             self.pooled_frames += 1;
             if !retrying && self.pooled_frames < self.config.init_frames.max(1) {

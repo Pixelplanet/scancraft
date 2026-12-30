@@ -1804,6 +1804,11 @@ pub struct PipelineOptions {
     /// the pass (`PassMeta::marker_line_pieces`, the optional pass field of the same name) and
     /// the capture record keeps it per session.
     pub marker_line_pieces: bool,
+    /// Turntable capture: the region estimate also sees the depth the capture window cuts away
+    /// (half the near limit), so the platter's near rim is not missing from the plane fit
+    /// (open-issues 4.28). Off by default, as every pass captured before the rule did; the
+    /// capture record keeps it per session (`turntable_region_full_depth`).
+    pub turntable_region_full_depth: bool,
     /// The colour+geometry tracking changes (plan `docs/reports/2026-12-21-colour-geometry-s1.md`).
     /// Off by default; applies only to plain Color tracking (never Feature, Marker or the laser
     /// dots). A pass replays with the version its capture record names.
@@ -1840,6 +1845,18 @@ pub struct PipelineOptions {
 /// tracks on the dot pattern (`docs/reports/2026-12-27-cross-lines-desk.md`).
 pub fn wide_dots_default(config: &ScanConfig) -> bool {
     config.light == LightSource::CrossLines && matches!(config.tracking, TrackingMode::Color | TrackingMode::Feature)
+}
+
+/// Whether a new capture with `config` lets the turntable region estimate see the depth the
+/// capture window cuts away ([`PipelineOptions::turntable_region_full_depth`]): every pass that
+/// can build a turntable filter (Auto included: the filter is built when the switch fires).
+/// `SCANCRAFT_TURNTABLE_REGION_FULL_DEPTH=0` turns the rule off (a comparison run); any other
+/// value leaves the default.
+pub fn turntable_region_full_depth_default(config: &ScanConfig) -> bool {
+    if std::env::var("SCANCRAFT_TURNTABLE_REGION_FULL_DEPTH").as_deref() == Ok("0") {
+        return false;
+    }
+    config.turntable_mode != TurntableMode::HandheldFreeform
 }
 
 /// Whether a new capture with `config` finds its place again by [`PipelineOptions::dot_place`]: every
@@ -2146,11 +2163,16 @@ pub fn pipeline_with(config: &ScanConfig, min_mm: f32, max_mm: f32, options: &Pi
         depth.expect_markers();
     }
     // Turntable capture: only the object on the turntable is tracked and fused.
+    let mut turntable_options = options.turntable.clone();
+    if options.turntable_region_full_depth {
+        // Half the near limit: the platter's near rim can lie nearer than the window (4.28).
+        turntable_options.estimate_window_mm = Some((min_mm * 0.5, max_mm));
+    }
     let depth: Box<dyn DepthSource> = match config.turntable_mode {
         TurntableMode::HandheldFreeform | TurntableMode::Auto => depth,
         TurntableMode::TurntableContinuous | TurntableMode::TurntableStep => {
             let automatic_support = matches!(config.tracking, TrackingMode::Feature | TrackingMode::Color);
-            let mut turntable = options.turntable.clone();
+            let mut turntable = turntable_options.clone();
             if automatic_support {
                 // Decide before registration so a fallback tracks even the first usable frame.
                 turntable.init_frames = 1;
@@ -2240,7 +2262,7 @@ pub fn pipeline_with(config: &ScanConfig, min_mm: f32, max_mm: f32, options: &Pi
             probe: Default::default(),
             recorded_ms: None,
             start: None,
-            config: options.turntable.clone(),
+            config: turntable_options.clone(),
             seed: options.marker_seed.clone(),
         }));
     Ok(PassPipeline {
