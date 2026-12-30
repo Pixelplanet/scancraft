@@ -118,17 +118,15 @@ impl Axis {
     }
 }
 
-/// How far out the part reaches at each height, in the pass's frame
-/// ([`Tracker::set_leave_out_still`](crate::Tracker::set_leave_out_still)).
+/// One stand's radius limit per height, in the pass's frame.
 #[derive(Debug, Clone, PartialEq)]
-pub struct StillLimit {
+struct Bound {
     axis: Axis,
     radius_mm: Vec<f32>,
 }
 
-impl StillLimit {
-    /// Whether `p` may be on the part.
-    pub fn keeps(&self, p: Vec3) -> bool {
+impl Bound {
+    fn keeps(&self, p: Vec3) -> bool {
         let (r, h) = self.axis.place(p);
         height_cell(h).is_none_or(|h| r <= self.radius_mm[h])
     }
@@ -137,11 +135,52 @@ impl StillLimit {
         self.radius_mm.iter().copied().fold(f32::INFINITY, f32::min)
     }
 
-    /// Whether `other` says about the same (what is shown is not worked out again for less).
-    fn is_like(&self, other: &StillLimit) -> bool {
+    fn is_like(&self, other: &Bound) -> bool {
         let level = |h: f32| self.axis.at + self.axis.up * h;
         [-300.0, 0.0].iter().all(|&h| other.axis.place(level(h)).0 < 1.5)
             && self.radius_mm.iter().zip(&other.radius_mm).all(|(a, b)| a == b || (a - b).abs() < 2.0)
+    }
+}
+
+/// How far out the part reaches at each height, in the pass's frame
+/// ([`Tracker::set_leave_out_still`](crate::Tracker::set_leave_out_still)).
+///
+/// When several limits arrive between two polls of a live view, they are combined with
+/// [`and`](Self::and) so that applying the combined limit before appending new points drops every
+/// point hidden by any intermediate limit (even if a later limit widened and re-emitted it),
+/// keeping no duplicates and losing no tighter bound.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StillLimit {
+    bounds: Vec<Bound>,
+}
+
+impl StillLimit {
+    fn one(axis: Axis, radius_mm: Vec<f32>) -> Self {
+        Self { bounds: vec![Bound { axis, radius_mm }] }
+    }
+
+    /// Whether `p` may be on the part.
+    pub fn keeps(&self, p: Vec3) -> bool {
+        self.bounds.iter().all(|b| b.keeps(p))
+    }
+
+    /// Combines two consecutive limits so that only points kept by both stay.
+    pub fn and(mut self, other: Self) -> Self {
+        self.bounds.extend(other.bounds);
+        self
+    }
+
+    fn axis(&self) -> Axis {
+        self.bounds[0].axis
+    }
+
+    fn nearest(&self) -> f32 {
+        self.bounds.iter().map(Bound::nearest).fold(f32::INFINITY, f32::min)
+    }
+
+    /// Whether `other` says about the same (what is shown is not worked out again for less).
+    fn is_like(&self, other: &StillLimit) -> bool {
+        self.bounds.len() == 1 && other.bounds.len() == 1 && self.bounds[0].is_like(&other.bounds[0])
     }
 }
 
@@ -239,7 +278,7 @@ impl StillThings {
 
     /// Whether `p` lies further from the axis of stand `tag` than `radius`.
     pub fn beyond(&self, tag: u8, p: Vec3, radius: f32) -> bool {
-        self.limit(tag).is_some_and(|l| l.axis.place(p).0 > radius)
+        self.limit(tag).is_some_and(|l| l.axis().place(p).0 > radius)
     }
 
     pub fn any(&self) -> bool {
@@ -507,7 +546,7 @@ impl Stand {
                 (limit - CLEARANCE_MM).max(reach[h]) + doubt
             })
             .collect();
-        let limit = StillLimit { axis: mean, radius_mm };
+        let limit = StillLimit::one(mean, radius_mm);
         let before = self.limit.as_ref().map_or(f32::INFINITY, StillLimit::nearest);
         let from = limit.nearest().min(before);
         if from == f32::INFINITY || self.limit.as_ref().is_some_and(|l| l.is_like(&limit)) {

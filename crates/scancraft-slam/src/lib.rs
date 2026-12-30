@@ -1829,6 +1829,13 @@ impl Tracker {
         self.fused.take_new_limit()
     }
 
+    /// [`take_new_points`](Self::take_new_points) and [`take_still_limit`](Self::take_still_limit)
+    /// taken atomically: apply any returned limit to points already in the live view first, then
+    /// append the returned points.
+    pub fn take_new_points_and_limit(&mut self) -> (Vec<Point3D>, Option<StillLimit>) {
+        self.fused.take_new_with_limit()
+    }
+
     /// How many points of the fused surface are left out that way (as of the last merge).
     pub fn still_points_left_out(&self) -> usize {
         self.fused.left_out()

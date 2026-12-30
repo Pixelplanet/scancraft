@@ -575,13 +575,14 @@ fn a_live_view_follows_the_limit() {
             let points: Vec<_> = k.points.iter().map(PackedPoint::unpack).collect();
             t.store_frame(&points, &points[..1], 0.1, 0.0, Some(depth), true);
             t.flush();
-            let new: Vec<Vec3> = t.take_new_points().iter().map(|p| p.position.into()).collect();
+            let (new, limit) = t.take_new_points_and_limit();
+            let new: Vec<Vec3> = new.iter().map(|p| p.position.into()).collect();
             back += limits.last().map_or(0, |l| new.iter().filter(|p| !l.keeps(**p)).count());
-            view.extend(new);
-            if let Some(limit) = t.take_still_limit() {
+            if let Some(limit) = limit {
                 view.retain(|p| limit.keeps(*p));
                 limits.push(limit);
             }
+            view.extend(new);
         }
         (t, view, limits, back)
     };
@@ -596,6 +597,176 @@ fn a_live_view_follows_the_limit() {
     // (Right at the limit a point may be handed out on one side of it and end on the other.)
     assert!(missing * 500 < fused.len(), "{missing} points are not in the view");
     assert!(view.len() <= plain, "{} points shown, {plain} without the rule", view.len());
+}
+
+#[test]
+fn live_view_matches_fused_after_burst_and_coalesced_limits() {
+    use crate::fusion::{FuseJob, Fusion};
+    use crate::surface::{SurfaceFilter, SurfaceModel};
+    let pts: Vec<(Vec3, Vec3)> = (0..16_000).map(|i| {
+        let ix = (i % 160) as f32 - 80.0;
+        let iz = (i / 160) as f32 - 50.0;
+        if i < 4000 {
+            let a = ix * 0.02;
+            (Vec3::new(40.0 * a.sin(), 330.0 - 40.0 * a.cos(), iz), Vec3::new(a.sin(), -a.cos(), 0.0))
+        } else {
+            let x = ix * 1.5;
+            let y = 450.0 + x * 0.35;
+            (Vec3::new(x, y, iz), Vec3::new(0.35, -1.0, 0.0).normalize())
+        }
+    }).collect();
+    // Extra ring of surfels in the (L1, L2] annulus (~109.5..112 mm) that L1 hides and L2 widens back over.
+    let mut pts_band = pts.clone();
+    for k in 0..400 {
+        let a = (k as f32 / 400.0) * std::f32::consts::TAU;
+        for &r in &[109.5f32, 110.5, 111.5, 112.0] {
+            pts_band.push((Vec3::new(r * a.cos(), 330.0 + r * a.sin(), 0.0), Vec3::Z));
+        }
+    }
+    let make_job = |i: usize, drift: Vec3, with_band: bool| {
+        let q = Quat::from_rotation_z(-(i as f32 * 2.0).to_radians());
+        let pose = Transform::from_rotation_translation(q, q * Vec3::new(0.0, -330.0, 0.0) + drift);
+        FuseJob {
+            frame: Some(i as u64),
+            pose,
+            points: if with_band { pts_band.clone() } else { pts.clone() },
+            fill: Vec::new(),
+            later: None,
+            view: None,
+            leave_out_still: true,
+            carve_margin_mm: 1.0,
+            carve_margin_per_mm: 0.0,
+        }
+    };
+    let quant = |p: Vec3| (p * 10.0).round().as_ivec3().to_array();
+    let poll = |fusion: &Fusion, view: &mut Vec<Vec3>| -> bool {
+        let (new, lim) = fusion.take_new_with_limit();
+        let had = lim.is_some();
+        if let Some(lim) = lim {
+            view.retain(|p| lim.keeps(*p));
+        }
+        view.extend(new.into_iter().map(|p| Vec3::from(p.position)));
+        had
+    };
+
+    // 1. Burst under backlog (JOBS_PER_REFRESH skips intermediate refreshes): no points lost or duplicated.
+    {
+        let mut filter = SurfaceFilter::default();
+        filter.enabled = false;
+        let fusion = Fusion::new(SurfaceModel::new(1.5, filter));
+        let mut view = Vec::new();
+        for i in 0..122 {
+            fusion.submit(make_job(i, Vec3::ZERO, i == 10));
+            fusion.flush();
+            assert!(!poll(&fusion, &mut view));
+        }
+        for i in 122..138 {
+            let drift = if i > 123 { Vec3::new(5.5, -4.0, 0.0) } else { Vec3::ZERO };
+            fusion.submit(make_job(i, drift, false));
+        }
+        let t0 = std::time::Instant::now();
+        while t0.elapsed() < std::time::Duration::from_millis(250) {
+            poll(&fusion, &mut view);
+            std::thread::yield_now();
+        }
+        fusion.flush();
+        poll(&fusion, &mut view);
+        let fused_pts: Vec<Vec3> = fusion.lock().points().into_iter().map(|p| Vec3::from(p.position)).collect();
+        let mut fused: Vec<_> = fused_pts.iter().map(|&p| quant(p)).collect();
+        let mut got: Vec<_> = view.iter().map(|&p| quant(p)).collect();
+        fused.sort_unstable();
+        got.sort_unstable();
+        let mut uniq = std::collections::HashSet::new();
+        let dupes = got.iter().filter(|&&k| !uniq.insert(k)).count();
+        let mut view_grid = std::collections::HashSet::new();
+        for &p in &view {
+            let k = (p / 1.0).floor().as_ivec3().to_array();
+            for dx in -1..=1 { for dy in -1..=1 { for dz in -1..=1 {
+                view_grid.insert([k[0]+dx, k[1]+dy, k[2]+dz]);
+            }}}
+        }
+        let far_missing: Vec<Vec3> = fused_pts.iter().copied().filter(|&p| !view_grid.contains(&(p / 1.0).floor().as_ivec3().to_array())).collect();
+        // Every point of `pts_band` (at z = 0, r = 109.5..112.0) that is in `fused` MUST be in `view`,
+        // and `view` must have 0 duplicates!
+        let band_fused: Vec<_> = fused_pts.iter().copied().filter(|p| p.z.abs() < 0.01 && (109.0..113.0).contains(&p.truncate().length())).collect();
+        let band_missing = band_fused.iter().filter(|&&p| !view_grid.contains(&(p / 1.0).floor().as_ivec3().to_array())).count();
+        println!("BURST: view={}, fused={}, dupes={dupes}, band_fused={}, band_missing={band_missing}, far_missing={}", got.len(), fused.len(), band_fused.len(), far_missing.len());
+        assert_eq!(dupes, 0, "burst: {dupes} duplicate points in live view");
+        assert!(band_fused.len() > 200, "expected band surfels in (L1, L2], got {}", band_fused.len());
+        assert_eq!(band_missing, 0, "burst: {band_missing} band surfels missing from live view");
+    }
+
+    // 2. Two limits (L1 tight -> refresh -> L2 wide -> refresh) between two polls: zero duplicates, zero band missing!
+    {
+        let mut filter = SurfaceFilter::default();
+        filter.enabled = false;
+        let fusion = Fusion::new(SurfaceModel::new(1.5, filter));
+        let mut view = Vec::new();
+        for i in 0..122 {
+            fusion.submit(make_job(i, Vec3::ZERO, i == 10));
+            fusion.flush();
+            assert!(!poll(&fusion, &mut view));
+        }
+        // Flush each frame (so refresh runs on BOTH L1 and L2) without polling until frame 145!
+        for i in 122..145 {
+            let drift = if i > 125 { Vec3::new(5.5, -4.0, 0.0) } else { Vec3::ZERO };
+            fusion.submit(make_job(i, drift, false));
+            fusion.flush();
+        }
+        assert!(poll(&fusion, &mut view), "expected combined limit");
+        let fused_pts: Vec<Vec3> = fusion.lock().points().into_iter().map(|p| Vec3::from(p.position)).collect();
+        let mut uniq = std::collections::HashSet::new();
+        let dupes = view.iter().filter(|&&p| !uniq.insert(quant(p))).count();
+        let mut view_grid = std::collections::HashSet::new();
+        for &p in &view {
+            let k = (p / 1.0).floor().as_ivec3().to_array();
+            for dx in -1..=1 { for dy in -1..=1 { for dz in -1..=1 {
+                view_grid.insert([k[0]+dx, k[1]+dy, k[2]+dz]);
+            }}}
+        }
+        let band_fused: Vec<_> = fused_pts.iter().copied().filter(|p| p.z.abs() < 0.01 && (109.0..113.0).contains(&p.truncate().length())).collect();
+        let band_missing = band_fused.iter().filter(|&&p| !view_grid.contains(&(p / 1.0).floor().as_ivec3().to_array())).count();
+        println!("COALESCED: view={}, fused={}, dupes={dupes}, band_fused={}, band_missing={band_missing}", view.len(), fused_pts.len(), band_fused.len());
+        assert_eq!(dupes, 0, "coalesced: {dupes} duplicate points in live view");
+        assert!(band_fused.len() > 200, "expected band surfels in (L1, L2], got {}", band_fused.len());
+        assert_eq!(band_missing, 0, "coalesced: {band_missing} band surfels missing from live view");
+    }
+
+    // 3. Drifting full Pass under fusion backlog (previously produced ~16,000 exact duplicate points
+    //    when limits coalesced between polls).
+    {
+        let mut pass = Pass::of(cylinder(45.0, 90.0));
+        pass.turn = turning(270, 2.0);
+        pass.wrong = Box::new(|i| (Vec3::new(12.0, -9.0, 0.0) * (i as f32 / 180.0), 5.0 * i as f32 / 180.0));
+        let frames: Vec<_> = (0..pass.turn.len()).into_par_iter().filter_map(|i| pass.frame(i)).collect();
+        let mut t = Tracker::with_config(TrackerConfig { fusion_voxel_mm: 0.8, ..Default::default() });
+        t.set_leave_out_still(true);
+        let mut view: Vec<Vec3> = Vec::new();
+        for (idx, (k, depth)) in frames.iter().enumerate() {
+            t.current_pose = k.pose;
+            let pts: Vec<_> = k.points.iter().map(PackedPoint::unpack).collect();
+            t.store_frame(&pts, &pts[..1], 0.1, 0.0, Some(depth), true);
+            let (new, lim) = t.take_new_points_and_limit();
+            if let Some(lim) = lim {
+                view.retain(|p| lim.keeps(*p));
+            }
+            view.extend(new.into_iter().map(|p| Vec3::from(p.position)));
+            if idx % 20 == 19 {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+        t.flush();
+        let (new, lim) = t.take_new_points_and_limit();
+        if let Some(lim) = lim {
+            view.retain(|p| lim.keeps(*p));
+        }
+        view.extend(new.into_iter().map(|p| Vec3::from(p.position)));
+        let mut uniq = std::collections::HashSet::new();
+        let dupes = view.iter().filter(|&&p| !uniq.insert((p * 100.0).round().as_ivec3().to_array())).count();
+        println!("DRIFT_BACKLOG: view={}, dupes={dupes}", view.len());
+        // (At most a handful of surfels whose averaged position moved across the limit edge after report.)
+        assert!(dupes < 20, "drift backlog: {dupes} duplicate points in live view");
+    }
 }
 
 /// Parts that a rule for less than a whole turn may take for something that stands there: pieces of a bowl of

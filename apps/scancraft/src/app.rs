@@ -4015,11 +4015,11 @@ impl ScanCraftApp {
                     }
                 }
             }
-            // What stands still around the part is known now: it goes out of what was shown so far.
+            // What stands still around the part is known now: drop it from what was shown before
+            // appending `u.new_points` (which were already produced after the limit).
             let capturing = matches!(self.capture, Capture::Running | Capture::Paused);
             if let Some((limit, pass)) = u.still_limit.filter(|_| capturing).zip(self.active_pass.and_then(|id| self.passes.iter_mut().find(|p| p.id == id))) {
                 let to_pass = pass.meta.transform.to_mat4().inverse();
-                pass.layer.append(project::place(std::mem::take(&mut u.new_points), &pass.meta.transform));
                 pass.layer.retain(|p| limit.keeps(to_pass.transform_point3(p.position.into())));
                 self.still_left_out = true;
             }

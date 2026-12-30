@@ -1278,10 +1278,18 @@ pub async fn scan_worker_in(
             let _after = scancraft_core::prof::span("worker.after_process");
             history.observe(frame.frame_index, status.as_ref());
             if let Some(status) = status {
-                new_points = tracker.take_new_points();
-                pipeline.colorize(&mut new_points);
-                // (After the points: it says about all of them.)
-                carried_limit = tracker.take_still_limit().or(carried_limit);
+                let (mut pts, new_limit) = tracker.take_new_points_and_limit();
+                pipeline.colorize(&mut pts);
+                if let Some(lim) = new_limit {
+                    // Points still waiting from a dropped send were produced before `lim`: drop
+                    // what `lim` hides, combine `lim` with any carried limit, then append `pts`.
+                    carried_points.retain(|p| lim.keeps(p.position.into()));
+                    carried_limit = Some(match carried_limit.take() {
+                        Some(prev) => prev.and(lim),
+                        None => lim,
+                    });
+                }
+                new_points = pts;
                 if !still_said && tracker.still_points_left_out() > 0 {
                     still_said = true;
                     if let Some(mut log) = capture.as_ref().and_then(|(c, _)| c.lock().ok()) {
