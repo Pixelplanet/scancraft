@@ -482,6 +482,57 @@ fn main() {
             }
         }
     }
+    // Review-finding regression scenes (`docs/reports/2026-12-29-turntable-region.md`, "After the
+    // review"). Finding 1: a low, wide part close to the scanner — the windowed points find the
+    // table, and a retry whose plane tips onto the part's own top must not be taken (it cropped
+    // the part away, coverage 94 -> 19 %). Finding 2: 4.28 with depth noise, where the retry
+    // verifies the right disc but the unverified windowed plane lies nearer.
+    for (name, half, height, off, dist, tracking, seed, frames) in [
+        ("low75x24", 75.0f32, 24.0f32, [-25.0f32, -20.0], 255.0f32, TrackingMode::Marker, 5u64, 20u64),
+        ("low75x24", 75.0, 24.0, [-25.0, -20.0], 255.0, TrackingMode::Marker, 5, 90),
+        ("low75x24", 75.0, 24.0, [-25.0, -20.0], 255.0, TrackingMode::Marker, 1, 20),
+        ("low95x10", 95.0, 10.0, [0.0, 0.0], 270.0, TrackingMode::Marker, 1, 20),
+        ("low75x10", 75.0, 10.0, [0.0, 0.0], 245.0, TrackingMode::Feature, 1, 20),
+        ("low80x10", 80.0, 10.0, [0.0, 0.0], 240.0, TrackingMode::Feature, 5, 20),
+    ] {
+        specs.push(Spec {
+            name,
+            motion: MockMotion {
+                vase_box_mm: [half, height],
+                vase_offset_mm: off,
+                camera_distance_mm: Some(dist),
+                period_ms: 66,
+                table_markers: 13,
+                ..MockMotion::default()
+            },
+            tracking,
+            light: LightSource::FullFieldHd,
+            seed,
+            deg_per_frame: 1.0,
+            frames,
+            switch_ms: None,
+            range: (250.0, 500.0),
+        });
+    }
+    for (seed, dist, switch_ms) in [(2u64, 260.0f32, 660u64), (2, 260.0, 780), (5, 280.0, 780)] {
+        specs.push(Spec {
+            name: "4.28noise",
+            motion: MockMotion {
+                period_ms: 60,
+                table_markers: 26,
+                hand_turn: Some((1, 100_000)),
+                camera_distance_mm: Some(dist),
+                ..MockMotion::default()
+            },
+            tracking: TrackingMode::Marker,
+            light: LightSource::FullFieldHd,
+            seed,
+            deg_per_frame: 1.0,
+            frames: 90,
+            switch_ms: Some(switch_ms),
+            range: (250.0, 500.0),
+        });
+    }
     specs.retain(|s| s.name.contains(&only));
     if let Some(m) = &modes {
         specs.retain(|s| m.contains(format!("{:?}", s.tracking).as_str()));
