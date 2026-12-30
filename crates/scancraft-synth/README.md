@@ -188,7 +188,8 @@ export gives them.
 | `thin_fins` | plate on a table, fins 0.6 / 1.0 / 1.5 / 2.5 mm thick, 12 mm high | all round | both faces of each fin |
 | `own_laser_plate`, `_dome`, `_box`, `_shell` | the parts, views, stickers and checks of `plate_screws_bosses_ribs`, the dome, `box_edges` and `shell_two_pass` as ScanCraft captures them itself: Cross Lines at High Detail (0.3 mm), no table, strays, bias or pass error | dome 1, others 2 | as the original scene, plus the outer-surface numbers |
 | `own_ff_plate`, `_dome`, `_box`, `_shell` | the same with Full-field HD at Standard (0.5 mm) | dome 1, others 2 | as above |
-| `own_ff_dome_fine`, `own_ff_box_fine` | the same at High Detail (0.3 mm) with a quarter more noise: dense and rough together, the only scenes that reach the limit of Reconstruct's support radius | dome 1, box 2 | as above |
+| `own_ff_dome_fine`, `own_ff_box_fine` | the same at High Detail (0.3 mm) with a quarter more noise: dense and rough together; with `own_ff_flat_fine` the only scenes that reach the limit of Reconstruct's support radius | dome 1, box 2 | as above |
+| `own_ff_flat`, `own_ff_flat_quiet`, `own_ff_flat_fine` | a plain plate 100 x 70 x 6 mm, no table or stickers: Full-field HD at Standard, the same with little noise, and at High Detail with a quarter more noise | 1 from above | pits on a flat face and the strip without points at open rims, counted by the example `synth_pits` (no limits in `eval_tests.rs`) |
 | `own_laser_dome_strays` | `own_laser_dome` with lines of strays 0.5-0.95 mm behind the surface that face its way | 1 | pits in Reconstruct (`invented_area_mm2`, loops) |
 
 ### Passes as ScanCraft captures them (`own_*`)

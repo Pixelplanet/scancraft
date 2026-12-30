@@ -998,44 +998,100 @@ fn strays_hanging_off_a_rough_laser_sheet_go() {
     }
 }
 
-/// Two tilted points close behind a closed face, as a rough High Detail scan leaves them, are no wall
-/// of a hole: the free-space test must not open the face down to them.
+/// A few tilted points close behind a closed face, as a rough High Detail scan leaves them, are no
+/// wall of a hole: the free-space test must not open the face down to them, two, three or four together.
 #[test]
 fn tilted_points_behind_a_closed_face_do_not_open_it() {
     use crate::solid::tests_noise::{sheet, Gauss};
     let config = SurfaceConfig { cell_mm: 0.5, ..Default::default() };
-    // Mesh vertices in pits, summed over a few clouds: as it is, without the look at the sheet in
-    // front of the points, and without the free-space test.
-    let mut sums = [0usize; 3];
-    for seed in 61..65 {
-        let mut rng = Gauss(seed);
-        let mut points = sheet(|_, _| 0.0, 40.0, 0.39, 0.2, 1.0, &mut rng);
-        for k in 0..25 {
-            let at = Vec3::new(6.0 + 7.0 * (k % 5) as f32, 6.0 + 7.0 * (k / 5) as f32, 0.0);
-            let a = 2.4 * k as f32;
-            let n = Vec3::new(a.cos(), a.sin(), 0.15).normalize();
-            let side = Vec3::new(-a.sin(), a.cos(), 0.0);
-            for j in 0..2 {
-                points.push((at + side * (0.7 * (rng.uniform() - 0.5)) + n * (0.1 * rng.uniform()) - Vec3::Z * (0.5 + 0.15 * j as f32), n));
+    for strays in [2, 3, 4] {
+        // Mesh vertices in pits, summed over a few clouds: as it is, without the look at the sheet in
+        // front of the points, and without the free-space test.
+        let mut sums = [0usize; 3];
+        for seed in 61..65 {
+            let mut rng = Gauss(seed);
+            let mut points = sheet(|_, _| 0.0, 40.0, 0.39, 0.2, 1.0, &mut rng);
+            for k in 0..25 {
+                let at = Vec3::new(6.0 + 7.0 * (k % 5) as f32, 6.0 + 7.0 * (k / 5) as f32, 0.0);
+                let a = 2.4 * k as f32;
+                let n = Vec3::new(a.cos(), a.sin(), 0.15).normalize();
+                let side = Vec3::new(-a.sin(), a.cos(), 0.0);
+                for j in 0..strays {
+                    points.push((at + side * (0.7 * (rng.uniform() - 0.5)) + n * (0.1 * rng.uniform()) - Vec3::Z * (0.5 + 0.15 * (j % 3) as f32), n));
+                }
+            }
+            let cloud = cloud_of(&points);
+            let deep = |skip: &[&str], config: &SurfaceConfig| {
+                let ((mesh, _), _) = trace::run(skip, || reconstruct(&cloud, config));
+                mesh.vertices.iter().map(|v| Vec3::from(v.position)).filter(|p| (3.0..37.0).contains(&p.x) && (3.0..37.0).contains(&p.y) && p.z < -0.45).count()
+            };
+            let found = [deep(&[], &config), deep(&["field: closed sheets"], &config), deep(&[], &SurfaceConfig { free_space: false, ..config.clone() })];
+            sums.iter_mut().zip(found).for_each(|(s, f)| *s += f);
+        }
+        let [now, before, without] = sums;
+        eprintln!("{strays} strays a spot: {now} vertices in pits, {before} without the look ahead, {without} without the free-space test");
+        assert!(before > 3 * without.max(1), "{strays}: the cloud does not show the fault: {sums:?}");
+        assert!(now < before / 2, "{strays}: {now} vertices in pits, {before} before");
+    }
+}
+
+/// Bores through a plate, `diameter` wide, that lean by `lean` degrees; the wall has points all round.
+/// How many of four spots in each (0.55 of the radius from its axis at the face) the mesh covers: as it
+/// is, without the look at the sheet in front of the wall, and without the free-space test.
+fn covered_bores(diameter: f32, lean: f32, spacing: f32, seed: u64) -> ([usize; 3], usize) {
+    use crate::solid::tests_noise::{sheet, Gauss};
+    let mut rng = Gauss(seed);
+    let r = 0.5 * diameter;
+    let (sin, cos) = lean.to_radians().sin_cos();
+    let axis = Vec3::new(sin, 0.0, -cos);
+    let pitch = 4.0 + diameter;
+    let count = (36.0 / pitch) as usize;
+    let holes: Vec<Vec3> = (0..count * count).map(|k| Vec3::new(4.0 + r + pitch * (k % count) as f32, 4.0 + r + pitch * (k / count) as f32, 0.0)).collect();
+    // The bore meets the face in an ellipse.
+    let in_a_hole = |p: Vec3| holes.iter().any(|h| (p - *h).cross(axis).length() < r - 0.1);
+    let mut points: Vec<(Vec3, Vec3)> = sheet(|_, _| 0.0, 40.0, spacing, 0.02, 1.0, &mut rng).into_iter().filter(|(p, _)| !in_a_hole(*p)).collect();
+    let round = (std::f32::consts::PI * diameter / spacing).ceil() as usize;
+    for h in &holes {
+        for i in 0..round.max(8) {
+            let a = std::f32::consts::TAU * (i as f32 + 0.5) / round.max(8) as f32;
+            let out = Vec3::new(cos * a.cos(), a.sin(), sin * a.cos());
+            for j in 0..6 {
+                let p = *h + out * r + axis * (0.2 + 0.4 * j as f32 + out.z * r / cos);
+                points.push((p, -out));
             }
         }
-        let cloud = cloud_of(&points);
-        let deep = |skip: &[&str], config: &SurfaceConfig| {
-            let ((mesh, _), _) = trace::run(skip, || reconstruct(&cloud, config));
-            mesh.vertices.iter().map(|v| Vec3::from(v.position)).filter(|p| (3.0..37.0).contains(&p.x) && (3.0..37.0).contains(&p.y) && p.z < -0.45).count()
-        };
-        let found = [deep(&[], &config), deep(&["field: closed sheets"], &config), deep(&[], &SurfaceConfig { free_space: false, ..config.clone() })];
-        eprintln!("seed {seed}: {found:?} vertices in pits (as it is, without the look ahead, without the free-space test)");
-        sums.iter_mut().zip(found).for_each(|(s, f)| *s += f);
     }
-    let [now, before, without] = sums;
-    assert!(before > 3 * without.max(1), "the cloud does not show the fault: {sums:?}");
-    assert!(now < before / 2, "{now} vertices in pits, {before} before");
+    let cloud = cloud_of(&points);
+    let covered = |skip: &[&str], free_space: bool| {
+        let ((mesh, _), _) = trace::run(skip, || reconstruct(&cloud, &SurfaceConfig { cell_mm: 0.35, free_space, ..Default::default() }));
+        let spots = holes.iter().flat_map(|h| [Vec3::X, -Vec3::X, Vec3::Y, -Vec3::Y].map(|d| *h + d * (0.55 * r)));
+        spots.filter(|s| mesh_crossings(&mesh, *s, Vec3::Z).iter().any(|t| t.abs() < 0.9)).count()
+    };
+    ([covered(&[], true), covered(&["field: closed sheets"], true), covered(&[], false)], 4 * holes.len())
+}
+
+/// Bores that lean, and small ones: the look at the sheet in front of a wall closes none that is wider
+/// than its disk ([`GOES_ON_REACH`]), and covers little more of the ones a little narrower.
+#[test]
+fn leaning_and_small_bores_stay_open() {
+    for (diameter, lean, spacing) in [(3.0, 25.0, 0.65), (2.0, 25.0, 0.65), (1.5, 20.0, 0.65), (1.5, 0.0, 0.65), (1.2, 0.0, 0.65), (1.05, 0.0, 0.65)] {
+        let mut sums = [0usize; 3];
+        let mut spots = 0;
+        for seed in 81..84 {
+            let (c, n) = covered_bores(diameter, lean, spacing, seed);
+            sums.iter_mut().zip(c).for_each(|(s, f)| *s += f);
+            spots += n;
+        }
+        eprintln!("bores {diameter} mm, lean {lean}, spacing {spacing}: {} of {spots} spots covered, {} without the look ahead, {} without the free-space test", sums[0], sums[1], sums[2]);
+        assert!(sums[0] <= sums[1] + spots / 20, "bores {diameter} mm, lean {lean}: {sums:?} of {spots}");
+        if diameter >= 2.2 * spacing {
+            assert!(sums[0] <= sums[1] + spots / 200, "bores {diameter} mm, lean {lean}: {sums:?} of {spots}");
+        }
+    }
 }
 
 /// Holes of 1.5 mm, a little over two point spacings, stay open: the face beyond the hole is not the
-/// sheet carrying on in front of its wall ([`GOES_ON_REACH`]; at 2.0 two of these holes close, at 3.0
-/// thirteen).
+/// sheet carrying on in front of its wall ([`GOES_ON_REACH`]).
 #[test]
 fn small_holes_between_sparse_points_stay_open() {
     use crate::solid::tests_noise::{sheet, Gauss};

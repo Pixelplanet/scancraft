@@ -394,25 +394,28 @@ impl<'a> Field<'a> {
     }
 
     /// Whether the sheet facing `s` carries on in front of the cross-facing point `i` (normal `n`):
-    /// at least [`GOES_ON_POINTS`] of its points stand above the point and ahead of it, nearer than
-    /// [`Field::goes_on_reach`]. In front of the wall of a hole or of a side face there is no
-    /// sheet: it ends there. A few tilted points of a rough scan under a closed face have the face
-    /// in front of them as well as behind them.
+    /// at least [`GOES_ON_POINTS`] of its points, seen along `s`, lie in the disk that touches the
+    /// point from the front and is [`Field::goes_on_reach`] across. That disk fits into every round
+    /// hole at least as wide, so in front of the wall of such a hole, or of a side face, it is empty.
+    /// A few tilted points of a rough scan under a closed face have the face in front of them as well
+    /// as behind them. A wall that leans under the sheet starts further ahead at its rim: the disk
+    /// moves there with it.
     fn sheet_goes_on(&self, i: usize, n: Vec3, s: Vec3) -> bool {
         let reach = self.goes_on_reach;
         let p = self.grid.p[i];
         let ahead = (n - s * n.dot(s)).normalize_or_zero();
+        let lean = (-n.dot(s)).max(0.0) / (1.0 - n.dot(s).powi(2)).max(0.25).sqrt();
         let margin = 0.25 * self.side_vote;
         let mut found = 0u32;
-        self.grid.around(p, reach.max(self.h), |j| {
+        self.grid.around(p, (reach + self.h * lean).max(self.h), |j| {
             let d = self.grid.p[j] - p;
             let up = d.dot(s);
             if found >= GOES_ON_POINTS || up <= margin || up >= self.h || self.grid.n[j].dot(s) <= 0.5 {
                 return;
             }
-            let along = d - s * up;
+            let along = d - s * up - ahead * (up * lean);
             let a = along.dot(ahead);
-            if a > margin && a < reach && (along - ahead * a).length_squared() < a * a {
+            if a > margin && along.length_squared() < reach * a {
                 found += 1;
             }
         });
@@ -886,13 +889,14 @@ fn refit_normals(grid: &mut PointGrid, radius: f32) {
 /// normal is at most this many times its distance in front (about 70°).
 const FREE_SPACE_CONE: f32 = 3.0;
 
-/// [`Field::goes_on_reach`] in point spacings. Shorter leaves pits in rough flat faces, longer closes
-/// holes: at 1.5 the far side of a 1.5 mm hole counts as the sheet going on (synthetic grille: 1 of
-/// 258 probes lost, at 2.0 21 of them).
-const GOES_ON_REACH: f32 = 1.25;
+/// [`Field::goes_on_reach`] in point spacings: the narrowest hole whose wall is sure to be left alone.
+/// Smaller leaves pits in rough flat faces, larger closes holes (synthetic grille, 1.5 mm holes in
+/// clouds of 0.5-0.65 mm spacing: the first of 258 probes is lost at 2.2).
+const GOES_ON_REACH: f32 = 2.1;
 
-/// Points of the sheet needed in front of a cross-facing point: one alone may be a stray itself.
-const GOES_ON_POINTS: u32 = 2;
+/// Points of the sheet needed in that disk, where a closed one has 3 to 4: one or two may be strays
+/// themselves, or the rounded rim of a real wall (with 2 the outside of `own_ff_shell` gets worse).
+const GOES_ON_POINTS: u32 = 3;
 
 /// Neighbours facing within this cosine of a point's normal take part in its refit.
 const REFIT_FACING: f32 = 0.5;

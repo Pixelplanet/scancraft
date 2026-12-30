@@ -228,7 +228,7 @@ fn main() {
     let free: Vec<&String> = args
         .iter()
         .enumerate()
-        .filter(|(i, a)| !a.starts_with("--") && !a.contains(':') && !(*i > 0 && takes_value.contains(&args[i - 1].as_str())))
+        .filter(|(i, a)| !a.starts_with("--") && !(*i > 0 && takes_value.contains(&args[i - 1].as_str())))
         .map(|(_, a)| a)
         .collect();
     let data = PathBuf::from(free[0]);

@@ -1759,8 +1759,10 @@ driver 71 + revopoint 213, app 1013 passed, Windows cross-check exit 0. No Windo
   (`docs/reports/2026-12-29-mesh-pits.md`). New plain-plate scenes `own_ff_flat` / `_quiet` / `_fine` with ScanCraft's own
   Full-field noise and the tool `synth_pits` (counts pits and rim fringe, re-meshes with a step off). Cause of the pits:
   `Field::free_space` took small clusters of tilted points 0.5-2.5 mm behind a flat face for the wall of a hole. Now such a point
-  does not count when the sheet carries on in front of it (`Field::sheet_goes_on`, 1.25 spacings): `own_ff_flat_fine` 4 -> 0 pits
-  over 0.4 mm, `own_ff_box_fine` 34 -> 10, `perforated_grille` keeps its 258 probes; 18 of 8,507 evaluation numbers a little worse; private Full-field
-  scan 31 -> 20 pits and blisters, 94 -> 53 open edges, laser scans unchanged.
-  Open: the fringe at open rims (the 1.5-spacing band past the last points; trimming it costs scanned surface) and pits at the
+  does not count when the sheet carries on in front of it (`Field::sheet_goes_on`: three points in a disk of 2.1 spacings, after a
+  review found that a first, shorter version missed half of the strays): `own_ff_flat_fine` 4 -> 0 pits over 0.4 mm,
+  `own_ff_box_fine` 34 -> 7, `perforated_grille` keeps its 258 probes; 20 of 3,213 evaluation numbers worse, most of them a little.
+  Private Full-field scans: two rough ones 31 -> 19 and 32 -> 21 pits, open edges halved; one with little noise 35 -> 34; laser
+  scans almost unchanged. So the pits are partly fixed.
+  Open: the pits of the scan with little noise (cause unknown), the fringe at open rims (the 1.5-spacing band past the last points; trimming it costs scanned surface) and pits at the
   foot of steps and bosses.
