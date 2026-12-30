@@ -8,16 +8,16 @@ use scene::Scene;
 
 #[test]
 fn matching_the_cuts_on_a_tray_does_not_settle_a_half_turn() {
-    // The cuts at opposite ends coincide after a half turn. Six feature runs
+    // The cuts at opposite ends coincide after a half turn. The feature runs
     // agree there. At the smaller true overlap the raised mark lines up.
-    let s = Scene::new(0, false);
+    let s = Scene::new(60, false);
     let r = align_robust(&s.passes[1], &s.passes[0], &RobustConfig::default()).unwrap();
     let right = |t: &scancraft_core::Transform| s.error(1, t).within(1., 1.5);
-    if !right(&r.transform()) {
-        let rival = r.ambiguity.expect("the half turn must ask").rival;
-        assert!(right(&rival.alignment.transform));
-        assert!(r.alternatives.iter().any(|c| right(&c.alignment.transform)));
-    }
+    assert!(!right(&r.transform()), "premise: the half turn wins on overlap");
+    let doubt = r.ambiguity.expect("the half turn must ask");
+    assert!(doubt.ratio < RobustConfig::default().ambiguity_ratio, "premise: only the tie on the shared surface asks: {}", doubt.ratio);
+    assert!(right(&doubt.rival.alignment.transform));
+    assert!(r.alternatives.iter().any(|c| right(&c.alignment.transform)));
 }
 
 #[test]

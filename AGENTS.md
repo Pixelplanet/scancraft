@@ -1759,5 +1759,5 @@ driver 71 + revopoint 213, app 1013 passed, Windows cross-check exit 0. No Windo
   Good** (`docs/reports/2026-12-29-align-honest.md`). New sweep `scancraft-align` example `align_honest` (small parts with one
   end missing per pass, pairs and Align All, compared case by case). A rival that is Good itself and fits the shared surface as
   closely as the best placement now makes the result ambiguous below the 0.7 ratio; between two turns of one face, openings
-  settle it only by number. 960 cases: wrong and Good 16 -> 10, right and Good 203 -> 200, +0.5 % time; on unseen cases only 1 of
+  settle it only by number. 960 cases: wrong and Good 16 -> 10, right and Good 203 -> 201, +0.5 % time; on unseen cases only 1 of
   9 wrong ones is caught, because the right placement is mostly not among the candidates (open-issues §2.10).

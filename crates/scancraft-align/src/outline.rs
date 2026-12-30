@@ -276,6 +276,9 @@ pub const SAME_OUTLINE_COVERAGE: f32 = 0.85;
 const SILHOUETTE_SLACK_MM: f32 = 1.5;
 /// Contradicting area up to this counts as none, mm²: the margin the through-openings need too.
 const SILHOUETTE_CLEAN_MM2: f32 = 8.0;
+
+/// Cells of the smaller silhouette below which it says nothing.
+const SILHOUETTE_MIN_CELLS: usize = 500;
 /// A surface at more than 60 degrees to the viewing direction is a side wall (cosine).
 const WALL_COS: f32 = 0.5;
 /// The side wall that ends an outline lies within this many cells of its edge...
@@ -313,21 +316,28 @@ impl Silhouette {
     /// The placement claims that both passes show the same outline, so what they do not share
     /// counts against it. Passes that overlap by half differ rightly and are not judged.
     pub fn judged(&self) -> bool {
-        self.coverage >= SAME_OUTLINE_COVERAGE && self.cells >= 500
+        self.coverage >= SAME_OUTLINE_COVERAGE && self.measured()
     }
 
     /// Nothing in the outlines contradicts this placement, and something does contradict `other`;
     /// never when either is not [`Silhouette::judged`]. Of two placements that are both contradicted
     /// neither beats the other: something other than the part is on the scans, or neither is right.
     pub fn beats(&self, other: &Silhouette) -> bool {
-        self.judged() && other.judged() && self.keeps_ends_better(other)
+        self.judged() && other.judged() && self.contradicting_mm2 < SILHOUETTE_CLEAN_MM2 && other.contradicting_mm2 >= self.contradicting_mm2 + SILHOUETTE_CLEAN_MM2
     }
 
-    /// [`Silhouette::beats`] however little `other` shares: it pushes one pass past an end of the part
-    /// that the other pass has seen, and this placement does not. A quarter turn of a flat plate does
-    /// that. A scan that only stops there has no side wall and says nothing.
+    /// There was enough outline to look for contradictions; without that `contradicting_mm2` is 0.
+    pub fn measured(&self) -> bool {
+        self.cells >= SILHOUETTE_MIN_CELLS
+    }
+
+    /// `other` pushes one pass past an end of the part that the other pass has seen, and this placement
+    /// does not, or far less: a rough scan of a right placement contradicts itself a little too. A quarter
+    /// turn of a flat plate does that. A scan that only stops there has no side wall and says nothing.
+    /// Unlike [`Silhouette::beats`] it does not ask how much the two share; both have to be
+    /// [`Silhouette::measured`].
     pub fn keeps_ends_better(&self, other: &Silhouette) -> bool {
-        self.contradicting_mm2 < SILHOUETTE_CLEAN_MM2 && other.contradicting_mm2 >= self.contradicting_mm2 + SILHOUETTE_CLEAN_MM2
+        other.contradicting_mm2 >= (3.0 * self.contradicting_mm2).max(self.contradicting_mm2 + SILHOUETTE_CLEAN_MM2)
     }
 }
 
@@ -397,7 +407,7 @@ pub fn silhouette_match(source: &[Oriented], target: &[Oriented], transform: &Tr
     let shared = s.cells.iter().zip(&t.cells).filter(|(a, b)| **a && **b).count();
     let area = |cells: usize| cells as f32 * cell * cell;
     let mut seen = Silhouette { contradicting_mm2: 0.0, unshared_mm2: area(only_s.count() + only_t.count()), coverage: shared as f32 / a.max(b).max(1) as f32, cells: a.min(b) };
-    if seen.cells >= 500 && seen.unshared_mm2 >= SILHOUETTE_CLEAN_MM2 {
+    if seen.measured() && seen.unshared_mm2 >= SILHOUETTE_CLEAN_MM2 {
         let walls = |points: &[Oriented], transform: &Transform| Walls::new(points, transform, n, cell, origin, t.w, t.h);
         let (s_walls, t_walls) = (walls(source, transform), walls(target, &Transform::default()));
         seen.contradicting_mm2 = area(contradicting(&only_s, &s, &s_walls, &t, &t_walls) + contradicting(&only_t, &t, &t_walls, &s, &s_walls));
@@ -809,5 +819,18 @@ mod tests {
         let tops: Vec<Oriented> = bar.iter().copied().filter(|(_, n)| n.z > 0.5).collect();
         let (right, turned) = both_ways(&tops, &tops);
         assert!(turned.unshared_mm2 > 100.0 && turned.contradicting_mm2 == 0.0 && !right.beats(&turned), "{turned:?}");
+    }
+
+    #[test]
+    fn a_little_contradiction_does_not_hide_a_quarter_turn() {
+        let seen = |contradicting_mm2: f32| Silhouette { contradicting_mm2, unshared_mm2: 2000.0, coverage: 0.5, cells: 4000 };
+        assert!(seen(0.0).keeps_ends_better(&seen(9.0)));
+        assert!(!seen(0.0).keeps_ends_better(&seen(7.0)));
+        // A rough scan of the right placement: 20 mm², the quarter turn 1500.
+        assert!(seen(20.0).keeps_ends_better(&seen(1500.0)));
+        assert!(!seen(20.0).keeps_ends_better(&seen(40.0)));
+        // Never the ranking: these two share too little to be judged.
+        assert!(!seen(0.0).beats(&seen(1500.0)));
+        assert!(!Silhouette::NONE.measured());
     }
 }
