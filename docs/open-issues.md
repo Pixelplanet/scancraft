@@ -2107,6 +2107,17 @@ The turntable's axis stood 248 mm from the scanner, so the part (radius 86 mm) c
 200 mm the mode measures from; a white cup behind it gave 76 % of all points. The pose was right for 25 s, then followed the cup: from
 30 to 57 s every frame counted as tracking while the angle ran 20 to 80 degrees behind the platter, and all of it was fused; 1,127 of
 2,647 frames were lost. The same part with the axis at 318 mm (2026-12-20, cup 49 % of the points) lost none of 1,675. With everything
-beyond 400 mm cut off in a replay the pass is lost almost entirely, so a crop of the background does not save a part that stands
-too near. Open: (1) say it while scanning: once the axis is known, axis distance minus part radius against the near limit ("Move the scanner
+beyond 315 mm cut off in a replay (cup and cube gone) the first 30 s keep 44 of 583 frames, so a crop of the background does not save a
+part that stands too near. Open: (1) say it while scanning: once the axis is known, axis distance minus part radius against the near limit ("Move the scanner
 about 7 cm back"); today only frames that are mostly too near are held (184 here). (2) the still-background notice leaves Hybrid HD out.
+
+**Third real case (same day, scanner moved back: axis at 322 mm, tilt 20 degrees, cup taken away).** Only a cube of about 4 cm was left
+standing beside the turntable, at 375-400 mm: 18 % of the points. It was enough: 556 of 2,528 frames tracked, the angle ran at 1.9 instead
+of 4.2 degrees per second from the first second. A replay with everything beyond 370 mm cut off tracks 2,491 of 2,528, so here the still
+crop is the remedy, and it has to work from the first seconds, before the poses are right.
+**What is left then is a silent slip:** in the 16 s in which the controller's dark back faces the scanner (3,500 points on the part, 18,000
+from the front) the angle advances at 1.0-2.6 degrees per second while every frame counts as tracking; 37 degrees are missing, and again one
+turn later. The lamp does not cost points there (one turn each: 9,700 with, 9,400 without; back 3,500 and 3,200). On 2026-12-20 the same cube
+stood on the turntable below that back and turned with it: never fewer than 8,900 points, no slip. Open: (3) a frame whose shape fit can
+slide must be dropped or corrected, not fused; a Feature pass that records colour now has the same lit pictures as a Color pass to check
+the turn with.
