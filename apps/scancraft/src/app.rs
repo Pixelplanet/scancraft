@@ -8410,12 +8410,12 @@ pub(crate) mod tests {
         // A healthy recording leaves the viewport clean: the dock and the status bar say it.
         assert_eq!(alert(Some(TrackingState::Tracking), false), None);
         // Without a table the scan is fine once what stands still is left out: a quiet line says it.
-        let (mut app, ctx) = capturing_app();
+        let (mut app, _) = capturing_app();
         app.tracking = Some(tracking_status(TrackingState::Tracking));
         app.turntable_state = Some(scancraft_pipeline::TurntableState::NoSupport);
         app.still_left_out = true;
-        alert_frames(&mut app, &ctx, 1440.0, 900.0);
-        assert_eq!((app.viewport_alert.clone(), app.viewport_pill.clone().map(|p| p.1)), (None, Some(crate::model::TURNTABLE_STILL_LEFT_OUT.to_string())));
+        let notice = crate::ui_viewport::viewport_notice(&app, &scancraft_ui::Tokens::get());
+        assert!(matches!(notice, Some(crate::ui_viewport::Notice::Pill(_, text)) if text == crate::model::TURNTABLE_STILL_LEFT_OUT));
         assert_eq!(alert(None, false), None);
     }
 
