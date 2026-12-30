@@ -55,7 +55,7 @@ The output `check-pass-ID.json` includes the elapsed worker time, both decisions
 
 Stored and replayed trajectories and the D, SD and DSD outputs matched frame for frame. The order explains the discrepancy. D accepted a correction with 65 loops. After shape, 56 remained and the hidden-loop check rejected a further correction. With D first, shape still moved the pass and the second D failed on hidden loops with 59 loops. The original SD result moved 825 of 834, set aside four and reported 38.23 mm / 17.24° maximum.
 
-The end contains both a rescue and a bad placement. I matched image features independently using reciprocal SIFT matches with a 0.75 ratio, retaining features with measured depth within four pixels at each end. I back-projected with colour calibration and compared the median distance between corresponding points under the different poses. Stored picture pairs cover the tail. For the largest turn I used the original time-paired colour exposures because there is no saved picture on that exact keyframe. The frame at 297005 ms pairs with colour at 297008 ms. These are correspondences, not surveyed ground truth. They use independent texture but share the depth measurements.
+The end contains both a rescue and a bad placement. I matched image features independently using reciprocal SIFT matches with a 0.75 ratio, retaining features with measured depth within four pixels at each end. I back-projected with colour calibration and compared the median distance between corresponding points under the different poses. Stored picture pairs cover the tail. For the largest turn and the exact maximum displacement I used the original time-paired colour exposures because there is no saved picture on that exact keyframe. The frame at 297005 ms pairs with colour at 297008 ms. These are correspondences, not surveyed ground truth. They use independent texture but share the depth measurements.
 
 | Stored indices | Matches | Live mm | D mm | SD mm | DS mm |
 |---|---:|---:|---:|---:|---:|
@@ -64,6 +64,11 @@ The end contains both a rescue and a bad placement. I matched image features ind
 | 796–800 | 36 | 4.184 | 4.184 | 14.979 | 22.206 |
 | 821–829 | 16 | 8.025 | 8.025 | 0.931 | 2.088 |
 | 823–829 | 17 | 11.560 | 11.560 | 0.585 | 0.723 |
+| 823–832 | 21 | 9.781 | 9.781 | 0.583 | 0.666 |
+| 824–832 | 25 | 9.431 | 9.431 | 0.884 | 0.914 |
+| 829–832 | 36 | 2.301 | 2.301 | 0.585 | 0.616 |
+
+The two maxima belong to different frames. **Keep the 38.23 mm move on 832** (8.86°). It restores agreement with earlier pictures, including 823 and 824. **Set aside 796**, the 17.24° turn (28.44 mm). Its texture disagrees on both sides.
 
 Frame 796 turned 12.83° away and 11.17° back between consecutive poses after shape, against 0.81° and 1.00° before. Do not assign it an interpolated place. The handheld guard sets aside a newly introduced reversal only within one session, across three kept frames spanning at most 200 ms. Both legs must exceed 8°, four times the larger original step and twice the new end-to-end turn. These are conservative engineering heuristics based on the observed failure. They do not prove every other correction. In particular 798–800 also worsened (34 matches, 1.879 to 6.642 mm). The guard cannot detect a whole group moving together incorrectly.
 
@@ -202,3 +207,23 @@ Seconds on this laptop under variable contention. D includes its own rebuild if 
 | XCs-71 | 535 | 63.1 | 66.2 | 0.9 | 18.2 | 85.3 | 159.5 |
 
 The time target was missed. Only 11 of the 44 original SD runs were within 60 seconds per 1,000. For stored HC2, shape alone took 154.2 s, colour 3.8 s and the remaining work 28.1 s. The first held-out seed overlapped multiple competing CPU and memory intensive jobs. C3-7 shape took 367.6 s versus 34.8 s on development C3-29. A veto still pays for shape. It saves the rebuild only if drift also leaves the pass alone. No claim of a speed-up.
+
+## Release verification
+
+The production worker checked a separate copy of the stored HC1 pass without raw files. It moved 824 frames, set aside five and declined the subsequent drift correction. Comparing all 834 JSON frame records with the original SD result, only 796 changed. It is now discarded with its stored pose. The largest kept turn fell to 9.28°. The largest surface move remains 38.23 mm. The worker took 59.78 seconds, or 71.7 seconds per 1,000, over the target.
+
+All five production Feature replays gave the dark-picture message. Every transform and discard flag was identical before and after the check.
+
+| Replay | Stored | Worker seconds | Seconds per 1,000 |
+|---|---:|---:|---:|
+| F2 | 421 | 17.65 | 41.9 |
+| F3 | 763 | 35.54 | 46.6 |
+| F75 | 457 | 18.73 | 41.0 |
+| XF | 1,041 | 29.18 | 28.0 |
+| XFs | 572 | 14.02 | 24.5 |
+
+- Release app suite with discovery skipped and 12 test threads gave 1,305 passed, 11 timeouts, 42 ignored and two filtered. Ten timeouts waited on simulated capture and one on alignment. All 11 passed on exact serial retry with unchanged time limits. The separate end-to-end integration test passed. There was no fully green parallel run.
+- Both headless paths, the isolated reversal, the sparse turntable veto and the brightness test ran in the app suite. The production release build succeeded. No scanner or window test.
+- The targeted release pipeline HH_PRINT rerun still fails at the original p95 assertion, 1.646 to 0.886 mm against a maximum of 0.823 mm. The later assertions in that test were not reached. No other pipeline tests were run in this round.
+
+**Owner decision** — Keep the conservative turntable veto even where it gives up some improvement, until the shape check can verify the rotation independently? I recommend yes.
