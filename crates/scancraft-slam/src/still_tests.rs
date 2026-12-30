@@ -401,6 +401,30 @@ fn a_scanner_raised_or_lowered_along_the_axis_starts_a_new_stand() {
     pass.check("lowered along axis (tracker)").whole("lowered along axis (tracker)", 0.5);
 }
 
+#[test]
+fn an_off_axis_black_cup_loses_nothing() {
+    // A black mug shifted 12 mm off the axis (white inside): lost 19 % in `judge` and 17 % in `check`
+    // before radius-dependent ALONG_TURN, normal agreement on `again`, and full-window steady gating.
+    let mut mug = Pass::of(Box::new(|p| cup(p - Vec3::X * 12.0, 60.0, 70.0)));
+    mug.black = Box::new(white_inside);
+    mug.elevation_deg = 25.0;
+    mug.judge(&(0..0)).whole("off-axis black mug (judge)", 0.65);
+    mug.check("off-axis black mug (tracker)").whole("off-axis black mug (tracker)", 0.65);
+
+    // Also an off-axis hollow cylinder whose entire outside is black (lost 74 % in `judge`, 75 % in `check`).
+    let mut cyl = Pass::of(Box::new(|p| {
+        let q = p - Vec3::X * 12.0;
+        tube(q, 56.0, 0.0, 70.0).max(-tube(q, 52.0, -5.0, 75.0))
+    }));
+    cyl.black = Box::new(|p, n| {
+        let q = p - Vec3::X * 12.0;
+        q.truncate().dot(n.truncate()) > -0.3 * q.truncate().length()
+    });
+    cyl.elevation_deg = 22.0;
+    cyl.judge(&(0..0)).whole("off-axis black cylinder (judge)", 0.65);
+    cyl.check("off-axis black cylinder (tracker)").whole("off-axis black cylinder (tracker)", 0.65);
+}
+
 /// The shown points, sorted.
 fn shown(t: &Tracker) -> Vec<[i32; 3]> {
     let mut points: Vec<_> = t.fused_points().iter().map(|p| (Vec3::from(p.position) * 100.0).round().as_ivec3().to_array()).collect();

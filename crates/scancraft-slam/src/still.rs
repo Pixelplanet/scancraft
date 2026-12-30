@@ -57,10 +57,15 @@ const MOVED_MM: f32 = 30.0;
 const LIMIT_FROM_DEG: f32 = 240.0;
 /// So many steady cells next to each other are looked at together.
 const TOGETHER: u32 = 3;
-/// From this share of a normal along the turn on, the surface is not round about the axis. (What turns and yet stays
-/// in a cell of 5 mm for four fifths of 40 degrees has less at 45 mm from the axis, where cells begin to count, and
-/// further out less still.)
+/// From this share of a normal along the turn on, the surface is not round about the axis. What turns and
+/// stays in a cell of 5 mm for four fifths of a 40-degree window in 5-degree bins can span as little as
+/// 25 degrees (0.44 rad), so its share along the turn can reach `CELL_MM / (r * 0.44)`. With a quarter of
+/// margin that is [`along_turn`]: ~0.32 at 45 mm, ~0.24 at 60 mm, and 0.2 from 71 mm on.
 const ALONG_TURN: f32 = 0.2;
+/// Minimum span (radians) that four fifths of a 40-degree window in 5-degree bins can cover (~25 degrees).
+const MIN_STEADY_SPAN_RAD: f32 = 0.44;
+/// Mean normals of two stretches of the same steady cell must agree within this, degrees.
+const SAME_NORMAL_DEG: f32 = 20.0;
 /// Steady cells spread over this many degrees (rms), about a quarter of what they cover, show whether they are of a flat
 /// thing: 1 is flat, 0 round.
 const FLAT_FROM_DEG: f32 = 4.0;
@@ -363,20 +368,38 @@ impl Stand {
         // (radius at which a turning thing has moved far enough)
         let r_min = (MOVED_MM / turned_deg.to_radians() / CELL_MM).ceil() as usize;
         let steady = |c: usize| held[c].count_ones() >= enough;
+        let full_window = self.turned.1 - self.turned.0 >= WINDOW_DEG && turned_deg >= WINDOW_DEG - CELL_DEG;
         let mut sums: HashMap<u32, Sum> = HashMap::new();
         for (f, cells) in self.frames.iter().zip(&cells) {
             for (&(p, normal), &c) in f.points.iter().zip(cells).filter(|(_, c)| **c != u32::MAX) {
                 let (c, r) = (c as usize, c as usize / ANGLES / HEIGHTS);
                 if r >= r_min && steady(c) {
-                    let sum = sums.entry(c as u32).or_default();
-                    sum.at += p;
-                    sum.normal += normal;
-                    sum.n += 1.0;
+                    if full_window {
+                        let sum = sums.entry(c as u32).or_default();
+                        sum.at += p;
+                        sum.normal += normal;
+                        sum.n += 1.0;
+                    }
                 } else if facing(c) && (r < r_min || !beside(c).any(|c| held[c].count_ones() * 2 >= seen)) {
                     // (The edge of a still thing flickers.)
                     self.came[c / ANGLES] |= 1 << (c % ANGLES - ANGLES / 4);
                 }
             }
+        }
+        if !full_window {
+            return;
+        }
+        // Poses that slip let a window believe in a turn that was not there: once. The second stretch must
+        // show the same surface, not another flank crossing the same cell with a different normal.
+        let cos_same = SAME_NORMAL_DEG.to_radians().cos();
+        let agrees = |s: &Steady, c: usize| {
+            sums.get(&(c as u32)).is_some_and(|sum| s.normal.normalize_or_zero().dot(sum.normal.normalize_or_zero()) >= cos_same)
+        };
+        for s in self.steady.values_mut().filter(|s| !s.again && (s.turn_deg - self.turn_deg).abs() >= WINDOW_DEG) {
+            s.again = cell(s.at).is_some_and(|(r, h, a)| {
+                let c = (r * HEIGHTS + h) * ANGLES + a;
+                agrees(s, c) || beside(c).any(|b| agrees(s, b))
+            });
         }
         // (In a fixed order: a rebuilt pass must give the same.)
         let mut sums: Vec<_> = sums.into_iter().collect();
@@ -384,13 +407,6 @@ impl Stand {
         for (_, Sum { at, normal, n }) in sums {
             let at = at / n;
             self.steady.entry((at / CELL_MM).floor().as_ivec3().to_array()).or_insert(Steady { at, normal: normal / n, turn_deg: self.turn_deg, again: false });
-        }
-        // Poses that slip let a window believe in a turn that was not there: once.
-        for s in self.steady.values_mut().filter(|s| !s.again && (s.turn_deg - self.turn_deg).abs() >= WINDOW_DEG) {
-            s.again = cell(s.at).is_some_and(|(r, h, a)| {
-                let c = (r * HEIGHTS + h) * ANGLES + a;
-                steady(c) || beside(c).any(steady)
-            });
         }
     }
 
@@ -430,7 +446,7 @@ impl Stand {
             // A round thing about the axis has no normal that points along its turn.
             let along = s.normal.dot(axis.up.cross(d).normalize_or_zero());
             band.cells += 1;
-            band.not_round += (along.abs() >= ALONG_TURN) as u32;
+            band.not_round += (along.abs() >= along_turn(r)) as u32;
             band.line += Vec4::new(deg.to_radians(), along, deg.to_radians() * along, deg.to_radians().powi(2));
             band.angles |= 1 << ((deg + 180.0) / CELL_DEG) as u32;
             band.nearest = band.nearest.min(r);
@@ -504,6 +520,11 @@ impl Band {
         let spread = xx / n - (x / n).powi(2);
         spread.sqrt() >= FLAT_FROM_DEG.to_radians() && (xy / n - x * y / (n * n)) / spread >= FLAT_SLOPE
     }
+}
+
+/// Minimum share of a normal along the turn for a surface at radius `r` (mm) to count as not round.
+fn along_turn(r: f32) -> f32 {
+    ALONG_TURN.max(1.25 * CELL_MM / (r.max(1.0) * MIN_STEADY_SPAN_RAD))
 }
 
 /// The most bits next to each other, a single missing one between them ignored.
