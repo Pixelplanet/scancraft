@@ -298,6 +298,10 @@ struct SceneState {
     depth_noise_mm: f32,
     /// The print under the objects ([`MockMotion::paper`]).
     paper: u64,
+    /// [`MockMotion::dark_platter`].
+    dark_platter: bool,
+    /// [`MockMotion::still_things`].
+    still_things: &'static [StillThing],
 }
 
 impl Default for SceneState {
@@ -317,11 +321,19 @@ impl Default for SceneState {
             view_yaw: 0.0,
             depth_noise_mm: 0.0,
             paper: 0,
+            dark_platter: false,
+            still_things: &[],
         }
     }
 }
 
 impl SceneState {
+    /// Whether the scanner gets no depth from this hit: the black platter, but for the white of its
+    /// stickers.
+    fn no_depth(&self, h: &RayHit) -> bool {
+        self.dark_platter && h.material == SceneMaterial::Turntable && sticker_at(h, self) != 1
+    }
+
     /// A world vector in the turntable's frame.
     #[inline]
     fn to_turntable(&self, v: Vec3) -> Vec3 {
@@ -872,8 +884,48 @@ fn trace_scene_at(orig: Vec3, dir: Vec3, scene: &SceneState) -> Option<RayHit> {
             }
         }
     }
+    for thing in scene.still_things {
+        if let Some(h) = thing.intersect(orig, dir).filter(|h| best.is_none_or(|b| h.t < b.t)) {
+            best = Some(h);
+        }
+    }
     best
 }
+
+/// A thing beside or behind the turntable that never turns ([`MockMotion::still_things`]). World
+/// frame, mm: the platter's axis is z and its top z = 0, the scanner looks along +y.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum StillThing {
+    /// A box, turned by `yaw_deg` about z.
+    Block { centre: [f32; 3], half: [f32; 3], yaw_deg: f32 },
+    /// A round upright post.
+    Post { at: [f32; 2], radius: f32, z: [f32; 2] },
+}
+
+impl StillThing {
+    fn intersect(&self, orig: Vec3, dir: Vec3) -> Option<RayHit> {
+        match *self {
+            StillThing::Block { centre, half, yaw_deg } => {
+                let (s, c) = yaw_deg.to_radians().sin_cos();
+                intersect_obb(orig, dir, centre.into(), half.into(), Vec3::new(c, s, 0.0), Vec3::new(-s, c, 0.0), SceneMaterial::Clutter)
+            }
+            StillThing::Post { at, radius, z } => intersect_cylinder_finite(orig, dir, at[0], at[1], radius, z[0], z[1], SceneMaterial::Clutter),
+        }
+    }
+}
+
+/// Things of several shapes around the turntable, none nearer to its axis than 120 mm (the platter
+/// has 105): a board and a bar behind it, a post, a box on the left, a low ledge on the right.
+pub const MOCK_STILL_THINGS: &[StillThing] = &[
+    StillThing::Block { centre: [-45.0, 172.0, 55.0], half: [85.0, 6.0, 70.0], yaw_deg: 12.0 },
+    StillThing::Block { centre: [70.0, 175.0, 112.0], half: [70.0, 5.0, 6.0], yaw_deg: 0.0 },
+    StillThing::Post { at: [92.0, 118.0], radius: 13.0, z: [-8.0, 90.0] },
+    StillThing::Block { centre: [-150.0, 20.0, 18.0], half: [25.0, 35.0, 26.0], yaw_deg: 0.0 },
+    StillThing::Block { centre: [158.0, -10.0, 2.0], half: [32.0, 50.0, 10.0], yaw_deg: -8.0 },
+];
+
+/// The scanner as it stood in the recordings the option copies: it looks at the platter at a flat angle.
+pub const DARK_PLATTER_ELEVATION_DEG: f32 = 18.0;
 
 /// The static wall of the turntable scene: the plane y = 160 mm (world) behind the turntable.
 const STATIC_WALL_Y: f32 = 160.0;
@@ -914,7 +966,9 @@ fn shade_rgb(hit: Option<RayHit>, y: u32, height: u32, scene: &SceneState) -> [u
                 0.55 + 0.45 * d_vase.min(d_can).min(d_blk)
             };
             light *= ao * ring;
-            if h.pos.z < -0.5 {
+            if scene.dark_platter {
+                Vec3::splat(12.0)
+            } else if h.pos.z < -0.5 {
                 Vec3::new(110.0, 115.0, 124.0)
             } else if scene.paper != 0 {
                 Vec3::splat(230.0 * paper_at(scene.paper, h.pos))
@@ -1000,6 +1054,9 @@ fn paper_at(paper: u64, p: Vec3) -> f32 {
     0.2 + 0.8 * (hash >> 56) as f32 / 255.0
 }
 
+/// Infrared brightness of the black platter ([`MockMotion::dark_platter`]).
+const DARK_ALBEDO: f32 = 2.0;
+
 fn shade_ir(hit: Option<RayHit>, scene: &SceneState) -> u8 {
     let Some(h) = hit else {
         return 16;
@@ -1013,6 +1070,7 @@ fn shade_ir(hit: Option<RayHit>, scene: &SceneState) -> u8 {
         _ => {}
     }
     let albedo = match h.material {
+        SceneMaterial::Turntable if scene.dark_platter => DARK_ALBEDO,
         SceneMaterial::Turntable if scene.paper != 0 && h.pos.z > -0.5 => 200.0 * paper_at(scene.paper, h.pos),
         SceneMaterial::Turntable => 145.0,
         SceneMaterial::Vase => 195.0,
@@ -1208,6 +1266,16 @@ pub struct MockMotion {
     /// scanner: about 30 ms, `docs/reports/2026-12-27-hybrid-time-gap.md`). 0 (default): dots and
     /// stripes show the same instant.
     pub hybrid_fringe_gap_ms: u64,
+    /// Turntable passes: the platter is black and gives no depth, only the white of its stickers does,
+    /// and there is no table or wall ([`still_things`](Self::still_things) says what stands around it).
+    /// The scanner looks at it from [`DARK_PLATTER_ELEVATION_DEG`]. Default false: a light platter on
+    /// a light table.
+    pub dark_platter: bool,
+    /// Turntable passes: what stands beside and behind the turntable and does not turn
+    /// ([`MOCK_STILL_THINGS`]). Default: nothing.
+    pub still_things: &'static [StillThing],
+    /// Another run of the noise of the same scene (depth and Hybrid HD pictures). Default 0.
+    pub noise_seed: u64,
 }
 
 /// How the simulated turntable's turn rate varies from frame to frame
@@ -1419,6 +1487,9 @@ impl Default for MockMotion {
             camera_distance_mm: None,
             paper: 0,
             hybrid_fringe_gap_ms: 0,
+            dark_platter: false,
+            still_things: &[],
+            noise_seed: 0,
         }
     }
 }
@@ -1613,7 +1684,7 @@ impl MockDevice {
                 let dir = rig.ray_dir(x, y);
                 let hit = trace_scene_at(orig, dir, scene);
                 let idx = (y * w + x) as usize;
-                if let Some(hit_info) = hit {
+                if let Some(hit_info) = hit.filter(|h| !scene.no_depth(h)) {
                     let t = hit_info.t + depth_noise(scene, x, y, frame_index);
                     depth_data[idx] = (t / 0.1).round().clamp(1000.0, 60000.0) as u16;
                 }
@@ -1706,7 +1777,7 @@ impl MockDevice {
     fn scan_view_at(config: &ScanConfig, motion: &MockMotion, step: f32, frame_index: u64) -> (CameraRig, SceneState, bool) {
         let scene_of = |angle: f32, view_yaw: f32| SceneState {
             angle,
-            static_table: true,
+            static_table: !motion.dark_platter,
             table_markers: motion.table_markers,
             platter_height_mm: motion.platter_height_mm,
             smooth_textured_vase: motion.smooth_textured_vase,
@@ -1719,6 +1790,8 @@ impl MockDevice {
             view_yaw,
             depth_noise_mm: motion.depth_noise_mm,
             paper: motion.paper,
+            dark_platter: motion.dark_platter,
+            still_things: motion.still_things,
         };
         let (mut rig, scene, turntable) = if !config.turntable_mode.is_turntable() {
             match motion.hand_turn {
@@ -1750,7 +1823,7 @@ impl MockDevice {
         } else {
             let angle = turned_angle_at(motion, step);
             let (yaw, elevation, distance) = motion.sway.map_or(
-                (0.0, TURNTABLE_ELEVATION_DEG, motion.camera_distance_mm.unwrap_or(TURNTABLE_DISTANCE_MM)),
+                (0.0, if motion.dark_platter { DARK_PLATTER_ELEVATION_DEG } else { TURNTABLE_ELEVATION_DEG }, motion.camera_distance_mm.unwrap_or(TURNTABLE_DISTANCE_MM)),
                 |s| s.view(step),
             );
             // The clutter azimuth is the rig's base yaw (0.0), not the per-frame swayed yaw:
@@ -1779,6 +1852,7 @@ impl MockDevice {
     pub fn scan_frame(config: &ScanConfig, motion: &MockMotion, frame_index: u64) -> SensorFrame {
         let (rig, scene, turntable) = Self::scan_view(config, motion, frame_index);
         let ts = frame_timestamp_ms(motion, frame_index);
+        let noise_index = frame_index.wrapping_add(motion.noise_seed.wrapping_mul(1_000_003));
         // An IR pair for marker tracking (the dots are placed in it) and for Hybrid HD, whose
         // depth is matched on the host from the pair: the real scanner sends both images.
         // Cross Lines + Color / Feature stream the laser lines and a dot pattern in one frame
@@ -1802,10 +1876,10 @@ impl MockDevice {
                 let step = step_at_time(motion, ts.saturating_sub(motion.hybrid_fringe_gap_ms)).max(0.0);
                 Self::scan_view_at(config, motion, step, step.floor() as u64 + 1)
             });
-            let (depth, left, right, fringes) = mock_hybrid::render(&rig, &scene, frame_index, earlier.as_ref().map(|(r, s, _)| (r, s)));
+            let (depth, left, right, fringes) = mock_hybrid::render(&rig, &scene, noise_index, earlier.as_ref().map(|(r, s, _)| (r, s)));
             (depth, left, Some(right), Some(fringes))
         } else {
-            let (depth, ir, right) = Self::render_depth_ir_at(&rig, &scene, stereo, frame_index);
+            let (depth, ir, right) = Self::render_depth_ir_at(&rig, &scene, stereo, noise_index);
             (depth, ir, right, None)
         };
         let color = emit_color.then(|| Self::render_color_at(&rig, &scene, ts));
@@ -2645,6 +2719,47 @@ mod progress_tests {
     }
 
     /// The simulator has no buttons: no key channel.
+    #[test]
+    fn a_dark_platter_gives_depth_on_its_stickers_only_and_still_things_do_not_turn() {
+        let config = ScanConfig { turntable_mode: crate::types::TurntableMode::TurntableContinuous, ..Default::default() };
+        let plain = MockMotion { turntable_step_rad: 10f32.to_radians(), ..Default::default() };
+        let dark = MockMotion { dark_platter: true, still_things: MOCK_STILL_THINGS, ..plain };
+        let frame = |m: &MockMotion, i: u64| MockDevice::scan_frame(&config, m, i).depth.unwrap();
+        // What each pixel with depth shows, by the truth.
+        let seen = |i: u64| {
+            let (rig, scene, _) = MockDevice::scan_view(&config, &dark, i);
+            let depth = frame(&dark, i);
+            let hits = (0..rig.height).flat_map(|y| (0..rig.width).map(move |x| (x, y)));
+            hits.filter_map(|(x, y)| {
+                let hit = trace_scene_at(rig.sensor_pose.translation, rig.ray_dir(x, y), &scene)?;
+                Some((hit, depth.data[(y * rig.width + x) as usize] > 0, scene))
+            })
+            .collect::<Vec<_>>()
+        };
+        let (first, later) = (seen(1), seen(4));
+        let platter: Vec<_> = first.iter().filter(|(h, ..)| h.material == SceneMaterial::Turntable).collect();
+        let with_depth = platter.iter().filter(|(_, d, _)| *d).count();
+        assert!(with_depth > 100 && with_depth * 20 < platter.len(), "{with_depth} of {} platter pixels", platter.len());
+        assert!(platter.iter().all(|(h, d, scene)| *d == (sticker_at(h, scene) == 1)));
+        assert!(first.iter().all(|(h, d, _)| *d || h.material == SceneMaterial::Turntable), "everything else gives depth");
+        assert!(!first.iter().any(|(h, ..)| matches!(h.material, SceneMaterial::Table | SceneMaterial::MarkedTable)));
+        // Each of the things is seen, further out than the platter, and where it was after 30 degrees.
+        let still = |all: &[(RayHit, bool, SceneState)]| all.iter().filter(|(h, ..)| h.material == SceneMaterial::Clutter).map(|(h, ..)| h.pos).collect::<Vec<_>>();
+        let (a, b) = (still(&first), still(&later));
+        assert!(a.iter().all(|p| p.truncate().length() > 118.0));
+        for thing in MOCK_STILL_THINGS {
+            let centre = match *thing { StillThing::Block { centre, .. } => Vec3::from(centre), StillThing::Post { at, z, .. } => Vec3::new(at[0], at[1], 0.5 * (z[0] + z[1])) };
+            for all in [&a, &b] {
+                assert!(all.iter().filter(|p| p.distance(centre) < 95.0).count() > 300, "{thing:?}");
+            }
+        }
+        // Another seed is another run of the noise only.
+        let noisy = |noise_seed: u64| frame(&MockMotion { depth_noise_mm: 0.2, noise_seed, ..dark }, 2);
+        assert_eq!(noisy(0).data, noisy(0).data);
+        assert_ne!(noisy(0).data, noisy(1).data);
+        assert!(noisy(0).data.iter().zip(&noisy(1).data).all(|(a, b)| a.abs_diff(*b) < 20));
+    }
+
     #[test]
     fn the_simulator_reports_no_keys() {
         let device = MockDevice::new(DeviceTransport::Virtual { name: "keys".into() });
