@@ -2025,12 +2025,12 @@ fn fill_holes_form(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
     let s = &mut app.settings;
     // Slider in boundary length: the starting choice, until holes are picked by hand.
     kit::slider_row(ui, "Max. size", &mut s.fill_max_mm, 5.0..=1000.0, 0, "mm").on_hover_text("Holes up to this size (measured around their rim) start out chosen. Picking holes by hand replaces the choice.");
-    kit::checkbox(ui, "Keep the largest opening", &mut s.fill_keep_largest).on_hover_text("The largest opening is usually the open border of the scan, not a hole.");
+    kit::checkbox(ui, "Keep the largest opening", &mut s.fill_keep_largest).on_hover_text("The largest opening of every separate piece is usually its open border, not a hole.");
     let Some(h) = &app.holes else { return };
     let (fill, skip) = h.split();
     let n = h.holes.len();
     kit::row(ui, "To fill", |ui| kit::value_text(ui, &format!("{fill} of {n} hole{}", if n == 1 { "" } else { "s" }), false));
-    let border = app.settings.fill_keep_largest && n > 0 && !h.fills(0);
+    let border = n > 0 && h.keeps_a_border();
     kit::row(ui, "Left open", |ui| kit::value_text(ui, &if border && skip > 0 { format!("{skip} · incl. the border") } else { format!("{skip}") }, false));
     if let Some(big) = h.holes.first() {
         kit::row(ui, "Largest", |ui| kit::value_text(ui, &format!("{:.0} mm rim · {:.0} mm across", big.perimeter_mm, big.diameter_mm), false));

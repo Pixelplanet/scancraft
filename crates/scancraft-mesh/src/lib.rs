@@ -15,7 +15,7 @@ mod tests;
 
 pub use decimate::MeshDecimator;
 pub use denoise::FeatureSmoother;
-pub use holes::{FillReport, HoleFiller, HoleInfo};
+pub use holes::{largest_per_piece, FillReport, HoleFiller, HoleInfo};
 pub use implicit::{SurfaceConfig, SurfaceStats};
 pub use marching_cubes::{MarchingCubes, ReconstructionStats};
 pub use metrics::{MeshAnalysis, MeshMetrics};

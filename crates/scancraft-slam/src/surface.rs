@@ -23,7 +23,7 @@
 
 use crate::voxel_index::{CellMap, Reader, VoxelIndex};
 use crate::fusion::on_carve_threads;
-use crate::still::{StillLimit, StillThings};
+use crate::still::{PartWindow, StillLimit, StillThings};
 use crate::voxel_map::Surfel;
 use glam::Vec3;
 use rayon::prelude::*;
@@ -355,6 +355,13 @@ impl SurfaceModel {
     /// The limit of the part, when it is a new one since the last call and holds for all that was handed out.
     pub(crate) fn take_new_limit(&mut self) -> Option<StillLimit> {
         self.new_limit.take()
+    }
+
+    /// What the pass says about the depth window ([`StillThings::part_window`]), as of the last
+    /// frame inserted with the rule: how far the turntable's axis stands from the scanner and how
+    /// far out the part was seen about it, for the hint while the pass runs.
+    pub(crate) fn part_window(&self) -> Option<PartWindow> {
+        self.still.part_window(self.stand)
     }
 
     /// Surfels not output because they stand still beside the part (as of the last [`refresh`](Self::refresh)).

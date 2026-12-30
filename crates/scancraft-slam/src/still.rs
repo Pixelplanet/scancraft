@@ -82,6 +82,12 @@ const OVER_IT_MM: f32 = 30.0;
 const AXIS_MOVED_MM: f32 = 8.0;
 const AXIS_TILTED_DEG: f32 = 3.0;
 
+/// The part must stick out of the depth window by more than this before the pass says so, mm (its reach is counted in
+/// whole cells), and by its cells that something was seen turning through at so many angles: the badly seen edge of a
+/// still thing flickers at a few. A wrong word about a good scan is worse than none.
+const WINDOW_MARGIN_MM: f32 = 8.0;
+const HINT_ANGLES: u32 = 12;
+
 /// A line: a point on it and its direction.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Axis {
@@ -139,6 +145,47 @@ fn height_cell(h: f32) -> Option<usize> {
     (h >= 0.0 && h < HEIGHTS as f32).then_some(h as usize)
 }
 
+/// How near and how far the part comes in front of the scanner while it turns: distances along the view, as the depth
+/// window has them. Its near side counts even where it was too near to be measured, because it was seen when it stood beside
+/// the axis.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PartWindow {
+    pub near_mm: f32,
+    pub far_mm: f32,
+    /// How wrong they may be, as far as the axis goes.
+    pub doubt_mm: f32,
+}
+
+/// What to do about the depth window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowVerdict {
+    /// Nothing.
+    Fits,
+    /// Part of the object is too near to measure: the scanner should go back this far.
+    MoveBack { cm: u32 },
+    /// Part of the object is too far to measure: the scanner should come nearer this far.
+    MoveNearer { cm: u32 },
+    /// No distance shows all of it.
+    TooLarge,
+}
+
+impl PartWindow {
+    pub fn verdict(&self, near_mm: f32, far_mm: f32) -> WindowVerdict {
+        let margin = WINDOW_MARGIN_MM + self.doubt_mm;
+        let (too_near, too_far) = (near_mm - self.near_mm, self.far_mm - far_mm);
+        let whole_cm = |mm: f32| ((mm + margin) / 10.0).ceil() as u32;
+        if too_near <= margin && too_far <= margin {
+            WindowVerdict::Fits
+        } else if self.far_mm - self.near_mm + 2.0 * margin > far_mm - near_mm {
+            WindowVerdict::TooLarge
+        } else if too_near > margin {
+            WindowVerdict::MoveBack { cm: whole_cm(too_near) }
+        } else {
+            WindowVerdict::MoveNearer { cm: whole_cm(too_far) }
+        }
+    }
+}
+
 /// One frame of the last windows. Sensor frame.
 #[derive(Debug, Clone)]
 struct Frame {
@@ -186,7 +233,12 @@ struct Stand {
     /// The cells in front of the axis where something came and went: for each radius and height the
     /// angles, one bit each.
     came: Vec<u64>,
+    /// Where something was there all the time in one window and gone in a later one, the same way: a face wider than
+    /// a window's turn. Only [`PartWindow`] asks for it.
+    gone: Vec<u64>,
     limit: Option<StillLimit>,
+    windows: u32,
+    part_window: Option<PartWindow>,
 }
 
 /// See the [module docs](self).
@@ -234,6 +286,11 @@ impl StillThings {
     pub fn limit(&self, tag: u8) -> Option<&StillLimit> {
         self.stands.get((tag as usize).wrapping_sub(1))?.limit.as_ref()
     }
+
+    /// How near and how far the part comes in front of that stand, once two windows have looked at it.
+    pub fn part_window(&self, tag: u8) -> Option<PartWindow> {
+        self.stands.get((tag as usize).wrapping_sub(1))?.part_window
+    }
 }
 
 /// The turn between two poses, degrees.
@@ -257,7 +314,10 @@ impl Stand {
             poses: Vec::new(),
             steady: HashMap::new(),
             came: vec![0; RADII * HEIGHTS],
+            gone: vec![0; RADII * HEIGHTS],
             limit: None,
+            windows: 0,
+            part_window: None,
         }
     }
 
@@ -309,7 +369,30 @@ impl Stand {
             return None;
         }
         self.window(axis, turned);
+        self.windows += 1;
+        if self.windows >= 2 {
+            self.part_window = self.reach_in_view(axis);
+        }
         self.set_limit(axis)
+    }
+
+    fn reach_in_view(&self, axis: Axis) -> Option<PartWindow> {
+        let away = (axis.at - axis.up * axis.at.dot(axis.up)).normalize_or(Vec3::Y);
+        let (mut near_mm, mut far_mm) = (f32::INFINITY, f32::NEG_INFINITY);
+        for h in 0..HEIGHTS {
+            let seen = |r: usize, h: usize| self.came[r * HEIGHTS + h] | self.gone[r * HEIGHTS + h];
+            let around = |r: usize| (r.saturating_sub(1)..(r + 2).min(RADII)).flat_map(|r| (h.saturating_sub(1)..(h + 2).min(HEIGHTS)).map(move |h| (r, h))).fold(0, |all, (r, h)| all | seen(r, h));
+            let Some(r) = (0..RADII).rev().find(|&r| seen(r, h) != 0 && around(r).count_ones() >= HINT_ANGLES) else { continue };
+            let middle = axis.at + axis.up * ((h as f32 + 0.5 - SCANNER_HEIGHT) * CELL_MM);
+            let out = away * ((r + 1) as f32 * CELL_MM);
+            (near_mm, far_mm) = (near_mm.min((middle - out).z), far_mm.max((middle + out).z));
+        }
+        let axes: Vec<Axis> = self.poses.iter().map(|w| axis.moved(w)).collect();
+        let mean = Axis::mean(axes.iter().copied());
+        let spread = (axes.iter().map(|a| mean.place(a.at).0.powi(2)).sum::<f32>() / axes.len().max(1) as f32).sqrt();
+        let turned = self.turned.1 - self.turned.0;
+        let doubt_mm = 2.0 * spread + 0.5 / (0.5 * turned.min(180.0).to_radians()).sin();
+        (near_mm < far_mm).then_some(PartWindow { near_mm, far_mm, doubt_mm })
     }
 
     fn learn_axis(&mut self, first: &Transform, pose: &Transform) {
@@ -382,6 +465,14 @@ impl Stand {
         for (_, Sum { at, normal, n }) in sums {
             let at = at / n;
             self.steady.entry((at / CELL_MM).floor().as_ivec3().to_array()).or_insert(Steady { at, normal: normal / n, turn_deg: self.turn_deg, again: false });
+        }
+        // (What only shifts with the poses is still there beside it.)
+        for s in self.steady.values() {
+            let Some((r, h, a)) = cell(s.at) else { continue };
+            let row = r * HEIGHTS + h;
+            if facing(a) && [ANGLES - 1, 0, 1].iter().all(|d| held[row * ANGLES + (a + d) % ANGLES] == 0) {
+                self.gone[row] |= 1 << (a - ANGLES / 4);
+            }
         }
         // Poses that slip let a window believe in a turn that was not there: once.
         for s in self.steady.values_mut().filter(|s| !s.again && (s.turn_deg - self.turn_deg).abs() >= WINDOW_DEG) {

@@ -38,6 +38,42 @@ impl ScanCraftApp {
         self.map_wait_since = if self.waits_for_marker_map() { self.map_wait_since.or_else(|| Some(Instant::now())) } else { None };
     }
 
+    /// What the running pass says about the depth window (open-issues 4.29): the verdict of its
+    /// axis and the part's reach, while a turntable pass runs. `None` while nothing is said (or
+    /// nothing turns, or the capture is over: it is the running pass's own, never an old one's).
+    pub(crate) fn depth_window_hint(&self) -> Option<scancraft_slam::WindowVerdict> {
+        self.window_hint.filter(|_| matches!(self.capture, Capture::Running | Capture::Paused))
+    }
+
+    /// The viewport's notice for that: while tracking holds it comes only after every other
+    /// message about the pass (those ask for something at once); once the part is lost it is the
+    /// reason, and moving the scanner helps where aiming back at the scanned area does not.
+    pub(crate) fn depth_window_notice(&self) -> Option<crate::ui_viewport::Notice> {
+        let hint = self.depth_window_hint()?;
+        let lost = matches!(self.tracking.as_ref().map(|s| s.state), Some(TrackingState::Lost));
+        if !lost && self.tracking_message(&self.hint_config()).is_some() {
+            return None;
+        }
+        let (near, far) = (self.settings.min_mm, self.settings.max_mm);
+        Some(if lost {
+            crate::ui_viewport::Notice::Alert(scancraft_ui::kit::AlertLevel::Error, crate::model::depth_window_lost_line(&hint, near, far))
+        } else {
+            crate::ui_viewport::Notice::Alert(scancraft_ui::kit::AlertLevel::Warning, crate::model::depth_window_line(&hint, near, far))
+        })
+    }
+
+    /// The status bar's short line for the same: the tracking item says it while tracking holds,
+    /// and a lost part names the distance as its reason.
+    pub(crate) fn depth_window_status(&self) -> Option<String> {
+        let hint = self.depth_window_hint()?;
+        let (near, far) = (self.settings.min_mm, self.settings.max_mm);
+        Some(if matches!(self.tracking.as_ref().map(|s| s.state), Some(TrackingState::Lost)) {
+            crate::model::depth_window_lost_line(&hint, near, far)
+        } else {
+            crate::model::depth_window_short_line(&hint)
+        })
+    }
+
     /// The viewport's tracking message for the running capture.
     pub(crate) fn tracking_message(&self, config: &ScanConfig) -> Option<(Tone, &'static str)> {
         let message = crate::ui_viewport::tracking_pill_locating(self.tracking.as_ref(), config, self.locate_by_markers);

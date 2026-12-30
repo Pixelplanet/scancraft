@@ -6,7 +6,7 @@
 //! fine surface is merged here, on its own thread, and shows up a moment later.
 
 use crate::carve::{FreeSpaceView, SeenPixels};
-use crate::still::StillLimit;
+use crate::still::{PartWindow, StillLimit};
 use crate::surface::{SurfaceModel, View};
 use crate::voxel_map::FrameSampler;
 use crate::PackedPoint;
@@ -187,6 +187,9 @@ pub(crate) struct Fusion {
     left_out: Arc<AtomicUsize>,
     /// The part's limit, when there is a new one ([`SurfaceModel::take_new_limit`]).
     limit: Arc<Mutex<Option<StillLimit>>>,
+    /// What the pass says about the depth window, as of the last merged job
+    /// ([`SurfaceModel::part_window`]); kept for the worker's hint while the pass runs.
+    window: Arc<Mutex<Option<PartWindow>>>,
     /// Surface that became visible in merged jobs and was not handed out yet. Filled by the
     /// thread after each job, so taking it never waits for a merge (the model lock is busy
     /// right after each submit, which is exactly when the tracking thread asks).
@@ -206,6 +209,7 @@ impl Fusion {
         let visible = Arc::new(AtomicUsize::new(0));
         let left_out = Arc::new(AtomicUsize::new(0));
         let limit = Arc::new(Mutex::new(None));
+        let window = Arc::new(Mutex::new(None));
         let outbox = Arc::new(Mutex::new(Vec::new()));
         let frame_counts = Arc::new(Mutex::new(Vec::new()));
         let revision = Arc::new(AtomicU64::new(model.lock().unwrap().revision()));
@@ -213,6 +217,7 @@ impl Fusion {
         let thread = {
             let (model, pending, visible) = (model.clone(), pending.clone(), visible.clone());
             let (left_out, limit) = (left_out.clone(), limit.clone());
+            let window = window.clone();
             let (outbox, revision) = (outbox.clone(), revision.clone());
             let frame_counts = frame_counts.clone();
             std::thread::Builder::new()
@@ -232,6 +237,7 @@ impl Fusion {
                             let mut m = model.lock().unwrap();
                             let believed = believable_fill(&mut m, &job);
                             m.next_frame(job.leave_out_still, &job.pose, [&job.points, &believed]);
+                            *window.lock().unwrap() = m.part_window();
                             believed
                         };
                         for (points, fill) in [(&job.points, false), (&believed, true)] {
@@ -272,7 +278,7 @@ impl Fusion {
                 .expect("spawn fusion thread")
         };
         let seen_revision = AtomicU64::new(revision.load(Ordering::Relaxed));
-        Self { model, tx: Some(tx), pending, visible, left_out, limit, outbox, frame_counts, revision, seen_revision, thread: Some(thread) }
+        Self { model, tx: Some(tx), pending, visible, left_out, limit, window, outbox, frame_counts, revision, seen_revision, thread: Some(thread) }
     }
 
     pub fn submit(&self, job: FuseJob) {
@@ -335,6 +341,12 @@ impl Fusion {
 
     pub fn take_new_limit(&self) -> Option<StillLimit> {
         self.limit.lock().unwrap().take()
+    }
+
+    /// What the pass says about the depth window, as of the last merged job (never waits for a
+    /// merge in progress): for the worker's hint while the pass runs.
+    pub fn part_window(&self) -> Option<PartWindow> {
+        *self.window.lock().unwrap()
     }
 
     pub fn left_out(&self) -> usize {

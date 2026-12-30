@@ -38,7 +38,7 @@ pub use carve::FreeSpaceView;
 pub use place::{poses_key, PictureFeature, PlaceFrame};
 pub use point_to_plane::{align_joint, AlignResult, ColourTerms, JointDiag, JointResult};
 use scancraft_core::{BackProjection, DepthMap, EdgeFilter, ImuSample, PinholeIntrinsics, Point3D, PointCloud, Transform};
-pub use still::StillLimit;
+pub use still::{PartWindow, StillLimit, WindowVerdict};
 pub use surface::{SurfaceFilter, SurfaceModel, SurfaceUpdate, View, VIEW_ROTATION_MM_PER_RAD};
 pub use voxel_map::{Surfel, VoxelMap};
 
@@ -1827,6 +1827,14 @@ impl Tracker {
     /// no single limit holds for all points, and only [`fused_points`](Self::fused_points) is without what stands still.
     pub fn take_still_limit(&self) -> Option<StillLimit> {
         self.fused.take_new_limit()
+    }
+
+    /// What the running pass says about the depth window (open-issues 4.29): how far the
+    /// turntable's axis stands from the scanner and how far out the part was seen about it,
+    /// as of the last frame the background fusion merged. `None` while no axis is known — a
+    /// handheld pass never says anything here.
+    pub fn part_window(&self) -> Option<PartWindow> {
+        self.fused.part_window()
     }
 
     /// How many points of the fused surface are left out that way (as of the last merge).

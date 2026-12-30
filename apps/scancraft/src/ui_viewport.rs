@@ -645,6 +645,10 @@ pub(crate) fn viewport_notice(app: &ScanCraftApp, t: &Tokens) -> Option<Notice> 
         // geometry count as lost): the fix is to move back, not to aim at the scanned area.
         (None, Capture::Running) if app.hybrid_too_near() => Some(Notice::Alert(AlertLevel::Warning, "Move back · Object too close to scan".into())),
         (None, Capture::Running) if app.no_depth() => Some(Notice::Alert(AlertLevel::Warning, "No depth · Bring the object into range".into())),
+        // The turntable's axis and the part's reach say part of the object is out of the depth
+        // window (open-issues 4.29): while tracking holds this is the one thing to say early, and
+        // once the part is lost it is the reason for that, not where to aim.
+        (None, Capture::Running) if app.depth_window_notice().is_some() => app.depth_window_notice(),
         // Judged on the settings of the pass that runs, which the Scan card may not show.
         (None, Capture::Running) => match marker_groups_pill(app.overlay.as_ref(), app.tracking.as_ref(), &app.hint_config(), true)
             .map(|m| (Tone::Warning, m))

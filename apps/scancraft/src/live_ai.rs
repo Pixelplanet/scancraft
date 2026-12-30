@@ -1337,6 +1337,10 @@ impl LiveAiRunner {
             Reply::Failed(e) => {
                 self.pending_prompt = false;
                 self.answers.clear();
+                // A click the AI could not use has chosen nothing: the next pass must not start with it.
+                if !lock(&self.state.memo).locked {
+                    lock(&self.state.lock_prompts).clear();
+                }
                 self.latest = Some(Err(e));
             }
             Reply::Idle => {}

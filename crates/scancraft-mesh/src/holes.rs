@@ -127,12 +127,16 @@ impl HoleFiller {
         find_holes_with(mesh, &vt)
     }
 
-    /// Fills every hole with a perimeter up to `max_perimeter_mm` (except the largest loop when
-    /// `keep_largest` is set). New vertices take the mean colour and confidence of their hole's
-    /// boundary; normals are updated for the new and the boundary vertices only.
+    /// Fills every hole with a perimeter up to `max_perimeter_mm` (except the largest loop of
+    /// every connected piece when `keep_largest` is set: the outer border of an open scan, and of
+    /// every loose piece beside it, not only of the largest piece of the whole mesh). New
+    /// vertices take the mean colour and confidence of their hole's boundary; normals are updated
+    /// for the new and the boundary vertices only.
     pub fn fill(&self, mesh: &mut Mesh) -> FillReport {
+        let holes = Self::find_holes(mesh);
+        let largest = largest_per_piece(mesh, &holes);
         self.fill_where(mesh, |i, h| {
-            !(self.keep_largest && i == 0) && h.perimeter_mm <= self.max_perimeter_mm
+            !(self.keep_largest && largest[i]) && h.perimeter_mm <= self.max_perimeter_mm
         })
     }
 
@@ -481,6 +485,55 @@ fn find_holes_with(mesh: &Mesh, vt: &VertexTris) -> Vec<HoleInfo> {
     let mut holes: Vec<HoleInfo> = loops.into_par_iter().map(|l| hole_info(mesh, l)).collect();
     holes.sort_by(|a, b| b.perimeter_mm.total_cmp(&a.perimeter_mm));
     holes
+}
+
+/// For every hole of `holes` ([`HoleFiller::find_holes`] order, largest perimeter first): whether
+/// its loop is the longest of the connected piece it belongs to. Those are the outer borders of
+/// the mesh's pieces — a mesh of several loose pieces has one each, and "keep the largest
+/// opening" must leave every one of them open, or it closes a small piece all round
+/// (open-issues 2.11). Pieces are the mesh's vertex-connected regions: triangles unite their
+/// corners.
+pub fn largest_per_piece(mesh: &Mesh, holes: &[HoleInfo]) -> Vec<bool> {
+    /// Union-find over the vertices: root of `v`, with the path to it compressed.
+    fn find(parent: &mut [u32], v: u32) -> u32 {
+        let mut r = v;
+        while parent[r as usize] != r {
+            r = parent[r as usize];
+        }
+        let mut v = v;
+        while parent[v as usize] != r {
+            let next = parent[v as usize];
+            parent[v as usize] = r;
+            v = next;
+        }
+        r
+    }
+    let n = mesh.vertices.len();
+    let mut parent: Vec<u32> = (0..n as u32).collect();
+    for t in &mesh.triangles {
+        let [a, b, c] = t.indices;
+        if valid_tri(&t.indices, n) {
+            let ra = find(&mut parent, a);
+            let rb = find(&mut parent, b);
+            if ra != rb {
+                parent[ra as usize] = rb;
+            }
+            let rc = find(&mut parent, c);
+            let rb = find(&mut parent, b);
+            if rc != rb {
+                parent[rc as usize] = rb;
+            }
+        }
+    }
+    let mut piece_of: FxMap<u32, usize> = FxMap::default();
+    let mut largest = vec![false; holes.len()];
+    for (i, h) in holes.iter().enumerate() {
+        // (Holes are largest first, so the first of a piece is its longest loop.)
+        if let Some(&v) = h.vertices.iter().find(|&&v| (v as usize) < n) {
+            largest[i] = piece_of.insert(find(&mut parent, v), i).is_none();
+        }
+    }
+    largest
 }
 
 /// Splits a closed vertex cycle that passes a vertex more than once into simple loops; loops of
@@ -1880,6 +1933,45 @@ mod tests {
         assert_eq!(rep.filled, 2, "{rep:?}");
         assert!(MeshMetrics::analyze(&s).is_watertight);
         assert_valid(&s);
+    }
+
+    #[test]
+    fn the_largest_opening_of_every_loose_piece_stays_open() {
+        // An open disc with a hole in it, and a small loose piece beside it: each piece's own
+        // outer border stays open (open-issues 2.11 — before, only the largest loop of the whole
+        // mesh did, and the loose piece was closed all round into a pillow).
+        let mut mesh = grid(30, 30, 1.0);
+        let v = mesh.vertices.clone();
+        let c = Vec3::new(15.0, 15.0, 0.0);
+        mesh.triangles.retain(|t| {
+            let d = t.indices.iter().map(|&i| Vec3::from_array(v[i as usize].position)).sum::<Vec3>() / 3.0;
+            d.distance(c) > 4.0
+        });
+        let disc = mesh.clone();
+        // The loose piece: the same disc, 100 mm to the side, as its own vertex range.
+        let offset = disc.vertices.len() as u32;
+        for p in &disc.vertices {
+            mesh.add_vertex(Point3D::new([p.position[0] + 100.0, p.position[1], p.position[2]]));
+        }
+        for t in &disc.triangles {
+            mesh.add_triangle(t.indices[0] + offset, t.indices[1] + offset, t.indices[2] + offset);
+        }
+        let holes = HoleFiller::find_holes(&mesh);
+        assert_eq!(holes.len(), 4, "{holes:?}"); // each piece: its border and its inner hole
+        let largest = largest_per_piece(&mesh, &holes);
+        assert_eq!(largest.iter().filter(|l| **l).count(), 2, "{largest:?}");
+        // The largest loop of the whole mesh belongs to the big piece only.
+        assert!(largest[0] && largest.iter().skip(1).filter(|l| **l).count() == 1, "{largest:?}");
+
+        let rep = HoleFiller::new(f32::INFINITY, true).fill(&mut mesh);
+        assert_eq!(rep.filled, 2, "{rep:?}");
+        let left = HoleFiller::find_holes(&mesh);
+        assert_eq!(left.len(), 2, "both pieces keep their border: {left:?}");
+        for h in &left {
+            assert!(h.diameter_mm > 25.0, "an inner hole was left open: {h:?}");
+        }
+        assert_valid(&mesh);
+        assert_eq!(MeshMetrics::analyze(&mesh).open_edges, left[0].edge_count + left[1].edge_count);
     }
 
     #[test]

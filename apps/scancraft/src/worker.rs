@@ -479,6 +479,18 @@ struct FrameFeed {
 
 /// Adds `received` frames to the capture record, `skipped` of them dropped for a newer one, and
 /// returns the log time.
+/// Whether `v` belongs into the capture's record after `said`: the first thing to say, another
+/// thing to do, or a move that grew (more of the part came into view).
+fn newer_window_hint(v: scancraft_slam::WindowVerdict, said: Option<scancraft_slam::WindowVerdict>) -> bool {
+    use scancraft_slam::WindowVerdict;
+    match (v, said) {
+        (v, None) => v != WindowVerdict::Fits,
+        (WindowVerdict::MoveBack { cm }, Some(WindowVerdict::MoveBack { cm: was })) => cm > was,
+        (WindowVerdict::MoveNearer { cm }, Some(WindowVerdict::MoveNearer { cm: was })) => cm > was,
+        (v, said) => v != WindowVerdict::Fits && Some(v) != said,
+    }
+}
+
 fn record_arrival(capture: Option<&(crate::capture::SharedCapture, usize)>, received: u64, skipped: u64) -> Option<u64> {
     let (c, seg) = capture?;
     let mut log = c.lock().ok()?;
@@ -823,6 +835,7 @@ pub async fn scan_worker_in(
     let mut carried_points: Vec<scancraft_core::Point3D> = Vec::new();
     let mut carried_limit: Option<scancraft_slam::StillLimit> = None;
     let mut still_said = false;
+    let mut window_said: Option<scancraft_slam::WindowVerdict> = None;
     let mut carried_keyframes: Vec<KeyframeInfo> = Vec::new();
     let mut carried_rgb_keyframes: Vec<scancraft_color::RgbKeyframe> = Vec::new();
     let (mut incoming, mut processed, mut marker) = (RateWindow::default(), RateWindow::default(), RateWindow::default());
@@ -1378,6 +1391,11 @@ pub async fn scan_worker_in(
         });
         carried_points.extend(new_points);
         carried_keyframes.extend(keyframe);
+        // What the turntable's axis and the part's reach say about the depth window
+        // (open-issues 4.29), as it is now: once the user has moved the scanner it must go. The
+        // pass's own window decides, not the one the card shows.
+        let window = tracker.lock().ok().and_then(|t| t.part_window()).map(|w| w.verdict(config.min_mm, config.max_mm));
+        let depth_window_hint = window.filter(|v| *v != scancraft_slam::WindowVerdict::Fits);
         let update = ScanUpdate {
             ai_held: hold_for_ai,
             auto_turntable: std::mem::take(&mut carried_switch),
@@ -1392,6 +1410,7 @@ pub async fn scan_worker_in(
             tracking,
             new_points: std::mem::take(&mut carried_points),
             still_limit: carried_limit.take(),
+            depth_window_hint,
             keyframes: std::mem::take(&mut carried_keyframes),
             rgb_keyframes: std::mem::take(&mut carried_rgb_keyframes),
             ai_mask_overlay,
@@ -1404,7 +1423,20 @@ pub async fn scan_worker_in(
             capture_files_dirty: std::mem::take(&mut carried_capture_dirty),
         };
         match ui.try_send(update) {
-            Ok(()) => {}
+            Ok(()) => {
+                // The record gets it once, and again when it is another one or the scanner should move further.
+                if depth_window_hint.is_none() {
+                    window_said = None;
+                }
+                if let Some(hint) = depth_window_hint.filter(|v| newer_window_hint(*v, window_said)) {
+                    window_said = Some(hint);
+                    if let Some((c, _)) = capture.as_ref() {
+                        if let Ok(mut log) = c.lock() {
+                            log.event(&crate::model::depth_window_line(&hint, config.min_mm, config.max_mm));
+                        }
+                    }
+                }
+            }
             Err(mpsc::error::TrySendError::Full(update)) => {
                 carried_switch = update.auto_turntable;
                 carried_basis = update.track_basis;
@@ -1812,6 +1844,7 @@ pub async fn preview_worker(mut frames: mpsc::Receiver<PreviewFrame>, ui: mpsc::
             tracking: None,
             new_points: Vec::new(),
             still_limit: None,
+            depth_window_hint: None,
             keyframes: Vec::new(),
             rgb_keyframes: Vec::new(),
             ai_mask_overlay,
@@ -2774,6 +2807,7 @@ mod tests {
             other => panic!("{other:?}"),
         }
         assert_eq!(h.fused(), 0);
+        assert_eq!(h.live.lock_prompts_len(), 0, "the next pass would start with a click that chose nothing");
     }
 
     /// A panic inside the model: the helper thread catches it and answers like an error today —

@@ -329,13 +329,13 @@ fn comparison(app: &mut ScanCraftApp, ui: &mut egui::Ui) -> Option<Press> {
         );
     }
     if outcome.not_checked > 0 {
-        kit::row(ui, "Could not be checked", |ui| {
+        kit::row(ui, "Not checked", |ui| {
             kit::value_text(ui, &format!("{} frames", thousands(outcome.not_checked)), false)
         })
         .on_hover_text("Frames the evidence says nothing about; they move with the part they were stored against, not to a place of their own.");
     }
     if outcome.stayed > 0 {
-        kit::row(ui, "Left where they were stored", |ui| {
+        kit::row(ui, "Kept their place", |ui| {
             kit::value_text(ui, &format!("{} frames", thousands(outcome.stayed)), false)
         })
         .on_hover_text("The evidence judges their stored place the best fit, so they keep it bit for bit.");

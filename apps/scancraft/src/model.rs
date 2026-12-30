@@ -560,6 +560,10 @@ pub struct HolePreview {
     pub holes: Vec<scancraft_mesh::HoleInfo>,
     /// Per hole (in `holes` order): fill it (`true`) or keep it open.
     pub selected: Vec<bool>,
+    /// Per hole (in `holes` order): its loop is the longest of the connected piece it belongs to
+    /// ([`scancraft_mesh::largest_per_piece`]) — the outer border that "Keep the largest
+    /// opening" leaves open, one of every piece.
+    pub largest: Vec<bool>,
     /// The user toggled holes by hand: the size limit no longer resets the choice.
     pub manual: bool,
     /// The size limit the selection starts from (max size, keep largest), for the outline key.
@@ -571,14 +575,16 @@ pub struct HolePreview {
 }
 
 impl HolePreview {
-    /// The holes of a new mesh, with the size limit as the starting choice.
-    pub fn new(mesh_generation: u64, holes: Vec<scancraft_mesh::HoleInfo>, max_mm: f32, keep_largest: bool) -> Self {
-        let selected = Self::size_choice(&holes, max_mm, keep_largest);
-        HolePreview { mesh_generation, holes, selected, manual: false, basis: (max_mm, keep_largest), revision: 0, outline: None }
+    /// The holes of a new mesh, with the size limit as the starting choice. `largest` says which
+    /// loops are the outer border of their piece ([`scancraft_mesh::largest_per_piece`] of the
+    /// same mesh and holes).
+    pub fn new(mesh_generation: u64, holes: Vec<scancraft_mesh::HoleInfo>, largest: Vec<bool>, max_mm: f32, keep_largest: bool) -> Self {
+        let selected = Self::size_choice(&holes, &largest, max_mm, keep_largest);
+        HolePreview { mesh_generation, holes, selected, largest, manual: false, basis: (max_mm, keep_largest), revision: 0, outline: None }
     }
 
-    fn size_choice(holes: &[scancraft_mesh::HoleInfo], max_mm: f32, keep_largest: bool) -> Vec<bool> {
-        holes.iter().enumerate().map(|(i, h)| !(keep_largest && i == 0) && h.perimeter_mm <= max_mm).collect()
+    fn size_choice(holes: &[scancraft_mesh::HoleInfo], largest: &[bool], max_mm: f32, keep_largest: bool) -> Vec<bool> {
+        holes.iter().zip(largest).enumerate().map(|(i, (h, l))| !(keep_largest && (i == 0 || *l)) && h.perimeter_mm <= max_mm).collect()
     }
 
     /// Follows the size limit again when the user has not chosen by hand; `true` when the
@@ -589,7 +595,7 @@ impl HolePreview {
             return false;
         }
         self.basis = basis;
-        let selected = Self::size_choice(&self.holes, max_mm, keep_largest);
+        let selected = Self::size_choice(&self.holes, &self.largest, max_mm, keep_largest);
         let changed = selected != self.selected;
         self.selected = selected;
         self.revision += u64::from(changed);
@@ -631,6 +637,11 @@ impl HolePreview {
     /// takes).
     pub fn chosen(&self) -> Vec<usize> {
         (0..self.holes.len()).filter(|&i| self.fills(i)).collect()
+    }
+
+    /// Whether the choice leaves a piece's outer border open (one of `largest`, not filled).
+    pub fn keeps_a_border(&self) -> bool {
+        (0..self.holes.len()).any(|i| self.largest[i] && !self.fills(i))
     }
 }
 
@@ -814,6 +825,9 @@ pub struct ScanUpdate {
     /// Turntable: what stands still around the part is known (better) now, in the pass's own frame. The
     /// points shown so far that it does not keep go out.
     pub still_limit: Option<scancraft_slam::StillLimit>,
+    /// Turntable: part of the object is out of the depth window (open-issues 4.29), and this is what
+    /// to do about it. `None` again once it is not so any more (the scanner was moved).
+    pub depth_window_hint: Option<scancraft_slam::WindowVerdict>,
     /// Keyframes stored since the last update the interface received.
     pub keyframes: Vec<KeyframeInfo>,
     /// Calibrated RGB keyframes added since the last update.
@@ -1348,6 +1362,39 @@ pub fn thousands(n: usize) -> String {
 mod tests {
     use super::*;
 
+    /// A hole with `perimeter` mm of rim, standing alone as a loop of `perimeter / 10` vertices.
+    fn hole(perimeter: f32) -> scancraft_mesh::HoleInfo {
+        scancraft_mesh::HoleInfo {
+            vertices: (0..perimeter as usize / 10).map(|i| i as u32).collect(),
+            edge_count: perimeter as usize / 10,
+            perimeter_mm: perimeter,
+            diameter_mm: perimeter / 3.0,
+            centroid: [0.0; 3],
+        }
+    }
+
+    #[test]
+    fn fill_holes_leaves_the_border_of_every_piece_open() {
+        // One piece with a border and a small hole, and a loose piece beside it with only its
+        // border: "Keep the largest opening" must leave both borders open (open-issues 2.11) —
+        // before, only the largest loop of the whole mesh stayed, and the loose piece was
+        // closed all round.
+        let holes = vec![hole(300.0), hole(120.0), hole(40.0)];
+        let largest = [true, false, true]; // the big piece's border, its inner hole, the loose piece's border
+        let chosen = HolePreview::new(0, holes, largest.to_vec(), f32::INFINITY, true);
+        assert_eq!(chosen.selected, vec![false, true, false], "both borders stay open, the inner hole is filled");
+        assert_eq!(chosen.split(), (1, 2));
+        assert!(chosen.keeps_a_border());
+        // Without the setting every hole is chosen, borders among them.
+        let all = HolePreview::new(0, vec![hole(300.0), hole(120.0)], vec![true, false], f32::INFINITY, false);
+        assert_eq!(all.selected, vec![true, true]);
+        assert!(!all.keeps_a_border(), "no border is left open");
+        // The size limit still applies to what is not a border: a loose piece's border under it
+        // stays open too, because it is a border.
+        let small = HolePreview::new(0, vec![hole(300.0), hole(80.0), hole(40.0)], largest.to_vec(), 100.0, true);
+        assert_eq!(small.selected, vec![false, true, false], "the inner hole is filled, both borders stay open");
+    }
+
     #[test]
     fn thousands_groups_digits() {
         assert_eq!(thousands(0), "0");
@@ -1476,3 +1523,38 @@ mod tests {
 
 pub(crate) const TURNTABLE_STILL_LEFT_OUT: &str = "Turntable · What stands still around the part is left out";
 pub(crate) const TURNTABLE_NO_SUPPORT: &str = "Turntable · No support plane found";
+
+/// The one line the pass says while part of the object is out of the depth window on a turntable
+/// (open-issues 4.29): what to do, in whole centimetres.
+pub(crate) fn depth_window_line(verdict: &scancraft_slam::WindowVerdict, near_mm: f32, far_mm: f32) -> String {
+    use scancraft_slam::WindowVerdict;
+    match *verdict {
+        WindowVerdict::Fits => String::new(),
+        WindowVerdict::MoveBack { cm } => format!("Move the scanner about {cm} cm back: part of the object is too near to measure"),
+        WindowVerdict::MoveNearer { cm } => format!("Move the scanner about {cm} cm nearer: part of the object is too far to measure"),
+        WindowVerdict::TooLarge => format!("The object is too large for the depth window ({near_mm:.0}-{far_mm:.0} mm): no scanner distance shows it whole"),
+    }
+}
+
+/// The reason for `Tracking lost` when the distance is the cause: aiming back at the scanned area
+/// does not help there, moving the scanner does.
+pub(crate) fn depth_window_lost_line(verdict: &scancraft_slam::WindowVerdict, near_mm: f32, far_mm: f32) -> String {
+    use scancraft_slam::WindowVerdict;
+    match *verdict {
+        WindowVerdict::MoveBack { cm } => format!("Tracking lost · part of the object is too near to measure — move the scanner about {cm} cm back"),
+        WindowVerdict::MoveNearer { cm } => format!("Tracking lost · part of the object is too far to measure — move the scanner about {cm} cm nearer"),
+        WindowVerdict::TooLarge => format!("Tracking lost · the object is too large for the depth window ({near_mm:.0}-{far_mm:.0} mm)"),
+        WindowVerdict::Fits => "Tracking lost".to_string(),
+    }
+}
+
+/// The same as the status bar's short tracking item ([`depth_window_line`]'s long line).
+pub(crate) fn depth_window_short_line(verdict: &scancraft_slam::WindowVerdict) -> String {
+    use scancraft_slam::WindowVerdict;
+    match *verdict {
+        WindowVerdict::MoveBack { cm } => format!("Too near · Move back {cm} cm"),
+        WindowVerdict::MoveNearer { cm } => format!("Too far · Move nearer {cm} cm"),
+        WindowVerdict::TooLarge => "Too large for the depth window".to_string(),
+        WindowVerdict::Fits => String::new(),
+    }
+}

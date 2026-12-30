@@ -838,6 +838,9 @@ pub struct ScanCraftApp {
     pub(crate) turntable_state: Option<scancraft_pipeline::TurntableState>,
     /// The running capture leaves out what stands still around the part ([`ScanUpdate::still_limit`]).
     pub(crate) still_left_out: bool,
+    /// The running pass says now that part of the object is out of the depth window (open-issues 4.29,
+    /// [`ScanUpdate::depth_window_hint`]): what to do about it, `None` while nothing is said.
+    pub(crate) window_hint: Option<scancraft_slam::WindowVerdict>,
     pub tracking: Option<TrackingStatus>,
     pub fps: FpsMeter,
     pub budget_reached: bool,
@@ -1365,6 +1368,7 @@ impl ScanCraftApp {
             distance_histogram: None,
             turntable_state: None,
             still_left_out: false,
+            window_hint: None,
             tracking: None,
             fps: FpsMeter::default(),
             budget_reached: false,
@@ -3363,6 +3367,7 @@ impl ScanCraftApp {
                     self.distance_histogram = None;
                     self.turntable_state = None;
                     self.still_left_out = false;
+                    self.window_hint = None;
                     // The mode that really started (a continued pass's own, not the card's).
                     self.capture_mode = Some((scan_config.light, scan_config.tracking));
                     self.step_choice = None;
@@ -4019,6 +4024,9 @@ impl ScanCraftApp {
             }
             // What stands still around the part is known now: it goes out of what was shown so far.
             let capturing = matches!(self.capture, Capture::Running | Capture::Paused);
+            if capturing {
+                self.window_hint = u.depth_window_hint;
+            }
             if let Some((limit, pass)) = u.still_limit.filter(|_| capturing).zip(self.active_pass.and_then(|id| self.passes.iter_mut().find(|p| p.id == id))) {
                 let to_pass = pass.meta.transform.to_mat4().inverse();
                 pass.layer.append(project::place(std::mem::take(&mut u.new_points), &pass.meta.transform));
@@ -4747,6 +4755,8 @@ impl ScanCraftApp {
             self.selection = None;
         }
         self.passes_changed(&[id], &format!("{name} was deleted"));
+        // (Also without a merged model or a mesh to drop, this is a change to save.)
+        let _ = self.generation();
         self.say(if note.is_empty() { Tone::Normal } else { Tone::Warning }, format!("Deleted {name}{recording}{note}"));
         // The deleted pass may have been the only layer shown.
         self.reveal_something(false);
@@ -4757,6 +4767,7 @@ impl ScanCraftApp {
             return;
         }
         self.record(self.snapshot("Delete Mesh"));
+        let _ = self.generation();
         self.mesh = None;
         self.solid_offsets = None;
         if self.selection == Some(Node::Mesh) {
@@ -5163,7 +5174,8 @@ impl ScanCraftApp {
         let (max_mm, keep_largest) = (self.settings.fill_max_mm, self.settings.fill_keep_largest);
         if self.holes.as_ref().is_none_or(|h| h.mesh_generation != mesh.generation) {
             let holes = scancraft_mesh::HoleFiller::find_holes(&mesh.mesh);
-            self.holes = Some(HolePreview::new(mesh.generation, holes, max_mm, keep_largest));
+            let largest = scancraft_mesh::largest_per_piece(&mesh.mesh, &holes);
+            self.holes = Some(HolePreview::new(mesh.generation, holes, largest, max_mm, keep_largest));
         }
         if let Some(h) = self.holes.as_mut() {
             h.follow_size(max_mm, keep_largest);
@@ -5971,8 +5983,9 @@ impl ScanCraftApp {
                 let planned = chosen.len();
                 // Distinguishes "nothing chosen" from a mesh that has no holes to choose.
                 let no_holes = self.holes.as_ref().is_some_and(|h| h.holes.is_empty());
-                // The message says the border stays open when the largest opening is not chosen.
-                let border_kept = keep_largest && planned > 0 && !chosen.contains(&0);
+                // The message says the border stays open when a piece's largest opening is not
+                // chosen.
+                let border_kept = keep_largest && planned > 0 && self.holes.as_ref().is_some_and(|h| h.keeps_a_border());
                 self.spawn_undoable("Filling holes", "Fill Holes", move || {
                     if planned == 0 {
                         return JobResult::NoChange(if mesh.triangles.is_empty() {
@@ -7169,6 +7182,10 @@ mod track_again_tests;
 mod still_crop_tests;
 
 #[cfg(test)]
+#[path = "window_hint_tests.rs"]
+mod window_hint_tests;
+
+#[cfg(test)]
 #[path = "check_pass_tests.rs"]
 mod check_pass_tests;
 
@@ -8362,7 +8379,7 @@ pub(crate) mod tests {
 
     // ------------------------------------------------------------ the viewport alert
 
-    fn tracking_status(state: scancraft_slam::TrackingState) -> scancraft_slam::TrackingStatus {
+    pub(super) fn tracking_status(state: scancraft_slam::TrackingState) -> scancraft_slam::TrackingStatus {
         scancraft_slam::TrackingStatus {
             state,
             current_pose: Default::default(),
@@ -8392,7 +8409,7 @@ pub(crate) mod tests {
         }
     }
 
-    fn capturing_app() -> (ScanCraftApp, egui::Context) {
+    pub(super) fn capturing_app() -> (ScanCraftApp, egui::Context) {
         let (mut app, ctx) = camera_view_app();
         app.stage = Stage::Scan;
         app.show_inset = true;
@@ -10365,6 +10382,18 @@ pub(crate) mod tests {
         app.add_keep_open_site(plate, plate, plate_n);
         assert_eq!(app.solid_keep.len(), 2);
         assert_eq!(app.solid_keep[1].radius_mm, 2.0);
+    }
+
+    #[test]
+    fn deleting_a_pass_or_the_mesh_is_an_unsaved_change() {
+        let mut app = app();
+        add_fixed_pass(&mut app, 1, plate_with_dark_hole(), Transform::default());
+        add_fixed_pass(&mut app, 2, plate_with_dark_hole(), Transform::default());
+        app.project.saved_generation = app.next_generation;
+        assert!(!app.dirty());
+        app.delete_pass(2);
+        assert_eq!(app.passes.len(), 1);
+        assert!(app.dirty(), "closing the tab must ask to save");
     }
 
     #[test]

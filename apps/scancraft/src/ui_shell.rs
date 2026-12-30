@@ -707,6 +707,12 @@ pub(crate) fn tracking_status_line(app: &ScanCraftApp, t: &Tokens) -> (egui::Col
         // As in the viewport: a real near hold outranks what tracking shows (its frames count as lost).
         _ if app.hybrid_too_near() => (t.warning, "Too close · Move back".to_string()),
         _ if app.no_depth() => (t.warning, "No depth".to_string()),
+        // Part of the object out of the depth window on a turntable (open-issues 4.29): what to
+        // do, and when the part is lost the distance is the reason for it.
+        _ if app.depth_window_status().is_some() => {
+            let lost = matches!(app.tracking.as_ref().map(|s| s.state), Some(scancraft_slam::TrackingState::Lost));
+            (if lost { t.error } else { t.warning }, app.depth_window_status().unwrap())
+        }
         (Some(s), Capture::Running | Capture::Paused) => match s.state {
             scancraft_slam::TrackingState::Idle | scancraft_slam::TrackingState::Tracking | scancraft_slam::TrackingState::Slow if s.laser_calibrating && s.laser_faint => {
                 (t.error, crate::ui_viewport::with_calibration_progress("Laser lines too faint to calibrate", Some(s)))

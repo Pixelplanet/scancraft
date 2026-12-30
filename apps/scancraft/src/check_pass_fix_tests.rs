@@ -1383,6 +1383,58 @@ fn round2_card_sentences_use_the_apps_own_numbers() {
     );
 }
 
+#[test]
+fn the_cards_row_labels_fit_the_cards_label_column() {
+    // A row label paints on one line and is clipped where the label column ends, so it must be
+    // short enough for the Check Pass card (280 pt wide, its rows in a scroll area with a 12 pt
+    // margin each side, the label column at most 45 % of what is left). The words these replaced
+    // did not fit and were cut off mid-word.
+    let ctx = egui::Context::default();
+    scancraft_ui::fonts::install(&ctx);
+    let row_width = crate::ui_panels::PROPERTIES_WIDTH - 2.0 - 24.0;
+    let column = 0.45 * row_width;
+    let width = |label: &str| {
+        let mut w = 0.0;
+        crate::test_frame::run_ui(
+            &ctx,
+            egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(row_width, 100.0))), ..Default::default() },
+            |ui| w = ui.painter().layout_no_wrap(label.to_string(), egui::FontId::proportional(scancraft_ui::Tokens::get().font_label), egui::Color32::WHITE).size().x,
+        );
+        w
+    };
+    for label in ["Not checked", "Kept their place"] {
+        let w = width(label);
+        println!("{label:?} needs {w:.1} pt of the {column:.1} pt column");
+        assert!(w <= column, "{label:?} is cut off in the card ({w:.1} of {column:.1} pt)");
+    }
+    // The words they replaced did not fit, which is what the shorter ones answer.
+    for cut in ["Could not be checked", "Left where they were stored"] {
+        let w = width(cut);
+        println!("{cut:?} needed {w:.1} pt of the {column:.1} pt column");
+        assert!(w > column, "{cut:?} would fit whole ({w:.1} of {column:.1} pt)");
+    }
+    // And the card really says them: a pass whose second half was turned round out of sight of
+    // the rest, with a few frames moved besides, shows the row.
+    let dir = temp_dir("check-card-labels");
+    let mut app = recording_app_motion(&dir, motion());
+    let config = plain(TrackingMode::Feature, TurntableMode::HandheldFreeform, false);
+    let id = capture_pass(&mut app, config, 70);
+    let data = keyframe_data(&app, id);
+    let n = data.len();
+    let few: HashSet<u64> = data[..3].iter().map(|d| d.id).collect();
+    let half: HashSet<u64> = data[n / 2..].iter().map(|d| d.id).collect();
+    turn_session_frames(&mut app, id, 0, &few, 6.0);
+    turn_session_frames(&mut app, id, 0, &half, 180.0);
+    run_check(&mut app, id);
+    let o = &proposal(&app).outcome;
+    println!("moved {}, not checked {}, kept their place {}", o.moved.0, o.not_checked, o.stayed);
+    assert!(o.changed() && o.not_checked > 0, "the card shows the Not checked row: {}", app.status);
+    let texts = card_texts(&mut app);
+    assert!(texts.iter().any(|t| t == "Not checked"), "{texts:?}");
+    release(&mut app);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A pass placed by markers is refused by its tracking mode (round 2, finding 5). The library's
 /// refusal looks at the frames only, so a turntable Marker pass whose frames are all keyframes
 /// was not refused; the check compares shapes, but marker tracking places the frames by the

@@ -643,3 +643,138 @@ fn many_made_up_passes() {
     let share = |from: f32, to: f32| 100.0 * share_gone(&all, from..to);
     println!("MANY {hurt} of {} passes lose points of the part; of what stands around go {:.0} % up to 260 degrees, {:.0} % up to 350, {:.0} % above", all.len(), share(0.0, 260.0), share(260.0, 350.0), share(350.0, 1e9));
 }
+
+/// What the pass says about the depth window, through a whole tracker as a capture runs it
+/// (`Tracker::part_window`): the last value after every frame was stored, and how many frames
+/// in it said something.
+fn window_of(pass: &Pass, near: f32, far: f32) -> (Vec<crate::PartWindow>, usize) {
+    let frames: Vec<_> = (0..pass.turn.len()).into_par_iter().filter_map(|i| pass.frame(i)).collect();
+    let mut t = Tracker::with_config(config());
+    t.set_leave_out_still(true);
+    let (mut all, mut said) = (Vec::new(), 0);
+    for (k, depth) in &frames {
+        t.current_pose = k.pose;
+        let points: Vec<_> = k.points.iter().map(PackedPoint::unpack).collect();
+        t.store_frame(&points, &points[..1], 0.1, 0.0, Some(depth), true);
+        t.flush();
+        let Some(w) = t.part_window() else { continue };
+        if !matches!(w.verdict(near, far), crate::WindowVerdict::Fits) {
+            said += 1;
+        }
+        if all.last() != Some(&w) {
+            all.push(w);
+        }
+    }
+    (all, said)
+}
+#[test]
+fn a_part_too_near_says_how_far_to_move_the_scanner() {
+    // The axis 248 mm from the scanner, a part reaching 95 mm out: its near side comes to about
+    // 144 mm, far below the 200 mm the mode measures from (open-issues 4.29, the real case).
+    let mut pass = Pass::of(cylinder(95.0, 40.0));
+    pass.distance_mm = 260.0;
+    let (all, _) = window_of(&pass, 200.0, 600.0);
+    let w = all.last().expect("the pass says something about the window");
+    println!("too near: {w:?} -> {:?}", w.verdict(200.0, 600.0));
+    let near = nearest_depth(&pass, 95.0, 40.0);
+    assert!((w.near_mm - near).abs() < 8.0, "{w:?}, it comes as near as {near:.0} mm");
+    match w.verdict(200.0, 600.0) {
+        crate::WindowVerdict::MoveBack { cm } => assert!((5..=8).contains(&cm), "move {cm} cm back"),
+        v => panic!("{v:?}"),
+    }
+    // The near side is beyond the limit, so no frame ever measured it: the reach says it anyway.
+}
+
+#[test]
+fn a_part_too_far_says_how_far_to_move_the_scanner() {
+    let mut pass = Pass::of(cylinder(95.0, 40.0));
+    pass.distance_mm = 560.0;
+    let (all, _) = window_of(&pass, 200.0, 600.0);
+    let w = all.last().expect("the pass says something about the window");
+    println!("too far: {w:?} -> {:?}", w.verdict(200.0, 600.0));
+    match w.verdict(200.0, 600.0) {
+        crate::WindowVerdict::MoveNearer { cm } => assert!((4..=8).contains(&cm), "move {cm} cm nearer"),
+        v => panic!("{v:?}"),
+    }
+}
+
+#[test]
+fn a_part_that_fits_the_window_says_nothing() {
+    // The good recordings: the axis 305-313 mm from the scanner, the part at most 86 mm out,
+    // ten passes without a lost frame (open-issues 4.29). Nothing may be said.
+    for (distance, elevation) in [(323.0, 19.0), (311.0, 11.0), (330.0, 18.0)] {
+        let mut pass = Pass::of(cylinder(86.0, 70.0));
+        pass.distance_mm = distance;
+        pass.elevation_deg = elevation;
+        let (all, said) = window_of(&pass, 200.0, 600.0);
+        println!("scanner {:.0} mm away: {:?}", distance, all.last());
+        assert_eq!(said, 0, "{:?} in {all:?}", all.last().map(|w| w.verdict(200.0, 600.0)));
+    }
+}
+
+#[test]
+fn a_part_off_the_axis_is_judged_by_its_reach_not_its_centre() {
+    // A tube of 30 mm whose centre stands 46 mm off the axis: it reaches 76 mm out. The axis
+    // 262 mm from the scanner: its centre would fit, what reaches out does not.
+    let mut pass = Pass::of(Box::new(|p| tube(p - Vec3::new(45.0, 10.0, 0.0), 30.0, 0.0, 80.0)));
+    pass.distance_mm = 275.0;
+    let (all, _) = window_of(&pass, 200.0, 600.0);
+    let w = all.last().expect("the pass says something about the window");
+    println!("off the axis: {w:?} -> {:?}", w.verdict(200.0, 600.0));
+    match w.verdict(200.0, 600.0) {
+        crate::WindowVerdict::MoveBack { cm } => assert!((1..=4).contains(&cm), "move {cm} cm back"),
+        v => panic!("{v:?}"),
+    }
+}
+
+#[test]
+fn a_part_too_large_for_the_window_says_that_instead_of_a_move() {
+    // A square box, half 210 mm to a side, reaching 297 mm out: no place of a 200-600 mm window
+    // shows it whole, so moving the scanner would only trade the near side for the far one. (It
+    // has to be seen from far enough for its sides to be in view at all; from 330 mm only its
+    // top would be, which looks the same however it turns.)
+    let mut pass = Pass::of(slab_shape(210.0));
+    pass.still = room(360.0);
+    pass.distance_mm = 500.0;
+    let (all, _) = window_of(&pass, 200.0, 600.0);
+    let w = all.last().expect("the pass says something about the window");
+    println!("too large: {w:?} -> {:?}", w.verdict(200.0, 600.0));
+    assert_eq!(w.verdict(200.0, 600.0), crate::WindowVerdict::TooLarge);
+}
+
+#[test]
+fn the_word_about_the_distance_comes_early_and_goes_when_the_scanner_has_moved() {
+    let mut pass = Pass::of(slab_shape(60.0));
+    pass.distance_mm = 260.0;
+    pass.turn = turning(240, 2.0);
+    pass.scanner = Box::new(|i| (Vec3::new(0.0, -8.0 * i.saturating_sub(80).min(10) as f32, 0.0), 0.0));
+    let mut t = Tracker::with_config(config());
+    t.set_leave_out_still(true);
+    let mut said = Vec::new();
+    for i in 0..pass.turn.len() {
+        let Some((k, depth)) = pass.frame(i) else { continue };
+        t.current_pose = k.pose;
+        let points: Vec<_> = k.points.iter().map(PackedPoint::unpack).collect();
+        t.store_frame(&points, &points[..1], 0.1, 0.0, Some(&depth), true);
+        t.flush();
+        let v = t.part_window().map(|w| w.verdict(200.0, 600.0));
+        if said.last().map(|s: &(usize, _)| s.1) != Some(v) {
+            said.push((i, v));
+        }
+    }
+    println!("said {said:?}");
+    let first = said.iter().find(|(_, v)| matches!(v, Some(crate::WindowVerdict::MoveBack { .. }))).expect("it is said").0;
+    assert!(first <= 75, "said after {} degrees", 2 * first);
+    assert!(matches!(said.last().unwrap().1, None | Some(crate::WindowVerdict::Fits)), "it still says so after the move");
+}
+
+/// The least depth of a round part `r` out and `height` high about the axis.
+fn nearest_depth(pass: &Pass, r: f32, height: f32) -> f32 {
+    let (sin, cos) = pass.elevation_deg.to_radians().sin_cos();
+    (0..=20).map(|k| pass.distance_mm - r * cos - (height * k as f32 / 20.0 - 40.0) * sin).fold(f32::INFINITY, f32::min)
+}
+
+/// A square box, half `half` mm to a side, 80 mm high.
+fn slab_shape(half: f32) -> Shape {
+    Box::new(move |p| slab(p, [0.0, 0.0, 40.0], [half, half, 40.0], 0.0))
+}
