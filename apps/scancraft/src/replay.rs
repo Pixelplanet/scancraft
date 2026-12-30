@@ -456,6 +456,13 @@ pub(crate) fn session_hybrid_movement(segment: Option<&scancraft_io::capture::Ca
     segment.and_then(|s| s.settings.get("hybrid_movement")).and_then(serde_json::Value::as_bool).unwrap_or(false)
 }
 
+/// Whether a recorded turntable session's region estimate saw the depth the capture window cuts
+/// away (`scancraft_pipeline::PipelineOptions::turntable_region_full_depth`); one from before the
+/// rule did not.
+pub(crate) fn session_turntable_region_full_depth(segment: Option<&scancraft_io::capture::CaptureSegment>) -> bool {
+    segment.and_then(|s| s.settings.get("turntable_region_full_depth")).and_then(serde_json::Value::as_bool).unwrap_or(false)
+}
+
 /// The colour-geometry options a replayed session runs with: its record's
 /// `colour_geometry_version` mapped back (`scancraft_pipeline::ColourGeometryOptions::for_capture_version`).
 /// A session without the field was captured before the versions existed: version 0, off, so it
@@ -1092,6 +1099,7 @@ pub(crate) fn replay_log(
             },
             hybrid_dots: scancraft_pipeline::hybrid_dots_recorded(s.map_or(&serde_json::Value::Null, |s| &s.settings))?,
             hybrid_movement: session_hybrid_movement(s),
+            turntable_region_full_depth: session_turntable_region_full_depth(s),
             wide_dots: session_wide_dots(s),
             dot_place: session_dot_place(s),
             turntable_pass_region: previous_turntable_region.filter(|_| s.is_some_and(|s| s.continued)),
@@ -2246,6 +2254,18 @@ mod tests {
         assert!(!session_wide_dots(None));
         assert!(session_dot_place(Some(&session(serde_json::json!({ "wide_dots": true, "dot_place": true })))));
         assert!(!session_dot_place(Some(&session(serde_json::json!({ "wide_dots": true })))));
+    }
+
+    #[test]
+    fn a_session_replays_with_the_region_rule_it_ran_with_and_an_old_one_without() {
+        let session = |settings: serde_json::Value| scancraft_io::capture::CaptureSegment { settings, ..Default::default() };
+        assert!(session_turntable_region_full_depth(Some(&session(serde_json::json!({ "turntable_region_full_depth": true })))));
+        assert!(!session_turntable_region_full_depth(Some(&session(serde_json::json!({ "turntable_region_full_depth": false })))));
+        assert!(
+            !session_turntable_region_full_depth(Some(&session(serde_json::json!({ "min_mm": 250.0 })))),
+            "a session from before the rule has no entry and replays with the old estimate"
+        );
+        assert!(!session_turntable_region_full_depth(None));
     }
 
     #[test]

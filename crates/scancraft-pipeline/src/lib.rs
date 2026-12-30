@@ -2360,6 +2360,16 @@ pub fn marker_line_pieces_recorded(settings: &serde_json::Value) -> bool {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn the_region_rule_is_the_default_for_new_turntable_passes_only() {
+        use scancraft_driver::{ScanConfig, TurntableMode};
+        let config = |turntable_mode: TurntableMode| ScanConfig { turntable_mode, ..ScanConfig::default() };
+        assert!(turntable_region_full_depth_default(&config(TurntableMode::TurntableContinuous)));
+        assert!(turntable_region_full_depth_default(&config(TurntableMode::TurntableStep)));
+        assert!(turntable_region_full_depth_default(&config(TurntableMode::Auto)), "the filter is built when the switch fires");
+        assert!(!turntable_region_full_depth_default(&config(TurntableMode::HandheldFreeform)), "no turntable filter, the rule is inert");
+    }
+
+    #[test]
     fn a_point_is_beside_the_object_only_clearly_outside_its_area() {
         let camera = scancraft_core::ColorCamera {
             width: 640,

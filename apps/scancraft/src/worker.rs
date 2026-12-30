@@ -202,6 +202,8 @@ pub struct WorkerConfig {
     pub hybrid_dots: scancraft_pipeline::hybrid::DotFill,
     /// Hybrid HD: `scancraft_pipeline::PipelineOptions::hybrid_movement`.
     pub hybrid_movement: bool,
+    /// Turntable capture: `scancraft_pipeline::PipelineOptions::turntable_region_full_depth`.
+    pub turntable_region_full_depth: bool,
     /// Cross Lines + Color / Feature: `scancraft_pipeline::PipelineOptions::wide_dots`.
     pub wide_dots: bool,
     /// Cross Lines + Color / Feature: `scancraft_pipeline::PipelineOptions::dot_place`.
@@ -734,6 +736,7 @@ pub async fn scan_worker_in(
         colour_geometry,
         hybrid_dots: config.hybrid_dots,
         hybrid_movement: config.hybrid_movement,
+        turntable_region_full_depth: config.turntable_region_full_depth,
         wide_dots: config.wide_dots,
         dot_place: config.dot_place,
         turntable_pass_region: markers.turntable_region,
@@ -2369,7 +2372,7 @@ mod tests {
     }
 
     fn worker_config() -> WorkerConfig {
-        WorkerConfig { min_mm: 150.0, max_mm: 420.0, point_pitch_mm: 1.0, imu_to_sensor: None, laser_metro: None, live_mask_off: None, transport: None, marker_line_pieces: false, colour_geometry_version: None, one_layer: false, hybrid_dots: Default::default(), hybrid_movement: false, wide_dots: false, dot_place: false, colour_ahead: None }
+        WorkerConfig { min_mm: 150.0, max_mm: 420.0, point_pitch_mm: 1.0, imu_to_sensor: None, laser_metro: None, live_mask_off: None, transport: None, marker_line_pieces: false, colour_geometry_version: None, one_layer: false, hybrid_dots: Default::default(), hybrid_movement: false, turntable_region_full_depth: false, wide_dots: false, dot_place: false, colour_ahead: None }
     }
 
     #[test]

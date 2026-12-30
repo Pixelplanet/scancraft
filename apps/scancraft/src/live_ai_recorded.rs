@@ -214,6 +214,7 @@ fn recorded_hand_turned_live() {
         one_layer: true,
         hybrid_dots: DotFill::WeakFringes,
         hybrid_movement: true,
+        turntable_region_full_depth: false,
         wide_dots: false,
         dot_place: false,
         colour_ahead: None,

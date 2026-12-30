@@ -2800,8 +2800,11 @@ mod tests {
     }
 
     fn render_with_extra(angle: f32, extra: &[(Vec3, f32)]) -> DepthMap {
+        render_with_extra_from(sensor_pose(), angle, extra)
+    }
+
+    fn render_with_extra_from(pose: Transform, angle: f32, extra: &[(Vec3, f32)]) -> DepthMap {
         let k = intrinsics();
-        let pose = sensor_pose();
         let o = pose.translation;
         let to_object = Quat::from_rotation_z(-angle);
         let mut data = vec![0u16; W * H];
@@ -4900,5 +4903,54 @@ mod tests {
             }
         }
         assert!(handle_pts > 200, "tab surface fused: {handle_pts} points beyond 62 mm near the tab");
+    }
+
+    /// Open-issues 4.28: the capture window's near limit can cut the platter's near rim (here the
+    /// sensor stands 260 mm away and the rim lies ~200 mm off, inside the 250 mm near limit).
+    /// The estimate that also pools the depth outside the window finds the disc; without it the
+    /// plane lands on the table below or the radius runs out past the disc.
+    #[test]
+    fn the_region_estimate_sees_the_platter_rim_outside_the_capture_window() {
+        let target = Vec3::new(0.0, 0.0, 35.0);
+        let elevation = 35f32.to_radians();
+        let position = target + Vec3::new(0.0, -elevation.cos(), elevation.sin()) * 260.0;
+        let forward = (target - position).normalize();
+        let right = forward.cross(Vec3::Z).normalize();
+        let up = right.cross(forward);
+        let pose = Transform {
+            rotation: Quat::from_mat3(&Mat3::from_cols(right, forward, up)),
+            translation: position,
+            scale: Vec3::ONE,
+        };
+        let plane_z = |r: &TurntableRegion| {
+            let n = pose.rotation * r.normal;
+            (r.offset + n.dot(pose.translation)) / n.z
+        };
+        for support in [false, true] {
+            let run = |estimate_window_mm: Option<(f32, f32)>| {
+                let config = TurntableConfig { estimate_window_mm, ..TurntableConfig::default() };
+                let source = OnDeviceDepth { edge: None, ..OnDeviceDepth::new(250.0, 500.0) };
+                let mut filter = TurntableFilter::new(Box::new(source), config.clone());
+                if support {
+                    filter = filter.require_visible_support();
+                }
+                let mut frame = SensorFrame::new(0, 0);
+                frame.depth = Some(render_with_extra_from(pose, 0.0, &[]));
+                for _ in 0..config.init_frames.max(1) + 1 {
+                    let _ = filter.process(&frame);
+                }
+                filter.region().cloned()
+            };
+            let on_disc = |r: &Option<TurntableRegion>| {
+                // The plane on the disc top and a radius that keeps the whole object (its
+                // furthest point lies ~49 mm from the axis) without running out past the disc.
+                r.as_ref().is_some_and(|r| (plane_z(r) - DISC_TOP).abs() <= 2.0 && (55.0..170.0).contains(&r.radius_mm))
+            };
+            let old = run(None);
+            let wide = run(Some((125.0, 500.0)));
+            let seen = |r: &Option<TurntableRegion>| r.as_ref().map(|r| (plane_z(r), r.radius_mm));
+            assert!(!on_disc(&old), "support {support}: the old estimate unexpectedly found the disc: {:?}", seen(&old));
+            assert!(on_disc(&wide), "support {support}: the wide estimate missed the disc: {:?}", seen(&wide));
+        }
     }
 }

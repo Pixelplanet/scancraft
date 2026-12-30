@@ -3203,6 +3203,7 @@ impl ScanCraftApp {
             one_layer: false,
             hybrid_dots: Default::default(),
             hybrid_movement: true,
+            turntable_region_full_depth: true,
             wide_dots: false,
             dot_place: false,
             colour_ahead: None,
@@ -3334,6 +3335,9 @@ impl ScanCraftApp {
                     self.step_choice = None;
                     self.budget_reached = false;
                     let mut config = self.worker_config(scan_config.accuracy.point_pitch_mm());
+                    // The region rule a new pass runs with depends on the mode (a handheld pass
+                    // never builds a turntable filter, so the rule is inert there).
+                    config.turntable_region_full_depth = scancraft_pipeline::turntable_region_full_depth_default(&scan_config);
                     // A scan the live AI mask cannot work in (no colour frames, no depth image to
                     // cut) is captured unmasked; the scanner and the pipeline say so before frames come.
                     config.live_mask_off = crate::live_ai::mask_off_reason(self.connection.as_ref().map(|c| &c.capabilities), &scan_config);
@@ -6674,6 +6678,11 @@ impl ScanCraftApp {
         if scancraft_pipeline::wide_dots_default(scan_config) {
             settings["wide_dots"] = worker.wide_dots.into();
             settings["dot_place"] = worker.dot_place.into();
+        }
+        // Turntable capture: whether the region estimate saw the depth the capture window cuts
+        // away. A replay reads it; a session without it ran before the rule.
+        if scan_config.turntable_mode != scancraft_driver::TurntableMode::HandheldFreeform {
+            settings["turntable_region_full_depth"] = worker.turntable_region_full_depth.into();
         }
         let tracker = format!("{:?}", project::tracker_config(scan_config, pass.meta.device.as_ref(), pass.meta.dense_marker_fusion, pass.meta.one_layer_fusion));
         let capture = pass.meta.capture.get_or_insert_with(crate::capture::CaptureLog::shared).clone();
@@ -20693,6 +20702,45 @@ pub(crate) mod tests {
             assert_eq!(capture_of(&app, id).lock().unwrap().record.captures[0].settings[rule].as_bool(), Some(true), "{rule}");
         }
         let folder = dir.join("Dots");
+        app.save_project(folder.clone());
+        wait_for_jobs(&mut app, Duration::from_secs(60));
+        let c = crate::replay::replay_pass(&folder, id, crate::replay::ReplayFrames::Logged).unwrap().comparison.unwrap();
+        assert!(c.frames >= 4 && c.state_differs == 0 && c.max_translation_mm < 0.05, "{c:?}");
+        release(&mut app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Turntable capture: the record says the region estimate saw the depth outside the capture
+    /// window, and the pass replays exactly with it. A handheld pass never builds the filter, so
+    /// its record says nothing about the rule.
+    #[test]
+    fn a_turntable_pass_records_the_region_rule_and_replays() {
+        let dir = temp_dir("region-rule");
+        let mut app = recording_app(&dir);
+        app.disconnect();
+        let device = scancraft_driver::MockDevice::new(DeviceTransport::Virtual { name: "simulated_scanner_0".into() })
+            .with_motion(scancraft_driver::mock::MockMotion { period_ms: 66, ..Default::default() })
+            .with_mode_support(scancraft_driver_revopoint::modes::pop4_modes());
+        simulator_device(&mut app, device);
+        let config = ScanConfig {
+            tracking: scancraft_driver::TrackingMode::Marker,
+            turntable_mode: scancraft_driver::TurntableMode::TurntableContinuous,
+            ..ScanConfig::default()
+        };
+        let id = capture_pass(&mut app, config.clone(), 8);
+        recorded(&app, id);
+        assert_eq!(
+            capture_of(&app, id).lock().unwrap().record.captures[0].settings["turntable_region_full_depth"].as_bool(),
+            Some(true)
+        );
+        let hand = capture_pass(
+            &mut app,
+            ScanConfig { turntable_mode: scancraft_driver::TurntableMode::HandheldFreeform, ..config },
+            4,
+        );
+        recorded(&app, hand);
+        assert!(capture_of(&app, hand).lock().unwrap().record.captures[0].settings.get("turntable_region_full_depth").is_none());
+        let folder = dir.join("Region");
         app.save_project(folder.clone());
         wait_for_jobs(&mut app, Duration::from_secs(60));
         let c = crate::replay::replay_pass(&folder, id, crate::replay::ReplayFrames::Logged).unwrap().comparison.unwrap();
