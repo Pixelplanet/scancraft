@@ -1802,6 +1802,17 @@ impl ScanCraftApp {
                 return PointShading::Vertex;
             }
         }
+        // Filled points the open Select Points tool paints teal outside a preview (after Apply
+        // cleared the marks) need the vertex shading too.
+        if self.tool == Some(crate::model::Tool::SelectPoints)
+            && self.select.as_ref().is_some_and(|s| {
+                s.teal
+                    .iter()
+                    .any(|(t, g, n, l)| l.is_some() && self.target_layer(*t).is_some_and(|layer| layer.generation == *g && layer.len() == *n))
+            })
+        {
+            return PointShading::Vertex;
+        }
         if !self.manual_point_shading && self.point_shading == PointShading::Lit
             && self.capture == Capture::Idle && self.object_picking.is_none() && self.shown_proposal().is_none() {
             let mut shown = self.passes.iter().filter(|p| p.layer.visible && p.layer.len() > 0);
@@ -4105,6 +4116,14 @@ impl ScanCraftApp {
         match target {
             CleanTarget::Pass(id) => self.passes.iter().find(|p| p.id == id).map(|p| &*p.layer.cloud),
             CleanTarget::Merged => self.merged.as_ref().map(|m| &*m.layer.cloud),
+        }
+    }
+
+    /// A clean target's shown layer (points and their GPU copy).
+    pub fn target_layer(&self, target: CleanTarget) -> Option<&crate::model::CloudLayer> {
+        match target {
+            CleanTarget::Pass(id) => self.passes.iter().find(|p| p.id == id).map(|p| &p.layer),
+            CleanTarget::Merged => self.merged.as_ref().map(|m| &m.layer),
         }
     }
 

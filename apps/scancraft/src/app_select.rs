@@ -136,10 +136,18 @@ pub struct SelectState {
     pub stroke_job: Option<Receiver<Result<Vec<(CleanTarget, StrokeChange)>, String>>>,
     /// A background job failed; said once in the card.
     pub error: Option<String>,
+    /// Filled points (confidence 0) painted teal, kept per shown target so they stay visible
+    /// while the tool is open even when no preview shows them (after Apply cleared the marks):
+    /// (target, the layer generation and point count it was built for, the layer, or None when
+    /// the target has no filled points).
+    pub teal: Vec<(CleanTarget, u64, usize, Option<Arc<Vec<scancraft_render::GpuPoint>>>)>,
 }
 
 /// How long the camera must rest before the view cache is rebuilt.
 const REBUILD_DELAY: Duration = Duration::from_millis(150);
+/// The generation flag of a Select Points teal layer (bits 56-62 carry the other layers' flags;
+/// 57 is free), so the renderer re-uploads when the teal layer replaces a target's own.
+const TEAL_GENERATION_BIT: u64 = 1 << 57;
 /// A click picks the piece of the point this close to the cursor (points), the app's pick radius.
 const PICK_PX: f32 = 6.0;
 /// Points within this height of the target's table are the support, not part of a piece (mm).
@@ -171,6 +179,7 @@ impl SelectState {
             drag: None,
             stroke_job: None,
             error: None,
+            teal: Vec::new(),
         }
     }
 
@@ -272,6 +281,64 @@ impl ScanCraftApp {
         View { vp: self.camera.view_projection(), rect, scale: 2.0 * (self.camera.fov_y_rad * 0.5).tan() / rect[3].max(1.0) }
     }
 
+    /// Keeps the teal layers of the shown targets in step with their surfaces: a target whose
+    /// generation or point count changed gets its filled points (confidence 0) painted teal, so
+    /// they stay visible while the tool is open even when no preview shows them (after Apply
+    /// cleared the marks). Called every frame from `update_select`; the scan runs only for a
+    /// target whose surface changed.
+    fn refresh_teal_layers(&mut self, lens: &[(CleanTarget, usize)]) {
+        // Collect first: the layers are read here, the state written afterwards.
+        let mut wanted: Vec<(CleanTarget, u64, usize, Arc<PointCloud>, Arc<Vec<scancraft_render::GpuPoint>>)> = Vec::new();
+        for (t, _) in lens {
+            if let Some(l) = self.target_layer(*t) {
+                wanted.push((*t, l.generation, l.len(), Arc::clone(&l.cloud), Arc::clone(&l.gpu)));
+            }
+        }
+        let Some(s) = self.select.as_mut() else { return };
+        s.teal.retain(|(t, ..)| wanted.iter().any(|(w, ..)| w == t));
+        for (t, generation, len, cloud, gpu) in wanted {
+            if s.teal.iter().any(|(et, eg, el, _)| *et == t && *eg == generation && *el == len) {
+                continue;
+            }
+            let layer = if cloud.points.iter().any(|p| p.confidence == 0.0) {
+                // The GPU copy is built from the cloud in its order (a tinted copy too); rebuild
+                // it from the cloud only if a layer ever diverges.
+                let mut v: Vec<scancraft_render::GpuPoint> = if gpu.len() == cloud.points.len() {
+                    gpu.as_ref().clone()
+                } else {
+                    scancraft_render::gpu_points(&cloud)
+                };
+                for (p, g) in cloud.points.iter().zip(v.iter_mut()) {
+                    if p.confidence == 0.0 {
+                        g.color = removal::FILLED_COLOUR;
+                    }
+                }
+                Some(Arc::new(v))
+            } else {
+                None
+            };
+            match s.teal.iter_mut().find(|(et, ..)| *et == t) {
+                Some(e) => *e = (t, generation, len, layer),
+                None => s.teal.push((t, generation, len, layer)),
+            }
+        }
+    }
+
+    /// The layer that draws a shown target's filled points teal while Select Points is open and
+    /// no preview covers the target: (generation, points). None when the tool is closed, the
+    /// target has no filled points, or its surface changed since the layer was built.
+    pub fn select_teal_layer(&self, target: CleanTarget, generation: u64, len: usize) -> Option<(u64, Arc<Vec<scancraft_render::GpuPoint>>)> {
+        if self.tool != Some(Tool::SelectPoints) {
+            return None;
+        }
+        let s = self.select.as_ref()?;
+        let (_, g, n, layer) = s.teal.iter().find(|(t, ..)| *t == target)?;
+        if *g != generation || *n != len {
+            return None;
+        }
+        layer.as_ref().map(|l| (generation | TEAL_GENERATION_BIT, Arc::clone(l)))
+    }
+
     /// Keeps the tool's state in step with the camera and the shown targets, and finishes
     /// background work. Called every frame from the viewport with its rect (points).
     pub fn update_select(&mut self, rect: [f32; 4]) {
@@ -280,6 +347,7 @@ impl ScanCraftApp {
         }
         let targets = self.clean_targets();
         let lens = self.select_targets();
+        self.refresh_teal_layers(&lens);
         let targets_key = self.select_targets_key(&targets, &lens);
         let key = self.select_cache_key(&targets, rect);
         let now = Instant::now();

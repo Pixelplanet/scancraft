@@ -1494,6 +1494,69 @@ fn select_fill_adds_points_inside_the_marks_remembered_as_filled() {
     assert_eq!(edit_cloud(&app).len(), n_before, "undo removes the filled points");
 }
 
+/// The point layers the 3D view would draw now, without a window: the seam `central` builds its
+/// frame from (`ui_viewport::scene_frame`), run inside one egui frame.
+fn view_point_layers(app: &mut ScanCraftApp) -> Vec<Arc<Vec<scancraft_render::GpuPoint>>> {
+    let ctx = egui::Context::default();
+    scancraft_ui::fonts::install(&ctx);
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 800.0));
+    let mut layers = Vec::new();
+    let _ = crate::test_frame::run_ui(&ctx, egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+        let view = ui.max_rect();
+        let scene = crate::ui_viewport::scene_frame(app, &ui.ctx().clone(), view, 1.0);
+        layers = scene.frame.points.into_iter().filter(|l| !l.overlay).map(|l| l.points).collect();
+    });
+    layers
+}
+
+/// After Apply the marks are cleared, so no preview shows the filled points any more: the open
+/// tool keeps painting them teal itself (review finding 6), the view takes the vertex shading
+/// for it, and closing the tool returns the pass to its own layer.
+#[test]
+fn select_fill_keeps_the_filled_points_teal_after_apply() {
+    let (mut app, n_before) = gap_app(11);
+    assert!(app.wait_for_proposal(Duration::from_secs(60)), "the preview is computed");
+    app.apply_select();
+    run_jobs(&mut app);
+    let after = edit_cloud(&app);
+    let filled = after.len() - n_before;
+    assert!(filled > 0, "points were added");
+    let s = app.select.as_ref().expect("the tool stays open after Apply");
+    assert_eq!(s.marked(), 0, "the marks are cleared");
+    // Let the post-Apply proposal settle (no marks: every target is skipped), so no stale
+    // preview paints colours and the shading below comes from the tool's own teal layer.
+    assert!(app.wait_for_proposal(Duration::from_secs(60)), "the empty proposal settles");
+    assert!(
+        app.shown_proposal().is_none_or(|p| p.parts.is_empty()),
+        "no preview part covers the pass after Apply"
+    );
+    // The view draws the pass's filled points teal although no preview covers them now.
+    let layers = view_point_layers(&mut app);
+    let drawn = layers.iter().find(|l| l.len() == after.len()).expect("the pass is drawn");
+    let mut teal = 0;
+    for (i, p) in after.points.iter().enumerate() {
+        let g = &drawn[i];
+        if p.confidence == 0.0 {
+            assert_eq!(g.color, crate::removal::FILLED_COLOUR, "filled point {i} is not teal after Apply");
+            teal += 1;
+        } else {
+            assert_eq!(g.color, scancraft_render::GpuPoint::from_point(p).color, "original point {i} changed colour");
+        }
+    }
+    assert_eq!(teal, filled, "every filled point is drawn teal");
+    assert_eq!(
+        app.display_shading(),
+        scancraft_render::PointShading::Vertex,
+        "the teal needs the vertex shading"
+    );
+    // Closing the tool lets the pass be drawn as it is again, in the user's shading.
+    app.close_tool();
+    let layers = view_point_layers(&mut app);
+    let drawn = layers.iter().find(|l| l.len() == after.len()).expect("the pass is drawn");
+    assert!(Arc::ptr_eq(drawn, &app.passes[0].layer.gpu), "without the tool the pass's own layer is drawn");
+    assert_eq!(app.display_shading(), scancraft_render::PointShading::Lit, "the user's shading returns");
+}
+
 #[test]
 fn select_fill_survives_save_and_open() {
     let (mut app, n_before) = gap_app(13);

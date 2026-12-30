@@ -220,7 +220,10 @@ pub(crate) fn scene_frame(app: &mut ScanCraftApp, ctx: &egui::Context, view: egu
         // Plane Cut on passes that share no frame works on one: the others stay out of the view.
         let plane_scope = (app.tool == Some(crate::model::Tool::PlaneCut)).then(|| app.plane_targets());
         for p in app.passes.iter().filter(|p| p.layer.visible && p.layer.len() > 0 && !previewed.contains(&p.id) && plane_scope.as_ref().is_none_or(|s| s.contains(&crate::model::CleanTarget::Pass(p.id)))) {
-            let (generation, points) = app.proposal_layer(crate::model::CleanTarget::Pass(p.id), p.layer.generation).unwrap_or_else(|| (p.layer.generation | ((p.layer.colour_upload as u64) << 58), Arc::clone(&p.layer.gpu)));
+            let (generation, points) = app
+                .proposal_layer(crate::model::CleanTarget::Pass(p.id), p.layer.generation)
+                .or_else(|| app.select_teal_layer(crate::model::CleanTarget::Pass(p.id), p.layer.generation, p.layer.len()))
+                .unwrap_or_else(|| (p.layer.generation | ((p.layer.colour_upload as u64) << 58), Arc::clone(&p.layer.gpu)));
             frame.points.push(PointLayer { generation, points, overlay: false });
         }
     }
@@ -251,7 +254,9 @@ pub(crate) fn scene_frame(app: &mut ScanCraftApp, ctx: &egui::Context, view: egu
             let (generation, points) = if colour_passes {
                 (m.layer.generation | 1 << 62, Arc::clone(&m.tinted))
             } else {
-                app.proposal_layer(crate::model::CleanTarget::Merged, m.layer.generation).unwrap_or_else(|| (m.layer.generation, Arc::clone(&m.layer.gpu)))
+                app.proposal_layer(crate::model::CleanTarget::Merged, m.layer.generation)
+                    .or_else(|| app.select_teal_layer(crate::model::CleanTarget::Merged, m.layer.generation, m.layer.len()))
+                    .unwrap_or_else(|| (m.layer.generation, Arc::clone(&m.layer.gpu)))
             };
             frame.points.push(PointLayer { generation, points, overlay: false });
         }
