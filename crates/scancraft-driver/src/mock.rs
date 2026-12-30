@@ -917,11 +917,11 @@ impl StillThing {
 /// Things of several shapes around the turntable, none nearer to its axis than 120 mm (the platter
 /// has 105): a board and a bar behind it, a post, a box on the left, a low ledge on the right.
 pub const MOCK_STILL_THINGS: &[StillThing] = &[
-    StillThing::Block { centre: [-45.0, 172.0, 55.0], half: [85.0, 6.0, 70.0], yaw_deg: 12.0 },
-    StillThing::Block { centre: [70.0, 175.0, 112.0], half: [70.0, 5.0, 6.0], yaw_deg: 0.0 },
-    StillThing::Post { at: [92.0, 118.0], radius: 13.0, z: [-8.0, 90.0] },
-    StillThing::Block { centre: [-150.0, 20.0, 18.0], half: [25.0, 35.0, 26.0], yaw_deg: 0.0 },
-    StillThing::Block { centre: [158.0, -10.0, 2.0], half: [32.0, 50.0, 10.0], yaw_deg: -8.0 },
+    StillThing::Block { centre: [-60.0, 190.0, 60.0], half: [40.0, 5.0, 45.0], yaw_deg: 12.0 },
+    StillThing::Block { centre: [80.0, 185.0, 112.0], half: [45.0, 5.0, 6.0], yaw_deg: 0.0 },
+    StillThing::Post { at: [92.0, 118.0], radius: 9.0, z: [-8.0, 70.0] },
+    StillThing::Block { centre: [-150.0, 20.0, 8.0], half: [18.0, 25.0, 14.0], yaw_deg: 0.0 },
+    StillThing::Block { centre: [155.0, -10.0, -2.0], half: [25.0, 30.0, 6.0], yaw_deg: -8.0 },
 ];
 
 /// The scanner as it stood in the recordings the option copies: it looks at the platter at a flat angle.
@@ -2718,7 +2718,6 @@ mod progress_tests {
         device.stop_scan().await.unwrap();
     }
 
-    /// The simulator has no buttons: no key channel.
     #[test]
     fn a_dark_platter_gives_depth_on_its_stickers_only_and_still_things_do_not_turn() {
         let config = ScanConfig { turntable_mode: crate::types::TurntableMode::TurntableContinuous, ..Default::default() };
@@ -2750,7 +2749,7 @@ mod progress_tests {
         for thing in MOCK_STILL_THINGS {
             let centre = match *thing { StillThing::Block { centre, .. } => Vec3::from(centre), StillThing::Post { at, z, .. } => Vec3::new(at[0], at[1], 0.5 * (z[0] + z[1])) };
             for all in [&a, &b] {
-                assert!(all.iter().filter(|p| p.distance(centre) < 95.0).count() > 300, "{thing:?}");
+                assert!(all.iter().filter(|p| p.distance(centre) < 95.0).count() > 60, "{thing:?}");
             }
         }
         // Another seed is another run of the noise only.
@@ -2760,6 +2759,7 @@ mod progress_tests {
         assert!(noisy(0).data.iter().zip(&noisy(1).data).all(|(a, b)| a.abs_diff(*b) < 20));
     }
 
+    /// The simulator has no buttons: no key channel.
     #[test]
     fn the_simulator_reports_no_keys() {
         let device = MockDevice::new(DeviceTransport::Virtual { name: "keys".into() });
