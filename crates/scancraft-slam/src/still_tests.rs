@@ -385,6 +385,22 @@ fn a_still_thing_under_an_overhang() {
     }
 }
 
+#[test]
+fn a_scanner_raised_or_lowered_along_the_axis_starts_a_new_stand() {
+    // Wide base z=0..25 (r=115) under a high still shelf z=35..65 (r=85): lowering the scanner along the
+    // axis must start a new stand, not shift the first stand's height limit down onto the base.
+    let part: Shape = Box::new(|p| tube(p, 115.0, 0.0, 25.0).min(tube(p, 22.0, 25.0, 95.0)));
+    let still = room(140.0);
+    let shelf = |p| slab(p, [10.0, 85.0, 50.0], [50.0, 8.0, 15.0], 0.0);
+    let mut pass = Pass::of(part);
+    pass.still = Box::new(move |p| still(p).min(shelf(p)));
+    pass.elevation_deg = 15.0;
+    pass.turn = turning(280, 2.0);
+    pass.scanner = Box::new(|i| (Vec3::new(0.0, 0.0, if i < 100 { 0.0 } else { -60.0 }), 0.0));
+    pass.judge(&(0..0)).whole("lowered along axis (judge)", 0.5);
+    pass.check("lowered along axis (tracker)").whole("lowered along axis (tracker)", 0.5);
+}
+
 /// The shown points, sorted.
 fn shown(t: &Tracker) -> Vec<[i32; 3]> {
     let mut points: Vec<_> = t.fused_points().iter().map(|p| (Vec3::from(p.position) * 100.0).round().as_ivec3().to_array()).collect();

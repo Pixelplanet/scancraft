@@ -261,12 +261,14 @@ impl Stand {
         }
     }
 
-    /// Whether the axis is in front of the scanner where it was in the last frames. (On the part it is
-    /// where those have it: the poses drift a little over a turn.)
+    /// Whether the axis is in front of the scanner where it was in the last frames (across it and along it:
+    /// a turntable never moves the part along its axis). (On the part it is where those have it: the poses
+    /// drift a little over a turn.)
     fn fits(&self, pose: &Transform) -> bool {
         let Some(axis) = self.axis else { return true };
         let now = Axis::mean(self.frames.iter().map(|f| axis.moved(&f.pose))).moved(&pose.inverse());
-        now.place(axis.at).0 < AXIS_MOVED_MM && now.up.angle_between(axis.up).to_degrees() < AXIS_TILTED_DEG
+        let (across, along) = now.place(axis.at);
+        across < AXIS_MOVED_MM && along.abs() < AXIS_MOVED_MM && now.up.angle_between(axis.up).to_degrees() < AXIS_TILTED_DEG
     }
 
     fn observe(&mut self, pose: &Transform, points: [&[(Vec3, Vec3)]; 2]) -> Option<f32> {
