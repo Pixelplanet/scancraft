@@ -188,16 +188,6 @@ impl FreeSpaceView {
         cell_of(&self.k, self.width, self.height, p).is_some_and(|c| self.near[c] > 0 && p.y < self.near[c] as f32 * self.scale_mm - margin_mm)
     }
 
-    /// Whether `p` (sensor frame) is in the picture and nothing seen stands in front of it.
-    pub(crate) fn is_open(&self, p: Vec3, margin_mm: f32) -> bool {
-        cell_of(&self.k, self.width, self.height, p).is_some_and(|c| self.near[c] == 0 || self.near[c] as f32 * self.scale_mm > p.y - margin_mm)
-    }
-
-    /// The nearest depth measured around `p`'s ray, mm.
-    pub(crate) fn depth_at(&self, p: Vec3) -> Option<f32> {
-        cell_of(&self.k, self.width, self.height, p).filter(|&c| self.near[c] > 0).map(|c| self.near[c] as f32 * self.scale_mm)
-    }
-
     /// Memory held, bytes (the view is stored with each keyframe so rebuilds carve the same way).
     pub fn size_bytes(&self) -> usize {
         self.near.len() * std::mem::size_of::<u16>()

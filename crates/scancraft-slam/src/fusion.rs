@@ -39,7 +39,7 @@ pub(crate) struct FuseJob {
 pub(crate) fn fuse_into(model: &mut SurfaceModel, job: &FuseJob) -> usize {
     let mut bounds = (job.pose.translation, job.pose.translation);
     let fill = believable_fill(model, job);
-    model.next_frame(job.leave_out_still, &job.pose, [&job.points, &fill], job.view.as_ref());
+    model.next_frame(job.leave_out_still, &job.pose, [&job.points, &fill]);
     let new_points = insert_points(model, &job.pose, &job.points, false, &mut bounds) + insert_points(model, &job.pose, &fill, true, &mut bounds);
     finish(model, job, bounds);
     new_points
@@ -231,7 +231,7 @@ impl Fusion {
                         let believed = {
                             let mut m = model.lock().unwrap();
                             let believed = believable_fill(&mut m, &job);
-                            m.next_frame(job.leave_out_still, &job.pose, [&job.points, &believed], job.view.as_ref());
+                            m.next_frame(job.leave_out_still, &job.pose, [&job.points, &believed]);
                             believed
                         };
                         for (points, fill) in [(&job.points, false), (&believed, true)] {
@@ -325,6 +325,9 @@ impl Fusion {
     pub fn mark_seen(&self, model: &mut SurfaceModel) {
         model.mark_all_reported();
         self.outbox.lock().unwrap().clear();
+        // (A limit of frames that are gone, or one that is in the copy already.)
+        model.take_new_limit();
+        self.limit.lock().unwrap().take();
         self.revision.store(model.revision(), Ordering::Relaxed);
         self.seen_revision.store(model.revision(), Ordering::Relaxed);
         self.left_out.store(model.left_out(), Ordering::Relaxed);

@@ -2112,7 +2112,8 @@ the turntable switch set to different frames:
   whether the region varies as much on real turntable recordings.
 - 2026-12-30: without any region (the real black platter) what does not turn with the part is now left out of the
   fused cloud ([still-crop](reports/2026-12-30-still-crop.md)). A pass with a found region stays as it was, so the table above still holds.
-  Open: trying it on real recordings; then perhaps the same rule inside a found region.
+  Tried on real recordings (sections 6 and 7 there): from 240 degrees of tracked turn on most of the surroundings go and nothing of the part. Open: a live
+  scan with it; perhaps the same rule inside a found region.
 
 ### 4.29 Turntable + Color: with the object outside the depth range the pass follows the still background (2026-12-29) — open
 

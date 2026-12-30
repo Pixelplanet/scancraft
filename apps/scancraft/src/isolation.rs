@@ -403,8 +403,8 @@ const TRACKER_FORMAT_VERSION: u32 = 1;
 pub const DEFAULT_PITCH_MM: f32 = 0.5;
 
 /// What a rebuild of a keyframe depends on besides its points: whether it carries its free-space
-/// view and the coarse-cell width it was captured with.
-pub type RebuildInputs = (bool, Option<i32>);
+/// view, the coarse-cell width it was captured with, and whether what stands still is left out.
+pub type RebuildInputs = (bool, Option<i32>, bool);
 
 /// Radius of the label transfer in pitches: a rebuilt surfel is matched to a saved one within
 /// this many point pitches.
@@ -414,7 +414,7 @@ const MAX_UNMATCHED_SHARE: f32 = 0.05;
 
 /// [`keyframe_identity`] of a tracker's keyframes, with what their rebuild depends on.
 pub fn tracker_identity(tracker: &scancraft_slam::Tracker, table: Option<&KnownTable>, pitch_mm: f32) -> u64 {
-    keyframe_identity(tracker.keyframes().iter().map(|k| (k.id, k.discarded, k.pose, (k.has_view(), k.coarse_voxels()))), table, pitch_mm)
+    keyframe_identity(tracker.keyframes().iter().map(|k| (k.id, k.discarded, k.pose, (k.has_view(), k.coarse_voxels(), k.leaves_out_still()))), table, pitch_mm)
 }
 
 /// Stable key for a captured pass's kept/discarded keyframes (id, discarded, pose, rebuild inputs)
@@ -428,7 +428,11 @@ pub fn keyframe_identity(keyframes: impl IntoIterator<Item = (u64, bool, scancra
     for (id, discarded, pose, rebuild) in keyframes {
         id.hash(&mut h);
         discarded.hash(&mut h);
-        rebuild.hash(&mut h);
+        (rebuild.0, rebuild.1).hash(&mut h);
+        // (Only where it is on: the key of a pass saved before there was the rule stays the same.)
+        if rebuild.2 {
+            "leave_out_still".hash(&mut h);
+        }
         pose.rotation.to_array().map(f32::to_bits).hash(&mut h);
         pose.translation.to_array().map(f32::to_bits).hash(&mut h);
         n += 1;
@@ -1003,7 +1007,7 @@ mod tests {
     #[test]
     fn captured_pass_reuses_and_transfers_labels_on_keyframe_identity_without_resegmenting() {
         let points = scene();
-        let kf_key = keyframe_identity([(0, false, scancraft_core::Transform::default(), (true, Some(4)))], None, 0.5);
+        let kf_key = keyframe_identity([(0, false, scancraft_core::Transform::default(), (true, Some(4), false))], None, 0.5);
         let cache = cache_with_keys(None, None, false, Some(kf_key), None, 0.5);
         let first = mask_for(&cache, &points);
         assert_eq!(first.kf_key, Some(kf_key));
@@ -1032,7 +1036,7 @@ mod tests {
 
     fn captured_scene() -> (Vec<Oriented>, ObjectMask, u64) {
         let points = scene();
-        let kf_key = keyframe_identity([(0, false, scancraft_core::Transform::default(), (true, Some(4)))], None, 1.0);
+        let kf_key = keyframe_identity([(0, false, scancraft_core::Transform::default(), (true, Some(4), false))], None, 1.0);
         let first = (*mask_for(&cache_with_keys(None, None, false, Some(kf_key), None, 1.0), &points)).clone();
         (points, first, kf_key)
     }
@@ -1090,7 +1094,8 @@ mod tests {
     #[test]
     fn the_keyframe_key_covers_what_a_rebuild_depends_on() {
         let t = scancraft_core::Transform::default();
-        let key = |views: bool, coarse: Option<i32>, pitch: f32| keyframe_identity([(0, false, t, (views, coarse))], None, pitch);
+        let key = |views: bool, coarse: Option<i32>, pitch: f32| keyframe_identity([(0, false, t, (views, coarse, false))], None, pitch);
+        assert_ne!(key(true, Some(4), 0.5), keyframe_identity([(0, false, t, (true, Some(4), true))], None, 0.5), "with and without what stands still");
         let base = key(true, Some(4), 0.5);
         assert_eq!(base, key(true, Some(4), 0.5));
         assert_ne!(base, key(false, Some(4), 0.5));

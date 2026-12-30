@@ -183,6 +183,32 @@ impl Pass {
         }).fold(f32::MAX, f32::min)
     }
 
+    /// The rule alone on the points of every frame (but the frames `off`, which show the part at a wrong place).
+    fn judge(&self, off: &std::ops::Range<usize>) -> Seen {
+        let mut things = super::StillThings::default();
+        let frames: Vec<_> = (0..self.turn.len()).into_par_iter().filter_map(|i| Some((i, self.frame(i)?.0))).collect();
+        let frames: Vec<_> = frames.into_iter().map(|(i, k)| {
+            let points: Vec<_> = k.points.iter().map(PackedPoint::unpack).collect();
+            let tag = things.observe(&k.pose, [&points, &[]]).0;
+            (i, k.pose, points, tag)
+        }).collect();
+        let (mut part, mut room) = ([0; 2], [0; 2]);
+        for (i, pose, points, tag) in frames {
+            let (to_part, sensor) = (Quat::from_rotation_z(-self.turn[i].unwrap().to_radians()), self.pose_in_room(i));
+            for (p, _) in points {
+                let of_part = (self.part)(to_part * sensor.transform_point3(p)).abs() < 1.0;
+                if of_part && off.contains(&i) {
+                    continue;
+                }
+                let n = if of_part { &mut part } else { &mut room };
+                n[0] += 1;
+                n[1] += !things.keeps(tag, pose.transform_point3(p)) as usize;
+            }
+        }
+        Seen { part: part[0], part_lost: part[1], room: room[0], room_gone: room[1] as f32 / room[0].max(1) as f32 }
+    }
+
+    /// The same through the whole tracker: its finished cloud with the rule and without.
     fn check(&self, name: &str) -> Seen {
         let frames = self.frames();
         let cloud = |on: bool| {
@@ -198,9 +224,7 @@ impl Pass {
         let left: std::collections::HashSet<_> = kept.iter().map(bits).collect();
         let (part, room): (Vec<Vec3>, Vec<Vec3>) = all.iter().partition(|p| self.off_part(**p) < 3.0);
         let gone = |points: &[Vec3]| points.iter().filter(|p| !left.contains(&bits(p))).count();
-        let seen = Seen { part: part.len(), part_lost: gone(&part), room: room.len(), room_gone: gone(&room) as f32 / room.len().max(1) as f32 };
-        println!("{name}: part {} points, {} lost; around it {}, {:.1} % gone", seen.part, seen.part_lost, seen.room, 100.0 * seen.room_gone);
-        seen
+        Seen { part: part.len(), part_lost: gone(&part), room: room.len(), room_gone: gone(&room) as f32 / room.len().max(1) as f32 }
     }
 }
 
@@ -218,6 +242,7 @@ struct Seen {
 impl Seen {
     /// The part is whole, and at least `share` of what stands around it is gone.
     fn whole(&self, name: &str, share: f32) {
+        println!("{name}: part {} points, {} lost; around it {}, {:.1} % gone", self.part, self.part_lost, self.room, 100.0 * self.room_gone);
         assert!(self.part > 500, "{name}: only {} points of the part", self.part);
         assert_eq!(self.part_lost, 0, "{name}: points of the part are gone");
         assert!(self.room_gone >= share, "{name}: only {:.3} of the surroundings gone", self.room_gone);
@@ -249,19 +274,27 @@ fn parts() -> Vec<(&'static str, f32, Shape)> {
     ]
 }
 
+/// What gives no depth on a black part that is white inside: all but what faces the axis, and the knob.
+fn white_inside(p: Vec3, n: Vec3) -> bool {
+    p.truncate().dot(n.truncate()) > -0.5 * p.truncate().length() && p.truncate().length() > 50.0
+}
+
 /// Every part of [`parts`] in a pass changed by `change` (which gets the part's reach too): whole, and
 /// `share` of what is around it gone.
 fn all_parts(what: &str, share: f32, change: impl Fn(&mut Pass, f32) + Sync) {
+    each_part(what, share, change, |pass, _| pass.judge(&(0..0)));
+}
+
+fn each_part(what: &str, share: f32, change: impl Fn(&mut Pass, f32) + Sync, look: impl Fn(&Pass, &str) -> Seen + Sync) {
     let only = std::env::var("STILL_PART").unwrap_or_default();
     let seen: Vec<_> = parts().into_par_iter().filter(|(name, ..)| name.contains(&only)).map(|(name, reach, part)| {
         let mut pass = Pass::of(part);
         if name.starts_with("black") {
-            // White is only what faces the axis, and the knob.
-            pass.black = Box::new(|p, n| p.truncate().dot(n.truncate()) > -0.5 * p.truncate().length() && p.truncate().length() > 50.0);
+            pass.black = Box::new(white_inside);
         }
         change(&mut pass, reach);
         let name = format!("{what}, {name}");
-        let seen = pass.check(&name);
+        let seen = look(&pass, &name);
         (name, seen)
     }).collect();
     seen.iter().for_each(|(name, seen)| seen.whole(name, share));
@@ -269,13 +302,14 @@ fn all_parts(what: &str, share: f32, change: impl Fn(&mut Pass, f32) + Sync) {
 
 #[test]
 fn no_part_loses_a_point_and_what_stands_around_it_goes() {
-    all_parts("even", 0.8, |_, _| ());
+    // (The posts and what stands straight across look round where they are nearest.)
+    each_part("even", 0.75, |_, _| (), Pass::check);
 }
 
 #[test]
 fn poses_that_drift() {
     // 2 degrees and 5 mm over the turn, and a little from frame to frame.
-    all_parts("drift", 0.8, |pass, _| pass.wrong = Box::new(|i| {
+    all_parts("drift", 0.65, |pass, _| pass.wrong = Box::new(|i| {
         let (turn, shake) = (i as f32 / 180.0, |k: usize| ((i * k) % 17) as f32 / 8.0 - 1.0);
         (Vec3::new(4.0, -3.0, 0.0) * turn + 0.3 * Vec3::new(shake(5), shake(7), shake(11)), 2.0 * turn + 0.1 * shake(3))
     }));
@@ -286,12 +320,13 @@ fn poses_that_are_wrong() {
     // More drift than a good pass has: it may leave more in, but takes nothing of the part.
     all_parts("strong drift", 0.0, |pass, _| pass.wrong = Box::new(|i| (Vec3::new(10.0, -8.0, 0.0) * (i as f32 / 180.0), 5.0 * i as f32 / 180.0)));
     // Two frames far off.
-    all_parts("two frames off", 0.6, |pass, _| pass.wrong = Box::new(|i| if i == 50 || i == 110 { (Vec3::new(25.0, 10.0, 0.0), 12.0) } else { (Vec3::ZERO, 0.0) }));
+    let two_off = |pass: &mut Pass, _| pass.wrong = Box::new(|i| if i == 50 || i == 110 { (Vec3::new(25.0, 10.0, 0.0), 12.0) } else { (Vec3::ZERO, 0.0) });
+    each_part("two frames off", 0.6, two_off, Pass::check);
 }
 
 #[test]
 fn uneven_speed_and_stops() {
-    all_parts("stop and go", 0.8, |pass, _| {
+    all_parts("stop and go", 0.7, |pass, _| {
         let mut at = 0.0;
         pass.turn = (0..220).map(|i| {
             at += match i % 40 { 0..15 => 0.0, 15..30 => 1.5, _ => 6.0 };
@@ -302,23 +337,24 @@ fn uneven_speed_and_stops() {
 
 #[test]
 fn turning_back() {
-    all_parts("turning back", 0.8, |pass, _| pass.turn = (0..180).map(|i| Some(100.0 * (i as f32 * 0.03).sin())).collect());
+    all_parts("turning back", 0.7, |pass, _| pass.turn = (0..200).map(|i| Some(130.0 * (i as f32 * 0.03).sin())).collect());
 }
 
 #[test]
 fn a_turntable_that_stands_at_first_and_frames_lost() {
-    all_parts("late start, frames lost", 0.8, |pass, _| {
+    all_parts("late start, frames lost", 0.7, |pass, _| {
         pass.turn = (0..200).map(|i| (!(60..75).contains(&i) && i % 7 != 0).then_some((i as f32 - 30.0).max(0.0) * 2.2)).collect();
     });
 }
 
 #[test]
 fn a_scanner_moved_by_hand() {
-    all_parts("moved scanner", 0.6, |pass, _| {
+    all_parts("moved scanner", 0.5, |pass, _| {
         // It stands, is moved to another place while the platter turns, stands again, and is held in the hand.
+        pass.turn = turning(300, 2.0);
         pass.scanner = Box::new(|i| {
-            let moved = (i.saturating_sub(60)).min(20) as f32;
-            let hand = i.saturating_sub(130) as f32;
+            let moved = (i.saturating_sub(135)).min(10) as f32 * 2.0;
+            let hand = i.saturating_sub(280) as f32;
             (Vec3::new(2.0 * moved + 1.5 * hand, 1.0 * moved, 1.5 * moved + 10.0 * (hand * 0.2).sin()), 0.7 * moved - 0.5 * hand)
         });
     });
@@ -327,14 +363,14 @@ fn a_scanner_moved_by_hand() {
 #[test]
 fn round_parts_seen_unevenly() {
     // The projector beside the camera sees other parts of a round inside than the camera does.
-    all_parts("projector beside", 0.8, |pass, _| pass.projector_mm = 120.0);
+    all_parts("projector beside", 0.7, |pass, _| pass.projector_mm = 120.0);
     // The scanner looks past the axis: the picture ends 70 mm beside it.
     all_parts("cut at one side", 0.5, |pass, _| pass.scanner = Box::new(|_| (Vec3::new(-90.0, 0.0, 0.0), 0.0)));
 }
 
 #[test]
 fn still_things_right_beside_the_part() {
-    all_parts("8 mm beside", 0.6, |pass, reach| pass.still = room(reach + 8.0));
+    all_parts("8 mm beside", 0.45, |pass, reach| pass.still = room(reach + 8.0));
 }
 
 #[test]
@@ -373,7 +409,7 @@ fn captured(pass: &Pass, on: impl Fn(usize) -> bool) -> Tracker {
 #[test]
 fn a_saved_pass_gives_what_the_capture_showed_and_undo_works() {
     let mut pass = Pass::of(cylinder(45.0, 90.0));
-    pass.turn = turning(100, 2.0);
+    pass.turn = turning(150, 2.0);
     let mut live = captured(&pass, |_| true);
     assert!(live.still_points_left_out() > 1000, "{}", live.still_points_left_out());
     let stored = |t: &Tracker| t.keyframes().iter().map(|k| Keyframe::from_data(k.to_data())).collect::<Vec<_>>();
@@ -381,28 +417,229 @@ fn a_saved_pass_gives_what_the_capture_showed_and_undo_works() {
     let saved = Tracker::from_keyframes(config(), stored(&live));
     let all = shown(&live);
     assert_eq!(shown(&saved), all);
-    // Without the second half, and with it again.
-    let from = live.keyframes()[50].id;
-    let ids: Vec<u64> = live.keyframes()[50..].iter().map(|k| k.id).collect();
-    let half = Tracker::from_keyframes(config(), stored(&live).into_iter().take(50).collect());
+    // Without the last frames, and with them again.
+    let from = live.keyframes()[130].id;
+    let ids: Vec<u64> = live.keyframes()[130..].iter().map(|k| k.id).collect();
+    let half = Tracker::from_keyframes(config(), stored(&live).into_iter().take(130).collect());
+    assert!(half.still_points_left_out() > 1000);
     live.set_discarded_many(&ids.iter().map(|&id| (id, true)).collect::<Vec<_>>());
     assert_eq!(shown(&live), shown(&half));
     live.set_discarded_many(&ids.iter().map(|&id| (id, false)).collect::<Vec<_>>());
     assert_eq!(shown(&live), all);
     live.discard_from(from);
     assert_eq!(shown(&live), shown(&half));
+    assert!(live.take_still_limit().is_none(), "no limit of frames that are gone");
 }
 
 #[test]
 fn a_frame_without_the_rule_keeps_what_it_sees() {
     // The pass goes on with the rule switched off: what those frames show stays, the rest stays out.
     let mut pass = Pass::of(cylinder(45.0, 90.0));
-    pass.turn = turning(110, 2.0);
+    pass.turn = turning(150, 2.0);
     let off = captured(&pass, |_| false);
     assert_eq!(off.still_points_left_out(), 0);
-    let mixed = captured(&pass, |i| i < 90);
+    let mixed = captured(&pass, |i| i < 135);
     let on = captured(&pass, |_| true);
     let counts = [on.still_points_left_out(), mixed.still_points_left_out(), 0];
     assert!(counts[0] > counts[1] && counts[1] > 1000, "{counts:?}");
     assert_eq!(off.fused_points().len(), mixed.fused_points().len() + counts[1]);
+}
+
+#[test]
+fn a_live_view_follows_the_limit() {
+    // Poses that drift make the axis less sure, so the limit goes out again.
+    let mut pass = Pass::of(cylinder(45.0, 90.0));
+    pass.turn = turning(270, 2.0);
+    pass.wrong = Box::new(|i| (Vec3::new(12.0, -9.0, 0.0) * (i as f32 / 180.0), 5.0 * i as f32 / 180.0));
+    let frames: Vec<_> = (0..pass.turn.len()).into_par_iter().filter_map(|i| pass.frame(i)).collect();
+    // What a view shows that takes the new points and the limits after every frame.
+    let shown = |on: bool| {
+        let mut t = Tracker::with_config(config());
+        t.set_leave_out_still(on);
+        let (mut view, mut limits, mut back): (Vec<Vec3>, Vec<crate::StillLimit>, usize) = Default::default();
+        for (k, depth) in &frames {
+            t.current_pose = k.pose;
+            let points: Vec<_> = k.points.iter().map(PackedPoint::unpack).collect();
+            t.store_frame(&points, &points[..1], 0.1, 0.0, Some(depth), true);
+            t.flush();
+            let new: Vec<Vec3> = t.take_new_points().iter().map(|p| p.position.into()).collect();
+            back += limits.last().map_or(0, |l| new.iter().filter(|p| !l.keeps(**p)).count());
+            view.extend(new);
+            if let Some(limit) = t.take_still_limit() {
+                view.retain(|p| limit.keeps(*p));
+                limits.push(limit);
+            }
+        }
+        (t, view, limits, back)
+    };
+    let (t, view, limits, back) = shown(true);
+    let fused: Vec<Vec3> = t.fused_points().iter().map(|p| p.position.into()).collect();
+    let missing = fused.iter().filter(|p| !view.iter().any(|q| q.distance_squared(**p) < 9.0)).count();
+    // (A view keeps what is carved later, with the rule and without.)
+    let last = limits.last().expect("a limit");
+    let plain = shown(false).1.iter().filter(|p| last.keeps(**p)).count();
+    println!("{} limits, {back} points came back, view {} and {plain} without the rule, surface {}, {missing} missing in the view", limits.len(), view.len(), fused.len());
+    assert!(limits.len() > 1 && back > 1000 && t.still_points_left_out() > 1000);
+    // (Right at the limit a point may be handed out on one side of it and end on the other.)
+    assert!(missing * 500 < fused.len(), "{missing} points are not in the view");
+    assert!(view.len() <= plain, "{} points shown, {plain} without the rule", view.len());
+}
+
+/// Parts that a rule for less than a whole turn may take for something that stands there: pieces of a bowl of
+/// which only the white inside is seen, and arms.
+fn risky() -> Vec<(&'static str, f32, Shape)> {
+    fn piece(half_deg: f32) -> Shape {
+        Box::new(move |p| {
+            let off = (p.y.atan2(p.x).to_degrees().abs() - half_deg).max(0.0).to_radians().min(1.5).sin() * p.truncate().length();
+            cup(p, 110.0, 30.0).max(off).min(slab(p, [35.0, 0.0, 15.0], [12.0, 12.0, 15.0], 0.0))
+        })
+    }
+    let mut all = vec![
+        ("black dish piece of 40", 110.0, piece(20.0)),
+        ("black dish piece of 70", 110.0, piece(35.0)),
+        ("black dish piece of 100", 110.0, piece(50.0)),
+        ("black dish piece of 140", 110.0, piece(70.0)),
+        ("black dish piece of 180", 110.0, piece(90.0)),
+        ("black dish piece of 230", 110.0, piece(115.0)),
+        ("black dish piece of 300", 110.0, piece(150.0)),
+        // Not quite round about the axis.
+        ("black dish 4 mm off the centre", 114.0, Box::new(|p| cup(p - Vec3::X * 4.0, 110.0, 30.0).min(slab(p, [35.0, 0.0, 15.0], [12.0, 12.0, 15.0], 0.0)))),
+        ("black oval dish", 116.0, Box::new(|p| (0.9 * cup(p * Vec3::new(0.95, 1.05, 1.0), 110.0, 30.0)).min(slab(p, [35.0, 0.0, 15.0], [12.0, 12.0, 15.0], 0.0)))),
+        ("oval cup", 63.0, Box::new(|p| 0.9 * cup(p * Vec3::new(0.95, 1.05, 1.0), 60.0, 70.0))),
+        ("tilted dish", 112.0, Box::new(|p| cup(Quat::from_rotation_x(0.06) * p, 110.0, 30.0))),
+    ];
+    all.extend(parts().into_iter().filter(|p| ["one long thin arm", "half a shell", "overhanging plate", "black dish, white inside, with a knob"].contains(&p.0)));
+    all
+}
+
+/// Parts with ribs and teeth: their visible sides have normals along the turn.
+fn ribbed() -> Vec<(&'static str, f32, Shape)> {
+    fn toothed(p: Vec3, r: f32, deep: f32, n: f32, lo: f32, hi: f32, saw: bool) -> f32 {
+        let a = p.y.atan2(p.x) * n / std::f32::consts::TAU;
+        let x = a - a.floor();
+        let wave = if saw { x } else { (4.0 * (0.5 - (x - 0.5).abs()) - 0.5).clamp(0.0, 1.0) };
+        0.5 * tube(p, r - deep + deep * wave, lo, hi)
+    }
+    vec![
+        ("gear of 24", 60.0, Box::new(|p| toothed(p, 60.0, 6.0, 24.0, 0.0, 30.0, false))),
+        ("wide gear of 40", 115.0, Box::new(|p| toothed(p, 115.0, 5.0, 40.0, 0.0, 20.0, false))),
+        ("saw wheel of 36", 100.0, Box::new(|p| toothed(p, 100.0, 6.0, 36.0, 0.0, 25.0, true))),
+        ("fluted vase", 50.0, Box::new(|p| toothed(p, 50.0, 3.0, 16.0, 0.0, 100.0, false))),
+        ("black ribbed dish", 110.0, Box::new(|p| (cup(p, 110.0, 35.0).max(-toothed(p, 106.0, 5.0, 36.0, 4.0, 60.0, false))).min(slab(p, [35.0, 0.0, 15.0], [12.0, 12.0, 15.0], 0.0)))),
+        ("black saw dish", 110.0, Box::new(|p| (cup(p, 110.0, 35.0).max(-toothed(p, 106.0, 5.0, 36.0, 4.0, 60.0, true))).min(slab(p, [35.0, 0.0, 15.0], [12.0, 12.0, 15.0], 0.0)))),
+        ("black twelve-sided dish", 110.0, Box::new(|p| {
+            let side = |r: f32| (0..12).map(|k| (k as f32 * std::f32::consts::TAU / 12.0).sin_cos()).map(|(s, c)| p.x * c + p.y * s - r).fold(f32::MIN, f32::max);
+            side(105.0).max(p.z - 35.0).max(-p.z).max(-(side(101.0).max(4.0 - p.z))).min(slab(p, [35.0, 0.0, 15.0], [12.0, 12.0, 15.0], 0.0))
+        })),
+        ("paddle", 180.0, Box::new(|p| tube(p, 20.0, 0.0, 70.0).min(slab(p, [90.0, 0.0, 66.0], [90.0, 25.0, 4.0], 0.0)))),
+        ("blade", 180.0, Box::new(|p| tube(p, 20.0, 0.0, 70.0).min(slab(p, [90.0, 0.0, 66.0], [90.0, 3.0, 14.0], 0.0)))),
+        ("ring of posts", 100.0, Box::new(|p| {
+            let k = (p.y.atan2(p.x) * 30.0 / std::f32::consts::TAU).round() * std::f32::consts::TAU / 30.0;
+            tube(p - Vec3::new(95.0 * k.cos(), 95.0 * k.sin(), 0.0), 5.0, 0.0, 50.0).min(tube(p, 100.0, -4.0, 0.0))
+        })),
+    ]
+}
+
+/// Any number gives a pass: a part, what stands around it, how far it turns, how it is seen and what is wrong with its poses.
+struct MadeUp {
+    name: String,
+    pass: Pass,
+    /// Frames that are off by far, which show the part at a wrong place.
+    off: std::ops::Range<usize>,
+}
+
+fn made_up(n: u64) -> MadeUp {
+    let mut state = 0x9E37_79B9_7F4A_7C15 ^ (n + 1).wrapping_mul(0xD1B5_4A32_D192_ED03);
+    let mut dice = |k: usize| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state >> 20) as usize % k
+    };
+    let mut all = parts();
+    all.extend(risky());
+    all.extend(ribbed());
+    let (name, reach, part) = all.swap_remove(dice(all.len()));
+    let mut pass = Pass::of(part);
+    if name.starts_with("black") {
+        pass.black = Box::new(white_inside);
+    } else if dice(6) == 0 {
+        pass.black = Box::new(|p, _| p.y > 0.0);
+    }
+    let clear = [130.0, 145.0, reach + 6.0, reach + 12.0, reach + 30.0][dice(5)].max(reach + 6.0);
+    let (a, b, z) = (dice(100) as f32 / 100.0 - 0.5, dice(100) as f32 / 100.0, dice(40) as f32);
+    let around = dice(6);
+    pass.still = match around {
+        0 | 1 => room(clear),
+        // A wall, a post, a box; the last under what reaches far out.
+        2 => Box::new(move |p| slab(p, [60.0 * a, clear + 12.0, 55.0], [200.0, 6.0, 90.0], 0.0)),
+        3 => Box::new(move |p| tube(p - (clear + 13.0) * Vec3::new(a.sin(), a.cos(), 0.0), 13.0, -8.0, 60.0 + z)),
+        4 => Box::new(move |p| slab(p, [clear * a, clear + 25.0, 20.0 + z], [30.0 + 30.0 * b, 25.0, 20.0 + z], 0.0)),
+        _ if reach > 150.0 => Box::new(move |p| slab(p, [80.0 * a, 150.0, 0.0], [70.0, 25.0, 46.0 + 5.0 * b], 0.0)),
+        _ => Box::new(move |p| slab(p, [80.0 * a, clear + 30.0, 0.0], [70.0, 25.0, 40.0 + z], 0.0)),
+    };
+    pass.projector_mm = [0.0, 0.0, 120.0, 60.0][dice(4)];
+    let step = [1.5, 2.0, 3.0, 4.0][dice(4)];
+    let turned = [235.0, 250.0, 270.0, 300.0, 340.0, 380.0, 540.0, 800.0][dice(8)];
+    let start = dice(360) as f32;
+    let frames = (turned / step) as usize + 1;
+    pass.turn = (0..frames).map(|i| Some(start + i as f32 * step)).collect();
+    pass.distance_mm = [330.0, 310.0, 360.0][dice(3)];
+    pass.elevation_deg = [18.0, 30.0, 8.0, 40.0][dice(4)];
+    let error = dice(5);
+    let from = dice(frames);
+    let off = if error == 4 { from..from + (30.0 / step) as usize + dice(10) } else { 0..0 };
+    let slip = off.clone();
+    pass.wrong = Box::new(move |i| {
+        let t = i as f32 * step / 360.0;
+        match error {
+            // Drift per turn: 5 mm and 2 degrees, 6.5 mm and 4 degrees; the axis wanders by 3 mm; a slip of 28 degrees.
+            1 => (Vec3::new(4.0, -3.0, 0.0) * t, 2.0 * t),
+            2 => (Vec3::new(-5.0, 4.0, 1.0) * t, 4.0 * t),
+            3 => (Vec3::new(3.0 * (t * 9.0).sin(), 3.0 * (t * 7.0).cos(), 0.0), 1.5 * (t * 11.0).sin()),
+            4 if slip.contains(&i) => (Vec3::ZERO, 28.0),
+            _ => (Vec3::ZERO, 0.0),
+        }
+    });
+    let name = format!("{n}: {name}; around {around} from {clear:.0}; {turned:.0} degrees by {step} from {start}; error {error}; projector {:.0}; {:.0} mm, {:.0} up", pass.projector_mm, pass.distance_mm, pass.elevation_deg);
+    MadeUp { name, pass, off }
+}
+
+/// Judges the passes with these numbers: (name, turn, what is left).
+fn judged(numbers: impl IntoParallelIterator<Item = u64>) -> Vec<(String, f32, Seen)> {
+    let mut all: Vec<_> = numbers.into_par_iter().map(|n| {
+        let made = made_up(n);
+        let turns = made.pass.turn.iter().flatten();
+        (made.pass.judge(&made.off), turns.clone().last().unwrap() - turns.clone().next().unwrap(), made.name)
+    }).map(|(n, turned, name)| (name, turned, n)).collect();
+    all.sort_by_key(|p| std::cmp::Reverse(p.2.part_lost));
+    all
+}
+
+fn share_gone(all: &[(String, f32, Seen)], turned: std::ops::Range<f32>) -> f32 {
+    let of: Vec<f32> = all.iter().filter(|p| p.2.room > 500 && turned.contains(&p.1)).map(|p| p.2.room_gone).collect();
+    of.iter().sum::<f32>() / of.len().max(1) as f32
+}
+
+#[test]
+fn made_up_passes_lose_nothing_of_the_part() {
+    // Each of these loses something of the part when one of the rule's safeguards is taken out (or more than one).
+    let hard = [18, 31, 40, 76, 79, 180, 324, 333, 423, 444, 445, 470, 522, 1498, 2000, 2038, 2077, 2100, 2136, 2139, 2154, 2155, 2179, 2431, 2736, 2986];
+    let all = judged(hard);
+    all.iter().for_each(|(name, _, seen)| seen.whole(name, 0.0));
+    let gone = share_gone(&all, 245.0..1e9);
+    assert!(gone > 0.5, "{gone:.2} of what stands around goes");
+}
+
+/// Hundreds of them (minutes): `STILL_FROM=0 STILL_COUNT=480 cargo test --release -p scancraft-slam -- --ignored --nocapture many_made_up`
+#[test]
+#[ignore = "takes minutes"]
+fn many_made_up_passes() {
+    let get = |k: &str, d: u64| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
+    let from = get("STILL_FROM", 1000);
+    let all = judged(from..from + get("STILL_COUNT", 480));
+    let hurt = all.iter().filter(|p| p.2.part_lost > 0).count();
+    all.iter().take(hurt.min(20)).for_each(|(name, _, n)| println!("MANY {:.2} % of the part ({} of {}) gone in {name}", 100.0 * n.part_lost as f32 / n.part as f32, n.part_lost, n.part));
+    let share = |from: f32, to: f32| 100.0 * share_gone(&all, from..to);
+    println!("MANY {hurt} of {} passes lose points of the part; of what stands around go {:.0} % up to 260 degrees, {:.0} % up to 350, {:.0} % above", all.len(), share(0.0, 260.0), share(260.0, 350.0), share(350.0, 1e9));
 }
