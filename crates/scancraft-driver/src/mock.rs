@@ -298,6 +298,9 @@ struct SceneState {
     depth_noise_mm: f32,
     /// The print under the objects ([`MockMotion::paper`]).
     paper: u64,
+    /// The static wall behind the turntable: the plane y = `wall_y_mm` (world)
+    /// ([`MockMotion::wall_y_mm`]).
+    wall_y_mm: f32,
 }
 
 impl Default for SceneState {
@@ -307,6 +310,7 @@ impl Default for SceneState {
             static_table: false,
             table_markers: 0,
             platter_height_mm: 0.0,
+            wall_y_mm: STATIC_WALL_Y,
             smooth_textured_vase: false,
             vase_offset_mm: [0.0, 0.0],
             vase_box_mm: [0.0, 0.0],
@@ -840,7 +844,7 @@ fn trace_scene_at(orig: Vec3, dir: Vec3, scene: &SceneState) -> Option<RayHit> {
     }
     // A static wall behind the turntable (in range of the depth window above the objects).
     if scene.static_table && dir.y > 1e-6 {
-        let t = (STATIC_WALL_Y - orig.y) / dir.y;
+        let t = (scene.wall_y_mm - orig.y) / dir.y;
         let pos = orig + dir * t;
         if t > 1e-3 && pos.x.abs() < 400.0 && (-scene.platter_height_mm..400.0).contains(&pos.z) && best.is_none_or(|b| t < b.t) {
             best = Some(RayHit { t, pos, normal: -Vec3::Y, material: SceneMaterial::Table });
@@ -875,7 +879,8 @@ fn trace_scene_at(orig: Vec3, dir: Vec3, scene: &SceneState) -> Option<RayHit> {
     best
 }
 
-/// The static wall of the turntable scene: the plane y = 160 mm (world) behind the turntable.
+/// The static wall of the turntable scene: the plane y = 160 mm (world) behind the turntable,
+/// 55 mm behind the disc's rim (radius 105 mm). The default of [`MockMotion::wall_y_mm`].
 const STATIC_WALL_Y: f32 = 160.0;
 
 fn shade_rgb(hit: Option<RayHit>, y: u32, height: u32, scene: &SceneState) -> [u8; 3] {
@@ -1208,6 +1213,10 @@ pub struct MockMotion {
     /// scanner: about 30 ms, `docs/reports/2026-12-27-hybrid-time-gap.md`). 0 (default): dots and
     /// stripes show the same instant.
     pub hybrid_fringe_gap_ms: u64,
+    /// Turntable scenes: the static wall behind the turntable is the plane y = `wall_y_mm`
+    /// (world). Default [`STATIC_WALL_Y`] (160 mm: 55 mm behind the disc's rim); smaller values
+    /// put the wall closer behind the disc.
+    pub wall_y_mm: f32,
 }
 
 /// How the simulated turntable's turn rate varies from frame to frame
@@ -1419,6 +1428,7 @@ impl Default for MockMotion {
             camera_distance_mm: None,
             paper: 0,
             hybrid_fringe_gap_ms: 0,
+            wall_y_mm: STATIC_WALL_Y,
         }
     }
 }
@@ -1719,6 +1729,7 @@ impl MockDevice {
             view_yaw,
             depth_noise_mm: motion.depth_noise_mm,
             paper: motion.paper,
+            wall_y_mm: motion.wall_y_mm,
         };
         let (mut rig, scene, turntable) = if !config.turntable_mode.is_turntable() {
             match motion.hand_turn {
