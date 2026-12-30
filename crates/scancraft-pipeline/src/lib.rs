@@ -14,10 +14,12 @@ pub mod hybrid;
 pub mod parallel;
 mod place;
 pub mod room_light;
+pub mod still_background;
 pub mod turntable;
 
 pub use depth_timing::{marker_depth_defaults, DepthTiming, MarkerDepthChoice};
 pub use parallel::{ParallelFrames, PreparedInput};
+pub use still_background::{StillBackground, Verdict as StillBackgroundVerdict};
 
 use scancraft_core::{BackProjection, DepthMap, EdgeFilter, Point3D, PointCloud, SensorFrame, Transform};
 use scancraft_driver::{LightSource, ScanConfig, TrackingMode, TurntableMode};
@@ -146,6 +148,15 @@ pub trait DepthSource: Send {
     /// Request uncropped range telemetry from a source that crops its inputs.
     fn sample_uncropped_distances(&mut self) {}
     fn take_uncropped_distances(&mut self) -> Option<Vec<f32>> {
+        None
+    }
+    /// The still-background notice ([`PipelineOptions::still_background`]) judges depth before
+    /// any crop. A source that computes depth on the host (Hybrid HD) keeps its last image when
+    /// asked; Full-field HD reads `SensorFrame::depth` instead and needs nothing.
+    fn keep_uncropped_depth(&mut self, _keep: bool) {}
+    /// The depth image of the last frame before any crop, when [`Self::keep_uncropped_depth`] was
+    /// asked for it.
+    fn uncropped_depth(&self) -> Option<&DepthMap> {
         None
     }
     /// Surface of the frame just processed that is fused with it but takes no part in finding its
@@ -1008,6 +1019,10 @@ pub struct PassPipeline {
     /// ([`take_deferred_keyframes`](Self::take_deferred_keyframes)).
     deferred_keyframes: Vec<(u64, u64)>,
     distance_samples_mm: Option<Vec<f32>>,
+    /// The still-background notice ([`PipelineOptions::still_background`]), and whether the
+    /// depth it judges comes from the frame itself (Full-field HD) rather than the source.
+    still_background: Option<StillBackground>,
+    still_background_frame_depth: bool,
 
 }
 
@@ -1250,6 +1265,20 @@ impl PassPipeline {
     ) -> Option<TrackingStatus> {
         self.color_estimate_ms = None;
         let _run = scancraft_core::prof::span("pl.run");
+        // The still-background notice holds the pass: while the moving surface has no depth in
+        // range, nothing is registered or fused. Only the notice sees the frames (Full-field HD:
+        // to release the pass when the part comes back into range; Hybrid HD has no depth image
+        // of its own here, so it stays held until the pass ends).
+        if self.still_background.as_ref().is_some_and(|sb| sb.held()) {
+            let depth = if self.still_background_frame_depth { frame.depth.as_ref() } else { None };
+            let sb = self.still_background.as_mut().unwrap();
+            if sb.observe_frame(frame, tracker.current_pose, depth) != StillBackgroundVerdict::Release {
+                let mut status = tracker.skip_frame_as_lost();
+                status.state = TrackingState::Lost;
+                status.out_of_range = Some(scancraft_slam::OutOfRange { distance_mm: sb.distance_mm() });
+                return Some(status);
+            }
+        }
         if let Some(auto) = &mut self.auto {
             auto.start.get_or_insert_with(|| tracker.keyframes().len());
         }
@@ -1540,6 +1569,32 @@ impl PassPipeline {
             // frame's (`SensorFrame::dots_to_ir`).
             let pose = frame.dots_to_ir.map_or(status.current_pose, |t| compose(&status.current_pose, &t));
             c.observe(frame, &pose);
+        }
+        // The still-background notice: pictures that change steadily while the pose does not
+        // explain them and the moving surface has no depth in range mean the part stands outside
+        // the range and the pass follows the still background. Hold the pass and take back what
+        // was fused since the last honest interval (restorable, and said to the user).
+        if self.still_background.is_some() {
+            let depth = if self.still_background_frame_depth {
+                frame.depth.as_ref()
+            } else {
+                self.depth.uncropped_depth()
+            };
+            let sb = self.still_background.as_mut().unwrap();
+            if let Some(id) = status.keyframe {
+                sb.note_keyframe(id);
+            }
+            if let StillBackgroundVerdict::Alarm { distance_mm } = sb.observe_frame(frame, status.current_pose, depth) {
+                let ids = sb.take_pending_keyframes();
+                if !ids.is_empty() {
+                    let flags: Vec<(u64, bool)> = ids.into_iter().map(|id| (id, true)).collect();
+                    tracker.set_discarded_many(&flags);
+                }
+                status.state = TrackingState::Lost;
+                status.keyframe = None;
+                status.out_of_range = Some(scancraft_slam::OutOfRange { distance_mm });
+                log::warn!("pipeline: the moving surface has no depth in range; the pass is held");
+            }
         }
         Some(status)
     }
@@ -1834,6 +1889,22 @@ pub struct PipelineOptions {
     /// either way (the tracker uses prepared features only when they match the detector settings
     /// the frame needs), so a replay never names it.
     pub colour_ahead: bool,
+    /// Turntable Color / Feature: notice that the pictures change steadily while the shape says
+    /// nothing moves — the part stands outside the depth range and the pass would follow the
+    /// still background ([`still_background`], open-issues 4.29). Off by default, as every pass
+    /// captured before the rule ran; the capture record keeps it per session (`still_background`).
+    pub still_background: bool,
+}
+
+/// Whether a new capture with `config` runs the still-background notice
+/// ([`PipelineOptions::still_background`]): every turntable pass that tracks by Color or Feature
+/// on Full-field HD or Hybrid HD, the modes the five recordings of 2026-12-15 were made with.
+/// Marker modes are unchanged, and handheld passes never run it (a scanner moved by hand explains
+/// its pictures' motion by its pose).
+pub fn still_background_default(config: &ScanConfig) -> bool {
+    config.turntable_mode.is_turntable()
+        && matches!(config.tracking, TrackingMode::Color | TrackingMode::Feature)
+        && matches!(config.light, LightSource::FullFieldHd | LightSource::HybridHd)
 }
 
 /// Whether a new capture with `config` tracks by [`PipelineOptions::wide_dots`]: every one that
@@ -2145,8 +2216,10 @@ pub fn pipeline_with(config: &ScanConfig, min_mm: f32, max_mm: f32, options: &Pi
     if matches!(config.tracking, TrackingMode::Marker | TrackingMode::GlobalMarker) {
         depth.expect_markers();
     }
+    // The still-background notice judges Hybrid HD depth before the turntable crop masks it.
+    let still_background_on = options.still_background && still_background_default(config);
     // Turntable capture: only the object on the turntable is tracked and fused.
-    let depth: Box<dyn DepthSource> = match config.turntable_mode {
+    let mut depth: Box<dyn DepthSource> = match config.turntable_mode {
         TurntableMode::HandheldFreeform | TurntableMode::Auto => depth,
         TurntableMode::TurntableContinuous | TurntableMode::TurntableStep => {
             let automatic_support = matches!(config.tracking, TrackingMode::Feature | TrackingMode::Color);
@@ -2170,6 +2243,11 @@ pub fn pipeline_with(config: &ScanConfig, min_mm: f32, max_mm: f32, options: &Pi
             Box::new(filter)
         }
     };
+    // The still-background notice judges Hybrid HD depth before the turntable crop masks it; the
+    // filter (the outer source of a turntable pass) keeps that image when asked.
+    if still_background_on && config.light == LightSource::HybridHd {
+        depth.keep_uncropped_depth(true);
+    }
     let pose: Option<Box<dyn PoseEstimator>> = match config.tracking {
         // Cross Lines + Color / Feature: the driver streams lines + dots; tracking (geometry, with
         // Color also colour features) runs on the dots, the model is fused from the lines (`dots.rs`).
@@ -2260,6 +2338,8 @@ pub fn pipeline_with(config: &ScanConfig, min_mm: f32, max_mm: f32, options: &Pi
         previous_fixed: None,
         deferred_keyframes: Vec::new(),
         distance_samples_mm: None,
+        still_background: still_background_on.then(|| StillBackground::new(min_mm, max_mm)),
+        still_background_frame_depth: config.light == LightSource::FullFieldHd,
     })
 }
 

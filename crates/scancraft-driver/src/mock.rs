@@ -296,6 +296,8 @@ struct SceneState {
     view_yaw: f32,
     /// Deterministic depth noise amplitude, mm ([`MockMotion::depth_noise_mm`]).
     depth_noise_mm: f32,
+    /// Salt of the depth noise ([`MockMotion::noise_seed`]).
+    noise_seed: u64,
     /// The print under the objects ([`MockMotion::paper`]).
     paper: u64,
 }
@@ -316,6 +318,7 @@ impl Default for SceneState {
             static_clutter: false,
             view_yaw: 0.0,
             depth_noise_mm: 0.0,
+            noise_seed: 0,
             paper: 0,
         }
     }
@@ -792,7 +795,8 @@ fn depth_noise(scene: &SceneState, x: u32, y: u32, frame_index: u64) -> f32 {
     }
     let mut h = (x as u64).wrapping_mul(0x9E37_79B9)
         ^ (y as u64).wrapping_mul(0x85EB_CA6B)
-        ^ frame_index.wrapping_mul(0xC2B2_AE35);
+        ^ frame_index.wrapping_mul(0xC2B2_AE35)
+        ^ scene.noise_seed.wrapping_mul(0x27D4_EB2F);
     h ^= h >> 13;
     h = h.wrapping_mul(0x5BD1_E995);
     h ^= h >> 15;
@@ -1208,6 +1212,9 @@ pub struct MockMotion {
     /// scanner: about 30 ms, `docs/reports/2026-12-27-hybrid-time-gap.md`). 0 (default): dots and
     /// stripes show the same instant.
     pub hybrid_fringe_gap_ms: u64,
+    /// Salt of the deterministic depth noise ([`MockMotion::depth_noise_mm`]): another value is
+    /// another noise realisation. 0 (default) keeps every scene bit-identical to before.
+    pub noise_seed: u64,
 }
 
 /// How the simulated turntable's turn rate varies from frame to frame
@@ -1419,6 +1426,7 @@ impl Default for MockMotion {
             camera_distance_mm: None,
             paper: 0,
             hybrid_fringe_gap_ms: 0,
+            noise_seed: 0,
         }
     }
 }
@@ -1718,6 +1726,7 @@ impl MockDevice {
             static_clutter: motion.static_clutter,
             view_yaw,
             depth_noise_mm: motion.depth_noise_mm,
+            noise_seed: motion.noise_seed,
             paper: motion.paper,
         };
         let (mut rig, scene, turntable) = if !config.turntable_mode.is_turntable() {
@@ -2442,7 +2451,7 @@ impl ScannerDevice for MockDevice {
                 "height": 512,
                 "turntable": config.turntable_mode.is_turntable(),
                 "stereo_ir": matches!(config.tracking, crate::modes::TrackingMode::Marker | crate::modes::TrackingMode::GlobalMarker),
-                "motion": { "orbit_step_rad": self.motion.orbit_step_rad, "turntable_step_rad": self.motion.turntable_step_rad, "period_ms": self.motion.period_ms, "table_markers": self.motion.table_markers, "turn_every": self.motion.turn_every, "sway": self.motion.sway.is_some(), "vase_offset_mm": self.motion.vase_offset_mm, "spin_cue_only_on_object": self.motion.spin_cue_only_on_object, "texture_cell_mm": self.motion.texture_cell_mm, "texture_contrast": self.motion.texture_contrast, "static_clutter": self.motion.static_clutter, "turn_profile": format!("{:?}", self.motion.turn_profile), "depth_noise_mm": self.motion.depth_noise_mm, "camera_distance_mm": self.motion.camera_distance_mm, "hybrid_fringe_gap_ms": self.motion.hybrid_fringe_gap_ms },
+                "motion": { "orbit_step_rad": self.motion.orbit_step_rad, "turntable_step_rad": self.motion.turntable_step_rad, "period_ms": self.motion.period_ms, "table_markers": self.motion.table_markers, "turn_every": self.motion.turn_every, "sway": self.motion.sway.is_some(), "vase_offset_mm": self.motion.vase_offset_mm, "spin_cue_only_on_object": self.motion.spin_cue_only_on_object, "texture_cell_mm": self.motion.texture_cell_mm, "texture_contrast": self.motion.texture_contrast, "static_clutter": self.motion.static_clutter, "turn_profile": format!("{:?}", self.motion.turn_profile), "depth_noise_mm": self.motion.depth_noise_mm, "noise_seed": self.motion.noise_seed, "camera_distance_mm": self.motion.camera_distance_mm, "hybrid_fringe_gap_ms": self.motion.hybrid_fringe_gap_ms },
                 "commands": [],
             }),
             calibration: vec![(MOCK_CALIBRATION_FILE.to_string(), calibration)],
