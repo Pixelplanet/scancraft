@@ -268,6 +268,7 @@ mod tests {
             still_background: None,
             still_background_frame_depth: false,
             still_background_discarded: Vec::new(),
+            still_background_rgb_voided: false,
         }
     }
 

@@ -1031,6 +1031,9 @@ pub struct PassPipeline {
     /// Keyframe ids the still-background notice discarded in the last frame (restorable); the
     /// worker takes them to tell the app ([`take_still_background_discarded`]).
     still_background_discarded: Vec<u64>,
+    /// Set when the hold released with nothing kept: the world frame started over and every
+    /// colour keyframe taken so far is void; the worker takes it ([`take_still_background_rgb_voided`]).
+    still_background_rgb_voided: bool,
 }
 
 struct AutoMotion {
@@ -1189,6 +1192,14 @@ impl PassPipeline {
         std::mem::take(&mut self.still_background_discarded)
     }
 
+    /// Whether the still-background hold released with nothing kept in this frame, so the
+    /// tracker's world frame started over: every colour keyframe taken so far belongs to the
+    /// ended frame and is void ([`Pipeline::rgb_keyframes`] starts over too). The worker takes
+    /// this to clear the pass's colour keyframes before the new ones arrive.
+    pub fn take_still_background_rgb_voided(&mut self) -> bool {
+        std::mem::take(&mut self.still_background_rgb_voided)
+    }
+
     /// The capture is over: what a later one needs to find its place in this pass goes to the pass's
     /// tracker ([`PoseEstimator::place_frames`]). One that never found its place leaves it as it was.
     pub fn keep_place(&mut self, tracker: &mut Tracker) {
@@ -1301,7 +1312,15 @@ impl PassPipeline {
                 if let Some(p) = self.pose.as_mut() {
                     p.restart();
                 }
-                log::info!("pipeline: the still-background hold released with nothing kept; the region search starts over");
+                // The tracker's world frame starts over on the part that came back, so every
+                // colour keyframe taken so far belongs to the ended frame: at its old pose it
+                // would be projected onto the new model on Stop, and the selector's last view
+                // (the still pose before the alarm) would skip the first in-range colour frames.
+                // Start the recorder over and tell the worker to clear the pass's copies.
+                self.color = self.color.take().map(|_| Default::default());
+                self.exported_rgb_keyframes = 0;
+                self.still_background_rgb_voided = true;
+                log::info!("pipeline: the still-background hold released with nothing kept; the region search and the colour recorder start over");
             }
         }
         if let Some(auto) = &mut self.auto {
@@ -2374,6 +2393,7 @@ pub fn pipeline_with(config: &ScanConfig, min_mm: f32, max_mm: f32, options: &Pi
         still_background: still_background_on.then(|| StillBackground::new(min_mm, max_mm)),
         still_background_frame_depth: config.light == LightSource::FullFieldHd,
         still_background_discarded: Vec::new(),
+        still_background_rgb_voided: false,
     })
 }
 

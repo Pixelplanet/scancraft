@@ -1464,6 +1464,11 @@ pub(crate) fn replay_log(
                     }
                 }
                 still_background_discarded += pipeline.take_still_background_discarded().len();
+                if pipeline.take_still_background_rgb_voided() && tuning.keep_pictures {
+                    // The hold released with nothing kept: the world frame started over, and
+                    // every picture taken so far belongs to the ended frame.
+                    pictures.clear();
+                }
                 if tuning.colour_diag.is_some() {
                     let pose = status.as_ref().map_or(tracker.current_pose, |s| s.current_pose);
                     diag_rows.push(colour_diag_row(
@@ -1522,7 +1527,13 @@ pub(crate) fn replay_log(
                 merged_frames.retain(|&(s, _)| s != seg as u32);
             }
             let _ = tracker.take_new_points();
+            let rgb_voided = pipeline.take_still_background_rgb_voided();
             if tuning.keep_pictures {
+                if rgb_voided {
+                    // The hold released with nothing kept: the world frame started over, and
+                    // every picture taken so far belongs to the ended frame.
+                    pictures.clear();
+                }
                 for mut picture in pipeline.take_new_rgb_keyframes() {
                     picture.id = pictures.len() as _;
                     pictures.push(picture);

@@ -817,6 +817,10 @@ pub struct ScanUpdate {
     /// Keyframe ids the still-background notice took out of the pass (restorable under Frames);
     /// the app says so in one toast.
     pub still_background_discarded: Vec<u64>,
+    /// The still-background hold released with nothing kept: the tracker's world frame started
+    /// over, so every colour keyframe taken so far belongs to the ended frame. The app clears
+    /// the pass's `rgb_keyframes` before pushing this update's new ones.
+    pub rgb_keyframes_voided: bool,
 }
 
 /// Frame rates measured by the scan worker over the last two seconds.

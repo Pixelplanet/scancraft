@@ -3924,8 +3924,14 @@ impl ScanCraftApp {
                     self.accept_auto_turntable(id);
                 }
             }
-            if !u.rgb_keyframes.is_empty() {
+            if u.rgb_keyframes_voided || !u.rgb_keyframes.is_empty() {
                 if let Some(pass) = self.active_pass.and_then(|id| self.passes.iter_mut().find(|p| p.id == id)) {
+                    if u.rgb_keyframes_voided {
+                        // The still-background hold released with nothing kept: the world frame
+                        // started over, and every colour keyframe taken so far belongs to the
+                        // ended frame (at its old pose it would be projected onto the new model).
+                        pass.rgb_keyframes.clear();
+                    }
                     for mut view in u.rgb_keyframes {
                         view.id = pass.rgb_keyframes.len() as _;
                         pass.rgb_keyframes.push(view);
@@ -23446,6 +23452,33 @@ pub(crate) mod tests {
             toast.contains("2 frames showed only the background") && toast.contains("Restore them in the Browser"),
             "one toast says what was taken out and where to restore it: {toast:?}"
         );
+    }
+
+    #[test]
+    fn the_still_background_release_clears_the_passs_colour_keyframes_before_the_new_ones() {
+        let mut app = app();
+        let tx = start_view_capture(&mut app, 1);
+        // Two colour keyframes taken while the part stood out of range (the ended world frame).
+        tx.try_send(ScanUpdate {
+            rgb_keyframes: vec![audit::picture(1, 1), audit::picture(1, 2)],
+            ..Default::default()
+        })
+        .unwrap();
+        app.poll_updates(&egui::Context::default());
+        assert_eq!(app.passes.iter().find(|p| p.id == 1).unwrap().rgb_keyframes.len(), 2);
+        // The hold releases with nothing kept: the world frame started over. The update voids
+        // the old pictures and carries the first one taken in the new frame.
+        tx.try_send(ScanUpdate {
+            rgb_keyframes_voided: true,
+            rgb_keyframes: vec![audit::picture(2, 3)],
+            ..Default::default()
+        })
+        .unwrap();
+        app.poll_updates(&egui::Context::default());
+        let pass = app.passes.iter().find(|p| p.id == 1).unwrap();
+        assert_eq!(pass.rgb_keyframes.len(), 1, "the voided pictures are cleared before the new one is pushed");
+        assert_eq!(pass.rgb_keyframes[0].id, 0, "ids restart with the cleared list");
+        assert_eq!(pass.rgb_keyframes[0].timestamp_ms, 3, "the new picture is the one the update carried");
     }
 
     #[test]

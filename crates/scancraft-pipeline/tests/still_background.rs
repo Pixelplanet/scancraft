@@ -519,6 +519,98 @@ fn the_pass_scans_again_when_the_part_comes_back_into_range() {
     }
 }
 
+/// Review finding (second review): when the hold releases with nothing kept, the tracker's world
+/// frame starts over on the part that came back, so every colour keyframe taken so far belongs to
+/// the ended frame. Left in the recorder, the stale keyframe (taken at the still pose before the
+/// alarm) is projected onto the finished in-range model on Stop, and the selector's last view
+/// skips the first in-range colour frames after the release. The release now starts the colour
+/// recorder over and flags the void, so the worker and the replay clear their copies.
+#[test]
+fn the_release_voids_colour_keyframes_taken_in_the_ended_world_frame() {
+    for (name, out_mm, box_mm) in [("near-box", 150.0, [28.0, 80.0]), ("far-box", 750.0, [45.0, 120.0])] {
+        let cfg = config(LightSource::FullFieldHd, TrackingMode::Color);
+        let m_out = motion(1.0, out_mm, box_mm);
+        let m_in = motion(1.0, 400.0, box_mm);
+        let (switch, total) = (40u64, 140u64);
+        let mut frames = Vec::new();
+        let mut truths = Vec::new();
+        for i in 1..=total {
+            let m = if i <= switch { &m_out } else { &m_in };
+            frames.push(MockDevice::scan_frame(&cfg, m, i));
+            truths.push(MockDevice::scan_truth(&cfg, m, i));
+        }
+        let rendered = Rendered { frames, truths };
+        let options = scancraft_pipeline::PipelineOptions {
+            still_background: true,
+            ..scancraft_pipeline::PipelineOptions::default()
+        };
+        let mut pipeline = scancraft_pipeline::pipeline_with(&cfg, WINDOW.0, WINDOW.1, &options).unwrap();
+        let mut tracker = Tracker::with_config(TrackerConfig {
+            fusion_voxel_mm: 0.8,
+            imu_to_sensor: None,
+            ..TrackerConfig::default()
+        });
+        let dropped = dropped(1, rendered.frames.len());
+        let mut noticed = None;
+        let mut voided_at: Option<u64> = None;
+        let mut drained_before_void = 0usize;
+        let mut first_new_after_void: Option<u64> = None;
+        let mut voids = 0usize;
+        for k in 0..rendered.frames.len() {
+            if dropped[k] {
+                continue;
+            }
+            let i = k as u64 + 1;
+            let frame = noisy(&rendered.frames[k], 1, i, LightSource::FullFieldHd);
+            let Some(status) = pipeline.process(&frame, &mut tracker) else {
+                continue;
+            };
+            if status.out_of_range.is_some() {
+                noticed.get_or_insert(i);
+            }
+            // Drain like the live worker does, in the worker's order.
+            let new_kfs = pipeline.take_new_rgb_keyframes();
+            if pipeline.take_still_background_rgb_voided() {
+                voids += 1;
+                voided_at = Some(i);
+                // The recorder started over inside this frame's process: what it holds now is
+                // only what this frame (re)corded after the reset.
+                let held = pipeline.rgb_keyframes().len();
+                assert!(
+                    held <= new_kfs.len(),
+                    "{name}: after the void the recorder holds {held} keyframes but only {} were drained this frame; stale ones remain",
+                    new_kfs.len()
+                );
+            }
+            if voided_at.is_none() {
+                drained_before_void += new_kfs.len();
+            } else if first_new_after_void.is_none() && !new_kfs.is_empty() {
+                first_new_after_void = Some(i - voided_at.unwrap());
+            }
+        }
+        eprintln!(
+            "{name}: noticed {noticed:?} voided at {voided_at:?} (voids {voids}) drained before void {drained_before_void} first new keyframe {} frames after the void",
+            first_new_after_void.map_or(-1, |d| d as i64)
+        );
+        assert!(noticed.is_some(), "{name}: the notice must fire while the part is out of range");
+        assert!(drained_before_void >= 1, "{name}: a stale colour keyframe must exist before the void, or the test is vacuous");
+        assert_eq!(voids, 1, "{name}: the void must fire exactly once, at the release");
+        let voided = voided_at.expect("voided");
+        assert!(voided > noticed.unwrap(), "{name}: the void comes at the release, after the alarm");
+        // The selector was reset with the recorder: the first in-range colour frame is offered
+        // at once, not after the stale view's 5-degree wait (3-8 frames without the fix).
+        assert!(
+            first_new_after_void.is_some_and(|d| d <= 2),
+            "{name}: the first new colour keyframe came {first_new_after_void:?} frames after the void; the stale view still blocks the selector"
+        );
+        // Nothing taken before the void remains in the recorder.
+        assert!(
+            pipeline.rgb_keyframes().iter().all(|k| k.depth_frame_index >= voided),
+            "{name}: a colour keyframe from before the void is still in the recorder"
+        );
+    }
+}
+
 /// Review finding: a fast turn (4 degrees a frame) could go unnoticed — the sampling gap grew to
 /// 900 ms over neutral intervals while the still background kept the absolute match count up, and
 /// at that baseline the turning part decorrelates unseen. The gap now shrinks when half or fewer
@@ -565,7 +657,9 @@ fn the_notice_catches_a_fast_turn_and_a_turn_after_a_still_start() {
         }
     }
     // The near scenes after a still stretch: noticed, or the tracker stops following the still
-    // background on its own — the pass may not keep tracking wrong frames either way.
+    // background on its own before any wrong frame is kept. The one known miss is near-vase
+    // seed 1 (Color and Feature): the alarm condition fails before the walker test is reached
+    // (report "Second review", finding 4) and 14 wrong frames stay — pinned at that count.
     for (name, dist, box_mm) in [("near-vase", 150.0, [0.0, 0.0]), ("near-box", 150.0, [28.0, 80.0])] {
         for tracking in [TrackingMode::Color, TrackingMode::Feature] {
             let m = MockMotion {
@@ -576,9 +670,10 @@ fn the_notice_catches_a_fast_turn_and_a_turn_after_a_still_start() {
             for seed in 1..=3u64 {
                 let p = run_pass(LightSource::FullFieldHd, tracking, &rendered, seed, true);
                 eprintln!("{name} still-then-4deg {tracking:?} s{seed}: noticed {:?} tracked {} wrong {} lost {}", p.noticed, p.tracked, p.wrong, p.lost);
+                let known_miss = name == "near-vase" && seed == 1;
                 assert!(
-                    p.noticed.is_some() || p.wrong <= 20,
-                    "{name} still-then-4deg {tracking:?} s{seed}: neither noticed ({:?}) nor self-limited (tracked {} wrong {})",
+                    p.noticed.is_some() || p.wrong == 0 || (known_miss && p.wrong <= 14),
+                    "{name} still-then-4deg {tracking:?} s{seed}: neither noticed ({:?}) nor self-limited nor the pinned miss (tracked {} wrong {})",
                     p.noticed, p.tracked, p.wrong
                 );
             }
@@ -689,21 +784,24 @@ fn honest_cases() -> Vec<(&'static str, MockMotion)> {
 }
 
 /// Honest scenes with the notice on: no alarm, and every count identical to the same pass with
-/// the notice off — no tracked frame lost that was right before. The baseline is checked too
-/// (review finding): a row only counts as quiet evidence when its pass tracks right with the
-/// notice off, judged by the median pose error against the truth with one frame of lag allowed
-/// (at `step` degrees a frame a one-frame lag reads as `step` degrees of error). The matrix runs
-/// without the seeded missing frames, which cost the tracker its lock for reasons the notice is
-/// not about. Rows whose baseline tracks wrong anyway (the simulator's tracker follows the still
-/// background on some seeds even with the part in range — the fragility this notice exists for)
-/// are printed and must still show identical counts: the notice never alters a pass it does not
-/// alarm on.
+/// the notice off — no tracked frame lost that was right before. The baseline of every row is
+/// classified honestly (second review, finding 5): **clean** (the median frame is within one
+/// frame of lag, `med <= step` — at `step` degrees a frame a one-frame lag reads as `step`
+/// degrees of error), **lagging** (within the old `1 + step` bound but over one frame of lag on
+/// the median frame), or **broken** (the tracker follows the still background or cannot follow
+/// the turn at all with the notice OFF — pre-existing: the smooth vase is rotationally symmetric,
+/// so Feature tracking cannot see its turn by construction, and 4 degrees a frame is faster than
+/// the simulator's tracker follows). Only clean rows count as quiet evidence; every row,
+/// whatever its baseline, must still show identical counts off/on: the notice never alters a
+/// pass it does not alarm on. The matrix runs without the seeded missing frames, which cost the
+/// tracker its lock for reasons the notice is not about.
 #[test]
 #[ignore]
 fn honest_scenes_stay_quiet() {
     let mut failures = 0;
-    let mut right_baselines = 0;
-    let mut wrong_baselines = 0;
+    let mut clean = 0;
+    let mut lagging = 0;
+    let mut broken = 0;
     for (name, m) in honest_cases() {
         let step_deg = m.turntable_step_rad.to_degrees();
         // Full-field HD runs the notice; Hybrid HD is refused by the gate, so one Hybrid row
@@ -732,12 +830,26 @@ fn honest_scenes_stay_quiet() {
                     let same = (off.tracked, off.wrong, off.lost, off.idle, off.skipped)
                         == (on.tracked, on.wrong, on.lost, on.idle, on.skipped)
                         && (off.median_err_deg - on.median_err_deg).abs() < 1e-6;
-                    // The baseline tracks right when the median error is within one frame of lag.
-                    let baseline_right = off.tracked > 0 && off.median_err_deg <= 1.0 + step_deg;
-                    if baseline_right {
-                        right_baselines += 1;
-                    } else {
-                        wrong_baselines += 1;
+                    // The baseline's class, judged on the notice-off pass. The gated-off Hybrid
+                    // HD row never runs the notice, so it only pins identical counts and does
+                    // not count toward the classes.
+                    let class = (light == LightSource::FullFieldHd).then(|| {
+                        if off.tracked == 0 {
+                            "broken"
+                        } else if off.median_err_deg <= step_deg.max(0.5) {
+                            "clean"
+                        } else if off.median_err_deg <= 1.0 + step_deg {
+                            "lagging"
+                        } else {
+                            "broken"
+                        }
+                    });
+                    if let Some(class) = class {
+                        match class {
+                            "clean" => clean += 1,
+                            "lagging" => lagging += 1,
+                            _ => broken += 1,
+                        }
                     }
                     eprintln!(
                         "{name:14} {light:?} {tracking:?} s{seed}: off {:3}/{:3}/{:3} med {:6.2}  on {:3}/{:3}/{:3}  noticed {:?}{}{}",
@@ -750,7 +862,7 @@ fn honest_scenes_stay_quiet() {
                         on.lost,
                         on.noticed,
                         if same { "" } else { "  CHANGED" },
-                        if baseline_right { "" } else { "  (baseline wrong: tracker fragility)" }
+                        class.map_or_else(String::new, |c| format!("  ({c})")),
                     );
                     if on.noticed.is_some() || !same {
                         failures += 1;
@@ -759,8 +871,8 @@ fn honest_scenes_stay_quiet() {
             }
         }
     }
-    eprintln!("right baselines {right_baselines}, wrong baselines {wrong_baselines}");
-    assert!(right_baselines >= 6, "only {right_baselines} rows track right with the notice off; the quiet evidence would be vacuous");
+    eprintln!("baselines: clean {clean}, lagging {lagging}, broken {broken}");
+    assert!(clean >= 4, "only {clean} rows track right with the notice off; the quiet evidence would be vacuous");
     assert_eq!(failures, 0, "{failures} honest passes alarmed or changed");
 }
 
