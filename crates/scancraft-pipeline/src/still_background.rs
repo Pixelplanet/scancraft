@@ -616,3 +616,251 @@ fn compose(a: &Transform, b: &Transform) -> Transform {
         a.rotation * b.translation + a.translation,
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The IR picture's intrinsics for the synthetic samples: 640x512, fx=fy=500, centre middle.
+    fn intrinsics() -> PinholeIntrinsics {
+        PinholeIntrinsics { fx: 500.0, fy: 500.0, cx: 320.0, cy: 256.0 }
+    }
+
+    /// A depth map of `w`x`h` with every pixel at `depth_mm` (0: no measurement anywhere).
+    fn depth_map(w: u32, h: u32, depth_mm: f32) -> DepthMap {
+        let raw = if depth_mm <= 0.0 { 0 } else { (depth_mm / 0.1).round() as u16 };
+        DepthMap {
+            width: w,
+            height: h,
+            scale_mm: 0.1,
+            data: vec![raw; (w * h) as usize],
+            intrinsics: Some(intrinsics()),
+        }
+    }
+
+    /// A feature at `px` with a descriptor unique to `id` (same id: same descriptor, so features
+    /// match across samples; different ids: far descriptors, so they do not).
+    fn feature(id: u64, px: Vec2) -> (Feature, Vec2) {
+        let mut descriptor = [0u64; 4];
+        for (i, d) in descriptor.iter_mut().enumerate() {
+            *d = id.wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left((i * 17) as u32);
+        }
+        (Feature { pos: px / 2.0, angle: 0.0, score: 1.0, descriptor }, px)
+    }
+
+    /// A sample at `at_ms` with the given features (id, pixel), the scanner at `pose`, and a depth
+    /// map where every pixel measures `depth_mm` (0: none).
+    fn sample(at_ms: u64, features: &[(u64, Vec2)], pose: Transform, depth_mm: f32) -> Sample<'static> {
+        let (f, p): (Vec<Feature>, Vec<Vec2>) = features.iter().map(|&(id, px)| feature(id, px)).unzip();
+        let depth = depth_map(640, 512, depth_mm);
+        Sample {
+            features: f,
+            pixels: p,
+            pose,
+            at_ms,
+            picture: Picture::Ir { intrinsics: intrinsics(), size: (640, 512) },
+            depth: Some(Box::leak(Box::new(depth))),
+        }
+    }
+
+    /// A grid of `n` feature ids at pixels around the centre, `spacing` px apart.
+    fn grid(n: usize, spacing: f32) -> Vec<(u64, Vec2)> {
+        let side = (n as f32).sqrt().ceil() as usize;
+        (0..n)
+            .map(|i| {
+                let (x, y) = (i % side, i / side);
+                (i as u64 + 1, Vec2::new(200.0 + x as f32 * spacing, 150.0 + y as f32 * spacing))
+            })
+            .collect()
+    }
+
+    /// The same features moved by `flow` (a part turning in place: every feature moves alike).
+    fn moved(features: &[(u64, Vec2)], flow: Vec2) -> Vec<(u64, Vec2)> {
+        features.iter().map(|&(id, px)| (id, px + flow)).collect()
+    }
+
+    /// Feeds `samples` to a fresh notice and returns the verdicts.
+    fn run(samples: Vec<Sample>) -> Vec<Verdict> {
+        let mut sb = StillBackground::new(200.0, 600.0);
+        samples.into_iter().map(|s| sb.observe_sample(s)).collect()
+    }
+
+    fn identity() -> Transform {
+        Transform::default()
+    }
+
+    /// The bug: a part turns in place outside the depth range. Every sample's features move
+    /// alike, none has depth in range, the pose does not explain the motion. The notice must
+    /// alarm.
+    #[test]
+    fn turning_part_out_of_range_alarms() {
+        let base = grid(40, 20.0);
+        let mut samples = Vec::new();
+        for k in 0..12u64 {
+            let flow = Vec2::new(8.0, 2.0) * k as f32;
+            // Depth at 100 mm: nearer than the 200 mm window (out of range).
+            samples.push(sample(k * 200, &moved(&base, flow), identity(), 100.0));
+        }
+        let verdicts = run(samples);
+        assert!(
+            verdicts.iter().any(|v| matches!(v, Verdict::Alarm { .. })),
+            "a part turning outside the range must alarm, got {verdicts:?}"
+        );
+    }
+
+    /// The same turning part inside the depth range: the moving surface has depth, the pass is
+    /// honest. No alarm.
+    #[test]
+    fn turning_part_in_range_is_honest() {
+        let base = grid(40, 20.0);
+        let mut samples = Vec::new();
+        for k in 0..12u64 {
+            let flow = Vec2::new(8.0, 2.0) * k as f32;
+            // Depth at 300 mm: inside the 200-600 mm window.
+            samples.push(sample(k * 200, &moved(&base, flow), identity(), 300.0));
+        }
+        let verdicts = run(samples);
+        assert!(
+            !verdicts.iter().any(|v| matches!(v, Verdict::Alarm { .. })),
+            "a part turning inside the range must not alarm, got {verdicts:?}"
+        );
+    }
+
+    /// The scanner moved by hand around a still part: the pose change explains the picture motion.
+    /// No alarm.
+    #[test]
+    fn handheld_scanner_is_honest() {
+        let base = grid(40, 20.0);
+        let mut samples = Vec::new();
+        for k in 0..12u64 {
+            // The scanner moves right by 20 mm per sample; the picture motion is what that pose
+            // change predicts for a surface at 300 mm.
+            let pose = Transform::from_rotation_translation(
+                glam::Quat::IDENTITY,
+                Vec3::new(-20.0 * k as f32, 0.0, 0.0),
+            );
+            // Features stay at the same pixels (the scanner and the part move together in the
+            // world; the relative pose explains any residual motion).
+            samples.push(sample(k * 200, &base, pose, 300.0));
+        }
+        let verdicts = run(samples);
+        assert!(
+            !verdicts.iter().any(|v| matches!(v, Verdict::Alarm { .. })),
+            "a handheld scanner around a still part must not alarm, got {verdicts:?}"
+        );
+    }
+
+    /// A person crossing the view: features move coherently and are blind (the person is nearer
+    /// than the window), but the centroid shifts along the flow (the person crosses, not turns in
+    /// place). No alarm.
+    #[test]
+    fn walker_does_not_alarm() {
+        let base = grid(40, 20.0);
+        let mut samples = Vec::new();
+        for k in 0..12u64 {
+            // The whole group translates right by 30 px per sample: a passer-by crossing the view.
+            let flow = Vec2::new(30.0 * k as f32, 0.0);
+            samples.push(sample(k * 200, &moved(&base, flow), identity(), 100.0));
+        }
+        let verdicts = run(samples);
+        assert!(
+            !verdicts.iter().any(|v| matches!(v, Verdict::Alarm { .. })),
+            "a passer-by must not alarm, got {verdicts:?}"
+        );
+    }
+
+    /// A screen or lamp flickers: the features do not move (same pixels every sample). Neutral.
+    #[test]
+    fn flicker_does_not_alarm() {
+        let base = grid(40, 20.0);
+        let mut samples = Vec::new();
+        for k in 0..12u64 {
+            samples.push(sample(k * 200, &base, identity(), 100.0));
+        }
+        let verdicts = run(samples);
+        assert!(
+            !verdicts.iter().any(|v| matches!(v, Verdict::Alarm { .. })),
+            "a flicker must not alarm, got {verdicts:?}"
+        );
+    }
+
+    /// A plain part without texture: no features at all. Neutral.
+    #[test]
+    fn plain_part_does_not_alarm() {
+        let mut samples = Vec::new();
+        for k in 0..12u64 {
+            samples.push(sample(k * 200, &[], identity(), 100.0));
+        }
+        let verdicts = run(samples);
+        assert!(
+            !verdicts.iter().any(|v| matches!(v, Verdict::Alarm { .. })),
+            "a plain part must not alarm, got {verdicts:?}"
+        );
+    }
+
+    /// A turntable that stands still at the start, then turns: the still start is neutral, the
+    /// turn (out of range) alarms.
+    #[test]
+    fn stop_then_turn_alarms_only_on_the_turn() {
+        let base = grid(40, 20.0);
+        let mut samples = Vec::new();
+        // 4 still samples (the platter stands still).
+        for k in 0..4u64 {
+            samples.push(sample(k * 200, &base, identity(), 100.0));
+        }
+        // Then the platter turns (out of range).
+        for k in 4..16u64 {
+            let flow = Vec2::new(8.0, 2.0) * (k - 4) as f32;
+            samples.push(sample(k * 200, &moved(&base, flow), identity(), 100.0));
+        }
+        let verdicts = run(samples);
+        let first_alarm = verdicts.iter().position(|v| matches!(v, Verdict::Alarm { .. }));
+        assert!(first_alarm.is_some(), "the turn must alarm, got {verdicts:?}");
+        assert!(first_alarm.unwrap() >= 4, "the still start must not alarm, got {verdicts:?}");
+    }
+
+    /// Uneven turning (the platter changes speed): the motion is still coherent and blind, the
+    /// notice must alarm.
+    #[test]
+    fn uneven_turning_alarms() {
+        let base = grid(40, 20.0);
+        let mut samples = Vec::new();
+        let mut flow = Vec2::ZERO;
+        for k in 0..16u64 {
+            // Alternating fast and slow steps.
+            let step = if k % 2 == 0 { 12.0 } else { 3.0 };
+            flow += Vec2::new(step, 1.0);
+            samples.push(sample(k * 200, &moved(&base, flow), identity(), 100.0));
+        }
+        let verdicts = run(samples);
+        assert!(
+            verdicts.iter().any(|v| matches!(v, Verdict::Alarm { .. })),
+            "uneven turning outside the range must alarm, got {verdicts:?}"
+        );
+    }
+
+    /// Every feature forced blind (no depth anywhere), but the pose explains the motion: a
+    /// handheld scanner over a scene the depth does not reach. The pose proof must keep it quiet.
+    #[test]
+    fn all_blind_but_pose_explains_is_honest() {
+        let base = grid(40, 20.0);
+        let mut samples = Vec::new();
+        for k in 0..12u64 {
+            // The scanner turns; the features move as the pose predicts. No depth anywhere.
+            let angle = (k as f32 * 2.0).to_radians();
+            let pose = Transform::from_rotation_translation(
+                glam::Quat::from_rotation_z(angle),
+                Vec3::ZERO,
+            );
+            // Features move left as the scanner turns right (a still world seen from a turning
+            // scanner): the pose change explains the flow.
+            let flow = Vec2::new(-500.0 * angle.tan(), 0.0);
+            samples.push(sample(k * 200, &moved(&base, flow), pose, 0.0));
+        }
+        let verdicts = run(samples);
+        assert!(
+            !verdicts.iter().any(|v| matches!(v, Verdict::Alarm { .. })),
+            "a pose-explained motion must not alarm even with no depth, got {verdicts:?}"
+        );
+    }
+}

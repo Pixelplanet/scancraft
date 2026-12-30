@@ -323,6 +323,7 @@ impl Script {
                         only_flat: false,
                         locating: false,
                         sides_alike: false,
+                        out_of_range: None,
                     });
                 }
             }

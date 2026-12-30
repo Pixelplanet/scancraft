@@ -435,6 +435,13 @@ pub(crate) fn session_wide_dots(segment: Option<&scancraft_io::capture::CaptureS
     segment.and_then(|s| s.settings.get("wide_dots")).and_then(serde_json::Value::as_bool).unwrap_or(false)
 }
 
+/// Whether a session ran the still-background notice
+/// ([`scancraft_pipeline::PipelineOptions::still_background`]); a session from before the rule has
+/// no entry and did not.
+pub(crate) fn session_still_background(segment: Option<&scancraft_io::capture::CaptureSegment>) -> bool {
+    segment.and_then(|s| s.settings.get("still_background")).and_then(serde_json::Value::as_bool).unwrap_or(false)
+}
+
 /// Whether a session kept what its place is found on and, if it continued the pass, found it there
 /// ([`scancraft_pipeline::PipelineOptions::dot_place`]); a session from before the rule has no entry and
 /// did not.
@@ -1094,6 +1101,7 @@ pub(crate) fn replay_log(
             hybrid_movement: session_hybrid_movement(s),
             wide_dots: session_wide_dots(s),
             dot_place: session_dot_place(s),
+            still_background: session_still_background(s),
             turntable_pass_region: previous_turntable_region.filter(|_| s.is_some_and(|s| s.continued)),
             ..Default::default()
         };

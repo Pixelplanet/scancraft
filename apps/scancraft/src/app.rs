@@ -3205,6 +3205,7 @@ impl ScanCraftApp {
             hybrid_movement: true,
             wide_dots: false,
             dot_place: false,
+            still_background: false,
             colour_ahead: None,
         }
     }
@@ -3490,6 +3491,7 @@ impl ScanCraftApp {
                     config.hybrid_dots = scancraft_pipeline::hybrid_dots_default(self.passes.iter().any(|p| p.id == id && p.meta.one_layer_fusion));
                     config.wide_dots = scancraft_pipeline::wide_dots_default(&scan_config);
                     config.dot_place = scancraft_pipeline::dot_place_default(&scan_config);
+                    config.still_background = scancraft_pipeline::still_background_default(&scan_config);
                     let session = if self.marker_maps.capturing() { None } else { self.begin_capture_record(id, &scan_config, &config, &start, verb == "Continuing") };
                     self.active_segment = session.as_ref().map(|(_, seg)| *seg);
                     // The recording describes itself from the start (calibration, stream layout,
@@ -3979,6 +3981,23 @@ impl ScanCraftApp {
                         self.capture_files_written = Some(Instant::now());
                     }
                 }
+            }
+            if !u.still_background_discarded.is_empty() {
+                // The still-background notice took keyframes out of the pass (restorable under
+                // Frames): say so in one toast, and mark them discarded in the pass's list.
+                let n = u.still_background_discarded.len();
+                if let Some(id) = self.active_pass {
+                    if let Some(pass) = self.passes.iter_mut().find(|p| p.id == id) {
+                        for k in pass.keyframes.iter_mut() {
+                            if u.still_background_discarded.contains(&k.id) {
+                                k.discarded = true;
+                            }
+                        }
+                    }
+                }
+                self.show_toast(format!(
+                    "{n} frames showed only the background and were taken out. You can restore them under Frames."
+                ));
             }
             // Whatever the tracker fused belongs in the pass, even if it arrives just after a
             // pause; the worker stops registering while paused.
@@ -6608,6 +6627,16 @@ impl ScanCraftApp {
             && self.near_hold
     }
 
+    /// The still-background notice holds the pass: the part stands outside the depth range and
+    /// the pass followed the still background. `Some(distance)` with the measured distance of the
+    /// moving surface, when the depth image still reaches it.
+    pub(crate) fn still_background_hold(&self) -> Option<Option<f32>> {
+        if self.capture != Capture::Running && self.capture != Capture::Paused {
+            return None;
+        }
+        self.tracking.as_ref().and_then(|t| t.out_of_range.as_ref()).map(|o| o.distance_mm)
+    }
+
     /// A frame of the capture arrived, `usable` or without anything to place it by. (One that waits
     /// for the object mask is usable: the mask's own words say what is missing.)
     fn note_depth(&mut self, usable: bool, now: Instant) {
@@ -6674,6 +6703,10 @@ impl ScanCraftApp {
         if scancraft_pipeline::wide_dots_default(scan_config) {
             settings["wide_dots"] = worker.wide_dots.into();
             settings["dot_place"] = worker.dot_place.into();
+        }
+        // Turntable Color / Feature: the still-background notice.
+        if scancraft_pipeline::still_background_default(scan_config) {
+            settings["still_background"] = worker.still_background.into();
         }
         let tracker = format!("{:?}", project::tracker_config(scan_config, pass.meta.device.as_ref(), pass.meta.dense_marker_fusion, pass.meta.one_layer_fusion));
         let capture = pass.meta.capture.get_or_insert_with(crate::capture::CaptureLog::shared).clone();
@@ -8316,6 +8349,7 @@ pub(crate) mod tests {
             only_flat: false,
             locating: false,
             sides_alike: false,
+            out_of_range: None,
         }
     }
 

@@ -419,6 +419,7 @@ fn run_instrumented(scene: &Scene, v: &Variant, verbose: bool) -> Counts {
         distance_samples_mm: None,
         still_background: None,
         still_background_frame_depth: false,
+        still_background_discarded: Vec::new(),
     };
     let mut tracker = Tracker::new();
     let mut c = Counts::default();

@@ -267,6 +267,7 @@ mod tests {
             distance_samples_mm: None,
             still_background: None,
             still_background_frame_depth: false,
+            still_background_discarded: Vec::new(),
         }
     }
 

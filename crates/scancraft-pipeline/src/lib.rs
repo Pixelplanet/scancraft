@@ -1023,7 +1023,9 @@ pub struct PassPipeline {
     /// depth it judges comes from the frame itself (Full-field HD) rather than the source.
     still_background: Option<StillBackground>,
     still_background_frame_depth: bool,
-
+    /// Keyframe ids the still-background notice discarded in the last frame (restorable); the
+    /// worker takes them to tell the app ([`take_still_background_discarded`]).
+    still_background_discarded: Vec<u64>,
 }
 
 struct AutoMotion {
@@ -1174,6 +1176,12 @@ impl PassPipeline {
     /// frames stop, live; a replay uses `Given` / `Online` planes, which never write.
     pub fn finish(&mut self) {
         self.depth.finish();
+    }
+
+    /// Keyframe ids the still-background notice discarded in the last frame (restorable under
+    /// Frames). The worker takes them to tell the app what was taken out and why.
+    pub fn take_still_background_discarded(&mut self) -> Vec<u64> {
+        std::mem::take(&mut self.still_background_discarded)
     }
 
     /// The capture is over: what a later one needs to find its place in this pass goes to the pass's
@@ -1587,8 +1595,9 @@ impl PassPipeline {
             if let StillBackgroundVerdict::Alarm { distance_mm } = sb.observe_frame(frame, status.current_pose, depth) {
                 let ids = sb.take_pending_keyframes();
                 if !ids.is_empty() {
-                    let flags: Vec<(u64, bool)> = ids.into_iter().map(|id| (id, true)).collect();
+                    let flags: Vec<(u64, bool)> = ids.iter().map(|&id| (id, true)).collect();
                     tracker.set_discarded_many(&flags);
+                    self.still_background_discarded = ids;
                 }
                 status.state = TrackingState::Lost;
                 status.keyframe = None;
@@ -2340,6 +2349,7 @@ pub fn pipeline_with(config: &ScanConfig, min_mm: f32, max_mm: f32, options: &Pi
         distance_samples_mm: None,
         still_background: still_background_on.then(|| StillBackground::new(min_mm, max_mm)),
         still_background_frame_depth: config.light == LightSource::FullFieldHd,
+        still_background_discarded: Vec::new(),
     })
 }
 
