@@ -38,8 +38,10 @@ truth). The near case tracks wrongly until the tracker loses on its own. 4 degre
 the same; 0.5 degrees is slower to accumulate and some seeds track fewer frames.
 
 The reduced matrix over both speeds, both light sources and both tracking modes (notice off,
-`the_case_summary_today`, ignored, 3 seeds, sums over the seeds; the per-frame ms column of the
-test output is not quoted — a parallel matrix run is not a cost measure, section 5 is):
+`the_case_summary_today`, ignored, 3 seeds, sums over the seeds; it prints the two key scenes, near-vase and
+far-box, at 1 and 4 degrees — the full matrix over all four scenes at 0.5 / 1 / 4 degrees and 5 seeds is the
+ignored test `the_case_today`; the per-frame ms column of the test output is not quoted — a parallel matrix run
+is not a cost measure, section 5 is):
 
 | Light | Tracking | Scene | Step | Tracked | Wrong | Lost |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -322,3 +324,143 @@ count the frames the notice held as out of range" (mutation run on this branch, 
 - `cargo check --target x86_64-pc-windows-gnu -p scancraft --tests`: exit 0.
 - Ignored measurements run for this section: `honest_scenes_stay_quiet` (25 rows, zero alarms, exit 0), `cost_per_frame` (0.27 / 0.89 ms/f, exit 0), the reduced matrices `the_case_summary_today` / `the_case_summary_noticed` (section 1), and the tracking benchmark off against on (full set, seed 1, 39 cases: identical quality numbers, compare exit 0).
 - Mutation checks: with the release reset switched off, `the_pass_scans_again_when_the_part_comes_back_into_range` fails (near box: 0 frames tracked again, 0 points); with the match-rate gap rule removed, `the_notice_catches_a_fast_turn_and_a_turn_after_a_still_start` and `a_collapsed_match_rate_keeps_the_gap_short` fail.
+
+## Second review (2026-12-30)
+
+Re-reviewed by a fresh agent (five findings on `b6dcdba6..ed30749b`). Each finding was checked in
+the code and measured; what holds is fixed here with a test, what does not hold is answered with
+the measurements. Numbers are from this branch unless said otherwise.
+
+**1. "Hybrid HD is still switched off; both defences are contradicted in the repo" (high) — the documentary claims hold and are corrected; the gate still stays, for two measured reasons.**
+
+What holds: the five recordings of 2026-12-15 that opened 4.29 were Hybrid HD (`docs/HANDOFF.md`,
+"Moving scanner": "Hybrid HD + Feature and + Color (hand-held over USB, 2026-12-15 … Hybrid
+turntable passes were recorded too, `reports/2026-12-15-hybrid-color.md`)"), and Hybrid HD's host
+stereo does see a plain part inside the window — with the gate lifted in a scratch copy the
+reviewer measured 266 360 valid depth pixels of 327 680 on `vase-plain` (~81 % of the frame). The
+first answer's defences ("host stereo leaves a textureless part inside the window without depth";
+"the recordings' mode is an inference") are wrong and are corrected here and in open-issues 4.29;
+its "alarm at frame 10 on a pass that tracked right" is wrong too — `vase-plain` tracked 58 of 60
+frames wrong with the notice off, and the alarm came from the smooth vase's rim/occlusion edge.
+
+Measured with the gate lifted (scratch copy, reverted after the probes): across ~40 honest Hybrid
+HD rows (part in range at 400 mm, Color and Feature, 2 seeds) the notice alarmed only on rows
+whose notice-off baseline was already broken — median pose error 10-120 deg against a 1-4 deg step
+(`still-start` Feature s1/s2 med 10.06/9.96, alarm at 55; `plain` Color s1/s2 med 18.06/17.17,
+alarm at 10; `sway` Color s2 / Feature s2 med 23.99/16.88/17.47, alarm at 22; `turn-1` Feature
+s1/s2 med 30.03/29.92, alarm at 10/32; `turn-4` Color s2 med 120.34, alarm at 48) — and stayed
+quiet on every row whose baseline tracks right (`stopgo` Color med 0.34/0.27, `still-start` Color
+med 0.28/0.24, `sway` Color s1 med 0.41, `table-markers` Color med 0.46/0.58, `turn-1` Color med
+0.45/0.66, `uneven` Color med 1.12/0.56; `clutter` med 30 stayed quiet too). No false alarm on a
+right-tracking baseline was measured; the first answer's "16 of 44 honest rows false-alarmed" were
+rows whose baselines were already broken. On the alarm scenes themselves (gate lifted) the notice
+fires on most seeds — near-vase / near-box 1 deg 2-3 of 3, far-vase / far-box 1 deg 3 of 3,
+far-box 4 deg 3 of 3, far-vase 4 deg Feature only 1 of 3 — but every alarmed pass then holds to
+the end (133 of 150 frames out of range in the near rows), which is the hold-without-release
+problem below.
+
+Why the gate still stays — two things the first answer did not have:
+
+- The held path cannot release a Hybrid HD pass. `run_with` passes `depth = None` while held
+  unless `still_background_frame_depth` (set only for Full-field HD in `pipeline_with`; the code
+  comment says it: "Hybrid HD has no depth image of its own here, so it stays held until the pass
+  ends"), and `judge` returns `Quiet` — never `Release` — without a depth image. Enabling the gate
+  as-is would hold an alarmed Hybrid HD pass until the pass ends, on exactly the mode the
+  motivating recordings use.
+- The alarm's stated reason would be wrong where host stereo has depth: the moving matches that
+  alarm on Hybrid HD are rim/occlusion-edge pixels, blind at edges even when ~81 % of the frame
+  has valid depth, so "the moving surface has no depth in the scan's range" is factually incorrect
+  on those rows and the user-facing sentence would mislead.
+
+Direction for a sound Hybrid HD rule (open-issues 4.29): give the held path the host-stereo depth
+image (computed in the frame pool) so a release can be judged, and make the blind test
+neighbourhood-aware — a match counts as blind only when no in-range depth exists within R px of
+it — so edge pixels do not stand for "the part has no depth".
+
+**2. "Release restart leaves stale out-of-range RGB keyframes on the resumed model" (medium) — fixed, with tests.**
+
+When the hold released with nothing kept, the tracker's world frame restarted at `identity` on the
+in-range part, but the colour recorder and the pass's `rgb_keyframes` were not reset: the stale
+`RgbKeyframe` #0 (taken while the part stood out of range) stayed at pose `identity`, made
+`KeyframeSelector::offer` (min rotation 5 deg) skip the first 3-8 in-range colour frames after the
+release, and was projected onto the finished in-range model on Stop (the reviewer reproduced this
+in 6 of 6 release-recovery probes). Fixed: the pipeline resets the `ColorRecorder` (`Default`,
+matching its init) and `exported_rgb_keyframes = 0`, and sets `still_background_rgb_voided`; the
+new drain `take_still_background_rgb_voided()` reaches the worker (clears `carried_rgb_keyframes`,
+carries `rgb_keyframes_voided` in `ScanUpdate`, including the channel-full re-carry arm), the app
+clears `pass.rgb_keyframes` before pushing the update's new ones, and the replay clears `pictures`
+at both drain sites. Tests: `the_release_voids_colour_keyframes_taken_in_the_ended_world_frame`
+(pipeline; near-box noticed at 13, far-box at 20, both voided at 51 with one stale keyframe
+drained before the void and the first new keyframe one frame after) — mutation-proven (recorder
+reset removed: fails "stale ones remain"); `the_still_background_release_clears_the_passs_colour_keyframes_before_the_new_ones`
+(app).
+
+**3. "False alarm on a still turntable with something moving steadily behind it; the turntable volume is never consulted" (medium) — the proposed fix measured unsafe, not implemented.**
+
+A region probe (90-frame passes, printing alarm/region per frame): the far-box alarm stretch has
+NO turntable region (`a` = alarm, no region, throughout) — a volume test could not suppress those
+alarms anyway; the near-vase alarm stretch HAS a region (`A` = alarm + region; the region was
+built around the wrong scene in frames 1-9) — a volume test would suppress these true alarms; an
+honest in-range pass has a region throughout. "Is the moving group inside the part's volume?"
+separates nothing here: the region follows the wrong scene exactly when the notice is right. The
+pinned unit test (`a_scrolling_blind_group_alarms_whether_it_is_the_part_or_what_is_behind_it`)
+and the documented limit stay; the probe line is the evidence.
+
+**4. "Fast turn after a still start still missed on far-vase (and near-vase seed 1)" (low) — attempted fix refuted by measurement and reverted; the limit stays with new evidence.**
+
+Hypothesis tested: the missed runs' suspicious match subset changes between intervals (a turning
+part decorrelates), so a descriptor-stability gate inside `is_walker` (>= 50 % of later intervals'
+matches chain by descriptor, hamming <= 64, to an earlier interval's) would refuse the walker
+excuse there. Measured with a temporary `SCANCRAFT_SB_DEBUG` print (both reverted): the missed
+far-vase seeds chain 22/25 and 31/34 descriptors (`stable=true`) — the smooth vase is rotationally
+symmetric, its descriptors keep matching through the turn — and the gate changed nothing
+(far-vase still-then-4 deg s2/s3: noticed None, 104/99 wrong, identical to before). Two more
+causes showed in the same probe: near-vase still-then-4 deg seed 1 (Color and Feature) never
+reaches `is_walker` at all (no print — the alarm condition fails earlier: neutral, honest or not
+suspicious), and far-vase s2/s3 stop reaching the walker check after 4 intervals (the run resets
+on flow reversal). The finding bundles at least two different miss causes; no single heuristic
+tweak fixes both. Reverted; the limit stays documented with these numbers; next diagnostic step:
+instrument the run resets and the pre-walker exits on the missed seeds.
+
+**5. "honest_scenes_stay_quiet still lacks working baselines for Feature, turn-4 and clutter" (low) — the test now classifies every baseline honestly.**
+
+`honest_scenes_stay_quiet` now classifies each notice-off baseline (clean: median error <=
+max(step, 0.5) deg; lagging: <= 1 + step; broken: else) and asserts zero alarms AND identical
+off/on counts on every row, plus at least 4 clean rows; the gated-off Hybrid HD row only pins
+identical counts and no longer counts toward the classes. Measured: 24 Full-field HD rows —
+**6 clean** (median 0.16-1.00 deg: still-start s2 0.16, stopgo s2 0.27, uneven s2 0.51, turn-1 s2
+0.75, table-markers s2 0.75, sway s1 1.00), **1 lagging** (plain s2 1.05), **17 broken** — zero
+alarms and zero changed rows on all 25 rows. Box parts were measured as a way to more clean rows
+and do not help (turn-1/turn-4 box rows 40-59 of 60 wrong on both light sources and tracking
+modes) — the simulator tracker's fragility on constant-turn scenes is pre-existing (notice off)
+and not the notice's to fix. The fast-turn test's near-scene bound is now per-case — noticed, or
+zero wrong frames, or the one pinned near-vase seed-1 miss (14 wrong frames, Color and Feature,
+the finding-4 limit) — instead of `wrong <= 20`; it passes.
+
+Also from the review's nits: open-issues 4.29 quoted the pre-fix numbers (419 -> 57,
+0.25-0.45/0.98 ms/f) — now 419 -> 73 and 0.27/0.89 ms/f as in this report; section 1 now says
+which scenes and speeds the printed reduced matrix covers (near-vase and far-box at 1 and 4 deg;
+the full matrix over all four scenes at 0.5/1/4 deg and 5 seeds is the ignored `the_case_today`).
+
+The review's two uncounted notes stay open, named here so they are not lost: on the alarm frame a
+stored keyframe id is cleared from `status.keyframe` after the ids are collected (counted in the
+toast, absent from live `pass.keyframes` until Stop syncs the list), and Track Again's `card_for`
+reads `record.captures` for `still_background`, not `pass.meta.tracked_again`, so a second Track
+Again on a replaced pre-notice pass would still say "frames you discarded".
+
+### Verification (second review)
+
+- Targeted runs on the final tree: the still_background integration file 7 passed / 0 failed (exit
+  0); `the_notice_catches_a_fast_turn_and_a_turn_after_a_still_start` with the tightened
+  near-scene bound exit 0; `honest_scenes_stay_quiet --ignored` exit 0 (25 rows, zero alarms, zero
+  changed, baselines clean 6 / lagging 1 / broken 17); the app test
+  `the_still_background_release_clears_the_passs_colour_keyframes_before_the_new_ones` passed.
+- `cargo test --release -j4 --no-fail-fast -p scancraft-pipeline -p scancraft-slam -- --skip discovery`: exit 0 — 23 suites ok, 531 passed / 0 failed, including the still_background integration file on the final binary (7 passed / 0 failed) and the detector's unit tests.
+- Full app suite `cargo test --release -j4 --no-fail-fast -p scancraft -- --skip discovery`: exit 0 — main binary 1316 passed, 0 failed, 42 ignored (includes `the_still_background_release_clears_the_passs_colour_keyframes_before_the_new_ones`).
+- `cargo check --target x86_64-pc-windows-gnu -p scancraft --tests`: exit 0.
+- Mutation proof (finding 2): with the recorder reset removed,
+  `the_release_voids_colour_keyframes_taken_in_the_ended_world_frame` fails ("stale ones
+  remain"); restored, it passes.
+- Probes (scratch, removed before the commit; code preserved outside the repo): the gate-lifted
+  Hybrid honest/alarm matrices, the region probe, and the walker statistics with a temporary debug
+  print (reverted together with the refuted stability gate).

@@ -2101,13 +2101,21 @@ steadily, have no depth in the scan's range, and the scanner's pose does not exp
 with measured in-range depth). The frames end as lost, nothing more is fused, the keyframes fused since the last honest
 interval are discarded (restorable in the Browser), and the user gets one plain sentence with the measured distance when
 known. It runs on turntable Color/Feature **Full-field HD** passes only and is recorded per session in the capture settings,
-so older passes replay as they were made. Simulator: far-box tracked-wrong 419 -> 57 and near-vase 152 -> 22 over 3 seeds;
-25 honest rows and all 39 tracking-benchmark cases identical with the notice off and on; 0.25-0.45 ms/frame honest,
-0.98 ms/frame worst case.
+so older passes replay as they were made. Simulator: far-box tracked-wrong 419 -> 73 and near-vase 152 -> 22 over 3 seeds;
+25 honest rows and all 39 tracking-benchmark cases identical with the notice off and on; 0.27 ms/frame honest,
+0.89 ms/frame worst case.
 
-Open limits: Hybrid HD is not covered (its host stereo works inside the same window, so an out-of-range part and a
-textureless part inside it leave identical signatures — measured; any rule that alarms on the first false-alarms on the
-second); one near-vase Color seed of 3 is not noticed (the tracker loses before the evidence accumulates); the notice judges
+Open limits: Hybrid HD is not covered. The five recordings of 2026-12-15 that opened this item were Hybrid HD
+(HANDOFF, "Moving scanner"), and its host stereo does see a plain part inside the window (~81 % of the frame's depth
+pixels valid, measured with the gate lifted in a scratch copy) — the earlier "identical signatures" defence was wrong
+and is corrected in the report. With the gate lifted the notice alarmed only on honest Hybrid rows whose notice-off
+baseline was already broken (median pose error 10-120 deg) and stayed quiet on every right-tracking row, but two
+things still block enabling: the held path passes no depth image for Hybrid HD (`still_background_frame_depth` is
+Full-field HD only), so `judge` can never return Release and an alarmed Hybrid pass would hold until the pass ends;
+and the alarming matches are rim/occlusion-edge pixels, so the stated reason "the moving surface has no depth in
+range" would be wrong where host stereo has depth. Direction: give the held path the host-stereo depth image and make
+the blind test neighbourhood-aware (a match is blind only when no in-range depth lies within R px of it). Also open:
+one near-vase Color seed of 3 is not noticed (the tracker loses before the evidence accumulates); the notice judges
 only while the pass claims to track; no live scanner check yet.
 
 Review 2026-12-30, fixes on the same branch (report "After the review"): the release after a too-near alarm now restarts
@@ -2123,3 +2131,16 @@ still, correctly tracked part raises the same signature as the part itself out o
 the two; a fix needs the turntable region, is the moving group inside the part's volume) — pinned by a unit test as a
 documented limit; the tracking benchmark off against on was run on this branch after the fixes (full set, seed 1, 39
 cases): all 39 exactly the same quality numbers, no limit crossed.
+
+Second review 2026-12-30 (report "Second review"): the release that restarts the world frame now also voids the colour
+keyframes taken in the ended frame — the pipeline resets the recorder, the worker and app clear the pass's copies, the
+replay clears its pictures (pipeline and app tests, mutation-proven); before, a stale keyframe at the old pose skipped
+the first in-range colour frames and was projected onto the new model on Stop. The turntable-volume fix proposed for
+the scrolling-background false alarm was measured unsafe (no region on the far-box alarms; a region built around the
+wrong scene on the near-vase alarms) and not implemented — the limit stays pinned by its unit test. A
+descriptor-stability gate tried for the far-vase still-then-4-deg miss was refuted (the symmetric vase chains 22/25
+and 31/34 descriptors; near-vase seed 1 never reaches the walker test at all) and reverted — that miss stays open with
+the measurements in the report. `honest_scenes_stay_quiet` now classifies every baseline (6 clean / 1 lagging / 17
+broken of 24 Full-field HD rows, zero alarms, zero changed) and the gated-off Hybrid row no longer counts as evidence;
+the fast-turn test's near-scene bound is per-case (noticed, or zero wrong frames, or the one pinned near-vase seed-1
+miss at 14 wrong).
