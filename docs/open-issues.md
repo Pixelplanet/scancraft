@@ -2115,7 +2115,7 @@ the turntable switch set to different frames:
   Tried on real recordings (sections 6 and 7 there): from 240 degrees of tracked turn on most of the surroundings go and nothing of the part. Open: a live
   scan with it; perhaps the same rule inside a found region.
 
-### 4.29 Turntable + Color/Feature: with the object outside the depth range the pass follows the still background (2026-12-29) — fixed for Full-field HD, Hybrid HD open
+### 4.29 Turntable + Color/Feature: with the object outside the depth range the pass follows the still background (2026-12-29) — fixed for Full-field HD; Hybrid HD built 2026-12-31 on the simulator, real scans to be checked
 
 Seen in the five recordings of 2026-12-15 (range 250-500 mm, box nearer than that): the pass says "tracking" and the poses
 stand still while the colour pictures turn. Numbers in `docs/reports/2026-12-28-turntable-firm.md`, last section. The range is
@@ -2129,7 +2129,11 @@ The turntable's axis stood 248 mm from the scanner, so the part (radius 86 mm) c
 2,647 frames were lost. The same part with the axis at 318 mm (2026-12-20, cup 49 % of the points) lost none of 1,675. With everything
 beyond 315 mm cut off in a replay (cup and cube gone) the first 30 s keep 44 of 583 frames, so a crop of the background does not save a
 part that stands too near. Open: (1) say it while scanning: once the axis is known, axis distance minus part radius against the near limit ("Move the scanner
-about 7 cm back"); today only frames that are mostly too near are held (184 here). (2) the still-background notice leaves Hybrid HD out.
+about 7 cm back"); today only frames that are mostly too near are held (184 here). (2) **Built 2026-12-31, simulator only**
+(`agent/l-20261230-203655-22b961fcb305`, `docs/reports/2026-12-31-background-notice-hybrid.md`): the still-background notice covers Hybrid HD
+with Color, and with Feature when colour is recorded. It speaks when the print turns and the poses do not follow it, or when the
+pictures move where nothing is measured and the poses stand still; the wrong frames go out with their pictures, and nothing is fused until
+the poses are proven again. To do: replay this scan, the next one and the ten good ones with it (Track Again).
 
 **Third real case (same day, scanner moved back: axis at 322 mm, tilt 20 degrees, cup taken away).** Only a cube of about 4 cm was left
 standing beside the turntable, at 375-400 mm: 18 % of the points. It was enough: 556 of 2,528 frames tracked, the angle ran at 1.9 instead
@@ -2154,7 +2158,8 @@ so older passes replay as they were made. Simulator: far-box tracked-wrong 419 -
 25 honest rows and all 39 tracking-benchmark cases identical with the notice off and on; 0.27 ms/frame honest,
 0.89 ms/frame worst case.
 
-Open limits: Hybrid HD is not covered. The five recordings of 2026-12-15 that opened this item were Hybrid HD
+Open limits (as of 2026-12-30; Hybrid HD is covered since 2026-12-31, see point 2 above — it is never held, so it needs no depth image
+there, and a match beside measured surface no longer counts as blind): Hybrid HD is not covered. The five recordings of 2026-12-15 that opened this item were Hybrid HD
 (HANDOFF, "Moving scanner"), and its host stereo does see a plain part inside the window (~81 % of the frame's depth
 pixels valid, measured with the gate lifted in a scratch copy) — the earlier "identical signatures" defence was wrong
 and is corrected in the report. With the gate lifted the notice alarmed only on honest Hybrid rows whose notice-off

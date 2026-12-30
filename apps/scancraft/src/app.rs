@@ -23581,6 +23581,18 @@ pub(crate) mod tests {
         assert!(notice.contains("does not turn with the part"), "{notice}");
     }
 
+    /// Nothing of a pass that starts over stays in the view either; the points of the new start do.
+    #[test]
+    fn a_pass_that_starts_over_shows_nothing_of_what_it_dropped() {
+        let mut app = app();
+        let tx = start_view_capture(&mut app, 1);
+        feed(&mut app, &tx, cube_points(1000, Vec3::ZERO, 40.0));
+        assert_eq!(app.passes.iter().find(|p| p.id == 1).unwrap().layer.len(), 1000);
+        tx.try_send(ScanUpdate { rgb_keyframes_voided: true, ..scan_update(cube_points(300, Vec3::ZERO, 40.0)) }).unwrap();
+        app.poll_updates(&egui::Context::default());
+        assert_eq!(app.passes.iter().find(|p| p.id == 1).unwrap().layer.len(), 300);
+    }
+
     #[test]
     fn the_still_background_release_clears_the_passs_colour_keyframes_before_the_new_ones() {
         let mut app = app();

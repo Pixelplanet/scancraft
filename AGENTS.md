@@ -1865,3 +1865,11 @@ driver 71 + revopoint 213, app 1013 passed, Windows cross-check exit 0. No Windo
   0. Open: Hybrid HD enablement (needs the held path to get the host-stereo depth image + a neighbourhood-aware blind
   test), the far-vase still-then-4-deg and near-vase seed-1 misses (two distinct causes), the scrolling-background
   alarm, no live scanner check.
+- 2026-12-31 (agent pool, branch `agent/l-20261230-203655-22b961fcb305`, simulator only) — **The still-background notice covers Hybrid HD**
+  with Color, and with Feature when colour is recorded (`docs/reports/2026-12-31-background-notice-hybrid.md`, open-issues 4.29). Merges
+  `agent/j-20261229-223954-8b0f`. Two proofs: the print on the part turns about one axis and the poses stay behind
+  (`crates/scancraft-pipeline/src/picture_turn.rs`), or the pictures move where nothing is measured while the poses stand still. The frames since
+  the last proof go out with their pictures (restorable); nothing is fused until the poses are proven again; a pass with nothing left starts over
+  on trial by itself (`Follows` in the pipeline). Learned: Hybrid HD must not be *held* like Full-field HD — with faint print a hold never
+  releases, a trial does; any large disagreement during a trial has to drop it, not only poses that lag. Sessions record the notice,
+  older ones replay without it. Open: the two bad controller scans and the ten good ones have to be replayed with it.

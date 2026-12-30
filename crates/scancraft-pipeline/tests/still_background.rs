@@ -877,6 +877,36 @@ fn honest_scenes_stay_quiet() {
     assert_eq!(failures, 0, "{failures} honest passes alarmed or changed");
 }
 
+/// The same scenes in Hybrid HD (pose by pose, on fewer scenes: `still_hybrid.rs`). A pass that goes right
+/// without the notice is not told anything and does not change; where the simulator's pass goes wrong by
+/// itself the notice may speak.
+#[test]
+#[ignore]
+fn honest_hybrid_scenes_stay_quiet() {
+    let (mut right, mut told_right, mut wrong, mut told_wrong) = (0, 0, 0, 0);
+    for (name, m) in honest_cases() {
+        let step_deg = m.turntable_step_rad.to_degrees();
+        let rendered = render_cfg(&config(LightSource::HybridHd, TrackingMode::Color), &m);
+        for tracking in [TrackingMode::Color, TrackingMode::Feature] {
+            let cfg = config(LightSource::HybridHd, tracking);
+            for seed in [1u64, 2] {
+                let off = run_pass_cfg_drops(&cfg, &rendered, seed, false, false);
+                let on = run_pass_cfg_drops(&cfg, &rendered, seed, true, false);
+                let counts = |p: &Pass| (p.tracked, p.wrong, p.lost, p.idle, p.skipped, p.median_err_deg.to_bits());
+                let good = off.tracked > 0 && off.median_err_deg <= 1.0 + step_deg;
+                let told = on.noticed.is_some() || counts(&on) != counts(&off);
+                eprintln!("{name:14} {tracking:?} s{seed}: off {:3}/{:3}/{:3} med {:6.2}  on {:3}/{:3}/{:3}  noticed {:?} {}", off.tracked, off.wrong, off.lost, off.median_err_deg, on.tracked, on.wrong, on.lost, on.noticed, if good { "(right)" } else { "(wrong by itself)" });
+                let (all, spoke) = if good { (&mut right, &mut told_right) } else { (&mut wrong, &mut told_wrong) };
+                *all += 1;
+                *spoke += told as usize;
+            }
+        }
+    }
+    eprintln!("right {right}, told {told_right}; wrong by itself {wrong}, told {told_wrong}");
+    assert!(right >= 8, "only {right} passes go right without the notice");
+    assert_eq!(told_right, 0, "{told_right} good passes alarmed or changed");
+}
+
 /// The notice's cost per frame, serially (no rayon, best of 3):
 /// - the detector's own entry point on an honest scene with the true poses (the common case) and
 ///   on the alarm scene with a pose that stands still, as the pipeline's does (the busiest case:
