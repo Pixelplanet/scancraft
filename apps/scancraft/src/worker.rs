@@ -235,7 +235,8 @@ const PAUSE_LOOK: std::time::Duration = std::time::Duration::from_millis(250);
 /// shape path ending once colour has led the pass, and two agreeing pictures bringing the joint fit back
 /// where no motion is known (`docs/reports/2026-12-28-turntable-firm.md`, "After the review of the
 /// switch").
-/// New Color turntable passes apply it through `ColourGeometryOptions::for_capture_version` and
+/// New Color turntable passes, and since 2026-12-30 Feature ones with lit pictures
+/// (`scancraft_pipeline::feature_with_pictures`), apply it through `ColourGeometryOptions::for_capture_version` and
 /// record it in `capture.json` (`colour_geometry_version`); a replay maps the recorded version
 /// back, so passes recorded before this field existed replay bit-identically. Every other pass
 /// records nothing. 3 since 2026-12-28 by the owner's decision, for the next test build: checked on
@@ -715,7 +716,7 @@ pub async fn scan_worker_in(
         markers.seed.as_ref().map(|m| m.markers.iter().map(|mm| [mm.position[0], mm.position[1], mm.position[2], mm.diameter_mm]).collect()).unwrap_or_default();
     // The colour-geometry rules this pass runs with: the version it records (the per-pass override
     // or the constant new passes use), mapped back to options (0 = off, so today's behaviour is
-    // unchanged). Inert for every pass that is not a plain Color turntable pass
+    // unchanged). Inert for every pass that `is_colour_geometry_pass` does not name
     // (`colour_geometry_for` gates it).
     let colour_geometry_version = config.colour_geometry_version.unwrap_or(COLOUR_GEOMETRY_VERSION_FOR_NEW_PASSES);
     let colour_geometry = match scancraft_pipeline::ColourGeometryOptions::for_capture_version(colour_geometry_version) {

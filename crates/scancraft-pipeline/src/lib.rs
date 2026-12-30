@@ -487,6 +487,9 @@ pub trait PoseEstimator: Send {
     }
     fn set_locating_for_colour(&mut self, _locating: bool) {}
     fn shape_only(&self) -> bool { false }
+    /// Whether a frame placed by shape alone is one of a pass that finds its place by shape too
+    /// (Feature), with all the checks of that search. A Color pass looks for its place its own way.
+    fn locates_by_shape(&self) -> bool { false }
 
     /// Whether two agreeing pictures may bring the joint fit back
     /// ([`Tracker::set_joint_return`]).
@@ -1447,7 +1450,7 @@ impl PassPipeline {
         tracker.set_external_tracking(pose_led || (self.pose.is_some() && !colour_pose));
         tracker.set_object_only(object.is_some());
         tracker.set_known_print(self.pose.as_ref().and_then(|p| p.known_print()));
-        let shape_only = colour_pose && !tracker.is_locating() && self.pose.as_ref().is_some_and(|p| p.shape_only());
+        let shape_only = colour_pose && self.pose.as_ref().is_some_and(|p| p.shape_only() && (!tracker.is_locating() || p.locates_by_shape()));
         tracker.set_frame_context(frame.frame_index, frame.timestamp_ms, colour_pose && !shape_only);
         let was_locating = tracker.is_locating();
         // Stage S3/S4: arm the joint colour+geometry fit for this frame. The scoping mirrors the
@@ -2011,11 +2014,18 @@ impl ColourGeometryOptions {
     }
 }
 
-/// The colour-geometry options that act on a pipeline for `config`: plain Color tracking only,
-/// on a turntable mode for scope Turntable, on any mode for scope All. Every other tracking mode
-/// (Feature, Marker, Global Marker, the laser dots) never sees them.
+/// The colour-geometry options that act on a pipeline for `config`: plain Color tracking on a
+/// turntable mode for scope Turntable, on any mode for scope All, and Feature tracking whose
+/// pictures are lit ([`feature_with_pictures`]). Every other pass (Feature without them, Marker,
+/// Global Marker, the laser dots) never sees them.
 fn colour_geometry_for(config: &ScanConfig, options: &PipelineOptions) -> ColourGeometryOptions {
     let cg = options.colour_geometry;
+    if feature_with_pictures(config) {
+        // Only the joint fit that follows the shape where there is no print. Once colour has led the
+        // pass, a part whose shape cannot hold its turn is dropped without print, as in Color: the shape
+        // would slide unnoticed there.
+        return if cg.joint && cg.shape_fallback { cg } else { ColourGeometryOptions::off() };
+    }
     if cg.scope == ColourGeometryScope::Off || config.tracking != TrackingMode::Color {
         return ColourGeometryOptions::off();
     }
@@ -2025,11 +2035,21 @@ fn colour_geometry_for(config: &ScanConfig, options: &PipelineOptions) -> Colour
     cg
 }
 
-/// Whether a pass with `config` is a plain Color turntable pass: the passes the colour-geometry
-/// capture versions apply to (version 1 is scope Turntable) and the ones a capture record names
-/// with `colour_geometry_version`. Every other pass records nothing.
+/// Whether a pass with `config` is one the colour-geometry capture versions apply to (version 1 is
+/// scope Turntable) and a capture record names with `colour_geometry_version`: a plain Color
+/// turntable pass or a Feature one with lit pictures. Every other pass records nothing.
 pub fn is_colour_geometry_pass(config: &ScanConfig) -> bool {
-    config.tracking == TrackingMode::Color && config.turntable_mode.is_turntable()
+    (config.tracking == TrackingMode::Color && config.turntable_mode.is_turntable()) || feature_with_pictures(config)
+}
+
+/// Whether a Feature pass with `config` also reads the turn from its pictures (since 2026-12-30):
+/// on a turntable, with Hybrid HD and Record colour, where the white lamp lights the pictures as in
+/// a Color pass. The shape alone can slide unnoticed on a side that gives little depth
+/// (`docs/open-issues.md` 4.29). Handheld the joint fit loses more frames than the shape, and
+/// Full-field HD's pictures are unlit, so both stay with the shape. Without Record colour a
+/// Feature pass is the shape alone everywhere.
+pub fn feature_with_pictures(config: &ScanConfig) -> bool {
+    config.tracking == TrackingMode::Feature && config.light == LightSource::HybridHd && config.color_texture && config.turntable_mode.is_turntable()
 }
 
 /// The step of the Global Marker workflow a pass with Global Marker tracking runs
@@ -2075,6 +2095,35 @@ pub fn can_follow_object(config: &ScanConfig) -> bool {
 /// The pipeline for a scan configuration, or why there is none yet.
 pub fn pipeline_for(config: &ScanConfig, min_mm: f32, max_mm: f32) -> Result<PassPipeline, String> {
     pipeline_with(config, min_mm, max_mm, &PipelineOptions::default())
+}
+
+/// The pose estimator of a plain Color pass, and of a Feature pass with lit pictures.
+fn colour_estimator(cg: ColourGeometryOptions, config: &ScanConfig, options: &PipelineOptions, min_mm: f32, max_mm: f32) -> color::ColorPoseEstimator {
+    // The colour-geometry stages act here only (the Cross Lines + Color dots above always
+    // build their inner estimator with the legacy config). The switches map independently
+    // through the config's own apply_* methods; both on is
+    // `ColorTrackerConfig::colour_geometry()`.
+    let mut tracker_config = scancraft_color::ColorTrackerConfig::default();
+    if cg.anchor_at_proposal {
+        tracker_config.apply_anchor();
+    }
+    if cg.edge_reject {
+        tracker_config.apply_edge();
+    }
+    if cg.joint {
+        tracker_config.apply_joint();
+        // Handheld the rule was never shown to help, and its first version went on at a wrong
+        // pose where the plain fit loses the pass (report section 8).
+        tracker_config.landmark_depths = !cg.given_depths && config.turntable_mode.is_turntable();
+    }
+    let mut estimator = color::ColorPoseEstimator::with_config(min_mm, max_mm, tracker_config);
+    estimator.set_joint_export(cg.joint, cg.scope == ColourGeometryScope::All);
+    estimator.shape_fallback = cg.joint && cg.shape_fallback;
+    estimator.shape_until_led = cg.shape_until_led;
+    estimator.feature_pass = config.tracking == TrackingMode::Feature;
+    estimator.return_confirm = cg.return_confirm;
+    estimator.colour_ahead = options.colour_ahead;
+    estimator
 }
 
 fn laser_depth(pattern: scancraft_laser::Pattern, choice: &LaserPlanesChoice, options: &PipelineOptions) -> scancraft_laser::LaserLineDepth {
@@ -2179,6 +2228,8 @@ pub fn pipeline_with(config: &ScanConfig, min_mm: f32, max_mm: f32, options: &Pi
             let dots = if options.wide_dots { dots.starting_again() } else { dots };
             Some(Box::new(if options.dot_place && dot_place_default(config) { dots.placing_on_pictures(lo, hi) } else { dots }))
         }
+        // With lit pictures on a turntable: the joint fit of a Color pass (`feature_with_pictures`).
+        TrackingMode::Feature if cg.joint => Some(Box::new(colour_estimator(cg, config, options, min_mm, max_mm))),
         TrackingMode::Feature => None,
         // Marker tracking; Global Marker runs the step `options.global_markers` names.
         TrackingMode::Marker => Some(Box::new(turntable_split(seeded(scancraft_markers::MarkerTracker::new(marker_config(config.light, config.object, marker_line_pieces_effective(config, options.marker_line_pieces))), &options.marker_seed), config))),
@@ -2197,32 +2248,7 @@ pub fn pipeline_with(config: &ScanConfig, min_mm: f32, max_mm: f32, options: &Pi
             },
             config,
         ))),
-        TrackingMode::Color => {
-            // The colour-geometry stages act here only (the Cross Lines + Color dots above always
-            // build their inner estimator with the legacy config). The switches map independently
-            // through the config's own apply_* methods; both on is
-            // `ColorTrackerConfig::colour_geometry()`.
-            let mut tracker_config = scancraft_color::ColorTrackerConfig::default();
-            if cg.anchor_at_proposal {
-                tracker_config.apply_anchor();
-            }
-            if cg.edge_reject {
-                tracker_config.apply_edge();
-            }
-            if cg.joint {
-                tracker_config.apply_joint();
-                // Handheld the rule was never shown to help, and its first version went on at a wrong
-                // pose where the plain fit loses the pass (report section 8).
-                tracker_config.landmark_depths = !cg.given_depths && config.turntable_mode.is_turntable();
-            }
-            let mut estimator = color::ColorPoseEstimator::with_config(min_mm, max_mm, tracker_config);
-            estimator.set_joint_export(cg.joint, cg.scope == ColourGeometryScope::All);
-            estimator.shape_fallback = cg.joint && cg.shape_fallback;
-            estimator.shape_until_led = cg.shape_until_led;
-            estimator.return_confirm = cg.return_confirm;
-            estimator.colour_ahead = options.colour_ahead;
-            Some(Box::new(estimator))
-        }
+        TrackingMode::Color => Some(Box::new(colour_estimator(cg, config, options, min_mm, max_mm))),
     };
     // Color tracking implies colour recording (docs/architecture/scan-sessions.md section 4).
     let color = (config.color_texture || config.tracking == TrackingMode::Color).then(scancraft_color::ColorRecorder::default);
@@ -2392,7 +2418,22 @@ mod tests {
             ..ScanConfig::default()
         };
         assert!(is_colour_geometry_pass(&color_tt));
-        assert!(!is_colour_geometry_pass(&ScanConfig { tracking: TrackingMode::Feature, ..color_tt }), "a Feature pass records nothing new");
+        let feature = ScanConfig { tracking: TrackingMode::Feature, light: LightSource::HybridHd, color_texture: true, ..color_tt.clone() };
+        assert!(is_colour_geometry_pass(&feature), "Feature with the lamp on reads the turn from its pictures too");
+        for (other, why) in [
+            (ScanConfig { color_texture: false, ..feature.clone() }, "without Record colour a Feature pass is the shape alone"),
+            (ScanConfig { light: LightSource::FullFieldHd, ..feature.clone() }, "Full-field HD's pictures are unlit"),
+            (ScanConfig { turntable_mode: TurntableMode::HandheldFreeform, ..feature.clone() }, "handheld the shape loses fewer frames"),
+        ] {
+            assert!(!is_colour_geometry_pass(&other), "{why}");
+        }
+        // A pass recorded without a version (every Feature pass before 2026-12-30) has no picture
+        // source at all, so it replays as it ran.
+        let source = |colour_geometry| {
+            super::pipeline_with(&feature, 200.0, 600.0, &super::PipelineOptions { colour_geometry, ..Default::default() }).unwrap().pose.is_some()
+        };
+        assert!(!source(ColourGeometryOptions::off()) && !source(ColourGeometryOptions::for_capture_version(2).unwrap()));
+        assert!(source(ColourGeometryOptions::for_capture_version(4).unwrap()));
         assert!(!is_colour_geometry_pass(&ScanConfig { tracking: TrackingMode::Marker, ..color_tt }));
         assert!(!is_colour_geometry_pass(&ScanConfig { turntable_mode: TurntableMode::HandheldFreeform, ..color_tt }), "handheld Color is not a turntable pass");
     }

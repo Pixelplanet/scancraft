@@ -304,6 +304,9 @@ pub struct Options {
     /// Track only this object, found by the AI in every picture: for one that was turned by hand in
     /// front of the scanner. `None`: whatever is in view.
     pub object: Option<ObjectPick>,
+    /// Feature on a pass whose lit pictures would help to follow the turntable
+    /// ([`scancraft_pipeline::feature_with_pictures`]): follow the shape alone.
+    pub shape_alone: bool,
 }
 
 impl Options {
@@ -314,7 +317,14 @@ impl Options {
             window_moved: (false, false),
             accuracy: config.accuracy,
             object: None,
+            shape_alone: false,
         }
+    }
+
+    /// The tracking as the pass's record names it.
+    pub fn tracking_label(&self) -> String {
+        let label = self.tracking.label();
+        if self.shape_alone && self.tracking == TrackingMode::Feature { format!("{label} (shape alone)") } else { label.into() }
     }
 
     /// The pass's scan settings with these options.
@@ -1033,9 +1043,12 @@ pub fn run(input: RunInput, progress: &Progress) -> Result<TrackResult, String> 
         o.wide_dots = scancraft_pipeline::wide_dots_default(&options.config(&meta.scan_config));
         o.dot_place = scancraft_pipeline::dot_place_default(&options.config(&meta.scan_config));
     };
-    let colour_geometry = scancraft_pipeline::ColourGeometryOptions::for_capture_version(
-        crate::worker::COLOUR_GEOMETRY_VERSION_FOR_NEW_PASSES,
-    )?;
+    let shape_alone = options.shape_alone && options.tracking == TrackingMode::Feature;
+    let colour_geometry = scancraft_pipeline::ColourGeometryOptions::for_capture_version(if shape_alone {
+        0
+    } else {
+        crate::worker::COLOUR_GEOMETRY_VERSION_FOR_NEW_PASSES
+    })?;
     let frame = |f: ReplayFrame| {
         if progress.cancelled() {
             return FrameAction::Stop;

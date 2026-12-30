@@ -872,7 +872,23 @@ fn track_again_link_case_continued_pass() {
 /// record names: of a pass recorded without the joint fit, its second run judges the frames by it.
 #[test]
 fn track_again_applies_the_colour_rules_of_a_new_pass() {
-    let dir = temp_dir("again-colour-rules");
+    let color = ScanConfig { turntable_mode: TurntableMode::TurntableContinuous, tracking: TrackingMode::Color, ..ScanConfig::default() };
+    check_colour_rules("again-colour-rules", color);
+}
+
+/// The same for a Feature pass with lit pictures, whose card also offers the shape alone.
+#[test]
+fn track_again_reads_the_turn_of_a_feature_pass_from_its_pictures_unless_told_not_to() {
+    check_colour_rules("again-feature-pictures", ScanConfig {
+        turntable_mode: TurntableMode::TurntableContinuous,
+        light: LightSource::HybridHd,
+        color_texture: true,
+        ..plain(TrackingMode::Feature, TurntableMode::TurntableContinuous)
+    });
+}
+
+fn check_colour_rules(name: &str, config: ScanConfig) {
+    let dir = temp_dir(name);
     let mut app = app();
     app.prefs.work_root = Some(dir.join("work"));
     app.record_simulator = true;
@@ -883,14 +899,25 @@ fn track_again_applies_the_colour_rules_of_a_new_pass() {
         .with_motion(MockMotion { period_ms: 66, smooth_textured_vase: true, ..Default::default() })
         .with_mode_support(scancraft_driver_revopoint::modes::pop4_modes());
     simulator_device(&mut app, device);
-    let config = ScanConfig { turntable_mode: TurntableMode::TurntableContinuous, tracking: TrackingMode::Color, ..ScanConfig::default() };
+    let feature = config.tracking == TrackingMode::Feature;
+    app.scan_config.light = config.light;
     let id = capture_pass(&mut app, config, 20);
     let options = as_recorded(&app, id);
     // The joint fit acts where the platter is not found.
-    let mut i = input(&app, id, options);
-    i.hide_platter = true;
-    let r = again::run(i, &Progress::default()).unwrap();
-    assert!(r.tracker.last_fit().verdict.is_some(), "the last frame was not judged by the joint fit");
+    let judged = |shape_alone| {
+        let mut i = input(&app, id, Options { shape_alone, ..options });
+        i.hide_platter = true;
+        again::run(i, &Progress::default()).unwrap().tracker.last_fit().verdict.is_some()
+    };
+    assert!(judged(false), "the last frame was not judged by the joint fit");
+    // The shape alone is a choice of Feature; Color has none.
+    assert_eq!(judged(true), !feature);
+    assert_eq!(Options { shape_alone: true, ..options }.tracking_label(), if feature { "Feature (shape alone)" } else { options.tracking.label() });
+    app.open_track_again(id);
+    let card = app.track_again.as_mut().expect("the card");
+    // The Color pass is one of Full-field HD, whose pictures are unlit: as Feature it is the shape alone.
+    assert_eq!(card.pictures_help, feature);
+    assert_eq!((card.set_option("pictures", "off"), card.options.shape_alone), (feature, feature));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -2599,6 +2626,7 @@ fn track_again_changes_nothing_until_decided_and_replace_can_be_undone_saved_and
         window_moved: (false, false),
         accuracy: scancraft_driver::AccuracyPreset::FastPreview,
         object: None,
+        shape_alone: false,
     };
     app.run_track_again();
     wait_for_jobs(&mut app, JOB);

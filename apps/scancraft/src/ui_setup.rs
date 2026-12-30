@@ -958,6 +958,9 @@ fn more_settings_drawer(app: &mut ScanCraftApp, ui: &mut egui::Ui, locked: bool)
                         Some(why) => {
                             ui.add(egui::Label::new(egui::RichText::new(why).size(t.font_small).color(if colour.on { t.form_dim } else { t.warning })).wrap());
                         }
+                        None if scancraft_pipeline::feature_with_pictures(&scancraft_driver::ScanConfig { color_texture: true, ..app.scan_config.clone() }) => {
+                            dim(ui, "Records the colour image for surface texture. Its pictures also help to follow the turntable.")
+                        }
                         None => dim(ui, "Records the colour image for surface texture."),
                     }
                     if let Some(note) = app.not_continuable() {

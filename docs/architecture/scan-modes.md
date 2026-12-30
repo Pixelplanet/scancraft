@@ -14,7 +14,7 @@ is in §3 "With a moving scanner" and §4a.
 | **Light source**: what lights the scene and how depth is obtained | `LightSource` | Full-field HD, VCSEL Rapid, Hybrid HD, Cross Lines, Single Line |
 | **Tracking**: how frames are aligned to each other | `TrackingMode` | Feature, Marker, Global Marker, Color |
 | **Object preset**: exposure, gain, depth window, filtering | `ObjectType` | Normal, Dark, Face, Shiny, Outdoor (per light source) |
-| **Colour**: record the RGB camera for vertex colours / texture / splats | `ScanConfig::color_texture` | on / off (always on with Color tracking) |
+| **Colour**: record the RGB camera for vertex colours / texture / splats | `ScanConfig::color_texture` | on / off (always on with Color tracking); Hybrid HD + Feature on a turntable also reads the turn from the pictures |
 
 Light source and tracking are *not* freely combinable. The device (Revo's parameter table for
 model `0E1`) defines the valid pairs, and `pop4_modes()` in
@@ -273,8 +273,12 @@ decides (Auto). Source: [turntable-markers](../reports/2026-12-12-turntable-mark
   colour and shape, 3 = 2 with pictures without usable print placed by shape alone, 4 = 3 with that ending once colour has led the pass, unless the part's shape holds its turn (a jar: dropped, a controller: goes on; once lost, only colour brings the pass back), and two
   agreeing pictures bringing the joint fit back where no motion is known; new passes and Track Again use 4: `worker::COLOUR_GEOMETRY_VERSION_FOR_NEW_PASSES`;
   the joint fit is on by the owner's decision, version 4 follows a review and was checked on the simulator and on ten recorded turntable passes, not yet on the scanner), and a replay maps the recorded version back to the same options, so old passes replay bit-identically;
-  `--replay-pass ... --colour-geometry <spec> --colour-diag <csv>` overrides both. Feature,
-  marker, laser and DotsPose (Cross Lines + Color) passes never see it. State: simulator
+  `--replay-pass ... --colour-geometry <spec> --colour-diag <csv>` overrides both. Marker, laser and
+  DotsPose (Cross Lines + Color) passes never see it. **Feature passes on a turntable with Hybrid HD and Record colour run
+  the same joint fit since 2026-12-30** (`scancraft_pipeline::feature_with_pictures`; their pictures are lit since the lamp
+  change of that day) and record the version too; handheld, in Full-field HD (unlit pictures), without Record colour, while a
+  continued pass finds its place, with Only the Object and where the platter is found, a Feature pass is the shape alone as
+  before ([feature-pictures](../reports/2026-12-30-feature-pictures.md)). State: simulator
   ([colour-geometry-s1](../reports/2026-12-21-colour-geometry-s1.md)) and, on 2026-12-22, replays
   of ten live turntable passes. Off: identical to the code before it on all ten. On: no Color pass
   loses a frame, and the median object error against the true platter angle falls or stays on all

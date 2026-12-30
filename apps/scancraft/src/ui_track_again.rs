@@ -9,6 +9,7 @@ use crate::app::{DETAILS, ScanCraftApp, TrackView};
 use crate::model::thousands;
 use crate::track_again::{Link, UNCOVERED_WARN};
 use crate::ui_panels::PROPERTIES_WIDTH;
+use scancraft_driver::TrackingMode;
 
 /// What was pressed in the card.
 enum Press {
@@ -254,6 +255,14 @@ fn options(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
         })
         .on_hover_text("This recording can only be tracked the way it was captured.");
     }
+    if card.pictures_help && card.options.tracking == TrackingMode::Feature && !card.object.on {
+        let mut on = !card.options.shape_alone;
+        ui.add_enabled_ui(!blocked, |ui| {
+            kit::checkbox(ui, "Use the colour pictures", &mut on)
+                .on_hover_text("The pictures help to follow the turntable where the shape could slide unnoticed. Off: the shape alone.");
+        });
+        card.options.shape_alone = !on;
+    }
     if let Some(why) = card.no_colour {
         kit::note(ui, why);
     }
@@ -289,6 +298,7 @@ fn options(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
         *far = far.max(*near + 10.0);
     }
     if card.options.tracking != card.recorded.tracking
+        || card.options.shape_alone != card.recorded.shape_alone
         || card.options.accuracy != card.recorded.accuracy
         || card.window != card.recorded_window
     {

@@ -2118,6 +2118,8 @@ crop is the remedy, and it has to work from the first seconds, before the poses 
 **What is left then is a silent slip:** in the 16 s in which the controller's dark back faces the scanner (3,500 points on the part, 18,000
 from the front) the angle advances at 1.0-2.6 degrees per second while every frame counts as tracking; 37 degrees are missing, and again one
 turn later. The lamp does not cost points there (one turn each: 9,700 with, 9,400 without; back 3,500 and 3,200). On 2026-12-20 the same cube
-stood on the turntable below that back and turned with it: never fewer than 8,900 points, no slip. Open: (3) a frame whose shape fit can
-slide must be dropped or corrected, not fused; a Feature pass that records colour now has the same lit pictures as a Color pass to check
-the turn with.
+stood on the turntable below that back and turned with it: never fewer than 8,900 points, no slip. (3) **Done the same day for passes that
+record colour** (`agent/feature-pictures`, `docs/reports/2026-12-30-feature-pictures.md`): a Feature pass in Hybrid HD on a turntable reads
+the turn from its lit pictures as a Color pass does. This recording, cut at 370 mm: 2,524 of 2,528 frames, no slip, and Check Pass closes
+the turn (4.3 -> 0.07 mm). Still open: without Record colour, in Full-field HD and by hand the shape alone can slide unnoticed, and with
+the cube in view (nothing cut) half of the frames are lost in both modes.

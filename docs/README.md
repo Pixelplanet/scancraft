@@ -47,6 +47,7 @@ documents disagree, the one higher in this list wins.
 | [reports/2026-12-24-wall-thickness.md](reports/2026-12-24-wall-thickness.md) | Alignment through a thin wall: the range of thicknesses the scans allow, an open one is a guess, and giving a measured thickness |
 | 2026-12-25 reports: [save-dialog](reports/2026-12-25-save-dialog.md); [align-contested](reports/2026-12-25-align-contested.md), [align-equal-evidence](reports/2026-12-25-align-equal-evidence.md), [align-doubt-views](reports/2026-12-25-align-doubt-views.md); joint review fixes [closing](reports/2026-12-25-joint-fixes-close.md), [doubts](reports/2026-12-25-joint-fixes-doubts.md) | How a project gets its name and place; which placements Align All may call Good when pairs contradict each other; closing, saving and capturing without losing data; how long a doubt of a placed pass stays shown |
 | [reports/2026-12-27-ai-object-easy.md](reports/2026-12-27-ai-object-easy.md) | AI Object made easier to reach and use on Clean and Scan: what changed for the user, what was only tested with stand-ins |
+| [reports/2026-12-30-feature-pictures.md](reports/2026-12-30-feature-pictures.md) | Feature turntable scans in Hybrid HD with Record colour read the turn from their pictures: when, what stays the shape alone, replays |
 | [reports/](reports/) | Dated task reports: what was measured, on which commit, and what stayed open. Current at their date; the status documents above are the merged summary |
 
 ## Per-mode notebooks (current at the end, history above)

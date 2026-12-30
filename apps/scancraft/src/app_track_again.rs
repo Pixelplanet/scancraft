@@ -61,6 +61,9 @@ pub struct TrackAgainCard {
     /// For each of `tracking`: why it cannot follow one object alone.
     object_blocked: Vec<Option<&'static str>>,
     pub no_colour: Option<&'static str>,
+    /// Tracked as Feature the pass would also read the turn from its pictures: the card offers the
+    /// shape alone ([`Options::shape_alone`]).
+    pub pictures_help: bool,
     pub recordings: Recordings,
     pub live: Counts,
     /// Frames the live scan received.
@@ -97,6 +100,7 @@ impl TrackAgainCard {
                 Some(&m) => self.set_tracking(m),
                 None => return false,
             },
+            ("pictures", _) if self.pictures_help => self.options.shape_alone = value == "off",
             ("detail", _) => match DETAILS
                 .iter()
                 .find(|d| same(d.label()) || same(&format!("{:?}", d)))
@@ -352,6 +356,7 @@ impl ScanCraftApp {
             tracking: vec![options.tracking],
             object_blocked: vec![None],
             no_colour: None,
+            pictures_help: false,
             recordings: Recordings::default(),
             live: Counts::default(),
             received: 0,
@@ -834,7 +839,7 @@ fn note(r: &TrackResult, kept_markers: bool) -> TrackedAgain {
             build.version,
             build.git_commit.chars().take(7).collect::<String>()
         ),
-        tracking: r.options.tracking.label().into(),
+        tracking: r.options.tracking_label(),
         detail: r.options.accuracy.label().into(),
         window: r.options.window,
         sessions: r.sessions,
@@ -924,6 +929,9 @@ fn card_for(p: &ScanPass, dir: PathBuf, ai: Arc<dyn crate::live_ai::LiveBackend>
             .or(tracking.first().copied())
             .unwrap_or(recorded.tracking);
     }
+    let placed_by_pictures = configs.iter().any(scancraft_pipeline::is_colour_geometry_pass);
+    let pictures_help = recordings.colour
+        && configs.iter().any(|c| scancraft_pipeline::feature_with_pictures(&ScanConfig { tracking: TrackingMode::Feature, ..c.clone() }));
     let window = again::recorded_window(record);
     let live = Counts::of(record, &log.rows, p.layer.len());
     let mut notes = Vec::new();
@@ -975,7 +983,11 @@ fn card_for(p: &ScanPass, dir: PathBuf, ai: Arc<dyn crate::live_ai::LiveBackend>
         ));
     }
     if !p.rgb_keyframes.is_empty() && !recordings.colour {
-        notes.push("There is no colour recording: the new result has no colour pictures.".into());
+        notes.push(if placed_by_pictures {
+            "There is no colour recording: the new result has no colour pictures and follows the turntable by the shape alone.".into()
+        } else {
+            "There is no colour recording: the new result has no colour pictures.".into()
+        });
     }
     if recordings.dropped > 0 {
         notes.push(format!(
@@ -1007,6 +1019,7 @@ fn card_for(p: &ScanPass, dir: PathBuf, ai: Arc<dyn crate::live_ai::LiveBackend>
         object_blocked: tracking.iter().map(|m| blocked(*m)).collect(),
         tracking,
         no_colour,
+        pictures_help,
         received: record.total_frames().received,
         recordings,
         live,

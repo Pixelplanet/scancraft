@@ -143,21 +143,32 @@ fn depth_from_the_pictures_matches_the_simulators_own_depth() {
 /// One turntable pass in Hybrid HD; returns (tracked, lost, skipped, measured turn, true turn
 /// from the motion, true turn accumulated from the simulator's poses, max pose error deg).
 fn turn_pass(tracking: TrackingMode, frames: u64, motion: &MockMotion) -> (usize, usize, usize, f32, f32, f32, f32) {
+    let config = hybrid(tracking, true);
+    turn_with(&config, &mut scancraft_pipeline::pipeline_for(&config, 200.0, 600.0).unwrap(), frames, motion, |_, _| {})
+}
+
+/// [`turn_pass`] with a pipeline of its own; `change` sees every picture before it is processed.
+fn turn_with(
+    config: &ScanConfig,
+    pipeline: &mut scancraft_pipeline::PassPipeline,
+    frames: u64,
+    motion: &MockMotion,
+    change: impl Fn(u64, &mut scancraft_core::SensorFrame),
+) -> (usize, usize, usize, f32, f32, f32, f32) {
     use glam::Quat;
     use scancraft_core::Transform;
     use scancraft_slam::{Tracker, TrackerConfig, TrackingState};
     fn compose(a: &Transform, b: &Transform) -> Transform {
         Transform::from_rotation_translation((a.rotation * b.rotation).normalize(), a.rotation * b.translation + a.translation)
     }
-    let config = hybrid(tracking, true);
-    let mut pipeline = scancraft_pipeline::pipeline_for(&config, 200.0, 600.0).unwrap();
     let mut tracker = Tracker::with_config(TrackerConfig { fusion_voxel_mm: 0.8, imu_to_sensor: Some(Quat::IDENTITY), ..TrackerConfig::default() });
     let (mut tracked, mut lost, mut skipped) = (0usize, 0usize, 0usize);
     let mut first: Option<(Transform, Transform)> = None;
     let mut prev: Option<(Transform, Transform)> = None;
     let (mut want_turn, mut got_turn, mut max_err) = (0.0f32, 0.0f32, 0.0f32);
     for i in 1..=frames {
-        let frame = MockDevice::scan_frame(&config, motion, i);
+        let mut frame = MockDevice::scan_frame(config, motion, i);
+        change(i, &mut frame);
         let Some(status) = pipeline.process(&frame, &mut tracker) else {
             skipped += 1;
             continue;
@@ -168,7 +179,7 @@ fn turn_pass(tracking: TrackingMode, frames: u64, motion: &MockMotion) -> (usize
             continue;
         }
         tracked += 1;
-        let truth = MockDevice::scan_truth(&config, motion, i);
+        let truth = MockDevice::scan_truth(config, motion, i);
         let (t0, p0) = *first.get_or_insert((truth, status.current_pose));
         let want = compose(&t0.inverse(), &truth);
         let got = compose(&p0.inverse(), &status.current_pose);
@@ -197,6 +208,108 @@ fn a_full_turn_in_hybrid_hd_keeps_every_picture_and_the_turn() {
         let ratio = got_turn / true_turn;
         assert!((ratio - 1.0).abs() <= 0.01, "{tracking:?}: turn ratio {ratio:.4}");
         assert!(max_err < 3.6, "{tracking:?}: max pose error {max_err:.2} deg");
+    }
+}
+
+/// A round part beside the middle of the platter: its print alone shows how far it turned.
+fn printed_vase() -> MockMotion {
+    MockMotion {
+        turntable_step_rad: 1.0f32.to_radians(),
+        smooth_textured_vase: true,
+        vase_offset_mm: [40.0, 0.0],
+        spin_cue_only_on_object: true,
+        texture_cell_mm: 6.0,
+        texture_contrast: 1.0,
+        camera_distance_mm: Some(275.0),
+        ..MockMotion::default()
+    }
+}
+
+/// One turn of [`printed_vase`] in Feature tracking with the rules of a new pass.
+fn feature_turn(record_colour: bool, frames: u64, change: impl Fn(u64, &mut scancraft_core::SensorFrame)) -> (usize, usize, usize, f32, f32, f32, f32) {
+    let config = ScanConfig { color_texture: record_colour, ..hybrid(TrackingMode::Feature, true) };
+    let options = scancraft_pipeline::PipelineOptions {
+        colour_geometry: scancraft_pipeline::ColourGeometryOptions::for_capture_version(4).unwrap(),
+        ..Default::default()
+    };
+    let mut pipeline = scancraft_pipeline::pipeline_with(&config, 200.0, 600.0, &options).unwrap();
+    pipeline.force_turntable_no_support(None);
+    let run = turn_with(&config, &mut pipeline, frames, &printed_vase(), change);
+    println!("Feature, colour {record_colour}: tracked {}, lost {}, skipped {}, turn {:.1} of {:.1} deg, max pose error {:.2} deg", run.0, run.1, run.2, run.3, run.4, run.6);
+    run
+}
+
+/// The silent slip of `docs/open-issues.md` 4.29: the shape says "tracking" while the part turns away
+/// under it. With Record colour the lit pictures hold the turn (3.95 degrees at most, as in Color).
+#[test]
+fn a_feature_pass_with_colour_reads_the_turn_from_its_pictures() {
+    let shape = feature_turn(false, 60, |_, _| {});
+    assert!(shape.0 >= 25 && shape.6 > 25.0, "the round shape alone must slide unnoticed, or this test shows nothing");
+    let pictures = feature_turn(true, 60, |_, _| {});
+    assert!(pictures.0 >= 57 && pictures.1 == 0, "{} tracked, {} lost", pictures.0, pictures.1);
+    assert!(pictures.6 < 5.0, "max pose error {:.2} deg", pictures.6);
+}
+
+/// A colour camera that delivers nothing leaves a Feature pass exactly what it is without colour.
+#[test]
+fn a_feature_pass_whose_pictures_never_come_is_the_shape_alone() {
+    let shape = feature_turn(false, 40, |_, _| {});
+    let without = feature_turn(true, 40, |_, f| f.color = None);
+    assert_eq!(without, shape);
+}
+
+/// Where the platter is found, the part is cut free of it and the shape places every picture.
+#[test]
+fn a_feature_pass_that_sees_the_platter_turns_as_without_pictures() {
+    let motion = MockMotion { turntable_step_rad: 2.0f32.to_radians(), ..MockMotion::default() };
+    let run = |colour_geometry| {
+        let config = ScanConfig { color_texture: true, ..hybrid(TrackingMode::Feature, true) };
+        let options = scancraft_pipeline::PipelineOptions { colour_geometry, ..Default::default() };
+        let mut pipeline = scancraft_pipeline::pipeline_with(&config, 200.0, 600.0, &options).unwrap();
+        let run = turn_with(&config, &mut pipeline, 60, &motion, |_, _| {});
+        assert_eq!(pipeline.turntable_state(), Some(scancraft_pipeline::TurntableState::Cropped), "the platter must be found, or this test shows nothing");
+        run
+    };
+    let (off, on) = (run(scancraft_pipeline::ColourGeometryOptions::off()), run(scancraft_pipeline::ColourGeometryOptions::for_capture_version(4).unwrap()));
+    assert_eq!(on, off);
+}
+
+/// Continue Pass: the pass finds its place by the search of a Feature pass, with its check for sides
+/// that look alike. The search of a Color pass would take the first side of a round part that fits.
+#[test]
+fn a_continued_feature_pass_finds_its_place_as_without_pictures() {
+    use scancraft_slam::{Tracker, TrackerConfig};
+    let config = ScanConfig { color_texture: true, ..hybrid(TrackingMode::Feature, true) };
+    for (motion, finds) in [(printed_vase(), false), (MockMotion { turntable_step_rad: 2.0f32.to_radians(), ..MockMotion::default() }, true)] {
+        let run = |colour_geometry| {
+            let build = || {
+                let options = |colour_geometry| scancraft_pipeline::PipelineOptions { colour_geometry, ..Default::default() };
+                scancraft_pipeline::pipeline_with(&config, 200.0, 600.0, &options(colour_geometry)).unwrap()
+            };
+            // The same first part of the pass, without pictures, in both runs.
+            let mut tracker = Tracker::with_config(TrackerConfig { fusion_voxel_mm: 0.8, ..TrackerConfig::default() });
+            let off = scancraft_pipeline::PipelineOptions::default();
+            let mut first = scancraft_pipeline::pipeline_with(&config, 200.0, 600.0, &off).unwrap();
+            for i in 1..=20 {
+                first.process(&MockDevice::scan_frame(&config, &motion, i), &mut tracker);
+            }
+            assert!(tracker.begin_locating());
+            let mut second = build();
+            second.start_locating(&tracker);
+            let mut seen = Vec::new();
+            for i in 8..23 {
+                let Some(s) = second.process(&MockDevice::scan_frame(&config, &motion, i), &mut tracker) else { continue };
+                seen.push((s.state, s.locating, s.current_pose));
+                if !s.locating {
+                    break;
+                }
+                assert!(!tracker.frame_has_colour_pose(), "picture {i}");
+            }
+            seen
+        };
+        let (off, on) = (run(scancraft_pipeline::ColourGeometryOptions::off()), run(scancraft_pipeline::ColourGeometryOptions::for_capture_version(4).unwrap()));
+        assert_eq!(on, off);
+        assert_eq!(on.last().is_some_and(|s| !s.1), finds, "after {} pictures", on.len());
     }
 }
 

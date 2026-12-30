@@ -100,6 +100,10 @@ pub fn turntable_colour_gate(pose: &Transform, predicted: &Transform, last_pose:
 /// a recording without white light), print that comes and goes gives more.
 const COLOUR_WINDOW: u8 = 5;
 
+/// This many frames in a row without a picture are a dropout the joint fit bridges; after more the
+/// colour camera has stopped.
+const MISSING_PICTURES: u32 = 5;
+
 pub struct ColorPoseEstimator {
     pub tracker: ColorTracker,
     /// Estimates with at least this many inliers ...
@@ -143,6 +147,14 @@ pub struct ColorPoseEstimator {
     joint_export: bool,
     joint_all: bool,
     pub(crate) shape_fallback: bool,
+    /// A Feature pass with lit pictures ([`crate::feature_with_pictures`]), not a Color one.
+    pub(crate) feature_pass: bool,
+    /// The turntable filter has a platter; its object volume can come later, after a loss.
+    platter_found: bool,
+    /// Frames in a row without a colour picture.
+    without_picture: u32,
+    /// The part's shape held its turn when the last picture came (`shape_holds` ends with a loss).
+    held_with_pictures: bool,
     /// The shape path ends once colour has led the pass, unless the part's shape holds its turn
     /// (capture version 4).
     pub(crate) shape_until_led: bool,
@@ -196,6 +208,10 @@ impl ColorPoseEstimator {
             joint_export: false,
             joint_all: false,
             shape_fallback: false,
+            feature_pass: false,
+            platter_found: false,
+            without_picture: 0,
+            held_with_pictures: false,
             shape_until_led: false,
             return_confirm: false,
             led: false,
@@ -225,6 +241,15 @@ impl ColorPoseEstimator {
         deg <= self.tracker.config.anchor_agree_deg && mm <= self.tracker.config.anchor_agree_mm
     }
 
+    /// A Feature pass where the joint fit does not act (the turntable filter has found the platter and
+    /// cuts the part free, the pass is finding its place, only the object is followed) or whose
+    /// pictures have stopped: the shape places the frame, as without pictures. A part whose shape
+    /// did not hold its turn is lost without pictures instead: it would slide unnoticed.
+    fn feature_by_shape(&self) -> bool {
+        let stopped = self.without_picture > MISSING_PICTURES && self.held_with_pictures;
+        self.feature_pass && (self.volume.is_some() || self.platter_found || self.locating || self.object_only || stopped)
+    }
+
     fn anchor_quality(&self) -> bool {
         self.last_record.is_some_and(|r| {
             r.pose.is_some() && r.inliers as usize >= self.tracker.config.anchor_min_inliers
@@ -237,6 +262,18 @@ impl ColorPoseEstimator {
     /// as without the pool. The tracker uses prepared features only when they were found with the
     /// detector settings the frame needs, so the pose is bit-for-bit the in-place one either way.
     fn estimate_with(&mut self, frame: &SensorFrame, geometry: &FrameGeometry, last_pose: &Transform, prepared: Option<FrameFeatures>) -> Option<PoseHint> {
+        if frame.color.is_none() {
+            self.without_picture = self.without_picture.saturating_add(1);
+        } else {
+            self.without_picture = 0;
+            if !self.lost {
+                self.held_with_pictures = self.shape_holds;
+            }
+        }
+        if self.feature_by_shape() {
+            (self.use_shape, self.last_record, self.last_constraints) = (true, None, None);
+            return None;
+        }
         // Colour that has led the pass has a map to lose: on a part that looks the same from every
         // side a picture placed by shape alone would be a guess, the guess would be fused, and the
         // colour map would be founded anew on it. The joint fit judges it instead. A part whose
@@ -361,6 +398,10 @@ impl PoseEstimator for ColorPoseEstimator {
         true
     }
 
+    fn set_turntable_region(&mut self, region: Option<&crate::TurntableRegion>) {
+        self.platter_found = region.is_some();
+    }
+
     fn set_turntable_volume(&mut self, volume: Option<(crate::TurntableRegion, Transform)>) {
         self.volume = volume;
     }
@@ -373,7 +414,7 @@ impl PoseEstimator for ColorPoseEstimator {
     }
 
     fn known_print(&self) -> Option<scancraft_slam::KnownPrint> {
-        let print = self.tracker.known_print().filter(|_| self.object_only)?;
+        let print = self.tracker.known_print().filter(|_| self.object_only && !self.feature_pass)?;
         Some(std::sync::Arc::new(move |pose| print.at(pose)))
     }
 
@@ -404,12 +445,16 @@ impl PoseEstimator for ColorPoseEstimator {
         self.use_shape
     }
 
+    fn locates_by_shape(&self) -> bool {
+        self.feature_by_shape()
+    }
+
     fn joint_return(&self) -> bool {
         self.return_confirm
     }
 
     fn shape_must_hold(&self) -> bool {
-        self.shape_until_led && self.led
+        self.shape_until_led && self.led && !self.feature_by_shape()
     }
 
     fn set_outer(&mut self, tracker: &Tracker) {
@@ -639,6 +684,41 @@ mod tests {
             e.estimate(&colour_frame(10), &FrameGeometry::default(), &Transform::default());
             assert!(e.anchor_quality(), "the same picture again is a strong estimate");
             assert_eq!(e.use_shape, by_shape, "{since} pictures since colour");
+        }
+    }
+
+    /// A Feature pass goes on by shape as without pictures where the joint fit does not act, and once
+    /// the pictures have stopped, unless the part's shape did not hold its turn before.
+    #[test]
+    fn a_feature_pass_returns_to_the_shape_where_pictures_do_not_help() {
+        let led = |feature_pass, shape_holds| {
+            let mut e = seeded();
+            (e.feature_pass, e.led, e.shape_holds, e.first_step) = (feature_pass, true, shape_holds, false);
+            e.estimate(&colour_frame(10), &FrameGeometry::default(), &Transform::default());
+            assert!(e.shape_must_hold(), "colour leads while pictures come");
+            e
+        };
+        for (feature, holds, goes_on) in [(true, true, true), (true, false, false), (false, true, false)] {
+            let mut e = led(feature, holds);
+            for n in 1..=MISSING_PICTURES + 1 {
+                // The loss that follows forgets that the shape held.
+                (e.lost, e.shape_holds) = (n > 1, holds && n == 1);
+                e.estimate(&SensorFrame { color: None, ..colour_frame(10) }, &FrameGeometry::default(), &Transform::default());
+                assert_eq!(e.shape_only() && !e.shape_must_hold(), goes_on && n > MISSING_PICTURES, "feature {feature}, holds {holds}, {n} missing");
+            }
+            (e.lost, e.shape_holds) = (false, holds);
+            e.estimate(&colour_frame(10), &FrameGeometry::default(), &Transform::default());
+            assert!(e.shape_must_hold(), "the pictures are back");
+        }
+        let states: [fn(&mut ColorPoseEstimator); 3] = [|e| e.platter_found = true, |e| e.locating = true, |e| e.object_only = true];
+        for state in states {
+            for feature in [true, false] {
+                let mut e = led(feature, true);
+                state(&mut e);
+                let hint = e.estimate(&colour_frame(10), &FrameGeometry::default(), &Transform::default());
+                assert_eq!(e.locates_by_shape(), feature);
+                assert_eq!(hint.is_none() && e.shape_only() && !e.shape_must_hold(), feature);
+            }
         }
     }
 

@@ -2482,7 +2482,8 @@ impl ScanCraftApp {
     }
 
     /// Whether Record colour is on, and when the toggle is fixed, why (R11). Colour recording
-    /// changes nothing else; Color tracking needs it; a scanner without a colour camera, or a
+    /// changes nothing else, except that a Feature turntable pass in Hybrid HD also reads the turn from
+    /// the pictures (`scancraft_pipeline::feature_with_pictures`); Color tracking needs it; a scanner without a colour camera, or a
     /// mode that sends no colour on this link, cannot have it.
     pub fn record_colour(&self) -> ColourState {
         let c = &self.scan_config;
@@ -6653,8 +6654,8 @@ impl ScanCraftApp {
             // value of SCANCRAFT_MARKER_LINE_PIECES. A replay of this session reads `enabled`.
             "marker_line_pieces": scancraft_pipeline::marker_line_pieces_record(scan_config, worker.marker_line_pieces),
         });
-        // The colour-geometry rules this pass ran with (S6): new Color turntable passes record
-        // the version they ran with; every other pass records nothing (absent = 0 = off).
+        // The colour-geometry rules this pass ran with (S6): new Color turntable passes, and Feature
+        // ones with lit pictures, record the version they ran with; every other pass records nothing (absent = 0 = off).
         // A replay maps the recorded version back through `for_capture_version`.
         if scancraft_pipeline::is_colour_geometry_pass(scan_config) {
             let version = worker.colour_geometry_version.unwrap_or(crate::worker::COLOUR_GEOMETRY_VERSION_FOR_NEW_PASSES);
@@ -19516,37 +19517,66 @@ pub(crate) mod tests {
 
     #[test]
     fn a_colour_turntable_pass_records_its_colour_geometry_version_and_replays_to_the_same_poses() {
-        check_colour_version(Some(1));
+        check_colour_version(colour_turntable(), Some(1));
     }
 
     #[test]
     fn joint_turntable_capture_replays_the_recorded_fit() {
-        check_colour_version(Some(2));
+        check_colour_version(colour_turntable(), Some(2));
     }
 
     #[test]
     fn joint_capture_with_the_shape_fallback_replays_the_recorded_fit() {
-        check_colour_version(Some(3));
+        check_colour_version(colour_turntable(), Some(3));
     }
 
     #[test]
     fn joint_capture_with_colour_in_the_lead_replays_the_recorded_fit() {
-        check_colour_version(Some(4));
+        check_colour_version(colour_turntable(), Some(4));
     }
 
     /// The owner's decision of 2026-12-28: without being told, a new turntable pass in Color runs the
     /// joint fit of colour and shape.
     #[test]
     fn a_new_colour_turntable_pass_runs_the_joint_fit_unasked() {
-        check_colour_version(None);
+        check_colour_version(colour_turntable(), None);
+    }
+
+    /// The owner's decision of 2026-12-30: a Feature turntable pass whose pictures the white lamp
+    /// lights reads the turn from them too, and says so in its record.
+    #[test]
+    fn a_new_feature_pass_with_lit_pictures_runs_the_joint_fit_unasked() {
+        check_colour_version(feature_with_lit_pictures(), None);
+    }
+
+    #[test]
+    fn a_feature_capture_with_lit_pictures_replays_the_recorded_fit() {
+        check_colour_version(feature_with_lit_pictures(), Some(4));
+    }
+
+    fn colour_turntable() -> ScanConfig {
+        ScanConfig {
+            turntable_mode: scancraft_driver::TurntableMode::TurntableContinuous,
+            tracking: scancraft_driver::TrackingMode::Color,
+            ..ScanConfig::default()
+        }
+    }
+
+    fn feature_with_lit_pictures() -> ScanConfig {
+        ScanConfig {
+            tracking: scancraft_driver::TrackingMode::Feature,
+            light: scancraft_driver::LightSource::HybridHd,
+            color_texture: true,
+            ..colour_turntable()
+        }
     }
 
     /// `selected`: the version the pass is told to run with (`None`: what a new pass runs with).
-    fn check_colour_version(selected: Option<u8>) {
+    fn check_colour_version(config: ScanConfig, selected: Option<u8>) {
         let version = selected.unwrap_or(4);
         // Only a version chosen here also hides the platter, so that the joint fit really runs.
         let joint = selected.is_some_and(|v| v >= 2);
-        let dir = temp_dir(&format!("colour-geometry-version-{selected:?}"));
+        let dir = temp_dir(&format!("colour-geometry-version-{:?}-{selected:?}", config.tracking));
         let mut app = app();
         app.prefs.work_root = Some(dir.join("work"));
         app.record_simulator = true;
@@ -19563,11 +19593,7 @@ pub(crate) mod tests {
             })
             .with_mode_support(scancraft_driver_revopoint::modes::pop4_modes());
         simulator_device(&mut app, device);
-        let config = ScanConfig {
-            turntable_mode: scancraft_driver::TurntableMode::TurntableContinuous,
-            tracking: scancraft_driver::TrackingMode::Color,
-            ..ScanConfig::default()
-        };
+        app.scan_config.light = config.light;
         let id = capture_pass(&mut app, config, 30);
         let folder = dir.join("Project");
         app.save_project(folder.clone());
