@@ -4772,7 +4772,7 @@ mod tests {
             color: None,
             auto: None, exported_rgb_keyframes: 0,
             withhold_pose: false,
-            pose_leads: false, places: None,
+            pose_leads: false, places: None, leave_out_still: false,
             timing: None, dense_marker: None, pending: Vec::new(), last_fixed: None, previous_fixed: None, deferred_keyframes: Vec::new(),
             distance_samples_mm: None,
         };
@@ -4797,7 +4797,7 @@ mod tests {
 
     #[test]
     fn without_turntable_mode_the_background_wins() {
-        let mut pipeline = crate::PassPipeline { color_estimate_ms: None, depth: Box::new(OnDeviceDepth::new(150.0, 600.0)), pose: None, color: None, auto: None, exported_rgb_keyframes: 0, withhold_pose: false, pose_leads: false, places: None, timing: None, dense_marker: None, pending: Vec::new(), last_fixed: None, previous_fixed: None, deferred_keyframes: Vec::new(), distance_samples_mm: None };
+        let mut pipeline = crate::PassPipeline { color_estimate_ms: None, depth: Box::new(OnDeviceDepth::new(150.0, 600.0)), pose: None, color: None, auto: None, exported_rgb_keyframes: 0, withhold_pose: false, pose_leads: false, places: None, leave_out_still: false, timing: None, dense_marker: None, pending: Vec::new(), last_fixed: None, previous_fixed: None, deferred_keyframes: Vec::new(), distance_samples_mm: None };
         let mut tracker = Tracker::new();
         let mut poses = Vec::new();
         for i in 0..12usize {
@@ -4855,7 +4855,7 @@ mod tests {
             color: None,
             auto: None, exported_rgb_keyframes: 0,
             withhold_pose: false,
-            pose_leads: false, places: None,
+            pose_leads: false, places: None, leave_out_still: false,
             timing: None, dense_marker: None, pending: Vec::new(), last_fixed: None, previous_fixed: None, deferred_keyframes: Vec::new(),
             distance_samples_mm: None,
         };

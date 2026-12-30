@@ -501,14 +501,14 @@ impl Stand {
                 nearest[h] = nearest[h].min(r);
             }
         }
-        // The furthest thing in front of the axis that came and went, at each height. What turns does so at
+        // With the furthest thing in front of the axis that came and went, at each height. What turns does so at
         // many angles; the badly seen edge of a still thing only where that stands.
-        let passing: Vec<f32> = (0..HEIGHTS).map(|h| {
+        let reach: Vec<f32> = (0..HEIGHTS).map(|h| {
             let at = |r: usize| (r.saturating_sub(1)..(r + 2).min(RADII)).flat_map(|r| (h.saturating_sub(1)..(h + 2).min(HEIGHTS)).map(move |h| r * HEIGHTS + h)).fold(0, |all, c| all | self.came[c]);
             let furthest = (0..RADII).rev().find(|&r| self.came[r * HEIGHTS + h] != 0 && (!self.whole_turn() || at(r).count_ones() >= PASSES));
-            furthest.map_or(0.0, |r| (r + 1) as f32 * CELL_MM)
+            furthest.map_or(0.0, |r| (r + 1) as f32 * CELL_MM).max(turning[h])
         }).collect();
-        for at in self.outside(&axis, turning.iter().chain(&passing).copied().fold(0.0, f32::max)) {
+        for at in self.outside(&axis, reach.iter().copied().fold(0.0, f32::max)) {
             let (r, h) = axis.place(at);
             if let Some(h) = height_cell(h) {
                 nearest[h] = nearest[h].min(r);
@@ -528,7 +528,7 @@ impl Stand {
                 let near = h.saturating_sub(HEIGHT_REACH)..(h + HEIGHT_REACH + 1).min(HEIGHTS);
                 let limit = nearest[near].iter().copied().fold(f32::INFINITY, f32::min) - CLEARANCE_MM;
                 // What was seen turning belongs to the part, and what comes and goes may.
-                limit.max(turning[h]).max(passing[h]) + doubt
+                limit.max(reach[h]) + doubt
             })
             .collect();
         let limit = StillLimit { axis: mean, radius_mm };

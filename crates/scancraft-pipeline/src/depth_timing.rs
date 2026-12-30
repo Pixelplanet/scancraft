@@ -257,7 +257,7 @@ mod tests {
             color: None,
             auto: None, exported_rgb_keyframes: 0,
             withhold_pose: false,
-            pose_leads: false, places: None,
+            pose_leads: false, places: None, leave_out_still: false,
             timing,
             dense_marker: None,
             pending: Vec::new(),
