@@ -2374,22 +2374,35 @@ struct RegionEstimate {
 /// also sees the depth the capture window cuts away (`full`, [`TurntableFilter`]). The
 /// windowed estimate stays whenever it found a disc: points from outside the window must not
 /// move a region that already works, because a changed region can tip a fragile track
-/// (measured on the tracking benchmark, feature-table-slow seed 5). Without a disc from
-/// either, the full estimate wins only when its plane lies distinctly nearer along the
-/// normal: the platter's near rim, cut off by the window, is what tips the plane from the
-/// table onto the disc top (4.28), and a plane that did not move stays the windowed one.
+/// (measured on the tracking benchmark, feature-table-slow seed 5). The retry wins only when
+/// it found a disc, or its plane lies distinctly nearer along the normal (the platter's near
+/// rim, cut off by the window, is what tips the plane from the table onto the disc top, 4.28),
+/// and only as a small correction onto the platter — see the plausibility bounds in the code.
 fn pick_estimate(windowed: Option<RegionEstimate>, full: Option<RegionEstimate>) -> Option<RegionEstimate> {
     let (Some(w), Some(f)) = (&windowed, &full) else {
-        return windowed.or(full);
+        // Never take the retry when the windowed points found nothing: the old behaviour then
+        // is an uncropped pass, which costs no part surface, while a wrong region can cut it
+        // (measured: a part wider than the platter, coverage 71 -> 2 %).
+        return windowed;
     };
     if w.disc_radius_mm.is_some() {
         return windowed;
     }
-    if f.disc_radius_mm.is_some() {
+    // The retry may only make a small correction onto the platter: the plane a little nearer
+    // (the disc top above the table or desk, at most MAX_DISC_TOP_MM), the centre onto the
+    // axis, the normal unchanged. A bigger jump is the retry latching onto the part's own top
+    // face or the scene around it instead of the platter (measured on parts wider than the
+    // platter: coverage 76 -> 3 %, background 41 -> 99 %).
+    let parallel = w.region.normal.dot(f.region.normal) > 3.0f32.to_radians().cos();
+    let rise = f.region.offset - w.region.offset;
+    let plane_ok = rise > -2.0 && rise < MAX_DISC_TOP_MM;
+    let shift = f.region.center - w.region.center;
+    let in_plane = (shift - w.region.normal * shift.dot(w.region.normal)).length();
+    let plausible = parallel && plane_ok && in_plane <= 60.0;
+    if f.disc_radius_mm.is_some() && plausible {
         return full;
     }
-    let parallel = w.region.normal.dot(f.region.normal) > 3.0f32.to_radians().cos();
-    if parallel && f.region.offset > w.region.offset + 5.0 {
+    if plausible && rise > 5.0 {
         return full;
     }
     windowed
@@ -5060,12 +5073,37 @@ mod tests {
         let w = estimate(None, -184.26, up);
         let f = estimate(None, -169.25, tilted);
         assert_eq!(pick_estimate(Some(w), Some(f)).unwrap().region.offset, -184.26);
-        // No retry (no depth outside the window was pooled): the windowed answer stands, and
-        // a failed windowed estimate takes whatever the retry found.
+        // No retry (no depth outside the window was pooled): the windowed answer stands. A
+        // failed windowed estimate is not replaced by the retry either: the old behaviour is
+        // an uncropped pass, which costs no part surface (wide115 Hybrid HD seed 1: the retry
+        // put the plane on the part's top face, coverage 71 -> 2 %).
         let w = estimate(Some(103.4), -209.05, up);
         assert_eq!(pick_estimate(Some(w), None).unwrap().disc_radius_mm, Some(103.4));
         let f = estimate(None, -169.25, up);
-        assert_eq!(pick_estimate(None, Some(f)).unwrap().region.offset, -169.25);
+        assert!(pick_estimate(None, Some(f)).is_none());
         assert!(pick_estimate(None, None).is_none());
+        // The retry must be a small correction onto the platter, not a new estimate from
+        // scratch. A plane far nearer (wide95 Marker seed 1: the part's top face, 68 mm above
+        // the table), a plane lower (wide95 Marker seed 5: 8.5 mm below, tilted 12 degrees)
+        // and a centre jump (wide115 Hybrid HD seed 5: 129 mm across the part top) are all
+        // refused, each measured to cut the part (coverage 76 -> 3 %, 75 -> 2 %, 67 -> 2 %).
+        let at = |offset: f32, centre: Vec3, normal: Vec3| {
+            let mut e = estimate(None, offset, normal);
+            e.region.center = centre;
+            e
+        };
+        let w = at(-8.0, Vec3::new(15.5, -63.0, 0.0), up);
+        let f = at(60.0, Vec3::new(-0.2, 160.0, 0.0), up);
+        assert_eq!(pick_estimate(Some(w), Some(f)).unwrap().region.offset, -8.0);
+        let w = at(-8.0, Vec3::new(17.6, -60.9, 0.0), up);
+        let f = at(-16.5, Vec3::new(5.4, 137.2, 0.0), Vec3::new(0.2, 0.0, 0.98).normalize());
+        assert_eq!(pick_estimate(Some(w), Some(f)).unwrap().region.offset, -8.0);
+        let w = at(60.0, Vec3::new(-65.6, -1.7, 0.0), up);
+        let f = at(60.0, Vec3::new(63.0, 4.1, 0.0), up);
+        assert_eq!(pick_estimate(Some(w), Some(f)).unwrap().region.center, Vec3::new(-65.6, -1.7, 0.0));
+        // A rise within the platter heights the disc fit accepts (desk20: 20 mm) is taken.
+        let w = at(-20.0, Vec3::new(3.9, -38.0, 0.0), up);
+        let f = at(0.0, Vec3::new(0.3, -1.5, 0.0), up);
+        assert_eq!(pick_estimate(Some(w), Some(f)).unwrap().region.offset, 0.0);
     }
 }
