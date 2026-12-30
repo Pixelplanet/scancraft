@@ -1767,3 +1767,11 @@ driver 71 + revopoint 213, app 1013 passed, Windows cross-check exit 0. No Windo
   Most of what stays is skin that curls under at open rims (26 of 34 on the scan with little noise), not pits.
   Open: the fringe at open rims (the 1.5-spacing band past the last points; trimming it costs scanned surface) and pits at the
   foot of steps and bosses.
+- 2026-12-30 (original laptop, branch `agent/mesh-rims` on top of `agent/mesh-pits`, not merged) — **Curled skin at open
+  rims in Reconstruct** (`docs/reports/2026-12-30-mesh-rims.md`). Most of the "pits" left on the Full-field scans were mesh that turns
+  round past the last points of an open rim and runs back under the sheet. `SurfaceConfig::peel_rims`
+  (`implicit.rs::peel_curled_rims`; on, in the app with Suppress scan artefacts) cuts it off from the rim inwards. Twelve
+  real scans: patches facing away from the scan 259 -> 119, scanned surface without mesh 2390 -> 2379 mm², loose pieces 58 -> 95;
+  56 scenes: invented surface 1785 -> 1189 mm², 35 of 3,213 numbers worse, Make Solid unchanged. Learned: ask the points as they
+  came in (filtered points with refitted normals cost scanned surface at holes), and do not drop pieces the cut leaves by their
+  share of the largest. Review: 9 findings, 8 fixed; open: Fill Holes closes the border of loose pieces (open-issues 2.11).

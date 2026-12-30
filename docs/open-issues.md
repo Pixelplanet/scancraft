@@ -961,15 +961,19 @@ the fixes for ScanCraft's own scan noise
     `synth_pits` reproduce and count both. **Pits on flat faces: partly fixed on `agent/mesh-pits`** (not
     merged): points under a sheet that carries on in front of them are no wall (`Field::sheet_goes_on`). No pit
     over 0.4 mm stays on `own_ff_flat_fine`, and `perforated_grille` keeps its 258 probes; on two rough
-    Full-field recordings 31 -> 19 and 32 -> 21 pits stay, with half the open edges. **The fringe is open:**
-    trimming the rim strip cuts it by 75 % but costs `0.8-1.1` points of scanned surface and widens the open
-    rims. Pits at the foot of steps and bosses (`own_ff_box`, `own_ff_plate`) have another cause and stay.
+    Full-field recordings 31 -> 19 and 32 -> 21 pits stay, with half the open edges. **The fringe is partly
+    fixed on `agent/mesh-rims`** (not merged, on top of `agent/mesh-pits`, [report](reports/2026-12-30-mesh-rims.md)): the part of
+    it that curls under is cut off (`SurfaceConfig::peel_rims`; patches facing away from the scan 259 -> 119 on twelve real
+    scans, no scanned surface lost, a third less invented surface on 56 scenes). Pits at the foot of steps and bosses (`own_ff_box`, `own_ff_plate`) have another cause and stay.
   - A Full-field scan with little noise has more small pits than with `dev` (over 0.5 mm²: 17 -> 35).
     2026-12-29: **not reproduced** — a plain plate with the same little-noise frame model
     (`own_ff_flat_quiet`) has no pit, so the real scan has something there the simulator does not model;
     the flat-face pits themselves are reproduced on `own_ff_flat_fine` (17 pits, deepest 2.53 mm).
     The guard of `agent/mesh-pits` changes nothing there (35 -> 34): 26 of the 34 are no pits but skin that curls under at long
-    open rims, part of the fringe. Peeling that skin off from the rim inwards is the next step.
+    open rims, part of the fringe. Cut off on `agent/mesh-rims`: 34 -> 3.
+  - Fill Holes closes the outer border of a small loose piece by default ("Keep the largest opening" leaves out only
+    the longest loop of the whole mesh, `HolePreview::size_choice`, `HoleFiller::fill`). Reconstruct leaves more such pieces
+    since `agent/mesh-rims` (58 -> 95 on twelve scans). Leave out the longest loop of every piece.
   - `own_laser_dome_strays`: Make Solid lies 0.03 mm too far in where strays face the way the surface does
     (0.004 mm out without them).
   - `scraper` keeps detached turntable/table scraps beside the part in isolation (`comp 6 / 5`).
