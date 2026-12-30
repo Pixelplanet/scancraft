@@ -443,3 +443,57 @@ wall thinner than the height tolerance (0.75-2 mm) behind the gap can still bloc
 one-piece ring check needs >= 24 marks away from the rim and an outer fit RMS <= 0.5 mm, else
 it is skipped and the shape check alone judges; components under 4 cells are not filled; a
 15 mm slot at the default widest 20 mm is refused.
+
+### Run 5 follow-up (2026-12-30, later the same day): the real scans, and an idea measured and reverted
+
+This addendum supersedes the "test data not fetched in this sandbox" line above: `revo-shell-v1`
+was fetched (`tools/testdata/fetch.sh`) and the probe (`/tmp/probe`, zero repo edits) ran the
+review's real-scan scenes on `S1 fused` (622 043 pts) and `S2 fused` (262 034 pts) — 5 mark
+centres per cloud (centroid-nearest point + ±30 mm x/y), three mark shapes each: an intact disc
+r 65 mm (3D distance), a 6 mm slot with 3/7 mm bands, a round gap d 6 mm with a 4 mm ring band.
+Old = `34a06626` (probe binary kept), new = `506bfd87`.
+
+**Finding 1 on real data (performance and duplicates).** S1 fused intact discs, old -> new:
+
+| centre | old added / within 0.6 mm / time | new added / within 0.6 mm / time |
+| --- | --- | --- |
+| c0 | 2708 / 812 (30 %) / 51.9 s | 2050 / 200 (10 %) / 0.85 s |
+| c1 | 3978 / 1733 (44 %) / 136.9 s | 2240 / 253 (11 %) / 0.77 s |
+| c2 | 2500 / 584 (23 %) / 32.4 s | 2188 / 193 (9 %) / 0.74 s |
+| c3 | 2607 / 548 (21 %) / 34.7 s | 2264 / 205 (9 %) / 0.78 s |
+| c4 | 4431 / 1261 (28 %) / 69.8 s | 3257 / 333 (10 %) / 1.03 s |
+
+33-178x faster, and the share of added points that duplicate existing surface (within 0.6 mm)
+falls from 21-44 % to 9-11 %. The review measured 56 s and > 155 s on his S1 spots; the same
+spots now answer in about a second.
+
+**Finding 2 on real data (false refusals).** S2 fused 6 mm slots: old refused all 5 centres
+(two faces / faces different ways / bend 0.20-0.38 mm / two levels 0.5 mm); new fills c1 and c4
+cleanly (734 and 763 points, under 1 % within 0.6 mm of existing points — the points land in the
+slot, not on the surface) and still refuses c0/c2 (genuinely two faces) and c3 (two levels
+1.3 mm). Round-gap rings are byte-identical old vs new (10/10 fill both). S1 fused slots refuse
+on both codes (the reason moves from "two levels" to the shape check's "bend").
+
+**Open questions (not counted as fixed, not hidden):**
+
+- S2 fused intact discs: new refuses 4 of 5 crude r 65 spots as "two levels 0.9-2.0 mm apart"
+  (old refused 3 of 5 at 0.5-2.6 mm and filled c4 with 22 % duplicates). A double-layer probe
+  found 0 % of marks with same-facing along-normal neighbours at 0.8-2.5 mm, so this is not two
+  parallel faces; whether these crude centroid spots genuinely span two levels of the formed
+  shell (rims, bends) or are false refusals is unresolved — it needs a look in the real window
+  with hand-placed marks.
+- S1 fused intact discs still add ~2000-3300 points, 9-11 % of them within 0.6 mm of existing
+  points. On a real scan the disc contains real holes (marker sites), so most additions sit in
+  genuinely empty cells; whether every one is wanted is a per-scene judgement (the tool previews
+  before Apply).
+
+**Measured and reverted: significance gates on the two-levels refusals.** To stop bent or noisy
+single surfaces being called "two levels", the per-piece check's bar was raised to
+`max(0.3 mm, 2.5 x median cross-piece fit scatter)` and the one-piece ring check's to
+`max(0.3 mm, 2.5 x outer-fit RMS)`. A/B with two verified-distinct probe binaries (md5
+`2bc4e6af…` ungated vs `5d4f0a6b…` gated, each rebuilt from its own source and re-verified) over
+175 scenes — 28 smooth curved, 53 rotated-corner, 64 step-seed, 30 real-scan: **every
+fill/refuse decision identical**, only timings differ. On real data the per-piece fits are tight
+(scatter ~ 0), so the bar never rises above 0.3 mm and nothing changes. Reverted as
+behavior-neutral complexity; the S2 refusals above persist and are listed as open instead of
+being papered over.
