@@ -14,7 +14,7 @@ fn turntable_app(dir: &std::path::Path) -> (ScanCraftApp, ScanConfig) {
     app.disconnect();
     let motion = MockMotion {
         period_ms: 90,
-        turntable_step_rad: 5f32.to_radians(),
+        turntable_step_rad: 2f32.to_radians(),
         dark_platter: true,
         still_things: MOCK_STILL_THINGS,
         ..Default::default()
@@ -43,7 +43,7 @@ fn still_things_go_from_the_live_view_the_saved_pass_and_the_next_runs() {
     let (mut app, config) = turntable_app(&dir);
     assert!(app.settings.leave_out_still, "on for a new pass");
     // (One turn: the next capture starts where this one ends.)
-    let id = capture_pass(&mut app, config, 73);
+    let id = capture_pass(&mut app, config, 183);
     let first = counts(&tracker(&app, id));
     println!("captured: {first:?}");
     assert!(first.1 > 3000 && first.2 == first.3, "{first:?}");
@@ -93,7 +93,7 @@ fn a_replay_does_as_its_record_says_and_track_again_as_the_setting_says() {
     let dir = temp_dir("still-crop-again");
     let (mut app, config) = turntable_app(&dir);
     app.settings.leave_out_still = false;
-    let id = capture_pass(&mut app, config, 78);
+    let id = capture_pass(&mut app, config, 195);
     recorded(&app, id);
     assert_eq!((said(&app, id, 0), app.still_left_out), (Some(false), false));
     let off = counts(&tracker(&app, id));
@@ -145,10 +145,10 @@ fn the_live_view_drops_what_was_shown_before_the_limit_was_known() {
     pump(&mut app, Duration::from_secs(200), "still things to go", &|a| {
         let done = logged(a, id);
         if let Some(pace) = &pace {
-            pace.go_on(done, 100usize.saturating_sub(done));
+            pace.go_on(done, 250usize.saturating_sub(done));
         }
         most.set(most.get().max(a.passes[0].layer.len()));
-        assert!(done < 100, "nothing went in {done} frames");
+        assert!(done < 250, "nothing went in {done} frames");
         a.still_left_out && a.passes[0].layer.len() + 3000 < most.get()
     });
     println!("live view: {} points at most, then {}", most.get(), app.passes[0].layer.len());

@@ -148,7 +148,9 @@ fn still_things_go_and_tracking_is_the_same_to_the_last_digit() {
     let runs = on_threads(&MODES, 4, |&(name, light, tracking)| {
         let config = config(light, tracking);
         let with = options(&config);
-        let pass = |options: &PipelineOptions| run(&config, &motion(4.0, 1), 96, options);
+        // (As close together as a real pass stores them where the rule has to work.)
+        let (step_deg, frames) = if tracking == TrackingMode::Color { (2.0, 200) } else { (4.0, 96) };
+        let pass = |options: &PipelineOptions| run(&config, &motion(step_deg, 1), frames, options);
         (name, pass(&with), pass(&PipelineOptions { leave_out_still: false, ..with.clone() }))
     });
     for (name, on, off) in runs {
@@ -159,7 +161,8 @@ fn still_things_go_and_tracking_is_the_same_to_the_last_digit() {
         assert_eq!(on.without(), (off.background(), 0), "{name}: the cloud without the rule, and none of the part taken");
         // (Feature tracking follows what stands still in this scene, with and without the rule.)
         if name.ends_with("Color") {
-            assert!(off.background().1 > 0.4 && on.background().1 * 3.0 < off.background().1, "{name}: {:?} -> {:?}", off.background(), on.background());
+            let points = |(n, share): (usize, f32)| n as f32 * share;
+            assert!(off.background().1 > 0.4 && points(on.background()) * 2.0 < points(off.background()), "{name}: {:?} -> {:?}", off.background(), on.background());
         }
     }
 }

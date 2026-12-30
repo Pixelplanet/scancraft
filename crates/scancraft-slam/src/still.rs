@@ -11,19 +11,22 @@
 //! so a rebuilt pass gives the same answer as the live one.
 //!
 //! - The **axis** comes from the poses (least squares against the first frame).
-//! - The frames of the last 40 degrees are sorted into **cells** round it, 5 mm x 5 mm x 5 degrees. A cell
-//!   that holds a point in four fifths of that turn, where a turning thing would have moved 30 mm, may
-//!   be still. A round part looks like that too.
-//! - So it takes **proof**: had the cell's surface turned with the part, it would stand somewhere else in
-//!   another frame. Where that frame looks through that place at something behind it, the surface is
-//!   not there and the cell is still. A place that gives no depth, or is hidden, proves nothing: a black
-//!   mug that is white inside shows a steady wall behind the axis and never anything in front of it.
-//! - Often there is nothing behind such a place at all. After most of a whole turn a steady thing is still
-//!   without that proof if it stands further out than all that was ever seen turning and is not round.
-//! - What is seen turning in front of the axis pushes the limit out again.
+//! - The frames of the last 40 degrees are sorted into **cells** round it, 5 mm x 5 mm x 5 degrees, in front of
+//!   the scanner. A cell that holds a point in four fifths of that turn, where a turning thing would have moved
+//!   30 mm, is **steady**: something stands there, or a round part turns in itself. It must be so in two
+//!   stretches of 40 degrees, since poses that slip may tell of a turn that was none.
+//! - A **round** surface has no normal that points along its turn; a wall, a box or a post has them nearly
+//!   everywhere. So steady cells whose normals do point along the turn stand still, and so do those whose
+//!   normals do not turn with their angle (a wall square to the axis). They must not go round the axis in one
+//!   piece either: the ribs of a round part have such normals too.
+//! - What is seen turning in front of the axis belongs to the part and pushes the limit out, and nothing still
+//!   can stand nearer to the axis than that.
+//!
+//! All of this is what the scanner sees in front of itself. The poses only give the axis, so a pass that drifts over
+//! several turns or slips for a while may look worse, but loses nothing of the part by this rule. It says nothing
+//! before two thirds of a turn: until then it may not have seen how far the part reaches.
 
-use crate::carve::FreeSpaceView;
-use glam::{DMat3, DVec3, IVec3, Mat4, Vec3};
+use glam::{DMat3, DVec3, Vec3, Vec4};
 use scancraft_core::Transform;
 use std::collections::HashMap;
 
@@ -46,37 +49,35 @@ const AXIS_UNTIL_DEG: f32 = 360.0;
 const FRAME_STEP_DEG: f32 = 1.2;
 const FRAME_STEP_MM: f32 = 5.0;
 const FRAME_POINTS: usize = 12_000;
-/// Frames whose view is asked are this far apart, degrees; as many as two turns give are kept.
-const VIEW_STEP_DEG: f32 = 2.4;
-const MOST_VIEWS: usize = 300;
+/// The poses that tell how steady the axis is are this far apart, degrees.
+const AXIS_STEP_DEG: f32 = 2.4;
 /// A turning thing would have moved this far, mm.
 const MOVED_MM: f32 = 30.0;
-/// How far off the poses may put a place in another frame, mm, within one window's turn and later: they
-/// drift by a few mm in a turn, not from one frame to the next. Only what is further behind the place,
-/// there and beside it, shows that nothing stands there.
-const OFF_SOON_MM: f32 = 5.0;
-/// A surface seen where it should be says that it turns only after this much of a turn: a flat board lies
-/// on itself longer.
-const THERE_DEG: f32 = 40.0;
-const OFF_LATER_MM: f32 = 15.0;
-/// Views that must look through a cell's places, and cells side by side that make a still thing.
-const PROOFS: u32 = 3;
-const TOGETHER: usize = 3;
-const TOGETHER_MM: f32 = 12.0;
-/// Without that proof ([`Stand::outside`]): this much further out than anything that turns, mm, and with
-/// normals so far off the direction to the axis (sine).
-const OUTSIDE_MM: f32 = 10.0;
-const FACES_AXIS: f32 = 0.35;
-/// Not with poses that have the axis so far from their mean (root mean square), mm.
-const MOST_SPREAD_MM: f32 = 3.0;
-/// How uneven a round thing may look: the scanner's cameras and projector stand beside each other, degrees.
-const EVEN_DEG: f32 = 15.0;
-/// In a whole turn what turns with the part comes by at so many of the 36 angles in front of the axis.
-const PASSES: u32 = 12;
+/// The turn before there is a limit, degrees.
+const LIMIT_FROM_DEG: f32 = 240.0;
+/// So many steady cells next to each other are looked at together.
+const TOGETHER: u32 = 3;
+/// From this share of a normal along the turn on, the surface is not round about the axis. (What turns and yet stays
+/// in a cell of 5 mm for four fifths of 40 degrees has less at 45 mm from the axis, where cells begin to count, and
+/// further out less still.)
+const ALONG_TURN: f32 = 0.2;
+/// Steady cells spread over this many degrees (rms), about a quarter of what they cover, show whether they are of a flat
+/// thing: 1 is flat, 0 round.
+const FLAT_FROM_DEG: f32 = 4.0;
+const FLAT_SLOPE: f32 = 0.5;
+/// Steady cells that go round the axis for this long in one piece may be a round part with ribs, degrees. (A flat wall
+/// 100 mm from the axis fills one radius for 50.)
+const ROUND_DEG: f32 = 60.0;
+/// The part reaches as far out as something came and went at so many angles.
+const PASSES: u32 = 3;
+/// Further round than this from the direction away from the scanner a thing is in front of the axis, degrees.
+const IN_FRONT_DEG: f32 = 100.0;
 /// The part ends this far before a still thing, mm.
 const CLEARANCE_MM: f32 = 5.0;
-/// A still thing also limits the heights this many cells above and below it.
+/// A still thing also limits the heights this many cells above and below it, where the part was not seen to reach
+/// within so many mm of it. (Its far end may turn over a low thing and be out of the picture in front.)
 const HEIGHT_REACH: usize = 2;
+const OVER_IT_MM: f32 = 30.0;
 /// The scanner stands still while the axis stays within this in front of it, mm and degrees.
 const AXIS_MOVED_MM: f32 = 8.0;
 const AXIS_TILTED_DEG: f32 = 3.0;
@@ -146,76 +147,22 @@ struct Frame {
     turn_deg: f32,
 }
 
-/// What one frame saw, kept through the pass.
-#[derive(Debug, Clone)]
-struct Witness {
-    pose: Transform,
-    to_sensor: Mat4,
-    view: FreeSpaceView,
-}
-
 /// A cell that held a point nearly all the time.
 #[derive(Debug, Clone)]
 struct Steady {
     /// Mean of its points and of their normals, sensor frame.
     at: Vec3,
     normal: Vec3,
-    /// Where one of the first and of the last frame that hit it is on the part (pass frame), and that pose.
-    on_part: [(Vec3, Transform); 2],
-    /// Views that looked through the places where they should be, and that saw a surface there.
-    through: u32,
-    there: u32,
-    /// Views that should have it in front of the axis.
-    asked: u32,
+    /// The turn it was found at, and whether it held one a whole window away from that too.
+    turn_deg: f32,
+    again: bool,
 }
 
-impl Steady {
-    /// `axis_y`: how far in front of the scanner the axis is.
-    fn ask(&mut self, w: &Witness, axis_y: f32) {
-        for (x, seen_from) in &self.on_part {
-            let p = w.to_sensor.transform_point3(*x);
-            let moved = p.distance(self.at);
-            let off = if angle_deg(seen_from, &w.pose) <= WINDOW_DEG { OFF_SOON_MM } else { OFF_LATER_MM };
-            if moved < 2.0 * off {
-                continue;
-            }
-            let far = angle_deg(seen_from, &w.pose) >= THERE_DEG;
-            self.asked += (far && p.y < axis_y) as u32;
-            let side = Vec3::X * off;
-            if [p, p - side, p + side].iter().all(|&q| w.view.sees_through(q, off)) {
-                self.through += 1;
-            } else if far && w.view.depth_at(p).is_some_and(|d| (d - p.y).abs() < OFF_SOON_MM) {
-                self.there += 1;
-            }
-        }
-    }
-
-    fn is_still(&self) -> bool {
-        self.through >= PROOFS && self.through * 4 >= self.there
-    }
-
-    /// Seen where a turning surface should be, again and again: in half of the views it should face at least.
-    fn turns(&self) -> bool {
-        self.there >= PROOFS && self.through * 5 <= self.there && self.asked <= self.there * 2
-    }
-}
-
-/// The points of one cell in one window: sums, and the frame and place of the first and the last of them.
 #[derive(Debug, Clone, Default)]
 struct Sum {
     at: Vec3,
     normal: Vec3,
     n: f32,
-    ends: [(usize, Vec3); 2],
-}
-
-impl Sum {
-    fn add(&mut self, frame: usize, p: Vec3, normal: Vec3) {
-        self.at += p;
-        self.normal += normal;
-        self.n += 1.0;
-        self.ends[1] = (frame, p);
-    }
 }
 
 /// A stretch of the pass in which the scanner stood in one place.
@@ -233,12 +180,9 @@ struct Stand {
     turned: (f32, f32),
     asked_at: f32,
     frames: Vec<Frame>,
-    witnesses: Vec<Witness>,
-    /// The pose of the last view asked.
-    asked_with: Option<Transform>,
+    /// Poses some way apart: where the axis is on the part in each.
+    poses: Vec<Transform>,
     steady: HashMap<[i32; 3], Steady>,
-    /// The parts of a turn ([`NEXT_WINDOW_DEG`] each) the windows saw, one bit each.
-    turns_seen: u32,
     /// The cells in front of the axis where something came and went: for each radius and height the
     /// angles, one bit each.
     came: Vec<u64>,
@@ -254,7 +198,7 @@ pub(crate) struct StillThings {
 impl StillThings {
     /// Takes the next stored frame. Returns the number of the stand it was made from, and from which
     /// radius on ([`beyond`](Self::beyond)) the answer of [`keeps`](Self::keeps) may have changed.
-    pub fn observe(&mut self, pose: &Transform, points: [&[(Vec3, Vec3)]; 2], view: Option<&FreeSpaceView>) -> (u8, Option<f32>) {
+    pub fn observe(&mut self, pose: &Transform, points: [&[(Vec3, Vec3)]; 2]) -> (u8, Option<f32>) {
         // The newest stand it fits; else one whose axis is not known yet. (So a frame placed wrong starts one
         // of its own, and the next goes back to where it belongs.)
         let n = self.stands.len();
@@ -270,7 +214,7 @@ impl StillThings {
                 *old = Stand { axis: old.axis, limit: old.limit.take(), ..Stand::new() };
             }
         }
-        let changed = self.stands[i].observe(pose, points, view);
+        let changed = self.stands[i].observe(pose, points);
         (tag, changed)
     }
 
@@ -281,6 +225,10 @@ impl StillThings {
     /// Whether `p` lies further from the axis of stand `tag` than `radius`.
     pub fn beyond(&self, tag: u8, p: Vec3, radius: f32) -> bool {
         self.limit(tag).is_some_and(|l| l.axis.place(p).0 > radius)
+    }
+
+    pub fn any(&self) -> bool {
+        !self.stands.is_empty()
     }
 
     pub fn limit(&self, tag: u8) -> Option<&StillLimit> {
@@ -306,10 +254,8 @@ impl Stand {
             turned: (0.0, 0.0),
             asked_at: 0.0,
             frames: Vec::new(),
-            witnesses: Vec::new(),
-            asked_with: None,
+            poses: Vec::new(),
             steady: HashMap::new(),
-            turns_seen: 0,
             came: vec![0; RADII * HEIGHTS],
             limit: None,
         }
@@ -323,7 +269,7 @@ impl Stand {
         now.place(axis.at).0 < AXIS_MOVED_MM && now.up.angle_between(axis.up).to_degrees() < AXIS_TILTED_DEG
     }
 
-    fn observe(&mut self, pose: &Transform, points: [&[(Vec3, Vec3)]; 2], view: Option<&FreeSpaceView>) -> Option<f32> {
+    fn observe(&mut self, pose: &Transform, points: [&[(Vec3, Vec3)]; 2]) -> Option<f32> {
         let first = *self.first.get_or_insert(*pose);
         if self.frames.last().is_some_and(|f| angle_deg(&f.pose, pose) < FRAME_STEP_DEG && f.pose.translation.distance(pose.translation) < FRAME_STEP_MM) {
             return None;
@@ -340,17 +286,8 @@ impl Stand {
                 self.turned = (self.turned.0.min(self.turn_deg), self.turned.1.max(self.turn_deg));
             }
         }
-        if let Some(view) = view {
-            if self.asked_with.is_none_or(|p| angle_deg(&p, pose) >= VIEW_STEP_DEG) {
-                self.asked_with = Some(*pose);
-                let w = Witness { pose: *pose, to_sensor: pose.inverse().to_mat4(), view: view.clone() };
-                if let Some(axis) = self.axis {
-                    self.steady.values_mut().for_each(|s| s.ask(&w, axis.at.y));
-                }
-                if self.witnesses.len() < MOST_VIEWS {
-                    self.witnesses.push(w);
-                }
-            }
+        if self.poses.last().is_none_or(|p| angle_deg(p, pose) >= AXIS_STEP_DEG) {
+            self.poses.push(*pose);
         }
         let axis = self.axis?;
         // Only the last window's points are needed again.
@@ -396,8 +333,8 @@ impl Stand {
         self.axis = at.is_finite().then(|| Axis { at: at.as_vec3(), up });
     }
 
-    /// Finds the cells that held a point nearly all the time in the last frames, and asks every view about
-    /// the new ones.
+    /// Finds the cells that held a point nearly all the time in the last frames, and those in front of the axis
+    /// where something came and went.
     fn window(&mut self, axis: Axis, turned_deg: f32) {
         // Angles are counted from the direction away from the scanner.
         let away = (axis.at - axis.up * axis.at.dot(axis.up)).normalize_or(Vec3::Y);
@@ -424,13 +361,15 @@ impl Stand {
         // (radius at which a turning thing has moved far enough)
         let r_min = (MOVED_MM / turned_deg.to_radians() / CELL_MM).ceil() as usize;
         let steady = |c: usize| held[c].count_ones() >= enough;
-        self.turns_seen = self.frames.iter().fold(self.turns_seen, |all, f| all | 1 << (f.turn_deg.rem_euclid(360.0) / NEXT_WINDOW_DEG) as u32);
         let mut sums: HashMap<u32, Sum> = HashMap::new();
-        for (i, (f, cells)) in self.frames.iter().zip(&cells).enumerate() {
+        for (f, cells) in self.frames.iter().zip(&cells) {
             for (&(p, normal), &c) in f.points.iter().zip(cells).filter(|(_, c)| **c != u32::MAX) {
                 let (c, r) = (c as usize, c as usize / ANGLES / HEIGHTS);
                 if r >= r_min && steady(c) {
-                    sums.entry(c as u32).or_insert_with(|| Sum { ends: [(i, p); 2], ..Default::default() }).add(i, p, normal);
+                    let sum = sums.entry(c as u32).or_default();
+                    sum.at += p;
+                    sum.normal += normal;
+                    sum.n += 1.0;
                 } else if facing(c) && (r < r_min || !beside(c).any(|c| held[c].count_ones() * 2 >= seen)) {
                     // (The edge of a still thing flickers.)
                     self.came[c / ANGLES] |= 1 << (c % ANGLES - ANGLES / 4);
@@ -440,100 +379,80 @@ impl Stand {
         // (In a fixed order: a rebuilt pass must give the same.)
         let mut sums: Vec<_> = sums.into_iter().collect();
         sums.sort_unstable_by_key(|(c, _)| *c);
-        for (_, Sum { at, normal, n, ends }) in sums {
+        for (_, Sum { at, normal, n }) in sums {
             let at = at / n;
-            let key = (at / CELL_MM).floor().as_ivec3().to_array();
-            if self.steady.contains_key(&key) {
-                continue;
-            }
-            let mut s = Steady { at, normal: normal / n, on_part: ends.map(|(i, p)| (self.frames[i].pose.transform_point3(p), self.frames[i].pose)), through: 0, there: 0, asked: 0 };
-            self.witnesses.iter().for_each(|w| s.ask(w, axis.at.y));
-            self.steady.insert(key, s);
+            self.steady.entry((at / CELL_MM).floor().as_ivec3().to_array()).or_insert(Steady { at, normal: normal / n, turn_deg: self.turn_deg, again: false });
         }
-    }
-
-    fn whole_turn(&self) -> bool {
-        self.turns_seen.count_ones() >= (360.0 / NEXT_WINDOW_DEG) as u32 - 1
-    }
-
-    /// Steady cells that no view could look through, because there is nothing behind them: they are still
-    /// as well when they stand further out than all that was ever seen turning (`turning_mm`) and are no
-    /// piece of a round thing. All that is seen of that one at a height and radius faces the axis, and in a
-    /// whole turn it lies evenly to both sides of the direction away from the scanner.
-    fn outside(&self, axis: &Axis, turning_mm: f32) -> Vec<Vec3> {
-        if turning_mm == 0.0 || !self.whole_turn() {
-            return Vec::new();
+        // Poses that slip let a window believe in a turn that was not there: once.
+        for s in self.steady.values_mut().filter(|s| !s.again && (s.turn_deg - self.turn_deg).abs() >= WINDOW_DEG) {
+            s.again = cell(s.at).is_some_and(|(r, h, a)| {
+                let c = (r * HEIGHTS + h) * ANGLES + a;
+                steady(c) || beside(c).any(steady)
+            });
         }
-        let away = (axis.at - axis.up * axis.at.dot(axis.up)).normalize_or(Vec3::Y);
-        let across = axis.up.cross(away);
-        // Of each cell: radius and height, the angle from the direction away from the scanner, whether it
-        // faces the axis.
-        let cells: Vec<(f32, f32, f32, bool, Vec3)> = self.steady.values().map(|s| {
-            let ((r, h), d) = (axis.place(s.at), s.at - axis.at);
-            let to_axis = s.normal.normalize_or_zero().dot(axis.up.cross(d).normalize_or_zero()).abs() < FACES_AXIS;
-            (r, h, d.dot(across).atan2(d.dot(away)).to_degrees(), to_axis, s.at)
-        }).filter(|c| c.0 > turning_mm + OUTSIDE_MM).collect();
-        let is_open = |p: Vec3| self.witnesses.iter().filter(|w| w.view.is_open(p, OFF_LATER_MM)).count() >= PROOFS as usize;
-        cells.iter().filter(|&c| {
-            let ring = || cells.iter().filter(|o| (o.0 - c.0).abs() <= CELL_MM && (o.1 - c.1).abs() <= 2.0 * CELL_MM);
-            let all = ring().count();
-            let (from, to) = ring().fold((c, c), |(from, to), o| (if o.2 < from.2 { o } else { from }, if o.2 > to.2 { o } else { to }));
-            let end = if from.2 + to.2 < 0.0 { from.4 } else { to.4 };
-            all >= TOGETHER
-                && (ring().filter(|o| o.3).count() * 2 < all
-                    || (from.2 + to.2).abs() > 2.0 * EVEN_DEG && is_open(end - 2.0 * across * (end - axis.at).dot(across)))
-        }).map(|c| c.4).collect()
     }
 
     /// Works out the limit; says from which radius on it is another one.
+    ///
+    /// Only what the scanner saw in front of itself counts here: poses that drift or slip make a pass worse, but must
+    /// not take away a part of it.
     fn set_limit(&mut self, axis: Axis) -> Option<f32> {
-        // The poses are not perfect: neither is the axis they give, nor do they all have it in one place.
-        let axes: Vec<Axis> = self.witnesses.iter().map(|w| axis.moved(&w.pose)).collect();
-        if axes.is_empty() {
+        let turned = self.turned.1 - self.turned.0;
+        if turned < LIMIT_FROM_DEG {
             return None;
         }
+        // The poses are not perfect: neither is the axis they give, nor do they all have it in one place.
+        let axes: Vec<Axis> = self.poses.iter().map(|w| axis.moved(w)).collect();
         let mean = Axis::mean(axes.iter().copied());
         let spread = (axes.iter().map(|a| mean.place(a.at).0.powi(2)).sum::<f32>() / axes.len() as f32).sqrt();
-        let mut still: HashMap<IVec3, usize> = HashMap::new();
-        for s in self.steady.values().filter(|s| s.is_still()) {
-            *still.entry(block(s.at)).or_default() += 1;
-        }
-        let together = |s: &Steady| around(block(s.at)).filter_map(|b| still.get(&b)).sum::<usize>();
-        let mut nearest = vec![f32::INFINITY; HEIGHTS];
-        let mut turning = vec![0.0f32; HEIGHTS];
-        let away = axis.at - axis.up * axis.at.dot(axis.up);
+        let away = (axis.at - axis.up * axis.at.dot(axis.up)).normalize_or(Vec3::Y);
+        let across = axis.up.cross(away);
+        // How far out the part was seen at each height: what came and went in front of the axis, at many angles (the
+        // badly seen edge of a still thing does so where that stands), and what was there all the time (it is round).
+        let mut reach: Vec<f32> = (0..HEIGHTS).map(|h| {
+            let at = |r: usize| (r.saturating_sub(1)..(r + 2).min(RADII)).flat_map(|r| (h.saturating_sub(1)..(h + 2).min(HEIGHTS)).map(move |h| r * HEIGHTS + h)).fold(0, |all, c| all | self.came[c]);
+            let furthest = (0..RADII).rev().find(|&r| self.came[r * HEIGHTS + h] != 0 && at(r).count_ones() >= PASSES);
+            furthest.map_or(0.0, |r| (r + 1) as f32 * CELL_MM)
+        }).collect();
+        // The steady cells behind the axis and beside it by radius and height.
+        let mut bands = vec![Band::default(); RADII * HEIGHTS];
         for s in self.steady.values() {
             let (r, h) = axis.place(s.at);
-            let Some(h) = height_cell(h) else { continue };
-            // (Only in front of the axis: behind it a flat board looks round where it is nearest.)
-            if s.turns() && (s.at - axis.at).dot(away) < 0.0 {
-                turning[h] = turning[h].max(r + CELL_MM);
-            } else if s.is_still() && together(s) >= TOGETHER {
-                nearest[h] = nearest[h].min(r);
+            let (Some(h), d) = (height_cell(h), s.at - axis.at) else { continue };
+            let deg = d.dot(across).atan2(d.dot(away)).to_degrees();
+            if deg.abs() > IN_FRONT_DEG {
+                reach[h] = reach[h].max(r + CELL_MM);
+                continue;
+            }
+            let Some(band) = bands.get_mut((r / CELL_MM) as usize * HEIGHTS + h).filter(|_| s.again) else { continue };
+            // A round thing about the axis has no normal that points along its turn.
+            let along = s.normal.dot(axis.up.cross(d).normalize_or_zero());
+            band.cells += 1;
+            band.not_round += (along.abs() >= ALONG_TURN) as u32;
+            band.line += Vec4::new(deg.to_radians(), along, deg.to_radians() * along, deg.to_radians().powi(2));
+            band.angles |= 1 << ((deg + 180.0) / CELL_DEG) as u32;
+            band.nearest = band.nearest.min(r);
+        }
+        let mut nearest = vec![f32::INFINITY; HEIGHTS];
+        for r in 0..RADII {
+            for h in 0..HEIGHTS {
+                // (Nothing still stands where the part was seen, nor nearer to the axis than that.)
+                if bands[r * HEIGHTS + h].cells == 0 || bands[r * HEIGHTS + h].nearest < reach[h] {
+                    continue;
+                }
+                let around = (r.saturating_sub(1)..(r + 2).min(RADII)).flat_map(|r| (h.saturating_sub(2)..(h + 3).min(HEIGHTS)).map(move |h| r * HEIGHTS + h));
+                let all = around.fold(Band::default(), |a, c| a.with(&bands[c]));
+                if all.cells >= TOGETHER && (all.not_round * 2 >= all.cells || all.is_flat()) && longest_run(all.angles) as f32 * CELL_DEG < ROUND_DEG {
+                    nearest[h] = nearest[h].min(bands[r * HEIGHTS + h].nearest);
+                }
             }
         }
-        // With the furthest thing in front of the axis that came and went, at each height. What turns does so at
-        // many angles; the badly seen edge of a still thing only where that stands.
-        let reach: Vec<f32> = (0..HEIGHTS).map(|h| {
-            let at = |r: usize| (r.saturating_sub(1)..(r + 2).min(RADII)).flat_map(|r| (h.saturating_sub(1)..(h + 2).min(HEIGHTS)).map(move |h| r * HEIGHTS + h)).fold(0, |all, c| all | self.came[c]);
-            let furthest = (0..RADII).rev().find(|&r| self.came[r * HEIGHTS + h] != 0 && (!self.whole_turn() || at(r).count_ones() >= PASSES));
-            furthest.map_or(0.0, |r| (r + 1) as f32 * CELL_MM).max(turning[h])
-        }).collect();
-        let outside = if spread < MOST_SPREAD_MM { self.outside(&axis, reach.iter().copied().fold(0.0, f32::max)) } else { Vec::new() };
-        for at in outside {
-            let (r, h) = axis.place(at);
-            if let Some(h) = height_cell(h) {
-                nearest[h] = nearest[h].min(r);
-            }
-        }
-        let turned = (self.turned.1 - self.turned.0).min(180.0).to_radians();
-        let doubt = spread + 0.5 / (0.5 * turned).sin();
+        let doubt = 2.0 * spread + 0.5 / (0.5 * turned.min(180.0).to_radians()).sin();
         let radius_mm: Vec<f32> = (0..HEIGHTS)
             .map(|h| {
-                let near = h.saturating_sub(HEIGHT_REACH)..(h + HEIGHT_REACH + 1).min(HEIGHTS);
-                let limit = nearest[near].iter().copied().fold(f32::INFINITY, f32::min) - CLEARANCE_MM;
-                // What was seen turning belongs to the part, and what comes and goes may.
-                limit.max(reach[h]) + doubt
+                let beside = nearest[h.saturating_sub(HEIGHT_REACH)..(h + HEIGHT_REACH + 1).min(HEIGHTS)].iter().copied().fold(f32::INFINITY, f32::min);
+                let limit = if reach[h] + OVER_IT_MM < beside { beside } else { nearest[h] };
+                (limit - CLEARANCE_MM).max(reach[h]) + doubt
             })
             .collect();
         let limit = StillLimit { axis: mean, radius_mm };
@@ -547,14 +466,53 @@ impl Stand {
     }
 }
 
-/// The block of [`TOGETHER_MM`] a place is in, and the blocks around one. (Cells far from the axis are
-/// some 12 mm wide.)
-fn block(p: Vec3) -> IVec3 {
-    (p / TOGETHER_MM).floor().as_ivec3()
+/// The steady cells of a radius and height.
+#[derive(Debug, Clone, Copy)]
+struct Band {
+    cells: u32,
+    not_round: u32,
+    /// Where they are, one bit for each [`CELL_DEG`].
+    angles: u128,
+    nearest: f32,
+    /// Sums over the cells for a line through (angle, share of the normal along the turn): x, y, x y and x x.
+    line: Vec4,
 }
 
-fn around(b: IVec3) -> impl Iterator<Item = IVec3> {
-    (0..27).map(move |n| b + IVec3::new(n / 9, n / 3 % 3, n % 3) - 1)
+impl Default for Band {
+    fn default() -> Self {
+        Self { cells: 0, not_round: 0, angles: 0, nearest: f32::INFINITY, line: Vec4::ZERO }
+    }
+}
+
+impl Band {
+    fn with(self, other: &Self) -> Self {
+        Self {
+            cells: self.cells + other.cells,
+            not_round: self.not_round + other.not_round,
+            angles: self.angles | other.angles,
+            nearest: self.nearest.min(other.nearest),
+            line: self.line + other.line,
+        }
+    }
+
+    /// Whether the cells are of one surface that does not bend round the axis: on a round one the normals turn with
+    /// the angle and none has a share along the turn, on a flat one the share grows as fast as the angle.
+    fn is_flat(&self) -> bool {
+        let (n, [x, y, xy, xx]) = (self.cells as f32, self.line.to_array());
+        let spread = xx / n - (x / n).powi(2);
+        spread.sqrt() >= FLAT_FROM_DEG.to_radians() && (xy / n - x * y / (n * n)) / spread >= FLAT_SLOPE
+    }
+}
+
+/// The most bits next to each other, a single missing one between them ignored.
+fn longest_run(bits: u128) -> u32 {
+    let mut bits = bits | (bits << 1 & bits >> 1);
+    let mut n = 0;
+    while bits != 0 {
+        bits &= bits << 1;
+        n += 1;
+    }
+    n
 }
 
 /// Whether a cell (its place in the lists of all) is in front of the axis, and the cells next to it.

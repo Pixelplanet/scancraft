@@ -268,6 +268,9 @@ pub struct SurfaceModel {
     stand: u8,
     left_out: usize,
     new_limit: Option<StillLimit>,
+    /// Frames without the rule were inserted; the model holds points of more than one stand, or of such frames too.
+    plain_frames: bool,
+    stands_mixed: bool,
 }
 
 const CARVE_BLOCK: usize = 256;
@@ -310,6 +313,8 @@ impl SurfaceModel {
             stand: 0,
             left_out: 0,
             new_limit: None,
+            plain_frames: false,
+            stands_mixed: false,
         }
     }
 
@@ -323,18 +328,22 @@ impl SurfaceModel {
     }
 
     /// The next frame to be inserted ([`insert_frame`](Self::insert_frame)) was made at `pose` (its
-    /// points, the fill and the view in the sensor frame). `leave_out_still`: of a part on a turntable, without what
+    /// points and the fill in the sensor frame). `leave_out_still`: of a part on a turntable, without what
     /// stands still around it.
-    pub(crate) fn next_frame(&mut self, leave_out_still: bool, pose: &scancraft_core::Transform, points: [&[(Vec3, Vec3)]; 2], view: Option<&crate::FreeSpaceView>) {
+    pub(crate) fn next_frame(&mut self, leave_out_still: bool, pose: &scancraft_core::Transform, points: [&[(Vec3, Vec3)]; 2]) {
         self.stand = 0;
         if !leave_out_still {
+            self.stands_mixed |= self.still.any();
+            self.plain_frames = true;
             return;
         }
         let _s = scancraft_core::prof::span("fusion.still");
-        let (stand, changed) = self.still.observe(pose, points, view);
+        let (stand, changed) = self.still.observe(pose, points);
         self.stand = stand;
+        self.stands_mixed |= stand != 1 || self.plain_frames;
         let Some(from) = changed else { return };
-        self.new_limit = self.still.limit(stand).cloned();
+        // (A live view has no stands: it can only be told of a limit that holds for all it shows.)
+        self.new_limit = self.still.limit(stand).filter(|_| !self.stands_mixed).cloned();
         let size = self.voxel_mm * self.filter.coarse_voxels.max(1) as f32;
         let outside: Vec<u32> = (self.coarse_index.iter())
             .filter(|(k, _)| self.still.beyond(stand, (Vec3::new(k[0] as f32, k[1] as f32, k[2] as f32) + 0.5) * size, from - 2.0 * size))
@@ -343,7 +352,7 @@ impl SurfaceModel {
         outside.into_iter().for_each(|cell| self.mark_dirty(cell));
     }
 
-    /// The limit of the part, when it is a new one since the last call.
+    /// The limit of the part, when it is a new one since the last call and holds for all that was handed out.
     pub(crate) fn take_new_limit(&mut self) -> Option<StillLimit> {
         self.new_limit.take()
     }
@@ -951,6 +960,9 @@ impl SurfaceModel {
                     if info.reported {
                         withdrawn = true;
                         self.withdrawn_pending = self.withdrawn_pending.saturating_add(1);
+                        // (Not what a new limit takes away: the consumer drops that itself ([`take_new_limit`]
+                        // (Self::take_new_limit)), and gets it again should the limit widen.)
+                        info.reported = !left_out || self.stands_mixed;
                     }
                 }
             }

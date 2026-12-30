@@ -1822,7 +1822,9 @@ impl Tracker {
     }
 
     /// The part's limit found that way, when there is a new one since the last call: of the points already
-    /// handed out ([`take_new_points`](Self::take_new_points)), those it does not keep are left out now.
+    /// handed out ([`take_new_points`](Self::take_new_points)), those it does not keep are left out now, and come
+    /// again should a later one keep them. Nothing once the scanner was moved in the pass, or the rule switched: then
+    /// no single limit holds for all points, and only [`fused_points`](Self::fused_points) is without what stands still.
     pub fn take_still_limit(&self) -> Option<StillLimit> {
         self.fused.take_new_limit()
     }

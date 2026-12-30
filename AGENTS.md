@@ -1819,3 +1819,10 @@ driver 71 + revopoint 213, app 1013 passed, Windows cross-check exit 0. No Windo
   fallback beside the proposal layer, vertex shading while it shows). Known limits (steps under ~0.3 mm, slot gaps over ~10 mm at the
   default widest, walls thinner than the height tolerance) are stated in the report. Full workspace suite and the Windows cross-check
   green; simulator and synthetic only, no real scanner or window.
+- 2026-12-30 (laptop, branch `agent/still-earlier`) — **What stands still is left out earlier in the turn, and more safely**
+  (`docs/reports/2026-12-30-still-crop.md`, sections 1, 6 and 7). A review of the rule found four ways to lose surface of the part
+  (black dishes, drift over several turns, slipped poses, an arm over a low thing). The proofs from poses are gone: only the axis comes
+  from the poses, and what decides is seen in front of the scanner (a surface that stays at one place though its normal points along the
+  turn, or that is flat, in two separate stretches of 40 degrees). It acts from 240 degrees of tracked turn on. 1,000 random made-up passes
+  and the real recordings lose no point of the part; most of the surroundings go in all but the badly tracked ones. The live view gets
+  points back when the limit widens; Isolate Object's labels know the switch. No live scan with it yet.

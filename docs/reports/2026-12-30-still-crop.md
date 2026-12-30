@@ -4,9 +4,9 @@ The real turntable is black and seen at a flat angle: no plane is found, nothing
 beside it is fused at every pose of the part. Now a turntable pass without a found region leaves that out by itself.
 Only what is **fused, shown and saved** changes; tracking is the same to the last digit.
 
-**In short:** on the simulator the background goes from 84 to about 20 % of the cloud (Hybrid HD) and from 94 to about 12 % (Full-field HD, where the tracker held) at 0.5 and
-1 degree a frame, and not one point of the part is taken, in the simulator or in 168 passes of made-up parts. It
-needs most of a whole turn that is tracked. It was not tried on a real recording.
+**In short:** on seven of eight real recordings 94.7 to 100 % of what is far from the part goes in a pass of about 260 degrees or more (87 % in a badly tracked one), and not
+one point of the part is taken (section 6). The first version (sections 2 to 4) needed a whole turn and could cut a part whose poses drifted; section 7 says what a review found and what
+changed. Section 1 describes the rule as it is now.
 
 ## 1. How it works (`crates/scancraft-slam/src/still.rs`)
 
@@ -14,13 +14,13 @@ needs most of a whole turn that is tracked. It was not tried on a real recording
 2. The last 40 degrees of turn are sorted into **cells** round the axis (5 mm x 5 mm x 5 degrees, in front of the scanner), again every 20
    degrees. A cell that held a point in 80 % of that turn, where a turning thing would have moved 30 mm, is *steady*. That is
    not yet *still*: the wall of a round part looks the same.
-3. A steady cell is still
-   - by **proof**: three other frames look through the place where its surface would be had it turned with the part, or
-   - from the **outside**, after a whole turn: it stands 10 mm further out than all that was ever seen turning, and is no piece
-     of a round thing. Its surface does not face the axis, or it lies unevenly to both sides of it although the other side is
-     in open view.
-4. The nearest still cell less 5 mm limits the part at its height and 10 mm above and below. What was seen turning or passing in front of the axis pushes the limit
-   out again, and so does the doubt about the axis.
+3. Steady cells that lie together (one radius and height, 15 mm x 25 mm) are *still* when half of them have a normal that points along the turn by
+   0.2 or more, or when their normals do not turn with the angle (a wall square to the axis), and when they do not go round the axis for 60 degrees or more in one
+   piece. Something that turns and yet stays in a cell must be round about the axis there, so it has no such normals; the ribs of a round part have, but go round
+   it. A cell counts only when it was steady in two stretches of 40 degrees that do not overlap: poses that slip make one stretch look like a turn that was not there.
+4. The nearest still cell less 5 mm limits the part at its height and, where the part was not seen to come within 30 mm of it, 10 mm above and below.
+   What was seen passing in front of the axis belongs to the part: it pushes the limit out again, and nothing still can stand nearer than that. So does the doubt about
+   the axis. There is no limit before 240 degrees of turn.
 5. Fused points beyond the limit are **hidden, not deleted**. What was fused before the limit was known goes out once, when it is.
    Stored frames keep all their points, so undo, Continue Pass, saving and switching it off work on the full data.
 6. A scanner that is moved starts a new "stand" with its own axis and limit.
@@ -30,10 +30,7 @@ still around the part is left out", in place of the warning that no table was fo
 session's record says whether the rule was on. Recordings and projects without that entry replay and open as they were made; Track Again
 uses the setting of today.
 
-The prototype's third condition ("its ring never held a point on the side facing the scanner") was **not** taken over: on the made-up scenes it
-took a whole black mug that is white inside, since only the back wall of such a mug is ever seen.
-
-## 2. Before and after
+## 2. Before and after (first version)
 
 Simulator (`dark_platter`, `MOCK_STILL_THINGS`: board, bar, post, box and ledge), a whole turn, noise seeds 0-4. Share of the finished cloud
 that is background, %. A vase off the centre is on the platter: the tracker loses the simulator's usual part beside still things.
@@ -67,7 +64,7 @@ Reproduce: `cargo test --release -p scancraft-pipeline --test still_things -- --
 **With a found region** the pass stays as it is. The rule would have left out 0 points there: the region already leaves no background
 in that scene.
 
-## 3. It costs no part surface
+## 3. It costs no part surface (first version; the same tests run now)
 
 `still_tests.rs` measures depth on made-up parts (15: cylinders, cup, bowl, ring, off-centre parts, overhangs, a thin arm, a rod on the axis, a half shell, a black
 mug and a black dish that are white inside, a light platter) with still things around them. Points of the part taken: **0 of 754 804, in 168 passes**.
@@ -96,7 +93,7 @@ asked for (three cells together, the wider margin). What was seen *turning* push
 number with what passes. The limit on the drift and the choice of the stand fail their test too when taken back.
 (Most of these runs were made before the last two changes, drift limit and choice of the stand; the ones about wrong poses after them.)
 
-## 4. Cost
+## 4. Cost (first version)
 
 On an idle machine of 8 cores, one pass at a time, 0.5 to 1.2 ms per *stored* frame for the rule itself (at 0.5 degrees a frame only every second frame is stored: 0.6
 ms per frame). Rebuilding a whole pass with and without the rule, everything counted: 0.3 to 0.9 ms more per frame. It runs
@@ -104,10 +101,63 @@ on the fusion thread, not in tracking.
 
 ## 5. Left open and not tested
 
-- **No real recording was used**, and no scanner. The numbers of the real case (98 % background) must be checked there first.
-- Two still things at the same distance left and right of the axis look like a ring, and stay.
-- Less than about 340 degrees of tracked turn: only what is proven goes. In the simulator that is roughly half of it.
+- No live scan with the rule yet; real recordings are in section 6.
+- Less than 240 degrees of tracked turn: nothing goes.
+- What is seen only in part of the turn, since the part hides it, and thin things in a pass with few stored frames (one every 4 degrees) often stay.
+- What stands within about 30 mm of the reach of the part, or where something came and went in front of the axis, stays near that height.
+- Once the scanner was moved within a pass, or the switch changed between two sessions, the live view keeps what it showed; Stop shows the pass without it.
 - When a region is found late, the frames before it keep the rule and the frames after it do not have it.
 - After 255 stands (a scanner that never rests) points are always shown.
 - The published recordings were not replayed with the rule.
-- `still::tests` takes about 3 minutes on 8 cores.
+
+## 6. Real recordings (same day, private)
+
+Hybrid HD over USB, the black turntable, no platter found in any of them. "Part" is what lies within 105 mm of the turning axis: the part and the platter's
+stickers. The first version was tried in a headless replay of whole passes, the rule as it is now on every stored frame of the same replays. Tracking is the same to the last digit
+with and without the rule.
+
+| recording | tracked turn, degrees | axis wanders, mm rms | first version: points before -> after | now, at the end: gone at 105-160 mm / beyond | the same at about 260 degrees | part points taken, both |
+| --- | --- | --- | --- | --- | --- | --- |
+| C2 | 316 | 0.4 | nothing | 99.1 / 99.9 % | the same | 0 |
+| C60 | 256 | 0.4 | nothing | 99.3 / 96.2 % | the same | 0 |
+| C3 | 718 | 0.6 | 1,896,442 -> 54,518 | 98.7 / 100 % | 73.0 / 82.4 % (282 degrees: 95.6 / 99.0 %) | 0 |
+| XC | 897 | 1.8 | 1,745,502 -> 82,176 | 99.2 / 100 % | 98.5 / 100 % | 0 |
+| XFs | 379 | 0.4 | 1,435,850 -> 77,507 | 98.8 / 100 % | 98.9 / 100 % | 0 |
+| F75 | 321 | 1.1 | 2,351,577 -> 1,779,424 | 99.0 / 96.2 % | 99.0 / 97.0 % | 0 |
+| turn2 | 259 | 1.0 | nothing | 75.8 / 94.7 % | the same | 0 |
+| F3 | 661 | 12.6 | nothing | 0 / 86.7 % | 60.8 / 94.0 % | 0 |
+
+Whole passes replayed with the rule as it is now (points before -> after, poses the same, nothing gone within 130 mm of the axis): C2 1,499,653 -> 51,745, C60 1,870,222 -> 94,854,
+F2 (298 degrees, axis 3.7 mm) 1,385,630 -> 72,589, XCs (379 degrees) 1,368,212 -> 78,616.
+
+- The first version did nearly nothing below 340 degrees (C2, C60, F75, turn2) and nothing with an axis that wanders by more than 3 mm (F2, F3).
+- F3 is a badly tracked pass: the poses put the still things at many places between 105 and 160 mm, inside the limit with its doubt.
+
+## 7. After the review (same day)
+
+A review with its own made-up passes found that the first version could take part of the part:
+
+| what | cause | now |
+| --- | --- | --- |
+| a dish, black outside and white inside, with one side in shadow lost 69 % | places that gave no depth counted as open view | that way of telling is gone |
+| 22 - 31 % of a round part lost after more than one turn with 5 - 6 mm of drift a turn | a proof compared places on the part over several turns | no proof from poses any more; only the axis comes from them |
+| 8 - 33 % lost when the poses slipped by 15 - 35 degrees for a while | the same | the same, and two stretches of turn are needed |
+| 0.4 - 3 % of an arm lost over a low still thing | the still thing's limit reaches 10 mm up, and the arm was seen at too few angles or never in front | step 4: not where the part comes within 30 mm |
+| a limit from before Undo was handed to the live view | not cleared | cleared |
+| points did not come back into the live view when the limit widened | they counted as handed out | handed out again |
+| 13 ms a frame after 3,000 frames | every open cell asked every view | gone: linear, 0.3 to 0.9 s for a whole pass of 400 to 800 stored frames |
+| labels of Isolate Object were reused for a pass with the rule switched | the switch was not in their key | it is |
+
+On the simulator (vase 30 mm off the axis, 400 degrees, 2 degrees a frame) the background goes from 46,100 to 5,100 points in Hybrid HD, Color and from 104,200 to 33,200 in
+Full-field HD, Color, no point of the part with it. At 4 degrees a frame, which section 2 has too, it now does next to nothing there: the vase hides the board half of the time, and a narrow
+picture seldom holds a cell twice. The proof from other frames and the comparison of both sides are **removed**. What decides now is only seen in front of the scanner: whether the
+surface that stays at one place is round about the axis.
+
+**Made-up passes** (`many_made_up_passes`): any number gives a pass with one of 36 parts (also pieces of dishes that are black outside, ribbed, oval, off-centre and
+tilted ones, gears, blades), a room, wall, post, box or low block around it, 235 to 800 degrees of turn, a projector beside the camera, and poses that drift, wander or slip by 28 degrees.
+1,000 passes (3000 to 3999): none loses a point of the part. Of what stands around the part 23 % go in passes of up to 260 degrees, 91 % up to 350 and 85 % above (many of them drift or slip).
+
+Every safeguard was taken out once, on 200 random passes (2000 to 2199, before the two stretches and the flat walls came in). Passes that lose something of the part: "nothing still
+nearer than the part was seen" 8 (up to 19.6 %), the doubt about the axis 3 (up to 0.5 %), the normals 1 (0.1 %), none for the others alone. On passes made for them: "not where the part comes within 30 mm" 6 of
+23 with a blade or arm (up to 1.7 %), normals and ribs together up to 90 %, the part's reach together with either of its neighbours 6 to 20 %, and one stretch instead of two 1.6 % (an arm, 28 degrees
+of slip). 26 of these passes are a test (`made_up_passes_lose_nothing_of_the_part`).
