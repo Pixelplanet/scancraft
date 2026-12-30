@@ -2375,9 +2375,12 @@ struct RegionEstimate {
 /// windowed estimate stays whenever it found a disc: points from outside the window must not
 /// move a region that already works, because a changed region can tip a fragile track
 /// (measured on the tracking benchmark, feature-table-slow seed 5). The retry wins only when
-/// it found a disc, or its plane lies distinctly nearer along the normal (the platter's near
-/// rim, cut off by the window, is what tips the plane from the table onto the disc top, 4.28),
-/// and only as a small correction onto the platter — see the plausibility bounds in the code.
+/// it verified a disc rim of its own: the estimate raises its plane onto a disc top only
+/// through that verified fit (step 3 of [`region_on_plane`]), and the verification is what
+/// separates the platter's top from a part's own top face. A retry whose plane merely lies
+/// nearer, without a verified disc, is refused — measured on a low, wide part close to the
+/// scanner, the plane fit tipped onto the part's top and the region cropped the part away
+/// (coverage 94 -> 19 %; review finding 1 of `docs/reports/2026-12-29-turntable-region.md`).
 fn pick_estimate(windowed: Option<RegionEstimate>, full: Option<RegionEstimate>) -> Option<RegionEstimate> {
     let (Some(w), Some(f)) = (&windowed, &full) else {
         // Never take the retry when the windowed points found nothing: the old behaviour then
@@ -2388,21 +2391,22 @@ fn pick_estimate(windowed: Option<RegionEstimate>, full: Option<RegionEstimate>)
     if w.disc_radius_mm.is_some() {
         return windowed;
     }
-    // The retry may only make a small correction onto the platter: the plane a little nearer
-    // (the disc top above the table or desk, at most MAX_DISC_TOP_MM), the centre onto the
-    // axis, the normal unchanged. A bigger jump is the retry latching onto the part's own top
-    // face or the scene around it instead of the platter (measured on parts wider than the
-    // platter: coverage 76 -> 3 %, background 41 -> 99 %).
+    if f.disc_radius_mm.is_none() {
+        return windowed;
+    }
+    // The retry verified a disc and raised its plane onto that disc's top, and its centre is
+    // that disc's centre; the windowed plane is unverified. A windowed plane lying *nearer*
+    // than the verified disc top stands on something above the platter (a part's top, or a
+    // tilted mix of disc and table — 4.28 with noise), so no lower rise bound is applied:
+    // the verified disc wins (review finding 2). Still refused: a retry tilted against the
+    // windowed plane (near points must not turn the plane), a disc top far above the
+    // windowed plane, and a centre jump — the retry latching onto something that is not the
+    // platter (measured on parts wider than the platter: coverage 76 -> 3 %).
     let parallel = w.region.normal.dot(f.region.normal) > 3.0f32.to_radians().cos();
     let rise = f.region.offset - w.region.offset;
-    let plane_ok = rise > -2.0 && rise < MAX_DISC_TOP_MM;
     let shift = f.region.center - w.region.center;
     let in_plane = (shift - w.region.normal * shift.dot(w.region.normal)).length();
-    let plausible = parallel && plane_ok && in_plane <= 60.0;
-    if f.disc_radius_mm.is_some() && plausible {
-        return full;
-    }
-    if plausible && rise > 5.0 {
+    if parallel && rise < MAX_DISC_TOP_MM && in_plane <= 60.0 {
         return full;
     }
     windowed
@@ -4978,7 +4982,10 @@ mod tests {
     /// Open-issues 4.28: the capture window's near limit can cut the platter's near rim (here the
     /// sensor stands 260 mm away and the rim lies ~200 mm off, inside the 250 mm near limit).
     /// The estimate that also pools the depth outside the window finds the disc; without it the
-    /// plane lands on the table below or the radius runs out past the disc.
+    /// plane lands on the table below or the radius runs out past the disc. For the support
+    /// search this holds only when the disc verifies as a dominant layer above the plane — a
+    /// plane that tips onto the disc top directly verifies no rim there and is refused (see
+    /// the test body).
     #[test]
     fn the_region_estimate_sees_the_platter_rim_outside_the_capture_window() {
         let target = Vec3::new(0.0, 0.0, 35.0);
@@ -5020,12 +5027,30 @@ mod tests {
             let wide = run(Some((125.0, 500.0)));
             let seen = |r: &Option<TurntableRegion>| r.as_ref().map(|r| (plane_z(r), r.radius_mm));
             assert!(!on_disc(&old), "support {support}: the old estimate unexpectedly found the disc: {:?}", seen(&old));
-            assert!(on_disc(&wide), "support {support}: the wide estimate missed the disc: {:?}", seen(&wide));
+            if support {
+                // The support search verifies a disc only as a dominant layer *above* its plane
+                // (`dominant_disc`); when its plane tips onto the disc top directly, no rim is
+                // verified, and a retry without a verified disc is refused (review finding 1:
+                // an unverified nearer plane can be a part's own top). The windowed estimate
+                // stands — conservative, no part surface cut. The dense search verifies the rim
+                // on the plane itself (`lowest_disc`) and moves onto the disc.
+                assert_eq!(
+                    seen(&wide),
+                    seen(&old),
+                    "support: the unverified retry moved the region: {:?} -> {:?}",
+                    seen(&old),
+                    seen(&wide)
+                );
+            } else {
+                assert!(on_disc(&wide), "dense: the wide estimate missed the disc: {:?}", seen(&wide));
+            }
         }
     }
 
     /// Each arm of `pick_estimate`, with the numbers measured on the tracking benchmark
-    /// (noise seed 5) and in `the_region_estimate_sees_the_platter_rim_outside_the_capture_window`.
+    /// (noise seed 5), in `the_region_estimate_sees_the_platter_rim_outside_the_capture_window`,
+    /// in the `region_probe` low-wide scenes (review finding 1) and in 4.28 with noise
+    /// (review finding 2); see `docs/reports/2026-12-29-turntable-region.md`, "After the review".
     #[test]
     fn the_region_fallback_keeps_a_working_windowed_estimate() {
         let estimate = |disc: Option<f32>, offset: f32, normal: Vec3| RegionEstimate {
@@ -5055,12 +5080,32 @@ mod tests {
         let w = estimate(None, -217.04, up);
         let f = estimate(Some(103.3), -209.05, up);
         assert_eq!(pick_estimate(Some(w), Some(f)).unwrap().disc_radius_mm, Some(103.3));
-        // No disc from either, but the retry's plane lies distinctly nearer along the normal:
-        // the near rim tipped it from the table onto the disc top (support search, plane 15 mm
-        // higher). The retry wins.
+        // No disc from either, and the retry's plane lies distinctly nearer: refused. The plane
+        // fit tipped onto a higher surface without a verified rim, and that surface can be the
+        // part's own top — measured on a low, wide part close to the scanner (region_probe
+        // low75x24, Marker seed 5: windowed -179.52 against the part top -147.28, rise 32.2 mm,
+        // centre 28.5 mm in-plane; the old rule took the retry and cropped the part, coverage
+        // 94 -> 19 %). The unit-test scene below (support search, plane 15 mm higher onto the
+        // disc top, no rim verified) is refused the same way: an unverified plane never wins.
         let w = estimate(None, -184.26, up);
         let f = estimate(None, -169.25, up);
-        assert_eq!(pick_estimate(Some(w), Some(f)).unwrap().region.offset, -169.25);
+        assert_eq!(pick_estimate(Some(w), Some(f)).unwrap().region.offset, -184.26);
+        let at = |disc: Option<f32>, offset: f32, centre: Vec3, normal: Vec3| {
+            let mut e = estimate(disc, offset, normal);
+            e.region.center = centre;
+            e
+        };
+        let w = at(None, -179.52, Vec3::new(32.8, 286.4, 0.0), up);
+        let f = at(None, -147.28, Vec3::new(61.2, 268.2, 0.0), up);
+        assert_eq!(pick_estimate(Some(w), Some(f)).unwrap().region.offset, -179.52);
+        // A verified disc in the retry wins even when the unverified windowed plane lies nearer:
+        // that plane stands on something above the platter (4.28 with noise, seed 5 at 780 ms:
+        // the windowed plane tilted 2.4 degrees through disc and table lies 9.7 mm nearer than
+        // the retry's verified disc, R 104.7 on the axis; the old lower rise bound threw the
+        // disc away and kept the tilted plane, region R 113, centre 35 mm off).
+        let w = at(None, -139.18, Vec3::new(-18.2, 269.3, 0.0), up);
+        let f = at(Some(104.7), -148.91, Vec3::new(0.0, 296.1, 0.0), up);
+        assert_eq!(pick_estimate(Some(w), Some(f)).unwrap().disc_radius_mm, Some(104.7));
         // No disc from either and the plane did not move: the windowed estimate stays
         // (feature-table-slow: offsets -216.99 and -217.01, a fragile track that a changed
         // region tipped into a slide).
@@ -5071,7 +5116,7 @@ mod tests {
         // must not turn the plane.
         let tilted = Vec3::new(0.2, 0.0, 0.98).normalize();
         let w = estimate(None, -184.26, up);
-        let f = estimate(None, -169.25, tilted);
+        let f = estimate(Some(103.0), -169.25, tilted);
         assert_eq!(pick_estimate(Some(w), Some(f)).unwrap().region.offset, -184.26);
         // No retry (no depth outside the window was pooled): the windowed answer stands. A
         // failed windowed estimate is not replaced by the retry either: the old behaviour is
@@ -5087,23 +5132,19 @@ mod tests {
         // the table), a plane lower (wide95 Marker seed 5: 8.5 mm below, tilted 12 degrees)
         // and a centre jump (wide115 Hybrid HD seed 5: 129 mm across the part top) are all
         // refused, each measured to cut the part (coverage 76 -> 3 %, 75 -> 2 %, 67 -> 2 %).
-        let at = |offset: f32, centre: Vec3, normal: Vec3| {
-            let mut e = estimate(None, offset, normal);
-            e.region.center = centre;
-            e
-        };
-        let w = at(-8.0, Vec3::new(15.5, -63.0, 0.0), up);
-        let f = at(60.0, Vec3::new(-0.2, 160.0, 0.0), up);
+        let w = at(None, -8.0, Vec3::new(15.5, -63.0, 0.0), up);
+        let f = at(Some(100.0), 60.0, Vec3::new(-0.2, 160.0, 0.0), up);
         assert_eq!(pick_estimate(Some(w), Some(f)).unwrap().region.offset, -8.0);
-        let w = at(-8.0, Vec3::new(17.6, -60.9, 0.0), up);
-        let f = at(-16.5, Vec3::new(5.4, 137.2, 0.0), Vec3::new(0.2, 0.0, 0.98).normalize());
+        let w = at(None, -8.0, Vec3::new(17.6, -60.9, 0.0), up);
+        let f = at(Some(100.0), -16.5, Vec3::new(5.4, 137.2, 0.0), Vec3::new(0.2, 0.0, 0.98).normalize());
         assert_eq!(pick_estimate(Some(w), Some(f)).unwrap().region.offset, -8.0);
-        let w = at(60.0, Vec3::new(-65.6, -1.7, 0.0), up);
-        let f = at(60.0, Vec3::new(63.0, 4.1, 0.0), up);
+        let w = at(None, 60.0, Vec3::new(-65.6, -1.7, 0.0), up);
+        let f = at(Some(100.0), 60.0, Vec3::new(63.0, 4.1, 0.0), up);
         assert_eq!(pick_estimate(Some(w), Some(f)).unwrap().region.center, Vec3::new(-65.6, -1.7, 0.0));
-        // A rise within the platter heights the disc fit accepts (desk20: 20 mm) is taken.
-        let w = at(-20.0, Vec3::new(3.9, -38.0, 0.0), up);
-        let f = at(0.0, Vec3::new(0.3, -1.5, 0.0), up);
+        // A verified disc top within the platter heights the disc fit accepts (desk20: 20 mm
+        // above the desk) is taken.
+        let w = at(None, -20.0, Vec3::new(3.9, -38.0, 0.0), up);
+        let f = at(Some(103.0), 0.0, Vec3::new(0.3, -1.5, 0.0), up);
         assert_eq!(pick_estimate(Some(w), Some(f)).unwrap().region.offset, 0.0);
     }
 }
