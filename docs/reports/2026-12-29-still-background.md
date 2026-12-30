@@ -307,10 +307,9 @@ named distance (`replay.rs`); `TrackResult` and the saved `TrackedAgain` (serde 
 projects read as zero) carry them; the answer's words name them, the comparison card shows an
 "Only background" row with the distance, and the pre-run card no longer says "frames you
 discarded" when the session ran with the notice. Test
-`track_again_says_when_the_still_background_notice_held_the_run` passes in the full app suite; its
-three assertion groups map one-to-one to the changed files (without the replay counting the held
-frames are 0, without the words line the note is silent, without the card change the text still
-says "you discarded").
+`track_again_says_when_the_still_background_notice_held_the_run` passes in the full app suite, and
+fails without the fix: with the replay's counting disabled the test fails at "the new run must
+count the frames the notice held as out of range" (mutation run on this branch, restored after).
 
 **7. "Write-up incomplete" (low) — fixed with this section**, the checklist above, open-issues
 4.29 and the session log. The today-matrix over all scenes and speeds is the ignored test
