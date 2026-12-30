@@ -385,7 +385,7 @@ impl Stand {
             let Some(r) = (0..RADII).rev().find(|&r| seen(r, h) != 0 && around(r).count_ones() >= HINT_ANGLES) else { continue };
             let middle = axis.at + axis.up * ((h as f32 + 0.5 - SCANNER_HEIGHT) * CELL_MM);
             let out = away * ((r + 1) as f32 * CELL_MM);
-            (near_mm, far_mm) = (near_mm.min((middle - out).z), far_mm.max((middle + out).z));
+            (near_mm, far_mm) = (near_mm.min((middle - out).y), far_mm.max((middle + out).y));
         }
         let axes: Vec<Axis> = self.poses.iter().map(|w| axis.moved(w)).collect();
         let mean = Axis::mean(axes.iter().copied());
