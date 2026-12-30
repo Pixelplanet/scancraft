@@ -6,7 +6,7 @@
 //! scancraft --demo-project <dir>
 //! scancraft --replay-pass <project> <pass id> [--all-frames] [--out <folder>]
 //!     [--colour-geometry <spec>] [--colour-diag <csv>] [--cg-tracker <key=value,...>]
-//!     [--after-pass]
+//!     [--after-pass | --check-pass | --check-stored]
 //! ```
 //!
 //! `--replay-pass` replays a pass of a project (folder, `.scancraft` file or bundle) from its raw
@@ -66,6 +66,8 @@ pub struct Cli {
     /// the replay's stored frames and RGB pictures, and (with `--out`) writes the closed poses CSV,
     /// rebuilt cloud PLY, and `after-pass.json`.
     pub after_pass: bool,
+    /// Run the app's Check Pass using replayed or saved frames.
+    pub check_pass: Option<crate::replay::CheckSource>,
 }
 
 impl Cli {
@@ -93,6 +95,7 @@ pub fn parse(args: &[String]) -> Cli {
         colour_diag: None,
         cg_tracker: None,
         after_pass: false,
+        check_pass: None,
     };
     let (mut replay, mut mock, mut connect) = (None, false, None);
     let mut it = args.iter();
@@ -135,6 +138,8 @@ pub fn parse(args: &[String]) -> Cli {
             "--colour-diag" => cli.colour_diag = value().map(PathBuf::from),
             "--cg-tracker" => cli.cg_tracker = value(),
             "--after-pass" => cli.after_pass = true,
+            "--check-pass" => cli.check_pass = Some(crate::replay::CheckSource::Replay),
+            "--check-stored" => cli.check_pass = Some(crate::replay::CheckSource::Stored),
             a if a.starts_with("--") => cli.unknown.push(a.to_string()),
             a if cli.project.is_none() && !a.is_empty() => cli.project = Some(PathBuf::from(a)),
             a => cli.unknown.push(a.to_string()),
@@ -206,6 +211,14 @@ mod tests {
         assert!(cli.all_frames && cli.after_pass && cli.out == Some(PathBuf::from("E:/r")) && !cli.single_instance());
         assert!(cli.unknown.is_empty());
         assert!(parse(&args(&["--replay-pass", "Part"])).replay_pass.is_none());
+        for (flag, source) in [
+            ("--check-pass", crate::replay::CheckSource::Replay),
+            ("--check-stored", crate::replay::CheckSource::Stored),
+        ] {
+            let cli = parse(&args(&["--replay-pass", "Part", "3", flag, "--out", "out"]));
+            assert_eq!(cli.check_pass, Some(source));
+            assert!(cli.unknown.is_empty() && !cli.single_instance());
+        }
 
         let cli = parse(&args(&["--demo-project", "E:/demo"]));
         assert_eq!(cli.demo_project.as_deref(), Some("E:/demo"));
