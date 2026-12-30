@@ -2272,6 +2272,7 @@ mod tests {
                 view: None,
                 registration: vec![([1.0, 300.0, 2.0], [0, -127, 0])],
                 coarse_voxels: Some(2),
+                leave_out_still: false,
             })
         };
         let kfs = [kf(0, 0.0), kf(1, 10.0), kf(2, 20.0), kf(3, 30.0)];
@@ -2314,6 +2315,7 @@ mod tests {
                 view: None,
                 registration: Vec::new(),
                 coarse_voxels: None,
+                leave_out_still: false,
             });
             let (out, report) = c.apply(&[kf], &[i], &[i as f64 * 100.0]).unwrap();
             (out[0].pose, report.borrowed, report.far)

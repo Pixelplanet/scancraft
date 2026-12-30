@@ -112,6 +112,7 @@ pub fn store(id: u64, depth: &DepthMap, pose: &Pose, block: u32) -> KeyframeData
         view: FreeSpaceView::from_depth(depth, block),
         registration,
         coarse_voxels: None,
+        leave_out_still: false,
     }
 }
 

@@ -23,6 +23,7 @@
 
 use crate::voxel_index::{CellMap, Reader, VoxelIndex};
 use crate::fusion::on_carve_threads;
+use crate::still::{StillLimit, StillThings};
 use crate::voxel_map::Surfel;
 use glam::Vec3;
 use rayon::prelude::*;
@@ -130,7 +131,7 @@ struct Info {
     weight: f32,
     /// Sum of the (sign-aligned) observed unit normals.
     normal_sum: Vec3,
-    misses: u32,
+    misses: u16,
     /// Confidence currently counted in the coarse cell.
     confidence: f32,
     key: [i32; 3],
@@ -141,6 +142,11 @@ struct Info {
     reported: bool,
     /// Seen at least once other than as a frame's fill.
     measured: bool,
+    /// The stand of the scanner it was seen from while still things are left out
+    /// ([`StillThings`]); 0: it is always shown.
+    stand: u8,
+    /// Would be output, but stands still beside the part.
+    left_out: bool,
 }
 
 /// The spread of one surfel's own observation viewpoints (pose-led passes only; the parallel
@@ -256,6 +262,12 @@ pub struct SurfaceModel {
     update_revision: u64,
     /// Handed-out points withdrawn since the consumer last took a full copy.
     withdrawn_pending: usize,
+    /// Which surfels stand still beside a part on a turntable, and are therefore not output.
+    still: StillThings,
+    /// [`Info::stand`] of what is inserted now.
+    stand: u8,
+    left_out: usize,
+    new_limit: Option<StillLimit>,
 }
 
 const CARVE_BLOCK: usize = 256;
@@ -294,6 +306,10 @@ impl SurfaceModel {
             revision: 0,
             update_revision: 0,
             withdrawn_pending: 0,
+            still: StillThings::default(),
+            stand: 0,
+            left_out: 0,
+            new_limit: None,
         }
     }
 
@@ -304,6 +320,37 @@ impl SurfaceModel {
     /// when the user pauses). A cleared model counts as `usize::MAX`.
     pub fn withdrawn_pending(&self) -> usize {
         self.withdrawn_pending
+    }
+
+    /// The next frame to be inserted ([`insert_frame`](Self::insert_frame)) was made at `pose` (its
+    /// points and view in the sensor frame). `leave_out_still`: of a part on a turntable, without what
+    /// stands still around it.
+    pub(crate) fn next_frame(&mut self, leave_out_still: bool, pose: &scancraft_core::Transform, points: &[(Vec3, Vec3)], view: Option<&crate::FreeSpaceView>) {
+        self.stand = 0;
+        if !leave_out_still {
+            return;
+        }
+        let _s = scancraft_core::prof::span("fusion.still");
+        let (stand, changed) = self.still.observe(pose, points, view);
+        self.stand = stand;
+        let Some(from) = changed else { return };
+        self.new_limit = self.still.limit(stand).cloned();
+        let size = self.voxel_mm * self.filter.coarse_voxels.max(1) as f32;
+        let outside: Vec<u32> = (self.coarse_index.iter())
+            .filter(|(k, _)| self.still.beyond(stand, (Vec3::new(k[0] as f32, k[1] as f32, k[2] as f32) + 0.5) * size, from - 2.0 * size))
+            .map(|(_, &cell)| cell)
+            .collect();
+        outside.into_iter().for_each(|cell| self.mark_dirty(cell));
+    }
+
+    /// The limit of the part, when it is a new one since the last call.
+    pub(crate) fn take_new_limit(&mut self) -> Option<StillLimit> {
+        self.new_limit.take()
+    }
+
+    /// Surfels not output because they stand still beside the part (as of the last [`refresh`](Self::refresh)).
+    pub fn left_out(&self) -> usize {
+        self.left_out
     }
 
     /// Output surfels (visible after the last [`refresh`](Self::refresh)).
@@ -485,6 +532,8 @@ impl SurfaceModel {
             visible: false,
             reported: false,
             measured: !fill,
+            stand: self.stand,
+            left_out: false,
         });
         // The spread vector appears with the first viewpoint (pose-led passes); `i` is the new
         // surfel, so `views` first gets one default per surfel already present.
@@ -651,6 +700,7 @@ impl SurfaceModel {
         s.count += 1;
         info.weight += weight;
         info.measured |= !fill;
+        info.stand = if self.stand == 0 { 0 } else { info.stand };
         let w = weight / info.weight;
         s.position += (position - s.position) * w;
         let n = if normal.dot(s.normal) < 0.0 { -normal } else { normal };
@@ -729,12 +779,14 @@ impl SurfaceModel {
         s.position += (a.position - b.position) * w;
         s.normal = (b.normal + (a.normal - b.normal) * w).normalize_or(b.normal);
         let (view_weight, normal_sum, misses, measured) = (self.info[from].view_weight, self.info[from].normal_sum, self.info[from].misses, self.info[from].measured);
+        let stand = self.info[from].stand;
         let info = &mut self.info[into];
         info.weight = weight;
         info.measured |= measured;
+        info.stand = if stand == 0 { 0 } else { info.stand };
         info.view_weight += view_weight;
         info.normal_sum += normal_sum;
-        info.misses += misses;
+        info.misses = info.misses.saturating_add(misses);
         self.info[from].carved = true;
         let key = self.info[from].key;
         if self.cells.get(key) == Some(from as u32) {
@@ -828,7 +880,7 @@ impl SurfaceModel {
             if self.info[i].carved || !seen_through(self.surfels[i].position) {
                 continue;
             }
-            self.info[i].misses += 1;
+            self.info[i].misses = self.info[i].misses.saturating_add(1);
             if self.info[i].misses as f32 >= self.info[i].confidence.max(1.0) {
                 self.info[i].carved = true;
                 let key = self.info[i].key;
@@ -870,7 +922,7 @@ impl SurfaceModel {
         // Working out who is output only reads the model, so it runs in parallel; the changes are
         // then made one by one in the order of the cells.
         let this = &*self;
-        let evaluated: Vec<(bool, u32, Vec<(u32, bool)>)> =
+        let evaluated: Vec<(bool, u32, Vec<(u32, bool, bool)>)> =
             on_carve_threads(|| region.par_iter().with_min_len(64).map_init(|| this.cells.reader(), |cells, &c| this.evaluate(cells, c)).collect());
         let mut withdrawn = false;
         for (c, (supported, needed, changes)) in region.into_iter().zip(evaluated) {
@@ -879,8 +931,13 @@ impl SurfaceModel {
             cell.dirty = false;
             cell.supported = supported;
             cell.needed = needed;
-            for (i, show) in changes {
+            for (i, show, left_out) in changes {
                 let info = &mut self.info[i as usize];
+                self.left_out = self.left_out + left_out as usize - info.left_out as usize;
+                info.left_out = left_out;
+                if info.visible == show {
+                    continue;
+                }
                 info.visible = show;
                 if show {
                     self.visible += 1;
@@ -904,8 +961,8 @@ impl SurfaceModel {
     }
 
     /// What a refresh finds for coarse cell `c`: whether its neighbourhood has the support, the
-    /// observations a member needs, and the members whose visibility changes (with the new one).
-    fn evaluate(&self, cells: &mut Reader, c: u32) -> (bool, u32, Vec<(u32, bool)>) {
+    /// observations a member needs, and the members that change (whether each is output, whether it is left out).
+    fn evaluate(&self, cells: &mut Reader, c: u32) -> (bool, u32, Vec<(u32, bool, bool)>) {
         let f = &self.filter;
         let cell = &self.coarse[c as usize];
         let (mut support, mut most, mut heaviest) = (0.0, 0, (0.0f32, 0));
@@ -947,8 +1004,10 @@ impl SurfaceModel {
             };
             let mut dominated = || dominance > 0.0 && self.dominated(cells, i, dominance, heaviest);
             let show = !info.carved && (!f.enabled || (observed_ok && (alone_ok || supported) && spread_ok())) && !dominated();
-            if show != info.visible {
-                changes.push((i, show));
+            let left_out = show && info.stand != 0 && !self.still.keeps(info.stand, self.surfels[i as usize].position);
+            let show = show && !left_out;
+            if show != info.visible || left_out != info.left_out {
+                changes.push((i, show, left_out));
             }
         }
         (supported, needed, changes)
@@ -1081,7 +1140,7 @@ mod tests {
                 info.normal_sum += n;
                 i
             } else {
-                let info = Info { view_weight: view_cos, weight: 1.0, normal_sum: n, misses: 0, confidence: 0.0, key, cell: 0, carved: false, visible: false, reported: false, measured: true };
+                let info = Info { view_weight: view_cos, weight: 1.0, normal_sum: n, misses: 0, confidence: 0.0, key, cell: 0, carved: false, visible: false, reported: false, measured: true, stand: 0, left_out: false };
                 self.surfels.push((Surfel { position: p, normal: n, count: 1 }, info));
                 self.cells.insert(key, self.surfels.len() - 1);
                 self.surfels.len() - 1

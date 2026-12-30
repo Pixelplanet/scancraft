@@ -2761,6 +2761,7 @@ mod tests {
                     view: None,
                     registration: Vec::new(),
                     coarse_voxels: None,
+                    leave_out_still: false,
                 })
             })
             .collect();
