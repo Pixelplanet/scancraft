@@ -1849,14 +1849,19 @@ pub fn wide_dots_default(config: &ScanConfig) -> bool {
 
 /// Whether a new capture with `config` lets the turntable region estimate see the depth the
 /// capture window cuts away ([`PipelineOptions::turntable_region_full_depth`]): every pass that
-/// can build a turntable filter (Auto included: the filter is built when the switch fires).
-/// `SCANCRAFT_TURNTABLE_REGION_FULL_DEPTH=0` turns the rule off (a comparison run); any other
-/// value leaves the default.
+/// can build a turntable filter (Auto included: the filter is built when the switch fires),
+/// except Color tracking. `SCANCRAFT_TURNTABLE_REGION_FULL_DEPTH=0` turns the rule off (a
+/// comparison run); any other value leaves the default.
+///
+/// Color keeps the old rule: with the still desk cropped out of the region it loses the static
+/// reference its poses lean on and drifts (tracking benchmark seed 1, `color-table-normal`:
+/// 0 -> 129 bad frames, wrong-pose share 0 -> 71 %). Feature and the marker modes gain and lose
+/// nothing (same run: `feature-table-normal` lost 142 -> 0 frames, coverage 58 -> 100 %).
 pub fn turntable_region_full_depth_default(config: &ScanConfig) -> bool {
     if std::env::var("SCANCRAFT_TURNTABLE_REGION_FULL_DEPTH").as_deref() == Ok("0") {
         return false;
     }
-    config.turntable_mode != TurntableMode::HandheldFreeform
+    config.turntable_mode != TurntableMode::HandheldFreeform && config.tracking != TrackingMode::Color
 }
 
 /// Whether a new capture with `config` finds its place again by [`PipelineOptions::dot_place`]: every
@@ -2361,12 +2366,14 @@ pub fn marker_line_pieces_recorded(settings: &serde_json::Value) -> bool {
 mod tests {
     #[test]
     fn the_region_rule_is_the_default_for_new_turntable_passes_only() {
-        use scancraft_driver::{ScanConfig, TurntableMode};
+        use scancraft_driver::{ScanConfig, TrackingMode, TurntableMode};
         let config = |turntable_mode: TurntableMode| ScanConfig { turntable_mode, ..ScanConfig::default() };
         assert!(turntable_region_full_depth_default(&config(TurntableMode::TurntableContinuous)));
         assert!(turntable_region_full_depth_default(&config(TurntableMode::TurntableStep)));
         assert!(turntable_region_full_depth_default(&config(TurntableMode::Auto)), "the filter is built when the switch fires");
         assert!(!turntable_region_full_depth_default(&config(TurntableMode::HandheldFreeform)), "no turntable filter, the rule is inert");
+        let color = ScanConfig { tracking: TrackingMode::Color, turntable_mode: TurntableMode::TurntableContinuous, ..ScanConfig::default() };
+        assert!(!turntable_region_full_depth_default(&color), "Color keeps the old rule: it drifts without the still desk in the region");
     }
 
     #[test]

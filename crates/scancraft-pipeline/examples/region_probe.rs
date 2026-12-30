@@ -157,7 +157,7 @@ fn window(light: LightSource) -> (f32, f32) {
     }
 }
 
-fn run(spec: &Spec, full_depth: bool) -> Outcome {
+fn run(spec: &Spec, full_depth: bool, new_defaults: bool) -> Outcome {
     let motion = MockMotion {
         turntable_step_rad: spec.deg_per_frame.to_radians(),
         ..spec.motion
@@ -174,7 +174,8 @@ fn run(spec: &Spec, full_depth: bool) -> Outcome {
         ..ScanConfig::default()
     };
     let (lo, hi) = spec.range;
-    let options = PipelineOptions { turntable_region_full_depth: full_depth, ..PipelineOptions::default() };
+    let rule = if new_defaults { scancraft_pipeline::turntable_region_full_depth_default(&config) } else { full_depth };
+    let options = PipelineOptions { turntable_region_full_depth: rule, ..PipelineOptions::default() };
     let mut pipeline = pipeline_with(&config, lo, hi, &options).unwrap();
     if let Some(ms) = spec.switch_ms {
         pipeline.replay_turntable_at(ms);
@@ -391,6 +392,7 @@ fn main() {
     let mut modes: Option<String> = None;
     let mut lights: Option<String> = None;
     let mut full_depth = false;
+    let mut new_defaults = false;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -400,6 +402,7 @@ fn main() {
             "--modes" => modes = Some(args.next().unwrap_or_default()),
             "--lights" => lights = Some(args.next().unwrap_or_default()),
             "--full-depth" => full_depth = true,
+            "--new-defaults" => new_defaults = true,
             "--seeds" => {
                 seeds = args
                     .next()
@@ -506,7 +509,7 @@ fn main() {
                 let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let Some(spec) = specs.get(i) else { break };
                 let t0 = std::time::Instant::now();
-                let o = run(spec, full_depth);
+                let o = run(spec, full_depth, new_defaults);
                 eprintln!("{}|{:?}|{:?}|s{}|{}deg took {:.1}s", spec.name, spec.tracking, spec.light, spec.seed, spec.deg_per_frame, t0.elapsed().as_secs_f64());
                 let (centre, plane_z, tilt, radius) = match &o.region {
                     Some(r) => {

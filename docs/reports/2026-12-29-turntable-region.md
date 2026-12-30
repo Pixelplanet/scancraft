@@ -70,7 +70,38 @@ exists tries a *lower* plane (a broad part top outvoting the platter), not a hig
 
 ## 2. What I tried
 
-(Filled in below as the work lands.)
+### 2.1 The region estimate sees the depth outside the capture window (shipped, behind a switch)
+
+Root cause of 4.28 (measured, section 1.1): the window's near limit cuts the platter's near rim,
+so the plane fit sees no complete disc. `FrameGeometry` carries the full, unwindowed depth image
+(`depth`) next to the windowed cloud (`cloud`), so the estimate can pool points back-projected
+from the full image at half the near limit (same far limit). Only the estimate sees these points;
+the crop still applies to the windowed cloud, and laser modes (no depth image) are untouched.
+
+Behind `PipelineOptions::turntable_region_full_depth` (default off, so every pass captured before
+replays as it ran; the capture record keeps it per session as `turntable_region_full_depth`; new
+passes turn it on via `turntable_region_full_depth_default`, `SCANCRAFT_TURNTABLE_REGION_FULL_DEPTH=0`
+opts out; Track Again runs it). Measured effect (probe, section 3): 4.28 fixed at every switch
+time; Feature seeds 1/3/4 fixed; Marker unchanged; seed 5 and some Color cases not fixed (below).
+
+Test: `turntable::tests::the_region_estimate_sees_the_platter_rim_outside_the_capture_window`
+(sensor 260 mm away, window 250-500 mm cutting the rim at ~200 mm): without the wide pool the
+estimate lands on the table (plane z = 0, radius 175 mm); with it on the disc top. The test fails
+with the wide pool disabled (tried: plane z = -0.03, radius 174.96) and passes with it, for both
+the marker (dense) and the Feature/Color (support) search.
+
+### 2.2 Rejected / not taken
+
+- Averaging several frames' estimates: the rim is missing in every frame at this window, so the
+  average is the same wrong plane.
+- Raising the plane in Feature/Color: withdrawn on 2026-12-22 (wrong poses, cut feet).
+- Keeping only the part's cluster: cuts overhangs.
+- The planner's motion-based still-check (classify points still/turned over ~20° of turn, limit
+  each height band to inside the nearest still point, remove already-fused scenery once): not
+  implemented here — it is a large change (new filter state, a `Tracker::forget_points` path that
+  must not disturb velocity/turn/return history), and the measurements below showed the window
+  fix alone carries most of the gain. The cases it would still answer (seed 5, some Color passes)
+  are listed as open in section 6.
 
 ## 3. Before / after
 
