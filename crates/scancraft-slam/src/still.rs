@@ -28,7 +28,7 @@
 
 use glam::{DMat3, DVec3, Vec3, Vec4};
 use scancraft_core::Transform;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 const CELL_MM: f32 = 5.0;
 const CELL_DEG: f32 = 5.0;
@@ -232,7 +232,8 @@ struct Stand {
     frames: Vec<Frame>,
     /// Poses some way apart: where the axis is on the part in each.
     poses: Vec<Transform>,
-    steady: HashMap<[i32; 3], Steady>,
+    /// Deterministic order: `set_limit` sums floats over these cells, so a rebuilt pass must visit them identically.
+    steady: BTreeMap<[i32; 3], Steady>,
     /// The cells in front of the axis where something came and went: for each radius and height the
     /// angles, one bit each.
     came: Vec<u64>,
@@ -300,7 +301,7 @@ impl Stand {
             asked_at: 0.0,
             frames: Vec::new(),
             poses: Vec::new(),
-            steady: HashMap::new(),
+            steady: BTreeMap::new(),
             came: vec![0; RADII * HEIGHTS],
             limit: None,
         }
