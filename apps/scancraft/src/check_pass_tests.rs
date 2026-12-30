@@ -1495,3 +1495,271 @@ fn colour_return_explains_a_short_pass_without_changing_it() {
     assert_eq!(before, state(&app));
     release(&mut app);
 }
+
+// ------------------------------------------------------------------ review 2026-12-30, the
+// colour step on a pass Track Again made (findings 1 and 2) and the card's words (finding 3)
+
+/// The motion of `colour_return_can_correct_a_pass_that_shape_cannot_judge`: an orbit that
+/// comes back to the same side, on a smooth vase the shape check cannot judge.
+fn colour_return_motion() -> MockMotion {
+    use scancraft_driver::mock::{MockPart, MockShape};
+    MockMotion {
+        orbit_step_rad: 3.0f32.to_radians(),
+        period_ms: 60,
+        hand_turn: Some((u64::MAX, u64::MAX)),
+        smooth_textured_vase: true,
+        vase_offset_mm: [0., 0.],
+        spin_cue_only_on_object: true,
+        texture_cell_mm: 12.,
+        texture_contrast: 0.12,
+        depth_noise_mm: 0.3,
+        camera_distance_mm: Some(260.),
+        part: MockPart {
+            shape: MockShape::Cylinder,
+            desk_print: 0.5,
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+}
+
+/// A colour pass Track Again replaced, with the shape check made to refuse (no stored
+/// free-space views). Returns the app and the pass.
+fn tracked_again_colour_pass(dir: &std::path::Path, motion: MockMotion) -> (ScanCraftApp, u32) {
+    let mut app = colour_simulator(dir, motion);
+    let id = capture_pass(
+        &mut app,
+        plain(TrackingMode::Color, TurntableMode::HandheldFreeform, true),
+        155,
+    );
+    app.open_track_again(id);
+    assert!(app.track_again.is_some(), "{}", app.status);
+    app.run_track_again();
+    wait_for_jobs(&mut app, JOB);
+    assert!(app.track_again_waits(), "{}", app.status);
+    app.replace_with_tracked();
+    assert!(
+        pass(&app, id).meta.tracked_again.is_some(),
+        "the pass was tracked again: {}",
+        app.status
+    );
+    rework_frames(&mut app, id, &|f| f.view = None);
+    wait_for_colour(&mut app, id);
+    (app, id)
+}
+
+/// The middle of the pass's fused points, for turns about it.
+fn points_centre(app: &ScanCraftApp, id: u32) -> Vec3 {
+    let t = pass(app, id).tracker.lock().unwrap();
+    let pts = t.fused_points();
+    let m = (pts.len() as f32).max(1.0);
+    pts.iter().fold(Vec3::ZERO, |a, p| a + Vec3::from_slice(&p.position)) / m
+}
+
+/// Turns every stored frame by a ramp: frame i by total_deg * i / (n - 1) about the upright
+/// axis through the middle of the pass's points, and each colour picture by its nearest stored
+/// frame's angle (device time) — a real tracking drift moves pictures and frames together.
+fn ramp_drift(app: &mut ScanCraftApp, id: u32, total_deg: f32) {
+    let data = keyframe_data(app, id);
+    let n = data.len();
+    let centre = points_centre(app, id);
+    let angle_of: HashMap<u64, f32> = data
+        .iter()
+        .enumerate()
+        .map(|(i, d)| (d.id, total_deg * i as f32 / (n - 1) as f32))
+        .collect();
+    rework_frames(app, id, &|d| {
+        if let Some(&a) = angle_of.get(&d.id) {
+            let r = Quat::from_rotation_z(a.to_radians());
+            let turn = Transform::from_rotation_translation(r, centre - r * centre);
+            d.pose = compose(&turn, &d.pose);
+        }
+    });
+    let ta = pass(app, id).meta.tracked_again.clone().unwrap();
+    let mut times: Vec<(u64, f32)> = ta
+        .row_frames
+        .iter()
+        .filter_map(|&(_, ms, kf)| angle_of.get(&kf).map(|&a| (ms, a)))
+        .collect();
+    times.sort_by_key(|&(ms, _)| ms);
+    let p = app.passes.iter_mut().find(|p| p.id == id).unwrap();
+    for pic in p.rgb_keyframes.iter_mut() {
+        let mut best: Option<(u64, f32)> = None;
+        for &(ms, a) in &times {
+            let d = ms.abs_diff(pic.timestamp_ms);
+            if best.is_none_or(|(bd, _)| d < bd) {
+                best = Some((d, a));
+            }
+        }
+        if let Some((_, a)) = best {
+            let r = Quat::from_rotation_z(a.to_radians());
+            let turn = Transform::from_rotation_translation(r, centre - r * centre);
+            pic.sensor_pose = compose(&turn, &pic.sensor_pose);
+            pic.camera_pose = pic.camera.world_from_color(&pic.sensor_pose);
+        }
+    }
+}
+
+/// The poses of the stored frames, by id.
+fn poses_by_id(app: &ScanCraftApp, id: u32) -> HashMap<u64, Transform> {
+    keyframe_data(app, id).into_iter().map(|d| (d.id, d.pose)).collect()
+}
+
+/// How far each stored frame turned between two pose maps, sorted.
+fn turn_residuals(before: &HashMap<u64, Transform>, after: &HashMap<u64, Transform>) -> Vec<f32> {
+    let mut v: Vec<f32> = before
+        .iter()
+        .map(|(fid, p)| scancraft_align::rotation_angle(p.rotation, after[fid].rotation).to_degrees())
+        .collect();
+    v.sort_by(f32::total_cmp);
+    v
+}
+
+/// Review finding 1: a pass Track Again made keeps the live log, but its frames and pictures
+/// are the new run's, numbered by that run — on a real scanner the two frame counts differ by
+/// tens of frames, and matching a picture to a row by frame number paired it with a frame tens
+/// of frames away. The check now matches by device time, which live and replay share. Here a
+/// smooth drift is injected (frames and pictures together, as real tracking drift moves both)
+/// and the pictures' frame numbers are raised by 17, mimicking a replay that numbered its
+/// frames differently from the live log. Honest limit: this test passes on the old code too —
+/// the simulator's smooth cylinder is rotationally symmetric, so a picture paired with the
+/// wrong frame still sees a consistent surface, and the old code's time fallback rescues the
+/// rest. It pins the time-pairing path against regressions; the wrong-number harm itself needs
+/// a real, asymmetric recording (see the report).
+#[test]
+fn colour_step_on_a_tracked_again_pass_matches_pictures_by_time() {
+    let dir = temp_dir("check-ta-colour-time");
+    let (mut app, id) = tracked_again_colour_pass(&dir, colour_return_motion());
+    let pre_drift = poses_by_id(&app, id);
+    ramp_drift(&mut app, id, 6.0);
+    wait_for_colour(&mut app, id);
+    {
+        // The replay numbered its frames 17 higher than the live log the pass keeps, as on a
+        // real scanner where the live and the replayed counts differ by tens of frames.
+        let p = app.passes.iter_mut().find(|p| p.id == id).unwrap();
+        for pic in p.rgb_keyframes.iter_mut() {
+            pic.depth_frame_index += 17;
+        }
+    }
+    run_check(&mut app, id);
+    let r = proposal(&app).outcome.returns.expect("the colour step ran");
+    assert!(
+        matches!(r.outcome, scancraft_refine::Outcome::Corrected),
+        "the colour step confirmed and repaired the drift: {r:?}"
+    );
+    assert!(r.after < r.before, "the return gap closed: {} -> {}", r.before, r.after);
+    app.use_check_result();
+    let after = poses_by_id(&app, id);
+    let residuals = turn_residuals(&pre_drift, &after);
+    let median = residuals[residuals.len() / 2];
+    println!(
+        "residuals against the pre-drift poses: median {median} deg, max {:.3} deg",
+        residuals[residuals.len() - 1]
+    );
+    assert!(
+        median <= 1.0,
+        "the correction undid the injected drift (median residual {median} deg)"
+    );
+    release(&mut app);
+}
+
+/// Review finding 2: a stored frame the live scan skipped has no row in the log the pass
+/// keeps, and the old fallback named it (session 0, its own id, time 0), so the colour
+/// correction gave it about the first view's correction — nothing — while its neighbours moved.
+/// The new run's map names every stored frame by (session, device time), so the correction
+/// reaches them all. Here the log rows of ten frames inside the drifted last third are deleted;
+/// on the old code those frames stayed drifted while their neighbours were corrected.
+#[test]
+fn colour_step_on_a_tracked_again_pass_reaches_frames_the_log_does_not_name() {
+    let dir = temp_dir("check-ta-colour-rows");
+    let (mut app, id) = tracked_again_colour_pass(&dir, colour_return_motion());
+    let pre_drift = poses_by_id(&app, id);
+    ramp_drift(&mut app, id, 6.0);
+    wait_for_colour(&mut app, id);
+    let data = keyframe_data(&app, id);
+    let n = data.len();
+    let dropped: HashSet<u64> = data[n * 2 / 3 + 2..n * 2 / 3 + 12].iter().map(|d| d.id).collect();
+    let ta = pass(&app, id).meta.tracked_again.clone().unwrap();
+    let dropped_keys: HashSet<(u32, u64)> = ta
+        .row_frames
+        .iter()
+        .filter(|(_, _, kf)| dropped.contains(kf))
+        .map(|&(s, ms, _)| (s, ms))
+        .collect();
+    assert_eq!(
+        dropped_keys.len(),
+        dropped.len(),
+        "the run's map names the dropped frames"
+    );
+    {
+        let c = pass(&app, id).meta.capture.clone().unwrap();
+        let mut log = c.lock().unwrap();
+        let before = log.rows.len();
+        log.rows.retain(|r| !dropped_keys.contains(&(r.segment, r.device_ms)));
+        assert!(log.rows.len() < before, "rows were deleted");
+    }
+    run_check(&mut app, id);
+    let r = proposal(&app).outcome.returns.expect("the colour step ran");
+    assert!(
+        matches!(r.outcome, scancraft_refine::Outcome::Corrected),
+        "the colour step confirmed and repaired the drift: {r:?}"
+    );
+    app.use_check_result();
+    let after = poses_by_id(&app, id);
+    let residuals = turn_residuals(&pre_drift, &after);
+    let median = residuals[residuals.len() / 2];
+    println!(
+        "residuals against the pre-drift poses: median {median} deg, max {:.3} deg",
+        residuals[residuals.len() - 1]
+    );
+    assert!(
+        median <= 1.0,
+        "the correction undid the injected drift overall (median residual {median} deg)"
+    );
+    for fid in &dropped {
+        let deg =
+            scancraft_align::rotation_angle(pre_drift[fid].rotation, after[fid].rotation).to_degrees();
+        assert!(
+            deg <= 2.0,
+            "the frame {fid} the log does not name was corrected too (residual {deg} deg)"
+        );
+    }
+    release(&mut app);
+}
+
+/// Review finding 3: when the colour step corrected, the card said only "Shape alone gave no
+/// correction" and never named the reason shape could not judge — the pass was saved without
+/// the free-space views, and the colour step does not judge that either. The card now paints
+/// the reason next to the line.
+#[test]
+fn card_shows_the_shape_refusal_reason_when_colour_corrected() {
+    let dir = temp_dir("check-card-reason");
+    let mut app = colour_simulator(&dir, colour_return_motion());
+    let id = capture_pass(
+        &mut app,
+        plain(TrackingMode::Color, TurntableMode::HandheldFreeform, true),
+        155,
+    );
+    rework_frames(&mut app, id, &|f| f.view = None);
+    wait_for_colour(&mut app, id);
+    run_check(&mut app, id);
+    let o = &proposal(&app).outcome;
+    assert!(
+        matches!(o.report.decision, scancraft_refine::Decision::Unchanged(_)),
+        "shape refused: {:?}",
+        o.report.decision
+    );
+    assert!(
+        o.return_gap().is_some(),
+        "the colour step corrected: {:?}",
+        o.returns
+    );
+    let text = card_texts(&mut app);
+    assert!(text.contains("Shape alone gave no correction"), "{text}");
+    assert!(
+        text.contains("saved without the empty space"),
+        "the card names why shape could not judge: {text}"
+    );
+    release(&mut app);
+}
+

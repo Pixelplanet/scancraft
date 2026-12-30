@@ -266,26 +266,66 @@ impl ScanCraftApp {
         };
         // The time and session of each frame, and which stored frame a colour picture's depth
         // frame became, from the pass's tracking log (a copy; the log is never changed).
+        //
+        // A pass Track Again made keeps the live log, but its frames and pictures are the new
+        // run's, numbered by that run: on a real scanner the live and the replayed frame counts
+        // differ by tens of frames, so matching a picture to a row by frame number pairs it with
+        // a frame tens of frames away, and a stored frame the live scan skipped has no row at
+        // all. The new run's own map (row_frames) names every stored frame by (session, device
+        // time) — the device clock is shared by live and replay — so for those passes nothing
+        // matches by number (the sentinel no picture has) and everything matches by device
+        // time. The log's rows still give the time ranges between stored frames and the frames
+        // of later, continued-live sessions, whose ids they name directly.
         let rows = p
             .meta
             .capture
             .as_ref()
             .and_then(|c| c.lock().ok())
             .map(|log| {
-                log.rows
-                    .iter()
-                    .map(|r| check::LogRow {
-                        session: r.segment,
-                        number: r.frame,
-                        device_ms: r.device_ms,
-                        // A pass Track Again made keeps the live log, whose frame ids name the
-                        // live frames: translate them to the ids the pass holds now.
-                        keyframe: match p.meta.tracked_again.as_ref() {
-                            Some(ta) => ta.row_keyframe(r),
-                            None => r.keyframe,
-                        },
-                    })
-                    .collect::<Vec<_>>()
+                let ta = p.meta.tracked_again.as_ref();
+                match ta.filter(|ta| !ta.row_frames.is_empty()) {
+                    Some(ta) => {
+                        let mut rows: Vec<check::LogRow> = ta
+                            .row_frames
+                            .iter()
+                            .map(|&(session, device_ms, kf)| check::LogRow {
+                                session,
+                                number: u64::MAX,
+                                device_ms,
+                                keyframe: Some(kf),
+                            })
+                            .collect();
+                        rows.extend(log.rows.iter().map(|r| check::LogRow {
+                            session: r.segment,
+                            number: u64::MAX,
+                            device_ms: r.device_ms,
+                            // A covered session's stored frames are named by row_frames above
+                            // (once each); its other rows only fill the time between them. A
+                            // later session was continued live and its rows name their frames.
+                            keyframe: if r.segment < ta.sessions {
+                                None
+                            } else {
+                                ta.row_keyframe(r)
+                            },
+                        }));
+                        rows
+                    }
+                    None => log
+                        .rows
+                        .iter()
+                        .map(|r| check::LogRow {
+                            session: r.segment,
+                            number: r.frame,
+                            device_ms: r.device_ms,
+                            // A pass Track Again made keeps the live log, whose frame ids name
+                            // the live frames: translate them to the ids the pass holds now.
+                            keyframe: match ta {
+                                Some(ta) => ta.row_keyframe(r),
+                                None => r.keyframe,
+                            },
+                        })
+                        .collect::<Vec<_>>(),
+                }
             })
             .unwrap_or_default();
         let input = RunInput {
