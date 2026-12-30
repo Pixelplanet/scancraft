@@ -3983,8 +3983,9 @@ impl ScanCraftApp {
                 }
             }
             if !u.still_background_discarded.is_empty() {
-                // The still-background notice took keyframes out of the pass (restorable under
-                // Frames): say so in one toast, and mark them discarded in the pass's list.
+                // The still-background notice took keyframes out of the pass (restorable in the
+                // Browser, a frame's right-click menu): say so in one toast, and mark them
+                // discarded in the pass's list.
                 let n = u.still_background_discarded.len();
                 if let Some(id) = self.active_pass {
                     if let Some(pass) = self.passes.iter_mut().find(|p| p.id == id) {
@@ -3996,7 +3997,7 @@ impl ScanCraftApp {
                     }
                 }
                 self.show_toast(format!(
-                    "{n} frames showed only the background and were taken out. You can restore them under Frames."
+                    "{n} frames showed only the background and were taken out of the pass. Restore them in the Browser (right-click a frame)."
                 ));
             }
             // Whatever the tracker fused belongs in the pass, even if it arrives just after a

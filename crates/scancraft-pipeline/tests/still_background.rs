@@ -9,7 +9,7 @@
 
 use rayon::prelude::*;
 use scancraft_core::{SensorFrame, Transform};
-use scancraft_driver::mock::{MockDevice, MockMotion};
+use scancraft_driver::mock::{MockDevice, MockMotion, MockSway, TurnProfile};
 use scancraft_driver::{LightSource, ScanConfig, TrackingMode, TurntableMode};
 use scancraft_slam::{Tracker, TrackerConfig, TrackingState};
 
@@ -55,10 +55,13 @@ struct Rendered {
 }
 
 fn render(light: LightSource, step_deg: f32, distance_mm: f32, box_mm: [f32; 2]) -> Rendered {
-    let motion = motion(step_deg, distance_mm, box_mm);
-    let config = config(light, TrackingMode::Color);
-    let frames = (1..=FRAMES).map(|i| MockDevice::scan_frame(&config, &motion, i)).collect();
-    let truths = (1..=FRAMES).map(|i| MockDevice::scan_truth(&config, &motion, i)).collect();
+    render_cfg(&config(light, TrackingMode::Color), &motion(step_deg, distance_mm, box_mm))
+}
+
+/// The clean frames of any scene and their exact poses.
+fn render_cfg(config: &ScanConfig, m: &MockMotion) -> Rendered {
+    let frames = (1..=FRAMES).map(|i| MockDevice::scan_frame(config, m, i)).collect();
+    let truths = (1..=FRAMES).map(|i| MockDevice::scan_truth(config, m, i)).collect();
     Rendered { frames, truths }
 }
 
@@ -182,12 +185,19 @@ fn noisy(frame: &SensorFrame, seed: u64, k: u64, light: LightSource) -> SensorFr
 /// One pass over the shared clean frames with this seed's noise. `rule` turns the still-background
 /// notice on (`PipelineOptions::still_background`); without it the pass runs as today.
 fn run_pass(light: LightSource, tracking: TrackingMode, rendered: &Rendered, seed: u64, rule: bool) -> Pass {
-    let config = config(light, tracking);
+    run_pass_cfg(&config(light, tracking), rendered, seed, rule)
+}
+
+/// One pass over the shared clean frames with this seed's noise, on any config. `rule` turns the
+/// still-background notice on (`PipelineOptions::still_background`); without it the pass runs as
+/// today.
+fn run_pass_cfg(config: &ScanConfig, rendered: &Rendered, seed: u64, rule: bool) -> Pass {
+    let light = config.light;
     let options = scancraft_pipeline::PipelineOptions {
         still_background: rule,
         ..scancraft_pipeline::PipelineOptions::default()
     };
-    let mut pipeline = scancraft_pipeline::pipeline_with(&config, WINDOW.0, WINDOW.1, &options).unwrap();
+    let mut pipeline = scancraft_pipeline::pipeline_with(config, WINDOW.0, WINDOW.1, &options).unwrap();
     let mut tracker = Tracker::with_config(TrackerConfig {
         fusion_voxel_mm: 0.8,
         imu_to_sensor: None,
@@ -286,12 +296,68 @@ fn matrix(rule: bool) -> Vec<String> {
     rows
 }
 
-/// The case matrix of the brief, with the notice off (today): how many frames are "tracked" at a
-/// wrong pose. Runs a few minutes; start it with `-- --nocapture --ignored`.
+/// Runs a reduced matrix (key scenes, 3 seeds) and returns one line per row. `rule` turns the
+/// notice on. The full matrix (all scenes, 5 seeds) is `the_case_today` / `the_case_noticed`.
+fn matrix_reduced(rule: bool) -> Vec<String> {
+    let jobs: Vec<(LightSource, f32, &str, f32, [f32; 2])> = [LightSource::FullFieldHd, LightSource::HybridHd]
+        .into_iter()
+        .flat_map(|light| {
+            [1.0f32, 4.0].into_iter().flat_map(move |step| {
+                [SCENES[0], SCENES[3]].into_iter().map(move |(name, dist, box_mm)| (light, step, name, dist, box_mm))
+            })
+        })
+        .collect();
+    let rows: Vec<String> = jobs
+        .par_iter()
+        .map(|&(light, step, name, dist, box_mm)| {
+            let rendered = render(light, step, dist, box_mm);
+            let mut lines = Vec::new();
+            for tracking in [TrackingMode::Color, TrackingMode::Feature] {
+                let passes: Vec<Pass> = (1..=3u64).map(|seed| run_pass(light, tracking, &rendered, seed, rule)).collect();
+                let tracked: usize = passes.iter().map(|p| p.tracked).sum();
+                let wrong: usize = passes.iter().map(|p| p.wrong).sum();
+                let lost: usize = passes.iter().map(|p| p.lost).sum();
+                let noticed = passes.iter().filter(|p| p.noticed.is_some()).count();
+                let oor: usize = passes.iter().map(|p| p.out_of_range_frames).sum();
+                let processed: usize = passes.iter().map(|p| p.processed).sum();
+                let ms = passes.iter().map(|p| p.process_ms).sum::<f64>() / processed.max(1) as f64;
+                lines.push(format!(
+                    "{:11} {:7} {:9} {:4} deg: tracked {:4} wrong {:4} lost {:4} noticed {}/3 oor {:3}  {:.2} ms/f",
+                    format!("{light:?}"),
+                    format!("{tracking:?}"),
+                    name,
+                    step,
+                    tracked,
+                    wrong,
+                    lost,
+                    noticed,
+                    oor,
+                    ms
+                ));
+            }
+            lines
+        })
+        .collect::<Vec<_>>()
+        .into_iter()
+        .flatten()
+        .collect();
+    rows
+}
+
+/// The reduced matrix with the notice off (today's behaviour).
 #[test]
 #[ignore]
-fn the_case_today() {
-    for row in matrix(false) {
+fn the_case_summary_today() {
+    for row in matrix_reduced(false) {
+        eprintln!("{row}");
+    }
+}
+
+/// The reduced matrix with the notice on.
+#[test]
+#[ignore]
+fn the_case_summary_noticed() {
+    for row in matrix_reduced(true) {
         eprintln!("{row}");
     }
 }
@@ -339,3 +405,164 @@ fn the_case_is_noticed() {
         );
     }
 }
+
+/// The notice runs only where it should: turntable Color / Feature on Full-field HD or Hybrid HD.
+/// Marker modes are unchanged and handheld passes never run it.
+#[test]
+fn the_notice_runs_only_where_it_should() {
+    use scancraft_driver::TurntableMode;
+    let turntable = ScanConfig {
+        turntable_mode: TurntableMode::TurntableContinuous,
+        color_texture: true,
+        ..ScanConfig::default()
+    };
+    for light in [LightSource::FullFieldHd, LightSource::HybridHd] {
+        for tracking in [TrackingMode::Color, TrackingMode::Feature] {
+            let cfg = ScanConfig { light, tracking, ..turntable };
+            assert!(scancraft_pipeline::still_background_default(&cfg), "{light:?} {tracking:?}");
+        }
+    }
+    for tracking in [TrackingMode::Marker, TrackingMode::GlobalMarker] {
+        let cfg = ScanConfig { tracking, ..turntable };
+        assert!(!scancraft_pipeline::still_background_default(&cfg), "marker {tracking:?}");
+    }
+    // Handheld: a scanner moved by hand explains its pictures' motion by its pose.
+    let handheld = ScanConfig { color_texture: true, ..ScanConfig::default() };
+    assert!(!handheld.turntable_mode.is_turntable());
+    assert!(!scancraft_pipeline::still_background_default(&handheld));
+    // Other light sources never run it.
+    let laser = ScanConfig { light: LightSource::CrossLines, ..turntable };
+    assert!(!scancraft_pipeline::still_background_default(&laser));
+}
+
+/// Honest scenes: the part stands inside the window (or the pass honestly loses it). The brief's
+/// list: a turntable still at the start, stopping, changing speed; a plain part without texture;
+/// static clutter and markers around it; the scanner held and swaying; the gain flicker every
+/// pass already carries. A person walking through and a flickering screen are unit tests of the
+/// detector (`still_background.rs`).
+fn honest_cases() -> Vec<(&'static str, MockMotion)> {
+    /// The part inside the window: camera at 400 mm, window 200-600 mm.
+    fn in_range(step_deg: f32) -> MockMotion {
+        MockMotion {
+            turntable_step_rad: step_deg.to_radians(),
+            period_ms: 66,
+            smooth_textured_vase: true,
+            texture_cell_mm: 10.0,
+            texture_contrast: 0.8,
+            camera_distance_mm: Some(400.0),
+            ..MockMotion::default()
+        }
+    }
+    static STILL: TurnProfile = TurnProfile::StopGo { run: 0, stop: 1 };
+    static CONSTANT: TurnProfile = TurnProfile::Constant;
+    vec![
+        ("turn-1", in_range(1.0)),
+        ("turn-4", in_range(4.0)),
+        (
+            "stopgo",
+            MockMotion { turn_profile: TurnProfile::StopGo { run: 8, stop: 8 }, ..in_range(1.0) },
+        ),
+        (
+            "uneven",
+            MockMotion {
+                turn_profile: TurnProfile::Uneven { amp: 0.9, period_frames: 16.0 },
+                ..in_range(1.0)
+            },
+        ),
+        (
+            "still-start",
+            MockMotion {
+                turn_profile: TurnProfile::Switch { at: 20, before: &STILL, after: &CONSTANT },
+                ..in_range(1.0)
+            },
+        ),
+        ("plain", MockMotion { texture_contrast: 0.0, ..in_range(1.0) }),
+        ("clutter", MockMotion { static_clutter: true, ..in_range(1.0) }),
+        ("sway", MockMotion { sway: Some(MockSway::default()), ..in_range(1.0) }),
+        ("table-markers", MockMotion { table_markers: 13, ..in_range(1.0) }),
+    ]
+}
+
+/// Honest scenes with the notice on: no alarm, and every count identical to the same pass with
+/// the notice off — no tracked frame lost that was right before.
+#[test]
+#[ignore]
+fn honest_scenes_stay_quiet() {
+    let mut failures = 0;
+    for (name, m) in honest_cases() {
+        for light in [LightSource::FullFieldHd, LightSource::HybridHd] {
+            let rendered = render_cfg(&config(light, TrackingMode::Color), &m);
+            for tracking in [TrackingMode::Color, TrackingMode::Feature] {
+                // The detector reads the same pictures whatever the tracking mode; Feature runs
+                // on the scenes where the pipeline path around it differs.
+                if tracking == TrackingMode::Feature && !matches!(name, "turn-1" | "still-start" | "sway") {
+                    continue;
+                }
+                let cfg = config(light, tracking);
+                for seed in [1u64, 2] {
+                    let off = run_pass_cfg(&cfg, &rendered, seed, false);
+                    let on = run_pass_cfg(&cfg, &rendered, seed, true);
+                    let same = (off.tracked, off.wrong, off.lost, off.idle, off.skipped)
+                        == (on.tracked, on.wrong, on.lost, on.idle, on.skipped);
+                    eprintln!(
+                        "{name:14} {light:?} {tracking:?} s{seed}: off {:3}/{:3}/{:3}  on {:3}/{:3}/{:3}  noticed {:?}{}",
+                        off.tracked,
+                        off.wrong,
+                        off.lost,
+                        on.tracked,
+                        on.wrong,
+                        on.lost,
+                        on.noticed,
+                        if same { "" } else { "  CHANGED" }
+                    );
+                    if on.noticed.is_some() || !same {
+                        failures += 1;
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(failures, 0, "{failures} honest passes alarmed or changed");
+}
+
+/// The notice's cost per frame, serially (no rayon, best of 3):
+/// - the detector's own entry point on an honest scene with the true poses (the common case) and
+///   on the alarm scene with a pose that stands still, as the pipeline's does (the busiest case:
+///   suspicious intervals keep the sampling gap short);
+/// - the whole pipeline with the notice off vs on on the honest scene, where it never changes
+///   what the pass does, so the delta is its cost.
+#[test]
+#[ignore]
+fn cost_per_frame() {
+    let honest = honest_cases().into_iter().next().unwrap().1;
+    for (name, m, still_pose) in [("honest", honest, false), ("alarm", motion(1.0, 150.0, [0.0, 0.0]), true)] {
+        for light in [LightSource::FullFieldHd, LightSource::HybridHd] {
+            let cfg = config(light, TrackingMode::Color);
+            let rendered = render_cfg(&cfg, &m);
+            let mut best = f64::MAX;
+            for _ in 0..3 {
+                let mut sb = scancraft_pipeline::StillBackground::new(WINDOW.0, WINDOW.1);
+                let t0 = std::time::Instant::now();
+                for (k, frame) in rendered.frames.iter().enumerate() {
+                    let pose = if still_pose { rendered.truths[0] } else { rendered.truths[k] };
+                    sb.observe_frame(frame, pose, frame.depth.as_ref());
+                }
+                best = best.min(t0.elapsed().as_secs_f64() * 1000.0 / rendered.frames.len() as f64);
+            }
+            eprintln!("detector {name:7} {light:?}: {best:.3} ms/f");
+        }
+    }
+    for light in [LightSource::FullFieldHd, LightSource::HybridHd] {
+        let cfg = config(light, TrackingMode::Color);
+        let rendered = render_cfg(&cfg, &honest);
+        let (mut off, mut on) = (f64::MAX, f64::MAX);
+        for _ in 0..3 {
+            let a = run_pass_cfg(&cfg, &rendered, 1, false);
+            let b = run_pass_cfg(&cfg, &rendered, 1, true);
+            off = off.min(a.process_ms / a.processed.max(1) as f64);
+            on = on.min(b.process_ms / b.processed.max(1) as f64);
+        }
+        eprintln!("pipeline {light:?}: off {off:.2} ms/f  on {on:.2} ms/f  delta {:.3} ms/f", on - off);
+    }
+}
+
