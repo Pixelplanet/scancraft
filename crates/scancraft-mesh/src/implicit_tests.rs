@@ -1154,7 +1154,7 @@ fn curled_sheet() -> (Vec<Vec3>, Vec<[u32; 3]>) {
 fn skin_that_curls_under_at_an_open_rim_is_cut_off() {
     let (v, t) = curled_sheet();
     let points = (0..=50 * 25).map(|k| (Vec3::new(0.4 * (k % 51) as f32, 0.4 * (k / 51) as f32, 0.0), Vec3::Z, 1.0)).collect();
-    let kept = peel_curled_rims(&v, t.clone(), &PointGrid::new(points, 1.5), 1.2);
+    let kept = peel_curled_rims(&v, t.clone(), &PointGrid::new(points, 1.5), 0.8);
     let normal = |t: &[u32; 3]| {
         let [a, b, c] = t.map(|i| v[i as usize]);
         (b - a).cross(c - a).normalize()
@@ -1174,6 +1174,22 @@ fn skin_that_curls_under_at_an_open_rim_is_cut_off() {
         steps += 1;
     }
     assert_eq!(steps, next.len(), "more than one rim");
+}
+
+/// Scanned surface that hangs on curled skin alone is no crumb: here the last strip of the underside, with
+/// points that face down. The loose rest of the skin goes.
+#[test]
+fn a_scanned_piece_behind_curled_skin_stays() {
+    let (v, t) = curled_sheet();
+    let mut points: Vec<(Vec3, Vec3, f32)> = (0..=50 * 25).map(|k| (Vec3::new(0.4 * (k % 51) as f32, 0.4 * (k / 51) as f32, 0.0), Vec3::Z, 1.0)).collect();
+    let end = v[v.len() - 1].x;
+    points.extend((0..=25 * 2).map(|k| (Vec3::new(end + 0.4 * (k / 26) as f32, 0.4 * (k % 26) as f32, -1.0), -Vec3::Z, 1.0)));
+    let (w, kept) = without_curled_rims(v.clone(), t.clone(), &PointGrid::new(points, 1.5), 0.8, 24);
+    let under = kept.iter().filter(|t| t.iter().all(|&i| w[i as usize].z < -0.8 && w[i as usize].x > 13.0)).count();
+    let (alone, _, pieces) = filter_components(w.clone(), kept.clone(), 0, 1.0);
+    eprintln!("{} of {} triangles stay, {under} of them on the underside; {pieces} smaller pieces", kept.len(), t.len());
+    assert!(under >= 60 && kept.len() < t.len() - 60, "{under} on the underside, {} of {}", kept.len(), t.len());
+    assert!(pieces == 1 && alone.len() < w.len(), "{pieces}");
 }
 
 /// Without an open edge nothing goes, whichever way the points face.

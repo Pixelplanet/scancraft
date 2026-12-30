@@ -1110,23 +1110,41 @@ fn smoothed_from(grid: &PointGrid, normals: &[Vec3], radius: f32) -> Vec<Vec3> {
 }
 
 /// [`peel_curled_rims`]: points within this many spacings of a triangle speak for it ...
-const CURLED_REACH: f32 = 3.0;
+const CURLED_REACH: f32 = 2.0;
 /// ... when they face its way within this cosine (about 78°).
 const CURLED_FACING: f32 = 0.2;
+
+/// The oriented points as they came in, for [`peel_curled_rims`]: also those the layer and outlier
+/// filters dropped, with the normals they had before the refit. Both speak for surface the scan has.
+fn input_points(cloud: &PointCloud, spacing: f32) -> PointGrid {
+    let oriented = |q: &Point3D| {
+        let (p, n) = (Vec3::from(q.position), Vec3::from(q.normal).normalize_or_zero());
+        (p.is_finite() && n != Vec3::ZERO).then_some((p, n, 1.0))
+    };
+    PointGrid::new(cloud.points.par_iter().filter_map(oriented).collect(), CURLED_REACH * spacing)
+}
+
+/// [`peel_curled_rims`], then the crumbs (pieces under `min_triangles`) go. A larger piece that hung on
+/// the curled skin alone is scanned surface: it stays, however small beside the rest.
+fn without_curled_rims(vertices: Vec<Vec3>, tris: Vec<[u32; 3]>, points: &PointGrid, reach: f32, min_triangles: usize) -> (Vec<Vec3>, Vec<[u32; 3]>) {
+    let tris = peel_curled_rims(&vertices, tris, points, reach);
+    let (vertices, tris, _) = filter_components(vertices, tris, min_triangles, 0.0);
+    (vertices, tris)
+}
 
 /// Cuts off the skin that curls under at open rims. The field goes on for a spacing or two past the
 /// last points of a sheet, and where their normals lean outwards (a rounded edge, noise) its surface
 /// turns round there and runs back under the sheet. No point within `reach` faces the way of such a
 /// triangle. Only those connected to an open edge through others like them go, so nothing is opened
 /// that was closed (the wall of a pit, the far side of a thin wall), and the cut leaves no nicks.
-fn peel_curled_rims(vertices: &[Vec3], tris: Vec<[u32; 3]>, grid: &PointGrid, reach: f32) -> Vec<[u32; 3]> {
+fn peel_curled_rims(vertices: &[Vec3], tris: Vec<[u32; 3]>, points: &PointGrid, reach: f32) -> Vec<[u32; 3]> {
     let curled: Vec<u32> = (0..tris.len() as u32)
         .into_par_iter()
         .filter(|&t| {
             let [a, b, c] = tris[t as usize].map(|i| vertices[i as usize]);
             let (n, x) = ((b - a).cross(c - a).normalize_or_zero(), (a + b + c) / 3.0);
             let mut facing = false;
-            grid.around(x, reach, |i| facing = facing || grid.n[i].dot(n) > CURLED_FACING && (grid.p[i] - x).length_squared() < reach * reach);
+            points.around(x, reach, |i| facing = facing || points.n[i].dot(n) > CURLED_FACING && (points.p[i] - x).length_squared() < reach * reach);
             !facing
         })
         .collect();
@@ -1479,12 +1497,14 @@ pub fn reconstruct(cloud: &PointCloud, config: &SurfaceConfig) -> (Mesh, Surface
 
     let positions: Vec<Vec3> = projected.iter().map(|p| p.0).collect();
     let normals_by_old: Vec<Vec3> = projected.iter().map(|p| p.1).collect();
-    let marched = tris.len();
-    let tris = if config.peel_rims { peel_curled_rims(&positions, tris, &grid, CURLED_REACH * spacing) } else { tris };
-    stats.peeled_triangles = marched - tris.len();
     // filter_components renumbers vertices; carry the normals through by position order.
-    let (positions_kept, tris, dropped) = filter_components(positions.clone(), tris, config.min_component_triangles, config.min_component_fraction);
+    let (mut positions_kept, mut tris, dropped) = filter_components(positions.clone(), tris, config.min_component_triangles, config.min_component_fraction);
     stats.dropped_components = dropped;
+    if config.peel_rims {
+        let marched = tris.len();
+        (positions_kept, tris) = without_curled_rims(positions_kept, tris, &input_points(cloud, spacing), CURLED_REACH * spacing, config.min_component_triangles);
+        stats.peeled_triangles = marched - tris.len();
+    }
     let color = ColorRgba::new(210, 215, 225, 255);
     // Map kept positions back to their normals (filter_components keeps first-use order of the
     // surviving vertices, so a lookup by exact position is unambiguous enough; ties share normals).
