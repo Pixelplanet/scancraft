@@ -920,7 +920,7 @@ pub const MOCK_STILL_THINGS: &[StillThing] = &[
     StillThing::Block { centre: [-60.0, 190.0, 60.0], half: [40.0, 5.0, 45.0], yaw_deg: 12.0 },
     StillThing::Block { centre: [80.0, 185.0, 112.0], half: [45.0, 5.0, 6.0], yaw_deg: 0.0 },
     StillThing::Post { at: [92.0, 118.0], radius: 9.0, z: [-8.0, 70.0] },
-    StillThing::Block { centre: [-150.0, 20.0, 8.0], half: [18.0, 25.0, 14.0], yaw_deg: 0.0 },
+    StillThing::Block { centre: [-172.0, 45.0, 12.0], half: [18.0, 25.0, 18.0], yaw_deg: 0.0 },
     StillThing::Block { centre: [155.0, -10.0, -2.0], half: [25.0, 30.0, 6.0], yaw_deg: -8.0 },
 ];
 

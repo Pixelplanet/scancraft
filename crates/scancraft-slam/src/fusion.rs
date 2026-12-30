@@ -38,8 +38,8 @@ pub(crate) struct FuseJob {
 /// surface). Returns the number of new surfels.
 pub(crate) fn fuse_into(model: &mut SurfaceModel, job: &FuseJob) -> usize {
     let mut bounds = (job.pose.translation, job.pose.translation);
-    model.next_frame(job.leave_out_still, &job.pose, &job.points, job.view.as_ref());
     let fill = believable_fill(model, job);
+    model.next_frame(job.leave_out_still, &job.pose, [&job.points, &fill], job.view.as_ref());
     let new_points = insert_points(model, &job.pose, &job.points, false, &mut bounds) + insert_points(model, &job.pose, &fill, true, &mut bounds);
     finish(model, job, bounds);
     new_points
@@ -230,8 +230,9 @@ impl Fusion {
                         let insert = scancraft_core::prof::span("fusion.insert");
                         let believed = {
                             let mut m = model.lock().unwrap();
-                            m.next_frame(job.leave_out_still, &job.pose, &job.points, job.view.as_ref());
-                            believable_fill(&mut m, &job)
+                            let believed = believable_fill(&mut m, &job);
+                            m.next_frame(job.leave_out_still, &job.pose, [&job.points, &believed], job.view.as_ref());
+                            believed
                         };
                         for (points, fill) in [(&job.points, false), (&believed, true)] {
                             for chunk in points.chunks(CHUNK) {

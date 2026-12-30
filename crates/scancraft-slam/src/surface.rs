@@ -323,9 +323,9 @@ impl SurfaceModel {
     }
 
     /// The next frame to be inserted ([`insert_frame`](Self::insert_frame)) was made at `pose` (its
-    /// points and view in the sensor frame). `leave_out_still`: of a part on a turntable, without what
+    /// points, the fill and the view in the sensor frame). `leave_out_still`: of a part on a turntable, without what
     /// stands still around it.
-    pub(crate) fn next_frame(&mut self, leave_out_still: bool, pose: &scancraft_core::Transform, points: &[(Vec3, Vec3)], view: Option<&crate::FreeSpaceView>) {
+    pub(crate) fn next_frame(&mut self, leave_out_still: bool, pose: &scancraft_core::Transform, points: [&[(Vec3, Vec3)]; 2], view: Option<&crate::FreeSpaceView>) {
         self.stand = 0;
         if !leave_out_still {
             return;

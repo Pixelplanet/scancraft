@@ -119,6 +119,10 @@ impl Pass {
             }
             let e = 0.2;
             let normal = Vec3::new(scene(p + Vec3::X * e) - scene(p - Vec3::X * e), scene(p + Vec3::Y * e) - scene(p - Vec3::Y * e), scene(p + Vec3::Z * e) - scene(p - Vec3::Z * e)).normalize_or_zero();
+            // (A scanner gives no depth on what it sees at a very flat angle.)
+            if normal.dot(-dir.normalize()) < 0.3 {
+                continue;
+            }
             if part(p) < 0.5 && (self.black)(to_part * p, to_part * normal) {
                 continue;
             }
@@ -195,14 +199,6 @@ impl Pass {
         let (part, room): (Vec<Vec3>, Vec<Vec3>) = all.iter().partition(|p| self.off_part(**p) < 3.0);
         let gone = |points: &[Vec3]| points.iter().filter(|p| !left.contains(&bits(p))).count();
         let seen = Seen { part: part.len(), part_lost: gone(&part), room: room.len(), room_gone: gone(&room) as f32 / room.len().max(1) as f32 };
-        if std::env::var_os("STILL_REST").is_some() {
-            let mut rest = std::collections::BTreeMap::<(i32, i32), (usize, usize)>::new();
-            for p in &room {
-                let e = rest.entry(((p.z / 20.0).floor() as i32 * 20, (p.truncate().length() / 20.0) as i32 * 20)).or_default();
-                *e = (e.0 + 1, e.1 + left.contains(&bits(p)) as usize);
-            }
-            println!("{name}: height, radius: points, left\n  {rest:?}");
-        }
         println!("{name}: part {} points, {} lost; around it {}, {:.1} % gone", seen.part, seen.part_lost, seen.room, 100.0 * seen.room_gone);
         seen
     }

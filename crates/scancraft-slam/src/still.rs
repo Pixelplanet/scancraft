@@ -25,7 +25,7 @@
 use crate::carve::FreeSpaceView;
 use glam::{DMat3, DVec3, IVec3, Mat4, Vec3};
 use scancraft_core::Transform;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 const CELL_MM: f32 = 5.0;
 const CELL_DEG: f32 = 5.0;
@@ -66,7 +66,7 @@ const TOGETHER_MM: f32 = 12.0;
 /// Without that proof ([`Stand::outside`]): this much further out than anything that turns, mm, and with
 /// normals so far off the direction to the axis (sine).
 const OUTSIDE_MM: f32 = 10.0;
-const NOT_ROUND: f32 = 0.35;
+const FACES_AXIS: f32 = 0.35;
 /// How uneven a round thing may look: the scanner's cameras and projector stand beside each other, degrees.
 const EVEN_DEG: f32 = 15.0;
 /// In a whole turn what turns with the part comes by at so many of the 36 angles in front of the axis.
@@ -252,7 +252,7 @@ pub(crate) struct StillThings {
 impl StillThings {
     /// Takes the next stored frame. Returns the number of the stand it was made from, and from which
     /// radius on ([`beyond`](Self::beyond)) the answer of [`keeps`](Self::keeps) may have changed.
-    pub fn observe(&mut self, pose: &Transform, points: &[(Vec3, Vec3)], view: Option<&FreeSpaceView>) -> (u8, Option<f32>) {
+    pub fn observe(&mut self, pose: &Transform, points: [&[(Vec3, Vec3)]; 2], view: Option<&FreeSpaceView>) -> (u8, Option<f32>) {
         // The newest stand first; one frame placed wrong must not end it for good.
         let n = self.stands.len();
         let known = (n.saturating_sub(3)..n).rev().find(|&i| self.stands[i].axis.is_none() || self.stands[i].fits(pose));
@@ -319,15 +319,15 @@ impl Stand {
         now.place(axis.at).0 < AXIS_MOVED_MM && now.up.angle_between(axis.up).to_degrees() < AXIS_TILTED_DEG
     }
 
-    fn observe(&mut self, pose: &Transform, points: &[(Vec3, Vec3)], view: Option<&FreeSpaceView>) -> Option<f32> {
+    fn observe(&mut self, pose: &Transform, points: [&[(Vec3, Vec3)]; 2], view: Option<&FreeSpaceView>) -> Option<f32> {
         let first = *self.first.get_or_insert(*pose);
         if self.frames.last().is_some_and(|f| angle_deg(&f.pose, pose) < FRAME_STEP_DEG && f.pose.translation.distance(pose.translation) < FRAME_STEP_MM) {
             return None;
         }
         let was_known = self.axis.is_some();
         self.learn_axis(&first, pose);
-        let step = points.len().div_ceil(FRAME_POINTS).max(1);
-        self.frames.push(Frame { pose: *pose, points: points.iter().step_by(step).copied().collect(), turn_deg: 0.0 });
+        let step = (points[0].len() + points[1].len()).div_ceil(FRAME_POINTS).max(1);
+        self.frames.push(Frame { pose: *pose, points: points[0].iter().chain(points[1]).step_by(step).copied().collect(), turn_deg: 0.0 });
         if let Some(axis) = self.axis {
             // (Once the axis is known, the frames before it have their turn too.)
             for i in if was_known { self.frames.len() - 1 } else { 1 }..self.frames.len() {
@@ -454,48 +454,31 @@ impl Stand {
 
     /// Steady cells that no view could look through, because there is nothing behind them: they are still
     /// as well when they stand further out than all that was ever seen turning (`turning_mm`) and are no
-    /// round thing. That one faces the axis all around, and what is seen of it, or of a piece of it in a
-    /// whole turn, lies evenly to both sides of the direction away from the scanner.
+    /// piece of a round thing. All that is seen of that one at a height and radius faces the axis, and in a
+    /// whole turn it lies evenly to both sides of the direction away from the scanner.
     fn outside(&self, axis: &Axis, turning_mm: f32) -> Vec<Vec3> {
         if turning_mm == 0.0 || !self.whole_turn() {
             return Vec::new();
         }
-        let mut blocks: HashMap<IVec3, Vec<&Steady>> = HashMap::new();
-        for s in self.steady.values().filter(|s| axis.place(s.at).0 > turning_mm + OUTSIDE_MM) {
-            blocks.entry(block(s.at)).or_default().push(s);
-        }
         let away = (axis.at - axis.up * axis.at.dot(axis.up)).normalize_or(Vec3::Y);
         let across = axis.up.cross(away);
-        let mut found = Vec::new();
-        while let Some(&start) = blocks.keys().next() {
-            let (mut next, mut thing) = (vec![start], Vec::new());
-            while let Some(b) = next.pop() {
-                if let Some(cells) = blocks.remove(&b) {
-                    thing.extend(cells);
-                    next.extend(around(b));
-                }
-            }
-            let to_side = |s: &Steady| s.normal.dot(axis.up.cross(s.at - axis.at).normalize_or_zero()).abs() >= NOT_ROUND;
-            // At each height: the angles from the direction away from the scanner it is seen between.
-            let angle = |p: Vec3| (p - axis.at).dot(across).atan2((p - axis.at).dot(away)).to_degrees();
-            let row = |s: &Steady| (axis.place(s.at).1 / CELL_MM / 2.0).floor() as i32;
-            let mut ends: HashMap<i32, (f32, f32, Vec3)> = HashMap::new();
-            for s in &thing {
-                let a = angle(s.at);
-                let e = ends.entry(row(s)).or_insert((a, a, s.at));
-                *e = (e.0.min(a), e.1.max(a), if a.abs() > angle(e.2).abs() { s.at } else { e.2 });
-            }
-            let uneven: HashSet<i32> = ends.into_iter().filter(|(_, (from, to, end))| {
-                let mirrored = *end - 2.0 * across * (*end - axis.at).dot(across);
-                (from + to).abs() > 2.0 * EVEN_DEG && self.witnesses.iter().filter(|w| w.view.is_open(mirrored, OFF_LATER_MM)).count() >= PROOFS as usize
-            }).map(|(row, _)| row).collect();
-            let round = |s: &&&Steady| !s.is_still() && !to_side(s) && !uneven.contains(&row(s));
-            let odd = thing.len() - thing.iter().filter(round).count();
-            if odd >= TOGETHER && odd * 4 >= thing.len() {
-                found.extend(thing.iter().map(|s| s.at));
-            }
-        }
-        found
+        // Of each cell: radius and height, the angle from the direction away from the scanner, whether it
+        // faces the axis.
+        let cells: Vec<(f32, f32, f32, bool, Vec3)> = self.steady.values().map(|s| {
+            let ((r, h), d) = (axis.place(s.at), s.at - axis.at);
+            let to_axis = s.normal.normalize_or_zero().dot(axis.up.cross(d).normalize_or_zero()).abs() < FACES_AXIS;
+            (r, h, d.dot(across).atan2(d.dot(away)).to_degrees(), to_axis, s.at)
+        }).filter(|c| c.0 > turning_mm + OUTSIDE_MM).collect();
+        let is_open = |p: Vec3| self.witnesses.iter().filter(|w| w.view.is_open(p, OFF_LATER_MM)).count() >= PROOFS as usize;
+        cells.iter().filter(|&c| {
+            let ring = || cells.iter().filter(|o| (o.0 - c.0).abs() <= CELL_MM && (o.1 - c.1).abs() <= 2.0 * CELL_MM);
+            let all = ring().count();
+            let (from, to) = ring().fold((c, c), |(from, to), o| (if o.2 < from.2 { o } else { from }, if o.2 > to.2 { o } else { to }));
+            let end = if from.2 + to.2 < 0.0 { from.4 } else { to.4 };
+            all >= TOGETHER
+                && (ring().filter(|o| o.3).count() * 2 < all
+                    || (from.2 + to.2).abs() > 2.0 * EVEN_DEG && is_open(end - 2.0 * across * (end - axis.at).dot(across)))
+        }).map(|c| c.4).collect()
     }
 
     /// Works out the limit; says from which radius on it is another one.
