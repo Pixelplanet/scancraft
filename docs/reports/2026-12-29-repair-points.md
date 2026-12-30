@@ -1,6 +1,6 @@
 # Repair marked points by hand: Flatten, Smooth, Fill Gap, and three Select Points faults (2026-12-29)
 
-Status: in progress (branch `agent/j-20261229-223939-fded`).
+Status: done (branch `agent/j-20261229-223939-fded`).
 
 The owner: *"when cleanup or meshing does not work I want tools to fix the points myself"*
 (`docs/open-issues.md` §4.14 item 4). Select Points (`docs/reports/2026-12-28-select-points.md`)
@@ -11,30 +11,30 @@ Apply as one undo step, and fixes three small faults of the tool.
 
 ## Checklist
 
-- [ ] 1. Flatten: the marked points move onto a surface fitted to them, plane or cylinder (the
+- [x] 1. Flatten: the marked points move onto a surface fitted to them, plane or cylinder (the
   user picks; Auto may suggest). `scancraft-align/src/fit.rs` fits are reused. A fit that does
   not hold is refused with a plain sentence with numbers in it.
-- [ ] 2. Smooth: the noise comes out of the marked points along their normals, one strength
+- [x] 2. Smooth: the noise comes out of the marked points along their normals, one strength
   setting. A flat, round or curved patch must not shrink, bulge or get a step at the edge of the
   marked area; real edges and steps inside the area stay.
-- [ ] 3. Fill Gap: the user marks the points around a gap (or across it); the gap inside is
+- [x] 3. Fill Gap: the user marks the points around a gap (or across it); the gap inside is
   filled with points that continue the surroundings, at their spacing, with normals and colour.
   Never outside the marked area, never across two separate layers. Filled points are remembered
   as filled (saved with the pass, survives save, open and undo), shown in their own colour while
   the tool is open, and do not count for alignment quality.
-- [ ] 4. Each action is a preview first (what moves how far, how many points come), then Apply as
+- [x] 4. Each action is a preview first (what moves how far, how many points come), then Apply as
   ONE undo step. Points that are not marked stay bit for bit the same. Works on clouds without
   normals too (estimated). 5 million points stay usable: preview under one second for 200 000
   marked points in release.
-- [ ] 5. Three small faults: the brush size is kept for the session; "Rectangle" is not cut off
+- [x] 5. Three small faults: the brush size is kept for the session; "Rectangle" is not cut off
   in the row of four buttons at the normal card width; after Apply the tool stays open with an
   empty selection.
-- [ ] 6. Every new command also as an `--auto` step, and screenshots of the card in all states
+- [x] 6. Every new command also as an `--auto` step, and screenshots of the card in all states
   with the simulator project, looked at.
-- [ ] 7. Measured on synthetic patches with known truth (plane, cylinder r = 20 mm, a gentle
+- [x] 7. Measured on synthetic patches with known truth (plane, cylinder r = 20 mm, a gentle
   double curve; noise 0.05 and 0.15 mm; a 0.5 mm step inside; a 6 mm and a 15 mm gap): distance
   to the truth before and after, inside and at the border of the area. Table below.
-- [ ] Final checks: all tests of the crates touched, all app tests
+- [x] Final checks: all tests of the crates touched, all app tests
   (`cargo test --release -p scancraft -- --skip discovery`), `cargo check --target
   x86_64-pc-windows-gnu -p scancraft --tests`; AGENTS.md session line; open-issues §4.14 up to
   date; everything committed and pushed.
@@ -255,3 +255,18 @@ orange ellipse), Xvfb + llvmpipe, 1600x1000 unless noted. The card in its states
 
 Also taken and looked at, not committed to keep the folder small: `S02_flatten_plane.png` and
 `S03_flatten_cylinder.png` (the Plane / Cylinder rows, both previewing on the flat spot).
+
+## Verification (final, on the committed tree `e7c95fba`)
+
+- `cargo test --release -j 4 -p scancraft-align -p scancraft-ui -- --skip discovery`: 235 passed,
+  0 failed, 31 ignored (exit 0; the ignored are the real-data and live-scanner tests).
+- `cargo test --release -j 4 -p scancraft -- --skip discovery` (full app suite, 1364 tests):
+  1320 passed, 1 failed, 43 ignored. The one failure,
+  `only_object_tests::a_panic_in_not_the_object_mode_takes_the_click_mode_back_and_the_picture_chooses_again`,
+  is an AI Object test untouched by this change; re-run alone it passes (1 passed, exit 0) — a load
+  flake under the 4-thread suite. All Select Points and repair tests pass.
+- `cargo check --target x86_64-pc-windows-gnu -p scancraft --tests`: exit 0.
+- Mutation proofs M1–M10 above; each new test seen failing with its fix reverted.
+- Ignored measurements: `repair_table` (scancraft-align) and `select_repair_speed` (app) — the
+  numbers in the Measurements and Speed sections above.
+- Screenshots: one `--auto` run, all 12 looked at (section above).
