@@ -498,6 +498,26 @@ fn frames_stay_bounded_without_an_axis() {
     assert!(things.stands[0].frames.len() <= super::MAX_FRAMES, "kept {} frames", things.stands[0].frames.len());
 }
 
+#[test]
+fn retired_stands_hold_no_buffers() {
+    let mut things = super::StillThings::default();
+    let pts: Vec<_> = (0..200).map(|i| (Vec3::new(i as f32 * 0.5, 300.0, 0.0), -Vec3::Y)).collect();
+    for stand_idx in 0..20usize {
+        for in_stand in 0..10usize {
+            let q = Quat::from_rotation_z(-(in_stand as f32 * 2.0).to_radians());
+            let shift = Vec3::new(stand_idx as f32 * 30.0, 0.0, 0.0);
+            let pose = Transform::from_rotation_translation(q, q * Vec3::new(0.0, -300.0, 0.0) + shift);
+            things.observe(&pose, [&pts, &[]]);
+        }
+    }
+    assert!(things.stands.len() >= 10, "expected >= 10 stands, got {}", things.stands.len());
+    for s in &things.stands[..things.stands.len() - 3] {
+        assert_eq!(s.came.capacity(), 0);
+        assert_eq!(s.frames.capacity(), 0);
+        assert!(s.steady.is_empty());
+    }
+}
+
 /// The shown points, sorted.
 fn shown(t: &Tracker) -> Vec<[i32; 3]> {
     let mut points: Vec<_> = t.fused_points().iter().map(|p| (Vec3::from(p.position) * 100.0).round().as_ivec3().to_array()).collect();

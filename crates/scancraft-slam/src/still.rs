@@ -262,7 +262,7 @@ impl StillThings {
             self.stands.push(Stand::new());
             // (Only the limit of the older ones is needed any more.)
             if let Some(old) = n.checked_sub(3).map(|old| &mut self.stands[old]) {
-                *old = Stand { axis: old.axis, limit: old.limit.take(), ..Stand::new() };
+                *old = Stand::retired(old.axis, old.limit.take());
             }
         }
         let changed = self.stands[i].observe(pose, points);
@@ -289,21 +289,25 @@ fn angle_deg(a: &Transform, b: &Transform) -> f32 {
 
 impl Stand {
     fn new() -> Self {
+        Self { came: vec![0; RADII * HEIGHTS], ..Self::retired(None, None) }
+    }
+
+    fn retired(axis: Option<Axis>, limit: Option<StillLimit>) -> Self {
         Self {
             first: None,
             // (The default of a matrix is 1, not 0.)
             lhs: DMat3::ZERO,
             rhs: DVec3::ZERO,
             ups: Vec3::ZERO,
-            axis: None,
+            axis,
             turn_deg: 0.0,
             turned: (0.0, 0.0),
             asked_at: 0.0,
             frames: Vec::new(),
             poses: Vec::new(),
             steady: BTreeMap::new(),
-            came: vec![0; RADII * HEIGHTS],
-            limit: None,
+            came: Vec::new(),
+            limit,
         }
     }
 
