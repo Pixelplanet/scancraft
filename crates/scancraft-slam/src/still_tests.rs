@@ -484,6 +484,20 @@ fn a_turning_flat_face_loses_nothing() {
     }
 }
 
+#[test]
+fn frames_stay_bounded_without_an_axis() {
+    // 500 frames that translate without turning 10 deg: axis stays None, `frames` must not grow unboundedly.
+    let mut things = super::StillThings::default();
+    let pts: Vec<_> = (0..1000).map(|i| (Vec3::new(i as f32 * 0.1, 300.0, 0.0), -Vec3::Y)).collect();
+    for i in 0..500usize {
+        let x = if i % 2 == 0 { 0.0 } else { 6.0 };
+        let pose = Transform::from_rotation_translation(Quat::IDENTITY, Vec3::new(x, -300.0, 0.0));
+        things.observe(&pose, [&pts, &[]]);
+    }
+    assert!(things.stands[0].axis.is_none());
+    assert!(things.stands[0].frames.len() <= super::MAX_FRAMES, "kept {} frames", things.stands[0].frames.len());
+}
+
 /// The shown points, sorted.
 fn shown(t: &Tracker) -> Vec<[i32; 3]> {
     let mut points: Vec<_> = t.fused_points().iter().map(|p| (Vec3::from(p.position) * 100.0).round().as_ivec3().to_array()).collect();

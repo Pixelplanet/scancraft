@@ -45,10 +45,12 @@ const LEAST_TURN_DEG: f32 = 15.0;
 /// The turn before the axis is worked out, and after which it is known well enough, degrees.
 const AXIS_FROM_DEG: f32 = 10.0;
 const AXIS_UNTIL_DEG: f32 = 360.0;
-/// Frames are looked at this far apart, degrees or mm, and at most so many points of each.
+/// Frames are looked at this far apart, degrees or mm, and at most so many points of each; at most
+/// [`MAX_FRAMES`] are kept in a stand.
 const FRAME_STEP_DEG: f32 = 1.2;
 const FRAME_STEP_MM: f32 = 5.0;
 const FRAME_POINTS: usize = 12_000;
+const MAX_FRAMES: usize = 64;
 /// The poses that tell how steady the axis is are this far apart, degrees.
 const AXIS_STEP_DEG: f32 = 2.4;
 /// A turning thing would have moved this far, mm.
@@ -304,9 +306,14 @@ impl Stand {
         if self.poses.last().is_none_or(|p| angle_deg(p, pose) >= AXIS_STEP_DEG) {
             self.poses.push(*pose);
         }
+        // Keep the buffer bounded even while the axis is not known yet.
+        if self.frames.len() > MAX_FRAMES {
+            let excess = self.frames.len() - MAX_FRAMES;
+            self.frames.drain(..excess);
+        }
         let axis = self.axis?;
         // Only the last window's points are needed again.
-        let from = self.frames.iter().rposition(|f| (f.turn_deg - self.turn_deg).abs() > WINDOW_DEG).map_or(0, |i| i + 1).max(self.frames.len().saturating_sub(64));
+        let from = self.frames.iter().rposition(|f| (f.turn_deg - self.turn_deg).abs() > WINDOW_DEG).map_or(0, |i| i + 1);
         self.frames.drain(..from);
         let span = |frames: &[Frame]| {
             let turns = frames.iter().map(|f| f.turn_deg);
