@@ -1606,6 +1606,44 @@ fn select_repair_preview_paints_the_marks_and_keeps_the_rest() {
     }
 }
 
+/// A Delete preview on a pass with filled points shows them teal: the preview paints into the
+/// colour bytes, so the view switches to the vertex shading for it (the lit shading would hide
+/// the teal). A Delete preview without filled points keeps the user's shading (pinned by
+/// `select_repair_leaves_a_shown_pass_with_too_few_marks_as_it_is`).
+#[test]
+fn select_repair_delete_preview_shows_filled_points_teal() {
+    let mut pts = noisy_plane(20.0, 0.5, 0.1, 5);
+    // A stretch of the plane reads as filled (confidence 0), like Fill Gap leaves it.
+    for p in pts.iter_mut() {
+        if p.position[0] > 5.0 && p.position[0] < 15.0 && p.position[1].abs() < 10.0 {
+            p.confidence = 0.0;
+        }
+    }
+    let mut app = app_with_cloud("flat", pts);
+    open_select(&mut app, Vec3::new(0.0, 0.0, 120.0), Vec3::Z);
+    // Delete, marking a corner away from the filled stretch (a marked filled point stays red).
+    app.select.as_mut().unwrap().action = SelectAction::Delete;
+    set_marks(&mut app, |p| p.x > -5.0 && p.x < 0.0 && p.y.abs() < 5.0);
+    assert!(app.wait_for_proposal(Duration::from_secs(60)), "the preview is computed");
+    let proposal = app.proposal.as_ref().expect("a proposal");
+    let part = &proposal.parts[0];
+    assert!(part.shows_colours, "the filled points paint the preview");
+    assert_eq!(
+        app.display_shading(),
+        scancraft_render::PointShading::Vertex,
+        "the teal needs the vertex shading"
+    );
+    let own = edit_cloud(&app);
+    let mut teal = 0;
+    for (p, g) in own.points.iter().zip(part.layer.iter()) {
+        if p.confidence == 0.0 {
+            assert_eq!(g.color, crate::removal::FILLED_COLOUR, "a filled point is not teal");
+            teal += 1;
+        }
+    }
+    assert!(teal > 50, "filled points seen: {teal}");
+}
+
 /// A shown pass with too few marks for the action is left as it is, not a refusal of the
 /// whole preview: front-only marking hits one pass, and a pass behind keeps a few strays.
 #[test]

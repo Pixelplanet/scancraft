@@ -100,11 +100,14 @@ app wires it through the existing Clean proposal path (`removal.rs` `Spec::Selec
   a move). A repair that does not hold returns its sentence from `decide`, which refuses the
   whole proposal: the card's count line shows the sentence (`proposal_failed`) and Apply is
   blocked with "The preview was refused: see the message in the card".
-- **Preview colours**: deleted points red (the existing removal mark), every marked point in the
-  move colour at a floor of 0.30 (so the marked area stays visible even where nothing moves
-  far), movers shading up by distance (full orange at 0.5 mm; the floor and the distance tint
-  compose to 0.30 + 0.70 x k), filled points teal (`confidence == 0.0`) in every Select preview,
-  Delete included.
+- **Preview colours**: deleted points red (the existing removal mark, through the shader in every
+  shading mode), every marked point in the move colour at a floor of 0.30 (so the marked area
+  stays visible even where nothing moves far), movers shading up by distance (full orange at
+  0.5 mm; the floor and the distance tint compose to 0.30 + 0.70 x k), filled points teal
+  (`confidence == 0.0`) in every Select preview, Delete included. A part that paints into the
+  colour bytes carries `shows_colours`; while such a Select preview is shown `display_shading`
+  returns `Vertex` (the lit shading ignores vertex colours), so the tints are visible without
+  switching the view by hand. A plain Delete preview (no filled points) keeps the user's shading.
 - **Filled flag**: a filled point carries `confidence == 0.0` exactly. `project.rs::write_cleaned`
   writes 0 observations for it (the old clamp to ≥1 would lose the flag); `read_cleaned` needs no
   change. `app_project.rs::pass_input` computes the isolation mask on ALL points, applies it, and
@@ -192,6 +195,12 @@ normals, so this hits old data only.
   `db61c2fd`).
 - M7 the mark-tint floor removed -> `select_repair_preview_paints_the_marks_and_keeps_the_rest`
   fails (marked points keep their own colour).
+- M8 the too-few-marks soft skip reverted -> `select_repair_leaves_a_shown_pass_with_too_few_marks_as_it_is`
+  fails (no proposal at all: the stray marks on the pass behind hard-refuse it).
+- M9 the `display_shading` vertex-colour force removed -> the same test fails at its shading
+  assertion (left `Lit`, right `Vertex`).
+- M10 `Part::shows_colours` forced false at the construction -> `select_repair_delete_preview_shows_filled_points_teal`
+  fails (its flag and shading assertions) and the repair test's shading assertion fails with it.
 
 ## Fixes the screenshots exposed (found by looking at the app, not by reading code)
 
@@ -205,9 +214,14 @@ normals, so this hits old data only.
 - **The repair preview's colours were invisible in the default view.** The default point
   shading (`Lit`) ignores vertex colours — the Delete red shows in every mode because it goes
   through the shader's removal-mark pass, but the orange/teal tints live in the points' colour
-  bytes. `display_shading` now returns `Vertex` while a Select repair proposal with a repair
-  part is shown, so the marks are visible without switching the view by hand; a Delete preview
-  keeps the user's shading. Test: the shading assertions in
-  `select_repair_leaves_a_shown_pass_with_too_few_marks_as_it_is`.
+  bytes. A Select part that paints colours now carries `shows_colours`, and `display_shading`
+  returns `Vertex` while such a preview is shown — repair previews and Delete previews on a pass
+  with filled points alike (a Delete preview without filled points keeps the user's shading).
+  Tests: the shading assertions in `select_repair_leaves_a_shown_pass_with_too_few_marks_as_it_is`
+  and `select_repair_delete_preview_shows_filled_points_teal`.
 - Known limit, stated plainly: a REFUSED repair shows its sentence in the card and the status
   bar but paints no marks (no layer is produced); the marks appear as soon as a preview holds.
+  And with a repair action and no marks (right after Apply) every target is below the action's
+  minimum, so no preview is up and filled points render as ordinary points until the next mark —
+  with the Delete action they show teal while the tool sits idle. Making filled points teal
+  whenever the tool is open, preview or not, is an open point (open-issues §4.14).

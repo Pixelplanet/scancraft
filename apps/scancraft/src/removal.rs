@@ -262,6 +262,9 @@ pub struct Part {
     pub outcome: Outcome,
     /// Points deleted (for Downsample: points before minus after).
     pub removed: usize,
+    /// The preview paints into the points' colour bytes (repair tints, filled points teal), so
+    /// the view must show vertex colours for it to be seen.
+    pub shows_colours: bool,
     /// The preview: the surface placed into the project frame, deleted points marked (for
     /// Downsample, the replacing surface). The automatic isolation leaves its points unmarked
     /// when it is not sure, so a doubtful choice is not painted as an error.
@@ -571,6 +574,7 @@ fn decide(spec: &Spec, input: &Input) -> Result<Result<Part, &'static str>, Stri
         Outcome::Replace(c) => own.len().saturating_sub(c.len()),
         Outcome::Repair { .. } => 0,
     };
+    let mut shows_colours = false;
     let layer = match &outcome {
         Outcome::Remove(remove) => {
             let placed = placed();
@@ -585,6 +589,7 @@ fn decide(spec: &Spec, input: &Input) -> Result<Result<Part, &'static str>, Stri
                 for (p, g) in placed.points.iter().zip(layer.iter_mut()) {
                     if p.confidence == 0.0 && !g.is_marked() {
                         g.color = FILLED_COLOUR;
+                        shows_colours = true;
                     }
                 }
             }
@@ -616,11 +621,13 @@ fn decide(spec: &Spec, input: &Input) -> Result<Result<Part, &'static str>, Stri
             for (i, (p, g)) in placed.points.iter().zip(layer.iter_mut()).enumerate() {
                 if p.confidence == 0.0 {
                     g.color = FILLED_COLOUR;
+                    shows_colours = true;
                     continue;
                 }
                 if let Some(bits) = select_bits {
                     if i < bits.len() && bits[i] != 0 {
                         tint(g, 0.30);
+                        shows_colours = true;
                     }
                 }
             }
@@ -631,7 +638,7 @@ fn decide(spec: &Spec, input: &Input) -> Result<Result<Part, &'static str>, Stri
             layer
         }
     };
-    Ok(Ok(Part { target: input.target, name: input.name.clone(), own, outcome, removed, layer: Arc::new(layer), unsure, made_for: input.generation, generation: 0 }))
+    Ok(Ok(Part { target: input.target, name: input.name.clone(), own, outcome, removed, shows_colours, layer: Arc::new(layer), unsure, made_for: input.generation, generation: 0 }))
 }
 
 /// Computes the proposal for `inputs` (the background job; also Apply's job when no current

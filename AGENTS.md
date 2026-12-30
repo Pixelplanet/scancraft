@@ -1755,3 +1755,14 @@ driver 71 + revopoint 213, app 1013 passed, Windows cross-check exit 0. No Windo
   note (3.75 MiB per Hybrid HD frame, whole-session read in the simulator replay) and the sticker-smoothing note (no valid Hybrid HD +
   Marker mode) are checked and documented, not changed. Driver 81+1, pipeline mock_hybrid 5 passed, Windows cross-check exit 0; no
   rendering behaviour changed.
+- 2026-12-29 (agent pool, branch `agent/j-20261229-223939-fded`) — **Select Points repairs: Flatten, Smooth, Fill Gap**
+  (`docs/reports/2026-12-29-repair-points.md`): the marked points move onto a fitted plane or cylinder (Auto suggests; a fit that does
+  not hold is refused with a sentence with numbers), the noise comes out along the normals (one strength; no shrink on a cylinder, no
+  step at the marked area's edge, a real step inside stays), and a gap inside the marks fills with points that continue the surroundings
+  at their spacing, with normals and colour (confidence 0.0, saved with the pass, dropped from the alignment input). Each action is a
+  preview first (marks orange by distance, filled teal; the view switches to vertex colours while such a preview shows), then Apply as
+  one undo step; unmarked points stay bit for bit the same; clouds without normals get them estimated near the marks. Fixed: the brush
+  size is kept for the session, "Rectangle" is not cut off in the mode row, the tool stays open with an empty selection after Apply.
+  Measured on synthetic patches: smooth 0.05→0.017 / 0.15→0.046 mm RMS (border like inside), fill within 0.02 mm of the truth, 200 k
+  marked points preview in under a second on 5 M points. Simulator and synthetic only; not tried on a real scanner. Open: filled points
+  show teal in every preview but not while the tool sits idle with a repair action and no marks.

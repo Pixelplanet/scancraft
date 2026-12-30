@@ -1793,15 +1793,13 @@ impl ScanCraftApp {
     // ------------------------------------------------------------------ device
 
     pub fn display_shading(&self) -> PointShading {
-        // A repair preview paints its marks into the points' own colours (orange by distance,
-        // teal for filled): the lit shading ignores vertex colours, so show them as they are.
+        // A Select preview that paints into the points' colour bytes (repair tints, filled
+        // points teal) needs the vertex shading: the lit shading ignores vertex colours. A
+        // plain Delete preview keeps the user's shading (its red comes through the shader's
+        // mark pass in every mode).
         if let Some(p) = self.shown_proposal() {
-            if let crate::removal::Spec::Select { marks } = &p.spec {
-                if marks.action != crate::removal::SelectAction::Delete
-                    && p.parts.iter().any(|part| matches!(part.outcome, crate::removal::Outcome::Repair { .. }))
-                {
-                    return PointShading::Vertex;
-                }
+            if matches!(&p.spec, crate::removal::Spec::Select { .. }) && p.parts.iter().any(|part| part.shows_colours) {
+                return PointShading::Vertex;
             }
         }
         if !self.manual_point_shading && self.point_shading == PointShading::Lit
