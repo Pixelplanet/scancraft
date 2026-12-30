@@ -968,7 +968,8 @@ the fixes for ScanCraft's own scan noise
     2026-12-29: **not reproduced** — a plain plate with the same little-noise frame model
     (`own_ff_flat_quiet`) has no pit, so the real scan has something there the simulator does not model;
     the flat-face pits themselves are reproduced on `own_ff_flat_fine` (17 pits, deepest 2.53 mm).
-    The guard of `agent/mesh-pits` changes nothing there (35 -> 34): another cause, open.
+    The guard of `agent/mesh-pits` changes nothing there (35 -> 34): 26 of the 34 are no pits but skin that curls under at long
+    open rims, part of the fringe. Peeling that skin off from the rim inwards is the next step.
   - `own_laser_dome_strays`: Make Solid lies 0.03 mm too far in where strays face the way the surface does
     (0.004 mm out without them).
   - `scraper` keeps detached turntable/table scraps beside the part in isolation (`comp 6 / 5`).

@@ -1764,5 +1764,6 @@ driver 71 + revopoint 213, app 1013 passed, Windows cross-check exit 0. No Windo
   `own_ff_box_fine` 34 -> 7, `perforated_grille` keeps its 258 probes; 20 of 3,213 evaluation numbers worse, most of them a little.
   Private Full-field scans: two rough ones 31 -> 19 and 32 -> 21 pits, open edges halved; one with little noise 35 -> 34; laser
   scans almost unchanged. So the pits are partly fixed.
-  Open: the pits of the scan with little noise (cause unknown), the fringe at open rims (the 1.5-spacing band past the last points; trimming it costs scanned surface) and pits at the
+  Most of what stays is skin that curls under at open rims (26 of 34 on the scan with little noise), not pits.
+  Open: the fringe at open rims (the 1.5-spacing band past the last points; trimming it costs scanned surface) and pits at the
   foot of steps and bosses.
