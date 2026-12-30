@@ -15,6 +15,12 @@ Checklist (a line is ticked only when it is done, tested, committed and pushed):
 - [ ] 5. Tracking benchmark (`tests/track_bench.rs`, `examples/track_bench`): no case worse. Status: one mixed case, `feature-step` (section 4) — lost 89 -> 0 frames, coverage 83 -> 99.3 %, worst pose 14.3 -> 9.6 mm, but bad frames 13 -> 72 (base's lower count is survivorship: it lost the feature-poor stretch); the compare tool flags it. Everything else identical or better at seeds 1, 2, 3 and 5 (seeds 2 and 3: all 39 cases exactly identical, no limit crossed — section 4).
 - [x] 6. Final checks: tests of the touched crates, all app tests, `cargo check --target x86_64-pc-windows-gnu -p scancraft --tests`; this report, the AGENTS.md session-log line and open-issues 4.16/4.28 updated; everything committed and pushed. Done on the final code: app suite 1314 passed / 0 failed / 42 ignored, `scancraft-pipeline --lib --tests` 247 passed / 0 failed / 25 ignored, `scancraft-driver --lib --tests` 81 passed / 0 failed, Windows cross-check exit 0 (all with `--skip discovery`, `CARGO_INCREMENTAL=0`, `--release`, one build at a time).
 
+Review follow-up (run 3, 2026-12-30, code commits `4009aa5c`..`7f2bb8cf`, this section in the
+report commit): the independent review's three
+findings checked — 1 (high) and the code cause of 2 fixed with re-pinned tests, 3 held open for
+the owner/tracking track; benchmark seeds 5 and 1 bit-identical old vs new, matrix diff clean.
+See **"After the review"** at the end of this report; open-issues 4.16/4.28 updated.
+
 ## 1. Reproduction (base code, `b6dcdba6`)
 
 ### 1.1 Open-issues 4.28: the region varies with the frame
@@ -93,6 +99,12 @@ either the full pool found one, or its plane lies distinctly nearer along the no
 degrees, more than 5 mm: the platter's near rim tipping the plane from the table onto the disc
 top). With neither finding a disc and the plane unmoved, the windowed answer stands, so a pass
 whose region already worked is bit-identical to before.
+
+> **Superseded by the review follow-up (run 3, 2026-12-30) — see "After the review" at the end
+> of this report.** The unverified-nearer-plane arm is deleted (it cropped a low, wide part
+> away) and the −2 mm lower rise bound is dropped (it threw away verified discs): the retry now
+> wins only with a verified disc rim of its own. Benchmark seeds 5 and 1 bit-identical old vs
+> new (39/39 cases each); the matrix diff in "After the review" lists every changed row.
 
 **The retry must be a small correction, or it is refused** (added after the first matrix run,
 section 3): the full pool may take over only when its plane lies within −2..+40 mm of the
@@ -582,3 +594,106 @@ cov the part-surface coverage in %, lost/bad the tracking frames. **changed** ma
 | wide95, Marker, FF HD, seed 5, 4 deg | (17.6,-60.9) z -8 R 222 | 55/3.6/41.4 | 75.1 23/14 | (17.6,-60.9) z -8 R 222 | 55/3.6/41.4 | 75.1 23/14 |
 
 142 rows, 118 bit-identical, 24 changed.
+
+## After the review (run 3, 2026-12-30, branch `agent/j-20261229-223947-d4ea`)
+
+The independent review (branch `agent/j-20261229-223948-0832`, FINDINGS: 3 — high 1, medium 2)
+checked out this branch at `92ad9283`. Each finding was checked in the code, reproduced with
+`region_probe` scenes, and fixed where it held; every fix has a test seen failing on the old
+code (the old `pick_estimate` logic was swapped back in temporarily and the new pins failed).
+An env-gated trace inside `pick_estimate` (since removed) recorded which arm fired in every
+measured row.
+
+### Finding 1 (HIGH): the retry took a low, wide part's flat top for the platter — HELD, fixed
+
+Mechanism confirmed by the trace: the arm `plausible && rise > 5.0` accepted a retry with **no
+verified disc on either side**. Reproduced on six `region_probe` scenes of the reviewer's table
+(low wide boxes, scanner 240-270 mm, window 250-500 mm): all six fired that arm (windowed plane
+on the table, retry plane 18-32 mm nearer on the part's top, parallel, centre 23-56 mm
+in-plane) and the region stood on the part top with R 62-70 mm, coverage 7.1-22.2 % against
+base 78.3-94.5 % (the low75x10 and low80x10 rows match the reviewer's numbers to the decimal).
+
+Fix: the arm is deleted — the retry wins only with a verified disc rim of its own. The estimate
+raises its plane onto a disc top only through that verified fit (step 3 of `region_on_plane`),
+and the verification (lowest dominant layer, circular rim, enough standing on it, at most
+`MAX_DISC_TOP_MM` over the plane) is what separates the platter's top from a part's own top
+face. An arm census over every measured win (4.28 all eight switch times, the std/desk/rim/wall
+Feature rows, benchmark feature-table-normal/uneven/held/step at seed 5) showed **every win
+fires the disc arm**; the no-disc arm fired only in the fault scenes and in one sparse rendered
+unit-test scene. After the fix all six low-wide rows are bit-identical to base (plane −8,
+coverage 78.3-94.5 %); the scenes are kept in `region_probe` as regression pins.
+
+Cost, stated honestly: the support search (Feature/Color) verifies a disc only as a dominant
+layer *above* its plane (`dominant_disc`); when its plane tips onto the disc top directly, no
+rim is verified there and such a retry is now refused — the windowed plane stands. In the
+simulator every measured support-search win verified its disc through the dominant-layer path,
+so no measured win is lost (matrix diff below); the rendered unit test
+`the_region_estimate_sees_the_platter_rim_outside_the_capture_window` pins the conservative
+behaviour for that case. Adding a plane-is-the-disc rim check to `dominant_disc` was considered
+and rejected: a round part's top filling the view would verify as a "disc" and the tight
+disc-centred crop would cut the part — support passes have no downstream marker judge.
+
+### Finding 2 (MEDIUM): a verified disc thrown away; 4.28 not fixed in general — HELD in part, fixed in part
+
+Code cause confirmed by the trace: 4.28 with depth noise, seed 5 at 780 ms — the retry verifies
+the right disc (R 104.7, on the axis) but the old `rise > -2.0` bound refused it because the
+tilted windowed plane (2.4° through disc and table) lies 9.7 mm nearer; same at seed 2 / 260 mm /
+660 ms (rise −11.3 mm, region R 56 kept). Fix: in the disc arm the lower rise bound is dropped —
+a windowed plane lying nearer than a *verified* disc top stands on something above the platter (a
+part's top, or a tilted mix of disc and table), so the verified disc wins. Still refused: tilt
+over 3°, a disc top at or above `MAX_DISC_TOP_MM` over the windowed plane, a centre jump over
+60 mm in-plane.
+
+After the fix the two rise-bound rows take the verified disc: seed 5 / 780 ms R 113 -> 147,
+centre on the axis, coverage 90.3 -> 96.7 %; seed 2 / 260 mm / 660 ms R 56 -> 146, coverage
+90.2 -> 99.5 %. Seed 2 / 260 mm / 780 ms still refuses (centre jump 60.9 mm against the 60 mm
+bound; region R 58, coverage 91.8 %, unchanged from base) — left as is: the bound is the
+conservative choice under the owner's never-cost-part-surface rule, and the row was already bad
+on base (not a regression).
+
+Not fixed, and the documents corrected (open-issues 4.28 no longer says simply FIXED): std
+Feature seed 5 at 4 deg stays on the table (the retry finds nothing better within the bounds —
+pre-existing, unchanged); Color keeps the old rule by design (measured harmful when forced on);
+4.28 with noise is not fixed at every switch time and distance.
+
+### Finding 3 (MEDIUM): feature-step seed 5 worse; the part's lowest 3 mm — HELD, not fixable in this track
+
+feature-step: traced — its region change fires the **disc** arm (verified disc, rise ~8 mm), so
+deleting the no-disc arm does not revert it. The mixed result is the tracking interaction of
+report section 4 (Feature accepts offset poses in the feature-poor stretch with the still desk
+cropped out, where base lost those frames): bad 13 -> 72, lost 89 -> 0, coverage 83 -> 99.3 %.
+A region-only rule cannot keep the still desk for tracking while cropping it from fusion (the
+single-region design cannot express that); the fix belongs to the tracking track. Left open for
+the owner.
+
+The contact band (the part's lowest 3 mm where the plane moves from the table to the disc top):
+root-caused in section 6 as the existing `above_base`/`contains` anti-slide rule
+(`crates/scancraft-pipeline/src/lib.rs:1399`) meeting the raised plane — not a fault of the
+retry. The base-based mitigation measured byte-identical and the smaller-margin mitigation
+cost 31 of 40 frames at 4 deg/frame (section 6). Not changed unilaterally; owner trade-off,
+remains open.
+
+### Verification of the review fix
+
+- Mutation proof: with the old `pick_estimate` logic swapped back in, the re-pinned
+  `the_region_fallback_keeps_a_working_windowed_estimate` fails (first at the no-disc nearer
+  plane pin); with the fix it passes, and all 84 turntable tests pass.
+- Tracking benchmark, full 39 cases, old logic vs new logic (rule on in both), seeds 5 and 1,
+  `tools/eval/track_compare.py`: **all 39 cases have exactly the same quality numbers at both
+  seeds — no limit crossed, nothing worse, nothing better**. The review fix changes no benchmark
+  case; the feature-step mixed case is unchanged (finding 3 stays with the tracking track).
+- `region_probe` matrix, old logic vs new logic (`--seeds 1,5 --speeds 4 --new-defaults`, all
+  scenes including the new low-wide and 4.28-noise pins): **101 rows bit-identical, no row
+  worse**. The only differences are the intended fixes: the six low-wide rows go from the fault
+  (plane on the part top, R 62-70, coverage 7.1-22.2 %) to bit-identical base (plane −8,
+  coverage 78.3-94.5 %); two 4.28-noise rows go from bad to good (above); one 4.28-noise row
+  (seed 2 / 260 mm / 780 ms) is unchanged (the 60 mm centre bound). Every other scene row —
+  4.28 all eight switch times, 4.28-near150, std/desk/rim/wall/wide/flat in Marker, Feature and
+  Color at seeds 1 and 5 — is bit-identical between the old and the new logic, so no measured
+  win of the shipped rule is lost.
+- Tests (`cargo test --release -j4 --no-fail-fast -p scancraft-pipeline -p scancraft-markers
+  -p scancraft -- --skip discovery`, exit 0): scancraft-pipeline **248 passed, 0 failed,
+  25 ignored** (lib 137 + integration targets), scancraft-markers **165 passed, 0 failed,
+  3 ignored**, all app tests **1314 passed, 0 failed, 42 ignored** plus the e2e target 1 passed
+  (1728 passed in total; the previously flaky `not_the_object_ends_with_the_object` passed in
+  this run). `cargo check --target x86_64-pc-windows-gnu -p scancraft --tests` **exit 0**.

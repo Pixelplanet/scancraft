@@ -1733,12 +1733,15 @@ never copy or translate their code. The owner sees the most gain in item 1.
   and Color. Fixed for Feature turntable passes on branch `agent/j-20261229-223947-d4ea`
   (report `reports/2026-12-29-turntable-region.md`).
   The region estimate retries with the depth the capture window cuts away (the platter's near rim)
-  when the windowed points find no disc, kept only as a small correction onto the platter (plane
-  within −2..+40 mm along the normal, centre ≤60 mm in-plane, normal within 3°, never when the
-  windowed estimate found nothing — bounds measured on wide parts the ungated retry cut, coverage
-  76 -> 3 %). Benchmark seed 5: feature-table-normal lost 131 -> 0 frames, coverage 62 -> 100 %,
-  background 10 -> 0 %; feature-uneven/held likewise; 35 of 39 cases bit-identical to base, seed 1
-  no limit crossed. **Color keeps the old rule** (gated off: forcing it on moved color-table-normal
+  when the windowed points find no disc, kept only when the retry **verifies a disc rim of its
+  own** (the estimate raises its plane onto a disc top only through that verified fit) and stays
+  a small correction onto the platter (disc top below +40 mm over the windowed plane, centre
+  ≤60 mm in-plane, normal within 3°, never when the windowed estimate found nothing). Review of
+  2026-12-30 (report "After the review"): the previous arm that also took an *unverified* nearer
+  plane cropped a low, wide part away (coverage 94 -> 19 %) and is deleted; the previous −2 mm
+  lower rise bound threw away verified discs and is dropped (a windowed plane nearer than a
+  verified disc top stands on something above the platter). Benchmark seeds 5 and 1: all 39 cases
+  bit-identical before/after that review fix. Color keeps the old rule (gated off: forcing it on moved color-table-normal
   from 0 to 129 bad frames — the still desk is the static reference Color poses lean on); its
   desk-taken fault stays open. feature-step (stop-and-go Feature) is mixed: no lost frames but a
   systematic ~1.5° / 6-9 mm offset through the feature-poor stretch where base lost the frames
@@ -2084,7 +2087,7 @@ a PC with a strong graphics card. Useful at best as a proposal that ScanCraft th
 scan and measures (planes, cylinders and axes already come from `scancraft-align::fit`), never as the result itself. Related:
 the scan-to-CAD line in `docs/architecture/merge-and-ai.md`.
 
-### 4.28 Turntable passes: the capture region depends on the frame it is taken from (2026-12-28) — FIXED 2026-12-30, branch `agent/j-20261229-223947-d4ea`
+### 4.28 Turntable passes: the capture region depends on the frame it is taken from (2026-12-28) — fixed for the recorded case; with depth noise partly open (2026-12-30, branch `agent/j-20261229-223947-d4ea`)
 
 Root cause measured (report `reports/2026-12-29-turntable-region.md`, section 1.1): the capture
 window's near limit (250 mm) cuts the platter's near rim at the 4.28 camera distance (280 mm), so
@@ -2092,12 +2095,18 @@ the plane fit saw no complete disc and landed on whatever the pooled frames show
 with a piece of the wall (R 191-193, background 47-51 % fused in wrong places), the table alone
 (centre 28-33 mm off), or a partial disc (R 117, platter and part bottom cropped, coverage 90.4 %).
 Fix: the estimate retries with the depth outside the window (half the near limit) when the
-windowed points find no disc, gated to a small correction onto the platter (see 4.16). All eight
-switch times now give R 147-148, centre on the axis, plane on the disc top, background 0 %,
-coverage 96.6-97.6 %. Old recordings replay with the old rule (capture-record switch
-`turntable_region_full_depth`, absent = off).
+windowed points find no disc, and takes the retry only when it verifies a disc rim of its own
+(see 4.16). All eight switch times of the recorded case now give R 147-148, centre on the axis,
+plane on the disc top, background 0 %, coverage 96.6-97.6 %. Old recordings replay with the old
+rule (capture-record switch `turntable_region_full_depth`, absent = off).
 
-- Open: whether real turntable recordings vary as much (no real recording with a wall behind the
+- Open: with depth noise not every switch time and distance is fixed (report "After the review":
+  seed 5 at 780 ms and seed 2 at 260 mm / 660 ms were refused by a lower rise bound that threw
+  away a verified disc — fixed in the review follow-up (R 113 -> 147, coverage 90.3 -> 96.7 %;
+  R 56 -> 146, 90.2 -> 99.5 %); seed 2 at 260 mm / 780 ms still refuses on the 60 mm centre
+  bound (jump 60.9 mm, region R 58, coverage 91.8 %); std Feature seed 5 and Color remain open,
+  see 4.16);
+  whether real turntable recordings vary as much (no real recording with a wall behind the
   platter was tried); the still-check design (drop what does not turn with the part) is not
   implemented and remains the answer for scenery inside the swept circle; the contact-band cost
   (report section 3) is root-caused in report section 6 — the 3 mm plane-margin band above the
