@@ -135,3 +135,30 @@ The worker matched the selected development trajectory on all three seed-0 repla
 **24/24** within both error limits, largest increase 0.4781 mm on XCs-0. All **8/8 XC** and **8/8 XCs** retained the entire median improvement of shape. All eight C3 runs kept D, including the three refusals documented in part 1. This passes the judge comparison against the reviewed solver. It does not repair the three regressions against the earlier solver.
 
 The app uses the original view spacing for passes with more than 300 pictures to avoid taking just the first 300. Shorter passes include the normally thinned pictures for voting. The worker runs used the short-pass path. The CLI and card now say when pictures judged the proposed placements without a subsequent drift fit.
+
+### Handheld follow-up and controls
+
+Two existing simulator tests caught a regression after the held-out runs. The continued-pass repair and the surface movement test both need a group to turn together by 6°. Applying the same rigid transform to both points preserves their distance. Even perfect internal matches cannot distinguish the two placements.
+
+For handheld only, if at least three frames move over 3 mm and **all** such corrections agree with the first within 1° and 1 mm at both observed centres, only pairs across the moving block can veto the whole repair. A veto needs at least three pairs, over 60% worsening and median worsening over 0.1 mm. Otherwise the original shape proof and drift check stand. This leaves an unobservable common move dependent on those original checks. A varying correction such as HC1 still needs local evidence. I did not repeat the held-out seeds.
+
+Five production control runs reported pictures too dark for drift checking. F2 (421 frames), F3 (763), F75 (457), XF (1,041) and XFs (572) had zero changes to poses or discard flags.
+
+## 3. Shape timing
+
+I timed progress callbacks on one isolated release run per version and input, starting after three seconds below 15% overall CPU use, at below-normal priority on eight logical processors. Other laptop activity during the runs was uncontrolled. Pair time includes both selection and registration. Shape runs from the first progress event through Done. Total covers Check Pass, excluding replay and loading. All times are seconds.
+
+HC2 repeated the initial registrations on its strict retry. The first attempt now keeps its first-round ordered pair list and fit results alive until retry or return. A strict retry starts at the same stored poses and consumes those results only for an identical list. Acceptance, solving and all subsequent rounds run again. C3 had no retry.
+
+| Input | Frames | Pairs before → after | Shape before → after | Total before → after | After per 1,000 |
+|---|---:|---:|---:|---:|---:|
+| HC2 stored | 1,157 | 101.94 → 57.84 | 110.67 → 63.90 | 125.83 → 78.37 | 67.73 |
+| C3-0 | 657 | 28.86 → 24.26 | 29.92 → 25.23 | 54.09 → 49.02 | 74.61 |
+
+On HC2 the first pair phase of the retry went from 32.97 s to 0.61 s. Even C3 ran faster despite no reuse, so the entire wall time difference cannot be attributed to caching. Neither run meets 60 s per 1,000 frames. For both inputs the exported transform files matched byte for byte and the only differing JSON field was elapsed seconds. I did not compare internal floating-point intermediates or reconstruct clouds.
+
+## Verification
+
+Release tests excluded discovery. The Windows app suite with 12 test threads passed 1,329 tests, failed eight, ignored 43 and filtered two. Six failures timed out waiting for capture. The other two exposed the handheld regression above. After the fix all eight passed serially with their original assertions and time limits. The app integration test passed separately. I did not repeat the whole parallel suite. No live scanner or interactive UI test ran.
+
+HC1 stored was repeated after the rigid-repair change and caching. All frame records matched the first worker run. Only the colour summary text and elapsed seconds differed.
