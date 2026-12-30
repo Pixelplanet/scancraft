@@ -121,6 +121,7 @@ mod tests {
             view: None,
             registration: vec![],
             coarse_voxels: None,
+            leave_out_still: false,
         });
         let frames = data
             .iter()
