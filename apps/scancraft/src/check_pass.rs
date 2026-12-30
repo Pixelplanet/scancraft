@@ -5,6 +5,8 @@
 //! The check never touches the pass: the run works on a copy of the stored frames, and using the
 //! result builds a **new** tracker from them, so Undo keeps the old one bit for bit.
 
+mod evidence;
+
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Mutex;
@@ -78,6 +80,8 @@ pub struct LogRow {
 /// What a run starts from. The frames are copied inside the job, under a brief lock; the check
 /// itself never holds the tracker.
 pub struct RunInput {
+    /// Resolved motion, including Auto after capture.
+    pub motion: Option<scancraft_driver::TurntableMode>,
     pub id: u32,
     pub tracker: crate::model::SharedTracker,
     /// The pass's tracking log rows (every processed frame, with the stored frame it became).
@@ -194,6 +198,7 @@ fn picture_session(rows: &[LogRow], rgb: &scancraft_color::RgbKeyframe) -> u32 {
 /// inside the library is caught by the caller's job wrapper, as with any job.
 pub fn run(input: RunInput, progress: &Progress) -> Result<CheckOutcome, String> {
     let RunInput {
+        motion,
         id,
         tracker,
         rows,
@@ -219,10 +224,13 @@ pub fn run(input: RunInput, progress: &Progress) -> Result<CheckOutcome, String>
     }
     let stored = stored_frames(&frames, &times);
     let started = std::time::Instant::now();
-    let report = refine_pass_with_progress(&stored, &Settings::default(), &progress.cancel, &|p| {
+    let mut report = refine_pass_with_progress(&stored, &Settings::default(), &progress.cancel, &|p| {
         progress.report(p)
     })
     .map_err(|_| crate::replay::CANCELLED.to_string())?;
+    if !pictures.is_empty() {
+        evidence::guard(&mut report, &stored, motion);
+    }
     drop(stored); // the borrow of `frames` ends here; the frames are moved on below
     let frame_count = frames.len();
     if progress.cancelled() {

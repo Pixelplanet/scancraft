@@ -18,6 +18,7 @@ fn row(r: &TrackRow) -> LogRow {
 
 pub(super) fn replayed(r: PassReplay, id: u32) -> RunInput {
     RunInput {
+        motion: r.motion,
         id,
         tracker: Arc::new(Mutex::new(r.tracker)),
         config: r.tracker_config,
@@ -61,6 +62,7 @@ pub(super) fn stored(dir: &Path, id: u32) -> Result<RunInput, String> {
     let mut tracker = Tracker::from_keyframes(config.clone(), frames);
     tracker.set_place_frames(p.places);
     Ok(RunInput {
+        motion: Some(p.meta.scan_config.turntable_mode),
         id,
         tracker: Arc::new(Mutex::new(tracker)),
         rows,

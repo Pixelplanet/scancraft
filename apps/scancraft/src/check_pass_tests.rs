@@ -479,7 +479,7 @@ fn checked_pass_survives_save_reopen_bundle_continue_and_track_again() {
     assert_eq!(frames.len(), new_data.len());
     for (row, frame) in frames.iter().zip(&new_data) {
         assert_eq!(row["id"], frame.id);
-        assert_eq!(row["before"], serde_json::to_value(frame.pose).unwrap());
+        assert_eq!(serde_json::from_value::<Transform>(row["before"].clone()).unwrap(), frame.pose);
     }
 
     // As a bundle.
@@ -968,6 +968,7 @@ fn reject_and_cancel_leave_the_pass_bit_for_bit() {
         )
     };
     let input = RunInput {
+        motion: None,
         id,
         tracker,
         rows: Vec::new(),
