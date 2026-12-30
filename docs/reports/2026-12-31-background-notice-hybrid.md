@@ -32,7 +32,7 @@ Two proofs, either is enough:
 Then:
 
 - The frames stored since pictures and poses last agreed are taken out of the pass, with their colour pictures. They can be
-  restored in the Browser. (Agreement counts once it held for 30 degrees the first time, 8 degrees afterwards.)
+  restored in the Browser, without the pictures. In Full-field HD the pictures of such frames now go too. (Agreement counts once it held for 30 degrees the first time, 8 degrees afterwards.)
 - Nothing is fused, and the frames count as lost, until the poses are proven again: 8 degrees of agreement with the print, or, if
   only the second proof had spoken, 20 degrees of turn with nothing against them.
 - If nothing of the pass was left, it starts over by itself and keeps the new start only once that is proven. A new start that is
@@ -68,7 +68,7 @@ With poses made to turn at 45 % or not at all, proof 1 alone spoke up after abou
   count, pose error and stored frame the same with and without the notice.
 - Three scenes over more than a full turn (box, vase among still things, faint print), Color and Feature: the same.
 - The nine scenes of `still_background.rs` in Hybrid HD, 36 passes (`honest_hybrid_scenes_stay_quiet`): 11 go right, 0 told.
-  25 go wrong there without the notice (a smooth round vase read by its shape, or 4 degrees a frame); it spoke up in 18 of those.
+  25 go wrong there without the notice (mostly a smooth round vase read by its shape alone, or 4 degrees a frame); it spoke up in 18 of those.
 - Five good passes in `still_hybrid.rs`, Color and Feature, compared pose by pose: identical.
 - The proof alone, with exact poses, with 0.25 degrees and 0.25 mm of noise on them and with poses 20 % too slow, in thirteen scenes: no
   alarm.
