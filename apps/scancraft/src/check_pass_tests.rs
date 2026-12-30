@@ -1100,6 +1100,8 @@ fn colour_pictures_move_with_their_frames() {
     let turned_pics = pass(&app, id).rgb_keyframes.clone();
     run_check(&mut app, id);
     assert!(proposal(&app).outcome.changed(), "{}", app.status);
+    let text = card_texts(&mut app);
+    assert!(text.contains("pictures"), "colour must run after shape repairs the group: {text}");
     app.use_check_result();
     let new_data = keyframe_data(&app, id);
     let turned_at: HashMap<u64, KeyframeData> = turned_data.into_iter().map(|d| (d.id, d)).collect();
@@ -1334,4 +1336,162 @@ fn use_check_result_refuses_when_an_unread_part_appeared_meanwhile() {
     assert!(!app.check_pass_waits(), "the waiting result is dropped");
     release(&mut app);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+// Live colour projection finishes in the background. Compare the finished
+// layer with the synchronously coloured layer loaded from the project.
+fn wait_for_colour(app: &mut ScanCraftApp, id: u32) {
+    let start = std::time::Instant::now();
+    let layer = &mut app.passes.iter_mut().find(|p| p.id == id).unwrap().layer;
+    while layer.pending_colour.is_some() {
+        assert!(start.elapsed() < JOB);
+        layer.poll_colour();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn colour_simulator(dir: &std::path::Path, motion: MockMotion) -> ScanCraftApp {
+    let mut app = app();
+    app.prefs.work_root = Some(dir.join("work"));
+    app.record_simulator = true;
+    app.min_free_to_record = (200 << 20, 100 << 20);
+    let device = MockDevice::new(scancraft_driver::DeviceTransport::Virtual {
+        name: "simulated_scanner_0".into(),
+    })
+    .with_motion(motion)
+    .with_mode_support(scancraft_driver_revopoint::modes::pop4_modes());
+    simulator_device(&mut app, device);
+    app
+}
+
+#[test]
+fn colour_return_can_correct_a_pass_that_shape_cannot_judge() {
+    use scancraft_driver::mock::{MockPart, MockShape};
+    let dir = temp_dir("colour-return");
+    let motion = MockMotion {
+        orbit_step_rad: 3.0f32.to_radians(),
+        period_ms: 60,
+        hand_turn: Some((u64::MAX, u64::MAX)),
+        smooth_textured_vase: true,
+        vase_offset_mm: [0., 0.],
+        spin_cue_only_on_object: true,
+        texture_cell_mm: 12.,
+        texture_contrast: 0.12,
+        depth_noise_mm: 0.3,
+        camera_distance_mm: Some(260.),
+        part: MockPart {
+            shape: MockShape::Cylinder,
+            desk_print: 0.5,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut app = colour_simulator(&dir, motion);
+    let id = capture_pass(
+        &mut app,
+        plain(TrackingMode::Color, TurntableMode::HandheldFreeform, true),
+        155,
+    );
+    assert!(app.check_pass.is_none());
+    // Older passes may have no stored free-space views. Shape then refuses.
+    assert!(pass(&app, id).meta.pass_checked.is_none());
+    rework_frames(&mut app, id, &|f| f.view = None);
+    wait_for_colour(&mut app, id);
+    let before = state(&app);
+    run_check(&mut app, id);
+    assert_eq!(before, state(&app));
+    let text = card_texts(&mut app);
+    assert!(text.contains("Shape alone gave no correction"), "{text}");
+    assert!(proposal(&app).outcome.changed(), "{text}");
+    assert!(text.contains("came back"), "{text}");
+    app.reject_check();
+    assert_eq!(before, state(&app));
+    run_check(&mut app, id);
+    let expected = proposal(&app).outcome.pictures.clone();
+    assert!(expected
+        .iter()
+        .zip(&pass(&app, id).rgb_keyframes)
+        .any(|(a, b)| a.sensor_pose != b.sensor_pose));
+    let old_points = layer_points(&app, id);
+    app.use_check_result();
+    wait_for_colour(&mut app, id);
+    assert!(pass(&app, id)
+        .layer
+        .cloud
+        .points
+        .iter()
+        .zip(&old_points)
+        .any(|(a, b)| a.position != b.position));
+    for (a, b) in expected.iter().zip(&pass(&app, id).rgb_keyframes) {
+        assert_eq!(a.sensor_pose, b.sensor_pose);
+        assert_eq!(b.camera_pose, b.camera.world_from_color(&b.sensor_pose));
+    }
+    assert_eq!(app.history.undo_label(), Some("Check Pass"));
+    assert_ne!(before, state(&app));
+    let accepted = state(&app);
+    let poses = |app: &ScanCraftApp| {
+        keyframe_data(app, id)
+            .into_iter()
+            .map(|k| k.pose)
+            .collect::<Vec<_>>()
+    };
+    let accepted_poses = poses(&app);
+    app.undo();
+    assert_eq!(before, state(&app));
+    app.redo();
+    assert_eq!(accepted, state(&app));
+
+    for name in ["Checked", "Checked.scancraftz"] {
+        let path = dir.join(name);
+        app.save_project(path.clone());
+        wait_for_jobs(&mut app, JOB);
+        assert!(!app.dirty(), "{}", app.status);
+        release(&mut app);
+        drop(app);
+        app = colour_simulator(&dir, motion);
+        app.open_project(path);
+        wait_for_jobs(&mut app, JOB);
+        assert_eq!(accepted_poses, poses(&app));
+        let p = pass(&app, id);
+        assert!(p
+            .meta
+            .pass_checked
+            .as_ref()
+            .unwrap()
+            .words()
+            .contains("came back"));
+        assert_eq!(expected.len(), p.rgb_keyframes.len());
+        for (a, b) in expected.iter().zip(&p.rgb_keyframes) {
+            assert_eq!(a.sensor_pose, b.sensor_pose);
+            assert_eq!(a.camera_pose, b.camera_pose);
+        }
+        assert_eq!(accepted, state(&app));
+    }
+    let rows = logged(&app, id);
+    continue_pass(&mut app, id, 20);
+    assert!(logged(&app, id) >= rows + 20);
+    assert!(pass(&app, id).rgb_keyframes.len() >= expected.len());
+    app.open_track_again(id);
+    assert!(app.track_again.is_some(), "{}", app.status);
+    app.run_track_again();
+    wait_for_jobs(&mut app, JOB);
+    assert!(app.track_again_waits(), "{}", app.status);
+    app.reject_tracked();
+    release(&mut app);
+}
+
+#[test]
+fn colour_return_explains_a_short_pass_without_changing_it() {
+    let dir = temp_dir("colour-return-short");
+    let (mut app, _, id) = pass_app(&dir, true);
+    wait_for_colour(&mut app, id);
+    let before = state(&app);
+    run_check(&mut app, id);
+    let text = card_texts(&mut app);
+    assert!(
+        text.contains("no return") || text.contains("Too few usable colour pictures"),
+        "{text}"
+    );
+    assert_eq!(before, state(&app));
+    release(&mut app);
 }

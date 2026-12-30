@@ -178,7 +178,7 @@ fn before(app: &ScanCraftApp, ui: &mut egui::Ui) {
     ui.add_space(t.space_6);
     kit::note(
         ui,
-        "The check compares the stored frames with each other and finds frames that stand at a wrong place, or drift. It runs on a copy: nothing changes until you say so.",
+        "The check compares shapes first. If the pass has colour pictures, it also looks for drift where the scan came back to the same side. It works on a copy. Nothing changes until you say so.",
     );
     if let Some(why) = app.check_pass_refusal(card.pass) {
         kit::status_line(ui, &why, t.warning);
@@ -219,7 +219,9 @@ fn answer(app: &ScanCraftApp, ui: &mut egui::Ui) {
     let report = &prop.outcome.report;
     ui.add_space(t.space_6);
     // Never say "good" for a pass that was refused or only partly judged.
-    if report.found_good() {
+    if report.found_good() && prop.outcome.returns.is_some() {
+        kit::status_line(ui, "The shapes fit together. Nothing changed.", t.form_success);
+    } else if report.found_good() {
         kit::status_line(ui, "The pass was found good: nothing to change", t.form_success);
     } else if !report.judged() {
         kit::status_line(ui, "The pass could not be judged", t.warning);
@@ -230,6 +232,9 @@ fn answer(app: &ScanCraftApp, ui: &mut egui::Ui) {
     }
     if let Decision::Unchanged(why) = &report.decision {
         kit::note(ui, why);
+    }
+    if let Some(check) = prop.outcome.returns {
+        kit::note(ui, &check.words());
     }
     let frames = prop.outcome.frame_count;
     kit::row(ui, "Frames looked at", |ui| {
@@ -280,6 +285,12 @@ fn comparison(app: &mut ScanCraftApp, ui: &mut egui::Ui) -> Option<Press> {
     }
     sentence.push('.');
     kit::note(ui, &sentence);
+    if let Some(check) = outcome.returns {
+        if matches!(report.decision, Decision::Unchanged(_)) {
+            kit::note(ui, "Shape alone gave no correction.");
+        }
+        kit::note(ui, &check.words());
+    }
     let turn = (largest_deg >= 0.5)
         .then(|| format!(", largest turn {largest_deg:.1}°"))
         .unwrap_or_default();
@@ -323,7 +334,7 @@ fn comparison(app: &mut ScanCraftApp, ui: &mut egui::Ui) -> Option<Press> {
         })
         .on_hover_text("The evidence judges their stored place the best fit, so they keep it bit for bit.");
     }
-    if !report.left_why.is_empty() {
+    if !report.left_why.is_empty() && outcome.return_gap().is_none() {
         kit::note(ui, &report.left_why);
     }
     for line in &report.free {
