@@ -432,7 +432,7 @@ fn corner_known_between_two_sparse_points(na: Vec3, nb: Vec3) -> bool {
     let mut grid = PointGrid::with_tangent_normals(points, 3.0);
     // Limits by position (the grid sorts its points): 2.0 for the two sparse ones, 1.0 for the rest.
     grid.tan = grid.p.iter().map(|p| if p.x.abs() > 1.0 && p.y.abs() < 1.0 { 2.0 } else { 1.0 }).collect();
-    let field = Field { grid: &grid, h: 3.0, sigma_r: 1.5, sigma_n: 0.8, iterations: 3, tangential: 1.0, side_vote: 0.7, free_space_test: false, round_convex: false, fine_h: 0.0, fine_spread: 0.0 };
+    let field = Field { grid: &grid, h: 3.0, sigma_r: 1.5, sigma_n: 0.8, iterations: 3, tangential: 1.0, side_vote: 0.7, free_space_test: false, goes_on_reach: 0.0, round_convex: false, fine_h: 0.0, fine_spread: 0.0 };
     field.eval_within(Vec3::ZERO, true, usize::MAX, 3.0, None).is_some()
 }
 
@@ -996,4 +996,70 @@ fn strays_hanging_off_a_rough_laser_sheet_go() {
         assert!(left * 5 < strays.len(), "{depth} mm behind: {left} of {} strays left", strays.len());
         assert!(lost * 200 < face.len(), "{lost} of {} points of the face lost", face.len());
     }
+}
+
+/// Two tilted points close behind a closed face, as a rough High Detail scan leaves them, are no wall
+/// of a hole: the free-space test must not open the face down to them.
+#[test]
+fn tilted_points_behind_a_closed_face_do_not_open_it() {
+    use crate::solid::tests_noise::{sheet, Gauss};
+    let config = SurfaceConfig { cell_mm: 0.5, ..Default::default() };
+    // Mesh vertices in pits, summed over a few clouds: as it is, without the look at the sheet in
+    // front of the points, and without the free-space test.
+    let mut sums = [0usize; 3];
+    for seed in 61..65 {
+        let mut rng = Gauss(seed);
+        let mut points = sheet(|_, _| 0.0, 40.0, 0.39, 0.2, 1.0, &mut rng);
+        for k in 0..25 {
+            let at = Vec3::new(6.0 + 7.0 * (k % 5) as f32, 6.0 + 7.0 * (k / 5) as f32, 0.0);
+            let a = 2.4 * k as f32;
+            let n = Vec3::new(a.cos(), a.sin(), 0.15).normalize();
+            let side = Vec3::new(-a.sin(), a.cos(), 0.0);
+            for j in 0..2 {
+                points.push((at + side * (0.7 * (rng.uniform() - 0.5)) + n * (0.1 * rng.uniform()) - Vec3::Z * (0.5 + 0.15 * j as f32), n));
+            }
+        }
+        let cloud = cloud_of(&points);
+        let deep = |skip: &[&str], config: &SurfaceConfig| {
+            let ((mesh, _), _) = trace::run(skip, || reconstruct(&cloud, config));
+            mesh.vertices.iter().map(|v| Vec3::from(v.position)).filter(|p| (3.0..37.0).contains(&p.x) && (3.0..37.0).contains(&p.y) && p.z < -0.45).count()
+        };
+        let found = [deep(&[], &config), deep(&["field: closed sheets"], &config), deep(&[], &SurfaceConfig { free_space: false, ..config.clone() })];
+        eprintln!("seed {seed}: {found:?} vertices in pits (as it is, without the look ahead, without the free-space test)");
+        sums.iter_mut().zip(found).for_each(|(s, f)| *s += f);
+    }
+    let [now, before, without] = sums;
+    assert!(before > 3 * without.max(1), "the cloud does not show the fault: {sums:?}");
+    assert!(now < before / 2, "{now} vertices in pits, {before} before");
+}
+
+/// Holes of 1.5 mm, a little over two point spacings, stay open: the face beyond the hole is not the
+/// sheet carrying on in front of its wall ([`GOES_ON_REACH`]; at 2.0 two of these holes close, at 3.0
+/// thirteen).
+#[test]
+fn small_holes_between_sparse_points_stay_open() {
+    use crate::solid::tests_noise::{sheet, Gauss};
+    let mut rng = Gauss(71);
+    let holes: Vec<Vec3> = (0..36).map(|k| Vec3::new(6.0 + 5.5 * (k % 6) as f32, 6.0 + 5.5 * (k / 6) as f32, 0.0)).collect();
+    let in_a_hole = |p: Vec3| holes.iter().any(|h| (p - *h).truncate().length() < 0.6);
+    let mut points: Vec<(Vec3, Vec3)> = sheet(|_, _| 0.0, 40.0, 0.65, 0.02, 1.0, &mut rng).into_iter().filter(|(p, _)| !in_a_hole(*p)).collect();
+    for h in &holes {
+        for i in 0..8 {
+            for j in 0..5 {
+                let a = std::f32::consts::TAU * (i as f32 + 0.5) / 8.0;
+                let out = Vec3::new(a.cos(), a.sin(), 0.0);
+                points.push((*h + out * 0.75 - Vec3::Z * (0.2 + 0.4 * j as f32), -out));
+            }
+        }
+    }
+    // Four spots in every hole, 0.4 mm from its axis: how many the mesh covers.
+    let covered = |free_space: bool| {
+        let (mesh, _) = reconstruct(&cloud_of(&points), &SurfaceConfig { cell_mm: 0.35, free_space, ..Default::default() });
+        let spots = holes.iter().flat_map(|h| [Vec3::X, -Vec3::X, Vec3::Y, -Vec3::Y].map(|d| *h + d * 0.4));
+        spots.filter(|s| mesh_crossings(&mesh, *s, Vec3::Z).iter().any(|t| t.abs() < 0.9)).count()
+    };
+    let (now, without) = (covered(true), covered(false));
+    eprintln!("{now} of 144 spots covered, {without} without the free-space test");
+    assert!(without > 30, "the holes stay open by themselves: {without}");
+    assert!(now <= 3, "{now} of 144 spots covered");
 }

@@ -1755,14 +1755,12 @@ driver 71 + revopoint 213, app 1013 passed, Windows cross-check exit 0. No Windo
   note (3.75 MiB per Hybrid HD frame, whole-session read in the simulator replay) and the sticker-smoothing note (no valid Hybrid HD +
   Marker mode) are checked and documented, not changed. Driver 81+1, pipeline mock_hybrid 5 passed, Windows cross-check exit 0; no
   rendering behaviour changed.
-- 2026-12-29 (agent pool, branch `agent/l-20261229-225304-57ff4e5dfbde`) — **Pits and rim fringe in Reconstruct on ScanCraft's
-  own Full-field noise: causes found, no change made** (`docs/reports/2026-12-29-mesh-pits.md`). New plain-plate scenes
-  `own_ff_flat` / `_quiet` / `_fine` (own-capture frame noise: Standard, 0.4 of it, High Detail a quarter rougher) make both
-  visible; `own_ff_flat_fine` has 17 pits over 0.5 mm² (deepest 2.53 mm) and 266 mm² of mesh at open rims without a point
-  within 0.5 mm. New tool `synth_pits` counts them and can re-mesh with a filter or `SurfaceConfig` step off. Cause of the
-  pits: `Field::free_space` opens the surface down to small clusters of tilted points 0.5-2.5 mm behind a flat face (12 such
-  points on `own_ff_flat_fine`); without it no pit over 0.4 mm remains. Cause of the fringe: the 1.5-spacing corner-knownness
-  band continued past the last points at an open rim. Every guard tried on `free_space` closes real 1.5 mm holes
-  (`perforated_grille` probes 258 -> 215-251 of 283) or still loses a `flat_vents` probe; trimming the rim cuts the fringe
-  266 -> 64 mm² but costs 0.4-0.9 points of scanned surface and widens the open rims. Per the brief the code is left as it is.
-  scancraft-mesh 187, scancraft-synth 53 pass; scancraft-align 122 pass (the 30 s `fit` timing test took 34.6 s under build load and 0.11 s alone on retry); `cargo check -p scancraft --tests` clean.
+- 2026-12-30 (Docker cloud job and original laptop, branch `agent/mesh-pits`, not merged) — **Pits on flat faces in Reconstruct**
+  (`docs/reports/2026-12-29-mesh-pits.md`). New plain-plate scenes `own_ff_flat` / `_quiet` / `_fine` with ScanCraft's own
+  Full-field noise and the tool `synth_pits` (counts pits and rim fringe, re-meshes with a step off). Cause of the pits:
+  `Field::free_space` took small clusters of tilted points 0.5-2.5 mm behind a flat face for the wall of a hole. Now such a point
+  does not count when the sheet carries on in front of it (`Field::sheet_goes_on`, 1.25 spacings): `own_ff_flat_fine` 4 -> 0 pits
+  over 0.4 mm, `own_ff_box_fine` 34 -> 10, `perforated_grille` keeps its 258 probes; 18 of 8,507 evaluation numbers a little worse; private Full-field
+  scan 31 -> 20 pits and blisters, 94 -> 53 open edges, laser scans unchanged.
+  Open: the fringe at open rims (the 1.5-spacing band past the last points; trimming it costs scanned surface) and pits at the
+  foot of steps and bosses.

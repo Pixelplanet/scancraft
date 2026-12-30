@@ -292,6 +292,9 @@ struct Field<'a> {
     /// Check corners inside a sheet against the free space in front of cross-facing points
     /// ([`Field::free_space`]).
     free_space_test: bool,
+    /// How far (mm) in front of a cross-facing point the sheet is looked for
+    /// ([`Field::sheet_goes_on`]); 0 = not at all.
+    goes_on_reach: f32,
     /// At corners, take the larger of the field over the sharp normals and the field over the
     /// blended ones ([`PointGrid::nb`], [`Field::rounded`]). Vertices are still projected onto the
     /// field over the sharp normals, which keeps the edges sharp.
@@ -314,6 +317,7 @@ impl<'a> Field<'a> {
             tangential: (1.5 * spacing).max(1.3 * config.cell_mm),
             side_vote: spacing,
             free_space_test: config.free_space,
+            goes_on_reach: if trace::skipped("field: closed sheets") { 0.0 } else { GOES_ON_REACH * spacing },
             round_convex: config.round_convex_edges,
             fine_h: if grid.noise > 0.0 { config.relief_kernel.max(0.0) * h } else { 0.0 },
             fine_spread: relief_spread(grid.noise),
@@ -389,6 +393,32 @@ impl<'a> Field<'a> {
         Some((fw.max(0.05 * self.h), wall))
     }
 
+    /// Whether the sheet facing `s` carries on in front of the cross-facing point `i` (normal `n`):
+    /// at least [`GOES_ON_POINTS`] of its points stand above the point and ahead of it, nearer than
+    /// [`Field::goes_on_reach`]. In front of the wall of a hole or of a side face there is no
+    /// sheet: it ends there. A few tilted points of a rough scan under a closed face have the face
+    /// in front of them as well as behind them.
+    fn sheet_goes_on(&self, i: usize, n: Vec3, s: Vec3) -> bool {
+        let reach = self.goes_on_reach;
+        let p = self.grid.p[i];
+        let ahead = (n - s * n.dot(s)).normalize_or_zero();
+        let margin = 0.25 * self.side_vote;
+        let mut found = 0u32;
+        self.grid.around(p, reach.max(self.h), |j| {
+            let d = self.grid.p[j] - p;
+            let up = d.dot(s);
+            if found >= GOES_ON_POINTS || up <= margin || up >= self.h || self.grid.n[j].dot(s) <= 0.5 {
+                return;
+            }
+            let along = d - s * up;
+            let a = along.dot(ahead);
+            if a > margin && a < reach && (along - ahead * a).length_squared() < a * a {
+                found += 1;
+            }
+        });
+        found >= GOES_ON_POINTS
+    }
+
     /// Whether the corner `x`, which the field (`f` < 0, gradient `g`) puts inside the sheet it
     /// belongs to, lies in the free space in front of points facing across that sheet that stand
     /// behind its surface (the bore of a hole through it, the side face beyond a convex edge):
@@ -403,7 +433,9 @@ impl<'a> Field<'a> {
     /// it); the far wall of a hole seen from the web beside it (not among the nearest points: the
     /// near wall is, and `x` is behind that); and, when `x` lies inside a thin wall (behind the
     /// wall's opposite face too), anything beyond that opposite face (the floor on the other side
-    /// of a fin: its free space ends at the fin). Returns the normal of the nearest counted point.
+    /// of a fin: its free space ends at the fin); and points under a sheet that carries on in
+    /// front of them ([`Self::sheet_goes_on`]): strays, no wall. Returns the normal of the nearest
+    /// counted point.
     fn free_space(&self, x: Vec3, f: f32, g: Vec3) -> Option<Vec3> {
         let gl = g.length();
         if gl < 1e-6 {
@@ -463,6 +495,9 @@ impl<'a> Field<'a> {
                 if (p - b).dot(nb) > -margin {
                     return;
                 }
+            }
+            if self.goes_on_reach > 0.0 && self.sheet_goes_on(i, n, s) {
+                return;
             }
             count += 1;
             if (d - n * a).length() < FREE_SPACE_CONE * a {
@@ -851,6 +886,14 @@ fn refit_normals(grid: &mut PointGrid, radius: f32) {
 /// normal is at most this many times its distance in front (about 70°).
 const FREE_SPACE_CONE: f32 = 3.0;
 
+/// [`Field::goes_on_reach`] in point spacings. Shorter leaves pits in rough flat faces, longer closes
+/// holes: at 1.5 the far side of a 1.5 mm hole counts as the sheet going on (synthetic grille: 1 of
+/// 258 probes lost, at 2.0 21 of them).
+const GOES_ON_REACH: f32 = 1.25;
+
+/// Points of the sheet needed in front of a cross-facing point: one alone may be a stray itself.
+const GOES_ON_POINTS: u32 = 2;
+
 /// Neighbours facing within this cosine of a point's normal take part in its refit.
 const REFIT_FACING: f32 = 0.5;
 
@@ -1132,7 +1175,7 @@ impl DataSurface {
     }
 
     fn field(&self) -> Field<'_> {
-        Field { grid: &self.grid, h: self.h, sigma_r: 0.5 * self.h, sigma_n: 0.8, iterations: 3, tangential: f32::MAX, side_vote: self.spacing, free_space_test: false, round_convex: false, fine_h: 0.0, fine_spread: 0.0 }
+        Field { grid: &self.grid, h: self.h, sigma_r: 0.5 * self.h, sigma_n: 0.8, iterations: 3, tangential: f32::MAX, side_vote: self.spacing, free_space_test: false, goes_on_reach: 0.0, round_convex: false, fine_h: 0.0, fine_spread: 0.0 }
     }
 
     /// `x` moved onto the surface along the field gradient (`steps` Newton steps), with the
@@ -1678,7 +1721,7 @@ fn field_points(cloud: &PointCloud, config: &SurfaceConfig, stats: &mut SurfaceS
     // The relief test compares with the larger of the noise and the typical layer spread (below).
     let typical_before = if config.relief_kernel > 0.0 && config.outlier_sigma > 0.0 { typical_layer_spread(&grid, h) } else { 0.0 };
     if config.outlier_sigma > 0.0 {
-        let probe = Field { grid: &grid, h, sigma_r: 0.5 * h, sigma_n: 0.8, iterations: config.robust_iterations, tangential: f32::MAX, side_vote: spacing, free_space_test: false, round_convex: false, fine_h: 0.0, fine_spread: 0.0 };
+        let probe = Field { grid: &grid, h, sigma_r: 0.5 * h, sigma_n: 0.8, iterations: config.robust_iterations, tangential: f32::MAX, side_vote: spacing, free_space_test: false, goes_on_reach: 0.0, round_convex: false, fine_h: 0.0, fine_spread: 0.0 };
         let mut offs: Vec<f32> = grid.p.par_iter().enumerate().map(|(i, &p)| probe.eval_excluding(p, false, i).map_or(f32::MAX, |(f, _)| f.abs())).collect();
         let mut sorted: Vec<f32> = offs.iter().copied().filter(|v| v.is_finite() && *v < f32::MAX).collect();
         if sorted.len() > 100 {

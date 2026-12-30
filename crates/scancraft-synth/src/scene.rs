@@ -413,7 +413,6 @@ impl CaptureSpec {
         }
         c
     }
-
 }
 
 /// One pass: where the scanner looked from and what went wrong in it.
