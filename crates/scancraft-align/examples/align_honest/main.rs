@@ -12,8 +12,9 @@ mod report;
 mod scene;
 
 use scancraft_align::{
-    align_robust, global::rival_ratio, outline::silhouette_match, pass_qualities, probe, Agreement, Candidate, GraphConfig, RobustConfig, Verdict,
+    align_robust, global::rival_ratio, outline::silhouette_match, pass_qualities, probe, Agreement, Candidate, GraphConfig, RobustAlignment, RobustConfig, Verdict,
 };
+use scancraft_core::Transform;
 use scene::Scene;
 use serde_json::{json, Value};
 use std::time::Instant;
@@ -21,6 +22,13 @@ use std::time::Instant;
 /// The default search, with the moved turns when `MOVED_TURNS` is set.
 fn config() -> RobustConfig {
     RobustConfig { moved_turns: std::env::var_os("MOVED_TURNS").is_some() || RobustConfig::default().moved_turns, ..RobustConfig::default() }
+}
+
+/// The best score among the results within 2 degrees and 1 mm of the truth, over the best
+/// result's; `None` when the right placement was not proposed.
+fn right_ratio(r: &RobustAlignment, error: impl Fn(&Transform) -> Agreement) -> Option<f32> {
+    let right = r.candidates.iter().chain(&r.alternatives).filter(|c| error(&c.alignment.transform).within(2., 1.));
+    right.map(|c| c.score() / r.best.score().max(1e-6)).reduce(f32::max)
 }
 
 fn pair(s: &Scene) -> Value {
@@ -125,8 +133,7 @@ fn ends() {
             continue;
         };
         let e = s.error(&r.transform());
-        let right = r.candidates.iter().chain(&r.alternatives).filter(|c| s.error(&c.alignment.transform).within(2., 1.));
-        let right = right.map(|c| c.score() / r.best.score().max(1e-6)).fold(None, |a: Option<f32>, b| Some(a.map_or(b, |a| a.max(b))));
+        let right = right_ratio(&r, |t| s.error(t));
         let good = r.verdict() == Verdict::Good && (r.agreement.is_none() || r.consistent) && !r.ambiguous();
         println!("{}", json!({"id":id,"part":s.name,"symmetric":s.nearly_symmetric,"missing":s.missing,"cut_pass":s.cut_pass,"deg":e.rotation_deg,"mm":e.offset_mm,
             "good":good,"ambiguous":r.ambiguous(),"verdict":r.verdict().label(),"right_ratio":right,"seconds":seconds,
@@ -142,7 +149,8 @@ fn nine() {
     for (held, id, k) in NINE {
         let s = Scene::new(id, held);
         let row = if s.passes.len() == 2 { pair(&s) } else { triple(&s).swap_remove(k - 1) };
-        println!("{}", json!({"split":if held { "held" } else { "work" },"id":id,"k":k,"part":s.part,"scans":s.passes.len(),"crop":s.crop,
+        let proposed = align_robust(&s.passes[k], &s.passes[0], &config()).ok().and_then(|r| right_ratio(&r, |t| s.error(k, t)));
+        println!("{}", json!({"split":if held { "held" } else { "work" },"id":id,"k":k,"part":s.part,"scans":s.passes.len(),"crop":s.crop,"right_ratio":proposed,
             "deg":row["deg"],"mm":row["mm"],"good":row["good"],"ambiguous":row["ambiguous"],"right_rival":row["right_rival"],"seconds":row["seconds"]}));
     }
 }

@@ -3,12 +3,25 @@
 Date: 2026-12-31. Branch: `agent/j-20261231-105926-d2be`, from `6de4ef1c` (`agent/next-0103`).
 Crate: `crates/scancraft-align`.
 
+## Answer
+
+- **The reason given in 2.10 is right in part.** A half turn about what both passes share leaves the part
+  half the missing length off, and a turn about the middle of the whole pass, moved along the part, is the
+  right placement. **Finding it is not enough:** the right placement covers about half as much as the
+  wrong one, and the existing judgement picks the wrong one.
+- **Built:** turned placements moved along the part (`symmetry::turned_and_moved`). Of the nine cases the
+  right placement was proposed in 5 before and is in 8 now; it comes out first in 1.
+- **It is off by default** (`RobustConfig::moved_turns`). Switched on, parts that are nearly symmetric lose
+  their Good on right results, and Align gets slower. With the switch off the results are those of
+  `6de4ef1c`, bit for bit, so the app behaves as before.
+- **Rule 1 is not met** (1 of 9, 0 of 12). For the turned-over parts the missing end is not the cause at all.
+
 ## Checklist
 
 - [x] Rules copied and committed before the first number
-- [ ] Cause checked
+- [x] Cause checked
 - [x] Nine cases of 2.10 identified, twelve new cases made (fixed seed), measured before
-- [ ] Search built
+- [x] Search built
 - [ ] Rule 1 measured
 - [ ] Rule 2 measured
 - [ ] Rule 3 measured
@@ -48,3 +61,87 @@ that nothing gets worse.
   flat faces. Seven of those outlines are mirrored about the long axis, so the part was exactly the same
   turned over and no placement was the right one. Before any change to the search, both faces got marks of
   their own (two bosses on top, one recess underneath). These marks are small, about 5 % of a face.
+
+## 1. The cause
+
+Measured on `6de4ef1c`, with the placements within 2 degrees and 1 mm of the truth counted as right.
+
+- **One end missing in one pass** (`held` 332). The moving pass is whole. Half round about its own middle
+  is the right placement within 0.1 mm. Align turned it about the middle of the overlap, which lies half
+  the missing length away. The slide search after it compares face heights only; over a flat face they
+  agree all along the missing length, so it does not stop at the right place.
+- **Opposite ends missing** (`work` 341, 362). Both passes are about equally long, so no outline says how
+  far to move. Only a hole or a mark both passes saw tells, and here the cut runs through it.
+- **Not proposed was not the only fault.** In 5 of the 9 the right placement was among the candidates
+  already (`work` 261, 381, 461, 470 and `held` 393).
+- **It is proposed and still loses.** Score is mostly overlap. With opposite ends missing the right
+  placement overlaps about 45 %, the half turn 80 to 95 %, and what speaks against the half turn is one
+  hole over solid surface. The judgement weighs openings only for two faces of a wall.
+- **`held` 393** has the right placement at 1.89 times the score of the chosen one. A placement through a
+  wall (9 % overlap, outlines contradicting on 217 mm²) is promoted over it by the through-opening
+  comparison (`better_through_wall` / `better_shared_openings`).
+- **Turned over (the twelve).** The right placement is proposed in all twelve, before any change, and
+  loses to the **fold**: the face one pass saw laid onto the face the other saw. A control run of the same
+  twelve with **no end cut off** is wrong in 10 of 12 too. The missing end is not the cause here. The two
+  faces differ only by small marks (a design choice of these cases, see above), and the fold overlaps
+  about twice as much as the walls the passes really share.
+
+## 2. What was built
+
+`symmetry::turned_and_moved`, used by `align_robust` when `RobustConfig::moved_turns` is set:
+
+- **When.** Not for a best result that is Good, found from both directions, overlaps both passes by 90 %
+  and agrees with them in fine detail. And only when the outlines say an end may be missing: their lengths
+  differ by more than 3 mm, or a pass stops without an end wall.
+- **Turns.** Half turns about the surface normal and the two outline axes, all about the middle of the
+  moving pass, and the turned-over starts. The axes come from the side walls: after a cut a box is about
+  square, and the spread of its points was 10 degrees off.
+- **Shifts.** Along either axis: the ends of the two outlines brought together, and the best agreements of
+  the **inner** walls (holes, steps, marks). The end walls outweigh a hole by far and lead to the wrong
+  turn. Table points are left out.
+- **Bounded:** 3 turns about the middle and at most 6 + 6 shifted starts.
+- Named `SpinSlide` / `Flip` like the other alternatives, so the app needs no change for the new results.
+
+
+## 3. Results per case
+
+"Proposed" is the best score of a right placement over the best result's (in the pair alignment), "-"
+when there is none. "After" is with `moved_turns` on; with it off every row is as before.
+
+### The nine
+
+| Case | Part | Before | Proposed | After | Proposed |
+| --- | --- | --- | --- | --- | --- |
+| `work` 261 | drain, 3 scans | wrong, Good | 0.75 | wrong, ambiguous | 0.75 |
+| `work` 341 | drain | wrong, Good | - | wrong, Good | 0.50 |
+| `work` 362 | box | wrong, Good | - | wrong, ambiguous | 0.46 |
+| `work` 381 | drain, 3 scans | wrong, Good | 0.49 | wrong, Good | 0.49 |
+| `work` 461 | drain | wrong, Good | 0.47 | wrong, Good | 0.47 |
+| `work` 470 (pass 2) | tray, 3 scans | wrong, Good | 1.00 | **right**, ambiguous | 1.00 |
+| `held` 332 | box | wrong, Good | - | wrong, ambiguous | 0.99 |
+| `held` 360 | tray | wrong, Good | - | wrong, Good | - |
+| `held` 393 | plate | wrong, Good | 1.89 | wrong, ambiguous | 1.89 |
+
+Wrong and Good: 9 before, 4 after. Right and first: 0 before, 1 after.
+
+`held` 360: not even the fine fit holds the right place. Started at the truth, it slides 17, 7 and
+2.5 mm away on the 2, 1 and 0.5 mm grids, so a start near the right placement would not stay there.
+
+### The twelve turned over
+
+Every one is wrong before and after, with the right placement proposed both times.
+
+| Case | Missing | Before | Right / best score | After | Right / best score |
+| --- | --- | --- | --- | --- | --- |
+| round-end | 24 % | wrong, ambiguous | 0.66 | wrong, ambiguous | 0.66 |
+| notch-and-hole | 25 % | wrong, ambiguous | 0.50 | wrong, ambiguous | 0.50 |
+| taper | 20 % | wrong, Good | 0.55 | wrong, Good | 0.55 |
+| tongue | 21 % | wrong, ambiguous | 0.75 | wrong, ambiguous | 0.75 |
+| fork | 15 % | wrong, ambiguous | 0.66 | wrong, ambiguous | 0.66 |
+| side-lug | 12 % | wrong, ambiguous | 0.64 | wrong, ambiguous | 0.64 |
+| chamfer | 19 % | wrong, Good | 0.61 | wrong, Good | 0.61 |
+| two-holes | 33 % | wrong, ambiguous | 0.59 | wrong, ambiguous | 0.47 |
+| one-hole (nearly symmetric) | 21 % | wrong, ambiguous | 0.72 | wrong, ambiguous | 0.72 |
+| off-centre-hole (nearly symmetric) | 19 % | wrong, ambiguous | 0.61 | wrong, ambiguous | 0.61 |
+| two-radii (nearly symmetric) | 26 % | wrong, ambiguous | 0.94 | wrong, ambiguous | 0.94 |
+| corner-notch (nearly symmetric) | 27 % | wrong, Good | 0.57 | wrong, ambiguous | 0.57 |
