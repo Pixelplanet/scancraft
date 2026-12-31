@@ -291,6 +291,10 @@ pub struct HandFitConfig {
     /// The thickness of the wall between the pass and the others, when the user measured it, mm: a fit
     /// that ends through a wall is held at it ([`ThinWallConfig::known_mm`]).
     pub known_mm: Option<f32>,
+    /// The pass was turned over (a flip): a fit of a flipped pass may turn it about its other
+    /// axes and take its starts from the old placement, while a typed pose is meant as typed.
+    /// ([`HandFitConfig::moved`] and [`HandFitConfig::flipped`].)
+    pub flip: bool,
 }
 
 /// How far a fit may take the pass from where the user put it.
@@ -314,11 +318,11 @@ impl HandLimits {
 
 impl HandFitConfig {
     pub fn moved() -> Self {
-        HandFitConfig { fine_mm: 1.0, measure_mm: 1.5, limits: HandLimits::MOVED, min_contact: 0.05, known_mm: None }
+        HandFitConfig { fine_mm: 1.0, measure_mm: 1.5, limits: HandLimits::MOVED, min_contact: 0.05, known_mm: None, flip: false }
     }
 
     pub fn flipped() -> Self {
-        HandFitConfig { limits: HandLimits::FLIPPED, ..HandFitConfig::moved() }
+        HandFitConfig { limits: HandLimits::FLIPPED, flip: true, ..HandFitConfig::moved() }
     }
 }
 
@@ -633,7 +637,9 @@ fn places_near(src: &[Oriented], tgt: &[Oriented], fitted: &Transform, at: Vec3,
 }
 
 /// Fits `source` to the placed passes `targets` (all in the target frame) from the hand placement
-/// `start`. `before` is where the pass was before a flip, `None` for Move / Turn.
+/// `start`. `before` is where the pass was before it was turned over or half turned by numbers;
+/// `config.flip` says which (only a flip gets a flip's starts and the half turns about the pass's
+/// other axes).
 ///
 /// Every start goes through the coarse ICP of [`crate::align_point_pairs`], then both through the
 /// fine ICP (surfaces facing the same way) and through [`refine_shell`], which also lets a thin
@@ -712,8 +718,11 @@ pub fn fit_from(source: &PassCloud, targets: &[PassCloud], start: &Transform, be
         Some(counting.filter(|c| c.score() > first.score().max(NO_SCORE) && from_start(c).offset_mm < far).max_by(|a, b| a.score().total_cmp(&b.score())).copied().unwrap_or(first))
     };
     let at = |held: &[Candidate]| held.first().map_or(hand, |c| hand.at_tolerance(c.fine.tolerance_mm));
+    // The extra starts a flip brings (the old placement, the boxes on each other) are for a flip
+    // only: a pose typed into Move / Turn is meant as typed.
+    let start_before = if config.flip { before } else { None };
     // Starts that came to the same place are fitted once.
-    let from = std::iter::once(*start).chain(coarse(starts(own.as_ref(), target, start, before), &GATES)).collect();
+    let from = std::iter::once(*start).chain(coarse(starts(own.as_ref(), target, start, start_before), &GATES)).collect();
     let mut held = settle(fine(&distinct(from, |t| (false, *t), &probe, 0.3, 0.3)));
     // The places the best result could be mistaken for.
     if let Some(best) = choose(&held, &at(&held)) {
@@ -728,7 +737,10 @@ pub fn fit_from(source: &PassCloud, targets: &[PassCloud], start: &Transform, be
             .map(|(t, _)| t)
             .collect();
         proposals = coarse(proposals, &GATES[1..]);
-        if let Some(own) = own.as_ref().filter(|_| !turned) {
+        // The slide check runs for every fit that is not a flip (a typed half turn must not lose
+        // the check for sliding along rows of holes); after a flip the quarter-turn proposals
+        // take its place.
+        if let Some(own) = own.as_ref().filter(|_| !config.flip) {
             proposals.extend(places_near(&fine_src.points, &fine_tgt.points, &best.alignment.transform, start.transform_point3(own.centre), own.centre));
         }
         let more = distinct(proposals, |t| (false, *t), &probe, SAME_DEG, SAME_MM);
@@ -747,8 +759,9 @@ pub fn fit_from(source: &PassCloud, targets: &[PassCloud], start: &Transform, be
     // Through a wall the surfaces hold the thickness no better than in the search for one: read, and held.
     let shown = fitted.map(|c| bench.on_the_wall(&c, config.known_mm).unwrap_or(c));
     let moved = shown.map(|c| from_start(&c));
-    // The user may have flipped about the wrong axis: the half turns about the other two are rivals too.
-    let other_axes: Vec<Candidate> = match (&fitted, before, &own) {
+    // The user may have flipped about the wrong axis: the half turns about the other two are rivals
+    // too (a flip only; a typed pose is meant as typed).
+    let other_axes: Vec<Candidate> = match (&fitted, before.filter(|_| config.flip), &own) {
         (Some(_), Some(before), Some(own)) => own
             .axes
             .iter()

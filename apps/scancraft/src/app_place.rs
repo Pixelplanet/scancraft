@@ -174,11 +174,12 @@ fn ambiguity_of(a: &scancraft_align::Ambiguity, before: bool) -> AlignAmbiguity 
 const LEFT_OUT_SHARE: f32 = 0.05;
 
 /// The job behind Apply of Flip and Move / Turn: the result, its placements (best first, then its
-/// rivals) and the message. `wall_mm`: the thickness of the wall to the other passes, when the user gave it.
+/// rivals) and the message. `flip`: the tool turned the pass over (a flip's fit: wider limits,
+/// extra starts). `wall_mm`: the thickness of the wall to the other passes, when the user gave it.
 #[allow(clippy::too_many_arguments)]
-fn fit_job(name: &str, source: &scancraft_align::PassCloud, targets: &[scancraft_align::PassCloud], start: &Transform, before: Option<&Transform>, fit: bool, wall_mm: Option<f32>, object_only: bool) -> Result<(HandResult, Vec<AlignOption>, String), String> {
+fn fit_job(name: &str, source: &scancraft_align::PassCloud, targets: &[scancraft_align::PassCloud], start: &Transform, before: Option<&Transform>, flip: bool, fit: bool, wall_mm: Option<f32>, object_only: bool) -> Result<(HandResult, Vec<AlignOption>, String), String> {
     let t0 = Instant::now();
-    let config = HandFitConfig { known_mm: wall_mm, ..if before.is_some() { HandFitConfig::flipped() } else { HandFitConfig::moved() } };
+    let config = HandFitConfig { known_mm: wall_mm, ..if flip { HandFitConfig::flipped() } else { HandFitConfig::moved() } };
     let failed = |e: scancraft_align::AlignError| format!("Could not place {name}: {e}");
     if !fit {
         let c = scancraft_align::measure_placement(source, targets, start, &config).map_err(failed)?;
@@ -342,8 +343,10 @@ impl ScanCraftApp {
         });
         self.picking = None;
         self.selection = Some(Node::Pass(id));
-        // Two Sides turns about nothing: it needs the box only to put an unaligned pass somewhere.
-        if from == HandStart::Centred || !matches!(tool, Tool::TwoSides(_)) {
+        // Every card measures the pass's box: Two Sides turns about nothing, but `fit_stayed`
+        // needs the box to see when a result is where the pass already stood. Only a pass that
+        // was not aligned is also put at the middle of the model.
+        {
             let targets = placed(self, Some(id));
             let whole_scene = self.settings.whole_scene;
             let name = self.pass_name(id);
@@ -469,7 +472,18 @@ impl ScanCraftApp {
         }
         let (Some(tool), Some(h), Some(pose)) = (self.tool, &self.hand, self.hand_pose()) else { return };
         let (id, token, fit, wall, onto) = (h.pass, h.token, h.fit, h.wall(), h.onto);
-        let before = matches!(tool, Tool::Flip(_)).then_some(h.start);
+        // Where the pass stood when the card opened. A flip turns it over, and so does a typed
+        // half turn or more: the old placement is then a rival the fit must beat (a part can look
+        // alike both ways), and the fit must not slide back to it. An unaligned pass came from
+        // nowhere, so its start is no rival. Only a flip is fitted the way a flip is (a typed
+        // pose is meant as typed).
+        let turned = scancraft_align::rotation_angle(h.start.rotation, pose.rotation).to_degrees() >= 45.0;
+        let before = match tool {
+            Tool::Flip(_) => Some(h.start),
+            Tool::MoveTurn(_) if turned && h.from != HandStart::Centred => Some(h.start),
+            _ => None,
+        };
+        let flip = matches!(tool, Tool::Flip(_));
         let two_sides = matches!(tool, Tool::TwoSides(_));
         let Some((pass_source, mask)) = self.passes.iter().find(|p| p.id == id).map(|p| (p.source(), p.mask.clone())) else { return };
         let (targets, guessed): (Vec<_>, Vec<bool>) = if two_sides {
@@ -487,7 +501,7 @@ impl ScanCraftApp {
                 let (hand, mut placements, mut message) = if two_sides {
                     two_sides_job(&name, &source, &project_model(&targets, whole_scene)?, wall, !whole_scene)?
                 } else {
-                    fit_job(&name, &source, &project_passes(&targets, whole_scene)?, &pose, before.as_ref(), fit, wall_mm, !whole_scene)?
+                    fit_job(&name, &source, &project_passes(&targets, whole_scene)?, &pose, before.as_ref(), flip, fit, wall_mm, !whole_scene)?
                 };
                 let best = &mut placements[0];
                 best.check.on_guess = rests_on_guess(&source, &best.alignment.transform, best.check.through_wall.as_ref(), &targets, &guessed, whole_scene)?;
@@ -505,13 +519,20 @@ impl ScanCraftApp {
         self.sync_hand();
         // A fit that ends where the pass was measures nothing new: a weak hold stays weak
         // (Refine All keeps the flag for the same reason), or the pass would read Good at the
-        // same pose.
-        if self.fit_stayed(&alignment.transform) && self.weak_that_stays() {
+        // same pose. A weak hold is kept also while the fit only slid within Move / Turn's own
+        // limits (20° / 25 mm): a hand fit says nothing against a weak hold there either, only
+        // Align All measures that again.
+        let moved = scancraft_align::HandLimits::MOVED;
+        if self.fit_stayed(&alignment.transform, moved.turn_deg, moved.move_mm) && self.weak_that_stays() {
             alignment.quality.weak = true;
             if let Some(best) = placements.first_mut() {
                 best.alignment.quality.weak = true;
             }
-            message = format!("{message} · it is where it was, so it stays weakly held");
+            message = if self.fit_stayed(&alignment.transform, SAME_DEG, SAME_MM) {
+                format!("{message} · it is where it was, so it stays weakly held")
+            } else {
+                format!("{message} · it was weakly held, and only Align All measures that again")
+            };
         }
         if let HandResult::Fitted { doubt } = &mut hand {
             *doubt = self.doubt_that_stays(&alignment.transform, check.through_wall.as_ref());
@@ -534,13 +555,15 @@ impl ScanCraftApp {
         }
     }
 
-    /// Whether a fit that ended at `fitted` is where the open card started (within SAME_DEG and
-    /// SAME_MM over the pass's box): a fit that ends where it began measures nothing new.
-    fn fit_stayed(&self, fitted: &Transform) -> bool {
+    /// Whether a fit that ended at `fitted` is where the open card started (within `deg` and `mm`
+    /// over the pass's box): a fit that ends where it began measures nothing new. The doubt over
+    /// an ambiguous placement keeps the tight `SAME_DEG` / `SAME_MM`; a weak hold is kept within
+    /// Move / Turn's own limits.
+    fn fit_stayed(&self, fitted: &Transform, deg: f32, mm: f32) -> bool {
         let Some(h) = self.hand.as_ref() else { return false };
         let Some(a) = h.axes else { return false };
         let corners: Vec<Vec3> = (0..8).map(|k| (0..3).fold(a.centre, |p, i| p + a.axes[i] * a.size_mm[i] * if k >> i & 1 == 0 { -0.5 } else { 0.5 })).collect();
-        scancraft_align::Agreement::between(&h.start, fitted, &corners).within(SAME_DEG, SAME_MM)
+        scancraft_align::Agreement::between(&h.start, fitted, &corners).within(deg, mm)
     }
 
     /// The weak-hold flag of the placement the open card started from: the pass's own, or the
@@ -568,7 +591,7 @@ impl ScanCraftApp {
         };
         let read_again = wall.is_some_and(|w| w.range_mm.is_some()) && before.is_some_and(|w| w.solid());
         let doubt = doubt.filter(|d| !(d.weak_wall && read_again));
-        doubt.filter(|d| !d.by_hand && self.fit_stayed(fitted))
+        doubt.filter(|d| !d.by_hand && self.fit_stayed(fitted, SAME_DEG, SAME_MM))
     }
 
     /// One press of an arrow key (or Page Up / Page Down) in Move / Turn: `key` 0 is right, 1 up,
@@ -1338,6 +1361,126 @@ mod tests {
         assert_eq!(crate::ui_panels::align_colour(state, &t), t.warning, "the dot turned green at the same pose");
         assert_eq!(app.tone, Tone::Warning, "{}", app.status);
         assert!(close(&own(&app), &before, 2.0), "the pass moved");
+        release(&mut app);
+    }
+
+    /// align-2: a weakly held pass turned Good when the fit ended 3 mm further along the same
+    /// slide, because the flag stayed only within 2 mm. Two passes that share only surfaces
+    /// parallel to x (a straight prismatic bar): nothing in them says where along x the pass
+    /// lies, so the fit keeps the 3 mm the user typed.
+    #[test]
+    fn a_weakly_held_pass_keeps_the_weak_hold_while_the_fit_slides_within_the_limits() {
+        let bar = |x0: f32, x1: f32| -> Vec<Point3D> {
+            let (pitch, y_half, z_top) = (0.5f32, 10.0f32, 14.0);
+            let mut out: Vec<Point3D> = Vec::new();
+            let mut grid = |a: f32, b: f32, n: usize, f: &dyn Fn(f32, f32) -> (Vec3, Vec3)| {
+                for i in 0..n {
+                    for j in 0..n {
+                        let (p, nrm) = f(a + i as f32 * pitch, b + j as f32 * pitch);
+                        out.push(Point3D::new(p.to_array()).with_normal(nrm.to_array()));
+                    }
+                }
+            };
+            let nx = ((x1 - x0) / pitch) as usize + 1;
+            let ny = (2.0 * y_half / pitch) as usize + 1;
+            let nz = (z_top / pitch) as usize + 1;
+            grid(x0, -y_half, nx, &|x, y| (Vec3::new(x, y, z_top), Vec3::Z)); // top
+            grid(x0, -y_half, nz, &|x, z| (Vec3::new(x, -y_half, z), -Vec3::Y)); // front wall
+            grid(x0, -y_half, nz, &|x, z| (Vec3::new(x, y_half, z), Vec3::Y)); // back wall
+            out
+        };
+        let mut app = app();
+        app.settings.whole_scene = true;
+        add_fixed_pass(&mut app, 1, bar(-60.0, 60.0), Transform::default());
+        add_fixed_pass(&mut app, 2, bar(-35.0, 35.0), Transform::default());
+        // Scan 2 is weakly held where it stands.
+        let q = Quality { weak: true, ..Quality { overlap: 0.6, rmse_mm: 0.2, visibility_conflict: 0.01, inliers: 5000, ..Quality::NONE } };
+        app.passes[1].meta.alignment = AlignState::Aligned { method: AlignMethod::AllPasses, quality: Some(q), doubt: None, check: None, wall: None };
+        app.stage = Stage::Align;
+        app.selection = Some(Node::Pass(2));
+        open(&mut app, Tool::MoveTurn(2));
+        let start = own(&app);
+        app.hand.as_mut().unwrap().move_mm = [3.0, 0.0, 0.0];
+        apply(&mut app);
+        let p = app.align_preview.as_ref().expect("a proposal");
+        assert_eq!(p.hand, Some(HandResult::Fitted { doubt: None }), "{}", app.status);
+        assert!(!close(&p.alignment.transform, &start, 2.0), "premise: the fit ended more than 2 mm from the start");
+        assert!(p.alignment.quality.weak, "the weak hold was dropped although the fit stayed within Move / Turn's limits: {}", app.status);
+        assert!(app.status.contains("only Align All measures that again"), "{}", app.status);
+        assert_eq!(p.verdict(), Verdict::Fair, "{}", app.status);
+        app.accept_preview();
+        let state = pass_state(&app, 2);
+        assert!(state.quality().is_some_and(|q| q.weak) && state.verdict() == Some(Verdict::Fair), "Accept dropped the weak hold: {state:?}");
+        release(&mut app);
+    }
+
+    /// align-3, the weak half: Two Sides did not measure the pass's box, so `fit_stayed` never
+    /// worked there and a weakly held pass read Good at the pose it already stood at.
+    #[test]
+    fn two_sides_keeps_the_weak_hold_of_a_pass_that_stood_there() {
+        let (mut app, truth) = sheet_app();
+        // Scan 2 stands at the pose Two Sides finds, weakly held.
+        app.passes[1].meta.transform = truth;
+        let q = Quality { weak: true, ..Quality { overlap: 0.6, rmse_mm: 0.2, visibility_conflict: 0.01, inliers: 5000, ..Quality::NONE } };
+        app.passes[1].meta.alignment = AlignState::Aligned { method: AlignMethod::AllPasses, quality: Some(q), doubt: None, check: None, wall: None };
+        open(&mut app, Tool::TwoSides(2));
+        app.hand.as_mut().unwrap().wall_mm = 3.7;
+        apply(&mut app);
+        let p = app.align_preview.as_ref().expect("a proposal");
+        assert!(close(&p.alignment.transform, &truth, 2.0), "premise: Two Sides finds the pose the pass stood at: {}", app.status);
+        assert!(p.alignment.quality.weak, "the weak hold was dropped at the same pose: {}", app.status);
+        assert!(app.status.contains("weakly held"), "{}", app.status);
+        assert_eq!(p.verdict(), Verdict::Fair, "{}", app.status);
+        app.accept_preview();
+        let state = pass_state(&app, 2);
+        assert!(state.quality().is_some_and(|q| q.weak) && state.verdict() == Some(Verdict::Fair), "Accept dropped the weak hold: {state:?}");
+        release(&mut app);
+    }
+
+    /// align-1: Move / Turn passed no `before` to the fit, so a pass turned half round by numbers
+    /// got no rivals and could read Good on a part that looks alike both ways. The bar of
+    /// `a_flip_of_a_pass_that_stood_right_says_it_fitted_where_it_was`, with a relief so shallow
+    /// that the fit cannot tell the two ways round apart.
+    #[test]
+    fn move_turn_half_round_by_numbers_offers_where_the_pass_stood() {
+        let bar = |seed: u64| -> Vec<Point3D> {
+            let mut rng = scancraft_align::cloud::Rng::new(seed);
+            let mut out: Vec<Point3D> = Vec::new();
+            for _ in 0..12_000 {
+                let (x, y) = (120.0 * rng.unit() - 60.0, 44.0 * rng.unit() - 22.0);
+                let (angle, slope) = (x / 4.0, 0.08 / 4.0);
+                out.push(Point3D::new([x, y, 0.08 * angle.sin() + 0.03 * rng.normal()]).with_normal(Vec3::new(-slope * angle.cos(), 0.0, 1.0).normalize().to_array()));
+            }
+            for _ in 0..3_000 {
+                let (t, z) = (rng.unit() - 0.5, -8.0 * rng.unit());
+                for (n, half, along) in [(Vec3::X, 60.0, Vec3::Y * 44.0), (-Vec3::X, 60.0, Vec3::Y * 44.0), (Vec3::Y, 22.0, Vec3::X * 120.0), (-Vec3::Y, 22.0, Vec3::X * 120.0)] {
+                    out.push(Point3D::new((n * half + along * t + Vec3::Z * z).to_array()).with_normal(n.to_array()));
+                }
+            }
+            out
+        };
+        let mut app = app();
+        app.settings.whole_scene = true;
+        add_fixed_pass(&mut app, 1, bar(1), Transform::default());
+        add_fixed_pass(&mut app, 2, bar(2), Transform::default());
+        app.stage = Stage::Align;
+        app.selection = Some(Node::Pass(2));
+        let start = own(&app);
+        open(&mut app, Tool::MoveTurn(2));
+        app.hand.as_mut().unwrap().turn_deg = [0.0, 0.0, 180.0];
+        apply(&mut app);
+        let p = app.align_preview.as_ref().expect("a proposal");
+        assert_eq!(p.hand, Some(HandResult::Fitted { doubt: None }), "{}", app.status);
+        assert_ne!(p.verdict(), Verdict::Good, "a half turn by numbers on a part that looks alike both ways: {}", app.status);
+        assert!(p.placements.iter().any(|o| close(&o.alignment.transform, &start, 1.0)), "a placement within 1 mm of the start is offered");
+        // A small turn keeps the result it had: no rival at the start, and Good.
+        app.discard_preview();
+        open(&mut app, Tool::MoveTurn(2));
+        app.hand.as_mut().unwrap().turn_deg = [0.0, 0.0, 10.0];
+        apply(&mut app);
+        let p = app.align_preview.as_ref().expect("a proposal");
+        assert_eq!(p.verdict(), Verdict::Good, "{}", app.status);
+        assert!(!p.placements.iter().any(|o| close(&o.alignment.transform, &start, 1.0)), "the start is no rival after a small turn");
         release(&mut app);
     }
 
