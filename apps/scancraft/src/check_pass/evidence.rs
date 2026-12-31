@@ -607,9 +607,12 @@ mod tests {
             }
             let take = handheld(frames, r, &pairs, &[true; 24]);
             assert!(!take[0] && !take[10] && take[23]);
+            // Not `pose(26.)`: Linux may round a constant angle's sine differently.
+            let proposed = r.poses[23];
             retain_supported(r, frames, &take);
             assert_eq!(r.poses[10], frames[10].data.pose);
-            assert_eq!(r.poses[23], pose(26.));
+            assert_eq!(r.poses[23], proposed);
+            assert_ne!(proposed, frames[23].data.pose);
             assert!(!r.set_aside.contains(&true));
             assert!(r.groups[0].frames.contains(&10));
         });

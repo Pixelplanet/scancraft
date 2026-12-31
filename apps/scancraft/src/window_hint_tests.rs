@@ -197,7 +197,7 @@ fn what_a_pause_sends_late_does_not_take_the_word_away() {
     let ctx = egui::Context::default();
     let (tx, rx) = app.update_channel();
     app.updates = Some(rx);
-    let mut send = |app: &mut ScanCraftApp, u: ScanUpdate| {
+    let send = |app: &mut ScanCraftApp, u: ScanUpdate| {
         tx.try_send(u).unwrap();
         let t0 = Instant::now();
         while !app.poll_updates(&ctx) {
