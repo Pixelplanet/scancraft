@@ -19785,7 +19785,7 @@ pub(crate) mod tests {
 
     /// `selected`: the version the pass is told to run with (`None`: what a new pass runs with).
     fn check_colour_version(config: ScanConfig, selected: Option<u8>) {
-        let version = selected.unwrap_or(4);
+        let version = selected.unwrap_or(5);
         // Only a version chosen here also hides the platter, so that the joint fit really runs.
         let joint = selected.is_some_and(|v| v >= 2);
         let dir = temp_dir(&format!("colour-geometry-version-{:?}-{selected:?}", config.tracking));
@@ -23761,7 +23761,7 @@ pub(crate) mod tests {
                 .collect();
         }
         let mut status = tracking_status(scancraft_slam::TrackingState::Lost);
-        status.out_of_range = Some(scancraft_slam::OutOfRange { distance_mm: None, follows_still: true, colour_lost: false });
+        status.out_of_range = Some(scancraft_slam::OutOfRange { distance_mm: None, follows_still: true, weak_print: false, colour_lost: false });
         tx.try_send(ScanUpdate { tracking: Some(status), still_background_discarded: vec![7, 8], rgb_keyframes_dropped: gone, ..Default::default() }).unwrap();
         app.poll_updates(&egui::Context::default());
         let k = &app.passes.iter().find(|p| p.id == 1).unwrap().rgb_keyframes;
@@ -23782,7 +23782,7 @@ pub(crate) mod tests {
         let mut app = app();
         let tx = start_view_capture(&mut app, 1);
         let mut status = tracking_status(scancraft_slam::TrackingState::Lost);
-        status.out_of_range = Some(scancraft_slam::OutOfRange { distance_mm: None, follows_still: true, colour_lost: true });
+        status.out_of_range = Some(scancraft_slam::OutOfRange { distance_mm: None, follows_still: true, weak_print: false, colour_lost: true });
         tx.try_send(ScanUpdate { tracking: Some(status), ..Default::default() }).unwrap();
         app.poll_updates(&egui::Context::default());
         let tokens = scancraft_ui::Tokens::get();

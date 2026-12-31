@@ -694,13 +694,14 @@ fn eval_correction(
 /// adjacent steps saturate. At the final cut IRLS then sees no gradient back
 /// towards the neighbours. Try a second basin without the returns that won
 /// against a live step. Restore *all* evidence before comparing fits, so a
-/// genuine slip supported by multiple returns can still win. At most one
-/// restart per graph, including each independent proof fold.
+/// genuine slip supported by multiple returns can still win. Try both endpoint and
+/// full-stretch exclusions when their seed graphs differ, including in each proof fold.
 fn solve_consensus(
     live: &[Pose],
     free: &[bool],
     links: &[Link],
     loop_offset: usize,
+    both_seeds: bool,
     cancel: &AtomicBool,
 ) -> Option<crate::graph::Solved> {
     let first = solve(live, free, links, None, &SOLVE_CUTS, cancel)?;
@@ -712,6 +713,7 @@ fn solve_consensus(
             disputed[l.b] = true;
         }
     }
+    let endpoints = disputed.clone();
     // A stretch of views that moved together — its internal live steps intact — with disputed
     // views at both ends is disputed as a whole: a return touching its middle holds that stretch
     // off just as much as one touching its ends. Without this, a cluster of agreeing wrong
@@ -736,19 +738,6 @@ fn solve_consensus(
         }
         lo = hi + 1;
     }
-    let challenged = |i: usize| {
-        let l = &links[i];
-        i >= loop_offset && first.weights[i] > 0.3 && (disputed[l.a] || disputed[l.b])
-    };
-    if !(loop_offset..links.len()).any(challenged) {
-        return Some(first);
-    }
-    let seed_links: Vec<_> = links
-        .iter()
-        .enumerate()
-        .filter(|(i, _)| !challenged(*i))
-        .map(|(_, l)| l.clone())
-        .collect();
     // Geman-McClure cost from graph::solve's final weights:
     // c² chi² / (c² + chi²), with c=4 for firm links and 5 otherwise.
     let cost = |fit: &crate::graph::Solved| -> f64 {
@@ -761,27 +750,49 @@ fn solve_consensus(
             })
             .sum()
     };
-    let retry = solve(live, free, &seed_links, None, &SOLVE_CUTS, cancel)
-        .and_then(|seed| solve(&seed.poses, free, links, None, &SOLVE_CUTS[3..], cancel));
-    if cancel.load(Ordering::Relaxed) {
-        return None;
+    let mut best = None;
+    let mut best_cost = cost(&first);
+    for mask in [&disputed, &endpoints] {
+        let challenged = |i: usize| {
+            let l = &links[i];
+            i >= loop_offset && first.weights[i] > 0.3 && (mask[l.a] || mask[l.b])
+        };
+        if !(loop_offset..links.len()).any(challenged) {
+            break;
+        }
+        let seed_links: Vec<_> = links
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| !challenged(*i))
+            .map(|(_, l)| l.clone())
+            .collect();
+        let retry = solve(live, free, &seed_links, None, &SOLVE_CUTS, cancel)
+            .and_then(|seed| solve(&seed.poses, free, links, None, &SOLVE_CUTS[3..], cancel));
+        if cancel.load(Ordering::Relaxed) {
+            return None;
+        }
+        if let Some(fit) = retry {
+            let score = cost(&fit);
+            // Judge both against the same first fit. Neither may sacrifice
+            // any firm step it kept, even for a cheaper full-graph solution.
+            if score < best_cost
+                && (loop_offset..links.len()).any(|i| challenged(i) && fit.weights[i] <= 0.3)
+                && (0..loop_offset)
+                    .filter(|&i| links[i].firm)
+                    .all(|i| first.weights[i] <= 0.3 || fit.weights[i] > 0.3)
+            {
+                best = Some(fit);
+                best_cost = score;
+            }
+        }
+        if !both_seeds || !(loop_offset..links.len()).any(|i| {
+            let l = &links[i];
+            challenged(i) && !endpoints[l.a] && !endpoints[l.b]
+        }) {
+            break;
+        }
     }
-    Some(
-        retry
-            // Keep the original solution if the same returns still agree.
-            // A lower cost alone can just redistribute a real tracking jump.
-            .filter(|fit| {
-                cost(fit) < cost(&first)
-                    && (loop_offset..links.len()).any(|i| challenged(i) && fit.weights[i] <= 0.3)
-                    // The restart may heal the live steps `first` broke, but it must not break
-                    // one `first` kept: that would trade the tracker's own steps for returns
-                    // that lost against them, however much cheaper the global cost looks.
-                    && (0..loop_offset)
-                        .filter(|&i| links[i].firm)
-                        .all(|i| first.weights[i] <= 0.3 || fit.weights[i] > 0.3)
-            })
-            .unwrap_or(first),
-    )
+    Some(best.unwrap_or(first))
 }
 
 /// Core graph solver + decision + hold-out proof over abstract views and links.
@@ -802,6 +813,39 @@ pub(crate) fn solve_and_prove(
     s: &ClosureSettings,
     cancel: &AtomicBool,
     proof: &mut Proof,
+) -> Result<Result<(Vec<Pose>, Vec<f64>, f64, f64), Reason>, Cancelled> {
+    // Keep an accepted trajectory exactly as it was. A failed fold, weak
+    // returns or a contradiction with the live steps is not a reason to
+    // change the proof. Only an unstable fit gets a second, complete proof.
+    let mut alternative = proof.clone();
+    let attempt = |proof: &mut Proof, both_seeds| {
+        prove_once(
+            live_poses, sessions, centres, levers, turn_links, loop_links, s, cancel,
+            proof, both_seeds,
+        )
+    };
+    let original = attempt(proof, false)?;
+    if matches!(original, Err(Reason::NotProven("round_stability"))) {
+        if let Ok(repaired) = attempt(&mut alternative, true)? {
+            *proof = alternative;
+            return Ok(Ok(repaired));
+        }
+    }
+    Ok(original)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prove_once(
+    live_poses: &[Pose],
+    sessions: &[u32],
+    centres: &[DVec3],
+    levers: &[f64],
+    turn_links: &[Link],
+    loop_links: &[Link],
+    s: &ClosureSettings,
+    cancel: &AtomicBool,
+    proof: &mut Proof,
+    both_seeds: bool,
 ) -> Result<Result<(Vec<Pose>, Vec<f64>, f64, f64), Reason>, Cancelled> {
     let n = live_poses.len();
     let part_mid = (0..n)
@@ -843,7 +887,7 @@ pub(crate) fn solve_and_prove(
     if cancel.load(Ordering::Relaxed) {
         return Err(Cancelled);
     }
-    let Some(solved) = solve_consensus(live_poses, &free, &all_links, loop_offset, cancel) else {
+    let Some(solved) = solve_consensus(live_poses, &free, &all_links, loop_offset, both_seeds, cancel) else {
         if cancel.load(Ordering::Relaxed) {
             return Err(Cancelled);
         }
@@ -914,7 +958,7 @@ pub(crate) fn solve_and_prove(
             if hidden_indices.is_empty() {
                 return Ok((Vec::new(), f64::INFINITY));
             }
-            let Some(sq) = solve_consensus(live_poses, &free, &shown_links, loop_offset, cancel)
+            let Some(sq) = solve_consensus(live_poses, &free, &shown_links, loop_offset, both_seeds, cancel)
             else {
                 if cancel.load(Ordering::Relaxed) {
                     return Err(Cancelled);

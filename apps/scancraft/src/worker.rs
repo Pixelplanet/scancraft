@@ -245,8 +245,8 @@ const PAUSE_LOOK: std::time::Duration = std::time::Duration::from_millis(250);
 /// back, so passes recorded before this field existed replay bit-identically. Every other pass
 /// records nothing. 3 since 2026-12-28 by the owner's decision, for the next test build: checked on
 /// recordings (Hybrid HD), not yet on a live scan. 4 since the review of that switch the same day:
-/// checked on the simulator only. Track Again uses it too.
-pub const COLOUR_GEOMETRY_VERSION_FOR_NEW_PASSES: u8 = 4;
+/// checked on the simulator only. Version 5 adds dim print and its hold. Track Again uses it too.
+pub const COLOUR_GEOMETRY_VERSION_FOR_NEW_PASSES: u8 = 5;
 
 /// Grey preview of an 8-bit IR (or RGB) image, at most `max_w` wide.
 pub fn ir_preview(img: &RgbImage, max_w: usize) -> Option<ColorImage> {

@@ -650,6 +650,7 @@ pub(crate) fn viewport_notice(app: &ScanCraftApp, t: &Tokens) -> Option<Notice> 
             let hold = app.still_background_hold().unwrap();
             let text = match hold.distance_mm {
                 _ if hold.colour_lost => "Colour lost its place · stop, then Continue Pass".to_string(),
+                _ if hold.weak_print => "Too little visible print · Add light. If still lost, stop and use Continue Pass".to_string(),
                 _ if hold.follows_still => "The scan does not turn with the part · take away what stands still beside or behind the turntable, and check the distance".to_string(),
                 Some(d) if d < app.settings.min_mm => format!("Only the background is in range · move the scanner back (the part is {} mm away)", d.round() as i32),
                 Some(d) => format!("Only the background is in range · move the scanner nearer (the part is {} mm away)", d.round() as i32),

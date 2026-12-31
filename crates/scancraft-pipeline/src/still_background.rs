@@ -26,6 +26,8 @@
 //! Everything here works on device time and the frames themselves, never on wall time, so a
 //! replay decides exactly as the live pass did.
 
+mod unplaced;
+
 use crate::picture_turn::{PictureTurn, Said, View};
 use glam::{Vec2, Vec3};
 use scancraft_color::features::{detect, match_features, Feature, FeatureConfig};
@@ -217,6 +219,7 @@ struct Interval {
 /// What Hybrid HD has besides.
 #[derive(Default)]
 struct Hybrid {
+    unplaced: Option<unplaced::Unplaced>,
     turn: PictureTurn,
     /// The poses follow something that stands still.
     follows: bool,
@@ -300,6 +303,56 @@ impl StillBackground {
         }
     }
 
+    /// The platter returned. A later weak stretch starts with a fresh picture.
+    pub(crate) fn interrupt_print(&mut self) {
+        if let Some(h) = &mut self.hybrid {
+            h.unplaced = None;
+        }
+    }
+
+    /// An independent contradiction when neither a platter nor strong print
+    /// constrains a Hybrid Color pose. Keep its own take-back list: even a
+    /// moving patch with depth may have been ignored by the shape fit.
+    pub(crate) fn check_print(
+        &mut self,
+        frame: &SensorFrame,
+        pose: Transform,
+        keyframe: Option<u64>,
+        unsupported: bool,
+    ) -> Option<Vec<(u64, u64)>> {
+        if !self.config.dim_print { return None; }
+        let h = self.hybrid.as_mut()?;
+        // note_keyframe ran before observe_frame. If the picture proof
+        // has since cleared the list, this key must stay outside the next
+        // rollback even when the colour tracker itself found no anchor.
+        if !unsupported || h.follows || (keyframe.is_some() && h.unproven.is_empty()) {
+            h.unplaced = None;
+            return None;
+        }
+        let keys = unplaced::Unplaced::check(
+            &mut h.unplaced, frame.timestamp_ms, frame.color.as_ref().map(|c| &c.image), pose,
+            keyframe.map(|id| (frame.frame_index, id)),
+        )?;
+        h.follows = true;
+        // This is a print contradiction, not evidence that the object
+        // was out of range. A drifting trial can itself accumulate 20°.
+        // Require picture agreement, as for Behind, before admitting it.
+        h.stands = None;
+        Some(keys)
+    }
+
+    pub(crate) fn finish_print_hold(&mut self, released: bool) {
+        self.restart_turn();
+        if let Some(h) = &mut self.hybrid {
+            h.follows = !released;
+            h.stands = None;
+        }
+    }
+
+    pub(crate) fn set_dim_print(&mut self, enabled: bool) {
+        self.config.dim_print = enabled;
+    }
+
     /// The notice of a Hybrid HD pass with colour pictures.
     pub fn for_hybrid(min_mm: f32, max_mm: f32) -> Self {
         // (Weak print counts too: the colour tracker lowers its threshold as far when it is short of print.)
@@ -318,6 +371,7 @@ impl StillBackground {
         self.reference = None;
         self.pending_keyframes.clear();
         if let Some(h) = &mut self.hybrid {
+            h.unplaced = None;
             h.turn.restart();
             h.unproven.clear();
             h.stands = h.stands.map(|_| None);
@@ -509,6 +563,7 @@ impl StillBackground {
             }
             Said::Agrees { proven: true, .. } => {
                 h.stands_since = None;
+                h.unplaced = None;
                 h.unproven.clear();
                 self.pending_keyframes.clear();
                 self.run = Run::default();
@@ -1732,4 +1787,41 @@ mod tests {
             "a pose-verified motion must not alarm, got {verdicts:?}"
         );
     }
+}
+
+#[test]
+fn a_platter_or_picture_proof_ends_the_weak_interval() {
+    let mut sb = StillBackground::for_hybrid(200., 600.);
+    sb.set_dim_print(true);
+    let frame = SensorFrame::new(1, 100);
+    sb.note_keyframe(1, 0, 100);
+    sb.check_print(&frame, Transform::default(), Some(0), true);
+    assert!(sb.hybrid.as_ref().unwrap().unplaced.is_some());
+    sb.interrupt_print();
+    assert!(sb.hybrid.as_ref().unwrap().unplaced.is_none());
+
+    sb.note_keyframe(2, 1, 200);
+    sb.check_print(&SensorFrame::new(2, 200), Transform::default(), Some(1), true);
+    sb.note_keyframe(3, 2, 300);
+    // The independent picture proof includes the key added for this frame.
+    sb.hybrid.as_mut().unwrap().unproven.clear();
+    sb.check_print(&SensorFrame::new(3, 300), Transform::default(), Some(2), true);
+    assert!(sb.hybrid.as_ref().unwrap().unplaced.is_none());
+}
+
+#[test]
+fn dim_notice_uses_the_trackers_faint_corners() {
+    let mut sb = StillBackground::for_hybrid(200., 600.);
+    let mut image = RgbImage { width: 384, height: 320, channels: 1, data: vec![10; 384*320] };
+    for (i, p) in image.data.iter_mut().enumerate() {
+        if i % 384 % 80 < 36 && i / 384 % 80 < 36 {
+            *p = 15;
+        }
+    }
+    assert!(StillBackground::features_of(&image, &sb.config).0.is_empty());
+    sb.set_dim_print(true);
+    let tracker = FeatureConfig { dim_print: true, ..Default::default() };
+    let expected = StillBackground::features_of(&image, &tracker);
+    assert!(!expected.0.is_empty());
+    assert_eq!(StillBackground::features_of(&image, &sb.config), expected);
 }

@@ -707,6 +707,7 @@ pub(crate) fn tracking_status_line(app: &ScanCraftApp, t: &Tokens) -> (egui::Col
         // As in the viewport: a real near hold outranks what tracking shows (its frames count as lost).
         _ if app.hybrid_too_near() => (t.warning, "Too close · Move back".to_string()),
         _ if app.still_background_hold().is_some_and(|o| o.colour_lost) => (t.warning, "Colour lost its place · Stop and continue".to_string()),
+        _ if app.still_background_hold().is_some_and(|o| o.weak_print) => (t.warning, "Add light · If still lost, stop and use Continue Pass".to_string()),
         _ if app.still_background_hold().is_some_and(|o| o.follows_still) => (t.warning, "Not turning with the part · Clear the table".to_string()),
         _ if app.still_background_hold().is_some() => (t.warning, "Background only · Move nearer or farther".to_string()),
         _ if app.no_depth() => (t.warning, "No depth".to_string()),

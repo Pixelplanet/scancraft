@@ -124,6 +124,8 @@ pub struct OutOfRange {
     /// Taking back wrong frames left nothing to know the part's turn by: a Color pass cannot find
     /// its place again by itself.
     pub colour_lost: bool,
+    /// The picture moved without a reliable colour anchor while the scan stood still.
+    pub weak_print: bool,
 }
 
 /// A pose for the next frame from another source (marker or colour tracking).
@@ -163,6 +165,8 @@ pub struct FitScore {
 /// plan, `docs/reports/2026-12-21-colour-geometry-s1.md`); it changes no decision.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct FitDiag {
+    /// Inlier ratio of the accepted surface fit, absent for unscored poses.
+    pub accepted_ratio: Option<f32>,
     pub loss_reason: Option<&'static str>,
     /// Label of the start the accepted fit came from: "fixed", "hint", "imu", "velocity",
     /// "current", "colour", "keyframe", "keyframe+imu", "fixed_pose" ([`Tracker::apply_fixed_pose`]
@@ -2725,6 +2729,7 @@ impl Tracker {
         // colour hint about the registration sample's centroid (the pivot), not the world
         // origin. Read by tests and the replay's colour_diag.csv only.
         self.last_fit.start = Some(start);
+        self.last_fit.accepted_ratio = Some(result.inlier_ratio);
         if self.colour_pose {
             if let Some(hint) = self.hint {
                 let pivot = source.iter().map(|(p, _)| *p).sum::<Vec3>() / source.len().max(1) as f32;
