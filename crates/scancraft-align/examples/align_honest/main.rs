@@ -1,6 +1,7 @@
 //! Seeded alignment sweep. Run with "work" or "held" and an optional range of case IDs.
 //! "nine" runs the nine unseen cases that were wrong and Good, "ends" the twelve turned-over parts
-//! with a missing end ([`missing_end`]).
+//! with a missing end ([`missing_end`]). The environment variable `MOVED_TURNS` switches
+//! [`RobustConfig::moved_turns`] on.
 //! Each line is one moving pass. Times exclude generation and diagnostic measurements.
 //! Use "report BEFORE.json [AFTER.json]" for counts and changes, one file per split.
 #[allow(dead_code)]
@@ -11,16 +12,21 @@ mod report;
 mod scene;
 
 use scancraft_align::{
-    align_robust, global::rival_ratio, outline::silhouette_match, pass_qualities, probe, Agreement, Candidate, RobustConfig, Verdict,
+    align_robust, global::rival_ratio, outline::silhouette_match, pass_qualities, probe, Agreement, Candidate, GraphConfig, RobustConfig, Verdict,
 };
 use scene::Scene;
 use serde_json::{json, Value};
 use std::time::Instant;
 
+/// The default search, with the moved turns when `MOVED_TURNS` is set.
+fn config() -> RobustConfig {
+    RobustConfig { moved_turns: std::env::var_os("MOVED_TURNS").is_some() || RobustConfig::default().moved_turns, ..RobustConfig::default() }
+}
+
 fn pair(s: &Scene) -> Value {
     let (src, tgt) = (&s.passes[1], &s.passes[0]);
     let start = Instant::now();
-    let result = align_robust(src, tgt, &RobustConfig::default());
+    let result = align_robust(src, tgt, &config());
     let seconds = start.elapsed().as_secs_f32();
     let Ok(r) = result else { return json!({"seconds":seconds}) };
     let points = probe(&src.points, 1000);
@@ -79,7 +85,8 @@ fn triple(s: &Scene) -> Vec<Value> {
             segment_s: 0.,
         })
         .collect();
-    let o = merge_ply::align_scans(&scans, &Default::default());
+    let graph = GraphConfig { robust: config(), ..Default::default() };
+    let o = merge_ply::align_scans(&scans, &merge_ply::Options { graph, ..Default::default() });
     let g = &o.graph;
     let scored: Vec<_> = s.passes.iter().enumerate().map(|(k, p)| (k as u32, p, o.poses[k])).collect();
     let qualities = pass_qualities(&scored, 1.5);
@@ -111,7 +118,7 @@ fn ends() {
     for id in 0..missing_end::COUNT {
         let s = missing_end::scene(id);
         let start = Instant::now();
-        let result = align_robust(&s.passes[1], &s.passes[0], &RobustConfig::default());
+        let result = align_robust(&s.passes[1], &s.passes[0], &config());
         let seconds = start.elapsed().as_secs_f32();
         let Ok(r) = result else {
             println!("{}", json!({"id":id,"part":s.name,"seconds":seconds}));

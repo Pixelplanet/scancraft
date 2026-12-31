@@ -41,3 +41,20 @@ fn a_partial_fit_against_the_outline_does_not_unsettle_a_box() {
     assert_eq!(r.verdict(), scancraft_align::Verdict::Good);
     assert!(!r.ambiguous());
 }
+
+/// The sweep's unseen cases 362 (each pass misses one end of a box) and 332 (one pass misses
+/// one end): the right placement is a half turn moved along the box, which only
+/// [`RobustConfig::moved_turns`] proposes. The default result is wrong and Good.
+#[test]
+fn moved_turns_propose_the_placement_of_a_box_with_an_end_missing() {
+    let right = |s: &Scene, c: &scancraft_align::Candidate| s.error(1, &c.alignment.transform).within(2., 1.);
+    for (id, held) in [(362, false), (332, true)] {
+        let s = Scene::new(id, held);
+        let plain = align_robust(&s.passes[1], &s.passes[0], &RobustConfig::default()).unwrap();
+        assert!(!plain.candidates.iter().chain(&plain.alternatives).any(|c| right(&s, c)), "{id}: premise");
+        let config = RobustConfig { moved_turns: true, ..RobustConfig::default() };
+        let r = align_robust(&s.passes[1], &s.passes[0], &config).unwrap();
+        assert!(r.alternatives.iter().any(|c| right(&s, c)), "{id}: not proposed");
+        assert!(r.ambiguous(), "{id}: the wrong best result must ask");
+    }
+}

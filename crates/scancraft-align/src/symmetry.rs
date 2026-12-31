@@ -520,6 +520,231 @@ pub(crate) fn turn_between(base: &Transform, pose: &Transform, n1: Vec3) -> Symm
     }
 }
 
+/// Lengths of the two outlines along the long axis this far apart: one pass misses an end, mm.
+const MISSING_END_MM: f32 = 3.0;
+/// Depth of the slab at an end of a pass in which its end wall is looked for, mm.
+const END_SLAB_MM: f32 = 2.0;
+/// An end with a smaller share of its slab facing out of it has no end wall: the pass stops there.
+const OPEN_END_SHARE: f32 = 0.2;
+/// Step of the shifts along the long axis, mm.
+const END_STEP_MM: f32 = 1.0;
+/// Shifts of one turn closer than this are one start, mm.
+const SHIFT_APART_MM: f32 = 3.0;
+/// Peaks of the inner walls' agreement taken per turn and axis, beside the two ways of bringing
+/// the ends together.
+const PEAKS_PER_TURN: usize = 2;
+/// Walls this close to an end of their pass along the axis are its end walls; those further in
+/// belong to holes, steps and marks, mm.
+const END_WALL_MM: f32 = 4.0;
+/// Shifted starts handed on at most of each kind (ends brought together, inner walls on each
+/// other), over all turns. The turns about the middle of the pass are not counted.
+const SHIFTED_KEPT: usize = 6;
+/// Fewer points on inner walls than this say nothing.
+const MIN_INNER_WALL: usize = 8;
+/// Points of the moved pass looked at for the wall agreement, about.
+const END_PROBES: usize = 1500;
+/// Points lower than this over a pass's table are the table, not the part, mm.
+const TABLE_MM: f32 = 1.0;
+/// Shifts across the long axis tried beside bringing the two middles onto each other, mm.
+const ACROSS_MM: [f32; 5] = [0.0, -2.0, 2.0, -4.0, 4.0];
+
+/// The points of a pass that are not its table, at most about 20 000.
+fn of_the_part(points: &[Oriented], table: Option<Plane>) -> Vec<Oriented> {
+    let above: Vec<Oriented> = points.iter().filter(|(p, _)| table.is_none_or(|t| p.dot(t.normal) + t.d > TABLE_MM)).copied().collect();
+    let step = (above.len() / 20_000).max(1);
+    above.into_iter().step_by(step).collect()
+}
+
+/// The two directions across `up` that the side walls of a pass face, the axes of its outline:
+/// the commonest wall direction, taken modulo a quarter turn, and the one across it. A part
+/// with an end missing can be about square, so the spread of its points does not tell them.
+fn wall_axes(points: &[Oriented], up: Vec3) -> [Vec3; 2] {
+    let e1 = up.any_orthonormal_vector();
+    let e2 = up.cross(e1);
+    const BINS: usize = 90;
+    let mut count = [0u32; BINS];
+    for (_, n) in points {
+        let flat = Vec2::new(n.dot(e1), n.dot(e2));
+        if flat.length_squared() > 0.81 {
+            let angle = flat.y.atan2(flat.x).rem_euclid(std::f32::consts::FRAC_PI_2);
+            count[(angle / std::f32::consts::FRAC_PI_2 * BINS as f32) as usize % BINS] += 1;
+        }
+    }
+    let smooth = |k: usize| (0..7).map(|j| count[(k + BINS + j - 3) % BINS]).sum::<u32>();
+    let peak = (0..BINS).rev().max_by_key(|&k| smooth(k)).unwrap_or(0);
+    // The mean angle of the walls round the peak.
+    let (mut sum, mut weight) = (0.0f32, 0u32);
+    for j in 0..7 {
+        let c = count[(peak + BINS + j - 3) % BINS];
+        sum += c as f32 * (peak as f32 + j as f32 - 2.5);
+        weight += c;
+    }
+    let angle = sum / weight.max(1) as f32 / BINS as f32 * std::f32::consts::FRAC_PI_2;
+    let first = e1 * angle.cos() + e2 * angle.sin();
+    [first, up.cross(first)]
+}
+
+/// Where the points begin and end along `axis`, single strays aside.
+fn extent_along(points: &[Oriented], axis: Vec3) -> (f32, f32) {
+    let mut a: Vec<f32> = points.iter().map(|(p, _)| p.dot(axis)).collect();
+    if a.is_empty() {
+        return (0.0, 0.0);
+    }
+    let low = (a.len() - 1) / 200;
+    let high = a.len() - 1 - low;
+    let first = *a.select_nth_unstable_by(low, f32::total_cmp).1;
+    let last = *a.select_nth_unstable_by(high, f32::total_cmp).1;
+    (first, last)
+}
+
+/// Whether the low and the high end of the pass along `axis` have no wall: it may only be where
+/// the scan stops.
+fn open_ends(points: &[Oriented], axis: Vec3) -> [bool; 2] {
+    let (low, high) = extent_along(points, axis);
+    [(low, -1.0f32), (high, 1.0)].map(|(end, side)| {
+        let (mut all, mut walls) = (0usize, 0usize);
+        for (p, n) in points {
+            if (end - p.dot(axis)) * side <= END_SLAB_MM {
+                all += 1;
+                walls += usize::from(n.dot(axis) * side > 0.7);
+            }
+        }
+        (walls as f32) < OPEN_END_SHARE * all as f32
+    })
+}
+
+/// Starts (target <- source) for turned placements of a part whose end may be missing in a pass:
+/// the turn then has to be moved along the part, by up to the length that is missing.
+///
+/// A half turn about the overlap keeps what was scanned where it is, not the part: with an end
+/// missing, the two middles lie apart. The turns looked at are the half turns about the surface
+/// normal and about the two axes of the target's outline ([`wall_axes`]), all about the middle of
+/// the moved pass, and the `over` starts of a part turned over. Each is moved along the axes so
+/// that the low ends, or the high ends, of the two outlines meet, and to where most of the walls
+/// facing along the axis (end walls, the walls of holes) lie on each other. Empty unless the
+/// outlines say that an end may be missing: their lengths differ, or one stops without an end wall.
+pub(crate) fn turned_and_moved(source: &PassCloud, target: &PassCloud, src: &[Oriented], tgt: &[Oriented], base: &Transform, over: &[Transform], up: Vec3) -> Vec<Transform> {
+    let (part_s, part_t) = (of_the_part(src, source.support), of_the_part(tgt, target.support));
+    if part_s.len() < 100 || part_t.len() < 100 {
+        return Vec::new();
+    }
+    let placed = |turn: &Transform| -> Vec<Oriented> {
+        let m = turn.to_mat4();
+        part_s.iter().map(|(p, n)| (m.transform_point3(*p), turn.rotation * *n)).collect()
+    };
+    let axes = wall_axes(&part_t, up);
+    let moved = placed(base);
+    let missing = axes.iter().any(|&axis| {
+        let ((t_low, t_high), (s_low, s_high)) = (extent_along(&part_t, axis), extent_along(&moved, axis));
+        ((t_high - t_low) - (s_high - s_low)).abs() > MISSING_END_MM || open_ends(&part_t, axis).contains(&true) || open_ends(&moved, axis).contains(&true)
+    });
+    if !missing {
+        return Vec::new();
+    }
+    // The turns go about the middle of the moved pass.
+    let centre = moved.iter().map(|p| p.0).sum::<Vec3>() / moved.len() as f32;
+    let about_middle: Vec<Transform> = [up, axes[0], axes[1]].into_iter().map(|axis| compose(&about(axis, std::f32::consts::PI, centre), base)).collect();
+    let mut turns = about_middle.clone();
+    turns.extend_from_slice(over);
+    let shifted: Vec<[Vec<(f32, Transform)>; 2]> = axes
+        .iter()
+        .map(|&along| (along, up.cross(along)))
+        .flat_map(|(along, across)| turns.iter().map(move |turn| (along, across, turn)))
+        .collect::<Vec<_>>()
+        .into_par_iter()
+        .map(|(along, across, turn)| shifts_along(&part_t, &placed(turn), along, across, up).map(|kind| kind.into_iter().map(|(value, shift)| (value, rigid(turn.rotation, turn.translation + shift))).collect()))
+        .collect();
+    let mut out = about_middle;
+    for kind in 0..2 {
+        let mut best: Vec<(f32, Transform)> = shifted.iter().flat_map(|s| s[kind].iter().copied()).collect();
+        best.sort_by(|a, b| b.0.total_cmp(&a.0));
+        out.extend(best.into_iter().take(SHIFTED_KEPT).map(|(_, t)| t));
+    }
+    out
+}
+
+/// The shifts of a turned pass (`at`, in the target's frame) along `along` that are worth a start,
+/// with the share of walls facing along the axis that then lie on the target's: first the ways of
+/// bringing the ends of the two outlines together, judged on all those walls, then the best
+/// agreements of the inner walls (holes, steps, marks), judged on these alone. The end walls
+/// outweigh them by far, and where the ends of the part are missing in turn only they tell.
+fn shifts_along(part_t: &[Oriented], at: &[Oriented], along: Vec3, across: Vec3, up: Vec3) -> [Vec<(f32, Vec3)>; 2] {
+    // Cells along, across and up, a little wider than each wall, and which way the wall faces.
+    let key = |p: Vec3, side: bool| {
+        let (a, b, c) = (p.dot(along) / END_STEP_MM, p.dot(across) / 2.0, p.dot(up) / 2.0);
+        (a.floor() as i32, b.floor() as i32, c.floor() as i32, side)
+    };
+    let (t_low, t_high) = extent_along(part_t, along);
+    let (low, high) = extent_along(at, along);
+    // Not at an end that has a wall. Where a pass just stops, what is there belongs to a hole or a
+    // mark as much as anything further in does.
+    let (t_open, open) = (open_ends(part_t, along), open_ends(at, along));
+    let inner = |p: Vec3, low: f32, high: f32, open: [bool; 2]| (open[0] || p.dot(along) - low > END_WALL_MM) && (open[1] || high - p.dot(along) > END_WALL_MM);
+    let mut walls = std::collections::HashSet::new();
+    let mut inner_walls = std::collections::HashSet::new();
+    for &(p, n) in part_t {
+        let facing = n.dot(along);
+        if facing.abs() > 0.7 {
+            let k = key(p, facing > 0.0);
+            let within = inner(p, t_low, t_high, t_open);
+            for a in -1..=1 {
+                for b in -1..=1 {
+                    for c in -1..=1 {
+                        let cell = (k.0 + a, k.1 + b, k.2 + c, k.3);
+                        walls.insert(cell);
+                        if within {
+                            inner_walls.insert(cell);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let reach = 0.9 * (t_high - t_low).max(high - low);
+    let steps = (reach / END_STEP_MM).ceil().min(300.0) as i32;
+    // Across the axis the outlines are about whole: middle on middle, or a little aside.
+    let ((a_low, a_high), (b_low, b_high)) = (extent_along(at, across), extent_along(part_t, across));
+    let middle = 0.5 * (b_low + b_high) - 0.5 * (a_low + a_high);
+    let thin = |points: Vec<Oriented>| -> Vec<Oriented> { points.iter().step_by((points.len() / END_PROBES).max(1)).copied().collect() };
+    let facing: Vec<Oriented> = at.iter().filter(|(_, n)| n.dot(along).abs() > 0.7).copied().collect();
+    let inner_facing = thin(facing.iter().filter(|(p, _)| inner(*p, low, high, open)).copied().collect());
+    let facing = thin(facing);
+    // The share of the moved walls that lies on the target's at a shift, and the shift across
+    // that gives it.
+    let meet = |ends: &[Oriented], on: &std::collections::HashSet<(i32, i32, i32, bool)>, d: f32| {
+        ACROSS_MM
+            .iter()
+            .map(|e| {
+                let shift = along * d + across * (middle + e);
+                let hits = ends.iter().filter(|(p, n)| on.contains(&key(*p + shift, n.dot(along) > 0.0))).count();
+                (hits as f32 / ends.len().max(1) as f32, shift)
+            })
+            .fold((0.0, along * d + across * middle), |best: (f32, Vec3), next| if next.0 > best.0 { next } else { best })
+    };
+    let mut ends: Vec<(f32, Vec3)> = Vec::new();
+    if ((t_high - t_low) - (high - low)).abs() > MISSING_END_MM {
+        ends.extend([t_low - low, t_high - high].iter().filter(|d| d.abs() <= reach).map(|&d| meet(&facing, &walls, d)));
+    }
+    let mut peaks: Vec<(f32, i32)> = Vec::new();
+    if inner_facing.len() >= MIN_INNER_WALL && !inner_walls.is_empty() {
+        let agreement: Vec<f32> = (-steps..=steps).map(|k| meet(&inner_facing, &inner_walls, k as f32 * END_STEP_MM).0).collect();
+        peaks = (0..agreement.len())
+            .filter(|&k| agreement[k] > 0.0 && (k == 0 || agreement[k] >= agreement[k - 1]) && (k + 1 == agreement.len() || agreement[k] > agreement[k + 1]))
+            .map(|k| (agreement[k], k as i32 - steps))
+            .collect();
+        peaks.sort_by(|a, b| b.0.total_cmp(&a.0));
+    }
+    let mut taken: Vec<i32> = Vec::new();
+    let mut inside: Vec<(f32, Vec3)> = Vec::new();
+    for (_, k) in peaks {
+        if inside.len() < PEAKS_PER_TURN && taken.iter().all(|&j| (j - k).abs() as f32 * END_STEP_MM >= SHIFT_APART_MM) {
+            taken.push(k);
+            inside.push(meet(&inner_facing, &inner_walls, k as f32 * END_STEP_MM));
+        }
+    }
+    [ends, inside]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -653,6 +878,30 @@ mod tests {
             assert!(turn < 0.1 && up.abs() < 0.1, "{turn} deg, {up} mm");
         }
         assert!(rested(&off, &bare(&bottom), &bare(&top), &bottom.points, &top.points).is_none());
+    }
+
+    #[test]
+    fn a_missing_end_moves_the_half_turn_along_the_part() {
+        // Each pass misses one end of the block, so the two are about as long: only the step at
+        // the lug (x = 18), which both see, tells where the moving pass belongs.
+        let whole = block(1.0);
+        let keep = |from: f32, to: f32| PassCloud { points: whole.points.iter().copied().filter(|(p, _)| p.x >= from && p.x <= to).collect(), ..whole.clone() };
+        let (target, part) = (keep(-30.0, 22.0), keep(-18.0, 30.0));
+        let own = rigid(Quat::from_rotation_z(0.8), Vec3::new(30.0, -12.0, 4.0));
+        let source = moved(&part, &own);
+        let right = own.inverse();
+        // Half round, with the cut ends on each other.
+        let wrong = compose(&about(Vec3::Z, std::f32::consts::PI, Vec3::new(2.0, 0.0, 0.0)), &right);
+        let found = turned_and_moved(&source, &target, &source.points, &target.points, &wrong, &[], Vec3::Z);
+        let best = found.iter().map(|t| crate::Agreement::between(t, &right, &crate::probe(&source.points, 500))).min_by(|a, b| a.offset_mm.total_cmp(&b.offset_mm));
+        assert!(best.expect("starts").within(3.0, 2.0), "{best:?}");
+    }
+
+    #[test]
+    fn whole_passes_get_no_moved_starts() {
+        let whole = block(1.0);
+        let found = turned_and_moved(&whole, &whole, &whole.points, &whole.points, &Transform::default(), &[], Vec3::Z);
+        assert!(found.is_empty(), "{}", found.len());
     }
 
     #[test]
