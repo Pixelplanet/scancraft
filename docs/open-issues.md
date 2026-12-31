@@ -2136,6 +2136,15 @@ about 7 cm back"); today only frames that are mostly too near are held (184 here
  still; the wrong frames go out with their pictures, and nothing is fused until the poses are proven again. Three reviews, their findings
  fixed (`docs/reports/2026-12-31-notice-fixes.md`), among them the POP 4's finer colour picture. Not in a test build yet.
 
+**Fourth real case: dark pictures (replays of 2026-12-31).** Five Hybrid HD + Color turntable passes of 15 December, taken without the white
+lamp (median brightness 16 of 255, with the lamp 65-85). In two of them a printed jar turns about 2 degrees/s for 26-34 s and every frame is
+"tracking" (624 of 624, 406 of 451) with poses that stand still (0.02-0.17 degrees/s): the present version (31b) follows the still things
+behind it. The colour tracker has no support in a single frame (512 of 624 `RefusedWeak`, too few features with depth), so the shape leads
+from start to end and nothing says so. The still-background notice does not speak either: it needs the same features. A box in a third
+pass is missed the same way for 194 frames before it gets lost; in a fourth the notice takes the wrong start out. To do: (a) find the
+print in dark pictures (feature threshold by the picture's own contrast), (b) in Color on a turntable say when no picture has helped for
+some seconds ("too dark or too little print") instead of a plain "Tracking". Both change tracking: replay the twelve good recordings.
+
 **Third real case (same day, scanner moved back: axis at 322 mm, tilt 20 degrees, cup taken away).** Only a cube of about 4 cm was left
 standing beside the turntable, at 375-400 mm: 18 % of the points. It was enough: 556 of 2,528 frames tracked, the angle ran at 1.9 instead
 of 4.2 degrees per second from the first second. A replay with everything beyond 370 mm cut off tracks 2,491 of 2,528, so here the still

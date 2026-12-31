@@ -31,3 +31,13 @@ Branch `agent/j-20261231-044839-62b1`, continuing from WIP commit `1234b777` on 
 - [x] **20. Documentation updated:** added "After the joined review" to `docs/reports/2026-12-31-background-notice-hybrid.md`, updated `AGENTS.md` session log, finalized this report and `/home/agent/job/result.md`.
 
 FINDINGS: none
+
+## On real recordings (31 December, joined with `agent/next-0102`)
+
+- Twelve turntable passes (Hybrid HD, Color and Feature with pictures, ten good, two that stood too near or had a cube behind): no row of the
+  replays differs from the version without the notice, and it never speaks.
+- The two bad ones tracked by shape alone: the second is noticed as before (184 of 2,528 frames stay). The first, missed before the fixes,
+  is noticed after 40 s; tracking starts again 15-20 s later at half the real speed and that is not noticed.
+- Five passes of 15 December without the lamp, very dark: noticed in one (its wrong start of 194 frames goes), missed in two where a jar
+  turns and all poses stand still, because the pictures give no features (open-issues 4.29, fourth case).
+- Full-field HD: no real recording with pictures on a turntable exists yet.
