@@ -1907,8 +1907,8 @@ Left open:
   the app's ZIP rewrite and raw-copy sequences, and re-measuring the tester's real 15-pass session
   in the app.
   Since 2026-12-31 ([report](reports/2026-12-31-fix-app.md)) a save or bundle write that fails on a
-  full drive says so, with the free room and what to do; the copies of raw recordings and pass folders
-  before a save do not have that sentence yet. **Open:** try it, and a switched-off network folder
+  full drive says so, with the free room and what to do, and so do the copies of raw recordings and
+  pass folders that stop a save. **Open:** try it, and a switched-off network folder
   during a capture, on Windows.
 
 ### 4.19 Hybrid HD, handheld: what the 2026-12-26 test scans showed (2026-12-26) — open
