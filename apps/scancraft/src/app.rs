@@ -22322,6 +22322,8 @@ pub(crate) mod tests {
         );
         let old_path = app.marker_maps.dir.join(format!("{}{}", old.id, scancraft_markers::library::STORED_MAP_SUFFIX));
         std::fs::write(&old_path, serde_json::to_string_pretty(&old).unwrap()).unwrap();
+        // Read from the folder, as a start does.
+        app.marker_maps.reload();
         // A new map of the same name, saved now (id-based file name).
         let file = dir.join("Bracket").join("marker_framework.mkf");
         write_mkf(&file, &centres);
@@ -22386,6 +22388,41 @@ pub(crate) mod tests {
         assert!(scancraft_markers::StoredMarkerMap::find_file(&app.marker_maps.dir, &library_map.id).is_some(), "the library map's file is still there");
         assert!(app.marker_maps.in_library(&library_map));
         assert_eq!(scancraft_markers::StoredMarkerMap::list(&app.marker_maps.dir).len(), 1, "one map on disk");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Review markers-5: the Scan Setup asks `in_library` on every redraw, so it answers from
+    /// what was read, not from the disk. Deleting and reloading still look at the disk.
+    #[test]
+    fn in_library_answers_without_reading_the_map_files() {
+        let dir = temp_dir("review-in-library");
+        let mut app = app();
+        app.marker_maps = marker_map_ops::MarkerMaps::open(dir.join("library"));
+        let centres = [[10.0, 0.0, 0.0], [60.0, 5.0, 1.0], [30.0, 50.0, 0.0], [-20.0, 40.0, 2.0], [-35.0, -10.0, 0.5], [5.0, -45.0, 0.0]];
+        let file = dir.join("Bracket").join("marker_framework.mkf");
+        write_mkf(&file, &centres);
+        app.import_revo_markers(&file);
+        let map = app.marker_maps.maps[0].clone();
+        let project_map = Arc::new(scancraft_markers::StoredMarkerMap::from_markers(
+            "Elsewhere",
+            scancraft_markers::MapOrigin::Imported { file: "marker_framework.mkf".into() },
+            centres.iter().map(|c| (Vec3::new(c[0] as f32, c[1] as f32, c[2] as f32), 6.0)),
+        ));
+        app.marker_maps.know(&project_map);
+        assert!(app.marker_maps.in_library(&map));
+        assert!(!app.marker_maps.in_library(&project_map), "a project's map is not in the library");
+        std::fs::remove_file(scancraft_markers::StoredMarkerMap::find_file(&app.marker_maps.dir, &map.id).unwrap()).unwrap();
+        assert!(app.marker_maps.in_library(&map), "asked while drawing: the disk is not read");
+        app.marker_maps.reload();
+        assert!(!app.marker_maps.in_library(&map), "read again, the file is gone");
+        assert!(!app.marker_maps.in_library(&project_map));
+        // A map that is opened from a folder is known at once; a deleted one no longer.
+        app.import_revo_markers(&file);
+        let again = app.marker_maps.chosen_map().unwrap().clone();
+        let reopened = marker_map_ops::MarkerMaps::open(app.marker_maps.dir.clone());
+        assert!(reopened.in_library(&again));
+        app.delete_marker_map(&again.id);
+        assert!(!app.marker_maps.in_library(&again));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
