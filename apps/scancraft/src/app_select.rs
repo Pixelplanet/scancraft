@@ -155,6 +155,15 @@ const PIECE_MARGIN_MM: f32 = 0.5;
 /// The most stroke undo steps kept.
 const MAX_STROKES: usize = 64;
 
+/// The next marks version. The proposal's key hashes it instead of the marks themselves, so it
+/// must never repeat, not even when the tool is closed and reopened (a fresh `SelectState`
+/// counting from 0 would make an old proposal of the same targets and settings count as current,
+/// and Apply would delete the old marks).
+fn next_marks_version() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 impl SelectState {
     fn new(targets: &[(CleanTarget, usize)], targets_key: u64, key: CacheKey, brush_px: f32) -> Self {
         SelectState {
@@ -168,7 +177,7 @@ impl SelectState {
             strength: 3,
             widest_mm: 20.0,
             marks: targets.iter().map(|(t, n)| TargetMarks { target: *t, marks: Arc::new(vec![0; *n]) }).collect(),
-            marks_version: 0,
+            marks_version: next_marks_version(),
             strokes: Vec::new(),
             targets_key,
             rect: [0.0, 0.0, 1.0, 1.0],
@@ -212,15 +221,32 @@ impl SelectState {
             self.strokes.remove(0);
         }
         self.strokes.push(stroke);
-        self.marks_version += 1;
+        self.marks_version = next_marks_version();
     }
 
-    /// Applies a finished stroke job's changes to the marks and records them for undo.
+    /// Applies a finished stroke job's changes to the marks and records them for undo. A job
+    /// reports every point it touched (a Piece reports the whole piece), so first each change is
+    /// reduced to the indices whose mark really differs; undoing it then restores exactly what
+    /// it changed and nothing else — a taken-back Shift+click must not flip the marks a brush
+    /// had made before it. When nothing is left, no stroke is recorded.
     fn apply_changes(&mut self, changes: Vec<(CleanTarget, StrokeChange)>) {
         if changes.iter().all(|(_, c)| c.is_empty()) {
             return;
         }
-        for (target, change) in &changes {
+        let reduced: Vec<(CleanTarget, StrokeChange)> = changes
+            .into_iter()
+            .filter_map(|(target, c)| {
+                let marks = self.marks.iter().find(|m| m.target == target).map(|m| m.marks.as_ref())?;
+                let marked: Vec<u32> = c.marked.into_iter().filter(|&i| marks[i as usize] == 0).collect();
+                let unmarked: Vec<u32> = c.unmarked.into_iter().filter(|&i| marks[i as usize] != 0).collect();
+                let change = StrokeChange { marked, unmarked };
+                (!change.is_empty()).then_some((target, change))
+            })
+            .collect();
+        if reduced.iter().all(|(_, c)| c.is_empty()) {
+            return;
+        }
+        for (target, change) in &reduced {
             if let Some(marks) = self.marks_mut(*target) {
                 for &i in &change.marked {
                     marks[i as usize] = 1;
@@ -230,7 +256,7 @@ impl SelectState {
                 }
             }
         }
-        self.push_stroke(Stroke::Changes(changes));
+        self.push_stroke(Stroke::Changes(reduced));
     }
 }
 
@@ -278,7 +304,7 @@ impl ScanCraftApp {
 
     /// The camera as the geometry reads it, over `rect`.
     pub fn select_view(&self, rect: [f32; 4]) -> View {
-        View { vp: self.camera.view_projection(), rect, scale: 2.0 * (self.camera.fov_y_rad * 0.5).tan() / rect[3].max(1.0) }
+        View { vp: self.camera.view_projection(), rect, scale: 2.0 * (self.camera.fov_y_rad * 0.5).tan() / rect[3].max(1.0), near: self.camera.z_near, far: self.camera.z_far }
     }
 
     /// Keeps the teal layers of the shown targets in step with their surfaces: a target whose
@@ -398,7 +424,7 @@ impl ScanCraftApp {
             s.cache_job = None;
             s.stroke_job = None;
             s.targets_key = targets_key;
-            s.marks_version += 1;
+            s.marks_version = next_marks_version();
         }
         if key != s.last_key {
             s.last_key = key;
@@ -577,7 +603,7 @@ impl ScanCraftApp {
                 }
             }
             if !out.is_empty() {
-                s.marks_version += 1;
+                s.marks_version = next_marks_version();
             }
         }
         out
@@ -835,7 +861,7 @@ impl ScanCraftApp {
                 }
             }
         }
-        s.marks_version += 1;
+        s.marks_version = next_marks_version();
         true
     }
 
@@ -856,6 +882,11 @@ impl ScanCraftApp {
             }
         }
         self.undo();
+    }
+
+    /// Whether Undo (the app bar's button, Ctrl+Z) would take back a Select Points stroke now.
+    pub fn stroke_to_undo(&self) -> bool {
+        self.tool == Some(Tool::SelectPoints) && self.select.as_ref().is_some_and(|s| !s.strokes.is_empty())
     }
 
     /// Whether a drag stroke is in progress (the viewport keeps sending it moves).
@@ -899,7 +930,7 @@ impl ScanCraftApp {
         s.targets_key = targets_key;
         s.last_key = key;
         s.goes = Goes::Marked;
-        s.marks_version += 1;
+        s.marks_version = next_marks_version();
     }
 
     /// Apply: deletes what the preview shows, as one undo step. Refused when a target would be

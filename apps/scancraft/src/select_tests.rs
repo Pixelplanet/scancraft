@@ -9,13 +9,18 @@ use scancraft_synth::scenes::{self, Options};
 use crate::select::*;
 
 /// A camera like the app's (`scancraft_render::Camera` with the default free view): perspective
-/// over `rect` (left, top, width, height in points), looking from `eye` at `target`.
+/// over `rect` (left, top, width, height in points), looking from `eye` at `target`. Its near
+/// plane is the clip the geometry always had (0.001 mm), so the close-zoom cases below stay
+/// testable; a test that wants the app's planes sets `near`/`far` itself (the app fills them
+/// from its camera).
 fn view(eye: Vec3, target: Vec3, up: Vec3, rect: [f32; 4], fov_y_deg: f32) -> View {
     let proj = Mat4::perspective_rh(fov_y_deg.to_radians(), rect[2] / rect[3], 1.0, 10000.0);
     View {
         vp: proj * Mat4::look_at_rh(eye, target, up),
         rect,
         scale: 2.0 * (fov_y_deg.to_radians() * 0.5).tan() / rect[3],
+        near: 1e-3,
+        far: 10000.0,
     }
 }
 
@@ -1052,6 +1057,170 @@ fn select_ctrl_z_during_a_stroke_job_or_drag_does_not_undo_the_project() {
     assert_eq!(app.passes[0].layer.len(), after_apply, "Ctrl+Z did not undo the project during the drag");
     assert_eq!(app.tool, Some(Tool::SelectPoints), "the tool stays open during the drag");
     app.select_end_drag();
+}
+
+// ---------------------------------------------------------------- the repair plan (2026-12-31)
+
+/// Clicks the app bar's Undo button headlessly: draws the app bar, then sends press and release
+/// over the button. Its centre sits at x = 128 (the first button after the word mark, see
+/// `app_bar`), y = 17 (half of `kit::APP_BAR_HEIGHT`).
+fn click_app_bar_undo(app: &mut ScanCraftApp, ctx: &egui::Context) {
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 1000.0));
+    let at = egui::pos2(128.0, 17.0);
+    let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+    let frame = |app: &mut ScanCraftApp, events: Vec<egui::Event>| {
+        let input = egui::RawInput { screen_rect: Some(screen), events, focused: true, ..Default::default() };
+        let _ = crate::test_frame::run_ui(ctx, input, |ui| crate::ui_shell::app_bar(app, ui));
+    };
+    frame(app, Vec::new());
+    frame(app, vec![egui::Event::PointerMoved(at), button(true)]);
+    frame(app, vec![button(false)]);
+}
+
+#[test]
+fn select_the_app_bar_undo_takes_back_a_stroke_not_a_project_step() {
+    // select-2 / screen-3: the app bar's Undo button called `app.undo()` while Ctrl+Z calls
+    // `undo_or_stroke`, so with Select Points open the button undid a project step, closed the
+    // tool and lost all marks.
+    let (mut app, p) = app_with_scene("cut_join_table");
+    open_select(&mut app, Vec3::new(0.0, -260.0, 120.0), Vec3::new(0.0, 0.0, 10.0));
+    let ctx = egui::Context::default();
+    scancraft_ui::fonts::install(&ctx);
+    // A project step in the history: Apply deletes a marked selection (the tool stays open).
+    let at = screen_of_pass(&app, &p, Vec3::new(36.5, 0.0, 2.5));
+    {
+        let s = app.select.as_mut().unwrap();
+        s.brush_px = 12.0;
+    }
+    app.select_begin_drag(at, false);
+    app.select_end_drag();
+    app.apply_select();
+    run_jobs(&mut app);
+    let after_apply = app.passes[0].layer.len();
+    let steps = app.history.done_count();
+    assert!(steps > 0, "Apply made a project step");
+    assert!(app.wait_for_select_cache(RECT, Duration::from_secs(60)), "the view rebuilds after Apply");
+    // Two strokes while the tool is open: mark a spot on the part's top, then take the same
+    // marks away (two add strokes over the same place would leave nothing for the second to do).
+    let at2 = screen_of_pass(&app, &p, Vec3::new(0.0, 0.0, 30.0));
+    app.select_begin_drag(at2, false);
+    app.select_end_drag();
+    app.select_begin_drag(at2, true);
+    app.select_end_drag();
+    assert_eq!(app.select.as_ref().unwrap().strokes.len(), 2, "two strokes to take back");
+    // Click the app bar's Undo: it takes back the last stroke only.
+    click_app_bar_undo(&mut app, &ctx);
+    assert_eq!(app.tool, Some(Tool::SelectPoints), "the tool stays open");
+    assert_eq!(app.select.as_ref().unwrap().strokes.len(), 1, "one stroke is left");
+    assert_eq!(app.passes[0].layer.len(), after_apply, "the pass is untouched");
+    assert_eq!(app.history.done_count(), steps, "no project step was undone");
+}
+
+#[test]
+fn select_piece_undo_restores_only_what_the_stroke_really_changed() {
+    // select-1: Piece recorded every point of the piece, including the already marked ones, so
+    // taking the stroke back flipped them all to the opposite state — a taken-back Shift+click
+    // marked the whole part for deletion.
+    let (mut app, p) = app_with_scene("cut_join_table");
+    open_select(&mut app, Vec3::new(0.0, -260.0, 120.0), Vec3::new(0.0, 0.0, 10.0));
+    // Brush some marks on the part's top and keep a copy of the marks.
+    let at = screen_of_pass(&app, &p, Vec3::new(0.0, 0.0, 30.0));
+    {
+        let s = app.select.as_mut().unwrap();
+        s.brush_px = 12.0;
+    }
+    app.select_begin_drag(at, false);
+    app.select_end_drag();
+    let brushed = app.select.as_ref().unwrap().marked();
+    assert!(brushed > 0, "the brush marked points");
+    let copy = (*app.select.as_ref().unwrap().marks[0].marks).clone();
+    let strokes = app.select.as_ref().unwrap().strokes.len();
+    // Piece add over the same place: the whole part is the piece, the brushed marks are in it.
+    {
+        let s = app.select.as_mut().unwrap();
+        s.mode = crate::app_select::MarkMode::Piece;
+    }
+    app.select_click(at, false);
+    assert!(app.wait_for_select_stroke(RECT, Duration::from_secs(60)), "the piece job finishes");
+    assert!(app.select.as_ref().unwrap().marked() > brushed, "the piece marked more than the brush did");
+    let piece_strokes = app.select.as_ref().unwrap().strokes.len();
+    assert_eq!(piece_strokes, strokes + 1, "the piece stroke is one undo step");
+    // The same piece again, already fully marked: no change is left, so no stroke is recorded.
+    app.select_click(at, false);
+    assert!(app.wait_for_select_stroke(RECT, Duration::from_secs(60)), "the second piece job finishes");
+    assert!(app.select.as_ref().unwrap().marked() > brushed, "the whole part is still marked");
+    assert_eq!(app.select.as_ref().unwrap().strokes.len(), piece_strokes, "a stroke that changed nothing is not recorded");
+    assert!(app.select_undo_stroke(), "undo takes the piece stroke back");
+    assert_eq!((*app.select.as_ref().unwrap().marks[0].marks).clone(), copy, "Piece add: the marks are exactly what they were");
+    // Piece erase on a partly marked piece: undo restores the brushed marks, not the whole part.
+    app.select_click(at, true);
+    assert!(app.wait_for_select_stroke(RECT, Duration::from_secs(60)), "the erase job finishes");
+    assert!(app.select.as_ref().unwrap().marked() < brushed, "the piece took the brushed marks away");
+    assert!(app.select_undo_stroke(), "undo takes the erase stroke back");
+    assert_eq!((*app.select.as_ref().unwrap().marks[0].marks).clone(), copy, "Piece erase: the marks are exactly what they were");
+}
+
+#[test]
+fn select_marks_version_does_not_restart_when_the_tool_reopens() {
+    // select-3: `marks_version` restarted at 0 when the tool opened, so after a close and reopen
+    // an old proposal counted as current — Apply would have deleted the old marks.
+    let (mut app, p) = app_with_scene("cut_join_table");
+    open_select(&mut app, Vec3::new(0.0, -260.0, 120.0), Vec3::new(0.0, 0.0, 10.0));
+    let at = screen_of_pass(&app, &p, Vec3::new(0.0, 0.0, 30.0));
+    app.select_begin_drag(at, false);
+    app.select_end_drag();
+    assert!(app.wait_for_proposal(Duration::from_secs(60)), "the preview of the first selection is counted");
+    let spec_a = app.tool_spec(Tool::SelectPoints).expect("the open tool's spec");
+    assert!(app.current_proposal(&spec_a).is_some(), "that proposal is current");
+    // Hold the proposal job with a channel that never answers: whatever is counted next stays
+    // pending, so only an old proposal could answer for the new marks.
+    let (_hold, rx) = std::sync::mpsc::channel::<Result<crate::removal::Proposal, String>>();
+    app.proposal_job = Some((0, rx));
+    // Close and reopen the tool, then mark B with one stroke of the same size and place.
+    app.open_tool(Tool::SelectPoints);
+    assert!(app.wait_for_select_cache(RECT, Duration::from_secs(60)), "the view rebuilds");
+    app.select_begin_drag(at, false);
+    app.select_end_drag();
+    let spec_b = app.tool_spec(Tool::SelectPoints).expect("the reopened tool's spec");
+    assert!(app.current_proposal(&spec_b).is_none(), "the proposal of the old marks is not current for the new ones");
+}
+
+#[test]
+fn select_points_outside_the_camera_planes_are_not_marked_and_do_not_hide() {
+    // select-4: `View::project` accepted points nearer than the camera draws (inside its near
+    // plane): they could be marked unseen, and they hid the visible surface behind them.
+    // One plate 3 mm in front of the eye (the app camera's near plane is 5 mm) and one 40 mm
+    // behind it.
+    let (mut pts, mut nrm) = plate(-30.0, 30.0, -30.0, 30.0, -97.0, 0.5);
+    let near_pts = pts.len();
+    let (far_pts, far_nrm) = plate(-30.0, 30.0, -30.0, 30.0, -57.0, 0.5);
+    pts.extend(far_pts);
+    nrm.extend(far_nrm);
+    let eye = Vec3::new(0.0, -100.0, 0.0);
+    let mut v = view(eye, Vec3::ZERO, Vec3::Z, [0.0, 0.0, 800.0, 600.0], 45.0);
+    v.near = 5.0;
+    v.far = 5000.0;
+    // The near plate projects to nothing (x = NaN); the far plate's middle is in view.
+    for (i, q) in pts.iter().enumerate() {
+        let x = v.project(*q).map_or(f32::NAN, |(x, _, _)| x);
+        if i < near_pts {
+            assert!(x.is_nan(), "a point inside the near plane is not markable (point {i})");
+        }
+    }
+    let middle = pts.iter().position(|q| (*q - Vec3::new(0.0, -57.0, 0.0)).length() < 0.01).expect("the far plate's middle");
+    assert!(v.project(pts[middle]).is_some(), "the far plate's middle projects");
+    // And the near plate hides nothing: the far plate's middle counts as front.
+    let inputs = [FrontInput { points: &pts, normals: &nrm }];
+    let tv = &front_test(&inputs, &v, 1.0, LAYER_MM)[0];
+    let near_visible = (0..near_pts).filter(|&i| tv.points[i].visible).count();
+    assert_eq!(near_visible, 0, "no point inside the near plane counts as front");
+    assert!(tv.points[middle].visible, "the far plate's middle is visible behind the near plate");
+    // The app's view takes the planes from the camera.
+    let (mut app, _) = app_with_scene("cut_join_table");
+    open_select(&mut app, Vec3::new(0.0, -260.0, 120.0), Vec3::new(0.0, 0.0, 10.0));
+    let sv = app.select_view(RECT);
+    assert_eq!(sv.near, app.camera.z_near, "the view's near plane is the camera's");
+    assert_eq!(sv.far, app.camera.z_far, "the view's far plane is the camera's");
 }
 
 #[test]
