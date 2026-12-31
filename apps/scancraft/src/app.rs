@@ -19785,7 +19785,7 @@ pub(crate) mod tests {
 
     /// `selected`: the version the pass is told to run with (`None`: what a new pass runs with).
     fn check_colour_version(config: ScanConfig, selected: Option<u8>) {
-        let version = selected.unwrap_or(4);
+        let version = selected.unwrap_or(5);
         // Only a version chosen here also hides the platter, so that the joint fit really runs.
         let joint = selected.is_some_and(|v| v >= 2);
         let dir = temp_dir(&format!("colour-geometry-version-{:?}-{selected:?}", config.tracking));

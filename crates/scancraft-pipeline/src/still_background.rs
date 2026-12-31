@@ -313,6 +313,7 @@ impl StillBackground {
         keyframe: Option<u64>,
         unsupported: bool,
     ) -> Option<Vec<(u64, u64)>> {
+        if !self.config.dim_print { return None; }
         let h = self.hybrid.as_mut()?;
         // note_keyframe ran before observe_frame. If the picture proof
         // has since cleared the list, this key must stay outside the next
@@ -331,6 +332,18 @@ impl StillBackground {
         // Require picture agreement, as for Behind, before admitting it.
         h.stands = None;
         Some(keys)
+    }
+
+    pub(crate) fn finish_print_hold(&mut self, released: bool) {
+        self.restart_turn();
+        if let Some(h) = &mut self.hybrid {
+            h.follows = !released;
+            h.stands = None;
+        }
+    }
+
+    pub(crate) fn set_dim_print(&mut self, enabled: bool) {
+        self.config.dim_print = enabled;
     }
 
     /// The notice of a Hybrid HD pass with colour pictures.
@@ -1600,6 +1613,7 @@ mod tests {
 #[test]
 fn a_platter_or_picture_proof_ends_the_weak_interval() {
     let mut sb = StillBackground::for_hybrid(200., 600.);
+    sb.set_dim_print(true);
     let frame = SensorFrame::new(1, 100);
     sb.note_keyframe(1, 0, 100);
     sb.check_print(&frame, Transform::default(), Some(0), true);
@@ -1614,4 +1628,21 @@ fn a_platter_or_picture_proof_ends_the_weak_interval() {
     sb.hybrid.as_mut().unwrap().unproven.clear();
     sb.check_print(&SensorFrame::new(3, 300), Transform::default(), Some(2), true);
     assert!(sb.hybrid.as_ref().unwrap().unplaced.is_none());
+}
+
+#[test]
+fn dim_notice_uses_the_trackers_faint_corners() {
+    let mut sb = StillBackground::for_hybrid(200., 600.);
+    let mut image = RgbImage { width: 384, height: 320, channels: 1, data: vec![10; 384*320] };
+    for (i, p) in image.data.iter_mut().enumerate() {
+        if i % 384 % 80 < 36 && i / 384 % 80 < 36 {
+            *p = 15;
+        }
+    }
+    assert!(StillBackground::features_of(&image, &sb.config).0.is_empty());
+    sb.set_dim_print(true);
+    let tracker = FeatureConfig { dim_print: true, ..Default::default() };
+    let expected = StillBackground::features_of(&image, &tracker);
+    assert!(!expected.0.is_empty());
+    assert_eq!(StillBackground::features_of(&image, &sb.config), expected);
 }

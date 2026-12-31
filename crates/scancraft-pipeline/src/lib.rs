@@ -12,6 +12,7 @@ pub mod depth_timing;
 pub mod dots;
 pub mod hybrid;
 pub mod parallel;
+mod hold_return;
 mod picture_turn;
 mod place;
 pub mod room_light;
@@ -604,6 +605,12 @@ pub trait PoseEstimator: Send {
     /// Hybrid Color without a platter, trusted shape or depth-backed colour anchor.
     fn weak_turntable_print(&self) -> bool { false }
 
+    /// Does a depth-backed colour proposal agree with the accepted pose?
+    fn print_anchor(&self, _pose: &Transform) -> bool { false }
+
+    /// A platter observed by the current estimator.
+    fn has_platter(&self) -> bool { false }
+
     /// What the colour estimator did with the last frame (proposal, withheld, support, the
     /// accept event), for the replay's colour_diag.csv and tests (S0 diagnostics). `None`
     /// for other estimators and for frames without a colour image.
@@ -1061,6 +1068,8 @@ pub struct PassPipeline {
 /// What a pass does while its poses are not to be trusted (Hybrid HD, [`StillBackgroundVerdict::Behind`]).
 #[derive(Default)]
 struct Follows {
+    proof: hold_return::Proof,
+    next_support_check: u64,
     weak_print: bool,
     /// ... nothing of the pass was left, so it started over and fuses on trial: the frames (index,
     /// keyframe) of the new start, dropped as soon as the pictures contradict them. `None`: the pass keeps a
@@ -1668,7 +1677,9 @@ impl PassPipeline {
                 p.restart();
             }
         } else if let Some(p) = self.pose.as_mut().filter(|_| !withheld) {
-            if recovery_only || tracker.on_trial() {
+            // A held picture cannot enter the map that must place it.
+            let frozen = self.follows.as_ref().is_some_and(|f| f.weak_print && f.trial.is_none());
+            if recovery_only || tracker.on_trial() || frozen {
                 p.observe_recovery(frame, &status);
             } else {
                 p.set_joint_decided(tracker.last_fit().verdict.filter(|_| joint_now).map(|v| v == JointVerdict::Decided));
@@ -1723,6 +1734,32 @@ impl PassPipeline {
         let mut verdict = sb.observe_frame(frame, status.current_pose, depth, tracking);
         let unsupported = tracking && self.pose.as_ref().is_some_and(|p| p.weak_turntable_print());
         let weak = sb.check_print(frame, status.current_pose, status.keyframe, unsupported);
+        if let Some(f) = self.follows.as_mut().filter(|f| f.weak_print) {
+            let empty = f.trial.is_some();
+            // The ordinary platter search stops after a 30° turn. A blind trial
+            // can spend that budget before the user brings the platter into view.
+            if empty && frame.timestamp_ms >= f.next_support_check && self.depth.turntable_state() == Some(TurntableState::NoSupport) {
+                self.depth.restart_region_search();
+                f.next_support_check = frame.timestamp_ms.saturating_add(1000);
+            }
+            let proved = f.proof.observe(frame, status, tracker, self.pose.as_deref(), empty, verdict);
+            if proved {
+                sb.finish_print_hold(true);
+                if empty {
+                    // Relative agreement says nothing about the blind prefix. Start a
+                    // fresh world on the next picture, with no deferred rows or RGB.
+                    self.drop_trial(tracker);
+                    status.keyframe = None;
+                    status.state = TrackingState::Lost;
+                }
+                self.follows = None;
+                return;
+            }
+            if matches!(verdict, StillBackgroundVerdict::InStep) {
+                sb.finish_print_hold(false);
+                verdict = StillBackgroundVerdict::Quiet;
+            }
+        }
         if weak.is_some() {
             verdict = StillBackgroundVerdict::Stands;
         }
@@ -1771,7 +1808,7 @@ impl PassPipeline {
                     p.forget_from(first);
                 }
                 self.still_background.as_mut().unwrap().restart_turn();
-                self.follows = Some(Follows { weak_print, trial: (!kept).then(Vec::new), lost: 0 });
+                self.follows = Some(Follows { next_support_check: frame.timestamp_ms.saturating_add(1000), weak_print, trial: (!kept).then(Vec::new), ..Default::default() });
             }
             StillBackgroundVerdict::InStep => {
                 log::info!("pipeline: the poses follow the part again");
@@ -2218,6 +2255,8 @@ pub struct ColourGeometryOptions {
     /// Where no motion is known to check a picture against (after a pause or a loss), two
     /// pictures that agree on the pose may bring the joint fit back.
     pub return_confirm: bool,
+    /// Version 5: detect dim print and hold unsupported stationary poses.
+    pub dim_print: bool,
     /// For comparisons: the joint fit takes every colour landmark's stored depth as given, without
     /// the landmark depths of [`scancraft_slam::landmark_depth`]. Handheld passes always do.
     pub given_depths: bool,
@@ -2261,6 +2300,7 @@ impl ColourGeometryOptions {
                 }
                 "shape-fallback" => out.shape_fallback = true,
                 "shape-until-led" => out.shape_until_led = true,
+                "dim-print" => out.dim_print = true,
                 "return-confirm" => out.return_confirm = true,
                 "given-depths" => out.given_depths = true,
                 "veto" => return Err("'veto' is gone: a pose the colour matches contradict is always refused with 'joint'".to_owned()),
@@ -2288,6 +2328,7 @@ impl ColourGeometryOptions {
     /// Version 3 adds the transition to shape tracking when print is weak.
     /// Version 4 ends that transition once colour has led the pass of a part whose shape does not
     /// hold its turn, and lets two agreeing pictures bring the joint fit back where no motion is known.
+    /// Version 5 adds the Hybrid Color dim detector and weak-print hold.
     /// An unknown version is an error, not off: replaying a pass with
     /// different rules than it ran with would silently give different poses.
     pub fn for_capture_version(version: u8) -> Result<Self, String> {
@@ -2297,7 +2338,8 @@ impl ColourGeometryOptions {
             2 => Self::parse("anchor,edge,joint"),
             3 => Self::parse("anchor,edge,joint,shape-fallback"),
             4 => Self::parse("anchor,edge,joint,shape-fallback,shape-until-led,return-confirm"),
-            v => Err(format!("unknown colour_geometry_version {v} (this build knows 0, 1, 2, 3 and 4)")),
+            5 => Ok(Self { dim_print: true, ..Self::for_capture_version(4)? }),
+            v => Err(format!("unknown colour_geometry_version {v} (this build knows 0, 1, 2, 3, 4 and 5)")),
         }
     }
 }
@@ -2392,7 +2434,7 @@ fn colour_estimator(cg: ColourGeometryOptions, config: &ScanConfig, options: &Pi
     // through the config's own apply_* methods; both on is
     // `ColorTrackerConfig::colour_geometry()`.
     let mut tracker_config = scancraft_color::ColorTrackerConfig::default();
-    tracker_config.features.dim_print = config.light == LightSource::HybridHd
+    tracker_config.features.dim_print = cg.dim_print && config.light == LightSource::HybridHd
         && config.tracking == TrackingMode::Color
         && config.turntable_mode.is_turntable();
     if cg.anchor_at_proposal {
@@ -2586,7 +2628,11 @@ pub fn pipeline_with(config: &ScanConfig, min_mm: f32, max_mm: f32, options: &Pi
         deferred_keyframes: Vec::new(),
         distance_samples_mm: None,
         still_background: still_background_on.then(|| match config.light {
-            LightSource::HybridHd => StillBackground::for_hybrid(min_mm, max_mm),
+            LightSource::HybridHd => {
+                let mut notice = StillBackground::for_hybrid(min_mm, max_mm);
+                notice.set_dim_print(cg.dim_print && config.tracking == TrackingMode::Color && config.turntable_mode.is_turntable());
+                notice
+            }
             _ => StillBackground::new(min_mm, max_mm),
         }),
         still_background_frame_depth: config.light == LightSource::FullFieldHd,

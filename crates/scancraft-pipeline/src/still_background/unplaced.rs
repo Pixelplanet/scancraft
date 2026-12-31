@@ -116,6 +116,7 @@ fn shift(a: &Gray, b: &Gray) -> Vec2 {
     if (w, h) != (b.width, b.height) || w < 64 || h < 64 {
         return Vec2::ZERO;
     }
+    let mut textured = 0;
     let mut votes = Vec::new();
     for y in (h / 4..3 * h / 4).step_by(12) {
         for x in (w / 4..3 * w / 4).step_by(12) {
@@ -131,6 +132,7 @@ fn shift(a: &Gray, b: &Gray) -> Vec2 {
             if spread < 9 * 121 {
                 continue;
             }
+            textured += 1;
             let error = |u, v| {
                 let mut s = 0u32;
                 for (i, j) in rows(x, y).zip(rows(u, v)) {
@@ -178,7 +180,9 @@ fn shift(a: &Gray, b: &Gray) -> Vec2 {
             bottom = bottom.max(y);
         }
     }
-    if count >= 12 && count * 2 >= votes.len() && right - left >= w / 6 && bottom - top >= h / 6 {
+    // The part must cover a share of the textured field too. The minimum
+    // span on each axis alone can be met by scattered moving patches.
+    if count >= 12 && count * 6 >= textured && count * 2 >= votes.len() && right - left >= w / 6 && bottom - top >= h / 6 {
         mid.normalize_or_zero()
     } else {
         Vec2::ZERO
@@ -203,6 +207,21 @@ mod tests {
             channels: 1,
             data,
         }
+    }
+
+    #[test]
+    fn small_moving_patches_among_still_texture_cannot_hold_a_pass() {
+        let a = Gray { width: 640, height: 512, data: print(0).data };
+        let mut b = a.clone();
+        for y in (128..384).step_by(60) {
+            for x in (160..480).step_by(60) {
+                for j in y-5..=y+5 {
+                    let i = j*640+x;
+                    b.data[i-1..i+10].copy_from_slice(&a.data[i-5..i+6]);
+                }
+            }
+        }
+        assert_eq!(shift(&a, &b), Vec2::ZERO);
     }
 
     #[test]
