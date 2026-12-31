@@ -146,38 +146,54 @@ pub(super) fn choose(
     }
     let mut pairs = compare_shape(frames, pictures, &report.poses, cancel)?;
     pairs.retain(|p| kept(p.a) && kept(p.b));
+    Ok(decide(report, frames, motion, &pairs, &large))
+}
+
+/// What the held-out picture pairs (kept frames only) say about the shape proposal. True when
+/// they selected the final placements.
+fn decide(
+    report: &mut Report,
+    frames: &[StoredFrame],
+    motion: Option<TurntableMode>,
+    pairs: &[Comparison],
+    large: &[bool],
+) -> bool {
+    let fixed = matches!(
+        motion,
+        Some(TurntableMode::TurntableContinuous | TurntableMode::TurntableStep)
+    );
     if pairs.len() < 3 {
         if fixed {
             guard(report, frames, motion);
         }
-        return Ok(false);
+        return false;
     }
-    if !fixed && common_repair(frames, report, &large) {
+    if !fixed && common_repair(frames, report, large) {
         let mut losses: Vec<_> = pairs
             .iter()
             .filter(|p| large[p.a] != large[p.b])
             .map(|p| p.after - p.before)
             .collect();
         if !supports(&mut losses) {
-            return Ok(false);
+            return false;
         }
         // Keep the entire old trajectory rather than tear the repair apart.
         retain_supported(report, frames, &vec![false; frames.len()]);
-        return Ok(true);
+        return true;
     }
     let take = if fixed {
-        turntable(frames, report, &pairs)
+        turntable(frames, report, pairs)
     } else {
-        handheld(frames, report, &pairs, &large)
+        handheld(frames, report, pairs, large)
     };
     if fixed
         && (!take.contains(&true) || (take.contains(&false) && report.set_aside.contains(&true)))
     {
         decline(report, frames);
-        return Ok(false);
+        return false;
     }
     retain_supported(report, frames, &take);
-    Ok(true)
+    true
 }
 
 fn retain_supported(report: &mut Report, frames: &[StoredFrame], take: &[bool]) {
@@ -595,6 +611,96 @@ mod tests {
             assert!(take[0] && !take[12] && take[31]);
         });
     }
+    /// 32 frames of a turntable pass with a full return: far pairs between the two ends, near
+    /// pairs along the way, and every frame seen 300 mm in front of the scanner. `turns` is each
+    /// frame's proposed correction in degrees. Every frame gets its own: one common rigid
+    /// correction would leave all the picture distances as they are.
+    fn full_return(
+        turns: impl Fn(usize) -> f32,
+        test: impl FnOnce(&[StoredFrame], &mut Report, Vec<Comparison>),
+    ) {
+        let data: Vec<_> = (0..32)
+            .map(|id| KeyframeData {
+                centroid: Vec3::new(0., 0., 300.),
+                ..frame(id)
+            })
+            .collect();
+        let frames: Vec<_> = data
+            .iter()
+            .map(|f| StoredFrame {
+                data: f,
+                session: 0,
+                number: f.id,
+                time_ms: 100 + 50 * f.id,
+            })
+            .collect();
+        let mut r = check([1., 2., 3.], TurntableMode::HandheldFreeform, false);
+        r.poses = (0..32).map(|i| pose(i as f32 + turns(i))).collect();
+        r.set_aside = vec![false; 32];
+        r.moved_frames = 32;
+        r.sparse_views = false;
+        r.groups[0].frames = (0..32).collect();
+        let mut pairs: Vec<_> = (0..3).map(|i| vote(i, 28 + i, true)).collect();
+        for i in 0..7 {
+            for j in 0..3 {
+                pairs.push(vote(i * 4 + j, i * 4 + j + 4, false));
+            }
+        }
+        test(&frames, &mut r, pairs);
+    }
+
+    fn outcome(
+        frames: &[StoredFrame],
+        r: &mut Report,
+        pairs: &[Comparison],
+    ) -> (bool, Vec<Transform>, Vec<bool>) {
+        let mode = Some(TurntableMode::TurntableContinuous);
+        let selected = decide(r, frames, mode, pairs, &[false; 32]);
+        (selected, r.poses.clone(), r.set_aside.clone())
+    }
+
+    fn worsen(pairs: &mut [Comparison], frames: std::ops::Range<usize>) {
+        for p in pairs {
+            if frames.contains(&p.a) || frames.contains(&p.b) {
+                p.after = 3.;
+            }
+        }
+    }
+
+    /// The turntable outcomes of `decide` that no later change may move.
+    #[test]
+    fn turntable_decisions_with_a_full_return_stay_as_they_are() {
+        let large = |i: usize| 3. + 0.5 * i as f32;
+        // All stretches supported: the proposal is kept.
+        full_return(large, |frames, r, pairs| {
+            let proposed = r.poses.clone();
+            assert_eq!(outcome(frames, r, &pairs), (true, proposed, vec![false; 32]));
+        });
+        // One stretch distorted, moves too large to split: everything is declined.
+        full_return(large, |frames, r, mut pairs| {
+            worsen(&mut pairs, 12..16);
+            let stored: Vec<_> = frames.iter().map(|f| f.data.pose).collect();
+            assert_eq!(outcome(frames, r, &pairs), (false, stored, vec![false; 32]));
+        });
+        // Moves of 0.6 mm split, so part is taken and part refused. With a frame set aside
+        // by the shape, such a mix is declined.
+        let small = |i: usize| if i < 16 { 0.115 } else { -0.115 };
+        full_return(small, |frames, r, mut pairs| {
+            worsen(&mut pairs, 12..16);
+            let proposed = r.poses.clone();
+            let (selected, poses, _) = outcome(frames, r, &pairs);
+            assert!(selected);
+            assert_eq!((poses[0], poses[31]), (proposed[0], proposed[31]));
+            assert_eq!(poses[12], frames[12].data.pose);
+        });
+        full_return(small, |frames, r, mut pairs| {
+            worsen(&mut pairs, 12..16);
+            r.set_aside[5] = true;
+            let stored: Vec<_> = frames.iter().map(|f| f.data.pose).collect();
+            assert_eq!(outcome(frames, r, &pairs), (false, stored, vec![false; 32]));
+        });
+    }
+
     #[test]
     fn large_handheld_move_needs_coverage_even_with_good_pairs_at_one_end() {
         example(24, |frames, r| {
