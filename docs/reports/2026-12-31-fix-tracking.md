@@ -6,13 +6,16 @@ only**: no scanner, no real recording, no GPU, no Windows window. The plan has b
 
 ## Checklist
 
+A ticked box is done. "Left out, not done" marks what the plan said to leave for now, with its reason; nothing of it
+was built.
+
 ### Block 1: a continued turntable pass cut off the part (`pipeline/src/turntable.rs`)
 
 - [x] **turntable-1** (high) and **turntable-2**: the old height and radius replaced the new session's volume.
   Tests (failed before): `a_continued_pass_keeps_the_part_above_the_old_volume`,
   `a_continued_pass_keeps_the_generous_sensor_radius`. `a_raised_ceiling_does_not_widen_the_crop_of_a_loss` guards the
   new drift extent (nothing was raised before, so it fails only with the extent taken from the raised height).
-- [ ] turntable-2, laser pass without a region of its own: **left out**. A floor guessed from the pass radius needs real
+- **Left out, not done:** turntable-2, laser pass without a region of its own: a floor guessed from the pass radius needs real
   laser recordings first.
 
 ### Block 2: the joint fit (`slam/src/joint.rs`, `slam/src/lib.rs`, `pipeline/src/lib.rs`)
@@ -35,7 +38,7 @@ only**: no scanner, no real recording, no GPU, no Windows window. The plan has b
   `a_good_turn_after_a_suspicious_picture_keeps_its_keyframes` guards the other side (passes before and after).
   Both failing tests are unit tests of the notice. The review's numbers (simulated faint vase) were **not** reproduced
   end to end: the scene tried ended as "behind", which already took everything back.
-- [ ] restart-1, keeping the ids not taken for a later verdict: **left out**. While the poses are distrusted no later
+- **Left out, not done:** restart-1, keeping the ids not taken for a later verdict: while the poses are distrusted no later
   verdict reads them.
 
 ### Block 4: a colour map lost for good (`scancraft-color`, `pipeline/src/color.rs`, app texts)
@@ -63,9 +66,9 @@ only**: no scanner, no real recording, no GPU, no Windows window. The plan has b
 - [x] **hint-still-2**: in a pause the status bar told the user to move.
   `the_viewport_and_the_status_bar_say_what_to_do_about_the_depth_window` (extended). The viewport shows the hint only
   while running, so only the status bar changed.
-- [ ] hint-still-1: **left out**. A narrow band next to the near limit, the direction is right and Hybrid HD already
+- **Left out, not done:** hint-still-1: a narrow band next to the near limit, the direction is right and Hybrid HD already
   says "Too close"; it needs a new field and new texts.
-- [ ] saving-5: **left out**. Hardly any project is affected, and a new key would discard valid object labels. Raise the
+- **Left out, not done:** saving-5: hardly any project is affected, and a new key would discard valid object labels. Raise the
   version with the next change of the rule.
 
 ## Found on the way: the colour refill helps less than the plan expected
