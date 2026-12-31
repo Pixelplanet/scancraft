@@ -194,3 +194,48 @@ Neither whole-frame overrun reproduced in the back-to-back comparison. Whole-fra
 - A platter coming into view can end the hold. A moving minority beside still texture cannot establish a turn.
 - Version 4 keeps the old detector without a weak-print hold. Version 5 shares the dim setting between detection and proof.
 - Darken the first 20 s of C3 and XC only in replay and compare against stickers. Preserve the A1–A4 and B1 results.
+
+### Repairs and red tests
+
+On 4b10e1dd I ran the new simulator cases with version 4, then the current rules. The two lighting cases use the simulator's box and a deliberately stale pose source. The blind interval is sampled sparsely. At frame 121 the real print is visible again and the source follows its relative turn from a wrong starting angle. In the retained case the fixture supplies a correct absolute anchor only after frame 150. This isolates the release decision from the separate problem of finding the anchor in a real scan.
+
+| Case | Before | After |
+|---|---|---|
+| Empty trial | Released frame 131 including blind keys 5 and 8, worst 101° | First retained 132, worst 0° |
+| Prefix retained | Released frame 131, worst 91° | First new key 164, worst 0°, prefix kept |
+| Platter with blank RGB | Stayed held even with simulated platter evidence | Rendered platter detected, first retained 131, worst 0° |
+| Version 4 | Detector assertion failed | Legacy detector and no print hold |
+
+The stronger platter test initially failed even with the new release rule. The normal search gives up after 30° and the blind trial can spend that turn before the platter is visible. An empty held trial with no support now restarts the search at most once per second. The test switches to the simulator's visible-table scene and passes its detected region through the estimator. No edits to the turntable filter.
+
+- New sessions and Track Again use version 5. The old detector and notice remain on versions 0–4. In version 5 the Hybrid Color turntable detector and notice share dim adaptation. The existing notice limits are unchanged. Unit tests cover faint corners and a small moving minority on a textured field.
+- For an empty pass, discard the entire trial including the confirming interval and start a fresh world on the next picture. This costs those first good pictures but prevents earlier blind keys, their colour views or their coordinate frame from being published. Existing depth-backed picture agreement can establish relative motion here. A detected platter or depth-backed colour anchors can also carry the turn.
+- With a retained pass, freeze the colour map after the cut. Reject relative agreement alone. Require depth-backed colour proposals agreeing with the accepted poses against that frozen map, or a shape that holds both historically and on this fit with support, ratio, RMS and visibility passing return limits. The tracker exposes the accepted ratio for that check. At least three supported samples spanning 8° are required. A loss, contradictory verdict, gap over 500 ms or single jump of 8° breaks this chain. Without a return the pass stays lost and the warning directs the user to stop and use Continue Pass.
+- Integration points shared with the server are the notice in pipeline/lib.rs and the dim switch and reset in still_background.rs. The proof lives separately in hold_return.rs. No change to joint fitting, colour forgetting, tracker rebuild, closure or Check Pass.
+
+### Recording checks
+
+The first repair required a fifth of all textured patches to agree at every interval. A4 missed the third vote and kept 154,989 points. An independent approximation counted 24 of 127 patches on that interval. The final rule requires one sixth of all textured patches, plus the existing twelve votes, majority of moving votes and spatial extent. These are replay observations on the development passes, not independent validation.
+
+Each cell shows tracking or slow rows / final points. Historical rows still include the pictures taken back.
+
+| Pass | 4b10e1dd | First repair | Final |
+|---|---:|---:|---:|
+| A1 | 120 / 0 | 68 / 0 | 68 / 0 |
+| A2 | 161 / 79,514 | 161 / 79,514 | 161 / 79,514 |
+| A3 | 66 / 0 | 66 / 0 | 66 / 0 |
+| A4 | 63 / 0 | 167 / 154,989 | 63 / 0 |
+| B1 | 56 / 0 | 56 / 0 | 56 / 0 |
+
+A1's last tracked row came at 4.431 s. It dropped the bad start sooner and retained the same empty cloud. A2, A3, A4 and B1 matched every baseline state, pose and keyframe field. The known partial slip on A2 remains.
+
+A test-only replay switch divides the decoded RGB values by eight for the first 20 s before feature preparation. The original recordings stay untouched. Sticker references start at the first pose. Cells show median / maximum full rotation error in degrees and translation error in mm. Both repair runs gave the same rounded measurements.
+
+| Pass and interval | Tracked | Original ° | Dim start ° | Original mm | Dim start mm |
+|---|---:|---:|---:|---:|---:|
+| C3 first 20 s | 308/308 | 1.45 / 1.93 | 1.10 / 2.59 | 5.09 / 10.59 | 4.97 / 14.33 |
+| C3 rest | 551/551 | 2.10 / 3.52 | 4.46 / 8.14 | 10.22 / 16.09 | 21.48 / 45.62 |
+| XC first 20 s | 314/314 | 0.86 / 1.28 | 1.10 / 1.42 | 4.20 / 8.27 | 5.13 / 8.41 |
+| XC rest | 773/773 | 1.66 / 2.67 | 1.94 / 2.62 | 6.22 / 11.86 | 8.19 / 15.43 |
+
+Neither darkened recording triggered the hold. They test drift through a lighting step, not release. On C3, 476 later frames exceeded 3° or 15 mm versus 54 originally. XC had one such frame versus zero, with no affected stored keyframe. This is a material limitation on C3 even though the stationary-start regression tests pass. A pass moving at the wrong rate can evade this hold.
