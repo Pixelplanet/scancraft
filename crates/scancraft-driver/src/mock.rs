@@ -687,7 +687,65 @@ fn intersect_part(orig: Vec3, dir: Vec3, scene: &SceneState) -> Option<RayHit> {
             let half = Vec3::new(35.0, 25.0, 45.0) * scale;
             intersect_obb(orig, dir, Vec3::new(0.0, 0.0, half.z), half, Vec3::X, Vec3::Y, SceneMaterial::Vase)
         }
+        MockShape::Wedge { yaw_deg } => intersect_wedge(orig / scale, dir, yaw_deg as f32)
+            .map(|h| RayHit { t: h.t * scale, pos: h.pos * scale, ..h }),
     }
+}
+
+/// [`MockShape::Wedge`]: half footprint, mm.
+pub const MOCK_WEDGE_HALF_MM: [f32; 2] = [70.0, 50.0];
+/// Its top: the height in the middle, mm, and the slope, degrees (lower towards the camera's side).
+pub const MOCK_WEDGE_TOP_MM: f32 = 45.0;
+pub const MOCK_WEDGE_SLOPE_DEG: f32 = 22.0;
+/// The knob on the top: centre, radius and height over the top under its centre, mm.
+const MOCK_WEDGE_KNOB: ([f32; 2], f32, f32) = ([8.0, 4.0], 14.0, 14.0);
+
+/// The lugs at its sides: centre and half extents, mm.
+const MOCK_WEDGE_LUGS: [([f32; 3], [f32; 3]); 3] = [
+    ([80.0, 24.0, 14.0], [12.0, 14.0, 14.0]),
+    ([-38.0, -56.0, 8.0], [10.0, 9.0, 8.0]),
+    ([-20.0, 57.0, 24.0], [16.0, 8.0, 24.0]),
+];
+
+fn intersect_wedge(orig: Vec3, dir: Vec3, yaw_deg: f32) -> Option<RayHit> {
+    let turn = Quat::from_rotation_z(yaw_deg.to_radians());
+    let (o, d) = (turn.inverse() * orig, turn.inverse() * dir);
+    let [a, b] = MOCK_WEDGE_HALF_MM;
+    let (sin, cos) = MOCK_WEDGE_SLOPE_DEG.to_radians().sin_cos();
+    // The convex block: inside where `n . p <= at` for every side.
+    let sides = [
+        (Vec3::X, a),
+        (-Vec3::X, a),
+        (Vec3::Y, b),
+        (-Vec3::Y, b),
+        (-Vec3::Z, 0.0),
+        (Vec3::new(0.0, -sin, cos), MOCK_WEDGE_TOP_MM * cos),
+    ];
+    let (mut near, mut far, mut normal) = (1e-3f32, f32::INFINITY, Vec3::ZERO);
+    let mut inside = true;
+    for (n, at) in sides {
+        let (slope, room) = (n.dot(d), at - n.dot(o));
+        if slope.abs() < 1e-7 {
+            inside &= room >= 0.0;
+        } else if slope < 0.0 {
+            if room / slope > near {
+                (near, normal) = (room / slope, n);
+            }
+        } else {
+            far = far.min(room / slope);
+        }
+    }
+    let block = (inside && near <= far && normal != Vec3::ZERO)
+        .then(|| RayHit { t: near, pos: o + d * near, normal, material: SceneMaterial::Vase });
+    let ([kx, ky], radius, height) = MOCK_WEDGE_KNOB;
+    let foot = MOCK_WEDGE_TOP_MM + ky * sin / cos;
+    let knob = intersect_cylinder_finite(o, d, kx, ky, radius, foot - radius * sin / cos, foot + height, SceneMaterial::Vase);
+    // Lugs of different sizes on three sides, so no two sides of the part look alike.
+    let lugs = MOCK_WEDGE_LUGS.map(|(centre, half)| {
+        intersect_obb(o, d, Vec3::from(centre), Vec3::from(half), Vec3::X, Vec3::Y, SceneMaterial::Vase)
+    });
+    let hit = [block, knob].into_iter().chain(lugs).flatten().min_by(|x, y| x.t.total_cmp(&y.t))?;
+    Some(RayHit { pos: turn * hit.pos, normal: turn * hit.normal, ..hit })
 }
 
 fn intersect_block(orig: Vec3, dir: Vec3) -> Option<RayHit> {
@@ -1069,7 +1127,7 @@ fn shade_rgb(hit: Option<RayHit>, y: u32, height: u32, scene: &SceneState) -> [u
                 let cell = scene.texture_cell_mm;
                 let part = scene.part;
                 let (mut u, mut up) = (angle * 38.0 * part.scale, h.pos.z);
-                if part.shape == MockShape::Box {
+                if matches!(part.shape, MockShape::Box | MockShape::Wedge { .. }) {
                     // Around the box face by face, the lid beside them.
                     let n = scene.to_turntable(h.normal);
                     (u, up) = match n {
@@ -1380,6 +1438,9 @@ pub struct MockMotion {
     /// at the default distance the object is a small part of the whole frame a NoSupport pass
     /// registers, and the static platter and desk then outvote it in both colour and ICP.
     pub camera_distance_mm: Option<f32>,
+    /// Turntable passes without [`sway`](Self::sway): how steeply the scanner looks down at the
+    /// platter, degrees (default `None`: 30, or [`DARK_PLATTER_ELEVATION_DEG`] with a black one).
+    pub camera_elevation_deg: Option<f32>,
     /// Handheld passes: the objects stand on printed paper (seen by the colour and the IR cameras);
     /// every value is another print. 0 (default): a plain base.
     pub paper: u64,
@@ -1428,6 +1489,10 @@ pub enum MockShape {
     Vase,
     Cylinder,
     Box,
+    /// A wide block ([`MOCK_WEDGE_HALF_MM`]) with a sloped flat top and a knob on it, turned by
+    /// `yaw_deg` about the platter axis. At 0 the top faces the camera at the start of a
+    /// turntable pass.
+    Wedge { yaw_deg: i16 },
 }
 
 impl Default for MockPart {
@@ -1643,6 +1708,7 @@ impl Default for MockMotion {
             turn_profile: TurnProfile::Constant,
             depth_noise_mm: 0.0,
             camera_distance_mm: None,
+            camera_elevation_deg: None,
             paper: 0,
             hybrid_fringe_gap_ms: 0,
             weak_texture: None,
@@ -2010,7 +2076,11 @@ impl MockDevice {
         } else {
             let angle = turned_angle_at(motion, step);
             let (yaw, elevation, distance) = motion.sway.map_or(
-                (0.0, if motion.dark_platter { DARK_PLATTER_ELEVATION_DEG } else { TURNTABLE_ELEVATION_DEG }, motion.camera_distance_mm.unwrap_or(TURNTABLE_DISTANCE_MM)),
+                (
+                    0.0,
+                    motion.camera_elevation_deg.unwrap_or(if motion.dark_platter { DARK_PLATTER_ELEVATION_DEG } else { TURNTABLE_ELEVATION_DEG }),
+                    motion.camera_distance_mm.unwrap_or(TURNTABLE_DISTANCE_MM),
+                ),
                 |s| s.view(step),
             );
             // The clutter azimuth is the rig's base yaw (0.0), not the per-frame swayed yaw:
