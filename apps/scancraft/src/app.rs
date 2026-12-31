@@ -403,8 +403,10 @@ pub(crate) fn stray_points_dropped(prep: &scancraft_mesh::PrepareReport, stats: 
 /// the setting did, or, when it was off, what is left that it could close (the user decides, the
 /// automatic step never does: open-issues §2.8).
 pub(crate) fn solid_message(r: &scancraft_mesh::SolidReport, analysis: &scancraft_mesh::MeshAnalysis, names: &[(u8, String)], close_tunnels: bool) -> String {
+    // With nothing measured the wall is the default (the app never sets one of its own).
+    let assumed = if r.wall_measurements == 0 { " (assumed, none measured)" } else { "" };
     let mut message = format!(
-        "Solid of {} triangles, wall {:.1} mm · {} hole{} filled, {} marker{} removed · {}",
+        "Solid of {} triangles, wall {:.1} mm{assumed} · {} hole{} filled, {} marker{} removed · {}",
         thousands(analysis.triangle_count),
         r.wall_median_mm,
         r.holes_filled,
@@ -14052,6 +14054,18 @@ pub(crate) mod tests {
         assert_eq!(stray_points_dropped(&prep, &Default::default()), 60);
     }
 
+    /// A wall nothing measured is the default, and the message says so (review mesh-2).
+    #[test]
+    fn make_solids_message_says_when_the_wall_is_assumed() {
+        let analysis = scancraft_mesh::MeshAnalysis { triangle_count: 1000, is_watertight: true, ..Default::default() };
+        let mut report = scancraft_mesh::SolidReport { wall_median_mm: 3.0, wall_measurements: 0, ..Default::default() };
+        let message = solid_message(&report, &analysis, &[], false);
+        assert!(message.contains("wall 3.0 mm (assumed, none measured) · "), "{message}");
+        report.wall_measurements = 500;
+        let message = solid_message(&report, &analysis, &[], false);
+        assert!(message.contains("wall 3.0 mm · ") && !message.contains("assumed"), "{message}");
+    }
+
     #[test]
     fn make_solids_status_line_wraps_instead_of_being_cut() {
         // A solid of three scans that all moved and turned, plus the worst pair: longer than the
@@ -14081,6 +14095,7 @@ pub(crate) mod tests {
         };
         let mut report = scancraft_mesh::SolidReport {
             wall_median_mm: 3.16,
+            wall_measurements: 500,
             holes_filled: 241,
             marker_sites: vec![marker; 7],
             scan_corrections: (1..=3).map(correction).collect(),

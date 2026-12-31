@@ -241,7 +241,7 @@ fn a_rough_sheet_has_no_wall_thickness_and_a_plate_keeps_its_own() {
         let pts = work(points, 1);
         let pos: Vec<Vec3> = pts.iter().map(|p| p.p).collect();
         let grid = grid::PointGrid::new(&pos, 1.0);
-        let map = ThicknessMap::build(&pts, &pos, &grid, 6.0, None, noise);
+        let map = ThicknessMap::build(&pts, &pos, &grid, 6.0, None, &[(1, noise)]);
         (map.measurements, map.global_median)
     };
     let mut rng = Gauss(31);
@@ -342,4 +342,25 @@ fn the_smoother_part_of_a_mixed_cloud_sets_the_smoothing() {
     let (p, n): (Vec<Vec3>, Vec<Vec3>) = cloud.into_iter().unzip();
     let (smooth, most) = prep::sheet_noise_range(&p, &n);
     assert!(smooth < 0.06 && most > 0.15, "{smooth} / {most}");
+}
+
+/// One rough pass among clean ones does not hide the wall the clean one measured: each pair of
+/// opposite points is judged by the noise of its own two scans (review mesh-2).
+#[test]
+fn one_rough_scan_does_not_hide_the_wall_of_a_thin_sheet() {
+    let mut rng = Gauss(29);
+    let gap = |p: Vec3| (15.0..25.0).contains(&p.x) && (15.0..25.0).contains(&p.y);
+    let mut clean = sheet(|_, _| 0.0, 40.0, 0.4, 0.025, 1.0, &mut rng);
+    clean.extend(sheet(|_, _| -0.9, 40.0, 0.4, 0.025, -1.0, &mut rng).into_iter().filter(|(p, _)| !gap(*p)));
+    let rough = sheet(|_, _| 0.0, 40.0, 0.4, 0.25, 1.0, &mut rng);
+    let input: Vec<SolidPoint> = solid_points(&clean, 1).chain(solid_points(&rough, 2)).collect();
+    let out = build_solid(&input, &[], &SolidConfig { cell_mm: 0.3, detect: None, ..Default::default() });
+    let rep = &out.report;
+    // The underside of the solid in the middle of the gap: faces down.
+    let mut under: Vec<f32> = out.mesh.vertices.iter().filter(|v| (18.0..22.0).contains(&v.position[0]) && (18.0..22.0).contains(&v.position[1]) && v.normal[2] < -0.7).map(|v| v.position[2]).collect();
+    under.sort_by(f32::total_cmp);
+    let under = under.get(under.len() / 2).copied().unwrap_or(f32::NAN);
+    eprintln!("noise {:?}: wall {} mm from {} places; underside of the gap at {under} mm", rep.scan_noise, rep.wall_median_mm, rep.wall_measurements);
+    assert!((rep.wall_median_mm - 0.9).abs() < 0.1, "wall {} mm from {} places", rep.wall_median_mm, rep.wall_measurements);
+    assert!((under + 0.9).abs() < 0.2, "the solid is not about 0.9 mm thick at the gap: its underside lies at {under} mm");
 }

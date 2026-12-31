@@ -426,6 +426,24 @@ pub fn opposite_depth(
     dmax: f32,
     dot_max: f32,
 ) -> Option<f32> {
+    opposite_depth_where(p, n, pts, pos, grid, r_cyl, dmin, dmax, dot_max, |_, _| true)
+}
+
+/// [`opposite_depth`] over the hits `accept` takes (the point hit and its depth): a pair of
+/// points may ask for more than `dmin`.
+#[allow(clippy::too_many_arguments)]
+fn opposite_depth_where(
+    p: Vec3,
+    n: Vec3,
+    pts: &[WorkPoint],
+    pos: &[Vec3],
+    grid: &PointGrid,
+    r_cyl: f32,
+    dmin: f32,
+    dmax: f32,
+    dot_max: f32,
+    accept: impl Fn(&WorkPoint, f32) -> bool,
+) -> Option<f32> {
     let mid = p - n * (0.5 * (dmin + dmax));
     let rq = (0.25 * (dmax - dmin).powi(2) + r_cyl * r_cyl).sqrt();
     let mut hits: Vec<f32> = Vec::new();
@@ -435,7 +453,7 @@ pub fn opposite_depth(
             return;
         }
         let d = (p - q.p).dot(n);
-        if d < dmin || d > dmax {
+        if d < dmin || d > dmax || !accept(q, d) {
             return;
         }
         let t2 = (p - q.p).length_squared() - d * d;
@@ -470,13 +488,19 @@ pub struct ThicknessMap {
 pub(crate) const MIN_WALL_MEASUREMENTS: usize = 20;
 
 impl ThicknessMap {
-    /// Measures the thickness at a subsample of the points (one per 0.75 mm cell). `noise` is the
-    /// points' own ([`sheet_noise`]): a point facing the other way nearer than [`layer_gap`] is a
-    /// surface point with a wrong normal, not the other side of a wall. (A Full-field scan of a
-    /// dome from one side measured a 0.92 mm "wall" that way, and the solid came out as a sheet of
-    /// that thickness with 16 tunnels.)
-    pub fn build(pts: &[WorkPoint], pos: &[Vec3], grid: &PointGrid, max_t: f32, default_t: Option<f32>, noise: f32) -> Self {
-        let min_t = layer_gap(0.8, noise);
+    /// Measures the thickness at a subsample of the points (one per 0.75 mm cell). `noise` is each
+    /// scan's own ([`scan_noise`]; a scan not listed counts as 0): a point facing the other way
+    /// nearer than [`layer_gap`] of the noisier of the two points' scans is a surface point with a
+    /// wrong normal, not the other side of a wall. (A Full-field scan of a dome from one side
+    /// measured a 0.92 mm "wall" that way, and the solid came out as a sheet of that thickness
+    /// with 16 tunnels.) Pairs of two clean points keep the short gap beside a rough scan.
+    pub fn build(pts: &[WorkPoint], pos: &[Vec3], grid: &PointGrid, max_t: f32, default_t: Option<f32>, noise: &[(u8, f32)]) -> Self {
+        let mut of_scan = [0.0f32; 256];
+        for &(scan, n) in noise {
+            of_scan[scan as usize] = n;
+        }
+        // Whether any scan asks for more than the fixed gap.
+        let rough = noise.iter().any(|n| layer_gap(0.8, n.1) > 0.8);
         let sub = PointGrid::new(pos, 0.75).representatives();
         let mut meas: Vec<(Vec3, f32)> = sub
             .par_iter()
@@ -485,10 +509,12 @@ impl ThicknessMap {
                 if p.kind != PointKind::Measured {
                     return None;
                 }
-                opposite_depth(p.p, p.n, pts, pos, grid, 0.6, min_t, max_t, -0.85).map(|t| (p.p - p.n * (0.5 * t), t))
+                let own = of_scan[p.scan as usize];
+                let pair = |q: &WorkPoint, d: f32| d >= layer_gap(0.8, own.max(of_scan[q.scan as usize]));
+                opposite_depth_where(p.p, p.n, pts, pos, grid, 0.6, layer_gap(0.8, own), max_t, -0.85, pair).map(|t| (p.p - p.n * (0.5 * t), t))
             })
             .collect();
-        if min_t > 0.8 && meas.len() < MIN_WALL_MEASUREMENTS.max(sub.len() / 100) {
+        if rough && meas.len() < MIN_WALL_MEASUREMENTS.max(sub.len() / 100) {
             meas.clear();
         }
         let mut all: Vec<f32> = meas.iter().map(|m| m.1).collect();
