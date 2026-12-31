@@ -81,14 +81,16 @@ fn small(img: &RgbImage) -> Gray {
     let channels = img.channels as usize;
     // Four samples around the centre of each output pixel. The usual input
     // sizes are two or four times the flow grid in each direction.
+    let columns: [(usize, usize); W] = std::array::from_fn(|x| {
+        let at = |offset: f32| ((x as f32 + offset) * s.x) as usize * channels;
+        (at(0.25), at(0.75))
+    });
     for y in 0..H {
         let y0 = ((y as f32 + 0.25) * s.y) as usize;
         let y1 = ((y as f32 + 0.75) * s.y) as usize;
         let row = |v| &img.data[v * img.width as usize * channels..];
         let (a, b) = (row(y0), row(y1));
-        for x in 0..W {
-            let i = ((x as f32 + 0.25) * s.x) as usize * channels;
-            let j = ((x as f32 + 0.75) * s.x) as usize * channels;
+        for (x, &(i, j)) in columns.iter().enumerate() {
             let sum =
                 |c: usize| a[i + c] as u32 + a[j + c] as u32 + b[i + c] as u32 + b[j + c] as u32;
             gray.data[y * W + x] = if channels == 1 {
@@ -172,6 +174,13 @@ impl PictureSearch {
         }
         let s = scale(img);
         let corners: Box<[_]> = measured
+            .filter(|(p, x)| {
+                p.is_finite()
+                    && p.min_element() >= 0.
+                    && p.x < img.width as f32
+                    && p.y < img.height as f32
+                    && x.is_finite()
+            })
             .take(MAX_CORNERS)
             .map(|(p, x)| ((p + 0.5) * s - 0.5, pose.transform_point3(x)))
             .collect();

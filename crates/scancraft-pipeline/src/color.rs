@@ -106,6 +106,7 @@ const MISSING_PICTURES: u32 = 5;
 
 pub struct ColorPoseEstimator {
     pub tracker: ColorTracker,
+    pub(crate) pictures: Option<Box<crate::picture_return::PictureReturn>>,
     /// Estimates with at least this many inliers ...
     pub fixed_min_inliers: usize,
     /// ... and at most this RMS reprojection error (px) are used as fixed poses. Set
@@ -197,6 +198,7 @@ impl ColorPoseEstimator {
         let legacy_config = ColorTrackerConfig { min_depth_mm: min_mm, max_depth_mm: max_mm, ..ColorTrackerConfig::default() };
         Self {
             tracker: ColorTracker::new(cg_config.clone()),
+            pictures: None,
             fixed_min_inliers: 100,
             fixed_max_rms_px: 1.8,
             volume: None,
@@ -404,6 +406,23 @@ impl ColorPoseEstimator {
 impl PoseEstimator for ColorPoseEstimator {
     fn name(&self) -> &'static str {
         "colour features"
+    }
+
+    fn restart_at_picture(&mut self) {
+        self.restart();
+        // Two independent pictures just established the pose. A dropout
+        // must not send a round part back to unpinned shape tracking.
+        self.led = true;
+    }
+
+    fn picture_return(&mut self) -> Option<&mut crate::picture_return::PictureReturn> {
+        self.pictures.as_deref_mut()
+    }
+
+    fn keep_picture(&mut self, frame: &SensorFrame, pose: Transform) {
+        if let (Some(r), Some(c)) = (&mut self.pictures, &frame.color) {
+            r.search.store(frame.frame_index, &c.image, pose, self.tracker.pending_corners());
+        }
     }
 
     fn is_colour(&self) -> bool {

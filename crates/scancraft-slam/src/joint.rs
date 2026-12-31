@@ -755,6 +755,33 @@ impl Tracker {
         self.visibility_conflict_of(pose, depth, k, |w| !then.is_some_and(|(at, then)| background(at, then, depth, k, w, mm)))
     }
 
+    /// Mask both sides of the comparison. A still depth pixel must neither
+    /// contradict a moving point nor increase the count of agreeing points.
+    pub(super) fn return_conflict(&self, pose: &Transform, depth: &DepthMap, k: PinholeIntrinsics, limit: Option<&crate::StillLimit>, exclude_unchanged: bool) -> f32 {
+        let then = self.reference(centre(&self.joint.surface), depth);
+        let mm = self.config.joint_colour.moved_mm;
+        // A still thing can have entered the model at many earlier poses,
+        // outside the joint fit's short depth history. If two retained views
+        // near the proposed pose already saw through a model point, it was
+        // not part of the kept surface there. Use recorded free space only.
+        let mut views = Vec::new();
+        if self.turn_history.is_some() {
+            for frame in self.keyframes.iter().filter(|f| f.keyframe && !f.discarded) {
+                let Some(view) = &frame.view else { continue };
+                let distance = frame.pose.translation.distance(pose.translation) + 200. * frame.pose.rotation.angle_between(pose.rotation);
+                views.push((distance, frame.pose.inverse(), view));
+            }
+            views.sort_by(|a,b| a.0.total_cmp(&b.0));
+            views.truncate(6);
+        }
+        let kept = |w| {
+            !then.is_some_and(|(at, then)| background(at, then, depth, k, w, mm))
+                && views.iter().filter(|(_, inv, view)| view.sees_through(inv.transform_point3(w), 8.)).nth(1).is_none()
+        };
+        let measured = |w, p| limit.is_none_or(|l| l.keeps(w)) && !(exclude_unchanged && then.is_some_and(|(_, then)| unchanged(then, depth, k, p, mm)));
+        self.visibility_on(pose, depth, k, kept, measured)
+    }
+
     /// The first frame of a pass defines the map: its pose is right by definition, and the
     /// measured motion starts from it.
     pub(crate) fn start_joint_history(&mut self, pose: Transform, source: &[(Vec3, Vec3)]) {

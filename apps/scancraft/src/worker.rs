@@ -239,14 +239,15 @@ const PAUSE_LOOK: std::time::Duration = std::time::Duration::from_millis(250);
 /// shape path ending once colour has led the pass, and two agreeing pictures bringing the joint fit back
 /// where no motion is known (`docs/reports/2026-12-28-turntable-firm.md`, "After the review of the
 /// switch").
-/// New Color turntable passes, and since 2026-12-30 Feature ones with lit pictures
+/// New dense Color passes, and since 2026-12-30 Feature ones with lit pictures
 /// (`scancraft_pipeline::feature_with_pictures`), apply it through `ColourGeometryOptions::for_capture_version` and
 /// record it in `capture.json` (`colour_geometry_version`); a replay maps the recorded version
 /// back, so passes recorded before this field existed replay bit-identically. Every other pass
 /// records nothing. 3 since 2026-12-28 by the owner's decision, for the next test build: checked on
 /// recordings (Hybrid HD), not yet on a live scan. 4 since the review of that switch the same day:
-/// checked on the simulator only. Version 5 adds dim print and its hold. Track Again uses it too.
-pub const COLOUR_GEOMETRY_VERSION_FOR_NEW_PASSES: u8 = 5;
+/// checked on the simulator only. Version 5 adds dim print and its hold.
+/// Version 6 adds whole-pass picture return for turntable and handheld Color.
+pub const COLOUR_GEOMETRY_VERSION_FOR_NEW_PASSES: u8 = 6;
 
 /// Grey preview of an 8-bit IR (or RGB) image, at most `max_w` wide.
 pub fn ir_preview(img: &RgbImage, max_w: usize) -> Option<ColorImage> {
