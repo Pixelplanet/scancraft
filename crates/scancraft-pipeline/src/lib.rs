@@ -2376,6 +2376,9 @@ fn colour_estimator(cg: ColourGeometryOptions, config: &ScanConfig, options: &Pi
     // through the config's own apply_* methods; both on is
     // `ColorTrackerConfig::colour_geometry()`.
     let mut tracker_config = scancraft_color::ColorTrackerConfig::default();
+    tracker_config.features.dim_print = config.light == LightSource::HybridHd
+        && config.tracking == TrackingMode::Color
+        && config.turntable_mode.is_turntable();
     if cg.anchor_at_proposal {
         tracker_config.apply_anchor();
     }

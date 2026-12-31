@@ -7,3 +7,37 @@
 3. The simulator tests of Color, Feature, the notice and the still rule stay green without changed limits.
 4. At most 3 ms more per picture at the median.
 Do not move a limit until a pass gets through. If one is not met, say which.
+
+## 1. What the detector sees
+
+The baseline is 6605a003. These are offline release replays of the original picture pairings with the capture's depth rules. Color uses anchor, edge rejection, joint fit, shape fallback until colour leads and return confirmation. Feature uses the recorded settings. Tracking counts include Slow. The five unlit recordings are labelled A1–A4 and B1 in the order of the brief. The remaining labels denote the same controls as the notice review.
+
+On A3, every one of 624 frames reported tracking. No colour pose was proposed. The tracker refused 512 weak keyframes despite a median of 1,021 corners per detected picture. The ordinary detector starts at FAST 12. Its existing lower threshold on a cropped weak track requires an existing colour map. It cannot help bootstrap a track on an uncropped background. A4 had 18 priors, so treating every proposal as reliable would also miss a failure.
+
+Variant A samples the central half of the half-resolution image in each dimension every seventh pixel. At median luma below 32 it smooths once before FAST. The threshold is the maximum of 3, one twelfth of the 10th–90th percentile luma span and half the upper quartile of adjacent differences rounded up, capped at the original threshold. The noise estimate includes edges. The number of corners, depth rules, matcher and pose requirements retain their original limits. Only Hybrid HD Color turntable tracking opts in. A mapped capture volume uses the previous detector.
+
+The baseline minimum sampled median luma on the seven Color controls was 55. None of those pictures can enter the dim path. The other five controls used Feature. I ran A separately on the five unlit passes. The full control replay below tests the combined change.
+
+For each tenth picture of A, a second detector pass used the original settings on the same depth and tracker state. Counts below are medians over these paired probes. The next column counts samples with at least 20 depth-backed features, necessary but insufficient for a colour keyframe. Times are medians in ms for half-resolution preparation plus detection and description over the full replay, excluding the extra probes. The controls and timing runs used eight logical processors at below-normal priority.
+
+| Pass | Tracked baseline → A / frames | Corners old → A | With depth old → A | ≥20 old → A / samples | Detector old → A |
+|---|---:|---:|---:|---:|---:|
+| A1 | 194 → 194 / 914 | 1022 → 1001.5 | 11.5 → 11.5 | 30 → 29 / 92 | 4.96 → 5.02 |
+| A2 | 161 → 161 / 413 | 1038 → 665 | 13 → 10 | 19 → 19 / 41 | 4.84 → 4.73 |
+| A3 | 624 → 392 / 624 | 1018 → 1200 | 12 → 17 | 13 → 25 / 63 | 5.16 → 6.40 |
+| A4 | 406 → 275 / 451 | 1037 → 925 | 38 → 40 | 44 → 44 / 45 | 5.21 → 5.48 |
+| B1 | 194 → 194 / 673 | 992 → 992 | 17 → 17 | 30 → 30 / 67 | 5.02 → 5.15 |
+
+A3 is short of usable depth. A4 usually has enough depth to start, yet even A proposed only eight colour poses. Lowering a threshold does not make the detected points reliable correspondences on the moving part. The tracker cannot safely recover these turns by detection alone. A2 also lost some depth-backed features. B1's centre was bright, all 67 sampled feature lists matched exactly.
+
+### Independent rotation check
+
+An initial fit from generic optical flow was unreliable, including no usable fit on A3. I discarded that estimate. Instead I followed moving elliptical stickers in every eighth colour exposure, undistorted their centres, fitted a shared rotation axis and rate offline and then fitted the angle separately at each sample from the visible tracks. These measurements never enter the tracker. They give a faster turn than the preliminary estimate of about 2°/s.
+
+| Pass | Sticker tracks | Reprojection RMS px | Seconds | Middle / final angle ° | Fit °/s |
+|---|---:|---:|---:|---:|---:|
+| A1 | 21 | 0.50 | 49.40 | 104.08 / 206.89 | 4.19 |
+| A2 | 14 | 0.31 | 22.25 | 47.85 / 93.76 | 4.22 |
+| A3 | 22 | 0.56 | 32.43 | 67.35 / 134.56 | 4.14 |
+| A4 | 20 | 0.51 | 24.89 | 51.85 / 103.66 | 4.16 |
+| B1 | 13 | 0.31 | 38.85 | 82.83 / 164.38 | 4.23 |

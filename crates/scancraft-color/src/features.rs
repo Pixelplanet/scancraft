@@ -17,6 +17,8 @@ pub struct Feature {
 #[derive(Debug, Clone, PartialEq)]
 pub struct FeatureConfig {
     pub fast_threshold: u8,
+    /// Suppress grain and adapt FAST in dim turntable pictures only.
+    pub dim_print: bool,
     pub max_features: usize,
     /// Features are spread over a grid of cells this many pixels wide.
     pub cell_px: usize,
@@ -24,7 +26,7 @@ pub struct FeatureConfig {
 
 impl Default for FeatureConfig {
     fn default() -> Self {
-        Self { fast_threshold: 12, max_features: 1200, cell_px: 32 }
+        Self { fast_threshold: 12, dim_print: false, max_features: 1200, cell_px: 32 }
     }
 }
 
@@ -139,10 +141,55 @@ fn describe(smooth: &Gray, pos: Vec2, angle: f32) -> [u64; 4] {
     d
 }
 
+/// The middle half of each dimension avoids bright windows at the edges.
+/// Measure both short-range noise (upper quartile of adjacent differences)
+/// and contrast (middle 80% of luma). The screen is deliberately cheap on
+/// ordinary pictures, which must keep their original scores and descriptors.
+fn dim_threshold(img: &Gray) -> Option<u8> {
+    let (w, h) = (img.width, img.height);
+    if w < 32 || h < 32 {
+        return None;
+    }
+    let mut luma = [0usize; 256];
+    let mut noise = [0usize; 256];
+    let mut count = 0;
+    for y in (h / 4..3 * h / 4).step_by(7) {
+        for x in (w / 4..3 * w / 4).step_by(7) {
+            let v = img.at(x, y);
+            luma[v as usize] += 1;
+            noise[v.abs_diff(img.at(x + 1, y)) as usize] += 1;
+            count += 1;
+        }
+    }
+    let percentile = |hist: &[usize], rank| {
+        let mut sum = 0;
+        hist.iter().position(|&n| {
+            sum += n;
+            sum > rank
+        }).unwrap_or(255) as u8
+    };
+    if percentile(&luma, count / 2) >= 32 {
+        return None;
+    }
+    let span = percentile(&luma, 9 * count / 10) - percentile(&luma, count / 10);
+    // One smoothing pass before FAST dampens isolated noisy pixels. Keep a
+    // floor even on flat black paint and never raise the requested threshold.
+    Some((span / 12).max(percentile(&noise, 3 * count / 4).div_ceil(2)).max(3))
+}
+
+
 /// Detects and describes features.
 pub fn detect(img: &Gray, config: &FeatureConfig) -> Vec<Feature> {
     let _prof = scancraft_core::prof::span("color.detect");
-    detect_rows(img, config, img.data.len() >= 64 * 1024)
+    let parallel = img.data.len() >= 64 * 1024;
+    if config.dim_print {
+        if let Some(t) = dim_threshold(img) {
+            let mut dim = config.clone();
+            dim.fast_threshold = t.min(config.fast_threshold);
+            return detect_rows(&blur3(img), &dim, parallel);
+        }
+    }
+    detect_rows(img, config, parallel)
 }
 
 fn detect_rows(img: &Gray, config: &FeatureConfig, parallel: bool) -> Vec<Feature> {
@@ -295,6 +342,48 @@ pub fn blob_texture(w: usize, h: usize, seed: u64) -> Gray {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn dim_print_keeps_bright_descriptors_and_reveals_faint_corners() {
+        let mut image = Gray::new(192, 160);
+        let base = FeatureConfig::default();
+        let dim = FeatureConfig { dim_print: true, ..base.clone() };
+        for y in 0..image.height {
+            for x in 0..image.width {
+                let ink = x % 40 < 18 && y % 40 < 18;
+                image.data[y * image.width + x] = if ink { 20 } else { 10 };
+            }
+        }
+        assert!(detect(&image, &base).is_empty());
+        assert!(!detect(&image, &dim).is_empty());
+        for v in &mut image.data {
+            *v *= 6;
+        }
+        let bright = detect(&image, &base);
+        assert!(!bright.is_empty());
+        assert_eq!(detect(&image, &dim), bright);
+        image.data.fill(7);
+        assert!(detect(&image, &dim).is_empty());
+    }
+
+    #[test]
+    fn noise_and_contrast_raise_the_dim_threshold() {
+        let mut image = Gray::new(128, 128);
+        image.data.fill(10);
+        let flat = dim_threshold(&image).unwrap();
+        for row in image.data.chunks_mut(128) {
+            row[64..].fill(70);
+        }
+        // Keep a majority of samples in the shadow.
+        for row in image.data.chunks_mut(128) {
+            row[..72].fill(10);
+        }
+        assert!(dim_threshold(&image).unwrap() > flat);
+        for (i, v) in image.data.iter_mut().enumerate() {
+            *v = if i % 2 == 0 { 10 } else { 22 };
+        }
+        assert!(dim_threshold(&image).unwrap() > flat);
+    }
 
     #[test]
     fn parallel_detection_keeps_order_and_ties() {
