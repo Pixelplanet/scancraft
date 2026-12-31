@@ -1584,11 +1584,11 @@ do not exist there).
 
 **Open from the 2026-12-31 review repairs** (`docs/reports/2026-12-31-fix-rest.md`):
 
-- **Front and back stickers of a thin upright sheet can still become one entry** (review
-  markers-2, simulator only). Case 2 also gets the pairs case 1 refused. Keeping them out, as
-  planned, breaks real loop closures: re-entered stickers there share 3 others too and stand
-  2.6-5.7 mm apart after the first refinement, even run to convergence. The ignored test
-  `stickers_on_the_two_faces_of_a_thin_upright_sheet_stay_apart` shows the fault.
+- **Stickers on the two faces of a sheet of 1 mm or less can still become one entry** (rest of
+  review markers-2, simulator only). 0.5 mm is below case 2's 0.25 mm limit
+  (`JOIN_CASE2_APART_MM`), and case 1's own limit (6 x RMS, at most 1 mm) takes 0.5-1 mm on noisy
+  captures. That 0.25 mm limit is not yet checked on real captures: too tight would leave loop
+  doubles standing.
 - Storing a long marker map capture still refines on the window's thread, for seconds on captures
   of several minutes. The case-2 trials now share a budget of 100 rounds (markers-1); the first
   and the final refinement are as before.
