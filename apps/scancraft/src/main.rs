@@ -297,6 +297,17 @@ struct Quitting {
 /// logoff may be waiting).
 const WARNING_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
 
+/// The quit's last question while the stop of a scanner (`names`) is not confirmed. Connecting
+/// alone sends no stop in a new process: what helps is a preview started and stopped, or switching
+/// the scanner off (second review, finding 10).
+fn quit_warning(names: &[String]) -> String {
+    format!(
+        "{} did not confirm the stop: {}.\nSwitch the scanner off, or start ScanCraft again, start and stop a preview.",
+        names.join(", "),
+        session_close::MAY_STILL_BE_ON
+    )
+}
+
 /// What a request to close the window (the title bar's ×, Alt+F4, or the WM_CLOSE the Restart
 /// Manager sends for an installer) does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -431,12 +442,7 @@ impl ScanCraft {
         if done && !unconfirmed.is_empty() {
             let since = *q.warned.get_or_insert_with(std::time::Instant::now);
             let actions = scancraft_ui::kit::Actions { primary: Some(("Close ScanCraft", true)), ..Default::default() };
-            // Connecting alone sends no stop in a new process: what helps is a preview started
-            // and stopped, or switching the scanner off (second review, finding 10).
-            let message = format!(
-                "{} did not confirm the stop: its light may still be on.\nSwitch the scanner off, or start ScanCraft again, start and stop a preview.",
-                unconfirmed.join(", ")
-            );
+            let message = quit_warning(&unconfirmed);
             let choice = scancraft_ui::kit::confirm_modal(ctx, egui::Id::new("light_on_modal"), ui_shell::warning_icon(), "Check the Scanner", &message, &actions);
             done = choice.is_some() || since.elapsed() > WARNING_WAIT;
             if !done {
@@ -1342,7 +1348,7 @@ impl Window {
         w.until("the end of the stop", 40, |w| w.main.app.capture == Capture::Idle && !w.main.app.stops.running());
         w.frames(Duration::from_millis(200));
         let app = &w.main.app;
-        assert!(app.status.contains("its light may still be on") && app.status.contains("Disconnect") && !app.status.contains("Capture stopped"), "{}", app.status);
+        assert!(app.status.contains("its light or its stream may still be on") && app.status.contains("Disconnect") && !app.status.contains("Capture stopped"), "{}", app.status);
         assert!(!app.previewing && !app.preview_starting && !w.fake.got(from, OPEN), "no stream on top of a stop that failed");
         let notice = ui_viewport::viewport_notice(app, &scancraft_ui::theme::Tokens::get());
         assert!(matches!(&notice, Some(ui_viewport::Notice::Alert(scancraft_ui::kit::AlertLevel::Error, text)) if text == session_close::LIGHT_MAY_BE_ON), "the picture says it too");
@@ -1373,7 +1379,7 @@ impl Window {
         w.frames(Duration::from_millis(200));
         let app = &w.main.app;
         assert!(app.stops.unconfirmed(), "the stop reached nobody");
-        assert!(app.status.contains("its light may still be on"), "the status line says it: {}", app.status);
+        assert!(app.status.contains("its light or its stream may still be on"), "the status line says it: {}", app.status);
         assert!(!w.fake.got(from, OPEN), "no stream on top of a stop that failed");
         for stage in Stage::ALL {
             w.main.app.stage = stage;
@@ -1914,7 +1920,7 @@ impl Window {
         w.until("the disconnect ended", 60, |w| w.main.app.connection.is_none() && !w.main.app.stops.running());
         assert!(w.main.app.stops.unconfirmed(), "the stop reached nobody");
         w.frames(Duration::from_millis(200));
-        assert!(w.main.app.status.contains("its light may still be on"), "the alert shows: {}", w.main.app.status);
+        assert!(w.main.app.status.contains("its light or its stream may still be on"), "the alert shows: {}", w.main.app.status);
         // The user closes the window: the question, not a silent close.
         w.user_close();
         w.until("the warning", 30, |w| w.main.quitting.as_ref().is_some_and(|q| q.warned.is_some()) || w.closed);

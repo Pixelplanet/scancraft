@@ -8617,6 +8617,25 @@ pub(crate) mod tests {
         }
     }
 
+    /// Review device-2: the longer alert and its button fit the smallest window the app allows.
+    #[test]
+    fn the_light_alert_fits_the_smallest_window() {
+        let (w, h) = (1100.0, 680.0);
+        let (mut app, ctx) = camera_view_app();
+        app.previewing = false;
+        app.capture = Capture::Idle;
+        app.stops.set_unconfirmed_for_test("POP 4", "POP 4 (Wi-Fi)");
+        alert_frames(&mut app, &ctx, w, h);
+        let a = app.viewport_alert.clone().expect("the light alert");
+        assert_eq!(a.text, crate::session_close::LIGHT_MAY_BE_ON);
+        let view = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(w, h - 58.0));
+        let (_, button) = a.action.expect("Scanner Is Off");
+        assert!(a.border.contains_rect(a.rect) && view.contains_rect(a.border), "banner {:?} in {:?}", a.rect, a.border);
+        let triad_left = w - scancraft_ui::kit::SHELL_GAP - 2.0 * 44.0 - 8.0;
+        assert!(a.rect.right() <= triad_left, "the banner stops short of the triad ({triad_left}): {:?}", a.rect);
+        assert!(view.contains_rect(button) && button.top() >= a.rect.bottom(), "the button under it: {button:?} {:?}", a.rect);
+    }
+
     /// Warnings review, second reader: the light alert could not be ended by following its own
     /// advice (switch the scanner off) — the entry was removed only by a confirmed stop or a new
     /// stream, so the red banner stayed over the picture for the rest of the session. Now the
@@ -8851,6 +8870,83 @@ pub(crate) mod tests {
         }
     }
 
+    /// A simulator whose stop puts the light out but cannot close its streams: the error the POP 4
+    /// driver gives then.
+    struct CloseFails {
+        inner: scancraft_driver::MockDevice,
+    }
+
+    impl CloseFails {
+        fn error() -> scancraft_driver::DriverError {
+            scancraft_driver::DriverError::ConnectionFailed("the scanner did not confirm close_stream_all (timed out); its streams may still be open".into())
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl scancraft_driver::ScannerDevice for CloseFails {
+        fn info(&self) -> &scancraft_driver::DeviceInfo {
+            self.inner.info()
+        }
+        fn capabilities(&self) -> &scancraft_driver::ScannerCapabilities {
+            self.inner.capabilities()
+        }
+        async fn start_preview(&mut self) -> Result<tokio::sync::mpsc::Receiver<scancraft_core::PreviewFrame>, scancraft_driver::DriverError> {
+            self.inner.start_preview().await
+        }
+        async fn stop_preview(&mut self) -> Result<(), scancraft_driver::DriverError> {
+            self.inner.stop_preview().await?;
+            Err(Self::error())
+        }
+        async fn start_scan(&mut self, c: &ScanConfig) -> Result<scancraft_driver::ScanFrames, scancraft_driver::DriverError> {
+            self.inner.start_scan(c).await
+        }
+        async fn pause_scan(&mut self) -> Result<(), scancraft_driver::DriverError> {
+            self.inner.pause_scan().await
+        }
+        async fn resume_scan(&mut self) -> Result<(), scancraft_driver::DriverError> {
+            self.inner.resume_scan().await
+        }
+        async fn stop_scan(&mut self) -> Result<(), scancraft_driver::DriverError> {
+            self.inner.stop_scan().await?;
+            Err(Self::error())
+        }
+        fn imu_stream(&mut self) -> Option<tokio::sync::broadcast::Receiver<scancraft_core::ImuSample>> {
+            self.inner.imu_stream()
+        }
+        async fn set_parameter(&mut self, p: scancraft_driver::DeviceParam) -> Result<(), scancraft_driver::DriverError> {
+            self.inner.set_parameter(p).await
+        }
+        async fn disconnect(&mut self) -> Result<(), scancraft_driver::DriverError> {
+            self.inner.disconnect().await
+        }
+    }
+
+    /// Review device-2: when only the closing of the streams was not confirmed, the alert, the
+    /// status warning and the quit's question do not blame the light alone.
+    #[test]
+    fn a_stream_that_was_not_closed_is_named_beside_the_light() {
+        let mut app = app();
+        app.close_window = true; // no live preview of its own
+        app.connect_device(Box::new(CloseFails { inner: scancraft_driver::MockDevice::new(DeviceTransport::Virtual { name: "noclose".into() }) }), "mock");
+        pump_until(&mut app, "the connection", &|a| a.connection.is_some());
+        app.start_scan();
+        pump_until(&mut app, "the capture", &|a| a.capture == Capture::Running);
+        app.stop_scan();
+        pump_until(&mut app, "the capture's stop", &|a| a.capture == Capture::Idle && !a.stops.running());
+        app.poll_device_events();
+        let t = scancraft_ui::Tokens::get();
+        match crate::ui_viewport::viewport_notice(&app, &t) {
+            Some(crate::ui_viewport::Notice::Alert(scancraft_ui::kit::AlertLevel::Error, text)) => assert!(text.contains("light or its stream may still be on"), "the alert: {text}"),
+            _ => panic!("no alert for the unconfirmed stop: {}", app.status),
+        }
+        let warning = app.stops.warning(app.connected_serial()).expect("the stop's warning");
+        assert!(warning.contains("its light or its stream may still be on") && warning.contains("Disconnect"), "{warning}");
+        let other = app.stops.warning(None).expect("the stop's warning");
+        assert!(other.contains("its light or its stream may still be on") && other.contains("Connect to it"), "{other}");
+        let quit = crate::quit_warning(&app.stops.unconfirmed_names());
+        assert!(quit.contains("its light or its stream may still be on") && quit.contains("Virtual Pro 3D"), "{quit}");
+    }
+
     /// Warnings review, scanner-7: the preview runs and the link fails for a moment. Disconnect
     /// is pressed: the preview's stop fails (its warning replaces "Disconnecting…" in the status
     /// line when PreviewStopped arrives), then the disconnect's own stop gets through. The light
@@ -8876,7 +8972,7 @@ pub(crate) mod tests {
         let tx = app.dev_tx.clone();
         app.rt.block_on(async move { tx.send(DeviceEvent::PreviewStopped).await.unwrap() });
         app.poll_device_events();
-        assert!(app.status.contains("its light may still be on"), "the preview's stop failed: {}", app.status);
+        assert!(app.status.contains("its light or its stream may still be on"), "the preview's stop failed: {}", app.status);
         assert!(app.last_stop_warning.as_deref() == Some(app.status.as_str()), "the shown text is remembered");
         // The disconnect's own stop gets through: the report clears the entry (a confirmed stop
         // of the same scanner), and the Disconnected event arrives with no open stop.
