@@ -14,6 +14,9 @@ from 200 mm on. In every turn the part's near side left the range, after 28 s tr
   when the move grows. A replay prints it ("Depth window at device time ...").
 - The centimetres are the least move that brings everything into range, not the best place. For Hybrid HD the middle of the turntable is
   best about 32 cm away.
+- A desk that is seen round the axis is not taken for the part's edge: where something still goes on outwards from the reach, that height
+  does not count (a second review found the false alarm: a 40 mm tube on a desk said "3 cm back" in 169 of 180 frames). A round base that
+  stands still under the part cannot be told from a round part and still counts.
 - "Too large" is said only when no distance would do; a part about as deep as the window is sent to its middle.
 - Continue Pass says nothing before a frame of its own session is merged (the scanner may have been moved in between), and a lost part
   names the distance in the past tense: "the scanner was about 4 cm too near: move it back and let the object come round again".

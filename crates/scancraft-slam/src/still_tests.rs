@@ -1231,6 +1231,32 @@ fn a_part_that_fits_the_window_says_nothing() {
 }
 
 #[test]
+fn a_desk_under_a_small_part_is_not_taken_for_its_edge() {
+    // A tube of 40 mm on a desk that is seen all round it: the part fits, and the desk that comes nearer than the mode
+    // measures from is no reason to move the scanner.
+    let desk = || -> Shape { Box::new(|p| slab(p, [0.0, 0.0, -5.0], [400.0, 400.0, 5.0], 0.0)) };
+    for (part, distance, elevation) in [(40.0, 285.0, 10.0), (40.0, 285.0, 25.0), (60.0, 300.0, 15.0)] {
+        for round in [true, false] {
+            let mut pass = Pass::of(if round { cylinder(part, 70.0) } else { Box::new(move |p| slab(p, [0.0, 0.0, 35.0], [part * 0.7, part * 0.7, 35.0], 0.0)) });
+            pass.still = desk();
+            pass.distance_mm = distance;
+            pass.elevation_deg = elevation;
+            let (all, said) = window_of(&pass, 200.0, 600.0);
+            println!("on a desk, {part} mm, round {round}, {distance:.0} mm away, {elevation} degrees up: {said} frames say something, {:?}", all.last());
+            assert_eq!(said, 0, "{:?}", all.last().map(|w| w.verdict(200.0, 600.0)));
+        }
+    }
+    // A part that is too near still says so with the desk around it.
+    let mut pass = Pass::of(slab_shape(60.0));
+    pass.still = desk();
+    pass.distance_mm = 250.0;
+    pass.elevation_deg = 20.0;
+    let (all, said) = window_of(&pass, 200.0, 600.0);
+    println!("too near on a desk: {said} frames say something, {:?}", all.last());
+    assert!(matches!(all.last().unwrap().verdict(200.0, 600.0), crate::WindowVerdict::MoveBack { .. }));
+}
+
+#[test]
 fn a_part_off_the_axis_is_judged_by_its_reach_not_its_centre() {
     // A tube of 30 mm whose centre stands 46 mm off the axis: it reaches 76 mm out. The axis
     // 262 mm from the scanner: its centre would fit, what reaches out does not.

@@ -307,6 +307,9 @@ struct Stand {
     /// Where something was there all the time in one window and gone in a later one, the same way: a face wider than
     /// a window's turn. Only [`PartWindow`] asks for it.
     gone: Vec<u64>,
+    /// Where something was there all the time far enough out to have moved, had it turned: a desk (or a round part). Only
+    /// [`PartWindow`] asks for it.
+    through: Vec<u64>,
     limit: Option<StillLimit>,
     windows: u32,
     part_window: Option<PartWindow>,
@@ -366,7 +369,7 @@ fn angle_deg(a: &Transform, b: &Transform) -> f32 {
 
 impl Stand {
     fn new() -> Self {
-        Self { came: vec![0; RADII * HEIGHTS], gone: vec![0; RADII * HEIGHTS], ..Self::retired(None, None) }
+        Self { came: vec![0; RADII * HEIGHTS], gone: vec![0; RADII * HEIGHTS], through: vec![0; RADII * HEIGHTS], ..Self::retired(None, None) }
     }
 
     fn retired(axis: Option<Axis>, limit: Option<StillLimit>) -> Self {
@@ -386,6 +389,7 @@ impl Stand {
             steady: BTreeMap::new(),
             came: Vec::new(),
             gone: Vec::new(),
+            through: Vec::new(),
             limit,
             windows: 0,
             part_window: None,
@@ -463,6 +467,12 @@ impl Stand {
             let seen = |r: usize, h: usize| self.came[r * HEIGHTS + h] | self.gone[r * HEIGHTS + h];
             let around = |r: usize| (r.saturating_sub(1)..(r + 2).min(RADII)).flat_map(|r| (h.saturating_sub(1)..(h + 2).min(HEIGHTS)).map(move |h| (r, h))).fold(0, |all, (r, h)| all | seen(r, h));
             let Some(r) = (0..RADII).rev().find(|&r| seen(r, h) != 0 && around(r).count_ones() >= HINT_ANGLES) else { continue };
+            // (A desk that goes on outwards from there is no edge of the part: near the axis it cannot be told from one in
+            // the first, short windows.)
+            let on = (r + 1..(r + 4).min(RADII)).flat_map(|r| (h.saturating_sub(1)..(h + 2).min(HEIGHTS)).map(move |h| r * HEIGHTS + h)).fold(0, |all, c| all | self.through[c]);
+            if on.count_ones() >= HINT_ANGLES {
+                continue;
+            }
             let middle = axis.at + axis.up * ((h as f32 + 0.5 - SCANNER_HEIGHT) * CELL_MM);
             let out = away * ((r + 1) as f32 * CELL_MM);
             (near_mm, far_mm) = (near_mm.min((middle - out).y), far_mm.max((middle + out).y));
@@ -536,6 +546,9 @@ impl Stand {
             for (&(p, normal), &c) in f.points.iter().zip(cells).filter(|(_, c)| **c != u32::MAX) {
                 let (c, r) = (c as usize, c as usize / ANGLES / HEIGHTS);
                 if r >= r_min && steady(c) {
+                    if facing(c) {
+                        self.through[c / ANGLES] |= 1 << (c % ANGLES - ANGLES / 4);
+                    }
                     if full_window {
                         let sum = sums.entry(c as u32).or_default();
                         sum.at += p;

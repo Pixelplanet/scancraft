@@ -4025,7 +4025,8 @@ impl ScanCraftApp {
             // What stands still around the part is known now: drop it from what was shown before
             // appending `u.new_points` (which were already produced after the limit).
             let capturing = matches!(self.capture, Capture::Running | Capture::Paused);
-            if capturing {
+            // (Not from what a pause sends late: that knows nothing of it.)
+            if capturing && u.distance_window_mm.is_some() {
                 self.window_hint = u.depth_window_hint;
                 self.still_out = u.still_out;
             }
