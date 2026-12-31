@@ -270,7 +270,8 @@ fn shared_others(frames: &[FrameObservation], a: u32, b: u32) -> usize {
 ///
 /// A pair that shares enough other stickers for case 1 must pass one test more: its two sides
 /// agree within [`JOIN_CASE2_APART_MM`] (review markers-2). If one such pair of a trial does not,
-/// none of them joins.
+/// none of them joins. Pairs over [`JOIN_CASE2_SIDE_MM`] are dropped before that is asked, the
+/// judged ones among them all at once.
 ///
 /// Second review, finding 4: the batch is reduced to VERTEX-DISJOINT pairs (nearest first). A
 /// chain (a, b), (b, c) shares the id b — before, the second pair's join silently no-opped,
@@ -353,21 +354,28 @@ fn case2_joint_trial(map: &mut MarkerMap, frames: &mut [FrameObservation], min_o
             let mean = |side: &[(usize, Vec3)]| side.iter().map(|(fi, p)| tf[*fi].pose.transform_point3(*p)).sum::<Vec3>() / side.len().max(1) as f32;
             mean(&sides[k].0).distance(mean(&sides[k].1))
         };
-        // Review markers-2: one judged pair that does not agree means the poses cannot make both
-        // halves of the capture agree, and they then only share the misfit out among the others
-        // (measured on a 1 mm sheet: after dropping the worst pairs, four others passed). So
-        // all the judged pairs stay two, and the rest is tried without them.
-        if (0..group.len()).any(|k| common[k] && apart(k) > apart_limit) {
-            log::debug!("marker map join case 2: a pair case 1 refused does not agree within {apart_limit:.2} mm, all such pairs stay two");
-            group = group.iter().zip(&common).filter(|(_, c)| !**c).map(|(g, _)| *g).collect();
-            continue;
-        }
         let mut worst: Option<(usize, f32)> = None;
         for k in 0..group.len() {
             let d = side_residual(k);
             if d > JOIN_CASE2_SIDE_MM && worst.map_or(true, |(_, w)| d > w) {
                 worst = Some((k, d));
             }
+        }
+        // A judged pair over the side limit is two stickers: all such go at once, so that several
+        // of them do not use up the rounds one trial each.
+        if worst.is_some_and(|(k, _)| common[k]) {
+            group = (0..group.len()).filter(|&k| !(common[k] && side_residual(k) > JOIN_CASE2_SIDE_MM)).map(|k| group[k]).collect();
+            continue;
+        }
+        // Review markers-2: one judged pair that does not agree means the poses cannot make both
+        // halves of the capture agree, and they then only share the misfit out among the others
+        // (measured on a 1 mm sheet: after dropping the worst pairs, four others passed). So
+        // all the judged pairs stay two, and the rest is tried without them. Only once no pair
+        // is over the side limit: two real stickers that are would take the real doubles along.
+        if worst.is_none() && (0..group.len()).any(|k| common[k] && apart(k) > apart_limit) {
+            log::debug!("marker map join case 2: a pair case 1 refused does not agree within {apart_limit:.2} mm, all such pairs stay two");
+            group = group.iter().zip(&common).filter(|(_, c)| !**c).map(|(g, _)| *g).collect();
+            continue;
         }
         log::debug!(
             "marker map join case 2: {} pairs, rms {:.3} (limit {rms_limit:.3}), worst side {:?}",
@@ -2006,6 +2014,63 @@ mod tests {
                             assert_eq!(ids.len(), f.markers.len(), "frame {} names one id twice", f.frame_index);
                         }
                     }
+                }
+            }
+        }
+    }
+
+    /// Adds two real stickers `apart` mm from each other to a [`scene_drifted_loop`], one seen in
+    /// frames 10..30 and the other in 30..50 (the two faces of a thin wall): a candidate pair that
+    /// shares other stickers, never shares a picture and is no double. `x` places the pair.
+    fn add_unseen_pair(map: &mut MarkerMap, frames: &mut [FrameObservation], truth: &mut Vec<Vec3>, drift_mm: f32, x: f32, apart: f32) {
+        for (k, range) in [10usize..30, 30..50].into_iter().enumerate() {
+            let p = Vec3::new(x, 80.0, 10.0 + k as f32 * apart);
+            let drift = |f: usize| {
+                let t = f as f32 / frames.len() as f32;
+                pose(0.0, 0.0, 0.002 * t * drift_mm, Vec3::new(drift_mm * t, 0.3 * drift_mm * t, 0.0))
+            };
+            let id = map.add(drift(range.start).transform_point3(p), 6.0);
+            map.markers.iter_mut().find(|m| m.id == id).unwrap().observations = 6;
+            truth.push(p);
+            let seen: Vec<Vec3> = range.clone().map(|f| frames[f].pose.inverse().transform_point3(drift(f).transform_point3(p))).collect();
+            for (f, q) in range.zip(seen) {
+                frames[f].markers.push((id, q));
+            }
+        }
+    }
+
+    /// Review of markers-2: one pair of real stickers that never shares a picture stands in the
+    /// first joint trial of a loop closure. It disagrees by millimetres, and the 0.25 mm test
+    /// then took every judged pair out with it, the real doubles too: nothing joined.
+    #[test]
+    fn a_pair_of_real_stickers_does_not_stop_the_loop_doubles_joining() {
+        for seed in [7u64, 8, 9, 10] {
+            for drift in [5.0f32, 9.0] {
+                for apart in [4.0f32, 6.0, 10.0] {
+                    let (mut map, mut frames, mut truth, _) = scene_drifted_loop(seed, 24, 120, 7, drift, 4, 0.05);
+                    add_unseen_pair(&mut map, &mut frames, &mut truth, drift, 0.0, apart);
+                    let report = refine_map(&mut map, &mut frames, 2, 50);
+                    println!("seed {seed} drift {drift} apart {apart}: entries {}, joined {}, {} join rounds", map.len(), report.joined, report.join_rounds);
+                    assert_eq!(map.len(), 26, "seed {seed} drift {drift} apart {apart}: one entry per real sticker: {report:?}");
+                }
+            }
+        }
+    }
+
+    /// The same with four such pairs: dropped one trial each, they used up the budget of
+    /// rounds before the real doubles were tried alone.
+    #[test]
+    fn several_pairs_of_real_stickers_do_not_use_up_the_rounds() {
+        for seed in [7u64, 8, 9, 10] {
+            for drift in [5.0f32, 9.0] {
+                for apart in [6.0f32, 10.0] {
+                    let (mut map, mut frames, mut truth, _) = scene_drifted_loop(seed, 24, 120, 7, drift, 4, 0.05);
+                    for x in [-40.0f32, -20.0, 0.0, 20.0] {
+                        add_unseen_pair(&mut map, &mut frames, &mut truth, drift, x, apart);
+                    }
+                    let report = refine_map(&mut map, &mut frames, 2, 50);
+                    println!("seed {seed} drift {drift} apart {apart}: entries {}, joined {}, {} join rounds", map.len(), report.joined, report.join_rounds);
+                    assert_eq!(map.len(), 32, "seed {seed} drift {drift} apart {apart}: one entry per real sticker: {report:?}");
                 }
             }
         }
