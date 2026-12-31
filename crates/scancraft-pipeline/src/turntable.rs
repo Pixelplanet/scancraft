@@ -2568,6 +2568,8 @@ fn surface_hangs_below(points: &[Vec3], support: Plane, margin: f32, footprint: 
         below.retain(|&p| floor.plane.abs_distance(p) > 3.0);
     }
 
+    // A round rim marks a platter: what lies outside it stands beside the platter.
+    let rim = rim.or_else(|| disc_circle_fit(&patch.iter().map(|&p| flat(p)).collect::<Vec<_>>(), foot));
     let voxel = |p: Vec3| (p / HANG_CELL_MM).floor().as_ivec3();
     let mut under_it: HashMap<glam::IVec3, Vec<Vec3>> = HashMap::new();
     for &p in &below {
@@ -2580,7 +2582,6 @@ fn surface_hangs_below(points: &[Vec3], support: Plane, margin: f32, footprint: 
     while let Some(c) = open.pop() {
         let Some(found) = under_it.remove(&c) else { continue };
         hanging += found.iter().filter(|&&p| deep(p)).filter(|&&p| {
-            // Outside a round rim lies what stands beside the platter.
             rim.is_none_or(|(centre, r)| {
                 let distance = flat(p).distance(centre);
                 distance < r - 2.5 || (distance <= r && support.distance(p) < -40.0)
