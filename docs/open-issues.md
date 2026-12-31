@@ -1592,6 +1592,12 @@ do not exist there).
 - Storing a long marker map capture still refines on the window's thread, for seconds on captures
   of several minutes. The case-2 trials now share a budget of 100 rounds (markers-1); the first
   and the final refinement are as before.
+- **Walking round a still turntable counts as a turn** (review markers-3, dense modes, simulator):
+  after 90 degrees the table's stickers join the part's map, and the lowered plane is not raised
+  again. Asking for a clean turn about one fixed axis (commit `2e592990`, reverted) stopped that,
+  but then hand-held passes before a running turntable lost the verdict (plane lowered in 6 of 12
+  runs instead of 10): a hand's sway there is larger than the walk's. The ignored test
+  `walking_round_a_turntable_at_rest_is_no_turn` shows the fault.
 
 ### 4.11 Every scan mode done, then fine-tuned; test objects per tracking mode (user, 2026-12-12) — planned
 
