@@ -1589,6 +1589,9 @@ do not exist there).
   (`JOIN_CASE2_APART_MM`), and case 1's own limit (6 x RMS, at most 1 mm) takes 0.5-1 mm on noisy
   captures. That 0.25 mm limit is not yet checked on real captures: too tight would leave loop
   doubles standing.
+- **One pair of different stickers can still stop loop doubles from joining** (simulator): when
+  it ends under case 2's 1 mm side limit with its halves apart, all judged pairs of that trial
+  stay two (the safe direction, nothing warns). See "After the review" in the report.
 - Storing a long marker map capture still refines on the window's thread, for seconds on captures
   of several minutes. The case-2 trials now share a budget of 100 rounds (markers-1); the first
   and the final refinement are as before.
