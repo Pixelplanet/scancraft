@@ -217,6 +217,17 @@ pub(crate) struct JointHistory {
     pub(crate) agreed: bool,
 }
 
+impl JointHistory {
+    /// What stays true of the scene across a pause or a rebuild: what has been seen standing
+    /// still and how well the pass's pictures fit. Poses, motion, and how well the shape holds
+    /// are forgotten. Without the depth images of the earlier keyframes the still desk could
+    /// not be told from the object, and the fit could lock onto it.
+    pub(crate) fn keep_scene(self) -> Self {
+        let Self { support, background, misfit, references, .. } = self;
+        Self { support, background, misfit, references, ..Self::default() }
+    }
+}
+
 const HISTORY: usize = 50;
 /// How many decided frames [`Tracker::shape_holds`] looks back at: a side of a shaped part may be
 /// round.
@@ -622,7 +633,9 @@ impl Tracker {
         let (last_ms, last) = self.joint.last?;
         let (step, step_ms) = self.joint.step?;
         let since = self.frame_time_ms?.checked_sub(last_ms)?;
-        if since > STALE_POSE_MS.max(3 * step_ms) || step_ms == 0 {
+        // A step that spans a loss says nothing about how the platter turns now.
+        let valid = if step_ms > STALE_POSE_MS { STALE_POSE_MS } else { STALE_POSE_MS.max(3 * step_ms) };
+        if since > valid || step_ms == 0 {
             return None;
         }
         let steps = since as f32 / step_ms as f32;

@@ -20,7 +20,7 @@ use scancraft_driver::mock::{MockDevice, MockMotion, TurnProfile};
 use scancraft_driver::{ScanConfig, TrackingMode, TurntableMode};
 use scancraft_pipeline::color::ColourEstimatorStats;
 use scancraft_pipeline::{pipeline_with, ColourGeometryOptions, PipelineOptions, TurntableState};
-use scancraft_slam::{Tracker, TrackerConfig, TrackingState};
+use scancraft_slam::{JointVerdict, Tracker, TrackerConfig, TrackingState};
 use std::sync::Mutex;
 
 /// The prof table is process-wide: scene runs serialize on this lock so per-frame `take_report`
@@ -1560,4 +1560,85 @@ fn a_box_lost_after_going_on_by_shape_is_found_by_its_colour() {
     assert_eq!(wrong_keyframes(&run), 0);
     assert!(run.iter().all(|s| s.off <= 3.0), "placed wrongly");
     assert!(back > 10, "colour brings it back: {back} placed");
+}
+
+/// After Pause the fit still knows what stood still before it: the depth images of the earlier
+/// keyframes. Without them a pass with a large printed thing beside the turntable never found its
+/// way back after Resume.
+#[test]
+fn a_pause_beside_a_printed_thing_does_not_lose_the_pass() {
+    use scancraft_driver::mock::StillThing;
+    static BOARD: &[StillThing] = &[StillThing::Block { centre: [-110.0, 60.0, 60.0], half: [45.0, 5.0, 70.0], yaw_deg: 30.0 }];
+    let _guard = RUN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let config = color_config(TurntableMode::TurntableContinuous);
+    let mut motion = sc2_motion(1.5);
+    motion.vase_offset_mm = [0.0, 0.0];
+    motion.texture_cell_mm = 7.0;
+    motion.texture_contrast = 1.0;
+    motion.still_things = BOARD;
+    let options = PipelineOptions { colour_geometry: ColourGeometryOptions::for_capture_version(4).unwrap(), ..off() };
+    let mut pipeline = pipeline_with(&config, VASE_NEAR_MM, 280.0, &options).unwrap();
+    pipeline.force_turntable_no_support(None);
+    let mut tracker = Tracker::with_config(TrackerConfig { fusion_voxel_mm: 0.8, imu_to_sensor: Some(Quat::IDENTITY), ..TrackerConfig::default() });
+    let (mut worst, mut wrong, mut lost, mut tail, mut to_truth) = (0.0f32, 0, 0, 0, None);
+    for i in 1..=70u64 {
+        // Paused before picture 40 while the platter turns on by five pictures.
+        let mut k = i;
+        if i >= 40 {
+            if i == 40 {
+                tracker.note_pause();
+            }
+            k += 5;
+        }
+        let frame = MockDevice::scan_frame(&config, &motion, k);
+        let status = pipeline.process(&frame, &mut tracker).unwrap();
+        if status.state == TrackingState::Lost {
+            lost += 1;
+            tail += 1;
+            continue;
+        }
+        tail = 0;
+        let truth = MockDevice::scan_truth(&config, &motion, k).rotation;
+        let est = status.current_pose.rotation;
+        let off = (*to_truth.get_or_insert_with(|| truth * est.inverse()) * est).angle_between(truth).to_degrees();
+        worst = worst.max(off);
+        wrong += usize::from(off > 3.0 && status.keyframe.is_some());
+    }
+    println!("worst {worst:.2} deg, {wrong} wrong keyframes, {lost} lost ({tail} at the end)");
+    assert!(worst <= 3.0 && wrong == 0, "worst {worst} deg, {wrong} wrong keyframes");
+    assert!(tail == 0, "{lost} lost, {tail} at the end");
+}
+
+/// A picture whose pose nothing measured pins is followed, not placed: it must not colour the
+/// model either.
+#[test]
+fn a_followed_picture_is_not_recorded_for_the_model_colour() {
+    let _guard = RUN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut config = color_config(TurntableMode::TurntableContinuous);
+    config.color_texture = true;
+    let mut motion = sc2_motion(1.5);
+    motion.vase_offset_mm = [0.0, 0.0];
+    let options = PipelineOptions { colour_geometry: ColourGeometryOptions::for_capture_version(4).unwrap(), ..off() };
+    let mut pipeline = pipeline_with(&config, VASE_NEAR_MM, VASE_FAR_MM, &options).unwrap();
+    pipeline.force_turntable_no_support(None);
+    let mut tracker = Tracker::with_config(TrackerConfig { fusion_voxel_mm: 0.8, imu_to_sensor: Some(Quat::IDENTITY), ..TrackerConfig::default() });
+    let mut followed = Vec::new();
+    for i in 1..=60u64 {
+        let mut frame = MockDevice::scan_frame(&config, &motion, i);
+        if i > 10 && i % 3 == 0 {
+            // Noise, new in every picture: sharp enough to be recorded, nothing to match.
+            for (n, v) in frame.color.as_mut().unwrap().image.data.iter_mut().enumerate() {
+                *v = ((n as u64 / 3 ^ i << 32).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 56) as u8;
+            }
+        }
+        pipeline.process(&frame, &mut tracker).unwrap();
+        if tracker.last_fit().verdict == Some(JointVerdict::Followed) {
+            followed.push(frame.frame_index);
+        }
+    }
+    let recorded: Vec<u64> = pipeline.rgb_keyframes().iter().map(|k| k.depth_frame_index).collect();
+    println!("followed {followed:?}, recorded {recorded:?}");
+    assert!(!followed.is_empty() && !recorded.is_empty());
+    let both: Vec<u64> = recorded.iter().copied().filter(|i| followed.contains(i)).collect();
+    assert!(both.is_empty(), "pictures of followed frames were recorded: {both:?}");
 }

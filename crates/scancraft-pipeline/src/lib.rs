@@ -1672,7 +1672,9 @@ impl PassPipeline {
                 p.observe(frame, &status);
             }
         }
-        if let Some(c) = self.color.as_mut().filter(|_| fuse && !tracker.on_trial() && matches!(status.state, TrackingState::Tracking | TrackingState::Slow)) {
+        // A followed picture's pose is pinned by nothing it measured: it must not colour the model.
+        let followed = tracker.last_fit().verdict == Some(JointVerdict::Followed);
+        if let Some(c) = self.color.as_mut().filter(|_| fuse && !followed && !tracker.on_trial() && matches!(status.state, TrackingState::Tracking | TrackingState::Slow)) {
             // The colour camera is calibrated against the dot pair's frame, the pose is the `ir`
             // frame's (`SensorFrame::dots_to_ir`).
             let pose = frame.dots_to_ir.map_or(status.current_pose, |t| compose(&status.current_pose, &t));
