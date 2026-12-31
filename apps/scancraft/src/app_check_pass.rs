@@ -504,7 +504,7 @@ impl ScanCraftApp {
         };
         let outcome = prop.outcome;
         let return_gap_mm = outcome.return_gap();
-        let Some(tracker) = outcome.tracker else {
+        let Some(mut tracker) = outcome.tracker else {
             return;
         };
         // A preview computed from the old points would be applied to the new ones: drop it.
@@ -545,6 +545,10 @@ impl ScanCraftApp {
         // Again's Replace does.
         p.meta.table_cut = None;
         p.meta.object_set = false;
+        // (The new tracker holds the same frames: where their worlds start goes with them.)
+        if let Ok(old) = p.tracker.lock() {
+            tracker.carry_worlds(&old);
+        }
         let keyframes = KeyframeInfo::list(&tracker);
         let mask = super::track_again_ops::fresh_mask(&tracker, &p.meta);
         p.tracker = Arc::new(Mutex::new(tracker));
@@ -691,6 +695,10 @@ impl ScanCraftApp {
                 pic.sensor_pose = scancraft_align::compose(&turn, &pic.sensor_pose);
                 pic.camera_pose = pic.camera.world_from_color(&pic.sensor_pose);
             }
+        }
+        let mut tracker = tracker;
+        if let Ok(old) = p.tracker.lock() {
+            tracker.carry_worlds(&old);
         }
         let keyframes = KeyframeInfo::list(&tracker);
         p.tracker = Arc::new(Mutex::new(tracker));

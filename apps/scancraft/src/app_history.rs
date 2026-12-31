@@ -8,9 +8,32 @@
 //! state they had.
 
 use crate::app::{ScanCraftApp, Tone};
-use crate::model::{CaptureStep, History, JobResult, KeyframeInfo, PassSnapshot, Snapshot};
+use crate::app::ScanPass;
+use crate::project::AlignState;
+use crate::model::{history_seq, CaptureStep, History, JobResult, KeyframeInfo, PassSnapshot, Snapshot};
 
 pub(crate) const STILL_FINISHING: &str = "The last capture is still being finished: try again in a moment";
+
+/// Whether Continue Pass on `pass` starts in a new world: nothing is left to go on from.
+pub(crate) fn starts_a_new_world(pass: &ScanPass) -> bool {
+    pass.tracker.lock().is_ok_and(|t| !t.has_model() && t.keyframes().iter().all(|k| k.discarded))
+}
+
+/// Why `frame` of `pass` must stay discarded: it belongs to another start of the scan than what
+/// the pass goes on with. `capturing`: a capture of the pass runs or is paused.
+pub(crate) fn restore_refused(pass: &ScanPass, frame: u64, capturing: bool) -> Option<&'static str> {
+    let own = pass.meta.world_start_keyframe_id;
+    let t = pass.tracker.lock().ok()?;
+    let world = t.world_of(frame);
+    let mut kept = t.keyframes().iter().filter(|k| !k.discarded).peekable();
+    if kept.peek().is_some() {
+        return (!kept.any(|k| t.world_of(k.id) == world)).then_some("Cannot restore this frame: it belongs to another start of the scan than the kept frames");
+    }
+    // Nothing is kept. A running capture stores into its present world; without one, only frames
+    // stored since that world's start stand in the way.
+    let other = if capturing { world != t.world_start_keyframe_id() } else { frame < own && t.keyframes().iter().any(|k| k.id >= own) };
+    other.then_some("Cannot restore this frame: it belongs to another start of the scan")
+}
 
 /// Keyframes taken out by the still-background notice, kept separately from the flags in
 /// snapshots. The app owns this side table: a notice update records its ids here, and capture
@@ -19,17 +42,22 @@ pub(crate) const STILL_FINISHING: &str = "The last capture is still being finish
 ///
 /// The table must follow `History` across project/tab swaps. Clear a pass when its history and
 /// tracker are discarded and its ids can be reused; reset the whole table on a project change.
+///
+/// Each id keeps when the notice took it out ([`history_seq`]): a state taken before that does
+/// not know of it, a later one holds what the user did with the frame since.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct NoticeDiscards {
-    by_pass: std::collections::HashMap<u32, std::collections::HashSet<u64>>,
+    by_pass: std::collections::HashMap<u32, std::collections::HashMap<u64, u64>>,
 }
 
 impl NoticeDiscards {
-    /// Records only transitions caused by the notice. The caller must not add ids that were
-    /// already discarded by the user (or duplicate/unknown ids): those are not notice provenance.
+    /// Records the frames the notice takes out now: the ones it turns from kept to discarded,
+    /// and, when a world is voided, every discarded frame of it (none of them may come back into
+    /// the new one, whoever discarded it).
     pub(crate) fn record(&mut self, pass: u32, frames: &[u64]) {
         if !frames.is_empty() {
-            self.by_pass.entry(pass).or_default().extend(frames.iter().copied());
+            let now = history_seq();
+            self.by_pass.entry(pass).or_default().extend(frames.iter().map(|&f| (f, now)));
         }
     }
 
@@ -38,7 +66,12 @@ impl NoticeDiscards {
     }
 
     fn contains(&self, pass: u32, frame: u64) -> bool {
-        self.by_pass.get(&pass).is_some_and(|frames| frames.contains(&frame))
+        self.by_pass.get(&pass).is_some_and(|frames| frames.contains_key(&frame))
+    }
+
+    /// Whether the notice took the frame out after the state taken at `taken`.
+    fn after(&self, pass: u32, frame: u64, taken: u64) -> bool {
+        self.by_pass.get(&pass).and_then(|frames| frames.get(&frame)).is_some_and(|&at| taken < at)
     }
 }
 
@@ -100,8 +133,10 @@ impl History {
             p.frames = now.frames;
             p.rgb_keyframes = now.rgb_keyframes.clone();
             p.markers = now.markers.clone();
+            p.meta.world_start_keyframe_id = now.meta.world_start_keyframe_id;
+            p.meta.worlds = now.meta.worlds.clone();
             for k in &mut p.keyframes {
-                if notices.contains(pass, k.id) {
+                if notices.after(pass, k.id, p.taken) {
                     k.discarded |= now_flags.get(&k.id).copied().unwrap_or(false);
                 }
             }
@@ -174,46 +209,16 @@ impl History {
         None
     }
 
-    /// The newest listed flag on the redo branch (`History::jump` pushes the state being left,
-    /// so iteration order is newest first). Notice discards are not history steps, so an old
-    /// snapshot must not erase one; using the newest listed flag also lets a later explicit
-    /// Restore or Discard win over the notice.
-    fn newest_flag(&self, pass: u32, frame: u64) -> Option<bool> {
-        self.redo.iter().find_map(|s| {
-            s.passes
-                .iter()
-                .find(|p| p.id == pass)
-                .and_then(|p| p.keyframes.iter().find(|k| k.id == frame))
-                .map(|k| k.discarded)
-        })
-    }
-
-    /// The flag ahead of a restored state. Ordinary frames use the next state that knows them;
-    /// notice-provenance frames use the newest one, falling back to the capture-aware lookup.
-    fn ahead_flag(&self, pass: u32, frame: u64, notice: bool) -> Option<bool> {
-        if notice {
-            self.newest_flag(pass, frame).or_else(|| self.later_flag(pass, frame))
-        } else {
-            self.later_flag(pass, frame)
-        }
-    }
-
     /// What the tracker of a restored pass needs to be in the pass's state, or `None` when it is
-    /// (the pass then lists all the tracker's frames, also discarded ones added since). Only the
-    /// automatic notice ids in `notices` use the ahead flag; all other known frames keep the
-    /// snapshot's flag, so ordinary frame edits remain undoable.
+    /// (the pass then lists all the tracker's frames, also discarded ones added since). A frame
+    /// the notice took out after the state was taken stays out; every other frame keeps the
+    /// state's flag, so the user's own edits are undoable, also on frames the notice once took.
+    /// The present world's start goes back with the state.
     pub(crate) fn resync_with_notices(&self, p: &mut PassSnapshot, notices: &NoticeDiscards) -> Option<Resync> {
         let known: std::collections::HashMap<u64, bool> = p.keyframes.iter().map(|k| (k.id, k.discarded)).collect();
         let mut desired = known.clone();
-        let ahead: std::collections::HashMap<u64, bool> = known
-            .keys()
-            .filter(|id| notices.contains(p.id, **id))
-            .filter_map(|id| self.ahead_flag(p.id, *id, true).map(|discarded| (*id, discarded)))
-            .collect();
         for (id, discarded) in &mut desired {
-            if let Some(ahead) = ahead.get(id) {
-                *discarded = *ahead;
-            }
+            *discarded |= notices.after(p.id, *id, p.taken);
         }
         // The points of the state are of fewer frames than it has.
         // (An imported pass has no frames to make its points from.)
@@ -223,20 +228,10 @@ impl History {
         rebuild |= desired.iter().any(|(id, discarded)| known.get(id).is_some_and(|old| *old != *discarded));
         let mut differs = true;
         if let Ok(t) = p.tracker.try_lock() {
-            let current: std::collections::HashMap<u64, bool> = t.keyframes().iter().map(|k| (k.id, k.discarded)).collect();
-            // If no state ahead lists a notice frame, its live tracker flag is the newest
-            // evidence (and prevents a later automatic discard being resurrected).
-            for (id, discarded) in &mut desired {
-                if notices.contains(p.id, *id) && !ahead.contains_key(id) {
-                    if let Some(current) = current.get(id) {
-                        *discarded = *current;
-                    }
-                }
-            }
-            rebuild |= desired.iter().any(|(id, discarded)| known.get(id).is_some_and(|old| *old != *discarded));
             differs = t.keyframes().iter().any(|k| desired.get(&k.id).is_some_and(|d| *d != k.discarded));
+            differs |= t.world_start_keyframe_id() != p.meta.world_start_keyframe_id;
             for k in t.keyframes().iter().filter(|k| !known.contains_key(&k.id)) {
-                let discarded = self.ahead_flag(p.id, k.id, notices.contains(p.id, k.id)).unwrap_or(k.discarded);
+                let discarded = notices.after(p.id, k.id, p.taken) || self.later_flag(p.id, k.id).unwrap_or(k.discarded);
                 rebuild |= !discarded;
                 differs |= discarded != k.discarded;
                 desired.insert(k.id, discarded);
@@ -246,7 +241,7 @@ impl History {
             }
         }
         let flags = desired.into_iter().collect();
-        (differs || rebuild).then(|| Resync { pass: p.id, tracker: p.tracker.clone(), flags, rebuild })
+        (differs || rebuild).then(|| Resync { pass: p.id, tracker: p.tracker.clone(), flags, world_start: Some(p.meta.world_start_keyframe_id), rebuild })
     }
 }
 
@@ -255,6 +250,8 @@ pub struct Resync {
     pub pass: u32,
     pub tracker: crate::model::SharedTracker,
     pub flags: Vec<(u64, bool)>,
+    /// Where the present world of the state starts; `None`: leave the tracker's.
+    pub world_start: Option<u64>,
     /// The pass's points come from the tracker; otherwise the restored ones are already right.
     pub rebuild: bool,
 }
@@ -263,6 +260,9 @@ impl Resync {
     pub fn run(self, message: String) -> JobResult {
         match self.tracker.lock() {
             Ok(mut t) => {
+                if let Some(start) = self.world_start {
+                    t.set_world_start_keyframe_id(start);
+                }
                 t.set_discarded_many(&self.flags);
                 let points = self.rebuild.then(|| t.fused_points());
                 JobResult::Resynced { pass: self.pass, points, keyframes: KeyframeInfo::list(&t), message }
@@ -284,8 +284,9 @@ impl ScanCraftApp {
             0
         };
         let label = if continued { format!("Continue {}", self.pass_name(pass)) } else { "Scan".to_string() };
+        let new_world = continued && self.passes.iter().find(|p| p.id == pass).is_some_and(starts_a_new_world);
         let mut before = self.snapshot(&label);
-        before.capture = Some(CaptureStep { pass, from_frame, continued });
+        before.capture = Some(CaptureStep { pass, from_frame, continued, new_world });
         let mut dropped = self.history.push_capture(before);
         let live = self.snapshot("").blocks();
         dropped.extend(self.history.trim(&live));
@@ -328,6 +329,7 @@ impl ScanCraftApp {
     /// [`Self::settle_capture_step`] with the notice ids collected while the capture ran. The app
     /// calls this variant once it stores those ids in its side table.
     pub(crate) fn settle_capture_step_with_notices(&mut self, pass: u32, notices: &NoticeDiscards) {
+        self.put_back_emptied_world(pass);
         let now = self.snapshot("");
         let Some(p) = now.passes.iter().find(|p| p.id == pass) else {
             self.history.drop_capture(pass, true);
@@ -352,6 +354,77 @@ impl ScanCraftApp {
         let reason = format!("{} has new frames", self.pass_name(pass));
         self.passes_changed(&[pass], &reason);
         self.history.drop_results_of_a_pause(pass, &self.project.unread.outputs);
+    }
+
+    /// A Continue that stored no frame in the new world it started (or that the notice marked)
+    /// leaves the pass in the world of before: its pictures, that world's start and its place in
+    /// the project.
+    fn put_back_emptied_world(&mut self, pass: u32) {
+        let Some(before) = self.history.before_capture(pass) else { return };
+        let Some(step) = before.capture.filter(|c| c.continued) else { return };
+        let Some(was) = before.passes.iter().find(|b| b.id == pass) else { return };
+        let Some(live) = self.passes.iter_mut().find(|p| p.id == pass) else { return };
+        let start = was.meta.world_start_keyframe_id;
+        {
+            let Ok(mut t) = live.tracker.lock() else { return };
+            if t.keyframes().iter().any(|k| k.id >= step.from_frame) || !(step.new_world || start < t.world_start_keyframe_id()) {
+                return;
+            }
+            t.set_world_start_keyframe_id(start);
+            live.meta.take_worlds(&t);
+        }
+        live.rgb_keyframes = was.rgb_keyframes.clone();
+        let (alignment, included) = (was.meta.alignment, was.meta.included);
+        // (Not a second reference, if another pass has become it meanwhile.)
+        if alignment != AlignState::Reference || !self.passes.iter().any(|p| p.id != pass && p.meta.alignment == AlignState::Reference) {
+            if let Some(live) = self.passes.iter_mut().find(|p| p.id == pass) {
+                live.meta.alignment = alignment;
+                live.meta.included = included;
+            }
+        }
+    }
+
+    /// Whether `pass`'s last capture continued it and it stores frames: such a pass is kept even
+    /// without a point, its frames can be restored.
+    pub(crate) fn continued_with_frames(&self, pass: u32) -> bool {
+        self.history.before_capture(pass).and_then(|s| s.capture).is_some_and(|c| c.continued)
+            && self.passes.iter().find(|p| p.id == pass).is_some_and(|p| p.tracker.try_lock().map_or(!p.keyframes.is_empty(), |t| !t.keyframes().is_empty()))
+    }
+
+    /// What an empty pass is kept for, in words.
+    pub(crate) fn kept_for(&self, pass: Option<u32>) -> &'static str {
+        let recorded = self.passes.iter().find(|p| Some(p.id) == pass).is_none_or(ScanCraftApp::recorded);
+        if recorded {
+            "its raw recording"
+        } else {
+            "its discarded frames"
+        }
+    }
+
+    /// The notice voided the pass's world: none of the frames of this capture that are out now
+    /// may come back into the new one, whoever took them out. (Earlier captures' frames stay the
+    /// undo history's: undoing past this capture brings them back.)
+    pub(crate) fn note_voided_world(&mut self, pass: u32) {
+        let Some(from) = self.history.before_capture(pass).and_then(|s| s.capture).map(|c| c.from_frame) else { return };
+        let Some(p) = self.passes.iter().find(|p| p.id == pass) else { return };
+        let out: Vec<u64> = p.keyframes.iter().filter(|k| k.discarded && k.id >= from).map(|k| k.id).collect();
+        self.notice_discards.record(pass, &out);
+    }
+
+    /// What the scan worker says it took out over the whole session: the part of it that never
+    /// arrived is recorded now. A frame the user has restored since is left alone (`listed`: the
+    /// pass's frame list is the tracker's now, not an older copy).
+    pub(crate) fn note_notice_left(&mut self, pass: u32, frames: &[u64], voided: bool, listed: bool) {
+        let Some(p) = self.passes.iter().find(|p| p.id == pass) else { return };
+        let lost: Vec<u64> = frames
+            .iter()
+            .copied()
+            .filter(|id| !self.notice_discards.contains(pass, *id) && !(listed && p.keyframes.iter().any(|k| k.id == *id && !k.discarded)))
+            .collect();
+        self.notice_discards.record(pass, &lost);
+        if voided {
+            self.note_voided_world(pass);
+        }
     }
 
     /// Refuses to delete pass `pass` (`None`: all) while its last frames are still being worked in:
@@ -473,6 +546,7 @@ mod tests {
             rgb_keyframes: Vec::new(),
             markers: Vec::new(),
             unfinished,
+            taken: 0,
         }
     }
 
@@ -498,6 +572,7 @@ mod tests {
             pass: PASS,
             from_frame: 0,
             continued: false,
+            new_world: false,
         }
     }
 
@@ -533,28 +608,34 @@ mod tests {
         );
     }
 
+    /// A state taken after the notice holds what the user did with the frame since: undoing a
+    /// later Restore or Discard gives that back. One taken before it does not know the notice.
     #[test]
-    fn later_explicit_restore_or_discard_wins_over_notice_provenance() {
-        for (before, after, expected, choice) in [
-            (true, false, false, "restore"),
-            (false, true, true, "discard"),
+    fn only_states_from_before_the_notice_are_overruled_by_it() {
+        for (taken_after, before, after, expected, case) in [
+            (true, true, false, true, "undo of a restore"),
+            (true, false, true, false, "undo of a discard of a restored frame"),
+            (false, false, false, true, "a state from before the notice, the frame restored since"),
         ] {
             let mut history = History::default();
             history.undo.push(Snapshot {
                 capture: Some(capture()),
                 ..Default::default()
             });
-            history.undo.push(state(&[(2, before)], true, None));
             let mut notices = NoticeDiscards::default();
             notices.record(PASS, &[2]);
+            let mut older = state(&[(2, before)], true, None);
+            if taken_after {
+                older.passes[0].taken = history_seq();
+            }
+            history.undo.push(older);
             let now = pass(&[(2, after)], false);
             history.finish_capture_states(PASS, &now, &notices);
 
-            // `after` is the later explicit user choice, now the newest state on redo.
             let current = state(&[(2, after)], false, None);
             let mut restored = history.jump(current, -1).expect("undo to the older snapshot");
             let resync = history.resync_with_notices(&mut restored.passes[0], &notices).expect("resync");
-            assert_eq!(sorted(resync.flags), vec![(2, expected)], "later explicit {choice} must win");
+            assert_eq!(sorted(resync.flags), vec![(2, expected)], "{case}");
         }
     }
 }

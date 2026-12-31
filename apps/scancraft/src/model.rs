@@ -1101,6 +1101,8 @@ pub struct CaptureStep {
     pub from_frame: u64,
     /// Continue Pass; otherwise the capture made the pass.
     pub continued: bool,
+    /// A continued pass with neither a model nor a kept frame: the capture starts a new world.
+    pub new_world: bool,
 }
 
 impl Default for Snapshot {
@@ -1189,6 +1191,14 @@ pub struct PassSnapshot {
     /// Recorded while the pass was being captured: the tracker may have more frames than `layer`
     /// shows.
     pub unfinished: bool,
+    /// When the state was taken ([`history_seq`]): a notice discard after that is not in it.
+    pub taken: u64,
+}
+
+/// A number that only grows: what of two things in the undo history's life came first.
+pub fn history_seq() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Undo history: the states before each action (oldest first) and, after an undo, the states
@@ -1504,6 +1514,7 @@ mod tests {
             rgb_keyframes: Vec::new(),
             markers: Vec::new(),
             unfinished: false,
+            taken: 0,
         }
     }
 
@@ -1555,7 +1566,7 @@ mod tests {
     /// capture's own: a late worker of an earlier pass must not clear the list of the new one.
     #[test]
     fn only_the_newest_capture_drops_what_it_set_aside() {
-        let capture = |pass| Snapshot { capture: Some(CaptureStep { pass, from_frame: 0, continued: false }), ..Default::default() };
+        let capture = |pass| Snapshot { capture: Some(CaptureStep { pass, from_frame: 0, continued: false, new_world: false }), ..Default::default() };
         let mut h = History::default();
         h.push_capture(capture(1));
         h.push(Snapshot { label: "x".into(), ..Default::default() });

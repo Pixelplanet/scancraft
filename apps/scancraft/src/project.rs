@@ -489,12 +489,21 @@ pub struct PassMeta {
     /// Keyframes with smaller ids were stored in an ended world frame and cannot be restored into
     /// this pass (`notice-core` #5).
     pub world_start_keyframe_id: u64,
+    /// Which world each stored frame belongs to (`Tracker::worlds`), for the save.
+    pub worlds: Vec<(u64, u64)>,
     /// Entries of the saved `scan_config` this version does not understand (made by a later one):
     /// written back as they are.
     pub kept_config: Vec<(String, serde_json::Value)>,
 }
 
 impl PassMeta {
+    /// Takes where the present world starts, and which frame belongs to which, from the pass's
+    /// tracker.
+    pub fn take_worlds(&mut self, tracker: &Tracker) {
+        self.world_start_keyframe_id = tracker.world_start_keyframe_id();
+        self.worlds = tracker.worlds().to_vec();
+    }
+
     /// The unread part `part` of the pass, if it has one.
     fn unread_part(&self, part: Part) -> Option<&UnreadPart> {
         self.unread.iter().find(|u| u.part == part)
@@ -542,6 +551,7 @@ impl PassMeta {
             pass_checked: None,
             unread: Vec::new(),
             world_start_keyframe_id: 0,
+            worlds: Vec::new(),
             kept_config: Vec::new(),
             scan_config,
         }
@@ -1534,6 +1544,10 @@ fn write_project(
                     WORLD_START_KEYFRAME_FIELD.to_string(),
                     if p.meta.world_start_keyframe_id > 0 { p.meta.world_start_keyframe_id.into() } else { serde_json::Value::Null },
                 );
+                other.insert(
+                    WORLDS_FIELD.to_string(),
+                    if p.meta.worlds.is_empty() { serde_json::Value::Null } else { serde_json::json!(p.meta.worlds) },
+                );
                 other
             },
         });
@@ -1828,6 +1842,7 @@ pub fn load_readable(path: &Path) -> Result<(StoredProject, Unread), String> {
                 tracked_again: record.other.get(TRACKED_AGAIN_FIELD).and_then(|v| serde_json::from_value(v.clone()).ok()),
                 pass_checked: record.other.get(CHECKED_FIELD).and_then(|v| serde_json::from_value(v.clone()).ok()),
                 world_start_keyframe_id: record.other.get(WORLD_START_KEYFRAME_FIELD).and_then(|v| v.as_u64()).unwrap_or(0),
+                worlds: record.other.get(WORLDS_FIELD).and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default(),
                 object_set: record.other.get(OBJECT_SET_FIELD).and_then(|v| v.as_bool()).unwrap_or(false)
                     && match edit.as_deref() {
                         Some(e) => record.other.get(OBJECT_SET_SURFACE_FIELD).and_then(|v| v.as_str()) == Some(surface_fingerprint(e).as_str()),
@@ -1975,6 +1990,10 @@ pub const TRACK_BASIS_FIELD: &str = "track_basis";
 /// The pass field that holds the first keyframe id of the present world frame
 /// ([`PassMeta::world_start_keyframe_id`]), or `null`. Optional; older files have none.
 pub const WORLD_START_KEYFRAME_FIELD: &str = "world_start_keyframe_id";
+
+/// `(first frame id, world)` pairs ([`PassMeta::worlds`]), or `null`. Optional: without it only
+/// the present world's start is known.
+pub const WORLDS_FIELD: &str = "frame_worlds";
 
 /// The pass field that holds a turntable pass's capture volume in the pass's own frame
 /// ([`PassMeta::turntable_region`]), or `null`. Optional; older files have none.
@@ -2289,6 +2308,9 @@ pub fn rebuild(mut stored: StoredPass) -> LoadedPass {
     let kfs = std::mem::take(&mut stored.keyframes).into_iter().map(Keyframe::from_data).collect();
     let mut tracker = Tracker::from_keyframes(config, kfs);
     tracker.set_world_start_keyframe_id(stored.meta.world_start_keyframe_id);
+    if !stored.meta.worlds.is_empty() {
+        tracker.set_worlds(stored.meta.worlds.clone());
+    }
     tracker.set_place_frames(std::mem::take(&mut stored.places));
     let own = match (&stored.edit, &stored.surface) {
         (Some(edit), _) => edit.points.clone(),
