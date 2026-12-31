@@ -189,6 +189,9 @@ struct SceneMarker {
 ///   ([`SceneSplit::set_pose`]).
 /// - They turn with the object if that stays so over [`BASE_TURN_DEG`]. Less is no proof: a scanner
 ///   held in the hand moves around a turntable that has not started yet by 30 degrees (simulator).
+///   Further is none either if the scanner's motion against them is no clean turn about one fixed
+///   axis: a hand walking round a still turntable keeps neither its height nor its lean. (One that
+///   does cannot be told from a turn by the markers alone.)
 #[derive(Debug, Clone, Default)]
 struct BaseLayer {
     /// Markers down to this far below the top turn with the object, mm.
@@ -203,6 +206,12 @@ struct BaseLayer {
     missed: u32,
     /// Frames in a row that show the top's markers neither at rest nor moving.
     unsure: u32,
+    /// The turn alone: the scene pose it is measured from, the frames since, the axis it turns
+    /// about (from [`BASE_AXIS_DEG`] on) and the frames in a row that turn otherwise.
+    turn_start: Option<Transform>,
+    turn_frames: u32,
+    turn_axis: Option<Vec3>,
+    impure: u32,
     votes_turns: u32,
     votes_still: u32,
     /// world <- table frame, from each frame that measured both the object and the set: constant for
@@ -221,6 +230,13 @@ const BASE_TURN_DEG: f32 = 90.0;
 const BASE_FRAMES: u32 = 15;
 /// Frames in a row that must agree.
 const BASE_VOTES: u32 = 3;
+/// From this turn on, degrees, the scanner's motion against the set must be a turn about one fixed
+/// axis ...
+const BASE_AXIS_DEG: f32 = 45.0;
+/// ... within this of the first such axis, degrees, ...
+const BASE_AXIS_TOL_DEG: f32 = 2.0;
+/// ... with no more than this along it, mm.
+const BASE_SLIDE_MM: f32 = 5.0;
 /// Markers on the top that must be at rest against the set.
 const TOP_MARKERS: usize = 2;
 /// Markers a rigid set needs for a pose of its own.
@@ -669,10 +685,12 @@ impl SceneSplit {
             if top.len() >= TOP_MARKERS {
                 base.start = Some(self.pose);
                 base.top = top;
+                (base.turn_start, base.turn_frames, base.turn_axis, base.impure) = (Some(self.pose), 0, None, 0);
             }
             return;
         };
         base.frames += 1;
+        base.turn_frames += 1;
         let nearest = |p: &Vec3| base.top.iter().map(|q| q.distance(*p)).fold(f32::INFINITY, f32::min);
         let still = top.iter().filter(|p| nearest(p) <= DECIDE_STILL_MM).count();
         let moved = top.iter().filter(|p| nearest(p) >= DECIDE_BASELINE_MM).count();
@@ -680,7 +698,24 @@ impl SceneSplit {
         base.at_rest = still >= 1 && still + new == top.len() && new <= still;
         // The turn about the turntable's axis alone: a tilt of the scanner says nothing.
         let axis = self.pose.rotation * (guess.rotation.conjugate() * region.normal);
-        let turned = turn_about(axis, self.pose.rotation * start.rotation.conjugate()).to_degrees() >= BASE_TURN_DEG && base.frames >= BASE_FRAMES;
+        let from = base.turn_start.unwrap_or(start);
+        let turn = self.pose.rotation * from.rotation.conjugate();
+        let angle = turn_about(axis, turn).to_degrees();
+        let mut clean = true;
+        if angle >= BASE_AXIS_DEG {
+            let mut own = turn.xyz().normalize_or_zero();
+            let first = *base.turn_axis.get_or_insert(own);
+            if own.dot(first) < 0.0 {
+                own = -own;
+            }
+            clean = own.angle_between(first).to_degrees() <= BASE_AXIS_TOL_DEG && own.dot(self.pose.translation - from.translation).abs() <= BASE_SLIDE_MM;
+        }
+        base.impure = if clean { 0 } else { base.impure + 1 };
+        let turned = clean && angle >= BASE_TURN_DEG && base.turn_frames >= BASE_FRAMES;
+        if base.impure >= BASE_VOTES {
+            // The turn is measured anew from here; the set stays undecided.
+            (base.turn_start, base.turn_frames, base.turn_axis, base.impure) = (Some(self.pose), 0, None, 0);
+        }
         // At rest against the top's markers: new ones that come into view belong to it as well.
         let at_rest = still >= TOP_MARKERS && moved < still;
         base.votes_turns = if at_rest && turned { base.votes_turns + 1 } else { 0 };
@@ -693,6 +728,7 @@ impl SceneSplit {
         if base.unsure >= BASE_FRAMES {
             // Other markers are in view on the top than at the start: compare with those from here on.
             (base.start, base.frames, base.unsure) = (None, 0, 0);
+            (base.turn_start, base.turn_frames, base.turn_axis, base.impure) = (None, 0, None, 0);
             return;
         }
         if base.votes_turns < BASE_VOTES && base.votes_still < BASE_VOTES {
@@ -1124,9 +1160,15 @@ mod tests {
 
         /// The zones of the top's and of the low stickers, and the true world <- sensor.
         fn see(&mut self, top: f32, low: f32, scanner: f32) -> (Vec<Zone>, Vec<Zone>, Transform) {
+            self.see_held(top, low, scanner, 0.0, 0.0)
+        }
+
+        /// [`see`](Self::see) with a scanner held in the hand: `lift` mm higher and leant by `lean`
+        /// degrees.
+        fn see_held(&mut self, top: f32, low: f32, scanner: f32, lift: f32, lean: f32) -> (Vec<Zone>, Vec<Zone>, Transform) {
             self.frame += 1;
             let turn = |deg: f32| glam::Quat::from_rotation_z(deg.to_radians());
-            let room = Transform::from_rotation_translation(turn(scanner), Vec3::Z * 300.0);
+            let room = Transform::from_rotation_translation(turn(scanner) * glam::Quat::from_rotation_x(lean.to_radians()), Vec3::Z * (300.0 + lift));
             let seen = |points: Vec<Vec3>, deg: f32| points.into_iter().map(move |p| room.inverse().transform_point3(turn(deg) * p)).collect::<Vec<_>>();
             let truth = compose(&Transform::from_rotation_translation(turn(-top), Vec3::ZERO), &room);
             let markers = [seen(Self::top(), top), seen(Self::low(), low)].concat();
@@ -1155,7 +1197,11 @@ mod tests {
             }
         }
         for k in 29..36 {
+            let undecided = layers.split.base_undecided();
             layers.see(3.0 * k as f32, 3.0 * k as f32, 0.0);
+            if undecided && !layers.split.base_undecided() {
+                println!("the verdict falls at frame {k}");
+            }
         }
         assert!(layers.split.base_turns() && !layers.split.base_undecided());
         let joining = layers.split.take_joining();
@@ -1194,6 +1240,36 @@ mod tests {
         assert!(layers.split.base_undecided() && !layers.split.base_turns(), "nothing is decided yet");
         for k in 1..40 {
             let (_, low, truth) = layers.see(2.0 * k as f32, 0.0, 20.0 * (8.0 + k as f32 * 0.1).sin());
+            assert!(low.iter().all(|z| *z == Zone::Static), "frame {k} of the turn: {low:?}");
+            if let Some(pose) = layers.split.set_pose() {
+                assert!(rotation_delta(&pose, &truth).to_degrees() < 1.0, "frame {k} of the turn");
+            }
+        }
+        assert!(!layers.split.base_undecided() && !layers.split.base_turns(), "the table's");
+    }
+
+    /// Review markers-3: the turntable has not started, and the user walks 120 degrees round it.
+    /// Against the scanner everything turns, but a hand keeps neither its height nor its lean over
+    /// 90 degrees, so it is no turn about one fixed axis and decides nothing. (A walk at exactly one
+    /// height and lean looks like a turn, from the markers alone.)
+    #[test]
+    fn walking_round_a_turntable_at_rest_is_no_turn() {
+        let mut layers = Layers::new();
+        let held = |k: i32| {
+            let a = k as f32 * std::f32::consts::TAU / 30.0;
+            (20.0 * a.sin(), 4.0 * (2.0 * a).sin())
+        };
+        for k in 0..=60 {
+            let (lift, lean) = held(k);
+            let (_, low, _) = layers.see_held(0.0, 0.0, 2.0 * k as f32, lift, lean);
+            assert!(low.iter().all(|z| *z == Zone::Static), "frame {k} of the walk: {low:?}");
+            assert!(!layers.split.base_turns(), "frame {k} of the walk: walking was taken for turning");
+        }
+        assert!(layers.split.take_joining().is_empty());
+        // Now the turntable starts.
+        let (lift, lean) = held(60);
+        for k in 1..60 {
+            let (_, low, truth) = layers.see_held(2.0 * k as f32, 0.0, 120.0, lift, lean);
             assert!(low.iter().all(|z| *z == Zone::Static), "frame {k} of the turn: {low:?}");
             if let Some(pose) = layers.split.set_pose() {
                 assert!(rotation_delta(&pose, &truth).to_degrees() < 1.0, "frame {k} of the turn");
