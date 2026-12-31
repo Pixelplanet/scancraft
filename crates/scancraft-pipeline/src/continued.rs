@@ -8,9 +8,9 @@ use crate::TurntableRegion;
 use glam::{IVec2, IVec3, Vec2, Vec3};
 use std::collections::{HashMap, HashSet};
 
-/// A support stands square to the pass's own axis within this. The axis inferred from a first
-/// session of 40 degrees is under 1 degree off in the simulator, a platter fitted to one frame
-/// under 5; faces of a part that were taken for one stood 12 to 22 degrees off.
+/// A support stands square to the pass's own axis within this. In the simulator the axis inferred
+/// from a first session of 40 degrees is under 1 degree off and the sloped face of the test part
+/// stands 22 degrees off; the tests allow a fitted platter 5.
 const MAX_AXIS_TILT_DEG: f32 = 10.0;
 /// Share of the pass's surface above the contact band that the support's volume may leave out, or
 /// that may lie under its plane: noise and a few strays.
