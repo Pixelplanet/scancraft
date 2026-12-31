@@ -1505,8 +1505,7 @@ pub async fn scan_worker_in(
     if let Some((c, seg)) = capture.as_ref() {
         if let Ok(mut log) = c.lock() {
             log.left = Some(crate::capture::LeftByWorker {
-                pictures: pipeline.color.as_mut().map(|c| c.take_keyframes()).unwrap_or_default(),
-                pictures_voided: carried_still_background.session_rgb_voided,
+                pictures: pipeline.color.as_mut().map(|c| c.take_keyframes()),
                 track_basis: reported_basis,
                 turntable_region: reported_turntable_region,
             });
@@ -1525,15 +1524,13 @@ pub async fn scan_worker_in(
     reason
 }
 
-/// Still-background state carried by the worker and, for a void, its final handoff.
+/// Still-background state carried by the worker across updates.
 #[derive(Default)]
 struct CarriedStillBackground {
     /// Keyframe ids the notice took out of the pass.
     discarded: Vec<u64>,
-    /// The world frame started over: every earlier colour keyframe is void. Latched until taken.
+    /// The world frame started over: every colour keyframe of this session is void. Latched until taken.
     rgb_voided: bool,
-    /// Whether this session ever voided its pictures, retained after the live update is taken.
-    session_rgb_voided: bool,
     /// Pictures taken at poses the notice took back: (time, depth frame index).
     rgb_dropped: Vec<(u64, u64)>,
 }
@@ -1572,7 +1569,6 @@ impl CarriedStillBackground {
             self.rgb_dropped.clear();
             carried_points.clear();
             self.rgb_voided = true;
-            self.session_rgb_voided = true;
         }
         carried_rgb_keyframes.retain(|k| !dropped.contains(&(k.timestamp_ms, k.depth_frame_index)));
         self.rgb_dropped.extend(dropped);
@@ -2014,7 +2010,6 @@ mod tests {
         assert!(carried.rgb_voided, "the void stays latched until an update takes it");
         assert_eq!((points.len(), pictures.len()), (1, 1), "a later empty drain clears nothing else");
         assert!(std::mem::take(&mut carried.rgb_voided));
-        assert!(carried.session_rgb_voided, "the final handoff remembers a delivered void");
     }
 
     #[test]

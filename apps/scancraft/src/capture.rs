@@ -75,11 +75,8 @@ pub struct LiveRecording {
 /// updates, and Stop drops the updates still on their way.
 #[derive(Debug, Default, Clone)]
 pub struct LeftByWorker {
-    /// Every colour picture of the session.
-    pub pictures: Vec<scancraft_color::RgbKeyframe>,
-    /// Whether the session voided the pass's existing pictures, making the session baseline zero.
-    /// Unlike the live update's flag, this stays with the final handoff after that update was delivered.
-    pub pictures_voided: bool,
+    /// Every remaining colour picture of the session (`None` when the worker had no colour recorder).
+    pub pictures: Option<Vec<scancraft_color::RgbKeyframe>>,
     /// What the pass's model was made on (`PassMeta::track_basis`).
     pub track_basis: Option<scancraft_io::live_mask::TrackBasis>,
     /// `PassMeta::turntable_region`.
@@ -87,13 +84,14 @@ pub struct LeftByWorker {
 }
 
 impl LeftByWorker {
-    /// Replaces the session's pictures with the worker's complete remaining list. `before`: the
-    /// pictures it had when the session began, unless the session voided them.
+    /// Replaces the session's pictures (`pictures[before..]`) with the worker's complete remaining
+    /// list when the worker had a colour recorder. Earlier sessions (`pictures[..before]`) stay.
     pub fn give(self, before: usize, pictures: &mut Vec<scancraft_color::RgbKeyframe>, meta: &mut crate::project::PassMeta) {
         meta.track_basis = self.track_basis.or(meta.track_basis);
         meta.turntable_region = self.turntable_region.or(meta.turntable_region);
-        pictures.truncate(if self.pictures_voided { 0 } else { before });
-        for mut view in self.pictures {
+        let Some(session_pictures) = self.pictures else { return };
+        pictures.truncate(before);
+        for mut view in session_pictures {
             view.id = pictures.len() as _;
             pictures.push(view);
         }
@@ -677,8 +675,8 @@ mod left_by_worker_tests {
         timestamps.iter().enumerate().map(|(id, &t)| picture(id as u64, t)).collect()
     }
 
-    fn left(pictures: Vec<scancraft_color::RgbKeyframe>, pictures_voided: bool) -> LeftByWorker {
-        LeftByWorker { pictures, pictures_voided, ..Default::default() }
+    fn left(pictures: Option<Vec<scancraft_color::RgbKeyframe>>) -> LeftByWorker {
+        LeftByWorker { pictures, ..Default::default() }
     }
 
     fn meta() -> crate::project::PassMeta {
@@ -703,34 +701,42 @@ mod left_by_worker_tests {
             picture.id = 100 + i as u64;
         }
 
-        left(remaining, false).give(before, &mut app, &mut meta());
+        left(Some(remaining)).give(before, &mut app, &mut meta());
 
         // Earlier sessions stay; every remaining worker picture appears once with a fresh id.
         assert_state(&app, &[(0, 10), (1, 11), (2, 20), (3, 21), (4, 24)]);
     }
 
     #[test]
-    fn case_b_delivered_void_update_does_not_duplicate_the_new_world_pictures() {
-        // The app already cleared the old world and took two pictures of the new one.
-        let before = 4;
-        let mut app = pictures(&[30, 31]);
-        let remaining = pictures(&[30, 31, 32]);
+    fn case_b_ended_world_pictures_are_replaced_even_when_void_update_was_dropped() {
+        // First session (before = 0): app received [1, 2] before start_over(); Stop dropped the
+        // void update while the new world captured [10, 11, 12].
+        let mut app = pictures(&[1, 2]);
+        let remaining = pictures(&[10, 11, 12]);
 
-        left(remaining, true).give(before, &mut app, &mut meta());
+        left(Some(remaining)).give(0, &mut app, &mut meta());
 
-        assert_state(&app, &[(0, 30), (1, 31), (2, 32)]);
+        assert_state(&app, &[(0, 10), (1, 11), (2, 12)]);
     }
 
     #[test]
-    fn case_c_undelivered_void_update_still_clears_the_old_world() {
-        // Stop dropped the void update, so the app still has earlier sessions and the old suffix.
+    fn case_c_continue_pass_preserves_earlier_sessions_and_does_not_duplicate() {
+        // Continued session (before = 2): earlier session's [10, 11] stay, current session's
+        // live [30, 31] are replaced cleanly by the worker's [30, 31, 32] without duplication.
         let before = 2;
-        let mut app = pictures(&[10, 11, 20, 21]);
-        let remaining = pictures(&[30, 31]);
+        let mut app = pictures(&[10, 11, 30, 31]);
+        let remaining = pictures(&[30, 31, 32]);
 
-        left(remaining, true).give(before, &mut app, &mut meta());
+        left(Some(remaining)).give(before, &mut app, &mut meta());
 
-        assert_state(&app, &[(0, 30), (1, 31)]);
+        assert_state(&app, &[(0, 10), (1, 11), (2, 30), (3, 31), (4, 32)]);
+    }
+
+    #[test]
+    fn worker_without_colour_recorder_leaves_existing_pictures_alone() {
+        let mut app = pictures(&[10, 11]);
+        left(None).give(2, &mut app, &mut meta());
+        assert_state(&app, &[(0, 10), (1, 11)]);
     }
 
     #[test]
@@ -738,7 +744,7 @@ mod left_by_worker_tests {
         let before = 2;
         let mut original = pictures(&[10, 11, 20, 21, 22]);
         let mut copied = original.clone();
-        let left = left(pictures(&[20, 21, 24]), false);
+        let left = left(Some(pictures(&[20, 21, 24])));
         let mut original_meta = meta();
         let mut copied_meta = meta();
 
