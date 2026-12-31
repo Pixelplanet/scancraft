@@ -889,6 +889,10 @@ for this test. The markers stayed on the turntable when the part moved.
   Find Table missed R1's turntable after the table was cut away. Pick Surface found it.
   Hand tools ([report](reports/2026-12-22-manual-align-tools.md) §12): a drifted Move / Turn fit on a
   bare perforated plate can still read Good, folds can hide in noise, and Flip is slow on large passes.
+  Since 2026-12-31 ([report](reports/2026-12-31-fix-app.md)) a turn of 45° or more typed into Move /
+  Turn has the old placement as a rival, and a weak hold stays while a hand fit ends within 20° / 25 mm
+  (also in Two Sides). **To measure on real passes:** right half turns that now read Ambiguous, the time
+  of Apply, and amber on passes moved onto the right place.
 - **Half turns of nearly symmetric parts, 2026-12-30** ([report](reports/2026-12-29-align-honest.md), branch
   `agent/align-honest`): when each pass misses one end, the part turned by 180 degrees can overlap more than
   the right placement and read Good. A Good rival that fits the shared surface as closely now makes the
@@ -1902,6 +1906,10 @@ Left open:
   succeed and leave exactly its own files. **Open:** equivalent per-operation stop/fail matrices for
   the app's ZIP rewrite and raw-copy sequences, and re-measuring the tester's real 15-pass session
   in the app.
+  Since 2026-12-31 ([report](reports/2026-12-31-fix-app.md)) a save or bundle write that fails on a
+  full drive says so, with the free room and what to do; the copies of raw recordings and pass folders
+  before a save do not have that sentence yet. **Open:** try it, and a switched-off network folder
+  during a capture, on Windows.
 
 ### 4.19 Hybrid HD, handheld: what the 2026-12-26 test scans showed (2026-12-26) — open
 
@@ -2208,3 +2216,15 @@ the measurements in the report. `honest_scenes_stay_quiet` now classifies every 
 broken of 24 Full-field HD rows, zero alarms, zero changed) and the gated-off Hybrid row no longer counts as evidence;
 the fast-turn test's near-scene bound is per-case (noticed, or zero wrong frames, or the one pinned near-vase seed-1
 miss at 14 wrong).
+
+### 4.30 Left out of the 2026-12-31 repair plan ([report](reports/2026-12-31-fix-app.md)) — open
+
+- A save never reports success while a file it had to remove stays (pinned by tests; nothing is lost).
+- An interrupted bundle recovery keeps its copy; cleaning it up needs new state in the tab and the
+  working folder.
+- A speed fix in Windows code that could not be run.
+- Flatten by the normal rule would leave the steep sides of a bump standing: not changed.
+- Two Sides does not carry "contested" over (needs a new field).
+- The memory estimate of old trackers in the history is coarse; steps drop later than they could.
+- Turntable recordings after a Track Again result for the object alone: compare poses, held frames,
+  points left out and the one-layer choice with an untouched pass, on real recordings.
