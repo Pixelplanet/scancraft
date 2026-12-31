@@ -1882,3 +1882,23 @@ driver 71 + revopoint 213, app 1013 passed, Windows cross-check exit 0. No Windo
   not uploaded again after points went, log rows of a tracked-again pass in `--check-stored`, pictures of a Color pass tracked again as
   Feature, Continue Pass status, late colours in Select Points). Also: Fill Holes keeps the largest opening of every separate piece,
   Check Pass labels fit, deleting a pass or the mesh is an unsaved change, a click the AI could not use is forgotten. Nothing live yet.
+- 2026-12-31 (agent pool, branch `agent/j-20261231-044839-62b1`) — **Still-background notice: all 15 findings of the
+  three joined reviews fixed** (`docs/reports/2026-12-31-notice-fixes.md`, "After the joined review" in
+  `docs/reports/2026-12-31-background-notice-hybrid.md`). POP 4 camera rig (`640x512 fx 742` depth, `1280x1024 fx 1565`
+  colour) added to the notice tests; `DepthView::new` colour patch fits the projection (22.5 % -> 100.0 % coverage) and
+  `Picture::pixel_scale()` scales pixel-space thresholds with focal length, recovering `far-vase 4 deg`,
+  `near-vase` still-then-4deg, `near-box` still-then-4deg s1, and Hybrid HD `a_faint_part_among_still_things` while
+  keeping all good scenes at 0 alarms / 0 changed (25/25 `honest_scenes_stay_quiet`, 12/12 right in
+  `honest_hybrid_scenes_stay_quiet`, 10/10 in `still_hybrid`; 0.503 / 1.123 ms/f on 1280x1024). Fixed: Full-field HD
+  `Alarm` with `!kept` voids colour pictures immediately + Continue Pass clears stale pictures on an empty tracker;
+  Hybrid `Agrees{proven}` and `InStep` clear `pending_keyframes`/`run`, and `Stands` preserves passes that already
+  turned >= 20 deg; `LeftByWorker::give` replaces only the current session's pictures when a colour recorder ran;
+  `ColorTracker::forget_from` + `ColorPoseEstimator::map_lost` preserve kept colour maps (round-vase recovery 0.49 deg
+  worst); `TurntableFilter::restart_region_search` resets `registration_limit_mm` and re-arms `split_distant_layer`;
+  `refresh_finished_pass` handles late-dropped trials; `pass.layer.retain` bumps generation; `app.rs`/`replay.rs` scope
+  picture drops/voids to `pictures_before..`; toast omits Restore when nothing kept; `Tracker::world_start_keyframe_id`
+  prevents restoring pre-`start_over` frames; `observe_held` grows baseline up to 3 s for slow/small parts; `worker.rs`
+  drains still-background on pause/`track_only`; `NoticeDiscards` wired into app/tabs/history undo; `replay.rs` drops
+  unproven trials at pauses. Verification: workspace check clean, 631 passed across pipeline/color/slam (only the known
+  red `handheld_printed_table...` test), 133 passed / 0 failed across touched app modules (`--test-threads 1`). Still
+  open: replay on the real recordings / live scanner.

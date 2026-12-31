@@ -24,8 +24,10 @@ Branch `agent/j-20261231-044839-62b1`, continuing from WIP commit `1234b777` on 
 
 ### Final checks & reporting
 
-- [ ] **16. Workspace check clean:** `cargo check --release --workspace --exclude scancraft-splat --tests --examples`
-- [ ] **17. Core crate tests pass:** `cargo test --release -j4 -p scancraft-pipeline -p scancraft-color -p scancraft-slam -- --skip discovery` (known red `handheld_printed_table_corrects_is_deterministic_preserves_surface_and_cancels_fast` left untouched)
-- [ ] **18. Touched app tests pass:** run touched app test modules with `--test-threads 1`
-- [ ] **19. Notice test suite on real POP 4 sizes:** run good and bad scenes (including ignored honest/bad matrices) and record before/after numbers
-- [ ] **20. Documentation updated:** add "After the joined review" to `docs/reports/2026-12-31-background-notice-hybrid.md`, update `AGENTS.md` session log, finalize this report and `/home/agent/job/result.md`
+- [x] **16. Workspace check clean:** `cargo check --release --workspace --exclude scancraft-splat --tests --examples` — *Exit 0, zero warnings in all touched crates.*
+- [x] **17. Core crate tests pass:** `cargo test --release -j4 --no-fail-fast -p scancraft-pipeline -p scancraft-color -p scancraft-slam -- --skip discovery` — *631 passed across 28 suites, 0 unexpected failures (only the known red `handheld_printed_table_corrects_is_deterministic_preserves_surface_and_cancels_fast`, left untouched).*
+- [x] **18. Touched app tests pass:** run touched app test modules (`capture::`, `worker::`, `replay::`, `app::history_ops::`, `project::`, `track_again::`, plus still-background/restore/undo `app::tests::` & `app::track_again_tests::`) with `--test-threads 1` — *133 passed, 0 failed, 9 ignored.*
+- [x] **19. Notice test suite on real POP 4 sizes:** ran `honest_scenes_stay_quiet` (25/25 rows, 0 alarms, 0 changed; 8 clean / 4 lagging / 12 broken + 1 Hybrid), `honest_hybrid_scenes_stay_quiet` (12 right / 0 told; 24 wrong by itself / 18 told), `still_hybrid::a_good_pass_is_the_same_with_and_without_the_notice` (10/10 identical, 0 alarms), `the_case_summary_noticed` (Full-field `near-vase 1 deg` 21 wrong 2/3, `far-box 1 deg` 42 wrong 3/3, `near-vase 4 deg` 24 wrong 2/3, `far-box 4 deg` 27 wrong 3/3; Hybrid `near-vase 1 deg` 51 wrong 3/3, `far-box 1 deg` 175/211 wrong 2/3, `near-vase 4 deg` 54 wrong 3/3, `far-box 4 deg` 117/144 wrong 3/3), and `cost_per_frame` (0.503 ms/f honest, 1.123 ms/f alarm on 1280x1024).
+- [x] **20. Documentation updated:** added "After the joined review" to `docs/reports/2026-12-31-background-notice-hybrid.md`, updated `AGENTS.md` session log, finalized this report and `/home/agent/job/result.md`.
+
+FINDINGS: none
