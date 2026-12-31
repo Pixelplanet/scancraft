@@ -732,10 +732,18 @@ impl<'a> DepthView<'a> {
                             let d = raw as f32 * depth.scale_mm;
                             let sensor = Vec3::new((u as f32 - k.cx) * d / k.fx, d, -(v as f32 - k.cy) * d / k.fy);
                             let Some((p, zc)) = cam.project_sensor(sensor) else { continue };
-                            // Splat so the gaps between the stepped samples are covered.
-                            let (x0, y0) = (p.x.round() as i64, p.y.round() as i64);
-                            for dy in 0..DEPTH_STEP as i64 {
-                                for dx in 0..DEPTH_STEP as i64 {
+                            // Cover the sample's whole projected cell, not a fixed number of colour
+                            // pixels: the POP 4's colour focal length is about 2.1 times the depth
+                            // camera's, so neighbouring samples are about 6.3 colour pixels apart.
+                            let side = |step: f32| (step.ceil() + 1.0).clamp(3.0, 16.0) as i64;
+                            let sx = side(DEPTH_STEP as f32 * cam.intrinsics.fx * d / (k.fx * zc));
+                            let sy = side(DEPTH_STEP as f32 * cam.intrinsics.fy * d / (k.fy * zc));
+                            let (x0, y0) = (
+                                (p.x - (sx - 1) as f32 * 0.5).round() as i64,
+                                (p.y - (sy - 1) as f32 * 0.5).round() as i64,
+                            );
+                            for dy in 0..sy {
+                                for dx in 0..sx {
                                     let (x, y) = (x0 + dx, y0 + dy);
                                     if x < 0 || y < 0 || x >= w as i64 || y >= h as i64 {
                                         continue;
@@ -1222,6 +1230,42 @@ mod tests {
         }
         assert!(released.is_some(), "the pass must release once the moving surface has depth again");
         assert!(!sb.held());
+    }
+
+    /// The POP 4's colour picture has about 2.1 times the depth picture's focal length in pixels.
+    /// Every projected surface pixel must still find depth; a fixed 3x3 splat covers only about
+    /// 22 % of it. Border pixels are left out: no sample outside the depth image can cover them.
+    #[test]
+    fn pop4_colour_pixels_have_their_depth() {
+        let k = PinholeIntrinsics { fx: 742.278, fy: 742.278, cx: 320.0, cy: 256.0 };
+        let cam = ColorCamera {
+            width: 1280,
+            height: 1024,
+            intrinsics: PinholeIntrinsics { fx: 1564.9022, fy: 1564.9022, cx: 640.0, cy: 512.0 },
+            distortion: [0.0; 5],
+            rotation: glam::Mat3::IDENTITY,
+            translation: Vec3::ZERO,
+        };
+        let depth = DepthMap {
+            width: 640,
+            height: 512,
+            scale_mm: 0.1,
+            data: vec![4000; 640 * 512],
+            intrinsics: Some(k),
+        };
+        let view = DepthView::new(&Picture::Color(std::sync::Arc::new(cam.clone())), &depth);
+        let (mut covered, mut total) = (0usize, 0usize);
+        for y in (16..1008).step_by(4) {
+            for x in (16..1264).step_by(4) {
+                let px = Vec2::new(x as f32, y as f32);
+                total += 1;
+                covered += view.at(px).is_some_and(|z| (z - 400.0).abs() < 0.2) as usize;
+            }
+        }
+        let share = covered as f32 / total as f32;
+        eprintln!("POP 4 colour pixels with depth: {covered}/{total} = {:.1} %", share * 100.0);
+        assert!(total > 5000);
+        assert!(share > 0.95, "only {:.1} % of the colour surface has depth", share * 100.0);
     }
 
     /// A handheld scanner turns over a still scene inside the depth range: every feature has a

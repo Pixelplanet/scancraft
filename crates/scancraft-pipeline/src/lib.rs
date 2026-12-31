@@ -558,6 +558,12 @@ pub trait PoseEstimator: Send {
     /// The tracker located itself without this estimator: drop whatever was built in a frame of
     /// its own and start over in the tracker's frame.
     fn restart(&mut self) {}
+    /// Forgets what this estimator placed at sensor `first_frame_index` and later. Estimators
+    /// without frame-tagged state start over; colour tracking overrides this to keep its earlier
+    /// views and pass-level state.
+    fn forget_from(&mut self, _first_frame_index: u64) {
+        self.restart();
+    }
     /// While the tracker locates and [`locate_in`](Self::locate_in) said yes: only this
     /// estimator's fixed pose may place the scanner (markers), frames without one wait.
     fn leads_locating(&self) -> bool {
@@ -1722,12 +1728,14 @@ impl PassPipeline {
                     log::warn!("pipeline: the poses stand still while the pictures move; nothing is fused until they follow");
                     sb.take_pending_keyframes()
                 };
+                let first_taken = taken.first().map(|&(first, _)| first);
                 let kept = self.take_back(taken, tracker);
                 if !kept {
                     self.start_over();
-                } else if let Some(p) = self.pose.as_mut() {
-                    // Its colour map was drawn at the wrong poses too.
-                    p.restart();
+                } else if let (Some(first), Some(p)) = (first_taken, self.pose.as_mut()) {
+                    // Only the suffix was drawn at wrong poses. Keep earlier colour views and
+                    // the estimator's pass-level state; an empty take-back touches nothing.
+                    p.forget_from(first);
                 }
                 self.still_background.as_mut().unwrap().restart_turn();
                 self.follows = Some(Follows { trial: (!kept).then(Vec::new), lost: 0 });
@@ -2960,6 +2968,15 @@ mod tests {
         fn restart(&mut self) {
             self.restarts.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
+    }
+
+    #[test]
+    fn selective_forget_defaults_to_restart_for_other_estimators() {
+        let seen = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let restarts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut estimator = OwnFrame { seen, restarts: restarts.clone() };
+        estimator.forget_from(42);
+        assert_eq!(restarts.load(std::sync::atomic::Ordering::Relaxed), 1);
     }
 
     #[test]

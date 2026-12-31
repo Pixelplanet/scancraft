@@ -12,6 +12,36 @@ use crate::model::{CaptureStep, History, JobResult, KeyframeInfo, PassSnapshot, 
 
 pub(crate) const STILL_FINISHING: &str = "The last capture is still being finished: try again in a moment";
 
+/// Keyframes taken out by the still-background notice, kept separately from the flags in
+/// snapshots. The app owns this side table: a notice update records its ids here, and capture
+/// settling and restore pass it back to the history. In particular, this is not a list of every
+/// discarded frame — a later explicit Restore or Discard remains a user edit.
+///
+/// The table must follow `History` across project/tab swaps. Clear a pass when its history and
+/// tracker are discarded and its ids can be reused; reset the whole table on a project change.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct NoticeDiscards {
+    by_pass: std::collections::HashMap<u32, std::collections::HashSet<u64>>,
+}
+
+impl NoticeDiscards {
+    /// Records only transitions caused by the notice. The caller must not add ids that were
+    /// already discarded by the user (or duplicate/unknown ids): those are not notice provenance.
+    pub(crate) fn record(&mut self, pass: u32, frames: &[u64]) {
+        if !frames.is_empty() {
+            self.by_pass.entry(pass).or_default().extend(frames.iter().copied());
+        }
+    }
+
+    pub(crate) fn clear(&mut self, pass: u32) {
+        self.by_pass.remove(&pass);
+    }
+
+    fn contains(&self, pass: u32, frame: u64) -> bool {
+        self.by_pass.get(&pass).is_some_and(|frames| frames.contains(&frame))
+    }
+}
+
 impl History {
     /// Records the state before a capture. The undone steps are set aside instead of dropped:
     /// they come back when the capture turns out to have caught nothing.
@@ -50,13 +80,21 @@ impl History {
 
     /// Steps recorded while pass `pass` was captured (frames discarded during a pause) knew only
     /// what had come in until then: the frame count, pictures and markers of the finished capture
-    /// belong to them too.
-    fn finish_capture_states(&mut self, pass: u32, now: &PassSnapshot) {
+    /// belong to them too. A notice discard is different from a pause edit: only its ids are
+    /// folded into these unfinished snapshots, and only with OR, so an unrelated user edit keeps
+    /// its old flag. Resync gives a later explicit Restore or Discard priority over this provenance.
+    fn finish_capture_states(&mut self, pass: u32, now: &PassSnapshot, notices: &NoticeDiscards) {
         let from = self.undo.iter().rposition(|s| s.capture.is_some_and(|c| c.pass == pass)).map_or(self.undo.len(), |i| i + 1);
+        let now_flags: std::collections::HashMap<u64, bool> = now.keyframes.iter().map(|k| (k.id, k.discarded)).collect();
         for p in self.undo[from..].iter_mut().flat_map(|s| &mut s.passes).filter(|p| p.id == pass && p.unfinished) {
             p.frames = now.frames;
             p.rgb_keyframes = now.rgb_keyframes.clone();
             p.markers = now.markers.clone();
+            for k in &mut p.keyframes {
+                if notices.contains(pass, k.id) {
+                    k.discarded |= now_flags.get(&k.id).copied().unwrap_or(false);
+                }
+            }
         }
     }
 
@@ -126,27 +164,83 @@ impl History {
         None
     }
 
+    /// The newest listed flag on the redo branch (`History::jump` pushes the state being left,
+    /// so iteration order is newest first). Notice discards are not history steps, so an old
+    /// snapshot must not erase one; using the newest listed flag also lets a later explicit
+    /// Restore or Discard win over the notice.
+    fn newest_flag(&self, pass: u32, frame: u64) -> Option<bool> {
+        self.redo.iter().find_map(|s| {
+            s.passes
+                .iter()
+                .find(|p| p.id == pass)
+                .and_then(|p| p.keyframes.iter().find(|k| k.id == frame))
+                .map(|k| k.discarded)
+        })
+    }
+
+    /// The flag ahead of a restored state. Ordinary frames use the next state that knows them;
+    /// notice-provenance frames use the newest one, falling back to the capture-aware lookup.
+    fn ahead_flag(&self, pass: u32, frame: u64, notice: bool) -> Option<bool> {
+        if notice {
+            self.newest_flag(pass, frame).or_else(|| self.later_flag(pass, frame))
+        } else {
+            self.later_flag(pass, frame)
+        }
+    }
+
     /// What the tracker of a restored pass needs to be in the pass's state, or `None` when it is
     /// (the pass then lists all the tracker's frames, also discarded ones added since).
     pub fn resync(&self, p: &mut PassSnapshot) -> Option<Resync> {
+        self.resync_with_notices(p, &NoticeDiscards::default())
+    }
+
+    /// [`Self::resync`] with the automatic notice ids supplied by the app. Only those ids use
+    /// the ahead flag; all other known frames keep the snapshot's flag, so ordinary frame edits
+    /// remain undoable.
+    pub(crate) fn resync_with_notices(&self, p: &mut PassSnapshot, notices: &NoticeDiscards) -> Option<Resync> {
         let known: std::collections::HashMap<u64, bool> = p.keyframes.iter().map(|k| (k.id, k.discarded)).collect();
-        let mut flags: Vec<(u64, bool)> = known.iter().map(|(id, d)| (*id, *d)).collect();
+        let mut desired = known.clone();
+        let ahead: std::collections::HashMap<u64, bool> = known
+            .keys()
+            .filter(|id| notices.contains(p.id, **id))
+            .filter_map(|id| self.ahead_flag(p.id, *id, true).map(|discarded| (*id, discarded)))
+            .collect();
+        for (id, discarded) in &mut desired {
+            if let Some(ahead) = ahead.get(id) {
+                *discarded = *ahead;
+            }
+        }
         // The points of the state are of fewer frames than it has.
         // (An imported pass has no frames to make its points from.)
         let mut rebuild = p.unfinished && p.surface.is_none();
+        // A notice-aware flag can differ from the snapshot even when the tracker already has
+        // that flag. The restored layer was made with the snapshot flag, so rebuild it too.
+        rebuild |= desired.iter().any(|(id, discarded)| known.get(id).is_some_and(|old| *old != *discarded));
         let mut differs = true;
         if let Ok(t) = p.tracker.try_lock() {
-            differs = t.keyframes().iter().any(|k| known.get(&k.id).is_some_and(|d| *d != k.discarded));
+            let current: std::collections::HashMap<u64, bool> = t.keyframes().iter().map(|k| (k.id, k.discarded)).collect();
+            // If no state ahead lists a notice frame, its live tracker flag is the newest
+            // evidence (and prevents a later automatic discard being resurrected).
+            for (id, discarded) in &mut desired {
+                if notices.contains(p.id, *id) && !ahead.contains_key(id) {
+                    if let Some(current) = current.get(id) {
+                        *discarded = *current;
+                    }
+                }
+            }
+            rebuild |= desired.iter().any(|(id, discarded)| known.get(id).is_some_and(|old| *old != *discarded));
+            differs = t.keyframes().iter().any(|k| desired.get(&k.id).is_some_and(|d| *d != k.discarded));
             for k in t.keyframes().iter().filter(|k| !known.contains_key(&k.id)) {
-                let discarded = self.later_flag(p.id, k.id).unwrap_or(k.discarded);
+                let discarded = self.ahead_flag(p.id, k.id, notices.contains(p.id, k.id)).unwrap_or(k.discarded);
                 rebuild |= !discarded;
                 differs |= discarded != k.discarded;
-                flags.push((k.id, discarded));
+                desired.insert(k.id, discarded);
             }
             if !differs && !rebuild {
                 p.keyframes = KeyframeInfo::list(&t);
             }
         }
+        let flags = desired.into_iter().collect();
         (differs || rebuild).then(|| Resync { pass: p.id, tracker: p.tracker.clone(), flags, rebuild })
     }
 }
@@ -201,12 +295,18 @@ impl ScanCraftApp {
     /// The capture of pass `pass` is over and its last frame is in: steps recorded meanwhile get
     /// what it brought, and one that brought nothing is no step.
     pub(crate) fn settle_capture_step(&mut self, pass: u32) {
+        self.settle_capture_step_with_notices(pass, &NoticeDiscards::default());
+    }
+
+    /// [`Self::settle_capture_step`] with the notice ids collected while the capture ran. The app
+    /// calls this variant once it stores those ids in its side table.
+    pub(crate) fn settle_capture_step_with_notices(&mut self, pass: u32, notices: &NoticeDiscards) {
         let now = self.snapshot("");
         let Some(p) = now.passes.iter().find(|p| p.id == pass) else {
             self.history.drop_capture(pass, true);
             return;
         };
-        self.history.finish_capture_states(pass, p);
+        self.history.finish_capture_states(pass, p, notices);
         let Some(before) = self.history.before_capture(pass) else { return };
         let Some(step) = before.capture.filter(|c| c.continued) else { return };
         let was = before.passes.iter().find(|b| b.id == pass);
@@ -298,5 +398,132 @@ impl ScanCraftApp {
         }
         let _ = self.generation();
         self.say(Tone::Normal, message);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::CloudLayer;
+    use crate::project::{PassMeta, PassStart};
+    use scancraft_core::PointCloud;
+    use scancraft_driver::ScanConfig;
+    use std::sync::{Arc, Mutex};
+
+    const PASS: u32 = 7;
+
+    fn keyframe(id: u64, discarded: bool) -> KeyframeInfo {
+        KeyframeInfo {
+            id,
+            rmse_mm: 0.0,
+            visibility_conflict: 0.0,
+            new_points: 0,
+            points: 0,
+            discarded,
+            keyframe: true,
+            view: true,
+        }
+    }
+
+    /// A local history seam: real snapshots and a real (empty) tracker, without starting a
+    /// scanner or requiring the app.rs notice-collection wiring.
+    fn pass(flags: &[(u64, bool)], unfinished: bool) -> PassSnapshot {
+        PassSnapshot {
+            id: PASS,
+            name: "Pass".into(),
+            layer: CloudLayer::new(PointCloud::new(), 0),
+            frames: flags.len() as u64,
+            tracker: Arc::new(Mutex::new(scancraft_slam::Tracker::new())),
+            keyframes: flags.iter().map(|&(id, discarded)| keyframe(id, discarded)).collect(),
+            meta: PassMeta::new(ScanConfig::default(), None, PassStart::Moved),
+            mask: crate::isolation::new_cache(),
+            surface: None,
+            edit: None,
+            rgb_keyframes: Vec::new(),
+            markers: Vec::new(),
+            unfinished,
+        }
+    }
+
+    fn state(flags: &[(u64, bool)], unfinished: bool, capture: Option<CaptureStep>) -> Snapshot {
+        Snapshot {
+            passes: vec![pass(flags, unfinished)],
+            capture,
+            ..Default::default()
+        }
+    }
+
+    fn sorted(mut flags: Vec<(u64, bool)>) -> Vec<(u64, bool)> {
+        flags.sort_by_key(|&(id, _)| id);
+        flags
+    }
+
+    fn listed(p: &PassSnapshot) -> Vec<(u64, bool)> {
+        sorted(p.keyframes.iter().map(|k| (k.id, k.discarded)).collect())
+    }
+
+    fn capture() -> CaptureStep {
+        CaptureStep {
+            pass: PASS,
+            from_frame: 0,
+            continued: false,
+        }
+    }
+
+    #[test]
+    fn pause_edit_then_later_notice_discard_then_ctrl_z() {
+        let mut history = History::default();
+        history.undo.push(Snapshot {
+            capture: Some(capture()),
+            ..Default::default()
+        });
+        // The pause edit's snapshot predates both the user discard of frame 1 and the
+        // later automatic notice discard of frame 2.
+        history.undo.push(state(&[(1, false), (2, false)], true, None));
+        let now = pass(&[(1, true), (2, true)], false);
+        let mut notices = NoticeDiscards::default();
+        notices.record(PASS, &[2]);
+
+        history.finish_capture_states(PASS, &now, &notices);
+        assert_eq!(
+            listed(&history.undo[1].passes[0]),
+            vec![(1, false), (2, true)],
+            "finishing copies only the notice id, not the user edit's new flag"
+        );
+
+        // Ctrl+Z: the current state goes onto redo and the pause snapshot is restored.
+        let current = state(&[(1, true), (2, true)], false, None);
+        let mut restored = history.jump(current, -1).expect("undo the pause edit");
+        let resync = history.resync_with_notices(&mut restored, &notices).expect("resync the restored pass");
+        assert_eq!(
+            sorted(resync.flags),
+            vec![(1, false), (2, true)],
+            "undo restores the user edit but does not resurrect the later notice discard"
+        );
+    }
+
+    #[test]
+    fn later_explicit_restore_or_discard_wins_over_notice_provenance() {
+        for (before, after, expected, choice) in [
+            (true, false, false, "restore"),
+            (false, true, true, "discard"),
+        ] {
+            let mut history = History::default();
+            history.undo.push(Snapshot {
+                capture: Some(capture()),
+                ..Default::default()
+            });
+            history.undo.push(state(&[(2, before)], true, None));
+            let mut notices = NoticeDiscards::default();
+            notices.record(PASS, &[2]);
+            let now = pass(&[(2, after)], false);
+            history.finish_capture_states(PASS, &now, &notices);
+
+            // `after` is the later explicit user choice, now the newest state on redo.
+            let current = state(&[(2, after)], false, None);
+            let mut restored = history.jump(current, -1).expect("undo to the older snapshot");
+            let resync = history.resync_with_notices(&mut restored, &notices).expect("resync");
+            assert_eq!(sorted(resync.flags), vec![(2, expected)], "later explicit {choice} must win");
+        }
     }
 }

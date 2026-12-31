@@ -167,6 +167,7 @@ struct CameraRig {
     rot_mat: Mat3,
     color_camera: Arc<ColorCamera>,
     color_origin: Vec3,
+    pop4_geometry: bool,
 }
 
 /// Baseline of the simulated rectified IR pair, mm, and the right camera's principal point offset
@@ -231,7 +232,36 @@ impl CameraRig {
             rot_mat,
             color_camera,
             color_origin,
+            pop4_geometry: false,
         }
+    }
+
+    /// The POP 4's stream geometry for the still-background notice's integration tests: depth
+    /// 640x512 at fx = fy = 742.278, colour 1280x1024 at fx = fy = 1564.9022. Principal points
+    /// stay centred and the colour extrinsic stays the mock's, so this changes the projection
+    /// scale without moving the scene in the view.
+    fn use_pop4_geometry(&mut self) {
+        self.pop4_geometry = true;
+        self.intrinsics = PinholeIntrinsics { fx: 742.278, fy: 742.278, cx: 320.0, cy: 256.0 };
+        self.color_camera = Arc::new(ColorCamera {
+            width: 1280,
+            height: 1024,
+            intrinsics: PinholeIntrinsics { fx: 1564.9022, fy: 1564.9022, cx: 640.0, cy: 512.0 },
+            distortion: [0.0; 5],
+            rotation: Mat3::IDENTITY,
+            translation: self.color_camera.translation,
+        });
+        self.color_origin = self.sensor_pose.transform_point3(self.color_camera.color_to_sensor(Vec3::ZERO));
+    }
+
+    /// A colour pixel's ray in world coordinates, through its own calibration rather than the
+    /// depth camera's. The optical ray has z = 1, so its trace distance is colour-camera depth.
+    fn color_ray_dir(&self, cam: &ColorCamera, x: u32, y: u32) -> Vec3 {
+        let k = cam.intrinsics;
+        let (dx, dy) = cam.undistort((x as f32 - k.cx) / k.fx, (y as f32 - k.cy) / k.fy);
+        let origin = cam.color_to_sensor(Vec3::ZERO);
+        let direction = cam.color_to_sensor(Vec3::new(dx, dy, 1.0)) - origin;
+        self.sensor_pose.rotation * direction
     }
 
     #[inline]
@@ -1844,21 +1874,44 @@ impl MockDevice {
     }
 
     fn render_color_at(rig: &CameraRig, scene: &SceneState, timestamp_ms: u64) -> ColorFrame {
-        let (w, h) = (rig.width, rig.height);
-        let mut rgb_data = vec![0u8; (w * h * 3) as usize];
+        let cam = &rig.color_camera;
+        let separate_geometry = rig.pop4_geometry;
+        let (w, h) = if separate_geometry { (cam.width, cam.height) } else { (rig.width, rig.height) };
+        // The POP 4 test view is traced at half resolution and enlarged 2x. Its delivered image
+        // and calibration are still 1280x1024/f1565, without paying for 1.3 M scene rays per
+        // frame. This is a projection test rig, not a native-resolution render: the tracker's
+        // half-resolution image and feature density differ from the equal-camera mock.
+        let scale = if separate_geometry { 2 } else { 1 };
+        let render_cam = if separate_geometry { cam.scaled(w / scale, h / scale) } else { cam.as_ref().clone() };
+        let (rw, rh) = (w / scale, h / scale);
+        let mut small = vec![0u8; (rw * rh * 3) as usize];
         let orig = rig.color_origin;
 
-        for y in 0..h {
-            for x in 0..w {
-                let dir = rig.ray_dir(x, y);
+        for y in 0..rh {
+            for x in 0..rw {
+                // Keep the original ray path bit for bit while both cameras share their geometry.
+                let dir = if separate_geometry { rig.color_ray_dir(&render_cam, x, y) } else { rig.ray_dir(x, y) };
                 let hit = trace_scene_at(orig, dir, scene);
-                let px = shade_rgb(hit, y, h, scene);
-                let off = ((y * w + x) * 3) as usize;
-                rgb_data[off] = px[0];
-                rgb_data[off + 1] = px[1];
-                rgb_data[off + 2] = px[2];
+                let px = shade_rgb(hit, y, rh, scene);
+                let off = ((y * rw + x) * 3) as usize;
+                small[off] = px[0];
+                small[off + 1] = px[1];
+                small[off + 2] = px[2];
             }
         }
+        let rgb_data = if separate_geometry {
+            let mut enlarged = vec![0u8; (w * h * 3) as usize];
+            for y in 0..h {
+                for x in 0..w {
+                    let from = ((y / scale) * rw + (x / scale)) as usize * 3;
+                    let to = (y * w + x) as usize * 3;
+                    enlarged[to..to + 3].copy_from_slice(&small[from..from + 3]);
+                }
+            }
+            enlarged
+        } else {
+            small
+        };
 
         ColorFrame {
             image: RgbImage { width: w, height: h, channels: 3, data: rgb_data },
@@ -1984,7 +2037,21 @@ impl MockDevice {
 
     /// Everything the simulator sends for scan frame `frame_index` (from 1) under `config`.
     pub fn scan_frame(config: &ScanConfig, motion: &MockMotion, frame_index: u64) -> SensorFrame {
-        let (rig, scene, turntable) = Self::scan_view(config, motion, frame_index);
+        Self::scan_frame_geometry(config, motion, frame_index, false)
+    }
+
+    /// The same frame with the POP 4's real depth/colour image sizes and focal lengths. Tests of
+    /// projection-dependent rules use this; [`scan_frame`](Self::scan_frame) keeps the original
+    /// equal-size cameras.
+    pub fn scan_frame_with_pop4_cameras(config: &ScanConfig, motion: &MockMotion, frame_index: u64) -> SensorFrame {
+        Self::scan_frame_geometry(config, motion, frame_index, true)
+    }
+
+    fn scan_frame_geometry(config: &ScanConfig, motion: &MockMotion, frame_index: u64, pop4: bool) -> SensorFrame {
+        let (mut rig, scene, turntable) = Self::scan_view(config, motion, frame_index);
+        if pop4 {
+            rig.use_pop4_geometry();
+        }
         let ts = frame_timestamp_ms(motion, frame_index);
         let noise_index = frame_index.wrapping_add(motion.noise_seed.wrapping_mul(1_000_003));
         // An IR pair for marker tracking (the dots are placed in it) and for Hybrid HD, whose
@@ -2008,7 +2075,11 @@ impl MockDevice {
             // The stripes may show the scene `hybrid_fringe_gap_ms` before the dots.
             let earlier = (motion.hybrid_fringe_gap_ms > 0).then(|| {
                 let step = step_at_time(motion, ts.saturating_sub(motion.hybrid_fringe_gap_ms)).max(0.0);
-                Self::scan_view_at(config, motion, step, step.floor() as u64 + 1)
+                let (mut rig, scene, turntable) = Self::scan_view_at(config, motion, step, step.floor() as u64 + 1);
+                if pop4 {
+                    rig.use_pop4_geometry();
+                }
+                (rig, scene, turntable)
             });
             let (depth, left, right, fringes) = mock_hybrid::render(&rig, &scene, noise_index, earlier.as_ref().map(|(r, s, _)| (r, s)));
             (depth, left, Some(right), Some(fringes))

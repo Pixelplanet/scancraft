@@ -826,12 +826,8 @@ pub async fn scan_worker_in(
     // Set when the capture record gained its laser planes: the app writes the capture files at
     // once (carried over an update the interface could not take yet, like the fields above).
     let mut carried_capture_dirty = false;
-    // Keyframe ids the still-background notice took out, carried like the fields above.
-    let mut carried_still_background_discarded: Vec<u64> = Vec::new();
-    // The hold released with nothing kept: the pass's colour keyframes are void (the world
-    // frame started over), carried like the fields above.
-    let mut carried_rgb_voided = false;
-    let mut carried_rgb_dropped: Vec<(u64, u64)> = Vec::new();
+    // Still-background notices and the colour state they invalidate, carried like the fields above.
+    let mut carried_still_background = CarriedStillBackground::default();
     let mut last_cut_replaces: Option<bool> = None;
     let mut detector = SceneDetector::new(
         if !scan_config.turntable_mode.is_turntable() { TrackBasis::Scene } else { TrackBasis::Object },
@@ -889,11 +885,17 @@ pub async fn scan_worker_in(
             let (new_points, keyframes) = flush_late_fusion(&mut pipeline, &mut tracker, capture.as_ref());
             carried_points.extend(new_points);
             carried_keyframes.extend(keyframes);
-            if !carried_points.is_empty() || !carried_keyframes.is_empty() {
+            carried_still_background.drain(&mut pipeline, &mut carried_points, &mut carried_rgb_keyframes);
+            // Dropping an unproven trial can void the colour keyframes without producing points.
+            if !carried_points.is_empty() || !carried_keyframes.is_empty() || carried_still_background.needs_update(&carried_rgb_keyframes) {
                 let _ = ui.try_send(ScanUpdate {
                     turntable_state: pipeline.turntable_state(),
                     new_points: std::mem::take(&mut carried_points),
                     keyframes: std::mem::take(&mut carried_keyframes),
+                    rgb_keyframes: std::mem::take(&mut carried_rgb_keyframes),
+                    still_background_discarded: std::mem::take(&mut carried_still_background.discarded),
+                    rgb_keyframes_voided: std::mem::take(&mut carried_still_background.rgb_voided),
+                    rgb_keyframes_dropped: std::mem::take(&mut carried_still_background.rgb_dropped),
                     ..Default::default()
                 });
             }
@@ -1230,6 +1232,7 @@ pub async fn scan_worker_in(
             let Ok(mut tracker) = tracker.lock() else { break WorkerEndReason::Failed };
             // A frame the tracker could not use at all (no model, an empty mask) is no update.
             tracking = pipeline.track_only(&frame, &mut tracker).filter(|s| s.state == scancraft_slam::TrackingState::Lost || s.inliers > 0);
+            carried_still_background.drain(&mut pipeline, &mut carried_points, &mut carried_rgb_keyframes);
             history.observe(frame.frame_index, tracking.as_ref());
             drop(tracker);
             if let Some((c, seg)) = capture.as_ref() {
@@ -1259,19 +1262,7 @@ pub async fn scan_worker_in(
                     None => pipeline.process(&frame, &mut tracker),
                 }
             };
-            carried_still_background_discarded.extend(pipeline.take_still_background_discarded());
-            if pipeline.take_still_background_rgb_voided() {
-                // The hold released with nothing kept: the world frame started over, so every
-                // colour keyframe taken so far is void. Drop the carried ones and tell the app
-                // to clear the pass's list before the new ones arrive.
-                carried_rgb_keyframes.clear();
-                carried_rgb_dropped.clear();
-                carried_points.clear();
-                carried_rgb_voided = true;
-            }
-            let dropped = pipeline.take_still_background_pictures();
-            carried_rgb_keyframes.retain(|k| !dropped.contains(&(k.timestamp_ms, k.depth_frame_index)));
-            carried_rgb_dropped.extend(dropped);
+            carried_still_background.drain(&mut pipeline, &mut carried_points, &mut carried_rgb_keyframes);
             near_hold.0 = too_near && pipeline.turntable_state() == Some(scancraft_pipeline::TurntableState::NoSupport);
             if near_hold.0 && status.is_none() {
                 // No tracking surface even for a pose-only step. Invalidate
@@ -1372,8 +1363,9 @@ pub async fn scan_worker_in(
                 // paused instead of one fused after the frames were discarded.
                 let Ok(mut tracker) = tracker.lock() else { break WorkerEndReason::Failed };
                 let (points, keyframes) = flush_late_fusion(&mut pipeline, &mut tracker, capture.as_ref());
-                new_points = points;
+                carried_points.extend(points);
                 carried_keyframes.extend(keyframes);
+                carried_still_background.drain(&mut pipeline, &mut carried_points, &mut carried_rgb_keyframes);
             }
             if let Some((c, seg)) = capture.as_ref() {
                 if let Some(s) = c.lock().ok().as_mut().and_then(|l| l.record.captures.get_mut(*seg)) {
@@ -1451,9 +1443,9 @@ pub async fn scan_worker_in(
             track_basis: carried_basis.take(),
             turntable_region: carried_turntable_region.take(),
             capture_files_dirty: std::mem::take(&mut carried_capture_dirty),
-            still_background_discarded: std::mem::take(&mut carried_still_background_discarded),
-            rgb_keyframes_voided: std::mem::take(&mut carried_rgb_voided),
-            rgb_keyframes_dropped: std::mem::take(&mut carried_rgb_dropped),
+            still_background_discarded: std::mem::take(&mut carried_still_background.discarded),
+            rgb_keyframes_voided: std::mem::take(&mut carried_still_background.rgb_voided),
+            rgb_keyframes_dropped: std::mem::take(&mut carried_still_background.rgb_dropped),
         };
         match ui.try_send(update) {
             Ok(()) => {
@@ -1475,9 +1467,9 @@ pub async fn scan_worker_in(
                 carried_basis = update.track_basis;
                 carried_turntable_region = update.turntable_region;
                 carried_capture_dirty = carried_capture_dirty || update.capture_files_dirty;
-                carried_still_background_discarded = update.still_background_discarded;
-                carried_rgb_voided = carried_rgb_voided || update.rgb_keyframes_voided;
-                carried_rgb_dropped = update.rgb_keyframes_dropped;
+                carried_still_background.discarded = update.still_background_discarded;
+                carried_still_background.rgb_voided = carried_still_background.rgb_voided || update.rgb_keyframes_voided;
+                carried_still_background.rgb_dropped = update.rgb_keyframes_dropped;
                 carried_points = update.new_points;
                 carried_limit = update.still_limit;
                 carried_keyframes = update.keyframes;
@@ -1496,6 +1488,7 @@ pub async fn scan_worker_in(
         // (The app takes the pass's points and keyframes from the tracker at the end; the capture
         // record counts them here.)
         flush_late_fusion(&mut pipeline, &mut t, capture.as_ref());
+        carried_still_background.drain(&mut pipeline, &mut carried_points, &mut carried_rgb_keyframes);
         t.flush();
         // Clear any pending still-things limit from the finished session so Continue Pass does not
         // apply it to frames of the next session.
@@ -1513,6 +1506,7 @@ pub async fn scan_worker_in(
         if let Ok(mut log) = c.lock() {
             log.left = Some(crate::capture::LeftByWorker {
                 pictures: pipeline.color.as_mut().map(|c| c.take_keyframes()).unwrap_or_default(),
+                pictures_voided: carried_still_background.session_rgb_voided,
                 track_basis: reported_basis,
                 turntable_region: reported_turntable_region,
             });
@@ -1529,6 +1523,65 @@ pub async fn scan_worker_in(
         }
     }
     reason
+}
+
+/// Still-background state carried by the worker and, for a void, its final handoff.
+#[derive(Default)]
+struct CarriedStillBackground {
+    /// Keyframe ids the notice took out of the pass.
+    discarded: Vec<u64>,
+    /// The world frame started over: every earlier colour keyframe is void. Latched until taken.
+    rgb_voided: bool,
+    /// Whether this session ever voided its pictures, retained after the live update is taken.
+    session_rgb_voided: bool,
+    /// Pictures taken at poses the notice took back: (time, depth frame index).
+    rgb_dropped: Vec<(u64, u64)>,
+}
+
+impl CarriedStillBackground {
+    /// Takes every still-background result of one pipeline call and applies it to carried state.
+    fn drain(
+        &mut self,
+        pipeline: &mut scancraft_pipeline::PassPipeline,
+        carried_points: &mut Vec<scancraft_core::Point3D>,
+        carried_rgb_keyframes: &mut Vec<scancraft_color::RgbKeyframe>,
+    ) {
+        self.apply(
+            pipeline.take_still_background_discarded(),
+            pipeline.take_still_background_rgb_voided(),
+            pipeline.take_still_background_pictures(),
+            carried_points,
+            carried_rgb_keyframes,
+        );
+    }
+
+    fn apply(
+        &mut self,
+        discarded: Vec<u64>,
+        rgb_voided: bool,
+        dropped: Vec<(u64, u64)>,
+        carried_points: &mut Vec<scancraft_core::Point3D>,
+        carried_rgb_keyframes: &mut Vec<scancraft_color::RgbKeyframe>,
+    ) {
+        self.discarded.extend(discarded);
+        if rgb_voided {
+            // The hold released with nothing kept: the world frame started over, so every colour
+            // keyframe taken so far is void. Drop the carried ones and tell the app to clear the
+            // pass's list before the new ones arrive.
+            carried_rgb_keyframes.clear();
+            self.rgb_dropped.clear();
+            carried_points.clear();
+            self.rgb_voided = true;
+            self.session_rgb_voided = true;
+        }
+        carried_rgb_keyframes.retain(|k| !dropped.contains(&(k.timestamp_ms, k.depth_frame_index)));
+        self.rgb_dropped.extend(dropped);
+    }
+
+    /// Whether a pause has still-background state to send even without points.
+    fn needs_update(&self, carried_rgb_keyframes: &[scancraft_color::RgbKeyframe]) -> bool {
+        !self.discarded.is_empty() || self.rgb_voided || !self.rgb_dropped.is_empty() || !carried_rgb_keyframes.is_empty()
+    }
 }
 
 /// The keyframes that frames waiting for a marker pose became when they were fused
@@ -1926,6 +1979,63 @@ mod tests {
     }
 
     use super::*;
+
+    fn rgb_keyframe(timestamp_ms: u64, depth_frame_index: u64) -> scancraft_color::RgbKeyframe {
+        let camera = Arc::new(scancraft_core::ColorCamera {
+            width: 1,
+            height: 1,
+            intrinsics: scancraft_core::PinholeIntrinsics { fx: 1.0, fy: 1.0, cx: 0.0, cy: 0.0 },
+            distortion: [0.0; 5],
+            rotation: glam::Mat3::IDENTITY,
+            translation: glam::Vec3::ZERO,
+        });
+        let frame = scancraft_core::ColorFrame {
+            image: RgbImage { width: 1, height: 1, channels: 3, data: vec![0; 3] },
+            jpeg: Some(Arc::new(Vec::new())),
+            timestamp_ms,
+            camera: Some(camera.clone()),
+        };
+        scancraft_color::RgbKeyframe::new(0, &frame, camera, Transform::default(), 0.0, depth_frame_index).unwrap()
+    }
+
+    #[test]
+    fn still_background_void_clears_carried_state_and_stays_latched() {
+        let mut carried = CarriedStillBackground { discarded: vec![1], rgb_dropped: vec![(1, 1)], ..Default::default() };
+        let mut points = vec![scancraft_core::Point3D::default()];
+        let mut pictures = vec![rgb_keyframe(2, 2)];
+        carried.apply(vec![3], true, Vec::new(), &mut points, &mut pictures);
+        assert!(points.is_empty() && pictures.is_empty() && carried.rgb_dropped.is_empty());
+        assert_eq!(carried.discarded, vec![1, 3]);
+        assert!(carried.rgb_voided);
+
+        points.push(scancraft_core::Point3D::default());
+        pictures.push(rgb_keyframe(4, 4));
+        carried.apply(Vec::new(), false, Vec::new(), &mut points, &mut pictures);
+        assert!(carried.rgb_voided, "the void stays latched until an update takes it");
+        assert_eq!((points.len(), pictures.len()), (1, 1), "a later empty drain clears nothing else");
+        assert!(std::mem::take(&mut carried.rgb_voided));
+        assert!(carried.session_rgb_voided, "the final handoff remembers a delivered void");
+    }
+
+    #[test]
+    fn still_background_picture_drops_filter_only_matching_carried_rgb() {
+        let mut carried = CarriedStillBackground { rgb_dropped: vec![(1, 1)], ..Default::default() };
+        let mut points = vec![scancraft_core::Point3D::default()];
+        let mut pictures = vec![rgb_keyframe(10, 1), rgb_keyframe(11, 2), rgb_keyframe(10, 3)];
+        carried.apply(vec![8], false, vec![(10, 1)], &mut points, &mut pictures);
+        let left: Vec<(u64, u64)> = pictures.iter().map(|k| (k.timestamp_ms, k.depth_frame_index)).collect();
+        assert_eq!(left, vec![(11, 2), (10, 3)]);
+        assert_eq!(carried.rgb_dropped, vec![(1, 1), (10, 1)]);
+        assert_eq!(carried.discarded, vec![8]);
+        assert_eq!(points.len(), 1, "a picture drop without a void keeps carried points");
+    }
+
+    #[test]
+    fn still_background_void_alone_needs_a_pause_update() {
+        let voided = CarriedStillBackground { rgb_voided: true, ..Default::default() };
+        assert!(voided.needs_update(&[]));
+        assert!(!CarriedStillBackground::default().needs_update(&[]));
+    }
 
     /// A preparer that does nothing, for the feed's ordering.
     struct Nothing;

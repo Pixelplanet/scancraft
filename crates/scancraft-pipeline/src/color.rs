@@ -500,7 +500,7 @@ impl PoseEstimator for ColorPoseEstimator {
         Some(self.tracker.counters())
     }
 
-    fn observe(&mut self, _frame: &SensorFrame, status: &TrackingStatus) {
+    fn observe(&mut self, frame: &SensorFrame, status: &TrackingStatus) {
         let before = self.since_colour;
         self.since_colour = before.saturating_add(1);
         if matches!(status.state, TrackingState::Tracking | TrackingState::Slow) {
@@ -513,7 +513,7 @@ impl PoseEstimator for ColorPoseEstimator {
                 }
             }
             match self.joint_decided {
-                Some(true) => self.tracker.accept_joint(&status.current_pose, &self.surface),
+                Some(true) => self.tracker.accept_joint_frame(frame.frame_index, &status.current_pose, &self.surface),
                 // Followed, but nothing measured pins the pose: it must not anchor colour either.
                 Some(false) => self.tracker.reject(),
                 // Its shape held the picture: the map grows from there and is never founded anew, so
@@ -521,12 +521,12 @@ impl PoseEstimator for ColorPoseEstimator {
                 // colour pose says something else, that decides once it is strong enough.
                 None if self.use_shape && self.shape_must_hold() => {
                     if self.last_record.and_then(|r| r.pose).is_none_or(|q| self.agrees(&q, &status.current_pose)) {
-                        self.tracker.accept_joint(&status.current_pose, &self.surface);
+                        self.tracker.accept_joint_frame(frame.frame_index, &status.current_pose, &self.surface);
                     } else {
                         self.tracker.reject();
                     }
                 }
-                None => self.tracker.accept(&status.current_pose),
+                None => self.tracker.accept_frame(frame.frame_index, &status.current_pose),
             }
             if let Some(r) = self.last_record.as_mut() {
                 r.accept = self.tracker.last_accept;
@@ -551,6 +551,19 @@ impl PoseEstimator for ColorPoseEstimator {
         self.tracker.reset();
         self.first_step = true;
         self.last_constraints = None;
+    }
+
+    fn forget_from(&mut self, first_frame_index: u64) {
+        self.previous_anchor = false;
+        self.print_established = false;
+        self.since_colour = u8::MAX;
+        self.tracker.forget_from(first_frame_index);
+        self.last_record = None;
+        self.last_constraints = None;
+        self.joint_decided = None;
+        self.surface.clear();
+        // A partial take-back is not a new world: unlike restart(), preserve `led` and
+        // `first_step`, together with the pass configuration and all diagnostic counters.
     }
 }
 
@@ -653,6 +666,28 @@ mod tests {
         e.observe(&colour_frame(10), &placed(Transform::default()));
         assert_eq!(e.tracker.keyframe_count(), 1, "fixture supplies a usable colour observation");
         e
+    }
+
+    #[test]
+    fn selective_forget_preserves_early_views_led_and_first_step() {
+        for first_step in [false, true] {
+            let mut e = seeded();
+            e.led = true;
+            e.first_step = first_step;
+            let counters = e.tracker.counters();
+            let stats = e.stats;
+
+            // seeded() accepted sensor frame 10 through PoseEstimator::observe. A cutoff after
+            // it keeps the view; a cutoff at it removes that view, proving the production tag.
+            e.forget_from(11);
+            assert_eq!(e.tracker.keyframe_count(), 1);
+            e.forget_from(10);
+            assert_eq!(e.tracker.keyframe_count(), 0);
+            assert!(e.led, "selective forget is not a full restart");
+            assert_eq!(e.first_step, first_step, "selective forget must not rearm or spend the first-step allowance");
+            assert_eq!(e.tracker.counters(), counters);
+            assert_eq!(e.stats, stats);
+        }
     }
 
     fn good_record(e: &ColorPoseEstimator, pose: Option<Transform>) -> ColourFrameRecord {

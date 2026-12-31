@@ -452,15 +452,35 @@ pub(crate) fn session_leave_out_still(segment: Option<&scancraft_io::capture::Ca
     segment.and_then(|s| s.settings.get("leave_out_still")).and_then(serde_json::Value::as_bool).unwrap_or(false)
 }
 
-/// Takes out the pictures whose poses the still-background notice took back: all of them when nothing of
-/// the pass was left and its world frame started over.
-fn drop_pictures(pipeline: &mut scancraft_pipeline::PassPipeline, pictures: &mut Vec<scancraft_color::RgbKeyframe>, sessions: &mut Vec<u32>) {
+/// Takes out the current session's pictures whose poses the still-background notice took back: all
+/// of them when nothing of the pass was left and its world frame started over. `pictures_before` is
+/// the first picture of the session; earlier sessions can reuse the same device frame keys.
+fn drop_pictures(
+    pipeline: &mut scancraft_pipeline::PassPipeline,
+    pictures: &mut Vec<scancraft_color::RgbKeyframe>,
+    sessions: &mut Vec<u32>,
+    pictures_before: usize,
+) {
     let voided = pipeline.take_still_background_rgb_voided();
     let dropped = pipeline.take_still_background_pictures();
+    retain_current_session_pictures(pictures, sessions, pictures_before, voided, &dropped);
+}
+
+fn retain_current_session_pictures(
+    pictures: &mut Vec<scancraft_color::RgbKeyframe>,
+    sessions: &mut Vec<u32>,
+    pictures_before: usize,
+    voided: bool,
+    dropped: &[(u64, u64)],
+) {
     if !voided && dropped.is_empty() {
         return;
     }
-    let keep: Vec<bool> = pictures.iter().map(|p| !voided && !dropped.contains(&(p.timestamp_ms, p.depth_frame_index))).collect();
+    let keep: Vec<bool> = pictures
+        .iter()
+        .enumerate()
+        .map(|(i, p)| i < pictures_before || (!voided && !dropped.contains(&(p.timestamp_ms, p.depth_frame_index))))
+        .collect();
     let mut kept = keep.iter();
     pictures.retain(|_| *kept.next().unwrap());
     let mut kept = keep.iter();
@@ -1484,6 +1504,13 @@ pub(crate) fn replay_log(
             // From here on the tracker gets the frame, whatever the live run did with it.
             while resumes.front().is_some_and(|&t| t <= frame.timestamp_ms) {
                 resumes.pop_front();
+                // As live at a pause: flush waiting depth (and drop an unproven Hybrid trial) before
+                // note_pause. A trial can be dropped even when no marker-timed frame waited (the
+                // flush returns false), so drain row and picture effects unconditionally. A resume
+                // does not flush the tracker itself, unlike session end.
+                pipeline.flush_deferred(&mut tracker);
+                crate::capture::put_late_keyframes(&mut rows, seg as u32, &pipeline.take_deferred_keyframes());
+                drop_pictures(&mut pipeline, &mut pictures, &mut picture_sessions, pictures_before);
                 tracker.note_pause();
             }
             if is_track_only {
@@ -1497,7 +1524,7 @@ pub(crate) fn replay_log(
                     }
                 }
                 still_background_discarded += pipeline.take_still_background_discarded().len();
-                drop_pictures(&mut pipeline, &mut pictures, &mut picture_sessions);
+                drop_pictures(&mut pipeline, &mut pictures, &mut picture_sessions, pictures_before);
                 if tuning.colour_diag.is_some() {
                     let pose = status.as_ref().map_or(tracker.current_pose, |s| s.current_pose);
                     diag_rows.push(colour_diag_row(
@@ -1557,7 +1584,7 @@ pub(crate) fn replay_log(
                 merged_frames.retain(|&(s, _)| s != seg as u32);
             }
             let _ = tracker.take_new_points();
-            drop_pictures(&mut pipeline, &mut pictures, &mut picture_sessions);
+            drop_pictures(&mut pipeline, &mut pictures, &mut picture_sessions, pictures_before);
             if tuning.keep_pictures {
                 for mut picture in pipeline.take_new_rgb_keyframes() {
                     picture.id = pictures.len() as _;
@@ -2165,6 +2192,40 @@ mod tests {
         assert_eq!(of(&events, &[5000, 5060], &[1900, 1980]), [12_080], "no frame was logged after it");
         assert!(of(&events, &[12_120], &[9040]).is_empty(), "nothing came before the pause");
         assert!(of(&events, &[], &[]).is_empty());
+    }
+
+    #[test]
+    fn still_background_picture_drops_stop_at_the_session_boundary() {
+        let picture = |timestamp_ms, depth_frame_index| {
+            let camera = Arc::new(scancraft_core::ColorCamera {
+                width: 1,
+                height: 1,
+                intrinsics: scancraft_core::PinholeIntrinsics { fx: 1.0, fy: 1.0, cx: 0.0, cy: 0.0 },
+                distortion: [0.0; 5],
+                rotation: glam::Mat3::IDENTITY,
+                translation: glam::Vec3::ZERO,
+            });
+            let frame = scancraft_core::ColorFrame {
+                image: scancraft_core::RgbImage { width: 1, height: 1, channels: 3, data: vec![0; 3] },
+                jpeg: Some(Arc::new(Vec::new())),
+                timestamp_ms,
+                camera: Some(camera.clone()),
+            };
+            scancraft_color::RgbKeyframe::new(0, &frame, camera, scancraft_core::Transform::default(), 0.0, depth_frame_index).unwrap()
+        };
+        // Sessions restart their device frame numbers, so the first two pictures have the same key.
+        let mut pictures = vec![picture(40, 7), picture(40, 7), picture(50, 8), picture(60, 9)];
+        let mut sessions = vec![0, 1, 1, 1];
+        retain_current_session_pictures(&mut pictures, &mut sessions, 1, false, &[(40, 7)]);
+        let keys = |pictures: &[scancraft_color::RgbKeyframe]| pictures.iter().map(|p| (p.timestamp_ms, p.depth_frame_index)).collect::<Vec<_>>();
+        assert_eq!(keys(&pictures), vec![(40, 7), (50, 8), (60, 9)], "the earlier session's identical key survives");
+        assert_eq!(sessions, vec![0, 1, 1]);
+        assert_eq!(pictures.iter().map(|p| p.id).collect::<Vec<_>>(), vec![0, 1, 2]);
+
+        // A world-frame restart voids the current session's suffix, not the whole pass's pictures.
+        retain_current_session_pictures(&mut pictures, &mut sessions, 1, true, &[]);
+        assert_eq!(keys(&pictures), vec![(40, 7)]);
+        assert_eq!(sessions, vec![0]);
     }
 
     /// The simulator's platter was stopped with the capture for twelve seconds. Track Again (every

@@ -155,6 +155,18 @@ impl Landmarks {
         let used: HashSet<u32> = used.map(|l| l.track).collect();
         self.tracks.retain(|id, _| used.contains(id));
     }
+
+    /// Prunes to the landmarks used by retained keyframes and clears their accumulated readings.
+    /// A reading aggregate has no frame index, so a partial take-back cannot subtract only the
+    /// forgotten suffix's sightings. Reinitialising from the track's original `unsure` flag keeps
+    /// the retained views usable without letting a forgotten pose affect their depths. Track ids
+    /// and the next-id counter are deliberately conserved.
+    pub(crate) fn prune_and_reset_readings<'a>(&mut self, used: impl Iterator<Item = &'a Landmark>) {
+        self.keep_only(used);
+        for depth in self.tracks.values_mut() {
+            *depth = LandmarkDepth::new(depth.unsure);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -183,6 +195,29 @@ mod tests {
         assert_eq!(l.belief(&second[2]), LandmarkDepth::new(false).belief(), "new, elsewhere");
         l.keep_only(second.iter());
         assert_eq!(l.tracks.len(), 3);
+    }
+
+    #[test]
+    fn partial_forget_resets_readings_but_conserves_track_ids() {
+        let mut l = Landmarks::default();
+        let world = [Vec3::new(0.0, 300.0, 0.0), Vec3::new(20.0, 300.0, 0.0)];
+        let retained = l.store(Vec3::ZERO, Vec3::Y, &world, &[false, true], &[None, None]);
+        let dropped = l.store(Vec3::ZERO, Vec3::Y, &world[..1], &[false], &[None]);
+        for _ in 0..6 {
+            l.tracks.get_mut(&retained[0].track).unwrap().note(&DepthReading { offset_mm: 5.0, sigma_mm: 1.0, across: 0.0 });
+        }
+        assert!(l.belief(&retained[0]).0 > 4.0, "the fixture acquired a depth reading");
+        let next = l.next;
+
+        l.prune_and_reset_readings(retained.iter());
+
+        assert_eq!(l.len(), 2);
+        assert!(!l.tracks.contains_key(&dropped[0].track));
+        assert_eq!(l.next, next);
+        assert_eq!(l.belief(&retained[0]), LandmarkDepth::new(false).belief());
+        assert_eq!(l.belief(&retained[1]), LandmarkDepth::new(true).belief(), "the original uncertainty is conserved");
+        let new = l.store(Vec3::ZERO, Vec3::Y, &world[..1], &[false], &[None]);
+        assert_eq!(new[0].track, next, "a forgotten track id is never reused");
     }
 
     fn turned(deg: f32) -> Transform {

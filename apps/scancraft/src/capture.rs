@@ -77,6 +77,9 @@ pub struct LiveRecording {
 pub struct LeftByWorker {
     /// Every colour picture of the session.
     pub pictures: Vec<scancraft_color::RgbKeyframe>,
+    /// Whether the session voided the pass's existing pictures, making the session baseline zero.
+    /// Unlike the live update's flag, this stays with the final handoff after that update was delivered.
+    pub pictures_voided: bool,
     /// What the pass's model was made on (`PassMeta::track_basis`).
     pub track_basis: Option<scancraft_io::live_mask::TrackBasis>,
     /// `PassMeta::turntable_region`.
@@ -84,12 +87,13 @@ pub struct LeftByWorker {
 }
 
 impl LeftByWorker {
-    /// Gives the pass what it has not taken yet. `before`: the pictures it had when the session began.
+    /// Replaces the session's pictures with the worker's complete remaining list. `before`: the
+    /// pictures it had when the session began, unless the session voided them.
     pub fn give(self, before: usize, pictures: &mut Vec<scancraft_color::RgbKeyframe>, meta: &mut crate::project::PassMeta) {
         meta.track_basis = self.track_basis.or(meta.track_basis);
         meta.turntable_region = self.turntable_region.or(meta.turntable_region);
-        let have = pictures.len().saturating_sub(before);
-        for mut view in self.pictures.into_iter().skip(have) {
+        pictures.truncate(if self.pictures_voided { 0 } else { before });
+        for mut view in self.pictures {
             view.id = pictures.len() as _;
             pictures.push(view);
         }
@@ -639,6 +643,114 @@ pub fn state_name(state: scancraft_slam::TrackingState) -> &'static str {
         scancraft_slam::TrackingState::Tracking => "tracking",
         scancraft_slam::TrackingState::Slow => "slow",
         scancraft_slam::TrackingState::Lost => "lost",
+    }
+}
+
+#[cfg(test)]
+mod left_by_worker_tests {
+    use super::*;
+
+    fn picture(id: u64, timestamp_ms: u64) -> scancraft_color::RgbKeyframe {
+        scancraft_color::RgbKeyframe {
+            id,
+            timestamp_ms,
+            jpeg: Arc::new(vec![timestamp_ms as u8]),
+            width: 1,
+            height: 1,
+            camera: Arc::new(scancraft_core::ColorCamera {
+                width: 1,
+                height: 1,
+                intrinsics: scancraft_core::PinholeIntrinsics { fx: 1.0, fy: 1.0, cx: 0.0, cy: 0.0 },
+                distortion: [0.0; 5],
+                rotation: glam::Mat3::IDENTITY,
+                translation: glam::Vec3::ZERO,
+            }),
+            sensor_pose: Default::default(),
+            camera_pose: Default::default(),
+            sharpness: 0.0,
+            depth_frame_index: timestamp_ms,
+            object: None,
+        }
+    }
+
+    fn pictures(timestamps: &[u64]) -> Vec<scancraft_color::RgbKeyframe> {
+        timestamps.iter().enumerate().map(|(id, &t)| picture(id as u64, t)).collect()
+    }
+
+    fn left(pictures: Vec<scancraft_color::RgbKeyframe>, pictures_voided: bool) -> LeftByWorker {
+        LeftByWorker { pictures, pictures_voided, ..Default::default() }
+    }
+
+    fn meta() -> crate::project::PassMeta {
+        crate::project::PassMeta::imported(String::new())
+    }
+
+    fn state(pictures: &[scancraft_color::RgbKeyframe]) -> Vec<(u64, u64)> {
+        pictures.iter().map(|p| (p.id, p.timestamp_ms)).collect()
+    }
+
+    fn assert_state(pictures: &[scancraft_color::RgbKeyframe], expected: &[(u64, u64)]) {
+        assert_eq!(state(pictures).as_slice(), expected);
+    }
+
+    #[test]
+    fn case_a_worker_remaining_pictures_replace_a_stale_wrong_pose_suffix() {
+        // The app still has the wrong-pose suffix because Stop dropped the update that removed it.
+        let before = 2;
+        let mut app = pictures(&[10, 11, 20, 21, 22, 23]);
+        let mut remaining = pictures(&[20, 21, 24]);
+        for (i, picture) in remaining.iter_mut().enumerate() {
+            picture.id = 100 + i as u64;
+        }
+
+        left(remaining, false).give(before, &mut app, &mut meta());
+
+        // Earlier sessions stay; every remaining worker picture appears once with a fresh id.
+        assert_state(&app, &[(0, 10), (1, 11), (2, 20), (3, 21), (4, 24)]);
+    }
+
+    #[test]
+    fn case_b_delivered_void_update_does_not_duplicate_the_new_world_pictures() {
+        // The app already cleared the old world and took two pictures of the new one.
+        let before = 4;
+        let mut app = pictures(&[30, 31]);
+        let remaining = pictures(&[30, 31, 32]);
+
+        left(remaining, true).give(before, &mut app, &mut meta());
+
+        assert_state(&app, &[(0, 30), (1, 31), (2, 32)]);
+    }
+
+    #[test]
+    fn case_c_undelivered_void_update_still_clears_the_old_world() {
+        // Stop dropped the void update, so the app still has earlier sessions and the old suffix.
+        let before = 2;
+        let mut app = pictures(&[10, 11, 20, 21]);
+        let remaining = pictures(&[30, 31]);
+
+        left(remaining, true).give(before, &mut app, &mut meta());
+
+        assert_state(&app, &[(0, 30), (1, 31)]);
+    }
+
+    #[test]
+    fn direct_seam_cloned_handoffs_are_authoritative_and_idempotent() {
+        let before = 2;
+        let mut original = pictures(&[10, 11, 20, 21, 22]);
+        let mut copied = original.clone();
+        let left = left(pictures(&[20, 21, 24]), false);
+        let mut original_meta = meta();
+        let mut copied_meta = meta();
+
+        // Add Passes clones the handoff for a parked tab; showing that tab takes the original.
+        left.clone().give(before, &mut copied, &mut copied_meta);
+        left.clone().give(before, &mut original, &mut original_meta);
+        // A direct repeat over an already-updated list must not append a second copy.
+        left.give(before, &mut copied, &mut copied_meta);
+
+        let expected = [(0, 10), (1, 11), (2, 20), (3, 21), (4, 24)];
+        assert_state(&original, &expected);
+        assert_state(&copied, &expected);
     }
 }
 

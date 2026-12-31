@@ -3388,6 +3388,15 @@ impl ScanCraftApp {
                         }
                     }
                     let continued = self.continue_pass.take().filter(|id| self.passes.iter().any(|p| p.id == *id));
+                    // A continued pass with neither a model nor a kept frame starts in a new world.
+                    // Drop its old pictures before the history snapshot and the new session's
+                    // `pictures_before` baseline are taken.
+                    if let Some(pass) = continued.and_then(|id| self.passes.iter_mut().find(|p| p.id == id)) {
+                        let new_world = pass.tracker.lock().is_ok_and(|t| !t.has_model() && t.keyframes().iter().all(|k| k.discarded));
+                        if new_world {
+                            pass.rgb_keyframes.clear();
+                        }
+                    }
                     // The capture is a step of the undo history (a marker map capture keeps no pass).
                     if !self.marker_maps.capturing() {
                         self.record_capture(continued.or(self.reserved_pass).unwrap_or(self.next_pass_id), continued.is_some());
@@ -3974,7 +3983,10 @@ impl ScanCraftApp {
                         // ended frame (at its old pose it would be projected onto the new model).
                         pass.rgb_keyframes.clear();
                         // Nothing of the pass is left, so nothing of it is shown.
-                        pass.layer.retain(|_| false);
+                        if pass.layer.retain(|_| false) {
+                            self.next_generation += 1;
+                            pass.layer.generation = self.next_generation;
+                        }
                     }
                     if !u.rgb_keyframes_dropped.is_empty() {
                         pass.rgb_keyframes.retain(|k| !u.rgb_keyframes_dropped.contains(&(k.timestamp_ms, k.depth_frame_index)));
@@ -4053,21 +4065,25 @@ impl ScanCraftApp {
                 self.still_left_out = true;
             }
             if !u.still_background_discarded.is_empty() {
-                // The still-background notice took keyframes out of the pass (restorable in the
-                // Browser, a frame's right-click menu): say so in one toast, and mark them
-                // discarded in the pass's list.
-                let n = u.still_background_discarded.len();
+                // Mark actual kept -> discarded transitions, and say so in one toast. Restore is
+                // offered only while a kept frame in the same world remains; a voided world starts
+                // again instead.
+                let mut n = 0usize;
+                let mut kept = false;
                 if let Some(id) = self.active_pass {
                     if let Some(pass) = self.passes.iter_mut().find(|p| p.id == id) {
                         for k in pass.keyframes.iter_mut() {
-                            if u.still_background_discarded.contains(&k.id) {
+                            if u.still_background_discarded.contains(&k.id) && !k.discarded {
                                 k.discarded = true;
+                                n += 1;
                             }
                         }
+                        kept = pass.keyframes.iter().any(|k| !k.discarded);
                     }
                 }
                 let why = if self.still_background_hold().is_some_and(|o| o.follows_still) { "did not turn with the part" } else { "showed only the background" };
-                self.show_toast(format!("{n} frames {why} and were taken out of the pass. Restore them in the Browser (right-click a frame)."));
+                let action = if u.rgb_keyframes_voided || !kept { "Nothing was left; the pass starts again." } else { "Restore them in the Browser (right-click a frame)." };
+                self.show_toast(format!("{n} frames {why} and were taken out of the pass. {action}"));
             }
             // Whatever the tracker fused belongs in the pass, even if it arrives just after a
             // pause; the worker stops registering while paused.
@@ -6948,7 +6964,9 @@ impl ScanCraftApp {
         // A switch committed just before Stop can be discovered only after the
         // tracker lock is released. Never leave an empty reference in the merge.
         if taken && after == Some(0) {
-            let nothing = before == Some(0);
+            // The final snapshot can drop a trial that the live layer still showed. Once the
+            // taken snapshot is empty, the pass is empty even when `before` was not.
+            let nothing = before == Some(0) || before != after;
             if let Some(p) = self.passes.iter_mut().find(|p| p.id == id) {
                 p.meta.alignment = AlignState::Unaligned;
                 p.meta.included = false;
@@ -20137,7 +20155,51 @@ pub(crate) mod tests {
         add_pass(&mut live, 1, AlignState::Reference);
         assert!(live.refresh_finished_pass(1));
         assert_eq!(live.reference_pass(), None);
-        assert!(!live.passes[0].meta.included);
+        assert!(live.passes.is_empty(), "an unrecorded empty pass is dropped");
+    }
+
+    #[test]
+    fn late_dropped_trial_restores_hidden_reference_and_status() {
+        let mut live = app();
+        add_pass(&mut live, 1, AlignState::Reference);
+        add_pass(&mut live, 2, AlignState::Unaligned);
+        live.passes[1].layer.visible = false;
+        live.pending_final.insert(1, HiddenForCapture { passes: vec![2], ..Default::default() });
+        live.status = "Capture stopped · 300 points".into();
+        // The live layer had points, but the final tracker snapshot dropped the whole trial.
+        assert!(live.passes[0].layer.len() > 0);
+        assert!(live.refresh_finished_pass(1));
+        assert_eq!(live.passes.iter().map(|p| p.id).collect::<Vec<_>>(), vec![2]);
+        assert!(live.passes[0].layer.visible, "the pass hidden for the capture is restored");
+        assert_eq!(live.reference_pass(), Some(2));
+        assert_eq!(live.status, "Capture stopped · no points");
+    }
+
+    #[test]
+    fn continuing_an_empty_tracker_clears_old_pictures_before_capture_record() {
+        let mut app = app();
+        add_pass(&mut app, 1, AlignState::Unaligned);
+        let config = ScanConfig { color_texture: true, turntable_mode: scancraft_driver::TurntableMode::HandheldFreeform, ..Default::default() };
+        {
+            let pass = app.passes.iter_mut().find(|p| p.id == 1).unwrap();
+            pass.meta.scan_config = config.clone();
+            pass.rgb_keyframes = vec![audit::picture(1, 1)];
+        }
+        app.continue_pass = Some(1);
+        app.capture = Capture::Starting;
+        // Keep the frame sender alive so the worker cannot finish and overwrite the state while
+        // this test inspects the start-of-capture snapshot.
+        let (tx, rx) = mpsc::channel::<scancraft_core::SensorFrame>(1);
+        let start = Box::new(CaptureStart { info: None, target: None, pass_dir: None, not_recorded: Some("test".into()), drops: None });
+        app.dev_tx.try_send(DeviceEvent::ScanStarted(rx.into(), config, start)).unwrap();
+        app.poll_device_events();
+
+        let pass = app.passes.iter().find(|p| p.id == 1).unwrap();
+        assert!(pass.rgb_keyframes.is_empty(), "pictures from the ended world are not carried into the new one");
+        assert_eq!(pass.meta.capture.as_ref().unwrap().lock().unwrap().pictures_before, 0);
+        let before = app.history.before_capture(1).expect("the capture history step");
+        assert!(before.passes.iter().find(|p| p.id == 1).unwrap().rgb_keyframes.is_empty(), "the history snapshot is taken after the stale pictures are cleared");
+        drop(tx);
     }
 
     #[test]
@@ -23589,6 +23651,43 @@ pub(crate) mod tests {
         );
     }
 
+    #[test]
+    fn still_background_toast_counts_only_new_discards_and_respects_world_restart() {
+        let mut app = app();
+        let tx = start_view_capture(&mut app, 1);
+        {
+            let pass = app.passes.iter_mut().find(|p| p.id == 1).unwrap();
+            let info = |id, discarded| KeyframeInfo {
+                id,
+                rmse_mm: 0.0,
+                visibility_conflict: 0.0,
+                new_points: 0,
+                points: 0,
+                discarded,
+                keyframe: true,
+                view: true,
+            };
+            pass.keyframes = vec![info(1, true), info(2, false), info(3, false)];
+        }
+        // Already discarded, duplicate and unknown ids are not new transitions.
+        tx.try_send(ScanUpdate { still_background_discarded: vec![1, 2, 2, 99], ..Default::default() }).unwrap();
+        app.poll_updates(&egui::Context::default());
+        let toast = app.current_toast().unwrap_or("");
+        assert!(toast.contains("1 frames showed only the background") && toast.contains("Restore them in the Browser"), "{toast:?}");
+
+        // A voided world offers no Restore even though the app's copy still has a kept frame.
+        tx.try_send(ScanUpdate { still_background_discarded: vec![2], rgb_keyframes_voided: true, ..Default::default() }).unwrap();
+        app.poll_updates(&egui::Context::default());
+        let toast = app.current_toast().unwrap_or("");
+        assert!(toast.contains("Nothing was left") && toast.contains("pass starts again") && !toast.contains("Restore"), "{toast:?}");
+
+        // The same message applies when the last kept frame is taken out without a void flag.
+        tx.try_send(ScanUpdate { still_background_discarded: vec![3], ..Default::default() }).unwrap();
+        app.poll_updates(&egui::Context::default());
+        let toast = app.current_toast().unwrap_or("");
+        assert!(toast.contains("Nothing was left") && toast.contains("pass starts again") && !toast.contains("Restore"), "{toast:?}");
+    }
+
     /// Hybrid HD: poses that did not turn with the part. The words name that case, on screen, in the status
     /// line and in the message, and the pictures taken at those poses go too.
     #[test]
@@ -23602,6 +23701,21 @@ pub(crate) mod tests {
             let k = &app.passes.iter().find(|p| p.id == 1).unwrap().rgb_keyframes;
             (vec![of(&k[2]), of(&k[3])], vec![of(&k[0]), of(&k[1])])
         };
+        {
+            let pass = app.passes.iter_mut().find(|p| p.id == 1).unwrap();
+            pass.keyframes = (7..=9u64)
+                .map(|id| KeyframeInfo {
+                    id,
+                    rmse_mm: 0.0,
+                    visibility_conflict: 0.0,
+                    new_points: 0,
+                    points: 0,
+                    discarded: false,
+                    keyframe: true,
+                    view: true,
+                })
+                .collect();
+        }
         let mut status = tracking_status(scancraft_slam::TrackingState::Lost);
         status.out_of_range = Some(scancraft_slam::OutOfRange { distance_mm: None, follows_still: true });
         tx.try_send(ScanUpdate { tracking: Some(status), still_background_discarded: vec![7, 8], rgb_keyframes_dropped: gone, ..Default::default() }).unwrap();
@@ -23624,9 +23738,16 @@ pub(crate) mod tests {
         let tx = start_view_capture(&mut app, 1);
         feed(&mut app, &tx, cube_points(1000, Vec3::ZERO, 40.0));
         assert_eq!(app.passes.iter().find(|p| p.id == 1).unwrap().layer.len(), 1000);
+        let (old_generation, old_next) = {
+            let pass = app.passes.iter().find(|p| p.id == 1).unwrap();
+            (pass.layer.generation, app.next_generation)
+        };
         tx.try_send(ScanUpdate { rgb_keyframes_voided: true, ..scan_update(cube_points(300, Vec3::ZERO, 40.0)) }).unwrap();
         app.poll_updates(&egui::Context::default());
-        assert_eq!(app.passes.iter().find(|p| p.id == 1).unwrap().layer.len(), 300);
+        let pass = app.passes.iter().find(|p| p.id == 1).unwrap();
+        assert_eq!(pass.layer.len(), 300);
+        assert_ne!(pass.layer.generation, old_generation, "removing the old points invalidates the uploaded layer");
+        assert_eq!((pass.layer.generation, app.next_generation), (old_next + 1, old_next + 1));
     }
 
     #[test]

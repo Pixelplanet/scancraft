@@ -367,7 +367,10 @@ pub struct TurntableFilter {
     /// Feature/Color passes need a visible support surface before discarding points.
     require_support: bool,
     /// Only Hybrid with the normal near range has been validated for
-    /// separating a distant layer without a visible support plane.
+    /// separating a distant layer without a visible support plane. The enabled
+    /// choice lasts for the pass; `split_distant_layer` is the pending one-shot
+    /// attempt consumed by `registration_view`.
+    split_distant_layer_enabled: bool,
     split_distant_layer: bool,
     registration_limit_mm: Option<f32>,
     registration_subsets: usize,
@@ -494,6 +497,7 @@ impl TurntableFilter {
             review_tries: 0,
             pooled_frames: 0,
             require_support: false,
+            split_distant_layer_enabled: false,
             split_distant_layer: false,
             registration_limit_mm: None,
             registration_subsets: 0,
@@ -551,7 +555,9 @@ impl TurntableFilter {
     pub(crate) fn hybrid_background(&mut self, near_mm: f32) {
         // A tightened near window may remove most of the rotating part
         // before we even see it. Splitting on the remainder is unstable.
-        self.split_distant_layer = near_mm <= 200.0;
+        let enabled = near_mm <= 200.0;
+        self.split_distant_layer_enabled = enabled;
+        self.split_distant_layer = enabled;
     }
 
     pub fn defer_lines(&mut self) {
@@ -924,6 +930,11 @@ impl DepthSource for TurntableFilter {
         self.rim_pool.clear();
         self.pooled_frames = 0;
         self.uncropped = false;
+        // The abandoned scene's registration boundary must not cut the next
+        // part. Re-arm the pass's Hybrid split even when the previous armed
+        // view found no boundary and returned None.
+        self.registration_limit_mm = None;
+        self.split_distant_layer = self.split_distant_layer_enabled;
         self.retry_frames = 0;
         self.retry_start_rotation = None;
         self.retry_stopped = false;
@@ -4073,6 +4084,47 @@ mod tests {
         assert!(registration_limit(&g.cloud).is_none());
         assert_eq!(filter.registration_view(&mut g).unwrap().len(), 4100);
         assert_eq!(g.cloud.len(), 4000);
+    }
+
+    #[test]
+    fn restart_resets_distant_layer_registration_state() {
+        let config = TurntableConfig { init_frames: 1, ..Default::default() };
+        let mut filter = TurntableFilter::new(Box::new(OnDeviceDepth::new(200., 600.)), config).require_visible_support();
+        filter.hybrid_background(200.);
+        filter.uncropped = true;
+        let layered = |front_y: f32, rear_y: f32| {
+            let mut points = vec![scancraft_core::Point3D::new([0., front_y, 0.]); 2000];
+            points.extend(vec![scancraft_core::Point3D::new([0., rear_y, 0.]); 8000]);
+            FrameGeometry { cloud: PointCloud::from_points(points), ..Default::default() }
+        };
+
+        // An armed search that finds no boundary returns None. Restarting must
+        // not spend the pass's only opportunity to choose one.
+        let mut no_boundary = FrameGeometry {
+            cloud: PointCloud::from_points(vec![scancraft_core::Point3D::new([0., 240., 0.]); 1000]),
+            ..Default::default()
+        };
+        assert!(filter.registration_view(&mut no_boundary).is_none());
+        filter.restart_region_search();
+        filter.uncropped = true;
+        let mut part = layered(500., 670.);
+        assert_eq!(filter.registration_view(&mut part).expect("restart re-arms the split").len(), 10000);
+        assert_eq!(part.cloud.len(), 2000);
+        assert!(part.cloud.points.iter().all(|p| p.position[1] == 500.));
+        assert_eq!(filter.registration_subsets(), 1);
+
+        // The boundary latched for that part belongs to the abandoned scene,
+        // and the diagnostic count remains cumulative across the restart.
+        filter.restart_region_search();
+        assert_eq!(filter.registration_limit_mm, None);
+        assert!(filter.split_distant_layer);
+        assert_eq!(filter.registration_subsets(), 1);
+        filter.uncropped = true;
+        let mut later_part = layered(800., 970.);
+        assert_eq!(filter.registration_view(&mut later_part).expect("restart chooses a fresh boundary").len(), 10000);
+        assert_eq!(later_part.cloud.len(), 2000);
+        assert!(later_part.cloud.points.iter().all(|p| p.position[1] == 800.));
+        assert_eq!(filter.registration_subsets(), 2);
     }
 
     /// On-device depth whose surface comes as the fill as well.

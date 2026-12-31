@@ -339,6 +339,9 @@ struct TrackKeyframe {
     /// Stable id (a counter, never reused): correspondence export refers to keyframes by id,
     /// not by their index in the deque (which shifts as old keyframes are dropped).
     id: u32,
+    /// The sensor frame whose accepted pose placed this view. Used for partial take-back.
+    /// `None` is a legacy, unknown-age view and is never retained by selective forgetting.
+    frame_index: Option<u64>,
     pose: Transform,
     features: Vec<Feature>,
     world: Vec<Vec3>,
@@ -759,12 +762,26 @@ impl ColorTracker {
 
     /// Tells the tracker the pose finally accepted for the last estimated frame (after ICP).
     /// The frame becomes a tracking keyframe if it sees new ground.
+    ///
+    /// Compatibility wrapper for callers without a sensor frame index. A selective
+    /// [`forget_from`](Self::forget_from) drops these untagged views rather than risk keeping a
+    /// view from the forgotten suffix.
     pub fn accept(&mut self, pose: &Transform) {
+        self.accept_inner(None, pose);
+    }
+
+    /// [`accept`](Self::accept), tagged with the accepted sensor `frame_index` so a partial
+    /// take-back can retain exactly the views placed before its first forgotten frame.
+    pub fn accept_frame(&mut self, frame_index: u64, pose: &Transform) {
+        self.accept_inner(Some(frame_index), pose);
+    }
+
+    fn accept_inner(&mut self, frame_index: Option<u64>, pose: &Transform) {
         let Some(obs) = self.pending.take() else {
             self.last_accept = AcceptEvent { kind: AcceptKind::NoPending, dev_deg: f32::NAN, dev_mm: f32::NAN };
             return;
         };
-        self.remember_print(&obs, pose);
+        self.remember_print(&obs, pose, frame_index);
         // S0 diagnostics: how far the final pose sits from the colour proposal, about the
         // pending observation's pivot (NaN without a proposal).
         let dev = match (self.proposal, Self::pending_pivot(&obs)) {
@@ -776,7 +793,7 @@ impl ColorTracker {
         };
         let event = |kind: AcceptKind| AcceptEvent { kind, dev_deg: dev.0, dev_mm: dev.1 };
         if self.config.anchor == KeyframeAnchor::ColourProposal && self.proposal.is_some() {
-            self.accept_at_proposal(obs, dev, event);
+            self.accept_at_proposal(frame_index, obs, dev, event);
             return;
         }
         if let Some(q) = self.proposal {
@@ -820,7 +837,7 @@ impl ColorTracker {
             return;
         }
         let forced = self.last_stats.inliers < self.config.keyframe_min_inliers && !self.keyframes.is_empty() && !far_from_all;
-        self.keyframes.push_back(TrackKeyframe { id: self.next_keyframe_id, pose: *pose, features, world, image: obs.image, landmarks: Vec::new(), surface: None });
+        self.keyframes.push_back(TrackKeyframe { id: self.next_keyframe_id, frame_index, pose: *pose, features, world, image: obs.image, landmarks: Vec::new(), surface: None });
         self.next_keyframe_id += 1;
         while self.keyframes.len() > self.config.max_keyframes {
             self.keyframes.pop_front();
@@ -843,7 +860,7 @@ impl ColorTracker {
     /// `dev` is the pivot distance between the final pose and the proposal, computed by
     /// [`accept`](Self::accept) about the pending observation's pivot; the agreement gate is
     /// that distance.
-    fn accept_at_proposal(&mut self, obs: Observation, dev: (f32, f32), event: impl Fn(AcceptKind) -> AcceptEvent) {
+    fn accept_at_proposal(&mut self, frame_index: Option<u64>, obs: Observation, dev: (f32, f32), event: impl Fn(AcceptKind) -> AcceptEvent) {
         let q = self.proposal.expect("the caller checked the proposal is present");
         // Strength: a weak estimate anchors nothing.
         if self.last_stats.inliers < self.config.anchor_min_inliers || self.last_stats.rms_px > self.config.anchor_max_rms_px {
@@ -860,7 +877,7 @@ impl ColorTracker {
             return;
         }
         let inliers = self.last_stats.inliers;
-        self.store_spaced(obs, q, &[], &[], inliers, event);
+        self.store_spaced(frame_index, obs, q, &[], &[], inliers, event);
     }
 
     /// [`accept`](Self::accept) for a pose the joint colour + geometry fit found and the
@@ -872,6 +889,17 @@ impl ColorTracker {
     /// The frame's matches also say how deep their landmarks lie, judged against its `surface` (points
     /// and normals, scanner frame) and each other.
     pub fn accept_joint(&mut self, pose: &Transform, surface: &[(Vec3, Vec3)]) {
+        self.accept_joint_inner(None, pose, surface);
+    }
+
+    /// [`accept_joint`](Self::accept_joint), tagged with the accepted sensor `frame_index` for
+    /// selective partial take-back. The untagged compatibility wrapper above drops its views on
+    /// a selective forget because their age is unknown.
+    pub fn accept_joint_frame(&mut self, frame_index: u64, pose: &Transform, surface: &[(Vec3, Vec3)]) {
+        self.accept_joint_inner(Some(frame_index), pose, surface);
+    }
+
+    fn accept_joint_inner(&mut self, frame_index: Option<u64>, pose: &Transform, surface: &[(Vec3, Vec3)]) {
         let Some(obs) = self.pending.take() else {
             self.last_accept = AcceptEvent::default();
             return;
@@ -883,7 +911,7 @@ impl ColorTracker {
         };
         // The colour pose's own inliers may be the desk's.
         let inliers = self.last_camera.as_ref().map_or(0, |camera| self.explained(&self.last_corrs, camera, pose));
-        self.store_spaced(obs, *pose, surface, &known, inliers, |kind| AcceptEvent { kind, dev_deg: dev.0, dev_mm: dev.1 });
+        self.store_spaced(frame_index, obs, *pose, surface, &known, inliers, |kind| AcceptEvent { kind, dev_deg: dev.0, dev_mm: dev.1 });
     }
 
     /// Notes what the matches of a frame placed at `pose` say about the depth of their landmarks.
@@ -913,7 +941,7 @@ impl ColorTracker {
     /// Adds `obs`, with the surface `points` and the landmarks its features are `known` to show, as a
     /// keyframe at `q` (which explains `inliers` matches) when it sees new ground or, below the inlier
     /// floor, moved far enough from the newest keyframe.
-    fn store_spaced(&mut self, obs: Observation, q: Transform, points: &[(Vec3, Vec3)], known: &[Option<Landmark>], inliers: usize, event: impl Fn(AcceptKind) -> AcceptEvent) {
+    fn store_spaced(&mut self, frame_index: Option<u64>, obs: Observation, q: Transform, points: &[(Vec3, Vec3)], known: &[Option<Landmark>], inliers: usize, event: impl Fn(AcceptKind) -> AcceptEvent) {
         let pivot = ColorTracker::pending_pivot(&obs).unwrap_or(Vec3::ZERO);
         // The new-ground test compares the proposal against the keyframes' stored poses.
         let far_from_all = self.keyframes.iter().all(|k| {
@@ -945,7 +973,7 @@ impl ColorTracker {
             let (points, normals): (Vec<Vec3>, Vec<Vec3>) = points.iter().map(|(p, n)| (q.transform_point3(*p), q.rotation * *n)).unzip();
             surface = (!points.is_empty()).then(|| Arc::new(PlaneTarget::new(points, normals)));
         }
-        self.keyframes.push_back(TrackKeyframe { id: self.next_keyframe_id, pose: q, features, world, image: obs.image, landmarks, surface });
+        self.keyframes.push_back(TrackKeyframe { id: self.next_keyframe_id, frame_index, pose: q, features, world, image: obs.image, landmarks, surface });
         self.next_keyframe_id += 1;
         while self.keyframes.len() > self.config.max_keyframes {
             self.keyframes.pop_front();
@@ -978,7 +1006,7 @@ impl ColorTracker {
         self.print.get_or_insert_default();
     }
 
-    fn remember_print(&mut self, obs: &Observation, pose: &Transform) {
+    fn remember_print(&mut self, obs: &Observation, pose: &Transform, frame_index: Option<u64>) {
         let Some(print) = self.print.as_mut().filter(|p| p.len() < PRINT_VIEWS) else { return };
         let known = |v: &std::sync::Arc<TrackKeyframe>| {
             v.pose.translation.distance(pose.translation) < PRINT_STEP.1 && v.pose.rotation.angle_between(pose.rotation) < PRINT_STEP.0
@@ -988,7 +1016,7 @@ impl ColorTracker {
         }
         let (features, world): (Vec<Feature>, Vec<Vec3>) =
             obs.features.iter().zip(&obs.points).filter_map(|(f, p)| p.map(|p| (*f, pose.transform_point3(p)))).unzip();
-        print.push(std::sync::Arc::new(TrackKeyframe { pose: *pose, features, world, id: 0, image: None, landmarks: Vec::new(), surface: None }));
+        print.push(std::sync::Arc::new(TrackKeyframe { pose: *pose, features, world, id: 0, frame_index, image: None, landmarks: Vec::new(), surface: None }));
     }
 
     /// What was printed where on the sides seen so far, and what the frame of the last estimate
@@ -1007,6 +1035,32 @@ impl ColorTracker {
     /// Drops the frame of the last estimate (it was not accepted).
     pub fn reject(&mut self) {
         self.pending = None;
+    }
+
+    /// Forgets colour views placed at sensor `first_frame_index` and later, retaining the views
+    /// before it. Keyframe and landmark ids, diagnostic counters and configuration are conserved;
+    /// in particular, a new view never reuses an id exported before the take-back.
+    ///
+    /// Everything derived from the last estimate or accepted suffix frame is cleared, so no pending
+    /// observation, proposal or correspondence can reintroduce a forgotten pose. Landmark depth
+    /// readings are aggregates without frame tags: tracks used by retained views keep their ids and
+    /// original uncertainty, but their readings are reset rather than letting suffix sightings
+    /// contaminate the retained map ([`Landmarks::prune_and_reset_readings`]).
+    pub fn forget_from(&mut self, first_frame_index: u64) {
+        self.keyframes.retain(|k| k.frame_index.is_some_and(|index| index < first_frame_index));
+        if let Some(print) = &mut self.print {
+            print.retain(|k| k.frame_index.is_some_and(|index| index < first_frame_index));
+        }
+        self.landmarks.prune_and_reset_readings(self.keyframes.iter().flat_map(|k| k.landmarks.iter()));
+        self.camera = None;
+        self.last_corrs.clear();
+        self.last_camera = None;
+        self.moving = None;
+        self.pending = None;
+        self.proposal = None;
+        self.failures = 0;
+        self.last_stats = ColorTrackStats::default();
+        self.last_accept = AcceptEvent::default();
     }
 
     pub fn reset(&mut self) {
@@ -1474,6 +1528,68 @@ mod tests {
         assert_eq!(tracker.last_stats.inliers, first.inliers);
         assert!(!spatial_support(&[Vec2::ZERO, Vec2::ONE, Vec2::splat(0.5)]));
         assert!(spatial_support(&[Vec2::ZERO, Vec2::X, Vec2::Y]));
+    }
+
+    #[test]
+    fn selective_forget_keeps_only_the_tagged_prefix_and_conserves_ids() {
+        let view = |id, frame_index| TrackKeyframe {
+            id,
+            frame_index,
+            pose: Transform::default(),
+            features: Vec::new(),
+            world: Vec::new(),
+            image: None,
+            landmarks: Vec::new(),
+            surface: None,
+        };
+        let mut tracker = ColorTracker::default();
+        tracker.keyframes = VecDeque::from([view(2, Some(10)), view(3, Some(20)), view(4, None)]);
+        tracker.print = Some(vec![Arc::new(view(0, Some(10))), Arc::new(view(0, Some(20))), Arc::new(view(0, None))]);
+        tracker.next_keyframe_id = 9;
+        tracker.counters.added = 7;
+        tracker.camera = Some(camera().as_ref().clone());
+        tracker.last_camera = Some(camera().as_ref().clone());
+        tracker.last_corrs.push(Corr::plain(Vec2::ZERO, None, Vec3::ZERO));
+        tracker.moving = Some(Transform::default());
+        tracker.pending = Some(Observation { features: Vec::new(), pixels: Vec::new(), points: Vec::new(), image: None, unsure: Vec::new() });
+        tracker.proposal = Some(Transform::default());
+        tracker.failures = 3;
+        tracker.last_stats = ColorTrackStats { features: 99, ..ColorTrackStats::default() };
+        tracker.last_accept = AcceptEvent { kind: AcceptKind::Added, dev_deg: 0.0, dev_mm: 0.0 };
+        let min_depth_mm = tracker.config.min_depth_mm;
+
+        tracker.forget_from(20);
+
+        assert_eq!(tracker.keyframes.iter().map(|k| (k.id, k.frame_index)).collect::<Vec<_>>(), [(2, Some(10))]);
+        let print = tracker.print.as_ref().unwrap();
+        assert_eq!(print.iter().map(|k| k.frame_index).collect::<Vec<_>>(), [Some(10)], "unknown-age and suffix print views are dropped");
+        assert_eq!(tracker.next_keyframe_id, 9);
+        assert_eq!(tracker.counters.added, 7);
+        assert_eq!(tracker.config.min_depth_mm, min_depth_mm);
+        assert!(tracker.camera.is_none() && tracker.last_camera.is_none());
+        assert!(tracker.last_corrs.is_empty() && tracker.pending.is_none() && tracker.proposal.is_none() && tracker.moving.is_none());
+        assert_eq!(tracker.failures, 0);
+        assert_eq!(tracker.last_stats, ColorTrackStats::default());
+        assert_eq!(tracker.last_accept.kind, AcceptKind::NoPending);
+    }
+
+    #[test]
+    fn legacy_accept_is_unknown_age_and_is_dropped_by_selective_forget() {
+        let cam = camera();
+        let texture = crate::features::blob_texture(900, 700, 3);
+        let pose = Transform::default();
+        let (image, depth) = render_plane(&pose, &texture, &cam);
+        let mut tracker = ColorTracker::default();
+        tracker.estimate(&image, Some(&depth), &pose);
+        tracker.accept(&pose);
+        assert_eq!(tracker.keyframe_count(), 1);
+        assert_eq!(tracker.keyframes[0].frame_index, None);
+
+        tracker.forget_from(1);
+
+        assert_eq!(tracker.keyframe_count(), 0, "an unknown-age legacy view must not survive a selective forget");
+        assert_eq!(tracker.next_keyframe_id, 1, "forgetting does not rewind the id counter");
+        assert_eq!(tracker.counters.added, 1, "forgetting does not rewind diagnostic counters");
     }
 
     /// A flat print that turns by two degrees a frame, with a patch of it 5 mm deeper under something
