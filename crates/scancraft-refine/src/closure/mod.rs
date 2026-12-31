@@ -61,6 +61,10 @@ pub struct Proof {
     pub turn_median_after_mm: f64,
     pub round_p95_mm: [f64; 4],
     pub rounds_within_1mm: usize,
+    /// Neighbouring pictures whose corrections differ by more than 1 mm.
+    pub jump_gaps: usize,
+    /// Stored frames between such pictures whose place no picture confirms.
+    pub unconfirmed_frames: usize,
 }
 
 /// Summary of one accepted loop, for diagnostics and `after-pass.json`.
@@ -204,7 +208,20 @@ impl Closure {
             .zip(&self.frames)
             .map(|(sf, new_t)| Pose::of(new_t).then(&Pose::of(&sf.data.pose).inverse()))
             .collect();
-        let c = eval_correction(&anchors, &corrs, part_mid, session, time_ms, 0);
+        // Between two stored frames whose corrections step, the nearer one holds: there is no
+        // place in between.
+        let same = || stored.iter().enumerate().filter(|(_, sf)| sf.session == session);
+        let lo = same().filter(|(_, sf)| sf.time_ms <= time_ms).max_by_key(|(_, sf)| sf.time_ms);
+        let hi = same().filter(|(_, sf)| sf.time_ms > time_ms).min_by_key(|(_, sf)| sf.time_ms);
+        let step = lo.zip(hi).and_then(|((i, a), (j, b))| {
+            let (centre, lever) = stored_centre_lever(a);
+            let pose = Pose::of(&a.data.pose);
+            (view_moved_mm(&corrs[i].then(&pose), &corrs[j].then(&pose), centre, lever) > STEP_MM)
+                .then(|| corrs[if time_ms - a.time_ms <= b.time_ms - time_ms { i } else { j }])
+        });
+        let c = step.unwrap_or_else(|| {
+            eval_correction(&anchors, &corrs, part_mid, session, time_ms, 0)
+        });
         c.then(&Pose::of(&live_pose)).to_transform()
     }
 }
@@ -1101,6 +1118,188 @@ fn build_loop_reports(
         .collect()
 }
 
+/// One picture's place among the stored frames.
+struct ViewAt {
+    stored_idx: usize,
+    session: u32,
+    /// Live pose of the picture.
+    pose: Pose,
+    centre: DVec3,
+    lever: f64,
+}
+
+/// Corrections differing by more than this between neighbouring pictures, or stored frames,
+/// are a step rather than a slope, mm.
+const STEP_MM: f64 = 1.0;
+
+#[derive(Default)]
+struct Jumps {
+    gaps: usize,
+    unconfirmed: usize,
+    /// Per stored frame: the correction of its own side of a jump, instead of the blend.
+    side: Vec<Option<usize>>,
+    /// The located jumps: (view before, view after).
+    located: Vec<(usize, usize)>,
+}
+
+/// The relative motion of the sensor from stored frame `a` to `b` (`a <- b`).
+fn step(a: Pose, b: Pose) -> Pose {
+    a.inverse().then(&b)
+}
+
+/// Where between the two pictures' frames the tracker jumped. `run` holds their kept stored
+/// frames in order. Returns the last frame of the left side, when one split stands out.
+fn find_split(stored: &[StoredFrame], run: &[usize], left: Pose, right: Pose, jump: f64) -> Option<usize> {
+    let live = |i: usize| Pose::of(&stored[i].data.pose);
+    let dt = |a: usize, b: usize| stored[b].time_ms.saturating_sub(stored[a].time_ms).max(1) as f64;
+    // Kept frames of the same session next to the run, for the steps at its ends.
+    let session = stored[run[0]].session;
+    let usable = |i: &usize| !stored[*i].data.discarded && stored[*i].session == session;
+    let before = (0..run[0]).rev().find(usable);
+    let after = (run[run.len() - 1] + 1..stored.len()).find(usable);
+    let line: Vec<usize> = before.into_iter().chain(run.iter().copied()).chain(after).collect();
+    let first = usize::from(before.is_some());
+    let mut scores: Vec<(f64, usize)> = (first..first + run.len() - 1)
+        .map(|k| {
+            let (i, j) = (line[k], line[k + 1]);
+            let (centre, lever) = stored_centre_lever(&stored[j]);
+            // The live steps on either side, scaled to this one's time.
+            let mut expected = [0.0; 6];
+            let mut n = 0.0f64;
+            for (a, b) in [
+                k.checked_sub(1).map(|m| (line[m], i)),
+                line.get(k + 2).map(|&next| (j, next)),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                let x = step(live(a), live(b)).small_of(centre);
+                let scale = dt(i, j) / dt(a, b);
+                (0..6).for_each(|d| expected[d] += x[d] * scale);
+                n += 1.0;
+            }
+            let got = step(left.then(&live(i)), right.then(&live(j))).small_of(centre);
+            let d: Vec<f64> = (0..6).map(|d| got[d] - expected[d] / n.max(1.0)).collect();
+            let turn = DVec3::new(d[0], d[1], d[2]).length() * lever;
+            (turn.hypot(DVec3::new(d[3], d[4], d[5]).length()), i)
+        })
+        .collect();
+    scores.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let &(best, at) = scores.first()?;
+    let clear = match scores.get(1) {
+        Some(&(second, _)) => best < 0.5 * second && best < 0.5 * jump,
+        None => true,
+    };
+    clear.then_some(at)
+}
+
+/// Looks between neighbouring pictures whose corrections step: the frames go to the side of the
+/// jump they were tracked on, where the live steps show where it was.
+fn place_steps(stored: &[StoredFrame], views: &[ViewAt], corrs: &[Pose]) -> Jumps {
+    let mut jumps = Jumps {
+        side: vec![None; stored.len()],
+        ..Jumps::default()
+    };
+    for (a, pair) in views.windows(2).enumerate() {
+        let [va, vb] = pair else { unreachable!() };
+        let b = a + 1;
+        if va.session != vb.session || va.stored_idx >= vb.stored_idx {
+            continue;
+        }
+        let jump = view_moved_mm(
+            &corrs[a].then(&va.pose),
+            &corrs[b].then(&va.pose),
+            va.centre,
+            va.lever,
+        );
+        if jump <= STEP_MM {
+            continue;
+        }
+        jumps.gaps += 1;
+        let run: Vec<usize> = (va.stored_idx..=vb.stored_idx)
+            .filter(|&i| !stored[i].data.discarded && stored[i].session == va.session)
+            .collect();
+        let split = (run.len() >= 2)
+            .then(|| find_split(stored, &run, corrs[a], corrs[b], jump))
+            .flatten();
+        match split {
+            Some(last_left) => {
+                for &i in &run {
+                    jumps.side[i] = Some(if i <= last_left { a } else { b });
+                }
+                jumps.located.push((a, b));
+            }
+            None => {
+                jumps.unconfirmed += run
+                    .iter()
+                    .filter(|&&i| i > va.stored_idx && i < vb.stored_idx)
+                    .count();
+            }
+        }
+    }
+    jumps
+}
+
+struct Placement {
+    frames: Vec<Transform>,
+    /// The views' corrections, anchored so that the first stored frame keeps its pose.
+    corrs: Vec<Pose>,
+    moved_max_mm: f64,
+    jumps: Jumps,
+}
+
+/// Carries the views' corrections onto every stored frame.
+fn place_frames(
+    stored: &[StoredFrame],
+    views: &[ViewAt],
+    raw_corrs: &[Pose],
+    part_mid: DVec3,
+) -> Placement {
+    let anchors: Vec<ViewAnchor> = views
+        .iter()
+        .map(|v| ViewAnchor {
+            session: v.session,
+            time_ms: stored[v.stored_idx].time_ms,
+            index: v.stored_idx,
+        })
+        .collect();
+
+    // Anchor so the first stored frame keeps its pose.
+    let anchor_inv = if let Some(first) = stored.first() {
+        eval_correction(&anchors, raw_corrs, part_mid, first.session, first.time_ms, 0).inverse()
+    } else {
+        Pose::IDENTITY
+    };
+    let corrs: Vec<Pose> = raw_corrs.iter().map(|c| anchor_inv.then(c)).collect();
+
+    let jumps = place_steps(stored, views, &corrs);
+    let mut frames = Vec::with_capacity(stored.len());
+    let mut moved_max_mm = 0.0f64;
+    for (fi, sf) in stored.iter().enumerate() {
+        if fi == 0 {
+            frames.push(sf.data.pose);
+            continue;
+        }
+        let c = jumps.side[fi].map_or_else(
+            || eval_correction(&anchors, &corrs, part_mid, sf.session, sf.time_ms, fi),
+            |view| corrs[view],
+        );
+        let live_p = Pose::of(&sf.data.pose);
+        let new_p = c.then(&live_p);
+        if !sf.data.discarded {
+            let (ctr, lev) = stored_centre_lever(sf);
+            moved_max_mm = moved_max_mm.max(view_moved_mm(&live_p, &new_p, ctr, lev));
+        }
+        frames.push(new_p.to_transform());
+    }
+    Placement {
+        frames,
+        corrs,
+        moved_max_mm,
+        jumps,
+    }
+}
+
 /// Closes a finished Color pass from its stored frames and RGB pictures.
 ///
 /// If the pass never came back, has too few views, has unclear loops, already fits within 0.8 mm,
@@ -1218,14 +1417,6 @@ pub fn close_pass(
         / views.len().max(1) as f64;
     let raw_corrs = view_corrections(&live_poses, &solved_poses, &loop_links);
 
-    let frame_anchors: Vec<ViewAnchor> = views
-        .iter()
-        .map(|v| ViewAnchor {
-            session: v.session,
-            time_ms: stored[v.stored_idx].time_ms,
-            index: v.stored_idx,
-        })
-        .collect();
     let pic_anchors: Vec<ViewAnchor> = views
         .iter()
         .map(|v| ViewAnchor {
@@ -1234,32 +1425,24 @@ pub fn close_pass(
             index: v.pic_idx,
         })
         .collect();
-
-    // Anchor so the first stored frame keeps its pose.
-    let anchor_inv = if let Some(first) = stored.first() {
-        eval_correction(&frame_anchors, &raw_corrs, part_mid, first.session, first.time_ms, 0)
-            .inverse()
-    } else {
-        Pose::IDENTITY
-    };
-    let corrs: Vec<Pose> = raw_corrs.iter().map(|c| anchor_inv.then(c)).collect();
-
-    let mut out_frames = Vec::with_capacity(stored.len());
-    let mut moved_max_mm = 0.0f64;
-    for (fi, sf) in stored.iter().enumerate() {
-        if fi == 0 {
-            out_frames.push(sf.data.pose);
-            continue;
-        }
-        let c = eval_correction(&frame_anchors, &corrs, part_mid, sf.session, sf.time_ms, fi);
-        let live_p = Pose::of(&sf.data.pose);
-        let new_p = c.then(&live_p);
-        if !sf.data.discarded {
-            let (ctr, lev) = stored_centre_lever(sf);
-            moved_max_mm = moved_max_mm.max(view_moved_mm(&live_p, &new_p, ctr, lev));
-        }
-        out_frames.push(new_p.to_transform());
-    }
+    let at: Vec<ViewAt> = views
+        .iter()
+        .map(|v| ViewAt {
+            stored_idx: v.stored_idx,
+            session: v.session,
+            pose: v.pose,
+            centre: v.centre,
+            lever: v.rms_radius,
+        })
+        .collect();
+    let Placement {
+        frames: out_frames,
+        corrs,
+        moved_max_mm,
+        jumps,
+    } = place_frames(stored, &at, &raw_corrs, part_mid);
+    proof.jump_gaps = jumps.gaps;
+    proof.unconfirmed_frames = jumps.unconfirmed;
 
     let loop_reports = build_loop_reports(
         &views,
@@ -1286,13 +1469,24 @@ pub fn close_pass(
 
     let mut out_pictures = Vec::with_capacity(pictures.len());
     for (pi, pic) in pictures.iter().enumerate() {
-        let c = eval_correction(
-            &pic_anchors,
-            &corrs,
-            part_mid,
-            pic.session,
-            pic.rgb.timestamp_ms,
-            pi,
+        // Between the two pictures of a located jump there is no blend: the picture follows the
+        // stored frame nearest to it in time.
+        let time = pic.rgb.timestamp_ms;
+        let side = jumps
+            .located
+            .iter()
+            .find(|&&(a, b)| {
+                views[a].session == pic.session && time >= views[a].time_ms && time <= views[b].time_ms
+            })
+            .and_then(|&(a, b)| {
+                (views[a].stored_idx..=views[b].stored_idx)
+                    .filter(|&i| jumps.side[i].is_some())
+                    .min_by_key(|&i| stored[i].time_ms.abs_diff(time))
+                    .and_then(|i| jumps.side[i])
+            });
+        let c = side.map_or_else(
+            || eval_correction(&pic_anchors, &corrs, part_mid, pic.session, time, pi),
+            |view| corrs[view],
         );
         let live_p = Pose::of(&pic.rgb.sensor_pose);
         out_pictures.push(c.then(&live_p).to_transform());
@@ -1748,6 +1942,178 @@ mod tests {
                 .fold(0.0f64, f64::max);
             assert!(max_deg < 0.2, "two-session max_deg={max_deg:.3} >= 0.2");
         }
+    }
+
+    /// The 450 degree chain with five stored frames to each view, the tracker off by `slip`
+    /// degrees from stored frame `from` on, and no views in `blind`. Returns each stored frame's
+    /// worst error after the drift check, the placement, and what the plain blend gave.
+    fn placed_chain(
+        drift: f64,
+        slip: f64,
+        from: usize,
+        blind: std::ops::Range<usize>,
+    ) -> (f64, Placement, Vec<Transform>, f64) {
+        use scancraft_slam::KeyframeData;
+        let (mut truth, mut live, centres, levers, turns, loops) =
+            synthetic_chain(450.0, 5.0, drift, 0.0, 0.0);
+        let jump = Pose::small(&[0.0, 0.0, slip.to_radians(), 0.0, 0.0, 0.0], DVec3::ZERO);
+        for (i, p) in live.iter_mut().enumerate() {
+            if i * 5 >= from {
+                *p = jump.then(p);
+            }
+        }
+        // Views that stay, and the links between them.
+        let ids: Vec<usize> = (0..live.len()).filter(|i| !blind.contains(i)).collect();
+        let renumber = |links: &[Link]| -> Vec<Link> {
+            links
+                .iter()
+                .filter_map(|l| {
+                    let mut l = l.clone();
+                    l.a = ids.binary_search(&l.a).ok()?;
+                    l.b = ids.binary_search(&l.b).ok()?;
+                    Some(l)
+                })
+                .collect()
+        };
+        let (turns, loops) = (renumber(&turns), renumber(&loops));
+        let n = (truth.len() - 1) * 5 + 1;
+        let truth_at = |f: usize| orbit_pose(f as f64 * 1.0, 250.0);
+        let live_at = |f: usize| {
+            let p = orbit_pose(f as f64 * (1.0 + drift), 250.0);
+            if f >= from {
+                jump.then(&p)
+            } else {
+                p
+            }
+        };
+        let centre = DVec3::new(0.0, 250.0, 0.0);
+        let data: Vec<KeyframeData> = (0..n)
+            .map(|f| KeyframeData {
+                id: f as u64,
+                pose: live_at(f).to_transform(),
+                rmse_mm: 0.,
+                visibility_conflict: 0.,
+                new_points: 0,
+                discarded: false,
+                keyframe: true,
+                imu: None,
+                centroid: centre.as_vec3(),
+                points: vec![],
+                view: None,
+                registration: vec![],
+                coarse_voxels: None,
+                leave_out_still: false,
+            })
+            .collect();
+        let stored: Vec<StoredFrame> = data
+            .iter()
+            .map(|d| StoredFrame {
+                data: d,
+                session: 0,
+                number: d.id,
+                time_ms: 100 + 50 * d.id,
+            })
+            .collect();
+        truth = ids.iter().map(|&i| truth[i]).collect();
+        live = ids.iter().map(|&i| live[i]).collect();
+        let centres: Vec<DVec3> = ids.iter().map(|&i| centres[i]).collect();
+        let levers: Vec<f64> = ids.iter().map(|&i| levers[i]).collect();
+        let sessions = vec![0u32; live.len()];
+        let s = ClosureSettings::default();
+        let mut proof = Proof::default();
+        let (solved, _, _, _) = solve_and_prove(
+            &live,
+            &sessions,
+            &centres,
+            &levers,
+            &turns,
+            &loops,
+            &s,
+            &AtomicBool::new(false),
+            &mut proof,
+        )
+        .expect("not cancelled")
+        .unwrap_or_else(|r| panic!("refused: {r:?}, {proof:?}"));
+        assert_eq!(truth.len(), solved.len());
+        let part_mid = (0..live.len()).map(|i| live[i].apply(centres[i])).sum::<DVec3>()
+            / live.len() as f64;
+        let raw = view_corrections(&live, &solved, &loops);
+        let at: Vec<ViewAt> = ids
+            .iter()
+            .enumerate()
+            .map(|(k, &i)| ViewAt {
+                stored_idx: i * 5,
+                session: 0,
+                pose: live[k],
+                centre: centres[k],
+                lever: levers[k],
+            })
+            .collect();
+        let placed = place_frames(&stored, &at, &raw, part_mid);
+        let worst = placed
+            .frames
+            .iter()
+            .enumerate()
+            .map(|(f, t)| view_moved_mm(&truth_at(f), &Pose::of(t), centre, 50.0))
+            .fold(0.0f64, f64::max);
+        let anchors: Vec<ViewAnchor> = at
+            .iter()
+            .map(|v| ViewAnchor {
+                session: 0,
+                time_ms: stored[v.stored_idx].time_ms,
+                index: v.stored_idx,
+            })
+            .collect();
+        let blend = stored
+            .iter()
+            .enumerate()
+            .map(|(f, sf)| {
+                let c = eval_correction(&anchors, &placed.corrs, part_mid, 0, sf.time_ms, f);
+                c.then(&Pose::of(&sf.data.pose)).to_transform()
+            })
+            .collect();
+        // A tracking row a fifth of the way across the jump: it was tracked before it.
+        let closure = Closure {
+            outcome: Outcome::Corrected,
+            frames: placed.frames.clone(),
+            pictures: vec![],
+            loops: 0,
+            gap_before_mm: 0.,
+            gap_after_mm: 0.,
+            moved_max_mm: 0.,
+            proof,
+            loop_reports: vec![],
+        };
+        let last = from.saturating_sub(1);
+        let time = stored[last].time_ms + 10;
+        let row = closure.apply_to_row_pose(&stored, 0, time, stored[last].data.pose);
+        let row = view_moved_mm(&truth_at(last), &Pose::of(&row), centre, 50.0);
+        (worst, placed, blend, row)
+    }
+
+    #[test]
+    fn a_jump_between_two_pictures_goes_to_the_frames_on_its_side() {
+        let (worst, placed, _, row) = placed_chain(0.002, 4.0, 198, 0..0);
+        assert!(worst < 0.3, "{worst:.2} mm");
+        assert!(row < 0.3, "row {row:.2} mm");
+        assert_eq!((placed.jumps.gaps, placed.jumps.unconfirmed), (1, 0));
+    }
+
+    #[test]
+    fn a_slip_inside_a_long_stretch_without_pictures_is_placed_or_told() {
+        let (worst, placed, _, _) = placed_chain(0.002, 5.0, 198, 30..50);
+        assert!(
+            worst < 0.5 || placed.jumps.unconfirmed > 0,
+            "{worst:.2} mm, {} unconfirmed",
+            placed.jumps.unconfirmed
+        );
+    }
+
+    #[test]
+    fn a_smooth_drift_is_blended_as_before() {
+        let (_, placed, blend, _) = placed_chain(0.01, 0.0, 0, 0..0);
+        assert_eq!(placed.jumps.gaps, 0);
+        assert!(placed.frames.iter().skip(1).eq(blend.iter().skip(1)));
     }
 
     /// Finding 2: consistently wrong loops on a single 420-deg overlap that pull far from live

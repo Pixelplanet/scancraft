@@ -175,6 +175,8 @@ pub struct ReturnCheck {
     pub outcome: Outcome,
     pub before: f64,
     pub after: f64,
+    /// Frames moved between two pictures where no picture confirms their place.
+    pub unconfirmed: usize,
 }
 
 impl ReturnCheck {
@@ -183,10 +185,19 @@ impl ReturnCheck {
             return "The colour pictures are too dark to check for drift.".into();
         }
         match self.outcome {
-            Outcome::Corrected => format!(
-                "Where the scan came back to the same side, the two views were typically {:.2} mm apart. Now they are {:.2} mm apart.",
-                self.before, self.after
-            ),
+            Outcome::Corrected => {
+                let mut words = format!(
+                    "Where the scan came back to the same side, the two views were typically {:.2} mm apart. Now they are {:.2} mm apart.",
+                    self.before, self.after
+                );
+                if self.unconfirmed > 0 {
+                    words.push_str(&format!(
+                        " {} frames between two pictures moved without a picture that confirms their place.",
+                        self.unconfirmed
+                    ));
+                }
+                words
+            }
             Outcome::Unchanged(Reason::NeverCameBack) =>
                 "The pictures show no return to the same side, so they cannot confirm drift.".into(),
             Outcome::Unchanged(Reason::TooFewPictures) =>
@@ -371,6 +382,7 @@ pub fn run(input: RunInput, progress: &Progress) -> Result<CheckOutcome, String>
             outcome: closure.outcome,
             before: closure.gap_before_mm,
             after: closure.gap_after_mm,
+            unconfirmed: closure.proof.unconfirmed_frames,
         });
         if closure.outcome == Outcome::Corrected {
             for (frame, pose) in new_frames.iter_mut().zip(closure.frames) {
@@ -822,7 +834,13 @@ impl CheckedPass {
         }
         lines.push(l);
         if let Some([before, after]) = self.return_gap_mm {
-            let check = ReturnCheck { too_dark: false, outcome: Outcome::Corrected, before, after };
+            let check = ReturnCheck {
+                too_dark: false,
+                outcome: Outcome::Corrected,
+                before,
+                after,
+                unconfirmed: 0,
+            };
             lines.push(check.words());
         }
         lines.push(
