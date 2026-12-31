@@ -7,7 +7,7 @@ pub mod judge;
 pub mod pairs;
 pub mod view;
 
-use crate::closure::pairs::{fit_all_pairs, select_pairs, FittedPair};
+use crate::closure::pairs::{fit_pairs_and_far, select_pairs, FittedPair};
 use crate::closure::view::build_views;
 use crate::graph::{solve, Link};
 use crate::math::{Pose, M6};
@@ -39,6 +39,8 @@ pub enum Reason {
     LoopsUnclear,
     AlreadyFits,
     NotProven(&'static str),
+    /// Returns matched, but this many whole degrees apart: more than is safe to correct.
+    TooFar(u32),
 }
 
 /// Hold-out proof numbers and pass-level consistency diagnostics.
@@ -132,6 +134,7 @@ impl Closure {
                     Reason::LoopsUnclear => "LoopsUnclear".into(),
                     Reason::AlreadyFits => "AlreadyFits".into(),
                     Reason::NotProven(rule) => format!("NotProven({rule})"),
+                    Reason::TooFar(deg) => format!("TooFar({deg})"),
                 }),
             ),
         };
@@ -1118,6 +1121,20 @@ fn build_loop_reports(
         .collect()
 }
 
+/// The median angle (whole degrees) of the returns the drift bound refused, when at least
+/// three were and all of them lie within 20 % of it.
+fn too_far_deg(mut degrees: Vec<f64>) -> Option<u32> {
+    if degrees.len() < 3 {
+        return None;
+    }
+    degrees.sort_by(f64::total_cmp);
+    let median = 0.5 * (degrees[(degrees.len() - 1) / 2] + degrees[degrees.len() / 2]);
+    degrees
+        .iter()
+        .all(|d| (d - median).abs() <= 0.2 * median)
+        .then(|| median.round() as u32)
+}
+
 /// One picture's place among the stored frames.
 struct ViewAt {
     stored_idx: usize,
@@ -1358,8 +1375,8 @@ pub fn close_pass(
     }
 
     // Steps 3-5: fit and check pairs
-    let (turn_pairs, loops, _usual_through) =
-        fit_all_pairs(&views, &turn_cands, &loop_cands, s, cancel)?;
+    let (turn_pairs, loops, _usual_through, too_far) =
+        fit_pairs_and_far(&views, &turn_cands, &loop_cands, s, cancel)?;
     proof.turn_links = turn_pairs.len();
     progress(0.60);
 
@@ -1387,6 +1404,12 @@ pub fn close_pass(
     let (solved_poses, loop_weights, gap_before_mm, gap_after_mm) = match res {
         Ok(ok) => ok,
         Err(reason) => {
+            // Returns that agree on lying further off than is safe to correct are not a lack
+            // of matching detail.
+            let reason = match too_far_deg(too_far) {
+                Some(deg) if reason == Reason::LoopsUnclear => Reason::TooFar(deg),
+                _ => reason,
+            };
             let reports = build_loop_reports(&views, &loops, &live_poses, None, None);
             let gb = quantile(
                 loop_links

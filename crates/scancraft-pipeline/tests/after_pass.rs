@@ -1295,6 +1295,53 @@ fn open_pass_of_250_deg_stays_bit_for_bit() {
     assert_bit_identical_transforms(&cl.pictures, &live_p, "open 250 pictures");
 }
 
+/// A drift too large to correct is reported as that, not as missing detail: the printed closing
+/// scene 12 degrees off over one turn plus overlap. The tracker is already about 4 degrees off on
+/// this scene, so 8 more are added the same way.
+#[test]
+fn twelve_degrees_of_drift_are_reported_as_too_far_and_left_alone() {
+    let mut cap = run_capture(&sc3_spec());
+    // The turntable's axis in the pass's own coordinates, from two poses a quarter turn or so
+    // apart.
+    let first = cap.keyframes[0].pose;
+    let (axis, centre) = cap
+        .keyframes
+        .iter()
+        .find_map(|k| {
+            let rel = Pose::of(&k.pose).then(&Pose::of(&first).inverse()).to_transform();
+            let (axis, angle) = rel.rotation.to_axis_angle();
+            (angle > 1.2 && angle < 2.0).then(|| {
+                let across = rel.translation - axis * rel.translation.dot(axis);
+                (axis, 0.5 * (across + axis.cross(across) / (angle * 0.5).tan()))
+            })
+        })
+        .expect("a pose a quarter turn on");
+    // 0.75 degrees a frame: 480 frames are one turn.
+    let drifted = |frame: u64, pose: &Transform| {
+        let r = Quat::from_axis_angle(axis, (-8.0 * frame as f32 / 480.0).to_radians());
+        let d = Transform::from_rotation_translation(r, centre - r * centre);
+        Pose::of(&d).then(&Pose::of(pose)).to_transform()
+    };
+    for (k, meta) in cap.keyframes.iter_mut().zip(&cap.meta) {
+        k.pose = drifted(meta.1, &k.pose);
+    }
+    for (_, rgb) in cap.pictures.iter_mut() {
+        rgb.sensor_pose = drifted(rgb.depth_frame_index, &rgb.sensor_pose);
+        rgb.camera_pose = rgb.camera.world_from_color(&rgb.sensor_pose);
+    }
+    let cl = run_close(&cap, &ClosureSettings::default(), &AtomicBool::new(false)).unwrap();
+    assert!(
+        matches!(cl.outcome, Outcome::Unchanged(Reason::TooFar(10..=14))),
+        "{:?} {:?}",
+        cl.outcome,
+        cl.proof
+    );
+    let frames: Vec<Transform> = cap.keyframes.iter().map(|k| k.pose).collect();
+    let pictures: Vec<Transform> = cap.pictures.iter().map(|(_, k)| k.sensor_pose).collect();
+    assert_bit_identical_transforms(&cl.frames, &frames, "too far frames");
+    assert_bit_identical_transforms(&cl.pictures, &pictures, "too far pictures");
+}
+
 /// Brief tests: cancel returns within 0.5 s; 1 and 6 threads give the exact same bits; no surface
 /// is lost (every truth area covered before is covered after); handheld printed table is Corrected
 /// and at least 2x better at 95 %.
@@ -1665,6 +1712,7 @@ fn outcome_short(o: Outcome) -> String {
         Outcome::Unchanged(Reason::LoopsUnclear) => "Unch(Unclear)".into(),
         Outcome::Unchanged(Reason::AlreadyFits) => "Unch(AlreadyFits)".into(),
         Outcome::Unchanged(Reason::NotProven(r)) => format!("Unch(NotPrv:{r})"),
+        Outcome::Unchanged(Reason::TooFar(deg)) => format!("Unch(TooFar:{deg})"),
     }
 }
 

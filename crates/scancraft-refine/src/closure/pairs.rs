@@ -906,6 +906,20 @@ pub fn fit_pair_from(
     override_start: Option<Pose>,
     s: &ClosureSettings,
 ) -> Option<FittedPair> {
+    fit_or_tell(views, a, b, is_loop, way_deg, override_start, s).ok()
+}
+
+/// [`fit_pair_from`], which on refusal tells the angle of a return that matched but lies
+/// further off than the drift bound allows.
+fn fit_or_tell(
+    views: &[View],
+    a: usize,
+    b: usize,
+    is_loop: bool,
+    way_deg: f64,
+    override_start: Option<Pose>,
+    s: &ClosureSettings,
+) -> Result<FittedPair, Option<f64>> {
     let (va, vb) = (&views[a], &views[b]);
     let rel_live = override_start.unwrap_or_else(|| vb.pose.inverse().then(&va.pose));
     let win_px = if is_loop {
@@ -922,7 +936,7 @@ pub fn fit_pair_from(
     let matches = picture_matches(va, vb, rel_live, win_px, s);
     let total_matches = matches.len();
     if total_matches < min_matches {
-        return None;
+        return Err(None);
     }
 
     let seed = ((a as u64).wrapping_mul(0x517cc1b727220a95))
@@ -937,9 +951,10 @@ pub fn fit_pair_from(
         seed,
         s.ransac_iterations,
         6.0,
-    )?;
+    )
+    .ok_or(None)?;
     if ransac_inliers < min_matches {
-        return None;
+        return Err(None);
     }
 
     // Surface samples in picture sensor frame (still desk/walls filtered out).
@@ -981,7 +996,7 @@ pub fn fit_pair_from(
                 s.use_surface,
             );
             if p_used == 0 && s_used == 0 {
-                return None;
+                return Err(None);
             }
             // Small LM damping on step only.
             let mut flat = [0.0f64; 36];
@@ -1037,13 +1052,13 @@ pub fn fit_pair_from(
         s.use_surface,
     );
     if p_used == 0 {
-        return None;
+        return Err(None);
     }
 
     // Step 5: acceptance checks.
     let (inliers_6px, _) = count_inliers(va, vb, &matches, &rel, 6.0);
     if inliers_6px < min_matches || inliers_6px * 2 < total_matches {
-        return None;
+        return Err(None);
     }
 
     let (surface_compared, surface_median_mm, surface_share_05) =
@@ -1053,7 +1068,7 @@ pub fn fit_pair_from(
             || surface_median_mm > s.max_surface_median_mm
             || surface_share_05 < s.min_surface_share_05
         {
-            return None;
+            return Err(None);
         }
     }
 
@@ -1065,7 +1080,7 @@ pub fn fit_pair_from(
         let a_deg = (3.0 + 0.02 * way_deg).min(15.0);
         let a_mm = 5.0 + a_deg.to_radians() * vb.rms_radius;
         if diff_deg > a_deg || diff_mm > a_mm {
-            return None;
+            return Err((diff_deg > a_deg).then_some(diff_deg));
         }
     }
 
@@ -1086,7 +1101,7 @@ pub fn fit_pair_from(
         firm: false,
     };
 
-    Some(FittedPair {
+    Ok(FittedPair {
         a,
         b,
         is_loop,
@@ -1250,6 +1265,22 @@ pub fn fit_all_pairs(
     s: &ClosureSettings,
     cancel: &AtomicBool,
 ) -> Result<(Vec<FittedPair>, Vec<FittedPair>, f64), Cancelled> {
+    let (turn, loops, usual_through, _) =
+        fit_pairs_and_far(views, turn_cands, loop_cands, s, cancel)?;
+    Ok((turn, loops, usual_through))
+}
+
+/// Turn pairs, loops, the usual free-space conflict, and the returns' angles beyond the bound.
+type Fitted = (Vec<FittedPair>, Vec<FittedPair>, f64, Vec<f64>);
+
+/// [`fit_all_pairs`], also with the angle (deg) of every return the drift bound refused.
+pub(super) fn fit_pairs_and_far(
+    views: &[View],
+    turn_cands: &[(usize, usize, f64)],
+    loop_cands: &[(usize, usize, f64)],
+    s: &ClosureSettings,
+    cancel: &AtomicBool,
+) -> Result<Fitted, Cancelled> {
     let turn_res: Vec<Result<Option<FittedPair>, Cancelled>> = turn_cands
         .par_iter()
         .map(|&(a, b, way)| {
@@ -1276,25 +1307,28 @@ pub fn fit_all_pairs(
     };
     let max_through = (2.0 * usual_through).max(s.min_through_limit);
 
-    let loop_res: Vec<Result<Option<FittedPair>, Cancelled>> = loop_cands
+    let loop_res: Vec<Result<Result<FittedPair, Option<f64>>, Cancelled>> = loop_cands
         .par_iter()
         .map(|&(a, b, way)| {
             if cancel.load(Ordering::Relaxed) {
                 return Err(Cancelled);
             }
-            let Some(p) = fit_pair_from(views, a, b, true, way, None, s) else {
-                return Ok(None);
-            };
-            if s.check_free_space && p.through > max_through {
-                return Ok(None);
-            }
-            Ok(Some(p))
+            let p = fit_or_tell(views, a, b, true, way, None, s);
+            Ok(p.and_then(|p| {
+                if s.check_free_space && p.through > max_through {
+                    Err(None)
+                } else {
+                    Ok(p)
+                }
+            }))
         })
         .collect();
     let mut loops = Vec::new();
+    let mut too_far = Vec::new();
     for item in loop_res {
-        if let Some(p) = item? {
-            loops.push(p);
+        match item? {
+            Ok(p) => loops.push(p),
+            Err(deg) => too_far.extend(deg),
         }
     }
 
@@ -1369,5 +1403,5 @@ pub fn fit_all_pairs(
         loops = kept_loops;
     }
 
-    Ok((turn_pairs, loops, usual_through))
+    Ok((turn_pairs, loops, usual_through, too_far))
 }

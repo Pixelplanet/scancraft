@@ -1591,7 +1591,8 @@ fn colour_return_explains_a_short_pass_without_changing_it() {
     run_check(&mut app, id);
     let text = card_texts(&mut app);
     assert!(
-        text.contains("no return") || text.contains("Too few usable colour pictures"),
+        text.contains("did not return to the same side")
+            || text.contains("Too few usable colour pictures"),
         "{text}"
     );
     assert_eq!(before, state(&app));

@@ -199,7 +199,10 @@ impl ReturnCheck {
                 words
             }
             Outcome::Unchanged(Reason::NeverCameBack) =>
-                "The pictures show no return to the same side, so they cannot confirm drift.".into(),
+                "By its tracked positions the scan did not return to the same side, so the pictures cannot show drift.".into(),
+            Outcome::Unchanged(Reason::TooFar(degrees)) => format!(
+                "The pictures suggest the pass is about {degrees} degrees off where it came back. That is too much to correct safely."
+            ),
             Outcome::Unchanged(Reason::TooFewPictures) =>
                 "Too few usable colour pictures to check for drift.".into(),
             Outcome::Unchanged(Reason::AlreadyFits) =>
