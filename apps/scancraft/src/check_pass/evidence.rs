@@ -1,4 +1,5 @@
 //! Decide what the shape check may pass on to the colour check.
+use glam::Vec3;
 use scancraft_core::Transform;
 use scancraft_refine::closure::{
     judge::{compare_shape, Comparison},
@@ -266,38 +267,89 @@ impl Votes {
     }
 }
 
+/// A pair tells nothing, and a turntable stretch is untouched, when the proposal changes no
+/// distance by this much at the observed centres, mm: pictures cannot see so little.
+const TELLS_MM: f32 = 0.3;
+
+/// Where a frame's surface was seen, at its stored place: the observed centre first, then six
+/// points one RMS radius of the frame's points away from it.
+fn observed(frame: &StoredFrame) -> [Vec3; 7] {
+    let f = frame.data;
+    let spread: f32 = f
+        .points
+        .iter()
+        .map(|(p, _)| Vec3::from_slice(p).distance_squared(f.centroid))
+        .sum();
+    let r = (spread / f.points.len().max(1) as f32).sqrt();
+    [Vec3::ZERO, Vec3::X, Vec3::NEG_X, Vec3::Y, Vec3::NEG_Y, Vec3::Z, Vec3::NEG_Z]
+        .map(|axis| f.pose.transform_point3(f.centroid + axis * r))
+}
+
+/// Whether two changes of place put these points apart. The centre decides at `TELLS_MM`. It
+/// does not show a turn about an axis through it, so the points around it decide too, at twice
+/// that: they also carry the small turns a shape fit scatters over frames it hardly moves.
+fn differ(seen: &[Vec3; 7], x: &Transform, y: &Transform) -> bool {
+    seen.iter().enumerate().any(|(k, &p)| {
+        let limit = if k == 0 { TELLS_MM } else { 2. * TELLS_MM };
+        x.transform_point3(p).distance(y.transform_point3(p)) >= limit
+    })
+}
+
 fn turntable(frames: &[StoredFrame], report: &Report, pairs: &[Comparison]) -> Vec<bool> {
     // A repeated but distorted shape can close beautifully. Check short
     // baselines for new distortion as well as returns for improvement.
     let n = frames.len();
     let bin = |i: usize| i * 8 / n;
-    let mut take = [true; 8];
-    let mut joined = [false; 8];
+    let seen: Vec<_> = frames.iter().map(observed).collect();
+    let delta: Vec<_> = frames
+        .iter()
+        .zip(&report.poses)
+        .map(|(f, proposed)| super::frame_delta(&f.data.pose, proposed))
+        .collect();
+    let tells: Vec<bool> = pairs
+        .iter()
+        .map(|p| {
+            [p.a, p.b]
+                .iter()
+                .any(|&i| differ(&seen[i], &delta[p.a], &delta[p.b]))
+        })
+        .collect();
+    let moved: Vec<bool> = (0..n)
+        .map(|i| differ(&seen[i], &delta[i], &Transform::default()))
+        .collect();
+    // A stretch the proposal leaves where it is cannot come closer and needs no evidence:
+    // taking and restoring it are the same. It neither vetoes nor hands on a refusal.
+    let (mut filled, mut touched) = ([false; 8], [false; 8]);
+    let mut joins = Vec::new();
     let mut prev = None;
     for i in 0..n {
         if frames[i].data.discarded || report.set_aside[i] {
             continue;
         }
+        filled[bin(i)] = true;
+        touched[bin(i)] |= moved[i];
         if let Some(j) = prev {
             if bin(i) != bin(j) && !can_split(frames, &report.poses, j, i) {
-                joined[bin(j)..bin(i)].fill(true);
+                joins.push((bin(j), bin(i)));
             }
         }
         prev = Some(i);
     }
+    joins.retain(|&(a, b)| touched[a] && touched[b]);
+    let mut take = [true; 8];
     loop {
         let mut next = take;
         for (k, ok) in next.iter_mut().enumerate() {
-            if !*ok {
+            if !*ok || !touched[k] {
                 continue;
             }
             let mut near = Vec::new();
             let mut far = Votes::default();
             let mut span = Votes::default();
             let mut seam = Votes::default();
-            for p in pairs {
+            for (p, &tells) in pairs.iter().zip(&tells) {
                 let (a, b) = (bin(p.a), bin(p.b));
-                if p.distant && a < k && k < b && take[a] && take[b] {
+                if tells && p.distant && a < k && k < b && take[a] && take[b] {
                     span.add(p.after < p.before);
                 }
                 if a != k && b != k {
@@ -310,12 +362,18 @@ fn turntable(frames: &[StoredFrame], report: &Report, pairs: &[Comparison]) -> V
                     (false, false) => continue,
                 };
                 if p.distant {
-                    far.add(gap < p.before);
+                    if tells {
+                        far.add(gap < p.before);
+                    }
                 } else {
-                    if a != b && take[a] && take[b] {
+                    // This vote compares the proposal with restoring stretch k alone: a
+                    // pair says nothing about that only when its end in k does not move.
+                    let end = if a == k { p.a } else { p.b };
+                    if moved[end] && a != b && take[a] && take[b] {
                         let restored = if a == k { p.move_b } else { p.move_a };
                         seam.add(gap < restored);
                     }
+                    // Silent pairs count here: this looks for new distortion.
                     near.push(gap / p.before.max(1e-6));
                 }
             }
@@ -327,20 +385,26 @@ fn turntable(frames: &[StoredFrame], report: &Report, pairs: &[Comparison]) -> V
                 && near.len() >= 3
                 && (near[(near.len() - 1) / 2] + near[near.len() / 2]) * 0.5 <= 1.2;
         }
-        for k in 0..7 {
-            if joined[k] {
-                next[k + 1] &= next[k];
-            }
+        for &(a, b) in &joins {
+            next[b] &= next[a];
         }
-        for k in (0..7).rev() {
-            if joined[k] {
-                next[k] &= next[k + 1];
-            }
+        for &(a, b) in joins.iter().rev() {
+            next[a] &= next[b];
         }
         if next == take {
             break;
         }
         take = next;
+    }
+    log::debug!(
+        "Check Pass, turntable: {} stretches untouched, {} of {} distant pairs told nothing",
+        (0..8).filter(|&k| filled[k] && !touched[k]).count(),
+        pairs.iter().zip(&tells).filter(|(p, &t)| p.distant && !t).count(),
+        pairs.iter().filter(|p| p.distant).count(),
+    );
+    // With every moved stretch refused there is nothing to select.
+    if touched.contains(&true) && !(0..8).any(|k| touched[k] && take[k]) {
+        take = [false; 8];
     }
     (0..n).map(|i| take[bin(i)]).collect()
 }
@@ -477,7 +541,7 @@ fn handheld(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use glam::{Quat, Vec3};
+    use glam::Quat;
     use scancraft_core::Transform;
     use scancraft_slam::KeyframeData;
     fn pose(deg: f32) -> Transform {
@@ -590,7 +654,24 @@ mod tests {
     }
     #[test]
     fn one_turn_needs_local_seam_evidence_and_no_distorted_stretch() {
+        // Seen 300 mm in front of the scanner and each frame corrected differently: with one
+        // common rigid correction no picture distance could change.
+        let data: Vec<_> = (0..32)
+            .map(|id| KeyframeData {
+                centroid: Vec3::new(0., 0., 300.),
+                ..frame(id)
+            })
+            .collect();
         example(32, |frames, r| {
+            let frames: Vec<_> = frames
+                .iter()
+                .map(|f| StoredFrame {
+                    data: &data[f.number as usize],
+                    ..*f
+                })
+                .collect();
+            let frames = &frames[..];
+            r.poses = (0..32).map(|i| pose(i as f32 * 1.5 + 3.)).collect();
             let mut pairs: Vec<_> = (0..3).map(|i| vote(i, 28 + i, true)).collect();
             assert!(!turntable(frames, r, &pairs).contains(&true));
             for i in 0..7 {
@@ -606,7 +687,13 @@ mod tests {
             }
             // Even the supported ends must stay put if the seam would tear.
             assert!(!turntable(frames, r, &pairs).contains(&true));
+            // With nothing moved there is nothing to refuse.
             r.poses = frames.iter().map(|f| f.data.pose).collect();
+            assert!(turntable(frames, r, &pairs).iter().all(|&x| x));
+            // Moves of 0.6 mm can be split at the seams: the distorted stretch alone stays.
+            r.poses = (0..32)
+                .map(|i| pose(i as f32 + if i < 16 { 0.115 } else { -0.115 }))
+                .collect();
             let take = turntable(frames, r, &pairs);
             assert!(take[0] && !take[12] && take[31]);
         });
@@ -699,6 +786,134 @@ mod tests {
             let stored: Vec<_> = frames.iter().map(|f| f.data.pose).collect();
             assert_eq!(outcome(frames, r, &pairs), (false, stored, vec![false; 32]));
         });
+    }
+
+    /// Two turns of 400 frames each, every frame seen 300 mm in front of the scanner, with the
+    /// frames in `slip` proposed 1.5 degrees (8 mm) from where they are stored. Distant pairs
+    /// join the same side of the two turns, near pairs follow along. A pair that touches a
+    /// slipped frame is 4 mm apart as stored and `after` mm as proposed; the others stay as
+    /// close as they were.
+    fn two_turns(
+        slip: std::ops::Range<usize>,
+        after: f64,
+        test: impl FnOnce(&[StoredFrame], &Report, Vec<Comparison>),
+    ) {
+        let data: Vec<_> = (0..800)
+            .map(|id| KeyframeData {
+                pose: pose(id as f32 * 0.9),
+                centroid: Vec3::new(0., 0., 300.),
+                ..frame(id)
+            })
+            .collect();
+        let frames: Vec<_> = data
+            .iter()
+            .map(|f| StoredFrame {
+                data: f,
+                session: 0,
+                number: f.id,
+                time_ms: 100 + 50 * f.id,
+            })
+            .collect();
+        let mut r = check([1., 2., 3.], TurntableMode::HandheldFreeform, false);
+        r.poses = (0..800)
+            .map(|i| pose(i as f32 * 0.9 + if slip.contains(&i) { 1.5 } else { 0. }))
+            .collect();
+        r.set_aside = vec![false; 800];
+        r.sparse_views = false;
+        let pair = |a: usize, b: usize, distant: bool| {
+            let (x, y) = (slip.contains(&a), slip.contains(&b));
+            let (before, moved) = if x || y { (4., after) } else { (0.5, 0.5) };
+            let one = |first: bool| match (x, y) {
+                (true, false) if first => moved,
+                (false, true) if !first => moved,
+                _ => before,
+            };
+            Comparison {
+                a,
+                b,
+                distant,
+                before,
+                after: moved,
+                move_a: one(true),
+                move_b: one(false),
+            }
+        };
+        let mut pairs: Vec<_> = (0..400).step_by(5).map(|i| pair(i, i + 400, true)).collect();
+        pairs.extend((0..795).step_by(5).map(|i| pair(i, i + 5, false)));
+        test(&frames, &r, pairs);
+    }
+
+    const SLIPS: [std::ops::Range<usize>; 4] = [250..280, 250..350, 250..450, 500..800];
+
+    #[test]
+    fn a_slip_is_taken_though_the_rest_of_the_turntable_pass_cannot_come_closer() {
+        for slip in SLIPS {
+            two_turns(slip.clone(), 0.5, |frames, r, pairs| {
+                let take = turntable(frames, r, &pairs);
+                assert!(slip.clone().all(|i| take[i]), "{slip:?}");
+                // Stretches the proposal does not touch are taken as well: it is the same.
+                assert!(take[0] && take[799], "{slip:?}");
+            });
+        }
+    }
+
+    #[test]
+    fn a_slip_the_pictures_contradict_is_refused() {
+        for slip in SLIPS {
+            // 1.1 times as far apart passes the near-pair limit; the far pairs must refuse.
+            two_turns(slip.clone(), 4.4, |frames, r, pairs| {
+                assert!(!turntable(frames, r, &pairs).contains(&true), "{slip:?}");
+            });
+        }
+    }
+
+    #[test]
+    fn a_whole_second_turn_that_comes_closer_is_taken() {
+        two_turns(400..800, 0.5, |frames, r, pairs| {
+            assert!(turntable(frames, r, &pairs).iter().all(|&t| t));
+        });
+    }
+
+    #[test]
+    fn a_slip_with_fewer_than_three_pairs_is_refused() {
+        two_turns(250..280, 0.5, |frames, r, mut pairs| {
+            let mut left = 2;
+            pairs.retain(|p| {
+                if !(250..280).contains(&p.a) && !(250..280).contains(&p.b) {
+                    return true;
+                }
+                let kept = p.distant && left > 0;
+                left -= usize::from(kept);
+                kept
+            });
+            assert!(!turntable(frames, r, &pairs).contains(&true));
+        });
+    }
+
+    #[test]
+    fn a_turn_about_an_axis_through_the_centre_is_still_seen() {
+        let centre = Vec3::new(0., 0., 300.);
+        let data = KeyframeData {
+            pose: pose(0.),
+            centroid: centre,
+            points: [-50., 50.]
+                .map(|x| ((centre + Vec3::X * x).to_array(), [0, 0, 127]))
+                .to_vec(),
+            ..frame(0)
+        };
+        let seen = observed(&StoredFrame {
+            data: &data,
+            session: 0,
+            number: 0,
+            time_ms: 0,
+        });
+        let about_centre = |deg: f32| {
+            let r = Quat::from_rotation_y(deg.to_radians());
+            Transform::from_rotation_translation(r, centre - r * centre)
+        };
+        // 50 mm around the centre: 1 degree is 0.9 mm there, 0.3 degrees is 0.26 mm.
+        assert!(differ(&seen, &about_centre(1.), &Transform::default()));
+        assert!(!differ(&seen, &about_centre(0.3), &Transform::default()));
     }
 
     #[test]

@@ -1382,6 +1382,79 @@ fn colour_simulator(dir: &std::path::Path, motion: MockMotion) -> ScanCraftApp {
     app
 }
 
+/// `capture_pass` with a longer limit, for a pass of several hundred frames.
+fn capture_long(app: &mut ScanCraftApp, config: ScanConfig, frames: usize) -> u32 {
+    app.scan_config.turntable_mode = config.turntable_mode;
+    app.scan_config.tracking = config.tracking;
+    app.scan_config.color_texture = config.color_texture;
+    let pace = MockPace::start(app);
+    app.start_scan();
+    pump(app, Duration::from_secs(60), "the capture to start", &|a| a.capture == Capture::Running);
+    let id = app.active_pass.unwrap();
+    pump(app, Duration::from_secs(600), "frames to be tracked", &|a| {
+        let done = logged(a, id);
+        let left = frames.saturating_sub(done);
+        if let Some(pace) = &pace {
+            pace.go_on(done, left);
+        }
+        left == 0
+    });
+    app.stop_scan();
+    pump(app, Duration::from_secs(60), "the capture to stop", &|a| a.capture == Capture::Idle);
+    drop(pace);
+    settle_capture(app, id);
+    id
+}
+
+/// A turntable pass whose last quarter was tracked 6 degrees wrong. The rest of the pass was
+/// right all along, so its pictures cannot come closer; that must not refuse the repair.
+///
+/// The pass is long because each stretch needs three distant pairs (returns, so more than one
+/// turn) and three near pairs that the drift fit did not use (so pictures close together).
+#[test]
+fn check_repairs_the_turned_last_quarter_of_a_turntable_pass() {
+    let dir = temp_dir("check-turntable-quarter");
+    let motion = MockMotion {
+        turntable_step_rad: 1.2f32.to_radians(),
+        period_ms: 40,
+        ..Default::default()
+    };
+    let mut app = recording_app_motion(&dir, motion);
+    let config = plain(TrackingMode::Feature, TurntableMode::TurntableContinuous, true);
+    let id = capture_long(&mut app, config, 640);
+    wait_for_colour(&mut app, id);
+    let all: HashSet<u64> = keyframe_data(&app, id).iter().map(|d| d.id).collect();
+    let count = all.len();
+    let turned: HashSet<u64> = turn_frames(&mut app, id, count * 3 / 4..count, 6.0, false)
+        .into_iter()
+        .collect();
+    let good: HashSet<u64> = all.difference(&turned).copied().collect();
+    let before = pose_errors(&app, id, &motion, &good);
+    let (good_before, turned_before) = (worst(&before, &good), worst(&before, &turned));
+    assert!(turned_before.0 > 5.0, "the fault is not in: {turned_before:?}");
+    run_check(&mut app, id);
+    let summary = proposal(&app).outcome.report.summary();
+    let pictures = pass(&app, id).rgb_keyframes.len();
+    assert!(
+        proposal(&app).outcome.changed(),
+        "{count} frames, {pictures} pictures: {summary}"
+    );
+    app.use_check_result();
+    let after = pose_errors(&app, id, &motion, &good);
+    let (good_after, turned_after) = (worst(&after, &good), worst(&after, &turned));
+    println!(
+        "{count} frames, {pictures} pictures, {} turned: turned {turned_before:?} -> {turned_after:?}, \
+         good {good_before:?} -> {good_after:?}; {summary}",
+        turned.len()
+    );
+    assert!(turned_after.0 < 1.0, "turned frames {turned_after:?}; {summary}");
+    assert!(
+        good_after.0 <= good_before.0,
+        "good frames {good_before:?} -> {good_after:?}; {summary}"
+    );
+    release(&mut app);
+}
+
 #[test]
 fn colour_return_can_correct_a_pass_that_shape_cannot_judge() {
     use scancraft_driver::mock::{MockPart, MockShape};
