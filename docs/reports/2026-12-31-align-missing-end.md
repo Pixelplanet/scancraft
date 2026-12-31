@@ -7,7 +7,7 @@ Crate: `crates/scancraft-align`.
 
 - [x] Rules copied and committed before the first number
 - [ ] Cause checked
-- [ ] Nine cases of 2.10 identified, twelve new cases made (fixed seed), measured before
+- [x] Nine cases of 2.10 identified, twelve new cases made (fixed seed), measured before
 - [ ] Search built
 - [ ] Rule 1 measured
 - [ ] Rule 2 measured
@@ -34,3 +34,17 @@ Crate: `crates/scancraft-align`.
 
 No limit is moved until a case gets through. If a rule is not met, it is named and the code is left so
 that nothing gets worse.
+
+## The cases
+
+`cargo run --release -p scancraft-align --example align_honest -- nine` and `-- ends`.
+
+- **The nine.** The sweep on the 480 unseen cases (`work` and `held` 240-479) at `6de4ef1c` has exactly
+  nine wrong-and-Good passes: `work` 261, 341, 362, 381, 461, 470 (pass 2), `held` 332, 360, 393. All are
+  half turns. All are drains, boxes, trays or a plate, told apart from the half turn only by a hole or a
+  small raised mark, and eight of the nine have no table or a table only beside the part.
+- **The twelve** (`examples/align_honest/missing_end.rs`, seed 20261231): elongated parts with different
+  ends, turned over, one end missing in one scan, the last four nearly symmetric. A first version had plain
+  flat faces. Seven of those outlines are mirrored about the long axis, so the part was exactly the same
+  turned over and no placement was the right one. Before any change to the search, both faces got marks of
+  their own (two bosses on top, one recess underneath). These marks are small, about 5 % of a face.
