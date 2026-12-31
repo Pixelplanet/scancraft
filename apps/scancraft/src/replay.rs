@@ -1539,6 +1539,16 @@ pub(crate) fn replay_log(
                 }
                 return true;
             }
+            // Test-only lighting step on the decoded copy, before feature preparation.
+            #[cfg(test)]
+            if std::env::var("SCANCRAFT_REPLAY_DIM_UNTIL_MS").ok().and_then(|t| t.parse::<u64>().ok()).is_some_and(|t| frame.timestamp_ms < t) {
+                if let Some(rgb) = frame.color.as_mut() {
+                    rgb.jpeg = None;
+                    for v in &mut rgb.image.data {
+                        *v /= 8;
+                    }
+                }
+            }
             let prepared = preparer.as_ref().and_then(|p| {
                 let _span = scancraft_core::prof::span("replay.prepare");
                 p.prepare(&frame)

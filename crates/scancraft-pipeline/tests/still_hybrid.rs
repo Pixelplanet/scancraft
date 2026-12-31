@@ -82,7 +82,7 @@ impl PoseEstimator for Lying {
 
 fn pipeline(tracking: TrackingMode, notice: bool) -> PassPipeline {
     let options = PipelineOptions {
-        colour_geometry: ColourGeometryOptions::for_capture_version(4).unwrap(),
+        colour_geometry: ColourGeometryOptions::for_capture_version(5).unwrap(),
         hybrid_dots: scancraft_pipeline::hybrid_dots_default(true),
         hybrid_movement: true,
         leave_out_still: true,
@@ -562,3 +562,74 @@ fn dim_motion_without_colour_support_takes_back_the_stationary_start() {
     p.flush_deferred(&mut tracker);
     assert!(tracker.keyframes().iter().all(|k| k.discarded));
 }
+
+fn dim_review(kept: bool, platter: bool, version: u8) -> Pass {
+    struct Trial { m: MockMotion, kept: bool, platter: bool, i: u64 }
+    impl PoseEstimator for Trial {
+        fn name(&self) -> &'static str { "delayed evidence" }
+        // The returned view is independently registered to the retained prefix only
+        // after the stale, relatively correct stretch. The platter case has no RGB detail.
+        fn print_anchor(&self, _: &Transform) -> bool { self.kept && self.i > 150 }
+        fn set_turntable_region(&mut self, r: Option<&scancraft_pipeline::TurntableRegion>) { if r.is_some() && !self.platter { eprintln!("platter after {}", self.i); } self.platter = r.is_some(); }
+        fn has_platter(&self) -> bool { self.platter }
+        fn weak_turntable_print(&self) -> bool { !(self.kept && self.i == 1 || self.platter && self.i >= 121) }
+        fn estimate(&mut self, f: &SensorFrame, _: &FrameGeometry, _: &Transform) -> Option<PoseHint> {
+            self.i = f.frame_index;
+            let pose = match self.i {
+                1..=7 => truth(&self.m, 1),
+                8..=120 => truth(&self.m, 18),
+                151.. if self.kept => truth(&self.m, self.i),
+                _ => compose(&truth(&self.m, 30), &compose(&truth(&self.m, 121).inverse(), &truth(&self.m, self.i))),
+            };
+            Some(PoseHint { pose, kind: HintKind::Fixed })
+        }
+    }
+    // Sample the blind interval sparsely, then restore light at 120 degrees.
+    let m = printed_box();
+    let mut frames = render(&m, 1..=9);
+    let lit = if platter { MockMotion { turntable_step_rad: m.turntable_step_rad, period_ms: m.period_ms, ..Default::default() } } else { m };
+    if platter {
+        frames = (1..=9).chain(121..=180).map(|i| MockDevice::scan_frame(&config(TrackingMode::Color), if i < 121 { &m } else { &lit }, i)).collect();
+    } else {
+        frames.extend(render(&lit, 121..=if kept { 180 } else { 150 }));
+    }
+    let mut p = scancraft_pipeline::pipeline_with(&config(TrackingMode::Color), 200., 600., &PipelineOptions {
+        colour_geometry: ColourGeometryOptions::for_capture_version(version).unwrap(), still_background: true, ..Default::default()
+    }).unwrap();
+    assert_eq!(p.pose.as_ref().unwrap().colour_tracker_config().unwrap().features.dim_print, version == 5);
+    p.pose = Some(Box::new(Trial { m, kept, platter: false, i: 0 }));
+    for f in &mut frames {
+        let i = f.frame_index;
+        f.timestamp_ms = if i < 121 { i * 1000 } else { 12000 + (i-121)*95 };
+        let c = f.color.as_mut().unwrap();
+        c.timestamp_ms = f.timestamp_ms;
+        if i >= 121 && !platter { continue; }
+        c.jpeg = None;
+        let (w, channels) = (c.image.width as usize, c.image.channels as usize);
+        for (j, pixel) in c.image.data.chunks_exact_mut(channels).enumerate() {
+            let at = j%w/4 + w - i as usize*3 + j/w/4*w/4;
+            let value = (at as u32).wrapping_mul(2654435761).rotate_left(11) % 16;
+            pixel.fill(if i <= 7 { value as u8 } else { 0 });
+        }
+    }
+    run(p, &frames)
+}
+
+#[test]
+fn review_old_capture_keeps_legacy_detector_and_no_print_hold() { assert!(dim_review(false, false, 4).noticed.is_none()); }
+
+fn check_review(kept: bool, platter: bool) {
+    let pass = dim_review(kept, platter, 5);
+    eprintln!("notice {:?} again {:?} kept {:?} worst {}", pass.noticed, pass.again, pass.kept.iter().map(|k|k.0).collect::<Vec<_>>(), worst(&pass,&printed_box()));
+    assert!(pass.noticed.is_some_and(|i| i<=7));
+    assert!(pass.again.is_some_and(|i| i >= if kept { 151 } else { 121 }));
+    assert_eq!(pass.kept.iter().any(|k| k.0==1), kept);
+    assert!(pass.kept.iter().any(|k| k.0>=121));
+    assert!(worst(&pass, &printed_box()) < 3.);
+}
+#[test]
+fn review_empty_drops_every_blind_trial_keyframe() { check_review(false,false); }
+#[test]
+fn review_kept_waits_for_a_return_to_the_prefix() { check_review(true,false); }
+#[test]
+fn review_platter_releases_without_picture_detail() { check_review(false,true); }
