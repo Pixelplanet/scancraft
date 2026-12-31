@@ -44,7 +44,7 @@ use crate::lock::{project_lock_held, Liveness, Owner};
 use crate::IoError;
 
 use super::{
-    after_op, civil_utc, format_bytes, free_space, full_drive, held_by_test, is_safe_relative, mtime_ns, op_hook, own_save_path, rel_string, remove_waiting,
+    after_op, civil_utc, format_bytes, full_drive, full_drive_text, held_by_test, is_safe_relative, mtime_ns, op_hook, own_save_path, rel_string, remove_waiting,
     rename_noreplace, rename_replace, save_root_key, sha256_file, unix_now,
 };
 
@@ -400,7 +400,9 @@ pub fn save_set<T>(
             &settled.notices,
         ));
     }
-    let (dir, owner) = create_save_folder(root).map_err(|e| with_settled_notices(e, &settled.notices))?;
+    // The note of a full-drive failure is per save (save-core-2).
+    super::clear_full_drive();
+    let (dir, owner) = create_save_folder(root).map_err(|e| with_settled_notices(full_drive_sentence(root, e), &settled.notices))?;
     let (out, mut notices) = match run_save(root, &dir, &owner, &project_rel, save) {
         Ok(ok) => ok,
         Err(e) => return Err(with_settled_notices(e, &settled.notices)),
@@ -1121,20 +1123,31 @@ fn remove_record_retry(dir: &Path) -> io::Result<()> {
     Err(last.expect("three attempts"))
 }
 
-/// What a save that failed on a full drive says (save-core-2), `e` as it was: the drive is full,
-/// why a save needs room for two copies of the project, how much is free, that the project on disk
-/// is unchanged, and what to do — with the leftover folders of earlier interrupted saves named,
-/// each with its size, since they can be deleted to free room at once.
+/// Whether a set-aside folder holds nothing the project could need: no save's record and no file
+/// under `old`. One with either may hold the only copy of what an interrupted save replaced, so it
+/// is never offered for deletion and never deleted. Anything that cannot be read counts as held.
+pub(crate) fn set_aside_is_expendable(dir: &Path) -> bool {
+    let not_there = |e: &io::Error| e.kind() == io::ErrorKind::NotFound;
+    let no_record = matches!(fs::symlink_metadata(dir.join(COMMIT_FILE)), Err(e) if not_there(&e));
+    let no_old = match fs::read_dir(dir.join(OLD_AREA)) {
+        Ok(mut entries) => entries.next().is_none(),
+        Err(e) => not_there(&e),
+    };
+    no_record && no_old
+}
+
+/// The error `e` of a save that failed before it replaced anything, with what a full drive means
+/// added when that was the cause (save-core-2). The leftover folders of earlier interrupted saves
+/// that can be deleted ([`set_aside_is_expendable`]) are named, each with its size.
 fn full_drive_sentence(root: &Path, e: String) -> String {
     if !full_drive() {
         return e;
     }
-    let free = free_space(root).map_or_else(|_| "its free room could not be read".to_string(), |f| format!("{} is free there now", format_bytes(f)));
     let mut leftovers: Vec<String> = Vec::new();
     if let Ok(entries) = fs::read_dir(root) {
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
-            if name.starts_with(SET_ASIDE_PREFIX) && entry.path().is_dir() {
+            if name.starts_with(SET_ASIDE_PREFIX) && entry.path().is_dir() && set_aside_is_expendable(&entry.path()) {
                 leftovers.push(format!("{} ({})", entry.path().display(), format_bytes(folder_size(&entry.path()))));
             }
         }
@@ -1145,7 +1158,7 @@ fn full_drive_sentence(root: &Path, e: String) -> String {
     } else {
         format!(" The folder{} {} can be deleted to free room.", if leftovers.len() == 1 { "" } else { "s" }, leftovers.join(", "))
     };
-    format!("{e}. The drive is full: a save writes the whole project a second time before it replaces the old one, so it needs room for two copies, and {free}. The project on disk is unchanged.{leftovers} Free some room on this drive or use Save As… on another drive.")
+    format!("{e}. {}", full_drive_text(root, "the whole project", "The project on disk is unchanged", &leftovers))
 }
 
 /// The bytes of every file under `dir` (for save-core-2's message).
@@ -1173,8 +1186,6 @@ fn run_save<T>(root: &Path, dir: &Path, owner: &Owner, project_rel: &str, save: 
             SET.with(|s| s.borrow_mut().take());
         }
     }
-    // The note of a full-drive failure is per save (save-core-2).
-    super::clear_full_drive();
     SET.with(|s| *s.borrow_mut() = Some(Set { root: root.to_path_buf(), dir: dir.to_path_buf(), files: Vec::new(), removals: Vec::new() }));
     let clear = Clear;
     let out = match save() {

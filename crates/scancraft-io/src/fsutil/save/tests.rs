@@ -1431,6 +1431,14 @@
         let aside = root.join(format!("{SET_ASIDE_PREFIX}2020-01-01-1"));
         fs::create_dir_all(&aside).unwrap();
         fs::write(aside.join("leftover.bin"), vec![0u8; 3_000_000]).unwrap();
+        // Two that may hold the only copy of what an interrupted save replaced: one with the
+        // save's record, one with files under `old`. Neither may be offered for deletion.
+        let with_record = root.join(format!("{SET_ASIDE_PREFIX}2020-01-01-2"));
+        fs::create_dir_all(&with_record).unwrap();
+        fs::write(with_record.join(COMMIT_FILE), b"{}").unwrap();
+        let with_old = root.join(format!("{SET_ASIDE_PREFIX}2020-01-01-3"));
+        fs::create_dir_all(with_old.join("old").join("pass-1")).unwrap();
+        fs::write(with_old.join("old").join("pass-1").join("keyframes.bin"), b"the only copy").unwrap();
         let before = snapshot(&root);
         crate::fsutil::fail_writes_after(Some(0));
         let result = save_new(&root);
@@ -1444,6 +1452,8 @@
         assert!(err.contains("Save As"), "{err}");
         assert!(err.contains("unfinished-save-2020-01-01-1"), "the leftover folder is named: {err}");
         assert!(err.contains("3 MB"), "with its size: {err}");
+        assert!(!err.contains("unfinished-save-2020-01-01-2"), "a folder with a save's record is never offered for deletion: {err}");
+        assert!(!err.contains("unfinished-save-2020-01-01-3"), "a folder with old files is never offered for deletion: {err}");
         // Nothing was replaced, no save folder is left, and the leftover stays as it was.
         assert_eq!(snapshot(&root), before, "the project is byte for byte the old one");
         let entries = save_folder_entries(&root);

@@ -61,17 +61,10 @@ thread_local! {
     static SECOND_AFTER: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
     static SECOND_COUNT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static FIRST_FIRED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    /// Whether a write, flush or sync of this thread failed with a full drive since the save
-    /// started (save-core-2; cleared when a save starts).
+    /// Whether a file operation of a save on this thread failed with a full drive since the save
+    /// started (save-core-2; cleared when a save starts). A save writes all its files on the one
+    /// thread that runs it; the bundle's ZIP, written after it, reads its error's kind instead.
     static FULL_DRIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-/// Notes a failure of a save's write, flush or sync that says the drive is full (save-core-2),
-/// so the save's error can say what happened instead of the system's text alone.
-pub(crate) fn note_if_full(e: &io::Error) {
-    if e.kind() == io::ErrorKind::StorageFull {
-        FULL_DRIVE.with(|c| c.set(true));
-    }
 }
 
 /// Clears the note of a full-drive failure: called when a save starts (save-core-2).
@@ -79,10 +72,18 @@ pub(crate) fn clear_full_drive() {
     FULL_DRIVE.with(|c| c.set(false));
 }
 
-/// Whether a write, flush or sync of this thread failed with a full drive since the last
+/// Whether a file operation of this thread failed with a full drive since the last
 /// [`clear_full_drive`] (save-core-2).
-pub fn full_drive() -> bool {
+pub(crate) fn full_drive() -> bool {
     FULL_DRIVE.with(std::cell::Cell::get)
+}
+
+/// What a save that ran out of room says after the system's text (save-core-2): why it needed
+/// room for two copies of `what`, how much is free on the drive of `dir`, that the old copy is
+/// `unchanged`, and what to do. `more` goes before the advice.
+pub(crate) fn full_drive_text(dir: &Path, what: &str, unchanged: &str, more: &str) -> String {
+    let free = free_space(dir).map_or_else(|_| "its free room could not be read".to_string(), |f| format!("{} is free there now", format_bytes(f)));
+    format!("The drive is full: a save writes {what} a second time before it replaces the old one, so it needs room for two copies, and {free}. {unchanged}.{more} Free some room on this drive or use Save As… on another drive.")
 }
 
 /// The key of a project folder in the per-root lock registry: the canonical path when it can be
@@ -169,7 +170,13 @@ pub(crate) fn after_op<T>(result: io::Result<T>) -> io::Result<T> {
     let after = op_hook();
     match result {
         Ok(value) => after.map(|()| value),
-        Err(e) => Err(e),
+        Err(e) => {
+            // Every file operation of a save comes through here (save-core-2).
+            if e.kind() == io::ErrorKind::StorageFull {
+                FULL_DRIVE.with(|c| c.set(true));
+            }
+            Err(e)
+        }
     }
 }
 
@@ -238,11 +245,7 @@ impl AtomicFile {
             let buffer = buffer.map_err(|_| io::Error::new(io::ErrorKind::Other, "the streamed writer panicked while flushing"))?;
             f.write_all(&buffer)?;
             op_hook()?;
-            let synced = after_op(f.0.sync_all());
-            if let Err(e) = &synced {
-                note_if_full(e);
-            }
-            synced?;
+            after_op(f.0.sync_all())?;
             let len = after_op(f.0.metadata())?.len();
             if FAIL_AFTER.with(|l| l.get()).is_some() {
                 WRITTEN.with(|w| w.borrow_mut().push((self.path.clone(), len)));
@@ -519,6 +522,39 @@ pub fn block_removals(path: Option<&Path>) {
     BLOCKED_REMOVAL.with(|b| *b.borrow_mut() = path.map(Path::to_path_buf));
 }
 
+/// One write to `file`, under the full-drive test hook of [`fail_writes_after`].
+fn write_to_drive(file: &mut File, buf: &[u8]) -> io::Result<usize> {
+    match FAIL_AFTER.with(|f| f.get()) {
+        None => file.write(buf),
+        Some(0) if !buf.is_empty() => Err(io::Error::new(io::ErrorKind::StorageFull, "No space left on device (test)")),
+        Some(room) => {
+            let n = file.write(&buf[..buf.len().min(room as usize)])?;
+            FAIL_AFTER.with(|f| f.set(Some(room - n as u64)));
+            Ok(n)
+        }
+    }
+}
+
+/// The file a bundle's ZIP is written into: a plain file that the full-drive test hook reaches
+/// too. (Not an [`OutFile`]: the ZIP writer seeks.)
+pub(crate) struct ZipFile(pub(crate) File);
+
+impl Write for ZipFile {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        write_to_drive(&mut self.0, buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.0.flush()
+    }
+}
+
+impl io::Seek for ZipFile {
+    fn seek(&mut self, pos: io::SeekFrom) -> io::Result<u64> {
+        self.0.seek(pos)
+    }
+}
+
 /// The file [`atomic_write_with`] writes to. Within a save it also hashes what it writes
 /// (finding E, run 5), so the save's record does not read the staged file back.
 pub struct OutFile(File, Option<Sha256>);
@@ -526,28 +562,9 @@ pub struct OutFile(File, Option<Sha256>);
 impl Write for OutFile {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         op_hook()?;
-        let result = match FAIL_AFTER.with(|f| f.get()) {
-            None => self.0.write(buf),
-            Some(room) => {
-                if room == 0 && !buf.is_empty() {
-                    Err(io::Error::new(io::ErrorKind::StorageFull, "No space left on device (test)"))
-                } else {
-                    match self.0.write(&buf[..buf.len().min(room as usize)]) {
-                        Ok(n) => {
-                            FAIL_AFTER.with(|f| f.set(Some(room - n as u64)));
-                            Ok(n)
-                        }
-                        Err(e) => Err(e),
-                    }
-                }
-            }
-        };
+        let result = write_to_drive(&mut self.0, buf);
         // Only the bytes that reached the file are hashed.
-        let n = after_op(result);
-        if let Err(e) = &n {
-            note_if_full(e);
-        }
-        let n = n?;
+        let n = after_op(result)?;
         if let Some(sha) = &mut self.1 {
             sha.update(&buf[..n]);
         }
@@ -556,11 +573,7 @@ impl Write for OutFile {
 
     fn flush(&mut self) -> io::Result<()> {
         op_hook()?;
-        let flushed = after_op(self.0.flush());
-        if let Err(e) = &flushed {
-            note_if_full(e);
-        }
-        flushed
+        after_op(self.0.flush())
     }
 }
 

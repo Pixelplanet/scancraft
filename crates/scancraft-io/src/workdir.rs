@@ -689,9 +689,7 @@ fn move_set_aside_out(dir: &Path) -> Result<(), IoError> {
         // A folder with neither the save's record nor the old files of its swap holds only staged
         // files of a save that never replaced anything: its own sentence says it can be deleted,
         // so it goes with the working folder instead of being kept beside it (save-core-5).
-        let has_record = path.join(fsutil::save::COMMIT_FILE).is_file();
-        let has_old = fs::read_dir(path.join("old")).is_ok_and(|mut d| d.next().is_some());
-        if !has_record && !has_old {
+        if fsutil::save::set_aside_is_expendable(&path) {
             fs::remove_dir_all(&path)?;
             continue;
         }
@@ -1107,6 +1105,32 @@ mod tests {
         assert!(!root.join("unfinished-save-2026-12-31-1").exists(), "the set-aside folder without a record or old files is deleted with it");
         let kept = root.join("unfinished-save-2026-12-31-2");
         assert_eq!(fs::read(kept.join("old").join("keyframes.bin")).unwrap(), b"the files the save replaced", "the one with old files is kept beside the working folder");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// save-core-2, the bundle's own write: the ZIP is written after the working folder's save,
+    /// outside it, so a full drive there gave only the system's error text.
+    #[test]
+    fn a_bundle_save_on_a_full_drive_says_what_happened_and_leaves_the_bundle_unchanged() {
+        let dir = temp("work-full-drive");
+        let bundle_path = sample_bundle(&dir);
+        let mut work = WorkFolder::open(&bundle_path, &dir.join("root")).unwrap();
+        fs::write(work.dir().join("outputs/mesh.ply"), b"a new mesh").unwrap();
+        let before = fs::read(&bundle_path).unwrap();
+        fsutil::fail_writes_after(Some(100));
+        let result = work.save(&BundleContents::default());
+        fsutil::fail_writes_after(None);
+        let err = result.expect_err("the save fails on the full drive").to_string();
+        assert!(err.contains("No space left"), "the original error is kept: {err}");
+        assert!(err.contains("drive is full"), "{err}");
+        assert!(err.contains("a second time before it replaces the old one"), "{err}");
+        assert!(err.contains("is free"), "{err}");
+        assert!(err.contains("The bundle on disk is unchanged"), "{err}");
+        assert!(err.contains("Save As"), "{err}");
+        assert_eq!(fs::read(&bundle_path).unwrap(), before, "the bundle is byte for byte the old one");
+        assert!(!fsutil::tmp_path(&bundle_path).exists(), "no half-written bundle is left");
+        // With room again the same save goes through.
+        work.save(&BundleContents::default()).unwrap();
         let _ = fs::remove_dir_all(&dir);
     }
 

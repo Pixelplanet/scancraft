@@ -258,9 +258,9 @@ impl SaveConflict {
     }
 }
 
-/// How many of the disk-touching save checks this thread made (tests): a thread that draws the
-/// app bar or the Save card must make none (project-app-1); the background job makes its calls on
-/// its own thread, which this thread-local does not see.
+// How many of the disk-touching save checks this thread made (tests): a thread that draws the
+// app bar or the Save card must make none (project-app-1); the background job makes its calls on
+// its own thread, which this thread-local does not see.
 #[cfg(test)]
 std::thread_local! {
     static DISK_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
@@ -282,6 +282,14 @@ pub fn disk_calls_here() -> u64 {
 #[cfg(test)]
 pub fn reset_disk_calls() {
     DISK_CALLS.with(|c| c.set(0));
+}
+
+/// The free room on the drive of `dir`, when it can be read. Never call it while drawing
+/// (project-app-1).
+pub fn free_room(dir: &Path) -> Option<u64> {
+    #[cfg(test)]
+    count_disk_call();
+    scancraft_io::fsutil::free_space(dir).ok()
 }
 
 /// What a save into `target` would mix with or replace: `Some` with a sentence when `target` is an
@@ -392,37 +400,45 @@ pub fn folder_disk_problem(folder: &str) -> Option<String> {
 /// How long the Save card keeps a background answer before it asks the disk again.
 const SAVE_CHECK_AGAIN: std::time::Duration = std::time::Duration::from_secs(2);
 
-/// The Save card's background check of the folder and the target (project-app-1): the card asks
-/// the disk only from here, never while it draws. `answer`: why the folder cannot be used under
-/// the disk rules ([`folder_disk_problem`]) and what the target holds ([`occupied`]).
+/// What the Save card's background check found.
+#[derive(Clone, Default)]
+pub struct SaveAnswer {
+    /// Why the folder cannot be used under the disk rules ([`folder_disk_problem`]).
+    pub why: Option<String>,
+    /// What the target holds ([`occupied`]).
+    pub holds: Option<String>,
+    /// The free room in the folder bundles are unpacked into (the bundle card names it).
+    pub free: Option<u64>,
+}
+
+/// The Save card's background check (project-app-1): the card asks the disk only from here,
+/// never while it draws.
 #[derive(Default)]
 pub struct SaveFolderCheck {
-    /// What the check runs for: the Save in folder, the name, the form.
-    key: (String, String, bool),
+    /// What the check runs for: the Save in folder, the name, the form, the unpack folder.
+    key: (String, String, bool, PathBuf),
     /// When the running or last check was started: an answer older than [`SAVE_CHECK_AGAIN`] is
     /// asked again.
     at: Option<std::time::Instant>,
     /// The answer, once it arrived; only shown for the key it was started for.
-    answer: Option<(Option<String>, Option<String>)>,
+    answer: Option<SaveAnswer>,
     /// The job whose answer is awaited, started for `key`.
-    job: Option<std::sync::mpsc::Receiver<(Option<String>, Option<String>)>>,
+    job: Option<std::sync::mpsc::Receiver<SaveAnswer>>,
 }
 
 impl crate::app::ScanCraftApp {
     /// The Save card's answer for `folder`, `name` and `bundle`, starting a background job when
-    /// they changed (or the last answer is stale) and taking in the one that arrived: why the
-    /// folder cannot be used under the disk rules, and what the target holds. `None` while no
-    /// answer is there: the card says "Checking the folder…" and leaves Save enabled. Asks for a
-    /// repaint when an answer arrives.
-    pub fn refresh_save_check(&mut self, folder: String, name: String, bundle: bool, ctx: &eframe::egui::Context) -> Option<(Option<String>, Option<String>)> {
-        let key = (folder, name, bundle);
+    /// they changed (or the last answer is stale) and taking in the one that arrived. `None`
+    /// while no answer is there: the card says "Checking the folder…" and leaves Save enabled.
+    /// The job asks for a repaint when it has answered.
+    pub fn refresh_save_check(&mut self, folder: String, name: String, bundle: bool, ctx: &eframe::egui::Context) -> Option<SaveAnswer> {
+        let key = (folder, name, bundle, self.prefs.work_root());
         // Take in an answer that arrived; it was started for the stored key.
         if let Some(rx) = &self.save_check.job {
             match rx.try_recv() {
                 Ok(answer) => {
                     self.save_check.job = None;
                     self.save_check.answer = Some(answer);
-                    ctx.request_repaint();
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
@@ -437,7 +453,8 @@ impl crate::app::ScanCraftApp {
         if changed || self.save_check.job.is_none() && (stale || self.save_check.at.is_none()) {
             // A job still running for an older key is dropped with its receiver: its answer
             // would say nothing about what the fields say now.
-            let (folder, name) = (key.0.clone(), key.1.clone());
+            let (folder, name, _, root) = key.clone();
+            let ctx = ctx.clone();
             let (tx, rx) = std::sync::mpsc::channel();
             let rt = self.rt.clone();
             self.save_check.key = key.clone();
@@ -450,7 +467,10 @@ impl crate::app::ScanCraftApp {
             rt.spawn_blocking(move || {
                 let why = folder_disk_problem(&folder);
                 let holds = occupied(&save_target(&folder, &name, bundle));
-                let _ = tx.send((why, holds));
+                let free = bundle.then(|| free_room(&root)).flatten();
+                let _ = tx.send(SaveAnswer { why, holds, free });
+                // The card sees the answer when it draws, and nothing else may ask for a frame.
+                ctx.request_repaint();
             });
         }
         (self.save_check.key == key).then(|| self.save_check.answer.clone()).flatten()
@@ -938,6 +958,8 @@ mod tests {
         assert_eq!(app.tool, Some(crate::model::Tool::SaveProject));
         app.settings.save_folder = dir.display().to_string();
         app.settings.save_name = "Bracket".to_string();
+        // As a bundle: that card also shows the room in the unpack folder.
+        app.settings.save_bundle = true;
         reset_disk_calls();
         let ctx = eframe::egui::Context::default();
         scancraft_ui::fonts::install(&ctx);
@@ -954,6 +976,26 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(25));
         }
         assert!(answered, "the background check answered while the card was open");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// project-app-1: the answer must show up by itself. With nothing else asking for frames the
+    /// card would stand at "Checking the folder…" until the mouse moved.
+    #[test]
+    fn the_background_check_of_the_save_card_asks_for_a_frame_when_it_answers() {
+        let mut app = crate::app::tests::app();
+        let dir = temp("check-repaint");
+        let ctx = eframe::egui::Context::default();
+        let asked = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = asked.clone();
+        ctx.set_request_repaint_callback(move |_| flag.store(true, std::sync::atomic::Ordering::SeqCst));
+        assert!(app.refresh_save_check(dir.display().to_string(), "Bracket".into(), false, &ctx).is_none());
+        let t0 = std::time::Instant::now();
+        while !asked.load(std::sync::atomic::Ordering::SeqCst) && t0.elapsed() < std::time::Duration::from_secs(5) {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(asked.load(std::sync::atomic::Ordering::SeqCst), "the answer asked for no frame");
+        assert!(app.refresh_save_check(dir.display().to_string(), "Bracket".into(), false, &ctx).is_some());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

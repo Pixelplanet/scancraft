@@ -1380,8 +1380,8 @@ fn save_project_form(app: &mut ScanCraftApp, ui: &mut egui::Ui) -> bool {
         // The disk rules are answered by the background check; while none is there the card says
         // so and Save stays enabled.
         match &checked {
-            Some((why, _)) => {
-                if let Some(why) = why {
+            Some(a) => {
+                if let Some(why) = &a.why {
                     kit::status_line(ui, why, t.warning);
                 }
             }
@@ -1406,7 +1406,7 @@ fn save_project_form(app: &mut ScanCraftApp, ui: &mut egui::Ui) -> bool {
         let verb = if own { "Saves into" } else { "Creates" };
         ui.add(egui::Label::new(format!("{verb} {}", target.display())).wrap());
         if !own {
-            if let Some((_, Some(what))) = &checked {
+            if let Some(what) = checked.as_ref().and_then(|a| a.holds.as_ref()) {
                 kit::status_line(ui, what, t.warning);
             }
         }
@@ -1442,7 +1442,7 @@ fn save_project_form(app: &mut ScanCraftApp, ui: &mut egui::Ui) -> bool {
     }
     ui.add_space(t.space_6);
     let root = app.prefs.work_root();
-    let free = scancraft_io::fsutil::free_space(&root);
+    let free = checked.as_ref().and_then(|a| a.free);
     let browsing = app.picker.is_open();
     let tip = format!(
         "Where an opened bundle is unpacked while its tab is open (it needs room for the whole bundle). Pick a big drive for large scans.{}",
@@ -1481,7 +1481,7 @@ pub fn save_project_modal(app: &mut ScanCraftApp, ctx: &egui::Context) {
             crate::storage::name_problem(&app.settings.save_name)
                 .map(str::to_string)
                 .or_else(|| crate::storage::folder_text_problem(&app.settings.save_folder))
-                .or_else(|| checked.as_ref().and_then(|(why, _)| why.clone()))
+                .or_else(|| checked.as_ref().and_then(|a| a.why.clone()))
         };
         app.tool_blocked(Tool::SaveProject).map(str::to_string).or_else(field)
     };
