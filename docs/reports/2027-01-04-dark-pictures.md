@@ -185,3 +185,12 @@ Neither whole-frame overrun reproduced in the back-to-back comparison. Whole-fra
 ## Recommendation
 
 **Include the weak-print hold and the conditional drift retry in the next scanner test build?** I recommend yes. The two jars and the box no longer keep the stationary start, all control trajectories held, and two unstable C3 corrections returned. In that build, check that adding light and returning to visible print lets the pass recover, and that a well-shaped part can still turn through a blank face. Partial slip like A2 and the C3-7 refusal remain open.
+
+## Hold review
+
+### Good enough before testing
+
+- Simulate a dim start and restore the light after one third of a turn, with and without kept frames. Resume without storing a frame over 3° wrong. With kept frames require a proven return to the kept map through a real turn, otherwise stay lost and direct the user to Continue Pass.
+- A platter coming into view can end the hold. A moving minority beside still texture cannot establish a turn.
+- Version 4 keeps the old detector without a weak-print hold. Version 5 shares the dim setting between detection and proof.
+- Darken the first 20 s of C3 and XC only in replay and compare against stickers. Preserve the A1–A4 and B1 results.
