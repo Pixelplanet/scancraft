@@ -199,7 +199,7 @@ impl DotsPose {
         let min_points = Arc::new(AtomicUsize::new(MIN_DOT_POINTS_TO_START));
         let (depth, volume) = DotsDepth::gated(min_mm, max_mm, min_points.clone());
         let seen = depth.seen.clone();
-        Self { inner: PassPipeline { color_estimate_ms: None, depth: Box::new(depth), pose, color: None, auto: None, exported_rgb_keyframes: 0, withhold_pose: false, pose_leads: false, places: None, leave_out_still: false, timing: None, dense_marker: None, pending: Vec::new(), last_fixed: None, previous_fixed: None, deferred_keyframes: Vec::new(), distance_samples_mm: None, still_background: None, still_background_frame_depth: false, still_background_discarded: Vec::new(), still_background_rgb_voided: false, still_background_pictures: Vec::new(), follows: None }, tracker: Tracker::new(), min_points, last_state: None, sensor_region: None, inner_region: None, region_seen: false, volume, start_again: false, seen, placed_with: 0, outer_started: false, seeded: false }
+        Self { inner: PassPipeline { color_estimate_ms: None, depth: Box::new(depth), pose, color: None, auto: None, exported_rgb_keyframes: 0, withhold_pose: false, pose_leads: false, places: None, leave_out_still: false, timing: None, dense_marker: None, pending: Vec::new(), last_fixed: None, previous_fixed: None, deferred_keyframes: Vec::new(), distance_samples_mm: None, still_background: None, still_background_frame_depth: false, still_background_discarded: Vec::new(), still_background_rgb_voided: false, still_background_started_over_while_held: false, still_background_pictures: Vec::new(), follows: None }, tracker: Tracker::new(), min_points, last_state: None, sensor_region: None, inner_region: None, region_seen: false, volume, start_again: false, seen, placed_with: 0, outer_started: false, seeded: false }
     }
 
     /// A model started before the projector was lit is given up for a new one, as long as the
@@ -469,7 +469,7 @@ mod tests {
         let mut dots = DotsPose::new(200.0, 600.0, true);
         dots.inner.depth = Box::new(DensePatch);
         dots.inner.pose = Some(Box::new(TruePose));
-        let mut p = PassPipeline { color_estimate_ms: None, depth: Box::new(Lines), pose: Some(Box::new(dots)), color: Some(scancraft_color::ColorRecorder::default()), auto: None, exported_rgb_keyframes: 0, withhold_pose: false, pose_leads: false, places: None, leave_out_still: false, timing: None, dense_marker: None, pending: Vec::new(), last_fixed: None, previous_fixed: None, deferred_keyframes: Vec::new(), distance_samples_mm: None, still_background: None, still_background_frame_depth: false, still_background_discarded: Vec::new(), still_background_rgb_voided: false, still_background_pictures: Vec::new(), follows: None };
+        let mut p = PassPipeline { color_estimate_ms: None, depth: Box::new(Lines), pose: Some(Box::new(dots)), color: Some(scancraft_color::ColorRecorder::default()), auto: None, exported_rgb_keyframes: 0, withhold_pose: false, pose_leads: false, places: None, leave_out_still: false, timing: None, dense_marker: None, pending: Vec::new(), last_fixed: None, previous_fixed: None, deferred_keyframes: Vec::new(), distance_samples_mm: None, still_background: None, still_background_frame_depth: false, still_background_discarded: Vec::new(), still_background_rgb_voided: false, still_background_started_over_while_held: false, still_background_pictures: Vec::new(), follows: None };
         let mut tracker = Tracker::new();
         let mut worst = 0.0f32;
         for i in 1..=8u64 {

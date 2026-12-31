@@ -553,9 +553,10 @@ fn the_release_voids_colour_keyframes_taken_in_the_ended_world_frame() {
         });
         let dropped = dropped(1, rendered.frames.len());
         let mut noticed = None;
+        let mut released_at: Option<u64> = None;
         let mut voided_at: Option<u64> = None;
         let mut drained_before_void = 0usize;
-        let mut first_new_after_void: Option<u64> = None;
+        let mut first_new_after_release: Option<u64> = None;
         let mut voids = 0usize;
         for k in 0..rendered.frames.len() {
             if dropped[k] {
@@ -568,6 +569,8 @@ fn the_release_voids_colour_keyframes_taken_in_the_ended_world_frame() {
             };
             if status.out_of_range.is_some() {
                 noticed.get_or_insert(i);
+            } else if noticed.is_some() && released_at.is_none() {
+                released_at = Some(i);
             }
             // Drain like the live worker does, in the worker's order.
             let new_kfs = pipeline.take_new_rgb_keyframes();
@@ -585,29 +588,42 @@ fn the_release_voids_colour_keyframes_taken_in_the_ended_world_frame() {
             }
             if voided_at.is_none() {
                 drained_before_void += new_kfs.len();
-            } else if first_new_after_void.is_none() && !new_kfs.is_empty() {
-                first_new_after_void = Some(i - voided_at.unwrap());
+            } else if let Some(rel) = released_at {
+                if first_new_after_release.is_none() && !new_kfs.is_empty() {
+                    first_new_after_release = Some(i - rel);
+                }
+            }
+            // While held before Release, no wrong-pose colour picture may remain in the recorder
+            // (stopping while held must leave zero stale pictures, Review 3 #2).
+            if noticed.is_some() && released_at.is_none() {
+                assert!(
+                    pipeline.rgb_keyframes().is_empty(),
+                    "{name}: frame {i} while held still leaves {} stale colour keyframe(s) in the recorder",
+                    pipeline.rgb_keyframes().len()
+                );
             }
         }
         eprintln!(
-            "{name}: noticed {noticed:?} voided at {voided_at:?} (voids {voids}) drained before void {drained_before_void} first new keyframe {} frames after the void",
-            first_new_after_void.map_or(-1, |d| d as i64)
+            "{name}: noticed {noticed:?} voided at {voided_at:?} (voids {voids}) released at {released_at:?} drained before void {drained_before_void} first new keyframe {} frames after release",
+            first_new_after_release.map_or(-1, |d| d as i64)
         );
         assert!(noticed.is_some(), "{name}: the notice must fire while the part is out of range");
         assert!(drained_before_void >= 1, "{name}: a stale colour keyframe must exist before the void, or the test is vacuous");
-        assert_eq!(voids, 1, "{name}: the void must fire exactly once, at the release");
+        assert_eq!(voids, 1, "{name}: the void must fire exactly once, at the alarm");
         let voided = voided_at.expect("voided");
-        assert!(voided > noticed.unwrap(), "{name}: the void comes at the release, after the alarm");
+        assert_eq!(voided, noticed.unwrap(), "{name}: the void fires immediately at the alarm when nothing is kept");
+        let released = released_at.expect("released");
+        assert!(released > noticed.unwrap(), "{name}: the release comes after the alarm");
         // The selector was reset with the recorder: the first in-range colour frame is offered
         // at once, not after the stale view's 5-degree wait (3-8 frames without the fix).
         assert!(
-            first_new_after_void.is_some_and(|d| d <= 2),
-            "{name}: the first new colour keyframe came {first_new_after_void:?} frames after the void; the stale view still blocks the selector"
+            first_new_after_release.is_some_and(|d| d <= 2),
+            "{name}: the first new colour keyframe came {first_new_after_release:?} frames after release; the stale view still blocks the selector"
         );
-        // Nothing taken before the void remains in the recorder.
+        // Nothing taken before the release remains in the recorder.
         assert!(
-            pipeline.rgb_keyframes().iter().all(|k| k.depth_frame_index >= voided),
-            "{name}: a colour keyframe from before the void is still in the recorder"
+            pipeline.rgb_keyframes().iter().all(|k| k.depth_frame_index >= released),
+            "{name}: a colour keyframe from before the release is still in the recorder"
         );
     }
 }

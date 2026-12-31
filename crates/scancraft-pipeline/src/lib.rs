@@ -1043,9 +1043,12 @@ pub struct PassPipeline {
     /// Keyframe ids the still-background notice discarded in the last frame (restorable); the
     /// worker takes them to tell the app ([`take_still_background_discarded`]).
     still_background_discarded: Vec<u64>,
-    /// Set when the hold released with nothing kept: the world frame started over and every
-    /// colour keyframe taken so far is void; the worker takes it ([`take_still_background_rgb_voided`]).
+    /// Set when nothing of the pass was left so the world frame started over and every colour
+    /// keyframe taken so far is void; the worker takes it ([`take_still_background_rgb_voided`]).
     still_background_rgb_voided: bool,
+    /// Full-field HD: `Alarm` with nothing kept already started the pass over, so the later
+    /// `Release` does not emit a second redundant void.
+    still_background_started_over_while_held: bool,
     /// Pictures taken at poses the notice took back while the pass keeps others: (time, frame index).
     still_background_pictures: Vec<(u64, u64)>,
     /// The poses follow something that stands still ([`StillBackground::follows_still`]) and ...
@@ -1374,7 +1377,8 @@ impl PassPipeline {
             // background) and would cut the part that came back away — start them over, so the
             // pass scans it. With keyframes kept, the region is still the right one and the
             // tracker re-localises in the kept model as before.
-            if tracker.keyframes().iter().all(|k| k.discarded) {
+            let already_started_over = std::mem::take(&mut self.still_background_started_over_while_held);
+            if !already_started_over && tracker.keyframes().iter().all(|k| k.discarded) {
                 self.start_over();
                 log::info!("pipeline: the still-background hold released with nothing kept; the region search and the colour recorder start over");
             }
@@ -1713,7 +1717,11 @@ impl PassPipeline {
         match verdict {
             StillBackgroundVerdict::Alarm { distance_mm } => {
                 let taken = sb.take_pending_keyframes();
-                self.take_back(taken, tracker);
+                let kept = self.take_back(taken, tracker);
+                if !kept {
+                    self.start_over();
+                    self.still_background_started_over_while_held = true;
+                }
                 status.state = TrackingState::Lost;
                 status.keyframe = None;
                 status.out_of_range = Some(scancraft_slam::OutOfRange { distance_mm, follows_still: false });
@@ -2555,6 +2563,7 @@ pub fn pipeline_with(config: &ScanConfig, min_mm: f32, max_mm: f32, options: &Pi
         still_background_frame_depth: config.light == LightSource::FullFieldHd,
         still_background_discarded: Vec::new(),
         still_background_rgb_voided: false,
+        still_background_started_over_while_held: false,
         still_background_pictures: Vec::new(),
         follows: None,
     })
