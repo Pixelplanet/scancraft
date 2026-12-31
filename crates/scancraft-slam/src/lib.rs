@@ -38,7 +38,7 @@ pub use carve::FreeSpaceView;
 pub use place::{poses_key, PictureFeature, PlaceFrame};
 pub use point_to_plane::{align_joint, AlignResult, ColourTerms, JointDiag, JointResult};
 use scancraft_core::{BackProjection, DepthMap, EdgeFilter, ImuSample, PinholeIntrinsics, Point3D, PointCloud, Transform};
-pub use still::{PartWindow, StillLimit, WindowVerdict};
+pub use still::{PartWindow, StillLimit, StillOut, WindowVerdict};
 pub use surface::{SurfaceFilter, SurfaceModel, SurfaceUpdate, View, VIEW_ROTATION_MM_PER_RAD};
 pub use voxel_map::{Surfel, VoxelMap};
 
@@ -1139,6 +1139,7 @@ impl Tracker {
         // (the pass took it from there when it stopped): it is not this session's.
         self.fused.flush();
         let _ = self.fused.take_new();
+        self.fused.forget_window();
         self.alike = None;
         self.alike_check = None;
         self.alike_pairs_empty.store(false, std::sync::atomic::Ordering::Relaxed);
@@ -1883,6 +1884,12 @@ impl Tracker {
     /// handheld pass never says anything here.
     pub fn part_window(&self) -> Option<PartWindow> {
         self.fused.part_window()
+    }
+
+    /// Whether what stands still around the part is left out from where the scanner stands now
+    /// ([`set_leave_out_still`](Self::set_leave_out_still)), as of the last merged frame.
+    pub fn still_out(&self) -> StillOut {
+        self.fused.still_out()
     }
 
     /// [`take_new_points`](Self::take_new_points) and [`take_still_limit`](Self::take_still_limit)

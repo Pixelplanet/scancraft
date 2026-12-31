@@ -828,6 +828,8 @@ pub struct ScanUpdate {
     /// Turntable: part of the object is out of the depth window (open-issues 4.29), and this is what
     /// to do about it. `None` again once it is not so any more (the scanner was moved).
     pub depth_window_hint: Option<scancraft_slam::WindowVerdict>,
+    /// Turntable: whether what stands still around the part is left out from where the scanner stands now.
+    pub still_out: scancraft_slam::StillOut,
     /// Keyframes stored since the last update the interface received.
     pub keyframes: Vec<KeyframeInfo>,
     /// Calibrated RGB keyframes added since the last update.
@@ -1532,6 +1534,8 @@ mod tests {
 }
 
 pub(crate) const TURNTABLE_STILL_LEFT_OUT: &str = "Turntable · What stands still around the part is left out";
+/// The same once the scanner was moved in the pass: the live view cannot drop it any more.
+pub(crate) const TURNTABLE_STILL_LEFT_OUT_LATER: &str = "Turntable · What stands still around the part goes out when you stop";
 pub(crate) const TURNTABLE_NO_SUPPORT: &str = "Turntable · No support plane found";
 
 /// The one line the pass says while part of the object is out of the depth window on a turntable
@@ -1547,12 +1551,13 @@ pub(crate) fn depth_window_line(verdict: &scancraft_slam::WindowVerdict, near_mm
 }
 
 /// The reason for `Tracking lost` when the distance is the cause: aiming back at the scanned area
-/// does not help there, moving the scanner does.
+/// does not help there, moving the scanner does. (In the past tense: it may have been moved already, which
+/// nobody knows before the next frame that tracks.)
 pub(crate) fn depth_window_lost_line(verdict: &scancraft_slam::WindowVerdict, near_mm: f32, far_mm: f32) -> String {
     use scancraft_slam::WindowVerdict;
     match *verdict {
-        WindowVerdict::MoveBack { cm } => format!("Tracking lost · part of the object is too near to measure — move the scanner about {cm} cm back"),
-        WindowVerdict::MoveNearer { cm } => format!("Tracking lost · part of the object is too far to measure — move the scanner about {cm} cm nearer"),
+        WindowVerdict::MoveBack { cm } => format!("Tracking lost · the scanner was about {cm} cm too near: move it back and let the object come round again"),
+        WindowVerdict::MoveNearer { cm } => format!("Tracking lost · the scanner was about {cm} cm too far away: move it nearer and let the object come round again"),
         WindowVerdict::TooLarge => format!("Tracking lost · the object is too large for the depth window ({near_mm:.0}-{far_mm:.0} mm)"),
         WindowVerdict::Fits => "Tracking lost".to_string(),
     }

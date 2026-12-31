@@ -7,6 +7,7 @@ use crate::replay::{ReplayFrames, ReplayTuning};
 use crate::track_again::{self as again, Options, Progress};
 use scancraft_driver::mock::{MockMotion, MOCK_STILL_THINGS};
 use scancraft_driver::{MockDevice, TrackingMode, TurntableMode};
+use scancraft_slam::StillOut;
 
 /// An app whose simulated scanner sees a black turntable with still things around it.
 fn turntable_app(dir: &std::path::Path) -> (ScanCraftApp, ScanConfig) {
@@ -48,7 +49,7 @@ fn still_things_go_from_the_live_view_the_saved_pass_and_the_next_runs() {
     println!("captured: {first:?}");
     assert!(first.1 > 3000 && first.2 == first.3, "{first:?}");
     assert_eq!(said(&app, id, 0), Some(true));
-    assert!(app.still_left_out, "the view says so");
+    assert_eq!(app.still_out, StillOut::LeftOut, "the view says so");
     let events = |app: &ScanCraftApp| capture_of(app, id).lock().unwrap().record.captures[0].events.iter().filter(|e| e.what == crate::model::TURNTABLE_STILL_LEFT_OUT).count();
     assert_eq!(events(&app), 1);
     assert_eq!(app.passes[0].layer.len(), first.0);
@@ -64,7 +65,7 @@ fn still_things_go_from_the_live_view_the_saved_pass_and_the_next_runs() {
     continue_pass(&mut app, id, 40);
     recorded(&app, id);
     assert_eq!(said(&app, id, 1), Some(false));
-    assert!(!app.still_left_out, "this session leaves nothing out");
+    assert_eq!(app.still_out, StillOut::Stays, "this session leaves nothing out");
     assert_eq!(capture_of(&app, id).lock().unwrap().record.captures[1].events.iter().filter(|e| e.what == crate::model::TURNTABLE_STILL_LEFT_OUT).count(), 0);
     let both = counts(&tracker(&app, id));
     println!("continued without the rule: {both:?}");
@@ -97,7 +98,7 @@ fn a_replay_does_as_its_record_says_and_track_again_as_the_setting_says() {
     app.settings.leave_out_still = false;
     let id = capture_pass(&mut app, config, 195);
     recorded(&app, id);
-    assert_eq!((said(&app, id, 0), app.still_left_out), (Some(false), false));
+    assert_eq!((said(&app, id, 0), app.still_out), (Some(false), StillOut::Stays));
     let off = counts(&tracker(&app, id));
     assert_eq!((off.1, off.2), (0, 0));
 
@@ -152,11 +153,11 @@ fn the_live_view_drops_what_was_shown_before_the_limit_was_known() {
             pace.go_on(done, 250usize.saturating_sub(done));
         }
         most.set(most.get().max(a.passes[0].layer.len()));
-        if !a.still_left_out {
+        if a.still_out == StillOut::Stays {
             uploaded.set(Some(a.passes[0].layer.generation));
         }
         assert!(done < 250, "nothing went in {done} frames");
-        a.still_left_out && a.passes[0].layer.len() + 3000 < most.get()
+        a.still_out == StillOut::LeftOut && a.passes[0].layer.len() + 3000 < most.get()
     });
     println!("live view: {} points at most, then {}", most.get(), app.passes[0].layer.len());
     assert!(uploaded.get().is_some_and(|g| g != app.passes[0].layer.generation), "the view is uploaded again");
@@ -165,9 +166,9 @@ fn the_live_view_drops_what_was_shown_before_the_limit_was_known() {
     drop(pace);
     settle_capture(&mut app, id);
     // Continue Pass: the pass knows its limit already, and the view says so at once.
-    app.still_left_out = false;
+    app.still_out = StillOut::Stays;
     continue_pass(&mut app, id, 10);
-    assert!(app.still_left_out, "still left out after Continue Pass");
+    assert_eq!(app.still_out, StillOut::LeftOut, "still left out after Continue Pass");
     release(&mut app);
     let _ = std::fs::remove_dir_all(&dir);
 }

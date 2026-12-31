@@ -14,6 +14,14 @@ from 200 mm on. In every turn the part's near side left the range, after 28 s tr
   when the move grows. A replay prints it ("Depth window at device time ...").
 - The centimetres are the least move that brings everything into range, not the best place. For Hybrid HD the middle of the turntable is
   best about 32 cm away.
+- A desk that is seen round the axis is not taken for the part's edge: where something still goes on outwards from the reach, that height
+  does not count (a second review found the false alarm: a 40 mm tube on a desk said "3 cm back" in 169 of 180 frames). A round base that
+  stands still under the part cannot be told from a round part and still counts.
+- "Too large" is said only when no distance would do; a part about as deep as the window is sent to its middle.
+- Continue Pass says nothing before a frame of its own session is merged (the scanner may have been moved in between), and a lost part
+  names the distance in the past tense: "the scanner was about 4 cm too near: move it back and let the object come round again".
+- The line about what stands still around the part belongs to the scanner's present place: after a move it goes until the rule knows the
+  surroundings from there, and then says that they go out when the capture stops (`StillOut`), because the live view cannot drop them.
 - It changes neither tracking nor fusion, and handheld passes never say it.
 
 ## Real recordings (private, whole passes, headless replay)
@@ -30,7 +38,10 @@ Scanner crate (simulated part and scanner): too near, too far, fits (three place
 during the pass (said after 22 degrees, gone after the move). App (simulator): the same through a whole capture, the texts, handheld silent.
 
 ## Not done
-No live scan with it yet. A part that fills no 12 angles at its widest height (a thin arm) counts with what is next to it.
+No live scan with it yet. **It speaks only while the platter cannot be seen** (`TurntableState::NoSupport`) and "Leave out what stands
+still" is on, because only those frames are looked at (`pipeline/src/lib.rs`, `set_leave_out_still`): with a platter the scanner sees, a
+near limit of 300 mm that cut 28 % of the simulated scene away was not mentioned (checked in the window). Next: look at the frames of
+every turntable pass for the hint, without leaving anything out. A part that fills no 12 angles at its widest height (a thin arm) counts with what is next to it.
 
 (Started by GLM-5.3 in a cloud sandbox, which took the distance to the axis instead of the depth and never took the message back; both
 corrected here.)

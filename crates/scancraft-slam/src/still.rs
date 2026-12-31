@@ -205,6 +205,19 @@ pub struct PartWindow {
     pub doubt_mm: f32,
 }
 
+/// What becomes of what stands still around the part, for the scanner's present place.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StillOut {
+    /// It is in the pass: not known yet from here, or nobody asked to leave it out.
+    #[default]
+    Stays,
+    /// It is left out, also of the points handed out while the pass runs.
+    LeftOut,
+    /// It is left out of the fused surface, but not of the points handed out so far: the scanner was moved in the pass,
+    /// so no single limit holds for them.
+    LeftOutAtTheEnd,
+}
+
 /// What to do about the depth window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WindowVerdict {
@@ -222,10 +235,13 @@ impl PartWindow {
     pub fn verdict(&self, near_mm: f32, far_mm: f32) -> WindowVerdict {
         let margin = WINDOW_MARGIN_MM + self.doubt_mm;
         let (too_near, too_far) = (near_mm - self.near_mm, self.far_mm - far_mm);
-        let whole_cm = |mm: f32| ((mm + margin) / 10.0).ceil() as u32;
+        // (A part about as deep as the window goes to its middle: further would only change the side it sticks out on.)
+        let to_middle = 0.5 * ((near_mm + far_mm) - (self.near_mm + self.far_mm)).abs();
+        let whole_cm = |mm: f32| ((mm + margin) / 10.0).ceil().min((to_middle / 10.0).round()).max(1.0) as u32;
         if too_near <= margin && too_far <= margin {
             WindowVerdict::Fits
-        } else if self.far_mm - self.near_mm + 2.0 * margin > far_mm - near_mm {
+        } else if self.far_mm - self.near_mm > far_mm - near_mm + 2.0 * margin - 10.0 {
+            // (Less than that fits after a move of whole centimetres.)
             WindowVerdict::TooLarge
         } else if too_near > margin {
             WindowVerdict::MoveBack { cm: whole_cm(too_near) }
@@ -291,6 +307,9 @@ struct Stand {
     /// Where something was there all the time in one window and gone in a later one, the same way: a face wider than
     /// a window's turn. Only [`PartWindow`] asks for it.
     gone: Vec<u64>,
+    /// Where something was there all the time far enough out to have moved, had it turned: a desk (or a round part). Only
+    /// [`PartWindow`] asks for it.
+    through: Vec<u64>,
     limit: Option<StillLimit>,
     windows: u32,
     part_window: Option<PartWindow>,
@@ -350,7 +369,7 @@ fn angle_deg(a: &Transform, b: &Transform) -> f32 {
 
 impl Stand {
     fn new() -> Self {
-        Self { came: vec![0; RADII * HEIGHTS], gone: vec![0; RADII * HEIGHTS], ..Self::retired(None, None) }
+        Self { came: vec![0; RADII * HEIGHTS], gone: vec![0; RADII * HEIGHTS], through: vec![0; RADII * HEIGHTS], ..Self::retired(None, None) }
     }
 
     fn retired(axis: Option<Axis>, limit: Option<StillLimit>) -> Self {
@@ -370,6 +389,7 @@ impl Stand {
             steady: BTreeMap::new(),
             came: Vec::new(),
             gone: Vec::new(),
+            through: Vec::new(),
             limit,
             windows: 0,
             part_window: None,
@@ -447,6 +467,12 @@ impl Stand {
             let seen = |r: usize, h: usize| self.came[r * HEIGHTS + h] | self.gone[r * HEIGHTS + h];
             let around = |r: usize| (r.saturating_sub(1)..(r + 2).min(RADII)).flat_map(|r| (h.saturating_sub(1)..(h + 2).min(HEIGHTS)).map(move |h| (r, h))).fold(0, |all, (r, h)| all | seen(r, h));
             let Some(r) = (0..RADII).rev().find(|&r| seen(r, h) != 0 && around(r).count_ones() >= HINT_ANGLES) else { continue };
+            // (A desk that goes on outwards from there is no edge of the part: near the axis it cannot be told from one in
+            // the first, short windows.)
+            let on = (r + 1..(r + 4).min(RADII)).flat_map(|r| (h.saturating_sub(1)..(h + 2).min(HEIGHTS)).map(move |h| r * HEIGHTS + h)).fold(0, |all, c| all | self.through[c]);
+            if on.count_ones() >= HINT_ANGLES {
+                continue;
+            }
             let middle = axis.at + axis.up * ((h as f32 + 0.5 - SCANNER_HEIGHT) * CELL_MM);
             let out = away * ((r + 1) as f32 * CELL_MM);
             (near_mm, far_mm) = (near_mm.min((middle - out).y), far_mm.max((middle + out).y));
@@ -520,6 +546,9 @@ impl Stand {
             for (&(p, normal), &c) in f.points.iter().zip(cells).filter(|(_, c)| **c != u32::MAX) {
                 let (c, r) = (c as usize, c as usize / ANGLES / HEIGHTS);
                 if r >= r_min && steady(c) {
+                    if facing(c) {
+                        self.through[c / ANGLES] |= 1 << (c % ANGLES - ANGLES / 4);
+                    }
                     if full_window {
                         let sum = sums.entry(c as u32).or_default();
                         sum.at += p;

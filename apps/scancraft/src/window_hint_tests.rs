@@ -123,7 +123,9 @@ fn a_part_off_the_axis_is_judged_by_its_reach_not_its_centre() {
         }
         other => panic!("the reach counts, not the centre: {other:?}"),
     }
-    assert_eq!(window_events(&app, id).len(), 1);
+    // (It turns nearer bit by bit, so the move may grow a few times.)
+    let events = window_events(&app, id);
+    assert!((1..=4).contains(&events.len()), "{events:?}");
     release(&mut app);
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -151,7 +153,7 @@ fn the_viewport_and_the_status_bar_say_what_to_do_about_the_depth_window() {
     app.window_hint = Some(scancraft_slam::WindowVerdict::MoveBack { cm: 4 });
     app.tracking = Some(tracking_status(TrackingState::Tracking));
     app.turntable_state = Some(scancraft_pipeline::TurntableState::NoSupport);
-    app.still_left_out = true;
+    app.still_out = scancraft_slam::StillOut::LeftOut;
     match line(&app) {
         Some(crate::ui_viewport::Notice::Alert(level, text)) => {
             assert_eq!(level, scancraft_ui::kit::AlertLevel::Warning);
@@ -166,11 +168,11 @@ fn the_viewport_and_the_status_bar_say_what_to_do_about_the_depth_window() {
     match line(&app) {
         Some(crate::ui_viewport::Notice::Alert(level, text)) => {
             assert_eq!(level, scancraft_ui::kit::AlertLevel::Error);
-            assert_eq!(text, "Tracking lost · part of the object is too near to measure — move the scanner about 4 cm back");
+            assert_eq!(text, "Tracking lost · the scanner was about 4 cm too near: move it back and let the object come round again");
         }
         other => panic!("{other:?}"),
     }
-    assert_eq!(status(&app), "Tracking lost · part of the object is too near to measure — move the scanner about 4 cm back");
+    assert_eq!(status(&app), "Tracking lost · the scanner was about 4 cm too near: move it back and let the object come round again");
     // What asks for something at once comes first while tracking holds.
     app.tracking = Some(tracking_status(TrackingState::Slow));
     assert!(line(&app).is_some_and(|n| matches!(n, crate::ui_viewport::Notice::Alert(_, t) if t.starts_with("Slow down"))), "{:?}", line(&app));
@@ -186,4 +188,32 @@ fn the_viewport_and_the_status_bar_say_what_to_do_about_the_depth_window() {
     assert!(line(&app).is_some_and(|n| matches!(n, crate::ui_viewport::Notice::Alert(_, t) if t == "The object is too large for the depth window (250-500 mm): no scanner distance shows it whole")));
     app.capture = Capture::Idle;
     assert_eq!((line(&app), status(&app)), (None, "Tracking —".to_string()));
+}
+
+#[test]
+fn what_a_pause_sends_late_does_not_take_the_word_away() {
+    // While paused the worker may still hand over merged points; that update says nothing about the distance.
+    let mut app = app();
+    let ctx = egui::Context::default();
+    let (tx, rx) = app.update_channel();
+    app.updates = Some(rx);
+    let mut send = |app: &mut ScanCraftApp, u: ScanUpdate| {
+        tx.try_send(u).unwrap();
+        let t0 = Instant::now();
+        while !app.poll_updates(&ctx) {
+            assert!(t0.elapsed() < Duration::from_secs(60), "the update never arrived");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    };
+    let hint = Some(scancraft_slam::WindowVerdict::MoveBack { cm: 4 });
+    app.capture = Capture::Running;
+    send(&mut app, ScanUpdate { distance_window_mm: Some((200.0, 600.0)), depth_window_hint: hint, ..Default::default() });
+    assert_eq!(app.window_hint, hint);
+    app.capture = Capture::Paused;
+    send(&mut app, ScanUpdate::default());
+    assert_eq!(app.window_hint, hint, "a late update of the pause knows nothing of it");
+    // A frame that says nothing any more does take it away.
+    app.capture = Capture::Running;
+    send(&mut app, ScanUpdate { distance_window_mm: Some((200.0, 600.0)), ..Default::default() });
+    assert_eq!(app.window_hint, None);
 }

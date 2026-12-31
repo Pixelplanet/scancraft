@@ -2130,11 +2130,11 @@ The turntable's axis stood 248 mm from the scanner, so the part (radius 86 mm) c
 beyond 315 mm cut off in a replay (cup and cube gone) the first 30 s keep 44 of 583 frames, so a crop of the background does not save a
 part that stands too near. Open: (1) say it while scanning: once the axis is known, axis distance minus part radius against the near limit ("Move the scanner
 about 7 cm back"); today only frames that are mostly too near are held (184 here) — **built 2026-12-31**, see
-`docs/reports/2026-12-31-distance-hint.md`, not tried live. (2) **Built 2026-12-31, simulator only**
-(`agent/l-20261230-203655-22b961fcb305`, `docs/reports/2026-12-31-background-notice-hybrid.md`): the still-background notice covers Hybrid HD
-with Color, and with Feature when colour is recorded. It speaks when the print turns and the poses do not follow it, or when the
-pictures move where nothing is measured and the poses stand still; the wrong frames go out with their pictures, and nothing is fused until
-the poses are proven again. To do: replay this scan, the next one and the ten good ones with it (Track Again).
+ `docs/reports/2026-12-31-distance-hint.md`, not tried live; it is silent where the platter is seen (to do). (2) the still-background
+ notice covers Hybrid HD with Color, and with Feature when colour is recorded (`docs/reports/2026-12-31-background-notice-hybrid.md`):
+ it speaks when the print turns and the poses do not follow it, or when the pictures move where nothing is measured and the poses stand
+ still; the wrong frames go out with their pictures, and nothing is fused until the poses are proven again. Three reviews, their findings
+ fixed (`docs/reports/2026-12-31-notice-fixes.md`), among them the POP 4's finer colour picture. Not in a test build yet.
 
 **Third real case (same day, scanner moved back: axis at 322 mm, tilt 20 degrees, cup taken away).** Only a cube of about 4 cm was left
 standing beside the turntable, at 375-400 mm: 18 % of the points. It was enough: 556 of 2,528 frames tracked, the angle ran at 1.9 instead

@@ -836,8 +836,8 @@ pub struct ScanCraftApp {
     near_hold: bool,
     pub(crate) distance_histogram: Option<crate::distance_histogram::DistanceHistogram>,
     pub(crate) turntable_state: Option<scancraft_pipeline::TurntableState>,
-    /// The running capture leaves out what stands still around the part ([`ScanUpdate::still_limit`]).
-    pub(crate) still_left_out: bool,
+    /// Whether the running capture leaves out what stands still around the part ([`ScanUpdate::still_out`]).
+    pub(crate) still_out: scancraft_slam::StillOut,
     /// The running pass says now that part of the object is out of the depth window (open-issues 4.29,
     /// [`ScanUpdate::depth_window_hint`]): what to do about it, `None` while nothing is said.
     pub(crate) window_hint: Option<scancraft_slam::WindowVerdict>,
@@ -1370,7 +1370,7 @@ impl ScanCraftApp {
             near_hold: false,
             distance_histogram: None,
             turntable_state: None,
-            still_left_out: false,
+            still_out: Default::default(),
             window_hint: None,
             tracking: None,
             fps: FpsMeter::default(),
@@ -3371,7 +3371,7 @@ impl ScanCraftApp {
                     self.capture = Capture::Running;
                     self.distance_histogram = None;
                     self.turntable_state = None;
-                    self.still_left_out = false;
+                    self.still_out = Default::default();
                     self.window_hint = None;
                     // The mode that really started (a continued pass's own, not the card's).
                     self.capture_mode = Some((scan_config.light, scan_config.tracking));
@@ -3549,7 +3549,7 @@ impl ScanCraftApp {
                     config.dot_place = scancraft_pipeline::dot_place_default(&scan_config);
                     config.leave_out_still = self.settings.leave_out_still && scancraft_pipeline::leave_out_still_default(&scan_config);
                     // (A pass that is continued may know its limit already, and only a new one is reported.)
-                    self.still_left_out = config.leave_out_still && tracker.lock().is_ok_and(|t| t.still_points_left_out() > 0);
+                    self.still_out = tracker.lock().ok().filter(|_| config.leave_out_still).map(|t| t.still_out()).unwrap_or_default();
                     config.still_background = scancraft_pipeline::still_background_default(&scan_config);
                     let session = if self.marker_maps.capturing() { None } else { self.begin_capture_record(id, &scan_config, &config, &start, verb == "Continuing") };
                     self.active_segment = session.as_ref().map(|(_, seg)| *seg);
@@ -4071,8 +4071,10 @@ impl ScanCraftApp {
             // What stands still around the part is known now: drop it from what was shown before
             // appending `u.new_points` (which were already produced after the limit).
             let capturing = matches!(self.capture, Capture::Running | Capture::Paused);
-            if capturing {
+            // (Not from what a pause sends late: that knows nothing of it.)
+            if capturing && u.distance_window_mm.is_some() {
                 self.window_hint = u.depth_window_hint;
+                self.still_out = u.still_out;
             }
             if let Some((limit, pass)) = u.still_limit.filter(|_| capturing).zip(self.active_pass.and_then(|id| self.passes.iter_mut().find(|p| p.id == id))) {
                 let to_pass = pass.meta.transform.to_mat4().inverse();
@@ -4080,7 +4082,6 @@ impl ScanCraftApp {
                     self.next_generation += 1;
                     pass.layer.generation = self.next_generation;
                 }
-                self.still_left_out = true;
             }
             if !u.still_background_discarded.is_empty() {
                 // Mark actual kept -> discarded transitions, record them for history settling/undo,
@@ -8574,9 +8575,12 @@ pub(crate) mod tests {
         let (mut app, _) = capturing_app();
         app.tracking = Some(tracking_status(TrackingState::Tracking));
         app.turntable_state = Some(scancraft_pipeline::TurntableState::NoSupport);
-        app.still_left_out = true;
+        app.still_out = scancraft_slam::StillOut::LeftOut;
         let notice = crate::ui_viewport::viewport_notice(&app, &scancraft_ui::Tokens::get());
         assert!(matches!(notice, Some(crate::ui_viewport::Notice::Pill(_, text)) if text == crate::model::TURNTABLE_STILL_LEFT_OUT));
+        app.still_out = scancraft_slam::StillOut::LeftOutAtTheEnd;
+        let notice = crate::ui_viewport::viewport_notice(&app, &scancraft_ui::Tokens::get());
+        assert!(matches!(notice, Some(crate::ui_viewport::Notice::Pill(_, text)) if text == crate::model::TURNTABLE_STILL_LEFT_OUT_LATER));
         assert_eq!(alert(None, false), None);
     }
 
@@ -10128,10 +10132,13 @@ pub(crate) mod tests {
             app.refresh_pending_final(None);
             assert!(app.pending_final.contains_key(&1), "a busy tracker is tried again");
         }
+        assert!(app.take_tracker_state(1, false));
+        assert_eq!(app.passes[0].frames, 40, "an empty record does not lower the count");
         app.refresh_pending_final(None);
         assert!(app.pending_final.is_empty(), "taken once the tracker is free");
-        assert_eq!(app.passes[0].frames, 40, "an empty record does not lower the count");
+        assert!(app.passes.is_empty(), "no point is left and nothing was recorded: the pass goes");
         // A capture that continues the pass owns it: nothing is taken.
+        add_pass(&mut app, 1, AlignState::Reference);
         app.pending_final.insert(1, Default::default());
         app.active_pass = Some(1);
         app.refresh_pending_final(None);
