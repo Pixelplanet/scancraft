@@ -741,7 +741,9 @@ impl StillBackground {
         }
         self.gap_ms = self.gap_ms.min(GAP_RUN_MS);
         let turned_deg = relative.rotation.angle_between(glam::Quat::IDENTITY).to_degrees();
-        let least_deg = (flow_abs / n / (FLOW_PER_RADIAN * sample.picture.focal_px())).to_degrees();
+        // Capped at the small picture's matching window: a background flowing past very fast would
+        // otherwise demand so much turn that turning poses look still.
+        let least_deg = ((flow_abs / n).min(MATCH_WINDOW_PX) / (FLOW_PER_RADIAN * sample.picture.focal_px())).to_degrees();
         if let Some(h) = &mut self.hybrid {
             if turned_deg <= HYBRID_STILL_SHARE * least_deg {
                 h.stands_since.get_or_insert((reference.at_ms, reference.pose));
@@ -926,7 +928,10 @@ fn pose_explains_at_depth(
     let Some(a) = reference.picture.project(relative.transform_point3(p)) else {
         return false;
     };
-    (a - ref_px).length() <= EXPLAINED_PX * sample.picture.pixel_scale()
+    // Never more than half the way the match moved (but the unscaled limit): on a large picture
+    // the scaled limit alone let a standing pose explain what moved 4 to 7 px.
+    let limit = (EXPLAINED_PX * sample.picture.pixel_scale()).min(((px - ref_px).length() * 0.5).max(EXPLAINED_PX));
+    (a - ref_px).length() <= limit
 }
 
 /// How many of the moved, blind, unexplained matches have neighbours moving alike.
@@ -1628,6 +1633,70 @@ mod tests {
         sb.observe_frame(&SensorFrame::new(9, 4000), identity(), None, false);
         drive_until_stands(&mut sb, 4000, 25.5, |_, _| {});
         assert!(sb.take_stands_keyframes(true).is_empty(), "the turned frames stay");
+    }
+
+    /// The POP 4's colour camera (1280x1024, f 1565) with the depth of an identical pose.
+    fn pop4_picture() -> Picture {
+        Picture::Color(std::sync::Arc::new(ColorCamera {
+            width: 1280,
+            height: 1024,
+            intrinsics: PinholeIntrinsics { fx: 1564.9022, fy: 1564.9022, cx: 640.0, cy: 512.0 },
+            distortion: [0.0; 5],
+            rotation: glam::Mat3::IDENTITY,
+            translation: Vec3::ZERO,
+        }))
+    }
+
+    /// Depth for [`pop4_picture`]: 400 mm left of the picture's middle, 100 mm (out of range) right.
+    fn pop4_depth() -> &'static DepthMap {
+        let data = (0..640u32 * 512).map(|i| if i % 640 < 320 { 4000u16 } else { 1000 }).collect();
+        Box::leak(Box::new(DepthMap {
+            width: 640,
+            height: 512,
+            scale_mm: 0.1,
+            data,
+            intrinsics: Some(PinholeIntrinsics { fx: 742.278, fy: 742.278, cx: 320.0, cy: 256.0 }),
+        }))
+    }
+
+    fn pop4_sample(at_ms: u64, points: &[(u64, Vec2)], deg: f32) -> Sample<'static> {
+        let (features, pixels): (Vec<Feature>, Vec<Vec2>) = points.iter().map(|&(id, px)| feature(id, px)).unzip();
+        let pose = Transform::from_rotation_translation(glam::Quat::from_rotation_z(deg.to_radians()), Vec3::ZERO);
+        Sample { features, pixels, pose, at_ms, picture: pop4_picture(), depth: Some(pop4_depth()) }
+    }
+
+    /// On the large colour picture a pose that stood still "explained" matches that moved 6 px, so a
+    /// pass whose part is partly out of range counted as honest.
+    #[test]
+    fn a_standing_pose_does_not_explain_matches_that_moved_on_the_large_picture() {
+        let grid = |n: u64, first: u64, x: f32| (0..n).map(move |i| (first + i, Vec2::new(x + (i % 4) as f32 * 60.0, 300.0 + (i / 4) as f32 * 60.0)));
+        let points: Vec<(u64, Vec2)> = grid(12, 100, 300.0).chain(grid(14, 200, 760.0)).collect();
+        let mut sb = StillBackground::new(200.0, 600.0);
+        sb.note_keyframe(1, 7, 0);
+        for k in 0..8u64 {
+            let moved: Vec<_> = points.iter().map(|&(id, px)| (id, px + Vec2::new(6.0 * k as f32, 0.0))).collect();
+            let verdict = sb.observe_sample(pop4_sample(k * 450, &moved, 0.0));
+            assert_ne!(verdict, Verdict::Honest, "sample {k}");
+        }
+        assert_eq!(sb.pending_keyframe_ids().collect::<Vec<_>>(), vec![7], "what was stored stays to be taken back");
+    }
+
+    /// A background that flows past very fast does not make poses that turn at 10 degrees a second
+    /// look still.
+    #[test]
+    fn a_fast_background_does_not_make_turning_poses_look_still() {
+        let mut sb = StillBackground::for_hybrid(200.0, 600.0);
+        for k in 0..12u64 {
+            // Six columns 90 px apart, moving two columns a sample and coming round.
+            let points: Vec<(u64, Vec2)> = (0..30u64)
+                .map(|i| {
+                    let column = (i % 6 + 2 * k) % 6;
+                    (100 + i, Vec2::new(700.0 + column as f32 * 90.0, 300.0 + (i / 6) as f32 * 90.0))
+                })
+                .collect();
+            let verdict = sb.observe_sample(pop4_sample(k * 450, &points, 4.5 * k as f32));
+            assert!(!matches!(verdict, Verdict::Alarm { .. }), "sample {k}: the poses turn");
+        }
     }
 
     /// A handheld scanner turns over a still scene inside the depth range: every feature has a
