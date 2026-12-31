@@ -252,14 +252,63 @@ fn dark_pictures_need_a_majority_of_decodable_views() {
     assert!(!too_dark(9, |i| if i < 2 { &black } else { &[] }));
 }
 
+#[test]
+fn a_frame_without_a_log_row_borrows_its_place_in_time_and_no_number() {
+    let frames: Vec<KeyframeData> = (0..5)
+        .map(|id| KeyframeData {
+            id,
+            pose: Default::default(),
+            rmse_mm: 0.0,
+            visibility_conflict: 0.0,
+            new_points: 0,
+            discarded: false,
+            keyframe: true,
+            imu: None,
+            centroid: Default::default(),
+            points: Vec::new(),
+            view: None,
+            registration: Vec::new(),
+            coarse_voxels: None,
+            leave_out_still: false,
+        })
+        .collect();
+    let of = |times: &HashMap<u64, (u32, u64, u64)>| -> Vec<(u32, u64, u64)> {
+        stored_frames(&frames, times).iter().map(|f| (f.session, f.number, f.time_ms)).collect()
+    };
+    // Frames 2 (between two rows) and 4 (the last) have none.
+    let times = HashMap::from([(0, (1, 10, 500)), (1, (1, 11, 600)), (3, (2, 4, 900))]);
+    let got = of(&times);
+    assert_eq!(got[2], (1, u64::MAX, 600), "the earlier neighbour on a tie");
+    assert_eq!(got[4], (2, u64::MAX, 900));
+    assert_eq!(got[3], (2, 4, 900));
+    // No rows at all: nothing that a picture's frame number could name.
+    assert_eq!(of(&HashMap::new()), vec![(0, u64::MAX, 0); 5]);
+}
+
+// A frame without a log row takes session and time from the nearest stored frame that has one (the
+// earlier on a tie). Its number stays unknown, so no picture pairs with it by a made-up number.
 fn stored_frames<'a>(
     frames: &'a [KeyframeData],
     times: &HashMap<u64, (u32, u64, u64)>,
 ) -> Vec<StoredFrame<'a>> {
+    let known: Vec<(usize, (u32, u64, u64))> = frames
+        .iter()
+        .enumerate()
+        .filter_map(|(i, f)| times.get(&f.id).map(|&row| (i, row)))
+        .collect();
     frames
         .iter()
-        .map(|f| {
-            let (session, number, time_ms) = times.get(&f.id).copied().unwrap_or((0, f.id, 0));
+        .enumerate()
+        .map(|(i, f)| {
+            let (session, number, time_ms) = times.get(&f.id).copied().unwrap_or_else(|| {
+                let after = known.partition_point(|&(k, _)| k < i);
+                // `min_by_key` keeps the first of equals: the earlier one.
+                let near = known[after.saturating_sub(1)..known.len().min(after + 1)]
+                    .iter()
+                    .min_by_key(|&&(k, _)| k.abs_diff(i));
+                let (session, time_ms) = near.map_or((0, 0), |&(_, (s, _, t))| (s, t));
+                (session, u64::MAX, time_ms)
+            });
             StoredFrame {
                 data: f,
                 session,
