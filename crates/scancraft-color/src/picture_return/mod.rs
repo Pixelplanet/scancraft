@@ -1,0 +1,462 @@
+//! Lost-only search. A view votes with measured world points, a query with image
+//! coordinates alone. In particular the pose fit never needs query depth.
+mod flow;
+
+use crate::{
+    features::ranked_corners,
+    tracker::{refine_pnp, reprojection, Corr},
+    FeatureConfig, Gray,
+};
+use flow::Pyramid;
+use glam::{Vec2, Vec3};
+use scancraft_core::{ColorCamera, ColorFrame, RgbImage, Transform};
+use std::collections::VecDeque;
+
+// Flow at half the prototype resolution. All pixel distances below are in
+// this grid, including the original 3 and 35 px gates at 1280 x 1024.
+const W: usize = 320;
+const H: usize = 256;
+const MAX_VIEWS: usize = 400;
+const MAX_CORNERS: usize = 1200;
+const MAX_QUERY: usize = 180;
+const BEST: f32 = 0.70;
+const NEIGHBOUR: f32 = 0.60;
+const VIEW_DEG: f32 = 4.;
+const VIEW_MM: f32 = 25.;
+const POOL: usize = 5;
+const MIN_VIEWS: usize = 2;
+const RIVAL_MARGIN: f32 = 0.012;
+const MOTION_PX: f32 = 0.9 / 2.;
+const ASSOCIATION_PX: f32 = 2. / 2.;
+const MIN_PAIRS: usize = 20;
+const ITERATIONS: usize = 120;
+const REPROJECTION_PX: f32 = 3. / 4.;
+const SPREAD_PX: f32 = 35. / 4.;
+const FIT_DEG: f32 = 2.5;
+const FIT_MM: f32 = 12.;
+const BASELINE_MS: u64 = 240;
+const EXPIRE_MS: u64 = 400;
+
+struct View {
+    frame: u64,
+    image: Gray,
+    thumb: Box<[f32]>,
+    corners: Box<[(Vec2, Vec3)]>,
+    pose: Transform,
+}
+
+struct Query {
+    time: u64,
+    image: Gray,
+}
+
+/// Per pass. Only the small pictures persist in memory. Rebuild from kept
+/// pictures and geometry when continuing a saved pass.
+#[derive(Default)]
+pub struct PictureSearch {
+    views: Vec<View>,
+    recent: VecDeque<Query>,
+}
+
+pub struct Proposal {
+    pub pose: Transform,
+    time: u64,
+    image: Gray,
+    camera: ColorCamera,
+    inliers: Vec<(Vec2, Vec3)>,
+}
+
+fn near(a: Transform, b: Transform, deg: f32, mm: f32) -> bool {
+    a.translation.distance(b.translation) <= mm
+        && a.rotation.angle_between(b.rotation) <= deg.to_radians()
+}
+
+fn scale(img: &RgbImage) -> Vec2 {
+    Vec2::new(W as f32 / img.width as f32, H as f32 / img.height as f32)
+}
+
+fn small(img: &RgbImage) -> Gray {
+    let mut gray = Gray::new(W, H);
+    let s = scale(img).recip();
+    let channels = img.channels as usize;
+    // Four samples around the centre of each output pixel. The usual input
+    // sizes are two or four times the flow grid in each direction.
+    for y in 0..H {
+        let y0 = ((y as f32 + 0.25) * s.y) as usize;
+        let y1 = ((y as f32 + 0.75) * s.y) as usize;
+        let row = |v| &img.data[v * img.width as usize * channels..];
+        let (a, b) = (row(y0), row(y1));
+        for x in 0..W {
+            let i = ((x as f32 + 0.25) * s.x) as usize * channels;
+            let j = ((x as f32 + 0.75) * s.x) as usize * channels;
+            let sum =
+                |c: usize| a[i + c] as u32 + a[j + c] as u32 + b[i + c] as u32 + b[j + c] as u32;
+            gray.data[y * W + x] = if channels == 1 {
+                (sum(0) / 4) as u8
+            } else {
+                ((77 * sum(0) + 150 * sum(1) + 29 * sum(2)) >> 10) as u8
+            };
+        }
+    }
+    gray
+}
+
+fn thumbnail(gray: &Gray) -> Box<[f32]> {
+    use crate::image_ops::downsample2;
+    let a = downsample2(&downsample2(gray));
+    let mut out: Vec<f32> = a.data.iter().map(|&v| v as f32).collect();
+    let mut temp = vec![0.; out.len()];
+    // Separable Gaussian, sigma 2 pixels.
+    let kernel: [f32; 13] = std::array::from_fn(|i| (-((i as f32 - 6.).powi(2)) / 8.).exp());
+    let sum = kernel.iter().sum::<f32>();
+    for (w, h) in [(a.width, a.height), (a.height, a.width)] {
+        for y in 0..h {
+            for x in 0..w {
+                let row = &out[y * w..(y + 1) * w];
+                temp[x * h + y] = kernel
+                    .iter()
+                    .enumerate()
+                    .map(|(i, k)| row[(x + i).saturating_sub(6).min(w - 1)] * k)
+                    .sum::<f32>()
+                    / sum;
+            }
+        }
+        std::mem::swap(&mut temp, &mut out);
+    }
+    for (v, &u) in out.iter_mut().zip(&a.data) {
+        *v = u as f32 - *v;
+    }
+    let norm = out.iter().map(|x| x * x).sum::<f32>().sqrt().max(1e-3);
+    for v in &mut out {
+        *v /= norm;
+    }
+    out.into_boxed_slice()
+}
+
+fn score(a: &[f32], b: &[f32]) -> f32 {
+    // Independent accumulators let the compiler vectorize the whole sweep.
+    let mut s = [0.; 8];
+    for (x, y) in a.chunks_exact(8).zip(b.chunks_exact(8)) {
+        for i in 0..8 {
+            s[i] += x[i] * y[i]
+        }
+    }
+    s.iter().sum()
+}
+
+impl PictureSearch {
+    pub fn clear_queries(&mut self) {
+        self.recent.clear();
+    }
+
+    pub fn forget_from(&mut self, frame: u64) {
+        self.views.retain(|v| v.frame < frame);
+        self.clear_queries();
+    }
+
+    pub fn has_print(&self) -> bool {
+        self.views.len() >= MIN_VIEWS
+    }
+
+    /// The live tracker has already done the expensive registration. Accept
+    /// full-resolution pixels paired with their measured scanner-frame points.
+    pub fn store(
+        &mut self,
+        frame: u64,
+        img: &RgbImage,
+        pose: Transform,
+        measured: impl Iterator<Item = (Vec2, Vec3)>,
+    ) {
+        if img.width == 0 || img.height == 0 {
+            return;
+        }
+        let s = scale(img);
+        let corners: Box<[_]> = measured
+            .take(MAX_CORNERS)
+            .map(|(p, x)| ((p + 0.5) * s - 0.5, pose.transform_point3(x)))
+            .collect();
+        if corners.len() < MIN_PAIRS {
+            return;
+        }
+        let image = small(img);
+        let thumb = thumbnail(&image);
+        let v = View {
+            frame,
+            image,
+            thumb,
+            corners,
+            pose,
+        };
+        if self.views.len() < MAX_VIEWS {
+            self.views.push(v);
+        } else {
+            // Evict the most redundant adjacent sample, keeping coverage of
+            // earlier sides even over many turns.
+            let distance = |a: Transform, b: Transform| {
+                a.rotation.angle_between(b.rotation).to_degrees()
+                    + a.translation.distance(b.translation) / 6.
+            };
+            let (i, d) = self
+                .views
+                .windows(2)
+                .enumerate()
+                .map(|(i, p)| (i + 1, distance(p[0].pose, p[1].pose)))
+                .min_by(|a, b| a.1.total_cmp(&b.1))
+                .unwrap();
+            if self.views.iter().all(|u| distance(u.pose, pose) > d * 0.5) {
+                self.views.remove(i);
+                self.views.push(v);
+            }
+        }
+    }
+
+    fn neighbours(&self, image: &Gray) -> Option<Vec<&View>> {
+        let thumb = thumbnail(image);
+        let mut ranked: Vec<_> = self
+            .views
+            .iter()
+            .map(|v| (score(&thumb, &v.thumb), v))
+            .filter(|(s, _)| *s >= NEIGHBOUR)
+            .collect();
+        ranked.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let &(best, first) = ranked.first()?;
+        if best < BEST {
+            return None;
+        }
+        // A second comparable peak away from this neighbourhood could be
+        // another copy of the label. Never break such ties by insertion order.
+        if ranked
+            .iter()
+            .any(|&(s, v)| s >= best - RIVAL_MARGIN && !near(first.pose, v.pose, VIEW_DEG, VIEW_MM))
+        {
+            return None;
+        }
+        let views: Vec<_> = ranked
+            .into_iter()
+            .map(|(_, v)| v)
+            .filter(|v| near(first.pose, v.pose, VIEW_DEG, VIEW_MM))
+            .take(POOL)
+            .collect();
+        (views.len() >= MIN_VIEWS).then_some(views)
+    }
+
+    /// Ask every view. History supplies evidence of motion only. Each new
+    /// pose is solved independently, even during confirmation.
+    pub fn find(&mut self, color: &ColorFrame) -> Option<Proposal> {
+        let time = color.timestamp_ms;
+        if !self.has_print() || color.image.width == 0 || color.image.height == 0 {
+            return None;
+        }
+        let mut camera = color.camera.as_ref()?.scaled(W as u32, H as u32);
+        let k = &mut camera.intrinsics;
+        k.cx += (W as f32 / color.camera.as_ref()?.width as f32 - 1.) * 0.5;
+        k.cy += (H as f32 / color.camera.as_ref()?.height as f32 - 1.) * 0.5;
+        if self.recent.back().is_some_and(|q| q.time >= time) {
+            self.clear_queries()
+        }
+        while self.recent.len() >= 16
+            || self
+                .recent
+                .front()
+                .is_some_and(|q| time - q.time > EXPIRE_MS)
+        {
+            self.recent.pop_front();
+        }
+        self.recent.push_back(Query {
+            time,
+            image: small(&color.image),
+        });
+        let image = &self.recent.back()?.image;
+        let prev = self
+            .recent
+            .iter()
+            .filter(|q| q.time < time)
+            .min_by_key(|q| (time - q.time).abs_diff(BASELINE_MS))?;
+        let views = self.neighbours(image)?;
+        let a = Pyramid::new(image);
+        let b = Pyramid::new(&prev.image);
+        let corners = ranked_corners(
+            image,
+            &FeatureConfig {
+                cell_px: 16,
+                fast_threshold: 8,
+                ..Default::default()
+            },
+            false,
+        );
+        // Spend flow on the neighbourhoods of depth-bearing corners only.
+        let mut nearby = vec![false; W * H];
+        for v in &views {
+            for &(p, _) in &v.corners {
+                let (x, y) = (p.x as usize, p.y as usize);
+                for r in y.saturating_sub(6)..=(y + 6).min(H - 1) {
+                    nearby[r * W + x.saturating_sub(6)..r * W + (x + 7).min(W)].fill(true);
+                }
+            }
+        }
+        let moving: Vec<_> = corners
+            .into_iter()
+            .filter(|&(_, x, y)| nearby[y * W + x])
+            .take(MAX_QUERY)
+            .map(|(_, x, y)| Vec2::new(x as f32, y as f32))
+            .filter(|&p| a.link(&b, p).is_some_and(|q| q.distance(p) > MOTION_PX))
+            .collect();
+        if moving.len() < MIN_PAIRS {
+            return None;
+        }
+        let mut pairs = Vec::new();
+        for (tag, view) in views.iter().enumerate() {
+            let target = Pyramid::new(&view.image);
+            let links: Vec<_> = moving
+                .iter()
+                .filter_map(|&p| Some((p, a.link(&target, p)?)))
+                .collect();
+            if links.len() < 4 {
+                continue;
+            }
+            for &(pixel, world) in &view.corners {
+                let &(p, q) = links.iter().min_by(|a, b| {
+                    a.1.distance_squared(pixel)
+                        .total_cmp(&b.1.distance_squared(pixel))
+                })?;
+                if q.distance(pixel) <= ASSOCIATION_PX {
+                    let uv = p + (pixel - q);
+                    pairs.push(Pair {
+                        tag,
+                        uv,
+                        corr: Corr::plain(camera.unproject_color(uv, 1.).truncate(), None, world),
+                    });
+                }
+            }
+        }
+        let (pose, inliers) = fit(&camera, views[0].pose, &pairs)?;
+        Some(Proposal {
+            pose,
+            time,
+            image: image.clone(),
+            camera,
+            inliers,
+        })
+    }
+}
+
+struct Pair {
+    tag: usize,
+    uv: Vec2,
+    corr: Corr,
+}
+
+fn spread(pixels: impl Iterator<Item = Vec2>) -> bool {
+    let mut sum = Vec2::ZERO;
+    let mut square = Vec2::ZERO;
+    let mut product = 0.;
+    let mut n = 0.;
+    for p in pixels {
+        sum += p;
+        square += p * p;
+        product += p.x * p.y;
+        n += 1.;
+    }
+    if n < MIN_PAIRS as f32 {
+        return false;
+    }
+    let v = (square - sum * sum / n) / (n - 1.);
+    let c = (product - sum.x * sum.y / n) / (n - 1.);
+    (v.x + v.y - ((v.x - v.y).powi(2) + 4. * c * c).sqrt()) * 0.5 >= SPREAD_PX.powi(2)
+}
+
+fn fit(
+    camera: &ColorCamera,
+    start: Transform,
+    pairs: &[Pair],
+) -> Option<(Transform, Vec<(Vec2, Vec3)>)> {
+    if pairs.len() < MIN_PAIRS {
+        return None;
+    }
+    let k = camera.intrinsics;
+    let f = Vec2::new(k.fx, k.fy);
+    let agrees = |pose: &Transform, p: &Pair| {
+        reprojection(camera, pose, &p.corr).is_some_and(|r| (r * f).length() <= REPROJECTION_PX)
+    };
+    let gate = REPROJECTION_PX / f.max_element();
+    let mut best = Vec::new();
+    let mut pose = start;
+    let mut seed = 719u32;
+    // Local PnP RANSAC. The best picture supplies the linearisation point
+    // only. First try all pairs, then random subsets if there are outliers.
+    for trial in 0..ITERATIONS {
+        let sample: Vec<_> = if trial == 0 {
+            pairs.iter().map(|p| &p.corr).collect()
+        } else {
+            (0..6)
+                .map(|_| {
+                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    &pairs[seed as usize % pairs.len()].corr
+                })
+                .collect()
+        };
+        let hypothesis = refine_pnp(camera, start, &sample, gate);
+        let inliers: Vec<_> = pairs.iter().filter(|p| agrees(&hypothesis, p)).collect();
+        if inliers.len() > best.len() {
+            best = inliers;
+            pose = hypothesis;
+        }
+        let share = best.len() as f32 / pairs.len() as f32;
+        if (1. - share.powi(6)).powi(trial as i32) < 0.001 {
+            break;
+        }
+    }
+    if best.len() < MIN_PAIRS || best.len() * 2 < pairs.len() {
+        return None;
+    }
+    pose = refine_pnp(
+        camera,
+        pose,
+        &best.iter().map(|p| &p.corr).collect::<Vec<_>>(),
+        gate,
+    );
+    best.retain(|p| agrees(&pose, p));
+    if best.len() * 2 < pairs.len()
+        || !spread(best.iter().map(|p| p.uv))
+        || !best.iter().any(|p| p.tag != best[0].tag)
+        || !near(start, pose, FIT_DEG, FIT_MM)
+    {
+        return None;
+    }
+    Some((pose, best.iter().map(|p| (p.uv, p.corr.world)).collect()))
+}
+
+impl Proposal {
+    /// The two independent poses must also explain tracked displacements
+    /// between the queries. No speed, axis or extrapolation participates.
+    pub fn confirms(&self, first: &Self) -> bool {
+        if !matches!(self.time.checked_sub(first.time), Some(100..=EXPIRE_MS)) {
+            return false;
+        }
+        let a = Pyramid::new(&self.image);
+        let b = Pyramid::new(&first.image);
+        let inv = first.pose.inverse();
+        let mut tested = 0;
+        let mut good = Vec::new();
+        for &(uv, world) in self.inliers.iter().take(100) {
+            let Some(q) = a.link(&b, uv) else { continue };
+            tested += 1;
+            if q.distance(uv) > MOTION_PX
+                && first
+                    .camera
+                    .project_sensor(inv.transform_point3(world))
+                    .is_some_and(|(p, _)| p.distance(q) <= REPROJECTION_PX)
+            {
+                good.push(uv);
+            }
+        }
+        good.len() * 2 >= tested && spread(good.into_iter())
+    }
+
+    pub fn expired(&self, time: u64) -> bool {
+        !matches!(time.checked_sub(self.time), Some(0..=EXPIRE_MS))
+    }
+}
+
+#[cfg(test)]
+mod tests;
