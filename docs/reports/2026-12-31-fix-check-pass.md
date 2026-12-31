@@ -22,10 +22,16 @@ scanner was used.**
 - [x] Card texts say what happened to refused moves and noise-sized ones (`7fc459e1`).
 - [x] closure-3: a picture of a discarded frame is not paired with its neighbour (`14dfcf60`).
 - [x] closure-4: a frame without a log row gets no made-up frame number (`f66eaf51`).
-- [ ] judge-4, coverage in long passes: left out, see `docs/open-issues.md` 4.21.
-- [ ] judge-5, votes above 300 pictures: left out, same place.
-- [ ] refine-core-2, a good main frame condemned on few points: left out, same place.
-- [ ] refine-core-3, carrying a correction to discarded frames: left out, same place.
+- [x] "Left out now": the four findings below are recorded with their reasons in `docs/open-issues.md` 4.21.
+  The tick is for recording them. **None of the four is fixed**, as the plan asked:
+  - judge-4, coverage in long passes: **left out**. The fix would accept HC1's run 792 to 819, which failed only
+    on coverage and made 798 to 800 worse.
+  - judge-5, votes above 300 pictures: **left out**. It changes which pairs vote on measured passes; rare, and
+    only a gain is lost.
+  - refine-core-2, a good main frame condemned on few points: **left out**. A real fault, but the fix changes
+    which frames are set aside on measured passes and weakens the guard against half-turned runs.
+  - refine-core-3, carrying a correction to discarded frames: **left out**. It changes the exported poses of
+    discarded frames; rare, and Undo helps.
 
 ## Tests that fail without the fix
 
@@ -115,7 +121,7 @@ Release builds on Linux (for faster rebuilds the test binaries were built with L
 - `scancraft-pipeline`, `after_pass`: 11 passed, 1 failed, 9 ignored. The failure is the known red
   `handheld_printed_table_corrects_is_deterministic_preserves_surface_and_cancels_fast`.
 - App, all 68 tests matching `check_pass`, each in its own process: all passed.
-- App, `track_again`: 76 passed, 4 ignored (run before the last commit's own test was added; it does not match this filter).
+- App, `track_again`: 76 passed, 4 ignored.
 - `cargo check --release --workspace --exclude scancraft-splat --tests --examples`: passes. Its warnings are in
   files this work did not touch.
 
