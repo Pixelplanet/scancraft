@@ -992,6 +992,10 @@ it replaced; the history is bounded by 2 GiB of geometry and 200 steps. The Hist
 a timeline (`ui_history.rs`): every step with its age, current position highlighted, click to
 jump (one restore); alignment/transform changes are listed, view changes are not. 2026-12-01:
 a history jump keeps the view (`model::tests::the_timeline_keeps_the_view_of_each_state`).
+2026-12-31 (`reports/2026-12-31-fix-undo.md`): a full history says when Undo no longer reaches a
+Track Again or Check Pass, and Continue, Undo and Restore keep the frames of different scan starts
+apart. Open: frames restored after a false still-background alarm have no colour pictures; the
+Browser offers Restore also where it will be refused; not tried on a scanner or in the window.
 
 ### 3.4 Live AI masking in Scan stage — real GPU run, pose warp, `live_mask.bin` replay, and UI workflow done (2026-12-06)
 

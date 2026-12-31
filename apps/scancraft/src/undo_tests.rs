@@ -373,6 +373,26 @@ fn voided_world_after_a_pause_edit(lost: bool) {
     assert_eq!(frames(&app, 1), [(1, true), (2, true), (3, true), (4, false)], "no frame of the ended world comes back");
 }
 
+/// The worker's word at Stop that a world was voided is about the frames of that world: one of the
+/// new world, which the user discarded since, stays the user's to undo.
+#[test]
+fn a_discard_in_the_new_world_stays_undoable_after_stop() {
+    let mut app = app();
+    start_view_capture(&mut app, 1);
+    app.record_capture(1, false);
+    put_frames(&mut app, &[(1, true), (2, true), (4, false), (5, false)], 4);
+    app.capture = Capture::Paused;
+    set(&mut app, 1, 5, true);
+    let log = app.passes[0].meta.capture.get_or_insert_with(crate::capture::CaptureLog::shared);
+    log.lock().unwrap().left = Some(crate::capture::LeftByWorker { notice_discarded: vec![1, 2], notice_voided: true, ..Default::default() });
+    app.capture = Capture::Idle;
+    app.active_pass = None;
+    app.take_tracker_state(1, true);
+    app.settle_capture_step(1);
+    undo(&mut app);
+    assert_eq!(frames(&app, 1), [(1, true), (2, true), (4, false), (5, false)], "{}", app.status);
+}
+
 #[test]
 fn undo_of_a_pause_edit_keeps_the_frames_of_a_voided_world_out() {
     voided_world_after_a_pause_edit(false);

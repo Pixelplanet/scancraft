@@ -407,7 +407,11 @@ impl ScanCraftApp {
     pub(crate) fn note_voided_world(&mut self, pass: u32) {
         let Some(from) = self.history.before_capture(pass).and_then(|s| s.capture).map(|c| c.from_frame) else { return };
         let Some(p) = self.passes.iter().find(|p| p.id == pass) else { return };
-        let out: Vec<u64> = p.keyframes.iter().filter(|k| k.discarded && k.id >= from).map(|k| k.id).collect();
+        // Only frames of before the present world: one of the new world that the user discarded
+        // since is theirs. (A tracker held by the worker: the word has only just come, and the
+        // new world has no discarded frame yet.)
+        let start = p.tracker.try_lock().map(|t| t.world_start_keyframe_id()).ok();
+        let out: Vec<u64> = p.keyframes.iter().filter(|k| k.discarded && k.id >= from && start.is_none_or(|s| k.id < s)).map(|k| k.id).collect();
         self.notice_discards.record(pass, &out);
     }
 
