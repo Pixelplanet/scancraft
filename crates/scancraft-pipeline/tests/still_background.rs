@@ -632,12 +632,7 @@ fn the_notice_catches_a_fast_turn_and_a_turn_after_a_still_start() {
     for tracking in [TrackingMode::Color, TrackingMode::Feature] {
         let p = run_pass(LightSource::FullFieldHd, tracking, &rendered, 1, true);
         eprintln!("far-vase 4 deg {tracking:?}: noticed {:?} tracked {} wrong {}", p.noticed, p.tracked, p.wrong);
-        if p.noticed.is_none() {
-            // With the POP 4 camera geometry this bad scene is still missed (before and after
-            // the depth-coverage fix). Pin the measurement rather than making the alarm more
-            // aggressive and risking a good pass; the detector limitation stays open in the report.
-            assert_eq!((p.tracked, p.wrong, p.lost), (142, 140, 0), "far-vase 4 deg {tracking:?}: changed known miss");
-        }
+        assert!(p.noticed.is_some(), "far-vase 4 deg {tracking:?}: the fast turn must be noticed");
     }
     // A turn that starts after a still stretch (40 still frames, then the turn): noticed.
     for (name, step, dist, box_mm) in [
@@ -677,11 +672,6 @@ fn the_notice_catches_a_fast_turn_and_a_turn_after_a_still_start() {
                 let p = run_pass(LightSource::FullFieldHd, tracking, &rendered, seed, true);
                 eprintln!("{name} still-then-4deg {tracking:?} s{seed}: noticed {:?} tracked {} wrong {} lost {}", p.noticed, p.tracked, p.wrong, p.lost);
                 let pinned_wrong = match (name, tracking, seed) {
-                    ("near-vase", TrackingMode::Color, 1) => Some(105),
-                    ("near-vase", TrackingMode::Feature, 1) => Some(24),
-                    ("near-vase", TrackingMode::Color | TrackingMode::Feature, 3) => Some(52),
-                    ("near-box", TrackingMode::Color, 1) => Some(43),
-                    ("near-box", TrackingMode::Feature, 1) => Some(21),
                     ("near-box", TrackingMode::Color, 3) => Some(82),
                     ("near-box", TrackingMode::Feature, 3) => Some(52),
                     _ => None,

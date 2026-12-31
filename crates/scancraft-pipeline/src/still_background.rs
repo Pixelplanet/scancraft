@@ -126,6 +126,12 @@ impl Picture {
         }
     }
 
+    /// Pixel scale relative to the 640 px / f ≈ 655 reference picture the pixel thresholds were
+    /// tuned on (1.0 on 640x512 IR, ~2.39 on the POP 4's 1280x1024 colour camera).
+    fn pixel_scale(&self) -> f32 {
+        (self.focal_px() / 655.0).max(1.0)
+    }
+
     /// The sensor-frame point seen at pixel `px` at `depth_mm` along the camera's axis.
     fn unproject(&self, px: Vec2, depth_mm: f32) -> Vec3 {
         match self {
@@ -434,8 +440,9 @@ impl StillBackground {
         let view = DepthView::new(&sample.picture, depth);
         let points = sample.pixels.iter().map(|&px| surface_at(&sample.picture, &view, depth, px, (self.min_mm, self.max_mm))).collect();
         let now = View { features: sample.features.clone(), pixels: sample.pixels.clone(), points, pose, at_ms, attitude: frame.imu.map(|i| i.orientation) };
+        let match_window = MATCH_WINDOW_PX * sample.picture.pixel_scale();
         let said = h.turn.observe(now, |reference, now| {
-            match_features(&now.features, &reference.features, 64, 0.85, |i, j| (now.pixels[i] - reference.pixels[j]).length() <= MATCH_WINDOW_PX)
+            match_features(&now.features, &reference.features, 64, 0.85, |i, j| (now.pixels[i] - reference.pixels[j]).length() <= match_window)
                 .into_iter()
                 .map(|(i, j, _)| (i, j))
                 .collect()
@@ -586,10 +593,11 @@ impl StillBackground {
         let Some(depth) = sample.depth else {
             return Verdict::Quiet;
         };
+        let scale = sample.picture.pixel_scale();
         let view = DepthView::new(&sample.picture, depth);
         let relative = compose(&reference.pose.inverse(), &sample.pose);
         let moved: Vec<_> = if self.hybrid.is_some() {
-            let beside_surface = |px: Vec2| view.at(px).is_none() && view.any_near(px, EDGE_PX, self.min_mm, self.max_mm);
+            let beside_surface = |px: Vec2| view.at(px).is_none() && view.any_near(px, EDGE_PX * scale, self.min_mm, self.max_mm);
             moved.into_iter().filter(|&(px, ..)| !beside_surface(px)).collect()
         } else {
             moved
@@ -626,7 +634,7 @@ impl StillBackground {
         if blind * 2 < moved.len() {
             return Verdict::Honest;
         }
-        let coherent = count_coherent(&mbu);
+        let coherent = count_coherent(&mbu, COHERENT_RADIUS_PX * scale);
         let suspicious = mbu.len() >= MIN_SUSPICIOUS && coherent >= MIN_SUSPICIOUS;
         if !suspicious {
             self.run.failed += 1;
@@ -678,7 +686,7 @@ impl StillBackground {
         if intervals.len() >= ALARM_INTERVALS && (self.hybrid.is_none() || poses_stand()) {
             let span = intervals.last().unwrap().at_ms - intervals[0].at_ms;
             let total_flow: f32 = intervals.iter().map(|i| i.flow_abs).sum();
-            if span >= ALARM_SPAN_MS && total_flow >= ALARM_FLOW_PX && !is_walker(intervals) {
+            if span >= ALARM_SPAN_MS && total_flow >= ALARM_FLOW_PX * scale && !is_walker(intervals) {
                 let distance_mm = median(&intervals.last().unwrap().depths);
                 return Verdict::Alarm { distance_mm };
             }
@@ -689,8 +697,9 @@ impl StillBackground {
 
 /// The matches between the reference and the sample: (current pixel, reference pixel, flow).
 fn match_matches(reference: &Reference, sample: &Sample) -> Vec<(Vec2, Vec2, Vec2)> {
+    let window = MATCH_WINDOW_PX * sample.picture.pixel_scale();
     let matches = match_features(&sample.features, &reference.features, 64, 0.85, |i, j| {
-        (sample.pixels[i] - reference.pixels[j]).length() <= MATCH_WINDOW_PX
+        (sample.pixels[i] - reference.pixels[j]).length() <= window
     });
     matches
         .into_iter()
@@ -764,8 +773,9 @@ impl<'a> DepthView<'a> {
 
     /// Whether anything within `radius` pixels has depth between `min_mm` and `max_mm`.
     fn any_near(&self, px: Vec2, radius: f32, min_mm: f32, max_mm: f32) -> bool {
-        let r = radius as i32;
-        (-r..=r).step_by(2).any(|dy| (-r..=r).step_by(2).any(|dx| self.at(px + Vec2::new(dx as f32, dy as f32)).is_some_and(|d| d >= min_mm && d <= max_mm)))
+        let r = radius.round() as i32;
+        let step = ((r / 5).max(2)) as usize;
+        (-r..=r).step_by(step).any(|dy| (-r..=r).step_by(step).any(|dx| self.at(px + Vec2::new(dx as f32, dy as f32)).is_some_and(|d| d >= min_mm && d <= max_mm)))
     }
 
     /// The raw depth (mm, any range) at a picture pixel, if the depth image measures it.
@@ -831,17 +841,17 @@ fn pose_explains_at_depth(
     let Some(a) = reference.picture.project(relative.transform_point3(p)) else {
         return false;
     };
-    (a - ref_px).length() <= EXPLAINED_PX
+    (a - ref_px).length() <= EXPLAINED_PX * sample.picture.pixel_scale()
 }
 
 /// How many of the moved, blind, unexplained matches have neighbours moving alike.
-fn count_coherent(mbu: &[(Vec2, Vec2, Option<f32>)]) -> usize {
+fn count_coherent(mbu: &[(Vec2, Vec2, Option<f32>)], radius_px: f32) -> usize {
     mbu.iter()
         .filter(|(p, f, _)| {
             let dir = *f / f.length().max(1e-6);
             mbu.iter()
                 .filter(|(q, g, _)| {
-                    (*q - *p).length() <= COHERENT_RADIUS_PX && dir.dot(*g / g.length().max(1e-6)) > COHERENT_COS
+                    (*q - *p).length() <= radius_px && dir.dot(*g / g.length().max(1e-6)) > COHERENT_COS
                 })
                 .count()
                 >= COHERENT_NEIGHBOURS
@@ -1266,6 +1276,60 @@ mod tests {
         eprintln!("POP 4 colour pixels with depth: {covered}/{total} = {:.1} %", share * 100.0);
         assert!(total > 5000);
         assert!(share > 0.95, "only {:.1} % of the colour surface has depth", share * 100.0);
+    }
+
+    /// On the POP 4's 1280x1024 (fx ≈ 1565) colour picture, features on the same part are about
+    /// 2.4 times farther apart in pixels than on a 640x512 (fx ≈ 655) picture. The coherence
+    /// neighbourhood and matching window must scale with the focal length so sparse moving
+    /// features on a turning part still count as coherent.
+    #[test]
+    fn pop4_colour_camera_scales_spatial_thresholds() {
+        let cam = std::sync::Arc::new(ColorCamera {
+            width: 1280,
+            height: 1024,
+            intrinsics: PinholeIntrinsics { fx: 1564.9022, fy: 1564.9022, cx: 640.0, cy: 512.0 },
+            distortion: [0.0; 5],
+            rotation: glam::Mat3::IDENTITY,
+            translation: Vec3::ZERO,
+        });
+        let depth = DepthMap {
+            width: 640,
+            height: 512,
+            scale_mm: 0.1,
+            data: vec![1000; 640 * 512], // 100 mm: out of range (blind)
+            intrinsics: Some(PinholeIntrinsics { fx: 742.278, fy: 742.278, cx: 320.0, cy: 256.0 }),
+        };
+        // Two clusters moving apart (zero net flow, not a walker), spaced 90 px apart in the
+        // 1280x1024 picture (~38 px at fx=655, beyond the unscaled 64 px coherence radius).
+        let left: Vec<(u64, Vec2)> = (0..6)
+            .map(|i| (100 + i as u64, Vec2::new(260.0 + (i % 3) as f32 * 90.0, 320.0 + (i / 3) as f32 * 90.0)))
+            .collect();
+        let right: Vec<(u64, Vec2)> = (0..6)
+            .map(|i| (200 + i as u64, Vec2::new(760.0 + (i % 3) as f32 * 90.0, 320.0 + (i / 3) as f32 * 90.0)))
+            .collect();
+        let mut sb = StillBackground::new(200.0, 600.0);
+        let mut alarmed = false;
+        for k in 0..6u64 {
+            let flow = 15.0 * k as f32;
+            let features: Vec<(u64, Vec2)> = left
+                .iter()
+                .map(|&(id, px)| (id, px - Vec2::new(flow, 0.0)))
+                .chain(right.iter().map(|&(id, px)| (id, px + Vec2::new(flow, 0.0))))
+                .collect();
+            let (f, p): (Vec<Feature>, Vec<Vec2>) = features.iter().map(|&(id, px)| feature(id, px)).unzip();
+            let v = sb.observe_sample(Sample {
+                features: f,
+                pixels: p,
+                pose: identity(),
+                at_ms: k * 200,
+                picture: Picture::Color(cam.clone()),
+                depth: Some(&depth),
+            });
+            if matches!(v, Verdict::Alarm { .. }) {
+                alarmed = true;
+            }
+        }
+        assert!(alarmed, "coherent blind motion at POP 4 pixel scale must alarm");
     }
 
     /// A handheld scanner turns over a still scene inside the depth range: every feature has a

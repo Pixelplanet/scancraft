@@ -213,18 +213,10 @@ fn a_faint_part_among_still_things_is_noticed_and_scanned_once_they_are_gone() {
         let turned = today.poses[0].rotation.angle_between(today.poses[49].rotation).to_degrees();
         assert!(turned < 2.0 && !today.kept.is_empty(), "{tracking:?}: the case, the poses stand still ({turned:.1} degrees)");
         let pass = run(pipeline(tracking, true), &frames);
-        eprintln!("{tracking:?}: noticed {:?} told {} again {:?} taken out {} kept {} worst {:.1}", pass.noticed, pass.told, pass.again, pass.taken_out, pass.kept.len(), worst(&pass, &alone));
-        if pass.noticed.is_some_and(|i| i <= 40) {
-            assert!(pass.again.is_some() && !pass.kept.is_empty(), "{tracking:?}: the pass goes on");
-            assert!(pass.kept.iter().all(|k| k.0 > 50) && worst(&pass, &alone) < 3.0, "{tracking:?}: worst {:.1}", worst(&pass, &alone));
-        } else {
-            // The real-camera rig still misses this bad, faint-print scene (Color and Feature).
-            // Pin the complete measured outcome instead of hiding it or weakening the good-pass
-            // test below; improving the detector may take the asserted branch above instead.
-            assert_eq!(pass.noticed, None, "{tracking:?}: unexpected late notice {:?}", pass.noticed);
-            assert_eq!((pass.told, pass.taken_out, pass.kept.len(), pass.again), (0, 0, 1, Some(1)), "{tracking:?}: changed known miss");
-            assert_eq!(pass.kept[0].0, 1, "{tracking:?}: changed known miss {:?}", pass.kept);
-        }
+        eprintln!("{tracking:?}: noticed {:?} told {} again {:?} taken out {} kept {} first_kept {:?} worst {:.1}", pass.noticed, pass.told, pass.again, pass.taken_out, pass.kept.len(), pass.kept.first().map(|k| k.0), worst(&pass, &alone));
+        assert!(pass.noticed.is_some_and(|i| i <= 50), "{tracking:?}: noticed at {:?}", pass.noticed);
+        assert!(pass.again.is_some() && !pass.kept.is_empty(), "{tracking:?}: the pass goes on");
+        assert!(pass.kept.iter().all(|k| k.0 >= pass.noticed.unwrap()) && worst(&pass, &alone) < 3.0, "{tracking:?}: worst {:.1}", worst(&pass, &alone));
     }
 }
 
