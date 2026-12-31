@@ -1974,6 +1974,24 @@ Open:
   10° jump half-way and a half pass turned by 72° can still be left wrong or worse while reported as
   changed (finding 6 of the third review).
 
+Repaired 2026-12-31 on constructed cases and the simulator only, not measured on recordings (report
+`docs/reports/2026-12-31-fix-check-pass.md`, with the list of what to measure): the turntable judge no longer
+refuses a repair because another stretch could not come closer; pictures that cannot see a move no longer refuse
+it; the drift check follows a refusal and places jumps; refusals say why; pictures of discarded frames and frames
+without a log row are no longer paired by guess.
+
+Left out of that repair:
+
+- **Coverage in long passes (judge-4).** The fix would accept the run 792 to 819 of the recording HC1, which failed
+  only on coverage and made frames 798 to 800 worse. Such passes now at least get the drift check.
+- **Votes above 300 pictures (judge-5).** Fixing it changes which pairs vote on measured passes. It is rare, and only
+  a gain is lost.
+- **A good main frame condemned on few points (refine-core-2).** A real fault, but the fix changes which frames the
+  shape check sets aside on measured passes and weakens its guard against half-turned runs. Count on recordings first
+  how many frames `prove_main_places` condemns.
+- **Carrying a correction to discarded frames (refine-core-3).** It would change the exported poses of discarded
+  frames. It is rare, and Undo helps.
+
 ### 4.22 Crash with a pass of more than 5.6 million points (user, 2026-12-27) — fixed
 
 The app ended right after a Hybrid HD pass of 5.75 million points was stopped: all points of a layer were in one
