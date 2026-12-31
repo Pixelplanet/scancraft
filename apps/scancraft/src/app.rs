@@ -943,6 +943,9 @@ pub struct ScanCraftApp {
     /// Cancel.
     pub save_conflict: Option<crate::storage::SaveConflict>,
     pub history: History,
+    /// Keyframe ids taken out by the still-background notice, kept beside `history` so undoing a
+    /// pause edit never resurrects frames the notice discarded later (`notice-app` #7).
+    pub(crate) notice_discards: history_ops::NoticeDiscards,
     pub settings: Settings,
     pub project: ProjectInfo,
     pub align_preview: Option<AlignPreview>,
@@ -1415,6 +1418,7 @@ impl ScanCraftApp {
             mesh: None,
             solid_offsets: None,
             history: History::default(),
+            notice_discards: history_ops::NoticeDiscards::default(),
             settings: Settings::default(),
             project: ProjectInfo::default(),
             align_preview: None,
@@ -4079,22 +4083,24 @@ impl ScanCraftApp {
                 self.still_left_out = true;
             }
             if !u.still_background_discarded.is_empty() {
-                // Mark actual kept -> discarded transitions, and say so in one toast. Restore is
-                // offered only while a kept frame in the same world remains; a voided world starts
-                // again instead.
-                let mut n = 0usize;
+                // Mark actual kept -> discarded transitions, record them for history settling/undo,
+                // and say so in one toast. Restore is offered only while a kept frame in the same
+                // world remains; a voided world starts again instead.
+                let mut newly_discarded = Vec::new();
                 let mut kept = false;
                 if let Some(id) = self.active_pass {
                     if let Some(pass) = self.passes.iter_mut().find(|p| p.id == id) {
                         for k in pass.keyframes.iter_mut() {
                             if u.still_background_discarded.contains(&k.id) && !k.discarded {
                                 k.discarded = true;
-                                n += 1;
+                                newly_discarded.push(k.id);
                             }
                         }
                         kept = pass.keyframes.iter().any(|k| !k.discarded);
                     }
+                    self.notice_discards.record(id, &newly_discarded);
                 }
+                let n = newly_discarded.len();
                 let why = if self.still_background_hold().is_some_and(|o| o.follows_still) { "did not turn with the part" } else { "showed only the background" };
                 let action = if u.rgb_keyframes_voided || !kept { "Nothing was left; the pass starts again." } else { "Restore them in the Browser (right-click a frame)." };
                 self.show_toast(format!("{n} frames {why} and were taken out of the pass. {action}"));
@@ -4357,11 +4363,12 @@ impl ScanCraftApp {
         // Trackers whose discard flags differ from the restored ones are brought back in line.
         let mut resync = Vec::new();
         let history = &self.history;
+        let notices = &self.notice_discards;
         self.passes = s
             .passes
             .into_iter()
             .map(|mut p| {
-                resync.extend(history.resync(&mut p));
+                resync.extend(history.resync_with_notices(&mut p, notices));
                 let mut layer = p.layer;
                 layer.visible = visible.get(&p.id).copied().unwrap_or(true);
                 ScanPass { id: p.id, name: p.name, layer, frames: p.frames, tracker: p.tracker, keyframes: p.keyframes, meta: p.meta, tinted: None, mask: p.mask, surface: p.surface, edit: p.edit, rgb_keyframes: p.rgb_keyframes, markers: p.markers }
@@ -23863,6 +23870,63 @@ pub(crate) mod tests {
         assert!(app.busy.is_some(), "restoring a frame from the present world must schedule the rebuild");
         wait_for_jobs(&mut app, Duration::from_secs(30));
         assert!(!app.passes[0].tracker.lock().unwrap().keyframes().iter().find(|k| k.id == 5).unwrap().discarded);
+    }
+
+    /// notice-app #7: undoing a frame edit made during a pause must undo the user's edit without
+    /// bringing back frames the still-background notice took out after Resume.
+    #[test]
+    fn undo_of_a_pause_edit_keeps_frames_the_notice_took_out_later() {
+        let mut app = app();
+        let tx = start_view_capture(&mut app, 1);
+        app.record_capture(1, false);
+        let kf = |id: u64| scancraft_slam::KeyframeData {
+            id,
+            pose: Transform::default(),
+            rmse_mm: 0.2,
+            visibility_conflict: 0.0,
+            new_points: 100,
+            discarded: false,
+            keyframe: true,
+            imu: None,
+            centroid: Vec3::new(5.0, 5.0, 1.0),
+            points: (0..100).map(|i| ([(i % 10) as f32, (i / 10) as f32, 1.0], [0, 0, 127])).collect(),
+            view: None,
+            registration: vec![([1.0, 2.0, 1.0], [0, 0, 127])],
+            coarse_voxels: Some(8),
+            leave_out_still: false,
+        };
+        {
+            let pass = app.passes.iter_mut().find(|p| p.id == 1).unwrap();
+            let tracker = scancraft_slam::Tracker::from_keyframes(
+                project::tracker_config(&pass.meta.scan_config, None, false, false),
+                vec![scancraft_slam::Keyframe::from_data(kf(1)), scancraft_slam::Keyframe::from_data(kf(2)), scancraft_slam::Keyframe::from_data(kf(3))],
+            );
+            pass.tracker = Arc::new(std::sync::Mutex::new(tracker));
+            pass.keyframes = KeyframeInfo::list(&pass.tracker.lock().unwrap());
+        }
+        // Pause and discard frame 1 (user edit): records an unfinished snapshot with frame 2 kept.
+        app.capture = Capture::Paused;
+        app.set_frame_discarded(1, 1, true);
+        wait_for_jobs(&mut app, Duration::from_secs(30));
+        assert!(app.passes[0].tracker.lock().unwrap().keyframes().iter().find(|k| k.id == 1).unwrap().discarded);
+
+        // Resume: the still-background notice later takes out frame 2.
+        app.capture = Capture::Running;
+        app.passes[0].tracker.lock().unwrap().set_discarded_many(&[(2, true)]);
+        tx.try_send(ScanUpdate { still_background_discarded: vec![2], ..Default::default() }).unwrap();
+        app.poll_updates(&egui::Context::default());
+        app.capture = Capture::Idle;
+        app.active_pass = None;
+        app.settle_capture_step(1);
+
+        // Ctrl+Z on "Discard Frame 1": frame 1 comes back, frame 2 (notice discard) stays out.
+        app.undo();
+        wait_for_jobs(&mut app, Duration::from_secs(30));
+        let t = app.passes[0].tracker.lock().unwrap();
+        let flag = |id: u64| t.keyframes().iter().find(|k| k.id == id).unwrap().discarded;
+        assert!(!flag(1), "undo must bring back the user's pause-discarded frame 1");
+        assert!(flag(2), "undo must not resurrect frame 2 taken out later by the still-background notice");
+        assert!(!flag(3), "kept frame 3 stays kept");
     }
 
     #[test]

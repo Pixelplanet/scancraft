@@ -189,14 +189,9 @@ impl History {
     }
 
     /// What the tracker of a restored pass needs to be in the pass's state, or `None` when it is
-    /// (the pass then lists all the tracker's frames, also discarded ones added since).
-    pub fn resync(&self, p: &mut PassSnapshot) -> Option<Resync> {
-        self.resync_with_notices(p, &NoticeDiscards::default())
-    }
-
-    /// [`Self::resync`] with the automatic notice ids supplied by the app. Only those ids use
-    /// the ahead flag; all other known frames keep the snapshot's flag, so ordinary frame edits
-    /// remain undoable.
+    /// (the pass then lists all the tracker's frames, also discarded ones added since). Only the
+    /// automatic notice ids in `notices` use the ahead flag; all other known frames keep the
+    /// snapshot's flag, so ordinary frame edits remain undoable.
     pub(crate) fn resync_with_notices(&self, p: &mut PassSnapshot, notices: &NoticeDiscards) -> Option<Resync> {
         let known: std::collections::HashMap<u64, bool> = p.keyframes.iter().map(|k| (k.id, k.discarded)).collect();
         let mut desired = known.clone();
@@ -295,7 +290,11 @@ impl ScanCraftApp {
     /// The capture of pass `pass` is over and its last frame is in: steps recorded meanwhile get
     /// what it brought, and one that brought nothing is no step.
     pub(crate) fn settle_capture_step(&mut self, pass: u32) {
-        self.settle_capture_step_with_notices(pass, &NoticeDiscards::default());
+        let notices = self.notice_discards.clone();
+        self.settle_capture_step_with_notices(pass, &notices);
+        if !self.passes.iter().any(|p| p.id == pass) {
+            self.notice_discards.clear(pass);
+        }
     }
 
     /// [`Self::settle_capture_step`] with the notice ids collected while the capture ran. The app

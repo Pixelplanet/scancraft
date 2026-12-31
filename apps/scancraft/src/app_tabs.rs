@@ -27,6 +27,7 @@ pub struct ProjectTab {
     holes: Option<HolePreview>,
     solid_keep: Vec<crate::model::SolidKeepSite>,
     history: History,
+    notice_discards: super::history_ops::NoticeDiscards,
     /// Passes stopped just before the switch, whose scan worker was still working.
     pending_final: std::collections::HashMap<u32, super::HiddenForCapture>,
     /// Those workers (by pass id, which repeats between projects).
@@ -87,6 +88,7 @@ impl ProjectTab {
             holes: None,
             solid_keep: Vec::new(),
             history: History::default(),
+            notice_discards: super::history_ops::NoticeDiscards::default(),
             pending_final: Default::default(),
             scan_workers: crate::worker::ScanWorkers::new(),
             project: ProjectInfo { name, ..ProjectInfo::default() },
@@ -170,6 +172,7 @@ impl ScanCraftApp {
         swap(&mut self.holes, &mut tab.holes);
         swap(&mut self.solid_keep, &mut tab.solid_keep);
         swap(&mut self.history, &mut tab.history);
+        swap(&mut self.notice_discards, &mut tab.notice_discards);
         swap(&mut self.project, &mut tab.project);
         swap(&mut self.align_preview, &mut tab.align_preview);
         swap(&mut self.hand, &mut tab.hand);

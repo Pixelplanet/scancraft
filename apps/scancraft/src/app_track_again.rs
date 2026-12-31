@@ -669,6 +669,7 @@ impl ScanCraftApp {
         if !kept_markers {
             p.markers = r.markers;
         }
+        self.notice_discards.clear(id);
         self.selection = Some(Node::Pass(id));
         self.passes_changed(&[id], &format!("Track Again replaced {name}"));
         let cleaning = if was_cleaned {
