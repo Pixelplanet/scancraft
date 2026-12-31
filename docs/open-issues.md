@@ -895,6 +895,14 @@ for this test. The markers stayed on the turntable when the part moved.
   result ambiguous. Over 960 simulated cases wrong and Good falls 16 -> 10, right and Good 203 -> 201. On the 480
   cases the rule had never seen it catches only 1 of 9. **Open:** the search mostly does not find the right
   placement there: it would have to try the half turn moved along the part by the length of the missing end.
+- **Turned placements moved along the part, 2026-12-31** ([report](reports/2026-12-31-align-missing-end.md)):
+  built, and **off by default** (`RobustConfig::moved_turns`); with it off nothing changed. The reason above
+  is only part of the fault. With it on, the right placement is proposed for 8 of the nine wrong-and-Good
+  cases (before 5) but comes first in 1: score grows with overlap, so the judgement keeps the wrong one.
+  Twelve turned-over parts with one end missing fail before and after (0 of 12): they fold face onto face,
+  with or without the missing end. Switched on, 18 right results of the sweep lose their Good, 8 become wrong,
+  and Align All puts one raw scraper scan 178 degrees over and calls it Good. **Open:** the judgement, not the
+  search: count openings against a placement for one face too, not only through a wall.
 
 **2026-12-25, Align All's tree order and verdicts** ([report](reports/2026-12-25-align-contested.md)):
 the wrong Good has two causes, both now acted on in `scancraft-align`. (a) The tree took an overlap

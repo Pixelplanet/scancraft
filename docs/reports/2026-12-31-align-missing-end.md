@@ -12,7 +12,8 @@ Crate: `crates/scancraft-align`.
 - **Built:** turned placements moved along the part (`symmetry::turned_and_moved`). Of the nine cases the
   right placement was proposed in 5 before and is in 8 now; it comes out first in 1.
 - **It is off by default** (`RobustConfig::moved_turns`). Switched on, parts that are nearly symmetric lose
-  their Good on right results, and Align gets slower. With the switch off the results are those of
+  their Good on right results, some right placements become wrong, one real scan gets a wrong Good, and
+  Align gets slower. With the switch off the results are those of
   `6de4ef1c`, bit for bit, so the app behaves as before.
 - **Rule 1 is not met** (1 of 9, 0 of 12). For the turned-over parts the missing end is not the cause at all.
 
@@ -145,3 +146,62 @@ Every one is wrong before and after, with the right placement proposed both time
 | off-centre-hole (nearly symmetric) | 19 % | wrong, ambiguous | 0.61 | wrong, ambiguous | 0.61 |
 | two-radii (nearly symmetric) | 26 % | wrong, ambiguous | 0.94 | wrong, ambiguous | 0.94 |
 | corner-notch (nearly symmetric) | 27 % | wrong, Good | 0.57 | wrong, ambiguous | 0.57 |
+
+## 4. The rules
+
+1. **Not met.** Right placement first: 1 of 9 (needed 7) and 0 of 12 (needed 9). Before: 0 and 0.
+2. @@REAL@@
+3. **Met with the switch off:** nothing new runs, and the nine and the twelve give the same poses to the
+   bit. **Not met with it on**, see section 5.
+4. **Met with the switch off.** **Not met with it on**, see section 6.
+5. **Met.** The nine and the twelve, each run twice with the switch on under load: the same bits.
+
+## 5. What switching it on costs
+
+The sweep of `examples/align_honest`, 960 cases, 640 results (pairs, and both placed passes of the
+three-scan cases). "Right" here is the report tool's 1 degree and 1.5 mm.
+
+| Results | Off (as `6de4ef1c`) | On |
+| --- | --- | --- |
+| right and Good | 102 | 82 |
+| right, not Good | 325 | 338 |
+| wrong, Good | 9 | 4 |
+| wrong, not Good | 171 | 184 |
+| not placed | 33 | 32 |
+
+- No wrong placement gains a Good in the sweep, and 5 of 9 lose theirs.
+- **18 right and Good results lose their Good** and 2 are no longer placed. A tray, a drain or a box
+  with a half turn that fits almost as well is now asked about. On the plain tray the rival is a
+  placement that is equally true.
+- **8 right placements become wrong** (none of them was Good).
+- **Real scraper scans with the table left in** (`align_all_with_each_reference`, runs `auto all`):
+  before, Align All placed nothing. With the switch on it places scan 2 against scan 1 (and 1 against 2)
+  **178 degrees and 87 mm wrong and calls it Good**. The test has no limit on these runs and stays green.
+  This alone rules out switching it on. The isolated part (`part all`, `part+sor all`) keeps its errors
+  and verdicts.
+- Synthetic catalogue (`align_all_scenes`, `align_consistency`, `synth_align --truth-isolation`,
+  `synth_near_ties --check`): the same placements and verdicts with the switch on and off.
+  `tools/eval/run.sh` runs `synth_eval --no-align` and does not reach this search.
+
+## 6. Times
+
+@@TIMES@@
+
+## 7. Checks
+
+@@CHECKS@@
+
+## 8. What stays open
+
+- **The judgement, not the search, is now the limit.** Score grows with overlap, so a placement that
+  lays more surface on surface wins over the right one on a part with a missing end. Openings (a hole
+  over solid surface) are counted against a placement only between two faces of a wall. Counting them
+  there for one face too, and weighing outline contradictions against overlap, is the next thing to try.
+- **`held` 393** needs no new search: the right placement scores 1.89 times the chosen one and is
+  pushed down by the through-opening comparison.
+- **Turned-over parts fold** face onto face (10 of 12 even with no end missing). This is its own fault
+  and has nothing to do with missing ends.
+- Trying the switch on where it can only add a doubt (keep the old best, take the moved turns only as
+  rivals) would keep right placements right, but would still cost Good on the sweep. Not tried.
+- **The app is unchanged.** To switch it on: `config.moved_turns = true` in
+  `apps/scancraft/src/app_project.rs::robust_config`. Not advised as it stands.
