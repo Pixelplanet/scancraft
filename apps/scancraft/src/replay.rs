@@ -1705,6 +1705,7 @@ pub(crate) fn replay_log(
         if pipeline.flush_deferred(&mut tracker) {
             crate::capture::put_late_keyframes(&mut rows, seg as u32, &pipeline.take_deferred_keyframes());
         }
+        drop_pictures(&mut pipeline, &mut pictures, &mut picture_sessions, pictures_before);
         tracker.flush();
         let completed = tracker.take_frame_fusion();
         #[cfg(test)]
@@ -2226,6 +2227,103 @@ mod tests {
         retain_current_session_pictures(&mut pictures, &mut sessions, 1, true, &[]);
         assert_eq!(keys(&pictures), vec![(40, 7)]);
         assert_eq!(sessions, vec![0]);
+    }
+
+    /// notice-app #8: a pause during an unproven Hybrid HD new start drops the trial in live
+    /// capture (`worker.rs` -> `flush_deferred` -> `drop_trial`), so replay must flush deferred
+    /// at the resume time too rather than keeping the pre-pause trial frames in the final model.
+    #[test]
+    fn replay_drops_unproven_hybrid_trial_at_a_pause_matching_live() {
+        use scancraft_driver::mock::{
+            encode_main_record, encode_rgb_record, MockDevice, MockMotion, MockPart, MockShape,
+            MOCK_CALIBRATION_FILE, MOCK_STILL_THINGS, MOCK_STREAM_FORMAT,
+        };
+        use scancraft_driver::{LightSource, TrackingMode, TurntableMode};
+        use scancraft_io::capture::{CaptureEvent, CaptureSegment, TrackRow};
+        let config = ScanConfig {
+            light: LightSource::HybridHd,
+            tracking: TrackingMode::Color,
+            turntable_mode: TurntableMode::TurntableContinuous,
+            color_texture: true,
+            ..ScanConfig::default()
+        };
+        let alone = MockMotion {
+            turntable_step_rad: 0.4f32.to_radians(),
+            period_ms: 95,
+            dark_platter: true,
+            smooth_textured_vase: true,
+            camera_distance_mm: Some(300.0),
+            depth_noise_mm: 0.15,
+            vase_offset_mm: [0.0, 0.0],
+            texture_cell_mm: 6.0,
+            texture_contrast: 0.4,
+            part: MockPart { shape: MockShape::Vase, scale: 0.7, ..Default::default() },
+            ..MockMotion::default()
+        };
+        let among = MockMotion { still_things: MOCK_STILL_THINGS, ..alone };
+        let dir = std::env::temp_dir().join(format!("scancraft-replay-trial-pause-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pause_after = 65u64;
+        let (mut raw_main, mut raw_rgb, mut rows) = (Vec::new(), Vec::new(), Vec::new());
+        for i in 1..=165u64 {
+            let m = if i <= 50 { &among } else { &alone };
+            let mut f = MockDevice::scan_frame(&config, m, i);
+            let ms = 95 * i + if i > pause_after { 5_000 } else { 0 };
+            f.timestamp_ms = ms;
+            if let Some(c) = f.color.as_mut() {
+                c.timestamp_ms = ms;
+                raw_rgb.extend(encode_rgb_record(c));
+            }
+            raw_main.extend(encode_main_record(&f));
+            rows.push(TrackRow { segment: 0, frame: f.frame_index, device_ms: ms, host_ms: ms, state: "tracking".into(), ..Default::default() });
+        }
+        std::fs::write(dir.join("raw.bin"), &raw_main).unwrap();
+        std::fs::write(dir.join("raw_rgb.bin"), &raw_rgb).unwrap();
+        let mut log = crate::capture::CaptureLog::default();
+        log.calibration = vec![(MOCK_CALIBRATION_FILE.into(), serde_json::to_vec(&MockDevice::calibration()).unwrap())];
+        log.record.raw_main = Some("raw.bin".into());
+        log.record.raw_rgb = Some("raw_rgb.bin".into());
+        log.record.scan_config = serde_json::to_value(&config).unwrap();
+        let settings = serde_json::json!({
+            "min_mm": 200.0,
+            "max_mm": 600.0,
+            "colour_geometry": 4,
+            "hybrid_dots": scancraft_pipeline::hybrid_dots_record(scancraft_pipeline::hybrid_dots_default(true)),
+            "hybrid_movement": true,
+            "leave_out_still": true,
+            "still_background": true,
+        });
+        log.record.settings = settings.clone();
+        let paused_at = 95 * pause_after + 50;
+        let resumed_at = 95 * (pause_after + 1) + 4_990;
+        log.record.captures.push(CaptureSegment {
+            recorded: Some(true),
+            scan_config: log.record.scan_config.clone(),
+            settings,
+            stream: serde_json::json!({ "format": MOCK_STREAM_FORMAT }),
+            events: vec![
+                CaptureEvent { t_ms: paused_at, what: "paused".into() },
+                CaptureEvent { t_ms: resumed_at, what: "resumed".into() },
+            ],
+            ..Default::default()
+        });
+        log.rows = rows;
+        let run = replay_log(&log, &dir, 1, None, ReplayFrames::Logged, &ReplayTuning::default()).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(run.still_background_frames > 0, "the notice must fire during the still-things stretch");
+        let kept_ids: std::collections::HashSet<u64> = run.tracker.keyframes().iter().filter(|k| !k.discarded).map(|k| k.id).collect();
+        let kept_frames: Vec<u64> = run
+            .rows
+            .iter()
+            .filter_map(|r| r.keyframe.filter(|id| kept_ids.contains(id)).map(|_| r.frame))
+            .collect();
+        eprintln!("replay pause during trial: still_bg_frames {} kept_frames {:?}", run.still_background_frames, kept_frames);
+        assert!(!kept_frames.is_empty(), "the pass must recover after the pause");
+        assert!(
+            kept_frames.iter().all(|&f| f > pause_after),
+            "unproven trial frames from <= {pause_after} must be dropped at the pause, got {kept_frames:?}"
+        );
     }
 
     /// The simulator's platter was stopped with the capture for twelve seconds. Track Again (every
