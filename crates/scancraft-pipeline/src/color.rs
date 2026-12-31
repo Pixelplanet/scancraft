@@ -275,14 +275,15 @@ impl ColorPoseEstimator {
                 self.held_with_pictures = self.shape_holds;
             }
         }
+        // (Before the lost map: where the shape places the frame, no map is needed.)
+        if self.feature_by_shape() {
+            (self.use_shape, self.last_record, self.last_constraints) = (true, None, None);
+            return None;
+        }
         if self.map_lost {
             // A partial take-back emptied the colour map of a colour-led pass: never fall back to
             // unpinned shape tracking or re-seed the map at an arbitrary turn.
             (self.use_shape, self.last_record, self.last_constraints) = (false, None, None);
-            return None;
-        }
-        if self.feature_by_shape() {
-            (self.use_shape, self.last_record, self.last_constraints) = (true, None, None);
             return None;
         }
         // Colour that has led the pass has a map to lose: on a part that looks the same from every
@@ -477,7 +478,7 @@ impl PoseEstimator for ColorPoseEstimator {
         if self.use_shape || !self.joint_export || !(turntable || self.joint_all) || self.object_only {
             return false;
         }
-        if self.map_lost {
+        if self.map_lost && !self.feature_by_shape() {
             return true;
         }
         // The first pose defines the map. A late camera must still be able to seed
@@ -559,6 +560,14 @@ impl PoseEstimator for ColorPoseEstimator {
 
     fn observe_recovery(&mut self, _frame: &SensorFrame, _status: &TrackingStatus) {
         self.tracker.reject();
+    }
+
+    fn poses_proven(&mut self) {
+        self.map_lost = false;
+    }
+
+    fn lost_its_map(&self) -> bool {
+        self.map_lost && !self.feature_by_shape()
     }
 
     fn restart(&mut self) {
@@ -717,6 +726,36 @@ mod tests {
             e.restart();
             assert!(!e.map_lost);
         }
+    }
+
+    /// Poses proven again after a take-back emptied the map: the next decided picture founds it.
+    #[test]
+    fn proven_poses_found_the_map_again() {
+        let mut e = seeded();
+        e.led = true;
+        e.forget_from(10);
+        assert!(e.lost_its_map() && e.tracker.keyframe_count() == 0);
+        e.poses_proven();
+        assert!(!e.lost_its_map());
+        e.estimate(&colour_frame(11), &FrameGeometry::default(), &Transform::default());
+        e.set_joint_decided(Some(true));
+        e.observe(&colour_frame(11), &placed(Transform::default()));
+        assert_eq!(e.tracker.keyframe_count(), 1);
+    }
+
+    /// A Feature pass whose platter is found goes by shape, with or without a colour map.
+    #[test]
+    fn a_feature_pass_with_a_platter_goes_by_shape_without_a_colour_map() {
+        let mut e = seeded();
+        (e.feature_pass, e.led) = (true, true);
+        e.set_joint_export(true, false);
+        e.forget_from(10);
+        assert!(e.lost_its_map());
+        e.platter_found = true;
+        e.estimate(&colour_frame(11), &FrameGeometry::default(), &Transform::default());
+        assert!(e.shape_only(), "the shape places it");
+        assert!(!e.joint_enabled(true), "no joint fit without a colour map");
+        assert!(!e.lost_its_map(), "nothing to say: shape goes on");
     }
 
     fn good_record(e: &ColorPoseEstimator, pose: Option<Transform>) -> ColourFrameRecord {

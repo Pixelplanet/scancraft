@@ -564,6 +564,13 @@ pub trait PoseEstimator: Send {
     fn forget_from(&mut self, _first_frame_index: u64) {
         self.restart();
     }
+    /// The still-background notice says the poses follow the part again: what the pictures show
+    /// now can be trusted.
+    fn poses_proven(&mut self) {}
+    /// Whether a partial take-back left nothing to know the part's turn by.
+    fn lost_its_map(&self) -> bool {
+        false
+    }
     /// While the tracker locates and [`locate_in`](Self::locate_in) said yes: only this
     /// estimator's fixed pose may place the scanner (markers), frames without one wait.
     fn leads_locating(&self) -> bool {
@@ -1370,7 +1377,7 @@ impl PassPipeline {
             if sb.observe_frame(frame, tracker.current_pose, depth, false) != StillBackgroundVerdict::Release {
                 let mut status = tracker.skip_frame_as_lost();
                 status.state = TrackingState::Lost;
-                status.out_of_range = Some(scancraft_slam::OutOfRange { distance_mm: sb.distance_mm(), follows_still: false });
+                status.out_of_range = Some(scancraft_slam::OutOfRange { distance_mm: sb.distance_mm(), follows_still: false, colour_lost: false });
                 return Some(status);
             }
             // Released: the moving surface has depth in range again. Where nothing was kept, the
@@ -1727,7 +1734,7 @@ impl PassPipeline {
                 }
                 status.state = TrackingState::Lost;
                 status.keyframe = None;
-                status.out_of_range = Some(scancraft_slam::OutOfRange { distance_mm, follows_still: false });
+                status.out_of_range = Some(scancraft_slam::OutOfRange { distance_mm, follows_still: false, colour_lost: false });
                 log::warn!("pipeline: the moving surface has no depth in range; the pass is held");
                 return;
             }
@@ -1762,6 +1769,9 @@ impl PassPipeline {
             }
             StillBackgroundVerdict::InStep => {
                 log::info!("pipeline: the poses follow the part again");
+                if let Some(p) = self.pose.as_mut() {
+                    p.poses_proven();
+                }
                 // What the trial fused is proven now: it goes on the log's rows late.
                 let trial = self.follows.take().and_then(|f| f.trial).unwrap_or_default();
                 self.deferred_keyframes.extend(trial.into_iter().filter(|&(_, id)| status.keyframe != Some(id)));
@@ -1777,7 +1787,8 @@ impl PassPipeline {
         }
         status.state = TrackingState::Lost;
         status.keyframe = None;
-        status.out_of_range = Some(scancraft_slam::OutOfRange { distance_mm: None, follows_still: true });
+        let colour_lost = self.pose.as_ref().is_some_and(|p| p.lost_its_map());
+        status.out_of_range = Some(scancraft_slam::OutOfRange { distance_mm: None, follows_still: true, colour_lost });
     }
 
     /// A fused frame with a fixed marker pose in a pass with [`DepthTiming`]: the frames waiting

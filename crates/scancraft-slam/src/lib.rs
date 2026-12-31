@@ -121,6 +121,9 @@ pub struct OutOfRange {
     /// The part is in range, but the poses followed something that stands still (Hybrid HD): what stands
     /// beside or behind the turntable has to go.
     pub follows_still: bool,
+    /// Taking back wrong frames left nothing to know the part's turn by: a Color pass cannot find
+    /// its place again by itself.
+    pub colour_lost: bool,
 }
 
 /// A pose for the next frame from another source (marker or colour tracking).
