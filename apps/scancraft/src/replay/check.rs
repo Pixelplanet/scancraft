@@ -101,7 +101,7 @@ fn measure(input: RunInput, out: &Path) -> Result<(), String> {
             "was_discarded":a.discarded, "discarded":b.discarded})
     }).collect();
     let path = out.join(format!("check-pass-{id}.json"));
-    let data = json!({"seconds":seconds,"shape":result.report.summary(),"colour":result.returns.map(|r| r.words()),
+    let data = json!({"seconds":seconds,"shape":result.report.summary(),"colour":result.colour_summary(),
         "moved":result.moved.0,"median_mm":result.moved.1,"max_mm":result.moved.2,"max_deg":result.moved.4,
         "set_aside":result.set_aside,"frames":frames});
     std::fs::write(&path, serde_json::to_vec(&data).map_err(|e| e.to_string())?)

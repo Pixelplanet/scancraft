@@ -119,6 +119,9 @@ pub struct RunInput {
 pub struct CheckOutcome {
     pub report: Report,
     pub returns: Option<ReturnCheck>,
+    /// Independent picture pairs selected the final placements. No drift
+    /// solve ran afterwards, so there is no return-gap measurement.
+    pub picture_selection: bool,
     /// How many stored frames the check looked at (a count, not the frames: the answer keeps no
     /// copy of them).
     pub frame_count: usize,
@@ -148,6 +151,14 @@ impl CheckOutcome {
     /// Whether the check changed anything (the decision the card offers to use).
     pub fn changed(&self) -> bool {
         self.tracker.is_some()
+    }
+
+    pub fn colour_summary(&self) -> Option<String> {
+        if self.picture_selection {
+            Some("The colour pictures were used to check the proposed moves along the pass.".into())
+        } else {
+            self.returns.map(ReturnCheck::words)
+        }
     }
 
     pub fn return_gap(&self) -> Option<[f64; 2]> {
@@ -292,9 +303,20 @@ pub fn run(input: RunInput, progress: &Progress) -> Result<CheckOutcome, String>
         progress.report(p)
     })
     .map_err(|_| crate::replay::CANCELLED.to_string())?;
-    if !pictures.is_empty() {
-        evidence::guard(&mut report, &stored, motion);
-    }
+    let selected = if !pictures.is_empty() && report.moved {
+        *progress.stage.lock().unwrap_or_else(|e| e.into_inner()) = "Checking moves against colour pictures";
+        let pics: Vec<_> = pictures
+            .iter()
+            .map(|rgb| Picture {
+                rgb,
+                session: picture_session(&rows, rgb),
+            })
+            .collect();
+        evidence::choose(&mut report, &stored, motion, &pics, &progress.cancel)
+            .map_err(|_| crate::replay::CANCELLED.to_string())?
+    } else {
+        false
+    };
     drop(stored); // the borrow of `frames` ends here; the frames are moved on below
     let frame_count = frames.len();
     if progress.cancelled() {
@@ -319,7 +341,7 @@ pub fn run(input: RunInput, progress: &Progress) -> Result<CheckOutcome, String>
     // Both checks see the same pass coordinates. Shape can set frames aside,
     // so match pictures only after applying that result to the private copy.
     let mut returns = None;
-    if !pictures.is_empty() {
+    if !selected && !pictures.is_empty() {
         *progress.stage.lock().unwrap_or_else(|e| e.into_inner()) = "Comparing colour pictures";
         let stored = stored_frames(&new_frames, &times);
         let pics: Vec<_> = pictures
@@ -447,6 +469,7 @@ pub fn run(input: RunInput, progress: &Progress) -> Result<CheckOutcome, String>
         moved.4,
     );
     Ok(CheckOutcome {
+        picture_selection: selected,
         report,
         returns,
         frame_count,

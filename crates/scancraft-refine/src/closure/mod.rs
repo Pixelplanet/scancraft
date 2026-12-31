@@ -3,6 +3,7 @@
 //! pose graph, proves the result by 4-fold loop hold-out, and blends the correction onto the
 //! stored frames and pictures.
 
+pub mod judge;
 pub mod pairs;
 pub mod view;
 
