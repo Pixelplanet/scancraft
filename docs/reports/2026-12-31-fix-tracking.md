@@ -94,3 +94,18 @@ To decide: keep a print in turntable passes too (memory and time per keyframe, a
    that turned and stopped within the first interval may now lose up to 1 s of good keyframes.
 4. Block 4: Hybrid Color turntable passes where the notice fired: does colour come back, and at the right turn?
 5. Block 6: false and missed notices on all turntable recordings with colour pictures.
+
+## Final test run (Linux, release)
+
+- `scancraft-slam`: 306 passed, 0 failed, 10 ignored (library); its one integration test is an ignored measurement.
+- `scancraft-color`: 36 passed.
+- `scancraft-pipeline`: every target passes but `after_pass` (10 passed, 1 failed:
+  `handheld_printed_table_corrects_is_deterministic_preserves_surface_and_cancels_fast`, one of the two tests that were
+  red before).
+- The two ignored honest-scene tests of the notice (`still_background`, filter `honest`) passed with block 6.
+- App: only the tests of what changed (`window_hint_tests`, the colour-lost and follows-still texts). The whole suite
+  was left to the step after this one.
+- `cargo check --release --workspace --exclude scancraft-splat --tests --examples`: passes; its warnings are in
+  `scancraft-driver-revopoint` and `scancraft-segment`, which this work did not touch.
+- The other known red test (`existing_scene_pixels_survive_extra_print_options`, `scancraft-driver`) was not run: the
+  driver was not changed.
