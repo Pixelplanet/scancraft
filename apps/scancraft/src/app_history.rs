@@ -494,7 +494,7 @@ mod tests {
         // Ctrl+Z: the current state goes onto redo and the pause snapshot is restored.
         let current = state(&[(1, true), (2, true)], false, None);
         let mut restored = history.jump(current, -1).expect("undo the pause edit");
-        let resync = history.resync_with_notices(&mut restored, &notices).expect("resync the restored pass");
+        let resync = history.resync_with_notices(&mut restored.passes[0], &notices).expect("resync the restored pass");
         assert_eq!(
             sorted(resync.flags),
             vec![(1, false), (2, true)],
@@ -522,7 +522,7 @@ mod tests {
             // `after` is the later explicit user choice, now the newest state on redo.
             let current = state(&[(2, after)], false, None);
             let mut restored = history.jump(current, -1).expect("undo to the older snapshot");
-            let resync = history.resync_with_notices(&mut restored, &notices).expect("resync");
+            let resync = history.resync_with_notices(&mut restored.passes[0], &notices).expect("resync");
             assert_eq!(sorted(resync.flags), vec![(2, expected)], "later explicit {choice} must win");
         }
     }
