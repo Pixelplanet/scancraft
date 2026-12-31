@@ -13,8 +13,8 @@ Crate: `crates/scancraft-align`.
   right placement was proposed in 5 before and is in 8 now; it comes out first in 1.
 - **It is off by default** (`RobustConfig::moved_turns`). Switched on, parts that are nearly symmetric lose
   their Good on right results, some right placements become wrong, one real scan gets a wrong Good, and
-  Align gets slower. With the switch off the results are those of
-  `6de4ef1c`, bit for bit, so the app behaves as before.
+  Align gets slower. With the switch off the results are those of `6de4ef1c`, so the app behaves as
+  before.
 - **Rule 1 is not met** (1 of 9, 0 of 12). For the turned-over parts the missing end is not the cause at all.
 
 ## Checklist
@@ -23,13 +23,13 @@ Crate: `crates/scancraft-align`.
 - [x] Cause checked
 - [x] Nine cases of 2.10 identified, twelve new cases made (fixed seed), measured before
 - [x] Search built
-- [ ] Rule 1 measured
-- [ ] Rule 2 measured
-- [ ] Rule 3 measured
-- [ ] Rule 4 measured
-- [ ] Rule 5 measured
-- [ ] `scancraft-align` tests pass
-- [ ] `docs/open-issues.md` 2.10 up to date
+- [x] Rule 1 measured
+- [x] Rule 2 measured
+- [x] Rule 3 measured
+- [x] Rule 4 measured
+- [x] Rule 5 measured
+- [x] `scancraft-align` tests pass
+- [x] `docs/open-issues.md` 2.10 up to date
 
 ## Rules, fixed in advance
 
@@ -56,7 +56,7 @@ that nothing gets worse.
 - **The nine.** The sweep on the 480 unseen cases (`work` and `held` 240-479) at `6de4ef1c` has exactly
   nine wrong-and-Good passes: `work` 261, 341, 362, 381, 461, 470 (pass 2), `held` 332, 360, 393. All are
   half turns. All are drains, boxes, trays or a plate, told apart from the half turn only by a hole or a
-  small raised mark, and eight of the nine have no table or a table only beside the part.
+  small raised mark.
 - **The twelve** (`examples/align_honest/missing_end.rs`, seed 20261231): elongated parts with different
   ends, turned over, one end missing in one scan, the last four nearly symmetric. A first version had plain
   flat faces. Seven of those outlines are mirrored about the long axis, so the part was exactly the same
@@ -150,7 +150,9 @@ Every one is wrong before and after, with the right placement proposed both time
 ## 4. The rules
 
 1. **Not met.** Right placement first: 1 of 9 (needed 7) and 0 of 12 (needed 9). Before: 0 and 0.
-2. @@REAL@@
+2. **Met** with the switch off (the default): all 17 ignored `real_data*` tests pass with real run times,
+   limits unchanged, and their logs are the same as on `6de4ef1c` apart from the times. With the switch on
+   they pass too, but see section 5 for what their limits do not catch.
 3. **Met with the switch off:** nothing new runs, and the nine and the twelve give the same poses to the
    bit. **Not met with it on**, see section 5.
 4. **Met with the switch off.** **Not met with it on**, see section 6.
@@ -185,11 +187,31 @@ three-scan cases). "Right" here is the report tool's 1 degree and 1.5 mm.
 
 ## 6. Times
 
-@@TIMES@@
+One machine with 6 cores, idle, `examples/align_honest`; total seconds of each set against the same
+code as `6de4ef1c`. Single runs, so read them to about 8 %.
+
+| Set | Off / before | On / off, three runs |
+| --- | --- | --- |
+| 32 ordinary pairs (right and Good at once) | 0.95, 0.92 | 1.16, 1.10, 1.08 |
+| the nine | 0.97, 0.98 | 1.24, 1.24, 1.04 |
+| the twelve | 0.98, 0.98 | 1.18, 1.10, 1.01 |
+
+- Off: no extra work; the spread is the machine.
+- On: ordinary pairs take 8 to 16 % longer (rule: 3 %). Not every Good pair counts as "covering the part"
+  (90 % overlap of both passes, agreement in fine detail, found from both directions), so many of them
+  still get the moved turns. Doubtful pairs stay within 1.5 times in total; the slowest single one was 1.53.
+- The first run of the "on / off" column is from an earlier build against `6de4ef1c`.
+- Dense real scans were not timed on an idle machine with the switch on.
 
 ## 7. Checks
 
-@@CHECKS@@
+- `cargo test --release -p scancraft-align`: 232 passed, 0 failed, 31 ignored.
+- All ignored `real_data*` tests with `revo-shell-v1` and `revo-scraper-v1`: 17 passed, switch off and on.
+- `cargo clippy -p scancraft-align --all-targets`: no warning on a new line.
+- New tests: two unit tests in `symmetry.rs`, one in `tests/align_honest.rs`.
+- Not built: the app and the other crates. The only change to the public interface is one new field of
+  `RobustConfig`; the app starts from `RobustConfig::default()`.
+- No scanner, no window.
 
 ## 8. What stays open
 
