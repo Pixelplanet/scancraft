@@ -412,9 +412,6 @@ fn turntable(frames: &[StoredFrame], report: &Report, pairs: &[Comparison]) -> V
 // Split only where keeping either side changes the tracker's relative step
 // by at most 1 degree and 1 mm at both observed surface centres.
 fn can_split(frames: &[StoredFrame], proposed: &[Transform], i: usize, j: usize) -> bool {
-    if frames[i].session != frames[j].session {
-        return true;
-    }
     [i, j].iter().all(|&k| {
         let old = &frames[k].data.pose;
         let diff = super::frame_delta(old, &proposed[k]);
@@ -450,20 +447,23 @@ fn common_repair(frames: &[StoredFrame], report: &Report, large: &[bool]) -> boo
     if moved.clone().count() < 2 {
         return false;
     }
+    moved.all(|j| same_correction(frames, report, i, j))
+}
+
+// Whether the proposal corrects two frames by one transform, to 1 degree and
+// 1 mm at both observed surface centres.
+fn same_correction(frames: &[StoredFrame], report: &Report, i: usize, j: usize) -> bool {
     let delta = |k: usize| super::frame_delta(&frames[k].data.pose, &report.poses[k]);
-    let first = delta(i);
-    moved.all(|j| {
-        let other = delta(j);
-        scancraft_align::rotation_angle(first.rotation, other.rotation).to_degrees() < 1.
-            && [i, j].iter().all(|&k| {
-                let f = frames[k].data;
-                let c = f.pose.transform_point3(f.centroid);
-                first
-                    .transform_point3(c)
-                    .distance(other.transform_point3(c))
-                    < 1.
-            })
-    })
+    let (first, other) = (delta(i), delta(j));
+    scancraft_align::rotation_angle(first.rotation, other.rotation).to_degrees() < 1.
+        && [i, j].iter().all(|&k| {
+            let f = frames[k].data;
+            let c = f.pose.transform_point3(f.centroid);
+            first
+                .transform_point3(c)
+                .distance(other.transform_point3(c))
+                < 1.
+        })
 }
 
 fn handheld(
@@ -476,6 +476,26 @@ fn handheld(
         .filter(|&i| !frames[i].data.discarded && !report.set_aside[i])
         .collect();
     let mut take = vec![true; frames.len()];
+    // Blocks: stretches of one session without a jump in the correction. A block
+    // is rigid when all of it moves as one: its own picture distances cannot
+    // change then. A slow drift has no jump but is not rigid.
+    let mut block = vec![usize::MAX; frames.len()];
+    let mut rigid = Vec::new();
+    let mut large_in = Vec::new();
+    let mut first = 0;
+    for (n, &i) in kept.iter().enumerate() {
+        if n == 0
+            || frames[i].session != frames[kept[n - 1]].session
+            || !same_correction(frames, report, kept[n - 1], i)
+        {
+            first = i;
+            rigid.push(true);
+            large_in.push(0);
+        }
+        block[i] = rigid.len() - 1;
+        rigid[block[i]] &= same_correction(frames, report, first, i);
+        large_in[block[i]] += usize::from(large[i]);
+    }
     let mut groups = Vec::new();
     for run in kept.chunk_by(|&i, &j| !can_split(frames, &report.poses, i, j)) {
         let indices: Vec<_> = run.iter().copied().filter(|&i| large[i]).collect();
@@ -486,22 +506,36 @@ fn handheld(
             .iter()
             .filter(|p| indices.binary_search(&p.a).is_ok() || indices.binary_search(&p.b).is_ok())
             .collect();
+        // A pair inside one rigid block reads the same before and after: it has no say.
+        let told: Vec<_> = votes
+            .iter()
+            .copied()
+            .filter(|p| block[p.a] != block[p.b] || !rigid[block[p.a]])
+            .collect();
+        // With next to nothing to say the pictures cannot judge: the shape proof stands.
+        if told.len() < 3 {
+            continue;
+        }
         // Picture evidence on one end must not bless a large, unobserved
-        // motion at the other. No extrapolation across a tracking gap.
+        // motion at the other. No extrapolation across a tracking gap. A rigid
+        // block of some size is one motion, and a pair that tells covers it.
         let covered = indices.iter().all(|&i| {
+            let b = block[i];
             votes.iter().any(|p| {
                 [p.a, p.b]
                     .iter()
                     .any(|&j| indices.binary_search(&j).is_ok() && i.abs_diff(j) <= 3)
-            })
+            }) || (rigid[b]
+                && large_in[b] >= 3
+                && told.iter().any(|p| block[p.a] == b || block[p.b] == b))
         });
-        if !covered || !supports(&mut votes.iter().map(|p| p.before - p.after).collect::<Vec<_>>())
+        if !covered || !supports(&mut told.iter().map(|p| p.before - p.after).collect::<Vec<_>>())
         {
             for &i in run {
                 take[i] = false;
             }
         } else {
-            groups.push((run, votes));
+            groups.push((run, told));
         }
     }
     // A supporting partner might have reverted. Check the actual combined
@@ -916,9 +950,141 @@ mod tests {
         assert!(!differ(&seen, &about_centre(0.3), &Transform::default()));
     }
 
+    /// `corrections` in degrees, one per frame; `sessions` likewise.
+    fn handheld_case(
+        corrections: &[f32],
+        sessions: impl Fn(usize) -> u32,
+        test: impl FnOnce(&[StoredFrame], &Report, &[bool]),
+    ) {
+        example(corrections.len(), |frames, r| {
+            let frames: Vec<_> = frames
+                .iter()
+                .enumerate()
+                .map(|(i, f)| StoredFrame {
+                    session: sessions(i),
+                    ..*f
+                })
+                .collect();
+            r.poses = (corrections.iter().enumerate())
+                .map(|(i, c)| pose(i as f32 + c))
+                .collect();
+            let large: Vec<_> = corrections.iter().map(|&c| c != 0.).collect();
+            test(&frames, r, &large);
+        });
+    }
+
+    fn scored(a: usize, b: usize, before: f64, after: f64) -> Comparison {
+        Comparison {
+            before,
+            after,
+            ..vote(a, b, false)
+        }
+    }
+
+    #[test]
+    fn a_short_slip_the_pictures_cannot_see_keeps_its_repair() {
+        let mut turns = [0.; 24];
+        turns[12] = 8.;
+        handheld_case(&turns, |_| 0, |frames, r, large| {
+            let pairs: Vec<_> = (0..5)
+                .chain(17..22)
+                .map(|i| scored(i, i + 1, 1., 1.))
+                .collect();
+            assert!(handheld(frames, r, &pairs, large)[12]);
+        });
+    }
+
+    /// Unmoved, then 6 degrees, then 12: 20 pairs inside each block that no correction can
+    /// change, and 6 across each seam. `seam` is what those are after the correction.
+    fn three_blocks(seam: Option<f64>, sessions: bool, expected: bool) {
+        let turns: Vec<f32> = (0..36).map(|i| (i / 12) as f32 * 6.).collect();
+        let session = |i: usize| if sessions { (i / 12) as u32 } else { 0 };
+        handheld_case(&turns, session, |frames, r, large| {
+            let mut pairs = Vec::new();
+            for block in [0, 12, 24] {
+                for k in 0..20 {
+                    let a = block + k % 11;
+                    pairs.push(scored(a, a + 1, 1., 1.));
+                }
+            }
+            if let Some(after) = seam {
+                for start in [12, 24] {
+                    for k in 1..=6 {
+                        pairs.push(scored(start - k, start + k - 1, 3., after));
+                    }
+                }
+            }
+            let take = handheld(frames, r, &pairs, large);
+            assert!((12..36).all(|i| take[i] == expected), "{take:?}");
+        });
+    }
+
+    #[test]
+    fn pairs_inside_a_rigid_block_do_not_outvote_the_pairs_across_its_seam() {
+        three_blocks(Some(0.5), false, true);
+        three_blocks(None, true, true);
+        three_blocks(Some(5.), false, false);
+    }
+
+    #[test]
+    fn a_large_move_far_from_every_picture_is_refused_outside_rigid_blocks() {
+        // Every frame its own correction, so no block is rigid.
+        let turns: Vec<f32> = (0..24).map(|i| if i % 2 == 0 { 5. } else { 8. }).collect();
+        handheld_case(&turns, |_| 0, |frames, r, large| {
+            let pairs: Vec<_> = (0..3)
+                .chain(15..23)
+                .map(|i| scored(i, i + 1, 2., 1.))
+                .collect();
+            assert!(!handheld(frames, r, &pairs, large).contains(&true));
+        });
+    }
+
+    #[test]
+    fn a_session_boundary_does_not_tear_one_correction_apart() {
+        let turns: Vec<f32> = (0..24).map(|i| (i as f32 * 6. / 11.).min(6.)).collect();
+        handheld_case(&turns, |i| u32::from(i >= 12), |frames, r, large| {
+            let mut pairs: Vec<_> = (0..11).map(|i| scored(i, i + 1, 2., 1.)).collect();
+            pairs.extend((12..23).map(|i| scored(i, i + 1, 1., 1.)));
+            let take = handheld(frames, r, &pairs, large);
+            assert_eq!(take[11], take[12]);
+        });
+    }
+
+    #[test]
+    fn a_session_boundary_does_not_split_a_turntable_correction() {
+        let data: Vec<_> = (0..32)
+            .map(|id| KeyframeData {
+                centroid: Vec3::new(0., 0., 300.),
+                ..frame(id)
+            })
+            .collect();
+        example(32, |frames, r| {
+            let frames: Vec<_> = frames
+                .iter()
+                .enumerate()
+                .map(|(i, f)| StoredFrame {
+                    data: &data[i],
+                    session: u32::from(i >= 16),
+                    ..*f
+                })
+                .collect();
+            r.poses = (0..32).map(|i| pose(i as f32 * 1.5 + 3.)).collect();
+            // Returns inside the first session only.
+            let mut pairs: Vec<_> = (0..3).map(|i| vote(i, 12 + i, true)).collect();
+            for i in 0..7 {
+                for j in 0..3 {
+                    pairs.push(vote(i * 4 + j, i * 4 + j + 4, false));
+                }
+            }
+            assert!(!turntable(&frames, r, &pairs).contains(&true));
+        });
+    }
+
     #[test]
     fn large_handheld_move_needs_coverage_even_with_good_pairs_at_one_end() {
         example(24, |frames, r| {
+            // A correction that grows along the pass: the pictures can see it.
+            r.poses = (0..24).map(|i| pose(i as f32 + 3. + 0.5 * i as f32)).collect();
             for i in [12, 13] {
                 r.poses[i] = frames[i].data.pose;
             }
