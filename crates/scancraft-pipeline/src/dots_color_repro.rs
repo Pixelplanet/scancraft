@@ -421,6 +421,7 @@ fn run_instrumented(scene: &Scene, v: &Variant, verbose: bool) -> Counts {
         still_background_frame_depth: false,
         still_background_discarded: Vec::new(),
         still_background_rgb_voided: false,
+        still_background_started_over_while_held: false,
         still_background_pictures: Vec::new(),
         follows: None,
     };
