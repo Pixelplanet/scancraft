@@ -125,3 +125,22 @@ All tests were release builds with discovery excluded. The app ran with 12 test 
 - Pipeline passed 299 with 43 ignored and one failure. All 21 colour-geometry tests, nine mock Hybrid tests, 20 mock turntable tests and all 17 still-background, Hybrid notice and still-things tests passed. This includes the new test of a stationary start followed by a trial that rotates without picture proof. The unit tests cover pauses in evidence, reversal, honest turns, jitter and the initial depth-only keyframe.
 - The one pipeline failure is the existing handheld after-pass HH_PRINT test. P95 still goes from 1.646 to 0.886 mm against the required 0.823 mm, exactly as in the [previous patch comparison](2026-12-31-check-order.md). The later assertions in that test did not run. I kept its patch and threshold unchanged.
 - App passed 1,368 unit tests, ignored 43 and filtered two. Seven timed out waiting for simulated capture under load. All seven passed serially in the same binary without limit changes. The integration test passed. There was no second full parallel run. The app test build warned about an existing unused mut in window_hint_tests.rs on the starting revision.
+
+## 3. C3 drift stability
+
+The first experiment tried two restart seeds on every challenged graph. One removes competing returns at the disputed endpoints, the other removes them across the disputed stretch. Identical seed graphs are solved once. Both restore all links before comparison. A candidate must reject a challenged return, lower the robust cost and preserve every firm step the initial fit kept. Each hidden fold applies the same rule independently.
+
+The private drift-only probe repeated all eight seeds on C3, XC and XCs and the original C2 and C60 controls. All 26 exported input trajectories matched the [reviewed drift comparison](2027-01-03-shape-judge.md) byte for byte. Of the 26 outputs, only C3-11, C3-41 and XC-7 changed. XC-7 got slightly worse. The proposed version therefore keeps the original solve first and retries the complete proof with both seeds only on a round-stability refusal. It keeps the original decision and diagnostics on another refusal. Other failures never trigger a retry.
+
+The last column was replayed on these four inputs. Values are median / p95 sticker error in mm. The other 22 were not rerun with the conditional version. These measurements concern Check Pass drift alone, separate from the live tracking comparisons above.
+
+| Input | Reviewed | Always try both | Only on instability |
+|---|---:|---:|---:|
+| C3-11 | 1.2653 / 2.0619 | 0.3352 / 0.6658 | 0.3352 / 0.6658 |
+| C3-41 | 1.2686 / 2.1018 | 0.3331 / 0.5822 | 0.3331 / 0.5822 |
+| C3-7 | 1.2721 / 2.0782 | 1.2721 / 2.0782 | 1.2721 / 2.0782 |
+| XC-7 | 0.5454 / 1.1713 | 0.5508 / 1.1879 | 0.5454 / 1.1713 |
+
+C3-11 and C3-41 now pass all four rounds. XC-7 matches the reviewed result byte for byte. C3-7 still refuses. Only one original round and zero two-seed rounds met 1 mm, with three required. No step protection or proof limit was relaxed.
+
+The refinement release suite passed all 44 unit and 46 integration tests with both restart variants, including the review cases for wrong returns and protected steps.
