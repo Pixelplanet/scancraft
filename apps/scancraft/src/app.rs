@@ -23761,7 +23761,7 @@ pub(crate) mod tests {
                 .collect();
         }
         let mut status = tracking_status(scancraft_slam::TrackingState::Lost);
-        status.out_of_range = Some(scancraft_slam::OutOfRange { distance_mm: None, follows_still: true });
+        status.out_of_range = Some(scancraft_slam::OutOfRange { distance_mm: None, follows_still: true, colour_lost: false });
         tx.try_send(ScanUpdate { tracking: Some(status), still_background_discarded: vec![7, 8], rgb_keyframes_dropped: gone, ..Default::default() }).unwrap();
         app.poll_updates(&egui::Context::default());
         let k = &app.passes.iter().find(|p| p.id == 1).unwrap().rgb_keyframes;
@@ -23773,6 +23773,22 @@ pub(crate) mod tests {
         assert_eq!(crate::ui_shell::tracking_status_line(&app, &tokens).1, "Not turning with the part · Clear the table");
         let Some(crate::ui_viewport::Notice::Alert(_, notice)) = crate::ui_viewport::viewport_notice(&app, &tokens) else { panic!("no alert") };
         assert!(notice.contains("does not turn with the part"), "{notice}");
+    }
+
+    /// The take-back left nothing to know the part's turn by: clearing the table would not help, and
+    /// both places say what does.
+    #[test]
+    fn a_pass_that_lost_its_colour_says_to_stop_and_continue() {
+        let mut app = app();
+        let tx = start_view_capture(&mut app, 1);
+        let mut status = tracking_status(scancraft_slam::TrackingState::Lost);
+        status.out_of_range = Some(scancraft_slam::OutOfRange { distance_mm: None, follows_still: true, colour_lost: true });
+        tx.try_send(ScanUpdate { tracking: Some(status), ..Default::default() }).unwrap();
+        app.poll_updates(&egui::Context::default());
+        let tokens = scancraft_ui::Tokens::get();
+        assert_eq!(crate::ui_shell::tracking_status_line(&app, &tokens).1, "Colour lost its place · Stop and continue");
+        let Some(crate::ui_viewport::Notice::Alert(_, notice)) = crate::ui_viewport::viewport_notice(&app, &tokens) else { panic!("no alert") };
+        assert_eq!(notice, "Colour lost its place · stop, then Continue Pass");
     }
 
     /// Nothing of a pass that starts over stays in the view either; the points of the new start do.

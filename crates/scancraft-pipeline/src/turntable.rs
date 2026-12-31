@@ -410,6 +410,10 @@ pub struct TurntableFilter {
     /// `RegionEstimate::tight_radius_mm`); the sensor-frame `region` keeps the
     /// floored radius for the Marker zone/crop.
     tight_radius_mm: Option<f32>,
+    /// A continued pass raised the ceiling of its platter volume because this session had
+    /// measured none: the pass's own height, which stands for the part's size where one is
+    /// needed. `None` while `region` carries a measured height.
+    unmeasured_ceiling: Option<f32>,
     /// Object-frame voxels just outside the current radius, for radius growth (see
     /// [`observe_growth`](Self::observe_growth)).
     growth: HashMap<[i32; 3], GrowthVoxel>,
@@ -514,6 +518,7 @@ impl TurntableFilter {
             disc_radius_mm: None,
             measured_disc: None,
             tight_radius_mm: None,
+            unmeasured_ceiling: None,
             growth: HashMap::new(),
             stationary_probe: HashMap::new(),
             growth_frame: 0,
@@ -941,6 +946,7 @@ impl DepthSource for TurntableFilter {
         self.radius_floor_mm = None;
         self.disc_radius_mm = None;
         self.tight_radius_mm = None;
+        self.unmeasured_ceiling = None;
         self.measured_disc = None;
         self.growth.clear();
         self.stationary_probe.clear();
@@ -1010,7 +1016,8 @@ impl DepthSource for TurntableFilter {
                 let a = region_in_frame(obj, &prev.inverse());
                 let b = region_in_frame(obj, &pose.inverse());
                 let tilt = a.normal.angle_between(b.normal);
-                let extent = obj.radius_mm.max(obj.height_mm).max(50.0);
+                let height = self.unmeasured_ceiling.unwrap_or(obj.height_mm);
+                let extent = obj.radius_mm.max(height).max(50.0);
                 self.volume_drift_mm = a.center.distance(b.center) + tilt * extent;
             }
         }
@@ -1522,6 +1529,7 @@ impl TurntableFilter {
         self.radius_floor_mm = found.filter(|_| self.config.radius_mm.is_none())
             .map(|e| (e.extent_mm * self.config.radius_factor + self.config.auto_margin_mm).min(self.config.max_radius_mm));
         // The region stands in the sensor frame of the start (see `keeps`).
+        self.unmeasured_ceiling = None;
         self.region = Some(region_in_frame(now, &self.motion.unwrap_or_default()));
         self.object_region = Some(self.anchor_object_region(now, pose));
         self.pending_anchor = false;
@@ -1642,6 +1650,7 @@ impl TurntableFilter {
             self.disc_radius_mm = estimate.as_ref().and_then(|e| e.disc_radius_mm);
             self.tight_radius_mm = estimate.as_ref().and_then(|e| e.tight_radius_mm);
             self.region = estimate.map(|e| e.region);
+            self.unmeasured_ceiling = None;
             self.pool.clear();
             self.rim_pool.clear();
             self.pooled_frames = 0;
@@ -1790,7 +1799,34 @@ impl TurntableFilter {
             false
         });
         if adopt_pass {
-            let pass_reg = self.pass_region.unwrap();
+            let mut pass_reg = self.pass_region.unwrap();
+            // What this session measured itself. A region adopted before without a
+            // measurement, and the pass's own cut that placed the frame, prove nothing about
+            // the part's size.
+            let own = self.region.filter(|_| !self.using_pass_candidate && self.unmeasured_ceiling.is_none());
+            // The pass's volume comes from its first frames. A part seen higher up or further
+            // out now must not be cut off (2026-12-31).
+            if self.config.height_mm.is_none() {
+                let pass_height = self.unmeasured_ceiling.unwrap_or(pass_reg.height_mm);
+                match own {
+                    Some(own) => {
+                        let own_top = own.height_mm + pass_reg.height_of(region_in_frame(own, &pose).center);
+                        pass_reg.height_mm = pass_height.max(own_top);
+                        self.unmeasured_ceiling = None;
+                    }
+                    None => {
+                        pass_reg.height_mm = pass_height.max(self.config.max_radius_mm);
+                        self.unmeasured_ceiling = Some(pass_height);
+                    }
+                }
+            }
+            // The sensor-frame volume (marker passes cut with it) keeps the generous radius.
+            let mut sensor_reg = pass_reg;
+            if self.config.radius_mm.is_none() {
+                let floor = self.radius_floor_mm.unwrap_or(0.0);
+                let wide = sensor_reg.radius_mm.max(own.map_or(0.0, |r| r.radius_mm)).max(floor);
+                sensor_reg.radius_mm = wide.min(self.config.max_radius_mm).max(sensor_reg.radius_mm);
+            }
             let own_agreed = self.region.is_some_and(|own| {
                 let own_in_pass = region_in_frame(own, &pose);
                 own_in_pass.normal.dot(pass_reg.normal) >= 10.0_f32.to_radians().cos()
@@ -1801,7 +1837,7 @@ impl TurntableFilter {
                 self.tight_radius_mm = None;
             }
             self.object_region = Some(pass_reg);
-            self.region = Some(region_in_frame(pass_reg, &pose.inverse()));
+            self.region = Some(region_in_frame(sensor_reg, &pose.inverse()));
             self.uncropped = false;
             log::info!(
                 "turntable: continued pass adopted pass platter (normal {:.2?}, offset {:.1} mm, radius {:.0} mm)",
@@ -3031,6 +3067,67 @@ mod tests {
             assert_eq!(filter.region.is_some(), known, "known {known}, placed with it {placed_with_it}");
             assert_eq!(filter.object_region.is_some(), known, "known {known}, placed with it {placed_with_it}");
         }
+    }
+
+    /// A continued pass must not cut off what the new session sees higher or further out than
+    /// the pass's first frames did (2026-12-31).
+    #[test]
+    fn a_continued_pass_keeps_the_part_above_the_old_volume() {
+        let pass = TurntableRegion { height_mm: 135., radius_mm: 100., ..simple_region() };
+        let own = TurntableRegion { height_mm: 200., ..pass };
+        // 170 mm above the plane, on the axis.
+        let top = pass.center + Vec3::Z * 170.;
+        for (label, own, placed_with_pass_cut) in
+            [("own measured", Some(own), false), ("no own region", None, false), ("placed with the pass's cut", Some(pass), true)]
+        {
+            let mut filter = TurntableFilter::new(Box::new(OnDeviceDepth::new(150.0, 600.0)), TurntableConfig::default());
+            filter.region = own;
+            filter.using_pass_candidate = placed_with_pass_cut;
+            filter.set_pass_region(pass);
+            filter.note_located(Transform::default());
+            assert!(filter.region.unwrap().contains(top), "{label}: sensor volume");
+            assert!(filter.object_region.unwrap().contains(top), "{label}: object volume");
+            // A second lock (the place was lost and found again) keeps it.
+            filter.set_predicted_pose(None);
+            filter.note_located(Transform::default());
+            assert!(filter.region.unwrap().contains(top), "{label}: sensor volume after a second lock");
+        }
+    }
+
+    /// The sensor-frame radius that marker passes cut with stays the generous one; the object
+    /// frame keeps the pass's platter radius.
+    #[test]
+    fn a_continued_pass_keeps_the_generous_sensor_radius() {
+        let pass = TurntableRegion { height_mm: 135., radius_mm: 115., ..simple_region() };
+        let own = TurntableRegion { radius_mm: 160., ..pass };
+        let mut filter = plain_filter(own);
+        filter.set_pass_region(pass);
+        filter.note_located(Transform::default());
+        filter.set_sensor_motion(Some(Transform::default()));
+        let outer = pass.center + Vec3::X * 140. + Vec3::Z * 30.;
+        assert!(filter.keeps(filter.region.as_ref().unwrap(), outer), "a point 140 mm out is kept");
+        assert_eq!(filter.object_region.unwrap().radius_mm, 115.);
+    }
+
+    /// A ceiling raised because nothing measured it must not count as the part's size when the
+    /// drift of a moving volume is estimated.
+    #[test]
+    fn a_raised_ceiling_does_not_widen_the_crop_of_a_loss() {
+        let pass = TurntableRegion { height_mm: 135., radius_mm: 100., ..simple_region() };
+        let drift = |own: Option<TurntableRegion>| {
+            let mut filter = TurntableFilter::new(Box::new(OnDeviceDepth::new(150.0, 600.0)), TurntableConfig::default());
+            filter.region = own;
+            filter.set_pass_region(pass);
+            filter.note_located(Transform::default());
+            let tilt = |deg: f32| Transform::from_rotation_translation(Quat::from_rotation_x(deg.to_radians()), Vec3::ZERO);
+            filter.set_predicted_pose(Some(tilt(0.0)));
+            filter.set_predicted_pose(Some(tilt(2.0)));
+            filter.volume_drift_mm
+        };
+        // The same pose step, with the pass's own height measured again and with no own region.
+        let measured = drift(Some(pass));
+        let raised = drift(None);
+        assert!((raised - measured).abs() < 0.01, "raised {raised} mm, measured {measured} mm");
     }
 
     #[test]

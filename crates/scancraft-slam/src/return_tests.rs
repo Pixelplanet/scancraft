@@ -1023,6 +1023,21 @@ fn reopened(scene: &[(Vec3, Vec3)], arc: u64, noise: f32) -> Pass {
     again
 }
 
+/// Every frame discarded after a Continue Pass that had not found its place: what comes next starts
+/// the pass anew. The search stayed on and looked for the place in its own first frame.
+#[test]
+fn discarding_every_frame_ends_the_search_of_continue_pass() {
+    let plain = cylinder(32., 64., |_| 0.);
+    let mut pass = reopened(&plain, 100, 0.1);
+    let flags: Vec<_> = pass.tracker.keyframes().iter().map(|k| (k.id, true)).collect();
+    pass.tracker.set_discarded_many(&flags);
+    assert!(!pass.tracker.begin_locating(), "nothing is left to locate against");
+    pass.first = None;
+    pass.see(100_000, &plain, &turned(90.));
+    let second = pass.see(100_050, &plain, &turned(89.8));
+    assert_eq!(pass.tracker.state, TrackingState::Tracking, "{second:?} {}", pass.reason());
+}
+
 /// Where a continued pass goes on when the scanner is at `side` (degrees) and moves on slowly.
 fn continued(pass: &mut Pass, scene: &[(Vec3, Vec3)], side: f32, frames: u64) -> Option<(u64, f32, f32)> {
     pass.found(scene, 100_000, 50, frames, |ms| turned(side - (ms - 100_000) as f32 * 0.004))

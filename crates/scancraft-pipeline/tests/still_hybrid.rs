@@ -94,6 +94,8 @@ fn pipeline(tracking: TrackingMode, notice: bool) -> PassPipeline {
 
 #[derive(Debug, Default, PartialEq)]
 struct Pass {
+    /// The notice said that colour cannot find its place again.
+    colour_lost: bool,
     /// First frame the notice spoke up on, and how many carry it.
     noticed: Option<u64>,
     told: usize,
@@ -125,6 +127,7 @@ fn run(mut p: PassPipeline, frames: &[SensorFrame]) -> Pass {
         pass.poses.push(status.current_pose);
         if let Some(out) = status.out_of_range {
             assert!(out.follows_still && status.state == TrackingState::Lost && status.keyframe.is_none(), "{status:?}");
+            pass.colour_lost |= out.colour_lost;
             pass.noticed.get_or_insert(f.frame_index);
             pass.told += 1;
             pass.again = None;
@@ -406,14 +409,8 @@ fn stopped_turntable_with_moving_background_keeps_the_turned_pass() {
     assert!(!pass.pictures.is_empty(), "the turned pass must keep its colour pictures");
 }
 
-/// notice-core #3: Hybrid HD on a round printed vase where frames 1..=50 are kept, then poses lag
-/// and `Behind` takes back only the wrong suffix (`kept == true`). Calling `p.forget_from(first)`
-/// instead of `p.restart()` keeps the colour map of frames 1..=50 intact so the round vase
-/// relocalises on its print and finishes at the right turn (with `p.restart()` the empty colour
-/// map leaves the round vase stuck Lost forever).
-#[test]
-fn kept_frames_keep_their_colour_map_so_a_round_part_recovers() {
-    let m = MockMotion {
+fn round_vase() -> MockMotion {
+    MockMotion {
         turntable_step_rad: 1.0f32.to_radians(),
         period_ms: 95,
         dark_platter: true,
@@ -425,7 +422,59 @@ fn kept_frames_keep_their_colour_map_so_a_round_part_recovers() {
         texture_contrast: 0.7,
         part: MockPart { shape: MockShape::Vase, scale: 1.2, ..Default::default() },
         ..Default::default()
-    };
+    }
+}
+
+// Wrap the real ColorPoseEstimator so frames 46..=75 feed lagging fixed poses (triggering
+// `Behind` with taken-back suffix frames) while every other frame uses the real estimator
+// untouched — including `observe`, `forget_from`, `colour_constraints`, and `joint_enabled`.
+struct LagSuffix {
+    inner: Box<dyn PoseEstimator>,
+    motion: MockMotion,
+    lag: std::ops::RangeInclusive<u64>,
+}
+impl PoseEstimator for LagSuffix {
+    fn name(&self) -> &'static str { self.inner.name() }
+    fn is_colour(&self) -> bool { self.inner.is_colour() }
+    fn set_turntable_region(&mut self, r: Option<&scancraft_pipeline::TurntableRegion>) { self.inner.set_turntable_region(r); }
+    fn set_turntable_volume(&mut self, v: Option<(scancraft_pipeline::TurntableRegion, Transform)>) { self.inner.set_turntable_volume(v); }
+    fn set_object_only(&mut self, on: bool) { self.inner.set_object_only(on); }
+    fn set_outer(&mut self, t: &Tracker) { self.inner.set_outer(t); }
+    fn joint_enabled(&self, turntable: bool) -> bool { self.inner.joint_enabled(turntable) }
+    fn colour_constraints(&self) -> Option<scancraft_slam::ColourConstraints> { self.inner.colour_constraints() }
+    fn set_joint_decided(&mut self, d: Option<bool>) { self.inner.set_joint_decided(d); }
+    fn set_decided_surface(&mut self, s: &[(glam::Vec3, glam::Vec3)]) { self.inner.set_decided_surface(s); }
+    fn shape_only(&self) -> bool { self.inner.shape_only() }
+    fn shape_must_hold(&self) -> bool { self.inner.shape_must_hold() }
+    fn estimate(&mut self, frame: &SensorFrame, g: &FrameGeometry, last: &Transform) -> Option<PoseHint> {
+        if self.lag.contains(&frame.frame_index) {
+            let pose = truth(&self.motion, frame.frame_index);
+            let since = pose.rotation * truth(&self.motion, *self.lag.start()).rotation.inverse();
+            let back = glam::Quat::IDENTITY.slerp(since.inverse(), 0.6);
+            return Some(PoseHint { pose: compose(&Transform::from_rotation_translation(back, glam::Vec3::ZERO), &pose), kind: HintKind::Fixed });
+        }
+        self.inner.estimate(frame, g, last)
+    }
+    fn observe(&mut self, frame: &SensorFrame, status: &scancraft_slam::TrackingStatus) {
+        if !self.lag.contains(&frame.frame_index) {
+            self.inner.observe(frame, status);
+        }
+    }
+    fn observe_recovery(&mut self, frame: &SensorFrame, status: &scancraft_slam::TrackingStatus) { self.inner.observe_recovery(frame, status); }
+    fn restart(&mut self) { self.inner.restart(); }
+    fn forget_from(&mut self, first: u64) { self.inner.forget_from(first); }
+    fn poses_proven(&mut self) { self.inner.poses_proven(); }
+    fn lost_its_map(&self) -> bool { self.inner.lost_its_map() }
+}
+
+/// notice-core #3: Hybrid HD on a round printed vase where frames 1..=50 are kept, then poses lag
+/// and `Behind` takes back only the wrong suffix (`kept == true`). Calling `p.forget_from(first)`
+/// instead of `p.restart()` keeps the colour map of frames 1..=50 intact so the round vase
+/// relocalises on its print and finishes at the right turn (with `p.restart()` the empty colour
+/// map leaves the round vase stuck Lost forever).
+#[test]
+fn kept_frames_keep_their_colour_map_so_a_round_part_recovers() {
+    let m = round_vase();
     // Frames 1..=45: good round printed vase turning 0..45 deg.
     // Frames 46..=75: part keeps turning 46..75 deg while poses lag at 40% (storing bad keyframes).
     // Frames 76..=115: part is back in view from 40..80 deg (overlapping the kept 0..45 deg views)
@@ -439,46 +488,6 @@ fn kept_frames_keep_their_colour_map_so_a_round_part_recovers() {
             c.timestamp_ms = f.timestamp_ms;
         }
         frames.push(f);
-    }
-
-    // Wrap the real ColorPoseEstimator so frames 46..=75 feed lagging fixed poses (triggering
-    // `Behind` with taken-back suffix frames) while every other frame uses the real estimator
-    // untouched — including `observe`, `forget_from`, `colour_constraints`, and `joint_enabled`.
-    struct LagSuffix {
-        inner: Box<dyn PoseEstimator>,
-        motion: MockMotion,
-        lag: std::ops::RangeInclusive<u64>,
-    }
-    impl PoseEstimator for LagSuffix {
-        fn name(&self) -> &'static str { self.inner.name() }
-        fn is_colour(&self) -> bool { self.inner.is_colour() }
-        fn set_turntable_region(&mut self, r: Option<&scancraft_pipeline::TurntableRegion>) { self.inner.set_turntable_region(r); }
-        fn set_turntable_volume(&mut self, v: Option<(scancraft_pipeline::TurntableRegion, Transform)>) { self.inner.set_turntable_volume(v); }
-        fn set_object_only(&mut self, on: bool) { self.inner.set_object_only(on); }
-        fn set_outer(&mut self, t: &Tracker) { self.inner.set_outer(t); }
-        fn joint_enabled(&self, turntable: bool) -> bool { self.inner.joint_enabled(turntable) }
-        fn colour_constraints(&self) -> Option<scancraft_slam::ColourConstraints> { self.inner.colour_constraints() }
-        fn set_joint_decided(&mut self, d: Option<bool>) { self.inner.set_joint_decided(d); }
-        fn set_decided_surface(&mut self, s: &[(glam::Vec3, glam::Vec3)]) { self.inner.set_decided_surface(s); }
-        fn shape_only(&self) -> bool { self.inner.shape_only() }
-        fn shape_must_hold(&self) -> bool { self.inner.shape_must_hold() }
-        fn estimate(&mut self, frame: &SensorFrame, g: &FrameGeometry, last: &Transform) -> Option<PoseHint> {
-            if self.lag.contains(&frame.frame_index) {
-                let pose = truth(&self.motion, frame.frame_index);
-                let since = pose.rotation * truth(&self.motion, *self.lag.start()).rotation.inverse();
-                let back = glam::Quat::IDENTITY.slerp(since.inverse(), 0.6);
-                return Some(PoseHint { pose: compose(&Transform::from_rotation_translation(back, glam::Vec3::ZERO), &pose), kind: HintKind::Fixed });
-            }
-            self.inner.estimate(frame, g, last)
-        }
-        fn observe(&mut self, frame: &SensorFrame, status: &scancraft_slam::TrackingStatus) {
-            if !self.lag.contains(&frame.frame_index) {
-                self.inner.observe(frame, status);
-            }
-        }
-        fn observe_recovery(&mut self, frame: &SensorFrame, status: &scancraft_slam::TrackingStatus) { self.inner.observe_recovery(frame, status); }
-        fn restart(&mut self) { self.inner.restart(); }
-        fn forget_from(&mut self, first: u64) { self.inner.forget_from(first); }
     }
 
     let mut p = pipeline(TrackingMode::Color, true);
@@ -510,4 +519,36 @@ fn kept_frames_keep_their_colour_map_so_a_round_part_recovers() {
         .fold(0.0f32, f32::max);
     eprintln!("round vase kept recovery worst error across prefix+suffix: {worst_deg:.2} deg");
     assert!(worst_deg < 3.0, "recovered suffix landed at wrong turn: worst {worst_deg:.2} deg");
+}
+
+/// A continued session's colour map holds its own views only. All of them are taken back, the first
+/// session's model stays: the pass cannot find its place by colour any more, and says so instead of
+/// asking the user to clear the table.
+#[test]
+fn a_continued_pass_whose_colour_views_are_all_taken_back_says_that_colour_is_lost() {
+    let m = round_vase();
+    let frames = render(&m, 1..=90);
+    let mut tracker = Tracker::with_config(TrackerConfig { fusion_voxel_mm: 0.8, imu_to_sensor: None, ..Default::default() });
+    let mut first = pipeline(TrackingMode::Color, true);
+    for f in &frames[..40] {
+        first.process(f, &mut tracker);
+    }
+    let kept = tracker.keyframes().iter().filter(|k| !k.discarded).count();
+    assert!(kept > 1, "the first session stores frames");
+    let mut second = pipeline(TrackingMode::Color, true);
+    let inner = second.pose.take().expect("Hybrid HD Color has a ColorPoseEstimator");
+    // A few pictures placed by colour, then the poses lag.
+    second.pose = Some(Box::new(LagSuffix { inner, motion: m, lag: 46..=90 }));
+    let (mut noticed, mut colour_lost) = (None, false);
+    for f in &frames[40..] {
+        let Some(status) = second.process(f, &mut tracker) else { continue };
+        if let Some(out) = status.out_of_range {
+            noticed.get_or_insert(f.frame_index);
+            colour_lost |= out.colour_lost;
+        }
+    }
+    let left = tracker.keyframes().iter().filter(|k| !k.discarded).count();
+    eprintln!("first session {kept}, noticed {noticed:?}, left {left}, colour lost {colour_lost}");
+    assert!(noticed.is_some() && left >= kept.min(2), "the lag is noticed and the first session stays");
+    assert!(colour_lost, "the second session's colour map is gone");
 }

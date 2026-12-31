@@ -199,6 +199,8 @@ struct Reference {
 /// One suspicious interval: when, how the matches moved, and where they were.
 struct Interval {
     at_ms: u64,
+    /// Device time of the reference picture the interval starts at.
+    start_ms: u64,
     /// Sum of the moved, blind, unexplained matches' flow vectors, and of their lengths.
     flow_sum: Vec2,
     flow_abs: f32,
@@ -221,8 +223,13 @@ struct Hybrid {
     /// ... which only [`Verdict::Stands`] says: the pose since when nothing speaks against it (`None`
     /// inside: the next one). The pictures did not show the part's own turn, so they may never agree.
     stands: Option<Option<Transform>>,
-    /// Device time of the first suspicious interval of the run that raised [`Verdict::Stands`].
+    /// Device time since when the poses have looked wrong when [`Verdict::Stands`] was raised.
     stands_run_start_ms: Option<u64>,
+    /// Since when (device time and pose of that reference picture) every suspicious interval said
+    /// that the poses stand. A run that starts over, after a lost picture say, proves nothing
+    /// about them, so it stays; a picture that agrees with the poses or a turn of the poses
+    /// clears it.
+    stands_since: Option<(u64, Transform)>,
     /// Device time of the last picture looked at (the colour camera's clock and the frame's).
     picture_ms: Option<u64>,
     looked_ms: u64,
@@ -315,6 +322,7 @@ impl StillBackground {
             h.unproven.clear();
             h.stands = h.stands.map(|_| None);
             h.stands_run_start_ms = None;
+            h.stands_since = None;
         }
     }
 
@@ -355,16 +363,16 @@ impl StillBackground {
 
     /// Keyframes to take back on [`Verdict::Stands`]. When the pass already turned by at least
     /// [`HYBRID_TURNS_DEG`] over the pending keyframes (the turntable turned and then stopped
-    /// while something moved behind the part), take back only keyframes stored since the first
-    /// suspicious interval of the run; otherwise take back every pending keyframe.
+    /// while something moved behind the part), take back only keyframes stored since the poses
+    /// began to look wrong; otherwise take back every pending keyframe.
     pub fn take_stands_keyframes(&mut self, turned_over_pending: bool) -> Vec<(u64, u64)> {
         let since = self.hybrid.as_mut().and_then(|h| h.stands_run_start_ms.take());
         let pending = std::mem::take(&mut self.pending_keyframes);
         if let Some(h) = &mut self.hybrid {
             if turned_over_pending {
                 let since = since.unwrap_or(u64::MAX);
-                h.unproven.retain(|&(f, id)| pending.iter().all(|&(pf, pid, at)| (pf, pid) != (f, id) || at < since));
-                return pending.into_iter().filter(|&(_, _, at)| at >= since).map(|(f, id, _)| (f, id)).collect();
+                h.unproven.retain(|&(f, id)| pending.iter().all(|&(pf, pid, at)| (pf, pid) != (f, id) || at <= since));
+                return pending.into_iter().filter(|&(_, _, at)| at > since).map(|(f, id, _)| (f, id)).collect();
             }
             h.unproven.clear();
         }
@@ -449,9 +457,12 @@ impl StillBackground {
         let at_ms = frame.timestamp_ms;
         let (gap_ms, last_sample_ms) = (self.gap_ms, self.last_sample_ms);
         let h = self.hybrid.as_mut().expect("a Hybrid HD pass");
+        if h.stands_since.is_some_and(|(_, then)| then.rotation.angle_between(pose.rotation).to_degrees() >= HYBRID_TURNS_DEG) {
+            h.stands_since = None;
+        }
         if let Some(since) = &mut h.stands {
             if since.get_or_insert(pose).rotation.angle_between(pose.rotation).to_degrees() >= HYBRID_TURNS_DEG {
-                (h.follows, h.stands) = (false, None);
+                (h.follows, h.stands, h.stands_since) = (false, None, None);
                 h.unproven.clear();
                 self.pending_keyframes.clear();
                 self.run = Run::default();
@@ -490,13 +501,14 @@ impl StillBackground {
             }
             Said::Doubt if h.follows => return Verdict::Doubt,
             Said::Agrees { degrees, .. } if h.follows && degrees >= crate::picture_turn::PROVEN_DEG => {
-                (h.follows, h.stands) = (false, None);
+                (h.follows, h.stands, h.stands_since) = (false, None, None);
                 h.unproven.clear();
                 self.pending_keyframes.clear();
                 self.run = Run::default();
                 return Verdict::InStep;
             }
             Said::Agrees { proven: true, .. } => {
+                h.stands_since = None;
                 h.unproven.clear();
                 self.pending_keyframes.clear();
                 self.run = Run::default();
@@ -507,15 +519,19 @@ impl StillBackground {
             return Verdict::Quiet;
         }
         match self.observe_sample(sample) {
-            Verdict::Alarm { .. } => {
-                let run_start = self.run.intervals.first().map(|i| i.at_ms);
-                (self.held, self.run) = (false, Run::default());
-                let h = self.hybrid.as_mut().expect("a Hybrid HD pass");
-                (h.follows, h.stands, h.stands_run_start_ms) = (true, Some(None), run_start);
-                Verdict::Stands
-            }
+            Verdict::Alarm { .. } => self.raise_stands(),
             said => said,
         }
+    }
+
+    /// Hybrid HD: the alarm does not hold the pass, it says the poses stand.
+    fn raise_stands(&mut self) -> Verdict {
+        let run_start = self.run.intervals.first().map(|i| i.start_ms);
+        (self.held, self.run) = (false, Run::default());
+        let h = self.hybrid.as_mut().expect("a Hybrid HD pass");
+        let run_start = run_start.into_iter().chain(h.stands_since.map(|(ms, _)| ms)).min();
+        (h.follows, h.stands, h.stands_run_start_ms) = (true, Some(None), run_start);
+        Verdict::Stands
     }
 
     /// The heart of the notice, on one sampled picture. Unit tests drive this directly.
@@ -539,6 +555,9 @@ impl StillBackground {
                 self.run = Run::default();
                 self.honest_ms = sample.at_ms;
                 self.pending_keyframes.clear();
+                if let Some(h) = &mut self.hybrid {
+                    h.stands_since = None;
+                }
                 self.gap_ms = GAP_HONEST_MS;
             }
             Verdict::Alarm { distance_mm } => {
@@ -721,15 +740,27 @@ impl StillBackground {
             self.run = Run::default();
         }
         self.gap_ms = self.gap_ms.min(GAP_RUN_MS);
+        let turned_deg = relative.rotation.angle_between(glam::Quat::IDENTITY).to_degrees();
+        // Capped at the small picture's matching window: a background flowing past very fast would
+        // otherwise demand so much turn that turning poses look still.
+        let least_deg = ((flow_abs / n).min(MATCH_WINDOW_PX) / (FLOW_PER_RADIAN * sample.picture.focal_px())).to_degrees();
+        if let Some(h) = &mut self.hybrid {
+            if turned_deg <= HYBRID_STILL_SHARE * least_deg {
+                h.stands_since.get_or_insert((reference.at_ms, reference.pose));
+            } else {
+                h.stands_since = None;
+            }
+        }
         self.run.intervals.push(Interval {
             at_ms: sample.at_ms,
+            start_ms: reference.at_ms,
             flow_sum,
             flow_abs,
             centroid: centroid / n,
             count: mbu.len(),
             depths,
-            turned_deg: relative.rotation.angle_between(glam::Quat::IDENTITY).to_degrees(),
-            least_deg: (flow_abs / n / (FLOW_PER_RADIAN * sample.picture.focal_px())).to_degrees(),
+            turned_deg,
+            least_deg,
         });
         let intervals = &self.run.intervals;
         // Hybrid HD: "nothing moves" is what the poses must say, over a longer time.
@@ -897,7 +928,10 @@ fn pose_explains_at_depth(
     let Some(a) = reference.picture.project(relative.transform_point3(p)) else {
         return false;
     };
-    (a - ref_px).length() <= EXPLAINED_PX * sample.picture.pixel_scale()
+    // Never more than half the way the match moved (but the unscaled limit): on a large picture
+    // the scaled limit alone let a standing pose explain what moved 4 to 7 px.
+    let limit = (EXPLAINED_PX * sample.picture.pixel_scale()).min(((px - ref_px).length() * 0.5).max(EXPLAINED_PX));
+    (a - ref_px).length() <= limit
 }
 
 /// How many of the moved, blind, unexplained matches have neighbours moving alike.
@@ -1500,10 +1534,7 @@ mod tests {
                     })
                     .collect();
                 if matches!(sb.observe_sample(split_sample(at_ms, &still, &moving)), Verdict::Alarm { .. }) {
-                    let run_start = sb.run.intervals.first().map(|i| i.at_ms);
-                    (sb.held, sb.run) = (false, Run::default());
-                    let h = sb.hybrid.as_mut().unwrap();
-                    (h.follows, h.stands, h.stands_run_start_ms) = (true, Some(None), run_start);
+                    sb.raise_stands();
                     alarm_at = Some(at_ms);
                     break;
                 }
@@ -1518,6 +1549,154 @@ mod tests {
         let mut sb_still = StillBackground::for_hybrid(200.0, 600.0);
         drive_to_stands(&mut sb_still);
         assert_eq!(sb_still.take_stands_keyframes(false), vec![(1, 10), (5, 11), (9, 12), (30, 13)], "a pass that never turned takes everything back");
+    }
+
+    /// A turntable stretch for the Hybrid HD notice: a still part in range at the left, a printed
+    /// strip without depth at the right that scrolls by `step` steps, the poses turned by `deg`.
+    fn stretch(at_ms: u64, step: u64, deg: f32) -> Sample<'static> {
+        let still = (1..=20u64).map(|i| (i, Vec2::new(100.0 + (i % 5) as f32 * 20.0, 200.0 + (i / 5) as f32 * 20.0)));
+        let moving = (0..20u64).map(|j| {
+            let mut x = 380.0 + (j % 5) as f32 * 20.0 + 12.0 * step as f32;
+            while x > 500.0 {
+                x -= 160.0;
+            }
+            (101 + j, Vec2::new(x, 200.0 + (j / 5) as f32 * 20.0))
+        });
+        let (features, pixels): (Vec<Feature>, Vec<Vec2>) = still.chain(moving).map(|(id, px)| feature(id, px)).unzip();
+        let (w, h) = (640u32, 512u32);
+        let data = (0..w * h).map(|i| if i % w < 320 { 4000u16 } else { 15000 }).collect();
+        let depth = DepthMap { width: w, height: h, scale_mm: 0.1, data, intrinsics: Some(intrinsics()) };
+        Sample {
+            features,
+            pixels,
+            pose: Transform::from_rotation_translation(glam::Quat::from_rotation_z(deg.to_radians()), Vec3::ZERO),
+            at_ms,
+            picture: Picture::Ir { intrinsics: intrinsics(), size: (640, 512) },
+            depth: Some(Box::leak(Box::new(depth))),
+        }
+    }
+
+    /// Feeds the stretch from `at_ms` until the notice says the poses stand; `before` sees each
+    /// sample number first. Returns the sample number.
+    fn drive_until_stands(sb: &mut StillBackground, at_ms: u64, deg: f32, mut before: impl FnMut(u64, &mut StillBackground)) -> u64 {
+        for k in 0..30u64 {
+            before(k, sb);
+            if matches!(sb.observe_sample(stretch(at_ms + k * 350, k, deg)), Verdict::Alarm { .. }) {
+                sb.raise_stands();
+                return k;
+            }
+        }
+        panic!("the notice never says the poses stand");
+    }
+
+    /// The poses began to look wrong before the run that raised the notice: a keyframe stored since
+    /// the last picture that agreed with them is taken back too.
+    #[test]
+    fn a_keyframe_since_the_last_good_picture_is_taken_back_when_the_poses_stand() {
+        let mut sb = StillBackground::for_hybrid(200.0, 600.0);
+        sb.note_keyframe(1, 10, 900);
+        // The first sample is the reference of the first interval.
+        drive_until_stands(&mut sb, 2000, 0.0, |k, sb| {
+            if k == 1 {
+                sb.note_keyframe(2, 11, 2100);
+            }
+        });
+        assert_eq!(sb.take_stands_keyframes(true), vec![(2, 11)]);
+    }
+
+    /// A lost picture proves nothing: what was stored before it since the poses began to look wrong
+    /// is as wrong as what came after.
+    #[test]
+    fn a_lost_picture_does_not_forget_since_when_the_poses_look_wrong() {
+        let mut sb = StillBackground::for_hybrid(200.0, 600.0);
+        sb.note_keyframe(1, 10, 900);
+        drive_until_stands(&mut sb, 2000, 0.0, |k, sb| match k {
+            2 => sb.note_keyframe(3, 12, 2000 + 2 * 350 - 100),
+            3 => assert_eq!(sb.observe_frame(&SensorFrame::new(4, 3000), identity(), None, false), Verdict::Quiet),
+            _ => {}
+        });
+        assert_eq!(sb.take_stands_keyframes(true), vec![(3, 12)]);
+    }
+
+    /// A platter that stopped looking wrong and turned on again: what that turn stored stays.
+    #[test]
+    fn a_good_turn_after_a_suspicious_picture_keeps_its_keyframes() {
+        let mut sb = StillBackground::for_hybrid(200.0, 600.0);
+        for k in 0..2u64 {
+            assert!(!matches!(sb.observe_sample(stretch(2000 + k * 350, k, 0.0)), Verdict::Alarm { .. }));
+        }
+        for k in 2..5u64 {
+            let deg = 8.5 * (k - 1) as f32;
+            assert!(!matches!(sb.observe_sample(stretch(2000 + k * 350, k, deg)), Verdict::Alarm { .. }));
+            sb.note_keyframe(k, 10 + k, 2000 + k * 350);
+        }
+        sb.observe_frame(&SensorFrame::new(9, 4000), identity(), None, false);
+        drive_until_stands(&mut sb, 4000, 25.5, |_, _| {});
+        assert!(sb.take_stands_keyframes(true).is_empty(), "the turned frames stay");
+    }
+
+    /// The POP 4's colour camera (1280x1024, f 1565) with the depth of an identical pose.
+    fn pop4_picture() -> Picture {
+        Picture::Color(std::sync::Arc::new(ColorCamera {
+            width: 1280,
+            height: 1024,
+            intrinsics: PinholeIntrinsics { fx: 1564.9022, fy: 1564.9022, cx: 640.0, cy: 512.0 },
+            distortion: [0.0; 5],
+            rotation: glam::Mat3::IDENTITY,
+            translation: Vec3::ZERO,
+        }))
+    }
+
+    /// Depth for [`pop4_picture`]: 400 mm left of the picture's middle, 100 mm (out of range) right.
+    fn pop4_depth() -> &'static DepthMap {
+        let data = (0..640u32 * 512).map(|i| if i % 640 < 320 { 4000u16 } else { 1000 }).collect();
+        Box::leak(Box::new(DepthMap {
+            width: 640,
+            height: 512,
+            scale_mm: 0.1,
+            data,
+            intrinsics: Some(PinholeIntrinsics { fx: 742.278, fy: 742.278, cx: 320.0, cy: 256.0 }),
+        }))
+    }
+
+    fn pop4_sample(at_ms: u64, points: &[(u64, Vec2)], deg: f32) -> Sample<'static> {
+        let (features, pixels): (Vec<Feature>, Vec<Vec2>) = points.iter().map(|&(id, px)| feature(id, px)).unzip();
+        let pose = Transform::from_rotation_translation(glam::Quat::from_rotation_z(deg.to_radians()), Vec3::ZERO);
+        Sample { features, pixels, pose, at_ms, picture: pop4_picture(), depth: Some(pop4_depth()) }
+    }
+
+    /// On the large colour picture a pose that stood still "explained" matches that moved 6 px, so a
+    /// pass whose part is partly out of range counted as honest.
+    #[test]
+    fn a_standing_pose_does_not_explain_matches_that_moved_on_the_large_picture() {
+        let grid = |n: u64, first: u64, x: f32| (0..n).map(move |i| (first + i, Vec2::new(x + (i % 4) as f32 * 60.0, 300.0 + (i / 4) as f32 * 60.0)));
+        let points: Vec<(u64, Vec2)> = grid(12, 100, 300.0).chain(grid(14, 200, 760.0)).collect();
+        let mut sb = StillBackground::new(200.0, 600.0);
+        sb.note_keyframe(1, 7, 0);
+        for k in 0..8u64 {
+            let moved: Vec<_> = points.iter().map(|&(id, px)| (id, px + Vec2::new(6.0 * k as f32, 0.0))).collect();
+            let verdict = sb.observe_sample(pop4_sample(k * 450, &moved, 0.0));
+            assert_ne!(verdict, Verdict::Honest, "sample {k}");
+        }
+        assert_eq!(sb.pending_keyframe_ids().collect::<Vec<_>>(), vec![7], "what was stored stays to be taken back");
+    }
+
+    /// A background that flows past very fast does not make poses that turn at 10 degrees a second
+    /// look still.
+    #[test]
+    fn a_fast_background_does_not_make_turning_poses_look_still() {
+        let mut sb = StillBackground::for_hybrid(200.0, 600.0);
+        for k in 0..12u64 {
+            // Six columns 90 px apart, moving two columns a sample and coming round.
+            let points: Vec<(u64, Vec2)> = (0..30u64)
+                .map(|i| {
+                    let column = (i % 6 + 2 * k) % 6;
+                    (100 + i, Vec2::new(700.0 + column as f32 * 90.0, 300.0 + (i / 6) as f32 * 90.0))
+                })
+                .collect();
+            let verdict = sb.observe_sample(pop4_sample(k * 450, &points, 4.5 * k as f32));
+            assert!(!matches!(verdict, Verdict::Alarm { .. }), "sample {k}: the poses turn");
+        }
     }
 
     /// A handheld scanner turns over a still scene inside the depth range: every feature has a

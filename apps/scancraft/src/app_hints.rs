@@ -63,9 +63,18 @@ impl ScanCraftApp {
     }
 
     /// The status bar's short line for the same: the tracking item says it while tracking holds,
-    /// and a lost part names the distance as its reason.
+    /// and a lost part names the distance as its reason. In a pause no frame says whether the
+    /// scanner has been moved since, so it tells what was, not what to do.
     pub(crate) fn depth_window_status(&self) -> Option<String> {
+        use scancraft_slam::WindowVerdict;
         let hint = self.depth_window_hint()?;
+        if self.capture == Capture::Paused {
+            match hint {
+                WindowVerdict::MoveBack { cm } => return Some(format!("Paused · was {cm} cm too near")),
+                WindowVerdict::MoveNearer { cm } => return Some(format!("Paused · was {cm} cm too far")),
+                WindowVerdict::TooLarge | WindowVerdict::Fits => {}
+            }
+        }
         let (near, far) = (self.settings.min_mm, self.settings.max_mm);
         Some(if matches!(self.tracking.as_ref().map(|s| s.state), Some(TrackingState::Lost)) {
             crate::model::depth_window_lost_line(&hint, near, far)

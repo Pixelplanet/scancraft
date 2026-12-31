@@ -1051,6 +1051,17 @@ impl ColorTracker {
         if let Some(print) = &mut self.print {
             print.retain(|k| k.frame_index.is_some_and(|index| index < first_frame_index));
         }
+        // The window of the last views may have held only forgotten ones: the printed views of
+        // earlier sides are older than the cut, so the newest of them stand in.
+        if self.keyframes.is_empty() {
+            if let Some(print) = &self.print {
+                let from = print.len().saturating_sub(self.config.max_keyframes);
+                for view in &print[from..] {
+                    self.keyframes.push_back(TrackKeyframe { id: self.next_keyframe_id, ..(**view).clone() });
+                    self.next_keyframe_id += 1;
+                }
+            }
+        }
         self.landmarks.prune_and_reset_readings(self.keyframes.iter().flat_map(|k| k.landmarks.iter()));
         self.camera = None;
         self.last_corrs.clear();
@@ -1571,6 +1582,34 @@ mod tests {
         assert_eq!(tracker.failures, 0);
         assert_eq!(tracker.last_stats, ColorTrackStats::default());
         assert_eq!(tracker.last_accept.kind, AcceptKind::NoPending);
+    }
+
+    #[test]
+    fn a_window_emptied_by_a_selective_forget_is_refilled_from_the_print() {
+        let view = |id: u32, frame: u64| TrackKeyframe {
+            id,
+            frame_index: Some(frame),
+            pose: Transform::default(),
+            features: Vec::new(),
+            world: Vec::new(),
+            image: None,
+            landmarks: Vec::new(),
+            surface: None,
+        };
+        let mut tracker = ColorTracker::default();
+        let max = tracker.config.max_keyframes;
+        // The window holds the twelve views from frame 100 on; the good ones are in the print only.
+        tracker.keyframes = (100..100 + max as u64).map(|f| view(f as u32, f)).collect();
+        tracker.print = Some((0..max as u64 + 4).map(|f| Arc::new(view(0, f * 5))).collect());
+        tracker.next_keyframe_id = 900;
+
+        tracker.forget_from(100);
+
+        assert_eq!(tracker.keyframe_count(), max, "the newest print views fill the window");
+        assert!(tracker.keyframes.iter().all(|k| k.frame_index.is_some_and(|f| f < 100)), "none of the forgotten ones");
+        assert_eq!(tracker.keyframes.iter().map(|k| k.frame_index).collect::<Vec<_>>().last(), Some(&Some((max as u64 + 3) * 5)), "in the order they were seen");
+        assert_eq!(tracker.keyframes.iter().map(|k| k.id).collect::<Vec<_>>(), (900..900 + max as u32).collect::<Vec<_>>(), "with ids of their own");
+        assert_eq!(tracker.next_keyframe_id, 900 + max as u32);
     }
 
     #[test]

@@ -2208,3 +2208,11 @@ the measurements in the report. `honest_scenes_stay_quiet` now classifies every 
 broken of 24 Full-field HD rows, zero alarms, zero changed) and the gated-off Hybrid row no longer counts as evidence;
 the fast-turn test's near-scene bound is per-case (noticed, or zero wrong frames, or the one pinned near-vase seed-1
 miss at 14 wrong).
+
+Repair of 2026-12-31 ([fix-tracking](reports/2026-12-31-fix-tracking.md), simulator and unit tests only): when the notice
+finds that the poses stand, it takes back from where they began to look wrong (also across a lost picture); a colour map
+that the take-back emptied is found again once the poses are proven, or the screen says that colour is lost; two
+thresholds follow the large colour picture. Also there: a continued turntable pass no longer cuts off what lies above or
+outside the old volume, and the joint fit keeps the still scene across a pause. Open: the list "To measure on real
+recordings" in that report; in ordinary turntable Color passes there is no keyframe print to fill an emptied colour
+window from (only hand-turned passes keep one).

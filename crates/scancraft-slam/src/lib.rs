@@ -121,6 +121,9 @@ pub struct OutOfRange {
     /// The part is in range, but the poses followed something that stands still (Hybrid HD): what stands
     /// beside or behind the turntable has to go.
     pub follows_still: bool,
+    /// Taking back wrong frames left nothing to know the part's turn by: a Color pass cannot find
+    /// its place again by itself.
+    pub colour_lost: bool,
 }
 
 /// A pose for the next frame from another source (marker or colour tracking).
@@ -1374,7 +1377,7 @@ impl Tracker {
         self.clock_ms = Some(device_ms);
         if let Some(from) = self.pause_from.take() {
             self.paused_ms += device_ms.saturating_sub(from);
-            self.joint = Default::default();
+            self.joint = std::mem::take(&mut self.joint).keep_scene();
         }
         self.context(frame_index, device_ms, colour_pose);
     }
@@ -1773,7 +1776,12 @@ impl Tracker {
         self.turn_axes_done = false;
         self.last_accepted = None;
         self.doubt = None;
-        self.joint = Default::default();
+        // With no frame left a new world starts, and nothing of the old scene is in it.
+        self.joint = if self.keyframes.iter().any(|k| !k.discarded) {
+            std::mem::take(&mut self.joint).keep_scene()
+        } else {
+            Default::default()
+        };
         if let Some(seed) = self.seed.take() {
             for &(p, n) in &seed.points {
                 self.registration_model_insert_seed(p, n);
@@ -1830,6 +1838,14 @@ impl Tracker {
             None => {
                 self.current_pose = Transform::default();
                 self.state = TrackingState::Idle;
+                // A Continue Pass that had not found its place has none left to look for: it would
+                // look for it in its own first frame.
+                self.locating = false;
+                self.located_by_hints = false;
+                self.locate_candidate = None;
+                self.locate_origin = None;
+                self.locate_fixed = None;
+                self.returns.located = Default::default();
                 // Nothing of this pass is left: locate the next frame in the seed again.
                 if self.seed.is_some() {
                     self.seed_state = SeedState::Pending { attempts: 0 };
@@ -7462,6 +7478,64 @@ mod joint_s4_tests {
                 assert_eq!(tracker.fused_points().len(), fused, "nothing is fused");
             }
         }
+    }
+
+    /// Discarding a stretch rebuilds the model: what stood still is still known from the earlier
+    /// keyframes' depth images, unless nothing of the pass is left and a new world starts.
+    #[test]
+    fn a_rebuild_keeps_the_seen_scene_only_while_frames_are_left() {
+        let scene = cylinder();
+        let mut tracker = tracker_with_model(&scene);
+        let first = tracker.keyframes()[0].id;
+        let image = scancraft_core::DepthMap { width: 2, height: 2, data: vec![0; 4], scale_mm: 1.0, intrinsics: None };
+        tracker.joint.references.push_back((Transform::default(), image));
+        tracker.set_discarded(first + 1000, true);
+        tracker.rebuild();
+        assert_eq!(tracker.joint.references.len(), 1, "a kept frame keeps the scene");
+        tracker.set_discarded(first, true);
+        assert!(tracker.joint.references.is_empty(), "a new world has nothing of the old scene");
+    }
+
+    /// One picture placed after a long loss is no measure of how the platter turns: the "step"
+    /// it gives spans the whole loss. It counted as known motion for three times that long and so
+    /// blocked the two-picture return after the next loss.
+    #[test]
+    fn the_step_across_a_long_loss_does_not_block_the_next_return() {
+        let scene = cylinder();
+        let cam = camera();
+        let mut tracker = tracker_with_model(&scene);
+        tracker.set_joint_return(true);
+        let lose = |tracker: &mut Tracker, frames: std::ops::Range<u64>, deg: f32| {
+            for k in frames {
+                let c = constraints(&cam, scattered(landmarks(&scene, &spin(deg), &cam, 40, 0.0), &cam), None, 0, 2.0);
+                joint_step(tracker, k, &spin(deg), Some(c));
+            }
+        };
+        for k in 1..=3u64 {
+            let truth = spin(k as f32 * 5.0);
+            let c = constraints(&cam, landmarks(&scene, &truth, &cam, 60, 0.0), Some(truth), 60, 1.0);
+            joint_step(&mut tracker, k, &truth, Some(c));
+        }
+        // Ten seconds lost, then one picture that says enough.
+        lose(&mut tracker, 4..104, 40.0);
+        let c = constraints(&cam, landmarks(&scene, &spin(40.0), &cam, 60, 0.0), Some(spin(40.0)), 60, 1.0);
+        joint_step(&mut tracker, 104, &spin(40.0), Some(c));
+        assert_eq!(tracker.last_fit().verdict, Some(JointVerdict::Decided), "one full picture places the pass");
+        // Two seconds lost, the platter turns on, and two pictures with a handful of matches agree.
+        lose(&mut tracker, 105..124, 70.0);
+        for k in [124u64, 125] {
+            let truth = spin(70.0);
+            // Enough matches to be strong, too few to be taken from one picture alone.
+            let mut obs = scattered(landmarks(&scene, &truth, &cam, 50, 0.0), &cam);
+            obs.extend(landmarks(&scene, &truth, &cam, 28, 0.0));
+            joint_step(&mut tracker, k, &truth, Some(constraints(&cam, obs, Some(truth), 28, 2.0)));
+            if k == 124 {
+                assert_ne!(tracker.last_fit().verdict, Some(JointVerdict::Decided), "one picture is not enough");
+            }
+        }
+        assert_eq!(tracker.last_fit().verdict, Some(JointVerdict::Decided), "the second agreeing picture is taken");
+        let (deg, mm) = error(&tracker, &spin(70.0));
+        assert!(deg < 0.3 && mm < 0.5, "{deg:.2} deg / {mm:.2} mm off");
     }
 
     /// Review finding 3: of two poses with the same surface fit, the one that explains more

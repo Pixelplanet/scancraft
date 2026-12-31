@@ -178,7 +178,16 @@ fn the_viewport_and_the_status_bar_say_what_to_do_about_the_depth_window() {
     assert!(line(&app).is_some_and(|n| matches!(n, crate::ui_viewport::Notice::Alert(_, t) if t.starts_with("Slow down"))), "{:?}", line(&app));
     // The other verdicts in their own words, and none of it after the capture ended.
     app.tracking = Some(tracking_status(TrackingState::Tracking));
+    // In a pause the scanner may have been moved since: what was is said, not what to do.
+    app.capture = Capture::Paused;
+    app.window_hint = Some(scancraft_slam::WindowVerdict::MoveBack { cm: 4 });
+    assert_eq!(status(&app), "Paused · was 4 cm too near");
+    app.tracking = Some(tracking_status(TrackingState::Lost));
+    assert_eq!(status(&app), "Paused · was 4 cm too near");
     app.window_hint = Some(scancraft_slam::WindowVerdict::MoveNearer { cm: 6 });
+    assert_eq!(status(&app), "Paused · was 6 cm too far");
+    app.capture = Capture::Running;
+    app.tracking = Some(tracking_status(TrackingState::Tracking));
     assert_eq!(status(&app), "Too far · Move nearer 6 cm");
     assert!(line(&app).is_some_and(|n| matches!(n, crate::ui_viewport::Notice::Alert(_, t) if t.starts_with("Move the scanner about 6 cm nearer"))));
     app.window_hint = Some(scancraft_slam::WindowVerdict::TooLarge);
