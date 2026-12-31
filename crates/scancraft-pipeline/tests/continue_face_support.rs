@@ -146,10 +146,35 @@ fn a_face_is_not_taken_when_the_place_is_found() {
     continued_without_a_platter(200);
 }
 
-/// ... and here before it was: the face cut the frames and no place was ever found.
+/// ... and here before it was: the face cut the frames that look for the place. At this angle the
+/// wedge looks too much alike to be found again at all, so the measure is a session that never crops.
 #[test]
 fn a_face_does_not_cut_the_frames_that_look_for_the_place() {
-    continued_without_a_platter(225);
+    let motion = wedge(225);
+    let mut session = Session::first();
+    session.run(&motion, 1..=FIRST);
+    let mut continued = session.continued();
+    let stored = session.tracker.keyframes().iter().map(|k| Keyframe::from_data(k.to_data())).collect();
+    let mut tracker = Tracker::from_keyframes(tracker_config(), stored);
+    assert!(tracker.begin_locating());
+    let mut options = PipelineOptions::default();
+    options.turntable.force_no_support = true;
+    let mut pipeline = scancraft_pipeline::pipeline_with(&config(), 250.0, 500.0, &options).unwrap();
+    pipeline.start_locating(&tracker);
+    let whole = Session { pipeline, tracker, origin: session.origin }.run(&motion, FIRST + 1..=TOTAL);
+    let second = continued.run(&motion, FIRST + 1..=TOTAL);
+    assert!(second.regions.is_empty(), "{:?}", second.regions);
+    assert_eq!((second.lost_before, second.lost_after), (whole.lost_before, whole.lost_after));
+}
+
+/// A first session searches too, and takes no face either: the part's sides hang below it.
+#[test]
+fn a_first_session_takes_no_face_of_the_part() {
+    for yaw in [0, 20, 90, 330] {
+        let seen = Session::first().run(&wedge(yaw), 1..=TOTAL);
+        assert!(seen.regions.is_empty(), "yaw {yaw}: {:?}", seen.regions);
+        assert!(seen.lost_before == 0 && seen.lost_after.is_empty() && seen.max_rot_deg < 3.0, "yaw {yaw}: {seen:?}");
+    }
 }
 
 /// The platter comes into view in the second session: it is found, used once the place is found and

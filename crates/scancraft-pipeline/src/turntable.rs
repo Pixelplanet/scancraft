@@ -2508,6 +2508,93 @@ struct RegionEstimate {
     tight_radius_mm: Option<f32>,
 }
 
+/// Voxels in which surface is followed from a support downwards, mm: above the spacing of the
+/// pooled points.
+const HANG_CELL_MM: f32 = 8.0;
+/// Surface this far under the plane margin hangs below a support. The front of a face tilted towards
+/// the scanner is only a couple of centimetres high.
+const HANG_DEPTH_MM: f32 = 8.0;
+/// A support with a twelfth of its own point count hanging below it is none. The faces taken for one
+/// in the simulator had 10 to 40 %, the supports of the tests 5 % at most.
+const HANG_SHARE: usize = 12;
+
+/// A support lies below the part it carries. A face of a part, with a knob or a cap on it, has the
+/// part's sides hanging from its edges, also where these are far from what stands on it (2026-12-31).
+/// A platter has nothing under it but its own short side and a level floor, or what lies outside
+/// its round rim.
+///
+/// Counted: points deeper than [`HANG_DEPTH_MM`] that hang together with the part of the support
+/// under the object (`footprint`: centre and radius in plane coordinates), against the points of
+/// that part ([`HANG_SHARE`]).
+fn surface_hangs_below(points: &[Vec3], support: Plane, margin: f32, footprint: (Vec2, f32), rim: Option<(Vec2, f32)>) -> bool {
+    let normal = support.normal;
+    let u_axis = normal.any_orthonormal_vector();
+    let v_axis = normal.cross(u_axis);
+    let flat = |p: Vec3| Vec2::new(u_axis.dot(p), v_axis.dot(p));
+    let (foot, radius) = footprint;
+
+    // The patch of the support the object stands on, out to where it ends.
+    let inliers: Vec<Vec3> = points.iter().copied().filter(|&p| support.abs_distance(p) <= REGION_INLIER_MM).collect();
+    let cell = |q: Vec2| [(q.x / HANG_CELL_MM).floor() as i32, (q.y / HANG_CELL_MM).floor() as i32];
+    let mut occupancy: HashMap<[i32; 2], usize> = HashMap::new();
+    for &p in &inliers {
+        *occupancy.entry(cell(flat(p))).or_default() += 1;
+    }
+    let CellComponents { label, .. } = cell_components(&occupancy, 2, 1);
+    let under: std::collections::HashSet<usize> = inliers.iter()
+        .filter(|&&p| flat(p).distance_squared(foot) <= radius * radius)
+        .filter_map(|&p| label.get(&cell(flat(p))).copied())
+        .collect();
+    let patch: Vec<Vec3> = inliers.iter().copied().filter(|&p| label.get(&cell(flat(p))).is_some_and(|l| under.contains(l))).collect();
+    if patch.is_empty() {
+        return false;
+    }
+    // What is farther away than the patch is behind it, not under it.
+    let far_y = patch.iter().map(|p| p.y).fold(f32::NEG_INFINITY, f32::max);
+    let mut below: Vec<Vec3> = points.iter().copied().filter(|&p| support.distance(p) < -margin && p.y <= far_y).collect();
+    let deep = |p: Vec3| support.distance(p) < -(margin + HANG_DEPTH_MM);
+    if below.iter().filter(|p| deep(**p)).count() < 50 {
+        return false;
+    }
+    // A level floor under the support is no side of it.
+    let level = PlaneSearch {
+        iterations: 100,
+        inlier_mm: 2.0,
+        orientation: NormalOrientation::Along(normal),
+        prefer: Some((normal, 10.0_f32.to_radians().cos())),
+        ..PlaneSearch::default()
+    };
+    if let Some(floor) = ransac_plane(&below, None, &level).filter(|c| c.preferred && c.inliers >= 100 && c.plane.normal.dot(normal) >= 10.0_f32.to_radians().cos()) {
+        below.retain(|&p| floor.plane.abs_distance(p) > 3.0);
+    }
+
+    let voxel = |p: Vec3| (p / HANG_CELL_MM).floor().as_ivec3();
+    let mut under_it: HashMap<glam::IVec3, Vec<Vec3>> = HashMap::new();
+    for &p in &below {
+        under_it.entry(voxel(p)).or_default().push(p);
+    }
+    let around = |c: glam::IVec3| (-1..=1).flat_map(move |x| (-1..=1).flat_map(move |y| (-1..=1).map(move |z| c + glam::IVec3::new(x, y, z))));
+    // From the patch downwards, through surface that touches.
+    let mut open: Vec<glam::IVec3> = patch.iter().flat_map(|&p| around(voxel(p))).collect();
+    let mut hanging = 0;
+    while let Some(c) = open.pop() {
+        let Some(found) = under_it.remove(&c) else { continue };
+        hanging += found.iter().filter(|&&p| deep(p)).filter(|&&p| {
+            // Outside a round rim lies what stands beside the platter.
+            rim.is_none_or(|(centre, r)| {
+                let distance = flat(p).distance(centre);
+                distance < r - 2.5 || (distance <= r && support.distance(p) < -40.0)
+            })
+        }).count();
+        open.extend(around(c));
+    }
+    let hangs = hanging >= 50 && hanging * HANG_SHARE >= patch.len();
+    if hangs {
+        log::info!("turntable: support rejected, surface hangs below it ({hanging} points, {} on the support)", patch.len());
+    }
+    hangs
+}
+
 /// Finds the turntable plane and the object on it in pooled sensor-frame points.
 pub fn estimate_region(points: &[Vec3], config: &TurntableConfig) -> Option<TurntableRegion> {
     estimate_region_detailed(points, points, config, Search::Support).map(|e| e.region)
@@ -2721,6 +2808,9 @@ fn region_on_plane(points: &[Vec3], rim_points: &[Vec3], config: &TurntableConfi
             .map(|&p| flat(p))
             .filter(|&p| near_footprint(p))
             .collect();
+        if surface_hangs_below(points, Plane { normal, d: -offset }, margin, (foot, radius), disc_fit) {
+            return None;
+        }
         base.sort_unstable_by(|a, b| a.x.total_cmp(&b.x));
         let near_base = |p: Vec2| {
             let start = base.partition_point(|b| b.x < p.x - CONTACT_MM);
