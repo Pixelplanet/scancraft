@@ -1303,14 +1303,17 @@ fn take_bundle_path(app: &mut ScanCraftApp, text: &str) -> bool {
 /// The Save Project card: the name, the folder to save in and the form (a project folder or a
 /// bundle file), then the passes, notes, recording and what a bundle takes. The target is made
 /// from the three fields by `crate::storage::save_target` — the same function the direct save and
-/// close / quit use. Returns whether Enter was pressed in the Name field (the modal saves then).
+/// close / quit use. The disk is asked only by the background check
+/// ([`crate::storage::SaveFolderCheck`]), never while the card draws (project-app-1). Returns
+/// whether Enter was pressed in the Name field (the modal saves then).
 fn save_project_form(app: &mut ScanCraftApp, ui: &mut egui::Ui) -> bool {
     use scancraft_io::bundle::Item;
     let t = Tokens::get();
     let as_bundle = app.settings.save_bundle;
     let is_bundle_tab = app.project.store.is_bundle();
     let name_reason = crate::storage::name_problem(&app.settings.save_name);
-    let folder_reason = crate::storage::folder_problem(&app.settings.save_folder);
+    let folder_reason = crate::storage::folder_text_problem(&app.settings.save_folder);
+    let checked = app.refresh_save_check(app.settings.save_folder.clone(), app.settings.save_name.clone(), as_bundle, ui.ctx());
     let mut save_now = false;
 
     // 1. Name: the project's name, full width. A project the user has not named yet gets the
@@ -1373,6 +1376,17 @@ fn save_project_form(app: &mut ScanCraftApp, ui: &mut egui::Ui) -> bool {
     });
     if let Some(why) = &folder_reason {
         kit::status_line(ui, why, t.warning);
+    } else {
+        // The disk rules are answered by the background check; while none is there the card says
+        // so and Save stays enabled.
+        match &checked {
+            Some((why, _)) => {
+                if let Some(why) = why {
+                    kit::status_line(ui, why, t.warning);
+                }
+            }
+            None => kit::status_line(ui, "Checking the folder…", t.text_dim),
+        }
     }
 
     // 3. Save as: the form. Switching it changes neither name nor folder.
@@ -1383,7 +1397,8 @@ fn save_project_form(app: &mut ScanCraftApp, ui: &mut egui::Ui) -> bool {
         }
     });
 
-    // 4. The full resulting place, wrapped, never cut; a warning when something else is there.
+    // 4. The full resulting place, wrapped, never cut; a warning when something else is there
+    // (answered by the background check with the disk rules above).
     if name_reason.is_none() && folder_reason.is_none() {
         let target = app.save_target_field();
         let own = app.project.path.as_ref().is_some_and(|p| crate::storage::same_path(p, &target));
@@ -1391,8 +1406,8 @@ fn save_project_form(app: &mut ScanCraftApp, ui: &mut egui::Ui) -> bool {
         let verb = if own { "Saves into" } else { "Creates" };
         ui.add(egui::Label::new(format!("{verb} {}", target.display())).wrap());
         if !own {
-            if let Some(what) = crate::storage::occupied(&target) {
-                kit::status_line(ui, &what, t.warning);
+            if let Some((_, Some(what))) = &checked {
+                kit::status_line(ui, what, t.warning);
             }
         }
     }
@@ -1456,10 +1471,18 @@ pub fn save_project_modal(app: &mut ScanCraftApp, ctx: &egui::Context) {
         return;
     }
     let t = Tokens::get();
+    // The background check first, so this frame's answer is there for the footer and the form.
+    let checked = app.refresh_save_check(app.settings.save_folder.clone(), app.settings.save_name.clone(), app.settings.save_bundle, ctx);
     // Save stays disabled while a field breaks a rule (the reason stands under the field) or the
-    // app is busy; the tooltip says why.
+    // app is busy; the tooltip says why. The disk rules come from the same background check the
+    // card uses (project-app-1); while none is there, Save stays enabled.
     let why_not = |app: &ScanCraftApp| {
-        let field = || crate::storage::name_problem(&app.settings.save_name).map(str::to_string).or_else(|| crate::storage::folder_problem(&app.settings.save_folder));
+        let field = || {
+            crate::storage::name_problem(&app.settings.save_name)
+                .map(str::to_string)
+                .or_else(|| crate::storage::folder_text_problem(&app.settings.save_folder))
+                .or_else(|| checked.as_ref().and_then(|(why, _)| why.clone()))
+        };
         app.tool_blocked(Tool::SaveProject).map(str::to_string).or_else(field)
     };
     let blocked = why_not(app);

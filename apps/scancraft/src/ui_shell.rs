@@ -79,7 +79,9 @@ pub fn app_bar(app: &mut ScanCraftApp, root: &mut egui::Ui) {
         let save = Rect::from_center_size(pos2(x, r.center().y), vec2(32.0, 32.0));
         let save_tip = match &app.project.path {
             Some(p) => format!("Save Project ({})", p.display()),
-            None if app.project.named => format!("Save {} in {}", app.project.name, app.default_save_folder().display()),
+            // No path is shown and the disk is not asked while the bar draws (project-app-1): the
+            // place a named, never-saved project goes is the default folder set in Settings.
+            None if app.project.named => format!("Save {} as a new project in the default project folder", app.project.name),
             None => "Save Project… (asks for a name and a folder)".to_string(),
         };
         let save_why = app.tool_blocked(Tool::SaveProject);

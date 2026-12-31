@@ -685,6 +685,16 @@ fn move_set_aside_out(dir: &Path) -> Result<(), IoError> {
         if !name.starts_with(fsutil::SET_ASIDE_PREFIX) {
             continue;
         }
+        let path = entry.path();
+        // A folder with neither the save's record nor the old files of its swap holds only staged
+        // files of a save that never replaced anything: its own sentence says it can be deleted,
+        // so it goes with the working folder instead of being kept beside it (save-core-5).
+        let has_record = path.join(fsutil::save::COMMIT_FILE).is_file();
+        let has_old = fs::read_dir(path.join("old")).is_ok_and(|mut d| d.next().is_some());
+        if !has_record && !has_old {
+            fs::remove_dir_all(&path)?;
+            continue;
+        }
         let mut target = parent.join(&name);
         for n in 1..1000u32 {
             if !target.exists() {
@@ -692,7 +702,8 @@ fn move_set_aside_out(dir: &Path) -> Result<(), IoError> {
             }
             target = parent.join(format!("{name}-{n}"));
         }
-        fs::rename(entry.path(), &target)?;
+        fs::rename(&path, &target)?;
+        log::info!("the set-aside folder {} was kept as {}", path.display(), target.display());
     }
     Ok(())
 }
@@ -853,6 +864,17 @@ pub fn discard(dir: &Path) -> Result<(), IoError> {
         }
     }
     remove_working_folder(dir)
+}
+
+/// Marks a leftover working folder as complete (save-core-3): a recovery settled an interrupted
+/// first save, so the project is in the folder now and the next start must offer it as orphaned
+/// work instead of calling it incomplete and offering only to delete it. Keeps its owner (the
+/// dead one of the crash) and clears a removal that never happened.
+pub fn mark_complete(dir: &Path) -> Result<(), IoError> {
+    let mut state = read_state(dir)?;
+    state.complete = true;
+    state.closing = false;
+    write_state(dir, &state)
 }
 
 #[cfg(test)]
@@ -1057,6 +1079,34 @@ mod tests {
         // Save folders and set-aside ones are not listed as working folders at all.
         fs::create_dir_all(root.join(".scancraft-save-1-2-3")).unwrap();
         assert!(leftovers(&root).is_empty(), "save folders are never listed as working folders: {:?}", leftovers(&root));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// save-core-5 (part): a set-aside folder that holds neither a record nor the old files of
+    /// the save is deleted with the working folder — its own sentence says it can be deleted, so
+    /// moving it out beside the folder only leaves rubbish behind. One with old files is kept as
+    /// before: they may be the only copy of what the save replaced.
+    #[test]
+    fn an_empty_set_aside_folder_is_deleted_with_the_working_folder_but_one_with_old_files_is_kept() {
+        let dir = temp("work-set-aside-out");
+        let bundle_path = sample_bundle(&dir);
+        let root = dir.join("root");
+        let work = WorkFolder::open(&bundle_path, &root).unwrap();
+        let wd = work.dir().to_path_buf();
+        // One without a record and without old files, one with old files only.
+        let empty = wd.join("unfinished-save-2026-12-31-1");
+        fs::create_dir_all(&empty).unwrap();
+        fs::write(empty.join("staged.bin"), b"staged files of a save that never swapped").unwrap();
+        let with_old = wd.join("unfinished-save-2026-12-31-2");
+        fs::create_dir_all(with_old.join("old")).unwrap();
+        fs::write(with_old.join("old").join("keyframes.bin"), b"the files the save replaced").unwrap();
+        // The tab closes: the working folder goes, the empty set-aside folder with it, the one
+        // with old files moves out beside it.
+        work.close().unwrap();
+        assert!(!wd.exists(), "the working folder is removed");
+        assert!(!root.join("unfinished-save-2026-12-31-1").exists(), "the set-aside folder without a record or old files is deleted with it");
+        let kept = root.join("unfinished-save-2026-12-31-2");
+        assert_eq!(fs::read(kept.join("old").join("keyframes.bin")).unwrap(), b"the files the save replaced", "the one with old files is kept beside the working folder");
         let _ = fs::remove_dir_all(&dir);
     }
 

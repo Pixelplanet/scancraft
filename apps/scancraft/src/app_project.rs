@@ -1109,6 +1109,14 @@ fn recover_as_copy(dir: &std::path::Path, state: &workdir::WorkState, now: Bundl
     }
     match read_opened(dir) {
         Ok(mut opened) => {
+            if had_save_data {
+                // save-core-3: the interrupted first save was settled, so the project is in the
+                // folder now; the next start must offer it as orphaned work, not call it
+                // incomplete and offer only to delete it.
+                if let Err(e) = workdir::mark_complete(dir) {
+                    log::warn!("{} could not be marked complete after its recovery: {e}", dir.display());
+                }
+            }
             opened.path = state.bundle.clone();
             opened.store = Store::read_only_folder(dir.to_path_buf());
             opened.recovered = true;

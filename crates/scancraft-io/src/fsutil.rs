@@ -61,6 +61,28 @@ thread_local! {
     static SECOND_AFTER: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
     static SECOND_COUNT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static FIRST_FIRED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Whether a write, flush or sync of this thread failed with a full drive since the save
+    /// started (save-core-2; cleared when a save starts).
+    static FULL_DRIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Notes a failure of a save's write, flush or sync that says the drive is full (save-core-2),
+/// so the save's error can say what happened instead of the system's text alone.
+pub(crate) fn note_if_full(e: &io::Error) {
+    if e.kind() == io::ErrorKind::StorageFull {
+        FULL_DRIVE.with(|c| c.set(true));
+    }
+}
+
+/// Clears the note of a full-drive failure: called when a save starts (save-core-2).
+pub(crate) fn clear_full_drive() {
+    FULL_DRIVE.with(|c| c.set(false));
+}
+
+/// Whether a write, flush or sync of this thread failed with a full drive since the last
+/// [`clear_full_drive`] (save-core-2).
+pub fn full_drive() -> bool {
+    FULL_DRIVE.with(std::cell::Cell::get)
 }
 
 /// The key of a project folder in the per-root lock registry: the canonical path when it can be
@@ -216,7 +238,11 @@ impl AtomicFile {
             let buffer = buffer.map_err(|_| io::Error::new(io::ErrorKind::Other, "the streamed writer panicked while flushing"))?;
             f.write_all(&buffer)?;
             op_hook()?;
-            after_op(f.0.sync_all())?;
+            let synced = after_op(f.0.sync_all());
+            if let Err(e) = &synced {
+                note_if_full(e);
+            }
+            synced?;
             let len = after_op(f.0.metadata())?.len();
             if FAIL_AFTER.with(|l| l.get()).is_some() {
                 WRITTEN.with(|w| w.borrow_mut().push((self.path.clone(), len)));
@@ -517,7 +543,11 @@ impl Write for OutFile {
             }
         };
         // Only the bytes that reached the file are hashed.
-        let n = after_op(result)?;
+        let n = after_op(result);
+        if let Err(e) = &n {
+            note_if_full(e);
+        }
+        let n = n?;
         if let Some(sha) = &mut self.1 {
             sha.update(&buf[..n]);
         }
@@ -526,7 +556,11 @@ impl Write for OutFile {
 
     fn flush(&mut self) -> io::Result<()> {
         op_hook()?;
-        after_op(self.0.flush())
+        let flushed = after_op(self.0.flush());
+        if let Err(e) = &flushed {
+            note_if_full(e);
+        }
+        flushed
     }
 }
 
