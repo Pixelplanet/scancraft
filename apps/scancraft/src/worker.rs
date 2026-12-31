@@ -477,8 +477,6 @@ struct FrameFeed {
     paused: Arc<AtomicBool>,
 }
 
-/// Adds `received` frames to the capture record, `skipped` of them dropped for a newer one, and
-/// returns the log time.
 /// Whether `v` belongs into the capture's record after `said`: the first thing to say, another
 /// thing to do, or a move that grew (more of the part came into view).
 fn newer_window_hint(v: scancraft_slam::WindowVerdict, said: Option<scancraft_slam::WindowVerdict>) -> bool {
@@ -491,6 +489,8 @@ fn newer_window_hint(v: scancraft_slam::WindowVerdict, said: Option<scancraft_sl
     }
 }
 
+/// Adds `received` frames to the capture record, `skipped` of them dropped for a newer one, and
+/// returns the log time.
 fn record_arrival(capture: Option<&(crate::capture::SharedCapture, usize)>, received: u64, skipped: u64) -> Option<u64> {
     let (c, seg) = capture?;
     let mut log = c.lock().ok()?;

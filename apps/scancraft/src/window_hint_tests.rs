@@ -123,7 +123,9 @@ fn a_part_off_the_axis_is_judged_by_its_reach_not_its_centre() {
         }
         other => panic!("the reach counts, not the centre: {other:?}"),
     }
-    assert_eq!(window_events(&app, id).len(), 1);
+    // (It turns nearer bit by bit, so the move may grow a few times.)
+    let events = window_events(&app, id);
+    assert!((1..=4).contains(&events.len()), "{events:?}");
     release(&mut app);
     let _ = std::fs::remove_dir_all(&dir);
 }
