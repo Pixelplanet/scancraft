@@ -151,7 +151,7 @@ fn the_viewport_and_the_status_bar_say_what_to_do_about_the_depth_window() {
     app.window_hint = Some(scancraft_slam::WindowVerdict::MoveBack { cm: 4 });
     app.tracking = Some(tracking_status(TrackingState::Tracking));
     app.turntable_state = Some(scancraft_pipeline::TurntableState::NoSupport);
-    app.still_left_out = true;
+    app.still_out = scancraft_slam::StillOut::LeftOut;
     match line(&app) {
         Some(crate::ui_viewport::Notice::Alert(level, text)) => {
             assert_eq!(level, scancraft_ui::kit::AlertLevel::Warning);
@@ -166,11 +166,11 @@ fn the_viewport_and_the_status_bar_say_what_to_do_about_the_depth_window() {
     match line(&app) {
         Some(crate::ui_viewport::Notice::Alert(level, text)) => {
             assert_eq!(level, scancraft_ui::kit::AlertLevel::Error);
-            assert_eq!(text, "Tracking lost · part of the object is too near to measure — move the scanner about 4 cm back");
+            assert_eq!(text, "Tracking lost · the scanner was about 4 cm too near: move it back and let the object come round again");
         }
         other => panic!("{other:?}"),
     }
-    assert_eq!(status(&app), "Tracking lost · part of the object is too near to measure — move the scanner about 4 cm back");
+    assert_eq!(status(&app), "Tracking lost · the scanner was about 4 cm too near: move it back and let the object come round again");
     // What asks for something at once comes first while tracking holds.
     app.tracking = Some(tracking_status(TrackingState::Slow));
     assert!(line(&app).is_some_and(|n| matches!(n, crate::ui_viewport::Notice::Alert(_, t) if t.starts_with("Slow down"))), "{:?}", line(&app));

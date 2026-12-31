@@ -1303,7 +1303,7 @@ pub async fn scan_worker_in(
                     });
                 }
                 new_points = pts;
-                if !still_said && config.leave_out_still && tracker.still_points_left_out() > 0 {
+                if !still_said && config.leave_out_still && tracker.still_out() != scancraft_slam::StillOut::Stays && tracker.still_points_left_out() > 0 {
                     still_said = true;
                     if let Some(mut log) = capture.as_ref().and_then(|(c, _)| c.lock().ok()) {
                         log.event(crate::model::TURNTABLE_STILL_LEFT_OUT);
@@ -1402,7 +1402,9 @@ pub async fn scan_worker_in(
         // What the turntable's axis and the part's reach say about the depth window
         // (open-issues 4.29), as it is now: once the user has moved the scanner it must go. The
         // pass's own window decides, not the one the card shows.
-        let window = tracker.lock().ok().and_then(|t| t.part_window()).map(|w| w.verdict(config.min_mm, config.max_mm));
+        let (window, still_out) = tracker.lock().map(|t| (t.part_window(), t.still_out())).unwrap_or_default();
+        let still_out = if config.leave_out_still { still_out } else { Default::default() };
+        let window = window.map(|w| w.verdict(config.min_mm, config.max_mm));
         let depth_window_hint = window.filter(|v| *v != scancraft_slam::WindowVerdict::Fits);
         let update = ScanUpdate {
             ai_held: hold_for_ai,
@@ -1419,6 +1421,7 @@ pub async fn scan_worker_in(
             new_points: std::mem::take(&mut carried_points),
             still_limit: carried_limit.take(),
             depth_window_hint,
+            still_out,
             keyframes: std::mem::take(&mut carried_keyframes),
             rgb_keyframes: std::mem::take(&mut carried_rgb_keyframes),
             ai_mask_overlay,
@@ -1856,6 +1859,7 @@ pub async fn preview_worker(mut frames: mpsc::Receiver<PreviewFrame>, ui: mpsc::
             new_points: Vec::new(),
             still_limit: None,
             depth_window_hint: None,
+            still_out: Default::default(),
             keyframes: Vec::new(),
             rgb_keyframes: Vec::new(),
             ai_mask_overlay,

@@ -14,6 +14,11 @@ from 200 mm on. In every turn the part's near side left the range, after 28 s tr
   when the move grows. A replay prints it ("Depth window at device time ...").
 - The centimetres are the least move that brings everything into range, not the best place. For Hybrid HD the middle of the turntable is
   best about 32 cm away.
+- "Too large" is said only when no distance would do; a part about as deep as the window is sent to its middle.
+- Continue Pass says nothing before a frame of its own session is merged (the scanner may have been moved in between), and a lost part
+  names the distance in the past tense: "the scanner was about 4 cm too near: move it back and let the object come round again".
+- The line about what stands still around the part belongs to the scanner's present place: after a move it goes until the rule knows the
+  surroundings from there, and then says that they go out when the capture stops (`StillOut`), because the live view cannot drop them.
 - It changes neither tracking nor fusion, and handheld passes never say it.
 
 ## Real recordings (private, whole passes, headless replay)

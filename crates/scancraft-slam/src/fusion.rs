@@ -6,7 +6,7 @@
 //! fine surface is merged here, on its own thread, and shows up a moment later.
 
 use crate::carve::{FreeSpaceView, SeenPixels};
-use crate::still::{PartWindow, StillLimit};
+use crate::still::{PartWindow, StillLimit, StillOut};
 use crate::surface::{SurfaceModel, View};
 use crate::voxel_map::FrameSampler;
 use crate::PackedPoint;
@@ -192,9 +192,9 @@ pub(crate) struct Fusion {
     visible: Arc<AtomicUsize>,
     /// The same for what stands still beside the part.
     left_out: Arc<AtomicUsize>,
-    /// What the pass says about the depth window, as of the last merged job
-    /// ([`SurfaceModel::part_window`]); kept for the worker's hint while the pass runs.
-    window: Arc<Mutex<Option<PartWindow>>>,
+    /// What the pass says about the depth window and about what stands still, as of the last merged job
+    /// ([`SurfaceModel::part_window`], [`SurfaceModel::still_out`]); kept for what the worker says while the pass runs.
+    said: Arc<Mutex<(Option<PartWindow>, StillOut)>>,
     /// Surface that became visible in merged jobs and any new still-things limit, taken together so
     /// the consumer always sees points produced after the limit. Filled by the thread after each
     /// refresh, so taking it never waits for a merge.
@@ -213,7 +213,7 @@ impl Fusion {
         let pending = Arc::new((Mutex::new(0usize), Condvar::new()));
         let visible = Arc::new(AtomicUsize::new(0));
         let left_out = Arc::new(AtomicUsize::new(0));
-        let window = Arc::new(Mutex::new(None));
+        let said = Arc::new(Mutex::new((None, StillOut::default())));
         let outbox = Arc::new(Mutex::new(Outbox::default()));
         let frame_counts = Arc::new(Mutex::new(Vec::new()));
         let revision = Arc::new(AtomicU64::new(model.lock().unwrap().revision()));
@@ -221,7 +221,7 @@ impl Fusion {
         let thread = {
             let (model, pending, visible) = (model.clone(), pending.clone(), visible.clone());
             let left_out = left_out.clone();
-            let window = window.clone();
+            let said = said.clone();
             let (outbox, revision) = (outbox.clone(), revision.clone());
             let frame_counts = frame_counts.clone();
             std::thread::Builder::new()
@@ -241,7 +241,7 @@ impl Fusion {
                             let mut m = model.lock().unwrap();
                             let believed = believable_fill(&mut m, &job);
                             m.next_frame(job.leave_out_still, &job.pose, [&job.points, &believed]);
-                            *window.lock().unwrap() = m.part_window();
+                            *said.lock().unwrap() = (m.part_window(), m.still_out());
                             if m.stands_mixed() {
                                 outbox.lock().unwrap().limit = None;
                             }
@@ -295,7 +295,7 @@ impl Fusion {
                 .expect("spawn fusion thread")
         };
         let seen_revision = AtomicU64::new(revision.load(Ordering::Relaxed));
-        Self { model, tx: Some(tx), pending, visible, left_out, window, outbox, frame_counts, revision, seen_revision, thread: Some(thread) }
+        Self { model, tx: Some(tx), pending, visible, left_out, said, outbox, frame_counts, revision, seen_revision, thread: Some(thread) }
     }
 
     pub fn submit(&self, job: FuseJob) {
@@ -362,6 +362,7 @@ impl Fusion {
         self.revision.store(model.revision(), Ordering::Relaxed);
         self.seen_revision.store(model.revision(), Ordering::Relaxed);
         self.left_out.store(model.left_out(), Ordering::Relaxed);
+        *self.said.lock().unwrap() = (model.part_window(), model.still_out());
     }
 
     pub fn take_new_limit(&self) -> Option<StillLimit> {
@@ -371,7 +372,18 @@ impl Fusion {
     /// What the pass says about the depth window, as of the last merged job (never waits for a
     /// merge in progress): for the worker's hint while the pass runs.
     pub fn part_window(&self) -> Option<PartWindow> {
-        *self.window.lock().unwrap()
+        self.said.lock().unwrap().0
+    }
+
+    /// Whether what stands still is left out from the scanner's place in the last merged job (never waits either).
+    pub fn still_out(&self) -> StillOut {
+        self.said.lock().unwrap().1
+    }
+
+    /// A new session starts: the scanner may have been moved since, so nothing is said about its distance before a
+    /// frame of its own is merged. (Call when no job is pending.)
+    pub fn forget_window(&self) {
+        self.said.lock().unwrap().0 = None;
     }
 
     pub fn left_out(&self) -> usize {

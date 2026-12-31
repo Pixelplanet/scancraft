@@ -658,10 +658,10 @@ pub(crate) fn viewport_notice(app: &ScanCraftApp, t: &Tokens) -> Option<Notice> 
             Some((Tone::Error, text)) => Some(Notice::Alert(AlertLevel::Error, with_calibration_progress(text, app.tracking.as_ref()))),
             Some((_, text)) => Some(Notice::Alert(AlertLevel::Warning, with_calibration_progress(text, app.tracking.as_ref()))),
             None if app.stage == crate::model::Stage::Scan && app.turntable_state == Some(scancraft_pipeline::TurntableState::NoSupport) => {
-                Some(if app.still_left_out {
-                    Notice::Pill(t.agent_ok, crate::model::TURNTABLE_STILL_LEFT_OUT.to_owned())
-                } else {
-                    Notice::Alert(AlertLevel::Warning, crate::model::TURNTABLE_NO_SUPPORT.to_owned())
+                Some(match app.still_out {
+                    scancraft_slam::StillOut::LeftOut => Notice::Pill(t.agent_ok, crate::model::TURNTABLE_STILL_LEFT_OUT.to_owned()),
+                    scancraft_slam::StillOut::LeftOutAtTheEnd => Notice::Pill(t.agent_ok, crate::model::TURNTABLE_STILL_LEFT_OUT_LATER.to_owned()),
+                    scancraft_slam::StillOut::Stays => Notice::Alert(AlertLevel::Warning, crate::model::TURNTABLE_NO_SUPPORT.to_owned()),
                 })
             }
             None => None,

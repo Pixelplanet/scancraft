@@ -1286,6 +1286,56 @@ fn the_word_about_the_distance_comes_early_and_goes_when_the_scanner_has_moved()
     assert!(matches!(said.last().unwrap().1, None | Some(crate::WindowVerdict::Fits)), "it still says so after the move");
 }
 
+#[test]
+fn the_advised_move_brings_the_part_into_the_window() {
+    use crate::{PartWindow, WindowVerdict};
+    let (near, far) = (250.0f32, 500.0f32);
+    for size in 20..320 {
+        for start in 100..700 {
+            let part = |by: f32| PartWindow { near_mm: start as f32 + by, far_mm: (start + size) as f32 + by, doubt_mm: 1.3 };
+            let after = |by: f32| part(by).verdict(near, far);
+            match after(0.0) {
+                WindowVerdict::Fits => {}
+                WindowVerdict::MoveBack { cm } => assert_eq!(after(10.0 * cm as f32), WindowVerdict::Fits, "{size} mm from {start} mm, {cm} cm back"),
+                WindowVerdict::MoveNearer { cm } => assert_eq!(after(-10.0 * cm as f32), WindowVerdict::Fits, "{size} mm from {start} mm, {cm} cm nearer"),
+                WindowVerdict::TooLarge => assert!(size as f32 > far - near, "{size} mm from {start} mm would fit"),
+            }
+        }
+    }
+    // Between the window's two limits a small part still gets the least move.
+    let small = PartWindow { near_mm: 220.0, far_mm: 320.0, doubt_mm: 1.3 };
+    assert_eq!(small.verdict(near, far), WindowVerdict::MoveBack { cm: 4 });
+}
+
+#[test]
+fn what_stands_still_is_said_for_the_place_the_scanner_is_at() {
+    use crate::StillOut;
+    // The scanner goes 30 mm back after 290 degrees.
+    let mut pass = Pass::of(cylinder(45.0, 90.0));
+    pass.turn = turning(290, 2.0);
+    pass.scanner = Box::new(|i| (Vec3::new(0.0, if i < 145 { 0.0 } else { -30.0 }, 0.0), 0.0));
+    let frames: Vec<_> = (0..pass.turn.len()).into_par_iter().filter_map(|i| Some((i, pass.frame(i)?))).collect();
+    let mut t = Tracker::with_config(config());
+    t.set_leave_out_still(true);
+    let mut said = vec![(0, StillOut::Stays)];
+    for (i, (k, depth)) in &frames {
+        t.current_pose = k.pose;
+        let points: Vec<_> = k.points.iter().map(PackedPoint::unpack).collect();
+        t.store_frame(&points, &points[..1], 0.1, 0.0, Some(depth), true);
+        t.flush();
+        if said.last().unwrap().1 != t.still_out() {
+            said.push((*i, t.still_out()));
+        }
+    }
+    println!("said {said:?}");
+    assert_eq!(said.iter().map(|s| s.1).collect::<Vec<_>>(), [StillOut::Stays, StillOut::LeftOut, StillOut::Stays, StillOut::LeftOutAtTheEnd]);
+    assert_eq!(said[2].0, 145);
+    // The next session: nothing about the distance before one of its own frames is merged.
+    assert!(t.part_window().is_some());
+    assert!(t.begin_locating());
+    assert_eq!((t.part_window(), t.still_out()), (None, StillOut::LeftOutAtTheEnd));
+}
+
 /// The least depth of a round part `r` out and `height` high about the axis.
 fn nearest_depth(pass: &Pass, r: f32, height: f32) -> f32 {
     let (sin, cos) = pass.elevation_deg.to_radians().sin_cos();

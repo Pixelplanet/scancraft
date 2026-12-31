@@ -205,6 +205,19 @@ pub struct PartWindow {
     pub doubt_mm: f32,
 }
 
+/// What becomes of what stands still around the part, for the scanner's present place.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StillOut {
+    /// It is in the pass: not known yet from here, or nobody asked to leave it out.
+    #[default]
+    Stays,
+    /// It is left out, also of the points handed out while the pass runs.
+    LeftOut,
+    /// It is left out of the fused surface, but not of the points handed out so far: the scanner was moved in the pass,
+    /// so no single limit holds for them.
+    LeftOutAtTheEnd,
+}
+
 /// What to do about the depth window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WindowVerdict {
@@ -222,10 +235,13 @@ impl PartWindow {
     pub fn verdict(&self, near_mm: f32, far_mm: f32) -> WindowVerdict {
         let margin = WINDOW_MARGIN_MM + self.doubt_mm;
         let (too_near, too_far) = (near_mm - self.near_mm, self.far_mm - far_mm);
-        let whole_cm = |mm: f32| ((mm + margin) / 10.0).ceil() as u32;
+        // (A part about as deep as the window goes to its middle: further would only change the side it sticks out on.)
+        let to_middle = 0.5 * ((near_mm + far_mm) - (self.near_mm + self.far_mm)).abs();
+        let whole_cm = |mm: f32| ((mm + margin) / 10.0).ceil().min((to_middle / 10.0).round()).max(1.0) as u32;
         if too_near <= margin && too_far <= margin {
             WindowVerdict::Fits
-        } else if self.far_mm - self.near_mm + 2.0 * margin > far_mm - near_mm {
+        } else if self.far_mm - self.near_mm > far_mm - near_mm + 2.0 * margin - 10.0 {
+            // (Less than that fits after a move of whole centimetres.)
             WindowVerdict::TooLarge
         } else if too_near > margin {
             WindowVerdict::MoveBack { cm: whole_cm(too_near) }

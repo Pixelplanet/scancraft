@@ -23,7 +23,7 @@
 
 use crate::voxel_index::{CellMap, Reader, VoxelIndex};
 use crate::fusion::on_carve_threads;
-use crate::still::{PartWindow, StillLimit, StillThings};
+use crate::still::{PartWindow, StillLimit, StillOut, StillThings};
 use crate::voxel_map::Surfel;
 use glam::Vec3;
 use rayon::prelude::*;
@@ -371,6 +371,15 @@ impl SurfaceModel {
     /// far out the part was seen about it, for the hint while the pass runs.
     pub(crate) fn part_window(&self) -> Option<PartWindow> {
         self.still.part_window(self.stand)
+    }
+
+    /// Whether what stands still is left out where the scanner stood in the last inserted frame.
+    pub(crate) fn still_out(&self) -> StillOut {
+        match self.still.limit(self.stand) {
+            None => StillOut::Stays,
+            Some(_) if self.stands_mixed => StillOut::LeftOutAtTheEnd,
+            Some(_) => StillOut::LeftOut,
+        }
     }
 
     /// Surfels not output because they stand still beside the part (as of the last [`refresh`](Self::refresh)).
