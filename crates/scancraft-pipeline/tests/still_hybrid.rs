@@ -520,8 +520,11 @@ fn dim_motion_without_colour_support_takes_back_the_stationary_start() {
     impl PoseEstimator for Background {
         fn name(&self) -> &'static str { "stationary background" }
         fn weak_turntable_print(&self) -> bool { true }
-        fn estimate(&mut self, _: &SensorFrame, _: &FrameGeometry, _: &Transform) -> Option<PoseHint> {
-            Some(PoseHint { pose: Transform::default(), kind: HintKind::Fixed })
+        fn estimate(&mut self, f: &SensorFrame, _: &FrameGeometry, _: &Transform) -> Option<PoseHint> {
+            // A trial that drifts past 20° without picture support must stay out.
+            let radians = if f.frame_index >= 6 { 0.45 } else { 0. };
+            let pose = Transform::from_rotation_translation(glam::Quat::from_rotation_z(radians), glam::Vec3::ZERO);
+            Some(PoseHint { pose, kind: HintKind::Fixed })
         }
     }
 
@@ -543,6 +546,9 @@ fn dim_motion_without_colour_support_takes_back_the_stationary_start() {
             pixel.fill(value as u8);
         }
         let status = p.process(&f, &mut tracker).unwrap();
+        if warned {
+            assert!(status.out_of_range.is_some(), "unverified trial released");
+        }
         if let Some(reason) = status.out_of_range {
             assert!(reason.follows_still && reason.weak_print);
             assert_eq!(status.state, TrackingState::Lost);

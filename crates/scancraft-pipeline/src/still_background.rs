@@ -316,7 +316,10 @@ impl StillBackground {
             keyframe.map(|id| (frame.frame_index, id)),
         )?;
         h.follows = true;
-        h.stands = Some(None);
+        // This is a print contradiction, not evidence that the object
+        // was out of range. A drifting trial can itself accumulate 20°.
+        // Require picture agreement, as for Behind, before admitting it.
+        h.stands = None;
         Some(keys)
     }
 

@@ -41,3 +41,15 @@ An initial fit from generic optical flow was unreliable, including no usable fit
 | A3 | 22 | 0.56 | 32.43 | 67.35 / 134.56 | 4.14 |
 | A4 | 20 | 0.51 | 24.89 | 51.85 / 103.66 | 4.16 |
 | B1 | 13 | 0.31 | 38.85 | 82.83 / 164.38 | 4.23 |
+
+## 2. When picture motion contradicts the pose
+
+A weak colour frame alone does nothing. On a Hybrid Color turntable pass with no platter or object volume, a tracker that has demonstrated it can hold the shape, a fixed colour hint or a reliable depth-backed colour anchor prevents this extra check. A colour prior with little current depth may still be following the background. Normal tracking and the existing notice continue.
+
+Variant B samples about once per second. It compares 11×11 patches across the central half of the quarter-resolution image. At least 12 textured patches spanning one sixth of both image dimensions have to agree, at least half the moving votes, each with a substantially smaller squared difference than at zero displacement. A shift needs at least two pixels. Three successive intervals with no reversal are required. A gap over 1.6 s breaks the chain. The pose must stay within 1.25° and within 3 mm at a point 300 mm ahead throughout the run. This last point only measures pose change. No axis, speed or picture shift supplies any pose.
+
+On contradiction the worker takes back the interval's keyframes and pictures and enters the existing lost and trial-recovery path. The warning says that too little print is visible and suggests adding light. A moving background that fills much of the picture could still imitate this signature. A blank object against a blank background gives no motion evidence. I cannot guarantee that all scenes are distinguishable.
+
+B left the first depth-only frame on A3, A4 and B1 because the first picture arrived later. C includes that short stationary lead-in in the rollback. Once pictures have started, a missing picture breaks the run. Earlier supported placements stay outside the rollback.
+
+This exposed a separate failure in C. The A4 recovery trial accumulated 20° of pose rotation even though its pictures had not confirmed the turn. The existing release for an out-of-range part admitted that trial, leaving 210,172 points. D requires the existing depth-backed picture agreement used for a scan falling behind the turn. A trial can still run, but its poses alone cannot unlock this hold. This changes only the new print warning.
