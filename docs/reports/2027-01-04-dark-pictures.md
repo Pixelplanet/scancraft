@@ -69,3 +69,50 @@ Each cell gives tracked frames / final fused points after dropping unproved tria
 | B1 | 194 / 23,270 | 194 / 23,270 | 56 / 17,080 | 56 / 0 | 56 / 0 | 56 / 0 |
 
 **The two jars pass by refusing the unsupported placement.** E first warned at 4.148 s on A3 and 4.525 s on A4, measured from the first processed frame. They stayed lost after that. No wrongly placed geometry remained. B1 warned at 4.574 s. A1 warned at 7.213 s and retained nothing. A2 still slips. At its last tracked frame the absolute rotation from the original pose was 29.78° (baseline 27.97°), against 46.06° of sticker motion from the first exposure. This comparison is approximate because depth starts before the first exposure and rotation magnitude alone does not check the axis. A2 is moving and has some colour support, so this stationary-pose test does not catch it.
+
+### Control passes
+
+Baseline, B and E all ran on these twelve inputs. The following values apply to all three. Every frame number, device time, pose component, state and keyframe assignment in the exported logs matched. This preserved 13,923 tracked frames out of 17,118 processed. The final point counts matched. Some intermediate counters for new and accumulated points differed. Cloud coordinates were not compared. C and D were diagnostic runs on the five unlit inputs only.
+
+Errors are the prior independent sticker evaluation at twelve locations around the object, in mm. Dashes mean no calibrated sticker reference was available here. Identical time and pose sequences imply the same errors against any fixed reference for those inputs. The two difficult controls keep their pre-existing losses.
+
+| Input | Tracked / frames | Median / p95 | Final points |
+|---|---:|---:|---:|
+| C2 | 1211 / 1211 | 0.5495 / 2.3442 | 52365 |
+| C3 | 859 / 859 | 1.3076 / 2.0693 | 60930 |
+| C60 | 892 / 892 | 0.4152 / 0.6130 | 94829 |
+| F2 | 1320 / 1320 | — | 128114 |
+| F3 | 1037 / 1037 | — | 795758 |
+| F75 | 1211 / 1211 | — | 120787 |
+| turn1 | 778 / 2647 | — | 650203 |
+| turn2 | 1202 / 2528 | — | 117418 |
+| XC | 1087 / 1087 | 0.8909 / 1.9730 | 89006 |
+| XCs | 1298 / 1298 | 0.6627 / 1.6009 | 78640 |
+| XF | 1353 / 1353 | — | 94089 |
+| XFs | 1675 / 1675 | — | 86235 |
+
+### Timing
+
+Medians in ms from separate release runs, baseline → E. Detector includes greyscale conversion and feature description. Colour is the logged colour estimate. Whole frame includes all processing, including the sampled motion check. Paired columns are the median of E minus baseline on corresponding device timestamps. Offline probes timed detection before recording statistics. The runs used the same instrumentation. Background load was uncontrolled.
+
+| Input | Detector | Colour | Paired colour Δ | Whole frame | Paired frame Δ |
+|---|---:|---:|---:|---:|---:|
+| C2 | 4.79 → 4.90 | 11.63 → 11.70 | 0.06 | 52.60 → 52.50 | -0.30 |
+| C3 | 5.05 → 5.05 | 11.68 → 11.73 | 0.08 | 55.10 → 55.90 | 1.20 |
+| C60 | 4.47 → 4.57 | 10.79 → 10.90 | 0.01 | 53.80 → 53.30 | -0.50 |
+| A1 | 4.96 → 4.81 | 8.28 → 8.04 | -0.24 | 40.70 → 40.00 | -0.80 |
+| A2 | 4.84 → 4.58 | 8.73 → 8.39 | -0.41 | 44.90 → 44.00 | -0.10 |
+| A3 | 5.16 → 6.54 | 8.44 → 9.79 | 1.31 | 43.20 → 39.30 | -1.90 |
+| A4 | 5.21 → 5.50 | 8.89 → 10.46 | 1.34 | 40.60 → 44.00 | 1.80 |
+| B1 | 5.02 → 5.05 | 8.69 → 8.81 | 0.12 | 45.60 → 44.00 | -1.90 |
+| F2 | — | — | — | 45.10 → 44.70 | -0.40 |
+| F3 | — | — | — | 50.20 → 50.00 | -0.40 |
+| F75 | — | — | — | 47.90 → 47.40 | -0.40 |
+| turn1 | 4.68 → 4.81 | 8.26 → 8.91 | 0.41 | 46.10 → 46.90 | 0.70 |
+| turn2 | 5.21 → 5.47 | 9.74 → 10.39 | 0.61 | 54.20 → 57.05 | 2.70 |
+| XC | 6.04 → 6.19 | 11.75 → 12.17 | 0.41 | 55.30 → 56.90 | 1.80 |
+| XCs | 5.77 → 5.90 | 11.88 → 11.98 | 0.04 | 52.95 → 52.70 | -0.50 |
+| XF | — | — | — | 49.00 → 48.10 | -0.90 |
+| XFs | — | — | — | 44.00 → 45.30 | 1.20 |
+
+The largest increase in detector median was 1.38 ms and in colour-estimate median 1.57 ms. The largest paired whole-frame median increase was 2.70 ms. These meet the 3 ms picture budget. Subtracting separate whole-frame medians instead gives +3.40 ms on A4, above 3 ms by that measure. This is not a guarantee of live throughput. Several whole-frame medians already exceeded the 47 ms picture interval on the baseline and still do.
