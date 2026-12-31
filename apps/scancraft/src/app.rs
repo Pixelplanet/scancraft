@@ -3977,11 +3977,16 @@ impl ScanCraftApp {
             }
             if u.rgb_keyframes_voided || !u.rgb_keyframes_dropped.is_empty() || !u.rgb_keyframes.is_empty() {
                 if let Some(pass) = self.active_pass.and_then(|id| self.passes.iter_mut().find(|p| p.id == id)) {
+                    // Scope drops and voids to the current session (`[pictures_before..]`),
+                    // never erasing earlier sessions of a continued pass whose device keys can collide.
+                    let pictures_before = pass
+                        .meta
+                        .capture
+                        .as_ref()
+                        .and_then(|c| c.lock().ok())
+                        .map_or(0, |l| l.pictures_before);
                     if u.rgb_keyframes_voided {
-                        // The still-background hold released with nothing kept: the world frame
-                        // started over, and every colour keyframe taken so far belongs to the
-                        // ended frame (at its old pose it would be projected onto the new model).
-                        pass.rgb_keyframes.clear();
+                        pass.rgb_keyframes.truncate(pictures_before);
                         // Nothing of the pass is left, so nothing of it is shown.
                         if pass.layer.retain(|_| false) {
                             self.next_generation += 1;
@@ -3989,7 +3994,12 @@ impl ScanCraftApp {
                         }
                     }
                     if !u.rgb_keyframes_dropped.is_empty() {
-                        pass.rgb_keyframes.retain(|k| !u.rgb_keyframes_dropped.contains(&(k.timestamp_ms, k.depth_frame_index)));
+                        let mut i = 0usize;
+                        pass.rgb_keyframes.retain(|k| {
+                            let keep = i < pictures_before || !u.rgb_keyframes_dropped.contains(&(k.timestamp_ms, k.depth_frame_index));
+                            i += 1;
+                            keep
+                        });
                         for (i, k) in pass.rgb_keyframes.iter_mut().enumerate() {
                             k.id = i as _;
                         }
@@ -23748,6 +23758,44 @@ pub(crate) mod tests {
         assert_eq!(pass.layer.len(), 300);
         assert_ne!(pass.layer.generation, old_generation, "removing the old points invalidates the uploaded layer");
         assert_eq!((pass.layer.generation, app.next_generation), (old_next + 1, old_next + 1));
+    }
+
+    /// Review 3 #7: Continue Pass must scope `rgb_keyframes_dropped` and `rgb_keyframes_voided` to
+    /// the current session (`pictures[pictures_before..]`), never erasing earlier sessions' pictures
+    /// even when device timestamps and frame indices restart.
+    #[test]
+    fn still_background_picture_drops_and_voids_stay_inside_the_current_session() {
+        let mut app = app();
+        let tx = start_view_capture(&mut app, 1);
+        let keys = |app: &ScanCraftApp| -> Vec<(u64, u64)> {
+            app.passes
+                .iter()
+                .find(|p| p.id == 1)
+                .unwrap()
+                .rgb_keyframes
+                .iter()
+                .map(|k| (k.timestamp_ms, k.depth_frame_index))
+                .collect()
+        };
+        {
+            let pass = app.passes.iter_mut().find(|p| p.id == 1).unwrap();
+            // Session 0 kept two pictures with keys (100, 100) and (200, 200); Session 1 restarted
+            // its device counters and produced colliding key (100, 100) plus (300, 300).
+            pass.rgb_keyframes = vec![audit::picture(100, 100), audit::picture(200, 200), audit::picture(100, 100), audit::picture(300, 300)];
+            let log = pass.meta.capture.get_or_insert_with(crate::capture::CaptureLog::shared);
+            log.lock().unwrap().pictures_before = 2;
+        }
+        // Dropping Session 1's (100, 100) must leave Session 0's colliding (100, 100) untouched.
+        tx.try_send(ScanUpdate { rgb_keyframes_dropped: vec![(100, 100)], ..Default::default() }).unwrap();
+        app.poll_updates(&egui::Context::default());
+        assert_eq!(keys(&app), vec![(100, 100), (200, 200), (300, 300)]);
+        assert_eq!(app.passes.iter().find(|p| p.id == 1).unwrap().rgb_keyframes.iter().map(|k| k.id).collect::<Vec<_>>(), vec![0, 1, 2]);
+
+        // Voiding Session 1 must truncate only back to `pictures_before`, preserving Session 0.
+        tx.try_send(ScanUpdate { rgb_keyframes_voided: true, rgb_keyframes: vec![audit::picture(400, 400)], ..Default::default() }).unwrap();
+        app.poll_updates(&egui::Context::default());
+        assert_eq!(keys(&app), vec![(100, 100), (200, 200), (400, 400)]);
+        assert_eq!(app.passes.iter().find(|p| p.id == 1).unwrap().rgb_keyframes.iter().map(|k| k.id).collect::<Vec<_>>(), vec![0, 1, 2]);
     }
 
     #[test]
