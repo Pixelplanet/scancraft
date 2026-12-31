@@ -888,7 +888,7 @@ pub async fn scan_worker_in(
             carried_still_background.drain(&mut pipeline, &mut carried_points, &mut carried_rgb_keyframes);
             // Dropping an unproven trial can void the colour keyframes without producing points.
             if !carried_points.is_empty() || !carried_keyframes.is_empty() || carried_still_background.needs_update(&carried_rgb_keyframes) {
-                let _ = ui.try_send(ScanUpdate {
+                let update = ScanUpdate {
                     turntable_state: pipeline.turntable_state(),
                     new_points: std::mem::take(&mut carried_points),
                     keyframes: std::mem::take(&mut carried_keyframes),
@@ -897,7 +897,15 @@ pub async fn scan_worker_in(
                     rgb_keyframes_voided: std::mem::take(&mut carried_still_background.rgb_voided),
                     rgb_keyframes_dropped: std::mem::take(&mut carried_still_background.rgb_dropped),
                     ..Default::default()
-                });
+                };
+                if let Err(mpsc::error::TrySendError::Full(update)) = ui.try_send(update) {
+                    carried_points = update.new_points;
+                    carried_keyframes = update.keyframes;
+                    carried_rgb_keyframes = update.rgb_keyframes;
+                    carried_still_background.discarded = update.still_background_discarded;
+                    carried_still_background.rgb_voided |= update.rgb_keyframes_voided;
+                    carried_still_background.rgb_dropped = update.rgb_keyframes_dropped;
+                }
             }
         };
         let Some(FeedFrame { mut frame, prepared, host_ms, received }) = next else {
