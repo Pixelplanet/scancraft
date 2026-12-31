@@ -116,3 +116,12 @@ Medians in ms from separate release runs, baseline → E. Detector includes grey
 | XFs | — | — | — | 44.00 → 45.30 | 1.20 |
 
 The largest increase in detector median was 1.38 ms and in colour-estimate median 1.57 ms. The largest paired whole-frame median increase was 2.70 ms. These meet the 3 ms picture budget. Subtracting separate whole-frame medians instead gives +3.40 ms on A4, above 3 ms by that measure. This is not a guarantee of live throughput. Several whole-frame medians already exceeded the 47 ms picture interval on the baseline and still do.
+
+## Release verification of E
+
+All tests were release builds with discovery excluded. The app ran with 12 test threads as requested. Builds and replays ran one at a time, waiting for the main session's reservations. No live scanner, capture window or interactive UI test ran. I verified the warning from the pipeline status and log and checked the two UI branches in source.
+
+- Color passed 37 tests including the new dim-print, brightness equivalence and noise checks. SLAM passed 303 with 11 ignored.
+- Pipeline passed 299 with 43 ignored and one failure. All 21 colour-geometry tests, nine mock Hybrid tests, 20 mock turntable tests and all 17 still-background, Hybrid notice and still-things tests passed. This includes the new test of a stationary start followed by a trial that rotates without picture proof. The unit tests cover pauses in evidence, reversal, honest turns, jitter and the initial depth-only keyframe.
+- The one pipeline failure is the existing handheld after-pass HH_PRINT test. P95 still goes from 1.646 to 0.886 mm against the required 0.823 mm, exactly as in the [previous patch comparison](2026-12-31-check-order.md). The later assertions in that test did not run. I kept its patch and threshold unchanged.
+- App passed 1,368 unit tests, ignored 43 and filtered two. Seven timed out waiting for simulated capture under load. All seven passed serially in the same binary without limit changes. The integration test passed. There was no second full parallel run. The app test build warned about an existing unused mut in window_hint_tests.rs on the starting revision.
