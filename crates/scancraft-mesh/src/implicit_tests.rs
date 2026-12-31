@@ -920,6 +920,34 @@ fn strays_close_behind_a_rough_surface_are_not_meshed() {
     assert!(was > 0.1 && now < 0.06, "{now} of the surface too low, {was} without the stray test");
 }
 
+/// The "Suppress scan artefacts" switch reaches the stray pass of the field: with it off, nothing
+/// 0.4-1.6 mm behind a rough surface is taken as a stray (and counted as one).
+#[test]
+fn the_stray_pass_follows_the_suppress_artefacts_switch() {
+    use crate::solid::tests_noise::{sheet, Gauss};
+    let mut rng = Gauss(41);
+    // A rough top with a 1 mm wide groove, 0.8 mm deep, whose floor lies where strays do.
+    let mut points = sheet(|x, _| if (19.5..20.5).contains(&x) { -0.8 } else { 0.0 }, 40.0, 0.4, 0.12, 1.0, &mut rng);
+    points.extend(sheet(|_, _| -3.0, 40.0, 0.4, 0.12, -1.0, &mut rng));
+    let cloud = cloud_of(&points);
+    let run = |config: &SurfaceConfig| reconstruct(&cloud, config);
+    let (_, on) = run(&SurfaceConfig { cell_mm: 0.7, ..Default::default() });
+    let (off_mesh, off) = run(&SurfaceConfig { cell_mm: 0.7, drop_strays: false, ..Default::default() });
+    // The same as the pass skipped by the trace.
+    let ((skipped_mesh, skipped), _) = trace::run(&["field: strays"], || run(&SurfaceConfig { cell_mm: 0.7, ..Default::default() }));
+    eprintln!("strays dropped: on {} / off {} / skipped {}; removed in all {} / {} / {}", on.dropped_strays, off.dropped_strays, skipped.dropped_strays, on.removed_outliers, off.removed_outliers, skipped.removed_outliers);
+    assert!(on.dropped_strays > 0, "the default drops no strays at noise {}: {:?}", on.layer_noise_mm, on);
+    assert!(on.removed_outliers >= on.dropped_strays, "the strays are part of the removed points");
+    assert_eq!(off.dropped_strays, 0);
+    assert_eq!(off.removed_outliers, skipped.removed_outliers);
+    assert_eq!(off_mesh.vertices.len(), skipped_mesh.vertices.len());
+    assert!(off_mesh.vertices.iter().zip(&skipped_mesh.vertices).all(|(a, b)| a.position == b.position), "the switch is not the skipped pass");
+    // What of the groove floor is meshed, for the report (not asserted: the other passes may take it).
+    let (on_mesh, _) = run(&SurfaceConfig { cell_mm: 0.7, ..Default::default() });
+    let floor = |m: &crate::Mesh| m.vertices.iter().filter(|v| (19.8..20.2).contains(&v.position[0]) && v.position[1] > 5.0 && v.position[1] < 35.0 && v.position[2] < -0.5 && v.position[2] > -1.2).count();
+    eprintln!("groove floor vertices: switch on {}, off {}", floor(&on_mesh), floor(&off_mesh));
+}
+
 /// A dense High-Detail scan with very high noise (0.35 mm at 0.39 mm pitch) must not expand its
 /// support radius to 14x noise (~4.9 mm), which flattens curvature and shifts the outer surface
 /// outward.

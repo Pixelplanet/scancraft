@@ -385,6 +385,18 @@ pub(crate) fn make_solid(input: project_ops::SolidInput, job: SolidJob) -> Resul
     Ok(solid)
 }
 
+/// The surface settings Reconstruct runs with: "Suppress scan artefacts" also reaches the field's
+/// own stray pass (points 0.4-1.6 mm behind a rough surface), not only the rim peeling.
+pub(crate) fn reconstruct_config(s: &Settings) -> scancraft_mesh::SurfaceConfig {
+    scancraft_mesh::SurfaceConfig { cell_mm: s.mc_cell_mm, detail: s.mesh_smoothness, peel_rims: s.mesh_suppress_artefacts, drop_strays: s.mesh_suppress_artefacts, ..Default::default() }
+}
+
+/// The "stray points dropped" of the Reconstruct message: what the preparation took (laser
+/// strays, points off the surface, ghost layers) and what the field's own stray pass took.
+pub(crate) fn stray_points_dropped(prep: &scancraft_mesh::PrepareReport, stats: &scancraft_mesh::SurfaceStats) -> usize {
+    prep.dropped_laser_strays + prep.dropped_off_surface + prep.dropped_ghosts + stats.dropped_strays
+}
+
 /// The status line after Make Solid.
 ///
 /// `close_tunnels` is whether "Close tunnels" was on for this run: the message tells the user what
@@ -6001,7 +6013,7 @@ impl ScanCraftApp {
             Tool::Reconstruct => {
                 let input = self.working_cloud();
                 let source = Some(self.working_mesh_source());
-                let config = scancraft_mesh::SurfaceConfig { cell_mm: s.mc_cell_mm, detail: s.mesh_smoothness, peel_rims: s.mesh_suppress_artefacts, ..Default::default() };
+                let config = reconstruct_config(&s);
                 let smoother = (s.mesh_auto_smooth > 0).then(|| smoother(s.mesh_auto_smooth, s.smooth_keep_edges));
                 let prepare = scancraft_mesh::PrepareConfig { suppress_artefacts: s.mesh_suppress_artefacts, remove_markers: s.mesh_remove_markers, ..Default::default() };
                 // The passes' listed markers, found on their surfaces in the job (as Make Solid does).
@@ -6033,7 +6045,7 @@ impl ScanCraftApp {
                         thousands(analysis.triangle_count),
                         stats.point_spacing_mm,
                         stats.support_radius_mm,
-                        match prep.dropped_laser_strays + prep.dropped_off_surface + prep.dropped_ghosts {
+                        match stray_points_dropped(&prep, &stats) {
                             0 => String::new(),
                             n => format!(" · {} stray points dropped", thousands(n)),
                         },
@@ -14023,6 +14035,21 @@ pub(crate) mod tests {
         assert!(text.ends_with("on the surface + found)"), "all of the label is laid out, not cut: {text:?}");
         let one_line = scancraft_ui::Tokens::get().form_checkbox_height;
         assert!(size.y > one_line, "the label wraps onto further lines in the {width} pt column ({size:?}, one row {one_line})");
+    }
+
+    /// The "Suppress scan artefacts" switch reaches the field's stray pass, and what that pass took
+    /// is part of the "stray points dropped" of the Reconstruct message (review mesh-1).
+    #[test]
+    fn suppress_artefacts_reaches_the_surface_stray_pass_and_its_count() {
+        let mut s = Settings::default();
+        assert!(s.mesh_suppress_artefacts);
+        assert!(reconstruct_config(&s).drop_strays && reconstruct_config(&s).peel_rims);
+        s.mesh_suppress_artefacts = false;
+        assert!(!reconstruct_config(&s).drop_strays && !reconstruct_config(&s).peel_rims, "off means off for both");
+        let prep = scancraft_mesh::PrepareReport { dropped_laser_strays: 10, dropped_off_surface: 20, dropped_ghosts: 30, ..Default::default() };
+        let stats = scancraft_mesh::SurfaceStats { dropped_strays: 400, removed_outliers: 450, ..Default::default() };
+        assert_eq!(stray_points_dropped(&prep, &stats), 460, "the field's strays add to the preparation's");
+        assert_eq!(stray_points_dropped(&prep, &Default::default()), 60);
     }
 
     #[test]
