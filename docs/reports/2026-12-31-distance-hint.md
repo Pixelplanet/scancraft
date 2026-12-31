@@ -35,7 +35,10 @@ Scanner crate (simulated part and scanner): too near, too far, fits (three place
 during the pass (said after 22 degrees, gone after the move). App (simulator): the same through a whole capture, the texts, handheld silent.
 
 ## Not done
-No live scan with it yet. A part that fills no 12 angles at its widest height (a thin arm) counts with what is next to it.
+No live scan with it yet. **It speaks only while the platter cannot be seen** (`TurntableState::NoSupport`) and "Leave out what stands
+still" is on, because only those frames are looked at (`pipeline/src/lib.rs`, `set_leave_out_still`): with a platter the scanner sees, a
+near limit of 300 mm that cut 28 % of the simulated scene away was not mentioned (checked in the window). Next: look at the frames of
+every turntable pass for the hint, without leaving anything out. A part that fills no 12 angles at its widest height (a thin arm) counts with what is next to it.
 
 (Started by GLM-5.3 in a cloud sandbox, which took the distance to the axis instead of the depth and never took the message back; both
 corrected here.)
