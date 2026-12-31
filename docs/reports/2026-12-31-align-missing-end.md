@@ -153,14 +153,14 @@ Every one is wrong before and after, with the right placement proposed both time
 2. **Met** with the switch off (the default): all 17 ignored `real_data*` tests pass with real run times,
    limits unchanged, and their logs are the same as on `6de4ef1c` apart from the times. With the switch on
    they pass too, but see section 5 for what their limits do not catch.
-3. **Met with the switch off:** nothing new runs, and the nine and the twelve give the same poses to the
-   bit. **Not met with it on**, see section 5.
+3. **Met with the switch off:** nothing new runs, the nine and the twelve give the same poses to the bit,
+   and all 640 results of the sweep equal those of `6de4ef1c` (everything but the run time). **Not met with it on**, see section 5.
 4. **Met with the switch off.** **Not met with it on**, see section 6.
 5. **Met.** The nine and the twelve, each run twice with the switch on under load: the same bits.
 
 ## 5. What switching it on costs
 
-The sweep of `examples/align_honest`, 960 cases, 640 results (pairs, and both placed passes of the
+The sweep of `examples/align_honest` on the 480 cases of 2.10 (ids 240-479 of both series), 640 results (pairs, and both placed passes of the
 three-scan cases). "Right" here is the report tool's 1 degree and 1.5 mm.
 
 | Results | Off (as `6de4ef1c`) | On |
