@@ -487,6 +487,21 @@ pub fn session_configs(record: &CaptureRecord) -> Vec<ScanConfig> {
         .collect()
 }
 
+/// The scan config that says which rules a run of this pass follows: `meta.scan_config`, except
+/// that a pass an earlier Track Again replaced with an object-only result names handheld (the
+/// object was cut out by its mask, not by a turntable's volume) although it was scanned on a
+/// turntable: its turntable mode comes from the recording's last session (track-again-1), so the
+/// still-background rules are on for the next run without the object.
+pub fn scan_config_of(record: &CaptureRecord, meta: &PassMeta) -> ScanConfig {
+    let mut config = meta.scan_config.clone();
+    if meta.tracked_again.as_ref().is_some_and(|t| t.object.is_some()) {
+        if let Some(last) = session_configs(record).last() {
+            config.turntable_mode = last.turntable_mode;
+        }
+    }
+    config
+}
+
 // ---------------------------------------------------------------------- the recording
 
 /// What is wrong with a pass's recording. Each of the lists takes Replace away.
@@ -894,6 +909,10 @@ impl Coverage {
 /// A finished run: a proposal.
 pub struct TrackResult {
     pub options: Options,
+    /// The scan config the run's rules came from (`scan_config_of`; not the pass's own when an
+    /// earlier Track Again replaced it with an object-only result), the base of the new pass's
+    /// own config (track-again-1).
+    pub scan_config: ScanConfig,
     /// In the old pass's frame when `link` holds, else in a frame of its own.
     pub tracker: Tracker,
     pub points: Vec<scancraft_core::Point3D>,
@@ -941,7 +960,7 @@ impl TrackResult {
     /// The new pass's settings: they must describe this run, because opening the project makes the
     /// tracker again from them.
     pub fn meta(&self, old: &PassMeta) -> PassMeta {
-        let mut config = self.options.config(&old.scan_config);
+        let mut config = self.options.config(&self.scan_config);
         config.turntable_mode = self.motion.unwrap_or(config.turntable_mode);
         // The model is on the turntable, as after a switch while capturing, or no longer is.
         let track_basis = if self.found_turntable || self.options.object.is_some() {
@@ -1021,6 +1040,8 @@ pub fn run(input: RunInput, progress: &Progress) -> Result<TrackResult, String> 
         undecided_motion(&mut log.record);
     }
     let record = &log.record;
+    // The rules the run follows come from this, not from `meta.scan_config` alone (track-again-1).
+    let meta_config = scan_config_of(record, &meta);
     let recordings = check_recordings(record, &pass_dir);
     let gaps = LiveGaps::of(&log);
     let masks: Option<ObjectMasks> = match &options.object {
@@ -1049,15 +1070,15 @@ pub fn run(input: RunInput, progress: &Progress) -> Result<TrackResult, String> 
     // The rules a new pass would run with today, whatever the record names.
     let line_pieces = |o: &mut scancraft_pipeline::PipelineOptions| {
         o.marker_line_pieces =
-            scancraft_pipeline::marker_line_pieces_default(&options.config(&meta.scan_config));
-        o.hybrid_dots = scancraft_pipeline::hybrid_dots_default(scancraft_pipeline::one_layer_default(&options.config(&meta.scan_config)));
+            scancraft_pipeline::marker_line_pieces_default(&options.config(&meta_config));
+        o.hybrid_dots = scancraft_pipeline::hybrid_dots_default(scancraft_pipeline::one_layer_default(&options.config(&meta_config)));
         o.hybrid_movement = true;
-        o.wide_dots = scancraft_pipeline::wide_dots_default(&options.config(&meta.scan_config));
-        o.dot_place = scancraft_pipeline::dot_place_default(&options.config(&meta.scan_config));
-        o.leave_out_still = options.leave_out_still && scancraft_pipeline::leave_out_still_default(&options.config(&meta.scan_config));
+        o.wide_dots = scancraft_pipeline::wide_dots_default(&options.config(&meta_config));
+        o.dot_place = scancraft_pipeline::dot_place_default(&options.config(&meta_config));
+        o.leave_out_still = options.leave_out_still && scancraft_pipeline::leave_out_still_default(&options.config(&meta_config));
         // (Who asks for the shape alone does not want the pictures to judge it.)
-        let by_shape = options.shape_alone && options.tracking == TrackingMode::Feature && scancraft_pipeline::feature_with_pictures(&options.config(&meta.scan_config));
-        o.still_background = !by_shape && scancraft_pipeline::still_background_default(&options.config(&meta.scan_config));
+        let by_shape = options.shape_alone && options.tracking == TrackingMode::Feature && scancraft_pipeline::feature_with_pictures(&options.config(&meta_config));
+        o.still_background = !by_shape && scancraft_pipeline::still_background_default(&options.config(&meta_config));
     };
     let shape_alone = options.shape_alone && options.tracking == TrackingMode::Feature;
     let colour_geometry = scancraft_pipeline::ColourGeometryOptions::for_capture_version(if shape_alone {
@@ -1078,7 +1099,7 @@ pub fn run(input: RunInput, progress: &Progress) -> Result<TrackResult, String> 
         force_no_support: hide_platter,
         pipeline: Some(&line_pieces),
         colour_geometry: Some(colour_geometry),
-        one_layer: Some(scancraft_pipeline::one_layer_default(&options.config(&meta.scan_config))),
+        one_layer: Some(scancraft_pipeline::one_layer_default(&options.config(&meta_config))),
         config: Some(&change),
         window: options.window,
         window_moved: options.window_moved,
@@ -1170,7 +1191,7 @@ pub fn run(input: RunInput, progress: &Progress) -> Result<TrackResult, String> 
         let world_start = tracker.world_start_keyframe_id();
         // The run's own model is not needed any more: not both at once in memory.
         drop(tracker);
-        let config = options.config(&meta.scan_config);
+        let config = options.config(&meta_config);
         let fresh = PassMeta::new(config.clone(), None, meta.start);
         tracker = Tracker::from_keyframes(
             crate::project::tracker_config(&config, meta.device.as_ref(), fresh.dense_marker_fusion, fresh.one_layer_fusion),
@@ -1250,6 +1271,7 @@ pub fn run(input: RunInput, progress: &Progress) -> Result<TrackResult, String> 
     }
     Ok(TrackResult {
         options,
+        scan_config: meta_config,
         old: old_counts(&meta, &log, old_points.len()),
         sessions: record.captures.len() as u32,
         new: Counts {

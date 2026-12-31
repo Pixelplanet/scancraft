@@ -377,7 +377,7 @@ fn comparison(app: &mut ScanCraftApp, ui: &mut egui::Ui) -> Option<Press> {
         r.new.used,
         r.new.used < r.old.used && object.is_none(),
     );
-    pair(ui, "Lost", r.old.lost, r.new.lost, false);
+    pair(ui, "Lost", r.old.lost, r.new.lost, r.new.lost > r.old.lost && object.is_none());
     if r.still_background_frames > 0 {
         let distance = r.still_background_distance_mm.map_or(String::new(), |d| format!(" The last held frame stood {d:.0} mm away."));
         kit::status_row(

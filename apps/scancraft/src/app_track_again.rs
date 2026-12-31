@@ -1448,7 +1448,17 @@ fn left_pass(root: &Path, id: u32) -> Result<RunInput, String> {
         .filter(|r| scancraft_io::fsutil::is_safe_relative(r))
         .map(|r| format!("{}/{r}", scancraft_io::project::pass_dir(id)));
     meta.capture = Some(Arc::new(Mutex::new(log.clone())));
-    let options = Options::recorded(&first);
+    // The user's setting when the recording was captured: a recovery keeps it (track-again-3).
+    // The settings of a session from before the rule do not name it: the rule is on then.
+    let settings = log
+        .record
+        .captures
+        .first()
+        .map(|c| &c.settings)
+        .filter(|s| !s.is_null())
+        .unwrap_or(&log.record.settings);
+    let leave_out_still = settings.get("leave_out_still").and_then(serde_json::Value::as_bool).unwrap_or(true);
+    let options = Options { leave_out_still, ..Options::recorded(&first) };
     Ok(RunInput {
         id,
         log,
