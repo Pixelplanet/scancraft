@@ -12,6 +12,7 @@ pub mod depth_timing;
 pub mod dots;
 pub mod hybrid;
 pub mod parallel;
+mod continued;
 mod hold_return;
 mod picture_turn;
 mod place;
