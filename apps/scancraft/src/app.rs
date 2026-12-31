@@ -3395,6 +3395,10 @@ impl ScanCraftApp {
                         let new_world = pass.tracker.lock().is_ok_and(|t| !t.has_model() && t.keyframes().iter().all(|k| k.discarded));
                         if new_world {
                             pass.rgb_keyframes.clear();
+                            if let Ok(mut t) = pass.tracker.lock() {
+                                t.mark_world_start();
+                                pass.meta.world_start_keyframe_id = pass.meta.world_start_keyframe_id.max(t.world_start_keyframe_id());
+                            }
                         }
                     }
                     // The capture is a step of the undo history (a marker map capture keeps no pass).
@@ -4594,6 +4598,21 @@ impl ScanCraftApp {
         if let Some(why) = self.passes.iter().find(|p| p.id == pass).and_then(|p| p.cleaning_unread()) {
             self.say(Tone::Warning, why);
             return;
+        }
+        if !discarded {
+            let world_start = self
+                .passes
+                .iter()
+                .find(|p| p.id == pass)
+                .map(|p| {
+                    let from_tracker = p.tracker.lock().map_or(0, |t| t.world_start_keyframe_id());
+                    p.meta.world_start_keyframe_id.max(from_tracker)
+                })
+                .unwrap_or(0);
+            if frame < world_start {
+                self.say(Tone::Warning, "Cannot restore this frame: it belongs to an earlier start of the scan");
+                return;
+            }
         }
         let Some(tracker) = self.passes.iter().find(|p| p.id == pass).map(|p| p.tracker.clone()) else { return };
         let verb = if discarded { "Discarded" } else { "Restored" };
@@ -6904,6 +6923,7 @@ impl ScanCraftApp {
             // The full fused copy already reflects any pending still limit.
             let _ = tracker.take_still_limit();
             pass.keyframes = KeyframeInfo::list(&tracker);
+            pass.meta.world_start_keyframe_id = pass.meta.world_start_keyframe_id.max(tracker.world_start_keyframe_id());
             if !pass.is_fixed() && pass.edit.is_none() {
                 let pitch = pass.meta.scan_config.accuracy.point_pitch_mm();
                 let kf_key = (!tracker.keyframes().is_empty()).then(|| isolation::tracker_identity(&tracker, pass.meta.table_cut.as_ref(), pitch));
@@ -23796,6 +23816,53 @@ pub(crate) mod tests {
         app.poll_updates(&egui::Context::default());
         assert_eq!(keys(&app), vec![(100, 100), (200, 200), (400, 400)]);
         assert_eq!(app.passes.iter().find(|p| p.id == 1).unwrap().rgb_keyframes.iter().map(|k| k.id).collect::<Vec<_>>(), vec![0, 1, 2]);
+    }
+
+    /// notice-core #5: frames taken out before a world-frame restart (`start_over`) belong to an
+    /// ended world frame; `set_frame_discarded(..., false)` must refuse to restore them while
+    /// still allowing restore of frames from the present world.
+    #[test]
+    fn cannot_restore_a_frame_from_before_a_world_restart() {
+        let mut app = app();
+        add_pass(&mut app, 1, AlignState::Reference);
+        let kf = |id: u64, discarded: bool| scancraft_slam::KeyframeData {
+            id,
+            pose: Transform::default(),
+            rmse_mm: 0.2,
+            visibility_conflict: 0.0,
+            new_points: 100,
+            discarded,
+            keyframe: true,
+            imu: None,
+            centroid: Vec3::new(5.0, 5.0, 1.0),
+            points: (0..100).map(|i| ([(i % 10) as f32, (i / 10) as f32, 1.0], [0, 0, 127])).collect(),
+            view: None,
+            registration: vec![([1.0, 2.0, 1.0], [0, 0, 127])],
+            coarse_voxels: Some(8),
+            leave_out_still: false,
+        };
+        {
+            let pass = app.passes.iter_mut().find(|p| p.id == 1).unwrap();
+            let mut tracker = scancraft_slam::Tracker::from_keyframes(
+                project::tracker_config(&pass.meta.scan_config, None, false, false),
+                vec![scancraft_slam::Keyframe::from_data(kf(2, true)), scancraft_slam::Keyframe::from_data(kf(5, true))],
+            );
+            tracker.set_world_start_keyframe_id(5);
+            pass.tracker = Arc::new(std::sync::Mutex::new(tracker));
+            pass.keyframes = KeyframeInfo::list(&pass.tracker.lock().unwrap());
+            pass.meta.world_start_keyframe_id = 5;
+        }
+        // Frame 2 is before world_start (5): restore must be refused without starting a job or recording undo.
+        app.set_frame_discarded(1, 2, false);
+        assert!(app.status.contains("earlier start"), "expected refusal message, got {:?}", app.status);
+        assert!(app.busy.is_none(), "a refused restore must not schedule a rebuild job");
+        assert!(app.passes[0].tracker.lock().unwrap().keyframes().iter().find(|k| k.id == 2).unwrap().discarded);
+
+        // Frame 5 belongs to the present world (>= 5): restore is allowed.
+        app.set_frame_discarded(1, 5, false);
+        assert!(app.busy.is_some(), "restoring a frame from the present world must schedule the rebuild");
+        wait_for_jobs(&mut app, Duration::from_secs(30));
+        assert!(!app.passes[0].tracker.lock().unwrap().keyframes().iter().find(|k| k.id == 5).unwrap().discarded);
     }
 
     #[test]

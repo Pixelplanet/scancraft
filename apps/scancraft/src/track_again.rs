@@ -972,6 +972,7 @@ impl TrackResult {
             object_set: false,
             // A run from the recording supersedes what Check Pass did to the frames.
             pass_checked: None,
+            world_start_keyframe_id: self.tracker.world_start_keyframe_id(),
             // (Those of the old poses.)
             unread: old.unread.iter().filter(|u| u.part != crate::app::unread::Part::Places).cloned().collect(),
             // (Values a later version wrote: not in place of those of this run.)
@@ -1166,6 +1167,7 @@ pub fn run(input: RunInput, progress: &Progress) -> Result<TrackResult, String> 
     if let Some(t) = link.transform().filter(|t| *t != Transform::default()) {
         let keyframes = moved_keyframes(&tracker, &t);
         let places = moved_places(&tracker, &t);
+        let world_start = tracker.world_start_keyframe_id();
         // The run's own model is not needed any more: not both at once in memory.
         drop(tracker);
         let config = options.config(&meta.scan_config);
@@ -1174,6 +1176,7 @@ pub fn run(input: RunInput, progress: &Progress) -> Result<TrackResult, String> 
             crate::project::tracker_config(&config, meta.device.as_ref(), fresh.dense_marker_fusion, fresh.one_layer_fusion),
             keyframes,
         );
+        tracker.set_world_start_keyframe_id(world_start);
         tracker.set_place_frames(places);
         move_pictures(&mut pictures, &t);
         move_markers(&mut markers, &t);

@@ -485,6 +485,10 @@ pub struct PassMeta {
     /// Parts of the saved pass that could not be read when the project was opened: a save keeps
     /// their files and entries (`crate::app::unread`).
     pub unread: Vec<UnreadPart>,
+    /// First keyframe id belonging to the present world frame (0 when the pass never started over).
+    /// Keyframes with smaller ids were stored in an ended world frame and cannot be restored into
+    /// this pass (`notice-core` #5).
+    pub world_start_keyframe_id: u64,
     /// Entries of the saved `scan_config` this version does not understand (made by a later one):
     /// written back as they are.
     pub kept_config: Vec<(String, serde_json::Value)>,
@@ -537,6 +541,7 @@ impl PassMeta {
             tracked_again: None,
             pass_checked: None,
             unread: Vec::new(),
+            world_start_keyframe_id: 0,
             kept_config: Vec::new(),
             scan_config,
         }
@@ -1525,6 +1530,10 @@ fn write_project(
                 other.insert(TURNTABLE_REGION_FIELD.to_string(), turntable_region_value(p.meta.turntable_region));
                 other.insert(TRACKED_AGAIN_FIELD.to_string(), p.meta.tracked_again.as_ref().and_then(|t| serde_json::to_value(t).ok()).unwrap_or_default());
                 other.insert(CHECKED_FIELD.to_string(), p.meta.pass_checked.as_ref().and_then(|t| serde_json::to_value(t).ok()).unwrap_or_default());
+                other.insert(
+                    WORLD_START_KEYFRAME_FIELD.to_string(),
+                    if p.meta.world_start_keyframe_id > 0 { p.meta.world_start_keyframe_id.into() } else { serde_json::Value::Null },
+                );
                 other
             },
         });
@@ -1818,6 +1827,7 @@ pub fn load_readable(path: &Path) -> Result<(StoredProject, Unread), String> {
                 marker_line_pieces: record.other.get(MARKER_LINE_PIECES_FIELD).and_then(|v| v.as_bool()).unwrap_or(false),
                 tracked_again: record.other.get(TRACKED_AGAIN_FIELD).and_then(|v| serde_json::from_value(v.clone()).ok()),
                 pass_checked: record.other.get(CHECKED_FIELD).and_then(|v| serde_json::from_value(v.clone()).ok()),
+                world_start_keyframe_id: record.other.get(WORLD_START_KEYFRAME_FIELD).and_then(|v| v.as_u64()).unwrap_or(0),
                 object_set: record.other.get(OBJECT_SET_FIELD).and_then(|v| v.as_bool()).unwrap_or(false)
                     && match edit.as_deref() {
                         Some(e) => record.other.get(OBJECT_SET_SURFACE_FIELD).and_then(|v| v.as_str()) == Some(surface_fingerprint(e).as_str()),
@@ -1961,6 +1971,10 @@ pub const MARKER_LINE_PIECES_FIELD: &str = "marker_line_pieces";
 /// The pass field that holds what the live mask's tracker model was made on
 /// ([`PassMeta::track_basis`]): `"scene"` or `"object"`. Optional; older files have none.
 pub const TRACK_BASIS_FIELD: &str = "track_basis";
+
+/// The pass field that holds the first keyframe id of the present world frame
+/// ([`PassMeta::world_start_keyframe_id`]), or `null`. Optional; older files have none.
+pub const WORLD_START_KEYFRAME_FIELD: &str = "world_start_keyframe_id";
 
 /// The pass field that holds a turntable pass's capture volume in the pass's own frame
 /// ([`PassMeta::turntable_region`]), or `null`. Optional; older files have none.
@@ -2274,6 +2288,7 @@ pub fn rebuild(mut stored: StoredPass) -> LoadedPass {
     let config = tracker_config(&stored.meta.scan_config, stored.meta.device.as_ref(), stored.meta.dense_marker_fusion, stored.meta.one_layer_fusion);
     let kfs = std::mem::take(&mut stored.keyframes).into_iter().map(Keyframe::from_data).collect();
     let mut tracker = Tracker::from_keyframes(config, kfs);
+    tracker.set_world_start_keyframe_id(stored.meta.world_start_keyframe_id);
     tracker.set_place_frames(std::mem::take(&mut stored.places));
     let own = match (&stored.edit, &stored.surface) {
         (Some(edit), _) => edit.points.clone(),

@@ -1233,7 +1233,8 @@ impl PassPipeline {
 
     /// The pass starts over on a new model: the region search, the pose estimator and the colour recorder
     /// belong to the scene that ended.
-    fn start_over(&mut self) {
+    fn start_over(&mut self, tracker: &mut Tracker) {
+        tracker.mark_world_start();
         self.depth.restart_region_search();
         if let Some(p) = self.pose.as_mut() {
             p.restart();
@@ -1379,7 +1380,7 @@ impl PassPipeline {
             // tracker re-localises in the kept model as before.
             let already_started_over = std::mem::take(&mut self.still_background_started_over_while_held);
             if !already_started_over && tracker.keyframes().iter().all(|k| k.discarded) {
-                self.start_over();
+                self.start_over(tracker);
                 log::info!("pipeline: the still-background hold released with nothing kept; the region search and the colour recorder start over");
             }
         }
@@ -1692,7 +1693,7 @@ impl PassPipeline {
         }
         follows.lost = 0;
         tracker.forget_keyframes(&ids);
-        self.start_over();
+        self.start_over(tracker);
         if let Some(sb) = self.still_background.as_mut() {
             sb.restart_turn();
         }
@@ -1719,7 +1720,7 @@ impl PassPipeline {
                 let taken = sb.take_pending_keyframes();
                 let kept = self.take_back(taken, tracker);
                 if !kept {
-                    self.start_over();
+                    self.start_over(tracker);
                     self.still_background_started_over_while_held = true;
                 }
                 status.state = TrackingState::Lost;
@@ -1748,7 +1749,7 @@ impl PassPipeline {
                 let first_taken = taken.first().map(|&(first, _)| first);
                 let kept = self.take_back(taken, tracker);
                 if !kept {
-                    self.start_over();
+                    self.start_over(tracker);
                 } else if let (Some(first), Some(p)) = (first_taken, self.pose.as_mut()) {
                     // Only the suffix was drawn at wrong poses. Keep earlier colour views and
                     // the estimator's pass-level state; an empty take-back touches nothing.

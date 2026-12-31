@@ -107,6 +107,12 @@ struct Pass {
     /// ... and how many stored frames were taken out for the user to restore.
     taken_out: usize,
     voided: usize,
+    /// First keyframe id belonging to the pass's final world frame (`Tracker::world_start_keyframe_id`).
+    world_start: u64,
+    /// All discarded keyframe ids left in the tracker.
+    discarded_ids: Vec<u64>,
+    /// All kept keyframe ids left in the tracker.
+    kept_ids: Vec<u64>,
 }
 
 /// Runs the frames as the live worker does.
@@ -137,6 +143,9 @@ fn run(mut p: PassPipeline, frames: &[SensorFrame]) -> Pass {
         pass.pictures.extend(p.take_new_rgb_keyframes().iter().map(|k| k.depth_frame_index));
     }
     p.flush_deferred(&mut t);
+    pass.world_start = t.world_start_keyframe_id();
+    pass.discarded_ids = t.keyframes().iter().filter(|k| k.discarded).map(|k| k.id).collect();
+    pass.kept_ids = t.keyframes().iter().filter(|k| !k.discarded).map(|k| k.id).collect();
     pass.kept = t.keyframes().iter().filter(|k| !k.discarded).map(|k| (stored[&k.id], k.pose)).collect();
     pass
 }
@@ -193,6 +202,11 @@ fn a_pass_that_starts_wrong_starts_over_until_its_poses_follow_the_part() {
     assert!(pass.again.is_some_and(|i| (51..=75).contains(&i)), "in step at {:?}", pass.again);
     assert!(worst(&pass, &m) < 1.0 && pass.kept.iter().all(|k| k.0 >= 50) && pass.kept.iter().any(|k| k.0 > 80), "{:?}", pass.kept);
     assert!(pass.voided > 0 && !pass.pictures.is_empty() && pass.pictures.iter().all(|&i| i >= 50));
+    // notice-core #5: every discarded keyframe from before start_over has id < world_start, and
+    // every kept keyframe of the new world has id >= world_start.
+    assert!(pass.world_start > 0 && !pass.discarded_ids.is_empty(), "start_over must record the world boundary");
+    assert!(pass.discarded_ids.iter().all(|&id| id < pass.world_start), "old-world frames {:?} must be < world_start {}", pass.discarded_ids, pass.world_start);
+    assert!(pass.kept_ids.iter().all(|&id| id >= pass.world_start), "new-world frames {:?} must be >= world_start {}", pass.kept_ids, pass.world_start);
     // Stopped before anything was proven: nothing stays.
     let stopped = run(lying(&m, 0..200, 0.45, true), &frames[..40]);
     assert!(stopped.noticed.is_some() && stopped.kept.is_empty(), "{:?}", stopped.kept);

@@ -798,6 +798,10 @@ pub struct Tracker {
     imu_at_pose: Option<Quat>,
     keyframes: Vec<Keyframe>,
     next_keyframe_id: u64,
+    /// First keyframe id belonging to the present world frame (0 when the pass never started over).
+    /// Keyframes with smaller ids were stored in an ended world frame and must not be restored
+    /// into this one.
+    world_start_keyframe_id: u64,
     /// After a re-location, the last confirmed pose and IMU orientation to fall back to if the
     /// next frame does not confirm it. Nothing is fused while this is set.
     unconfirmed: Option<(Transform, Option<Quat>)>,
@@ -978,6 +982,7 @@ impl Tracker {
             imu_at_pose: None,
             keyframes: Vec::new(),
             next_keyframe_id: 0,
+            world_start_keyframe_id: 0,
             unconfirmed: None,
             unconfirmed_by_colour: false,
             tentative_ms: None,
@@ -1678,6 +1683,24 @@ impl Tracker {
     /// Stored frames in capture order (discarded ones included, flagged).
     pub fn keyframes(&self) -> &[Keyframe] {
         &self.keyframes
+    }
+
+    /// Marks the tracker's next keyframe id as the start of a new world frame (after all earlier
+    /// frames were discarded and the pass started over). Older frames must not be restored into
+    /// this world frame.
+    pub fn mark_world_start(&mut self) {
+        self.world_start_keyframe_id = self.next_keyframe_id;
+    }
+
+    /// First keyframe id belonging to the present world frame (0 when the pass never started over).
+    pub fn world_start_keyframe_id(&self) -> u64 {
+        self.world_start_keyframe_id
+    }
+
+    /// Restores the saved [`world_start_keyframe_id`](Self::world_start_keyframe_id) when loading
+    /// or rebuilding a pass.
+    pub fn set_world_start_keyframe_id(&mut self, id: u64) {
+        self.world_start_keyframe_id = id;
     }
 
     /// Discards or restores one keyframe and rebuilds the model. Returns false for unknown ids.
