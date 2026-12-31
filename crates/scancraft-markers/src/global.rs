@@ -96,6 +96,15 @@ pub const JOIN_CASE2_RMS_FACTOR: f32 = 6.0;
 pub const JOIN_CASE2_ABS_MAX_MM: f32 = 0.6;
 /// Absolute cap of the case-2 side distance (both sides of a pair on the joined place), mm.
 pub const JOIN_CASE2_SIDE_MM: f32 = 1.0;
+/// Case 2, for a pair that case 1 judged and refused (the frames of both share at least
+/// [`JOIN_CASE1_SHARED_MIN`] other stickers): after the trial the two sides' mean places must lie
+/// within this many mm of each other, or within the baseline residual RMS when that is larger.
+/// Review markers-2: two stickers on opposite faces of a thin sheet are such pairs, and
+/// [`JOIN_CASE2_SIDE_MM`] lets 2 mm pass. One pair over the limit refuses all of them. Measured
+/// on simulated scenes (noise up to 0.3 mm): real loop doubles end up within about 0.3 mm
+/// (0.17 mm up to 0.15 mm noise); sheets of 1 mm and thicker leave some pair at least 0.29 mm
+/// apart. Sheets of 0.5 mm are not told apart.
+pub const JOIN_CASE2_APART_MM: f32 = 0.25;
 /// Refinement rounds one [`join_doubles`] run may spend after its first refinement, over all its
 /// case-2 trials: without it, up to [`JOIN_CASE2_MAX_DROPS`] trials of
 /// [`JOIN_CASE2_MAX_ROUNDS`] rounds for every batch, on the window's thread.
@@ -131,9 +140,9 @@ struct Candidate {
 ///    [`JOIN_CASE1_ABS_MAX_MM`] mm);
 /// 3. **case 2** — for loop closures: all candidate pairs still there, the ones case 1 refused
 ///    included (a real loop double can share three others and still stand millimetres apart after
-///    the first refinement; open: so can two real stickers on a thin sheet reach this trial,
-///    open-issues 4.10), are tested TOGETHER, only when there are at least
-///    [`JOIN_CASE2_MIN_PAIRS`] (with a single pair the trial wrongly joins stickers on the
+///    the first refinement, and so can two real stickers on a thin sheet; for those the two sides
+///    must also agree closely, [`JOIN_CASE2_APART_MM`]), are tested TOGETHER, only when there
+///    are at least [`JOIN_CASE2_MIN_PAIRS`] (with a single pair the trial wrongly joins stickers on the
 ///    two faces of a plate). The pairs are joined on a copy, the whole map is refined WITHOUT
 ///    outlier rejection until it converges (capped at [`JOIN_CASE2_MAX_ROUNDS`] rounds — a wrong
 ///    join cannot look good by throwing its contradicting observations out), and the join is
@@ -259,6 +268,10 @@ fn shared_others(frames: &[FrameObservation], a: u32, b: u32) -> usize {
 /// [`JOIN_CASE2_SIDE_MM`] mm of the joined entry, mapped by the refined poses); otherwise drops
 /// the worst pair and repeats. Returns the number of joins applied to the real `map`/`frames`.
 ///
+/// A pair that shares enough other stickers for case 1 must pass one test more: its two sides
+/// agree within [`JOIN_CASE2_APART_MM`] (review markers-2). If one such pair of a trial does not,
+/// none of them joins.
+///
 /// Second review, finding 4: the batch is reduced to VERTEX-DISJOINT pairs (nearest first). A
 /// chain (a, b), (b, c) shares the id b — before, the second pair's join silently no-opped,
 /// its side check compared b's observations against the wrong surviving entry, and the
@@ -277,6 +290,7 @@ fn case2_joint_trial(map: &mut MarkerMap, frames: &mut [FrameObservation], min_o
         group.push((c.a, c.b));
     }
     let rms_limit = (JOIN_CASE2_RMS_FACTOR * base_rms).min(JOIN_CASE2_ABS_MAX_MM).max(0.05);
+    let apart_limit = JOIN_CASE2_APART_MM.max(base_rms);
     for _drop in 0..JOIN_CASE2_MAX_DROPS {
         if group.len() < JOIN_CASE2_MIN_PAIRS {
             log::debug!("marker map join case 2: fewer than {JOIN_CASE2_MIN_PAIRS} pairs left, no join");
@@ -304,6 +318,8 @@ fn case2_joint_trial(map: &mut MarkerMap, frames: &mut [FrameObservation], min_o
             }
             sides.push((sa, sb));
         }
+        // Pairs that case 1 judged and refused get the tighter test below.
+        let common: Vec<bool> = group.iter().map(|&(a, b)| shared_others(frames, a, b) >= JOIN_CASE1_SHARED_MIN).collect();
         let mut tm = map.clone();
         let mut tf = frames.to_vec();
         for &(a, b) in &group {
@@ -332,6 +348,20 @@ fn case2_joint_trial(map: &mut MarkerMap, frames: &mut [FrameObservation], min_o
             };
             mean_res(sa).max(mean_res(sb))
         };
+        // How far apart the two sides' mean places are: the noise averages out of this.
+        let apart = |k: usize| {
+            let mean = |side: &[(usize, Vec3)]| side.iter().map(|(fi, p)| tf[*fi].pose.transform_point3(*p)).sum::<Vec3>() / side.len().max(1) as f32;
+            mean(&sides[k].0).distance(mean(&sides[k].1))
+        };
+        // Review markers-2: one judged pair that does not agree means the poses cannot make both
+        // halves of the capture agree, and they then only share the misfit out among the others
+        // (measured on a 1 mm sheet: after dropping the worst pairs, four others passed). So
+        // all the judged pairs stay two, and the rest is tried without them.
+        if (0..group.len()).any(|k| common[k] && apart(k) > apart_limit) {
+            log::debug!("marker map join case 2: a pair case 1 refused does not agree within {apart_limit:.2} mm, all such pairs stay two");
+            group = group.iter().zip(&common).filter(|(_, c)| !**c).map(|(g, _)| *g).collect();
+            continue;
+        }
         let mut worst: Option<(usize, f32)> = None;
         for k in 0..group.len() {
             let d = side_residual(k);
@@ -2164,15 +2194,15 @@ mod tests {
         assert!(worst < 0.2, "worst distance error {worst:.3} mm");
     }
 
-    /// A thin upright sheet (2 mm thick, faces along +-Y) with four exactly opposite sticker pairs
-    /// and five base stickers on the table that both sides see. The scanner looks down at 60
-    /// degrees, first from the front, then from the back.
-    fn scene_upright_sheet(seed: u64, noise_mm: f32) -> (MarkerMap, Vec<FrameObservation>, Vec<Vec3>) {
-        let pairs = [(-10.0f32, 15.0f32), (10.0, 15.0), (-10.0, 35.0), (10.0, 35.0)];
-        // Ids 0..5 base, 5..9 front faces, 9..13 back faces.
+    /// A thin upright sheet (faces along +-Y, `thick` mm apart) with exactly opposite sticker
+    /// pairs at `pairs` (x, z) and five base stickers on the table that both sides see. The scanner
+    /// looks down at 60 degrees, first from the front, then from the back. Ids: 0..5 base, then
+    /// the front faces, then the back faces.
+    fn scene_upright_sheet(seed: u64, noise_mm: f32, thick: f32, pairs: &[(f32, f32)]) -> (MarkerMap, Vec<FrameObservation>, Vec<Vec3>) {
+        let n = pairs.len();
         let mut truth: Vec<Vec3> = vec![Vec3::new(-40.0, -6.0, 0.0), Vec3::new(40.0, -6.0, 0.0), Vec3::new(-25.0, 7.0, 0.0), Vec3::new(25.0, 8.0, 0.0), Vec3::new(0.0, -9.0, 0.0)];
-        truth.extend(pairs.iter().map(|&(x, z)| Vec3::new(x, -1.0, z)));
-        truth.extend(pairs.iter().map(|&(x, z)| Vec3::new(x, 1.0, z)));
+        truth.extend(pairs.iter().map(|&(x, z)| Vec3::new(x, -0.5 * thick, z)));
+        truth.extend(pairs.iter().map(|&(x, z)| Vec3::new(x, 0.5 * thick, z)));
         let mut rng = Lcg(seed ^ 0x5eed);
         let mut noise = || Vec3::new(rng.next_f32() - 0.5, rng.next_f32() - 0.5, rng.next_f32() - 0.5) * (2.0 * noise_mm);
         let mut map = MarkerMap::new();
@@ -2191,35 +2221,39 @@ mod tests {
             let at = Vec3::new(0.4 * (f % 20) as f32 - 4.0, 0.0, 20.0) - q * Vec3::Y * 150.0;
             let tf = Transform::from_rotation_translation(q, at);
             let inv = tf.inverse();
-            let face = if front { 5..9 } else { 9..13 };
+            let face = if front { 5..5 + n } else { 5 + n..5 + 2 * n };
             let markers = (0..5).chain(face).map(|i| (i as u32, inv.transform_point3(truth[i]) + noise())).collect();
             frames.push(FrameObservation { frame_index: f, pose: tf, markers });
         }
         (map, frames, truth)
     }
 
-    /// Review markers-2, NOT fixed: pairs that case 1 refused as two real stickers (enough shared
-    /// others, and apart beyond the noise) go on into the looser case 2, where the sticker pairs
-    /// on the two faces of a thin upright sheet become one entry each. Keeping them out of case 2
-    /// failed `drifted_loop_closure_doubles_join`: real loop doubles there share 3 others too and
-    /// stand 2.6-5.7 mm apart after the refinement.
+    /// Review markers-2: pairs that case 1 refused as two real stickers (enough shared others,
+    /// and apart beyond the noise) go on into case 2, whose side limit of 1 mm let the sticker
+    /// pairs on the two faces of a 2 mm upright sheet become one entry each. With six pairs on a
+    /// 1 mm sheet the poses line some pairs up and share the misfit out, so dropping only the
+    /// worst pair still joined four.
     #[test]
-    #[ignore = "open (review markers-2): keeping case 1's refused pairs out of case 2 blocks real loop closures, open-issues 4.10"]
     fn stickers_on_the_two_faces_of_a_thin_upright_sheet_stay_apart() {
-        for seed in [3u64, 4, 5] {
-            let (mut map, mut frames, truth) = scene_upright_sheet(seed, 0.05);
-            let cands = candidates(&map, &frames);
-            let fwd = mean_forwards(&frames);
-            for i in 0..4u32 {
-                let (a, b) = (5 + i, 9 + i);
-                assert!(cands.iter().any(|c| (c.a.min(c.b), c.a.max(c.b)) == (a, b)), "pair {a}/{b} is no candidate: {cands:?}");
-                assert!(fwd[&a].dot(fwd[&b]) > 0.0, "pair {a}/{b} is seen from opposite directions: the scene does not reach case 2");
+        let four = [(-10.0f32, 15.0f32), (10.0, 15.0), (-10.0, 35.0), (10.0, 35.0)];
+        let six = [(-10.0f32, 15.0f32), (10.0, 15.0), (-10.0, 35.0), (10.0, 35.0), (-28.0, 25.0), (28.0, 25.0)];
+        for (thick, pairs) in [(2.0f32, &four[..]), (1.0, &six[..])] {
+            for seed in [3u64, 4, 5] {
+                let (mut map, mut frames, truth) = scene_upright_sheet(seed, 0.05, thick, pairs);
+                let n = pairs.len() as u32;
+                let cands = candidates(&map, &frames);
+                let fwd = mean_forwards(&frames);
+                for i in 0..n {
+                    let (a, b) = (5 + i, 5 + n + i);
+                    assert!(cands.iter().any(|c| (c.a.min(c.b), c.a.max(c.b)) == (a, b)), "pair {a}/{b} is no candidate: {cands:?}");
+                    assert!(fwd[&a].dot(fwd[&b]) > 0.0, "pair {a}/{b} is seen from opposite directions: the scene does not reach case 2");
+                }
+                let report = refine_map(&mut map, &mut frames, 2, 50);
+                let worst = worst_distance_error(&map, &truth);
+                println!("upright {thick} mm sheet, {n} pairs, seed {seed}: entries {}, joined {}, worst {worst:.3} mm, {} join rounds", map.len(), report.joined, report.join_rounds);
+                assert_eq!(report.joined, 0, "{thick} mm, seed {seed}: the two faces were joined: {report:?}");
+                assert_eq!(map.len(), truth.len(), "{thick} mm, seed {seed}");
             }
-            let report = refine_map(&mut map, &mut frames, 2, 50);
-            let worst = worst_distance_error(&map, &truth);
-            println!("upright sheet, seed {seed}: entries {}, joined {}, worst {worst:.3} mm, {} join rounds", map.len(), report.joined, report.join_rounds);
-            assert_eq!(report.joined, 0, "seed {seed}: the two faces were joined: {report:?}");
-            assert_eq!(map.len(), 13, "seed {seed}");
         }
     }
 
