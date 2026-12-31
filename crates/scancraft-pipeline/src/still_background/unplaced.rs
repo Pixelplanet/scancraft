@@ -13,6 +13,8 @@ pub(super) struct Unplaced {
     direction: Vec2,
     intervals: u8,
     moved: bool,
+    initial: glam::Quat,
+    turned: bool,
     keys: Vec<(u64, u64)>,
 }
 
@@ -44,15 +46,21 @@ impl Unplaced {
             direction: Vec2::ZERO,
             intervals: 0,
             moved: false,
+            initial: pose.rotation,
+            turned: false,
             keys: Vec::new(),
         });
+        // The alarm needs consecutive motion votes, but a missed vote
+        // does not prove a keyframe. Preserve an earlier turn just as
+        // the ordinary stationary-background notice does.
+        r.turned |= pose.rotation.angle_between(r.initial).to_degrees() >= super::HYBRID_TURNS_DEG;
         r.moved |= pose.rotation.angle_between(r.pose.rotation).to_degrees() > 1.25
             || pose
                 .transform_point3(centre)
                 .distance(r.pose.transform_point3(centre))
                 > 3.;
         // The depth stream can lead the first picture. Include those keys
-        // only over a short gap with the same stationary pose. Once a picture
+        // only over a short gap without a demonstrated turn. Once a picture
         // was seen, losing the stream breaks the chain of evidence.
         let Some(image) = image else {
             if r.reference.is_some() {
@@ -64,7 +72,9 @@ impl Unplaced {
         };
         let Some(reference) = r.reference.as_ref() else {
             if r.moved {
-                r.keys.clear();
+                if r.turned {
+                    r.keys.clear();
+                }
                 r.pose = pose;
                 r.moved = false;
             }
@@ -83,7 +93,9 @@ impl Unplaced {
             r.moved = false;
             if dir == Vec2::ZERO || r.direction.dot(dir) < 0. {
                 r.intervals = 0;
-                r.keys.clear();
+                if r.turned {
+                    r.keys.clear();
+                }
                 r.pose = pose;
             } else {
                 r.intervals += 1;
@@ -209,6 +221,30 @@ mod tests {
                 assert!(keys.is_none());
             } else {
                 assert_eq!(keys.unwrap(), [(0, 9), (1, 10), (2, 11), (3, 12), (4, 13)]);
+            }
+        }
+    }
+
+    #[test]
+    fn jitter_breaks_the_vote_but_only_a_turn_protects_the_prefix() {
+        for (angle, keep) in [(0.04, false), (0.5, true)] {
+            let mut run = None;
+            let initial =
+                Transform::from_rotation_translation(Quat::from_rotation_z(angle), Vec3::ZERO);
+            Unplaced::check(&mut run, 0, Some(&print(0)), initial, Some((0, 0)));
+            for i in 1..=4 {
+                let keys = Unplaced::check(
+                    &mut run,
+                    1000 * i,
+                    Some(&print(i as usize * 3)),
+                    Transform::default(),
+                    Some((i, i)),
+                );
+                if i < 4 {
+                    assert!(keys.is_none());
+                } else {
+                    assert_eq!(keys.unwrap().contains(&(0, 0)), !keep);
+                }
             }
         }
     }
