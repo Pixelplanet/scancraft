@@ -1838,6 +1838,14 @@ impl Tracker {
             None => {
                 self.current_pose = Transform::default();
                 self.state = TrackingState::Idle;
+                // A Continue Pass that had not found its place has none left to look for: it would
+                // look for it in its own first frame.
+                self.locating = false;
+                self.located_by_hints = false;
+                self.locate_candidate = None;
+                self.locate_origin = None;
+                self.locate_fixed = None;
+                self.returns.located = Default::default();
                 // Nothing of this pass is left: locate the next frame in the seed again.
                 if self.seed.is_some() {
                     self.seed_state = SeedState::Pending { attempts: 0 };

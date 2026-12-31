@@ -1360,6 +1360,11 @@ fn what_stands_still_is_said_for_the_place_the_scanner_is_at() {
     assert!(t.part_window().is_some());
     assert!(t.begin_locating());
     assert_eq!((t.part_window(), t.still_out()), (None, StillOut::LeftOutAtTheEnd));
+    // A frame discarded before the pass goes on rebuilds it: nothing is said about the distance from
+    // where the scanner stood in the earlier session.
+    let id = t.keyframes().last().unwrap().id;
+    assert!(t.set_discarded(id, true));
+    assert_eq!(t.part_window(), None);
 }
 
 /// The least depth of a round part `r` out and `height` high about the axis.

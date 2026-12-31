@@ -362,7 +362,10 @@ impl Fusion {
         self.revision.store(model.revision(), Ordering::Relaxed);
         self.seen_revision.store(model.revision(), Ordering::Relaxed);
         self.left_out.store(model.left_out(), Ordering::Relaxed);
-        *self.said.lock().unwrap() = (model.part_window(), model.still_out());
+        // Nothing more than was said: a rebuild must not bring back a hint that `forget_window`
+        // dropped. The next merged job says it afresh.
+        let mut said = self.said.lock().unwrap();
+        *said = (said.0.and(model.part_window()), model.still_out());
     }
 
     pub fn take_new_limit(&self) -> Option<StillLimit> {
