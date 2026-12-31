@@ -54,7 +54,7 @@ B left the first depth-only frame on A3, A4 and B1 because the first picture arr
 
 This exposed a separate failure in C. The A4 recovery trial accumulated 20° of pose rotation even though its pictures had not confirmed the turn. The existing release for an out-of-range part admitted that trial, leaving 210,172 points. D requires the existing depth-backed picture agreement used for a scan falling behind the turn. A trial can still run, but its poses alone cannot unlock this hold. This changes only the new print warning.
 
-D also exposed a regression on A1. Small initial pose jumps had cleared the list of suspect keyframes. The new notice spoke sooner than the old one and left a cloud the old one removed. E resets the consecutive motion votes on such a jump but keeps unsupported startup keys pending. Once the pose has turned 20°, the earlier turn stays protected on reset. An interruption or a return of supported tracking still breaks the chain. E is the proposed version. No acceptance or simulator limit changed.
+D also exposed a regression on A1. Small initial pose jumps had cleared the list of suspect keyframes. The new notice spoke sooner than the old one and left a cloud the old one removed. E resets the consecutive motion votes on such a jump but keeps unsupported startup keys pending. Once the pose has turned 20°, the earlier turn stays protected on reset. An interruption or a return of supported tracking still breaks the chain. The final version adds the support boundary described below. No acceptance or simulator limit changed.
 
 ### Unlit results
 
@@ -144,3 +144,44 @@ The last column was replayed on these four inputs. Values are median / p95 stick
 C3-11 and C3-41 now pass all four rounds. XC-7 matches the reviewed result byte for byte. C3-7 still refuses. Only one original round and zero two-seed rounds met 1 mm, with three required. No step protection or proof limit was relaxed.
 
 The refinement release suite passed all 44 unit and 46 integration tests with both restart variants, including the review cases for wrong returns and protected steps.
+
+The after-pass integration suite with the conditional solver passed ten tests, ignored nine and reproduced the single HH_PRINT failure at exactly 1.646 → 0.886 mm.
+
+## Final support boundary and recheck
+
+The final version ends the pending weak-print interval immediately if a platter becomes available or the independent picture proof confirms a turn. A later warning must never remove a frame already confirmed this way. The new boundary test passed. The final pipeline unit rerun passed 160 with two ignored. The three notice and still-rule suites passed all 17 enabled tests again. The entire app suite was run on E, before this safeguard and the optional solver change.
+
+I repeated all 17 live-tracking replays with this safeguard and the conditional Check Pass solver compiled in. Every row matched E in frame number, device time, tracking state, pose components and keyframe assignment. All 17 final point counts matched E. Thus the E results in the two tracking tables above also apply to this final version. Below are the timing measurements for that repeat against the same starting revision.
+
+| Input | Detector | Colour | Paired colour Δ | Whole frame | Paired frame Δ |
+|---|---:|---:|---:|---:|---:|
+| C2 | 4.79 → 4.82 | 11.63 → 11.31 | -0.20 | 52.60 → 49.60 | -3.10 |
+| C3 | 5.05 → 5.03 | 11.68 → 11.74 | 0.07 | 55.10 → 55.70 | 0.80 |
+| C60 | 4.47 → 4.53 | 10.79 → 10.61 | -0.20 | 53.80 → 50.90 | -2.60 |
+| A1 | 4.96 → 5.08 | 8.28 → 8.86 | 0.61 | 40.70 → 43.80 | 3.10 |
+| A2 | 4.84 → 4.80 | 8.73 → 9.11 | 0.18 | 44.90 → 47.30 | 2.80 |
+| A3 | 5.16 → 6.67 | 8.44 → 9.96 | 1.44 | 43.20 → 40.30 | -1.05 |
+| A4 | 5.21 → 5.57 | 8.89 → 10.52 | 1.49 | 40.60 → 43.60 | 2.30 |
+| B1 | 5.02 → 5.19 | 8.69 → 9.14 | 0.39 | 45.60 → 45.80 | 0.10 |
+| F2 | — | — | — | 45.10 → 43.75 | -1.20 |
+| F3 | — | — | — | 50.20 → 49.80 | -0.50 |
+| F75 | — | — | — | 47.90 → 47.10 | -0.40 |
+| turn1 | 4.68 → 4.96 | 8.26 → 9.24 | 0.87 | 46.10 → 49.50 | 3.40 |
+| turn2 | 5.21 → 5.36 | 9.74 → 10.25 | 0.52 | 54.20 → 57.00 | 2.50 |
+| XC | 6.04 → 6.27 | 11.75 → 11.91 | 0.11 | 55.30 → 54.70 | -0.40 |
+| XCs | 5.77 → 5.91 | 11.88 → 11.73 | -0.21 | 52.95 → 50.90 | -2.20 |
+| XF | — | — | — | 49.00 → 48.70 | -0.40 |
+| XFs | — | — | — | 44.00 → 44.00 | 0.10 |
+
+The final version meets the per-picture limit on detection and the colour estimate. The largest increases in their medians were 1.51 and 1.63 ms respectively. The broader whole-frame timing exceeded +3 ms on A1 and turn1 in this run. To check load sensitivity I repeated just these two in reverse build order, final first and then baseline for each, without changing code or settings.
+
+| Repeat | Detector | Colour | Paired colour Δ | Whole frame | Paired frame Δ |
+|---|---:|---:|---:|---:|---:|
+| A1 | 5.05 → 4.98 | 8.77 → 8.72 | -0.08 | 41.80 → 41.70 | -0.10 |
+| turn1 | 4.88 → 4.85 | 8.82 → 9.03 | 0.27 | 47.00 → 48.50 | 1.40 |
+
+Neither whole-frame overrun reproduced in the back-to-back comparison. Whole-frame cost varies across runs, so a strict 3 ms whole-frame ceiling on every recording remains unproven. No clouds or recordings were published.
+
+## Recommendation
+
+**Include the weak-print hold and the conditional drift retry in the next scanner test build?** I recommend yes. The two jars and the box no longer keep the stationary start, all control trajectories held, and two unstable C3 corrections returned. In that build, check that adding light and returning to visible print lets the pass recover, and that a well-shaped part can still turn through a blank face. Partial slip like A2 and the C3-7 refusal remain open.
