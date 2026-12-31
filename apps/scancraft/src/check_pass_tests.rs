@@ -1413,7 +1413,18 @@ fn capture_long(app: &mut ScanCraftApp, config: ScanConfig, frames: usize) -> u3
 /// turn) and three near pairs that the drift fit did not use (so pictures close together).
 #[test]
 fn check_repairs_the_turned_last_quarter_of_a_turntable_pass() {
-    let dir = temp_dir("check-turntable-quarter");
+    repairs_the_turned_last_quarter("check-turntable-quarter", 640);
+}
+
+/// Too short for any return: no picture pair is distant. The shape proof then stands unless the
+/// pictures or the shape's own warnings speak against it.
+#[test]
+fn check_repairs_the_turned_last_quarter_of_a_short_turntable_pass() {
+    repairs_the_turned_last_quarter("check-turntable-short", 250);
+}
+
+fn repairs_the_turned_last_quarter(name: &str, frames: usize) {
+    let dir = temp_dir(name);
     let motion = MockMotion {
         turntable_step_rad: 1.2f32.to_radians(),
         period_ms: 40,
@@ -1421,7 +1432,7 @@ fn check_repairs_the_turned_last_quarter_of_a_turntable_pass() {
     };
     let mut app = recording_app_motion(&dir, motion);
     let config = plain(TrackingMode::Feature, TurntableMode::TurntableContinuous, true);
-    let id = capture_long(&mut app, config, 640);
+    let id = capture_long(&mut app, config, frames);
     wait_for_colour(&mut app, id);
     let all: HashSet<u64> = keyframe_data(&app, id).iter().map(|d| d.id).collect();
     let count = all.len();

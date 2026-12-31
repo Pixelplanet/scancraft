@@ -20,7 +20,11 @@ pub(super) fn guard(report: &mut Report, frames: &[StoredFrame], motion: Option<
             // reliable free-space or orientation check, compare pictures at the
             // stored places instead. The proposed discards depended on that fit too.
             if report.sparse_views || report.flat_symmetry_risk {
-                decline(report, frames);
+                decline(
+                    report,
+                    frames,
+                    "The shape could not confirm the turntable motion, so its correction was not used.",
+                );
             }
         }
         Some(TurntableMode::HandheldFreeform) => drop_spikes(report, frames),
@@ -96,10 +100,12 @@ fn drop_spikes(report: &mut Report, frames: &[StoredFrame]) {
     }
 }
 
-fn decline(report: &mut Report, frames: &[StoredFrame]) {
-    report.decision = Decision::Unchanged(
-        "The shape could not confirm the turntable motion. Checking the pictures at their stored places.".into(),
-    );
+/// Why a turntable proposal the pictures speak against was not used.
+const PICTURES_REFUSED: &str =
+    "The colour pictures did not confirm the correction the shape proposed, so it was not used.";
+
+fn decline(report: &mut Report, frames: &[StoredFrame], why: &str) {
+    report.decision = Decision::Unchanged(why.into());
     report.moved = false;
     report.moved_frames = 0;
     report.poses = frames.iter().map(|f| f.data.pose).collect();
@@ -169,6 +175,16 @@ fn decide(
         }
         return false;
     }
+    // A pass without a return cannot be judged by returns. The shape proof stands,
+    // unless it warned itself or the near pictures get clearly worse somewhere.
+    if fixed && pairs.iter().filter(|p| p.distant).count() < 3 {
+        if distorts_somewhere(frames, pairs) {
+            decline(report, frames, PICTURES_REFUSED);
+        } else {
+            guard(report, frames, motion);
+        }
+        return false;
+    }
     if !fixed && common_repair(frames, report, large) {
         let mut losses: Vec<_> = pairs
             .iter()
@@ -190,13 +206,29 @@ fn decide(
     if fixed
         && (!take.contains(&true) || (take.contains(&false) && report.set_aside.contains(&true)))
     {
-        decline(report, frames);
+        decline(report, frames, PICTURES_REFUSED);
         return false;
     }
     retain_supported(report, frames, &take);
     // A handheld pass whose large moves were all refused has had nothing selected: it may
     // still have drifted, so the drift check follows. Small moves that stayed do not count.
     fixed || (0..frames.len()).any(|i| large[i] && report.poses[i] != frames[i].data.pose)
+}
+
+/// Whether in some eighth of the pass the near pairs (three at least) are typically more than
+/// 1.2 times as far apart with the proposal as without.
+fn distorts_somewhere(frames: &[StoredFrame], pairs: &[Comparison]) -> bool {
+    let bin = |i: usize| i * 8 / frames.len();
+    (0..8).any(|k| {
+        let mut ratios: Vec<_> = pairs
+            .iter()
+            .filter(|p| !p.distant && (bin(p.a) == k || bin(p.b) == k))
+            .map(|p| p.after / p.before.max(1e-6))
+            .collect();
+        ratios.sort_by(f64::total_cmp);
+        ratios.len() >= 3
+            && (ratios[(ratios.len() - 1) / 2] + ratios[ratios.len() / 2]) * 0.5 > 1.2
+    })
 }
 
 fn retain_supported(report: &mut Report, frames: &[StoredFrame], take: &[bool]) {
@@ -1107,6 +1139,57 @@ mod tests {
         let half = |i: usize| if i < 12 { 0. } else { 6. };
         let across: Vec<_> = (6..12).map(|i| scored(i, i + 12, 1., 3.)).collect();
         assert!(!handheld_selected(half, &across));
+    }
+
+    /// A part turn: no distant pairs, frame 5 set aside by the shape, near pairs that all
+    /// improve. `change` can spoil it; returns what `decide` left.
+    fn part_turn(change: impl FnOnce(&mut Report, &mut Vec<Comparison>)) -> (Report, bool) {
+        let mut left = None;
+        full_return(|i| 3. + 0.5 * i as f32, |frames, r, mut pairs| {
+            let mut r = r.clone();
+            r.set_aside[5] = true;
+            pairs.retain(|p| !p.distant);
+            change(&mut r, &mut pairs);
+            let mode = Some(TurntableMode::TurntableContinuous);
+            let selected = decide(&mut r, frames, mode, &pairs, &[false; 32]);
+            left = Some((r, selected));
+        });
+        left.unwrap()
+    }
+
+    fn refusal(r: &Report) -> &str {
+        match &r.decision {
+            Decision::Unchanged(why) => why,
+            Decision::Changed => panic!("not refused"),
+        }
+    }
+
+    #[test]
+    fn a_turntable_pass_without_a_return_keeps_a_proven_correction() {
+        let proposed: Vec<_> = (0..32).map(|i| pose(i as f32 * 1.5 + 3.)).collect();
+        let (r, selected) = part_turn(|_, _| {});
+        assert_eq!(r.decision, Decision::Changed);
+        assert_eq!(r.poses, proposed);
+        assert!(r.set_aside[5] && !selected);
+        // The shape's own warning still refuses it.
+        let (r, selected) = part_turn(|r, _| r.sparse_views = true);
+        assert!(refusal(&r).contains("shape could not confirm"), "{}", refusal(&r));
+        assert!(!r.moved && !r.set_aside[5] && !selected);
+        // So do near pictures that get clearly worse along one stretch.
+        let (r, selected) = part_turn(|_, pairs| worsen(pairs, 12..16));
+        assert!(refusal(&r).contains("colour pictures did not confirm"), "{}", refusal(&r));
+        assert!(!r.moved && !r.set_aside[5] && !selected);
+    }
+
+    #[test]
+    fn a_refusal_by_the_pictures_names_the_pictures() {
+        full_return(|i| 3. + 0.5 * i as f32, |frames, r, mut pairs| {
+            worsen(&mut pairs, 12..16);
+            assert!(!outcome(frames, r, &pairs).0);
+            let why = refusal(r);
+            assert!(why.contains("colour pictures did not confirm"), "{why}");
+            assert!(!why.contains("shape could not confirm"), "{why}");
+        });
     }
 
     #[test]
