@@ -242,3 +242,152 @@ fn a_good_pass_is_the_same_with_and_without_the_notice() {
         }
     }
 }
+
+/// Review 3 #3 / notice-core #2: on a slow honest Hybrid HD turn where `PictureTurn` proves the
+/// poses (`Said::Agrees { proven: true }`) while the shorter-gap flow check stays neutral (never
+/// returning `Verdict::Honest`), `pending_keyframes` must still be cleared alongside `unproven`
+/// so already-proven keyframes are never discarded by a later `Stands`.
+#[test]
+fn slow_honest_turn_clears_pending_keyframes_on_print_proof() {
+    // 0.12 deg / 95 ms at 400 mm over 380 frames (45.6 deg), matching Review 3 #3's repro:
+    // PictureTurn proves the slow turn (Agrees { proven: true }) on frames where the shorter-gap
+    // flow check does not return Honest, and must clear pending_keyframes alongside unproven.
+    let m = MockMotion {
+        turntable_step_rad: 0.12f32.to_radians(),
+        period_ms: 95,
+        camera_distance_mm: Some(400.0),
+        ..printed_box()
+    };
+    let frames = render(&m, 1..=380);
+    let mut sb = scancraft_pipeline::StillBackground::for_hybrid(200.0, 600.0);
+    let mut noted = 0usize;
+    let mut cleared_without_honest = false;
+    for (k, frame) in frames.iter().enumerate() {
+        let i = frame.frame_index;
+        let pose = truth(&m, i);
+        if k % 20 == 0 {
+            noted += 1;
+            sb.note_keyframe(i, noted as u64, frame.timestamp_ms);
+        }
+        let before = sb.pending_keyframe_ids().count();
+        let verdict = sb.observe_frame(frame, pose, frame.depth.as_ref(), true);
+        assert!(
+            !matches!(verdict, scancraft_pipeline::StillBackgroundVerdict::Behind { .. } | scancraft_pipeline::StillBackgroundVerdict::Stands),
+            "honest slow turn must not alarm at frame {i}: {verdict:?}"
+        );
+        let after = sb.pending_keyframe_ids().count();
+        if before >= 1 && after == 0 && verdict != scancraft_pipeline::StillBackgroundVerdict::Honest {
+            cleared_without_honest = true;
+        }
+    }
+    let left_pending = sb.pending_keyframe_ids().count();
+    let left_unproven = sb.take_unproven_keyframes().len();
+    eprintln!(
+        "slow honest turn: noted {noted}, cleared_without_honest {cleared_without_honest}, left_pending {left_pending}, left_unproven {left_unproven}"
+    );
+    assert!(cleared_without_honest, "PictureTurn proof (without flow Honest) must clear pending_keyframes");
+    assert!(left_pending <= left_unproven, "pending_keyframes ({left_pending}) must not stay behind unproven ({left_unproven})");
+    assert!(left_unproven <= 3, "PictureTurn must prove the 45.6 deg slow turn (left_unproven {left_unproven})");
+}
+
+/// notice-core #2: a Hybrid HD pass turns over a real angle (>= 20 deg), then the turntable stops
+/// while a blind textured area moves steadily behind the part for > 1 s (`Stands`). None of the
+/// turned pass's keyframes may be taken back, `start_over()` must not run, and colour pictures
+/// must stay intact.
+#[test]
+fn stopped_turntable_with_moving_background_keeps_the_turned_pass() {
+    // Faint small vase so PictureTurn does not prove the pass (worst case for notice-core #2:
+    // every turned keyframe is still in `pending_keyframes`).
+    let m = MockMotion {
+        turntable_step_rad: 1.5f32.to_radians(),
+        period_ms: 95,
+        camera_distance_mm: Some(300.0),
+        texture_contrast: 0.25,
+        part: MockPart { shape: MockShape::Vase, scale: 0.7, ..Default::default() },
+        ..printed_box()
+    };
+    let turn_frames = 35u64; // 52.5 degrees of real turn
+    let mut frames = render(&m, 1..=turn_frames);
+    let last_frame = frames.last().unwrap().clone();
+    // Append 35 stopped-turntable frames where the part stays in range on the left while a
+    // unique-textured blind strip in the right background (blacked out in IR/fringes so host
+    // stereo measures no depth there) scrolls steadily rightward with wrapping.
+    for step in 1..=35u64 {
+        let mut f = last_frame.clone();
+        f.frame_index = turn_frames + step;
+        f.timestamp_ms = last_frame.timestamp_ms + step * 95;
+        let blank_right = |img: &mut scancraft_core::RgbImage| {
+            let (w, h, ch) = (img.width as usize, img.height as usize, img.channels as usize);
+            for y in 0..h {
+                for x in (w * 3 / 5)..w {
+                    let off = (y * w + x) * ch;
+                    for c in 0..ch {
+                        img.data[off + c] = 0;
+                    }
+                }
+            }
+        };
+        if let Some(ir) = f.ir.as_mut() {
+            blank_right(&mut ir.left);
+            if let Some(r) = ir.right.as_mut() {
+                blank_right(r);
+            }
+        }
+        if let Some(fr) = f.fringes.as_mut() {
+            for img in fr.left.iter_mut().chain(fr.right.iter_mut()) {
+                blank_right(img);
+            }
+        }
+        if let Some(c) = f.color.as_mut() {
+            c.timestamp_ms = f.timestamp_ms;
+            let (w, h) = (c.image.width as usize, c.image.height as usize);
+            let x_start = w * 2 / 3;
+            let x_end = w - 20;
+            let span = x_end - x_start;
+            let shift = (step as usize * 12) % span;
+            // Non-repeating deterministic block pattern so Lowe's ratio test accepts every match.
+            for y in 120..(h - 120) {
+                let cy = (y / 20) as u64;
+                for x in x_start..x_end {
+                    let sx = (x - x_start + span - shift) % span;
+                    let cx = (sx / 20) as u64;
+                    let mut hash = cx.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ cy.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                    hash ^= hash >> 30;
+                    hash = hash.wrapping_mul(0x94D0_49BB_1331_11EB);
+                    let v = ((hash >> 24) & 0xFF) as u8;
+                    let off = (y * w + x) * 3;
+                    c.image.data[off] = v;
+                    c.image.data[off + 1] = v;
+                    c.image.data[off + 2] = v;
+                }
+            }
+        }
+        frames.push(f);
+    }
+    // Use exact poses: turns for 1..=turn_frames, then stands still at turn_frames's pose.
+    let mut p = pipeline(TrackingMode::Color, true);
+    struct TurnThenStop {
+        motion: MockMotion,
+        stop_at: u64,
+    }
+    impl PoseEstimator for TurnThenStop {
+        fn name(&self) -> &'static str {
+            "turn-then-stop"
+        }
+        fn estimate(&mut self, frame: &SensorFrame, _: &FrameGeometry, _: &Transform) -> Option<PoseHint> {
+            let idx = frame.frame_index.min(self.stop_at);
+            Some(PoseHint { pose: truth(&self.motion, idx), kind: HintKind::Fixed })
+        }
+    }
+    p.pose = Some(Box::new(TurnThenStop { motion: m, stop_at: turn_frames }));
+    let pass = run(p, &frames);
+    eprintln!(
+        "stopped turntable: noticed {:?} told {} taken_out {} voided {} kept {} pictures {}",
+        pass.noticed, pass.told, pass.taken_out, pass.voided, pass.kept.len(), pass.pictures.len()
+    );
+    assert!(pass.noticed.is_some_and(|i| i > turn_frames), "Stands must fire during the stopped scrolling-background stretch, got {:?}", pass.noticed);
+    assert_eq!(pass.taken_out, 0, "no frame of the turned pass may be taken out when the turntable stops");
+    assert_eq!(pass.voided, 0, "start_over must not run when the pass already turned");
+    assert!(pass.kept.len() >= 10, "the turned pass must keep all its frames, got {}", pass.kept.len());
+    assert!(!pass.pictures.is_empty(), "the turned pass must keep its colour pictures");
+}

@@ -1707,7 +1707,7 @@ impl PassPipeline {
         let depth = if self.still_background_frame_depth { frame.depth.as_ref() } else { self.depth.uncropped_depth() };
         let Some(sb) = self.still_background.as_mut() else { return };
         if let Some(id) = status.keyframe {
-            sb.note_keyframe(frame.frame_index, id);
+            sb.note_keyframe(frame.frame_index, id, frame.timestamp_ms);
             if let Some(trial) = self.follows.as_mut().and_then(|f| f.trial.as_mut()) {
                 trial.push((frame.frame_index, id));
             }
@@ -1734,7 +1734,16 @@ impl PassPipeline {
                     sb.take_unproven_keyframes()
                 } else {
                     log::warn!("pipeline: the poses stand still while the pictures move; nothing is fused until they follow");
-                    sb.take_pending_keyframes()
+                    // If the pass already turned by at least 20 degrees (whether still pending or
+                    // already proven earlier), the turntable turned and then stopped (e.g.
+                    // something moved behind the part): take back only keyframes stored since the
+                    // run began, never the turned pass.
+                    let mut first_rot: Option<glam::Quat> = None;
+                    let turned = tracker.keyframes().iter().filter(|k| !k.discarded).any(|k| {
+                        let r0 = *first_rot.get_or_insert(k.pose.rotation);
+                        r0.angle_between(k.pose.rotation).to_degrees() >= still_background::HYBRID_TURNS_DEG
+                    });
+                    sb.take_stands_keyframes(turned)
                 };
                 let first_taken = taken.first().map(|&(first, _)| first);
                 let kept = self.take_back(taken, tracker);
