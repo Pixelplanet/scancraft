@@ -511,3 +511,48 @@ fn kept_frames_keep_their_colour_map_so_a_round_part_recovers() {
     eprintln!("round vase kept recovery worst error across prefix+suffix: {worst_deg:.2} deg");
     assert!(worst_deg < 3.0, "recovered suffix landed at wrong turn: worst {worst_deg:.2} deg");
 }
+
+/// A static depth world with faint print moving over it. The weak pose source
+/// can place the background perfectly. It cannot place the print.
+#[test]
+fn dim_motion_without_colour_support_takes_back_the_stationary_start() {
+    struct Background;
+    impl PoseEstimator for Background {
+        fn name(&self) -> &'static str { "stationary background" }
+        fn weak_turntable_print(&self) -> bool { true }
+        fn estimate(&mut self, _: &SensorFrame, _: &FrameGeometry, _: &Transform) -> Option<PoseHint> {
+            Some(PoseHint { pose: Transform::default(), kind: HintKind::Fixed })
+        }
+    }
+
+    let mut p = pipeline(TrackingMode::Color, true);
+    p.pose = Some(Box::new(Background));
+    let mut tracker = Tracker::new();
+    let mut f = render(&printed_box(), 1..=1).pop().unwrap();
+    let mut warned = false;
+    for i in 1..=6 {
+        f.frame_index = i;
+        f.timestamp_ms = 1000 * i;
+        let c = f.color.as_mut().unwrap();
+        c.timestamp_ms = f.timestamp_ms;
+        c.jpeg = None;
+        let (w, channels) = (c.image.width as usize, c.image.channels as usize);
+        for (j, pixel) in c.image.data.chunks_exact_mut(channels).enumerate() {
+            let at = j%w/4 + w - i as usize*3 + j/w/4*w/4;
+            let value = (at as u32).wrapping_mul(2654435761).rotate_left(11) % 16;
+            pixel.fill(value as u8);
+        }
+        let status = p.process(&f, &mut tracker).unwrap();
+        if let Some(reason) = status.out_of_range {
+            assert!(reason.follows_still && reason.weak_print);
+            assert_eq!(status.state, TrackingState::Lost);
+            assert!(status.keyframe.is_none());
+            warned = true;
+        }
+    }
+    assert!(warned);
+    assert!(!p.take_still_background_discarded().is_empty());
+    assert!(p.take_still_background_rgb_voided());
+    p.flush_deferred(&mut tracker);
+    assert!(tracker.keyframes().iter().all(|k| k.discarded));
+}

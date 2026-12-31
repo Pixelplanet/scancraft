@@ -23761,7 +23761,7 @@ pub(crate) mod tests {
                 .collect();
         }
         let mut status = tracking_status(scancraft_slam::TrackingState::Lost);
-        status.out_of_range = Some(scancraft_slam::OutOfRange { distance_mm: None, follows_still: true });
+        status.out_of_range = Some(scancraft_slam::OutOfRange { distance_mm: None, follows_still: true, weak_print: false });
         tx.try_send(ScanUpdate { tracking: Some(status), still_background_discarded: vec![7, 8], rgb_keyframes_dropped: gone, ..Default::default() }).unwrap();
         app.poll_updates(&egui::Context::default());
         let k = &app.passes.iter().find(|p| p.id == 1).unwrap().rgb_keyframes;

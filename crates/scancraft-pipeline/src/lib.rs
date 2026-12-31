@@ -601,6 +601,9 @@ pub trait PoseEstimator: Send {
     fn colour_counters(&self) -> Option<scancraft_color::ColorTrackCounters> {
         None
     }
+    /// Hybrid Color without a platter, trusted shape or depth-backed colour anchor.
+    fn weak_turntable_print(&self) -> bool { false }
+
     /// What the colour estimator did with the last frame (proposal, withheld, support, the
     /// accept event), for the replay's colour_diag.csv and tests (S0 diagnostics). `None`
     /// for other estimators and for frames without a colour image.
@@ -1058,6 +1061,7 @@ pub struct PassPipeline {
 /// What a pass does while its poses are not to be trusted (Hybrid HD, [`StillBackgroundVerdict::Behind`]).
 #[derive(Default)]
 struct Follows {
+    weak_print: bool,
     /// ... nothing of the pass was left, so it started over and fuses on trial: the frames (index,
     /// keyframe) of the new start, dropped as soon as the pictures contradict them. `None`: the pass keeps a
     /// model and is only followed in it, nothing is fused.
@@ -1370,7 +1374,7 @@ impl PassPipeline {
             if sb.observe_frame(frame, tracker.current_pose, depth, false) != StillBackgroundVerdict::Release {
                 let mut status = tracker.skip_frame_as_lost();
                 status.state = TrackingState::Lost;
-                status.out_of_range = Some(scancraft_slam::OutOfRange { distance_mm: sb.distance_mm(), follows_still: false });
+                status.out_of_range = Some(scancraft_slam::OutOfRange { distance_mm: sb.distance_mm(), follows_still: false, weak_print: false });
                 return Some(status);
             }
             // Released: the moving surface has depth in range again. Where nothing was kept, the
@@ -1714,7 +1718,12 @@ impl PassPipeline {
             }
         }
         let tracking = matches!(status.state, TrackingState::Tracking | TrackingState::Slow);
-        let verdict = sb.observe_frame(frame, status.current_pose, depth, tracking);
+        let mut verdict = sb.observe_frame(frame, status.current_pose, depth, tracking);
+        let unsupported = tracking && self.pose.as_ref().is_some_and(|p| p.weak_turntable_print());
+        let weak = sb.check_print(frame, status.current_pose, status.keyframe, unsupported);
+        if weak.is_some() {
+            verdict = StillBackgroundVerdict::Stands;
+        }
         match verdict {
             StillBackgroundVerdict::Alarm { distance_mm } => {
                 let taken = sb.take_pending_keyframes();
@@ -1725,12 +1734,16 @@ impl PassPipeline {
                 }
                 status.state = TrackingState::Lost;
                 status.keyframe = None;
-                status.out_of_range = Some(scancraft_slam::OutOfRange { distance_mm, follows_still: false });
+                status.out_of_range = Some(scancraft_slam::OutOfRange { distance_mm, follows_still: false, weak_print: false });
                 log::warn!("pipeline: the moving surface has no depth in range; the pass is held");
                 return;
             }
             StillBackgroundVerdict::Behind { .. } | StillBackgroundVerdict::Stands if self.follows.is_none() => {
-                let taken = if let StillBackgroundVerdict::Behind { degrees } = verdict {
+                let weak_print = weak.is_some();
+                let taken = if let Some(keys) = weak {
+                    log::warn!("pipeline: print moves while the scan stands still without colour support");
+                    keys
+                } else if let StillBackgroundVerdict::Behind { degrees } = verdict {
                     log::warn!("pipeline: the poses stay {degrees:.0} degrees behind the turn of the part in the pictures; nothing is fused until they follow it");
                     sb.take_unproven_keyframes()
                 } else {
@@ -1756,7 +1769,7 @@ impl PassPipeline {
                     p.forget_from(first);
                 }
                 self.still_background.as_mut().unwrap().restart_turn();
-                self.follows = Some(Follows { trial: (!kept).then(Vec::new), lost: 0 });
+                self.follows = Some(Follows { weak_print, trial: (!kept).then(Vec::new), lost: 0 });
             }
             StillBackgroundVerdict::InStep => {
                 log::info!("pipeline: the poses follow the part again");
@@ -1769,13 +1782,14 @@ impl PassPipeline {
         }
         let Some(follows) = self.follows.as_mut() else { return };
         follows.lost = if tracking { 0 } else { follows.lost + 1 };
+        let weak_print = follows.weak_print;
         let contradicted = matches!(verdict, StillBackgroundVerdict::Doubt | StillBackgroundVerdict::Behind { .. } | StillBackgroundVerdict::Stands);
         if contradicted || follows.lost >= TRIAL_LOST_FRAMES {
             self.drop_trial(tracker);
         }
         status.state = TrackingState::Lost;
         status.keyframe = None;
-        status.out_of_range = Some(scancraft_slam::OutOfRange { distance_mm: None, follows_still: true });
+        status.out_of_range = Some(scancraft_slam::OutOfRange { distance_mm: None, follows_still: true, weak_print });
     }
 
     /// A fused frame with a fixed marker pose in a pass with [`DepthTiming`]: the frames waiting

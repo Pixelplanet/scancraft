@@ -121,6 +121,8 @@ pub struct OutOfRange {
     /// The part is in range, but the poses followed something that stands still (Hybrid HD): what stands
     /// beside or behind the turntable has to go.
     pub follows_still: bool,
+    /// The picture moved without a reliable colour anchor while the scan stood still.
+    pub weak_print: bool,
 }
 
 /// A pose for the next frame from another source (marker or colour tracking).

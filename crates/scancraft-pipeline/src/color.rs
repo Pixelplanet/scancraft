@@ -502,6 +502,14 @@ impl PoseEstimator for ColorPoseEstimator {
         Some(self.stats)
     }
 
+    fn weak_turntable_print(&self) -> bool {
+        !self.feature_pass && !self.platter_found && self.volume.is_none() && !self.object_only
+            && !self.shape_holds && self.last_record.is_some_and(|r| {
+                !matches!(r.kind, Some(HintKind::Fixed))
+                    && !(self.anchor_quality() && depth_supported(r.depth_inliers as usize, r.inliers as usize, self.tracker.config.min_inliers))
+            })
+    }
+
     fn colour_record(&self) -> Option<ColourFrameRecord> {
         self.last_record
     }

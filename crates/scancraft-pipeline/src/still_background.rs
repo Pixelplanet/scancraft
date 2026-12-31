@@ -26,6 +26,8 @@
 //! Everything here works on device time and the frames themselves, never on wall time, so a
 //! replay decides exactly as the live pass did.
 
+mod unplaced;
+
 use crate::picture_turn::{PictureTurn, Said, View};
 use glam::{Vec2, Vec3};
 use scancraft_color::features::{detect, match_features, Feature, FeatureConfig};
@@ -215,6 +217,7 @@ struct Interval {
 /// What Hybrid HD has besides.
 #[derive(Default)]
 struct Hybrid {
+    unplaced: Option<unplaced::Unplaced>,
     turn: PictureTurn,
     /// The poses follow something that stands still.
     follows: bool,
@@ -293,6 +296,30 @@ impl StillBackground {
         }
     }
 
+    /// An independent contradiction when neither a platter nor strong print
+    /// constrains a Hybrid Color pose. Keep its own take-back list: even a
+    /// moving patch with depth may have been ignored by the shape fit.
+    pub(crate) fn check_print(
+        &mut self,
+        frame: &SensorFrame,
+        pose: Transform,
+        keyframe: Option<u64>,
+        unsupported: bool,
+    ) -> Option<Vec<(u64, u64)>> {
+        let h = self.hybrid.as_mut()?;
+        let Some(color) = frame.color.as_ref().filter(|_| unsupported && !h.follows) else {
+            h.unplaced = None;
+            return None;
+        };
+        let keys = unplaced::Unplaced::check(
+            &mut h.unplaced, frame.timestamp_ms, &color.image, pose,
+            keyframe.map(|id| (frame.frame_index, id)),
+        )?;
+        h.follows = true;
+        h.stands = Some(None);
+        Some(keys)
+    }
+
     /// The notice of a Hybrid HD pass with colour pictures.
     pub fn for_hybrid(min_mm: f32, max_mm: f32) -> Self {
         // (Weak print counts too: the colour tracker lowers its threshold as far when it is short of print.)
@@ -311,6 +338,7 @@ impl StillBackground {
         self.reference = None;
         self.pending_keyframes.clear();
         if let Some(h) = &mut self.hybrid {
+            h.unplaced = None;
             h.turn.restart();
             h.unproven.clear();
             h.stands = h.stands.map(|_| None);
