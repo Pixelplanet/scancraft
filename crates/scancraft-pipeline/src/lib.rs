@@ -1253,8 +1253,11 @@ impl PassPipeline {
     fn take_back(&mut self, taken: Vec<(u64, u64)>, tracker: &mut Tracker) -> bool {
         if !taken.is_empty() {
             let flags: Vec<(u64, bool)> = taken.iter().map(|&(_, id)| (id, true)).collect();
+            // Reported: what the notice turns from kept to discarded. A frame the user had
+            // discarded before is not its doing.
+            let kept_until_now: std::collections::HashSet<u64> = tracker.keyframes().iter().filter(|k| !k.discarded).map(|k| k.id).collect();
             tracker.set_discarded_many(&flags);
-            self.still_background_discarded.extend(taken.iter().map(|&(_, id)| id));
+            self.still_background_discarded.extend(taken.iter().map(|&(_, id)| id).filter(|id| kept_until_now.contains(id)));
         }
         let kept = tracker.keyframes().iter().any(|k| !k.discarded);
         if let (true, Some(&(first, _)), Some(c)) = (kept, taken.first(), self.color.as_mut()) {
@@ -2653,6 +2656,35 @@ pub fn marker_line_pieces_recorded(settings: &serde_json::Value) -> bool {
 
 #[cfg(test)]
 mod tests {
+    /// The notice reports what it took out. A frame the user had discarded before is not its
+    /// doing: the app would keep it out for good, also against Undo.
+    #[test]
+    fn taking_frames_back_reports_only_the_ones_that_were_kept() {
+        let frame = |id: u64, discarded: bool| {
+            scancraft_slam::Keyframe::from_data(scancraft_slam::KeyframeData {
+                id,
+                pose: Default::default(),
+                rmse_mm: 0.2,
+                visibility_conflict: 0.0,
+                new_points: 1,
+                discarded,
+                keyframe: true,
+                imu: None,
+                centroid: glam::Vec3::ZERO,
+                points: vec![([1.0, 2.0, 3.0], [0, 0, 127])],
+                view: None,
+                registration: vec![([1.0, 2.0, 3.0], [0, 0, 127])],
+                coarse_voxels: None,
+                leave_out_still: false,
+            })
+        };
+        let mut tracker = scancraft_slam::Tracker::from_keyframes(Default::default(), vec![frame(1, true), frame(2, false), frame(3, false)]);
+        let mut pipeline = super::pipeline_for(&scancraft_driver::ScanConfig::default(), 150.0, 500.0).unwrap();
+        assert!(pipeline.take_back(vec![(0, 1), (0, 2)], &mut tracker), "frame 3 is left");
+        assert_eq!(pipeline.take_still_background_discarded(), [2]);
+        assert!(tracker.keyframes().iter().filter(|k| !k.discarded).map(|k| k.id).eq([3]));
+    }
+
     #[test]
     fn a_point_is_beside_the_object_only_clearly_outside_its_area() {
         let camera = scancraft_core::ColorCamera {
