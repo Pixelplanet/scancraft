@@ -256,7 +256,7 @@ fn frame_centre_and_radius(data: &scancraft_slam::KeyframeData, frame_to_pic: &P
 }
 
 /// Pairs each picture with its stored, non-discarded frame of the same session (`depth_frame_index`,
-/// else nearest within `max_dt_ms`), then thins to at most `max_views` by raising the angle and
+/// else nearest within `max_dt_ms`; none if the picture's own frame was discarded), then thins to at most `max_views` by raising the angle and
 /// shift limits together.
 fn select_candidates(
     stored: &[StoredFrame],
@@ -266,8 +266,10 @@ fn select_candidates(
     // Index non-discarded stored frames by session for O(1) exact match and fast time lookup.
     let mut by_num: HashMap<(u32, u64), usize> = HashMap::new();
     let mut by_session: HashMap<u32, Vec<(u64, usize)>> = HashMap::new();
+    let mut gone: Vec<&StoredFrame> = Vec::new();
     for (fi, sf) in stored.iter().enumerate() {
         if sf.data.discarded {
+            gone.push(sf);
             continue;
         }
         by_num.entry((sf.session, sf.number)).or_insert(fi);
@@ -276,9 +278,23 @@ fn select_candidates(
 
     let mut all = Vec::with_capacity(pictures.len());
     for (pi, pic) in pictures.iter().enumerate() {
-        let matched = by_num
-            .get(&(pic.session, pic.rgb.depth_frame_index))
-            .copied()
+        let number = pic.rgb.depth_frame_index;
+        let exact = by_num.get(&(pic.session, number)).copied();
+        // A picture of a discarded frame shows what was discarded, not what a neighbour saw.
+        let own_gone = exact.is_none() && {
+            let kept_dt = by_session
+                .get(&pic.session)
+                .and_then(|list| list.iter().map(|&(t, _)| t.abs_diff(pic.rgb.timestamp_ms)).min());
+            gone.iter().filter(|g| g.session == pic.session).any(|g| {
+                let dt = g.time_ms.abs_diff(pic.rgb.timestamp_ms);
+                g.number == number
+                    || (dt <= s.max_pair_dt_ms && kept_dt.is_none_or(|kept| dt < kept))
+            })
+        };
+        if own_gone {
+            continue;
+        }
+        let matched = exact
             .or_else(|| {
                 let list = by_session.get(&pic.session)?;
                 let mut best: Option<(u64, usize)> = None;
@@ -823,6 +839,8 @@ mod tests {
     use super::*;
     use glam::{Mat3, Vec2, Vec3};
     use scancraft_core::PinholeIntrinsics;
+    use scancraft_color::RgbKeyframe;
+    use scancraft_slam::KeyframeData;
 
     fn test_camera() -> ColorCamera {
         ColorCamera {
@@ -838,6 +856,67 @@ mod tests {
             rotation: Mat3::from_rotation_y(0.05),
             translation: Vec3::new(-24.0, 0.5, -2.0),
         }
+    }
+
+    #[test]
+    fn a_picture_of_a_discarded_frame_is_not_paired_with_its_neighbour() {
+        // Three frames 80 ms apart; the middle one is discarded and lies 2 mm off.
+        let frame = |id: u64, discarded: bool, off: f32| KeyframeData {
+            id,
+            pose: scancraft_core::Transform {
+                translation: Vec3::new(off, 0.0, 0.0),
+                ..Default::default()
+            },
+            rmse_mm: 0.1,
+            visibility_conflict: 0.0,
+            new_points: 1,
+            discarded,
+            keyframe: true,
+            imu: None,
+            centroid: Vec3::new(0.0, 250.0, 0.0),
+            points: vec![([-20.0, 250.0, 0.0], [0, -127, 0]), ([20.0, 250.0, 0.0], [0, -127, 0])],
+            view: None,
+            registration: Vec::new(),
+            coarse_voxels: None,
+            leave_out_still: false,
+        };
+        let data = [frame(10, false, 0.0), frame(11, true, 2.0), frame(12, false, 0.0)];
+        let stored: Vec<StoredFrame> = data
+            .iter()
+            .enumerate()
+            .map(|(i, data)| StoredFrame {
+                data,
+                session: 0,
+                number: 100 + i as u64,
+                time_ms: 1_000 + 80 * i as u64,
+            })
+            .collect();
+        let paired = |number: u64, time_ms: u64| {
+            let rgb = RgbKeyframe {
+                id: 1,
+                timestamp_ms: time_ms,
+                jpeg: std::sync::Arc::new(Vec::new()),
+                width: 640,
+                height: 512,
+                camera: std::sync::Arc::new(test_camera()),
+                sensor_pose: Default::default(),
+                camera_pose: Default::default(),
+                sharpness: 1.0,
+                depth_frame_index: number,
+                object: None,
+            };
+            let pictures = [Picture { rgb: &rgb, session: 0 }];
+            select_candidates(&stored, &pictures, &ClosureSettings::default())
+                .first()
+                .map(|c| c.stored_idx)
+        };
+        // Its number names the discarded frame.
+        assert_eq!(paired(101, 1_080), None);
+        // A frame the pass did not store, taken nearest the discarded one.
+        assert_eq!(paired(999, 1_070), None);
+        // A kept frame, and a frame the pass did not store beside a kept one.
+        assert_eq!(paired(100, 1_000), Some(0));
+        assert_eq!(paired(999, 1_150), Some(2));
     }
 
     #[test]
