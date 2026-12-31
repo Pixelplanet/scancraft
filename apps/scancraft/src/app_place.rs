@@ -1373,9 +1373,9 @@ mod tests {
         let bar = |x0: f32, x1: f32| -> Vec<Point3D> {
             let (pitch, y_half, z_top) = (0.5f32, 10.0f32, 14.0);
             let mut out: Vec<Point3D> = Vec::new();
-            let mut grid = |a: f32, b: f32, n: usize, f: &dyn Fn(f32, f32) -> (Vec3, Vec3)| {
-                for i in 0..n {
-                    for j in 0..n {
+            let mut grid = |a: f32, b: f32, na: usize, nb: usize, f: &dyn Fn(f32, f32) -> (Vec3, Vec3)| {
+                for i in 0..na {
+                    for j in 0..nb {
                         let (p, nrm) = f(a + i as f32 * pitch, b + j as f32 * pitch);
                         out.push(Point3D::new(p.to_array()).with_normal(nrm.to_array()));
                     }
@@ -1384,9 +1384,9 @@ mod tests {
             let nx = ((x1 - x0) / pitch) as usize + 1;
             let ny = (2.0 * y_half / pitch) as usize + 1;
             let nz = (z_top / pitch) as usize + 1;
-            grid(x0, -y_half, nx, &|x, y| (Vec3::new(x, y, z_top), Vec3::Z)); // top
-            grid(x0, -y_half, nz, &|x, z| (Vec3::new(x, -y_half, z), -Vec3::Y)); // front wall
-            grid(x0, -y_half, nz, &|x, z| (Vec3::new(x, y_half, z), Vec3::Y)); // back wall
+            grid(x0, -y_half, nx, ny, &|x, y| (Vec3::new(x, y, z_top), Vec3::Z)); // top
+            grid(x0, 0.0, nx, nz, &|x, z| (Vec3::new(x, -y_half, z), -Vec3::Y)); // front wall
+            grid(x0, 0.0, nx, nz, &|x, z| (Vec3::new(x, y_half, z), Vec3::Y)); // back wall
             out
         };
         let mut app = app();
