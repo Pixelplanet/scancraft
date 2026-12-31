@@ -4304,9 +4304,10 @@ impl ScanCraftApp {
     /// the history holds too much memory of its own.
     fn record(&mut self, snapshot: Snapshot) {
         self.project.seen_passes.extend(snapshot.passes.iter().map(|p| p.id));
-        self.history.push(snapshot);
+        let mut dropped = self.history.push(snapshot);
         let live = self.snapshot("").blocks();
-        self.history.trim(&live);
+        dropped.extend(self.history.trim(&live));
+        self.note_history_dropped(&dropped);
     }
 
     /// Records the project as it is now as the state before `label` (a step done right after

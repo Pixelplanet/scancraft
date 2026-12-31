@@ -515,7 +515,7 @@ fn comparison(app: &mut ScanCraftApp, ui: &mut egui::Ui) -> Option<Press> {
     }
     kit::note(
         ui,
-        "After Replace, Undo brings the old pass back until the project is closed. Keep Both keeps it for good.",
+        "After Replace, Undo brings the old pass back while the step is in the history. Keep Both keeps it for good.",
     );
     press
 }

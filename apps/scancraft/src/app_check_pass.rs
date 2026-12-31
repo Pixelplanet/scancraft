@@ -590,7 +590,7 @@ impl ScanCraftApp {
         self.say(
             Tone::Success,
             format!(
-                "Checked {name}: {} frames moved (median {:.2} mm, largest {:.2} mm{turn}), {} set aside{cleaning}{pictures} · Undo brings the old pass back until the project is closed",
+                "Checked {name}: {} frames moved (median {:.2} mm, largest {:.2} mm{turn}), {} set aside{cleaning}{pictures} · Undo brings the old pass back while the step is in the history",
                 outcome.moved.0, outcome.moved.1, outcome.moved.2, outcome.set_aside
             ),
         );

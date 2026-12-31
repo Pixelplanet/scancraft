@@ -1194,12 +1194,19 @@ pub struct PassSnapshot {
 /// Undo history: the states before each action (oldest first) and, after an undo, the states
 /// that can be redone (next first). Bounded by memory, not by a small step count: snapshots
 /// share unchanged geometry, so only what each action replaced counts (see [`Snapshot`]).
-#[derive(Default)]
 pub struct History {
     pub(crate) undo: Vec<Snapshot>,
     pub(crate) redo: Vec<Snapshot>,
     /// The steps that could be redone when the running capture started (`push_capture`).
     pub(crate) set_aside: Vec<Snapshot>,
+    /// Most memory the history may hold on its own ([`HISTORY_BUDGET_BYTES`]).
+    pub(crate) budget: usize,
+}
+
+impl Default for History {
+    fn default() -> Self {
+        History { undo: Vec::new(), redo: Vec::new(), set_aside: Vec::new(), budget: HISTORY_BUDGET_BYTES }
+    }
 }
 
 /// Most steps kept, however small.
@@ -1218,25 +1225,38 @@ pub struct TimelineStep {
 
 impl History {
     /// Records the state before a new action. The redo branch is dropped. The caller trims
-    /// against the live project afterwards ([`trim`](Self::trim)).
-    pub fn push(&mut self, snapshot: Snapshot) {
+    /// against the live project afterwards ([`trim`](Self::trim)). Returns the labels of the steps
+    /// the history no longer holds.
+    pub fn push(&mut self, snapshot: Snapshot) -> Vec<String> {
         self.redo.clear();
         self.set_aside.clear();
         self.undo.push(snapshot);
+        let mut dropped = Vec::new();
         while self.undo.len() > MAX_HISTORY {
-            self.undo.remove(0);
+            dropped.push(self.undo.remove(0).label);
         }
+        dropped
     }
 
     /// Drops the oldest steps while there are too many or they hold too much memory that the
-    /// live project (`live`: its blocks, as `Snapshot::blocks`) does not share.
-    pub fn trim(&mut self, live: &[(usize, usize)]) {
+    /// live project (`live`: its blocks, as `Snapshot::blocks`) does not share. What a capture
+    /// set aside for Redo goes first, the furthest step first. Returns the labels of the steps
+    /// Undo no longer reaches.
+    pub fn trim(&mut self, live: &[(usize, usize)]) -> Vec<String> {
+        let mut dropped = Vec::new();
         while self.undo.len() > MAX_HISTORY {
-            self.undo.remove(0);
+            dropped.push(self.undo.remove(0).label);
         }
-        while self.undo.len() > 1 && self.held_bytes(live) > HISTORY_BUDGET_BYTES {
-            self.undo.remove(0);
+        while self.held_bytes(live) > self.budget {
+            if !self.set_aside.is_empty() {
+                self.set_aside.remove(0);
+            } else if self.undo.len() > 1 {
+                dropped.push(self.undo.remove(0).label);
+            } else {
+                break;
+            }
         }
+        dropped
     }
 
     /// Memory held by the history alone: every distinct block once, minus the live project's.
@@ -1469,11 +1489,8 @@ mod tests {
         assert!(!h.can_redo());
     }
 
-    #[test]
-    fn the_history_keeps_shared_geometry_once_and_trims_by_memory() {
-        let big = |n: usize| CloudLayer::new(PointCloud::from_points(vec![Point3D::new([0.0, 0.0, 0.0]); n]), 1);
-        let layer = big(1000);
-        let pass = |layer: &CloudLayer| PassSnapshot {
+    fn pass_of(layer: &CloudLayer) -> PassSnapshot {
+        PassSnapshot {
             id: 1,
             name: "P".into(),
             layer: layer.clone(),
@@ -1487,10 +1504,16 @@ mod tests {
             rgb_keyframes: Vec::new(),
             markers: Vec::new(),
             unfinished: false,
-        };
+        }
+    }
+
+    #[test]
+    fn the_history_keeps_shared_geometry_once_and_trims_by_memory() {
+        let big = |n: usize| CloudLayer::new(PointCloud::from_points(vec![Point3D::new([0.0, 0.0, 0.0]); n]), 1);
+        let layer = big(1000);
         let mut h = History::default();
         for i in 0..5 {
-            h.push(Snapshot { passes: vec![pass(&layer)], label: format!("step {i}"), ..Default::default() });
+            h.push(Snapshot { passes: vec![pass_of(&layer)], label: format!("step {i}"), ..Default::default() });
         }
         // Five steps, one shared cloud: held once, and not at all while the live project has it.
         let live = vec![(Arc::as_ptr(&layer.cloud) as usize, layer.bytes())];
@@ -1500,12 +1523,49 @@ mod tests {
         let huge = HISTORY_BUDGET_BYTES / (std::mem::size_of::<Point3D>() + std::mem::size_of::<GpuPoint>()) / 3 + 1;
         let mut h = History::default();
         for i in 0..5 {
-            h.push(Snapshot { passes: vec![pass(&big(huge))], label: format!("huge {i}"), ..Default::default() });
+            h.push(Snapshot { passes: vec![pass_of(&big(huge))], label: format!("huge {i}"), ..Default::default() });
             h.trim(&[]);
         }
         assert!(h.held_bytes(&[]) <= HISTORY_BUDGET_BYTES, "{} bytes held", h.held_bytes(&[]));
         assert_eq!(h.timeline().last().unwrap().label, "huge 4", "the newest step is kept");
         assert!(h.timeline().len() < 5);
+    }
+
+    /// history-4: at the start of a capture the redo steps it set aside go first when the history
+    /// is over its budget; the undo steps stay as long as that is enough.
+    #[test]
+    fn a_full_history_drops_the_set_aside_steps_before_the_undo_steps() {
+        let small = CloudLayer::new(PointCloud::from_points(vec![Point3D::new([0.0, 0.0, 0.0]); 10]), 1);
+        let big = CloudLayer::new(PointCloud::from_points(vec![Point3D::new([0.0, 0.0, 0.0]); 10_000]), 2);
+        let step = |label: &str, layer: &CloudLayer| Snapshot { passes: vec![pass_of(layer)], label: label.into(), ..Default::default() };
+        let mut h = History { budget: big.bytes() / 2, ..Default::default() };
+        h.push(step("a", &small));
+        h.push(step("b", &small));
+        h.push(step("c", &small));
+        // Undo "c": the state with the big cloud can be redone.
+        let back = h.jump(step("", &big), -1).unwrap();
+        h.push_capture(back);
+        h.trim(&[]);
+        let labels: Vec<String> = h.timeline().iter().map(|s| s.label.clone()).collect();
+        assert_eq!(labels, ["a", "b", "c"], "no undo step was needed");
+        assert!(h.set_aside.is_empty(), "the redo step went");
+    }
+
+    /// history-4: a capture that keeps its step drops what it had set aside — but only the newest
+    /// capture's own: a late worker of an earlier pass must not clear the list of the new one.
+    #[test]
+    fn only_the_newest_capture_drops_what_it_set_aside() {
+        let capture = |pass| Snapshot { capture: Some(CaptureStep { pass, from_frame: 0, continued: false }), ..Default::default() };
+        let mut h = History::default();
+        h.push_capture(capture(1));
+        h.push(Snapshot { label: "x".into(), ..Default::default() });
+        h.jump(Snapshot::default(), -1).unwrap();
+        h.push_capture(capture(2));
+        assert_eq!(h.set_aside.len(), 1);
+        h.capture_kept(1);
+        assert_eq!(h.set_aside.len(), 1, "pass 2 is the newest capture");
+        h.capture_kept(2);
+        assert!(h.set_aside.is_empty());
     }
 
     #[test]

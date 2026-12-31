@@ -45,10 +45,20 @@ impl NoticeDiscards {
 impl History {
     /// Records the state before a capture. The undone steps are set aside instead of dropped:
     /// they come back when the capture turns out to have caught nothing.
-    pub fn push_capture(&mut self, snapshot: Snapshot) {
+    pub fn push_capture(&mut self, snapshot: Snapshot) -> Vec<String> {
         let undone = std::mem::take(&mut self.redo);
-        self.push(snapshot);
+        let dropped = self.push(snapshot);
         self.set_aside = undone;
+        dropped
+    }
+
+    /// Pass `pass`'s capture keeps its step: what it set aside cannot come back any more. Only
+    /// if it is the newest capture — a late worker of an earlier pass must leave the list of a
+    /// capture that has started since.
+    pub fn capture_kept(&mut self, pass: u32) {
+        if self.undo.iter().rev().find_map(|s| s.capture).is_some_and(|c| c.pass == pass) {
+            self.set_aside.clear();
+        }
     }
 
     /// Names the newest step (a new pass gets its name after the state before it was recorded).
@@ -276,9 +286,27 @@ impl ScanCraftApp {
         let label = if continued { format!("Continue {}", self.pass_name(pass)) } else { "Scan".to_string() };
         let mut before = self.snapshot(&label);
         before.capture = Some(CaptureStep { pass, from_frame, continued });
-        self.history.push_capture(before);
+        let mut dropped = self.history.push_capture(before);
         let live = self.snapshot("").blocks();
-        self.history.trim(&live);
+        dropped.extend(self.history.trim(&live));
+        self.note_history_dropped(&dropped);
+    }
+
+    /// Replace and Use the Result promise that Undo brings the old pass back while the step is in
+    /// the history: when a full history drops such a step, the next message says so. (Not said
+    /// here: the caller's own message would overwrite it at once.)
+    pub(crate) fn note_history_dropped(&mut self, dropped: &[String]) {
+        for label in ["Track Again", "Check Pass"] {
+            if !dropped.iter().any(|d| d == label) {
+                continue;
+            }
+            let note = format!("Undo no longer reaches {label}: the history is full");
+            match &mut self.carried_note {
+                Some(said) if said.contains(&note) => {}
+                Some(said) => *said = format!("{said} · {note}"),
+                None => self.carried_note = Some(note),
+            }
+        }
     }
 
     /// Whether pass `id`'s surface is still being worked on by its scan worker (during the capture
@@ -307,7 +335,10 @@ impl ScanCraftApp {
         };
         self.history.finish_capture_states(pass, p, notices);
         let Some(before) = self.history.before_capture(pass) else { return };
-        let Some(step) = before.capture.filter(|c| c.continued) else { return };
+        let Some(step) = before.capture.filter(|c| c.continued) else {
+            self.history.capture_kept(pass);
+            return;
+        };
         let was = before.passes.iter().find(|b| b.id == pass);
         // (Continuing also takes back an object accepted for the whole pass: that is a change.)
         let changed = p.keyframes.iter().any(|k| k.id >= step.from_frame) || was.is_none_or(|b| b.meta.object_set != p.meta.object_set);
@@ -315,6 +346,7 @@ impl ScanCraftApp {
             self.history.drop_capture(pass, false);
             return;
         }
+        self.history.capture_kept(pass);
         // Results made from the pass before do not hold its new frames. (They are in the state
         // before the capture; the states of a pause must not bring them back either.)
         let reason = format!("{} has new frames", self.pass_name(pass));

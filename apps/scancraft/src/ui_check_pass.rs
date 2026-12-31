@@ -352,7 +352,7 @@ fn comparison(app: &mut ScanCraftApp, ui: &mut egui::Ui) -> Option<Press> {
     ui.add_space(t.space_6);
     kit::note(
         ui,
-        "Use the Result puts the checked frames in the pass, as one undo step: Undo brings the old pass back until the project is closed. The pass keeps its coordinates; a cleaning made on the old surface is taken back.",
+        "Use the Result puts the checked frames in the pass, as one undo step: Undo brings the old pass back while the step is in the history. The pass keeps its coordinates; a cleaning made on the old surface is taken back.",
     );
     press
 }
