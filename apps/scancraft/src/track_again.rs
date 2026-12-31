@@ -982,7 +982,7 @@ impl TrackResult {
         PassMeta {
             scan_config: config,
             track_basis,
-            turntable_region: if self.motion.unwrap_or(old.scan_config.turntable_mode).is_turntable() { self.turntable_region } else { None },
+            turntable_region: if self.motion.unwrap_or(self.scan_config.turntable_mode).is_turntable() { self.turntable_region } else { None },
             marker_map,
             dense_marker_fusion: fresh.dense_marker_fusion,
             one_layer_fusion: fresh.one_layer_fusion,

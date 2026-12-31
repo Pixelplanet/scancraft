@@ -375,10 +375,13 @@ fn ai_models_section(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
             app.refresh_ai_status();
             app.ai_pack_modal = true;
         }
-        if kit::button(ui, "Remove AI Models…", Button::Normal, status.ready)
-            .on_disabled_hover_text("The AI models are not installed")
-            .clicked()
-        {
+        // Files that are there but not usable can be removed too, as in the dialog.
+        let files = status.models_dir.exists() || status.runtime_dir.exists();
+        let mut remove = kit::button(ui, "Remove AI Models…", Button::Normal, files);
+        if !files {
+            remove = crate::ui_panels::grey_because(remove, "There are no AI model files to remove");
+        }
+        if remove.clicked() {
             app.refresh_ai_status();
             app.ai_pack_modal = true;
         }
@@ -386,7 +389,7 @@ fn ai_models_section(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
     ui.add_space(t.space_4);
     kit::note(
         ui,
-        "AI Object finds the object you draw a box round, in Clean and while scanning. Both buttons open AI Models, where you install or remove the files and choose their folder.",
+        "AI Object finds the object you draw a box round, in Clean and while scanning. Both buttons open AI Models, where you download the files, install them from a folder or remove them.",
     );
 }
 
@@ -648,5 +651,50 @@ mod tests {
         assert!(!app.settings_window.open);
         assert_eq!(app.prefs.default_project_folder.as_deref(), Some(typed.as_path()));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The AI Models section drawn, with every text and where it is.
+    fn ai_section_texts(app: &mut ScanCraftApp, ctx: &egui::Context) -> Vec<(String, egui::Rect)> {
+        let out = drawn(app, ctx, 1280.0, 720.0);
+        let mut found = Vec::new();
+        out.shapes.iter().for_each(|c| texts(&c.shape, &mut found));
+        found
+    }
+
+    /// screen-4: the note promised that the folder can be chosen in AI Models, which it cannot.
+    #[test]
+    fn the_ai_models_note_says_what_the_dialog_offers() {
+        let mut app = app();
+        app.open_settings(SettingsSection::AiModels);
+        let ctx = ctx();
+        let all: String = ai_section_texts(&mut app, &ctx).into_iter().map(|(t, _)| t).collect::<Vec<_>>().join(" | ");
+        assert!(!all.contains("choose their folder"), "{all}");
+        assert!(all.contains("where you download the files, install them from a folder or remove them."), "{all}");
+    }
+
+    /// screen-5: Remove AI Models was grey for files that are there but not usable (a download cut
+    /// short), although the dialog it opens offers to remove them.
+    #[test]
+    fn remove_ai_models_is_enabled_while_there_are_files_to_remove() {
+        let mut app = app();
+        let dir = app.prefs_path.as_ref().unwrap().parent().unwrap().to_path_buf();
+        for (there, opens) in [(false, false), (true, true)] {
+            app.ai_pack_modal = false;
+            app.open_settings(SettingsSection::AiModels);
+            let ctx = ctx();
+            app.ai_status.ready = false;
+            app.ai_status.models_dir = if there { dir.clone() } else { dir.join("no-models") };
+            app.ai_status.runtime_dir = dir.join("no-runtime");
+            let at = ai_section_texts(&mut app, &ctx)
+                .into_iter()
+                .find(|(t, _)| t == "Remove AI Models…")
+                .expect("the button")
+                .1
+                .center();
+            let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+            frame(&mut app, &ctx, 1280.0, 720.0, vec![egui::Event::PointerMoved(at), button(true)]);
+            frame(&mut app, &ctx, 1280.0, 720.0, vec![button(false)]);
+            assert_eq!(app.ai_pack_modal, opens, "files there: {there}");
+        }
     }
 }

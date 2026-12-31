@@ -160,7 +160,7 @@ fn a_recovered_recording_leaves_still_things_out_only_as_its_capture_did() {
     app.disconnect();
     app.close_active_tab();
     drop(app);
-    let mut app = app();
+    let mut app = crate::app::tests::app();
     app.prefs.work_root = Some(dir.join("work"));
     app.check_leftovers();
     assert_eq!(app.orphan_captures.len(), 1, "{}", app.status);
