@@ -307,12 +307,12 @@ impl StillBackground {
         unsupported: bool,
     ) -> Option<Vec<(u64, u64)>> {
         let h = self.hybrid.as_mut()?;
-        let Some(color) = frame.color.as_ref().filter(|_| unsupported && !h.follows) else {
+        if !unsupported || h.follows {
             h.unplaced = None;
             return None;
         };
         let keys = unplaced::Unplaced::check(
-            &mut h.unplaced, frame.timestamp_ms, &color.image, pose,
+            &mut h.unplaced, frame.timestamp_ms, frame.color.as_ref().map(|c| &c.image), pose,
             keyframe.map(|id| (frame.frame_index, id)),
         )?;
         h.follows = true;

@@ -7,7 +7,7 @@ use scancraft_color::image_ops::{downsample2, to_gray, Gray};
 use scancraft_core::{RgbImage, Transform};
 
 pub(super) struct Unplaced {
-    reference: Gray,
+    reference: Option<Gray>,
     at: u64,
     pose: Transform,
     direction: Vec2,
@@ -26,7 +26,7 @@ impl Unplaced {
     pub(super) fn check(
         run: &mut Option<Self>,
         at: u64,
-        image: &RgbImage,
+        image: Option<&RgbImage>,
         pose: Transform,
         key: Option<(u64, u64)>,
     ) -> Option<Vec<(u64, u64)>> {
@@ -38,7 +38,7 @@ impl Unplaced {
             *run = None;
         }
         let r = run.get_or_insert_with(|| Self {
-            reference: picture(image),
+            reference: None,
             at,
             pose,
             direction: Vec2::ZERO,
@@ -51,12 +51,34 @@ impl Unplaced {
                 .transform_point3(centre)
                 .distance(r.pose.transform_point3(centre))
                 > 3.;
+        // The depth stream can lead the first picture. Include those keys
+        // only over a short gap with the same stationary pose. Once a picture
+        // was seen, losing the stream breaks the chain of evidence.
+        let Some(image) = image else {
+            if r.reference.is_some() {
+                *run = None;
+            } else {
+                r.keys.extend(key);
+            }
+            return None;
+        };
+        let Some(reference) = r.reference.as_ref() else {
+            if r.moved {
+                r.keys.clear();
+                r.pose = pose;
+                r.moved = false;
+            }
+            r.at = at;
+            r.reference = Some(picture(image));
+            r.keys.extend(key);
+            return None;
+        };
         if at - r.at >= 1000 {
             let next = picture(image);
             let dir = if r.moved {
                 Vec2::ZERO
             } else {
-                shift(&r.reference, &next)
+                shift(reference, &next)
             };
             r.moved = false;
             if dir == Vec2::ZERO || r.direction.dot(dir) < 0. {
@@ -66,7 +88,7 @@ impl Unplaced {
             } else {
                 r.intervals += 1;
             }
-            r.reference = next;
+            r.reference = Some(next);
             r.direction = dir;
             r.at = at;
         }
@@ -174,18 +196,19 @@ mod tests {
     #[test]
     fn only_a_sustained_contradiction_takes_back_the_interval() {
         let mut run = None;
+        assert!(Unplaced::check(&mut run, 0, None, Transform::default(), Some((0, 9))).is_none());
         for i in 0..4 {
             let keys = Unplaced::check(
                 &mut run,
-                i * 1000,
-                &print(i as usize * 3),
+                i * 1000 + 1300,
+                Some(&print(i as usize * 3)),
                 Transform::default(),
-                Some((i, 10 + i)),
+                Some((i + 1, 10 + i)),
             );
             if i < 3 {
                 assert!(keys.is_none());
             } else {
-                assert_eq!(keys.unwrap(), [(0, 10), (1, 11), (2, 12), (3, 13)]);
+                assert_eq!(keys.unwrap(), [(0, 9), (1, 10), (2, 11), (3, 12), (4, 13)]);
             }
         }
     }
@@ -204,10 +227,14 @@ mod tests {
                 let angle = if case == 3 { 0.05 * i as f32 } else { 0. };
                 let pose =
                     Transform::from_rotation_translation(Quat::from_rotation_z(angle), Vec3::ZERO);
-                assert!(
-                    Unplaced::check(&mut run, at, &print(offset as usize * 3), pose, None)
-                        .is_none()
-                );
+                assert!(Unplaced::check(
+                    &mut run,
+                    at,
+                    Some(&print(offset as usize * 3)),
+                    pose,
+                    None
+                )
+                .is_none());
             }
         }
     }
