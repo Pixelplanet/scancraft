@@ -189,3 +189,31 @@ fn the_viewport_and_the_status_bar_say_what_to_do_about_the_depth_window() {
     app.capture = Capture::Idle;
     assert_eq!((line(&app), status(&app)), (None, "Tracking —".to_string()));
 }
+
+#[test]
+fn what_a_pause_sends_late_does_not_take_the_word_away() {
+    // While paused the worker may still hand over merged points; that update says nothing about the distance.
+    let mut app = app();
+    let ctx = egui::Context::default();
+    let (tx, rx) = app.update_channel();
+    app.updates = Some(rx);
+    let mut send = |app: &mut ScanCraftApp, u: ScanUpdate| {
+        tx.try_send(u).unwrap();
+        let t0 = Instant::now();
+        while !app.poll_updates(&ctx) {
+            assert!(t0.elapsed() < Duration::from_secs(60), "the update never arrived");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    };
+    let hint = Some(scancraft_slam::WindowVerdict::MoveBack { cm: 4 });
+    app.capture = Capture::Running;
+    send(&mut app, ScanUpdate { distance_window_mm: Some((200.0, 600.0)), depth_window_hint: hint, ..Default::default() });
+    assert_eq!(app.window_hint, hint);
+    app.capture = Capture::Paused;
+    send(&mut app, ScanUpdate::default());
+    assert_eq!(app.window_hint, hint, "a late update of the pause knows nothing of it");
+    // A frame that says nothing any more does take it away.
+    app.capture = Capture::Running;
+    send(&mut app, ScanUpdate { distance_window_mm: Some((200.0, 600.0)), ..Default::default() });
+    assert_eq!(app.window_hint, None);
+}
