@@ -2792,6 +2792,7 @@ fn finish(
                         other.from,
                     )
             });
+        let compared = places.len();
         let place = places.swap_remove(0);
         let e = place.evidence;
         verdicts[g] = if place.contradicts && !excused {
@@ -2820,7 +2821,9 @@ fn finish(
             )
         } else if excused {
             Verdict::NotChecked("It does not fit the rest of the pass as stored, but would fit if the rest had drifted, which could not be proven.".into())
-        } else if place.motion.is_none() {
+        } else if place.motion.is_none()
+            && (compared >= 2 || e.quality() >= s.carried_quality * usual.quality)
+        {
             // The evidence judges the stored place the best fit: the frame stays bit for bit and
             // the reason says so, instead of being carried off by another frame's correction.
             Verdict::NotChecked(

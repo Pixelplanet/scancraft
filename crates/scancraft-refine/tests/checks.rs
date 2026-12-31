@@ -964,7 +964,8 @@ fn a_turned_side_is_set_aside_only_where_the_pass_itself_condemns_it() {
         .find(|g| g.frames.contains(&33))
         .expect("the group of frame 33");
     assert!(matches!(&ninety.verdict, Verdict::NotChecked(_)), "{report:?}");
-    assert!(ninety.stayed_where_stored(), "{report:?}");
+    // Nothing was compared with its stored place, so the report does not claim it fits there.
+    assert!(!ninety.stayed_where_stored(), "{report:?}");
     // `max_set_aside` still refuses a pass whose condemned parts hold too much of it: the set-aside
     // side holds 99203 of 325137 points, over a quarter.
     let tight = Settings {
@@ -991,6 +992,25 @@ fn a_turned_side_is_set_aside_only_where_the_pass_itself_condemns_it() {
         .filter(|a| **a)
         .count();
     assert_eq!(lost, 16, "without the limit {lost} of 48 frames go");
+}
+
+/// A side turned by 90 degrees that nothing links and that has no other place to be compared
+/// with: it stays, but the check has not shown that it is right there.
+#[test]
+fn a_side_with_no_other_place_to_compare_is_not_found_good() {
+    let (truth, good) = round_trip();
+    let mut frames = good.clone();
+    for i in 33..48 {
+        put(&mut frames[i], &turned(90.0).then(&truth[i]));
+    }
+    let report = check(&frames, &Settings::default());
+    assert!(report.set_aside.iter().all(|a| !a), "{report:?}");
+    assert!(!report.found_good(), "{report:?}");
+    assert!(report.partly_judged(), "{report:?}");
+    let after = report.apply(&frames);
+    for i in 0..48 {
+        assert!(same_pose(&after[i], &frames[i]), "frame {i} moved");
+    }
 }
 
 #[test]
