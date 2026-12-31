@@ -239,3 +239,9 @@ A test-only replay switch divides the decoded RGB values by eight for the first 
 | XC rest | 773/773 | 1.66 / 2.67 | 1.94 / 2.62 | 6.22 / 11.86 | 8.19 / 15.43 |
 
 Neither darkened recording triggered the hold. They test drift through a lighting step, not release. On C3, 476 later frames exceeded 3° or 15 mm versus 54 originally. XC had one such frame versus zero, with no affected stored keyframe. This is a material limitation on C3 even though the stationary-start regression tests pass. A pass moving at the wrong rate can evade this hold.
+
+### Release verification
+
+- SLAM passed 303 tests. Pipeline passed 306 with one failure. All twelve Hybrid notice cases passed. The handheld printed-table after-pass test missed its factor-of-two requirement at 1.646 → 0.886 mm p95, identical to the previous run on this branch. No closure edits or relaxed limits.
+- App passed 1,372 unit tests in parallel and one integration test. Two still-crop tests and the near-window hint timed out waiting for simulated capture. All three passed serially in the same binary. The existing unused-mut warning in window_hint_tests.rs remains. Discovery was excluded. No scanner used.
+- Test the empty and retained starts separately on the scanner. Confirm that the blind interval never reappears after adding light. With a prefix, a side the scan cannot verify should stay lost and offer Continue Pass. Watch for drift on moving, dimly printed parts even without a warning.
