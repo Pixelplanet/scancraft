@@ -177,6 +177,10 @@ pub struct ColorPoseEstimator {
     joint_decided: Option<bool>,
     /// The surface of that frame.
     surface: Vec<(Vec3, Vec3)>,
+    /// A partial take-back left a colour-led pass with no colour keyframes at all: do not fall
+    /// back to pure shape ICP (which would place a round part at the wrong turn and re-found the
+    /// map there). Cleared only by a full [`restart`](PoseEstimator::restart).
+    map_lost: bool,
 }
 
 impl ColorPoseEstimator {
@@ -224,6 +228,7 @@ impl ColorPoseEstimator {
             locating: false,
             joint_decided: None,
             surface: Vec::new(),
+            map_lost: false,
         }
     }
 
@@ -269,6 +274,12 @@ impl ColorPoseEstimator {
             if !self.lost {
                 self.held_with_pictures = self.shape_holds;
             }
+        }
+        if self.map_lost {
+            // A partial take-back emptied the colour map of a colour-led pass: never fall back to
+            // unpinned shape tracking or re-seed the map at an arbitrary turn.
+            (self.use_shape, self.last_record, self.last_constraints) = (false, None, None);
+            return None;
         }
         if self.feature_by_shape() {
             (self.use_shape, self.last_record, self.last_constraints) = (true, None, None);
@@ -466,6 +477,9 @@ impl PoseEstimator for ColorPoseEstimator {
         if self.use_shape || !self.joint_export || !(turntable || self.joint_all) || self.object_only {
             return false;
         }
+        if self.map_lost {
+            return true;
+        }
         // The first pose defines the map. A late camera must still be able to seed
         // colour at a subsequent shape-tracked pose. Once seeded, missing RGB is
         // a dropout and the usual proof of placement still applies.
@@ -501,6 +515,10 @@ impl PoseEstimator for ColorPoseEstimator {
     }
 
     fn observe(&mut self, frame: &SensorFrame, status: &TrackingStatus) {
+        if self.map_lost {
+            self.tracker.reject();
+            return;
+        }
         let before = self.since_colour;
         self.since_colour = before.saturating_add(1);
         if matches!(status.state, TrackingState::Tracking | TrackingState::Slow) {
@@ -551,6 +569,7 @@ impl PoseEstimator for ColorPoseEstimator {
         self.tracker.reset();
         self.first_step = true;
         self.last_constraints = None;
+        self.map_lost = false;
     }
 
     fn forget_from(&mut self, first_frame_index: u64) {
@@ -564,6 +583,9 @@ impl PoseEstimator for ColorPoseEstimator {
         self.surface.clear();
         // A partial take-back is not a new world: unlike restart(), preserve `led` and
         // `first_step`, together with the pass configuration and all diagnostic counters.
+        // If no colour view survived in a colour-led pass, refuse to fall back to pure shape ICP
+        // or re-seed the map at an arbitrary turn.
+        self.map_lost = self.led && self.tracker.keyframe_count() == 0;
     }
 }
 
@@ -685,8 +707,15 @@ mod tests {
             assert_eq!(e.tracker.keyframe_count(), 0);
             assert!(e.led, "selective forget is not a full restart");
             assert_eq!(e.first_step, first_step, "selective forget must not rearm or spend the first-step allowance");
+            assert!(e.map_lost, "emptying a colour-led map must refuse pure-shape fallback and re-seeding");
             assert_eq!(e.tracker.counters(), counters);
             assert_eq!(e.stats, stats);
+            // With `map_lost`, `joint_enabled` stays true (so pure shape ICP cannot place an
+            // unpinned round part at the wrong turn) and `restart()` clears it.
+            e.set_joint_export(true, false);
+            assert!(e.joint_enabled(true));
+            e.restart();
+            assert!(!e.map_lost);
         }
     }
 

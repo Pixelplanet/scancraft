@@ -391,3 +391,109 @@ fn stopped_turntable_with_moving_background_keeps_the_turned_pass() {
     assert!(pass.kept.len() >= 10, "the turned pass must keep all its frames, got {}", pass.kept.len());
     assert!(!pass.pictures.is_empty(), "the turned pass must keep its colour pictures");
 }
+
+/// notice-core #3: Hybrid HD on a round printed vase where frames 1..=50 are kept, then poses lag
+/// and `Behind` takes back only the wrong suffix (`kept == true`). Calling `p.forget_from(first)`
+/// instead of `p.restart()` keeps the colour map of frames 1..=50 intact so the round vase
+/// relocalises on its print and finishes at the right turn (with `p.restart()` the empty colour
+/// map leaves the round vase stuck Lost forever).
+#[test]
+fn kept_frames_keep_their_colour_map_so_a_round_part_recovers() {
+    let m = MockMotion {
+        turntable_step_rad: 1.0f32.to_radians(),
+        period_ms: 95,
+        dark_platter: true,
+        smooth_textured_vase: true,
+        camera_distance_mm: Some(300.0),
+        depth_noise_mm: 0.15,
+        vase_offset_mm: [0.0, 0.0],
+        texture_cell_mm: 6.0,
+        texture_contrast: 0.7,
+        part: MockPart { shape: MockShape::Vase, scale: 1.2, ..Default::default() },
+        ..Default::default()
+    };
+    // Frames 1..=45: good round printed vase turning 0..45 deg.
+    // Frames 46..=75: part keeps turning 46..75 deg while poses lag at 40% (storing bad keyframes).
+    // Frames 76..=115: part is back in view from 40..80 deg (overlapping the kept 0..45 deg views)
+    // and the real ColorPoseEstimator must relocalise on the kept colour map.
+    let mut frames = render(&m, 1..=75);
+    let resume = render(&m, 40..=85);
+    for (k, mut f) in resume.into_iter().enumerate() {
+        f.frame_index = 76 + k as u64;
+        f.timestamp_ms = 75 * 95 + (k as u64 + 1) * 95;
+        if let Some(c) = f.color.as_mut() {
+            c.timestamp_ms = f.timestamp_ms;
+        }
+        frames.push(f);
+    }
+
+    // Wrap the real ColorPoseEstimator so frames 46..=75 feed lagging fixed poses (triggering
+    // `Behind` with taken-back suffix frames) while every other frame uses the real estimator
+    // untouched — including `observe`, `forget_from`, `colour_constraints`, and `joint_enabled`.
+    struct LagSuffix {
+        inner: Box<dyn PoseEstimator>,
+        motion: MockMotion,
+        lag: std::ops::RangeInclusive<u64>,
+    }
+    impl PoseEstimator for LagSuffix {
+        fn name(&self) -> &'static str { self.inner.name() }
+        fn is_colour(&self) -> bool { self.inner.is_colour() }
+        fn set_turntable_region(&mut self, r: Option<&scancraft_pipeline::TurntableRegion>) { self.inner.set_turntable_region(r); }
+        fn set_turntable_volume(&mut self, v: Option<(scancraft_pipeline::TurntableRegion, Transform)>) { self.inner.set_turntable_volume(v); }
+        fn set_object_only(&mut self, on: bool) { self.inner.set_object_only(on); }
+        fn set_outer(&mut self, t: &Tracker) { self.inner.set_outer(t); }
+        fn joint_enabled(&self, turntable: bool) -> bool { self.inner.joint_enabled(turntable) }
+        fn colour_constraints(&self) -> Option<scancraft_slam::ColourConstraints> { self.inner.colour_constraints() }
+        fn set_joint_decided(&mut self, d: Option<bool>) { self.inner.set_joint_decided(d); }
+        fn set_decided_surface(&mut self, s: &[(glam::Vec3, glam::Vec3)]) { self.inner.set_decided_surface(s); }
+        fn shape_only(&self) -> bool { self.inner.shape_only() }
+        fn shape_must_hold(&self) -> bool { self.inner.shape_must_hold() }
+        fn estimate(&mut self, frame: &SensorFrame, g: &FrameGeometry, last: &Transform) -> Option<PoseHint> {
+            if self.lag.contains(&frame.frame_index) {
+                let pose = truth(&self.motion, frame.frame_index);
+                let since = pose.rotation * truth(&self.motion, *self.lag.start()).rotation.inverse();
+                let back = glam::Quat::IDENTITY.slerp(since.inverse(), 0.6);
+                return Some(PoseHint { pose: compose(&Transform::from_rotation_translation(back, glam::Vec3::ZERO), &pose), kind: HintKind::Fixed });
+            }
+            self.inner.estimate(frame, g, last)
+        }
+        fn observe(&mut self, frame: &SensorFrame, status: &scancraft_slam::TrackingStatus) {
+            if !self.lag.contains(&frame.frame_index) {
+                self.inner.observe(frame, status);
+            }
+        }
+        fn observe_recovery(&mut self, frame: &SensorFrame, status: &scancraft_slam::TrackingStatus) { self.inner.observe_recovery(frame, status); }
+        fn restart(&mut self) { self.inner.restart(); }
+        fn forget_from(&mut self, first: u64) { self.inner.forget_from(first); }
+    }
+
+    let mut p = pipeline(TrackingMode::Color, true);
+    let inner = p.pose.take().expect("Hybrid HD Color has a ColorPoseEstimator");
+    p.pose = Some(Box::new(LagSuffix { inner, motion: m, lag: 46..=75 }));
+    let pass = run(p, &frames);
+    eprintln!(
+        "round vase kept recovery: noticed {:?} told {} again {:?} taken_out {} voided {} kept {:?}",
+        pass.noticed,
+        pass.told,
+        pass.again,
+        pass.taken_out,
+        pass.voided,
+        pass.kept.iter().map(|k| k.0).collect::<Vec<_>>()
+    );
+    assert!(pass.noticed.is_some_and(|i| (50..=75).contains(&i)), "Behind must fire on the lagging suffix, got {:?}", pass.noticed);
+    assert_eq!(pass.voided, 0, "frames 1..=45 were kept, so the world frame must not start over");
+    assert!(pass.taken_out > 0, "bad suffix frames must be taken out");
+    assert!(pass.again.is_some_and(|i| i >= 76), "the real ColorPoseEstimator must recover on its kept colour map, got {:?}", pass.again);
+    assert!(pass.kept.iter().any(|k| k.0 < 40) && pass.kept.iter().any(|k| k.0 >= 90), "both kept prefix and recovered suffix must be in the pass");
+    // The recovered suffix must land at the right turn in the kept world frame, not displaced.
+    let truth_for = |i: u64| truth(&m, if i <= 75 { i } else { i - 76 + 40 });
+    let (first_i, first_pose) = pass.kept[0];
+    let to_truth = compose(&truth_for(first_i), &first_pose.inverse());
+    let worst_deg = pass
+        .kept
+        .iter()
+        .map(|&(i, pose)| compose(&to_truth, &pose).rotation.angle_between(truth_for(i).rotation).to_degrees())
+        .fold(0.0f32, f32::max);
+    eprintln!("round vase kept recovery worst error across prefix+suffix: {worst_deg:.2} deg");
+    assert!(worst_deg < 3.0, "recovered suffix landed at wrong turn: worst {worst_deg:.2} deg");
+}
