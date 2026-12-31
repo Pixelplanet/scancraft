@@ -2261,6 +2261,7 @@ fn a_fault_free_small_far_pass_is_left_as_stored() {
     for i in 0..n {
         assert!(same_pose(&after[i], &frames[i]), "frame {i} moved");
     }
+    assert!(why(&report).contains("depth noise"), "{}", why(&report));
     // Rule off: the same pass is moved about.
     let eager = Settings {
         move_noise_ratio: 0.0,

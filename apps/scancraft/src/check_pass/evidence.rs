@@ -254,7 +254,11 @@ fn retain_supported(report: &mut Report, frames: &[StoredFrame], take: &[bool]) 
                 if g.verdict == Verdict::Main {
                     report.moved_frames = report.moved_frames.saturating_sub(run.len());
                 }
-                Verdict::NotChecked("The pictures could not confirm this move.".into())
+                // "where it was stored" is what counts them with the frames that stayed.
+                Verdict::NotChecked(
+                    "The pictures could not confirm this move, so it stays where it was stored."
+                        .into(),
+                )
             } else {
                 g.verdict.clone()
             };
@@ -1213,7 +1217,9 @@ mod tests {
             assert_eq!(r.poses[23], proposed);
             assert_ne!(proposed, frames[23].data.pose);
             assert!(!r.set_aside.contains(&true));
-            assert!(r.groups[0].frames.contains(&10));
+            let group = r.groups.iter().find(|g| g.frames.contains(&10)).unwrap();
+            // Counted on the card with the frames that kept their place.
+            assert!(group.stayed_where_stored(), "{:?}", group.verdict);
         });
     }
 

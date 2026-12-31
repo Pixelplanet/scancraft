@@ -2703,6 +2703,15 @@ fn finish(
                 }
             }
         }
+        if !report.moved {
+            why = String::from(if h.short.links < HoldOut::LEAST_LINKS {
+                "No clear gain: too few frames hang together to prove better places for them."
+            } else if h.small_gain(s) || few {
+                "No clear gain: some frames may stand slightly wrong, but better places for them could not be proven."
+            } else {
+                "No clear gain: the new places fit the frames left out of the check no better than the stored ones."
+            });
+        }
         if report.moved && changed.is_empty() {
             // Moving the whole pass needs the stored places to be contradicted beyond what the
             // noise does to a pair fit of this strength; otherwise the move only follows noise.
@@ -2715,15 +2724,6 @@ fn finish(
                     "No clear gain: the new places differ from the stored ones by no more than the depth noise itself moves a pair fit, so the pass is left as stored.",
                 );
             }
-        }
-        if !report.moved {
-            why = String::from(if h.short.links < HoldOut::LEAST_LINKS {
-                "No clear gain: too few frames hang together to prove better places for them."
-            } else if h.small_gain(s) || few {
-                "No clear gain: some frames may stand slightly wrong, but better places for them could not be proven."
-            } else {
-                "No clear gain: the new places fit the frames left out of the check no better than the stored ones."
-            });
         }
     }
     pass.reporter.emit("Weighing hidden frames", 0.72);
