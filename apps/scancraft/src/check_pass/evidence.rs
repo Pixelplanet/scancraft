@@ -175,12 +175,12 @@ fn decide(
             .filter(|p| large[p.a] != large[p.b])
             .map(|p| p.after - p.before)
             .collect();
-        if !supports(&mut losses) {
-            return false;
+        if supports(&mut losses) {
+            // Keep the entire old trajectory rather than tear the repair apart.
+            retain_supported(report, frames, &vec![false; frames.len()]);
         }
-        // Keep the entire old trajectory rather than tear the repair apart.
-        retain_supported(report, frames, &vec![false; frames.len()]);
-        return true;
+        // Nothing was selected, so the drift check still runs.
+        return false;
     }
     let take = if fixed {
         turntable(frames, report, pairs)
@@ -194,7 +194,9 @@ fn decide(
         return false;
     }
     retain_supported(report, frames, &take);
-    true
+    // A handheld pass whose large moves were all refused has had nothing selected: it may
+    // still have drifted, so the drift check follows. Small moves that stayed do not count.
+    fixed || (0..frames.len()).any(|i| large[i] && report.poses[i] != frames[i].data.pose)
 }
 
 fn retain_supported(report: &mut Report, frames: &[StoredFrame], take: &[bool]) {
@@ -1078,6 +1080,33 @@ mod tests {
             }
             assert!(!turntable(&frames, r, &pairs).contains(&true));
         });
+    }
+
+    /// `decide` on a handheld pass of 24 frames, all moved alike unless `turns` says otherwise.
+    /// Every pair joins two frames that differ in correction, or two frames of a growing one.
+    fn handheld_selected(turns: impl Fn(usize) -> f32, pairs: &[Comparison]) -> bool {
+        let corrections: Vec<_> = (0..24).map(turns).collect();
+        let mut selected = false;
+        handheld_case(&corrections, |_| 0, |frames, r, large| {
+            let mut r = r.clone();
+            let mode = Some(TurntableMode::HandheldFreeform);
+            selected = decide(&mut r, frames, mode, pairs, large);
+        });
+        selected
+    }
+
+    #[test]
+    fn the_drift_check_follows_when_the_pictures_refuse_every_large_move() {
+        let along = |after: f64| -> Vec<Comparison> {
+            (0..23).map(|i| scored(i, i + 1, 2., after)).collect()
+        };
+        let growing = |i: usize| 3. + 0.5 * i as f32;
+        assert!(!handheld_selected(growing, &along(3.)));
+        assert!(handheld_selected(growing, &along(1.)));
+        // One rigid repair of the second half, contradicted across its start: vetoed.
+        let half = |i: usize| if i < 12 { 0. } else { 6. };
+        let across: Vec<_> = (6..12).map(|i| scored(i, i + 12, 1., 3.)).collect();
+        assert!(!handheld_selected(half, &across));
     }
 
     #[test]
