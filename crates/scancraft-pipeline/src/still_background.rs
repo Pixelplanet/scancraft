@@ -296,6 +296,13 @@ impl StillBackground {
         }
     }
 
+    /// The platter returned. A later weak stretch starts with a fresh picture.
+    pub(crate) fn interrupt_print(&mut self) {
+        if let Some(h) = &mut self.hybrid {
+            h.unplaced = None;
+        }
+    }
+
     /// An independent contradiction when neither a platter nor strong print
     /// constrains a Hybrid Color pose. Keep its own take-back list: even a
     /// moving patch with depth may have been ignored by the shape fit.
@@ -307,10 +314,13 @@ impl StillBackground {
         unsupported: bool,
     ) -> Option<Vec<(u64, u64)>> {
         let h = self.hybrid.as_mut()?;
-        if !unsupported || h.follows {
+        // note_keyframe ran before observe_frame. If the picture proof
+        // has since cleared the list, this key must stay outside the next
+        // rollback even when the colour tracker itself found no anchor.
+        if !unsupported || h.follows || (keyframe.is_some() && h.unproven.is_empty()) {
             h.unplaced = None;
             return None;
-        };
+        }
         let keys = unplaced::Unplaced::check(
             &mut h.unplaced, frame.timestamp_ms, frame.color.as_ref().map(|c| &c.image), pose,
             keyframe.map(|id| (frame.frame_index, id)),
@@ -528,6 +538,7 @@ impl StillBackground {
                 return Verdict::InStep;
             }
             Said::Agrees { proven: true, .. } => {
+                h.unplaced = None;
                 h.unproven.clear();
                 self.pending_keyframes.clear();
                 self.run = Run::default();
@@ -1584,4 +1595,23 @@ mod tests {
             "a pose-verified motion must not alarm, got {verdicts:?}"
         );
     }
+}
+
+#[test]
+fn a_platter_or_picture_proof_ends_the_weak_interval() {
+    let mut sb = StillBackground::for_hybrid(200., 600.);
+    let frame = SensorFrame::new(1, 100);
+    sb.note_keyframe(1, 0, 100);
+    sb.check_print(&frame, Transform::default(), Some(0), true);
+    assert!(sb.hybrid.as_ref().unwrap().unplaced.is_some());
+    sb.interrupt_print();
+    assert!(sb.hybrid.as_ref().unwrap().unplaced.is_none());
+
+    sb.note_keyframe(2, 1, 200);
+    sb.check_print(&SensorFrame::new(2, 200), Transform::default(), Some(1), true);
+    sb.note_keyframe(3, 2, 300);
+    // The independent picture proof includes the key added for this frame.
+    sb.hybrid.as_mut().unwrap().unproven.clear();
+    sb.check_print(&SensorFrame::new(3, 300), Transform::default(), Some(2), true);
+    assert!(sb.hybrid.as_ref().unwrap().unplaced.is_none());
 }

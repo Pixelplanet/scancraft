@@ -1684,6 +1684,8 @@ impl PassPipeline {
         }
         if object.is_none() {
             self.notice_still_background(frame, tracker, &mut status);
+        } else if let Some(sb) = &mut self.still_background {
+            sb.interrupt_print();
         }
         Some(status)
     }
