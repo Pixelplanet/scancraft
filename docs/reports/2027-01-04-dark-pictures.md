@@ -53,3 +53,19 @@ On contradiction the worker takes back the interval's keyframes and pictures and
 B left the first depth-only frame on A3, A4 and B1 because the first picture arrived later. C includes that short stationary lead-in in the rollback. Once pictures have started, a missing picture breaks the run. Earlier supported placements stay outside the rollback.
 
 This exposed a separate failure in C. The A4 recovery trial accumulated 20° of pose rotation even though its pictures had not confirmed the turn. The existing release for an out-of-range part admitted that trial, leaving 210,172 points. D requires the existing depth-backed picture agreement used for a scan falling behind the turn. A trial can still run, but its poses alone cannot unlock this hold. This changes only the new print warning.
+
+D also exposed a regression on A1. Small initial pose jumps had cleared the list of suspect keyframes. The new notice spoke sooner than the old one and left a cloud the old one removed. E resets the consecutive motion votes on such a jump but keeps unsupported startup keys pending. Once the pose has turned 20°, the earlier turn stays protected on reset. An interruption or a return of supported tracking still breaks the chain. E is the proposed version. No acceptance or simulator limit changed.
+
+### Unlit results
+
+Each cell gives tracked frames / final fused points after dropping unproved trials. Earlier Tracking rows in the replay log stay visible even when the pass later takes back the corresponding geometry. The point count comes from the final replay summary, since the last frame's running total can still include a trial. All five passes ran on all five variants.
+
+| Pass | Baseline | A detector | B hold | C lead-in | D recovery | E rollback |
+|---|---:|---:|---:|---:|---:|---:|
+| A1 | 194 / 0 | 194 / 0 | 120 / 25,543 | 120 / 25,543 | 120 / 25,543 | 120 / 0 |
+| A2 | 161 / 83,002 | 161 / 79,514 | 161 / 79,514 | 161 / 79,514 | 161 / 79,514 | 161 / 79,514 |
+| A3 | 624 / 22,743 | 392 / 19,304 | 66 / 7,684 | 66 / 0 | 66 / 0 | 66 / 0 |
+| A4 | 406 / 22,915 | 275 / 15,224 | 63 / 9,991 | 76 / 210,172 | 63 / 0 | 63 / 0 |
+| B1 | 194 / 23,270 | 194 / 23,270 | 56 / 17,080 | 56 / 0 | 56 / 0 | 56 / 0 |
+
+**The two jars pass by refusing the unsupported placement.** E first warned at 4.148 s on A3 and 4.525 s on A4, measured from the first processed frame. They stayed lost after that. No wrongly placed geometry remained. B1 warned at 4.574 s. A1 warned at 7.213 s and retained nothing. A2 still slips. At its last tracked frame the absolute rotation from the original pose was 29.78° (baseline 27.97°), against 46.06° of sticker motion from the first exposure. This comparison is approximate because depth starts before the first exposure and rotation magnitude alone does not check the axis. A2 is moving and has some colour support, so this stationary-pose test does not catch it.
