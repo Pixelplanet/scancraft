@@ -66,6 +66,9 @@ const GAP_SHORT_MS: u64 = 150;
 const GAP_MAX_MS: u64 = 900;
 /// After a suspicious interval the gap shrinks to at most this, so a run accumulates fast.
 const GAP_RUN_MS: u64 = 450;
+/// While held, a reference without a 4 px match is kept up to this long so a small or slowly
+/// turning part can accumulate enough baseline to release.
+const HELD_REF_MAX_AGE_MS: u64 = 3000;
 /// Fewer matches than this: the gap stays short (look again soon; the samples are cheap).
 const GAP_MIN_MATCHES: usize = 4;
 /// After an honest interval the pass is checked only this often (a sample costs a few ms).
@@ -189,6 +192,7 @@ struct Reference {
     features: Vec<Feature>,
     pixels: Vec<Vec2>,
     pose: Transform,
+    at_ms: u64,
     picture: Picture,
 }
 
@@ -568,6 +572,7 @@ impl StillBackground {
             features: sample.features.clone(),
             pixels: sample.pixels.clone(),
             pose: sample.pose,
+            at_ms: sample.at_ms,
             picture: sample.picture.clone(),
         });
     }
@@ -578,18 +583,29 @@ impl StillBackground {
             self.set_reference(&sample);
             return Verdict::Held { distance_mm: self.distance_mm };
         };
-        let moved: Vec<(Vec2, Vec2, Vec2)> = match_matches(&reference, &sample)
-            .into_iter()
+        let matches = match_matches(&reference, &sample);
+        let moved: Vec<(Vec2, Vec2, Vec2)> = matches
+            .iter()
+            .copied()
             .filter(|(_, _, flow)| flow.length() >= MOVED_PX)
             .collect();
+        if moved.is_empty() {
+            // Keep the old reference until the part accumulates >= MOVED_PX of motion (up to
+            // HELD_REF_MAX_AGE_MS) or matching breaks, so a small or slowly turning part can
+            // release once it is back in range.
+            let aged = sample.at_ms.saturating_sub(reference.at_ms) >= HELD_REF_MAX_AGE_MS;
+            if aged || matches.len() < GAP_MIN_MATCHES {
+                self.set_reference(&sample);
+                self.run.released = 0;
+            } else {
+                self.reference = Some(reference);
+            }
+            return Verdict::Held { distance_mm: self.distance_mm };
+        }
         self.set_reference(&sample);
         let Some(depth) = sample.depth else {
             return Verdict::Held { distance_mm: self.distance_mm };
         };
-        if moved.is_empty() {
-            self.run.released = 0;
-            return Verdict::Held { distance_mm: self.distance_mm };
-        }
         let view = DepthView::new(&sample.picture, depth);
         let with_depth = moved
             .iter()
@@ -1280,6 +1296,60 @@ mod tests {
         }
         assert!(released.is_some(), "the pass must release once the moving surface has depth again");
         assert!(!sb.held());
+    }
+
+    /// notice-core #4: while held, a small or slowly turning part moves less than 4 px per 450 ms
+    /// sample. Keeping the reference until motion reaches 4 px (up to 3 s) lets it release once it
+    /// is back in range, while a genuinely still scene (> 3 s) stays held.
+    #[test]
+    fn held_releases_for_a_slowly_moving_part_by_growing_the_baseline() {
+        let left: Vec<(u64, Vec2)> = (0..12)
+            .map(|i| (100 + i as u64, Vec2::new(380.0 + (i % 4) as f32 * 8.0, 292.0 + (i / 4) as f32 * 8.0)))
+            .collect();
+        let right: Vec<(u64, Vec2)> = (0..12)
+            .map(|i| (200 + i as u64, Vec2::new(440.0 + (i % 4) as f32 * 8.0, 292.0 + (i / 4) as f32 * 8.0)))
+            .collect();
+        let at_flow = |flow: f32| -> Vec<(u64, Vec2)> {
+            left.iter()
+                .map(|&(id, px)| (id, px - Vec2::new(flow, 0.0)))
+                .chain(right.iter().map(|&(id, px)| (id, px + Vec2::new(flow, 0.0))))
+                .collect()
+        };
+        let mut sb = StillBackground::new(200.0, 600.0);
+        for k in 0..6u64 {
+            sb.observe_sample(sample(k * 200, &at_flow(6.0 * k as f32), identity(), 100.0));
+        }
+        assert!(sb.held(), "fixture must be held after blind motion");
+
+        // Now the part is back in range (400 mm), moving slowly: only 1.5 px per 450 ms sample
+        // (< MOVED_PX = 4.0). Without keeping the reference, every sample has moved.is_empty()
+        // and the hold never ends.
+        let base_flow = 30.0f32;
+        let mut released = None;
+        for step in 1..=10u64 {
+            let t = 1200 + step * 450;
+            let v = sb.observe_sample(sample(t, &at_flow(base_flow + 1.5 * step as f32), identity(), 400.0));
+            if matches!(v, Verdict::Release) {
+                released = Some(step);
+                break;
+            }
+            assert!(matches!(v, Verdict::Held { .. }), "expected held, got {v:?}");
+        }
+        assert!(released.is_some(), "slowly moving in-range part must release by growing the baseline");
+        assert!(!sb.held());
+
+        // A genuinely still scene (> 3 s with 0 px motion) must stay held and reset `released`.
+        let mut sb_still = StillBackground::new(200.0, 600.0);
+        for k in 0..6u64 {
+            sb_still.observe_sample(sample(k * 200, &at_flow(6.0 * k as f32), identity(), 100.0));
+        }
+        assert!(sb_still.held());
+        sb_still.run.released = 1;
+        for step in 1..=10u64 {
+            let v = sb_still.observe_sample(sample(1200 + step * 450, &at_flow(30.0), identity(), 400.0));
+            assert!(matches!(v, Verdict::Held { .. }), "still scene must stay held, got {v:?}");
+        }
+        assert_eq!(sb_still.run.released, 0, "an aged-out still reference resets release count");
     }
 
     /// The POP 4's colour picture has about 2.1 times the depth picture's focal length in pixels.
