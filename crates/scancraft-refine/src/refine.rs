@@ -2703,6 +2703,15 @@ fn finish(
                 }
             }
         }
+        if !report.moved {
+            why = String::from(if h.short.links < HoldOut::LEAST_LINKS {
+                "No clear gain: too few frames hang together to prove better places for them."
+            } else if h.small_gain(s) || few {
+                "No clear gain: some frames may stand slightly wrong, but better places for them could not be proven."
+            } else {
+                "No clear gain: the new places fit the frames left out of the check no better than the stored ones."
+            });
+        }
         if report.moved && changed.is_empty() {
             // Moving the whole pass needs the stored places to be contradicted beyond what the
             // noise does to a pair fit of this strength; otherwise the move only follows noise.
@@ -2715,15 +2724,6 @@ fn finish(
                     "No clear gain: the new places differ from the stored ones by no more than the depth noise itself moves a pair fit, so the pass is left as stored.",
                 );
             }
-        }
-        if !report.moved {
-            why = String::from(if h.short.links < HoldOut::LEAST_LINKS {
-                "No clear gain: too few frames hang together to prove better places for them."
-            } else if h.small_gain(s) || few {
-                "No clear gain: some frames may stand slightly wrong, but better places for them could not be proven."
-            } else {
-                "No clear gain: the new places fit the frames left out of the check no better than the stored ones."
-            });
         }
     }
     pass.reporter.emit("Weighing hidden frames", 0.72);
@@ -2792,6 +2792,7 @@ fn finish(
                         other.from,
                     )
             });
+        let compared = places.len();
         let place = places.swap_remove(0);
         let e = place.evidence;
         verdicts[g] = if place.contradicts && !excused {
@@ -2820,7 +2821,9 @@ fn finish(
             )
         } else if excused {
             Verdict::NotChecked("It does not fit the rest of the pass as stored, but would fit if the rest had drifted, which could not be proven.".into())
-        } else if place.motion.is_none() {
+        } else if place.motion.is_none()
+            && (compared >= 2 || e.quality() >= s.carried_quality * usual.quality)
+        {
             // The evidence judges the stored place the best fit: the frame stays bit for bit and
             // the reason says so, instead of being carried off by another frame's correction.
             Verdict::NotChecked(

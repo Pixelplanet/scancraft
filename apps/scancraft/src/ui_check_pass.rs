@@ -325,7 +325,7 @@ fn comparison(app: &mut ScanCraftApp, ui: &mut egui::Ui) -> Option<Press> {
             kit::value_text(ui, &format!("{} frames", thousands(outcome.set_aside)), true)
         })
         .on_hover_text(
-            "Set aside: marked as discarded, so they add nothing to the surface. Bring single ones back in the frame list.",
+            "Set aside: marked as discarded, so they add nothing to the surface. Bring single ones back in the frame list. A restored frame comes back at its old place, which may lie beside the corrected surface.",
         );
     }
     if outcome.not_checked > 0 {
@@ -338,7 +338,7 @@ fn comparison(app: &mut ScanCraftApp, ui: &mut egui::Ui) -> Option<Press> {
         kit::row(ui, "Kept their place", |ui| {
             kit::value_text(ui, &format!("{} frames", thousands(outcome.stayed)), false)
         })
-        .on_hover_text("The evidence judges their stored place the best fit, so they keep it bit for bit.");
+        .on_hover_text("They keep their stored place bit for bit: it fits best, or the pictures did not confirm a move.");
     }
     if !report.left_why.is_empty() && outcome.return_gap().is_none() {
         kit::note(ui, &report.left_why);
