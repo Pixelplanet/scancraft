@@ -124,3 +124,34 @@ one point would violate the requirement to tolerate flying pixels. And at zero
 margin a right pose with drift reaches 0.097% in the dense render. The scanner
 needs to measure something behind an opening for the opening to help. A small hole
 seen obliquely may leave no full 3 × 3 block neighbourhood clear of the rim.
+
+## The twelve
+
+Same columns. “Ask” means wrong and ambiguous. All 22 right candidate rows and
+the twelve exact placements have 0% repeated conflict at all four margins. Of 405
+wrong rows, 9, 14, 16 and 36 respectively have zero repeated conflict.
+
+| Case | Before | After | Moved turns | One | Two | 1 mm | Part | Dense | Silent |
+|---|---|---|---|---:|---:|---:|---:|---:|---:|
+| round-end | ask | ask | wrong | 2.568 | 1.206 | 0.817 | 1.148 | 1.440 | 0/13 |
+| notch-and-hole | ask | ask | wrong | 6.831 | 5.688 | 5.111 | 3.590 | 6.311 | 2/15 |
+| taper | wrong Good | wrong Good | wrong | 0.472 | 0.009 | 0 | 0.009 | 0.009 | 4/6 |
+| tongue | ask | ask | wrong | 3.750 | 3.070 | 1.282 | 2.895 | 3.109 | 0/5 |
+| fork | ask | ask | wrong | 4.632 | 3.048 | 2.273 | 3.048 | 3.427 | 0/10 |
+| side-lug | ask | ask | wrong | 10.034 | 9.196 | 8.394 | 4.689 | 9.317 | 0/14 |
+| chamfer | wrong Good | wrong Good | wrong | 1.547 | 0.606 | 0.155 | 0.554 | 0.632 | 0/6 |
+| two-holes | ask | ask | wrong | 4.298 | 3.985 | 3.508 | 3.967 | 4.187 | 2/11 |
+| one-hole | ask | ask | wrong | 2.796 | 2.308 | 1.174 | 2.137 | 2.400 | 0/8 |
+| off-centre-hole | ask | ask | wrong | 1.518 | 0.747 | 0.355 | 0.734 | 0.992 | 1/16 |
+| two-radii | ask | ask | wrong | 2.640 | 1.094 | 0.749 | 1.011 | 1.261 | 0/6 |
+| corner-notch | wrong Good | wrong Good | wrong | 2.863 | 2.271 | 1.108 | 2.139 | 2.380 | 0/8 |
+
+The folds often stand out. But after removing even every candidate with **one**
+repeated conflict at 0.5 mm, four cases still have a higher scoring wrong fit with
+zero conflicts in **both** renders. On notch-and-hole this is a small slide
+(0.16°, 1.37 mm). On taper, two-holes and off-centre-hole these are half turns
+(18.17, 58.33 and 50.71 mm out). For example, two-holes has a visible 3.985%
+conflict at the winner, then a different half turn scoring 0.244 against 0.183 for
+the best right placement. A test of only the first winner would miss this failure.
+The other eight cases have evidence against every wrong candidate scoring at least
+as high as the best right one. This is diagnostic information, not a rescore.
