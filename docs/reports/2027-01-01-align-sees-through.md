@@ -13,7 +13,7 @@ the app or the default for moved turns. The 240 fresh cases are still unused.
 - [x] Give the original scenes views and measure the truth and rivals on 9 + 12 + 60 cases.
 - [x] Decide whether the evidence separates right from wrong before building the judgement.
 - [x] Record the outcome of each rule, remaining work and checks for real recordings.
-- [ ] Check the alignment tests and workspace, update issue 2.10.
+- [x] Check the alignment tests and workspace, update issue 2.10.
 
 ## Rules, fixed in advance
 
@@ -261,3 +261,16 @@ No production setting changed.
    cases agree between the two render runs on placement errors, scores and
    candidate verdicts. This does not test bit identity of a new judge.
 6. **Not met.** No app wiring or simulator save/reopen test after the stop.
+
+## Verification
+
+With `CARGO_INCREMENTAL=0` and an external target directory on Linux, all four exit successfully.
+
+- `cargo test --release -j4 -p scancraft-align --example align_honest depth::tests`
+  passed both tests. They check that the cropped floor still blocks the table in both
+  frames, that missing background stays unknown, and that dense rendering preserves the clouds.
+- `cargo test --release -j4 -p scancraft-align` passed 232 tests with 31 ignored.
+- `cargo check --release -j4 --workspace --exclude scancraft-splat --tests --examples`
+  passed with warnings in the unchanged Revopoint driver and segmentation crate.
+- `cargo clippy --release -j4 -p scancraft-align --example align_honest` reported
+  existing library warnings and none in the changed example.
