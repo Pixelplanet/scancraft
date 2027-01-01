@@ -130,3 +130,28 @@ without swap (13.8 GB in one process). The two `colour_step_on_a_tracked_again_p
 run side by side. The base commit needs the same (5.73 and 5.78 GB), so this is older than this work. The new
 640-frame turntable test adds 3.3 GB for about 2.5 minutes, which makes it more likely. On a machine of this size
 run the module with `--test-threads 1` or 2.
+
+## After the review
+
+An independent review found two places where the new judge applies a move the old one refused. Both held.
+
+1. **Turntable part turn, wrong shape move applied (medium).** Without a return, the veto took the median over all
+   near pairs. Pairs inside a block that moved as one read the same before and after and outvoted the pairs across
+   its seam. Now only pairs that tell something can refuse. Where a run of moved stretches has fewer than 3 such
+   pairs, nothing changed in the decision (the correction is kept), but the card now says "The colour pictures
+   could not check the whole correction. Compare New and Before before you use it." Keeping it was chosen over
+   declining: the user can still reject it, and declining would throw away a correct repair with no way to get it.
+   **So a wrong move that no picture sees is still offered**, now with that warning. The 250-frame simulator
+   repair is such a case and shows the warning; the 640-frame one does not.
+2. **Handheld, one or two pictures against a move ignored (low).** They now refuse it when every one of them is
+   more than 1.2 times as far apart and by more than 0.1 mm (the two limits already in use), judged on the
+   placement that is really left after other refusals.
+
+Tests in `evidence.rs`, all four seen failing before the fix: `pairs_that_cannot_see_a_move_do_not_outvote_those_across_its_seam`,
+`a_turntable_move_the_pictures_cannot_check_is_kept_and_said`,
+`one_or_two_pictures_that_contradict_a_handheld_move_refuse_it`,
+`one_picture_judges_the_placement_that_is_really_left`. No existing test changed. All 72 app tests matching
+`check_pass` pass (release, LTO off, one thread). Passes with a full return take the same code path as before
+(their frozen test is unchanged). No recording, scanner or window.
+
+Still open, from the same review: a handheld move that **no** pair sees is applied without a word on the card.
