@@ -10,7 +10,7 @@ the app or the default for moved turns. The 240 fresh cases are still unused.
 ## Checklist
 
 - [x] Record the rules before measurement.
-- [ ] Give the original scenes views and measure the truth and rivals on 9 + 12 + 60 cases.
+- [x] Give the original scenes views and measure the truth and rivals on 9 + 12 + 60 cases.
 - [x] Decide whether the evidence separates right from wrong before building the judgement.
 - [ ] Record the outcome of each rule, remaining work and checks for real recordings.
 - [ ] Check the alignment tests and workspace, update issue 2.10.
@@ -155,3 +155,80 @@ conflict at the winner, then a different half turn scoring 0.244 against 0.183 f
 the best right placement. A test of only the first winner would miss this failure.
 The other eight cases have evidence against every wrong candidate scoring at least
 as high as the best right one. This is diagnostic information, not a rescore.
+
+## Sixty controls
+
+`work` 0–59 give 80 moving passes (20 triples). At 0.5 mm, all 80 exact poses,
+all 460 right candidates and **437 of 1,836 wrong candidates** have zero repeated
+conflict. The wrong range extends to 87.687%. Even at zero margin 358 wrong
+candidates are silent. With 1 and 2.5 mm margins the counts are 466 and 542.
+At 0.5 mm, 10 of 23 wrong winners have zero repeated conflict.
+
+Each entry gives **before and after** (identical) / **diagnostic winner** and
+its two-camera percentage at 0.5 mm. R and W mean right and wrong using 2° and
+1 mm throughout, + marks a shipped Good and – means unplaced. For triples the
+entries are pass 1 then pass 2, using graph placements. Both runs have 56 right,
+23 wrong and one unplaced. The moved-turn switch alone loses work 3 and gains
+work 37. The switch remains off.
+
+| Work | Before = after / measured | Work | Before = after / measured |
+|---:|---|---:|---|
+| 0 | W / W 0.454 | 30 | R / R 0 |
+| 1 | W / W 0.495 | 31 | W / W 0 |
+| 2 | R / R 0 | 32 | R / R 0 |
+| 3 | R / W 12.123 | 33 | W / W 13.033 |
+| 4 | R / R 0 | 34 | R+ / R 0 |
+| 5 | W / W 0.158 | 35 | R / R 0 |
+| 6 | W / W 0 | 36 | W / W 9.744 |
+| 7 | W / W 1.363 | 37 | W / R 0 |
+| 8 | R / R 0 | 38 | R / R 0 |
+| 9 | R / R 0 | 39 | R / R 0 |
+| 10 | R+ / R 0 | 40 | W / W 0 |
+| 11 | R / R 0 | 41 | W / W 0 |
+| 12 | R / R 0 | 42 | W / W 0.011 |
+| 13 | W / W 0 | 43 | W / W 40.064 |
+| 14 | R+ / R 0 | 44 | R / R 0 |
+| 15 | R+ / R 0 | 45 | W / W 0 |
+| 16 | W / W 0 | 46 | W / W 0 |
+| 17 | W / W 13.663 | 47 | R+ / R 0 |
+| 18 | R / R 0 | 48 | R / R 0 |
+| 19 | R / R 0 | 49 | R / R 0 |
+| 20 | R / R 0, R / R 0 | 50 | R / R 0, R / R 0 |
+| 21 | R / R 0, R / R 0 | 51 | R / R 0, R / R 0 |
+| 22 | R / R 0, R / R 0 | 52 | R / R 0, R / R 0 |
+| 23 | R / R 0, R / R 0 | 53 | W / W 2.983, W / W 0 |
+| 24 | R / R 0, R / R 0 | 54 | R+ / R 0, R+ / R 0 |
+| 25 | R+ / R 0, R+ / R 0 | 55 | R+ / R 0, R+ / R 0 |
+| 26 | R / R 0, W / W 0 | 56 | W / W 0.311, W / W 0.317 |
+| 27 | R / R 0, R+ / R 0 | 57 | R+ / R 0, R+ / R 0 |
+| 28 | R / R 0, R / R 0 | 58 | R / R 0, R / R 0 |
+| 29 | R / R 0, – / – | 59 | R / R 0, R / R 0 |
+
+## What the overlap means
+
+Across the 81 scenes, the diagnostic prints 101 truths, 101 pair winners, 42 graph
+placements and **2,879 candidate rows**. With the table at 0.5 mm, 0 of 506 right
+candidates show a repeated conflict. **489 of 2,373 wrong candidates also show
+none.** Without the added table this rises to 623. The table helps on held 393
+but cannot distinguish the two placements in work 341.
+
+Even accepting a single camera leaves 353 wrong candidates at zero, and this
+is fragile to pose drift. At 0.5 mm a drifted true pose reaches 2.155% with one
+camera. Two cameras reduce that to zero across all 101 truths for the drift tested.
+At zero margin, drift alone gives up to 0.024% repeated conflict in the first
+render and 0.134% in the denser check on the 21 difficult cases. None of these
+margins separates the populations. No threshold was chosen.
+
+## What to measure on real recordings
+
+- For independently verified right and half-turned placements, count measured rays
+  behind each distinguishing hole or boss. Record camera baselines, repeated votes
+  and connected area, including which votes rely on the table.
+- Measure apparent free-space conflict at a known right placement near silhouettes
+  and on 2 mm walls. Compare the first and last views and each capture of a continued
+  pass. Check how those numbers change after retracking and applying the pass transform.
+- Repeat on the same part with a dark background, a measured platter, and a stand
+  removed in Clean. Keep the saved views fixed when testing cuts.
+
+The unresolved question is what other measurement can identify the part's ends
+when the scanner had no clear line of sight behind a distinguishing feature.
