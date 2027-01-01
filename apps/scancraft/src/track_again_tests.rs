@@ -4662,6 +4662,15 @@ fn a_full_history_says_that_undo_no_longer_reaches_track_again() {
     assert!(app.status.contains("while the step is in the history"), "{}", app.status);
     assert!(!app.status.contains("no longer reaches"), "{}", app.status);
 
+    // A second one pushes the first out: Undo still reaches the one just made.
+    track(&mut app, id);
+    app.replace_with_tracked();
+    wait_for_jobs(&mut app, JOB);
+    assert_eq!(app.history.undo_label(), Some("Track Again"));
+    assert!(app.status.contains("Undo no longer reaches an older Track Again: the history is full"), "{}", app.status);
+    assert!(!app.status.contains("reaches Track Again"), "{}", app.status);
+    app.say(Tone::Normal, "Seen");
+
     // The next step pushes the Track Again out.
     app.record_step("Plane Cut");
     app.say(Tone::Normal, "Cut");

@@ -304,7 +304,9 @@ impl ScanCraftApp {
             if !dropped.iter().any(|d| d == label) {
                 continue;
             }
-            let note = format!("Undo no longer reaches {label}: the history is full");
+            // A newer step of that name may still be there: then only the older one is gone.
+            let which = if self.history.undo.iter().any(|s| s.label == label) { "an older " } else { "" };
+            let note = format!("Undo no longer reaches {which}{label}: the history is full");
             match &mut self.carried_note {
                 Some(said) if said.contains(&note) => {}
                 Some(said) => *said = format!("{said} · {note}"),
