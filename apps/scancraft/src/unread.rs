@@ -25,6 +25,8 @@ pub enum Part {
     Views,
     /// What Continue Pass finds the scanner's place on (`places.bin`).
     Places,
+    /// The small pictures of its frames that Continue Pass compares with (`picture_views.bin`).
+    PictureViews,
     /// The stored marker map it was tracked against.
     MarkerMap,
     /// The capture record (settings, events, tracking log).
@@ -34,6 +36,12 @@ pub enum Part {
 }
 
 impl Part {
+    /// Whether it only serves to find the place of the stored frames again: Track Again and Check
+    /// Pass need none of it.
+    pub fn only_finds_a_place(self) -> bool {
+        matches!(self, Part::Places | Part::PictureViews)
+    }
+
     fn label(self) -> &'static str {
         match self {
             Part::Cleaned => "the cleaned surface",
@@ -41,6 +49,7 @@ impl Part {
             Part::Markers => "the markers",
             Part::Views => "the depth views",
             Part::Places => "the stored places",
+            Part::PictureViews => "the stored picture views",
             Part::MarkerMap => "the marker map",
             Part::Capture => "the capture record",
             Part::CaptureFiles => "the calibration or the AI Object record",
@@ -168,7 +177,7 @@ impl ScanCraftApp {
                 Part::MarkerMap => p.meta.marker_map.is_some(),
                 Part::Capture => p.meta.capture.is_some(),
                 // (Their list is kept, and nothing makes new ones for a pass without them.)
-                Part::Colour | Part::Views | Part::Places | Part::CaptureFiles => false,
+                Part::Colour | Part::Views | Part::Places | Part::PictureViews | Part::CaptureFiles => false,
             };
             let done: Vec<Part> = p.meta.unread.iter().map(|u| u.part).filter(|part| new(*part)).collect();
             if !done.is_empty() {

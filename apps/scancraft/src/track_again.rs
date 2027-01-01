@@ -994,7 +994,7 @@ impl TrackResult {
             world_start_keyframe_id: self.tracker.world_start_keyframe_id(),
             worlds: self.tracker.worlds().to_vec(),
             // (Those of the old poses.)
-            unread: old.unread.iter().filter(|u| u.part != crate::app::unread::Part::Places).cloned().collect(),
+            unread: old.unread.iter().filter(|u| !u.part.only_finds_a_place()).cloned().collect(),
             // (Values a later version wrote: not in place of those of this run.)
             kept_config: old
                 .kept_config

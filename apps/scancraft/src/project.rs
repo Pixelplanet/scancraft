@@ -1016,17 +1016,13 @@ fn write_picture_views(path: &Path, views: &[Arc<PictureView>]) -> Result<(), sc
     files::write_picture_views(path, &records)
 }
 
-/// The saved views of a pass. They only serve to find a place again: a file that cannot be read is
-/// left out with a line in the log, and the pass makes views from its colour pictures instead.
-fn read_picture_views(dir: &Path, id: u32) -> Vec<Arc<PictureView>> {
+/// The saved views of a pass. They only serve to find a place again; none if the file is not there.
+fn read_picture_views(dir: &Path, id: u32) -> Result<Vec<Arc<PictureView>>, String> {
     let path = dir.join(files::picture_views_path(id));
     if !path.is_file() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
-    let records = files::read_picture_views(&path).unwrap_or_else(|e| {
-        log::warn!("{}: {e}: not used", path.display());
-        Vec::new()
-    });
+    let records = files::read_picture_views(&path).map_err(|e| e.to_string())?;
     let view = |r: files::PictureViewRecord| {
         Arc::new(PictureView {
             frame: r.frame,
@@ -1037,7 +1033,7 @@ fn read_picture_views(dir: &Path, id: u32) -> Vec<Arc<PictureView>> {
             ..Default::default()
         })
     };
-    records.into_iter().map(view).collect()
+    Ok(records.into_iter().map(view).collect())
 }
 
 /// The place frames of a saved pass with these keyframes. None if the file is not there or was written
@@ -1635,7 +1631,9 @@ fn write_project(
             files::write_places(&places_file, poses_key(&kfs), &records).map_err(|e| e.to_string())?;
         }
         let pictures_file = dir.join(files::picture_views_path(p.id));
-        if picture_views.is_empty() {
+        if picture_views.is_empty() && missing(Part::PictureViews) {
+            // Left as it is, like the views above.
+        } else if picture_views.is_empty() {
             fsutil::remove_after(&pictures_file);
         } else {
             write_picture_views(&pictures_file, &picture_views).map_err(|e| e.to_string())?;
@@ -1853,6 +1851,10 @@ pub fn load_readable(path: &Path) -> Result<(StoredProject, Unread), String> {
             parts.push(unread.part(&record.name, Part::Places, vec![files::places_path(record.id)], &e));
             Vec::new()
         });
+        let picture_views = read_picture_views(dir, record.id).unwrap_or_else(|e| {
+            parts.push(unread.part(&record.name, Part::PictureViews, vec![files::picture_views_path(record.id)], &e));
+            Vec::new()
+        });
         let whole_basis_now = whole_pass_basis(record.frames, keyframes.iter().filter(|k| !k.discarded).count(), surface.as_ref().map_or(0, |s| s.points.len()));
         passes.push(StoredPass {
             id: record.id,
@@ -1897,7 +1899,7 @@ pub fn load_readable(path: &Path) -> Result<(StoredProject, Unread), String> {
                 kept_config,
             },
             places,
-            picture_views: read_picture_views(dir, record.id),
+            picture_views,
             keyframes,
             surface,
             edit,
@@ -3307,7 +3309,7 @@ mod tests {
         assert!(size <= 8_000_000, "{size} bytes");
 
         let started = std::time::Instant::now();
-        let read = read_picture_views(&dir, 1);
+        let read = read_picture_views(&dir, 1).unwrap();
         read.iter().for_each(|v| finish(v));
         let took = started.elapsed();
         eprintln!("250 views: {size} bytes, read and made ready in {took:?}");

@@ -459,7 +459,7 @@ impl ScanPass {
     /// be read would be missing in the run, or be put back over the new result by a save. (The stored
     /// places belong to the old result only: the new one takes none of them over.)
     pub fn track_again_unread(&self) -> Option<String> {
-        self.meta.unread.iter().find(|u| u.part != crate::app::unread::Part::Places).map(|u| {
+        self.meta.unread.iter().find(|u| !u.part.only_finds_a_place()).map(|u| {
             let what = if u.entries.is_empty() { u.part.title() } else { "Some colour pictures".into() };
             format!("{what} could not be read: open the project again before tracking this pass again")
         })
@@ -470,7 +470,7 @@ impl ScanPass {
     /// put back over the new result by a save — as with Track Again. (The stored places belong to
     /// the old frames only: the checked pass takes none of them over.)
     pub fn check_pass_unread(&self) -> Option<String> {
-        self.meta.unread.iter().find(|u| u.part != crate::app::unread::Part::Places).map(|u| {
+        self.meta.unread.iter().find(|u| !u.part.only_finds_a_place()).map(|u| {
             let what = if u.entries.is_empty() { u.part.title() } else { "Some colour pictures".into() };
             format!("{what} could not be read: open the project again before checking this pass")
         })
