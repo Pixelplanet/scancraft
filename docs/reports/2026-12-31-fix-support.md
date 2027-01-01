@@ -113,3 +113,8 @@ Limits:
   turned-over part (as the base does).
 - The floor limits come from simulator and ray-cast scenes.
 
+Tests after the review: `scancraft-pipeline` and `scancraft-slam` 639 pass, 54 ignored, 1 fails (the
+same `after_pass` test, same numbers). App without `check_pass`: 1330 pass, 0 fail, 43 ignored. The
+full app suite in one process ran out of memory twice on the 8 GB sandbox (one `check_pass` test
+alone takes 4.5 GB); those tests are handheld and build no turntable filter.
+
