@@ -9,6 +9,11 @@ use scancraft_slam::{Keyframe, PictureView, MAX_PICTURE_VIEWS};
 use std::collections::HashSet;
 use std::sync::Arc;
 
+/// A continued pass asks the pictures alone for this long. Without a proposal that passes the
+/// surface check by then, the checked shape sweep runs on the same frames as well: the pictures
+/// answer only near where one was taken, and a scanner that was moved is not near any.
+const SHAPE_TOO_AFTER_MS: u64 = 3000;
+
 /// A view made from a texture picture of frames that saved none.
 struct Older {
     view: Arc<PictureView>,
@@ -29,6 +34,8 @@ pub struct PictureReturn {
     /// [`Tracker::frames_revision`] when `waiting` was concluded.
     seen_revision: u64,
     older: Vec<Older>,
+    /// The first picture asked since the last proposal that passed the surface check.
+    unanswered_since: Option<u64>,
 }
 
 impl PictureReturn {
@@ -62,7 +69,13 @@ impl PictureReturn {
         self.older = older;
     }
 
+    /// Whether the pictures have been asked long enough in vain ([`SHAPE_TOO_AFTER_MS`]).
+    pub fn shape_too(&self, time_ms: u64) -> bool {
+        self.unanswered_since.is_some_and(|since| time_ms.saturating_sub(since) >= SHAPE_TOO_AFTER_MS)
+    }
+
     pub fn clear(&mut self) {
+        self.unanswered_since = None;
         self.waiting = None;
         self.search.clear_queries();
     }
@@ -86,6 +99,9 @@ impl PictureReturn {
         {
             self.waiting = None;
         }
+        let since = *self.unanswered_since.get_or_insert(frame.timestamp_ms);
+        // (A clock that went back starts over.)
+        self.unanswered_since = Some(since.min(frame.timestamp_ms));
         let views = self.views(tracker);
         let answer = self.search.find(color?, &views)?;
         let confirmed = self
@@ -101,6 +117,9 @@ impl PictureReturn {
         if status.state == TrackingState::Tracking {
             self.clear();
             return Some(status);
+        }
+        if status.relocalized {
+            self.unanswered_since = None;
         }
         if status.relocalized && self.waiting.is_none() {
             self.waiting = Some(answer);

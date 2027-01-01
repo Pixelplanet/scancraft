@@ -1535,7 +1535,10 @@ impl PassPipeline {
         // sweep and PlaceChecks with neither a colour start nor colour mode.
         let pictures = self.pose.as_mut().filter(|_| tracker.is_locating()).and_then(|p| p.picture_return());
         let colour_continue = pictures.is_some();
+        // The pictures may have been silent so long that the shape is asked as well.
+        let shape_too = pictures.as_ref().is_some_and(|r| r.shape_too(frame.timestamp_ms));
         let locate_by_picture = pictures.is_some_and(|r| r.search.can_ask(frame.color.as_ref(), &r.views(tracker)));
+        let by_picture_alone = locate_by_picture && !shape_too;
         let hint = self.pose.as_mut().filter(|_| !withheld && !colour_continue).and_then(|p| {
             p.set_turntable_region(region.as_ref());
             p.set_turntable_volume(self.depth.turntable_object_volume());
@@ -1644,7 +1647,7 @@ impl PassPipeline {
         tracker.set_object_only(object.is_some());
         tracker.set_known_print(self.pose.as_ref().and_then(|p| p.known_print()));
         let shape_only = colour_pose && self.pose.as_ref().is_some_and(|p| p.shape_only() && (!tracker.is_locating() || p.locates_by_shape()));
-        tracker.set_frame_context(frame.frame_index, frame.timestamp_ms, colour_pose && !shape_only && (!colour_continue || locate_by_picture));
+        tracker.set_frame_context(frame.frame_index, frame.timestamp_ms, colour_pose && !shape_only && (!colour_continue || by_picture_alone));
         let was_locating = tracker.is_locating();
         // A continued Color session can keep its joint fit when it adopts
         // the pass's volume. Fresh cropped passes retain their original scope.
@@ -1661,7 +1664,7 @@ impl PassPipeline {
         if joint_now {
             tracker.set_colour_constraints(self.pose.as_ref().and_then(|p| p.colour_constraints()));
         }
-        let mut status = if locate_by_picture {
+        let mut status = if by_picture_alone {
             tracker.skip_frame_as_lost()
         } else if deferred_fixed {
             self.register_deferred(frame, std::mem::take(&mut geometry), hint.expect("a fixed hint"), tracker)
@@ -1736,6 +1739,9 @@ impl PassPipeline {
         status.laser_faint = self.depth.too_faint();
         status.room_light = self.depth.room_light();
         status.laser_progress = self.depth.calibration_progress();
+        // While the pictures can still answer, sides that look alike by their shape do not mean
+        // that the pass cannot be continued: a known side's picture tells them apart.
+        status.sides_alike &= !locate_by_picture;
         // (A capture seeded from other passes locates too; it has no pictures of its own to miss.)
         if colour_continue && status.locating && !locate_by_picture && !tracker.keyframes().is_empty() {
             let pictures = self.pose.as_mut().and_then(|p| p.picture_return());
