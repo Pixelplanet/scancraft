@@ -75,7 +75,9 @@ Held. The texture pictures do not always rebuild the views.
 
 ## Second round: the join with the Feature return (same day)
 
-An independent review of `d0739fe1` (six findings) and one of its repairs `d315b9fe` (three real).
+An independent review of `d0739fe1` (six findings), one of its repairs `d315b9fe` (three real) and one of
+`577162f6` (one; a near tie of two places still leaves the earlier proposal waiting, as before: neighbouring
+views often tie, and the confirming picture has to pass every check itself).
 All are repaired; every test named here fails without its repair, except the two marked (*).
 
 | Finding | Repair | Test |
@@ -87,7 +89,7 @@ All are repaired; every test named here fails without its repair, except the two
 | low: thumbnails of Feature passes were not prepared at Continue | prepared | - |
 | low: sides of discarded frames filled the list of 120 | they make room | `sides_of_discarded_frames_make_room` |
 | high (in the repair): that corner search waited on the tracking thread for the frame's Hybrid HD fill | `Keyframe::measured_points`, which never waits | `measured_points_do_not_wait_for_the_fill` (*) |
-| medium: a copy of the print 25 to 75 mm away was neither a neighbour nor a rival | a fourth group for it; any fit more than 4° or 25 mm from the answer refuses it | `a_copy_of_the_print_close_by_is_a_rival_too` |
+| medium: a copy of the print 25 to 75 mm away was neither a neighbour nor a rival | up to four places in that band are fitted too; any fit more than 4° or 25 mm from the answer refuses it | `a_copy_of_the_print_close_by_is_a_rival_too`, `several_places_close_by_are_rivals` |
 | low: a refused picture left the earlier proposal waiting | the proposal goes too | - |
 
 On the private recordings (25 replays) nothing that was placed after `d0739fe1` is lost: 586 of 870 and

@@ -35,6 +35,8 @@ const RIVAL_MM: f32 = 75.;
 /// How many other sides that look like the picture are tried, and views of each.
 const RIVALS: usize = 3;
 const RIVAL_POOL: usize = 3;
+/// So many places between the best one and other sides are tried as well.
+const BESIDE: usize = 4;
 const MOTION_PX: f32 = 0.9 / 2.;
 const ASSOCIATION_PX: f32 = 2. / 2.;
 const MIN_PAIRS: usize = 20;
@@ -58,7 +60,7 @@ pub type PlacedViews = [(Arc<PictureView>, Transform)];
 /// A kept picture stays within this many bytes, corners included (8 MB for 250 views).
 const VIEW_BYTES: usize = 32_000;
 /// Decoded pictures held from one lost frame to the next.
-const GREY_CACHE: usize = 20;
+const GREY_CACHE: usize = 32;
 
 /// The live search's own state. The views are the pass's, kept by its tracker.
 #[derive(Default)]
@@ -400,7 +402,7 @@ impl PictureSearch {
             return None;
         }
         let mut around: Vec<usize> = Vec::new();
-        let mut beside: Vec<usize> = Vec::new();
+        let mut beside: Vec<Vec<usize>> = Vec::new();
         let mut rivals: Vec<Vec<usize>> = Vec::new();
         for (_, i) in ranked {
             let at = views[i].1;
@@ -409,8 +411,11 @@ impl PictureSearch {
                     around.push(i);
                 }
             } else if near(first, at, RIVAL_DEG, RIVAL_MM) {
-                if beside.len() < RIVAL_POOL && beside.first().is_none_or(|&b| near(views[b].1, at, VIEW_DEG, VIEW_MM)) {
-                    beside.push(i);
+                // The best of them is often just the next view of this side: several are kept.
+                match beside.iter().position(|b| near(views[b[0]].1, at, VIEW_DEG, VIEW_MM)) {
+                    Some(b) if beside[b].len() < RIVAL_POOL => beside[b].push(i),
+                    None if beside.len() < BESIDE => beside.push(vec![i]),
+                    _ => {}
                 }
             } else if let Some(r) = rivals.iter_mut().find(|r| near(views[r[0]].1, at, RIVAL_DEG, RIVAL_MM)) {
                 if r.len() < RIVAL_POOL && near(views[r[0]].1, at, VIEW_DEG, VIEW_MM) {
@@ -420,9 +425,7 @@ impl PictureSearch {
                 rivals.push(vec![i]);
             }
         }
-        if !beside.is_empty() {
-            rivals.push(beside);
-        }
+        rivals.extend(beside);
         (around.len() >= MIN_VIEWS).then_some((around, rivals))
     }
 

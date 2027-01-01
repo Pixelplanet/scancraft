@@ -111,6 +111,20 @@ fn a_copy_of_the_print_close_by_is_a_rival_too() {
     assert!(search.ambiguous());
 }
 
+/// A neighbouring view that looks more like the picture must not take the copy's place.
+#[test]
+fn several_places_close_by_are_rivals() {
+    let mut map = map();
+    for (shift, seen) in [(30., 4.5), (60., 5.5)] {
+        let (f, p, mut pose) = render(seen, 100);
+        pose.translation.x = shift;
+        map.push((view(map.len() as u64, &f, &p), pose));
+    }
+    let image = small(&render(1.3, 100).0.image);
+    let (_, rivals) = PictureSearch::default().neighbours(&image, &map).unwrap();
+    assert_eq!(rivals, [[5], [6]]);
+}
+
 #[test]
 fn all_views_and_storage_budget() {
     use std::{mem::size_of, time::Instant};
