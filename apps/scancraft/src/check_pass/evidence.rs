@@ -510,6 +510,12 @@ fn supports(gains: &mut [f64]) -> bool {
     (gains[(gains.len() - 1) / 2] + gains[gains.len() / 2]) * 0.5 > 0.1
 }
 
+/// Whether every pair, as (before, now), is clearly worse: more than 1.2 times as far apart,
+/// and by more than the 0.1 mm that counts as a gain.
+fn all_contradict(mut pairs: impl Iterator<Item = (f64, f64)>) -> bool {
+    pairs.all(|(before, now)| now > 1.2 * before && now - before > 0.1)
+}
+
 // A block that slipped as a rigid unit can be corrected by one transform.
 // Its internal picture distances are invariant. Only pairs across the slip
 // can contradict the repair. With no such evidence keep the existing shape
@@ -590,8 +596,12 @@ fn handheld(
             .copied()
             .filter(|p| block[p.a] != block[p.b] || !rigid[block[p.a]])
             .collect();
-        // With next to nothing to say the pictures cannot judge: the shape proof stands.
+        // With next to nothing to say the pictures cannot confirm a move, so the shape proof
+        // stands. One or two of them that all speak against it are not silence: see below.
         if told.len() < 3 {
+            if !told.is_empty() {
+                groups.push((run, told));
+            }
             continue;
         }
         // Picture evidence on one end must not bless a large, unobserved
@@ -624,19 +634,21 @@ fn handheld(
             if !take[run[0]] {
                 continue;
             }
-            let mut gains: Vec<_> = votes
-                .iter()
-                .map(|p| {
-                    p.before
-                        - match (take[p.a], take[p.b]) {
-                            (true, true) => p.after,
-                            (true, false) => p.move_a,
-                            (false, true) => p.move_b,
-                            (false, false) => p.before,
-                        }
-                })
-                .collect();
-            if !supports(&mut gains) {
+            let placed = votes.iter().map(|p| {
+                let now = match (take[p.a], take[p.b]) {
+                    (true, true) => p.after,
+                    (true, false) => p.move_a,
+                    (false, true) => p.move_b,
+                    (false, false) => p.before,
+                };
+                (p.before, now)
+            });
+            let stands = if votes.len() < 3 {
+                !all_contradict(placed)
+            } else {
+                supports(&mut placed.map(|(before, now)| before - now).collect::<Vec<_>>())
+            };
+            if !stands {
                 for &i in *run {
                     take[i] = false;
                 }
@@ -1304,6 +1316,45 @@ mod tests {
         let (r, proposed) = slid_part_turn(32, 24..32, &[(5., 0.5); 3]);
         assert_eq!(r.poses, proposed);
         assert!(r.free.is_empty(), "{:?}", r.free);
+    }
+
+    #[test]
+    fn one_or_two_pictures_that_contradict_a_handheld_move_refuse_it() {
+        let mut turns = [0.; 24];
+        turns[12] = 8.;
+        handheld_case(&turns, |_| 0, |frames, r, large| {
+            let take = |seeing: &[(f64, f64)]| {
+                let mut pairs: Vec<_> = (0..5).map(|i| scored(i, i + 1, 1., 1.)).collect();
+                for (k, &(before, after)) in seeing.iter().enumerate() {
+                    pairs.push(scored(11 + k, 12 + k, before, after));
+                }
+                handheld(frames, r, &pairs, large)[12]
+            };
+            assert!(!take(&[(0.5, 5.); 2]));
+            assert!(!take(&[(0.5, 5.)]));
+            // One against one, or a difference within the noise, decides nothing.
+            assert!(take(&[(0.5, 5.), (5., 0.5)]));
+            assert!(take(&[(0.2, 0.28); 2]));
+        });
+    }
+
+    #[test]
+    fn one_picture_judges_the_placement_that_is_really_left() {
+        // Frames 4..8 and 12 move. The first run is refused by its own pictures; the pair
+        // that reads well with both moved reads badly with frame 12 moved alone.
+        let mut turns = [0.; 24];
+        turns[4..8].fill(5.);
+        turns[12] = 8.;
+        handheld_case(&turns, |_| 0, |frames, r, large| {
+            let mut pairs: Vec<_> = (0..3).map(|k| scored(3 - k, 4 + k, 1., 3.)).collect();
+            pairs.push(Comparison {
+                move_a: 3.,
+                move_b: 5.,
+                ..scored(6, 12, 1., 0.5)
+            });
+            let take = handheld(frames, r, &pairs, large);
+            assert!(!take[4] && !take[12]);
+        });
     }
 
     #[test]
