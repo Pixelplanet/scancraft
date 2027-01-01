@@ -1074,12 +1074,16 @@ impl ColorTracker {
     /// Remembers what the map just accepted at `pose`.
     fn remember_side(&mut self, obs: &Observation, pose: &Transform, frame_index: Option<u64>) {
         let (Some(frame), Some(sides)) = (self.stored_as.take(), self.sides.as_mut()) else { return };
-        if sides.len() >= SIDE_VIEWS || obs.points.iter().flatten().count() < self.config.min_inliers {
+        let counts = |s: &Side| !self.discarded_frames.contains(&s.frame);
+        if obs.points.iter().flatten().count() < self.config.min_inliers || sides.iter().any(|s| counts(s) && same_side(&s.view.pose, pose)) {
             return;
         }
-        if !sides.iter().any(|s| !self.discarded_frames.contains(&s.frame) && same_side(&s.view.pose, pose)) {
-            sides.push(Side { frame, old: false, view: view_of(obs, pose, frame_index, obs.image.clone()) });
+        if sides.len() >= SIDE_VIEWS {
+            // Full: a side that does not count now makes room.
+            let Some(i) = sides.iter().position(|s| !counts(s)) else { return };
+            sides.remove(i);
         }
+        sides.push(Side { frame, old: false, view: view_of(obs, pose, frame_index, obs.image.clone()) });
     }
 
     /// The remembered views from before the last return that show what the picture does when it is
@@ -1765,6 +1769,25 @@ mod tests {
         let sides = tracker.sides.as_ref().unwrap();
         assert_eq!(sides.len(), 2);
         assert_eq!(sides[1].view.pose.translation, colour.translation);
+    }
+
+    /// A long pass can fill all the places. Those of discarded frames go to the sides scanned anew.
+    #[test]
+    fn sides_of_discarded_frames_make_room() {
+        let mut tracker = with_sides(Default::default());
+        see(&mut tracker, 1, &along(0.0), &along(0.0), true);
+        let side = tracker.sides.as_ref().unwrap()[0].view.clone();
+        for frame in 2..=SIDE_VIEWS as u64 {
+            let mut view = (*side).clone();
+            view.pose = along(1000.0 * frame as f32);
+            tracker.sides.as_mut().unwrap().push(Side { frame, old: false, view: Arc::new(view) });
+        }
+        see(&mut tracker, 500, &along(40.0), &along(40.0), true);
+        assert!(!side_frames(&tracker).contains(&500), "full of sides that count");
+        tracker.set_discarded_frames([7, 8].into());
+        see(&mut tracker, 501, &along(40.0), &along(40.0), true);
+        let frames = side_frames(&tracker);
+        assert!(frames.contains(&501) && !frames.contains(&7) && frames.contains(&8) && frames.len() == SIDE_VIEWS, "{frames:?}");
     }
 
     #[test]

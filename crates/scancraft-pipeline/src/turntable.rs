@@ -38,6 +38,10 @@ pub struct TurntableConfig {
     /// Tests only: take the no-support path from the first frame and never retry (whole frames
     /// are registered, platter and desk stay in depth), as on a live NoSupport pass.
     pub force_no_support: bool,
+    /// Replay of a capture from before the support check: any support found is taken, also one that
+    /// would cut the pass's own surface or a face of the part. Captures record the check
+    /// (`support_check`).
+    pub trust_any_support: bool,
 }
 
 impl Default for TurntableConfig {
@@ -52,6 +56,7 @@ impl Default for TurntableConfig {
             max_radius_mm: 250.0,
             min_up: 0.3,
             force_no_support: false,
+            trust_any_support: false,
         }
     }
 }
@@ -1077,7 +1082,7 @@ impl DepthSource for TurntableFilter {
             self.pass_region = infer_pass_region(tracker, &self.config);
         }
         self.pass_sensor_region = self.pass_region.and_then(|r| sensor_region_from_pass(r, tracker));
-        self.pass_surface = PassSurface::new(tracker, self.pass_region.map(|r| r.normal));
+        self.pass_surface = if self.config.trust_any_support { None } else { PassSurface::new(tracker, self.pass_region.map(|r| r.normal)) };
         self.locating = true;
         self.doubtful = None;
         self.using_doubtful = false;
@@ -2895,7 +2900,7 @@ fn region_on_plane(points: &[Vec3], rim_points: &[Vec3], config: &TurntableConfi
             .map(|&p| flat(p))
             .filter(|&p| near_footprint(p))
             .collect();
-        if surface_hangs_below(points, Plane { normal, d: -offset }, margin, (foot, radius), disc_fit) {
+        if !config.trust_any_support && surface_hangs_below(points, Plane { normal, d: -offset }, margin, (foot, radius), disc_fit) {
             return None;
         }
         base.sort_unstable_by(|a, b| a.x.total_cmp(&b.x));

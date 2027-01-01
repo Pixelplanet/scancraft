@@ -6924,6 +6924,10 @@ impl ScanCraftApp {
             settings["wide_dots"] = worker.wide_dots.into();
             settings["dot_place"] = worker.dot_place.into();
         }
+        // Turntable: the support found is checked against the pass.
+        if scan_config.turntable_mode != scancraft_driver::TurntableMode::HandheldFreeform {
+            settings["support_check"] = true.into();
+        }
         // Turntable: whether what stands still around the part is left out.
         if scancraft_pipeline::leave_out_still_default(scan_config) {
             settings["leave_out_still"] = worker.leave_out_still.into();
@@ -20101,6 +20105,7 @@ pub(crate) mod tests {
         let cap: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(folder.join(format!("pass-{id}/capture.json"))).unwrap()).unwrap();
         assert_eq!(cap["captures"][0]["settings"]["colour_geometry_version"].as_u64(), Some(u64::from(version)), "{cap}");
+        assert_eq!(cap["captures"][0]["settings"]["support_check"].as_bool(), Some(true), "{cap}");
         // The replay maps the selected version back to the same options: the live poses, exactly, twice in
         // one process (no state may leak from the first replay into the second).
         for attempt in 1..=2 {
@@ -20137,6 +20142,7 @@ pub(crate) mod tests {
         let cap: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(folder.join(format!("pass-{fid}/capture.json"))).unwrap()).unwrap();
         assert!(cap["captures"][0]["settings"].get("colour_geometry_version").is_none(), "a Feature pass records nothing new: {cap}");
+        assert!(cap["captures"][0]["settings"].get("support_check").is_none(), "a handheld pass has no support: {cap}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -447,7 +447,16 @@ impl PoseEstimator for ColorPoseEstimator {
         self.tracker.stored_as(keyframe);
         if let (Some(_), Some(c)) = (&self.pictures, &frame.color) {
             let _span = scancraft_core::prof::span("color.store_picture");
-            let view = scancraft_color::picture_return::measured_view(keyframe, &c.image, self.tracker.pending_corners());
+            let view = if self.feature_by_shape() {
+                // No corners were looked for in this picture: they get their points from the
+                // stored frame.
+                let stored = tracker.keyframes().iter().rev().find(|k| k.id == keyframe);
+                stored.zip(c.camera.as_deref()).and_then(|(k, camera)| {
+                    scancraft_color::picture_return::view_of_image(keyframe, &c.image, camera, k.sensor_points().into_iter().map(|(p, _)| p))
+                })
+            } else {
+                scancraft_color::picture_return::measured_view(keyframe, &c.image, self.tracker.pending_corners())
+            };
             if let Some(view) = view.and_then(|v| tracker.add_picture_view(v)) {
                 // Off the tracking thread: encoding it is more than a tracked frame may cost.
                 rayon::spawn(move || scancraft_color::picture_return::finish(&view));

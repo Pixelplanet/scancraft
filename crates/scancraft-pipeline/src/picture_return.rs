@@ -25,6 +25,11 @@ struct Older {
     needs: Vec<u64>,
 }
 
+/// Works out what the search compares for all the pass's views at once, ahead of the first lost frame.
+pub fn prepare(tracker: &Tracker) {
+    tracker.picture_views().par_iter().for_each(|v| finish(v));
+}
+
 #[derive(Default)]
 pub struct PictureReturn {
     /// Set only after a continued session has located in the kept model.
@@ -57,7 +62,7 @@ impl PictureReturn {
     /// pass's texture pictures, if those say enough (an older version's pass).
     pub fn restore(&mut self, tracker: &Tracker, pictures: &[RgbKeyframe]) {
         self.clear();
-        tracker.picture_views().par_iter().for_each(|v| finish(v));
+        prepare(tracker);
         let own: HashSet<u64> = tracker.picture_views().iter().map(|v| v.frame).collect();
         let frames = tracker.keyframes();
         let mut older: Vec<Older> = pictures.par_iter().filter_map(|p| older_view(p, frames, &own)).collect();

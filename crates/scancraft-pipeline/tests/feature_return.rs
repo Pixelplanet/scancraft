@@ -1,7 +1,7 @@
 //! Exercise Feature tracking with the simulator's measured depth so a stereo
 //! mismatch cannot stand in for loss of pose. Truth is used only for scoring.
 use scancraft_driver::{
-    mock::{MockDevice, MockMotion, MockShape},
+    mock::{MockDevice, MockMotion, MockShape, StillThing},
     LightSource, ScanConfig, TrackingMode, TurntableMode,
 };
 use scancraft_pipeline::{pipeline_with, ColourGeometryOptions, PassPipeline, PipelineOptions};
@@ -179,4 +179,74 @@ fn only_version_six_recorded_feature_turntables_search_after_loss() {
             }
         }
     }
+}
+
+/// Something stands still beside the part. The pictures bring the pass back, then it is paused:
+/// its shape has to go on as if there had been no pause (review, 2027-01-01).
+#[test]
+fn a_pause_after_the_return_keeps_the_place_beside_a_still_block() {
+    let mut m = scene(MockShape::Wedge { yaw_deg: 0 }, 1.);
+    m.still_things = &[StillThing::Block { centre: [45., -15., 26.], half: [12.; 3], yaw_deg: 13. }];
+    let (config, mut pipe) = setup(true, 6);
+    let mut tracker = Tracker::new();
+    for i in 1..=64 {
+        pipe.process(&MockDevice::scan_frame(&config, &m, i), &mut tracker).unwrap();
+    }
+    for _ in 65..=240 {
+        tracker.skip_frame_as_lost();
+    }
+    let back = (241..=267)
+        .find(|&i| pipe.process(&MockDevice::scan_frame(&config, &m, i), &mut tracker).unwrap().state != TrackingState::Lost)
+        .expect("the pictures bring it back");
+    tracker.note_pause();
+    let still = MockDevice::scan_frame(&config, &m, back + 1);
+    let mut tracked = 0;
+    for k in 0..20 {
+        let mut f = still.clone();
+        f.frame_index += k;
+        f.timestamp_ms += 1500 + k * m.period_ms;
+        f.color.as_mut().unwrap().timestamp_ms = f.timestamp_ms;
+        tracked += usize::from(pipe.process(&f, &mut tracker).unwrap().state != TrackingState::Lost);
+    }
+    assert!(tracked >= 18, "{tracked} of 20 frames tracked after the pause");
+}
+
+/// With the platter in view the shape alone places the frames, and no corners are looked for in
+/// their pictures. They are still what a lost pass is found by.
+#[test]
+fn a_pass_with_its_platter_in_view_keeps_pictures_to_come_back_by() {
+    let mut m = scene(MockShape::Wedge { yaw_deg: 0 }, 1.);
+    m.dark_platter = false;
+    m.camera_elevation_deg = Some(45.);
+    m.camera_distance_mm = None;
+    m.part.scale = 1.;
+    let (config, _) = setup(true, 6);
+    let opts = PipelineOptions { colour_geometry: ColourGeometryOptions::for_capture_version(6).unwrap(), leave_out_still: true, ..Default::default() };
+    let hybrid = ScanConfig { light: LightSource::HybridHd, ..config.clone() };
+    let mut pipe = pipeline_with(&hybrid, 200., 500., &opts).unwrap();
+    pipe.depth = pipeline_with(&config, 200., 500., &opts).unwrap().depth;
+    let mut tracker = Tracker::new();
+    for i in 1..=40 {
+        pipe.process(&MockDevice::scan_frame(&config, &m, i), &mut tracker).unwrap();
+    }
+    assert!(pipe.turntable_object_region().is_some(), "the platter is not in use");
+    let (views, stored) = (tracker.picture_views(), tracker.keyframes().len());
+    assert!(views.len() * 2 >= stored && views.len() >= 10, "{} views of {stored} stored frames", views.len());
+    // Their points are the part's: each lies on the surface of the frame it belongs to.
+    for v in views {
+        let k = tracker.keyframes().iter().find(|k| k.id == v.frame).unwrap();
+        let surface: Vec<_> = k.sensor_points().into_iter().map(|(p, _)| p).collect();
+        for c in v.corners.iter().step_by(7) {
+            assert!(surface.iter().any(|p| p.distance(c.point()) < 6.), "a corner off the surface");
+        }
+    }
+
+    // Continued: what the search compares is ready before the first frame.
+    pipe.keep_place(&mut tracker);
+    assert!(tracker.picture_views().iter().all(|v| v.thumb.lock().unwrap().is_none()));
+    assert!(tracker.begin_locating());
+    let mut next = pipeline_with(&hybrid, 200., 500., &opts).unwrap();
+    next.start_locating(&tracker);
+    next.restore_colour_views(&tracker, &[]);
+    assert!(tracker.picture_views().iter().all(|v| v.thumb.lock().unwrap().is_some()));
 }

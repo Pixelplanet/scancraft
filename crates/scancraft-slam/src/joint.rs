@@ -222,12 +222,13 @@ pub(crate) struct JointHistory {
 
 impl JointHistory {
     /// What stays true of the scene across a pause or a rebuild: what has been seen standing
-    /// still and how well the pass's pictures fit. Poses, motion, and how well the shape holds
+    /// still, how well the pass's pictures fit, and that a Feature pass came back by its pictures
+    /// (its shape is checked against the free space it has seen). Poses, motion, and how well the shape holds
     /// are forgotten. Without the depth images of the earlier keyframes the still desk could
     /// not be told from the object, and the fit could lock onto it.
     pub(crate) fn keep_scene(self) -> Self {
-        let Self { support, background, misfit, references, .. } = self;
-        Self { support, background, misfit, references, ..Self::default() }
+        let Self { feature_lock, support, background, misfit, references, .. } = self;
+        Self { feature_lock, support, background, misfit, references, ..Self::default() }
     }
 }
 

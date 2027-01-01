@@ -167,6 +167,22 @@ fn a_face_does_not_cut_the_frames_that_look_for_the_place() {
     assert_eq!((second.lost_before, second.lost_after), (whole.lost_before, whole.lost_after));
 }
 
+/// A capture from before the check replays as it ran: a face of the part is taken for the turntable,
+/// in the first session and in the continued one.
+#[test]
+fn a_capture_from_before_the_check_still_takes_any_support() {
+    let motion = wedge(90);
+    let taken = |trust_any_support: bool| {
+        let mut options = PipelineOptions::default();
+        options.turntable.trust_any_support = trust_any_support;
+        let mut session = Session::first();
+        session.pipeline = scancraft_pipeline::pipeline_with(&config(), 250.0, 500.0, &options).unwrap();
+        session.run(&motion, 1..=FIRST).regions.len()
+    };
+    assert_eq!(taken(false), 0);
+    assert!(taken(true) > 0);
+}
+
 /// A first session searches too, and takes no face either: the part's sides hang below it.
 #[test]
 fn a_first_session_takes_no_face_of_the_part() {

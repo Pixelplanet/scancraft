@@ -227,6 +227,21 @@ fn continue_repeated_labels_stays_locating() {
     resume(&mut map, &pictures, &motion, 121, 16, false);
 }
 
+/// At this step the pictures of the second session fall between those of the first at one copy of
+/// the label and onto them at another: the better match is the wrong side (review, 2027-01-01).
+#[test]
+#[ignore = "first turn with four identical labels"]
+fn a_repeated_label_seen_from_nearer_by_is_not_taken_for_the_right_one() {
+    let (_, mut motion) = scene(false);
+    motion.still_things = &[];
+    motion.turntable_step_rad = 1.2f32.to_radians();
+    motion.part.repeats_around_only = true;
+    motion.texture_repeat_cells = 9;
+    motion.texture_cell_mm = 38. * std::f32::consts::TAU / 36.;
+    let (mut map, pictures) = session(&motion, 175);
+    resume(&mut map, &pictures, &motion, 76, 34, false);
+}
+
 #[test]
 fn continued_colour_keeps_joint_evidence_inside_the_pass_volume() {
     use scancraft_pipeline::{

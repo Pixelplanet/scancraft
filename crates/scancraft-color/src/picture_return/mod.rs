@@ -27,6 +27,12 @@ const VIEW_MM: f32 = 25.;
 const POOL: usize = 5;
 const MIN_VIEWS: usize = 2;
 const RIVAL_MARGIN: f32 = 0.012;
+/// Another side: so far from the best picture's place that both cannot be the same one seen twice.
+const RIVAL_DEG: f32 = 12.;
+const RIVAL_MM: f32 = 75.;
+/// How many other sides that look like the picture are tried, and views of each.
+const RIVALS: usize = 3;
+const RIVAL_POOL: usize = 3;
 const MOTION_PX: f32 = 0.9 / 2.;
 const ASSOCIATION_PX: f32 = 2. / 2.;
 const MIN_PAIRS: usize = 20;
@@ -137,12 +143,20 @@ pub fn release(view: &PictureView) {
 /// scanner's): `surface` is what its stored frame measured, in the frame of the scanner as it was
 /// when the picture was taken. The picture's corners get their points from it.
 pub fn view_of_picture(frame: u64, picture: &crate::RgbKeyframe, surface: impl Iterator<Item = Vec3>) -> Option<PictureView> {
-    let image = small(&crate::decode_jpeg(&picture.jpeg)?);
+    view_of_image(frame, &crate::decode_jpeg(&picture.jpeg)?, &picture.camera, surface)
+}
+
+/// The same from the picture itself. `surface` is in the scanner's frame.
+pub fn view_of_image(frame: u64, img: &RgbImage, camera: &ColorCamera, surface: impl Iterator<Item = Vec3>) -> Option<PictureView> {
+    if img.width == 0 || img.height == 0 {
+        return None;
+    }
+    let image = small(img);
     let features = detect(&image);
     if features.len() < MIN_PAIRS {
         return None;
     }
-    let camera = flow_camera(&picture.camera);
+    let camera = flow_camera(camera);
     let mut z = vec![f32::INFINITY; W * H];
     for p in surface {
         let Some((uv, d)) = camera.project_sensor(p) else { continue };
@@ -193,6 +207,27 @@ pub fn neighbouring(a: Transform, b: Transform) -> bool {
 /// Whether the search can ever answer: it needs two views within its limits of each other.
 pub fn can_answer(views: &PlacedViews) -> bool {
     views.iter().enumerate().any(|(i, a)| views[i + 1..].iter().any(|b| neighbouring(a.1, b.1)))
+}
+
+/// What a fit has to show: from how many views its matches come, and how near the picture it
+/// started at the pose stays.
+struct Limits {
+    views: usize,
+    deg: f32,
+    mm: f32,
+}
+
+/// An answer. Two views that agree, at the place of the best picture.
+const ANSWER: Limits = Limits { views: 2, deg: FIT_DEG, mm: FIT_MM };
+/// Enough to doubt an answer: how densely another side was seen says nothing about whether it
+/// looks the same.
+const DOUBT: Limits = Limits { views: 1, deg: 2. * FIT_DEG, mm: 2. * FIT_MM };
+
+/// The picture that is looked for, the one before it, and the corners of the first.
+struct Look<'a> {
+    now: Pyramid<'a>,
+    before: Pyramid<'a>,
+    corners: Vec<(f32, usize, usize)>,
 }
 
 pub struct Proposal {
@@ -332,8 +367,9 @@ impl PictureSearch {
         g
     }
 
-    /// The best picture's neighbourhood, as indices into `views`.
-    fn neighbours(&self, image: &Gray, views: &PlacedViews) -> Option<Vec<usize>> {
+    /// The best picture's neighbourhood, and those of other sides that look like the picture too,
+    /// as indices into `views`.
+    fn neighbours(&self, image: &Gray, views: &PlacedViews) -> Option<(Vec<usize>, Vec<Vec<usize>>)> {
         let thumb = thumbnail(image);
         let mut ranked: Vec<_> = views
             .iter()
@@ -355,13 +391,25 @@ impl PictureSearch {
         {
             return None;
         }
-        let near: Vec<_> = ranked
-            .into_iter()
-            .map(|(_, i)| i)
-            .filter(|&i| near(first, views[i].1, VIEW_DEG, VIEW_MM))
-            .take(POOL)
-            .collect();
-        (near.len() >= MIN_VIEWS).then_some(near)
+        let mut around: Vec<usize> = Vec::new();
+        let mut rivals: Vec<Vec<usize>> = Vec::new();
+        for (_, i) in ranked {
+            let at = views[i].1;
+            if near(first, at, VIEW_DEG, VIEW_MM) {
+                if around.len() < POOL {
+                    around.push(i);
+                }
+            } else if near(first, at, RIVAL_DEG, RIVAL_MM) {
+                // The side itself, seen a little differently.
+            } else if let Some(r) = rivals.iter_mut().find(|r| near(views[r[0]].1, at, RIVAL_DEG, RIVAL_MM)) {
+                if r.len() < RIVAL_POOL && near(views[r[0]].1, at, VIEW_DEG, VIEW_MM) {
+                    r.push(i);
+                }
+            } else if rivals.len() < RIVALS {
+                rivals.push(vec![i]);
+            }
+        }
+        (around.len() >= MIN_VIEWS).then_some((around, rivals))
     }
 
     /// Ask every view. History supplies evidence of motion only. Each new
@@ -388,20 +436,42 @@ impl PictureSearch {
             image: small(&color.image),
         });
         let image = self.recent.back()?.image.clone();
-        let image = &image;
-        let near = self.neighbours(image, views)?;
-        let greys: Vec<_> = near.iter().map(|&i| self.grey(&views[i].0)).collect();
-        let prev = self
+        let (near, rivals) = self.neighbours(&image, views)?;
+        let before = self
             .recent
             .iter()
             .filter(|q| q.time < time)
-            .min_by_key(|q| (time - q.time).abs_diff(BASELINE_MS))?;
-        let a = Pyramid::new(image);
-        let b = Pyramid::new(&prev.image);
-        let corners = detect(image);
+            .min_by_key(|q| (time - q.time).abs_diff(BASELINE_MS))?
+            .image
+            .clone();
+        let look = Look { now: Pyramid::new(&image), before: Pyramid::new(&before), corners: detect(&image) };
+        let pairs = self.pairs(&look, &camera, &near, views)?;
+        let (pose, inliers) = fit(&camera, views[near[0]].1, &pairs, &ANSWER)?;
+        // A print (and a part) that repeats looks the same from another side, and the better
+        // score goes to the side that was seen from nearer by, not to the right one. Nothing in
+        // the picture tells them apart.
+        for rival in rivals {
+            let other = self.pairs(&look, &camera, &rival, views).and_then(|p| fit(&camera, views[rival[0]].1, &p, &DOUBT));
+            if other.is_some_and(|(other, _)| !self::near(pose, other, RIVAL_DEG, RIVAL_MM)) {
+                return None;
+            }
+        }
+        Some(Proposal {
+            pose,
+            time,
+            image: image.clone(),
+            camera,
+            inliers,
+        })
+    }
+
+    /// The moving corners of the picture matched with the measured ones of the views `near`.
+    fn pairs(&mut self, look: &Look, camera: &ColorCamera, near: &[usize], views: &PlacedViews) -> Option<Vec<Pair>> {
+        let greys: Vec<_> = near.iter().map(|&i| self.grey(&views[i].0)).collect();
+        let (a, b) = (&look.now, &look.before);
         // Spend flow on the neighbourhoods of depth-bearing corners only.
         let mut nearby = vec![false; W * H];
-        for &i in &near {
+        for &i in near {
             for p in views[i].0.corners.iter().map(ViewCorner::pixel) {
                 let (x, y) = ((p.x as usize).min(W - 1), (p.y as usize).min(H - 1));
                 for r in y.saturating_sub(6)..=(y + 6).min(H - 1) {
@@ -409,14 +479,16 @@ impl PictureSearch {
                 }
             }
         }
-        let moving: Vec<_> = corners
-            .into_iter()
+        let moving: Vec<_> = look
+            .corners
+            .iter()
+            .copied()
             .filter(|&(_, x, y)| nearby[y * W + x])
             .take(MAX_QUERY)
             .map(|(_, x, y)| Vec2::new(x as f32, y as f32))
             .filter_map(|p| {
                 let template = a.prepare(p)?;
-                let q = a.link(&b, p, Some(&template))?;
+                let q = a.link(b, p, Some(&template))?;
                 (q.distance(p) > MOTION_PX).then_some((p, template))
             })
             .collect();
@@ -476,14 +548,7 @@ impl PictureSearch {
                 }
             }
         }
-        let (pose, inliers) = fit(&camera, views[near[0]].1, &pairs)?;
-        Some(Proposal {
-            pose,
-            time,
-            image: image.clone(),
-            camera,
-            inliers,
-        })
+        Some(pairs)
     }
 }
 
@@ -516,6 +581,7 @@ fn fit(
     camera: &ColorCamera,
     start: Transform,
     pairs: &[Pair],
+    limits: &Limits,
 ) -> Option<(Transform, Vec<(Vec2, Vec3)>)> {
     if pairs.len() < MIN_PAIRS {
         return None;
@@ -565,8 +631,8 @@ fn fit(
     best.retain(|p| agrees(&pose, p));
     if best.len() * 2 < pairs.len()
         || !spread(best.iter().map(|p| p.uv))
-        || !best.iter().any(|p| p.tag != best[0].tag)
-        || !near(start, pose, FIT_DEG, FIT_MM)
+        || (limits.views > 1 && !best.iter().any(|p| p.tag != best[0].tag))
+        || !near(start, pose, limits.deg, limits.mm)
     {
         return None;
     }

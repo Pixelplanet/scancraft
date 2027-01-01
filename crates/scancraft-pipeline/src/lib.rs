@@ -1206,6 +1206,9 @@ impl PassPipeline {
         if tracker.is_locating() {
             if let Some(r) = self.pose.as_mut().and_then(|p| p.picture_return()) {
                 r.restore(tracker, pictures);
+            } else if self.pose.as_mut().is_some_and(|p| p.lost_picture_return().is_some()) {
+                // A Feature pass finds its place by shape; its pictures are for a later loss.
+                crate::picture_return::prepare(tracker);
             }
         }
     }

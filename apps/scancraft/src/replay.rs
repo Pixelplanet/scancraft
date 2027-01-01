@@ -504,6 +504,13 @@ pub(crate) fn session_dot_place(segment: Option<&scancraft_io::capture::CaptureS
     segment.and_then(|s| s.settings.get("dot_place")).and_then(serde_json::Value::as_bool).unwrap_or(false)
 }
 
+/// Whether a turntable session checked the support it found against the pass
+/// ([`scancraft_pipeline::turntable::TurntableConfig::trust_any_support`]); one from before the check
+/// has no entry and took any.
+pub(crate) fn session_support_check(segment: Option<&scancraft_io::capture::CaptureSegment>) -> bool {
+    segment.and_then(|s| s.settings.get("support_check")).and_then(serde_json::Value::as_bool).unwrap_or(false)
+}
+
 /// Whether a recorded session ran the marker detector's line-piece rules: its session settings say
 /// (`marker_line_pieces.enabled`, `scancraft_pipeline::marker_line_pieces_record`); a session
 /// recorded before the rules has no key and replays without them, so its recorded poses are
@@ -1163,6 +1170,7 @@ pub(crate) fn replay_log(
             leave_out_still: session_leave_out_still(s),
             still_background: session_still_background(s),
             turntable_pass_region: previous_turntable_region.filter(|_| s.is_some_and(|s| s.continued)),
+            turntable: scancraft_pipeline::turntable::TurntableConfig { trust_any_support: !session_support_check(s), ..Default::default() },
             ..Default::default()
         };
         if let Some(tune) = tuning.pipeline {
@@ -2633,6 +2641,9 @@ mod tests {
         assert!(!session_wide_dots(None));
         assert!(session_dot_place(Some(&session(serde_json::json!({ "wide_dots": true, "dot_place": true })))));
         assert!(!session_dot_place(Some(&session(serde_json::json!({ "wide_dots": true })))));
+        assert!(session_support_check(Some(&session(serde_json::json!({ "support_check": true })))));
+        assert!(!session_support_check(Some(&session(serde_json::json!({ "min_mm": 200.0 })))));
+        assert!(!session_support_check(None));
         assert!(session_leave_out_still(Some(&session(serde_json::json!({ "leave_out_still": true })))));
         assert!(!session_leave_out_still(Some(&session(serde_json::json!({ "min_mm": 200.0 })))));
     }
