@@ -28,6 +28,16 @@ pub struct Scene {
     pub truth: Vec<Transform>,
 }
 
+/// Still in table coordinates, before any crop or removal of the original views.
+/// The callback can render depth without changing the inputs to the alignment sweep.
+pub struct Capture<'a> {
+    pub surface: &'a [Oriented],
+    pub placement: Transform,
+    pub cameras: &'a [Transform],
+    pub pass_from_table: Transform,
+    pub noise: f32,
+}
+
 struct Surface {
     points: Vec<Oriented>,
     rng: Rng,
@@ -135,6 +145,10 @@ impl Surface {
 
 impl Scene {
     pub fn new(id: usize, held: bool) -> Self {
+        Self::record(id, held, |_| {})
+    }
+
+    pub fn record(id: usize, held: bool, mut capture: impl FnMut(Capture<'_>)) -> Self {
         let mut rng = Rng::new(20261229 + id as u64 + if held { 10000 } else { 0 });
         let part = PARTS[id % PARTS.len()];
         let block = id / PARTS.len();
@@ -194,6 +208,13 @@ impl Scene {
                     Vec3::new(40. * rng.normal(), 30. * rng.normal(), 10. * rng.normal()),
                 )
             };
+            capture(Capture {
+                surface: &s.points,
+                placement: Transform::default(),
+                cameras: &cameras,
+                pass_from_table: t,
+                noise,
+            });
             passes.push(moved(&pass, &t));
             truth.push(t.inverse());
         }

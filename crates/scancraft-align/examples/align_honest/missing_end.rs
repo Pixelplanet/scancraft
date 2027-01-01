@@ -3,6 +3,7 @@
 //! The last four are nearly symmetric. Fixed seed.
 use std::f32::consts::{PI, TAU};
 
+use super::scene::Capture;
 use glam::{Quat, Vec2, Vec3};
 use scancraft_align::{cloud::Rng, quality::moved, rigid, synthetic, Agreement, Oriented, PassCloud, Plane};
 use scancraft_core::Transform;
@@ -148,6 +149,10 @@ fn surface(part: &Part, rng: &mut Rng) -> Vec<Oriented> {
 }
 
 pub fn scene(id: usize) -> EndScene {
+    record(id, |_| {})
+}
+
+pub fn record(id: usize, mut capture: impl FnMut(Capture<'_>)) -> EndScene {
     let part = parts().swap_remove(id);
     let mut rng = Rng::new(SEED + 100 * id as u64);
     let object = surface(&part, &mut rng);
@@ -174,6 +179,7 @@ pub fn scene(id: usize) -> EndScene {
         let start = TAU * rng.unit();
         let mut cameras = synthetic::ring(centre, 0.48, start, start + TAU * 7.0 / 8.0, 8, 220.0);
         cameras.push(synthetic::look_at(centre, start, 1.3, 220.0));
+        capture(Capture { surface: &object, placement: placed[k], cameras: &cameras, pass_from_table: frames[k], noise });
         let mut pass = synthetic::pass(&object, &placed[k], &cameras, noise, 0.67, rng.next_u64());
         if k == cut_pass {
             let back = placed[k].inverse();

@@ -2,11 +2,15 @@
 //! "nine" runs the nine unseen cases that were wrong and Good, "ends" the twelve turned-over parts
 //! with a missing end ([`missing_end`]). The environment variable `MOVED_TURNS` switches
 //! [`RobustConfig::moved_turns`] on.
+//! "through" prints the truth and every pair candidate with moved turns, plus the graph pose
+//! for triples (set MOVED_TURNS for the graph). See the 2027-01-01 report for the columns.
 //! Each line is one moving pass. Times exclude generation and diagnostic measurements.
 //! Use "report BEFORE.json [AFTER.json]" for counts and changes, one file per split.
 #[allow(dead_code)]
 #[path = "../merge_ply.rs"]
 mod merge_ply;
+mod depth;
+mod through;
 mod missing_end;
 mod report;
 mod scene;
@@ -79,6 +83,10 @@ fn pair(s: &Scene) -> Value {
 }
 
 fn triple(s: &Scene) -> Vec<Value> {
+    triple_with(s, |_, _| {})
+}
+
+fn triple_with(s: &Scene, mut placed: impl FnMut(usize, Transform)) -> Vec<Value> {
     // Same Align All, joint refinement and weak-placement check as real_data_scraper.
     let scans: Vec<_> = s
         .passes
@@ -103,6 +111,7 @@ fn triple(s: &Scene) -> Vec<Value> {
             let Some(pose) = o.poses[k] else {
                 return json!({"seconds":o.align_s/2.});
             };
+            placed(k, pose);
             let q = qualities.iter().find(|(id, _)| *id == k as u32).unwrap().1;
             let e = s.error(k, &pose);
             let parent = g.parents[k].unwrap();
@@ -161,9 +170,10 @@ fn main() {
         Some("report") => return report::compare(&args.next().expect("report BEFORE [AFTER]"), args.next()),
         Some("ends") => return ends(),
         Some("nine") => return nine(),
+        Some("through") => return through::run(),
         Some("work") => false,
         Some("held") => true,
-        _ => panic!("work|held [start [end]], nine, ends, report"),
+        _ => panic!("work|held [start [end]], nine, ends, through, report"),
     };
     let start = args.next().map(|a| a.parse().unwrap()).unwrap_or(0);
     let end = args.next().map(|a| a.parse().unwrap()).unwrap_or(240);
