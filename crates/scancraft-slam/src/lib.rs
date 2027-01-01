@@ -107,6 +107,9 @@ pub struct TrackingStatus {
     /// `locating`, and the part looks alike from several sides (a box, a jar): by its surface alone
     /// the tracker will not find out which one is in view, so it takes no place.
     pub sides_alike: bool,
+    /// Locating in a pass whose pictures cannot say where the scanner is (none, or too far apart):
+    /// the shape alone decides, and if it cannot, only a new pass helps. Set by the pipeline.
+    pub pictures_unusable: bool,
     /// The pictures change steadily while the shape says nothing moves: the moving surface has no
     /// depth in the scan's range, so the part stands outside it and the pass would follow the
     /// still background (open-issues 4.29). Set by the pipeline while it holds the pass;
@@ -3908,6 +3911,7 @@ impl Tracker {
             only_flat: false,
             locating: self.is_locating(),
             sides_alike: self.locating && self.alike_verdict() == Some(true),
+            pictures_unusable: false,
             out_of_range: None,
         }
     }

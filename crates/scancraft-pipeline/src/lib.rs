@@ -1193,12 +1193,10 @@ impl PassPipeline {
     /// Gets the picture search ready for a pass that is continued, before its first frame: what
     /// it compares is worked out for all the pass's views at once. Same inputs live, on replay
     /// and after a project reload.
-    pub fn restore_colour_views(&mut self, tracker: &Tracker, _pictures: &[scancraft_color::RgbKeyframe]) {
+    pub fn restore_colour_views(&mut self, tracker: &Tracker, pictures: &[scancraft_color::RgbKeyframe]) {
         if tracker.is_locating() {
             if let Some(r) = self.pose.as_mut().and_then(|p| p.picture_return()) {
-                use rayon::prelude::*;
-                tracker.picture_views().par_iter().for_each(|v| scancraft_color::picture_return::finish(v));
-                r.clear();
+                r.restore(tracker, pictures);
             }
         }
     }
@@ -1738,6 +1736,10 @@ impl PassPipeline {
         status.laser_faint = self.depth.too_faint();
         status.room_light = self.depth.room_light();
         status.laser_progress = self.depth.calibration_progress();
+        if colour_continue && status.locating && !locate_by_picture {
+            let pictures = self.pose.as_mut().and_then(|p| p.picture_return());
+            status.pictures_unusable = pictures.is_some_and(|r| !scancraft_color::picture_return::can_answer(&r.views(tracker)));
+        }
         if returned {
             // Start the local map at the confirmed pose. The pre-loss
             // keyframes may be on the opposite side.

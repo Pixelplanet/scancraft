@@ -133,9 +133,66 @@ pub fn release(view: &PictureView) {
     *lock(&view.thumb) = None;
 }
 
+/// A view made from a texture picture, for a pass that saved none (an older version's, another
+/// scanner's): `surface` is what its stored frame measured, in the frame of the scanner as it was
+/// when the picture was taken. The picture's corners get their points from it.
+pub fn view_of_picture(frame: u64, picture: &crate::RgbKeyframe, surface: impl Iterator<Item = Vec3>) -> Option<PictureView> {
+    let image = small(&crate::decode_jpeg(&picture.jpeg)?);
+    let features = detect(&image);
+    if features.len() < MIN_PAIRS {
+        return None;
+    }
+    let camera = flow_camera(&picture.camera);
+    let mut z = vec![f32::INFINITY; W * H];
+    for p in surface {
+        let Some((uv, d)) = camera.project_sensor(p) else { continue };
+        let (x, y) = (uv.x.round() as i32, uv.y.round() as i32);
+        if (0..W as i32).contains(&x) && (0..H as i32).contains(&y) {
+            let at = &mut z[y as usize * W + x as usize];
+            *at = at.min(d);
+        }
+    }
+    let corners: Box<[_]> = features
+        .into_iter()
+        .filter_map(|(_, x, y)| {
+            let uv = Vec2::new(x as f32, y as f32);
+            let mut front = f32::INFINITY;
+            let mut back = 0f32;
+            // The detector leaves a border around all corners. Reject
+            // discontinuities and use the measured depth on the ray.
+            for row in y - 1..=y + 1 {
+                for &d in &z[row * W + x - 1..=row * W + x + 1] {
+                    if d.is_finite() {
+                        front = front.min(d);
+                        back = back.max(d);
+                    }
+                }
+            }
+            if !front.is_finite() || back - front > 5. {
+                return None;
+            }
+            let center = z[y * W + x];
+            let d = if center.is_finite() { center } else { (front + back) * 0.5 };
+            ViewCorner::new(uv, camera.color_to_sensor(camera.unproject_color(uv, d)))
+        })
+        .take(MAX_CORNERS)
+        .collect();
+    (corners.len() >= MIN_PAIRS).then(|| PictureView {
+        frame,
+        corners,
+        grey: std::sync::Mutex::new(image.data),
+        ..Default::default()
+    })
+}
+
+/// Whether two places are within the limits for neighbouring views.
+pub fn neighbouring(a: Transform, b: Transform) -> bool {
+    near(a, b, VIEW_DEG, VIEW_MM)
+}
+
 /// Whether the search can ever answer: it needs two views within its limits of each other.
 pub fn can_answer(views: &PlacedViews) -> bool {
-    views.iter().enumerate().any(|(i, a)| views[i + 1..].iter().any(|b| near(a.1, b.1, VIEW_DEG, VIEW_MM)))
+    views.iter().enumerate().any(|(i, a)| views[i + 1..].iter().any(|b| neighbouring(a.1, b.1)))
 }
 
 pub struct Proposal {
