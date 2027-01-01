@@ -130,6 +130,39 @@ fn undo_of_a_new_start_brings_the_old_world_back() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A frame of an undone start restored by hand instead of by Redo: the pictures are those of its
+/// world, as long as Redo holds them, and none otherwise; never the ones of the other world.
+#[test]
+fn a_restore_into_an_undone_world_takes_that_worlds_pictures() {
+    let dir = temp_dir("restore-undone-world");
+    let mut app = recording_app(&dir);
+    let (id, old) = emptied_pass(&mut app);
+    let old_pictures = pictures(&app, id);
+    continue_pass(&mut app, id, 12);
+    let start = world_start(&app, id);
+    let new: Vec<u64> = frames(&app, id).iter().filter(|f| f.0 >= start && !f.1).map(|f| f.0).collect();
+    let new_pictures = pictures(&app, id);
+    assert!(!new_pictures.is_empty() && new_pictures != old_pictures);
+
+    undo(&mut app); // Continue
+    set(&mut app, id, new[0], false);
+    assert_eq!(world_start(&app, id), start);
+    assert_eq!(pictures(&app, id), new_pictures);
+    undo(&mut app); // Restore
+    assert_eq!(world_start(&app, id), 0);
+    assert_eq!(pictures(&app, id), old_pictures);
+
+    // Another step drops Redo, and with it the new world's pictures.
+    set(&mut app, id, old[1], false);
+    set(&mut app, id, old[1], true);
+    assert_eq!(pictures(&app, id), old_pictures, "the world did not change");
+    set(&mut app, id, new[0], false);
+    assert_eq!(pictures(&app, id), Vec::new());
+    undo(&mut app);
+    assert_eq!(pictures(&app, id), old_pictures);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The old world goes on after the Undo of a new one: the frames stored then belong to it,
 /// although their ids come after the ones of the world that was undone.
 #[test]

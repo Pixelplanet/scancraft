@@ -296,6 +296,25 @@ impl ScanCraftApp {
         self.note_history_dropped(&dropped);
     }
 
+    /// A restore into a pass with nothing kept makes the frame's world the present one, and the
+    /// pictures go with the world: those of another one were taken in unrelated coordinates.
+    /// `None`: the world does not change. Otherwise that world's pictures, as far as Redo still
+    /// holds them (to be asked before the restore is recorded, which drops Redo).
+    pub(crate) fn pictures_of_restored_world(&self, pass: u32, frame: u64) -> Option<Vec<scancraft_color::RgbKeyframe>> {
+        let p = self.passes.iter().find(|p| p.id == pass)?;
+        let t = p.tracker.lock().ok()?;
+        if t.keyframes().iter().any(|k| !k.discarded) || !t.keyframes().iter().any(|k| k.id == frame) {
+            return None;
+        }
+        let world = t.world_of(frame);
+        if world == t.world_start_keyframe_id() {
+            return None;
+        }
+        // (The first match is the latest state; Track Again's tracker numbers its own worlds.)
+        let held = self.history.redo.iter().flat_map(|s| &s.passes).find(|s| s.id == pass && s.meta.world_start_keyframe_id == world && std::sync::Arc::ptr_eq(&s.tracker, &p.tracker));
+        Some(held.map(|s| s.rgb_keyframes.clone()).unwrap_or_default())
+    }
+
     /// Replace and Use the Result promise that Undo brings the old pass back while the step is in
     /// the history: when a full history drops such a step, the next message says so. (Not said
     /// here: the caller's own message would overwrite it at once.)

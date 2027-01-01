@@ -4670,7 +4670,11 @@ impl ScanCraftApp {
         }
         let Some(tracker) = self.passes.iter().find(|p| p.id == pass).map(|p| p.tracker.clone()) else { return };
         let verb = if discarded { "Discarded" } else { "Restored" };
+        let pictures = (!discarded && !capturing).then(|| self.pictures_of_restored_world(pass, frame)).flatten();
         self.record(self.snapshot(&format!("{} Frame {frame}", if discarded { "Discard" } else { "Restore" })));
+        if let (Some(pictures), Some(p)) = (pictures, self.passes.iter_mut().find(|p| p.id == pass)) {
+            p.rgb_keyframes = pictures;
+        }
         self.frames_change(pass);
         self.spawn_tracker_job(if discarded { "Discarding frame" } else { "Restoring frame" }, pass, tracker, move |t| {
             // With nothing kept, the restored frame's world is the present one from here on: what
