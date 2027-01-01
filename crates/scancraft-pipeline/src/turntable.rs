@@ -2517,11 +2517,18 @@ const HANG_DEPTH_MM: f32 = 8.0;
 /// A support with a twelfth of its own point count hanging below it is none. The faces taken for one
 /// in the simulator had 10 to 40 %, the supports of the tests 5 % at most.
 const HANG_SHARE: usize = 12;
+/// A floor under a support is level with it within this and holds this share (in %) of what is seen
+/// below. In the simulator a floor is under 1 degree off and holds a third (beside a tall plate's
+/// front) or more. The planes found through the part's own sides under a sloped face are 2.3 degrees
+/// off and more and hold a quarter at most.
+const FLOOR_TILT_DEG: f32 = 2.0;
+const FLOOR_SHARE_PERCENT: usize = 30;
 
-/// A support lies below the part it carries. A face of a part, with a knob or a cap on it, has the
-/// part's sides hanging from its edges, also where these are far from what stands on it (2026-12-31).
-/// A platter has nothing under it but its own short side and a level floor, or what lies outside
-/// its round rim.
+/// A support lies below the part it carries. A sloped face of a part, with a knob or a cap on it,
+/// has the part's sides hanging from its edges, also where these are far from what stands on it
+/// (2026-12-31). A support is level with the floor under it: where one is seen, what hangs below
+/// is the support's own body (a turntable's housing, the sides of a plate) and says nothing. So
+/// does what lies outside a round rim.
 ///
 /// Counted: points deeper than [`HANG_DEPTH_MM`] that hang together with the part of the support
 /// under the object (`footprint`: centre and radius in plane coordinates), against the points of
@@ -2551,21 +2558,21 @@ fn surface_hangs_below(points: &[Vec3], support: Plane, margin: f32, footprint: 
     }
     // What is farther away than the patch is behind it, not under it.
     let far_y = patch.iter().map(|p| p.y).fold(f32::NEG_INFINITY, f32::max);
-    let mut below: Vec<Vec3> = points.iter().copied().filter(|&p| support.distance(p) < -margin && p.y <= far_y).collect();
+    let below: Vec<Vec3> = points.iter().copied().filter(|&p| support.distance(p) < -margin && p.y <= far_y).collect();
     let deep = |p: Vec3| support.distance(p) < -(margin + HANG_DEPTH_MM);
     if below.iter().filter(|p| deep(**p)).count() < 50 {
         return false;
     }
-    // A level floor under the support is no side of it.
     let level = PlaneSearch {
         iterations: 100,
         inlier_mm: 2.0,
         orientation: NormalOrientation::Along(normal),
-        prefer: Some((normal, 10.0_f32.to_radians().cos())),
+        prefer: Some((normal, FLOOR_TILT_DEG.to_radians().cos())),
         ..PlaneSearch::default()
     };
-    if let Some(floor) = ransac_plane(&below, None, &level).filter(|c| c.preferred && c.inliers >= 100 && c.plane.normal.dot(normal) >= 10.0_f32.to_radians().cos()) {
-        below.retain(|&p| floor.plane.abs_distance(p) > 3.0);
+    let is_level = |n: Vec3| n.dot(normal) >= FLOOR_TILT_DEG.to_radians().cos();
+    if ransac_plane(&below, None, &level).is_some_and(|c| c.preferred && c.inliers >= 100 && c.inliers * 100 >= below.len() * FLOOR_SHARE_PERCENT && is_level(c.plane.normal)) {
+        return false;
     }
 
     // A round rim marks a platter: what lies outside it stands beside the platter.
@@ -4009,6 +4016,33 @@ mod tests {
             }
         }
         (cloud, Transform::from_rotation_translation(rotation, eye))
+    }
+
+    /// A disc on a narrower body, and a square plate, are supports: what is seen under them is
+    /// their own body, with the level desk under it (review, 2026-12-31).
+    #[test]
+    fn a_platter_on_a_narrower_body_and_a_square_plate_are_supports() {
+        let disc = |body: f32| vec![Solid::Round([0.0; 2], body, 0.0, 15.0), Solid::Round([0.0; 2], 100.0, 15.0, 25.0)];
+        let plate = |size: f32, height: f32| vec![Solid::Block([0.0; 2], [size; 2], 0.0, height)];
+        let mut refused = Vec::new();
+        for (name, top, support, part, elevations) in [
+            ("body 90", 25.0, disc(90.0), 55.0, [20.0, 25.0, 30.0]),
+            ("body 95", 25.0, disc(95.0), 55.0, [20.0, 25.0, 30.0]),
+            ("plate 260 x 30", 30.0, plate(260.0, 30.0), 40.0, [25.0, 35.0, 45.0]),
+            ("plate 260 x 60", 60.0, plate(260.0, 60.0), 40.0, [20.0, 30.0, 35.0]),
+        ] {
+            let mut solids = support;
+            solids.push(Solid::Round([0.0; 2], part, top, top + 60.0));
+            for elevation in elevations {
+                let (cloud, pose) = table_scene(&solids, elevation, 20.0, 7);
+                let points: Vec<Vec3> = cloud.points.iter().map(|p| Vec3::from(p.position)).collect();
+                match estimate_region(&points, &TurntableConfig::default()).map(|r| plane_in_world(&r, &pose).0) {
+                    Some(plane) if (plane - top).abs() < 1.5 => {}
+                    other => refused.push((name, elevation, other)),
+                }
+            }
+        }
+        assert!(refused.is_empty(), "{refused:?}");
     }
 
     /// The filter of a marker pass (or of a Feature/Color one) after its first frames, `clouds`.
