@@ -376,7 +376,7 @@ pub struct HandFit {
 #[derive(Debug, Clone, Copy)]
 pub struct Rival {
     pub found: Ambiguity,
-    /// It is where the pass was before the flip.
+    /// It is where the pass was before the flip, or before a half turn typed in Move / Turn.
     pub before: bool,
 }
 

@@ -77,6 +77,16 @@ fn verdict_colour(v: scancraft_align::Verdict, t: &Tokens) -> egui::Color32 {
 /// The closing advice of the doubt tips that end in it.
 const DOUBT_TIP_END: &str = "Check it in the view before Merge. If it is wrong, Align Pass on this pass steps through the placements (Next Placement), or Point Pairs places it by hand. Accepting Point Pairs or an Align Pass result that is not ambiguous clears this warning; Refine All keeps it.";
 
+/// Why a proposal is ambiguous, for its tooltip. `before`: the strongest rival is where the pass
+/// was before the user flipped it, or turned it by numbers (about any axis, so not always "over").
+fn ambiguity_why(before: bool) -> &'static str {
+    if before {
+        "The pass fits as well where it was before you turned it, so it may have been right. "
+    } else {
+        "The part looks the same from more than one side (a plate, a box, a repeated pattern), so the best placement is a guess between them. "
+    }
+}
+
 /// The tooltip of a selected pass's "Ambiguous" line: what it means and how to decide it.
 fn doubt_tip(d: crate::project::PlacementDoubt, wall: Option<&scancraft_align::ThroughWall>) -> String {
     // The user moved the pass off its measured pose: that is the doubt now, whatever the measured
@@ -2696,11 +2706,7 @@ fn align_body(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
             if let Some(a) = c.ambiguity {
                 // The headline says what is wrong; the tooltip what to do about it.
                 let rival_rms = if a.rival.quality.rmse_mm.is_finite() { format!(", RMS {:.2} mm", a.rival.quality.rmse_mm) } else { String::new() };
-                let why = if a.before {
-                    "The pass fits as well where it was before you turned it over, so it may have been right. "
-                } else {
-                    "The part looks the same from more than one side (a plate, a box, a repeated pattern), so the best placement is a guess between them. "
-                };
+                let why = ambiguity_why(a.before);
                 let tip = format!(
                     "{why}\
                      The strongest rival is {:.0}° and {:.0} mm away{rival_rms}. Step through the placements and check each in the view. \
@@ -3192,6 +3198,16 @@ pub(crate) fn selection_for_test(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
 mod tests {
     use super::*;
     use scancraft_align::{Agreement, Consistency, Quality};
+
+    /// A typed half turn about the vertical turns nothing over, and leads to the same sentence as
+    /// a flip: it must hold for both.
+    #[test]
+    fn the_rival_where_the_pass_was_is_not_called_turned_over() {
+        let why = ambiguity_why(true);
+        assert!(why.contains("where it was before you turned it,"), "{why}");
+        assert!(!why.contains("turned it over"), "{why}");
+        assert!(!ambiguity_why(false).contains("before you"));
+    }
 
     fn check(agreement: Option<Agreement>, consistency: Consistency, reverse_check: Option<Agreement>) -> AlignCheck {
         AlignCheck {
