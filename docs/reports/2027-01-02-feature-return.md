@@ -43,3 +43,11 @@ One replay per gap size. Each omits three blocks beginning at 12%, 40% and 68% o
 | XFs | 200 | 874 | 732 | 0 | 0 | 0 | 0 | 0 | 3 | 871 | 0 |
 
 No picture proposal reached the pose fit on these ten runs. Some had almost no measured corners on the part. Even with up to 318 usable views on F3, there was no unique close group or too little moving detail. The supplied sticker scorer has no individual reference files for these five recordings. Zero answers means zero errors to score for the picture search alone. It says nothing about errors in shape recovery.
+
+## 2. Scoring rules fixed before comparing returns
+
+1. Freeze a platter reference per dark Feature recording. Use the sister recording’s sticker axis and rate. Fit the final ±1% of the rate once on the ungapped base, save it and use the same calibration for every version and gap. These quantities are for scoring only. No fitted axis, angle or rate enters the tracker, a test or a threshold.
+2. Check the ungapped base against the steady turn and report its drift. Also compare poses at matching device timestamps.
+3. Keep 3° and 15 mm. For F75, XF and XFs require agreement with both the platter and the ungapped base. For F2 and F3 compare motion from the stored frame at the same side to the measured return, using the platter step between their times. Also check the step from the last placed picture before each gap to the first placement after it. Give disagreement with the ungapped base separately for these two. Use the nearest previously stored side by wrapped platter angle, excluding the current frame. When testing a return use keys from before the interruption.
+4. Score the same gaps on the base. No newly returned picture may be wrong and total wrong placements may not exceed the base. Count literal first pictures separately from the first accepted returns.
+5. Keep the supplied sticker poses for turn1, including the scoring limitation at the end. Apply the same 3° and 15 mm limits.
