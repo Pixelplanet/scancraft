@@ -204,6 +204,46 @@ fn a_continued_pass_without_points_or_recording_is_not_removed() {
     continue_without_a_frame_changes_nothing(false);
 }
 
+/// Continue Pass on an emptied pass and Stop before a frame is stored: the pass keeps its place,
+/// and the message does not say otherwise. `logged`: the pass has a capture record, so the stop
+/// waits for the scan worker before the pass is judged.
+fn stop_without_a_frame_says_nothing_untrue(logged: bool) {
+    let dir = temp_dir(if logged { "empty-stop-logged" } else { "empty-stop" });
+    let mut app = recording_app(&dir);
+    let (id, _) = emptied_pass(&mut app);
+    app.continue_pass = Some(id);
+    app.capture = Capture::Starting;
+    let config = pass_of(&app, id).meta.scan_config.clone();
+    let (tx, rx) = mpsc::channel::<scancraft_core::SensorFrame>(1);
+    let start = Box::new(CaptureStart { info: None, target: None, pass_dir: None, not_recorded: Some("test".into()), drops: None });
+    app.dev_tx.try_send(DeviceEvent::ScanStarted(rx.into(), config, start)).unwrap();
+    app.poll_device_events();
+    assert_eq!(app.capture, Capture::Running, "{}", app.status);
+    if !logged {
+        app.passes.iter_mut().find(|p| p.id == id).unwrap().meta.capture = None;
+    }
+    app.dev_tx.try_send(DeviceEvent::ScanStopped).unwrap();
+    app.poll_device_events();
+    assert_eq!(app.pending_final.contains_key(&id), logged, "{}", app.status);
+    drop(tx);
+    settle_capture(&mut app, id);
+    assert_eq!(pass_of(&app, id).meta.alignment, AlignState::Reference, "{}", app.status);
+    assert!(pass_of(&app, id).meta.included);
+    assert!(app.status.starts_with("Capture stopped · no points; the pass is kept for "), "{}", app.status);
+    assert!(!app.status.contains("unplaced") && !app.status.contains("not merged"), "{}", app.status);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_stop_without_a_frame_does_not_call_the_pass_unplaced() {
+    stop_without_a_frame_says_nothing_untrue(false);
+}
+
+#[test]
+fn a_late_stop_without_a_frame_does_not_call_the_pass_unplaced() {
+    stop_without_a_frame_says_nothing_untrue(true);
+}
+
 /// The same after the Undo of a capture that had frames.
 #[test]
 fn a_continue_without_a_frame_after_an_undone_capture_keeps_pictures_and_world() {

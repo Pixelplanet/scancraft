@@ -3638,7 +3638,8 @@ impl ScanCraftApp {
                         self.say(Tone::Warning, format!("Capture stopped before the scanner found its place · nothing was added{kept}"));
                     } else if kept_empty {
                         let why = self.kept_for(stopped);
-                        self.say(Tone::Warning, format!("Capture stopped · no points; the pass is kept for {why} (unplaced, not merged)"));
+                        let unplaced = self.unplaced_words(stopped);
+                        self.say(Tone::Warning, format!("Capture stopped · no points; the pass is kept for {why}{unplaced}"));
                     } else {
                         // The worker may have keyframes left to merge: `refresh_finished_pass` gives
                         // the final count.
@@ -7017,9 +7018,16 @@ impl ScanCraftApp {
             if self.active_pass == Some(id) {
                 // Continued meanwhile: the new capture owns the pass.
                 self.pending_final.remove(&id);
-            } else if self.scan_workers.running(id) == 0 && self.refresh_finished_pass(id) {
-                self.pending_final.remove(&id);
-                self.settle_capture_step(id);
+            } else if self.scan_workers.running(id) == 0 {
+                let said = self.status.clone();
+                if self.refresh_finished_pass(id) {
+                    self.pending_final.remove(&id);
+                    self.settle_capture_step(id);
+                    // Settling may give the pass its place back, after the message about it.
+                    if self.status != said && self.unplaced_words(Some(id)).is_empty() {
+                        self.status = self.status.replace(history_ops::UNPLACED, "");
+                    }
+                }
             }
         }
     }
@@ -7079,7 +7087,7 @@ impl ScanCraftApp {
                 }
             }
             if nothing && self.status.starts_with("Capture stopped · ") {
-                let kept = if self.passes.iter().any(|p| p.id == id) { format!("; the pass is kept for {} (unplaced, not merged)", self.kept_for(Some(id))) } else { String::new() };
+                let kept = if self.passes.iter().any(|p| p.id == id) { format!("; the pass is kept for {}{}", self.kept_for(Some(id)), self.unplaced_words(Some(id))) } else { String::new() };
                 self.say(Tone::Warning, format!("Capture stopped · no points{kept}"));
             }
         }

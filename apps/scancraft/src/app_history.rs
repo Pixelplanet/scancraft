@@ -14,6 +14,9 @@ use crate::model::{history_seq, CaptureStep, History, JobResult, KeyframeInfo, P
 
 pub(crate) const STILL_FINISHING: &str = "The last capture is still being finished: try again in a moment";
 
+/// What a stop adds about a pass it keeps without a point and has set aside.
+pub(crate) const UNPLACED: &str = " (unplaced, not merged)";
+
 /// Whether Continue Pass on `pass` starts in a new world: nothing is left to go on from.
 pub(crate) fn starts_a_new_world(pass: &ScanPass) -> bool {
     pass.tracker.lock().is_ok_and(|t| !t.has_model() && t.keyframes().iter().all(|k| k.discarded))
@@ -398,6 +401,16 @@ impl ScanCraftApp {
             "its raw recording"
         } else {
             "its discarded frames"
+        }
+    }
+
+    /// [`UNPLACED`] if pass `pass` is; nothing for one that kept its place (a Continue that
+    /// caught nothing gives it back).
+    pub(crate) fn unplaced_words(&self, pass: Option<u32>) -> &'static str {
+        if self.passes.iter().any(|p| Some(p.id) == pass && !p.meta.alignment.is_placed()) {
+            UNPLACED
+        } else {
+            ""
         }
     }
 
