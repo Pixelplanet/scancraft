@@ -73,6 +73,27 @@ Held. The texture pictures do not always rebuild the views.
   the fix the file is gone after the first save.
 - Limit: if such a pass is continued and saved, the views of that session replace the file.
 
+## Second round: the join with the Feature return (same day)
+
+An independent review of `d0739fe1` (six findings) and one of its repairs `d315b9fe` (three real).
+All are repaired; every test named here fails without its repair, except the two marked (*).
+
+| Finding | Repair | Test |
+| --- | --- | --- |
+| high: on repeated labels one side can score clearly higher only because it was seen from nearer by, so the near-tie check does not refuse it | up to three other sides with a similar thumbnail are fitted as well; if one fits at another pose, the picture is no answer | `a_repeated_label_seen_from_nearer_by_is_not_taken_for_the_right_one` (ignored, slow) |
+| high: older captures replayed with the new support check although they were recorded without it | `support_check` in capture.json, `TurntableConfig::trust_any_support` for captures without it; Track Again uses the check | `a_capture_from_before_the_check_still_takes_any_support` (*) |
+| medium: a pause after a Feature return beside something still dropped the place | `JointHistory::keep_scene` keeps the lock | `a_pause_after_the_return_keeps_the_place_beside_a_still_block` |
+| medium: a Feature pass with its platter in view kept no pictures to come back by | `view_of_image` looks for the corners afterwards | `a_pass_with_its_platter_in_view_keeps_pictures_to_come_back_by` |
+| low: thumbnails of Feature passes were not prepared at Continue | prepared | - |
+| low: sides of discarded frames filled the list of 120 | they make room | `sides_of_discarded_frames_make_room` |
+| high (in the repair): that corner search waited on the tracking thread for the frame's Hybrid HD fill | `Keyframe::measured_points`, which never waits | `measured_points_do_not_wait_for_the_fill` (*) |
+| medium: a copy of the print 25 to 75 mm away was neither a neighbour nor a rival | a fourth group for it; any fit more than 4° or 25 mm from the answer refuses it | `a_copy_of_the_print_close_by_is_a_rival_too` |
+| low: a refused picture left the earlier proposal waiting | the proposal goes too | - |
+
+On the private recordings (25 replays) nothing that was placed after `d0739fe1` is lost: 586 of 870 and
+316 of 774 pictures of known sides after the two real losses, none wrong, and the good and the dark
+scans row for row the same.
+
 ## Not changed
 
 - Noted by the reviews but not counted: a head that says "Tracking" at a wrong angle on a first

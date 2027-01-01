@@ -320,6 +320,12 @@ impl Keyframe {
         self.oriented().collect()
     }
 
+    /// What the frame itself measured, without its fill, in the sensor frame. Never waits: the
+    /// tracking thread can ask for it right after the frame is stored.
+    pub fn measured_points(&self) -> impl Iterator<Item = Vec3> + '_ {
+        self.points.iter().filter(|p| !p.is_fill()).map(|p| p.unpack().0)
+    }
+
     /// Mean of the frame's registration sample, sensor frame.
     pub fn centroid(&self) -> Vec3 {
         self.centroid
@@ -6090,6 +6096,28 @@ mod tests {
         t.flush();
         assert!(t.keyframes().len() > 3 && t.fused_points().len() > 5000);
         assert!(t.keyframes().iter().all(|k| k.is_complete() && k.stored_points().all(|p| !p.is_fill())));
+    }
+
+    /// The tracking thread asks for the points of the frame it has just stored: it must not wait for
+    /// the fill, which takes longer than a frame.
+    #[test]
+    fn measured_points_do_not_wait_for_the_fill() {
+        let (s, mut t) = (scene(), Tracker::with_config(one_layer_rules()));
+        t.register_frame(&observe(&s, &pose_at(0), 1));
+        while !t.next_keeps_fill() {
+            let k = t.keyframes().len();
+            t.register_frame(&observe(&s, &pose_at(k * 2), k as u32 + 1));
+        }
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let wait = std::sync::Mutex::new(wait);
+        t.set_frame_fill(Some(Box::new(move || { let _ = wait.lock().unwrap().recv(); PointCloud::from_points(vec![Point3D::new([0.0, 300.0, 0.0]).with_normal([0.0, -1.0, 0.0])]) })));
+        let k = t.keyframes().len();
+        t.register_frame(&observe(&s, &pose_at(k * 2), k as u32 + 1));
+        let frame = t.keyframes().last().unwrap();
+        assert!(!frame.is_complete(), "the fill is still being worked out");
+        let measured = frame.measured_points().count();
+        go.send(()).unwrap();
+        assert!(measured > 1000 && frame.sensor_points().len() >= measured);
     }
 
     #[test]

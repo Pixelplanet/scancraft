@@ -90,6 +90,27 @@ fn duplicate_print_and_missing_views_cannot_vote() {
     assert!(!can_answer(&[map[0].clone(), map[5].clone()]));
 }
 
+/// The next copy of a fine pattern, nearer than another side and farther than a neighbouring view.
+#[test]
+fn a_copy_of_the_print_close_by_is_a_rival_too() {
+    let mut map = map();
+    let pictures = || [render(1.3, 100).0, render(2.7, 340).0];
+    let mut search = PictureSearch::default();
+    let [a, b] = pictures();
+    search.find(&a, &map);
+    assert!(search.find(&b, &map).is_some() && !search.ambiguous());
+    // Seen from a little to the side: it scores clearly lower than the views of the right place.
+    for i in 0..5 {
+        let (f, p, mut pose) = render(8. + i as f32, 10 * i);
+        pose.translation.x += 50.;
+        map.push((view(5 + i, &f, &p), pose));
+    }
+    let mut search = PictureSearch::default();
+    search.find(&a, &map);
+    assert!(search.find(&b, &map).is_none(), "both copies fit");
+    assert!(search.ambiguous());
+}
+
 #[test]
 fn all_views_and_storage_budget() {
     use std::{mem::size_of, time::Instant};

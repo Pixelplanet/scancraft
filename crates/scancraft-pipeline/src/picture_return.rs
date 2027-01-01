@@ -109,7 +109,12 @@ impl PictureReturn {
         // (A clock that went back starts over.)
         self.unanswered_since = Some(since.min(frame.timestamp_ms));
         let views = self.views(tracker);
-        let answer = self.search.find(color?, &views)?;
+        let answer = self.search.find(color?, &views);
+        if self.search.ambiguous() {
+            // Another side looks the same: what was concluded before is in doubt too.
+            self.waiting = None;
+        }
+        let answer = answer?;
         let confirmed = self
             .waiting
             .as_ref()

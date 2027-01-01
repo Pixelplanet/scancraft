@@ -27,7 +27,9 @@ const VIEW_MM: f32 = 25.;
 const POOL: usize = 5;
 const MIN_VIEWS: usize = 2;
 const RIVAL_MARGIN: f32 = 0.012;
-/// Another side: so far from the best picture's place that both cannot be the same one seen twice.
+/// Another side: so far from the best picture's place that print and part may repeat there. What is
+/// nearer, but no neighbouring view, is the same side seen a little differently, or the next copy
+/// of a fine pattern.
 const RIVAL_DEG: f32 = 12.;
 const RIVAL_MM: f32 = 75.;
 /// How many other sides that look like the picture are tried, and views of each.
@@ -56,13 +58,14 @@ pub type PlacedViews = [(Arc<PictureView>, Transform)];
 /// A kept picture stays within this many bytes, corners included (8 MB for 250 views).
 const VIEW_BYTES: usize = 32_000;
 /// Decoded pictures held from one lost frame to the next.
-const GREY_CACHE: usize = 16;
+const GREY_CACHE: usize = 20;
 
 /// The live search's own state. The views are the pass's, kept by its tracker.
 #[derive(Default)]
 pub struct PictureSearch {
     recent: VecDeque<Query>,
     greys: VecDeque<(Arc<PictureView>, Arc<Gray>)>,
+    ambiguous: bool,
 }
 
 /// The view of a stored frame: its picture, and full-resolution pixels paired with their measured
@@ -355,6 +358,11 @@ impl PictureSearch {
         self.recent.clear();
     }
 
+    /// Whether the last picture was refused because it fits another side as well.
+    pub fn ambiguous(&self) -> bool {
+        self.ambiguous
+    }
+
     fn grey(&mut self, view: &Arc<PictureView>) -> Arc<Gray> {
         if let Some((_, g)) = self.greys.iter().find(|(v, _)| Arc::ptr_eq(v, view)) {
             return g.clone();
@@ -392,6 +400,7 @@ impl PictureSearch {
             return None;
         }
         let mut around: Vec<usize> = Vec::new();
+        let mut beside: Vec<usize> = Vec::new();
         let mut rivals: Vec<Vec<usize>> = Vec::new();
         for (_, i) in ranked {
             let at = views[i].1;
@@ -400,7 +409,9 @@ impl PictureSearch {
                     around.push(i);
                 }
             } else if near(first, at, RIVAL_DEG, RIVAL_MM) {
-                // The side itself, seen a little differently.
+                if beside.len() < RIVAL_POOL && beside.first().is_none_or(|&b| near(views[b].1, at, VIEW_DEG, VIEW_MM)) {
+                    beside.push(i);
+                }
             } else if let Some(r) = rivals.iter_mut().find(|r| near(views[r[0]].1, at, RIVAL_DEG, RIVAL_MM)) {
                 if r.len() < RIVAL_POOL && near(views[r[0]].1, at, VIEW_DEG, VIEW_MM) {
                     r.push(i);
@@ -409,6 +420,9 @@ impl PictureSearch {
                 rivals.push(vec![i]);
             }
         }
+        if !beside.is_empty() {
+            rivals.push(beside);
+        }
         (around.len() >= MIN_VIEWS).then_some((around, rivals))
     }
 
@@ -416,6 +430,7 @@ impl PictureSearch {
     /// pose is solved independently, even during confirmation.
     pub fn find(&mut self, color: &ColorFrame, views: &PlacedViews) -> Option<Proposal> {
         let time = color.timestamp_ms;
+        self.ambiguous = false;
         if views.len() < MIN_VIEWS || color.image.width == 0 || color.image.height == 0 {
             return None;
         }
@@ -452,7 +467,8 @@ impl PictureSearch {
         // the picture tells them apart.
         for rival in rivals {
             let other = self.pairs(&look, &camera, &rival, views).and_then(|p| fit(&camera, views[rival[0]].1, &p, &DOUBT));
-            if other.is_some_and(|(other, _)| !self::near(pose, other, RIVAL_DEG, RIVAL_MM)) {
+            if other.is_some_and(|(other, _)| !self::near(pose, other, VIEW_DEG, VIEW_MM)) {
+                self.ambiguous = true;
                 return None;
             }
         }

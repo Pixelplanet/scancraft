@@ -2289,4 +2289,9 @@ window from (only hand-turned passes keep one).
   unfamiliar printed side waits.
 - Not yet tried: a scanner, real recordings, the messages in a window, and the time to make views from
   full-size texture pictures at Continue Pass.
-
+- **A round part whose print repeats evenly** (found on the simulator, 2027-01-01): the scan itself, not
+  the picture search, goes a whole copy wrong in its first turn. A jar with 18 copies all round jumps 20° after
+  10 pictures in every tracking version, also the one before colour and shape were fitted together. With 8 or 12 copies
+  only the newer versions (4 to 6) jump, by 45° and 30°; 4 copies and a print without repeats are right. Shape
+  cannot tell on a round part, so the step from picture to picture would have to (a jump of a copy is
+  many times the turn so far). A picture search on such a map is then as wrong as the map.
