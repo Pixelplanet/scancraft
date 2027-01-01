@@ -10,13 +10,14 @@ use crate::{
 use flow::Pyramid;
 use glam::{Vec2, Vec3};
 use scancraft_core::{ColorCamera, ColorFrame, RgbImage, Transform};
+use scancraft_slam::{PictureView, ViewCorner, VIEW_SIZE};
 use std::collections::VecDeque;
+use std::sync::Arc;
 
 // Flow at half the prototype resolution. All pixel distances below are in
 // this grid, including the original 3 and 35 px gates at 1280 x 1024.
-const W: usize = 320;
-const H: usize = 256;
-const MAX_VIEWS: usize = 400;
+const W: usize = VIEW_SIZE.0;
+const H: usize = VIEW_SIZE.1;
 const MAX_CORNERS: usize = 1200;
 const MAX_QUERY: usize = 180;
 const BEST: f32 = 0.70;
@@ -37,25 +38,161 @@ const FIT_MM: f32 = 12.;
 const BASELINE_MS: u64 = 240;
 const EXPIRE_MS: u64 = 400;
 
-struct View {
-    frame: Option<u64>,
-    image: Gray,
-    thumb: Box<[f32]>,
-    corners: Box<[(Vec2, Vec3)]>,
-    pose: Transform,
-}
-
 struct Query {
     time: u64,
     image: Gray,
 }
 
-/// Per pass. Only the small pictures persist in memory. Rebuild from kept
-/// pictures and geometry when continuing a saved pass.
+/// The stored views of a pass that can be searched now, each with the present pose of its frame
+/// ([`scancraft_slam::Tracker::placed_views`]). The search holds no place of its own.
+pub type PlacedViews = [(Arc<PictureView>, Transform)];
+
+/// A kept picture stays within this many bytes, corners included (8 MB for 250 views).
+const VIEW_BYTES: usize = 32_000;
+/// Decoded pictures held from one lost frame to the next.
+const GREY_CACHE: usize = 16;
+
+/// The live search's own state. The views are the pass's, kept by its tracker.
 #[derive(Default)]
 pub struct PictureSearch {
-    views: Vec<View>,
     recent: VecDeque<Query>,
+    greys: VecDeque<(Arc<PictureView>, Arc<Gray>)>,
+}
+
+/// The view of a stored frame: its picture, and full-resolution pixels paired with their measured
+/// points in the scanner's frame (the live tracker has already done the expensive registration).
+/// `None` if there is too little to place anything by. Cheap: [`finish`] does the rest.
+pub fn measured_view(frame: u64, img: &RgbImage, measured: impl Iterator<Item = (Vec2, Vec3)>) -> Option<PictureView> {
+    if img.width == 0 || img.height == 0 {
+        return None;
+    }
+    let s = scale(img);
+    let corners: Box<[_]> = measured
+        .filter(|(p, x)| p.is_finite() && p.min_element() >= 0. && p.x < img.width as f32 && p.y < img.height as f32 && x.is_finite())
+        .filter_map(|(p, x)| ViewCorner::new((p + 0.5) * s - 0.5, x))
+        .take(MAX_CORNERS)
+        .collect();
+    (corners.len() >= MIN_PAIRS).then(|| PictureView {
+        frame,
+        corners,
+        grey: std::sync::Mutex::new(small(img).data),
+        ..Default::default()
+    })
+}
+
+fn lock<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn encode(grey: &[u8], corners: usize) -> Vec<u8> {
+    let limit = VIEW_BYTES.saturating_sub(64 + corners * 10);
+    let mut out = Vec::new();
+    for quality in [85, 70, 55, 40, 25, 12, 5] {
+        out.clear();
+        let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, quality);
+        if encoder.encode(grey, W as u32, H as u32, image::ExtendedColorType::L8).is_err() {
+            out.clear();
+            break;
+        }
+        if out.len() <= limit {
+            break;
+        }
+    }
+    out
+}
+
+/// The picture as it is kept and saved.
+pub fn encoded(view: &PictureView) -> &[u8] {
+    view.jpeg.get_or_init(|| encode(&std::mem::take(&mut *lock(&view.grey)), view.corners.len()))
+}
+
+/// The picture the search works on. It is always the kept one, so that a pass searches the same
+/// before and after it was saved. A damaged one is black and matches nothing.
+fn decoded(view: &PictureView) -> Gray {
+    let mut gray = Gray::new(W, H);
+    if let Ok(img) = image::load_from_memory_with_format(encoded(view), image::ImageFormat::Jpeg) {
+        let img = img.into_luma8();
+        if img.dimensions() == (W as u32, H as u32) {
+            gray.data = img.into_raw();
+        }
+    }
+    gray
+}
+
+fn thumb_of(view: &PictureView) -> Arc<[f32]> {
+    lock(&view.thumb).get_or_insert_with(|| thumbnail(&decoded(view)).into()).clone()
+}
+
+/// Encodes the picture and works out what the sweep compares, ahead of the first lost frame.
+pub fn finish(view: &PictureView) {
+    thumb_of(view);
+}
+
+/// Lets go of what [`finish`] works out. It is made again when the search next needs it.
+pub fn release(view: &PictureView) {
+    *lock(&view.thumb) = None;
+}
+
+/// A view made from a texture picture, for a pass that saved none (an older version's, another
+/// scanner's): `surface` is what its stored frame measured, in the frame of the scanner as it was
+/// when the picture was taken. The picture's corners get their points from it.
+pub fn view_of_picture(frame: u64, picture: &crate::RgbKeyframe, surface: impl Iterator<Item = Vec3>) -> Option<PictureView> {
+    let image = small(&crate::decode_jpeg(&picture.jpeg)?);
+    let features = detect(&image);
+    if features.len() < MIN_PAIRS {
+        return None;
+    }
+    let camera = flow_camera(&picture.camera);
+    let mut z = vec![f32::INFINITY; W * H];
+    for p in surface {
+        let Some((uv, d)) = camera.project_sensor(p) else { continue };
+        let (x, y) = (uv.x.round() as i32, uv.y.round() as i32);
+        if (0..W as i32).contains(&x) && (0..H as i32).contains(&y) {
+            let at = &mut z[y as usize * W + x as usize];
+            *at = at.min(d);
+        }
+    }
+    let corners: Box<[_]> = features
+        .into_iter()
+        .filter_map(|(_, x, y)| {
+            let uv = Vec2::new(x as f32, y as f32);
+            let mut front = f32::INFINITY;
+            let mut back = 0f32;
+            // The detector leaves a border around all corners. Reject
+            // discontinuities and use the measured depth on the ray.
+            for row in y - 1..=y + 1 {
+                for &d in &z[row * W + x - 1..=row * W + x + 1] {
+                    if d.is_finite() {
+                        front = front.min(d);
+                        back = back.max(d);
+                    }
+                }
+            }
+            if !front.is_finite() || back - front > 5. {
+                return None;
+            }
+            let center = z[y * W + x];
+            let d = if center.is_finite() { center } else { (front + back) * 0.5 };
+            ViewCorner::new(uv, camera.color_to_sensor(camera.unproject_color(uv, d)))
+        })
+        .take(MAX_CORNERS)
+        .collect();
+    (corners.len() >= MIN_PAIRS).then(|| PictureView {
+        frame,
+        corners,
+        grey: std::sync::Mutex::new(image.data),
+        ..Default::default()
+    })
+}
+
+/// Whether two places are within the limits for neighbouring views.
+pub fn neighbouring(a: Transform, b: Transform) -> bool {
+    near(a, b, VIEW_DEG, VIEW_MM)
+}
+
+/// Whether the search can ever answer: it needs two views within its limits of each other.
+pub fn can_answer(views: &PlacedViews) -> bool {
+    views.iter().enumerate().any(|(i, a)| views[i + 1..].iter().any(|b| neighbouring(a.1, b.1)))
 }
 
 pub struct Proposal {
@@ -167,92 +304,10 @@ fn flow_camera(original: &ColorCamera) -> ColorCamera {
 }
 
 impl PictureSearch {
-    /// RGB and depth keyframes have different spacing. Reproject the closest
-    /// retained surface into each saved camera. Neither timestamp nor frame
-    /// index is unique across sessions. A revived view has no current-session
-    /// index, so a take-back in the new session cannot erase it.
-    pub fn restore(
-        &mut self,
-        pictures: &[crate::RgbKeyframe],
-        frames: &[scancraft_slam::Keyframe],
-    ) {
-        *self = Self::default();
-        for picture in pictures {
-            let pose = picture.sensor_pose;
-            let closest = frames
-                .iter()
-                .filter(|f| f.keyframe && !f.discarded && near(f.pose, pose, VIEW_DEG, VIEW_MM))
-                .min_by(|a, b| {
-                    let distance = |p: Transform| {
-                        p.translation.distance(pose.translation)
-                            + 200. * p.rotation.angle_between(pose.rotation)
-                    };
-                    distance(a.pose).total_cmp(&distance(b.pose))
-                });
-            let Some(frame) = closest else { continue };
-            let Some(rgb) = crate::decode_jpeg(&picture.jpeg) else {
-                continue;
-            };
-            let image = small(&rgb);
-            let features = detect(&image);
-            if features.len() < MIN_PAIRS {
-                continue;
-            }
-            let camera = flow_camera(&picture.camera);
-            let mut z = vec![f32::INFINITY; W * H];
-            let inv = pose.inverse();
-            for (p, _) in frame.sensor_points() {
-                let Some((uv, d)) =
-                    camera.project_sensor(inv.transform_point3(frame.pose.transform_point3(p)))
-                else {
-                    continue;
-                };
-                let (x, y) = (uv.x.round() as i32, uv.y.round() as i32);
-                if (0..W as i32).contains(&x) && (0..H as i32).contains(&y) {
-                    let at = &mut z[y as usize * W + x as usize];
-                    *at = at.min(d);
-                }
-            }
-            let corners: Box<[_]> = features
-                .into_iter()
-                .filter_map(|(_, x, y)| {
-                    let uv = Vec2::new(x as f32, y as f32);
-                    let mut front = f32::INFINITY;
-                    let mut back = 0f32;
-                    // The detector leaves a border around all corners. Reject
-                    // discontinuities and use the measured depth on the ray.
-                    for row in y - 1..=y + 1 {
-                        for &d in &z[row * W + x - 1..=row * W + x + 1] {
-                            if d.is_finite() {
-                                front = front.min(d);
-                                back = back.max(d);
-                            }
-                        }
-                    }
-                    if !front.is_finite() || back - front > 5. {
-                        return None;
-                    }
-                    let center = z[y * W + x];
-                    let d = if center.is_finite() {
-                        center
-                    } else {
-                        (front + back) * 0.5
-                    };
-                    let sensor = camera.color_to_sensor(camera.unproject_color(uv, d));
-                    Some((uv, pose.transform_point3(sensor)))
-                })
-                .take(MAX_CORNERS)
-                .collect();
-            if corners.len() >= MIN_PAIRS {
-                self.insert(None, image, pose, corners);
-            }
-        }
-    }
-
     /// Missing print can fall back to the full shape sweep. An unfamiliar or
     /// ambiguous printed side must wait, even when it resembles a known shape.
-    pub fn can_ask(&self, color: Option<&ColorFrame>) -> bool {
-        self.has_print()
+    pub fn can_ask(&self, color: Option<&ColorFrame>, views: &PlacedViews) -> bool {
+        can_answer(views)
             && color.is_some_and(|c| {
                 c.camera.is_some()
                     && c.image.width > 0
@@ -265,89 +320,25 @@ impl PictureSearch {
         self.recent.clear();
     }
 
-    pub fn forget_from(&mut self, frame: u64) {
-        self.views.retain(|v| v.frame.is_none_or(|i| i < frame));
-        self.clear_queries();
-    }
-
-    pub fn has_print(&self) -> bool {
-        self.views.len() >= MIN_VIEWS
-    }
-
-    /// The live tracker has already done the expensive registration. Accept
-    /// full-resolution pixels paired with their measured scanner-frame points.
-    pub fn store(
-        &mut self,
-        frame: u64,
-        img: &RgbImage,
-        pose: Transform,
-        measured: impl Iterator<Item = (Vec2, Vec3)>,
-    ) {
-        if img.width == 0 || img.height == 0 {
-            return;
+    fn grey(&mut self, view: &Arc<PictureView>) -> Arc<Gray> {
+        if let Some((_, g)) = self.greys.iter().find(|(v, _)| Arc::ptr_eq(v, view)) {
+            return g.clone();
         }
-        let s = scale(img);
-        let corners: Box<[_]> = measured
-            .filter(|(p, x)| {
-                p.is_finite()
-                    && p.min_element() >= 0.
-                    && p.x < img.width as f32
-                    && p.y < img.height as f32
-                    && x.is_finite()
-            })
-            .take(MAX_CORNERS)
-            .map(|(p, x)| ((p + 0.5) * s - 0.5, pose.transform_point3(x)))
-            .collect();
-        if corners.len() < MIN_PAIRS {
-            return;
+        let g = Arc::new(decoded(view));
+        if self.greys.len() >= GREY_CACHE {
+            self.greys.pop_front();
         }
-        self.insert(Some(frame), small(img), pose, corners);
+        self.greys.push_back((view.clone(), g.clone()));
+        g
     }
 
-    fn insert(
-        &mut self,
-        frame: Option<u64>,
-        image: Gray,
-        pose: Transform,
-        corners: Box<[(Vec2, Vec3)]>,
-    ) {
-        let thumb = thumbnail(&image);
-        let v = View {
-            frame,
-            image,
-            thumb,
-            corners,
-            pose,
-        };
-        if self.views.len() < MAX_VIEWS {
-            self.views.push(v);
-        } else {
-            // Evict the most redundant adjacent sample, keeping coverage of
-            // earlier sides even over many turns.
-            let distance = |a: Transform, b: Transform| {
-                a.rotation.angle_between(b.rotation).to_degrees()
-                    + a.translation.distance(b.translation) / 6.
-            };
-            let (i, d) = self
-                .views
-                .windows(2)
-                .enumerate()
-                .map(|(i, p)| (i + 1, distance(p[0].pose, p[1].pose)))
-                .min_by(|a, b| a.1.total_cmp(&b.1))
-                .unwrap();
-            if self.views.iter().all(|u| distance(u.pose, pose) > d * 0.5) {
-                self.views.remove(i);
-                self.views.push(v);
-            }
-        }
-    }
-
-    fn neighbours(&self, image: &Gray) -> Option<Vec<&View>> {
+    /// The best picture's neighbourhood, as indices into `views`.
+    fn neighbours(&self, image: &Gray, views: &PlacedViews) -> Option<Vec<usize>> {
         let thumb = thumbnail(image);
-        let mut ranked: Vec<_> = self
-            .views
+        let mut ranked: Vec<_> = views
             .iter()
-            .map(|v| (score(&thumb, &v.thumb), v))
+            .enumerate()
+            .map(|(i, v)| (score(&thumb, &thumb_of(&v.0)), i))
             .filter(|(s, _)| *s >= NEIGHBOUR)
             .collect();
         ranked.sort_by(|a, b| b.0.total_cmp(&a.0));
@@ -355,28 +346,29 @@ impl PictureSearch {
         if best < BEST {
             return None;
         }
+        let first = views[first].1;
         // A second comparable peak away from this neighbourhood could be
         // another copy of the label. Never break such ties by insertion order.
         if ranked
             .iter()
-            .any(|&(s, v)| s >= best - RIVAL_MARGIN && !near(first.pose, v.pose, VIEW_DEG, VIEW_MM))
+            .any(|&(s, i)| s >= best - RIVAL_MARGIN && !near(first, views[i].1, VIEW_DEG, VIEW_MM))
         {
             return None;
         }
-        let views: Vec<_> = ranked
+        let near: Vec<_> = ranked
             .into_iter()
-            .map(|(_, v)| v)
-            .filter(|v| near(first.pose, v.pose, VIEW_DEG, VIEW_MM))
+            .map(|(_, i)| i)
+            .filter(|&i| near(first, views[i].1, VIEW_DEG, VIEW_MM))
             .take(POOL)
             .collect();
-        (views.len() >= MIN_VIEWS).then_some(views)
+        (near.len() >= MIN_VIEWS).then_some(near)
     }
 
     /// Ask every view. History supplies evidence of motion only. Each new
     /// pose is solved independently, even during confirmation.
-    pub fn find(&mut self, color: &ColorFrame) -> Option<Proposal> {
+    pub fn find(&mut self, color: &ColorFrame, views: &PlacedViews) -> Option<Proposal> {
         let time = color.timestamp_ms;
-        if !self.has_print() || color.image.width == 0 || color.image.height == 0 {
+        if views.len() < MIN_VIEWS || color.image.width == 0 || color.image.height == 0 {
             return None;
         }
         let camera = flow_camera(color.camera.as_ref()?);
@@ -395,20 +387,22 @@ impl PictureSearch {
             time,
             image: small(&color.image),
         });
-        let image = &self.recent.back()?.image;
+        let image = self.recent.back()?.image.clone();
+        let image = &image;
+        let near = self.neighbours(image, views)?;
+        let greys: Vec<_> = near.iter().map(|&i| self.grey(&views[i].0)).collect();
         let prev = self
             .recent
             .iter()
             .filter(|q| q.time < time)
             .min_by_key(|q| (time - q.time).abs_diff(BASELINE_MS))?;
-        let views = self.neighbours(image)?;
         let a = Pyramid::new(image);
         let b = Pyramid::new(&prev.image);
         let corners = detect(image);
         // Spend flow on the neighbourhoods of depth-bearing corners only.
         let mut nearby = vec![false; W * H];
-        for v in &views {
-            for &(p, _) in &v.corners {
+        for &i in &near {
+            for p in views[i].0.corners.iter().map(ViewCorner::pixel) {
                 let (x, y) = ((p.x as usize).min(W - 1), (p.y as usize).min(H - 1));
                 for r in y.saturating_sub(6)..=(y + 6).min(H - 1) {
                     nearby[r * W + x.saturating_sub(6)..r * W + (x + 7).min(W)].fill(true);
@@ -436,8 +430,9 @@ impl PictureSearch {
         const CELL: usize = 8;
         const STRIDE: usize = W.div_ceil(CELL);
         let mut bins = vec![Vec::new(); STRIDE * H.div_ceil(CELL)];
-        for (tag, view) in views.iter().enumerate() {
-            let target = Pyramid::new(&view.image);
+        for (tag, (&i, grey)) in near.iter().zip(&greys).enumerate() {
+            let (view, pose) = &views[i];
+            let target = Pyramid::new(grey);
             for bin in &mut bins {
                 bin.clear();
             }
@@ -461,7 +456,8 @@ impl PictureSearch {
             if count < 4 {
                 continue;
             }
-            for &(pixel, world) in &view.corners {
+            for corner in view.corners.iter() {
+                let (pixel, world) = (corner.pixel(), pose.transform_point3(corner.point()));
                 let cell = (pixel.y as usize).min(H - 1) / CELL * STRIDE
                     + (pixel.x as usize).min(W - 1) / CELL;
                 let Some(&(p, q)) = bins[cell].iter().min_by(|a, b| {
@@ -480,7 +476,7 @@ impl PictureSearch {
                 }
             }
         }
-        let (pose, inliers) = fit(&camera, views[0].pose, &pairs)?;
+        let (pose, inliers) = fit(&camera, views[near[0]].1, &pairs)?;
         Some(Proposal {
             pose,
             time,

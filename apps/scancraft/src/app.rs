@@ -3778,20 +3778,24 @@ impl ScanCraftApp {
         // Single frames in between are refused for other reasons: the alert's advice stays for a
         // second instead of changing with every frame.
         status.only_flat = self.flat_at.is_some_and(|at| now.duration_since(at) < Duration::from_secs(1));
-        self.locating_progress(status.locating, status.sides_alike, status.state);
+        self.locating_progress(status.locating, status.sides_alike, status.pictures_unusable, status.state);
         self.tracking = Some(status);
     }
 
     /// Continue Pass: says when the capture found its place, and what to do when
     /// it takes long (nothing is fused meanwhile).
-    fn locating_progress(&mut self, locating: bool, sides_alike: bool, state: scancraft_slam::TrackingState) {
+    fn locating_progress(&mut self, locating: bool, sides_alike: bool, pictures_unusable: bool, state: scancraft_slam::TrackingState) {
         let name = self.active_pass.map(|id| self.pass_name(id)).unwrap_or_default();
         if locating {
             let since = *self.locating_since.get_or_insert_with(Instant::now);
             if !self.locating_hint_said && since.elapsed() >= LOCATING_HINT_AFTER {
                 self.locating_hint_said = true;
                 if sides_alike {
-                    self.say(Tone::Warning, format!("{name} cannot be continued: the part looks alike from several sides, so its place cannot be told by its shape. Nothing is added. Stop and start a new pass."));
+                    self.say(Tone::Warning, format!("{name} cannot be continued: the part looks alike from several sides, so its place cannot be told by its shape. Nothing is added. Stop, start a new pass{}.", if pictures_unusable { " and align it" } else { "" }));
+                    return;
+                }
+                if pictures_unusable {
+                    self.say(Tone::Warning, format!("{name} has not found its place yet. Its pictures cannot show where the scanner is, so only the shape can. If that fails, stop, start a new pass and align it. Nothing is added until then."));
                     return;
                 }
                 let aim = if self.locate_by_markers {
@@ -8599,6 +8603,7 @@ pub(crate) mod tests {
             only_flat: false,
             locating: false,
             sides_alike: false,
+            pictures_unusable: false,
             out_of_range: None,
         }
     }
@@ -17248,7 +17253,7 @@ pub(crate) mod tests {
             rgb_keyframes: kfs,
             mask: None,
             markers: Vec::new(),
-            places: Vec::new(),
+            places: Vec::new(), picture_views: Vec::new(),
         };
         let stored = crate::project::StoredProject {
             name: "desk-scene".into(),
@@ -17321,7 +17326,7 @@ pub(crate) mod tests {
             rgb_keyframes: kfs,
             mask: None,
             markers: Vec::new(),
-            places: Vec::new(),
+            places: Vec::new(), picture_views: Vec::new(),
         };
         crate::project::save(
             &dir,

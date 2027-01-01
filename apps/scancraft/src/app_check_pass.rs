@@ -548,6 +548,7 @@ impl ScanCraftApp {
         // (The new tracker holds the same frames: where their worlds start goes with them.)
         if let Ok(old) = p.tracker.lock() {
             tracker.carry_worlds(&old);
+            tracker.set_picture_views(old.picture_views().to_vec());
         }
         let keyframes = KeyframeInfo::list(&tracker);
         let mask = super::track_again_ops::fresh_mask(&tracker, &p.meta);
@@ -699,6 +700,7 @@ impl ScanCraftApp {
         let mut tracker = tracker;
         if let Ok(old) = p.tracker.lock() {
             tracker.carry_worlds(&old);
+            tracker.set_picture_views(old.picture_views().to_vec());
         }
         let keyframes = KeyframeInfo::list(&tracker);
         p.tracker = Arc::new(Mutex::new(tracker));

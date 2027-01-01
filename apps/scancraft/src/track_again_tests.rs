@@ -4786,3 +4786,45 @@ fn a_full_history_says_that_undo_no_longer_reaches_track_again() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A Color pass tracked again has views of its new frames, and the link that moves the result into
+/// the old pass's frame keeps them (they hold no place).
+#[test]
+fn a_linked_track_again_result_keeps_its_picture_views() {
+    let dir = temp_dir("again-views");
+    let mut app = app();
+    app.prefs.work_root = Some(dir.join("work"));
+    app.record_simulator = true;
+    app.min_free_to_record = (200 << 20, 100 << 20);
+    // The POP 4 mode table: the simulator's own table has no Color tracking.
+    let turning = MockMotion {
+        period_ms: 140,
+        turntable_step_rad: 2.5f32.to_radians(),
+        smooth_textured_vase: true,
+        texture_cell_mm: 10.0,
+        texture_contrast: 0.8,
+        ..Default::default()
+    };
+    let device = MockDevice::new(DeviceTransport::Virtual { name: "simulated_scanner_0".into() })
+        .with_motion(turning)
+        .with_mode_support(scancraft_driver_revopoint::modes::pop4_modes());
+    simulator_device(&mut app, device);
+    let config = ScanConfig {
+        turntable_mode: TurntableMode::TurntableContinuous,
+        tracking: TrackingMode::Color,
+        color_texture: true,
+        ..ScanConfig::default()
+    };
+    let id = capture_pass(&mut app, config, 24);
+    let live = app.passes[0].tracker.lock().unwrap().picture_views().len();
+    assert!(live > 0, "the live pass has views");
+    let options = as_recorded(&app, id);
+    let s = motion(30.0, [50.0, -20.0, 10.0]);
+    let r = again::run(elsewhere(&app, id, options, &s), &Progress::default()).unwrap();
+    assert!(r.link.transform().is_some_and(|t| t != Transform::default()), "a link that moves");
+    let frames: std::collections::HashSet<u64> = r.tracker.keyframes().iter().map(|k| k.id).collect();
+    let views = r.tracker.picture_views();
+    assert!(!views.is_empty() && views.iter().all(|v| frames.contains(&v.frame)), "{} views", views.len());
+    release(&mut app);
+    let _ = std::fs::remove_dir_all(&dir);
+}

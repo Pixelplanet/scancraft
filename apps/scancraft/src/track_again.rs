@@ -1189,6 +1189,8 @@ pub fn run(input: RunInput, progress: &Progress) -> Result<TrackResult, String> 
     if let Some(t) = link.transform().filter(|t| *t != Transform::default()) {
         let keyframes = moved_keyframes(&tracker, &t);
         let places = moved_places(&tracker, &t);
+        // (They hold no place: nothing of them moves.)
+        let views = tracker.picture_views().to_vec();
         let (world_start, worlds) = (tracker.world_start_keyframe_id(), tracker.worlds().to_vec());
         // The run's own model is not needed any more: not both at once in memory.
         drop(tracker);
@@ -1201,6 +1203,7 @@ pub fn run(input: RunInput, progress: &Progress) -> Result<TrackResult, String> 
         tracker.set_world_start_keyframe_id(world_start);
         tracker.set_worlds(worlds);
         tracker.set_place_frames(places);
+        tracker.set_picture_views(views);
         move_pictures(&mut pictures, &t);
         move_markers(&mut markers, &t);
         // The capture volume goes into the pass's frame with the keyframes and pictures: Continue

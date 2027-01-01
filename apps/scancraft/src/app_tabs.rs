@@ -751,7 +751,7 @@ impl ScanCraftApp {
                 self.say(Tone::Error, "A pass's tracker is unavailable");
                 return;
             };
-            let (keyframes, places) = crate::project::tracker_frames(&t);
+            let (keyframes, places, picture_views) = crate::project::tracker_frames(&t);
             // What the scan worker left when it ended: the parked tab takes it when it is shown again.
             let (mut meta, mut rgb_keyframes) = (p.meta.clone(), p.rgb_keyframes.clone());
             meta.take_worlds(&t);
@@ -767,6 +767,7 @@ impl ScanCraftApp {
                 meta,
                 keyframes,
                 places,
+                picture_views,
                 surface: p.surface.clone(),
                 edit: p.edit.clone(),
                 rgb_keyframes,

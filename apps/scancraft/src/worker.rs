@@ -2434,6 +2434,7 @@ mod tests {
             only_flat: false,
             locating: false,
             sides_alike: false,
+            pictures_unusable: false,
             out_of_range: None,
         }
     }

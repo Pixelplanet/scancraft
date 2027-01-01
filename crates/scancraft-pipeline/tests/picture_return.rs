@@ -3,6 +3,7 @@
 mod picture_sessions;
 
 use picture_sessions::*;
+use scancraft_core::Transform;
 use scancraft_driver::mock::MockDevice;
 use scancraft_pipeline::PassPipeline;
 use scancraft_slam::{Tracker, TrackerConfig, TrackingState};
@@ -188,6 +189,7 @@ fn continue_printed_writes_only_at_known_sides() {
     motion.still_things = &[];
     let (mut original, pictures) = session(&motion, 137);
     let keys = original.keyframes().to_vec();
+    let views = original.picture_views().to_vec();
     resume(&mut original, &pictures, &motion, 121, 0, true);
     for (start, refuse) in [(61, 0), (201, 38)] {
         let mut map = Tracker::from_keyframes(
@@ -197,6 +199,8 @@ fn continue_printed_writes_only_at_known_sides() {
             },
             keys.clone(),
         );
+        // (A rebuilt tracker keeps the pass's views, as the app's rebuilds do.)
+        map.set_picture_views(views.clone());
         resume(&mut map, &pictures, &motion, start, refuse, true);
     }
 }
@@ -274,4 +278,278 @@ fn continued_colour_keeps_joint_evidence_inside_the_pass_volume() {
     }
     eprintln!("pass volume: placed {placed}, joint {joint}, stored {fused}, worst {worst:?}");
     assert!(joint >= 20 && fused > 0);
+}
+
+/// The picture search keeps views of its own: the texture pictures are chosen, numbered and
+/// stored as in version 5, and tracking is what it was.
+#[test]
+fn texture_pictures_are_those_of_version_five() {
+    for hand in [false, true] {
+        let (config, motion) = scene(hand);
+        let run = |version| {
+            let mut pipe = versioned(&config, version);
+            let mut map = tracker();
+            for i in 1..=48 {
+                let f = MockDevice::scan_frame(&config, &motion, i);
+                pipe.process(&f, &mut map).unwrap();
+            }
+            let pictures: Vec<_> = pipe
+                .rgb_keyframes()
+                .iter()
+                .map(|p| (p.id, p.depth_frame_index, p.timestamp_ms, p.sensor_pose, p.jpeg.clone()))
+                .collect();
+            (map, pictures)
+        };
+        let (old_map, old) = run(5);
+        let (map, new) = run(6);
+        assert!(old.len() >= 5);
+        assert_eq!(new, old, "handheld {hand}");
+        let poses = |t: &Tracker| -> Vec<_> { t.keyframes().iter().map(|k| (k.id, k.pose)).collect() };
+        assert_eq!(poses(&map), poses(&old_map), "handheld {hand}");
+        assert!(old_map.picture_views().is_empty(), "version 5 keeps no views");
+        let views: Vec<u64> = map.picture_views().iter().map(|v| v.frame).collect();
+        let keys: Vec<u64> = map.keyframes().iter().map(|k| k.id).collect();
+        assert_eq!(views, keys, "one view for each stored frame, handheld {hand}");
+    }
+}
+
+/// The printed vase from 0 to 205 degrees, one stored frame per picture, and a rebuilt tracker of
+/// it (what a reopened or rebuilt pass holds).
+fn first_turn() -> &'static (Vec<scancraft_slam::Keyframe>, Vec<scancraft_color::RgbKeyframe>, Vec<std::sync::Arc<scancraft_slam::PictureView>>) {
+    static PASS: std::sync::OnceLock<(Vec<scancraft_slam::Keyframe>, Vec<scancraft_color::RgbKeyframe>, Vec<std::sync::Arc<scancraft_slam::PictureView>>)> = std::sync::OnceLock::new();
+    PASS.get_or_init(|| {
+        let (_, mut motion) = scene(false);
+        motion.still_things = &[];
+        let (map, pictures) = session(&motion, 137);
+        (map.keyframes().to_vec(), pictures, map.picture_views().to_vec())
+    })
+}
+
+fn kept_pass() -> Tracker {
+    let (keys, _, views) = first_turn();
+    let mut map = Tracker::from_keyframes(TrackerConfig { fusion_voxel_mm: 0.8, ..Default::default() }, keys.clone());
+    map.set_picture_views(views.clone());
+    map
+}
+
+/// The stored frame of the simulator's picture `i`.
+fn frame_of(i: u64) -> u64 {
+    first_turn().0[i as usize - 1].id
+}
+
+/// A pass whose scan slid: from the 70th frame on (beyond 103 degrees) the poses, and those of the
+/// pictures, are half a turn off. The user discards from there on.
+fn slid_and_discarded() -> (Tracker, Vec<scancraft_color::RgbKeyframe>) {
+    let (config, mut motion) = scene(false);
+    motion.still_things = &[];
+    let truth = |i| MockDevice::scan_truth(&config, &motion, i);
+    // 120 steps of 1.5 degrees, in the pass's frame (that of the first picture).
+    let half = truth(1).inverse();
+    let half = compose(compose(half, truth(121)), compose(half, truth(1)).inverse());
+    let (keys, pictures, views) = first_turn();
+    let (from, first_off) = (frame_of(70), pictures.iter().position(|p| p.depth_frame_index >= 70).unwrap());
+    let keys = keys.iter().map(|k| {
+        let mut data = k.to_data();
+        if data.id >= from {
+            data.pose = compose(half, data.pose);
+        }
+        scancraft_slam::Keyframe::from_data(data)
+    });
+    let mut pictures = pictures.clone();
+    for p in &mut pictures[first_off..] {
+        p.sensor_pose = compose(half, p.sensor_pose);
+        p.camera_pose = compose(half, p.camera_pose);
+    }
+    let mut map = Tracker::from_keyframes(TrackerConfig { fusion_voxel_mm: 0.8, ..Default::default() }, keys.collect());
+    map.set_picture_views(views.clone());
+    map.discard_from(from);
+    (map, pictures)
+}
+
+fn compose(a: Transform, b: Transform) -> Transform {
+    Transform::from_rotation_translation(a.rotation * b.rotation, a.transform_point3(b.translation))
+}
+
+/// Discarded pictures give no place, the side before them still does, and a restore gives their
+/// side back.
+#[test]
+fn discarded_frames_give_no_place_and_restored_ones_do() {
+    let (_, mut motion) = scene(false);
+    motion.still_things = &[];
+    // At a discarded side: refused, nothing stored.
+    let (mut map, pictures) = slid_and_discarded();
+    resume(&mut map, &pictures, &motion, 110, 16, false);
+    // At a kept one: placed.
+    let (mut map, pictures) = slid_and_discarded();
+    resume(&mut map, &pictures, &motion, 41, 0, true);
+    // Discarded and restored frames (with their right poses): their side is found again.
+    let pictures = &first_turn().1;
+    let mut map = kept_pass();
+    map.discard_from(frame_of(70));
+    map.set_discarded_many(&first_turn().0.iter().map(|k| (k.id, false)).collect::<Vec<_>>());
+    resume(&mut map, pictures, &motion, 110, 0, true);
+}
+
+/// The running search hears of a discard made in a pause, also between its two pictures.
+#[test]
+fn a_discard_reaches_a_search_that_is_under_way() {
+    let (config, mut motion) = scene(false);
+    motion.still_things = &[];
+    let pictures = &first_turn().1;
+    let mut map = kept_pass();
+    let mut pipe = pipeline(&config);
+    assert!(map.begin_locating());
+    pipe.start_locating(&map);
+    pipe.restore_colour_views(&map, pictures);
+    let feed = |pipe: &mut PassPipeline, map: &mut Tracker, step: u64| {
+        let mut f = MockDevice::scan_frame(&config, &motion, 109 + step);
+        f.frame_index = step;
+        f.timestamp_ms = motion.period_ms * step;
+        f.color.as_mut().unwrap().timestamp_ms = f.timestamp_ms;
+        pipe.process(&f, map).unwrap()
+    };
+    let mut step = 1;
+    while !feed(&mut pipe, &mut map, step).relocalized {
+        assert!(map.is_locating() && step < 10, "no first answer");
+        step += 1;
+    }
+    // A discard elsewhere: no later picture confirms what was concluded before it. (The second
+    // one after it is far enough in time to confirm; a new first answer is too fresh for that.)
+    map.set_discarded(frame_of(3), true);
+    for step in step + 1..=step + 2 {
+        let status = feed(&mut pipe, &mut map, step);
+        assert!(map.is_locating() && status.keyframe.is_none(), "confirmed by an answer from before the discard");
+    }
+    // The side the scanner looks at is discarded: nothing places it any more.
+    map.discard_from(frame_of(70));
+    let keys = map.keyframes().len();
+    for step in step + 3..step + 20 {
+        let status = feed(&mut pipe, &mut map, step);
+        assert!(map.is_locating() && status.state == TrackingState::Lost);
+    }
+    assert_eq!(map.keyframes().len(), keys);
+}
+
+/// A Color pass of version 5 (its texture pictures are all it has, at least 5 degrees apart),
+/// continued at a side it holds. Returns the picture it was placed on, if it was.
+fn continue_version_five(shape: scancraft_driver::mock::MockShape, scale: f32) -> Option<u64> {
+    let (config, mut motion) = scene(false);
+    motion.still_things = &[];
+    (motion.part.shape, motion.part.scale) = (shape, scale);
+    let mut pipe = versioned(&config, 5);
+    let mut map = tracker();
+    for i in 1..=137 {
+        pipe.process(&MockDevice::scan_frame(&config, &motion, i), &mut map).unwrap();
+    }
+    map.flush();
+    let (pictures, keys) = (pipe.rgb_keyframes().to_vec(), map.keyframes().len());
+    assert!(map.picture_views().is_empty() && pictures.len() > 10, "{} pictures", pictures.len());
+
+    let mut pipe = pipeline(&config);
+    assert!(map.begin_locating());
+    pipe.start_locating(&map);
+    pipe.restore_colour_views(&map, &pictures);
+    let mut placed = None;
+    for step in 0..40 {
+        let mut frame = MockDevice::scan_frame(&config, &motion, 61 + step);
+        (frame.frame_index, frame.timestamp_ms) = (step + 1, motion.period_ms * (step + 1));
+        frame.color.as_mut().unwrap().timestamp_ms = frame.timestamp_ms;
+        let status = pipe.process(&frame, &mut map).unwrap();
+        if map.is_locating() {
+            assert!(status.pictures_unusable, "the screen says what to do");
+            assert_eq!(map.keyframes().len(), keys);
+            assert!(!map.frame_has_colour_pose(), "the shape decides, with its checks");
+        } else if status.state != TrackingState::Lost {
+            let (deg, mm) = errors(&config, &motion, 61 + step, status.current_pose);
+            assert!(deg <= 3. && mm <= 15., "wrong at {step}: {deg} deg {mm} mm");
+            assert!(!status.pictures_unusable);
+            placed.get_or_insert(step);
+        }
+    }
+    eprintln!("{shape:?}: placed on {placed:?}");
+    assert_eq!(map.is_locating(), placed.is_none());
+    placed
+}
+
+#[test]
+fn a_version_five_pass_continues_by_shape_or_not_at_all() {
+    use scancraft_driver::mock::MockShape;
+    // (The wedge is wider than the vase: smaller, so that the camera sees around it from here.)
+    assert!(continue_version_five(MockShape::Wedge { yaw_deg: 0 }, 0.6).is_some(), "a part with shape is found");
+    assert_eq!(continue_version_five(MockShape::Vase, 1.0), None, "a round part is not");
+}
+
+/// From farther away (the simulator's own distance) the version 5 rule takes a picture every 12 mm
+/// of the camera's way, about 2.5 degrees here and there: an older pass whose pictures can answer.
+/// Their views are made when the pass is continued, each following the frame it was taken at.
+#[test]
+fn an_older_pass_searches_views_made_from_its_texture_pictures() {
+    let (config, mut motion) = scene(false);
+    motion.still_things = &[];
+    motion.camera_distance_mm = None;
+    let build = |version| {
+        let opts = scancraft_pipeline::PipelineOptions {
+            colour_geometry: scancraft_pipeline::ColourGeometryOptions::for_capture_version(version).unwrap(),
+            ..Default::default()
+        };
+        scancraft_pipeline::pipeline_with(&config, 250., 500., &opts).unwrap()
+    };
+    let mut pipe = build(5);
+    let mut map = tracker();
+    for i in 1..=110 {
+        pipe.process(&MockDevice::scan_frame(&config, &motion, i), &mut map).unwrap();
+    }
+    map.flush();
+    let keys: Vec<_> = map.keyframes().iter().map(|k| k.to_data()).collect();
+    let pictures = pipe.rgb_keyframes().to_vec();
+    assert_eq!(keys.len(), 110);
+
+    // Continues at `start`; returns whether it was placed. What is placed is right.
+    let continued = |map: &mut Tracker, pictures: &[scancraft_color::RgbKeyframe], start: u64, count: u64| -> bool {
+        let mut pipe = build(6);
+        assert!(map.begin_locating());
+        pipe.start_locating(map);
+        pipe.restore_colour_views(map, pictures);
+        let stored = map.keyframes().len();
+        let mut placed = false;
+        for step in 0..count {
+            let mut frame = MockDevice::scan_frame(&config, &motion, start + step);
+            (frame.frame_index, frame.timestamp_ms) = (step + 1, motion.period_ms * (step + 1));
+            frame.color.as_mut().unwrap().timestamp_ms = frame.timestamp_ms;
+            let status = pipe.process(&frame, map).unwrap();
+            if map.is_locating() {
+                assert!(!status.pictures_unusable);
+                assert_eq!(map.keyframes().len(), stored);
+            } else if status.state != TrackingState::Lost {
+                let (deg, mm) = errors(&config, &motion, start + step, status.current_pose);
+                assert!(deg <= 3. && mm <= 15., "wrong at {}: {deg} deg {mm} mm", start + step);
+                placed = true;
+            }
+        }
+        placed
+    };
+    let rebuilt = |keys: &[scancraft_slam::KeyframeData]| {
+        Tracker::from_keyframes(TrackerConfig { fusion_voxel_mm: 0.8, ..Default::default() }, keys.iter().cloned().map(scancraft_slam::Keyframe::from_data).collect())
+    };
+    // The round vase: only the pictures can tell where it is.
+    assert!(continued(&mut rebuilt(&keys), &pictures, 40, 30), "a side its pictures cover");
+
+    // As in `slid_and_discarded`: from the 70th frame on the poses, and those of the pictures, are
+    // half a turn off, and the user discarded from there. Those pictures place nothing.
+    let truth = |i| MockDevice::scan_truth(&config, &motion, i);
+    let half = truth(1).inverse();
+    let half = compose(compose(half, truth(121)), compose(half, truth(1)).inverse());
+    let (mut slid, mut moved) = (keys.clone(), pictures.clone());
+    for k in &mut slid[69..] {
+        k.pose = compose(half, k.pose);
+    }
+    for p in moved.iter_mut().filter(|p| p.depth_frame_index >= 70) {
+        p.sensor_pose = compose(half, p.sensor_pose);
+        p.camera_pose = compose(half, p.camera_pose);
+    }
+    for (start, count, expect) in [(40, 30, true), (75, 36, false)] {
+        let mut map = rebuilt(&slid);
+        map.discard_from(map.keyframes()[69].id);
+        assert_eq!(continued(&mut map, &moved, start, count), expect, "from {start}");
+    }
 }

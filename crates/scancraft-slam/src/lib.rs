@@ -14,6 +14,7 @@ pub mod carve;
 pub mod colour_constraints;
 mod fusion;
 mod place;
+mod picture_views;
 mod recovery;
 mod still;
 pub mod icp;
@@ -36,6 +37,7 @@ use rayon::prelude::*;
 use std::sync::{Arc, OnceLock};
 pub use carve::FreeSpaceView;
 pub use place::{poses_key, PictureFeature, PlaceFrame};
+pub use picture_views::{PictureView, ViewCorner, MAX_PICTURE_VIEWS, VIEW_SIZE};
 pub use point_to_plane::{align_joint, AlignResult, ColourTerms, JointDiag, JointResult};
 use scancraft_core::{BackProjection, DepthMap, EdgeFilter, ImuSample, PinholeIntrinsics, Point3D, PointCloud, Transform};
 pub use still::{PartWindow, StillLimit, StillOut, WindowVerdict};
@@ -105,6 +107,9 @@ pub struct TrackingStatus {
     /// `locating`, and the part looks alike from several sides (a box, a jar): by its surface alone
     /// the tracker will not find out which one is in view, so it takes no place.
     pub sides_alike: bool,
+    /// Locating in a pass whose pictures cannot say where the scanner is (none, or too far apart):
+    /// the shape alone decides, and if it cannot, only a new pass helps. Set by the pipeline.
+    pub pictures_unusable: bool,
     /// The pictures change steadily while the shape says nothing moves: the moving surface has no
     /// depth in the scan's range, so the part stands outside it and the pass would follow the
     /// still background (open-issues 4.29). Set by the pipeline while it holds the pass;
@@ -938,6 +943,10 @@ pub struct Tracker {
     locate_fixed: Option<(u64, Transform)>,
     /// See [`Tracker::set_place_frames`].
     place_frames: std::sync::Arc<[PlaceFrame]>,
+    /// See [`Tracker::add_picture_view`].
+    picture_views: Vec<std::sync::Arc<PictureView>>,
+    /// See [`Tracker::frames_revision`].
+    frames_revision: u64,
     /// See [`Tracker::begin_locating_at_hints`].
     located_by_hints: bool,
     /// Diagnostics of the fit the last registered frame was accepted from (stage S0
@@ -1050,6 +1059,8 @@ impl Tracker {
             refused_fixed_jump: None,
             locate_fixed: None,
             place_frames: std::sync::Arc::new([]),
+            picture_views: Vec::new(),
+            frames_revision: 0,
             located_by_hints: false,
             last_fit: FitDiag::default(),
             colour_constraints: None,
@@ -1702,6 +1713,7 @@ impl Tracker {
     /// frames were discarded and the pass started over). Older frames must not be restored into
     /// this world frame.
     pub fn mark_world_start(&mut self) {
+        self.frames_revision += 1;
         self.world_start_keyframe_id = self.next_keyframe_id;
         self.enter_world(self.next_keyframe_id, self.next_keyframe_id);
     }
@@ -1785,6 +1797,7 @@ impl Tracker {
         let before = self.keyframes.len();
         self.keyframes.retain(|k| !ids.contains(&k.id));
         if self.keyframes.len() != before {
+            self.picture_views.retain(|v| !ids.contains(&v.frame));
             self.rebuild();
         }
     }
@@ -1800,6 +1813,8 @@ impl Tracker {
     /// Drop only the provisional suffix of an Auto capture. Keep earlier sessions,
     /// the registration seed and monotonically increasing IDs for the tracking log.
     pub fn rollback_capture(&mut self, start: usize) {
+        let gone: std::collections::HashSet<u64> = self.keyframes.iter().skip(start).map(|k| k.id).collect();
+        self.picture_views.retain(|v| !gone.contains(&v.frame));
         self.keyframes.truncate(start);
         self.fused.flush();
         let _ = self.fused.take_new();
@@ -1816,6 +1831,7 @@ impl Tracker {
     /// [`model_revision`](Self::model_revision) increases; callers should replace their copy of the
     /// model with [`fused_points`](Self::fused_points) (or use [`take_update`](Self::take_update)).
     fn rebuild(&mut self) {
+        self.frames_revision += 1;
         self.registration_model.edit().clear();
         self.clear_support();
         self.forget_turn();
@@ -3895,6 +3911,7 @@ impl Tracker {
             only_flat: false,
             locating: self.is_locating(),
             sides_alike: self.locating && self.alike_verdict() == Some(true),
+            pictures_unusable: false,
             out_of_range: None,
         }
     }
@@ -5593,6 +5610,50 @@ mod tests {
     }
 
     #[test]
+    fn picture_views_follow_their_frames() {
+        let scene = scene();
+        let mut pass = scanned_pass(&scene);
+        let ids: Vec<u64> = pass.keyframes().iter().map(|k| k.id).collect();
+        assert!(ids.len() >= 3);
+        for &frame in &ids[..3] {
+            assert!(pass.add_picture_view(PictureView { frame, ..Default::default() }).is_some());
+        }
+        assert!(pass.add_picture_view(PictureView { frame: 10_000, ..Default::default() }).is_none(), "no such frame");
+        let placed = |t: &Tracker| -> Vec<u64> { t.placed_views(t.picture_views()).iter().map(|v| v.0.frame).collect() };
+        assert_eq!(placed(&pass), ids[..3]);
+        // The place is the frame's present one.
+        let pose = pass.keyframes()[1].pose;
+        assert_eq!(pass.placed_views(pass.picture_views())[1].1, pose);
+
+        let revision = pass.frames_revision();
+        pass.set_discarded(ids[1], true);
+        assert_eq!(placed(&pass), [ids[0], ids[2]]);
+        assert!(pass.frames_revision() > revision);
+        pass.set_discarded(ids[1], false);
+        assert_eq!(placed(&pass), ids[..3], "a restored frame gives its view back");
+        pass.discard_from(ids[1]);
+        assert_eq!(placed(&pass), ids[..1]);
+
+        // A new world: the old frames' poses say nothing in it, also when they are restored.
+        pass.discard_from(ids[0]);
+        pass.mark_world_start();
+        pass.set_discarded_many(&[(ids[0], false)]);
+        assert!(placed(&pass).is_empty(), "of another world");
+        pass.set_world_start_keyframe_id(pass.world_of(ids[0]));
+        assert_eq!(placed(&pass), ids[..1]);
+
+        // Carried to a rebuilt tracker of the same frames, and gone with a removed frame.
+        let data: Vec<KeyframeData> = pass.keyframes().iter().map(Keyframe::to_data).collect();
+        let mut rebuilt = Tracker::from_keyframes(pass.config.clone(), data.into_iter().skip(1).map(Keyframe::from_data).collect());
+        rebuilt.set_picture_views(pass.picture_views().to_vec());
+        assert_eq!(rebuilt.picture_views().iter().map(|v| v.frame).collect::<Vec<_>>(), ids[1..3]);
+        pass.forget_keyframes(&ids[..1]);
+        assert_eq!(pass.picture_views().iter().map(|v| v.frame).collect::<Vec<_>>(), ids[1..3]);
+        pass.rollback_capture(0);
+        assert!(pass.picture_views().is_empty());
+    }
+
+    #[test]
     fn a_continued_pass_locates_the_moved_scanner_before_it_fuses_anything() {
         let scene = scene();
         let mut tracker = scanned_pass(&scene);
@@ -6109,6 +6170,23 @@ mod tests {
             "keyframes carrying the fill: {fill_ids:?} of {ids:?}"
         );
         assert_eq!(fills, fill_ids.len(), "worked out for no other frame");
+
+        // A picture view's mark holds through saving, where the fill joins the measured points.
+        let mut live = run(one_layer(), true);
+        for &frame in &ids {
+            live.add_picture_view(PictureView { frame, ..Default::default() }).unwrap();
+        }
+        let reopened = with.keyframes().iter().map(|k| Keyframe::from_data(k.to_data())).collect();
+        let mut again = Tracker::from_keyframes(one_layer(), reopened);
+        again.set_picture_views(live.picture_views().to_vec());
+        assert_eq!(again.picture_views().len(), ids.len(), "every view finds its frame again");
+        // Not a frame with other points under the same id (an older version tracked the pass again).
+        let mut other: Vec<KeyframeData> = with.keyframes().iter().map(Keyframe::to_data).collect();
+        other[1].points[0].0[0] += 1.0;
+        let mut other = Tracker::from_keyframes(one_layer(), other.into_iter().map(Keyframe::from_data).collect());
+        other.set_picture_views(live.picture_views().to_vec());
+        let kept: Vec<u64> = other.picture_views().iter().map(|v| v.frame).collect();
+        assert_eq!(kept, ids.iter().copied().filter(|&id| id != ids[1]).collect::<Vec<_>>());
 
         // Where the fill overlaps the measured surface it may hardly move it. Measured as the
         // distance from each measured point to its nearest neighbour in the filled model (the

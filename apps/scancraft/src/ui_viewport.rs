@@ -2450,6 +2450,8 @@ pub(crate) fn marker_groups_pill(
 pub(crate) const LOCATING_MARKERS: &str = "Locating · aim at the markers already scanned";
 pub(crate) const LOCATING_SURFACE: &str = "Locating · aim at the scanned area";
 pub(crate) const LOCATING_ALIKE: &str = "The part looks alike from several sides · start a new pass";
+pub(crate) const LOCATING_NO_PICTURES: &str = "Locating by shape · not found? Start a new pass and align it";
+pub(crate) const LOCATING_NO_PICTURES_ALIKE: &str = "Looks alike from several sides · start a new pass and align it";
 /// Lost, and only flat surface in view, which looks the same everywhere.
 pub(crate) const LOST_ON_FLAT: &str = "Tracking lost · aim at the object, not only the table";
 
@@ -2473,7 +2475,9 @@ pub(crate) fn tracking_pill_locating(status: Option<&scancraft_slam::TrackingSta
     match status.state {
         // Continue Pass: nothing is fused until the scanner has found its place.
         TrackingState::Lost | TrackingState::Idle if status.locating && locate_by_markers => Some((Tone::Warning, LOCATING_MARKERS)),
+        TrackingState::Lost | TrackingState::Idle if status.locating && status.sides_alike && status.pictures_unusable => Some((Tone::Warning, LOCATING_NO_PICTURES_ALIKE)),
         TrackingState::Lost | TrackingState::Idle if status.locating && status.sides_alike => Some((Tone::Warning, LOCATING_ALIKE)),
+        TrackingState::Lost | TrackingState::Idle if status.locating && status.pictures_unusable => Some((Tone::Warning, LOCATING_NO_PICTURES)),
         TrackingState::Lost | TrackingState::Idle if status.locating => Some((Tone::Warning, LOCATING_SURFACE)),
         // Too faint to calibrate: waiting and sweeping does not help, a brighter preset does.
         TrackingState::Idle | TrackingState::Tracking | TrackingState::Slow if pose_led(config) && status.laser_calibrating && status.laser_faint => {
@@ -2594,6 +2598,7 @@ mod tests {
             only_flat: false,
             locating: false,
             sides_alike: false,
+            pictures_unusable: false,
             out_of_range: None,
         };
         let overlay = |sets: Option<MarkerSets>, two_groups| ImageOverlay { width: 640, height: 512, points: Vec::new(), map: Vec::new(), stale: false, sets, two_groups };
@@ -2645,6 +2650,7 @@ mod tests {
             only_flat: false,
             locating: true,
             sides_alike: false,
+            pictures_unusable: false,
             out_of_range: None,
         };
         let cross_marker = ScanConfig { light: LightSource::CrossLines, tracking: TrackingMode::Marker, ..ScanConfig::default() };
@@ -2652,6 +2658,10 @@ mod tests {
         for state in [TrackingState::Lost, TrackingState::Idle] {
             assert_eq!(tracking_pill(Some(&status(state)), &cross_marker), Some((Tone::Warning, LOCATING_MARKERS)));
             assert_eq!(tracking_pill(Some(&status(state)), &full), Some((Tone::Warning, LOCATING_SURFACE)));
+            let no_pictures = TrackingStatus { pictures_unusable: true, ..status(state) };
+            assert_eq!(tracking_pill(Some(&no_pictures), &full), Some((Tone::Warning, LOCATING_NO_PICTURES)));
+            let neither = TrackingStatus { sides_alike: true, ..no_pictures.clone() };
+            assert_eq!(tracking_pill(Some(&neither), &full), Some((Tone::Warning, LOCATING_NO_PICTURES_ALIKE)));
             let alike = TrackingStatus { sides_alike: true, ..status(state) };
             assert_eq!(tracking_pill(Some(&alike), &full), Some((Tone::Warning, LOCATING_ALIKE)));
             assert_eq!(tracking_pill(Some(&alike), &cross_marker), Some((Tone::Warning, LOCATING_MARKERS)), "the markers still tell");
@@ -2685,6 +2695,7 @@ mod tests {
             only_flat: false,
             locating: false,
             sides_alike: false,
+            pictures_unusable: false,
             out_of_range: None,
         };
         let pill = |state, config: &ScanConfig| tracking_pill(Some(&st(state)), config);
@@ -2734,6 +2745,7 @@ mod tests {
             only_flat: false,
             locating: false,
             sides_alike: false,
+            pictures_unusable: false,
             out_of_range: None,
         };
         for tracking in [TrackingMode::Marker, TrackingMode::GlobalMarker, TrackingMode::Color, TrackingMode::Feature] {
@@ -2767,6 +2779,7 @@ mod tests {
             only_flat: false,
             locating: false,
             sides_alike: false,
+            pictures_unusable: false,
             out_of_range: None,
         };
         let marker = ScanConfig { light: LightSource::CrossLines, tracking: TrackingMode::Marker, ..ScanConfig::default() };
@@ -2829,6 +2842,7 @@ mod tests {
             only_flat: false,
             locating: false,
             sides_alike: false,
+            pictures_unusable: false,
             out_of_range: None,
         };
         for tracking in [TrackingMode::Marker, TrackingMode::Feature] {

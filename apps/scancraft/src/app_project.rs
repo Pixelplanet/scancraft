@@ -361,7 +361,7 @@ impl SaveInput {
                 meta.take_worlds(&t);
             }
             trackers.push((id, tracker));
-            stored.push(StoredPass { id, name: pass_name, frames, visible, meta, keyframes: Vec::new(), surface, edit, rgb_keyframes, mask, markers, places: Vec::new() });
+            stored.push(StoredPass { id, name: pass_name, frames, visible, meta, keyframes: Vec::new(), surface, edit, rgb_keyframes, mask, markers, places: Vec::new(), picture_views: Vec::new() });
         }
         let project = StoredProject { name, reference, next_pass_id, passes: stored, merged: None, merged_table_cut, cleaned: None, mesh: None, settings, notes };
         let mut keyframes_of = |id: u32| -> Result<project::TrackerFrames, String> {
