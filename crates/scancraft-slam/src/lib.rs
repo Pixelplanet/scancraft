@@ -2147,21 +2147,17 @@ impl Tracker {
     /// The lock itself only re-establishes tracking. Fusion resumes on the
     /// next frame, with its normal crop, fill and keyframe rules.
     pub fn register_picture_return(&mut self, cloud: &PointCloud, depth: Option<&DepthMap>, proposal: Option<Transform>, confirmed: bool) -> TrackingStatus {
-        self.last_fit = FitDiag::default();
-        self.fill = None;
-        self.colour_constraints = None;
-        self.confirmed_relocation = false;
-        self.limit_was_expired = self.relative_limit_expired();
+        // A probe follows a failed registration. Do not count the loss a
+        // second time, undo a tentative pose, or replace its diagnostics.
         let Some((pose, d, k)) = proposal.zip(depth).and_then(|(p, d)| Some((p, d, d.intrinsics?))) else {
-            self.last_fit.loss_reason = Some("picture");
-            return self.skip_frame_as_lost();
+            return self.status(0, f32::INFINITY, 0., None, false);
         };
         let oriented: Vec<_> = cloud.points.iter().map(|p| (Vec3::from(p.position), Vec3::from(p.normal)))
             .filter(|(_, n)| n.length_squared() > 0.5).collect();
         let mut source = self.registration_sampler.sample(self.config.registration_voxel_mm, &oriented);
         let full = source.len();
         if full < MIN_ALIGN_SURFELS || !self.has_model() {
-            return self.skip_frame_as_lost();
+            return self.status(0, f32::INFINITY, 0., None, false);
         }
         let limit = if self.leave_out_still {
             // The same last accepted keyframe must supply the stand on
@@ -2179,25 +2175,27 @@ impl Tracker {
             source.retain(|(p, _)| l.keeps(pose.transform_point3(*p)));
         }
         let floor = self.minimum_support(Some(d)).max(self.reference_limit());
-        self.registration_limit = (floor * source.len()).div_ceil(full).max(MIN_ALIGN_SURFELS);
-        if source.len() < self.registration_limit {
-            return self.skip_frame_as_lost();
+        let support = (floor * source.len()).div_ceil(full).max(MIN_ALIGN_SURFELS);
+        if source.len() < support {
+            return self.status(0, f32::INFINITY, 0., None, false);
         }
         let r = align(&source, &self.registration_model.target(), pose, &self.config.gates_mm, 0);
         let c = self.return_conflict(&pose, d, k, limit.as_ref(), unmoved.is_some());
-        if r.inliers < self.registration_limit
+        if r.inliers < support
             || r.inlier_ratio < self.config.relocalize_min_inlier_ratio.max(self.config.min_inlier_ratio)
             || r.rmse_mm > self.config.max_rmse_mm
             || c > self.config.relocalize_max_visibility_conflict.min(self.config.max_visibility_conflict)
         {
-            return self.reject_registration(r.inliers, r.rmse_mm, c);
+            return self.status(r.inliers, r.rmse_mm, c, None, false);
         }
         if !confirmed {
-            self.last_fit.loss_reason = Some("confirming");
-            let mut status = self.reject_registration(r.inliers, r.rmse_mm, c);
-            status.relocalized = true;
-            return status;
+            return self.status(r.inliers, r.rmse_mm, c, None, true);
         }
+        self.registration_limit = support;
+        self.last_fit = FitDiag::default();
+        self.fill = None;
+        self.colour_constraints = None;
+        self.limit_was_expired = self.relative_limit_expired();
         self.end_locating();
         self.forget_turn();
         self.returns = Default::default();
@@ -5181,6 +5179,7 @@ mod tests {
         let mut tracker = Tracker::new();
         tracker.register_with(&frame, Some(&depth), None);
         tracker.skip_frame_as_lost();
+        let before = (tracker.lost_frames(), tracker.registration_limit(), tracker.last_fit().loss_reason, tracker.current_pose);
         let far = Transform { translation: Vec3::Y * 90., ..here };
         for (pose, measurement) in [(here, None), (far, Some(&depth))] {
             let refused = tracker.register_picture_return(&frame, measurement, Some(pose), true);
@@ -5189,6 +5188,7 @@ mod tests {
         }
         let waiting = tracker.register_picture_return(&frame, Some(&depth), Some(here), false);
         assert!(waiting.relocalized && waiting.state == TrackingState::Lost);
+        assert_eq!((tracker.lost_frames(), tracker.registration_limit(), tracker.last_fit().loss_reason, tracker.current_pose), before);
         assert_eq!(tracker.keyframes().len(), 1);
         let back = tracker.register_picture_return(&frame, Some(&depth), Some(here), true);
         assert_eq!(back.state, TrackingState::Tracking);

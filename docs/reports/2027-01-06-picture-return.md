@@ -18,6 +18,7 @@ Budget 60 MB for 400 views, 25 ms per lost picture on one core, median tracking 
 
 - [x] Whole-pass picture search
 - [x] Lost Color tracking with surface and second-picture checks
+- [x] Ordinary tracking first on short losses (2b)
 - [ ] Continue Pass and project reload
 - [ ] Joint fit after Continue Pass
 
@@ -32,3 +33,18 @@ Release textured plane, one thread, 400 views including distractors, 20 successf
 Capture 6 enables `picture-return` on dense Color, handheld included. The ordinary tracker supplies corners while tracking. Only a lost pass asks the index. A candidate must clear the existing support, inlier share, RMS and visibility gates at the proposed pose. Filter the sample and visibility comparison by the still limit and joint depth history. Two nearby kept views that saw through a model point identify a contradiction already in the model. This matters when historical copies of the cube stand in front of the vase.
 
 A second independent proposal 100–400 ms later must explain measured flow back to the first picture. Both poses need depth agreement. Neither frame is fused. The second anchors the new local picture map. A clock reversal, take-back or new world invalidates pending evidence.
+
+## Short losses (step 2b)
+
+Requester’s offline sticker scores at e14f75c9, before the short-loss fix. Counts start at the loss or first gap. Paired rows are 60 / 200 omitted pictures at three places.
+
+| Recording | Pictures | Placed v6 | Wrong v6 | Placed v5 |
+|---|---:|---:|---:|---:|
+| Controller | 1,322 | 692 | 0 | 0 |
+| Jar | 576 / 156 | 135 / 0 | 0 / 0 | 67 / 41 |
+| Controller A | 777 / 357 | 396 / 145 | 0 / 0 | 174 / 105 |
+| Controller B | 963 / 543 | 72 / 72 | 0 / 0 | 0 / 0 |
+
+Controller loss at 62 s, known side from 86 s, first v6 placement at 87.9 s. Five uninterrupted recordings (5,347 pictures) matched v5 exactly in state, pose and keyframe. But after one failed fit at 25.55 s v5 tracked again 47 ms later and placed 670 more pictures. An exclusive picture search could not recognize a new side. The jar lost 41 correct placements the same way.
+
+Version 5 now tries every ordinary frame first, including its original hints and limits. A placement clears all waiting picture evidence. Only a refusal asks the search on that same frame. A miss or tentative answer never charges another loss or consumes the ordinary tracker's tentative pose. The confirmed picture can reuse its measured corners. Three simulator comparisons failed at e14f75c9 and now match v5 frame for frame (one missing depth, three single failures, and a missing depth followed by four omitted pictures). Compare state, pose, keyframe, loss count, support limit and rejection reason. Recheck all above recordings after this change.

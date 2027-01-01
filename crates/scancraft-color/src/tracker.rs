@@ -1080,6 +1080,17 @@ impl ColorTracker {
         self.last_accept = AcceptEvent::default();
     }
 
+    /// The current frame's corners and calibration are independent of the
+    /// failed local solve. Reuse them without carrying over any matches.
+    pub fn reset_at_observation(&mut self) -> bool {
+        let pending = self.pending.take();
+        let camera = self.last_camera.take();
+        self.reset();
+        self.pending = pending;
+        self.last_camera = camera;
+        self.pending.is_some()
+    }
+
     pub fn reset(&mut self) {
         self.keyframes.clear();
         if let Some(print) = &mut self.print {

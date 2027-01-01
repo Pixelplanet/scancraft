@@ -37,8 +37,12 @@ fn scene(hand: bool) -> (ScanConfig, MockMotion) {
 }
 
 fn pipeline(config: &ScanConfig) -> PassPipeline {
+    versioned(config, 6)
+}
+
+fn versioned(config: &ScanConfig, version: u8) -> PassPipeline {
     let opts = PipelineOptions {
-        colour_geometry: ColourGeometryOptions::for_capture_version(6).unwrap(),
+        colour_geometry: ColourGeometryOptions::for_capture_version(version).unwrap(),
         leave_out_still: true,
         ..Default::default()
     };
@@ -83,9 +87,19 @@ fn gap(hand: bool, end: u64, missing: u64) {
     let (config, motion) = scene(hand);
     let mut pipe = pipeline(&config);
     let mut tracker = tracker();
+    let mut store_ms = vec![];
+    let mut ask_ms = vec![];
     for i in 1..=end {
         let f = MockDevice::scan_frame(&config, &motion, i);
         let status = pipe.process(&f, &mut tracker).unwrap();
+        if scancraft_core::prof::enabled() {
+            store_ms.push(
+                scancraft_core::prof::take_report()
+                    .iter()
+                    .find(|r| r.0 == "color.store_picture")
+                    .map_or(0., |r| r.2),
+            );
+        }
         if status.state != TrackingState::Lost {
             let (deg, mm) = errors(&config, &motion, i, status.current_pose);
             assert!(deg <= 3. && mm <= 15., "prefix {i}: {deg} deg {mm} mm");
@@ -117,6 +131,14 @@ fn gap(hand: bool, end: u64, missing: u64) {
             frame.color.as_mut().unwrap().timestamp_ms = frame.timestamp_ms;
         }
         let status = pipe.process(&frame, &mut tracker).unwrap();
+        if scancraft_core::prof::enabled() {
+            if let Some(r) = scancraft_core::prof::take_report()
+                .iter()
+                .find(|r| r.0 == "color.picture_return")
+            {
+                ask_ms.push(r.2);
+            }
+        }
         if status.state == TrackingState::Lost {
             candidate |= status.relocalized;
             if first.is_none() {
@@ -132,6 +154,13 @@ fn gap(hand: bool, end: u64, missing: u64) {
             break;
         }
     }
+    if !store_ms.is_empty() {
+        store_ms.sort_by(f64::total_cmp);
+        eprintln!(
+            "store median {:.3} ms, ask ms {ask_ms:.2?}",
+            store_ms[store_ms.len() / 2]
+        );
+    }
     eprintln!("return {first:?}, worst {worst:?}");
     assert!(candidate && first.is_some_and(|j| j * motion.period_ms <= 3000));
 }
@@ -144,9 +173,86 @@ fn handheld_returns_to_a_known_side() {
 #[test]
 #[ignore = "six long simulator passes"]
 fn printed_vase_beside_still_cube() {
+    scancraft_core::prof::set_enabled(true);
     for missing in [200, 60] {
         for extra in [0, 8, 16] {
             gap(false, 240 - missing + extra, missing);
         }
     }
+    scancraft_core::prof::set_enabled(false);
+}
+
+// Compare on the very same inputs, including the first good picture after
+// losing the surface. This side of the vase has never been in the index.
+fn short_losses(failures: &[u64], gap: std::ops::Range<u64>, end: u64) {
+    let (config, mut motion) = scene(false);
+    motion.still_things = &[];
+    motion.turntable_step_rad = 0.75f32.to_radians();
+    let (mut old, mut new) = (versioned(&config, 5), versioned(&config, 6));
+    let (mut a, mut b) = (tracker(), tracker());
+    let mut missed = 0;
+    for i in 1..=end {
+        if gap.contains(&i) {
+            continue;
+        }
+        let mut frame = MockDevice::scan_frame(&config, &motion, i);
+        if failures.contains(&i) {
+            frame.depth = None;
+        }
+        // No depth source produced a cloud. Count the dropped frame in
+        // both trackers just as a failed registration would.
+        let run = |pipe: &mut PassPipeline, t: &mut Tracker| {
+            pipe.process(&frame, t)
+                .unwrap_or_else(|| t.skip_frame_as_lost())
+        };
+        let expected = run(&mut old, &mut a);
+        let got = run(&mut new, &mut b);
+        assert_eq!(
+            (got.state, got.current_pose, got.keyframe),
+            (expected.state, expected.current_pose, expected.keyframe),
+            "frame {i}"
+        );
+        assert_eq!(b.lost_frames(), a.lost_frames(), "lost count at {i}");
+        assert_eq!(
+            b.registration_limit(),
+            a.registration_limit(),
+            "support at {i}"
+        );
+        assert_eq!(
+            b.last_fit().loss_reason,
+            a.last_fit().loss_reason,
+            "reason at {i}"
+        );
+        if expected.state == TrackingState::Lost {
+            missed += 1;
+        }
+        if failures.contains(&(i - 1)) || i == gap.end || i == end {
+            assert!(
+                matches!(
+                    expected.state,
+                    TrackingState::Tracking | TrackingState::Slow
+                ),
+                "v5 failed at {i}"
+            );
+        }
+    }
+    assert!(
+        missed > 0,
+        "the baseline must have had a loss to recover from"
+    );
+}
+
+#[test]
+fn short_loss_at_a_new_side_keeps_the_next_picture() {
+    short_losses(&[16], 0..0, 25);
+}
+
+#[test]
+fn short_losses_three_times_on_the_first_turn() {
+    short_losses(&[13, 30, 47], 0..0, 57);
+}
+
+#[test]
+fn short_loss_across_a_delivery_gap_keeps_the_old_poses() {
+    short_losses(&[16], 17..21, 38);
 }

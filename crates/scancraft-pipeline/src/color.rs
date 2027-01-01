@@ -408,11 +408,19 @@ impl PoseEstimator for ColorPoseEstimator {
         "colour features"
     }
 
-    fn restart_at_picture(&mut self) {
-        self.restart();
+    fn restart_at_picture(&mut self) -> bool {
+        self.previous_anchor = false;
+        self.print_established = false;
+        self.since_colour = u8::MAX;
+        self.first_step = true;
+        self.last_record = None;
+        self.last_constraints = None;
+        self.map_lost = false;
+        self.use_shape = false;
         // Two independent pictures just established the pose. A dropout
         // must not send a round part back to unpinned shape tracking.
         self.led = true;
+        self.tracker.reset_at_observation()
     }
 
     fn picture_return(&mut self) -> Option<&mut crate::picture_return::PictureReturn> {
@@ -421,6 +429,7 @@ impl PoseEstimator for ColorPoseEstimator {
 
     fn keep_picture(&mut self, frame: &SensorFrame, pose: Transform) {
         if let (Some(r), Some(c)) = (&mut self.pictures, &frame.color) {
+            let _span = scancraft_core::prof::span("color.store_picture");
             r.search.store(frame.frame_index, &c.image, pose, self.tracker.pending_corners());
         }
     }

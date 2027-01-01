@@ -500,7 +500,8 @@ pub trait PoseEstimator: Send {
     }
     /// Index already measured depth-backed corners before observe consumes them.
     fn keep_picture(&mut self, _frame: &SensorFrame, _pose: Transform) {}
-    fn restart_at_picture(&mut self) {}
+    /// Reset the local map. True if the current observation can seed it.
+    fn restart_at_picture(&mut self) -> bool { false }
     fn picture_return(&mut self) -> Option<&mut picture_return::PictureReturn> { None }
 
     /// True if this estimator's strong poses come from colour features (which can
@@ -1510,9 +1511,7 @@ impl PassPipeline {
         let full_cloud = self.depth.registration_view(&mut geometry);
         let _s = scancraft_core::prof::span("pl.pose");
         let region = self.depth.turntable_region();
-        let returning = tracker.lost_frames() > 0 && !tracker.is_locating() && tracker.has_model()
-            && self.pose.as_mut().and_then(|p| p.picture_return()).is_some();
-        let hint = self.pose.as_mut().filter(|_| !withheld && !returning).and_then(|p| {
+        let hint = self.pose.as_mut().filter(|_| !withheld).and_then(|p| {
             p.set_turntable_region(region.as_ref());
             p.set_turntable_volume(self.depth.turntable_object_volume());
             p.set_object_only(object.is_some());
@@ -1639,9 +1638,7 @@ impl PassPipeline {
         if joint_now {
             tracker.set_colour_constraints(self.pose.as_ref().and_then(|p| p.colour_constraints()));
         }
-        let status = if returning {
-            self.pose.as_mut().and_then(|p| p.picture_return()).unwrap().ask(frame, &geometry, tracker)
-        } else if deferred_fixed {
+        let mut status = if deferred_fixed {
             self.register_deferred(frame, std::mem::take(&mut geometry), hint.expect("a fixed hint"), tracker)
         } else if waits_for_map {
             tracker.skip_frame_as_lost()
@@ -1677,6 +1674,23 @@ impl PassPipeline {
         } else {
             tracker.register_track_only(&geometry.cloud, geometry.depth.as_ref(), hint)
         };
+        // Let normal registration (including the local colour map) have
+        // every frame first. A failed search must leave its result intact.
+        let mut returned = false;
+        if !was_locating && tracker.has_model() {
+            if let Some(r) = self.pose.as_mut().and_then(|p| p.picture_return()) {
+                if status.state == TrackingState::Lost {
+                    if let Some(lock) = r.ask(frame, &geometry, tracker) {
+                        status = lock;
+                        returned = true;
+                    } else {
+                        status.relocalized |= r.waiting.is_some();
+                    }
+                } else {
+                    r.clear();
+                }
+            }
+        }
         if was_locating {
             if !tracker.is_locating() {
                 self.depth.note_located(status.current_pose);
@@ -1694,18 +1708,20 @@ impl PassPipeline {
         status.laser_faint = self.depth.too_faint();
         status.room_light = self.depth.room_light();
         status.laser_progress = self.depth.calibration_progress();
-        if returning && status.state == TrackingState::Tracking {
+        if returned {
             // Start the local map at the confirmed pose. The pre-loss
             // keyframes may be on the opposite side.
             self.withhold_pose = false;
             if let Some(p) = self.pose.as_mut() {
-                p.restart_at_picture();
+                let observed = p.restart_at_picture();
                 p.set_outer(tracker);
                 p.set_turntable_region(region.as_ref());
                 p.set_object_only(object.is_some());
                 p.set_locating_for_colour(false);
                 p.set_turntable_volume(self.depth.turntable_object_volume());
-                p.estimate(frame, &geometry, &status.current_pose);
+                if !observed {
+                    p.estimate(frame, &geometry, &status.current_pose);
+                }
                 p.set_joint_decided(Some(true));
                 p.set_decided_surface(tracker.decided_surface());
                 p.observe(frame, &status);

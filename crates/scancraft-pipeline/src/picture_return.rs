@@ -10,12 +10,18 @@ pub struct PictureReturn {
 }
 
 impl PictureReturn {
+    pub fn clear(&mut self) {
+        self.waiting = None;
+        self.search.clear_queries();
+    }
+
     pub fn ask(
         &mut self,
         frame: &SensorFrame,
         geometry: &FrameGeometry,
         tracker: &mut Tracker,
-    ) -> TrackingStatus {
+    ) -> Option<TrackingStatus> {
+        let _span = scancraft_core::prof::span("color.picture_return");
         let color = frame.color.as_ref();
         if self
             .waiting
@@ -24,23 +30,24 @@ impl PictureReturn {
         {
             self.waiting = None;
         }
-        let answer = color.and_then(|c| self.search.find(c));
-        let confirmed = answer
+        let answer = self.search.find(color?)?;
+        let confirmed = self
+            .waiting
             .as_ref()
-            .zip(self.waiting.as_ref())
-            .is_some_and(|(now, first)| now.confirms(first));
+            .is_some_and(|first| answer.confirms(first));
         let status = tracker.register_picture_return(
             &geometry.cloud,
             geometry.depth.as_ref(),
-            answer.as_ref().map(|p| p.pose),
+            Some(answer.pose),
             confirmed,
         );
         if status.state == TrackingState::Tracking {
-            self.waiting = None;
-            self.search.clear_queries();
-        } else if status.relocalized && self.waiting.is_none() {
-            self.waiting = answer;
+            self.clear();
+            return Some(status);
         }
-        status
+        if status.relocalized && self.waiting.is_none() {
+            self.waiting = Some(answer);
+        }
+        None
     }
 }
