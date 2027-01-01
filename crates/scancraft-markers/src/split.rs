@@ -1124,9 +1124,15 @@ mod tests {
 
         /// The zones of the top's and of the low stickers, and the true world <- sensor.
         fn see(&mut self, top: f32, low: f32, scanner: f32) -> (Vec<Zone>, Vec<Zone>, Transform) {
+            self.see_held(top, low, scanner, 0.0, 0.0)
+        }
+
+        /// [`see`](Self::see) with a scanner held in the hand: `lift` mm higher and leant by `lean`
+        /// degrees.
+        fn see_held(&mut self, top: f32, low: f32, scanner: f32, lift: f32, lean: f32) -> (Vec<Zone>, Vec<Zone>, Transform) {
             self.frame += 1;
             let turn = |deg: f32| glam::Quat::from_rotation_z(deg.to_radians());
-            let room = Transform::from_rotation_translation(turn(scanner), Vec3::Z * 300.0);
+            let room = Transform::from_rotation_translation(turn(scanner) * glam::Quat::from_rotation_x(lean.to_radians()), Vec3::Z * (300.0 + lift));
             let seen = |points: Vec<Vec3>, deg: f32| points.into_iter().map(move |p| room.inverse().transform_point3(turn(deg) * p)).collect::<Vec<_>>();
             let truth = compose(&Transform::from_rotation_translation(turn(-top), Vec3::ZERO), &room);
             let markers = [seen(Self::top(), top), seen(Self::low(), low)].concat();
@@ -1194,6 +1200,40 @@ mod tests {
         assert!(layers.split.base_undecided() && !layers.split.base_turns(), "nothing is decided yet");
         for k in 1..40 {
             let (_, low, truth) = layers.see(2.0 * k as f32, 0.0, 20.0 * (8.0 + k as f32 * 0.1).sin());
+            assert!(low.iter().all(|z| *z == Zone::Static), "frame {k} of the turn: {low:?}");
+            if let Some(pose) = layers.split.set_pose() {
+                assert!(rotation_delta(&pose, &truth).to_degrees() < 1.0, "frame {k} of the turn");
+            }
+        }
+        assert!(!layers.split.base_undecided() && !layers.split.base_turns(), "the table's");
+    }
+
+    /// Review markers-3: the turntable has not started, and the user walks 120 degrees round it.
+    /// Against the scanner everything turns, but a hand keeps neither its height nor its lean over
+    /// 90 degrees, so it is no turn about one fixed axis and decides nothing. (A walk at exactly one
+    /// height and lean looks like a turn, from the markers alone.)
+    ///
+    /// NOT fixed: asking for such a turn lost the verdict in hand-held passes before a running
+    /// turntable, whose sway is larger than the walk's (turntable_round_foot.rs; commit 2e592990).
+    #[test]
+    #[ignore = "open (review markers-3): a clean-turn demand loses the verdict for hand-held turntable passes, open-issues 4.10"]
+    fn walking_round_a_turntable_at_rest_is_no_turn() {
+        let mut layers = Layers::new();
+        let held = |k: i32| {
+            let a = k as f32 * std::f32::consts::TAU / 30.0;
+            (20.0 * a.sin(), 4.0 * (2.0 * a).sin())
+        };
+        for k in 0..=60 {
+            let (lift, lean) = held(k);
+            let (_, low, _) = layers.see_held(0.0, 0.0, 2.0 * k as f32, lift, lean);
+            assert!(low.iter().all(|z| *z == Zone::Static), "frame {k} of the walk: {low:?}");
+            assert!(!layers.split.base_turns(), "frame {k} of the walk: walking was taken for turning");
+        }
+        assert!(layers.split.take_joining().is_empty());
+        // Now the turntable starts.
+        let (lift, lean) = held(60);
+        for k in 1..60 {
+            let (_, low, truth) = layers.see_held(2.0 * k as f32, 0.0, 120.0, lift, lean);
             assert!(low.iter().all(|z| *z == Zone::Static), "frame {k} of the turn: {low:?}");
             if let Some(pose) = layers.split.set_pose() {
                 assert!(rotation_delta(&pose, &truth).to_degrees() < 1.0, "frame {k} of the turn");

@@ -1582,6 +1582,26 @@ that removes wrong entries also removes these. The measuring example needs a sma
 compile on dev (named in the report: `RefineReport::joined` and `MarkerTrackerConfig::repair_map`
 do not exist there).
 
+**Open from the 2026-12-31 review repairs** (`docs/reports/2026-12-31-fix-rest.md`):
+
+- **Stickers on the two faces of a sheet of 1 mm or less can still become one entry** (rest of
+  review markers-2, simulator only). 0.5 mm is below case 2's 0.25 mm limit
+  (`JOIN_CASE2_APART_MM`), and case 1's own limit (6 x RMS, at most 1 mm) takes 0.5-1 mm on noisy
+  captures. That 0.25 mm limit is not yet checked on real captures: too tight would leave loop
+  doubles standing.
+- **One pair of different stickers can still stop loop doubles from joining** (simulator): when
+  it ends under case 2's 1 mm side limit with its halves apart, all judged pairs of that trial
+  stay two (the safe direction, nothing warns). See "After the review" in the report.
+- Storing a long marker map capture still refines on the window's thread, for seconds on captures
+  of several minutes. The case-2 trials now share a budget of 100 rounds (markers-1); the first
+  and the final refinement are as before.
+- **Walking round a still turntable counts as a turn** (review markers-3, dense modes, simulator):
+  after 90 degrees the table's stickers join the part's map, and the lowered plane is not raised
+  again. Asking for a clean turn about one fixed axis (commit `2e592990`, reverted) stopped that,
+  but then hand-held passes before a running turntable lost the verdict (plane lowered in 6 of 12
+  runs instead of 10): a hand's sway there is larger than the walk's. The ignored test
+  `walking_round_a_turntable_at_rest_is_no_turn` shows the fault.
+
 ### 4.11 Every scan mode done, then fine-tuned; test objects per tracking mode (user, 2026-12-12) — planned
 
 The user's order: handheld scanning works (many tests with Full-field HD and the lasers + Marker

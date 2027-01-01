@@ -129,6 +129,10 @@ pub struct SurfaceConfig {
     /// Cut off the skin that curls under at open rims ([`peel_curled_rims`]), and what goes on past
     /// the last points by more than 2 spacings. Not done for a cloud without real normals.
     pub peel_rims: bool,
+    /// Drop the points 0.4-1.6 mm behind the surface of a rough cloud (laser strays, the stray
+    /// pass of [`field_points`]; [`SurfaceStats::dropped_strays`]). The app ties it to "Suppress
+    /// scan artefacts": off, a narrow groove's floor in a rough cloud is not taken for a stray.
+    pub drop_strays: bool,
 }
 
 impl Default for SurfaceConfig {
@@ -149,6 +153,7 @@ impl Default for SurfaceConfig {
             relief_kernel: 0.4,
             refine_levels: 2,
             peel_rims: true,
+            drop_strays: true,
         }
     }
 }
@@ -190,6 +195,9 @@ pub struct SurfaceStats {
     pub known_corners: usize,
     pub dropped_components: usize,
     pub removed_outliers: usize,
+    /// Of [`Self::removed_outliers`], the points the stray pass took (0.4-1.6 mm behind a rough
+    /// surface; they are counted in the total as well).
+    pub dropped_strays: usize,
     /// Triangles cut off at open rims because no point faces their way, and the crumbs that left.
     pub peeled_triangles: usize,
     /// How rough the input is (mm; what the layer filter's distances follow, 0 = not measured).
@@ -1841,9 +1849,10 @@ fn field_points(cloud: &PointCloud, config: &SurfaceConfig, stats: &mut SurfaceS
         trace::step("field: input", || grid.p.iter().copied().zip(grid.n.iter().copied()));
         // In a rough cloud the layer filter's distances grow past the strays closest behind the
         // surface: the stray test, which knows the noise, takes those.
-        if layer_gap(STRAY_MM.0, layer_noise) > STRAY_MM.0 && !trace::skipped("field: strays") {
+        if config.drop_strays && layer_gap(STRAY_MM.0, layer_noise) > STRAY_MM.0 && !trace::skipped("field: strays") {
             let points: Vec<(Vec3, Vec3)> = grid.p.iter().copied().zip(grid.n.iter().copied()).collect();
             let stray = behind_strays(&points, 2.0, STRAY_MM.0, STRAY_MM.1);
+            stats.dropped_strays = stray.iter().filter(|s| **s).count();
             if stray.contains(&true) {
                 grid = grid.subset(|i| !stray[i], h);
             }

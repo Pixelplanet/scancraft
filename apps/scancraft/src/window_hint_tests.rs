@@ -196,6 +196,8 @@ fn the_viewport_and_the_status_bar_say_what_to_do_about_the_depth_window() {
     assert_eq!(status(&app), "Too large for the depth window");
     assert!(line(&app).is_some_and(|n| matches!(n, crate::ui_viewport::Notice::Alert(_, t) if t == "The object is too large for the depth window (250-500 mm): no scanner distance shows it whole")));
     app.capture = Capture::Idle;
+    // The simulator's preview may or may not have started while it connected, and says its own.
+    app.previewing = false;
     assert_eq!((line(&app), status(&app)), (None, "Tracking —".to_string()));
 }
 

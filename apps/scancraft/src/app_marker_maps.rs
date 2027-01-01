@@ -7,6 +7,7 @@
 //!
 //! A child module of `app`, so it shares the app's private state.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -46,13 +47,17 @@ pub struct MarkerMaps {
     capture: Option<MarkerSlot>,
     /// Delete Marker Map asks first: the map in question.
     pub confirm_delete: Option<String>,
+    /// The ids of the maps that have a file in `dir`, as last read or written: the Scan Setup
+    /// asks on every redraw ([`Self::in_library`]).
+    library_ids: HashSet<String>,
 }
 
 impl MarkerMaps {
     /// The library in `dir` (an empty one when the folder does not exist yet).
     pub fn open(dir: PathBuf) -> Self {
-        let maps = StoredMarkerMap::list(&dir).into_iter().map(Arc::new).collect();
-        Self { dir, maps, chosen: None, next_name: String::new(), capture: None, confirm_delete: None }
+        let maps: Vec<Arc<StoredMarkerMap>> = StoredMarkerMap::list(&dir).into_iter().map(Arc::new).collect();
+        let library_ids = maps.iter().map(|m| m.id.clone()).collect();
+        Self { dir, maps, chosen: None, next_name: String::new(), capture: None, confirm_delete: None, library_ids }
     }
 
     /// Reads the library folder again (after another program or app instance added maps). The
@@ -60,6 +65,7 @@ impl MarkerMaps {
     pub fn reload(&mut self) {
         let on_disk: Vec<Arc<StoredMarkerMap>> = StoredMarkerMap::list(&self.dir).into_iter().map(Arc::new).collect();
         let extra: Vec<Arc<StoredMarkerMap>> = self.maps.iter().filter(|m| !on_disk.iter().any(|d| d.id == m.id)).cloned().collect();
+        self.library_ids = on_disk.iter().map(|m| m.id.clone()).collect();
         self.maps = on_disk;
         self.maps.extend(extra);
         if self.chosen.as_ref().is_some_and(|id| !self.maps.iter().any(|m| &m.id == id)) {
@@ -123,12 +129,12 @@ impl MarkerMaps {
         (1..).map(|n| format!("Marker map {n}")).find(|name| !self.maps.iter().any(|m| &m.name == name)).unwrap_or_default()
     }
 
-    /// Whether the library file of `map` exists (maps from an opened project may not). Found by
-    /// the id inside the files, so an old id-named file (0.4.0 or earlier) and a file written
-    /// under a plain name by a test build are found too — a name-based lookup misses them and
-    /// can point at another map's file (review map-code-3).
+    /// Whether `map` has a library file (maps from an opened project may not), as the folder
+    /// was last read or written: no disk access, it is asked while drawing (review markers-5).
+    /// Known by the id inside the files, so an old id-named file (0.4.0 or earlier) and a file
+    /// written under a plain name by a test build count too (review map-code-3).
     pub fn in_library(&self, map: &StoredMarkerMap) -> bool {
-        StoredMarkerMap::find_file(&self.dir, &map.id).is_some()
+        self.library_ids.contains(&map.id)
     }
 }
 
@@ -246,6 +252,9 @@ impl ScanCraftApp {
             return;
         }
         let saved = stored.save_in(&self.marker_maps.dir);
+        if saved.is_ok() {
+            self.marker_maps.library_ids.insert(stored.id.clone());
+        }
         let (name, n, rms) = (stored.name.clone(), stored.len(), report.rms_after_mm);
         self.last_capture = Some(super::LastCapture {
             pass: None,
@@ -310,6 +319,9 @@ impl ScanCraftApp {
         }
         self.marker_maps.next_name.clear();
         let saved = stored.save_in(&self.marker_maps.dir);
+        if saved.is_ok() {
+            self.marker_maps.library_ids.insert(stored.id.clone());
+        }
         let (name, n) = (stored.name.clone(), stored.len());
         self.marker_maps.add(Arc::new(stored));
         match saved {
@@ -335,6 +347,7 @@ impl ScanCraftApp {
             }
         }
         self.marker_maps.maps.retain(|m| m.id != id);
+        self.marker_maps.library_ids.remove(id);
         if self.marker_maps.chosen.as_deref() == Some(id) {
             self.marker_maps.chosen = None;
         }

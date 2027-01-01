@@ -266,8 +266,17 @@ pub type ScannerStop = Arc<dyn Fn() -> bool + Send + Sync>;
 /// for the stream readers), tried twice.
 pub const SCANNER_STOP_WAIT: Duration = Duration::from_secs(60);
 
+/// What an unconfirmed stop may leave: the app does not learn whether the light-off messages or
+/// only the closing of the streams went unconfirmed (review device-2), so it names both.
+macro_rules! may_still_be_on {
+    () => {
+        "its light or its stream may still be on"
+    };
+}
+pub const MAY_STILL_BE_ON: &str = may_still_be_on!();
+
 /// The viewport's alert while a stop is not confirmed.
-pub const LIGHT_MAY_BE_ON: &str = "Scanner did not confirm the stop · Its light may still be on";
+pub const LIGHT_MAY_BE_ON: &str = "Scanner did not confirm the stop · Its light or its stream may still be on";
 
 
 /// The scanner stops that run in the background, the starts they may call off, and the scanner
@@ -333,7 +342,7 @@ impl StopReport {
         let mut unconfirmed = lock(&self.shared.unconfirmed);
         match result {
             Err(e) => {
-                log::error!("the scanner did not confirm its stop, its light may still be on: {e}");
+                log::error!("the scanner did not confirm its stop, {MAY_STILL_BE_ON}: {e}");
                 unconfirmed.insert(self.scanner.clone(), self.name.clone());
             }
             Ok(()) if unconfirmed.contains_key(&self.scanner) => {
@@ -425,7 +434,7 @@ impl QuitStop {
             }
         };
         if tokio::time::timeout(SCANNER_STOP_WAIT, all).await.is_err() {
-            log::error!("the scanner did not stop within {} s; its light may still be on", SCANNER_STOP_WAIT.as_secs());
+            log::error!("the scanner did not stop within {} s; {MAY_STILL_BE_ON}", SCANNER_STOP_WAIT.as_secs());
             if let Some((serial, name)) = name {
                 lock(&shared.unconfirmed).insert(serial, name);
             }
@@ -575,13 +584,13 @@ impl ScannerStops {
         let mut parts: Vec<String> = Vec::new();
         if !own.is_empty() {
             parts.push(format!(
-                "{} did not confirm the stop: its light may still be on. Disconnect to send the stop again, or switch the scanner off",
+                "{} did not confirm the stop: {MAY_STILL_BE_ON}. Disconnect to send the stop again, or switch the scanner off",
                 own.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", ")
             ));
         }
         if !other.is_empty() {
             parts.push(format!(
-                "{} did not confirm the stop: its light may still be on. Connect to it to send the stop again, or switch it off",
+                "{} did not confirm the stop: {MAY_STILL_BE_ON}. Connect to it to send the stop again, or switch it off",
                 other.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", ")
             ));
         }
@@ -867,7 +876,7 @@ impl SessionClose {
         if stop_scanner_now(wparam, lparam, state) {
             match self.stop_scanner() {
                 Some(true) => log::info!("session end: the scanner was stopped before Windows ends the process"),
-                Some(false) => log::warn!("session end: the scanner did not confirm its stop; its light may still be on"),
+                Some(false) => log::warn!("session end: the scanner did not confirm its stop; {MAY_STILL_BE_ON}"),
                 None => log::warn!("session end: no scanner stop is set"),
             }
         }

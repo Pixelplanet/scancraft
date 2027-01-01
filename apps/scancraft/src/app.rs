@@ -385,14 +385,28 @@ pub(crate) fn make_solid(input: project_ops::SolidInput, job: SolidJob) -> Resul
     Ok(solid)
 }
 
+/// The surface settings Reconstruct runs with: "Suppress scan artefacts" also reaches the field's
+/// own stray pass (points 0.4-1.6 mm behind a rough surface), not only the rim peeling.
+pub(crate) fn reconstruct_config(s: &Settings) -> scancraft_mesh::SurfaceConfig {
+    scancraft_mesh::SurfaceConfig { cell_mm: s.mc_cell_mm, detail: s.mesh_smoothness, peel_rims: s.mesh_suppress_artefacts, drop_strays: s.mesh_suppress_artefacts, ..Default::default() }
+}
+
+/// The "stray points dropped" of the Reconstruct message: what the preparation took (laser
+/// strays, points off the surface, ghost layers) and what the field's own stray pass took.
+pub(crate) fn stray_points_dropped(prep: &scancraft_mesh::PrepareReport, stats: &scancraft_mesh::SurfaceStats) -> usize {
+    prep.dropped_laser_strays + prep.dropped_off_surface + prep.dropped_ghosts + stats.dropped_strays
+}
+
 /// The status line after Make Solid.
 ///
 /// `close_tunnels` is whether "Close tunnels" was on for this run: the message tells the user what
 /// the setting did, or, when it was off, what is left that it could close (the user decides, the
 /// automatic step never does: open-issues §2.8).
 pub(crate) fn solid_message(r: &scancraft_mesh::SolidReport, analysis: &scancraft_mesh::MeshAnalysis, names: &[(u8, String)], close_tunnels: bool) -> String {
+    // With nothing measured the wall is the default (the app never sets one of its own).
+    let assumed = if r.wall_measurements == 0 { " (assumed, none measured)" } else { "" };
     let mut message = format!(
-        "Solid of {} triangles, wall {:.1} mm · {} hole{} filled, {} marker{} removed · {}",
+        "Solid of {} triangles, wall {:.1} mm{assumed} · {} hole{} filled, {} marker{} removed · {}",
         thousands(analysis.triangle_count),
         r.wall_median_mm,
         r.holes_filled,
@@ -6001,7 +6015,7 @@ impl ScanCraftApp {
             Tool::Reconstruct => {
                 let input = self.working_cloud();
                 let source = Some(self.working_mesh_source());
-                let config = scancraft_mesh::SurfaceConfig { cell_mm: s.mc_cell_mm, detail: s.mesh_smoothness, peel_rims: s.mesh_suppress_artefacts, ..Default::default() };
+                let config = reconstruct_config(&s);
                 let smoother = (s.mesh_auto_smooth > 0).then(|| smoother(s.mesh_auto_smooth, s.smooth_keep_edges));
                 let prepare = scancraft_mesh::PrepareConfig { suppress_artefacts: s.mesh_suppress_artefacts, remove_markers: s.mesh_remove_markers, ..Default::default() };
                 // The passes' listed markers, found on their surfaces in the job (as Make Solid does).
@@ -6033,7 +6047,7 @@ impl ScanCraftApp {
                         thousands(analysis.triangle_count),
                         stats.point_spacing_mm,
                         stats.support_radius_mm,
-                        match prep.dropped_laser_strays + prep.dropped_off_surface + prep.dropped_ghosts {
+                        match stray_points_dropped(&prep, &stats) {
                             0 => String::new(),
                             n => format!(" · {} stray points dropped", thousands(n)),
                         },
@@ -8603,6 +8617,25 @@ pub(crate) mod tests {
         }
     }
 
+    /// Review device-2: the longer alert and its button fit the smallest window the app allows.
+    #[test]
+    fn the_light_alert_fits_the_smallest_window() {
+        let (w, h) = (1100.0, 680.0);
+        let (mut app, ctx) = camera_view_app();
+        app.previewing = false;
+        app.capture = Capture::Idle;
+        app.stops.set_unconfirmed_for_test("POP 4", "POP 4 (Wi-Fi)");
+        alert_frames(&mut app, &ctx, w, h);
+        let a = app.viewport_alert.clone().expect("the light alert");
+        assert_eq!(a.text, crate::session_close::LIGHT_MAY_BE_ON);
+        let view = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(w, h - 58.0));
+        let (_, button) = a.action.expect("Scanner Is Off");
+        assert!(a.border.contains_rect(a.rect) && view.contains_rect(a.border), "banner {:?} in {:?}", a.rect, a.border);
+        let triad_left = w - scancraft_ui::kit::SHELL_GAP - 2.0 * 44.0 - 8.0;
+        assert!(a.rect.right() <= triad_left, "the banner stops short of the triad ({triad_left}): {:?}", a.rect);
+        assert!(view.contains_rect(button) && button.top() >= a.rect.bottom(), "the button under it: {button:?} {:?}", a.rect);
+    }
+
     /// Warnings review, second reader: the light alert could not be ended by following its own
     /// advice (switch the scanner off) — the entry was removed only by a confirmed stop or a new
     /// stream, so the red banner stayed over the picture for the rest of the session. Now the
@@ -8837,6 +8870,83 @@ pub(crate) mod tests {
         }
     }
 
+    /// A simulator whose stop puts the light out but cannot close its streams: the error the POP 4
+    /// driver gives then.
+    struct CloseFails {
+        inner: scancraft_driver::MockDevice,
+    }
+
+    impl CloseFails {
+        fn error() -> scancraft_driver::DriverError {
+            scancraft_driver::DriverError::ConnectionFailed("the scanner did not confirm close_stream_all (timed out); its streams may still be open".into())
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl scancraft_driver::ScannerDevice for CloseFails {
+        fn info(&self) -> &scancraft_driver::DeviceInfo {
+            self.inner.info()
+        }
+        fn capabilities(&self) -> &scancraft_driver::ScannerCapabilities {
+            self.inner.capabilities()
+        }
+        async fn start_preview(&mut self) -> Result<tokio::sync::mpsc::Receiver<scancraft_core::PreviewFrame>, scancraft_driver::DriverError> {
+            self.inner.start_preview().await
+        }
+        async fn stop_preview(&mut self) -> Result<(), scancraft_driver::DriverError> {
+            self.inner.stop_preview().await?;
+            Err(Self::error())
+        }
+        async fn start_scan(&mut self, c: &ScanConfig) -> Result<scancraft_driver::ScanFrames, scancraft_driver::DriverError> {
+            self.inner.start_scan(c).await
+        }
+        async fn pause_scan(&mut self) -> Result<(), scancraft_driver::DriverError> {
+            self.inner.pause_scan().await
+        }
+        async fn resume_scan(&mut self) -> Result<(), scancraft_driver::DriverError> {
+            self.inner.resume_scan().await
+        }
+        async fn stop_scan(&mut self) -> Result<(), scancraft_driver::DriverError> {
+            self.inner.stop_scan().await?;
+            Err(Self::error())
+        }
+        fn imu_stream(&mut self) -> Option<tokio::sync::broadcast::Receiver<scancraft_core::ImuSample>> {
+            self.inner.imu_stream()
+        }
+        async fn set_parameter(&mut self, p: scancraft_driver::DeviceParam) -> Result<(), scancraft_driver::DriverError> {
+            self.inner.set_parameter(p).await
+        }
+        async fn disconnect(&mut self) -> Result<(), scancraft_driver::DriverError> {
+            self.inner.disconnect().await
+        }
+    }
+
+    /// Review device-2: when only the closing of the streams was not confirmed, the alert, the
+    /// status warning and the quit's question do not blame the light alone.
+    #[test]
+    fn a_stream_that_was_not_closed_is_named_beside_the_light() {
+        let mut app = app();
+        app.close_window = true; // no live preview of its own
+        app.connect_device(Box::new(CloseFails { inner: scancraft_driver::MockDevice::new(DeviceTransport::Virtual { name: "noclose".into() }) }), "mock");
+        pump_until(&mut app, "the connection", &|a| a.connection.is_some());
+        app.start_scan();
+        pump_until(&mut app, "the capture", &|a| a.capture == Capture::Running);
+        app.stop_scan();
+        pump_until(&mut app, "the capture's stop", &|a| a.capture == Capture::Idle && !a.stops.running());
+        app.poll_device_events();
+        let t = scancraft_ui::Tokens::get();
+        match crate::ui_viewport::viewport_notice(&app, &t) {
+            Some(crate::ui_viewport::Notice::Alert(scancraft_ui::kit::AlertLevel::Error, text)) => assert!(text.contains("light or its stream may still be on"), "the alert: {text}"),
+            _ => panic!("no alert for the unconfirmed stop: {}", app.status),
+        }
+        let warning = app.stops.warning(app.connected_serial()).expect("the stop's warning");
+        assert!(warning.contains("its light or its stream may still be on") && warning.contains("Disconnect"), "{warning}");
+        let other = app.stops.warning(None).expect("the stop's warning");
+        assert!(other.contains("its light or its stream may still be on") && other.contains("Connect to it"), "{other}");
+        let quit = crate::quit_warning(&app.stops.unconfirmed_names());
+        assert!(quit.contains("its light or its stream may still be on") && quit.contains("Virtual Pro 3D"), "{quit}");
+    }
+
     /// Warnings review, scanner-7: the preview runs and the link fails for a moment. Disconnect
     /// is pressed: the preview's stop fails (its warning replaces "Disconnecting…" in the status
     /// line when PreviewStopped arrives), then the disconnect's own stop gets through. The light
@@ -8862,7 +8972,7 @@ pub(crate) mod tests {
         let tx = app.dev_tx.clone();
         app.rt.block_on(async move { tx.send(DeviceEvent::PreviewStopped).await.unwrap() });
         app.poll_device_events();
-        assert!(app.status.contains("its light may still be on"), "the preview's stop failed: {}", app.status);
+        assert!(app.status.contains("its light or its stream may still be on"), "the preview's stop failed: {}", app.status);
         assert!(app.last_stop_warning.as_deref() == Some(app.status.as_str()), "the shown text is remembered");
         // The disconnect's own stop gets through: the report clears the entry (a confirmed stop
         // of the same scanner), and the Disconnected event arrives with no open stop.
@@ -14025,6 +14135,33 @@ pub(crate) mod tests {
         assert!(size.y > one_line, "the label wraps onto further lines in the {width} pt column ({size:?}, one row {one_line})");
     }
 
+    /// The "Suppress scan artefacts" switch reaches the field's stray pass, and what that pass took
+    /// is part of the "stray points dropped" of the Reconstruct message (review mesh-1).
+    #[test]
+    fn suppress_artefacts_reaches_the_surface_stray_pass_and_its_count() {
+        let mut s = Settings::default();
+        assert!(s.mesh_suppress_artefacts);
+        assert!(reconstruct_config(&s).drop_strays && reconstruct_config(&s).peel_rims);
+        s.mesh_suppress_artefacts = false;
+        assert!(!reconstruct_config(&s).drop_strays && !reconstruct_config(&s).peel_rims, "off means off for both");
+        let prep = scancraft_mesh::PrepareReport { dropped_laser_strays: 10, dropped_off_surface: 20, dropped_ghosts: 30, ..Default::default() };
+        let stats = scancraft_mesh::SurfaceStats { dropped_strays: 400, removed_outliers: 450, ..Default::default() };
+        assert_eq!(stray_points_dropped(&prep, &stats), 460, "the field's strays add to the preparation's");
+        assert_eq!(stray_points_dropped(&prep, &Default::default()), 60);
+    }
+
+    /// A wall nothing measured is the default, and the message says so (review mesh-2).
+    #[test]
+    fn make_solids_message_says_when_the_wall_is_assumed() {
+        let analysis = scancraft_mesh::MeshAnalysis { triangle_count: 1000, is_watertight: true, ..Default::default() };
+        let mut report = scancraft_mesh::SolidReport { wall_median_mm: 3.0, wall_measurements: 0, ..Default::default() };
+        let message = solid_message(&report, &analysis, &[], false);
+        assert!(message.contains("wall 3.0 mm (assumed, none measured) · "), "{message}");
+        report.wall_measurements = 500;
+        let message = solid_message(&report, &analysis, &[], false);
+        assert!(message.contains("wall 3.0 mm · ") && !message.contains("assumed"), "{message}");
+    }
+
     #[test]
     fn make_solids_status_line_wraps_instead_of_being_cut() {
         // A solid of three scans that all moved and turned, plus the worst pair: longer than the
@@ -14054,6 +14191,7 @@ pub(crate) mod tests {
         };
         let mut report = scancraft_mesh::SolidReport {
             wall_median_mm: 3.16,
+            wall_measurements: 500,
             holes_filled: 241,
             marker_sites: vec![marker; 7],
             scan_corrections: (1..=3).map(correction).collect(),
@@ -22280,6 +22418,8 @@ pub(crate) mod tests {
         );
         let old_path = app.marker_maps.dir.join(format!("{}{}", old.id, scancraft_markers::library::STORED_MAP_SUFFIX));
         std::fs::write(&old_path, serde_json::to_string_pretty(&old).unwrap()).unwrap();
+        // Read from the folder, as a start does.
+        app.marker_maps.reload();
         // A new map of the same name, saved now (id-based file name).
         let file = dir.join("Bracket").join("marker_framework.mkf");
         write_mkf(&file, &centres);
@@ -22344,6 +22484,41 @@ pub(crate) mod tests {
         assert!(scancraft_markers::StoredMarkerMap::find_file(&app.marker_maps.dir, &library_map.id).is_some(), "the library map's file is still there");
         assert!(app.marker_maps.in_library(&library_map));
         assert_eq!(scancraft_markers::StoredMarkerMap::list(&app.marker_maps.dir).len(), 1, "one map on disk");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Review markers-5: the Scan Setup asks `in_library` on every redraw, so it answers from
+    /// what was read, not from the disk. Deleting and reloading still look at the disk.
+    #[test]
+    fn in_library_answers_without_reading_the_map_files() {
+        let dir = temp_dir("review-in-library");
+        let mut app = app();
+        app.marker_maps = marker_map_ops::MarkerMaps::open(dir.join("library"));
+        let centres = [[10.0, 0.0, 0.0], [60.0, 5.0, 1.0], [30.0, 50.0, 0.0], [-20.0, 40.0, 2.0], [-35.0, -10.0, 0.5], [5.0, -45.0, 0.0]];
+        let file = dir.join("Bracket").join("marker_framework.mkf");
+        write_mkf(&file, &centres);
+        app.import_revo_markers(&file);
+        let map = app.marker_maps.maps[0].clone();
+        let project_map = Arc::new(scancraft_markers::StoredMarkerMap::from_markers(
+            "Elsewhere",
+            scancraft_markers::MapOrigin::Imported { file: "marker_framework.mkf".into() },
+            centres.iter().map(|c| (Vec3::new(c[0] as f32, c[1] as f32, c[2] as f32), 6.0)),
+        ));
+        app.marker_maps.know(&project_map);
+        assert!(app.marker_maps.in_library(&map));
+        assert!(!app.marker_maps.in_library(&project_map), "a project's map is not in the library");
+        std::fs::remove_file(scancraft_markers::StoredMarkerMap::find_file(&app.marker_maps.dir, &map.id).unwrap()).unwrap();
+        assert!(app.marker_maps.in_library(&map), "asked while drawing: the disk is not read");
+        app.marker_maps.reload();
+        assert!(!app.marker_maps.in_library(&map), "read again, the file is gone");
+        assert!(!app.marker_maps.in_library(&project_map));
+        // A map that is opened from a folder is known at once; a deleted one no longer.
+        app.import_revo_markers(&file);
+        let again = app.marker_maps.chosen_map().unwrap().clone();
+        let reopened = marker_map_ops::MarkerMaps::open(app.marker_maps.dir.clone());
+        assert!(reopened.in_library(&again));
+        app.delete_marker_map(&again.id);
+        assert!(!app.marker_maps.in_library(&again));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

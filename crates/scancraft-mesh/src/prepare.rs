@@ -136,7 +136,7 @@ pub fn prepare_points(cloud: &PointCloud, markers: &[Marker], cfg: &PrepareConfi
             let pos: Vec<Vec3> = pts.iter().map(|p| p.p).collect();
             let g = grid::PointGrid::new(&pos, 1.0);
             let normals: Vec<Vec3> = pts.iter().map(|p| p.n).collect();
-            prep::ThicknessMap::build(&pts, &pos, &g, cfg.wall_search_mm, None, prep::sheet_noise(&pos, &normals))
+            prep::ThicknessMap::build(&pts, &pos, &g, cfg.wall_search_mm, None, &[(0, prep::sheet_noise(&pos, &normals))])
         };
         rep.wall_median_mm = map.global_median;
         rep.wall_measurements = map.measurements;
