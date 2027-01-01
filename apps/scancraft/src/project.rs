@@ -1005,6 +1005,41 @@ fn to_place_ref(p: &PlaceFrame) -> files::PlaceFrameRef<'_> {
     }
 }
 
+/// `picture_views.bin`: the small pictures the picture search compares with.
+fn write_picture_views(path: &Path, views: &[Arc<PictureView>]) -> Result<(), scancraft_io::IoError> {
+    let corners: Vec<Vec<([u16; 2], [i16; 3])>> = views.iter().map(|v| v.corners.iter().map(|c| (c.pixel, c.point)).collect()).collect();
+    let records: Vec<files::PictureViewRecordRef> = views
+        .iter()
+        .zip(&corners)
+        .map(|(v, corners)| files::PictureViewRecordRef { frame: v.frame, mark: v.mark, corners, jpeg: scancraft_color::picture_return::encoded(v), extra: &v.extra })
+        .collect();
+    files::write_picture_views(path, &records)
+}
+
+/// The saved views of a pass. They only serve to find a place again: a file that cannot be read is
+/// left out with a line in the log, and the pass makes views from its colour pictures instead.
+fn read_picture_views(dir: &Path, id: u32) -> Vec<Arc<PictureView>> {
+    let path = dir.join(files::picture_views_path(id));
+    if !path.is_file() {
+        return Vec::new();
+    }
+    let records = files::read_picture_views(&path).unwrap_or_else(|e| {
+        log::warn!("{}: {e}: not used", path.display());
+        Vec::new()
+    });
+    let view = |r: files::PictureViewRecord| {
+        Arc::new(PictureView {
+            frame: r.frame,
+            mark: r.mark,
+            corners: r.corners.into_iter().map(|(pixel, point)| scancraft_slam::ViewCorner { pixel, point }).collect(),
+            jpeg: r.jpeg.into(),
+            extra: r.extra,
+            ..Default::default()
+        })
+    };
+    records.into_iter().map(view).collect()
+}
+
 /// The place frames of a saved pass with these keyframes. None if the file is not there or was written
 /// for other poses (an older version changed the pass): the pass then has to do without, which is only
 /// that it cannot be continued.
@@ -1501,7 +1536,7 @@ fn write_project(
     for p in &project.passes {
         // One snapshot of the pass's keyframes, for its record and its two files: copied out of a
         // live tracker one pass at a time, so a save never holds all passes' keyframes at once.
-        let (kfs, places, _picture_views) = keyframes_of(p.id)?;
+        let (kfs, places, picture_views) = keyframes_of(p.id)?;
         let missing = |part: Part| p.meta.unread_part(part).is_some();
         passes.push(PassRecord {
             id: p.id,
@@ -1598,6 +1633,12 @@ fn write_project(
         } else {
             let records: Vec<files::PlaceFrameRef> = places.iter().map(to_place_ref).collect();
             files::write_places(&places_file, poses_key(&kfs), &records).map_err(|e| e.to_string())?;
+        }
+        let pictures_file = dir.join(files::picture_views_path(p.id));
+        if picture_views.is_empty() {
+            fsutil::remove_after(&pictures_file);
+        } else {
+            write_picture_views(&pictures_file, &picture_views).map_err(|e| e.to_string())?;
         }
         match &p.mask {
             Some(mask) => {
@@ -1856,7 +1897,7 @@ pub fn load_readable(path: &Path) -> Result<(StoredProject, Unread), String> {
                 kept_config,
             },
             places,
-            picture_views: Vec::new(),
+            picture_views: read_picture_views(dir, record.id),
             keyframes,
             surface,
             edit,
@@ -3203,6 +3244,101 @@ mod tests {
             let mut pass = rebuild(load(&dir).unwrap().passes.remove(0));
             picture_sessions::resume(&mut pass.tracker, &pass.stored.rgb_keyframes, &motion, start, refuse, true);
         }
+        // Discarded from the 70th frame on (beyond 103 degrees), saved and reopened: that side is
+        // not found, the kept one is.
+        let mut pass = rebuild(load(&dir).unwrap().passes.remove(0));
+        let from = pass.tracker.keyframes()[69].id;
+        let views = pass.tracker.picture_views().len();
+        pass.tracker.discard_from(from);
+        let mut project = load(&dir).unwrap();
+        project.passes[0].keyframes = tracker_frames(&pass.tracker).0;
+        save(&dir, &project).unwrap();
+        for (start, refuse, expect) in [(41, 0, true), (110, 32, false)] {
+            let mut pass = rebuild(load(&dir).unwrap().passes.remove(0));
+            assert_eq!(pass.tracker.picture_views().len(), views, "discarded frames keep their views");
+            picture_sessions::resume(&mut pass.tracker, &pass.stored.rgb_keyframes, &motion, start, refuse, expect);
+        }
+        // Restored, saved and reopened: their side is found again.
+        let mut pass = rebuild(load(&dir).unwrap().passes.remove(0));
+        let back: Vec<(u64, bool)> = pass.tracker.keyframes().iter().map(|k| (k.id, false)).collect();
+        pass.tracker.set_discarded_many(&back);
+        let mut project = load(&dir).unwrap();
+        project.passes[0].keyframes = tracker_frames(&pass.tracker).0;
+        save(&dir, &project).unwrap();
+        let mut pass = rebuild(load(&dir).unwrap().passes.remove(0));
+        picture_sessions::resume(&mut pass.tracker, &pass.stored.rgb_keyframes, &motion, 110, 0, true);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The picture search's views are saved with the pass and read back as they were, also what a
+    /// later version added to them. A file that cannot be read costs only itself. 250 views of the
+    /// worst pictures there are (noise, every corner) stay under 8 MB and are read within 0.5 s.
+    #[test]
+    fn picture_views_are_saved_bounded_and_a_damaged_file_is_ignored() {
+        use scancraft_color::picture_return::{encoded, finish, measured_view};
+        let dir = std::env::temp_dir().join(format!("scancraft-app-picture-views-{}", std::process::id()));
+        crate::app::tests::test_tmp::register(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut tracker = tracker_for(&synthetic::ring(Vec3::ZERO, 0.6, 0.0, 0.5, 5, 260.0));
+        let frames: Vec<u64> = tracker.keyframes().iter().map(|k| k.id).collect();
+        let mut seed = 1u32;
+        for i in 0..250usize {
+            let data: Vec<u8> = (0..320 * 256).flat_map(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 17;
+                seed ^= seed << 5;
+                [(seed >> 24) as u8; 3]
+            }).collect();
+            let image = scancraft_core::RgbImage { width: 320, height: 256, channels: 3, data };
+            let corners = (0..1200).map(|c| (glam::Vec2::new((c % 40) as f32 * 8.0, (c / 40) as f32 * 8.0), Vec3::new(c as f32 * 0.1, 300.0, -1.0)));
+            let mut view = measured_view(frames[i % frames.len()], &image, corners).unwrap();
+            assert_eq!(view.corners.len(), 1200);
+            if i == 0 {
+                view.extra = b"of a later version".to_vec();
+            }
+            tracker.add_picture_view(view).unwrap();
+        }
+        let (keyframes, places, picture_views) = tracker_frames(&tracker);
+        let pass = StoredPass { id: 1, name: "Pass 1".into(), frames: 5, visible: true, meta: PassMeta::new(ScanConfig::default(), None, PassStart::Moved), keyframes, surface: None, edit: None, rgb_keyframes: Vec::new(), mask: None, markers: Vec::new(), places, picture_views: picture_views.clone() };
+        let project = StoredProject { name: "Views".into(), reference: None, next_pass_id: 2, passes: vec![pass], merged: None, merged_table_cut: None, cleaned: None, mesh: None, settings: serde_json::json!({}), notes: String::new() };
+        save(&dir, &project).unwrap();
+        let file = dir.join(files::picture_views_path(1));
+        let size = std::fs::metadata(&file).unwrap().len();
+        assert!(size <= 8_000_000, "{size} bytes");
+
+        let started = std::time::Instant::now();
+        let read = read_picture_views(&dir, 1);
+        read.iter().for_each(|v| finish(v));
+        let took = started.elapsed();
+        eprintln!("250 views: {size} bytes, read and made ready in {took:?}");
+        assert!(cfg!(debug_assertions) || took < std::time::Duration::from_millis(500), "{took:?}");
+
+        let reopened = rebuild(load(&dir).unwrap().passes.remove(0)).tracker;
+        let all = reopened.picture_views();
+        assert_eq!(all.len(), 250);
+        for (a, b) in all.iter().zip(&picture_views) {
+            assert_eq!((a.frame, a.mark, &a.corners, &a.extra), (b.frame, b.mark, &b.corners, &b.extra));
+            assert_eq!(encoded(a), encoded(b));
+        }
+        assert_eq!(all[0].extra, b"of a later version");
+
+        let bytes = std::fs::read(&file).unwrap();
+        let mut newer = bytes.clone();
+        newer[4] = 2;
+        for damaged in [&bytes[..bytes.len() / 2], &bytes[..3], &newer[..]] {
+            std::fs::write(&file, damaged).unwrap();
+            let loaded = load(&dir).unwrap();
+            assert!(loaded.passes[0].picture_views.is_empty() && loaded.passes[0].keyframes.len() == 5);
+            assert!(loaded.passes[0].meta.unread.is_empty(), "no question, only a log line");
+        }
+        // Without the file the project opens, and a pass without views leaves none behind.
+        std::fs::remove_file(&file).unwrap();
+        let mut loaded = load(&dir).unwrap();
+        assert!(loaded.passes[0].picture_views.is_empty());
+        std::fs::write(&file, &bytes).unwrap();
+        loaded.passes[0].picture_views.clear();
+        save(&dir, &loaded).unwrap();
+        assert!(!file.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

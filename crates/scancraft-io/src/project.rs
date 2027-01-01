@@ -362,6 +362,10 @@ pub fn places_path(id: u32) -> String {
     format!("{}/places.bin", pass_dir(id))
 }
 
+pub fn picture_views_path(id: u32) -> String {
+    format!("{}/picture_views.bin", pass_dir(id))
+}
+
 /// A pass's marker map file, relative to the project folder. Optional: a pass without markers has
 /// none, and versions that do not know it ignore it.
 pub fn markers_path(id: u32) -> String {
@@ -857,6 +861,103 @@ pub fn read_places(path: &Path) -> Result<(u64, Vec<PlaceFrameRecord>), IoError>
         out.push(PlaceFrameRecord { stored, frame, view, picture });
     }
     Ok((key, out))
+}
+
+/// Magic of `picture_views.bin` and its version.
+const PICTURE_VIEWS_MAGIC: &[u8; 4] = b"SCPV";
+const PICTURE_VIEWS_VERSION: u32 = 1;
+
+/// One small picture the picture search compares with (`pass-<id>/picture_views.bin`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PictureViewRecord {
+    /// The id of the stored frame it belongs to, and a mark of that frame's points.
+    pub frame: u64,
+    pub mark: u64,
+    /// Pixel (1/64) and point (1/32 mm, scanner frame) of each corner.
+    pub corners: Vec<([u16; 2], [i16; 3])>,
+    pub jpeg: Vec<u8>,
+    /// Bytes of a record after those known here (a later version's), kept.
+    pub extra: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct PictureViewRecordRef<'a> {
+    pub frame: u64,
+    pub mark: u64,
+    pub corners: &'a [([u16; 2], [i16; 3])],
+    pub jpeg: &'a [u8],
+    pub extra: &'a [u8],
+}
+
+/// Writes `pass-<id>/picture_views.bin`. Each record starts with its length.
+pub fn write_picture_views(path: &Path, views: &[PictureViewRecordRef<'_>]) -> Result<(), IoError> {
+    fsutil::atomic_write_with(path, |w| {
+        w.write_all(PICTURE_VIEWS_MAGIC)?;
+        w.write_u32::<LittleEndian>(PICTURE_VIEWS_VERSION)?;
+        w.write_u64::<LittleEndian>(views.len() as u64)?;
+        for v in views {
+            let length = 8 + 8 + 2 + 10 * v.corners.len() + 4 + v.jpeg.len() + v.extra.len();
+            w.write_u32::<LittleEndian>(length as u32)?;
+            w.write_u64::<LittleEndian>(v.frame)?;
+            w.write_u64::<LittleEndian>(v.mark)?;
+            w.write_u16::<LittleEndian>(v.corners.len() as u16)?;
+            for (pixel, point) in v.corners {
+                for c in pixel {
+                    w.write_u16::<LittleEndian>(*c)?;
+                }
+                for c in point {
+                    w.write_i16::<LittleEndian>(*c)?;
+                }
+            }
+            w.write_u32::<LittleEndian>(v.jpeg.len() as u32)?;
+            w.write_all(v.jpeg)?;
+            w.write_all(v.extra)?;
+        }
+        Ok(())
+    })
+}
+
+/// Reads `pass-<id>/picture_views.bin` ([`write_picture_views`]).
+pub fn read_picture_views(path: &Path) -> Result<Vec<PictureViewRecord>, IoError> {
+    let file = File::open(path)?;
+    let total = file.metadata()?.len();
+    let mut r = BufReader::new(file);
+    let mut magic = [0u8; 4];
+    r.read_exact(&mut magic)?;
+    if &magic != PICTURE_VIEWS_MAGIC {
+        return Err(IoError::Parse(format!("{} is not a picture view file", path.display())));
+    }
+    let version = r.read_u32::<LittleEndian>()?;
+    if version != PICTURE_VIEWS_VERSION {
+        return Err(IoError::Parse(format!("unsupported picture view file version {version}")));
+    }
+    let count = r.read_u64::<LittleEndian>()?;
+    // Smallest record: length (4), frame and mark (16), no corners (2), no picture (4).
+    check_left(&mut r, total, "view count", count, 26)?;
+    let mut out = Vec::with_capacity(count as usize);
+    for _ in 0..count {
+        let length = r.read_u32::<LittleEndian>()?;
+        check_left(&mut r, total, "view length", length as u64, 1)?;
+        let mut record = vec![0u8; length as usize];
+        r.read_exact(&mut record)?;
+        let mut r = record.as_slice();
+        let frame = r.read_u64::<LittleEndian>()?;
+        let mark = r.read_u64::<LittleEndian>()?;
+        let n = r.read_u16::<LittleEndian>()?;
+        let mut corners = Vec::with_capacity(n as usize);
+        for _ in 0..n {
+            let pixel = [r.read_u16::<LittleEndian>()?, r.read_u16::<LittleEndian>()?];
+            let point = [r.read_i16::<LittleEndian>()?, r.read_i16::<LittleEndian>()?, r.read_i16::<LittleEndian>()?];
+            corners.push((pixel, point));
+        }
+        let size = r.read_u32::<LittleEndian>()? as usize;
+        if size > r.len() {
+            return Err(IoError::Parse(format!("{}: a picture is longer than its record", path.display())));
+        }
+        let (jpeg, extra) = r.split_at(size);
+        out.push(PictureViewRecord { frame, mark, corners, jpeg: jpeg.to_vec(), extra: extra.to_vec() });
+    }
+    Ok(out)
 }
 
 /// Where a project's description lives ([`locate`]).

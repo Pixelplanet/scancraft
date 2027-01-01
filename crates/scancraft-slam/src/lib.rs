@@ -6167,6 +6167,23 @@ mod tests {
         );
         assert_eq!(fills, fill_ids.len(), "worked out for no other frame");
 
+        // A picture view's mark holds through saving, where the fill joins the measured points.
+        let mut live = run(one_layer(), true);
+        for &frame in &ids {
+            live.add_picture_view(PictureView { frame, ..Default::default() }).unwrap();
+        }
+        let reopened = with.keyframes().iter().map(|k| Keyframe::from_data(k.to_data())).collect();
+        let mut again = Tracker::from_keyframes(one_layer(), reopened);
+        again.set_picture_views(live.picture_views().to_vec());
+        assert_eq!(again.picture_views().len(), ids.len(), "every view finds its frame again");
+        // Not a frame with other points under the same id (an older version tracked the pass again).
+        let mut other: Vec<KeyframeData> = with.keyframes().iter().map(Keyframe::to_data).collect();
+        other[1].points[0].0[0] += 1.0;
+        let mut other = Tracker::from_keyframes(one_layer(), other.into_iter().map(Keyframe::from_data).collect());
+        other.set_picture_views(live.picture_views().to_vec());
+        let kept: Vec<u64> = other.picture_views().iter().map(|v| v.frame).collect();
+        assert_eq!(kept, ids.iter().copied().filter(|&id| id != ids[1]).collect::<Vec<_>>());
+
         // Where the fill overlaps the measured surface it may hardly move it. Measured as the
         // distance from each measured point to its nearest neighbour in the filled model (the
         // same surfel, within 0.3 mm), over the inner region: a fill fused at full weight pulls

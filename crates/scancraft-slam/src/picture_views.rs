@@ -58,13 +58,30 @@ pub struct PictureView {
     pub jpeg: OnceLock<Vec<u8>>,
     /// What the first sweep of the search compares, worked out from `jpeg`.
     pub thumb: Mutex<Option<Arc<[f32]>>>,
+    /// Which measured points the frame had when the view was made ([`Keyframe::picture_mark`]),
+    /// set by [`Tracker::add_picture_view`]. An older version that tracks the pass again leaves the
+    /// saved views in place, and the new frames can have the same ids.
+    pub mark: u64,
+    /// What a later version saved with the view, carried along.
+    pub extra: Vec<u8>,
+}
+
+impl Keyframe {
+    /// A hash of the first measured points, which no pose changes (FNV-1a; the fill is not the
+    /// same set before and after saving and is left out).
+    fn picture_mark(&self) -> u64 {
+        let measured = self.points.iter().filter(|p| !p.is_fill()).take(64);
+        measured.flat_map(|p| p.p).flat_map(|c| c.to_bits().to_le_bytes()).fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3))
+    }
 }
 
 impl Tracker {
     /// Keeps `view` for the stored frame it names. `None` if there is no such frame, or if the views
     /// already cover its place well enough.
-    pub fn add_picture_view(&mut self, view: PictureView) -> Option<Arc<PictureView>> {
-        let pose = self.keyframes.iter().rev().find(|k| k.id == view.frame)?.pose;
+    pub fn add_picture_view(&mut self, mut view: PictureView) -> Option<Arc<PictureView>> {
+        let frame = self.keyframes.iter().rev().find(|k| k.id == view.frame)?;
+        let pose = frame.pose;
+        view.mark = frame.picture_mark();
         if self.picture_views.len() >= MAX_PICTURE_VIEWS {
             // Evict the most redundant adjacent sample, keeping coverage of earlier sides even
             // over many turns.
@@ -88,11 +105,11 @@ impl Tracker {
         &self.picture_views
     }
 
-    /// Keeps the views of another tracker of the same frames (a rebuild with moved poses: Check
-    /// Pass, Track Again). Those of frames this one does not have are left behind.
+    /// Keeps the views of the same frames: saved ones, or those of another tracker (a rebuild with
+    /// moved poses: Check Pass, Track Again). Those of frames this one does not have are left behind.
     pub fn set_picture_views(&mut self, views: Vec<Arc<PictureView>>) {
-        let ids: std::collections::HashSet<u64> = self.keyframes.iter().map(|k| k.id).collect();
-        self.picture_views = views.into_iter().filter(|v| ids.contains(&v.frame)).collect();
+        let marks: HashMap<u64, u64> = self.keyframes.iter().map(|k| (k.id, k.picture_mark())).collect();
+        self.picture_views = views.into_iter().filter(|v| marks.get(&v.frame) == Some(&v.mark)).collect();
     }
 
     /// Where each frame that may place a picture is now: kept, and of the present world (the

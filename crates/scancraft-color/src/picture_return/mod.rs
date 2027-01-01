@@ -87,7 +87,7 @@ fn lock<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 fn encode(grey: &[u8], corners: usize) -> Vec<u8> {
     let limit = VIEW_BYTES.saturating_sub(64 + corners * 10);
     let mut out = Vec::new();
-    for quality in [85, 70, 55, 40, 25] {
+    for quality in [85, 70, 55, 40, 25, 12, 5] {
         out.clear();
         let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, quality);
         if encoder.encode(grey, W as u32, H as u32, image::ExtendedColorType::L8).is_err() {
