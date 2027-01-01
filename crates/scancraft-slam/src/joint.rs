@@ -183,6 +183,9 @@ impl JointColourConfig {
 /// What the joint fit remembers between frames.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct JointHistory {
+    /// The shape is following a Feature picture lock. Keep checking visibility
+    /// against recorded free space, just as on the two confirming pictures.
+    pub(super) feature_lock: bool,
     /// The last decided pose and its device time.
     pub(super) last: Option<(u64, Transform)>,
     /// The motion between the last two decided poses and the time it took: a start for the next
@@ -736,15 +739,20 @@ impl Tracker {
     /// Whether the surface of this one frame, its `source` points without the still background,
     /// holds it at `pose`, a pose found by shape alone.
     pub(crate) fn shape_holds_at(&mut self, source: &[(Vec3, Vec3)], target: &PlaneTarget, pose: &Transform) -> bool {
-        let cfg = &self.config.joint_colour;
-        let none = ColourConstraints::none();
-        let hold = surface_hold(&align_joint(source, target, *pose, &[2.0], 1, Some(&cfg.fit_terms(&none, &[cfg.support_gate_px], None, 1))));
-        let holds = hold >= cfg.holds_now;
+        let hold = self.surface_hold_at(source, target, pose);
+        let holds = hold >= self.config.joint_colour.holds_now;
         self.last_fit.surface_hold = Some(hold as f32);
         if holds {
             self.joint.surface = source.to_vec();
         }
         holds
+    }
+
+    /// Also used to check a proposed Feature return without changing the last fit.
+    pub(crate) fn surface_hold_at(&self, source: &[(Vec3, Vec3)], target: &PlaneTarget, pose: &Transform) -> f64 {
+        let cfg = &self.config.joint_colour;
+        let none = ColourConstraints::none();
+        surface_hold(&align_joint(source, target, *pose, &[2.0], 1, Some(&cfg.fit_terms(&none, &[cfg.support_gate_px], None, 1))))
     }
 
     /// [`Tracker::visibility_conflict_of`] without the still background: the model holds that of the
