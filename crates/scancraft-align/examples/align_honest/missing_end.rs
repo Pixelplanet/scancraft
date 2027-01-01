@@ -109,13 +109,13 @@ fn marks(part: &Part, count: usize, rng: &mut Rng) -> Vec<Mark> {
 /// Surface samples of the part standing on z = 0. The two faces carry different marks: without
 /// them a flat part with a mirrored outline is exactly the same turned over, and no placement
 /// would be the right one.
-fn surface(part: &Part, rng: &mut Rng) -> Vec<Oriented> {
+fn surface(part: &Part, rng: &mut Rng, density: f32) -> Vec<Oriented> {
     let faces = [(part.height, 1.0, marks(part, 2, rng)), (0.0, -1.0, marks(part, 1, rng))];
     let (low, high) = part.outline.iter().fold((Vec2::MAX, Vec2::MIN), |(l, h), p| (l.min(*p), h.max(*p)));
     let size = high - low;
     let mut out = Vec::new();
     for (z, up, marks) in &faces {
-        for _ in 0..(size.x * size.y * 4.0) as usize {
+        for _ in 0..(size.x * size.y * density) as usize {
             let p = low + size * Vec2::new(rng.unit(), rng.unit());
             if inside(&part.outline, p) && part.holes.iter().all(|&(c, r)| p.distance(c) > r) {
                 // Out of the face on top (a boss), into the part underneath (a recess).
@@ -124,7 +124,7 @@ fn surface(part: &Part, rng: &mut Rng) -> Vec<Oriented> {
             }
         }
         for m in marks {
-            for _ in 0..(TAU * m.radius * m.step * 4.0) as usize {
+            for _ in 0..(TAU * m.radius * m.step * density) as usize {
                 let d = Vec2::from_angle(TAU * rng.unit());
                 // A boss's wall faces out, a recess's faces its middle.
                 out.push(((m.centre + d * m.radius).extend(z + m.step * rng.unit()), d.extend(0.0) * *up));
@@ -135,12 +135,12 @@ fn surface(part: &Part, rng: &mut Rng) -> Vec<Oriented> {
         let b = part.outline[(k + 1) % part.outline.len()];
         let along = b - a;
         let normal = Vec2::new(along.y, -along.x).normalize_or_zero().extend(0.0);
-        for _ in 0..(along.length() * part.height * 4.0).ceil() as usize {
+        for _ in 0..(along.length() * part.height * density).ceil() as usize {
             out.push(((a + along * rng.unit()).extend(part.height * rng.unit()), normal));
         }
     }
     for &(c, r) in &part.holes {
-        for _ in 0..(TAU * r * part.height * 4.0) as usize {
+        for _ in 0..(TAU * r * part.height * density) as usize {
             let d = Vec2::from_angle(TAU * rng.unit());
             out.push(((c + d * r).extend(part.height * rng.unit()), -d.extend(0.0)));
         }
@@ -149,13 +149,16 @@ fn surface(part: &Part, rng: &mut Rng) -> Vec<Oriented> {
 }
 
 pub fn scene(id: usize) -> EndScene {
-    record(id, |_| {})
+    record(id, false, |_| {})
 }
 
-pub fn record(id: usize, mut capture: impl FnMut(Capture<'_>)) -> EndScene {
+pub fn record(id: usize, dense: bool, mut capture: impl FnMut(Capture<'_>)) -> EndScene {
     let part = parts().swap_remove(id);
     let mut rng = Rng::new(SEED + 100 * id as u64);
-    let object = surface(&part, &mut rng);
+    // Marks are drawn before sampling. The denser control keeps them and every
+    // alignment input identical, including the RNG state for the crop and cameras.
+    let detailed = dense.then(|| surface(&part, &mut rng.clone(), 64.));
+    let object = surface(&part, &mut rng, 4.);
     let (low, high) = part.outline.iter().fold((f32::MAX, f32::MIN), |(l, h), p| (l.min(p.x), h.max(p.x)));
     let noise = [0.02, 0.05, 0.09][id % 3];
     let table = id % 4 != 3;
@@ -179,7 +182,7 @@ pub fn record(id: usize, mut capture: impl FnMut(Capture<'_>)) -> EndScene {
         let start = TAU * rng.unit();
         let mut cameras = synthetic::ring(centre, 0.48, start, start + TAU * 7.0 / 8.0, 8, 220.0);
         cameras.push(synthetic::look_at(centre, start, 1.3, 220.0));
-        capture(Capture { surface: &object, placement: placed[k], cameras: &cameras, pass_from_table: frames[k], noise });
+        capture(Capture { surface: detailed.as_ref().unwrap_or(&object), placement: placed[k], cameras: &cameras, pass_from_table: frames[k], noise });
         let mut pass = synthetic::pass(&object, &placed[k], &cameras, noise, 0.67, rng.next_u64());
         if k == cut_pass {
             let back = placed[k].inverse();

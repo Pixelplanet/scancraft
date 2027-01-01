@@ -94,9 +94,9 @@ impl Pair<'_> {
     }
 }
 
-fn sweep(held: bool, id: usize, only: Option<usize>) {
+fn sweep(held: bool, id: usize, only: Option<usize>, dense: bool) {
     let mut frames = vec![];
-    let s = Scene::record(id, held, |c| frames.push(render(c)));
+    let s = Scene::record(id, held, dense, |c| frames.push(render(c, dense)));
     let case = format!("{}-{id}", if held { "held" } else { "work" });
     let mut placed = vec![None; s.passes.len()];
     if s.passes.len() == 3 {
@@ -116,13 +116,13 @@ fn sweep(held: bool, id: usize, only: Option<usize>) {
     }
 }
 
-pub fn run() {
+pub fn run(dense: bool) {
     for (held, id, k) in NINE {
-        sweep(held, id, Some(k));
+        sweep(held, id, Some(k), dense);
     }
     for id in 0..missing_end::COUNT {
         let mut frames = vec![];
-        let s = missing_end::record(id, |c| frames.push(render(c)));
+        let s = missing_end::record(id, dense, |c| frames.push(render(c, dense)));
         Pair {
             case: &format!("end-{id}"),
             part: s.name,
@@ -132,7 +132,9 @@ pub fn run() {
         }
         .measure(s.truth, |p| s.error(p), None);
     }
-    for id in 0..60 {
-        sweep(false, id, None);
+    if !dense {
+        for id in 0..60 {
+            sweep(false, id, None, false);
+        }
     }
 }

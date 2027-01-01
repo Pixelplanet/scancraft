@@ -145,10 +145,10 @@ impl Surface {
 
 impl Scene {
     pub fn new(id: usize, held: bool) -> Self {
-        Self::record(id, held, |_| {})
+        Self::record(id, held, false, |_| {})
     }
 
-    pub fn record(id: usize, held: bool, mut capture: impl FnMut(Capture<'_>)) -> Self {
+    pub fn record(id: usize, held: bool, dense: bool, mut capture: impl FnMut(Capture<'_>)) -> Self {
         let mut rng = Rng::new(20261229 + id as u64 + if held { 10000 } else { 0 });
         let part = PARTS[id % PARTS.len()];
         let block = id / PARTS.len();
@@ -208,8 +208,20 @@ impl Scene {
                     Vec3::new(40. * rng.normal(), 30. * rng.normal(), 10. * rng.normal()),
                 )
             };
+            // Control for the finite radius used by the depth renderer. Add independent
+            // samples of exactly the same part, leaving the alignment cloud untouched.
+            let mut extra = Vec::new();
+            if dense {
+                extra.extend_from_slice(&s.points);
+                let mut sampler = s.rng.clone();
+                for _ in 1..16 {
+                    let mut layer = Surface { points: vec![], rng: Rng::new(sampler.next_u64()) };
+                    layer.part(part, x, y, r, height);
+                    extra.extend(layer.points);
+                }
+            }
             capture(Capture {
-                surface: &s.points,
+                surface: if dense { &extra } else { &s.points },
                 placement: Transform::default(),
                 cameras: &cameras,
                 pass_from_table: t,

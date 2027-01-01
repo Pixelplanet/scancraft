@@ -4,16 +4,17 @@
 //! [`RobustConfig::moved_turns`] on.
 //! "through" prints the truth and every pair candidate with moved turns, plus the graph pose
 //! for triples (set MOVED_TURNS for the graph). See the 2027-01-01 report for the columns.
-//! Each line is one moving pass. Times exclude generation and diagnostic measurements.
+//! "through-dense" repeats the nine and twelve with finer surface sampling in the renderer.
+//! In the usual sweeps each line is one moving pass. Times exclude generation and diagnostic measurements.
 //! Use "report BEFORE.json [AFTER.json]" for counts and changes, one file per split.
 #[allow(dead_code)]
 #[path = "../merge_ply.rs"]
 mod merge_ply;
 mod depth;
-mod through;
 mod missing_end;
 mod report;
 mod scene;
+mod through;
 
 use scancraft_align::{
     align_robust, global::rival_ratio, outline::silhouette_match, pass_qualities, probe, Agreement, Candidate, GraphConfig, RobustAlignment, RobustConfig, Verdict,
@@ -170,10 +171,11 @@ fn main() {
         Some("report") => return report::compare(&args.next().expect("report BEFORE [AFTER]"), args.next()),
         Some("ends") => return ends(),
         Some("nine") => return nine(),
-        Some("through") => return through::run(),
+        Some("through") => return through::run(false),
+        Some("through-dense") => return through::run(true),
         Some("work") => false,
         Some("held") => true,
-        _ => panic!("work|held [start [end]], nine, ends, through, report"),
+        _ => panic!("work|held [start [end]], nine, ends, through, through-dense, report"),
     };
     let start = args.next().map(|a| a.parse().unwrap()).unwrap_or(0);
     let end = args.next().map(|a| a.parse().unwrap()).unwrap_or(240);

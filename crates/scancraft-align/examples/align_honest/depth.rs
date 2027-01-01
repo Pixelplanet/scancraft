@@ -15,7 +15,6 @@ const K: PinholeIntrinsics = PinholeIntrinsics {
     cx: 320.,
     cy: 256.,
 };
-const RADIUS: f32 = 0.9; // 4 samples/mm², about ten samples in a disc on a flat face.
 
 pub struct Frame {
     pub sensor_from_pass: Transform,
@@ -28,27 +27,29 @@ fn ray(x: usize, y: usize) -> Vec3 {
     Vec3::new((x as f32 - K.cx) / K.fx, 1., (K.cy - y as f32) / K.fy)
 }
 
-fn disc(z: &mut [f32], p: Vec3, n: Vec3) {
+fn disc(z: &mut [f32], p: Vec3, n: Vec3, radius: f32) {
     let d = p.dot(n);
     if d >= 0. {
         return;
     }
     let u = (K.cx + K.fx * p.x / p.y).round() as i32;
     let v = (K.cy - K.fy * p.z / p.y).round() as i32;
-    let r = (1.2 * K.fx * RADIUS / (p.y - RADIUS)).ceil() as i32;
+    let r = (1.2 * K.fx * radius / (p.y - radius)).ceil() as i32;
     for y in (v - r).max(0)..=(v + r).min(H as i32 - 1) {
         for x in (u - r).max(0)..=(u + r).min(W as i32 - 1) {
             let line = ray(x as usize, y as usize);
             let t = d / n.dot(line);
             let cell = &mut z[y as usize * W + x as usize];
-            if t < *cell && (t * line).distance_squared(p) <= RADIUS * RADIUS {
+            if t < *cell && (t * line).distance_squared(p) <= radius * radius {
                 *cell = t;
             }
         }
     }
 }
 
-pub fn render(c: Capture<'_>) -> Vec<Frame> {
+pub fn render(c: Capture<'_>, dense: bool) -> Vec<Frame> {
+    // About ten samples in a disc on a flat face at either sampling density.
+    let radius = if dense { 0.225 } else { 0.9 };
     let mut rng = Rng::new(0x5ca1);
     // When turned over, the bosses extend below the nominal z=0 face.
     let floor = c.surface.iter().map(|(p, _)| c.placement.transform_point3(*p).z).fold(0., f32::min);
@@ -57,7 +58,7 @@ pub fn render(c: Capture<'_>) -> Vec<Frame> {
         let local = compose(&camera.inverse(), &c.placement);
         let mut z = vec![f32::INFINITY; W * H];
         for &(p, n) in c.surface {
-            disc(&mut z, local.transform_point3(p), local.rotation * n);
+            disc(&mut z, local.transform_point3(p), local.rotation * n, radius);
         }
         let mut depth = DepthMap::new(W as u32, H as u32, 0.01, vec![0; W * H]);
         depth.intrinsics = Some(K);
