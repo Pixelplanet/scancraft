@@ -1203,6 +1203,7 @@ pub(crate) fn replay_log(
             tracker.begin_locating();
         }
         pipeline.start_locating(&tracker);
+        pipeline.restore_colour_views(&tracker, &pictures);
         // The colour frame each depth frame had live (device time stamp -> pick): the processed
         // frames' rows and the track-only frames of the live AI mask. What was not logged is
         // paired by the driver's rule.
@@ -1595,7 +1596,9 @@ pub(crate) fn replay_log(
             }
             let _ = tracker.take_new_points();
             drop_pictures(&mut pipeline, &mut pictures, &mut picture_sessions, pictures_before);
-            if tuning.keep_pictures {
+            // The next session may need these internally even if the
+            // caller only asked for poses.
+            if tuning.keep_pictures || seg + 1 < spans.len() {
                 for mut picture in pipeline.take_new_rgb_keyframes() {
                     picture.id = pictures.len() as _;
                     pictures.push(picture);
@@ -1757,6 +1760,10 @@ pub(crate) fn replay_log(
         .filter(|(seg, c)| c.live_ai && !masks_by_session.contains_key(seg) && spans.get(*seg).is_some_and(|(m, _)| m.is_some()))
         .map(|(seg, _)| seg)
         .collect();
+    if !tuning.keep_pictures {
+        pictures.clear();
+        picture_sessions.clear();
+    }
     session_frames.resize(spans.len(), tracker.keyframes().len());
     Ok(PassReplay {
         rows, tracker, decoded, missing, comparison, ai_masked_sessions, color_logged, color_by_rule, session_frames, markers, pictures, skipped, damaged, auto_switched, motion, turntable_region: previous_turntable_region, session_decoded,

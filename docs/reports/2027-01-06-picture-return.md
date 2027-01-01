@@ -19,7 +19,7 @@ Budget 60 MB for 400 views, 25 ms per lost picture on one core, median tracking 
 - [x] Whole-pass picture search
 - [x] Lost Color tracking with surface and second-picture checks
 - [x] Ordinary tracking first on short losses (2b)
-- [ ] Continue Pass and project reload
+- [x] Continue Pass and project reload
 - [ ] Joint fit after Continue Pass
 
 ## Search
@@ -48,3 +48,17 @@ Requester’s offline sticker scores at e14f75c9, before the short-loss fix. Cou
 Controller loss at 62 s, known side from 86 s, first v6 placement at 87.9 s. Five uninterrupted recordings (5,347 pictures) matched v5 exactly in state, pose and keyframe. But after one failed fit at 25.55 s v5 tracked again 47 ms later and placed 670 more pictures. An exclusive picture search could not recognize a new side. The jar lost 41 correct placements the same way.
 
 Version 5 now tries every ordinary frame first, including its original hints and limits. A placement clears all waiting picture evidence. Only a refusal asks the search on that same frame. A miss or tentative answer never charges another loss or consumes the ordinary tracker's tentative pose. The confirmed picture can reuse its measured corners. Three simulator comparisons failed at e14f75c9 and now match v5 frame for frame (one missing depth, three single failures, and a missing depth followed by four omitted pictures). Compare state, pose, keyframe, loss count, support limit and rejection reason. Recheck all above recordings after this change.
+
+## Simulator
+
+Release, 66 ms per picture. With the standing cube, all six omissions (200 after frames 40/48/56 and 60 after 180/188/196) returned on picture 4, within 264 ms. Worst 0.32° and 0.68 mm after return, none wrong. The cube scene needed repeated returns in the next few pictures. A lock does not guarantee uninterrupted tracking. Handheld after 100 losses also returned on picture 4 (0.00°, 0.068 mm).
+
+## Continue Pass
+
+Live and replay rebuild the same index from saved JPEGs, calibration, poses and the nearest kept surface within 4° and 25 mm. Project the surface into the saved camera and exclude corners at depth jumps over 5 mm. Frame numbers can repeat across sessions. During location a printed query has to pass both checks. Fewer than two usable views or fewer than 20 query corners sends it through Feature's checked shape sweep. The ordinary Color guesses never locate a continued v6 session.
+
+The previous texture selector skipped 5° plus a sharpness window. Dense v6 Color now retains RGB at 1.25° or 6 mm with a one-frame window so two pictures can support one match. This increases JPEG storage. Older sparse projects may stay locating even on a known side. Depth keyframe selection and the project format are unchanged.
+
+Printed vase, 137 pictures in session one. Half and quarter turns placed picture 4, worst 0.53° / 1.40 mm and 0.36° / 0.93 mm. The unseen side waited until picture 43 (three steps past the start of the known arc), worst 0.19° / 0.40 mm. Save, reload and rebuild gave the same first placements and error bounds. Nothing stored during location. The plain vase stayed locating for 10 pictures with and without saved RGB. Four equal labels stayed locating for 16. The repeated labels yielded no proposal. The 4° neighbour limit required closer saved views on the printed scene.
+
+On real captures repeat the sticker scoring above, including the single failure and the jar with long gaps. Check Continue Pass live and after reload for the 177° jar and the controller errors of 64–72° and 134–142°. Count wrong stored frames, refused known sides, delays and subsequent losses. Measure timing and project growth with full-resolution JPEGs.

@@ -22,6 +22,11 @@ impl ColorRecorder {
         Self { selector: KeyframeSelector::new(config), ..Self::default() }
     }
 
+    /// A new world retains the capture version's view spacing.
+    pub fn empty_like(&self) -> Self {
+        Self::new(self.selector.config.clone())
+    }
+
     /// Where the scanned object is on the frames observed from now on, when only it is scanned.
     pub fn set_object(&mut self, area: Option<Arc<ObjectArea>>) {
         self.selector.object = area;

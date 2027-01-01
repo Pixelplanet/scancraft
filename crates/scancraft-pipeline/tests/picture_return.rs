@@ -1,87 +1,11 @@
-//! Simulator truth enters the score only. No turn information is passed to the search.
-use scancraft_core::Transform;
-use scancraft_driver::{
-    mock::{MockDevice, MockMotion, StillThing},
-    ScanConfig, TrackingMode, TurntableMode,
-};
-use scancraft_pipeline::{pipeline_with, ColourGeometryOptions, PassPipeline, PipelineOptions};
+//! Simulator tests for Color returns before and after a session boundary.
+#[path = "common/picture_sessions.rs"]
+mod picture_sessions;
+
+use picture_sessions::*;
+use scancraft_driver::mock::MockDevice;
+use scancraft_pipeline::PassPipeline;
 use scancraft_slam::{Tracker, TrackerConfig, TrackingState};
-
-fn scene(hand: bool) -> (ScanConfig, MockMotion) {
-    let config = ScanConfig {
-        tracking: TrackingMode::Color,
-        turntable_mode: if hand {
-            TurntableMode::HandheldFreeform
-        } else {
-            TurntableMode::TurntableContinuous
-        },
-        ..Default::default()
-    };
-    let motion = MockMotion {
-        orbit_step_rad: 0.6f32.to_radians(),
-        turntable_step_rad: 1.5f32.to_radians(),
-        smooth_textured_vase: true,
-        spin_cue_only_on_object: true,
-        texture_cell_mm: 7.,
-        texture_contrast: 1.,
-        camera_distance_mm: Some(if hand { 280. } else { 150. }),
-        dark_platter: true,
-        still_things: &[StillThing::Block {
-            centre: [65., -15., 26.],
-            half: [14.; 3],
-            yaw_deg: 13.,
-        }],
-        ..Default::default()
-    };
-    (config, motion)
-}
-
-fn pipeline(config: &ScanConfig) -> PassPipeline {
-    versioned(config, 6)
-}
-
-fn versioned(config: &ScanConfig, version: u8) -> PassPipeline {
-    let opts = PipelineOptions {
-        colour_geometry: ColourGeometryOptions::for_capture_version(version).unwrap(),
-        leave_out_still: true,
-        ..Default::default()
-    };
-    let mut pipe = pipeline_with(
-        config,
-        80.,
-        if config.turntable_mode.is_turntable() {
-            228.
-        } else {
-            500.
-        },
-        &opts,
-    )
-    .unwrap();
-    if config.turntable_mode.is_turntable() {
-        pipe.force_turntable_no_support(None);
-    }
-    pipe
-}
-
-fn tracker() -> Tracker {
-    Tracker::with_config(TrackerConfig {
-        fusion_voxel_mm: 0.8,
-        ..Default::default()
-    })
-}
-
-fn errors(config: &ScanConfig, motion: &MockMotion, i: u64, pose: Transform) -> (f32, f32) {
-    let base = MockDevice::scan_truth(config, motion, 1);
-    let at = MockDevice::scan_truth(config, motion, i);
-    let truth = base.inverse();
-    (
-        pose.rotation
-            .angle_between(truth.rotation * at.rotation)
-            .to_degrees(),
-        pose.translation
-            .distance(truth.transform_point3(at.translation)),
-    )
-}
 
 fn gap(hand: bool, end: u64, missing: u64) {
     let (config, motion) = scene(hand);
@@ -255,4 +179,46 @@ fn short_losses_three_times_on_the_first_turn() {
 #[test]
 fn short_loss_across_a_delivery_gap_keeps_the_old_poses() {
     short_losses(&[16], 17..21, 38);
+}
+
+#[test]
+#[ignore = "first turn and three continuations"]
+fn continue_printed_writes_only_at_known_sides() {
+    let (_, mut motion) = scene(false);
+    motion.still_things = &[];
+    let (mut original, pictures) = session(&motion, 137);
+    let keys = original.keyframes().to_vec();
+    resume(&mut original, &pictures, &motion, 121, 0, true);
+    for (start, refuse) in [(61, 0), (201, 38)] {
+        let mut map = Tracker::from_keyframes(
+            TrackerConfig {
+                fusion_voxel_mm: 0.8,
+                ..Default::default()
+            },
+            keys.clone(),
+        );
+        resume(&mut map, &pictures, &motion, start, refuse, true);
+    }
+}
+
+#[test]
+fn continue_plain_vase_uses_the_checked_shape_sweep() {
+    let (_, mut motion) = scene(false);
+    motion.still_things = &[];
+    motion.part.printed_deg = 0.;
+    let (mut map, pictures) = session(&motion, 15);
+    resume(&mut map, &pictures, &motion, 121, 10, false);
+    resume(&mut map, &[], &motion, 121, 10, false);
+}
+
+#[test]
+#[ignore = "first turn with four identical labels"]
+fn continue_repeated_labels_stays_locating() {
+    let (_, mut motion) = scene(false);
+    motion.still_things = &[];
+    motion.part.repeats_around_only = true;
+    motion.texture_repeat_cells = 9;
+    motion.texture_cell_mm = 38. * std::f32::consts::TAU / 36.;
+    let (mut map, pictures) = session(&motion, 137);
+    resume(&mut map, &pictures, &motion, 121, 16, false);
 }

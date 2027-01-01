@@ -2303,6 +2303,10 @@ pub fn rebuild(mut stored: StoredPass) -> LoadedPass {
 }
 
 #[cfg(test)]
+#[path = "../../../crates/scancraft-pipeline/tests/common/picture_sessions.rs"]
+mod picture_sessions;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use scancraft_align::synthetic;
@@ -3147,6 +3151,32 @@ mod tests {
         let loaded = load(&dir).unwrap();
         assert_eq!(loaded.passes[0].meta.origin, PassOrigin::Captured);
         assert!(loaded.passes[0].surface.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[ignore = "simulator capture, save and three continuations"]
+    fn picture_return_after_project_reload() {
+        let dir = std::env::temp_dir().join(format!("scancraft-picture-return-{}", std::process::id()));
+        crate::app::tests::test_tmp::register(&dir);
+        let (config, mut motion) = picture_sessions::scene(false);
+        motion.still_things = &[];
+        let (tracker, rgb_keyframes) = picture_sessions::session(&motion, 137);
+        let (keyframes, places) = tracker_frames(&tracker);
+        let pass = StoredPass {
+            id: 1, name: "Vase".into(), frames: 137, visible: true,
+            meta: PassMeta::new(config, None, PassStart::Moved),
+            keyframes, surface: None, edit: None, rgb_keyframes, mask: None, markers: Vec::new(), places,
+        };
+        let project = StoredProject {
+            name: "Vase".into(), reference: Some(1), next_pass_id: 2, passes: vec![pass],
+            merged: None, merged_table_cut: None, cleaned: None, mesh: None, settings: serde_json::json!({}), notes: String::new(),
+        };
+        save(&dir, &project).unwrap();
+        for (start, refuse) in [(121, 0), (61, 0), (201, 38)] {
+            let mut pass = rebuild(load(&dir).unwrap().passes.remove(0));
+            picture_sessions::resume(&mut pass.tracker, &pass.stored.rgb_keyframes, &motion, start, refuse, true);
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

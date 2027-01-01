@@ -38,7 +38,7 @@ const BASELINE_MS: u64 = 240;
 const EXPIRE_MS: u64 = 400;
 
 struct View {
-    frame: u64,
+    frame: Option<u64>,
     image: Gray,
     thumb: Box<[f32]>,
     corners: Box<[(Vec2, Vec3)]>,
@@ -146,13 +146,127 @@ fn score(a: &[f32], b: &[f32]) -> f32 {
     s.iter().sum()
 }
 
+fn detect(image: &Gray) -> Vec<(f32, usize, usize)> {
+    ranked_corners(
+        image,
+        &FeatureConfig {
+            cell_px: 16,
+            fast_threshold: 8,
+            ..Default::default()
+        },
+        false,
+    )
+}
+
+fn flow_camera(original: &ColorCamera) -> ColorCamera {
+    let mut camera = original.scaled(W as u32, H as u32);
+    // Pixel centres move when averaging a block of input pixels.
+    camera.intrinsics.cx += (W as f32 / original.width as f32 - 1.) * 0.5;
+    camera.intrinsics.cy += (H as f32 / original.height as f32 - 1.) * 0.5;
+    camera
+}
+
 impl PictureSearch {
+    /// RGB and depth keyframes have different spacing. Reproject the closest
+    /// retained surface into each saved camera. Neither timestamp nor frame
+    /// index is unique across sessions. A revived view has no current-session
+    /// index, so a take-back in the new session cannot erase it.
+    pub fn restore(
+        &mut self,
+        pictures: &[crate::RgbKeyframe],
+        frames: &[scancraft_slam::Keyframe],
+    ) {
+        *self = Self::default();
+        for picture in pictures {
+            let pose = picture.sensor_pose;
+            let closest = frames
+                .iter()
+                .filter(|f| f.keyframe && !f.discarded && near(f.pose, pose, VIEW_DEG, VIEW_MM))
+                .min_by(|a, b| {
+                    let distance = |p: Transform| {
+                        p.translation.distance(pose.translation)
+                            + 200. * p.rotation.angle_between(pose.rotation)
+                    };
+                    distance(a.pose).total_cmp(&distance(b.pose))
+                });
+            let Some(frame) = closest else { continue };
+            let Some(rgb) = crate::decode_jpeg(&picture.jpeg) else {
+                continue;
+            };
+            let image = small(&rgb);
+            let features = detect(&image);
+            if features.len() < MIN_PAIRS {
+                continue;
+            }
+            let camera = flow_camera(&picture.camera);
+            let mut z = vec![f32::INFINITY; W * H];
+            let inv = pose.inverse();
+            for (p, _) in frame.sensor_points() {
+                let Some((uv, d)) =
+                    camera.project_sensor(inv.transform_point3(frame.pose.transform_point3(p)))
+                else {
+                    continue;
+                };
+                let (x, y) = (uv.x.round() as i32, uv.y.round() as i32);
+                if (0..W as i32).contains(&x) && (0..H as i32).contains(&y) {
+                    let at = &mut z[y as usize * W + x as usize];
+                    *at = at.min(d);
+                }
+            }
+            let corners: Box<[_]> = features
+                .into_iter()
+                .filter_map(|(_, x, y)| {
+                    let uv = Vec2::new(x as f32, y as f32);
+                    let mut front = f32::INFINITY;
+                    let mut back = 0f32;
+                    // The detector leaves a border around all corners. Reject
+                    // discontinuities and use the measured depth on the ray.
+                    for row in y - 1..=y + 1 {
+                        for &d in &z[row * W + x - 1..=row * W + x + 1] {
+                            if d.is_finite() {
+                                front = front.min(d);
+                                back = back.max(d);
+                            }
+                        }
+                    }
+                    if !front.is_finite() || back - front > 5. {
+                        return None;
+                    }
+                    let center = z[y * W + x];
+                    let d = if center.is_finite() {
+                        center
+                    } else {
+                        (front + back) * 0.5
+                    };
+                    let sensor = camera.color_to_sensor(camera.unproject_color(uv, d));
+                    Some((uv, pose.transform_point3(sensor)))
+                })
+                .take(MAX_CORNERS)
+                .collect();
+            if corners.len() >= MIN_PAIRS {
+                self.insert(None, image, pose, corners);
+            }
+        }
+    }
+
+    /// Missing print can fall back to the full shape sweep. An unfamiliar or
+    /// ambiguous printed side must wait, even when it resembles a known shape.
+    pub fn can_ask(&self, color: Option<&ColorFrame>) -> bool {
+        self.has_print()
+            && color.is_some_and(|c| {
+                c.camera.is_some()
+                    && c.image.width > 0
+                    && c.image.height > 0
+                    && detect(&small(&c.image)).len() >= MIN_PAIRS
+            })
+    }
+
     pub fn clear_queries(&mut self) {
         self.recent.clear();
     }
 
     pub fn forget_from(&mut self, frame: u64) {
-        self.views.retain(|v| v.frame < frame);
+        self.views.retain(|v| v.frame.is_none_or(|i| i < frame));
         self.clear_queries();
     }
 
@@ -187,7 +301,16 @@ impl PictureSearch {
         if corners.len() < MIN_PAIRS {
             return;
         }
-        let image = small(img);
+        self.insert(Some(frame), small(img), pose, corners);
+    }
+
+    fn insert(
+        &mut self,
+        frame: Option<u64>,
+        image: Gray,
+        pose: Transform,
+        corners: Box<[(Vec2, Vec3)]>,
+    ) {
         let thumb = thumbnail(&image);
         let v = View {
             frame,
@@ -256,10 +379,7 @@ impl PictureSearch {
         if !self.has_print() || color.image.width == 0 || color.image.height == 0 {
             return None;
         }
-        let mut camera = color.camera.as_ref()?.scaled(W as u32, H as u32);
-        let k = &mut camera.intrinsics;
-        k.cx += (W as f32 / color.camera.as_ref()?.width as f32 - 1.) * 0.5;
-        k.cy += (H as f32 / color.camera.as_ref()?.height as f32 - 1.) * 0.5;
+        let camera = flow_camera(color.camera.as_ref()?);
         if self.recent.back().is_some_and(|q| q.time >= time) {
             self.clear_queries()
         }
@@ -284,15 +404,7 @@ impl PictureSearch {
         let views = self.neighbours(image)?;
         let a = Pyramid::new(image);
         let b = Pyramid::new(&prev.image);
-        let corners = ranked_corners(
-            image,
-            &FeatureConfig {
-                cell_px: 16,
-                fast_threshold: 8,
-                ..Default::default()
-            },
-            false,
-        );
+        let corners = detect(image);
         // Spend flow on the neighbourhoods of depth-bearing corners only.
         let mut nearby = vec![false; W * H];
         for v in &views {

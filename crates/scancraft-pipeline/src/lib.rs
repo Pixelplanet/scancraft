@@ -1161,7 +1161,7 @@ impl PassPipeline {
         self.deferred_keyframes.clear();
         self.last_fixed = None;
         self.previous_fixed = None;
-        self.color = self.color.take().map(|_| Default::default());
+        self.color = self.color.take().map(|c| c.empty_like());
         self.exported_rgb_keyframes = 0;
         tracker.rollback_capture(start);
         self.start_locating(tracker);
@@ -1183,6 +1183,17 @@ impl PassPipeline {
             self.pose_leads = !self.withhold_pose && p.leads_locating();
             if self.withhold_pose {
                 log::info!("pipeline: the {} pose estimator waits until the tracker has located itself", p.name());
+            }
+        }
+    }
+
+    /// Rebuild the picture index of an earlier session in the kept model's
+    /// coordinates. Same inputs live, on replay and after a project reload.
+    pub fn restore_colour_views(&mut self, tracker: &Tracker, pictures: &[scancraft_color::RgbKeyframe]) {
+        if tracker.is_locating() {
+            if let Some(r) = self.pose.as_mut().and_then(|p| p.picture_return()) {
+                r.search.restore(pictures, tracker.keyframes());
+                r.waiting = None;
             }
         }
     }
@@ -1273,7 +1284,7 @@ impl PassPipeline {
         // ended frame: at its old pose it would be projected onto the new model on Stop, and the
         // selector's last view would skip the first colour frames of the new one. The worker is told to
         // clear the pass's copies.
-        self.color = self.color.take().map(|_| Default::default());
+        self.color = self.color.take().map(|c| c.empty_like());
         self.exported_rgb_keyframes = 0;
         self.still_background_rgb_voided = true;
     }
@@ -1511,7 +1522,13 @@ impl PassPipeline {
         let full_cloud = self.depth.registration_view(&mut geometry);
         let _s = scancraft_core::prof::span("pl.pose");
         let region = self.depth.turntable_region();
-        let hint = self.pose.as_mut().filter(|_| !withheld).and_then(|p| {
+        // Continue has no valid local map yet. An unfamiliar printed side
+        // must wait. Without usable print send the frame through Feature's
+        // sweep and PlaceChecks with neither a colour start nor colour mode.
+        let pictures = self.pose.as_mut().filter(|_| tracker.is_locating()).and_then(|p| p.picture_return());
+        let colour_continue = pictures.is_some();
+        let locate_by_picture = pictures.is_some_and(|r| r.search.can_ask(frame.color.as_ref()));
+        let hint = self.pose.as_mut().filter(|_| !withheld && !colour_continue).and_then(|p| {
             p.set_turntable_region(region.as_ref());
             p.set_turntable_volume(self.depth.turntable_object_volume());
             p.set_object_only(object.is_some());
@@ -1619,7 +1636,7 @@ impl PassPipeline {
         tracker.set_object_only(object.is_some());
         tracker.set_known_print(self.pose.as_ref().and_then(|p| p.known_print()));
         let shape_only = colour_pose && self.pose.as_ref().is_some_and(|p| p.shape_only() && (!tracker.is_locating() || p.locates_by_shape()));
-        tracker.set_frame_context(frame.frame_index, frame.timestamp_ms, colour_pose && !shape_only);
+        tracker.set_frame_context(frame.frame_index, frame.timestamp_ms, colour_pose && !shape_only && (!colour_continue || locate_by_picture));
         let was_locating = tracker.is_locating();
         // Stage S3/S4: arm the joint colour+geometry fit for this frame. The scoping mirrors the
         // S1 switches (review F4): the options act only on plain Color passes without a capture
@@ -1638,7 +1655,9 @@ impl PassPipeline {
         if joint_now {
             tracker.set_colour_constraints(self.pose.as_ref().and_then(|p| p.colour_constraints()));
         }
-        let mut status = if deferred_fixed {
+        let mut status = if locate_by_picture {
+            tracker.skip_frame_as_lost()
+        } else if deferred_fixed {
             self.register_deferred(frame, std::mem::take(&mut geometry), hint.expect("a fixed hint"), tracker)
         } else if waits_for_map {
             tracker.skip_frame_as_lost()
@@ -1677,7 +1696,7 @@ impl PassPipeline {
         // Let normal registration (including the local colour map) have
         // every frame first. A failed search must leave its result intact.
         let mut returned = false;
-        if !was_locating && tracker.has_model() {
+        if (!was_locating || locate_by_picture) && tracker.has_model() {
             if let Some(r) = self.pose.as_mut().and_then(|p| p.picture_return()) {
                 if status.state == TrackingState::Lost {
                     if let Some(lock) = r.ask(frame, &geometry, tracker) {
@@ -1726,13 +1745,16 @@ impl PassPipeline {
                 p.set_decided_surface(tracker.decided_surface());
                 p.observe(frame, &status);
             }
-        } else if withheld && !tracker.is_locating() {
+        } else if (withheld || colour_continue) && !tracker.is_locating() {
+            if let Some(r) = self.pose.as_mut().and_then(|p| p.picture_return()) {
+                r.clear();
+            }
             // Located by the tracker's own geometry: the estimator starts over in its frame.
             self.withhold_pose = false;
             if let Some(p) = self.pose.as_mut() {
                 p.restart();
             }
-        } else if let Some(p) = self.pose.as_mut().filter(|_| !withheld) {
+        } else if let Some(p) = self.pose.as_mut().filter(|_| !withheld && !colour_continue) {
             // A held picture cannot enter the map that must place it.
             let frozen = self.follows.as_ref().is_some_and(|f| f.weak_print && f.trial.is_none());
             if recovery_only || tracker.on_trial() || frozen {
@@ -2664,7 +2686,17 @@ pub fn pipeline_with(config: &ScanConfig, min_mm: f32, max_mm: f32, options: &Pi
         TrackingMode::Color => Some(Box::new(colour_estimator(cg, config, options, min_mm, max_mm))),
     };
     // Color tracking implies colour recording (docs/architecture/scan-sessions.md section 4).
-    let color = (config.color_texture || config.tracking == TrackingMode::Color).then(scancraft_color::ColorRecorder::default);
+    let color = (config.color_texture || config.tracking == TrackingMode::Color).then(|| {
+        if options.colour_geometry.picture_return && config.tracking == TrackingMode::Color && config.light != LightSource::CrossLines {
+            // The texture selector normally skips five degrees plus a
+            // sharpness window. A return needs two views within four degrees.
+            scancraft_color::ColorRecorder::new(scancraft_color::SelectorConfig {
+                min_rotation_rad: 1.25f32.to_radians(), min_translation_mm: 6., window: 1, ..Default::default()
+            })
+        } else {
+            Default::default()
+        }
+    });
     // Marker-placed dense depth (not the marker map capture, which fuses nothing).
     let placed_by_markers = pose.as_ref().is_some_and(|p| p.marker_tracker().is_some()) && options.global_markers != GlobalMarkerStep::CaptureMap;
     let (timing, dense_marker) = match &options.marker_depth {
