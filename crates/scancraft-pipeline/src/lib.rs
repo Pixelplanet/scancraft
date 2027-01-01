@@ -1879,7 +1879,7 @@ impl PassPipeline {
                     // If the pass already turned by at least 20 degrees (whether still pending or
                     // already proven earlier), the turntable turned and then stopped (e.g.
                     // something moved behind the part): take back only keyframes stored since the
-                    // run began, never the turned pass.
+                    // poses began to look wrong, never the turned pass.
                     let mut first_rot: Option<glam::Quat> = None;
                     let turned = tracker.keyframes().iter().filter(|k| !k.discarded).any(|k| {
                         let r0 = *first_rot.get_or_insert(k.pose.rotation);

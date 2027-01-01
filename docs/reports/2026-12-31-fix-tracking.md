@@ -34,7 +34,8 @@ was built.
 - [x] **restart-1**, with the independent review's HIGH finding (a lost picture during a slip left wrong frames in):
   taken back from where the poses began to look wrong, not from the current run.
   `a_keyframe_since_the_last_good_picture_is_taken_back_when_the_poses_stand`,
-  `a_lost_picture_does_not_forget_since_when_the_poses_look_wrong`;
+  `a_lost_picture_does_not_forget_since_when_the_poses_look_wrong` (poses that stand fully; a slip was fixed only
+  after the review, below),
   `a_good_turn_after_a_suspicious_picture_keeps_its_keyframes` guards the other side (passes before and after).
   Both failing tests are unit tests of the notice. The review's numbers (simulated faint vase) were **not** reproduced
   end to end: the scene tried ended as "behind", which already took everything back.
@@ -70,6 +71,23 @@ was built.
   says "Too close"; it needs a new field and new texts.
 - **Left out, not done:** saving-5: hardly any project is affected, and a new key would discard valid object labels. Raise the
   version with the next change of the rule.
+
+## After the review
+
+One finding (medium), it holds: restart-1 was fixed for poses that stand fully, not for a slip. One sampled interval of a
+slip can read as not standing; it cleared the remembered time, and after a restart of the run (lost picture, flow
+reversal, failed samples, old intervals dropping out) the frames stored before stayed fused. Now the time is that of the
+**first suspicious interval since the poses were last proven**, standing or not (`wrong_since`), and only a proof clears
+it: an honest interval, a picture that agrees with the poses, or 20 degrees of turn of the poses. This goes one step
+further than the review's proposal, which would still have lost a frame stored when the uneven interval is the first
+one. When the notice fires did not change.
+
+- Test `an_uneven_interval_of_a_slip_does_not_forget_since_when_the_poses_look_wrong`, both orderings; seen failing
+  before (`taken back []`). Unit test of the notice only: as in the review, no end-to-end run shows this path.
+- `a_good_turn_after_a_suspicious_picture_keeps_its_keyframes` now shows the notice the turned pose as the pipeline
+  does, because the 20 degrees are what clears the time there.
+- **Price:** where the notice fires, up to 20 degrees of good turn before it can be taken back too, if suspicious
+  intervals came during that turn without any proof. To count on real recordings with item 3 below.
 
 ## Found on the way: the colour refill helps less than the plan expected
 

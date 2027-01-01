@@ -228,11 +228,11 @@ struct Hybrid {
     stands: Option<Option<Transform>>,
     /// Device time since when the poses have looked wrong when [`Verdict::Stands`] was raised.
     stands_run_start_ms: Option<u64>,
-    /// Since when (device time and pose of that reference picture) every suspicious interval said
-    /// that the poses stand. A run that starts over, after a lost picture say, proves nothing
-    /// about them, so it stays; a picture that agrees with the poses or a turn of the poses
-    /// clears it.
-    stands_since: Option<(u64, Transform)>,
+    /// The first suspicious interval since the poses were last proven: its reference picture's
+    /// device time and pose. A run that starts over, after a lost picture say, proves nothing about
+    /// them, and neither does one uneven interval of a slip, so it stays. Only a proof clears it:
+    /// an honest interval, a picture that agrees with the poses, or a turn of the poses.
+    wrong_since: Option<(u64, Transform)>,
     /// Device time of the last picture looked at (the colour camera's clock and the frame's).
     picture_ms: Option<u64>,
     looked_ms: u64,
@@ -376,7 +376,7 @@ impl StillBackground {
             h.unproven.clear();
             h.stands = h.stands.map(|_| None);
             h.stands_run_start_ms = None;
-            h.stands_since = None;
+            h.wrong_since = None;
         }
     }
 
@@ -511,12 +511,12 @@ impl StillBackground {
         let at_ms = frame.timestamp_ms;
         let (gap_ms, last_sample_ms) = (self.gap_ms, self.last_sample_ms);
         let h = self.hybrid.as_mut().expect("a Hybrid HD pass");
-        if h.stands_since.is_some_and(|(_, then)| then.rotation.angle_between(pose.rotation).to_degrees() >= HYBRID_TURNS_DEG) {
-            h.stands_since = None;
+        if h.wrong_since.is_some_and(|(_, then)| then.rotation.angle_between(pose.rotation).to_degrees() >= HYBRID_TURNS_DEG) {
+            h.wrong_since = None;
         }
         if let Some(since) = &mut h.stands {
             if since.get_or_insert(pose).rotation.angle_between(pose.rotation).to_degrees() >= HYBRID_TURNS_DEG {
-                (h.follows, h.stands, h.stands_since) = (false, None, None);
+                (h.follows, h.stands, h.wrong_since) = (false, None, None);
                 h.unproven.clear();
                 self.pending_keyframes.clear();
                 self.run = Run::default();
@@ -555,14 +555,14 @@ impl StillBackground {
             }
             Said::Doubt if h.follows => return Verdict::Doubt,
             Said::Agrees { degrees, .. } if h.follows && degrees >= crate::picture_turn::PROVEN_DEG => {
-                (h.follows, h.stands, h.stands_since) = (false, None, None);
+                (h.follows, h.stands, h.wrong_since) = (false, None, None);
                 h.unproven.clear();
                 self.pending_keyframes.clear();
                 self.run = Run::default();
                 return Verdict::InStep;
             }
             Said::Agrees { proven: true, .. } => {
-                h.stands_since = None;
+                h.wrong_since = None;
                 h.unplaced = None;
                 h.unproven.clear();
                 self.pending_keyframes.clear();
@@ -584,7 +584,7 @@ impl StillBackground {
         let run_start = self.run.intervals.first().map(|i| i.start_ms);
         (self.held, self.run) = (false, Run::default());
         let h = self.hybrid.as_mut().expect("a Hybrid HD pass");
-        let run_start = run_start.into_iter().chain(h.stands_since.map(|(ms, _)| ms)).min();
+        let run_start = run_start.into_iter().chain(h.wrong_since.map(|(ms, _)| ms)).min();
         (h.follows, h.stands, h.stands_run_start_ms) = (true, Some(None), run_start);
         Verdict::Stands
     }
@@ -611,7 +611,7 @@ impl StillBackground {
                 self.honest_ms = sample.at_ms;
                 self.pending_keyframes.clear();
                 if let Some(h) = &mut self.hybrid {
-                    h.stands_since = None;
+                    h.wrong_since = None;
                 }
                 self.gap_ms = GAP_HONEST_MS;
             }
@@ -800,11 +800,7 @@ impl StillBackground {
         // otherwise demand so much turn that turning poses look still.
         let least_deg = ((flow_abs / n).min(MATCH_WINDOW_PX) / (FLOW_PER_RADIAN * sample.picture.focal_px())).to_degrees();
         if let Some(h) = &mut self.hybrid {
-            if turned_deg <= HYBRID_STILL_SHARE * least_deg {
-                h.stands_since.get_or_insert((reference.at_ms, reference.pose));
-            } else {
-                h.stands_since = None;
-            }
+            h.wrong_since.get_or_insert((reference.at_ms, reference.pose));
         }
         self.run.intervals.push(Interval {
             at_ms: sample.at_ms,
@@ -1633,10 +1629,10 @@ mod tests {
 
     /// Feeds the stretch from `at_ms` until the notice says the poses stand; `before` sees each
     /// sample number first. Returns the sample number.
-    fn drive_until_stands(sb: &mut StillBackground, at_ms: u64, deg: f32, mut before: impl FnMut(u64, &mut StillBackground)) -> u64 {
+    fn drive_until_stands(sb: &mut StillBackground, at_ms: u64, deg: impl Fn(u64) -> f32, mut before: impl FnMut(u64, &mut StillBackground)) -> u64 {
         for k in 0..30u64 {
             before(k, sb);
-            if matches!(sb.observe_sample(stretch(at_ms + k * 350, k, deg)), Verdict::Alarm { .. }) {
+            if matches!(sb.observe_sample(stretch(at_ms + k * 350, k, deg(k))), Verdict::Alarm { .. }) {
                 sb.raise_stands();
                 return k;
             }
@@ -1651,7 +1647,7 @@ mod tests {
         let mut sb = StillBackground::for_hybrid(200.0, 600.0);
         sb.note_keyframe(1, 10, 900);
         // The first sample is the reference of the first interval.
-        drive_until_stands(&mut sb, 2000, 0.0, |k, sb| {
+        drive_until_stands(&mut sb, 2000, |_| 0.0, |k, sb| {
             if k == 1 {
                 sb.note_keyframe(2, 11, 2100);
             }
@@ -1665,7 +1661,7 @@ mod tests {
     fn a_lost_picture_does_not_forget_since_when_the_poses_look_wrong() {
         let mut sb = StillBackground::for_hybrid(200.0, 600.0);
         sb.note_keyframe(1, 10, 900);
-        drive_until_stands(&mut sb, 2000, 0.0, |k, sb| match k {
+        drive_until_stands(&mut sb, 2000, |_| 0.0, |k, sb| match k {
             2 => sb.note_keyframe(3, 12, 2000 + 2 * 350 - 100),
             3 => assert_eq!(sb.observe_frame(&SensorFrame::new(4, 3000), identity(), None, false), Verdict::Quiet),
             _ => {}
@@ -1686,8 +1682,33 @@ mod tests {
             sb.note_keyframe(k, 10 + k, 2000 + k * 350);
         }
         sb.observe_frame(&SensorFrame::new(9, 4000), identity(), None, false);
-        drive_until_stands(&mut sb, 4000, 25.5, |_, _| {});
+        // The pipeline shows the notice every tracked frame, so it sees the poses' turn.
+        sb.observe_frame(&SensorFrame::new(10, 4000), stretch(4000, 0, 25.5).pose, None, true);
+        drive_until_stands(&mut sb, 4000, |_| 25.5, |_, _| {});
         assert!(sb.take_stands_keyframes(true).is_empty(), "the turned frames stay");
+    }
+
+    /// Slipping poses (a little turn each picture, one picture more) read now as standing, now
+    /// not. A picture that reads as not standing proves nothing: after a lost picture, what was
+    /// stored during the slip is still taken back, whether that picture came before the storing or
+    /// was the first one.
+    #[test]
+    fn an_uneven_interval_of_a_slip_does_not_forget_since_when_the_poses_look_wrong() {
+        // The sample whose interval turns more, and the sample before which a keyframe is stored.
+        for (uneven, stored) in [(3u64, 2u64), (1, 2)] {
+            let mut sb = StillBackground::for_hybrid(200.0, 600.0);
+            sb.note_keyframe(1, 10, 900);
+            let slip = |k: u64| 0.2 * k as f32 + if k >= uneven { 1.1 } else { 0.0 };
+            drive_until_stands(&mut sb, 2000, slip, |k, sb| {
+                if k == stored {
+                    sb.note_keyframe(3, 12, 2000 + k * 350 - 100);
+                }
+                if k == 4 {
+                    assert_eq!(sb.observe_frame(&SensorFrame::new(4, 3300), identity(), None, false), Verdict::Quiet);
+                }
+            });
+            assert_eq!(sb.take_stands_keyframes(true), vec![(3, 12)], "uneven interval {uneven}");
+        }
     }
 
     /// The POP 4's colour camera (1280x1024, f 1565) with the depth of an identical pose.
