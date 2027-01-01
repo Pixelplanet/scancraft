@@ -92,6 +92,17 @@ All are repaired; every test named here fails without its repair, except the two
 | medium: a copy of the print 25 to 75 mm away was neither a neighbour nor a rival | up to four places in that band are fitted too; any fit more than 4° or 25 mm from the answer refuses it | `a_copy_of_the_print_close_by_is_a_rival_too`, `several_places_close_by_are_rivals` |
 | low: a refused picture left the earlier proposal waiting | the proposal goes too | - |
 
+The first form of the rival check refused too much: on the simulator's turntable the evenly placed stickers of the
+platter fit half a turn on as well, and a continued pass found its place only after 116 pictures
+(`a_continued_pass_in_its_volume_keeps_the_frames_without_colour_matches` stored 34 instead of 146). A side now counts
+only if it fits all over the picture: at least 88 % of the answer's corners have one of its own within 12 pixels.
+
+| | copies of a print (8 spacings, 233 pictures) | platter stickers (104 pictures) |
+| --- | --- | --- |
+| matched corners against the answer's | 0.33 to 1.03 | 0.19 to 0.58 |
+| thumbnail score against the answer's | 0.85 to 0.99 | 0.62 to 0.79 |
+| share of the answer's corners with one near by | 0.94 to 1.00 | 0.42 to 0.81 |
+
 On the private recordings (25 replays) nothing that was placed after `d0739fe1` is lost: 586 of 870 and
 316 of 774 pictures of known sides after the two real losses, none wrong, and the good and the dark
 scans row for row the same.

@@ -37,6 +37,11 @@ const RIVALS: usize = 3;
 const RIVAL_POOL: usize = 3;
 /// So many places between the best one and other sides are tried as well.
 const BESIDE: usize = 4;
+/// Another side is as good an explanation only if it fits all over the picture: this share of the
+/// answer's corners has one of its own within so many pixels. Copies of a print reach 0.94 to 1;
+/// the evenly placed stickers of a turntable, half a turn on, 0.81 at most.
+const SAME_PICTURE: f32 = 0.88;
+const SAME_PLACE_PX: f32 = 12.;
 const MOTION_PX: f32 = 0.9 / 2.;
 const ASSOCIATION_PX: f32 = 2. / 2.;
 const MIN_PAIRS: usize = 20;
@@ -467,10 +472,10 @@ impl PictureSearch {
         let (pose, inliers) = fit(&camera, views[near[0]].1, &pairs, &ANSWER)?;
         // A print (and a part) that repeats looks the same from another side, and the better
         // score goes to the side that was seen from nearer by, not to the right one. Nothing in
-        // the picture tells them apart.
+        // the picture tells them apart, unless a part of it fits one side only.
         for rival in rivals {
             let other = self.pairs(&look, &camera, &rival, views).and_then(|p| fit(&camera, views[rival[0]].1, &p, &DOUBT));
-            if other.is_some_and(|(other, _)| !self::near(pose, other, VIEW_DEG, VIEW_MM)) {
+            if other.is_some_and(|(other, fits)| !self::near(pose, other, VIEW_DEG, VIEW_MM) && explains(&fits, &inliers)) {
                 self.ambiguous = true;
                 return None;
             }
@@ -575,6 +580,12 @@ struct Pair {
     tag: usize,
     uv: Vec2,
     corr: Corr,
+}
+
+/// Whether `other` has a corner near nearly every one of `answer`'s.
+fn explains(other: &[(Vec2, Vec3)], answer: &[(Vec2, Vec3)]) -> bool {
+    let there = answer.iter().filter(|(p, _)| other.iter().any(|(q, _)| p.distance(*q) <= SAME_PLACE_PX)).count();
+    there as f32 >= SAME_PICTURE * answer.len() as f32
 }
 
 fn spread(pixels: impl Iterator<Item = Vec2>) -> bool {
