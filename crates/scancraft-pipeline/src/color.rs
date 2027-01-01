@@ -120,7 +120,7 @@ pub struct ColorPoseEstimator {
     /// The config `with_config` was given (the colour-geometry one when its switches are on).
     cg_config: ColorTrackerConfig,
     /// The legacy config (defaults + this pass's depth range). Review finding F4: the
-    /// colour-geometry switches act on NoSupport passes only — with a capture volume set
+    /// colour-geometry switches normally act on NoSupport passes only. In a fresh volume
     /// (cropped/supported turntable) the tracker runs this config exactly, so those passes are
     /// bit-identical to before S1. The ablation (`cg_sxc_ablation_anchor_only_vs_edge_only`)
     /// shows proposal anchoring on a cropped pass only weakens colour (withheld 21 -> 164,
@@ -296,10 +296,10 @@ impl ColorPoseEstimator {
         self.use_shape = self.shape_fallback && !guess && !self.locating && self.volume.is_none() && !self.object_only;
         self.last_record = None;
         self.last_constraints = None;
-        // Review finding F4: the colour-geometry switches act on NoSupport passes only. The
-        // volume is set before every estimate (lib.rs), so this picks the config for this frame:
-        // cropped/supported passes run the legacy config exactly (bit-identical to before S1).
-        self.tracker.config = if self.volume.is_some() { self.legacy_config.clone() } else { self.cg_config.clone() };
+        // Keep the depth crop and require depth for every match in a volume.
+        // Use the joint estimator there only after a v6 continuation.
+        let use_cg = self.volume.is_none() || self.joint_in_volume();
+        self.tracker.config = if use_cg { self.cg_config.clone() } else { self.legacy_config.clone() };
         let color = frame.color.as_ref()?;
         let depth = geometry.depth.as_ref().or(frame.depth.as_ref());
         // Turntable: cut the depth to the capture volume at the predicted pose, so features
@@ -333,9 +333,8 @@ impl ColorPoseEstimator {
             accept: scancraft_color::AcceptEvent::default(),
         });
         // Stage S3 (brief item 1): the frame's matches reach the joint fit with or without a
-        // pose, as long as there are >= 8 of them. Not on a capture-volume pass (the joint
-        // fit is not armed there either - review F4 scoping).
-        if self.joint_export && self.volume.is_none() {
+        // pose, as long as there are >= 8 of them.
+        if self.joint_export && use_cg {
             self.last_constraints = self.tracker.last_constraints();
         }
         if self.use_shape {
@@ -500,6 +499,10 @@ impl PoseEstimator for ColorPoseEstimator {
     fn set_outer(&mut self, tracker: &Tracker) {
         self.shape_holds = tracker.shape_holds();
         self.lost = tracker.lost_frames() > 0;
+    }
+
+    fn joint_in_volume(&self) -> bool {
+        self.joint_export && !self.object_only && self.pictures.as_ref().is_some_and(|r| r.continued)
     }
 
     fn joint_enabled(&self, turntable: bool) -> bool {

@@ -5,6 +5,8 @@ use scancraft_color::picture_return::{PictureSearch, Proposal};
 
 #[derive(Default)]
 pub struct PictureReturn {
+    /// Set only after a continued session has located in the kept model.
+    pub continued: bool,
     pub search: PictureSearch,
     pub waiting: Option<Proposal>,
 }

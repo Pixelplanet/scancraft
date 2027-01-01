@@ -222,3 +222,56 @@ fn continue_repeated_labels_stays_locating() {
     let (mut map, pictures) = session(&motion, 137);
     resume(&mut map, &pictures, &motion, 121, 16, false);
 }
+
+#[test]
+fn continued_colour_keeps_joint_evidence_inside_the_pass_volume() {
+    use scancraft_pipeline::{
+        pipeline_with, turntable::infer_pass_region, ColourGeometryOptions, PipelineOptions,
+    };
+    let (config, mut motion) = scene(false);
+    motion.still_things = &[];
+    let (mut map, pictures) = session(&motion, 36);
+    // Stand in for a saved volume. Only use the kept model to measure it.
+    let region = infer_pass_region(&map, &Default::default()).expect("volume from first session");
+    let options = PipelineOptions {
+        turntable_pass_region: Some(region),
+        colour_geometry: ColourGeometryOptions::for_capture_version(6).unwrap(),
+        leave_out_still: true,
+        ..Default::default()
+    };
+    let mut pipe = pipeline_with(&config, 80., 228., &options).unwrap();
+    pipe.force_turntable_no_support(None);
+    assert!(map.begin_locating());
+    pipe.start_locating(&map);
+    pipe.restore_colour_views(&map, &pictures);
+    let mut worst = (0f32, 0f32);
+    let (mut placed, mut joint, mut fused) = (0, 0, 0);
+    for step in 1..=28 {
+        let i = step + 3;
+        let mut f = MockDevice::scan_frame(&config, &motion, i);
+        f.frame_index = step;
+        f.timestamp_ms = motion.period_ms * step;
+        f.color.as_mut().unwrap().timestamp_ms = f.timestamp_ms;
+        let status = pipe.process(&f, &mut map).unwrap();
+        if map.is_locating() {
+            assert!(status.keyframe.is_none());
+            continue;
+        }
+        assert!(pipe.turntable_object_region().is_some());
+        if status.state != TrackingState::Lost {
+            let (deg, mm) = errors(&config, &motion, i, status.current_pose);
+            worst = (worst.0.max(deg), worst.1.max(mm));
+            assert!(deg <= 3. && mm <= 15., "wrong at {i}: {deg} deg {mm} mm");
+            placed += 1;
+            fused += usize::from(status.keyframe.is_some());
+            joint += usize::from(
+                map.last_fit()
+                    .joint
+                    .as_ref()
+                    .is_some_and(|fit| fit.colour_support >= 8),
+            );
+        }
+    }
+    eprintln!("pass volume: placed {placed}, joint {joint}, stored {fused}, worst {worst:?}");
+    assert!(joint >= 20 && fused > 0);
+}

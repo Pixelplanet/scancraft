@@ -20,7 +20,7 @@ Budget 60 MB for 400 views, 25 ms per lost picture on one core, median tracking 
 - [x] Lost Color tracking with surface and second-picture checks
 - [x] Ordinary tracking first on short losses (2b)
 - [x] Continue Pass and project reload
-- [ ] Joint fit after Continue Pass
+- [x] Joint fit after Continue Pass
 
 ## Search
 
@@ -62,3 +62,7 @@ The previous texture selector skipped 5° plus a sharpness window. Dense v6 Colo
 Printed vase, 137 pictures in session one. Half and quarter turns placed picture 4, worst 0.53° / 1.40 mm and 0.36° / 0.93 mm. The unseen side waited until picture 43 (three steps past the start of the known arc), worst 0.19° / 0.40 mm. Save, reload and rebuild gave the same first placements and error bounds. Nothing stored during location. The plain vase stayed locating for 10 pictures with and without saved RGB. Four equal labels stayed locating for 16. The repeated labels yielded no proposal. The 4° neighbour limit required closer saved views on the printed scene.
 
 On real captures repeat the sticker scoring above, including the single failure and the jar with long gaps. Check Continue Pass live and after reload for the 177° jar and the controller errors of 64–72° and 134–142°. Count wrong stored frames, refused known sides, delays and subsequent losses. Measure timing and project growth with full-resolution JPEGs.
+
+## Joint fit after Continue Pass
+
+Measured the pass volume from 36 stored vase views, passed it into a new 28-picture session and checked against simulator truth. Before the change 25 placed, 24 stored, zero joint fits, worst 0.553° and 1.102 mm. With v6 the same 25 placed, all 24 stored frames had joint support (at least eight color observations), worst 0.352° and 0.699 mm. The first placement only locks. After location the estimator uses its joint settings and sends matches to the solver inside the volume. Keep the crop and depth requirement. Fresh supported passes, object masks and older versions retain their previous scope. Check this on real cropped passes, especially with weak print.

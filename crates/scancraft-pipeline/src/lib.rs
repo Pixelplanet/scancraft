@@ -523,6 +523,7 @@ pub trait PoseEstimator: Send {
     /// ([`Tracker::set_shape_must_hold`]).
     fn shape_must_hold(&self) -> bool { false }
     fn joint_enabled(&self, _turntable: bool) -> bool { false }
+    fn joint_in_volume(&self) -> bool { false }
 
     /// The frame's colour matches for the joint fit (stage S3): `Some` when the last estimate
     /// handed over matches (with or without a pose). Default: none.
@@ -1638,12 +1639,10 @@ impl PassPipeline {
         let shape_only = colour_pose && self.pose.as_ref().is_some_and(|p| p.shape_only() && (!tracker.is_locating() || p.locates_by_shape()));
         tracker.set_frame_context(frame.frame_index, frame.timestamp_ms, colour_pose && !shape_only && (!colour_continue || locate_by_picture));
         let was_locating = tracker.is_locating();
-        // Stage S3/S4: arm the joint colour+geometry fit for this frame. The scoping mirrors the
-        // S1 switches (review F4): the options act only on plain Color passes without a capture
-        // volume, so supported/cropped passes and every other mode stay bit-identical. Scope
-        // Turntable needs the turntable state (the plan's rule); scope All reaches handheld
-        // Color passes too.
-        let joint_reaches = colour_pose && !was_locating && object.is_none() && self.depth.turntable_object_volume().is_none();
+        // A continued Color session can keep its joint fit when it adopts
+        // the pass's volume. Fresh cropped passes retain their original scope.
+        let joint_reaches = colour_pose && !was_locating && object.is_none()
+            && (self.depth.turntable_object_volume().is_none() || self.pose.as_ref().is_some_and(|p| p.joint_in_volume()));
         let joint_now = joint_reaches
             && self.pose.as_ref().is_some_and(|p| p.joint_enabled(self.turntable_state().is_some()));
         tracker.set_joint_colour(joint_now);
@@ -1713,6 +1712,9 @@ impl PassPipeline {
         if was_locating {
             if !tracker.is_locating() {
                 self.depth.note_located(status.current_pose);
+                if let Some(r) = self.pose.as_mut().and_then(|p| p.picture_return()) {
+                    r.continued = true;
+                }
             } else {
                 self.depth.note_locating_frame(tracker.has_locate_candidate(), tracker.locate_sweep_frames());
             }
