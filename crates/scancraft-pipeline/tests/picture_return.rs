@@ -697,3 +697,49 @@ fn a_round_part_stays_refused_when_the_shape_is_asked_too() {
     motion.texture_cell_mm = 38. * std::f32::consts::TAU / 36.;
     refused(&motion, 137, 70);
 }
+
+/// A continued pass inside its turntable volume tracks a healthy scene as the first session did:
+/// where a frame has no colour matches and its shape holds the turn, the joint fit has nothing to
+/// add, and it used to follow or drop such frames (join review, 2027-01-01).
+#[test]
+fn a_continued_pass_in_its_volume_keeps_the_frames_without_colour_matches() {
+    use scancraft_driver::{mock::MockMotion, ScanConfig};
+    let config = ScanConfig { tracking: scancraft_driver::TrackingMode::Color, turntable_mode: scancraft_driver::TurntableMode::TurntableContinuous, ..Default::default() };
+    let motion = MockMotion::default();
+    let mut options = scancraft_pipeline::PipelineOptions { colour_geometry: scancraft_pipeline::ColourGeometryOptions::for_capture_version(6).unwrap(), ..Default::default() };
+    let build = |options: &_| scancraft_pipeline::pipeline_with(&config, 250., 500., options).unwrap();
+    let mut pipe = build(&options);
+    let mut map = tracker();
+    for i in 1..=300 {
+        pipe.process(&MockDevice::scan_frame(&config, &motion, i), &mut map).unwrap();
+    }
+    map.flush();
+    let pictures = pipe.rgb_keyframes().to_vec();
+    options.turntable_pass_region = pipe.turntable_object_region();
+    assert!(options.turntable_pass_region.is_some());
+    let mut pipe = build(&options);
+    assert!(map.begin_locating());
+    pipe.start_locating(&map);
+    pipe.restore_colour_views(&map, &pictures);
+    let base = MockDevice::scan_truth(&config, &motion, 1).inverse();
+    let (mut stored, mut lost) = (0, 0);
+    for step in 0..150u64 {
+        let mut frame = MockDevice::scan_frame(&config, &motion, 301 + step);
+        (frame.frame_index, frame.timestamp_ms) = (step + 1, motion.period_ms * (step + 1));
+        frame.color.as_mut().unwrap().timestamp_ms = frame.timestamp_ms;
+        let status = pipe.process(&frame, &mut map).unwrap();
+        if map.is_locating() {
+            continue;
+        }
+        if status.state == TrackingState::Lost {
+            lost += 1;
+        } else if status.keyframe.is_some() {
+            let at = MockDevice::scan_truth(&config, &motion, 301 + step);
+            let mm = status.current_pose.translation.distance(base.transform_point3(at.translation));
+            assert!(mm <= 6., "wrong at {step}: {mm} mm");
+            stored += 1;
+        }
+    }
+    eprintln!("stored {stored}, lost {lost}");
+    assert!(lost == 0 && stored >= 145, "stored {stored}, lost {lost}");
+}

@@ -1656,6 +1656,7 @@ impl PassPipeline {
         let joint_now = joint_reaches
             && self.pose.as_ref().is_some_and(|p| p.joint_enabled(self.turntable_state().is_some()));
         tracker.set_joint_colour(joint_now);
+        tracker.set_joint_needs_matches(joint_now && self.depth.turntable_object_volume().is_some());
         tracker.set_joint_return(joint_now && self.pose.as_ref().is_some_and(|p| p.joint_return()));
         tracker.set_shape_must_hold(shape_only && self.pose.as_ref().is_some_and(|p| p.shape_must_hold()));
         // Only where the colour matches reach the tracker: elsewhere it could never say yes, and one
