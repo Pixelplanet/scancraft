@@ -137,6 +137,8 @@ fn a_restore_into_an_undone_world_takes_that_worlds_pictures() {
     let dir = temp_dir("restore-undone-world");
     let mut app = recording_app(&dir);
     let (id, old) = emptied_pass(&mut app);
+    // (The simulator stamps both captures' pictures alike: these are told apart by hand.)
+    app.passes.iter_mut().find(|p| p.id == id).unwrap().rgb_keyframes.iter_mut().for_each(|k| k.timestamp_ms += 1_000_000);
     let old_pictures = pictures(&app, id);
     continue_pass(&mut app, id, 12);
     let start = world_start(&app, id);
