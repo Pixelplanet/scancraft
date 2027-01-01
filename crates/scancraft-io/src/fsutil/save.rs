@@ -44,7 +44,7 @@ use crate::lock::{project_lock_held, Liveness, Owner};
 use crate::IoError;
 
 use super::{
-    after_op, civil_utc, format_bytes, full_drive, full_drive_text, held_by_test, is_safe_relative, mtime_ns, op_hook, own_save_path, rel_string, remove_waiting,
+    after_op, civil_utc, format_bytes, full_drive, full_drive_text, free_text, held_by_test, is_safe_relative, mtime_ns, op_hook, own_save_path, rel_string, remove_waiting,
     rename_noreplace, rename_replace, save_root_key, sha256_file, unix_now,
 };
 
@@ -1138,7 +1138,10 @@ pub(crate) fn set_aside_is_expendable(dir: &Path) -> bool {
 
 /// The error `e` of a save that failed before it replaced anything, with what a full drive means
 /// added when that was the cause (save-core-2). The leftover folders of earlier interrupted saves
-/// that can be deleted ([`set_aside_is_expendable`]) are named, each with its size.
+/// that can be deleted ([`set_aside_is_expendable`]) are named, each with its size. A `root`
+/// that is a bundle's working folder is not what the user chose to save to: the sentence names
+/// the folder the working folders are in, and gives no Save As advice (another place for a
+/// bundle is written through the same folder).
 fn full_drive_sentence(root: &Path, e: String) -> String {
     if !full_drive() {
         return e;
@@ -1158,7 +1161,14 @@ fn full_drive_sentence(root: &Path, e: String) -> String {
     } else {
         format!(" The folder{} {} can be deleted to free room.", if leftovers.len() == 1 { "" } else { "s" }, leftovers.join(", "))
     };
-    format!("{e}. {}", full_drive_text(root, "the whole project", "The project on disk is unchanged", &leftovers))
+    if root.join(crate::workdir::STATE_FILE).is_file() {
+        // The parent: a new bundle's own working folder is removed again after the failure.
+        let folders = root.parent().unwrap_or(root).display();
+        let free = free_text(root);
+        return format!("{e}. The drive is full: a bundle's project is first written into ScanCraft's working folders in {folders}, and {free}. No bundle was written.{leftovers} Free some room on that drive.");
+    }
+    // Asked before anything was swapped in: what is there now is what was there before.
+    format!("{e}. {}", full_drive_text(root, "project", crate::project::is_project(root), &leftovers))
 }
 
 /// The bytes of every file under `dir` (for save-core-2's message).

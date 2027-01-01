@@ -360,8 +360,7 @@ fn zip_error(path: &Path, e: ZipError) -> IoError {
 fn on_full_drive(e: IoError, dest: &Path, dest_dir: &Path) -> IoError {
     match e {
         IoError::Io(e) if e.kind() == io::ErrorKind::StorageFull => {
-            let unchanged = if dest.exists() { "The bundle on disk is unchanged" } else { "No bundle was written" };
-            let text = fsutil::full_drive_text(dest_dir, "the whole bundle", unchanged, "");
+            let text = fsutil::full_drive_text(dest_dir, "bundle", dest.exists(), "");
             IoError::Io(io::Error::new(io::ErrorKind::StorageFull, format!("{e}. {text}")))
         }
         e => e,

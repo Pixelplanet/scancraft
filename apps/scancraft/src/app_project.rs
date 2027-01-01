@@ -809,7 +809,7 @@ fn with_full_drive(text: String, kind: std::io::ErrorKind, to: &std::path::Path,
     }
     let free = free_space(to).map_or_else(|_| "its free room could not be read".to_string(), |f| format!("{} is free there now", format_bytes(f)));
     let elsewhere = if into_working_folder { "" } else { " or use Save As… on another drive" };
-    format!("{text}. The drive is full: these files are copied there before the project is saved, and {free}. Free some room on that drive{elsewhere}.")
+    format!("{text}. The drive is full: these files are copied into {} before the project is saved, and {free}. Free some room on that drive{elsewhere}.", to.display())
 }
 
 /// The text of a failed copy of pass folders or recordings into `to` that stops the save.
@@ -4151,6 +4151,8 @@ mod note_tests {
             assert!(err.contains("No space left"), "the original error is kept: {err}");
             assert!(err.contains("The drive is full"), "{err}");
             assert!(err.contains("is free"), "{err}");
+            let named = format!("copied into {}", to.display());
+            assert!(err.contains(&named), "the folder on the full drive is named: {err}");
             // Another place for the project helps only when the copy went to the project.
             assert_eq!(err.contains("Save As"), !into_working_folder, "{err}");
             assert_eq!(std::fs::read(staging.join("pass-1/raw.bin")).unwrap(), b"the recording", "the original stays");

@@ -1462,6 +1462,24 @@
         let _ = fs::remove_dir_all(&root);
     }
 
+    /// save-core-2: a first save has no old project, so the sentence speaks of neither one nor
+    /// of room for two copies.
+    #[test]
+    fn a_first_save_on_a_full_drive_claims_no_old_project() {
+        let root = temp("full-drive-first");
+        crate::fsutil::fail_writes_after(Some(0));
+        let result = save_new(&root);
+        crate::fsutil::fail_writes_after(None);
+        let err = result.expect_err("the save fails on the full drive");
+        assert!(err.contains("drive is full"), "{err}");
+        assert!(err.contains("is free"), "{err}");
+        assert!(err.contains("No project was written"), "{err}");
+        assert!(err.contains("Save As"), "{err}");
+        assert!(!err.contains("the old one"), "{err}");
+        assert!(!err.contains("on disk is unchanged"), "{err}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
     /// Finding E (run 5): the swap re-reads a place's old content only when its stamp may have
     /// changed since the record. On a file system with sub-second time stamps an exactly
     /// unchanged stamp (same length, same modification time) proves the content is unchanged, so

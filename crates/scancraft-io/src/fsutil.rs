@@ -78,12 +78,23 @@ pub(crate) fn full_drive() -> bool {
     FULL_DRIVE.with(std::cell::Cell::get)
 }
 
-/// What a save that ran out of room says after the system's text (save-core-2): why it needed
-/// room for two copies of `what`, how much is free on the drive of `dir`, that the old copy is
-/// `unchanged`, and what to do. `more` goes before the advice.
-pub(crate) fn full_drive_text(dir: &Path, what: &str, unchanged: &str, more: &str) -> String {
-    let free = free_space(dir).map_or_else(|_| "its free room could not be read".to_string(), |f| format!("{} is free there now", format_bytes(f)));
-    format!("The drive is full: a save writes {what} a second time before it replaces the old one, so it needs room for two copies, and {free}. {unchanged}.{more} Free some room on this drive or use Save As… on another drive.")
+/// What a save that ran out of room says after the system's text (save-core-2), about the
+/// `thing` ("project" or "bundle") it was writing into `dir`: how much is free on that drive and
+/// what to do. With an `old` copy there, also why the save needed room for two and that the old
+/// one is unchanged; a first save has no old one to speak of. `more` goes before the advice.
+pub(crate) fn full_drive_text(dir: &Path, thing: &str, old: bool, more: &str) -> String {
+    let free = free_text(dir);
+    let what = if old {
+        format!("a save writes the whole {thing} a second time before it replaces the old one, so it needs room for two copies, and {free}. The {thing} on disk is unchanged.")
+    } else {
+        format!("there is not enough room on it for the {thing}, and {free}. No {thing} was written.")
+    };
+    format!("The drive is full: {what}{more} Free some room on this drive or use Save As… on another drive.")
+}
+
+/// How much is free on the drive of `dir`, as a part of a sentence.
+pub(crate) fn free_text(dir: &Path) -> String {
+    free_space(dir).map_or_else(|_| "its free room could not be read".to_string(), |f| format!("{} is free there now", format_bytes(f)))
 }
 
 /// The key of a project folder in the per-root lock registry: the canonical path when it can be

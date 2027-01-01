@@ -1134,6 +1134,56 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// save-core-2: a bundle's project is saved into its working folder first. When that drive
+    /// is full, the drive the user chose may have room: the sentence names the folder of the
+    /// working folders and does not send them to another drive, which is written the same way.
+    #[test]
+    fn a_full_drive_under_the_working_folder_names_that_folder_and_no_save_as() {
+        let dir = temp("work-folder-full");
+        let bundle_path = sample_bundle(&dir);
+        let root = dir.join("root");
+        let (project, keyframes) = crate::project::load_project(&dir.join("Bracket")).unwrap();
+        // An opened bundle, and a new one from Save as Bundle….
+        let opened = WorkFolder::open(&bundle_path, &root).unwrap();
+        let new = WorkFolder::create(&dir.join("New part.scancraftz"), &root).unwrap();
+        for work in [&opened, &new] {
+            fsutil::fail_writes_after(Some(0));
+            // As the app saves it: the project's files as one set.
+            let result = fsutil::save_set(work.dir(), || Ok("Part.scancraft".to_string()), || {
+                crate::project::save_project(work.dir(), &project, &keyframes).map_err(|e| e.to_string())
+            });
+            fsutil::fail_writes_after(None);
+            let err = result.expect_err("the save fails on the full drive");
+            assert!(err.contains("drive is full"), "{err}");
+            let folders = format!("working folders in {},", work.dir().parent().unwrap().display());
+            assert!(err.contains(&folders), "the folder on the full drive is named: {err}");
+            assert!(err.contains("is free"), "{err}");
+            assert!(err.contains("No bundle was written"), "{err}");
+            assert!(!err.contains("Save As"), "{err}");
+            assert!(!err.contains("project on disk"), "{err}");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The first write of a new bundle's ZIP on a full drive: there is no old bundle to speak of.
+    #[test]
+    fn a_new_bundle_on_a_full_drive_claims_no_old_one() {
+        let dir = temp("work-new-full");
+        let dest = dir.join("New part.scancraftz");
+        let mut work = WorkFolder::create(&dest, &dir.join("root")).unwrap();
+        sample_project(work.dir());
+        work.project_written().unwrap();
+        fsutil::fail_writes_after(Some(100));
+        let result = work.save(&BundleContents::default());
+        fsutil::fail_writes_after(None);
+        let err = result.expect_err("the save fails on the full drive").to_string();
+        assert!(err.contains("drive is full"), "{err}");
+        assert!(err.contains("No bundle was written"), "{err}");
+        assert!(!err.contains("the old one"), "{err}");
+        assert!(!dest.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn a_new_bundle_is_written_from_a_created_folder() {
         let dir = temp("create");
