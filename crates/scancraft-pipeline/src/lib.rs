@@ -505,6 +505,9 @@ pub trait PoseEstimator: Send {
     /// Reset the local map. True if the current observation can seed it.
     fn restart_at_picture(&mut self) -> bool { false }
     fn picture_return(&mut self) -> Option<&mut picture_return::PictureReturn> { None }
+    /// In-pass search and whether the surface must carry the next step on its own.
+    /// A Feature pass still locates a continued session by shape.
+    fn lost_picture_return(&mut self) -> Option<(&mut picture_return::PictureReturn, bool)> { None }
 
     /// True if this estimator's strong poses come from colour features (which can
     /// lock onto the static background): turntable capture gates such fixed poses
@@ -1282,7 +1285,7 @@ impl PassPipeline {
     /// belong to the scene that ended.
     fn start_over(&mut self, tracker: &mut Tracker) {
         tracker.mark_world_start();
-        if let Some(r) = self.pose.as_mut().and_then(|p| p.picture_return()) {
+        if let Some((r, _)) = self.pose.as_mut().and_then(|p| p.lost_picture_return()) {
             *r = Default::default();
         }
         self.depth.restart_region_search();
@@ -1311,7 +1314,7 @@ impl PassPipeline {
         }
         let kept = tracker.keyframes().iter().any(|k| !k.discarded);
         if let (true, Some(&(first, _)), Some(c)) = (kept, taken.first(), self.color.as_mut()) {
-            if let Some(r) = self.pose.as_mut().and_then(|p| p.picture_return()) {
+            if let Some((r, _)) = self.pose.as_mut().and_then(|p| p.lost_picture_return()) {
                 r.waiting = None;
             }
             self.still_background_pictures.extend(c.forget_from(first));
@@ -1710,9 +1713,11 @@ impl PassPipeline {
         // every frame first. A failed search must leave its result intact.
         let mut returned = false;
         if (!was_locating || locate_by_picture) && tracker.has_model() {
-            if let Some(r) = self.pose.as_mut().and_then(|p| p.picture_return()) {
-                if status.state == TrackingState::Lost {
-                    if let Some(lock) = r.ask(frame, &geometry, tracker) {
+            if let Some((r, feature)) = self.pose.as_mut().and_then(|p| p.lost_picture_return()) {
+                // A held frame cannot start or confirm a Feature return.
+                let held = !fuse || tracker.on_trial() || self.follows.as_ref().is_some_and(|f| f.weak_print);
+                if status.state == TrackingState::Lost && !(feature && held) {
+                    if let Some(lock) = r.ask(frame, &geometry, tracker, feature) {
                         status = lock;
                         returned = true;
                     } else {
@@ -2563,7 +2568,7 @@ fn colour_estimator(cg: ColourGeometryOptions, config: &ScanConfig, options: &Pi
         tracker_config.landmark_depths = !cg.given_depths && config.turntable_mode.is_turntable();
     }
     let mut estimator = color::ColorPoseEstimator::with_config(min_mm, max_mm, tracker_config);
-    if options.colour_geometry.picture_return && config.tracking == TrackingMode::Color {
+    if options.colour_geometry.picture_return && (config.tracking == TrackingMode::Color || feature_with_pictures(config)) {
         estimator.pictures = Some(Default::default());
         estimator.tracker.remember_sides();
     }

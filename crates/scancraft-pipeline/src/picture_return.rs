@@ -72,6 +72,7 @@ impl PictureReturn {
         frame: &SensorFrame,
         geometry: &FrameGeometry,
         tracker: &mut Tracker,
+        feature: bool,
     ) -> Option<TrackingStatus> {
         let _span = scancraft_core::prof::span("color.picture_return");
         let color = frame.color.as_ref();
@@ -92,12 +93,11 @@ impl PictureReturn {
             .waiting
             .as_ref()
             .is_some_and(|first| answer.confirms(first));
-        let status = tracker.register_picture_return(
-            &geometry.cloud,
-            geometry.depth.as_ref(),
-            Some(answer.pose),
-            confirmed,
-        );
+        let status = if feature {
+            tracker.register_feature_return(&geometry.cloud, geometry.depth.as_ref(), answer.pose, confirmed)
+        } else {
+            tracker.register_picture_return(&geometry.cloud, geometry.depth.as_ref(), Some(answer.pose), confirmed)
+        };
         if status.state == TrackingState::Tracking {
             self.clear();
             return Some(status);
