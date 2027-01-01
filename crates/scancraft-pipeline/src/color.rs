@@ -629,6 +629,15 @@ impl PoseEstimator for ColorPoseEstimator {
         self.map_lost = false;
     }
 
+    fn start_over(&mut self) {
+        self.restart();
+        self.tracker.forget_sides();
+    }
+
+    fn forget_sides_from(&mut self, first_frame_index: u64) {
+        self.tracker.forget_sides_from(first_frame_index);
+    }
+
     fn forget_from(&mut self, first_frame_index: u64) {
         self.previous_anchor = false;
         self.print_established = false;
@@ -745,6 +754,29 @@ mod tests {
         e.observe(&colour_frame(10), &placed(Transform::default()));
         assert_eq!(e.tracker.keyframe_count(), 1, "fixture supplies a usable colour observation");
         e
+    }
+
+    #[test]
+    fn remembered_sides_outlive_a_restart_but_not_the_model() {
+        let seen = || {
+            let mut e = seeded();
+            e.tracker.reset();
+            e.tracker.remember_sides();
+            e.estimate(&colour_frame(10), &FrameGeometry::default(), &Transform::default());
+            e.observe(&colour_frame(10), &placed(Transform::default()));
+            assert_eq!(e.tracker.sides(), Some(1));
+            e
+        };
+        let mut e = seen();
+        e.restart();
+        assert_eq!(e.tracker.sides(), Some(1), "the pass is lost, not its model");
+        e.forget_sides_from(11);
+        assert_eq!(e.tracker.sides(), Some(1));
+        e.forget_sides_from(10);
+        assert_eq!(e.tracker.sides(), Some(0));
+        let mut e = seen();
+        e.start_over();
+        assert_eq!(e.tracker.sides(), Some(0));
     }
 
     #[test]

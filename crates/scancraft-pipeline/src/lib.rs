@@ -568,6 +568,12 @@ pub trait PoseEstimator: Send {
     /// The tracker located itself without this estimator: drop whatever was built in a frame of
     /// its own and start over in the tracker's frame.
     fn restart(&mut self) {}
+    /// The pass starts over on a new model: nothing seen before belongs to it.
+    fn start_over(&mut self) {
+        self.restart();
+    }
+    /// The pass goes on, but what was placed at sensor `first_frame_index` and later was wrong.
+    fn forget_sides_from(&mut self, _first_frame_index: u64) {}
     /// Forgets what this estimator placed at sensor `first_frame_index` and later. Estimators
     /// without frame-tagged state start over; colour tracking overrides this to keep its earlier
     /// views and pass-level state.
@@ -1280,7 +1286,7 @@ impl PassPipeline {
         }
         self.depth.restart_region_search();
         if let Some(p) = self.pose.as_mut() {
-            p.restart();
+            p.start_over();
         }
         // The tracker's world frame starts over, so every colour keyframe taken so far belongs to the
         // ended frame: at its old pose it would be projected onto the new model on Stop, and the
@@ -1307,6 +1313,9 @@ impl PassPipeline {
             if let Some(r) = self.pose.as_mut().and_then(|p| p.picture_return()) {
                 r.search.forget_from(first);
                 r.waiting = None;
+            }
+            if let Some(p) = self.pose.as_mut() {
+                p.forget_sides_from(first);
             }
             self.still_background_pictures.extend(c.forget_from(first));
             self.exported_rgb_keyframes = self.exported_rgb_keyframes.min(c.keyframes().len());
@@ -2550,6 +2559,7 @@ fn colour_estimator(cg: ColourGeometryOptions, config: &ScanConfig, options: &Pi
     let mut estimator = color::ColorPoseEstimator::with_config(min_mm, max_mm, tracker_config);
     if options.colour_geometry.picture_return && config.tracking == TrackingMode::Color {
         estimator.pictures = Some(Default::default());
+        estimator.tracker.remember_sides();
     }
     estimator.set_joint_export(cg.joint, cg.scope == ColourGeometryScope::All);
     estimator.shape_fallback = cg.joint && cg.shape_fallback;
@@ -2905,6 +2915,17 @@ mod tests {
         assert!(ColourGeometryOptions::parse("picture-return").unwrap().picture_return);
         assert_eq!(ColourGeometryOptions::for_capture_version(6).unwrap(), ColourGeometryOptions { picture_return: true, ..v5 });
         assert!(ColourGeometryOptions::for_capture_version(7).is_err(), "an unknown version must not replay as off");
+    }
+
+    #[test]
+    fn only_passes_with_the_picture_return_remember_their_sides() {
+        let config = ScanConfig { tracking: TrackingMode::Color, ..Default::default() };
+        for version in 0..=6 {
+            let cg = ColourGeometryOptions::for_capture_version(version).unwrap();
+            let options = PipelineOptions { colour_geometry: cg, ..Default::default() };
+            let estimator = super::colour_estimator(cg, &config, &options, 150.0, 600.0);
+            assert_eq!(estimator.tracker.sides().is_some(), version == 6, "version {version}: an old recording replays as it was scanned");
+        }
     }
 
     #[test]

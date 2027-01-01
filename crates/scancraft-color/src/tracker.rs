@@ -357,6 +357,12 @@ pub struct ColorTracker {
     keyframes: VecDeque<TrackKeyframe>,
     /// See [`keep_print`](Self::keep_print).
     print: Option<Vec<std::sync::Arc<TrackKeyframe>>>,
+    /// See [`remember_sides`](Self::remember_sides).
+    sides: Option<Vec<Arc<TrackKeyframe>>>,
+    /// How many of them, from the front, are older than the last return.
+    old_sides: usize,
+    /// The remembered views the last estimate was matched with, after the keyframes.
+    beside: Vec<Arc<TrackKeyframe>>,
     camera: Option<ColorCamera>,
     next_keyframe_id: u32,
     landmarks: Landmarks,
@@ -442,6 +448,9 @@ impl ColorTracker {
             config,
             keyframes: VecDeque::new(),
             print: None,
+            sides: None,
+            old_sides: 0,
+            beside: Vec::new(),
             camera: None,
             next_keyframe_id: 0,
             landmarks: Landmarks::default(),
@@ -618,9 +627,10 @@ impl ColorTracker {
         // observation. Prefer the lowest descriptor distance (see `older_match_margin`), newest
         // view on ties.
         let mut best: Vec<Option<(u32, usize, usize)>> = vec![None; obs.features.len()];
+        self.beside = self.old_sides_near(predicted);
         let first_kf = self.keyframes.len().saturating_sub(self.config.match_keyframes);
-        for ki in (first_kf..self.keyframes.len()).rev() {
-            let kf = &self.keyframes[ki];
+        for ki in (first_kf..self.keyframes.len()).rev().chain(self.keyframes.len()..self.keyframes.len() + self.beside.len()) {
+            let kf = self.view(ki);
             for (qi, ti, d) in match_features(&obs.features, &kf.features, self.config.max_hamming, self.config.ratio, |_, _| true) {
                 if (!require_depth || obs.points[qi].is_some()) && best[qi].is_none_or(|(old, _, _)| d < old + self.config.older_match_margin) {
                     best[qi] = Some((best[qi].map_or(d, |(o, _, _)| o.min(d)), ti, ki));
@@ -631,7 +641,7 @@ impl ColorTracker {
         let mut corrs = Vec::new();
         for (qi, hit) in best.into_iter().enumerate() {
             let Some((_, ti, ki)) = hit else { continue };
-            let kf = &self.keyframes[ki];
+            let kf = self.view(ki);
             let surface = kf.world[ti];
             let mut landmark = kf.landmarks.get(ti).copied();
             let (offset, depth_sigma) = landmark.map_or((0.0, 0.0), |l| self.landmarks.belief(&l));
@@ -788,6 +798,7 @@ impl ColorTracker {
             return;
         };
         self.remember_print(&obs, pose, frame_index);
+        self.remember_side(&obs, pose, frame_index);
         // S0 diagnostics: how far the final pose sits from the colour proposal, about the
         // pending observation's pivot (NaN without a proposal).
         let dev = match (self.proposal, Self::pending_pivot(&obs)) {
@@ -910,6 +921,7 @@ impl ColorTracker {
             self.last_accept = AcceptEvent::default();
             return;
         };
+        self.remember_side(&obs, pose, frame_index);
         let known = if self.config.landmark_depths { self.read_landmarks(pose, surface, obs.features.len()) } else { Vec::new() };
         let dev = match (self.proposal, Self::pending_pivot(&obs)) {
             (Some(q), Some(p)) => scancraft_slam::pivot_diff(pose, &q, p),
@@ -1013,16 +1025,67 @@ impl ColorTracker {
     }
 
     fn remember_print(&mut self, obs: &Observation, pose: &Transform, frame_index: Option<u64>) {
-        let Some(print) = self.print.as_mut().filter(|p| p.len() < PRINT_VIEWS) else { return };
-        let known = |v: &std::sync::Arc<TrackKeyframe>| {
-            v.pose.translation.distance(pose.translation) < PRINT_STEP.1 && v.pose.rotation.angle_between(pose.rotation) < PRINT_STEP.0
-        };
-        if print.iter().any(known) {
-            return;
+        if let Some(print) = self.print.as_mut() {
+            remember(print, PRINT_VIEWS, obs, pose, frame_index, None);
         }
-        let (features, world): (Vec<Feature>, Vec<Vec3>) =
-            obs.features.iter().zip(&obs.points).filter_map(|(f, p)| p.map(|p| (*f, pose.transform_point3(p)))).unzip();
-        print.push(std::sync::Arc::new(TrackKeyframe { pose: *pose, features, world, id: 0, frame_index, image: None, landmarks: Vec::new(), surface: None }));
+    }
+
+    /// From now on remembers a view of every side a placed picture showed, also while the pass is
+    /// lost. After a return ([`reset_at_observation`](Self::reset_at_observation)) the nearest of
+    /// them are matched beside the keyframes, which start again from one picture: chained from that
+    /// one alone, the poses drifted up to 4.4 degrees on a recorded pass that had come back right.
+    ///
+    /// The views outlive [`reset`](Self::reset); [`forget_sides`](Self::forget_sides) ends them with
+    /// the model they belong to.
+    pub fn remember_sides(&mut self) {
+        self.sides.get_or_insert_default();
+    }
+
+    /// How many sides are remembered; `None` without [`remember_sides`](Self::remember_sides).
+    pub fn sides(&self) -> Option<usize> {
+        self.sides.as_ref().map(Vec::len)
+    }
+
+    /// The model the remembered views belong to is gone.
+    pub fn forget_sides(&mut self) {
+        if let Some(sides) = &mut self.sides {
+            sides.clear();
+        }
+        self.old_sides = 0;
+        self.beside.clear();
+    }
+
+    /// Forgets the remembered views placed at sensor `first_frame_index` and later.
+    pub fn forget_sides_from(&mut self, first_frame_index: u64) {
+        let Some(sides) = &mut self.sides else { return };
+        let kept = |k: &Arc<TrackKeyframe>| k.frame_index.is_some_and(|index| index < first_frame_index);
+        self.old_sides = sides[..self.old_sides].iter().filter(|k| kept(k)).count();
+        sides.retain(kept);
+        self.beside.clear();
+    }
+
+    fn remember_side(&mut self, obs: &Observation, pose: &Transform, frame_index: Option<u64>) {
+        if let Some(sides) = self.sides.as_mut() {
+            remember(sides, SIDE_VIEWS, obs, pose, frame_index, obs.image.clone());
+        }
+    }
+
+    /// The remembered views from before the last return that look at the side seen from `pose`,
+    /// nearest first.
+    fn old_sides_near(&self, pose: &Transform) -> Vec<Arc<TrackKeyframe>> {
+        let Some(sides) = &self.sides else { return Vec::new() };
+        let mut near: Vec<_> = sides[..self.old_sides]
+            .iter()
+            .map(|v| (v.pose.rotation.angle_between(pose.rotation), v))
+            .filter(|(angle, _)| *angle < SIDES_NEAR.1)
+            .collect();
+        near.sort_by(|a, b| a.0.total_cmp(&b.0));
+        near.into_iter().take(SIDES_NEAR.0).map(|(_, v)| v.clone()).collect()
+    }
+
+    /// The `i`-th view of the last estimate: a keyframe or, after those, a remembered side.
+    fn view(&self, i: usize) -> &TrackKeyframe {
+        self.keyframes.get(i).unwrap_or_else(|| &self.beside[i - self.keyframes.len()])
     }
 
     /// What was printed where on the sides seen so far, and what the frame of the last estimate
@@ -1068,6 +1131,7 @@ impl ColorTracker {
                 }
             }
         }
+        self.forget_sides_from(first_frame_index);
         self.landmarks.prune_and_reset_readings(self.keyframes.iter().flat_map(|k| k.landmarks.iter()));
         self.camera = None;
         self.last_corrs.clear();
@@ -1081,16 +1145,19 @@ impl ColorTracker {
     }
 
     /// The current frame's corners and calibration are independent of the
-    /// failed local solve. Reuse them without carrying over any matches.
+    /// failed local solve. Reuse them without carrying over any matches. The sides remembered so
+    /// far guide the next estimates ([`remember_sides`](Self::remember_sides)).
     pub fn reset_at_observation(&mut self) -> bool {
         let pending = self.pending.take();
         let camera = self.last_camera.take();
         self.reset();
+        self.old_sides = self.sides.as_ref().map_or(0, Vec::len);
         self.pending = pending;
         self.last_camera = camera;
         self.pending.is_some()
     }
 
+    /// Starts the map over in the same model ([`forget_sides`](Self::forget_sides) for a new one).
     pub fn reset(&mut self) {
         self.keyframes.clear();
         if let Some(print) = &mut self.print {
@@ -1106,6 +1173,25 @@ impl ColorTracker {
         self.moving = None;
     }
 }
+
+/// Adds the picture as a view unless one from about there is known or there are `most` of them.
+fn remember(views: &mut Vec<Arc<TrackKeyframe>>, most: usize, obs: &Observation, pose: &Transform, frame_index: Option<u64>, image: Option<Arc<Gray>>) {
+    let known = |v: &Arc<TrackKeyframe>| {
+        v.pose.translation.distance(pose.translation) < PRINT_STEP.1 && v.pose.rotation.angle_between(pose.rotation) < PRINT_STEP.0
+    };
+    if views.len() >= most || views.iter().any(known) {
+        return;
+    }
+    let (features, world): (Vec<Feature>, Vec<Vec3>) =
+        obs.features.iter().zip(&obs.points).filter_map(|(f, p)| p.map(|p| (*f, pose.transform_point3(p)))).unzip();
+    views.push(Arc::new(TrackKeyframe { pose: *pose, features, world, id: u32::MAX, frame_index, image, landmarks: Vec::new(), surface: None }));
+}
+
+/// Most views of [`ColorTracker::remember_sides`]: a turn takes about 45, each with its picture of
+/// a third of a megabyte.
+const SIDE_VIEWS: usize = 120;
+/// How many of them guide an estimate, and from how far away at most (radians).
+const SIDES_NEAR: (usize, f32) = (2, 0.35);
 
 /// Views kept by [`ColorTracker::keep_print`], and how far they are apart (radians, mm).
 const PRINT_VIEWS: usize = 400;
@@ -1535,6 +1621,94 @@ mod tests {
         assert_eq!(tracker.known_print().unwrap().at(&side), (0, 0));
         tracker.reset();
         assert!(tracker.known_print().is_none());
+    }
+
+    /// A plane with print seen from `x` mm along it, placed as frame `frame` at `placed`.
+    fn see(tracker: &mut ColorTracker, cam: &ColorCamera, frame: u64, x: f32, placed: &Transform, joint: bool) {
+        let (c, d) = render_plane(&Transform::from_translation(Vec3::X * x), &crate::features::blob_texture(900, 700, 3), cam);
+        tracker.estimate(&c, Some(&d), placed);
+        if joint {
+            tracker.accept_joint_frame(frame, placed, &[]);
+        } else {
+            tracker.accept_frame(frame, placed);
+        }
+    }
+
+    #[test]
+    fn after_a_return_pictures_are_matched_with_the_old_sides_too() {
+        let cam = camera();
+        let truth = |x: f32| Transform::from_translation(Vec3::X * x);
+        // Came back 2 degrees off: everything learnt from that picture is off too.
+        let returned = Transform::from_rotation_translation(Quat::from_rotation_y(2f32.to_radians()), Vec3::ZERO);
+        for joint in [false, true] {
+            let off = |remembers: bool| {
+                let mut tracker = ColorTracker::default();
+                if remembers {
+                    tracker.remember_sides();
+                }
+                see(&mut tracker, &cam, 1, 0.0, &truth(0.0), joint);
+                // Lost: the map starts over more than once before the return.
+                tracker.reset();
+                tracker.reset();
+                let (c, d) = render_plane(&truth(1.0), &crate::features::blob_texture(900, 700, 3), &cam);
+                assert!(tracker.estimate(&c, Some(&d), &truth(1.0)).is_none(), "before the return nothing old is matched");
+                assert!(tracker.reset_at_observation());
+                tracker.accept_frame(20, &returned);
+                // The map from the wrong picture alone against the map with the old side beside it.
+                let (c, d) = render_plane(&truth(3.0), &crate::features::blob_texture(900, 700, 3), &cam);
+                tracker.estimate(&c, Some(&d), &returned);
+                let old = tracker.last_corrs.iter().filter(|m| m.keyframe == u32::MAX).count();
+                (old, tracker.last_corrs.len())
+            };
+            assert_eq!(off(false).0, 0);
+            let (old, all) = off(true);
+            assert!(old > 0 && all >= 50, "joint {joint}: {old} of {all} matches are with the old side");
+        }
+    }
+
+    #[test]
+    fn a_remembered_side_alone_places_a_picture_after_the_return() {
+        let cam = camera();
+        let truth = Transform::from_translation(Vec3::X * 3.0);
+        let (c, d) = render_plane(&truth, &crate::features::blob_texture(900, 700, 3), &cam);
+        let pose = |remembers: bool, predicted: Transform| {
+            let mut tracker = ColorTracker::default();
+            if remembers {
+                tracker.remember_sides();
+            }
+            see(&mut tracker, &cam, 1, 0.0, &Transform::default(), true);
+            tracker.reset_at_observation();
+            tracker.estimate(&c, Some(&d), &predicted)
+        };
+        let placed = pose(true, truth).expect("the old side is known");
+        assert!(placed.rotation.angle_between(truth.rotation).to_degrees() < 0.3, "{placed:?}");
+        assert!(placed.translation.distance(truth.translation) < 1.0, "{placed:?}");
+        assert!(pose(false, truth).is_none());
+        // A side seen from elsewhere says nothing about this picture.
+        let elsewhere = Transform::from_rotation_translation(Quat::from_rotation_z(0.5), truth.translation);
+        assert!(pose(true, elsewhere).is_none());
+    }
+
+    #[test]
+    fn remembered_sides_go_with_the_pictures_taken_back_and_with_the_model() {
+        let cam = camera();
+        let mut tracker = ColorTracker::default();
+        tracker.remember_sides();
+        for (frame, x) in [(5, 0.0), (15, 40.0), (25, 80.0)] {
+            see(&mut tracker, &cam, frame, x, &Transform::from_translation(Vec3::X * x), false);
+        }
+        let frames = |t: &ColorTracker| t.sides.as_ref().unwrap().iter().filter_map(|k| k.frame_index).collect::<Vec<_>>();
+        assert_eq!(frames(&tracker), [5, 15, 25]);
+        tracker.reset_at_observation();
+        assert_eq!((frames(&tracker), tracker.old_sides), (vec![5, 15, 25], 3));
+        tracker.forget_from(20);
+        assert_eq!((frames(&tracker), tracker.old_sides), (vec![5, 15], 2));
+        see(&mut tracker, &cam, 30, 120.0, &Transform::from_translation(Vec3::X * 120.0), false);
+        assert_eq!((frames(&tracker), tracker.old_sides), (vec![5, 15, 30], 2), "only views from before the return guide");
+        tracker.forget_sides_from(10);
+        assert_eq!((frames(&tracker), tracker.old_sides), (vec![5], 1));
+        tracker.forget_sides();
+        assert_eq!((frames(&tracker), tracker.old_sides), (vec![], 0));
     }
 
     #[test]
