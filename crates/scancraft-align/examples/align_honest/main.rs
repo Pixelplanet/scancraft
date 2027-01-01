@@ -1,23 +1,40 @@
 //! Seeded alignment sweep. Run with "work" or "held" and an optional range of case IDs.
+//! "nine" runs the nine unseen cases that were wrong and Good, "ends" the twelve turned-over parts
+//! with a missing end ([`missing_end`]). The environment variable `MOVED_TURNS` switches
+//! [`RobustConfig::moved_turns`] on.
 //! Each line is one moving pass. Times exclude generation and diagnostic measurements.
 //! Use "report BEFORE.json [AFTER.json]" for counts and changes, one file per split.
 #[allow(dead_code)]
 #[path = "../merge_ply.rs"]
 mod merge_ply;
+mod missing_end;
 mod report;
 mod scene;
 
 use scancraft_align::{
-    align_robust, global::rival_ratio, outline::silhouette_match, pass_qualities, probe, Agreement, Candidate, RobustConfig, Verdict,
+    align_robust, global::rival_ratio, outline::silhouette_match, pass_qualities, probe, Agreement, Candidate, GraphConfig, RobustAlignment, RobustConfig, Verdict,
 };
+use scancraft_core::Transform;
 use scene::Scene;
 use serde_json::{json, Value};
 use std::time::Instant;
 
+/// The default search, with the moved turns when `MOVED_TURNS` is set.
+fn config() -> RobustConfig {
+    RobustConfig { moved_turns: std::env::var_os("MOVED_TURNS").is_some() || RobustConfig::default().moved_turns, ..RobustConfig::default() }
+}
+
+/// The best score among the results within 2 degrees and 1 mm of the truth, over the best
+/// result's; `None` when the right placement was not proposed.
+fn right_ratio(r: &RobustAlignment, error: impl Fn(&Transform) -> Agreement) -> Option<f32> {
+    let right = r.candidates.iter().chain(&r.alternatives).filter(|c| error(&c.alignment.transform).within(2., 1.));
+    right.map(|c| c.score() / r.best.score().max(1e-6)).reduce(f32::max)
+}
+
 fn pair(s: &Scene) -> Value {
     let (src, tgt) = (&s.passes[1], &s.passes[0]);
     let start = Instant::now();
-    let result = align_robust(src, tgt, &RobustConfig::default());
+    let result = align_robust(src, tgt, &config());
     let seconds = start.elapsed().as_secs_f32();
     let Ok(r) = result else { return json!({"seconds":seconds}) };
     let points = probe(&src.points, 1000);
@@ -76,7 +93,8 @@ fn triple(s: &Scene) -> Vec<Value> {
             segment_s: 0.,
         })
         .collect();
-    let o = merge_ply::align_scans(&scans, &Default::default());
+    let graph = GraphConfig { robust: config(), ..Default::default() };
+    let o = merge_ply::align_scans(&scans, &merge_ply::Options { graph, ..Default::default() });
     let g = &o.graph;
     let scored: Vec<_> = s.passes.iter().enumerate().map(|(k, p)| (k as u32, p, o.poses[k])).collect();
     let qualities = pass_qualities(&scored, 1.5);
@@ -104,13 +122,48 @@ fn triple(s: &Scene) -> Vec<Value> {
         .collect()
 }
 
+fn ends() {
+    for id in 0..missing_end::COUNT {
+        let s = missing_end::scene(id);
+        let start = Instant::now();
+        let result = align_robust(&s.passes[1], &s.passes[0], &config());
+        let seconds = start.elapsed().as_secs_f32();
+        let Ok(r) = result else {
+            println!("{}", json!({"id":id,"part":s.name,"seconds":seconds}));
+            continue;
+        };
+        let e = s.error(&r.transform());
+        let right = right_ratio(&r, |t| s.error(t));
+        let good = r.verdict() == Verdict::Good && (r.agreement.is_none() || r.consistent) && !r.ambiguous();
+        println!("{}", json!({"id":id,"part":s.name,"symmetric":s.nearly_symmetric,"missing":s.missing,"cut_pass":s.cut_pass,"deg":e.rotation_deg,"mm":e.offset_mm,
+            "good":good,"ambiguous":r.ambiguous(),"verdict":r.verdict().label(),"right_ratio":right,"seconds":seconds,
+            "pose":format!("{:?}{:?}", r.transform().rotation.to_array().map(f32::to_bits), r.transform().translation.to_array().map(f32::to_bits))}));
+    }
+}
+
+/// The moving passes of the sweep's unseen cases (240 to 479 of both series) that were wrong and
+/// Good on 6de4ef1c: (held, case, moving pass).
+const NINE: [(bool, usize, usize); 9] = [(false, 261, 1), (false, 341, 1), (false, 362, 1), (false, 381, 1), (false, 461, 1), (false, 470, 2), (true, 332, 1), (true, 360, 1), (true, 393, 1)];
+
+fn nine() {
+    for (held, id, k) in NINE {
+        let s = Scene::new(id, held);
+        let row = if s.passes.len() == 2 { pair(&s) } else { triple(&s).swap_remove(k - 1) };
+        let proposed = align_robust(&s.passes[k], &s.passes[0], &config()).ok().and_then(|r| right_ratio(&r, |t| s.error(k, t)));
+        println!("{}", json!({"split":if held { "held" } else { "work" },"id":id,"k":k,"part":s.part,"scans":s.passes.len(),"crop":s.crop,"right_ratio":proposed,
+            "deg":row["deg"],"mm":row["mm"],"good":row["good"],"ambiguous":row["ambiguous"],"right_rival":row["right_rival"],"seconds":row["seconds"]}));
+    }
+}
+
 fn main() {
     let mut args = std::env::args().skip(1);
     let held = match args.next().as_deref() {
         Some("report") => return report::compare(&args.next().expect("report BEFORE [AFTER]"), args.next()),
+        Some("ends") => return ends(),
+        Some("nine") => return nine(),
         Some("work") => false,
         Some("held") => true,
-        _ => panic!("work|held [start [end]]"),
+        _ => panic!("work|held [start [end]], nine, ends, report"),
     };
     let start = args.next().map(|a| a.parse().unwrap()).unwrap_or(0);
     let end = args.next().map(|a| a.parse().unwrap()).unwrap_or(240);

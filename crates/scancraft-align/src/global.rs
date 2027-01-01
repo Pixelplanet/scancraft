@@ -14,7 +14,7 @@ use crate::cloud::{downsample, downsample_to, extent, Index, Rng};
 use crate::features::{correspondences, fpfh};
 use crate::outline::{outline_match, silhouette_match, OutlineConfig, OutlineMatch, Silhouette};
 use crate::quality::{dominant_direction, estimated_conflict, evaluate_sampled, fine_match_both, FineMatch, QualityConfig};
-use crate::symmetry::{alternates, near_target, on_the_edge, rested, settle_band, turn_between, turned_over, Symmetry};
+use crate::symmetry::{alternates, near_target, on_the_edge, rested, settle_band, turn_between, turned_and_moved, turned_over, Symmetry};
 use crate::thin_wall::{self, ThinWallConfig, ThroughWall};
 use crate::wall_thickness::{ThicknessRange, WallPair};
 use crate::{rigid, Agreement, AlignError, Alignment, Oriented, PassCloud, Quality, Verdict};
@@ -158,11 +158,17 @@ pub struct RobustConfig {
     /// When the ordinary search finds no Good, consistent placement, also try the passes as the
     /// two faces of a thin wall that share no surface ([`crate::thin_wall`]). `None`: never.
     pub thin_wall: Option<ThinWallConfig>,
+    /// Also try turned placements moved along the part when the outlines say that an end may be
+    /// missing from a pass (`symmetry::turned_and_moved`). Off by default: it proposes
+    /// the right placement far more often, but on parts that are nearly symmetric it also finds a
+    /// wrong one that fits almost as well as a right best result, which is then no longer Good
+    /// (`docs/reports/2026-12-31-align-missing-end.md`). Needs [`RobustConfig::symmetry`].
+    pub moved_turns: bool,
 }
 
 impl Default for RobustConfig {
     fn default() -> Self {
-        RobustConfig { global: GlobalConfig::default(), voxel_factors: vec![0.65, 1.0, 1.5], both_directions: true, max_rotation_deg: 3.0, max_offset_mm: 5.0, symmetry: true, ambiguity_ratio: 0.7, thin_wall: Some(ThinWallConfig::default()) }
+        RobustConfig { global: GlobalConfig::default(), voxel_factors: vec![0.65, 1.0, 1.5], both_directions: true, max_rotation_deg: 3.0, max_offset_mm: 5.0, symmetry: true, ambiguity_ratio: 0.7, thin_wall: Some(ThinWallConfig::default()), moved_turns: false }
     }
 }
 
@@ -558,6 +564,20 @@ fn better_shared_openings(candidates: &[Candidate], source: &[Oriented], target:
         .map(|(i, _)| i)
 }
 
+/// The best result is Good, the other direction found it too, and each pass lies on the other
+/// with nearly all of itself and agrees with it in fine detail: nothing of the part is missing
+/// that a turn could be moved by.
+fn covers_the_part(candidates: &[Candidate], probe: &[Vec3], config: &RobustConfig) -> bool {
+    let best = &candidates[0];
+    best.verdict() == Verdict::Good
+        && best.agrees_in_detail()
+        && best.alignment.quality.overlap.min(best.reverse.overlap) >= COVERS_THE_PART
+        && candidates.iter().any(|c| c.reversed != best.reversed && Agreement::between(&best.alignment.transform, &c.alignment.transform, probe).within(config.max_rotation_deg, config.max_offset_mm))
+}
+
+/// Overlap of both passes from which the ordinary result covers the part.
+const COVERS_THE_PART: f32 = 0.9;
+
 /// [`align_global`] for every feature grid of `config` in both directions (in parallel), every
 /// result scored on one shared fine grid both ways and ranked; reports whether the best result
 /// is also found the other way round (or, when that unseeded search fails on a narrow overlap,
@@ -711,7 +731,16 @@ fn robust_impl(source: &PassCloud, target: &PassCloud, config: &RobustConfig, pr
     // The part turned over between the passes, which no turn about the overlap reaches. A fold onto the
     // wrong face can look clean, so these are looked for whatever the best result looks like.
     let over = if config.symmetry && !walls_mode && !candidates.is_empty() { turned_over(source, target, &src, &tgt, &tgt_index, qconfig.gate_mm) } else { Vec::new() };
-    if config.symmetry && !walls_mode && (suspicious || !over.is_empty()) {
+    // A part with an end missing in one pass: the turned placements also moved along it
+    // ([`RobustConfig::moved_turns`]). Not for a result that is Good, found from both sides and
+    // covers both passes.
+    let moved_along = if config.moved_turns && config.symmetry && !walls_mode && !candidates.is_empty() && !covers_the_part(&candidates, &crate::probe(&src, 500), config) {
+        let up = target.support.map(|s| s.normal).or(tgt_view).unwrap_or(Vec3::Z);
+        turned_and_moved(source, target, &src, &tgt, &candidates[0].alignment.transform, &over, up)
+    } else {
+        Vec::new()
+    };
+    if config.symmetry && !walls_mode && (suspicious || !over.is_empty() || !moved_along.is_empty()) {
         // The same placement, as far as a result list is concerned.
         let same = |a: &Transform, b: &Transform, probe: &[Vec3]| Agreement::between(a, b, probe).within(1.5, 2.0);
         let probe = crate::probe(&src, 2000);
@@ -724,6 +753,14 @@ fn robust_impl(source: &PassCloud, target: &PassCloud, config: &RobustConfig, pr
         let facing = tgt_view.unwrap_or(Vec3::Z);
         let edges = if over.is_empty() { (Vec::new(), Vec::new()) } else { rayon::join(|| on_the_edge(&src, &src_index, 2.5 * grid), || on_the_edge(&tgt, &tgt_index, 2.5 * grid)) };
         proposals.extend(over.into_iter().map(|t| (t, turn_between(&base_pose, &t, facing), true)));
+        // Last, so that where one of them settles like a turn above, that turn keeps its name.
+        proposals.extend(moved_along.into_iter().map(|t| {
+            let what = match turn_between(&base_pose, &t, facing) {
+                Symmetry::Spin { degrees } => Symmetry::SpinSlide { degrees },
+                other => other,
+            };
+            (t, what, false)
+        }));
         let source_plane = PlaneTarget::new(src.iter().map(|p| p.0).collect(), src.iter().map(|p| p.1).collect());
         // The refinement of each proposal needs far fewer points than the scoring.
         let thin = |pts: &[Oriented]| -> Vec<Oriented> { pts.iter().step_by((pts.len() / 12_000).max(1)).copied().collect() };
