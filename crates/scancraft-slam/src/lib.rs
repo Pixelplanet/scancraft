@@ -809,6 +809,10 @@ pub struct Tracker {
     /// Keyframes with smaller ids were stored in an ended world frame and must not be restored
     /// into this one.
     world_start_keyframe_id: u64,
+    /// Which world each stored frame belongs to: from frame id `.0` on (until the next entry),
+    /// world `.1`, named by the start it was stored under. Frames before the first entry are of
+    /// world 0. Undo can switch the present world back, so ids alone do not say which is which.
+    worlds: Vec<(u64, u64)>,
     /// After a re-location, the last confirmed pose and IMU orientation to fall back to if the
     /// next frame does not confirm it. Nothing is fused while this is set.
     unconfirmed: Option<(Transform, Option<Quat>)>,
@@ -990,6 +994,7 @@ impl Tracker {
             keyframes: Vec::new(),
             next_keyframe_id: 0,
             world_start_keyframe_id: 0,
+            worlds: Vec::new(),
             unconfirmed: None,
             unconfirmed_by_colour: false,
             tentative_ms: None,
@@ -1698,6 +1703,36 @@ impl Tracker {
     /// this world frame.
     pub fn mark_world_start(&mut self) {
         self.world_start_keyframe_id = self.next_keyframe_id;
+        self.enter_world(self.next_keyframe_id, self.next_keyframe_id);
+    }
+
+    fn enter_world(&mut self, from: u64, world: u64) {
+        self.worlds.retain(|w| w.0 < from);
+        self.worlds.push((from, world));
+    }
+
+    /// The world frame a stored frame belongs to: frames of different worlds have poses that
+    /// say nothing about one another.
+    pub fn world_of(&self, id: u64) -> u64 {
+        self.worlds.iter().rev().find(|w| w.0 <= id).map_or(0, |w| w.1)
+    }
+
+    /// What is saved of [`world_of`](Self::world_of): `(first frame id, world)`, by id.
+    pub fn worlds(&self) -> &[(u64, u64)] {
+        &self.worlds
+    }
+
+    /// Restores the saved [`worlds`](Self::worlds), or those of the tracker this one was
+    /// rebuilt from.
+    pub fn set_worlds(&mut self, mut worlds: Vec<(u64, u64)>) {
+        worlds.sort_by_key(|w| w.0);
+        // A list kept by a version that does not know it can lag behind the saved start: a start
+        // past every entry is added.
+        let start = self.world_start_keyframe_id;
+        if start > 0 && worlds.iter().all(|w| w.0 < start && w.1 != start) {
+            worlds.push((start, start));
+        }
+        self.worlds = worlds;
     }
 
     /// First keyframe id belonging to the present world frame (0 when the pass never started over).
@@ -1709,6 +1744,18 @@ impl Tracker {
     /// or rebuilding a pass.
     pub fn set_world_start_keyframe_id(&mut self, id: u64) {
         self.world_start_keyframe_id = id;
+        // A saved start can lie past every stored id (the frames after it are gone).
+        self.next_keyframe_id = self.next_keyframe_id.max(id);
+        // A pass saved before the list of worlds was: only this start is known.
+        if self.worlds.is_empty() && id > 0 {
+            self.worlds.push((id, id));
+        }
+    }
+
+    /// The worlds of a tracker this one was rebuilt from (same frames, same ids).
+    pub fn carry_worlds(&mut self, from: &Tracker) {
+        self.set_worlds(from.worlds.clone());
+        self.set_world_start_keyframe_id(from.world_start_keyframe_id);
     }
 
     /// Discards or restores one keyframe and rebuilds the model. Returns false for unknown ids.
@@ -3654,6 +3701,9 @@ impl Tracker {
         drop(_s);
         let id = self.next_keyframe_id;
         self.next_keyframe_id += 1;
+        if self.world_of(id) != self.world_start_keyframe_id {
+            self.enter_world(id, self.world_start_keyframe_id);
+        }
         let centroid = reg_points.iter().map(|(p, _)| *p).sum::<Vec3>() / reg_points.len().max(1) as f32;
         self.keyframes.push(Keyframe {
             id,
@@ -5206,6 +5256,63 @@ mod tests {
         assert!(tracker.keyframes().is_empty() && tracker.fused_points().is_empty() && !tracker.has_model());
         let status = tracker.register_frame(&observe(&scene, &pose_at(3), 50));
         assert!(status.keyframe.is_some_and(|id| !ids.contains(&id)), "a new start, under a new id: {status:?}");
+    }
+
+    /// saving-3: a saved world start can lie past every stored id. The ids go on from it.
+    #[test]
+    fn a_restored_world_start_moves_the_next_frame_id() {
+        let scene = scene();
+        let mut tracker = Tracker::new();
+        for k in 0..6 {
+            tracker.register_frame(&observe(&scene, &pose_at(k * 2), k as u32 + 1));
+        }
+        assert_eq!(tracker.keyframes().iter().map(|k| k.id).collect::<Vec<_>>(), [0, 1, 2, 3, 4, 5]);
+        tracker.discard_from(0);
+        let mut reopened = Tracker::from_keyframes(tracker.config.clone(), tracker.keyframes().to_vec());
+        reopened.set_world_start_keyframe_id(11);
+        reopened.mark_world_start();
+        assert_eq!(reopened.world_start_keyframe_id(), 11);
+        let status = reopened.register_frame(&observe(&scene, &pose_at(3), 50));
+        assert!(status.keyframe.is_some_and(|id| id >= reopened.world_start_keyframe_id()), "{status:?}");
+    }
+
+    /// Which world a frame belongs to stays known after the present one is switched back.
+    #[test]
+    fn every_frame_keeps_the_world_it_was_stored_in() {
+        let scene = scene();
+        let mut tracker = Tracker::new();
+        let store = |tracker: &mut Tracker, k: usize| {
+            let status = tracker.register_frame(&observe(&scene, &pose_at(k * 2), k as u32 + 1));
+            status.keyframe.unwrap_or_else(|| panic!("no frame stored: {status:?}"))
+        };
+        let first = store(&mut tracker, 0);
+        store(&mut tracker, 1);
+        tracker.mark_world_start();
+        let start = tracker.world_start_keyframe_id();
+        let second = store(&mut tracker, 2);
+        // Undo takes the pass back to its first world; what is stored from here on belongs there.
+        tracker.set_world_start_keyframe_id(0);
+        let third = store(&mut tracker, 3);
+        assert_eq!([tracker.world_of(first), tracker.world_of(second), tracker.world_of(third)], [0, start, 0]);
+        // A mark of which nothing was stored leaves no trace on the frames after it.
+        tracker.mark_world_start();
+        tracker.set_world_start_keyframe_id(0);
+        let fourth = store(&mut tracker, 4);
+        assert_eq!(tracker.world_of(fourth), 0);
+        // What is saved brings it back.
+        let mut reopened = Tracker::from_keyframes(tracker.config.clone(), tracker.keyframes().to_vec());
+        reopened.set_world_start_keyframe_id(0);
+        reopened.set_worlds(tracker.worlds().to_vec());
+        assert_eq!([reopened.world_of(first), reopened.world_of(second), reopened.world_of(third)], [0, start, 0]);
+        // An older version keeps the list as it found it and marks a later start of its own.
+        let mut behind = Tracker::from_keyframes(tracker.config.clone(), tracker.keyframes().to_vec());
+        behind.set_world_start_keyframe_id(100);
+        behind.set_worlds(tracker.worlds().to_vec());
+        assert_eq!([behind.world_of(third), behind.world_of(100)], [0, 100]);
+        // A file from before the list: only the start itself is known.
+        let mut old = Tracker::from_keyframes(tracker.config.clone(), tracker.keyframes().to_vec());
+        old.set_world_start_keyframe_id(second);
+        assert_eq!([old.world_of(first), old.world_of(second)], [0, second]);
     }
 
     #[test]

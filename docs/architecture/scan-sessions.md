@@ -262,6 +262,11 @@ a session replays as it ran.
   says so, and Redo brings it back. The added frames stay stored as discarded frames. An undone or deleted
   pass keeps its files in a project folder, a bundle saved afterwards leaves them out, and the project file
   lists its number (`deleted_passes`), so that its recording is not reported as "never saved".
+- *Frames of different starts of the scan are never fused together.* Continue Pass on a pass with no kept
+  frame, and the still-background notice when nothing is left, start a new one (`Tracker::mark_world_start`);
+  its poses say nothing about the earlier frames. Every stored frame keeps the start it belongs to (pass
+  field `frame_worlds`), and Restore is refused for a frame of another start than the kept ones. Undo gives
+  the earlier start back; a Continue that stored nothing leaves the pass as it was (`app_history.rs`).
 - *Results follow their passes* (`app_results.rs`). Deleting a pass, discarding or restoring frames,
   Continue, Include in Merge, the Merge weight, cleaning, aligning and scaling delete the merged model and
   the mesh made from the old state. The message names what went and why, and one Undo brings it back. The

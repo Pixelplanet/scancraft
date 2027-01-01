@@ -1519,6 +1519,8 @@ pub async fn scan_worker_in(
                 pictures: pipeline.color.as_mut().map(|c| c.take_keyframes()),
                 track_basis: reported_basis,
                 turntable_region: reported_turntable_region,
+                notice_discarded: std::mem::take(&mut carried_still_background.session_discarded),
+                notice_voided: carried_still_background.session_voided,
             });
             log.record_driver_drops(*seg);
         }
@@ -1544,6 +1546,10 @@ struct CarriedStillBackground {
     rgb_voided: bool,
     /// Pictures taken at poses the notice took back: (time, depth frame index).
     rgb_dropped: Vec<(u64, u64)>,
+    /// Everything taken out over the session, also what the app has had: an update on its way at
+    /// Stop is dropped, and this goes to the app with what the worker leaves.
+    session_discarded: Vec<u64>,
+    session_voided: bool,
 }
 
 impl CarriedStillBackground {
@@ -1571,6 +1577,8 @@ impl CarriedStillBackground {
         carried_points: &mut Vec<scancraft_core::Point3D>,
         carried_rgb_keyframes: &mut Vec<scancraft_color::RgbKeyframe>,
     ) {
+        self.session_discarded.extend(discarded.iter().copied());
+        self.session_voided |= rgb_voided;
         self.discarded.extend(discarded);
         if rgb_voided {
             // The hold released with nothing kept: the world frame started over, so every colour

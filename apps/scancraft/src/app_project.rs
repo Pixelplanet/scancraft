@@ -358,7 +358,7 @@ impl SaveInput {
         let mut trackers: Vec<(u32, SharedTracker)> = Vec::with_capacity(passes.len());
         for (id, pass_name, frames, visible, mut meta, tracker, surface, edit, rgb_keyframes, mask, markers) in passes {
             if let Ok(t) = tracker.lock() {
-                meta.world_start_keyframe_id = meta.world_start_keyframe_id.max(t.world_start_keyframe_id());
+                meta.take_worlds(&t);
             }
             trackers.push((id, tracker));
             stored.push(StoredPass { id, name: pass_name, frames, visible, meta, keyframes: Vec::new(), surface, edit, rgb_keyframes, mask, markers, places: Vec::new() });

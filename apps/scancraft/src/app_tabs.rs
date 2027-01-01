@@ -754,7 +754,7 @@ impl ScanCraftApp {
             let (keyframes, places) = crate::project::tracker_frames(&t);
             // What the scan worker left when it ended: the parked tab takes it when it is shown again.
             let (mut meta, mut rgb_keyframes) = (p.meta.clone(), p.rgb_keyframes.clone());
-            meta.world_start_keyframe_id = meta.world_start_keyframe_id.max(t.world_start_keyframe_id());
+            meta.take_worlds(&t);
             let left = p.meta.capture.as_ref().and_then(|c| c.lock().ok()).and_then(|l| Some((l.pictures_before, l.left.clone()?)));
             if let Some((before, left)) = left {
                 left.give(before, &mut rgb_keyframes, &mut meta);

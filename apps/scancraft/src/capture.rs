@@ -81,6 +81,10 @@ pub struct LeftByWorker {
     pub track_basis: Option<scancraft_io::live_mask::TrackBasis>,
     /// `PassMeta::turntable_region`.
     pub turntable_region: Option<scancraft_pipeline::TurntableRegion>,
+    /// Every frame the still-background notice took out of the pass in this session.
+    pub notice_discarded: Vec<u64>,
+    /// The world frame started over in this session.
+    pub notice_voided: bool,
 }
 
 impl LeftByWorker {

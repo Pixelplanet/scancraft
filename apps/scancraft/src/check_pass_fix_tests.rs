@@ -343,10 +343,16 @@ fn continued_pass_pictures_move_with_their_own_sessions_frames() {
     let corrupted_pics = pass(&app, id).rgb_keyframes.clone();
     assert_eq!(corrupted_pics.len(), pre_pics.len(), "the pictures survive the save");
 
-    // The check finds the fault and the result takes the pass.
+    // The check finds the fault and the result takes the pass. A pass that once started over:
+    // the new frames are in the same worlds as the old ones.
+    pass(&app, id).tracker.lock().unwrap().set_world_start_keyframe_id(1);
     run_check(&mut app, id);
     assert!(proposal(&app).outcome.changed(), "{}", app.status);
     app.use_check_result();
+    {
+        let t = pass(&app, id).tracker.lock().unwrap();
+        assert_eq!((t.world_start_keyframe_id(), t.worlds()), (1, &[(1u64, 1u64)][..]), "the check keeps the pass's worlds");
+    }
 
     // The turned frames are back where they were before the corruption.
     let new_data = keyframe_data(&app, id);

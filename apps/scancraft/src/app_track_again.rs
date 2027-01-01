@@ -679,7 +679,7 @@ impl ScanCraftApp {
         };
         let markers = if kept_markers { OLD_MARKERS } else { "" };
         let place = if loses_place && !first { " · Not aligned: place it on the Align stage" } else { "" };
-        self.say(Tone::Success, format!("Replaced {name} with the new result{cleaning}{markers}{place} · Undo brings the old one back until the project is closed"));
+        self.say(Tone::Success, format!("Replaced {name} with the new result{cleaning}{markers}{place} · Undo brings the old one back while the step is in the history"));
     }
 
     /// The new result becomes a pass of its own beside the old one.

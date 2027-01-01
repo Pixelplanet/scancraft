@@ -4643,3 +4643,47 @@ fn a_hybrid_pass_that_follows_something_still_is_noticed_live_and_by_a_new_run()
     assert!(words.contains("not turning with the part"), "{words}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// history-3 / track-again-2 (2026-12-31): the history drops its oldest steps when it is full.
+/// When that takes away Undo's way back over a Track Again, the app says so, and no text promises
+/// more than the history holds.
+#[test]
+fn a_full_history_says_that_undo_no_longer_reaches_track_again() {
+    let dir = temp_dir("again-history-full");
+    let mut app = recording_app_motion(&dir, MockMotion::default());
+    let config = plain(TrackingMode::Feature, TurntableMode::HandheldFreeform);
+    let id = capture_pass(&mut app, config, 20);
+    recorded(&app, id);
+    app.history.budget = 1;
+    track(&mut app, id);
+    app.replace_with_tracked();
+    wait_for_jobs(&mut app, JOB);
+    assert_eq!(app.history.undo_label(), Some("Track Again"), "the newest step is always kept");
+    assert!(app.status.contains("while the step is in the history"), "{}", app.status);
+    assert!(!app.status.contains("no longer reaches"), "{}", app.status);
+
+    // A second one pushes the first out: Undo still reaches the one just made.
+    track(&mut app, id);
+    app.replace_with_tracked();
+    wait_for_jobs(&mut app, JOB);
+    assert_eq!(app.history.undo_label(), Some("Track Again"));
+    assert!(app.status.contains("Undo no longer reaches an older Track Again: the history is full"), "{}", app.status);
+    assert!(!app.status.contains("reaches Track Again"), "{}", app.status);
+    app.say(Tone::Normal, "Seen");
+
+    // The next step pushes the Track Again out.
+    app.record_step("Plane Cut");
+    app.say(Tone::Normal, "Cut");
+    assert_eq!(app.history.undo_label(), Some("Plane Cut"));
+    assert!(app.status.contains("Undo no longer reaches Track Again: the history is full"), "{}", app.status);
+
+    for (file, text) in [
+        ("app_track_again.rs", include_str!("app_track_again.rs")),
+        ("ui_track_again.rs", include_str!("ui_track_again.rs")),
+        ("app_check_pass.rs", include_str!("app_check_pass.rs")),
+        ("ui_check_pass.rs", include_str!("ui_check_pass.rs")),
+    ] {
+        assert!(!text.contains("until the project is closed"), "{file} promises more than the history holds");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -3406,22 +3406,23 @@ impl ScanCraftApp {
                         }
                     }
                     let continued = self.continue_pass.take().filter(|id| self.passes.iter().any(|p| p.id == *id));
+                    // The capture is a step of the undo history (a marker map capture keeps no
+                    // pass). Recorded before anything of a continued pass changes: Undo brings
+                    // back the pictures and the world of before.
+                    if !self.marker_maps.capturing() {
+                        self.record_capture(continued.or(self.reserved_pass).unwrap_or(self.next_pass_id), continued.is_some());
+                    }
                     // A continued pass with neither a model nor a kept frame starts in a new world.
-                    // Drop its old pictures before the history snapshot and the new session's
-                    // `pictures_before` baseline are taken.
+                    // Drop its old pictures before the new session's `pictures_before` baseline
+                    // is taken.
                     if let Some(pass) = continued.and_then(|id| self.passes.iter_mut().find(|p| p.id == id)) {
-                        let new_world = pass.tracker.lock().is_ok_and(|t| !t.has_model() && t.keyframes().iter().all(|k| k.discarded));
-                        if new_world {
+                        if history_ops::starts_a_new_world(pass) {
                             pass.rgb_keyframes.clear();
                             if let Ok(mut t) = pass.tracker.lock() {
                                 t.mark_world_start();
-                                pass.meta.world_start_keyframe_id = pass.meta.world_start_keyframe_id.max(t.world_start_keyframe_id());
+                                pass.meta.take_worlds(&t);
                             }
                         }
-                    }
-                    // The capture is a step of the undo history (a marker map capture keeps no pass).
-                    if !self.marker_maps.capturing() {
-                        self.record_capture(continued.or(self.reserved_pass).unwrap_or(self.next_pass_id), continued.is_some());
                     }
                     let continued = continued.and_then(|id| self.passes.iter_mut().find(|p| p.id == id));
                     let mut dropped_choice: Option<String> = None;
@@ -3647,10 +3648,12 @@ impl ScanCraftApp {
                     if let Some(slot) = map_capture {
                         self.store_captured_marker_map(&slot);
                     } else if unlocated {
-                        let kept = if kept_empty { "; the empty pass is kept for its raw recording" } else { "" };
+                        let kept = if kept_empty { format!("; the empty pass is kept for {}", self.kept_for(stopped)) } else { String::new() };
                         self.say(Tone::Warning, format!("Capture stopped before the scanner found its place · nothing was added{kept}"));
                     } else if kept_empty {
-                        self.say(Tone::Warning, "Capture stopped · no points; the pass is kept for its raw recording (unplaced, not merged)");
+                        let why = self.kept_for(stopped);
+                        let unplaced = self.unplaced_words(stopped);
+                        self.say(Tone::Warning, format!("Capture stopped · no points; the pass is kept for {why}{unplaced}"));
                     } else {
                         // The worker may have keyframes left to merge: `refresh_finished_pass` gives
                         // the final count.
@@ -3699,7 +3702,7 @@ impl ScanCraftApp {
                             let map_said = self.status.clone();
                             self.say(Tone::Error, format!("Capture ended: {why} · {map_said}"));
                         } else {
-                            let kept = if kept_empty { "no points; the pass is kept for its raw recording".to_string() } else { format!("{} kept", point_count(points)) };
+                            let kept = if kept_empty { format!("no points; the pass is kept for {}", self.kept_for(stopped)) } else { format!("{} kept", point_count(points)) };
                             self.say(Tone::Error, format!("Capture ended: {why} ({kept})"));
                         }
                         self.param_sender.clear();
@@ -4103,6 +4106,8 @@ impl ScanCraftApp {
                 // world remains; a voided world starts again instead.
                 let mut newly_discarded = Vec::new();
                 let mut kept = false;
+                // A frame the pass does not list: taken out all the same, but not to be counted.
+                let mut unlisted = false;
                 if let Some(id) = self.active_pass {
                     if let Some(pass) = self.passes.iter_mut().find(|p| p.id == id) {
                         for k in pass.keyframes.iter_mut() {
@@ -4112,13 +4117,22 @@ impl ScanCraftApp {
                             }
                         }
                         kept = pass.keyframes.iter().any(|k| !k.discarded);
+                        unlisted = u.still_background_discarded.iter().any(|id| !pass.keyframes.iter().any(|k| k.id == *id));
                     }
                     self.notice_discards.record(id, &newly_discarded);
                 }
                 let n = newly_discarded.len();
-                let why = if self.still_background_hold().is_some_and(|o| o.follows_still) { "did not turn with the part" } else { "showed only the background" };
-                let action = if u.rgb_keyframes_voided || !kept { "Nothing was left; the pass starts again." } else { "Restore them in the Browser (right-click a frame)." };
-                self.show_toast(format!("{n} frames {why} and were taken out of the pass. {action}"));
+                if n > 0 || unlisted || u.rgb_keyframes_voided {
+                    let why = if self.still_background_hold().is_some_and(|o| o.follows_still) { "did not turn with the part" } else { "showed only the background" };
+                    let (what, them) = if n > 0 { (format!("{n} frames {why} and were"), "them") } else { (format!("A frame {why} and was"), "it") };
+                    let action = if u.rgb_keyframes_voided || !kept { "Nothing was left; the pass starts again.".to_string() } else { format!("Restore {them} in the Browser (right-click a frame).") };
+                    self.show_toast(format!("{what} taken out of the pass. {action}"));
+                }
+            }
+            if u.rgb_keyframes_voided {
+                if let Some(id) = self.active_pass {
+                    self.note_voided_world(id);
+                }
             }
             // Whatever the tracker fused belongs in the pass, even if it arrives just after a
             // pause; the worker stops registering while paused.
@@ -4284,23 +4298,36 @@ impl ScanCraftApp {
             passes: self
                 .passes
                 .iter()
-                .map(|p| PassSnapshot {
+                .map(|p| {
+                    // The tracker's full stored-frame list, when it is free: a pose-led pass also
+                    // stores fused frames that are not keyframes, and undo has to restore their
+                    // discarded state too. Busy (the worker holds it): the copy the app has.
+                    // Where its present world starts comes from it too: a capture may have
+                    // marked a start the pass does not know yet.
+                    let mut meta = p.meta.clone();
+                    let keyframes = match p.tracker.try_lock() {
+                        Ok(t) => {
+                            meta.take_worlds(&t);
+                            KeyframeInfo::list(&t)
+                        }
+                        Err(_) => p.keyframes.clone(),
+                    };
+                    PassSnapshot {
                     id: p.id,
                     name: p.name.clone(),
                     layer: p.layer.clone(),
                     frames: p.frames,
                     tracker: p.tracker.clone(),
-                    // The tracker's full stored-frame list, when it is free: a pose-led pass also
-                    // stores fused frames that are not keyframes, and undo has to restore their
-                    // discarded state too. Busy (the worker holds it): the copy the app has.
-                    keyframes: p.tracker.try_lock().map(|t| KeyframeInfo::list(&t)).unwrap_or_else(|_| p.keyframes.clone()),
-                    meta: p.meta.clone(),
+                    keyframes,
+                    meta,
                     mask: p.mask.clone(),
                     surface: p.surface.clone(),
                     edit: p.edit.clone(),
                     rgb_keyframes: p.rgb_keyframes.clone(),
                     markers: p.markers.clone(),
                     unfinished: self.unfinished(p.id),
+                    taken: crate::model::history_seq(),
+                    }
                 })
                 .collect(),
             capture: None,
@@ -4318,9 +4345,10 @@ impl ScanCraftApp {
     /// the history holds too much memory of its own.
     fn record(&mut self, snapshot: Snapshot) {
         self.project.seen_passes.extend(snapshot.passes.iter().map(|p| p.id));
-        self.history.push(snapshot);
+        let mut dropped = self.history.push(snapshot);
         let live = self.snapshot("").blocks();
-        self.history.trim(&live);
+        dropped.extend(self.history.trim(&live));
+        self.note_history_dropped(&dropped);
     }
 
     /// Records the project as it is now as the state before `label` (a step done right after
@@ -4377,13 +4405,34 @@ impl ScanCraftApp {
         let visible: HashMap<u32, bool> = self.passes.iter().map(|p| (p.id, p.layer.visible)).collect();
         // Trackers whose discard flags differ from the restored ones are brought back in line.
         let mut resync = Vec::new();
+        // A capture of a pass is running (or its last frames are being worked in): where its
+        // present world starts is the capture's business, not the restored state's.
+        let running: HashMap<u32, (u64, Vec<(u64, u64)>)> = self
+            .passes
+            .iter()
+            .filter(|p| self.unfinished(p.id))
+            .map(|p| {
+                let of_tracker = p.tracker.try_lock().map(|t| (t.world_start_keyframe_id(), t.worlds().to_vec()));
+                (p.id, of_tracker.unwrap_or_else(|_| (p.meta.world_start_keyframe_id, p.meta.worlds.clone())))
+            })
+            .collect();
         let history = &self.history;
         let notices = &self.notice_discards;
         self.passes = s
             .passes
             .into_iter()
             .map(|mut p| {
-                resync.extend(history.resync_with_notices(&mut p, notices));
+                let live = running.get(&p.id);
+                if let Some((start, worlds)) = live {
+                    p.meta.world_start_keyframe_id = *start;
+                    p.meta.worlds = worlds.clone();
+                }
+                resync.extend(history.resync_with_notices(&mut p, notices).map(|mut r| {
+                    if live.is_some() {
+                        r.world_start = None;
+                    }
+                    r
+                }));
                 let mut layer = p.layer;
                 layer.visible = visible.get(&p.id).copied().unwrap_or(true);
                 ScanPass { id: p.id, name: p.name, layer, frames: p.frames, tracker: p.tracker, keyframes: p.keyframes, meta: p.meta, tinted: None, mask: p.mask, surface: p.surface, edit: p.edit, rgb_keyframes: p.rgb_keyframes, markers: p.markers }
@@ -4517,6 +4566,9 @@ impl ScanCraftApp {
                         replaced = true;
                     }
                     p.keyframes = keyframes;
+                    if let Ok(t) = p.tracker.try_lock() {
+                        p.meta.take_worlds(&t);
+                    }
                 }
                 if replaced {
                     // The points changed under a Make Solid card that is open: its click targets
@@ -4621,26 +4673,30 @@ impl ScanCraftApp {
             self.say(Tone::Warning, why);
             return;
         }
+        // Frames of different starts of the scan have poses that say nothing about one another:
+        // one must not be fused into the other's world.
+        let capturing = matches!(self.capture, Capture::Running | Capture::Paused) && self.active_pass == Some(pass);
         if !discarded {
-            let world_start = self
-                .passes
-                .iter()
-                .find(|p| p.id == pass)
-                .map(|p| {
-                    let from_tracker = p.tracker.lock().map_or(0, |t| t.world_start_keyframe_id());
-                    p.meta.world_start_keyframe_id.max(from_tracker)
-                })
-                .unwrap_or(0);
-            if frame < world_start {
-                self.say(Tone::Warning, "Cannot restore this frame: it belongs to an earlier start of the scan");
+            if let Some(why) = self.passes.iter().find(|p| p.id == pass).and_then(|p| history_ops::restore_refused(p, frame, capturing)) {
+                self.say(Tone::Warning, why);
                 return;
             }
         }
         let Some(tracker) = self.passes.iter().find(|p| p.id == pass).map(|p| p.tracker.clone()) else { return };
         let verb = if discarded { "Discarded" } else { "Restored" };
+        let pictures = (!discarded && !capturing).then(|| self.pictures_of_restored_world(pass, frame)).flatten();
         self.record(self.snapshot(&format!("{} Frame {frame}", if discarded { "Discard" } else { "Restore" })));
+        if let (Some(pictures), Some(p)) = (pictures, self.passes.iter_mut().find(|p| p.id == pass)) {
+            p.rgb_keyframes = pictures;
+        }
         self.frames_change(pass);
         self.spawn_tracker_job(if discarded { "Discarding frame" } else { "Restoring frame" }, pass, tracker, move |t| {
+            // With nothing kept, the restored frame's world is the present one from here on: what
+            // is stored next belongs to it.
+            if !discarded && !capturing && t.keyframes().iter().all(|k| k.discarded) && t.keyframes().iter().any(|k| k.id == frame) {
+                let world = t.world_of(frame);
+                t.set_world_start_keyframe_id(world);
+            }
             if t.set_discarded(frame, discarded) {
                 format!("{verb} frame {frame}")
             } else {
@@ -6930,12 +6986,15 @@ impl ScanCraftApp {
             }
         }
         let mut locked = false;
+        // What the notice took out, of which the update may have been dropped at Stop.
+        let mut notice = (Vec::new(), false);
         let visible_gen = self.next_generation + 1;
         let Some(pass) = self.passes.iter_mut().find(|p| p.id == id) else { return true };
         if final_snapshot {
             // The worker has ended: what only the updates that Stop dropped had is still missing.
             let left = pass.meta.capture.as_ref().and_then(|c| c.lock().ok()).and_then(|mut l| Some((l.pictures_before, l.left.take()?)));
-            if let Some((before, left)) = left {
+            if let Some((before, mut left)) = left {
+                notice = (std::mem::take(&mut left.notice_discarded), left.notice_voided);
                 left.give(before, &mut pass.rgb_keyframes, &mut pass.meta);
             }
         }
@@ -6945,7 +7004,7 @@ impl ScanCraftApp {
             // The full fused copy already reflects any pending still limit.
             let _ = tracker.take_still_limit();
             pass.keyframes = KeyframeInfo::list(&tracker);
-            pass.meta.world_start_keyframe_id = pass.meta.world_start_keyframe_id.max(tracker.world_start_keyframe_id());
+            pass.meta.take_worlds(&tracker);
             if !pass.is_fixed() && pass.edit.is_none() {
                 let pitch = pass.meta.scan_config.accuracy.point_pitch_mm();
                 let kf_key = (!tracker.keyframes().is_empty()).then(|| isolation::tracker_identity(&tracker, pass.meta.table_cut.as_ref(), pitch));
@@ -6965,6 +7024,7 @@ impl ScanCraftApp {
         if let Some(n) = pass.meta.capture.as_ref().and_then(|c| c.lock().ok().map(|l| l.record.total_frames().processed)).filter(|n| *n > pass.frames as u64) {
             pass.frames = n as _;
         }
+        self.note_notice_left(id, &notice.0, notice.1, locked);
         locked
     }
 
@@ -6976,9 +7036,16 @@ impl ScanCraftApp {
             if self.active_pass == Some(id) {
                 // Continued meanwhile: the new capture owns the pass.
                 self.pending_final.remove(&id);
-            } else if self.scan_workers.running(id) == 0 && self.refresh_finished_pass(id) {
-                self.pending_final.remove(&id);
-                self.settle_capture_step(id);
+            } else if self.scan_workers.running(id) == 0 {
+                let said = self.status.clone();
+                if self.refresh_finished_pass(id) {
+                    self.pending_final.remove(&id);
+                    self.settle_capture_step(id);
+                    // Settling may give the pass its place back, after the message about it.
+                    if self.status != said && self.unplaced_words(Some(id)).is_empty() {
+                        self.status = self.status.replace(history_ops::UNPLACED, "");
+                    }
+                }
             }
         }
     }
@@ -7023,8 +7090,9 @@ impl ScanCraftApp {
                 p.meta.alignment = AlignState::Unaligned;
                 p.meta.included = false;
             }
+            let holds_frames = self.continued_with_frames(id);
             if provisional || nothing {
-                self.passes.retain(|p| p.id != id || Self::recorded(p));
+                self.passes.retain(|p| p.id != id || Self::recorded(p) || holds_frames);
                 if let Some(hidden) = self.pending_final.remove(&id).filter(|_| self.active_pass.is_none()) {
                     self.restore_hidden(&hidden);
                 }
@@ -7037,7 +7105,7 @@ impl ScanCraftApp {
                 }
             }
             if nothing && self.status.starts_with("Capture stopped · ") {
-                let kept = if self.passes.iter().any(|p| p.id == id) { "; the pass is kept for its raw recording (unplaced, not merged)" } else { "" };
+                let kept = if self.passes.iter().any(|p| p.id == id) { format!("; the pass is kept for {}{}", self.kept_for(Some(id)), self.unplaced_words(Some(id))) } else { String::new() };
                 self.say(Tone::Warning, format!("Capture stopped · no points{kept}"));
             }
         }
@@ -7105,8 +7173,9 @@ impl ScanCraftApp {
         // for `refresh_finished_pass` (a marker map capture has no record and keeps no pass).
         let mut kept_empty = false;
         let undecided = draining && points == 0 && finished.is_some_and(|id| self.passes.iter().any(|p| p.id == id && p.meta.capture.is_some()));
+        let holds_frames = finished.is_some_and(|id| self.continued_with_frames(id));
         if let Some(pass) = finished.and_then(|id| self.passes.iter_mut().find(|p| p.id == id)).filter(|p| p.layer.len() == 0 && !undecided) {
-            if Self::recorded(pass) {
+            if Self::recorded(pass) || holds_frames {
                 kept_empty = true;
                 pass.meta.alignment = AlignState::Unaligned;
                 pass.meta.included = false;
@@ -7291,6 +7360,10 @@ fn download_result_message(status: &crate::ai_pack::AiPackStatus) -> (bool, Stri
         None => (true, format!("AI models installed and checked ({:.0} MB)", status.total_mb())),
     }
 }
+
+#[cfg(test)]
+#[path = "undo_tests.rs"]
+mod undo_tests;
 
 #[cfg(test)]
 #[path = "track_again_tests.rs"]
@@ -20358,7 +20431,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn continuing_an_empty_tracker_clears_old_pictures_before_capture_record() {
+    fn continuing_an_empty_tracker_drops_old_pictures_after_capture_record() {
         let mut app = app();
         add_pass(&mut app, 1, AlignState::Unaligned);
         let config = ScanConfig { color_texture: true, turntable_mode: scancraft_driver::TurntableMode::HandheldFreeform, ..Default::default() };
@@ -20380,7 +20453,7 @@ pub(crate) mod tests {
         assert!(pass.rgb_keyframes.is_empty(), "pictures from the ended world are not carried into the new one");
         assert_eq!(pass.meta.capture.as_ref().unwrap().lock().unwrap().pictures_before, 0);
         let before = app.history.before_capture(1).expect("the capture history step");
-        assert!(before.passes.iter().find(|p| p.id == 1).unwrap().rgb_keyframes.is_empty(), "the history snapshot is taken after the stale pictures are cleared");
+        assert_eq!(before.passes.iter().find(|p| p.id == 1).unwrap().rgb_keyframes.len(), 1, "Undo brings the pictures back: the history snapshot is taken before they are dropped");
         drop(tx);
     }
 
@@ -23039,7 +23112,7 @@ pub(crate) mod tests {
         for id in 1..=10u32 {
             add_fixed_pass(&mut app, id, vec![Point3D::new([id as f32, 0.0, 0.0]).with_normal([0.0, 0.0, 1.0])], Transform::default());
             let tracker = app.passes.iter().find(|p| p.id == id).unwrap().tracker.clone();
-            resync.push(history_ops::Resync { pass: id, tracker, flags: Vec::new(), rebuild: true });
+            resync.push(history_ops::Resync { pass: id, tracker, flags: Vec::new(), world_start: None, rebuild: true });
         }
         app.spawn_frames_job(resync, "Undo");
         assert!(app.busy.is_some());
@@ -23785,7 +23858,7 @@ pub(crate) mod tests {
 
     /// A running capture of a new, empty pass `id` (the others hidden as at a real start),
     /// fed through the scan update channel like the scan worker does.
-    fn start_view_capture(app: &mut ScanCraftApp, id: u32) -> mpsc::Sender<ScanUpdate> {
+    pub(super) fn start_view_capture(app: &mut ScanCraftApp, id: u32) -> mpsc::Sender<ScanUpdate> {
         for p in &mut app.passes {
             p.layer.visible = false;
         }
@@ -24059,7 +24132,7 @@ pub(crate) mod tests {
         }
         // Frame 2 is before world_start (5): restore must be refused without starting a job or recording undo.
         app.set_frame_discarded(1, 2, false);
-        assert!(app.status.contains("earlier start"), "expected refusal message, got {:?}", app.status);
+        assert!(app.status.contains("another start of the scan"), "expected refusal message, got {:?}", app.status);
         assert!(app.busy.is_none(), "a refused restore must not schedule a rebuild job");
         assert!(app.passes[0].tracker.lock().unwrap().keyframes().iter().find(|k| k.id == 2).unwrap().discarded);
 
