@@ -59,6 +59,14 @@ does the same when the platter gives no depth.
 - The 5 %, 35 % and one-twelfth limits come from the simulator scenes; the first two were not varied.
 - `MockShape::Wedge` and `MockMotion::camera_elevation_deg` are new in the simulator.
 
+## Tests
+
+- `tests/continue_face_support.rs`: 5 pass. App, Continue and turntable tests: 55 pass, 3 ignored.
+- `scancraft-pipeline` and `scancraft-slam`: 636 pass, 54 ignored, 1 fails:
+  `handheld_printed_table_...` in `after_pass` (p95 1.646 -> 0.867 mm, wants half). AGENTS.md lists
+  it as already red; it is a handheld pass. No limit was changed.
+- `cargo check --release --workspace --exclude scancraft-splat --tests --examples`: passes.
+
 ## To measure on real recordings
 
 1. The three split recordings: matched points after the lock, lost pictures, drift. The log says why
