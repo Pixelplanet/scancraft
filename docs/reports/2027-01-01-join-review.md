@@ -65,14 +65,13 @@ stretch do not answer.
 
 Held. The texture pictures do not always rebuild the views.
 
-- Done: an unreadable `picture_views.bin` is an unread part like `views.bin` and `places.bin`: named
-  at Open, kept by a save, brought along by Save As. Track Again and Check Pass do not need it.
-- Tests: the file is added to `a_file_that_cannot_be_read_costs_only_its_part_and_a_save_keeps_it`
-  and `a_pass_with_an_unreadable_record_is_not_continued_over_it` (`audit_tests.rs`). Both fail
-  without the fix.
-- Consequence: Continue Pass is refused for such a pass, as for the other two files. Before, it fell
-  back on the texture pictures. With a file that stays damaged, that pass can only be continued after
-  `picture_views.bin` is removed by hand; it then makes views from its pictures.
+- Done: a pass whose `picture_views.bin` could not be read no longer loses the file: a save without
+  views of its own leaves it, and Save As takes it along. Nothing is asked or refused, as before
+  (the existing test of a damaged file expects only a log line), and Continue Pass still works from
+  the texture pictures.
+- Test: `picture_views_that_cannot_be_read_are_not_removed_by_a_save` (`audit_tests.rs`). Without
+  the fix the file is gone after the first save.
+- Limit: if such a pass is continued and saved, the views of that session replace the file.
 
 ## Not changed
 

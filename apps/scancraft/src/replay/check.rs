@@ -38,7 +38,7 @@ pub(super) fn stored(dir: &Path, id: u32) -> Result<RunInput, String> {
         || p.meta
             .unread
             .iter()
-            .any(|u| !u.part.only_finds_a_place())
+            .any(|u| u.part != crate::app::unread::Part::Places)
     {
         return Err("Missing or unreadable pass data".into());
     }

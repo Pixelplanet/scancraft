@@ -485,6 +485,9 @@ pub struct PassMeta {
     /// Parts of the saved pass that could not be read when the project was opened: a save keeps
     /// their files and entries (`crate::app::unread`).
     pub unread: Vec<UnreadPart>,
+    /// The pass's `picture_views.bin` could not be read: a save with no views of its own keeps it
+    /// and takes it along. (Not an unread part: nothing is asked or refused for it.)
+    pub picture_views_unread: bool,
     /// First keyframe id belonging to the present world frame (0 when the pass never started over).
     /// Keyframes with smaller ids were stored in an ended world frame and cannot be restored into
     /// this pass (`notice-core` #5).
@@ -550,6 +553,7 @@ impl PassMeta {
             tracked_again: None,
             pass_checked: None,
             unread: Vec::new(),
+            picture_views_unread: false,
             world_start_keyframe_id: 0,
             worlds: Vec::new(),
             kept_config: Vec::new(),
@@ -1631,8 +1635,8 @@ fn write_project(
             files::write_places(&places_file, poses_key(&kfs), &records).map_err(|e| e.to_string())?;
         }
         let pictures_file = dir.join(files::picture_views_path(p.id));
-        if picture_views.is_empty() && missing(Part::PictureViews) {
-            // Left as it is, like the views above.
+        if picture_views.is_empty() && p.meta.picture_views_unread {
+            // The file was not read: it stays, and is back once it can be read.
         } else if picture_views.is_empty() {
             fsutil::remove_after(&pictures_file);
         } else {
@@ -1700,6 +1704,15 @@ fn write_project(
     for file in [MERGED_FILE, CLEANED_FILE, MESH_FILE] {
         if !outputs.iter().any(|o| o.file == file) {
             fsutil::remove_after(&dir.join(file));
+        }
+    }
+    if let Some(previous) = previous {
+        let from = files::project_root(previous).unwrap_or_else(|_| previous.to_path_buf());
+        for p in project.passes.iter().filter(|p| p.meta.picture_views_unread) {
+            let rel = files::picture_views_path(p.id);
+            if let Err(e) = crate::app::unread::bring_along(&from, dir, &rel) {
+                log::warn!("{rel} was not brought along: {e}");
+            }
         }
     }
     let mut not_brought: Vec<String> = Vec::new();
@@ -1851,10 +1864,14 @@ pub fn load_readable(path: &Path) -> Result<(StoredProject, Unread), String> {
             parts.push(unread.part(&record.name, Part::Places, vec![files::places_path(record.id)], &e));
             Vec::new()
         });
-        let picture_views = read_picture_views(dir, record.id).unwrap_or_else(|e| {
-            parts.push(unread.part(&record.name, Part::PictureViews, vec![files::picture_views_path(record.id)], &e));
-            Vec::new()
-        });
+        // No question about these, only a log line: they only help to find a place again.
+        let (picture_views, picture_views_unread) = match read_picture_views(dir, record.id) {
+            Ok(views) => (views, false),
+            Err(e) => {
+                log::warn!("{}: {e}: not used", files::picture_views_path(record.id));
+                (Vec::new(), true)
+            }
+        };
         let whole_basis_now = whole_pass_basis(record.frames, keyframes.iter().filter(|k| !k.discarded).count(), surface.as_ref().map_or(0, |s| s.points.len()));
         passes.push(StoredPass {
             id: record.id,
@@ -1896,6 +1913,7 @@ pub fn load_readable(path: &Path) -> Result<(StoredProject, Unread), String> {
                     },
                 marker_map,
                 unread: parts,
+                picture_views_unread,
                 kept_config,
             },
             places,
