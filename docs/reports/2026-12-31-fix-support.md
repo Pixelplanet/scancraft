@@ -63,8 +63,8 @@ does the same when the platter gives no depth.
 
 - `tests/continue_face_support.rs`: 5 pass. App, Continue and turntable tests: 55 pass, 3 ignored.
 - `scancraft-pipeline` and `scancraft-slam`: 636 pass, 54 ignored, 1 fails:
-  `handheld_printed_table_...` in `after_pass` (p95 1.646 -> 0.867 mm, wants half). AGENTS.md lists
-  it as already red; it is a handheld pass. No limit was changed.
+  `handheld_printed_table_...` in `after_pass` (p95 1.646 -> 0.867 mm, wants half). The base fails it
+  with the same numbers. No limit was changed.
 - `cargo check --release --workspace --exclude scancraft-splat --tests --examples`: passes.
 
 ## To measure on real recordings
