@@ -92,3 +92,44 @@ pub fn render(c: Capture<'_>, dense: bool) -> Vec<Frame> {
     }
     frames
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{missing_end, scene::Scene};
+
+    #[test]
+    fn cropped_floor_still_blocks_the_table_in_both_pass_frames() {
+        let mut frames = vec![];
+        let s = Scene::record(341, false, false, |c| frames.push(render(c, false)));
+        for (k, views) in frames.iter().enumerate() {
+            let sign = if k == 0 { 1. } else { -1. };
+            let floor = Vec3::new(sign * 18., 0., 4.);
+            assert!(s.passes[k]
+                .points
+                .iter()
+                .all(|(p, _)| s.truth[k].transform_point3(*p).distance(floor) > 5.));
+            let local = |v: &Frame, p| v.sensor_from_pass.transform_point3(s.truth[k].inverse().transform_point3(p));
+            let top = views.last().unwrap();
+            assert!(top.part_only.sees_through(local(top, floor + Vec3::Z * 5.), 1.));
+            assert!(views.iter().all(|v| !v.view.sees_through(local(v, floor), 0.5)));
+            let outside = local(top, Vec3::new(50., 0., 12.));
+            assert!(top.view.sees_through(outside, 1.));
+            assert!(!top.part_only.sees_through(outside, 1.));
+        }
+    }
+
+    #[test]
+    fn dense_render_does_not_change_the_alignment_clouds() {
+        let standard = missing_end::scene(0);
+        let dense = missing_end::record(0, true, |_| {});
+        for (a, b) in standard.passes.iter().zip(&dense.passes) {
+            assert_eq!(a.points, b.points);
+        }
+        let standard = Scene::new(261, false);
+        let dense = Scene::record(261, false, true, |_| {});
+        for (a, b) in standard.passes.iter().zip(&dense.passes) {
+            assert_eq!(a.points, b.points);
+        }
+    }
+}
