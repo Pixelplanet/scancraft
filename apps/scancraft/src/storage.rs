@@ -258,10 +258,46 @@ impl SaveConflict {
     }
 }
 
+// How many of the disk-touching save checks this thread made (tests): a thread that draws the
+// app bar or the Save card must make none (project-app-1); the background job makes its calls on
+// its own thread, which this thread-local does not see.
+#[cfg(test)]
+std::thread_local! {
+    static DISK_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Count one disk-touching save check on this thread (tests).
+#[cfg(test)]
+fn count_disk_call() {
+    DISK_CALLS.with(|c| c.set(c.get() + 1));
+}
+
+/// How many disk-touching save checks this thread made (tests).
+#[cfg(test)]
+pub fn disk_calls_here() -> u64 {
+    DISK_CALLS.with(std::cell::Cell::get)
+}
+
+/// Forget the disk calls this thread made so far (tests).
+#[cfg(test)]
+pub fn reset_disk_calls() {
+    DISK_CALLS.with(|c| c.set(0));
+}
+
+/// The free room on the drive of `dir`, when it can be read. Never call it while drawing
+/// (project-app-1).
+pub fn free_room(dir: &Path) -> Option<u64> {
+    #[cfg(test)]
+    count_disk_call();
+    scancraft_io::fsutil::free_space(dir).ok()
+}
+
 /// What a save into `target` would mix with or replace: `Some` with a sentence when `target` is an
 /// existing bundle file, or a folder that holds a project (also one that cannot be read) or the
-/// data of passes.
+/// data of passes. Never call it while drawing (project-app-1).
 pub fn occupied(target: &Path) -> Option<String> {
+    #[cfg(test)]
+    count_disk_call();
     use scancraft_io::project as files;
     if files::has_extension(target, files::BUNDLE_EXTENSION) {
         return target.is_file().then(|| format!("{} exists already and is not this project's bundle.", target.display()));
@@ -325,16 +361,33 @@ pub fn name_problem(name: &str) -> Option<&'static str> {
 }
 
 /// Why `folder` cannot be the folder to save in, in plain words; `None` when it is allowed. The
-/// folder may not exist yet (the save creates it).
+/// folder may not exist yet (the save creates it). The Save card's checks that run every frame
+/// use the two halves apart: [`folder_text_problem`] reads the text only, [`folder_disk_problem`]
+/// asks the disk and runs on a background thread (project-app-1).
 pub fn folder_problem(folder: &str) -> Option<String> {
+    folder_text_problem(folder).or_else(|| folder_disk_problem(folder))
+}
+
+/// The half of [`folder_problem`] the text alone says: empty, not a full path from the drive up.
+pub fn folder_text_problem(folder: &str) -> Option<String> {
     let folder = folder.trim().trim_matches('"').trim();
     if folder.is_empty() {
         return Some("Enter the folder to save in".into());
     }
-    let path = Path::new(folder);
-    if !path.is_absolute() {
+    if !Path::new(folder).is_absolute() {
         return Some("Enter the full path of the folder, from the drive up".into());
     }
+    None
+}
+
+/// The half of [`folder_problem`] that asks the disk: something in the way of the folder, or the
+/// folder of a project itself. Never call it while drawing (project-app-1): on a network drive
+/// that is switched off it can hang the frame.
+pub fn folder_disk_problem(folder: &str) -> Option<String> {
+    #[cfg(test)]
+    count_disk_call();
+    let folder = folder.trim().trim_matches('"').trim();
+    let path = Path::new(folder);
     if path.is_file() {
         return Some(format!("{folder} is a file: choose a folder"));
     }
@@ -342,6 +395,86 @@ pub fn folder_problem(folder: &str) -> Option<String> {
         return Some(format!("{folder} is a project itself: choose the folder above it"));
     }
     None
+}
+
+/// How long the Save card keeps a background answer before it asks the disk again.
+const SAVE_CHECK_AGAIN: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// What the Save card's background check found.
+#[derive(Clone, Default)]
+pub struct SaveAnswer {
+    /// Why the folder cannot be used under the disk rules ([`folder_disk_problem`]).
+    pub why: Option<String>,
+    /// What the target holds ([`occupied`]).
+    pub holds: Option<String>,
+    /// The free room in the folder bundles are unpacked into (the bundle card names it).
+    pub free: Option<u64>,
+}
+
+/// The Save card's background check (project-app-1): the card asks the disk only from here,
+/// never while it draws.
+#[derive(Default)]
+pub struct SaveFolderCheck {
+    /// What the check runs for: the Save in folder, the name, the form, the unpack folder.
+    key: (String, String, bool, PathBuf),
+    /// When the running or last check was started: an answer older than [`SAVE_CHECK_AGAIN`] is
+    /// asked again.
+    at: Option<std::time::Instant>,
+    /// The answer, once it arrived; only shown for the key it was started for.
+    answer: Option<SaveAnswer>,
+    /// The job whose answer is awaited, started for `key`.
+    job: Option<std::sync::mpsc::Receiver<SaveAnswer>>,
+}
+
+impl crate::app::ScanCraftApp {
+    /// The Save card's answer for `folder`, `name` and `bundle`, starting a background job when
+    /// they changed (or the last answer is stale) and taking in the one that arrived. `None`
+    /// while no answer is there: the card says "Checking the folder…" and leaves Save enabled.
+    /// The job asks for a repaint when it has answered.
+    pub fn refresh_save_check(&mut self, folder: String, name: String, bundle: bool, ctx: &eframe::egui::Context) -> Option<SaveAnswer> {
+        let key = (folder, name, bundle, self.prefs.work_root());
+        // Take in an answer that arrived; it was started for the stored key.
+        if let Some(rx) = &self.save_check.job {
+            match rx.try_recv() {
+                Ok(answer) => {
+                    self.save_check.job = None;
+                    self.save_check.answer = Some(answer);
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    // The job ended without an answer (a panic): ask again.
+                    self.save_check.job = None;
+                    self.save_check.at = None;
+                }
+            }
+        }
+        let changed = self.save_check.key != key;
+        let stale = self.save_check.at.is_some_and(|at| at.elapsed() >= SAVE_CHECK_AGAIN);
+        if changed || self.save_check.job.is_none() && (stale || self.save_check.at.is_none()) {
+            // A job still running for an older key is dropped with its receiver: its answer
+            // would say nothing about what the fields say now.
+            let (folder, name, _, root) = key.clone();
+            let ctx = ctx.clone();
+            let (tx, rx) = std::sync::mpsc::channel();
+            let rt = self.rt.clone();
+            self.save_check.key = key.clone();
+            self.save_check.at = Some(std::time::Instant::now());
+            if changed {
+                // An answer of an older key says nothing about what the fields say now.
+                self.save_check.answer = None;
+            }
+            self.save_check.job = Some(rx);
+            rt.spawn_blocking(move || {
+                let why = folder_disk_problem(&folder);
+                let holds = occupied(&save_target(&folder, &name, bundle));
+                let free = bundle.then(|| free_room(&root)).flatten();
+                let _ = tx.send(SaveAnswer { why, holds, free });
+                // The card sees the answer when it draws, and nothing else may ask for a frame.
+                ctx.request_repaint();
+            });
+        }
+        (self.save_check.key == key).then(|| self.save_check.answer.clone()).flatten()
+    }
 }
 
 /// The place a save writes: `folder/name` as a project folder, `folder/name.scancraftz` as a
@@ -373,7 +506,10 @@ pub fn split_bundle_path(text: &str) -> Option<(PathBuf, String)> {
 
 /// Whether the drive `folder` is on is gone (Windows: its root does not exist; elsewhere: the
 /// first component under the root does not). A folder that may still be created is not gone.
+/// Asks the disk: never call it while drawing (project-app-1).
 pub fn drive_missing(folder: &Path) -> bool {
+    #[cfg(test)]
+    count_disk_call();
     #[cfg(windows)]
     {
         use std::path::Component;
@@ -805,6 +941,62 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    /// project-app-1: the app bar and the Save card asked the disk on every frame (whether the
+    /// default folder's drive is there, the folder, the target), so with a network drive switched
+    /// off the window could hang during a capture. Now only the background check asks, and the
+    /// card says "Checking the folder…" until its answer arrives.
+    #[test]
+    fn the_app_bar_and_the_save_card_do_not_ask_the_disk_while_they_draw() {
+        let mut app = crate::app::tests::app();
+        app.rename_project("Bracket").unwrap();
+        let dir = temp("draw-disk");
+        // A last save folder: the old tooltip asked the disk whether its drive is still there.
+        app.prefs.last_save_folder = Some(dir.join("last"));
+        app.open_tool(crate::model::Tool::SaveProject);
+        assert_eq!(app.tool, Some(crate::model::Tool::SaveProject));
+        app.settings.save_folder = dir.display().to_string();
+        app.settings.save_name = "Bracket".to_string();
+        // As a bundle: that card also shows the room in the unpack folder.
+        app.settings.save_bundle = true;
+        reset_disk_calls();
+        let ctx = eframe::egui::Context::default();
+        scancraft_ui::fonts::install(&ctx);
+        let screen = eframe::egui::Rect::from_min_size(eframe::egui::Pos2::ZERO, eframe::egui::vec2(1440.0, 900.0));
+        let mut answered = false;
+        for _ in 0..20 {
+            let input = eframe::egui::RawInput { screen_rect: Some(screen), focused: true, ..Default::default() };
+            let _ = crate::test_frame::run_ui(&ctx, input, |ui| {
+                crate::ui_shell::app_bar(&mut app, ui);
+                crate::ui_panels::save_project_modal(&mut app, ui.ctx());
+            });
+            assert_eq!(disk_calls_here(), 0, "the thread that draws asked the disk");
+            answered |= app.save_check.job.is_none() && app.save_check.answer.is_some();
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        assert!(answered, "the background check answered while the card was open");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// project-app-1: the answer must show up by itself. With nothing else asking for frames the
+    /// card would stand at "Checking the folder…" until the mouse moved.
+    #[test]
+    fn the_background_check_of_the_save_card_asks_for_a_frame_when_it_answers() {
+        let mut app = crate::app::tests::app();
+        let dir = temp("check-repaint");
+        let ctx = eframe::egui::Context::default();
+        let asked = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = asked.clone();
+        ctx.set_request_repaint_callback(move |_| flag.store(true, std::sync::atomic::Ordering::SeqCst));
+        assert!(app.refresh_save_check(dir.display().to_string(), "Bracket".into(), false, &ctx).is_none());
+        let t0 = std::time::Instant::now();
+        while !asked.load(std::sync::atomic::Ordering::SeqCst) && t0.elapsed() < std::time::Duration::from_secs(5) {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(asked.load(std::sync::atomic::Ordering::SeqCst), "the answer asked for no frame");
+        assert!(app.refresh_save_check(dir.display().to_string(), "Bracket".into(), false, &ctx).is_some());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

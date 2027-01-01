@@ -77,6 +77,16 @@ fn verdict_colour(v: scancraft_align::Verdict, t: &Tokens) -> egui::Color32 {
 /// The closing advice of the doubt tips that end in it.
 const DOUBT_TIP_END: &str = "Check it in the view before Merge. If it is wrong, Align Pass on this pass steps through the placements (Next Placement), or Point Pairs places it by hand. Accepting Point Pairs or an Align Pass result that is not ambiguous clears this warning; Refine All keeps it.";
 
+/// Why a proposal is ambiguous, for its tooltip. `before`: the strongest rival is where the pass
+/// was before the user flipped it, or turned it by numbers (about any axis, so not always "over").
+fn ambiguity_why(before: bool) -> &'static str {
+    if before {
+        "The pass fits as well where it was before you turned it, so it may have been right. "
+    } else {
+        "The part looks the same from more than one side (a plate, a box, a repeated pattern), so the best placement is a guess between them. "
+    }
+}
+
 /// The tooltip of a selected pass's "Ambiguous" line: what it means and how to decide it.
 fn doubt_tip(d: crate::project::PlacementDoubt, wall: Option<&scancraft_align::ThroughWall>) -> String {
     // The user moved the pass off its measured pose: that is the doubt now, whatever the measured
@@ -1303,14 +1313,17 @@ fn take_bundle_path(app: &mut ScanCraftApp, text: &str) -> bool {
 /// The Save Project card: the name, the folder to save in and the form (a project folder or a
 /// bundle file), then the passes, notes, recording and what a bundle takes. The target is made
 /// from the three fields by `crate::storage::save_target` — the same function the direct save and
-/// close / quit use. Returns whether Enter was pressed in the Name field (the modal saves then).
+/// close / quit use. The disk is asked only by the background check
+/// ([`crate::storage::SaveFolderCheck`]), never while the card draws (project-app-1). Returns
+/// whether Enter was pressed in the Name field (the modal saves then).
 fn save_project_form(app: &mut ScanCraftApp, ui: &mut egui::Ui) -> bool {
     use scancraft_io::bundle::Item;
     let t = Tokens::get();
     let as_bundle = app.settings.save_bundle;
     let is_bundle_tab = app.project.store.is_bundle();
     let name_reason = crate::storage::name_problem(&app.settings.save_name);
-    let folder_reason = crate::storage::folder_problem(&app.settings.save_folder);
+    let folder_reason = crate::storage::folder_text_problem(&app.settings.save_folder);
+    let checked = app.refresh_save_check(app.settings.save_folder.clone(), app.settings.save_name.clone(), as_bundle, ui.ctx());
     let mut save_now = false;
 
     // 1. Name: the project's name, full width. A project the user has not named yet gets the
@@ -1373,6 +1386,17 @@ fn save_project_form(app: &mut ScanCraftApp, ui: &mut egui::Ui) -> bool {
     });
     if let Some(why) = &folder_reason {
         kit::status_line(ui, why, t.warning);
+    } else {
+        // The disk rules are answered by the background check; while none is there the card says
+        // so and Save stays enabled.
+        match &checked {
+            Some(a) => {
+                if let Some(why) = &a.why {
+                    kit::status_line(ui, why, t.warning);
+                }
+            }
+            None => kit::status_line(ui, "Checking the folder…", t.text_dim),
+        }
     }
 
     // 3. Save as: the form. Switching it changes neither name nor folder.
@@ -1383,7 +1407,8 @@ fn save_project_form(app: &mut ScanCraftApp, ui: &mut egui::Ui) -> bool {
         }
     });
 
-    // 4. The full resulting place, wrapped, never cut; a warning when something else is there.
+    // 4. The full resulting place, wrapped, never cut; a warning when something else is there
+    // (answered by the background check with the disk rules above).
     if name_reason.is_none() && folder_reason.is_none() {
         let target = app.save_target_field();
         let own = app.project.path.as_ref().is_some_and(|p| crate::storage::same_path(p, &target));
@@ -1391,8 +1416,8 @@ fn save_project_form(app: &mut ScanCraftApp, ui: &mut egui::Ui) -> bool {
         let verb = if own { "Saves into" } else { "Creates" };
         ui.add(egui::Label::new(format!("{verb} {}", target.display())).wrap());
         if !own {
-            if let Some(what) = crate::storage::occupied(&target) {
-                kit::status_line(ui, &what, t.warning);
+            if let Some(what) = checked.as_ref().and_then(|a| a.holds.as_ref()) {
+                kit::status_line(ui, what, t.warning);
             }
         }
     }
@@ -1427,7 +1452,7 @@ fn save_project_form(app: &mut ScanCraftApp, ui: &mut egui::Ui) -> bool {
     }
     ui.add_space(t.space_6);
     let root = app.prefs.work_root();
-    let free = scancraft_io::fsutil::free_space(&root);
+    let free = checked.as_ref().and_then(|a| a.free);
     let browsing = app.picker.is_open();
     let tip = format!(
         "Where an opened bundle is unpacked while its tab is open (it needs room for the whole bundle). Pick a big drive for large scans.{}",
@@ -1456,10 +1481,18 @@ pub fn save_project_modal(app: &mut ScanCraftApp, ctx: &egui::Context) {
         return;
     }
     let t = Tokens::get();
+    // The background check first, so this frame's answer is there for the footer and the form.
+    let checked = app.refresh_save_check(app.settings.save_folder.clone(), app.settings.save_name.clone(), app.settings.save_bundle, ctx);
     // Save stays disabled while a field breaks a rule (the reason stands under the field) or the
-    // app is busy; the tooltip says why.
+    // app is busy; the tooltip says why. The disk rules come from the same background check the
+    // card uses (project-app-1); while none is there, Save stays enabled.
     let why_not = |app: &ScanCraftApp| {
-        let field = || crate::storage::name_problem(&app.settings.save_name).map(str::to_string).or_else(|| crate::storage::folder_problem(&app.settings.save_folder));
+        let field = || {
+            crate::storage::name_problem(&app.settings.save_name)
+                .map(str::to_string)
+                .or_else(|| crate::storage::folder_text_problem(&app.settings.save_folder))
+                .or_else(|| checked.as_ref().and_then(|a| a.why.clone()))
+        };
         app.tool_blocked(Tool::SaveProject).map(str::to_string).or_else(field)
     };
     let blocked = why_not(app);
@@ -2673,11 +2706,7 @@ fn align_body(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
             if let Some(a) = c.ambiguity {
                 // The headline says what is wrong; the tooltip what to do about it.
                 let rival_rms = if a.rival.quality.rmse_mm.is_finite() { format!(", RMS {:.2} mm", a.rival.quality.rmse_mm) } else { String::new() };
-                let why = if a.before {
-                    "The pass fits as well where it was before you turned it over, so it may have been right. "
-                } else {
-                    "The part looks the same from more than one side (a plate, a box, a repeated pattern), so the best placement is a guess between them. "
-                };
+                let why = ambiguity_why(a.before);
                 let tip = format!(
                     "{why}\
                      The strongest rival is {:.0}° and {:.0} mm away{rival_rms}. Step through the placements and check each in the view. \
@@ -3169,6 +3198,16 @@ pub(crate) fn selection_for_test(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
 mod tests {
     use super::*;
     use scancraft_align::{Agreement, Consistency, Quality};
+
+    /// A typed half turn about the vertical turns nothing over, and leads to the same sentence as
+    /// a flip: it must hold for both.
+    #[test]
+    fn the_rival_where_the_pass_was_is_not_called_turned_over() {
+        let why = ambiguity_why(true);
+        assert!(why.contains("where it was before you turned it,"), "{why}");
+        assert!(!why.contains("turned it over"), "{why}");
+        assert!(!ambiguity_why(false).contains("before you"));
+    }
 
     fn check(agreement: Option<Agreement>, consistency: Consistency, reverse_check: Option<Agreement>) -> AlignCheck {
         AlignCheck {

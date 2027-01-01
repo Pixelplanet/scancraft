@@ -355,6 +355,18 @@ fn zip_error(path: &Path, e: ZipError) -> IoError {
     }
 }
 
+/// The error of writing the bundle `dest`, with what a full drive means added when that was the
+/// cause (save-core-2): the ZIP is written after the working folder's own save, outside it.
+fn on_full_drive(e: IoError, dest: &Path, dest_dir: &Path) -> IoError {
+    match e {
+        IoError::Io(e) if e.kind() == io::ErrorKind::StorageFull => {
+            let text = fsutil::full_drive_text(dest_dir, "bundle", dest.exists(), "");
+            IoError::Io(io::Error::new(io::ErrorKind::StorageFull, format!("{e}. {text}")))
+        }
+        e => e,
+    }
+}
+
 /// Whether an entry name may become a file below the working folder on every system.
 fn is_safe_entry_name(name: &str) -> bool {
     fsutil::is_safe_relative(name) && !name.chars().any(|c| c.is_control() || "<>\"|?*".contains(c)) && name.split('/').all(|part| !part.ends_with(['.', ' ']))
@@ -849,7 +861,7 @@ fn write(
     let tmp = fsutil::tmp_path(dest);
     let mut states = Vec::new();
     let result = (|| -> Result<(), IoError> {
-        let mut zw = ZipWriter::new(BufWriter::with_capacity(CHUNK, File::create(&tmp)?));
+        let mut zw = ZipWriter::new(BufWriter::with_capacity(CHUNK, fsutil::ZipFile(File::create(&tmp)?)));
         let mut manifest_entries = Vec::with_capacity(plan.len());
         for p in &plan {
             let z = |e| zip_error(&tmp, e);
@@ -901,7 +913,7 @@ fn write(
         zw.start_file(MANIFEST_ENTRY, zip_options(json.len() as u64, fsutil::system_ns(std::time::SystemTime::now()))).map_err(|e| zip_error(&tmp, e))?;
         zw.write_all(&json)?;
         let file = zw.finish().map_err(|e| zip_error(&tmp, e))?.into_inner().map_err(|e| e.into_error())?;
-        file.sync_all()?;
+        file.0.sync_all()?;
         Ok(())
     })();
     // The source must be closed before it is replaced.
@@ -909,7 +921,7 @@ fn write(
     let result = result.and_then(|()| fsutil::rename_replace(&tmp, dest).map_err(IoError::from));
     if let Err(e) = result {
         let _ = fs::remove_file(&tmp);
-        return Err(e);
+        return Err(on_full_drive(e, dest, dest_dir));
     }
     report.entries = plan.len() + 1;
     report.bytes = fs::metadata(dest)?.len();

@@ -71,14 +71,20 @@ pub struct View {
     pub rect: [f32; 4],
     /// World mm per screen point, per mm of view depth: mm_per_px(d) = d * scale.
     pub scale: f32,
+    /// The camera's near plane, mm: what it draws begins here.
+    pub near: f32,
+    /// The camera's far plane, mm: what it draws ends here.
+    pub far: f32,
 }
 
 impl View {
-    /// Screen position (points, absolute) and view depth (mm) of `p`; `None` behind the camera.
-    /// Points outside the viewport still project (a splat may reach in).
+    /// Screen position (points, absolute) and view depth (mm) of `p`; `None` behind the camera
+    /// or outside the camera's near and far planes: the camera draws none of those, so they are
+    /// neither markable nor occluders. Points outside the viewport still project (a splat may
+    /// reach in).
     pub fn project(&self, p: Vec3) -> Option<(f32, f32, f32)> {
         let c = self.vp * p.extend(1.0);
-        if c.w <= 1e-3 {
+        if c.w <= 1e-3 || c.w < self.near || c.w > self.far {
             return None;
         }
         let n = c.truncate() / c.w;

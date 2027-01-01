@@ -1417,6 +1417,69 @@
         let _ = fs::remove_dir_all(&root);
     }
 
+    /// save-core-2: a save stages a second copy of nearly the whole project, so on a full drive
+    /// the user got only the system's error text. The error now says that the drive is full, why
+    /// the save needs the room, how much is free, that the project on disk is unchanged, and what
+    /// to do — and it names the leftover folders that can be deleted, with their sizes. The
+    /// original error stays in the text.
+    #[test]
+    fn a_save_on_a_full_drive_says_what_happened_and_leaves_the_project_unchanged() {
+        let root = temp("full-drive-says");
+        write_files(&root, &old_files());
+        // The leftover of an earlier interrupted save, kept beside the project: its room is free
+        // for the taking.
+        let aside = root.join(format!("{SET_ASIDE_PREFIX}2020-01-01-1"));
+        fs::create_dir_all(&aside).unwrap();
+        fs::write(aside.join("leftover.bin"), vec![0u8; 3_000_000]).unwrap();
+        // Two that may hold the only copy of what an interrupted save replaced: one with the
+        // save's record, one with files under `old`. Neither may be offered for deletion.
+        let with_record = root.join(format!("{SET_ASIDE_PREFIX}2020-01-01-2"));
+        fs::create_dir_all(&with_record).unwrap();
+        fs::write(with_record.join(COMMIT_FILE), b"{}").unwrap();
+        let with_old = root.join(format!("{SET_ASIDE_PREFIX}2020-01-01-3"));
+        fs::create_dir_all(with_old.join("old").join("pass-1")).unwrap();
+        fs::write(with_old.join("old").join("pass-1").join("keyframes.bin"), b"the only copy").unwrap();
+        let before = snapshot(&root);
+        crate::fsutil::fail_writes_after(Some(0));
+        let result = save_new(&root);
+        crate::fsutil::fail_writes_after(None);
+        let err = result.expect_err("the save fails on the full drive");
+        assert!(err.contains("No space left"), "the original error is kept: {err}");
+        assert!(err.contains("drive is full"), "{err}");
+        assert!(err.contains("a second time before it replaces the old one"), "{err}");
+        assert!(err.contains("is free"), "{err}");
+        assert!(err.contains("The project on disk is unchanged"), "{err}");
+        assert!(err.contains("Save As"), "{err}");
+        assert!(err.contains("unfinished-save-2020-01-01-1"), "the leftover folder is named: {err}");
+        assert!(err.contains("3 MB"), "with its size: {err}");
+        assert!(!err.contains("unfinished-save-2020-01-01-2"), "a folder with a save's record is never offered for deletion: {err}");
+        assert!(!err.contains("unfinished-save-2020-01-01-3"), "a folder with old files is never offered for deletion: {err}");
+        // Nothing was replaced, no save folder is left, and the leftover stays as it was.
+        assert_eq!(snapshot(&root), before, "the project is byte for byte the old one");
+        let entries = save_folder_entries(&root);
+        assert!(entries.iter().all(|n| n.starts_with(SET_ASIDE_PREFIX)), "no save folder is left: {entries:?}");
+        assert_eq!(fs::read(aside.join("leftover.bin")).unwrap().len(), 3_000_000, "the leftover folder is untouched");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// save-core-2: a first save has no old project, so the sentence speaks of neither one nor
+    /// of room for two copies.
+    #[test]
+    fn a_first_save_on_a_full_drive_claims_no_old_project() {
+        let root = temp("full-drive-first");
+        crate::fsutil::fail_writes_after(Some(0));
+        let result = save_new(&root);
+        crate::fsutil::fail_writes_after(None);
+        let err = result.expect_err("the save fails on the full drive");
+        assert!(err.contains("drive is full"), "{err}");
+        assert!(err.contains("is free"), "{err}");
+        assert!(err.contains("No project was written"), "{err}");
+        assert!(err.contains("Save As"), "{err}");
+        assert!(!err.contains("the old one"), "{err}");
+        assert!(!err.contains("on disk is unchanged"), "{err}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
     /// Finding E (run 5): the swap re-reads a place's old content only when its stamp may have
     /// changed since the record. On a file system with sub-second time stamps an exactly
     /// unchanged stamp (same length, same modification time) proves the content is unchanged, so

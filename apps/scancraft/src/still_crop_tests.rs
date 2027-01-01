@@ -134,6 +134,45 @@ fn a_replay_does_as_its_record_says_and_track_again_as_the_setting_says() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// track-again-3: a recovery of a recording ignored that its session was captured with "leave out
+/// still things" off, so every frame of the recovered pass left points out. The recovery takes the
+/// setting from the session's own settings now; a session from before the rule (whose settings do
+/// not name it) keeps it on.
+#[test]
+fn a_recovered_recording_leaves_still_things_out_only_as_its_capture_did() {
+    let dir = temp_dir("still-crop-recover");
+    let (mut app, config) = turntable_app(&dir);
+    app.settings.leave_out_still = false;
+    let id = capture_pass(&mut app, config, 60);
+    recorded(&app, id);
+    let off = counts(&tracker(&app, id));
+    assert_eq!((off.1, off.2), (0, 0), "the capture itself left nothing out: {off:?}");
+    assert_eq!(said(&app, id, 0), Some(false));
+    // The recording is left behind as a crash leaves it, and a fresh app recovers it.
+    let staging = app.project.staging.clone().unwrap();
+    pump(&mut app, Duration::from_secs(60), "the capture files", &|_| {
+        crate::capture::read(&staging, id).is_some_and(|l| l.rows.len() >= 60)
+    });
+    let captures = dir.join("work/captures");
+    let old = captures.join(format!("{}-1", dead_pid()));
+    assert!(copy_tree(&staging, &old));
+    release(&mut app);
+    app.disconnect();
+    app.close_active_tab();
+    drop(app);
+    let mut app = crate::app::tests::app();
+    app.prefs.work_root = Some(dir.join("work"));
+    app.check_leftovers();
+    assert_eq!(app.orphan_captures.len(), 1, "{}", app.status);
+    app.recover_orphan_captures();
+    wait_for_jobs(&mut app, Duration::from_secs(120));
+    assert_eq!(app.passes.len(), 1, "the recording was recovered: {}", app.status);
+    let n = counts(&tracker(&app, id));
+    assert_eq!((n.1, n.2), (0, 0), "no frame of the recovered pass leaves points out: {n:?}");
+    release(&mut app);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn the_live_view_drops_what_was_shown_before_the_limit_was_known() {
     // Points of the view that the pass's limit does not keep go out, in the pass's own frame. The others move up:

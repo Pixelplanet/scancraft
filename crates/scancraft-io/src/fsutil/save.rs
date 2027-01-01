@@ -44,8 +44,8 @@ use crate::lock::{project_lock_held, Liveness, Owner};
 use crate::IoError;
 
 use super::{
-    after_op, civil_utc, held_by_test, is_safe_relative, mtime_ns, op_hook, own_save_path, rel_string, remove_waiting, rename_noreplace, rename_replace,
-    save_root_key, sha256_file, unix_now,
+    after_op, civil_utc, format_bytes, full_drive, full_drive_text, free_text, held_by_test, is_safe_relative, mtime_ns, op_hook, own_save_path, rel_string, remove_waiting,
+    rename_noreplace, rename_replace, save_root_key, sha256_file, unix_now,
 };
 
 /// The prefix of a save folder in the project folder: `.scancraft-save-<owner token>`.
@@ -400,7 +400,9 @@ pub fn save_set<T>(
             &settled.notices,
         ));
     }
-    let (dir, owner) = create_save_folder(root).map_err(|e| with_settled_notices(e, &settled.notices))?;
+    // The note of a full-drive failure is per save (save-core-2).
+    super::clear_full_drive();
+    let (dir, owner) = create_save_folder(root).map_err(|e| with_settled_notices(full_drive_sentence(root, e), &settled.notices))?;
     let (out, mut notices) = match run_save(root, &dir, &owner, &project_rel, save) {
         Ok(ok) => ok,
         Err(e) => return Err(with_settled_notices(e, &settled.notices)),
@@ -1121,6 +1123,71 @@ fn remove_record_retry(dir: &Path) -> io::Result<()> {
     Err(last.expect("three attempts"))
 }
 
+/// Whether a set-aside folder holds nothing the project could need: no save's record and no file
+/// under `old`. One with either may hold the only copy of what an interrupted save replaced, so it
+/// is never offered for deletion and never deleted. Anything that cannot be read counts as held.
+pub(crate) fn set_aside_is_expendable(dir: &Path) -> bool {
+    let not_there = |e: &io::Error| e.kind() == io::ErrorKind::NotFound;
+    let no_record = matches!(fs::symlink_metadata(dir.join(COMMIT_FILE)), Err(e) if not_there(&e));
+    let no_old = match fs::read_dir(dir.join(OLD_AREA)) {
+        Ok(mut entries) => entries.next().is_none(),
+        Err(e) => not_there(&e),
+    };
+    no_record && no_old
+}
+
+/// The error `e` of a save that failed before it replaced anything, with what a full drive means
+/// added when that was the cause (save-core-2). The leftover folders of earlier interrupted saves
+/// that can be deleted ([`set_aside_is_expendable`]) are named, each with its size. A `root`
+/// that is a bundle's working folder is not what the user chose to save to: the sentence names
+/// the folder the working folders are in, and gives no Save As advice (another place for a
+/// bundle is written through the same folder).
+fn full_drive_sentence(root: &Path, e: String) -> String {
+    if !full_drive() {
+        return e;
+    }
+    let mut leftovers: Vec<String> = Vec::new();
+    if let Ok(entries) = fs::read_dir(root) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with(SET_ASIDE_PREFIX) && entry.path().is_dir() && set_aside_is_expendable(&entry.path()) {
+                leftovers.push(format!("{} ({})", entry.path().display(), format_bytes(folder_size(&entry.path()))));
+            }
+        }
+    }
+    leftovers.sort();
+    let leftovers = if leftovers.is_empty() {
+        String::new()
+    } else {
+        format!(" The folder{} {} can be deleted to free room.", if leftovers.len() == 1 { "" } else { "s" }, leftovers.join(", "))
+    };
+    if root.join(crate::workdir::STATE_FILE).is_file() {
+        // The parent: a new bundle's own working folder is removed again after the failure.
+        let folders = root.parent().unwrap_or(root).display();
+        let free = free_text(root);
+        return format!("{e}. The drive is full: a bundle's project is first written into ScanCraft's working folders in {folders}, and {free}. No bundle was written.{leftovers} Free some room on that drive.");
+    }
+    // Asked before anything was swapped in: what is there now is what was there before.
+    format!("{e}. {}", full_drive_text(root, "project", crate::project::is_project(root), &leftovers))
+}
+
+/// The bytes of every file under `dir` (for save-core-2's message).
+fn folder_size(dir: &Path) -> u64 {
+    fn walk(dir: &Path, out: &mut u64) {
+        let Ok(entries) = fs::read_dir(dir) else { return };
+        for entry in entries.flatten() {
+            if entry.path().is_dir() {
+                walk(&entry.path(), out);
+            } else if let Ok(m) = entry.metadata() {
+                *out += m.len();
+            }
+        }
+    }
+    let mut out = 0;
+    walk(dir, &mut out);
+    out
+}
+
 /// Runs the save with the set active, then records and swaps it in (rules 1-3, 7).
 fn run_save<T>(root: &Path, dir: &Path, owner: &Owner, project_rel: &str, save: impl FnOnce() -> Result<T, String>) -> Result<(T, Vec<String>), String> {
     struct Clear;
@@ -1139,7 +1206,7 @@ fn run_save<T>(root: &Path, dir: &Path, owner: &Owner, project_rel: &str, save: 
             // next try, and the next save starts fresh.
             drop(clear);
             let _ = fs::remove_dir_all(dir);
-            return Err(e);
+            return Err(full_drive_sentence(root, e));
         }
     };
     let set = SET.with(|s| s.borrow_mut().take()).expect("the set is still here");
@@ -1148,12 +1215,12 @@ fn run_save<T>(root: &Path, dir: &Path, owner: &Owner, project_rel: &str, save: 
         Ok(record) => record,
         Err(e) => {
             let _ = fs::remove_dir_all(dir);
-            return Err(e);
+            return Err(full_drive_sentence(root, e));
         }
     };
     if let Err(e) = write_commit(dir, &record) {
         let _ = fs::remove_dir_all(dir);
-        return Err(format!("the save's record could not be written, so no file was replaced: {e}"));
+        return Err(full_drive_sentence(root, format!("the save's record could not be written, so no file was replaced: {e}")));
     }
     let mut notices = Vec::new();
     match swap_forward(root, dir, &record) {
@@ -1607,7 +1674,10 @@ fn set_aside(root: &Path, dir: &Path, out: &mut Settled, why: &SetAside) -> SetA
         };
         match renamed {
             Ok(()) => {
-                let name = target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                // The whole path, not the bare name: a set-aside folder can sit in the project
+                // folder or beside a working folder, and the name alone does not say where
+                // (save-core-5).
+                let name = target.display();
                 let sentence = match why {
                     SetAside::NoRecord => {
                         // No record: the swap never began — or it finished and the clean-up had
@@ -1633,7 +1703,7 @@ fn set_aside(root: &Path, dir: &Path, out: &mut Settled, why: &SetAside) -> SetA
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(e) => {
                 log::warn!("{} could not be set aside: {e}", dir.display());
-                let name = dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                let name = dir.display();
                 let sentence = match why {
                     SetAside::NoRecord => format!(
                         "the folder {name} holds files of a save that stopped before anything was replaced and could not be moved aside ({e}); it can be deleted when nothing is missing"
@@ -1651,7 +1721,7 @@ fn set_aside(root: &Path, dir: &Path, out: &mut Settled, why: &SetAside) -> SetA
         }
     }
     // Every name is taken: say so rather than stay silent.
-    let name = dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let name = dir.display();
     let sentence = format!("the project may hold files of two saves; the folder {name} holds the rest of an interrupted save and no free name was found to move it aside — keep that folder until the project has been checked");
     out.notices.push(sentence.clone());
     SetAsideResult::Failed(sentence)

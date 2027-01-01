@@ -319,7 +319,9 @@ impl ScanCraftApp {
     pub fn track_again_fixed_range(&self) -> Option<(f32, f32)> {
         let card = self.track_again.as_ref()?;
         let p = self.passes.iter().find(|p| p.id == card.pass)?;
-        let config = card.options.config(&p.meta.scan_config);
+        let log = p.meta.capture.as_ref().and_then(|c| c.lock().ok());
+        let pass_config = log.map_or_else(|| p.meta.scan_config.clone(), |l| again::scan_config_of(&l.record, &p.meta));
+        let config = card.options.config(&pass_config);
         super::scan_window::fixed_range_of(config.light, config.tracking, config.turntable_mode)
     }
 
@@ -1448,7 +1450,17 @@ fn left_pass(root: &Path, id: u32) -> Result<RunInput, String> {
         .filter(|r| scancraft_io::fsutil::is_safe_relative(r))
         .map(|r| format!("{}/{r}", scancraft_io::project::pass_dir(id)));
     meta.capture = Some(Arc::new(Mutex::new(log.clone())));
-    let options = Options::recorded(&first);
+    // The user's setting when the recording was captured: a recovery keeps it (track-again-3).
+    // The settings of a session from before the rule do not name it: the rule is on then.
+    let settings = log
+        .record
+        .captures
+        .first()
+        .map(|c| &c.settings)
+        .filter(|s| !s.is_null())
+        .unwrap_or(&log.record.settings);
+    let leave_out_still = settings.get("leave_out_still").and_then(serde_json::Value::as_bool).unwrap_or(true);
+    let options = Options { leave_out_still, ..Options::recorded(&first) };
     Ok(RunInput {
         id,
         log,

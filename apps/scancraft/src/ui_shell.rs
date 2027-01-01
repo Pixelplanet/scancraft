@@ -18,17 +18,24 @@ pub fn app_bar(app: &mut ScanCraftApp, root: &mut egui::Ui) {
         ui.painter().text(pos2(r.left() + 36.0, r.center().y), egui::Align2::LEFT_CENTER, "ScanCraft", fonts::semibold(t.font_heading), t.app_bar_text);
         let mut x = r.left() + 128.0;
         kit::app_bar_separator(ui.painter(), r, x - 18.0);
-        let undo_tip = match app.history.undo_label() {
-            Some(l) => format!("Undo {l} (Ctrl+Z)"),
-            None => "Undo (Ctrl+Z)".to_string(),
+        let stroke_to_undo = app.stroke_to_undo();
+        let undo_tip = if stroke_to_undo {
+            "Undo last stroke (Ctrl+Z)".to_string()
+        } else {
+            match app.history.undo_label() {
+                Some(l) => format!("Undo {l} (Ctrl+Z)"),
+                None => "Undo (Ctrl+Z)".to_string(),
+            }
         };
         let redo_tip = match app.history.redo_label() {
             Some(l) => format!("Redo {l} (Ctrl+Y)"),
             None => "Redo (Ctrl+Y)".to_string(),
         };
         let undo = Rect::from_center_size(pos2(x, r.center().y), vec2(32.0, 32.0));
-        if kit::app_bar_button(ui, undo, "undo", &undo_tip, app.undo_ready()).clicked() {
-            app.undo();
+        // With Select Points open the button takes back a stroke, like Ctrl+Z does (the toast's
+        // Undo and the History card name a project step and undo that step).
+        if kit::app_bar_button(ui, undo, "undo", &undo_tip, stroke_to_undo || app.undo_ready()).clicked() {
+            app.undo_or_stroke();
         }
         x += 32.0;
         let redo = Rect::from_center_size(pos2(x, r.center().y), vec2(32.0, 32.0));
@@ -72,7 +79,9 @@ pub fn app_bar(app: &mut ScanCraftApp, root: &mut egui::Ui) {
         let save = Rect::from_center_size(pos2(x, r.center().y), vec2(32.0, 32.0));
         let save_tip = match &app.project.path {
             Some(p) => format!("Save Project ({})", p.display()),
-            None if app.project.named => format!("Save {} in {}", app.project.name, app.default_save_folder().display()),
+            // No path is shown and the disk is not asked while the bar draws (project-app-1): the
+            // place a named, never-saved project goes is the default folder set in Settings.
+            None if app.project.named => format!("Save {} as a new project in the default project folder", app.project.name),
             None => "Save Project… (asks for a name and a folder)".to_string(),
         };
         let save_why = app.tool_blocked(Tool::SaveProject);

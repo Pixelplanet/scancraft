@@ -1010,6 +1010,9 @@ pub struct ScanCraftApp {
     pub proposal: Option<Arc<crate::removal::Proposal>>,
     /// The proposal being computed: its key and where the result arrives.
     pub(crate) proposal_job: Option<(u64, std::sync::mpsc::Receiver<Result<crate::removal::Proposal, String>>)>,
+    /// The Save card's background check of the folder and the target (project-app-1): the disk
+    /// is never asked while the card draws.
+    pub save_check: crate::storage::SaveFolderCheck,
     /// The key of a proposal that could not be computed, and why (not tried again until the key
     /// changes).
     pub proposal_failed: Option<(u64, String)>,
@@ -1458,6 +1461,7 @@ impl ScanCraftApp {
             revealed_by_undo: (false, Vec::new()),
             proposal: None,
             proposal_job: None,
+            save_check: Default::default(),
             proposal_failed: None,
             ai_picking: None,
             ai_object: crate::ai_object::AiObjectState::new(ai_engine.clone()),
@@ -18857,6 +18861,68 @@ pub(crate) mod tests {
         // Once the save is settled the entry can be removed (F3: it could not be before).
         scancraft_io::workdir::discard(&wd).unwrap();
         assert!(!wd.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// save-core-3: a leftover that holds an interrupted *first* save is recovered as a copy, but
+    /// the folder's state kept `complete: false` from before its project existed, so the next
+    /// start called it incomplete and offered only to delete it. The recovery now marks it
+    /// complete: `leftovers` says Orphaned, and a second recovery opens the project.
+    #[test]
+    fn a_recovered_folder_of_an_interrupted_first_save_is_complete_afterwards() {
+        let dir = temp_dir("recovery-complete");
+        let root = dir.join("work");
+        let mut app = app();
+        app.prefs.work_root = Some(root.clone());
+        add_fixed_pass(&mut app, 1, table_and_block(), Transform::default());
+        let parts = dir.join("parts");
+        std::fs::create_dir_all(&parts).unwrap();
+        let bundle = parts.join("Bracket.scancraftz");
+        app.save_project(bundle.clone());
+        finish_job(&mut app);
+        app.shutdown();
+        let wd = leftover_of(&bundle, &root, None);
+        std::fs::rename(&parts, dir.join("parts-old")).unwrap();
+        // An incomplete folder (its first save was interrupted before the project file was
+        // written) that holds the crashed save.
+        let state_path = wd.join(scancraft_io::workdir::STATE_FILE);
+        let mut state: serde_json::Value = serde_json::from_slice(&std::fs::read(&state_path).unwrap()).unwrap();
+        state["complete"] = serde_json::json!(false);
+        std::fs::write(&state_path, serde_json::to_vec(&state).unwrap()).unwrap();
+        let project = wd.join("Bracket.scancraft");
+        let old = std::fs::read(&project).unwrap();
+        let mut value: serde_json::Value = serde_json::from_slice(&old).unwrap();
+        value["name"] = serde_json::json!("SettledSave");
+        let new = serde_json::to_vec(&value).unwrap();
+        scancraft_io::fsutil::save::interrupted_save_for_test(
+            &wd,
+            "Bracket.scancraft",
+            &[("pass-1/from-save.txt", b"from the interrupted save"), ("Bracket.scancraft", new.as_slice())],
+            &[],
+        );
+        assert!(scancraft_io::workdir::holds_save_data(&wd));
+        let mut next = self::app();
+        next.prefs.work_root = Some(root.clone());
+        next.recover_project(wd.clone());
+        finish_job(&mut next);
+        assert_eq!(next.passes.len(), 1, "{}", next.status);
+        assert!(next.project.name.contains("SettledSave"), "the settled project file was read: {}", next.project.name);
+        assert!(!scancraft_io::workdir::holds_save_data(&wd), "the save was settled");
+        // The folder counts as complete now: it is offered as orphaned work, not incomplete.
+        let listed = scancraft_io::workdir::leftovers(&root);
+        let entry = listed.iter().find(|l| l.dir == wd).expect("the folder is still listed");
+        assert!(
+            matches!(entry.status, scancraft_io::workdir::LeftoverStatus::Orphaned { .. }),
+            "the folder is offered as orphaned work: {:?}",
+            entry.status
+        );
+        // And a second recovery opens the project (an incomplete folder is only ever deleted).
+        let mut again = self::app();
+        again.prefs.work_root = Some(root.clone());
+        again.recover_project(wd.clone());
+        finish_job(&mut again);
+        assert_eq!(again.passes.len(), 1, "the second recovery opens the project: {}", again.status);
+        assert!(again.status.contains("Save asks for a new place"), "{}", again.status);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

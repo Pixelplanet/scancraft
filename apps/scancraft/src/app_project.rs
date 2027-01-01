@@ -447,6 +447,21 @@ fn same_file_bytes(a: &std::path::Path, b: &std::path::Path) -> std::io::Result<
     }
 }
 
+// Tests: raw recordings of this thread go to another drive (no hard link) that is full.
+#[cfg(test)]
+std::thread_local! {
+    static FULL_ON_RAW_COPY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The hard link of a staged recording; fails on another drive.
+fn hard_link_raw(src: &std::path::Path, dest: &std::path::Path) -> std::io::Result<()> {
+    #[cfg(test)]
+    if FULL_ON_RAW_COPY.with(std::cell::Cell::get) {
+        return Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "another drive (test)"));
+    }
+    std::fs::hard_link(src, dest)
+}
+
 /// Copies one recording through a unique, create-new partial file and puts it in place (without
 /// replacing a destination, or over it when `replace` — the same recording with more data, rule
 /// 8). A copy that did not finish removes its partial again (the source stays in staging until
@@ -462,6 +477,10 @@ fn copy_raw_file(src: &std::path::Path, dest: &std::path::Path, replace: bool) -
         let mut input = std::fs::File::open(src)?;
         let mut output = std::fs::OpenOptions::new().write(true).create_new(true).open(&partial)?;
         created = true;
+        #[cfg(test)]
+        if FULL_ON_RAW_COPY.with(std::cell::Cell::get) {
+            return Err(std::io::Error::new(std::io::ErrorKind::StorageFull, "No space left on device (test)"));
+        }
         std::io::copy(&mut input, &mut output)?;
         output.sync_all()?;
         drop(output);
@@ -637,7 +656,7 @@ fn stage_raw_files(from: &std::path::Path, to: &std::path::Path) -> std::io::Res
                 Err(e) => return Err(e),
             }
             std::fs::create_dir_all(dest.parent().unwrap_or(to))?;
-            match std::fs::hard_link(&src, &dest) {
+            match hard_link_raw(&src, &dest) {
                 Ok(()) => {
                     out.created.push(dest.clone());
                     return Ok(());
@@ -772,11 +791,34 @@ pub(crate) fn apply_raw_rename_to_meta(meta: &mut project::PassMeta, r: &RawRena
 /// free names recordings took (rule 8), which [`apply_raw_renames`] points the save at before the
 /// project is written; on a failed project write the caller removes what this attempt created
 /// ([`RawStaged::remove_created`], finding 6).
-fn require_raw_staged(staging: Option<&std::path::Path>, to: &std::path::Path) -> Result<RawStaged, String> {
+fn require_raw_staged(staging: Option<&std::path::Path>, to: &std::path::Path, into_working_folder: bool) -> Result<RawStaged, String> {
     let Some(staging) = staging else { return Ok(RawStaged::default()) };
     stage_raw_files(staging, to).map_err(|e| {
-        format!("the raw recordings in {} could not be staged in {} ({e}); nothing was published — the originals stay in staging", staging.display(), to.display())
+        let text = format!("the raw recordings in {} could not be staged in {} ({e}); nothing was published — the originals stay in staging", staging.display(), to.display());
+        with_full_drive(text, e.kind(), to, into_working_folder)
     })
+}
+
+/// `text`, the error of copying files into `to` before the project is saved, with what a full
+/// drive means added when `kind` says that was the cause (save-core-2). Another place for the
+/// project helps only when the copy went to the project itself, not to a working folder.
+fn with_full_drive(text: String, kind: std::io::ErrorKind, to: &std::path::Path, into_working_folder: bool) -> String {
+    use scancraft_io::fsutil::{format_bytes, free_space};
+    if kind != std::io::ErrorKind::StorageFull {
+        return text;
+    }
+    let free = free_space(to).map_or_else(|_| "its free room could not be read".to_string(), |f| format!("{} is free there now", format_bytes(f)));
+    let elsewhere = if into_working_folder { "" } else { " or use Save As… on another drive" };
+    format!("{text}. The drive is full: these files are copied into {} before the project is saved, and {free}. Free some room on that drive{elsewhere}.", to.display())
+}
+
+/// The text of a failed copy of pass folders or recordings into `to` that stops the save.
+fn copy_failed(e: &scancraft_io::IoError, to: &std::path::Path, into_working_folder: bool) -> String {
+    let kind = match e {
+        scancraft_io::IoError::Io(e) => e.kind(),
+        _ => std::io::ErrorKind::Other,
+    };
+    with_full_drive(e.to_string(), kind, to, into_working_folder)
 }
 
 /// What a save says about moving the staged raw recordings: nothing when they moved, else why
@@ -1109,6 +1151,14 @@ fn recover_as_copy(dir: &std::path::Path, state: &workdir::WorkState, now: Bundl
     }
     match read_opened(dir) {
         Ok(mut opened) => {
+            if had_save_data {
+                // save-core-3: the interrupted first save was settled, so the project is in the
+                // folder now; the next start must offer it as orphaned work, not call it
+                // incomplete and offer only to delete it.
+                if let Err(e) = workdir::mark_complete(dir) {
+                    log::warn!("{} could not be marked complete after its recovery: {e}", dir.display());
+                }
+            }
             opened.path = state.bundle.clone();
             opened.store = Store::read_only_folder(dir.to_path_buf());
             opened.recovered = true;
@@ -2793,7 +2843,7 @@ impl ScanCraftApp {
                         // An interrupted save is settled first (the working folder is this tab's
                         // own): a recorded swap is finished, anything else is set aside.
                         let recovery = recover_save(&dir)?;
-                        let staged_raw = match require_raw_staged(staging.as_deref(), &dir) {
+                        let staged_raw = match require_raw_staged(staging.as_deref(), &dir, true) {
                             Ok(r) => r,
                             Err(e) => return Err(with_recovery(e, &recovery)),
                         };
@@ -2850,7 +2900,7 @@ impl ScanCraftApp {
                     let saved = (|| {
                         // Stage the recordings before the project file, which is renamed last.
                         // Their staging originals stay until the bundle itself has been written.
-                        let staged_raw = require_raw_staged(staging.as_deref(), work.dir())?;
+                        let staged_raw = require_raw_staged(staging.as_deref(), work.dir(), true)?;
                         let write_note = match input.write(name.clone(), work.dir(), old_dir.as_deref(), &staged_raw.renames) {
                             Ok(n) => n,
                             Err(e) => {
@@ -2877,7 +2927,7 @@ impl ScanCraftApp {
                                     log::warn!("the never-saved pass folders of {} were not copied into the bundle: {e}", old.display());
                                     copy_note = Some(format!(" · the never-saved scans were not copied from {} ({e}); they stay there", old.display()));
                                 } else {
-                                    return Err(e.to_string());
+                                    return Err(copy_failed(&e, work.dir(), true));
                                 }
                             }
                         }
@@ -2889,7 +2939,7 @@ impl ScanCraftApp {
                                     let msg = format!(" · the raw recordings were not copied from {} ({e}); they stay there", old.display());
                                     copy_note = Some(copy_note.map_or(msg.clone(), |n| format!("{n}{msg}")));
                                 }
-                                Err(e) => return Err(e.to_string()),
+                                Err(e) => return Err(copy_failed(&e, work.dir(), true)),
                             }
                         }
                         let note = join_notes([copy_note, write_note]);
@@ -3018,7 +3068,7 @@ impl ScanCraftApp {
                                 log::warn!("the never-saved pass folders of {} were not copied to {}: {e}", old.display(), target.display());
                                 note = Some(format!(" · the never-saved scans were not copied from {} ({e}); they stay there", old.display()));
                             }
-                            Err(e) => return Err(with_recovery(e.to_string(), &recovery)),
+                            Err(e) => return Err(with_recovery(copy_failed(&e, &target, false), &recovery)),
                         }
                         match workdir::copy_item_files(old, &target, Item::RawRecordings) {
                             Ok(mut c) => {
@@ -3030,7 +3080,7 @@ impl ScanCraftApp {
                                 let msg = format!(" · the raw recordings were not copied from {} ({e}); they stay there", old.display());
                                 (all, Some(note.map_or(msg.clone(), |n| format!("{n}{msg}"))))
                             }
-                            Err(e) => return Err(with_recovery(e.to_string(), &recovery)),
+                            Err(e) => return Err(with_recovery(copy_failed(&e, &target, false), &recovery)),
                         }
                     }
                     _ => (Vec::new(), None),
@@ -3038,7 +3088,7 @@ impl ScanCraftApp {
                 // Recorded before the project had a folder: staged BEFORE the project file, so
                 // that file is still renamed last. A stop or a failed write leaves every original
                 // in staging; the next save, including Save As elsewhere, can stage it again.
-                let staged_raw = match require_raw_staged(staging.as_deref(), &target) {
+                let staged_raw = match require_raw_staged(staging.as_deref(), &target, false) {
                     Ok(r) => r,
                     Err(e) => {
                         workdir::remove_copies(&copied);
@@ -4082,6 +4132,34 @@ impl ScanCraftApp {
 #[cfg(test)]
 mod note_tests {
     use super::{apply_raw_rename_to_meta, copy_raw_file, finish_raw_move, join_notes, move_raw_files, read_only_fingerprint, stage_raw_files, RawRename};
+
+    /// save-core-2: the raw recordings are the largest files of a new scan, copied into the
+    /// project before it is saved. A full drive there gave the system's text alone.
+    #[test]
+    fn a_raw_recording_copy_on_a_full_drive_says_what_happened() {
+        let root = std::env::temp_dir().join(format!("scancraft-raw-full-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (staging, to) = (root.join("staging"), root.join("project"));
+        std::fs::create_dir_all(staging.join("pass-1")).unwrap();
+        std::fs::create_dir_all(&to).unwrap();
+        std::fs::write(staging.join("pass-1/raw.bin"), b"the recording").unwrap();
+        for into_working_folder in [false, true] {
+            super::FULL_ON_RAW_COPY.with(|f| f.set(true));
+            let result = super::require_raw_staged(Some(&staging), &to, into_working_folder);
+            super::FULL_ON_RAW_COPY.with(|f| f.set(false));
+            let err = result.err().expect("the copy fails on the full drive");
+            assert!(err.contains("No space left"), "the original error is kept: {err}");
+            assert!(err.contains("The drive is full"), "{err}");
+            assert!(err.contains("is free"), "{err}");
+            let named = format!("copied into {}", to.display());
+            assert!(err.contains(&named), "the folder on the full drive is named: {err}");
+            // Another place for the project helps only when the copy went to the project.
+            assert_eq!(err.contains("Save As"), !into_working_folder, "{err}");
+            assert_eq!(std::fs::read(staging.join("pass-1/raw.bin")).unwrap(), b"the recording", "the original stays");
+            assert_eq!(std::fs::read_dir(to.join("pass-1")).unwrap().count(), 0, "nothing half-copied is left");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn a_save_shows_all_its_notes() {

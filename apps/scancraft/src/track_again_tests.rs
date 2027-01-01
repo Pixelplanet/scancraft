@@ -1306,6 +1306,105 @@ fn track_again_says_when_the_still_background_notice_held_the_run() {
         words.contains("still-background notice") && words.contains("out of range"),
         "the note kept with the pass must say what the notice held: {words}"
     );
+
+    // track-again-1: after a result for the object alone replaced the pass, it names handheld
+    // although its recording is a turntable's. The next run without the object took its rules
+    // from that name, so the still-background rules were off and handheld was stored again.
+    let meta = {
+        let p = app.passes.iter_mut().find(|p| p.id == id).unwrap();
+        p.meta.scan_config.turntable_mode = TurntableMode::HandheldFreeform;
+        p.meta.tracked_again = Some(again::TrackedAgain {
+            object: Some(Default::default()),
+            ..Default::default()
+        });
+        p.meta.clone()
+    };
+    let r = run(&app, id, as_recorded(&app, id));
+    assert!(
+        r.still_background_frames > 0,
+        "the run after an object result must still run the still-background rules"
+    );
+    let new = r.meta(&meta);
+    assert!(
+        new.scan_config.turntable_mode.is_turntable(),
+        "the result must be stored as a turntable pass: {:?}",
+        new.scan_config.turntable_mode
+    );
+    assert_eq!(new.turntable_region, r.turntable_region, "with the region this run found");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The colour of the dot and text of the value `value` on the Track Again card.
+fn card_value_colour(app: &mut ScanCraftApp, value: &str) -> egui::Color32 {
+    fn find(shape: &egui::Shape, value: &str) -> Option<egui::Color32> {
+        match shape {
+            egui::Shape::Text(t) if t.galley.job.text == value => {
+                Some(t.galley.job.sections[0].format.color)
+            }
+            egui::Shape::Vec(v) => v.iter().find_map(|s| find(s, value)),
+            _ => None,
+        }
+    }
+    let ctx = egui::Context::default();
+    scancraft_ui::fonts::install(&ctx);
+    let bounds = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(900.0, 1600.0));
+    let mut found = None;
+    for _ in 0..2 {
+        let out = crate::test_frame::run_ui(
+            &ctx,
+            egui::RawInput {
+                screen_rect: Some(bounds),
+                ..Default::default()
+            },
+            |_ui| {
+                crate::ui_panels::properties(app, &ctx, bounds);
+            },
+        );
+        found = out.shapes.iter().find_map(|s| find(&s.shape, value));
+    }
+    found.unwrap_or_else(|| panic!("the card has no value {value:?}: {}", card_texts(app)))
+}
+
+/// screen-2: the card drew "Lost" in the colour of success whatever the numbers said.
+#[test]
+fn track_again_shows_more_lost_frames_as_a_warning() {
+    let dir = temp_dir("again-lost-colour");
+    let mut app = recording_app_motion(
+        &dir,
+        MockMotion {
+            period_ms: 50,
+            ..Default::default()
+        },
+    );
+    let id = capture_pass(
+        &mut app,
+        plain(TrackingMode::Feature, TurntableMode::HandheldFreeform),
+        20,
+    );
+    app.open_track_again(id);
+    app.run_track_again();
+    wait_for_jobs(&mut app, JOB);
+    let tokens = scancraft_ui::Tokens::get();
+    for (old, new, colour) in [
+        (10, 400, tokens.warning),
+        (400, 10, tokens.form_success),
+    ] {
+        let r = &mut app
+            .track_again
+            .as_mut()
+            .unwrap()
+            .proposal
+            .as_mut()
+            .expect("a result")
+            .result;
+        (r.old.lost, r.new.lost) = (old, new);
+        assert_eq!(
+            card_value_colour(&mut app, &format!("{old} → {new}")),
+            colour,
+            "Lost {old} → {new}"
+        );
+    }
+    release(&mut app);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
