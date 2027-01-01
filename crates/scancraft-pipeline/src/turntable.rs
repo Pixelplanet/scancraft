@@ -7,6 +7,7 @@
 //! (the object and anything turning with it). An object-frame crop also masks depth
 //! for the visibility check and carving.
 
+use crate::continued::PassSurface;
 use crate::{DepthSource, FrameGeometry};
 use glam::{Vec2, Vec3};
 use scancraft_core::{PointCloud, SensorFrame};
@@ -467,6 +468,26 @@ pub struct TurntableFilter {
     /// frame's depth image before this filter masks it, kept when asked.
     keep_uncropped_depth: bool,
     uncropped_depth: Option<scancraft_core::DepthMap>,
+    /// Continue Pass: what a support found in this session is checked against. `None` in a first
+    /// session.
+    pass_surface: Option<PassSurface>,
+    /// The session has not found its place in the pass yet.
+    locating: bool,
+    /// `region` was found while locating and has not been checked against the pass.
+    candidate: bool,
+    /// A support found while locating that does not fit the pass's views: a face of the part, or
+    /// the platter seen by a scanner that was moved. It cuts only in its turn, between whole
+    /// frames, and is judged at the lock in the pass's frame.
+    doubtful: Option<RegionEstimate>,
+    /// While locating: cut this frame with `doubtful`.
+    using_doubtful: bool,
+}
+
+fn with_radius(mut region: TurntableRegion, radius_mm: Option<f32>) -> TurntableRegion {
+    if let Some(radius) = radius_mm {
+        region.radius_mm = radius;
+    }
+    region
 }
 
 /// Distance of `p` from the axis of the region's cylinder.
@@ -539,6 +560,11 @@ impl TurntableFilter {
             last_frame_sample: Vec::new(),
             keep_uncropped_depth: false,
             uncropped_depth: None,
+            pass_surface: None,
+            locating: false,
+            candidate: false,
+            doubtful: None,
+            using_doubtful: false,
         }
     }
 
@@ -741,11 +767,12 @@ impl TurntableFilter {
     /// tight disc-centred radius for the object-frame crop when one was estimated
     /// (the sensor-frame region keeps the floored radius, see `tight_radius_mm`).
     fn anchor_object_region(&self, region: TurntableRegion, pose: &scancraft_core::Transform) -> TurntableRegion {
-        let mut anchored = region_in_frame(region, pose);
-        if let Some(tight) = self.tight_radius_mm {
-            anchored.radius_mm = tight;
-        }
-        anchored
+        with_radius(region_in_frame(region, pose), self.tight_radius_mm)
+    }
+
+    /// [`anchor_object_region`](Self::anchor_object_region) of a region not taken yet.
+    fn anchor_object_region_of(&self, found: &RegionEstimate, pose: &scancraft_core::Transform) -> TurntableRegion {
+        with_radius(region_in_frame(found.region, pose), found.tight_radius_mm)
     }
 
     /// The object-frame volume, widened while the tracker is lost: the predicted pose (even
@@ -957,6 +984,12 @@ impl DepthSource for TurntableFilter {
         self.pending_probe.clear();
         self.pending_anchor = false;
         self.volume_drift_mm = 0.0;
+        // A new world frame: the pass it was checked against has ended.
+        self.pass_surface = None;
+        self.locating = false;
+        self.candidate = false;
+        self.doubtful = None;
+        self.using_doubtful = false;
     }
 
     fn set_sensor_motion(&mut self, motion: Option<scancraft_core::Transform>) {
@@ -1024,6 +1057,7 @@ impl DepthSource for TurntableFilter {
         if self.reckon.lost == 0 && self.pending_anchor {
             self.anchor_after_locate(pose);
         }
+        self.locating = false;
     }
 
     fn turntable_object_volume(&self) -> Option<(TurntableRegion, scancraft_core::Transform)> {
@@ -1042,14 +1076,20 @@ impl DepthSource for TurntableFilter {
             self.pass_region = infer_pass_region(tracker, &self.config);
         }
         self.pass_sensor_region = self.pass_region.and_then(|r| sensor_region_from_pass(r, tracker));
+        self.pass_surface = PassSurface::new(tracker, self.pass_region.map(|r| r.normal));
+        self.locating = true;
+        self.doubtful = None;
+        self.using_doubtful = false;
         self.using_pass_candidate = false;
         self.candidate_frames = 0;
         self.last_frame_sample.clear();
     }
 
     fn note_locating_frame(&mut self, has_candidate: bool, sweep_frames: usize) {
-        if self.object_region.is_some() || !self.has_distinct_pass_candidate() {
+        let doubtful = self.region.is_none() && self.doubtful.is_some();
+        if self.object_region.is_some() || !(doubtful || self.has_distinct_pass_candidate()) {
             self.using_pass_candidate = false;
+            self.using_doubtful = false;
             self.candidate_frames = 0;
             return;
         }
@@ -1061,7 +1101,15 @@ impl DepthSource for TurntableFilter {
             sweep_frames.max(1)
         };
         if self.candidate_frames >= limit {
-            self.using_pass_candidate = !self.using_pass_candidate;
+            // Own detection or whole frames, then the doubtful support, then the pass's platter.
+            if self.using_pass_candidate {
+                self.using_pass_candidate = false;
+            } else if doubtful && !self.using_doubtful {
+                self.using_doubtful = true;
+            } else {
+                self.using_doubtful = false;
+                self.using_pass_candidate = self.has_distinct_pass_candidate();
+            }
             self.candidate_frames = 0;
         }
     }
@@ -1256,7 +1304,7 @@ impl DepthSource for TurntableFilter {
     fn process(&mut self, frame: &SensorFrame) -> Option<FrameGeometry> {
         self.note_frame_timing(frame.frame_index, frame.timestamp_ms);
         let geometry = self.inner.process(frame)?;
-        self.filter_geometry(geometry)
+        self.filter_geometry(geometry).map(|g| self.cut_doubtful(g))
     }
 
     fn preparer(&self, split_sides: bool) -> Option<Box<dyn crate::GeometryPreparer>> {
@@ -1272,7 +1320,7 @@ impl DepthSource for TurntableFilter {
     fn process_prepared(&mut self, frame: &SensorFrame, work: crate::PreparedGeometry) -> Option<FrameGeometry> {
         self.note_frame_timing(frame.frame_index, frame.timestamp_ms);
         let geometry = self.inner.process_prepared(frame, work)?;
-        self.filter_geometry(geometry)
+        self.filter_geometry(geometry).map(|g| self.cut_doubtful(g))
     }
 }
 
@@ -1519,6 +1567,11 @@ impl TurntableFilter {
     /// Replaces the region. `now` stands in this frame's sensor frame, `pose` is this frame's
     /// (tracker <- sensor).
     fn correct_region(&mut self, now: TurntableRegion, found: Option<&RegionEstimate>, pose: &scancraft_core::Transform) {
+        let volume = with_radius(region_in_frame(now, pose), found.and_then(|e| e.tight_radius_mm));
+        if self.pass_surface.as_ref().is_some_and(|p| !p.carries(&volume, std::iter::empty())) {
+            self.review = None;
+            return;
+        }
         log::info!(
             "turntable: the turning markers do not lie on the plane found first; corrected by {:.1} mm to normal {:.2?}, centre {:.1?}, radius {:.0} mm",
             self.region.map_or(0.0, |r| r.height_of(self.motion.unwrap_or_default().transform_point3(now.center))),
@@ -1533,6 +1586,7 @@ impl TurntableFilter {
         self.region = Some(region_in_frame(now, &self.motion.unwrap_or_default()));
         self.object_region = Some(self.anchor_object_region(now, pose));
         self.pending_anchor = false;
+        self.candidate = false;
         self.growth.clear();
         self.stationary_probe.clear();
         self.pending_probe.clear();
@@ -1594,6 +1648,27 @@ impl TurntableFilter {
         Some(MeasuredDisc { plane, center, radius_mm })
     }
 
+    /// Continue Pass: the doubtful support's turn to cut, unless too little would be left.
+    fn cut_doubtful(&self, mut geometry: FrameGeometry) -> FrameGeometry {
+        if let Some(found) = self.doubtful.as_ref().filter(|_| self.using_doubtful && self.region.is_none()) {
+            let cut: Vec<_> = geometry.cloud.points.iter().copied().filter(|p| found.region.contains(Vec3::from(p.position))).collect();
+            if cut.len() >= 50 {
+                geometry.cloud = PointCloud::from_points(cut);
+            }
+        }
+        geometry
+    }
+
+    /// Takes what a search found (or nothing) as the region.
+    fn take(&mut self, estimate: Option<RegionEstimate>) {
+        self.radius_floor_mm = estimate.as_ref().filter(|_| self.config.radius_mm.is_none())
+            .map(|e| (e.extent_mm * self.config.radius_factor + self.config.auto_margin_mm).min(self.config.max_radius_mm));
+        self.disc_radius_mm = estimate.as_ref().and_then(|e| e.disc_radius_mm);
+        self.tight_radius_mm = estimate.as_ref().and_then(|e| e.tight_radius_mm);
+        self.region = estimate.map(|e| e.region);
+        self.unmeasured_ceiling = None;
+    }
+
     fn filter_geometry(&mut self, geometry: FrameGeometry) -> Option<FrameGeometry> {
         let _prof = scancraft_core::prof::span("turntable.filter");
         self.measured_disc = None;
@@ -1612,7 +1687,7 @@ impl TurntableFilter {
             return Some(geometry);
         }
         let locating = self.pass_region.is_some() && self.object_region.is_none();
-        if locating {
+        if locating || self.locating {
             self.last_frame_sample = samples(&geometry.cloud, 2000).collect();
         }
         let retrying = self.uncropped;
@@ -1645,12 +1720,19 @@ impl TurntableFilter {
                     estimate_region_detailed(&self.pool, &[], &self.config, search)
                 }
             };
-            self.radius_floor_mm = estimate.as_ref().filter(|_| self.config.radius_mm.is_none())
-                .map(|e| (e.extent_mm * self.config.radius_factor + self.config.auto_margin_mm).min(self.config.max_radius_mm));
-            self.disc_radius_mm = estimate.as_ref().and_then(|e| e.disc_radius_mm);
-            self.tight_radius_mm = estimate.as_ref().and_then(|e| e.tight_radius_mm);
-            self.region = estimate.map(|e| e.region);
-            self.unmeasured_ceiling = None;
+            let found = estimate.is_some();
+            let mut estimate = estimate;
+            if let Some(e) = estimate.take() {
+                if self.may_adopt(&e, &geometry.cloud) {
+                    (self.doubtful, self.using_doubtful) = (None, false);
+                    estimate = Some(e);
+                } else if self.locating && !self.using_doubtful {
+                    self.doubtful = Some(e);
+                }
+            }
+            let refused = found && estimate.is_none();
+            self.candidate = estimate.is_some() && self.locating;
+            self.take(estimate);
             self.pool.clear();
             self.rim_pool.clear();
             self.pooled_frames = 0;
@@ -1677,9 +1759,9 @@ impl TurntableFilter {
                         self.pending_anchor = true;
                     }
                 }
-                None if self.require_support => {
+                None if self.require_support || refused => {
                     self.uncropped = true;
-                    if !retrying {
+                    if !retrying && !refused {
                         log::warn!("turntable: no support plane, checking for a separated background");
                     }
                     if !self.using_pass_candidate {
@@ -1745,6 +1827,54 @@ impl TurntableFilter {
         Some(FrameGeometry { cloud, depth, depth_cropped })
     }
 
+    /// Whether the search may take what it found. In a continued pass: while locating, only what
+    /// fits the pass's views (it cuts the frames that look for the place, and is checked again at
+    /// the lock); later, only what carries the pass.
+    fn may_adopt(&self, found: &RegionEstimate, cloud: &PointCloud) -> bool {
+        let Some(surface) = &self.pass_surface else { return true };
+        if self.locating {
+            return surface.fits_the_views(&found.region);
+        }
+        let trusted = self.reckon.lost == 0 && !self.reckon.unconfirmed;
+        let Some(pose) = self.reckon.current().filter(|_| trusted) else { return false };
+        let frame = samples(cloud, 2000).map(|p| pose.transform_point3(p));
+        self.may_stay(surface, &found.region, &self.anchor_object_region_of(found, &pose), frame)
+    }
+
+    /// Whether a support found in this session may stay, `found` in the sensor frame and `volume`
+    /// the same in the pass's frame: it carries the pass, or it stands where the scanner saw the
+    /// first session's measured platter and keeps the part in this frame. The second holds after
+    /// the part was turned over, when the pass's frame no longer stands on the platter as before.
+    fn may_stay(&self, surface: &PassSurface, found: &TurntableRegion, volume: &TurntableRegion, frame: impl Iterator<Item = Vec3>) -> bool {
+        let stood_there = self.pass_region_known && self.pass_sensor_region.is_some_and(|stood| {
+            stood.normal.angle_between(found.normal) <= 5f32.to_radians()
+                && stood.height_of(found.center).abs() <= 4.0
+                && in_plane_distance(&stood, found.center) <= 40.0
+        });
+        if stood_there {
+            surface.keeps_frame(volume, frame)
+        } else {
+            surface.carries(volume, frame)
+        }
+    }
+
+    /// Takes the region back: the search goes on and the frames stay whole.
+    fn drop_region(&mut self) {
+        self.region = None;
+        self.object_region = None;
+        self.candidate = false;
+        self.pending_anchor = false;
+        self.radius_floor_mm = None;
+        self.disc_radius_mm = None;
+        self.tight_radius_mm = None;
+        self.unmeasured_ceiling = None;
+        self.measured_disc = None;
+        self.uncropped = true;
+        self.retry_frames = 0;
+        self.retry_start_rotation = None;
+        self.retry_stopped = false;
+    }
+
     /// Whether the pass's sensor-frame platter differs meaningfully from the new session's own
     /// detection (so trying it as a second candidate while locating makes sense).
     fn has_distinct_pass_candidate(&self) -> bool {
@@ -1765,7 +1895,14 @@ impl TurntableFilter {
     /// locked and shows that the platter really changed (higher plane, tilted, shifted, or the
     /// old platter surface is no longer present).
     fn anchor_after_locate(&mut self, pose: scancraft_core::Transform) {
-        let adopt_pass = self.pass_region.is_some_and(|pass_reg| {
+        // Nothing fitted the pass's views: the doubtful support is judged like a candidate.
+        if let Some(found) = self.doubtful.take().filter(|_| self.region.is_none()) {
+            self.take(Some(found));
+            self.candidate = true;
+            self.uncropped = false;
+        }
+        self.using_doubtful = false;
+        let mut adopt_pass = self.pass_region.is_some_and(|pass_reg| {
             // No platter in view. A pass that knows its own keeps it; one measured from the stored
             // views may not exist at all, even if the frame was placed with that cut: a pass whose
             // platter was never in view was tracked without one, and most of what the cut leaves
@@ -1798,6 +1935,36 @@ impl TurntableFilter {
             // Own detection found a clearly higher support plane: the platter changed.
             false
         });
+        // What this session found while locating is only a candidate. A platter measured in the
+        // first session is trusted; everything else has to carry the pass.
+        if let Some(surface) = self.pass_surface.as_ref().filter(|_| self.candidate) {
+            let frame = || self.last_frame_sample.iter().map(|&p| pose.transform_point3(p));
+            let carries = |volume: &TurntableRegion| surface.carries(volume, frame());
+            let own = self.region;
+            // A region only measured from the stored views is checked too; its ceiling is raised
+            // below in any case.
+            let inferred = self.pass_region.map(|mut r| {
+                r.height_mm = self.config.height_mm.unwrap_or(r.height_mm.max(self.config.max_radius_mm));
+                r
+            });
+            if adopt_pass && !self.pass_region_known && !inferred.is_some_and(|r| carries(&r)) {
+                adopt_pass = false;
+            }
+            if let Some(own) = own.filter(|_| !adopt_pass) {
+                let volume = self.anchor_object_region(own, &pose);
+                if !self.may_stay(surface, &own, &volume, frame()) {
+                    // The pass's platter takes over from a face parallel to it. From anything else
+                    // it must not: after the part was turned over it would cut the side now on top,
+                    // and its own frame test cannot see that.
+                    adopt_pass = self.pass_region_known && surface.parallel(volume.normal) && inferred.is_some_and(|r| carries(&r));
+                    if !adopt_pass {
+                        self.drop_region();
+                    }
+                }
+            }
+        }
+        self.candidate = false;
+        self.locating = false;
         if adopt_pass {
             let mut pass_reg = self.pass_region.unwrap();
             // What this session measured itself. A region adopted before without a
@@ -2414,6 +2581,101 @@ struct RegionEstimate {
     tight_radius_mm: Option<f32>,
 }
 
+/// Voxels in which surface is followed from a support downwards, mm: above the spacing of the
+/// pooled points.
+const HANG_CELL_MM: f32 = 8.0;
+/// Surface this far under the plane margin hangs below a support. The front of a face tilted towards
+/// the scanner is only a couple of centimetres high.
+const HANG_DEPTH_MM: f32 = 8.0;
+/// A support with a twelfth of its own point count hanging below it is none. The faces taken for one
+/// in the simulator had 10 to 40 %, the supports of the tests 5 % at most.
+const HANG_SHARE: usize = 12;
+/// A floor under a support is level with it within this and holds this share (in %) of what is seen
+/// below. In the simulator a floor is under 1 degree off and holds a third (beside a tall plate's
+/// front) or more. The planes found through the part's own sides under a sloped face are 2.3 degrees
+/// off and more and hold a quarter at most.
+const FLOOR_TILT_DEG: f32 = 2.0;
+const FLOOR_SHARE_PERCENT: usize = 30;
+
+/// A support lies below the part it carries. A sloped face of a part, with a knob or a cap on it,
+/// has the part's sides hanging from its edges, also where these are far from what stands on it
+/// (2026-12-31). A support is level with the floor under it: where one is seen, what hangs below
+/// is the support's own body (a turntable's housing, the sides of a plate) and says nothing. So
+/// does what lies outside a round rim.
+///
+/// Counted: points deeper than [`HANG_DEPTH_MM`] that hang together with the part of the support
+/// under the object (`footprint`: centre and radius in plane coordinates), against the points of
+/// that part ([`HANG_SHARE`]).
+fn surface_hangs_below(points: &[Vec3], support: Plane, margin: f32, footprint: (Vec2, f32), rim: Option<(Vec2, f32)>) -> bool {
+    let normal = support.normal;
+    let u_axis = normal.any_orthonormal_vector();
+    let v_axis = normal.cross(u_axis);
+    let flat = |p: Vec3| Vec2::new(u_axis.dot(p), v_axis.dot(p));
+    let (foot, radius) = footprint;
+
+    // The patch of the support the object stands on, out to where it ends.
+    let inliers: Vec<Vec3> = points.iter().copied().filter(|&p| support.abs_distance(p) <= REGION_INLIER_MM).collect();
+    let cell = |q: Vec2| [(q.x / HANG_CELL_MM).floor() as i32, (q.y / HANG_CELL_MM).floor() as i32];
+    let mut occupancy: HashMap<[i32; 2], usize> = HashMap::new();
+    for &p in &inliers {
+        *occupancy.entry(cell(flat(p))).or_default() += 1;
+    }
+    let CellComponents { label, .. } = cell_components(&occupancy, 2, 1);
+    let under: std::collections::HashSet<usize> = inliers.iter()
+        .filter(|&&p| flat(p).distance_squared(foot) <= radius * radius)
+        .filter_map(|&p| label.get(&cell(flat(p))).copied())
+        .collect();
+    let patch: Vec<Vec3> = inliers.iter().copied().filter(|&p| label.get(&cell(flat(p))).is_some_and(|l| under.contains(l))).collect();
+    if patch.is_empty() {
+        return false;
+    }
+    // What is farther away than the patch is behind it, not under it.
+    let far_y = patch.iter().map(|p| p.y).fold(f32::NEG_INFINITY, f32::max);
+    let below: Vec<Vec3> = points.iter().copied().filter(|&p| support.distance(p) < -margin && p.y <= far_y).collect();
+    let deep = |p: Vec3| support.distance(p) < -(margin + HANG_DEPTH_MM);
+    if below.iter().filter(|p| deep(**p)).count() < 50 {
+        return false;
+    }
+    let level = PlaneSearch {
+        iterations: 100,
+        inlier_mm: 2.0,
+        orientation: NormalOrientation::Along(normal),
+        prefer: Some((normal, FLOOR_TILT_DEG.to_radians().cos())),
+        ..PlaneSearch::default()
+    };
+    let is_level = |n: Vec3| n.dot(normal) >= FLOOR_TILT_DEG.to_radians().cos();
+    if ransac_plane(&below, None, &level).is_some_and(|c| c.preferred && c.inliers >= 100 && c.inliers * 100 >= below.len() * FLOOR_SHARE_PERCENT && is_level(c.plane.normal)) {
+        return false;
+    }
+
+    // A round rim marks a platter: what lies outside it stands beside the platter.
+    let rim = rim.or_else(|| disc_circle_fit(&patch.iter().map(|&p| flat(p)).collect::<Vec<_>>(), foot));
+    let voxel = |p: Vec3| (p / HANG_CELL_MM).floor().as_ivec3();
+    let mut under_it: HashMap<glam::IVec3, Vec<Vec3>> = HashMap::new();
+    for &p in &below {
+        under_it.entry(voxel(p)).or_default().push(p);
+    }
+    let around = |c: glam::IVec3| (-1..=1).flat_map(move |x| (-1..=1).flat_map(move |y| (-1..=1).map(move |z| c + glam::IVec3::new(x, y, z))));
+    // From the patch downwards, through surface that touches.
+    let mut open: Vec<glam::IVec3> = patch.iter().flat_map(|&p| around(voxel(p))).collect();
+    let mut hanging = 0;
+    while let Some(c) = open.pop() {
+        let Some(found) = under_it.remove(&c) else { continue };
+        hanging += found.iter().filter(|&&p| deep(p)).filter(|&&p| {
+            rim.is_none_or(|(centre, r)| {
+                let distance = flat(p).distance(centre);
+                distance < r - 2.5 || (distance <= r && support.distance(p) < -40.0)
+            })
+        }).count();
+        open.extend(around(c));
+    }
+    let hangs = hanging >= 50 && hanging * HANG_SHARE >= patch.len();
+    if hangs {
+        log::info!("turntable: support rejected, surface hangs below it ({hanging} points, {} on the support)", patch.len());
+    }
+    hangs
+}
+
 /// Finds the turntable plane and the object on it in pooled sensor-frame points.
 pub fn estimate_region(points: &[Vec3], config: &TurntableConfig) -> Option<TurntableRegion> {
     estimate_region_detailed(points, points, config, Search::Support).map(|e| e.region)
@@ -2627,6 +2889,9 @@ fn region_on_plane(points: &[Vec3], rim_points: &[Vec3], config: &TurntableConfi
             .map(|&p| flat(p))
             .filter(|&p| near_footprint(p))
             .collect();
+        if surface_hangs_below(points, Plane { normal, d: -offset }, margin, (foot, radius), disc_fit) {
+            return None;
+        }
         base.sort_unstable_by(|a, b| a.x.total_cmp(&b.x));
         let near_base = |p: Vec2| {
             let start = base.partition_point(|b| b.x < p.x - CONTACT_MM);
@@ -3534,6 +3799,163 @@ mod tests {
         }
     }
 
+    /// A part inside [`simple_region`] (its plane at z = -50), from `bottom` up to z = 20.
+    fn part_from(bottom: f32) -> Vec<Vec3> {
+        let mut points = Vec::new();
+        for x in (-30..=30).step_by(5) {
+            for y in (270..=330).step_by(5) {
+                let mut z = bottom;
+                while z <= 20.0 {
+                    points.push(Vec3::new(x as f32, y as f32, z));
+                    z += 5.0;
+                }
+            }
+        }
+        points
+    }
+
+    fn tilted_region() -> TurntableRegion {
+        let normal = Quat::from_rotation_x(22f32.to_radians()) * Vec3::Z;
+        let center = Vec3::new(0., 300., -50.);
+        TurntableRegion { normal, offset: normal.dot(center), center, ..simple_region() }
+    }
+
+    /// A continued session that holds `candidate` and has just found its place at identity.
+    fn lock(surface: Vec<Vec3>, candidate: TurntableRegion, known: Option<TurntableRegion>, frame: Vec<Vec3>) -> TurntableFilter {
+        lock_at(surface, candidate, known, None, frame, Transform::default())
+    }
+
+    /// [`lock`] at `pose`; `stood`: the pass's platter as its views saw it (sensor frame).
+    fn lock_at(surface: Vec<Vec3>, candidate: TurntableRegion, known: Option<TurntableRegion>, stood: Option<TurntableRegion>,
+        frame: Vec<Vec3>, pose: Transform) -> TurntableFilter {
+        let mut filter = plain_filter(candidate).require_visible_support();
+        if let Some(r) = known {
+            filter.set_pass_region(r);
+        }
+        filter.pass_sensor_region = stood;
+        filter.pass_surface = Some(PassSurface::of(surface, Some(Vec3::Z)));
+        (filter.locating, filter.candidate) = (true, true);
+        filter.last_frame_sample = frame;
+        filter.note_located(pose);
+        assert!(!filter.locating && !filter.candidate);
+        filter
+    }
+
+    #[test]
+    fn a_support_the_pass_stands_on_is_taken_at_the_lock() {
+        let filter = lock(part_from(-40.0), simple_region(), None, part_from(-40.0));
+        assert_eq!(filter.region, Some(simple_region()));
+        assert!(filter.object_region.is_some());
+    }
+
+    #[test]
+    fn a_candidate_that_does_not_carry_the_pass_is_dropped_at_the_lock() {
+        // Off the axis; with the pass's surface under it; with the frame just placed outside it;
+        // with much of the pass in its plane.
+        let mut wider = part_from(-40.0);
+        wider.extend(part_from(-40.0).iter().map(|p| *p + Vec3::X * 65.0));
+        let flat: Vec<_> = part_from(-50.0).into_iter().map(|p| Vec3::new(p.x, p.y, -50.0 + (p.z + 50.0) * 0.05)).collect();
+        for (name, surface, candidate, frame) in [
+            ("tilted", part_from(-40.0), tilted_region(), part_from(-40.0)),
+            ("surface below", part_from(-80.0), simple_region(), part_from(-40.0)),
+            ("frame outside", part_from(-40.0), simple_region(), wider),
+            ("in the plane", flat, simple_region(), Vec::new()),
+        ] {
+            let filter = lock(surface, candidate, None, frame);
+            assert!(filter.region.is_none() && filter.object_region.is_none() && filter.uncropped, "{name}");
+            assert!(!filter.retry_stopped, "{name}: the search goes on");
+        }
+    }
+
+    #[test]
+    fn a_platter_measured_in_the_first_session_replaces_a_face_parallel_to_it() {
+        // A face halfway up: square to the axis, but much of the pass lies under it.
+        let mut face = simple_region();
+        (face.offset, face.center.z) = (-20.0, -20.0);
+        let filter = lock(part_from(-40.0), face, Some(simple_region()), part_from(-40.0));
+        let platter = filter.region.expect("the pass's platter");
+        assert_eq!((platter.normal, platter.offset), (Vec3::Z, -50.0));
+        // Not one off the axis: the part may have been put down another way.
+        let filter = lock(part_from(-40.0), tilted_region(), Some(simple_region()), part_from(-40.0));
+        assert!(filter.region.is_none() && filter.uncropped, "{:?}", filter.region);
+    }
+
+    /// The part was turned over: the platter stands where it stood, the pass's frame hangs on the
+    /// part and sees it from the other side. The former bottom face is on top now.
+    #[test]
+    fn a_turned_over_part_does_not_get_the_old_platter_back() {
+        let turn = Quat::from_rotation_x(std::f32::consts::PI);
+        let middle = Vec3::new(0.0, 300.0, -15.0);
+        let pose = Transform::from_rotation_translation(turn, middle - turn * middle);
+        let platter = simple_region();
+        let surface = part_from(-50.0);
+        // Where the scanner saw the platter before: it is that platter, whichever way the part stands.
+        let filter = lock_at(surface.clone(), platter, Some(platter), Some(platter), part_from(-40.0), pose);
+        assert_eq!(filter.region, Some(platter));
+        assert!(filter.object_region.expect("anchored").normal.dot(Vec3::Z) < -0.999);
+        // The scanner moved as well: nothing proves the platter, so nothing is cut.
+        let mut before = platter;
+        (before.offset, before.center.z) = (-110.0, -110.0);
+        let filter = lock_at(surface.clone(), platter, Some(platter), Some(before), part_from(-40.0), pose);
+        assert!(filter.region.is_none() && filter.object_region.is_none() && filter.uncropped, "{:?}", filter.region);
+        // A face where the platter was, after the scanner moved by the part's height: the part under
+        // it says no.
+        let mut face = platter;
+        (face.offset, face.center.z) = (-10.0, -10.0);
+        let filter = lock_at(surface, face, Some(platter), Some(face), part_from(-40.0), Transform::default());
+        let taken = filter.region.expect("the pass's platter takes over");
+        assert_eq!((taken.normal, taken.offset), (Vec3::Z, -50.0));
+    }
+
+    #[test]
+    fn a_candidate_that_would_cut_the_passes_views_does_not_cut_while_locating() {
+        // What the views hold lies under the disc of the scene, or on it.
+        let in_scene = |region: &TurntableRegion, height: f32| -> Vec<Vec3> {
+            let u = region.normal.any_orthonormal_vector();
+            (0..400).map(|i| region.center + region.normal * height + u * (i % 20) as f32 + region.normal.cross(u) * (i / 20) as f32).collect()
+        };
+        let source = || Box::new(OnDeviceDepth { edge: None, ..OnDeviceDepth::new(150.0, 600.0) });
+        let mut fresh = TurntableFilter::new(source(), TurntableConfig::default()).require_visible_support();
+        for i in 0..3 {
+            fresh.process(&frame(i, 0.0));
+        }
+        let disc = fresh.region.expect("the disc of the scene");
+        for (height, cuts) in [(20.0, true), (-20.0, false)] {
+            let mut filter = TurntableFilter::new(source(), TurntableConfig::default()).require_visible_support();
+            filter.pass_surface = Some(PassSurface::of(in_scene(&disc, height), Some(disc.normal)));
+            filter.locating = true;
+            let mut kept = None;
+            for i in 0..3 {
+                kept = filter.process(&frame(i, 0.0));
+            }
+            let kept = kept.expect("the frame goes on").cloud.len();
+            let whole = frame(0, 0.0).depth.unwrap().to_point_cloud(150.0, 600.0).len();
+            assert_eq!(filter.region.is_some(), cuts, "height {height}");
+            assert_eq!(kept < whole, cuts, "height {height}: {kept} of {whole}");
+        }
+    }
+
+    #[test]
+    fn a_later_search_and_a_correction_are_checked_as_well() {
+        let mut filter = plain_filter(simple_region()).require_visible_support();
+        filter.pass_surface = Some(PassSurface::of(part_from(-40.0), Some(Vec3::Z)));
+        let found = |region| RegionEstimate { region, extent_mm: 40.0, disc_radius_mm: None, tight_radius_mm: None };
+        let cloud = PointCloud::from_points(part_from(-40.0).iter().map(|p| scancraft_core::Point3D::new(p.to_array())).collect());
+        // No pose to check with: not taken.
+        assert!(!filter.may_adopt(&found(simple_region()), &cloud));
+        filter.set_predicted_pose(Some(Transform::default()));
+        assert!(filter.may_adopt(&found(simple_region()), &cloud));
+        assert!(!filter.may_adopt(&found(tilted_region()), &cloud));
+        filter.object_region = Some(simple_region());
+        filter.correct_region(tilted_region(), None, &Transform::default());
+        assert_eq!(filter.region, Some(simple_region()), "a correction off the axis is refused");
+        // A plane lowered to the stickers loses nothing and is taken.
+        let mut lower = simple_region();
+        (lower.offset, lower.center.z, lower.height_mm) = (-60.0, -60.0, 90.0);
+        filter.correct_region(lower, None, &Transform::default());
+        assert_eq!(filter.region, Some(lower));
+    }
+
     fn ray_box(o: Vec3, d: Vec3, min: Vec3, max: Vec3) -> Option<f32> {
         let a = (min - o) / d;
         let b = (max - o) / d;
@@ -3705,6 +4127,33 @@ mod tests {
             }
         }
         (cloud, Transform::from_rotation_translation(rotation, eye))
+    }
+
+    /// A disc on a narrower body, and a square plate, are supports: what is seen under them is
+    /// their own body, with the level desk under it (review, 2026-12-31).
+    #[test]
+    fn a_platter_on_a_narrower_body_and_a_square_plate_are_supports() {
+        let disc = |body: f32| vec![Solid::Round([0.0; 2], body, 0.0, 15.0), Solid::Round([0.0; 2], 100.0, 15.0, 25.0)];
+        let plate = |size: f32, height: f32| vec![Solid::Block([0.0; 2], [size; 2], 0.0, height)];
+        let mut refused = Vec::new();
+        for (name, top, support, part, elevations) in [
+            ("body 90", 25.0, disc(90.0), 55.0, [20.0, 25.0, 30.0]),
+            ("body 95", 25.0, disc(95.0), 55.0, [20.0, 25.0, 30.0]),
+            ("plate 260 x 30", 30.0, plate(260.0, 30.0), 40.0, [25.0, 35.0, 45.0]),
+            ("plate 260 x 60", 60.0, plate(260.0, 60.0), 40.0, [20.0, 30.0, 35.0]),
+        ] {
+            let mut solids = support;
+            solids.push(Solid::Round([0.0; 2], part, top, top + 60.0));
+            for elevation in elevations {
+                let (cloud, pose) = table_scene(&solids, elevation, 20.0, 7);
+                let points: Vec<Vec3> = cloud.points.iter().map(|p| Vec3::from(p.position)).collect();
+                match estimate_region(&points, &TurntableConfig::default()).map(|r| plane_in_world(&r, &pose).0) {
+                    Some(plane) if (plane - top).abs() < 1.5 => {}
+                    other => refused.push((name, elevation, other)),
+                }
+            }
+        }
+        assert!(refused.is_empty(), "{refused:?}");
     }
 
     /// The filter of a marker pass (or of a Feature/Color one) after its first frames, `clouds`.
