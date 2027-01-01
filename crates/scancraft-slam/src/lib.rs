@@ -2220,6 +2220,16 @@ impl Tracker {
     /// The lock itself only re-establishes tracking. Fusion resumes on the
     /// next frame, with its normal crop, fill and keyframe rules.
     pub fn register_picture_return(&mut self, cloud: &PointCloud, depth: Option<&DepthMap>, proposal: Option<Transform>, confirmed: bool) -> TrackingStatus {
+        self.check_picture_return(cloud, depth, proposal, confirmed, false)
+    }
+
+    /// A Feature return needs the same proof as Color, plus a surface
+    /// that constrains the turn even when the print disappears.
+    pub fn register_feature_return(&mut self, cloud: &PointCloud, depth: Option<&DepthMap>, pose: Transform, confirmed: bool) -> TrackingStatus {
+        self.check_picture_return(cloud, depth, Some(pose), confirmed, true)
+    }
+
+    fn check_picture_return(&mut self, cloud: &PointCloud, depth: Option<&DepthMap>, proposal: Option<Transform>, confirmed: bool, feature: bool) -> TrackingStatus {
         // A probe follows a failed registration. Do not count the loss a
         // second time, undo a tentative pose, or replace its diagnostics.
         let Some((pose, d, k)) = proposal.zip(depth).and_then(|(p, d)| Some((p, d, d.intrinsics?))) else {
@@ -2252,7 +2262,11 @@ impl Tracker {
         if source.len() < support {
             return self.status(0, f32::INFINITY, 0., None, false);
         }
-        let r = align(&source, &self.registration_model.target(), pose, &self.config.gates_mm, 0);
+        let target = self.registration_model.target();
+        if feature && !(self.surface_hold_at(&source, &target, &pose) >= self.config.joint_colour.holds_now) {
+            return self.status(0, f32::INFINITY, 0., None, false);
+        }
+        let r = align(&source, &target, pose, &self.config.gates_mm, 0);
         let c = self.return_conflict(&pose, d, k, limit.as_ref(), unmoved.is_some());
         if r.inliers < support
             || r.inlier_ratio < self.config.relocalize_min_inlier_ratio.max(self.config.min_inlier_ratio)
@@ -2286,6 +2300,7 @@ impl Tracker {
         let references = std::mem::take(&mut self.joint.references);
         self.start_joint_history(pose, &source);
         self.joint.references = references;
+        self.joint.feature_lock = feature;
         self.status(r.inliers, r.rmse_mm, c, None, false)
     }
 
@@ -3938,6 +3953,9 @@ impl Tracker {
     /// occluded and do not count; points without a measurement are skipped.
     fn visibility_conflict(&self, pose: &Transform, depth: &DepthMap, k: PinholeIntrinsics) -> f32 {
         if self.shape_must_hold {
+            if self.joint.feature_lock {
+                return self.return_conflict(pose, depth, k, None, true);
+            }
             return self.moved_conflict(pose, depth, k);
         }
         self.visibility_conflict_of(pose, depth, k, |_| true)

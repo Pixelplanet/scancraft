@@ -152,6 +152,8 @@ pub struct ColorPoseEstimator {
     pub(crate) shape_fallback: bool,
     /// A Feature pass with lit pictures ([`crate::feature_with_pictures`]), not a Color one.
     pub(crate) feature_pass: bool,
+    /// Once the pictures have placed a lost Feature pass, require shape on every step.
+    feature_returned: bool,
     /// The turntable filter has a platter; its object volume can come later, after a loss.
     platter_found: bool,
     /// Frames in a row without a colour picture.
@@ -218,6 +220,7 @@ impl ColorPoseEstimator {
             joint_all: false,
             shape_fallback: false,
             feature_pass: false,
+            feature_returned: false,
             platter_found: false,
             without_picture: 0,
             held_with_pictures: false,
@@ -340,6 +343,12 @@ impl ColorPoseEstimator {
         if self.joint_export && use_cg {
             self.last_constraints = self.tracker.last_constraints();
         }
+        if self.feature_returned {
+            // Keep measuring print against the old sides, but never let a colour
+            // hint substitute for the surface fit after a Feature return.
+            self.use_shape = true;
+            return None;
+        }
         if self.use_shape {
             // A colour reference at the map origin needs no relock. After
             // tracking by shape, require an anchor-quality proposal
@@ -422,11 +431,16 @@ impl PoseEstimator for ColorPoseEstimator {
         // Two independent pictures just established the pose. A dropout
         // must not send a round part back to unpinned shape tracking.
         self.led = true;
+        self.feature_returned = self.feature_pass;
         self.tracker.reset_at_observation()
     }
 
     fn picture_return(&mut self) -> Option<&mut crate::picture_return::PictureReturn> {
-        self.pictures.as_deref_mut()
+        self.pictures.as_deref_mut().filter(|_| !self.feature_pass)
+    }
+
+    fn lost_picture_return(&mut self) -> Option<(&mut crate::picture_return::PictureReturn, bool)> {
+        self.pictures.as_deref_mut().map(|r| (r, self.feature_pass))
     }
 
     fn keep_picture(&mut self, frame: &SensorFrame, keyframe: u64, tracker: &mut Tracker) {
@@ -501,7 +515,7 @@ impl PoseEstimator for ColorPoseEstimator {
     }
 
     fn shape_must_hold(&self) -> bool {
-        self.shape_until_led && self.led && !self.feature_by_shape()
+        self.feature_returned || self.shape_until_led && self.led && !self.feature_by_shape()
     }
 
     fn set_outer(&mut self, tracker: &Tracker) {
@@ -630,6 +644,7 @@ impl PoseEstimator for ColorPoseEstimator {
         self.previous_anchor = false;
         self.print_established = false;
         self.led = false;
+        self.feature_returned = false;
         self.since_colour = u8::MAX;
         self.tracker.reset();
         self.first_step = true;
