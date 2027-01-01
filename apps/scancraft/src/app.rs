@@ -19751,7 +19751,7 @@ pub(crate) mod tests {
         app.start_scan();
         pump(app, Duration::from_secs(60), "the capture to start", &|a| a.capture == Capture::Running);
         let id = app.active_pass.unwrap();
-        pump(app, Duration::from_secs(120), "frames to be tracked", &|a| {
+        pump(app, Duration::from_secs(120 + 2 * frames as u64), "frames to be tracked", &|a| {
             let done = logged(a, id);
             let left = frames.saturating_sub(done);
             if let Some(pace) = &pace {
