@@ -77,7 +77,8 @@ impl Keyframe {
 
 impl Tracker {
     /// Keeps `view` for the stored frame it names. `None` if there is no such frame, or if the views
-    /// already cover its place well enough.
+    /// already cover its place well enough. Views of frames that place nothing now (discarded, of
+    /// an earlier world) cover nothing: at the limit they make room first.
     pub fn add_picture_view(&mut self, mut view: PictureView) -> Option<Arc<PictureView>> {
         let frame = self.keyframes.iter().rev().find(|k| k.id == view.frame)?;
         let pose = frame.pose;
@@ -86,15 +87,24 @@ impl Tracker {
             // Evict the most redundant adjacent sample, keeping coverage of earlier sides even
             // over many turns.
             let poses: HashMap<u64, Transform> = self.keyframes.iter().map(|k| (k.id, k.pose)).collect();
+            let placed = self.placed_frames();
             let distance = |a: Transform, b: Transform| {
                 a.rotation.angle_between(b.rotation).to_degrees() + a.translation.distance(b.translation) / 6.
             };
-            let at: Vec<Transform> = self.picture_views.iter().map(|v| poses.get(&v.frame).copied().unwrap_or_default()).collect();
-            let (i, d) = at.windows(2).enumerate().map(|(i, p)| (i + 1, distance(p[0], p[1]))).min_by(|a, b| a.1.total_cmp(&b.1))?;
-            if !at.iter().all(|&u| distance(u, pose) > d * 0.5) {
-                return None;
-            }
-            self.picture_views.remove(i);
+            let (shown, hidden): (Vec<usize>, Vec<usize>) = (0..self.picture_views.len()).partition(|&i| placed.contains_key(&self.picture_views[i].frame));
+            let group = if hidden.is_empty() { &shown } else { &hidden };
+            let at = |i: usize| poses.get(&self.picture_views[i].frame).copied().unwrap_or_default();
+            let closest = group.windows(2).map(|p| (p[1], distance(at(p[0]), at(p[1])))).min_by(|a, b| a.1.total_cmp(&b.1));
+            let out = match closest {
+                Some((i, d)) => {
+                    if hidden.is_empty() && !group.iter().all(|&u| distance(at(u), pose) > d * 0.5) {
+                        return None;
+                    }
+                    i
+                }
+                None => *group.first()?,
+            };
+            self.picture_views.remove(out);
         }
         let view = Arc::new(view);
         self.picture_views.push(view.clone());

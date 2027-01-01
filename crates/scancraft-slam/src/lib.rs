@@ -5653,6 +5653,32 @@ mod tests {
         assert!(pass.picture_views().is_empty());
     }
 
+    /// At the limit the views of discarded frames make room: a part that is scanned again gets
+    /// views again (join review, 2027-01-01).
+    #[test]
+    fn hidden_picture_views_make_room_for_new_ones() {
+        let frame = |id: u64, x: f32| {
+            let points = (0..80).map(|i| ([i as f32, 300., 0.], [0i8, -127, 0])).collect();
+            let pose = Transform::from_translation(Vec3::new(x, 0., 0.));
+            Keyframe::from_data(KeyframeData { id, pose, rmse_mm: 0., visibility_conflict: 0., new_points: 0, discarded: false, keyframe: true, imu: None, centroid: Vec3::new(0., 300., 0.), points, view: None, registration: Vec::new(), coarse_voxels: None, leave_out_still: false })
+        };
+        let full = MAX_PICTURE_VIEWS as u64;
+        let add = |t: &mut Tracker, frame| t.add_picture_view(PictureView { frame, ..Default::default() }).is_some();
+        // A view per frame up to the limit, discarded from the 160th; then those places again.
+        let again = |i: u64| full + i;
+        let frames = (0..full).map(|i| frame(i, i as f32 * 12.)).chain((160..full).map(|i| frame(again(i), i as f32 * 12.)));
+        let mut pass = Tracker::from_keyframes(TrackerConfig::default(), frames.collect());
+        pass.set_discarded_many(&(160..full).map(|i| (again(i), true)).collect::<Vec<_>>());
+        assert!((0..full).all(|i| add(&mut pass, i)));
+        let mut flags: Vec<(u64, bool)> = (160..full).map(|i| (i, true)).collect();
+        flags.extend((160..full).map(|i| (again(i), false)));
+        pass.set_discarded_many(&flags);
+        let got = (160..full).filter(|&i| add(&mut pass, again(i))).count();
+        assert_eq!(got as u64, full - 160, "every frame of the new scan gets a view");
+        assert_eq!(pass.picture_views().len(), MAX_PICTURE_VIEWS);
+        assert_eq!(pass.placed_views(pass.picture_views()).len(), MAX_PICTURE_VIEWS);
+    }
+
     #[test]
     fn a_continued_pass_locates_the_moved_scanner_before_it_fuses_anything() {
         let scene = scene();
